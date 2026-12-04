@@ -1,8 +1,8 @@
-//! Syscall family module: `mm` (split from monolithic `syscall.rs`).
+//! Syscall family module: `mm` (split from monolithic `syscall.rs`, N2.0a).
 
 use super::*;
 
-/// Page-table state of one user page (retained for hosted preflight tests).
+/// page-table state of one user page (retained for hosted preflight tests).
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum UserPageState {
@@ -95,7 +95,7 @@ pub(super) fn probe_user_page_span(
 /// Security invariants preserved:
 /// - `validate_user_ptr` rejects zero/overflow/kernel-half (`>= USER_HALF_END`) ranges.
 /// - `UserAccessGuard::try_new_for_usercopy()` fails closed on `BOOT_CR3`, and
-///   D0-ISO-1 guarantees user address spaces contain zero supervisor-only lower-half
+///   guarantees user address spaces contain zero supervisor-only lower-half
 ///   mappings.
 /// - `CR0.WP = 1` + `lock cmpxchg 0, 0` (when `require_write`) enforces write
 ///   permission, breaks CoW, demand-installs shared-anonymous pages, and returns
@@ -940,7 +940,7 @@ pub(crate) fn copy_to_user(user_dst: *mut u8, src: &[u8]) -> Result<(), SyscallE
     crate::usercopy::copy_to_user_safe(user_dst, src).map_err(|_| SyscallError::EFAULT)
 }
 
-/// Write a TID to a user `pid_t` word (`CLONE_PARENT_SETTID`,
+/// C3 (#90): write a TID to a user `pid_t` word (`CLONE_PARENT_SETTID`,
 /// `CLONE_CHILD_SETTID`) as one store; see `process::store_user_tid_word`.
 pub(super) fn store_user_tid(user_dst: *mut i32, tid: ProcessId) -> Result<(), SyscallError> {
     validate_user_ptr(user_dst as *const u8, mem::size_of::<i32>())?;
@@ -1062,7 +1062,7 @@ pub(super) fn copy_user_str_array_budgeted(
 /// 页大小
 pub(super) const PAGE_SIZE: usize = 0x1000;
 
-// Mmap flag values and the supported private/shared-anonymous shapes.
+// mmap flag values and the supported private/shared-anonymous shapes.
 // Keep these values in one place so the syscall, its oracle, and the userspace
 // ABI agree on the fail-closed boundary.
 // - `addr != 0` without `MAP_FIXED`/`MAP_FIXED_NOREPLACE`: hint with auto fallback.
@@ -1258,7 +1258,7 @@ pub(super) fn validate_mmap_flags(flags: i32) -> Result<MmapShape, SyscallError>
             fixed,
             populate: false,
         }),
-        // File-backed private mapping (`MAP_PRIVATE` without `MAP_ANONYMOUS`).
+        // file-backed private mapping (`MAP_PRIVATE` without `MAP_ANONYMOUS`).
         MAP_PRIVATE => Ok(MmapShape {
             anonymous: false,
             shared: false,
@@ -1266,7 +1266,7 @@ pub(super) fn validate_mmap_flags(flags: i32) -> Result<MmapShape, SyscallError>
             fixed,
             populate,
         }),
-        // File-backed shared mapping (`MAP_SHARED` without `MAP_ANONYMOUS`).
+        // file-backed shared mapping (`MAP_SHARED` without `MAP_ANONYMOUS`).
         MAP_SHARED => Ok(MmapShape {
             anonymous: false,
             shared: true,
@@ -1314,7 +1314,7 @@ pub(super) fn file_page_copy_len(
     Some((file_size - page_off).min(0x1000) as usize)
 }
 
-/// ST-K2-P1 + N3.2a/b: pure flag contract oracle used by the hosted/integration gates.
+/// + N3.2a/b: pure flag contract oracle used by the hosted/integration gates.
 /// The production path invokes the same validator after the LSM hook, before
 /// any address-space state is changed.
 pub fn run_mmap_flags_self_test() {
@@ -1516,7 +1516,7 @@ pub fn run_mmap_flags_self_test() {
     assert_ne!(MAP_FIXED, 0);
 }
 
-// ST-K2-MREMAP: mremap flag values and the supported relocation shape.
+// mremap flag values and the supported relocation shape.
 // Only "resize this VMA, moving it if you must" is supported. The address
 // replacement surface (MREMAP_FIXED) is deliberately not enabled, mirroring
 // the MAP_FIXED boundary above: enabling it here would offer a strictly wider
@@ -1526,7 +1526,7 @@ pub(super) const MREMAP_FIXED: i32 = 0x2;
 #[allow(dead_code)]
 pub(super) const MREMAP_DONTUNMAP: i32 = 0x4;
 
-/// ST-K2-MREMAP: whole-flags contract for `sys_mremap`.
+/// whole-flags contract for `sys_mremap`.
 ///
 /// `0` (in-place only) and `MREMAP_MAYMOVE` are the implemented shapes.
 /// `MREMAP_FIXED`, `MREMAP_DONTUNMAP`, any unknown bit and any negative word
@@ -1541,7 +1541,7 @@ pub(super) fn validate_mremap_flags(flags: i32) -> Result<(), SyscallError> {
     }
 }
 
-/// ST-K2-MREMAP: pure flag contract oracle used by the integration gate.
+/// Pure flag contract oracle used by the integration gate.
 /// The production path invokes the same validator before any address-space
 /// state is read or changed.
 pub fn run_mremap_flags_self_test() {
@@ -1573,7 +1573,7 @@ pub fn run_mremap_flags_self_test() {
     assert_ne!(MREMAP_FIXED & MREMAP_MAYMOVE, MREMAP_FIXED);
 }
 
-/// ST-K2-MREMAP: where a growing mapping goes.
+/// Where a growing mapping goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MremapPlacement {
     /// Grow at the existing base; the free-VA probe already succeeded.
@@ -1584,7 +1584,7 @@ pub(crate) enum MremapPlacement {
     Refuse,
 }
 
-/// ST-K2-MREMAP: pure placement decision for a growing mapping.
+/// Pure placement decision for a growing mapping.
 ///
 /// Relocation is licensed only by `MREMAP_MAYMOVE`; without it an in-place
 /// failure is `ENOMEM`, never a silent move.
@@ -1599,7 +1599,7 @@ pub(crate) fn decide_mremap_placement(in_place_free: bool, may_move: bool) -> Mr
     }
 }
 
-/// ST-K2-MREMAP: the byte delta a resize moves between two page-aligned
+/// The byte delta a resize moves between two page-aligned
 /// lengths — `Some((grows, bytes))`, or `None` for an equal-size (no-op)
 /// resize.  This is the single source of the charge/uncharge magnitude, so a
 /// shrink cannot uncharge fewer bytes than the grow charged.
@@ -1614,7 +1614,7 @@ pub(crate) fn mremap_byte_delta(old_len: usize, new_len: usize) -> Option<(bool,
     }
 }
 
-/// ST-K2-MREMAP: the byte length this call must newly materialize, or `None`
+/// The byte length this call must newly materialize, or `None`
 /// when the resize has no growth tail.
 ///
 /// A shrink has no tail.  Naively computing `new_len - old_len` there
@@ -1644,7 +1644,7 @@ pub(crate) fn mremap_uncharged_reserve(
     }
 }
 
-/// ST-K2-MREMAP: pure oracle for the resize decision logic and the page-flag
+/// Pure oracle for the resize decision logic and the page-flag
 /// reconstruction the live path uses.
 ///
 /// The grow/shrink/relocate *page-table and refcount* legs need a live user
@@ -1756,7 +1756,7 @@ pub fn run_mremap_geometry_self_test() {
     assert!(!prot_none_tail.contains(x86_64::structures::paging::PageTableFlags::WRITABLE));
 }
 
-/// ST-K2-MREMAP hosted oracle: executes the production flag contract, the
+/// Hosted oracle: executes the production flag contract, the
 /// placement decision and the byte-delta arithmetic on the host target.  The
 /// page-table/refcount legs need a live user address space and run only in the
 /// guest runtime gate.
@@ -1806,7 +1806,7 @@ pub(crate) const MMAP_REGION_FLAG_PROT_NONE: usize = 1 << 2;
 pub const MMAP_REGION_FLAG_PROT_READ: usize = 1 << 3;
 pub const MMAP_REGION_FLAG_PROT_WRITE: usize = 1 << 4;
 pub const MMAP_REGION_FLAG_PROT_EXEC: usize = 1 << 5;
-/// Committed shared-anonymous mapping. Bit 7 is outside the
+/// Committed shared-anonymous mapping.  Bit 7 is outside the
 /// existing transient/protection flags and is preserved across fork.
 pub(crate) const MMAP_REGION_FLAG_SHARED: usize = 1 << 7;
 /// Lazy private-anonymous demand-paged mapping (`MAP_PRIVATE | MAP_ANONYMOUS`
@@ -1820,7 +1820,7 @@ pub(crate) const MMAP_REGION_FLAG_LAZY_ANON: usize = 1 << 8;
 /// `sys_munmap` can safely skip `PT_LOCK` / page-table walk / TLB shootdown
 /// whenever this bit is still set.
 pub(crate) const MMAP_REGION_FLAG_UNFAULTED: usize = 1 << 9;
-/// VMA pages are pinned in RAM via `mlock`/`mlockall`.
+/// VMA pages are pinned in RAM via `mlock()`/`mlockall()`.
 /// Blocks `madvise(MADV_DONTNEED | MADV_FREE)` with `EINVAL` and is stripped
 /// across `fork()` per POSIX `mlock(2)`.
 pub(crate) const MMAP_REGION_FLAG_MLOCKED: usize = 1 << 10;
@@ -1844,7 +1844,7 @@ pub(crate) const MMAP_REGION_FLAG_TRANSIENT_MASK: usize = MMAP_REGION_FLAG_PENDI
     | MMAP_REGION_FLAG_PENDING_UNMAP
     | MMAP_REGION_FLAG_PENDING_MPROTECT;
 
-/// D2-MMAP-LIFECYCLE Phase 2: typed newtype for `mmap_regions` VALUES.
+/// Phase 2: typed newtype for `mmap_regions` VALUES.
 ///
 /// A `#[repr(transparent)]` newtype over the packed `usize` (bits [63:12] =
 /// page-aligned length, bits [11:0] = flags — see the encoding contract on
@@ -1854,7 +1854,7 @@ pub(crate) const MMAP_REGION_FLAG_TRANSIENT_MASK: usize = MMAP_REGION_FLAG_PENDI
 /// method body is written in terms of the existing `MMAP_REGION_FLAG_*`
 /// constants, so it is provably bit-equivalent to the prior inline bit-ops.
 ///
-/// This formalizes the transient-state encoding contract: the magic
+/// This formalizes the transient-state encoding contract (Phase 2): the magic
 /// low-bit arithmetic is replaced by named, intention-revealing accessors and
 /// constructors, while the on-the-wire representation is unchanged.
 #[repr(transparent)]
@@ -1996,7 +1996,7 @@ impl MmapEntry {
         self.0 & MMAP_REGION_FLAG_TRANSIENT_MASK
     }
 
-    /// PENDING_MPROTECT (bit 6) ownership-token test (race guard).
+    /// PENDING_MPROTECT (bit 6) ownership-token test (R149-6 / R164-2 race guard).
     #[inline]
     pub const fn is_pending_mprotect(self) -> bool {
         self.0 & MMAP_REGION_FLAG_PENDING_MPROTECT != 0
@@ -2084,7 +2084,7 @@ pub(crate) fn mmap_region_len(entry: MmapEntry) -> usize {
     entry.len()
 }
 
-// D2-MMAP-LIFECYCLE: Validation helper for mmap_regions entries (debug builds).
+// Validation helper for mmap_regions entries (debug builds).
 // Thin shim over [`MmapEntry::debug_validate`].
 #[inline]
 pub(crate) fn debug_validate_mmap_entry(entry: MmapEntry) {
@@ -2136,7 +2136,7 @@ pub fn mmap_flags_to_perms(flags: usize) -> [u8; 4] {
     ]
 }
 
-/// R165-1/R165-2 FIX (D2-MM-BRK-RESV): RAII reservation that serializes
+/// RAII reservation that serializes
 /// concurrent `brk()` operations on a shared `MmState`.
 ///
 /// `sys_brk` drops the `MmState` lock across irreversible page-table work
@@ -2175,7 +2175,7 @@ impl Drop for BrkReservation {
     }
 }
 
-/// M0-7 item7 SLICE 4: RAII reservation serializing `try_grow_user_stack` against
+/// item7 SLICE 4: RAII reservation serializing `try_grow_user_stack` against
 /// sibling grows, fork, and cgroup migration — the stack-lane twin of
 /// `BrkReservation`. While `armed`, `MmState.stack_grow_in_progress` is set; the
 /// grow drops the Process lock across the irreversible page-table work, so this
@@ -2245,13 +2245,13 @@ pub(super) fn sys_brk(addr: usize) -> SyscallResult {
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
 
     let mut proc = process.lock();
-    // D3-ARC-MM-SHARED: Clone mm Arc before dropping process lock for PT ops.
+    // Clone mm Arc before dropping process lock for PT ops.
     let mm_arc = Arc::clone(&proc.mm);
 
-    // F.2 Cgroup: Cache cgroup_id for memory accounting
+    // Cgroup: Cache cgroup_id for memory accounting
     let cgroup_id = proc.cgroup_id;
 
-    // Use lsm_process_ctx_from instead of ProcessCtx::from_current
+    // Use lsm_process_ctx_from() instead of ProcessCtx::from_current()
     // to avoid deadlock. from_current() calls current_credentials() which re-acquires
     // the same Process mutex we already hold → deterministic self-deadlock.
     let ctx = lsm_process_ctx_from(&proc)?;
@@ -2259,7 +2259,7 @@ pub(super) fn sys_brk(addr: usize) -> SyscallResult {
         return Err(SyscallError::EPERM);
     }
 
-    // D3-ARC-MM-SHARED: Lock mm once for validation + setup phase.
+    // Lock mm once for validation + setup phase.
     // Read old_brk AND acquire the brk reservation under the
     // SAME lock acquisition, so no sibling brk() can change mm.brk between the
     // read and the reservation. While `brk_resv` is held (brk_in_progress=true),
@@ -2285,7 +2285,7 @@ pub(super) fn sys_brk(addr: usize) -> SyscallResult {
         if addr >= USER_SPACE_TOP {
             return Ok(mm.brk);
         }
-        // M0-7 slice 2 (SLICE 1): a brk grow must never enter the reserved user-stack
+        // (SLICE 1): a brk grow must never enter the reserved user-stack
         // window [stack_base, USER_STACK_TOP) (guard-INCLUSIVE). sys_brk previously bounded
         // ONLY on USER_SPACE_TOP (0x2000 ABOVE the window) — runtime-blind to the stack
         // ceiling the elf_loader OverlapWithStack segment guards already enforce. The
@@ -2324,7 +2324,7 @@ pub(super) fn sys_brk(addr: usize) -> SyscallResult {
                     return Ok(old_brk_val);
                 }
             }
-            // R192-2/R192-3 FIX (D0-ISO-1): the heap starts in the ELF window
+            // The heap starts in the ELF window
             // (4-6 MiB) and the identity map's supervisor 2 MiB leaves begin
             // right above it. The grow loop used to skip their present pages as
             // "already mapped", adopting kernel leaves into the heap (a later
@@ -2369,8 +2369,8 @@ pub(super) fn sys_brk(addr: usize) -> SyscallResult {
         // sibling's sys_mmap could place a mapping between the two locks.
         // The redundant second lock block has been removed.
 
-        // F.2 Cgroup: Charge memory before heap expansion.
-        // R169-1 FIX (CRITICAL self-deadlock): Reuse the `cgroup_id` cached at
+        // Cgroup: Charge memory before heap expansion.
+        // Reuse the `cgroup_id` cached at
         // the top of sys_brk instead of re-locking the Process mutex here. The
         // `proc` guard acquired at function entry is held CONTINUOUSLY until
         // `drop(proc)` below (only the separate `mm` lock is taken/released in
@@ -2411,7 +2411,7 @@ pub(super) fn sys_brk(addr: usize) -> SyscallResult {
         // allocator and rolling back. Phase 1 proved the window empty and the
         // reservation keeps it so: a page `map_page` finds occupied fails the
         // grow (unchanged break) instead of being adopted into the heap.
-        // M2-1 SLICE-4b: the populator records the intermediate PT/PD/PDPT frames
+        // The populator records the intermediate PT/PD/PDPT frames
         // for the Step-3 charge + ledger fold; DATA frames are not recorded.
         let flags = PageTableFlags::PRESENT
             | PageTableFlags::WRITABLE
@@ -2420,7 +2420,7 @@ pub(super) fn sys_brk(addr: usize) -> SyscallResult {
         let map_result =
             EagerPopulator::new("brk", &process, old_top, grow_size / PAGE_SIZE, flags).run();
 
-        // M2-1 SLICE-4b: bind the recorded PT-frame identities on success.
+        // Bind the recorded PT-frame identities on success.
         let pt_frames = match map_result {
             Err(failed) => {
                 // 分配失败，返回旧值并回滚内存计费
@@ -2446,13 +2446,13 @@ pub(super) fn sys_brk(addr: usize) -> SyscallResult {
             }
             Ok(frames) => frames,
         };
-        // M2-1 SLICE-4b: the PT-frame charge is exactly the recorded PT/PD/PDPT frame
+        // The PT-frame charge is exactly the recorded PT/PD/PDPT frame
         // count (DATA frames went through allocate_data_frame, unrecorded).
         let pt_bytes = (pt_frames.len() as u64).saturating_mul(0x1000);
 
-        // D3-ARC-MM-SHARED: Update brk and charge counters in shared MmState.
+        // Update brk and charge counters in shared MmState.
         // Re-verify mm.brk == old_brk at commit.
-        // M2-1 SLICE-4b: hold BOTH the Process and MmState locks across the PT-frame
+        // Hold BOTH the Process and MmState locks across the PT-frame
         // charge fold (canonical Process -> MmState order, exactly like sys_mmap Phase-3
         // and mprotect Path-A Step-3). cgroup migration snapshots
         // compute_cgroup_charged_bytes — which folds pt_charged_bytes — under the Process
@@ -2488,7 +2488,7 @@ pub(super) fn sys_brk(addr: usize) -> SyscallResult {
             // saturating_sub to preserve concurrent brk pending.
             mm.brk_pending_growth = mm.brk_pending_growth.saturating_sub(grow_size as u64);
             mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_add(grow_size as u64);
-            // M2-1 SLICE-4b: SOFT/forced PT-frame kmem charge, after-the-fact (the PT
+            // SOFT/forced PT-frame kmem charge, after-the-fact (the PT
             // count is knowable only after map_page ran — IM-15), migration-atomic under
             // this Process+MmState hold. record_pt_charge does the per-AS frame-identity
             // ledger insert + INVARIANT-I' bookkeeping (with OOM fallback to
@@ -2509,7 +2509,7 @@ pub(super) fn sys_brk(addr: usize) -> SyscallResult {
             brk_resv.armed = false;
         }
 
-        // D3-ARC-MM-SHARED: sync_vm_siblings_brk is no longer needed — all
+        // sync_vm_siblings_brk is no longer needed — all
         // CLONE_VM siblings share the same MmState via Arc<Mutex<MmState>>.
 
         Ok(addr)
@@ -2521,8 +2521,8 @@ pub(super) fn sys_brk(addr: usize) -> SyscallResult {
         // 释放锁后进行解映射操作
         drop(proc);
 
-        // 3-phase unmap matching sys_munmap pattern for COW safety
-        // M2-1 SLICE-4c: the closure now ALSO yields the reclaimed empty PT/PD TABLE
+        // 3-phase unmap matching sys_munmap() pattern for COW safety
+        // The closure now ALSO yields the reclaimed empty PT/PD TABLE
         // frames (NOT freed here) so the folded commit below can remove them from the
         // per-AS ledger BEFORE they are published to the buddy (free-after-remove),
         // mirroring sys_munmap Phase-2/3. This pairs with SLICE-4b: a brk-grown ledgered
@@ -2562,7 +2562,7 @@ pub(super) fn sys_brk(addr: usize) -> SyscallResult {
                                 let vaddr = VirtAddr::new((chunk_start + offset) as u64);
                                 let page = Page::containing_address(vaddr);
 
-                                // Mirror sys_munmap fallback for non-present PTEs.
+                                // Mirror sys_munmap() fallback for non-present PTEs.
                                 let frame_opt = match manager.unmap_page(page) {
                                     Ok(frame) => Some(frame),
                                     Err(mm::page_table::UnmapError::PageNotMapped) => {
@@ -2607,7 +2607,7 @@ pub(super) fn sys_brk(addr: usize) -> SyscallResult {
                                 );
                             }
 
-                            // M2-1 SLICE-4c: reclaim now-empty intermediate PT/PD tables without
+                            // Reclaim now-empty intermediate PT/PD tables without
                             // freeing them inside PT_LOCK (free-after-remove after folded commit).
                             let mut chunk_tables: alloc::vec::Vec<PhysFrame> =
                                 alloc::vec::Vec::new();
@@ -2654,7 +2654,7 @@ pub(super) fn sys_brk(addr: usize) -> SyscallResult {
             all_tables
         };
 
-        // M2-1 SLICE-4c: a leak-safe carrier for the reclaimed PT/PD table frames. They
+        // A leak-safe carrier for the reclaimed PT/PD table frames. They
         // are published to the buddy ONLY after the folded commit removes them from the
         // per-AS ledger (free-after-remove); on any early-return/panic before the explicit
         // drain, Drop frees them so a carried frame can never leak (mirrors sys_munmap).
@@ -2679,11 +2679,11 @@ pub(super) fn sys_brk(addr: usize) -> SyscallResult {
 
         // Re-verify mm.brk == old_brk at shrink commit, matching
         // the grow path.
-        // M2-1 SLICE-4c: fold the DATA uncharge AND the per-AS PT-ledger reconcile into
+        // Fold the DATA uncharge AND the per-AS PT-ledger reconcile into
         // ONE Process+MmState critical section (canonical Process -> MmState order, exactly
         // like sys_munmap Phase-3) so both land atomically w.r.t. cgroup migration (which
         // snapshots compute_cgroup_charged_bytes — including pt_charged_bytes — under the
-        // Process lock). The prior code uncharged DATA in a SEPARATE process.lock
+        // Process lock, R155-5). The prior code uncharged DATA in a SEPARATE process.lock()
         // AFTER the mm-only commit, leaving a migration split; folding both closes it.
         // cgroup uncharge runs with PT_LOCK already dropped (sanctioned under the Process
         // lock; never under PT_LOCK).
@@ -2733,7 +2733,7 @@ pub(super) fn sys_brk(addr: usize) -> SyscallResult {
             brk_resv.armed = false;
         }
 
-        // M2-1 SLICE-4c: NOW publish the reclaimed table frames to the buddy — strictly
+        // NOW publish the reclaimed table frames to the buddy — strictly
         // AFTER the ledger removal above (free-after-remove). In the window a frame becomes
         // buddy-reusable it is already gone from the ledger and pt_charged_bytes, so a
         // concurrent re-allocator that obtains it re-records it fresh.
@@ -2759,7 +2759,7 @@ pub(super) fn sys_brk(addr: usize) -> SyscallResult {
     }
 }
 
-/// M0-7 item7 SLICE 4: 3-phase rollback for a partially-mapped user-stack grow — a
+/// item7 SLICE 4: 3-phase rollback for a partially-mapped user-stack grow — a
 /// mirror of the `sys_brk` grow rollback. Unmaps the pages mapped so far (reverse
 /// order), issues the cross-CPU flush, frees the DATA frames, then prunes the
 /// now-empty intermediate PT/PD tables of the whole request. `frame_alloc` is the SAME
@@ -2793,7 +2793,7 @@ pub(super) unsafe fn rollback_stack_grow_pages(
             if frames_to_free.try_reserve(1).is_ok() {
                 frames_to_free.push(freed_frame);
             } else {
-                // R158-6 FIX pattern: immediate free on tracking-Vec OOM.
+                // pattern: immediate free on tracking-Vec OOM.
                 mm::flush_current_as_page(rollback_page.start_address());
                 frame_alloc.deallocate_frame(freed_frame);
             }
@@ -2825,7 +2825,7 @@ pub(super) fn stack_grow_failure(
     )
 }
 
-/// M0-7 item7 SLICE 4: the charge-correct user main-stack demand-grow PRIMITIVE.
+/// item7 SLICE 4: the charge-correct user main-stack demand-grow PRIMITIVE.
 ///
 /// Lowers the committed stack floor to `new_floor` (page-aligned), mapping
 /// `[new_floor, stack_floor_committed)` with zeroed `USER|WRITABLE|NX` pages, HARD-
@@ -2849,7 +2849,7 @@ pub(super) fn stack_grow_failure(
 /// `ENOMEM` on a cgroup-limit reject or an allocation failure (FULLY rolled back, no
 /// charge / mapping leaked); `EINVAL` on a malformed floor (not page-aligned, not below
 /// the current floor, or no user image installed).
-/// M0-7 SLICE 5 / RF178-12: synchronous fail-closed demand-grow handler for #PF.
+/// Synchronous fail-closed demand-grow handler for #PF.
 ///
 /// # Arguments
 ///
@@ -3057,7 +3057,7 @@ impl FaultStackMapOutcome {
     }
 }
 
-/// Stack-only allocator used exclusively by synchronous #PF growth.
+/// stack-only allocator used exclusively by synchronous #PF growth.
 /// Every PT frame is hard-charged and zeroed before `map_to` may publish it.
 pub(super) struct FaultStackFrameAllocator<'a, 'charge> {
     pub(super) inner: &'a mut mm::buddy_allocator::BuddyAllocator,
@@ -3134,7 +3134,7 @@ unsafe impl x86_64::structures::paging::FrameAllocator<x86_64::structures::pagin
     }
 }
 
-/// M0-7 SLICE 5: Pre-grow helper for Ring-0 user-stack writers
+/// Pre-grow helper for Ring-0 user-stack writers
 ///
 /// Ensures that [target_va, stack_floor_committed) is fully mapped before a
 /// Ring-0 write (sigframe, initial stack, IRQ sigframe). If the target falls
@@ -3325,7 +3325,7 @@ pub fn try_grow_user_stack(
                         ));
                     }
 
-                    // R158-6 FIX pattern: fallible push — unmap+free this page then roll back.
+                    // pattern: fallible push — unmap+free this page then roll back.
                     if mapped_pages.try_reserve(1).is_err() {
                         if let Ok(freed) = manager.unmap_page(page) {
                             mm::flush_current_as_page(page.start_address());
@@ -3419,8 +3419,7 @@ pub fn try_grow_user_stack(
     Ok(())
 }
 
-/// R171-CG1x0 FIX (SLICE-0; hoisted to module scope by M2-1 SLICE-4a): a
-/// frame-allocator shim that RECORDS THE IDENTITY of every intermediate
+/// A frame-allocator shim that RECORDS THE IDENTITY of every intermediate
 /// PT/PD/PDPT frame `map_to`/`map_page` pulls via `create_next_table`, so the
 /// per-AS provenance ledger (`MmState.pt_charged_frames`) can later uncharge a
 /// reclaimed page-table frame IFF the AS charged it (defeating the cross-origin
@@ -3458,17 +3457,17 @@ impl RecordingFrameAllocator {
     }
     /// Explicit DATA-frame allocation (per-page in a map loop): NOT recorded —
     /// data frames are not page-table kmem and must not enter the ledger.
-    /// M2-1 SLICE-4d: pub(crate) so the ELF loader (a sibling module) can pull DATA
+    /// pub(crate) so the ELF loader (a sibling module) can pull DATA
     /// frames through the SAME audited shim and keep the DATA/PT split intact.
     pub(crate) fn allocate_data_frame(&mut self) -> Option<x86_64::structures::paging::PhysFrame> {
         self.inner.allocate_frame()
     }
-    /// M2-1 SLICE-4d: pub(crate) so the ELF loader's map-fail rollback can free a DATA
+    /// pub(crate) so the ELF loader's map-fail rollback can free a DATA
     /// frame through the shim (never perturbs the recorded `pt_frames`).
     pub(crate) fn deallocate_frame(&mut self, frame: x86_64::structures::paging::PhysFrame) {
         self.inner.deallocate_frame(frame);
     }
-    /// M2-1 SLICE-4d: consume the recorder and return the recorded PT/PD/PDPT frame
+    /// Consume the recorder and return the recorded PT/PD/PDPT frame
     /// identities. A cross-module accessor (the `pt_frames` field stays private) so the
     /// ELF loader can fold the recorded frames into ElfLoadResult without touching the
     /// field directly. Call ONLY on the Ok path — every helper frees its own DATA frames
@@ -3498,7 +3497,7 @@ unsafe impl x86_64::structures::paging::FrameAllocator<x86_64::structures::pagin
     }
 }
 
-/// M2-1 SLICE-4b: regression guard for the LOAD-BEARING DATA/PT split in
+/// Regression guard for the LOAD-BEARING DATA/PT split in
 /// `RecordingFrameAllocator`. The inherent `allocate_data_frame` must NOT record (heap /
 /// ELF-segment / stack DATA pages are not page-table kmem), while the trait
 /// `allocate_frame` (the path `map_page` pulls for intermediate tables) MUST record by
@@ -3542,7 +3541,7 @@ pub fn run_recording_frame_allocator_split_self_test() {
 #[cfg(feature = "syscall_test")]
 pub(super) const POPULATE_REPORT_PAGES: usize = 16384;
 
-/// R192-RES-2 test knob: once armed, the next population of exactly this many
+/// test knob: once armed, the next population of exactly this many
 /// pages fails the data-frame allocation of its last page. That allocation
 /// stages the last, three-page chunk, so the guest drives a rollback of the
 /// 16384 pages mapped by the 256 chunks before it.
@@ -3552,7 +3551,7 @@ pub const POPULATE_FAULT_PROBE_PAGES: usize = 16384 + 3;
 #[cfg(feature = "syscall_test")]
 pub(super) static POPULATE_FAULT_PROBE_ARMED: AtomicBool = AtomicBool::new(false);
 
-/// R192-RES-2 test knob: once armed, the first population of
+/// test knob: once armed, the first population of
 /// [`POPULATE_FAULT_PROBE_PAGES`] pages after the fault probe fired stages no
 /// spare page tables, so every table it needs goes through `map_hold`'s
 /// starvation path.
@@ -3567,7 +3566,7 @@ pub fn arm_populate_fault_probe() {
     POPULATE_STARVE_PROBE_ARMED.store(true, AtomicOrdering::Release);
 }
 
-/// Page-table frames staged for one chunk. Its 64 pages cross at
+/// page-table frames staged for one chunk. Its 64 pages cross at
 /// most one 2 MiB, one 1 GiB and one 512 GiB boundary, so `map_page` builds at
 /// most two new PTs, two PDs and two PDPTs for it.
 pub(super) const POPULATE_TABLE_POOL: usize = 6;
@@ -3817,7 +3816,7 @@ impl crate::populate::PopulateBackend for EagerPopulator {
         #[cfg(feature = "syscall_test")]
         {
             if self.fail_at == Some(self.allocated) {
-                // ST-K2-P2(d): a re-armed failure may pause here first.
+                // A re-armed failure may pause here first.
                 crate::fork::shared_fault_test::before_population_failure();
                 return None;
             }
@@ -4061,7 +4060,7 @@ pub(super) enum MapHold {
 /// `map_to` links it (LEAD-PT-ZERO-LINK-1).
 pub(super) struct StagedTables<'a> {
     pub(super) pool: &'a mut [Option<x86_64::structures::paging::PhysFrame>],
-    /// Slots before this index are spent (O(1) per frame for the
+    /// Slots before this index are spent (R192-RES-2a: O(1) per frame for the
     /// relocation's pool of hundreds).
     pub(super) next: usize,
     pub(super) recorded: &'a mut Vec<x86_64::structures::paging::PhysFrame>,
@@ -4204,7 +4203,7 @@ impl Drop for FailedPopulate {
     }
 }
 
-/// M0-7 slice 2 (SLICE 1): resolve an AUTO-selected (`addr==0`) mmap base so it SKIPS the
+/// (SLICE 1): resolve an AUTO-selected (`addr==0`) mmap base so it SKIPS the
 /// reserved stack window instead of failing inside it. If `[candidate, candidate+length)`
 /// intersects `[win_start, win_end)`, advance to `win_end` (the tail gap above the window);
 /// otherwise keep the candidate. Pure → the boot self-test pins it without a live process.
@@ -4288,7 +4287,7 @@ pub(super) fn auto_mmap_base(
         .ok_or(SyscallError::EINVAL)?
         & !0xfff;
     let candidate = candidate.max(crate::usercopy::MMAP_MIN_ADDR);
-    // M0-7 slice 2 (SLICE 1): auto-placement must SKIP the reserved stack window,
+    // (SLICE 1): auto-placement must SKIP the reserved stack window,
     // not fail INSIDE it. A single large PROT_NONE reservation (no RAM, no cgroup
     // charge) can advance next_mmap_addr up to the window base in ONE VMA (Codex
     // impl-diff: reachable, not the theoretical 128-TiB case), so without this a
@@ -4321,10 +4320,10 @@ pub(super) fn check_mmap_range(
         return Err(MmapRangeError::BelowMin);
     }
 
-    // M0-7 slice 2 (SLICE 1): the reserved user-stack window [stack_base,
+    // (SLICE 1): the reserved user-stack window [stack_base,
     // USER_STACK_TOP) (guard-INCLUSIVE) is the "third door": USER_SPACE_TOP lies
     // 0x2000 ABOVE it, and the stack is NEVER in `mmap_regions` (that would
-    // make free_address_space/munmap double-free it). A mapping there
+    // make free_address_space/munmap double-free it, R123-1). A mapping there
     // would alias the stack. Half-open intersection with a fixed VA range
     // (TOCTOU-free); the automatic candidate has already skipped it.
     let (win_start, win_end) = crate::elf_loader::user_mapping_reserved_window();
@@ -4379,7 +4378,7 @@ pub(super) fn check_mmap_range(
         return Err(MmapRangeError::Occupied);
     }
 
-    // R192-2 FIX (D0-ISO-1) + LEAD-MMAP-OWN-1: nothing in mmap_regions records
+    // + LEAD-MMAP-OWN-1: nothing in mmap_regions records
     // the ELF image or the committed heap. A VMA over either would let
     // munmap/mprotect/mremap/exit treat those pages as this mapping's (a
     // PROT_NONE reservation followed by munmap removed the task's own text). The
@@ -4391,7 +4390,7 @@ pub(super) fn check_mmap_range(
     Ok(end)
 }
 
-/// M0-7 slice 2 (SLICE 1) self-test: pin the third-door stack-window exclusion logic used
+/// (SLICE 1) self-test: pin the third-door stack-window exclusion logic used
 /// by `sys_mmap` (half-open `[base,end)` intersection) and `sys_brk` (`page_align_up(addr)
 /// > window_start`). PURE — it exercises the SAME `user_stack_window()` const + the SAME
 /// `page_align_up` the live paths use, so it cannot pass while the runtime checks drift
@@ -4930,7 +4929,7 @@ pub(super) fn sys_mmap(
     }
 
     // Pure flag pre-parse (no side effects). The LSM hook runs FIRST below so
-    // R29-3 policy audit records still fire before rejecting unsupported flags.
+    // policy audit records still fire before rejecting unsupported flags.
     let shape_res = validate_mmap_flags(flags);
 
     // Acquire a fresh credential read guard under Process
@@ -5063,14 +5062,14 @@ pub(super) fn sys_mmap(
         page_flags |= PageTableFlags::NO_EXECUTE;
     }
 
-    // R121-4 FIX (was R65-9): Three-phase mmap to respect documented lock
+    // Three-phase mmap to respect documented lock
     // ordering (PT_LOCK before Process::inner in lock_ordering.rs) while still
     // preventing address-space races.
     //
     // Phase 1 (Process lock): select/validate address, reserve in mmap_regions
     //   with a PENDING_MAP flag so concurrent mmap/munmap see it as occupied.
     // Phase 2 (no Process lock): populate through EagerPopulator, whose bounded
-    //   with_current_manager holds acquire PT_LOCK.
+    //   with_current_manager() holds acquire PT_LOCK.
     // Phase 3 (Process lock): commit (clear pending flag), or rollback on failure.
     let arm = if shape.fixed {
         MmapArm::Fixed
@@ -5091,7 +5090,7 @@ pub(super) fn sys_mmap(
         evict_map_fixed_overlaps(&process, pid, addr, length_aligned)?;
     }
 
-    // D3-ARC-MM-SHARED: Phase 1 operates on shared MmState via mm Arc.
+    // Phase 1 operates on shared MmState via mm Arc.
     let (base, end, update_next, cgroup_id, old_next_mmap_addr, mm_arc, shared_region, lock_future) = {
         let mut proc = match held_proc.take() {
             Some(guard) => guard,
@@ -5105,7 +5104,7 @@ pub(super) fn sys_mmap(
             return Err(SyscallError::EAGAIN);
         }
 
-        // Enforce RLIMIT_AS when finite (explicit overcommit boundary).
+        // Enforce RLIMIT_AS when finite (N3.2a explicit overcommit boundary).
         let rlim_as = proc.rlimits[crate::process::RLIMIT_AS].rlim_cur;
         if rlim_as != crate::process::RLIM_INFINITY {
             let current_as = mm
@@ -5123,7 +5122,7 @@ pub(super) fn sys_mmap(
         // checked before placement for every arm, as Linux checks map_count
         // before choosing the address.
         if mm.mmap_regions.len() >= MAX_MAP_COUNT {
-            // Permanent debug-build site tag (E1). No addresses,
+            // Phase D: permanent debug-build site tag (E1). No addresses,
             // no data beyond the requested size — R159-17 gating style.
             #[cfg(debug_assertions)]
             kprintln!(
@@ -5248,7 +5247,7 @@ pub(super) fn sys_mmap(
 
         // Charge cgroup memory BEFORE inserting PENDING_MAP entry.
         if !is_prot_none && !is_shared {
-            // Bind the error so the E2 tag names the variant;
+            // Phase D: bind the error so the E2 tag names the variant;
             // the early-return semantics are unchanged.
             if let Err(_charge_err) =
                 cgroup::try_charge_memory(proc.cgroup_id, length_aligned as u64)
@@ -5294,7 +5293,7 @@ pub(super) fn sys_mmap(
             }
             drop(shared_region);
             mm.reclaim_empty_shared_fault_pt_capacity();
-            // Site tag (E3) — Phase-1 VMA-map heap admission.
+            // Phase D: site tag (E3) — Phase-1 VMA-map heap admission.
             #[cfg(debug_assertions)]
             kprintln!(
                 "[ST-K3] mmap ENOMEM site=E3 stage=phase1_admission len={} regions={}",
@@ -5373,7 +5372,7 @@ pub(super) fn sys_mmap(
             // PENDING_MAP marker makes concurrent munmap/mprotect/fork bail), so
             // this is an in-place replace that never allocates; map_err keeps the
             // path total even in the impossible-realloc case.
-            // Site tag (E4) — annotated-unreachable; the tag
+            // Phase D: site tag (E4) — annotated-unreachable; the tag
             // exists to FALSIFY that annotation if it ever fires.
             mm.mmap_regions
                 .try_insert(base, len_with_flags)
@@ -5390,7 +5389,7 @@ pub(super) fn sys_mmap(
             }
         }
 
-        // D3-ARC-MM-SHARED: sync_vm_siblings_add_mmap is no longer needed — all
+        // sync_vm_siblings_add_mmap is no longer needed — all
         // CLONE_VM siblings share the same MmState via Arc<Mutex<MmState>>.
 
         // Gate address-revealing log behind debug_assertions.
@@ -5414,10 +5413,10 @@ pub(super) fn sys_mmap(
     // zeroed with no lock held, at most POPULATE_CHUNK_PAGES pages are mapped
     // per PT_LOCK hold, and a fatal signal between chunks aborts the call. A
     // failure unmaps the range again and hands its tables to the error arm.
-    // J2-9 / R171-CG1x0: on success the populator yields the IDENTITIES of the
+    // On success the populator yields the IDENTITIES of the
     // page-table frames it built, charged and ledgered in Phase 3 after PT_LOCK
     // is dropped (never a cgroup charge under PT_LOCK).
-    // Shared-anonymous mappings are demand-paged. The VMA and side
+    // shared-anonymous mappings are demand-paged. The VMA and side
     // map were committed in Phase 1; leaf PTEs stay absent until a first
     // access invokes `handle_shared_page_fault`.
     let (pt_frames, shared_file_pages) = if let Some(ref fr) = file_region {
@@ -5494,14 +5493,14 @@ pub(super) fn sys_mmap(
             EagerPopulator::new("mmap", &process, base, length_aligned / 0x1000, page_flags).run()
         };
 
-        // F.2 Cgroup: If mapping fails, rollback the memory charge and Phase 1
+        // Cgroup: If mapping fails, rollback the memory charge and Phase 1
         // reservation to maintain correct accounting.
         // Remove reservation under process lock AND capture current
         // cgroup_id, then uncharge with the fresh id. The cached cgroup_id from
         // Phase 1 may be stale if cgroup migration occurred during PT operations.
         match map_result {
             Err(failed) => {
-                // Site tags. E5 is data-frame exhaustion (including
+                // Phase D: site tags. E5 is data-frame exhaustion (including
                 // the free-frame precheck), E6 page-table material.
                 #[cfg(debug_assertions)]
                 match failed.error {
@@ -5543,14 +5542,14 @@ pub(super) fn sys_mmap(
         }
     };
 
-    // R171-CG1x0 FIX (SLICE-0): the page-table-frame charge is exactly the
+    // The page-table-frame charge is exactly the
     // number of recorded PT/PD/PDPT frame identities — `RecordingFrameAllocator`
     // records only the frames `map_to` pulled for intermediate tables; the leaf
     // DATA frame went through `allocate_data_frame` (unrecorded). No data-page
     // subtraction is needed (the count is already PT-only, by identity).
     let pt_bytes = (pt_frames.len() as u64).saturating_mul(0x1000);
 
-    // Commit the reservation (clear PENDING_MAP) AND record the
+    // Phase 3: Commit the reservation (clear PENDING_MAP) AND record the
     // page-table-frame kmem in the SAME Process-lock critical section. Doing both
     // under the Process lock — the sanctioned Process → MmState → cgroup order,
     // exactly like the Phase-1 DATA charge at the top of this fn — makes this
@@ -5559,7 +5558,7 @@ pub(super) fn sys_mmap(
     // forced pt charge and the pt_charged_bytes mirror land atomically w.r.t.
     // migration, and no transient mirror field is needed.
     //
-    // J2-9: the pt charge is a SOFT / forced charge (charge_memory_forced), NOT a
+    // The pt charge is a SOFT / forced charge (charge_memory_forced), NOT a
     // hard try_charge_memory. The page-table-frame count is knowable only AFTER
     // map_to has run (IM-14: "delta known only after the mutation ⇒ soft cap"),
     // and by then the frames physically exist. A hard reject here would have to
@@ -5591,7 +5590,7 @@ pub(super) fn sys_mmap(
         let mut mm = mm_arc.lock();
         // next-phase #11: `base` is still present from Phase 1 (PENDING_MAP), so
         // this is an in-place replace clearing the flag — no allocation.
-        // Site tag (E8) — the Phase-3 commit `?` has NO rollback
+        // Phase D: site tag (E8) — the Phase-3 commit `?` has NO rollback
         // (PENDING entry, cgroup charge, next_mmap_addr, and mapped frames all
         // survive an error here); annotated-unreachable, and the tag exists to
         // falsify that annotation — if it EVER fires, the stuck-PENDING entry
@@ -5624,11 +5623,11 @@ pub(super) fn sys_mmap(
         if mm.next_mmap_addr < end {
             mm.next_mmap_addr = end;
         }
-        // J2-9: record the page-table-frame kmem (forced soft charge) under this
+        // Record the page-table-frame kmem (forced soft charge) under this
         // same Process lock so the cgroup counter and the per-AS mirror move
         // together and stay consistent with proc.cgroup_id (migration-atomic).
         //
-        // R171-CG1x0 FIX (SLICE-0): BEFORE charging, record each PT frame's
+        // BEFORE charging, record each PT frame's
         // physical identity in the per-AS provenance ledger so a later munmap-prune
         // uncharges a reclaimed frame IFF this mmap charged it — defeating the
         // cross-origin memory.max bypass. The ledger insert runs under THIS same
@@ -5689,7 +5688,7 @@ pub(super) fn sys_mmap(
         }
     }
 
-    // D3-ARC-MM-SHARED: sync_vm_siblings_add_mmap is no longer needed — all
+    // sync_vm_siblings_add_mmap is no longer needed — all
     // The side-map owns the committed Arc; release this phase-local handle so
     // unmap/exit can observe the precise last-owner transition.
     drop(shared_region);
@@ -5753,14 +5752,14 @@ pub(super) fn sys_munmap(
     // 对齐到页边界（使用 checked_add 防止整数溢出）
     let length_aligned = length.checked_add(0xfff).ok_or(SyscallError::EINVAL)? & !0xfff;
 
-    // R121-4 FIX (was R65-9): Three-phase munmap to respect documented lock
+    // Three-phase munmap to respect documented lock
     // ordering while preventing concurrent munmap double-free.
     //
     // Phase 1 (Process lock): validate region, mark as PENDING_UNMAP so
     //   concurrent mmap/munmap can't race the PT operations.
     // Phase 2 (no Process lock): perform PT unmap via with_current_manager().
     // Phase 3 (Process lock): remove PCB record and uncharge cgroup.
-    // D3-ARC-MM-SHARED: Phase 1 operates on shared MmState via mm Arc.
+    // Phase 1 operates on shared MmState via mm Arc.
     let (recorded_length, committed_flags, mm_arc) = {
         let mut proc = process.lock();
         let mm_arc: Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>> =
@@ -5796,7 +5795,7 @@ pub(super) fn sys_munmap(
             return Err(SyscallError::EINVAL);
         }
 
-        // Use lsm_process_ctx_from instead of ProcessCtx::from_current
+        // Use lsm_process_ctx_from() instead of ProcessCtx::from_current()
         // to avoid deadlock. Skip credential RwLock when the active LSM policy is
         // the built-in PermissivePolicy no-op.
         if !lsm::is_permissive_noop() {
@@ -5847,7 +5846,7 @@ pub(super) fn sys_munmap(
     // (~512-entry stack return), `free_batch` stack array, and `Vec<PhysFrame>`
     // heap allocation for pruned PT/PD frames, while executing ONE 4-level walk
     // (`unmap_single_user_page_and_prune_no_flush`) and preserving 100% of
-    // ST-K2-P2(b) cross-CPU TLB shootdown, R171-CG1x0 free-after-remove PT
+    // cross-CPU TLB shootdown, R171-CG1x0 free-after-remove PT
     // ledger accounting, and S2 data-frame scrubbing.
     if length_aligned == 0x1000 {
         use x86_64::structures::paging::PhysFrame;
@@ -6010,7 +6009,7 @@ pub(super) fn sys_munmap(
     }
 
     // 使用基于当前 CR3 的页表管理器进行取消映射
-    // R23-3 / R159-1 / Issue #109 §1.1 (H1) + R171-CG1x0 FIX (SLICE-0):
+    // Issue #109 §1.1:
     // Clear all leaf PTEs (batched per 2 MiB PT, zero per-page invlpg) and
     // detach any now-empty PT/PD tables under PT_LOCK, perform ONE combined
     // cross-CPU TLB/paging-structure shootdown BEFORE dropping PT_LOCK, then
@@ -6115,7 +6114,7 @@ pub(super) fn sys_munmap(
                     // and detached table must be invalidated across all participating CPUs
                     // BEFORE releasing PAGE_REF_COUNT or dropping any Phase-3 pin.
                     if removed_leaf || pruned_any {
-                        // ST-K2-P2(b): the remote-holder oracle pauses here, holding
+                        // The remote-holder oracle pauses here, holding
                         // the AS PT lock, until a sibling's IF=0 shared fault is spinning.
                         #[cfg(feature = "syscall_test")]
                         if chunk_off == 0 {
@@ -6218,7 +6217,7 @@ pub(super) fn sys_munmap(
         }
     }
 
-    // R171-CG1x0 FIX (SLICE-0): a leak-safe carrier for the reclaimed PT/PD
+    // A leak-safe carrier for the reclaimed PT/PD
     // table frames. The frames are published to the buddy ONLY after Phase 3 removes
     // them from the per-AS ledger (free-after-remove). On any early-return/panic
     // before the explicit drain, Drop frees them so a carried frame can never leak.
@@ -6242,11 +6241,11 @@ pub(super) fn sys_munmap(
         drained: false,
     };
     let (shared_region_to_drop, file_region_to_drop) = {
-        // D3-ARC-MM-SHARED + R145-1 + R171-CG1x0 FIX (SLICE-0): folded Phase 3 —
+        // Folded Phase 3 —
         // ONE Process→MmState critical section (canonical order, matching sys_mmap
         // Phase 3) so the region removal, the DATA uncharge, AND the per-AS PT-ledger
         // reconcile all land atomically w.r.t. cgroup migration (which snapshots
-        // compute_cgroup_charged_bytes under the Process lock). The cgroup
+        // compute_cgroup_charged_bytes under the Process lock, R155-5). The cgroup
         // uncharges run here with PT_LOCK already dropped — lock_ordering sanctions
         // cgroup helpers under the Process lock; never under PT_LOCK.
         let proc = process.lock();
@@ -6316,7 +6315,7 @@ pub(super) fn sys_munmap(
         (shared_region, file_region)
     };
 
-    // R171-CG1x0 FIX (SLICE-0): NOW publish the reclaimed table frames to the
+    // NOW publish the reclaimed table frames to the
     // buddy — STRICTLY AFTER the ledger removal above. In the window a frame becomes
     // buddy-reusable it is already gone from the ledger and from pt_charged_bytes, so
     // a concurrent re-allocator that obtains it re-records it fresh (mmap Phase-3
@@ -6466,11 +6465,11 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
         return Err(SyscallError::EINVAL);
     }
 
-    // Mprotect is the THIRD page-permission door. brk (sys_brk) and mmap
+    // mprotect is the THIRD page-permission door. brk (sys_brk) and mmap
     // (sys_mmap) both consume `user_stack_window()` to bar the reserved user-stack window
     // [stack_base, USER_STACK_TOP) (guard-INCLUSIVE), but mprotect did NOT — its only stack
     // protection was INCIDENTAL: the stack is mapped directly and intentionally never
-    // inserted into mmap_regions (double-free avoidance), so the Phase-0 coverage
+    // inserted into mmap_regions (R123-1 double-free avoidance), so the Phase-0 coverage
     // loop below happens to hit coverage<end -> ENOMEM. That is an emergent side effect of
     // two unrelated invariants, not an architectural guarantee — a future coverage
     // relaxation, or any non-stack mmap_regions entry overlapping the window, would let
@@ -6508,7 +6507,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
     let pid = crate::process::current_pid_on_cpu(cpu).ok_or(SyscallError::ESRCH)?;
     let is_target_prot_none = prot == PROT_NONE;
 
-    // Fast zero-heap single-4K private anonymous VMA path.
+    // Perf Phase 7: Fast zero-heap single-4K private anonymous VMA path.
     // Preserves canonical lock order (`Process -> MmState -> AS_PT_LOCKS`),
     // CoW read-only reconciliation, and exact single-page TLB flush.
     if !is_target_prot_none && len_aligned == 0x1000 {
@@ -6595,11 +6594,11 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
 
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
 
-    // Under process lock, classify each mmap_regions entry in
+    // Phase 0: Under process lock, classify each mmap_regions entry in
     // [addr, end) by its current PROT_NONE status.  This determines whether
     // we need frame allocation (PROT_NONE → real) or frame deallocation
     // (real → PROT_NONE).
-    // D3-ARC-MM-SHARED: Phase 0 operates on shared MmState via mm Arc.
+    // Phase 0 operates on shared MmState via mm Arc.
     let (prot_none_regions, real_regions, mm_arc) = {
         let proc = process.lock();
         let mm_arc: Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>> =
@@ -6838,7 +6837,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
         (prot_none_regions, real_regions, mm_arc)
     };
 
-    // D3-ARC-MM-SHARED: sync_vm_siblings_split_region is no longer needed — all
+    // sync_vm_siblings_split_region is no longer needed — all
     // CLONE_VM siblings share the same MmState via Arc<Mutex<MmState>>.
 
     // 构建页表标志
@@ -6864,7 +6863,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
     // Path A — PROT_NONE → real permissions:
     // Allocate frames, charge cgroup, clear PROT_NONE flag.
     //
-    // R146-3 NOTE: If mprotect spans multiple PROT_NONE regions and a later
+    // NOTE: If mprotect spans multiple PROT_NONE regions and a later
     // region fails (cgroup charge exhaustion or frame allocation failure),
     // earlier regions that were successfully committed are NOT rolled back.
     // POSIX mprotect(2) allows indeterminate state on error ("if the call
@@ -6936,7 +6935,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                     }
                     && admit_lazy_anon_overcommit(region_len / 0x1000)
                 {
-                    // Private anonymous PROT_NONE -> real upgrade (e.g.
+                    // Phase 2: Private anonymous PROT_NONE -> real upgrade (e.g.
                     // musl pthread_create's 128 KiB guard+stack mprotect) defers
                     // physical allocation and PTE installation to demand paging,
                     // matching sys_mmap's LAZY_ANON contract while keeping
@@ -6944,7 +6943,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                     // Preserve UNFAULTED ONLY when the PROT_NONE entry was virgin
                     // (never populated): Path B (real -> PROT_NONE) clears
                     // UNFAULTED because empty PT/PD frames may remain for munmap
-                    // to prune and reclaim (SLICE-4e).
+                    // to prune and reclaim (M2-1 SLICE-4e).
                     if mm
                         .reserve_shared_fault_pt(Some((region_base, region_len)))
                         .is_err()
@@ -7009,7 +7008,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             // Step 2: Allocate zeroed/file-backed frames + map pages.
             // Bounded holds, as sys_mmap; the free-frame precheck
             // refuses a region larger than the free frames before allocating.
-            // M2-1 SLICE-4a: the populator records the intermediate PT/PD frames
+            // The populator records the intermediate PT/PD frames
             // map_to builds for this PROT_NONE -> real materialization; they are
             // charged + ledgered at the Step-3 commit, mirroring sys_mmap.
             let mut refreshed_file_eof: Option<u64> = None;
@@ -7116,7 +7115,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             // concurrent munmap that raced before we set the flag — should be
             // impossible with the flag, but defensive), roll back the charge
             // instead of silently re-inserting a ghost entry.
-            // M2-1 SLICE-4a: the PT-frame kmem charge for the frames map_to built
+            // The PT-frame kmem charge for the frames map_to built
             // for this region (frame identity, recorded above by
             // RecordingFrameAllocator). The fold runs in the committing arm below,
             // under BOTH the Process and MmState locks (canonical Process -> MmState
@@ -7154,7 +7153,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                         // Charge is now reflected in mmap_regions.
                         mm.mprotect_pending_bytes =
                             mm.mprotect_pending_bytes.saturating_sub(region_len as u64);
-                        // M2-1 SLICE-4a: charge + ledger the PT-frame kmem this
+                        // Charge + ledger the PT-frame kmem this
                         // PROT_NONE -> real materialization built, under the SAME
                         // Process + MmState hold (migration-atomic). charge_memory_forced
                         // is the SOFT/forced charge (the PT delta is knowable only after
@@ -7196,7 +7195,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                 }
             };
 
-            // D3-ARC-MM-SHARED: sync_vm_siblings_mprotect_flags is no longer
+            // sync_vm_siblings_mprotect_flags is no longer
             // needed — all CLONE_VM siblings share the same MmState.
             let _ = committed; // suppress unused variable warning
         }
@@ -7208,7 +7207,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
     // ---------------------------------------------------------------
     if is_target_prot_none && !real_regions.is_empty() {
         for &(region_base, region_len) in &real_regions {
-            // R168-1 FIX (found during the D2-MMAP-LIFECYCLE Phase 2 re-land
+            // (found during the D2-MMAP-LIFECYCLE Phase 2 re-land
             // audit): Path B demotes a real region to PROT_NONE by unmapping its
             // frames with the shared MmState lock DROPPED for the page-table
             // work. The previous code set NO transient marker over that window,
@@ -7264,7 +7263,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             }
 
             // ---------------------------------------------------------------
-            // M2-1 SLICE-4e (DEFERRED — intentional, NOT an oversight): this
+            // This
             // real -> PROT_NONE demotion deliberately does NOT prune the now-empty
             // intermediate PT/PD tables. The region stays in mmap_regions as
             // PROT_NONE and its tables stay charged in the per-AS ledger; they are
@@ -7275,7 +7274,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             // (charged-but-reserved): never a memory.max bypass and never a leak —
             // reclamation is by page-table-STRUCTURE walk (prune_empty_tables_in_range)
             // + frame-identity reconcile (pt_ledger_reconcile), NOT by mmap_regions
-            // membership. See docs/next-phase-plan.md (SLICE-4e) for the full
+            // membership. See docs/next-phase-plan.md (M2-1 SLICE-4e) for the full
             // 5-path reclamation proof, incl. the forked-child non-authoritative case
             // (pt_ledger_authoritative=false skips the munmap-time debit; the inherited
             // basis rides to wholesale teardown, process.rs free_process_resources).
@@ -7346,7 +7345,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             // PROT_NONE). Because we held the claim across the unmap window, the
             // entry is guaranteed present, still our claim, and unchanged in
             // length. Read cgroup_id under the SAME Process→MmState critical
-            // section as the vm_charged_bytes decrement (pattern) so a
+            // section as the vm_charged_bytes decrement (R146-2 pattern) so a
             // concurrent cgroup migration can never split the decrement from its
             // uncharge target. Write the LIVE entry length, not the
             // stale Phase-0 region_len.
@@ -7599,7 +7598,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
     // Also propagate display-bit updates to CLONE_VM siblings
     // so their /proc/[pid]/maps shows consistent permissions. Collect
     // updated entries and sync after releasing the process lock.
-    // D3-ARC-MM-SHARED: Update display bits directly in shared MmState.
+    // Update display bits directly in shared MmState.
     // sync_vm_siblings_mprotect_flags is no longer needed — all CLONE_VM
     // siblings share the same MmState via Arc<Mutex<MmState>>.
     {
@@ -7615,7 +7614,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
     Ok(0)
 }
 
-/// ST-K2-MREMAP: page flags for frames this call materializes for a grown
+/// Page flags for frames this call materializes for a grown
 /// anonymous tail.  Reconstructed from the committed per-region prot bits, so
 /// the tail matches the rest of the VMA.  A freshly materialized page has
 /// never been shared, so it is plain writable rather than COW — exactly what
@@ -7636,7 +7635,7 @@ pub(super) fn mremap_page_flags(
     page_flags
 }
 
-/// ST-K2-MREMAP: reconstruct a POSIX `prot` word from committed region flags
+/// Reconstruct a POSIX `prot` word from committed region flags
 /// for the LSM destination hook.
 #[inline]
 pub(super) fn mmap_flags_to_prot(committed_flags: usize) -> u32 {
@@ -7653,7 +7652,7 @@ pub(super) fn mmap_flags_to_prot(committed_flags: usize) -> u32 {
     prot
 }
 
-/// ST-K2-MREMAP: the prepared transaction for one `mremap` call.
+/// The prepared transaction for one `mremap` call.
 ///
 /// Built entirely inside ONE `Process → MmState` critical section, so the
 /// source VMA is claimed (`PENDING_UNMAP`) and the destination reserved
@@ -7683,7 +7682,7 @@ pub(super) struct MremapTx {
     pub(super) uncharged_reserve: usize,
 }
 
-/// ST-K2-MREMAP: undo a failed relocation install.
+/// Undo a failed relocation install.
 ///
 /// `installed` counts the relocated pages, mapped in order from `base`.  The
 /// destination range is always built from scratch by this call, so unmapping
@@ -7743,7 +7742,7 @@ pub(super) fn relocation_table_bound(dst: usize, len: usize) -> usize {
     spans(21) + spans(30) + spans(39)
 }
 
-/// Free-list entries a shrink reserves before its hold. A full
+/// free-list entries a shrink reserves before its hold. A full
 /// list is flushed and freed as one batch inside the hold and then reused, so
 /// a shrink of N pages takes about N / 512 range flushes.
 pub(super) const MREMAP_FREE_RESERVE: usize = 512;
@@ -7872,7 +7871,7 @@ pub(super) fn stage_mremap_hold(
 
 /// mremap(2) - remap a virtual memory address
 ///
-/// ST-K2-MREMAP: resizes an anonymous private VMA, relocating it when
+/// Resizes an anonymous private VMA, relocating it when
 /// `MREMAP_MAYMOVE` is given and there is no free address space directly above
 /// the mapping.  See `docs/review/design/st-k2-mremap-anonymous-design.md` for
 /// the transaction, the ownership argument and the fail-closed boundary.
@@ -7979,7 +7978,7 @@ pub(super) fn sys_mremap(
         let committed_flags = entry.flags();
         let prot_none = committed_flags & MMAP_REGION_FLAG_PROT_NONE != 0;
 
-        // R131-2 style: build the LSM subject from the held guard, never via a
+        // style: build the LSM subject from the held guard, never via a
         // pid-keyed lookup that would re-take this lock.
         let ctx = lsm_process_ctx_from(&proc)?;
         if lsm::hook_memory_munmap(&ctx, old_base as u64, old_len as u64).is_err() {
@@ -7987,7 +7986,7 @@ pub(super) fn sys_mremap(
         }
 
         // Is [base, end) free of every other VMA, the user-stack window, the
-        // R172-16 brk-grow reservation, and the user-space bounds?
+        // brk-grow reservation, and the user-space bounds?
         let range_is_free =
             |mm: &crate::process::MmState, base: usize, end: usize| -> Result<bool, SyscallError> {
                 if base < crate::usercopy::MMAP_MIN_ADDR || end > USER_SPACE_TOP {
@@ -8011,7 +8010,7 @@ pub(super) fn sys_mremap(
                         return Ok(false);
                     }
                 }
-                // R192-2 FIX (D0-ISO-1) + LEAD-MMAP-OWN-1: nor may it reach a
+                // + LEAD-MMAP-OWN-1: nor may it reach a
                 // translation no VMA records: the identity map, the ELF image
                 // or the heap (see sys_mmap).
                 if mm::page_table::first_occupied_user_page(
@@ -8107,7 +8106,7 @@ pub(super) fn sys_mremap(
                 return Err(SyscallError::EPERM);
             }
 
-            // R130-1 style bound: the transient peak is the live map plus the
+            // style bound: the transient peak is the live map plus the
             // growth-window reservation (a relocation to a NEW key adds one
             // more slot, so require room for it explicitly).
             if mm.mmap_regions.len() + 1 >= MAX_MAP_COUNT {
@@ -8241,7 +8240,7 @@ pub(super) fn sys_mremap(
     // removal then run in ONE hold: between holds a sibling's COW fault on the
     // still-live source could split it from an already-installed destination
     // PTE.  That hold maps no fresh data frames and allocates nothing:
-    // R192-RES-2a stages its page tables and lists before it
+    // stages its page tables and lists before it
     // (`stage_mremap_hold`).  It is bounded by `old_len`; the syscall_test
     // marker measures it.
     //
@@ -8410,7 +8409,7 @@ pub(super) fn sys_mremap(
                                     let page = Page::containing_address(VirtAddr::new(
                                         (removed_start + offset) as u64,
                                     ));
-                                    // R141-9 shape: a PROT_NONE leaf keeps its frame in
+                                    // shape: a PROT_NONE leaf keeps its frame in
                                     // a non-present entry, so fall back to the raw PTE.
                                     let frame_opt = match manager.unmap_page(page) {
                                         Ok(frame) => Some(frame),
@@ -8460,7 +8459,7 @@ pub(super) fn sys_mremap(
                                                 }
                                             } else {
                                                 if batch.len() == batch.capacity() {
-                                                    // R192-RES-2a + ASTRA-1: full batch:
+                                                    // + ASTRA-1: full batch:
                                                     // flush every page removed so far first,
                                                     // then release refs & free last-ref frames.
                                                     mm::flush_current_as_range(
@@ -8812,7 +8811,7 @@ pub(super) fn sys_mremap(
         coverage::trace_pc(1133); // sys_mremap committed
     }
 
-    // R159-17 style: keep address-revealing detail behind debug_assertions.
+    // style: keep address-revealing detail behind debug_assertions.
     #[cfg(debug_assertions)]
     kprintln!(
         "sys_mremap: pid={}, {} bytes at 0x{:x} -> {} bytes at 0x{:x}",
@@ -8826,7 +8825,7 @@ pub(super) fn sys_mremap(
     Ok(tx.new_base)
 }
 
-/// ST-K2-MREMAP: page-table outcome of a `mremap` Phase 2.
+/// page-table outcome of a `mremap` Phase 2.
 pub(super) struct MremapPhase2 {
     /// Page-table frames this call materialized for a grown tail (charged).
     pub(super) new_pt_frames: vec::Vec<x86_64::structures::paging::PhysFrame>,
@@ -9539,7 +9538,7 @@ pub(super) fn sys_madvise_on_cpu(
         return Err(SyscallError::EINVAL);
     }
 
-    // Fast zero-heap single-4K private anonymous `MADV_DONTNEED` path.
+    // Perf Phase 7: Fast zero-heap single-4K private anonymous `MADV_DONTNEED` path.
     // Preserves canonical lock order (`Process -> MmState -> AS_PT_LOCKS`),
     // single-page TLB flush, PAGE_REF_COUNT release, and lazy-anon accounting.
     if advice == MADV_DONTNEED && len_aligned == 0x1000 {
@@ -9802,7 +9801,7 @@ pub(super) fn sys_madvise_on_cpu(
             }
             continue;
         }
-        // Keep intermediate PT tables charged in the ledger (SLICE-4e):
+        // Keep intermediate PT tables charged in the ledger (M2-1 SLICE-4e):
         // the next zero-fill fault reuses them without PT churn.
         let (removed_leaf_count, _tables) = unmap_vma_pt_range(clip_start, clip_len, false)?;
         let _proc = process.lock();
@@ -10044,7 +10043,7 @@ pub(super) fn sys_mincore(addr: usize, length: usize, vec: *mut u8) -> SyscallRe
         false
     };
 
-    // Validate full range coverage before writing any bytes to `vec`
+    // Phase 1: Validate full range coverage before writing any bytes to `vec`
     // so an unmapped hole / guard page fails atomically with `ENOMEM`, while
     // permitting live user stack, ELF segments, brk, vDSO, and mmap regions.
     {

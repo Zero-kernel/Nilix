@@ -348,7 +348,7 @@ define_syscall_table! {
         (87,  SYS_UNLINK,             Unlink,            "unlink",             strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Promises(P_WPATH),         reason: ""),
         (88,  SYS_SYMLINK,            Symlink,           "symlink",            strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Promises(P_WPATH),         reason: ""),
         (89,  SYS_READLINK,           Readlink,          "readlink",           strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Promises(P_RPATH),         reason: ""),
-        // File attributes (full VFS setattr + LSM hook_file_chmod/hook_file_chown)
+        // File attributes (N2.3: full VFS setattr + LSM hook_file_chmod/hook_file_chown)
         (90,  SYS_CHMOD,              Chmod,             "chmod",              strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Promises(P_FATTR),         reason: ""),
         (91,  SYS_FCHMOD,             Fchmod,            "fchmod",             strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Promises(P_FATTR),         reason: ""),
         (92,  SYS_CHOWN,              Chown,             "chown",              strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Promises(P_FATTR),         reason: ""),
@@ -546,7 +546,7 @@ define_syscall_table! {
         (256, SYS_MIGRATE_PAGES,      MigratePages,      "migrate_pages",      strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         // *at(), namespaces, robust list, modern POSIX
         (257, SYS_OPENAT,             Openat,            "openat",             strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Guarded(P_PATH_ANY),       reason: ""),
-        // General *at VFS family
+        // General *at() VFS family
         (258, SYS_MKDIRAT,            Mkdirat,           "mkdirat",            strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (259, SYS_MKNODAT,            Mknodat,           "mknodat",            strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (260, SYS_FCHOWNAT,           Fchownat,          "fchownat",           strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
@@ -617,7 +617,7 @@ define_syscall_table! {
         (319, SYS_MEMFD_CREATE,       MemfdCreate,       "memfd_create",       strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         // kexec_file_load (320)
         (320, SYS_KEXEC_FILE_LOAD,    KexecFileLoad,     "kexec_file_load",    strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
-        // EBPF (321) and userfaultfd (323)
+        // eBPF (321) and userfaultfd (323)
         (321, SYS_BPF,                Bpf,               "bpf",                strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (322, SYS_EXECVEAT,           Execveat,          "execveat",           strict: false, drop_proc: true,  status: Dispatched,            pledge: PledgePolicy::PrivateNeverPledged,       reason: ""),
         (323, SYS_USERFAULTFD,        Userfaultfd,       "userfaultfd",        strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),

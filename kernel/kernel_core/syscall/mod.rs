@@ -43,10 +43,10 @@ extern crate cap;
 // Security RNG for cryptographically secure random number generation
 use security::rng;
 
-// G.1 Observability: Per-CPU counter integration
+// Observability: Per-CPU counter integration
 use trace::counters::{increment_counter, increment_counter_on_cpu, TraceCounter};
 
-// G.3 Compliance: Hardening profiles and FIPS mode
+// Compliance: Hardening profiles and FIPS mode
 extern crate compliance;
 extern crate livepatch;
 
@@ -272,7 +272,7 @@ pub enum SyscallNumber {
     GetPPid = 110,       // 获取父进程ID
     SetTidAddress = 218, // 设置 clear_child_tid
     SetRobustList = 273, // 设置 robust_list
-    GetRobustList = 274, // GAP-5 G8: 读取 robust_list
+    GetRobustList = 274, // G8: 读取 robust_list
     Kill = 62,           // 发送信号
 
     // 文件I/O
@@ -369,9 +369,9 @@ pub enum SyscallError {
     EOPNOTSUPP = -95,      // 操作不支持
     ECONNABORTED = -103,   // 连接被中止 (accept on closed listener)
     ENOBUFS = -105,        // No network buffer space available
-    // E.4 PI: Robust futex error
-    EOWNERDEAD = -130, // E.4 PI: Robust futex - 锁持有者已退出
-    EDEADLK = -35,     // GAP-5 PI parity: FUTEX_LOCK_PI on a lock the caller owns
+    // PI: Robust futex error
+    EOWNERDEAD = -130, // PI: Robust futex - 锁持有者已退出
+    EDEADLK = -35,     // PI parity: FUTEX_LOCK_PI on a lock the caller owns
     // Arithmetic overflow (POSIX value 75)
     EOVERFLOW = -75, // 值溢出 (value too large for data type)
     // Extended attributes (Linux ENODATA / ENOATTR = 61)
@@ -2251,7 +2251,7 @@ pub extern "C" fn syscall_dispatcher_tier1_or_full(
         }
     }
 
-    // G.1: Count every syscall entry (per-CPU, lock-free, IRQ-safe)
+    // Count every syscall entry (per-CPU, lock-free, IRQ-safe)
     increment_counter_on_cpu(cpu, TraceCounter::SyscallEntry, 1);
     syscall_dispatcher_full(cpu, syscall_num, arg0, arg1, arg2, arg3, arg4, arg5)
 }
@@ -2268,7 +2268,7 @@ fn syscall_dispatcher_full(
     mut arg4: u64,
     mut arg5: u64,
 ) -> i64 {
-    // Early-exit if this thread is marked for death by exit_group.
+    // Early-exit if this thread is marked for death by exit_group().
     // Without this, a pending_kill thread can execute one full syscall before the
     // flag is consumed at the normal syscall-return check point.
     // We use take_pending_process_exit() (which atomically clears the flag) and
@@ -2496,7 +2496,7 @@ fn syscall_dispatcher_full(
             // Release cached ProcessArc before abandoning the syscall stack so
             // reaping can reclaim the PCB allocation and its admission slot.
             drop(entry_proc);
-            // Use centralized terminate_self_and_halt which disables
+            // Use centralized terminate_self_and_halt() which disables
             // interrupts and switches to boot CR3 before halting, preventing timer
             // IRQ UAF on the zombie's stack/CR3.
             crate::process::terminate_group_self_and_halt(pid, 128 + 31);
@@ -2526,7 +2526,7 @@ fn syscall_dispatcher_full(
 
             // Release cached ProcessArc before abandoning the syscall stack.
             drop(entry_proc);
-            // Use centralized terminate_self_and_halt.
+            // Use centralized terminate_self_and_halt().
             crate::process::terminate_group_self_and_halt(pid, 128 + 31);
         }
         seccomp::SeccompAction::Errno(e) => {
@@ -2568,8 +2568,8 @@ fn syscall_dispatcher_full(
         }
     }
 
-    // Fail closed if security context credentials could not be snapshotted
-    // . Defer materializing the 96-byte
+    // Fail closed if security context credentials could not be snapshotted.
+    // Defer materializing the 96-byte
     // `lsm::SyscallCtx` when LSM is in permissive-noop mode.
     let (audit_pid, audit_creds) = match (entry_pid, entry_creds) {
         (Some(pid), Some(creds)) => (pid, creds),
@@ -2628,7 +2628,7 @@ fn syscall_dispatcher_full(
         None
     };
 
-    // GAP-5 exec step 2: the exec a non-leader handed to this leader replaces
+    // exec step 2: the exec a non-leader handed to this leader replaces
     // the call. Release `entry_proc` first because `run_exec_handoff()` can
     // terminate fatally without unwinding this frame.
     if exec_handoff {
@@ -2673,7 +2673,7 @@ fn syscall_dispatcher_full(
             // satisfying M2-1 invariant (b) (shared MmState, zero independent fork charge).
             Sc::Vfork => sys_vfork(),
             Sc::Fork => sys_fork(entry_proc.as_ref()),
-            // Execve is now REAL path-based exec(pathname, argv, envp).
+            // execve is now REAL path-based exec(pathname, argv, envp).
             // arg0 is a pathname pointer (NOT a raw ELF image) — the confused-deputy
             // is gone. Native raw-image spawn moved to sys_spawn_image (517).
             Sc::Execve => sys_execve(
@@ -2681,7 +2681,7 @@ fn syscall_dispatcher_full(
                 arg1 as *const *const u8, // argv
                 arg2 as *const *const u8, // envp
             ),
-            // ST-K3 FIX (wait4 ABI): Linux wait4(pid, wstatus, options, rusage) —
+            // Linux wait4(pid, wstatus, options, rusage) —
             // the pid SELECTOR is arg0 and the status pointer is arg1. The old
             // dispatch passed arg0 (the PID) as the status pointer, so musl's
             // waitpid(pid, &status, 0) hit copy_to_user(pid) = EFAULT on the first
@@ -2707,7 +2707,7 @@ fn syscall_dispatcher_full(
             Sc::Geteuid => sys_geteuid(entry_creds),
             Sc::Getgid => sys_getgid(entry_creds),
             Sc::Getegid => sys_getegid(entry_creds),
-            // Set*id, supplementary groups, and POSIX capabilities.
+            // set*id, supplementary groups, and POSIX capabilities.
             Sc::Setuid => sys_setuid(arg0 as u32),
             Sc::Setgid => sys_setgid(arg0 as u32),
             Sc::Setreuid => sys_setreuid(arg0 as u32, arg1 as u32),
@@ -2740,7 +2740,7 @@ fn syscall_dispatcher_full(
                 sys_get_robust_list(arg0 as i32, arg1 as *mut u64, arg2 as *mut u64)
             }
             Sc::Kill => sys_kill(arg0 as i32, arg1 as i32, entry_proc.as_ref()),
-            // GAP-5 slice 4 G7: thread-directed signals.
+            // thread-directed signals.
             Sc::Tkill => sys_tkill(arg0 as i32, arg1 as i32),
             Sc::Tgkill => sys_tgkill(arg0 as i32, arg1 as i32, arg2 as i32),
             // M0 item 5: signal-handler delivery (sub-slice 1a).
@@ -2790,11 +2790,11 @@ fn syscall_dispatcher_full(
             Sc::RtTgsigqueueinfo => {
                 sys_rt_tgsigqueueinfo(arg0 as i32, arg1 as i32, arg2 as i32, arg3 as *const u8)
             }
-            // F.1: Namespace unshare
+            // Namespace unshare
             Sc::Unshare => sys_unshare(arg0 as u64),
-            // F.1: setns for mount namespace
+            // Setns for mount namespace
             Sc::Setns => sys_setns(arg0 as i32, arg1 as i32),
-            // Mount, umount2, ptrace (P0)
+            // mount, umount2, ptrace (P0)
             Sc::Mount => sys_mount(
                 arg0 as *const u8,
                 arg1 as *const u8,
@@ -3419,7 +3419,7 @@ fn syscall_dispatcher_full(
             Sc::Mknod => sys_mknod(arg0 as *const u8, arg1 as u32, arg2),
             Sc::Statfs => sys_statfs(arg0 as *const u8, arg1 as *mut u8),
             Sc::Fstatfs => sys_fstatfs(arg0 as i32, arg1 as *mut u8),
-            // General *at VFS family
+            // General *at() VFS family
             Sc::Mkdirat => sys_mkdirat(arg0 as i32, arg1 as *const u8, arg2 as u32),
             Sc::Mknodat => sys_mknodat(arg0 as i32, arg1 as *const u8, arg2 as u32, arg3),
             Sc::Fchownat => sys_fchownat(
@@ -3583,7 +3583,7 @@ fn syscall_dispatcher_full(
             Sc::SchedYield => sys_yield(),
             Sc::Getrandom => sys_getrandom(arg0 as *mut u8, arg1 as usize, arg2 as u32),
 
-            // CPU Affinity (SMP Scheduler - syscalls 203/204)
+            // CPU Affinity (E.5 SMP Scheduler - syscalls 203/204)
             Sc::SchedSetaffinity => {
                 sys_sched_setaffinity(arg0 as i32, arg1 as usize, arg2 as *const u8)
             }
@@ -3666,7 +3666,7 @@ fn syscall_dispatcher_full(
                 entry_proc.as_ref(),
             ),
 
-            // F.2 Cgroup v2 syscalls (Zero-OS specific, 500-504, 513, 516)
+            // Cgroup v2 syscalls (Zero-OS specific, 500-504, 513, 516)
             Sc::CgroupCreate => sys_cgroup_create(arg0 as u64, arg1 as u32),
             Sc::CgroupDestroy => sys_cgroup_destroy(arg0 as u64),
             Sc::CgroupAttach => sys_cgroup_attach(arg0 as u64, entry_proc.as_ref()),
@@ -3701,7 +3701,7 @@ fn syscall_dispatcher_full(
             // D3 NETNS-DATAPLANE-CONFIG: Move network device between namespaces
             Sc::MoveNetDevice => sys_move_net_device(arg0 as u32, arg1 as i32),
 
-            // G.3 Compliance syscalls (Zero-OS specific, 505-508)
+            // Compliance syscalls (Zero-OS specific, 505-508)
             Sc::ComplianceStatus => sys_compliance_status(arg0 as *mut ComplianceStatusBuf),
             Sc::FipsEnable => sys_fips_enable(),
             Sc::ComplianceQuery => sys_compliance_query_algo(arg0 as u32),
@@ -3709,7 +3709,7 @@ fn syscall_dispatcher_full(
                 sys_audit_export(arg0 as *mut u8, arg1 as usize, arg2 as u64, arg3 as usize)
             }
 
-            // G.2 Live Patching syscalls (Zero-OS specific, 509-512, 514-515)
+            // Live Patching syscalls (Zero-OS specific, 509-512, 514-515)
             Sc::KpatchLoad => sys_kpatch_load(arg0 as usize, arg1 as usize),
             Sc::KpatchEnable => sys_kpatch_enable(arg0 as u64),
             Sc::KpatchDisable => sys_kpatch_disable(arg0 as u64),
@@ -3727,7 +3727,7 @@ fn syscall_dispatcher_full(
             Sc::KcovDump => sys_kcov_dump(arg0 as usize, arg1 as usize),
             Sc::KcovReset => sys_kcov_reset(),
 
-            // M0-6 poll/select: I/O multiplexing (poll/select/pselect6/ppoll).
+            // poll/select: I/O multiplexing (poll/select/pselect6/ppoll).
             // ppoll/pselect6 timeout args are *mut: raw-Linux writes remaining time
             // back (glibc hides this in a local; man ppoll/pselect6 NOTES).
             Sc::Poll => sys_poll(arg0, arg1, arg2, entry_proc.as_ref()),
@@ -3749,7 +3749,7 @@ fn syscall_dispatcher_full(
                 entry_proc.as_ref(),
             ),
             Sc::Ppoll => sys_ppoll(arg0, arg1, arg2 as *mut u8, arg3, arg4, entry_proc.as_ref()),
-            // Epoll* (Linux x86_64 ABI)
+            // epoll* (Linux x86_64 ABI)
             Sc::EpollCreate => sys_epoll_create(arg0 as i32),
             Sc::EpollCreate1 => sys_epoll_create1(arg0 as u32),
             Sc::EpollCtl => sys_epoll_ctl(
@@ -3784,7 +3784,7 @@ fn syscall_dispatcher_full(
                 arg5 as usize,
                 entry_proc.as_ref(),
             ),
-            // Eventfd*, timerfd_*, signalfd* (Linux x86_64 ABI)
+            // eventfd*, timerfd_*, signalfd* (Linux x86_64 ABI)
             Sc::Eventfd => sys_eventfd(arg0 as u32),
             Sc::Eventfd2 => sys_eventfd2(arg0 as u32, arg1 as u32),
             Sc::TimerfdCreate => sys_timerfd_create(arg0 as i32, arg1 as u32),
@@ -3993,7 +3993,7 @@ fn finish_syscall_tail_raw(
     // check the pending-kill flag here — the earliest safe point where the thread
     // is guaranteed to not be in the middle of a kernel operation.
     //
-    // GAP-5 exec step 2: the same gate runs an exec handed to this leader while
+    // exec step 2: the same gate runs an exec handed to this leader while
     // it was in this call (its wait returned EINTR for it). The exec's result
     // replaces the call's.
     //
@@ -4057,7 +4057,7 @@ fn finish_syscall_tail_raw(
                 }
                 SignalTailStep::Exit(exit_code) => {
                     drop(proc_arc);
-                    // Use centralized terminate_self_and_halt.
+                    // Use centralized terminate_self_and_halt().
                     terminate_self_and_halt(pid, exit_code);
                 }
                 SignalTailStep::ExecHandoff => {
@@ -4137,14 +4137,14 @@ fn finish_syscall_tail_raw(
         rseq_on_syscall_return(pid);
     }
 
-    // G.1: Count successful syscall exit (after all processing complete)
+    // Count successful syscall exit (after all processing complete)
     increment_counter(TraceCounter::SyscallExit, 1);
 
     ret_val
 }
 
 // ============================================================================
-// Seccomp pledge <-> dispatch DIVERGENCE-PREVENTION
+// seccomp pledge <-> dispatch DIVERGENCE-PREVENTION
 //
 // Dispatch, pledge BPF lists, pledge semantic evaluation, and strict-mode
 // filtering all flow from the single table `seccomp::syscall_table::SYSCALL_TABLE`.
@@ -4242,7 +4242,7 @@ pub fn run_pledge_dispatch_parity_self_test() {
     }
 }
 
-/// Machine-check BPF<->semantic agreement + promise non-vacuity.
+/// machine-check BPF<->semantic agreement + promise non-vacuity.
 /// Every BPF-whitelisted syscall must also pass the authoritative semantic gate,
 /// and every list-bearing promise must contribute >=1 syscall (catches a vacuous
 /// promise like the empty UNIX/INET/DNS/PTRACE bits — tracked for a later slice).
@@ -4280,7 +4280,7 @@ pub fn run_pledge_semantic_parity_self_test() {
     }
 }
 
-/// Bind `seccomp::syscall_table::SYSCALL_TABLE` to the real
+/// bind `seccomp::syscall_table::SYSCALL_TABLE` to the real
 /// exhaustive `DispatchedSyscall` match in `syscall_dispatcher`, fixed-errno
 /// stub probes, and the LSM hook census fences.
 #[cfg(test)]
@@ -5055,7 +5055,7 @@ mod extended_syscall_tests {
     }
 
     #[test]
-    fn all_18_p1_ipc_syscalls_dispatched_in_table() {
+    fn all_18_ipc_syscalls_dispatched_in_table() {
         use seccomp::syscall_table::{lookup, DispatchStatus, DispatchedSyscall};
         let expected: &[(u64, &str)] = &[
             (29, "shmget"),

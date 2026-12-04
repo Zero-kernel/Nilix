@@ -172,7 +172,7 @@ impl TestResult {
 
 const SYS_WRITEV: u64 = 20;
 
-/// Write `parts` and a newline with one `writev`, so no other
+/// write `parts` and a newline with one `writev`, so no other
 /// console output can land inside a line the gate matches (the kernel keeps a
 /// console `writev` of up to 256 bytes together). At most seven parts.
 fn println_parts(parts: &[&str]) {
@@ -249,7 +249,7 @@ pub extern "C" fn _start() -> ! {
     // the memory legs: it relies on an unused mmap window and an untouched heap.
     test_identity_map_boundary(&mut results);
 
-    // ST-K2-MREMAP / ST-K2-P2: anonymous memory resize and shared-anonymous
+    // Anonymous memory resize and shared-anonymous
     // behavior. These run last because they fork and consume address space.
     test_mremap_resize(&mut results);
     test_mremap_maymove(&mut results);
@@ -267,7 +267,7 @@ pub extern "C" fn _start() -> ! {
     test_shared_anon_adjacent_pt(&mut results);
     test_shared_anon_migration(&mut results);
 
-    // ST-K3-WAITID: the guest leg for syscall 247. Runs after the memory legs
+    // The guest leg for syscall 247. Runs after the memory legs
     // because it forks; it maps nothing, so it cannot perturb their layout.
     test_waitid(&mut results);
 
@@ -284,31 +284,31 @@ pub extern "C" fn _start() -> ! {
     // child, no task charge and no consumed PID behind.
     test_fork_pids_refusal(&mut results);
 
-    // M0-7 stack guard: a lazy-region touch demand-grows, a guard-page touch
+    // stack guard: a lazy-region touch demand-grows, a guard-page touch
     // kills the toucher with SIGSEGV instead of being mapped.
     test_user_stack_guard(&mut results);
 
-    // GAP-5 slice 4 G3: the exit-time clear of a CLONE_CHILD_CLEARTID word
+    // The exit-time clear of a CLONE_CHILD_CLEARTID word
     // that lives in .bss rather than an mmap region.
     test_clone_vm_clear_child_tid(&mut results);
 
-    // GAP-5 slice 4 G7: thread-directed signals (syscalls 200 and 234).
+    // thread-directed signals (syscalls 200 and 234).
     test_tkill_tgkill(&mut results);
 
-    // GAP-5 G8: a timer-interrupt kill beside a user-mode spinner.
+    // G8: a timer-interrupt kill beside a user-mode spinner.
     test_kill_beside_user_spinner(&mut results);
 
-    // GAP-5 slice 4: thread groups.
+    // Thread groups.
     test_thread_group(&mut results);
 
-    // GAP-5 G8: a group's last thread exits beside a user-mode spinner.
+    // G8: a group's last thread exits beside a user-mode spinner.
     test_group_exit_beside_user_spinner(&mut results);
 
-    // GAP-5 slice 4, exec steps 1 and 2: exec from the leader or from any other
+    // slice 4, exec steps 1 and 2: exec from the leader or from any other
     // member ends the other members and runs under the group's PID.
     test_thread_group_exec(&mut results);
 
-    // GAP-5 G8: group-wide wait, children of an exiting thread, getppid of a
+    // G8: group-wide wait, children of an exiting thread, getppid of a
     // thread's child, get_robust_list.
     // Compile-time opt-in for the audit's stochastic reproducer. Normal gates
     // run once; NILIX_G8_REPEATS=300 also tests repeated fork/exit/PID lifetimes.
@@ -321,26 +321,26 @@ pub extern "C" fn _start() -> ! {
         test_thread_group_children(&mut results);
     }
     test_cow_sibling_read(&mut results);
-    // ST-K2-P2(b): a page-table holder and a remote IF=0 shared fault.
+    // A page-table holder and a remote IF=0 shared fault.
     test_shared_fault_remote_holder(&mut results);
-    // ST-K2-P2(c): the last owner of a shared region exits after, or while,
+    // The last owner of a shared region exits after, or while,
     // its parent unmaps it.
     test_shared_final_owner_race(&mut results);
-    // ST-K2-P2(d): private population rollback beside a shared-fault table.
+    // Private population rollback beside a shared-fault table.
     test_private_rollback_reclaim(&mut results);
 
-    // GAP-5 G8: /proc lists group leaders; /proc/<pid>/task lists members.
+    // G8: /proc lists group leaders; /proc/<pid>/task lists members.
     test_proc_thread_listing(&mut results);
 
-    // GAP-5 slice 4: FUTEX_REQUEUE/CMP_REQUEUE and the bitset ops that
+    // FUTEX_REQUEUE/CMP_REQUEUE and the bitset ops that
     // condition variables use.
     test_futex_requeue(&mut results);
 
-    // GAP-5 futex parity: FUTEX_WAKE_OP, a requeue that moves a sleeper,
+    // futex parity: FUTEX_WAKE_OP, a requeue that moves a sleeper,
     // partial bitsets and futex keys shared with a CLONE_VM child.
     test_futex_parity(&mut results);
 
-    // GAP-5 PI parity: PI futexes under the Linux user-word protocol, owner
+    // PI parity: PI futexes under the Linux user-word protocol, owner
     // death and requeue-PI.
     test_futex_pi(&mut results);
 
@@ -374,20 +374,20 @@ pub extern "C" fn _start() -> ! {
     test_brk_cow_shrink(&mut results);
     test_nonzero_user_gs_across_exceptions(&mut results);
     test_console_input_ownership(&mut results);
-    // STRICT-Q S4 & S8: Ring-3 IPC, signal-migration, and namespace-teardown legs.
+    // & S8: Ring-3 IPC, signal-migration, and namespace-teardown legs.
     test_futex_bucket_toctou(&mut results);
     test_pipe_eintr_wake(&mut results);
     test_signal_delivery_blocked_syscall(&mut results);
     test_rapid_signal_migration(&mut results);
     test_namespace_teardown_storm(&mut results);
-    // STRICT-Q S5: Ring-3 concurrent CLONE_VM brk + MAP_FIXED_NOREPLACE leg.
+    // Ring-3 concurrent CLONE_VM brk + MAP_FIXED_NOREPLACE leg.
     test_brk_va_reservation_toctou(&mut results);
-    // STRICT-Q S9: Ring-3 context-switch RIP/RFLAGS, TLS, syscall_active, and FPU IRQ isolation legs.
+    // Ring-3 context-switch RIP/RFLAGS, TLS, syscall_active, and FPU IRQ isolation legs.
     test_context_switch_rip_rflags(&mut results);
     test_tls_isolation(&mut results);
     test_syscall_active_leak(&mut results);
     test_fpu_state_irq_isolation(&mut results);
-    // STRICT-Q S6: Ring-3 CPU affinity, forced migration, load balancing, and SMP work-stealing legs.
+    // Ring-3 CPU affinity, forced migration, load balancing, and SMP work-stealing legs.
     test_cpu_affinity_enforcement(&mut results);
     test_process_migration_safety(&mut results);
     test_scheduler_load_balancing(&mut results);
@@ -400,11 +400,11 @@ pub extern "C" fn _start() -> ! {
     test_n2_5_job_control_sessions_and_wait(&mut results);
     // >256 KiB exec image, >1 MiB PT_LOAD segment, and 1024 fd ceiling.
     test_n2_1_exec_segment_and_fd_ceilings(&mut results);
-    // Set*id, supplementary groups, and capget/capset.
+    // set*id, supplementary groups, and capget/capset.
     test_n2_4_credentials_groups_and_caps(&mut results);
     // /dev/urandom, /dev/tty, /proc/mounts, getrusage, times, sysinfo, priority, getcpu.
     test_n2_7_devices_proc_mounts_and_sysinfo_syscalls(&mut results);
-    // Dirfd/*at family, fchdir, truncate, setattr/chmod/chown/utimensat, hard links, statx, statfs, FIFOs.
+    // dirfd/*at family, fchdir, truncate, setattr/chmod/chown/utimensat, hard links, statx, statfs, FIFOs.
     test_n2_3_vfs_at_setattr_statfs_and_fifo(&mut results);
     // MAP_FIXED replacement (PROT_NONE hole-punch + VMA split), madvise(MADV_DONTNEED), mlock/mlockall.
     test_n3_2a_map_fixed_madvise_mlock(&mut results);
@@ -423,7 +423,7 @@ pub extern "C" fn _start() -> ! {
     test_n4_1_af_unix_socketpair_and_scm_rights(&mut results);
     // Unified wait-key, epoll* (LT/ET/ONESHOT/RDHUP/EXCLUSIVE/nested), and event-driven poll/select.
     test_n4_2_waitkey_epoll_and_event_driven_poll(&mut results);
-    // Eventfd/eventfd2, timerfd_*, and signalfd/signalfd4 wired into WaitKey + epoll/poll.
+    // eventfd/eventfd2, timerfd_*, and signalfd/signalfd4 wired into WaitKey + epoll/poll.
     test_n4_3_eventfd_timerfd_and_signalfd(&mut results);
     // memfd_create+seals, membarrier, rseq (incl. rseq_cs abort on signal), and clone3.
     test_n4_4_memfd_membarrier_rseq_and_clone3(&mut results);
@@ -476,7 +476,7 @@ const R192_ELF_WINDOW_END: usize = 0x60_0000;
 /// mapping; LEAD-KPTI-PML4-1 has its own leg, run last).
 const R192_FREE_HINT: usize = 0x8_0000_0000;
 
-/// R192-1/R192-2, D0-ISO-1 Approach A: the identity map is gone from user
+/// Approach A: the identity map is gone from user
 /// address spaces. Its old addresses fault in usercopy, and the low 4 GiB maps
 /// and grows like any free range, while ordinary user buffers keep working.
 fn test_identity_map_boundary(results: &mut TestResult) {
@@ -1156,7 +1156,7 @@ fn test_getrandom(results: &mut TestResult) {
 }
 
 // ============================================================================
-// ST-K2-MREMAP / ST-K2-P2 guest behavioral oracles
+// Guest behavioral oracles
 //
 // These are exactly the legs no other gate can run: they need a live user
 // address space (a real CR3 plus MmState) AND Ring-3 access to the mappings.
@@ -2107,7 +2107,7 @@ fn test_mremap_charge_symmetry(results: &mut TestResult) {
 }
 
 // ---------------------------------------------------------------------------
-// ST-K3-WAITID guest leg
+// Guest leg
 //
 // The hosted oracle (`st_k3_waitid_oracle_tests`) proves the argument contract
 // and the `siginfo_t` encoder in isolation. Nothing there exercises the parts
@@ -2845,7 +2845,7 @@ fn test_root_init_reparent(results: &mut TestResult) {
 }
 
 // ---------------------------------------------------------------------------
-// GAP-6 W-3/W-4: selective wait against sibling and nested zombies.
+// Selective wait against sibling and nested zombies.
 //
 // A pid-targeted wait publishes the target's global pid as its wake filter, so
 // a sibling's exit must neither satisfy it nor be consumed by it. The same
@@ -2904,7 +2904,7 @@ fn selective_pair(fast_code: u64, slow_code: u64) -> bool {
     slow_ok && fast_ok && drained
 }
 
-/// GAP-6 W-3: read `over_wakes N` from /proc/waitstat.
+/// read `over_wakes N` from /proc/waitstat.
 fn read_wait_over_wakes() -> Option<u64> {
     let path = b"/proc/waitstat\0";
     let fd = unsafe { sys_open(path.as_ptr(), 0, 0) };
@@ -3146,7 +3146,7 @@ fn test_fork_pids_refusal(results: &mut TestResult) {
 }
 
 // ---------------------------------------------------------------------------
-// M0-7 user-stack guard page
+// user-stack guard page
 //
 // The user stack window is fixed (no stack ASLR), so the guard page can be
 // addressed directly instead of provoked by unbounded recursion:
@@ -3258,7 +3258,7 @@ fn test_user_stack_guard(results: &mut TestResult) {
 }
 
 // ---------------------------------------------------------------------------
-// GAP-5 slice 4 G3: CLONE_CHILD_CLEARTID on a `.bss` word.
+// CLONE_CHILD_CLEARTID on a `.bss` word.
 //
 // The exit-time clear used to run only when the tid word lay inside an mmap
 // region, so a word in `.bss`/`.data` or on a stack kept the child's tid after
@@ -3533,7 +3533,7 @@ fn test_clone_vm_clear_child_tid(results: &mut TestResult) {
 }
 
 // ---------------------------------------------------------------------------
-// GAP-5 slice 4 G7: thread-directed signals. Without CLONE_THREAD every task
+// thread-directed signals. Without CLONE_THREAD every task
 // is its own group, so these legs pin the argument contract and that a
 // tkill reaches exactly the named task.
 // ---------------------------------------------------------------------------
@@ -3623,7 +3623,7 @@ fn spin_in_user_mode() -> ! {
     }
 }
 
-/// GAP-5 G8: a task killed at a timer interrupt is ended by a deferred drain
+/// G8: a task killed at a timer interrupt is ended by a deferred drain
 /// that runs only in process context. On one CPU the victim's handoff must not
 /// go straight to a bystander that never enters the kernel, or the waiting
 /// parent is never woken.
@@ -3663,7 +3663,7 @@ fn test_kill_beside_user_spinner(results: &mut TestResult) {
 }
 
 // ---------------------------------------------------------------------------
-// GAP-5 slice 4 step 7 (thread preview): CLONE_VM|CLONE_SIGHAND|CLONE_THREAD.
+// step 7 (thread preview): CLONE_VM|CLONE_SIGHAND|CLONE_THREAD.
 // Each leg runs in a forked child that hosts the thread group, so a thread
 // defect cannot take this PID 1 down. The parent can reap a group leader only
 // after every other member was auto-reaped (G1), so each successful reap also
@@ -3850,7 +3850,7 @@ const MAP_FIXED: u64 = 0x10;
 const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
 const EEXIST: i32 = 17;
 /// Below the randomized automatic base (64 GiB) and clear of the other legs'
-/// fixed addresses (probes below 4 GiB, its free hint at 32 GiB).
+/// fixed addresses (R192 probes below 4 GiB, its free hint at 32 GiB).
 const PLACEMENT_BASE: usize = 0x4_0000_0000;
 const PLACEMENT_USER_TOP: usize = 0x0000_8000_0000_0000;
 const PLACEMENT_MIN_ADDR: usize = 0x1_0000;
@@ -5337,7 +5337,7 @@ unsafe fn n3_3_dynamic_elf_pt_interp_inner() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// N3.4 Ring-3 oracle: verifies userspace ASLR (stack, PIE, PT_INTERP, vDSO,
+/// Ring-3 oracle: verifies userspace ASLR (stack, PIE, PT_INTERP, vDSO,
 /// and mmap randomization across independent `execve` runs) and vDSO
 /// (`AT_SYSINFO_EHDR` ELF64 header, zero-syscall `clock_gettime`/`gettimeofday`/
 /// `time`/`getcpu`, monotonic consistency vs kernel syscall, read-only `vvar`/
@@ -7021,7 +7021,7 @@ fn group_late_exit_leg() -> ! {
     unsafe { raw_exit(SYS_EXIT, GROUP_LATE_EXIT_CODE) }
 }
 
-/// GAP-5 G8: an exited non-leader thread is reaped by a deferred drain that
+/// G8: an exited non-leader thread is reaped by a deferred drain that
 /// runs only in process context, and its group is reported to the parent only
 /// then. On one CPU the thread's last switch must not go straight to a
 /// bystander that never enters the kernel.
@@ -7068,7 +7068,7 @@ fn test_group_exit_beside_user_spinner(results: &mut TestResult) {
 }
 
 // ---------------------------------------------------------------------------
-// GAP-5 G8: procfs thread listing. A forked host with one extra CLONE_THREAD
+// G8: procfs thread listing. A forked host with one extra CLONE_THREAD
 // member checks that /proc lists the host but not the thread, that the thread
 // id still resolves, that /proc/<host>/task lists exactly the host and the
 // thread (leader first), and that the thread's task status names the host as
@@ -7330,7 +7330,7 @@ fn test_proc_thread_listing(results: &mut TestResult) {
 }
 
 // ---------------------------------------------------------------------------
-// GAP-5 exec from a thread group (Linux de_thread). Step 1: exec from the
+// exec from a thread group (Linux de_thread). Step 1: exec from the
 // leader ends every other member first, then replaces the image. Step 2: exec
 // from any other member is handed to the leader, which runs it under the
 // group's PID wherever it is (blocked in FUTEX_WAIT, spinning in user mode,
@@ -7675,7 +7675,7 @@ fn test_thread_group_exec(results: &mut TestResult) {
 }
 
 // ---------------------------------------------------------------------------
-// GAP-5 G8: a multi-threaded process's children belong to the process. Any
+// G8: a multi-threaded process's children belong to the process. Any
 // thread waits for the children of every thread; a thread that exits hands its
 // children to a surviving thread; a thread's child sees the process as its
 // parent; get_robust_list reads a sibling's registration.
@@ -8037,7 +8037,7 @@ fn test_cow_sibling_read(results: &mut TestResult) {
 }
 
 // ---------------------------------------------------------------------------
-// Shared-anonymous fault races. Keep the prctl operations and states
+// shared-anonymous fault races. Keep the prctl operations and states
 // in sync with `kernel/kernel_core/shared_fault_test.rs`.
 // ---------------------------------------------------------------------------
 
@@ -8050,7 +8050,7 @@ unsafe fn shared_fault_test(op: u64, a: u64, b: u64) -> u64 {
     syscall4(SYS_PRCTL, PR_SHARED_FAULT_TEST, op, a, b)
 }
 
-/// ST-K2-P2(b): the cold shared page the sibling copies out to, and how far it
+/// The cold shared page the sibling copies out to, and how far it
 /// got: 1 pinned and polling, 2 copied, 0xe_ a failure.
 static REMOTE_HOLDER_COLD: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static REMOTE_HOLDER_STAGE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
@@ -8199,7 +8199,7 @@ fn shared_fault_remote_holder_leg() -> u64 {
     GROUP_LEG_OK
 }
 
-/// ST-K2-P2(b): a page-table holder paused in munmap before its shootdown gets
+/// A page-table holder paused in munmap before its shootdown gets
 /// its acknowledgement from a sibling spinning on a Busy shared fault with
 /// IF=0, through that fault's mailbox drain. Needs CPUs 0 and 1.
 fn test_shared_fault_remote_holder(results: &mut TestResult) {
@@ -8226,7 +8226,7 @@ fn test_shared_fault_remote_holder(results: &mut TestResult) {
     }
 }
 
-/// ST-K2-P2(c): iterations per variant, fixed at fixture build time.
+/// Iterations per variant, fixed at fixture build time.
 fn final_owner_iterations() -> usize {
     let iterations = option_env!("NILIX_ST_K2_FINAL_OWNER_ITERS")
         .unwrap_or("200")
@@ -8679,7 +8679,7 @@ fn shared_final_owner_leg(pinned: bool) -> u64 {
     }
 }
 
-/// ST-K2-P2(c): SMP requires churn inside the fork child's actual final-release
+/// SMP requires churn inside the fork child's actual final-release
 /// window, driven by a separate reaper. The non-last-thread case is accounting
 /// coverage only. Every round restores memory.current and buddy pages exactly.
 fn test_shared_final_owner_race(results: &mut TestResult) {
@@ -8729,7 +8729,7 @@ fn test_shared_final_owner_race(results: &mut TestResult) {
     }
 }
 
-/// ST-K2-P2(d): a shared page at the start of an otherwise unused PD (160 GiB)
+/// A shared page at the start of an otherwise unused PD (160 GiB)
 /// and the private population beside it. 515 pages run from the next page into
 /// the following 2 MiB block, and stay below the R192-RES-2 report size.
 const ROLLBACK_BASE: usize = 0x28_0000_0000;
@@ -8971,7 +8971,7 @@ fn private_rollback_leg(smp: bool) -> u64 {
     GROUP_LEG_OK
 }
 
-/// ST-K2-P2(d): a private population beside a page table built by a shared
+/// A private population beside a page table built by a shared
 /// fault fails by injection (mmap, mremap growth, and on SMP while a sibling
 /// unmaps the shared page); the errno and `memory.current` are exact.
 fn test_private_rollback_reclaim(results: &mut TestResult) {
@@ -9004,7 +9004,7 @@ fn test_private_rollback_reclaim(results: &mut TestResult) {
 }
 
 // ---------------------------------------------------------------------------
-// GAP-5 slice 4: the futex operations condition variables need. musl's
+// The futex operations condition variables need. musl's
 // pthread_cond_broadcast clears the next waiter's barrier word and requeues
 // that waiter to the mutex with FUTEX_REQUEUE (moved, not woken, since GAP-5
 // futex parity). Runs in a forked host so a stuck waiter cannot take this
@@ -9251,7 +9251,7 @@ fn test_futex_requeue(results: &mut TestResult) {
 }
 
 // ---------------------------------------------------------------------------
-// GAP-5 futex parity: FUTEX_WAKE_OP, a requeue that moves a sleeper without
+// futex parity: FUTEX_WAKE_OP, a requeue that moves a sleeper without
 // waking it, partial-bitset wakes, and futex keys shared by a CLONE_VM child
 // that is not a thread, each with real sleepers. Every check also holds on
 // Linux. Runs in a forked host so a stuck sleeper cannot take PID 1 down.
@@ -9718,7 +9718,7 @@ fn test_futex_parity(results: &mut TestResult) {
 }
 
 // ---------------------------------------------------------------------------
-// GAP-5 PI parity: PI futexes under the Linux user-word protocol (the owner's
+// PI parity: PI futexes under the Linux user-word protocol (the owner's
 // TID in the word, FUTEX_WAITERS and FUTEX_OWNER_DIED kept by the kernel) and
 // requeue-PI. Each leg runs in a forked host so a stuck waiter cannot take
 // PID 1 down. Every check also holds on Linux, except the owner-identity
@@ -10455,7 +10455,7 @@ fn pi_fork_and_reap() -> bool {
 }
 
 /// Body of the copy-on-write PI leg's host process; returns its exit status.
-/// GAP-5 PI review D2-1: the kernel's CASes on a PI word made under the
+/// PI review D2-1: the kernel's CASes on a PI word made under the
 /// bucket lock meet a copy-on-write page. They report the fault instead of
 /// resolving it under the lock, fault the word in with the lock dropped and
 /// retry; the calls behave as if the page were writable.
@@ -10537,7 +10537,7 @@ extern "C" fn pi_signal_handler(_signo: i32) {
 }
 
 /// Body of the PI signal leg's host process; returns its exit status.
-/// GAP-5 PI review D2-2: a handler signal for a task blocked in LOCK_PI
+/// PI review D2-2: a handler signal for a task blocked in LOCK_PI
 /// must not end the call: glibc takes EINTR or EAGAIN from it for
 /// "acquired". Linux restarts the call after running the handler; this
 /// kernel keeps the task waiting and runs the handler when the call returns.
@@ -11405,7 +11405,7 @@ fn test_console_input_ownership(results: &mut TestResult) {
 }
 
 // ---------------------------------------------------------------------------
-// STRICT-Q S4 & S8: Ring-3 IPC, signal-migration, and namespace-teardown legs
+// & S8: Ring-3 IPC, signal-migration, and namespace-teardown legs
 // (r172_08_futex_bucket_toctou, r41_3_pipe_eintr_wake,
 //  m0_5_signal_delivery_blocked_syscall, r175_rapid_signal_migration,
 //  r175_namespace_teardown_storm).
@@ -11907,7 +11907,7 @@ fn s4_pipe_eintr_leg() -> u64 {
     S4_LEG_OK
 }
 
-/// Verify blocking pipe read wakes with -EINTR on signal delivery.
+/// Verify blocking pipe read() wakes with -EINTR on signal delivery.
 fn test_pipe_eintr_wake(results: &mut TestResult) {
     print("Testing pipe read EINTR wake on SIGUSR1... ");
     let host = unsafe { sys_fork() };
@@ -11945,7 +11945,7 @@ static S4_BLOCK_TID: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI
 
 extern "C" fn s4_blocked_syscall_thread() -> ! {
     use core::sync::atomic::Ordering;
-    // Block in nanosleep(5s, &mut rem) and expect SIGUSR2 -> -EINTR + rem populated.
+    // Phase 1: block in nanosleep(5s, &mut rem) and expect SIGUSR2 -> -EINTR + rem populated.
     let long_sleep = [5i64, 0i64];
     let mut rem = [-1i64, -1i64];
     S4_BLOCK_STAGE.store(1, Ordering::Release);
@@ -11960,7 +11960,7 @@ extern "C" fn s4_blocked_syscall_thread() -> ! {
     S4_SLEEP_REM_NS.store(rem_ns, Ordering::Release);
     S4_SLEEP_RET.store(sleep_ret, Ordering::Release);
 
-    // Block in FUTEX_WAIT; host confirms kernel-queue membership via
+    // Phase 2: block in FUTEX_WAIT; host confirms kernel-queue membership via
     // parity_await_sleepers before sending SIGUSR2 -> -EINTR.
     S4_BLOCK_STAGE.store(2, Ordering::Release);
     let futex_ret = unsafe { futex(&S4_BLOCK_WORD, FUTEX_WAIT_OP | FUTEX_PRIVATE, 0, 0, 0, 0) };
@@ -12008,7 +12008,7 @@ fn s4_signal_delivery_blocked_leg() -> u64 {
         return 0x32;
     }
 
-    // Wait for thread to enter nanosleep(5s), hold 30 ms while still
+    // Phase 1: wait for thread to enter nanosleep(5s), hold 30 ms while still
     // pending (proving it entered the kernel sleep loop), then send ONE SIGUSR2.
     let mut stage1 = false;
     for _ in 0..THREAD_POLL_YIELDS {
@@ -12037,7 +12037,7 @@ fn s4_signal_delivery_blocked_leg() -> u64 {
         }
     }
 
-    // Deterministically prove the thread is physically queued in the
+    // Phase 2: deterministically prove the thread is physically queued in the
     // kernel futex wait queue via parity_await_sleepers, hold 20 ms to close
     // the publish-to-finish_wait window and confirm it stays blocked with no
     // premature return or extra signal, then send ONE SIGUSR2.
@@ -12129,7 +12129,7 @@ fn test_signal_delivery_blocked_syscall(results: &mut TestResult) {
 }
 
 // ---------------------------------------------------------------------------
-// STRICT-Q S8: Real Ring-3 signal delivery + CPU migration.
+// Real Ring-3 signal delivery + CPU migration.
 // ---------------------------------------------------------------------------
 
 static S8_MIG_STOP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
@@ -12613,7 +12613,7 @@ fn test_rapid_signal_migration(results: &mut TestResult) {
 }
 
 // ---------------------------------------------------------------------------
-// STRICT-Q S8: Real Ring-3 CLONE_NEWPID SIGKILL cascade storm.
+// Real Ring-3 CLONE_NEWPID SIGKILL cascade storm.
 // ---------------------------------------------------------------------------
 
 fn s8_proc_status_is_stopped(pid: u64) -> bool {
@@ -12985,7 +12985,7 @@ fn test_namespace_teardown_storm(results: &mut TestResult) {
 }
 
 // ---------------------------------------------------------------------------
-// STRICT-Q S5: Concurrent CLONE_VM brk VA reservation TOCTOU test.
+// Concurrent CLONE_VM brk() VA reservation TOCTOU test.
 // ---------------------------------------------------------------------------
 
 static S5_BRK_TARGET: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -13190,7 +13190,7 @@ fn s5_brk_va_reservation_toctou_leg() -> u64 {
     S4_LEG_OK
 }
 
-/// Verify concurrent CLONE_VM brk and MAP_FIXED_NOREPLACE never overlap.
+/// Verify concurrent CLONE_VM brk() and MAP_FIXED_NOREPLACE never overlap.
 fn test_brk_va_reservation_toctou(results: &mut TestResult) {
     print("Testing R174-B4 concurrent CLONE_VM brk VA reservation TOCTOU... ");
     let host = unsafe { sys_fork() };
@@ -13218,7 +13218,7 @@ fn test_brk_va_reservation_toctou(results: &mut TestResult) {
 }
 
 // ---------------------------------------------------------------------------
-// STRICT-Q S9: Ring-3 context switch RIP/RFLAGS, TLS, syscall_active, FPU IRQ.
+// Ring-3 context switch RIP/RFLAGS, TLS, syscall_active, FPU IRQ.
 // ---------------------------------------------------------------------------
 
 const S9_SYS_ARCH_PRCTL: u64 = 158;
@@ -13951,7 +13951,7 @@ fn test_fpu_state_irq_isolation(results: &mut TestResult) {
 }
 
 // ---------------------------------------------------------------------------
-// STRICT-Q S6: Ring-3 CPU affinity, migration, load balancing & work stealing.
+// Ring-3 CPU affinity, migration, load balancing & work stealing.
 // ---------------------------------------------------------------------------
 
 fn s6_online_cpu_mask() -> u64 {

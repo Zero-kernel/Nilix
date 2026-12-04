@@ -30,7 +30,7 @@ pub struct DevFs {
 impl DevFs {
     /// Create a new device filesystem with standard devices
     pub fn new() -> Arc<Self> {
-        // Overflow-safe ID allocation (standardized per R105-5 pattern)
+        // overflow-safe ID allocation (standardized per R105-5 pattern)
         let fs_id = crate::identity::allocate_fs_id().expect("devfs: filesystem IDs exhausted");
 
         // Directory entries use the allocation-fallible FallibleOrderedMap
@@ -94,7 +94,7 @@ impl DevFs {
         device: Arc<dyn BlockDevice>,
     ) -> Result<(), FsError> {
         // Assign a unique inode number
-        // Overflow-safe inode allocation
+        // overflow-safe inode allocation
         static NEXT_BLOCK_INO: AtomicU64 = AtomicU64::new(100);
         let ino = NEXT_BLOCK_INO
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_add(1))

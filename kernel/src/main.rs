@@ -62,10 +62,10 @@ extern crate klog;
 // A.3 Audit capability gate imports
 use cap::CapRights;
 use kernel_core::process::{current_credentials, current_has_cap_rights, current_is_host_root};
-// G.1 Observability: Counter integration for allocation failures
+// Observability: Counter integration for allocation failures
 use trace::counters::{increment_counter, TraceCounter};
 
-/// G.1: Guard flag to prevent recursive allocation in alloc_error_handler.
+/// Guard flag to prevent recursive allocation in alloc_error_handler.
 ///
 /// `increment_counter()` uses `CpuLocal` which lazy-initializes via heap
 /// allocation (`Box::new_uninit_slice`). If the very first allocation fails
@@ -88,12 +88,12 @@ static COUNTERS_READY: core::sync::atomic::AtomicBool = core::sync::atomic::Atom
 static BOOT_PHASE_COMPLETE: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
-// R192-6 FIX (D5-ARC-1): the SYSRET/IRET user RFLAGS clear set and the
+// The SYSRET/IRET user RFLAGS clear set and the
 // signal-return sanitizer must agree; neither crate depends on the other.
 const _: () =
     assert!(arch::syscall::RFLAGS_USER_CLEAR == kernel_core::signal_frame::RFLAGS_USER_CLEAR);
 
-// U14-3 FIX: bridge the net crate's allocation-free weak-ISN observation to
+// Bridge the net crate's allocation-free weak-ISN observation to
 // the tamper-evident audit stream without introducing a dependency cycle.
 fn audit_weak_isn_observation(count: u32) {
     let _ = audit::emit_weak_isn_observation(count, kernel_core::time::get_ticks());
@@ -255,7 +255,7 @@ pub extern "C" fn _start(boot_info_ptr: u64) -> ! {
 
     // 初始化 framebuffer 控制台（现代 GOP 方式，必须在第一个 println! 之前）
     if let Some(info) = boot_info {
-        // A firmware that hands over a GOP framebuffer has left the
+        // C3 (#90): a firmware that hands over a GOP framebuffer has left the
         // display adapter in a graphics mode. The legacy VGA text buffer is
         // then not the display, whether or not the framebuffer is accepted
         // below, so console output must not be mirrored into it.
@@ -295,7 +295,7 @@ pub extern "C" fn _start(boot_info_ptr: u64) -> ! {
                 }
             }
         }
-        // Whichever check refused the framebuffer, this boot has no
+        // C3 (#90): whichever check refused the framebuffer, this boot has no
         // display. Say so once.
         if !drivers::vga_buffer::has_display() {
             unsafe {
@@ -365,7 +365,7 @@ pub extern "C" fn _start(boot_info_ptr: u64) -> ! {
     // Fail-closed: over-committed hard floors panic here rather than OOM later.
     mm::publish_heap_budgets();
     klog_always!("      ✓ Heap budget arbiter published (hard floors coexistence proven)");
-    // D1-RES R2: pre-reserve the blocking-wait registries (STDIN_WAITERS) to
+    // R2: pre-reserve the blocking-wait registries (STDIN_WAITERS) to
     // WAITER_REGISTRY_MAX_ENTRIES so per-blocked-task pushes are allocation-free
     // (closes the unledgered-drift + alloc-under-spinlock residual). Boot-time,
     // single-threaded, pre-scheduler; a failure is a broken-partition condition.
@@ -412,7 +412,7 @@ pub extern "C" fn _start(boot_info_ptr: u64) -> ! {
         }
     }
 
-    // D0-ISO-1 Approach A: leave the firmware stack. It is an
+    // Approach A: leave the firmware stack. It is an
     // identity-mapped address, and user address spaces carry no identity map,
     // so the BSP must not be on it when it first loads a process root.
     let bsp_stack_top = unsafe { stack_guard::install_bsp_stack() }
@@ -448,14 +448,14 @@ fn boot_info_from_ptr(boot_info_ptr: u64) -> Option<&'static BootInfo> {
     }
 }
 
-/// D0-ISO-1 Approach A: the framebuffer's high-half window, in PDPT[509]
+/// Approach A: the framebuffer's high-half window, in PDPT[509]
 /// between the VT-d probe window and the BSP stack.
 const FRAMEBUFFER_VIRT_BASE: u64 = 0xFFFF_FFFF_6400_0000;
 // LEAD-KSTACK-WINDOW-1: fixed windows stay above the kernel-stack region.
 const _: () = assert!(FRAMEBUFFER_VIRT_BASE >= mm::KSTACK_REGION_END);
 const FRAMEBUFFER_VIRT_SIZE: usize = 0x0A00_0000;
 
-/// D0-ISO-1 Approach A: a framebuffer above the 1 GiB direct map
+/// Approach A: a framebuffer above the 1 GiB direct map
 /// (OVMF puts it at 2 GiB) was drawn through the identity map, which user
 /// address spaces no longer carry. Map it in the high half before the first
 /// process root exists; without such a mapping the console is turned off.
@@ -518,7 +518,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     let boot_info = boot_info_from_ptr(boot_info_ptr);
 
     // 安全加固（Phase 0: W^X, NX, Identity Map Cleanup, CSPRNG, kptr guard, Spectre）
-    // G.3 Compliance: Use HardeningProfile to configure security settings
+    // Compliance: Use HardeningProfile to configure security settings
     klog_always!("[2.6/3] Applying security hardening...");
     {
         let mut frame_allocator = mm::memory::FrameAllocator::new();
@@ -535,7 +535,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
             ));
         let policy = compliance::init_policy_surface(profile, profile_source);
 
-        // H.2.2: Wire klog filter from hardening profile
+        // Wire klog filter from hardening profile
         let klog_profile = match policy.profile {
             compliance::HardeningProfile::Secure => klog::KlogProfile::Secure,
             compliance::HardeningProfile::Balanced => klog::KlogProfile::Balanced,
@@ -587,7 +587,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                 if report.kptr_guard_active {
                     klog!(Info, "        - kptr guard: active");
                 }
-                // S-5: pin the kdump export redaction decision core (weak seed ⇒
+                // Pin the kdump export redaction decision core (weak seed ⇒
                 // constant sentinel; strong seed ⇒ kptr hash). Pure-predicate
                 // test — passes deterministically whether or not the CSPRNG
                 // reseed above succeeded.
@@ -602,7 +602,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                 // lock_profile() provides defense-in-depth against direct calls.
                 compliance::lock_profile();
                 klog_always!("        - Profile locked (immutable until reboot)");
-                // D2-SEC-LSM FIX: install the LSM policy slot for ALL profiles
+                // Install the LSM policy slot for ALL profiles
                 // (kills the null-slot fallback branch), then install the
                 // minimal enforcing secure-baseline policy under the Secure
                 // profile — fail closed if the installation did not take.
@@ -622,7 +622,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                             lsm::active_policy_name()
                         );
                     }
-                    // Enforce is_secure predicate under Secure profile.
+                    // Enforce is_secure() predicate under Secure profile.
                     // The SecurityReport::is_secure() method validates that all required
                     // protections (NX, W^X, identity cleanup, RNG, kptr guard, Spectre
                     // mitigations, security tests) are active with zero violations. Under
@@ -807,7 +807,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     #[cfg(feature = "kcov")]
     klog_always!("      ! SMAP requirement SKIPPED (kcov fuzzing mode)");
 
-    // 初始化 SYSCALL/SYSRET 快速系统调用机制
+    // Phase 6: 初始化 SYSCALL/SYSRET 快速系统调用机制
     klog_always!("[2.8/3] Initializing SYSCALL/SYSRET...");
     {
         // GDT 必须在此之前初始化（由 arch::interrupts::init() 完成）
@@ -819,7 +819,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         // 注册 syscall 帧回调，让 kernel_core 能访问当前 syscall 帧
         // 这对于 clone/fork 正确设置子进程上下文至关重要
         arch::register_frame_callback();
-        // H.3 KPTI: Register arch-level per-CPU CR3 updater so kernel_core's
+        // KPTI: Register arch-level per-CPU CR3 updater so kernel_core's
         // activate_memory_space() can keep the syscall assembly's GS-relative
         // CR3 pair in sync during context switches.
         kernel_core::register_kpti_cr3_callback(arch::arch_set_kpti_cr3s);
@@ -830,7 +830,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         // switching in syscall entry/exit and enter_usermode() IRETQ paths.
         // All pre-requisite bugs are fixed.
         //
-        // Linux-aligned Meltdown mitigation gate.
+        // Phase 2: Linux-aligned Meltdown mitigation gate.
         //
         // Enable KPTI on every CPU that does NOT explicitly advertise
         // IA32_ARCH_CAPABILITIES.RDCL_NO == 1 (fail-closed: always enabled on
@@ -889,7 +889,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     klog_always!("      ✓ System calls framework ready");
     klog_always!("      ✓ Fork/COW implementation compiled");
 
-    // APIC and SMP Initialization
+    // Phase E: APIC and SMP Initialization
     klog_always!("[5.5/8] Initializing APIC and SMP...");
     {
         // Pass ACPI RSDP address from bootloader to SMP module (required for UEFI systems)
@@ -996,7 +996,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         // allocate in IRQ/fault context and deadlock against the heap lock. Must run
         // here in process context, mirroring force_init_irq_cpu_locals.
         kernel_core::force_init_usercopy_locals();
-        // M4-1 (force-init): three MORE lazy per-CPU CpuLocals are reachable from the
+        // (force-init): three MORE lazy per-CPU CpuLocals are reachable from the
         // FIRST AP timer IRQ — PER_CPU_COUNTERS (increment_counter in the raw timer ISR),
         // CURRENT_PID (current_pid() in the ISR), and RCU_READERS (rcu_timer_tick via
         // on_scheduler_tick, every tick). Force-init them here (BSP, before start_aps), or
@@ -1099,7 +1099,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     mm::init_page_cache();
     klog_always!("      ✓ Global page cache initialized");
 
-    // R171-G5-01 FIX (foundation/observability slice): initialize the IOMMU/VT-d
+    // Initialize the IOMMU/VT-d
     // subsystem BEFORE probing DMA-capable PCI devices (net/block, below).
     // Previously `iommu::init()` had ZERO callers tree-wide, so the subsystem was
     // inert: ensure_iommu_ready()/attach_device() always returned NotAvailable
@@ -1180,7 +1180,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         compliance::HardeningProfile::Secure
     );
 
-    // Network Layer
+    // Phase D: Network Layer
     klog_always!("[7.54/8] Initializing Network Layer...");
     net::tcp::register_weak_isn_audit_hook(audit_weak_isn_observation);
     let net_devices = net::init(iommu_required);
@@ -1188,7 +1188,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         klog_always!("      ! No network devices detected");
     }
 
-    // Block Layer and Storage Foundation
+    // Phase C: Block Layer and Storage Foundation
     klog_always!("[7.55/8] Initializing Block Layer...");
     block::init();
     #[cfg(feature = "block_probe")]
@@ -1229,7 +1229,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                 debug_assert_eq!(committed_name, name);
                 klog_always!("      ✓ Registered /dev/{} in devfs", name);
 
-                // Test block write path (uses last sectors, outside filesystem)
+                // Phase C: Test block write path (uses last sectors, outside filesystem)
                 // Gate destructive block test by debug_interfaces_enabled.
                 if compliance::policy().debug_interfaces_enabled {
                     klog_always!("      [TEST] Block device write/read verification:");
@@ -1240,7 +1240,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                     }
                 }
 
-                // Try to mount as ext2 filesystem
+                // Phase C: Try to mount as ext2 filesystem
                 match vfs::Ext2Fs::mount(device) {
                     Ok(fs) => match vfs::VFS.mount_in_namespace(
                         &kernel_core::ROOT_MNT_NAMESPACE,
@@ -1488,10 +1488,10 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         }
     }
 
-    // Observability subsystem (tracepoints, counters, watchdog)
+    // Phase G.1: Observability subsystem (tracepoints, counters, watchdog)
     klog_always!("[7.7/8] Initializing observability subsystem...");
     trace::init();
-    // G.1: Force-initialize per-CPU counter storage and mark counters as ready.
+    // Force-initialize per-CPU counter storage and mark counters as ready.
     // This ensures the CpuLocal<PerCpuCounters> lazy init happens during boot
     // (when heap is available), not in alloc_error_handler where it could recurse.
     increment_counter(TraceCounter::Custom0, 0); // no-op increment to trigger init
@@ -1716,7 +1716,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
 #[cfg(not(test))]
 #[alloc_error_handler]
 fn alloc_error_handler(layout: alloc::alloc::Layout) -> ! {
-    // G.1: Track allocation failures for observability.
+    // Track allocation failures for observability.
     // Only attempt if counters are initialized (avoids recursive allocation).
     if COUNTERS_READY.load(core::sync::atomic::Ordering::Relaxed) {
         increment_counter(TraceCounter::AllocFailures, 1);
@@ -1760,7 +1760,7 @@ fn panic(info: &PanicInfo) -> ! {
         // 立即禁用中断，防止 panic 期间中断重入
         core::arch::asm!("cli", options(nomem, nostack));
 
-        // G.1 kdump: Capture crash context immediately after cli.
+        // kdump: Capture crash context immediately after cli.
         // This captures CPU registers, stack, and panic info before any
         // further state changes. Safe to call multiple times (atomic guard).
         let crash_dump = trace::kdump::capture_crash_context(info);
@@ -1770,7 +1770,7 @@ fn panic(info: &PanicInfo) -> ! {
         // (nothing stops them). Bounded; on failure the raw writes go unlocked.
         drivers::vga_buffer::claim_serial_for_panic();
 
-        // R93-16 FIX / G.fin.1: Check PolicySurface for panic output redaction.
+        // Check PolicySurface for panic output redaction.
         // In Secure profile, suppress detailed panic output to avoid leaking
         // kernel pointers, file paths, and other sensitive information over serial.
         // The encrypted kdump still captures full details for offline analysis.
@@ -1834,7 +1834,7 @@ fn panic(info: &PanicInfo) -> ! {
             let _ = core::fmt::write(&mut SerialFmt, format_args!("{}\n", info));
         }
 
-        // G.1 kdump: Emit encrypted crash dump over serial.
+        // kdump: Emit encrypted crash dump over serial.
         // The dump includes:
         // - CPU registers (pointer-redacted via KptrGuard)
         // - Stack contents (pointer-redacted)
@@ -1844,7 +1844,7 @@ fn panic(info: &PanicInfo) -> ! {
         // Only emits once per boot (atomic guard prevents duplicate dumps).
         trace::kdump::emit_encrypted_dump(crash_dump);
 
-        // ST-K2-P2(a): the reentry probe image ends QEMU here, so its gate can
+        // The reentry probe image ends QEMU here, so its gate can
         // tell this fail-stop from a hang (isa-debug-exit 0x11: status 35).
         #[cfg(feature = "shared_fault_reentry_probe")]
         x86_64::instructions::port::Port::<u32>::new(0xf4).write(0x11);

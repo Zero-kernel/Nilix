@@ -27,7 +27,7 @@ use spin::Mutex;
 
 use crate::process::{self, ProcessId};
 use kernel_core::{current_ipc_ns_id, NamespaceId};
-// G.1 Observability: Per-CPU counter integration for IPC message tracking
+// Observability: Per-CPU counter integration for IPC message tracking
 use trace::counters::{increment_counter, TraceCounter};
 
 /// 端点标识符类型
@@ -86,7 +86,7 @@ pub enum IpcError {
     NoMemory,
     /// 全局端点 ID 空间耗尽
     EndpointIdExhausted,
-    /// M0-5 1b-1b: a pending kill or a deliverable HANDLER signal interrupted a blocking
+    /// 1b-1b: a pending kill or a deliverable HANDLER signal interrupted a blocking
     /// `receive_message_blocking` (the M0-5 1b wake) → maps to EINTR, replacing the
     /// imprecise `NoCurrentProcess`/ESRCH. See `ipc_error_to_syscall`.
     Interrupted,
@@ -305,7 +305,7 @@ impl EndpointRegistry {
         pid: ProcessId,
         generation: u64,
     ) -> Option<EndpointId> {
-        // Stream one bounded endpoint removal at a time. The
+        // Stream one bounded endpoint removal at a time.  The
         // previous repair collected the same ID set twice with infallible Vec
         // allocation in exit cleanup, reopening teardown-OOM panic exposure.
         let endpoint_id = self
@@ -453,7 +453,7 @@ pub fn send_message(endpoint_id: EndpointId, data: Vec<u8>) -> Result<(), IpcErr
     }
 
     endpoint.push_message(Message { sender, data })?;
-    // G.1: Track successful IPC message sends
+    // Track successful IPC message sends
     increment_counter(TraceCounter::IpcMessages, 1);
     Ok(())
 }
@@ -498,7 +498,7 @@ pub fn receive_message(endpoint_id: EndpointId) -> Result<Option<ReceivedMessage
         sender: msg.sender,
         data: msg.data,
     });
-    // G.1: Track successful IPC message receives
+    // Track successful IPC message receives
     if result.is_some() {
         increment_counter(TraceCounter::IpcMessages, 1);
     }
@@ -1050,7 +1050,7 @@ pub fn receive_message_blocking(endpoint_id: EndpointId) -> Result<ReceivedMessa
             if wq.is_closed() {
                 return Err(IpcError::EndpointNotFound);
             }
-            // M0-5 1b-1b: prepare_to_wait ALSO bails when a pending kill or a deliverable
+            // 1b-1b: prepare_to_wait ALSO bails when a pending kill or a deliverable
             // HANDLER signal raced in (the M0-5 1b should_abort_pending_block re-check).
             // BOTH the first-iteration entry AND a post-block re-loop (after finish_wait
             // returns from a signal-wake) funnel through here. Ordering (Codex impl-diff):

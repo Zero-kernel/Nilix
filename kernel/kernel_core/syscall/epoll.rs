@@ -594,7 +594,7 @@ pub(super) fn sys_epoll_create1(flags: u32) -> SyscallResult {
 
 /// Linux `epoll_ctl(2)` (syscall 233).
 ///
-/// Resolves `epfd` and classifies `target_fd` under ONE `Process`
+/// Perf Phase 6: Resolves `epfd` and classifies `target_fd` under ONE `Process`
 /// lock (zero `Arc<Process>` clone, zero double `PROCESS_TABLE` lookup).
 pub(super) fn sys_epoll_ctl(
     epfd: i32,

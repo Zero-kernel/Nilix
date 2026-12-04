@@ -1,4 +1,4 @@
-//! R190-1 LSM hook coverage census (INV-SEC-02 / INV-SEC-03).
+//! LSM hook coverage census (INV-SEC-02 / INV-SEC-03).
 //!
 //! Every `pub fn hook_*` in `lsm/lib.rs` must either have a production
 //! caller outside `kernel/lsm` or be listed in `lsm::FEATURE_ABSENT_HOOKS`

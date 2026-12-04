@@ -1,4 +1,4 @@
-//! G.3 Compliance: Hardening Profiles and FIPS Mode
+//! Compliance: Hardening Profiles and FIPS Mode
 //!
 //! This module provides:
 //! - **Hardening profiles**: Secure/Balanced/Performance security configurations
@@ -30,7 +30,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use security::SecurityConfig;
 use spin::Once;
 
-// FipsState and fips_state now live in security::fips so that
+// FipsState and fips_state() now live in security::fips so that
 // the RNG module can enforce FIPS policy without a circular dependency.
 pub use security::fips::{fips_state, FipsState};
 
@@ -358,7 +358,7 @@ pub fn lock_profile() {
 
 /// Get the currently active hardening profile.
 ///
-/// # FIX: Fail-Closed Fallback
+/// # R94-4 FIX: Fail-Closed Fallback
 ///
 /// Unknown/corrupted atomic values now fall back to `Secure` instead of `Balanced`.
 /// In memory corruption scenarios, this tightens security posture rather than
@@ -484,7 +484,7 @@ pub fn enable_fips_mode() -> Result<(), FipsError> {
 
 /// Check if FIPS mode is currently enabled.
 ///
-/// # (v2): Consistent Fail-Closed Behavior
+/// # R94-3 FIX (v2): Consistent Fail-Closed Behavior
 ///
 /// Uses `fips_state()` to get fail-closed semantics. If FIPS_MODE is corrupted
 /// to an unknown value, `fips_state()` returns `Failed`, and this function
@@ -563,7 +563,7 @@ pub enum CryptoAlgorithm {
 
 /// Run FIPS cryptographic self-tests.
 ///
-/// # FIX: Real FIPS 140-2/140-3 Known Answer Tests
+/// # R93-14 FIX: Real FIPS 140-2/140-3 Known Answer Tests
 ///
 /// This function runs NIST-specified Known Answer Tests (KAT) to verify
 /// correct implementation of cryptographic algorithms before enabling FIPS mode.

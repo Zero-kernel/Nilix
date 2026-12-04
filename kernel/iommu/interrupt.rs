@@ -374,7 +374,7 @@ impl InterruptRemappingTable {
 
         let phys = frame.start_address().as_u64();
 
-        // U29-1 FIX: validate the complete multi-page allocation, not just
+        // Validate the complete multi-page allocation, not just
         // its first frame.  A final page crossing the direct-map ceiling
         // would make the zeroing write wrap into an unrelated physical range.
         let allocation_bytes = pages.checked_mul(4096).ok_or(IommuError::InvalidRange)?;

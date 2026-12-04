@@ -1,4 +1,4 @@
-//! Syscall family module: `abi` (split from monolithic `syscall.rs`).
+//! Syscall family module: `abi` (split from monolithic `syscall.rs`, N2.0a).
 
 use super::*;
 
@@ -84,7 +84,7 @@ pub(super) struct UserSeccompInsn {
     pub(super) arg2: u64,
 }
 
-// H.0.1-3: Compile-time ABI size assertion.
+// Compile-time ABI size assertion.
 const _: [(); 32] = [(); core::mem::size_of::<UserSeccompInsn>()];
 
 /// User-space seccomp program header
@@ -100,7 +100,7 @@ pub(super) struct UserSeccompProg {
     pub(super) filter: u64, // Using u64 instead of *const for safe Copy
 }
 
-// H.0.1-3: Compile-time ABI size assertion.
+// Compile-time ABI size assertion.
 const _: [(); 16] = [(); core::mem::size_of::<UserSeccompProg>()];
 
 // ============================================================================
@@ -125,7 +125,7 @@ pub(super) struct OpenHow {
     pub(super) resolve: u64,
 }
 
-// H.0.1-3: Compile-time ABI size assertion.
+// Compile-time ABI size assertion.
 const _: [(); 24] = [(); core::mem::size_of::<OpenHow>()];
 
 /// struct timeval (Linux ABI)
@@ -136,7 +136,7 @@ pub(super) struct TimeVal {
     pub(super) tv_usec: i64,
 }
 
-// H.0.1-3: Compile-time ABI size assertion.
+// Compile-time ABI size assertion.
 const _: [(); 16] = [(); core::mem::size_of::<TimeVal>()];
 
 /// struct timespec (Linux ABI)
@@ -147,10 +147,10 @@ pub(super) struct TimeSpec {
     pub(super) tv_nsec: i64,
 }
 
-// H.0.1-3: Compile-time ABI size assertion.
+// Compile-time ABI size assertion.
 const _: [(); 16] = [(); core::mem::size_of::<TimeSpec>()];
 
-/// struct itimerval (Linux x86_64 ABI, 32 bytes)
+/// struct itimerval (Linux x86_64 ABI, 32 bytes, N2.6b)
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct ITimerVal {
@@ -165,7 +165,7 @@ const _: [(); 8] = [(); core::mem::align_of::<ITimerVal>()];
 const _: [(); 0] = [(); core::mem::offset_of!(ITimerVal, it_interval_sec)];
 const _: [(); 16] = [(); core::mem::offset_of!(ITimerVal, it_value_sec)];
 
-/// struct itimerspec (Linux x86_64 ABI, 32 bytes)
+/// struct itimerspec (Linux x86_64 ABI, 32 bytes, N2.6b)
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct ITimerSpec {
@@ -180,7 +180,7 @@ const _: [(); 8] = [(); core::mem::align_of::<ITimerSpec>()];
 const _: [(); 0] = [(); core::mem::offset_of!(ITimerSpec, it_interval_sec)];
 const _: [(); 16] = [(); core::mem::offset_of!(ITimerSpec, it_value_sec)];
 
-/// struct sigevent (Linux x86_64 ABI, 64 bytes)
+/// struct sigevent (Linux x86_64 ABI, 64 bytes, N2.6b)
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct SigEvent {
@@ -212,7 +212,7 @@ const _: [(); 16] = [(); core::mem::offset_of!(SigEvent, sigev_notify_tid)];
 
 /// struct utsname (Linux ABI, fixed-size strings)
 ///
-/// D2-ABI-STAT-LAYOUT (LOW leg): Linux `new_utsname` is 6 x [u8;65] = 390
+/// (LOW leg): Linux `new_utsname` is 6 x [u8;65] = 390
 /// bytes INCLUDING `domainname`. The former 5-field 325-byte layout left the
 /// caller's last 65 bytes unwritten (musl/glibc buffers are 390B), i.e.
 /// domainname read back as uninitialized user stack. Enforced by abi-check.
@@ -240,7 +240,7 @@ impl Default for UtsName {
     }
 }
 
-// H.0.1-3: Compile-time ABI size assertion (Linux new_utsname).
+// Compile-time ABI size assertion (Linux new_utsname).
 const _: [(); 390] = [(); core::mem::size_of::<UtsName>()];
 
 /// Linux dirent64 layout for getdents64 syscall
@@ -255,13 +255,13 @@ pub(super) struct LinuxDirent64 {
 
 // The Rust object includes five bytes of tail padding, but Linux places the
 // flexible `d_name[]` tail immediately after `d_type` at byte offset 19.
-// Never use size_of::<LinuxDirent64> as the wire tail offset.
+// Never use size_of::<LinuxDirent64>() as the wire tail offset.
 const _: [(); 24] = [(); core::mem::size_of::<LinuxDirent64>()];
 pub const LINUX_DIRENT64_NAME_OFFSET: usize = core::mem::offset_of!(LinuxDirent64, d_type) + 1;
 const _: [(); 19] = [(); LINUX_DIRENT64_NAME_OFFSET];
 
 // ============================================================================
-// Signal Stack ABI (Linux x86_64 stack_t)
+// Signal Stack ABI (Linux x86_64 stack_t, N2.6a)
 // ============================================================================
 
 /// Linux x86_64 `stack_t` wire layout for `sigaltstack(2)` (24 bytes, explicit padding).
@@ -327,13 +327,13 @@ pub(super) const TCP_NODELAY: i32 = 1;
 /// IPPROTO_IP option names (Linux x86_64 ABI)
 pub(super) const IP_TTL: i32 = 2;
 
-/// IPPROTO_IPV6 option names (Linux x86_64 ABI)
+/// IPPROTO_IPV6 option names (Linux x86_64 ABI, N4.5)
 pub(super) const IPV6_UNICAST_HOPS: i32 = 16;
 pub(super) const IPV6_V6ONLY: i32 = 26;
 pub(super) const IPV6_RECVPKTINFO: i32 = 49;
 pub(super) const IPV6_TCLASS: i32 = 67;
 
-/// Socket/interface/route ioctl commands (Linux x86_64 ABI)
+/// Socket/interface/route ioctl commands (Linux x86_64 ABI, N4.5)
 pub(super) const SIOCADDRT: u64 = 0x890b;
 pub(super) const SIOCDELRT: u64 = 0x890c;
 pub(super) const SIOCGIFNAME: u64 = 0x8910;
@@ -411,7 +411,7 @@ pub(super) struct SockAddrIn {
     pub(super) sin_zero: [u8; 8],
 }
 
-// H.0.1-3: Compile-time ABI size assertion.
+// Compile-time ABI size assertion.
 const _: [(); 16] = [(); core::mem::size_of::<SockAddrIn>()];
 const _: [(); 4] = [(); core::mem::offset_of!(SockAddrIn, sin_addr)];
 const _: [(); 4] = [(); core::mem::align_of::<SockAddrIn>()];
@@ -438,7 +438,7 @@ impl SockAddrIn {
     }
 }
 
-/// R180-24/R180-25 byte-level Linux ABI oracle.
+/// byte-level Linux ABI oracle.
 ///
 /// This is intentionally independent of the bundled userspace wrappers. It
 /// pins the native x86_64 `sa_family_t` bytes, network-order port/address bytes,
@@ -463,7 +463,7 @@ pub fn run_linux_wire_abi_self_test() {
     assert_eq!(LINUX_DIRENT64_NAME_OFFSET, 19);
 }
 
-/// struct sockaddr_in6 (Linux x86_64 ABI, 28 bytes)
+/// struct sockaddr_in6 (Linux x86_64 ABI, 28 bytes, N4.5)
 #[repr(C, align(4))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct SockAddrIn6 {
@@ -504,7 +504,7 @@ impl SockAddrIn6 {
     }
 }
 
-/// struct ifreq (Linux x86_64 ABI, 40 bytes)
+/// struct ifreq (Linux x86_64 ABI, 40 bytes, N4.5)
 #[repr(C, align(8))]
 #[derive(Clone, Copy, Debug)]
 pub(super) struct IfReq {
@@ -528,7 +528,7 @@ impl Default for IfReq {
     }
 }
 
-/// struct ifconf (Linux x86_64 ABI, 16 bytes)
+/// struct ifconf (Linux x86_64 ABI, 16 bytes, N4.5)
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct IfConf {
@@ -584,7 +584,7 @@ const _: [(); 96] = [(); core::mem::offset_of!(RtEntry, rt_mtu)];
 const _: [(); 104] = [(); core::mem::offset_of!(RtEntry, rt_window)];
 const _: [(); 112] = [(); core::mem::offset_of!(RtEntry, rt_irtt)];
 
-/// struct sockaddr_un (Linux x86_64 ABI, 110 bytes)
+/// struct sockaddr_un (Linux x86_64 ABI, 110 bytes, N4.1)
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SockAddrUn {
@@ -597,7 +597,7 @@ const _: [(); 2] = [(); core::mem::align_of::<SockAddrUn>()];
 const _: [(); 0] = [(); core::mem::offset_of!(SockAddrUn, sun_family)];
 const _: [(); 2] = [(); core::mem::offset_of!(SockAddrUn, sun_path)];
 
-/// struct cmsghdr (Linux x86_64 ABI, 16 bytes)
+/// struct cmsghdr (Linux x86_64 ABI, 16 bytes, N4.1)
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct CMsgHdr {
@@ -793,7 +793,7 @@ impl crate::process::FileOps for SocketFile {
     }
 
     fn try_clone_box(&self) -> Result<crate::process::FileDescriptor, ()> {
-        // Allocate/admit the exact-lifetime outer owner before
+        // allocate/admit the exact-lifetime outer owner before
         // incrementing socket ownership. Finalization is infallible, so no
         // compensating refcount rollback is needed under Process.
         let prepared = crate::process::FileDescriptor::try_prepare(mm::HeapClass::SocketObject)?;
@@ -843,7 +843,7 @@ impl crate::process::FileOps for SocketFile {
         "SocketFile"
     }
 
-    // M0-6 poll/select: classify a socket fd for the readiness probe. Carries ONLY
+    // poll/select: classify a socket fd for the readiness probe. Carries ONLY
     // the Copy ids (cap_id, socket_id) — NEVER an Arc<SocketState> — so the probe
     // pass re-resolves the socket fresh each tick under no lock and a Drop-bearing
     // TCB is never parked here. Without this override the fd would fall through to

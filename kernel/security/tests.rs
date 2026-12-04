@@ -426,7 +426,7 @@ impl SecurityTest for WxorxFullValidationTest {
     }
 }
 
-/// U55-6: Verify early-boot (pre-hardening) W^X + cross-alias handoff and
+/// Verify early-boot (pre-hardening) W^X + cross-alias handoff and
 /// post-cleanup/post-SMP zero low-identity executable pages + CR0.WP + EFER.NXE.
 struct EarlyBootWxorxHandoffTest;
 
@@ -599,7 +599,7 @@ impl SecurityTest for SpectreStatusTest {
         "Check Spectre/Meltdown mitigation effectiveness"
     }
 
-    // TCG `qemu64` exposes no IBRS/STIBP/SSBD. Capable
+    // STRICT-Q D3: TCG `qemu64` exposes no IBRS/STIBP/SSBD. Capable
     // hardware still runs the check and reports its pass or failure.
     fn scope(&self) -> TestScope {
         TestScope::OutOfScope {
@@ -684,7 +684,7 @@ impl SecurityTest for SpectreV2RetpolineTest {
         "Verify retpoline mitigation for indirect calls"
     }
 
-    // Retpoline and CET belong to N6.
+    // STRICT-Q D3: retpoline and CET belong to N6.
     fn scope(&self) -> TestScope {
         TestScope::OutOfScope {
             milestone: "N6",

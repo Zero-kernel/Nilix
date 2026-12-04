@@ -47,7 +47,7 @@ const DEFAULT_QUEUE_SIZE: u16 = 128;
 const MAX_PENDING: usize = 64;
 
 // ============================================================================
-// R37-3 FIX (Codex review): Timeout Resource Tracking
+// Timeout Resource Tracking
 // ============================================================================
 //
 // When a request times out, we keep DMA buffers pinned to prevent UAF (the
@@ -572,7 +572,7 @@ pub struct VirtioBlkDevice {
     /// avoiding per-I/O buddy alloc/scrub/free when `mm::dma::is_iommu_legacy()`.
     /// Cleared and bypassed immediately whenever IOMMU is probing/active/failed.
     legacy_dma_pool: Mutex<LegacyDmaPool>,
-    /// R180-27/D1: aggregate charge for every ordinary-heap allocation owned
+    /// Aggregate charge for every ordinary-heap allocation owned
     /// by this device. Kept last so owned buffers are destroyed first.
     _heap_charge: HeapCharge,
 }
@@ -620,7 +620,7 @@ struct RequestBuffer {
 /// This structure stores all information needed to correctly free resources
 /// when a completion arrives, preventing UAF on stale completions.
 ///
-/// R94-13 Enhancement: Uses DmaBuffer for automatic IOMMU mapping management.
+/// Enhancement: Uses DmaBuffer for automatic IOMMU mapping management.
 /// When DmaBuffer is dropped, the IOMMU mapping is automatically removed.
 struct RequestMeta {
     /// Head descriptor index (matches used.id from the device).
@@ -639,7 +639,7 @@ struct RequestMeta {
     abandoned: bool,
 }
 
-/// Direction-safe borrowed payload for synchronous I/O.
+/// direction-safe borrowed payload for synchronous I/O.
 /// Writes stay immutable and no longer require an infallible caller-buffer clone.
 enum SyncRequestData<'a> {
     Read(&'a mut [u8]),
@@ -840,7 +840,7 @@ impl VirtioBlkDevice {
             return Err(BlockError::NotSupported);
         }
 
-        // R180-27/D1 FIX: reserve the complete ordinary-heap ownership set
+        // Reserve the complete ordinary-heap ownership set
         // before the first allocation. The estimate is reconciled with actual
         // allocator capacities while every object is still private.
         let estimated_heap_bytes = arc_charge_bytes::<Self>()
@@ -1109,7 +1109,7 @@ impl VirtioBlkDevice {
     /// frees its resources correctly, and returns the completion result.
     /// For abandoned (timed-out) requests, it cleans up silently and returns None.
     ///
-    /// R94-13 Enhancement: DmaBuffer is now dropped automatically when RequestMeta
+    /// Enhancement: DmaBuffer is now dropped automatically when RequestMeta
     /// goes out of scope, ensuring IOMMU mappings are cleaned up properly.
     fn complete_used_entry(&self, used: VringUsedElem) -> Option<RequestCompletion<DmaBuffer>> {
         let mut buffers = self.req_buffers.lock();
@@ -1393,7 +1393,7 @@ impl VirtioBlkDevice {
                 return Err(BlockError::NotSupported);
             }
 
-            // U41-3 FIX: device configuration is not immutable across a
+            // Device configuration is not immutable across a
             // reset. Re-read the authoritative capacity and negotiated block
             // size before publishing DRIVER_OK; if geometry changed, keep the
             // device failed rather than issuing requests with stale bounds.
@@ -1486,7 +1486,7 @@ impl VirtioBlkDevice {
     /// Acquire a DMA bounce buffer, reusing a cached Legacy-mode buffer when
     /// IOMMU is strictly inactive (`mm::dma::is_iommu_legacy()`). Any IOMMU
     /// probing/active/failed state drops cached buffers and delegates to
-    /// on-demand `alloc_dma_buffer`.
+    /// on-demand `alloc_dma_buffer()`.
     fn acquire_dma_buffer(
         &self,
         size: usize,
@@ -1534,7 +1534,7 @@ impl VirtioBlkDevice {
 
     /// Return a cleanly retired Legacy-mode 4 KiB or 64 KiB DMA buffer to the
     /// pool. IOMMU-mapped or other-sized buffers are always dropped so
-    /// `DmaBuffer::drop` unmaps and scrubs them immediately.
+    /// `DmaBuffer::drop()` unmaps and scrubs them immediately.
     fn recycle_dma_buffer(&self, buf: DmaBuffer, is_header: bool) {
         const LARGE_POOL_BYTES: usize = 64 * 1024;
         if !buf.is_iommu_mapped() && mm::dma::is_iommu_legacy() {
@@ -1888,7 +1888,7 @@ impl VirtioBlkDevice {
             }
         };
 
-        // Resources are now freed by complete_used_entry
+        // Resources are now freed by complete_used_entry()
         // No need to free DMA buffers or release buffer slot here
 
         result
@@ -2174,7 +2174,7 @@ impl BlockDevice for VirtioBlkDevice {
             bio.complete(Err(error));
             return Err(error);
         }
-        // U41-1: a BIO security tag is part of the device boundary, not
+        // A BIO security tag is part of the device boundary, not
         // advisory metadata.  Enforce the same file-permission hook used by
         // VFS before touching DMA buffers or issuing a device request.  A
         // missing tag is treated as an internal/kernel-originated BIO and is
@@ -2347,7 +2347,7 @@ impl BlockDevice for VirtioBlkDevice {
     }
 
     fn durability(&self) -> crate::DurabilityGuarantee {
-        // Flush below returns Ok without the feature. The spec lets a
+        // flush() below returns Ok without the feature. The spec lets a
         // driver deduce write-through then, but legacy devices make that unsafe
         // to promise, so only a negotiated barrier counts.
         if self.features & blk_features::VIRTIO_BLK_F_FLUSH != 0 {
@@ -2558,7 +2558,7 @@ impl BlockDevice for VirtioBlkDevice {
             }
         };
 
-        // Resources are now freed by complete_used_entry
+        // Resources are now freed by complete_used_entry()
         // No need to free DMA buffers or release buffer slot here
 
         result

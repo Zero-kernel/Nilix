@@ -194,7 +194,7 @@ struct WatchdogState {
     slots: [WatchdogSlot; MAX_WATCHDOG_SLOTS],
     /// Mutex for slot allocation (registration/unregistration serialization).
     alloc_guard: Mutex<()>,
-    /// Global generation counter for unique handle generation (64-bit).
+    /// Global generation counter for unique handle generation (64-bit, R89-2).
     next_generation: AtomicU64,
     /// O(1) slot search hint (updated under `alloc_guard`).
     next_slot_hint: core::sync::atomic::AtomicUsize,
@@ -319,7 +319,7 @@ pub fn unregister_watchdog(handle: &WatchdogHandle) -> Result<(), WatchdogError>
         return Err(WatchdogError::StaleHandle);
     }
 
-    // Hold alloc_guard to serialize clear with registration
+    // Hold alloc_guard to serialize clear() with registration
     let _guard = st.alloc_guard.lock();
 
     let slot = &st.slots[handle.slot];

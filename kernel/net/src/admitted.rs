@@ -40,7 +40,7 @@ const WIRE_ENCAPSULATION_HEADROOM: usize = 80;
 
 #[cfg(test)]
 std::thread_local! {
-    /// RF180-41 REVIEW FIX: fault injection is scoped to the invoking test
+    /// REVIEW FIX: fault injection is scoped to the invoking test
     /// thread. A process-global flag let parallel builders consume another
     /// test's injected failure and made both positive and negative assertions
     /// nondeterministic.
@@ -806,7 +806,7 @@ impl<K: Ord, V> AdmittedMap<K, V> {
         }
         // Admission conversion is fallible when the shared ledger detects a
         // corrupted reservation. Propagate the failure instead of panicking
-        // on a runtime publication path (U15-5/U23-2).
+        // on a runtime publication path.
         let replacement_charge = prepared
             .reservation
             .commit()

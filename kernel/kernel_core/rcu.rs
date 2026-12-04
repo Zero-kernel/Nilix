@@ -81,7 +81,7 @@ static CALLBACK_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// Nested calls are supported via reference counting.
 static RCU_READERS: CpuLocal<AtomicUsize> = CpuLocal::new(|| AtomicUsize::new(0));
 
-/// M4-1 (force-init): pre-allocate the `RCU_READERS` per-CPU slab before IRQs are
+/// (force-init): pre-allocate the `RCU_READERS` per-CPU slab before IRQs are
 /// enabled. `on_scheduler_tick` (the timer-IRQ scheduler hook) UNCONDITIONALLY calls
 /// `rcu_timer_tick() -> rcu_quiescent_state() -> RCU_READERS.with(...)` every tick;
 /// without this the first AP timer IRQ would lazily heap-allocate the CpuLocal slab in
@@ -133,7 +133,7 @@ enum CallbackState {
     /// cannot alias a mapping or physical block whose reclamation was not
     /// proven safe.
     Quarantined,
-    /// A stack callback cleared its leaves and left the TLB flush
+    /// C3 (#90): a stack callback cleared its leaves and left the TLB flush
     /// to the kernel-stack flush batch (`kstack_flush`). The PID slot stays
     /// occupied, so the PID and its virtual stack slot cannot be handed out
     /// again before that flush; the batch then frees the slot or quarantines it.
@@ -664,7 +664,7 @@ fn rcu_preempt_disable_stable_cpu() -> usize {
 /// do anything that could cause a context switch while in an RCU read-side
 /// critical section.
 ///
-/// # Migration Safety
+/// # P2-7 Migration Safety
 ///
 /// Uses `rcu_preempt_disable_stable_cpu()` to bind both preemption disable
 /// and reader counter increment to the same CPU ID, preventing counter
@@ -687,7 +687,7 @@ pub fn rcu_read_lock() {
 /// When the reader count drops to zero, this CPU's quiescent state is
 /// updated to allow pending grace periods to complete.
 ///
-/// # Migration Safety
+/// # P2-7 Migration Safety
 ///
 /// Preemption is still disabled from `rcu_read_lock()`, so the CPU ID is
 /// stable. All per-CPU accesses use explicit `cpu_id` rather than implicit
@@ -713,7 +713,7 @@ pub fn rcu_read_unlock() {
 
     // If all readers on this CPU are done, mark quiescent state
     if remaining == 0 {
-        // Use Acquire to synchronize with SeqCst increment in synchronize_rcu.
+        // Use Acquire to synchronize with SeqCst increment in synchronize_rcu().
         // This ensures we see the latest epoch value and don't store a stale epoch
         // that could cause synchronize_rcu() to block indefinitely.
         let epoch = GLOBAL_EPOCH.load(Ordering::Acquire);
@@ -767,7 +767,7 @@ pub fn rcu_quiescent_state() {
 ///
 /// Caller must ensure no RCU read-side critical section is active on this CPU.
 ///
-/// # FIX: Memory Ordering
+/// # R72-3 FIX: Memory Ordering
 ///
 /// Uses `Ordering::Acquire` to synchronize with the `Ordering::SeqCst` increment
 /// in `synchronize_rcu()`. This ensures we never store a stale epoch value that
@@ -777,7 +777,7 @@ pub fn rcu_quiescent_state() {
 /// reach the target epoch.
 #[inline]
 pub unsafe fn rcu_quiescent_state_force() {
-    // Use Acquire ordering to pair with SeqCst increment in synchronize_rcu.
+    // Use Acquire ordering to pair with SeqCst increment in synchronize_rcu().
     // This prevents storing a stale epoch that would stall grace periods.
     let epoch = GLOBAL_EPOCH.load(Ordering::Acquire);
     current_cpu().rcu_epoch.store(epoch, Ordering::Release);
@@ -836,7 +836,7 @@ fn allocate_epoch_or_panic() -> u64 {
 /// This function busy-waits and should not be called from interrupt context.
 /// For non-blocking operation, use `call_rcu()` instead.
 pub fn synchronize_rcu() {
-    // Use the same checked CAS allocator as asynchronous
+    // use the same checked CAS allocator as asynchronous
     // callbacks.  `fetch_add` mutates before overflow can be detected; at
     // u64::MAX that wrapped GLOBAL_EPOCH while COMPLETED_EPOCH remained high,
     // making later callbacks appear prematurely complete.  Exhaustion now
@@ -861,7 +861,7 @@ pub fn synchronize_rcu() {
         .max(target);
 
     // Drain any callbacks that are now safe to run.
-    // Writers expect `synchronize_rcu` to leave no completed
+    // Writers expect `synchronize_rcu()` to leave no completed
     // callbacks behind, so drain without a budget limit.
     //
     // Acquire exclusive drain ownership before draining to
@@ -949,7 +949,7 @@ fn stack_slot_index(pid: usize) -> usize {
         .unwrap_or_else(|| panic!("RCU: invalid PID for a kernel-stack slot"))
 }
 
-/// Keep the currently running stack callback's PID slot occupied
+/// C3 (#90): keep the currently running stack callback's PID slot occupied
 /// after the callback returns, until the kernel-stack flush batch has flushed
 /// the TLB for the leaves the callback cleared.
 ///
@@ -1043,7 +1043,7 @@ fn call_rcu_class(
 /// ensuring we never run callbacks before their grace period has
 /// actually finished (which would cause use-after-free).
 ///
-/// # (Part 2): Grace Period Completion
+/// # R71-1 FIX (Part 2): Grace Period Completion
 ///
 /// Before draining callbacks, this function checks if any pending grace
 /// periods can be completed. If `GLOBAL_EPOCH > COMPLETED_EPOCH` and all
@@ -1051,7 +1051,7 @@ fn call_rcu_class(
 /// This ensures `call_rcu()` callbacks make forward progress even without
 /// explicit `synchronize_rcu()` calls.
 ///
-/// # FIX: Adaptive Drain Budget
+/// # R108-4 FIX: Adaptive Drain Budget
 ///
 /// Uses an adaptive drain budget based on callback backlog depth.  Under
 /// normal load (backlog < 256), drains at most 16 callbacks per invocation.
@@ -1061,7 +1061,7 @@ fn call_rcu_class(
 ///
 /// The number of callbacks that were executed.
 pub fn poll() -> usize {
-    // R71-1 FIX (Part 2): Try to complete any pending grace periods.
+    // Try to complete any pending grace periods.
     // This is the key addition that makes call_rcu() actually work without
     // synchronize_rcu() - we check if grace periods can complete on each poll.
     try_advance_completed_epoch();
@@ -1158,7 +1158,7 @@ fn all_cpus_quiescent(target: u64) -> bool {
     highest_quiescent_epoch(GLOBAL_EPOCH.load(Ordering::Acquire)) >= target
 }
 
-/// Compute the callback drain budget for `poll`.
+/// Compute the callback drain budget for `poll()`.
 ///
 /// Uses the lock-free `CALLBACK_COUNT` atomic to determine queue depth and
 /// selects a drain budget via coarse thresholds.  This keeps the hot
@@ -1178,13 +1178,13 @@ fn callback_drain_budget() -> usize {
 
 /// Drain callbacks whose grace period has completed.
 ///
-/// # FIX: Parameterized drain budget
+/// # R108-4 FIX: Parameterized drain budget
 ///
 /// `max_callbacks` bounds the amount of work per invocation.  `poll()` passes
 /// an adaptive budget based on backlog depth; `synchronize_rcu()` passes
 /// `usize::MAX` to drain all completed callbacks before returning.
 ///
-/// # FIX: Single-consumer serialization
+/// # R109-2 FIX: Single-consumer serialization
 ///
 /// Only one drainer can be active at a time to preserve FIFO ordering.
 /// `poll()` callers yield immediately if another drain is in progress.
@@ -1244,7 +1244,7 @@ fn drain_callbacks_inner(done_epoch: u64, max_callbacks: usize) -> usize {
         count += 1;
     }
 
-    // Every stack callback above has had its `finish_running`, and
+    // C3 (#90): every stack callback above has had its `finish_running`, and
     // drain ownership is still held, so the kernel-stack flush batch may
     // complete here if it is full or old enough.
     crate::kstack_flush::drain_epilogue();

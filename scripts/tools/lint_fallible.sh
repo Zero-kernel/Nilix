@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# D2-ERR-VFS-FALLIBILITY: mechanized fallibility lint (PO-VFS-01 section 4.2, as-built).
+# Mechanized fallibility lint (PO-VFS-01 section 4.2, as-built).
 #
 # Flags INFALLIBLE heap-growth operations on recoverable VFS paths -- operations
 # that turn an out-of-memory condition into a kernel panic instead of a returned
@@ -75,7 +75,7 @@ for f in $files; do
                     fname=substr(l, RSTART, RLENGTH); sub(/^fn[[:space:]]+/, "", fname)
                 }
                 istest[rid] = (fname ~ /(^|_)test(_|$)/) ? 1 : 0
-                # Readdir bodies are scanned under a STRICTER rule (see
+                # readdir bodies are scanned under a STRICTER rule (see
                 # pass 2). Every Inode::readdir builds a DirEntry name on the heap
                 # per entry, and unprivileged enumeration reaches it, so the usual
                 # "bounded literal" and fn-scope-guard escapes do not apply there.

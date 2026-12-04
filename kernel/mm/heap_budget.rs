@@ -1,6 +1,6 @@
 //! Kernel-heap byte-budget arbiter.
 //!
-//! # Problem class (synthesis / INV-RES-03)
+//! # Problem class (R178 synthesis / INV-RES-03)
 //!
 //! Subsystem retained-metadata budgets (conntrack, futex buckets, page-cache
 //! index, audit ring, …) were each independently derived from the same
@@ -58,8 +58,8 @@
 //! Numeric object caps that previously dwarfed residual (MAX_MAP_COUNT 65536,
 //! MAX_SOCKETS_PER_NS 8192, MAX_RW_SIZE == HEAP) are now residual-derived so
 //! declared limits cannot alone exceed GENERAL_RESIDUAL_BYTES. Full runtime
-//! aggregate admission for every PCB/cap/RCU/RAMFS path remains D1 design work
-//! . This closes the "cap >> residual" subclass.
+//! aggregate admission for every PCB/cap/RCU/RAMFS path remains D1 design work.
+//! This closes the "cap >> residual" subclass.
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -181,7 +181,7 @@ const _: () = assert!(
 );
 const _: () = assert!(NORMAL_HEAP_SIZE_BYTES + EMERGENCY_HEAP_SIZE_BYTES == HEAP_SIZE_BYTES);
 const _: () = assert!(TRANSIENT_PEAK_BYTES <= ADMITTED_HEAP_BYTES);
-// D1-RES partition non-oversubscription: the boot unledgered footprint budget
+// partition non-oversubscription: the boot unledgered footprint budget
 // plus the two floors whose real allocations are NOT ledger-charged
 // (page-cache metadata, audit ring) must fit inside the withheld fixed
 // reserve. Conntrack and futex charge their real allocations through the

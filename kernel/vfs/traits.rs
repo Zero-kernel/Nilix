@@ -110,8 +110,8 @@ pub trait FileSystem: Send + Sync {
 
     /// Remove a file or empty directory.
     ///
-    /// `expected_ino` / `must_be_dir` mirror `rename`'s identity-binding discipline
-    /// . The fs MUST, under its directory lock, verify that `name` still
+    /// `expected_ino` / `must_be_dir` mirror `rename`'s identity-binding discipline.
+    /// The fs MUST, under its directory lock, verify that `name` still
     /// resolves to `expected_ino` (else fail closed) AND that the revalidated entry satisfies
     /// `must_be_dir` (`None` = any type; `Some(true)` = must be a directory, else
     /// `FsError::NotDir`; `Some(false)` = must NOT be a directory, else `FsError::IsDir`) —
@@ -130,7 +130,7 @@ pub trait FileSystem: Send + Sync {
         Err(FsError::NotSupported)
     }
 
-    /// Rename an entry. `noreplace` (slice 2, from renameat2 RENAME_NOREPLACE) makes
+    /// Rename an entry. `noreplace` (M0-6 slice 2, from renameat2 RENAME_NOREPLACE) makes
     /// an existing destination an error (EEXIST) instead of being overwritten.
     /// `expected_src_ino` / `expected_dest_ino` bind the caller's DAC/sticky/LSM decision to
     /// the inode actually moved: the fs MUST verify (under its rename lock) that the source
@@ -502,7 +502,7 @@ pub trait Inode: Send + Sync {
     /// Atomically selects EOF and writes data under inode-level serialization.
     /// This makes O_APPEND writes atomic across independent file handles.
     ///
-    /// The default fails closed. A stat+write_at fallback is
+    /// The default fails closed. A stat()+write_at() fallback is
     /// inherently racy across independent handles, so filesystems must provide
     /// explicit inode-level append serialization.
     ///
@@ -587,7 +587,7 @@ pub trait Inode: Send + Sync {
     /// Get as Any for downcasting
     fn as_any(&self) -> &dyn Any;
 
-    /// Get as mutable Any for downcasting (cap_id attachment)
+    /// Get as mutable Any for downcasting (U.S2-SLICE-3B cap_id attachment)
     fn as_any_mut(&mut self) -> &mut dyn Any;
 }
 
@@ -1408,7 +1408,7 @@ pub struct FileHandle {
     cached_bits: u8,
 }
 
-// `FileHandle` fits strictly inside `FileDescriptorStorage::Inline`
+// Phase 5 invariant: `FileHandle` fits strictly inside `FileDescriptorStorage::Inline`
 // (5 * 8 = 40 bytes), eliminating per-descriptor heap/recycle-pool locking on every
 // `open`, `dup*`, `fork`, and `close`.
 const _: () = assert!(core::mem::size_of::<FileHandle>() <= 40);
@@ -1542,7 +1542,7 @@ impl FileHandle {
     /// U.S2 SLICE-3B: Get the underlying inode for cap allocation.
     ///
     /// Returns a reference to the Arc<dyn Inode> backing this handle.
-    /// Fsync/fdatasync for this open description.
+    /// fsync/fdatasync for this open description.
     ///
     /// Reaches the filesystem through the descriptor's own lifetime owner, so a
     /// pivot or namespace change cannot retarget the barrier. The caller must
@@ -1631,7 +1631,7 @@ impl FileHandle {
         Ok(prepared.finalize(self.clone()))
     }
 
-    /// N4.1 (`SCM_RIGHTS`): clone this handle with a fresh unbound `cap_id`
+    /// (`SCM_RIGHTS`): clone this handle with a fresh unbound `cap_id`
     /// so the receiving process can install its own capability entry.
     fn try_clone_detached_descriptor(&self) -> Result<FileDescriptor, ()> {
         self.offset
@@ -2009,7 +2009,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
             }
         }
         let sync = cur_flags.is_sync();
-        // Match `FileHandle::write` — use inode-level
+        // match `FileHandle::write` — use inode-level
         // atomic `append_write*` for O_APPEND and `write_buffered_at` for
         // non-O_SYNC writes so ext2 buffered writeback and multi-FD append
         // atomicity are preserved identically.
@@ -2185,7 +2185,7 @@ impl FileOps for FileHandle {
         if !self.seekable && !dir_seek {
             return Some(Err(SyscallError::EINVAL));
         }
-        // SEEK_END(2) on regular files requires `inode.stat` outside Process lock;
+        // SEEK_END(2) on regular files requires `inode.stat()` outside Process lock;
         // on directories Linux rejects SEEK_END with EINVAL.
         if whence == 2 {
             if !self.seekable {
@@ -2298,7 +2298,7 @@ impl FileOps for FileHandle {
     /// via inherited/pre-policy fds that bypass path-based R153-2 check.
     fn stat(&self) -> Result<VfsStat, SyscallError> {
         let inode_stat = self.inode.stat().map_err(SyscallError::from)?;
-        // D2-ABI-STAT-LAYOUT: oversized size/blocks fail closed as EOVERFLOW.
+        // Oversized size/blocks fail closed as EOVERFLOW.
         let vfs_stat = VfsStat::try_from(inode_stat)?;
         // A running task whose subject cannot be built fails
         // closed; only kernel context (no task) has no subject to check.
@@ -3105,7 +3105,7 @@ mod tests {
 
         let cloned = original.try_clone().expect("fallible descriptor clone");
         let two_descriptors = mm::heap_class_snapshot(HeapClass::Vfs);
-        // `FileHandle` (<= 40B) is stored inline in `FileDescriptor`,
+        // Phase 5: `FileHandle` (<= 40B) is stored inline in `FileDescriptor`,
         // so cloning shares the admitted `SharedFileOffsetInner` with zero extra
         // VFS heap charge.
         assert_eq!(

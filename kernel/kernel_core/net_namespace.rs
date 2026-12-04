@@ -43,7 +43,7 @@ use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 use mm::{arc_charge_bytes, try_reserve_heap, HeapCharge, HeapClass};
 use spin::{Mutex, RwLock};
 
-// D3-NETNS-DATAPLANE: per-namespace dataplane state (ARP cache) lives in the
+// per-namespace dataplane state (ARP cache) lives in the
 // net crate; kernel_core owns the namespace objects and serves lookups to the
 // net crate through the `NetNsDeviceHooks` trait (net cannot depend on
 // kernel_core — dependency cycle).
@@ -173,7 +173,7 @@ fn is_configurable_host_ip(ip: net::Ipv4Addr) -> bool {
 
 /// Guard for atomic namespace count management.
 ///
-/// # FIX
+/// # R77-5 FIX
 ///
 /// This guard owns the global namespace count until ownership is transferred to
 /// a constructed `NetNamespace`. Before that point it automatically decrements
@@ -248,7 +248,7 @@ lazy_static::lazy_static! {
     /// Root network namespace - contains physical devices by default
     pub static ref ROOT_NET_NAMESPACE: Arc<NetNamespace> = Arc::new(NetNamespace::new_root());
 
-    /// D1-ISO-NETNS-DATAPLANE FIX: id -> namespace lookup for the TX
+    /// Id -> namespace lookup for the TX
     /// device-ownership gate. Holds Weak so the registry never extends a
     /// namespace's lifetime (Drop still fires when the last process exits);
     /// rows are removed in NetNamespace::drop, so the map size tracks LIVE
@@ -310,7 +310,7 @@ pub struct NetNamespace {
     /// Loopback interface is always present (127.0.0.1)
     has_loopback: bool,
 
-    /// D3-NETNS-DATAPLANE FIRST-SLICE: Per-namespace ARP cache.
+    /// FIRST-SLICE: Per-namespace ARP cache.
     ///
     /// Each namespace (including root) owns isolated IP->MAC mappings; entry
     /// storage is heap-admitted to `HeapClass::NetnsConfig`. Held behind an
@@ -362,7 +362,7 @@ pub struct NetNamespace {
     /// Per-namespace `lo` MTU for child namespaces.
     lo_mtu: AtomicU32,
 
-    /// Exact-lifetime charge for this namespace's Arc allocation.
+    /// exact-lifetime charge for this namespace's Arc allocation.
     /// Root is constructed before runtime admission is published and stores
     /// `None`; every user-reachable child stores `Some`.
     _arc_heap_charge: Option<HeapCharge>,
@@ -400,7 +400,7 @@ impl NetNamespace {
             refcount: AtomicU32::new(1),
             devices: RwLock::new(BTreeSet::new()),
             has_loopback: true,
-            // D3-NETNS-DATAPLANE: bounded per-ns cache (256 entries), entry
+            // Bounded per-ns cache (256 entries), entry
             // storage dual-leased against the NetnsConfig class ceiling AND
             // this namespace's config budget.
             arp_cache: Arc::new(Mutex::new(ArpCache::with_defaults_budgeted(
@@ -427,7 +427,7 @@ impl NetNamespace {
     /// Child namespaces start with only a loopback interface.
     /// Physical devices must be explicitly moved into child namespaces.
     ///
-    /// # FIX
+    /// # R77-5 FIX
     ///
     /// Uses `NsCountGuard` to own the global namespace count until a concrete
     /// `NetNamespace` exists; ownership then transfers to `NetNamespace::drop`.
@@ -440,11 +440,11 @@ impl NetNamespace {
         // The guard increments the count and will auto-decrement on drop unless committed.
         let count_guard = NsCountGuard::new(&NET_NS_COUNT, MAX_NET_NS_COUNT)?;
 
-        // Overflow-safe namespace ID allocation
+        // overflow-safe namespace ID allocation
         let id = NEXT_NET_NS_ID
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_add(1))
             .map_err(|_| {
-                // count_guard will auto-rollback on drop (pattern)
+                // count_guard will auto-rollback on drop (R77-5 pattern)
                 NetNsError::NamespaceIdOverflow
             })?;
 
@@ -471,7 +471,7 @@ impl NetNamespace {
         )
         .map_err(|_| NetNsError::OutOfMemory)?;
 
-        // D3-NETNS-DATAPLANE: bounded per-ns cache (256 entries), entry storage
+        // Bounded per-ns cache (256 entries), entry storage
         // dual-leased against the NetnsConfig class ceiling AND this namespace's
         // config budget.
         let arp_cache_charge = reserve_netns_arc_charge::<Mutex<ArpCache>>()?;
@@ -518,7 +518,7 @@ impl NetNamespace {
         count_guard.commit();
         let child = Arc::try_new(child).map_err(|_| NetNsError::OutOfMemory)?;
 
-        // D1-ISO-NETNS-DATAPLANE FIX: publish the id -> namespace row consumed
+        // Publish the id -> namespace row consumed
         // by the TX device-ownership gate. Weak: the registry must never keep a
         // dead namespace alive; the matching remove is in Drop.
         //
@@ -565,7 +565,7 @@ impl NetNamespace {
         self.refcount.load(Ordering::Acquire)
     }
 
-    /// Increment reference count (overflow-safe).
+    /// Increment reference count (R112-2: overflow-safe).
     #[inline]
     pub fn inc_ref(&self) {
         self.refcount
@@ -622,7 +622,7 @@ impl NetNamespace {
         self.devices.read().len()
     }
 
-    /// D3-NETNS-DATAPLANE: Get this namespace's ARP cache.
+    /// Get this namespace's ARP cache.
     ///
     /// Returns a clone of the cache `Arc`, NOT a namespace reference: the
     /// caller (ultimately the net crate's RX/TX paths, via the
@@ -1012,7 +1012,7 @@ pub fn root_net_namespace() -> Arc<NetNamespace> {
     ROOT_NET_NAMESPACE.clone()
 }
 
-/// D1-ISO-NETNS-DATAPLANE FIX: does namespace `ns_id` own device `device_idx`?
+/// Does namespace `ns_id` own device `device_idx`?
 ///
 /// Ownership truth for the net crate's TX gate (via `NetNsDeviceHooks`):
 /// - ns 0 (root) owns every registered physical device by default — physical
@@ -1054,7 +1054,7 @@ pub fn net_ns_owns_device(ns_id: u64, device_idx: u32) -> bool {
     }
 }
 
-/// D3-NETNS-DATAPLANE: Look up a network namespace by ID.
+/// Look up a network namespace by ID.
 ///
 /// Returns the root namespace for ID 0, or looks up child namespaces
 /// in the registry. Returns None if the namespace ID is unknown or
@@ -1078,7 +1078,7 @@ pub fn lookup_net_ns(ns_id: u64) -> Option<Arc<NetNamespace>> {
 /// This operation requires CAP_NET_ADMIN in both the source and
 /// destination namespaces.
 ///
-/// # FIX
+/// # R75-3 FIX
 ///
 /// Added permission check: requires CAP_ADMIN (CAP_NET_ADMIN equivalent)
 /// or root (euid == 0) to move devices between namespaces. Without this
@@ -1139,7 +1139,7 @@ impl Drop for NetNamespace {
         // immortal — a static Arc — so this fires for children only.)
         self.config_budget.close();
         if self.level > 0 {
-            // D1-ISO-NETNS-DATAPLANE FIX: remove the id -> namespace row so the
+            // Remove the id -> namespace row so the
             // registry tracks live namespaces only. A stale Weak would upgrade
             // to None anyway (fail-closed at the gate), but removing keeps the
             // map bounded by live count, matching the firewall-table contract.
@@ -1147,7 +1147,7 @@ impl Drop for NetNamespace {
             // Clean up per-namespace firewall table to prevent
             // unbounded growth of the global FIREWALL_TABLES map.
             net::firewall::firewall_remove_ns(self.id.0);
-            // J2-8: backstop the per-cgroup ephemeral-port budget — once this
+            // Backstop the per-cgroup ephemeral-port budget — once this
             // namespace is destroyed, nothing ever allocates an ephemeral port in
             // it again, so the alloc-time reaper would never run and any still
             // -charged binding for this ns would leak forever. Remove all (ns,*)

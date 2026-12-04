@@ -20,7 +20,7 @@ use x86_64::{
 /// for kernel `.text`/`.rodata`/`.data`/`.bss`, early heap, and low boot alias).
 pub const KERNEL_VIRT_BASE: u64 = 0xffff_ffff_8000_0000;
 
-/// N3.1a (#67): Dedicated high-half linear physical direct map (`PML4[273]`),
+/// Dedicated high-half linear physical direct map (`PML4[273]`),
 /// decoupled from the 1 GiB kernel image slot so physical RAM above 1 GiB is
 /// directly addressable without colliding with `PML4[511]` MMIO or KPTI entry islands.
 pub const DIRECT_MAP_PML4_INDEX: usize = 273;
@@ -636,7 +636,7 @@ const PTE_ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
 /// End of the lower canonical half, the user half of every address space.
 const USER_HALF_END: u64 = 0x0000_8000_0000_0000;
 
-/// R192-1/R192-2 FIX (D0-ISO-1): who owns the translation of a lower-half page.
+/// Who owns the translation of a lower-half page.
 ///
 /// User address spaces used to keep the boot identity map of physical 0-4 GiB
 /// as supervisor-only entries in the lower half; since D0-ISO-1 Approach A only
@@ -893,7 +893,7 @@ unsafe fn sync_kpti_user_root(edited: u64, pair: Option<(u64, u64)>) {
     }
 }
 
-/// R192-1 FIX (D0-ISO-1): lock-free classification of the lower-half page at
+/// lock-free classification of the lower-half page at
 /// `addr` in the active address space, for the user-memory primitives.
 ///
 /// It takes no lock, so it is usable under any lock and with interrupts off. A
@@ -908,7 +908,7 @@ pub fn user_page_access(addr: VirtAddr) -> UserPageAccess {
     classify_user_page(active_root(), addr.as_u64(), &read_direct_map_entry).0
 }
 
-/// R192-2 FIX (D0-ISO-1): the address of the first kernel-owned page of
+/// The address of the first kernel-owned page of
 /// `[start, start + len)` in the active address space, or `None`. A user
 /// mapping, heap or remap target must not contain one. Lock-free, with the same
 /// argument as [`user_page_access`].
@@ -916,7 +916,7 @@ pub fn first_kernel_owned_user_page(start: u64, len: u64) -> Option<u64> {
     first_kernel_owned_in(active_root(), start, len, &read_direct_map_entry)
 }
 
-/// R192 FIX (LEAD-MMAP-OWN-1): the address of the first page of
+/// The address of the first page of
 /// `[start, start + len)` that has any translation in the active address
 /// space, or `None`. A new mapping, heap grow or remap target is checked
 /// against the VMA records first; a translation the records do not cover is
@@ -1367,7 +1367,7 @@ impl PageTableManager {
         }
     }
 
-    /// R192-2 FIX (D0-ISO-1): whether `page` is in the lower half and owned by
+    /// Whether `page` is in the lower half and owned by
     /// the kernel in this manager's hierarchy. The user-range operations below
     /// refuse such a page: no syscall may map a user page under, reprotect,
     /// unmap or reclaim the identity map shared with the kernel.
@@ -1725,7 +1725,7 @@ impl PageTableManager {
         let mut cur_v = start_u;
         let mut cur_p = phys_start_u;
 
-        // Read-only prevalidation across all `count` leaves.
+        // Phase 1: read-only prevalidation across all `count` leaves.
         while checked < count {
             let addr = VirtAddr::new(cur_v);
             let pml4e = &pml4[usize::from(addr.p4_index())];
@@ -1783,7 +1783,7 @@ impl PageTableManager {
             cur_v = cur_v.wrapping_add((chunk as u64) * 4096);
         }
 
-        // Clear validated leaves in reverse order with zero local invlpg.
+        // Phase 2: clear validated leaves in reverse order with zero local invlpg.
         let mut cleared = 0usize;
         let mut matched = 0usize;
         if span_count <= spans.len() {
@@ -2889,7 +2889,7 @@ impl PageTableManager {
             true
         }
 
-        // R192-2 FIX (D0-ISO-1): every caller prunes a user range. A table
+        // Every caller prunes a user range. A table
         // reached through a supervisor-only entry belongs to the kernel's
         // identity map, which other address spaces share; freeing it would
         // leave their entries pointing at a reused frame. Only tables whose
@@ -3181,7 +3181,7 @@ impl PageTableManager {
     }
 
     /// 转换虚拟地址到物理地址
-    /// Allocation-free accounting for intermediate frames created
+    /// allocation-free accounting for intermediate frames created
     /// by a failed fixed-size mapping transaction.
     ///
     /// After the caller clears every leaf PTE it installed, this detaches tracked
@@ -3702,7 +3702,7 @@ unsafe fn active_level_4_table(physical_memory_offset: VirtAddr) -> &'static mut
 ///     });
 /// }
 /// ```
-/// R153-10 NOTE: This function bypasses PT_LOCK and is restricted to single-CPU
+/// NOTE: This function bypasses PT_LOCK and is restricted to single-CPU
 /// early boot via the num_online_cpus() assertion. Post-SMP callers MUST use
 /// with_pt_lock() or with_current_manager() instead. All current call sites
 /// (memory_hardening::cleanup_identity_mapping, enforce_nx) are early-boot only.

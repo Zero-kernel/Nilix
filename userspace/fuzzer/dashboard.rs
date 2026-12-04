@@ -1,5 +1,5 @@
 // Fuzzing dashboard - metrics and reporting
-// CI Integration & Continuous Fuzzing
+// Phase 7: CI Integration & Continuous Fuzzing
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;

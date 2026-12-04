@@ -2,7 +2,7 @@
 //!
 //! Provides cross-CPU TLB invalidation for SMP systems.
 //!
-//! # Fix
+//! # R23-1/R23-3 Fix
 //!
 //! This module addresses the TLB coherency issues identified in Round 23 audit:
 //! - R23-1: COW page table modifications need TLB shootdown on all CPUs
@@ -115,7 +115,7 @@ fn next_shootdown_generation() -> u64 {
 }
 
 // ============================================================================
-// Per-Address-Space TLB Tracking (Architecture Improvement)
+// Per-Address-Space TLB Tracking (R68 Architecture Improvement)
 // ============================================================================
 
 /// Issue #109 §1.2: cache-line-isolated active CR3 slot for one CPU.
@@ -133,7 +133,7 @@ impl AlignedActiveCr3 {
     }
 }
 
-/// Allocation-free record of the canonical kernel CR3 root currently
+/// allocation-free record of the canonical kernel CR3 root currently
 /// active on each CPU.
 ///
 /// A fixed array avoids `CpuLocal` first-touch initialization in IRQ-return
@@ -355,7 +355,7 @@ fn is_invpcid_available() -> bool {
 
 /// Check if CR4.PCIDE is enabled on the current CPU (CR4 bit 17).
 ///
-/// R74-1 Enhancement: The `mm` crate cannot depend on the `security` crate's
+/// Enhancement: The `mm` crate cannot depend on the `security` crate's
 /// `is_pcid_enabled()` helper (would create cyclic dependency), so we read
 /// CR4 directly. This is a CPU-local check and doesn't require synchronization.
 #[inline]
@@ -365,7 +365,7 @@ fn is_pcid_enabled() -> bool {
 
 /// Flush all PCID-tagged TLB translations on CPUs without INVPCID.
 ///
-/// # Enhancement: Non-INVPCID PCID-Wide Flush
+/// # R74-1 Enhancement: Non-INVPCID PCID-Wide Flush
 ///
 /// When PCID is enabled but INVPCID is not available, a standard CR3 reload
 /// only flushes TLB entries for the *current* PCID. Stale entries for other
@@ -482,7 +482,7 @@ pub fn flush_page_local(addr: VirtAddr) {
 /// This is more efficient than CR3 reload when INVPCID type 2 is available,
 /// as it doesn't require reading/writing CR3.
 ///
-/// # Enhancement: PCID-Aware Flush
+/// # R74-1 Enhancement: PCID-Aware Flush
 ///
 /// Three code paths:
 /// 1. **INVPCID available**: Use INVPCID type 2 (most efficient, flushes all PCIDs)
@@ -502,11 +502,11 @@ pub fn flush_all_local() {
         // Most efficient path - single instruction
         unsafe { invpcid_all_nonglobal() };
     } else if is_pcid_enabled() {
-        // R74-1 Enhancement: PCID without INVPCID
+        // Enhancement: PCID without INVPCID
         // Toggle CR4.PCIDE to invalidate all PCID-tagged translations
         // More expensive (4 control register writes) but necessary for correctness
         //
-        // Wrap in without_interrupts to satisfy the IRQ-disabled contract.
+        // Wrap in without_interrupts() to satisfy the IRQ-disabled contract.
         // An interrupt during CR3/CR4 manipulation would find inconsistent page translation
         // state, potentially causing page faults or TLB corruption in the interrupt handler.
         x86_64::instructions::interrupts::without_interrupts(|| {
@@ -555,7 +555,7 @@ pub fn register_cpu_online_with_id(cpu_id: usize) {
 ///
 /// Reads cpu_local's authoritative registered-and-online bitmap.
 ///
-/// # FIX: Made public for IPI layer
+/// # R68-6 FIX: Made public for IPI layer
 ///
 /// The IPI layer needs to check online status before sending IPIs to avoid targeting
 /// CPUs that have LAPIC IDs registered but haven't completed initialization yet.
@@ -1030,7 +1030,7 @@ fn select_target_cpus_from_state(
 
 /// Collect target CPUs for TLB shootdown based on address space tracking.
 ///
-/// RF178-33 + Issue #109 §1.2: Uses a sparse scan over `online_cpu_mask()` of
+/// + Issue #109 §1.2: Uses a sparse scan over `online_cpu_mask()` of
 /// 64B-aligned per-CPU `SeqCst` CR3 snapshots. When every remote online CPU is
 /// tracked on a different non-zero CR3 (and PCID=0/NOFLUSH=0 holds), returns an
 /// empty `CpuMask` (0 remote IPIs) instead of broadcasting. Untracked (`0`)
@@ -1090,7 +1090,7 @@ fn collect_target_cpus(target_cr3: u64) -> CpuMask {
 /// out-of-order global generation from prematurely acknowledging an entry
 /// that the consumer has not yet flushed.
 ///
-/// # FIX: Graceful Fallback on Saturation
+/// # R106-5 FIX: Graceful Fallback on Saturation
 ///
 /// Returns `Some(ticket)` on enqueue, or `None` when the queue is saturated so
 /// the caller falls back to a full-flush `request_gen` epoch.
@@ -1202,7 +1202,7 @@ fn post_requests(targets: CpuMask, cr3: u64, start: u64, len: u64) -> (CpuMask, 
         if let Some(ticket) = enqueue_mailbox(mailbox, cr3, start, len) {
             target_tickets[cpu] = ticket;
         } else {
-            // R106-5 + Issue #109 §1.1 (H2): Queue saturated for this CPU.
+            // + Issue #109 §1.1 (H2): Queue saturated for this CPU.
             // Atomically mint a strictly-increasing per-mailbox fallback epoch
             // so concurrent MPSC saturated senders can never suffer an
             // out-of-order global generation race on `ack_gen`.
@@ -1242,7 +1242,7 @@ fn target_mailbox_completed(mailbox: &TlbShootdownMailbox, ticket: u64, is_fallb
 ///
 /// Returns true if all ACKs received, false on timeout.
 ///
-/// # FIX: Fail-Closed ACK Handling
+/// # R93-9 FIX: Fail-Closed ACK Handling
 ///
 /// Missing mailboxes return `false` (fail-closed) so no target CPU is ever skipped.
 fn wait_for_acks(dispatch: &ShootdownDispatch) -> bool {
@@ -1358,7 +1358,7 @@ struct ShootdownDispatch {
 }
 
 fn dispatch_shootdown_for_cr3(target_cr3: u64, start: u64, len: u64) -> Option<ShootdownDispatch> {
-    // R68 optimization: Use per-address-space tracking to target only relevant CPUs.
+    // optimization: Use per-address-space tracking to target only relevant CPUs.
     // target_cr3 == 0 deliberately broadcasts to every online CPU for shared
     // kernel mappings that are reachable through multiple distinct CR3 roots.
     let targets = collect_target_cpus(target_cr3);
@@ -1431,7 +1431,7 @@ fn flush_range_local(start: u64, len: u64) {
     if len == 0 {
         return;
     }
-    // Normalize at the callee boundary. Release callers may
+    // Normalize at the callee boundary.  Release callers may
     // provide an unaligned start/length; a debug-only assertion previously
     // caused the final partial page to be skipped in production.
     let aligned_start = start & !(PAGE_SIZE - 1);
@@ -1550,7 +1550,7 @@ impl Drop for ShootdownCpuPin {
 /// This function should be called after modifying page table entries that
 /// affect multiple pages or when the specific pages are not known.
 ///
-/// # Fix
+/// # R23-1 Fix
 ///
 /// Used in `copy_page_table_cow()` after marking parent PTEs as read-only.
 /// Ensures all CPUs (in SMP) see the updated COW mappings.
@@ -1567,7 +1567,7 @@ pub fn flush_current_as_all() {
 /// Flush non-global translations on every online CPU, independent of the CR3
 /// currently active on that CPU.
 ///
-/// Per-process kernel stacks live in shared high-half page-table
+/// per-process kernel stacks live in shared high-half page-table
 /// subtrees copied into many kernel and KPTI roots. Targeting only CPUs whose
 /// active CR3 equals the caller's root can leave a stale translation under a
 /// different root. A `target_cr3 == 0` mailbox request makes every receiver do
@@ -1632,7 +1632,7 @@ fn flush_all_impl(broadcast: bool) {
 /// * `start` - Starting virtual address (will be page-aligned down)
 /// * `len` - Length in bytes (will be rounded up to page boundary)
 ///
-/// # Fix
+/// # R23-3 Fix
 ///
 /// Used in `sys_munmap()` after unmapping pages but before freeing frames.
 /// Ensures no CPU (in SMP) retains stale TLB entries pointing to freed frames.
@@ -1908,7 +1908,7 @@ pub fn handle_shootdown_ipi() {
     }
 }
 
-/// ST-K2-P2(b): drains that delivered at least one acknowledgement from a #PF
+/// Drains that delivered at least one acknowledgement from a #PF
 /// Busy return (guest oracle builds only).
 #[cfg(feature = "syscall_test")]
 static ACKS_FROM_FAULT_DRAIN: AtomicU64 = AtomicU64::new(0);
@@ -1940,7 +1940,7 @@ pub fn drain_from_fault() {
     }
 }
 
-/// ST-K2-P2(b): see [`drain_from_fault`].
+/// See [`drain_from_fault`].
 #[cfg(feature = "syscall_test")]
 pub fn acks_from_fault_drain() -> u64 {
     ACKS_FROM_FAULT_DRAIN.load(Ordering::Acquire)

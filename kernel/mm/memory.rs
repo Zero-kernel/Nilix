@@ -78,7 +78,7 @@ pub struct BootInfo {
     /// of the buddy pool defensively, even if a mis-typed UEFI map reported it
     /// as conventional memory.
     pub kernel_phys_base: u64,
-    /// In-memory size of the kernel image in bytes.
+    /// in-memory size of the kernel image in bytes.
     pub kernel_phys_size: u64,
     /// BootInfo ABI version (must equal `BOOT_INFO_VERSION`). A mismatch
     /// means a stale bootloader; the kernel must stop before using its image
@@ -87,9 +87,9 @@ pub struct BootInfo {
     /// Placement provenance flags, appended after the v1 layout so a
     /// v2 kernel can inspect the stable `version` offset before trusting them.
     pub kaslr_flags: u64,
-    /// N3.1a (#67): virtual base of the linear physical direct map (`PML4[273]`).
+    /// Virtual base of the linear physical direct map (`PML4[273]`).
     pub direct_map_base: u64,
-    /// N3.1a (#67): exclusive upper physical bound covered by `PML4[273]`.
+    /// Exclusive upper physical bound covered by `PML4[273]`.
     pub direct_map_limit: u64,
 }
 
@@ -233,7 +233,7 @@ const BOOT_INFO_KASLR_RANDOMIZED: u64 = 1 << 0;
 /// bring-up; overflow is logged (never silently truncated).
 const MAX_RESERVED_RANGES: usize = 64;
 
-/// GAP-6 F8: reservation slots kept free for the boot metadata ranges (COW
+/// F8: reservation slots kept free for the boot metadata ranges (COW
 /// refcount table and buddy allocator metadata) appended after the builder.
 const BOOT_METADATA_RESERVATIONS: usize = 2;
 
@@ -249,12 +249,12 @@ const BOOT_METADATA_RESERVATIONS: usize = 2;
 // the heap-stats path reference it), so only the global registration is gated.
 // The kernel build never enables `host_harness`, so its allocator is unchanged.
 //
-// D1-RES R4: the global registration is the `InstrumentedKernelHeap` ZST shim
+// R4: the global registration is the `InstrumentedKernelHeap` ZST shim
 // below (not `ALLOCATOR` directly) so every allocation updates the monotone
 // `HEAP_PEAK_USED_BYTES` high-water under the SAME lock it already takes.
 static ALLOCATOR: LockedHeap = LockedHeap::empty();
 
-/// D1-RES R4: monotone high-water of normal-arena USED bytes
+/// R4: monotone high-water of normal-arena USED bytes
 /// (`early_used + slab_live`), updated on every allocation. Normal arena only;
 /// excludes the emergency arena.
 static HEAP_PEAK_USED_BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -281,7 +281,7 @@ fn with_early_allocator_lock<R>(f: impl FnOnce(&mut linked_list_allocator::Heap)
     }
 }
 
-/// D1-RES R4 + N3.1b (`HEAP-SCALE`): Global kernel heap dispatcher.
+/// R4 + N3.1b (`HEAP-SCALE`): Global kernel heap dispatcher.
 ///
 /// Before buddy publication, serves early boot allocations from the static 2 MiB
 /// `linked_list_allocator` in `PML4[511]/PDPT[510]`. Once buddy + `PML4[273]`
@@ -398,7 +398,7 @@ pub const EMERGENCY_HEAP_SIZE_BYTES: usize = 64 * 1024;
 /// alignment-dependent overlap.
 pub const NORMAL_HEAP_SIZE_BYTES: usize = HEAP_SIZE_BYTES - EMERGENCY_HEAP_SIZE_BYTES;
 
-/// N3.1b (`HEAP-SCALE`, #67): maximum runtime heap scaling multiplier
+/// Maximum runtime heap scaling multiplier
 /// (`128 * 2 MiB = 256 MiB` total kernel heap cap on `>= 16 GiB` systems).
 pub const MAX_HEAP_SCALE: usize = 128;
 
@@ -506,7 +506,7 @@ static MANAGED_PHYS_BASE: AtomicU64 = AtomicU64::new(0);
 static MANAGED_PHYS_PAGES: AtomicUsize = AtomicUsize::new(0);
 static MANAGED_PHYS_TOTAL_PAGES: AtomicUsize = AtomicUsize::new(0);
 
-/// N3.1a (#67): per-zone COW refcount table descriptor (boot-reserved physical
+/// per-zone COW refcount table descriptor (boot-reserved physical
 /// frames mapped via `PML4[273]`). Published once before AP bring-up.
 struct CowZoneEntry {
     base: AtomicU64,
@@ -546,7 +546,7 @@ const KERNEL_IMAGE_WINDOW_LIMIT: u64 = DEFAULT_DIRECT_MAP_LIMIT;
 /// # Arguments
 /// * `boot_info` - Bootloader 传递的启动信息，包含 UEFI 内存映射
 ///
-/// # FIX: Memory Map Validation
+/// # R72-4 FIX: Memory Map Validation
 /// Heap base is now validated against the UEFI memory map before selection,
 /// ensuring the chosen address falls within EFI_CONVENTIONAL_MEMORY regions.
 pub fn init_with_bootinfo(boot_info: &BootInfo) {
@@ -601,7 +601,7 @@ pub fn init_with_bootinfo(boot_info: &BootInfo) {
         status
     );
 
-    // N3.1a (#67): Discover up to MAX_BUDDY_ZONES disjoint EFI_CONVENTIONAL_MEMORY
+    // Discover up to MAX_BUDDY_ZONES disjoint EFI_CONVENTIONAL_MEMORY
     // regions across the full linear direct map (0..dm_limit), spanning both low
     // RAM (<3 GiB) and high RAM (>=4 GiB) without wasting metadata on PCI holes.
     let (mut regions, mut region_count) = select_regions_from_bootinfo(boot_info, dm_limit);
@@ -770,7 +770,7 @@ pub fn init() {
     );
     let reserved_count =
         push_cow_metadata_reservation(&mut reserved_ranges, 1, meta_phys, meta_bytes);
-    // GAP-6 F8: same boot-reserved buddy metadata as the BootInfo path.
+    // F8: same boot-reserved buddy metadata as the BootInfo path.
     let (buddy_meta_phys, buddy_meta_bytes) = place_buddy_metadata(
         FALLBACK_PHYS_MEM_START,
         FALLBACK_PHYS_MEM_SIZE,
@@ -822,7 +822,7 @@ pub fn init() {
 // Partial KASLR: Heap Base Randomization
 // ============================================================================
 
-/// N3.1c (#67): Buddy low-watermark reclaim hook — evicts clean LRU page-cache
+/// Buddy low-watermark reclaim hook — evicts clean LRU page-cache
 /// pages first, then flushes cached empty slab pages if more frames are needed.
 fn buddy_low_watermark_reclaim(target_pages: usize) -> usize {
     let mut freed = crate::page_cache::reclaim_pages(target_pages);
@@ -832,7 +832,7 @@ fn buddy_low_watermark_reclaim(target_pages: usize) -> usize {
     freed
 }
 
-/// N3.1b + N3.1c (`HEAP-SCALE`, #67): scale kernel heap admission ceilings and
+/// Scale kernel heap admission ceilings and
 /// page cache capacity from total managed physical RAM, activate the
 /// buddy-backed slab + large-page heap, and wire buddy low-watermark reclaim.
 fn activate_scaled_slab_heap(total_managed_bytes: u64) {
@@ -862,7 +862,7 @@ fn activate_scaled_slab_heap(total_managed_bytes: u64) {
 
 /// Initialize the heap allocator at a pre-selected address.
 ///
-/// # FIX: Separated selection from initialization
+/// # R72-4 FIX: Separated selection from initialization
 /// This allows the caller to validate the heap address against the UEFI
 /// memory map before committing to it.
 fn init_heap_allocator_at(heap_base: usize, randomized: bool) -> usize {
@@ -923,7 +923,7 @@ fn select_heap_base() -> (usize, bool) {
 
 /// Select a randomized heap base address with UEFI memory map validation.
 ///
-/// # FIX: Memory Map Aware Heap Selection
+/// # R72-4 FIX: Memory Map Aware Heap Selection
 /// This function validates that the chosen heap address falls entirely within
 /// EFI_CONVENTIONAL_MEMORY regions, preventing placement over ACPI tables,
 /// EFI runtime services, or other reserved memory.
@@ -980,7 +980,7 @@ fn select_heap_base_from_bootinfo(boot_info: &BootInfo) -> Option<(usize, bool)>
 /// A range is usable if:
 /// 1. It's within the kernel image high-half window (1 GiB, `PML4[511]/PDPT[510]`)
 /// 2. It's above MIN_SAFE_ADDRESS (1MB, protecting legacy hardware)
-/// 3. It's fully contained within an EFI_CONVENTIONAL_MEMORY region (
+/// 3. It's fully contained within an EFI_CONVENTIONAL_MEMORY region (R167-A:
 ///    Boot-Services regions are no longer treated as usable)
 fn heap_range_usable(phys_base: u64, len: usize, map_info: &MemoryMapInfo) -> bool {
     let Some(desc_count) = validate_memory_map(map_info) else {
@@ -1112,7 +1112,7 @@ fn record_firmware_ranges(boot_info: &BootInfo) {
     }
 }
 
-/// N3.1a (#67): Discover up to `MAX_BUDDY_ZONES` disjoint `EFI_CONVENTIONAL_MEMORY`
+/// Discover up to `MAX_BUDDY_ZONES` disjoint `EFI_CONVENTIONAL_MEMORY`
 /// regions inside `[MIN_SAFE_ADDRESS, map_limit)`.
 ///
 /// Adjacent conventional descriptors are merged before ranking so contiguous RAM
@@ -1336,7 +1336,7 @@ fn place_cow_refcount_metadata(
 const COW_METADATA_LABEL: &str = "COW refcount metadata";
 const BUDDY_METADATA_LABEL: &str = "buddy allocator metadata";
 
-/// GAP-6 F8: place the buddy allocator's per-page state and order bitmaps the
+/// F8: place the buddy allocator's per-page state and order bitmaps the
 /// same way as the COW table. Both scale with the managed window; on the 2 MiB
 /// kernel heap the buddy metadata alone approached the boot unledgered ceiling
 /// once a guest had about 1 GiB of RAM.
@@ -1480,7 +1480,7 @@ fn push_boot_metadata_reservation(
     count + 1
 }
 
-/// GAP-6 F8: view a boot-reserved metadata range through the direct map.
+/// F8: view a boot-reserved metadata range through the direct map.
 ///
 /// # Safety
 ///
@@ -1698,7 +1698,7 @@ pub fn cow_zone0_snapshot() -> Option<CowZone0Snapshot> {
     })
 }
 
-/// N3.1a (#67): O(zones) lock-free lookup of the COW refcount slot for any
+/// O(zones) lock-free lookup of the COW refcount slot for any
 /// managed physical page address across all published zones.
 #[inline]
 pub fn cow_refcount_slot_for_phys(phys: u64) -> Option<&'static core::sync::atomic::AtomicU32> {
@@ -1768,7 +1768,7 @@ impl<'a> ReservedRangeBuilder<'a> {
             return; // disjoint from the buddy window
         }
 
-        // GAP-6 F8 review: keep the last slots for the COW and buddy
+        // F8 review: keep the last slots for the COW and buddy
         // metadata reservations pushed after this builder finishes.
         if self.count >= MAX_RESERVED_RANGES - BOOT_METADATA_RESERVATIONS {
             self.overflowed = true;
@@ -1824,7 +1824,7 @@ fn build_buddy_reservations(
         (builder.count, builder.overflowed)
     };
 
-    // FAIL-CLOSED (Codex review): if more than MAX_RESERVED_RANGES live
+    // FAIL-CLOSED (R167 Codex review): if more than MAX_RESERVED_RANGES live
     // ranges intersect the window, we cannot prove every live frame is withheld.
     // Rather than silently drop a range (which could let the buddy hand out live
     // firmware/kernel memory — the exact class R167 closes), withhold the ENTIRE
@@ -1985,7 +1985,7 @@ pub fn reclaim_slab_caches() -> usize {
     crate::slab::reclaim_empty_slabs()
 }
 
-/// D1-RES R4: monotone peak of normal-arena USED bytes since allocator init.
+/// R4: monotone peak of normal-arena USED bytes since allocator init.
 /// Normal arena only; excludes the emergency arena. The first real peak evidence
 /// for the boot-path residual (R4) — the integration checkpoint logs it as the
 /// calibration source and asserts it under `BOOT_PEAK_USED_MAX_BYTES`.
@@ -2264,7 +2264,7 @@ mod tests {
     }
 
     #[test]
-    fn f8_buddy_metadata_is_reserved_beside_cow_metadata() {
+    fn buddy_metadata_is_reserved_beside_cow_metadata() {
         const BASE: u64 = 0x0500_0000;
         const SIZE: usize = 16 * 1024 * 1024;
         let end = BASE + SIZE as u64;

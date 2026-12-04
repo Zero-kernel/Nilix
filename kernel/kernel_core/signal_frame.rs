@@ -37,7 +37,7 @@ const _: () = assert!(FXSAVE_SIZE == crate::fpu::FPU_STATE_SIZE);
 /// Total frame size (pretcode + ucontext + siginfo + fpstate).
 const FRAME_SIZE: u64 = PRETCODE_SIZE + UC_SIZE + SIGINFO_SIZE + FXSAVE_SIZE as u64; // 1272
 
-/// Byte size of the caller-provided in-place staging buffer for
+/// D1RES-R1: byte size of the caller-provided in-place staging buffer for
 /// `assemble_sigframe`. Derived from `FRAME_SIZE` (single source of truth — no
 /// duplicated `952`) so a layout-constant change cannot desynchronize the buffer.
 pub const SIGFRAME_SIZE: usize = FRAME_SIZE as usize;
@@ -121,7 +121,7 @@ const SI_USER: u32 = 0;
 /// The red zone skipped below the interrupted RSP (SysV AMD64 §3.2.2).
 const RED_ZONE: u64 = 128;
 
-/// R192-6 FIX (D5-ARC-1): the RFLAGS bits no user context carries back to
+/// The RFLAGS bits no user context carries back to
 /// Ring 3: IOPL(12-13), NT(14), RF(16), VM(17), AC(18), VIF(19), VIP(20). The
 /// literal this replaces (`~0x1D3000`) cleared AC but kept NT and VM, contrary
 /// to its own comment. Must equal `arch::syscall::RFLAGS_USER_CLEAR`, which the
@@ -317,7 +317,7 @@ fn put_u32(buf: &mut [u8], off: u64, val: u32) {
 }
 
 /// Assemble the full `rt_sigframe` IN PLACE into the caller-provided kernel buffer
-/// (pure; heap-free). The function zero-fills the ENTIRE buffer before any
+/// (pure; heap-free — D1RES-R1). The function zero-fills the ENTIRE buffer before any
 /// field write; the zero fill is LOAD-BEARING — it provides the siginfo/ucontext
 /// padding, the FXSAVE reserved-tail zeroing, and prevents any kernel-stack residue
 /// (including the caller's own dead stack bytes when the buffer is reused) from
@@ -833,7 +833,7 @@ fn selftest_assemble_roundtrip() {
     assert_eq!(layout.uc_va + SIGRETURN_FPSTATE_FROM_UC, layout.fpstate_va);
 }
 
-/// Info-leak oracle + length gate for the heap-free in-place builder.
+/// D1RES-R1 — info-leak oracle + length gate for the heap-free in-place builder.
 /// (a) Residue: assembling IDENTICAL inputs into a 0xA5-poisoned buffer and a fresh
 /// zeroed buffer must produce byte-identical frames AND leave no 0xA5 sentinel —
 /// proving every padding gap (uc_link, uc_stack tail, uc_sigmask, mcontext reserved,

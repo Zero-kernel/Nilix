@@ -185,7 +185,7 @@ pub mod sha256 {
                 core::mem::MaybeUninit::uninit()
             }
 
-            /// Volatile-scrub saved XMM and SHA chaining buffers.
+            /// volatile-scrub saved XMM and SHA chaining buffers.
             #[inline]
             pub fn scrub(slot: &mut core::mem::MaybeUninit<Self>) {
                 let p = slot.as_mut_ptr().cast::<u64>();
@@ -607,7 +607,7 @@ pub mod sha256 {
                             );
                         }
                     }
-                    // R94-10 defense in depth: volatile-scrub saved user XMM stack buffer.
+                    // defense in depth: volatile-scrub saved user XMM stack buffer.
                     let p = self.xmm_save.as_mut_ptr().cast::<u64>();
                     for i in 0..16 {
                         // SAFETY: `xmm_save` is 128 bytes (16 u64s), 16-byte aligned.
@@ -1640,7 +1640,7 @@ pub mod sha256 {
         /// Batched variant of [`Self::hmac_from_midstates_padded_with_session`]
         /// that also amortizes software HMAC working-buffer zeroization and
         /// [`scrub_crypto_stack`] across an entire IRQ-disabled drain batch via
-        /// [`SwHmacBatchScratch`] (`SwHmacBatchScratch::drop` scrubs
+        /// [`SwHmacBatchScratch`] (R94-10: `SwHmacBatchScratch::drop` scrubs
         /// all intermediates and the compressor spill region before the batch
         /// returns).
         #[inline]
@@ -1844,7 +1844,7 @@ pub mod sha256 {
 
         #[inline(never)]
         fn compress_words(state: &mut [u32; 8], w: &mut [u32; 64]) {
-            // Expand W[16..64] and fold K[0..64] into W[0..64] in place
+            // Phase 1: expand W[16..64] and fold K[0..64] into W[0..64] in place
             // before loading the 8 working state variables into registers.
             // Unrolling by 4 exposes ILP between independent W[i] and W[i+1]
             // (since W[i] depends on W[i-2]).

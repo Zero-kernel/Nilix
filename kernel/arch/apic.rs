@@ -430,7 +430,7 @@ pub unsafe fn lapic_read(reg: u32) -> u32 {
         );
         return rdmsr(x2apic_msr_for_offset(reg)) as u32;
     }
-    // Read through the single authoritative base in `cpu_local`.
+    // read through the single authoritative base in `cpu_local`.
     let base = cpu_local::lapic_mmio_base();
     let addr = (base + reg as u64) as *const u32;
     read_volatile(addr)
@@ -453,7 +453,7 @@ pub unsafe fn lapic_write(reg: u32, value: u32) {
         wrmsr(x2apic_msr_for_offset(reg), value as u64);
         return;
     }
-    // Write through the single authoritative base in `cpu_local`.
+    // write through the single authoritative base in `cpu_local`.
     let base = cpu_local::lapic_mmio_base();
     let addr = (base + reg as u64) as *mut u32;
     write_volatile(addr, value);
@@ -520,7 +520,7 @@ pub fn get_lapic_timer_init_count() -> u32 {
 
 /// Calibrate LAPIC timer against PIT channel 2 or HPET (if available).
 ///
-/// E.1 HPET: First attempts HPET-based calibration for higher precision.
+/// HPET: First attempts HPET-based calibration for higher precision.
 /// Falls back to PIT channel 2 calibration if HPET is unavailable.
 ///
 /// Programs the reference timer for a fixed window, measures the LAPIC timer
@@ -554,7 +554,7 @@ pub unsafe fn calibrate_lapic_timer() -> Result<u32, &'static str> {
         return Err("lapic not initialized");
     }
 
-    // E.1 HPET: Prefer HPET-based calibration for higher precision
+    // HPET: Prefer HPET-based calibration for higher precision
     if let Some(result) = calibrate_with_hpet() {
         return Ok(result);
     }
@@ -563,7 +563,7 @@ pub unsafe fn calibrate_lapic_timer() -> Result<u32, &'static str> {
     calibrate_with_pit()
 }
 
-/// E.1 HPET: Calibrate LAPIC timer using HPET as the reference clock.
+/// HPET: Calibrate LAPIC timer using HPET as the reference clock.
 ///
 /// HPET typically runs at ~14.318 MHz (compared to PIT's ~1.193 MHz),
 /// providing more accurate calibration results.
@@ -949,7 +949,7 @@ pub unsafe fn map_lapic_mmio() -> Result<(), mm::MapError> {
 /// - Must be called early in boot before enabling interrupts
 /// - LAPIC MMIO region must be identity-mapped or properly mapped
 pub unsafe fn init_lapic() {
-    // Publish/validate the LAPIC base + mode to cpu_local before any
+    // publish/validate the LAPIC base + mode to cpu_local before any
     // MMIO read or current_cpu_id() slot access. Runs on the BSP path inside
     // arch::apic::init(), before arch::init_bsp, so the global x2APIC flag is set
     // for every CPU. Done before the early-return so re-entry is still validated.
@@ -1037,7 +1037,7 @@ pub unsafe fn init_lapic() {
 /// - Must be called from AP context (not BSP)
 /// - LAPIC MMIO region must be accessible
 pub unsafe fn init_lapic_for_ap() {
-    // Re-validate that this AP's IA32_APIC_BASE operating mode
+    // re-validate that this AP's IA32_APIC_BASE operating mode
     // (and MMIO base in xAPIC mode) agrees with the BSP before cpu_local::init_ap.
     validate_ap_lapic_state();
 
@@ -1423,7 +1423,7 @@ pub unsafe fn init() {
     init_lapic();
     // I/O APIC init is optional for now - we still use 8259 PIC
     // init_ioapic();
-    // D0-ISO-1: IOAPIC_BASE is an identity address, absent from user address
+    // IOAPIC_BASE is an identity address, absent from user address
     // spaces; map it with `mm::map_mmio` before this path is ever enabled.
 }
 

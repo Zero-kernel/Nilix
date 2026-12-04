@@ -1,4 +1,4 @@
-//! N3.1b (`HEAP-SCALE`, #67): Buddy-backed slab + large-page kernel heap allocator.
+//! Buddy-backed slab + large-page kernel heap allocator.
 //!
 //! Replaces the fixed 2 MiB early `linked_list_allocator` after the multi-zone
 //! buddy allocator is published. Small allocations (`<= 2016 B`) are served

@@ -1,4 +1,4 @@
-//! Syscall family module: `sys` (split from monolithic `syscall.rs`).
+//! Syscall family module: `sys` (split from monolithic `syscall.rs`, N2.0a).
 
 use super::*;
 
@@ -204,7 +204,7 @@ pub(super) fn sys_prlimit64(
 // 其他系统调用
 // ============================================================================
 
-/// U10-3: a voluntary process-context yield in a kernel retry/wait loop is
+/// A voluntary process-context yield in a kernel retry/wait loop is
 /// also a safe deferred-work progress point, and MUST force a reschedule even
 /// when `need_resched` is clear. IRQ-return scheduling remains deliberately
 /// nonblocking.
@@ -229,7 +229,7 @@ pub(super) fn sys_yield() -> SyscallResult {
 }
 
 // ============================================================================
-// CPU Affinity Syscalls (SMP Scheduler)
+// CPU Affinity Syscalls (E.5 SMP Scheduler)
 // ============================================================================
 
 /// Debug macro for scheduler-related syscalls (defined early for use in functions below)
@@ -347,7 +347,7 @@ pub(super) fn normalize_affinity_mask(mask: u64) -> Result<u64, SyscallError> {
 /// * `Err(EINVAL)` - Invalid cpusetsize or empty mask after normalization
 /// * `Err(EFAULT)` - Invalid user pointer
 ///
-/// # Implementation Notes
+/// # E.5 Implementation Notes
 /// If the target process is currently running on a CPU not in the new mask,
 /// a reschedule is triggered to migrate it to an allowed CPU.
 pub(super) fn sys_sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u8) -> SyscallResult {
@@ -399,7 +399,7 @@ pub(super) fn sys_sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u8
     let old_mask = proc.allowed_cpus;
     proc.allowed_cpus = new_mask;
     if old_mask != new_mask {
-        // A CPU that the old mask excluded has ruled this task out
+        // C3 (#90): a CPU that the old mask excluded has ruled this task out
         // and may now have to steal it. Publish under the PCB lock, after
         // the mask is written.
         crate::process::note_publication(target_pid);
@@ -615,7 +615,7 @@ pub(super) fn sys_getrandom(buf: *mut u8, len: usize, flags: u32) -> SyscallResu
         return Ok(count);
     }
 
-    // R180-10 defense in depth: `IoScratchBuffer` uses a zero-heap 4 KiB stack
+    // defense in depth: `IoScratchBuffer` uses a zero-heap 4 KiB stack
     // buffer for common <=4 KiB requests and falls back to the admitted heap
     // buffer for larger requests up to MAX_RW_SIZE.
     let mut tmp = IoScratchBuffer::try_zeroed(count)?;
@@ -1301,7 +1301,7 @@ fn build_sysinfo(cached_cgroup_id: Option<crate::cgroup::CgroupId>) -> SysInfo {
     let uptime_secs = (crate::time::get_ticks() / 1000) as i64;
     let procs = crate::process::live_process_count().min(u16::MAX as usize) as u16;
 
-    // R140-8 parity: if the caller is inside a non-root cgroup with a finite
+    // parity: if the caller is inside a non-root cgroup with a finite
     // memory.max limit, expose cgroup-scoped RAM totals rather than host RAM.
     let cgroup_id_opt = cached_cgroup_id.or_else(crate::process::current_cgroup_id);
     if let Some(cgroup_id) = cgroup_id_opt {
@@ -2320,7 +2320,7 @@ pub(super) fn sys_sched_getattr(
 }
 
 // ============================================================================
-// G.3 Compliance Syscalls
+// Compliance Syscalls
 // ============================================================================
 
 /// Buffer for returning compliance status to userspace.
@@ -2339,10 +2339,10 @@ pub struct ComplianceStatusBuf {
     _padding: [u8; 5],
 }
 
-// H.0.1-3: Compile-time ABI size assertion (8 bytes, alignment 1, no implicit padding).
+// Compile-time ABI size assertion (8 bytes, alignment 1, no implicit padding).
 const _: [(); 8] = [(); core::mem::size_of::<ComplianceStatusBuf>()];
 
-/// H.0.1-3: Copy ComplianceStatusBuf to userspace via a zeroed byte buffer.
+/// Copy ComplianceStatusBuf to userspace via a zeroed byte buffer.
 /// All fields are u8 (alignment 1, no implicit gaps), but explicit _padding
 /// is guaranteed zero by the zeroed buffer pattern for defense-in-depth.
 #[inline]
@@ -2386,7 +2386,7 @@ pub(super) fn sys_compliance_status(buf: *mut ComplianceStatusBuf) -> Result<usi
         _padding: [0; 5],
     };
 
-    // H.0.1-3: Copy via zeroed byte buffer so padding bytes are guaranteed zero.
+    // Copy via zeroed byte buffer so padding bytes are guaranteed zero.
     copy_compliance_status_to_user(buf, &result)?;
 
     Ok(0)
@@ -2673,7 +2673,7 @@ pub(super) fn sys_audit_export(
 }
 
 // ============================================================================
-// G.2 Live Patching syscalls (509-511)
+// Live Patching syscalls (509-511)
 // ============================================================================
 
 /// sys_kpatch_load (509): Load a patch image from userspace.
@@ -3000,7 +3000,7 @@ pub(super) fn sys_kcov_dump(user_buf: usize, len: usize) -> Result<usize, Syscal
     // Snapshot only while owning the KCOV mutex. Allocation and usercopy stay
     // outside it so faults and allocator paths cannot recurse into the lock.
     let edge_count = crate::process::try_with_current_kcov(|buffer| {
-        // Exact-copy is an independent invariant check. It
+        // exact-copy is an independent invariant check.  It
         // rejects both a shortened and an oversized staging slice before any
         // bytes move, so refactors cannot silently turn this snapshot partial.
         buffer

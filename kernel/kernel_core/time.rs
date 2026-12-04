@@ -349,7 +349,7 @@ static HIGHRES_RESOLUTION_NS: AtomicU64 = AtomicU64::new(1_000_000);
 /// or across provider activation.
 static LAST_MONOTONIC_NS: AtomicU64 = AtomicU64::new(0);
 
-/// Offset added to `monotonic_ns` to produce Unix epoch nanoseconds
+/// Offset added to `monotonic_ns()` to produce Unix epoch nanoseconds
 /// for `CLOCK_REALTIME` / `gettimeofday` (seeded from CMOS RTC at boot).
 static WALL_CLOCK_OFFSET_NS: AtomicU64 = AtomicU64::new(0);
 
@@ -357,7 +357,7 @@ static WALL_CLOCK_OFFSET_NS: AtomicU64 = AtomicU64::new(0);
 /// monotonic nanoseconds (`u64::MAX` when no timers are armed).
 static NEXT_TIMER_EXPIRY_NS: AtomicU64 = AtomicU64::new(u64::MAX);
 
-/// Set from `on_timer_tick` when `monotonic_ns >= NEXT_TIMER_EXPIRY_NS`;
+/// Set from `on_timer_tick()` when `monotonic_ns() >= NEXT_TIMER_EXPIRY_NS`;
 /// drained in safe process context by `drain_deferred_process_timers()`.
 static PROCESS_TIMER_DEFERRED: AtomicBool = AtomicBool::new(false);
 
@@ -785,7 +785,7 @@ pub fn drain_deferred_tcp_timers() {
     // If still incomplete, leave deferred flag set for next opportunity
 }
 
-/// D3-NETNS-DATAPLANE RX-INGRESS: bring-up process-context RX drain, sibling of
+/// RX-INGRESS: bring-up process-context RX drain, sibling of
 /// `drain_deferred_tcp_timers` at the same deferred-work drain site.
 ///
 /// Unconditional per-pass call is safe: all rate limiting lives in the net

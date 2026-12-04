@@ -1,4 +1,4 @@
-//! Socket capability layer for Zero-OS
+//! Socket capability layer for Zero-OS (Phase D.2)
 //!
 //! This module provides a capability-based socket API with security-first design:
 //!
@@ -270,7 +270,7 @@ pub enum WaitOutcome {
     Closed,
     /// No process context available (called from kernel context)
     NoProcess,
-    /// R171 (F3): the waiting task has a pending kill — abort the blocking
+    /// (F3): the waiting task has a pending kill — abort the blocking
     /// syscall with EINTR instead of re-parking (the unkillable-blocked class).
     Interrupted,
 }
@@ -345,7 +345,7 @@ pub trait SocketWaitHooks: Send + Sync {
     /// yet primed the cached clock. This provides accurate timing instead of
     /// relying on TSC assumptions.
     ///
-    /// # Enhancement
+    /// # R51-6 Enhancement
     ///
     /// Replaces the RDTSC-based fallback which assumed a 2GHz TSC frequency.
     /// The kernel tick counter is calibrated and reliable.
@@ -408,7 +408,7 @@ pub fn socket_wait_hooks_get_ticks() -> Option<u64> {
 }
 
 // ============================================================================
-// J2-8: Per-cgroup ephemeral-port budget upcall (CgroupPortHooks)
+// Per-cgroup ephemeral-port budget upcall (CgroupPortHooks)
 // ============================================================================
 //
 // The `net` crate cannot depend on `kernel_core::cgroup` (kernel_core depends on
@@ -448,7 +448,7 @@ fn cgroup_port_hooks() -> Option<&'static dyn CgroupPortHooks> {
 }
 
 // ============================================================================
-// D1-ISO-NETNS-DATAPLANE: Device ownership verification hook
+// Device ownership verification hook
 // ============================================================================
 //
 // The TX path (build_frame_and_transmit, transmit_prepared_reply, etc.) resolves
@@ -471,7 +471,7 @@ pub trait NetNsDeviceHooks: Send + Sync {
     /// Returns true iff the device was added to the namespace via add_device or move_device.
     fn ns_owns_device(&self, ns_id: u64, device_index: u32) -> bool;
 
-    /// D3-NETNS-DATAPLANE: Return namespace `ns_id`'s ARP cache, or `None`
+    /// Return namespace `ns_id`'s ARP cache, or `None`
     /// if the namespace is unknown or already destroyed (fail-closed).
     ///
     /// Returns the cache Arc (not the namespace) so callers hold no
@@ -572,7 +572,7 @@ pub fn netns_eth0_is_up(ns_id: u64) -> bool {
     }
 }
 
-/// D3-NETNS-DATAPLANE: Resolve namespace `ns_id`'s ARP cache through the
+/// Resolve namespace `ns_id`'s ARP cache through the
 /// registered hook (used by stack.rs for RX ARP processing and TX MAC
 /// resolution).
 ///
@@ -603,7 +603,7 @@ pub fn netns_net_config(ns_id: u64) -> Option<crate::stack::NetConfigSnapshot> {
     netns_device_hooks().and_then(|hooks| hooks.ns_net_config(ns_id))
 }
 
-/// D3-NETNS-DATAPLANE: Whether the kernel_core namespace hooks are live.
+/// Whether the kernel_core namespace hooks are live.
 ///
 /// Lets callers distinguish "namespace lookup failed" (fail-closed) from
 /// "pre-registration window" (early boot / host tests, root-only traffic).
@@ -959,7 +959,7 @@ fn segment_in_recv_window(
         Ok(len) => len,
         Err(_) => return false,
     };
-    // SEG.LEN includes FIN's sequence-space byte. A retransmission
+    // SEG.LEN includes FIN's sequence-space byte.  A retransmission
     // may have no new payload bytes while its FIN is exactly RCV.NXT; treating
     // only payload bytes as the segment range rejects that new FIN before the
     // overlap path can consume it.  Compute the last sequence-space position
@@ -1212,7 +1212,7 @@ const GLOBAL_MAX_HALF_OPEN: u32 = 1024;
 
 /// Atomically try to increment half-open counter if below limit.
 ///
-/// # Enhancement: TOCTOU Fix
+/// # R74-5 Enhancement: TOCTOU Fix
 ///
 /// The original implementation had a race condition:
 /// ```ignore
@@ -1253,7 +1253,7 @@ fn dec_half_open() {
 
 /// Atomically try to increment active connection counter if below limit.
 ///
-/// # Enhancement: Active Connection Limit Enforcement
+/// # R74-5 Enhancement: Active Connection Limit Enforcement
 ///
 /// The original implementation incremented without checking the limit.
 /// This atomic version enforces `TCP_MAX_ACTIVE_CONNECTIONS` to prevent
@@ -1324,7 +1324,7 @@ pub fn syn_cookie_counters() -> SynCookieCounters {
 pub enum SocketDomain {
     /// IPv4 Internet domain (AF_INET)
     Inet4,
-    /// IPv6 Internet domain (AF_INET6)
+    /// IPv6 Internet domain (AF_INET6, N4.5)
     Inet6,
 }
 
@@ -1504,7 +1504,7 @@ impl TcpSocketState {
 }
 
 // ============================================================================
-// TCP Listen State (Passive Open)
+// TCP Listen State (R51-1: Passive Open)
 // ============================================================================
 
 /// TCP connection lookup key type (net_ns_id, local_ip, local_port, remote_ip, remote_port)
@@ -1564,7 +1564,7 @@ impl TcpListenState {
     ///
     /// Returns false if SYN queue is full (silent drop for SYN flood mitigation).
     ///
-    /// J2-2: `table` is threaded in so the per-namespace half-open budget can be
+    /// `table` is threaded in so the per-namespace half-open budget can be
     /// charged in the same funnel as the global reservation (lock order
     /// `listen.lock` > `per_ns_syn_counts`; the caller holds `listen.lock`).
     fn try_reserve_syn_slot(&mut self, key: &TcpLookupKey, table: &SocketTable) -> bool {
@@ -1579,17 +1579,17 @@ impl TcpListenState {
             return false;
         }
 
-        // R74-5 Enhancement: Atomically reserve global half-open slot.
+        // Enhancement: Atomically reserve global half-open slot.
         // This prevents the TOCTOU race where multiple threads could all pass
         // a non-atomic check before any increment, exceeding the global limit.
         //
         // If this returns false, caller falls back to SYN cookies for
-        // stateless flood protection (implemented in SYN handler).
+        // stateless flood protection (R106-2 FIX: implemented in SYN handler).
         if !try_inc_half_open() {
             return false;
         }
 
-        // J2-2: per-namespace half-open budget (a subset of the global limit). On
+        // per-namespace half-open budget (a subset of the global limit). On
         // over-quota, roll back the global reservation we just took and signal the
         // caller to fall back to stateless SYN cookies (same as the global path).
         if !table.try_inc_ns_syn(key.0) {
@@ -1634,7 +1634,7 @@ impl TcpListenState {
 
     /// Remove and return a half-open connection by key.
     ///
-    /// J2-2: `table` is threaded in so the per-namespace half-open uncharge stays
+    /// `table` is threaded in so the per-namespace half-open uncharge stays
     /// in the same single funnel as the global decrement.
     fn take_syn(&mut self, key: &TcpLookupKey, table: &SocketTable) -> Option<PendingSyn> {
         let result = self.syn_queue.remove(key);
@@ -1642,7 +1642,7 @@ impl TcpListenState {
         // Decrement global half-open counter when removing
         if result.is_some() {
             dec_half_open();
-            // J2-2: uncharge the per-namespace half-open slot in the same funnel.
+            // Uncharge the per-namespace half-open slot in the same funnel.
             table.dec_ns_syn(key.0);
         }
 
@@ -1668,7 +1668,7 @@ impl TcpListenState {
             return false;
         }
 
-        // R74-5 Enhancement: Atomically reserve global active connection slot.
+        // Enhancement: Atomically reserve global active connection slot.
         // This enforces TCP_MAX_ACTIVE_CONNECTIONS to prevent connection floods.
         if !try_inc_active_conn() {
             return false;
@@ -1682,7 +1682,7 @@ impl TcpListenState {
     }
 
     fn publish_accept_reserved(&mut self, sock: SocketArc) -> bool {
-        // Mark this socket as counted so cleanup_tcp_connection
+        // Mark this socket as counted so cleanup_tcp_connection()
         // only decrements for sockets that actually incremented the counter.
         sock.counted_in_active.store(true, Ordering::Release);
 
@@ -1863,7 +1863,7 @@ impl SocketMeta {
 // Socket State
 // ============================================================================
 
-/// M0-6 poll/select: non-consuming readiness snapshot of a socket, produced by
+/// poll/select: non-consuming readiness snapshot of a socket, produced by
 /// `SocketState::poll_readiness`. Booleans (not raw POLL* bits) so the poll layer
 /// owns the bit mapping + masking.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -2401,7 +2401,7 @@ impl SocketState {
         self.tcp.lock().as_ref().map(|tcp| tcp.control.state)
     }
 
-    /// M0-6 poll/select: non-consuming readiness snapshot for this socket.
+    /// poll/select: non-consuming readiness snapshot for this socket.
     ///
     /// # Lock discipline (NORMATIVE — do not violate)
     /// At most ONE `SocketState` sub-lock (`listen`, `tcp`, or `rx_queue`) is held
@@ -2615,7 +2615,7 @@ impl SocketState {
             return false;
         }
 
-        // Per-socket byte cap, checked before the global cap and
+        // per-socket byte cap, checked before the global cap and
         // before any payload allocation.
         let socket_queued = self.rx_queued_bytes.load(Ordering::Relaxed);
         let socket_total = match socket_queued.checked_add(pkt_len) {
@@ -2822,7 +2822,7 @@ impl Drop for SocketState {
             );
         }
 
-        // J2-6: uncharge any residual per-namespace TCP send bytes for a connection
+        // Uncharge any residual per-namespace TCP send bytes for a connection
         // whose TCB rode this Arc to its grave WITHOUT being nulled — the
         // close-non-keep path (close() removes the socket from `sockets` without
         // nulling the TCB). The strong Arc<SocketState> owners are `sockets` AND a
@@ -2842,7 +2842,7 @@ impl Drop for SocketState {
                     socket_table().uncharge_ns_send_residual(self.net_ns_id, charged);
                     ts.control.ns_charged_send_bytes = 0;
                 }
-                // J2-4: symmetric recv-byte residual uncharge. NOTE (unlike send,
+                // Symmetric recv-byte residual uncharge. NOTE (unlike send,
                 // where accept-queue children carry ns_charged_send_bytes == 0 since
                 // never tcp_send'd): an accept-queue child CAN carry
                 // ns_charged_recv_bytes > 0 from piggybacked SynReceived data — those
@@ -2921,7 +2921,7 @@ pub enum SocketError {
     Lsm(LsmError),
     /// Allocation failed
     NoMemory,
-    /// R171 (F3): a blocking socket operation was interrupted by a pending kill
+    /// (F3): a blocking socket operation was interrupted by a pending kill
     /// (maps to EINTR).
     Interrupted,
 }
@@ -2953,7 +2953,7 @@ impl From<LsmError> for SocketError {
 
 // TcpLookupKey is defined earlier in this file, near TcpListenState.
 
-/// R169-6 slice 2: lifetime contract of a port binding (see `PortBinding.kind`).
+/// Lifetime contract of a port binding (see `PortBinding.kind`).
 /// `Explicit` = user-requested specific port via `bind(non-zero)`; a CHARGED
 /// entry of this kind is HOLD-UNTIL-CLOSE. `Ephemeral` = kernel-chosen
 /// (connect auto-alloc, send_to_udp/listener auto-bind, and `bind(0)` — which
@@ -2965,7 +2965,7 @@ enum BindKind {
     Explicit,
 }
 
-/// J2-8: Value stored in `udp_bindings` / `tcp_bindings`.
+/// Value stored in `udp_bindings` / `tcp_bindings`.
 ///
 /// The map is keyed by `(NamespaceId, port)` — the cgroup that allocated an
 /// ephemeral port is NOT derivable from the key (many cgroups per netns) and is
@@ -2974,7 +2974,7 @@ enum BindKind {
 /// (`ports_current(g)` == count of live entries with `charged_cgroup == g`, by
 /// construction). `charged_cgroup == 0` means "not charged" (passive-open
 /// child, root cgroup, or pre-hook-registration) — a no-op at uncharge.
-/// R169-6 slice 1: the listener auto-bind is CHARGED (kernel-chosen ephemeral
+/// The listener auto-bind is CHARGED (kernel-chosen ephemeral
 /// port). R169-6 slice 2: an explicit `bind(non-zero)` is now ALSO charged,
 /// stamped `BindKind::Explicit`.
 ///
@@ -3009,7 +3009,7 @@ impl PortBinding {
     }
 }
 
-/// J2-8: Outcome of `insert_binding_charged`. The new entry always carries the
+/// Outcome of `insert_binding_charged`. The new entry always carries the
 /// new charge; the caller's only obligation is to REFUND any displaced non-zero
 /// charge. This single rule is correct for every case — fresh insert, replacing
 /// a dead stale-Weak (reclaim its leaked charge), or re-registering the same
@@ -3024,7 +3024,7 @@ enum InsertOutcome {
     DisplacedCharge(u64),
 }
 
-/// R169-6 slice 2: charge policy a caller passes to `bind_udp` / `bind_tcp`
+/// Charge policy a caller passes to `bind_udp` / `bind_tcp`
 /// (replaces the old `charge_ephemeral: bool`). `Ephemeral` REQUIRES
 /// `port == None` (kernel-chosen; charged, ghost-bind teardown); `Explicit`
 /// REQUIRES `port == Some(p)` (user-chosen; charged, hold-until-close); `None`
@@ -3052,7 +3052,7 @@ impl BindCharge {
     }
 }
 
-/// R169-6 slice 2: outcome of `resolve_while_alive_teardown` — the single
+/// Outcome of `resolve_while_alive_teardown` — the single
 /// choke-point decision for the five while-alive teardown arms.
 /// `SkipExplicit` = the entry is this socket's own CHARGED `Explicit` binding:
 /// HOLD-UNTIL-CLOSE — the caller must do NOTHING (no remove, no refund, no
@@ -3146,7 +3146,7 @@ impl DeferredPortUncharges {
     /// event. The owning [`SocketTable`] retries in its emergency tier and
     /// permanently fails closed if both bounded tiers are exhausted.
     ///
-    /// `enqueued` is the owning table's sequence of stored events.
+    /// C3 (#90): `enqueued` is the owning table's sequence of stored events.
     /// It is incremented here, after the event is in its slot and while the
     /// caller still holds this tier's lock, so a drain that reads the new
     /// value cannot reach the tier before the event is in it. Counting in
@@ -3222,7 +3222,7 @@ impl DeferredPortUncharges {
 
 /// Per-socket operation ownership with deferred-close handoff.
 ///
-/// Close-on-fd-drop may run while the Process table is locked, so
+/// close-on-fd-drop may run while the Process table is locked, so
 /// it must never block on `SocketState::operation`. Every state-changing socket
 /// operation uses this guard. The guard releases the operation mutex first,
 /// then claims and runs any pending close finalizer; consequently teardown may
@@ -3376,13 +3376,13 @@ fn release_empty_boot_test_backing<K: Ord, V>(map: &Mutex<AdmittedMap<K, V>>) {
 ///
 /// Thread-safe via RwLock (read-heavy) and Mutex (write operations).
 ///
-/// # FIX: Network Namespace Isolation
+/// # R75-1 FIX: Network Namespace Isolation
 ///
 /// Port bindings (udp_bindings, tcp_bindings) are partitioned by NamespaceId.
 /// Different network namespaces can bind to the same port independently,
 /// providing true CLONE_NEWNET isolation.
 ///
-/// # FIX: Per-Namespace Socket Quota
+/// # R76-3 FIX: Per-Namespace Socket Quota
 ///
 /// Each namespace is limited to MAX_SOCKETS_PER_NS sockets to prevent DoS
 /// attacks where a container exhausts global socket resources.
@@ -3394,10 +3394,10 @@ pub struct SocketTable {
     /// All active sockets (socket_id -> SocketState)
     sockets: RwLock<AdmittedMap<u64, SocketArc>>,
     /// UDP port bindings partitioned by network namespace.
-    /// J2-8: value carries the charged cgroup (see `PortBinding`).
+    /// Value carries the charged cgroup (see `PortBinding`).
     udp_bindings: Mutex<AdmittedMap<(NamespaceId, u16), PortBinding>>,
     /// TCP local port bindings partitioned by network namespace.
-    /// J2-8: value carries the charged cgroup (see `PortBinding`).
+    /// Value carries the charged cgroup (see `PortBinding`).
     tcp_bindings: Mutex<AdmittedMap<(NamespaceId, u16), PortBinding>>,
     /// Active TCP connections keyed by 4-tuple
     tcp_conns: Mutex<AdmittedMap<TcpLookupKey, SocketWeak>>,
@@ -3409,18 +3409,18 @@ pub struct SocketTable {
     v6_tcp_conns: Mutex<AdmittedMap<(NamespaceId, [u8; 16], u16, [u8; 16], u16), SocketWeak>>,
     /// Per-namespace socket count for quota enforcement
     per_ns_counts: Mutex<AdmittedMap<NamespaceId, u64>>,
-    /// J2-1 FIX (per-tenant quotas): Per-namespace live TCP connection
+    /// Per-namespace live TCP connection
     /// count. Bound to `tcp_conns` 4-tuple MEMBERSHIP (key.0 == net_ns_id), NOT a
     /// per-socket flag, so the six stale-Weak reapers cannot leak it. A strict
     /// subset of the global `TCP_MAX_ACTIVE_CONNECTIONS` cap; root (ns 0) is exempt.
     /// Lock order: `tcp_conns` > `per_ns_conn_counts` (pure leaf, takes no further lock).
     per_ns_conn_counts: Mutex<AdmittedMap<NamespaceId, u32>>,
-    /// J2-2 FIX (per-tenant quotas): Per-namespace half-open (SYN-queue)
+    /// Per-namespace half-open (SYN-queue)
     /// count, summed across all listeners in the namespace. A strict subset of the
     /// global half-open cap; root (ns 0) is exempt. Charged/uncharged through
     /// `queue_syn`/`take_syn`. Lock order: `listen.lock` > `per_ns_syn_counts`.
     per_ns_syn_counts: Mutex<AdmittedMap<NamespaceId, u64>>,
-    /// J2-6 FIX (per-tenant quotas): Per-namespace aggregate TCP send
+    /// Per-namespace aggregate TCP send
     /// buffer bytes, summed across all live connections in the namespace. A strict
     /// additional layer over the per-connection `TCP_MAX_SEND_BUFFER_BYTES` (4 MiB)
     /// cap; root (ns 0) is exempt. Charged at `tcp_send`, uncharged via the
@@ -3428,7 +3428,7 @@ pub struct SocketTable {
     /// mirror records each connection's contribution). Lock order:
     /// `sock.tcp` > `per_ns_send_bytes` (pure leaf, takes no further lock).
     per_ns_send_bytes: Mutex<AdmittedMap<NamespaceId, usize>>,
-    /// J2-4 FIX (per-tenant quotas): Per-namespace aggregate TCP RECV
+    /// Per-namespace aggregate TCP RECV
     /// footprint F = recv_buffer.len() + ooo_bytes, summed across all live
     /// connections in the namespace. A strict additional layer over the per-conn
     /// `TCP_MAX_RECV_BUFFER_BYTES` cap; root (ns 0) is exempt. Charged via a
@@ -3437,7 +3437,7 @@ pub struct SocketTable {
     /// self-correcting overshoot — never under-counts, no isolation bypass). Lock
     /// order: `sock.tcp` > `per_ns_recv_bytes` (pure leaf, takes no further lock).
     per_ns_recv_bytes: Mutex<AdmittedMap<NamespaceId, usize>>,
-    /// J2-8 FIX (per-tenant quotas): Deferred per-cgroup port-uncharge
+    /// Deferred per-cgroup port-uncharge
     /// queue, folded by cgroup id (so its size is bounded by the number of
     /// distinct charged cgroups, never by event count). The cgroup uncharge
     /// primitive takes CGROUP_REGISTRY (Level 5) and so MUST NOT run under a
@@ -3452,10 +3452,10 @@ pub struct SocketTable {
     /// the primary queue and is consulted only when the primary representation
     /// rejects an event; no cgroup accounting event is intentionally dropped.
     port_uncharge_emergency: Mutex<DeferredPortUncharges>,
-    /// Events stored in either tier since boot, counted by
+    /// C3 (#90): events stored in either tier since boot, counted by
     /// `DeferredPortUncharges::enqueue`.
     port_uncharge_seq: AtomicU64,
-    /// The value of `port_uncharge_seq` that the last drain read
+    /// C3 (#90): the value of `port_uncharge_seq` that the last drain read
     /// before it emptied both tiers. While the two are equal nothing is
     /// queued, and the drain takes no lock.
     port_uncharge_drained: AtomicU64,
@@ -3632,14 +3632,14 @@ impl SocketTable {
             v6_tcp_bindings: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)),
             v6_tcp_conns: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)),
             per_ns_counts: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)),
-            per_ns_conn_counts: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)), // J2-1 FIX
-            per_ns_syn_counts: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)),  // J2-2 FIX
-            per_ns_send_bytes: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)),  // J2-6 FIX
-            per_ns_recv_bytes: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)),  // J2-4 FIX
-            port_uncharge_pending: Mutex::new(DeferredPortUncharges::new()), // J2-8/R180-11
+            per_ns_conn_counts: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)),
+            per_ns_syn_counts: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)),
+            per_ns_send_bytes: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)),
+            per_ns_recv_bytes: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)),
+            port_uncharge_pending: Mutex::new(DeferredPortUncharges::new()),
             port_uncharge_emergency: Mutex::new(DeferredPortUncharges::new()),
-            port_uncharge_seq: AtomicU64::new(0),
-            port_uncharge_drained: AtomicU64::new(0),
+            port_uncharge_seq: AtomicU64::new(0),     // C3 (#90)
+            port_uncharge_drained: AtomicU64::new(0), // C3 (#90)
             time_wait_clock: AtomicU64::new(0),
             timer_sweeps_skipped: AtomicU64::new(0),
             created: AtomicU64::new(0),
@@ -3707,10 +3707,10 @@ impl SocketTable {
     }
 
     // ========================================================================
-    // Per-Tenant (Per-Network-Namespace) TCP Resource Budgets
+    // Phase J.2: Per-Tenant (Per-Network-Namespace) TCP Resource Budgets
     // ========================================================================
     //
-    // J2-1 (connection budget) and J2-2 (SYN-backlog budget) bound, per network
+    // (connection budget) and J2-2 (SYN-backlog budget) bound, per network
     // namespace, the two count-class TCP resources that a single tenant could
     // otherwise use to monopolize the GLOBAL pools (`TCP_MAX_ACTIVE_CONNECTIONS`
     // and the global half-open limit). Both per-ns caps are strict SUBSETS of the
@@ -3729,13 +3729,13 @@ impl SocketTable {
     // is allocated via `fetch_update` + `checked_add`; Drop does not recycle), so a
     // dead namespace's stale TCP state cannot bleed accounting into a new tenant.
 
-    /// J2-1: maximum live TCP connections per NON-root namespace (subset of the
+    /// Maximum live TCP connections per NON-root namespace (subset of the
     /// global `TCP_MAX_ACTIVE_CONNECTIONS`).
     pub const MAX_CONNS_PER_NS: u32 = 1024;
-    /// J2-2: maximum half-open (SYN-queue) entries per NON-root namespace, summed
+    /// Maximum half-open (SYN-queue) entries per NON-root namespace, summed
     /// across all listeners (subset of the global half-open limit).
     pub const MAX_HALF_OPEN_PER_NS: u64 = 256;
-    /// J2-6: maximum aggregate buffered TCP send bytes per NON-root namespace,
+    /// Maximum aggregate buffered TCP send bytes per NON-root namespace,
     /// summed across all live connections. A strict ADDITIONAL layer on top of the
     /// per-connection `TCP_MAX_SEND_BUFFER_BYTES` (4 MiB) cap — and necessarily
     /// `>=` it so a single connection can still fill its own send buffer. 64 MiB
@@ -3743,7 +3743,7 @@ impl SocketTable {
     /// bounding the aggregate kernel-heap DoS a single CLONE_NEWNET tenant can
     /// inflict while leaving generous headroom for real multi-connection workloads.
     pub const MAX_SEND_BYTES_PER_NS: usize = 64 * 1024 * 1024;
-    /// J2-4: maximum aggregate TCP recv footprint (recv_buffer.len() + ooo_bytes)
+    /// Maximum aggregate TCP recv footprint (recv_buffer.len() + ooo_bytes)
     /// per NON-root namespace, summed across all live connections. 64x the per-conn
     /// `TCP_MAX_RECV_BUFFER_BYTES` (256 KiB) = 16 MiB — and necessarily `>=` it so a
     /// single connection can still fill its own recv buffer. 1/4 of the 64 MiB send
@@ -3757,7 +3757,7 @@ impl SocketTable {
     /// avoided — it would reintroduce the OOO pre-charge-refund leak class.
     pub const MAX_RECV_BYTES_PER_NS: usize = 16 * 1024 * 1024;
 
-    /// J2-1: charge one per-namespace TCP connection. Fails closed
+    /// Charge one per-namespace TCP connection. Fails closed
     /// (`QuotaExceeded` -> EAGAIN) when the tenant is at its cap. Root (ns 0) is
     /// never charged. The count is bound to `tcp_conns` MEMBERSHIP — every charge
     /// here is matched by an uncharge at the corresponding `tcp_conns` removal
@@ -3785,7 +3785,7 @@ impl SocketTable {
         Ok(())
     }
 
-    /// J2-1: uncharge one per-namespace TCP connection. `saturating_sub` +
+    /// Uncharge one per-namespace TCP connection. `saturating_sub` +
     /// remove-at-0 keeps the map bounded (mirrors conntrack `dec_ns_entry_count`).
     /// No-op for root and for any namespace without a live charge.
     fn dec_ns_conn(&self, ns_id: NamespaceId) {
@@ -3805,7 +3805,7 @@ impl SocketTable {
         }
     }
 
-    /// J2-1: prune dead-Weak `tcp_conns` entries AND uncharge their per-namespace
+    /// Prune dead-Weak `tcp_conns` entries AND uncharge their per-namespace
     /// connection count in a single pass, under the caller's held `tcp_conns`
     /// guard. This is the load-bearing leak fix: the dominant `tcp_conns` teardown
     /// is the six stale-Weak reapers (a freed `Arc` can never run
@@ -3858,11 +3858,11 @@ impl SocketTable {
     }
 
     // ========================================================================
-    // J2-8: per-cgroup ephemeral-port budget — binding choke-points, deferred
+    // per-cgroup ephemeral-port budget — binding choke-points, deferred
     // uncharge queue, reapers, and the netns teardown backstop.
     // ========================================================================
 
-    /// J2-8: fold one deferred port-uncharge (`cgid` += `n`) into the pending
+    /// Fold one deferred port-uncharge (`cgid` += `n`) into the pending
     /// queue. Pure Level-8 leaf — safe to call while a binding lock is held
     /// (lock order: binding-lock > `port_uncharge_pending`). The actual Level-5
     /// cgroup uncharge happens later in `drain_deferred_port_uncharges`.
@@ -3894,13 +3894,13 @@ impl SocketTable {
         );
     }
 
-    /// J2-8: flush the deferred port-uncharge queue in PROCESS context. Snapshot
+    /// Flush the deferred port-uncharge queue in PROCESS context. Snapshot
     /// then clear under the leaf lock, DROP that guard, then perform the Level-5
     /// cgroup uncharges (never under a binding lock, never in IRQ). Idempotent:
     /// a second drain finds the queue empty. Called from the scheduler reschedule
     /// hook after the deferred TCP-timer drain (a producer in the same pass).
     ///
-    /// This runs on every reschedule pass of every CPU, and the
+    /// C3 (#90): this runs on every reschedule pass of every CPU, and the
     /// queue is almost always empty. An empty drain used to take both tier
     /// locks and scan their 2 x 4097 slots; under multi-threaded TCG the two
     /// locks were 11% of the kernel's lock waits at 16 vCPUs. It now compares
@@ -3960,7 +3960,7 @@ impl SocketTable {
         }
     }
 
-    /// J2-8: single choke-point for REMOVING a binding entry. Returns the charged
+    /// Single choke-point for REMOVING a binding entry. Returns the charged
     /// cgroup id to uncharge (non-zero only), or `None`. `expect_ptr` (`Some`)
     /// gates the removal on the entry pointing at THAT socket: a foreign entry —
     /// a recycled `(ns,port)` now owned by another socket, or a passive-open
@@ -3993,7 +3993,7 @@ impl SocketTable {
         }
     }
 
-    /// R169-6 slice 2: pure ptr-eq-gated read of an entry's (kind, charge).
+    /// Pure ptr-eq-gated read of an entry's (kind, charge).
     /// Operates on the caller's already-held guard and takes NO lock internally
     /// (the RX-context cleanup arm would self-deadlock otherwise — doc-pinned).
     /// Compares `Weak::as_ptr` WITHOUT upgrading: every caller passes the ptr
@@ -4016,7 +4016,7 @@ impl SocketTable {
         })
     }
 
-    /// R169-6 slice 2: the while-alive teardown decision for the five
+    /// The while-alive teardown decision for the five
     /// remove-first arms (the four connect cleanup arms + the
     /// `cleanup_tcp_connection` survivor branch). The connect registration
     /// ROLLBACK is deliberately NOT one of them — it is gated by its local
@@ -4040,7 +4040,7 @@ impl SocketTable {
         }
     }
 
-    /// J2-8: single choke-point for INSERTING/replacing a binding entry carrying
+    /// Single choke-point for INSERTING/replacing a binding entry carrying
     /// `new_cgid`. The exhaustive `InsertOutcome` tells the caller whether the
     /// new charge is genuine growth (keep), a self-replace (undo the speculative
     /// charge), or evicted a stale charged entry (enqueue the old charge). Any
@@ -4085,7 +4085,7 @@ impl SocketTable {
             .expect("R180-11 binding self-test admission")
     }
 
-    /// J2-8: prune dead-`Weak` entries for namespace `ns` from a binding map,
+    /// Prune dead-`Weak` entries for namespace `ns` from a binding map,
     /// ENQUEUEing each charged cgroup for deferred uncharge (cgroup uncharge is
     /// not a pure leaf, so — unlike J2-1's inline `conns_retain_accounted` — it
     /// cannot run under this binding lock). Also prunes UNcharged dead Weaks so a
@@ -4110,7 +4110,7 @@ impl SocketTable {
     /// `None` scans all namespaces. Runs under the caller's held binding guard;
     /// it never charges/uncharges (the L5 cgroup uncharge is deferred to the
     /// process-context drain), so it is a pure Level-8-leaf operation.
-    /// R169-6 slice 2: dead-Weak reclaim is KIND-AGNOSTIC — it reads
+    /// dead-Weak reclaim is KIND-AGNOSTIC — it reads
     /// `charged_cgroup`, never `kind` (a held Explicit charge is reclaimed
     /// identically once its socket is gone).
     fn collect_dead_binding_charges(
@@ -4162,7 +4162,7 @@ impl SocketTable {
         }
     }
 
-    /// J2-8: remove ALL bindings (alive or dead) for namespace `ns`, enqueuing
+    /// Remove ALL bindings (alive or dead) for namespace `ns`, enqueuing
     /// each charged cgroup. The netns-teardown backstop: once a netns is
     /// destroyed nothing ever allocates an ephemeral port in it again, so the
     /// alloc-time reaper would never run and a still-charged binding would leak
@@ -4195,7 +4195,7 @@ impl SocketTable {
         }
     }
 
-    /// Netns-death backstop for the FIVE per-ns COUNTER maps
+    /// netns-death backstop for the FIVE per-ns COUNTER maps
     /// (`per_ns_counts` / `per_ns_conn_counts` / `per_ns_syn_counts` /
     /// `per_ns_send_bytes` / `per_ns_recv_bytes`). Every decrement path
     /// self-prunes its row at zero, but a namespace destroyed while a counter
@@ -4250,7 +4250,7 @@ impl SocketTable {
         }
     }
 
-    /// J2-2: charge one per-namespace half-open (SYN-queue) slot. Returns false
+    /// Charge one per-namespace half-open (SYN-queue) slot. Returns false
     /// (caller falls back to stateless SYN cookies) when the tenant is at its cap.
     /// Root (ns 0) is exempt only from this tenant-fairness counter. Every
     /// half-open child's object, queue backing, and cached packet remains under
@@ -4274,12 +4274,12 @@ impl SocketTable {
         counts.insert_unique_reserved(ns_id, 1).is_ok()
     }
 
-    /// J2-2: uncharge one per-namespace half-open slot.
+    /// Uncharge one per-namespace half-open slot.
     fn dec_ns_syn(&self, ns_id: NamespaceId) {
         self.dec_ns_syn_by(ns_id, 1);
     }
 
-    /// J2-2: uncharge `n` per-namespace half-open slots at once. Used by the
+    /// Uncharge `n` per-namespace half-open slots at once. Used by the
     /// listener-close drain, which removes the whole SYN queue under `listen.lock`
     /// and defers the per-ns decrement to the proven `dec_ns_count` safe context.
     fn dec_ns_syn_by(&self, ns_id: NamespaceId, n: u64) {
@@ -4299,7 +4299,7 @@ impl SocketTable {
         }
     }
 
-    /// J2-6: charge `additional` aggregate send bytes to the namespace's TX-memory
+    /// Charge `additional` aggregate send bytes to the namespace's TX-memory
     /// budget, RESERVING headroom atomically under the leaf lock so the cap is HARD
     /// even across sibling sockets in the same namespace (no read-then-commit
     /// TOCTOU). On success the per-TCB mirror is advanced by the SAME amount so the
@@ -4337,7 +4337,7 @@ impl SocketTable {
         Ok(())
     }
 
-    /// J2-6: reconcile the namespace TX-memory counter toward this TCB's LIVE
+    /// Reconcile the namespace TX-memory counter toward this TCB's LIVE
     /// `send_buffer_bytes`, applying the signed delta vs the per-TCB mirror
     /// (`ns_charged_send_bytes`). REFUNDS an over-reservation after partial
     /// buffering and UNCHARGES bytes freed by `handle_ack`. Never enforces the cap
@@ -4371,7 +4371,7 @@ impl SocketTable {
         tcb.ns_charged_send_bytes = live;
     }
 
-    /// J2-6: uncharge `n` residual send bytes at connection teardown (the caller
+    /// Uncharge `n` residual send bytes at connection teardown (the caller
     /// reads the per-TCB mirror and zeroes it). Saturating + remove-at-0; mirrors
     /// `dec_ns_conn`. Root (ns 0) / zero are no-ops.
     fn uncharge_ns_send_residual(&self, ns_id: NamespaceId, n: usize) {
@@ -4389,7 +4389,7 @@ impl SocketTable {
         }
     }
 
-    /// J2-6: run `handle_ack` then reconcile the per-namespace send-byte counter
+    /// Run `handle_ack` then reconcile the per-namespace send-byte counter
     /// down by the bytes the ACK freed from `send_buffer`. The thin wrapper exists
     /// because `handle_ack` (tcp.rs) has no `net_ns_id` in scope; the socket-layer
     /// caller holds `sock` and the `sock.tcp` guard. Applied at the 7
@@ -4408,7 +4408,7 @@ impl SocketTable {
         self.reconcile_ns_send(sock.net_ns_id, tcb);
     }
 
-    /// J2-6: the SOLE helper allowed to null a connection's TCB (`*sock.tcp = None`)
+    /// The SOLE helper allowed to null a connection's TCB (`*sock.tcp = None`)
     /// from a context that does not already hold the guard. It first uncharges the
     /// residual per-namespace send bytes and zeroes the mirror, closing the leak
     /// class (a TCB dropped with bytes still charged) STRUCTURALLY. Used at the
@@ -4423,7 +4423,7 @@ impl SocketTable {
                 self.uncharge_ns_send_residual(sock.net_ns_id, charged);
                 ts.control.ns_charged_send_bytes = 0;
             }
-            // J2-4: symmetric recv-byte residual uncharge.
+            // Symmetric recv-byte residual uncharge.
             let rcharged = ts.control.ns_charged_recv_bytes;
             if rcharged > 0 {
                 self.uncharge_ns_recv_residual(sock.net_ns_id, rcharged);
@@ -4433,7 +4433,7 @@ impl SocketTable {
         *g = None;
     }
 
-    /// J2-4: per-namespace RECV-memory budget PRE-GATE. It takes no byte charge
+    /// per-namespace RECV-memory budget PRE-GATE. It takes no byte charge
     /// and does not move the TCB mirror; it decides whether `grow_by` would push
     /// the namespace aggregate past the cap and prepares a zero-valued counter
     /// slot so post-allocation reconciliation is allocation-free. Root (ns 0) /
@@ -4476,7 +4476,7 @@ impl SocketTable {
         }
     }
 
-    /// J2-4: reconcile the namespace RECV counter toward this TCB's LIVE footprint
+    /// Reconcile the namespace RECV counter toward this TCB's LIVE footprint
     /// F = recv_buffer.len() + ooo_bytes, applying the signed delta vs the per-TCB
     /// mirror (`ns_charged_recv_bytes`). This single primitive absorbs ooo_drain
     /// neutrality, ooo_insert merge-absorption, and FIN-clear shrink. Saturating +
@@ -4513,7 +4513,7 @@ impl SocketTable {
         tcb.ns_charged_recv_bytes = live;
     }
 
-    /// J2-4: uncharge `n` residual recv bytes at connection teardown (the caller
+    /// Uncharge `n` residual recv bytes at connection teardown (the caller
     /// reads the per-TCB mirror and zeroes it). Saturating + remove-at-0; mirrors
     /// `uncharge_ns_send_residual`. Root (ns 0) / zero are no-ops.
     fn uncharge_ns_recv_residual(&self, ns_id: NamespaceId, n: usize) {
@@ -4534,7 +4534,7 @@ impl SocketTable {
     /// Remove a socket from the `sockets` map, returning the owned Arc with the
     /// write guard ALREADY dropped (the guard is a temporary confined to this fn).
     /// Callers can then run teardown — e.g. cleanup_tcp_connection(), which
-    /// re-acquires `sockets.write` — WITHOUT self-deadlocking. In
+    /// re-acquires `sockets.write()` — WITHOUT self-deadlocking. In
     /// edition 2021 a temporary in an `if let` scrutinee lives to the END of the
     /// block, so `if let Some(s) = self.sockets.write().remove(..) { .. }` would
     /// hold the write lock across the body; routing the removal through this helper
@@ -4543,7 +4543,7 @@ impl SocketTable {
         self.sockets.write().remove(&socket_id)
     }
 
-    /// J2-1/J2-2 self-test (per-tenant TCP budgets). Exercises the
+    /// self-test (Phase J.2 per-tenant TCP budgets). Exercises the
     /// per-namespace connection + half-open counters directly on the
     /// boot-quiescent global `SocketTable`, using reserved high namespace IDs:
     /// cap enforcement (fail-closed), namespace isolation, root exemption,
@@ -5247,7 +5247,7 @@ impl SocketTable {
         release_empty_boot_test_backing(&table.per_ns_recv_bytes);
     }
 
-    /// J2-8: in-kernel self-test for the per-cgroup ephemeral-port budget
+    /// in-kernel self-test for the per-cgroup ephemeral-port budget
     /// MECHANISM — the membership/leak-class logic the budget's correctness rests
     /// on (the cgroup arithmetic itself is tested in `cgroup::run_ports_budget_self_test`).
     ///
@@ -5882,12 +5882,12 @@ impl SocketTable {
     /// - Invokes `hook_net_socket` for LSM policy check
     /// - Captures creator context in socket label
     ///
-    /// # FIX: Network Namespace Isolation
+    /// # R75-1 FIX: Network Namespace Isolation
     ///
     /// The socket is bound to the caller's network namespace via `net_ns_id`.
     /// Port bindings will be isolated within this namespace.
     ///
-    /// # FIX: Per-Namespace Socket Quota
+    /// # R76-3 FIX: Per-Namespace Socket Quota
     ///
     /// Enforces MAX_SOCKETS_PER_NS limit to prevent namespace DoS.
     ///
@@ -5926,12 +5926,12 @@ impl SocketTable {
     /// - Invokes `hook_net_socket` for LSM policy check
     /// - Captures creator context in socket label
     ///
-    /// # FIX: Network Namespace Isolation
+    /// # R75-1 FIX: Network Namespace Isolation
     ///
     /// The socket is bound to the caller's network namespace via `net_ns_id`.
     /// Port bindings will be isolated within this namespace.
     ///
-    /// # FIX: Per-Namespace Socket Quota
+    /// # R76-3 FIX: Per-Namespace Socket Quota
     ///
     /// Enforces MAX_SOCKETS_PER_NS limit to prevent namespace DoS.
     ///
@@ -6316,7 +6316,7 @@ impl SocketTable {
     /// - R47-1 FIX: Uses current creds, not creation creds
     /// - R49-3 FIX: Respects NET_BIND_SERVICE capability via flag
     ///
-    /// # FIX: Network Namespace Isolation
+    /// # R75-1 FIX: Network Namespace Isolation
     ///
     /// Port bindings are partitioned by the socket's network namespace.
     /// Different namespaces can bind to the same port independently.
@@ -6384,7 +6384,7 @@ impl SocketTable {
             return Err(SocketError::PortInUse);
         }
 
-        // R169-6 slice 2: the charge policy must match the port-argument shape.
+        // The charge policy must match the port-argument shape.
         debug_assert!(
             matches!(policy, BindCharge::None)
                 || (matches!(policy, BindCharge::Explicit) == port.is_some()),
@@ -6413,7 +6413,7 @@ impl SocketTable {
         // Check LSM policy using CURRENT process context
         hook_net_bind(current, &ctx)?;
 
-        // Pre-grow retained registry backing before the cgroup
+        // pre-grow retained registry backing before the cgroup
         // charge. A later race is still handled fallibly with full rollback.
         {
             let mut bindings = self.udp_bindings.lock();
@@ -6424,7 +6424,7 @@ impl SocketTable {
             }
         }
 
-        // J2-8 / R169-6 slice 2: resolve + charge the per-cgroup port budget
+        // Resolve + charge the per-cgroup port budget
         // AFTER LSM admits and BEFORE taking the binding lock (lock-ordering:
         // cgroup L5 must precede the L8 binding lock). Soft pre-insert charge —
         // rolled back below if the port races to PortInUse. cgid 0 (root / no
@@ -6493,7 +6493,7 @@ impl SocketTable {
                 }
             }
         }
-        // J2-8: enqueue any evicted stale charge (deferred; drained in process
+        // Enqueue any evicted stale charge (deferred; drained in process
         // ctx). Done after dropping the guard.
         if let Some(old) = evicted {
             self.enqueue_port_uncharge(old, 1);
@@ -6537,7 +6537,7 @@ impl SocketTable {
     /// - Invokes `hook_net_bind` for LSM policy check
     /// - Privileged ports require root or NET_BIND_SERVICE
     ///
-    /// # FIX: Network Namespace Isolation
+    /// # R75-1 FIX: Network Namespace Isolation
     ///
     /// Port bindings are partitioned by the socket's network namespace.
     ///
@@ -6548,7 +6548,7 @@ impl SocketTable {
     /// `listen()` auto-bind (kernel-chosen, charged, ghost-bind teardown),
     /// `BindCharge::Explicit` for sys_bind non-zero (charged AND
     /// hold-until-close — the five while-alive teardown arms PURE-SKIP it,
-    /// R169-6 slice 2). The active-open TCP path (`connect`) allocates inline
+    /// slice 2). The active-open TCP path (`connect`) allocates inline
     /// and charges at its own site rather than through `bind_tcp`; its
     /// `did_alloc==false` reconnect over an own charged `bind(0)`/explicit
     /// binding preserves that charge (reuse-live-binding) rather than
@@ -6593,7 +6593,7 @@ impl SocketTable {
             return Err(SocketError::PortInUse);
         }
 
-        // R169-6 slice 2: the charge policy must match the port-argument shape.
+        // The charge policy must match the port-argument shape.
         debug_assert!(
             matches!(policy, BindCharge::None)
                 || (matches!(policy, BindCharge::Explicit) == port.is_some()),
@@ -6630,7 +6630,7 @@ impl SocketTable {
             }
         }
 
-        // J2-8 / R169-6 slice 2: charge AFTER LSM, BEFORE the binding lock
+        // Charge AFTER LSM, BEFORE the binding lock
         // (see bind_udp for the full ordering + UDP-EXPLICIT INVARIANT notes;
         // here the TCP while-alive arms enforce hold-until-close via
         // resolve_while_alive_teardown).
@@ -6755,7 +6755,7 @@ impl SocketTable {
         backlog: u32,
         can_bind_privileged: bool,
     ) -> Result<(), SocketError> {
-        // Listen's implicit bind and listen-state publication are
+        // listen's implicit bind and listen-state publication are
         // one socket operation.  Use the locked bind helper to avoid recursive
         // acquisition while keeping bind-vs-connect/listen atomic.
         let _operation = self.lock_socket_operation(sock);
@@ -6793,7 +6793,7 @@ impl SocketTable {
                 .local_ip()
                 .map(Ipv4Addr)
                 .unwrap_or(Ipv4Addr([0, 0, 0, 0]));
-            // R169-6 FIX (slice 1): the listener auto-bind IS charged to the
+            // The listener auto-bind IS charged to the
             // current cgroup's `ports.max`. The port is KERNEL-CHOSEN (port==None
             // → BindCharge::Ephemeral, charged by bind_tcp exactly like an
             // active-open auto-bind),
@@ -6806,7 +6806,7 @@ impl SocketTable {
             // charged exactly ONCE: passive-open children share this entry and
             // never re-insert. Closes the listener-port exhaustion bypass where a
             // server forking thousands of listeners escaped ports.max entirely.
-            // (slice 2 LANDED: explicit bind(non-zero) is now charged as
+            // slice 2 LANDED: explicit bind(non-zero) is now charged as
             // BindCharge::Explicit with hold-until-close teardown; a listener on
             // an EXPLICITLY-bound socket skips this auto-bind entirely — its
             // binding was already charged once at sys_bind.)
@@ -6867,7 +6867,7 @@ impl SocketTable {
 
     /// Lookup a listening socket by local port.
     ///
-    /// # FIX: Network Namespace Isolation
+    /// # R75-1 FIX: Network Namespace Isolation
     ///
     /// Listener lookup is scoped to the specified network namespace.
     fn lookup_tcp_listener(&self, net_ns_id: NamespaceId, local_port: u16) -> Option<SocketArc> {
@@ -6878,7 +6878,7 @@ impl SocketTable {
             Some(sock) if sock.is_listening() => Some(sock),
             Some(_) => None, // Bound but not listening
             None => {
-                // J2-8: clean up the stale Weak AND enqueue its charge (this runs
+                // Clean up the stale Weak AND enqueue its charge (this runs
                 // in RX/lookup context under the binding lock — DEFERRED uncharge).
                 // Listener entries are now CHARGED (Ephemeral semantics), so
                 // reading the STORED cgid here correctly reclaims a dead listener's
@@ -6933,7 +6933,7 @@ impl SocketTable {
         dst_port: u16,
         payload: &[u8],
     ) -> Result<WirePacket, SocketError> {
-        // Serialize the check-or-auto-bind portion. A second
+        // Serialize the check-or-auto-bind portion.  A second
         // sender that observed `None` before another core committed the bind
         // now waits and then reuses the committed port instead of spuriously
         // failing with PortInUse or publishing a second binding.
@@ -6955,7 +6955,7 @@ impl SocketTable {
             None => {
                 // Auto-bind to ephemeral port - no privilege needed for ephemeral ports
                 // (ephemeral range is 49152-65535, well above privileged port limit)
-                // J2-8: ACTIVE-OPEN ephemeral auto-bind -> charge the per-cgroup
+                // ACTIVE-OPEN ephemeral auto-bind -> charge the per-cgroup
                 // ports.max budget (BindCharge::Ephemeral).
                 self.bind_udp_locked(
                     sock,
@@ -6987,7 +6987,7 @@ impl SocketTable {
         // Build UDP datagram
         let datagram = build_udp_datagram(src_ip, dst_ip, local_port, dst_port, payload)?;
 
-        // RF180-41 REVIEW FIX: conntrack is owned by the generic egress
+        // REVIEW FIX: conntrack is owned by the generic egress
         // transaction. Seeding here would publish an unqueued datagram and
         // double-account the successful path.
 
@@ -7006,7 +7006,7 @@ impl SocketTable {
     /// Initiate a TCP connect (client-side SYN).
     ///
     /// Builds and returns the SYN segment and records the TCB.
-    /// The handshake completes asynchronously via the RX path.
+    /// The handshake completes asynchronously via the RX path (Phase 2).
     ///
     /// # Arguments
     ///
@@ -7074,7 +7074,7 @@ impl SocketTable {
 
         // Determine local endpoint (bind if needed)
         // Allocate port within socket's network namespace
-        // J2-8: `did_alloc` marks an ACTIVE-OPEN ephemeral allocation — the only
+        // `did_alloc` marks an ACTIVE-OPEN ephemeral allocation — the only
         // per-cgroup port-budget charge candidate (an already-bound socket
         // re-uses its port and is not charged here).
         let (local_port, did_alloc) = match sock.local_port() {
@@ -7160,7 +7160,7 @@ impl SocketTable {
             }
         }
 
-        // J2-8: charge the per-cgroup ephemeral-port budget for an ACTIVE-OPEN
+        // Charge the per-cgroup ephemeral-port budget for an ACTIVE-OPEN
         // allocation, AFTER LSM admits and BEFORE any binding lock (lock-ordering
         // forbids the L5 cgroup charge under the L8 binding lock). Soft pre-charge
         // — refunded by the rollback below if registration fails. cgid 0 (root /
@@ -7198,7 +7198,7 @@ impl SocketTable {
                 // purely on `did_alloc`: an UNcharged teardown can remove the
                 // entry while leaving `local_port` set.
                 //
-                // REPAIR PROOF (slice 2): a CHARGED Ephemeral
+                // REPAIR PROOF (R169-6 slice 2): a CHARGED Ephemeral
                 // while-alive removal clears `local_port` (ghost-bind fix, so
                 // the retry takes `did_alloc == true`); a CHARGED Explicit
                 // binding is NEVER removed by a while-alive arm
@@ -7225,13 +7225,13 @@ impl SocketTable {
                     }
                 }
                 if !reuse_live_binding {
-                    // J2-8: stamp the (possibly 0) charge into a newly-created or
+                    // Stamp the (possibly 0) charge into a newly-created or
                     // repaired binding value, and refund any displaced stale charge
                     // (enqueue — we hold the L8 binding lock). From here the BINDING
                     // owns `charged_cgroup`; the failure rollback below removes it
                     // (returning the charge to uncharge), so `binding_registered`
                     // gates direct-vs-via-binding refund of the speculative charge.
-                    // R169-6 slice 2: a connect-created/repaired binding is always
+                    // A connect-created/repaired binding is always
                     // BindKind::Ephemeral (fresh auto-alloc, or an uncharged repair
                     // — see the REPAIR PROOF above; a non-zero charge here implies
                     // did_alloc).
@@ -7256,7 +7256,7 @@ impl SocketTable {
             {
                 let mut conns = self.tcp_conns.lock();
 
-                // R50-5 IMPROVEMENT: Prune stale Weak entries before counting
+                // IMPROVEMENT: Prune stale Weak entries before counting
                 // This prevents false exhaustion when connections have been dropped
                 // but their Weak references haven't been cleaned up yet
                 self.conns_retain_accounted(&mut conns);
@@ -7272,7 +7272,7 @@ impl SocketTable {
                 conns
                     .ensure_capacity_for(1)
                     .map_err(|_| SocketError::NoMemory)?;
-                // J2-1: per-namespace connection budget (composes with the global
+                // per-namespace connection budget (composes with the global
                 // cap checked above; both must pass). On over-quota this `?` exits
                 // the registration closure with QuotaExceeded -> EAGAIN, dropping
                 // the `conns` guard before the binding rollback below.
@@ -7299,10 +7299,10 @@ impl SocketTable {
             }
             if binding_registered {
                 // Remove using namespace-scoped key.
-                // J2-8: removing the binding returns its STORED charge to
+                // Removing the binding returns its STORED charge to
                 // uncharge (process ctx — block-scoped so the L8 guard drops
                 // before the L5 uncharge, avoiding the Rust-2021 temporary trap).
-                // R169-6 slice 2 (ARM-1): deliberately NOT routed through
+                // Deliberately NOT routed through
                 // resolve_while_alive_teardown — this rollback is gated by the
                 // LOCAL `binding_registered` flag, so it can only ever remove
                 // the own EPHEMERAL binding THIS connect just inserted. A
@@ -7323,7 +7323,7 @@ impl SocketTable {
                     uncharge_port_cgroup(c, 1);
                 }
             } else {
-                // J2-8: the binding was never inserted (e.g. PortInUse on a live
+                // The binding was never inserted (e.g. PortInUse on a live
                 // foreign binding) — refund the orphaned speculative charge.
                 uncharge_port_cgroup(charged_cgroup, 1);
             }
@@ -7375,7 +7375,7 @@ impl SocketTable {
         }
 
         // Blocking connect: wait for state transition signaled via TCP waiters
-        // Note: Full handshake completion requires RX path integration
+        // Note: Full handshake completion requires RX path integration (Phase 2)
         // For now, we wait but the RX path to process SYN-ACK is not yet implemented
         if let Some(waiters) = sock.tcp_waiters() {
             match waiters.wait_with_timeout(timeout_ns) {
@@ -7526,7 +7526,7 @@ impl SocketTable {
     }
 
     // ========================================================================
-    // TCP Data Transfer
+    // TCP Data Transfer (Phase 3)
     // ========================================================================
 
     /// Send TCP data (PSH+ACK segment).
@@ -7602,7 +7602,7 @@ impl SocketTable {
             return Err(SocketError::InvalidState);
         }
 
-        // RF180-27 REVIEW FIX: a zero-length stream send performs no payload
+        // REVIEW FIX: a zero-length stream send performs no payload
         // copy or sequence mutation, but it does not bypass connection-state
         // validation. Linux may report EPIPE instead of ENOTCONN; this kernel's
         // established InvalidState mapping is ENOTCONN. Once the connected TCB
@@ -7646,13 +7646,13 @@ impl SocketTable {
         }
         let payload = &payload[..payload.len().min(send_cap)];
 
-        // J2-6 per-namespace TX-memory budget — reserve the requested
+        // per-namespace TX-memory budget — reserve the requested
         // payload.len() before segmentation while TCP lock is held. The reservation
         // will be reconciled to the actual buffered amount after segmentation,
         // eliminating the post-buffer fallible charge that caused accounting desync.
         // Original R184-3 claimed a TOCTOU race between charge and reconcile, but
         // the TCP lock serializes send and ACK paths — no race exists. However,
-        // charging AFTER buffering with ? operator (line 6871) created a
+        // charging AFTER buffering with ? operator (R184-3 line 6871) created a
         // real bug: charge failure left segments in send_buffer without incrementing
         // send_buffer_bytes, causing permanent desync.
         self.try_charge_ns_send(sock.net_ns_id, &mut tcp_state.control, payload.len())?;
@@ -7670,7 +7670,7 @@ impl SocketTable {
         } else {
             TCP_ETHERNET_MSS as usize
         };
-        // Start with Vec::new instead of Vec::with_capacity so
+        // Start with Vec::new() instead of Vec::with_capacity so
         // the segments list itself has no infallible reservation. Each slot is
         // reserved fallibly inside the loop via try_reserve(1) before push.
         // Both each serialized packet and the owner-list backing
@@ -7762,7 +7762,7 @@ impl SocketTable {
             offset = end;
         }
 
-        // Use `offset` (actual bytes buffered) not `payload.len`.
+        // Use `offset` (actual bytes buffered) not `payload.len()`.
         // When try_reserve_exact fails mid-loop, only `offset` bytes have
         // retransmission buffers. Advancing snd_nxt past unbuffered data
         // causes irrecoverable sequence number corruption on packet loss.
@@ -8057,7 +8057,7 @@ impl SocketTable {
         // Use scaled window advertisement
         let advertised_wnd = Self::current_adv_window(&tcp_state.control);
 
-        // Allocation/admission and complete serialization precede
+        // allocation/admission and complete serialization precede
         // every sequence/state mutation. ENOMEM leaves shutdown retryable.
         let fin_segment = try_build_tcp_segment_admitted(
             local_ip,
@@ -8090,7 +8090,7 @@ impl SocketTable {
 
         drop(operation);
 
-        // RF180-26 REVIEW FIX: the FIN and its sequence/state transition were
+        // REVIEW FIX: the FIN and its sequence/state transition were
         // committed while this operation owned the serialization lock.  A
         // racing close may publish `closed` and run its deferred finalizer when
         // the guard is released, but it observes FinWait1/LastAck and preserves
@@ -8586,7 +8586,7 @@ impl SocketTable {
     /// - R47-3 FIX: Cleans up stale port bindings
     /// - R47-4 FIX: Checks queue capacity before copying to prevent DoS
     ///
-    /// # FIX: Network Namespace Isolation
+    /// # R75-1 FIX: Network Namespace Isolation
     ///
     /// Packet delivery is scoped to the caller's network namespace.
     /// Only sockets bound to the same namespace can receive the packet.
@@ -8595,7 +8595,7 @@ impl SocketTable {
     ///
     /// The only production caller is the RX ingress drain
     /// (`rx_ingress_poll` from the process-context deferred-work drain, whose
-    /// IRQs-enabled contract is a `debug_assert!`). Lock chain: `udp_bindings`
+    /// IRQs-enabled contract is a `debug_assert!`, R169-5). Lock chain: `udp_bindings`
     /// is released before the LSM hook, and `rx_queue` is then taken alone in
     /// `enqueue_rx`, so the two are never nested. The receive side holds
     /// `rx_queue` across its user copyout. That is bounded because the kernel
@@ -8660,7 +8660,7 @@ impl SocketTable {
                 Some(sock) => Some(sock),
                 None => {
                     // Clean up stale binding if upgrade failed.
-                    // J2-8: this is the UDP RX path (process context today,
+                    // This is the UDP RX path (process context today,
                     // R190-14; kept IRQ-conservative) and removes under the binding lock — so the
                     // stored charge is ENQUEUED for deferred uncharge, never
                     // uncharged inline (L5 under L8 / in IRQ is forbidden). No
@@ -8709,7 +8709,7 @@ impl SocketTable {
             }
         }
 
-        // Removed pre-allocation of data.to_vec before cap checks.
+        // Removed pre-allocation of data.to_vec() before cap checks.
         // enqueue_rx now performs queue depth and global byte cap checks BEFORE
         // allocating/copying the attacker-controlled payload.
         // Regardless of the enqueue outcome, a bound socket exists so report
@@ -8735,7 +8735,7 @@ impl SocketTable {
     ///
     /// For UDP sockets or TCP sockets already closing, immediate cleanup occurs.
     pub fn close(&self, socket_id: u64) {
-        // Close-on-drop can run under the Process table lock. Do
+        // close-on-drop can run under the Process table lock. Do
         // not block on the socket-operation mutex: publish the close first, then
         // try to claim the idle lock. If an operation is active, its guard runs
         // the exact same finalizer after unlocking. The closed publication makes
@@ -8876,7 +8876,7 @@ impl SocketTable {
             sock.wake_tcp_waiters();
             self.closed_count.fetch_add(1, Ordering::Relaxed);
 
-            // R169-6 slice 2 BACKSTOP (Codex convergence round-1 UNSAFE fix):
+            // slice 2 BACKSTOP (Codex convergence round-1 UNSAFE fix):
             // an RX-side cleanup_tcp_connection can race this close() — it read
             // is_closed()==false (so it PURE-SKIPPED a charged Explicit binding)
             // and its FINAL is_closed() gate also missed our mark_closed().
@@ -8928,7 +8928,7 @@ impl SocketTable {
             // lives to the end of the block, so the prior inline
             // `self.sockets.write().remove(..)` held the write lock across the child
             // cleanup loop below — and cleanup_tcp_connection() re-acquires
-            // `sockets.write`, self-deadlocking on listener close with
+            // `sockets.write()`, self-deadlocking on listener close with
             // queued children. This makes the R52-2 "cleanup after releasing locks"
             // intent actually hold.
             // Clean up pending SYN/accept queues for listening sockets
@@ -8941,7 +8941,7 @@ impl SocketTable {
             // DEADLOCK FIX (Codex review): Collect children first while holding
             // listen lock, then release it before calling cleanup_tcp_connection,
             // which may acquire sockets.write() lock internally.
-            // J2-2: count the half-open SYNs drained below; the per-namespace
+            // Count the half-open SYNs drained below; the per-namespace
             // half-open uncharge is deferred to the proven dec_ns_count safe
             // context (all drained SYNs share this listener's namespace).
             let mut drained_syn_count: u64 = 0;
@@ -8958,7 +8958,7 @@ impl SocketTable {
             let meta = sock.meta_snapshot();
 
             // Remove port bindings using namespace-scoped keys.
-            // J2-8: route through remove_binding_charged — ptr-eq gated, so a
+            // Route through remove_binding_charged — ptr-eq gated, so a
             // child socket carrying the listener's port (passive open) can NEVER
             // unbind/uncharge the listener's binding — and refund the STORED port
             // charge. Block-scoped so the L8 binding guard drops BEFORE the L5
@@ -9079,7 +9079,7 @@ impl SocketTable {
             // Decrement per-namespace socket count AFTER releasing sockets lock
             // to avoid deadlock (Codex review fix: lock ordering with per_ns_counts)
             self.dec_ns_count(sock.net_ns_id);
-            // J2-2: uncharge the per-namespace half-open SYNs drained above, in the
+            // Uncharge the per-namespace half-open SYNs drained above, in the
             // SAME safe context as dec_ns_count (mirrors that proven lock ordering).
             self.dec_ns_syn_by(sock.net_ns_id, drained_syn_count);
         }
@@ -9139,19 +9139,19 @@ impl SocketTable {
     /// 1. Try random ports from CSPRNG (2x range attempts for good coverage)
     /// 2. Fall back to deterministic sweep if CSPRNG fails or all random ports taken
     ///
-    /// # FIX: Network Namespace Isolation
+    /// # R75-1 FIX: Network Namespace Isolation
     ///
     /// Port availability is checked within the given namespace. Different namespaces
     /// can independently use the same ephemeral port without conflict.
     fn alloc_ephemeral_port(&self, net_ns_id: NamespaceId) -> Result<u16, SocketError> {
         let range = (EPHEMERAL_PORT_END - EPHEMERAL_PORT_START + 1) as u16;
         let mut bindings = self.udp_bindings.lock();
-        // J2-8: prune this namespace's dead-Weak bindings (enqueuing their charges)
+        // Prune this namespace's dead-Weak bindings (enqueuing their charges)
         // so a stale entry never makes a port look in-use below, and the leaked
         // charge is reclaimed.
         self.reap_dead_bindings(&mut bindings, net_ns_id);
 
-        // Random selection using CSPRNG (preferred)
+        // Phase 1: Random selection using CSPRNG (preferred)
         // Try 2x range to give good coverage while limiting iterations
         for _ in 0..(range.saturating_mul(2)) {
             // Try CSPRNG first, fall back to RDTSC-based hash if RNG unavailable
@@ -9172,7 +9172,7 @@ impl SocketTable {
             }
         }
 
-        // Deterministic sweep fallback (guarantees finding free port if one exists)
+        // Phase 2: Deterministic sweep fallback (guarantees finding free port if one exists)
         for offset in 0..range {
             let candidate = EPHEMERAL_PORT_START + offset;
             // Check namespace-scoped port binding
@@ -9189,25 +9189,25 @@ impl SocketTable {
     /// Use CSPRNG for port randomization to prevent off-path attacks.
     /// Predictable ephemeral ports enable connection hijacking and blind injection.
     ///
-    /// # FIX: Network Namespace Isolation
+    /// # R75-1 FIX: Network Namespace Isolation
     ///
     /// Port availability is checked within the given namespace. Different namespaces
     /// can independently use the same ephemeral port without conflict.
     fn alloc_ephemeral_tcp_port(&self, net_ns_id: NamespaceId) -> Result<u16, SocketError> {
         let range = (EPHEMERAL_PORT_END - EPHEMERAL_PORT_START + 1) as u16;
         let mut tcp_bindings = self.tcp_bindings.lock();
-        // J2-8: prune dead-Weak bindings (enqueue their charges) so a stale entry
+        // Prune dead-Weak bindings (enqueue their charges) so a stale entry
         // is not counted as in-use. Done while only tcp_bindings is held, so the
         // pending leaf is never taken under tcp_conns.
         self.reap_dead_bindings(&mut tcp_bindings, net_ns_id);
         let mut tcp_conns = self.tcp_conns.lock();
-        // J2-8 (Codex review): a stale `tcp_conns` Weak ALSO makes a port look
+        // (Codex review): a stale `tcp_conns` Weak ALSO makes a port look
         // in-use via the `keys().any(...)` scan below, so prune those too —
         // completing the dead-Weak port-availability fix for TCP (J2-1's
         // per-namespace conn count is uncharged here as a side effect).
         self.conns_retain_accounted(&mut tcp_conns);
 
-        // Random selection using CSPRNG (preferred)
+        // Phase 1: Random selection using CSPRNG (preferred)
         for _ in 0..(range.saturating_mul(2)) {
             // Use RDTSC-based fallback instead of predictable counter
             // Use fill_random (FIPS boundary pub API).
@@ -9234,7 +9234,7 @@ impl SocketTable {
             }
         }
 
-        // Deterministic sweep fallback
+        // Phase 2: Deterministic sweep fallback
         for offset in 0..range {
             let candidate = EPHEMERAL_PORT_START + offset;
             // Check namespace-scoped TCP port binding
@@ -9282,7 +9282,7 @@ impl SocketTable {
     }
 
     // ========================================================================
-    // TCP RX Path
+    // TCP RX Path (Phase 2)
     // ========================================================================
 
     /// Look up a TCP connection by namespace + 4-tuple, removing stale entries.
@@ -9307,7 +9307,7 @@ impl SocketTable {
             Some(sock) => Some(sock),
             None => {
                 // Clean up stale weak reference.
-                // J2-1: uncharge the per-namespace connection on lazy stale-Weak removal.
+                // Uncharge the per-namespace connection on lazy stale-Weak removal.
                 if conns.remove(&key).is_some() {
                     self.dec_ns_conn(key.0);
                 }
@@ -9441,7 +9441,7 @@ impl SocketTable {
             }
         }
         // cleanup_tcp_connection: removes from tcp_conns + dec_active_conn.
-        // If the victim was mark_closed, cleanup_tcp_connection now also
+        // If the victim was mark_closed(), cleanup_tcp_connection now also
         // removes from sockets map and calls dec_ns_count. The is_some() guard below
         // ensures we only decrement if cleanup_tcp_connection didn't already do it.
         self.cleanup_tcp_connection(&victim);
@@ -9452,7 +9452,7 @@ impl SocketTable {
         }
         self.forced_tw_evictions.fetch_add(1, Ordering::Relaxed);
 
-        // Re-check capacity.
+        // Phase 4: re-check capacity.
         let mut conns = self.tcp_conns.lock();
         self.conns_retain_accounted(&mut conns);
         conns.len() < TCP_MAX_ACTIVE_CONNECTIONS
@@ -9471,7 +9471,7 @@ impl SocketTable {
     /// * `payload` - TCP payload (after header)
     /// * `options` - Parsed TCP options (for window scaling, etc.)
     ///
-    /// # FIX: Network Namespace Isolation
+    /// # R75-1 FIX: Network Namespace Isolation
     ///
     /// TCP segment processing is scoped to the specified network namespace.
     /// Listener lookup and connection matching respect namespace boundaries.
@@ -9626,7 +9626,7 @@ impl SocketTable {
                             return None;
                         }
 
-                        // R50-4 IMPROVEMENT: Send challenge ACK per RFC 5961 Section 3.2
+                        // IMPROVEMENT: Send challenge ACK per RFC 5961 Section 3.2
                         // This allows legitimate endpoints to prove their connection state
                         // while preventing blind RST injection attacks
                         // Use scaled window advertisement
@@ -9699,9 +9699,9 @@ impl SocketTable {
                         self.cleanup_tcp_connection(&sock);
                         sock.wake_tcp_waiters();
 
-                        // R192 FIX: the RST passed RFC 5961
+                        // The RST passed RFC 5961
                         // validation and closed the TCB; let conntrack retire
-                        // the flow too (it ignores RST itself), so a
+                        // the flow too (it ignores RST itself, R145-4), so a
                         // reset connection no longer pins its slot.
                         #[cfg(feature = "conntrack")]
                         crate::conntrack::ct_commit_tcp_ingress_reset(
@@ -9852,7 +9852,7 @@ impl SocketTable {
                                     // option-bearing SYN-ACK was actually prepared.
                                     SYN_COOKIES_GENERATED.fetch_add(1, Ordering::Relaxed);
 
-                                    // RF180-41 REVIEW FIX: ingress already created
+                                    // REVIEW FIX: ingress already created
                                     // the SYN flow. The returned SYN-ACK advances it
                                     // only in transmit_prepared_reply after queueing.
                                     return Some(syn_ack);
@@ -9988,7 +9988,7 @@ impl SocketTable {
                                 };
 
                                 // Register connection for demux.
-                                // J2-1: charge the per-namespace connection budget bound
+                                // Charge the per-namespace connection budget bound
                                 // to this tcp_conns insertion. If the tenant is already at
                                 // its connection cap, skip the insert + SYN queue and fall
                                 // back to stateless SYN cookies (handled below), exactly
@@ -10021,7 +10021,7 @@ impl SocketTable {
                                     now_ms,
                                 ) {
                                     self.created.fetch_add(1, Ordering::Relaxed);
-                                    // RF180-41 REVIEW FIX: child publication records
+                                    // REVIEW FIX: child publication records
                                     // the accepted ingress SYN, not an unsent SYN-ACK.
                                     // Conntrack transition is deferred to device queue.
                                     *reply_binding =
@@ -10066,7 +10066,7 @@ impl SocketTable {
                                 };
                                 // Count only successfully built cookie replies.
                                 SYN_COOKIES_GENERATED.fetch_add(1, Ordering::Relaxed);
-                                // RF180-41 REVIEW FIX: the fallback cookie remains
+                                // REVIEW FIX: the fallback cookie remains
                                 // stateless until its admitted reply is queued.
                                 return Some(cookie_syn_ack);
                             }
@@ -10247,7 +10247,7 @@ impl SocketTable {
                                 return None;
                             } else {
                                 SYN_COOKIES_REJECTED.fetch_add(1, Ordering::Relaxed);
-                                //
+                                // FIX
                             }
                         }
                     }
@@ -10321,7 +10321,7 @@ impl SocketTable {
                         let peer_snd_wnd = decode_window(header.window, 0);
 
                         // Build SYN+ACK: retransmit our SYN (snd_una = ISS) + ACK their SYN
-                        // Replace infallible alloc::vec![...] + push opts
+                        // Replace infallible alloc::vec![...] + push() opts
                         // construction with a bounded stack array. There are at most 3
                         // options (MSS, WindowScale, SackPermitted); we populate a
                         // fixed-size array and slice it to the actual count used.
@@ -10403,7 +10403,7 @@ impl SocketTable {
                             Ok(token) => token,
                             Err(_) => return None,
                         };
-                        // RF180-41 REVIEW FIX: keep SYN-SENT externally visible
+                        // REVIEW FIX: keep SYN-SENT externally visible
                         // until this exact SYN-ACK reaches the device queue. A
                         // policy/QueueFull failure leaves the peer's retransmitted
                         // SYN able to replace this provisional snapshot.
@@ -10454,7 +10454,7 @@ impl SocketTable {
                     return None;
                 }
 
-                // RF180-41 REVIEW FIX: prepare the mandatory third-handshake ACK
+                // REVIEW FIX: prepare the mandatory third-handshake ACK
                 // before mutating negotiation, ACK, or connection state. If
                 // aggregate admission is exhausted, leave the complete SYN-SENT
                 // transaction retryable for the peer's retransmitted SYN-ACK.
@@ -10651,7 +10651,7 @@ impl SocketTable {
                         |segment| transmit_tcp_segment(src_ip, segment, sock.net_ns_id.0).is_ok(),
                     );
 
-                    // J2-6: apply_ack_and_cc ran handle_ack internally (freeing acked
+                    // apply_ack_and_cc ran handle_ack internally (freeing acked
                     // send bytes); reconcile the per-namespace send counter here at
                     // the caller, which holds `sock` — keeping apply_ack_and_cc's
                     // signature free of net_ns_id (no change to the hot CC path).
@@ -10748,7 +10748,7 @@ impl SocketTable {
                             return Some(win_ack);
                         }
 
-                        // J2-4: per-namespace recv-memory gate (decide-only, fail-closed;
+                        // per-namespace recv-memory gate (decide-only, fail-closed;
                         // identical drop+window-ACK shape as the per-conn overrun above).
                         if self
                             .try_charge_ns_recv_gate(
@@ -10807,7 +10807,7 @@ impl SocketTable {
 
                         // Build ACK (plain — no SACK blocks needed for in-order data
                         // with empty OOO queue; includes SACK if OOO queue is non-empty)
-                        // J2-4: reconcile to true F after the in-order extend + drain,
+                        // Reconcile to true F after the in-order extend + drain,
                         // GATED on !is_fin — the is_fin case is reconciled post-OOO-purge
                         // in the FIN handler, avoiding a transiently-inflated publish to
                         // concurrent same-ns siblings.
@@ -10827,7 +10827,7 @@ impl SocketTable {
                     } else if seq_gt(header.seq_num, tcp_state.control.rcv_nxt) {
                         // Out-of-order: buffer in OOO queue and send SACK-bearing ACK
                         // Pass FIN flag to preserve it during OOO buffering.
-                        // J2-4: gate before buffering OOO (so OOO is not a budget bypass);
+                        // Gate before buffering OOO (so OOO is not a budget bypass);
                         // on reject drop the segment + SACK-ACK (peer/SACK retransmits).
                         if self
                             .try_charge_ns_recv_gate(
@@ -10874,7 +10874,7 @@ impl SocketTable {
                                 tcp_state.control.rcv_nxt.wrapping_sub(header.seq_num) as usize;
                             let useful = &payload[skip..];
                             let pass_fin = is_fin;
-                            // J2-4: gate the in-window overlap tail before buffering; on
+                            // Gate the in-window overlap tail before buffering; on
                             // reject drop it and dup-ACK (peer/SACK retransmits).
                             if self
                                 .try_charge_ns_recv_gate(
@@ -10901,7 +10901,7 @@ impl SocketTable {
                                 pass_fin,
                             );
                             tcp_state.control.ooo_drain_contiguous();
-                            // J2-4: reconcile to true F after the drain — covers BOTH the
+                            // Reconcile to true F after the drain — covers BOTH the
                             // FIN early-return and the dup_ack fall-through.
                             self.reconcile_ns_recv(sock.net_ns_id, &mut tcp_state.control);
                             data_received = true;
@@ -10981,7 +10981,7 @@ impl SocketTable {
                     tcp_state.control.rcv_nxt = expected_fin_pos.wrapping_add(1);
                     tcp_state.control.fin_received = true;
 
-                    // No data is valid after FIN. Drop any buffered
+                    // No data is valid after FIN.  Drop any buffered
                     // OOO segments to prevent delivering data past FIN and to free
                     // memory sooner.
                     while let Some(stale) = tcp_state.control.ooo_queue.pop_front() {
@@ -10990,7 +10990,7 @@ impl SocketTable {
                             .ooo_bytes
                             .saturating_sub(stale.data.len() as u32);
                     }
-                    // J2-4: reconcile to post-purge true F (the FIN cleared the OOO queue,
+                    // Reconcile to post-purge true F (the FIN cleared the OOO queue,
                     // shrinking F). Dominates the fin-ack return. The combined in-order
                     // data+FIN case reaches here with the in-order reconcile skipped
                     // (is_fin), so this is its sole reconcile — no over-count of cleared OOO.
@@ -11182,7 +11182,7 @@ impl SocketTable {
                             return Some(win_ack);
                         }
 
-                        // J2-4: per-namespace recv-memory gate (decide-only, fail-closed;
+                        // per-namespace recv-memory gate (decide-only, fail-closed;
                         // identical drop+window-ACK shape as the per-conn overrun above).
                         if self
                             .try_charge_ns_recv_gate(
@@ -11233,7 +11233,7 @@ impl SocketTable {
                             }
                         }
 
-                        // J2-4: reconcile to true F after the in-order extend + drain,
+                        // Reconcile to true F after the in-order extend + drain,
                         // GATED on !is_fin — the is_fin case is reconciled post-OOO-purge
                         // in the FIN handler, avoiding a transiently-inflated publish to
                         // concurrent same-ns siblings.
@@ -11252,7 +11252,7 @@ impl SocketTable {
                         data_received = true;
                     } else if seq_gt(header.seq_num, tcp_state.control.rcv_nxt) {
                         // Pass FIN flag to preserve it during OOO buffering.
-                        // J2-4: gate before buffering OOO (so OOO is not a budget bypass);
+                        // Gate before buffering OOO (so OOO is not a budget bypass);
                         // on reject drop the segment + SACK-ACK (peer/SACK retransmits).
                         if self
                             .try_charge_ns_recv_gate(
@@ -11296,7 +11296,7 @@ impl SocketTable {
                                 tcp_state.control.rcv_nxt.wrapping_sub(header.seq_num) as usize;
                             let useful = &payload[skip..];
                             let pass_fin = is_fin;
-                            // J2-4: gate the in-window overlap tail before buffering; on
+                            // Gate the in-window overlap tail before buffering; on
                             // reject drop it and dup-ACK (peer/SACK retransmits).
                             if self
                                 .try_charge_ns_recv_gate(
@@ -11323,7 +11323,7 @@ impl SocketTable {
                                 pass_fin,
                             );
                             tcp_state.control.ooo_drain_contiguous();
-                            // J2-4: reconcile to true F after the drain — covers BOTH the
+                            // Reconcile to true F after the drain — covers BOTH the
                             // FIN early-return and the dup_ack fall-through.
                             self.reconcile_ns_recv(sock.net_ns_id, &mut tcp_state.control);
                             data_received = true;
@@ -11400,7 +11400,7 @@ impl SocketTable {
                             .ooo_bytes
                             .saturating_sub(stale.data.len() as u32);
                     }
-                    // J2-4: reconcile to post-purge true F (the FIN cleared the OOO queue,
+                    // Reconcile to post-purge true F (the FIN cleared the OOO queue,
                     // shrinking F). Dominates the fin-ack return. The combined in-order
                     // data+FIN case reaches here with the in-order reconcile skipped
                     // (is_fin), so this is its sole reconcile — no over-count of cleared OOO.
@@ -11587,7 +11587,7 @@ impl SocketTable {
                             return Some(win_ack);
                         }
 
-                        // J2-4: per-namespace recv-memory gate (decide-only, fail-closed;
+                        // per-namespace recv-memory gate (decide-only, fail-closed;
                         // identical drop+window-ACK shape as the per-conn overrun above).
                         if self
                             .try_charge_ns_recv_gate(
@@ -11638,7 +11638,7 @@ impl SocketTable {
                             }
                         }
 
-                        // J2-4: reconcile to true F after the in-order extend + drain,
+                        // Reconcile to true F after the in-order extend + drain,
                         // GATED on !is_fin — the is_fin case is reconciled post-OOO-purge
                         // in the FIN handler, avoiding a transiently-inflated publish to
                         // concurrent same-ns siblings.
@@ -11657,7 +11657,7 @@ impl SocketTable {
                         data_received = true;
                     } else if seq_gt(header.seq_num, tcp_state.control.rcv_nxt) {
                         // Pass FIN flag to preserve it during OOO buffering.
-                        // J2-4: gate before buffering OOO (so OOO is not a budget bypass);
+                        // Gate before buffering OOO (so OOO is not a budget bypass);
                         // on reject drop the segment + SACK-ACK (peer/SACK retransmits).
                         if self
                             .try_charge_ns_recv_gate(
@@ -11701,7 +11701,7 @@ impl SocketTable {
                                 tcp_state.control.rcv_nxt.wrapping_sub(header.seq_num) as usize;
                             let useful = &payload[skip..];
                             let pass_fin = is_fin;
-                            // J2-4: gate the in-window overlap tail before buffering; on
+                            // Gate the in-window overlap tail before buffering; on
                             // reject drop it and dup-ACK (peer/SACK retransmits).
                             if self
                                 .try_charge_ns_recv_gate(
@@ -11728,7 +11728,7 @@ impl SocketTable {
                                 pass_fin,
                             );
                             tcp_state.control.ooo_drain_contiguous();
-                            // J2-4: reconcile to true F after the drain — covers BOTH the
+                            // Reconcile to true F after the drain — covers BOTH the
                             // FIN early-return and the dup_ack fall-through.
                             self.reconcile_ns_recv(sock.net_ns_id, &mut tcp_state.control);
                             data_received = true;
@@ -11805,7 +11805,7 @@ impl SocketTable {
                             .ooo_bytes
                             .saturating_sub(stale.data.len() as u32);
                     }
-                    // J2-4: reconcile to post-purge true F (the FIN cleared the OOO queue,
+                    // Reconcile to post-purge true F (the FIN cleared the OOO queue,
                     // shrinking F). Dominates the fin-ack return. The combined in-order
                     // data+FIN case reaches here with the in-order reconcile skipped
                     // (is_fin), so this is its sole reconcile — no over-count of cleared OOO.
@@ -12283,7 +12283,7 @@ impl SocketTable {
                     return None;
                 }
 
-                // RF180-41 REVIEW FIX: the child registries retain the staged
+                // REVIEW FIX: the child registries retain the staged
                 // half-open object so a retransmitted SYN can reuse its cached
                 // response, but no ACK/data may complete or use that child until
                 // the SYN-ACK's device-queue transaction confirms egress.
@@ -12326,7 +12326,7 @@ impl SocketTable {
                         }
                     }
 
-                    // R51-1 FIX (Codex): Mark socket closed before cleanup to ensure
+                    // Mark socket closed before cleanup to ensure
                     // it's removed from sockets map (cleanup checks is_closed())
                     sock.mark_closed();
                     self.cleanup_tcp_connection(&sock);
@@ -12381,7 +12381,7 @@ impl SocketTable {
                     && !payload.is_empty()
                     && header.seq_num == tcp_state.control.rcv_nxt
                 {
-                    // Window calculation uses recv_buffer.len without ooo_bytes.
+                    // Window calculation uses recv_buffer.len() without ooo_bytes.
                     // Invariant: SynReceived state cannot have out-of-order data because OOO
                     // buffering only occurs in Established/FinWait1/FinWait2 paths. This is
                     // the first data segment accepted after handshake completion, so ooo_bytes
@@ -12393,7 +12393,7 @@ impl SocketTable {
                     let consumed = tcp_state.control.recv_buffer.len() as u32;
                     let available = tcp_state.control.rcv_wnd.saturating_sub(consumed);
                     if (payload.len() as u32) <= available {
-                        // J2-4: per-namespace recv gate. On reject send a window ACK and
+                        // per-namespace recv gate. On reject send a window ACK and
                         // do NOT extend / advance rcv_nxt (fail-closed; peer retransmits).
                         // rcv_nxt is advanced ONLY in the else-branch extend, so a
                         // data+FIN segment whose data is budget-rejected also fails the
@@ -12428,7 +12428,7 @@ impl SocketTable {
                             }
                             tcp_state.control.rcv_nxt =
                                 tcp_state.control.rcv_nxt.wrapping_add(payload.len() as u32);
-                            // J2-4: reconcile to true F (== recv_buffer.len(); ooo_bytes==0
+                            // Reconcile to true F (== recv_buffer.len(); ooo_bytes==0
                             // here per the debug_assert above). Runs before drop(guard).
                             self.reconcile_ns_recv(sock.net_ns_id, &mut tcp_state.control);
                             let ack_wnd = Self::current_adv_window(&tcp_state.control);
@@ -12493,7 +12493,7 @@ impl SocketTable {
                     // an LSM gate should be added here as well.
                     if !listener.push_accept_ready(sock.clone()) {
                         // Accept queue full - abort connection
-                        // R51-1 FIX (Codex): Mark socket closed before cleanup
+                        // Mark socket closed before cleanup
                         sock.mark_closed();
                         self.cleanup_tcp_connection(&sock);
                         return self.build_tcp_rst(dst_ip, src_ip, header, payload);
@@ -12781,7 +12781,7 @@ impl SocketTable {
 
     /// Get the current timestamp for TCP timing operations.
     ///
-    /// # (Timestamp Precision)
+    /// # R53-2 FIX (Timestamp Precision)
     ///
     /// This function now ALWAYS fetches the real-time kernel tick counter
     /// instead of using the cached sweep timestamp. This is critical for:
@@ -12942,7 +12942,7 @@ impl SocketTable {
                     } else {
                         0
                     };
-                // RF180-41 REVIEW FIX: prepare the exact wire owner first. A
+                // REVIEW FIX: prepare the exact wire owner first. A
                 // NewReno partial ACK keeps its valid ACK progress but records
                 // an explicit retry task if allocation fails; triple-duplicate
                 // CC state is restored so another duplicate ACK retriggers it.
@@ -13314,7 +13314,7 @@ impl SocketTable {
                     }
                 }
 
-                // Active-open deadline — see the identical arm in
+                // active-open deadline — see the identical arm in
                 // `run_tcp_timers_blocking` for the full rationale. Both sweeps must
                 // carry it: whichever one runs must be able to reap an active open
                 // whose SYN was parked-and-dropped, simply lost, or moved into
@@ -13597,7 +13597,7 @@ impl SocketTable {
             // SYN queue cleanup only runs on slow timer (1s cadence)
             // to reduce iteration overhead for listening sockets.
             //
-            // In IRQ context, do NOT call take_syn or perform
+            // In IRQ context, do NOT call take_syn() or perform
             // any destructive SYN queue operations. Only detect whether any
             // expired entries exist. All removal + cleanup is deferred to
             // run_tcp_timers_blocking() in process context. Without this,
@@ -14207,8 +14207,8 @@ impl SocketTable {
         // Use namespace-scoped binding key.
         if let Some(port) = meta.local_port {
             let binding_key = (sock.net_ns_id, port);
-            // J2-8 / R169-6 slice 2: ptr-eq-gated, KIND-GATED teardown (the
-            // R51-1 ownership check is folded into the expect_ptr — a
+            // ptr-eq-gated, KIND-GATED teardown (the
+            // ownership check is folded into the expect_ptr — a
             // passive-open child sharing the listener's port leaves the
             // listener binding intact). This is the funnel for RX-RST / sweep /
             // abort / TIME_WAIT-evict and runs under the L8 binding lock in
@@ -14333,7 +14333,7 @@ impl SocketTable {
             tcp_state.state_waiters.wake_all();
             tcp_state.data_waiters.close();
             tcp_state.data_waiters.wake_all();
-            // J2-6: uncharge the residual per-namespace send bytes before the TCB is
+            // Uncharge the residual per-namespace send bytes before the TCB is
             // dropped. LOAD-BEARING for the path where is_closed() is false below
             // (the Arc lives on with the TCB nulled, so impl Drop would find None
             // and uncharge 0 — this is then the only uncharge that runs). Mirrors
@@ -14345,7 +14345,7 @@ impl SocketTable {
                 self.uncharge_ns_send_residual(sock.net_ns_id, charged);
                 tcp_state.control.ns_charged_send_bytes = 0;
             }
-            // J2-4: symmetric recv-byte residual uncharge (LOAD-BEARING on the
+            // Symmetric recv-byte residual uncharge (LOAD-BEARING on the
             // is_closed()==false path: the Arc lives on with the TCB nulled, so Drop
             // later finds None and this is the only recv uncharge that runs).
             let rcharged = tcp_state.control.ns_charged_recv_bytes;
@@ -14540,19 +14540,19 @@ fn tcp_map_key_from_conn_key(net_ns_id: NamespaceId, key: &TcpConnKey) -> TcpLoo
 }
 
 // ============================================================================
-// R74-5 Test Helpers: Expose counter state for runtime testing
+// Test Helpers: Expose counter state for runtime testing
 // ============================================================================
 
 /// Get current half-open connection count for testing.
 ///
-/// R74-5 Enhancement: Used by runtime tests to verify atomic counter behavior.
+/// Enhancement: Used by runtime tests to verify atomic counter behavior.
 pub fn test_get_half_open_count() -> u32 {
     GLOBAL_HALF_OPEN_COUNT.load(Ordering::Relaxed)
 }
 
 /// Get current active connection count for testing.
 ///
-/// R74-5 Enhancement: Used by runtime tests to verify atomic counter behavior.
+/// Enhancement: Used by runtime tests to verify atomic counter behavior.
 pub fn test_get_active_conn_count() -> u32 {
     GLOBAL_ACTIVE_CONN_COUNT.load(Ordering::Relaxed)
 }
@@ -14564,7 +14564,7 @@ pub fn test_get_max_half_open() -> u32 {
 
 /// Test atomic increment of half-open counter (public wrapper for testing).
 ///
-/// R74-5 Enhancement: Verifies atomic `fetch_update` behavior.
+/// Enhancement: Verifies atomic `fetch_update` behavior.
 /// Returns true if increment succeeded (under limit), false if at limit.
 pub fn test_try_inc_half_open() -> bool {
     try_inc_half_open()
@@ -14577,7 +14577,7 @@ pub fn test_dec_half_open() {
 
 /// Test atomic increment of active connection counter (public wrapper for testing).
 ///
-/// R74-5 Enhancement: Verifies atomic `fetch_update` behavior.
+/// Enhancement: Verifies atomic `fetch_update` behavior.
 /// Returns true if increment succeeded (under limit), false if at limit.
 pub fn test_try_inc_active_conn() -> bool {
     try_inc_active_conn()
@@ -15723,7 +15723,7 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    // D1-ISO-NETNS-DATAPLANE: with no NetNsDeviceHooks registered (host tests
+    // With no NetNsDeviceHooks registered (host tests
     // never register one), the TX ownership predicate must admit ONLY the root
     // namespace — the fail-closed early-boot contract.
     #[test]

@@ -37,7 +37,7 @@ use mm::{arc_charge_bytes, try_reserve_heap, HeapCharge, HeapClass};
 
 /// Runtime cgroupfs inode construction must participate in the fallible heap
 /// admission contract. The charge is embedded in each inode payload so it
-/// remains live exactly as long as the Arc (U21-1).
+/// remains live exactly as long as the Arc.
 fn try_new_cgroupfs_arc<T>(build: impl FnOnce(HeapCharge) -> T) -> Result<Arc<T>, FsError> {
     let bytes = arc_charge_bytes::<T>().map_err(|_| FsError::NoSpace)?;
     let reservation = try_reserve_heap(HeapClass::Cgroup, bytes).map_err(|_| FsError::NoSpace)?;
@@ -101,20 +101,20 @@ enum CtrlKind {
     IoStat,
     // J.2 items 7/8/10: per-cgroup FD / ephemeral-port / VFS-dir control files.
     // APPENDED here AND in all() — the order is load-bearing: index() drives the
-    // R154-2 deterministic inode, so a control file's inode stays stable only if
+    // deterministic inode, so a control file's inode stays stable only if
     // new kinds are added at the END. (kmem — item 9 — is intentionally NOT
     // exposed: its counter is not yet wired, see the StatsBuf note in syscall.rs.)
-    /// J2-7: files.max - Maximum open file descriptors (FILES controller)
+    /// Files.max - Maximum open file descriptors (FILES controller)
     FilesMax,
-    /// J2-7: files.current - Current open FD count (read-only)
+    /// Files.current - Current open FD count (read-only)
     FilesCurrent,
-    /// J2-8: ports.max - Maximum ephemeral ports (NET controller)
+    /// Ports.max - Maximum ephemeral ports (NET controller)
     PortsMax,
-    /// J2-8: ports.current - Current ephemeral-port count (read-only)
+    /// Ports.current - Current ephemeral-port count (read-only)
     PortsCurrent,
-    /// J2-10: vfs_dir.max - Maximum per-tenant VFS dir-enumeration bytes (MEMORY controller)
+    /// vfs_dir.max - Maximum per-tenant VFS dir-enumeration bytes (MEMORY controller)
     VfsDirMax,
-    /// J2-10: vfs_dir.current - Current in-flight dir-enumeration bytes (read-only)
+    /// vfs_dir.current - Current in-flight dir-enumeration bytes (read-only)
     VfsDirCurrent,
 }
 
@@ -199,7 +199,7 @@ impl CtrlKind {
         ]
     }
 
-    /// Get 0-based index of this control kind in all.
+    /// Get 0-based index of this control kind in all().
     fn index(&self) -> usize {
         CtrlKind::all().iter().position(|k| k == self).unwrap_or(0)
     }
@@ -263,7 +263,7 @@ impl CgroupFs {
 
     /// Create a new cgroupfs mounted at root cgroup
     pub fn new() -> Arc<Self> {
-        // Overflow-safe ID allocation (standardized per R105-5 pattern)
+        // overflow-safe ID allocation (standardized per R105-5 pattern)
         let fs_id = crate::identity::allocate_fs_id().expect("cgroupfs: filesystem IDs exhausted");
 
         // Root directory maps to root cgroup (id=0)
@@ -445,7 +445,7 @@ impl FileSystem for CgroupFs {
             })
             .ok_or(FsError::NotFound)?;
 
-        // Bind the delete to the exact inode the manager revalidated (the
+        // bind the delete to the exact inode the manager revalidated (the
         // cgroup dir's deterministic ino) and honor the POSIX type gate. A cgroup is ALWAYS a
         // directory, so unlink(2) (must_be_dir == Some(false)) must refuse it with EISDIR
         // instead of silently deleting it; rmdir(2) (Some(true)) and None proceed.
@@ -783,21 +783,21 @@ impl CgroupCtrlInode {
                     stats.io_throttle_events
                 )
             }
-            // J2-7: files.max — unlimited (None or u64::MAX) prints "max".
+            // Files.max — unlimited (None or u64::MAX) prints "max".
             CtrlKind::FilesMax => match limits.fds_max {
                 Some(max) if max == u64::MAX => String::from("max\n"),
                 Some(max) => format!("{}\n", max),
                 None => String::from("max\n"),
             },
             CtrlKind::FilesCurrent => format!("{}\n", stats.fds_current),
-            // J2-8: ports.max — unlimited (None or u64::MAX) prints "max".
+            // Ports.max — unlimited (None or u64::MAX) prints "max".
             CtrlKind::PortsMax => match limits.ports_max {
                 Some(max) if max == u64::MAX => String::from("max\n"),
                 Some(max) => format!("{}\n", max),
                 None => String::from("max\n"),
             },
             CtrlKind::PortsCurrent => format!("{}\n", stats.ports_current),
-            // J2-10: vfs_dir.max — unlimited (None or u64::MAX) prints "max".
+            // vfs_dir.max — unlimited (None or u64::MAX) prints "max".
             CtrlKind::VfsDirMax => match limits.vfs_dir_max {
                 Some(max) if max == u64::MAX => String::from("max\n"),
                 Some(max) => format!("{}\n", max),
@@ -843,7 +843,7 @@ impl CgroupCtrlInode {
                 let proc = process::get_process(pid).ok_or(FsError::NotFound)?;
                 let (old_cgroup_id, target_generation) = {
                     let proc_guard = proc.lock();
-                    // RF180-45 REVIEW FIX: inherited FD charges are not owned
+                    // REVIEW FIX: inherited FD charges are not owned
                     // by the child until fork commits, so raw-PID migration
                     // must not observe or move this unpublished state.
                     if proc_guard.state == ProcessState::Provisioning {
@@ -858,7 +858,7 @@ impl CgroupCtrlInode {
                     (proc_guard.cgroup_id, proc_guard.generation)
                 };
 
-                // R180-3 CLASS FIX: shared dual-front-door migration auth.
+                // CLASS FIX: shared dual-front-door migration auth.
                 // Previously only the SOURCE was checked for delegates (dest was
                 // implied by the open/write gate on this control file). That still
                 // diverged from a complete policy matrix and could not cover
@@ -907,7 +907,7 @@ impl CgroupCtrlInode {
                     return Err(FsError::Busy);
                 }
 
-                // R171 M2-1 SLICE-1 + R181-3 FIX: hold the Process lock across
+                // SLICE-1 + R181-3 FIX: hold the Process lock across
                 // the ENTIRE migration window, retrying bounded transient
                 // `try_address_space_share_count_holding` contention with
                 // `proc_guard` dropped between attempts while re-verifying
@@ -923,7 +923,7 @@ impl CgroupCtrlInode {
                         if guard.generation != target_generation {
                             return Err(FsError::NotFound);
                         }
-                        // RF180-45 REVIEW FIX: repeat the state gate under the guard
+                        // REVIEW FIX: repeat the state gate under the guard
                         // held across the complete membership/accounting transaction.
                         if guard.state == ProcessState::Provisioning {
                             return Err(FsError::Busy);
@@ -961,7 +961,7 @@ impl CgroupCtrlInode {
                         break guard;
                     }
                 };
-                // SLICE-1: refuse to re-home a task mid-`sys_exec`. Its load_elf
+                // Refuse to re-home a task mid-`sys_exec`. Its load_elf
                 // charge (to the exec-time snapshot cgroup, Process lock dropped) must
                 // not race this membership move. Bounded exec window → retry.
                 // NOTE: this surfaces as EBUSY (FsError has no EAGAIN variant), where
@@ -999,7 +999,7 @@ impl CgroupCtrlInode {
                 // Precharge destination FD + memory accounting before
                 // membership publication. Failure rolls back only saturating
                 // destination uncharges; no retryable reverse migration remains.
-                // R180-23 installed FD charges and in-flight reservations move as
+                // installed FD charges and in-flight reservations move as
                 // one transaction under the held Process lock.
                 if let Err(error) = cgroup::try_charge_fds(self.cgroup_id, fd_count) {
                     drop(proc_guard);
@@ -1178,7 +1178,7 @@ impl CgroupCtrlInode {
                 apply_limit(&cgroup, &limits, is_delegate)?;
                 Ok(())
             }
-            // J2-7: files.max — "max" clears the limit (u64::MAX). apply_limit
+            // Files.max — "max" clears the limit (u64::MAX). apply_limit
             // enforces the FILES controller + delegation boundary.
             CtrlKind::FilesMax => {
                 let max = if data == "max" {
@@ -1193,7 +1193,7 @@ impl CgroupCtrlInode {
                 apply_limit(&cgroup, &limits, is_delegate)?;
                 Ok(())
             }
-            // J2-8: ports.max — "max" clears the limit (u64::MAX). apply_limit
+            // Ports.max — "max" clears the limit (u64::MAX). apply_limit
             // enforces the NET controller + delegation boundary.
             CtrlKind::PortsMax => {
                 let max = if data == "max" {
@@ -1208,7 +1208,7 @@ impl CgroupCtrlInode {
                 apply_limit(&cgroup, &limits, is_delegate)?;
                 Ok(())
             }
-            // J2-10: vfs_dir.max — "max" clears the limit (u64::MAX). apply_limit
+            // vfs_dir.max — "max" clears the limit (u64::MAX). apply_limit
             // enforces the MEMORY controller + delegation boundary.
             CtrlKind::VfsDirMax => {
                 let max = if data == "max" {
@@ -1446,7 +1446,7 @@ fn controllers_string(controllers: CgroupControllers) -> String {
 /// with real process identities and namespace mappings.
 ///
 /// Any failure panics — detected by `make test` / `make boot-check`.
-pub fn run_cgroupfs_j2_abi_self_test() {
+pub fn run_cgroupfs_abi_self_test() {
     // 1. Pure-function invariants over EVERY kind (catches an append-only slip).
     for kind in CtrlKind::all() {
         assert_eq!(

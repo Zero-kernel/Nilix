@@ -259,7 +259,7 @@ pub fn init() {
 /// Paths like "/../../etc/passwd" will return PermDenied to prevent
 /// sandbox/mount jail escapes.
 ///
-/// Allocation-fallible (try_reserve on the component list and result
+/// allocation-fallible (try_reserve on the component list and result
 /// string). Recoverable callers map `NoMem` → ENOMEM instead of kernel OOM.
 pub fn normalize_path(path: &str) -> Result<String, FsError> {
     let mut components: Vec<&str> = Vec::new();
@@ -605,7 +605,7 @@ fn vfs_stat_callback(path: &str) -> Result<VfsStat, SyscallError> {
     vfs_stat_from(stat)
 }
 
-/// VFS lstat callback (SLICE 3) — stat the LINK itself, not its target.
+/// VFS lstat callback — stat the LINK itself, not its target.
 ///
 /// Backs `sys_lstat` and `sys_fstatat(AT_SYMLINK_NOFOLLOW)`. Routes through
 /// `Vfs::stat_nofollow` (no-follow final component).
@@ -616,7 +616,7 @@ fn vfs_stat_nofollow_callback(path: &str) -> Result<VfsStat, SyscallError> {
 
 /// Shared conversion from the VFS `Stat` to the ABI `VfsStat`.
 ///
-/// D2-ABI-STAT-LAYOUT: targets the Linux x86-64 `struct stat` wire layout —
+/// Targets the Linux x86-64 `struct stat` wire layout —
 /// delegates to the single `TryFrom<Stat>` impl in types.rs (oversized
 /// size/blocks fail closed as `EOVERFLOW`, matching Linux stat semantics).
 fn vfs_stat_from(stat: Stat) -> Result<VfsStat, SyscallError> {
@@ -677,7 +677,7 @@ fn vfs_read_file_at_callback(
     VFS.read_file_for_exec_at_image(dirfd, path, follow, empty_path, max)
 }
 
-/// Self-test for the exec-read VFS leg (`read_file_for_exec`) — the new VFS
+/// self-test for the exec-read VFS leg (`read_file_for_exec`) — the new VFS
 /// code the pure kernel_core helper tests cannot reach. Explicit boot authority
 /// stages a file on the initialized root RAMFS and exercises the incremental
 /// exec-read path, size cap, and pure host-ID permission decision.
@@ -757,7 +757,7 @@ pub fn run_exec_read_file_self_test() {
     }
 }
 
-/// M0-6 slice 2 self-test with explicit boot authority. The errno-mapper assertions
+/// self-test with explicit boot authority. The errno-mapper assertions
 /// and the HALF-MUTATION ATOMICITY GUARD are the load-bearing checks: they pin the dual-mapper
 /// errno-fidelity fix and the insert-first/remove-after rewrite (the bug this slice fixes
 /// removed the source BEFORE the add, losing the entry when the add failed).
@@ -948,13 +948,13 @@ pub fn register_syscall_callbacks() {
         vfs_sync_file_range_callback,
     );
     kernel_core::syscall::register_vfs_shutdown_sync_callback(vfs_shutdown_sync_callback);
-    kernel_core::register_vfs_pread_callback(vfs_pread_callback); // R173-07 proper fix
-    kernel_core::register_vfs_pwrite_callback(vfs_pwrite_callback); // R173-07 proper fix
+    kernel_core::register_vfs_pread_callback(vfs_pread_callback); // proper fix
+    kernel_core::register_vfs_pwrite_callback(vfs_pwrite_callback); // proper fix
     kernel_core::syscall::register_vfs_flock_callback(vfs_flock_callback);
     kernel_core::syscall::register_vfs_fallocate_callback(vfs_fallocate_callback);
-    kernel_core::syscall::register_vfs_symlink_callback(vfs_symlink_callback); // M0-6 SLICE 3
-    kernel_core::syscall::register_vfs_readlink_callback(vfs_readlink_callback); // M0-6 SLICE 3
-    kernel_core::syscall::register_vfs_stat_nofollow_callback(vfs_stat_nofollow_callback); // M0-6 SLICE 3 (lstat)
+    kernel_core::syscall::register_vfs_symlink_callback(vfs_symlink_callback);
+    kernel_core::syscall::register_vfs_readlink_callback(vfs_readlink_callback);
+    kernel_core::syscall::register_vfs_stat_nofollow_callback(vfs_stat_nofollow_callback); // (lstat)
     kernel_core::syscall::register_vfs_extended_callbacks(
         kernel_core::syscall::VfsExtendedCallbacks {
             open_at: |dirfd, path, flags, mode, resolve, auth| {
@@ -1429,7 +1429,7 @@ fn vfs_readdir_callback(
         return Err(SyscallError::ENOTDIR);
     }
 
-    // R37-4 FIX (Codex review): Add MAC check for sys_getdents64.
+    // Add MAC check for sys_getdents64.
     // Skip `OperationContext::current()` + `inode.stat()` when LSM is in
     // permissive no-op mode.
     if !lsm::is_permissive_noop() {
@@ -2029,7 +2029,7 @@ fn vfs_fallocate_callback(fd: i32, mode: i32, offset: u64, len: u64) -> Result<(
         .map_err(fs_error_to_syscall)
 }
 
-/// Clone the descriptor's file handle so its filesystem owner stays
+/// clone the descriptor's file handle so its filesystem owner stays
 /// pinned, then release the PCB lock before any device work. `not_a_file` is the
 /// errno for a descriptor that is not a VFS file.
 fn durability_handle(fd: i32, not_a_file: SyscallError) -> Result<FileHandle, SyscallError> {
@@ -2162,7 +2162,7 @@ fn positioned_io_gate(access_allowed: bool, seekable: bool) -> Result<(), Syscal
     Ok(())
 }
 
-/// RF180-L1 executable state matrix for positioned I/O. In particular, a
+/// executable state matrix for positioned I/O. In particular, a
 /// readable character device such as `/dev/console` must fail with ESPIPE
 /// before its consuming `read_at` implementation is reached.
 pub fn run_positioned_io_gate_self_test() {
@@ -2171,7 +2171,7 @@ pub fn run_positioned_io_gate_self_test() {
     assert_eq!(positioned_io_gate(true, true), Ok(()));
 }
 
-/// VFS positioned read callback for pread64 (proper fix).
+/// VFS positioned read callback for pread64 (R173-07 proper fix).
 /// Reads from fd at offset without changing the fd's current offset.
 fn vfs_pread_callback(fd: i32, buf: &mut [u8], offset: u64) -> Result<usize, SyscallError> {
     let pid = kernel_core::current_pid().ok_or(SyscallError::ESRCH)?;
@@ -2211,7 +2211,7 @@ fn vfs_pread_callback(fd: i32, buf: &mut [u8], offset: u64) -> Result<usize, Sys
     Ok(count)
 }
 
-/// VFS positioned write callback for pwrite64 (proper fix).
+/// VFS positioned write callback for pwrite64 (R173-07 proper fix).
 ///
 /// Writes to fd at offset without changing the fd's current offset.
 fn vfs_pwrite_callback(fd: i32, data: &[u8], offset: u64) -> Result<usize, SyscallError> {
@@ -2247,7 +2247,7 @@ fn vfs_pwrite_callback(fd: i32, data: &[u8], offset: u64) -> Result<usize, Sysca
     Ok(count)
 }
 
-/// VFS symlink creation callback (SLICE 3).
+/// VFS symlink creation callback.
 ///
 /// Creates a symbolic link at linkpath pointing to target. Delegates to
 /// `Vfs::symlink`, which performs namespace-correct filesystem selection, DAC/LSM
@@ -2256,7 +2256,7 @@ fn vfs_symlink_callback(linkpath: &str, target: &str) -> Result<(), SyscallError
     VFS.symlink(linkpath, target).map_err(fs_error_to_syscall)
 }
 
-/// VFS readlink callback (SLICE 3).
+/// VFS readlink callback.
 ///
 /// Reads the LITERAL target of a symbolic link WITHOUT following it. Delegates to
 /// `Vfs::readlink`, which uses the no-follow `lookup_symlink` primitive so a link

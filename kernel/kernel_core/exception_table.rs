@@ -1,6 +1,6 @@
 //! Exception table support (x86_64)
 //!
-//! H-26 FIX: A minimal Linux-style exception table for fault-tolerant kernel accesses.
+//! A minimal Linux-style exception table for fault-tolerant kernel accesses.
 //! Entries are emitted by assembly helpers into the `.ex_table` linker section.
 //!
 //! # Design

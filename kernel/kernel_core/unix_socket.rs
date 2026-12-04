@@ -484,7 +484,7 @@ unsafe impl Sync for UnixRingStorage {}
 impl UnixRingStorage {
     fn try_new(cap: usize) -> Result<Self, SyscallError> {
         debug_assert!(cap.is_power_of_two());
-        // Pre-admit the full ring backing BEFORE allocating.
+        // pre-admit the full ring backing BEFORE allocating.
         let mut buf = AdmittedVec::try_zeroed(HeapClass::SocketPayload, cap)
             .map_err(|_| SyscallError::ENOMEM)?;
         let base_ptr = buf.as_mut_ptr();
@@ -551,7 +551,7 @@ impl UnixRingStorage {
         let head = self.rx.head.load(Ordering::Acquire);
         let tail = self.tx.tail.load(Ordering::Acquire);
         let n = tail.wrapping_sub(head);
-        // Pre-admit exact payload storage BEFORE allocating.
+        // pre-admit exact payload storage BEFORE allocating.
         let mut out = AdmittedVec::try_zeroed(HeapClass::SocketPayload, n)
             .map_err(|_| SyscallError::ENOMEM)?;
         if n > 0 && (*self.backing.get()).is_some() {

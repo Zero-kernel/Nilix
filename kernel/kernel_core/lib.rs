@@ -60,7 +60,7 @@ extern crate klog;
 // 导出 vga_buffer 模块中的其他公共函数
 pub use drivers::vga_buffer;
 
-// Defense-in-depth: Fail-closed syscall stub generator (Layer 3)
+// Defense-in-depth: Fail-closed syscall stub generator (R173 Layer 3)
 #[macro_use]
 pub mod syscall_macros;
 
@@ -128,22 +128,22 @@ pub use process::{
     // CLONE_VM sibling detection
     address_space_share_count,
     allocate_kernel_stack,
-    // F.1 PID Namespace: create process in specific namespace
+    // PID Namespace: create process in specific namespace
     create_process_in_namespace,
-    current_cgroup_id, // F.2: Cgroup ID for resource accounting
+    current_cgroup_id, // Cgroup ID for resource accounting
     current_credentials,
     current_egid,
     current_euid,
     current_has_cap_rights,
-    current_host_egid,                 // Host-mapped egid for DAC
-    current_host_euid,                 // Host-mapped euid for privilege gates
-    current_host_supplementary_groups, // Host-mapped supplementary groups for DAC
+    current_host_egid,                 // host-mapped egid for DAC
+    current_host_euid,                 // host-mapped euid for privilege gates
+    current_host_supplementary_groups, // host-mapped supplementary groups for DAC
     current_in_host_supplementary_group,
-    current_ipc_ns,       // F.1: IPC namespace
+    current_ipc_ns,       // IPC namespace
     current_ipc_ns_id,    // IPC namespace ID for partitioning
     current_is_host_root, // Host root check for global gates
-    current_mount_ns,     // F.1: Mount namespace
-    current_net_ns,       // F.1: Network namespace
+    current_mount_ns,     // Mount namespace
+    current_net_ns,       // Network namespace
     current_net_ns_id,    // Network namespace ID for partitioning
     current_pid,
     current_supplementary_groups,
@@ -157,11 +157,11 @@ pub use process::{
     has_seccomp_enabled,
     kernel_stack_slot,
     non_thread_group_vm_share_count,
-    // E.5 Cpuset callback registration
+    // Cpuset callback registration
     register_cpuset_task_joined,
     register_cpuset_task_left,
     register_ipc_cleanup,
-    // H.3 KPTI: Per-CPU CR3 update callback registration
+    // KPTI: Per-CPU CR3 update callback registration
     register_kpti_cr3_callback,
     // OOM killer support
     register_oom_callbacks,
@@ -169,7 +169,7 @@ pub use process::{
     remove_supplementary_group,
     set_current_supplementary_groups,
     set_current_umask,
-    // H.3 KPTI: Re-sync per-CPU KPTI state after PCB user_memory_space update
+    // KPTI: Re-sync per-CPU KPTI state after PCB user_memory_space update
     sync_kpti_cr3,
     // Thread group support
     thread_group_size,
@@ -179,7 +179,7 @@ pub use process::{
     Credentials,
     FileDescriptor,
     FileOps,
-    // E.4 Priority Inheritance support
+    // Priority Inheritance support
     FutexKey,
     KernelStackError,
     KptiCr3UpdateCallback,
@@ -225,7 +225,7 @@ pub use signal::{
     PendingSignals, Signal, SignalAction, SignalError,
 };
 pub use syscall::{
-    // Canonical LSM-gated cap allocator, error mappers, and LSM
+    // U.S2-SLICE-3: canonical LSM-gated cap allocator, error mappers, and LSM
     // subject constructor, shared with the out-of-crate pipe cap-install site
     // (ipc::pipe_create_callback).
     cap_error_to_syscall,
@@ -257,7 +257,7 @@ pub use syscall::{
     register_vfs_stat_callback,
     register_vfs_truncate_callback,
     register_vfs_unlink_callback,
-    // R74-2 test helper
+    // test helper
     test_is_mount_ns_callback_registered,
     wake_stdin_waiters,
     AuthorizedCapGrant,
@@ -303,45 +303,45 @@ pub use rcu::{
     synchronize_rcu, try_reserve_callback, RcuBackpressure, RcuCallbackPermit, RcuReadGuard,
     RCU_CALLBACK_CAPACITY, RCU_GENERAL_CALLBACK_CAPACITY, RCU_STACK_CALLBACK_CAPACITY,
 };
-// F.1: PID namespace support
+// PID namespace support
 pub use pid_namespace::{
     assign_pid_chain, detach_pid_chain, get_cascade_kill_pids, is_visible_in_namespace,
     owning_namespace, pid_in_namespace, pid_in_owning_namespace, resolve_pid_in_namespace,
     PidNamespace, PidNamespaceArc, PidNamespaceArcAllocator, PidNamespaceError,
     PidNamespaceMembership, PidNamespaceWeak, MAX_PID_NS_LEVEL, ROOT_PID_NAMESPACE,
 };
-// F.1: Mount namespace support
+// Mount namespace support
 pub use mount_namespace::{
     clone_namespace as clone_mount_namespace, init as init_mount_namespace,
     print_namespace_info as print_mount_namespace_info, MountFlags, MountNamespace,
     MountNamespaceFd, MountNsError, MAX_MNT_NS_LEVEL, ROOT_MNT_NAMESPACE,
 };
-// F.1: IPC namespace support
+// IPC namespace support
 pub use ipc_namespace::{
     clone_ipc_namespace, init as init_ipc_namespace, print_ipc_namespace_info,
     test_is_ipc_ns_initialized, IpcNamespace, IpcNamespaceFd, IpcNsError, CLONE_NEWIPC,
     MAX_IPC_NS_LEVEL, ROOT_IPC_NAMESPACE,
 };
-// F.1: Network namespace support
+// Network namespace support
 pub use net_namespace::{
     clone_net_namespace, init as init_net_namespace, move_device as move_net_device,
     net_ns_owns_device, print_net_namespace_info, test_is_net_ns_initialized, NetConfigError,
     NetNamespace, NetNamespaceFd, NetNsError, CLONE_NEWNET, MAX_NET_NS_LEVEL, ROOT_NET_NAMESPACE,
 };
-// F.1: User namespace support
+// User namespace support
 pub use user_namespace::{
     clone_user_namespace, init as init_user_namespace, print_user_namespace_info,
     root_user_namespace, user_ns_count, UidGidMapping, UserNamespace, UserNamespaceFd, UserNsError,
     CLONE_NEWUSER, MAX_MAPPINGS, MAX_USER_NS_LEVEL, ROOT_USER_NAMESPACE,
 };
 
-// F.2: Cgroup v2 support
+// Cgroup v2 support
 pub use cgroup::{
     account_cpu_time,
     cgroup_count,
-    // F.2: CPU quota (cpu.max) enforcement
+    // CPU quota (cpu.max) enforcement
     charge_cpu_quota,
-    // F.2: IO throttling (io.max) enforcement
+    // IO throttling (io.max) enforcement
     charge_io,
     check_fork_allowed,
     check_memory_allowed,
@@ -388,7 +388,7 @@ fn lsm_get_pid() -> Option<lsm::ProcessId> {
     current_pid()
 }
 
-/// GAP-5 G8: Adapter: current thread-group id for LSM subjects
+/// G8: Adapter: current thread-group id for LSM subjects
 fn lsm_get_tgid() -> Option<lsm::ProcessId> {
     process::current_tgid()
 }
@@ -437,12 +437,12 @@ pub fn init() {
     // Must be after process::init since it needs process management
     syscall::register_socket_hooks();
 
-    // J2-8: Register the per-cgroup ephemeral-port budget hooks (net -> cgroup
+    // Register the per-cgroup ephemeral-port budget hooks (net -> cgroup
     // upcall). Must be after process::init + cgroup registry init; precedes
     // userspace, so any non-zero cgroup charge always sees a registered hook.
     syscall::register_cgroup_port_hooks();
 
-    // D1-ISO-NETNS-DATAPLANE: Register the TX device-ownership hooks (net ->
+    // Register the TX device-ownership hooks (net ->
     // net_namespace upcall). Must precede userspace so no child netns can ever
     // transmit against an unregistered gate (which admits only the root ns).
     syscall::register_netns_device_hooks();
@@ -470,7 +470,7 @@ pub fn init() {
     // Register OOM killer callbacks (must be after mm initialization)
     process::register_oom_callbacks();
 
-    // F.2: Initialize cgroup v2 subsystem
+    // Initialize cgroup v2 subsystem
     cgroup::init();
 
     klog_always!("Kernel core module initialized");

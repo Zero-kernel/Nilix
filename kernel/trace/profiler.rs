@@ -414,7 +414,7 @@ pub fn stop_profiler() -> Result<(), TraceError> {
 ///
 /// Returns [`TraceError::AccessDenied`] if the read guard denies access.
 ///
-/// # FIX
+/// # R91-3 FIX
 ///
 /// The control lock prevents a concurrent `stop_profiler` from being
 /// clobbered by the restore-if-was-enabled logic.

@@ -180,7 +180,7 @@ static HPET_STATE: Once<HpetInfo> = Once::new();
 /// Cached HPET virtual base address for fast counter reads
 static HPET_VIRT: AtomicU64 = AtomicU64::new(0);
 
-/// Serialization lock for init to prevent race conditions.
+/// Serialization lock for init() to prevent race conditions.
 /// Without this, concurrent callers could both call init_internal() and
 /// attempt to double-map HPET_VIRT_BASE, causing a page fault or corruption.
 static HPET_INIT_LOCK: Mutex<()> = Mutex::new(());
@@ -207,7 +207,7 @@ static HPET_INIT_LOCK: Mutex<()> = Mutex::new(());
 ///
 /// # Thread Safety
 ///
-/// Uses HPET_INIT_LOCK to serialize concurrent init calls,
+/// Uses HPET_INIT_LOCK to serialize concurrent init() calls,
 /// preventing double-mapping of HPET_VIRT_BASE.
 pub fn init() -> Result<HpetInfo, HpetInitError> {
     // Fast path: return cached state if already initialized
@@ -270,7 +270,7 @@ pub fn read_main_counter() -> Option<u64> {
         return None;
     }
 
-    // E.1 HPET: Reading is safe because:
+    // HPET: Reading is safe because:
     // 1. HPET registers are mapped via map_mmio() with proper MMIO flags
     // 2. HPET hardware is designed for concurrent register access
     // 3. Counter register is inherently atomic on 64-bit reads

@@ -1,4 +1,4 @@
-//! G.1 kdump: Encrypted, Redacted Kernel Crash Dump
+//! kdump: Encrypted, Redacted Kernel Crash Dump
 //!
 //! Provides crash dump functionality for post-mortem analysis with:
 //! - **Encryption**: ChaCha20 stream cipher protects dump contents
@@ -373,27 +373,27 @@ pub fn capture_crash_context(info: &PanicInfo) -> &'static CrashDump {
 /// --END ZOS-KDUMP--
 /// ```
 ///
-/// # FIX: No Plaintext Fallback
+/// # R93-8 FIX: No Plaintext Fallback
 ///
 /// If encryption fails (RNG unavailable), the dump is NOT emitted at all.
 /// This prevents sensitive crash data from being leaked in plaintext.
 /// Previous behavior emitted `enc=none` which exposed kernel pointers,
 /// stack contents, and register state in cleartext over serial.
 ///
-/// # FIX: FIPS Compliance
+/// # R93-15 FIX: FIPS Compliance
 ///
 /// ChaCha20 is NOT a FIPS 140-2/140-3 approved algorithm. In FIPS mode:
 /// - The dump is suppressed entirely (fail-closed security design)
 /// - A warning is emitted indicating FIPS-compliant kdump is not yet supported
 /// - Future implementation should add AES-256-GCM for FIPS-compliant encryption
 ///
-/// # FIX: Post-Emit Scrubbing
+/// # R94-9 FIX: Post-Emit Scrubbing
 ///
 /// After successfully emitting the dump, KDUMP_STORAGE is securely zeroed
 /// to prevent crash data from lingering in memory. This is defense-in-depth
 /// against memory disclosure attacks after panic recovery.
 ///
-/// # FIX: Empty Dump Handling
+/// # R94-16 FIX: Empty Dump Handling
 ///
 /// Empty/placeholder dumps do NOT consume the emit-once flag. This allows
 /// a subsequent valid dump to be emitted if the first capture failed.
@@ -401,7 +401,7 @@ pub fn capture_crash_context(info: &PanicInfo) -> &'static CrashDump {
 /// rather than serialize length, and is performed BEFORE setting KDUMP_EMITTED
 /// to maintain concurrency safety on KDUMP_BUF.
 pub fn emit_encrypted_dump(dump: &CrashDump) {
-    // R94-16 FIX (v2): Check if dump is essentially empty BEFORE consuming emit-once flag.
+    // Check if dump is essentially empty BEFORE consuming emit-once flag.
     // We detect empty/placeholder dumps by checking structural fields rather than
     // serialize length (which always includes headers).
     //
@@ -433,7 +433,7 @@ pub fn emit_encrypted_dump(dump: &CrashDump) {
     // In FIPS mode, crash dumps must use FIPS-approved algorithms (AES-GCM).
     // Until an AES implementation is added, we fail closed to maintain compliance.
     //
-    // R94-3 FIX (v3): Also suppress when FIPS state is Failed (corruption/error).
+    // Also suppress when FIPS state is Failed (corruption/error).
     // In an indeterminate security state, we must not proceed with potentially
     // non-compliant crypto operations.
     match fips_state() {
@@ -684,7 +684,7 @@ fn capture_stack_bytes(dst: &mut [u8], rsp: u64) -> usize {
 // Pointer Redaction
 // ============================================================================
 
-/// S-5 FIX: Recognizable sentinel substituted for kernel pointers whenever the
+/// Recognizable sentinel substituted for kernel pointers whenever the
 /// kptr secret is still TSC-weak. A hash under a weak/guessable secret is
 /// potentially invertible (splitmix64 is bijective; a known-plaintext pair can
 /// recover the secret), so exporting it into the dump would leak KASLR layout.
@@ -703,7 +703,7 @@ fn redacted_word_for(val: u64, strongly_seeded: bool) -> u64 {
     }
 }
 
-/// S-5 FIX: single owner for every kernel-pointer export into the dump.
+/// Single owner for every kernel-pointer export into the dump.
 /// Strong seed ⇒ obfuscated hash (correlatable for offline dedup, not
 /// invertible); weak seed ⇒ constant sentinel (leaks nothing).
 #[inline]

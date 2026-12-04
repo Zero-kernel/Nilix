@@ -1705,7 +1705,7 @@ pub const fn nonblock_to_o_flags(nonblock: bool) -> u32 {
 }
 
 // ============================================================================
-// 4. PidFd Engine (pidfd_open / pidfd_send_signal / pidfd_getfd)
+// 4. PidFd Engine (Wave 3: pidfd_open / pidfd_send_signal / pidfd_getfd)
 // ============================================================================
 
 /// `pidfd_open(2)` flags (Linux x86-64 ABI).

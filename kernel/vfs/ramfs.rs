@@ -34,7 +34,7 @@
 //! non-empty directory compaction remains best-effort. No cgroup/DAC ownership
 //! or file access permissions are changed by an accounting transfer.
 
-// Ramfs directory entries use the allocation-fallible `FallibleOrderedMap`
+// ramfs directory entries use the allocation-fallible `FallibleOrderedMap`
 // (mm/fallible_map.rs) instead of `BTreeMap` — stable no_std `BTreeMap::insert` allocates a
 // B-tree node infallibly on leaf-split, so OOM aborts the kernel via `handle_alloc_error`.
 // `FallibleOrderedMap::try_insert` returns `Err` (-> ENOSPC) instead. Read-side API is
@@ -1971,7 +1971,7 @@ impl Inode for RamFsInode {
                         Ok(Some((
                             offset + 1,
                             DirEntry {
-                                // Attacker-influenced length — the old
+                                // attacker-influenced length — the old
                                 // String::clone aborted the kernel on OOM.
                                 name: crate::types::try_dirent_name(name)?,
                                 ino: inode.ino,
@@ -2777,7 +2777,7 @@ impl RamFs {
     ) -> Result<Arc<Self>, FsError> {
         let fs_arc_bytes = heap_no_space(arc_charge_bytes::<Self>())?;
         let reservation = heap_no_space(try_reserve_heap(HeapClass::RamFs, fs_arc_bytes))?;
-        // Overflow-safe ID allocation (standardized per R105-5 pattern)
+        // overflow-safe ID allocation (standardized per R105-5 pattern)
         let fs_id = crate::identity::allocate_fs_id()?;
         let retirement = Retirement::try_new(HeapClass::RamFs)?;
         let root = RamFsInode::new_dir(fs_id, 1, (mode & 0o7777) as u16, uid, gid, &retirement)?;
@@ -2795,7 +2795,7 @@ impl RamFs {
         .map_err(|_| FsError::NoSpace)
     }
 
-    /// Allocate a new inode number (overflow-safe)
+    /// Allocate a new inode number (R112-2: overflow-safe)
     fn alloc_ino(&self) -> Result<u64, FsError> {
         self.next_ino
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_add(1))

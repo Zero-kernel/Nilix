@@ -1259,7 +1259,7 @@ fn load_patch_from_bytes(patch_bytes: &[u8]) -> Result<LoadedPatch, Errno> {
     let img = PatchImage::parse(patch_bytes)?;
     verify_patch_authenticity(&img)?;
 
-    // Target must be within the kernel .text section.
+    // Target must be within the kernel.text section.
     if img.header.target_addr == 0 || !is_kernel_canonical_u64(img.header.target_addr) {
         return Err(Errno::EINVAL);
     }
@@ -1274,7 +1274,7 @@ fn load_patch_from_bytes(patch_bytes: &[u8]) -> Result<LoadedPatch, Errno> {
     let mut exec_len = 0usize;
 
     let handler = if img.header.handler_addr != 0 {
-        // Explicit handler must be within the kernel .text section.
+        // Explicit handler must be within the kernel.text section.
         if !is_kernel_canonical_u64(img.header.handler_addr) {
             return Err(Errno::EINVAL);
         }
@@ -1313,7 +1313,7 @@ fn load_patch_from_bytes(patch_bytes: &[u8]) -> Result<LoadedPatch, Errno> {
         addr
     };
 
-    // Handler must be in kernel .text or within this patch's exec allocation.
+    // Handler must be in kernel.text or within this patch's exec allocation.
     if let Err(e) = validate_patch_handler(handler, exec_addr, exec_len) {
         if exec_len != 0 {
             let ops = ops()?;
@@ -1708,7 +1708,7 @@ unsafe fn install_int3_detour(slot: &PatchSlot) -> Result<(), Errno> {
     let _guard = TEXT_PATCH_LOCK.lock();
     let target = slot.target.load(Ordering::Acquire);
 
-    // Validate target is within mapped kernel .text before dereferencing.
+    // Validate target is within mapped kernel.text before dereferencing.
     validate_patch_target(target)?;
 
     unsafe { ops.make_text_writable(target, 1)? };
@@ -1769,7 +1769,7 @@ unsafe fn restore_original_byte_inner(
 ) -> Result<(), Errno> {
     let target = slot.target.load(Ordering::Acquire);
 
-    // Validate target is within mapped kernel .text before dereferencing.
+    // Validate target is within mapped kernel.text before dereferencing.
     validate_patch_target(target)?;
 
     if slot.orig_valid.load(Ordering::Acquire) == 0 {
@@ -1952,7 +1952,7 @@ fn do_sys_kpatch_load(user_ptr: usize, len: usize) -> Result<u64, Errno> {
     if !ops.is_privileged() {
         return Err(Errno::EPERM);
     }
-    // LSM policy check — the implementor delegates to lsm::hook_kpatch_load.
+    // LSM policy check — the implementor delegates to lsm::hook_kpatch_load().
     ops.check_lsm_kpatch_load(len)?;
 
     if user_ptr == 0 {
@@ -1971,7 +1971,7 @@ fn do_sys_kpatch_load(user_ptr: usize, len: usize) -> Result<u64, Errno> {
         return Err(Errno::EFAULT);
     }
 
-    // LOW-17 FIX: Reserve fallibly before resizing to return ENOMEM instead of panic.
+    // Reserve fallibly before resizing to return ENOMEM instead of panic.
     //
     // SAFETY (Safety > Efficiency): Privileged livepatch operation under memory pressure
     // should fail gracefully with errno, not kernel panic. len is bounded by MAX_PATCH_BYTES
@@ -2115,10 +2115,10 @@ fn is_kernel_canonical_u64(addr: u64) -> bool {
 }
 
 // ============================================================================
-// Kernel .text bounds validation
+// Kernel.text bounds validation
 // ============================================================================
 
-// Kernel .text bounds (from linker script) for address validation.
+// Kernel.text bounds (from linker script) for address validation.
 #[cfg(target_os = "none")]
 extern "C" {
     // Defined by kernel/kernel.ld
@@ -2225,7 +2225,7 @@ mod tests {
     }
 }
 
-/// Check if address is within kernel .text section.
+/// Check if address is within kernel.text section.
 #[inline]
 fn is_in_kernel_text(addr: usize) -> bool {
     let (start, end) = kernel_text_bounds();
@@ -2244,7 +2244,7 @@ fn is_in_exec_alloc(addr: usize, exec_addr: usize, exec_len: usize) -> bool {
     }
 }
 
-/// Validate patch target is within mapped kernel .text.
+/// Validate patch target is within mapped kernel.text.
 #[inline]
 fn validate_patch_target(target: usize) -> Result<(), Errno> {
     // Target must always be within mapped kernel .text.
@@ -2254,7 +2254,7 @@ fn validate_patch_target(target: usize) -> Result<(), Errno> {
     Ok(())
 }
 
-/// Validate handler is in kernel .text or within this patch's exec allocation.
+/// Validate handler is in kernel.text or within this patch's exec allocation.
 #[inline]
 fn validate_patch_handler(handler: usize, exec_addr: usize, exec_len: usize) -> Result<(), Errno> {
     // Handler must be in kernel .text or within this patch's approved exec allocation.

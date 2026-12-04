@@ -37,7 +37,7 @@ pub const USER_STACK_TOP: u64 = 0x0000_7FFF_FFFF_E000;
 /// 用户栈保留窗口大小（默认 8MB，含低端 1 页守护，对齐 Linux x86_64 默认 RLIMIT_STACK）
 pub const USER_STACK_SIZE: usize = 0x80_0000;
 
-/// M0-7 SLICE 5: Eager-mapped top region size (16 KB = 4 pages).
+/// Eager-mapped top region size (16 KB = 4 pages).
 ///
 /// The top of the user stack is eagerly mapped to back initial stack usage
 /// (argc/argv/envp/auxv in build_initial_user_stack, signal frames in
@@ -61,7 +61,7 @@ pub const USER_STACK_GUARD_SIZE: usize = 0x1000;
 /// 页大小
 const PAGE_SIZE: usize = 0x1000;
 
-/// N2.1 / N4: Maximum executable image size accepted by `execve(59)` and `spawn_image(517)`.
+/// Maximum executable image size accepted by `execve(59)` and `spawn_image(517)`.
 ///
 /// Raised to 64 MiB (supporting full compiler backends such as GCC `cc1` at ~41 MiB)
 /// by backing images larger than `EXEC_IMAGE_HEAP_FAST_BYTES` with physical 4 KiB
@@ -74,14 +74,14 @@ pub const MAX_EXEC_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 /// kernel heap alongside argv/envp/stack staging.
 pub const EXEC_IMAGE_HEAP_FAST_BYTES: usize = 64 * 1024;
 
-/// N2.1 / N4: Maximum pages per single ELF `PT_LOAD` segment.
+/// Maximum pages per single ELF `PT_LOAD` segment.
 ///
 /// Raised from 4096 pages (16 MiB) to 16384 pages (64 MiB) so large compiler
 /// `.text` segments (e.g. GCC `cc1` ~26.4 MiB) load cleanly while rollback
 /// tracking stays O(segments) (`<= 528` bytes total).
 pub const MAX_ELF_SEGMENT_PAGES: usize = 16384;
 
-/// N2.1 / N4: Aggregate ceiling on mapped `PT_LOAD` pages across all segments in one
+/// Aggregate ceiling on mapped `PT_LOAD` pages across all segments in one
 /// ELF binary (32768 pages = 128 MiB) so a crafted binary with `MAX_ELF_LOAD_SEGMENTS`
 /// max-sized segments cannot exhaust physical memory in a single exec.
 pub const MAX_ELF_TOTAL_PAGES: usize = 32768;
@@ -493,7 +493,7 @@ impl Drop for ExecImage {
 trait ElfImageSource {
     fn len(&self) -> usize;
     fn read_at(&self, offset: usize, dst: &mut [u8]) -> Result<(), ElfLoadError>;
-    /// Optional raw base address alignment check for contiguous byte slices (parity).
+    /// Optional raw base address alignment check for contiguous byte slices (R172-02 parity).
     fn base_align_mod8(&self) -> usize {
         0
     }
@@ -801,7 +801,7 @@ pub struct ElfLoadResult {
     /// Total bytes charged to the process's cgroup during ELF
     /// loading (main + interp segments + stack, page-aligned).
     pub charged_bytes: u64,
-    /// M2-1 SLICE-4d: intermediate PT/PD/PDPT frame identities built for this AS.
+    /// Intermediate PT/PD/PDPT frame identities built for this AS.
     pub pt_frames: Vec<PhysFrame<Size4KiB>>,
     /// M0 #1 (auxv): user-space virtual address of the `Elf64_Phdr` array (AT_PHDR).
     pub phdr: u64,
@@ -1453,7 +1453,7 @@ fn load_segment_tracked<S: ElfImageSource + ?Sized>(
     Ok((charge_bytes, page_count, frame_alloc.take_pt_frames()))
 }
 
-/// M0-7 SLICE 5: the user-stack map geometry — SINGLE source of truth for BOTH the
+/// The user-stack map geometry — SINGLE source of truth for BOTH the
 /// loader (`allocate_user_stack_tracked`) and tests.
 ///
 /// Returns `(stack_base, usable_base, eager_floor, eager_page_count)`:
@@ -1480,7 +1480,7 @@ pub(crate) const fn user_stack_layout() -> (usize, usize, usize, usize) {
     (stack_base, usable_base, eager_floor, eager_page_count)
 }
 
-/// M0-7 slice 2 (SLICE 1+2): the SINGLE SOURCE of the architectural user-stack window
+/// (SLICE 1+2): the SINGLE SOURCE of the architectural user-stack window
 /// `[stack_base, USER_STACK_TOP)` — **guard-INCLUSIVE** (`stack_base = USER_STACK_TOP -
 /// USER_STACK_SIZE`, the SAME ceiling the `OverlapWithStack` segment guards at
 /// `:323`/`:495`/`:597` already enforce, NOT the `guard_top`/`usable_base` floor).
@@ -1528,7 +1528,7 @@ pub const fn vdso_reserved_window() -> (usize, usize) {
     (start, end)
 }
 
-/// GAP-5 exec step 2 + N3.4: the range user mappings (`mmap`, `mremap`, `brk`,
+/// exec step 2 + N3.4: the range user mappings (`mmap`, `mremap`, `brk`,
 /// `mprotect`, `madvise`, `mlock`) must stay out of: the randomized vDSO/vvar
 /// window, the 1-page gap, the user stack window, and the `EXEC_STUB_VA` page
 /// just above `USER_STACK_TOP`.
@@ -1553,7 +1553,7 @@ pub const fn user_stack_usable_floor() -> u64 {
     user_stack_window().0 as u64 + USER_STACK_GUARD_SIZE as u64
 }
 
-/// M0-7 item7 SLICE 4 / R178-13 FIX: the lowest VA a user main-stack demand-grow may
+/// item7 SLICE 4 / R178-13 FIX: the lowest VA a user main-stack demand-grow may
 /// descend to, derived from the soft `RLIMIT_STACK` `rlim_cur` (bytes). Used by
 /// `try_grow_user_stack` to bound a grow request.
 ///
@@ -1567,7 +1567,7 @@ pub const fn user_stack_usable_floor() -> u64 {
 /// partial-page limit yields a SMALLER growable region) and page-aligned because
 /// `USER_STACK_TOP` and the aligned extent are both page multiples.
 ///
-/// Returned floor is in `[user_stack_usable_floor, USER_STACK_TOP]` and is
+/// Returned floor is in `[user_stack_usable_floor(), USER_STACK_TOP]` and is
 /// clamped to never go below the architectural usable floor (guard-exclusive). With the
 /// default `rlim_cur == SIZE - GUARD`, it equals `user_stack_usable_floor()` exactly.
 pub(crate) fn stack_grow_floor(rlim_cur: u64) -> usize {
@@ -1599,7 +1599,7 @@ pub(crate) fn stack_grow_floor_from(stack_top: usize, rlim_cur: u64) -> usize {
     }
 }
 
-/// M0-7 self-test: pin the eager user-stack map geometry so a regression to the `+1`
+/// self-test: pin the eager user-stack map geometry so a regression to the `+1`
 /// "anti-guard" (a page above `USER_STACK_TOP`) or a forgotten guard carve fails
 /// `make test`. Pure — exercises the loader's own `user_stack_layout` helper.
 pub fn run_user_stack_guard_range_self_test() {
@@ -1610,20 +1610,20 @@ pub fn run_user_stack_guard_range_self_test() {
         USER_STACK_GUARD_SIZE,
         "guard page must be exactly USER_STACK_GUARD_SIZE at the window low end"
     );
-    // M0-7 SLICE 5: Exactly USER_STACK_EAGER_SIZE / PAGE_SIZE pages are eagerly mapped (4 pages = 16KB).
+    // Exactly USER_STACK_EAGER_SIZE / PAGE_SIZE pages are eagerly mapped (4 pages = 16KB).
     assert_eq!(
         eager_page_count,
         USER_STACK_EAGER_SIZE / PAGE_SIZE,
         "eager page_count must be USER_STACK_EAGER_SIZE / PAGE_SIZE"
     );
-    // M0-7 SLICE 5: The topmost eager page ends EXACTLY at USER_STACK_TOP.
+    // The topmost eager page ends EXACTLY at USER_STACK_TOP.
     // The eager region is [eager_floor, USER_STACK_TOP).
     assert_eq!(
         eager_floor + eager_page_count * PAGE_SIZE,
         USER_STACK_TOP as usize,
         "top eager page must end exactly at USER_STACK_TOP (no page above the window)"
     );
-    // M0-7 SLICE 5: The eager map stays strictly inside the reserved window.
+    // The eager map stays strictly inside the reserved window.
     // The eager region [eager_floor, USER_STACK_TOP) is above the guard and below USER_STACK_TOP.
     assert!(
         usable_base == stack_base + USER_STACK_GUARD_SIZE
@@ -1664,7 +1664,7 @@ pub(crate) fn compute_eager_stack_window(
         return Err(ElfLoadError::OutOfMemory);
     }
 
-    // N3.4 + N4: Clamp the 16-byte-aligned randomized top inside the usable
+    // + N4: Clamp the 16-byte-aligned randomized top inside the usable
     // stack window, leaving at least `required_bytes + 16` above the guard page.
     let min_top = (usable_base + required_bytes + 16) as u64;
     let clamped_top = (effective_top & !0xFu64).clamp(min_top, USER_STACK_TOP);

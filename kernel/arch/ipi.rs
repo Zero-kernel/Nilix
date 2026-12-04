@@ -220,7 +220,7 @@ fn bump_stat(ipi_type: IpiType, count: u64) {
 /// 3. Call apic::send_ipi_raw with the vector and FIXED delivery mode
 /// 4. Update statistics
 ///
-/// # FIX: Online Check
+/// # R68-6 FIX: Online Check
 ///
 /// Only sends IPI to CPUs that have completed initialization and are marked
 /// online in cpu_local's authoritative topology mask. Sending to partially-

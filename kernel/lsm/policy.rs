@@ -514,7 +514,7 @@ pub trait LsmPolicy: Send + Sync {
     /// This is the most security-sensitive livepatch operation: it introduces
     /// new executable code into the kernel. Policies should verify the caller
     /// holds an equivalent of `CAP_SYS_MODULE`.
-    /// Default-deny for livepatch operations. Live patching
+    /// Default-deny for livepatch operations.  Live patching
     /// injects executable code into the kernel, so the secure default MUST be
     /// denial.  Only a concrete policy that has verified the caller holds an
     /// equivalent of `CAP_SYS_MODULE` should override these to `Ok(())`.
@@ -557,7 +557,7 @@ impl LsmPolicy for PermissivePolicy {
         u32::MAX // Lowest priority
     }
 
-    // Trait defaults for kpatch_* now deny. PermissivePolicy must
+    // Trait defaults for kpatch_* now deny.  PermissivePolicy must
     // explicitly allow them to maintain its "allow everything" contract.
     fn has_syscall_hooks(&self) -> bool {
         false
@@ -873,10 +873,10 @@ impl LsmPolicy for DenyAllPolicy {
 }
 
 // ============================================================================
-// Secure Baseline Policy (D2-SEC-LSM-INTEGRATION)
+// Secure Baseline Policy
 // ============================================================================
 
-/// D2-SEC-LSM FIX: mmap/mprotect protection bits (Linux ABI values, matching
+/// mmap/mprotect protection bits (Linux ABI values, matching
 /// the `prot` argument the memory hooks receive from the syscall layer).
 const PROT_WRITE: u32 = 0x2;
 const PROT_EXEC: u32 = 0x4;
@@ -895,7 +895,7 @@ fn deny_user_wx(prot: u32) -> LsmResult {
     }
 }
 
-/// D2-SEC-LSM FIX: Minimal enforcing policy installed by the Secure hardening
+/// Minimal enforcing policy installed by the Secure hardening
 /// profile at boot (`kernel/src/main.rs`), closing the R180 design finding
 /// that production never installs an enforcing LSM policy.
 ///
@@ -908,7 +908,7 @@ fn deny_user_wx(prot: u32) -> LsmResult {
 ///    are called from the mmap/mprotect syscall handlers
 ///    (`kernel_core/syscall.rs`). No simultaneous PROT_WRITE|PROT_EXEC user
 ///    mapping; kernel mappings are covered separately by `strict_wxorx`.
-/// 2. **Livepatch** — TRAIT-COMPLETE, dormant (correction): inherits
+/// 2. **Livepatch** — TRAIT-COMPLETE, dormant (R190-1 correction): inherits
 ///    the trait's R104-6 default-DENY for all `kpatch_*` hooks, so the Secure
 ///    profile would keep live-patching denied even for root (unlike
 ///    PermissivePolicy, which overrides to allow). No production
@@ -998,7 +998,7 @@ impl LsmPolicy for SecureBaselinePolicy {
     // and the Secure profile keeps that denial even for root.
 }
 
-/// D2-SEC-LSM boot self-test: representative denials against the policy
+/// boot self-test: representative denials against the policy
 /// OBJECT directly (not through the `hook_*` wrappers), so it is
 /// profile-independent, emits no audit records, and touches no global slot.
 pub fn run_secure_baseline_self_test() {

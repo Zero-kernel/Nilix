@@ -97,7 +97,7 @@ const CT_CAPACITY_PREPARE_RETRIES: usize = 16;
 // Constants
 // ============================================================================
 
-/// Conntrack hard floor is the arbiter slot
+/// conntrack hard floor is the arbiter slot
 /// [`mm::HeapBudgetId::Conntrack`] (HEAP/4 = 256 KiB), not an independent
 /// HEAP/2 fraction. Charge covers flow + namespace metadata + map slack.
 const CT_FLOW_CHARGE_BYTES: usize = 1024;
@@ -553,7 +553,7 @@ pub struct CtUpdateResult {
 /// Result of an egress transaction whose device-queue operation is serialized
 /// with conntrack publication.
 ///
-/// RF180-41 REVIEW FIX: an outbound packet must be neither visible to
+/// REVIEW FIX: an outbound packet must be neither visible to
 /// conntrack before the device accepts it nor irreversibly queued before a
 /// potentially-fallible conntrack insertion. `Rejected` means conntrack
 /// preflight failed and the queue closure was not invoked. `QueueFailed` means
@@ -867,7 +867,7 @@ impl ConntrackTable {
         )
     }
 
-    /// RF180-41 REVIEW FIX: reserve a token under conntrack locks, release all
+    /// REVIEW FIX: reserve a token under conntrack locks, release all
     /// locks before the device callback, then commit the identity-bound socket
     /// operation while the token remains provisional and finally publish the
     /// conntrack transition. Ingress, sweep, drain, and eviction all fail closed
@@ -962,7 +962,7 @@ impl ConntrackTable {
                     } else {
                         let mut ns_counts = self.ns_entry_counts.lock();
                         let ns_count = ns_counts.get(&key.net_ns_id).copied().unwrap_or(0);
-                        // R192-4 FIX: see `admission_locked`.
+                        // See `admission_locked`.
                         let admission = if replacing_expired {
                             Admission::Replace(key)
                         } else {
@@ -1088,7 +1088,7 @@ impl ConntrackTable {
                         l4,
                         tcp_handshake,
                     );
-                    // R192 FIX: an RST this host sends ends the
+                    // An RST this host sends ends the
                     // connection. R145-4 ignores RST because ingress cannot
                     // validate it; our own is authoritative. Close makes the
                     // flow replaceable and short-lived instead of pinning a
@@ -1163,7 +1163,7 @@ impl ConntrackTable {
 
                 let mut ns_counts = self.ns_entry_counts.lock();
                 let ns_count = ns_counts.get(&key.net_ns_id).copied().unwrap_or(0);
-                // R192-4 FIX: see `admission_locked`;
+                // See `admission_locked`;
                 // with no replaceable flow in its scope the flow is rejected
                 // before the device queue.
                 let admission = if replacing_expired {
@@ -1769,7 +1769,7 @@ impl ConntrackTable {
         // store before eviction or publication. Requester quota is deliberately
         // checked first so a saturated namespace cannot evict another tenant.
         let mut ns_counts = self.ns_entry_counts.lock();
-        // R192-4 FIX: see `admission_locked`. The victim
+        // See `admission_locked`. The victim
         // is removed only after the namespace row is in place, so a metadata
         // failure rejects the new flow without having evicted one.
         let victim = match Self::admission_locked(&entries, &ns_counts, key.net_ns_id) {
@@ -1987,7 +1987,7 @@ impl ConntrackTable {
         dir: ConntrackDir,
         l4: &L4Meta,
     ) -> (CtProtoState, CtDecision) {
-        // Do NOT transition conntrack state on RST. The
+        // Do NOT transition conntrack state on RST.  The
         // conntrack layer lacks sequence numbers to validate RST legitimacy.
         // Preserve the current state and let the socket layer (RFC 5961)
         // perform proper RST validation.  The conntrack entry expires
@@ -2069,7 +2069,7 @@ impl ConntrackTable {
         let decision = match (new_state, state) {
             (TcpCtState::SynSent | TcpCtState::SynRecv, _) => CtDecision::New,
             (TcpCtState::None, _) => CtDecision::Invalid,
-            // R95-2 HARDENING: If we stayed in ANY teardown state and a pure SYN
+            // HARDENING: If we stayed in ANY teardown state and a pure SYN
             // arrived, reject it. This prevents:
             // - RST→Close→SYN bypass
             // - TimeWait tuple reuse bypass
@@ -2191,7 +2191,7 @@ impl ConntrackTable {
         true
     }
 
-    /// R192 FIX: the socket layer accepted an RST for this
+    /// The socket layer accepted an RST for this
     /// connection (RFC 5961: exact sequence match), so the flow is over. Mark
     /// it Close: short-lived and replaceable. Conntrack itself still ignores
     /// RST, since it cannot validate the sequence number.
@@ -2286,7 +2286,7 @@ impl ConntrackTable {
         true
     }
 
-    /// R192-4 FIX: where a new flow of namespace `ns`
+    /// Where a new flow of namespace `ns`
     /// takes its slot from. RF178-7/R63-3: the scans are allocation-free and
     /// bounded by the heap-derived `CT_MAX_ENTRIES` cap.
     ///
@@ -2630,7 +2630,7 @@ pub fn ct_commit_tcp_ingress_handshake(
     conntrack_table().commit_tcp_ingress_handshake(net_ns_id, src_ip, dst_ip, src_port, dst_port)
 }
 
-/// R192 FIX: report an RST the socket layer accepted (RFC 5961).
+/// Report an RST the socket layer accepted (RFC 5961).
 pub fn ct_commit_tcp_ingress_reset(
     net_ns_id: u64,
     src_ip: Ipv4Addr,
@@ -3099,7 +3099,7 @@ mod tests {
     }
 
     #[test]
-    fn audit_20261031_udp_pressure_keeps_new_peer_admission_available() {
+    fn udp_pressure_keeps_new_peer_admission_available() {
         let (_, remote) = endpoints();
         for (ns, limit) in [(5, CT_MAX_ENTRIES_PER_NS), (CT_ROOT_NS, CT_MAX_ENTRIES)] {
             let table = ConntrackTable::new();
@@ -3280,7 +3280,7 @@ mod tests {
     }
 
     #[test]
-    fn audit_20261031_unvalidated_fin_preserves_established_timeout() {
+    fn unvalidated_fin_preserves_established_timeout() {
         let table = ConntrackTable::new();
         let (local, remote) = endpoints();
         let key = FlowKey::from_packet(5, IPPROTO_TCP, local, remote, 1000, 80).0;
@@ -3363,7 +3363,7 @@ mod tests {
     }
 
     #[test]
-    fn audit_20261031_udp_stream_replacement_rolls_back_on_queue_failure() {
+    fn udp_stream_replacement_rolls_back_on_queue_failure() {
         let table = ConntrackTable::new();
         let (local, remote) = endpoints();
         for index in 0..CT_MAX_ENTRIES_PER_NS {
@@ -3399,7 +3399,7 @@ mod tests {
     }
 
     #[test]
-    fn audit_20261031_udp_fallback_never_evicts_established_tcp() {
+    fn udp_fallback_never_evicts_established_tcp() {
         let table = ConntrackTable::new();
         let (local, remote) = endpoints();
         for index in 0..CT_MAX_ENTRIES_PER_NS {
@@ -4022,7 +4022,7 @@ mod tests {
 
         // Fill the bounded global table: two tenants at their shares and root
         // with the rest, keeping root's first entry old enough to be the
-        // deterministic victim (a tenant below its limits borrows
+        // deterministic victim (R192-RES-4: a tenant below its limits borrows
         // root's surplus).  The requester namespace is intentionally absent,
         // so publication needs both a victim replacement and a new
         // namespace-count row.

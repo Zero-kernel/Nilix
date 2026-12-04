@@ -434,7 +434,7 @@ impl UserNamespace {
         self.refcount.load(Ordering::Acquire)
     }
 
-    /// Increment reference count (overflow-safe).
+    /// Increment reference count (R112-2: overflow-safe).
     #[inline]
     pub fn inc_ref(&self) {
         self.refcount

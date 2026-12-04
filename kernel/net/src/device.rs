@@ -335,7 +335,7 @@ pub trait NetDevice: Send {
     /// Number of buffers successfully posted.
     fn replenish_rx(&mut self, pool: &BufPool, count: usize) -> usize;
 
-    /// D3-NETNS-DATAPLANE RX-COMPLETION invariant: the number of RX buffers
+    /// RX-COMPLETION invariant: the number of RX buffers
     /// this device currently OWNS from the replenish pool's perspective —
     /// posted descriptors PLUS completed-but-undelivered PLUS recycle-pending
     /// buffers, and every other driver-internal queue that holds a buffer

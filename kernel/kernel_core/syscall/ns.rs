@@ -1,10 +1,10 @@
-//! Syscall family module: `ns` (split from monolithic `syscall.rs`).
+//! Syscall family module: `ns` (split from monolithic `syscall.rs`, N2.0a).
 
 use super::*;
 
 /// sys_unshare - Unshare namespaces for the current process
 ///
-/// F.1 PID Namespace: When CLONE_NEWPID is specified, the calling process's
+/// PID Namespace: When CLONE_NEWPID is specified, the calling process's
 /// pid_ns_for_children is set to a new child namespace. The process itself
 /// remains in its original namespace, but its future children will be created
 /// in the new namespace.
@@ -22,7 +22,7 @@ use super::*;
 /// Unlike clone(), unshare() affects only the namespace for children, not the
 /// caller's own namespace membership (for PID namespace).
 pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
-    // F.1: Currently CLONE_NEWPID and CLONE_NEWNS are supported.
+    // Currently CLONE_NEWPID and CLONE_NEWNS are supported.
     let supported = CLONE_NEWPID | CLONE_NEWNS;
     let unsupported = flags & !supported;
 
@@ -57,7 +57,7 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
         }
     }
 
-    // R180-22 PREPARE: both supported namespace types have the same host-admin
+    // PREPARE: both supported namespace types have the same host-admin
     // gate.  Authorize the full requested flag set before constructing either
     // namespace so a mixed request cannot commit one leg and fail the other.
     let has_cap_admin = current_has_cap_rights(cap::CapRights::ADMIN);
@@ -142,7 +142,7 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
                     }
                 })?;
 
-            // Materialization is part of PREPARE. If either snapshot fails,
+            // Materialization is part of PREPARE.  If either snapshot fails,
             // both local namespace Arcs are dropped and the process remains unchanged.
             materialize_namespace(&current_mount_ns).map_err(|_| SyscallError::ENOMEM)?;
             materialize_namespace(&new_ns).map_err(|_| SyscallError::ENOMEM)?;
@@ -175,7 +175,7 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
             (None, None, None, None)
         };
 
-    // RF180-16 COMMIT: PID lifecycle source -> PCB is the canonical lock order.
+    // COMMIT: PID lifecycle source -> PCB is the canonical lock order.
     // Process publication takes the same source lock(s) before PROCESS_TABLE and
     // the parent PCB; taking the PCB first here would deadlock against a sibling
     // creator publishing under this process. Revalidate both prepared sources
@@ -322,7 +322,7 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> SyscallResult {
         return Err(SyscallError::EINVAL);
     }
 
-    // F.1 Security: Require CAP_SYS_ADMIN (CapRights::ADMIN) or root
+    // Security: Require CAP_SYS_ADMIN (CapRights::ADMIN) or root
     let has_cap_admin = current_has_cap_rights(cap::CapRights::ADMIN);
     // Fail-closed - if euid cannot be determined, deny access
     // Previously used unwrap_or(true) which would grant root access on None
@@ -373,7 +373,7 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> SyscallResult {
     // namespace. Previously sys_setns had only DAC cap/root gates and no MAC
     // mediation point. Evaluate after the cap + thread-group checks and target
     // resolution, before the namespace switch; deny => EPERM. Build ctx from the
-    // locked proc and drop the lock before the hook (re-entrancy pattern).
+    // locked proc and drop the lock before the hook (R131-1 re-entrancy pattern).
     {
         let ctx = {
             let proc = proc_arc.lock();
@@ -407,7 +407,7 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> SyscallResult {
     //
     // Why `with_process_registry_txn` and not `PROCESS_TABLE.lock()`: taking the
     // table lock and then BLOCKING on each `Process::inner` inverts the Level-5
-    // order that other paths acquire in the opposite direction (D2-ARC),
+    // order that other paths acquire in the opposite direction,
     // which is an ABBA deadlock, not merely a style issue. The transaction is
     // try-only throughout and fails CLOSED — any contention aborts having mutated
     // nothing, and the caller reports EAGAIN so userspace retries.
@@ -466,7 +466,7 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> SyscallResult {
         if proc.tgid != tgid || !Arc::ptr_eq(&proc.mount_ns, &current_mount_ns) {
             return Ok(Err(SyscallError::EAGAIN));
         }
-        // GAP-5 slice 2: a root/cwd handle shared with another task (CLONE_FS)
+        // A root/cwd handle shared with another task (CLONE_FS)
         // would carry this switch into it, so refuse like Linux (fs->users > 1).
         if Arc::strong_count(&proc.fs) > 1 {
             return Ok(Err(SyscallError::EINVAL));
@@ -511,7 +511,7 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> SyscallResult {
         target_ns.level()
     );
 
-    // F.1 Audit: Emit namespace switch event
+    // Audit: Emit namespace switch event
     let parent_id = target_ns.parent().map(|p| p.id().raw()).unwrap_or(0);
     let _ = audit::emit(
         AuditKind::Process,

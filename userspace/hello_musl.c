@@ -162,7 +162,7 @@ static int robust_usercopy_smoke(void) {
     return 0;
 }
 
-// M0-6 poll/select Ring-3 smoke: exercises the real syscall boundary (dispatch
+// poll/select Ring-3 smoke: exercises the real syscall boundary (dispatch
 // arms, PollFd / fd_set copy-in, revents / fd_set write-back, timeout casts) that
 // the in-kernel self-tests cannot reach. Prints MUSL-POLL-OK only if every check
 // passes; on failure prints a distinct diagnostic (so the musl gate fails loudly
@@ -214,7 +214,7 @@ static void poll_smoke(void) {
     close(pfd[1]);
 }
 
-// RF180-27 Ring-3 socket ABI smoke. Zero-length I/O is not a blanket syscall
+// Ring-3 socket ABI smoke. Zero-length I/O is not a blanket syscall
 // no-op: validation must still run, and TCP's empty receive succeeds without a
 // buffer while empty send still enforces connection state. Hosted socket tests
 // prove UDP emits an eight-byte header; this Ring-3 probe proves the parseable
@@ -300,7 +300,7 @@ static void socket_zero_length_smoke(void) {
     close(tcp);
 }
 
-// D2-ABI-STAT-LAYOUT Ring-3 smoke: the kernel must emit the exact Linux x86-64
+// Ring-3 smoke: the kernel must emit the exact Linux x86-64
 // struct stat (144B) wire layout musl compiles against (st_nlink u64@16,
 // st_mode@24, st_rdev@40, ...). Buffers are prefilled with 0x5a so stale bytes
 // cannot fake a pass; the explicit pad (@36) and reserved tail (@120..144)
@@ -378,7 +378,7 @@ static int shared_mmap_smoke(void) {
     puts("MUSL-SHARED-MMAP-OK");
     return 0;
 }
-// D2-ABI-STAT-LAYOUT (LOW leg): the kernel must write the full 390-byte Linux
+// (LOW leg): the kernel must write the full 390-byte Linux
 // new_utsname INCLUDING domainname ("(none)" default). Before the fix the
 // kernel wrote only 325 bytes, leaving domainname as stale caller memory —
 // the 0x5a prefill would surface that as a mismatch here.
@@ -416,7 +416,7 @@ int main(int argc, char *argv[]) {
     // Test 6: zero-length socket validation/semantics.
     socket_zero_length_smoke();
 
-    // Test 7 (D2-ABI-STAT-LAYOUT): Linux stat wire-layout end-to-end.
+    // Test 7: Linux stat wire-layout end-to-end.
     stat_abi_smoke();
 
     // Test 8 (D2-ABI-STAT-LAYOUT LOW leg): full new_utsname write.

@@ -1,4 +1,4 @@
-// ST-K2-P2(a) probe guest: map one MAP_SHARED|MAP_ANONYMOUS page, never touch
+// probe guest: map one MAP_SHARED|MAP_ANONYMOUS page, never touch
 // it, and ask the kernel to fault it in while it holds the lock chosen at build
 // time with -DST_K2_REENTRY_LOCK (0 PROCESS_TABLE, 1 PCB, 2 MmState).
 //

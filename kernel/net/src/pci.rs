@@ -190,8 +190,8 @@ pub fn probe_virtio_net(iommu_required: bool) -> Vec<VirtioNetPciDevice> {
                 // Ordering is a correctness requirement, not a preference. BAR
                 // sizing writes all-ones into each BAR and reads back the mask; a
                 // device that is actively decoding would claim that bogus range for
-                // the duration of the probe. Bus Master was already cleared above
-                // , and Memory Space is still off here, so the probe is
+                // the duration of the probe. Bus Master was already cleared above,
+                // and Memory Space is still off here, so the probe is
                 // safe. Enabling decode only after validation also means a device
                 // whose windows fail containment never gets its decoders turned on
                 // at all.
@@ -365,7 +365,7 @@ fn read_virtio_caps(bus: u8, dev: u8, func: u8) -> Option<VirtioPciAddrs> {
                         }
                         VIRTIO_PCI_CAP_NOTIFY_CFG => {
                             addrs.notify = window;
-                            // Ptr+16 must not wrap the u8 add; only read
+                            // ptr+16 must not wrap the u8 add; only read
                             // it when ptr <= 0xEF (0xEF+16 == 0xFF). A cap claiming
                             // length >= 20 at a higher start is malformed — skip the
                             // optional multiplier rather than overflow.

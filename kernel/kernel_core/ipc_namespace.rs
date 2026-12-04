@@ -250,7 +250,7 @@ impl IpcNamespace {
         self.refcount.load(Ordering::Acquire)
     }
 
-    /// Increment reference count (overflow-safe).
+    /// Increment reference count (R112-2: overflow-safe).
     #[inline]
     pub fn inc_ref(&self) {
         self.refcount
@@ -374,12 +374,12 @@ impl FileOps for IpcNamespaceFd {
         self
     }
 
-    /// IPC namespace fds are NOT cap-bearing (default None is correct).
+    /// U.S2-SLICE-3B: IPC namespace fds are NOT cap-bearing (default None is correct).
     fn cap_id(&self) -> Option<cap::CapId> {
         None
     }
 
-    /// IPC namespace fds are NOT cap-bearing (no-op is correct).
+    /// U.S2-SLICE-3B: IPC namespace fds are NOT cap-bearing (no-op is correct).
     fn set_cap_id(&self, _id: cap::CapId) {
         // No-op: namespace fds don't carry capabilities
     }

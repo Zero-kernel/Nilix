@@ -1,4 +1,4 @@
-//! Syscall family module: `seccomp` (split from monolithic `syscall.rs`).
+//! Syscall family module: `seccomp` (split from monolithic `syscall.rs`, N2.0a).
 
 use super::*;
 
@@ -281,12 +281,12 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
                 return Err(SyscallError::EBUSY);
             }
 
-            // D2-ARC: fail-closed isolation recount UNDER the held Process::inner.
+            // fail-closed isolation recount UNDER the held Process::inner.
             // The R142-8 preflight ran lock-dropped and the re-check above verified
             // ONLY seccomp_installing (fail-open for the isolation predicate). STRICT
             // sandboxes the WHOLE address space, so re-verify via the registry txn
             // using proc.tgid/proc.memory_space re-read under THIS lock (authoritative,
-            // not the stale preflight tuple). DEFENSE-IN-DEPTH (uniformity):
+            // not the stale preflight tuple). DEFENSE-IN-DEPTH (R181-3 uniformity):
             // the 0-sibling preflight admits only the caller (mid-syscall), so no live
             // actor can clone into the space — this is not a confirmed exploit fix, it
             // removes the implicit non-local liveness assumption.
@@ -309,7 +309,7 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
             // Mark installation in progress
             proc.seccomp_installing = true;
 
-            // Failure-atomic install — run the now-cap-fallible
+            // failure-atomic install — run the now-cap-fallible
             // add_filter FIRST; commit the sticky no_new_privs only on success so
             // a reject leaves no seccomp state drift.
             // Fallible add_filter.
@@ -357,7 +357,7 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
             }; // Process lock dropped
 
             // Reject seccomp in multi-threaded processes without TSYNC
-            // R37-1 FIX (Codex review): Correctly distinguish CLONE_THREAD vs pure CLONE_VM siblings.
+            // Correctly distinguish CLONE_THREAD vs pure CLONE_VM siblings.
             // - CLONE_THREAD siblings (same tgid) can be synchronized with TSYNC
             // - Pure CLONE_VM siblings (different tgid) cannot be synchronized with TSYNC
             let thread_count = crate::process::thread_group_size(tgid);
@@ -394,7 +394,7 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
                 return Err(SyscallError::EBUSY);
             }
 
-            // D2-ARC: fail-closed isolation recount UNDER the held Process::inner.
+            // fail-closed isolation recount UNDER the held Process::inner.
             // Unlike STRICT, the TSYNC case has a REAL residual: with threads>1
             // admitted, a live sibling on another CPU can clone(CLONE_VM w/o
             // CLONE_THREAD) in the R142-8 lock-drop window. This recount NARROWS that
@@ -494,7 +494,7 @@ pub(super) fn sys_prctl(
     // defined (lsm::hook_task_prctl) but never called from this syscall, so an
     // LSM policy could not mediate security-relevant prctl options (NO_NEW_PRIVS,
     // SET_SECCOMP, …). Evaluate up front, before any state change; deny -> EPERM.
-    // R131-1 FIX pattern: build the ctx from the locked proc and drop it before
+    // pattern: build the ctx from the locked proc and drop it before
     // calling the hook to avoid Process-mutex re-entrancy.
     if !lsm::is_permissive_noop() {
         let ctx = if let Some(proc_arc) = entry_proc {
@@ -547,7 +547,7 @@ pub(super) fn sys_prctl(
                 .map(|value| value as usize)
                 .map_err(|()| SyscallError::EINVAL)
         }
-        // ST-K2-P2(a): the dedicated reentry probe image only.
+        // The dedicated reentry probe image only.
         #[cfg(feature = "shared_fault_reentry_probe")]
         crate::shared_fault_reentry_probe::PR_SHARED_FAULT_REENTRY_PROBE => {
             crate::shared_fault_reentry_probe::run(arg2, arg3)
@@ -899,7 +899,7 @@ pub(super) fn sys_arch_prctl(code: i32, addr: u64) -> SyscallResult {
                 proc.gs_base
             };
 
-            // R172-04 W3: commit live MSR + keep staged/committed coherent atomically.
+            // W3: commit live MSR + keep staged/committed coherent atomically.
             if !stage_pending_tls_bases(addr, gs_base) {
                 unsafe {
                     let mut msr = Msr::new(MSR_FS_BASE);
@@ -941,7 +941,7 @@ pub(super) fn sys_arch_prctl(code: i32, addr: u64) -> SyscallResult {
                 proc.fs_base
             };
 
-            // R172-04 W3: commit live MSR + keep staged/committed coherent atomically.
+            // W3: commit live MSR + keep staged/committed coherent atomically.
             if !stage_pending_tls_bases(fs_base, addr) {
                 unsafe {
                     let mut msr = Msr::new(MSR_KERNEL_GS_BASE);

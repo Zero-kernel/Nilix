@@ -72,7 +72,7 @@ pub use policy::{
 #[cfg(feature = "syscall_test")]
 pub use policy::{SyscallTestPolicy, SYSCALL_TEST_POLICY};
 
-/// Guest-oracle support, compiled only into `syscall_test` kernels.
+/// guest-oracle support, compiled only into `syscall_test` kernels.
 ///
 /// A child of the ring-3 oracle marks its own pid for one arm with the
 /// test-only `prctl` option [`PR_SYSCALL_TEST_LSM_MARK`]; task teardown clears
@@ -315,7 +315,7 @@ pub mod cpuset_op {
     pub const SET_CPUS: u32 = 3;
 }
 
-/// Ptrace-access modes for [`hook_ptrace`], with Linux's
+/// ptrace-access modes for [`hook_ptrace`], with Linux's
 /// `PTRACE_MODE_*` values.
 pub mod ptrace_op {
     /// Read another task's state (`PTRACE_MODE_READ`), as `get_robust_list` does.
@@ -407,7 +407,7 @@ pub struct PartiallyWiredHook {
     pub reason: &'static str,
 }
 
-/// R191-3 FIX (D4-SEC-1, INV-SEC-05): hook families wired for some syscalls
+/// Hook families wired for some syscalls
 /// and feature-absent for the others.
 ///
 /// Once a hook has one production caller the census counts it as wired, so
@@ -463,7 +463,7 @@ pub type GetTicksCallback = fn() -> u64;
 static CTX_GET_PID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static CTX_GET_CREDENTIALS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static CTX_GET_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-/// GAP-5 G8: current task's thread-group id (registered separately; absent means
+/// G8: current task's thread-group id (registered separately; absent means
 /// "use the pid", the pre-thread behaviour).
 static CTX_GET_TGID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Combined subject provider (pid + tgid + credentials in one PCB lookup).
@@ -476,7 +476,7 @@ pub fn register_subject_provider(get_subject: GetSubjectCallback) {
     CTX_GET_SUBJECT.store(get_subject as u64, core::sync::atomic::Ordering::Release);
 }
 
-/// GAP-5 G8: register the callback that reports the current task's thread-group
+/// G8: register the callback that reports the current task's thread-group
 /// id, so subjects carry the real tgid instead of the task id.
 pub fn register_tgid_provider(get_tgid: GetPidCallback) {
     CTX_GET_TGID.store(get_tgid as u64, core::sync::atomic::Ordering::Release);
@@ -922,7 +922,7 @@ fn emit_denial_audit(
 
 /// Static reference to the permissive policy for default.
 ///
-/// # Threat model of the permissive default (D2-ARC-1)
+/// # Threat model of the permissive default
 ///
 /// Balanced and Performance profiles run with this policy: every hook except
 /// the livepatch family (PermissivePolicy allows those, while `SECURE_BASELINE`
@@ -1084,7 +1084,7 @@ pub fn policy() -> &'static dyn LsmPolicy {
     &PERMISSIVE
 }
 
-/// D2-SEC-LSM FIX: Name of the currently active policy — the fail-closed
+/// Name of the currently active policy — the fail-closed
 /// presence check for Secure-profile boot (`kernel/src/main.rs`) asserts the
 /// enforcing policy actually took effect instead of trusting `set_policy` blindly.
 #[inline]
@@ -1131,7 +1131,7 @@ pub fn hook_syscall_exit(ctx: &SyscallCtx, ret: isize) -> LsmResult {
         }
         let res = policy().syscall_exit(ctx, ret);
         if let Err(ref err) = res {
-            // Exit-hook denials are security decisions too.
+            // exit-hook denials are security decisions too.
             // Route them through the same denial→audit bridge as entry and
             // mutation hooks so a policy cannot silently hide an enforcement
             // result during teardown/return.

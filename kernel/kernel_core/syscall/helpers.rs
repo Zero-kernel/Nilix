@@ -1,4 +1,4 @@
-//! Syscall family module: `helpers` (split from monolithic `syscall.rs`).
+//! Syscall family module: `helpers` (split from monolithic `syscall.rs`, N2.0a).
 
 use super::*;
 
@@ -16,7 +16,7 @@ pub(super) use core::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 pub(super) static STDIN_WAITERS: spin::Mutex<VecDeque<ProcessId>> =
     spin::Mutex::new(VecDeque::new());
 
-/// D1-RES R2 (LEG-2): bound on live entries in each blocking-wait registry
+/// R2 (LEG-2): bound on live entries in each blocking-wait registry
 /// (STDIN_WAITERS, SocketWaiters). Chosen for the unledgered-waiter byte budget
 /// (see the SocketWaiters `const _` assertion): 96 × 320 B = 30,720 B, strictly
 /// under NORMAL_UNADMITTED_RESERVE_BYTES/2 = 32 KiB. Each registry dedups per pid,
@@ -27,7 +27,7 @@ pub(super) static STDIN_WAITERS: spin::Mutex<VecDeque<ProcessId>> =
 /// unbounded memory.
 pub(crate) const WAITER_REGISTRY_MAX_ENTRIES: usize = 96;
 
-/// D1-RES R2: outcome of `stdin_prepare_to_wait`. Replaces the old `bool` so the
+/// R2: outcome of `stdin_prepare_to_wait`. Replaces the old `bool` so the
 /// registry-full case can decline to publish Blocked (a Blocked publish without a
 /// queue entry would be a lost wakeup → hang).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,7 +41,7 @@ pub(super) enum StdinWaitPrepare {
     RegistryFull,
 }
 
-/// D1-RES R2: boot-time pre-reservation of the blocking-wait registries. Builds a
+/// R2: boot-time pre-reservation of the blocking-wait registries. Builds a
 /// `VecDeque` with `WAITER_REGISTRY_MAX_ENTRIES` capacity OUTSIDE the lock, then
 /// swaps it in under the lock (swap is allocation-free). After this, `push_back`
 /// up to the cap is allocation-free forever — closing both the unledgered-drift
@@ -92,7 +92,7 @@ pub(super) fn stdin_prepare_to_wait() -> StdinWaitPrepare {
         // 这防止了当 force_reschedule 返回（因没有其他进程）时
         // 进程在循环中反复将自己添加到队列导致内存耗尽
         if !waiters.iter().any(|&p| p == pid) {
-            // D1-RES R2: bound + allocation-free (capacity was pre-reserved to
+            // R2: bound + allocation-free (capacity was pre-reserved to
             // WAITER_REGISTRY_MAX_ENTRIES). Refuse a NEW pid at the cap WITHOUT
             // publishing Blocked — the caller busy-retries; never a lost wakeup.
             if waiters.len() >= WAITER_REGISTRY_MAX_ENTRIES {
@@ -105,7 +105,7 @@ pub(super) fn stdin_prepare_to_wait() -> StdinWaitPrepare {
         // 将进程状态设为阻塞
         if let Some(proc_arc) = get_process(pid) {
             let mut proc = proc_arc.lock();
-            // Close the gate->commit lost-wakeup window — do NOT publish Blocked
+            // close the gate->commit lost-wakeup window — do NOT publish Blocked
             // if a kill/handler-signal raced in under the proc lock the wakers take (the bare
             // state-flip wake fires only on state==Blocked, so it would be lost). Leaving the
             // task Running makes stdin_finish_wait's HLT loop recheck wait_should_abort /
@@ -179,7 +179,7 @@ pub(super) fn stdin_finish_wait() -> bool {
                     aborted_by_kill = true;
                     return false;
                 }
-                // M0-5 sub-slice 1b: same EINTR cleanup for a deliverable handler signal
+                // sub-slice 1b: same EINTR cleanup for a deliverable handler signal
                 // (the canonical Ctrl-C-during-read site). SEPARATE from the kill gate
                 // (kill-first); the caller already maps `aborted` -> EINTR.
                 if crate::signal::has_deliverable_signal(pid) {
@@ -261,7 +261,7 @@ pub fn wake_stdin_waiters() {
 ///
 /// Uses wake_one semantics to avoid thundering herd.
 ///
-/// R173 IRQ-SAFETY FIX: Use try_lock pattern throughout to prevent same-CPU
+/// IRQ-SAFETY FIX: Use try_lock pattern throughout to prevent same-CPU
 /// deadlock if process context holds any lock with IRQs enabled, then timer IRQ
 /// fires and reaches this drain via reschedule_if_needed(). Matches the proven
 /// SOCKET_WAITERS pattern (lines 724-843).
@@ -453,7 +453,7 @@ pub fn run_fileops_cap_id_self_test() {
     );
 }
 
-/// Self-test for the open/openat publication transaction.
+/// self-test for the open/openat publication transaction.
 ///
 /// The CRITICAL bug was that `sys_open_internal` held `process.lock()` across
 /// `FdPublicationReservation::install`, which re-acquired the same non-reentrant
@@ -550,7 +550,7 @@ pub fn run_fd_publication_transaction_self_test() {
         .expect("R186-1 self-test: revoke published capability");
 }
 
-/// Self-test for fork reconciliation of thread-shared cap_table.
+/// U.S3-SLICE-2: self-test for fork reconciliation of thread-shared cap_table.
 ///
 /// When a CLONE_THREAD thread (sharing its cap_table Arc with siblings) calls
 /// fork(), CapSlot::clone copies refcounts VERBATIM including sibling-held
@@ -591,7 +591,7 @@ pub fn run_fork_reconcile_refcount_self_test() {
             cap::CapRights::WRITE,
         ))
         .expect("allocate cap C");
-    // Cap D = NON-fd-backed (Endpoint) — reconcile must leave it
+    // U.S2-SLICE-3: cap D = NON-fd-backed (Endpoint) — reconcile must leave it
     // VERBATIM (BV-3 scoping): no refcount rewrite, no revoke.
     let cap_d = parent_table
         .allocate(cap::CapEntry::new(
@@ -599,7 +599,7 @@ pub fn run_fork_reconcile_refcount_self_test() {
             cap::CapRights::READ,
         ))
         .expect("allocate cap D (Endpoint)");
-    // Cap E = fd-backed Pipe variant, parent/sibling-only (child
+    // U.S2-SLICE-3: cap E = fd-backed Pipe variant, parent/sibling-only (child
     // holds 0 fds) — must be REVOKED by reconcile exactly like a Socket orphan.
     let cap_e = parent_table
         .allocate(cap::CapEntry::new(
@@ -708,7 +708,7 @@ pub fn run_fork_reconcile_refcount_self_test() {
         parent_table.get_refcount(cap_c) == Some(1),
         "post-reconcile: parent cap C refcount must stay 1 (fork reconciles child only)"
     );
-    // The child-side orphan revoke must NOT leak into the parent
+    // U.S2-SLICE-3: the child-side orphan revoke must NOT leak into the parent
     // (separate table object), and the parent's non-fd-backed cap is untouched.
     assert!(
         parent_table.get_refcount(cap_e) == Some(1),
@@ -953,7 +953,7 @@ impl IoScratchBuffer {
     }
 }
 
-/// R180-10 executable regression probe: independently live blocking buffers
+/// executable regression probe: independently live blocking buffers
 /// accumulate in the authoritative byte ledger and release exactly, including
 /// the deallocation-before-uncharge owner ordering above.
 pub fn run_transient_io_admission_self_test() {
@@ -1113,7 +1113,7 @@ where
 /// 64B-aligned syscall-stack FPU slot BEFORE acquiring any PCB lock.
 ///
 /// Must be called with ZERO PCB locks held and interrupts enabled so that if
-/// R69-2 lazy FPU switching has `CR0.TS == 1`, `#NM` (`device_not_available`)
+/// lazy FPU switching has `CR0.TS == 1`, `#NM` (`device_not_available`)
 /// can cleanly transfer FPU ownership via `try_lock` without self-contending
 /// on the caller's own PCB lock.
 #[inline]
@@ -1487,7 +1487,7 @@ pub type FdCloseCallback = fn(i32, Option<&ProcessArc>) -> Result<(), SyscallErr
 /// Futex 操作回调类型
 ///
 /// 由 ipc 模块注册。参数: (uaddr, request) -> result 或错误。
-/// GAP-5 futex parity: `sys_futex` decodes the Linux op word into one
+/// futex parity: `sys_futex` decodes the Linux op word into one
 /// [`FutexRequest`] (see the futex section below) and hands it over whole.
 pub type FutexCallback = fn(usize, FutexRequest) -> Result<usize, SyscallError>;
 
@@ -1683,7 +1683,7 @@ pub type VfsReaddirCallback = fn(i32, usize, *mut u8, VfsDirCopyout) -> Result<u
 /// 参数: (fd, length) -> () 或错误
 pub type VfsTruncateCallback = fn(i32, u64) -> Result<(), SyscallError>;
 
-/// ST-K4 durability callbacks, registered together by the VFS.
+/// durability callbacks, registered together by the VFS.
 #[derive(Clone, Copy)]
 pub(super) struct VfsDurabilityCallbacks {
     pub(super) fsync: fn(i32) -> Result<(), SyscallError>,
@@ -1699,16 +1699,16 @@ pub type VfsPreadCallback = fn(i32, &mut [u8], u64) -> Result<usize, SyscallErro
 /// Writes to fd at offset without changing the fd's offset.
 pub type VfsPwriteCallback = fn(i32, &[u8], u64) -> Result<usize, SyscallError>;
 
-/// VFS symlink creation callback type (SLICE 3).
+/// VFS symlink creation callback type.
 /// Creates a symbolic link at linkpath pointing to target.
 pub type VfsSymlinkCallback = fn(&str, &str) -> Result<(), SyscallError>;
 
-/// VFS readlink callback type (SLICE 3).
+/// VFS readlink callback type.
 /// Reads the target path of a symbolic link.
 /// Returns the target string (not null-terminated).
 pub type VfsReadlinkCallback = fn(&str) -> Result<alloc::string::String, SyscallError>;
 
-/// VFS lstat callback type (SLICE 3).
+/// VFS lstat callback type.
 /// Stat the LINK itself (no-follow) — backs lstat / fstatat(AT_SYMLINK_NOFOLLOW).
 pub type VfsStatNofollowCallback = fn(&str) -> Result<VfsStat, SyscallError>;
 
@@ -1745,14 +1745,14 @@ pub struct DirEntry {
     pub name: alloc::string::String,
     pub ino: u64,
     pub file_type: FileType,
-    /// Filesystem-provided resume cookie for the next readdir call.
+    /// filesystem-provided resume cookie for the next readdir call.
     /// Stored in the exact signed Linux ABI domain before serialization.
     pub next_cookie: i64,
 }
 
 /// VFS 文件状态信息
 ///
-/// D2-ABI-STAT-LAYOUT FIX: this IS the Linux x86-64 `struct stat` wire layout
+/// This IS the Linux x86-64 `struct stat` wire layout
 /// (arch/x86/include/uapi/asm/stat.h, 144 bytes): dev@0, ino@8, nlink(u64)@16,
 /// mode@24, uid@28, gid@32, pad0@36, rdev(u64)@40, size(i64)@48,
 /// blksize(i64)@56, blocks(i64)@64, atim@72, mtim@88, ctim@104, unused@120.
@@ -1788,7 +1788,7 @@ pub struct VfsStat {
     pub unused2: i64,
 }
 
-// D2-ABI-STAT-LAYOUT: Linux x86-64 struct stat is exactly 144 bytes, align 8,
+// Linux x86-64 struct stat is exactly 144 bytes, align 8,
 // with no implicit padding (the two former gaps are explicit fields now).
 const _: [(); 144] = [(); core::mem::size_of::<VfsStat>()];
 const _: [(); 8] = [(); core::mem::align_of::<VfsStat>()];
@@ -2384,17 +2384,17 @@ pub fn register_vfs_fallocate_callback(cb: fn(i32, i32, u64, u64) -> Result<(), 
     VFS_FALLOCATE_CALLBACK.call_once(|| cb);
 }
 
-/// 注册 VFS symlink 创建回调 (SLICE 3)
+/// 注册 VFS symlink 创建回调
 pub fn register_vfs_symlink_callback(cb: VfsSymlinkCallback) {
     VFS_SYMLINK_CALLBACK.call_once(|| cb);
 }
 
-/// 注册 VFS readlink 回调 (SLICE 3)
+/// 注册 VFS readlink 回调
 pub fn register_vfs_readlink_callback(cb: VfsReadlinkCallback) {
     VFS_READLINK_CALLBACK.call_once(|| cb);
 }
 
-/// 注册 VFS lstat (no-follow) 回调 (SLICE 3)
+/// 注册 VFS lstat (no-follow) 回调
 pub fn register_vfs_stat_nofollow_callback(cb: VfsStatNofollowCallback) {
     VFS_STAT_NOFOLLOW_CALLBACK.call_once(|| cb);
 }
@@ -2405,7 +2405,7 @@ pub fn register_vfs_stat_nofollow_callback(cb: VfsStatNofollowCallback) {
 /// that materializes mount namespace tables. This forces eager table creation
 /// to prevent parent namespace mounts from leaking into child namespaces.
 ///
-/// # Enhancement
+/// # R74-2 Enhancement
 ///
 /// Missing registration will panic during namespace creation to avoid silent
 /// isolation bypasses. This enforces proper initialization order: VFS callbacks
@@ -2418,7 +2418,7 @@ pub fn register_mount_ns_materialize_rollback_callback(cb: MountNsMaterializeRol
     *MOUNT_NS_MATERIALIZE_ROLLBACK_CALLBACK.lock() = Some(cb);
 }
 
-/// R74-2 Test Helper: Check if mount namespace materialization callback is registered.
+/// Test Helper: Check if mount namespace materialization callback is registered.
 ///
 /// Used by runtime tests to verify the R74-2 fix is properly initialized.
 /// Returns true if the callback is registered, false otherwise.
@@ -2431,7 +2431,7 @@ pub fn test_is_mount_ns_callback_registered() -> bool {
 /// Private helper used by sys_clone and sys_unshare to ensure mount tables are
 /// eagerly materialized when namespaces are created.
 ///
-/// # Enhancement: Panic if Callback Absent
+/// # R74-2 Enhancement: Panic if Callback Absent
 ///
 /// This function will panic if the VFS has not registered the materialization
 /// callback. This prevents silent isolation bypasses where namespace operations
@@ -2451,7 +2451,7 @@ pub fn test_is_mount_ns_callback_registered() -> bool {
 pub(super) fn materialize_namespace(
     ns: &Arc<crate::mount_namespace::MountNamespace>,
 ) -> Result<(), ()> {
-    // R74-2 Enhancement: Mandatory callback - panic if not registered.
+    // Enhancement: Mandatory callback - panic if not registered.
     // Copy the fn pointer out immediately to avoid holding lock during callback.
     // MountNsMaterializeCallback is `fn(...)` which is Copy, so we dereference
     // to copy the pointer and release the mutex before invoking.
@@ -2523,7 +2523,7 @@ pub(super) const USER_SPACE_TOP: usize = 0x0000_8000_0000_0000;
 /// serialized by `mm::TransientPeakGuard`.
 pub(super) const MAX_EXEC_IMAGE_SIZE: usize = crate::elf_loader::MAX_EXEC_IMAGE_BYTES;
 
-// M0-4 (exec disambiguation) limits.
+// (exec disambiguation) limits.
 /// First-line scan window for a `#!` shebang (Linux BINPRM_BUF_SIZE-class).
 pub(super) const MAX_SHEBANG_LINE: usize = 256;
 /// Interpreter-chain depth cap for nested shebangs; exceeding it returns ELOOP.
@@ -2582,7 +2582,7 @@ pub(super) fn validate_user_ptr(ptr: *const u8, len: usize) -> Result<(), Syscal
     };
 
     // 用户空间边界检查：确保整个缓冲区都在用户空间内
-    // This uses `>` (end > USER_SPACE_TOP) while usercopy::validate_user_range
+    // This uses `>` (end > USER_SPACE_TOP) while usercopy::validate_user_range()
     // uses `<` (end < USER_SPACE_TOP). The difference is intentional:
     //   - validate_user_ptr: `end > USER_SPACE_TOP` rejects end == TOP+1 but allows end == TOP.
     //     Since len >= 1 is enforced above, end == TOP means the last byte is at TOP-1 (valid).
@@ -2629,7 +2629,7 @@ pub(super) fn get_audit_subject() -> AuditSubject {
 
 /// Map LSM errors to syscall errno values.
 #[inline]
-/// `pub` for the same reason as `lsm_process_ctx_from` — one
+/// U.S2-SLICE-3: `pub` for the same reason as `lsm_process_ctx_from` — one
 /// canonical LsmError→errno mapping shared with out-of-crate cap-install sites.
 pub fn lsm_error_to_syscall(err: lsm::LsmError) -> SyscallError {
     match err {
@@ -2643,7 +2643,7 @@ pub fn lsm_error_to_syscall(err: lsm::LsmError) -> SyscallError {
 /// This ensures proper error reporting when capability operations fail,
 /// rather than silently swallowing errors.
 ///
-/// `pub` — the pipe cap-install site (ipc crate) maps CapError
+/// U.S2-SLICE-3: `pub` — the pipe cap-install site (ipc crate) maps CapError
 /// through this same canonical table (TableFull→EMFILE, OutOfMemory→ENOMEM).
 #[inline]
 pub fn cap_error_to_syscall(err: cap::CapError) -> SyscallError {
@@ -2655,7 +2655,7 @@ pub fn cap_error_to_syscall(err: cap::CapError) -> SyscallError {
         cap::CapError::InsufficientRights => SyscallError::EPERM,
         cap::CapError::InvalidOperation => SyscallError::EINVAL,
         cap::CapError::NoCurrentProcess => SyscallError::ESRCH,
-        // Table-grow OOM is memory pressure (ENOMEM), distinct from the EMFILE
+        // table-grow OOM is memory pressure (ENOMEM), distinct from the EMFILE
         // MAX_CAP_SLOTS ceiling.
         cap::CapError::OutOfMemory => SyscallError::ENOMEM,
     }
@@ -2731,7 +2731,7 @@ pub(super) fn lsm_current_process_ctx() -> Option<lsm::ProcessCtx> {
 
 /// Build an LSM ProcessCtx from a locked Process struct.
 #[inline]
-/// `pub` so cap-allocating fd-install sites OUTSIDE kernel_core
+/// U.S2-SLICE-3: `pub` so cap-allocating fd-install sites OUTSIDE kernel_core
 /// (ipc::pipe_create_callback) build the LSM subject from the SAME canonical
 /// constructor as the in-crate sites (sys_socket/sys_accept) — a locked-proc
 /// snapshot of the CURRENT credentials (CRITICAL-3: never VFS-cached values).
@@ -2744,7 +2744,7 @@ pub fn lsm_process_ctx_from(
 
 /// Build an LSM subject from credentials whose read guard is already held.
 ///
-/// Authorization transactions use this form so the same
+/// review-fix: authorization transactions use this form so the same
 /// credential state remains immutable through capability/FD publication.
 #[inline]
 pub fn lsm_process_ctx_from_credentials(
@@ -2855,7 +2855,7 @@ pub(super) fn enforce_lsm_task_fork_with(
             parent.children.retain(|&pid| pid != child_pid);
         }
         // Use exit code 128 + signal (SIGSYS=31) to indicate security termination
-        // H.0.9 FIX: Child was never scheduled — use cleanup_unscheduled_process to
+        // Child was never scheduled — use cleanup_unscheduled_process to
         // avoid cgroup/cpuset/IPC detach on never-joined subsystems.
         cleanup_unscheduled_process(child_pid);
     }
@@ -2952,7 +2952,7 @@ mod clone_credential_lsm_tests {
 ///
 /// * `Ok(CapId)` - The allocated capability ID
 /// * `Err(SyscallError)` - LSM denied or allocation failed
-/// `pub` — the pipe cap-install site (ipc::pipe_create_callback)
+/// U.S2-SLICE-3: `pub` — the pipe cap-install site (ipc::pipe_create_callback)
 /// allocates both pipe-end caps through this same LSM-gated, audit-emitting
 /// composition instead of hand-rolling the hook/allocate/audit sequence.
 /// Opaque two-phase capability mint. The reservation owns the authorization
@@ -3134,7 +3134,7 @@ impl AuthorizedCapGrant {
     }
 }
 
-/// RF186 review-fix regression for mandatory allocation audit completion.
+/// review-fix regression for mandatory allocation audit completion.
 /// Uses the exact generic RAII owner embedded in `AuthorizedCapGrant`, with an
 /// allocation-free probe emitter, so explicit completion and Drop fallback are
 /// both deterministic and independent of the global audit ring.

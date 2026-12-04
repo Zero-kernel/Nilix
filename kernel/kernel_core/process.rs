@@ -27,9 +27,9 @@ use mm::{
 };
 use seccomp::{PledgeState, SeccompState};
 use spin::{Mutex, Once, RwLock};
-// D2-ARC: fixed held-pid registry for the alloc-free process-registry transaction.
+// Fixed held-pid registry for the alloc-free process-registry transaction.
 use core::cell::Cell;
-// G.1 Observability: Watchdog integration for hung-task detection
+// Observability: Watchdog integration for hung-task detection
 use trace::watchdog::{register_watchdog, unregister_watchdog, WatchdogConfig, WatchdogHandle};
 use x86_64::{
     registers::control::{Cr3, Cr3Flags},
@@ -45,13 +45,13 @@ pub type ProcessId = usize;
 /// Starvation threshold — a Ready task that waits this many timer ticks
 /// without running earns one dynamic-priority boost level. Lifted to a `pub` module const
 /// (was function-local in `check_and_boost_starved`) so the timer tick can gate on it
-/// without calling the now-deferred boost method in IRQ (latch-on-tick).
+/// without calling the now-deferred boost method in IRQ (M4-1 latch-on-tick).
 pub const STARVATION_THRESHOLD: u64 = 100;
 
 /// 进程优先级（0-139，数值越小优先级越高）
 pub type Priority = u8;
 
-/// E.4 Priority Inheritance: Futex 键 (tgid, uaddr)
+/// Priority Inheritance: Futex 键 (tgid, uaddr)
 ///
 /// Used for tracking which futex a task is waiting on (for transitive PI)
 /// and as keys in the PI boost map.
@@ -298,7 +298,7 @@ const PAGE_SIZE: u64 = 0x1000;
 pub const KSTACK_BASE: u64 = mm::KSTACK_REGION_BASE;
 
 /// 每进程内核栈步长（32KB 栈 + 4KB 守护页 = 36KB）
-// ST-K3 FIX (fork double-fault): 16 KiB per-process kernel stacks cannot host
+// 16 KiB per-process kernel stacks cannot host
 // the Ring-3 process-creation path — `Process::try_new_pcb` alone reserves a
 // ~12.4 KiB frame (LLVM stack probes `sub $0x1000,%rsp` ×3 + 0xC0; the on-stack
 // `Process` temporary), and the syscall entry + dispatcher + sys_clone +
@@ -318,7 +318,7 @@ pub(crate) const KSTACK_PAGES: usize = 8;
 /// 守护页数
 const KSTACK_GUARD_PAGES: usize = 1;
 
-/// GAP-6 F7: `try_new_pcb` still builds the `Process` temporary on the calling
+/// F7: `try_new_pcb` still builds the `Process` temporary on the calling
 /// kernel stack before `Arc::try_new_in` moves it. Keep that frame bounded to
 /// half of one per-task stack so creation keeps headroom under syscall entry,
 /// dispatch and the clone/fork frames; a larger PCB must move to in-place
@@ -371,7 +371,7 @@ unsafe impl X64FrameAllocator<Size4KiB> for KernelStackPtRecorder<'_> {
     }
 }
 
-/// G.1: Default watchdog timeout for hung-task detection (10 seconds).
+/// Default watchdog timeout for hung-task detection (10 seconds).
 ///
 /// If a task hasn't been scheduled (heartbeat) for this duration, it will
 /// trigger the hung_task tracepoint. 10s is a reasonable default that catches
@@ -388,8 +388,8 @@ const WATCHDOG_TIMEOUT_MS: u64 = 10_000;
 type SchedulerCleanupCallback = fn(ProcessId, u64);
 
 /// IPC清理回调类型
-/// R37-2 FIX (Codex review): Pass both PID and TGID to avoid deadlock.
-/// The callback is invoked by `cleanup_zombie` AFTER detaching the PCB from
+/// Pass both PID and TGID to avoid deadlock.
+/// The callback is invoked by `cleanup_zombie()` AFTER detaching the PCB from
 /// `PROCESS_TABLE` and releasing the table lock. This avoids deadlocks from IPC/futex cleanup
 /// paths that call `thread_group_size()` or `get_process()` (both re-lock `PROCESS_TABLE`).
 /// Also pass IPC namespace ID for per-namespace endpoint cleanup.
@@ -406,7 +406,7 @@ type IpcCleanupCallback = fn(ProcessId, ProcessId, cap::NamespaceId, u64); // (p
 /// without leaking or guessing a global PID.
 pub type RobustFutexCleanupCallback = fn(ProcessId, ProcessId, u64, ProcessId); // (pid, tgid, generation, owner_tid)
 
-/// Identity-bound token for a pre-staged scheduler admission.
+/// identity-bound token for a pre-staged scheduler admission.
 ///
 /// The scheduler inserts the child into a fallible ready-queue slot while the
 /// child is still `Provisioning`.  Fork/clone then complete every remaining
@@ -486,24 +486,24 @@ impl Drop for SchedulerAddPermit {
 /// 参数: (tgid, uaddr, max_wake_count) -> 实际唤醒数量
 pub type FutexWakeCallback = fn(ProcessId, usize, usize) -> usize;
 
-/// GAP-5 futex parity (review F7): drop the futex buckets of an address space
+/// futex parity (review F7): drop the futex buckets of an address space
 /// whose image exec replaced. Parameter: the space id (the `mm` object's
 /// address). Returns how many buckets still had waiters and were kept.
 pub type FutexExecCallback = fn(usize) -> usize;
 
-/// E.5 Cpuset: Callback for task joining a cpuset
+/// Cpuset: Callback for task joining a cpuset
 ///
 /// Called when a new process is created (fork/clone) to update cpuset task count.
 /// Parameter: cpuset_id (u32)
 pub type CpusetTaskJoinedCallback = fn(u32);
 
-/// E.5 Cpuset: Callback for task leaving a cpuset
+/// Cpuset: Callback for task leaving a cpuset
 ///
 /// Called when a process exits to update cpuset task count.
 /// Parameter: cpuset_id (u32)
 pub type CpusetTaskLeftCallback = fn(u32);
 
-/// H.3 KPTI: Callback to update per-CPU GS-addressable CR3 pair
+/// KPTI: Callback to update per-CPU GS-addressable CR3 pair
 ///
 /// Called during context switch to keep the syscall entry/exit assembly's
 /// GS-relative CR3 values in sync with the loaded address space.
@@ -551,7 +551,7 @@ pub fn console_input_allowed() -> bool {
 
 #[cfg(test)]
 #[test]
-fn audit_20261031_console_has_exactly_one_input_owner() {
+fn console_has_exactly_one_input_owner() {
     for tgid in [None, Some(1), Some(2), Some(65535)] {
         assert!(!console_owner_allows(true, tgid));
         assert_eq!(console_owner_allows(false, tgid), tgid == Some(1));
@@ -726,7 +726,7 @@ pub trait FileOps: Send + Sync {
         // Default: no-op for non-cap-bearing types
     }
 
-    /// N4.1 (`SCM_RIGHTS`): clone this descriptor for cross-process transfer with
+    /// (`SCM_RIGHTS`): clone this descriptor for cross-process transfer with
     /// an unbound (`None`) capability slot so the receiving process can mint and
     /// attach its own `CapId` via [`FileOps::set_cap_id`].
     ///
@@ -756,7 +756,7 @@ pub trait FileOps: Send + Sync {
     /// lock (e.g. constant metadata or pure in-memory leaf `RamFsInode` under
     /// `lsm::is_permissive_noop()`). Returning `None` falls back to cloning the
     /// descriptor and calling `stat()` outside the `Process` lock (preserving
-    /// R131-4 lock ordering for procfs/ext2/enforcing-LSM paths).
+    /// lock ordering for procfs/ext2/enforcing-LSM paths).
     fn try_stat_fast(&self) -> Option<Result<VfsStat, SyscallError>> {
         None
     }
@@ -874,7 +874,7 @@ pub trait FileOps: Send + Sync {
         None
     }
 
-    /// M0-6 poll/select: classify this fd for a non-consuming readiness probe.
+    /// poll/select: classify this fd for a non-consuming readiness probe.
     ///
     /// Called under the Process lock by the poll/select classify pass; the returned
     /// `PollArm` is then probed OUTSIDE the lock. Because `kernel_core` cannot
@@ -1822,7 +1822,7 @@ pub enum ProcessCreateError {
     PidExhausted,
     /// Whole-heap admission or a fallible PCB allocation failed.
     OutOfMemory,
-    /// F.1: PID namespace chain assignment failed
+    /// PID namespace chain assignment failed
     NamespaceError,
 }
 
@@ -1838,7 +1838,7 @@ pub const MAX_PID: ProcessId = ((mm::KSTACK_REGION_END - KSTACK_BASE - security:
     / KSTACK_STRIDE
     - 1) as ProcessId;
 
-/// R106-11: User-visible PID upper bound (Linux default: 32768).
+/// User-visible PID upper bound (Linux default: 32768).
 ///
 /// Bounded separately from `MAX_PID` (kernel stack address space limit) so PID
 /// recycling keeps the process table bounded and prevents PID exhaustion under
@@ -1962,7 +1962,7 @@ fn finish_reaping_identity(pid: ProcessId, tgid: ProcessId, group: &ThreadGroup)
     }
 }
 
-/// GAP-5 leader exec: whether a reaped member of `tgid` is still in its Phase-2
+/// leader exec: whether a reaped member of `tgid` is still in its Phase-2
 /// cleanup (`free_process_resources` and the raw-PID callbacks).
 pub(crate) fn tgid_reap_in_flight(tgid: ProcessId) -> bool {
     REAPING_PID_STATE
@@ -1976,7 +1976,7 @@ pub(crate) fn tgid_reap_in_flight(tgid: ProcessId) -> bool {
 ///
 /// 返回 Ok((栈底, 栈顶))，栈向下生长，栈顶用于 TSS.rsp0
 ///
-/// # FIX
+/// # R103-I2 FIX
 ///
 /// Returns `Err(KernelStackError::AddressOverflow)` instead of panicking
 /// when the PID causes address arithmetic to overflow.  Although current
@@ -1985,7 +1985,7 @@ pub(crate) fn tgid_reap_in_flight(tgid: ProcessId) -> bool {
 /// contract explicit and prevents kernel panics from propagating.
 #[inline]
 pub fn kernel_stack_slot(pid: ProcessId) -> Result<(VirtAddr, VirtAddr), KernelStackError> {
-    // H.2 Partial KASLR: Apply boot-time random slide to the kernel stack region
+    // Partial KASLR: Apply boot-time random slide to the kernel stack region
     // base. This prevents attackers from predicting per-process kernel stack addresses
     // even when the kernel text is at a fixed address.
     kernel_stack_slot_at(pid, security::kernel_stack_slide())
@@ -2200,7 +2200,7 @@ pub fn allocate_kernel_stack(
                 return Err(KernelStackError::MapFailed);
             }
 
-            // ST-K2-P2(c): the tables built here outlive this stack.
+            // The tables built here outlive this stack.
             #[cfg(feature = "syscall_test")]
             crate::fork::shared_fault_test::note_kernel_stack_tables(pt_recorder.len);
 
@@ -2442,13 +2442,13 @@ impl Default for Context {
     }
 }
 
-/// D3-ARC-MM-SHARED: Shared virtual memory metadata for an address space.
+/// Shared virtual memory metadata for an address space.
 ///
 /// Under CLONE_VM (threads), all tasks sharing a physical address space (CR3)
 /// also share a single `MmState` via `Arc<Mutex<MmState>>`. This eliminates
 /// the prior per-task `mmap_regions`/`brk` snapshot model that required 7+
 /// sync_vm_siblings_* functions and caused systemic cgroup accounting bugs
-/// (R123-R127).
+/// R123-R127, R139-R142, R146-R147, R161).
 ///
 /// For non-CLONE_VM processes (regular fork), each child gets an independent
 /// `MmState` built field-by-field in `fork_inner`, with `mmap_regions` cloned
@@ -2462,7 +2462,7 @@ impl Default for Context {
 /// reintroduce the OOM-abort class. Use `try_*` paths instead.
 #[derive(Debug)]
 pub struct MmState {
-    /// D2-MMAP-LIFECYCLE: mmap region tracking (base_addr -> length_with_flags).
+    /// mmap region tracking (base_addr -> length_with_flags).
     ///
     /// ## Encoding Contract
     ///
@@ -2487,7 +2487,7 @@ pub struct MmState {
     /// 5. `compute_cgroup_charged_bytes()` MUST skip PROT_NONE entries
     /// 6. Concurrent mprotect MUST check PENDING_MPROTECT before setting
     ///
-    /// D2-MMAP-LIFECYCLE Phase 2: values are the typed `MmapEntry` newtype
+    /// Phase 2: values are the typed `MmapEntry` newtype
     /// (a `#[repr(transparent)]` wrapper over the same packed word) so the magic
     /// bit-arithmetic above is accessed through named, contract-enforcing methods.
     ///
@@ -2496,12 +2496,12 @@ pub struct MmState {
     /// construction and growth, and uncharges on Drop. This closes the VMA metadata admission gap.
     pub mmap_regions: mm::AdmittedMap<usize, crate::syscall::MmapEntry>,
 
-    /// Demand-paged shared-anonymous regions keyed by their VMA
+    /// demand-paged shared-anonymous regions keyed by their VMA
     /// base.  The Arc is cloned into regular fork children and shared directly
     /// by CLONE_VM siblings through the enclosing MmState Arc.
     pub shared_regions: mm::AdmittedMap<usize, Arc<crate::fork::SharedAnonRegion>>,
 
-    /// File-backed mapping metadata keyed by VMA base address.
+    /// file-backed mapping metadata keyed by VMA base address.
     /// Cloned on `fork()` and split in lockstep with `mmap_regions`.
     pub file_regions: mm::AdmittedMap<usize, FileMmapRegion>,
 
@@ -2543,11 +2543,11 @@ pub struct MmState {
     /// than untouched virtual reservations.
     pub lazy_anon_resident_bytes: u64,
 
-    /// Total bytes of VMAs currently pinned with `mlock`/`mlockall`.
+    /// Total bytes of VMAs currently pinned with `mlock()`/`mlockall()`.
     /// Cleared in children on `fork()` (POSIX non-inheritance) and reset on `exec()`.
     pub locked_vm_bytes: u64,
 
-    /// Active `mlockall` flags (`MCL_CURRENT` / `MCL_FUTURE` / `MCL_ONFAULT`).
+    /// Active `mlockall()` flags (`MCL_CURRENT` / `MCL_FUTURE` / `MCL_ONFAULT`).
     /// Cleared on `munlockall()`, `fork()`, and `exec()`.
     pub mlockall_flags: u32,
 
@@ -2573,12 +2573,12 @@ pub struct MmState {
     /// and the initial user stack. Uncharged on last-exit or subsequent exec.
     pub elf_charged_bytes: u64,
 
-    /// J2-9 FIX: Cgroup MEMORY-controller bytes charged for the INTERMEDIATE
+    /// Cgroup MEMORY-controller bytes charged for the INTERMEDIATE
     /// page-table frames (PT/PD/PDPT) that `map_to` allocated to back this
     /// address space's anonymous `mmap()` mappings. Page-table memory is kernel
     /// memory (kmem) and rides `memory.max` (cgroup-v2 folds kmem into
     /// `memory.current`); without this term a tenant bypasses `memory.max` by
-    /// forcing unbounded page-table growth. R171-CG1x0 FIX (SLICE-0): this is
+    /// forcing unbounded page-table growth. R171-CG1x0 FIX (M2-1 SLICE-0): this is
     /// NO LONGER monotonic — `sys_munmap` now reclaims the intermediate PT/PD frames
     /// it empties and uncharges this field per-frame via the `pt_charged_frames`
     /// ledger (frame identity, see below). Only the non-ledgered remainder
@@ -2591,7 +2591,7 @@ pub struct MmState {
     /// SLICE-4a). brk-grow / COW-fault / ELF-image page-table frames are NOT yet
     /// counted (bounded, teardown-reclaimed, tracked deferred residual: SLICE-4b/4d).
     ///
-    /// R171-CG1x0 FIX (SLICE-0): scoped INVARIANT I' now governs this field:
+    /// Scoped INVARIANT I' now governs this field:
     ///   `pt_charged_bytes == pt_inherited_bytes
     ///       + (pt_charged_frames.len() + shared_fault_pt_frames.len()) * 0x1000`
     /// The frame-identity ledger (`pt_charged_frames`) makes `sys_munmap` uncharge
@@ -2601,7 +2601,7 @@ pub struct MmState {
     /// UNCHARGED brk/ELF frame reclaimed by `prune_empty_tables_in_range`).
     pub pt_charged_bytes: u64,
 
-    /// R171-CG1x0 FIX (SLICE-0): per-address-space frame-identity provenance
+    /// per-address-space frame-identity provenance
     /// ledger for the page-table frames charged on `sys_mmap`, keyed by physical
     /// frame address (`frame.start_address().as_u64()`). `sys_munmap` reclaims a
     /// pruned PT/PD frame and uncharges `memory_current`/`pt_charged_bytes` for it
@@ -2623,7 +2623,7 @@ pub struct MmState {
     /// keep the same table alive). Both ledgers participate in invariant I'.
     pub shared_fault_pt_frames: mm::AdmittedMap<u64, ()>,
 
-    /// R171-CG1x0 FIX (SLICE-0): the portion of `pt_charged_bytes` that is
+    /// The portion of `pt_charged_bytes` that is
     /// NOT individually tracked in `pt_charged_frames` and therefore reclaims only
     /// at last-exit teardown / exec replacement, never per-munmap. Two sources:
     /// (1) fork inheritance — a child is born with `pt_inherited_bytes ==
@@ -2635,7 +2635,7 @@ pub struct MmState {
     /// first own mmap lands).
     pub pt_inherited_bytes: u64,
 
-    /// R171-CG1x0 FIX (SLICE-0): gates whether `sys_munmap` consults the
+    /// Gates whether `sys_munmap` consults the
     /// `pt_charged_frames` ledger for THIS address space. `true` once the AS may hold
     /// its own ledgered mmap PT charges — it is a SKIP-the-known-empty-ledger gate,
     /// NOT a proof that every own PT charge is ledgered: a Phase-3 `try_reserve` OOM
@@ -2679,7 +2679,7 @@ pub struct MmState {
     /// in `elf_charged_bytes`. Non-zero between load_elf() and exec commit.
     pub exec_pending_bytes: u64,
 
-    /// R165-1/R165-2 FIX (D2-MM-BRK-RESV): Single-owner reservation that
+    /// Single-owner reservation that
     /// serializes concurrent `brk()` operations on a shared MmState
     /// (CLONE_VM / CLONE_THREAD siblings). `sys_brk` drops the MmState lock
     /// across irreversible page-table work; without a reservation a sibling
@@ -2701,7 +2701,7 @@ pub struct MmState {
     pub brk_grow_resv_lo: usize,
     pub brk_grow_resv_hi: usize,
 
-    /// M0-7 item7 SLICE 4 (user-stack demand-grow PRIMITIVE): the in-flight DATA
+    /// item7 SLICE 4 (user-stack demand-grow PRIMITIVE): the in-flight DATA
     /// charge for an in-progress `try_grow_user_stack`, the stack-lane twin of
     /// `brk_pending_growth`. The grow HARD-charges the DATA bytes to its snapshot
     /// cgroup, records them HERE, drops the Process lock for the irreversible
@@ -2713,7 +2713,7 @@ pub struct MmState {
     /// between arming and the matching commit/rollback of a single grow.
     pub stack_grow_pending_bytes: u64,
 
-    /// M0-7 item7 SLICE 4: the lowest COMMITTED (mapped) user main-stack VA — the
+    /// item7 SLICE 4: the lowest COMMITTED (mapped) user main-stack VA — the
     /// demand-grow watermark. `0` = sentinel (no user image yet, e.g. `MmState::new`
     /// before exec); set to `elf_loader::user_stack_mapped_floor()` at the exec
     /// image-install commit and COPIED on fork (the grown region is COW-inherited,
@@ -2736,7 +2736,7 @@ pub struct MmState {
     /// User VA of the mapped read-only executable vDSO ELF page (`0` before ELF load).
     pub vdso_va: usize,
 
-    /// M0-7 item7 SLICE 4: reservation serializing a `try_grow_user_stack` against
+    /// item7 SLICE 4: reservation serializing a `try_grow_user_stack` against
     /// siblings, fork, and cgroup migration (the stack-lane twin of
     /// `brk_in_progress`). While set: a sibling grow on the shared `MmState`
     /// early-returns `EAGAIN`; `fork` `EAGAIN`s (no half-applied grow inherited);
@@ -2746,7 +2746,7 @@ pub struct MmState {
     /// path (RAII `StackGrowReservation`) and reset on exec.
     pub stack_grow_in_progress: bool,
 
-    /// Address-space fork transaction reservation.
+    /// address-space fork transaction reservation.
     ///
     /// Set under the shared `MmState` lock only after proving that mmap,
     /// munmap, mprotect, brk, and stack growth have no in-flight transient.
@@ -2847,7 +2847,7 @@ impl MmState {
             user_ns: crate::user_namespace::root_user_namespace(),
             elf_charged_bytes: 0,
             pt_charged_bytes: 0,
-            // R171-CG1x0 FIX (SLICE-0): fresh AS — empty ledger, no inherited
+            // Fresh AS — empty ledger, no inherited
             // basis, authoritative (INVARIANT I' holds: 0 == 0 + 0).
             // Initialize with CoreProcess HeapClass for admission control
             pt_charged_frames: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
@@ -2862,7 +2862,7 @@ impl MmState {
             brk_in_progress: false,
             brk_grow_resv_lo: 0,
             brk_grow_resv_hi: 0,
-            // M0-7 item7 SLICE 4: no in-flight stack grow, sentinel floor (set at
+            // item7 SLICE 4: no in-flight stack grow, sentinel floor (set at
             // exec image-install commit / copied on fork), no grow reservation.
             stack_grow_pending_bytes: 0,
             stack_floor_committed: 0,
@@ -2890,7 +2890,7 @@ impl MmState {
         bump_fs_ctx_mutation_seq();
     }
 
-    /// M2-1 SLICE-4a: record `pt_frames` (the intermediate PT/PD frames a
+    /// Record `pt_frames` (the intermediate PT/PD frames a
     /// `map_to` / `map_page` call just built for an EAGER mapping) into this
     /// address space's frame-identity ledger and bump `pt_charged_bytes`,
     /// preserving INVARIANT I'
@@ -3131,7 +3131,7 @@ impl MmState {
         }
     }
 
-    /// R192-RES-2 + LEAD-ROLLBACK-PRUNE-LEDGER-1: account the page tables of a
+    /// + LEAD-ROLLBACK-PRUNE-LEDGER-1: account the page tables of a
     /// mapping that failed and was rolled back. Returns `(debit, charge)`: the
     /// caller uncharges `debit` and force-charges `charge` to the current cgroup
     /// under the same `Process -> MmState` hold, and frees `pruned` only after it
@@ -3170,12 +3170,12 @@ impl MmState {
         (debit, charge)
     }
 
-    /// M0-7 item7 SLICE 4: the PURE migration-atomic accounting commit for a
+    /// item7 SLICE 4: the PURE migration-atomic accounting commit for a
     /// successfully-mapped user-stack grow of `grow_size` DATA bytes that lowered
     /// the committed floor to `new_floor`. Called by `try_grow_user_stack` under
     /// the canonical `Process -> MmState` hold (so it lands atomically w.r.t. a
     /// cgroup migration, which snapshots `compute_cgroup_charged_bytes` under the
-    /// Process lock), and unit-tested directly by the SLICE-4 accounting
+    /// Process lock — R155-5), and unit-tested directly by the SLICE-4 accounting
     /// self-test.
     ///
     /// FA-04 FIX: the DATA moves from the transient `stack_grow_pending_bytes` lane
@@ -3198,7 +3198,7 @@ impl MmState {
         self.stack_grow_in_progress = false;
     }
 
-    /// Allocation-free commit for a synchronous stack #PF.
+    /// allocation-free commit for a synchronous stack #PF.
     ///
     /// The fault keeps `Process -> MmState` locked from cgroup selection through
     /// PTE publication, so no transient pending lane or deferred identity lookup
@@ -3476,7 +3476,7 @@ impl CloexecSet {
     }
 }
 
-/// GAP-5 slice 3 (step 1): file-descriptor table state of one fd table.
+/// (step 1): file-descriptor table state of one fd table.
 ///
 /// Grouped out of `Process` with no behaviour change: every access still goes
 /// through the owning PCB lock. See
@@ -3507,7 +3507,7 @@ pub struct FdState {
     /// from the installed-FD count so both invariants remain auditable at exit.
     pub(crate) fd_reservations_charged_count: u64,
 
-    /// J2-7: Running count of open file descriptors this process has charged to
+    /// Running count of open file descriptors this process has charged to
     /// its cgroup's `files.max` budget. Maintained in LOCKSTEP with every
     /// fd_table mutation (allocate_fd +1, remove_fd −1, apply_fd_cloexec −N,
     /// fork/clone batch = N, dup2/dup3 net delta) so it is the AUTHORITATIVE
@@ -3520,14 +3520,14 @@ pub struct FdState {
     /// last-reference teardown.
     pub fds_charged_count: u64,
 
-    /// GAP-5 slice 3 step 2: the cgroup every `files.max` charge held by this
+    /// step 2: the cgroup every `files.max` charge held by this
     /// table (installed plus reserved) is booked against. The charge follows
     /// the table, not the task, so a future shared table keeps one owner. It
     /// is re-pointed only through `Process::set_cgroup_id`, inside the same
     /// Process-locked transaction that migrates the charge.
     pub(crate) charge_cgroup: crate::cgroup::CgroupId,
 
-    /// GAP-5 slice 3 step 2: tasks holding this table. The task whose exit
+    /// step 2: tasks holding this table. The task whose exit
     /// drops it to zero closes the descriptors and returns the charge; the
     /// others leave the table to their siblings.
     owners: usize,
@@ -3541,7 +3541,7 @@ impl FdState {
             fd_reservations: [0; FD_RESERVATION_WORDS],
             fd_cloexec_reservations: [0; FD_RESERVATION_WORDS],
             fd_reservations_charged_count: 0,
-            fds_charged_count: 0, // J2-7: no fds charged at construction
+            fds_charged_count: 0, // No fds charged at construction
             charge_cgroup: 0,
             owners: 1,
         }
@@ -3557,7 +3557,7 @@ fn decrement_fd_cap(cap_table: &CapTable, desc: &dyn FileOps) {
     }
 }
 
-/// GAP-5 slice 3 step 3: one fd table behind its own leaf lock, held as
+/// step 3: one fd table behind its own leaf lock, held as
 /// `Process.files: Arc<FilesTable>`. Private to one task today: fork and
 /// clone give each child its own table (CLONE_FILES deep-copies until the
 /// share branch lands). Lock order: PCB lock -> files lock -> cap-table leaf;
@@ -3627,7 +3627,7 @@ impl Default for FilesTable {
     }
 }
 
-/// GAP-5 slice 3 step 3: a descriptor borrowed from a locked fd table. It
+/// step 3: a descriptor borrowed from a locked fd table. It
 /// holds the table lock until dropped.
 pub struct FdRef<'a> {
     _files: spin::MutexGuard<'a, FdState>,
@@ -3644,7 +3644,7 @@ impl core::ops::Deref for FdRef<'_> {
     }
 }
 
-/// GAP-5 slice 3 step 3: fd-table operations. They run under the table's
+/// step 3: fd-table operations. They run under the table's
 /// own lock (`FilesTable::lock`), so a table shared by several tasks is
 /// updated atomically; per-task inputs (the RLIMIT_NOFILE bound, the
 /// capability table) are passed in by the `Process` wrappers.
@@ -3656,7 +3656,7 @@ impl FdState {
     ///
     /// 成功返回分配的 fd；失败（fd 上限 / `files.max` 拒绝）返回 `Err(desc)`。
     ///
-    /// # (D2-FD-DROP-UNDER-LOCK)
+    /// # R170-6 FIX
     ///
     /// On failure the un-installed object is handed BACK to the caller instead
     /// of being dropped inside this `&mut self` (Process-lock-held) scope —
@@ -3976,7 +3976,7 @@ impl FdState {
     /// SECURITY: 防止敏感句柄（如设备、管道）泄漏到 exec 后的新程序。
     /// 这是 POSIX close-on-exec 语义的实现。
     ///
-    /// # (HIGH, lock inversion): drop CLOEXEC FDs OUTSIDE the lock
+    /// # R169-4 FIX (HIGH, lock inversion): drop CLOEXEC FDs OUTSIDE the lock
     ///
     /// This runs with the Process lock held. The previous version dropped each
     /// removed `FileDescriptor` INLINE (`fd_table.remove(&fd).is_some()`), so a
@@ -3985,7 +3985,7 @@ impl FdState {
     /// `uncharge_port_cgroup` (L5 `CGROUP_REGISTRY`). That is exactly the
     /// Process→foreign-PCB lock inversion that
     /// `replace_fd_charged` was written to avoid, plus an L5-under-Process-lock
-    /// acquire (D1-CGROUP-IRQ-L5). Two concurrent execs each closing a socket
+    /// acquire. Two concurrent execs each closing a socket
     /// that wakes the other could ABBA-deadlock.
     ///
     /// Drains the close-on-exec descriptors into the caller-provided `removed`
@@ -4423,7 +4423,7 @@ impl FdState {
     }
 }
 
-/// GAP-5 slice 4 G1: state shared by every task of one thread group. The `Arc`
+/// State shared by every task of one thread group. The `Arc`
 /// identity is the group identity: a tgid is a reusable number.
 #[derive(Debug)]
 pub struct ThreadGroup {
@@ -4431,7 +4431,7 @@ pub struct ThreadGroup {
     /// share an aggregate ceiling. Fork/clone inherit that host principal;
     /// exec and user-namespace changes retain it. Charges pin both after exit.
     pub heap_owner: Arc<mm::heap_admission::HeapOwner>,
-    /// Set by exit_group before sibling marking begins;
+    /// Set by exit_group() before sibling marking begins;
     /// sys_clone(CLONE_THREAD) refuses while it is set.
     pub exiting: AtomicBool,
     /// The leader is killing the other members before exec. Unlike `exiting`
@@ -4932,7 +4932,7 @@ pub struct Process {
     /// 线程组ID（主线程时等于 pid，子线程时等于主线程的 pid）
     pub tgid: ProcessId,
 
-    /// GAP-5 slice 4 G5: the thread group's id in the shared PID namespace,
+    /// The thread group's id in the shared PID namespace,
     /// cached when a CLONE_THREAD task is created (the leader's namespace
     /// mapping is removed when the leader exits). 0 for a group leader, which
     /// translates its own pid instead.
@@ -4968,7 +4968,7 @@ pub struct Process {
     // ──────────────────────────────────────────────────────────────────────
     // M0 item 5 (sub-slice 1a): user signal-handler delivery state.
     //
-    // GAP-5 slice 1: the disposition table is an explicit shared handle
+    // The disposition table is an explicit shared handle
     // (`Arc<SignalTable>`, shared under CLONE_SIGHAND, deep-copied by fork).
     // Lock order PCB -> SignalTable (leaf); IRQ delivery only try-locks it.
     // The blocked mask, pending set and handler scratch state stay PER TASK.
@@ -5011,7 +5011,7 @@ pub struct Process {
     /// this Mutex-guarded struct could not be read lock-free anyway.)
     pub in_signal_handler: bool,
 
-    /// M0-6 poll/select (ppoll/pselect6 TIF_RESTORE_SIGMASK analog): when a
+    /// poll/select (ppoll/pselect6 TIF_RESTORE_SIGMASK analog): when a
     /// ppoll/pselect6 with a temporary signal mask is interrupted by a signal that
     /// is deliverable ONLY under the caller's ORIGINAL mask, the temporary mask is
     /// LEFT installed (so the just-woken signal is delivered under it at the
@@ -5024,7 +5024,7 @@ pub struct Process {
     /// `saved_blocked`.
     pub poll_restore_blocked: Option<u64>,
 
-    /// Per-task alternate signal stack (`sigaltstack(2)`). Inherited on
+    /// per-task alternate signal stack (`sigaltstack(2)`). Inherited on
     /// `fork`, disabled on `clone(CLONE_VM)` (without `CLONE_VFORK`) and `execve`.
     pub sigaltstack: crate::signal::SigAltStack,
 
@@ -5172,14 +5172,14 @@ pub struct Process {
     pub sched_util_min: u32,
     pub sched_util_max: u32,
 
-    /// E.4 Priority Inheritance: 未应用 PI 的动态优先级基线
+    /// Priority Inheritance: 未应用 PI 的动态优先级基线
     ///
     /// When priority inheritance is active, `dynamic_priority` becomes the effective
     /// priority (min of base and all PI boosts). This field stores the original
     /// priority before any PI modifications were applied.
     pub base_dynamic_priority: Priority,
 
-    /// E.4 Priority Inheritance: 当前的 futex PI 捐赠 (key -> 最高等待者优先级)
+    /// Priority Inheritance: 当前的 futex PI 捐赠 (key -> 最高等待者优先级)
     ///
     /// When this task holds a futex and high-priority waiters are blocked on it,
     /// those waiters' priorities are recorded here. The effective priority is
@@ -5192,7 +5192,7 @@ pub struct Process {
     /// this spare slot, making robust-owner handoff/exit propagation allocation-free.
     pub pi_boost_reservation: Option<FutexKey>,
 
-    /// E.4 Priority Inheritance: 如果阻塞在 futex 上，记录等待的 futex key
+    /// Priority Inheritance: 如果阻塞在 futex 上，记录等待的 futex key
     ///
     /// Used for transitive priority inheritance: if A waits on B, and B waits on C,
     /// then A's priority should propagate through to C.
@@ -5234,7 +5234,7 @@ pub struct Process {
     /// 内存空间（页表基址）
     pub memory_space: usize,
 
-    /// H.3 KPTI: 用户页表根（user CR3 / 用户 PML4 物理地址）
+    /// KPTI: 用户页表根（user CR3 / 用户 PML4 物理地址）
     ///
     /// When KPTI dual page tables are active:
     /// - `memory_space` serves as the **kernel CR3** (full kernel + user mappings)
@@ -5250,12 +5250,12 @@ pub struct Process {
     /// deallocated (no recursion into shared sub-tables).
     pub user_memory_space: usize,
 
-    /// D3-ARC-MM-SHARED: Shared virtual memory metadata.
+    /// Shared virtual memory metadata.
     /// Under CLONE_VM, siblings share the same Arc. Under fork, each gets a clone.
     /// Lock ordering: Process → MmState (never reverse).
     pub mm: Arc<OwnerCpuMutex<MmState>>,
 
-    /// GAP-5 slice 3: this task's fd table behind its own leaf lock. Private
+    /// This task's fd table behind its own leaf lock. Private
     /// today (fork and clone give the child its own table); a CLONE_FILES
     /// share branch would hand siblings the same `Arc`.
     pub files: Arc<FilesTable>,
@@ -5285,7 +5285,7 @@ pub struct Process {
     /// 退出码
     pub exit_code: Option<i32>,
 
-    /// R153-3 FIX / GAP-5 slice 4 G1: state shared with CLONE_THREAD siblings.
+    /// State shared with CLONE_THREAD siblings.
     ///
     /// `exiting` is set by exit_group() before sibling marking begins;
     /// sys_clone(CLONE_THREAD) checks it so no new thread is created during
@@ -5293,25 +5293,25 @@ pub struct Process {
     /// reaping.
     pub thread_group: Arc<ThreadGroup>,
 
-    /// GAP-5 slice 4 G2: this task's fatal outcome (fatal default signal, user
+    /// This task's fatal outcome (fatal default signal, user
     /// fault, seccomp kill, OOM) ends its whole thread group. Set under this
     /// PCB's lock by the poster; `terminate_process` (process context) marks
     /// the other members. Plain `exit` and exit_group siblings leave it clear.
     pub(crate) group_fatal: bool,
-    /// GAP-5 G8: this task still counts in its group's live members; cleared
+    /// G8: this task still counts in its group's live members; cleared
     /// exactly once when it begins exiting (or is rolled back unscheduled).
     pub(crate) group_live: bool,
-    /// GAP-5 G8: a waiter has claimed this zombie for reaping. Several threads
+    /// G8: a waiter has claimed this zombie for reaping. Several threads
     /// of the parent's group may wait at once; exactly one reports and reaps.
     pub(crate) wait_claimed: AtomicBool,
-    /// GAP-5 exec step 2: an exec a non-leader handed to this group leader.
+    /// exec step 2: an exec a non-leader handed to this group leader.
     /// Stored and taken only on the leader; see `publish_exec_handoff`.
     pub(crate) exec_handoff: Option<Box<ExecHandoff>>,
-    /// GAP-5 G7: process-directed signals this task moved out of the group set
+    /// G7: process-directed signals this task moved out of the group set
     /// (`claim_pending`) that are still in its own set. They go back to the
     /// group if this task exits or blocks them before delivering them.
     pub(crate) group_claimed: u64,
-    /// GAP-5 G7: the group signals this task was chosen to act on (Linux sets
+    /// G7: the group signals this task was chosen to act on (Linux sets
     /// TIF_SIGPENDING on the chosen thread only; one bit per signal here, so
     /// a choice for one signal never interrupts a wait for another). Only
     /// these group signals interrupt its waits; any member still takes any
@@ -5507,7 +5507,7 @@ pub struct Process {
     /// limits based on this membership.
     pub cgroup_id: crate::cgroup::CgroupId,
 
-    /// R171 M2-1 SLICE-1 FIX: true while this task is inside `sys_exec` between the
+    /// True while this task is inside `sys_exec` between the
     /// cgroup snapshot (`exec_cgroup_id` captured under the Process lock) and the
     /// commit/rollback. `sys_exec` HARD-charges the new image's memory to that
     /// snapshot cgroup inside `load_elf` with the Process lock DROPPED (lock-ordering
@@ -5527,7 +5527,7 @@ pub struct Process {
     /// and `exe_path` are all installed and `publish_ready_at()` commits it.
     pub procfs_unpublished: bool,
 
-    /// Contention-deferred CPU-quota debt (ns) not yet landed on
+    /// contention-deferred CPU-quota debt (ns) not yet landed on
     /// `cpu_quota_debt_cgid`'s quota windows. `on_clock_tick` folds TICK_NS in
     /// here when `charge_cpu_quota` returns `ContentionDeferred` (which
     /// guarantees NOTHING was accumulated) and passes `TICK_NS + debt` on the
@@ -5598,7 +5598,7 @@ pub struct Process {
     /// Unregistered on process termination.
     pub watchdog_handle: Option<WatchdogHandle>,
 
-    /// Exactly-once heavy-teardown CLAIM. The IRQ-deferred kill path
+    /// exactly-once heavy-teardown CLAIM. The IRQ-deferred kill path
     /// may pre-set `state = Zombie` (to mark the halted task non-runnable) BEFORE
     /// the deferred `terminate_process` runs, so `state` can no longer be the
     /// teardown-skip arbiter (doing so skipped teardown entirely — the R169-9
@@ -5615,7 +5615,7 @@ pub struct Process {
     /// / futex / FPU-owner / watchdog), which would strand those charges (BREAK #1).
     pub teardown_done: core::sync::atomic::AtomicBool,
 
-    /// M4-1b: per-PCB socket-wait timeout marker (replaces the global heap
+    /// per-PCB socket-wait timeout marker (replaces the global heap
     /// `SocketWaiters.timed_out: BTreeMap` whose `insert` allocated a node in
     /// TIMER-IRQ context — the R151-5 deadlock class). Packed encoding:
     /// `0` == no marker; otherwise `(generation << 1) | 1` (low tag bit makes 0
@@ -5631,7 +5631,7 @@ pub struct Process {
     /// shifted out) — unreachable within a sub-tick consume window.
     pub socket_timeout_marker: AtomicU64,
 
-    /// M4-1b: per-PCB WaitQueue timeout marker — twin of `socket_timeout_marker`
+    /// per-PCB WaitQueue timeout marker — twin of `socket_timeout_marker`
     /// for the `ipc::sync::WaitQueue` path (replaces the per-queue heap
     /// `WaitQueue.timed_out: Mutex<BTreeMap>` whose IRQ `insert` allocated). A
     /// SEPARATE field because the two subsystems own INDEPENDENT, non-comparable
@@ -5653,7 +5653,7 @@ pub struct Process {
     /// is the synchronizing edge).
     pub active_wait_seq: AtomicU64,
 
-    /// R172-03 FIX (CONTEXT-SAVE-COMPLETE): a lock-free "this task's `context` is not
+    /// A lock-free "this task's `context` is not
     /// yet durable / its kernel stack may still be aliased by an in-flight switch"
     /// gate, composed AND with `state == Ready` by EVERY scheduler claimant
     /// (`select_next_locked` / `steal_one` / `select_next_process` / `pop_ready_process`).
@@ -5666,7 +5666,7 @@ pub struct Process {
     /// kernel stack. Accessed lock-free via the PCB's stable address (same discipline as
     /// the timeout markers above), so concurrent readers never need the proc lock.
     pub on_cpu: AtomicBool,
-    /// Finish-task-switch is clearing `on_cpu` and completing the
+    /// finish-task-switch is clearing `on_cpu` and completing the
     /// corresponding parent wake. Reapers must wait until this handoff clears.
     pub switch_reap_pending: AtomicBool,
 
@@ -5989,7 +5989,7 @@ impl Process {
         }
     }
 
-    /// RF180-40 executable proof for the outer process Arc's exact accounting
+    /// executable proof for the outer process Arc's exact accounting
     /// lifetime. The PCB payload and every payload-owned allocation disappear
     /// with the last strong reference, but a procfs-style Weak must keep the Arc
     /// control block and its independent charge live until that Weak is dropped.
@@ -6027,7 +6027,7 @@ impl Process {
         );
     }
 
-    /// RF186 review-fix regression for the opaque capability-table broker.
+    /// review-fix regression for the opaque capability-table broker.
     /// Both fixtures remain private and unpublished. A table authority from a
     /// different PCB and an authorization token from a different credential
     /// identity must each fail before LSM mediation or slot reservation.
@@ -6414,12 +6414,12 @@ impl Process {
         addr_of_mut!((*dst).saved_frame_ptr).write(0);
         addr_of_mut!((*dst).saved_frame_owner).write(0);
         addr_of_mut!((*dst).in_signal_handler).write(false);
-        // M0-6 poll/select: no pending ppoll/pselect6 sigmask restore at birth.
+        // poll/select: no pending ppoll/pselect6 sigmask restore at birth.
         addr_of_mut!((*dst).poll_restore_blocked).write(None);
         // Alternate signal stack disabled and RT queue empty at birth.
         addr_of_mut!((*dst).sigaltstack).write(crate::signal::SigAltStack::disabled());
         addr_of_mut!((*dst).rt_sigqueue).write(crate::signal::RtSigQueue::new());
-        // Ptrace state starts detached/clean.
+        // ptrace state starts detached/clean.
         addr_of_mut!((*dst).tracer_pid).write(None);
         addr_of_mut!((*dst).tracer_generation).write(0);
         addr_of_mut!((*dst).ptrace_privileged_attach).write(false);
@@ -6460,15 +6460,15 @@ impl Process {
         addr_of_mut!((*dst).ptrace_exit_reports).write(AdmittedVec::new(HeapClass::CoreProcess));
         addr_of_mut!((*dst).priority).write(priority);
         addr_of_mut!((*dst).dynamic_priority).write(priority);
-        addr_of_mut!((*dst).base_dynamic_priority).write(priority); // E.4 PI: starts same as dynamic_priority
-        addr_of_mut!((*dst).socket_timeout_marker).write(AtomicU64::new(0)); // M4-1b: born-clean
-        addr_of_mut!((*dst).wq_timeout_marker).write(AtomicU64::new(0)); // M4-1b: born-clean
-        addr_of_mut!((*dst).active_wait_seq).write(AtomicU64::new(0)); // Born-clean
+        addr_of_mut!((*dst).base_dynamic_priority).write(priority); // PI: starts same as dynamic_priority
+        addr_of_mut!((*dst).socket_timeout_marker).write(AtomicU64::new(0)); // born-clean
+        addr_of_mut!((*dst).wq_timeout_marker).write(AtomicU64::new(0)); // born-clean
+        addr_of_mut!((*dst).active_wait_seq).write(AtomicU64::new(0)); // born-clean
         addr_of_mut!((*dst).on_cpu).write(AtomicBool::new(false)); // Born off-CPU
         addr_of_mut!((*dst).switch_reap_pending).write(AtomicBool::new(false));
         addr_of_mut!((*dst).pi_boosts).write(crate::fallible_map::FallibleOrderedMap::new());
         addr_of_mut!((*dst).pi_boost_reservation).write(None);
-        addr_of_mut!((*dst).waiting_on_futex).write(None); // E.4 PI: not waiting on any futex
+        addr_of_mut!((*dst).waiting_on_futex).write(None); // PI: not waiting on any futex
         addr_of_mut!((*dst).time_slice).write(calculate_time_slice(priority));
         Context::init_in_place(addr_of_mut!((*dst).context));
         addr_of_mut!((*dst).fpu_used).write(false); // Lazy FPU: process hasn't used FPU yet
@@ -6486,7 +6486,7 @@ impl Process {
 
         addr_of_mut!((*dst).cap_table).write(cap_table);
         addr_of_mut!((*dst).exit_code).write(None);
-        // Bind default PGID/SID to `pid` (fork overwrites with parent's PGID/SID).
+        // bind default PGID/SID to `pid` (fork overwrites with parent's PGID/SID).
         thread_group.init_job_control(pid);
         if pid == 1 {
             thread_group.set_has_ctty(true);
@@ -6542,31 +6542,31 @@ impl Process {
         addr_of_mut!((*dst).rseq_len).write(0);
         addr_of_mut!((*dst).rseq_sig).write(0);
         addr_of_mut!((*dst).rseq_last_cpu).write(u32::MAX);
-        // F.1: PID namespace - default to root namespace
+        // PID namespace - default to root namespace
         addr_of_mut!((*dst).pid_ns_chain).write(AdmittedVec::new(HeapClass::CoreProcess));
         addr_of_mut!((*dst).exit_pid_identity)
             .write(crate::pid_namespace::ExitPidIdentity::empty());
         addr_of_mut!((*dst).pid_ns_for_children)
             .write(crate::pid_namespace::ROOT_PID_NAMESPACE.clone());
-        // F.1: Mount namespace - default to root mount namespace
+        // Mount namespace - default to root mount namespace
         addr_of_mut!((*dst).mount_ns).write(crate::mount_namespace::ROOT_MNT_NAMESPACE.clone());
         addr_of_mut!((*dst).mount_ns_for_children)
             .write(crate::mount_namespace::ROOT_MNT_NAMESPACE.clone());
-        // F.1: IPC namespace - default to root IPC namespace
+        // IPC namespace - default to root IPC namespace
         addr_of_mut!((*dst).ipc_ns).write(crate::ipc_namespace::ROOT_IPC_NAMESPACE.clone());
         addr_of_mut!((*dst).ipc_ns_for_children)
             .write(crate::ipc_namespace::ROOT_IPC_NAMESPACE.clone());
-        // F.1: Network namespace - default to root network namespace
+        // Network namespace - default to root network namespace
         addr_of_mut!((*dst).net_ns).write(crate::net_namespace::ROOT_NET_NAMESPACE.clone());
         addr_of_mut!((*dst).net_ns_for_children)
             .write(crate::net_namespace::ROOT_NET_NAMESPACE.clone());
-        // F.1: User namespace - default to root user namespace
+        // User namespace - default to root user namespace
         addr_of_mut!((*dst).user_ns).write(crate::user_namespace::ROOT_USER_NAMESPACE.clone());
         addr_of_mut!((*dst).user_ns_for_children)
             .write(crate::user_namespace::ROOT_USER_NAMESPACE.clone());
-        // F.2: Cgroup v2 - default to root cgroup
+        // Cgroup v2 - default to root cgroup
         addr_of_mut!((*dst).cgroup_id).write(0);
-        // R171 M2-1 SLICE-1: not mid-exec at construction.
+        // Not mid-exec at construction.
         addr_of_mut!((*dst).exec_in_progress).write(false);
         addr_of_mut!((*dst).procfs_unpublished).write(false);
         // Seccomp/Pledge 沙箱 (默认无限制)
@@ -6577,14 +6577,14 @@ impl Process {
         addr_of_mut!((*dst).ioprio).write(0);
         addr_of_mut!((*dst).numa_mempolicy).write(0);
         addr_of_mut!((*dst).session_keyring).write(0);
-        // Seccomp 安装状态标志
+        // seccomp 安装状态标志
         addr_of_mut!((*dst).seccomp_installing).write(false);
         // Issue #109 §4.1: no seccomp/pledge filters installed at birth.
         addr_of_mut!((*dst).has_seccomp_or_pledge).write(AtomicBool::new(false));
         addr_of_mut!((*dst).spec_ctrl_flags).write(core::sync::atomic::AtomicU8::new(0));
         // No committed filter installations at process birth.
         addr_of_mut!((*dst).seccomp_generation).write(0);
-        // G.1: Watchdog not registered until process starts running
+        // Watchdog not registered until process starts running
         addr_of_mut!((*dst).watchdog_handle).write(None);
         // Teardown bookkeeping starts unclaimed / not-done.
         addr_of_mut!((*dst).teardown_claimed).write(core::sync::atomic::AtomicBool::new(false));
@@ -6750,7 +6750,7 @@ impl Process {
 
     /// 获取指定 fd 对应的描述符引用
     ///
-    /// GAP-5 slice 3: the returned `FdRef` holds the fd-table lock. Use it and
+    /// The returned `FdRef` holds the fd-table lock. Use it and
     /// drop it before calling any other fd method on this task (the lock is
     /// not reentrant); clone the descriptor (`try_clone_box`) to keep it.
     pub fn get_fd(&self, fd: i32) -> Option<FdRef<'_>> {
@@ -6814,7 +6814,7 @@ impl Process {
     /// cap::Pipe/RegularFile = ids since U.S2-SLICE-3 — enforced by the
     /// CRITICAL-5 plain-data rule). CAUTION: if CapObject ever carries a Drop
     /// that re-locks (FileOps-like), the revoke must move outside the Process
-    /// lock (class).
+    /// lock (R154-3/R169-4 class).
     pub(crate) fn decrement_fd_cap(&self, desc: &dyn FileOps) {
         decrement_fd_cap(&self.cap_table, desc)
     }
@@ -7090,7 +7090,7 @@ impl Process {
             .take_cloexec_fds_into(removed, &self.cap_table)
     }
 
-    /// J2-7: Install `desc` at a caller-chosen `fd` (dup2/dup3 semantics),
+    /// Install `desc` at a caller-chosen `fd` (dup2/dup3 semantics),
     /// replacing any existing entry, with NET-AWARE, FAIL-CLOSED per-cgroup FD
     /// accounting:
     /// - Empty slot → net +1: charge the budget BEFORE mutating; on over-budget
@@ -7099,7 +7099,7 @@ impl Process {
     ///   so no charge/uncharge occurs and the operation can never fail on budget.
     ///
     /// Returns the displaced `FileDescriptor` (if any) so the caller can drop it
-    /// OUTSIDE the Process lock (socket destructors re-lock other PCBs).
+    /// OUTSIDE the Process lock (R155-3: socket destructors re-lock other PCBs).
     /// CLOEXEC on the target fd is cleared (the dup copy is not close-on-exec
     /// unless dup3's O_CLOEXEC sets it afterwards).
     pub fn replace_fd_charged(
@@ -7137,21 +7137,21 @@ impl Process {
 
     /// 重置时间片
     ///
-    /// F.2: Now factors in cgroup cpu_weight for resource governance.
+    /// Now factors in cgroup cpu_weight for resource governance.
     pub fn reset_time_slice(&mut self) {
         self.time_slice = calculate_time_slice_with_cgroup(self.dynamic_priority, self.cgroup_id);
     }
 
     // ========================================================================
-    // E.4 Priority Inheritance (PI) Methods
+    // Priority Inheritance (PI) Methods
     // ========================================================================
 
-    /// E.4 PI: 重新计算包含 PI 的有效优先级
+    /// PI: 重新计算包含 PI 的有效优先级
     ///
     /// `dynamic_priority` = min(base_dynamic_priority, min(all pi_boosts))
     /// Returns true if the effective priority changed.
     ///
-    /// F.2: Now factors in cgroup cpu_weight when recalculating time slice.
+    /// Now factors in cgroup cpu_weight when recalculating time slice.
     pub fn recompute_effective_priority(&mut self) -> bool {
         let inherited = self.pi_boosts.values().min().copied();
         let base = self.base_dynamic_priority;
@@ -7166,7 +7166,7 @@ impl Process {
         }
     }
 
-    /// E.4 PI: Get the current effective priority (read-only accessor).
+    /// PI: Get the current effective priority (read-only accessor).
     ///
     /// Returns the current `dynamic_priority`, which is the effective priority
     /// after considering both base priority and any active PI boosts.
@@ -7247,12 +7247,12 @@ impl Process {
         }
     }
 
-    /// E.4 PI: 记录 / 清除当前等待的 futex（用于链式 PI）
+    /// PI: 记录 / 清除当前等待的 futex（用于链式 PI）
     pub fn set_waiting_on_futex(&mut self, key: Option<FutexKey>) {
         self.waiting_on_futex = key;
     }
 
-    /// E.4 PI: 获取当前等待的 futex key（用于链式 PI）
+    /// PI: 获取当前等待的 futex key（用于链式 PI）
     pub fn get_waiting_on_futex(&self) -> Option<FutexKey> {
         self.waiting_on_futex
     }
@@ -7263,7 +7263,7 @@ impl Process {
 
     /// 更新动态优先级（用于公平调度）
     ///
-    /// E.4 PI: Now operates on base_dynamic_priority and recomputes effective.
+    /// PI: Now operates on base_dynamic_priority and recomputes effective.
     pub fn update_dynamic_priority(&mut self) {
         // 简单的优先级提升策略
         if self.base_dynamic_priority > 0 {
@@ -7274,7 +7274,7 @@ impl Process {
 
     /// 降低动态优先级（惩罚CPU密集型进程）
     ///
-    /// E.4 PI: Now operates on base_dynamic_priority and recomputes effective.
+    /// PI: Now operates on base_dynamic_priority and recomputes effective.
     pub fn decrease_dynamic_priority(&mut self) {
         if self.base_dynamic_priority < 139 {
             self.base_dynamic_priority += 1;
@@ -7298,13 +7298,13 @@ impl Process {
     /// 即使低优先级进程被高优先级进程持续抢占，经过足够长的等待时间后，
     /// 其优先级会被逐渐提升直到获得运行机会。
     ///
-    /// # FIX: Priority Boost Cap
+    /// # R66-4 FIX: Priority Boost Cap
     ///
     /// Previously, dynamic_priority could be boosted below static priority,
     /// allowing low-priority processes to gain higher priority than intended.
     /// Now capped at static priority to prevent priority inversion abuse.
     ///
-    /// # PI: Updated for priority inheritance
+    /// # E.4 PI: Updated for priority inheritance
     ///
     /// Now operates on base_dynamic_priority and recomputes effective priority.
     pub fn check_and_boost_starved(&mut self) {
@@ -7334,7 +7334,7 @@ impl Process {
     /// are part of runnable readiness, so resuming a Ready-but-stopped task or
     /// preempting a Ready-marked on-CPU task starts a new epoch as well.
     ///
-    /// Every wake ends here, so this is where a task that is off its
+    /// C3 (#90): every wake ends here, so this is where a task that is off its
     /// CPU is published to the work-stealing hint: the state is written, and
     /// the caller still holds this PCB's lock. A task that is still on a CPU
     /// cannot be stolen; it is published when it releases the CPU.
@@ -7478,7 +7478,7 @@ impl Process {
 
     /// 恢复静态优先级
     ///
-    /// E.4 PI: Now resets base_dynamic_priority and recomputes effective priority.
+    /// PI: Now resets base_dynamic_priority and recomputes effective priority.
     pub fn restore_static_priority(&mut self) {
         self.base_dynamic_priority = self.priority;
         self.recompute_effective_priority();
@@ -7494,7 +7494,7 @@ impl Process {
     /// Try to read credentials without exposing a writable credential lock to
     /// callers or yielding while the caller holds this PCB lock.
     ///
-    /// Mutation is intentionally confined to this module's
+    /// review-fix: mutation is intentionally confined to this module's
     /// generation-publishing transaction, so no caller can change credentials
     /// while bypassing the shared generation counter.
     #[inline]
@@ -7716,7 +7716,7 @@ impl Process {
     }
 
     #[inline]
-    /// GAP-5 (review D4): return the payload-charge share of an object this task
+    /// (review D4): return the payload-charge share of an object this task
     /// allocated and then gave up for its creator's shared one (`drop_displaced`).
     pub(crate) fn release_displaced_charge(&mut self, bytes: usize) {
         if bytes == 0 {
@@ -7729,13 +7729,13 @@ impl Process {
         }
     }
 
-    /// GAP-5 G7: the pending set this task can act on: its own (thread-directed)
+    /// G7: the pending set this task can act on: its own (thread-directed)
     /// signals plus its group's process-directed ones.
     pub fn pending_bits(&self) -> u64 {
         self.pending_signals.bits() | self.thread_group.shared_pending()
     }
 
-    /// GAP-5 G7: make sure this task holds `signal` in its own set before acting
+    /// G7: make sure this task holds `signal` in its own set before acting
     /// on it. A signal only in the group set is moved here atomically, so of
     /// several members that selected it exactly one gets it. Returns false when
     /// another member already took it.
@@ -7778,7 +7778,7 @@ impl Process {
             .unwrap_or_else(|| crate::signal::SigInfo::default_for(signal))
     }
 
-    /// GAP-5 G7: drop `signal` from this task's own set and its group's set.
+    /// G7: drop `signal` from this task's own set and its group's set.
     pub(crate) fn discard_pending(&mut self, signal: crate::signal::Signal) {
         self.rt_sigqueue.remove_all(signal);
         self.pending_signals.clear(signal);
@@ -7786,13 +7786,13 @@ impl Process {
         self.thread_group.discard_shared_signal(signal);
     }
 
-    /// GAP-5 G7: the pending set that interrupts this task's waits: its own
+    /// G7: the pending set that interrupts this task's waits: its own
     /// signals, plus the group signals it is the member chosen for.
     pub fn wait_pending_bits(&self) -> u64 {
         self.pending_signals.bits() | (self.thread_group.shared_pending() & self.shared_chosen)
     }
 
-    /// GAP-5 G7 + N2.6a: this task delivered or consumed ONE instance of `signal`.
+    /// G7 + N2.6a: this task delivered or consumed ONE instance of `signal`.
     /// Returns its `SigInfo`. If additional queued instances of `signal` remain
     /// in `rt_sigqueue` (RT signals 32..=64), keeps the pending bit set for the
     /// next delivery in FIFO order.
@@ -8001,7 +8001,7 @@ impl Process {
         }
     }
 
-    /// GAP-5 G7 (review D3, Linux `recalc_sigpending` with
+    /// G7 (review D3, Linux `recalc_sigpending` with
     /// `retarget_shared_pending`): run after this task's mask or handler state
     /// changed. Claimed group signals it now blocks go back to the group, and
     /// it stays chosen only for group signals it can take now: unblocked ones,
@@ -8030,7 +8030,7 @@ impl Process {
         returned != 0 || given_up != 0
     }
 
-    /// GAP-5 G7 (review D3): put claimed-but-undelivered group signals in
+    /// G7 (review D3): put claimed-but-undelivered group signals in
     /// `mask` back into the group set. Returns the bits moved.
     pub(crate) fn return_claimed_signals(&mut self, mask: u64) -> u64 {
         let back = self.pending_signals.bits() & self.group_claimed & mask;
@@ -8118,7 +8118,7 @@ impl Process {
     }
 }
 
-/// RF178-33 executable probe for scheduler wait-lifecycle accounting.
+/// executable probe for scheduler wait-lifecycle accounting.
 ///
 /// Uses injected ticks so a green boot cannot hide epoch drift behind timing.
 pub fn run_ready_aging_self_test() {
@@ -8210,7 +8210,7 @@ pub fn run_ready_aging_self_test() {
     assert_eq!(proc.wait_ticks, 50);
 }
 
-/// R180-23 executable probe: a migration snapshot must include FD charges
+/// executable probe: a migration snapshot must include FD charges
 /// owned by in-flight open reservations as well as installed descriptors.
 pub fn run_fd_charge_migration_self_test() {
     let mut proc = Process::new(0x180_2301, 1, String::from("r180-23-fd-migration"), 120);
@@ -8420,7 +8420,7 @@ fn calculate_time_slice(priority: Priority) -> u32 {
     }
 }
 
-/// F.2: 根据优先级和 cgroup cpu_weight 计算时间片
+/// 根据优先级和 cgroup cpu_weight 计算时间片
 ///
 /// Scales base time slice by cgroup weight:
 /// - weight=100 (default): no change
@@ -8491,7 +8491,7 @@ pub(crate) fn note_process_table_remove_locked() {
 lazy_static::lazy_static! {
     pub static ref PROCESS_TABLE: OwnerCpuRwLock<AdmittedVec<Option<ProcessArc>>> =
         OwnerCpuRwLock::new(AdmittedVec::new(HeapClass::CoreProcess));
-    /// H.3 KPTI: Per-CPU CR3 update callback (bridges kernel_core → arch)
+    /// KPTI: Per-CPU CR3 update callback (bridges kernel_core → arch)
     /// 缓存引导时的 CR3 值，用于内核进程或 memory_space == 0 的情况
     static ref BOOT_CR3: (PhysFrame<Size4KiB>, Cr3Flags) = Cr3::read();
 }
@@ -8506,11 +8506,11 @@ static ROBUST_FUTEX_CLEANUP: spin::Once<RobustFutexCleanupCallback> = spin::Once
 static SCHEDULER_ADMISSION: spin::Once<SchedulerAdmissionCallbacks> = spin::Once::new();
 /// Futex 唤醒回调（用于 clear_child_tid）
 static FUTEX_WAKE: spin::Once<FutexWakeCallback> = spin::Once::new();
-/// GAP-5 futex parity (review F7): exec's futex key-space drop.
+/// futex parity (review F7): exec's futex key-space drop.
 static FUTEX_EXEC: spin::Once<FutexExecCallback> = spin::Once::new();
-/// E.5 Cpuset: Task joined callback (for fork/clone)
+/// Cpuset: Task joined callback (for fork/clone)
 static CPUSET_TASK_JOINED: spin::Once<CpusetTaskJoinedCallback> = spin::Once::new();
-/// E.5 Cpuset: Task left callback (for process exit)
+/// Cpuset: Task left callback (for process exit)
 static CPUSET_TASK_LEFT: spin::Once<CpusetTaskLeftCallback> = spin::Once::new();
 
 /// Issue #109 §4.2: lock-free cached physical address of the boot PML4 root.
@@ -8557,7 +8557,7 @@ pub(crate) fn reclaim_empty_process_table(
     }
 }
 
-/// RF180-44 executable proof that process-table backing retirement is split
+/// executable proof that process-table backing retirement is split
 /// into an allocation-free locked phase and an out-of-lock destruction phase.
 pub fn run_process_table_retirement_self_test() {
     let before = mm::heap_class_snapshot(HeapClass::CoreProcess);
@@ -8598,7 +8598,7 @@ pub fn run_process_table_retirement_self_test() {
     );
 }
 
-/// D2-ARC: self-test for the ProcessRegistryTransaction API. Every enforcement leg
+/// self-test for the ProcessRegistryTransaction API. Every enforcement leg
 /// runs against a PRIVATE table fixture (never the global PROCESS_TABLE), then one
 /// read-only graceful-skip probe of the live table. RF180-40/44 discipline: the
 /// CoreProcess heap-class charge is asserted to restore EXACTLY after the fixture
@@ -8922,7 +8922,7 @@ fn current_kcov_slot(cpu_id: usize) -> Option<&'static AtomicPtr<Mutex<coverage:
     CURRENT_KCOV_BUFFER.get(cpu_id)
 }
 
-/// M4-1 (force-init): pre-allocate the `CURRENT_PID` per-CPU slab in process context
+/// (force-init): pre-allocate the `CURRENT_PID` per-CPU slab in process context
 /// before IRQs are enabled. `current_pid()` is called from the raw timer ISR
 /// (arch/interrupts.rs) BEFORE `on_scheduler_tick`; without this the first AP timer IRQ
 /// would lazily `Box::new_uninit_slice` the CpuLocal slab while the heap lock may be
@@ -8930,7 +8930,7 @@ fn current_kcov_slot(cpu_id: usize) -> Option<&'static AtomicPtr<Mutex<coverage:
 /// the single global `Once` covers every CPU.
 pub fn force_init_current_pid() {}
 
-/// R106-11: Next PID allocation hint for circular scan.
+/// Next PID allocation hint for circular scan.
 ///
 /// PID 0 is never allocated; valid PIDs are in [1, PID_MAX].
 /// On each allocation, the scan starts from this hint and wraps around.
@@ -9145,7 +9145,7 @@ fn try_recycle_reaped_pcb(
         return;
     }
 
-    // RF180-40 / Codex P2 fix: use `Arc::get_mut` to atomically prove both
+    // Use `Arc::get_mut` to atomically prove both
     // `strong_count == 1` and `weak_count == 0` without racing a concurrent
     // `Weak::upgrade()` + `Weak::drop()` interleaving.
     let (eligible, charger_owner_key, child_host_uid, name_cap) = {
@@ -9766,7 +9766,7 @@ fn prepare_kernel_stack_region() {
     }
 }
 
-/// GAP-6 pressure soak: PIDs are reused within this window before the
+/// pressure soak: PIDs are reused within this window before the
 /// allocator reaches for a higher one. `PROCESS_TABLE` is indexed by PID, so
 /// a forward-only scan to `PID_MAX` made its size follow cumulative forks: each
 /// new highest PID reallocated the whole table, and after about 10,000 forks
@@ -9801,7 +9801,7 @@ fn pick_global_pid(
     (first..=pid_max).chain(1..first).find(|&pid| is_free(pid))
 }
 
-/// R106-11: Allocate a free global PID with recycling.
+/// Allocate a free global PID with recycling.
 ///
 /// Scans from `hint`, first inside the reuse window and then, when the window
 /// is full or `extend` is set, the whole PID range, wrapping to PID 1 (see
@@ -10019,7 +10019,7 @@ fn publish_process_with_pid_sources(
     }
 }
 
-/// Allocation-free rollback for a process whose namespace mappings
+/// allocation-free rollback for a process whose namespace mappings
 /// exist but whose PCB was never published in PROCESS_TABLE. The PID chain is
 /// moved out so OOM/shutdown rejection cannot recurse into allocation while
 /// returning namespace slots and the kernel stack.
@@ -10187,7 +10187,7 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
     }
     let mut slot_guard = ChildSlotGuard::new(ppid);
 
-    // R106-11: Allocate PID via recycling scan.
+    // Allocate PID via recycling scan.
     // Lock ordering: NEXT_PID_HINT → PROCESS_TABLE (consistent with all paths).
     //
     // Kernel stack deallocation is deferred via call_rcu(), so a recycled PID's
@@ -10300,7 +10300,7 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
         }
     }
 
-    // F.1 PID Namespace & Mount Namespace: inherit from caller snapshot when provided
+    // PID Namespace & Mount Namespace: inherit from caller snapshot when provided
     // (`fork` fast path) or in ONE PROCESS_TABLE + parent PCB lock acquisition.
     let (target_ns, target_mnt_ns) = if let Some(ns) = parent_ns {
         ns
@@ -10342,7 +10342,7 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
                     cleanup_unpublished_process_resources(&process, pid, stack_base, stack_phys);
                     return Err(ProcessCreateError::NamespaceError);
                 };
-                // G.1 Observability: Register watchdog before taking `process.lock()`
+                // Observability: Register watchdog before taking `process.lock()`
                 // so `watchdog_handle` installs under the SAME PCB lock (avoiding an
                 // extra post-publish `process.lock()` on every fork/clone). On any
                 // publish failure, `cleanup_unpublished_process_resources` unregisters it.
@@ -10431,7 +10431,7 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
     // Safe to release now — the PID slot is occupied in PROCESS_TABLE
     drop(hint_guard);
 
-    // E.5 Cpuset: count kernel-created tasks (ppid == 0) so root cpuset reflects live tasks.
+    // Cpuset: count kernel-created tasks (ppid == 0) so root cpuset reflects live tasks.
     // Fork path handles task counting separately via fork.rs which also copies cpuset_id.
     if ppid == 0 {
         let cpuset_id = process.lock().cpuset_id;
@@ -10454,7 +10454,7 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
     Ok((pid, process))
 }
 
-/// F.1 PID Namespace: Create a process in a specific namespace.
+/// PID Namespace: Create a process in a specific namespace.
 ///
 /// This is used by sys_clone with CLONE_NEWPID to create processes
 /// in a new namespace instead of inheriting from parent.
@@ -10502,7 +10502,7 @@ fn create_process_in_namespace_inner<N: IntoProcessNameSnapshot>(
     let mut slot_guard = ChildSlotGuard::new(ppid);
 
     // Allocate PID and kernel stack (same as create_process)
-    // R106-11: Allocate PID via recycling scan with AlreadyMapped retry.
+    // Allocate PID via recycling scan with AlreadyMapped retry.
     let mut hint_guard = NEXT_PID_HINT.lock();
 
     const MAX_STACK_RETRIES: usize = PID_MAX;
@@ -10671,7 +10671,7 @@ fn create_process_in_namespace_inner<N: IntoProcessNameSnapshot>(
         notify_cpuset_task_joined(cpuset_id);
     }
 
-    // G.1 Observability: Register watchdog for hung-task detection.
+    // Observability: Register watchdog for hung-task detection.
     // Best-effort registration - failure is logged but doesn't fail process creation.
     let now_ms = time::current_timestamp_ms();
     let cfg = WatchdogConfig {
@@ -10908,7 +10908,7 @@ mod kcov_task_tests {
         // baseline rather than mistaking one-time global setup for a leak.
         let root_mount_namespace = crate::mount_namespace::ROOT_MNT_NAMESPACE.clone();
         drop(root_mount_namespace);
-        // Static token storage is capacity-bounded even if a future
+        // static token storage is capacity-bounded even if a future
         // topology admission bug presents an invalid logical CPU ID.
         assert!(current_kcov_slot(0).is_some());
         assert!(current_kcov_slot(cpu_local::MAX_CPUS - 1).is_some());
@@ -11235,7 +11235,7 @@ pub fn current_generation() -> Option<u64> {
     Some(proc.generation)
 }
 
-/// GAP-6 W-3: wait resumes that rescanned into another block without reaping.
+/// wait resumes that rescanned into another block without reaping.
 static WAIT_OVER_WAKES: AtomicU64 = AtomicU64::new(0);
 
 /// Record one wait4/waitid resume that found nothing reapable (over-wake).
@@ -11254,7 +11254,7 @@ pub fn wait_over_wake_count() -> u64 {
 /// the dispatch selector still revalidates whether the candidate can run.
 static IDLE_REARMS: AtomicU64 = AtomicU64::new(0);
 
-/// The task `pid` may have become dispatchable for some CPU.
+/// C3 (#90): the task `pid` may have become dispatchable for some CPU.
 ///
 /// Tells the work-stealing hint that the ready queue holding the task has
 /// something new to look at (`steal_hint`). Call it after the change, while
@@ -11283,13 +11283,13 @@ pub fn idle_rearm_count() -> u64 {
     IDLE_REARMS.load(Ordering::Relaxed)
 }
 
-/// GAP-6 F11 diagnostic (stress builds only): tick of the last console write.
+/// F11 diagnostic (stress builds only): tick of the last console write.
 /// The stress runner writes a marker every round, so a long silence means the
 /// guest stopped making progress.
 #[cfg(feature = "stall_dump")]
 pub static LAST_CONSOLE_WRITE_TICK: AtomicU64 = AtomicU64::new(0);
 
-/// GAP-6 F11 diagnostic: print every task's wait and reapability state. Uses
+/// F11 diagnostic: print every task's wait and reapability state. Uses
 /// try-locks only and prints whatever it can reach; called once per stall.
 #[cfg(feature = "stall_dump")]
 pub fn dump_tasks_for_stall() {
@@ -11327,7 +11327,7 @@ pub fn dump_tasks_for_stall() {
     }
 }
 
-/// Per-CPU scheduler counters kept as pressure-run evidence and read
+/// per-CPU scheduler counters kept as pressure-run evidence and read
 /// through `/proc/schedstat`. Statistics only: Relaxed, wrap is harmless.
 static CPU_CONTEXT_SWITCHES: [AtomicU64; cpu_local::max_cpus()] =
     [const { AtomicU64::new(0) }; cpu_local::max_cpus()];
@@ -11469,7 +11469,7 @@ pub fn address_space_share_count(memory_space: usize) -> usize {
         .count()
 }
 
-/// GAP-5 leader exec: tasks outside `group` that share `memory_space`, such as
+/// leader exec: tasks outside `group` that share `memory_space`, such as
 /// a `CLONE_VM` child that is not a thread. Zombies count, as in
 /// `address_space_share_count`. Call with no lock held.
 pub(crate) fn address_space_foreign_sharers(
@@ -11492,7 +11492,7 @@ pub(crate) fn address_space_foreign_sharers(
         .count()
 }
 
-/// Lock-order-safe CLONE_VM share re-count for callers that HOLD a
+/// lock-order-safe CLONE_VM share re-count for callers that HOLD a
 /// Process::inner lock (the cgroupfs/attach migration window). The blocking
 /// `address_space_share_count` takes PROCESS_TABLE then locks every
 /// Process::inner — calling it while holding one Process::inner inverts the
@@ -11514,7 +11514,7 @@ pub fn try_address_space_share_count_holding(
     if memory_space == 0 {
         return Some(0);
     }
-    // D2-ARC: reimplemented on the ProcessRegistryTxn combinator with provably
+    // Reimplemented on the ProcessRegistryTxn combinator with provably
     // identical observable semantics to the original hand-rolled scan:
     //   - same table try_lock (contention → None via `.ok()`),
     //   - same ascending per-slot try_lock-check-drop with abort-on-ANY-contention
@@ -11674,7 +11674,7 @@ pub fn lock_for_exclusive_address_space<'a>(
     )
 }
 
-/// D2-ARC second consumer: fail-closed under-held-`Process::inner` recount of the
+/// second consumer: fail-closed under-held-`Process::inner` recount of the
 /// seccomp isolation predicates. Returns `Some((thread_group_count,
 /// pure_vm_sibling_count))` on a complete observation, `None` on any contention.
 ///
@@ -11720,7 +11720,7 @@ pub fn try_seccomp_isolation_recount_holding(
     .ok()
 }
 
-// D3-ARC-MM-SHARED: The following sync_vm_siblings_* functions have been deleted.
+// The following sync_vm_siblings_* functions have been deleted.
 // With shared MmState (Arc<Mutex<MmState>>), CLONE_VM siblings share a single
 // MmState instance. Mutations are automatically visible to all siblings through
 // the shared Arc, eliminating the need for cross-task propagation:
@@ -11733,7 +11733,7 @@ pub fn try_seccomp_isolation_recount_holding(
 //   - sync_vm_siblings_mprotect_flags()
 //   - reconcile_clone_vm_mmap_regions()
 
-/// R37-1 FIX (Codex review): Count CLONE_VM siblings that are NOT in the same thread group.
+/// Count CLONE_VM siblings that are NOT in the same thread group.
 ///
 /// CLONE_THREAD siblings share memory_space AND have the same tgid - these can be TSYNC'd.
 /// Pure CLONE_VM siblings share memory_space but have DIFFERENT tgid - these cannot be TSYNC'd.
@@ -11762,7 +11762,7 @@ pub fn non_thread_group_vm_share_count(memory_space: usize, caller_tgid: Process
 }
 
 // ============================================================================
-// D2-ARC-CLONE-LOCK: ProcessRegistryTransaction — fail-closed cross-registry
+// ProcessRegistryTransaction — fail-closed cross-registry
 // try-lock API (Level-5 PROCESS_TABLE + Process::inner).
 //
 // This is the SANCTIONED way to observe PROCESS_TABLE (Level 5) while a
@@ -11949,7 +11949,7 @@ impl<'t> ProcessRegistryTxn<'t> {
     }
 }
 
-/// Fixture-injectable core of the transaction (retirement-test precedent):
+/// Fixture-injectable core of the transaction (RF180-44 retirement-test precedent):
 /// acquires the table guard in THIS frame (drops strictly after every process guard
 /// — borrow-checker enforced), builds the txn over a reborrow, runs `f`.
 fn with_registry_txn_on<T>(
@@ -12007,7 +12007,7 @@ pub fn request_exit_group_atomic(
     exit_code: i32,
 ) -> usize {
     let table = PROCESS_TABLE.lock();
-    // GAP-5 slice 4: `members` changes only under this lock and counts the
+    // `members` changes only under this lock and counts the
     // caller, so a lone member has no sibling to mark and skips the scan.
     if group_exit_token.members() <= 1 {
         return 0;
@@ -12039,7 +12039,7 @@ pub fn request_exit_group_atomic(
     marked
 }
 
-/// GAP-5 exec step 2: an exec that a non-leader T hands its group leader L,
+/// exec step 2: an exec that a non-leader T hands its group leader L,
 /// which runs it under the group's PID (the PID fixes the kernel stack and
 /// every PID-keyed registration, so T cannot take it over). Built by T,
 /// stored only in L's PCB, taken only by L.
@@ -12068,7 +12068,7 @@ impl core::fmt::Debug for ExecHandoff {
     }
 }
 
-/// GAP-5 exec step 2: handoffs stored in some leader's PCB, so the timer-IRQ
+/// exec step 2: handoffs stored in some leader's PCB, so the timer-IRQ
 /// hook can skip its lookup on the common path.
 static EXEC_HANDOFFS_PENDING: AtomicUsize = AtomicUsize::new(0);
 
@@ -12354,7 +12354,7 @@ fn leader_accepts_exec_handoff(
         && leader.exec_handoff.is_none()
 }
 
-/// GAP-5 exec step 2, the point of no return. Under `PROCESS_TABLE`: store
+/// exec step 2, the point of no return. Under `PROCESS_TABLE`: store
 /// `handoff` in the leader's PCB and wake it, then post a fatal exit to every
 /// other member except the leader and `caller_pid`. `exit_group` publishes
 /// `exiting` before its own scan takes this lock, so either it is seen here
@@ -12477,7 +12477,7 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
             ..
         } = *handoff;
         proc.blocked = thread.blocked;
-        // GAP-5 G7 (review D3): group signals the leader claimed but had not
+        // G7 (review D3): group signals the leader claimed but had not
         // delivered go back to the group before its own set is replaced, so
         // the new image still receives them.
         let _ = proc.return_claimed_signals(u64::MAX);
@@ -14393,7 +14393,7 @@ pub fn syscall_entry_prepare(
         };
     }
 
-    // GAP-5 G7 (review D3): a handler entered from an interrupt raised the
+    // G7 (review D3): a handler entered from an interrupt raised the
     // mask without a recalculation (that path cannot take PROCESS_TABLE). Hand
     // group signals it can no longer take to another member before this call
     // can block.
@@ -14471,7 +14471,7 @@ pub fn syscall_entry_safe_point(
         proc.saved_frame_ptr = frame_ptr;
         proc.saved_frame_owner = owner;
     }
-    // GAP-5 G7 (review D3): a handler entered from an interrupt raised the
+    // G7 (review D3): a handler entered from an interrupt raised the
     // mask without a recalculation (that path cannot take PROCESS_TABLE). Hand
     // group signals it can no longer take to another member before this call
     // can block.
@@ -14531,7 +14531,7 @@ pub fn request_process_exit(pid: ProcessId, exit_code: i32) -> bool {
     request_process_exit_arc(&proc_arc, exit_code)
 }
 
-/// GAP-5 exec step 2: post an exit to `proc_arc` unless one is already
+/// exec step 2: post an exit to `proc_arc` unless one is already
 /// pending, so a concurrent fatal post keeps its own exit code.
 pub fn request_process_exit_if_unposted(proc_arc: &ProcessArc, exit_code: i32) -> bool {
     let post = {
@@ -14555,7 +14555,7 @@ pub fn request_process_exit_arc(proc_arc: &ProcessArc, exit_code: i32) -> bool {
     finish_process_exit_request(post)
 }
 
-/// RF178-35 post-lock action token. First publication or runnable-state repair
+/// post-lock action token. First publication or runnable-state repair
 /// requests one broadcast; an already-runnable repost is recorded without IPI
 /// amplification. Callers finish the token only after dropping all guards.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14602,7 +14602,7 @@ pub(crate) fn request_process_exit_locked(
     // other *published* live state must become Ready in place; scheduler queues
     // retain blocked/sleeping/stopped PCBs, so no queue move is required.
     //
-    // Provisioning is the scheduler-admission transaction's
+    // review-fix: Provisioning is the scheduler-admission transaction's
     // unpublished state. A remote SIGKILL/OOM/namespace-cascade request may post
     // `pending_kill`, but it must not turn that reserved child Ready before fork
     // or clone commits the rest of its PCB/MM state. The eventual admission
@@ -14655,7 +14655,7 @@ pub(crate) fn request_process_exit_locked(
 /// Apply a job-control stop while preserving fatal-exit precedence.
 /// The caller must hold this exact PCB's guard.
 ///
-/// GAP-5 exec (review F2): while the group drains for an exec, or this leader
+/// exec (review F2): while the group drains for an exec, or this leader
 /// holds a handed-over exec, a stop is dropped (Linux ignores group stops while
 /// `group_exec_task` is set); a stopped leader would hold up the exec and the
 /// exec'ing thread's staging admission indefinitely.
@@ -15087,7 +15087,7 @@ pub(crate) fn finish_process_exit_request(post: FatalExitPost) -> bool {
     }
 }
 
-/// RF178-35 executable state-matrix probe for fatal publication.
+/// executable state-matrix probe for fatal publication.
 pub fn run_fatal_exit_publication_self_test() {
     let mut proc = Process::new(0x178_3501, 1, String::from("rf178-35-fatal"), 120);
     let group_token = Arc::clone(&proc.thread_group);
@@ -15458,7 +15458,7 @@ impl SharedCredentials {
 
     /// Add one reader unit unless a writer has claimed admission.
     ///
-    /// GAP-5 thread-soak fix: a failed compare-exchange means only that the
+    /// thread-soak fix: a failed compare-exchange means only that the
     /// word changed: another reader came or went (retry), or a writer claimed
     /// (the next pass sees the bit and fails). A single attempt failed on
     /// reader-reader races, and since a thread group shares one identity and
@@ -16380,7 +16380,7 @@ pub fn current_credentials() -> Option<CredentialIds> {
     })
 }
 
-/// GAP-5 G8: the current task's thread-group id (its pid for a lone task).
+/// G8: the current task's thread-group id (its pid for a lone task).
 /// The PCB is locked after the table is released: LSM hooks call this from
 /// many paths, and holding the table while waiting for a live task's PCB
 /// deadlocks against any PCB -> PROCESS_TABLE nesting.
@@ -16578,7 +16578,7 @@ pub fn current_host_egid() -> Option<u32> {
     Some(user_ns.map_gid_from_ns(ns_egid).unwrap_or(OVERFLOW_GID))
 }
 
-/// F.1: 获取当前进程的挂载命名空间
+/// 获取当前进程的挂载命名空间
 ///
 /// Returns the current process's mount namespace, used by VFS for
 /// namespace-aware path resolution.
@@ -16590,7 +16590,7 @@ pub fn current_mount_ns() -> Option<Arc<crate::mount_namespace::MountNamespace>>
     Some(proc.mount_ns.clone())
 }
 
-/// F.1: 获取当前进程的IPC命名空间
+/// 获取当前进程的IPC命名空间
 ///
 /// Returns the current process's IPC namespace, used for isolating
 /// System V IPC resources (message queues, semaphores, shared memory).
@@ -16602,7 +16602,7 @@ pub fn current_ipc_ns() -> Option<Arc<crate::ipc_namespace::IpcNamespace>> {
     Some(proc.ipc_ns.clone())
 }
 
-/// F.1: 获取当前进程的网络命名空间
+/// 获取当前进程的网络命名空间
 ///
 /// Returns the current process's network namespace, used for isolating
 /// network devices, sockets, and routing tables.
@@ -16632,7 +16632,7 @@ pub fn current_net_ns_id() -> Option<cap::NamespaceId> {
     current_net_ns().map(|ns| ns.id())
 }
 
-/// F.2: 获取当前进程的 Cgroup ID
+/// 获取当前进程的 Cgroup ID
 ///
 /// Returns the current process's cgroup identifier, used for resource
 /// accounting and limit enforcement by cgroup controllers.
@@ -16691,7 +16691,7 @@ pub fn current_host_supplementary_groups() -> Result<Option<AdmittedVec<u32>>, C
     Ok(Some(host_groups))
 }
 
-/// Allocation-free host-group authorization predicate.
+/// allocation-free host-group authorization predicate.
 pub fn current_in_host_supplementary_group(host_gid: u32) -> Option<bool> {
     const OVERFLOW_GID: u32 = 65534;
     let (groups, len, user_ns) = snapshot_current_groups()?;
@@ -17086,7 +17086,7 @@ pub fn evaluate_seccomp(syscall_nr: u64, args: &[u64; 6]) -> SeccompVerdict {
         None => return SeccompVerdict::kill(0),
     };
 
-    // Use get_process instead of holding PROCESS_TABLE lock
+    // Use get_process() instead of holding PROCESS_TABLE lock
     // for the entire seccomp evaluation.  get_process() briefly locks the
     // table to clone the Arc, then releases.  Only the per-process Mutex is
     // held during the O(n) filter evaluation, removing PROCESS_TABLE as a
@@ -17136,13 +17136,13 @@ pub fn has_no_new_privs() -> bool {
     proc.seccomp_state.no_new_privs
 }
 
-/// H.3 KPTI: Look up the user PML4 physical address for a given kernel memory_space.
+/// KPTI: Look up the user PML4 physical address for a given kernel memory_space.
 ///
 /// Scans the process table for a process whose `memory_space` matches the given
 /// kernel CR3, returning its `user_memory_space` (0 if KPTI is not active for that
 /// process, or if no match is found).
 ///
-/// This function is now only used by `sync_kpti_cr3` as a recovery
+/// This function is now only used by `sync_kpti_cr3()` as a recovery
 /// path when the caller updates `user_memory_space` in the PCB without changing CR3.
 /// The scheduler hot path passes `user_memory_space` directly to
 /// `activate_memory_space()`, avoiding the O(n) scan + Mutex acquisition.
@@ -17168,7 +17168,7 @@ fn lookup_user_memory_space(kernel_memory_space: usize) -> usize {
 /// 切换到进程的页表。memory_space 为 0 时使用引导时的页表（内核共享页表）。
 /// 调用 Cr3::write 会刷新 TLB，确保新地址空间立即生效。
 ///
-/// # FIX: Direct user_memory_space parameter
+/// # R118-6 FIX: Direct user_memory_space parameter
 ///
 /// The optional `user_memory_space` parameter eliminates the need for
 /// `lookup_user_memory_space()` in the scheduler hot path.  Callers that know
@@ -17228,7 +17228,7 @@ pub fn activate_memory_space_exclusive(
     // provides a user_memory_space (e.g., sys_exec re-sync after Phase 4).
     let should_update_kpti = need_cr3_switch || user_memory_space.is_some();
 
-    // R118-6 safety net: When KPTI is globally enabled, context-switching to a
+    // safety net: When KPTI is globally enabled, context-switching to a
     // user address space (memory_space != 0) without an explicit user_memory_space
     // is likely a caller bug. Debug-assert to catch missed call sites early.
     #[cfg(debug_assertions)]
@@ -17296,7 +17296,7 @@ pub fn activate_memory_space_exclusive(
 
                 security::install_kpti_context(kpti_ctx);
 
-                // H.3 KPTI: Also update the per-CPU GS-addressable CR3 pair used
+                // KPTI: Also update the per-CPU GS-addressable CR3 pair used
                 // by the syscall entry/exit assembly trampoline. When fixed 2-PCID
                 // KPTI is active, encode (USER_PCID|NOFLUSH, KERNEL_PCID|NOFLUSH)
                 // so Ring-3 <-> Ring-0 transitions never flush the TLB.
@@ -17424,7 +17424,7 @@ pub fn leave_lazy_kernel_cr3(pid: ProcessId) {
 #[inline]
 pub fn leave_lazy_kernel_cr3(_pid: ProcessId) {}
 
-/// H.3 KPTI: Re-synchronize per-CPU KPTI CR3 pair for the currently loaded address space.
+/// KPTI: Re-synchronize per-CPU KPTI CR3 pair for the currently loaded address space.
 ///
 /// This must be called after `user_memory_space` is updated in the PCB but CR3 has
 /// not changed (e.g., after `sys_execve` commits the new user PML4 into the PCB —
@@ -17520,7 +17520,7 @@ pub fn with_process_ref<R>(pid: ProcessId, f: impl FnOnce(&ProcessArc) -> R) -> 
     Some(f(proc_ref))
 }
 
-/// Non-blocking `PROCESS_TABLE` lookup for IRQ / timer-tick context.
+/// non-blocking `PROCESS_TABLE` lookup for IRQ / timer-tick context.
 ///
 /// Mirrors [`get_process`] but acquires `PROCESS_TABLE` with `try_lock`, so a
 /// caller running in IRQ context (the socket-timeout tick scan in
@@ -17557,7 +17557,7 @@ pub fn try_with_process_ref<R>(
     Some(table.get(pid).and_then(|slot| slot.as_ref()).map(f))
 }
 
-/// R171-G5-1 runtime probe: verify `try_get_process` never blocks when
+/// runtime probe: verify `try_get_process` never blocks when
 /// `PROCESS_TABLE` is held (as on a timer IRQ interrupting a table writer on
 /// the same CPU) and distinguishes contended (`None`) from absent (`Some(None)`).
 pub fn run_non_blocking_get_process_irq_self_test() -> Result<(), &'static str> {
@@ -17638,12 +17638,12 @@ pub fn register_futex_wake(callback: FutexWakeCallback) {
     let _ = FUTEX_WAKE.call_once(|| callback);
 }
 
-/// Register the futex key-space drop that exec runs (review F7).
+/// Register the futex key-space drop that exec runs (GAP-5 review F7).
 pub fn register_futex_exec(callback: FutexExecCallback) {
     let _ = FUTEX_EXEC.call_once(|| callback);
 }
 
-/// GAP-5 futex parity (review F7): the `mm` object, and so its futex key
+/// futex parity (review F7): the `mm` object, and so its futex key
 /// space, survives exec. Buckets keyed by the old image's addresses, PI owner
 /// state included, must not meet the new image's waiters. Call with no PCB or
 /// futex lock held.
@@ -17664,7 +17664,7 @@ fn notify_scheduler_process_removed(pid: ProcessId, generation: u64) {
 }
 
 /// 通知IPC子系统清理进程端点
-/// R37-2 FIX (Codex review): Pass TGID to avoid re-locking the process in callback.
+/// Pass TGID to avoid re-locking the process in callback.
 /// Pass IPC namespace ID for per-namespace endpoint cleanup.
 /// Pass reaped generation so delayed cleanup cannot target a recycled PID.
 fn notify_ipc_process_cleanup(
@@ -17718,7 +17718,7 @@ fn prepare_scheduler_add_process_with(
     })
 }
 
-/// Clone selects its prospective credentials before its LSM check, but
+/// clone selects its prospective credentials before its LSM check, but
 /// may install that identity only after scheduler reservation makes the child
 /// Provisioning. Keep this ordering in one production helper; the returned
 /// permit still owns cancellation through every later usercopy/charge failure.
@@ -18868,7 +18868,7 @@ pub(crate) mod child_creation_test_support {
     }
 }
 
-/// Write a TID to the user word at `addr` in the active address
+/// C3 (#90): write a TID to the user word at `addr` in the active address
 /// space, as Linux `put_user` does for `clear_child_tid`, `CLONE_PARENT_SETTID`
 /// and `CLONE_CHILD_SETTID`.
 ///
@@ -18895,21 +18895,21 @@ fn notify_futex_wake(tgid: ProcessId, uaddr: usize, max_wake: usize) -> usize {
     }
 }
 
-/// E.5 Cpuset: Register callback for task joining a cpuset
+/// Cpuset: Register callback for task joining a cpuset
 ///
 /// Called by sched::cpuset during initialization to register its task_joined function.
 pub fn register_cpuset_task_joined(callback: CpusetTaskJoinedCallback) {
     let _ = CPUSET_TASK_JOINED.call_once(|| callback);
 }
 
-/// E.5 Cpuset: Register callback for task leaving a cpuset
+/// Cpuset: Register callback for task leaving a cpuset
 ///
 /// Called by sched::cpuset during initialization to register its task_left function.
 pub fn register_cpuset_task_left(callback: CpusetTaskLeftCallback) {
     let _ = CPUSET_TASK_LEFT.call_once(|| callback);
 }
 
-/// E.5 Cpuset: Notify that a task joined a cpuset
+/// Cpuset: Notify that a task joined a cpuset
 ///
 /// Called when a new process is created via fork/clone.
 pub fn notify_cpuset_task_joined(cpuset_id: u32) {
@@ -18918,7 +18918,7 @@ pub fn notify_cpuset_task_joined(cpuset_id: u32) {
     }
 }
 
-/// E.5 Cpuset: Notify that a task left a cpuset
+/// Cpuset: Notify that a task left a cpuset
 ///
 /// Called when a process exits.
 pub fn notify_cpuset_task_left(cpuset_id: u32) {
@@ -18927,7 +18927,7 @@ pub fn notify_cpuset_task_left(cpuset_id: u32) {
     }
 }
 
-/// H.3 KPTI: Register callback to update per-CPU GS-addressable CR3 pair.
+/// KPTI: Register callback to update per-CPU GS-addressable CR3 pair.
 ///
 /// Called by main kernel during initialization to bridge kernel_core → arch.
 /// The callback is `arch::arch_set_kpti_cr3s`.
@@ -18935,7 +18935,7 @@ pub fn register_kpti_cr3_callback(callback: KptiCr3UpdateCallback) {
     KPTI_CR3_UPDATE.call_once(|| callback);
 }
 
-/// H.3 KPTI: Update per-CPU GS-addressable CR3 pair via registered callback.
+/// KPTI: Update per-CPU GS-addressable CR3 pair via registered callback.
 ///
 /// No-op if the callback has not been registered (early boot or KPTI disabled).
 fn notify_kpti_cr3_update(user_cr3: u64, kernel_cr3: u64) {
@@ -18957,7 +18957,7 @@ static DEFERRED_IRQ_KILL_CODES: [AtomicI32; MAX_DEFERRED_IRQ_KILLS] =
     [const { AtomicI32::new(0) }; MAX_DEFERRED_IRQ_KILLS];
 static DEFERRED_IRQ_KILL_PENDING: AtomicBool = AtomicBool::new(false);
 
-// Scheduler-visibility companion set for IRQ-deferred kills,
+// scheduler-visibility companion set for IRQ-deferred kills,
 // index-paired with DEFERRED_IRQ_KILL_PIDS. The R169-9 skip-predicate used to
 // scan DEFERRED_IRQ_KILL_PIDS directly, but the drain's exactly-once `swap(0)`
 // claim cleared that membership BEFORE `terminate_process` published `Zombie`
@@ -19035,7 +19035,7 @@ fn clear_irq_kill_nonrunnable(pid: ProcessId) {
     }
 }
 
-/// Lock-free membership test for the IRQ-deferred-kill set.
+/// lock-free membership test for the IRQ-deferred-kill set.
 ///
 /// A task killed from IRQ context (`defer_irq_terminate`) is queued for teardown
 /// but may not yet be `Zombie` — if the IRQ path's `try_lock` to set `Zombie`
@@ -19071,7 +19071,7 @@ pub fn is_pending_irq_kill(pid: ProcessId) -> bool {
     false
 }
 
-/// R171 FIX (F2/F3): process-context kill predicate for INTERRUPTIBLE blocking
+/// process-context kill predicate for INTERRUPTIBLE blocking
 /// syscalls (accept/recv/pipe/stdin/wait/futex). True iff `pid` has a pending
 /// kill that a blocking wait must observe and abort on (return EINTR /
 /// self-terminate) instead of re-parking forever (the "unkillable blocked task"
@@ -19095,7 +19095,7 @@ pub fn is_pending_irq_kill(pid: ProcessId) -> bool {
 /// epilogue-mismatch reason (it would yield a spurious EINTR that never
 /// terminates — a livelock).
 ///
-/// GAP-5 exec step 2: a group leader's own pending exec handoff also aborts.
+/// exec step 2: a group leader's own pending exec handoff also aborts.
 /// Unlike `exiting`, the epilogue consumes it: `syscall_return_safe_point`
 /// runs the exec on the frame saved at entry, and failing that the next
 /// syscall entry does. The leader takes the handoff out of its PCB before its
@@ -19117,7 +19117,7 @@ pub fn wait_abort_locked(proc: &Process) -> bool {
     proc.pending_kill.load(Ordering::Acquire) || proc.exec_handoff.is_some()
 }
 
-/// M4-1b: pack a wait generation into a per-PCB timeout marker.
+/// Pack a wait generation into a per-PCB timeout marker.
 ///
 /// `0` is the "no marker" sentinel; a live marker is `(generation << 1) | 1`.
 /// The low tag bit makes `0` unambiguous even when the generation itself is 0
@@ -19129,7 +19129,7 @@ pub fn pack_timeout_marker(generation: u64) -> u64 {
     (generation << 1) | 1
 }
 
-/// M4-1b: atomically read-and-clear a per-PCB timeout marker, applying the exact
+/// Atomically read-and-clear a per-PCB timeout marker, applying the exact
 /// generation semantics of the retired `consume_timeout` / `consume_timeout_flag`
 /// BTreeMap helpers.
 ///
@@ -19149,7 +19149,7 @@ fn consume_timeout_marker(field: &AtomicU64, expected: u64) -> bool {
     (raw >> 1) == expected
 }
 
-/// M4-1b: consume the per-PCB SOCKET-wait timeout marker for `pid`.
+/// Consume the per-PCB SOCKET-wait timeout marker for `pid`.
 ///
 /// Process-context ONLY: it takes PROCESS_TABLE via `get_process` and then the
 /// proc lock. NEVER call from IRQ / timer-tick context — a blocking PROCESS_TABLE
@@ -19164,7 +19164,7 @@ pub fn consume_socket_timeout(pid: ProcessId, expected: u64) -> bool {
     }
 }
 
-/// M4-1b: consume the per-PCB WaitQueue timeout marker for `pid` (twin of
+/// Consume the per-PCB WaitQueue timeout marker for `pid` (twin of
 /// `consume_socket_timeout`). Process-context ONLY — same PROCESS_TABLE-in-IRQ
 /// prohibition. All callers are `WaitQueue::wait_with_timeout` epilogues.
 pub fn consume_wq_timeout(pid: ProcessId, expected: u64) -> bool {
@@ -19185,7 +19185,7 @@ pub fn decide_wq_timeout(active_seq: u64, timer_seq: u64, blocked: bool) -> bool
     active_seq == timer_seq && blocked
 }
 
-/// Queue-free `ipc::sync::WaitQueue` timeout wake, invoked from the
+/// queue-free `ipc::sync::WaitQueue` timeout wake, invoked from the
 /// timer-tick IRQ drain.
 ///
 /// REPLACES the deleted `WaitQueue::timeout_wake`, which dereferenced a `WaitQueue`
@@ -19241,7 +19241,7 @@ pub fn wq_timeout_wake_by_seq(pid: ProcessId, seq: u64, marker_gen: u64) -> bool
     }
 }
 
-/// M4-1b: in-kernel self-test for the per-PCB timeout-marker mechanism. The
+/// in-kernel self-test for the per-PCB timeout-marker mechanism. The
 /// marker logic is invisible to a green build/boot (no boot test drives a real
 /// timeout-vs-wake cross-field race), so this is the tripwire for the high-value
 /// mis-wires: a bare-generation encoding that aliases wq-gen-0 with "no marker",
@@ -19474,7 +19474,7 @@ pub fn drain_deferred_irq_terminates() {
 /// # Panics
 ///
 /// This function never returns (`-> !`).
-/// GAP-5 slice 4 G2: terminate the current task for a fatal outcome (fatal
+/// Terminate the current task for a fatal outcome (fatal
 /// default signal, user fault, seccomp kill, bad signal frame) and end its
 /// whole thread group. Same contract as `terminate_self_and_halt`; plain
 /// `exit` keeps using that one and leaves sibling threads running.
@@ -19524,7 +19524,7 @@ const fn should_defer_parent_reap_wake(self_exit_on_cpu: bool, single_member_par
 }
 
 pub fn terminate_self_and_halt(pid: ProcessId, exit_code: i32) -> ! {
-    // GAP-5 PI review D2-1: run the teardown with interrupts enabled, as
+    // PI review D2-1: run the teardown with interrupts enabled, as
     // `sys_exit` does. Exception exits (user #PF, #GP, ..., the #NM/#DB
     // pending-kill exits) and the stop barrier arrive with IF=0, and the
     // teardown's futex exit work spins on futex, wait-queue, table and PCB
@@ -19576,13 +19576,13 @@ pub fn terminate_self_and_halt(pid: ProcessId, exit_code: i32) -> ! {
 
 /// Terminate a process and transition it to Zombie state.
 ///
-/// # Process Lifecycle Contract (H.0.7 + H.0.9)
+/// # Process Lifecycle Contract
 ///
 /// **SAFETY:** This function may ONLY be called when the target process is:
 ///   1. The currently-executing process on this CPU (`current_pid() == Some(pid)`), OR
 ///   2. A process that has never been scheduled (pre-scheduler child during clone error cleanup).
 ///
-/// **NO-RETURN RULE (H.0.9):** When terminating self (case 1), the caller MUST
+/// **NO-RETURN RULE:** When terminating self (case 1), the caller MUST
 /// enter a no-return halt loop after this call (`force_reschedule()` + `loop { hlt() }`).
 /// Returning to the caller (especially via IRET in exception handlers) allows the zombie
 /// to continue executing on freed page tables — use-after-free.
@@ -19635,18 +19635,18 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         let lsm_gid: u32;
         let lsm_euid: u32;
         let lsm_egid: u32;
-        // F.1: Save namespace info for cleanup
+        // Save namespace info for cleanup
         let pid_ns_chain: AdmittedVec<crate::pid_namespace::PidNamespaceMembership>;
-        // F.2: Save cgroup_id for task detachment
+        // Save cgroup_id for task detachment
         let cgroup_id: crate::cgroup::CgroupId;
         // (tag, ns) of any contention-deferred CPU-quota debt, taken
         // (read + zero) under the PCB lock below and flushed after it drops.
         let quota_debt: (crate::cgroup::CgroupId, u64);
-        // G.1: Save watchdog handle for unregistration
+        // Save watchdog handle for unregistration
         let watchdog_handle: Option<WatchdogHandle>;
-        // GAP-5 slice 4 G2: the group to end with this task, if its exit is fatal.
+        // The group to end with this task, if its exit is fatal.
         let fatal_group: Option<Arc<ThreadGroup>>;
-        // GAP-5 G8: this task's group, and whether it is the group's last live member.
+        // G8: this task's group, and whether it is the group's last live member.
         let own_group: Arc<ThreadGroup>;
         let last_live: bool;
         let mut dropped_handoff: Option<Box<ExecHandoff>> = None;
@@ -19670,7 +19670,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
 
         {
             let mut proc = process.lock();
-            // R169-9 FIX (supersedes the R159-5 state guard): `state` is no longer
+            // `state` is no longer
             // the exactly-once teardown arbiter — the IRQ-deferred kill path may
             // pre-set `Zombie` before the FIRST real teardown runs, and treating
             // that pre-set Zombie as "already torn down" skipped teardown entirely
@@ -19756,7 +19756,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                 &mut proc.ptrace_exit_reports,
                 AdmittedVec::new(HeapClass::CoreProcess),
             );
-            // Take instead of clone+clear — avoids infallible alloc on exit.
+            // take() instead of clone()+clear() — avoids infallible alloc on exit.
             children_to_reparent =
                 core::mem::replace(&mut proc.children, AdmittedVec::new(HeapClass::CoreProcess));
             // 获取 clear_child_tid 信息用于线程退出通知
@@ -19811,7 +19811,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                     proc.term_sig,
                 )
             });
-            // GAP-5 G8: leave the live set exactly once. A leader that exits
+            // G8: leave the live set exactly once. A leader that exits
             // before its last thread keeps its PID-namespace identity (its tgid
             // stays resolvable for kill(2), a namespace init stays the init);
             // the group's last live member detaches it (see below).
@@ -19820,13 +19820,13 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             } else {
                 true
             };
-            // GAP-5 G7 (review D3): group signals this task claimed but never
+            // G7 (review D3): group signals this task claimed but never
             // delivered go back to the group, and if it was the member chosen
             // for them another one is chosen below.
             let returned = proc.return_claimed_signals(u64::MAX);
             let chosen = core::mem::take(&mut proc.shared_chosen) != 0;
             retarget_group = (returned != 0 || chosen).then(|| Arc::clone(&proc.thread_group));
-            // GAP-5 exec step 2 (review F5/F6): a handoff this leader never
+            // exec step 2 (review F5/F6): a handoff this leader never
             // took is dropped now, not when the zombie is reaped; its fd-table
             // owner count goes back first (descriptors drop after the lock).
             if let Some(handoff) = take_handoff_locked(&mut proc) {
@@ -19855,7 +19855,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                     AdmittedVec::new(HeapClass::CoreProcess),
                 )
             };
-            // F.2: Copy cgroup_id for detachment
+            // Copy cgroup_id for detachment
             cgroup_id = proc.cgroup_id;
             // Take (read + zero) the deferred quota debt in this
             // SAME critical section — a concurrent on_clock_tick on another
@@ -19864,7 +19864,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             // bounded by the [take → deschedule] window of a dying task).
             quota_debt = (proc.cpu_quota_debt_cgid, proc.cpu_quota_debt_ns);
             proc.cpu_quota_debt_ns = 0;
-            // G.1: Take watchdog handle (process no longer needs it)
+            // Take watchdog handle (process no longer needs it)
             watchdog_handle = proc.watchdog_handle.take();
             fatal_group =
                 core::mem::take(&mut proc.group_fatal).then(|| Arc::clone(&proc.thread_group));
@@ -19913,7 +19913,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             crate::fork::shared_release_test::clear(pid, generation);
         }
 
-        // GAP-5 slice 4 G2: a fatal outcome ends the whole thread group. Publish
+        // A fatal outcome ends the whole thread group. Publish
         // `exiting` (no new thread can join) and post the same exit to every
         // other live member, as exit_group does. Process context, no lock held;
         // a lone member skips the table scan inside request_exit_group_atomic.
@@ -19922,7 +19922,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             let _ = request_exit_group_atomic(pid, &group, exit_code);
         }
 
-        // HIGH-3 / U34-1: walk and release userspace robust futexes while the
+        // Walk and release userspace robust futexes while the
         // dying task's address space is still retained. This callback is
         // deliberately before deferred reaping/free_process_resources(); the
         // post-reap IPC callback cannot safely dereference the user list.
@@ -19940,7 +19940,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             );
         }
 
-        // G.1 Observability: Unregister watchdog before any other cleanup.
+        // Observability: Unregister watchdog before any other cleanup.
         // This must happen early to prevent false hung-task alerts during teardown.
         if let Some(handle) = watchdog_handle {
             if unregister_watchdog(&handle).is_err() {
@@ -19955,7 +19955,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             let _ = lsm::hook_task_exit(&lsm_ctx, exit_code);
         }
 
-        // F.2: Detach from cgroup (decrement task count)
+        // Detach from cgroup (decrement task count)
         // This must happen before other cleanup to maintain correct stats
         crate::cgroup::detach_task_by_id(cgroup_id, pid as u64);
 
@@ -20000,7 +20000,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             }
         }
 
-        // GAP-5 G8: the group's last live member takes over a leader identity
+        // G8: the group's last live member takes over a leader identity
         // the leader left behind when it exited first.
         let leader_chain = if last_live && tgid != pid {
             take_deferred_leader_chain(tgid, &own_group)
@@ -20008,11 +20008,11 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             AdmittedVec::new(HeapClass::CoreProcess)
         };
 
-        // F.1 PID Namespace: Handle init death cascade
+        // PID Namespace: Handle init death cascade
         //
         // If this process is the init (PID 1) of any namespace, all other processes
         // in that namespace must be killed (SIGKILL). This is Linux semantics.
-        // GAP-5 G8: the cascade belongs to the init *process*: it runs when its
+        // G8: the cascade belongs to the init *process*: it runs when its
         // last live member exits, under the group id (an init is always a group
         // leader), never when the first of several threads does.
         if last_live {
@@ -20036,7 +20036,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         }
 
         // 将孤儿进程重新分配给 init 进程 (PID 1)
-        // R171-S-R170-5-01 FIX (SLICE 3): pass `pid` (the dying process) so
+        // Pass `pid` (the dying process) so
         // reparent_orphans excludes it as a reaper candidate (it has already
         // drained its own children list above).
         //
@@ -20063,7 +20063,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         }
         drop(dropped_ptrace_reports);
 
-        // F.1: Detach from all namespaces
+        // Detach from all namespaces
         crate::pid_namespace::detach_pid_chain(&pid_ns_chain, pid);
         if !leader_chain.is_empty() {
             crate::pid_namespace::detach_pid_chain(&leader_chain, tgid);
@@ -20076,7 +20076,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         // 处理 clear_child_tid (CLONE_CHILD_CLEARTID)
         // 线程退出时将 clear_child_tid 地址处的值设为 0 并唤醒 futex
         //
-        // GAP-5 slice 4 G3: no mmap-region gate. The RF184-1 gate accepted only
+        // No mmap-region gate. The RF184-1 gate accepted only
         // words inside `mmap_regions`, but the tid word usually lives in `.bss`,
         // `.data` or on a stack, so most exits skipped both the clear and the
         // wake and a joiner waited forever. The write needs no such gate:
@@ -20092,7 +20092,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         //   write within that same address space, as on Linux.
         // The futex wake runs only after the write succeeded.
         //
-        // An aligned clear is one 32-bit store. A
+        // C3 (#90): an aligned clear is one 32-bit store. A
         // sibling that loads the word while it is cleared byte by byte can see
         // its own TID in it.
         if clear_child_tid != 0 && memory_space != 0 {
@@ -20123,7 +20123,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                     }
                 };
 
-            // For a self-exiting non-leader CLONE_VM thread, switch
+            // Perf Phase 7: For a self-exiting non-leader CLONE_VM thread, switch
             // this CPU off the shared CR3 STRICTLY BEFORE waking the joining parent
             // via `clear_child_tid` futex. This ensures `TRACKED_CR3[this_cpu]` is
             // already `boot_cr3` when the woken parent immediately calls `munmap`
@@ -20252,7 +20252,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         // together with the already-set `Zombie` state and may now reap. Until this
         // store, every reaper gate (wait_process / cleanup_zombie / sys_wait4) sees
         // `teardown_done == false` and refuses to free the PCB — closing the
-        // IRQ-deferred early-reap / teardown-bypass leak (BREAK #1).
+        // IRQ-deferred early-reap / teardown-bypass leak (R169-9 BREAK #1).
         let (group, self_exit_on_cpu, still_reserved_for_tracer) = {
             let mut proc = process.lock();
             proc.exit_uid = final_exit_uid;
@@ -20284,13 +20284,13 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         }
 
         if tgid == pid {
-            // GAP-5 slice 4 G1: a group is reported once, when its last member
+            // A group is reported once, when its last member
             // is gone. Decided under PROCESS_TABLE after the teardown_done store
             // above; `cleanup_zombie` of the last non-leader decides the other
             // order under the same lock, and the claim makes it exactly once.
             // A single-task process is its own last member and is reported here,
-            // as before (SIGCHLD plus the parent wake).
-            // If a non-child tracer still holds an unconsumed exit report,
+            // as before (R160-16 SIGCHLD plus the parent wake).
+            // if a non-child tracer still holds an unconsumed exit report,
             // defer notifying the natural parent until the tracer reaps or exits.
             let report = if still_reserved_for_tracer {
                 false
@@ -20328,7 +20328,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
     }
 }
 
-/// GAP-5 slice 4 G1: with `PROCESS_TABLE` held and the group's last non-leader
+/// With `PROCESS_TABLE` held and the group's last non-leader
 /// just removed, claim the single report of the group's exit if the leader is a
 /// torn-down zombie of the same group. Returns the leader's parent.
 fn claim_group_exit_report_locked(
@@ -20379,11 +20379,11 @@ pub(crate) fn release_ptrace_exit_reservation(child_pid: ProcessId, child_gen: u
     }
 }
 
-/// GAP-5 slice 4 G1: report a group's exit to its parent (SIGCHLD)
+/// Report a group's exit to its parent (R160-16 SIGCHLD)
 /// and wake it if it waits for any child or for `leader_pid`. Process context,
 /// no lock held. KSA-011: only requests a reschedule, never switches here.
 ///
-/// GAP-5 G8 (review D2): `reported_parent` was read when the report was
+/// G8 (review D2): `reported_parent` was read when the report was
 /// claimed; the parent may have exited since and handed the zombie leader on.
 /// The leader's current parent is read under PROCESS_TABLE, where reparenting
 /// runs; that parent's thread group (whose members may wait for it; immutable)
@@ -20457,7 +20457,7 @@ fn notify_parent_of_group_exit(
     } else {
         (false, None, false)
     };
-    // GAP-5 G8 (review D3): any member of the parent's group may wait for it.
+    // G8 (review D3): any member of the parent's group may wait for it.
     if let Some(group) = parent_group {
         if !single_member {
             wake_parent |= wake_group_child_waiters(&group, leader_pid);
@@ -21371,7 +21371,7 @@ pub(crate) fn collect_ptrace_tracees(
     Ok(out)
 }
 
-/// GAP-5 G8 (review D3): a child of a member of `group` became reportable.
+/// G8 (review D3): a child of a member of `group` became reportable.
 /// Count the report, and wake every member sleeping in a wait for any child or
 /// for `child_pid`. Returns whether one was woken (the caller kicks). Process
 /// context, no lock held; scans the table only while a member waits.
@@ -21397,7 +21397,7 @@ pub(crate) fn wake_group_child_waiters(group: &Arc<ThreadGroup>, child_pid: Proc
     woke
 }
 
-/// GAP-5 slice 4 G7: the task of `pid`'s thread group that receives a
+/// The task of `pid`'s thread group that receives a
 /// process-directed signal whose mask bit is `bit`. Pending sets stay per task,
 /// so the choice is made at generation time: `pid` itself if it does not block
 /// the signal, else another live member that does not, else `pid` if it is
@@ -21471,7 +21471,7 @@ fn select_process_directed_target_locked(
         .unwrap_or(pid)
 }
 
-/// GAP-5 slice 4 G7: job control is process-wide. Carry a stop applied to `pid`
+/// Job control is process-wide. Carry a stop applied to `pid`
 /// (`resume == false`) or a SIGCONT resume (`resume == true`) to every other
 /// live member of its group. Returns whether a reschedule kick is needed. A
 /// single-task group does nothing. Call with no lock held.
@@ -21510,14 +21510,14 @@ pub(crate) fn propagate_group_job_control(pid: ProcessId, resume: bool) -> bool 
             let generation = proc.generation;
             kick |= resume_job_control_locked(&mut proc, member, generation);
         } else {
-            // A posted fatal exit wins over the stop (precedence).
+            // A posted fatal exit wins over the stop (RF178-35 precedence).
             let _ = try_mark_job_control_stopped_locked(&mut proc);
         }
     }
     kick
 }
 
-/// GAP-5 G7 (review D3, Linux `retarget_shared_pending`): choose another live
+/// G7 (review D3, Linux `retarget_shared_pending`): choose another live
 /// member of `pid`'s group that does not block one of the group's pending
 /// signals, mark it as the chosen member and wake it if it waits. Called when
 /// the chosen task exits or blocks the signals it was chosen for. A member
@@ -21570,7 +21570,7 @@ pub(crate) fn retarget_shared_signals(pid: ProcessId, group: &Arc<ThreadGroup>) 
     kick
 }
 
-/// GAP-5 slice 4 G1: one bit per PID for exited non-leader threads awaiting
+/// One bit per PID for exited non-leader threads awaiting
 /// reap. Nothing else reaps them (`wait*` reaps leaders only), and a PID is not
 /// recycled before it is reaped, so a bit always names the same zombie.
 const THREAD_AUTOREAP_WORDS: usize = PID_MAX / 64 + 1;
@@ -21600,7 +21600,7 @@ pub fn is_thread_autoreap_marked(pid: ProcessId) -> bool {
         .is_some_and(|word| word.load(Ordering::Acquire) & (1u64 << (pid % 64)) != 0)
 }
 
-/// GAP-5 stress fix (ring3-mm on one CPU, 2026-10-21): a task that waits
+/// stress fix (ring3-mm on one CPU, 2026-10-21): a task that waits
 /// `Blocked` with nothing else runnable keeps its CPU (the scheduler hands only
 /// a terminal task to the idle context), so the idle loop's process-context
 /// drains never run while it spins, and it may be waiting for exactly that
@@ -21624,7 +21624,7 @@ pub fn blocked_wait_work_pending() -> bool {
         || THREAD_AUTOREAP_PENDING.load(Ordering::Acquire)
 }
 
-/// GAP-5 slice 4 G1: reap exited non-leader threads. Runs from the
+/// Reap exited non-leader threads. Runs from the
 /// process-context deferred drain (IRQs enabled, no lock held), never on the
 /// dying thread's own stack. A thread still switching out stays marked for the
 /// next drain.
@@ -21697,12 +21697,12 @@ pub fn drain_thread_autoreap() {
     }
 }
 
-/// F.1 PID Namespace: 将孤儿进程重新分配给正确的 init 进程
+/// PID Namespace: 将孤儿进程重新分配给正确的 init 进程
 ///
 /// Orphans are reparented to the init process of their owning PID namespace,
 /// not necessarily global PID 1. This ensures getppid() returns a valid PID
 /// that is visible within the process's namespace.
-/// GAP-5 G8: the PID-namespace chain a group leader left in its PCB because it
+/// G8: the PID-namespace chain a group leader left in its PCB because it
 /// exited before the group's last live member (the caller). Empty when the
 /// leader detached its chain itself. Call with no lock held.
 fn take_deferred_leader_chain(
@@ -21720,7 +21720,7 @@ fn take_deferred_leader_chain(
     core::mem::replace(&mut leader.pid_ns_chain, empty)
 }
 
-/// GAP-5 G8: a live (not provisioning, exiting or reaped) member of `group`
+/// G8: a live (not provisioning, exiting or reaped) member of `group`
 /// other than `exclude`, preferring none in particular. Caller holds
 /// PROCESS_TABLE and no PCB lock; each member is locked one at a time.
 fn live_group_member_locked(
@@ -21751,7 +21751,7 @@ fn live_group_member_locked(
     None
 }
 
-/// GAP-5 G8: the task that should adopt orphans for candidate reaper `cand`:
+/// G8: the task that should adopt orphans for candidate reaper `cand`:
 /// `cand` itself if live, or, when `cand` is a group leader that exited before
 /// its group's last thread (a multi-threaded namespace init), a live member of
 /// its group, as Linux moves `child_reaper` to a surviving thread. Caller holds
@@ -21783,7 +21783,7 @@ fn reparent_orphans(orphans: &[ProcessId], dying_pid: ProcessId, dying_group: &A
     // could terminate on another CPU → child stuck with ppid pointing to a dead
     // process and never added to any children list → permanent zombie leak.
     //
-    // R171-S-R170-5-01 FIX (SLICE 3): rewritten to resolve a LIVE reaper.
+    // Rewritten to resolve a LIVE reaper.
     // INVARIANTS (lock discipline — the residual-KILL fix):
     //   * NEVER hold the child PCB lock and an adopter PCB lock simultaneously.
     //     Holding both self-deadlocks deterministically when the orphan IS global
@@ -21798,7 +21798,7 @@ fn reparent_orphans(orphans: &[ProcessId], dying_pid: ProcessId, dying_group: &A
     // touched; namespaces that are shutting down are skipped.
     let table = PROCESS_TABLE.lock();
 
-    // GAP-5 G8: a thread's children go to a surviving thread of its group
+    // G8: a thread's children go to a surviving thread of its group
     // first (Linux find_alive_thread), so they stay the process's children.
     let sibling = live_group_member_locked(&table, dying_group, dying_pid);
     let mut woke_adopter = false;
@@ -21808,7 +21808,7 @@ fn reparent_orphans(orphans: &[ProcessId], dying_pid: ProcessId, dying_group: &A
             Some(arc) => arc,
             None => continue,
         };
-        // GAP-5 G8 (review D2): a thread of the group may have reaped this
+        // G8 (review D2): a thread of the group may have reaped this
         // child after the snapshot, and its pid may have been reused. Only a
         // child that still names the dying task is ours to move.
         if child_arc.lock().ppid != dying_pid {
@@ -21855,7 +21855,7 @@ fn reparent_orphans(orphans: &[ProcessId], dying_pid: ProcessId, dying_group: &A
             if cand == child_pid || cand == dying_pid {
                 continue;
             }
-            // GAP-5 G8: a multi-threaded init whose leader already exited is
+            // G8: a multi-threaded init whose leader already exited is
             // still the reaper; one of its live threads adopts.
             let Some(reaper) = resolve_reaper_locked(&table, cand) else {
                 continue;
@@ -21914,7 +21914,7 @@ fn reparent_orphans(orphans: &[ProcessId], dying_pid: ProcessId, dying_group: &A
     }
 }
 
-/// R171-S-R170-5-01 FIX (SLICE 3): link `child_pid` under live reaper `cand`, then
+/// Link `child_pid` under live reaper `cand`, then
 /// set the child's ppid — each under its OWN PCB lock, NEVER both held at once (the
 /// residual-KILL fix). Returns `None` (⇒ advance the candidate cursor) if `cand` is
 /// absent from the table or is not a live reaper (Zombie/Terminated), or
@@ -22017,7 +22017,7 @@ fn try_commit_reaper(
     Some(woke)
 }
 
-/// R171-S-R170-5-01 FIX (SLICE 3): no live reaper exists. Set a deterministic ppid
+/// No live reaper exists. Set a deterministic ppid
 /// (so getppid is well-defined) WITHOUT pushing into any dead/absent adopter's
 /// children list, and log the orphan as leaked. Child PCB lock alone.
 fn reparent_logged_leak(child_arc: &ProcessArc, child_pid: ProcessId, fallback_pid: ProcessId) {
@@ -22033,7 +22033,7 @@ fn reparent_logged_leak(child_arc: &ProcessArc, child_pid: ProcessId, fallback_p
     );
 }
 
-/// F.1 PID Namespace: Handle cascade killing when a namespace init dies
+/// PID Namespace: Handle cascade killing when a namespace init dies
 ///
 /// When the init process (PID 1) of a namespace exits, all other processes
 /// in that namespace receive SIGKILL. This is Linux semantics to ensure
@@ -22050,7 +22050,7 @@ fn handle_namespace_init_death(
     // Namespace teardown MUST unconditionally kill all members
     // regardless of credentials (the dying init may lack CAP_KILL / matching UIDs).
     //
-    // R171-S-R170-5-01 FIX (SLICE 3): This cascade runs mid-teardown of `dying_pid`,
+    // This cascade runs mid-teardown of `dying_pid`,
     // BEFORE `teardown_done` is published. It MUST take NO no-return path. The old
     // `send_signal_kernel(victim, SIGKILL)` routes a fatal signal through
     // `send_signal_inner`, whose `current_pid() == victim` arm calls the
@@ -22131,7 +22131,7 @@ fn handle_namespace_init_death(
     }
 }
 
-/// R171-S-R170-5-01 FIX (SLICE 3): Deferred, no-return-free remote kill used by the
+/// Deferred, no-return-free remote kill used by the
 /// namespace init-death cascade. Posts a pending exit (consumed at the victim's next
 /// syscall/IRQ safe point) and applies SIGKILL un-stop semantics so a job-control-
 /// stopped victim is made runnable and actually reaches that safe point — otherwise a
@@ -22162,7 +22162,7 @@ fn force_remote_kill(
     let _ = finish_process_exit_request(post);
 }
 
-/// GAP-5 G8: claim zombie `pid` for one waiter; false when another waiter of
+/// G8: claim zombie `pid` for one waiter; false when another waiter of
 /// the parent's group already holds it. Released by `release_wait_reap` when
 /// the report fails, so the zombie stays reapable.
 pub(crate) fn claim_wait_reap(pid: ProcessId) -> bool {
@@ -22175,14 +22175,14 @@ pub(crate) fn claim_wait_reap(pid: ProcessId) -> bool {
     })
 }
 
-/// GAP-5 G8: undo `claim_wait_reap` after a failed report.
+/// G8: undo `claim_wait_reap` after a failed report.
 pub(crate) fn release_wait_reap(pid: ProcessId) {
     if let Some(child) = get_process(pid) {
         child.lock().wait_claimed.store(false, Ordering::Release);
     }
 }
 
-/// GAP-5 (review D4): drop a child's own object that a sharing clone replaced
+/// (review D4): drop a child's own object that a sharing clone replaced
 /// with its creator's, and return its `arc_charge_bytes` when this drop freed it
 /// (the clone held the only reference), else 0. The caller returns the bytes to
 /// the child's payload charge (`release_displaced_charge`), so a thread is not
@@ -22217,7 +22217,7 @@ pub fn wait_process(pid: ProcessId) -> Option<i32> {
 
 /// 清理僵尸进程
 ///
-/// # Reaper Contract (H.0.9)
+/// # Reaper Contract
 ///
 /// **SAFETY:** This function MUST ONLY be called by a **reaper** — the parent process
 /// via `waitpid()`, the init reaper, or a never-scheduled child rollback path.
@@ -22251,7 +22251,7 @@ pub fn wait_process(pid: ProcessId) -> Option<i32> {
 ///   cleanup callbacks, and notify the scheduler. These callbacks may safely re-lock
 ///   `PROCESS_TABLE` since we no longer hold it.
 pub fn cleanup_zombie(pid: ProcessId) {
-    // cleanup_zombie is designed to be called by a reaper (parent
+    // cleanup_zombie() is designed to be called by a reaper (parent
     // via waitpid), NOT by the zombie itself. Self-reaping frees the active CR3
     // page tables and kernel stack while the calling code is still executing.
     // Runtime guard for release builds. debug_assert! is stripped in
@@ -22270,7 +22270,7 @@ pub fn cleanup_zombie(pid: ProcessId) {
         "cleanup_zombie called on self (pid={}) — self-reaping causes UAF",
         pid
     );
-    // Detach process from PROCESS_TABLE under lock.
+    // Phase 1: Detach process from PROCESS_TABLE under lock.
     // After `slot.take()`, no other code path can look up this PID in the table,
     // so the extracted Arc is the sole remaining reference to the PCB.
     let (reap_info, retired_process_table) = {
@@ -22386,7 +22386,7 @@ pub fn cleanup_zombie(pid: ProcessId) {
                 None
             }
         };
-        // GAP-5 slice 4 G1: membership follows the table slot. When the last
+        // Membership follows the table slot. When the last
         // non-leader leaves a group whose leader is already a torn-down zombie,
         // this removal is what makes the group reportable to its parent.
         let group_report = result
@@ -22406,7 +22406,7 @@ pub fn cleanup_zombie(pid: ProcessId) {
     // PROCESS_TABLE lock is released here.
     drop(retired_process_table);
 
-    // Free resources and run cross-subsystem cleanup WITHOUT holding PROCESS_TABLE.
+    // Phase 2: Free resources and run cross-subsystem cleanup WITHOUT holding PROCESS_TABLE.
     if let Some((
         (
             process,
@@ -22441,10 +22441,10 @@ pub fn cleanup_zombie(pid: ProcessId) {
         // These callbacks may re-lock PROCESS_TABLE (e.g., thread_group_size(),
         // get_process()) which is safe now since we no longer hold it.
         // Generation rides with the reaped PID (same identity contract as
-        // RF178-33 scheduler cleanup) so a recycled successor is never targeted.
+        // scheduler cleanup) so a recycled successor is never targeted.
         notify_ipc_process_cleanup(reaped_pid, tgid, ipc_ns_id, reaped_generation);
 
-        // E.5 Cpuset: decrement task count when process exits
+        // Cpuset: decrement task count when process exits
         notify_cpuset_task_left(cpuset_id);
 
         // Pass generation so a recycled PID's live queue entry
@@ -22472,7 +22472,7 @@ pub fn cleanup_zombie(pid: ProcessId) {
         try_recycle_reaped_pcb(process, fds_to_drop);
         klog!(Info, "Cleaned up zombie process {}", reaped_pid);
 
-        // GAP-5 slice 4 G1: report the group only after this thread is fully
+        // Report the group only after this thread is fully
         // gone, so the parent's reap of the leader never overlaps it.
         if let (Some(parent_pid), Some(group)) = (group_report, report_group) {
             notify_parent_of_group_exit(parent_pid, tgid, &group, false);
@@ -22482,7 +22482,7 @@ pub fn cleanup_zombie(pid: ProcessId) {
 
 /// Clean up a process that was created by `create_process()` but never scheduled.
 ///
-/// # Pre-scheduler Child Contract (H.0.9)
+/// # Pre-scheduler Child Contract
 ///
 /// This function is for **error-path cleanup only** — when `sys_clone()` or
 /// `enforce_lsm_task_fork()` creates a child via `create_process()` but encounters
@@ -22525,7 +22525,7 @@ pub fn cleanup_unscheduled_process(pid: ProcessId) {
         pid
     );
 
-    // Detach from PROCESS_TABLE under lock, capturing info for Phase 2.
+    // Phase 1: Detach from PROCESS_TABLE under lock, capturing info for Phase 2.
     let (cleanup_info, retired_process_table) = {
         let mut table = PROCESS_TABLE.lock();
 
@@ -22534,7 +22534,7 @@ pub fn cleanup_unscheduled_process(pid: ProcessId) {
                 note_process_table_remove_locked();
                 let mut proc = process.lock();
                 proc.state = ProcessState::Terminated;
-                // GAP-5 slice 4 G1: membership follows the table slot. A
+                // Membership follows the table slot. A
                 // never-run thread leaves a group whose creator is still alive,
                 // so its removal can never be the group's last-member report.
                 let remaining = proc.thread_group.leave_locked();
@@ -22542,13 +22542,13 @@ pub fn cleanup_unscheduled_process(pid: ProcessId) {
                     proc.tgid == pid || remaining >= 1,
                     "GAP-5 G1: rolled-back thread emptied its group"
                 );
-                // GAP-5 G8: a task that never ran leaves the live set here.
+                // G8: a task that never ran leaves the live set here.
                 if core::mem::take(&mut proc.group_live) {
                     let _ = proc.thread_group.leave_live();
                 }
 
                 let memory_space = proc.memory_space;
-                // RF180-19 defense-in-depth: this is an error/OOM rollback path.
+                // defense-in-depth: this is an error/OOM rollback path.
                 // The detached, never-scheduled PCB will never need namespace
                 // visibility again, so transfer its already-owned chain instead
                 // of allocating a clone while the system may be out of memory.
@@ -22604,7 +22604,7 @@ pub fn cleanup_unscheduled_process(pid: ProcessId) {
     // PROCESS_TABLE lock released here.
     drop(retired_process_table);
 
-    // Free resources without cross-subsystem callbacks.
+    // Phase 2: Free resources without cross-subsystem callbacks.
     if let Some((
         process,
         keep_address_space,
@@ -22614,7 +22614,7 @@ pub fn cleanup_unscheduled_process(pid: ProcessId) {
         cpuset_id,
     )) = cleanup_info
     {
-        // G.1 Observability: Unregister watchdog before releasing other resources.
+        // Observability: Unregister watchdog before releasing other resources.
         if let Some(handle) = watchdog_handle {
             if unregister_watchdog(&handle).is_err() {
                 debug_assert!(false, "reaped process carried a stale watchdog handle");
@@ -22629,7 +22629,7 @@ pub fn cleanup_unscheduled_process(pid: ProcessId) {
         };
         teardown.finish(false);
 
-        // F.1 PID Namespace: Detach from all namespaces.
+        // PID Namespace: Detach from all namespaces.
         crate::pid_namespace::detach_pid_chain(&pid_ns_chain, pid);
 
         if joined_cpuset {
@@ -22647,7 +22647,7 @@ pub fn cleanup_unscheduled_process(pid: ProcessId) {
 /// task holding the table closes its descriptors and returns the charge;
 /// earlier owners leave both to their siblings. Decided under the table lock,
 /// so exactly one owner tears down. The extracted descriptors must be dropped
-/// after the caller releases the PCB lock (socket destructors can lock
+/// after the caller releases the PCB lock (R154-3: socket destructors can lock
 /// other PCBs).
 /// Extracted file descriptors from `exit_process` to drop strictly outside
 /// `FilesTable` and `Process` locks. For small tables (`<= 8` FDs, `cap <= 16`),
@@ -22748,9 +22748,9 @@ fn release_files_owner_locked(
         decrement_fd_cap(&proc.cap_table, desc.as_ref());
     }
 
-    // J2-7: uncharge the per-cgroup FD budget. The charge is owned by the fd table
-    // and booked to `files.charge_cgroup`; only its last owner reaches this point
-    // (slice 3), so it is UNGATED by keep_address_space/mm_shared (unlike
+    // Uncharge the per-cgroup FD budget. The charge is owned by the fd table
+    // and booked to `files.charge_cgroup`; only its last owner reaches this point,
+    // so it is UNGATED by keep_address_space/mm_shared (unlike
     // the memory uncharge above). Uncharge
     // exactly the running charged count — authoritative, and may differ from
     // fd_count for a clone-error child that copied fds but failed before the
@@ -22801,7 +22801,7 @@ fn release_files_owner_locked(
 ///
 /// * `proc` - 进程引用
 /// * `keep_address_space` - R24-1 fix: 如果为 true，不释放地址空间（其他线程仍在使用）
-/// Resources detached from a dying `Process` under `proc.lock` whose
+/// Resources detached from a dying `Process` under `proc.lock()` whose
 /// heavy teardown (page-table walk, region pin release, and FileOps drop)
 /// runs strictly AFTER `proc.lock()` and `proc.mm.lock()` are released.
 struct DeferredProcessTeardown {
@@ -22857,7 +22857,7 @@ impl DeferredProcessTeardown {
 }
 
 fn free_process_resources(proc: &mut Process, keep_address_space: bool) -> DeferredProcessTeardown {
-    // D3-ARC-MM-SHARED: Lock the shared MmState to access mmap/brk metadata.
+    // Lock the shared MmState to access mmap/brk metadata.
     // For shared MmState (CLONE_VM), Arc::strong_count > 1 means other tasks
     // still reference this mm — non-last exit must NOT uncharge cgroup memory.
     let mm_shared = Arc::strong_count(&proc.mm) > 1;
@@ -22894,7 +22894,7 @@ fn free_process_resources(proc: &mut Process, keep_address_space: bool) -> Defer
     // cgroup memory_current, eventually blocking all allocations in the cgroup
     // (user-triggerable container DoS).
     //
-    // D3-ARC-MM-SHARED: Under shared MmState, only the last task holding the
+    // Under shared MmState, only the last task holding the
     // Arc performs uncharge (mm_shared == false). Non-last exits skip uncharge
     // to prevent double-uncharge / memory.max bypass.
     //
@@ -22909,7 +22909,7 @@ fn free_process_resources(proc: &mut Process, keep_address_space: bool) -> Defer
     //     uncharging here would corrupt the parent's cgroup accounting.
     //
     // Skip PROT_NONE reservations: they never allocated physical frames or
-    // charged cgroup memory (INV-MM-PROT-NONE).
+    // charged cgroup memory (R123-1 invariant INV-MM-PROT-NONE).
     if !keep_address_space && !mm_shared && proc.memory_space != 0 {
         let cgroup_id = proc.cgroup_id;
         // Detach shared-region metadata now, but defer dropping the Arcs until
@@ -22925,7 +22925,7 @@ fn free_process_resources(proc: &mut Process, keep_address_space: bool) -> Defer
         ));
         let mut total_uncharge: u64 = 0;
         for (_base, len_with_flags) in mm.mmap_regions.iter() {
-            // Annotate value type (opaque iter + Borrow-generic map).
+            // Annotate value type (opaque iter() + Borrow-generic map).
             let len_with_flags: &crate::syscall::MmapEntry = len_with_flags;
             if len_with_flags.is_prot_none() || len_with_flags.is_shared() {
                 continue;
@@ -22950,7 +22950,7 @@ fn free_process_resources(proc: &mut Process, keep_address_space: bool) -> Defer
             mm.elf_charged_bytes = 0;
         }
 
-        // J2-9 FIX: Uncharge the page-table-frame kmem (PT/PD/PDPT frames charged
+        // Uncharge the page-table-frame kmem (PT/PD/PDPT frames charged
         // by sys_mmap). The intermediate tables are freed below by
         // free_page_table_level at last-AS teardown, so the charge is released
         // here under the SAME gate as the mmap/heap/elf uncharge: only the last
@@ -22958,7 +22958,7 @@ fn free_process_resources(proc: &mut Process, keep_address_space: bool) -> Defer
         // exactly once. The non-last CLONE_VM exit (the else-if below) is a pt
         // no-op — surviving siblings still own the shared page-table frames.
         //
-        // R171-CG1x0 FIX (SLICE-0): by INVARIANT I' this single wholesale
+        // By INVARIANT I' this single wholesale
         // uncharge of `pt_charged_bytes` (== pt_inherited_bytes + |ledger|*0x1000)
         // drains BOTH lanes at once — the per-frame munmap path only ever touched
         // the ledger lane (and already decremented pt_charged_bytes for it), so this
@@ -23001,7 +23001,7 @@ fn free_process_resources(proc: &mut Process, keep_address_space: bool) -> Defer
     // Socket destructors (close → wake_all) can lock other Process PCBs,
     // causing lock inversion if we drop while holding the caller's Process lock.
     // The extracted fds are returned; the caller drops them AFTER releasing the lock.
-    // GAP-5 slice 3: the whole teardown runs under the fd-table lock (leaf
+    // The whole teardown runs under the fd-table lock (leaf
     // under this PCB lock); the extracted descriptors still drop outside both.
     // A repeated teardown of this task releases nothing a second time.
     let extracted_fds = if core::mem::replace(&mut proc.files_released, true) {
@@ -23028,7 +23028,7 @@ fn free_process_resources(proc: &mut Process, keep_address_space: bool) -> Defer
             proc.memory_space = 0;
             proc.user_memory_space = 0;
         } else {
-            // H.3 KPTI / N3.6: Detach roots from the PCB under lock, then free
+            // KPTI / N3.6: Detach roots from the PCB under lock, then free
             // page tables after dropping proc.lock() so long address-space walks
             // never hold the PCB spinlock and can call cond_resched() safely.
             deferred_memory_space = proc.memory_space;
@@ -23132,7 +23132,7 @@ fn reclaim_kernel_stack(args: [usize; 2]) {
         return;
     }
 
-    // The leaves are cleared but no CPU has been flushed. The batch
+    // C3 (#90): the leaves are cleared but no CPU has been flushed. The batch
     // keeps the block allocated and this PID's slot occupied until one
     // broadcast has covered this stack and its batch mates; only then does it
     // return the block and release the slot (or quarantine it, if the buddy
@@ -23313,7 +23313,7 @@ fn free_address_space_with_kpti_inner(
         let mut data_batch = AddressSpaceFreeBatch::new();
         let mut pt_batch = AddressSpaceFreeBatch::new();
 
-        // H.3 KPTI: detach/clear user PML4 before touching kernel sub-tables.
+        // KPTI: detach/clear user PML4 before touching kernel sub-tables.
         if user_memory_space != 0 {
             let (kpti_root, private_island_pdpt) =
                 crate::fork::detach_and_zero_kpti_user_pml4(user_memory_space);
@@ -23520,13 +23520,13 @@ unsafe fn free_page_table_level(
             // to `free_prezeroed_pages_batch`.
             raw[base_idx + off] = 0;
 
-            // Supervisor-only intermediate entries in the user-half
+            // supervisor-only intermediate entries in the user-half
             // are shared kernel tables and never walked or freed.
             if (raw_val & PTE_USER_BIT) == 0 || (raw_val & PTE_PRESENT_BIT) == 0 {
                 continue;
             }
 
-            // R192 FIX (LEAD-TEARDOWN-HUGE-1): no path maps a user huge page.
+            // No path maps a user huge page.
             if (raw_val & PTE_HUGE_BIT) != 0 {
                 klog_force!(
                     "[MM] teardown: dropped an unexpected USER huge leaf (level {}); frame not freed",
@@ -23637,11 +23637,11 @@ pub fn get_process_stats() -> ProcessStats {
 /// 1. mmap_regions (excluding PROT_NONE reservations which never charged)
 /// 2. brk heap (page-aligned brk - brk_start)
 /// 3. elf_charged_bytes (PT_LOAD segments + user stack from ELF loader)
-/// 4. mprotect_pending_bytes (in-flight PROT_NONE→real charges)
+/// 4. mprotect_pending_bytes (R147-1 FIX: in-flight PROT_NONE→real charges)
 ///
 /// This mirrors the uncharge logic in `free_process_resources()`.
 pub fn compute_cgroup_charged_bytes(proc: &Process) -> u64 {
-    // D3-ARC-MM-SHARED: Lock the shared MmState to read mmap/brk metadata.
+    // Lock the shared MmState to read mmap/brk metadata.
     let mm = proc.mm.lock();
 
     // Sum mmap region charges, skipping PROT_NONE reservations (never charged).
@@ -23682,17 +23682,17 @@ pub fn compute_cgroup_charged_bytes(proc: &Process) -> u64 {
     // Include pending exec (load_elf) charges.
     let pending_exec = mm.exec_pending_bytes;
 
-    // M0-7 item7 SLICE 4: include an in-flight user-stack grow's DATA charge that
+    // item7 SLICE 4: include an in-flight user-stack grow's DATA charge that
     // has been HARD-charged to the cgroup but not yet folded into elf_charged_bytes
     // (the Process lock is dropped for the grow's page-table work). Mirrors the
-    // R144-1 brk_pending_growth term so a cgroup migration racing the lock-dropped
+    // brk_pending_growth term so a cgroup migration racing the lock-dropped
     // window transfers the in-flight stack charge instead of stranding it.
     let pending_stack = mm.stack_grow_pending_bytes;
 
     // ELF loader charges (PT_LOAD segments + user stack).
     let elf_bytes = mm.elf_charged_bytes;
 
-    // J2-9 FIX: Include the page-table-frame kmem charge. MANDATORY for cgroup
+    // Include the page-table-frame kmem charge. MANDATORY for cgroup
     // migration correctness: cgroup migration transfers exactly
     // compute_cgroup_charged_bytes() from source to destination. If the pt term
     // were omitted, migration would under-transfer the pt bytes — the source
@@ -23713,7 +23713,7 @@ pub fn compute_cgroup_charged_bytes(proc: &Process) -> u64 {
         .saturating_add(pt_bytes)
 }
 
-/// R171-CG1x0 FIX (SLICE-0): reconcile the per-AS page-table provenance ledger
+/// Reconcile the per-AS page-table provenance ledger
 /// against the frames a `sys_munmap` prune reclaimed. Returns the bytes to uncharge
 /// = `0x1000 * |reclaimed ∩ ledger|` and REMOVES the matched frames from the ledger.
 ///
@@ -23808,7 +23808,7 @@ fn shared_fault_pt_provenance_and_capacity() {
     run_shared_fault_pt_ledger_self_test();
 }
 
-/// R192-RES-2 + LEAD-ROLLBACK-PRUNE-LEDGER-1: a rolled-back mapping debits the
+/// + LEAD-ROLLBACK-PRUNE-LEDGER-1: a rolled-back mapping debits the
 /// ledgered tables its rollback pruned, charges its unpruned tables to the
 /// untracked basis and never inserts a ledger key.
 #[cfg(test)]
@@ -23905,7 +23905,7 @@ pub fn run_pt_ledger_self_test() {
     assert_eq!(none, 0, "empty ledger debits nothing");
 }
 
-/// M2-1 SLICE-4a: in-kernel self-test for `MmState::record_pt_charge` — the
+/// in-kernel self-test for `MmState::record_pt_charge` — the
 /// extracted, unit-tested PT-charge fold that `sys_mprotect` Path-A now uses to
 /// charge the page-table frames a `PROT_NONE -> real` materialization builds
 /// (mirror of the inline `sys_mmap` Phase-3 fold). Validates INVARIANT I' on the
@@ -24053,7 +24053,7 @@ pub fn run_record_pt_charge_self_test() {
     assert!(inv(&child), "I' holds across inherited + ledgered lanes");
 }
 
-/// M0-7 item7 SLICE 4: pure unit test for the stack-grow accounting STATE MACHINE —
+/// item7 SLICE 4: pure unit test for the stack-grow accounting STATE MACHINE —
 /// the `stack_grow_floor` RLIMIT clamp and the FA-04 `commit_stack_grow` move. No
 /// Process / page-table / cgroup context is needed (the cgroup-charge telescoping is
 /// proven separately by `cgroup::run_stack_grow_cgroup_self_test`). Panics on failure;
@@ -24195,7 +24195,7 @@ fn oom_resident_pages(state: &MmState) -> u64 {
         .mmap_regions
         .iter()
         .fold(0usize, |total, (&base, &entry)| {
-            // U05-1 FIX: PROT_NONE VMAs reserve address space but do
+            // PROT_NONE VMAs reserve address space but do
             // not own resident frames. Counting them as RSS lets a
             // process win OOM victim selection merely by reserving a
             // large sparse range. Keep the snapshot aligned with the
@@ -24237,7 +24237,7 @@ fn oom_resident_pages(state: &MmState) -> u64 {
 
 #[cfg(test)]
 #[test]
-fn audit_20261031_oom_counts_heap_image_and_page_tables() {
+fn oom_counts_heap_image_and_page_tables() {
     let mut state = MmState::new(0);
     state.brk_start = 0x400001;
     state.brk = 0x404001;
@@ -24253,7 +24253,7 @@ fn audit_20261031_oom_counts_heap_image_and_page_tables() {
 
 #[cfg(test)]
 #[test]
-fn audit_20261031_oom_excludes_sparse_and_mremap_reservations() {
+fn oom_excludes_sparse_and_mremap_reservations() {
     let mut state = MmState::new(0);
     state
         .mmap_regions
@@ -24489,7 +24489,7 @@ pub fn oom_kill(pid: ProcessId, generation: u64, exit_code: i32) -> bool {
     }
 
     let post = request_process_exit_locked(&mut proc, exit_code, crate::get_ticks());
-    // GAP-5 slice 4 G2: the threads share the victim's memory, so killing one
+    // The threads share the victim's memory, so killing one
     // frees nothing; its teardown ends the whole group.
     if post != FatalExitPost::None {
         proc.group_fatal = true;
@@ -24808,7 +24808,7 @@ mod process_hotpath_tests {
     }
 
     #[test]
-    fn n4_vfork_detach_and_exec_swap_single_owner_contract() {
+    fn vfork_detach_and_exec_swap_single_owner_contract() {
         mm::publish_heap_budgets();
         let parent = Process::try_new_pcb(
             1,

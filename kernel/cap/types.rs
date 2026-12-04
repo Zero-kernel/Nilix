@@ -83,7 +83,7 @@ impl NamespaceId {
 
 /// Capability identifier: high 48 bits = generation, low 16 bits = slot index.
 ///
-/// # Encoding (Extended from 32-bit to 48-bit generation)
+/// # Encoding (R29-4 FIX: Extended from 32-bit to 48-bit generation)
 ///
 /// ```text
 /// 63              16 15              0
@@ -256,7 +256,7 @@ bitflags::bitflags! {
         /// Reserved observability bit retained for capability-ABI
         /// stability.
         ///
-        /// RF187-1 policy: KCOV is currently host-root-only.  There is no
+        /// policy: KCOV is currently host-root-only.  There is no
         /// production mint or delegation path for this bit, and the KCOV
         /// syscall gate intentionally does not treat it as authority.  A
         /// future identity-bound issuance design may consume the bit only
@@ -357,7 +357,7 @@ impl fmt::Debug for CapFlags {
 /// IPC endpoint identifier (from ipc crate).
 pub type EndpointId = u64;
 
-/// Pipe end identifier for capability tracking.
+/// Pipe end identifier for capability tracking (U.S2-SLICE-3).
 ///
 /// PLAIN DATA by design (CRITICAL-5): the capability entry must never hold the
 /// `Arc<ipc::Pipe>` itself — a CapObject-held Arc would make `revoke()` a
@@ -373,7 +373,7 @@ pub struct Pipe {
     pub end_type: PipeEndType,
 }
 
-/// Which end of a pipe a `CapObject::Pipe` capability covers.
+/// Which end of a pipe a `CapObject::Pipe` capability covers (U.S2-SLICE-3).
 ///
 /// Local to the cap crate (cap cannot depend on ipc — dependency direction);
 /// `ipc::pipe::PipeEndType` maps 1:1 onto this at the allocation site.
@@ -424,7 +424,7 @@ pub enum CapObject {
     /// IPv4/IPv6 `CapObject::Socket` so IDs can never alias across domains).
     UnixSocket(Socket),
 
-    /// Epoll instance identity (plain data, NO Arc).
+    /// epoll instance identity (plain data, NO Arc).
     Epoll(u64),
 
     /// Eventfd instance identity (plain data, NO Arc).
@@ -439,10 +439,10 @@ pub enum CapObject {
     /// Pidfd instance identity (plain data, NO Arc).
     PidFd(u64),
 
-    /// Anonymous pipe end (plain data, NO Arc — see [`Pipe`]).
+    /// Anonymous pipe end (U.S2-SLICE-3: plain data, NO Arc — see [`Pipe`]).
     Pipe(Pipe),
 
-    /// Regular file (RESERVED: plain data, NO Arc).
+    /// Regular file (U.S2-SLICE-3B RESERVED: plain data, NO Arc).
     RegularFile(RegularFile),
 
     /// Shared memory region handle.
@@ -459,7 +459,7 @@ pub enum CapObject {
 }
 
 impl CapObject {
-    /// Does this capability's lifecycle ride the fd lifecycle?
+    /// U.S2-SLICE-3: does this capability's lifecycle ride the fd lifecycle?
     ///
     /// fd-BACKED caps are allocated at an fd-install site (sys_socket/
     /// sys_accept → `Socket`, sys_pipe/sys_pipe2 → `Pipe`, SLICE-3B open →
@@ -473,7 +473,7 @@ impl CapObject {
     /// must leave them VERBATIM (BV-3 scoping). `File(Arc<dyn FileOps>)` is
     /// deliberately NOT fd-backed here: it has no construction site, and
     /// revoking one from reconcile would drop a `dyn FileOps` under the
-    /// parent Process lock (inversion class) — excluded fail-safe.
+    /// parent Process lock (R154-3 inversion class) — excluded fail-safe.
     #[inline]
     pub fn is_fd_backed(&self) -> bool {
         matches!(
@@ -542,7 +542,7 @@ pub struct CapEntry {
     /// Behavioral flags (CLOEXEC, CLOFORK, etc.).
     pub flags: CapFlags,
 
-    /// Reference count for shared ownership (dup/fork).
+    /// U.S2-SLICE-2: Reference count for shared ownership (dup/fork).
     /// Starts at 1 on allocate, incremented on dup/fork, decremented on close.
     /// Revocation happens only at refcount→0.
     /// pub(crate) to allow lib.rs to construct CapEntry in Clone/lookup.
@@ -572,7 +572,7 @@ impl CapEntry {
         }
     }
 
-    /// Increment reference count (dup/fork).
+    /// U.S2-SLICE-2: Increment reference count (dup/fork).
     #[inline]
     pub fn increment_refcount(&self) {
         let result = self
@@ -581,7 +581,7 @@ impl CapEntry {
         debug_assert!(result.is_ok(), "CapEntry refcount overflow");
     }
 
-    /// Decrement reference count (close).
+    /// U.S2-SLICE-2: Decrement reference count (close).
     /// Returns true if refcount reached 0 (should revoke).
     ///
     /// Zero is terminal.  A duplicate close is rejected without wrapping the
@@ -600,7 +600,7 @@ impl CapEntry {
         prev == 1
     }
 
-    /// Get current refcount (for debugging/auditing).
+    /// U.S2-SLICE-2: Get current refcount (for debugging/auditing).
     #[inline]
     pub fn refcount(&self) -> usize {
         self.refcount.load(Ordering::SeqCst)
@@ -634,7 +634,7 @@ impl CapEntry {
 /// This struct links the capability system to the network socket table.
 /// The socket_id corresponds to the `SocketState.id` field in `socket_table()`.
 ///
-/// # Enhancement: Network Namespace Isolation
+/// # R75-1 Enhancement: Network Namespace Isolation
 ///
 /// The `net_ns_id` field identifies which network namespace this socket
 /// belongs to. Socket operations validate that the calling process's

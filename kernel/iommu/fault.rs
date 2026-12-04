@@ -210,7 +210,7 @@ impl FaultRecord {
             return None;
         }
         let source_id = (hi & 0xFFFF) as u16;
-        // Supported legacy FRCD has FR at 39:32 and T at 62.
+        // P3-2-F4: supported legacy FRCD has FR at 39:32 and T at 62.
         // Scalable PASID/execute fields are not part of the accepted format.
         let reason = ((hi >> 32) & 0xFF) as u8;
         let fault_reason = FaultReason::from_code(reason);

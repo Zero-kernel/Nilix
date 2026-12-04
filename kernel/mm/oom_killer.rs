@@ -330,7 +330,7 @@ pub fn score_process(info: &OomProcessInfo) -> i64 {
 
 /// Emit audit event for OOM kill
 ///
-/// In addition to klog!(Error, ...) (for console visibility), invoke the
+/// In addition to klog!(Error,...) (for console visibility), invoke the
 /// tamper-evident audit subsystem via the registered callback. This ensures OOM
 /// kill events are included in the hash-chained audit trail and cannot be silently
 /// dropped or tampered with.

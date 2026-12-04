@@ -555,7 +555,7 @@ STRUCT_REFS = {
         c_fields=[("sigev_value", 0), ("sigev_signo", 8), ("sigev_notify", 12)],
     ),
     "VfsStat": dict(
-        # D2-ABI-STAT-LAYOUT RESOLVED (2026-07-24): converted from the former
+        # RESOLVED (2026-07-24): converted from the former
         # 112-byte private layout to the Linux x86-64 struct stat wire layout.
         # pad0/unused0..2 are explicit zero fields (no implicit padding).
         src="syscall_helpers", layer=LINUX_UAPI,
@@ -625,7 +625,7 @@ STRUCT_REFS = {
         ],
     ),
     "UtsName": dict(
-        # D2-ABI-STAT-LAYOUT LOW leg RESOLVED (2026-07-24): domainname added ->
+        # LOW leg RESOLVED (2026-07-24): domainname added ->
         # full Linux new_utsname (6 x [u8;65] = 390B).
         src="syscall_abi", layer=LINUX_UAPI,
         cite="include/uapi/linux/utsname.h struct new_utsname (390B incl. "

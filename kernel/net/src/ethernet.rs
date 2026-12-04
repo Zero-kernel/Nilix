@@ -1,4 +1,4 @@
-//! Ethernet frame parsing and building for Zero-OS
+//! Ethernet frame parsing and building for Zero-OS (Phase D.2)
 //!
 //! This module provides Ethernet II frame handling with basic validation.
 //!

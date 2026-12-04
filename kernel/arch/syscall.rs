@@ -82,7 +82,7 @@ const RFLAGS_VIF: u64 = 1 << 19;
 /// RFLAGS VIP 位 (virtual interrupt pending)
 const RFLAGS_VIP: u64 = 1 << 20;
 
-/// R192-6 FIX (D5-ARC-1): RFLAGS bits a user context never carries back to
+/// RFLAGS bits a user context never carries back to
 /// Ring 3 on SYSRET or IRET: IOPL(12-13), NT(14), RF(16), VM(17), AC(18),
 /// VIF(19), VIP(20). R67-9 documented IOPL/NT/RF/VM/VIF/VIP, but its literal
 /// `~0x1D3000` cleared AC (bit 18) in place of NT and VM. AC stays cleared, as
@@ -112,7 +112,7 @@ const SYSCALL_FRAME_SIZE: usize = SYSCALL_FRAME_QWORDS * 8;
 
 /// Scratch stack size per logical CPU.
 ///
-/// R104-7 DOC: Each CPU gets a private 4 KiB scratch stack used exclusively
+/// DOC: Each CPU gets a private 4 KiB scratch stack used exclusively
 /// inside the `syscall_entry` assembly trampoline.  The stack is active only
 /// while maskable interrupts are disabled (SFMASK clears IF), so it cannot be
 /// re-entered by another syscall.  NMIs and machine-check exceptions can still
@@ -357,7 +357,7 @@ pub(crate) unsafe fn set_percpu_kernel_rsp0(cpu_id: usize, stack_top: u64) {
 static mut SYSCALL_PERCPU: [SyscallPerCpu; SYSCALL_MAX_CPUS] =
     [SyscallPerCpu::new(); SYSCALL_MAX_CPUS];
 
-/// H.3 KPTI: Update the per-CPU dual-CR3 pair used by the syscall trampoline.
+/// KPTI: Update the per-CPU dual-CR3 pair used by the syscall trampoline.
 ///
 /// Called from `activate_memory_space()` during context switch when the active
 /// address space changes.  The assembly entry/exit trampoline reads these values
@@ -398,11 +398,11 @@ pub const PERCPU_USER_RSP_OFFSET: usize = 8;
 pub const PERCPU_FRAME_PTR_OFFSET: usize = 16;
 /// Offset of syscall_active flag in SyscallPerCpu
 pub const PERCPU_SYSCALL_ACTIVE_OFFSET: usize = 24;
-/// H.3 KPTI: Offset of kpti_kernel_cr3 in SyscallPerCpu
+/// KPTI: Offset of kpti_kernel_cr3 in SyscallPerCpu
 pub const PERCPU_KPTI_KERNEL_CR3_OFFSET: usize = 32;
-/// H.3 KPTI: Offset of kpti_user_cr3 in SyscallPerCpu
+/// KPTI: Offset of kpti_user_cr3 in SyscallPerCpu
 pub const PERCPU_KPTI_USER_CR3_OFFSET: usize = 40;
-/// H.3 KPTI: Offset of kpti_tmp scratch slot in SyscallPerCpu
+/// KPTI: Offset of kpti_tmp scratch slot in SyscallPerCpu
 pub const PERCPU_KPTI_TMP_OFFSET: usize = 48;
 /// M0 item 5: Offset of frame_owner_pid in SyscallPerCpu (Rust-only, no ASM use).
 pub const PERCPU_FRAME_OWNER_OFFSET: usize = 56;
@@ -563,7 +563,7 @@ static SYSCALL_GS_READY_MASK: core::sync::atomic::AtomicU64 = core::sync::atomic
 /// already-kernel GS on CPL0 IRQ), GS must address per-CPU syscall metadata.
 /// Scheduling or KPTI CR3 loads with user GS active is the R178-1 class.
 ///
-/// S-2 (D3-ARC-GS-ASSERT): the check is exact-slot, not array-range. A foreign
+/// The check is exact-slot, not array-range. A foreign
 /// CPU's slot inside `SYSCALL_PERCPU` would still mean cross-CPU state
 /// corruption on schedule, so range membership alone is insufficient.
 ///
@@ -593,7 +593,7 @@ pub fn assert_kernel_gs_base() {
     );
 }
 
-/// S-2: the enforcement predicate — `gs_base` must be **exactly** this CPU's
+/// The enforcement predicate — `gs_base` must be **exactly** this CPU's
 /// `SYSCALL_PERCPU` slot. Factored out so the negative self-test exercises the
 /// same predicate the production assertion uses (an array-range check would
 /// wrongly return true for a foreign CPU's slot).
@@ -602,7 +602,7 @@ fn gs_base_is_exact_slot(gs_base: u64, cpu: usize) -> bool {
     gs_base == expected_gs_slot(cpu)
 }
 
-/// S-2: address of the exact `SYSCALL_PERCPU[cpu]` slot this CPU must have in
+/// Address of the exact `SYSCALL_PERCPU[cpu]` slot this CPU must have in
 /// `IA32_GS_BASE` after kernel entry.
 ///
 /// # Panics
@@ -706,7 +706,7 @@ pub unsafe fn init_syscall_msr(syscall_entry: u64) {
         RFLAGS_IF | RFLAGS_TF | RFLAGS_DF | RFLAGS_AC | RFLAGS_IOPL | RFLAGS_NT | RFLAGS_RF;
     wrmsr(IA32_SFMASK, sfmask);
 
-    // GS base initialization moved to init_syscall_percpu
+    // GS base initialization moved to init_syscall_percpu()
     // which is called per-CPU after stack allocation. The kernel GS base
     // will point to each CPU's SyscallPerCpu structure for GS-relative
     // addressing in syscall entry/exit.
@@ -804,7 +804,7 @@ pub struct SyscallFrame {
 /// 只能在 syscall 处理器内部调用（即 syscall_dispatcher 执行期间）。
 /// 在 syscall 处理结束后，返回的指针将无效。
 ///
-/// # FIX: Lifetime Containment
+/// # R102-6 FIX: Lifetime Containment
 ///
 /// The underlying data is only valid for the duration of the active syscall on
 /// this CPU. This function is private (`fn`, not `pub fn`) and exists solely as
@@ -816,7 +816,7 @@ pub struct SyscallFrame {
 ///
 /// 返回 Some(&SyscallFrame) 如果在 syscall 上下文中，否则返回 None
 fn get_current_syscall_frame_inner() -> Option<&'static kernel_core::SyscallFrame> {
-    // Use current_cpu_id instead of hardcoded slot 0
+    // Use current_cpu_id() instead of hardcoded slot 0
     let cpu_id = cpu_local::current_cpu_id();
     if cpu_id >= SYSCALL_MAX_CPUS {
         return None;
@@ -1079,7 +1079,7 @@ pub unsafe fn init_syscall_percpu(cpu_id: usize) {
     wrmsr(IA32_FS_BASE, 0);
     wrmsr(IA32_GS_BASE, 0);
 
-    // R100-2 FIX (double-fault regression): 立即执行 SWAPGS，使内核从启动
+    // 立即执行 SWAPGS，使内核从启动
     // 开始就运行在 "post-SWAPGS" 状态：
     //   IA32_GS_BASE         = 内核 per-CPU 指针（内核态活跃使用）
     //   IA32_KERNEL_GS_BASE  = 0（将由调度器写入用户 GS 值）
@@ -1355,7 +1355,7 @@ unsafe extern "C" fn syscall_iretq_trampoline(
         "mov r14, [rdi + {off_r14}]",
         "mov r15, [rdi + {off_r15}]",
         "mov rdi, [rdi + {off_rdi}]",
-        // H.3 KPTI: switch to user CR3 before SWAPGS + IRETQ while kernel GS is active.
+        // KPTI: switch to user CR3 before SWAPGS + IRETQ while kernel GS is active.
         "mov qword ptr gs:[{percpu_kpti_tmp}], rdx",
         "mov rdx, qword ptr gs:[{percpu_kpti_user_cr3}]",
         "test rdx, rdx",
@@ -1553,7 +1553,7 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
         // directly into the kernel-stack SyscallFrame below.
         "mov qword ptr gs:[{percpu_kpti_tmp}], rax",
 
-        // H.3 KPTI: Switch to kernel CR3 before touching per-task kernel data.
+        // KPTI: Switch to kernel CR3 before touching per-task kernel data.
         //
         // If kpti_kernel_cr3 == kpti_user_cr3 (KPTI disabled), the compare-and-skip
         // avoids the expensive `mov cr3` entirely.
@@ -1656,11 +1656,11 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
         "cli",                                      // 禁用中断
 
         // ========================================
-        // Release the active bit. Nested entries never reach
+        // Release the active bit.  Nested entries never reach
         // this epilogue: they use the register-only paths at labels 7/8.
         "mov qword ptr gs:[{percpu_syscall_active}], 0",  // 释放标志
 
-        // R172-04 / KSA SMP TLS: every writer in the closed set (scheduler
+        // SMP TLS: every writer in the closed set (scheduler
         // switch-in W1, arch_prctl W3, execve W4, and init_syscall_percpu)
         // unconditionally commits both `IA32_FS_BASE` and `IA32_KERNEL_GS_BASE`
         // via `stage_pending_tls_bases()` before returning or switching in.
@@ -1723,7 +1723,7 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
         // ========================================
         // 阶段 7: 返回用户态 (SYSRET 快速路径)
         // ========================================
-        // H.3 KPTI: Switch back to user CR3 immediately before SYSRETQ.
+        // KPTI: Switch back to user CR3 immediately before SYSRETQ.
         //
         // At this point RSP holds the user RSP and all user registers except RDX
         // have been restored.  We use the per-CPU kpti_tmp scratch slot to preserve
@@ -1763,7 +1763,7 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
         "call {bad_return}",                        // syscall_bad_return() 不返回
 
         // ========================================
-        // Register-only nested-entry exits
+        // register-only nested-entry exits
         // ========================================
         // Label 7 handles a second user-origin entry while the active bit is
         // owned.  The hardware left RSP on the user stack, so no stack switch
@@ -1794,7 +1794,7 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
         percpu_frame_ptr = const PERCPU_FRAME_PTR_OFFSET,
         // Offset for nested syscall detection flag
         percpu_syscall_active = const PERCPU_SYSCALL_ACTIVE_OFFSET,
-        // H.3 KPTI: Per-CPU dual-CR3 offsets for entry/exit CR3 switching
+        // KPTI: Per-CPU dual-CR3 offsets for entry/exit CR3 switching
         percpu_kpti_kernel_cr3 = const PERCPU_KPTI_KERNEL_CR3_OFFSET,
         percpu_kpti_user_cr3 = const PERCPU_KPTI_USER_CR3_OFFSET,
         percpu_kpti_tmp = const PERCPU_KPTI_TMP_OFFSET,
@@ -1859,10 +1859,10 @@ extern "C" fn syscall_bad_return(user_rip: u64, user_rsp: u64) -> ! {
     // Terminate the current process with SIGSEGV-style exit code
     if let Some(pid) = kernel_core::process::current_pid() {
         // Exit code 128 + 11 = 139 (SIGSEGV)
-        // Do NOT call cleanup_zombie on self — it frees
+        // Do NOT call cleanup_zombie() on self — it frees
         // the active CR3 page tables and kernel stack while we are still
         // executing on them. Parent will reap via waitpid.
-        // Use centralized terminate_self_and_halt.
+        // Use centralized terminate_self_and_halt().
         kernel_core::process::terminate_self_and_halt(pid, 139);
     }
 

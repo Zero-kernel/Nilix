@@ -245,7 +245,7 @@ impl KeyboardBuffer {
             }
 
             if !self.push(ch) {
-                // U51-3 FIX: retain explicit loss telemetry for every input
+                // Retain explicit loss telemetry for every input
                 // path, including control characters, instead of silently
                 // discarding a keystroke when the bounded ring is full.
                 self.dropped = self.dropped.saturating_add(1);
@@ -407,7 +407,7 @@ static DROPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 /// * `scancode` - Raw PS/2 Set 1 scancode from port 0x60
 #[inline]
 pub fn push_scancode(scancode: u8) {
-    // U51-4 FIX: IRQ exclusion stays explicit at the API boundary (in
+    // IRQ exclusion stays explicit at the API boundary (in
     // `with_buffer`). Hardware enters with IF=0, but callers/tests may invoke
     // this helper from a soft-interrupt path where that is not guaranteed.
     with_buffer(|buffer| buffer.process_scancode(scancode));

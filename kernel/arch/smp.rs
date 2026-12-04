@@ -56,10 +56,10 @@ pub fn register_ap_security_init(callback: fn() -> bool) {
 // ============================================================================
 
 /// Physical address where immutable AP trampoline code + GDT is copied
-/// (must be < 1MB, page-aligned). Never writable while executable (U55-6).
+/// (must be < 1MB, page-aligned). Never writable while executable.
 const TRAMPOLINE_PHYS: u64 = 0x8000;
 
-/// U55-6: Separate low-memory 4 KiB page for per-AP mutable `ApTrampolineData`.
+/// Separate low-memory 4 KiB page for per-AP mutable `ApTrampolineData`.
 /// Keeping data on its own non-executable page lets `TRAMPOLINE_PHYS` (`0x8000`)
 /// transition once (`RW+NX` write -> `PML4[511]` RO+NX -> `PML4[0]` R-X ->
 /// `PML4[0]` RO+NX) with zero writable alias during AP bring-up.
@@ -124,7 +124,7 @@ const AP_READY_TIMEOUT: usize = 1_000_000;
 const PROCESS_DEFERRED_ACK_TIMEOUT_SECONDS: u64 = 30;
 const PROCESS_DEFERRED_ACK_MAX_SPINS: u64 = 250_000_000;
 
-/// S-4 FIX: consult the HPET deadline only once per this many spins.
+/// Consult the HPET deadline only once per this many spins.
 ///
 /// `ProcessDeferredAckDeadline::expired()` is an MMIO read; performing it on
 /// every failed ACK spin serializes the wait loop on uncached MMIO traffic.
@@ -190,7 +190,7 @@ impl ProcessDeferredAckDeadline {
 /// This is written by BSP and read by AP trampoline code.
 /// Located at a fixed offset within the trampoline.
 ///
-/// # FIX
+/// # R67-2 FIX
 ///
 /// Added `data_claimed` field - the AP sets this to 1 after reading all data,
 /// allowing BSP to safely move to the next AP without risking data corruption.
@@ -711,7 +711,7 @@ fn make_trampoline_executable() {
 
         let trampoline_pt_idx = (TRAMPOLINE_PHYS / 0x1000) as usize; // 0x8000 / 4096 = 8
 
-        // Step 1 (U55-6 / N3.1a): Strip WRITABLE (keep NO_EXECUTE) on BOTH
+        // Step 1: Strip WRITABLE (keep NO_EXECUTE) on BOTH
         // high-half aliases of `TRAMPOLINE_PHYS` — `PML4[511]/PDPT[510]/PD[0]`
         // (kernel image alias) and `PML4[273]/PDPT[0]/PD[0]` (linear direct map)
         // BEFORE granting execute on PML4[0], and flush TLB so no stale writable
@@ -767,7 +767,7 @@ fn make_trampoline_executable() {
         new_flags.remove(PageTableFlags::NO_EXECUTE);
         pt_entry.set_addr(pt_entry.addr(), new_flags);
 
-        // Use PCID-aware flush instead of raw tlb::flush_all
+        // Use PCID-aware flush instead of raw tlb::flush_all()
         mm::tlb_shootdown::flush_all_local();
         klog_always!(
             "[SMP] Trampoline (4KB page) transitioned RW+NX -> R-X (high-half alias RO+NX)"
@@ -814,7 +814,7 @@ fn make_trampoline_nonexecutable() {
             }
         }
 
-        // R68-2 + Issue #109 §1.2 (H3): restoring NX on the boot trampoline
+        // + Issue #109 §1.2 (H3): restoring NX on the boot trampoline
         // affects a shared low-identity mapping; broadcast unconditionally to
         // every online CPU regardless of its active CR3 (one-time boot path).
         mm::flush_all_address_spaces();
@@ -855,8 +855,8 @@ fn lapic_ids_are_unique(lapic_ids: &[u32]) -> bool {
 }
 
 /// End SMP bring-up for `cpu_local`: choose how every CPU finds its id
-/// (C3 repair 2, #90), print the choice, then stop the CPU-0 fallback
-/// . Every exit of `start_aps` that ends bring-up goes through here.
+/// (C3 repair 2, #90), print the choice, then stop the CPU-0 fallback.
+/// Every exit of `start_aps` that ends bring-up goes through here.
 fn finish_cpu_local_smp_init() {
     let method = cpu_local::select_identity_method();
     klog_always!("CPU identity lookup: {}", method.name());
@@ -917,7 +917,7 @@ pub fn start_aps() -> usize {
 
     klog_always!("[SMP] Found {} AP(s), starting...", ap_lapic_ids.len());
 
-    // U55-6: Copy immutable trampoline code + GDT while 0x8000 is RW+NX in
+    // Copy immutable trampoline code + GDT while 0x8000 is RW+NX in
     // PML4[511] and RO+NX in PML4[0], THEN transition 0x8000 to R-X in PML4[0]
     // with RO+NX on its PML4[511] alias (zero writable/executable overlap).
     let trampoline = generate_trampoline();
@@ -1019,7 +1019,7 @@ pub fn start_aps() -> usize {
             }
         }
 
-        // Wait for the AP to finish all pre-publication initialization,
+        // wait for the AP to finish all pre-publication initialization,
         // then make an explicit BSP admission decision. A timeout rejects this AP
         // and stops bring-up, preserving a dense online-ID prefix for legacy
         // count-indexed consumers while bitmap consumers remain authoritative.
@@ -1158,7 +1158,7 @@ pub fn wait_for_process_deferred_acknowledgements() {
     }
     let expected_ap_mask = expected_online_mask & !1u64;
 
-    // Use an independently advancing hardware deadline when
+    // use an independently advancing hardware deadline when
     // available, with the finite spin ceiling below as the fail-closed floor.
     let deadline = ProcessDeferredAckDeadline::new();
     let mut spins = 0u64;
@@ -1171,7 +1171,7 @@ pub fn wait_for_process_deferred_acknowledgements() {
             break;
         }
         spins = spins.saturating_add(1);
-        // S-4 FIX: the spin ceiling is exact (checked every iteration); the
+        // The spin ceiling is exact (checked every iteration); the
         // HPET MMIO deadline read is batched to every
         // PROCESS_DEFERRED_ACK_HPET_POLL_INTERVAL spins.
         if spins >= PROCESS_DEFERRED_ACK_MAX_SPINS
@@ -1327,7 +1327,7 @@ pub extern "C" fn ap_rust_entry(
     kernel_core::force_init_resched_locals();
     // Force-init usercopy CpuLocal statics (SMAP_GUARD_DEPTH +
     // USER_COPY_STATE) on this AP before interrupts are enabled — same lazy-alloc
-    // deadlock hazard as the IRQ/resched locals (was never wired in).
+    // deadlock hazard as the IRQ/resched locals (R163-6 was never wired in).
     kernel_core::force_init_usercopy_locals();
 
     // Real-hardware / KVM parity: the 32-bit protected-mode trampoline masks
@@ -1417,7 +1417,7 @@ pub extern "C" fn ap_rust_entry(
         .get()
         .copied()
         .expect("per-AP security initialization callback not registered");
-    // RF178-23 / P0-B VT-1 FIX: Do not advertise an AP whose local mitigation
+    // Do not advertise an AP whose local mitigation
     // MSRs cannot meet the BSP-published Spectre floor. Prefer clean rejection
     // (halt before IRQ/online/shootdown publication) over panic-on-AP — panic
     // can race BSP admission and is harder to observe on serial.
@@ -1582,7 +1582,7 @@ fn run_ap_test_probe_if_targeted(this_cpu: usize) {
 fn ap_idle_loop() -> ! {
     let mut process_deferred_ready_acknowledged = false;
     loop {
-        // R169-5 FIX (D1-CGROUP-IRQ-L5): Run the full deferred-work drain with
+        // Run the full deferred-work drain with
         // interrupts ENABLED. reschedule_if_needed() is NOT a lightweight check
         // — it is the system's process-context deferred-work flush: blocking
         // Level-8 TCP-timer teardown (sockets/tcp_conns), the J2-8 Level-5
@@ -1656,7 +1656,7 @@ fn ap_idle_loop() -> ! {
                 },
             );
         } else {
-            // Close the publication-to-halt race. If readiness
+            // close the publication-to-halt race. If readiness
             // became visible after the IRQ-enabled check above, loop back
             // before HLT so the full drain runs with interrupts enabled. If
             // publication happens after this check, the BSP's post-publication
@@ -1690,7 +1690,7 @@ fn acknowledge_process_deferred_work() {
 ///
 /// Returns the virtual address of the stack top (highest address).
 fn alloc_ap_stack() -> u64 {
-    // N3.1a (#67): AP bootstrap/idle stacks MUST reside inside the KPTI entry
+    // AP bootstrap/idle stacks MUST reside inside the KPTI entry
     // island (`PML4[511]/PDPT[510]`, `KERNEL_VIRT_BASE + [0, 1 GiB)`) because
     // an AP executes `mov cr3, user_cr3` during Ring-3 transitions while the
     // general linear direct map (`PML4[273]`) is unmapped in user KPTI roots.
@@ -1760,7 +1760,7 @@ struct RsdpV2 {
 
 /// ACPI SDT header
 ///
-/// E.1 HPET: Made pub(crate) so hpet.rs can access ACPI table parsing.
+/// HPET: Made pub(crate) so hpet.rs can access ACPI table parsing.
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
 pub(crate) struct SdtHeader {
@@ -1836,7 +1836,7 @@ unsafe fn parse_madt() -> Option<Vec<u32>> {
         let entry_len = table[offset + 1] as usize;
 
         if entry_len < 2 || offset + entry_len > total_len {
-            // S-3 FIX: a structurally malformed entry invalidates the whole
+            // A structurally malformed entry invalidates the whole
             // table. Accepting the valid prefix would silently start fewer
             // APs from a corrupt MADT; fail closed to BSP-only enumeration,
             // matching the RF180-58 duplicate/over-capacity polarity.
@@ -1853,7 +1853,7 @@ unsafe fn parse_madt() -> Option<Vec<u32>> {
         // Entry type 0 = Processor Local APIC
         if entry_type == 0 {
             if entry_len < core::mem::size_of::<ProcessorLocalApic>() {
-                // S-3 FIX: a truncated Local APIC entry is the same structural
+                // A truncated Local APIC entry is the same structural
                 // corruption as a malformed generic entry; reject the whole
                 // table rather than silently skipping a CPU record.
                 klog_always!(
@@ -1887,7 +1887,7 @@ unsafe fn parse_madt() -> Option<Vec<u32>> {
         offset += entry_len;
     }
 
-    // S-3 FIX: the walk must consume the table exactly. A 1-byte trailing
+    // The walk must consume the table exactly. A 1-byte trailing
     // remainder exits the loop "successfully" but is the same structural
     // corruption as a malformed entry; reject the whole table.
     if offset != total_len {
@@ -1910,7 +1910,7 @@ unsafe fn parse_madt() -> Option<Vec<u32>> {
 /// For UEFI systems, the bootloader provides the RSDP address from the
 /// EFI Configuration Table. For legacy BIOS systems, we scan 0xE0000-0x100000.
 ///
-/// E.1 HPET: Made pub(crate) so hpet.rs can locate ACPI tables.
+/// HPET: Made pub(crate) so hpet.rs can locate ACPI tables.
 pub(crate) unsafe fn find_rsdp() -> Option<(u64, u64)> {
     // First try bootloader-provided RSDP address (UEFI path)
     let rsdp_phys = RSDP_PHYS_ADDR.load(Ordering::Acquire);
@@ -1976,7 +1976,7 @@ unsafe fn validate_rsdp_at(phys: u64) -> Option<(u64, u64)> {
 
 /// Find a table in RSDT by signature.
 ///
-/// E.1 HPET: Made pub(crate) so hpet.rs can locate ACPI tables.
+/// HPET: Made pub(crate) so hpet.rs can locate ACPI tables.
 pub(crate) unsafe fn find_table_rsdt(rsdt_phys: u64, sig: &[u8; 4]) -> Option<u64> {
     let header = read_sdt_header(rsdt_phys)?;
     if &header.signature != b"RSDT" {
@@ -2011,7 +2011,7 @@ pub(crate) unsafe fn find_table_rsdt(rsdt_phys: u64, sig: &[u8; 4]) -> Option<u6
 
 /// Find a table in XSDT by signature.
 ///
-/// E.1 HPET: Made pub(crate) so hpet.rs can locate ACPI tables.
+/// HPET: Made pub(crate) so hpet.rs can locate ACPI tables.
 pub(crate) unsafe fn find_table_xsdt(xsdt_phys: u64, sig: &[u8; 4]) -> Option<u64> {
     let header = read_sdt_header(xsdt_phys)?;
     if &header.signature != b"XSDT" {
@@ -2046,7 +2046,7 @@ pub(crate) unsafe fn find_table_xsdt(xsdt_phys: u64, sig: &[u8; 4]) -> Option<u6
 
 /// Read an SDT header from physical memory.
 ///
-/// E.1 HPET: Made pub(crate) so hpet.rs can parse ACPI tables.
+/// HPET: Made pub(crate) so hpet.rs can parse ACPI tables.
 pub(crate) fn read_sdt_header(phys: u64) -> Option<SdtHeader> {
     let slice = phys_slice(phys, core::mem::size_of::<SdtHeader>())?;
     Some(unsafe { ptr::read_unaligned(slice.as_ptr() as *const SdtHeader) })
@@ -2054,7 +2054,7 @@ pub(crate) fn read_sdt_header(phys: u64) -> Option<SdtHeader> {
 
 /// Get a slice of firmware (ACPI) memory.
 ///
-/// E.1 HPET: Made pub(crate) so hpet.rs can read ACPI table data.
+/// HPET: Made pub(crate) so hpet.rs can read ACPI table data.
 /// F9: tables above the 1 GiB direct map (UEFI places them near the top of low
 /// RAM, so a 2 GiB guest has them there) are copied through
 /// `mm::read_firmware_bytes`; `None` still means unreadable.
@@ -2073,7 +2073,7 @@ pub(crate) const MAX_ACPI_CHILD_TABLE_BYTES: usize = 64 * 1024;
 
 /// Validate ACPI checksum (sum of all bytes must be 0).
 ///
-/// E.1 HPET: Made pub(crate) so hpet.rs can validate ACPI tables.
+/// HPET: Made pub(crate) so hpet.rs can validate ACPI tables.
 pub(crate) fn validate_checksum(data: &[u8]) -> bool {
     data.iter().fold(0u8, |acc, b| acc.wrapping_add(*b)) == 0
 }

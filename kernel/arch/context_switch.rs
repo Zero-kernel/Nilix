@@ -209,7 +209,7 @@ pub unsafe fn assert_kernel_context(ctx: *const Context) {
 
 /// 保存当前上下文并切换到新上下文
 ///
-/// # Security Note
+/// # R65-16 Security Note
 ///
 /// This function must ONLY be called with kernel-mode contexts (cs/ss RPL=0).
 /// Calling with user-mode contexts would be a critical privilege escalation
@@ -239,7 +239,7 @@ pub unsafe extern "C" fn switch_context(_old_ctx: *mut Context, _new_ctx: *const
         "pop qword ptr [rdi + 0x88]",  // Save RFLAGS to old_ctx before cli
         "cli",                          // Disable interrupts during context switch
 
-        // R69-2 Lazy FPU: Removed FXSAVE64 - FPU state saved on-demand by #NM handler
+        // Lazy FPU: Removed FXSAVE64 - FPU state saved on-demand by #NM handler
 
         // 先保存 rcx/rdx（在覆盖前使用 rdi 作为基址）
         "mov [rdi + 0x10], rcx",   // 保存rcx
@@ -258,7 +258,7 @@ pub unsafe extern "C" fn switch_context(_old_ctx: *mut Context, _new_ctx: *const
         "mov [rdx + 0x20], rax",   // rsi = 0 (caller-saved)
         "mov [rdx + 0x28], rax",   // rdi = 0 (caller-saved)
         "mov [rdx + 0x30], rbp",   // 保存rbp
-        // ST-K3 FIX (off-by-8 resume): save rsp with AS-IF-RETURNED semantics
+        // Save rsp with AS-IF-RETURNED semantics
         // (entry rsp + 8, i.e. the return-address slot CONSUMED). The restore
         // half ends `push ctx.rip; ...; ret`, which consumes only the pushed
         // copy and leaves rsp == ctx.rsp — so ctx.rsp must be the POST-return
@@ -288,7 +288,7 @@ pub unsafe extern "C" fn switch_context(_old_ctx: *mut Context, _new_ctx: *const
         // No need to save again here
 
         // 保存段寄存器
-        // ST-K3 FIX (F5): zero rax FIRST. `mov ax, cs` writes only the low 16
+        // Zero rax FIRST. `mov ax, cs` writes only the low 16
         // bits, so without this the saved cs/ss inherit whatever was in the
         // upper 48 bits (the return address, or the ud2 guard's shifted value)
         // — i.e. `(garbage & !0xffff) | 0x08`. Every current consumer masks
@@ -300,7 +300,7 @@ pub unsafe extern "C" fn switch_context(_old_ctx: *mut Context, _new_ctx: *const
         "mov ax, ss",
         "mov [rdx + 0x98], rax",
 
-        // ST-K3 DIAG/HARDEN: a kernel save MUST record a canonical-high rip
+        // DIAG/HARDEN: a kernel save MUST record a canonical-high rip
         // ([rsp] = return address into kernel text). A non-canonical-high value
         // means the stack top held data, not a return address — resuming such a
         // context jumps to garbage (observed: parent resumed at rip=0x1 during
@@ -322,7 +322,7 @@ pub unsafe extern "C" fn switch_context(_old_ctx: *mut Context, _new_ctx: *const
         "mov qword ptr gs:[{percpu_syscall_active}], 0",
         "mov qword ptr gs:[{percpu_frame_ptr}], 0",
 
-        // R69-2 Lazy FPU: Set CR0.TS to trigger #NM on first FPU/SIMD use
+        // Lazy FPU: Set CR0.TS to trigger #NM on first FPU/SIMD use
         // This defers FXSAVE/FXRSTOR until actually needed, saving overhead
         // when processes don't use FPU between context switches
         "mov rax, cr0",
@@ -427,7 +427,7 @@ pub unsafe extern "C" fn switch_context(_old_ctx: *mut Context, _new_ctx: *const
 /// IRETQ frame with FORCED user cs/ss, KPTI user-CR3 swap, SWAPGS, IRETQ).
 ///
 /// SMP NOTE: this primitive is sound on its own CPU only in conjunction with the
-/// R172-03 `on_cpu` claim-guard, which keeps the outgoing task unselectable by any
+/// `on_cpu` claim-guard, which keeps the outgoing task unselectable by any
 /// CPU until the save-half above has completed (see `Process::on_cpu` and the
 /// scheduler `finish_pending_prev` deferred clear). Without that guard a remote CPU
 /// could steal the outgoing task mid-save and resume a torn context.
@@ -465,7 +465,7 @@ pub unsafe extern "C" fn switch_to_user(
         "mov [rdi + 0x20], rax",       // rsi = 0 (caller-saved)
         "mov [rdi + 0x28], rax",       // rdi = 0 (caller-saved)
         "mov [rdi + 0x30], rbp",
-        // ST-K3 FIX (off-by-8 resume): as-if-returned rsp — see the matching
+        // as-if-returned rsp — see the matching
         // comment in switch_context's save-half.
         "lea rax, [rsp + 8]",
         "mov [rdi + 0x38], rax",
@@ -481,14 +481,14 @@ pub unsafe extern "C" fn switch_to_user(
         "mov rax, [rsp]",
         "mov [rdi + 0x80], rax",
         // Truthful kernel segments (this runs in Ring 0).
-        // ST-K3 FIX (F5): zero rax first — see the matching comment in
+        // Zero rax first — see the matching comment in
         // switch_context's save-half.
         "xor eax, eax",
         "mov ax, cs",
         "mov [rdi + 0x90], rax",
         "mov ax, ss",
         "mov [rdi + 0x98], rax",
-        // ST-K3 DIAG/HARDEN: same saved-rip canonicality trap as switch_context
+        // DIAG/HARDEN: same saved-rip canonicality trap as switch_context
         // (see comment there) — the outgoing kernel context must resume at a
         // canonical-high kernel address.
         "mov rax, [rdi + 0x80]",
@@ -510,7 +510,7 @@ pub unsafe extern "C" fn switch_to_user(
         "or rax, {cr0_ts}",
         "mov cr0, rax",
         "8:",
-        // Zero all debug registers when `dr_dirty != 0` (parity).
+        // Zero all debug registers when `dr_dirty != 0` (R158-12/R159-11 parity).
         "cmp qword ptr gs:[{percpu_dr_dirty}], 0",
         "je 9f",
         "xor eax, eax",
@@ -757,7 +757,7 @@ pub const USER_DATA_SELECTOR: u64 = 0x1B; // GDT index 3 with RPL=3
 const RFLAGS_IF: u64 = 1 << 9; // 中断使能位
 
 /// 用户态 RFLAGS 安全掩码
-/// R192-6 FIX (D5-ARC-1): the IRET paths share the SYSRET clear set
+/// The IRET paths share the SYSRET clear set
 /// (IOPL/NT/RF/VM/AC/VIF/VIP); this mask used to omit VM, VIF, VIP and AC.
 const RFLAGS_USER_MASK: u64 = crate::syscall::RFLAGS_USER_MASK;
 
@@ -798,7 +798,7 @@ const RFLAGS_USER_MASK: u64 = crate::syscall::RFLAGS_USER_MASK;
 pub unsafe extern "C" fn enter_usermode(ctx: *const Context) -> ! {
     core::arch::naked_asm!(
         // Clear the per-CPU syscall_active + frame_ptr on EVERY user
-        // entry through this primitive (parity with switch_context:291-292).
+        // entry through this primitive (R102-3 parity with switch_context:291-292).
         // enter_usermode is the sole no-old-context user-entry primitive (jump_to_usermode
         // first-entry); switch_to_user covers the scheduler switch-out path with the same
         // two clears in its save-half. Without this, a task that blocks mid-syscall (or a

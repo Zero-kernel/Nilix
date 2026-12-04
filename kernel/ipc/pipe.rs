@@ -37,7 +37,7 @@ pub const MAX_PIPE_CAPACITY: usize = 1024 * 1024;
 pub const PIPE_BUF: usize = 4096;
 
 // ============================================================================
-// Exact-lifetime charged Pipe Arc allocator (convergence)
+// Exact-lifetime charged Pipe Arc allocator (RF180-42 convergence)
 // ============================================================================
 
 /// Every live pipe consumes at least one `PIPE_BUF` backing allocation, so the
@@ -214,7 +214,7 @@ pub enum PipeError {
     InvalidCapacity,
     /// 无法为管道缓冲区分配内存
     NoMemory,
-    /// R171 (F2): 阻塞读/写期间检测到挂起的 kill —— 以 EINTR 中断（写已写出则返回短计数）。
+    /// (F2): 阻塞读/写期间检测到挂起的 kill —— 以 EINTR 中断（写已写出则返回短计数）。
     Interrupted,
 }
 
@@ -1043,7 +1043,7 @@ impl Pipe {
 
             // Allocate possible WaitQueue growth only after
             // proving the operation would block, and before re-taking Pipe.inner.
-            // R181-5 DISPOSITION (accept-as-is): if data races in between the
+            // DISPOSITION (accept-as-is): if data races in between the
             // first pass and this reservation, the under-lock re-check below
             // returns the data and `capacity` is dropped — the reservation is
             // transient, bounded by the waiter count, and reclaimed immediately;
@@ -2064,7 +2064,7 @@ const fn should_wake_on_end_close(remaining_ends: usize) -> bool {
     remaining_ends == 0
 }
 
-/// M0-6 poll/select: lock-free, non-consuming readiness probe for a pipe.
+/// poll/select: lock-free, non-consuming readiness probe for a pipe.
 ///
 /// Reads `readable_len` (Release-updated under `inner` on every read/write
 /// commit) and `readers`/`writers` atomics directly — zero lock acquisition,
@@ -2259,7 +2259,7 @@ pub struct PipeHandle {
     pipe: core::mem::ManuallyDrop<PipeArc>,
     /// 端类型（读/写）
     end_type: PipeEndType,
-    /// The CapId allocated for this pipe end at the sys_pipe
+    /// U.S2-SLICE-3: the CapId allocated for this pipe end at the sys_pipe
     /// install site (`pipe_create_callback`), or `None` for a handle that was
     /// never fd-installed (unit-test pipes, pre-install rollback handles).
     ///
@@ -2309,7 +2309,7 @@ impl PipeHandle {
         }
     }
 
-    /// Attach the CapId allocated for this pipe end.
+    /// U.S2-SLICE-3: attach the CapId allocated for this pipe end.
     ///
     /// Called by `pipe_create_callback` under the owning Process lock, AFTER
     /// both pipe caps were allocated and BEFORE either fd is installed
@@ -2474,7 +2474,7 @@ impl PipeHandle {
 
     /// 复制句柄（用于fork）
     ///
-    /// The copy carries the SAME `cap_id` (shared CapEntry, not
+    /// U.S2-SLICE-3: the copy carries the SAME `cap_id` (shared CapEntry, not
     /// a fresh allocation). Pipe-internal `readers`/`writers` counts and the
     /// cap refcount are DECOUPLED lifecycles: duplicate() bumps the pipe end
     /// count here (transient I/O clones included), while the cap refcount is
@@ -2512,7 +2512,7 @@ impl PipeHandle {
         Ok(prepared.finalize(self.duplicate()))
     }
 
-    /// N4.1 (`SCM_RIGHTS`): duplicate this pipe handle with an unbound `cap_id`
+    /// (`SCM_RIGHTS`): duplicate this pipe handle with an unbound `cap_id`
     /// while preserving underlying reader/writer refcounting.
     fn try_duplicate_detached_descriptor(&self) -> Result<FileDescriptor, ()> {
         let prepared = Self::try_prepare_descriptor()?;
@@ -2548,7 +2548,7 @@ impl core::fmt::Debug for PipeHandle {
 /// makes transient I/O clones (fd_read/write_callback) and pre-install
 /// rollback handles safe to drop: they leave the pipe end count balanced and
 /// leave cap accounting alone. Drop MUST run OUTSIDE the Process lock
-/// (discipline at every call site) because `close_*` re-locks
+/// discipline at every call site) because `close_*` re-locks
 /// the pipe and fires wakeups.
 impl Drop for PipeHandle {
     fn drop(&mut self) {
@@ -2704,7 +2704,7 @@ impl FileOps for PipeHandle {
         Some(Ok((written, self.pipe.id() as u64)))
     }
 
-    /// Pipe fds are cap-BEARING — expose the CapId allocated at
+    /// U.S2-SLICE-3: pipe fds are cap-BEARING — expose the CapId allocated at
     /// the sys_pipe install site so the generic fd→cap lifecycle (dup bump,
     /// close/exec/exit decrement via `decrement_fd_cap`) covers pipes without
     /// downcasting. `None` for never-installed handles (test pipes). A revoked
@@ -2716,7 +2716,7 @@ impl FileOps for PipeHandle {
         self.cap_id.poll().copied()
     }
 
-    /// Set the CapId allocated at the sys_pipe install site.
+    /// U.S2-SLICE-3B: set the CapId allocated at the sys_pipe install site.
     ///
     /// Called by sys_pipe after allocating both pipe end caps under Process lock,
     /// BEFORE fd installation. This override is required by the FileOps contract
@@ -2726,7 +2726,7 @@ impl FileOps for PipeHandle {
         self.set_cap_id(cap_id);
     }
 
-    /// M0-6 poll/select: hand the poll layer a probe over the shared Pipe Arc.
+    /// poll/select: hand the poll layer a probe over the shared Pipe Arc.
     ///
     /// `self.pipe.clone()` is an `Arc` refcount bump only — it does NOT touch
     /// `Pipe.readers`/`writers` (that is `duplicate()`/`clone_box`, which also

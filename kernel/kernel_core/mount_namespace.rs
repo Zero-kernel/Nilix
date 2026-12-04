@@ -199,7 +199,7 @@ impl MountNamespace {
             NamespaceCreateError::IdOverflow => MountNsError::NoMemory,
         })?;
 
-        // Clone the path through admitted storage and reserve
+        // clone the path through admitted storage and reserve
         // the namespace Arc before either allocation becomes public.
         context
             .check(NamespaceCreateStage::RootPath)
@@ -382,12 +382,12 @@ impl FileOps for MountNamespaceFd {
         self
     }
 
-    /// Mount namespace fds are NOT cap-bearing (default None is correct).
+    /// U.S2-SLICE-3B: Mount namespace fds are NOT cap-bearing (default None is correct).
     fn cap_id(&self) -> Option<cap::CapId> {
         None
     }
 
-    /// Mount namespace fds are NOT cap-bearing (no-op is correct).
+    /// U.S2-SLICE-3B: Mount namespace fds are NOT cap-bearing (no-op is correct).
     fn set_cap_id(&self, _id: cap::CapId) {
         // No-op: namespace fds don't carry capabilities
     }

@@ -15,7 +15,7 @@
 ///
 /// # Pattern
 ///
-/// R173-05/06/07/09 all involved syscalls silently ignoring user-provided
+/// Previously, several syscalls silently ignored user-provided
 /// parameters. This macro prevents that class by:
 /// 1. Validating NULL pointers (fail-fast on EFAULT)
 /// 2. Returning error immediately (no usercopy waste)
@@ -24,7 +24,7 @@
 /// # Example
 ///
 /// ```rust
-/// // Before (pattern — validates unnecessarily)
+/// // Before (R173-09 pattern — validates unnecessarily)
 /// fn sys_link(oldpath: *const u8, newpath: *const u8) -> SyscallResult {
 ///     if oldpath.is_null() || newpath.is_null() {
 ///         return Err(SyscallError::EFAULT);
@@ -61,7 +61,7 @@
 /// # Benefits
 ///
 /// - Consistent pattern (all stubs follow same structure)
-/// - No usercopy waste (insight)
+/// - No usercopy waste (R173-09 insight)
 /// - Searchable (grep for "not implemented")
 /// - Self-documenting (reason in code)
 #[macro_export]
@@ -147,7 +147,7 @@ macro_rules! syscall_stub {
 /// # Example
 ///
 /// ```rust
-/// // Before (pattern — silently ignores O_CLOEXEC)
+/// // Before (R173-05 pattern — silently ignores O_CLOEXEC)
 /// fn sys_pipe2(fds: *mut [i32; 2], flags: i32) -> SyscallResult {
 ///     // ... create pipe ...
 ///     if flags & O_CLOEXEC != 0 {

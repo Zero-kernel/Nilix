@@ -1,4 +1,4 @@
-//! ARP (Address Resolution Protocol) for Zero-OS
+//! ARP (Address Resolution Protocol) for Zero-OS (Phase D.2)
 //!
 //! This module provides RFC 826 compliant ARP implementation with security-first design.
 //!
@@ -472,11 +472,11 @@ impl ArpCache {
         Self::new_in_class(ttl_ms, max_entries, HeapClass::SocketObject)
     }
 
-    /// D3-NETNS-DATAPLANE: Create a new ARP cache whose entry storage is
+    /// Create a new ARP cache whose entry storage is
     /// heap-admitted to `class`.
     pub fn new_in_class(ttl_ms: u64, max_entries: usize, class: HeapClass) -> Self {
         ArpCache {
-            // RF180-41 REVIEW FIX: the declared maximum is the truthful
+            // REVIEW FIX: the declared maximum is the truthful
             // logical limit. Backing grows only through fallible aggregate
             // admission; there is no hidden 64-entry infallible prefix.
             entries: AdmittedVec::new(class),
@@ -499,7 +499,7 @@ impl ArpCache {
         Self::new(DEFAULT_CACHE_TTL_MS, DEFAULT_CACHE_MAX_ENTRIES)
     }
 
-    /// D3-NETNS-DATAPLANE: Default-sized cache heap-admitted to `class`
+    /// Default-sized cache heap-admitted to `class`
     /// (per-namespace caches charge `HeapClass::NetnsConfig`).
     pub fn with_defaults_in_class(class: HeapClass) -> Self {
         Self::new_in_class(DEFAULT_CACHE_TTL_MS, DEFAULT_CACHE_MAX_ENTRIES, class)
@@ -664,7 +664,7 @@ impl ArpCache {
         });
     }
 
-    /// D3-NETNS-DATAPLANE RX-COMPLETION test seam: remove ONE dynamic entry
+    /// RX-COMPLETION test seam: remove ONE dynamic entry
     /// by IP. Static entries (the authoritative gateway seeds) are refused —
     /// this cannot be used to displace a config-derived mapping. Returns
     /// whether an entry was removed. Capacity charge is unaffected (this
@@ -1058,7 +1058,7 @@ impl ArpCache {
     ///
     /// Unlike `insert`, an existing entry for `ip` — static OR dynamic, any
     /// MAC — is REPLACED. This does not weaken the anti-poisoning contracts
-    /// (insert's static protection): those defend the
+    /// (anti-poisoning and insert's static protection): those defend the
     /// cache against WIRE-derived updates (learned replies, gratuitous
     /// ARP); this seed's values come from the kernel's own namespace
     /// configuration, which outranks whatever the cache holds. Without
@@ -1565,7 +1565,7 @@ pub fn process_arp(
 
     // Strengthened gratuitous ARP anti-spoofing.
     //
-    // R48-2 restricted gratuitous ARP to same-MAC refreshes. R101-11 adds an
+    // restricted gratuitous ARP to same-MAC refreshes. R101-11 adds an
     // additional check: if a static entry exists for the sender IP, gratuitous
     // ARP is NEVER used to update the cache (static entries are authoritative).
     // This protects critical entries like the default gateway from gratuitous ARP

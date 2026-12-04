@@ -1,5 +1,5 @@
 //! `FallibleOrderedMap` — a small, allocation-fallible ordered map for no_std
-//! kernel metadata (next-phase #11 / R165-14).
+//! kernel metadata (next-phase #11 / R165-14, R162-7).
 //!
 //! # Why this exists
 //!

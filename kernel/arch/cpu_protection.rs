@@ -160,7 +160,7 @@ pub fn enable_protections() -> CpuProtectionStatus {
         unsafe { Cr4::write(cr4) };
     }
 
-    // R192 FIX (D0-ISO-1): supervisor write protection (see module docs).
+    // Supervisor write protection (see module docs).
     let cr0 = Cr0::read();
     if !cr0.contains(Cr0Flags::WRITE_PROTECT) {
         klog_always!("      CR0.WP was clear at entry; enabling supervisor write protection");

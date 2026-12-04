@@ -1,4 +1,4 @@
-//! Network protocol stack for Zero-OS
+//! Network protocol stack for Zero-OS (Phase D.2)
 //!
 //! This module provides the main packet processing loop that integrates
 //! all protocol layers (Ethernet, IPv4, ICMP).
@@ -449,7 +449,7 @@ pub enum DropReason {
     ConntrackExhausted,
     /// A socket-accepted handshake could not finalize its exact conntrack flow.
     ConntrackInvalid,
-    /// D3-NETNS-DATAPLANE: RX namespace is unknown/destroyed (or the kernel
+    /// RX namespace is unknown/destroyed (or the kernel
     /// namespace hooks are not registered yet), so no per-namespace ARP cache
     /// exists to process the frame against. Fail-closed drop.
     NetNsUnavailable,
@@ -559,7 +559,7 @@ pub fn process_frame(
         }
         ETHERTYPE_IPV6 => process_ipv6(eth_payload, &eth_hdr, our_mac, stats, net_ns_id, now_ms),
         ETHERTYPE_ARP => {
-            // D3-NETNS-DATAPLANE: resolve the RECEIVING namespace's ARP cache
+            // Resolve the RECEIVING namespace's ARP cache
             // through the kernel_core hook. Fail-closed: an ARP frame may only
             // be learned into (and answered from) the cache of a LIVE, resolved
             // namespace — an unknown/destroyed ns, or a pre-registration RX
@@ -620,7 +620,7 @@ pub fn process_frame(
                 rejected: false,
             });
         }
-        // RF180-41 REVIEW FIX: policy acceptance authorizes preparation only.
+        // REVIEW FIX: policy acceptance authorizes preparation only.
         // Conntrack and socket-visible completion remain deferred until the
         // caller successfully queues this non-cloneable reply owner.
         reply_frame.authorize(net_ns_id.0, now_ms);
@@ -1157,7 +1157,7 @@ fn process_ipv6(
 
 /// Process an IPv4 packet.
 ///
-/// # FIX
+/// # R90-2 FIX
 ///
 /// Network namespace ID is threaded to UDP/TCP handlers for proper socket delivery.
 fn process_ipv4(
@@ -1336,7 +1336,7 @@ fn process_ipv4_inner(
 /// - Validates length fields
 /// - Delivers to bound sockets via socket_table()
 ///
-/// # FIX
+/// # R90-2 FIX
 ///
 /// Uses the provided network namespace ID from the receiving device
 /// instead of hardcoded ROOT_NET_NS_ID, ensuring proper namespace isolation.
@@ -1644,7 +1644,7 @@ fn process_icmp(
 
 /// Construct the complete TCP reply owner without another allocator request.
 ///
-/// RF180-41 REVIEW FIX: every non-empty `WirePacket` carries admitted L2/L3
+/// REVIEW FIX: every non-empty `WirePacket` carries admitted L2/L3
 /// headroom. Stateful TCP code therefore allocates the segment and its final
 /// encapsulation backing before committing handshake/retransmission state;
 /// this helper only fills that already-owned prefix.
@@ -1677,7 +1677,7 @@ fn try_prepare_tcp_reply_frame(
 /// - Validates checksum before processing
 /// - Sends RST for unknown connections
 ///
-/// # FIX
+/// # R90-2 FIX
 ///
 /// Uses the provided network namespace ID from the receiving device
 /// instead of hardcoded ROOT_NET_NS_ID, ensuring proper namespace isolation.
@@ -1831,7 +1831,7 @@ fn process_tcp(
             return ProcessResult::Handled;
         }
         // The completing ACK advances SynRecv→Established.
-        // Use parse_tcp_header instead of a fragile byte offset.
+        // use parse_tcp_header instead of a fragile byte offset.
         let frame = match try_prepare_tcp_reply_frame(
             eth_hdr.src,
             eth_hdr.dst,
@@ -2133,7 +2133,7 @@ fn resolve_mac_from_device(cfg: &mut NetConfig) {
     if cfg.our_mac != EthAddr::ZERO {
         return;
     }
-    // D1-ISO: metadata-only read — no transmit-capable handle egresses the registry.
+    // metadata-only read — no transmit-capable handle egresses the registry.
     if let Some(mac) = crate::device_mac("eth0") {
         cfg.our_mac = EthAddr(mac);
     }
@@ -2480,7 +2480,7 @@ fn resolve_dst_mac_inner(
     Ok(ResolvedDst::Mac(cfg.gateway_mac))
 }
 
-/// D1-ISO-NETNS-DATAPLANE: `tx_auth` owns the ONLY path to the driver `transmit`.
+/// `tx_auth` owns the ONLY path to the driver `transmit`.
 /// A transmit-capable `NetDeviceHandle` no longer egresses the `net` registry
 /// (its accessor is `pub(crate)` + sole-caller-pinned); the sole way to reach
 /// `NetDevice::transmit` is `AuthorizedTxDevice`, minted only by the namespace-
@@ -2517,14 +2517,14 @@ mod tx_auth {
         /// Consume the token and enqueue `buf` on the authorized device — the SOLE
         /// `NetDevice::transmit` call in the tree. Takes ONLY the per-device spin
         /// Mutex (no registry/namespace lock), so it is safe inside conntrack egress
-        /// closures (context: no conntrack lock is held across the device
+        /// closures (RF180-41 context: no conntrack lock is held across the device
         /// callback) and adds no allocation. Dropping an UNCONSUMED token is safe
         /// (authorized-but-unsent); the registry keeps a strong ref to every
         /// registered device for the kernel's lifetime (no unregister API), so
         /// dropping the token's Arc clone never runs a device destructor — re-audit
         /// destructor timing if hot-unregister is ever added.
         ///
-        /// D1-ISO revocation contract (safe-scope): authority is granted at MINT
+        /// revocation contract (safe-scope): authority is granted at MINT
         /// time; a later `remove_device`/`move_device` is NOT synchronous with an
         /// already-minted token (in-flight window = this one enqueue). No concurrent
         /// production mutator exists today: `move_device` is CAP-gated and unwired
@@ -3218,7 +3218,7 @@ fn build_frame_and_transmit_opts(
         return Err(TxError::InvalidBuffer);
     }
 
-    // U13-1 FIX: resolve and mint the device-ownership token before any
+    // Resolve and mint the device-ownership token before any
     // namespace-specific policy, ARP probing, frame construction, or DMA
     // allocation.  A namespace that cannot transmit must consume no
     // allocator/cache resources on a denied path.  The token is retained for
@@ -3268,7 +3268,7 @@ fn build_frame_and_transmit_opts(
         return Err(TxError::FirewallDenied);
     }
 
-    // RF180-41 REVIEW FIX: one immutable snapshot binds firewall metadata,
+    // REVIEW FIX: one immutable snapshot binds firewall metadata,
     // conntrack metadata, source addressing, and L2 encapsulation. A second
     // snapshot here could otherwise queue a frame for a different local IP/MAC
     // than the tuple whose policy and conntrack transition were authorized.
@@ -3278,7 +3278,7 @@ fn build_frame_and_transmit_opts(
         return Err(TxError::LinkDown);
     }
 
-    // D3-NETNS-DATAPLANE: Pass net_ns_id to use per-namespace ARP cache.
+    // Pass net_ns_id to use per-namespace ARP cache.
     // D3 NETNS-ROUTING: fallible — Local/Unroutable destinations fail
     // closed (Unreachable) instead of egressing as gateway-unicast.
     // D3 PENDING-FRAME v2: an on-link miss DIVERTS to the park-and-probe
@@ -3432,7 +3432,7 @@ fn build_frame_and_transmit_opts(
 /// Queue a prepared frame and commit all state that depends on that queue
 /// acceptance.
 ///
-/// RF180-41 REVIEW FIX: `process_frame` performs an initial egress-policy check
+/// REVIEW FIX: `process_frame` performs an initial egress-policy check
 /// but does not claim that the returned frame was sent. This consuming API
 /// rechecks policy to close caller-delay TOCTOU, prepares DMA, and couples the
 /// final device operation to allocation-free conntrack publication. On error it
@@ -3469,7 +3469,7 @@ pub fn transmit_prepared_reply(
         Ok(net_ns_id) => net_ns_id,
         Err(error) => return Err(PreparedReplyTxError::Retryable(error, reply)),
     };
-    // D1-ISO-NETNS-DATAPLANE FIX: prepared replies egress through the same
+    // Prepared replies egress through the same
     // namespace-gated resolver as direct TX. `Retryable` here follows the
     // existing preflight convention (egress-firewall Deny is also returned as
     // Retryable(FirewallDenied, reply)): it hands the admitted owner back so
@@ -3486,7 +3486,7 @@ pub fn transmit_prepared_reply(
     })
 }
 
-/// D3-NETNS-DATAPLANE ARP-PROBE SEAM (Codex round-22 R6): build ONE ARP
+/// ARP-PROBE SEAM (Codex round-22 R6): build ONE ARP
 /// request for an ON-LINK target as a [`PreparedReply`] bound to
 /// `net_ns_id`'s OWN identity, for egress through
 /// [`transmit_prepared_reply`] — the same ownership-gated path every
@@ -3600,7 +3600,7 @@ fn park_on_link_miss(
 
     let now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(0);
 
-    // (2) Full wire frame, ZERO dst placeholder (one admitted
+    // (2) Full wire frame, ZERO dst placeholder (RF180-41: one admitted
     // allocation; the DMA copy happens at delivery in the prepared path).
     let ip_hdr = build_ipv4_header(cfg.our_ip, dst_ip, proto, payload.len() as u16, 64);
     let frame = try_build_ethernet_frame_from_parts(
@@ -3954,7 +3954,7 @@ where
                     ));
                 }
             };
-            // Mirror the direct path's length coupling (family):
+            // Mirror the direct path's length coupling (RF180-51 family):
             // the UDP header's own length must cover exactly the L4 bytes.
             if udp.length as usize != l4_bytes.len() || l4_bytes.len() < UDP_HEADER_LEN {
                 return Err(PreparedReplyTxError::Retryable(
@@ -4029,7 +4029,7 @@ where
             // An explicit firewall RST for an untracked packet is intentionally
             // stateless. Every state-advancing TCP reply has an ingress-created
             // flow and must use the transaction below.
-            // Lookup hides pending egress, which is still tracked.
+            // lookup hides pending egress, which is still tracked.
             // Let the transaction return the owner for retry while it is busy;
             // a stateless send here would skip the tracked flow's Close commit.
             if !conntrack_table().contains_flow(&key) && tcp.flags & TCP_FLAG_RST != 0 {
@@ -4323,7 +4323,7 @@ pub fn transmit_udp_datagram_opts(
 /// Per RFC 792, ICMP error messages include the original IP header + first 8 bytes
 /// of the original payload (L4 header).
 ///
-/// # NOTE: Current implementation reconstructs the IP header from parsed fields
+/// # R64-3 NOTE: Current implementation reconstructs the IP header from parsed fields
 /// rather than copying the original bytes. This means:
 /// - IP options are not included (assumes IHL=5)
 /// - Checksum is recalculated
@@ -4516,7 +4516,7 @@ fn apply_firewall_verdict(
 }
 
 // ============================================================================
-// D3-NETNS-DATAPLANE RX-INGRESS: bounded process-context polling (bring-up)
+// RX-INGRESS: bounded process-context polling (bring-up)
 // ============================================================================
 
 /// Frames drained per throttled background poll. Bounds the work one
@@ -4533,7 +4533,7 @@ const _: () = assert!(
     "background RX budget must cover every registrable device (fairness invariant)"
 );
 
-/// D3-NETNS-DATAPLANE RX-COMPLETION: buffers in the shared production RX
+/// RX-COMPLETION: buffers in the shared production RX
 /// pool. Fixed at construction (`BufPool` never re-grows), so this constant
 /// IS the hard DMA bound for external-device RX: 32 x 4 KiB pages = 128 KiB
 /// of physical memory — deliberately OUTSIDE heap admission (DMA pages are
@@ -4769,7 +4769,7 @@ fn ensure_rx_ingress_pool() -> Option<&'static BufPool> {
     }
 }
 
-/// D3-NETNS-DATAPLANE RX-INGRESS: `rx_auth` owns the ONLY path to the driver
+/// RX-INGRESS: `rx_auth` owns the ONLY path to the driver
 /// `receive`, mirroring `tx_auth` for the ingress direction: no raw
 /// `NetDeviceHandle` egresses the registry except into these two audited
 /// resolvers (contract pinned at `rx_device_handles` in lib.rs).
@@ -4933,7 +4933,7 @@ impl Drop for RxIngressGuard {
     }
 }
 
-/// D3-NETNS-DATAPLANE RX-INGRESS: bounded, non-reentrant RX drain over every
+/// RX-INGRESS: bounded, non-reentrant RX drain over every
 /// registered device (bring-up path; production RX needs a recurring wake
 /// source once device IRQ vectors are wired).
 ///
@@ -5755,7 +5755,7 @@ mod tests {
         firewall_remove_ns(NS);
     }
 
-    /// D1-ISO-NETNS-DATAPLANE (T1 support): minimal mock so the namespace-gated
+    /// (T1 support): minimal mock so the namespace-gated
     /// resolver can find an "eth0" on the host. The full sink path is
     /// host-infeasible (`alloc_dma_buffer` fails before any driver is reached),
     /// so driver-reach is proven by the `net_ns_tx_isolation` boot test instead.
@@ -5819,7 +5819,7 @@ mod tests {
         fn handle_interrupt(&mut self) {}
     }
 
-    /// D1-ISO-NETNS-DATAPLANE (T1, resolver-level): the resolver is the sole
+    /// (T1, resolver-level): the resolver is the sole
     /// token mint and is fail-closed on namespace ownership. On the host no
     /// `NetNsDeviceHooks` is ever registered (registration happens only in
     /// kernel_core::init on the boot path), so the unregistered arm must admit

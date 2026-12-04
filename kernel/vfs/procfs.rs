@@ -11,7 +11,7 @@
 //! - /proc/[pid]/stat - Process statistics
 //! - /proc/meminfo - System memory information
 //! - /proc/cpuinfo - CPU information
-//! - /proc/waitstat - wait4/waitid over-wake counter (W-3)
+//! - /proc/waitstat - wait4/waitid over-wake counter (GAP-6 W-3)
 
 use crate::traits::{FileSystem, Inode, PreparedFileHandle};
 use crate::types::{DirEntry, FileMode, FileType, FsError, OpenFlags, Stat, TimeSpec};
@@ -110,7 +110,7 @@ impl ProcFs {
     fn try_new_with_pid_ns(
         pid_ns: Option<kernel_core::PidNamespaceArc>,
     ) -> Result<Arc<Self>, FsError> {
-        // Overflow-safe ID allocation (standardized per R105-5 pattern)
+        // overflow-safe ID allocation (standardized per R105-5 pattern)
         let fs_id = crate::identity::allocate_fs_id()?;
 
         let root = try_new_procfs_arc(|charge| ProcRootInode {
@@ -126,7 +126,7 @@ impl ProcFs {
         })
     }
 
-    /// RF180-40 deterministic production-path test: every procfs Arc is
+    /// deterministic production-path test: every procfs Arc is
     /// admitted, an injected allocation failure returns ENOMEM semantics with
     /// no ledger drift, and dropping the complete private filesystem releases
     /// all Procfs-class bytes.
@@ -224,7 +224,7 @@ impl FileSystem for ProcFs {
                 attached: true,
             }));
         }
-        // GAP-5 G8: /proc/[pid]/task → /proc/[pid]
+        // G8: /proc/[pid]/task → /proc/[pid]
         if let Some(directory) = inode.as_any().downcast_ref::<ProcPidTaskDirInode>() {
             if validate_proc_identity_binding(&directory.identity).is_none() {
                 return Err(FsError::NotFound);
@@ -240,7 +240,7 @@ impl FileSystem for ProcFs {
                 attached: true,
             }));
         }
-        // GAP-5 G8: /proc/[pid]/task/[tid] → /proc/[pid]/task
+        // G8: /proc/[pid]/task/[tid] → /proc/[pid]/task
         if let Some(directory) = inode.as_any().downcast_ref::<ProcTaskTidDirInode>() {
             if validate_proc_identity_binding(&directory.task).is_none()
                 || validate_proc_identity_binding(&directory.group).is_none()
@@ -305,7 +305,7 @@ impl FileSystem for ProcFs {
             return fd_dir.lookup_child(name);
         }
 
-        // GAP-5 G8: /proc/[pid]/task and /proc/[pid]/task/[tid]
+        // G8: /proc/[pid]/task and /proc/[pid]/task/[tid]
         if let Some(task_dir) = parent.as_any().downcast_ref::<ProcPidTaskDirInode>() {
             return task_dir.lookup_child(name);
         }
@@ -342,7 +342,7 @@ impl ProcRootInode {
     fn lookup_child(&self, name: &str) -> Result<Arc<dyn Inode>, FsError> {
         match name {
             "self" => {
-                // GAP-5 G8: Linux `/proc/self` names the caller's thread group
+                // G8: Linux `/proc/self` names the caller's thread group
                 // (getpid()), not the calling thread. A leader that cannot be
                 // bound (already a zombie, or refused by DAC) falls back to the
                 // calling task itself.
@@ -506,7 +506,7 @@ impl Inode for ProcRootInode {
         }
 
         // List PIDs filtered by access control (self/root/same owner/gid)
-        // GAP-5 G8: only thread-group leaders are listed; other task ids stay
+        // G8: only thread-group leaders are listed; other task ids stay
         // reachable by lookup and are listed under /proc/<pid>/task.
         let pids = list_pids_in(self.pid_ns.as_ref())?;
         let pid_offset = offset - static_entries.len();
@@ -620,7 +620,7 @@ impl Inode for ProcSelfSymlink {
     }
 
     fn is_dir(&self) -> bool {
-        // M0-6 SLICE 3 FIX: /proc/self is a symlink, not a directory.
+        // /proc/self is a symlink, not a directory.
         // Now that symlink resolution is implemented, return false and rely
         // on the VFS manager to follow the symlink automatically.
         false
@@ -650,7 +650,7 @@ impl Inode for ProcSelfSymlink {
 }
 
 // ============================================================================
-// /proc/thread-self Symlink (G8)
+// /proc/thread-self Symlink (GAP-5 G8)
 // ============================================================================
 
 /// `/proc/thread-self` → `<tgid>/task/<tid>` for the calling task, both ids
@@ -1863,7 +1863,7 @@ impl Inode for ProcPidFdSymlink {
 }
 
 // ============================================================================
-// /proc/[pid]/task/ and /proc/[pid]/task/[tid]/ (G8)
+// /proc/[pid]/task/ and /proc/[pid]/task/[tid]/ (GAP-5 G8)
 // ============================================================================
 
 /// Inode numbers of the task directories sit at or above 2^48, clear of
@@ -2331,7 +2331,7 @@ impl Inode for ProcVersionInode {
 // /proc/waitstat
 // ============================================================================
 
-/// GAP-6 W-3: exposes the wait over-wake counter so the Ring-3 rubric can
+/// Exposes the wait over-wake counter so the Ring-3 rubric can
 /// bound it (a pid-targeted wait must not be woken by sibling exits).
 struct ProcWaitstatInode {
     fs_id: u64,
@@ -2395,7 +2395,7 @@ impl Inode for ProcWaitstatInode {
 // /proc/schedstat
 // ============================================================================
 
-/// Per-CPU scheduler counters and the RCU callback backlog, which
+/// per-CPU scheduler counters and the RCU callback backlog, which
 /// pressure runs sample so their retained logs carry migration and backlog
 /// evidence.
 struct ProcSchedstatInode {
@@ -3297,7 +3297,7 @@ fn list_pids_in(
         if !proc_task_visible(&p) {
             continue;
         }
-        // GAP-5 G8: as on Linux, readdir of /proc lists thread-group leaders
+        // G8: as on Linux, readdir of /proc lists thread-group leaders
         // only; a non-leader task id stays reachable by lookup.
         if !is_thread_group_leader(p.pid, p.tgid) {
             continue;
@@ -3316,10 +3316,10 @@ fn list_pids_in(
 }
 
 // ============================================================================
-// GAP-5 G8: thread-group membership for /proc/[pid]/task and Threads:
+// G8: thread-group membership for /proc/[pid]/task and Threads:
 // ============================================================================
 
-/// GAP-5 G8: whether procfs shows a task. A zombie is hidden, except a group
+/// G8: whether procfs shows a task. A zombie is hidden, except a group
 /// leader whose group still has live threads: as on Linux, its id keeps naming
 /// the process (the kernel keeps its PID-namespace identity until then). A
 /// task still being created is hidden too, as Linux attaches a new task's ids
@@ -3702,7 +3702,7 @@ fn generate_status(
             egid: creds.egid,
         }
     };
-    // GAP-5 G8: Tgid, PPid and Threads describe the task's thread group.
+    // G8: Tgid, PPid and Threads describe the task's thread group.
     let group = task_group_fields(identity, bound)?;
 
     {
@@ -3767,7 +3767,7 @@ fn generate_stat(identity: &ProcIdentity, bound: &BoundProcess) -> Result<Admitt
     };
 
     let (name, state_char, priority) = snapshot;
-    // GAP-5 G8: the parent, process group and num_threads of a thread are
+    // G8: the parent, process group and num_threads of a thread are
     // its group's.
     let group = task_group_fields(identity, bound)?;
 

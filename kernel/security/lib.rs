@@ -89,7 +89,7 @@ pub use spectre::{MitigationStatus, SpectreError, VulnerabilityInfo};
 pub use tests::{run_security_tests, SecurityTest, TestContext, TestReport, TestResult};
 pub use wxorx::{PageLevel, ValidationSummary, Violation, ViolationKind, WxorxError};
 
-/// U55-6: Snapshot of the early-boot (pre-hardening) W^X + cross-alias audit
+/// Snapshot of the early-boot (pre-hardening) W^X + cross-alias audit
 /// recorded at the start of `security::init()`, BEFORE `cleanup_identity_map()`
 /// or `enforce_nx_for_kernel()` modifies a single PTE.
 #[derive(Debug, Clone, Copy)]
@@ -430,7 +430,7 @@ pub fn init(
         kptr::disable();
     }
 
-    // U55-6: Pre-hardening early-boot handoff W^X + cross-alias audit.
+    // Pre-hardening early-boot handoff W^X + cross-alias audit.
     // Runs BEFORE cleanup_identity_map() and enforce_nx_for_kernel() to prove
     // that the bootloader handed over zero RWX leaves, zero cross-alias W+X
     // frames, and at most one 4 KiB R-X CR3 transition stub page in PML4[0].
@@ -519,7 +519,7 @@ pub fn init(
         match wxorx::validate_active(config.phys_offset) {
             Ok(summary) => {
                 // X-3 FIX: Ok now means zero violations by contract
-                // U55-6: After identity-map cleanup, PML4[0] must have 0 executable pages.
+                // After identity-map cleanup, PML4[0] must have 0 executable pages.
                 report.wxorx_summary = Some(summary);
                 if !matches!(report.identity_cleanup, CleanupOutcome::Skipped)
                     && summary.low_identity_exec_pages > 0

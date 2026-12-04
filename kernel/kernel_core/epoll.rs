@@ -835,7 +835,7 @@ impl EpollInstance {
             return Ok(0);
         }
 
-        // Atomically claim ready events under ONE short inner lock so
+        // Phase 2: Atomically claim ready events under ONE short inner lock so
         // concurrent `epoll_wait` threads can never double-deliver `EPOLLONESHOT`
         // or the same `EPOLLET` edge. Save prior state for rollback on `EFAULT`.
         let zero_rb = RollbackEntry {
@@ -945,7 +945,7 @@ impl EpollInstance {
             return Ok(0);
         }
 
-        // Run usercopy / commit callback strictly OUTSIDE all locks.
+        // Phase 3: Run usercopy / commit callback strictly OUTSIDE all locks.
         // On error (e.g., EFAULT), roll back claimed ET/ONESHOT state unless
         // a concurrent `EPOLL_CTL_MOD` already re-armed the watch.
         if let Err(err) = commit_fn(&out[..delivered_count]) {

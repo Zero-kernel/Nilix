@@ -1,9 +1,9 @@
-//! Syscall family module: `poll` (split from monolithic `syscall.rs`).
+//! Syscall family module: `poll` (split from monolithic `syscall.rs`, N2.0a).
 
 use super::*;
 
 // ============================================================================
-// M0-6 poll/select: poll(7) / select(23) / pselect6(270) / ppoll(271)
+// poll/select: poll(7) / select(23) / pselect6(270) / ppoll(271)
 //
 // Level-triggered readiness SCAN + a bounded tick-granularity wait loop (the
 // proven sys_nanosleep shape). No wake-infrastructure changes: latency is
@@ -12,7 +12,7 @@ use super::*;
 // (classify under the Process lock, probe without it, wait, ABI handlers) is
 // here where the Process lock and per-kind probes are reachable.
 //
-// Design + 7-lens adversarial verify: docs/next-phase-plan.md (poll/select).
+// Design + 7-lens adversarial verify: docs/next-phase-plan.md (M0-6 poll/select).
 // ============================================================================
 
 /// Per-fd classification, produced under the Process lock (I1) and probed
@@ -432,7 +432,7 @@ pub(super) enum PollWritePreflight {
     },
 }
 
-/// N4.2 Event-driven shared wait loop for `poll`/`ppoll`/`select`/`pselect6`.
+/// Event-driven shared wait loop for `poll`/`ppoll`/`select`/`pselect6`.
 ///
 /// Subscribes a fixed `.bss` [`crate::wait_key::PollWaitGuard`] to all watched
 /// `WaitKey`s BEFORE scanning readiness so any pipe, `AF_INET`, `AF_UNIX`,
@@ -845,7 +845,7 @@ pub(super) fn poll_writeback_timespec(
     copy_to_user(ptr, &b)
 }
 
-/// M0-6 poll/select: regression guard for the SocketFile poll classification.
+/// poll/select: regression guard for the SocketFile poll classification.
 ///
 /// A missing `SocketFile::poll_arm` override silently falls through to the FileOps
 /// default (`AlwaysReady`), making every socket fd report spurious POLLIN/POLLOUT

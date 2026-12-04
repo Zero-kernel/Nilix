@@ -15,7 +15,7 @@ QEMU=qemu-system-x86_64
 source "$ROOT/scripts/ci/qemu_run.sh"
 ESP="${1:-$ROOT/esp}"
 case "$ESP" in /*) ;; *) ESP="$ROOT/$ESP" ;; esac
-# Match the two-core gate's bounded R180 boot window while
+# match the two-core gate's bounded R180 boot window while
 # retaining the stricter four-CPU topology checks below.
 TO="${SMP_4CORE_TEST_TIMEOUT:-900}"
 if [[ ! "$TO" =~ ^([1-9]|[1-9][0-9]|[1-8][0-9][0-9]|900)$ ]]; then

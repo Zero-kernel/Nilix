@@ -129,7 +129,7 @@ const DIRECT_ALLOCATION_METADATA_BLOCKS: usize = 4;
 const JOURNAL_TRANSACTION_BLOCKS: u32 = 1 + DIRECT_ALLOCATION_METADATA_BLOCKS as u32 + 1;
 const MAX_JOURNAL_BLOCKS: usize = 16 * 1024;
 
-// Hostile-but-geometrically-valid images must not turn mount or
+// hostile-but-geometrically-valid images must not turn mount or
 // recovery into an effectively unbounded metadata walk.  These budgets are
 // derived from the already-supported 64K-group geometry rather than from file
 // size: resize-inode validation may inspect and retain at most 64 pointer-owned
@@ -150,7 +150,7 @@ const MAX_OWNERSHIP_BITMAP_BYTES: usize = MAX_EXT2_GROUPS as usize * 1024;
 const MAX_OWNERSHIP_MAPPING_BYTES: usize = MAX_EXT2_GROUPS as usize * 1024;
 const MAX_OWNERSHIP_INODE_TABLE_BYTES: usize = MAX_EXT2_GROUPS as usize * 1024;
 const MAX_SPARSE_GAP_MAPPING_NODES: usize = 4096;
-// This is a retained-plan limit, not a logical-gap limit. The
+// This is a retained-plan limit, not a logical-gap limit.  The
 // plan retains only compact u32 physical IDs; at most two partial-block ranges
 // live in stack-side boundary records.  This preserves the original 65,536
 // actual-target contract within HeapClass::FilesystemIo's byte envelope.
@@ -661,7 +661,7 @@ pub fn run_ext2_mutation_scratch_self_test() {
                 .all(|&byte| byte == 0xA5)
         );
 
-        // Recovery may update only the base inode record. A valid
+        // Recovery may update only the base inode record.  A valid
         // mapped-inode after-image passes, but changing one byte in the 128-byte
         // implementation-specific tail fails before any device write.
         let mut journal_blocks = Vec::new();
@@ -1679,7 +1679,7 @@ pub fn run_ext2_journal_transaction_self_test() {
     assert_eq!(explicit_device.operation.load(Ordering::Acquire), 0);
     drop(explicit_device);
 
-    // Plain Ext2 cannot make data+inode persistence atomic. A
+    // Plain Ext2 cannot make data+inode persistence atomic.  A
     // writable device therefore fails at mount, while an explicitly read-only
     // export remains inspectable and rejects mutation before device I/O.
     let mut plain = base.clone();
@@ -1688,7 +1688,7 @@ pub fn run_ext2_journal_transaction_self_test() {
     plain_super.feature_incompat &= !EXT3_FEATURE_INCOMPAT_RECOVER;
     plain_super.journal_uuid = [0; 16];
     plain_super.journal_inum = 0;
-    // R186-7 REGRESSION: clearing HAS_JOURNAL alone does not produce a valid
+    // REGRESSION: clearing HAS_JOURNAL alone does not produce a valid
     // plain ext2 image.  The synthetic journal inode has zero links and still
     // owns blocks 8 through 15, so the complete ownership scan correctly rejects it.
     // Model journal removal fully: retain inode 8's reserved bitmap bit, clear
@@ -4399,7 +4399,7 @@ const EXT2_UNSUPPORTED_WRITE_LAYOUT_FL: u32 =
 /// * `Ok(u32)` - The value at the given index
 /// * `Err(FsError::Invalid)` - Index out of bounds or overflow
 ///
-/// # Fix
+/// # R96-1 Fix
 ///
 /// This replaces unsafe `slice::from_raw_parts(buf.as_ptr() as *const u32, ...)`
 /// patterns that created UB from unaligned access.
@@ -5920,7 +5920,7 @@ fn validated_sector_size(dev: &dyn BlockDevice) -> Result<u64, FsError> {
     Ok(sector_size)
 }
 
-/// Per-filesystem canonical object cache.
+/// per-filesystem canonical object cache.
 ///
 /// The cache holds only `Weak` references, so inode lifetimes remain driven by
 /// VFS users. A separate miss mutex serializes load/construct/publish without
@@ -8017,7 +8017,7 @@ pub struct Ext2Fs {
     /// Block group descriptor table
     group_descs: RwLock<Vec<Ext2GroupDesc>>,
     block_size: u32,
-    /// Cached validated sector size. Validated once at mount time
+    /// Cached validated sector size.  Validated once at mount time
     /// to be non-zero and power-of-two.  Instance methods use this instead of
     /// calling `dev.sector_size()` directly, eliminating division-by-zero risk.
     sector_size: u64,
@@ -8131,7 +8131,7 @@ impl Ext2Fs {
             128 // Rev 0 uses fixed 128-byte inodes
         };
 
-        // Overflow-safe ID allocation (standardized per R105-5 pattern)
+        // overflow-safe ID allocation (standardized per R105-5 pattern)
         let fs_id = crate::identity::allocate_fs_id()?;
 
         let fs = Arc::try_new(Self {
@@ -8189,7 +8189,7 @@ impl Ext2Fs {
 
     /// Read and validate superblock
     fn read_super(dev: &Arc<dyn BlockDevice>) -> Result<(Ext2Superblock, u32), FsError> {
-        // Use validated_sector_size instead of raw cast.
+        // Use validated_sector_size() instead of raw cast.
         let sector_size = validated_sector_size(&**dev)?;
         let start_sector = SUPERBLOCK_OFFSET / sector_size;
         let offset_in_sector =
@@ -9136,7 +9136,7 @@ impl Ext2Fs {
                 .get(JBD2_SUPER_UUID_OFFSET..JBD2_SUPER_UUID_OFFSET + 16)
                 .ok_or(FsError::Invalid)?,
         );
-        // E2fsprogs leaves s_journal_uuid clear for a standard
+        // e2fsprogs leaves s_journal_uuid clear for a standard
         // internal journal and binds the JBD2 superblock to the filesystem
         // UUID.  A nonzero s_journal_uuid is an explicit override used by
         // existing supported images.  In either form, reject an unbound or
@@ -12605,7 +12605,7 @@ impl Ext2Fs {
 
     /// Load block group descriptor table.
     ///
-    /// # FIX: Defense-in-depth checked arithmetic and BGDT bounds
+    /// # R99-2 FIX: Defense-in-depth checked arithmetic and BGDT bounds
     ///
     /// Although `read_super()` already validates `blocks_per_group >= 8` and
     /// `blocks_count > 0`, this function re-derives `groups_count` from the
@@ -12651,7 +12651,7 @@ impl Ext2Fs {
         let bgdt_size = (groups_count as usize)
             .checked_mul(size_of::<Ext2GroupDesc>())
             .ok_or(FsError::Invalid)?;
-        // Use validated_sector_size — replaces ad-hoc inline zero check.
+        // Use validated_sector_size() — replaces ad-hoc inline zero check.
         let sector_size = validated_sector_size(&**dev)? as usize;
         let sectors_needed = bgdt_size
             .checked_add(sector_size - 1)
@@ -12799,7 +12799,7 @@ impl Ext2Fs {
 
     /// Read a block from the device.
     ///
-    /// # FIX: Defense-in-depth bounds validation
+    /// # R99-1 FIX: Defense-in-depth bounds validation
     ///
     /// Mirror `write_block()` by calling `validate_block()` before issuing I/O.
     /// Block 0 is treated as a sparse block (zero-filled) rather than performing
@@ -12811,7 +12811,7 @@ impl Ext2Fs {
 
         // Validate block number against filesystem bounds.
         // validate_block returns None for block 0 (sparse), Some(n) for valid,
-        // or Err for out-of-bounds. Deadlock-safe (uses cached blocks_count).
+        // or Err for out-of-bounds.  Deadlock-safe (R99-4: uses cached blocks_count).
         let block_no = match self.validate_block(block_no)? {
             Some(b) => b,
             None => {
@@ -13251,7 +13251,7 @@ impl Ext2Fs {
         })
     }
 
-    /// Inode RMW primitive for callers that already retain
+    /// inode RMW primitive for callers that already retain
     /// `meta_lock` across the complete in-place write commit.
     fn write_inode_raw_locked(
         &self,
@@ -15900,7 +15900,7 @@ impl Ext2Fs {
 
     /// Validate block number against filesystem bounds.
     ///
-    /// # FIX: Lock-free block validation via cached `blocks_count`
+    /// # R99-4 FIX: Lock-free block validation via cached `blocks_count`
     ///
     /// The cached immutable block count avoids taking the superblock lock from
     /// data and inode I/O validation paths.
@@ -17339,7 +17339,7 @@ impl Ext2Inode {
                 }
             }
 
-            // Bind each cache miss to the cgroup current for this
+            // bind each cache miss to the cgroup current for this
             // page's admission. A multi-page read may straddle a concurrent
             // migration; operation-start identity would mischarge later pages.
             let page_cache_owner = kernel_core::process::current_cgroup_id().unwrap_or(0);
@@ -17445,7 +17445,7 @@ impl Ext2Inode {
                 unsafe { core::slice::from_raw_parts(page_virt.add(offset_in_page), copy_len) };
             buf[bytes_read..bytes_read + copy_len].copy_from_slice(src);
 
-            // Balance the page cache refcount so shrink can reclaim this page.
+            // Balance the page cache refcount so shrink() can reclaim this page.
             // find_get_page increments refcount, we must call put() when done using the page.
             page.put();
 
@@ -17485,7 +17485,7 @@ impl Ext2Inode {
                             );
                         }
                     }
-                    // N3.1c (writeback alignment): volatile buffered writes
+                    // writeback alignment): volatile buffered writes
                     // mark resident cache pages dirty so LRU reclaim never evicts
                     // unpersisted bytes; durable ordered-data JBD2/flush commits
                     // clear the dirty bit so committed pages become immediately
@@ -19182,7 +19182,7 @@ impl Inode for Ext2Inode {
         block_buf.resize(fs.block_size as usize, 0u8);
         let min_rec = size_of::<Ext2DirEntryHead>();
 
-        // Read the inode count ONCE here instead of re-acquiring the
+        // read the inode count ONCE here instead of re-acquiring the
         // superblock read lock for every candidate entry (previously O(N) lock
         // acquisitions per call, O(N^2) across a full enumeration).
         let inodes_count = fs.superblock.read().inodes_count;
@@ -20711,7 +20711,7 @@ mod ext2_fastpath_tests {
     }
 
     #[test]
-    fn codex_regression_sector_reordered_torn_checkpoint_and_tail_sentinel() {
+    fn regression_sector_reordered_torn_checkpoint_and_tail_sentinel() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
@@ -20940,7 +20940,7 @@ mod ext2_fastpath_tests {
     }
 
     #[test]
-    fn n4_exec_path_propagates_ancestor_read_failure_after_rename() {
+    fn exec_path_propagates_ancestor_read_failure_after_rename() {
         use crate::path::{ExecEntryName, ExecFileHandle, ResolvedPath};
         use kernel_core::mount_namespace::ROOT_MNT_NAMESPACE;
 
@@ -21027,7 +21027,7 @@ mod ext2_fastpath_tests {
     }
 
     #[test]
-    fn n4_ext3_setattr_crash_replay_writeback_and_timestamp_range() {
+    fn ext3_setattr_crash_replay_writeback_and_timestamp_range() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();

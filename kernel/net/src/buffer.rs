@@ -278,12 +278,12 @@ impl NetBuf {
     /// This restores the initial headroom/tailroom configuration and
     /// clears the data length.
     ///
-    /// # (v3): Zero the ENTIRE buffer to prevent information leakage
+    /// # R43-5 FIX (v3): Zero the ENTIRE buffer to prevent information leakage
     /// When buffers are returned to the pool and reused for RX, stale data
     /// could be exposed to DMA devices. We must zero the complete buffer
     /// including tailroom in case future offload features expose it.
     pub fn reset(&mut self) {
-        // R43-5 FIX (v3): Zero the entire buffer including tailroom
+        // Zero the entire buffer including tailroom
         // This ensures no stale data is visible even if tailroom becomes
         // device-accessible in future (e.g., offloads, trailers)
         unsafe {
@@ -314,7 +314,7 @@ impl NetBuf {
 
     /// Get an immutable slice of the buffer.
     ///
-    /// # FIX: Use assert! instead of debug_assert! for bounds checking
+    /// # R43-4 FIX: Use assert! instead of debug_assert! for bounds checking
     /// The original debug_assert! would not run in release builds, allowing
     /// potential OOB access if the caller passes invalid offset/len.
     #[inline]
@@ -335,7 +335,7 @@ impl NetBuf {
 
     /// Get a mutable slice of the buffer.
     ///
-    /// # FIX: Use assert! instead of debug_assert! for bounds checking
+    /// # R43-4 FIX: Use assert! instead of debug_assert! for bounds checking
     #[inline]
     fn buffer_slice_mut(&mut self, offset: usize, len: usize) -> &mut [u8] {
         // Use checked arithmetic and assert! for release safety
@@ -387,7 +387,7 @@ impl NetBuf {
 pub struct BufPool {
     /// Available buffers.
     buffers: Mutex<Vec<NetBuf>>,
-    /// D3-NETNS-DATAPLANE RX-COMPLETION provenance set: the DMA base physical
+    /// RX-COMPLETION provenance set: the DMA base physical
     /// address of every buffer this pool constructed, sorted for binary
     /// search. Built once at construction and immutable afterwards — pool
     /// pages are owned for the pool's whole life (in the pool or loaned out),
@@ -543,7 +543,7 @@ impl BufPool {
     /// registered devices) MUST use [`Self::try_free`] instead — freeing a
     /// foreign buffer here corrupts the `in_use()` ledger.
     pub fn free(&self, mut buf: NetBuf) {
-        // U16-3 FIX: keep the public convenience API safe even when a caller
+        // Keep the public convenience API safe even when a caller
         // violates the provenance convention.  A foreign buffer must be
         // dropped, never inserted into this pool: inserting it would make
         // `available() > total_allocated` and underflow `in_use()`.
@@ -562,7 +562,7 @@ impl BufPool {
     /// Return a buffer to the pool ONLY if this pool constructed it
     /// (provenance verified against the immutable `home` set).
     ///
-    /// D3-NETNS-DATAPLANE RX-COMPLETION: the ingress loop routes EVERY
+    /// RX-COMPLETION: the ingress loop routes EVERY
     /// received buffer through this one call — pool-origin buffers go home
     /// (closing the fixed pool's lifecycle so it can never drain), foreign
     /// buffers (self-stocking synthetic devices) are handed back for a normal

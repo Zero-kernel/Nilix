@@ -1,4 +1,4 @@
-//! Syscall family module: `time` (split from monolithic `syscall.rs`).
+//! Syscall family module: `time` (split from monolithic `syscall.rs`, N2.0a).
 
 use super::*;
 
@@ -88,7 +88,7 @@ pub(super) fn sys_nanosleep(req: *const TimeSpec, rem: *mut TimeSpec) -> Syscall
         }
     }
 
-    // R172-10/20 FIX: report the REMAINING time on EINTR (POSIX), 0 on normal completion.
+    // Report the REMAINING time on EINTR (POSIX), 0 on normal completion.
     if !rem.is_null() {
         let remaining_ms = if interrupted {
             deadline_tick.saturating_sub(crate::time::get_ticks())
@@ -346,7 +346,7 @@ pub(super) fn sys_settimeofday(tv: *const TimeVal, tz: *const u8) -> SyscallResu
     Ok(0)
 }
 
-/// sys_clock_getres - query clock resolution (syscall 229).
+/// sys_clock_getres - query clock resolution (syscall 229, N2.6b).
 ///
 /// Linux/POSIX: a NULL `res` pointer is valid and checks `clockid` only.
 pub(super) fn sys_clock_getres(clockid: i32, res: *mut TimeSpec) -> SyscallResult {
@@ -373,7 +373,7 @@ pub(super) fn sys_clock_getres(clockid: i32, res: *mut TimeSpec) -> SyscallResul
 pub(super) const TIMER_ABSTIME: i32 = 1;
 
 /// sys_clock_nanosleep - high-resolution sleep with selectable clock and
-/// optional `TIMER_ABSTIME` (syscall 230).
+/// optional `TIMER_ABSTIME` (syscall 230, N2.6b).
 pub(super) fn sys_clock_nanosleep(
     clockid: i32,
     flags: i32,
@@ -531,7 +531,7 @@ pub(super) fn alarm_remaining_secs(remaining_ns: u64) -> usize {
     }
 }
 
-/// sys_alarm - set a one-shot `SIGALRM` delivery timer in seconds (syscall 37).
+/// sys_alarm - set a one-shot `SIGALRM` delivery timer in seconds (syscall 37, N2.6b).
 pub(super) fn sys_alarm(seconds: u32) -> SyscallResult {
     let tgid = current_tgid()?;
     let value_ns = (seconds as u64).saturating_mul(1_000_000_000);
@@ -539,7 +539,7 @@ pub(super) fn sys_alarm(seconds: u32) -> SyscallResult {
     Ok(alarm_remaining_secs(prev_rem))
 }
 
-/// sys_getitimer - query an interval timer (syscall 36).
+/// sys_getitimer - query an interval timer (syscall 36, N2.6b).
 pub(super) fn sys_getitimer(which: i32, curr_value: *mut ITimerVal) -> SyscallResult {
     if curr_value.is_null() {
         return Err(SyscallError::EFAULT);
@@ -564,7 +564,7 @@ pub(super) fn sys_getitimer(which: i32, curr_value: *mut ITimerVal) -> SyscallRe
     Ok(0)
 }
 
-/// sys_setitimer - arm/disarm an interval timer (syscall 38).
+/// sys_setitimer - arm/disarm an interval timer (syscall 38, N2.6b).
 pub(super) fn sys_setitimer(
     which: i32,
     new_value: *const ITimerVal,
@@ -624,7 +624,7 @@ pub(super) fn sys_setitimer(
     Ok(0)
 }
 
-/// sys_timer_create - create a POSIX per-process timer (syscall 222).
+/// sys_timer_create - create a POSIX per-process timer (syscall 222, N2.6b).
 pub(super) fn sys_timer_create(
     clockid: i32,
     sevp: *const SigEvent,
@@ -704,7 +704,7 @@ pub(super) fn sys_timer_create(
     Ok(0)
 }
 
-/// sys_timer_settime - arm/disarm a POSIX per-process timer (syscall 223).
+/// sys_timer_settime - arm/disarm a POSIX per-process timer (syscall 223, N2.6b).
 pub(super) fn sys_timer_settime(
     timerid: i32,
     flags: i32,
@@ -766,7 +766,7 @@ pub(super) fn sys_timer_settime(
     Ok(0)
 }
 
-/// sys_timer_gettime - fetch remaining time of a POSIX timer (syscall 224).
+/// sys_timer_gettime - fetch remaining time of a POSIX timer (syscall 224, N2.6b).
 pub(super) fn sys_timer_gettime(timerid: i32, curr_value: *mut ITimerSpec) -> SyscallResult {
     if curr_value.is_null() {
         return Err(SyscallError::EFAULT);
@@ -785,14 +785,14 @@ pub(super) fn sys_timer_gettime(timerid: i32, curr_value: *mut ITimerSpec) -> Sy
     Ok(0)
 }
 
-/// sys_timer_getoverrun - get overrun count for a POSIX timer (syscall 225).
+/// sys_timer_getoverrun - get overrun count for a POSIX timer (syscall 225, N2.6b).
 pub(super) fn sys_timer_getoverrun(timerid: i32) -> SyscallResult {
     let tgid = current_tgid()?;
     let overrun = crate::time::getoverrun_posix_timer(tgid, timerid)?;
     Ok(overrun as usize)
 }
 
-/// sys_timer_delete - delete a POSIX per-process timer (syscall 226).
+/// sys_timer_delete - delete a POSIX per-process timer (syscall 226, N2.6b).
 pub(super) fn sys_timer_delete(timerid: i32) -> SyscallResult {
     let tgid = current_tgid()?;
     crate::time::delete_posix_timer(tgid, timerid)?;
@@ -957,7 +957,7 @@ pub fn run_startup_abi_self_test() {
     );
 }
 
-/// sys_gettimeofday - 获取当前墙钟时间 (CMOS RTC epoch + ns monotonic)
+/// sys_gettimeofday - 获取当前墙钟时间 (N2.6b: CMOS RTC epoch + ns monotonic)
 pub(super) fn sys_gettimeofday(tv: *mut TimeVal, _tz: usize) -> SyscallResult {
     if tv.is_null() {
         return Err(SyscallError::EFAULT);

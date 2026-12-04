@@ -1,4 +1,4 @@
-//! ST-K2-P2(a): a spin mutex that records which CPU holds it.
+//! A spin mutex that records which CPU holds it.
 //!
 //! Exception context reads the record to tell its own CPU's hold apart from
 //! another CPU's. A guard held by the interrupted context on the same CPU can

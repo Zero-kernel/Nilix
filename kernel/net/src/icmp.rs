@@ -1,4 +1,4 @@
-//! ICMPv4 protocol layer for Zero-OS
+//! ICMPv4 protocol layer for Zero-OS (Phase D.2)
 //!
 //! This module provides ICMP packet parsing, validation, and echo reply
 //! construction with a security-first design.
@@ -363,7 +363,7 @@ pub fn build_echo_reply(request: &[u8]) -> Result<WirePacket, IcmpError> {
 // The raw serializer is intentionally private.  Every externally callable
 // response constructor goes through the token bucket below; keeping an
 // unlimited public builder would let a new caller accidentally reintroduce an
-// amplification path (U16-4).
+// amplification path.
 fn build_dest_unreachable(code: u8, original_ip_header: &[u8]) -> WirePacket {
     build_error_message(ICMP_TYPE_DEST_UNREACHABLE, code, original_ip_header)
 }
@@ -549,9 +549,9 @@ impl TokenBucket {
     /// `true` if a token was consumed and the packet can be sent,
     /// `false` if rate limited (or if time went backwards).
     ///
-    /// # FIX: Added monotonic time enforcement and refill window capping
+    /// # R44-6 FIX: Added monotonic time enforcement and refill window capping
     pub fn allow(&self, now_ms: u64) -> bool {
-        // RF180 defense in depth: this entire state transition must be atomic.
+        // defense in depth: this entire state transition must be atomic.
         // A load/refill-store followed by a separate decrement can overwrite a
         // concurrent consumption and permit more packets than the byte-rate
         // policy. Do not spin here because callers may execute in IRQ context.

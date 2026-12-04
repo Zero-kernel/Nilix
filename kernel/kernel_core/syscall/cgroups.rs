@@ -1,9 +1,9 @@
-//! Syscall family module: `cgroup` (split from monolithic `syscall.rs`).
+//! Syscall family module: `cgroup` (split from monolithic `syscall.rs`, N2.0a).
 
 use super::*;
 
 // ============================================================================
-// F.2 Cgroup v2 Syscalls
+// Cgroup v2 Syscalls
 // ============================================================================
 
 /// Buffer for returning cgroup statistics to userspace.
@@ -32,7 +32,7 @@ pub struct CgroupStatsBuf {
     pub pids_events_max: u32,
     /// Padding for alignment
     _padding: u32,
-    // F.2: IO controller statistics
+    // IO controller statistics
     /// Total bytes read via block I/O
     pub io_read_bytes: u64,
     /// Total bytes written via block I/O
@@ -50,19 +50,19 @@ pub struct CgroupStatsBuf {
     // (8-aligned) then two u32. kmem (item 9) is intentionally OMITTED — its
     // counter is not yet wired (page-table frames charge `memory_current`, not
     // `kmem_current`), so exposing it would publish a permanent zero.
-    /// J2-7: current open file-descriptor count (FILES controller)
+    /// Current open file-descriptor count (FILES controller)
     pub fds_current: u64,
-    /// J2-8: current ephemeral-port count (NET controller)
+    /// Current ephemeral-port count (NET controller)
     pub ports_current: u64,
-    /// J2-10: current in-flight VFS dir-enumeration bytes (MEMORY controller)
+    /// Current in-flight VFS dir-enumeration bytes (MEMORY controller)
     pub vfs_dir_current: u64,
-    /// J2-7: number of files.max exceeded events
+    /// Number of files.max exceeded events
     pub fds_events_max: u32,
-    /// J2-8: number of ports.max exceeded events
+    /// Number of ports.max exceeded events
     pub ports_events_max: u32,
 }
 
-// H.0.1-3: Compile-time ABI size assertion (136 bytes, no implicit padding).
+// Compile-time ABI size assertion (136 bytes, no implicit padding).
 // J.2: grown from 104 → 136 (3×u64 + 2×u32 appended). The v2 entry point
 // (sys_cgroup_get_stats2) negotiates the length via its `buf_len` argument; the
 // kernel never writes past the declared buffer.
@@ -80,7 +80,7 @@ pub(super) const CGROUP_STATS_V1_SIZE: usize = 104;
 // `fds_current`, this assertion fails — forcing a deliberate ABI decision.
 const _: [(); CGROUP_STATS_V1_SIZE] = [(); core::mem::offset_of!(CgroupStatsBuf, fds_current)];
 
-/// H.0.1-3: Copy CgroupStatsBuf to userspace via a zeroed byte buffer so that
+/// Copy CgroupStatsBuf to userspace via a zeroed byte buffer so that
 /// any padding bytes (explicit `_padding` field) are guaranteed zero, preventing
 /// kernel memory disclosure. Mirrors the VfsStat pattern.
 ///
@@ -316,7 +316,7 @@ pub(super) fn sys_cgroup_delegate(cgroup_id: u64, uid: u64) -> Result<usize, Sys
 
 /// Check if target cgroup is a descendant of ancestor cgroup.
 ///
-/// Thin wrapper over the shared helper in `cgroup` (dual-front-door parity).
+/// Thin wrapper over the shared helper in `cgroup` (R180-3 dual-front-door parity).
 pub(super) fn cgroup_is_descendant_of(target_id: u64, ancestor_id: u64) -> bool {
     cgroup::cgroup_is_descendant_of(target_id, ancestor_id)
 }
@@ -412,7 +412,7 @@ pub(super) fn sys_cgroup_attach(
             | crate::process::ExclusiveAddressSpaceError::Contended => SyscallError::EAGAIN,
         })?;
 
-    // R171 M2-1 SLICE-1 FIX: refuse to re-home a task that is mid-`sys_exec`.
+    // Refuse to re-home a task that is mid-`sys_exec`.
     // exec HARD-charges the new image to its snapshot cgroup inside load_elf with
     // the Process lock DROPPED; migrating the task in that window would snapshot
     // compute_cgroup_charged_bytes WITHOUT the in-flight charge and strand it on the
@@ -423,7 +423,7 @@ pub(super) fn sys_cgroup_attach(
         return Err(SyscallError::EAGAIN);
     }
 
-    // M0-7 item7 SLICE 4: refuse to re-home a task whose address space is mid
+    // item7 SLICE 4: refuse to re-home a task whose address space is mid
     // `try_grow_user_stack`. The grow HARD-charges the grow DATA to its snapshot cgroup
     // with the Process lock DROPPED for page-table work; migrating in that window would
     // snapshot compute_cgroup_charged_bytes and could strand the in-flight lane on the
@@ -532,11 +532,11 @@ pub(super) const CGROUP_LIMIT_MEMORY_HIGH: u32 = 4;
 pub(super) const CGROUP_LIMIT_PIDS_MAX: u32 = 5;
 pub(super) const CGROUP_LIMIT_IO_MAX_BPS: u32 = 6;
 pub(super) const CGROUP_LIMIT_IO_MAX_IOPS: u32 = 7;
-/// J2-7: per-cgroup open-FD count limit (`files.max`). value = max fds (u64::MAX = unlimited).
+/// per-cgroup open-FD count limit (`files.max`). value = max fds (u64::MAX = unlimited).
 pub(super) const CGROUP_LIMIT_FILES_MAX: u32 = 8;
-/// J2-8: per-cgroup ephemeral-port count limit (`ports.max`). value = max ports (u64::MAX = unlimited).
+/// per-cgroup ephemeral-port count limit (`ports.max`). value = max ports (u64::MAX = unlimited).
 pub(super) const CGROUP_LIMIT_PORTS_MAX: u32 = 9;
-/// J2-10: per-cgroup VFS dir-enumeration byte limit (`vfs_dir.max`). value = max bytes (u64::MAX = unlimited).
+/// per-cgroup VFS dir-enumeration byte limit (`vfs_dir.max`). value = max bytes (u64::MAX = unlimited).
 pub(super) const CGROUP_LIMIT_VFS_DIR_MAX: u32 = 10;
 
 /// sys_cgroup_set_limit - Set a resource limit on a cgroup
@@ -643,16 +643,16 @@ pub(super) fn sys_cgroup_set_limit(
             limits.io_max_iops_per_sec = Some(value);
         }
         CGROUP_LIMIT_FILES_MAX => {
-            // J2-7: per-cgroup open-FD budget (value = max fds; u64::MAX = unlimited).
+            // per-cgroup open-FD budget (value = max fds; u64::MAX = unlimited).
             // 0 is a valid limit (no fds allowed), mirroring pids.max semantics.
             limits.fds_max = Some(value);
         }
         CGROUP_LIMIT_PORTS_MAX => {
-            // J2-8: stored now; enforced when the NET-port charge wiring lands.
+            // Stored now; enforced when the NET-port charge wiring lands.
             limits.ports_max = Some(value);
         }
         CGROUP_LIMIT_VFS_DIR_MAX => {
-            // J2-10: stored now; enforced when the VFS dir-budget wiring lands.
+            // Stored now; enforced when the VFS dir-budget wiring lands.
             limits.vfs_dir_max = Some(value);
         }
         _ => return Err(SyscallError::EINVAL),
@@ -778,7 +778,7 @@ pub(super) fn cgroup_stats_collect_and_copy(
         memory_events_max: stats.memory_events_max,
         pids_events_max: stats.pids_events_max,
         _padding: 0,
-        // F.2: IO controller statistics
+        // IO controller statistics
         io_read_bytes: stats.io_read_bytes,
         io_write_bytes: stats.io_write_bytes,
         io_read_ios: stats.io_read_ios,
@@ -792,7 +792,7 @@ pub(super) fn cgroup_stats_collect_and_copy(
         ports_events_max: stats.ports_events_max,
     };
 
-    // H.0.1-3: Copy via zeroed byte buffer so padding bytes are guaranteed zero.
+    // Copy via zeroed byte buffer so padding bytes are guaranteed zero.
     if copy_len > 0 {
         copy_cgroup_stats_to_user(buf, &result, copy_len)?;
     }

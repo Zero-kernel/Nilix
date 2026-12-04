@@ -186,7 +186,7 @@ pub enum AuditOutcome {
 }
 
 // ============================================================================
-// Security Event Encoding
+// Security Event Encoding (Phase B.4)
 // ============================================================================
 
 /// Security-specific classification for `AuditKind::Security` events.
@@ -864,7 +864,7 @@ fn secure_zeroize(buf: &mut [u8]) {
 ///
 /// 32-byte HMAC-SHA256 digest
 ///
-/// # FIX: Key Material Scrubbing
+/// # R94-10 FIX: Key Material Scrubbing
 ///
 /// All intermediate buffers containing key-derived material are securely zeroed
 /// before the function returns to minimize exposure window for memory disclosure.
@@ -1125,7 +1125,7 @@ struct AuditRing {
     next_id: u64,
     /// Hash of the last event (chain head) - SHA-256
     prev_hash: [u8; 32],
-    // Separate dropped counters to prevent stats reporting zero.
+    // Separate dropped counters to prevent stats() reporting zero.
     // Before: `mem::take(&mut self.dropped)` in push() transferred the counter
     // into event.dropped, resetting the field to zero, so stats() always returned
     // zero and the user never saw the cumulative drop count.
@@ -1165,8 +1165,8 @@ impl AuditRing {
             len: 0,
             next_id: 0,
             prev_hash: ZERO_HASH,
-            dropped_total: 0,          // Cumulative counter for stats
-            dropped_since_snapshot: 0, // Since-snapshot for drain_into
+            dropped_total: 0,          // Cumulative counter for stats()
+            dropped_since_snapshot: 0, // Since-snapshot for drain_into()
             dropped_pending: 0,        // Pending for next event
             content_version: 0,
             hmac_key: HmacKey::empty(), // Initialize empty key
@@ -1368,7 +1368,7 @@ impl AuditRing {
 
     /// Push an event into the ring buffer
     ///
-    /// # FIX: HMAC Support
+    /// # R65-15 FIX: HMAC Support
     ///
     /// When an HMAC key is set, events are hashed with HMAC-SHA256 instead
     /// of plain SHA-256. This provides cryptographic proof of integrity and
@@ -2844,7 +2844,7 @@ fn drain_all_per_cpu_with_token(
         return false;
     }
 
-    // Lock-free drain of each marked CPU's `< cutoff_seq` prefix into
+    // Phase 1: Lock-free drain of each marked CPU's `< cutoff_seq` prefix into
     // `AUDIT_DRAIN_SCRATCH`. Spins only over a producer's 3-instruction
     // `AUDIT_TAG_INFLIGHT` window; never acquires any per-CPU lock.
     // Lock order: `AUDIT_RING` (held) -> `AUDIT_DRAIN_SCRATCH`.
@@ -2911,7 +2911,7 @@ fn drain_all_per_cpu_with_token(
         return false;
     }
 
-    // Commit all drained `< cutoff_seq` events in strict ascending
+    // Phase 2: Commit all drained `< cutoff_seq` events in strict ascending
     // `accept_seq` order inside the active scoped SHA-NI/software batch.
     let mut used_sha_ni = false;
     let mut preser = PreSerializedKeyedEvent::new_reusable();
@@ -3169,10 +3169,10 @@ pub fn enable() {
 
 /// Disable audit event emission
 ///
-/// # Security
+/// # Security (Phase A Hardening)
 ///
-/// Once the audit ring is initialised, emission cannot be disabled at runtime
-/// . Attempts are ignored so attackers cannot cover their tracks.
+/// Once the audit ring is initialised, emission cannot be disabled at runtime.
+/// Attempts are ignored so attackers cannot cover their tracks.
 /// Boot-time absence of audit is a separate PolicySurface concern
 /// (`audit_fail_closed` for Secure; explicit degraded mode for
 /// Balanced/Performance — D-1 / D2-OPS-AUDIT-MANDATORY).
@@ -3476,7 +3476,7 @@ pub fn emit(
             }
         };
         if used_sha_ni {
-            // Scrub saved XMM/chaining buffers outside AUDIT_RING.lock.
+            // Scrub saved XMM/chaining buffers outside AUDIT_RING.lock().
             kernel_crypto::sha256::ShaNiScratch::scrub(&mut sha_scratch);
         }
         if emitted.is_ok() {
@@ -3529,7 +3529,7 @@ pub fn emit(
         }
     });
     if used_sha_ni {
-        // Scrub saved XMM/chaining buffers outside AUDIT_RING.lock.
+        // Scrub saved XMM/chaining buffers outside AUDIT_RING.lock().
         kernel_crypto::sha256::ShaNiScratch::scrub(&mut sha_scratch);
     }
     if emitted.is_ok() {
@@ -3540,7 +3540,7 @@ pub fn emit(
 }
 
 // ============================================================================
-// Security Event Helpers
+// Security Event Helpers (Phase B.4)
 // ============================================================================
 
 /// Emit an audit record for an LSM denial.
@@ -3801,7 +3801,7 @@ pub fn emit_cgroup_governance_event(
 /// Record that TCP generated an ISN while its temporary boot-time entropy
 /// source was still weak.  The event is intentionally informational: the
 /// connection remains functional, but operators must be able to distinguish
-/// early-boot exposure from a strong-entropy runtime (U14-3).
+/// early-boot exposure from a strong-entropy runtime.
 #[inline]
 pub fn emit_weak_isn_observation(count: u32, timestamp: u64) -> Result<(), AuditError> {
     let args = [AuditSecurityClass::WeakIsn as u64, count as u64];
@@ -3850,7 +3850,7 @@ pub fn emit_security_allow(
 
 /// Fallibly ensure that `events` can hold `required` records.
 ///
-/// Every caller invokes this helper before taking
+/// invariant: every caller invokes this helper before taking
 /// `AUDIT_RING`; subsequent pushes into that reserved storage cannot allocate.
 fn reserve_capture_storage(
     events: &mut Vec<AuditEvent>,
@@ -3880,7 +3880,7 @@ fn reserve_capture_storage(
 ///
 /// Identical to `snapshot()`: requires `SNAPSHOT_AUTHORIZER` / `CAP_AUDIT_READ`.
 ///
-/// # FIX
+/// # RF178-21 FIX
 ///
 /// Planning records a private ring content version, allocation happens outside
 /// the IRQ-disabled lock, and capture accepts the plan only while that version
@@ -3989,7 +3989,7 @@ pub fn snapshot() -> Result<AuditSnapshot, AuditError> {
     // Capability gate: verify caller has CAP_AUDIT_READ
     ensure_snapshot_authorized()?;
 
-    // Invoke flush hook to allow subsystems to emit
+    // Phase A hardening: invoke flush hook to allow subsystems to emit
     // any pending audit events before we drain the ring buffer
     run_flush_hook();
 
@@ -4339,7 +4339,7 @@ fn chain_link_valid(events: &[AuditEvent], index: usize, expected_hash: &[u8; 32
 /// This function verifies chains that were created with keyed HMAC-SHA256
 /// authentication. It is the keyed counterpart to [`verify_chain`].
 ///
-/// # FIX: Keyed Chain Verification
+/// # R94-15 FIX: Keyed Chain Verification
 ///
 /// The audit subsystem supports both keyless (SHA-256) and keyed (HMAC-SHA256)
 /// hash chains. Prior to this fix, only `verify_chain()` existed for keyless

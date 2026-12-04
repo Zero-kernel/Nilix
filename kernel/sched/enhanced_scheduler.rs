@@ -8,13 +8,13 @@
 //! - 外层按优先级排序（数值越小优先级越高）
 //! - 内层按 PID 排序实现同优先级的 FIFO
 //!
-//! # FIX: Per-CPU Scheduler State
+//! # R67-4 FIX: Per-CPU Scheduler State
 //!
 //! CURRENT_PROCESS and need_resched are now per-CPU to prevent cross-CPU races:
 //! - Each CPU tracks its own current process via CpuLocal
 //! - Reschedule flag uses cpu_local::current_cpu().need_resched
 //!
-//! # FIX: Per-CPU Run Queues
+//! # R69-1 FIX: Per-CPU Run Queues
 //!
 //! Ready queues are now per-CPU (CpuLocal<Mutex<...>>) with work stealing and
 //! periodic load balancing to avoid global lock contention. This improves SMP
@@ -36,7 +36,7 @@ use mm::{AdmittedMap, HeapClass, PreparedAdmittedMapCapacity, RetiredAdmittedMap
 use spin::{Mutex, Once};
 use x86_64::instructions::interrupts;
 
-// E.5 Cpuset: Import cpuset module for effective CPU mask computation
+// Cpuset: Import cpuset module for effective CPU mask computation
 use crate::cpuset::{self, CpusetId};
 
 // 导入arch模块的上下文切换功能
@@ -45,9 +45,9 @@ use arch::Context as ArchContext;
 use arch::{assert_kernel_context, stage_pending_tls_bases, switch_context, switch_to_user};
 use arch::{default_kernel_stack_top, set_kernel_stack};
 
-// G.1 Observability: Per-CPU counter integration
+// Observability: Per-CPU counter integration
 use trace::counters::{increment_counter, TraceCounter};
-// G.1 Observability: Watchdog heartbeat for hung-task detection
+// Observability: Watchdog heartbeat for hung-task detection
 use trace::watchdog::{heartbeat, WatchdogHandle};
 
 /// Security owns the mitigation implementation; the scheduler
@@ -84,7 +84,7 @@ const SCHED_DEBUG: bool = false;
 const LOAD_BALANCE_INTERVAL_TICKS: u64 = 64;
 const LOAD_IMBALANCE_THRESHOLD: usize = 1;
 
-/// F.2 Cgroup: Timer tick duration in nanoseconds
+/// Cgroup: Timer tick duration in nanoseconds
 ///
 /// Assumes 1ms tick interval (PIT/APIC timer). Used for cgroup CPU accounting.
 const TICK_NS: u64 = 1_000_000;
@@ -96,7 +96,7 @@ const TICK_NS: u64 = 1_000_000;
 /// across a queue containing arbitrarily many blocked or contended PCBs.
 const SELECT_VISIT_BUDGET: usize = 16;
 
-/// Bounded selection windows a thief runs in one hold of a source
+/// C3 (#90): bounded selection windows a thief runs in one hold of a source
 /// queue's lock, worth `STEAL_VISITS_PER_HOLD` visits. A hold may need one
 /// window more, because a window ends early where the cursor's cycle began,
 /// but never more visits. A longer queue never gives a conclusive scan: it is
@@ -532,7 +532,7 @@ fn bootstrap_context() -> &'static BootstrapContext {
 /// multiple CPUs could believe they own the same process.
 static CURRENT_PROCESS: CpuLocal<Mutex<Option<Pid>>> = CpuLocal::new(|| Mutex::new(None));
 
-/// Per-CPU "previous task whose outgoing context save just completed but
+/// per-CPU "previous task whose outgoing context save just completed but
 /// whose `on_cpu` gate has not yet been cleared" — the Linux `finish_task_switch` model.
 /// Identified by (pid, generation), NOT a raw pointer: a self-exiting/killed outgoing
 /// task can become `Zombie` and be REAPED (its PCB freed) before the next
@@ -561,7 +561,7 @@ enum EffectiveMaskLookup {
     Contended,
 }
 
-/// Fail-closed, nonblocking affinity lookup for IRQ return.
+/// fail-closed, nonblocking affinity lookup for IRQ return.
 #[inline]
 fn try_effective_allowed_cpus_state_inner(proc: &process::Process) -> EffectiveMaskLookup {
     let cpuset_id = CpusetId(proc.cpuset_id);
@@ -606,7 +606,7 @@ static PENDING_AFFINITY_MIGRATE: CpuLocal<PendingAffinityPush> =
         hint_gen: AtomicU64::new(0),
     });
 
-/// GAP-6 F11 diagnostic (stress builds only): once the guest console has been
+/// F11 diagnostic (stress builds only): once the guest console has been
 /// silent for `STALL_TICKS`, print every online CPU's current task, published
 /// generation and pending-previous slot, then the task table. Process context
 /// with interrupts enabled; every read is an atomic load or a try-lock.
@@ -682,7 +682,7 @@ fn stage_prev_on_cpu(pid: u64, generation: u64) {
     }
 }
 
-/// GAP-6 F4/F6: identities of a corrupted dispatch context, captured under the
+/// F4/F6: identities of a corrupted dispatch context, captured under the
 /// scheduler locks and formatted only after they are released.
 #[cfg(debug_assertions)]
 struct SchedTrapEvent {
@@ -705,7 +705,7 @@ impl SchedTrapEvent {
     }
 }
 
-/// GAP-6 F6: compiled (release too) switch/resume sentinel. A resumed task
+/// F6: compiled (release too) switch/resume sentinel. A resumed task
 /// must find the per-CPU scheduler identity publishing its own pid and
 /// generation on the CPU it is now running on; any mismatch means a context
 /// was resumed under a stale or foreign identity (the fork-chimera family).
@@ -877,7 +877,7 @@ fn finish_pending_prev() -> bool {
                 reap_pcb = Some(pcb.clone());
             }
             proc.on_cpu.store(false, Ordering::Release);
-            // A task that became Ready while it was still on this
+            // C3 (#90): a task that became Ready while it was still on this
             // CPU was not published then, because nobody could steal it.
             // Now another CPU can.
             if proc.state == ProcessState::Ready {
@@ -1110,7 +1110,7 @@ struct SelectionResult {
     candidate: Option<(Pid, ProcessControlBlock, Priority)>,
     visited: usize,
     complete_cycle: bool,
-    /// Some visited entry was rejected for a reason that can end
+    /// C3 (#90): some visited entry was rejected for a reason that can end
     /// without a publication (`SelectReject::ends_without_publication`). A
     /// scan with this set proves nothing about the queue's future.
     transient_reject: bool,
@@ -1118,7 +1118,7 @@ struct SelectionResult {
 
 /// Why the bounded selector passed over an entry.
 ///
-/// The work-stealing hint needs to know whether the entry can
+/// C3 (#90): the work-stealing hint needs to know whether the entry can
 /// become dispatchable without the kernel publishing it (`steal_hint`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SelectReject {
@@ -1671,7 +1671,7 @@ impl Scheduler {
 
     /// Residents of a CPU's queue as that queue last published them.
     ///
-    /// One atomic load. Placement and balancing are heuristics, and
+    /// C3 (#90): one atomic load. Placement and balancing are heuristics, and
     /// a length that is one mutation stale is as good to them as the exact
     /// one; taking every queue's lock to read it made every new thread and
     /// every steal pass wait for all the other CPUs.
@@ -1706,13 +1706,13 @@ impl Scheduler {
     // immediately rather than waiting for the next timer tick.
     // ========================================================================
 
-    /// E.5 Cpuset: Compute effective affinity: online CPUs ∩ cpuset mask ∩ task affinity.
+    /// Cpuset: Compute effective affinity: online CPUs ∩ cpuset mask ∩ task affinity.
     ///
     /// This function combines the process's cpuset membership with its personal
     /// CPU affinity mask to determine which CPUs the task can actually run on.
     /// The result respects both CPU isolation (cpuset) and user-set affinity.
     ///
-    /// # FIX: Cpuset isolation guarantee
+    /// # R95-6 FIX: Cpuset isolation guarantee
     ///
     /// If the task's affinity mask is disjoint from its cpuset, the intersection
     /// would be empty (0). Since `cpu_allowed()` treats 0 as "all CPUs allowed",
@@ -1742,7 +1742,7 @@ impl Scheduler {
         Some(effective)
     }
 
-    /// Fail-closed, nonblocking affinity lookup for IRQ return.
+    /// fail-closed, nonblocking affinity lookup for IRQ return.
     #[inline]
     fn try_effective_allowed_cpus(proc: &process::Process) -> Option<u64> {
         match try_effective_allowed_cpus_state_inner(proc) {
@@ -1753,7 +1753,7 @@ impl Scheduler {
 
     /// Check whether a CPU is permitted by the affinity mask (bit N = CPU N).
     ///
-    /// # FIX: Consistent "allowed_cpus == 0" semantics
+    /// # R70-3 FIX: Consistent "allowed_cpus == 0" semantics
     ///
     /// Throughout the scheduler, `allowed_cpus == 0` is used to mean "no restriction"
     /// (all CPUs allowed). However, `select_next_locked` was using a direct bitmask
@@ -1844,7 +1844,7 @@ impl Scheduler {
     ///
     /// This enables rapid work distribution when multiple idle CPUs exist.
     ///
-    /// Re-enabled after fixing use-after-unlock race in reschedule_now
+    /// Re-enabled after fixing use-after-unlock race in reschedule_now()
     /// via per-CPU context shadow buffer.
     fn kick_idle_cpus(allowed_cpus: u64) {
         let self_cpu = current_cpu_id();
@@ -1873,7 +1873,7 @@ impl Scheduler {
         send_ipi(cpu_id, IpiType::Reschedule);
     }
 
-    /// M0-5 sub-slice 1b: broadcast a reschedule IPI to ALL other online CPUs.
+    /// sub-slice 1b: broadcast a reschedule IPI to ALL other online CPUs.
     ///
     /// Registered as `kernel_core::signal`'s kick callback and invoked after a signal-wake
     /// flips a blocked target `Blocked -> Ready`. Unlike `kick_idle_cpus`, this does NOT gate
@@ -1996,7 +1996,7 @@ impl Scheduler {
             let Some(mut guard) = src_queue.try_lock() else {
                 return false;
             };
-            // Membership-based lookup (never key by dynamic_priority
+            // Membership-based lookup (R171-M4-1: never key by dynamic_priority
             // because PI boosts can drift it from the bucket key).
             let found = guard.iter().find_map(|(bucket_prio, bucket)| {
                 let pcb = bucket.get(&pid)?;
@@ -2307,7 +2307,7 @@ impl Scheduler {
         }
     }
 
-    /// RF180-46 REVIEW FIX: publish one ready membership with detached backing
+    /// REVIEW FIX: publish one ready membership with detached backing
     /// preparation. Snapshot/recheck makes concurrent queue growth harmless:
     /// an undersized candidate is discarded outside the lock and retried. Both
     /// obsolete and unused backings leave the ready-queue critical section
@@ -2433,7 +2433,7 @@ impl Scheduler {
         Err(process::SchedulerAddError::NoMemory)
     }
 
-    /// Identity-bound membership remove on one ready queue.
+    /// identity-bound membership remove on one ready queue.
     ///
     /// Drops the PID slot only when the queued PCB's generation matches.
     /// Generation mismatch (recycled PID) or missing entry → no-op.
@@ -2470,7 +2470,7 @@ impl Scheduler {
         removed
     }
 
-    /// Identity-bound queue purge for reaped tasks.
+    /// identity-bound queue purge for reaped tasks.
     ///
     /// `cleanup_zombie` clears the PROCESS_TABLE slot before the scheduler
     /// notifier runs. A recycled PID may already be live and enqueued under the
@@ -2482,7 +2482,7 @@ impl Scheduler {
     /// - Missing entry / generation mismatch: no-op (idempotent double-remove).
     /// - Process-context only (cleanup_zombie / reaper); may take PCB locks.
     ///
-    /// The task's queue is on record, so one lock is taken where
+    /// C3 (#90): the task's queue is on record, so one lock is taken where
     /// this used to take every CPU's. The record is a hint, not the
     /// guarantee: a task that is not found where the record points (a
     /// recycled PID's record names the successor's queue) is looked for in
@@ -2567,7 +2567,7 @@ impl Scheduler {
 
     /// Try to steal a ready process from another CPU.
     ///
-    /// GAP-6 F11: every other online CPU with queued work is a source, tried
+    /// F11: every other online CPU with queued work is a source, tried
     /// from the most to the least loaded. Trying only the most loaded queue
     /// stranded a task pinned to this CPU anywhere else: a stress worker that
     /// pinned itself to CPU 3 while running on CPU 2 was re-queued on CPU 2,
@@ -2575,7 +2575,7 @@ impl Scheduler {
     /// because it also held a Blocked task) and idled forever. Queue lengths
     /// count Blocked members, so the longest queue need not hold a candidate.
     ///
-    /// The scan waits for no lock. It skips a queue that has
+    /// C3 (#90): the scan waits for no lock. It skips a queue that has
     /// published nothing since this CPU last examined every entry of it
     /// (`steal_hint`), and it skips, for this pass, a queue whose lock is
     /// held. Under multi-threaded TCG each wait for one of these locks went
@@ -2670,7 +2670,7 @@ impl Scheduler {
     /// Look once at `source_cpu`'s queue for a task that may run on
     /// `local_cpu`, and remove it from that queue.
     ///
-    /// `try_lock` only. A held lock means another CPU is working on
+    /// C3 (#90): `try_lock` only. A held lock means another CPU is working on
     /// the queue; this pass skips it and the next one tries again.
     fn steal_from(
         source_cpu: usize,
@@ -2786,7 +2786,7 @@ impl Scheduler {
             let Some(pcb) = proc_arc.try_lock() else {
                 continue;
             };
-            // U40-2 FIX: source ready-queue locks are held while
+            // Source ready-queue locks are held while
             // selecting a victim.  The blocking cpuset registry read
             // would invert the scheduler/cpuset lock order and can
             // deadlock against affinity updates.  Use the non-blocking
@@ -2799,7 +2799,7 @@ impl Scheduler {
             if pcb.state != ProcessState::Ready
                 || pcb.on_cpu.load(Ordering::Acquire) // Outgoing save not yet durable
                 || pcb.is_sched_stopped() // Also skip job-control/ptrace stopped processes
-                || process::is_pending_irq_kill(pid) // Don't steal IRQ-killed tasks
+                || process::is_pending_irq_kill(pid) // don't steal IRQ-killed tasks
                 || !Self::cpu_allowed(local_cpu, effective_mask)
                 || cgroup::cpu_quota_is_throttled(pcb.cgroup_id, now_ns).is_some()
             {
@@ -2886,7 +2886,7 @@ impl Scheduler {
     // on_clock_tick (which now only sets BALANCE_DUE), and the allocating `balance_queues`
     // it called runs from reschedule_now's prologue in process context (off the IRQ tick).
 
-    /// RF180-46 REVIEW FIX: pull one remote runnable task into the local queue
+    /// REVIEW FIX: pull one remote runnable task into the local queue
     /// while process-context detached allocation is legal. The source retains
     /// an exact rollback slot until destination publication commits.
     fn try_steal_to_local_queue(current_pid: Option<Pid>) -> bool {
@@ -2968,7 +2968,7 @@ impl Scheduler {
         let mut idlest = None;
         let mut idlest_len = usize::MAX;
         for cpu_id in Self::online_cpu_ids() {
-            // The published lengths; no queue lock is taken to
+            // C3 (#90): the published lengths; no queue lock is taken to
             // decide whether there is anything to balance.
             let len = Self::published_queue_len(cpu_id);
             if len > busiest_len {
@@ -2990,7 +2990,7 @@ impl Scheduler {
 
     /// Migrate one ready process from source to destination CPU
     ///
-    /// # FIX: Respect CPU Affinity Mask
+    /// # R69-3 FIX: Respect CPU Affinity Mask
     ///
     /// Before migrating, checks if the destination CPU is in the task's effective affinity
     /// mask (cpuset ∩ task affinity). If not permitted, the task is put back in the source
@@ -3001,7 +3001,7 @@ impl Scheduler {
         };
 
         let candidate = {
-            // Balancing is periodic and optional. If the busiest
+            // C3 (#90): balancing is periodic and optional. If the busiest
             // queue's lock is held, give up until the next period.
             let Some(mut guard) = src_queue.try_lock() else {
                 return;
@@ -3068,7 +3068,7 @@ impl Scheduler {
     /// Uses effective_allowed_cpus for cpuset-aware CPU placement.
     ///
     /// 锁顺序：READY_QUEUE -> SCHEDULER_STATS
-    /// R180-19 PREPARE: reserve the exact queue slot while the child is
+    /// PREPARE: reserve the exact queue slot while the child is
     /// non-runnable. All allocation is confined to this method.
     pub fn reserve_process(
         pcb: ProcessControlBlock,
@@ -3118,7 +3118,7 @@ impl Scheduler {
         }
     }
 
-    /// R180-19 COMMIT: publish a prepared child with zero allocation.
+    /// COMMIT: publish a prepared child with zero allocation.
     pub fn commit_reserved_process(token: process::SchedulerAddToken) {
         // This is post-COW publication. reserve_process established every
         // condition below and rollback is no longer possible, so an invariant
@@ -3153,7 +3153,7 @@ impl Scheduler {
         Self::arm_ready_cpu(token.cpu_id);
     }
 
-    /// R180-19 rollback: remove only the exact reserved generation.
+    /// rollback: remove only the exact reserved generation.
     pub fn cancel_reserved_process(token: process::SchedulerAddToken) {
         assert!(
             interrupts::are_enabled(),
@@ -3202,7 +3202,7 @@ impl Scheduler {
         record_sched_stat_terminated();
     }
 
-    /// RF178-36 identity-bound resume state machine.
+    /// identity-bound resume state machine.
     ///
     /// Every process remains resident in one scheduler queue while blocked or
     /// stopped. Resuming therefore mutates the exact supplied PCB in place. It
@@ -3267,23 +3267,23 @@ impl Scheduler {
     /// **重要**: 此函数在中断上下文中运行，只设置当前 CPU 的 need_resched 标志，
     /// 不执行实际的调度/CR3切换。这避免了在中断返回时运行在错误地址空间的问题。
     ///
-    /// # FIX: 饥饿防止
+    /// # R65-19 FIX: 饥饿防止
     ///
     /// 每次tick时，遍历所有就绪进程，增加等待计数器，并在超过阈值时
     /// 提升其优先级。这确保了即使低优先级进程被高优先级进程持续抢占，
     /// 也能在合理时间内获得CPU时间。
     ///
-    /// # FIX: Per-CPU State
+    /// # R67-4 FIX: Per-CPU State
     ///
     /// Uses per-CPU CURRENT_PROCESS and need_resched to avoid cross-CPU races.
     ///
-    /// # FIX: Per-CPU Queues
+    /// # R69-1 FIX: Per-CPU Queues
     ///
     /// Uses current CPU's ready queue for time slice management.
     pub fn on_clock_tick() {
         // 使用 without_interrupts 确保在持有锁期间不会被嵌套中断打断
         interrupts::without_interrupts(|| {
-            // Count this CPU's own ticks towards its periodic full
+            // C3 (#90): count this CPU's own ticks towards its periodic full
             // steal pass. This comes before every early return below: a CPU
             // whose current task is blocked or contended must get its full
             // pass too. One atomic add and, once a period, one store; no
@@ -3321,7 +3321,7 @@ impl Scheduler {
                 return;
             }
             if let Some(pcb) = current_pcb {
-                // Use try_lock to avoid deadlock if timer IRQ fires while
+                // Use try_lock() to avoid deadlock if timer IRQ fires while
                 // the interrupted task holds its own PCB lock (e.g., during sys_fork COW
                 // walk with IRQs enabled at arch/syscall.rs:1055). On contention, skip
                 // this tick's accounting — accuracy loss is acceptable vs. hard deadlock.
@@ -3361,14 +3361,14 @@ impl Scheduler {
                         .time_slice
                         .saturating_sub(accounted_ticks.min(u32::MAX as u64) as u32);
 
-                    // F.2 Cgroup: Account CPU time for per-process stats
+                    // Cgroup: Account CPU time for per-process stats
                     proc.cpu_time = proc.cpu_time.saturating_add(accounted_ticks);
 
-                    // F.2 Cgroup: Account CPU time for cgroup controller
+                    // Cgroup: Account CPU time for cgroup controller
                     // This feeds into cgroup statistics and future cpu.stat accounting
                     cgroup::account_cpu_time(proc.cgroup_id, accounted_ns);
 
-                    // F.2 Cgroup: Enforce cpu.max quota and throttle if exceeded
+                    // Cgroup: Enforce cpu.max quota and throttle if exceeded
                     // Calculate current time in nanoseconds for quota accounting
                     let now_ns = kernel_core::get_ticks().saturating_mul(TICK_NS);
                     // Fold any contention-deferred quota debt into
@@ -3434,7 +3434,7 @@ impl Scheduler {
             // 最后更新调度器统计（无锁 per-CPU 计数器）
             record_sched_stat_tick(cpu_id);
 
-            // M4-1 (PART B): keep the cheap, IRQ-safe load-balance CADENCE on the tick; the
+            // (PART B): keep the cheap, IRQ-safe load-balance CADENCE on the tick; the
             // ALLOCATING work (balance_queues Vec + migrate_one_ready BTreeMap inserts) now
             // runs from reschedule_now's prologue in process context. Just flag CPU0 when the
             // 64-tick interval elapses (wall-clock cadence preserved).
@@ -3533,7 +3533,7 @@ impl Scheduler {
 
         let local_wake_seq = steal_hint::hint().wake_seq(local_cpu);
         let selection = Self::select_next_result_locked(&queue, local_cpu, local_cpu, old_pid);
-        // GAP-5 G8: a task ended at a timer interrupt is terminated, and an
+        // G8: a task ended at a timer interrupt is terminated, and an
         // exited non-leader thread is reaped, by deferred drains that run only
         // in process context (syscall return, nanosleep, blocked waits, the idle
         // loop). Switching straight to a Ready task that spins in user mode would
@@ -3780,11 +3780,11 @@ impl Scheduler {
                 0,
             )
         };
-        // ST-K3 DIAG (fork chimera family): trap a corrupted kernel-cs context at
+        // DIAG (fork chimera family): trap a corrupted kernel-cs context at
         // DISPATCH, with identities. The asm save-half ud2 guard covers the save
         // side; if this fires without that ud2 having fired, the PCB context was
         // clobbered in memory between save and dispatch.
-        // GAP-6 F4/F6: capture a fixed-size event under the locks and format it
+        // F4/F6: capture a fixed-size event under the locks and format it
         // only after every scheduler/PCB lock is released, so the panic path
         // cannot recurse into a held run-queue or PCB lock via the console.
         #[cfg(debug_assertions)]
@@ -4022,11 +4022,11 @@ impl Scheduler {
     ///    - Ring 0：使用 switch_context 直接切换
     ///    - Ring 3：使用 save_context + enter_usermode (IRETQ)
     ///
-    /// # FIX: Per-CPU State
+    /// # R67-4 FIX: Per-CPU State
     ///
     /// Uses per-CPU need_resched and CURRENT_PROCESS to avoid cross-CPU races.
     ///
-    /// # FIX: Preemptibility Check
+    /// # R69-3 FIX: Preemptibility Check
     ///
     /// Checks if preemption is allowed (irq_count and preempt_count must be zero).
     /// If not preemptible, defers the reschedule by setting need_resched flag.
@@ -4145,7 +4145,7 @@ impl Scheduler {
             }
             current_cpu().need_resched.store(false, Ordering::SeqCst);
             if let Some(prepared) = Self::prepare_switch(origin) {
-                // GAP-6 F6: these locals live on the outgoing task's own stack,
+                // F6: these locals live on the outgoing task's own stack,
                 // so after execute_switch returns they name the task that was
                 // just resumed here, whichever CPU resumed it.
                 let sentinel = SwitchSentinel::departing(prepared.old_pid, prepared.old_generation);
@@ -4178,7 +4178,7 @@ pub enum SchedulerSnapshotError {
     Overflow,
 }
 
-/// RF178-33 executable probes for the bounded rotating selector.
+/// executable probes for the bounded rotating selector.
 pub fn run_bounded_selector_self_test() {
     #[derive(Clone, Copy)]
     struct ProbeEntry {
@@ -4600,7 +4600,7 @@ pub fn run_identity_cleanup_self_test() {
     let _ = (old_pcb, new_pcb);
 }
 
-/// R180-19 executable probe for the scheduler admission invariant: queue
+/// executable probe for the scheduler admission invariant: queue
 /// storage is acquired during PREPARE; publishing Provisioning->Ready changes
 /// no container length or capacity and therefore cannot allocate.
 pub fn run_scheduler_admission_self_test() {
@@ -4656,7 +4656,7 @@ pub fn run_scheduler_admission_self_test() {
     assert_eq!(queue.bucket(120).len(), len);
     assert_eq!(pcb.lock().state, ProcessState::Ready);
 
-    // RF180-46 rollback probe: two detached memberships at different priority
+    // rollback probe: two detached memberships at different priority
     // boundaries reserve two aggregate slots. Ordinary publication must size
     // around both reservations, and both restores remain allocation-free.
     let edge_low = pid + 1;
@@ -5032,7 +5032,7 @@ pub fn run_steal_hint_self_test() {
         }
         assert!(hold(&mut queue, &mut cursor, other).conclusive);
 
-        // What one CPU saw says nothing about another (F11): the pinned
+        // What one CPU saw says nothing about another (GAP-6 F11): the pinned
         // task is this CPU's to take from the very same queue.
         let taken = hold(&mut queue, &mut cursor, me);
         let (pid, pcb, _, membership_priority) = taken
@@ -5300,7 +5300,7 @@ fn steal_hint_probe() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// R172-03 runtime probe (STRICT-Q S6): verify that `Scheduler::steal_pass`
+/// runtime probe: verify that `Scheduler::steal_pass`
 /// refuses to steal a Ready task on another CPU while its `on_cpu` gate is
 /// still `true` (mid-switch-out context save in flight), and immediately steals
 /// the same task once `on_cpu` is cleared to `false`.
@@ -5349,7 +5349,7 @@ fn work_stealing_on_cpu_gate_probe() -> Result<(), &'static str> {
     };
 
     let result = (|| {
-        // With on_cpu == true, steal_pass MUST NEVER steal PROBE_PID.
+        // Phase 1: with on_cpu == true, steal_pass MUST NEVER steal PROBE_PID.
         for _ in 0..PASSES {
             if let Some(stolen) = pass() {
                 let was_probe = stolen.0 == PROBE_PID && Arc::ptr_eq(&stolen.1, &pcb);
@@ -5360,7 +5360,7 @@ fn work_stealing_on_cpu_gate_probe() -> Result<(), &'static str> {
             }
         }
 
-        // Once finish_task_switch clears on_cpu -> false and publishes
+        // Phase 2: once finish_task_switch clears on_cpu -> false and publishes
         // the queue, steal_pass MUST be able to steal PROBE_PID.
         pcb.lock().on_cpu.store(false, Ordering::Release);
         hint.publish_cpu(source);
@@ -5397,7 +5397,7 @@ fn work_stealing_on_cpu_gate_probe() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// RF178-36 executable probe for identity-bound stopped/fatal resume.
+/// executable probe for identity-bound stopped/fatal resume.
 pub fn run_identity_resume_self_test() {
     let mut proc = Process::new(
         0x178_3601,
@@ -5466,20 +5466,20 @@ pub fn run_identity_resume_self_test() {
     }
 }
 
-/// Force-init the scheduler's per-CPU CpuLocal statics (READY_QUEUE,
+/// force-init the scheduler's per-CPU CpuLocal statics (READY_QUEUE,
 /// CURRENT_PROCESS, NEXT_CONTEXT_SHADOW) so the first AP timer tick never lazily
 /// heap-allocates a slab in IRQ (the R151-5 deadlock class). Called from init() BEFORE
 /// register_timer_callback wires on_clock_tick — the only path that touches these statics.
 fn force_init_sched_locals() {
     READY_QUEUE.force_init();
     CURRENT_PROCESS.force_init();
-    PENDING_PREV_ON_CPU.force_init(); // Per-CPU finish_task_switch slot
+    PENDING_PREV_ON_CPU.force_init(); // per-CPU finish_task_switch slot
     PENDING_AFFINITY_MIGRATE.force_init(); // Immediate affinity push slot (IF-off writer)
 }
 
 /// 初始化调度器
 pub fn init() {
-    // M4-1 (force-init): pre-allocate the scheduler per-CPU statics BEFORE
+    // (force-init): pre-allocate the scheduler per-CPU statics BEFORE
     // register_timer_callback (below) wires on_clock_tick into the timer ISR.
     force_init_sched_locals();
 
@@ -5507,7 +5507,7 @@ pub fn init() {
     // 注册信号恢复回调，让 SIGCONT 能正确恢复暂停的进程
     kernel_core::register_resume_callback(Scheduler::resume_stopped);
 
-    // M0-5 1b: register the cross-CPU reschedule-kick so a signal-wake's Blocked->Ready flip
+    // 1b: register the cross-CPU reschedule-kick so a signal-wake's Blocked->Ready flip
     // promptly re-selects the target on the (idle, non-empty-queue) CPU that owns it.
     kernel_core::register_kick_callback(Scheduler::kick_all_for_reschedule);
     // C3 repair 3 (#90): one reschedule IPI to one CPU, for wake kicks.

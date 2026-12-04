@@ -522,7 +522,7 @@ impl fmt::Write for FramebufferWriter {
 /// same-CPU re-entry (it keeps the caller's IRQ state).
 pub static WRITER: Mutex<FramebufferWriter> = Mutex::new(FramebufferWriter::new());
 
-/// Lock-free mirror of `WRITER.initialized`, so every print no
+/// lock-free mirror of `WRITER.initialized`, so every print no
 /// longer takes the writer lock just to choose a backend.
 static FB_INITIALIZED: AtomicBool = AtomicBool::new(false);
 /// Lock-free mirror of `WRITER.scroll_pending` for cheap 60 Hz tail flushes.
@@ -552,7 +552,7 @@ pub fn get_framebuffer_region() -> Option<(u64, usize)> {
     }
 }
 
-/// D0-ISO-1 Approach A: draw through `virt`, a high-half mapping
+/// Approach A: draw through `virt`, a high-half mapping
 /// of the first `mapped_len` bytes of the framebuffer (at least the drawn
 /// region). Its identity address exists only in the boot page table; user
 /// address spaces carry no identity map.

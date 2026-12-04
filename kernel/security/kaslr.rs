@@ -3,7 +3,7 @@
 //! This module provides the infrastructure for Kernel Address Space Layout
 //! Randomization (KASLR), Kernel Page Table Isolation (KPTI), and PCID support.
 //!
-//! # Current Implementation
+//! # Current Implementation (Phase A.4)
 //!
 //! - PCID detection and CR4.PCIDE enablement
 //! - PCID allocation/free for process-level TLB tagging
@@ -290,7 +290,7 @@ fn generate_kstack_slide() -> u64 {
 
 /// Maximum randomized offset for the userspace mmap base: 256 MiB.
 ///
-/// ST-K3 FIX (doc-truth): the default mmap base is now 0x10_0000_0000
+/// The default mmap base is now 0x10_0000_0000
 /// (64 GiB — `kernel_core::process::DEFAULT_MMAP_BASE`; the old 1 GiB base
 /// collided with the identity map inherited into user address spaces). We add
 /// a random offset in [0, MMAP_MAX_OFFSET) so the effective base sits in
@@ -562,12 +562,12 @@ impl KernelLayout {
     /// The slide value must be page-aligned and must not cause the kernel
     /// to overlap with other memory regions.
     ///
-    /// # FIX
+    /// # R39-7 FIX
     ///
     /// phys_base is now also adjusted by the slide value to match
     /// the actual kernel load address.
     ///
-    /// # FIX
+    /// # R119-4 FIX
     ///
     /// `virt_base` is now always `KERNEL_VIRT_BASE` regardless of slide.
     /// The high-half page table mapping is fixed at `0xffffffff80000000 -> 0x0`
@@ -616,7 +616,7 @@ impl KernelLayout {
 
     /// Convert a virtual address to physical (for high-half kernel addresses)
     ///
-    /// # FIX
+    /// # R119-4 FIX
     ///
     /// Uses the fixed `PHYSICAL_MEMORY_OFFSET` constant directly rather than
     /// `self.virt_base` / `self.phys_base`. The bootloader's high-half page table
@@ -691,7 +691,7 @@ unsafe fn sym_addr(sym: &u8) -> u64 {
 /// and populates the KernelLayout structure. This allows accurate bounds
 /// checking even without bootloader-assisted KASLR.
 ///
-/// # FIX
+/// # R39-7 FIX
 ///
 /// phys_base is now calculated as KERNEL_PHYS_BASE + runtime_slide to match
 /// the actual physical load address when KASLR is enabled.
@@ -834,7 +834,7 @@ impl KptiContext {
     /// Returns the user_cr3 combined with PCID if enabled.
     /// The NO_FLUSH bit (bit 63) is not set - caller should set if needed.
     ///
-    /// # FIX
+    /// # R102-14 FIX
     ///
     /// Defensively masks the CR3 address to ensure 4 KiB alignment before
     /// OR-ing in PCID bits. Includes debug assertions to catch misuse early.
@@ -859,7 +859,7 @@ impl KptiContext {
     /// Returns the kernel_cr3 combined with PCID if enabled.
     /// The NO_FLUSH bit (bit 63) is not set - caller should set if needed.
     ///
-    /// # FIX
+    /// # R102-14 FIX
     ///
     /// Same defensive masking and assertions as `user_cr3_with_pcid()`.
     #[inline]
@@ -890,7 +890,7 @@ impl KptiContext {
 /// A Mutex here would deadlock if an interrupt fires while the lock is held
 /// and the interrupt handler also needs the KPTI context.
 ///
-/// # FIX: Seqlock for consistent snapshots
+/// # R103-I1 FIX: Seqlock for consistent snapshots
 ///
 /// Without the seqlock, a concurrent `install_kpti_context()` call can produce
 /// a torn read where `user_cr3` comes from one context and `kernel_cr3` from
@@ -922,12 +922,12 @@ impl KptiContext {
 /// This should only be called during process switch or KPTI setup.
 /// Installing a context with different user/kernel CR3 enables KPTI.
 ///
-/// # FIX
+/// # R102-1 FIX
 ///
 /// Uses atomic stores with Release ordering and a per-CPU seqlock to ensure the
 /// context is fully visible before readers observe the updated sequence number.
 ///
-/// # Safety Requirement
+/// # R103-I1 Safety Requirement
 ///
 /// **Interrupts must be disabled** (or the caller must otherwise guarantee
 /// that no interrupt handler will call `current_kpti_context()` /
@@ -952,7 +952,7 @@ pub fn install_kpti_context(ctx: KptiContext) {
         "install_kpti_context: must be called with interrupts disabled"
     );
 
-    // H.3 SMP FIX: Access this CPU's KPTI context via per-CPU storage.
+    // SMP FIX: Access this CPU's KPTI context via per-CPU storage.
     let pcpu = cpu_local::current_cpu();
 
     // Seqlock write protocol (per-CPU).
@@ -1005,12 +1005,12 @@ pub fn install_kpti_context(ctx: KptiContext) {
 
 /// Read the current KPTI context for this CPU (lock-free)
 ///
-/// # FIX
+/// # R102-1 FIX
 ///
 /// Reads three atomics without taking any lock, making this safe to call
 /// from syscall entry/exit and interrupt handlers.
 ///
-/// # FIX
+/// # R103-I1 FIX
 ///
 /// Uses a seqlock read protocol to guarantee a consistent snapshot of the
 /// three KPTI fields.  The reader spins only if a concurrent writer is
@@ -1496,13 +1496,13 @@ impl TrampolineDesc {
 /// * `boot_state` - Optional relocation slide plus validated randomization
 ///   provenance from BootInfo
 ///
-/// # Fix
+/// # R25-11 Fix
 ///
 /// Until bootloader cooperation enables actual kernel relocation,
 /// KASLR is always disabled and reported as such. The slide value
 /// is set to 0 to prevent KernelLayout from containing incorrect addresses.
 ///
-/// # FIX
+/// # R39-7 FIX
 ///
 /// Now accepts the KASLR slide from the bootloader's BootInfo structure
 /// and verifies it matches the runtime-detected slide from linker symbols.
@@ -1707,7 +1707,7 @@ mod tests {
         let layout = KernelLayout::fixed();
         let virt = KERNEL_VIRT_BASE + 0x1000;
         let phys = layout.virt_to_phys(virt);
-        // Phys = virt - PHYSICAL_MEMORY_OFFSET (the mapping is 0xffffffff80000000 -> 0x0)
+        // phys = virt - PHYSICAL_MEMORY_OFFSET (the mapping is 0xffffffff80000000 -> 0x0)
         assert_eq!(phys, Some(0x1000));
     }
 

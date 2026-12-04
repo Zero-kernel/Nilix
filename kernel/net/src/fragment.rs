@@ -62,7 +62,7 @@ pub const GLOBAL_MAX_FRAGS: usize = 32_768;
 /// 64MB global limit prevents memory exhaustion from fragment floods
 pub const GLOBAL_MAX_FRAG_BYTES: usize = 64 * 1024 * 1024;
 
-// Per-namespace fragment-reassembly ceilings = a FIXED 1/4 of each
+// per-namespace fragment-reassembly ceilings = a FIXED 1/4 of each
 // global budget. The cross-ns isolation goal (one netns flooding crafted
 // fragments must not deny another netns reassembly) requires capping ALL THREE
 // dimensions per-ns: a queue-count cap alone is insufficient because the global
@@ -230,11 +230,11 @@ pub enum FragmentDropReason {
     ZeroLength,
     /// Duplicate fragment
     Duplicate,
-    /// Per-namespace live-queue count ceiling reached
+    /// per-namespace live-queue count ceiling reached
     PerNsQueueLimit,
-    /// Per-namespace buffered-fragment ceiling reached
+    /// per-namespace buffered-fragment ceiling reached
     PerNsFragLimit,
-    /// Per-namespace buffered-byte ceiling reached
+    /// per-namespace buffered-byte ceiling reached
     PerNsByteLimit,
 }
 
@@ -344,10 +344,10 @@ struct FragmentQueue {
     /// Total bytes received
     received_bytes: usize,
     /// Hole list (gaps to fill)
-    /// RF180-41 REVIEW FIX: retained hole metadata owns aggregate heap
+    /// REVIEW FIX: retained hole metadata owns aggregate heap
     /// admission for its complete lifetime.
     holes: AdmittedVec<FragmentHole>,
-    /// RF180-41 REVIEW FIX: both ordered-map backing and each retained payload
+    /// REVIEW FIX: both ordered-map backing and each retained payload
     /// are aggregate-admitted before publication.
     frags: AdmittedMap<u16, WirePacket>,
     /// First fragment (offset 0) received
@@ -507,7 +507,7 @@ impl FragmentQueue {
         }
 
         // RFC 815 hole algorithm: fragment must fill part of a hole.
-        // R169-11 (transactional, OOM-safe): reserve the new-holes buffer BEFORE
+        // (transactional, OOM-safe): reserve the new-holes buffer BEFORE
         // touching `self.holes`, and iterate `self.holes` by COPY (FragmentHole is
         // `Copy`) instead of `drain(..)`. So if the `try_reserve` here — or the
         // payload copy / `try_insert` below — fails under memory pressure, the
@@ -518,7 +518,7 @@ impl FragmentQueue {
         // that does NOT affect retry correctness: the offset-0 hole is still
         // present, so `is_complete()` cannot mis-fire and a retry of the same
         // fragment re-inserts normally.)
-        // RF180-41 REVIEW FIX: the historical note above is now conservative:
+        // REVIEW FIX: the historical note above is now conservative:
         // first-fragment visibility is also staged until commit. Only the
         // independent rate-limit token changes on an allocation failure.
         let mut new_holes = AdmittedVec::new(HeapClass::SocketObject);
@@ -681,7 +681,7 @@ impl FragmentQueue {
 
 /// Global fragment reassembly cache
 pub struct FragmentCache {
-    /// RF180-41 REVIEW FIX: active-queue backing is aggregate-admitted before
+    /// REVIEW FIX: active-queue backing is aggregate-admitted before
     /// a new queue becomes reachable.
     queues: Mutex<AdmittedMap<FragmentKey, FragmentQueueOwner>>,
     /// Per-source queue counts, scoped by (net_ns_id, src_ip).
@@ -689,7 +689,7 @@ pub struct FragmentCache {
     /// could exhaust the per-source budget for all namespaces sharing the
     /// same source IP (cross-namespace DoS).
     per_src_counts: Mutex<AdmittedMap<(u64, u32), usize>>,
-    /// Per-netns fragment budget counts (queues / frags / bytes). The
+    /// per-netns fragment budget counts (queues / frags / bytes). The
     /// INNERMOST reassembly lock — order: `queues` -> `per_src_counts` ->
     /// `per_ns_counts`. An entry exists only while a namespace holds >=1 live
     /// queue (or any buffered frag/byte) and is pruned when all three reach 0, so
@@ -719,7 +719,7 @@ struct PerNsBudget {
     bytes: u64,
 }
 
-// Per-ns budget mutators. Free functions over the held guard's map so
+// per-ns budget mutators. Free functions over the held guard's map so
 // they never re-enter the lock. `*_charge_*` use `entry().or_default()`; `*_release_*`
 // saturating-sub then prune. PRUNE ONLY when ALL THREE fields are 0 (a live queue
 // implies `queues >= 1`, so an entry is never dropped while a queue lives — which
@@ -1636,7 +1636,7 @@ pub fn cleanup_expired_fragments(now_ms: u64) -> usize {
     fragment_cache().cleanup_expired(now_ms)
 }
 
-/// In-kernel self-test for the per-ns fragment triple-budget. Proves the
+/// in-kernel self-test for the per-ns fragment triple-budget. Proves the
 /// load-bearing `sum(per_ns) == global` invariant across the create / complete /
 /// timeout release paths (R3, R9, C1/C2/C3), the per-ns prune, and the cross-ns
 /// isolation gate (one ns at its QUEUE ceiling is rejected with `PerNsQueueLimit`

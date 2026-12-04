@@ -432,7 +432,7 @@ fn console_owner_token() -> usize {
 /// emulated device access under an emulator (C3, #90).
 static TEXT_DISPLAY: AtomicBool = AtomicBool::new(true);
 
-/// The firmware handed over a graphics framebuffer, so the text
+/// C3 (#90): the firmware handed over a graphics framebuffer, so the text
 /// buffer is not the display for the rest of this boot, whether or not the
 /// kernel accepts that framebuffer. Call before the first console output.
 pub fn disable_text_display() {

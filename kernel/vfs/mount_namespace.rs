@@ -265,7 +265,7 @@ pub struct MountNamespace {
     ///
     /// Key is the absolute mount path (e.g., "/", "/dev", "/proc")
     ///
-    /// R172-22-FOLLOWON (DE-SCOPED): intentionally left as `BTreeMap`, NOT migrated to the
+    /// (DE-SCOPED): intentionally left as `BTreeMap`, NOT migrated to the
     /// allocation-fallible `FallibleOrderedMap` (unlike ramfs/devfs/initramfs and the live
     /// `manager.rs` tables). This `MountNamespace` table API (`add_mount`/`copy_mounts`/
     /// `find_mount`/`has_submounts`) has NO in-tree LIVE caller: the live VFS mount path uses
@@ -326,7 +326,7 @@ impl MountNamespace {
             return Err(MountNsError::MaxDepthExceeded);
         }
 
-        // Generate unique namespace ID (overflow-safe allocation)
+        // Generate unique namespace ID (R112-2: overflow-safe allocation)
         let id = NEXT_MNT_NS_ID
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_add(1))
             .map_err(|_| MountNsError::NoMemory)?;
@@ -396,7 +396,7 @@ impl MountNamespace {
         self.mounts.read().len()
     }
 
-    // S-6 FIX: `mount_paths()` (keys().cloned().collect() into an infallible Vec
+    // `mount_paths()` (keys().cloned().collect() into an infallible Vec
     // over the user-growable mount map) was deleted: it had zero callers, and any
     // future caller would have inherited an unbounded infallible allocation — the
     // exact D2-ERR-VFS-FALLIBILITY class. Enumeration goes through `find_mount`/
@@ -513,7 +513,7 @@ fn normalize_mount_path(path: &str) -> Result<String, MountNsError> {
         return Err(MountNsError::InvalidPath);
     }
 
-    // D2-ERR-VFS-FALLIBILITY FIX: two-pass allocation-fallible normalization.
+    // two-pass allocation-fallible normalization.
     // Pass 1 validates (reject "..") and sums the EXACT output capacity WITHOUT
     // materializing an infallibly-growing `Vec<&str>` scratch (the prior code did,
     // turning an attacker-influenced deep path into an OOM panic on a recoverable
@@ -768,7 +768,7 @@ pub fn add_mount(
 ///
 /// Caller must have already verified CAP_SYS_ADMIN or equivalent capability.
 pub fn remove_mount(ns: &Arc<MountNamespace>, path: &str) -> Result<(), MountNsError> {
-    // Normalize the path to match add_mount semantics.
+    // Normalize the path to match add_mount() semantics.
     // Without normalization, "/mnt/" and "/mnt" are treated as different keys,
     // causing remove_mount to miss entries inserted by add_mount (which normalizes).
     let normalized_path = normalize_mount_path(path)?;

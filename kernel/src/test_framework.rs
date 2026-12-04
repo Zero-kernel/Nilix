@@ -93,11 +93,11 @@ impl fmt::Display for TestCategory {
 /// Test priority level
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TestPriority {
-    /// P0: Critical security/correctness - must pass for 1.0-Preview
+    /// Critical security/correctness - must pass for 1.0-Preview
     P0,
-    /// P1: High priority - important functionality
+    /// High priority - important functionality
     P1,
-    /// P2: Normal priority - nice to have
+    /// Normal priority - nice to have
     P2,
 }
 

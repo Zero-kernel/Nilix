@@ -600,7 +600,7 @@ impl Domain {
     /// - The physical address points to a valid, mapped page table
     /// - The page_table_lock is held to prevent concurrent access
     unsafe fn table_from_phys(phys: u64) -> &'static mut SlPageTable {
-        // U29-4 FIX: this is a security boundary, not a debug-only contract.
+        // This is a security boundary, not a debug-only contract.
         // A corrupted present PTE must never be turned into an arbitrary
         // direct-map reference in a release kernel.  Keep the panic path
         // allocation-free and fail closed before `phys_to_virt` executes.
@@ -758,8 +758,8 @@ impl Domain {
         // caller thinks is unmapped, potentially causing memory corruption or
         // information disclosure.
         //
-        // Validate all pages and collect staging entries
-        // Commit all entries only if validation passes
+        // Phase 1: Validate all pages and collect staging entries
+        // Phase 2: Commit all entries only if validation passes
         //
         // R-MEDIUM-3/4 FIX: Intermediate tables allocated during Phase 1 remain
         // detached from the hardware-visible hierarchy. They are linked only during
@@ -780,7 +780,7 @@ impl Domain {
         let mut staged_table_entries: AdmittedVec<(*mut SlPageTable, usize, u64)> =
             AdmittedVec::new(HeapClass::Device);
 
-        // Walk and validate mappings for each 4KB page
+        // Phase 1: Walk and validate mappings for each 4KB page
         let validation_result = (|| -> Result<(), IommuError> {
             for offset in (0..size).step_by(IOMMU_PAGE_SIZE) {
                 let cur_iova = iova + offset as u64;
@@ -859,7 +859,7 @@ impl Domain {
             return Err(error);
         }
 
-        // Publish intermediate entries deepest-first. Newly allocated
+        // Phase 2: Publish intermediate entries deepest-first. Newly allocated
         // tables are zeroed and contain no leaf mappings at this point.
         for &(parent_ptr, idx, child_phys) in staged_table_entries.iter().rev() {
             // SAFETY: parent_ptr refers either to an existing table protected by

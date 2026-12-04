@@ -385,7 +385,7 @@ pub unsafe fn itoa(value: i64, buf: *mut u8, base: i32) -> *mut u8 {
     let base = base as u64;
     let negative = value < 0;
     // `-i64::MIN` overflows.  Convert the magnitude in unsigned space so the
-    // complete 19-digit value (and its sign) is emitted (U56-3).
+    // complete 19-digit value (and its sign) is emitted.
     let mut magnitude = if negative {
         value.wrapping_neg() as u64
     } else {

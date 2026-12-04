@@ -1,4 +1,4 @@
-// D2-ERR-VFS-FALLIBILITY lint self-test — NEGATIVE fixture.
+// lint self-test — NEGATIVE fixture.
 //
 // NOT COMPILED (lives outside any cargo workspace member). `scripts/tools/lint_fallible.sh`
 // must flag EXACTLY 22 lines here. The count is pinned in the Makefile

@@ -1,5 +1,5 @@
 // Coverage-guided fuzzer main loop
-// Corpus management + mutation + coverage feedback
+// Phase 4: Corpus management + mutation + coverage feedback
 
 #![no_std]
 #![no_main]

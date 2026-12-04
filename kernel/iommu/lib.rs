@@ -181,7 +181,7 @@ static FAULT_UNIT_COUNT: AtomicUsize = AtomicUsize::new(0);
 static DOMAINS: Lazy<RwLock<AdmittedVec<Arc<Domain>>>> =
     Lazy::new(|| RwLock::new(AdmittedVec::new(HeapClass::Device)));
 // Monotonic domain ID counter independent of Vec length.
-// Start at 1, not 0. KERNEL_DOMAIN_ID = 0 is registered at init
+// Start at 1, not 0. KERNEL_DOMAIN_ID = 0 is registered at init()
 // WITHOUT advancing this counter, so a base of 0 made the first create_domain()/
 // create_vm_domain() return id 0 — aliasing the kernel DMA isolation domain
 // (first-match lookups would then resolve a VM passthrough domain to the kernel
@@ -377,7 +377,7 @@ pub fn init(rsdp_phys: u64) -> IommuResult<u32> {
         return Err(IommuError::NotInitialized);
     }
 
-    // Close the entire public init window before firmware parsing.
+    // close the entire public init window before firmware parsing.
     // DMA allocation rejects while Probing and rechecks under the same gate
     // after physical allocation, so no in-flight legacy buffer can cross into
     // a present or malformed-IOMMU initialization attempt.
@@ -441,7 +441,7 @@ fn init_attempt(rsdp_phys: u64) -> IommuResult<u32> {
         Ok(d) => d,
         Err(DmarError::NotFound) => {
             klog_always!("[IOMMU] No DMAR table found - IOMMU not available");
-            // R90-1 NOTE: No IOMMU hardware present - allow legacy bypass.
+            // NOTE: No IOMMU hardware present - allow legacy bypass.
             // The outer single-writer wrapper publishes INIT_DONE after this
             // attempt has completely returned.
             return Err(IommuError::NoDmarTable);
@@ -505,7 +505,7 @@ fn init_attempt(rsdp_phys: u64) -> IommuResult<u32> {
     for drhd in dmar.drhd_iter() {
         match VtdUnit::try_new_arc(drhd) {
             Ok(unit) => {
-                // F.3: Setup interrupt remapping if supported/required
+                // Setup interrupt remapping if supported/required
                 match unit.setup_interrupt_remapping(ir_required) {
                     Ok(enabled) => {
                         if enabled {
@@ -745,11 +745,11 @@ pub fn unit_count() -> u32 {
 /// If VT-d units exist but translation is still disabled, return an error to
 /// fail closed instead of silently bypassing DMA isolation.
 ///
-/// # FIX
+/// # R90-1 FIX
 ///
 /// Also checks IOMMU_INIT_FAILED to prevent DMA bypass after init failure.
 ///
-/// # FIX: Fail-Closed on Missing IOMMU
+/// # R94-14 FIX: Fail-Closed on Missing IOMMU
 ///
 /// Previously, this function returned Ok(()) when no IOMMU hardware was present,
 /// silently allowing unprotected DMA. Now returns `NotAvailable` to force callers
@@ -789,7 +789,7 @@ fn ensure_iommu_ready() -> IommuResult<()> {
 /// * `Err(IommuError::NotAvailable)` - No IOMMU hardware present
 /// * `Err(IommuError)` - Other attachment failures
 ///
-/// # FIX: Explicit IOMMU Availability Signaling
+/// # R94-14 FIX: Explicit IOMMU Availability Signaling
 ///
 /// When no IOMMU hardware is present, this function now returns
 /// `Err(IommuError::NotAvailable)` instead of silently returning `Ok(())`.
@@ -802,7 +802,7 @@ fn ensure_iommu_ready() -> IommuResult<()> {
 pub fn attach_device(device: PciDeviceId) -> IommuResult<()> {
     ensure_iommu_ready()?;
 
-    // Removed silent Ok() bypass when IOMMU_UNIT_COUNT == 0.
+    // Removed silent Ok(()) bypass when IOMMU_UNIT_COUNT == 0.
     // ensure_iommu_ready() now returns NotAvailable in that case, so we only
     // reach here if IOMMU is actually enabled and ready.
 
@@ -883,7 +883,7 @@ pub fn attach_device_to_domain(device: PciDeviceId, domain_id: DomainId) -> Iomm
 pub fn detach_device(device: PciDeviceId) -> IommuResult<()> {
     ensure_iommu_ready()?;
 
-    // Removed dead code - ensure_iommu_ready already returns
+    // Removed dead code - ensure_iommu_ready() already returns
     // Err(NotAvailable) when IOMMU_UNIT_COUNT == 0
 
     detach_device_from_domain(device, KERNEL_DOMAIN_ID)
@@ -915,7 +915,7 @@ pub fn detach_device_from_domain(device: PciDeviceId, domain_id: DomainId) -> Io
         return Err(IommuError::VmDomainRequiresTransaction);
     }
 
-    // Removed dead code - ensure_iommu_ready already returns
+    // Removed dead code - ensure_iommu_ready() already returns
     // Err(NotAvailable) when IOMMU_UNIT_COUNT == 0
 
     // Find the IOMMU unit responsible for this device
@@ -977,7 +977,7 @@ pub fn map_range(
 ) -> IommuResult<()> {
     ensure_iommu_ready()?;
 
-    // Removed dead code - ensure_iommu_ready already returns
+    // Removed dead code - ensure_iommu_ready() already returns
     // Err(NotAvailable) when IOMMU_UNIT_COUNT == 0, so the legacy bypass
     // check was unreachable and contradicted our fail-closed design.
 
@@ -1024,7 +1024,7 @@ pub fn map_range(
 pub fn unmap_range(domain_id: DomainId, iova: u64, size: usize) -> IommuResult<()> {
     ensure_iommu_ready()?;
 
-    // Removed dead code - ensure_iommu_ready already returns
+    // Removed dead code - ensure_iommu_ready() already returns
     // Err(NotAvailable) when IOMMU_UNIT_COUNT == 0, so the legacy bypass
     // check was unreachable and contradicted our fail-closed design.
 
@@ -1209,7 +1209,7 @@ fn require_ir_table(unit: &VtdUnit) -> IommuResult<Arc<InterruptRemappingTable>>
 pub fn create_vm_domain(vm_id: u64) -> IommuResult<DomainId> {
     ensure_iommu_ready()?;
 
-    // Removed redundant check - ensure_iommu_ready already returns
+    // Removed redundant check - ensure_iommu_ready() already returns
     // Err(NotAvailable) when IOMMU_UNIT_COUNT == 0
 
     let mut domains = DOMAINS.write();
@@ -1224,7 +1224,7 @@ pub fn create_vm_domain(vm_id: u64) -> IommuResult<DomainId> {
         .ensure_capacity_for(1)
         .map_err(|_| IommuError::PageTableAllocFailed)?;
 
-    // Same kernel-domain / live-domain alias guard as create_domain.
+    // Same kernel-domain / live-domain alias guard as create_domain().
     let id = NEXT_DOMAIN_ID.fetch_add(1, Ordering::SeqCst) as DomainId;
     if id == KERNEL_DOMAIN_ID || domains.iter().any(|d| d.id() == id) {
         return Err(IommuError::TooManyDomains);
@@ -1282,7 +1282,7 @@ pub fn create_vm_domain(vm_id: u64) -> IommuResult<DomainId> {
 pub fn assign_device_to_vm(device: PciDeviceId, vm_domain_id: DomainId) -> IommuResult<IrteHandle> {
     ensure_iommu_ready()?;
 
-    // Removed redundant check - ensure_iommu_ready already returns
+    // Removed redundant check - ensure_iommu_ready() already returns
     // Err(NotAvailable) when IOMMU_UNIT_COUNT == 0
 
     // Validate VM domain
@@ -1423,7 +1423,7 @@ pub fn assign_device_to_vm(device: PciDeviceId, vm_domain_id: DomainId) -> Iommu
 pub fn unassign_device_from_vm(device: PciDeviceId, vm_domain_id: DomainId) -> IommuResult<()> {
     ensure_iommu_ready()?;
 
-    // Removed redundant check - ensure_iommu_ready already returns
+    // Removed redundant check - ensure_iommu_ready() already returns
     // Err(NotAvailable) when IOMMU_UNIT_COUNT == 0
 
     // Validate VM domain
@@ -1785,7 +1785,7 @@ pub fn handle_dma_faults() -> usize {
 ///
 /// Converts between IOMMU and DMA error types to avoid circular dependencies.
 ///
-/// # FIX: Classify errors as "safe" vs "uncertain"
+/// # R95-4 FIX: Classify errors as "safe" vs "uncertain"
 ///
 /// Some IOMMU errors occur before any mapping is installed, meaning it's safe
 /// to free the physical pages. Others occur during mapping and leave the

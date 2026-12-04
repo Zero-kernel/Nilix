@@ -1,5 +1,5 @@
 // Corpus management for coverage-guided fuzzing
-// Stores test cases that increase coverage
+// Phase 4: Stores test cases that increase coverage
 
 // `main.rs` owns the crate-level `#![no_std]` contract. Keeping this as a
 // normal module also lets the host regression harness compile the real types.
@@ -114,8 +114,7 @@ impl Corpus {
 
             // The union is a derived view of the retained corpus, not an
             // append-only event log.  Rebuild it after culling so slots owned
-            // only by evicted entries become eligible for discovery again
-            // (U57-5).
+            // only by evicted entries become eligible for discovery again.
             self.global_slots.clear();
             for retained in &self.entries {
                 for &slot in &retained.occupied_slots {

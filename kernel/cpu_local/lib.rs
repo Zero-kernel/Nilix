@@ -693,7 +693,7 @@ pub fn lapic_registered_cpu_id() -> Option<usize> {
 }
 
 // ============================================================================
-// Per-CPU Data Structure for SMP Support
+// Per-CPU Data Structure for SMP Support (Phase E)
 // ============================================================================
 
 /// Raw task pointer used to avoid circular dependencies with the scheduler.
@@ -859,7 +859,7 @@ pub struct PerCpuData {
     pub rcu_epoch: AtomicU64,
     /// Per-CPU TLB shootdown mailbox for cross-CPU invalidation
     pub tlb_mailbox: TlbShootdownMailbox,
-    // ---- KPTI per-CPU context (H.3) ----
+    // ---- KPTI per-CPU context ----
     /// Seqlock sequence counter for KPTI context consistency.
     /// Even = no write in progress; odd = write in progress.
     pub kpti_seq: AtomicU64,
@@ -1143,7 +1143,7 @@ impl<T> CpuLocal<T> {
 
     /// Force-initialize the backing heap allocation in non-IRQ context.
     ///
-    /// `CpuLocal` lazily heap-allocates via `Once::call_once`.
+    /// `CpuLocal` lazily heap-allocates via `Once::call_once()`.
     /// If the first access occurs in IRQ context while another code path holds
     /// the heap allocator lock, the IRQ handler deadlocks. Call this during
     /// BSP/AP init before enabling interrupts.
@@ -1220,7 +1220,7 @@ impl<T> CpuLocal<T> {
 
 /// Get the current CPU ID
 ///
-/// # FIX: O(1) Lookup
+/// # R67-8 FIX: O(1) Lookup
 ///
 /// Uses a reverse mapping table (LAPIC ID → CPU index) for constant-time lookup.
 /// This is critical for syscall entry performance where the CPU ID must be
@@ -1268,7 +1268,7 @@ pub fn try_current_registered_cpu_id() -> Option<usize> {
 
 /// Hosted tests have one deterministic logical CPU and no LAPIC MMIO mapping.
 ///
-/// RF180 hosted-verification fix: keep hardware discovery entirely out of the
+/// hosted-verification fix: keep hardware discovery entirely out of the
 /// hosted execution path. This is feature-gated rather than target-gated so an
 /// accidental non-kernel target never silently changes production semantics.
 #[cfg(feature = "host_harness")]
@@ -1347,7 +1347,7 @@ fn read_lapic_id_register() -> u32 {
         return low;
     }
 
-    // Read the LAPIC ID register (offset 0x20, bits 31:24) through the
+    // read the LAPIC ID register (offset 0x20, bits 31:24) through the
     // single authoritative MMIO base shared with `arch::apic::lapic_read`, not a
     // hard-coded `0xFEE0_0020` literal. After memory initialization this is a
     // supervisor high-half alias inherited by every process's kernel CR3.
@@ -1465,7 +1465,7 @@ fn current_cpu_id_impl() -> usize {
 /// This must be called for each CPU during bring-up to enable
 /// proper `current_cpu_id()` operation.
 ///
-/// # FIX
+/// # R67-8 FIX
 ///
 /// Also populates the reverse mapping table for O(1) lookup in syscall entry.
 ///
@@ -1732,7 +1732,7 @@ static ONLINE_CPU_MASK: AtomicU64 = AtomicU64::new(1); // Bit 0 set for BSP
 
 /// Get the number of online CPUs.
 ///
-/// # FIX: Accurate Online CPU Count
+/// # R69-1 FIX: Accurate Online CPU Count
 ///
 /// Derives the count from the authoritative ID bitmap so count and mask cannot
 /// diverge when logical IDs are sparse.
@@ -1951,7 +1951,7 @@ pub fn try_pin_current_online_cpu() -> Option<CurrentCpuPin> {
 ///
 /// Should only be called once per CPU during SMP initialization.
 ///
-/// # FIX
+/// # R178-28 FIX
 ///
 /// Now also updates the authoritative online-CPU mask so affinity/cpuset
 /// validation can distinguish registered-but-offline from truly online CPUs.

@@ -1,4 +1,4 @@
-//! Syscall family module: `fs` (split from monolithic `syscall.rs`).
+//! Syscall family module: `fs` (split from monolithic `syscall.rs`, N2.0a).
 
 use super::*;
 
@@ -58,7 +58,7 @@ pub(super) fn sys_pipe(fds: *mut i32, entry_proc: Option<&ProcessArc>) -> Syscal
 
 /// sys_pipe2 - 创建管道，带标志位
 ///
-/// M0-6 SLICE 4: Extends sys_pipe with O_CLOEXEC and O_NONBLOCK flags.
+/// Extends sys_pipe with O_CLOEXEC and O_NONBLOCK flags.
 ///
 /// # Arguments
 ///
@@ -158,7 +158,7 @@ pub(super) fn sys_pipe2(
 
 /// sys_fcntl - 文件描述符控制操作
 ///
-/// M0-6 SLICE 4: Minimal fcntl support for F_DUPFD, F_GETFD, F_SETFD, F_GETFL, F_SETFL.
+/// Minimal fcntl support for F_DUPFD, F_GETFD, F_SETFD, F_GETFL, F_SETFL.
 ///
 /// # Arguments
 ///
@@ -233,12 +233,12 @@ pub(super) fn sys_fcntl(
     match cmd {
         F_DUPFD | F_DUPFD_CLOEXEC => {
             // Duplicate fd to lowest-numbered fd >= arg.
-            // R173-06 PROPER FIX (supersedes the fail-closed EINVAL stopgap):
-            // per-fd CLOEXEC tracking exists (Process::cloexec_fds) —
+            // PROPER FIX (supersedes the fail-closed EINVAL stopgap):
+            // per-fd CLOEXEC tracking exists (Process::cloexec_fds, R39-4) —
             // F_DUPFD_CLOEXEC is F_DUPFD + set_fd_cloexec on the new fd,
             // mirroring sys_dup3's O_CLOEXEC handling.
             // Drop any rejected descriptor strictly OUTSIDE both the PCB lock
-            // and `PROCESS_TABLE.read` (lock-order invariant).
+            // and `PROCESS_TABLE.read()` (R155-3 lock-order invariant).
             let mut rejected_fd: Option<crate::process::FileDescriptor> = None;
             let res = with_current_proc(&mut |process_arc| {
                 let mut proc = process_arc.lock();
@@ -451,8 +451,8 @@ pub(super) fn sys_memfd_create(name: *const u8, flags: u32) -> SyscallResult {
 
 /// sys_pread64 - 从文件描述符在指定偏移量读取数据
 ///
-/// M0-6 SLICE 4: Positioned read (does not change fd offset).
-/// R173-07 proper fix (supersedes the ENOSYS stopgap): wire to VFS_PREAD_CALLBACK.
+/// Positioned read (does not change fd offset).
+/// proper fix (supersedes the ENOSYS stopgap): wire to VFS_PREAD_CALLBACK.
 ///
 /// # Arguments
 ///
@@ -512,7 +512,7 @@ pub(super) fn sys_pread64(fd: i32, buf: *mut u8, count: usize, offset: i64) -> S
     // Validate user buffer early
     validate_user_ptr_mut(buf, count)?;
 
-    // Stack-inline <= 4 KiB (zero heap), admitted heap otherwise.
+    // stack-inline <= 4 KiB (zero heap), admitted heap otherwise.
     let mut tmp = IoScratchBuffer::try_zeroed(count)?;
 
     // Call positioned read (does not mutate fd offset)
@@ -536,8 +536,8 @@ pub(super) fn sys_pread64(fd: i32, buf: *mut u8, count: usize, offset: i64) -> S
 
 /// sys_pwrite64 - 向文件描述符在指定偏移量写入数据
 ///
-/// M0-6 SLICE 4: Positioned write (does not change fd offset).
-/// R173-07 proper fix (supersedes the ENOSYS stopgap): wire to VFS_PWRITE_CALLBACK.
+/// Positioned write (does not change fd offset).
+/// proper fix (supersedes the ENOSYS stopgap): wire to VFS_PWRITE_CALLBACK.
 ///
 /// # Arguments
 ///
@@ -567,7 +567,7 @@ pub(super) fn sys_pwrite64(fd: i32, buf: *const u8, count: usize, offset: i64) -
     // Validate user buffer early
     validate_user_ptr(buf, count)?;
 
-    // Stack-inline <= 4 KiB (zero heap, no redundant pre-zeroing),
+    // stack-inline <= 4 KiB (zero heap, no redundant pre-zeroing),
     // admitted heap otherwise.
     let tmp = IoScratchBuffer::try_from_user(buf, count)?;
 
@@ -1218,7 +1218,7 @@ pub(super) fn sys_read(
                     return Ok(0);
                 }
                 StdinWaitPrepare::RegistryFull => {
-                    // D1-RES R2: registry at capacity for a new pid — no Blocked
+                    // R2: registry at capacity for a new pid — no Blocked
                     // publish, no lost wakeup. Bounded busy-retry (yield the CPU).
                     // Unreachable while resident tasks <= WAITER_REGISTRY_MAX_ENTRIES.
                     yield_with_deferred_work();
@@ -1512,7 +1512,7 @@ pub(super) fn sys_write(
         let mut session = console_write_session();
         write_console_lossy(&mut session, tmp.as_slice());
         drop(session);
-        // GAP-6 F11 diagnostic: console output is the stress runner's progress.
+        // F11 diagnostic: console output is the stress runner's progress.
         #[cfg(feature = "stall_dump")]
         crate::process::LAST_CONSOLE_WRITE_TICK
             .store(crate::get_ticks(), core::sync::atomic::Ordering::Relaxed);
@@ -1550,7 +1550,7 @@ pub(super) struct Iovec {
     pub(super) iov_len: usize,
 }
 
-// H.0.1-3: Compile-time ABI size assertion.
+// Compile-time ABI size assertion.
 const _: [(); 16] = [(); core::mem::size_of::<Iovec>()];
 
 /// writev 最大 iovec 数量
@@ -1635,7 +1635,7 @@ pub(super) fn copy_iovec_array_from_user(
         return Ok(SmallIovecVec::Inline { buf, len: iovcnt });
     }
 
-    // Readv/writev keep this descriptor array alive across the
+    // readv/writev keep this descriptor array alive across the
     // underlying operation, which may block. Return its reservation with it.
     let mut iov_array = try_admitted_vec::<Iovec>(mm::HeapClass::BlockingIo, iovcnt)?;
     for i in 0..iovcnt {
@@ -1909,7 +1909,7 @@ pub(super) fn sys_writev_console(
             .ok_or(SyscallError::EOVERFLOW)?;
     }
     drop(session);
-    // GAP-6 F11 diagnostic: console output is the stress runner's progress.
+    // F11 diagnostic: console output is the stress runner's progress.
     #[cfg(feature = "stall_dump")]
     crate::process::LAST_CONSOLE_WRITE_TICK
         .store(crate::get_ticks(), core::sync::atomic::Ordering::Relaxed);
@@ -2290,7 +2290,7 @@ impl FdPublicationReservation {
 
     /// Publish through a Process guard the caller ALREADY holds.
     ///
-    /// D2-ARC-FD-PUBLICATION: `install` below acquires `self.process` internally.
+    /// `install` below acquires `self.process` internally.
     /// A caller holding that same guard therefore spins forever on the
     /// non-reentrant mutex — the R186-1 CRITICAL, which every successful
     /// `open`/`openat` hit. This variant borrows the live guard so a second
@@ -2302,7 +2302,7 @@ impl FdPublicationReservation {
     /// it, reproducing the very deadlock this method exists to remove.
     ///
     /// The returned `FileDescriptor` must be dropped only after the caller
-    /// releases the guard (`FileHandle::drop` may re-enter the VFS).
+    /// releases the guard (R170-6: `FileHandle::drop` may re-enter the VFS).
     pub(super) fn install_with_guard(
         mut self,
         proc: &mut crate::process::Process,
@@ -2443,7 +2443,7 @@ pub(super) fn sys_open_internal(
     // 获取 VFS 回调（无锁原子读取）
     let open_fn = get_vfs_open_callback().ok_or(SyscallError::ENOSYS)?;
 
-    // RF186-7 + lock consolidation: acquire shared credentials, reserve both
+    // + lock consolidation: acquire shared credentials, reserve both
     // the numeric FD slot and files.max credit, AND snapshot fs/mount_ns/user_ns
     // in ONE Process lock so VFS does not re-lock `Process` to build its
     // `OperationContext`. The guard rolls back on every `?` below.
@@ -2689,7 +2689,7 @@ pub(super) fn sys_stat(
 
 /// Copy VfsStat to userspace via a zeroed byte buffer so that
 /// every byte of the 144-byte Linux stat record is kernel-controlled.
-/// D2-ABI-STAT-LAYOUT: the layout no longer has implicit padding (pad0 and
+/// The layout no longer has implicit padding (pad0 and
 /// unused0..2 are explicit fields, serialized as 0 below); the zeroed staging
 /// buffer is retained as defense-in-depth.
 #[inline]
@@ -3066,7 +3066,7 @@ pub(super) fn sys_ioctl(fd: i32, cmd: u64, arg: u64) -> SyscallResult {
 
     let console = lookup_tty_ioctl_target(fd)?;
 
-    // M0-6 SLICE 5+: Basic termios support for stdin/stdout/stderr
+    // SLICE 5+: Basic termios support for stdin/stdout/stderr
     // Common ioctl commands for terminal control
     const TCGETS: u64 = 0x5401; // Get terminal attributes
     const TCSETS: u64 = 0x5402; // Set terminal attributes
@@ -3128,7 +3128,7 @@ pub(super) fn sys_ioctl(fd: i32, cmd: u64, arg: u64) -> SyscallResult {
             Ok(0)
         }
         FIONREAD if console.is_some_and(|readable| readable) => {
-            // M0-6 poll/select: report the real count of buffered stdin bytes
+            // poll/select: report the real count of buffered stdin bytes
             // (non-consuming keyboard probe), consistent with poll(fd0, POLLIN).
             if arg == 0 {
                 return Err(SyscallError::EFAULT);
@@ -3351,7 +3351,7 @@ pub(super) fn sys_rmdir(path: *const u8) -> SyscallResult {
 
 /// sys_link - 创建硬链接
 ///
-/// M0-6 SLICE 4: Hard link stub (not supported in current VFS).
+/// Hard link stub (not supported in current VFS).
 ///
 /// # Arguments
 ///
@@ -3360,7 +3360,7 @@ pub(super) fn sys_rmdir(path: *const u8) -> SyscallResult {
 ///
 /// # Returns
 ///
-/// sys_link - 创建硬链接 (wired to VFS link + LSM hook_file_link)
+/// sys_link - 创建硬链接 (N2.3: wired to VFS link + LSM hook_file_link)
 pub(super) fn sys_link(oldpath: *const u8, newpath: *const u8) -> SyscallResult {
     sys_linkat(AT_FDCWD, oldpath, AT_FDCWD, newpath, 0)
 }
@@ -3399,7 +3399,7 @@ pub(super) fn sys_linkat(
 
 /// sys_symlink - create symbolic link
 ///
-/// # SLICE 3 - DEFERRED per plan
+/// # M0-6 SLICE 3 - DEFERRED per plan
 ///
 /// Blocked on:
 /// 1. ramfs lacks Symlink NodeKind (only File/Directory)
@@ -3408,7 +3408,7 @@ pub(super) fn sys_linkat(
 ///
 /// The readlink-resolver fix + ramfs Symlink node land together as one coherent change.
 pub(super) fn sys_symlink(target: *const u8, linkpath: *const u8) -> SyscallResult {
-    // M0-6 SLICE 3: Create symbolic link
+    // Create symbolic link
     if target.is_null() || linkpath.is_null() {
         return Err(SyscallError::EFAULT);
     }
@@ -3545,7 +3545,7 @@ pub(super) fn sys_access(path: *const u8, mode: i32) -> SyscallResult {
 
 /// sys_lstat - 获取符号链接状态
 ///
-/// M0-6 SLICE 3: lstat now stats the LINK itself (no-follow), not its target.
+/// lstat now stats the LINK itself (no-follow), not its target.
 /// Falls back to sys_stat only if the no-follow callback is unregistered (e.g.
 /// pre-VFS-init), preserving prior behavior.
 pub(super) fn sys_lstat(
@@ -3579,7 +3579,7 @@ pub(super) fn sys_lstat_internal_ns(
     match get_vfs_stat_nofollow_callback() {
         Some(cb) => {
             let stat = cb(path_str)?;
-            // R113-1 padding-safe copy (same as sys_stat_internal).
+            // padding-safe copy (same as sys_stat_internal).
             copy_vfs_stat_to_user_fast(statbuf, &stat, is_root_user_ns)?;
             Ok(0)
         }
@@ -3667,7 +3667,7 @@ pub(super) fn serialize_statx(stat: &VfsStat, mnt_id: u64) -> [u8; 256] {
     out
 }
 
-/// sys_statx(332) - extended file status (full 256-byte Linux struct statx).
+/// sys_statx(332) - extended file status (N2.3: full 256-byte Linux struct statx).
 pub(super) fn sys_statx(
     dirfd: i32,
     pathname: *const u8,
@@ -4269,7 +4269,7 @@ fn write_user_offset(ptr: *mut i64, off: u64) -> Result<(), SyscallError> {
 
 /// Clone two file descriptors atomically under one `Process` lock while
 /// guaranteeing that NO `FileDescriptor` is ever dropped while holding
-/// `PROCESS_TABLE.read` or `Process.lock`.
+/// `PROCESS_TABLE.read()` or `Process.lock()`.
 fn clone_fd_pair(
     fd_in: i32,
     fd_out: i32,
@@ -4416,7 +4416,7 @@ pub(super) fn sys_sendfile(
     if in_desc.pipe_id().is_some() {
         return Err(SyscallError::EINVAL);
     }
-    // Preserve genuine LSM EACCES / permission errors from stat.
+    // Preserve genuine LSM EACCES / permission errors from stat().
     let in_stat = in_desc.stat()?;
     if (in_stat.mode & S_IFMT_MASK) != S_IFREG_MODE {
         return Err(SyscallError::EINVAL);
@@ -4547,7 +4547,7 @@ pub(super) fn sys_copy_file_range(
     if in_desc.pipe_id().is_some() || out_desc.pipe_id().is_some() {
         return Err(SyscallError::EINVAL);
     }
-    // Preserve genuine LSM EACCES / permission errors from stat.
+    // Preserve genuine LSM EACCES / permission errors from stat().
     let in_stat = in_desc.stat()?;
     let out_stat = out_desc.stat()?;
     if (in_stat.mode & S_IFMT_MASK) == S_IFDIR_MODE || (out_stat.mode & S_IFMT_MASK) == S_IFDIR_MODE
@@ -5013,7 +5013,7 @@ pub(super) fn sys_tee(fd_in: i32, fd_out: i32, len: usize, flags: u32) -> Syscal
     if n == 0 {
         return Ok(0);
     }
-    // Non-atomic partial write transfers up to available pipe space
+    // non-atomic partial write transfers up to available pipe space
     // immediately instead of deadlocking or falsely returning EAGAIN when
     // 0 < free_space < n <= PIPE_BUF.
     out_desc
@@ -5191,7 +5191,7 @@ pub(super) fn sys_vmsplice(
     Ok(total)
 }
 
-/// Lock-free load of durability callbacks (registered once at boot).
+/// lock-free load of durability callbacks (registered once at boot).
 #[inline]
 pub(super) fn durability_callbacks() -> Result<VfsDurabilityCallbacks, SyscallError> {
     get_vfs_durability_callbacks().ok_or(SyscallError::ENOSYS)
@@ -5696,7 +5696,7 @@ pub(super) fn sys_getdents64(
     sys_getdents64_with_cgroup(fd, dirp, count, vfs_cg)
 }
 
-/// chown(92) - change file ownership (VFS setattr + LSM hook_file_chown).
+/// chown(92) - change file ownership (N2.3: VFS setattr + LSM hook_file_chown).
 pub(super) fn sys_chown(path: *const u8, uid: u32, gid: u32) -> Result<usize, SyscallError> {
     sys_fchownat(AT_FDCWD, path, uid, gid, 0)
 }

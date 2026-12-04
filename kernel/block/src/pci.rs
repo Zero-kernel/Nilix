@@ -417,7 +417,7 @@ fn read_virtio_pci_caps(bus: u8, dev: u8, func: u8) -> Option<VirtioPciAddrs> {
                         VIRTIO_PCI_CAP_NOTIFY_CFG => {
                             caps.notify = window;
                             // Notify capability has extra field at offset 16
-                            // Ptr+16 must not wrap the u8 add; only read
+                            // ptr+16 must not wrap the u8 add; only read
                             // it when ptr <= 0xEF (0xEF+16 == 0xFF). A cap claiming
                             // length >= 20 at a higher start is malformed — skip the
                             // optional multiplier rather than overflow.

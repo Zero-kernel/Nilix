@@ -1,4 +1,4 @@
-//! IPv4 protocol layer for Zero-OS
+//! IPv4 protocol layer for Zero-OS (Phase D.2)
 //!
 //! This module provides IPv4 packet parsing and validation with a security-first design.
 //!
@@ -100,7 +100,7 @@ impl Ipv4Addr {
 
     /// Check if this address is valid as a source address
     ///
-    /// # FIX: Strengthened source validation
+    /// # R44-3 FIX: Strengthened source validation
     /// Invalid sources now include:
     /// - Broadcast (255.255.255.255 and directed broadcast patterns)
     /// - Multicast (224.0.0.0/4)
@@ -126,7 +126,7 @@ impl Ipv4Addr {
             return false;
         }
 
-        // Heuristic - reject sources ending in .255
+        // Heuristic - reject sources ending in.255
         // These are likely directed broadcast addresses. While some legitimate
         // hosts may use .255, the risk of reflection attacks outweighs this.
         // TODO: Make this subnet-aware when we have netmask configuration
@@ -369,7 +369,7 @@ pub fn parse_ipv4(packet: &[u8]) -> Result<(Ipv4Header, &[u8], &[u8]), Ipv4Error
 ///
 /// Identical to [`parse_ipv4`] except 127.0.0.0/8 source addresses are
 /// permitted. External NIC ingress MUST continue to call [`parse_ipv4`] so
-/// R44-3 anti-spoofing remains intact on the wire.
+/// anti-spoofing remains intact on the wire.
 pub fn parse_ipv4_loopback(packet: &[u8]) -> Result<(Ipv4Header, &[u8], &[u8]), Ipv4Error> {
     parse_ipv4_inner(packet, true)
 }

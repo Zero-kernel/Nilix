@@ -1,4 +1,4 @@
-//! Batched TLB invalidation for kernel-stack reclaim.
+//! C3 (#90): batched TLB invalidation for kernel-stack reclaim.
 //!
 //! `process::reclaim_kernel_stack` used to end every stack's RCU callback with
 //! a CR3-0 flush: one IPI to every other online CPU, and a wait for each

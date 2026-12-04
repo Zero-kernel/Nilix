@@ -206,7 +206,7 @@ struct CapTableInner {
 
 /// Detached ownership of one unpublished capability-table slot.
 ///
-/// Socket and accept publication reserve capability capacity and a
+/// socket and accept publication reserve capability capacity and a
 /// generation before creating/dequeuing network state. The slot remains absent
 /// from lookup/iteration until [`PreparedCapAllocation::install`], and Drop
 /// returns it to the free list without publishing an entry.
@@ -481,7 +481,7 @@ impl CapTable {
         interrupts::without_interrupts(|| {
             let inner = self.inner.lock();
             let entry = inner.lookup(cap_id)?;
-            // Manually copy CapEntry fields since AtomicUsize isn't Clone.
+            // U.S2-SLICE-2: Manually copy CapEntry fields since AtomicUsize isn't Clone.
             // This creates a snapshot with the current refcount value (no increment).
             Ok(CapEntry {
                 object: entry.object.clone(),
@@ -568,7 +568,7 @@ impl CapTable {
         })
     }
 
-    /// Increment refcount for a capability (dup/fork).
+    /// U.S2-SLICE-2: Increment refcount for a capability (dup/fork).
     ///
     /// # Arguments
     ///
@@ -586,7 +586,7 @@ impl CapTable {
         Ok(())
     }
 
-    /// Decrement refcount for a capability (close).
+    /// U.S2-SLICE-2: Decrement refcount for a capability (close).
     /// Returns true if refcount reached 0 (caller should revoke).
     ///
     /// # Arguments
@@ -624,7 +624,7 @@ impl CapTable {
         }
     }
 
-    /// Get the current refcount for a capability (self-test only).
+    /// U.S3-SLICE-2: Get the current refcount for a capability (self-test only).
     ///
     /// # Arguments
     ///
@@ -958,7 +958,7 @@ impl CapTable {
         })
     }
 
-    /// Reconcile child cap_table refcounts after fork to match the
+    /// U.S3-SLICE-2: reconcile child cap_table refcounts after fork to match the
     /// child's ACTUAL fd count (fixes the thread-shared parent over-count).
     ///
     /// When the parent is a CLONE_THREAD thread sharing its cap_table Arc with
@@ -979,7 +979,7 @@ impl CapTable {
     /// the table is private, no concurrent decrement can race the overwrite
     /// (the design-v3 CRITICAL-9 race is structurally absent here).
     ///
-    /// # (CRITICAL-9 fix): revoke fd-backed orphans
+    /// # U.S2-SLICE-3 (CRITICAL-9 fix): revoke fd-backed orphans
     ///
     /// A cap the child does NOT hold any fd for (`child_fd_count == 0`,
     /// parent/sibling-only) previously kept its slot with refcount=0 forever:
@@ -1054,7 +1054,7 @@ impl CapTable {
                 None => {}
             }
         }
-        // RF180-37 defense in depth: reclaim only after the fixed-range
+        // defense in depth: reclaim only after the fixed-range
         // index walk. Reclaiming from the final in-loop revoke would empty
         // `slots` and make the next loop index panic; live reservations also
         // veto reclamation through `reclaim_if_unused`.
@@ -1081,7 +1081,7 @@ impl CapTable {
             let revoked = interrupts::without_interrupts(|| {
                 let mut inner = self.inner.lock();
 
-                // INV-CAP-FREELIST-CAP. allocate now keeps
+                // INV-CAP-FREELIST-CAP. allocate() now keeps
                 // free.capacity() >= slots.len(), so every free.push below
                 // is allocation-free past exec's point of no return.
                 debug_assert!(
@@ -1328,7 +1328,7 @@ impl CapTableInner {
             return Err(CapError::InvalidCapId);
         }
 
-        // Index now returns u16
+        // index() now returns u16
         let index = cap_id.index() as usize;
         if index >= self.slots.len() {
             return Err(CapError::InvalidCapId);
@@ -1354,7 +1354,7 @@ impl CapTableInner {
             return Err(CapError::InvalidCapId);
         }
 
-        // Index now returns u16
+        // index() now returns u16
         let index = cap_id.index() as usize;
         if index >= self.slots.len() {
             return Err(CapError::InvalidCapId);
@@ -1401,7 +1401,7 @@ impl CapTableInner {
         let enforced_flags = flags | source_flags;
 
         // Create new entry with restricted rights and enforced flags
-        // New CapEntry starts with refcount=1 (not shared with source)
+        // U.S2-SLICE-2: New CapEntry starts with refcount=1 (not shared with source)
         let new_entry = CapEntry::with_flags(
             source_object,
             source_rights.restrict(rights_mask),
@@ -1438,7 +1438,7 @@ impl CapTableInner {
     }
 }
 
-/// RF186-23/RF186-24 boot regression: exercise real charged production backing
+/// boot regression: exercise real charged production backing
 /// after the heap-admission ledger is published. Sole cancellation must reclaim
 /// both vectors and their charges; recovery must use bounded default backing,
 /// consume exactly one new generation, and restore the class ledger on drop.

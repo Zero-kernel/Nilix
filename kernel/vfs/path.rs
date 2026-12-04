@@ -2049,7 +2049,7 @@ pub(crate) fn resolve_with_canonical_path(
     Ok((res.found()?, canonical, binding))
 }
 
-/// Wave 3: Resolve relative to an optional pinned `dirfd`
+/// Resolve relative to an optional pinned `dirfd`
 /// base while also rendering the canonical path and executable binding.
 pub(crate) fn resolve_at_with_canonical_path(
     context: &OperationContext,
@@ -2306,7 +2306,7 @@ fn resolve_at_inner(
             cursor = end;
             continue;
         }
-        // Per-component MAC mediation. `hook_file_lookup` had no
+        // per-component MAC mediation. `hook_file_lookup` had no
         // caller, so the walk itself (as opposed to the final operation) was
         // invisible to policy. It runs after the DAC search check and before
         // the filesystem lookup, keyed like the other file hooks.

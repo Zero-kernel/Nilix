@@ -27,7 +27,7 @@ use crate::heap_budget::{hard_floor_bytes, HeapBudgetId};
 /// Page size constant (4KB)
 pub const PAGE_SIZE: usize = 4096;
 
-/// Page-cache metadata hard floor is the arbiter slot
+/// page-cache metadata hard floor is the arbiter slot
 /// [`HeapBudgetId::PageCacheMeta`] (HEAP/16 = 64 KiB), not an independent
 /// HEAP/8 fraction. `256` bytes per resident covers Arc + index + LRU + slack.
 /// The physical 4 KiB data frame is not heap-backed.
@@ -40,7 +40,7 @@ const PAGE_CACHE_METADATA_BYTES_PER_PAGE: usize = 256;
 pub const PAGE_CACHE_MAX_PAGES: u64 =
     (PAGE_CACHE_METADATA_BUDGET_BYTES / PAGE_CACHE_METADATA_BYTES_PER_PAGE) as u64;
 
-/// N3.1c (#67): runtime page-cache page ceiling, scaled from managed physical RAM
+/// Runtime page-cache page ceiling, scaled from managed physical RAM
 /// and bounded by both 25% of managed RAM and `runtime_page_cache_meta_bytes() / 256`.
 static RUNTIME_PAGE_CACHE_MAX_PAGES: AtomicU64 = AtomicU64::new(PAGE_CACHE_MAX_PAGES);
 
@@ -735,7 +735,7 @@ impl GlobalPageCache {
 
     /// Find a page in the cache
     ///
-    /// Removed redundant page.get call. The Arc clone already
+    /// Removed redundant page.get() call. The Arc clone already
     /// increments the reference count. The internal refcount field is now
     /// only used for explicit pinning by callers who need it.
     pub fn find_get_page(
@@ -947,7 +947,7 @@ impl GlobalPageCache {
         }
     }
 
-    /// N3.1c (writeback alignment): clear dirty state across all resident
+    /// Clear dirty state across all resident
     /// cache pages of `inode_id` in `[first, last]` after a durable filesystem
     /// writeback / JBD2 commit barrier completes, making those pages immediately
     /// eligible for clean LRU reclaim under memory pressure. Allocation-free.
@@ -1009,7 +1009,7 @@ impl GlobalPageCache {
         let max_scan = self.nr_pages.load(Ordering::Relaxed) as usize;
 
         while reclaimed < nr_to_reclaim && scanned < max_scan {
-            // Pop candidate from LRU (with LRU lock)
+            // Phase 1: Pop candidate from LRU (with LRU lock)
             let (detached_idx, page) = {
                 let mut lru = self.lru.lock();
                 match lru.detach_tail() {
@@ -1020,7 +1020,7 @@ impl GlobalPageCache {
             // LRU lock released here
             scanned += 1;
 
-            // Under the index write lock, verify both identity and
+            // Phase 2: under the index write lock, verify both identity and
             // reclaimability. The latter must be checked while new lookup
             // clones are excluded, or detached Arcs could outlive a slot that
             // has already been reused by another admission.
@@ -1122,7 +1122,7 @@ pub struct PageCacheStats {
 use lazy_static::lazy_static;
 
 lazy_static! {
-    /// Heap-arbiter & RAM-proportional page cache.
+    /// heap-arbiter & RAM-proportional page cache.
     pub static ref PAGE_CACHE: GlobalPageCache =
         GlobalPageCache::new(runtime_page_cache_max_pages());
 }
@@ -1383,7 +1383,7 @@ where
         return stats;
     }
 
-    // Collect dirty pages from LRU (with LRU lock)
+    // Phase 1: Collect dirty pages from LRU (with LRU lock)
     {
         let lru = PAGE_CACHE.lru.lock();
 
@@ -1401,7 +1401,7 @@ where
     }
     // LRU lock released
 
-    // Write back each dirty page (no global locks held)
+    // Phase 2: Write back each dirty page (no global locks held)
     for page in pages_to_writeback {
         if !page.is_dirty() {
             stats.pages_skipped += 1;
@@ -1445,7 +1445,7 @@ pub fn reclaim_pages(nr_to_reclaim: usize) -> usize {
     PAGE_CACHE.shrink(nr_to_reclaim)
 }
 
-// RF178-11 focused policy probes. These callbacks deliberately contain no heap
+// focused policy probes. These callbacks deliberately contain no heap
 // work so the test exercises the same lifetime protocol as cgroup accounting.
 static PAGE_CACHE_TEST_CHARGES: AtomicU64 = AtomicU64::new(0);
 static PAGE_CACHE_TEST_UNCHARGES: AtomicU64 = AtomicU64::new(0);
@@ -1882,7 +1882,7 @@ mod tests {
         assert_eq!(compute_page_cache_max_pages_for_ram(8 * MIB, 16), 512);
 
         // 2) Dirty page marking blocks shrink, and clear_inode_dirty makes
-        //    written-back pages immediately clean & reclaimable (alignment).
+        //    written-back pages immediately clean & reclaimable (ST-K4 alignment).
         let cache = GlobalPageCache::new(16);
         let p0 = find_or_create_page_in(&cache, 77, 0, 1, |_, _| true, noop_uncharge, || Some(100))
             .expect("insert page 0");

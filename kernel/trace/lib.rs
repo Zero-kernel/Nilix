@@ -459,8 +459,8 @@ static TRACE_REGISTRY: Mutex<TraceRegistry> = Mutex::new(TraceRegistry::new());
 /// Read guard for gating metric export paths.
 ///
 /// When installed, all snapshot/listing functions call the guard before
-/// returning data. If the guard returns false, or no guard is installed
-/// , [`TraceError::AccessDenied`] is returned.
+/// returning data. If the guard returns false, or no guard is installed,
+/// [`TraceError::AccessDenied`] is returned.
 /// Store as usize (raw bits) for CHERI/MPK compatibility.
 static READ_GUARD: AtomicUsize = AtomicUsize::new(0);
 

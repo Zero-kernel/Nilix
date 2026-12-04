@@ -1,4 +1,4 @@
-// Random Syscall Sequence Generator
+// Phase 3: Random Syscall Sequence Generator
 // Generates 2-5 syscall chains using the TOML-based grammar
 
 #![no_std]
@@ -166,7 +166,7 @@ pub extern "C" fn _start() -> ! {
         // KCOV_DUMP requires the destination length to exactly match the
         // byte-sized buffer configured by KCOV_INIT.  The old 256-u32 buffer
         // was only 1024 bytes while init requested 4096, so every dump was
-        // rejected (U57-2).
+        // rejected.
         let mut coverage_buf = [0u8; KCOV_BUFFER_SIZE];
         let edge_count = syscall3(
             SYS_KCOV_DUMP,

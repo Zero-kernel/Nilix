@@ -334,7 +334,7 @@ impl FirewallRuleBuilder {
                 proto: None,
                 ct_state: CtStateMask::ANY,
                 loopback: None,
-                // Use default (Drop) instead of Accept.
+                // Use default() (Drop) instead of Accept.
                 action: FirewallAction::default(),
                 log: false,
             },
@@ -848,7 +848,7 @@ fn ipv4_to_u32(addr: Ipv4Addr) -> u32 {
 
 /// Create the default stateful firewall rule set.
 ///
-/// # FIX: Default Deny Policy
+/// # R94-12 FIX: Default Deny Policy
 ///
 /// The firewall uses a "default deny" (DROP) policy for external interfaces:
 /// - INVALID packets are dropped (conntrack detected invalid state, prio 1000)
@@ -935,7 +935,7 @@ static FIREWALL_TABLES: RwLock<AdmittedMap<u64, Arc<FirewallTable>>> =
 
 /// Get (and lazily initialize) the firewall table for a specific network namespace.
 ///
-/// # FIX: Per-namespace firewall isolation
+/// # R121-1 FIX: Per-namespace firewall isolation
 ///
 /// Each network namespace gets its own `FirewallTable` instance, initialized
 /// with the default deny policy and `default_rules()`. Rules in namespace A
@@ -979,7 +979,7 @@ pub fn firewall_table_for_ns(ns_id: u64) -> Arc<FirewallTable> {
 
 /// Get the root-namespace (namespace 0) firewall table.
 ///
-/// # FIX: Default Deny Policy
+/// # R94-12 FIX: Default Deny Policy
 ///
 /// Uses `FirewallAction::Drop` as the default policy. All traffic not matching
 /// an explicit ACCEPT rule will be dropped. This is fail-closed security design.
@@ -987,7 +987,7 @@ pub fn firewall_table() -> Arc<FirewallTable> {
     firewall_table_for_ns(0)
 }
 
-/// D1-ISO-NETNS-DATAPLANE: the pristine R94-12 default-deny rule set
+/// The pristine R94-12 default-deny rule set
 /// (INVALID-drop + ESTABLISHED/RELATED-accept; the DROP default policy applies
 /// to everything else). For tests and administrative restore after a scoped
 /// rule change — pair every root-table `replace_rules` with a restore to this
@@ -996,7 +996,7 @@ pub fn firewall_default_rules() -> Vec<FirewallRule> {
     default_rules()
 }
 
-/// R121-1 FIX (Codex review): Remove the firewall table for a destroyed namespace.
+/// Remove the firewall table for a destroyed namespace.
 ///
 /// Must be called when a network namespace is destroyed to prevent unbounded
 /// growth of `FIREWALL_TABLES`. Namespace IDs are monotonically allocated,
@@ -1037,7 +1037,7 @@ fn can_log(now_ms: u64) -> bool {
     const LOG_RATE_LIMIT: u64 = 100;
     const LOG_RATE_WINDOW_MS: u64 = 1000;
 
-    // Use compare_exchange instead of store for window reset.
+    // Use compare_exchange instead of store() for window reset.
     // On SMP, two CPUs can both observe an expired window and both call store(),
     // causing a double-refill that admits up to 2x the intended rate. CAS ensures
     // only one CPU wins the reset; the loser harmlessly proceeds with existing tokens.

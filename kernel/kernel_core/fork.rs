@@ -15,7 +15,7 @@ use mm::memory::FrameAllocator;
 use mm::page_table::{with_as_pt_lock, with_kernel_pt_lock};
 use mm::{try_reserve_heap, vec_charge_bytes, AdmittedMap, HeapClass};
 use spin::Mutex;
-// G.1 Observability: Watchdog handle type for cleanup_partial_child
+// Observability: Watchdog handle type for cleanup_partial_child
 use trace::watchdog::{unregister_watchdog, WatchdogHandle};
 use x86_64::{
     registers::control::Cr3,
@@ -48,16 +48,16 @@ pub enum ForkError {
     PageTableCopyFailed,
     /// 子进程创建失败（内核栈分配等）
     ProcessCreationFailed,
-    /// F.2: Cgroup pids.max limit exceeded
+    /// Cgroup pids.max limit exceeded
     CgroupPidsLimitExceeded,
-    /// J2-7: Cgroup files.max limit exceeded — the child's inherited fd count
+    /// Cgroup files.max limit exceeded — the child's inherited fd count
     /// would exceed the cgroup's FD budget. Mapped to EAGAIN (fork(2) must never
     /// return EMFILE), matching the pids.max behavior.
     CgroupFilesLimitExceeded,
     /// mmap_regions contains in-flight PENDING_MAP/PENDING_UNMAP entries;
     /// fork must be retried after the concurrent mmap/munmap completes.
     MmapTransientState,
-    /// ST-K3 FIX (F1): the forking task's live user frame carries a
+    /// The forking task's live user frame carries a
     /// non-user-canonical rsp/rip, so the child context it would seed cannot
     /// pass `switch_to_user`'s canonicality guard. Building it anyway would let
     /// unprivileged code turn `fork()` into a Ring-0 `#UD` kernel panic, so the
@@ -76,7 +76,7 @@ pub enum ForkError {
     SchedulerAdmissionFailed,
 }
 
-/// Shared-MM transaction reservation spanning metadata snapshot
+/// shared-MM transaction reservation spanning metadata snapshot
 /// through the parent-PTE COW commit.  Mutators observe `fork_in_progress`
 /// before arming their own transient state; Drop closes every error path.
 struct ForkMmReservation {
@@ -177,10 +177,10 @@ pub(crate) fn sys_fork_with_parent(
 ) -> Result<(ProcessId, ProcessId), ForkError> {
     // On-demand syscall FPU materialization: snapshot live hardware FPU into
     // this task's syscall stack slot BEFORE acquiring any PCB lock so `#NM`
-    // (lazy FPU) can settle ownership cleanly without lock contention.
+    // lazy FPU) can settle ownership cleanly without lock contention.
     crate::syscall::materialize_current_syscall_fpu();
 
-    // F.2: Check cgroup pids.max limit and capture parent metadata + namespaces in ONE lock
+    // Check cgroup pids.max limit and capture parent metadata + namespaces in ONE lock
     // acquisition before creating any resources, then release before create_process_arc_for_fork.
     let (parent_root, parent_pid, parent_prio, child_name, parent_ns, parent_exe) = {
         let parent = parent_process.lock();
@@ -216,7 +216,7 @@ pub(crate) fn sys_fork_with_parent(
     )
     .map_err(|_| ForkError::ProcessCreationFailed)?;
 
-    // R180-19 PREPARE: policy, PID-namespace visibility, and scheduler placement
+    // PREPARE: policy, PID-namespace visibility, and scheduler placement
     // inputs are snapshotted in ONE parent PCB lock before any cgroup charge or
     // page-table mutation.
     let (
@@ -254,7 +254,7 @@ pub(crate) fn sys_fork_with_parent(
         child.exe_path = parent_exe;
     }
 
-    // R180-19 / review-fix: reserve before taking the parent PCB lock.
+    // Reserve before taking the parent PCB lock.
     // Scheduler operations use READY_QUEUE -> PCB; doing this from inside
     // fork_inner while the parent PCB was held inverted that order against a
     // scheduler scan of the queued parent.  The permit remains non-runnable
@@ -275,9 +275,9 @@ pub(crate) fn sys_fork_with_parent(
     // 重新获取父进程锁执行真正的 fork
     let mut parent = parent_process.lock();
 
-    // F.2: Get parent's cgroup_id for child attachment
+    // Get parent's cgroup_id for child attachment
     let parent_cgroup_id = parent.cgroup_id;
-    // Attach child to cgroup BEFORE the expensive fork_inner PT copy.
+    // Attach child to cgroup BEFORE the expensive fork_inner() PT copy.
     // This eliminates the pids.max TOCTOU window where multiple concurrent forks
     // all pass check_fork_allowed but waste kernel resources (kernel stack, PID,
     // page table copy) before attach_task() serially rejects them.
@@ -377,7 +377,7 @@ fn prepare_fork_identity_or_cleanup(
 mod shared_anon_region_tests {
     use super::*;
 
-    /// ST-K2-P2 shared-anonymous metadata admission. The page cap is the bound
+    /// shared-anonymous metadata admission. The page cap is the bound
     /// that keeps a region's side-table metadata inside the CoreProcess class,
     /// and it must be enforced BEFORE the backing reservation so a hostile
     /// length cannot force a large allocation.
@@ -467,7 +467,7 @@ mod credential_preparation_tests {
 /// is decidable here is that the choice between "rebase the parent kernel stack"
 /// and "refuse with EFAULT" is keyed on address-space ownership alone.
 #[cfg(all(test, feature = "host_harness", not(target_os = "none")))]
-mod f2_frameless_fork_tests {
+mod frameless_fork_tests {
     extern crate std;
     use super::*;
 
@@ -604,11 +604,11 @@ fn fork_prepare_child_state(
     // already locked below. The admitted temporary vector lives through the
     // PT transaction and is dropped only after the child view is prepared.
     let mut shared_ranges = InlineSharedRanges::new();
-    // ST-K3 fork-DF diagnosis: coarse stage tags (debug builds only).
+    // fork-DF diagnosis: coarse stage tags (debug builds only).
     #[cfg(debug_assertions)]
     kprintln!("[FORKDIAG] FD1 reservation");
 
-    // GAP-5 stress fix: the caller passes the child it already holds. Looking it
+    // stress fix: the caller passes the child it already holds. Looking it
     // up here took PROCESS_TABLE under the parent PCB guard (PCB -> PROCESS_TABLE,
     // the reverse of the canonical order) and deadlocked against a path that
     // holds the table while it locks this parent: a child's group-exit report
@@ -636,7 +636,7 @@ fn fork_prepare_child_state(
     // operations complete. If fork_inner fails after the notification,
     // the counter is incremented but never decremented (cpuset DoS).
 
-    // ST-K3 FIX (fork chimera context): entry-state-keyed child resume model.
+    // entry-state-keyed child resume model.
     //
     // A Ring-3 parent forks from INSIDE a syscall. The child must resume at
     // the SYSCALL RETURN POINT with the parent's CURRENT user frame and
@@ -656,7 +656,7 @@ fn fork_prepare_child_state(
     // None outside an active syscall window, which is exactly the
     // entry-state discriminator D1-ARC-ENTRY-STATE prescribes).
     if let Some(frame) = ring3_user_frame {
-        // ST-K3 FIX (F1): validate BEFORE seeding the child. `frame.rsp` and
+        // Validate BEFORE seeding the child. `frame.rsp` and
         // `frame.rcx` come straight from the SYSCALL entry stub with no
         // validation, and the child's first dispatch runs
         // `switch_to_user`'s canonicality guard, whose failure arm is a
@@ -773,7 +773,7 @@ fn fork_prepare_child_state(
     // clone_box() is still infallible (Box::new), but we pre-validate
     // the fd count fits in memory. With MAX_FD=256, total alloc is ~128KB.
     // If fd_table is excessively large, fail early.
-    // GAP-5 slice 3: both tables are locked for the copy (parent then
+    // Both tables are locked for the copy (parent then
     // child; the child is not yet visible to any other path).
     {
         let parent_files = parent.files.lock();
@@ -803,7 +803,7 @@ fn fork_prepare_child_state(
         }
 
         // 克隆 close-on-exec 标记集合
-        // BTreeSet::clone is infallible but bounded by MAX_FD=256
+        // BTreeSet::clone() is infallible but bounded by MAX_FD=256
         // (~12KB worst case). Accepted risk documented.
         for fd in parent_files.cloexec_fds.iter() {
             if child_files.cloexec_fds.insert_reserved(fd).is_err() {
@@ -833,7 +833,7 @@ fn fork_prepare_child_state(
     // 并保持生成计数器的单调性以防止 wrap 攻击。
     // Use fallible try_clone_for_fork to avoid OOM panic
     //
-    // Reconcile the child cap_table refcounts to match the
+    // U.S3-SLICE-2 FIX: reconcile the child cap_table refcounts to match the
     // child's ACTUAL fd count when the parent is a CLONE_THREAD thread sharing
     // its cap_table Arc with siblings. CapSlot::clone copies refcounts VERBATIM
     // (U.S3-A1), but fork's fd_table copy (loop above) copies ONLY the forking
@@ -888,7 +888,7 @@ fn fork_prepare_child_state(
     child.time_slice = parent.time_slice;
     child.cpu_time = 0;
 
-    // E.4 Priority Inheritance + Wave 3: inherit scheduling policy, nice,
+    // Priority Inheritance + Wave 3: inherit scheduling policy, nice,
     // RT/deadline params (honoring SCHED_RESET_ON_FORK), and base priority.
     // pi_boosts and waiting_on_futex remain empty for the child.
     child.inherit_sched_from(parent);
@@ -899,11 +899,11 @@ fn fork_prepare_child_state(
     // `Arc<SharedCredentials>` from `try_new_pcb`; overwrite it in place
     // instead of allocating and dropping a second `Arc`.
     child.install_credentials_for_fork(child_credentials);
-    // GAP-5 slice 2: fork deep-copies root/cwd/umask into the child's own
+    // fork deep-copies root/cwd/umask into the child's own
     // (already admitted) handle; parent and child are never shared.
     child.fs.copy_from(&parent.fs);
 
-    // D3-ARC-MM-SHARED: Build the child's independent MmState from the
+    // Build the child's independent MmState from the
     // parent's shared mm. This replaces the old per-field copies of
     // brk_start, brk, elf_charged_bytes, mmap_regions, and next_mmap_addr.
     //
@@ -916,7 +916,7 @@ fn fork_prepare_child_state(
     // regions into the child, preserving persistent per-region flags (e.g.
     // PROT_NONE) so the child inherits correct region metadata.
     //
-    // Fallible pre-allocation — BTreeMap::collect uses
+    // Fallible pre-allocation — BTreeMap::collect() uses
     // infallible allocation; 65536 entries can exhaust the 1 MiB kernel heap.
     // We pre-allocate into a Vec first to detect OOM early.
     //
@@ -975,7 +975,7 @@ fn fork_prepare_child_state(
             .saturating_add(parent_mm.pt_charged_bytes);
 
         let region_count = parent_mm.mmap_regions.len();
-        // Re-assert the MAX_MAP_COUNT bound before cloning. mmap
+        // Re-assert the MAX_MAP_COUNT bound before cloning. mmap()
         // already enforces it on insert, but checking here keeps the child's
         // infallible BTreeMap build (below) bounded even if a future path
         // grows mmap_regions past the limit.
@@ -1047,7 +1047,7 @@ fn fork_prepare_child_state(
             }
         };
 
-        // Shared-anonymous region metadata is a second admitted
+        // shared-anonymous region metadata is a second admitted
         // map.  Its values are Arc handles to the parent's page slots, so
         // regular fork inherits the same demand-paged frames and region
         // pin; CLONE_VM already shares this MmState directly.
@@ -1074,7 +1074,7 @@ fn fork_prepare_child_state(
             }
         }
 
-        // Clone file-backed VMA metadata fallibly into the fork child.
+        // clone file-backed VMA metadata fallibly into the fork child.
         let mut child_file_regions = mm::AdmittedMap::new(mm::HeapClass::CoreProcess);
         if parent_mm.file_regions.len() > crate::syscall::MAX_MAP_COUNT {
             return Err(ForkError::MemoryAllocationFailed);
@@ -1150,12 +1150,12 @@ fn fork_prepare_child_state(
             dumpable: parent_mm.dumpable,
             user_ns: Arc::clone(&parent_mm.user_ns),
             elf_charged_bytes: parent_mm.elf_charged_bytes,
-            // J2-9 FIX: inherit the page-table-frame kmem charge. The child
+            // Inherit the page-table-frame kmem charge. The child
             // builds its OWN page tables (so the value, like elf, is a copy of
             // the parent's) and its last-exit uncharges this; the matching
             // charge to the parent cgroup is folded into fork_charge_bytes.
             pt_charged_bytes: parent_mm.pt_charged_bytes,
-            // R171-CG1x0 FIX (SLICE-0): the child's whole inherited PT
+            // The child's whole inherited PT
             // basis lives in `pt_inherited_bytes` with an EMPTY frame ledger —
             // the child's page tables are freshly built at DIFFERENT physical
             // addresses, so cloning the parent's frame keys would risk a
@@ -1186,7 +1186,7 @@ fn fork_prepare_child_state(
             // brk_in_progress, so this path is never reached mid-grow; zero defensively.
             brk_grow_resv_lo: 0,
             brk_grow_resv_hi: 0,
-            // M0-7 item7 SLICE 4: the child inherits no in-flight stack grow nor its
+            // item7 SLICE 4: the child inherits no in-flight stack grow nor its
             // reservation — fork EAGAINs while stack_grow_in_progress, so this path is
             // never reached mid-grow; zero defensively. The COMMITTED watermark IS
             // copied: the grown stack region is COW-inherited (this is an independent
@@ -1220,7 +1220,7 @@ fn fork_prepare_child_state(
     child.fs_base = parent.fs_base;
     child.gs_base = parent.gs_base;
 
-    // F.2: 继承 Cgroup 成员关系
+    // 继承 Cgroup 成员关系
     // 子进程继承父进程的 cgroup，并注册到 cgroup 的任务列表
     child.set_cgroup_id(parent.cgroup_id);
     // Note: cgroup task tracking is done after process is fully created
@@ -1252,7 +1252,7 @@ fn fork_prepare_child_state(
     // - SeccompState.filters: Vec<Arc<SeccompFilter>> 通过 Arc 共享，避免深拷贝
     // - no_new_privs: 粘滞标志，一旦设置不可清除，必须继承
     // - pledge_state: 包含 promises 和 exec_promises（exec 后生效）
-    // Use fallible try_clone to avoid OOM panic (regression)
+    // Use fallible try_clone to avoid OOM panic (R161-3 regression)
     child.seccomp_state = parent
         .seccomp_state
         .try_clone()
@@ -1284,7 +1284,7 @@ fn fork_prepare_child_state(
     child.active_wait_seq.store(0, Ordering::Relaxed);
     child.context.rax = 0;
 
-    // R180-19 PREPARE: reserve the exact resources represented by the
+    // PREPARE: reserve the exact resources represented by the
     // already-built child state.  The RAII guard rolls both controllers back
     // on root-frame, KPTI, or COW-plan failure; after this point there is no
     // unguarded charge and no mismatch between the cloned MmState and its
@@ -1325,8 +1325,8 @@ fn fork_inner(
     parent_root: usize,
     child_credentials: crate::process::Credentials,
 ) -> Result<(), ForkError> {
-    // Reject fork while any mmap/munmap operation is in-flight.
-    // D3-ARC-MM-SHARED: mmap_regions now lives inside MmState behind parent.mm.
+    // Reject fork() while any mmap/munmap operation is in-flight.
+    // mmap_regions now lives inside MmState behind parent.mm.
     // Lock ordering: Process (held) → MmState — never reverse.
     let _mm_fork_reservation = ForkMmReservation::acquire(Arc::clone(&parent.mm))?;
     let PreparedForkState {
@@ -1398,8 +1398,8 @@ fn cleanup_partial_child(child_pid: ProcessId) {
     use crate::process::PROCESS_TABLE;
 
     // 预先收集需要释放的资源，避免长时间持有 PROCESS_TABLE 锁
-    // G.1: Also extract watchdog handle for unregistration
-    // H.0.9: Also extract PID namespace chain for detachment outside lock
+    // Also extract watchdog handle for unregistration
+    // Also extract PID namespace chain for detachment outside lock
     let (
         kstack,
         addr_space,
@@ -1422,7 +1422,7 @@ fn cleanup_partial_child(child_pid: ProcessId) {
             if let Some(process) = slot.take() {
                 crate::process::note_process_table_remove_locked();
                 let mut proc = process.lock();
-                // GAP-5 slice 3: take the table contents under its own lock.
+                // Take the table contents under its own lock.
                 let extracted_fds = core::mem::replace(
                     &mut proc.files.lock().fd_table,
                     AdmittedMap::new(HeapClass::CoreProcess),
@@ -1442,10 +1442,10 @@ fn cleanup_partial_child(child_pid: ProcessId) {
                         None
                     },
                     proc.memory_space,
-                    proc.user_memory_space, // H.3 KPTI: capture for cleanup
-                    // G.1: Take watchdog handle to unregister outside lock
+                    proc.user_memory_space, // KPTI: capture for cleanup
+                    // Take watchdog handle to unregister outside lock
                     proc.watchdog_handle.take(),
-                    // H.0.9: Capture PID namespace chain for detachment outside lock.
+                    // Capture PID namespace chain for detachment outside lock.
                     // create_process() calls assign_pid_chain(), so the chain is populated
                     // even for partially-constructed children. Without detachment, the
                     // namespace PID slots leak and are never reclaimed.
@@ -1459,7 +1459,7 @@ fn cleanup_partial_child(child_pid: ProcessId) {
                     // Take the fd_table OUT so FileDescriptor
                     // destructors run explicitly after PROCESS_TABLE is released.
                     extracted_fds,
-                    // RF180-16 defense-in-depth: retain the whole PCB across the
+                    // defense-in-depth: retain the whole PCB across the
                     // table unlock. Process field destructors include namespace
                     // Arcs whose final Drop may take lifecycle/parent locks; PID
                     // publication takes those locks before PROCESS_TABLE, so the
@@ -1497,7 +1497,7 @@ fn cleanup_partial_child(child_pid: ProcessId) {
     // the PROCESS_TABLE guard and be destroyed only after the global lock drops.
     drop(retired_process_table);
 
-    // G.1 Observability: Unregister watchdog before releasing other resources
+    // Observability: Unregister watchdog before releasing other resources
     // This prevents false hung-task alerts for the partially-created process
     if let Some(handle) = watchdog_handle {
         if unregister_watchdog(&handle).is_err() {
@@ -1505,7 +1505,7 @@ fn cleanup_partial_child(child_pid: ProcessId) {
         }
     }
 
-    // H.0.9: Detach PID namespace chain to reclaim namespace PID slots.
+    // Detach PID namespace chain to reclaim namespace PID slots.
     // Must be done outside PROCESS_TABLE lock to avoid lock ordering violation.
     if !pid_ns_chain.is_empty() {
         crate::pid_namespace::detach_pid_chain(&pid_ns_chain, child_pid);
@@ -1515,7 +1515,7 @@ fn cleanup_partial_child(child_pid: ProcessId) {
     if let Some((stack_base, stack_phys, permit)) = kstack {
         free_kernel_stack(child_pid, stack_base, stack_phys, permit);
     }
-    // H.3 KPTI: Free user PML4 root BEFORE kernel PML4.
+    // KPTI: Free user PML4 root BEFORE kernel PML4.
     // User-half entries are shared pointers into the kernel PML4's sub-tables,
     // so the root must be deallocated before those sub-tables are freed.
     if user_addr_space != 0 {
@@ -1551,7 +1551,7 @@ fn cleanup_partial_child(child_pid: ProcessId) {
 /// 2. **预分配阶段**：预分配所有中间页表帧（若失败，父进程未被修改）
 /// 3. **应用阶段**：使用预分配帧应用所有 COW 修改（保证不会失败）
 ///
-/// # FIX: Cross-CPU Serialization
+/// # R67-6 FIX: Cross-CPU Serialization
 ///
 /// Acquires the global page table lock (PT_LOCK) to prevent concurrent
 /// mmap/munmap/pagefault operations from racing with COW setup. This ensures
@@ -1593,7 +1593,7 @@ unsafe fn copy_page_table_cow_with_shared_and_pool(
     shared_ranges: &[(usize, usize)],
     table_pool: &mut CowTableFramePool,
 ) -> Result<usize, ForkError> {
-    // R67-6 + Issue #109 §1.1: Hold only the parent address space's PT lock shard
+    // + Issue #109 §1.1: Hold only the parent address space's PT lock shard
     // during COW cloning so unrelated processes fork concurrently. The child PML4
     // is unpublished until this function returns. High-half PML4[256..512] copy
     // briefly nests KERNEL_PT_LOCK (strict order: AS_PT_LOCKS -> KERNEL_PT_LOCK).
@@ -1665,7 +1665,7 @@ unsafe fn copy_page_table_cow_with_shared_and_pool(
             );
         }
 
-        // R180-19 PREPARE: single-pass child tree build without modifying the
+        // PREPARE: single-pass child tree build without modifying the
         // parent. Every private intermediate table frame is recorded in the
         // inline-backed rollback ledger before descending; any allocation error
         // clears child PML4[0..256] and returns all private frames cleanly.
@@ -1691,7 +1691,7 @@ unsafe fn copy_page_table_cow_with_shared_and_pool(
             table_frames.len()
         );
 
-        // R180-19 PREPARE: KPTI construction used to happen after parent PTEs
+        // PREPARE: KPTI construction used to happen after parent PTEs
         // were committed.  Build it over the unpublished child tree now, reusing
         // the same pre-zeroed `table_pool` so `fork()` needs only one PCP batch pop.
         // Any failure clears the child root and returns every private table frame;
@@ -1724,7 +1724,7 @@ unsafe fn copy_page_table_cow_with_shared_and_pool(
         #[cfg(debug_assertions)]
         kprintln!("[FORKDIAG] FD7 refs-staged");
 
-        // R180-19 COMMIT: no allocation or fallible operation remains.  Parent
+        // COMMIT: no allocation or fallible operation remains.  Parent
         // leaves are changed from their locked plan in one bounded pass.
         unsafe {
             commit_parent_cow(&plan);
@@ -1766,7 +1766,7 @@ unsafe fn copy_page_table_cow_with_shared_and_pool(
 ///
 /// 当进程尝试写入COW页时调用
 ///
-/// # FIX: remove the redundant global lock; classify the outcome exactly
+/// # R186-10 FIX: remove the redundant global lock; classify the outcome exactly
 ///
 /// Two defects were fixed here.
 ///
@@ -1849,7 +1849,7 @@ pub enum CowFaultFailure {
 #[cfg(feature = "syscall_test")]
 #[path = "cow_test.rs"]
 pub(crate) mod cow_test;
-// ST-K2-P2 race oracles, likewise absent from production kernels.
+// race oracles, likewise absent from production kernels.
 #[cfg(feature = "syscall_test")]
 #[path = "shared_fault_test.rs"]
 pub mod shared_fault_test;
@@ -1873,7 +1873,7 @@ pub unsafe fn handle_cow_page_fault(pid: ProcessId, fault_addr: usize) -> CowFau
     // 使用基于当前 CR3 的页表管理器，确保操作正确的地址空间
     let mut frame_alloc = FrameAllocator::new();
 
-    // Non-blocking acquisition (see the deadlock rationale above).
+    // non-blocking acquisition (see the deadlock rationale above).
     // `None` means PT_LOCK is contended, which is transient and retryable — it is
     // NOT a property of the faulting page and must never terminate the task.
     let outcome = try_with_current_manager(VirtAddr::new(0), |manager| -> CowFaultResult {
@@ -1910,7 +1910,7 @@ pub unsafe fn handle_cow_page_fault(pid: ProcessId, fault_addr: usize) -> CowFau
             }
         }
 
-        // R180-19 defense in depth: a failed/denied fork (and the ordinary
+        // defense in depth: a failed/denied fork (and the ordinary
         // "child exited first" case) can leave this process as the sole COW
         // owner.  Requiring a fresh frame in that state turns recoverable memory
         // pressure into SIGSEGV.  Atomically consume refcount==1 and restore
@@ -2000,7 +2000,7 @@ pub unsafe fn handle_cow_page_fault(pid: ProcessId, fault_addr: usize) -> CowFau
             return CowFaultResult::Fatal(CowFaultFailure::MappingFailed);
         }
 
-        // H-35 & R68-4 FIX: Flush TLB on ALL CPUs to ensure the new writable mapping is effective.
+        // Flush TLB on ALL CPUs to ensure the new writable mapping is effective.
         //
         // On SMP, other CPUs in the same address space may have the old COW (read-only) TLB
         // entry cached. Without cross-CPU shootdown, they would continue to trigger COW faults
@@ -2008,7 +2008,7 @@ pub unsafe fn handle_cow_page_fault(pid: ProcessId, fault_addr: usize) -> CowFau
         mm::flush_current_as_page(virt);
 
         // 减少原页引用计数
-        // R114-3 FIX (Codex review): Use page-aligned frame address for refcount key,
+        // Use page-aligned frame address for refcount key,
         // not the offset-adjusted `old_phys`. `translate_with_flags()` returns
         // `frame.start_address() + offset`, but refcount keys are page-aligned
         // (staged transactionally by `PhysicalPageRefCount::stage_clone_refs` in fork).
@@ -2090,12 +2090,12 @@ pub enum SharedFaultResult {
     Busy,
     NotShared,
     Fatal(CowFaultFailure),
-    /// ST-K2-P2(a): the named lock is held by the context this fault
+    /// The named lock is held by the context this fault
     /// interrupted on the same CPU. Retrying could never succeed.
     Reentry(SharedFaultLock),
 }
 
-/// ST-K2-P2(a): the locks `handle_shared_page_fault` try-locks before
+/// The locks `handle_shared_page_fault` try-locks before
 /// `PT_LOCK`, each of which records its holding CPU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SharedFaultLock {
@@ -2223,7 +2223,7 @@ unsafe impl x86_64::structures::paging::FrameAllocator<Size4KiB> for SharedFault
 /// complete; every lower lock is try-only so contention returns `Busy` and the
 /// faulting instruction is retried by the exception path. A failed try-lock of
 /// `PROCESS_TABLE`, the PCB or `MmState` that this CPU itself holds returns
-/// `Reentry` instead (ST-K2-P2(a)).
+/// `Reentry` instead.
 /// Unified non-present demand page-fault resolver for Ring-3 and guarded
 /// usercopy faults: acquires `PROCESS_TABLE`, PCB, `Cr3`, and `MmState` ONCE,
 /// checking shared-anonymous regions first (O(1) skip when empty) and then
@@ -3755,7 +3755,7 @@ struct LeafUpdate {
     /// Exact delta already staged in PAGE_REF_COUNT. Zero until
     /// staging succeeds; used to transactionally unwind a failed prefix.
     ref_delta: u32,
-    /// Shared-anonymous leaves retain their writable flags in both
+    /// shared-anonymous leaves retain their writable flags in both
     /// address spaces and use a mapping-reference increment instead of COW.
     shared: bool,
 }
@@ -4226,7 +4226,7 @@ fn clone_leaf_pt(
     Ok(())
 }
 
-/// R180-19 PREPARE: single-pass child page-table tree construction without
+/// PREPARE: single-pass child page-table tree construction without
 /// touching any parent PTE. Uses 8x-u64 (64-byte cache-line) zero-skipping,
 /// 2 MiB `shared_ranges` pruning at level 2, specialized leaf-PT cloning, and
 /// pre-zeroed order-0 table frames (Buddy Invariant S2). On any allocation
@@ -4357,7 +4357,7 @@ fn cloned_leaf_flags(planned: &LeafUpdate) -> PageTableFlags {
     let mut flags = planned.original_flags;
 
     if flags.contains(PageTableFlags::USER_ACCESSIBLE) {
-        // Shared-anonymous leaves stay writable (when the original
+        // shared-anonymous leaves stay writable (when the original
         // mapping was writable) in both address spaces. They use the plain
         // PAGE_REF_COUNT mapping reference path and must never acquire either
         // software COW marker during child construction.
@@ -4384,7 +4384,7 @@ fn build_child_leaf(child_entry: &mut PageTableEntry, planned: &LeafUpdate) {
     child_entry.set_addr(planned.phys_addr, cloned_leaf_flags(planned));
 }
 
-/// R180-19 COMMIT: apply all parent COW protections from the PT_LOCK-stable
+/// COMMIT: apply all parent COW protections from the PT_LOCK-stable
 /// plan.  The caller has already staged exact refcounts and owns every child
 /// resource; this pass performs no allocation and has no failure branch.
 unsafe fn commit_parent_cow(plan: &CowClonePlan) {
@@ -4459,7 +4459,7 @@ fn apply_leaf(
 /// Boot-time RF178-31 regression probes. These use one local atomic slot and
 /// never perturb the production COW table.
 pub fn run_cow_refcount_self_test() {
-    // Unique-owner recovery must be allocation-free and exact.
+    // unique-owner recovery must be allocation-free and exact.
     let unique = AtomicU32::new(1);
     assert_eq!(
         PhysicalPageRefCount::claim_unique_slot(&unique),
@@ -4688,7 +4688,7 @@ pub fn run_cow_refcount_self_test() {
         ref_delta: 2,
         shared: false,
     };
-    // R180-19 PREPARE must construct the child view without touching parent
+    // PREPARE must construct the child view without touching parent
     // flags; only the explicit commit helper may add the parent's COW marker.
     build_child_leaf(&mut readonly_child, &readonly_plan);
     assert!(!readonly_parent.flags().contains(cow_readonly_flag()));
@@ -4716,7 +4716,7 @@ pub fn run_cow_refcount_self_test() {
     assert!(refork_child.flags().contains(cow_flag()));
     assert!(!refork_parent.flags().contains(cow_readonly_flag()));
     assert!(!refork_child.flags().contains(cow_readonly_flag()));
-    // ST-K2-P2 verification: exercise the real region Drop path with one
+    // verification: exercise the real region Drop path with one
     // managed frame. The PTE reference is released first; Drop must consume
     // the final region pin, refund its cgroup DATA charge, and return exactly
     // one frame to the buddy. This does not claim allocator-address reuse.
@@ -5002,7 +5002,7 @@ unsafe fn debug_assert_table_zeroed(frame: PhysFrame) {
     let _ = frame;
 }
 
-/// Private-frame rollback ledger for fresh address spaces.
+/// private-frame rollback ledger for fresh address spaces.
 /// The constructor allocates at most root + PDPT + PD + PT (the `PML4[0]`
 /// skeleton); the copied higher-half entries are shared and never freed here.
 struct FreshSpaceGuard {
@@ -5082,7 +5082,7 @@ pub fn create_fresh_address_space() -> Result<(PhysFrame<Size4KiB>, usize), Fork
     }
 
     // 获取当前页表根（复制内核映射）
-    // Use the immutable boot CR3 template for fresh address
+    // use the immutable boot CR3 template for fresh address
     // spaces. Cloning the active user CR3 during exec can import private old
     // image tables as stale supervisor-only aliases.
     let (current_frame, _) = crate::process::boot_cr3_template();
@@ -5094,14 +5094,14 @@ pub fn create_fresh_address_space() -> Result<(PhysFrame<Size4KiB>, usize), Fork
         let current_pml4 = phys_to_virt_table(current_frame.start_address());
         let new_pml4 = phys_to_virt_table(new_pml4_frame.start_address());
 
-        // D0-ISO-1 Approach A: PML4[0] gets a private, empty
+        // Approach A: PML4[0] gets a private, empty
         // skeleton down to the ELF window's page table; the boot identity map
         // of physical 0-4 GiB is not copied into user address spaces.
         build_user_low_skeleton(new_pml4, &mut frame_alloc, &mut construction_guard)?;
 
         // 复制内核高半区映射（索引 256-511）
         // 这些映射在所有进程间共享
-        // R94-5 + Issue #109 §1.1 (H4): snapshot shared high-half under KERNEL_PT_LOCK
+        // + Issue #109 §1.1 (H4): snapshot shared high-half under KERNEL_PT_LOCK
         // and explicitly clear USER_ACCESSIBLE on kernel high-half entries.
         with_kernel_pt_lock(|| {
             for i in 256..512 {
@@ -5250,7 +5250,7 @@ fn try_get_shared_kpti_island_pdpt(
     Ok(Some(island_frame))
 }
 
-/// H.3 KPTI: Create a user-mode PML4 root for KPTI dual page tables.
+/// KPTI: Create a user-mode PML4 root for KPTI dual page tables.
 ///
 /// The user PML4 provides the address space visible under the user CR3:
 /// - **User half (PML4[0..255])**: Shares the same sub-table pointers as the
@@ -5482,7 +5482,7 @@ pub(crate) fn kernel_stack_pdpt_entry_ready(entry: &PageTableEntry) -> bool {
         && mm::page_table::page_table_frame_address_valid(entry.addr().as_u64())
 }
 
-/// H.3 KPTI: Free a user PML4 root created by `create_kpti_user_pml4()`.
+/// KPTI: Free a user PML4 root created by `create_kpti_user_pml4()`.
 ///
 /// Deallocates the root PML4 frame and its dedicated entry-island PDPT frame.
 /// User-half entries (PML4[0..255]) are shared pointers into the kernel PML4's
@@ -5584,7 +5584,7 @@ pub fn free_kpti_user_pml4(user_memory_space: usize) {
     }
 }
 
-/// D0-ISO-1 Approach A: give a fresh user address space a
+/// Approach A: give a fresh user address space a
 /// private, empty skeleton for PML4[0]: PDPT, PDPT[0]'s PD and the empty page
 /// table at PD[2], the ELF window at 4-6 MiB. Every entry is P|W|U (the leaf
 /// decides access) and nothing is shared with the kernel.

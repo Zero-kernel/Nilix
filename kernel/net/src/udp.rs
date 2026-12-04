@@ -1,4 +1,4 @@
-//! UDP (User Datagram Protocol) for Zero-OS
+//! UDP (User Datagram Protocol) for Zero-OS (Phase D.2)
 //!
 //! This module provides RFC 768 compliant UDP implementation with security-first design.
 //!

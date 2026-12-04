@@ -1,4 +1,4 @@
-//! The hint that lets a work-stealing scan skip a ready queue
+//! C3 (#90): the hint that lets a work-stealing scan skip a ready queue
 //! without taking its lock.
 //!
 //! A ready queue holds every task placed on its CPU, in every state, so its
@@ -14,7 +14,7 @@
 //!
 //! "Seen" is kept per scanning CPU, not per queue. A queue can hold a Ready
 //! task that only CPU 3 may run; CPU 5 finding nothing there for itself says
-//! nothing about CPU 3 (F11).
+//! nothing about CPU 3 (GAP-6 F11).
 //!
 //! # Why no publication is missed
 //!

@@ -68,7 +68,7 @@ static mut BSP_DOUBLE_FAULT_STACK: AlignedStack<DOUBLE_FAULT_STACK_SIZE> =
 /// BSP NMI IST stack
 static mut BSP_NMI_STACK: AlignedStack<NMI_STACK_SIZE> = AlignedStack([0; NMI_STACK_SIZE]);
 
-/// Per-AP dedicated double-fault IST stacks. Without these,
+/// Per-AP dedicated double-fault IST stacks.  Without these,
 /// APs reuse their kernel stack for #DF handling, so a stack overflow
 /// triggers #PF → #DF on the same corrupted stack → triple fault.
 /// Uses AlignedStack to guarantee 16-byte alignment for x86-interrupt ABI.

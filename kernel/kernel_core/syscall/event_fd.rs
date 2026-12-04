@@ -662,7 +662,7 @@ pub(super) fn sys_pidfd_getfd(pidfd: i32, targetfd: i32, flags: u32) -> SyscallR
         Ok((same_group, target_ctx, snap, dac_ok))
     };
 
-    // Snapshot target state + credentials for PTRACE_MODE_ATTACH_REALCREDS + LSM.
+    // Phase 1: Snapshot target state + credentials for PTRACE_MODE_ATTACH_REALCREDS + LSM.
     let (same_group, target_ctx, snap1, dac_allowed) = {
         let t = target_arc.lock();
         capture_target_auth(&t)?
@@ -672,14 +672,14 @@ pub(super) fn sys_pidfd_getfd(pidfd: i32, targetfd: i32, flags: u32) -> SyscallR
         return Err(SyscallError::EPERM);
     }
 
-    // Mandatory LSM mediation (PTRACE_MODE_ATTACH): always outside PCB locks.
+    // Mandatory LSM mediation (R191-3 / PTRACE_MODE_ATTACH): always outside PCB locks.
     let tracer_ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
     if !same_group {
         lsm::hook_ptrace(&tracer_ctx, &target_ctx, lsm::ptrace_op::ATTACH)
             .map_err(lsm_error_to_syscall)?;
     }
 
-    // Re-verify credentials/mm/dumpable (TOCTOU fix), enforce
+    // Phase 2: Re-verify credentials/mm/dumpable (P0-3 TOCTOU fix), enforce
     // CapFlags::NOXFER, and clone a detached FileDescriptor + CapEntry.
     let (detached, cap_entry_opt, delegate_cid) = {
         let t = target_arc.lock();
@@ -736,7 +736,7 @@ pub(super) fn sys_pidfd_getfd(pidfd: i32, targetfd: i32, flags: u32) -> SyscallR
         }
     }
 
-    // Preflight caller's O_CLOEXEC FD slot + optional capability reservation.
+    // Phase 3: Preflight caller's O_CLOEXEC FD slot + optional capability reservation.
     let fd_res = match FdPublicationReservation::try_new(caller_process.clone(), true) {
         Ok(r) => r,
         Err(e) => {

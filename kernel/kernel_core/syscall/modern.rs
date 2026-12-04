@@ -1,4 +1,4 @@
-//! Syscall family module: `modern` (`membarrier(2)` and `rseq(2)`).
+//! Syscall family module: `modern` (`membarrier(2)` and `rseq(2)`, N4.4).
 //!
 //! Implements Linux x86-64 modern concurrency primitives:
 //! - `membarrier(324)`: per-MM expedited/sync-core registration and cross-CPU

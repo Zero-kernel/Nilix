@@ -219,7 +219,7 @@ impl Shell {
                 // uncharges) and yield to any Ready user process before
                 // halting until the next interrupt.
                 kernel_core::reschedule_if_needed();
-                // GAP-5 G8: a task that exits or is killed while another is
+                // G8: a task that exits or is killed while another is
                 // Ready hands the CPU back here with need_resched set; loop to
                 // the drain and that task at once instead of waiting a tick.
                 // C3 repair 3: the check and the halt are now atomic (as on
@@ -459,7 +459,7 @@ impl Shell {
     }
 
     fn cmd_uptime(&self) {
-        // U53-4 FIX: TSC frequency is hardware/VM dependent.  The timer
+        // TSC frequency is hardware/VM dependent.  The timer
         // subsystem's tick counter is calibrated by the interrupt source and
         // is defined in milliseconds, so it is the stable uptime clock.
         let seconds = kernel_core::time::get_ticks() / 1000;

@@ -26,13 +26,13 @@
 //! - Type alignment requirements
 //! - Overflow-safe arithmetic
 //!
-//! # SMAP Guard Nesting (S-5 fix)
+//! # SMAP Guard Nesting
 //!
 //! UserAccessGuard supports nesting via a depth counter. Only the outermost
 //! guard executes STAC/CLAC, preventing premature SMAP re-enablement when
 //! guards are nested (e.g., copy_user_str_array calling copy_user_cstring).
 //!
-//! # PID Binding (H-36 fix)
+//! # PID Binding
 //!
 //! Usercopy state is bound to the owning process PID to prevent cross-process
 //! false positive fault detection in future SMP scenarios.
@@ -49,7 +49,7 @@ use core::sync::atomic::{compiler_fence, AtomicBool, AtomicUsize, Ordering};
 use cpu_local::current_cpu_id;
 
 // ============================================================================
-// H-26 FIX: Exception-table assisted user accesses (x86_64)
+// Exception-table assisted user accesses (x86_64)
 // ============================================================================
 //
 // x86 has variable-length instructions, so on a fault we can't reliably advance RIP.
@@ -261,7 +261,7 @@ __zero_os_usercopy_put_u64x4:
 .Lex_put_u64x4_r3: .long .Lput_u64x4_fixup - .Lex_put_u64x4_r3
     .popsection
 
-    // Fault-tolerant atomic compare-and-exchange of one aligned
+    // fault-tolerant atomic compare-and-exchange of one aligned
     // user u32.  Arguments are (addr=rdi, expected=rsi, desired=rdx).  The
     // low 32 bits of the return value contain the value observed by cmpxchg;
     // bit 32 is set only when the user access faulted.  This lets robust-futex
@@ -470,7 +470,7 @@ extern "C" {
     /// Returns 0 on complete copy, or remaining uncopied byte count (> 0) on fault.
     fn __zero_os_usercopy_copy_bytes(dst: *mut u8, src: *const u8, len: usize) -> usize;
 
-    /// Fast small-buffer copy (1..=256 bytes) avoiding `rep movsb` startup.
+    /// Perf Phase 6: Fast small-buffer copy (1..=256 bytes) avoiding `rep movsb` startup.
     /// Returns 0 on success, 1 on fault.
     fn __zero_os_usercopy_copy_small(dst: *mut u8, src: *const u8, len: usize) -> u32;
 
@@ -506,7 +506,7 @@ pub fn verify_nofault_bindings() {
     klog_always!("TD-USERCOPY-1: runtime nofault bindings verified");
 }
 
-/// H-26 FIX: Exception-safe byte read from user space
+/// Exception-safe byte read from user space
 #[inline(always)]
 unsafe fn copy_byte_from_user(dst: *mut u8, src: *const u8) -> Result<(), ()> {
     if __zero_os_usercopy_get_u8(dst, src) == 0 {
@@ -540,7 +540,7 @@ pub fn smap_enabled_cached() -> bool {
 /// Each CPU maintains its own copy state via CpuLocal<T>, ensuring that
 /// concurrent user copies on different CPUs do not interfere with each other.
 ///
-/// H-26 FIX: Removed the `faulted` flag. Exception table fixups now handle
+/// Removed the `faulted` flag. Exception table fixups now handle
 /// fault recovery directly in the assembly helpers.
 /// Issue #109 §4.2: Removed write-only `remaining` field and downgraded per-CPU
 /// stores from `SeqCst` (`LOCK XCHG`) to `Relaxed` payload + `Release`/`Acquire`
@@ -560,7 +560,7 @@ const USERCOPY_SMALL_FAST_MAX: usize = 256;
 struct UserCopyState {
     /// True if currently executing a user copy operation
     active: AtomicBool,
-    /// GAP-5 PI parity (review D2-1): the active access must not have its
+    /// PI parity (review D2-1): the active access must not have its
     /// fault resolved (Linux `pagefault_disable`); see [`nofault_usercopy_fault`].
     nofault: AtomicBool,
     /// PID that owns the active user copy (0 = none/kernel)
@@ -621,7 +621,7 @@ pub fn force_init_usercopy_locals() {}
 
 /// Combined SMAP + per-CPU fault-tracking scope for hot usercopy paths.
 ///
-///
+/// Perf Phase 6:
 /// - `enter_fast`: used for small copies (`<= 256` bytes), C-string scans, and
 ///   atomic scalar loads/stores. Executes `STAC` / `CLAC` WITHOUT `pushfq` /
 ///   `cli` / `sti`, matching Linux x86-64 `user_access_begin`/`user_access_end`.
@@ -795,7 +795,7 @@ fn current_pid_raw() -> usize {
 /// temporarily allow kernel access to user pages, and CLAC (Clear AC flag)
 /// on drop to restore protection.
 ///
-/// # Nesting Support (S-5 fix)
+/// # Nesting Support
 ///
 /// This guard supports nesting: only the outermost guard executes STAC/CLAC.
 /// Nested guards simply increment/decrement a depth counter without affecting
@@ -831,7 +831,7 @@ impl UserAccessGuard {
     /// - First guard (depth 0→1): Disables interrupts, executes STAC to disable SMAP
     /// - Nested guards (depth >1): Only increments counter, no STAC/interrupt change
     ///
-    /// # Fix
+    /// # R25-10 Fix
     ///
     /// Interrupts are disabled before STAC to prevent interrupt handlers from
     /// running with AC=1 (user access allowed).
@@ -943,7 +943,7 @@ impl Drop for UserAccessGuard {
     /// - Outermost guard (depth 1→0): Executes CLAC to re-enable SMAP, restores interrupts
     /// - Inner guards (depth >1): Only decrements counter, no CLAC/interrupt change
     ///
-    /// # Fix
+    /// # R25-10 Fix
     ///
     /// Interrupts are restored after CLAC to maintain the interrupt-disabled window
     /// around the AC=1 period.
@@ -1012,7 +1012,7 @@ impl Drop for UserAccessGuard {
 
 /// Check if a user copy is currently in progress for the current process
 ///
-/// # PID Binding (H-36 fix)
+/// # PID Binding
 ///
 /// Returns true only if:
 /// 1. A usercopy is active, AND
@@ -1031,7 +1031,7 @@ pub fn is_in_usercopy() -> bool {
     s.active.load(Ordering::Acquire) && s.pid.load(Ordering::Relaxed) == pid
 }
 
-// H-26 FIX: Removed set_usercopy_fault() and check_and_clear_fault()
+// Removed set_usercopy_fault() and check_and_clear_fault()
 // Exception table fixups now handle fault recovery directly in assembly helpers.
 
 /// RAII guard for user copy state with PID binding
@@ -1060,7 +1060,7 @@ impl UserCopyGuard {
             s.start.store(buffer_start, Ordering::Relaxed);
             s.end
                 .store(buffer_start.saturating_add(len), Ordering::Relaxed);
-            // GAP-5 PI review D2-1: faults resolve unless the helper opts out.
+            // PI review D2-1: faults resolve unless the helper opts out.
             s.nofault.store(nofault, Ordering::Relaxed);
             s.active.store(true, Ordering::Release);
         });
@@ -1076,7 +1076,7 @@ impl Drop for UserCopyGuard {
         let current_cpu = current_cpu_id();
 
         // Detect CPU migration and perform best-effort cleanup instead
-        // of panicking. Follows the same pattern as UserAccessGuard.
+        // of panicking.  Follows the same pattern as UserAccessGuard.
         if current_cpu != self.cpu_id {
             let s = percpu_usercopy_slot(self.cpu_id);
             let cleared =
@@ -1179,7 +1179,7 @@ fn is_aligned(ptr: usize, align: usize) -> bool {
 /// address. This allows validation of pointer-only operations where no
 /// actual memory access will occur.
 ///
-/// # FIX: Minimum Address Check
+/// # R65-11 FIX: Minimum Address Check
 ///
 /// Rejects pointers below MMAP_MIN_ADDR to prevent NULL dereference
 /// exploitation attacks.
@@ -1230,7 +1230,7 @@ fn is_user_address_space_active(active_cr3: u64, boot_cr3: u64) -> bool {
 
 /// Issue #109 §4.2 (Invariant S2): O(1) fail-closed non-boot-CR3 guard.
 ///
-/// D0-ISO-1 Approach A removed all lower-half supervisor mappings from user
+/// Approach A removed all lower-half supervisor mappings from user
 /// address spaces (verified by `PageTableManager` guards, `mitigation_probe`,
 /// and Ring-3 `test_identity_map_boundary`), and `CR0.WP=1` is enforced on BSP
 /// and every AP. Refusing `boot_cr3` (and untracked CR3 `0`) before
@@ -1368,7 +1368,7 @@ pub fn copy_to_user_addr(dst: UserAddr, src: &[u8]) -> Result<(), ()> {
     copy_to_user_safe(dst.as_mut_ptr(), src)
 }
 
-/// Fault-tolerant, atomic-width futex-word read.
+/// fault-tolerant, atomic-width futex-word read.
 ///
 /// The aligned x86 dword load is a single-copy atomic observation. This helper
 /// performs no page-table lookup and takes no blocking lock, so callers may use
@@ -1377,7 +1377,7 @@ pub fn read_user_u32_atomic(src: UserAddr) -> Result<u32, ()> {
     read_user_u32_atomic_inner(src, false)
 }
 
-/// GAP-5 PI parity (review D2-1): [`read_user_u32_atomic`] whose fault is
+/// PI parity (review D2-1): [`read_user_u32_atomic`] whose fault is
 /// never resolved (Linux `pagefault_disable` around `get_futex_value_locked`).
 /// A futex holding its bucket lock, or `FUTEX_TABLE`, must not run the
 /// copy-on-write or demand-fault paths (PT_LOCK, frame allocation, TLB
@@ -1408,7 +1408,7 @@ fn read_user_u32_atomic_inner(src: UserAddr, nofault: bool) -> Result<u32, ()> {
     }
 }
 
-/// Fault-tolerant, atomic-width robust-list pointer read.
+/// fault-tolerant, atomic-width robust-list pointer read.
 ///
 /// Robust-list pointers and the futex offset are 64-bit fields on x86_64.  A
 /// single aligned load is required here for the same reason as the u32 futex
@@ -1435,7 +1435,7 @@ pub fn read_user_u64_atomic(src: UserAddr) -> Result<u64, ()> {
     }
 }
 
-/// Fault-tolerant atomic compare-and-exchange of a user futex word.
+/// fault-tolerant atomic compare-and-exchange of a user futex word.
 ///
 /// `Ok(true)` means the word was replaced, `Ok(false)` means another thread
 /// changed it before the exchange, and `Err(())` means the address faulted or
@@ -1445,7 +1445,7 @@ pub fn compare_exchange_user_u32(dst: UserAddr, expected: u32, desired: u32) -> 
     compare_exchange_user_u32_inner(dst, expected, desired, false)
 }
 
-/// GAP-5 PI parity (review D2-1): [`compare_exchange_user_u32`] whose fault
+/// PI parity (review D2-1): [`compare_exchange_user_u32`] whose fault
 /// (a copy-on-write word, a page not present) is never resolved, for use under
 /// a futex lock (Linux `cmpxchg_futex_value_locked`). `Err(())` on any fault;
 /// see [`read_user_u32_atomic_nofault`].
@@ -1536,7 +1536,7 @@ pub fn fault_in_user_page(addr: UserAddr, write: bool) -> Result<(), ()> {
 /// instead of panicking. It copies one byte at a time to ensure
 /// we can detect faults at any point.
 ///
-/// # FIX: Chunked Copy
+/// # R65-10 FIX: Chunked Copy
 ///
 /// For large buffers, copy in USERCOPY_CHUNK_SIZE chunks and briefly
 /// re-enable interrupts between chunks. This prevents timer starvation
@@ -1570,7 +1570,7 @@ pub fn copy_from_user_safe(dst: &mut [u8], src: *const u8) -> Result<(), ()> {
         return Err(());
     }
 
-    // Zero-CLI fast paths for small copies (<= 256 bytes),
+    // Perf Phase 6: Zero-CLI fast paths for small copies (<= 256 bytes),
     // avoiding `pushfq`/`cli`/`sti`, `CpuLocal` indirection, and `rep movsb` startup.
     if len <= USERCOPY_SMALL_FAST_MAX {
         let _scope = UserCopyScope::enter_fast(src_base, len, false).ok_or(())?;
@@ -1812,7 +1812,7 @@ pub fn check_empty_path_and_copy_to_user_on_cpu(
 
 /// Fault-tolerant copy from kernel buffer to user space
 ///
-/// # FIX: Chunked Copy
+/// # R65-10 FIX: Chunked Copy
 ///
 /// For large buffers, copy in USERCOPY_CHUNK_SIZE chunks and briefly
 /// re-enable interrupts between chunks. This prevents timer starvation
@@ -2118,7 +2118,7 @@ pub fn copy_to_user_u64_opt_triple(
 /// * `true` - Fault was in usercopy range; page_fault_handler may apply exception-table fixup
 /// * `false` - Not a user copy fault, handle normally
 ///
-/// # PID Binding (H-36 fix)
+/// # PID Binding
 ///
 /// Only returns true if the faulting process owns the active usercopy.
 /// This prevents incorrect fault attribution in SMP scenarios.
@@ -2151,7 +2151,7 @@ pub fn try_handle_usercopy_fault(fault_addr: usize) -> bool {
     start != 0 && fault_addr >= start && fault_addr < end
 }
 
-/// GAP-5 PI parity (review D2-1): whether a kernel-mode fault at `fault_addr`
+/// PI parity (review D2-1): whether a kernel-mode fault at `fault_addr`
 /// belongs to this CPU's active no-fault user access
 /// ([`read_user_u32_atomic_nofault`], [`compare_exchange_user_u32_nofault`]).
 /// The page-fault handler then takes the exception-table fixup at once,
@@ -2366,12 +2366,12 @@ pub fn copy_user_cstring(src: *const u8) -> Result<alloc::vec::Vec<u8>, ()> {
     }
     let mut offset = 0usize;
 
-    // Chunked SMAP windows for string copies. Each chunk scopes its
+    // Chunked SMAP windows for string copies.  Each chunk scopes its
     // own UserAccessGuard (STAC/CLAC) and UserCopyGuard (per-CPU fault state).
     // Between chunks, interrupts are re-enabled and per-CPU state is cleared,
     // making task migration safe (same pattern as R109-1 fix for bulk copies).
     //
-    // R181-2 CONTRACT: this chunked copy is NOT an atomic snapshot of user
+    // CONTRACT: this chunked copy is NOT an atomic snapshot of user
     // memory. A concurrent thread that munmap/mmap-races or plain-stores into
     // the source range can make later chunks observe different content than
     // earlier chunks (a "hybrid" string). This is the same contract as Linux
@@ -2415,7 +2415,7 @@ pub fn copy_user_cstring(src: *const u8) -> Result<alloc::vec::Vec<u8>, ()> {
                     _ => return Err(()),
                 };
 
-                // H-26 FIX: Read using exception-safe helper
+                // Read using exception-safe helper
                 let mut byte = 0u8;
                 unsafe { copy_byte_from_user(&mut byte as *mut u8, byte_addr as *const u8) }?;
 
@@ -2875,7 +2875,7 @@ pub fn strncpy_from_user(dst: &mut [u8], src: UserPtr<u8>) -> Result<usize, User
     let dst_ptr = dst.as_mut_ptr();
     let mut offset = 0usize;
 
-    // Chunked SMAP windows for string copies. Each chunk scopes its
+    // Chunked SMAP windows for string copies.  Each chunk scopes its
     // own UserAccessGuard (STAC/CLAC) and UserCopyGuard (per-CPU fault state).
     // Between chunks, interrupts are re-enabled and per-CPU state is cleared,
     // making task migration safe (same pattern as R109-1 fix for bulk copies).
@@ -2898,7 +2898,7 @@ pub fn strncpy_from_user(dst: &mut [u8], src: UserPtr<u8>) -> Result<usize, User
                 _ => return Err(UsercopyError),
             };
 
-            // H-26 FIX: Read using exception-safe helper
+            // Read using exception-safe helper
             unsafe { copy_byte_from_user(dst_ptr.add(i), byte_addr as *const u8) }
                 .map_err(|_| UsercopyError)?;
 

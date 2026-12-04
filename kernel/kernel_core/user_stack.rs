@@ -196,7 +196,7 @@ fn compute_layout(
     creds: &StackCreds,
     execfn: &[u8],
 ) -> Result<LayoutPlan, SyscallError> {
-    // True mapped stack floor (Stack ASLR): `stack_floor` is the
+    // True mapped stack floor (M0-7 + N3.4 Stack ASLR): `stack_floor` is the
     // exact lowest eagerly-mapped stack VA for this exec (clamped to never fall
     // below the architectural guard-exclusive usable floor).
     let stack_base = stack_floor.max(crate::elf_loader::user_stack_usable_floor());
@@ -791,7 +791,7 @@ pub fn run_user_stack_builder_self_test() {
 }
 
 #[cfg(test)]
-mod n4_large_argv_stack_tests {
+mod large_argv_stack_tests {
     use super::*;
     use crate::elf_loader::{compute_eager_stack_window, USER_STACK_EAGER_SIZE, USER_STACK_TOP};
 

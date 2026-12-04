@@ -280,7 +280,7 @@ impl<T> AdmittedVec<T> {
         }
         // Resource admission already succeeded during detached preparation;
         // commit can fail only if the global ledger is corrupt.
-        // FIX: Propagate error instead of panicking kernel (convergence issue #2)
+        // FIX: Propagate error instead of panicking kernel (R186-4 convergence issue #2)
         let replacement_charge = prepared
             .reservation
             .commit()

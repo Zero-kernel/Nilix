@@ -23,7 +23,7 @@
 //! |---------------|------------|--------|
 //! | Spectre v1 | LFENCE barriers | Partial (syscall path) |
 //! | Spectre v2 | IBRS/IBPB/STIBP | Enabled if supported |
-//! | Meltdown | KPTI | Prepared |
+//! | Meltdown | KPTI | Prepared (Phase A.4) |
 //! | SSB (Spectre v4) | SSBD | Enabled if supported |
 //! | RSB underflow | RSB stuffing | Implemented |
 //! | SWAPGS (CVE-2019-1125) | SWAPGS + LFENCE | Implemented in syscall.rs |
@@ -659,7 +659,7 @@ pub fn init() -> Result<MitigationStatus, SpectreError> {
     }
     CACHED_SPEC_CAPS.store(caps, Ordering::Release);
 
-    // P0-B VT-1 FIX: publish the *actual* BSP floor before any Ok/Err return so
+    // Publish the *actual* BSP floor before any Ok/Err return so
     // AP admission can compare against what this boot established — including
     // soft-fail (RetpolineRequired) boots that still continue on the BSP.
     publish_bsp_spectre_floor(&status, ssb_no);

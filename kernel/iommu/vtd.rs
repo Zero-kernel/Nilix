@@ -1447,7 +1447,7 @@ impl VtdUnit {
         core::sync::atomic::fence(Ordering::SeqCst);
         queue.tail = next;
         unsafe { Self::write_reg64(self.reg_base, VTD_REG_IQT, next as u64) };
-        // Head consumption alone is not an invalidation completion.
+        // P3-2-F1: head consumption alone is not an invalidation completion.
         let completed = qi_poll_completion(next, queue.marker, || unsafe {
             (
                 Self::read_reg64(self.reg_base, VTD_REG_IQH),
@@ -1977,7 +1977,7 @@ impl VtdUnit {
             return Err(IommuError::HardwareInitFailed);
         }
 
-        // R169-13 FIX (Layer 2, authoritative DMA-isolation boundary): The
+        // (Layer 2, authoritative DMA-isolation boundary): The
         // domain id is written into the context-entry hi dword
         // (new_translated/new_passthrough below) and into IOTLB/context
         // invalidation commands. It MUST be < THIS unit's hardware-supported
@@ -2641,7 +2641,7 @@ impl VtdUnit {
 
     /// Invalidate context cache for a specific device.
     ///
-    /// R180-15 class extension: CCMD is single-submission like IOTLB. Serialize
+    /// class extension: CCMD is single-submission like IOTLB. Serialize
     /// under `cmd_lock` and drain busy before write so concurrent attach/detach
     /// cannot both observe one ICC completion.
     pub fn invalidate_context_device(&self, device: &PciDeviceId) -> IommuResult<()> {
@@ -2804,7 +2804,7 @@ impl VtdUnit {
         }
         self.translation_enabled.store(true, Ordering::Release);
 
-        // R180-18 defense-in-depth: if IR was previously enabled, re-assert IRES.
+        // defense-in-depth: if IR was previously enabled, re-assert IRES.
         let gsts = unsafe { Self::read_reg32(self.reg_base, VTD_REG_GSTS) };
         let ir_was_desired = ir_guard.is_some();
         if ir_was_desired && (gsts & GSTS_IRES) == 0 {

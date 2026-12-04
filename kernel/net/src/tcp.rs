@@ -1,4 +1,4 @@
-//! TCP (Transmission Control Protocol) for Zero-OS
+//! TCP (Transmission Control Protocol) for Zero-OS (Phase D.2)
 //!
 //! This module provides RFC 793 compliant TCP implementation with security-first design.
 //!
@@ -245,10 +245,10 @@ pub const TCP_FIN_TIMEOUT_MS: u64 = TCP_INITIAL_RTO_MS;
 /// Maximum FIN retransmission attempts before giving up
 pub const TCP_MAX_FIN_RETRIES: u8 = 5;
 
-/// Maximum SYN backlog per listening socket (raised 128 -> 512 for nginx/redis)
+/// Maximum SYN backlog per listening socket (N4.5: raised 128 -> 512 for nginx/redis)
 pub const TCP_MAX_SYN_BACKLOG: usize = 512;
 
-/// Maximum pending connections per listening socket (raised 128 -> 512 for nginx/redis)
+/// Maximum pending connections per listening socket (N4.5: raised 128 -> 512 for nginx/redis)
 pub const TCP_MAX_ACCEPT_BACKLOG: usize = 512;
 
 /// Maximum active TCP connections (all states) to prevent resource exhaustion
@@ -580,7 +580,7 @@ pub struct SackBlock {
 
 /// Allocation-free bounded SACK block collection.
 ///
-/// RF180-41 REVIEW FIX: wire-controlled SACK parsing and scoreboard scratch
+/// REVIEW FIX: wire-controlled SACK parsing and scoreboard scratch
 /// never need heap storage: the TCP option space can encode at most four
 /// blocks. Keeping the exact protocol maximum inline eliminates both retained
 /// and transient attacker-driven allocations.
@@ -862,7 +862,7 @@ impl TcpConnKey {
 /// Provisional SYN-SENT transition committed only after the generated TCP
 /// response has passed egress policy and entered the device queue.
 ///
-/// RF180-41 REVIEW FIX: the receive path may prepare the final ACK or a
+/// REVIEW FIX: the receive path may prepare the final ACK or a
 /// simultaneous-open SYN-ACK, but it must not report `Established`/`SynReceived`
 /// to socket observers while that response can still be dropped. Retransmitted
 /// peer handshakes may safely replace this plain, allocation-free snapshot.
@@ -1003,14 +1003,14 @@ pub struct TcpControlBlock {
     /// Maintained by tcp_send() (increment) and handle_ack() (decrement).
     /// Bounded by `TCP_MAX_SEND_BUFFER_BYTES` to prevent OOM.
     pub send_buffer_bytes: usize,
-    /// J2-6 (per-tenant quotas): per-TCB mirror of how many send bytes
+    /// (Phase J.2 per-tenant quotas): per-TCB mirror of how many send bytes
     /// THIS connection currently has charged to its namespace's aggregate
     /// `per_ns_send_bytes` budget. Kept equal to `send_buffer_bytes` by the
     /// socket layer's reconcile (charge at tcp_send, uncharge via handle_ack). The
     /// teardown path uncharges exactly this amount, so an abruptly-freed TCB
     /// cannot leak per-namespace TX accounting. Init 0; never mutated by tcp.rs.
     pub ns_charged_send_bytes: usize,
-    /// J2-4 (per-tenant quotas): per-TCB mirror of how many recv bytes
+    /// (Phase J.2 per-tenant quotas): per-TCB mirror of how many recv bytes
     /// THIS connection currently has charged to its namespace's aggregate
     /// `per_ns_recv_bytes` budget. The recv footprint is F = recv_buffer.len() +
     /// ooo_bytes; this mirror is kept equal to F by the socket layer's
@@ -1080,7 +1080,7 @@ pub struct TcpSegment {
     pub sacked: bool,
     /// SACK scoreboard: this segment has been marked as lost (RFC 6675)
     pub lost: bool,
-    /// RF180-41 REVIEW FIX: a NewReno/SACK retransmission whose wire-owner
+    /// REVIEW FIX: a NewReno/SACK retransmission whose wire-owner
     /// preparation failed remains explicitly scheduled. Timer/ACK paths retry
     /// it without pretending a transmission occurred or waiting for its RTO.
     pub retransmit_pending: bool,
@@ -1630,7 +1630,7 @@ impl TcpControlBlock {
             return;
         }
 
-        // Clamp blocks to [snd_una, snd_nxt) and normalize to offsets
+        // Phase 1: Clamp blocks to [snd_una, snd_nxt) and normalize to offsets
         // from snd_una so we can sort/merge safely even when sequence numbers wrap.
         let mut rel_blocks = [(0u32, 0u32); TCP_SACK_MAX_BLOCKS];
         let mut rel_len = 0usize;
@@ -1663,7 +1663,7 @@ impl TcpControlBlock {
             return;
         }
 
-        // Sort by left edge, then merge overlapping/adjacent blocks.
+        // Phase 2: Sort by left edge, then merge overlapping/adjacent blocks.
         rel_blocks[..rel_len].sort_by_key(|(l, _)| *l);
 
         let mut merged = [(0u32, 0u32); TCP_SACK_MAX_BLOCKS];
@@ -1683,7 +1683,7 @@ impl TcpControlBlock {
             merged_len += 1;
         }
 
-        // Update highest_sacked (guaranteed <= snd_nxt after clamping).
+        // Phase 3: Update highest_sacked (guaranteed <= snd_nxt after clamping).
         for &(_, r_rel) in &merged[..merged_len] {
             let right = self.snd_una.wrapping_add(r_rel);
             if seq_gt(right, self.highest_sacked) {
@@ -1691,7 +1691,7 @@ impl TcpControlBlock {
             }
         }
 
-        // Single-pass mark of fully-covered TX segments.
+        // Phase 4: Single-pass mark of fully-covered TX segments.
         // Both send_buffer (sorted by seq) and merged blocks (sorted by left)
         // are traversed left-to-right, yielding O(n + m) after the sort.
         let mut bi = 0usize;
@@ -2002,7 +2002,7 @@ pub fn handle_ack(tcb: &mut TcpControlBlock, ack_num: u32, now_ms: u64) -> AckUp
 
     if seq_gt(ack_num, tcb.snd_una) {
         // New ACK - advances the acknowledgment point
-        // RF180-41 REVIEW FIX: RTO completion suppression requires proof of
+        // REVIEW FIX: RTO completion suppression requires proof of
         // forward progress. Duplicate ACKs still prove liveness for keepalive,
         // but cannot cancel loss recovery for the unchanged oldest target.
         tcb.peer_ack_generation = tcb.peer_ack_generation.wrapping_add(1);
@@ -2201,7 +2201,7 @@ pub fn update_congestion_control(
 /// - cwnd = 1*SMSS (back to slow start)
 /// - congestion_state = SlowStart
 /// - dup_ack_count = 0
-/// - recover = snd_nxt (reset recovery point)
+/// - recover = snd_nxt (R55-1: reset recovery point)
 pub fn handle_retransmission_timeout(tcb: &mut TcpControlBlock) {
     let flight = tcb.bytes_in_flight().max(tcb.snd_mss as u32);
     tcb.ssthresh = core::cmp::max(flight / 2, 2 * tcb.snd_mss as u32);
@@ -2705,7 +2705,7 @@ pub fn build_tcp_segment_v6(
     Ok(pkt)
 }
 
-/// R180-20 byte-level checksum oracle used by the kernel integration suite.
+/// byte-level checksum oracle used by the kernel integration suite.
 ///
 /// The expected values were generated from the RFC 1071 raw word sum outside
 /// this crate. Keeping them in non-test code makes the boot suite exercise the
@@ -2965,7 +2965,7 @@ pub fn register_weak_isn_audit_hook(hook: fn(u32)) {
 
 /// Number of connections whose ISN was generated before strong entropy was
 /// available.  Exposed for diagnostics and audit consumers rather than
-/// leaving the counter as write-only state (U14-3).
+/// leaving the counter as write-only state.
 #[inline]
 pub fn weak_isn_connection_count() -> u32 {
     ISN_WEAK_CONNECTIONS.load(Ordering::Acquire)
@@ -2973,7 +2973,7 @@ pub fn weak_isn_connection_count() -> u32 {
 
 /// Get or initialize the ISN secret key from CSPRNG.
 ///
-/// R54-1 IMPROVEMENT: Auto-upgrades weak secret to strong once CSPRNG is ready.
+/// IMPROVEMENT: Auto-upgrades weak secret to strong once CSPRNG is ready.
 ///
 /// # Security Design
 ///
@@ -3307,11 +3307,11 @@ fn syn_cookie_compute_mac(secret: u64, params: &SynCookieMacParams) -> u32 {
     let mut v0 = secret.rotate_left(7) ^ params.tuple_ip ^ ((params.time_slot as u64) << 24);
     let mut v1 = secret.rotate_right(11) ^ params.tuple_ports ^ ((params.mss_index as u64) << 8);
 
-    //
+    // Round 1
     v0 = v0.wrapping_add(v1 ^ 0x9E37_79B9_7F4A_7C15).rotate_left(17);
     v1 ^= v0.rotate_right(19);
 
-    //
+    // Round 2
     let mix = v0.wrapping_add(v1).rotate_left(23) ^ v1;
 
     // Fold to 23 bits

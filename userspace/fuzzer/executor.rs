@@ -1,5 +1,5 @@
 // Executor for coverage-guided fuzzing
-// Executes syscall sequences and collects coverage via KCOV
+// Phase 4: Executes syscall sequences and collects coverage via KCOV
 
 // `main.rs` owns the crate-level `#![no_std]` contract. Keeping this as a
 // normal module lets the host regression harness exercise the real decoder

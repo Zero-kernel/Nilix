@@ -98,7 +98,7 @@ impl CpusetNode {
     /// Note: Caller must ensure the new mask is a subset of the parent's mask.
     /// Internal publication primitive.  Callers outside this module must use
     /// `cpuset_set_cpus`, which validates online/parent masks and rejects an
-    /// empty set before reaching the atomic store (U40-4).
+    /// empty set before reaching the atomic store.
     fn set_cpus(&self, cpus: u64) {
         self.cpus_allowed.store(cpus, Ordering::Release);
     }
@@ -419,7 +419,7 @@ pub fn cpuset_set_cpus(admin: &CpusetAdmin, id: CpusetId, cpus: u64) -> Result<(
     }
 
     cpuset.set_cpus(cpus);
-    // A wider mask can make a queued task dispatchable on a CPU
+    // C3 (#90): a wider mask can make a queued task dispatchable on a CPU
     // that has ruled its queue out. The tasks of a cpuset are not listed, so
     // every queue is published; each CPU then looks again on its next pass.
     kernel_core::steal_hint::hint().publish_all();

@@ -144,7 +144,7 @@ pub fn is_ready() -> bool {
 ///
 /// `Ok(())` on success, `Err(RngError)` if RNG not initialized
 ///
-/// # FIX: Chunked generation
+/// # R108-3 FIX: Chunked generation
 ///
 /// Generates output in `RNG_FILL_CHUNK_SIZE` (4KB) chunks with the global
 /// spin-mutex released between chunks.  This bounds worst-case lock hold time
@@ -202,13 +202,13 @@ pub fn fill_random(out: &mut [u8]) -> Result<(), RngError> {
 /// Used by the crash dump subsystem to generate encryption keys/nonces in
 /// panic context where the main RNG lock may already be held.
 ///
-/// # FIX
+/// # R92-5 FIX
 ///
 /// Instead of returning `Err(NotInitialized)` when the lock is contended,
 /// we now fall back to direct hardware entropy. This ensures kdump can
 /// always get entropy for encryption, avoiding plaintext dumps.
 pub fn try_fill_random(out: &mut [u8]) -> Result<(), RngError> {
-    // Same FIPS gate as fill_random.
+    // Same FIPS gate as fill_random().
     let _non_fips = match crate::fips::begin_non_fips_operation() {
         Ok(guard) => guard,
         Err(FipsState::Enabled) => return fill_entropy(out),
@@ -304,7 +304,7 @@ pub fn chacha20_xor_keystream(
     nonce: [u8; 12],
     buf: &mut [u8],
 ) -> Result<(), RngError> {
-    // Fail-closed FIPS gate. Unlike fill_random (which can fall
+    // Fail-closed FIPS gate. Unlike fill_random() (which can fall
     // back to the FIPS-validated hardware entropy path when Enabled), ChaCha20
     // has no approved path at all — block it under both Enabled and Failed.
     let _non_fips = match crate::fips::begin_non_fips_operation() {
@@ -534,7 +534,7 @@ impl ChaCha20Rng {
     /// ChaCha20 constants: "expand 32-byte k"
     const CONSTANTS: [u32; 4] = [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574];
 
-    /// Batched Fast-Key-Erasure (FKE) output size per refill.
+    /// + Perf Phase 7: Batched Fast-Key-Erasure (FKE) output size per refill.
     ///
     /// Block 0 immediately rekeys `self.state[4..12]` (words 0..8) and emits 32B
     /// (words 8..16); blocks 1..=4 under the wiped ephemeral key emit 256B more.
@@ -606,7 +606,7 @@ impl ChaCha20Rng {
 
     /// Fill buffer with random bytes
     ///
-    /// Per-request Fast-Key-Erasure (FKE) construction
+    /// + Perf Phase 6: Per-request Fast-Key-Erasure (FKE) construction
     /// matching Linux `crng_fast_key_erasure`. For requests exceeding the
     /// 32-byte buffered remainder, block 0 immediately rekeys `self.state[4..12]`
     /// (preserving strict backtracking resistance) and outputs 32 bytes directly,

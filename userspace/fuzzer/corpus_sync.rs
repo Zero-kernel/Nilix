@@ -1,5 +1,5 @@
 // Corpus synchronization across fuzzing instances
-// CI Integration & Continuous Fuzzing
+// Phase 7: CI Integration & Continuous Fuzzing
 
 use crate::corpus::Corpus;
 use crate::stateful_coverage::StatefulCoverage;

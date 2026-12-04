@@ -14,7 +14,7 @@
 //! parity: the key space is the task's `MmState`, see [`FutexSpace`]).
 //! 进程退出时自动清理其所有 futex 等待队列。
 //!
-//! # PI futexes (PI parity)
+//! # PI futexes (GAP-5 PI parity)
 //!
 //! The PI mutex lives in the user word, as on Linux: the owner's TID (the
 //! value its `gettid` returns) in bits 0-29, [`FUTEX_OWNER_DIED`] and
@@ -30,7 +30,7 @@
 //! naming any other live task is refused with EPERM (R191-1,
 //! [`pi_owner_in_space`]).
 //!
-//! # Plain waiters (futex parity)
+//! # Plain waiters (GAP-5 futex parity)
 //!
 //! A FUTEX_WAIT task is attached to two places:
 //! - **Physically** to the wait queue of the bucket it called FUTEX_WAIT on (its
@@ -110,23 +110,23 @@ pub enum FutexError {
     NoProcess,
     /// 等待超时
     TimedOut,
-    /// E.4 PI: Robust futex - 锁持有者已退出 (EOWNERDEAD). GAP-5 PI parity:
+    /// PI: Robust futex - 锁持有者已退出 (EOWNERDEAD). GAP-5 PI parity:
     /// FUTEX_LOCK_PI no longer returns it; as on Linux the kernel keeps
     /// FUTEX_OWNER_DIED in the word and user space reports EOWNERDEAD.
     OwnerDied,
-    /// R171 (F3): 等待期间检测到挂起的 kill —— 以 EINTR 中断 futex 等待。
+    /// (F3): 等待期间检测到挂起的 kill —— 以 EINTR 中断 futex 等待。
     Interrupted,
     /// Futex metadata admission/allocation failed -> ENOMEM. This includes the
     /// heap-derived global/per-space bucket budget and fallible queue/PI metadata growth.
     TooManyBuckets,
-    /// GAP-5 PI parity: FUTEX_UNLOCK_PI by a task the word does not name -> EPERM.
+    /// PI parity: FUTEX_UNLOCK_PI by a task the word does not name -> EPERM.
     /// Also a PI word naming a task that cannot own the PI state (a
     /// kernel task, or a task of another address space) -> EPERM.
     NotOwner,
-    /// GAP-5 PI parity: the PI word already names the locking task (or, for
+    /// PI parity: the PI word already names the locking task (or, for
     /// FUTEX_CMP_REQUEUE_PI, the waiter it acts for) -> EDEADLK.
     Deadlock,
-    /// GAP-5 PI review D2-1, internal: a futex-word access made under a futex
+    /// PI review D2-1, internal: a futex-word access made under a futex
     /// lock faulted ([`LockedWord`] never resolves a fault). The operation
     /// drops its locks, faults the word in ([`fault_in_word`]) and starts
     /// over, so this does not reach user space; lib.rs maps it to EFAULT.
@@ -152,7 +152,7 @@ const FUTEX_TABLE_SLOT_BYTES: usize = size_of::<(FutexKey, FutexBucketRef)>();
 /// this many physically attached waiters (`waiter_count`), at most this many
 /// PI waiters, and records under [`MAX_FUTEX_RECORDS_PER_BUCKET`].
 const MAX_FUTEX_WAITERS_PER_BUCKET: usize = 16;
-/// GAP-5 futex parity: a requeue moves records (never the sleeping task) and
+/// futex parity: a requeue moves records (never the sleeping task) and
 /// moves one into a bucket only while that bucket holds fewer than
 /// [`MAX_FUTEX_WAITERS_PER_BUCKET`] records, so at most that many are foreign;
 /// a waiter attached here adds at most one more, and a direct FUTEX_WAIT is
@@ -185,7 +185,7 @@ const _: () =
     assert!(MAX_FUTEX_BUCKETS_GLOBAL * FUTEX_BUCKET_CHARGE_BYTES <= FUTEX_HEAP_BUDGET_BYTES);
 
 // ============================================================================
-// RF180-47 exact-lifetime futex Arc allocator
+// exact-lifetime futex Arc allocator
 // ============================================================================
 
 const FUTEX_QUEUE_ARC_MIN_CHARGE: usize = size_of::<WaitQueue>() + 4 * size_of::<usize>();
@@ -353,21 +353,21 @@ struct FutexBucket {
     /// origin is this bucket) until their own epilogue; pins the bucket
     /// table-resident. 活跃等待者计数（用于判断是否可以清理）
     waiter_count: usize,
-    /// GAP-5 futex parity: plain waiters homed here, FIFO. Wakers take from
+    /// futex parity: plain waiters homed here, FIFO. Wakers take from
     /// this list; a requeue moves entries between lists of one space.
     waiters: AdmittedDeque<FutexWaiterRecord>,
-    /// GAP-5 futex parity: keeps the key space's `MmState` allocation (not the
+    /// futex parity: keeps the key space's `MmState` allocation (not the
     /// address space itself) alive while this bucket exists, so the space id
     /// in the key cannot be reused by a new address space. `None` only for
     /// test buckets.
     space_pin: Option<Weak<OwnerCpuMutex<MmState>>>,
-    /// GAP-5 PI parity: the owner of the PI state (Linux `pi_state->owner`).
+    /// PI parity: the owner of the PI state (Linux `pi_state->owner`).
     /// Present only while the PI futex at this address has kernel waiters, or
     /// while a waiter the kernel handed the lock to after its owner died has
     /// yet to store its TID in the word ([`PiOwner::fixup`]). The user word,
     /// not this field, says who owns an uncontended PI mutex.
     pi_owner: Option<PiOwner>,
-    /// E.4 PI: PI 等待者列表 (pid -> [`PiWaiter`])。The top waiter is the
+    /// PI: PI 等待者列表 (pid -> [`PiWaiter`])。The top waiter is the
     /// highest priority (lowest value), oldest first among equals. Holds the
     /// FUTEX_LOCK_PI waiters sleeping on this bucket's queue and the
     /// FUTEX_WAIT_REQUEUE_PI waiters that FUTEX_CMP_REQUEUE_PI moved here
@@ -375,7 +375,7 @@ struct FutexBucket {
     pi_waiters: AdmittedMap<ProcessId, PiWaiter>,
     /// Arrival counter for `PiWaiter::seq`.
     pi_seq: u64,
-    /// R172-07/08 FIX: tombstone published UNDER the bucket lock atomically with the
+    /// Tombstone published UNDER the bucket lock atomically with the
     /// bucket's removal from FUTEX_TABLE (see `cleanup_empty_bucket`). `get_or_create_bucket`
     /// drops FUTEX_TABLE before the caller publishes its first state under the bucket lock;
     /// in that gap the reaper (or a thread-group-exit drain) can remove the bucket from the
@@ -401,7 +401,7 @@ impl FutexBucket {
         }
     }
 
-    /// GAP-5 PI parity: whether a plain-waiter record belongs to a
+    /// PI parity: whether a plain-waiter record belongs to a
     /// FUTEX_WAIT_REQUEUE_PI waiter. Plain wakes and requeues refuse such a
     /// word (EINVAL), as Linux does.
     fn has_requeue_pi_waiters(&self) -> bool {
@@ -442,7 +442,7 @@ impl FutexBucket {
 }
 
 // ============================================================================
-// GAP-5 futex parity: key spaces, waiter records and wake marks
+// futex parity: key spaces, waiter records and wake marks
 // ============================================================================
 
 /// The key space of private futexes: the task's address space.
@@ -514,7 +514,7 @@ struct FutexWaiterRecord {
     bitset: u32,
 }
 
-/// GAP-5 PI parity: the `bitset` of a FUTEX_WAIT_REQUEUE_PI waiter's record.
+/// PI parity: the `bitset` of a FUTEX_WAIT_REQUEUE_PI waiter's record.
 /// Such a record never moves between plain buckets (plain requeues refuse
 /// it), so the task sleeps on the bucket that holds the record, and `origin`
 /// is free to carry the PI futex the waiter expects to be requeued to. An
@@ -557,7 +557,7 @@ const _: () = assert!(size_of::<FutexWaiterRecord>() <= 2 * size_of::<usize>());
 const _: () = assert!(process::PID_MAX <= u32::MAX as usize);
 const _: () = assert!(process::PID_MAX <= FUTEX_TID_MASK as usize);
 
-/// GAP-5 PI parity: one PI waiter, in `FutexBucket::pi_waiters` (keyed by PID).
+/// PI parity: one PI waiter, in `FutexBucket::pi_waiters` (keyed by PID).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PiWaiter {
     /// The address of the bucket whose queue the task sleeps on: the PI
@@ -578,7 +578,7 @@ const _: () = assert!(
     size_of::<(ProcessId, PiWaiter)>() + 2 * size_of::<usize>() <= FUTEX_PER_WAITER_RAW_BYTES
 );
 
-/// GAP-5 PI parity: the owner of a bucket's PI state.
+/// PI parity: the owner of a bucket's PI state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PiOwner {
     pid: ProcessId,
@@ -643,7 +643,7 @@ fn wake_mark_is_set(pid: ProcessId) -> bool {
     wake_mark(pid).is_some_and(|(word, bit)| word.load(Ordering::SeqCst) & bit != 0)
 }
 
-/// GAP-5 PI parity: one more bit per PID, for the outcome of a PI wait. A
+/// PI parity: one more bit per PID, for the outcome of a PI wait. A
 /// waker sets the outcome mark before the wake mark, under the lock of the
 /// bucket that held the waiter, so a task that sees its wake mark also sees
 /// the outcome. The task clears every mark before it publishes itself.
@@ -693,7 +693,7 @@ fn clear_wait_marks(pid: ProcessId) {
 /// requeued to the bucket being woken). They run after the home bucket lock
 /// is released, because finding the origin bucket takes `FUTEX_TABLE`. One
 /// lock hold removes at most one bucket's records, so the batch never fills.
-/// GAP-5 PI parity: PI grants and requeue-PI wakes are always deferred, so
+/// PI parity: PI grants and requeue-PI wakes are always deferred, so
 /// the caller can give a new owner its donation before it runs. Every wake
 /// of one pass (a wake, a requeue with its fallback wakes, a requeue-PI pass
 /// with its new owner) takes a record of one source bucket, or is a single
@@ -890,7 +890,7 @@ fn requeue_locked(
 }
 
 /// Prepare waiter-list backing for `additional` more records outside every
-/// lock (pattern); `None` when the current backing suffices.
+/// lock (RF180-42 pattern); `None` when the current backing suffices.
 fn prepare_waiter_list_growth(
     len: usize,
     capacity: usize,
@@ -960,7 +960,7 @@ fn install_waiter_list_backing(
     );
 }
 
-/// R172-07/08: bounded retry count for obtaining a live (non-tombstoned) bucket. A
+/// Bounded retry count for obtaining a live (non-tombstoned) bucket. A
 /// pathological reaper could repeatedly unlink between create and lock; the bound makes the
 /// loop terminate (the per-site `unlinked` guard is the authoritative correctness check).
 const FUTEX_REVALIDATE_RETRIES: usize = 16;
@@ -1001,7 +1001,7 @@ enum FutexGateClaim {
     RegistryFull,
 }
 
-/// GAP-5 slice 4 G4: how long a task yields to a same-TGID sibling that holds
+/// How long a task yields to a same-TGID sibling that holds
 /// the preparation gate before failing with a resource error (timer ticks,
 /// about 100 ms at the 1 kHz tick). The holder keeps the gate only across
 /// bucket admission and publication, never across the sleep. A deadline rather
@@ -1033,7 +1033,7 @@ impl FutexPreparePermit {
         }
     }
 
-    /// GAP-5 slice 4 G4: claim the gate from a syscall entry, bypassing it
+    /// Claim the gate from a syscall entry, bypassing it
     /// whenever `existing()` observes an already-live bucket.
     ///
     /// While waiting on a same-space sibling that holds the preparation gate,
@@ -1079,7 +1079,7 @@ impl FutexPreparePermit {
         }
     }
 
-    /// GAP-5 PI review D2-2: killable counterpart of [`Self::acquire_unless`]
+    /// PI review D2-2: killable counterpart of [`Self::acquire_unless`]
     /// for FUTEX_LOCK_PI, which must not fail with ENOMEM because siblings keep
     /// the gate busy. The gate is held only across bucket admission, so it is
     /// waited for without a bound, until a kill (EINTR) or `deadline`
@@ -1129,7 +1129,7 @@ impl Drop for FutexPreparePermit {
     }
 }
 
-/// R172-07/08: get-or-create a bucket and ensure the returned `Arc` is not already
+/// get-or-create a bucket and ensure the returned `Arc` is not already
 /// tombstoned. The per-first-publish-site `unlinked` re-check under the bucket lock is the
 /// authoritative guard; this just avoids handing out an obviously-dead `Arc`.
 fn get_live_bucket_with(
@@ -1149,7 +1149,7 @@ fn get_live_bucket_with(
 ///
 /// Checking `!unlinked` under the bucket lock avoids handing out an obviously
 /// tombstoned `Arc`; callers must still re-verify `!unlinked` under the bucket
-/// lock when publishing a waiter or owner (08).
+/// lock when publishing a waiter or owner.
 fn lookup_live_bucket(key: FutexKey) -> Option<FutexBucketRef> {
     let bucket = lookup_bucket(key)?;
     if !bucket.lock().unlinked {
@@ -1266,7 +1266,7 @@ fn remove_pi_waiter_locked(
 }
 
 /// Prepare PI-waiter map backing for `additional` more entries outside every
-/// lock (pattern); `None` when the current backing suffices.
+/// lock (RF180-42 pattern); `None` when the current backing suffices.
 fn prepare_pi_waiter_growth(
     len: usize,
     capacity: usize,
@@ -1354,7 +1354,7 @@ fn read_user_u32(uaddr: usize) -> Result<u32, FutexError> {
     read_user_u32_atomic(UserAddr::new(uaddr)).map_err(|_| FutexError::Fault)
 }
 
-/// GAP-5 PI review D2-1: a futex word as a step made under a futex lock
+/// PI review D2-1: a futex word as a step made under a futex lock
 /// (bucket, `FUTEX_TABLE` or wait queue) reads and CASes it. The kernel's
 /// [`LockedUserWord`] never resolves a fault, as Linux disables page faults
 /// around `get_futex_value_locked` and `cmpxchg_futex_value_locked`: a
@@ -1383,7 +1383,7 @@ impl LockedWord for LockedUserWord {
     }
 }
 
-/// GAP-5 PI review D2-1 (Linux `fault_in_user_writeable`): with no futex lock
+/// PI review D2-1 (Linux `fault_in_user_writeable`): with no futex lock
 /// held, make the word at `uaddr` present and, for `write`, writable, so the
 /// caller's locked step can be retried. The write is a `lock cmpxchg`, which
 /// always performs a write cycle: one that does not match (or stores the
@@ -1476,7 +1476,7 @@ fn mark_robust_futex(uaddr: usize, owner_tids: [u32; 2]) -> Result<bool, ()> {
 /// Wake one waiter of a robust futex whose word the walk just marked
 /// OWNER_DIED, as Linux's `handle_futex_death` does for a non-PI futex.
 ///
-/// GAP-5 PI parity: the walk never queues a PI futex (the list entry's low
+/// PI parity: the walk never queues a PI futex (the list entry's low
 /// bit) here, and a word with a kernel PI state is left alone too: the PI
 /// exit pass that follows the walk ([`release_pi_states_of`]) hands such a
 /// lock to its top waiter, and Linux's `futex_wake` refuses a PI word
@@ -1700,7 +1700,7 @@ fn walk_robust_list(
 /// PCB's PID-namespace chain, then invokes this callback immediately after
 /// publishing `Zombie` while the address space is still retained.
 ///
-/// GAP-5 PI parity: after the robust walk (which publishes OWNER_DIED in the
+/// PI parity: after the robust walk (which publishes OWNER_DIED in the
 /// words of the robust mutexes the task held), every PI futex the dying task
 /// owns in the kernel's view is handed to its top waiter, as Linux's
 /// `futex_cleanup` runs `exit_robust_list` and then `exit_pi_state_list`.
@@ -1708,7 +1708,7 @@ fn walk_robust_list(
 /// `teardown_done`, which a FUTEX_LOCK_PI caller waits for when the word
 /// names an exiting owner.
 ///
-/// GAP-5 PI review D2-1: the release passes spin on `FUTEX_TABLE`, bucket,
+/// PI review D2-1: the release passes spin on `FUTEX_TABLE`, bucket,
 /// wait-queue and PCB locks. They run with interrupts enabled on every exit
 /// path: `terminate_self_and_halt` enables them before the teardown (an
 /// exception exit arrives with IF=0) and the deferred-kill drain runs in
@@ -1735,7 +1735,7 @@ pub(crate) fn exit_robust_futexes_with_tid(
         }
         (
             proc.memory_space,
-            // GAP-5 futex parity: the futex key space of the dying task.
+            // futex parity: the futex key space of the dying task.
             FutexSpace::id_of_mm(&proc.mm),
             proc.robust_list_head as usize,
             proc.robust_list_len,
@@ -1865,7 +1865,7 @@ pub fn futex_wait(
         bitset,
     };
 
-    // R37-2 / GAP-5 futex parity: the key is scoped by the address space, so
+    // futex parity: the key is scoped by the address space, so
     // every task sharing it (CLONE_THREAD siblings and CLONE_VM children)
     // can wake each other.
     let key = (space.id, uaddr);
@@ -2123,7 +2123,7 @@ enum PlainPublish {
     /// and retry on the same bucket.
     NeedGrowth(usize, usize),
     Retry,
-    /// GAP-5 PI review D2-1: the word faulted under the bucket lock.
+    /// PI review D2-1: the word faulted under the bucket lock.
     FaultIn,
     Failed(FutexError),
 }
@@ -2131,15 +2131,15 @@ enum PlainPublish {
 /// Attach the caller to the bucket of `key` and queue its record. The futex
 /// word is read again under the bucket lock: every waker and requeue holds
 /// that lock while it scans the records, so a waker either finds the record
-/// or stored its new value before this read (lost-wake rule,
+/// or stored its new value before this read (P2-B / RF178-8 lost-wake rule,
 /// the Linux hash-bucket rule). That read does not resolve a fault (review
-/// D2-1): the word is faulted in with the lock dropped and the step retried.
+/// The word is faulted in with the lock dropped and the step retried.
 ///
 /// Fast path: when `key` already has a live bucket with spare waiter-list
 /// capacity, this publishes in a single `bucket.lock()` acquisition without
 /// acquiring a per-space [`FutexPreparePermit`]. Bucket creation on miss (or
 /// after an unlinked tombstone) still takes [`FutexPreparePermit`] so
-/// RF180-47 bucket-cap serialization is preserved.
+/// bucket-cap serialization is preserved.
 fn publish_plain_waiter(
     key: FutexKey,
     space: &FutexSpace,
@@ -2190,7 +2190,7 @@ fn publish_plain_waiter_with(
         let outcome = {
             let mut b = bucket.lock();
             if b.unlinked {
-                // R172-07/08: a reaper unlinked it after the lookup.
+                // A reaper unlinked it after the lookup.
                 PlainPublish::Retry
             } else if !direct_waiter_fits(&b) {
                 PlainPublish::Failed(FutexError::TooManyBuckets)
@@ -2199,7 +2199,7 @@ fn publish_plain_waiter_with(
             } else {
                 match word.read() {
                     Ok(value) if value == expected => match reserve_bucket_waiter(&mut b) {
-                        // R172-07/08: waiter_count >= 1 now pins the bucket
+                        // waiter_count >= 1 now pins the bucket
                         // table-resident until this task's epilogue.
                         Ok(()) => {
                             b.waiters
@@ -2426,7 +2426,7 @@ pub fn futex_wake_bitset(
     wake_key((space, uaddr), n, mask)
 }
 
-/// GAP-5 PI parity: a plain wake or requeue refuses (EINVAL) a word with PI
+/// PI parity: a plain wake or requeue refuses (EINVAL) a word with PI
 /// waiters or FUTEX_WAIT_REQUEUE_PI waiters, as Linux's `futex_wake` and
 /// `futex_requeue` do when they meet such a waiter. Unlike Linux, the
 /// refusal comes before any waiter of the word is woken or moved.
@@ -2498,7 +2498,7 @@ pub fn futex_requeue(
             (None, None)
         };
 
-        // FUTEX_TABLE is held across the move so a waiter looking
+        // Phase 2: FUTEX_TABLE is held across the move so a waiter looking
         // for its moved record (take_moved_record) never misses it.
         let mut retired = None;
         let mut deferred = FutexDeferredWakes::new();
@@ -2542,7 +2542,7 @@ pub fn futex_requeue(
             }
             Step::Retry => Err(FutexError::TooManyBuckets),
             Step::NoSource => check_requeue_compare_unlocked(uaddr1, compare).map(|()| 0),
-            // GAP-5 PI review D2-1: the compare faulted under the locks
+            // PI review D2-1: the compare faulted under the locks
             // (nothing moved). Fault the word in and start over.
             Step::Done(Err(FutexError::WordFault)) if faults < FUTEX_REVALIDATE_RETRIES => {
                 faults += 1;
@@ -2683,7 +2683,7 @@ fn requeue_same_key(
         if result != Err(FutexError::WordFault) {
             return result;
         }
-        // GAP-5 PI review D2-1: fault the word in with the lock dropped.
+        // PI review D2-1: fault the word in with the lock dropped.
         fault_in_word(key.1, false)?;
     }
     Err(FutexError::Fault)
@@ -2767,7 +2767,7 @@ fn atomic_op_user_u32(uaddr: usize, op: FutexWakeOp) -> Result<u32, FutexError> 
 }
 
 // ============================================================================
-// GAP-5 PI parity: the Linux PI user-word protocol and requeue-PI
+// PI parity: the Linux PI user-word protocol and requeue-PI
 // ============================================================================
 
 /// Bound on the retries of the PI operations that may give up: the
@@ -2779,18 +2779,18 @@ const FUTEX_PI_ATTEMPTS: usize = 1024;
 /// CAS attempts per bucket-lock hold on a PI word that user space keeps
 /// changing; a pause, with the lock dropped, separates rounds.
 const FUTEX_PI_CAS_ATTEMPTS: usize = 64;
-/// GAP-5 PI review D2-2: an unbounded PI retry loop yields between rounds
+/// PI review D2-2: an unbounded PI retry loop yields between rounds
 /// and sleeps about one timer tick every this many rounds, so it does not
 /// keep a CPU from the task it waits for.
 const FUTEX_PI_YIELDS_PER_SLEEP: usize = 16;
 /// One tick of the 1 kHz timer: the sleep of a PI retry round.
 const FUTEX_PI_PAUSE_NS: u64 = 1_000_000;
 
-/// GAP-5 PI review D2-2: where a PI retry round sleeps. Nobody wakes it: only
+/// PI review D2-2: where a PI retry round sleeps. Nobody wakes it: only
 /// the timeout or a kill ends such a sleep (a handler signal ends it early).
 static PI_PAUSE_QUEUE: WaitQueue = WaitQueue::new(HeapClass::Futex);
 
-/// GAP-5 PI review D2-2: pause between two rounds of an unbounded PI retry
+/// PI review D2-2: pause between two rounds of an unbounded PI retry
 /// loop: an exiting owner, a word user space keeps changing, a word to fault
 /// in, an owner-death fixup, a full waiter set. Linux loops in these cases
 /// too (`wait_for_owner_exiting`, `cond_resched`, `fault_in_user_writeable`).
@@ -3036,7 +3036,7 @@ fn release_pi_states_of(dead: ProcessId) {
         let (handled, retired) = {
             let mut b = bucket.lock();
             let handled = if b.pi_owner.is_some_and(|owner| owner.pid == dead) {
-                // U34-2: never hand the lock to a task that is already dead.
+                // Never hand the lock to a task that is already dead.
                 prune_dead_pi_waiters_locked(&mut b);
                 pi_owner_died_locked(&mut b, dead, &mut deferred)
             } else {
@@ -3074,7 +3074,7 @@ enum PiOwnerLiveness {
     Dead,
 }
 
-/// R191-1 FIX (D3-ARC-1, INV-SEC-04): whether a live task whose page-table
+/// Whether a live task whose page-table
 /// root is `memory_space` and whose key space is `owner_space` may own a PI
 /// state of key space `space`. Every futex key is private to one address
 /// space ([`FutexSpace`]), so the owner must be a user task (a kernel task
@@ -3260,7 +3260,7 @@ fn remaining_timeout(deadline: Option<u64>) -> Option<u64> {
 ///   inheritance until the lock is handed over (return 0) or the deadline
 ///   passes (ETIMEDOUT). FUTEX_TRYLOCK_PI returns EAGAIN instead of waiting.
 ///
-/// GAP-5 PI review D2-2: glibc takes EINTR and EAGAIN from FUTEX_LOCK_PI for
+/// PI review D2-2: glibc takes EINTR and EAGAIN from FUTEX_LOCK_PI for
 /// "acquired" and aborts on ENOMEM; musl sleeps forever on EAGAIN or ENOMEM.
 /// So the wait is killable, not interruptible: a handler signal ends the
 /// sleep like a spurious wake and the call goes on (Linux restarts it with
@@ -3348,10 +3348,10 @@ enum PiLockAttempt {
     /// The caller is a published PI waiter of the bucket.
     Queued(FutexBucketRef, FutexQueueRef),
     Retry,
-    /// GAP-5 PI review D2-1: the word faulted under the bucket lock.
+    /// PI review D2-1: the word faulted under the bucket lock.
     FaultIn,
     OwnerExiting(ProcessId, u64),
-    /// GAP-5 PI review D2-2: the futex has its maximum of waiters.
+    /// PI review D2-2: the futex has its maximum of waiters.
     Full,
 }
 
@@ -3503,10 +3503,10 @@ fn pi_lock_locked(
     retired: &mut Option<RetiredPiWaiterCapacity>,
 ) -> Result<PiLocked, FutexError> {
     if b.unlinked {
-        // R172-07/08: a reaper unlinked it after the lookup.
+        // A reaper unlinked it after the lookup.
         return Ok(PiLocked::Retry);
     }
-    // GAP-5 PI review D4: the caller already holds this lock, handed over
+    // PI review D4: the caller already holds this lock, handed over
     // after its owner died, but the call that was handed it could not store
     // its TID (the word was not mapped then). Finish that fixup and report
     // the lock taken (0); before, the caller queued behind itself.
@@ -3538,7 +3538,7 @@ fn pi_lock_locked(
     if b.waiter_count >= MAX_FUTEX_WAITERS_PER_BUCKET
         || b.pi_waiters.len() >= MAX_FUTEX_WAITERS_PER_BUCKET
     {
-        // GAP-5 PI review D2-2: not ENOMEM; the caller waits for a slot.
+        // PI review D2-2: not ENOMEM; the caller waits for a slot.
         b.settle_pi_state();
         return Ok(PiLocked::Full);
     }
@@ -3546,13 +3546,13 @@ fn pi_lock_locked(
         b.settle_pi_state();
         return Ok(PiLocked::Retry);
     }
-    // R172-07/08: waiter_count >= 1 pins the bucket table-resident until
+    // waiter_count >= 1 pins the bucket table-resident until
     // this task's epilogue (checked above, so this cannot fail).
     if let Err(error) = reserve_bucket_waiter(b) {
         b.settle_pi_state();
         return Err(error);
     }
-    // GAP-5 PI review (third pass) F1: publish the caller's live priority,
+    // PI review (third pass) F1: publish the caller's live priority,
     // read under this bucket's lock (bucket -> PROCESS_TABLE -> PCB). The
     // value read at the call's entry lost a boost the caller gained while it
     // waited (a retry re-inserts it) or kept one it lost since, and a chain hop
@@ -3591,7 +3591,7 @@ fn pi_block(
     // Sleep on the bucket's queue unless a granter has already set the
     // mark: it reads the mark under the queue lock that the granter's wake
     // takes after setting it, so a hand-off is never lost. GAP-5 PI review
-    // D2-2: killable, so a handler signal neither aborts the arm nor ends the
+    // Killable, so a handler signal neither aborts the arm nor ends the
     // sleep as an interruption.
     let prepared =
         queue.try_prepare_killable_with_timeout_after(remaining_timeout(deadline), || {
@@ -3734,7 +3734,7 @@ fn pi_fixup_pending(bucket: &FutexBucketRef, pid: ProcessId) -> bool {
 /// (highest priority, then oldest) gets `its TID | FUTEX_WAITERS` in the
 /// word and is woken as the owner; without, the word becomes 0.
 ///
-/// GAP-5 PI review D2-2: glibc ignores the result of FUTEX_UNLOCK_PI, so a
+/// PI review D2-2: glibc ignores the result of FUTEX_UNLOCK_PI, so a
 /// call that gave up would leave the lock held for good. A word user space
 /// keeps changing and a word to fault in are retried without a bound, as on
 /// Linux; only a kill or an exec handoff ends the call early.
@@ -3749,7 +3749,7 @@ pub fn futex_unlock_pi(space: usize, uaddr: usize, caller: &PiCaller) -> Result<
         let current = read_user_u32(uaddr)?;
         let bucket = lookup_bucket(key);
         if current & FUTEX_TID_MASK != caller.tid {
-            // GAP-5 PI review D4: a lock handed to the caller after its owner
+            // PI review D4: a lock handed to the caller after its owner
             // died, whose fixup an earlier call could not finish, is the
             // caller's: finish the fixup, then unlock it.
             match bucket {
@@ -3767,7 +3767,7 @@ pub fn futex_unlock_pi(space: usize, uaddr: usize, caller: &PiCaller) -> Result<
             // created first, so if one raced in, this CAS fails and the next
             // round finds its bucket.
             if cas_user_u32(uaddr, current, 0)? {
-                // GAP-5 PI review D3: a donation for this key that a refresh
+                // PI review D3: a donation for this key that a refresh
                 // left behind goes with the lock.
                 drop_pi_boost(caller.pid, key);
                 return Ok(0);
@@ -3778,7 +3778,7 @@ pub fn futex_unlock_pi(space: usize, uaddr: usize, caller: &PiCaller) -> Result<
         let mut deferred = FutexDeferredWakes::new();
         let (step, retired) = {
             let mut b = bucket.lock();
-            // U34-2 / R162-8-2: never hand the lock to a dead waiter. Removal
+            // Never hand the lock to a dead waiter. Removal
             // retains backing and never allocates.
             prune_dead_pi_waiters_locked(&mut b);
             let step = unlock_pi_locked(&mut b, &LockedUserWord(uaddr), caller, &mut deferred);
@@ -3795,7 +3795,7 @@ pub fn futex_unlock_pi(space: usize, uaddr: usize, caller: &PiCaller) -> Result<
                 return Ok(0);
             }
             Ok(PiUnlocked::Retry) => cleanup_empty_bucket(key, &bucket),
-            // D2-1: nothing changed under the lock; fault the word in.
+            // Nothing changed under the lock; fault the word in.
             Err(FutexError::WordFault) => {
                 cleanup_empty_bucket(key, &bucket);
                 fault_in_word(uaddr, true)?;
@@ -3876,7 +3876,7 @@ fn unlock_pi_locked(
 /// wakes it with EDEADLK; one that finds no room on `uaddr2` wakes it with
 /// EAGAIN.
 ///
-/// GAP-5 PI review D2-2: the sleep is killable. A handler signal before the
+/// PI review D2-2: the sleep is killable. A handler signal before the
 /// requeue keeps the caller waiting on `uaddr` (Linux restarts the call with
 /// ERESTARTNOINTR, which waits again; here the handler runs when the call
 /// returns). A kill ends the wait (EINTR, never seen by user space).
@@ -3945,7 +3945,7 @@ fn wait_requeue_pi_published(
             Ok(Err(())) => WaitOutcome::Woken,
             Err(_) => WaitOutcome::ResourceExhausted,
         };
-        // D2-2: a handler signal ends a killable sleep like a wake (its
+        // A handler signal ends a killable sleep like a wake (its
         // sender readies the task); tell the two apart, with no lock held.
         let signal =
             outcome == WaitOutcome::Woken && kernel_core::signal::has_deliverable_signal(pid);
@@ -4123,7 +4123,7 @@ pub fn futex_cmp_requeue_pi(
             (None, None)
         };
 
-        // FUTEX_TABLE is held across the move, so a waiter that
+        // Phase 2: FUTEX_TABLE is held across the move, so a waiter that
         // looks for itself on the target never misses an entry in flight.
         let mut retired = None;
         let mut deferred = FutexDeferredWakes::new();
@@ -4153,7 +4153,7 @@ pub fn futex_cmp_requeue_pi(
         drop(prepared);
         drop(created);
         let result = match step {
-            // GAP-5 PI review D2-1: a word faulted under the locks before
+            // PI review D2-1: a word faulted under the locks before
             // anything moved. Fault both in with no lock held and retry.
             RequeuePiStep::Done(Err(FutexError::WordFault)) => fault_in_word(uaddr1, false)
                 .and_then(|()| fault_in_word(uaddr2, true))
@@ -4459,22 +4459,22 @@ fn requeue_pi_move_locked(
 ///
 /// 进程/线程退出时调用，唤醒所有等待者并移除该进程的所有 futex 条目。
 ///
-/// GAP-5 futex parity: buckets are keyed by address space, which the reaped
+/// futex parity: buckets are keyed by address space, which the reaped
 /// task can share with tasks of other thread groups (CLONE_VM), so the
 /// per-task passes walk every bucket (the table holds at most
 /// MAX_FUTEX_BUCKETS_GLOBAL) and a space's buckets are unlinked only once no
 /// task uses that address space (this replaces the R37-2/R178-19 rule that
 /// kept a TGID's buckets while a CLONE_THREAD sibling lived).
 ///
-/// E.4 PI / GAP-5 PI parity: 如果退出的线程仍持有内核 PI 状态，把锁交给最高
+/// PI / GAP-5 PI parity: 如果退出的线程仍持有内核 PI 状态，把锁交给最高
 /// 优先级（同优先级先到先得）的等待者，由它在自己的上下文里把 TID 写进用户字
 /// （[`release_pi_states_of`]；通常退出回调已经做过）。只唤醒继任者以保持互斥。
 ///
-/// R37-2 FIX (Codex review): Accept TGID directly from caller to avoid deadlock.
+/// Accept TGID directly from caller to avoid deadlock.
 /// The caller (free_process_resources) already holds the process lock, so we must
 /// not try to lock the process again.
 ///
-/// # FIX: Waiter Cleanup
+/// # R72-1 FIX: Waiter Cleanup
 ///
 /// Previously, this function only handled the exiting thread when it was the futex
 /// owner. If the thread was a waiter (in pi_waiters and/or WaitQueue), its entry
@@ -4499,7 +4499,7 @@ fn next_bucket(after: Option<FutexKey>) -> Option<(FutexKey, FutexBucketRef)> {
     next
 }
 
-/// Unlink one bucket whose address space is gone, without a key
+/// unlink one bucket whose address space is gone, without a key
 /// snapshot Vec. The tombstone and removal remain atomic under the
 /// established table->bucket lock order. Its records belong to tasks that no
 /// longer exist and go with it.
@@ -4530,7 +4530,7 @@ fn unlink_first_dead_space_bucket() -> Option<FutexQueueRef> {
     Some(queue)
 }
 
-/// Generation-bound process futex cleanup.
+/// generation-bound process futex cleanup.
 ///
 /// `generation` is the reaped PCB generation captured before the table slot was
 /// cleared. If a live PCB at `pid` has a different generation, skip all
@@ -4543,7 +4543,7 @@ static FUTEX_EVER_PUBLISHED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
 pub fn cleanup_process_futexes(pid: ProcessId, tgid: ProcessId, generation: u64) {
-    // GAP-5 futex parity: the key space is the address space, not the TGID;
+    // futex parity: the key space is the address space, not the TGID;
     // the TGID is no longer needed here.
     let _ = tgid;
 
@@ -4551,7 +4551,7 @@ pub fn cleanup_process_futexes(pid: ProcessId, tgid: ProcessId, generation: u64)
         return;
     }
 
-    // If a successor already occupies this PID, do not strip its
+    // if a successor already occupies this PID, do not strip its
     // waiters / PI / ownership. Still drain process-gen-stamped WaitQueue
     // entries for the reaped identity via queue.cleanup_for_identity below.
     let successor_live = process::get_process(pid)
@@ -4575,7 +4575,7 @@ pub fn cleanup_process_futexes(pid: ProcessId, tgid: ProcessId, generation: u64)
                 continue;
             }
 
-            // GAP-5 futex parity: a plain-wait record of this task, and its
+            // futex parity: a plain-wait record of this task, and its
             // PI-waiter entry. A task removes its own (or a waker or granter
             // does) before its wait ends, so only a task that died inside a
             // wait could leave one. Its waiter_count attachment belongs to
@@ -4607,7 +4607,7 @@ pub fn cleanup_process_futexes(pid: ProcessId, tgid: ProcessId, generation: u64)
             // Also drain process-generation-stamped entries for this identity.
             queue.cleanup_for_identity(pid, generation);
 
-            // R72-1 FIX (Codex review): Only decrement waiter_count once.
+            // Only decrement waiter_count once.
             // A process waiting on a PI futex is counted once in waiter_count,
             // even though it appears in both pi_waiters and WaitQueue.
             if attached_pi || was_in_queue {
@@ -4627,7 +4627,7 @@ pub fn cleanup_process_futexes(pid: ProcessId, tgid: ProcessId, generation: u64)
         }
     }
 
-    // E.4 PI / GAP-5 PI parity: a PI state this task still owns is handed to
+    // PI / GAP-5 PI parity: a PI state this task still owns is handed to
     // its top waiter. The exit callback normally did this already, right
     // after the robust walk; this pass finds a state it could not see.
     // Never transfer PI ownership when a successor already owns the PID.
@@ -4635,7 +4635,7 @@ pub fn cleanup_process_futexes(pid: ProcessId, tgid: ProcessId, generation: u64)
         release_pi_states_of(pid);
     }
 
-    // GAP-5 futex parity (replaces the R178-19 last-thread-of-TGID unlink):
+    // futex parity (replaces the R178-19 last-thread-of-TGID unlink):
     // unlink the buckets of every address space no task uses any more. The
     // reaped task's PCB still holds its address space during this callback,
     // so its own space's leftovers go on a later pass; the bucket's pin keeps
@@ -4770,9 +4770,9 @@ fn get_or_create_bucket(key: FutexKey) -> Result<FutexBucketRef, FutexError> {
 
 /// 清理空的等待桶（无等待者时移除）
 ///
-/// E.4 PI: 额外检查 owner 和 pi_waiters 是否为空
+/// PI: 额外检查 owner 和 pi_waiters 是否为空
 fn cleanup_empty_bucket(key: FutexKey, bucket: &FutexBucketRef) {
-    // R172-07/08 FIX: TABLE-first then bucket (the established table->bucket lock order, e.g.
+    // TABLE-first then bucket (the established table->bucket lock order, e.g.
     // take_moved_record / futex_drop_space), so publishing the `unlinked`
     // tombstone and removing the table entry are ATOMIC w.r.t. any bucket-lock holder. This
     // closes the get_or_create_bucket(drop table) -> claim-under-bucket-lock window: a
@@ -4790,7 +4790,7 @@ fn cleanup_empty_bucket(key: FutexKey, bucket: &FutexBucketRef) {
             // 确保是同一个桶（防止竞态条件下移除新创建的桶）
             if Arc::ptr_eq(existing, bucket) {
                 let mut b = bucket.lock();
-                // E.4 PI: 只有当 owner、等待者、队列都为空时才清理. GAP-5 futex
+                // PI: 只有当 owner、等待者、队列都为空时才清理. GAP-5 futex
                 // parity: also no plain-waiter record; a requeued waiter keeps
                 // its origin bucket through the queue entry and waiter_count.
                 if b.waiter_count == 0
@@ -4812,7 +4812,7 @@ fn cleanup_empty_bucket(key: FutexKey, bucket: &FutexBucketRef) {
     drop(removed);
 }
 
-/// GAP-5 futex parity (exec): unlink every bucket of key space `space` (a
+/// futex parity (exec): unlink every bucket of key space `space` (a
 /// [`FutexSpace`] id, `FutexSpace::id_of_mm(&proc.mm)`) that no task waits
 /// on, together with any kernel PI state it still holds. Exec keeps the
 /// task's `MmState`, so without this a futex word of the new image at an old
@@ -4896,7 +4896,7 @@ pub fn active_futex_count() -> usize {
 pub type FutexTable = ();
 
 // ============================================================================
-// E.4 PI: 内部辅助函数（优先级继承支持）
+// PI: 内部辅助函数（优先级继承支持）
 // ============================================================================
 
 /// Remove PI waiters whose PCB has already reached a terminal state before a
@@ -4926,7 +4926,7 @@ fn prune_dead_pi_waiters_locked(bucket: &mut FutexBucket) {
     }
 }
 
-/// E.4 PI: 获取当前最高优先级等待者的优先级（仅优先级值）
+/// PI: 获取当前最高优先级等待者的优先级（仅优先级值）
 fn highest_waiter_priority(bucket: &FutexBucket) -> Option<Priority> {
     bucket
         .pi_waiters
@@ -4935,12 +4935,12 @@ fn highest_waiter_priority(bucket: &FutexBucket) -> Option<Priority> {
         .min()
 }
 
-/// E.4 PI: Maximum number of distinct owners that can occur in a live chain.
+/// PI: Maximum number of distinct owners that can occur in a live chain.
 ///
 /// A live owner PID is admitted in the bounded process table, so using the
 /// table's PID ceiling as the walk bound covers every valid acyclic chain. The
 /// previous depth-64 cutoff could stop before reaching the CPU holder and leave
-/// it unboosted (U34-3). Cycle detection below keeps malformed cyclic graphs
+/// it unboosted. Cycle detection below keeps malformed cyclic graphs
 /// bounded without allocating a heap set.
 const MAX_PI_CHAIN_DEPTH: usize = process::PID_MAX;
 const PI_VISITED_WORDS: usize = (MAX_PI_CHAIN_DEPTH + 1).div_ceil(64);
@@ -4964,7 +4964,7 @@ enum PiHop {
 /// donation back from `previous` if that task no longer owns the PI state,
 /// and carry the owner's new priority along its own wait edge (chained PI).
 ///
-/// GAP-5 PI review D3: each step updates the owner's entry under the lock
+/// PI review D3: each step updates the owner's entry under the lock
 /// of the bucket whose waiters it reflects (bucket -> PROCESS_TABLE -> PCB),
 /// so refreshes of one bucket apply in the order of the states they read,
 /// and the last one matches the final state. Before, a refresh applied its
@@ -4972,7 +4972,7 @@ enum PiHop {
 /// a stale boost. A chain step also records the waiter's new priority in
 /// its `PiWaiter` entry, so a later refresh of that bucket keeps it.
 ///
-/// D4: a removal or a replacement never allocates; an owner that took the
+/// A removal or a replacement never allocates; an owner that took the
 /// lock in user space may have no room for a new entry. Room is then
 /// reserved under its PCB lock with no futex lock held and the step redone;
 /// without memory the owner runs without the donation (logged), which never
@@ -4992,7 +4992,7 @@ fn refresh_pi_boosts(key: FutexKey, bucket: &FutexBucketRef, previous: Option<Pr
         &mut previous_hop,
         &mut resched,
     );
-    // GAP-5 PI review D3-B: a task that lost its donation here may itself
+    // PI review D3-B: a task that lost its donation here may itself
     // wait on another PI futex (a waiter that timed out, or one requeued);
     // its lower priority is carried along its own wait edge too.
     walk_pi_chain(owner_hop, &mut resched);
@@ -5081,7 +5081,7 @@ fn pi_boost_step_locked(
             // bucket refreshes it.
             return PiHop::Done;
         };
-        // GAP-5 PI review D3-B: the waiter's live priority, read under this
+        // PI review D3-B: the waiter's live priority, read under this
         // bucket's lock (bucket -> PROCESS_TABLE -> PCB), not a snapshot
         // taken upstream: whichever of several refreshes lands here last
         // records the current value.
@@ -5149,7 +5149,7 @@ fn pi_boost_room_needed(proc: &process::Process, key: FutexKey) -> usize {
     wanted.saturating_sub(spare)
 }
 
-/// D4: reserve the boost room `pid` lacks for `key`, under its PCB lock and
+/// Reserve the boost room `pid` lacks for `key`, under its PCB lock and
 /// no futex lock. False when memory is short or the task is gone.
 fn reserve_pi_boost_room(pid: ProcessId, key: FutexKey) -> bool {
     let Some(proc_arc) = process::get_process(pid) else {
@@ -5166,7 +5166,7 @@ fn reserve_pi_boost_room(pid: ProcessId, key: FutexKey) -> bool {
     proc.pi_boosts.try_reserve(wanted).is_ok()
 }
 
-/// D3: drop `pid`'s donation for `key` once it released that PI futex with
+/// Drop `pid`'s donation for `key` once it released that PI futex with
 /// no kernel state left. A removal never allocates.
 fn drop_pi_boost(pid: ProcessId, key: FutexKey) {
     let changed = process::get_process(pid).is_some_and(|proc_arc| {
@@ -5180,7 +5180,7 @@ fn drop_pi_boost(pid: ProcessId, key: FutexKey) {
     }
 }
 
-/// E.4 / STRICT-Q: executable priority-inheritance verification probe.
+/// Executable priority-inheritance verification probe.
 ///
 /// Exercises the live futex PI priority-inheritance engine (`select_top_pi_waiter`,
 /// `refresh_pi_boosts`, `walk_pi_chain`, `pi_boost_step`, and `drop_pi_boost`)
@@ -5530,7 +5530,7 @@ pub fn run_pi_priority_inheritance_self_test() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// R188-U34 executable probe for the robust-futex exit contract.  The probe is
+/// executable probe for the robust-futex exit contract.  The probe is
 /// deliberately pure and allocation-free so it can run during the hosted and
 /// boot integration suites without manufacturing a live user address space.
 /// Hardware-backed fault recovery is exercised by the exception-table helpers;
@@ -6019,7 +6019,7 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // GAP-5 futex parity. Each test uses its own PID range: the wake marks
+    // futex parity. Each test uses its own PID range: the wake marks
     // are global and the hosted harness runs tests in parallel.
     // ------------------------------------------------------------------
 
@@ -6600,7 +6600,7 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // GAP-5 PI parity. Pure decision logic and locked bookkeeping only: a
+    // PI parity. Pure decision logic and locked bookkeeping only: a
     // hosted test cannot touch user memory or run a WaitQueue wake (both
     // use ring-0 instructions), so the locked steps run on an in-memory word
     // ([`TestWord`]), the user-word CASes themselves are exercised by the
@@ -6770,7 +6770,7 @@ mod tests {
 
     #[test]
     fn futex_pi_owner_must_be_a_user_task_of_the_futex_address_space() {
-        // R191-1 (INV-SEC-04): the task a PI word names may own the PI
+        // (INV-SEC-04): the task a PI word names may own the PI
         // state only if it shares the futex's key space (a CLONE_VM task
         // does, thread or not) and has a page table of its own. A task of
         // another address space and a kernel task are refused (EPERM); the

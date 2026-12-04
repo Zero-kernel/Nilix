@@ -116,7 +116,7 @@ fn file_type_from_mode(mode: u32) -> Option<FileType> {
     }
 }
 
-/// Allocate a new generated inode number (overflow-safe)
+/// Allocate a new generated inode number (R112-2: overflow-safe)
 fn alloc_generated_ino() -> u64 {
     NEXT_GENERATED_INO
         .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_add(1))
@@ -136,7 +136,7 @@ pub struct Initramfs {
 impl Initramfs {
     /// Parse a CPIO "newc" archive from a memory buffer
     pub fn from_cpio(buf: &[u8]) -> Result<Arc<Self>, FsError> {
-        // Overflow-safe ID allocation
+        // overflow-safe ID allocation
         let fs_id = crate::identity::allocate_fs_id()?;
         let now = TimeSpec::now();
         let retirement = Retirement::try_new(mm::HeapClass::Vfs)?;
@@ -413,7 +413,7 @@ pub struct InitramfsInode {
     meta: RwLock<NodeMeta>,
     /// Sorted directory-name index used by getdents resume cookies.  Keeping
     /// an indexed side table avoids `BTreeMap::iter().nth(offset)` rescans on
-    /// every call (U21-4), while the map remains authoritative for lookup.
+    /// every call, while the map remains authoritative for lookup.
     readdir_order: RwLock<Vec<String>>,
     kind: NodeKind,
     self_weak: spin::Once<Weak<InitramfsInode>>,

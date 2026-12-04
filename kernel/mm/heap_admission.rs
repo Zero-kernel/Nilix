@@ -1,6 +1,6 @@
 //! Whole-kernel heap admission and lifetime accounting.
 //!
-//! R180-7/10/11/13 exposed the difference between a collection-specific cap
+//! Earlier audits exposed the difference between a collection-specific cap
 //! and a proof over all concurrently live heap consumers.  This module is the
 //! common transaction layer for user-reachable retained objects and transient
 //! buffers:
@@ -50,7 +50,7 @@ const _: () = assert!(ADMITTED_HEAP_BYTES > 0);
 const _: () = assert!(ADMITTED_HEAP_BYTES <= u32::MAX as usize);
 const _: () = assert!(HEAP_SIZE_BYTES * MAX_HEAP_SCALE <= u32::MAX as usize);
 
-/// N3.1b (`HEAP-SCALE`, #67): runtime heap scale factor derived from managed
+/// Runtime heap scale factor derived from managed
 /// physical RAM (`1` at <=256 MiB, up to `MAX_HEAP_SCALE` at >=16 GiB).
 static ADMISSION_SCALE: AtomicUsize = AtomicUsize::new(1);
 
@@ -114,7 +114,7 @@ pub enum HeapClass {
     /// timed-wait registry.  This class mirrors the named 128 KiB futex floor
     /// so hostile futex churn cannot consume Scheduler admission.
     Futex = 14,
-    /// D3-NETNS-DATAPLANE: Per-namespace network configuration state.
+    /// Per-namespace network configuration state.
     /// Includes per-ns ARP cache, routing tables, and dataplane metadata.
     /// 512 KiB ceiling allows ~256 ARP entries + routing state per namespace.
     /// NOTE (Codex round-2): the ceiling is CLASS-GLOBAL — all namespaces
@@ -133,7 +133,7 @@ pub enum HeapClass {
 pub const HEAP_CLASS_COUNT: usize = 17;
 
 impl HeapClass {
-    /// D1-RES: authoritative class table for exhaustive boundary tests and
+    /// Authoritative class table for exhaustive boundary tests and
     /// snapshot iteration. Order matches the discriminants; the const assert
     /// below keeps the table in lock-step with `HEAP_CLASS_COUNT`.
     pub const ALL: [HeapClass; HEAP_CLASS_COUNT] = [
@@ -193,7 +193,7 @@ impl HeapClass {
             // allocator capacity rounding; validation is smaller and disjoint.
             Self::FilesystemIo => 352 * 1024,
             Self::Futex => 128 * 1024,
-            // D3-NETNS-DATAPLANE: Per-namespace dataplane state.
+            // Per-namespace dataplane state.
             // 512 KiB supports ~256 ARP entries (28 bytes each) + routing tables
             // + per-ns firewall metadata + allocator slack.
             Self::NetnsConfig => 512 * 1024,
@@ -223,7 +223,7 @@ const _: () = assert!(
     HeapClass::BlockingIo.limit_bytes() + HeapClass::FilesystemIo.limit_bytes()
         <= ADMITTED_HEAP_BYTES
 );
-// D1-RES: the class table must enumerate every discriminant exactly once.
+// The class table must enumerate every discriminant exactly once.
 // Index-match proves bijection (ALL[i].index()==i ∧ |ALL|==HEAP_CLASS_COUNT
 // ⇒ all indices [0,HEAP_CLASS_COUNT) appear once, no duplicates).
 const _: () = {
@@ -1344,10 +1344,10 @@ pub fn run_heap_admission_self_test() {
 }
 
 // ============================================================================
-// D1-RES: whole-heap coexistence oracle (PO-RES-02)
+// whole-heap coexistence oracle (PO-RES-02)
 // ============================================================================
 
-/// D1-RES: budget ceiling for the boot-time unledgered allocation footprint
+/// Budget ceiling for the boot-time unledgered allocation footprint
 /// (boot statics, subsystem initialization structures, allocator
 /// normalization slack). Measured 156,920 B at the integration-test
 /// checkpoint on 2026-07-20; the 192 KiB ceiling is 25% above that
@@ -1386,7 +1386,7 @@ pub fn run_heap_admission_self_test() {
 #[cfg(any(feature = "fuzz_runner", feature = "syz_executor"))]
 pub const BOOT_UNLEDGERED_FOOTPRINT_MAX_BYTES: usize = 384 * 1024;
 
-/// ST-K3 Phase D (2026-09-02): debug-assertions builds carry additional boot
+/// Phase D (2026-09-02): debug-assertions builds carry additional boot
 /// footprint (assert machinery + un-elided debug paths), and the
 /// release-calibrated 224 KiB ceiling rejected them at the
 /// integration_test.rs D1-RES oracle — measured 244,376 B on the
@@ -1418,7 +1418,7 @@ pub const BOOT_UNLEDGERED_FOOTPRINT_MAX_BYTES: usize = 320 * 1024;
 // for kernel/log identities and independent calibration review.
 pub const BOOT_UNLEDGERED_FOOTPRINT_MAX_BYTES: usize = 320 * 1024;
 
-/// D1-RES R4: fail-closed ceiling on `mm::heap_peak_used_bytes()` at the boot
+/// R4: fail-closed ceiling on `mm::heap_peak_used_bytes()` at the boot
 /// integration checkpoint — the first PEAK (not endpoint) bound for the boot
 /// residual. CALIBRATED (measured + ~25%, rounded to 32 KiB, same provenance
 /// protocol as BOOT_UNLEDGERED_FOOTPRINT_MAX_BYTES): the default runtime-suite
@@ -1436,14 +1436,14 @@ pub const BOOT_PEAK_USED_MAX_BYTES: usize = 1536 * 1024;
 const _: () = assert!(BOOT_PEAK_USED_MAX_BYTES >= BOOT_UNLEDGERED_FOOTPRINT_MAX_BYTES);
 const _: () = assert!(BOOT_PEAK_USED_MAX_BYTES < NORMAL_HEAP_SIZE_BYTES);
 
-/// D1-RES: the largest single contiguous object any consumer may request — the
+/// The largest single contiguous object any consumer may request — the
 /// stdin/pipe/socket-payload 1 MiB contract. Used by the combined-load contiguity
 /// probe. Must fit a single admitted `BlockingIo` charge and the admitted arena.
 pub const LARGEST_SINGLE_ALLOCATION_BYTES: usize = 1024 * 1024;
 
 const _: () = assert!(LARGEST_SINGLE_ALLOCATION_BYTES <= ADMITTED_HEAP_BYTES);
 
-/// D1-RES coexistence-oracle outcome.
+/// coexistence-oracle outcome.
 ///
 /// The oracle proves the admission ledger and the live allocator cannot
 /// silently diverge past the declared partition: every allocator-consumed
@@ -1476,7 +1476,7 @@ pub enum CoexistenceVerdict {
     },
 }
 
-/// D1-RES: authoritative coexistence check (PO-RES-02).
+/// Authoritative coexistence check (PO-RES-02).
 ///
 /// `allocator_used_bytes` is the caller-supplied live normal-arena usage
 /// (`NORMAL_HEAP_SIZE_BYTES - heap_free_bytes()`), passed in rather than read
@@ -1541,7 +1541,7 @@ pub fn check_coexistence(
     }
 }
 
-/// D1-RES boundary self-test (PO-RES-02): drive EVERY class gate and the
+/// boundary self-test (PO-RES-02): drive EVERY class gate and the
 /// global gate to rejection and prove clean, allocation-free, panic-free
 /// error paths with exact ledger restoration.
 ///

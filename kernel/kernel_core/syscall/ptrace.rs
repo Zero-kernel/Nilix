@@ -3043,7 +3043,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 ))
             };
 
-        // DAC & subject snapshot.
+        // Phase 1: DAC & subject snapshot.
         let (target_ctx1, snap1, dac1) = {
             let t = target_arc.lock();
             capture_auth(
@@ -3090,7 +3090,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
         };
         let has_cap_sys_ptrace2 = (caller_cap_eff2 & CAP_SYS_PTRACE_BIT) != 0 || caller_has_admin;
 
-        // TOCTOU re-verification & atomic attach commit.
+        // Phase 2: TOCTOU re-verification & atomic attach commit.
         enum AttachStopAction {
             None,
             KickTraceeOnly,

@@ -362,7 +362,7 @@ bitflags! {
 // Previously every field was `pub` and the struct is re-exported (lib.rs), so an
 // out-of-crate caller could assemble a filter via a struct literal carrying an
 // arbitrary `prog`, bypassing the MAX_INSNS validation entirely — voiding the
-// R170-I1 `new_trusted` seal at the construction boundary. The two fields read
+// `new_trusted` seal at the construction boundary. The two fields read
 // out-of-crate (id, flags) are exposed through the `id()`/`flags()` accessors below.
 #[derive(Debug)]
 pub struct SeccompFilter {
@@ -520,7 +520,7 @@ impl SeccompFilter {
         interpret_program(self.prog.as_slice(), self.default_action, syscall_nr, args)
     }
 
-    /// R180-2 test/oracle: true iff the install-time fast_allow bit is set.
+    /// test/oracle: true iff the install-time fast_allow bit is set.
     #[cfg(test)]
     pub fn fast_allows(&self, syscall_nr: u64) -> bool {
         syscall_nr < 512 && self.fast_allow.get(syscall_nr as usize)
@@ -568,7 +568,7 @@ fn interpret_program(
             }
             SeccompInsn::Shr(shift) => {
                 let Some(shifted) = acc.checked_shr(shift as u32) else {
-                    // RF186-11 defense in depth: trusted construction bugs must
+                    // defense in depth: trusted construction bugs must
                     // fail closed even if validation was accidentally bypassed.
                     return SeccompAction::Trap;
                 };
@@ -859,7 +859,7 @@ impl SeccompState {
             self.filters.install_prepared(prepared).map_err(|_| ())?;
         }
         if let Err(filter) = self.filters.push_reserved(filter) {
-            // U44-1 FIX: a stale/corrupt capacity token is a recoverable
+            // A stale/corrupt capacity token is a recoverable
             // publication failure. Drop the newly admitted filter and return
             // ENOMEM to the syscall caller; never abort while installing a
             // user-controlled filter chain.
@@ -874,7 +874,7 @@ impl SeccompState {
         !self.filters.is_empty()
     }
 
-    /// Read-only view of the installed filter chain. The backing
+    /// read-only view of the installed filter chain. The backing
     /// `Vec` is private (see the field doc) so the only mutation path is
     /// `add_filter`, which enforces `MAX_FILTER_INSNS_TOTAL`.
     #[inline]
@@ -1033,7 +1033,7 @@ fn validate_program_with_limit(prog: &[SeccompInsn], max_insns: usize) -> Result
 
 /// Compute fast_allow bitmap from program.
 ///
-/// # (class-eliminating semantic equivalence)
+/// # R180-2 FIX (class-eliminating semantic equivalence)
 ///
 /// INV-SEC-01: `fast_allow.get(n)` ⇒ `∀args. interpret(n, args) == Allow`.
 ///
@@ -1180,7 +1180,7 @@ fn compute_filter_id(prog: &[SeccompInsn]) -> u64 {
     hash
 }
 
-/// Check if a pledge promise set allows a syscall (driven directly from
+/// Check if a pledge promise set allows a syscall (N2.0b: driven directly from
 /// `crate::syscall_table::SYSCALL_TABLE`).
 ///
 /// Membership is resolved from the same single table that generates

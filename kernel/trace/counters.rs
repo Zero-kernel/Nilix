@@ -129,7 +129,7 @@ impl PerCpuCounters {
 
     /// Increment a counter by delta (lock-free, IRQ-safe).
     ///
-    /// R89-4 NOTE: Uses wrapping add for performance. 64-bit counters would
+    /// NOTE: Uses wrapping add for performance. 64-bit counters would
     /// require 2^64 increments to wrap (~18 quintillion events), which is
     /// impractical at any realistic event rate. If saturating semantics
     /// are ever needed, use fetch_update with saturating_add at cost of CAS loop.
@@ -198,7 +198,7 @@ static PER_CPU_COUNTERS: [PerCpuCounters; cpu_local::MAX_CPUS] =
 static RESET_BASELINES: Mutex<[[u64; TRACE_COUNTER_COUNT]; cpu_local::MAX_CPUS]> =
     Mutex::new([[0u64; TRACE_COUNTER_COUNT]; cpu_local::MAX_CPUS]);
 
-/// M4-1 (force-init): retained as a no-op hook for BSP init compatibility.
+/// (force-init): retained as a no-op hook for BSP init compatibility.
 /// `PER_CPU_COUNTERS` now lives in static `.bss`, so IRQ-context counter
 /// increments can never trigger lazy heap allocation.
 #[inline]

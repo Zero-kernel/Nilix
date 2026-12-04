@@ -393,7 +393,7 @@ impl VirtioNetDevice {
 
     /// Setup a single virtqueue.
     ///
-    /// # FIX: Returns both VirtQueue and DmaBuffer
+    /// # R95-7 FIX: Returns both VirtQueue and DmaBuffer
     ///
     /// The DmaBuffer is now returned instead of being leaked via `mem::forget`.
     /// The caller stores the DmaBuffer in the device struct, ensuring proper
@@ -439,7 +439,7 @@ impl VirtioNetDevice {
 
     /// Free a TX descriptor chain using driver-owned metadata.
     ///
-    /// # FIX: Uses tx_chain_next instead of device-controlled desc.next
+    /// # R44-1 FIX: Uses tx_chain_next instead of device-controlled desc.next
     /// This prevents a malicious device from manipulating the descriptor chain
     /// to free descriptors belonging to other in-flight operations.
     fn free_tx_chain(&mut self, head: u16) {
@@ -460,7 +460,7 @@ impl VirtioNetDevice {
 
     /// Free an RX descriptor chain using driver-owned metadata.
     ///
-    /// # FIX: Uses rx_chain_next instead of device-controlled desc.next
+    /// # R44-1 FIX: Uses rx_chain_next instead of device-controlled desc.next
     fn free_rx_chain(&mut self, head: u16) {
         if head >= self.rx_queue.size() {
             return;
@@ -503,8 +503,8 @@ impl VirtioNetDevice {
 
     /// Process one used RX entry.
     ///
-    /// # FIX: Validates used.id from device before use as array index
-    /// # FIX: Validates length and re-arms buffer on error instead of leaking
+    /// # R43-1 FIX: Validates used.id from device before use as array index
+    /// # R44-2 FIX: Validates length and re-arms buffer on error instead of leaking
     fn pop_rx_used(&mut self, pool: Option<&BufPool>) -> Result<Option<NetBuf>, RxError> {
         if self.queue_fault_pending {
             return Err(RxError::LinkDown);
@@ -612,7 +612,7 @@ impl VirtioNetDevice {
     /// rx_recycle for later reposting rather than dropped. This prevents the
     /// BufPool from being drained under packet flood conditions.
     ///
-    /// # FIX: Recycle overflow buffers
+    /// # R96-4 FIX: Recycle overflow buffers
     ///
     /// Previously, overflow buffers were dropped which would eventually drain
     /// the BufPool. Now they are moved to rx_recycle so replenish_rx() can
@@ -1023,7 +1023,7 @@ impl NetDevice for VirtioNetDevice {
     }
 
     fn rx_owned_rx_buffers(&self) -> usize {
-        // D3-NETNS-DATAPLANE RX-COMPLETION: owned = posted + completed-but-
+        // RX-COMPLETION: owned = posted + completed-but-
         // undelivered + recycle-pending. Counting only `rx_inflight` would let
         // completions piling up in `rx_ready` read as zero depth and bypass
         // the ingress loop's per-device pool cap (Codex round-21 finding 4).
@@ -1126,7 +1126,7 @@ impl NetDevice for VirtioNetDevice {
 // Helper Functions
 // ============================================================================
 
-// Removed alloc_dma_memory function that used mem::forget.
+// Removed alloc_dma_memory() function that used mem::forget().
 // DMA buffers are now allocated directly in setup_queue() and stored in the
 // VirtioNetDevice struct for proper lifetime management.
 

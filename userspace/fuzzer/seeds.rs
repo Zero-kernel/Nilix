@@ -1,5 +1,5 @@
 // Seed corpus for coverage-guided fuzzing
-// Hand-crafted test cases to bootstrap fuzzer
+// Phase 4: Hand-crafted test cases to bootstrap fuzzer
 
 #![no_std]
 

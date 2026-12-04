@@ -303,7 +303,7 @@ pub fn is_iommu_legacy() -> bool {
 /// The buffer owns its physical memory and IOMMU mapping. Callers must not
 /// use the physical/IOVA addresses after the buffer is dropped.
 ///
-/// # FIX: Device Quiescence Requirement
+/// # R95-8 FIX: Device Quiescence Requirement
 ///
 /// **IMPORTANT**: Drivers MUST quiesce their devices before dropping DmaBuffer.
 ///

@@ -385,7 +385,7 @@ impl core::fmt::Debug for PidNamespaceMembership {
     }
 }
 
-/// Allocation-free snapshot of every non-root namespace whose
+/// allocation-free snapshot of every non-root namespace whose
 /// lifecycle must remain live until a mapped PID is published in PROCESS_TABLE.
 ///
 /// `assign_pid_chain` necessarily installs namespace PID mappings before the
@@ -827,7 +827,7 @@ impl PidNamespace {
 
         let count_permit = PidNamespaceCountPermit::try_acquire()?;
 
-        // Generate unique namespace ID (overflow-safe allocation)
+        // Generate unique namespace ID (R112-2: overflow-safe allocation)
         let id = NEXT_NS_ID
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_add(1))
             .map_err(|_| PidNamespaceError::NamespaceIdOverflow)?;
@@ -1241,7 +1241,7 @@ impl PidNamespace {
         *self.init_global_pid.lock()
     }
 
-    /// R171-S-R170-5-01 FIX (SLICE 3): Clear this namespace's init mapping iff it
+    /// Clear this namespace's init mapping iff it
     /// currently names `global_pid` (identity-checked; no-op otherwise).
     ///
     /// Called from `detach_pid_chain` on process teardown — which runs AFTER
@@ -1291,7 +1291,7 @@ impl PidNamespace {
         self.shutting_down.load(Ordering::Acquire)
     }
 
-    /// R171-S-R170-5-01 FIX (SLICE 3): Mark every DESCENDANT namespace
+    /// Mark every DESCENDANT namespace
     /// shutting-down (this namespace is already marked by the caller's
     /// `mark_shutting_down`). Run at the start of the init-death cascade so a
     /// member that joins a nested namespace mid-teardown is never adopted as a
@@ -1326,7 +1326,7 @@ impl PidNamespace {
         Ok(out)
     }
 
-    /// R171-S-R170-5-01 FIX (SLICE 3): Fallible sibling of `members()` — appends
+    /// Fallible sibling of `members()` — appends
     /// every member's global PID into `out` using `try_reserve`, so an OOM during
     /// the init-death cascade cannot panic the dying task before it reaches
     /// `teardown_done` (the abandonment class this slice eliminates).
@@ -1643,7 +1643,7 @@ pub fn detach_pid_chain(chain: &[PidNamespaceMembership], global_pid: ProcessId)
     let mut retired: [Option<RetiredPidMappingCapacity>; PID_PATH_SLOTS] =
         core::array::from_fn(|_| None);
     for (index, membership) in chain.iter().enumerate() {
-        // R171-S-R170-5-01 FIX (SLICE 3): clear this namespace's init mapping if it
+        // Clear this namespace's init mapping if it
         // named the departing PID, BEFORE removing the PID. ORDERING DEPENDENCY:
         // `terminate_process` runs `handle_namespace_init_death` (whose init-filter
         // reads `init_global_pid`) STRICTLY BEFORE calling `detach_pid_chain`, so
@@ -1749,7 +1749,7 @@ pub fn get_cascade_kill_pids(ns: &PidNamespaceArc) -> AdmittedVec<ProcessId> {
     get_cascade_kill_pids_fallible(ns).unwrap_or_else(|_| AdmittedVec::new(HeapClass::CoreProcess))
 }
 
-/// R171-S-R170-5-01 FIX (SLICE 3): Fallible sibling of `get_cascade_kill_pids`.
+/// Fallible sibling of `get_cascade_kill_pids`.
 ///
 /// Identical subtree traversal and init-filter, but every `Vec` growth uses
 /// `try_reserve`, so enumerating the victims of an init-death cascade can never
@@ -1818,7 +1818,7 @@ pub fn print_pid_chain(chain: &[PidNamespaceMembership]) {
     kprintln!();
 }
 
-/// R180-22 executable probe for the child-creation/shutdown linearization
+/// executable probe for the child-creation/shutdown linearization
 /// contract. Once shutdown wins, neither construction nor commit publication
 /// may treat the namespace as a live source.
 pub fn run_shutdown_creation_self_test() {

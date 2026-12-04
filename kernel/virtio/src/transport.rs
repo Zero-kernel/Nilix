@@ -83,7 +83,7 @@ impl VirtioTransport {
         }
     }
 
-    /// Write status 0 and poll until the device acknowledges reset
+    /// write status 0 and poll until the device acknowledges reset
     /// (status reads back as 0), with a bounded spin. Returns false if the
     /// device never quiesced — callers must not free DMA pages for reuse.
     ///
@@ -375,7 +375,7 @@ impl VirtioTransport {
     ///
     /// This is a generic method that reads the device config into any `repr(C)` struct.
     ///
-    /// Returns `None` when `size_of::<T>` exceeds the validated
+    /// Returns `None` when `size_of::<T>()` exceeds the validated
     /// device-config window rather than reading outside it.
     ///
     /// # Safety

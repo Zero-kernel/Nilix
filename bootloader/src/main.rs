@@ -31,7 +31,7 @@ const KERNEL_VIRT_BASE: u64 = 0xffffffff80000000;
 /// `kernel/mm/memory.rs`. Bump on any change to the `BootInfo` layout.
 const BOOT_INFO_VERSION: u64 = 3;
 
-/// N3.1a (#67): Dedicated high-half linear direct map (`PML4[273]`), decoupled
+/// Dedicated high-half linear direct map (`PML4[273]`), decoupled
 /// from the 1 GiB kernel image window at `PML4[511]/PDPT[510]`.
 const DIRECT_MAP_PML4_INDEX: usize = 273;
 const DIRECT_MAP_OFFSET: u64 = 0xffff_8880_0000_0000;
@@ -81,7 +81,7 @@ const _: () = assert!(KASLR_MAX_SLIDE.is_multiple_of(KASLR_SLIDE_GRANULARITY));
 const _: () = assert!(KERNEL_PHYS_BASE + KASLR_MAX_SLIDE < KERNEL_PHYS_WINDOW_END);
 const _: () = assert!(KASLR_SLOT_COUNT <= u16::MAX as usize + 1);
 
-/// U55-6: Position-independent 64-bit CR3-switch-and-jump stub copied into a
+/// Position-independent 64-bit CR3-switch-and-jump stub copied into a
 /// dedicated 4 KiB `LOADER_CODE` page below `DIRECT_MAP_MAX_ADDRESS`.
 ///
 /// Register contract on entry (interrupts disabled, EFER.NXE=1, CR0.WP=1):
@@ -95,7 +95,7 @@ const _: () = assert!(KASLR_SLOT_COUNT <= u16::MAX as usize + 1);
 /// - `0f 0b`:    `ud2`           (unreachable trap)
 const CR3_TRANSITION_STUB: [u8; 8] = [0x0F, 0x22, 0xD8, 0x41, 0xFF, 0xE0, 0x0F, 0x0B];
 
-/// U55-6 / N3.1a: Fail-closed verification of the boot page tables before `ExitBootServices`.
+/// Fail-closed verification of the boot page tables before `ExitBootServices`.
 ///
 /// Proves that from the very first instruction after `mov cr3, rax`:
 /// 1. Neither `PML4[0]` (identity map), `PML4[273]` (linear direct map), nor
@@ -778,7 +778,7 @@ pub struct BootInfo {
     /// Physical base where the kernel image was loaded
     /// (`KERNEL_PHYS_BASE + kaslr_slide`).
     pub kernel_phys_base: u64,
-    /// In-memory size of the kernel image in bytes.
+    /// in-memory size of the kernel image in bytes.
     pub kernel_phys_size: u64,
     /// BootInfo ABI version (see `BOOT_INFO_VERSION`).
     pub version: u64,
@@ -786,14 +786,14 @@ pub struct BootInfo {
     /// means the complete candidate order was uniformly randomized; the slide
     /// alone never proves KASLR because deterministic relocation is permitted.
     pub kaslr_flags: u64,
-    /// N3.1a (#67): virtual base of the linear physical direct map (`PML4[273]`).
+    /// Virtual base of the linear physical direct map (`PML4[273]`).
     pub direct_map_base: u64,
-    /// N3.1a (#67): exclusive upper physical bound covered by `PML4[273]`
+    /// Exclusive upper physical bound covered by `PML4[273]`
     /// (1 GiB multiple, `>= 1 GiB`, `<= DIRECT_MAP_MAX_PHYS_CAP`).
     pub direct_map_limit: u64,
 }
 
-/// N3.1a (#67): inspect the UEFI memory map before page-table construction so
+/// Inspect the UEFI memory map before page-table construction so
 /// `PML4[273]` maps every write-back RAM and firmware range up to 64 GiB while
 /// leaving pure PCI MMIO holes unmapped.
 fn discover_direct_map_plan(boot_services: &BootServices) -> (u64, Vec<(u64, u64)>) {
@@ -1367,7 +1367,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
         boot_info_page as *mut BootInfo
     };
 
-    // N3.1a (#67): size the linear direct map (`PML4[273]`) from UEFI RAM/firmware descriptors.
+    // Size the linear direct map (`PML4[273]`) from UEFI RAM/firmware descriptors.
     let (direct_map_limit, direct_map_ranges) =
         discover_direct_map_plan(system_table.boot_services());
     info!(
@@ -1393,7 +1393,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
 
         let boot_services = system_table.boot_services();
 
-        // U55-6: Allocate a dedicated 4 KiB LOADER_CODE page for the CR3-switch
+        // Allocate a dedicated 4 KiB LOADER_CODE page for the CR3-switch
         // transition stub so PML4[0] never needs any RWX region or bootloader
         // .text execution after `mov cr3`.
         let transition_stub_phys = boot_services
@@ -1478,7 +1478,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
         // - The CR3 transition stub's high-half alias is R+NX so it has zero
         //   writable alias while executing in PML4[0].
         // - No final high-half leaf is both writable and executable.
-        // Use the exact address returned by UEFI allocation,
+        // use the exact address returned by UEFI allocation,
         // not a recomputation from the requested base and slide.  The latter
         // can diverge on firmware that applies an address adjustment or on a
         // future allocator implementation with a different placement policy.
@@ -1523,7 +1523,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                         .checked_add((page_index as u64) * KERNEL_PAGE_SIZE)
                         .expect("kernel PT physical address overflow");
                     let flags = if phys_page == transition_stub_phys {
-                        // U55-6: High-half alias of the R-X CR3 transition stub
+                        // High-half alias of the R-X CR3 transition stub
                         // must be non-writable and non-executable (R--).
                         Flags::PRESENT | Flags::NO_EXECUTE
                     } else {
@@ -1565,7 +1565,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
             Flags::PRESENT | Flags::WRITABLE,
         );
 
-        // N3.1a (#67): Build dedicated linear direct map at PML4[273]
+        // Build dedicated linear direct map at PML4[273]
         // (`0xffff_8880_0000_0000`), mapping 0..direct_map_limit with RW+NX 2 MiB
         // huge pages for RAM/firmware regions while splitting PD[0], kernel-image
         // buckets, and the CR3 transition stub to 4 KiB leaves (RO+NX on executable
@@ -1667,7 +1667,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
         let pdpt_low_ptr = pdpt_low_frame as *mut PageTable;
         core::ptr::write_bytes(pdpt_low_ptr as *mut u8, 0, 4096);
 
-        // U55-6: Hardened 0..4 GiB early-boot identity map with ZERO RWX leaves
+        // Hardened 0..4 GiB early-boot identity map with ZERO RWX leaves
         // and ZERO writable aliases of executable pages:
         // - Every 2 MiB huge page is mapped RW+NX (never executable).
         // - In PDPT[0] (0..1 GiB), PD[0], all kernel-image buckets, and the
@@ -1756,7 +1756,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
         //   PD:    0xFFFFFF7F80000000 + pml4_idx * 0x200000 + pdpt_idx * 0x1000
         //   PT:    0xFFFFFF0000000000 + pml4_idx * 0x40000000 + pdpt_idx * 0x200000 + pd_idx * 0x1000
         //
-        // L-6 fix: Add NO_EXECUTE flag to prevent code execution from page table pages.
+        // Add NO_EXECUTE flag to prevent code execution from page table pages.
         // This is defense-in-depth: even if an attacker can write to page tables via
         // the recursive mapping, they cannot execute code from them.
         (&mut *pml4_ptr)[510].set_addr(
@@ -1764,7 +1764,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
             Flags::PRESENT | Flags::WRITABLE | Flags::NO_EXECUTE,
         );
 
-        // U55-6: Verify W^X and zero cross-alias W+X before ExitBootServices.
+        // Verify W^X and zero cross-alias W+X before ExitBootServices.
         verify_boot_page_tables(pml4_frame, transition_stub_phys);
         info!("U55-6: Boot page tables verified (0 RWX leaves, 0 cross-alias W+X, 1 R-X handoff page)");
 
@@ -1889,7 +1889,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
         core::mem::forget(memory_map);
     }
 
-    // U55-6: Switch to the W^X-hardened PML4 and jump directly into high-half
+    // Switch to the W^X-hardened PML4 and jump directly into high-half
     // kernel `_start` via the single 4 KiB R-X transition stub page.
     // F9: only now, with boot services gone, so firmware never runs on or edits
     // the kernel's tables. Bootloader `.text` is NX under the new PML4, so

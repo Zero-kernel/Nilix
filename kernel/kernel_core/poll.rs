@@ -1,6 +1,6 @@
 //! poll(7) / select(23) / pselect6(270) / ppoll(271) — pure ABI + readiness core.
 //!
-//! M0-6 Post-M0 (Priority 1: event infrastructure). This module holds ONLY the
+//! Post-M0 (Priority 1: event infrastructure). This module holds ONLY the
 //! pure, lock-free, allocation-free pieces of the poll/select family: the POLL*
 //! constants, the `PollFd` wire struct, the `fd_set` bitmap codec, the
 //! timeout-conversion math, and the revents masking / select-bit mapping. The
@@ -704,7 +704,7 @@ pub fn fd_set_trim(bits: &mut [u64], nfds: usize) {
 // ────────────────────────────────────────────────────────────────────────────
 // Timeout conversion. This kernel's tick is milliseconds, so poll timeouts are
 // converted to a whole-ms bound (ceil, min 1 for any nonzero request — the
-// R172-20 nanosleep rounding rule: never under-sleep a sub-ms request into a
+// nanosleep rounding rule: never under-sleep a sub-ms request into a
 // busy no-op). Returns Ok(None) for "infinite", Ok(Some(ms)) for a bound.
 // ────────────────────────────────────────────────────────────────────────────
 

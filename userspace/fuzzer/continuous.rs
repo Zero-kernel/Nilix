@@ -1,5 +1,5 @@
 // Continuous fuzzing loop - runs 24/7 in CI
-// CI Integration & Continuous Fuzzing
+// Phase 7: CI Integration & Continuous Fuzzing
 
 use crate::corpus::Corpus;
 use crate::coverage::Coverage;

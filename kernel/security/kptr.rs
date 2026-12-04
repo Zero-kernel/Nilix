@@ -202,7 +202,7 @@ pub fn reseed_from_entropy() -> u64 {
 /// CSPRNG (strong) rather than the TSC fallback (weak). Turns KPTR_STRONG_SEEDED
 /// from a write-only flag into a readable property so a caller that must not
 /// expose hashed kernel pointers under weak seeding can gate on it.
-/// S-5 FIX: consumed by the kdump export choke-point (`trace::kdump`), which
+/// Consumed by the kdump export choke-point (`trace::kdump`), which
 /// substitutes a constant sentinel for the obfuscated hash while the secret is
 /// still TSC-weak (a weak-secret hash is potentially invertible; a constant is not).
 pub fn kptr_strongly_seeded() -> bool {
@@ -279,7 +279,7 @@ fn tsc_entropy() -> u64 {
             options(nomem, nostack, preserves_flags)
         );
     }
-    // R169-L5 FIX (operator-precedence / KASLR-in-logs entropy, VD-08):
+    // (operator-precedence / KASLR-in-logs entropy, VD-08):
     // Assemble the full 64-bit TSC FIRST, then XOR the mixing constant across
     // ALL bits. The prior one-liner
     //   ((high as u64) << 32) | (low as u64) ^ 0x5bf0_a8a5_5a5a_f00d

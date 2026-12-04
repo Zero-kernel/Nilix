@@ -111,7 +111,7 @@ fn ct_is_all_zero(bytes: &[u8]) -> bool {
 /// This function is idempotent and thread-safe. On first call, it runs the KAT.
 /// Subsequent calls observe the cached result. Returns `true` if KAT passed.
 ///
-/// # FIX: Deadlock-Free KAT Execution
+/// # R94-1 FIX: Deadlock-Free KAT Execution
 ///
 /// Previous implementation used `spin_loop()` to wait for a concurrent KAT runner.
 /// On single-core CPUs or with strict priority scheduling, this caused permanent
@@ -141,7 +141,7 @@ fn ensure_kat() -> bool {
 
     // Slow path: KAT not yet complete.
     //
-    // Never spin_loop waiting for another thread. On single-core or
+    // Never spin_loop() waiting for another thread. On single-core or
     // with strict priority scheduling, spinning deadlocks the system. Instead, each
     // caller runs KAT independently and attempts to publish the result.
 

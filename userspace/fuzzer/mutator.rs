@@ -1,5 +1,5 @@
 // Mutator engine for coverage-guided fuzzing
-// Implements multiple mutation strategies
+// Phase 4: Implements multiple mutation strategies
 
 #![no_std]
 

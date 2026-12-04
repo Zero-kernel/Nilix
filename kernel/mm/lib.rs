@@ -37,7 +37,7 @@ pub mod memory;
 pub mod oom_killer;
 pub mod page_cache;
 pub mod page_table;
-/// N3.1b (`HEAP-SCALE`, #67): buddy-backed slab + large-page kernel heap allocator.
+/// buddy-backed slab + large-page kernel heap allocator.
 pub mod slab;
 pub mod tlb_shootdown;
 

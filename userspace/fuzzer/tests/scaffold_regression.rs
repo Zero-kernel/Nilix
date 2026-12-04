@@ -1,7 +1,7 @@
 //! Compile and exercise the formerly-unwired Phase-7 crash triage module.
 //!
 //! Keeping this module in a host integration target prevents API drift from
-//! being hidden by the guest-only `mod.rs` scaffold (U57-4).
+//! being hidden by the guest-only `mod.rs` scaffold.
 
 #![allow(dead_code)]
 

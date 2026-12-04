@@ -1240,7 +1240,7 @@ pub fn probe_devices(iommu_required: bool) -> Option<ProbedBlockDevice> {
         0x10001000, // Common virtio-mmio base
         0x10002000, // Secondary virtio-mmio base
     ];
-    // D0-ISO-1 Approach A: reach them through the high-half direct
+    // Approach A: reach them through the high-half direct
     // map (physical 0-1 GiB), never the identity map: a device found here is
     // driven at run time under process roots, which carry no identity map.
     const _: () = assert!(VIRTIO_MMIO_BASES[1] + 0x1000 <= 0x4000_0000);

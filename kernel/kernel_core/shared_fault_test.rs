@@ -1,4 +1,4 @@
-//! ST-K2-P2 guest-only race oracles (`syscall_test` builds).
+//! guest-only race oracles (`syscall_test` builds).
 //!
 //! (b) Cross-CPU page-table holder: munmap pauses in Phase 2, holding PT_LOCK
 //! with IF=0 just before its range shootdown, until a CLONE_VM sibling on

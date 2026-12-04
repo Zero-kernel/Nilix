@@ -349,7 +349,7 @@ impl FsError {
 
 /// Convert VFS Stat to kernel_core VfsStat for syscall interface.
 ///
-/// D2-ABI-STAT-LAYOUT: the target is the Linux x86-64 `struct stat` wire
+/// The target is the Linux x86-64 `struct stat` wire
 /// layout (nlink/rdev widen to u64; size/blksize/blocks are signed). Every
 /// in-tree filesystem's maximum file size/block count is orders of magnitude
 /// below `i64::MAX` (ext2 ≤ 2 TiB, ramfs/initramfs bounded by RAM), but the

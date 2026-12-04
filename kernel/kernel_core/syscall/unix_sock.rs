@@ -1233,7 +1233,7 @@ pub(super) fn sys_unix_sendto_resolved(
     // Single-allocation path for DGRAM/SEQPACKET and fallback stream sends.
     let data = if len > 0 {
         validate_user_ptr(buf, len)?;
-        // Pre-admit exact payload storage BEFORE allocating.
+        // pre-admit exact payload storage BEFORE allocating.
         let mut admitted = AdmittedVec::try_zeroed(HeapClass::SocketPayload, len)
             .map_err(|_| SyscallError::ENOMEM)?;
         copy_from_user(admitted.as_mut_slice(), buf)?;

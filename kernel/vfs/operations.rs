@@ -3907,7 +3907,7 @@ impl Vfs {
         )
     }
 
-    /// N2.1 + N2.4 + N4: Read an executable file directly into a page-backed
+    /// + N4: Read an executable file directly into a page-backed
     /// [`kernel_core::ExecImage`] while capturing `S_ISUID` / `S_ISGID` inode
     /// bits, the symlink-resolved display path, and a pinned VFS file handle
     /// for `/proc/[pid]/exe`.
@@ -4402,7 +4402,7 @@ impl Vfs {
                     {
                         Err(replacement)
                     } else {
-                        // GAP-5 slice 2: the snapshot check and the store share one handle
+                        // The snapshot check and the store share one handle
                         // critical section, so a CLONE_FS sharer's chdir cannot interleave.
                         proc.fs.replace_if_matches(&context.fs, replacement)
                     }
@@ -4639,7 +4639,7 @@ impl Vfs {
             .map_err(crate::manager::fs_error_to_syscall)
     }
 
-    /// Wave 6: `setxattr` / `lsetxattr` / `fsetxattr` / `setxattrat`.
+    /// `setxattr` / `lsetxattr` / `fsetxattr` / `setxattrat`.
     pub fn xattr_set_at(
         &self,
         dirfd: i32,
@@ -4699,7 +4699,7 @@ impl Vfs {
         Ok(())
     }
 
-    /// Wave 6: `getxattr` / `lgetxattr` / `fgetxattr` / `getxattrat`.
+    /// `getxattr` / `lgetxattr` / `fgetxattr` / `getxattrat`.
     pub fn xattr_get_at(
         &self,
         dirfd: i32,
@@ -4744,7 +4744,7 @@ impl Vfs {
         store_getxattr(resolved.inode.fs_id(), stat.ino, name, dst)
     }
 
-    /// Wave 6: `listxattr` / `llistxattr` / `flistxattr` / `listxattrat`.
+    /// `listxattr` / `llistxattr` / `flistxattr` / `listxattrat`.
     pub fn xattr_list_at(
         &self,
         dirfd: i32,
@@ -4771,7 +4771,7 @@ impl Vfs {
         store_listxattr(resolved.inode.fs_id(), stat.ino, include_trusted, dst)
     }
 
-    /// Wave 6: `removexattr` / `lremovexattr` / `fremovexattr` / `removexattrat`.
+    /// `removexattr` / `lremovexattr` / `fremovexattr` / `removexattrat`.
     pub fn xattr_remove_at(
         &self,
         dirfd: i32,
@@ -8716,7 +8716,7 @@ mod tests {
     }
 
     #[test]
-    fn n4_exec_canonical_path_follows_symlinks_and_dotdot() {
+    fn exec_canonical_path_follows_symlinks_and_dotdot() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let vfs = fixture();
@@ -8759,7 +8759,7 @@ mod tests {
     }
 
     #[test]
-    fn n4_proc_exe_stays_bound_across_replace_rename_and_unlink() {
+    fn proc_exe_stays_bound_across_replace_rename_and_unlink() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let vfs = fixture();
@@ -8942,7 +8942,7 @@ mod tests {
     }
 
     #[test]
-    fn n4_proc_exe_openat2_ptrace_and_hardlink_unlink_contracts() {
+    fn proc_exe_openat2_ptrace_and_hardlink_unlink_contracts() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let vfs = fixture();
@@ -9441,7 +9441,7 @@ mod tests {
     }
 
     #[test]
-    fn n4_relative_exec_succeeds_in_deep_directory_beyond_4096_bytes() {
+    fn relative_exec_succeeds_in_deep_directory_beyond_4096_bytes() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let vfs = fixture();

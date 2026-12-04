@@ -180,7 +180,7 @@ impl VirtQueue {
         if self.fatal.load(Ordering::Acquire) {
             return None;
         }
-        // R44-8 LOCK ORDER FIX: Lock alloc_bitmap first, then free_list
+        // LOCK ORDER FIX: Lock alloc_bitmap first, then free_list
         // This matches the order in free_desc to prevent deadlock
         let mut alloc = self.alloc_bitmap.lock();
         let mut free = self.free_list.lock();
@@ -193,7 +193,7 @@ impl VirtQueue {
 
     /// Free a descriptor back to the free list.
     ///
-    /// # FIX: Added bounds check, allocation tracking, and double-free detection
+    /// # R43-3 + R44-8 FIX: Added bounds check, allocation tracking, and double-free detection
     /// - Validates index is within queue bounds
     /// - Checks descriptor was actually allocated before freeing
     /// - Ignores duplicate free attempts to prevent descriptor aliasing
@@ -203,7 +203,7 @@ impl VirtQueue {
             return;
         }
 
-        // R44-8 LOCK ORDER FIX: Lock alloc_bitmap first, then free_list
+        // LOCK ORDER FIX: Lock alloc_bitmap first, then free_list
         let mut alloc = self.alloc_bitmap.lock();
         let mut free = self.free_list.lock();
 
@@ -269,7 +269,7 @@ impl VirtQueue {
     ///
     /// Returns `None` if no used entries are available.
     ///
-    /// # FIX: Validates used.idx jumps to prevent reading stale ring slots.
+    /// # R44-5 FIX: Validates used.idx jumps to prevent reading stale ring slots.
     /// A malformed jump poisons the queue; the owner must reset before reuse.
     pub fn pop_used(&self) -> Option<VringUsedElem> {
         unsafe {

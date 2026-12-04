@@ -108,7 +108,7 @@ static SECCOMP_INITIALIZED: AtomicBool = AtomicBool::new(false);
 /// * `evaluator` - Function to evaluate seccomp filters for current process
 /// * `enabled_check` - Function to check if current process has seccomp enabled
 ///
-/// # FIX
+/// # R65-14 FIX
 ///
 /// Sets SECCOMP_INITIALIZED to true after registering callbacks.
 /// After this point, if the evaluator is somehow unset, syscalls will be
@@ -263,13 +263,13 @@ pub fn pledge_to_filter(promises: PledgePromises) -> SeccompFilter {
 ///
 /// This is the main entry point called from syscall dispatcher.
 ///
-/// # FIX
+/// # R29-2 FIX
 ///
 /// Previously this function always returned Allow, completely bypassing
 /// seccomp filters. Now it delegates to the registered callback from
 /// kernel_core which evaluates the actual process's SeccompState.
 ///
-/// # FIX: Fail-Closed After Initialization
+/// # R65-14 FIX: Fail-Closed After Initialization
 ///
 /// The behavior depends on the initialization state:
 ///
@@ -307,7 +307,7 @@ pub fn evaluate_current(syscall_nr: u64, args: &[u64; 6]) -> SeccompVerdict {
 
 /// Check if current process has seccomp enabled.
 ///
-/// # FIX
+/// # R29-2 FIX
 ///
 /// Previously this always returned false. Now it delegates to the
 /// registered callback from kernel_core.
@@ -393,7 +393,7 @@ pub fn init() {
 // In-kernel self-test (boot suite)
 // ============================================================================
 
-/// R171-CG2x1 self-test: the per-process seccomp filter chain MUST be bounded by
+/// self-test: the per-process seccomp filter chain MUST be bounded by
 /// `MAX_FILTER_INSNS_TOTAL`. Installing filters in a loop must REJECT (Err → the
 /// caller maps it to ENOMEM) before the chain grows without bound, and the
 /// cumulative instruction count must stay within the cap.
@@ -633,7 +633,7 @@ mod tests {
         assert!(!f.fast_allows(x));
     }
 
-    /// First-match Allow still fast-paths.
+    /// first-match Allow still fast-paths.
     #[test]
     fn first_allow_wins_fast_path() {
         let x = 7u64;
@@ -681,7 +681,7 @@ mod tests {
         assert!(!f.fast_allows(0));
     }
 
-    /// Pledge/strict generators still receive fast bits (efficiency).
+    /// pledge/strict generators still receive fast bits (efficiency).
     #[test]
     fn strict_and_pledge_keep_fast_path() {
         let strict = strict_filter();

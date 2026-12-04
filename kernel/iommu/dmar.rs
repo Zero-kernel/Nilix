@@ -452,7 +452,7 @@ impl RmrrEntry {
 
     /// Get size in bytes.
     pub fn size(&self) -> u64 {
-        // U28-2 FIX: RMRR addresses come from firmware.  Never let an
+        // RMRR addresses come from firmware.  Never let an
         // inverted/overflowing inclusive range wrap into a huge allocation or
         // mapping request; zero is the fail-closed representation for an
         // invalid range and callers can use `checked_size` when they need to
@@ -714,7 +714,7 @@ unsafe fn find_dmar_in_sdt(
         return Err(DmarError::InvalidStructure);
     }
     let total_len = header.length as usize;
-    // Cap both checksum bytes and child-pointer work before
+    // cap both checksum bytes and child-pointer work before
     // windowing or traversing the firmware-controlled root table.
     let entry_count = validate_root_table_layout(total_len, entry_width)?;
     // Re-window the whole table and checksum it before trusting any entry.
@@ -775,7 +775,7 @@ fn resolve_rsdp_roots(
 /// Find the DMAR table in ACPI. `rsdp_phys` is the bootloader-supplied RSDP
 /// physical address (0 if none → BIOS scan).
 ///
-/// FAILURE TAXONOMY (the fail-open → fail-closed hinge):
+/// FAILURE TAXONOMY (the fail-open → fail-closed hinge, R171-G5-01-B):
 /// - `NotFound`: no bootloader RSDP was advertised and the BIOS scan found none,
 ///   or valid ACPI contains no DMAR → legacy bypass is permitted by the caller.
 /// - `InvalidStructure`: ACPI exists but is uninspectable/malformed — a non-zero
@@ -872,7 +872,7 @@ unsafe fn parse_dmar_at(
 
     let table = core::slice::from_raw_parts(table_ptr, validated_len);
 
-    // R180-28 FIX, pass 1: validate the complete structure graph, enforce all
+    // FIX, pass 1: validate the complete structure graph, enforce all
     // count/work limits, and calculate the full requested Vec backing storage.
     // This pass performs no heap allocation.
     let plan = scan_dmar_layout(table)?;
