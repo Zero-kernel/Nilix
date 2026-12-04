@@ -13,16 +13,16 @@
 use super::*;
 use core::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
-const CAP_DAC_READ_SEARCH_P3: u32 = 2;
-const CAP_SYS_RAWIO_P3: u32 = 17;
-const CAP_SYS_PTRACE_P3: u32 = 19;
-const CAP_SYS_PACCT_P3: u32 = 20;
-const CAP_SYS_ADMIN_P3: u32 = 21;
-const CAP_SYS_NICE_P3: u32 = 23;
-const CAP_SYS_TIME_P3: u32 = 25;
-const CAP_SYS_TTY_CONFIG_P3: u32 = 26;
+const CAP_DAC_READ_SEARCH: u32 = 2;
+const CAP_SYS_RAWIO: u32 = 17;
+const CAP_SYS_PTRACE: u32 = 19;
+const CAP_SYS_PACCT: u32 = 20;
+const CAP_SYS_ADMIN: u32 = 21;
+const CAP_SYS_NICE: u32 = 23;
+const CAP_SYS_TIME: u32 = 25;
+const CAP_SYS_TTY_CONFIG: u32 = 26;
 
-fn current_has_root_cap_p3(cap_bit: u32) -> Result<bool, SyscallError> {
+fn current_has_root_cap(cap_bit: u32) -> Result<bool, SyscallError> {
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     crate::process::with_process_ref(pid, |process| -> Result<bool, SyscallError> {
         let proc = process.lock();
@@ -101,8 +101,8 @@ fn authorize_ptrace_read_dac(
             p.user_ns.map_uid_from_ns(c.uid),
             p.user_ns.map_gid_from_ns(c.gid),
             c.cap_permitted,
-            c.has_cap(CAP_SYS_PTRACE_P3),
-            c.has_cap(CAP_SYS_NICE_P3),
+            c.has_cap(CAP_SYS_PTRACE),
+            c.has_cap(CAP_SYS_NICE),
             lsm_ctx,
         ))
     })
@@ -186,7 +186,7 @@ pub(super) fn sys_getdents(fd: u32, dirp: *mut u8, count: u32) -> SyscallResult 
     if dirp.is_null() || count == 0 {
         return Err(SyscallError::EINVAL);
     }
-    let cb = get_vfs_wave8_callbacks()?;
+    let cb = get_vfs_modern_mount_callbacks()?;
     (cb.readdir_legacy)(fd_i32, count as usize, dirp)
 }
 
@@ -263,7 +263,7 @@ pub(super) fn sys_sysfs(option: i32, arg1: usize, arg2: usize) -> SyscallResult 
 
 /// vhangup(153) - simulate hangup on controlling terminal (fail closed until TTY revoke wired).
 pub(super) fn sys_vhangup() -> SyscallResult {
-    if !current_has_root_cap_p3(CAP_SYS_TTY_CONFIG_P3)? {
+    if !current_has_root_cap(CAP_SYS_TTY_CONFIG)? {
         return Err(SyscallError::EPERM);
     }
     Err(SyscallError::EOPNOTSUPP)
@@ -292,7 +292,7 @@ pub(super) fn sys_clock_adjtime(clk_id: i32, txc_ptr: *mut u8) -> SyscallResult 
     copy_from_user(&mut raw, txc_ptr as *const u8)?;
     let modes = u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
     if modes != 0 && modes != ADJ_OFFSET_SS_READ {
-        if !current_has_root_cap_p3(CAP_SYS_TIME_P3)? {
+        if !current_has_root_cap(CAP_SYS_TIME)? {
             return Err(SyscallError::EPERM);
         }
         return Err(SyscallError::EOPNOTSUPP);
@@ -317,7 +317,7 @@ pub(super) fn sys_clock_adjtime(clk_id: i32, txc_ptr: *mut u8) -> SyscallResult 
 
 /// acct(163) - enable or disable BSD process accounting.
 pub(super) fn sys_acct(filename: *const u8) -> SyscallResult {
-    if !current_has_root_cap_p3(CAP_SYS_PACCT_P3)? {
+    if !current_has_root_cap(CAP_SYS_PACCT)? {
         return Err(SyscallError::EPERM);
     }
     if filename.is_null() {
@@ -329,7 +329,7 @@ pub(super) fn sys_acct(filename: *const u8) -> SyscallResult {
 /// swapon(167) - start swapping to file/device (not supported in Nilix).
 pub(super) fn sys_swapon(path: *const u8, swapflags: i32) -> SyscallResult {
     const SWAP_VALID_MASK: i32 = 0x0007_ffff;
-    if !current_has_root_cap_p3(CAP_SYS_ADMIN_P3)? {
+    if !current_has_root_cap(CAP_SYS_ADMIN)? {
         return Err(SyscallError::EPERM);
     }
     if (swapflags & !SWAP_VALID_MASK) != 0 {
@@ -340,7 +340,7 @@ pub(super) fn sys_swapon(path: *const u8, swapflags: i32) -> SyscallResult {
 
 /// swapoff(168) - stop swapping to file/device.
 pub(super) fn sys_swapoff(path: *const u8) -> SyscallResult {
-    if !current_has_root_cap_p3(CAP_SYS_ADMIN_P3)? {
+    if !current_has_root_cap(CAP_SYS_ADMIN)? {
         return Err(SyscallError::EPERM);
     }
     with_user_path_str(path, |_| Err(SyscallError::EINVAL))
@@ -351,7 +351,7 @@ pub(super) fn sys_iopl(level: u32) -> SyscallResult {
     if level > 3 {
         return Err(SyscallError::EINVAL);
     }
-    if level > 0 && !current_has_root_cap_p3(CAP_SYS_RAWIO_P3)? {
+    if level > 0 && !current_has_root_cap(CAP_SYS_RAWIO)? {
         return Err(SyscallError::EPERM);
     }
     if level == 0 {
@@ -365,7 +365,7 @@ pub(super) fn sys_ioperm(from: usize, num: usize, turn_on: i32) -> SyscallResult
     if from.checked_add(num).is_none_or(|e| e > 0x10000) {
         return Err(SyscallError::EINVAL);
     }
-    if turn_on != 0 && !current_has_root_cap_p3(CAP_SYS_RAWIO_P3)? {
+    if turn_on != 0 && !current_has_root_cap(CAP_SYS_RAWIO)? {
         return Err(SyscallError::EPERM);
     }
     if turn_on == 0 {
@@ -388,8 +388,8 @@ pub(super) fn sys_ioprio_set(which: i32, who: i32, ioprio: i32) -> SyscallResult
         return Err(SyscallError::EINVAL);
     }
     if class == IOPRIO_CLASS_RT
-        && !current_has_root_cap_p3(CAP_SYS_NICE_P3)?
-        && !current_has_root_cap_p3(CAP_SYS_ADMIN_P3)?
+        && !current_has_root_cap(CAP_SYS_NICE)?
+        && !current_has_root_cap(CAP_SYS_ADMIN)?
     {
         return Err(SyscallError::EPERM);
     }
@@ -405,7 +405,7 @@ pub(super) fn sys_ioprio_set(which: i32, who: i32, ioprio: i32) -> SyscallResult
                 p.thread_group.pgid(),
                 p.user_ns.id().raw(),
                 crate::pid_namespace::owning_namespace(&p.pid_ns_chain),
-                p.user_ns.is_root() && (c.has_cap(CAP_SYS_NICE_P3) || c.has_cap(CAP_SYS_ADMIN_P3)),
+                p.user_ns.is_root() && (c.has_cap(CAP_SYS_NICE) || c.has_cap(CAP_SYS_ADMIN)),
             ))
         })
         .ok_or(SyscallError::ESRCH)??;
@@ -798,7 +798,7 @@ pub(super) fn sys_open_by_handle_at(
     handle_ptr: *const u8,
     _flags: i32,
 ) -> SyscallResult {
-    if !current_has_root_cap_p3(CAP_DAC_READ_SEARCH_P3)? {
+    if !current_has_root_cap(CAP_DAC_READ_SEARCH)? {
         return Err(SyscallError::EPERM);
     }
     if mount_fd < 0 && mount_fd != AT_FDCWD {
@@ -1011,7 +1011,7 @@ pub(super) fn sys_mbind(
     if (flags & !VALID_FLAGS) != 0 || (addr & 0xfff) != 0 {
         return Err(SyscallError::EINVAL);
     }
-    if (flags & MPOL_MF_MOVE_ALL) != 0 && !current_has_root_cap_p3(CAP_SYS_NICE_P3)? {
+    if (flags & MPOL_MF_MOVE_ALL) != 0 && !current_has_root_cap(CAP_SYS_NICE)? {
         return Err(SyscallError::EPERM);
     }
     let pure = validate_mpol_mode(mode as i32)?;
@@ -1108,7 +1108,7 @@ pub(super) fn sys_move_pages(
     if (flags & !(MPOL_MF_MOVE | MPOL_MF_MOVE_ALL)) != 0 {
         return Err(SyscallError::EINVAL);
     }
-    if (flags & MPOL_MF_MOVE_ALL) != 0 && !current_has_root_cap_p3(CAP_SYS_NICE_P3)? {
+    if (flags & MPOL_MF_MOVE_ALL) != 0 && !current_has_root_cap(CAP_SYS_NICE)? {
         return Err(SyscallError::EPERM);
     }
     let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
@@ -1490,7 +1490,7 @@ fn current_key_caller() -> Result<KeyCaller, SyscallError> {
             uid: c.euid,
             gid: c.egid,
             session_keyring: p.session_keyring,
-            is_admin: p.user_ns.is_root() && c.has_cap(CAP_SYS_ADMIN_P3),
+            is_admin: p.user_ns.is_root() && c.has_cap(CAP_SYS_ADMIN),
         })
     })
     .ok_or(SyscallError::ESRCH)?

@@ -4,7 +4,7 @@
 # ============================================================================
 # P0-B VT-1: silent skip is a defect. This harness FAILS when:
 #   - smp_online does not PASS
-#   - fewer than 3 r175_d0_cross_* tests PASS
+#   - fewer than 3 smp_cross_* tests PASS
 #   - fewer than 4 CPUs are reported online
 # ============================================================================
 set -u
@@ -23,7 +23,7 @@ if [[ ! "$TO" =~ ^([1-9]|[1-9][0-9]|[1-8][0-9][0-9]|900)$ ]]; then
     exit 2
 fi
 MIN_CPUS=4
-MIN_R175=3
+MIN_SMP_CROSS=3
 EXPECTED_READY_SUMMARY='[SMP] process-deferred gate complete: 3/3 APs acknowledged'
 
 if ! command -v python3 >/dev/null 2>&1; then
@@ -139,8 +139,8 @@ fatal_exceptions=${fatal_exceptions:-0}
 
 smp_online=$(grep -cE 'smp_online.*PASS' "$ser" 2>/dev/null)
 smp_online=${smp_online:-0}
-r175_tests=$(grep -cE 'r175_d0_cross_.*PASS' "$ser" 2>/dev/null)
-r175_tests=${r175_tests:-0}
+smp_cross_tests=$(grep -cE 'smp_cross_.*PASS' "$ser" 2>/dev/null)
+smp_cross_tests=${smp_cross_tests:-0}
 
 online_cpus=$(grep -oE '[0-9]+ CPU\(s\) online' "$ser" 2>/dev/null | head -1 | grep -oE '^[0-9]+' || true)
 if [ -z "${online_cpus:-}" ]; then
@@ -153,11 +153,11 @@ echo "CPUs Online (parsed): ${online_cpus}"
 echo ""
 grep -E 'smp_online|SMP enabled|Spectre mitigation floor' "$ser" 2>/dev/null | head -10
 echo ""
-grep -E 'r175_d0_cross' "$ser" 2>/dev/null
+grep -E 'smp_cross' "$ser" 2>/dev/null
 echo ""
 grep 'Test Summary' "$ser" 2>/dev/null
 echo ""
-echo "Parsed: online_cpus=${online_cpus} deferred_summary=${ready_summary}/1 pid1_exit=${pid1_exits}/1 qemu_exceptions=${fatal_exceptions} smp_online_PASS=${smp_online} r175_d0_cross_PASS=${r175_tests}"
+echo "Parsed: online_cpus=${online_cpus} deferred_summary=${ready_summary}/1 pid1_exit=${pid1_exits}/1 qemu_exceptions=${fatal_exceptions} smp_online_PASS=${smp_online} smp_cross_PASS=${smp_cross_tests}"
 echo ""
 
 python3 "$ROOT/scripts/ci/gate_log.py" --serial "$ser" --intlog "$intlog" \
@@ -212,15 +212,15 @@ if [ "$pid1_exits" -ne 1 ]; then
     echo "FAIL: expected exactly one post-gate 'Process 1 exited with code 0' marker"
     rc=1
 fi
-if [ "$r175_tests" -lt "$MIN_R175" ]; then
-    echo "❌ FAIL: only ${r175_tests}/${MIN_R175} r175_d0_cross_* tests PASSED"
+if [ "$smp_cross_tests" -lt "$MIN_SMP_CROSS" ]; then
+    echo "❌ FAIL: only ${smp_cross_tests}/${MIN_SMP_CROSS} smp_cross_* tests PASSED"
     rc=1
 fi
 
 if [ "$rc" -eq 0 ]; then
     echo ""
     echo "✅ 4-CORE SMP-TEST OK: ${MIN_CPUS} CPUs online, R175 D0-CROSS suite active"
-    echo "✅ All ${MIN_R175} R175 D0 fix validation tests PASSED on 4-core SMP"
+    echo "✅ All ${MIN_SMP_CROSS} R175 D0 fix validation tests PASSED on 4-core SMP"
 fi
 
 printf '%s\n' "$rc" > "$ser.gate.status"

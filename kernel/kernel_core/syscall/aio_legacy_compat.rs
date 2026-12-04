@@ -13,11 +13,11 @@
 use super::*;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-const CAP_SYS_MODULE_W11: u32 = 16;
-const CAP_SYS_ADMIN_W11: u32 = 21;
-const CAP_SYS_BOOT_W11: u32 = 22;
+const CAP_SYS_MODULE: u32 = 16;
+const CAP_SYS_ADMIN: u32 = 21;
+const CAP_SYS_BOOT: u32 = 22;
 
-fn current_has_root_cap_w11(cap_bit: u32) -> Result<bool, SyscallError> {
+fn current_has_root_cap(cap_bit: u32) -> Result<bool, SyscallError> {
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     crate::process::with_process_ref(pid, |process| -> Result<bool, SyscallError> {
         let proc = process.lock();
@@ -867,7 +867,7 @@ pub(super) fn sys_init_module(
     len: usize,
     param_values: *const u8,
 ) -> SyscallResult {
-    if !current_has_root_cap_w11(CAP_SYS_MODULE_W11)? {
+    if !current_has_root_cap(CAP_SYS_MODULE)? {
         return Err(SyscallError::EPERM);
     }
     if len == 0 {
@@ -883,7 +883,7 @@ pub(super) fn sys_init_module(
 /// finit_module(313) - load a kernel module from file descriptor.
 pub(super) fn sys_finit_module(fd: i32, param_values: *const u8, flags: i32) -> SyscallResult {
     const VALID_FLAGS: i32 = 0x1 | 0x2 | 0x4;
-    if !current_has_root_cap_w11(CAP_SYS_MODULE_W11)? {
+    if !current_has_root_cap(CAP_SYS_MODULE)? {
         return Err(SyscallError::EPERM);
     }
     if (flags & !VALID_FLAGS) != 0 {
@@ -906,7 +906,7 @@ pub(super) fn sys_finit_module(fd: i32, param_values: *const u8, flags: i32) -> 
 pub(super) fn sys_delete_module(name_user: *const u8, flags: u32) -> SyscallResult {
     const O_NONBLOCK_U32: u32 = 0x800;
     const O_TRUNC_U32: u32 = 0x200;
-    if !current_has_root_cap_w11(CAP_SYS_MODULE_W11)? {
+    if !current_has_root_cap(CAP_SYS_MODULE)? {
         return Err(SyscallError::EPERM);
     }
     let _ = flags & (O_NONBLOCK_U32 | O_TRUNC_U32);
@@ -926,7 +926,7 @@ pub(super) fn sys_kexec_load(
     _flags: usize,
 ) -> SyscallResult {
     const KEXEC_SEGMENT_MAX: usize = 16;
-    if !current_has_root_cap_w11(CAP_SYS_BOOT_W11)? {
+    if !current_has_root_cap(CAP_SYS_BOOT)? {
         return Err(SyscallError::EPERM);
     }
     if nr_segments > KEXEC_SEGMENT_MAX {
@@ -947,7 +947,7 @@ pub(super) fn sys_kexec_file_load(
     flags: usize,
 ) -> SyscallResult {
     const KEXEC_FILE_VALID: usize = 0x1 | 0x2 | 0x4;
-    if !current_has_root_cap_w11(CAP_SYS_BOOT_W11)? {
+    if !current_has_root_cap(CAP_SYS_BOOT)? {
         return Err(SyscallError::EPERM);
     }
     if (flags & !KEXEC_FILE_VALID) != 0 {
@@ -978,7 +978,7 @@ pub(super) fn sys_quotactl(
     const Q_SETINFO: u32 = 0x800006;
     const Q_SETQUOTA: u32 = 0x800008;
     if matches!(subcmd, Q_QUOTAON | Q_QUOTAOFF | Q_SETINFO | Q_SETQUOTA)
-        && !current_has_root_cap_w11(CAP_SYS_ADMIN_W11)?
+        && !current_has_root_cap(CAP_SYS_ADMIN)?
     {
         return Err(SyscallError::EPERM);
     }
@@ -1006,7 +1006,7 @@ pub(super) fn sys_quotactl_fd(fd: u32, cmd: u32, _id: u32, _addr: *mut u8) -> Sy
     const Q_SETINFO: u32 = 0x800006;
     const Q_SETQUOTA: u32 = 0x800008;
     if matches!(subcmd, Q_QUOTAON | Q_QUOTAOFF | Q_SETINFO | Q_SETQUOTA)
-        && !current_has_root_cap_w11(CAP_SYS_ADMIN_W11)?
+        && !current_has_root_cap(CAP_SYS_ADMIN)?
     {
         return Err(SyscallError::EPERM);
     }

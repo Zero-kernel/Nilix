@@ -247,7 +247,7 @@ mod test_coverage_tests {
                         let file_is_p0 = file
                             .file_name()
                             .and_then(|name| name.to_str())
-                            .is_some_and(|name| name == "regression_tests_p0.rs");
+                            .is_some_and(|name| name == "regression_tests.rs");
                         let inferred_category = infer_category(&test_name).to_string();
                         let meta = TestMetadata {
                             name: test_name,

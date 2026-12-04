@@ -1106,7 +1106,7 @@ pub fn bsp_lapic_id() -> u32 {
 // IPI Operations
 // ============================================================================
 
-const RF180_58_ICR_IDLE_MAX_SPINS: u64 = 1_000_000;
+const ICR_IDLE_MAX_SPINS: u64 = 1_000_000;
 
 /// Wait for ICR delivery to complete
 ///
@@ -1121,7 +1121,7 @@ unsafe fn wait_icr_idle() {
         // delivery into an unbounded pre-acknowledgement hang. Fail closed so
         // the BSP never admits Ring-3 work without a completed wakeup attempt.
         spins = spins.saturating_add(1);
-        if spins >= RF180_58_ICR_IDLE_MAX_SPINS {
+        if spins >= ICR_IDLE_MAX_SPINS {
             panic!("RF180-58: LAPIC ICR delivery did not become idle");
         }
         core::hint::spin_loop();

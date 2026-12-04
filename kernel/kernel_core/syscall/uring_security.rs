@@ -10,19 +10,19 @@
 use super::*;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-const CAP_SYS_PTRACE_P2: u32 = 19;
-const CAP_SYS_ADMIN_P2: u32 = 21;
-const CAP_PERFMON_P2: u32 = 38;
-const CAP_BPF_P2: u32 = 39;
+const CAP_SYS_PTRACE: u32 = 19;
+const CAP_SYS_ADMIN: u32 = 21;
+const CAP_PERFMON: u32 = 38;
+const CAP_BPF: u32 = 39;
 
 const O_CLOEXEC_U32: u32 = 0o200_0000;
 const O_NONBLOCK_U32: u32 = 0o4000;
 
-static NEXT_WAVE9_OBJ_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_SECURITY_OBJ_ID: AtomicU64 = AtomicU64::new(1);
 
 #[inline]
-fn next_wave9_id() -> Result<u64, SyscallError> {
-    NEXT_WAVE9_OBJ_ID
+fn next_security_obj_id() -> Result<u64, SyscallError> {
+    NEXT_SECURITY_OBJ_ID
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
             cur.checked_add(1)
         })
@@ -103,7 +103,10 @@ fn copy_extensible_struct_in<T: Copy + Default>(
     Ok(val)
 }
 
-fn install_wave9_fd<T: crate::process::FileOps + 'static>(file: T, cloexec: bool) -> SyscallResult {
+fn install_anon_security_fd<T: crate::process::FileOps + 'static>(
+    file: T,
+    cloexec: bool,
+) -> SyscallResult {
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
     let descriptor = crate::process::FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)
@@ -482,7 +485,7 @@ pub(super) fn sys_io_uring_setup(entries: u32, params_ptr: *mut u8) -> SyscallRe
     copy_struct_out(params_ptr, &params)?;
 
     let state = Arc::try_new(IoUringState {
-        id: next_wave9_id()?,
+        id: next_security_obj_id()?,
         sq_entries,
         cq_entries,
         sq_array_off,
@@ -496,7 +499,7 @@ pub(super) fn sys_io_uring_setup(entries: u32, params_ptr: *mut u8) -> SyscallRe
     })
     .map_err(|_| SyscallError::ENOMEM)?;
 
-    install_wave9_fd(IoUringFile { state }, true)
+    install_anon_security_fd(IoUringFile { state }, true)
 }
 
 fn execute_io_uring_sqe(sqe: &IoUringSqe) -> i32 {
@@ -1098,14 +1101,14 @@ pub(super) fn sys_landlock_create_ruleset(
         return Err(SyscallError::EOPNOTSUPP);
     }
     let state = Arc::try_new(spin::Mutex::new(LandlockRulesetState {
-        id: next_wave9_id()?,
+        id: next_security_obj_id()?,
         handled_access_fs: 0,
         handled_access_net: attr.handled_access_net,
         path_rules: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
         net_rules: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
     }))
     .map_err(|_| SyscallError::ENOMEM)?;
-    install_wave9_fd(LandlockRulesetFile { state }, true)
+    install_anon_security_fd(LandlockRulesetFile { state }, true)
 }
 
 /// landlock_add_rule(445) - add a path-beneath or net-port rule to a Landlock ruleset FD.
@@ -1232,7 +1235,7 @@ pub(super) fn sys_landlock_restrict_self(ruleset_fd: i32, flags: u32) -> Syscall
             let creds_arc = proc.shared_credentials();
             let creds = creds_arc.try_read().ok_or(SyscallError::EAGAIN)?;
             let has_perm = proc.seccomp_state.no_new_privs
-                || (proc.user_ns.is_root() && creds.has_cap(CAP_SYS_ADMIN_P2));
+                || (proc.user_ns.is_root() && creds.has_cap(CAP_SYS_ADMIN));
             Ok((
                 Arc::clone(&rs.state),
                 has_perm,
@@ -1631,19 +1634,19 @@ pub(super) fn sys_userfaultfd(flags: u32) -> SyscallResult {
         return Err(SyscallError::EINVAL);
     }
     if (flags & UFFD_USER_MODE_ONLY) == 0
-        && !current_has_root_cap(CAP_SYS_PTRACE_P2)?
-        && !current_has_root_cap(CAP_SYS_ADMIN_P2)?
+        && !current_has_root_cap(CAP_SYS_PTRACE)?
+        && !current_has_root_cap(CAP_SYS_ADMIN)?
     {
         return Err(SyscallError::EPERM);
     }
     let state = Arc::try_new(UserfaultfdState {
-        id: next_wave9_id()?,
+        id: next_security_obj_id()?,
         nonblock: AtomicBool::new((flags & O_NONBLOCK_U32) != 0),
         api_initialized: AtomicBool::new(false),
         ranges: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
     })
     .map_err(|_| SyscallError::ENOMEM)?;
-    install_wave9_fd(UserfaultfdFile { state }, (flags & O_CLOEXEC_U32) != 0)
+    install_anon_security_fd(UserfaultfdFile { state }, (flags & O_CLOEXEC_U32) != 0)
 }
 
 fn handle_uffd_ioctl(st: &UserfaultfdState, cmd: u64, arg: u64) -> SyscallResult {
@@ -2017,8 +2020,8 @@ pub(super) fn sys_perf_event_open(
 
     let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
     if (pid == -1 || (pid > 0 && pid as usize != caller_pid))
-        && !current_has_root_cap(CAP_PERFMON_P2)?
-        && !current_has_root_cap(CAP_SYS_ADMIN_P2)?
+        && !current_has_root_cap(CAP_PERFMON)?
+        && !current_has_root_cap(CAP_SYS_ADMIN)?
     {
         return Err(SyscallError::EACCES);
     }
@@ -2059,7 +2062,7 @@ pub(super) fn sys_perf_event_open(
         .unwrap_or(0);
 
     let state = Arc::try_new(PerfEventState {
-        id: next_wave9_id()?,
+        id: next_security_obj_id()?,
         sw_config: config,
         target_pid,
         read_format,
@@ -2071,11 +2074,11 @@ pub(super) fn sys_perf_event_open(
     })
     .map_err(|_| SyscallError::ENOMEM)?;
 
-    install_wave9_fd(PerfEventFile { state }, (flags & PERF_FLAG_FD_CLOEXEC) != 0)
+    install_anon_security_fd(PerfEventFile { state }, (flags & PERF_FLAG_FD_CLOEXEC) != 0)
 }
 
 /// Dispatch Wave 9 custom FD ioctls (`userfaultfd` and `perf_event`).
-pub(super) fn try_wave9_ioctl(fd: i32, cmd: u64, arg: u64) -> Option<SyscallResult> {
+pub(super) fn try_security_fd_ioctl(fd: i32, cmd: u64, arg: u64) -> Option<SyscallResult> {
     if fd < 0 {
         return None;
     }
@@ -2348,7 +2351,7 @@ fn get_bpf_map_state(map_fd: i32) -> Result<Arc<BpfMapState>, SyscallError> {
 /// bpf(321) - perform eBPF map creation/operations, program verification/loading, and object inspection.
 pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
     // Hardened Linux default (`unprivileged_bpf_disabled = 1`): require CAP_BPF or CAP_SYS_ADMIN.
-    if !current_has_root_cap(CAP_BPF_P2)? && !current_has_root_cap(CAP_SYS_ADMIN_P2)? {
+    if !current_has_root_cap(CAP_BPF)? && !current_has_root_cap(CAP_SYS_ADMIN)? {
         return Err(SyscallError::EPERM);
     }
     let attr: BpfAttrBuf = copy_extensible_struct_in(attr_ptr as *const u8, size as usize, 4)?;
@@ -2409,7 +2412,7 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                 entries: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             })
             .map_err(|_| SyscallError::ENOMEM)?;
-            install_wave9_fd(BpfMapFile { state }, true)
+            install_anon_security_fd(BpfMapFile { state }, true)
         }
         BPF_MAP_LOOKUP_ELEM => {
             let map_fd = attr.u32_at(0) as i32;
@@ -2639,7 +2642,7 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                 name,
             })
             .map_err(|_| SyscallError::ENOMEM)?;
-            install_wave9_fd(BpfProgFile { state }, true)
+            install_anon_security_fd(BpfProgFile { state }, true)
         }
         BPF_OBJ_GET_INFO_BY_FD => {
             let bpf_fd = attr.u32_at(0) as i32;

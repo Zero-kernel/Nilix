@@ -4280,7 +4280,7 @@ impl FdState {
     /// when `newfd` is not currently occupied and cgroup is root (0). Returns `None`
     /// only when displacement/cgroup/reserved handling requires the PCB-locked path.
     #[inline]
-    pub(crate) fn dup2_or_3_fast(
+    pub(crate) fn dup_target_fast(
         &mut self,
         oldfd: i32,
         newfd: i32,

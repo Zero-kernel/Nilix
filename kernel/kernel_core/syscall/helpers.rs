@@ -2001,7 +2001,7 @@ const _: () = assert!(core::mem::size_of::<VfsFileAttr>() == 24);
 /// Wave 8: VFS callbacks for New Mount API (`mount_setattr`, `statmount`,
 /// `listmount`, `open_tree`/`fspick`/`move_mount`), `file_getattr`/`file_setattr`,
 /// and `fchroot`.
-pub struct VfsWave8Callbacks {
+pub struct VfsModernMountCallbacks {
     pub fchroot: fn(i32) -> Result<(), SyscallError>,
     pub mount_setattr: fn(i32, Option<&str>, u32, u64, u64, u64, bool) -> Result<(), SyscallError>,
     pub listmount: fn(u64, u64, bool, &mut [u64]) -> Result<usize, SyscallError>,
@@ -2045,15 +2045,16 @@ pub struct VfsWave8Callbacks {
     pub readdir_legacy: fn(i32, usize, *mut u8) -> Result<usize, SyscallError>,
 }
 
-static VFS_WAVE8_CALLBACKS: spin::Once<VfsWave8Callbacks> = spin::Once::new();
+static VFS_MODERN_MOUNT_CALLBACKS: spin::Once<VfsModernMountCallbacks> = spin::Once::new();
 
-pub fn register_vfs_wave8_callbacks(cb: VfsWave8Callbacks) {
-    VFS_WAVE8_CALLBACKS.call_once(|| cb);
+pub fn register_vfs_modern_mount_callbacks(cb: VfsModernMountCallbacks) {
+    VFS_MODERN_MOUNT_CALLBACKS.call_once(|| cb);
 }
 
 #[inline]
-pub(crate) fn get_vfs_wave8_callbacks() -> Result<&'static VfsWave8Callbacks, SyscallError> {
-    VFS_WAVE8_CALLBACKS.get().ok_or(SyscallError::ENOSYS)
+pub(crate) fn get_vfs_modern_mount_callbacks(
+) -> Result<&'static VfsModernMountCallbacks, SyscallError> {
+    VFS_MODERN_MOUNT_CALLBACKS.get().ok_or(SyscallError::ENOSYS)
 }
 
 /// Lock-free hot-path syscall callbacks (registered once at boot by `ipc::init`;

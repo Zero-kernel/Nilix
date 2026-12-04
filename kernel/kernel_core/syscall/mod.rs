@@ -54,7 +54,9 @@ extern crate livepatch;
 const MAX_ARG_COUNT: usize = 1024;
 
 mod abi;
+mod aio_legacy_compat;
 mod cgroups;
+mod compat_keyring_numa;
 mod epoll;
 mod event_fd;
 mod exec;
@@ -65,7 +67,7 @@ mod helpers;
 mod ipc_sysv;
 mod memory;
 mod modern;
-mod modern_p2;
+mod mount_vfs_modern;
 mod net_ioctl;
 mod ns;
 mod poll;
@@ -77,15 +79,17 @@ mod socket;
 mod sys;
 mod time;
 mod unix_sock;
-mod wave10_p3;
-mod wave11_p3;
-mod wave9_p2;
+mod uring_security;
 mod xattr;
 
 #[allow(unused_imports)]
 use abi::*;
 #[allow(unused_imports)]
+use aio_legacy_compat::*;
+#[allow(unused_imports)]
 use cgroups::*;
+#[allow(unused_imports)]
+use compat_keyring_numa::*;
 #[allow(unused_imports)]
 use epoll::*;
 #[allow(unused_imports)]
@@ -107,7 +111,7 @@ use memory::*;
 #[allow(unused_imports)]
 use modern::*;
 #[allow(unused_imports)]
-use modern_p2::*;
+use mount_vfs_modern::*;
 #[allow(unused_imports)]
 use ns::*;
 #[allow(unused_imports)]
@@ -129,11 +133,7 @@ use time::*;
 #[allow(unused_imports)]
 use unix_sock::*;
 #[allow(unused_imports)]
-use wave10_p3::*;
-#[allow(unused_imports)]
-use wave11_p3::*;
-#[allow(unused_imports)]
-use wave9_p2::*;
+use uring_security::*;
 #[allow(unused_imports)]
 use xattr::*;
 
@@ -142,6 +142,7 @@ pub use abi::{
     MountTreeFile, PidFdFile, SignalFdFile, TimerFdFile, LINUX_DIRENT64_NAME_OFFSET,
 };
 pub(crate) use abi::{SocketFile, UnixSocketFile};
+pub use aio_legacy_compat::AioContext;
 pub use cgroups::CgroupStatsBuf;
 pub use exec::run_exec_disambiguation_self_test;
 pub(crate) use fs::FdPublicationReservation;
@@ -161,13 +162,13 @@ pub use helpers::{
     register_syscall_frame_mut_callback, register_vfs_create_callback,
     register_vfs_durability_callbacks, register_vfs_extended_callbacks,
     register_vfs_fallocate_callback, register_vfs_fast_abs_callbacks, register_vfs_flock_callback,
-    register_vfs_lseek_callback, register_vfs_open_callback,
+    register_vfs_lseek_callback, register_vfs_modern_mount_callbacks, register_vfs_open_callback,
     register_vfs_open_with_resolve_callback, register_vfs_pread_callback,
     register_vfs_pwrite_callback, register_vfs_read_file_at_callback,
     register_vfs_read_file_callback, register_vfs_readdir_callback, register_vfs_readlink_callback,
     register_vfs_rename_callback, register_vfs_shutdown_sync_callback, register_vfs_stat_callback,
     register_vfs_stat_nofollow_callback, register_vfs_symlink_callback,
-    register_vfs_truncate_callback, register_vfs_unlink_callback, register_vfs_wave8_callbacks,
+    register_vfs_truncate_callback, register_vfs_unlink_callback,
     register_vfs_xattr_notify_callbacks, run_authorized_cap_grant_audit_self_test,
     run_fd_publication_transaction_self_test, run_fileops_cap_id_self_test,
     run_fork_reconcile_refcount_self_test, run_saved_frame_binding_self_test,
@@ -179,16 +180,16 @@ pub use helpers::{
     GetSyscallFrameMutCallback, MountNsMaterializeCallback, MountNsMaterializeRollbackCallback,
     PipeCreateCallback, PreparedVfsOpen, SetFrameBindingCallback, SetFrameOwnerCallback,
     StagePendingTlsBasesCallback, SyscallFrame, VfsCreateCallback, VfsDirCopyout,
-    VfsExtendedCallbacks, VfsFastAbsCallbacks, VfsFileAttr, VfsLseekCallback, VfsOpenCallback,
-    VfsOpenProcessSnapshot, VfsOpenWithResolveCallback, VfsPreadCallback, VfsPwriteCallback,
-    VfsReadFileAtCallback, VfsReadFileCallback, VfsReaddirCallback, VfsReadlinkCallback,
-    VfsRenameCallback, VfsStat, VfsStatCallback, VfsStatFs, VfsStatNofollowCallback,
-    VfsSymlinkCallback, VfsTruncateCallback, VfsUnlinkCallback, VfsUtimeSpec, VfsWave8Callbacks,
-    VfsXattrNotifyCallbacks,
+    VfsExtendedCallbacks, VfsFastAbsCallbacks, VfsFileAttr, VfsLseekCallback,
+    VfsModernMountCallbacks, VfsOpenCallback, VfsOpenProcessSnapshot, VfsOpenWithResolveCallback,
+    VfsPreadCallback, VfsPwriteCallback, VfsReadFileAtCallback, VfsReadFileCallback,
+    VfsReaddirCallback, VfsReadlinkCallback, VfsRenameCallback, VfsStat, VfsStatCallback,
+    VfsStatFs, VfsStatNofollowCallback, VfsSymlinkCallback, VfsTruncateCallback, VfsUnlinkCallback,
+    VfsUtimeSpec, VfsXattrNotifyCallbacks,
 };
 pub use helpers::{current_syscall_frame_binding, is_valid_frame_binding};
 pub(crate) use helpers::{
-    get_vfs_wave8_callbacks, get_vfs_xattr_notify_callbacks, stage_pending_tls_bases,
+    get_vfs_modern_mount_callbacks, get_vfs_xattr_notify_callbacks, stage_pending_tls_bases,
     WAITER_REGISTRY_MAX_ENTRIES,
 };
 #[cfg(feature = "syscall_test")]
@@ -232,8 +233,7 @@ pub use socket::{
 };
 pub use sys::ComplianceStatusBuf;
 pub use time::run_startup_abi_self_test;
-pub use wave11_p3::AioContext;
-pub use wave9_p2::LandlockDomain;
+pub use uring_security::LandlockDomain;
 
 /// R130-1 FIX: Maximum number of mmap regions per process.
 ///
@@ -1041,7 +1041,7 @@ fn try_dispatch_tier1_leaf(
             if !slot.verify_seqlock() {
                 return None;
             }
-            match sys_dup2_or_3_fast_on_cpu(
+            match sys_dup_target_fast_on_cpu(
                 cpu,
                 pid,
                 arg0 as i32,
@@ -1063,7 +1063,7 @@ fn try_dispatch_tier1_leaf(
             if !slot.verify_seqlock() {
                 return None;
             }
-            match sys_dup2_or_3_fast_on_cpu(
+            match sys_dup_target_fast_on_cpu(
                 cpu,
                 pid,
                 arg0 as i32,
@@ -4043,7 +4043,7 @@ fn finish_syscall_tail_raw(
                     }
                     crate::process::SyscallSafePoint::ExecHandoff => SignalTailStep::ExecHandoff,
                     crate::process::SyscallSafePoint::Continue => {
-                        maybe_deliver_signal_phase1(pid, &proc_arc, proc)
+                        maybe_deliver_pending_signal(pid, &proc_arc, proc)
                     }
                 };
                 (step, has_rseq)
@@ -4083,7 +4083,7 @@ fn finish_syscall_tail_raw(
                     if let Some(handoff_arc) = get_process(pid) {
                         let step = {
                             let handoff_proc = handoff_arc.lock();
-                            maybe_deliver_signal_phase1(pid, &handoff_arc, handoff_proc)
+                            maybe_deliver_pending_signal(pid, &handoff_arc, handoff_proc)
                         };
                         installed_handler_frame =
                             finish_signal_tail_step(pid, &mut ret_val, None, handoff_arc, step);
@@ -4377,8 +4377,8 @@ mod r190_11_dispatch_parity_tests {
             include_str!("modern.rs"),
             include_str!("unix_sock.rs"),
             include_str!("ptrace.rs"),
-            include_str!("wave10_p3.rs"),
-            include_str!("wave11_p3.rs"),
+            include_str!("compat_keyring_numa.rs"),
+            include_str!("aio_legacy_compat.rs"),
         ];
         let sig_priv = alloc::format!("\nfn {}(", handler);
         let sig_pub_super = alloc::format!("\npub(super) fn {}(", handler);
@@ -5379,11 +5379,11 @@ mod wave5_syscall_tests {
                 seccomp::syscall_table::DispatchStatus::Dispatched
             );
         }
-        assert_eq!(core::mem::size_of::<modern_p2::MountAttr>(), 32);
-        assert_eq!(core::mem::size_of::<modern_p2::MntIdReq>(), 32);
-        assert_eq!(core::mem::size_of::<modern_p2::CachestatRange>(), 16);
-        assert_eq!(core::mem::size_of::<modern_p2::Cachestat>(), 40);
-        assert_eq!(core::mem::size_of::<modern_p2::NsIdReq>(), 32);
+        assert_eq!(core::mem::size_of::<mount_vfs_modern::MountAttr>(), 32);
+        assert_eq!(core::mem::size_of::<mount_vfs_modern::MntIdReq>(), 32);
+        assert_eq!(core::mem::size_of::<mount_vfs_modern::CachestatRange>(), 16);
+        assert_eq!(core::mem::size_of::<mount_vfs_modern::Cachestat>(), 40);
+        assert_eq!(core::mem::size_of::<mount_vfs_modern::NsIdReq>(), 32);
         assert_eq!(core::mem::size_of::<VfsFileAttr>(), 24);
     }
 
@@ -5424,14 +5424,14 @@ mod wave5_syscall_tests {
                 seccomp::syscall_table::DispatchStatus::Dispatched
             );
         }
-        assert_eq!(core::mem::size_of::<wave9_p2::IoUringParams>(), 120);
-        assert_eq!(core::mem::size_of::<wave9_p2::IoUringSqe>(), 64);
-        assert_eq!(core::mem::size_of::<wave9_p2::IoUringCqe>(), 16);
-        assert_eq!(core::mem::size_of::<wave9_p2::LsmCtx>(), 32);
-        assert_eq!(core::mem::size_of::<wave9_p2::UffdioApi>(), 24);
-        assert_eq!(core::mem::size_of::<wave9_p2::UffdioRegister>(), 32);
-        assert_eq!(core::mem::size_of::<wave9_p2::UffdioCopy>(), 40);
-        assert_eq!(core::mem::size_of::<wave9_p2::BpfAttrBuf>(), 168);
+        assert_eq!(core::mem::size_of::<uring_security::IoUringParams>(), 120);
+        assert_eq!(core::mem::size_of::<uring_security::IoUringSqe>(), 64);
+        assert_eq!(core::mem::size_of::<uring_security::IoUringCqe>(), 16);
+        assert_eq!(core::mem::size_of::<uring_security::LsmCtx>(), 32);
+        assert_eq!(core::mem::size_of::<uring_security::UffdioApi>(), 24);
+        assert_eq!(core::mem::size_of::<uring_security::UffdioRegister>(), 32);
+        assert_eq!(core::mem::size_of::<uring_security::UffdioCopy>(), 40);
+        assert_eq!(core::mem::size_of::<uring_security::BpfAttrBuf>(), 168);
     }
 
     #[test]
@@ -5458,10 +5458,10 @@ mod wave5_syscall_tests {
             [0xb7, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
             [0x95, 0, 0, 0, 0, 0, 0, 0],
         ];
-        assert_eq!(wave9_p2::verify_ebpf_program(&valid_prog), Ok(()));
+        assert_eq!(uring_security::verify_ebpf_program(&valid_prog), Ok(()));
         // Reject missing exit
         assert_eq!(
-            wave9_p2::verify_ebpf_program(&valid_prog[..1]),
+            uring_security::verify_ebpf_program(&valid_prog[..1]),
             Err(SyscallError::EACCES)
         );
         // Reject backward jump (potential infinite loop)
@@ -5470,13 +5470,13 @@ mod wave5_syscall_tests {
             [0x95, 0, 0, 0, 0, 0, 0, 0],
         ];
         assert_eq!(
-            wave9_p2::verify_ebpf_program(&loop_prog),
+            uring_security::verify_ebpf_program(&loop_prog),
             Err(SyscallError::EACCES)
         );
 
         let mut net_rules = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
         net_rules
-            .try_push(wave9_p2::LandlockNetRule {
+            .try_push(uring_security::LandlockNetRule {
                 port: 443,
                 allowed_access: 2,
             })
@@ -5484,7 +5484,7 @@ mod wave5_syscall_tests {
         let dom = LandlockDomain {
             parent: None,
             depth: 1,
-            layer: wave9_p2::LandlockLayer {
+            layer: uring_security::LandlockLayer {
                 handled_access_fs: 0,
                 handled_access_net: 2,
                 path_rules: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
@@ -5514,13 +5514,19 @@ mod wave5_syscall_tests {
 
     #[test]
     fn wave10_kcmp_obfuscation_and_mpol_validation() {
-        assert_eq!(wave10_p3::kcmp_order(0x1000, 0x1000), 0);
-        let o12 = wave10_p3::kcmp_order(0x1000, 0x2000);
-        let o21 = wave10_p3::kcmp_order(0x2000, 0x1000);
+        assert_eq!(compat_keyring_numa::kcmp_order(0x1000, 0x1000), 0);
+        let o12 = compat_keyring_numa::kcmp_order(0x1000, 0x2000);
+        let o21 = compat_keyring_numa::kcmp_order(0x2000, 0x1000);
         assert!(matches!((o12, o21), (1, 2) | (2, 1)));
-        assert_eq!(wave10_p3::validate_mpol_mode(0), Ok(0));
-        assert_eq!(wave10_p3::validate_mpol_mode(2 | (1 << 15)), Ok(2));
-        assert_eq!(wave10_p3::validate_mpol_mode(99), Err(SyscallError::EINVAL));
+        assert_eq!(compat_keyring_numa::validate_mpol_mode(0), Ok(0));
+        assert_eq!(
+            compat_keyring_numa::validate_mpol_mode(2 | (1 << 15)),
+            Ok(2)
+        );
+        assert_eq!(
+            compat_keyring_numa::validate_mpol_mode(99),
+            Err(SyscallError::EINVAL)
+        );
     }
 
     #[test]
@@ -5546,20 +5552,20 @@ mod wave5_syscall_tests {
                 nr
             );
         }
-        assert_eq!(core::mem::size_of::<wave11_p3::IoCb>(), 64);
-        assert_eq!(core::mem::size_of::<wave11_p3::IoEvent>(), 32);
+        assert_eq!(core::mem::size_of::<aio_legacy_compat::IoCb>(), 64);
+        assert_eq!(core::mem::size_of::<aio_legacy_compat::IoEvent>(), 32);
     }
 
     #[test]
     fn wave11_aio_context_queue_and_destroy_semantics() {
-        let ctx = wave11_p3::AioContext::try_new(2).unwrap();
-        let e1 = wave11_p3::IoEvent {
+        let ctx = aio_legacy_compat::AioContext::try_new(2).unwrap();
+        let e1 = aio_legacy_compat::IoEvent {
             data: 0xaa,
             obj: 0x1000,
             res: 16,
             res2: 0,
         };
-        let e2 = wave11_p3::IoEvent {
+        let e2 = aio_legacy_compat::IoEvent {
             data: 0xbb,
             obj: 0x2000,
             res: -9,

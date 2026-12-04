@@ -1345,7 +1345,7 @@ pub(crate) fn discard_inert_pending(proc: &mut process::Process) {
 }
 
 /// Variant of [`discard_inert_pending`] using an already-locked `sigactions` table
-/// so `maybe_deliver_signal_phase1` takes `proc.sigactions.lock()` only once.
+/// so `maybe_deliver_pending_signal` takes `proc.sigactions.lock()` only once.
 #[inline]
 pub(crate) fn discard_inert_pending_with_actions(
     proc: &mut process::Process,

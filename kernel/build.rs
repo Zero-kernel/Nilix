@@ -127,7 +127,7 @@ fn parse_test_metadata(files: &[PathBuf]) -> Vec<TestMetadata> {
                         if file
                             .file_name()
                             .and_then(|name| name.to_str())
-                            .is_some_and(|name| name == "regression_tests_p0.rs")
+                            .is_some_and(|name| name == "regression_tests.rs")
                         {
                             Some("P0".to_string())
                         } else {

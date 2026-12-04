@@ -3005,7 +3005,7 @@ pub(super) fn sys_ioctl(fd: i32, cmd: u64, arg: u64) -> SyscallResult {
         return res;
     }
     // Wave 9: Dispatch userfaultfd (`UFFDIO_*`) and perf_event (`PERF_EVENT_IOC_*`) ioctls.
-    if let Some(res) = super::wave9_p2::try_wave9_ioctl(fd, cmd, arg) {
+    if let Some(res) = super::uring_security::try_security_fd_ioctl(fd, cmd, arg) {
         return res;
     }
 
@@ -6187,7 +6187,7 @@ pub(super) fn sys_dup_fast_on_cpu(
 /// `FilesTable -> CapTable` pointers for non-displacing dups.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn sys_dup2_or_3_fast_on_cpu(
+pub(super) fn sys_dup_target_fast_on_cpu(
     cpu: usize,
     pid: ProcessId,
     oldfd: i32,
@@ -6235,7 +6235,7 @@ pub(super) fn sys_dup2_or_3_fast_on_cpu(
                 files_ptr,
                 cap_ptr,
                 |files, cap_table| {
-                    files.dup2_or_3_fast(oldfd, newfd, cloexec, limit, cap_table, &mut rejected_fd)
+                    files.dup_target_fast(oldfd, newfd, cloexec, limit, cap_table, &mut rejected_fd)
                 },
             )
         };

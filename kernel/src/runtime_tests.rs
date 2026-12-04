@@ -3727,11 +3727,11 @@ impl RuntimeTest for SchedulerAffinityTest {
 ///
 /// Validates the explicit Release fence in wait_for_acks() under SMP contention.
 /// This is a structural validation that the fence mechanism is present.
-struct R175TlbShootdownStressTest;
+struct SmpCrossTlbFenceTest;
 
-impl RuntimeTest for R175TlbShootdownStressTest {
+impl RuntimeTest for SmpCrossTlbFenceTest {
     fn name(&self) -> &'static str {
-        "r175_d0_cross_2_tlb_fence"
+        "smp_cross_tlb_fence"
     }
 
     // STRICT-Q D1: an SMP check, not applicable below two online CPUs.
@@ -3762,11 +3762,11 @@ impl RuntimeTest for R175TlbShootdownStressTest {
 ///
 /// Validates task-bound frame pointer storage (not per-CPU).
 /// This is a structural validation that the PCB fields exist.
-struct R175SignalFramePointerTest;
+struct SmpCrossFramePtrTest;
 
-impl RuntimeTest for R175SignalFramePointerTest {
+impl RuntimeTest for SmpCrossFramePtrTest {
     fn name(&self) -> &'static str {
-        "r175_d0_cross_1_frame_ptr"
+        "smp_cross_frame_ptr"
     }
 
     // STRICT-Q D1: an SMP check, not applicable below two online CPUs.
@@ -3796,11 +3796,11 @@ impl RuntimeTest for R175SignalFramePointerTest {
 /// R175 D0-CROSS-3: Scheduler Atomicity Stress Test
 ///
 /// Validates exact-identity, in-place resume during namespace teardown.
-struct R175SchedulerAtomicityTest;
+struct SmpCrossSchedAtomicTest;
 
-impl RuntimeTest for R175SchedulerAtomicityTest {
+impl RuntimeTest for SmpCrossSchedAtomicTest {
     fn name(&self) -> &'static str {
-        "r175_d0_cross_3_sched_atomic"
+        "smp_cross_sched_atomic"
     }
 
     // STRICT-Q D1: an SMP check, not applicable below two online CPUs.
@@ -3833,11 +3833,11 @@ impl RuntimeTest for R175SchedulerAtomicityTest {
 /// Requires ≥2 CPUs online (harness hard-fails silent single-CPU). Re-runs the
 /// pure selector + identity-cleanup probes and verifies per-CPU online mask
 /// membership for distinct CPU IDs (preemption/fairness infrastructure is live).
-struct Rf17833SchedulerSmpGateTest;
+struct SchedulerSmpGateTest;
 
-impl RuntimeTest for Rf17833SchedulerSmpGateTest {
+impl RuntimeTest for SchedulerSmpGateTest {
     fn name(&self) -> &'static str {
-        "rf178_33_sched_smp_gate"
+        "sched_smp_gate"
     }
 
     // STRICT-Q D1: an SMP check, not applicable below two online CPUs.
@@ -3935,11 +3935,11 @@ fn runtime_test_registry() -> Vec<&'static dyn RuntimeTest> {
         &MultithreadedUnshareTest,
         &TlbShootdownPcidTest,
         // R175 D0 Fix Validation Tests
-        &R175TlbShootdownStressTest,
-        &R175SignalFramePointerTest,
-        &R175SchedulerAtomicityTest,
+        &SmpCrossTlbFenceTest,
+        &SmpCrossFramePtrTest,
+        &SmpCrossSchedAtomicTest,
         // RF178-33 / P1-B multi-CPU scheduler gate
-        &Rf17833SchedulerSmpGateTest,
+        &SchedulerSmpGateTest,
         // F.1 Mount Namespace Tests
         &MountNamespaceIsolationTest,
         // F.1 IPC Namespace Tests
@@ -3968,7 +3968,7 @@ fn runtime_test_registry() -> Vec<&'static dyn RuntimeTest> {
     // Add P0 regression and extended stress tests to the same list used by
     // `run_all_runtime_tests`; a registry mismatch is a release-build failure
     // rather than a silently incomplete security suite.
-    all_tests.extend(regression_tests_p0::get_all_p0_regression_tests());
+    all_tests.extend(regression_tests::get_all_regression_tests());
     all_tests.extend(heavy_stress::get_all_heavy_stress_tests());
     assert_eq!(
         all_tests.len(),
@@ -9152,7 +9152,7 @@ impl RuntimeTest for NetNsPendingFrameTest {
 // P0 REGRESSION TESTS MODULE
 // ============================================================================
 
-mod regression_tests_p0;
+mod regression_tests;
 
 // ============================================================================
 // HEAVY STRESS TESTS MODULE (Objectives 2 & 3)

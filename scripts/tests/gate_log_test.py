@@ -417,7 +417,7 @@ exit 0
             for serial in (
                 CLEAN.replace("4 CPU(s) online", "1 CPU(s) online"),
                 CLEAN.replace("smp_online... PASS", "unrelated... PASS"),
-                CLEAN.replace("r175_d0_cross_3_sched_atomic... PASS", "unrelated... PASS"),
+                CLEAN.replace("smp_cross_sched_atomic... PASS", "unrelated... PASS"),
                 CLEAN.replace("[SMP] process-deferred gate complete: 3/3 APs acknowledged", ""),
             ):
                 with self.subTest(script=name, serial=serial):

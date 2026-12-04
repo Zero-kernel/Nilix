@@ -681,10 +681,10 @@ const MCI_RIP: usize = 128;
 const MCI_EFLAGS: usize = 136;
 
 #[inline]
-fn rd_u64(b: &[u8], off: usize) -> u64 {
-    let mut a = [0u8; 8];
-    a.copy_from_slice(&b[off..off + 8]);
-    u64::from_ne_bytes(a)
+fn read_u64_at(bytes: &[u8], offset: usize) -> u64 {
+    let mut raw = [0u8; 8];
+    raw.copy_from_slice(&bytes[offset..offset + 8]);
+    u64::from_ne_bytes(raw)
 }
 
 /// Parse + SROP-VALIDATE a user-supplied sigcontext (copied from the user stack at
@@ -695,31 +695,31 @@ fn rd_u64(b: &[u8], off: usize) -> u64 {
 /// to-be-restored register state, or `Err(())` if the context is unsafe (the caller
 /// then force-terminates with SIGSEGV — never resumes a forged context).
 pub fn parse_and_validate_mcontext(mc: &[u8; MCONTEXT_SIZE]) -> Result<SavedUserContext, ()> {
-    let rip = rd_u64(mc, MCI_RIP);
-    let rsp = rd_u64(mc, MCI_RSP);
+    let rip = read_u64_at(mc, MCI_RIP);
+    let rsp = read_u64_at(mc, MCI_RSP);
     if !is_canonical_user_addr(rip) || !is_canonical_user_addr(rsp) {
         return Err(());
     }
     Ok(SavedUserContext {
-        rax: rd_u64(mc, MCI_RAX),
-        rbx: rd_u64(mc, MCI_RBX),
-        rcx: rd_u64(mc, MCI_RCX),
-        rdx: rd_u64(mc, MCI_RDX),
-        rsi: rd_u64(mc, MCI_RSI),
-        rdi: rd_u64(mc, MCI_RDI),
-        rbp: rd_u64(mc, MCI_RBP),
+        rax: read_u64_at(mc, MCI_RAX),
+        rbx: read_u64_at(mc, MCI_RBX),
+        rcx: read_u64_at(mc, MCI_RCX),
+        rdx: read_u64_at(mc, MCI_RDX),
+        rsi: read_u64_at(mc, MCI_RSI),
+        rdi: read_u64_at(mc, MCI_RDI),
+        rbp: read_u64_at(mc, MCI_RBP),
         rsp,
-        r8: rd_u64(mc, MCI_R8),
-        r9: rd_u64(mc, MCI_R9),
-        r10: rd_u64(mc, MCI_R10),
-        r11: rd_u64(mc, MCI_R11),
-        r12: rd_u64(mc, MCI_R12),
-        r13: rd_u64(mc, MCI_R13),
-        r14: rd_u64(mc, MCI_R14),
-        r15: rd_u64(mc, MCI_R15),
+        r8: read_u64_at(mc, MCI_R8),
+        r9: read_u64_at(mc, MCI_R9),
+        r10: read_u64_at(mc, MCI_R10),
+        r11: read_u64_at(mc, MCI_R11),
+        r12: read_u64_at(mc, MCI_R12),
+        r13: read_u64_at(mc, MCI_R13),
+        r14: read_u64_at(mc, MCI_R14),
+        r15: read_u64_at(mc, MCI_R15),
         rip,
         // Sanitized here: the resumed RFLAGS can never carry IOPL/TF/DF/etc.
-        rflags: sanitize_user_rflags(rd_u64(mc, MCI_EFLAGS)),
+        rflags: sanitize_user_rflags(read_u64_at(mc, MCI_EFLAGS)),
     })
 }
 

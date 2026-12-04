@@ -1976,29 +1976,32 @@ pub fn copy_to_user_safe_on_cpu(
 /// Updates the per-CPU usercopy range before each store so `#PF` fault
 /// attribution stays exact for non-contiguous destination pointers.
 pub fn copy_to_user_u32_triple(
-    p1: *mut u32,
-    v1: u32,
-    p2: *mut u32,
-    v2: u32,
-    p3: *mut u32,
-    v3: u32,
+    first_dst: *mut u32,
+    first_val: u32,
+    second_dst: *mut u32,
+    second_val: u32,
+    third_dst: *mut u32,
+    third_val: u32,
 ) -> Result<(), ()> {
-    let a1 = p1 as usize;
-    let a2 = p2 as usize;
-    let a3 = p3 as usize;
-    if !validate_user_range(a1, 4) || !validate_user_range(a2, 4) || !validate_user_range(a3, 4) {
+    let first_addr = first_dst as usize;
+    let second_addr = second_dst as usize;
+    let third_addr = third_dst as usize;
+    if !validate_user_range(first_addr, 4)
+        || !validate_user_range(second_addr, 4)
+        || !validate_user_range(third_addr, 4)
+    {
         return Err(());
     }
-    let scope = UserCopyScope::enter_fast(a1, 4, false).ok_or(())?;
-    if unsafe { __zero_os_usercopy_put_u32(a1 as *mut u32, v1) } != 0 {
+    let scope = UserCopyScope::enter_fast(first_addr, 4, false).ok_or(())?;
+    if unsafe { __zero_os_usercopy_put_u32(first_addr as *mut u32, first_val) } != 0 {
         return Err(());
     }
-    scope.set_range(a2, 4);
-    if unsafe { __zero_os_usercopy_put_u32(a2 as *mut u32, v2) } != 0 {
+    scope.set_range(second_addr, 4);
+    if unsafe { __zero_os_usercopy_put_u32(second_addr as *mut u32, second_val) } != 0 {
         return Err(());
     }
-    scope.set_range(a3, 4);
-    if unsafe { __zero_os_usercopy_put_u32(a3 as *mut u32, v3) } != 0 {
+    scope.set_range(third_addr, 4);
+    if unsafe { __zero_os_usercopy_put_u32(third_addr as *mut u32, third_val) } != 0 {
         return Err(());
     }
     Ok(())
@@ -2006,18 +2009,23 @@ pub fn copy_to_user_u32_triple(
 
 /// Write two `u32` values to two user pointers under a single zero-CLI SMAP guard
 /// (used by `getcpu` to avoid 2× `stac`/`clac`).
-pub fn copy_to_user_u32_pair(p1: *mut u32, v1: u32, p2: *mut u32, v2: u32) -> Result<(), ()> {
-    let a1 = p1 as usize;
-    let a2 = p2 as usize;
-    if !validate_user_range(a1, 4) || !validate_user_range(a2, 4) {
+pub fn copy_to_user_u32_pair(
+    first_dst: *mut u32,
+    first_val: u32,
+    second_dst: *mut u32,
+    second_val: u32,
+) -> Result<(), ()> {
+    let first_addr = first_dst as usize;
+    let second_addr = second_dst as usize;
+    if !validate_user_range(first_addr, 4) || !validate_user_range(second_addr, 4) {
         return Err(());
     }
-    let scope = UserCopyScope::enter_fast(a1, 4, false).ok_or(())?;
-    if unsafe { __zero_os_usercopy_put_u32(a1 as *mut u32, v1) } != 0 {
+    let scope = UserCopyScope::enter_fast(first_addr, 4, false).ok_or(())?;
+    if unsafe { __zero_os_usercopy_put_u32(first_addr as *mut u32, first_val) } != 0 {
         return Err(());
     }
-    scope.set_range(a2, 4);
-    if unsafe { __zero_os_usercopy_put_u32(a2 as *mut u32, v2) } != 0 {
+    scope.set_range(second_addr, 4);
+    if unsafe { __zero_os_usercopy_put_u32(second_addr as *mut u32, second_val) } != 0 {
         return Err(());
     }
     Ok(())
@@ -2026,11 +2034,11 @@ pub fn copy_to_user_u32_pair(p1: *mut u32, v1: u32, p2: *mut u32, v2: u32) -> Re
 /// Read up to three optional `u64` words from user pointers under a single
 /// zero-CLI SMAP guard (used by 1-word `select`/`pselect6` for `fd_set` copy-in).
 pub fn copy_from_user_u64_opt_triple(
-    p1: *const u8,
-    p2: *const u8,
-    p3: *const u8,
+    first_src: *const u8,
+    second_src: *const u8,
+    third_src: *const u8,
 ) -> Result<(u64, u64, u64), ()> {
-    let ptrs = [p1 as usize, p2 as usize, p3 as usize];
+    let ptrs = [first_src as usize, second_src as usize, third_src as usize];
     for &addr in &ptrs {
         if addr != 0 && !validate_user_range(addr, 8) {
             return Err(());
@@ -2062,14 +2070,18 @@ pub fn copy_from_user_u64_opt_triple(
 /// Write up to three optional `u64` words to user pointers under a single
 /// zero-CLI SMAP guard (used by 1-word `select`/`pselect6` for `fd_set` write-back).
 pub fn copy_to_user_u64_opt_triple(
-    p1: *mut u8,
-    v1: u64,
-    p2: *mut u8,
-    v2: u64,
-    p3: *mut u8,
-    v3: u64,
+    first_dst: *mut u8,
+    first_val: u64,
+    second_dst: *mut u8,
+    second_val: u64,
+    third_dst: *mut u8,
+    third_val: u64,
 ) -> Result<(), ()> {
-    let entries = [(p1 as usize, v1), (p2 as usize, v2), (p3 as usize, v3)];
+    let entries = [
+        (first_dst as usize, first_val),
+        (second_dst as usize, second_val),
+        (third_dst as usize, third_val),
+    ];
     for &(addr, _) in &entries {
         if addr != 0 && !validate_user_range(addr, 8) {
             return Err(());

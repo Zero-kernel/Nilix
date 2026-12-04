@@ -4981,7 +4981,7 @@ pub(super) fn sys_mmap(
     if is_file && fd >= 0 {
         let uring_backing = {
             let proc = held_proc.as_ref().expect("held_proc initialized");
-            super::wave9_p2::try_io_uring_mmap_backing(
+            super::uring_security::try_io_uring_mmap_backing(
                 proc,
                 fd,
                 offset as u64,

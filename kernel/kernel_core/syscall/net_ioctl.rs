@@ -58,8 +58,8 @@ fn require_net_admin() -> Result<(), SyscallError> {
 }
 
 #[inline]
-fn map_route_err(e: RouteError) -> SyscallError {
-    match e {
+fn map_route_err(err: RouteError) -> SyscallError {
+    match err {
         RouteError::InvalidPrefix | RouteError::InvalidAddress | RouteError::InvalidGateway => {
             SyscallError::EINVAL
         }

@@ -2378,7 +2378,7 @@ pub(super) enum SignalTailStep {
 
 /// Phase 1 of signal delivery + `poll_restore_blocked` restore, starting from
 /// an already-acquired PCB lock (from `finish_syscall_tail`).
-pub(super) fn maybe_deliver_signal_phase1<'a>(
+pub(super) fn maybe_deliver_pending_signal<'a>(
     pid: ProcessId,
     proc_arc: &'a crate::process::ProcessArc,
     mut proc: crate::owner_lock::OwnerCpuMutexGuard<'a, crate::process::Process>,
@@ -2592,7 +2592,7 @@ pub(super) fn maybe_deliver_signal_phase1<'a>(
 }
 
 /// Complete any unlocked Phase 2/3 signal delivery or pending-kill/default step
-/// returned by [`maybe_deliver_signal_phase1`].
+/// returned by [`maybe_deliver_pending_signal`].
 #[cold]
 pub(super) fn finish_signal_tail_step(
     pid: ProcessId,
@@ -2692,7 +2692,7 @@ pub(super) fn finish_signal_tail_step(
                     if let Some(re_arc) = get_process(pid) {
                         let next_step = {
                             let proc = re_arc.lock();
-                            maybe_deliver_signal_phase1(pid, &re_arc, proc)
+                            maybe_deliver_pending_signal(pid, &re_arc, proc)
                         };
                         return finish_signal_tail_step(pid, result, restart_nr, re_arc, next_step);
                     }

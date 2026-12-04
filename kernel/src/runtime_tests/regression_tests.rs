@@ -34,7 +34,7 @@ struct ContextSwitchRipRflagsTest;
 
 impl RuntimeTest for ContextSwitchRipRflagsTest {
     fn name(&self) -> &'static str {
-        "r172_01_context_switch_rip_rflags"
+        "context_switch_rip_rflags"
     }
 
     // STRICT-Q S9 (D5): Ring-3 concurrent RIP/RFLAGS/CS/SS preservation leg in ring3-mm.
@@ -63,7 +63,7 @@ struct TlsIsolationTest;
 
 impl RuntimeTest for TlsIsolationTest {
     fn name(&self) -> &'static str {
-        "r172_04_tls_isolation"
+        "tls_isolation"
     }
 
     // STRICT-Q S9 (D5): Ring-3 concurrent FS_BASE/GS_BASE TLS isolation leg in ring3-mm.
@@ -92,7 +92,7 @@ struct SyscallActiveLeakTest;
 
 impl RuntimeTest for SyscallActiveLeakTest {
     fn name(&self) -> &'static str {
-        "r172_05_syscall_active_leak"
+        "syscall_active_leak"
     }
 
     // STRICT-Q S9 (D5): Ring-3 interleaved single-CPU blocking-syscall leg in ring3-mm.
@@ -122,7 +122,7 @@ struct WorkStealingOnCpuGateTest;
 
 impl RuntimeTest for WorkStealingOnCpuGateTest {
     fn name(&self) -> &'static str {
-        "r172_03_work_stealing_on_cpu_gate"
+        "work_stealing_on_cpu_gate"
     }
 
     // STRICT-Q S6 (D1): cross-CPU work-stealing on_cpu gate probe requires 2+ CPUs.
@@ -157,7 +157,7 @@ struct FpuStateIrqIsolationTest;
 
 impl RuntimeTest for FpuStateIrqIsolationTest {
     fn name(&self) -> &'static str {
-        "r174_a1_fpu_state_irq_isolation"
+        "fpu_state_irq_isolation"
     }
 
     // STRICT-Q S9 (D5): Ring-3 concurrent SSE XMM0-XMM7 timer-IRQ preemption leg in ring3-mm.
@@ -627,7 +627,7 @@ struct PtChargeTrackingTest;
 
 impl RuntimeTest for PtChargeTrackingTest {
     fn name(&self) -> &'static str {
-        "r174_b3_pt_charge_tracking"
+        "pt_charge_tracking"
     }
 
     // STRICT-Q S3 (D5): exact memory.current and pruned PT charge symmetry verified in ring3-mm.
@@ -672,7 +672,7 @@ struct BrkVaReservationToctouTest;
 
 impl RuntimeTest for BrkVaReservationToctouTest {
     fn name(&self) -> &'static str {
-        "r174_b4_brk_va_reservation_toctou"
+        "brk_va_reservation_toctou"
     }
 
     // STRICT-Q S5 (D5): Ring-3 concurrent CLONE_VM brk + MAP_FIXED_NOREPLACE leg in ring3-mm.
@@ -1026,7 +1026,7 @@ struct FutexBucketToctouTest;
 
 impl RuntimeTest for FutexBucketToctouTest {
     fn name(&self) -> &'static str {
-        "r172_08_futex_bucket_toctou"
+        "futex_bucket_toctou"
     }
 
     // STRICT-Q S4 (D5): Ring-3 concurrent futex bucket TOCTOU stress leg in ring3-mm.
@@ -1117,7 +1117,7 @@ struct SmpWorkStealingSafetyTest;
 
 impl RuntimeTest for SmpWorkStealingSafetyTest {
     fn name(&self) -> &'static str {
-        "r172_03_smp_work_stealing_safety"
+        "smp_work_stealing_safety"
     }
 
     // STRICT-Q S6 (D5): Ring-3 SMP work-stealing multi-wave TLS safety leg in ring3-mm.
@@ -1145,7 +1145,7 @@ struct NonBlockingGetProcessInIrqTest;
 
 impl RuntimeTest for NonBlockingGetProcessInIrqTest {
     fn name(&self) -> &'static str {
-        "r171_g5_1_non_blocking_get_process_irq"
+        "non_blocking_get_process_irq"
     }
 
     fn description(&self) -> &'static str {
@@ -1292,7 +1292,7 @@ fn vfs_rename_race_ap_worker() {
         }
         seen = round;
         // Opposing rename against BSP's `a -> b/a`: try `b -> a/b`.
-        let res = VFS.rename_trusted("/__sq_r172_15/b", "/__sq_r172_15/a/b", false);
+        let res = VFS.rename_trusted("/__sq_rename_toctou/b", "/__sq_rename_toctou/a/b", false);
         let code = match res {
             Ok(()) => 1,
             Err(FsError::Invalid | FsError::NotFound | FsError::Again | FsError::Exists) => 2,
@@ -1517,7 +1517,7 @@ struct RamfsRenameSelfDeadlockTest;
 
 impl RuntimeTest for RamfsRenameSelfDeadlockTest {
     fn name(&self) -> &'static str {
-        "r172_14_ramfs_rename_self_deadlock"
+        "ramfs_rename_self_deadlock"
     }
 
     fn description(&self) -> &'static str {
@@ -1527,10 +1527,10 @@ impl RuntimeTest for RamfsRenameSelfDeadlockTest {
     fn run(&self) -> TestResult {
         use vfs::{FileMode, FsError, VFS};
 
-        const ROOT: &str = "/__sq_r172_14";
-        const A: &str = "/__sq_r172_14/a";
-        const B: &str = "/__sq_r172_14/a/b";
-        const C: &str = "/__sq_r172_14/a/b/c";
+        const ROOT: &str = "/__sq_rename_deadlock";
+        const A: &str = "/__sq_rename_deadlock/a";
+        const B: &str = "/__sq_rename_deadlock/a/b";
+        const C: &str = "/__sq_rename_deadlock/a/b/c";
 
         // Exclusively claim the fixture root without touching any pre-existing entries.
         if let Err(e) = VFS.create_trusted(ROOT, FileMode::directory(0o755)) {
@@ -1556,7 +1556,7 @@ impl RuntimeTest for RamfsRenameSelfDeadlockTest {
                 .ino;
 
             // 1. Direct child cycle: rename(a -> a/sub) must fail with Invalid (EINVAL).
-            match VFS.rename_trusted(A, "/__sq_r172_14/a/sub", false) {
+            match VFS.rename_trusted(A, "/__sq_rename_deadlock/a/sub", false) {
                 Err(FsError::Invalid) => {}
                 other => {
                     return Err(alloc::format!(
@@ -1567,7 +1567,7 @@ impl RuntimeTest for RamfsRenameSelfDeadlockTest {
             }
 
             // 2. Deep descendant cycle: rename(a -> a/b/c/loop) must fail with Invalid.
-            match VFS.rename_trusted(A, "/__sq_r172_14/a/b/c/loop", false) {
+            match VFS.rename_trusted(A, "/__sq_rename_deadlock/a/b/c/loop", false) {
                 Err(FsError::Invalid) => {}
                 other => {
                     return Err(alloc::format!(
@@ -1635,7 +1635,7 @@ struct RamfsRenameAncestorToctouTest;
 
 impl RuntimeTest for RamfsRenameAncestorToctouTest {
     fn name(&self) -> &'static str {
-        "r172_15_ramfs_rename_ancestor_toctou"
+        "ramfs_rename_ancestor_toctou"
     }
 
     fn description(&self) -> &'static str {
@@ -1651,11 +1651,11 @@ impl RuntimeTest for RamfsRenameAncestorToctouTest {
         use vfs::{FileMode, FsError, VFS};
         use vfs_smp_race_state::*;
 
-        const ROOT: &str = "/__sq_r172_15";
-        const A: &str = "/__sq_r172_15/a";
-        const B: &str = "/__sq_r172_15/b";
-        const A_IN_B: &str = "/__sq_r172_15/b/a";
-        const B_IN_A: &str = "/__sq_r172_15/a/b";
+        const ROOT: &str = "/__sq_rename_toctou";
+        const A: &str = "/__sq_rename_toctou/a";
+        const B: &str = "/__sq_rename_toctou/b";
+        const A_IN_B: &str = "/__sq_rename_toctou/b/a";
+        const B_IN_A: &str = "/__sq_rename_toctou/a/b";
 
         // Exclusively claim the fixture root without touching any pre-existing entries.
         if let Err(e) = VFS.create_trusted(ROOT, FileMode::directory(0o755)) {
@@ -1676,7 +1676,7 @@ impl RuntimeTest for RamfsRenameAncestorToctouTest {
             // 1. Sequential ancestor inversion guard: move a -> b/a, then attempt b -> b/a/b.
             VFS.rename_trusted(A, A_IN_B, false)
                 .map_err(|e| alloc::format!("rename a -> b/a failed: {:?}", e))?;
-            match VFS.rename_trusted(B, "/__sq_r172_15/b/a/b", false) {
+            match VFS.rename_trusted(B, "/__sq_rename_toctou/b/a/b", false) {
                 Err(FsError::Invalid) => {}
                 other => {
                     return Err(alloc::format!(
@@ -2382,7 +2382,7 @@ impl RuntimeTest for VfsDirectoryAtomicityTest {
 // ============================================================================
 
 /// Returns all 25 P0 regression tests for registration
-pub fn get_all_p0_regression_tests() -> Vec<&'static dyn RuntimeTest> {
+pub fn get_all_regression_tests() -> Vec<&'static dyn RuntimeTest> {
     alloc::vec![
         // Category 1: Architecture (5 tests)
         &ContextSwitchRipRflagsTest as &dyn RuntimeTest,

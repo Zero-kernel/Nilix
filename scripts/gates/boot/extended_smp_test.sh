@@ -156,11 +156,11 @@ run_smp_test() {
     fi
 
     # Check for SMP-specific tests
-    local r175_tests rf178_33 ipi_test tlb_test
-    r175_tests=$(grep -cE 'r175_d0_cross_.*PASS' "$ser" 2>/dev/null)
-    r175_tests=${r175_tests:-0}
-    rf178_33=$(grep -cE 'rf178_33_sched_smp_gate.*PASS' "$ser" 2>/dev/null)
-    rf178_33=${rf178_33:-0}
+    local smp_cross_tests sched_smp_gate ipi_test tlb_test
+    smp_cross_tests=$(grep -cE 'smp_cross_.*PASS' "$ser" 2>/dev/null)
+    smp_cross_tests=${smp_cross_tests:-0}
+    sched_smp_gate=$(grep -cE 'sched_smp_gate.*PASS' "$ser" 2>/dev/null)
+    sched_smp_gate=${sched_smp_gate:-0}
     ipi_test=$(grep -cE 'ipi_ping_pong.*PASS' "$ser" 2>/dev/null)
     ipi_test=${ipi_test:-0}
     tlb_test=$(grep -cE 'tlb_shootdown_coherency.*PASS' "$ser" 2>/dev/null)
@@ -176,8 +176,8 @@ run_smp_test() {
     echo "Supervisor faults: $supervisor_faults"
     echo ""
     echo "SMP-Specific Tests:"
-    echo "  R175 D0 cross-CPU tests: $r175_tests"
-    echo "  RF178-33 scheduler gate: $([ $rf178_33 -gt 0 ] && echo 'PASS' || echo 'SKIP')"
+    echo "  R175 D0 cross-CPU tests: $smp_cross_tests"
+    echo "  RF178-33 scheduler gate: $([ $sched_smp_gate -gt 0 ] && echo 'PASS' || echo 'SKIP')"
     echo "  IPI ping-pong test:      $([ $ipi_test -gt 0 ] && echo 'PASS' || echo 'SKIP')"
     echo "  TLB shootdown test:      $([ $tlb_test -gt 0 ] && echo 'PASS' || echo 'SKIP')"
     echo ""
@@ -238,8 +238,8 @@ run_smp_test() {
         fi
     fi
 
-    if [ "$online_cpus" -lt "$cpu_count" ] || [ "$r175_tests" -lt 3 ] || \
-        [ "$rf178_33" -eq 0 ] || [ "$ipi_test" -eq 0 ] || [ "$tlb_test" -eq 0 ]; then
+    if [ "$online_cpus" -lt "$cpu_count" ] || [ "$smp_cross_tests" -lt 3 ] || \
+        [ "$sched_smp_gate" -eq 0 ] || [ "$ipi_test" -eq 0 ] || [ "$tlb_test" -eq 0 ]; then
         echo "QUALIFIED: requested topology or SMP-specific checks were not fully exercised"
         if [ "$result" -eq 0 ]; then
             result=3

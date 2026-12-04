@@ -8,7 +8,7 @@ shape around the exact summary supplied by the parent on 2026-09-07:
 
 The retained host stdout is `/tmp/zero-os-audit-2873c14-smp-fresh.log`. The parent
 also reports online_cpus=4, deferred_summary=1/1, pid1_exit=1/1,
-qemu_exceptions=0, smp_online_PASS=1, r175_d0_cross_PASS=3, then harness success.
+qemu_exceptions=0, smp_online_PASS=1, smp_cross_PASS=3, then harness success.
 Only the summary/counts have that provenance; surrounding serial lines and the
 FAIL message are a synthetic reconstruction, not the original (possibly deleted)
 serial log. The short excerpt intentionally omits unrelated tests.

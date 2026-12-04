@@ -694,7 +694,7 @@ mod fips_kat {
     fn kat_hmac_sha256() -> bool {
         // NIST CSRC Test Vector 1:
         // Key = 0x00..0x3f (64 bytes), Msg = "Sample message for keylen=blocklen"
-        const EXPECT_V1: [u8; 32] = [
+        const EXPECTED_HMAC_KEY_EQ_BLOCK: [u8; 32] = [
             0x8b, 0xb9, 0xa1, 0xdb, 0x98, 0x06, 0xf2, 0x0d, 0xf7, 0xf7, 0x7b, 0x82, 0x13, 0x8c,
             0x79, 0x14, 0xd1, 0x74, 0xd5, 0x9e, 0x13, 0xdc, 0x4d, 0x01, 0x69, 0xc9, 0x05, 0x7b,
             0x13, 0x3e, 0x1d, 0x62,
@@ -702,7 +702,7 @@ mod fips_kat {
 
         // NIST CSRC Test Vector 2:
         // Key = 0x00..0x1f (32 bytes), Msg = "Sample message for keylen<blocklen"
-        const EXPECT_V2: [u8; 32] = [
+        const EXPECTED_HMAC_KEY_LT_BLOCK: [u8; 32] = [
             0xa2, 0x8c, 0xf4, 0x31, 0x30, 0xee, 0x69, 0x6a, 0x98, 0xf1, 0x4a, 0x37, 0x67, 0x8b,
             0x56, 0xbc, 0xfc, 0xbd, 0xd9, 0xe5, 0xcf, 0x69, 0x71, 0x7f, 0xec, 0xf5, 0x48, 0x0f,
             0x0e, 0xbd, 0xf7, 0x90,
@@ -711,7 +711,7 @@ mod fips_kat {
         // NIST CSRC Test Vector 3:
         // Key = 0x00..0x63 (100 bytes), Msg = "Sample message for keylen=blocklen"
         // This tests the HMAC key > blocksize path (key gets hashed first)
-        const EXPECT_V3: [u8; 32] = [
+        const EXPECTED_HMAC_KEY_GT_BLOCK: [u8; 32] = [
             0xbd, 0xcc, 0xb6, 0xc7, 0x2d, 0xde, 0xad, 0xb5, 0x00, 0xae, 0x76, 0x83, 0x86, 0xcb,
             0x38, 0xcc, 0x41, 0xc6, 0x3d, 0xbb, 0x08, 0x78, 0xdd, 0xb9, 0xc7, 0xa3, 0x8a, 0x43,
             0x1b, 0x78, 0x37, 0x8d,
@@ -723,7 +723,7 @@ mod fips_kat {
             *b = i as u8;
         }
         let mac = crypto::hmac_sha256_digest(&key_64, b"Sample message for keylen=blocklen");
-        if !ct_eq(&mac, &EXPECT_V1) {
+        if !ct_eq(&mac, &EXPECTED_HMAC_KEY_EQ_BLOCK) {
             return false;
         }
 
@@ -733,7 +733,7 @@ mod fips_kat {
             *b = i as u8;
         }
         let mac = crypto::hmac_sha256_digest(&key_32, b"Sample message for keylen<blocklen");
-        if !ct_eq(&mac, &EXPECT_V2) {
+        if !ct_eq(&mac, &EXPECTED_HMAC_KEY_LT_BLOCK) {
             return false;
         }
 
@@ -744,7 +744,7 @@ mod fips_kat {
             *b = i as u8;
         }
         let mac = crypto::hmac_sha256_digest(&key_100, b"Sample message for keylen=blocklen");
-        if !ct_eq(&mac, &EXPECT_V3) {
+        if !ct_eq(&mac, &EXPECTED_HMAC_KEY_GT_BLOCK) {
             return false;
         }
 

@@ -1331,26 +1331,24 @@ fn load_patch_from_bytes(patch_bytes: &[u8]) -> Result<LoadedPatch, Errno> {
     })
 }
 
-fn register_loaded_patch(p: &LoadedPatch) -> Result<u64, Errno> {
+fn register_loaded_patch(patch: &LoadedPatch) -> Result<u64, Errno> {
     let _ = ops()?;
     let table = patch_table();
 
-    // R94-3 FIX: Serialize registration to prevent duplicate-target races.
     let _guard = PATCH_REG_LOCK.lock();
     let mut meta_table = PATCH_META_TABLE.lock();
 
-    // Reject multiple patches to the same target (now race-free under lock).
-    // P1-4: Also reject duplicate patch UIDs to ensure UID-based dependency
-    // lookup is unambiguous.
+    // Reject multiple patches to the same target and duplicate patch UIDs so
+    // UID-based dependency lookup stays unambiguous.
     for (idx, slot) in table.iter().enumerate() {
         let st = PatchState::from_u8(slot.state.load(Ordering::Acquire));
         if st != PatchState::Empty {
-            if slot.target.load(Ordering::Acquire) == p.target {
+            if slot.target.load(Ordering::Acquire) == patch.target {
                 return Err(Errno::EBUSY);
             }
             // SAFETY: PATCH_REG_LOCK is held.
             if let Some(existing_meta) = meta_table.get(idx).copied().flatten() {
-                if ct_eq(&existing_meta.patch_uid, &p.meta.patch_uid) {
+                if ct_eq(&existing_meta.patch_uid, &patch.meta.patch_uid) {
                     return Err(Errno::EEXIST);
                 }
             }
@@ -1368,9 +1366,6 @@ fn register_loaded_patch(p: &LoadedPatch) -> Result<u64, Errno> {
             )
             .is_ok()
         {
-            // P2-8 FIX: Use fetch_update + checked_add for overflow safety.
-            // Codex review: if ID exhaustion occurs, we must reset the slot from
-            // Loading back to Empty to avoid a stuck-slot state leak.
             let id = match NEXT_PATCH_ID
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             {
@@ -1381,49 +1376,39 @@ fn register_loaded_patch(p: &LoadedPatch) -> Result<u64, Errno> {
                 }
             };
             slot.id.store(id, Ordering::Release);
-            slot.target.store(p.target, Ordering::Release);
-            slot.handler.store(p.handler, Ordering::Release);
-            slot.exec_addr.store(p.exec_addr, Ordering::Release);
-            slot.exec_len.store(p.exec_len, Ordering::Release);
+            slot.target.store(patch.target, Ordering::Release);
+            slot.handler.store(patch.handler, Ordering::Release);
+            slot.exec_addr.store(patch.exec_addr, Ordering::Release);
+            slot.exec_len.store(patch.exec_len, Ordering::Release);
             slot.orig_valid.store(0, Ordering::Release);
             slot.orig_byte.store(0, Ordering::Release);
             slot.enabled_tsc.store(0, Ordering::Release);
-            // P1-4: Store immutable dependency metadata (PATCH_REG_LOCK is held).
-            meta_table[slot_index] = Some(p.meta);
+            meta_table[slot_index] = Some(patch.meta);
             slot.state
                 .store(PatchState::Registered as u8, Ordering::Release);
-            // R110-3 FIX: Log lifecycle event without raw kernel addresses.
-            // R120-2 FIX: Gate address detail behind #[cfg(debug_assertions)]
-            // to prevent KASLR leaks in release builds. The address-free line
-            // provides sufficient operational information; the structured audit
-            // log (emit_livepatch_audit) records addresses separately.
             klog!(
                 Info,
                 "livepatch: loaded id={} deps={}",
                 id,
-                p.meta.dep_count
+                patch.meta.dep_count
             );
             #[cfg(debug_assertions)]
             klog!(
                 Info,
                 "livepatch: loaded id={} target={:#x} handler={:#x}",
                 id,
-                p.target,
-                p.handler
+                patch.target,
+                patch.handler
             );
-            // R121-5 FIX: Redact kernel addresses from audit channel in release
-            // builds to prevent KASLR slide recovery via CAP_AUDIT_READ.
-            // Audit event is still emitted (preserving audit chain integrity)
-            // but with zeroed address fields.
             #[cfg(debug_assertions)]
             emit_livepatch_audit(
                 0,
                 id,
-                p.target as u64,
-                [p.handler as u64, p.meta.dep_count as u64, 0],
+                patch.target as u64,
+                [patch.handler as u64, patch.meta.dep_count as u64, 0],
             );
             #[cfg(not(debug_assertions))]
-            emit_livepatch_audit(0, id, 0, [0, p.meta.dep_count as u64, 0]);
+            emit_livepatch_audit(0, id, 0, [0, patch.meta.dep_count as u64, 0]);
             return Ok(id);
         }
     }
