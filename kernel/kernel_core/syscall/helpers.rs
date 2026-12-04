@@ -2043,6 +2043,10 @@ pub struct VfsWave8Callbacks {
     pub cachestat: fn(i32, u64, u64) -> Result<(u64, u64, u64, u64, u64), SyscallError>,
     /// Wave 10: Legacy `getdents(78)` (`struct linux_dirent`) directory reader.
     pub readdir_legacy: fn(i32, usize, *mut u8) -> Result<usize, SyscallError>,
+    /// Fast-leaf legacy `getdents(78)` using `files_ptr` while keeping the
+    /// shared directory offset locked through `copy_to_user_safe_on_cpu`.
+    pub readdir_legacy_fast:
+        fn(usize, ProcessId, usize, i32, usize, *mut u8) -> Option<Result<usize, SyscallError>>,
 }
 
 static VFS_WAVE8_CALLBACKS: spin::Once<VfsWave8Callbacks> = spin::Once::new();

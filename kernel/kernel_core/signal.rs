@@ -2374,15 +2374,25 @@ fn send_signal_inner_with_arc(
         } else {
             let sa = proc.sigactions.lock();
             let disposition = resolve_disposition(&sa, signal);
+            let wake_for_ptrace = proc.tracer_pid.is_some()
+                && !proc.ptrace_stopped
+                && select_for_delivery(
+                    proc.wait_pending_bits(),
+                    proc.blocked,
+                    proc.in_signal_handler,
+                    &sa,
+                    DeliveryMode::AnyUnblocked,
+                )
+                .is_some();
             let should_wake = matches!(disposition, Disposition::Handler { .. })
                 && proc.state == ProcessState::Blocked
                 && !proc.stopped
-                && signal_is_deliverable(
+                && (signal_is_deliverable(
                     proc.pending_bits(),
                     proc.blocked,
                     proc.in_signal_handler,
                     &sa,
-                );
+                ) || wake_for_ptrace);
             (disposition, should_wake)
         };
         match disposition {

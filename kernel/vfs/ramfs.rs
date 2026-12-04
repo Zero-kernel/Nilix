@@ -2091,6 +2091,117 @@ impl Inode for RamFsInode {
         Some(Ok((pos, offset)))
     }
 
+    fn readdir_dirent_legacy_batch(
+        &self,
+        start_offset: usize,
+        dst: &mut [core::mem::MaybeUninit<u8>],
+    ) -> Option<Result<(usize, usize), FsError>> {
+        // Linux x86-64 `struct linux_dirent`:
+        //   0..8:   d_ino (u64)
+        //   8..16:  d_off (i64)
+        //   16..18: d_reclen (u16, 8-byte aligned)
+        //   18..:   d_name (NUL-terminated) + zero padding + d_type (u8 at reclen - 1)
+        const HEADER: usize = 18;
+        const DT_REG: u8 = 8;
+        const DT_DIR: u8 = 4;
+        const DT_LNK: u8 = 10;
+        const DT_FIFO: u8 = 1;
+        const DT_SOCK: u8 = 12;
+
+        let NodeKind::Dir { state } = &self.kind else {
+            return Some(Err(FsError::NotDir));
+        };
+
+        if i64::try_from(start_offset.saturating_add(2)).is_err() {
+            return None;
+        }
+        let mut pos = 0usize;
+        let mut offset = start_offset;
+        let write_rec = |dst: &mut [core::mem::MaybeUninit<u8>],
+                         pos: &mut usize,
+                         ino: u64,
+                         next: usize,
+                         d_type: u8,
+                         name: &[u8]|
+         -> Result<bool, FsError> {
+            let next_cookie = i64::try_from(next).map_err(|_| FsError::Invalid)?;
+            let raw_len = HEADER
+                .checked_add(name.len())
+                .and_then(|v| v.checked_add(2))
+                .ok_or(FsError::Invalid)?;
+            let reclen = (raw_len + 7) & !7;
+            if reclen > u16::MAX as usize {
+                return Err(FsError::Invalid);
+            }
+            if *pos == 0 && reclen > dst.len() {
+                return Err(FsError::Invalid);
+            }
+            if *pos + reclen > dst.len() {
+                return Ok(false);
+            }
+            // SAFETY: `*pos + reclen <= dst.len()`; we initialize every single
+            // byte in `[0..reclen)` (header + name + NUL + zero pad + d_type).
+            unsafe {
+                let p = dst.as_mut_ptr().add(*pos).cast::<u8>();
+                core::ptr::copy_nonoverlapping(ino.to_ne_bytes().as_ptr(), p, 8);
+                core::ptr::copy_nonoverlapping(next_cookie.to_ne_bytes().as_ptr(), p.add(8), 8);
+                core::ptr::copy_nonoverlapping(
+                    (reclen as u16).to_ne_bytes().as_ptr(),
+                    p.add(16),
+                    2,
+                );
+                core::ptr::copy_nonoverlapping(name.as_ptr(), p.add(HEADER), name.len());
+                core::ptr::write_bytes(
+                    p.add(HEADER + name.len()),
+                    0,
+                    reclen - HEADER - name.len() - 1,
+                );
+                p.add(reclen - 1).write(d_type);
+            }
+            *pos += reclen;
+            Ok(true)
+        };
+
+        let state = state.read();
+        if offset == 0 {
+            match write_rec(dst, &mut pos, self.ino, 1, DT_DIR, b".") {
+                Ok(true) => offset = 1,
+                Ok(false) => return Some(Ok((pos, offset))),
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        if offset == 1 {
+            match write_rec(dst, &mut pos, self.ino, 2, DT_DIR, b"..") {
+                Ok(true) => offset = 2,
+                Ok(false) => return Some(Ok((pos, offset))),
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        let real_offset = offset - 2;
+        for (name, inode) in state.entries.iter().skip(real_offset) {
+            let d_type = match &inode.kind {
+                NodeKind::Dir { .. } => DT_DIR,
+                NodeKind::Symlink { .. } => DT_LNK,
+                NodeKind::Fifo { .. } => DT_FIFO,
+                NodeKind::Socket { .. } => DT_SOCK,
+                NodeKind::File { .. } => DT_REG,
+            };
+            match write_rec(
+                dst,
+                &mut pos,
+                inode.ino,
+                offset + 1,
+                d_type,
+                name.as_bytes(),
+            ) {
+                Ok(true) => offset += 1,
+                Ok(false) => break,
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        Some(Ok((pos, offset)))
+    }
+
     fn is_fsync_eligible(&self) -> bool {
         matches!(
             self.kind,
@@ -4008,6 +4119,86 @@ mod tests {
         mfd.mmap_shared_detach_with_mode(true);
         assert_eq!(mfd.add_seals(F_SEAL_WRITE), Ok(()));
         drop((mfd, fs));
+    }
+
+    #[test]
+    fn ramfs_readdir_dirent_legacy_batch_wire_format_and_pagination() {
+        let _serial = HEAP_TEST_LOCK.lock();
+        publish_heap_admission();
+        let fs = RamFs::try_new().unwrap();
+        let root = fs.root_inode();
+        let (f_ino, d_ino, l_ino) = {
+            let guard = crate::topology::write();
+            let ctx = guard.setup(0, 0);
+            let f = fs
+                .create(&root, "alpha.txt", FileMode::regular(0o644), &ctx)
+                .unwrap();
+            let d = fs
+                .create(&root, "sub", FileMode::directory(0o755), &ctx)
+                .unwrap();
+            let l = fs.symlink(&root, "lnk", "alpha.txt", &ctx).unwrap();
+            (
+                f.stat().unwrap().ino,
+                d.stat().unwrap().ino,
+                l.stat().unwrap().ino,
+            )
+        };
+
+        // Buffer smaller than first entry (".", reclen=24) must return Invalid.
+        let mut tiny = [core::mem::MaybeUninit::<u8>::uninit(); 16];
+        assert_eq!(
+            root.readdir_dirent_legacy_batch(0, &mut tiny),
+            Some(Err(FsError::Invalid))
+        );
+
+        // Paginate with a 48-byte buffer (fits two 24-byte records per batch).
+        let mut all = alloc::vec::Vec::new();
+        let mut offset = 0usize;
+        let mut buf = [core::mem::MaybeUninit::<u8>::uninit(); 48];
+        loop {
+            let (written, next_off) = root
+                .readdir_dirent_legacy_batch(offset, &mut buf)
+                .unwrap()
+                .unwrap();
+            if written == 0 {
+                break;
+            }
+            assert!(next_off > offset);
+            let bytes = unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), written) };
+            let mut cursor = 0usize;
+            while cursor < written {
+                let ino = u64::from_ne_bytes(bytes[cursor..cursor + 8].try_into().unwrap());
+                let d_off = i64::from_ne_bytes(bytes[cursor + 8..cursor + 16].try_into().unwrap());
+                let reclen = u16::from_ne_bytes(bytes[cursor + 16..cursor + 18].try_into().unwrap())
+                    as usize;
+                assert_eq!(reclen % 8, 0);
+                assert!(reclen >= 24 && cursor + reclen <= written);
+                let name_area = &bytes[cursor + 18..cursor + reclen - 1];
+                let nul_pos = name_area.iter().position(|&b| b == 0).unwrap();
+                assert!(name_area[nul_pos..].iter().all(|&b| b == 0));
+                let name = core::str::from_utf8(&name_area[..nul_pos]).unwrap();
+                let d_type = bytes[cursor + reclen - 1];
+                all.push((ino, d_off, alloc::string::String::from(name), d_type));
+                cursor += reclen;
+            }
+            offset = next_off;
+        }
+
+        assert_eq!(all.len(), 5);
+        assert_eq!(all[0].2, ".");
+        assert_eq!(all[0].3, 4); // DT_DIR
+        assert_eq!(all[1].2, "..");
+        assert_eq!(all[1].3, 4); // DT_DIR
+        assert!(all
+            .iter()
+            .any(|(i, _, n, dt)| *i == f_ino && n == "alpha.txt" && *dt == 8));
+        assert!(all
+            .iter()
+            .any(|(i, _, n, dt)| *i == d_ino && n == "sub" && *dt == 4));
+        assert!(all
+            .iter()
+            .any(|(i, _, n, dt)| *i == l_ino && n == "lnk" && *dt == 10));
+        drop((root, fs));
     }
 }
 

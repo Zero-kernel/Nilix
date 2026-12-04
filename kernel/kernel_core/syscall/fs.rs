@@ -6351,6 +6351,35 @@ pub(super) fn sys_getdents64_fast_on_cpu(
     }
 }
 
+/// Fast-leaf legacy `getdents(fd, dirp, count)` (syscall 78) for root-cgroup
+/// in-memory directories (`RamFs`): looks up the directory under `files_ptr`,
+/// serializes `struct linux_dirent` on stack, and holds the shared directory
+/// offset locked through `copy_to_user_safe_on_cpu` so the offset advances
+/// strictly after copyout succeeds (safe across shared `fork()`/`dup()` FDs).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_getdents_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    fd: i32,
+    dirp: *mut u8,
+    count: usize,
+    vfs_cg: u64,
+    files_ptr: usize,
+) -> Option<SyscallResult> {
+    if fd < 0 {
+        return Some(Err(SyscallError::EBADF));
+    }
+    if dirp.is_null() || count == 0 {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    if vfs_cg != 0 || files_ptr == 0 {
+        return None;
+    }
+    let cb = get_vfs_wave8_callbacks().ok()?;
+    (cb.readdir_legacy_fast)(cpu, pid, files_ptr, fd, count, dirp)
+}
+
 /// Fast-leaf `fstat(fd, statbuf)` for leaf-safe descriptors.
 /// Writes directly into a single stack `VfsStat` via `try_stat_into_fast`,
 /// eliminating intermediate `Stat` + `Option<Result<VfsStat>>` `memcpy` copies.

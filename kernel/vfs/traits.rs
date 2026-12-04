@@ -398,6 +398,16 @@ pub trait Inode: Send + Sync {
         None
     }
 
+    /// Optional zero-allocation O(N) legacy Linux `struct linux_dirent` batch
+    /// serializer for `getdents(78)`. Matches `readdir_dirent64_batch` contract.
+    fn readdir_dirent_legacy_batch(
+        &self,
+        _start_offset: usize,
+        _dst: &mut [core::mem::MaybeUninit<u8>],
+    ) -> Option<Result<(usize, usize), FsError>> {
+        None
+    }
+
     /// True if this inode's file type is eligible for `fsync`/`fdatasync`
     /// (`Regular`, `Directory`, or `Symlink`) without consulting `stat()`.
     fn is_fsync_eligible(&self) -> bool {
@@ -1513,7 +1523,7 @@ impl Drop for FileHandle {
 
 impl FileHandle {
     #[inline(always)]
-    fn is_dir_cached(&self) -> bool {
+    pub(crate) fn is_dir_cached(&self) -> bool {
         (self.cached_bits & FILE_HANDLE_BIT_IS_DIR) != 0
     }
 
