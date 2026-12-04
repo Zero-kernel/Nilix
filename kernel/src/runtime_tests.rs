@@ -3762,9 +3762,9 @@ impl RuntimeTest for SmpCrossTlbFenceTest {
 ///
 /// Validates task-bound frame pointer storage (not per-CPU).
 /// This is a structural validation that the PCB fields exist.
-struct SmpCrossFramePtrTest;
+struct SignalFramePointerTest;
 
-impl RuntimeTest for SmpCrossFramePtrTest {
+impl RuntimeTest for SignalFramePointerTest {
     fn name(&self) -> &'static str {
         "smp_cross_frame_ptr"
     }
@@ -3936,7 +3936,7 @@ fn runtime_test_registry() -> Vec<&'static dyn RuntimeTest> {
         &TlbShootdownPcidTest,
         // D0 Fix Validation Tests
         &SmpCrossTlbFenceTest,
-        &SmpCrossFramePtrTest,
+        &SignalFramePointerTest,
         &SmpCrossSchedAtomicTest,
         // Multi-CPU scheduler gate
         &SchedulerSmpGateTest,
@@ -9232,9 +9232,11 @@ pub fn generate_coverage_report() {
 
 /// Infer test category from test name
 fn infer_category(name: &str) -> crate::test_framework::TestCategory {
-    use crate::test_framework::TestCategory;
+    use crate::test_framework::{is_regression_test_name, TestCategory};
 
-    if name.contains("heap") || name.contains("buddy") || name.contains("memory") {
+    if is_regression_test_name(name) {
+        TestCategory::Regression
+    } else if name.contains("heap") || name.contains("buddy") || name.contains("memory") {
         TestCategory::Memory
     } else if name.contains("cap") {
         TestCategory::Security
@@ -9263,8 +9265,6 @@ fn infer_category(name: &str) -> crate::test_framework::TestCategory {
         TestCategory::Security
     } else if name.contains("mount_ns") || name.contains("ipc_ns") || name.contains("net_ns") {
         TestCategory::Namespaces
-    } else if name.starts_with("r1") {
-        TestCategory::Regression
     } else {
         TestCategory::Memory
     }
