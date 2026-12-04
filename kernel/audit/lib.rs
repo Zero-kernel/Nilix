@@ -3167,7 +3167,7 @@ pub fn try_background_drain() {
     // producer goes quiet (`committed == 0`), run one final `clear_if_empty`
     // pass to clear `PENDING_CPU_MASK` cleanly before returning to `hlt`.
     #[cfg(target_os = "none")]
-    const PACE_PAUSE_SPINS: usize = 1024;
+    const PACE_PAUSE_SPINS: usize = 128;
     #[cfg(not(target_os = "none"))]
     const PACE_PAUSE_SPINS: usize = 16;
     const CONTEND_RETRY_SPINS: usize = 32;
@@ -3225,9 +3225,11 @@ pub fn try_background_drain() {
                 } else {
                     quiet_passes = 0;
                 }
-                if drained_to_tail {
-                    // Caught up to producer: pause briefly without touching
+                if drained_to_tail && committed < 64 {
+                    // Caught up to a light/quiet producer: pause briefly without touching
                     // `AUDIT_ACCEPT_SEQ` or `prod_state` so producer runs L1-hot.
+                    // During sustained bursts (`committed >= 64`), skip pausing so SHA-NI
+                    // stays ahead of the producer and the staging ring never stalls.
                     for _i in 0..PACE_PAUSE_SPINS {
                         core::hint::spin_loop();
                         #[cfg(target_os = "none")]
