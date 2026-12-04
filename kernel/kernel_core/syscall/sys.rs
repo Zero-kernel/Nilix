@@ -177,17 +177,24 @@ pub(super) fn sys_prlimit64(
         }
     };
 
-    // Codex Fix: snapshot privilege BEFORE the PCB lock — current_is_host_root()
-    // re-locks PROCESS_TABLE + the Process, so calling it under the lock deadlocks.
-    let is_root = crate::process::current_is_host_root();
-
     let idx = resource as usize;
     let old = {
         let mut proc = self_proc.lock();
         let old = proc.rlimits[idx];
+        // Raising the hard limit requires host root; check inline under PCB lock
+        // only when needed (avoids re-locking PROCESS_TABLE on the common path).
+        let is_root = if nv.rlim_max > old.rlim_max {
+            proc.try_credentials_read()
+                .map(|c| proc.user_ns.map_uid_from_ns(c.euid) == Some(0))
+                .unwrap_or(false)
+        } else {
+            false
+        };
         let stored = validate_rlimit_change(old, nv, is_root)?;
-        proc.rlimits[idx] = stored;
-        crate::process::bump_syscall_slow_event_seq();
+        if stored.rlim_cur != old.rlim_cur || stored.rlim_max != old.rlim_max {
+            proc.rlimits[idx] = stored;
+            crate::process::bump_syscall_slow_event_seq();
+        }
         old
     };
 
@@ -1590,6 +1597,36 @@ pub(super) fn sys_setpriority(which: i32, who: u32, prio: i32) -> SyscallResult 
         return Err(SyscallError::EINVAL);
     }
     let new_nice = clamp_nice(prio);
+
+    // Fast path: setting the caller's own nice value (`PRIO_PROCESS, who == 0`)
+    // never needs a full `PROCESS_TABLE` scan.
+    if which == PRIO_PROCESS && who == 0 {
+        let caller = current_pid().ok_or(SyscallError::ESRCH)?;
+        return crate::process::with_process_ref(caller, |proc_arc| -> SyscallResult {
+            let mut p = proc_arc.lock();
+            if new_nice < p.nice {
+                let creds = p.shared_credentials();
+                let c = creds.try_read().ok_or(SyscallError::EAGAIN)?;
+                let euid = p.user_ns.map_uid_from_ns(c.euid);
+                let privileged = euid == Some(0) || (c.cap_effective & POSIX_CAP_SYS_NICE_BIT) != 0;
+                if !privileged {
+                    return Err(SyscallError::EACCES);
+                }
+            }
+            if p.nice != new_nice {
+                p.nice = new_nice;
+                let sched_prio =
+                    sched_compute_effective_priority(p.sched_policy, p.sched_rt_priority, new_nice);
+                p.priority = sched_prio;
+                p.base_dynamic_priority = sched_prio;
+                p.recompute_effective_priority();
+                crate::process::bump_syscall_slow_event_seq();
+            }
+            Ok(0)
+        })
+        .ok_or(SyscallError::ESRCH)?;
+    }
+
     let ctx = capture_priority_caller_context()?;
     let target = resolve_priority_target(&ctx, which, who)?;
 
@@ -1630,6 +1667,7 @@ pub(super) fn sys_setpriority(which: i32, who: u32, prio: i32) -> SyscallResult 
 
     // Pass 2: apply new nice value and recompute scheduler priority while
     // preserving RT / SCHED_IDLE / SCHED_DEADLINE scheduling policies.
+    let mut any_changed = false;
     for slot in table.iter() {
         let Some(proc_arc) = slot else {
             continue;
@@ -1638,14 +1676,19 @@ pub(super) fn sys_setpriority(which: i32, who: u32, prio: i32) -> SyscallResult 
         if !process_matches_priority_target(&p, &ctx, &target) {
             continue;
         }
-        p.nice = new_nice;
-        let sched_prio =
-            sched_compute_effective_priority(p.sched_policy, p.sched_rt_priority, new_nice);
-        p.priority = sched_prio;
-        p.base_dynamic_priority = sched_prio;
-        p.recompute_effective_priority();
+        if p.nice != new_nice {
+            any_changed = true;
+            p.nice = new_nice;
+            let sched_prio =
+                sched_compute_effective_priority(p.sched_policy, p.sched_rt_priority, new_nice);
+            p.priority = sched_prio;
+            p.base_dynamic_priority = sched_prio;
+            p.recompute_effective_priority();
+        }
     }
-    crate::process::bump_syscall_slow_event_seq();
+    if any_changed {
+        crate::process::bump_syscall_slow_event_seq();
+    }
 
     Ok(0)
 }

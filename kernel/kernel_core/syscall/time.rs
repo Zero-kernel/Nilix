@@ -534,6 +534,11 @@ pub(super) fn alarm_remaining_secs(remaining_ns: u64) -> usize {
 /// sys_alarm - set a one-shot `SIGALRM` delivery timer in seconds (syscall 37, N2.6b).
 pub(super) fn sys_alarm(seconds: u32) -> SyscallResult {
     let tgid = current_tgid()?;
+    sys_alarm_with_tgid(tgid, seconds)
+}
+
+#[inline]
+pub(super) fn sys_alarm_with_tgid(tgid: ProcessId, seconds: u32) -> SyscallResult {
     let value_ns = (seconds as u64).saturating_mul(1_000_000_000);
     let (_prev_iv, prev_rem) = crate::time::set_real_itimer(tgid, 0, value_ns)?;
     Ok(alarm_remaining_secs(prev_rem))
@@ -544,11 +549,25 @@ pub(super) fn sys_getitimer(which: i32, curr_value: *mut ITimerVal) -> SyscallRe
     if curr_value.is_null() {
         return Err(SyscallError::EFAULT);
     }
+    let tgid = if which == ITIMER_REAL {
+        current_tgid()?
+    } else {
+        0
+    };
+    sys_getitimer_with_tgid(tgid, which, curr_value)
+}
+
+#[inline]
+pub(super) fn sys_getitimer_with_tgid(
+    tgid: ProcessId,
+    which: i32,
+    curr_value: *mut ITimerVal,
+) -> SyscallResult {
+    if curr_value.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
     let (iv_ns, rem_ns) = match which {
-        ITIMER_REAL => {
-            let tgid = current_tgid()?;
-            crate::time::get_real_itimer(tgid)
-        }
+        ITIMER_REAL => crate::time::get_real_itimer(tgid),
         ITIMER_VIRTUAL | ITIMER_PROF => (0, 0),
         _ => return Err(SyscallError::EINVAL),
     };
@@ -566,6 +585,21 @@ pub(super) fn sys_getitimer(which: i32, curr_value: *mut ITimerVal) -> SyscallRe
 
 /// sys_setitimer - arm/disarm an interval timer (syscall 38, N2.6b).
 pub(super) fn sys_setitimer(
+    which: i32,
+    new_value: *const ITimerVal,
+    old_value: *mut ITimerVal,
+) -> SyscallResult {
+    let tgid = if which == ITIMER_REAL {
+        current_tgid()?
+    } else {
+        0
+    };
+    sys_setitimer_with_tgid(tgid, which, new_value, old_value)
+}
+
+#[inline]
+pub(super) fn sys_setitimer_with_tgid(
+    tgid: ProcessId,
     which: i32,
     new_value: *const ITimerVal,
     old_value: *mut ITimerVal,
@@ -597,10 +631,7 @@ pub(super) fn sys_setitimer(
     }
 
     let (prev_iv, prev_rem) = match which {
-        ITIMER_REAL => {
-            let tgid = current_tgid()?;
-            crate::time::set_real_itimer(tgid, interval_ns, value_ns)?
-        }
+        ITIMER_REAL => crate::time::set_real_itimer(tgid, interval_ns, value_ns)?,
         ITIMER_VIRTUAL | ITIMER_PROF => {
             if value_ns != 0 || interval_ns != 0 {
                 return Err(SyscallError::EOPNOTSUPP);
@@ -711,6 +742,18 @@ pub(super) fn sys_timer_settime(
     new_value: *const ITimerSpec,
     old_value: *mut ITimerSpec,
 ) -> SyscallResult {
+    let tgid = current_tgid()?;
+    sys_timer_settime_with_tgid(tgid, timerid, flags, new_value, old_value)
+}
+
+#[inline]
+pub(super) fn sys_timer_settime_with_tgid(
+    tgid: ProcessId,
+    timerid: i32,
+    flags: i32,
+    new_value: *const ITimerSpec,
+    old_value: *mut ITimerSpec,
+) -> SyscallResult {
     if (flags & !TIMER_ABSTIME) != 0 {
         return Err(SyscallError::EINVAL);
     }
@@ -743,7 +786,6 @@ pub(super) fn sys_timer_settime(
         )?;
     }
 
-    let tgid = current_tgid()?;
     let (prev_iv, prev_rem) = crate::time::settime_posix_timer(
         tgid,
         timerid,
@@ -768,10 +810,19 @@ pub(super) fn sys_timer_settime(
 
 /// sys_timer_gettime - fetch remaining time of a POSIX timer (syscall 224, N2.6b).
 pub(super) fn sys_timer_gettime(timerid: i32, curr_value: *mut ITimerSpec) -> SyscallResult {
+    let tgid = current_tgid()?;
+    sys_timer_gettime_with_tgid(tgid, timerid, curr_value)
+}
+
+#[inline]
+pub(super) fn sys_timer_gettime_with_tgid(
+    tgid: ProcessId,
+    timerid: i32,
+    curr_value: *mut ITimerSpec,
+) -> SyscallResult {
     if curr_value.is_null() {
         return Err(SyscallError::EFAULT);
     }
-    let tgid = current_tgid()?;
     let (iv_ns, rem_ns) = crate::time::gettime_posix_timer(tgid, timerid)?;
     let out = itimerspec_from_ns(iv_ns, rem_ns);
     // lint-repr-c-copy: allow (ITimerSpec is 32B #[repr(C)] no padding; kernel→user)
@@ -788,6 +839,11 @@ pub(super) fn sys_timer_gettime(timerid: i32, curr_value: *mut ITimerSpec) -> Sy
 /// sys_timer_getoverrun - get overrun count for a POSIX timer (syscall 225, N2.6b).
 pub(super) fn sys_timer_getoverrun(timerid: i32) -> SyscallResult {
     let tgid = current_tgid()?;
+    sys_timer_getoverrun_with_tgid(tgid, timerid)
+}
+
+#[inline]
+pub(super) fn sys_timer_getoverrun_with_tgid(tgid: ProcessId, timerid: i32) -> SyscallResult {
     let overrun = crate::time::getoverrun_posix_timer(tgid, timerid)?;
     Ok(overrun as usize)
 }
@@ -795,6 +851,11 @@ pub(super) fn sys_timer_getoverrun(timerid: i32) -> SyscallResult {
 /// sys_timer_delete - delete a POSIX per-process timer (syscall 226, N2.6b).
 pub(super) fn sys_timer_delete(timerid: i32) -> SyscallResult {
     let tgid = current_tgid()?;
+    sys_timer_delete_with_tgid(tgid, timerid)
+}
+
+#[inline]
+pub(super) fn sys_timer_delete_with_tgid(tgid: ProcessId, timerid: i32) -> SyscallResult {
     crate::time::delete_posix_timer(tgid, timerid)?;
     Ok(0)
 }

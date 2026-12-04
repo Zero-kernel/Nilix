@@ -456,17 +456,158 @@ fn finish_fast_leaf_err(
 /// true zero-spill leaf path inside `syscall_dispatcher`.
 #[cfg(feature = "kcov")]
 #[inline(always)]
-pub fn try_dispatch_tier0_leaf(_syscall_num: u64, _arg0: u64, _arg1: u64) -> Option<i64> {
+pub fn try_dispatch_tier0_leaf(
+    _syscall_num: u64,
+    _arg0: u64,
+    _arg1: u64,
+    _arg2: u64,
+    _arg3: u64,
+    _arg4: u64,
+) -> Option<i64> {
     None
+}
+
+/// Pure register-only fast path for unconditional ENOSYS/EINTR compatibility
+/// stubs and pure-argument validation rejections (never returns EPERM/EACCES,
+/// never touches memory or locks).
+#[cfg(not(feature = "kcov"))]
+#[inline(always)]
+fn try_tier0_pure_stub_or_reject(
+    syscall_num: u64,
+    arg0: u64,
+    arg1: u64,
+    arg2: u64,
+    arg3: u64,
+    arg4: u64,
+) -> Option<i64> {
+    match syscall_num {
+        // Unconditional ENOSYS legacy/compat stubs
+        134 | 156 | 174 | 177 | 178 | 180 | 181 | 182 | 183 | 184 | 185 | 205 | 211 | 212 | 214
+        | 215 | 236 | 336 => Some(SyscallError::ENOSYS.as_i64()),
+        219 => Some(SyscallError::EINTR.as_i64()),
+        // Pure-argument fast validation rejects (non-EPERM/EACCES)
+        151 if (arg0 as i32) == 0 || ((arg0 as i32) & !7) != 0 => {
+            Some(SyscallError::EINVAL.as_i64())
+        }
+        172 if (arg0 as u32) > 3 => Some(SyscallError::EINVAL.as_i64()),
+        172 if (arg0 as u32) == 0 => Some(0),
+        173 if (arg0 as usize)
+            .checked_add(arg1 as usize)
+            .is_none_or(|e| e > 0x10000) =>
+        {
+            Some(SyscallError::EINVAL.as_i64())
+        }
+        173 if (arg2 as i32) == 0 => Some(0),
+        179 if arg1 == 0
+            && !matches!(
+                (arg0 as u32) >> 8,
+                0x800002 | 0x800003 | 0x800006 | 0x800008
+            ) =>
+        {
+            Some(SyscallError::ENOSYS.as_i64())
+        }
+        210 if arg0 == 0 => Some(SyscallError::EINVAL.as_i64()),
+        216 => {
+            if arg2 != 0 || (arg0 & 0xfff) != 0 || (arg1 & 0xfff) != 0 {
+                Some(SyscallError::EINVAL.as_i64())
+            } else {
+                Some(SyscallError::EOPNOTSUPP.as_i64())
+            }
+        }
+        227 if (arg0 as i32) != 0 => Some(SyscallError::EINVAL.as_i64()),
+        227 if arg1 == 0 => Some(SyscallError::EFAULT.as_i64()),
+        300 if ((arg0 as u32) & !crate::fs_notify::FAN_VALID_INIT_FLAGS) != 0 => {
+            Some(SyscallError::EINVAL.as_i64())
+        }
+        301 if (arg0 as i32) < 0 => Some(SyscallError::EBADF.as_i64()),
+        323 if ((arg0 as u32) & !(0o2000000 | 0o4000 | 1)) != 0 => {
+            Some(SyscallError::EINVAL.as_i64())
+        }
+        330 => {
+            if (arg0 as u32) != 0 || ((arg1 as u32) & !0x3) != 0 {
+                Some(SyscallError::EINVAL.as_i64())
+            } else {
+                Some(SyscallError::ENOSPC.as_i64())
+            }
+        }
+        331 => Some(SyscallError::EINVAL.as_i64()),
+        334 if arg0 == 0 && (arg2 as i32) == 0 => Some(SyscallError::EINVAL.as_i64()),
+        429 if ((arg4 as u32) & !0x7f) != 0 => Some(SyscallError::EINVAL.as_i64()),
+        430 if ((arg1 as u32) & !1) != 0 => Some(SyscallError::EINVAL.as_i64()),
+        431 if (arg0 as i32) < 0 => Some(SyscallError::EBADF.as_i64()),
+        432 if (arg0 as i32) < 0 => Some(SyscallError::EBADF.as_i64()),
+        432 if ((arg1 as u32) & !1) != 0 => Some(SyscallError::EINVAL.as_i64()),
+        433 if ((arg2 as u32) & !0xf) != 0 => Some(SyscallError::EINVAL.as_i64()),
+        442 if ((arg2 as u32) & !(0x1000 | 0x100 | 0x800 | 0x8000)) != 0 => {
+            Some(SyscallError::EINVAL.as_i64())
+        }
+        443 if (arg0 as i32) < 0 => Some(SyscallError::EBADF.as_i64()),
+        446 if (arg1 as u32) != 0 => Some(SyscallError::EINVAL.as_i64()),
+        446 if (arg0 as i32) < 0 => Some(SyscallError::EBADF.as_i64()),
+        447 => {
+            if ((arg0 as u32) & !0o2000000) != 0 {
+                Some(SyscallError::EINVAL.as_i64())
+            } else {
+                Some(SyscallError::EOPNOTSUPP.as_i64())
+            }
+        }
+        448 if (arg1 as u32) != 0 => Some(SyscallError::EINVAL.as_i64()),
+        448 if (arg0 as i32) < 0 => Some(SyscallError::EBADF.as_i64()),
+        453 if ((arg2 as u32) & !1) != 0
+            || (arg1 as usize) < 8
+            || ((arg1 as usize) & 7) != 0
+            || (arg0 != 0 && (arg0 & 0xfff) != 0) =>
+        {
+            Some(SyscallError::EINVAL.as_i64())
+        }
+        460 if (arg3 as u32) != 0 => Some(SyscallError::EINVAL.as_i64()),
+        471 => Some(0),
+        472 if (arg0 as i32) < 0 => Some(SyscallError::EBADF.as_i64()),
+        _ => None,
+    }
 }
 
 #[cfg(not(feature = "kcov"))]
 #[inline(always)]
-pub fn try_dispatch_tier0_leaf(syscall_num: u64, arg0: u64, arg1: u64) -> Option<i64> {
-    if !matches!(
-        syscall_num,
-        12 | 39 | 95 | 102 | 104 | 107 | 108 | 110 | 111 | 115 | 121 | 124 | 140 | 186 | 201 | 324
-    ) {
+pub fn try_dispatch_tier0_leaf(
+    syscall_num: u64,
+    arg0: u64,
+    arg1: u64,
+    arg2: u64,
+    arg3: u64,
+    arg4: u64,
+) -> Option<i64> {
+    let pure_ret = try_tier0_pure_stub_or_reject(syscall_num, arg0, arg1, arg2, arg3, arg4);
+    if pure_ret.is_none()
+        && !matches!(
+            syscall_num,
+            12 | 39
+                | 95
+                | 102
+                | 103
+                | 104
+                | 107
+                | 108
+                | 110
+                | 111
+                | 115
+                | 121
+                | 124
+                | 140
+                | 153
+                | 163
+                | 167
+                | 168
+                | 186
+                | 201
+                | 246
+                | 320
+                | 324
+                | 429
+                | 430
+                | 433
+        )
+    {
         return None;
     }
     if !lsm::is_permissive_noop() || audit::syscall_audit_mode() == audit::SyscallAuditMode::All {
@@ -475,117 +616,218 @@ pub fn try_dispatch_tier0_leaf(syscall_num: u64, arg0: u64, arg1: u64) -> Option
     let cpu = cpu_local::try_current_cpu_id_gs_fast()?;
     let pid = crate::process::current_pid_on_cpu(cpu)?;
     let slot = crate::process::try_borrow_fast_leaf_slot_on_cpu(cpu, pid)?;
-    let ret: i64 = match syscall_num {
-        39 => {
-            let v = slot.ns_tgid();
-            if v == 0 || !slot.verify_seqlock() {
-                return None;
+    let ret: i64 = if let Some(r) = pure_ret {
+        r
+    } else {
+        match syscall_num {
+            39 => {
+                let v = slot.ns_tgid();
+                if v == 0 || !slot.verify_seqlock() {
+                    return None;
+                }
+                v as i64
             }
-            v as i64
-        }
-        186 => {
-            let v = slot.ns_tid();
-            if v == 0 || !slot.verify_seqlock() {
-                return None;
+            186 => {
+                let v = slot.ns_tid();
+                if v == 0 || !slot.verify_seqlock() {
+                    return None;
+                }
+                v as i64
             }
-            v as i64
-        }
-        102 => {
-            let v = slot.uid_gid() as u32;
-            if !slot.verify_seqlock() {
-                return None;
+            102 => {
+                let v = slot.uid_gid() as u32;
+                if !slot.verify_seqlock() {
+                    return None;
+                }
+                v as i64
             }
-            v as i64
-        }
-        104 => {
-            let v = (slot.uid_gid() >> 32) as u32;
-            if !slot.verify_seqlock() {
-                return None;
+            104 => {
+                let v = (slot.uid_gid() >> 32) as u32;
+                if !slot.verify_seqlock() {
+                    return None;
+                }
+                v as i64
             }
-            v as i64
-        }
-        107 => {
-            let v = slot.euid_egid() as u32;
-            if !slot.verify_seqlock() {
-                return None;
+            107 => {
+                let v = slot.euid_egid() as u32;
+                if !slot.verify_seqlock() {
+                    return None;
+                }
+                v as i64
             }
-            v as i64
-        }
-        108 => {
-            let v = (slot.euid_egid() >> 32) as u32;
-            if !slot.verify_seqlock() {
-                return None;
+            108 => {
+                let v = (slot.euid_egid() >> 32) as u32;
+                if !slot.verify_seqlock() {
+                    return None;
+                }
+                v as i64
             }
-            v as i64
-        }
-        110 => {
-            let v = slot.ns_ppid();
-            if v == u32::MAX || !slot.verify_seqlock() {
-                return None;
+            110 => {
+                let v = slot.ns_ppid();
+                if v == u32::MAX || !slot.verify_seqlock() {
+                    return None;
+                }
+                v as i64
             }
-            v as i64
-        }
-        111 => {
-            let v = slot.ns_pgid();
-            if v == u32::MAX || !slot.verify_seqlock() {
-                return None;
+            111 => {
+                let v = slot.ns_pgid();
+                if v == u32::MAX || !slot.verify_seqlock() {
+                    return None;
+                }
+                v as i64
             }
-            v as i64
-        }
-        121 if arg0 == 0 => {
-            let v = slot.ns_pgid();
-            if v == u32::MAX || !slot.verify_seqlock() {
-                return None;
+            121 if arg0 == 0 => {
+                let v = slot.ns_pgid();
+                if v == u32::MAX || !slot.verify_seqlock() {
+                    return None;
+                }
+                v as i64
             }
-            v as i64
-        }
-        124 if arg0 == 0 => {
-            let v = slot.ns_sid();
-            if v == u32::MAX || !slot.verify_seqlock() {
-                return None;
+            124 if arg0 == 0 => {
+                let v = slot.ns_sid();
+                if v == u32::MAX || !slot.verify_seqlock() {
+                    return None;
+                }
+                v as i64
             }
-            v as i64
-        }
-        140 if arg0 == 0 && arg1 == 0 => {
-            let nice = slot.nice();
-            if !slot.verify_seqlock() {
-                return None;
+            140 if arg0 == 0 && arg1 == 0 => {
+                let nice = slot.nice();
+                if !slot.verify_seqlock() {
+                    return None;
+                }
+                (20i32 - nice as i32) as i64
             }
-            (20i32 - nice as i32) as i64
-        }
-        12 if arg0 == 0 => {
-            let brk = slot.brk_current();
-            if brk == 0 || !slot.verify_seqlock() {
-                return None;
+            12 if arg0 == 0 => {
+                let brk = slot.brk_current();
+                if brk == 0 || !slot.verify_seqlock() {
+                    return None;
+                }
+                brk as i64
             }
-            brk as i64
-        }
-        115 => {
-            if !slot.groups_empty() || !slot.verify_seqlock() || (arg0 as i32) < 0 {
-                return None;
+            115 => {
+                if !slot.groups_empty() || !slot.verify_seqlock() || (arg0 as i32) < 0 {
+                    return None;
+                }
+                0
             }
-            0
-        }
-        95 => {
-            let fs_ptr = slot.fs_ctx_ptr();
-            if fs_ptr == 0 || !slot.verify_seqlock() {
-                return None;
+            95 => {
+                let fs_ptr = slot.fs_ctx_ptr();
+                if fs_ptr == 0 || !slot.verify_seqlock() {
+                    return None;
+                }
+                // SAFETY: Non-preemptible Ring-0 execution on `cpu` for running task `pid`;
+                // `fs_ctx_ptr` points to the live `Arc<FsContext>` held by `pid`'s PCB,
+                // invalidated before any `unshare(CLONE_FS)` or task exit via
+                // `SYSCALL_SLOW_EVENT_SEQ`.
+                let old = unsafe {
+                    (*(fs_ptr as *const crate::fs_context::FsContextHandle))
+                        .set_umask((arg0 & 0o777) as u16)
+                };
+                old as i64
             }
-            // SAFETY: Non-preemptible Ring-0 execution on `cpu` for running task `pid`;
-            // `fs_ctx_ptr` points to the live `Arc<FsContext>` held by `pid`'s PCB,
-            // invalidated before any `unshare(CLONE_FS)` or task exit via
-            // `SYSCALL_SLOW_EVENT_SEQ`.
-            let old = unsafe {
-                (*(fs_ptr as *const crate::fs_context::FsContextHandle))
-                    .set_umask((arg0 & 0o777) as u16)
-            };
-            old as i64
+            201 if arg0 == 0 => (crate::time::realtime_ns() / 1_000_000_000) as i64,
+            324 if (arg0 as i32) == modern::MEMBARRIER_CMD_QUERY && (arg1 as u32) == 0 => {
+                modern::MEMBARRIER_SUPPORTED_CMDS as i64
+            }
+            // Root-capability checked Tier-0 fast paths (on missing cap, fall through
+            // to Tier-1 so EPERM is audited via `finish_fast_leaf_err`).
+            103 if (arg0 as i32) == 10 => {
+                let (cap_eff, _, _) = slot.caps();
+                let root_ns = slot.is_root_user_ns();
+                if !slot.verify_seqlock()
+                    || !root_ns
+                    || (cap_eff & ((1u64 << 34) | (1u64 << 21))) == 0
+                {
+                    return None;
+                }
+                klog::KLOG_RING_CAP as i64
+            }
+            153 => {
+                let (cap_eff, _, _) = slot.caps();
+                let root_ns = slot.is_root_user_ns();
+                if !slot.verify_seqlock() || !root_ns || (cap_eff & (1u64 << 26)) == 0 {
+                    return None;
+                }
+                SyscallError::EOPNOTSUPP.as_i64()
+            }
+            163 if arg0 == 0 => {
+                let (cap_eff, _, _) = slot.caps();
+                let root_ns = slot.is_root_user_ns();
+                if !slot.verify_seqlock() || !root_ns || (cap_eff & (1u64 << 20)) == 0 {
+                    return None;
+                }
+                0
+            }
+            167 if arg0 == 0 => {
+                let (cap_eff, _, _) = slot.caps();
+                let root_ns = slot.is_root_user_ns();
+                if !slot.verify_seqlock() || !root_ns || (cap_eff & (1u64 << 21)) == 0 {
+                    return None;
+                }
+                if ((arg1 as i32) & !0x0007_ffff) != 0 {
+                    SyscallError::EINVAL.as_i64()
+                } else {
+                    SyscallError::EFAULT.as_i64()
+                }
+            }
+            168 if arg0 == 0 => {
+                let (cap_eff, _, _) = slot.caps();
+                let root_ns = slot.is_root_user_ns();
+                if !slot.verify_seqlock() || !root_ns || (cap_eff & (1u64 << 21)) == 0 {
+                    return None;
+                }
+                SyscallError::EFAULT.as_i64()
+            }
+            246 if (arg1 as usize) <= 16 => {
+                let (cap_eff, _, _) = slot.caps();
+                let root_ns = slot.is_root_user_ns();
+                if !slot.verify_seqlock() || !root_ns || (cap_eff & (1u64 << 22)) == 0 {
+                    return None;
+                }
+                if arg1 > 0 && arg2 == 0 {
+                    SyscallError::EFAULT.as_i64()
+                } else {
+                    SyscallError::EOPNOTSUPP.as_i64()
+                }
+            }
+            320 if (arg0 as i32) < 0 => {
+                let (cap_eff, _, _) = slot.caps();
+                let root_ns = slot.is_root_user_ns();
+                if !slot.verify_seqlock() || !root_ns || (cap_eff & (1u64 << 22)) == 0 {
+                    return None;
+                }
+                if ((arg4 as usize) & !0x7) != 0 {
+                    SyscallError::EINVAL.as_i64()
+                } else {
+                    SyscallError::EBADF.as_i64()
+                }
+            }
+            429 if arg1 == 0 && ((arg4 as u32) & 0x4) == 0 => {
+                let (cap_eff, _, _) = slot.caps();
+                let root_ns = slot.is_root_user_ns();
+                if !slot.verify_seqlock() || !root_ns || (cap_eff & (1u64 << 21)) == 0 {
+                    return None;
+                }
+                SyscallError::EFAULT.as_i64()
+            }
+            430 if arg0 == 0 => {
+                let (cap_eff, _, _) = slot.caps();
+                let root_ns = slot.is_root_user_ns();
+                if !slot.verify_seqlock() || !root_ns || (cap_eff & (1u64 << 21)) == 0 {
+                    return None;
+                }
+                SyscallError::EFAULT.as_i64()
+            }
+            433 if arg1 == 0 && ((arg2 as u32) & 0x8) == 0 => {
+                let (cap_eff, _, _) = slot.caps();
+                let root_ns = slot.is_root_user_ns();
+                if !slot.verify_seqlock() || !root_ns || (cap_eff & (1u64 << 21)) == 0 {
+                    return None;
+                }
+                SyscallError::EFAULT.as_i64()
+            }
+            _ => return None,
         }
-        201 if arg0 == 0 => (crate::time::realtime_ns() / 1_000_000_000) as i64,
-        324 if (arg0 as i32) == modern::MEMBARRIER_CMD_QUERY && (arg1 as u32) == 0 => {
-            modern::MEMBARRIER_SUPPORTED_CMDS as i64
-        }
-        _ => return None,
     };
     if crate::process::syscall_slow_event_seq() != slot.event_seq
         || !crate::scheduler_hook::syscall_return_is_idle_gs_fast()
@@ -967,6 +1209,138 @@ fn try_dispatch_tier1_leaf(
             | 466
             | 468
             | 470
+            | 16
+            | 26
+            | 36
+            | 37
+            | 38
+            | 46
+            | 47
+            | 52
+            | 75
+            | 76
+            | 80
+            | 81
+            | 91
+            | 92
+            | 93
+            | 94
+            | 101
+            | 103
+            | 105
+            | 106
+            | 109
+            | 112
+            | 113
+            | 114
+            | 116
+            | 117
+            | 119
+            | 122
+            | 123
+            | 126
+            | 128
+            | 129
+            | 134
+            | 136
+            | 141
+            | 151
+            | 152
+            | 153
+            | 155
+            | 156
+            | 158
+            | 160
+            | 161
+            | 163
+            | 164
+            | 165
+            | 166
+            | 167
+            | 168
+            | 169
+            | 170
+            | 171
+            | 172
+            | 173
+            | 174
+            | 175
+            | 176
+            | 177
+            | 178
+            | 179
+            | 180
+            | 181
+            | 182
+            | 183
+            | 184
+            | 185
+            | 200
+            | 203
+            | 205
+            | 210
+            | 211
+            | 212
+            | 213
+            | 214
+            | 215
+            | 216
+            | 218
+            | 219
+            | 222
+            | 223
+            | 224
+            | 225
+            | 226
+            | 227
+            | 234
+            | 236
+            | 246
+            | 247
+            | 260
+            | 269
+            | 272
+            | 273
+            | 274
+            | 277
+            | 282
+            | 283
+            | 284
+            | 291
+            | 297
+            | 298
+            | 300
+            | 301
+            | 303
+            | 304
+            | 308
+            | 313
+            | 317
+            | 320
+            | 321
+            | 323
+            | 330
+            | 331
+            | 334
+            | 336
+            | 428
+            | 429
+            | 430
+            | 431
+            | 432
+            | 433
+            | 442
+            | 443
+            | 446
+            | 447
+            | 448
+            | 450
+            | 453
+            | 460
+            | 467
+            | 469
+            | 471
+            | 472
     ) {
         return None;
     }
@@ -3565,11 +3939,660 @@ fn try_dispatch_tier1_leaf(
             arg2 as usize,
             arg3 as u32,
         ),
+        // Full-386 Tier-1 fast paths: VFS, net, timers, process/creds, admin gates, compat stubs.
+        16 if arg1 == 0x5450 || arg1 == 0x5451 => {
+            let files_ptr = slot.files_table_ptr();
+            if !slot.verify_seqlock() {
+                return None;
+            }
+            match sys_ioctl_cloexec_fast_on_cpu(files_ptr, arg0 as i32, arg1 == 0x5451) {
+                Some(r) => r,
+                None => return None,
+            }
+        }
+        46 => match sys_sendmsg_unix_fast_on_cpu(
+            cpu,
+            pid,
+            arg0 as i32,
+            arg1 as *const MsgHdr,
+            arg2 as u32,
+        ) {
+            Some(r) => r,
+            None => sys_sendmsg(arg0 as i32, arg1 as *const MsgHdr, arg2 as i32),
+        },
+        47 => match sys_recvmsg_unix_fast_on_cpu(
+            cpu,
+            pid,
+            arg0 as i32,
+            arg1 as *mut MsgHdr,
+            arg2 as u32,
+        ) {
+            Some(r) => r,
+            None => sys_recvmsg(arg0 as i32, arg1 as *mut MsgHdr, arg2 as i32),
+        },
+        52 => sys_getpeername(arg0 as i32, arg1 as *mut SockAddrIn, arg2 as *mut u32, None),
+        75 => {
+            let files_ptr = slot.files_table_ptr();
+            if !slot.verify_seqlock() {
+                return None;
+            }
+            match sys_fsync_fast_on_cpu(files_ptr, arg0 as i32) {
+                Some(r) => r,
+                None => return None,
+            }
+        }
+        76 => {
+            if slot.root_abs_fast() {
+                let euid_egid = slot.euid_egid();
+                if !slot.verify_seqlock() {
+                    return None;
+                }
+                match sys_truncate_abs_fast(
+                    arg0 as *const u8,
+                    arg1 as i64,
+                    euid_egid as u32,
+                    (euid_egid >> 32) as u32,
+                    slot.event_seq,
+                ) {
+                    Some(r) => r,
+                    None => sys_truncate(arg0 as *const u8, arg1 as i64),
+                }
+            } else {
+                sys_truncate(arg0 as *const u8, arg1 as i64)
+            }
+        }
+        80 => {
+            if slot.root_abs_fast() {
+                let fs_ptr = slot.fs_ctx_ptr();
+                let euid_egid = slot.euid_egid();
+                if !slot.verify_seqlock() {
+                    return None;
+                }
+                match sys_chdir_abs_fast(
+                    arg0 as *const u8,
+                    fs_ptr,
+                    euid_egid as u32,
+                    (euid_egid >> 32) as u32,
+                    slot.event_seq,
+                ) {
+                    Some(r) => r,
+                    None => sys_chdir(arg0 as *const u8),
+                }
+            } else {
+                sys_chdir(arg0 as *const u8)
+            }
+        }
+        81 => {
+            let files_ptr = slot.files_table_ptr();
+            let fs_ptr = slot.fs_ctx_ptr();
+            let euid_egid = slot.euid_egid();
+            if !slot.verify_seqlock() {
+                return None;
+            }
+            match sys_fchdir_fast_on_cpu(
+                files_ptr,
+                fs_ptr,
+                arg0 as i32,
+                euid_egid as u32,
+                (euid_egid >> 32) as u32,
+            ) {
+                Some(r) => r,
+                None => sys_fchdir(arg0 as i32),
+            }
+        }
+        136 => {
+            if slot.root_abs_fast() {
+                let euid_egid = slot.euid_egid();
+                if !slot.verify_seqlock() {
+                    return None;
+                }
+                match sys_ustat_fast(
+                    arg0 as u32,
+                    arg1 as *mut u8,
+                    euid_egid as u32,
+                    (euid_egid >> 32) as u32,
+                    slot.event_seq,
+                ) {
+                    Some(r) => r,
+                    None => sys_ustat(arg0 as u32, arg1 as *mut u8),
+                }
+            } else {
+                sys_ustat(arg0 as u32, arg1 as *mut u8)
+            }
+        }
+        213 => sys_epoll_create(arg0 as i32),
+        269 => {
+            if (arg0 as i32) == AT_FDCWD && slot.root_abs_fast() {
+                let uid_gid = slot.uid_gid();
+                let euid_egid = slot.euid_egid();
+                if !slot.verify_seqlock() {
+                    return None;
+                }
+                match sys_access_abs_fast(
+                    arg1 as *const u8,
+                    arg2 as i32,
+                    true,
+                    uid_gid as u32,
+                    (uid_gid >> 32) as u32,
+                    euid_egid as u32,
+                    (euid_egid >> 32) as u32,
+                    slot.event_seq,
+                ) {
+                    Some(r) => r,
+                    None => sys_faccessat(arg0 as i32, arg1 as *const u8, arg2 as i32),
+                }
+            } else {
+                sys_faccessat(arg0 as i32, arg1 as *const u8, arg2 as i32)
+            }
+        }
+        277 => {
+            let files_ptr = slot.files_table_ptr();
+            if !slot.verify_seqlock() {
+                return None;
+            }
+            match sys_sync_file_range_fast_on_cpu(
+                files_ptr,
+                arg0 as i32,
+                arg1 as i64,
+                arg2 as i64,
+                arg3 as u32,
+            ) {
+                Some(r) => r,
+                None => return None,
+            }
+        }
+        282 => sys_signalfd(arg0 as i32, arg1 as *const u8, arg2 as usize),
+        283 => sys_timerfd_create(arg0 as i32, arg1 as u32),
+        284 => sys_eventfd(arg0 as u32),
+        291 => sys_epoll_create1(arg0 as u32),
+        469 => sys_file_setattr(
+            arg0 as i32,
+            arg1 as *const u8,
+            arg2 as *const u8,
+            arg3 as usize,
+            arg4 as u32,
+        ),
+        26 => sys_msync(arg0 as usize, arg1 as usize, arg2 as i32),
+        36 => {
+            let tgid = slot.tgid() as ProcessId;
+            if !slot.verify_seqlock() {
+                return None;
+            }
+            sys_getitimer_with_tgid(tgid, arg0 as i32, arg1 as *mut ITimerVal)
+        }
+        37 => {
+            let tgid = slot.tgid() as ProcessId;
+            if !slot.verify_seqlock() {
+                return None;
+            }
+            sys_alarm_with_tgid(tgid, arg0 as u32)
+        }
+        38 => {
+            let tgid = slot.tgid() as ProcessId;
+            if !slot.verify_seqlock() {
+                return None;
+            }
+            sys_setitimer_with_tgid(
+                tgid,
+                arg0 as i32,
+                arg1 as *const ITimerVal,
+                arg2 as *mut ITimerVal,
+            )
+        }
+        128 if arg2 != 0 => {
+            let mut ts = [0u8; 16];
+            if crate::usercopy::copy_from_user_safe(&mut ts, arg2 as *const u8).is_err() {
+                Err(SyscallError::EFAULT)
+            } else {
+                let sec = i64::from_ne_bytes(ts[0..8].try_into().unwrap());
+                let nsec = i64::from_ne_bytes(ts[8..16].try_into().unwrap());
+                if sec == 0 && nsec == 0 {
+                    match sys_rt_sigtimedwait_poll_fast(
+                        pid,
+                        arg0 as *const u8,
+                        arg1 as *mut u8,
+                        arg3 as usize,
+                    ) {
+                        Some(r) => r,
+                        None => return None,
+                    }
+                } else {
+                    return None;
+                }
+            }
+        }
+        151 => sys_mlockall(arg0 as i32),
+        152 => sys_munlockall(),
+        158 if (arg0 as i32) == 0x1003 || (arg0 as i32) == 0x1004 => {
+            sys_arch_prctl(arg0 as i32, arg1)
+        }
+        203 => sys_sched_setaffinity(arg0 as i32, arg1 as usize, arg2 as *const u8),
+        218 => sys_set_tid_address(arg0 as *mut i32, None),
+        222 => sys_timer_create(arg0 as i32, arg1 as *const SigEvent, arg2 as *mut i32),
+        223 => {
+            let tgid = slot.tgid() as ProcessId;
+            if !slot.verify_seqlock() {
+                return None;
+            }
+            sys_timer_settime_with_tgid(
+                tgid,
+                arg0 as i32,
+                arg1 as i32,
+                arg2 as *const ITimerSpec,
+                arg3 as *mut ITimerSpec,
+            )
+        }
+        224 => {
+            let tgid = slot.tgid() as ProcessId;
+            if !slot.verify_seqlock() {
+                return None;
+            }
+            sys_timer_gettime_with_tgid(tgid, arg0 as i32, arg1 as *mut ITimerSpec)
+        }
+        225 => {
+            let tgid = slot.tgid() as ProcessId;
+            if !slot.verify_seqlock() {
+                return None;
+            }
+            sys_timer_getoverrun_with_tgid(tgid, arg0 as i32)
+        }
+        226 => {
+            let tgid = slot.tgid() as ProcessId;
+            if !slot.verify_seqlock() {
+                return None;
+            }
+            sys_timer_delete_with_tgid(tgid, arg0 as i32)
+        }
+        247 if ((arg3 as i32) & 1) != 0 => {
+            sys_waitid(arg0 as i32, arg1 as i32, arg2 as *mut u8, arg3 as i32)
+        }
+        273 => sys_set_robust_list(arg0 as *const u8, arg1 as usize),
+        274 => sys_get_robust_list(arg0 as i32, arg1 as *mut u64, arg2 as *mut u64),
+        334 => sys_rseq(arg0, arg1 as u32, arg2 as i32, arg3 as u32),
+        450 => {
+            sys_set_mempolicy_home_node(arg0 as usize, arg1 as usize, arg2 as usize, arg3 as usize)
+        }
+        471 => sys_rseq_slice_yield(),
+        // Audited DAC / credential / process / signal-probe / admin Tier-1 arms:
+        // every `Ok` emits `emit_tier1_audit`, every security-relevant `Err` runs
+        // `finish_fast_leaf_err` (100% audit parity with `syscall_dispatcher_full`).
+        91 | 92 | 93 | 94 | 260 | 105 | 106 | 109 | 112 | 113 | 114 | 116 | 117 | 119 | 122
+        | 123 | 126 | 141 | 160 | 101 | 155 | 161 | 165 | 166 | 170 | 171 | 175 | 176 | 308
+        | 313 | 321 => {
+            let euid_egid = slot.euid_egid();
+            let tgid = slot.tgid();
+            let files_ptr = slot.files_table_ptr();
+            let root_abs = slot.root_abs_fast();
+            if !slot.verify_seqlock() {
+                return None;
+            }
+            let r = match syscall_num {
+                91 => match sys_fchmod_fast_on_cpu(
+                    files_ptr,
+                    arg0 as i32,
+                    arg1 as u32,
+                    euid_egid as u32,
+                    (euid_egid >> 32) as u32,
+                ) {
+                    Some(res) => res,
+                    None => sys_fchmod(arg0 as i32, arg1 as u32),
+                },
+                92 => {
+                    if root_abs {
+                        match sys_chown_abs_fast(
+                            arg0 as *const u8,
+                            arg1 as u32,
+                            arg2 as u32,
+                            false,
+                            euid_egid as u32,
+                            (euid_egid >> 32) as u32,
+                            slot.event_seq,
+                        ) {
+                            Some(res) => res,
+                            None => sys_chown(arg0 as *const u8, arg1 as u32, arg2 as u32),
+                        }
+                    } else {
+                        sys_chown(arg0 as *const u8, arg1 as u32, arg2 as u32)
+                    }
+                }
+                93 => match sys_fchown_fast_on_cpu(
+                    files_ptr,
+                    arg0 as i32,
+                    arg1 as u32,
+                    arg2 as u32,
+                    euid_egid as u32,
+                    (euid_egid >> 32) as u32,
+                ) {
+                    Some(res) => res,
+                    None => sys_fchown(arg0 as i32, arg1 as u32, arg2 as u32),
+                },
+                94 => {
+                    if root_abs {
+                        match sys_chown_abs_fast(
+                            arg0 as *const u8,
+                            arg1 as u32,
+                            arg2 as u32,
+                            true,
+                            euid_egid as u32,
+                            (euid_egid >> 32) as u32,
+                            slot.event_seq,
+                        ) {
+                            Some(res) => res,
+                            None => sys_lchown(arg0 as *const u8, arg1 as u32, arg2 as u32),
+                        }
+                    } else {
+                        sys_lchown(arg0 as *const u8, arg1 as u32, arg2 as u32)
+                    }
+                }
+                260 => {
+                    if root_abs && (arg0 as i32) == AT_FDCWD && ((arg4 as i32) & !0x100) == 0 {
+                        match sys_chown_abs_fast(
+                            arg1 as *const u8,
+                            arg2 as u32,
+                            arg3 as u32,
+                            ((arg4 as i32) & 0x100) != 0,
+                            euid_egid as u32,
+                            (euid_egid >> 32) as u32,
+                            slot.event_seq,
+                        ) {
+                            Some(res) => res,
+                            None => sys_fchownat(
+                                arg0 as i32,
+                                arg1 as *const u8,
+                                arg2 as u32,
+                                arg3 as u32,
+                                arg4 as i32,
+                            ),
+                        }
+                    } else {
+                        sys_fchownat(
+                            arg0 as i32,
+                            arg1 as *const u8,
+                            arg2 as u32,
+                            arg3 as u32,
+                            arg4 as i32,
+                        )
+                    }
+                }
+                105 => sys_setuid(arg0 as u32),
+                106 => sys_setgid(arg0 as u32),
+                109 => sys_setpgid(arg0 as i32, arg1 as i32),
+                112 => sys_setsid(),
+                113 => sys_setreuid(arg0 as u32, arg1 as u32),
+                114 => sys_setregid(arg0 as u32, arg1 as u32),
+                116 => sys_setgroups(arg0 as usize, arg1 as *const u32),
+                117 => sys_setresuid(arg0 as u32, arg1 as u32, arg2 as u32),
+                119 => sys_setresgid(arg0 as u32, arg1 as u32, arg2 as u32),
+                122 => sys_setfsuid(arg0 as u32),
+                123 => sys_setfsgid(arg0 as u32),
+                126 => sys_capset(arg0 as *const u8, arg1 as *const u8),
+                141 => sys_setpriority(arg0 as i32, arg1 as u32, arg2 as i32),
+                160 => sys_setrlimit(arg0 as u32, arg1 as *const u8, None),
+                101 => sys_ptrace(arg0 as i64, arg1 as i32, arg2, arg3),
+                155 => sys_pivot_root(arg0 as *const u8, arg1 as *const u8),
+                161 => sys_chroot(arg0 as *const u8),
+                165 => sys_mount(
+                    arg0 as *const u8,
+                    arg1 as *const u8,
+                    arg2 as *const u8,
+                    arg3,
+                    arg4 as *const u8,
+                ),
+                166 => sys_umount2(arg0 as *const u8, arg1 as u32),
+                170 => sys_sethostname(arg0 as *const u8, arg1 as usize),
+                171 => sys_setdomainname(arg0 as *const u8, arg1 as usize),
+                175 => sys_init_module(arg0 as *const u8, arg1 as usize, arg2 as *const u8),
+                176 => sys_delete_module(arg0 as *const u8, arg1 as u32),
+                308 => sys_setns(arg0 as i32, arg1 as i32),
+                313 => sys_finit_module(arg0 as i32, arg1 as *const u8, arg2 as i32),
+                321 => sys_bpf(arg0 as i32, arg1 as *mut u8, arg2 as u32),
+                _ => unreachable!(),
+            };
+            if r.is_ok() {
+                emit_tier1_audit(syscall_num, &args, tgid, euid_egid);
+            }
+            r
+        }
+        169 if (arg0 as u32) != 0xfee1_dead => {
+            let euid_egid = slot.euid_egid();
+            let tgid = slot.tgid();
+            if !slot.verify_seqlock() {
+                return None;
+            }
+            let r = sys_reboot(arg0 as u32, arg1 as u32, arg2 as u32, arg3 as usize);
+            if r.is_ok() {
+                emit_tier1_audit(169, &args, tgid, euid_egid);
+            }
+            r
+        }
+        272 if arg0 == 0 => {
+            let euid_egid = slot.euid_egid();
+            let tgid = slot.tgid();
+            if !slot.verify_seqlock() {
+                return None;
+            }
+            emit_tier1_audit(272, &args, tgid, euid_egid);
+            Ok(0)
+        }
+        317 if (arg0 as u32) > 1 => Err(SyscallError::EINVAL),
+        // Zero-signal probes (`sig == 0`): can never deliver a signal or terminate self.
+        200 if (arg1 as i32) == 0 => {
+            let euid_egid = slot.euid_egid();
+            let tgid = slot.tgid();
+            let ns_tid = slot.ns_tid();
+            if !slot.verify_seqlock() {
+                return None;
+            }
+            let r = if (arg0 as i32) > 0 && (arg0 as u64) == ns_tid {
+                Ok(0)
+            } else {
+                sys_tkill(arg0 as i32, 0)
+            };
+            if r.is_ok() {
+                emit_tier1_audit(200, &args, tgid, euid_egid);
+            }
+            r
+        }
+        234 if (arg2 as i32) == 0 => {
+            let euid_egid = slot.euid_egid();
+            let tgid = slot.tgid();
+            let ns_tid = slot.ns_tid();
+            let ns_tgid = slot.ns_tgid();
+            if !slot.verify_seqlock() {
+                return None;
+            }
+            let r = if (arg0 as i32) > 0
+                && (arg1 as i32) > 0
+                && (arg0 as u64) == ns_tgid
+                && (arg1 as u64) == ns_tid
+            {
+                Ok(0)
+            } else {
+                sys_tgkill(arg0 as i32, arg1 as i32, 0)
+            };
+            if r.is_ok() {
+                emit_tier1_audit(234, &args, tgid, euid_egid);
+            }
+            r
+        }
+        129 if (arg1 as i32) == 0 => {
+            let euid_egid = slot.euid_egid();
+            let tgid = slot.tgid();
+            let ns_tgid = slot.ns_tgid();
+            if !slot.verify_seqlock() {
+                return None;
+            }
+            let r = if (arg0 as i32) > 0 && (arg0 as u64) == ns_tgid && arg2 != 0 {
+                let mut raw = [0u8; 128];
+                if copy_from_user(&mut raw, arg2 as *const u8).is_err() {
+                    Err(SyscallError::EFAULT)
+                } else {
+                    Ok(0)
+                }
+            } else {
+                sys_rt_sigqueueinfo(arg0 as i32, 0, arg2 as *const u8)
+            };
+            if r.is_ok() {
+                emit_tier1_audit(129, &args, tgid, euid_egid);
+            }
+            r
+        }
+        297 if (arg2 as i32) == 0 => {
+            let euid_egid = slot.euid_egid();
+            let tgid = slot.tgid();
+            let ns_tid = slot.ns_tid();
+            let ns_tgid = slot.ns_tgid();
+            if !slot.verify_seqlock() {
+                return None;
+            }
+            let r = if (arg0 as i32) > 0
+                && (arg1 as i32) > 0
+                && (arg0 as u64) == ns_tgid
+                && (arg1 as u64) == ns_tid
+                && arg3 != 0
+            {
+                let mut raw = [0u8; 128];
+                if copy_from_user(&mut raw, arg3 as *const u8).is_err() {
+                    Err(SyscallError::EFAULT)
+                } else {
+                    Ok(0)
+                }
+            } else {
+                sys_rt_tgsigqueueinfo(arg0 as i32, arg1 as i32, 0, arg3 as *const u8)
+            };
+            if r.is_ok() {
+                emit_tier1_audit(297, &args, tgid, euid_egid);
+            }
+            r
+        }
+        // Non-audited admin/mount/compat validation & stub Tier-1 arms
+        // (any `EPERM`/`EACCES` still triggers `finish_fast_leaf_err` auditing).
+        103 => sys_syslog(arg0 as i32, arg1 as *mut u8, arg2 as i32),
+        153 => sys_vhangup(),
+        163 => sys_acct(arg0 as *const u8),
+        164 => sys_settimeofday(arg0 as *const TimeVal, arg1 as *const u8),
+        167 => sys_swapon(arg0 as *const u8, arg1 as i32),
+        168 => sys_swapoff(arg0 as *const u8),
+        172 => sys_iopl(arg0 as u32),
+        173 => sys_ioperm(arg0 as usize, arg1 as usize, arg2 as i32),
+        179 => sys_quotactl(arg0 as u32, arg1 as *const u8, arg2 as u32, arg3 as *mut u8),
+        227 => sys_clock_settime(arg0 as i32, arg1 as *const TimeSpec),
+        246 => sys_kexec_load(
+            arg0 as usize,
+            arg1 as usize,
+            arg2 as *const u8,
+            arg3 as usize,
+        ),
+        303 => sys_name_to_handle_at(
+            arg0 as i32,
+            arg1 as *const u8,
+            arg2 as *mut u8,
+            arg3 as *mut i32,
+            arg4 as i32,
+        ),
+        304 => sys_open_by_handle_at(arg0 as i32, arg1 as *const u8, arg2 as i32),
+        320 => sys_kexec_file_load(
+            arg0 as i32,
+            arg1 as i32,
+            arg2 as usize,
+            arg3 as *const u8,
+            arg4 as usize,
+        ),
+        428 => sys_open_tree(arg0 as i32, arg1 as *const u8, arg2 as u32),
+        429 => sys_move_mount(
+            arg0 as i32,
+            arg1 as *const u8,
+            arg2 as i32,
+            arg3 as *const u8,
+            arg4 as u32,
+        ),
+        430 => sys_fsopen(arg0 as *const u8, arg1 as u32),
+        431 => sys_fsconfig(
+            arg0 as i32,
+            arg1 as u32,
+            arg2 as *const u8,
+            arg3 as *const u8,
+            arg4 as i32,
+        ),
+        432 => sys_fsmount(arg0 as i32, arg1 as u32, arg2 as u32),
+        433 => sys_fspick(arg0 as i32, arg1 as *const u8, arg2 as u32),
+        442 => sys_mount_setattr(
+            arg0 as i32,
+            arg1 as *const u8,
+            arg2 as u32,
+            arg3 as *const u8,
+            arg4 as usize,
+        ),
+        443 => sys_quotactl_fd(arg0 as u32, arg1 as u32, arg2 as u32, arg3 as *mut u8),
+        467 => sys_open_tree_attr(
+            arg0 as i32,
+            arg1 as *const u8,
+            arg2 as u32,
+            arg3 as *const u8,
+            arg4 as usize,
+        ),
+        472 => sys_fchroot(arg0 as i32),
+        210 => sys_io_cancel(arg0, arg1 as *const u8, arg2 as *mut u8),
+        298 => sys_perf_event_open(
+            arg0 as *const u8,
+            arg1 as i32,
+            arg2 as i32,
+            arg3 as i32,
+            arg4,
+        ),
+        300 => sys_fanotify_init(arg0 as u32, arg1 as u32),
+        301 => sys_fanotify_mark(
+            arg0 as i32,
+            arg1 as u32,
+            arg2,
+            arg3 as i32,
+            arg4 as *const u8,
+        ),
+        323 => sys_userfaultfd(arg0 as u32),
+        330 => sys_pkey_alloc(arg0 as u32, arg1 as u32),
+        331 => sys_pkey_free(arg0 as i32),
+        446 => sys_landlock_restrict_self(arg0 as i32, arg1 as u32),
+        447 => sys_memfd_secret(arg0 as u32),
+        448 => sys_process_mrelease(arg0 as i32, arg1 as u32),
+        453 => sys_map_shadow_stack(arg0 as usize, arg1 as usize, arg2 as u32),
+        460 => sys_lsm_set_self_attr(arg0 as u32, arg1 as *const u8, arg2 as u32, arg3 as u32),
+        216 => sys_remap_file_pages(
+            arg0 as usize,
+            arg1 as usize,
+            arg2 as usize,
+            arg3 as usize,
+            arg4 as usize,
+        ),
+        219 => sys_restart_syscall(),
+        134 => sys_uselib(),
+        156 => sys_sysctl(),
+        174 => sys_create_module(),
+        177 => sys_get_kernel_syms(),
+        178 => sys_query_module(),
+        180 => sys_nfsservctl(),
+        181 => sys_getpmsg(),
+        182 => sys_putpmsg(),
+        183 => sys_afs_syscall(),
+        184 => sys_tuxcall(),
+        185 => sys_security(),
+        205 => sys_set_thread_area(arg0 as *mut u8),
+        211 => sys_get_thread_area(arg0 as *mut u8),
+        212 => sys_lookup_dcookie(),
+        214 => sys_epoll_ctl_old(),
+        215 => sys_epoll_wait_old(),
+        236 => sys_vserver(),
+        336 => sys_uprobe(),
         _ => return None,
     };
     let ret = match result {
         Ok(v) => v as i64,
-        Err(err) => return Some(finish_fast_leaf_err(cpu, syscall_num, args, slot, err)),
+        Err(err) => {
+            let errno = err.as_i64() as i32;
+            if audit::is_security_relevant_syscall(syscall_num, arg0, arg2, errno) {
+                return Some(finish_fast_leaf_err(cpu, syscall_num, args, slot, err));
+            }
+            err.as_i64()
+        }
     };
     if crate::process::syscall_slow_event_seq() != slot.event_seq {
         increment_counter_on_cpu(cpu, TraceCounter::SyscallEntry, 1);
@@ -3601,7 +4624,7 @@ pub fn syscall_dispatcher(
     // KCOV builds must traverse the full syscall handlers so `coverage::trace_pc`
     // hooks (e.g. `sys_getpid_fast` edges 1110..1112) remain observable.
     #[cfg(not(feature = "kcov"))]
-    if let Some(ret) = try_dispatch_tier0_leaf(syscall_num, arg0, arg1) {
+    if let Some(ret) = try_dispatch_tier0_leaf(syscall_num, arg0, arg1, arg2, arg3, arg4) {
         return ret;
     }
 

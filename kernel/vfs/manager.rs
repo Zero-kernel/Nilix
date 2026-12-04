@@ -1221,6 +1221,18 @@ pub fn register_syscall_callbacks() {
                 VFS.fast_chmod_abs(path, mode, nofollow, euid, egid, event_seq)
                     .map_err(fs_error_to_syscall)
             },
+            fast_chown_abs: |path, uid, gid, nofollow, euid, egid, event_seq| {
+                VFS.fast_chown_abs(path, uid, gid, nofollow, euid, egid, event_seq)
+                    .map_err(fs_error_to_syscall)
+            },
+            fast_truncate_abs: |path, len, euid, egid, event_seq| {
+                VFS.fast_truncate_abs(path, len, euid, egid, event_seq)
+                    .map_err(fs_error_to_syscall)
+            },
+            fast_chdir_abs: |path, fs_ptr, euid, egid, event_seq| {
+                VFS.fast_chdir_abs(path, fs_ptr, euid, egid, event_seq)
+                    .map_err(fs_error_to_syscall)
+            },
             fast_utimens_abs: |path, atime, mtime, nofollow, euid, egid, event_seq| {
                 VFS.fast_utimens_abs(path, atime, mtime, nofollow, euid, egid, event_seq)
                     .map_err(fs_error_to_syscall)

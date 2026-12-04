@@ -10851,7 +10851,6 @@ pub(super) fn sys_msync(addr: usize, len: usize, flags: i32) -> SyscallResult {
     let invalidate = (flags & MS_INVALIDATE) != 0;
 
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
 
     // Snapshot overlapping shared file regions under `MmState` lock, verifying
     // full contiguous VMA coverage (`ENOMEM` on any unmapped hole) and POSIX
@@ -10862,9 +10861,8 @@ pub(super) fn sys_msync(addr: usize, len: usize, flags: i32) -> SyscallResult {
         file_page_end: u64,
     }
 
-    let slices: vec::Vec<SyncSlice> = {
-        let proc = process.lock();
-        let mm_arc = Arc::clone(&proc.mm);
+    let slices: vec::Vec<SyncSlice> = crate::process::with_process_ref(pid, |process| {
+        let mm_arc = Arc::clone(&process.lock().mm);
         let mm = mm_arc.lock();
         if mm.fork_in_progress {
             return Err(SyscallError::EAGAIN);
@@ -10945,8 +10943,9 @@ pub(super) fn sys_msync(addr: usize, len: usize, flags: i32) -> SyscallResult {
         if cursor < end {
             return Err(SyscallError::ENOMEM);
         }
-        out
-    };
+        Ok(out)
+    })
+    .ok_or(SyscallError::ESRCH)??;
 
     // Perform all file writeback and fsync strictly outside `Process`/`MmState`/`PT_LOCK` (IF=1).
     for slice in &slices {

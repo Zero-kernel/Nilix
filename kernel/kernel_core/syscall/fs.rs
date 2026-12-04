@@ -200,6 +200,29 @@ pub(super) fn sys_fcntl_get_fast_on_cpu(
     })
 }
 
+/// Fast-leaf `ioctl(fd, FIOCLEX | FIONCLEX)` and `fcntl(fd, F_SETFD)` via `files_ptr`.
+#[inline(never)]
+pub(super) fn sys_ioctl_cloexec_fast_on_cpu(
+    files_ptr: usize,
+    fd: i32,
+    cloexec: bool,
+) -> Option<SyscallResult> {
+    if files_ptr == 0 {
+        return None;
+    }
+    Some(unsafe {
+        crate::process::with_files_ptr_locked(files_ptr, |files| {
+            if !files.fd_table.contains_key(&fd) {
+                return Err(SyscallError::EBADF);
+            }
+            files
+                .set_fd_cloexec(fd, cloexec)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            Ok(0)
+        })
+    })
+}
+
 pub(super) fn sys_fcntl(
     fd: i32,
     cmd: i32,
@@ -3000,15 +3023,6 @@ pub(super) fn sys_close(fd: i32, entry_proc: Option<&ProcessArc>) -> SyscallResu
 /// # Returns
 /// 当前始终返回 ENOTTY（不是终端设备）
 pub(super) fn sys_ioctl(fd: i32, cmd: u64, arg: u64) -> SyscallResult {
-    // Dispatch socket interface-config and route-table SIOC* ioctls first.
-    if let Some(res) = super::net_ioctl::try_socket_ioctl(fd, cmd, arg) {
-        return res;
-    }
-    // Dispatch userfaultfd (`UFFDIO_*`) and perf_event (`PERF_EVENT_IOC_*`) ioctls.
-    if let Some(res) = super::uring_security::try_security_fd_ioctl(fd, cmd, arg) {
-        return res;
-    }
-
     // Generic file-descriptor ioctls valid on sockets, pipes, and regular fds.
     const FIONBIO: u64 = 0x5421; // Set/clear O_NONBLOCK
     const FIONCLEX: u64 = 0x5450; // Clear FD_CLOEXEC
@@ -3026,17 +3040,19 @@ pub(super) fn sys_ioctl(fd: i32, cmd: u64, arg: u64) -> SyscallResult {
                 .map_err(|_| SyscallError::EFAULT)?;
             let enable = i32::from_ne_bytes(raw) != 0;
             let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-            let process_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
-            let proc = process_arc.lock();
-            let descriptor = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
-            let cur = descriptor.status_flags()?;
-            let next = if enable {
-                cur | O_NONBLOCK_FLAG
-            } else {
-                cur & !O_NONBLOCK_FLAG
-            };
-            descriptor.set_status_flags(next)?;
-            return Ok(0);
+            return crate::process::with_process_ref(pid, |process_arc| -> SyscallResult {
+                let proc = process_arc.lock();
+                let descriptor = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+                let cur = descriptor.status_flags()?;
+                let next = if enable {
+                    cur | O_NONBLOCK_FLAG
+                } else {
+                    cur & !O_NONBLOCK_FLAG
+                };
+                descriptor.set_status_flags(next)?;
+                Ok(0)
+            })
+            .ok_or(SyscallError::ESRCH)?;
         }
         FIOASYNC => {
             if arg == 0 {
@@ -3047,21 +3063,34 @@ pub(super) fn sys_ioctl(fd: i32, cmd: u64, arg: u64) -> SyscallResult {
                 .map_err(|_| SyscallError::EFAULT)?;
             let _enable = i32::from_ne_bytes(raw) != 0;
             let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-            let process_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
-            let proc = process_arc.lock();
-            proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
-            return Ok(0);
+            return crate::process::with_process_ref(pid, |process_arc| -> SyscallResult {
+                let proc = process_arc.lock();
+                proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+                Ok(0)
+            })
+            .ok_or(SyscallError::ESRCH)?;
         }
         FIOCLEX | FIONCLEX => {
             let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-            let process_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
-            let mut proc = process_arc.lock();
-            proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
-            proc.set_fd_cloexec(fd, cmd == FIOCLEX)
-                .map_err(|_| SyscallError::ENOMEM)?;
-            return Ok(0);
+            return crate::process::with_process_ref(pid, |process_arc| -> SyscallResult {
+                let mut proc = process_arc.lock();
+                proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+                proc.set_fd_cloexec(fd, cmd == FIOCLEX)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                Ok(0)
+            })
+            .ok_or(SyscallError::ESRCH)?;
         }
         _ => {}
+    }
+
+    // Dispatch socket interface-config and route-table SIOC* ioctls.
+    if let Some(res) = super::net_ioctl::try_socket_ioctl(fd, cmd, arg) {
+        return res;
+    }
+    // Dispatch userfaultfd (`UFFDIO_*`) and perf_event (`PERF_EVENT_IOC_*`) ioctls.
+    if let Some(res) = super::uring_security::try_security_fd_ioctl(fd, cmd, arg) {
+        return res;
     }
 
     let console = lookup_tty_ioctl_target(fd)?;
@@ -5252,6 +5281,27 @@ pub(super) fn sys_fsync_fast_on_cpu(files_ptr: usize, fd: i32) -> Option<Syscall
             desc.try_fsync_fast().map(|r| r.map(|()| 0))
         })
     }
+}
+
+/// Fast-leaf `sync_file_range(fd, offset, nbytes, flags)` (277) for memory-backed files.
+#[inline(never)]
+pub(super) fn sys_sync_file_range_fast_on_cpu(
+    files_ptr: usize,
+    fd: i32,
+    offset: i64,
+    nbytes: i64,
+    flags: u32,
+) -> Option<SyscallResult> {
+    if fd < 0 {
+        return Some(Err(SyscallError::EBADF));
+    }
+    if offset < 0 || nbytes < 0 || (flags & !0x7) != 0 {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    if offset.checked_add(nbytes).is_none() {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    sys_fsync_fast_on_cpu(files_ptr, fd)
 }
 
 /// Fast-leaf `ftruncate(fd, length)` for leaf-safe RamFS files using the per-CPU
@@ -8858,6 +8908,210 @@ pub(super) fn sys_chmod_abs_fast(
     };
     match (cb.fast_chmod_abs)(path_str, mode, nofollow, euid, egid, event_seq) {
         Ok(Some(())) => Some(Ok(0)),
+        Ok(None) => None,
+        Err(e) => Some(Err(e)),
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_chown_abs_fast(
+    path: *const u8,
+    uid: u32,
+    gid: u32,
+    nofollow: bool,
+    euid: u32,
+    egid: u32,
+    event_seq: u64,
+) -> Option<SyscallResult> {
+    if path.is_null() {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    let cb = get_vfs_fast_abs_callbacks()?;
+    let mut stack = [core::mem::MaybeUninit::<u8>::uninit(); 256];
+    let slice = match crate::usercopy::copy_user_cstring_into_uninit(path, &mut stack) {
+        Ok(Some(s)) => s,
+        Ok(None) => return None,
+        Err(()) => return Some(Err(SyscallError::EFAULT)),
+    };
+    if slice.is_empty() || slice[0] != b'/' {
+        return None;
+    }
+    let Ok(path_str) = core::str::from_utf8(slice) else {
+        return Some(Err(SyscallError::EINVAL));
+    };
+    match (cb.fast_chown_abs)(path_str, uid, gid, nofollow, euid, egid, event_seq) {
+        Ok(Some(())) => Some(Ok(0)),
+        Ok(None) => None,
+        Err(e) => Some(Err(e)),
+    }
+}
+
+#[inline(never)]
+pub(super) fn sys_truncate_abs_fast(
+    path: *const u8,
+    length: i64,
+    euid: u32,
+    egid: u32,
+    event_seq: u64,
+) -> Option<SyscallResult> {
+    if path.is_null() {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    if length < 0 {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    let cb = get_vfs_fast_abs_callbacks()?;
+    let mut stack = [core::mem::MaybeUninit::<u8>::uninit(); 256];
+    let slice = match crate::usercopy::copy_user_cstring_into_uninit(path, &mut stack) {
+        Ok(Some(s)) => s,
+        Ok(None) => return None,
+        Err(()) => return Some(Err(SyscallError::EFAULT)),
+    };
+    if slice.is_empty() || slice[0] != b'/' {
+        return None;
+    }
+    let Ok(path_str) = core::str::from_utf8(slice) else {
+        return Some(Err(SyscallError::EINVAL));
+    };
+    match (cb.fast_truncate_abs)(path_str, length as u64, euid, egid, event_seq) {
+        Ok(Some(())) => Some(Ok(0)),
+        Ok(None) => None,
+        Err(e) => Some(Err(e)),
+    }
+}
+
+#[inline(never)]
+pub(super) fn sys_chdir_abs_fast(
+    path: *const u8,
+    fs_ptr: usize,
+    euid: u32,
+    egid: u32,
+    event_seq: u64,
+) -> Option<SyscallResult> {
+    if path.is_null() {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    let cb = get_vfs_fast_abs_callbacks()?;
+    let mut stack = [core::mem::MaybeUninit::<u8>::uninit(); 256];
+    let slice = match crate::usercopy::copy_user_cstring_into_uninit(path, &mut stack) {
+        Ok(Some(s)) => s,
+        Ok(None) => return None,
+        Err(()) => return Some(Err(SyscallError::EFAULT)),
+    };
+    if slice.is_empty() || slice[0] != b'/' {
+        return None;
+    }
+    let Ok(path_str) = core::str::from_utf8(slice) else {
+        return Some(Err(SyscallError::EINVAL));
+    };
+    match (cb.fast_chdir_abs)(path_str, fs_ptr, euid, egid, event_seq) {
+        Ok(Some(())) => Some(Ok(0)),
+        Ok(None) => None,
+        Err(e) => Some(Err(e)),
+    }
+}
+
+#[inline(never)]
+pub(super) fn sys_fchmod_fast_on_cpu(
+    files_ptr: usize,
+    fd: i32,
+    mode: u32,
+    euid: u32,
+    egid: u32,
+) -> Option<SyscallResult> {
+    if fd < 0 {
+        return Some(Err(SyscallError::EBADF));
+    }
+    if files_ptr == 0 {
+        return None;
+    }
+    unsafe {
+        crate::process::with_files_ptr_locked(files_ptr, |files| {
+            let Some(desc) = files.get_fd_direct(fd) else {
+                return Some(Err(SyscallError::EBADF));
+            };
+            desc.try_fchmod_fast(mode, euid, egid)
+                .map(|r| r.map(|()| 0))
+        })
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_fchown_fast_on_cpu(
+    files_ptr: usize,
+    fd: i32,
+    uid: u32,
+    gid: u32,
+    euid: u32,
+    egid: u32,
+) -> Option<SyscallResult> {
+    if fd < 0 {
+        return Some(Err(SyscallError::EBADF));
+    }
+    if files_ptr == 0 {
+        return None;
+    }
+    unsafe {
+        crate::process::with_files_ptr_locked(files_ptr, |files| {
+            let Some(desc) = files.get_fd_direct(fd) else {
+                return Some(Err(SyscallError::EBADF));
+            };
+            desc.try_fchown_fast(uid, gid, euid, egid)
+                .map(|r| r.map(|()| 0))
+        })
+    }
+}
+
+#[inline(never)]
+pub(super) fn sys_fchdir_fast_on_cpu(
+    files_ptr: usize,
+    fs_ptr: usize,
+    fd: i32,
+    euid: u32,
+    egid: u32,
+) -> Option<SyscallResult> {
+    if fd < 0 {
+        return Some(Err(SyscallError::EBADF));
+    }
+    if files_ptr == 0 || fs_ptr == 0 {
+        return None;
+    }
+    unsafe {
+        crate::process::with_files_ptr_locked(files_ptr, |files| {
+            let Some(desc) = files.get_fd_direct(fd) else {
+                return Some(Err(SyscallError::EBADF));
+            };
+            desc.try_fchdir_same_cwd_fast(fs_ptr, euid, egid)
+                .map(|r| r.map(|()| 0))
+        })
+    }
+}
+
+#[inline(never)]
+pub(super) fn sys_ustat_fast(
+    dev: u32,
+    ubuf: *mut u8,
+    euid: u32,
+    egid: u32,
+    event_seq: u64,
+) -> Option<SyscallResult> {
+    if ubuf.is_null() {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    if dev != 0 && dev != 1 {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    let cb = get_vfs_fast_abs_callbacks()?;
+    match (cb.fast_statfs_abs)("/", euid, egid, event_seq) {
+        Ok(Some(st)) => {
+            let mut raw = [0u8; 32];
+            let free_blocks = (st.f_bfree.min(i32::MAX as u64)) as i32;
+            raw[0..4].copy_from_slice(&free_blocks.to_ne_bytes());
+            raw[8..16].copy_from_slice(&st.f_ffree.to_ne_bytes());
+            Some(copy_to_user(ubuf, &raw).map(|()| 0))
+        }
         Ok(None) => None,
         Err(e) => Some(Err(e)),
     }

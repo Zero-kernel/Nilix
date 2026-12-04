@@ -322,19 +322,24 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> SyscallResult {
         return Err(SyscallError::EINVAL);
     }
 
-    // Security: Require CAP_SYS_ADMIN (CapRights::ADMIN) or root
-    let has_cap_admin = current_has_cap_rights(cap::CapRights::ADMIN);
-    // Fail-closed - if euid cannot be determined, deny access
-    // Previously used unwrap_or(true) which would grant root access on None
-    // Use host-mapped root check. Namespace root must NOT be
-    // able to join arbitrary mount namespaces.
-    let is_root = crate::current_is_host_root();
-    if !is_root && !has_cap_admin {
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    // Security: Require CAP_SYS_ADMIN (CapRights::ADMIN) or host root.
+    // Fast single-lock check; reject bad `fd < 0` before scanning `PROCESS_TABLE`.
+    let is_root = crate::process::with_process_ref(pid, |proc_arc| {
+        let proc = proc_arc.lock();
+        proc.try_credentials_read()
+            .map(|c| proc.user_ns.map_uid_from_ns(c.euid) == Some(0))
+            .unwrap_or(false)
+    })
+    .unwrap_or(false);
+    if !is_root && !current_has_cap_rights(cap::CapRights::ADMIN) {
         kprintln!("[sys_setns] Permission denied: requires CAP_SYS_ADMIN or root");
         return Err(SyscallError::EPERM);
     }
+    if fd < 0 {
+        return Err(SyscallError::EBADF);
+    }
 
-    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
 
     // Snapshot tgid and current mount namespace before validation/LSM work

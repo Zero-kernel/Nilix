@@ -887,6 +887,34 @@ pub trait FileOps: Send + Sync {
         None
     }
 
+    fn try_fchmod_fast(
+        &self,
+        _mode: u32,
+        _euid: u32,
+        _egid: u32,
+    ) -> Option<Result<(), SyscallError>> {
+        None
+    }
+
+    fn try_fchown_fast(
+        &self,
+        _uid: u32,
+        _gid: u32,
+        _euid: u32,
+        _egid: u32,
+    ) -> Option<Result<(), SyscallError>> {
+        None
+    }
+
+    fn try_fchdir_same_cwd_fast(
+        &self,
+        _fs_ptr: usize,
+        _euid: u32,
+        _egid: u32,
+    ) -> Option<Result<(), SyscallError>> {
+        None
+    }
+
     /// Fast-path `stat` directly into a caller-provided `VfsStat`, avoiding
     /// 144-byte `Option<Result<VfsStat, SyscallError>>` return-by-value copies.
     fn try_stat_into_fast(&self, out: &mut VfsStat) -> Option<Result<(), SyscallError>> {
@@ -3992,7 +4020,7 @@ impl FdState {
     /// # Arguments
     /// * `fd` - 文件描述符
     /// * `cloexec` - true 设置 CLOEXEC，false 清除
-    fn set_fd_cloexec(&mut self, fd: i32, cloexec: bool) -> Result<(), ()> {
+    pub(crate) fn set_fd_cloexec(&mut self, fd: i32, cloexec: bool) -> Result<(), ()> {
         if self.fd_is_reserved(fd) || !self.fd_table.contains_key(&fd) {
             return Err(());
         }

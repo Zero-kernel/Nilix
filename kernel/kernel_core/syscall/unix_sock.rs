@@ -1291,21 +1291,33 @@ pub(super) fn sys_unix_sendmsg(
         .map_err(|_| SyscallError::ENOMEM)?;
     drop(staging);
 
-    let proc_ctx = lsm_current_process_ctx().ok_or(SyscallError::ESRCH)?;
-    let mut lsm_ctx = sock.lsm_ctx(Some(cap_id));
-    if let Some(ref t) = explicit_target {
-        lsm_ctx.remote = t.bound_addr().lsm_hash();
+    let proc_ctx = if !lsm::is_permissive_noop() || hdr.msg_controllen != 0 {
+        Some(lsm_current_process_ctx().ok_or(SyscallError::ESRCH)?)
+    } else {
+        None
+    };
+    if let Some(ref pctx) = proc_ctx {
+        if !lsm::is_permissive_noop() {
+            let mut lsm_ctx = sock.lsm_ctx(Some(cap_id));
+            if let Some(ref t) = explicit_target {
+                lsm_ctx.remote = t.bound_addr().lsm_hash();
+            }
+            lsm::hook_net_send(pctx, &lsm_ctx, data.len()).map_err(lsm_error_to_syscall)?;
+        }
     }
-    lsm::hook_net_send(&proc_ctx, &lsm_ctx, data.len()).map_err(lsm_error_to_syscall)?;
 
-    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
-    let (rights, explicit_cred) = parse_sendmsg_control(
-        &process,
-        &proc_ctx,
-        hdr.msg_control as *const u8,
-        hdr.msg_controllen,
-    )?;
+    let (rights, explicit_cred) = if hdr.msg_controllen != 0 {
+        let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+        let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+        parse_sendmsg_control(
+            &process,
+            proc_ctx.as_ref().ok_or(SyscallError::ESRCH)?,
+            hdr.msg_control as *const u8,
+            hdr.msg_controllen,
+        )?
+    } else {
+        (AdmittedVec::new(HeapClass::SocketPayload), None)
+    };
 
     let cred = match explicit_cred {
         Some(c) => c,
@@ -1582,6 +1594,85 @@ pub(super) fn sys_recvfrom_unix_fast_on_cpu(
         Err(SyscallError::EAGAIN) if !nonblock => None,
         Err(e) => Some(Err(e)),
     }
+}
+
+/// Tier-1 fast path for connected `AF_UNIX` `sendmsg(46)` when `msg_iovlen == 1`
+/// and no explicit destination or ancillary control data is attached.
+#[inline(never)]
+pub(super) fn sys_sendmsg_unix_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    fd: i32,
+    msg: *const MsgHdr,
+    flags: u32,
+) -> Option<SyscallResult> {
+    if fd < 0 || (flags & !(MSG_DONTWAIT | MSG_NOSIGNAL)) != 0 || msg.is_null() {
+        return None;
+    }
+    let hdr = match read_msghdr_from_user(msg) {
+        Ok(h) => h,
+        Err(_) => return None,
+    };
+    if !hdr.msg_name.is_null()
+        || hdr.msg_namelen != 0
+        || hdr.msg_controllen != 0
+        || hdr.msg_iovlen != 1
+        || hdr.msg_iov.is_null()
+    {
+        return None;
+    }
+    let mut iov_raw = [0u8; 16];
+    if copy_from_user(&mut iov_raw, hdr.msg_iov as *const u8).is_err() {
+        return None;
+    }
+    let base = usize::from_ne_bytes(iov_raw[0..8].try_into().unwrap()) as *const u8;
+    let len = usize::from_ne_bytes(iov_raw[8..16].try_into().unwrap());
+    sys_sendto_unix_fast_on_cpu(cpu, pid, fd, base, len, flags)
+}
+
+/// Tier-1 fast path for connected `AF_UNIX` `recvmsg(47)` when `msg_iovlen == 1`
+/// and no peer-name or control output buffer is requested.
+#[inline(never)]
+pub(super) fn sys_recvmsg_unix_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    fd: i32,
+    msg: *mut MsgHdr,
+    flags: u32,
+) -> Option<SyscallResult> {
+    if fd < 0 || (flags & !MSG_DONTWAIT) != 0 || msg.is_null() {
+        return None;
+    }
+    let hdr = match read_msghdr_from_user(msg as *const MsgHdr) {
+        Ok(h) => h,
+        Err(_) => return None,
+    };
+    if !hdr.msg_name.is_null()
+        || hdr.msg_namelen != 0
+        || hdr.msg_controllen != 0
+        || hdr.msg_iovlen != 1
+        || hdr.msg_iov.is_null()
+    {
+        return None;
+    }
+    let mut iov_raw = [0u8; 16];
+    if copy_from_user(&mut iov_raw, hdr.msg_iov as *const u8).is_err() {
+        return None;
+    }
+    let base = usize::from_ne_bytes(iov_raw[0..8].try_into().unwrap()) as *mut u8;
+    let len = usize::from_ne_bytes(iov_raw[8..16].try_into().unwrap());
+    let res = sys_recvfrom_unix_fast_on_cpu(cpu, pid, fd, base, len, flags)?;
+    if res.is_ok() {
+        // Zero `msg_flags` (offset 48 in x86_64 `struct msghdr`) if non-zero.
+        if hdr.msg_flags != 0 {
+            let zero_flags = 0i32.to_ne_bytes();
+            let flags_ptr = unsafe { (msg as *mut u8).add(48) };
+            if let Err(e) = copy_to_user(flags_ptr, &zero_flags) {
+                return Some(Err(e));
+            }
+        }
+    }
+    Some(res)
 }
 
 /// Tier-1 batched fast path for connected `AF_UNIX` `SOCK_DGRAM` `sendmmsg(307)`

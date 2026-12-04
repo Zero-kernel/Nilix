@@ -1275,7 +1275,9 @@ extern "C" fn syscall_dispatcher_bridge(
     arg4: u64,
     arg5: u64,
 ) -> i64 {
-    if let Some(ret) = kernel_core::syscall::try_dispatch_tier0_leaf(syscall_num, arg0, arg1) {
+    if let Some(ret) =
+        kernel_core::syscall::try_dispatch_tier0_leaf(syscall_num, arg0, arg1, arg2, arg3, arg4)
+    {
         if kernel_core::process::has_pending_syscall_iretq() {
             return syscall_return_pending_iretq_cold(ret);
         }

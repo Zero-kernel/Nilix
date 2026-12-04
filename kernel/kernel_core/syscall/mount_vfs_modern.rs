@@ -1281,7 +1281,9 @@ pub(super) fn sys_listns(
 
 /// rseq_slice_yield(471) - Linux 6.19 voluntarily end an rseq time-slice extension.
 pub(super) fn sys_rseq_slice_yield() -> SyscallResult {
-    crate::scheduler_hook::force_reschedule();
+    if !crate::scheduler_hook::syscall_return_is_idle_gs_fast() {
+        crate::scheduler_hook::force_reschedule();
+    }
     Ok(0)
 }
 

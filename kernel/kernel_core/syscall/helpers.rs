@@ -1929,6 +1929,9 @@ pub struct VfsFastAbsCallbacks {
         -> Result<Option<crate::process::FileDescriptor>, SyscallError>,
     pub fast_mkdir_abs: fn(&str, u32, u16, u32, u32, u64) -> Result<Option<()>, SyscallError>,
     pub fast_chmod_abs: fn(&str, u32, bool, u32, u32, u64) -> Result<Option<()>, SyscallError>,
+    pub fast_chown_abs: fn(&str, u32, u32, bool, u32, u32, u64) -> Result<Option<()>, SyscallError>,
+    pub fast_truncate_abs: fn(&str, u64, u32, u32, u64) -> Result<Option<()>, SyscallError>,
+    pub fast_chdir_abs: fn(&str, usize, u32, u32, u64) -> Result<Option<()>, SyscallError>,
     pub fast_utimens_abs: fn(
         &str,
         VfsUtimeSpec,

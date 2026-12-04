@@ -2639,6 +2639,153 @@ impl FileOps for FileHandle {
         Some(self.inode.truncate(len).map_err(SyscallError::from))
     }
 
+    fn try_fchmod_fast(&self, mode: u32, euid: u32, egid: u32) -> Option<Result<(), SyscallError>> {
+        if !self.is_leaf_safe_cached()
+            || !lsm::is_permissive_noop()
+            || kernel_core::fs_notify::has_active_watches()
+            || self.flags.is_path()
+            || self.offset.has_pending_context()
+        {
+            return None;
+        }
+        if !self.is_special_cached() {
+            if let FileLifetime::Mount(ref m) = *self.offset.owner() {
+                if m.is_readonly() {
+                    return Some(Err(SyscallError::EROFS));
+                }
+            }
+        }
+        let stat = match self.inode.stat() {
+            Ok(s) => s,
+            Err(e) => return Some(Err(SyscallError::from(e))),
+        };
+        if stat.mode.is_symlink() {
+            return Some(Err(SyscallError::EOPNOTSUPP));
+        }
+        if euid != 0 && euid != stat.uid {
+            return Some(Err(SyscallError::EPERM));
+        }
+        let mut new_perm = (mode & 0o7777) as u16;
+        if euid != 0 && (new_perm & 0o2000 != 0) && egid != stat.gid {
+            new_perm &= !0o2000;
+        }
+        let mut topology = crate::topology::write_inode_metadata();
+        if stat.mode.is_dir() {
+            topology.mark_structural();
+        }
+        let mutation = topology.setup(euid, egid);
+        let attr = crate::types::SetAttr {
+            mode: Some(new_perm),
+            ..Default::default()
+        };
+        Some(
+            self.inode
+                .setattr(&attr, &mutation)
+                .map_err(SyscallError::from),
+        )
+    }
+
+    fn try_fchown_fast(
+        &self,
+        uid: u32,
+        gid: u32,
+        euid: u32,
+        egid: u32,
+    ) -> Option<Result<(), SyscallError>> {
+        if !self.is_leaf_safe_cached()
+            || !lsm::is_permissive_noop()
+            || kernel_core::fs_notify::has_active_watches()
+            || self.flags.is_path()
+            || self.offset.has_pending_context()
+        {
+            return None;
+        }
+        if !self.is_special_cached() {
+            if let FileLifetime::Mount(ref m) = *self.offset.owner() {
+                if m.is_readonly() {
+                    return Some(Err(SyscallError::EROFS));
+                }
+            }
+        }
+        let req_uid = (uid != u32::MAX).then_some(uid);
+        let req_gid = (gid != u32::MAX).then_some(gid);
+        let stat = match self.inode.stat() {
+            Ok(s) => s,
+            Err(e) => return Some(Err(SyscallError::from(e))),
+        };
+        if euid != 0 {
+            if euid != stat.uid {
+                return Some(Err(SyscallError::EPERM));
+            }
+            if let Some(new_u) = req_uid {
+                if new_u != stat.uid {
+                    return Some(Err(SyscallError::EPERM));
+                }
+            }
+            if let Some(new_g) = req_gid {
+                if new_g != stat.gid && new_g != egid {
+                    return None; // fall back to check supplementary groups
+                }
+            }
+        }
+        let mut topology = crate::topology::write_inode_metadata();
+        if stat.mode.is_dir() {
+            topology.mark_structural();
+        }
+        let mutation = topology.setup(euid, egid);
+        let attr = crate::types::SetAttr {
+            uid: req_uid,
+            gid: req_gid,
+            clear_setid: req_uid.is_some() || req_gid.is_some(),
+            ..Default::default()
+        };
+        Some(
+            self.inode
+                .setattr(&attr, &mutation)
+                .map_err(SyscallError::from),
+        )
+    }
+
+    fn try_fchdir_same_cwd_fast(
+        &self,
+        fs_ptr: usize,
+        euid: u32,
+        egid: u32,
+    ) -> Option<Result<(), SyscallError>> {
+        if fs_ptr == 0 || !lsm::is_permissive_noop() || self.flags.is_path() {
+            return None;
+        }
+        let stat = match self.inode.stat() {
+            Ok(s) => s,
+            Err(e) => return Some(Err(SyscallError::from(e))),
+        };
+        if !stat.mode.is_dir() {
+            return Some(Err(SyscallError::ENOTDIR));
+        }
+        if euid != 0 {
+            let perm = stat.mode.perm;
+            let allowed = if euid == stat.uid {
+                (perm & 0o100) != 0
+            } else if egid == stat.gid {
+                (perm & 0o010) != 0
+            } else {
+                (perm & 0o001) != 0
+            };
+            if !allowed {
+                return None;
+            }
+        }
+        // SAFETY: `fs_ptr` is the live per-CPU seqlock-verified `FsContextHandle`
+        // for the running task (same invariant as `umask` in Tier-0).
+        let fs_state =
+            unsafe { (*(fs_ptr as *const kernel_core::fs_context::FsContextHandle)).state() };
+        let cwd_handle = fs_state.cwd.as_ref()?;
+        if crate::path::directory_handle_same_inode(cwd_handle, &self.inode) {
+            return Some(Ok(()));
+        }
+        None
+    }
+
     fn try_poll_ready_fast(&self, events: u16) -> Option<u16> {
         if self.offset.fifo_end().is_some()
             || self.inode.as_any().is::<crate::devfs::ConsoleDevInode>()
