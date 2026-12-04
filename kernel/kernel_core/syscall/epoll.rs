@@ -537,6 +537,58 @@ fn write_epoll_events_to_user(
 // ============================================================================
 
 /// Linux `epoll_create(2)` (syscall 213).
+/// Fast-leaf `epoll_create1(flags)` (213 / 291) using single-lock
+/// `(files_ptr, cap_ptr)` publication.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_epoll_create1_fast_on_cpu(
+    pid: ProcessId,
+    flags: u32,
+    files_ptr: usize,
+    cap_ptr: usize,
+    rlim_nofile_cur: u32,
+    euid_egid: u64,
+    cgroup_id: u64,
+) -> Option<SyscallResult> {
+    if (flags & !EPOLL_CLOEXEC) != 0 {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    if files_ptr == 0 || cap_ptr == 0 || cgroup_id != 0 {
+        return None;
+    }
+    let cloexec = (flags & EPOLL_CLOEXEC) != 0;
+    let descriptor = match crate::process::FileDescriptor::try_prepare(HeapClass::SocketObject) {
+        Ok(d) => d,
+        Err(_) => return Some(Err(SyscallError::ENOMEM)),
+    };
+    let ep = match epoll::create_epoll_instance() {
+        Ok(e) => e,
+        Err(err) => return Some(Err(err)),
+    };
+    let ep_id = ep.id;
+    let cap_entry = cap::CapEntry::with_flags(
+        cap::CapObject::Epoll(ep_id),
+        cap::CapRights::READ | cap::CapRights::WRITE,
+        cap::CapFlags::empty(),
+    );
+    match super::event_fd::install_cap_fd_fast_on_cpu(
+        pid,
+        files_ptr,
+        cap_ptr,
+        rlim_nofile_cur,
+        euid_egid,
+        cloexec,
+        cap_entry,
+        |cap_id| descriptor.finalize(EpollFile::new_with_cached(cap_id, ep_id, Some(ep))),
+    ) {
+        Ok(fd) => Some(Ok(fd)),
+        Err(err) => {
+            epoll::close_epoll_instance(ep_id);
+            Some(Err(err))
+        }
+    }
+}
+
 pub(super) fn sys_epoll_create(size: i32) -> SyscallResult {
     if size <= 0 {
         return Err(SyscallError::EINVAL);

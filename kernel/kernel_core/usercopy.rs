@@ -537,6 +537,30 @@ unsafe fn call_get_u32(dst: *mut u32, src: *const u32) -> u32 {
 }
 
 #[inline(always)]
+unsafe fn call_copy_small(dst: *mut u8, src: *const u8, len: usize) -> u32 {
+    #[cfg(target_os = "none")]
+    {
+        let fault: u32;
+        core::arch::asm!(
+            "call {f}",
+            f = sym __zero_os_usercopy_copy_small,
+            inout("rdi") dst => _,
+            inout("rsi") src => _,
+            inout("rdx") len => _,
+            lateout("eax") fault,
+            out("rcx") _,
+            out("r8") _,
+            out("r9") _,
+        );
+        fault
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        __zero_os_usercopy_copy_small(dst, src, len)
+    }
+}
+
+#[inline(always)]
 unsafe fn call_get_u64(dst: *mut u64, src: *const u64) -> u32 {
     #[cfg(target_os = "none")]
     {
@@ -1740,6 +1764,21 @@ pub fn fault_in_user_page(addr: UserAddr, write: bool) -> Result<(), ()> {
 /// # Safety
 /// The caller must ensure `dst` is a valid kernel buffer.
 pub fn copy_from_user_safe(dst: &mut [u8], src: *const u8) -> Result<(), ()> {
+    let cpu_id = cpu_local::try_current_cpu_id_gs_fast().unwrap_or_else(current_cpu_id);
+    let pid = crate::process::current_pid_on_cpu(cpu_id).unwrap_or(0);
+    copy_from_user_safe_on_cpu(cpu_id, pid, dst, src)
+}
+
+/// Pre-resolved `(cpu_id, pid)` variant of [`copy_from_user_safe`] for hot
+/// Tier-1 leaf syscalls, skipping redundant per-CPU ID and current-PID loads
+/// and using direct PC-relative calls to the exception-tabled assembly helpers.
+#[inline]
+pub fn copy_from_user_safe_on_cpu(
+    cpu_id: usize,
+    pid: usize,
+    dst: &mut [u8],
+    src: *const u8,
+) -> Result<(), ()> {
     let len = dst.len();
     if len == 0 {
         return Ok(());
@@ -1751,28 +1790,27 @@ pub fn copy_from_user_safe(dst: &mut [u8], src: *const u8) -> Result<(), ()> {
         return Err(());
     }
 
-    // Perf Phase 6: Zero-CLI fast paths for small copies (<= 256 bytes),
-    // avoiding `pushfq`/`cli`/`sti`, `CpuLocal` indirection, and `rep movsb` startup.
+    // Zero-CLI fast paths for small copies (<= 512 bytes), avoiding
+    // `pushfq`/`cli`/`sti`, `CpuLocal` indirection, and `rep movsb` startup.
     if len <= USERCOPY_SMALL_FAST_MAX {
-        let _scope = UserCopyScope::enter_fast(src_base, len, false).ok_or(())?;
+        let _scope =
+            UserCopyScope::enter_fast_on_cpu(cpu_id, pid, src_base, len, false).ok_or(())?;
         match len {
             1 => {
-                if unsafe { __zero_os_usercopy_get_u8(dst.as_mut_ptr(), src_base as *const u8) }
-                    != 0
-                {
+                if unsafe { call_get_u8(dst.as_mut_ptr(), src_base as *const u8) } != 0 {
                     return Err(());
                 }
             }
             4 => {
                 let mut val = 0u32;
-                if unsafe { __zero_os_usercopy_get_u32(&mut val, src_base as *const u32) } != 0 {
+                if unsafe { call_get_u32(&mut val, src_base as *const u32) } != 0 {
                     return Err(());
                 }
                 dst.copy_from_slice(&val.to_ne_bytes());
             }
             8 => {
                 let mut val = 0u64;
-                if unsafe { __zero_os_usercopy_get_u64(&mut val, src_base as *const u64) } != 0 {
+                if unsafe { call_get_u64(&mut val, src_base as *const u64) } != 0 {
                     return Err(());
                 }
                 dst.copy_from_slice(&val.to_ne_bytes());
@@ -1780,23 +1818,17 @@ pub fn copy_from_user_safe(dst: &mut [u8], src: *const u8) -> Result<(), ()> {
             16 => {
                 let mut lo = 0u64;
                 let mut hi = 0u64;
-                if unsafe { __zero_os_usercopy_get_u64(&mut lo, src_base as *const u64) } != 0 {
+                if unsafe { call_get_u64(&mut lo, src_base as *const u64) } != 0 {
                     return Err(());
                 }
-                if unsafe {
-                    __zero_os_usercopy_get_u64(&mut hi, src_base.wrapping_add(8) as *const u64)
-                } != 0
-                {
+                if unsafe { call_get_u64(&mut hi, src_base.wrapping_add(8) as *const u64) } != 0 {
                     return Err(());
                 }
                 dst[0..8].copy_from_slice(&lo.to_ne_bytes());
                 dst[8..16].copy_from_slice(&hi.to_ne_bytes());
             }
             _ => {
-                if unsafe {
-                    __zero_os_usercopy_copy_small(dst.as_mut_ptr(), src_base as *const u8, len)
-                } != 0
-                {
+                if unsafe { call_copy_small(dst.as_mut_ptr(), src_base as *const u8, len) } != 0 {
                     return Err(());
                 }
             }
@@ -1815,7 +1847,9 @@ pub fn copy_from_user_safe(dst: &mut [u8], src: *const u8) -> Result<(), ()> {
         let chunk_len = chunk_end - offset;
         let user_chunk_start = src_base.wrapping_add(offset);
 
-        let _scope = UserCopyScope::enter_fast(user_chunk_start, chunk_len, false).ok_or(())?;
+        let _scope =
+            UserCopyScope::enter_fast_on_cpu(cpu_id, pid, user_chunk_start, chunk_len, false)
+                .ok_or(())?;
 
         // SAFETY: user range validated in [MMAP_MIN_ADDR, USER_SPACE_TOP);
         // dst is a disjoint kernel slice; `.ex_table` recovers any user #PF.

@@ -10863,6 +10863,71 @@ pub(super) fn validate_msync_args(
     Ok(Some(end))
 }
 
+/// Fast-leaf `msync(addr, len, flags)` (26) for `MS_ASYNC` / non-shared regions
+/// without `PROCESS_TABLE` RwLock, `Arc::clone(&mm)`, or `Vec<SyncSlice>` heap alloc.
+#[inline(never)]
+pub(super) fn sys_msync_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    addr: usize,
+    len: usize,
+    flags: i32,
+) -> Option<SyscallResult> {
+    let end = match validate_msync_args(addr, len, flags) {
+        Ok(Some(end)) => end,
+        Ok(None) => return Some(Ok(0)),
+        Err(e) => return Some(Err(e)),
+    };
+    if (flags & MS_SYNC) != 0 {
+        return None;
+    }
+    let invalidate = (flags & MS_INVALIDATE) != 0;
+    let res = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+        let mm = proc.mm.lock();
+        if mm.fork_in_progress {
+            return Some(Err(SyscallError::EAGAIN));
+        }
+        let mut cursor = addr;
+        if let Some((&pb, &pe)) = mm.mmap_regions.range(..addr).next_back() {
+            let plen = mmap_region_len(pe);
+            let pend = pb.saturating_add(plen);
+            if plen > 0 && pend > addr {
+                if pe.has_transient() || (invalidate && pe.is_mlocked()) {
+                    return Some(Err(SyscallError::EBUSY));
+                }
+                if pe.is_shared() && pe.is_file() {
+                    return None;
+                }
+                cursor = pend.min(end);
+            }
+        }
+        for (&rb, &re) in mm.mmap_regions.range(addr..end) {
+            let rlen = mmap_region_len(re);
+            if rlen == 0 {
+                continue;
+            }
+            if rb > cursor {
+                return Some(Err(SyscallError::ENOMEM));
+            }
+            if re.has_transient() || (invalidate && re.is_mlocked()) {
+                return Some(Err(SyscallError::EBUSY));
+            }
+            if re.is_shared() && re.is_file() {
+                return None;
+            }
+            let clip_end = rb.saturating_add(rlen).min(end);
+            if clip_end > cursor {
+                cursor = clip_end;
+            }
+        }
+        if cursor < end {
+            return Some(Err(SyscallError::ENOMEM));
+        }
+        Some(Ok(0))
+    })?;
+    res
+}
+
 /// `msync(2)` — synchronize a file-backed `MAP_SHARED` memory region
 /// with its backing inode/filesystem (`SYS_MSYNC = 26`).
 pub(super) fn sys_msync(addr: usize, len: usize, flags: i32) -> SyscallResult {

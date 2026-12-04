@@ -1361,14 +1361,16 @@ pub fn sem_ctl_rmid(
         }
         check_ipc_owner(&inner.perm, euid, has_cap_sys_admin)?;
         if inner.perm.key != IPC_PRIVATE && keys.get(&(ipc_ns_id, inner.perm.key)) == Some(&semid) {
-            keys.remove(&(ipc_ns_id, inner.perm.key));
+            keys.remove_retaining_capacity(&(ipc_ns_id, inner.perm.key));
         }
         inner.removed = true;
         drop(inner);
-        table.remove(&semid);
+        table.remove_retaining_capacity(&semid);
         arr
     };
-    arr.wait_q.wake_all();
+    if Arc::strong_count(&arr) > 1 {
+        arr.wait_q.wake_all();
+    }
     // Purge any SEM_UNDO entries targeting this removed semid.
     if SEM_UNDO_ACTIVE.load(Ordering::Relaxed) != 0 {
         let mut undo = SEM_UNDO_TABLE.lock();
@@ -2306,15 +2308,17 @@ pub fn msg_ctl_rmid(
         }
         check_ipc_owner(&inner.perm, euid, has_cap_sys_admin)?;
         if inner.perm.key != IPC_PRIVATE && keys.get(&(ipc_ns_id, inner.perm.key)) == Some(&msqid) {
-            keys.remove(&(ipc_ns_id, inner.perm.key));
+            keys.remove_retaining_capacity(&(ipc_ns_id, inner.perm.key));
         }
         inner.removed = true;
         drop(inner);
-        table.remove(&msqid);
+        table.remove_retaining_capacity(&msqid);
         q
     };
-    q.rx_wait.wake_all();
-    q.tx_wait.wake_all();
+    if Arc::strong_count(&q) > 1 {
+        q.rx_wait.wake_all();
+        q.tx_wait.wake_all();
+    }
     Ok(())
 }
 
@@ -2659,15 +2663,17 @@ pub fn mq_unlink(
         AdmittedString::try_from_str(HeapClass::CoreProcess, clean)
             .map_err(|_| SyscallError::ENOMEM)?,
     );
-    names.remove(&(ipc_ns_id, name_key_rm));
+    names.remove_retaining_capacity(&(ipc_ns_id, name_key_rm));
     if let Some(mq) = table.get(&id) {
         let mut inner = mq.inner.lock();
         inner.unlinked = true;
         let reap_now = mq.open_handles.load(Ordering::Acquire) == 0;
         drop(inner);
         if reap_now {
-            table.remove(&id);
-            crate::epoll::detach_watches_for_wait_key(WaitKey::PosixMq(id));
+            table.remove_retaining_capacity(&id);
+            if crate::epoll::has_active_instances() {
+                crate::epoll::detach_watches_for_wait_key(WaitKey::PosixMq(id));
+            }
         }
     }
     Ok(())
@@ -2701,8 +2707,10 @@ pub fn mq_release_handle(id: u64) {
         let mut table = MQ_TABLE.write();
         if let Some(mq) = table.get(&id) {
             if mq.open_handles.load(Ordering::Acquire) == 0 && mq.inner.lock().unlinked {
-                table.remove(&id);
-                crate::epoll::detach_watches_for_wait_key(WaitKey::PosixMq(id));
+                table.remove_retaining_capacity(&id);
+                if crate::epoll::has_active_instances() {
+                    crate::epoll::detach_watches_for_wait_key(WaitKey::PosixMq(id));
+                }
             }
         }
     }

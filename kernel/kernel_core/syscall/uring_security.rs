@@ -1036,7 +1036,7 @@ pub(super) fn sys_io_uring_register(
 // 2. Landlock Unprivileged Sandboxing (444, 445, 446)
 // ============================================================================
 
-const LANDLOCK_ABI_VERSION: usize = 4;
+pub(super) const LANDLOCK_ABI_VERSION: usize = 4;
 const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
 const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
 const LANDLOCK_RULE_NET_PORT: u32 = 2;
@@ -1161,6 +1161,160 @@ pub(super) fn landlock_check_tcp(port: u16, access: u64) -> Result<(), SyscallEr
         return Err(SyscallError::EACCES);
     }
     Ok(())
+}
+
+/// Fast-leaf `landlock_create_ruleset(attr, size, flags)` (444) using
+/// `copy_from_user_safe_on_cpu` + single-lock `files_ptr` installation.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_landlock_create_ruleset_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    attr_ptr: *const u8,
+    size: usize,
+    flags: u32,
+    files_ptr: usize,
+    rlim_nofile_cur: u32,
+    cgroup_id: u64,
+) -> Option<SyscallResult> {
+    if (flags & !LANDLOCK_CREATE_RULESET_VERSION) != 0 {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    if (flags & LANDLOCK_CREATE_RULESET_VERSION) != 0 {
+        if !attr_ptr.is_null() || size != 0 {
+            return Some(Err(SyscallError::EINVAL));
+        }
+        return Some(Ok(LANDLOCK_ABI_VERSION));
+    }
+    if files_ptr == 0
+        || cgroup_id != 0
+        || attr_ptr.is_null()
+        || size < 8
+        || size > core::mem::size_of::<LandlockRulesetAttr>()
+    {
+        return None;
+    }
+    let mut raw = [0u8; core::mem::size_of::<LandlockRulesetAttr>()];
+    if crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut raw[..size], attr_ptr).is_err() {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    let handled_access_fs = u64::from_ne_bytes(raw[0..8].try_into().unwrap());
+    let handled_access_net = if size >= 16 {
+        u64::from_ne_bytes(raw[8..16].try_into().unwrap())
+    } else {
+        0
+    };
+    let scoped = if size >= 24 {
+        u64::from_ne_bytes(raw[16..24].try_into().unwrap())
+    } else {
+        0
+    };
+    if (handled_access_fs & !LANDLOCK_ACCESS_FS_SUPPORTED) != 0
+        || (handled_access_net & !LANDLOCK_ACCESS_NET_SUPPORTED) != 0
+        || scoped != 0
+    {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    if handled_access_fs == 0 && handled_access_net == 0 {
+        return Some(Err(SyscallError::ENOMSG));
+    }
+    if handled_access_fs != 0 {
+        return Some(Err(SyscallError::EOPNOTSUPP));
+    }
+    let descriptor = match crate::process::FileDescriptor::try_prepare(mm::HeapClass::CoreProcess) {
+        Ok(d) => d,
+        Err(_) => return Some(Err(SyscallError::ENOMEM)),
+    };
+    let id = match next_security_obj_id() {
+        Ok(id) => id,
+        Err(e) => return Some(Err(e)),
+    };
+    let state = match Arc::try_new(spin::Mutex::new(LandlockRulesetState {
+        id,
+        handled_access_fs: 0,
+        handled_access_net,
+        path_rules: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+        net_rules: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+    })) {
+        Ok(s) => s,
+        Err(_) => return Some(Err(SyscallError::ENOMEM)),
+    };
+    let desc = descriptor.finalize(LandlockRulesetFile { state });
+    let limit = (rlim_nofile_cur.min(crate::process::MAX_FD as u32)) as i32;
+    let res = unsafe {
+        crate::process::with_files_ptr_locked(files_ptr, |files| {
+            files.allocate_fd_no_cap_fast(desc, true, limit)
+        })
+    };
+    match res {
+        Ok(fd) => Some(Ok(fd as usize)),
+        Err(rejected) => {
+            drop(rejected);
+            Some(Err(SyscallError::EMFILE))
+        }
+    }
+}
+
+/// Fast-leaf `landlock_add_rule(ruleset_fd, LANDLOCK_RULE_NET_PORT, rule_attr, 0)` (445)
+/// using `copy_from_user_safe_on_cpu` + `with_files_ptr_locked`.
+#[inline(never)]
+pub(super) fn sys_landlock_add_rule_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    ruleset_fd: i32,
+    rule_type: u32,
+    rule_attr: *const u8,
+    flags: u32,
+    files_ptr: usize,
+) -> Option<SyscallResult> {
+    if flags != 0 {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    if ruleset_fd < 0 {
+        return Some(Err(SyscallError::EBADF));
+    }
+    if rule_attr.is_null() {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    if rule_type != LANDLOCK_RULE_NET_PORT || files_ptr == 0 {
+        return None;
+    }
+    let mut raw = [0u8; 16];
+    if crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut raw, rule_attr).is_err() {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    let allowed_access = u64::from_ne_bytes(raw[0..8].try_into().unwrap());
+    let port = u64::from_ne_bytes(raw[8..16].try_into().unwrap());
+    if allowed_access == 0 {
+        return Some(Err(SyscallError::ENOMSG));
+    }
+    if port > u16::MAX as u64 {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    let res = unsafe {
+        crate::process::with_files_ptr_locked(files_ptr, |files| -> Result<usize, SyscallError> {
+            let fd_obj = files.get_fd_direct(ruleset_fd).ok_or(SyscallError::EBADF)?;
+            let rs_file = fd_obj
+                .as_any()
+                .downcast_ref::<LandlockRulesetFile>()
+                .ok_or(SyscallError::EBADF)?;
+            let mut rs = rs_file.state.lock();
+            if (allowed_access & !rs.handled_access_net) != 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            if rs.net_rules.len() >= LANDLOCK_MAX_RULES_PER_SET {
+                return Err(SyscallError::E2BIG);
+            }
+            rs.net_rules
+                .try_push(LandlockNetRule {
+                    port: port as u16,
+                    allowed_access,
+                })
+                .map_err(|_| SyscallError::ENOMEM)?;
+            Ok(0)
+        })
+    };
+    Some(res)
 }
 
 /// landlock_create_ruleset(444) - query Landlock ABI version or create a ruleset FD.

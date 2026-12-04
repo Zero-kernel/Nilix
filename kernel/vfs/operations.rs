@@ -74,6 +74,229 @@ static OPEN_PATH_CACHE_DIRTY_MASK: AtomicU64 = AtomicU64::new(0);
 static OPEN_PATH_CACHE: [PerCpuOpenPathCache; OPEN_PATH_CACHE_CPUS] =
     [const { PerCpuOpenPathCache::new() }; OPEN_PATH_CACHE_CPUS];
 
+const EXEC_IMAGE_CACHE_SLOTS: usize = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ExecCacheKey {
+    fs_id: u64,
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+}
+
+impl ExecCacheKey {
+    #[inline]
+    fn from_inode_stat(inode: &Arc<dyn Inode>, stat: &Stat) -> Self {
+        Self {
+            fs_id: inode.fs_id(),
+            dev: stat.dev,
+            ino: stat.ino,
+            size: stat.size,
+            mtime_sec: stat.mtime.sec,
+            mtime_nsec: stat.mtime.nsec,
+            ctime_sec: stat.ctime.sec,
+            ctime_nsec: stat.ctime.nsec,
+        }
+    }
+}
+
+struct ExecCacheEntry {
+    key: ExecCacheKey,
+    image: kernel_core::ExecImage,
+    last_use: u64,
+}
+
+struct ExecImageCacheState {
+    slots: [Option<ExecCacheEntry>; EXEC_IMAGE_CACHE_SLOTS],
+    tick: u64,
+}
+
+impl ExecImageCacheState {
+    const fn new() -> Self {
+        Self {
+            slots: [const { None }; EXEC_IMAGE_CACHE_SLOTS],
+            tick: 0,
+        }
+    }
+
+    #[inline]
+    fn recompute_mask(&self) -> u64 {
+        let mut mask = 0u64;
+        for entry in self.slots.iter().flatten() {
+            mask |= exec_cache_ino_bit(entry.key.ino);
+        }
+        mask
+    }
+}
+
+#[inline]
+const fn exec_cache_ino_bit(ino: u64) -> u64 {
+    1u64 << ((ino.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as u32)
+}
+
+static EXEC_CACHE_INO_MASK: AtomicU64 = AtomicU64::new(0);
+static EXEC_IMAGE_CACHE: Mutex<ExecImageCacheState> = Mutex::new(ExecImageCacheState::new());
+
+/// Evict any cached immutable executable image matching `ino`.
+///
+/// Fast path is a single relaxed load + bit test (<1 ns) when `ino` is not cached.
+#[inline]
+pub(crate) fn invalidate_exec_image_cache_ino(ino: u64) {
+    let bit = exec_cache_ino_bit(ino);
+    if (EXEC_CACHE_INO_MASK.load(Ordering::Relaxed) & bit) == 0 {
+        return;
+    }
+    invalidate_exec_image_cache_ino_slow(ino);
+}
+
+#[cold]
+#[inline(never)]
+fn invalidate_exec_image_cache_ino_slow(ino: u64) {
+    let mut dropped: [Option<ExecCacheEntry>; EXEC_IMAGE_CACHE_SLOTS] =
+        [const { None }; EXEC_IMAGE_CACHE_SLOTS];
+    let mut drop_count = 0usize;
+    {
+        let mut cache = EXEC_IMAGE_CACHE.lock();
+        let mut changed = false;
+        for slot in &mut cache.slots {
+            if slot.as_ref().is_some_and(|e| e.key.ino == ino) {
+                dropped[drop_count] = slot.take();
+                drop_count += 1;
+                changed = true;
+            }
+        }
+        if changed {
+            EXEC_CACHE_INO_MASK.store(cache.recompute_mask(), Ordering::Release);
+        }
+    }
+    drop(dropped);
+}
+
+/// Evict all cached immutable executable images (e.g. on unmount).
+pub(crate) fn invalidate_exec_image_cache_all() {
+    if EXEC_CACHE_INO_MASK.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let drained = {
+        let mut cache = EXEC_IMAGE_CACHE.lock();
+        EXEC_CACHE_INO_MASK.store(0, Ordering::Release);
+        core::mem::replace(&mut cache.slots, [const { None }; EXEC_IMAGE_CACHE_SLOTS])
+    };
+    drop(drained);
+}
+
+fn probe_exec_image_cache(
+    key: &ExecCacheKey,
+    setid: kernel_core::ExecSetid,
+) -> Option<kernel_core::ExecImage> {
+    let bit = exec_cache_ino_bit(key.ino);
+    if (EXEC_CACHE_INO_MASK.load(Ordering::Acquire) & bit) == 0 {
+        return None;
+    }
+    let mut cache = EXEC_IMAGE_CACHE.lock();
+    let tick = cache.tick.wrapping_add(1);
+    cache.tick = tick;
+    for entry in cache.slots.iter_mut().flatten() {
+        if entry.key == *key {
+            entry.last_use = tick;
+            return entry.image.try_clone_shared_with_setid(setid);
+        }
+    }
+    None
+}
+
+fn insert_exec_image_cache(key: ExecCacheKey, image: kernel_core::ExecImage) {
+    let evicted = {
+        let mut cache = EXEC_IMAGE_CACHE.lock();
+        let tick = cache.tick.wrapping_add(1);
+        cache.tick = tick;
+        let mut target_idx = None;
+        let mut oldest_idx = 0usize;
+        let mut oldest_tick = u64::MAX;
+        for (idx, slot) in cache.slots.iter().enumerate() {
+            match slot {
+                None => {
+                    target_idx = Some(idx);
+                    break;
+                }
+                Some(entry) if entry.key == key => {
+                    target_idx = Some(idx);
+                    break;
+                }
+                Some(entry) => {
+                    if entry.last_use < oldest_tick {
+                        oldest_tick = entry.last_use;
+                        oldest_idx = idx;
+                    }
+                }
+            }
+        }
+        let idx = target_idx.unwrap_or(oldest_idx);
+        let old = cache.slots[idx].replace(ExecCacheEntry {
+            key,
+            image,
+            last_use: tick,
+        });
+        EXEC_CACHE_INO_MASK.store(cache.recompute_mask(), Ordering::Release);
+        old
+    };
+    drop(evicted);
+}
+
+fn read_inode_into_exec_image_cached(
+    inode: &Arc<dyn Inode>,
+    stat: &Stat,
+    setid: kernel_core::ExecSetid,
+    max: usize,
+) -> Result<kernel_core::ExecImage, SyscallError> {
+    let key = ExecCacheKey::from_inode_stat(inode, stat);
+    if stat.size <= max as u64 {
+        if let Some(hit) = probe_exec_image_cache(&key, setid) {
+            return Ok(hit);
+        }
+    }
+
+    let mut image = kernel_core::ExecImage::new();
+    let mut offset = 0u64;
+    let mut bytes = [0u8; 4096];
+    loop {
+        let count = inode
+            .read_at(offset, &mut bytes)
+            .map_err(fs_error_to_syscall)?;
+        if count > bytes.len() {
+            return Err(SyscallError::EIO);
+        }
+        if count == 0 {
+            break;
+        }
+        image.try_append(&bytes[..count], max)?;
+        offset += count as u64;
+    }
+    image.set_setid(setid);
+
+    // Promote paged images into immutable shared page-cache frames so repeat
+    // `execve`/`execveat` calls skip file reads, frame copies, and SHA-256 re-hashing.
+    if image.is_paged() && image.len() as u64 == stat.size {
+        match image.try_into_shared_cacheable() {
+            Ok(shared) => {
+                if let Some(cache_copy) =
+                    shared.try_clone_shared_with_setid(kernel_core::ExecSetid::default())
+                {
+                    insert_exec_image_cache(key, cache_copy);
+                }
+                return Ok(shared);
+            }
+            Err(Some(unshared)) => return Ok(unshared),
+            Err(None) => return Err(SyscallError::ENOMEM),
+        }
+    }
+    Ok(image)
+}
+
 #[inline]
 fn open_path_cache_cpu() -> usize {
     #[cfg(target_os = "none")]
@@ -776,6 +999,7 @@ impl Vfs {
                 removed
             };
         drop(removed);
+        invalidate_exec_image_cache_all();
         Ok(())
     }
 
@@ -1405,7 +1629,11 @@ impl Vfs {
         flags: u32,
         has_cap_admin: bool,
     ) -> Result<(), kernel_core::SyscallError> {
-        self.umount2_syscall_with_context(name, flags, has_cap_admin, None)
+        let res = self.umount2_syscall_with_context(name, flags, has_cap_admin, None);
+        if res.is_ok() {
+            invalidate_exec_image_cache_all();
+        }
+        res
     }
 
     fn umount2_syscall_with_context(
@@ -2365,6 +2593,7 @@ impl Vfs {
             }
         }
         resolved.inode.truncate(length)?;
+        invalidate_exec_image_cache_ino(stat.ino);
         Ok(Some(()))
     }
 
@@ -2556,6 +2785,7 @@ impl Vfs {
             .mount
             .fs
             .unlink(&parent.inode, leaf, victim_ino, must_dir, &mutation)?;
+        invalidate_exec_image_cache_ino(victim_ino);
         if !self.exec_handles.read().is_empty() {
             self.notify_exec_handles_unlinked(&parent, leaf);
         }
@@ -3828,6 +4058,7 @@ impl Vfs {
             must_dir,
             &mutation,
         )?;
+        invalidate_exec_image_cache_ino(victim_ino);
         self.notify_exec_handles_unlinked(&current, &current_name);
         drop(view);
         drop(mutation);
@@ -4089,10 +4320,42 @@ impl Vfs {
         max: usize,
     ) -> Result<kernel_core::syscall::ExecReadResult, SyscallError> {
         let context = OperationContext::current().map_err(fs_error_to_syscall)?;
-        let mut image = kernel_core::ExecImage::new();
-        let (setid, canonical_path, file_handle) =
-            self.read_exec_using_sink(name, context, |chunk| image.try_append(chunk, max))?;
-        image.set_setid(setid);
+        let (path, canonical_path, file_handle) = self
+            .lookup_using_with_canonical_path(
+                name,
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &context,
+            )
+            .map_err(fs_error_to_syscall)?;
+        path.mount.clear_expire_mark();
+        if path.mount.is_noexec() {
+            return Err(SyscallError::EACCES);
+        }
+        let stat = path.inode.stat().map_err(fs_error_to_syscall)?;
+        if stat.mode.is_dir() {
+            return Err(SyscallError::EISDIR);
+        }
+        if !stat.mode.is_file()
+            || (stat.mode.perm & 0o111) == 0
+            || !context.permits(&stat, true, false, true)
+        {
+            return Err(SyscallError::EACCES);
+        }
+        lsm::hook_file_open(
+            &context.subject,
+            stat.ino,
+            LsmOpenFlags(0),
+            &LsmFileCtx::new(stat.ino, stat.mode.to_raw(), hash_path(name)),
+        )
+        .map_err(|_| SyscallError::EACCES)?;
+        let nosuid = path.mount.is_nosuid();
+        let mode_raw = stat.mode.to_raw();
+        let setid = kernel_core::ExecSetid {
+            setuid: (!nosuid && mode_raw & 0o4000 != 0).then_some(stat.uid),
+            setgid: (!nosuid && mode_raw & 0o2000 != 0).then_some(stat.gid),
+        };
+        let image = read_inode_into_exec_image_cached(&path.inode, &stat, setid, max)?;
         Ok(kernel_core::syscall::ExecReadResult {
             image,
             canonical_path,
@@ -4245,23 +4508,7 @@ impl Vfs {
             setuid: (!nosuid && mode_raw & 0o4000 != 0).then_some(stat.uid),
             setgid: (!nosuid && mode_raw & 0o2000 != 0).then_some(stat.gid),
         };
-        let mut image = kernel_core::ExecImage::new();
-        let mut offset = 0u64;
-        let mut bytes = [0u8; 4096];
-        loop {
-            let count = target_inode
-                .read_at(offset, &mut bytes)
-                .map_err(fs_error_to_syscall)?;
-            if count > bytes.len() {
-                return Err(SyscallError::EIO);
-            }
-            if count == 0 {
-                break;
-            }
-            image.try_append(&bytes[..count], max)?;
-            offset += count as u64;
-        }
-        image.set_setid(setid);
+        let image = read_inode_into_exec_image_cached(&target_inode, &stat, setid, max)?;
         Ok(kernel_core::syscall::ExecReadResult {
             image,
             canonical_path,
@@ -5631,6 +5878,7 @@ impl Vfs {
             must_dir,
             &mutation,
         )?;
+        invalidate_exec_image_cache_ino(victim_ino);
         self.notify_exec_handles_unlinked(&current, &current_name);
         drop(view);
         drop(mutation);
@@ -7509,7 +7757,11 @@ impl Vfs {
         }
         lsm::hook_file_truncate(&context.subject, stat.ino, len)
             .map_err(|_| FsError::PermDenied)?;
-        resolved.inode.truncate(len)
+        let res = resolved.inode.truncate(len);
+        if res.is_ok() {
+            invalidate_exec_image_cache_ino(stat.ino);
+        }
+        res
     }
 
     fn apply_chmod_on_inode(

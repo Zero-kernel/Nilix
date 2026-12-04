@@ -873,6 +873,12 @@ impl SharedFileOffset {
         unsafe { &self.ptr.as_ref().status }
     }
 
+    #[inline]
+    pub(crate) fn is_unshared(&self) -> bool {
+        // SAFETY: this strong owner keeps the allocation live.
+        unsafe { self.ptr.as_ref().strong.load(Ordering::Acquire) == 1 }
+    }
+
     fn try_new() -> Result<Self, FsError> {
         let owner_key = mm::heap_admission::current_owner_key();
         if let Some(mut ptr) = try_pop_recycled_shared_offset(owner_key) {
@@ -1689,6 +1695,7 @@ impl FileHandle {
         *offset += n as u64;
         drop(offset);
         if n > 0 {
+            crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
             emit_file_io_notify(
                 &self.inode,
                 &self.offset,
@@ -1727,6 +1734,7 @@ impl FileHandle {
             *offset = final_offset;
             drop(offset);
             if n > 0 {
+                crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
                 emit_file_io_notify(
                     &self.inode,
                     &self.offset,
@@ -1746,6 +1754,7 @@ impl FileHandle {
         *offset += n as u64;
         drop(offset);
         if n > 0 {
+            crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
             emit_file_io_notify(
                 &self.inode,
                 &self.offset,
@@ -1769,7 +1778,7 @@ impl FileHandle {
             return Err(FsError::Seek);
         }
         let sync = flags.is_sync();
-        if flags.is_append() {
+        let res = if flags.is_append() {
             if sync {
                 self.inode.append_write(data).map(|(count, _)| count)
             } else {
@@ -1781,7 +1790,11 @@ impl FileHandle {
             self.inode.write_at(offset, data)
         } else {
             self.inode.write_buffered_at(offset, data)
+        };
+        if matches!(res, Ok(n) if n > 0) {
+            crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
         }
+        res
     }
 
     /// Seek to new offset
@@ -2036,6 +2049,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
             }
             drop(offset);
             if written > 0 {
+                crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
                 emit_file_io_notify(
                     &self.inode,
                     &self.offset,
@@ -2057,6 +2071,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         }
         drop(offset);
         if written > 0 {
+            crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
             emit_file_io_notify(
                 &self.inode,
                 &self.offset,
@@ -2148,6 +2163,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
             return Err(SyscallError::EIO);
         }
         if count > 0 {
+            crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
             emit_file_io_notify(
                 &self.inode,
                 &self.offset,
@@ -2605,6 +2621,9 @@ impl FileOps for FileHandle {
         } else {
             self.inode.write_at(offset, data)
         };
+        if matches!(res, Ok(n) if n > 0) {
+            crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
+        }
         Some(res.map_err(SyscallError::from))
     }
 
@@ -2636,7 +2655,11 @@ impl FileOps for FileHandle {
                 }
             }
         }
-        Some(self.inode.truncate(len).map_err(SyscallError::from))
+        let res = self.inode.truncate(len);
+        if res.is_ok() {
+            crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
+        }
+        Some(res.map_err(SyscallError::from))
     }
 
     fn try_fchmod_fast(&self, mode: u32, euid: u32, egid: u32) -> Option<Result<(), SyscallError>> {
@@ -2824,6 +2847,9 @@ impl FileOps for FileHandle {
             if cur_flags.is_append() {
                 match self.inode.append_write(data) {
                     Ok((written, final_offset)) => {
+                        if written > 0 {
+                            crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
+                        }
                         if self.seekable {
                             *offset = final_offset;
                         }
@@ -2835,6 +2861,9 @@ impl FileOps for FileHandle {
             let write_pos = *offset;
             match self.inode.write_at(write_pos, data) {
                 Ok(written) => {
+                    if written > 0 {
+                        crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
+                    }
                     if self.seekable {
                         *offset = write_pos.saturating_add(written as u64);
                     }
@@ -3005,9 +3034,14 @@ impl kernel_core::process::MmapFileBacking for VfsMmapBacking {
         page: &mm::PageCacheEntry,
         sync_to_disk: bool,
     ) -> Result<(), SyscallError> {
-        self.inode
+        let res = self
+            .inode
             .mmap_sync_page(page_index, page, sync_to_disk)
-            .map_err(SyscallError::from)
+            .map_err(SyscallError::from);
+        if res.is_ok() {
+            crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
+        }
+        res
     }
 
     fn sync_file(&self) -> Result<(), SyscallError> {
@@ -3038,6 +3072,9 @@ impl kernel_core::process::MmapFileBacking for VfsMmapBacking {
             }
             return Err(err);
         }
+        if writable {
+            crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
+        }
         Ok(())
     }
 
@@ -3053,6 +3090,7 @@ impl kernel_core::process::MmapFileBacking for VfsMmapBacking {
             }
             return Err(err);
         }
+        crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
         Ok(())
     }
 

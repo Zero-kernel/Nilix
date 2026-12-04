@@ -1117,6 +1117,73 @@ pub(super) fn sys_process_mrelease(pidfd: i32, flags: u32) -> SyscallResult {
     Ok(0)
 }
 
+/// Fast-leaf `cachestat(fd, cstat_range, cstat, flags)` (451) using
+/// `copy_from_user_safe_on_cpu` + `try_cachestat_fd_from_files_ptr` +
+/// `copy_to_user_safe_on_cpu` without VFS callback indirection.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_cachestat_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    files_ptr: usize,
+    fd: u32,
+    cstat_range_ptr: *const u8,
+    cstat_ptr: *mut u8,
+    flags: u32,
+) -> Option<SyscallResult> {
+    if flags != 0 {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    let fd_i32 = fd as i32;
+    if fd_i32 < 0 {
+        return Some(Err(SyscallError::EBADF));
+    }
+    if files_ptr == 0 || cstat_range_ptr.is_null() || cstat_ptr.is_null() {
+        return None;
+    }
+    let mut range_raw = [0u8; 16];
+    if crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut range_raw, cstat_range_ptr)
+        .is_err()
+    {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    let off = u64::from_ne_bytes(range_raw[0..8].try_into().unwrap());
+    let len = u64::from_ne_bytes(range_raw[8..16].try_into().unwrap());
+    let res = unsafe { crate::process::try_cachestat_fd_from_files_ptr(files_ptr, fd_i32) }?;
+    let (file_size, is_regular, supports_ram_cache) = match res {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+    if !is_regular {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    if !supports_ram_cache {
+        return Some(Err(SyscallError::EOPNOTSUPP));
+    }
+    let nr_cache = if off >= file_size {
+        0
+    } else {
+        let end = if len == 0 {
+            file_size
+        } else {
+            off.saturating_add(len).min(file_size)
+        };
+        if end <= off {
+            0
+        } else {
+            let first_pg = off / 4096;
+            let last_pg = (end - 1) / 4096;
+            last_pg.saturating_sub(first_pg).saturating_add(1)
+        }
+    };
+    let mut out_raw = [0u8; 40];
+    out_raw[0..8].copy_from_slice(&nr_cache.to_ne_bytes());
+    if crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, cstat_ptr, &out_raw).is_err() {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    Some(Ok(0))
+}
+
 /// cachestat(451) - query page cache residency statistics for a file range.
 pub(super) fn sys_cachestat(
     fd: u32,

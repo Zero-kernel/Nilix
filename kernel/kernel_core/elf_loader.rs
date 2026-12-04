@@ -8,6 +8,7 @@
 //! - 处理 BSS（memsz > filesz 部分清零）
 //! - 返回入口点和用户栈顶
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::{cmp, ptr};
 use mm::memory::FrameAllocator;
@@ -140,12 +141,55 @@ pub struct ExecSetid {
     pub setgid: Option<u32>,
 }
 
+/// Immutable page-cache-backed executable frames shared across `execve(2)` calls.
+///
+/// Every physical frame in `frames` holds an owner pin (`PAGE_REF_COUNT >= 1`)
+/// acquired via `PAGE_REF_COUNT.track_shared_frame` before publication. Read-only
+/// ELF pages mapped from this image increment `PAGE_REF_COUNT` and carry
+/// `cow_readonly_flag()` (`BIT_10`), so `fork`/`mprotect`/`ptrace`/`munmap`/exit
+/// follow the exact same COW refcounting invariants as fork-shared text.
+pub struct SharedExecFrames {
+    frames: Vec<PhysFrame<Size4KiB>>,
+    len: usize,
+    prefix_hash: u64,
+}
+
+impl Drop for SharedExecFrames {
+    fn drop(&mut self) {
+        #[cfg(not(any(test, feature = "host_harness")))]
+        {
+            let mut to_free = [PhysFrame::containing_address(x86_64::PhysAddr::new(0)); 32];
+            let mut n = 0usize;
+            for &frame in &self.frames {
+                let phys = frame.start_address().as_u64() as usize;
+                match crate::fork::PAGE_REF_COUNT.release(phys) {
+                    crate::fork::CowPageRelease::Last | crate::fork::CowPageRelease::Untracked => {
+                        to_free[n] = frame;
+                        n += 1;
+                        if n == to_free.len() {
+                            mm::buddy_allocator::free_physical_pages_batch(&to_free[..n]);
+                            n = 0;
+                        }
+                    }
+                    crate::fork::CowPageRelease::Remaining(_)
+                    | crate::fork::CowPageRelease::Invalid => {}
+                }
+            }
+            if n > 0 {
+                mm::buddy_allocator::free_physical_pages_batch(&to_free[..n]);
+            }
+        }
+        self.frames.clear();
+    }
+}
+
 enum ExecImageStorage {
     Heap(Vec<u8>),
     Paged {
         frames: Vec<PhysFrame<Size4KiB>>,
         len: usize,
     },
+    SharedPaged(Arc<SharedExecFrames>),
 }
 
 /// Executable image buffer backing `execve(59)` and `spawn_image(517)`.
@@ -171,6 +215,12 @@ impl core::fmt::Debug for ExecImage {
                 .debug_struct("ExecImage::Paged")
                 .field("len", len)
                 .field("frames", &frames.len())
+                .field("setid", &self.setid)
+                .finish(),
+            ExecImageStorage::SharedPaged(shared) => f
+                .debug_struct("ExecImage::SharedPaged")
+                .field("len", &shared.len)
+                .field("frames", &shared.frames.len())
                 .field("setid", &self.setid)
                 .finish(),
         }
@@ -226,6 +276,7 @@ impl ExecImage {
         match &self.storage {
             ExecImageStorage::Heap(v) => v.len(),
             ExecImageStorage::Paged { len, .. } => *len,
+            ExecImageStorage::SharedPaged(shared) => shared.len,
         }
     }
 
@@ -238,7 +289,114 @@ impl ExecImage {
     /// True if backed by physical 4 KiB frames instead of the kernel heap.
     #[inline]
     pub fn is_paged(&self) -> bool {
-        matches!(self.storage, ExecImageStorage::Paged { .. })
+        matches!(
+            self.storage,
+            ExecImageStorage::Paged { .. } | ExecImageStorage::SharedPaged(_)
+        )
+    }
+
+    /// Return the precomputed hash of the leading `EXEC_HASH_WINDOW`
+    /// bytes when backed by an immutable cached executable image.
+    #[inline]
+    pub fn cached_prefix_hash(&self) -> Option<u64> {
+        match &self.storage {
+            ExecImageStorage::SharedPaged(shared) => Some(shared.prefix_hash),
+            _ => None,
+        }
+    }
+
+    /// Promote a `Paged` image into an immutable `SharedPaged` image tracked in
+    /// `PAGE_REF_COUNT` (initial refcount 1 per frame) so VFS can cache it and
+    /// `elf_loader` can map read-only ELF segments zero-copy via `BIT_10`.
+    ///
+    /// Returns `Ok(shared)` on success, `Err(Some(self))` if the image was left
+    /// unshared (e.g. small `Heap` image or refcount table busy), or `Err(None)`
+    /// on fatal allocation failure after releasing frames.
+    pub fn try_into_shared_cacheable(mut self) -> Result<Self, Option<Self>> {
+        #[cfg(not(any(test, feature = "host_harness")))]
+        {
+            if matches!(self.storage, ExecImageStorage::SharedPaged(_)) {
+                return Ok(self);
+            }
+            if !matches!(self.storage, ExecImageStorage::Paged { .. }) {
+                return Err(Some(self));
+            }
+            let prefix_hash = audit::hash_binary_prefix(self.prefix_slice(PAGE_SIZE), PAGE_SIZE);
+            let setid = self.setid;
+            let (frames, len) = match core::mem::replace(
+                &mut self.storage,
+                ExecImageStorage::Heap(Vec::new()),
+            ) {
+                ExecImageStorage::Paged { frames, len } => (frames, len),
+                _ => unreachable!(),
+            };
+            let mut tracked = 0usize;
+            for &frame in &frames {
+                let phys = frame.start_address().as_u64() as usize;
+                if crate::fork::PAGE_REF_COUNT
+                    .track_shared_frame(phys)
+                    .is_err()
+                {
+                    for &prev in &frames[..tracked] {
+                        let _ = crate::fork::PAGE_REF_COUNT
+                            .release(prev.start_address().as_u64() as usize);
+                    }
+                    self.storage = ExecImageStorage::Paged { frames, len };
+                    return Err(Some(self));
+                }
+                tracked += 1;
+            }
+            match Arc::try_new(SharedExecFrames {
+                frames,
+                len,
+                prefix_hash,
+            }) {
+                Ok(arc) => Ok(Self {
+                    storage: ExecImageStorage::SharedPaged(arc),
+                    setid,
+                }),
+                Err(_) => {
+                    // `SharedExecFrames` was dropped on `Arc::try_new` failure,
+                    // releasing every tracked frame refcount cleanly.
+                    Err(None)
+                }
+            }
+        }
+        #[cfg(any(test, feature = "host_harness"))]
+        {
+            Err(Some(self))
+        }
+    }
+
+    /// Cheaply clone an immutable `SharedPaged` image with a fresh `setid`
+    /// snapshot (`Arc::clone`, zero frame copy). Returns `None` for non-shared images.
+    #[inline]
+    pub fn try_clone_shared_with_setid(&self, setid: ExecSetid) -> Option<Self> {
+        match &self.storage {
+            ExecImageStorage::SharedPaged(shared) => Some(Self {
+                storage: ExecImageStorage::SharedPaged(Arc::clone(shared)),
+                setid,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Borrow the immutable page-aligned frame covering `[offset, offset + PAGE_SIZE)`
+    /// if this image is `SharedPaged` and `offset` is page-aligned within `self.len()`.
+    #[inline]
+    fn borrow_shared_page_frame(&self, offset: usize) -> Option<PhysFrame<Size4KiB>> {
+        if (offset & (PAGE_SIZE - 1)) != 0 {
+            return None;
+        }
+        match &self.storage {
+            ExecImageStorage::SharedPaged(shared) => {
+                if offset.checked_add(PAGE_SIZE)? > shared.len {
+                    return None;
+                }
+                shared.frames.get(offset / PAGE_SIZE).copied()
+            }
+            _ => None,
+        }
     }
 
     /// Zero-copy slice of up to `min(max_len, PAGE_SIZE, self.len())` leading bytes.
@@ -256,6 +414,16 @@ impl ExecImage {
                 let first = frames[0];
                 // SAFETY: frame 0 is owned by `self` for the lifetime of `&self`
                 // and mapped through the direct physical map.
+                unsafe {
+                    core::slice::from_raw_parts(
+                        phys_to_virt(first.start_address()).as_ptr::<u8>(),
+                        want,
+                    )
+                }
+            }
+            ExecImageStorage::SharedPaged(shared) => {
+                let first = shared.frames[0];
+                // SAFETY: frame 0 is pinned by `Arc<SharedExecFrames>` for `&self`.
                 unsafe {
                     core::slice::from_raw_parts(
                         phys_to_virt(first.start_address()).as_ptr::<u8>(),
@@ -282,7 +450,12 @@ impl ExecImage {
                 dst.copy_from_slice(&v[offset..end]);
                 Ok(())
             }
-            ExecImageStorage::Paged { frames, .. } => {
+            ExecImageStorage::Paged { .. } | ExecImageStorage::SharedPaged(_) => {
+                let frames: &[PhysFrame<Size4KiB>] = match &self.storage {
+                    ExecImageStorage::Paged { frames, .. } => frames.as_slice(),
+                    ExecImageStorage::SharedPaged(shared) => shared.frames.as_slice(),
+                    _ => unreachable!(),
+                };
                 let mut pos = offset;
                 let mut written = 0usize;
                 while written < dst.len() {
@@ -290,7 +463,7 @@ impl ExecImage {
                     let page_off = pos % PAGE_SIZE;
                     let copy_len = cmp::min(PAGE_SIZE - page_off, dst.len() - written);
                     let frame = *frames.get(page_idx).ok_or(ElfLoadError::OutOfBounds)?;
-                    // SAFETY: `frame` is owned by `self` and `page_off + copy_len <= PAGE_SIZE`.
+                    // SAFETY: `frame` is owned/pinned by `self` and `page_off + copy_len <= PAGE_SIZE`.
                     unsafe {
                         let src = phys_to_virt(frame.start_address())
                             .as_ptr::<u8>()
@@ -328,7 +501,9 @@ impl ExecImage {
                     v.extend_from_slice(chunk);
                     Ok(())
                 }
-                ExecImageStorage::Paged { .. } => Err(SyscallError::ENOMEM),
+                ExecImageStorage::Paged { .. } | ExecImageStorage::SharedPaged(_) => {
+                    Err(SyscallError::ENOMEM)
+                }
             }
         }
 
@@ -497,6 +672,10 @@ trait ElfImageSource {
     fn base_align_mod8(&self) -> usize {
         0
     }
+    /// Optional zero-copy physical frame borrow for immutable page-cached RO ELF pages.
+    fn borrow_shared_page_frame(&self, _offset: usize) -> Option<PhysFrame<Size4KiB>> {
+        None
+    }
 }
 
 impl ElfImageSource for [u8] {
@@ -530,6 +709,11 @@ impl ElfImageSource for ExecImage {
     #[inline]
     fn read_at(&self, offset: usize, dst: &mut [u8]) -> Result<(), ElfLoadError> {
         ExecImage::read_at(self, offset, dst)
+    }
+
+    #[inline]
+    fn borrow_shared_page_frame(&self, offset: usize) -> Option<PhysFrame<Size4KiB>> {
+        ExecImage::borrow_shared_page_frame(self, offset)
     }
 }
 
@@ -1397,24 +1581,64 @@ fn load_segment_tracked<S: ElfImageSource + ?Sized>(
             for i in 0..page_count {
                 let va = VirtAddr::new((page_base + i * PAGE_SIZE) as u64);
                 let page: Page<Size4KiB> = Page::containing_address(va);
+                let start = if i == 0 { page_offset } else { 0 };
+                let copy_len = cmp::min(PAGE_SIZE - start, remaining_copy);
+
+                // Zero-copy shared read-only mapping for full page-aligned
+                // interior frames backed by an immutable `SharedExecFrames`.
+                #[cfg(not(any(test, feature = "host_harness")))]
+                if !writable && start == 0 && copy_len == PAGE_SIZE {
+                    if let Some(shared_frame) = source.borrow_shared_page_frame(src_off) {
+                        let phys = shared_frame.start_address().as_u64() as usize;
+                        if crate::fork::PAGE_REF_COUNT
+                            .acquire_shared_mapping(phys)
+                            .is_ok()
+                        {
+                            let ro_shared_flags = flags | crate::fork::cow_readonly_flag();
+                            if let Err(e) =
+                                mgr.map_page(page, shared_frame, ro_shared_flags, &mut frame_alloc)
+                            {
+                                let _ = crate::fork::PAGE_REF_COUNT.release(phys);
+                                klog!(
+                                    Debug,
+                                    "ELF loader: map_page FAILED for shared va=0x{:x}: {:?}",
+                                    va.as_u64(),
+                                    e
+                                );
+                                return Err(ElfLoadError::MapFailed);
+                            }
+                            remaining_copy -= PAGE_SIZE;
+                            src_off += PAGE_SIZE;
+                            mapped_in_segment += 1;
+                            continue;
+                        }
+                    }
+                }
 
                 let frame = frame_alloc
                     .allocate_data_frame()
                     .ok_or(ElfLoadError::OutOfMemory)?;
 
-                // Zero and populate the frame via direct physical map before mapping.
+                // Populate the frame via direct physical map before mapping,
+                // zeroing only bytes not overwritten by `source.read_at`.
                 let base = phys_to_virt(frame.start_address()).as_mut_ptr::<u8>();
-                ptr::write_bytes(base, 0, PAGE_SIZE);
-                if remaining_copy > 0 {
-                    let start = if i == 0 { page_offset } else { 0 };
-                    let copy_len = cmp::min(PAGE_SIZE - start, remaining_copy);
+                if copy_len > 0 {
+                    if start > 0 {
+                        ptr::write_bytes(base, 0, start);
+                    }
                     let dst = core::slice::from_raw_parts_mut(base.add(start), copy_len);
                     if let Err(e) = source.read_at(src_off, dst) {
                         frame_alloc.deallocate_frame(frame);
                         return Err(e);
                     }
+                    let tail_start = start + copy_len;
+                    if tail_start < PAGE_SIZE {
+                        ptr::write_bytes(base.add(tail_start), 0, PAGE_SIZE - tail_start);
+                    }
                     remaining_copy -= copy_len;
                     src_off += copy_len;
+                } else {
+                    ptr::write_bytes(base, 0, PAGE_SIZE);
                 }
 
                 if let Err(e) = mgr.map_page(page, frame, flags, &mut frame_alloc) {
@@ -1798,7 +2022,15 @@ fn rollback_all_mappings(tracked: &mut Vec<MappedRange>, cgroup_id: cgroup::Cgro
                     ));
                     match mgr.unmap_page(page) {
                         Ok(unmapped_frame) => {
-                            frame_alloc.deallocate_frame(unmapped_frame);
+                            let phys = unmapped_frame.start_address().as_u64() as usize;
+                            match crate::fork::PAGE_REF_COUNT.release(phys) {
+                                crate::fork::CowPageRelease::Untracked
+                                | crate::fork::CowPageRelease::Last => {
+                                    frame_alloc.deallocate_frame(unmapped_frame);
+                                }
+                                crate::fork::CowPageRelease::Remaining(_)
+                                | crate::fork::CowPageRelease::Invalid => {}
+                            }
                         }
                         Err(e) => {
                             klog!(

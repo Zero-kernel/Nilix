@@ -1268,10 +1268,19 @@ impl crate::process::FileOps for EpollFile {
 
 impl Drop for EpollFile {
     fn drop(&mut self) {
-        if let Some(ep) = crate::epoll::get_epoll_instance(self.epoll_id) {
-            if ep.decrement_refcount() == 0 {
-                crate::epoll::close_epoll_instance(self.epoll_id);
-            }
+        let close = if let Some(ep) = self.cached.take() {
+            let last = ep.decrement_refcount() == 0;
+            drop(ep);
+            last
+        } else if let Some(ep) = crate::epoll::get_epoll_instance(self.epoll_id) {
+            let last = ep.decrement_refcount() == 0;
+            drop(ep);
+            last
+        } else {
+            false
+        };
+        if close {
+            crate::epoll::close_epoll_instance(self.epoll_id);
         }
     }
 }
@@ -1441,14 +1450,19 @@ impl crate::process::FileOps for EventFdFile {
 
 impl Drop for EventFdFile {
     fn drop(&mut self) {
-        if let Some(efd) = self.cached.as_deref() {
-            if efd.decrement_refcount() == 0 {
-                crate::event_fd::close_eventfd(self.eventfd_id);
-            }
+        let close = if let Some(efd) = self.cached.take() {
+            let last = efd.decrement_refcount() == 0;
+            drop(efd);
+            last
         } else if let Some(efd) = crate::event_fd::get_eventfd(self.eventfd_id) {
-            if efd.decrement_refcount() == 0 {
-                crate::event_fd::close_eventfd(self.eventfd_id);
-            }
+            let last = efd.decrement_refcount() == 0;
+            drop(efd);
+            last
+        } else {
+            false
+        };
+        if close {
+            crate::event_fd::close_eventfd(self.eventfd_id);
         }
     }
 }
@@ -1609,10 +1623,19 @@ impl crate::process::FileOps for TimerFdFile {
 
 impl Drop for TimerFdFile {
     fn drop(&mut self) {
-        if let Some(tfd) = crate::event_fd::get_timerfd(self.timerfd_id) {
-            if tfd.decrement_refcount() == 0 {
-                crate::event_fd::close_timerfd(self.timerfd_id);
-            }
+        let close = if let Some(tfd) = self.cached.upgrade() {
+            let last = tfd.decrement_refcount() == 0;
+            drop(tfd);
+            last
+        } else if let Some(tfd) = crate::event_fd::get_timerfd(self.timerfd_id) {
+            let last = tfd.decrement_refcount() == 0;
+            drop(tfd);
+            last
+        } else {
+            false
+        };
+        if close {
+            crate::event_fd::close_timerfd(self.timerfd_id);
         }
     }
 }
@@ -1782,14 +1805,19 @@ impl crate::process::FileOps for SignalFdFile {
 
 impl Drop for SignalFdFile {
     fn drop(&mut self) {
-        if let Some(sfd) = self.cached.as_deref() {
-            if sfd.decrement_refcount() == 0 {
-                crate::event_fd::close_signalfd(self.signalfd_id);
-            }
+        let close = if let Some(sfd) = self.cached.take() {
+            let last = sfd.decrement_refcount() == 0;
+            drop(sfd);
+            last
         } else if let Some(sfd) = crate::event_fd::get_signalfd(self.signalfd_id) {
-            if sfd.decrement_refcount() == 0 {
-                crate::event_fd::close_signalfd(self.signalfd_id);
-            }
+            let last = sfd.decrement_refcount() == 0;
+            drop(sfd);
+            last
+        } else {
+            false
+        };
+        if close {
+            crate::event_fd::close_signalfd(self.signalfd_id);
         }
     }
 }

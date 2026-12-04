@@ -4518,6 +4518,90 @@ impl FdState {
         self.fds_charged_count = next_charged;
         Ok(fd)
     }
+
+    /// True if any currently open (non-reserved) FD in this table references
+    /// the given `(wait_key, write_end)` open file description.
+    #[inline]
+    pub(crate) fn has_fd_with_wait_key(
+        &self,
+        wait_key: crate::wait_key::WaitKey,
+        write_end: bool,
+    ) -> bool {
+        self.fd_table.iter().any(|(&fd, desc)| {
+            if self.fd_is_reserved(fd) {
+                return false;
+            }
+            let arm = desc.poll_arm();
+            arm.wait_key() == Some(wait_key) && arm.is_write_end() == write_end
+        })
+    }
+
+    /// Single-lock fast FD + capability allocation for Tier-1 capability-backed
+    /// descriptors (`epoll`, `eventfd`, `timerfd`, `signalfd`, `pidfd`) without
+    /// taking `Process.lock()` or `FdPublicationReservation`.
+    ///
+    /// Reserves FD slot and map/cloexec capacity BEFORE allocating the
+    /// capability entry so failure at either stage leaves both tables clean.
+    #[inline]
+    pub(crate) fn allocate_fd_with_cap_fast<F>(
+        &mut self,
+        cap_table: &CapTable,
+        cloexec: bool,
+        limit: i32,
+        cap_entry: cap::CapEntry,
+        make_desc: F,
+    ) -> Result<(i32, cap::CapId), SyscallError>
+    where
+        F: FnOnce(cap::CapId) -> FileDescriptor,
+    {
+        if self.charge_cgroup != 0 {
+            return Err(SyscallError::EAGAIN);
+        }
+        let upper = limit.min(MAX_FD);
+        let mut chosen = None;
+        for fd in 0..upper {
+            if !self.fd_is_reserved(fd) && !self.fd_table.contains_key(&fd) {
+                chosen = Some(fd);
+                break;
+            }
+        }
+        let Some(fd) = chosen else {
+            return Err(SyscallError::EMFILE);
+        };
+        let additional = self
+            .pending_fd_reservations()
+            .and_then(|n| n.checked_add(1))
+            .ok_or(SyscallError::ENOMEM)?;
+        self.fd_table
+            .ensure_capacity_for(additional)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        if cloexec && !self.cloexec_fds.contains(&fd) {
+            let cloexec_add = self
+                .pending_cloexec_reservations()
+                .checked_add(1)
+                .ok_or(SyscallError::ENOMEM)?;
+            self.cloexec_fds
+                .ensure_capacity_for(cloexec_add)
+                .map_err(|_| SyscallError::ENOMEM)?;
+        }
+        let next_charged = self
+            .fds_charged_count
+            .checked_add(1)
+            .ok_or(SyscallError::EMFILE)?;
+        let cap_id = cap_table
+            .allocate(cap_entry)
+            .map_err(crate::syscall::cap_error_to_syscall)?;
+        let fd_obj = make_desc(cap_id);
+        if self.fd_table.insert_unique_reserved(fd, fd_obj).is_err() {
+            let _ = cap_table.revoke(cap_id);
+            return Err(SyscallError::EMFILE);
+        }
+        if cloexec && !self.cloexec_fds.contains(&fd) {
+            let _ = self.cloexec_fds.insert_reserved(fd);
+        }
+        self.fds_charged_count = next_charged;
+        Ok((fd, cap_id))
+    }
 }
 
 /// State shared by every task of one thread group. The `Arc`
@@ -6877,15 +6961,7 @@ impl Process {
         wait_key: crate::wait_key::WaitKey,
         write_end: bool,
     ) -> bool {
-        let files = self.files.lock();
-        let found = files.fd_table.iter().any(|(&fd, desc)| {
-            if files.fd_is_reserved(fd) {
-                return false;
-            }
-            let arm = desc.poll_arm();
-            arm.wait_key() == Some(wait_key) && arm.is_write_end() == write_end
-        });
-        found
+        self.files.lock().has_fd_with_wait_key(wait_key, write_end)
     }
 
     /// U.S3-B: decrement the CapEntry refcount carried by `desc` (if any) and

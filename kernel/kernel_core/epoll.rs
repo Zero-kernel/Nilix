@@ -1093,7 +1093,7 @@ pub fn create_epoll_instance() -> Result<Arc<EpollInstance>, SyscallError> {
 pub fn close_epoll_instance(id: u64) {
     let Some(ep) = ({
         let mut table = EPOLL_TABLE.write();
-        let removed = table.remove(&id);
+        let removed = table.remove_retaining_capacity(&id);
         if removed.is_some() {
             let prev = ACTIVE_EPOLL_INSTANCES.fetch_sub(1, Ordering::AcqRel);
             debug_assert!(prev > 0, "ACTIVE_EPOLL_INSTANCES underflow");
@@ -1102,6 +1102,18 @@ pub fn close_epoll_instance(id: u64) {
     }) else {
         return;
     };
+
+    if Arc::strong_count(&ep) == 1 && !crate::wait_key::has_active_waiters() {
+        let empty = {
+            let mut inner = ep.inner.lock();
+            inner.closed = true;
+            inner.watches.is_empty()
+        };
+        if empty && !has_active_instances() {
+            drop(ep);
+            return;
+        }
+    }
 
     let drained_watches = {
         let mut inner = ep.inner.lock();

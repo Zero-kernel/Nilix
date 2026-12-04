@@ -590,6 +590,7 @@ fn finish_open_using(
     }
     truncate_hook(&context.subject, stat.ino, 0).map_err(|_| FsError::PermDenied)?;
     file.inode.truncate(0)?;
+    operations::invalidate_exec_image_cache_ino(stat.ino);
     Ok(true)
 }
 
@@ -1580,6 +1581,21 @@ fn vfs_readdir_legacy_fast_callback(
     user_dst: *mut u8,
 ) -> Option<Result<usize, SyscallError>> {
     // SAFETY: Caller verified `files_ptr != 0` via `FastLeafSlot::verify_seqlock()`.
+    const FAST_WIRE_CAP: usize = 4096;
+    let fast_cap = max_bytes.min(FAST_WIRE_CAP);
+    let mut fast_wire = [core::mem::MaybeUninit::<u8>::uninit(); FAST_WIRE_CAP];
+
+    enum LegacyReaddirPlan {
+        Unshared {
+            written: usize,
+            old_offset: u64,
+        },
+        Shared {
+            inode: Arc<dyn Inode>,
+            shared_offset: crate::traits::SharedFileOffset,
+        },
+    }
+
     let resolved = unsafe {
         kernel_core::process::with_files_ptr_locked(files_ptr, |files| {
             let Some(handle) = files.get_fd_direct(fd) else {
@@ -1597,41 +1613,93 @@ fn vfs_readdir_legacy_fast_callback(
             if !file_handle.is_dir_cached() {
                 return Some(Err(SyscallError::ENOTDIR));
             }
-            Some(Ok((
-                Arc::clone(&file_handle.inode),
-                file_handle.offset.clone(),
-            )))
+            // Fast path for unshared directory descriptions (no fork/dup peer):
+            // serialize directly under `files_ptr` lock with zero `Arc` clone/drop,
+            // and roll back the offset on `EFAULT` (safe because `strong_count == 1`
+            // guarantees no peer shares this offset).
+            if file_handle.offset.is_unshared() {
+                let mut offset_guard = file_handle.offset.lock();
+                let Ok(start_offset) = usize::try_from(*offset_guard) else {
+                    return Some(Err(SyscallError::EOVERFLOW));
+                };
+                let batch_res = file_handle
+                    .inode
+                    .readdir_dirent_legacy_batch(start_offset, &mut fast_wire[..fast_cap])?;
+                let (written, next_offset) = match batch_res {
+                    Ok(v) => v,
+                    Err(e) => return Some(Err(fs_error_to_syscall(e))),
+                };
+                if written == 0 {
+                    return Some(Ok(LegacyReaddirPlan::Unshared {
+                        written: 0,
+                        old_offset: start_offset as u64,
+                    }));
+                }
+                *offset_guard = next_offset as u64;
+                return Some(Ok(LegacyReaddirPlan::Unshared {
+                    written,
+                    old_offset: start_offset as u64,
+                }));
+            }
+            Some(Ok(LegacyReaddirPlan::Shared {
+                inode: Arc::clone(&file_handle.inode),
+                shared_offset: file_handle.offset.clone(),
+            }))
         })
     }?;
-    let (inode, shared_offset) = match resolved {
-        Ok(pair) => pair,
-        Err(e) => return Some(Err(e)),
-    };
-
-    const FAST_WIRE_CAP: usize = 4096;
-    let fast_cap = max_bytes.min(FAST_WIRE_CAP);
-    let mut fast_wire = [core::mem::MaybeUninit::<u8>::uninit(); FAST_WIRE_CAP];
-
-    let mut offset_guard = shared_offset.lock();
-    let Ok(start_offset) = usize::try_from(*offset_guard) else {
-        return Some(Err(SyscallError::EOVERFLOW));
-    };
-    let batch_res = inode.readdir_dirent_legacy_batch(start_offset, &mut fast_wire[..fast_cap])?;
-    let (written, next_offset) = match batch_res {
-        Ok(v) => v,
-        Err(e) => return Some(Err(fs_error_to_syscall(e))),
-    };
-    if written == 0 {
-        return Some(Ok(0));
+    match resolved {
+        Err(e) => Some(Err(e)),
+        Ok(LegacyReaddirPlan::Unshared {
+            written,
+            old_offset,
+        }) => {
+            if written == 0 {
+                return Some(Ok(0));
+            }
+            // SAFETY: `readdir_dirent_legacy_batch` initialized `fast_wire[..written]`.
+            // lint-repr-c-copy: allow (raw initialized linux_dirent wire buffer)
+            let bytes =
+                unsafe { core::slice::from_raw_parts(fast_wire.as_ptr().cast::<u8>(), written) };
+            if kernel_core::usercopy::copy_to_user_safe_on_cpu(cpu, pid, user_dst, bytes).is_err() {
+                unsafe {
+                    kernel_core::process::with_files_ptr_locked(files_ptr, |files| {
+                        if let Some(handle) = files.get_fd_direct(fd) {
+                            handle.try_rollback_read_offset(old_offset);
+                        }
+                    });
+                }
+                return Some(Err(SyscallError::EFAULT));
+            }
+            Some(Ok(written))
+        }
+        Ok(LegacyReaddirPlan::Shared {
+            inode,
+            shared_offset,
+        }) => {
+            let mut offset_guard = shared_offset.lock();
+            let Ok(start_offset) = usize::try_from(*offset_guard) else {
+                return Some(Err(SyscallError::EOVERFLOW));
+            };
+            let batch_res =
+                inode.readdir_dirent_legacy_batch(start_offset, &mut fast_wire[..fast_cap])?;
+            let (written, next_offset) = match batch_res {
+                Ok(v) => v,
+                Err(e) => return Some(Err(fs_error_to_syscall(e))),
+            };
+            if written == 0 {
+                return Some(Ok(0));
+            }
+            // SAFETY: `readdir_dirent_legacy_batch` initialized `fast_wire[..written]`.
+            // lint-repr-c-copy: allow (raw initialized linux_dirent wire buffer)
+            let bytes =
+                unsafe { core::slice::from_raw_parts(fast_wire.as_ptr().cast::<u8>(), written) };
+            if kernel_core::usercopy::copy_to_user_safe_on_cpu(cpu, pid, user_dst, bytes).is_err() {
+                return Some(Err(SyscallError::EFAULT));
+            }
+            *offset_guard = next_offset as u64;
+            Some(Ok(written))
+        }
     }
-    // SAFETY: `readdir_dirent_legacy_batch` initialized `fast_wire[..written]`.
-    // lint-repr-c-copy: allow (raw initialized linux_dirent wire buffer)
-    let bytes = unsafe { core::slice::from_raw_parts(fast_wire.as_ptr().cast::<u8>(), written) };
-    if kernel_core::usercopy::copy_to_user_safe_on_cpu(cpu, pid, user_dst, bytes).is_err() {
-        return Some(Err(SyscallError::EFAULT));
-    }
-    *offset_guard = next_offset as u64;
-    Some(Ok(written))
 }
 
 /// Legacy `getdents(78)` (`struct linux_dirent`) directory reader.
@@ -2008,7 +2076,11 @@ fn vfs_truncate_callback(fd: i32, length: u64) -> Result<(), SyscallError> {
         .ok_or(SyscallError::ESRCH)??;
     let stat = file.inode.stat().map_err(fs_error_to_syscall)?;
     lsm::hook_file_truncate(&context.subject, stat.ino, length).map_err(|_| SyscallError::EPERM)?;
-    file.inode.truncate(length).map_err(fs_error_to_syscall)
+    file.inode
+        .truncate(length)
+        .map_err(fs_error_to_syscall)?;
+    operations::invalidate_exec_image_cache_ino(stat.ino);
+    Ok(())
 }
 
 /// Non-blocking Tier-1 probe for `flock(73)` (never sleeps; returns `None` if contended or slow).

@@ -625,9 +625,15 @@ pub fn create_eventfd(
 }
 
 pub fn close_eventfd(id: u64) {
-    let Some(efd) = EVENTFD_TABLE.write().remove(&id) else {
+    let Some(efd) = EVENTFD_TABLE.write().remove_retaining_capacity(&id) else {
         return;
     };
+    let fast_uncontended =
+        Arc::strong_count(&efd) == 1 && !wait_key::has_active_waiters() && !crate::epoll::has_active_instances();
+    if fast_uncontended {
+        drop(efd);
+        return;
+    }
     {
         let mut g = efd.inner.lock();
         g.closed = true;
@@ -1028,15 +1034,26 @@ pub fn create_timerfd(clockid: i32, nonblock: bool) -> Result<Arc<TimerFdInstanc
 }
 
 pub fn close_timerfd(id: u64) {
-    let Some(tfd) = TIMERFD_TABLE.write().remove(&id) else {
+    let Some(tfd) = TIMERFD_TABLE.write().remove_retaining_capacity(&id) else {
         return;
     };
-    {
+    let was_armed = {
         let mut g = tfd.inner.lock();
+        let armed = g.expiry_mono_ns.is_some();
         g.closed = true;
         g.expiry_mono_ns = None;
+        armed
+    };
+    if was_armed {
+        recompute_next_timerfd_expiry();
     }
-    recompute_next_timerfd_expiry();
+    if Arc::strong_count(&tfd) == 1
+        && !wait_key::has_active_waiters()
+        && !crate::epoll::has_active_instances()
+    {
+        drop(tfd);
+        return;
+    }
     tfd.bump_notify_seq();
     tfd.wait_q.close();
     tfd.wait_q.wake_all();
@@ -1617,7 +1634,7 @@ pub fn create_signalfd(
 pub fn close_signalfd(id: u64) {
     let Some(sfd) = ({
         let mut table = SIGNALFD_TABLE.write();
-        let removed = table.remove(&id);
+        let removed = table.remove_retaining_capacity(&id);
         if removed.is_some() {
             let prev = ACTIVE_SIGNALFDS.fetch_sub(1, Ordering::AcqRel);
             debug_assert!(prev > 0, "ACTIVE_SIGNALFDS underflow");
@@ -1626,6 +1643,13 @@ pub fn close_signalfd(id: u64) {
     }) else {
         return;
     };
+    if Arc::strong_count(&sfd) == 1
+        && !wait_key::has_active_waiters()
+        && !crate::epoll::has_active_instances()
+    {
+        drop(sfd);
+        return;
+    }
     sfd.closed.store(true, Ordering::Release);
     sfd.bump_notify_seq();
     sfd.wait_q.close();
@@ -1849,7 +1873,7 @@ pub fn create_pidfd(
 }
 
 pub fn close_pidfd(id: u64) {
-    let removed = { PIDFD_TABLE.write().remove(&id) };
+    let removed = { PIDFD_TABLE.write().remove_retaining_capacity(&id) };
     drop(removed);
 }
 

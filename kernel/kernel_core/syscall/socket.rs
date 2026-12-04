@@ -4428,7 +4428,7 @@ fn resolve_socket_meta_fd(
         None => {
             let cpu = cpu_local::current_cpu_id();
             let pid = crate::process::current_pid_on_cpu(cpu).ok_or(SyscallError::ESRCH)?;
-            let fast = if !want_lsm {
+            let fast = if !want_lsm || lsm::is_permissive_noop() {
                 crate::process::with_current_files_and_cap_locked_on_cpu(
                     cpu,
                     pid,

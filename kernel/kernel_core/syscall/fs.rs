@@ -5731,6 +5731,8 @@ pub(super) fn sys_copy_file_range_fast_on_cpu(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sys_splice_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
     files_ptr: usize,
     fd_in: i32,
     off_in_ptr: *mut i64,
@@ -5750,11 +5752,17 @@ pub(super) fn sys_splice_fast_on_cpu(
     {
         return None;
     }
-    let off_in = match read_user_opt_offset(off_in_ptr) {
-        Ok(Some(v)) => v,
-        Ok(None) => return None,
-        Err(e) => return Some(Err(e)),
-    };
+    let mut off_raw = [0u8; 8];
+    if crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut off_raw, off_in_ptr as *const u8)
+        .is_err()
+    {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    let off_signed = i64::from_ne_bytes(off_raw);
+    if off_signed < 0 {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    let off_in = off_signed as u64;
     let mut stack = [core::mem::MaybeUninit::<u8>::uninit(); 4096];
     let step = unsafe {
         crate::process::with_files_ptr_locked(files_ptr, |files| {
@@ -5781,8 +5789,20 @@ pub(super) fn sys_splice_fast_on_cpu(
             if pipe_id != 0 && crate::epoll::has_active_instances() {
                 crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::Pipe(pipe_id));
             }
-            if let Err(e) = write_user_offset(off_in_ptr, off_in.saturating_add(written as u64)) {
-                return Some(Err(e));
+            let next_off = off_in.saturating_add(written as u64);
+            if next_off > i64::MAX as u64 {
+                return Some(Err(SyscallError::EOVERFLOW));
+            }
+            let next_bytes = (next_off as i64).to_ne_bytes();
+            if crate::usercopy::copy_to_user_safe_on_cpu(
+                cpu,
+                pid,
+                off_in_ptr as *mut u8,
+                &next_bytes,
+            )
+            .is_err()
+            {
+                return Some(Err(SyscallError::EFAULT));
             }
             Some(Ok(written))
         }
@@ -5846,7 +5866,10 @@ pub(super) fn sys_tee_fast_on_cpu(
 /// Fast-leaf `vmsplice(fd, iov, nr_segs, flags)` (278) for `1..=8` iovecs
 /// totaling `<= 4 KiB` written into a pipe without heap allocations.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn sys_vmsplice_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
     files_ptr: usize,
     fd: i32,
     iov_ptr: *const u8,
@@ -5866,7 +5889,7 @@ pub(super) fn sys_vmsplice_fast_on_cpu(
     let mut off = 0usize;
     if nr_segs == 1 {
         let mut raw_iov = [0u8; 16];
-        if copy_from_user(&mut raw_iov, iov_ptr).is_err() {
+        if crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut raw_iov, iov_ptr).is_err() {
             return None;
         }
         let base = usize::from_ne_bytes(raw_iov[0..8].try_into().unwrap());
@@ -5875,7 +5898,13 @@ pub(super) fn sys_vmsplice_fast_on_cpu(
             return None;
         }
         if len > 0 {
-            if crate::usercopy::copy_from_user_uninit(&mut stack[..len], base as *const u8).is_err()
+            if crate::usercopy::copy_from_user_uninit_on_cpu(
+                cpu,
+                pid,
+                &mut stack[..len],
+                base as *const u8,
+            )
+            .is_err()
             {
                 return None;
             }
@@ -5883,7 +5912,14 @@ pub(super) fn sys_vmsplice_fast_on_cpu(
         }
     } else {
         let mut raw_iovs = [0u8; 8 * 16];
-        if copy_from_user(&mut raw_iovs[..nr_segs * 16], iov_ptr).is_err() {
+        if crate::usercopy::copy_from_user_safe_on_cpu(
+            cpu,
+            pid,
+            &mut raw_iovs[..nr_segs * 16],
+            iov_ptr,
+        )
+        .is_err()
+        {
             return None;
         }
         for i in 0..nr_segs {
@@ -5894,8 +5930,13 @@ pub(super) fn sys_vmsplice_fast_on_cpu(
                 return None;
             }
             if len > 0 {
-                if crate::usercopy::copy_from_user_uninit(&mut stack[off..next], base as *const u8)
-                    .is_err()
+                if crate::usercopy::copy_from_user_uninit_on_cpu(
+                    cpu,
+                    pid,
+                    &mut stack[off..next],
+                    base as *const u8,
+                )
+                .is_err()
                 {
                     return None;
                 }
@@ -6660,11 +6701,14 @@ pub(super) fn sys_fstatfs(fd: i32, buf: *mut u8) -> SyscallResult {
 }
 
 /// Fast-leaf `close(fd)` using the per-CPU `FilesTable -> CapTable` path for
-/// both cap-free and cap-bearing FDs when no epoll instances are active.
+/// both cap-free and cap-bearing FDs, including when epoll instances are active
+/// (checking `poll_arm().wait_key()` and `files.has_fd_with_wait_key` directly
+/// under `files_ptr` without taking `Process.lock()`).
 #[inline(never)]
 pub(super) fn sys_close_fast_on_cpu(
     cpu: usize,
     pid: ProcessId,
+    tgid: ProcessId,
     fd: i32,
     files_ptr: usize,
     cap_ptr: usize,
@@ -6673,16 +6717,37 @@ pub(super) fn sys_close_fast_on_cpu(
         return Some(Err(SyscallError::EBADF));
     }
     let epoll_active = crate::epoll::has_active_instances();
-    if !epoll_active && files_ptr != 0 && cap_ptr != 0 {
+    if files_ptr != 0 && cap_ptr != 0 {
         let fast_res = unsafe {
             crate::process::with_files_and_cap_ptrs_locked(
                 files_ptr,
                 cap_ptr,
-                |files, cap_table| files.remove_fd_fast(fd, cap_table),
+                |files, cap_table| {
+                    let removed = files.remove_fd_fast(fd, cap_table)?;
+                    let detach = if epoll_active {
+                        let arm = removed.poll_arm();
+                        if let Some(wk) = arm.wait_key() {
+                            let write_end = arm.is_write_end();
+                            if !files.has_fd_with_wait_key(wk, write_end) {
+                                Some((wk, write_end))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    Ok((removed, detach))
+                },
             )
         };
         return match fast_res {
-            Ok(removed) => {
+            Ok((removed, detach_info)) => {
+                if let Some((wk, write_end)) = detach_info {
+                    crate::epoll::detach_watches_for_closed_fd(tgid, wk, write_end);
+                }
                 drop(removed);
                 Some(Ok(0))
             }
@@ -9095,7 +9160,9 @@ pub(super) fn sys_fchdir_fast_on_cpu(
 }
 
 #[inline(never)]
-pub(super) fn sys_ustat_fast(
+pub(super) fn sys_ustat_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
     dev: u32,
     ubuf: *mut u8,
     euid: u32,
@@ -9115,7 +9182,11 @@ pub(super) fn sys_ustat_fast(
             let free_blocks = (st.f_bfree.min(i32::MAX as u64)) as i32;
             raw[0..4].copy_from_slice(&free_blocks.to_ne_bytes());
             raw[8..16].copy_from_slice(&st.f_ffree.to_ne_bytes());
-            Some(copy_to_user(ubuf, &raw).map(|()| 0))
+            Some(
+                crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, ubuf, &raw)
+                    .map(|()| 0)
+                    .map_err(|_| SyscallError::EFAULT),
+            )
         }
         Ok(None) => None,
         Err(e) => Some(Err(e)),
