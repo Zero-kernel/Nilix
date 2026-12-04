@@ -4530,6 +4530,105 @@ fn resolve_socket_meta_fd(
     }
 }
 
+/// Fast-leaf `getsockname(51)` using pre-verified `(files_ptr, cap_ptr, net_ns_id)`
+/// and `on_cpu` usercopy (skips `resolve_socket_meta_fd` + redundant CPU/PID lookups).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_getsockname_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    files_ptr: usize,
+    cap_ptr: usize,
+    net_ns_id: cap::NamespaceId,
+    fd: i32,
+    addr: *mut SockAddrIn,
+    addrlen: *mut u32,
+) -> Option<SyscallResult> {
+    if files_ptr == 0 || cap_ptr == 0 || fd < 0 || addr.is_null() || addrlen.is_null() {
+        return None;
+    }
+    let resolved = unsafe {
+        crate::process::with_files_and_cap_ptrs_locked(files_ptr, cap_ptr, |files, cap_table| {
+            let Some(fd_obj) = files.get_fd_direct(fd) else {
+                return Some(Err(SyscallError::EBADF));
+            };
+            let any = fd_obj.as_any();
+            let Some(sock_file) = any.downcast_ref::<SocketFile>() else {
+                return None;
+            };
+            let cap_id = sock_file.cap_id_val();
+            let socket_id = sock_file.socket_id;
+            let cap_ok = cap_table
+                .with_entry(cap_id, |entry| match &entry.object {
+                    cap::CapObject::Socket(ref h) if h.socket_id == socket_id => Ok(()),
+                    _ => Err(SyscallError::ENOTSOCK),
+                })
+                .map_err(cap_error_to_syscall);
+            match cap_ok {
+                Ok(Ok(())) => Some(Ok(socket_id)),
+                Ok(Err(e)) | Err(e) => Some(Err(e)),
+            }
+        })
+    }?;
+    let socket_id = match resolved {
+        Ok(id) => id,
+        Err(e) => return Some(Err(e)),
+    };
+    let Some(socket) = net::socket_table().get(socket_id) else {
+        return Some(Err(SyscallError::EBADF));
+    };
+    if socket.net_ns_id != net_ns_id {
+        return Some(Err(SyscallError::EACCES));
+    }
+    if socket.domain == net::SocketDomain::Inet6 {
+        return None;
+    }
+    let mut len_bytes = [0u8; 4];
+    if crate::usercopy::copy_from_user_safe_on_cpu(
+        cpu,
+        pid,
+        &mut len_bytes,
+        addrlen as *const u8,
+    )
+    .is_err()
+    {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    let provided_len = u32::from_ne_bytes(len_bytes);
+    if (provided_len as i32) < 0 {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    let ip = socket.local_ip().unwrap_or([0, 0, 0, 0]);
+    let port = socket.local_port().unwrap_or(0);
+    let out = SockAddrIn::from_addr(ip, port);
+    // lint-repr-c-copy: allow (no-padding: SockAddrIn {u16,u16,[u8;4],[u8;8]} = 16 bytes)
+    let addr_bytes = unsafe {
+        core::slice::from_raw_parts(
+            &out as *const SockAddrIn as *const u8,
+            core::mem::size_of::<SockAddrIn>(),
+        )
+    };
+    let copy_len = (provided_len as usize).min(addr_bytes.len());
+    if copy_len > 0
+        && crate::usercopy::copy_to_user_safe_on_cpu(
+            cpu,
+            pid,
+            addr as *mut u8,
+            &addr_bytes[..copy_len],
+        )
+        .is_err()
+    {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    let actual_len = (addr_bytes.len() as u32).to_ne_bytes();
+    if crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, addrlen as *mut u8, &actual_len)
+        .is_err()
+    {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    Some(Ok(0))
+}
+
 /// sys_getsockname - Get local address bound to a socket (syscall 51).
 pub(super) fn sys_getsockname(
     fd: i32,

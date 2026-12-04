@@ -561,6 +561,28 @@ unsafe fn call_copy_small(dst: *mut u8, src: *const u8, len: usize) -> u32 {
 }
 
 #[inline(always)]
+unsafe fn call_copy_bytes(dst: *mut u8, src: *const u8, len: usize) -> usize {
+    #[cfg(target_os = "none")]
+    {
+        let rem: usize;
+        core::arch::asm!(
+            "call {f}",
+            f = sym __zero_os_usercopy_copy_bytes,
+            inout("rdi") dst => _,
+            inout("rsi") src => _,
+            inout("rdx") len => _,
+            lateout("rax") rem,
+            out("rcx") _,
+        );
+        rem
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        __zero_os_usercopy_copy_bytes(dst, src, len)
+    }
+}
+
+#[inline(always)]
 unsafe fn call_get_u64(dst: *mut u64, src: *const u64) -> u32 {
     #[cfg(target_os = "none")]
     {
@@ -2221,6 +2243,125 @@ pub fn copy_to_user_u32_triple_on_cpu(
         return Err(());
     }
     Ok(())
+}
+
+/// Scatter-copy `src` across validated user `iovs` (`(base, len)`) under ONE
+/// `UserCopyScope` (`1× STAC` + `1× CLAC`), updating per-CPU fault range per
+/// segment for exact `#PF` attribution. Intended for `<= 4096` total bytes.
+#[inline]
+pub fn copy_to_user_iov_on_cpu(
+    cpu_id: usize,
+    pid: usize,
+    iovs: &[(usize, usize)],
+    src: &[u8],
+) -> Result<(), ()> {
+    let total = src.len();
+    if total == 0 {
+        return Ok(());
+    }
+    let mut first_nonempty: Option<(usize, usize)> = None;
+    let mut rem_check = total;
+    for &(base, len) in iovs {
+        if rem_check == 0 {
+            break;
+        }
+        if len == 0 {
+            continue;
+        }
+        let take = len.min(rem_check);
+        if !validate_user_range(base, take) {
+            return Err(());
+        }
+        if first_nonempty.is_none() {
+            first_nonempty = Some((base, take));
+        }
+        rem_check -= take;
+    }
+    let Some((first_base, first_len)) = first_nonempty else {
+        return Ok(());
+    };
+    let scope =
+        UserCopyScope::enter_fast_on_cpu(cpu_id, pid, first_base, first_len, false).ok_or(())?;
+    let mut off = 0usize;
+    let mut is_first = true;
+    for &(base, len) in iovs {
+        if off >= total {
+            break;
+        }
+        if len == 0 {
+            continue;
+        }
+        let take = len.min(total - off);
+        if !is_first {
+            scope.set_range(base, take);
+        }
+        is_first = false;
+        let seg = &src[off..off + take];
+        if take <= USERCOPY_SMALL_FAST_MAX {
+            if unsafe { call_copy_small(base as *mut u8, seg.as_ptr(), take) } != 0 {
+                return Err(());
+            }
+        } else if unsafe { call_copy_bytes(base as *mut u8, seg.as_ptr(), take) } != 0 {
+            return Err(());
+        }
+        off += take;
+    }
+    Ok(())
+}
+
+/// Gather-copy validated user `iovs` (`(base, len)`) into uninitialized kernel
+/// buffer `dst` under ONE `UserCopyScope` (`1× STAC` + `1× CLAC`), updating
+/// per-CPU fault range per segment. Returns total bytes copied (`<= dst.len()`).
+#[inline]
+pub fn copy_from_user_iov_uninit_on_cpu(
+    cpu_id: usize,
+    pid: usize,
+    dst: &mut [core::mem::MaybeUninit<u8>],
+    iovs: &[(usize, usize)],
+) -> Result<usize, ()> {
+    let cap = dst.len();
+    let mut first_nonempty: Option<(usize, usize)> = None;
+    let mut total = 0usize;
+    for &(base, len) in iovs {
+        if len == 0 {
+            continue;
+        }
+        let next = total.checked_add(len).ok_or(())?;
+        if next > cap || !validate_user_range(base, len) {
+            return Err(());
+        }
+        if first_nonempty.is_none() {
+            first_nonempty = Some((base, len));
+        }
+        total = next;
+    }
+    let Some((first_base, first_len)) = first_nonempty else {
+        return Ok(0);
+    };
+    let scope =
+        UserCopyScope::enter_fast_on_cpu(cpu_id, pid, first_base, first_len, false).ok_or(())?;
+    let dst_ptr = dst.as_mut_ptr().cast::<u8>();
+    let mut off = 0usize;
+    let mut is_first = true;
+    for &(base, len) in iovs {
+        if len == 0 {
+            continue;
+        }
+        if !is_first {
+            scope.set_range(base, len);
+        }
+        is_first = false;
+        let out_ptr = unsafe { dst_ptr.add(off) };
+        if len <= USERCOPY_SMALL_FAST_MAX {
+            if unsafe { call_copy_small(out_ptr, base as *const u8, len) } != 0 {
+                return Err(());
+            }
+        } else if unsafe { call_copy_bytes(out_ptr, base as *const u8, len) } != 0 {
+            return Err(());
+        }
+        off += len;
+    }
+    Ok(off)
 }
 
 pub fn copy_to_user_u32_triple(

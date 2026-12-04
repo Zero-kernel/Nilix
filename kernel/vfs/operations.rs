@@ -2206,6 +2206,25 @@ impl Vfs {
         let Some(table) = self.root_mount_table.get() else {
             return Ok(None);
         };
+        // Fast path for root `"/"` (`ustat` / `statfs("/")`): read root mount's
+        // `statfs()` directly under `table.view.read()` with zero `Arc` clones
+        // and no `topology::read()` or path walk when the root is volatile in-memory.
+        if name == "/" {
+            let view = table.view.read();
+            if kernel_core::process::syscall_slow_event_seq() != event_seq {
+                return Ok(None);
+            }
+            if let Some(root_id) = view.root {
+                if let Some(mount) = view.mounts.get(&root_id) {
+                    if mount.fs.is_volatile_noop_fsync() {
+                        mount.clear_expire_mark();
+                        let mut stat = mount.fs.statfs()?;
+                        stat.f_flags |= mount.statfs_flags();
+                        return Ok(Some(stat));
+                    }
+                }
+            }
+        }
         let resolved = {
             let _topology = topology::read();
             let view = table.view.read();

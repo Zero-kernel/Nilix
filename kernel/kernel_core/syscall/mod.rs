@@ -563,6 +563,7 @@ const TIER0_TAG: [u8; TIER0_TABLE_LEN] = {
     t[300] = 29;
     t[301] = 30;
     t[323] = 31;
+    t[201] = 46; // time(NULL) -> realtime_ns / 1e9
     t[330] = 32;
     t[334] = 33;
     t[430] = 34;
@@ -782,6 +783,7 @@ pub fn try_dispatch_tier0_leaf(syscall_num: u64, arg0: u64, arg1: u64, arg2: u64
         }
         44 if (arg0 as i32) < 0 => SyscallError::EBADF.as_i64(),
         45 if arg0 == 0 && arg1 == 0 && (arg2 as u32) == 1 => LANDLOCK_ABI_VERSION as i64,
+        46 if arg0 == 0 => (crate::time::realtime_ns() / 1_000_000_000) as i64,
         _ => return None,
     };
     // Post-check: `IF=0` on bare-metal Tier-0 prevents local IRQ interleaving;
@@ -880,13 +882,21 @@ fn tier1_epoll_pwait2_fast(
 
 #[cfg(not(feature = "kcov"))]
 #[inline(never)]
-fn tier1_futex_wake_v2_fast(uaddr: usize, mask: u64, nr: i32) -> Option<SyscallResult> {
+fn tier1_futex_wake_v2_fast(
+    cpu: usize,
+    pid: ProcessId,
+    uaddr: usize,
+    mask: u64,
+    nr: i32,
+) -> Option<SyscallResult> {
     if nr < 0 || mask == 0 || mask > u32::MAX as u64 || uaddr == 0 || (uaddr & 3) != 0 {
         return Some(Err(SyscallError::EINVAL));
     }
     let mut value_bytes = [0u8; 4];
-    if let Err(e) = copy_from_user(&mut value_bytes, uaddr as *const u8) {
-        return Some(Err(e));
+    if crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut value_bytes, uaddr as *const u8)
+        .is_err()
+    {
+        return Some(Err(SyscallError::EFAULT));
     }
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     if !futex_has_active_buckets() {
@@ -898,7 +908,13 @@ fn tier1_futex_wake_v2_fast(uaddr: usize, mask: u64, nr: i32) -> Option<SyscallR
 
 #[cfg(not(feature = "kcov"))]
 #[inline(never)]
-fn tier1_futex_wait_v2_fast(uaddr: usize, val: u64, mask: u64) -> Option<SyscallResult> {
+fn tier1_futex_wait_v2_fast(
+    cpu: usize,
+    pid: ProcessId,
+    uaddr: usize,
+    val: u64,
+    mask: u64,
+) -> Option<SyscallResult> {
     if mask == 0
         || mask > u32::MAX as u64
         || val > u32::MAX as u64
@@ -908,8 +924,10 @@ fn tier1_futex_wait_v2_fast(uaddr: usize, val: u64, mask: u64) -> Option<Syscall
         return Some(Err(SyscallError::EINVAL));
     }
     let mut value_bytes = [0u8; 4];
-    if let Err(e) = copy_from_user(&mut value_bytes, uaddr as *const u8) {
-        return Some(Err(e));
+    if crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut value_bytes, uaddr as *const u8)
+        .is_err()
+    {
+        return Some(Err(SyscallError::EFAULT));
     }
     if u32::from_ne_bytes(value_bytes) != val as u32 {
         Some(Err(SyscallError::EAGAIN))
@@ -920,12 +938,16 @@ fn tier1_futex_wait_v2_fast(uaddr: usize, val: u64, mask: u64) -> Option<Syscall
 
 #[cfg(not(feature = "kcov"))]
 #[inline(never)]
-fn tier1_futex_waitv_fast(waiters_ptr: *const u8) -> Option<SyscallResult> {
+fn tier1_futex_waitv_fast(
+    cpu: usize,
+    pid: ProcessId,
+    waiters_ptr: *const u8,
+) -> Option<SyscallResult> {
     if waiters_ptr.is_null() {
         return Some(Err(SyscallError::EFAULT));
     }
     let mut raw = [0u8; 24];
-    if crate::usercopy::copy_from_user_safe(&mut raw, waiters_ptr).is_err() {
+    if crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut raw, waiters_ptr).is_err() {
         return Some(Err(SyscallError::EFAULT));
     }
     let val = u64::from_ne_bytes(raw[0..8].try_into().unwrap());
@@ -941,8 +963,10 @@ fn tier1_futex_waitv_fast(waiters_ptr: *const u8) -> Option<SyscallResult> {
         return None;
     }
     let mut value_bytes = [0u8; 4];
-    if let Err(e) = copy_from_user(&mut value_bytes, uaddr as *const u8) {
-        return Some(Err(e));
+    if crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut value_bytes, uaddr as *const u8)
+        .is_err()
+    {
+        return Some(Err(SyscallError::EFAULT));
     }
     if u32::from_ne_bytes(value_bytes) != val as u32 {
         Some(Err(SyscallError::EAGAIN))
@@ -953,12 +977,16 @@ fn tier1_futex_waitv_fast(waiters_ptr: *const u8) -> Option<SyscallResult> {
 
 #[cfg(not(feature = "kcov"))]
 #[inline(never)]
-fn tier1_futex_requeue_v2_fast(waiters_ptr: *const u8) -> Option<SyscallResult> {
+fn tier1_futex_requeue_v2_fast(
+    cpu: usize,
+    pid: ProcessId,
+    waiters_ptr: *const u8,
+) -> Option<SyscallResult> {
     if waiters_ptr.is_null() {
         return Some(Err(SyscallError::EFAULT));
     }
     let mut raw = [0u8; 48];
-    if crate::usercopy::copy_from_user_safe(&mut raw, waiters_ptr).is_err() {
+    if crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut raw, waiters_ptr).is_err() {
         return Some(Err(SyscallError::EFAULT));
     }
     let val0 = u64::from_ne_bytes(raw[0..8].try_into().unwrap());
@@ -981,8 +1009,10 @@ fn tier1_futex_requeue_v2_fast(waiters_ptr: *const u8) -> Option<SyscallResult> 
         return None;
     }
     let mut value_bytes = [0u8; 4];
-    if let Err(e) = copy_from_user(&mut value_bytes, uaddr0 as *const u8) {
-        return Some(Err(e));
+    if crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut value_bytes, uaddr0 as *const u8)
+        .is_err()
+    {
+        return Some(Err(SyscallError::EFAULT));
     }
     if u32::from_ne_bytes(value_bytes) != val0 as u32 {
         Some(Err(SyscallError::EAGAIN))
@@ -1015,7 +1045,7 @@ const TIER1_BITMAP: [u64; 8] = {
         246, 247, 248, 249, 250, 251, 252, 253, 257, 258, 260, 261, 262, 263, 264, 265, 267, 268,
         269, 270, 271, 272, 273, 274, 275, 276, 277, 278, 279, 280, 281, 282, 283, 284, 285, 286,
         287, 289, 290, 291, 292, 293, 294, 295, 296, 297, 298, 299, 300, 301, 302, 303, 304, 306, 307, 308,
-        309, 310, 311, 312, 313, 314, 315, 317, 318, 320, 321, 323, 324, 326, 327, 328, 329, 330,
+        309, 310, 311, 312, 313, 314, 315, 316, 317, 318, 320, 321, 323, 324, 326, 327, 328, 329, 330,
         331, 332, 333, 334, 336, 424, 426, 427, 428, 429, 430, 431, 432, 433, 434, 436, 437, 438,
         439, 441, 442, 443, 444, 445, 446, 447, 448, 449, 450, 451, 452, 453, 454, 455, 456, 457, 458,
         459, 460, 461, 462, 463, 464, 465, 466, 467, 468, 469, 470, 471, 472,
@@ -1637,7 +1667,27 @@ fn try_dispatch_tier1_leaf(
                 ),
             }
         }
-        51 => sys_getsockname(arg0 as i32, arg1 as *mut SockAddrIn, arg2 as *mut u32, None),
+        51 => {
+            let files_ptr = slot.files_table_ptr();
+            let cap_ptr = slot.cap_table_ptr();
+            let net_ns_id = cap::NamespaceId::new(slot.net_ns_id());
+            if !slot.verify_seqlock() {
+                return None;
+            }
+            match sys_getsockname_fast_on_cpu(
+                cpu,
+                pid,
+                files_ptr,
+                cap_ptr,
+                net_ns_id,
+                arg0 as i32,
+                arg1 as *mut SockAddrIn,
+                arg2 as *mut u32,
+            ) {
+                Some(r) => r,
+                None => sys_getsockname(arg0 as i32, arg1 as *mut SockAddrIn, arg2 as *mut u32, None),
+            }
+        }
         54 => sys_setsockopt(
             arg0 as i32,
             arg1 as i32,
@@ -1995,6 +2045,29 @@ fn try_dispatch_tier1_leaf(
                 None => return None,
             }
         }
+        316 if (arg0 as i32) == AT_FDCWD
+            && (arg2 as i32) == AT_FDCWD
+            && (arg4 == 0 || arg4 == 1) =>
+        {
+            if !slot.root_abs_fast() {
+                return None;
+            }
+            let euid_egid = slot.euid_egid();
+            if !slot.verify_seqlock() {
+                return None;
+            }
+            match sys_rename_abs_fast(
+                arg1 as *const u8,
+                arg3 as *const u8,
+                arg4 == 1,
+                euid_egid as u32,
+                (euid_egid >> 32) as u32,
+                slot.event_seq,
+            ) {
+                Some(r) => r,
+                None => return None,
+            }
+        }
         83 => {
             if !slot.root_abs_fast() {
                 return None;
@@ -2294,8 +2367,13 @@ fn try_dispatch_tier1_leaf(
                     Err(SyscallError::EINVAL)
                 } else {
                     let mut value_bytes = [0u8; 4];
-                    match copy_from_user(&mut value_bytes, uaddr as *const u8) {
-                        Err(e) => Err(e),
+                    match crate::usercopy::copy_from_user_safe_on_cpu(
+                        cpu,
+                        pid,
+                        &mut value_bytes,
+                        uaddr as *const u8,
+                    ) {
+                        Err(()) => Err(SyscallError::EFAULT),
                         Ok(()) => {
                             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
                             if !futex_has_active_buckets() {
@@ -2323,8 +2401,13 @@ fn try_dispatch_tier1_leaf(
                     Err(SyscallError::EINVAL)
                 } else {
                     let mut value_bytes = [0u8; 4];
-                    match copy_from_user(&mut value_bytes, uaddr as *const u8) {
-                        Err(e) => Err(e),
+                    match crate::usercopy::copy_from_user_safe_on_cpu(
+                        cpu,
+                        pid,
+                        &mut value_bytes,
+                        uaddr as *const u8,
+                    ) {
+                        Err(()) => Err(SyscallError::EFAULT),
                         Ok(()) => {
                             let cur = u32::from_ne_bytes(value_bytes);
                             if cur != arg2 as u32 {
@@ -2564,6 +2647,8 @@ fn try_dispatch_tier1_leaf(
                 return None;
             }
             match sys_sendfile_fast_on_cpu(
+                cpu,
+                pid,
                 files_ptr,
                 arg0 as i32,
                 arg1 as i32,
@@ -2580,6 +2665,8 @@ fn try_dispatch_tier1_leaf(
                 return None;
             }
             match sys_copy_file_range_fast_on_cpu(
+                cpu,
+                pid,
                 files_ptr,
                 arg0 as i32,
                 arg1 as *mut i64,
@@ -2946,7 +3033,17 @@ fn try_dispatch_tier1_leaf(
                 sys_sched_getattr(arg0 as i32, arg1 as *mut u8, arg2 as u32, arg3 as u32)
             }
         }
-        201 => sys_time(arg0 as *mut i64),
+        201 => {
+            let secs = (crate::time::realtime_ns() / 1_000_000_000) as i64;
+            if arg0 != 0 {
+                let bytes = secs.to_ne_bytes();
+                crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, arg0 as *mut u8, &bytes)
+                    .map(|()| secs as usize)
+                    .map_err(|_| SyscallError::EFAULT)
+            } else {
+                Ok(secs as usize)
+            }
+        }
         135 => match sys_personality_fast_on_cpu(cpu, pid, arg0) {
             Some(r) => r,
             None => sys_personality(arg0),
@@ -3103,25 +3200,25 @@ fn try_dispatch_tier1_leaf(
         }
         // Futex2 non-blocking fast paths (empty buckets / immediate EAGAIN)
         454 if (arg3 as u32) == (2 | 128) || (arg3 as u32) == 2 => {
-            match tier1_futex_wake_v2_fast(arg0 as usize, arg1, arg2 as i32) {
+            match tier1_futex_wake_v2_fast(cpu, pid, arg0 as usize, arg1, arg2 as i32) {
                 Some(r) => r,
                 None => return None,
             }
         }
         455 if arg4 == 0 && ((arg3 as u32) == (2 | 128) || (arg3 as u32) == 2) => {
-            match tier1_futex_wait_v2_fast(arg0 as usize, arg1, arg2) {
+            match tier1_futex_wait_v2_fast(cpu, pid, arg0 as usize, arg1, arg2) {
                 Some(r) => r,
                 None => return None,
             }
         }
         449 if arg1 == 1 && arg2 == 0 && arg3 == 0 => {
-            match tier1_futex_waitv_fast(arg0 as *const u8) {
+            match tier1_futex_waitv_fast(cpu, pid, arg0 as *const u8) {
                 Some(r) => r,
                 None => return None,
             }
         }
         456 if arg1 == 0 && (arg2 as i32) >= 0 && (arg3 as i32) >= 0 => {
-            match tier1_futex_requeue_v2_fast(arg0 as *const u8) {
+            match tier1_futex_requeue_v2_fast(cpu, pid, arg0 as *const u8) {
                 Some(r) => r,
                 None => return None,
             }
@@ -3137,6 +3234,9 @@ fn try_dispatch_tier1_leaf(
             if !slot.is_root_user_ns() {
                 return None;
             }
+            let Some(ipc_ns_id) = slot.ipc_ns_id() else {
+                return None;
+            };
             let euid_egid = slot.euid_egid();
             let (cap_eff, _, _) = slot.caps();
             if !slot.verify_seqlock() {
@@ -3145,6 +3245,7 @@ fn try_dispatch_tier1_leaf(
             match sys_shmctl_fast_on_cpu(
                 cpu,
                 pid,
+                ipc_ns_id,
                 euid_egid as u32,
                 (euid_egid >> 32) as u32,
                 (cap_eff & (1u64 << 15)) != 0,
@@ -3161,14 +3262,16 @@ fn try_dispatch_tier1_leaf(
             if !slot.is_root_user_ns() {
                 return None;
             }
+            let Some(ipc_ns_id) = slot.ipc_ns_id() else {
+                return None;
+            };
             let euid_egid = slot.euid_egid();
             let (cap_eff, _, _) = slot.caps();
             if !slot.verify_seqlock() {
                 return None;
             }
             match sys_semget_fast_on_cpu(
-                cpu,
-                pid,
+                ipc_ns_id,
                 euid_egid as u32,
                 (euid_egid >> 32) as u32,
                 (cap_eff & (1u64 << 15)) != 0,
@@ -3215,6 +3318,9 @@ fn try_dispatch_tier1_leaf(
             if !slot.is_root_user_ns() {
                 return None;
             }
+            let Some(ipc_ns_id) = slot.ipc_ns_id() else {
+                return None;
+            };
             let tgid = slot.tgid() as usize;
             let euid_egid = slot.euid_egid();
             let (cap_eff, _, _) = slot.caps();
@@ -3222,8 +3328,7 @@ fn try_dispatch_tier1_leaf(
                 return None;
             }
             match sys_semctl_fast_on_cpu(
-                cpu,
-                pid,
+                ipc_ns_id,
                 tgid,
                 euid_egid as u32,
                 (euid_egid >> 32) as u32,
@@ -3242,14 +3347,16 @@ fn try_dispatch_tier1_leaf(
             if !slot.is_root_user_ns() {
                 return None;
             }
+            let Some(ipc_ns_id) = slot.ipc_ns_id() else {
+                return None;
+            };
             let euid_egid = slot.euid_egid();
             let (cap_eff, _, _) = slot.caps();
             if !slot.verify_seqlock() {
                 return None;
             }
             match sys_msgget_fast_on_cpu(
-                cpu,
-                pid,
+                ipc_ns_id,
                 euid_egid as u32,
                 (euid_egid >> 32) as u32,
                 (cap_eff & (1u64 << 15)) != 0,
@@ -3317,6 +3424,9 @@ fn try_dispatch_tier1_leaf(
             if !slot.is_root_user_ns() {
                 return None;
             }
+            let Some(ipc_ns_id) = slot.ipc_ns_id() else {
+                return None;
+            };
             let euid_egid = slot.euid_egid();
             let (cap_eff, _, _) = slot.caps();
             if !slot.verify_seqlock() {
@@ -3325,6 +3435,7 @@ fn try_dispatch_tier1_leaf(
             match sys_msgctl_fast_on_cpu(
                 cpu,
                 pid,
+                ipc_ns_id,
                 euid_egid as u32,
                 (euid_egid >> 32) as u32,
                 (cap_eff & (1u64 << 15)) != 0,
@@ -3397,30 +3508,39 @@ fn try_dispatch_tier1_leaf(
             Some(r) => r,
             None => sys_set_mempolicy(arg0 as i32, arg1 as *const u64, arg2 as usize),
         },
-        239 => match sys_get_mempolicy_fast_on_cpu(
-            cpu,
-            pid,
-            arg0 as *mut i32,
-            arg1 as *mut u64,
-            arg2 as usize,
-            arg3 as usize,
-            arg4,
-        ) {
-            Some(r) => r,
-            None => sys_get_mempolicy(
+        239 => {
+            let cached_policy = slot.numa_mempolicy();
+            if !slot.verify_seqlock() {
+                return None;
+            }
+            match sys_get_mempolicy_fast_on_cpu(
+                cpu,
+                pid,
+                cached_policy,
                 arg0 as *mut i32,
                 arg1 as *mut u64,
                 arg2 as usize,
                 arg3 as usize,
                 arg4,
-            ),
-        },
+            ) {
+                Some(r) => r,
+                None => sys_get_mempolicy(
+                    arg0 as *mut i32,
+                    arg1 as *mut u64,
+                    arg2 as usize,
+                    arg3 as usize,
+                    arg4,
+                ),
+            }
+        }
         242 => {
             let files_ptr = slot.files_table_ptr();
             if !slot.verify_seqlock() {
                 return None;
             }
             match sys_mq_timedsend_fast_on_cpu(
+                cpu,
+                pid,
                 files_ptr,
                 arg0 as i32,
                 arg1 as *const u8,
@@ -3438,6 +3558,8 @@ fn try_dispatch_tier1_leaf(
                 return None;
             }
             match sys_mq_timedreceive_fast_on_cpu(
+                cpu,
+                pid,
                 files_ptr,
                 arg0 as i32,
                 arg1 as *mut u8,
@@ -3455,7 +3577,8 @@ fn try_dispatch_tier1_leaf(
             if !slot.verify_seqlock() {
                 return None;
             }
-            match sys_mq_notify_fast_on_cpu(files_ptr, tgid, arg0 as i32, arg1 as *const u8) {
+            match sys_mq_notify_fast_on_cpu(cpu, pid, files_ptr, tgid, arg0 as i32, arg1 as *const u8)
+            {
                 Some(r) => r,
                 None => sys_mq_notify(arg0 as i32, arg1 as *const u8),
             }
@@ -3466,6 +3589,8 @@ fn try_dispatch_tier1_leaf(
                 return None;
             }
             match sys_mq_getsetattr_fast_on_cpu(
+                cpu,
+                pid,
                 files_ptr,
                 arg0 as i32,
                 arg1 as *const u8,
@@ -3856,7 +3981,7 @@ fn try_dispatch_tier1_leaf(
             }
         }
         136 => {
-            if slot.root_abs_fast() {
+            if slot.is_root_user_ns() {
                 let euid_egid = slot.euid_egid();
                 if !slot.verify_seqlock() {
                     return None;

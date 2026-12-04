@@ -419,6 +419,9 @@ impl PipeInner {
         if to_write == 0 {
             return 0;
         }
+        if self.len == 0 {
+            self.read_pos = 0;
+        }
 
         let write_pos = (self.read_pos + self.len) % self.capacity;
         let mut written = 0;
@@ -2704,6 +2707,65 @@ impl FileOps for PipeHandle {
         Some(Ok((written, self.pipe.id() as u64)))
     }
 
+    fn try_write_pipe_from_fn(
+        &self,
+        max_len: usize,
+        fill: &mut dyn FnMut(
+            &mut [core::mem::MaybeUninit<u8>],
+        ) -> Option<Result<usize, SyscallError>>,
+    ) -> Option<Result<(usize, u64), SyscallError>> {
+        if self.end_type != PipeEndType::Write {
+            return Some(Err(SyscallError::EBADF));
+        }
+        if max_len == 0 {
+            return Some(Ok((0, 0)));
+        }
+        if max_len > PIPE_BUF {
+            return None;
+        }
+        let mut inner = self.pipe.inner.lock();
+        if self.pipe.readers.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        if inner.space() < max_len {
+            if self.is_nonblock() {
+                return Some(Err(SyscallError::EAGAIN));
+            }
+            return None;
+        }
+        if self.pipe.read_wait.has_waiters() {
+            return None;
+        }
+        if inner.len == 0 {
+            inner.read_pos = 0;
+        }
+        let cap = inner.capacity;
+        let write_pos = (inner.read_pos + inner.len) % cap;
+        if write_pos + max_len > cap {
+            return None;
+        }
+        // SAFETY: `inner.buffer[write_pos..write_pos + max_len]` is valid initialized
+        // backing storage exclusively owned under `inner` lock; exposing it as
+        // `&mut [MaybeUninit<u8>]` lets `fill` write directly without staging.
+        let dst = unsafe {
+            core::slice::from_raw_parts_mut(
+                inner.buffer.as_mut_ptr().add(write_pos) as *mut core::mem::MaybeUninit<u8>,
+                max_len,
+            )
+        };
+        let n = match fill(dst)? {
+            Ok(n) => n.min(max_len),
+            Err(e) => return Some(Err(e)),
+        };
+        inner.len += n;
+        if n > 0 {
+            inner.ever_written = true;
+        }
+        self.pipe.readable_len.store(inner.len, Ordering::Release);
+        drop(inner);
+        Some(Ok((n, self.pipe.id() as u64)))
+    }
+
     fn try_peek_pipe_fast_uninit(
         &self,
         dst: &mut [core::mem::MaybeUninit<u8>],
@@ -2714,7 +2776,9 @@ impl FileOps for PipeHandle {
         if dst.is_empty() {
             return Some(Ok(0));
         }
-        let inner = self.pipe.inner.lock();
+        // Use `try_lock` so callers holding a peer pipe lock (`tee` zero-copy)
+        // never risk AB-BA deadlock and cleanly fall back to staged copy.
+        let inner = self.pipe.inner.try_lock()?;
         if inner.len == 0 {
             if self.pipe.writers.load(Ordering::Acquire) == 0 {
                 return Some(Ok(0));

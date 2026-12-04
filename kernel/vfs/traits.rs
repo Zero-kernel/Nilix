@@ -2778,18 +2778,18 @@ impl FileOps for FileHandle {
         if fs_ptr == 0 || !lsm::is_permissive_noop() || self.flags.is_path() {
             return None;
         }
-        let stat = match self.inode.stat() {
-            Ok(s) => s,
-            Err(e) => return Some(Err(SyscallError::from(e))),
-        };
-        if !stat.mode.is_dir() {
+        if !self.is_dir_cached() {
             return Some(Err(SyscallError::ENOTDIR));
         }
         if euid != 0 {
-            let perm = stat.mode.perm;
-            let allowed = if euid == stat.uid {
+            let dac = match self.inode.dac_meta() {
+                Ok(d) => d,
+                Err(e) => return Some(Err(SyscallError::from(e))),
+            };
+            let perm = dac.perm;
+            let allowed = if euid == dac.uid {
                 (perm & 0o100) != 0
-            } else if egid == stat.gid {
+            } else if egid == dac.gid {
                 (perm & 0o010) != 0
             } else {
                 (perm & 0o001) != 0

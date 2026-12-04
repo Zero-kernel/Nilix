@@ -1499,13 +1499,15 @@ pub(super) fn sys_sendto_unix_fast_on_cpu(
             Some(0),
             |off, dst| {
                 let src = unsafe { buf.add(off) };
-                copy_from_user(dst, src)
+                crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, dst, src)
+                    .map_err(|_| SyscallError::EFAULT)
             },
         ),
         UnixSockType::Dgram => {
             unix_socket::send_unix_dgram_direct(&sock, len, Some(0), |off, dst| {
                 let src = unsafe { buf.add(off) };
-                copy_from_user(dst, src)
+                crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, dst, src)
+                    .map_err(|_| SyscallError::EFAULT)
             })
         }
         UnixSockType::SeqPacket => return None,
@@ -1577,13 +1579,15 @@ pub(super) fn sys_recvfrom_unix_fast_on_cpu(
         UnixSockType::Stream if len > 0 => {
             unix_socket::recv_unix_stream_fast(&sock, len, Some(0), |off, slice| {
                 let dst = unsafe { buf.add(off) };
-                copy_to_user(dst, slice)
+                crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, dst, slice)
+                    .map_err(|_| SyscallError::EFAULT)
             })
         }
         UnixSockType::Dgram => {
             unix_socket::recv_unix_dgram_fast(&sock, len, Some(0), |off, slice| {
                 let dst = unsafe { buf.add(off) };
-                copy_to_user(dst, slice)
+                crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, dst, slice)
+                    .map_err(|_| SyscallError::EFAULT)
             })
         }
         _ => return None,

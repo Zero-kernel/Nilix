@@ -2233,8 +2233,13 @@ pub(super) fn sys_sched_setattr_self_fast_on_cpu(
     }
     let mut buf = [0u8; SCHED_ATTR_SIZE_VER1];
     // Read minimum v0 struct (48B) in one shot; fall back if larger than v1 or invalid.
-    if crate::usercopy::copy_from_user_safe(&mut buf[..SCHED_ATTR_SIZE_VER0], attr_ptr as *const u8)
-        .is_err()
+    if crate::usercopy::copy_from_user_safe_on_cpu(
+        cpu,
+        pid,
+        &mut buf[..SCHED_ATTR_SIZE_VER0],
+        attr_ptr as *const u8,
+    )
+    .is_err()
     {
         return Some(Err(SyscallError::EFAULT));
     }
@@ -2249,14 +2254,17 @@ pub(super) fn sys_sched_setattr_self_fast_on_cpu(
         return None;
     }
     if user_size > SCHED_ATTR_SIZE_VER0 {
-        let extra = user_size - SCHED_ATTR_SIZE_VER0;
         let ptr = (attr_ptr as usize).checked_add(SCHED_ATTR_SIZE_VER0)? as *const u8;
-        if crate::usercopy::copy_from_user_safe(&mut buf[SCHED_ATTR_SIZE_VER0..user_size], ptr)
-            .is_err()
+        if crate::usercopy::copy_from_user_safe_on_cpu(
+            cpu,
+            pid,
+            &mut buf[SCHED_ATTR_SIZE_VER0..user_size],
+            ptr,
+        )
+        .is_err()
         {
             return Some(Err(SyscallError::EFAULT));
         }
-        let _ = extra;
     }
 
     let rd_u32 = |o: usize| u32::from_ne_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);

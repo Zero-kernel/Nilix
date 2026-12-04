@@ -766,6 +766,44 @@ static SEM_TABLE: RwLock<AdmittedMap<i32, Arc<SemArray>>> =
 static SEM_KEYS: RwLock<AdmittedMap<(u64, i32), i32>> =
     RwLock::new(AdmittedMap::new(HeapClass::CoreProcess));
 
+const SYSV_RECYCLE_CAP: usize = 4;
+static SEM_RECYCLE_POOL: Mutex<[Option<(usize, Arc<SemArray>)>; SYSV_RECYCLE_CAP]> =
+    Mutex::new([const { None }; SYSV_RECYCLE_CAP]);
+static MSG_RECYCLE_POOL: Mutex<[Option<(usize, Arc<SysvMsgQueue>)>; SYSV_RECYCLE_CAP]> =
+    Mutex::new([const { None }; SYSV_RECYCLE_CAP]);
+
+#[inline]
+fn try_pop_recycled_sysv<T>(
+    pool: &Mutex<[Option<(usize, Arc<T>)>; SYSV_RECYCLE_CAP]>,
+) -> Option<Arc<T>> {
+    let owner_key = mm::heap_admission::current_owner_key();
+    let mut g = pool.try_lock()?;
+    for slot in g.iter_mut() {
+        if slot.as_ref().is_some_and(|(k, _)| *k == owner_key) {
+            return slot.take().map(|(_, a)| a);
+        }
+    }
+    None
+}
+
+#[inline]
+fn recycle_or_drop_sysv<T>(
+    pool: &Mutex<[Option<(usize, Arc<T>)>; SYSV_RECYCLE_CAP]>,
+    inst: Arc<T>,
+) {
+    let owner_key = mm::heap_admission::current_owner_key();
+    let mut leftover = Some(inst);
+    if let Some(mut g) = pool.try_lock() {
+        for slot in g.iter_mut() {
+            if slot.is_none() {
+                *slot = leftover.take().map(|a| (owner_key, a));
+                break;
+            }
+        }
+    }
+    drop(leftover);
+}
+
 /// `SEM_UNDO` ledger keyed by `(tgid, semid, sem_num) -> semadj`.
 /// Fast-path atomic skips any lock acquisition on process exit when unused.
 static SEM_UNDO_ACTIVE: AtomicUsize = AtomicUsize::new(0);
@@ -821,44 +859,86 @@ pub fn sem_get(
     if nsems <= 0 {
         return Err(SyscallError::EINVAL);
     }
-    let mut sems: AdmittedVec<SemEntry> = AdmittedVec::new(HeapClass::CoreProcess);
-    sems.try_reserve(nsems as usize)
-        .map_err(|_| SyscallError::ENOMEM)?;
-    for _ in 0..nsems {
-        sems.try_push(SemEntry::default())
-            .map_err(|_| SyscallError::ENOMEM)?;
-    }
-
     let id = next_i32_id(&NEXT_SEM_ID)?;
-    let bytes = arc_charge_bytes::<SemArray>().map_err(|_| SyscallError::ENOMEM)?;
-    let charge = try_reserve_heap(HeapClass::CoreProcess, bytes)
-        .map_err(|_| SyscallError::ENOMEM)?
-        .commit()
-        .map_err(|_| SyscallError::ENOMEM)?;
     let now = now_unix_sec();
-    let arr = Arc::try_new(SemArray {
-        id,
-        wait_q: net::WaitQueue::new(HeapClass::CoreProcess),
-        inner: Mutex::new(SemInner {
-            ipc_ns_id,
-            perm: IpcPerm {
-                key,
-                uid: euid,
-                gid: egid,
-                cuid: euid,
-                cgid: egid,
-                mode: mode_bits,
-                seq: id as u16,
-                ..Default::default()
-            },
-            otime: 0,
-            ctime: now,
-            sems,
-            removed: false,
-        }),
-        _arc_charge: charge,
-    })
-    .map_err(|_| SyscallError::ENOMEM)?;
+    let new_perm = IpcPerm {
+        key,
+        uid: euid,
+        gid: egid,
+        cuid: euid,
+        cgid: egid,
+        mode: mode_bits,
+        seq: id as u16,
+        ..Default::default()
+    };
+    let arr = if let Some(mut reused) = try_pop_recycled_sysv(&SEM_RECYCLE_POOL) {
+        if let Some(inst) = Arc::get_mut(&mut reused) {
+            inst.id = id;
+            let inner = inst.inner.get_mut();
+            inner.ipc_ns_id = ipc_ns_id;
+            inner.perm = new_perm;
+            inner.otime = 0;
+            inner.ctime = now;
+            inner.removed = false;
+            inner.sems.clear();
+            let mut ok = inner.sems.try_reserve(nsems as usize).is_ok();
+            if ok {
+                for _ in 0..nsems {
+                    if inner.sems.try_push(SemEntry::default()).is_err() {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                reused
+            } else {
+                drop(reused);
+                return Err(SyscallError::ENOMEM);
+            }
+        } else {
+            drop(reused);
+            return Err(SyscallError::ENOMEM);
+        }
+    } else {
+        let mut sems: AdmittedVec<SemEntry> = AdmittedVec::new(HeapClass::CoreProcess);
+        sems.try_reserve(nsems as usize)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        for _ in 0..nsems {
+            sems.try_push(SemEntry::default())
+                .map_err(|_| SyscallError::ENOMEM)?;
+        }
+        let bytes = arc_charge_bytes::<SemArray>().map_err(|_| SyscallError::ENOMEM)?;
+        let charge = try_reserve_heap(HeapClass::CoreProcess, bytes)
+            .map_err(|_| SyscallError::ENOMEM)?
+            .commit()
+            .map_err(|_| SyscallError::ENOMEM)?;
+        Arc::try_new(SemArray {
+            id,
+            wait_q: net::WaitQueue::new(HeapClass::CoreProcess),
+            inner: Mutex::new(SemInner {
+                ipc_ns_id,
+                perm: new_perm,
+                otime: 0,
+                ctime: now,
+                sems,
+                removed: false,
+            }),
+            _arc_charge: charge,
+        })
+        .map_err(|_| SyscallError::ENOMEM)?
+    };
+
+    if key == IPC_PRIVATE {
+        let mut table = SEM_TABLE.write();
+        if table.len() >= SEM_MAX_ARRAYS {
+            return Err(SyscallError::ENOSPC);
+        }
+        table
+            .try_insert(id, arr)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        return Ok(id);
+    }
 
     let mut table = SEM_TABLE.write();
     let mut keys = SEM_KEYS.write();
@@ -1351,25 +1431,36 @@ pub fn sem_ctl_rmid(
     euid: u32,
     has_cap_sys_admin: bool,
 ) -> Result<(), SyscallError> {
-    let arr = {
+    let (arr, recycle_ok) = {
         let mut table = SEM_TABLE.write();
-        let mut keys = SEM_KEYS.write();
-        let arr = table.get(&semid).cloned().ok_or(SyscallError::EINVAL)?;
-        let mut inner = arr.inner.lock();
-        if inner.ipc_ns_id != ipc_ns_id {
-            return Err(SyscallError::EINVAL);
+        let (arr_key, cap_ok) = {
+            let arr_ref = table.get(&semid).ok_or(SyscallError::EINVAL)?;
+            let mut inner = arr_ref.inner.lock();
+            if inner.ipc_ns_id != ipc_ns_id {
+                return Err(SyscallError::EINVAL);
+            }
+            check_ipc_owner(&inner.perm, euid, has_cap_sys_admin)?;
+            let k = inner.perm.key;
+            inner.removed = true;
+            let small_cap = inner.sems.capacity() <= 8;
+            (k, small_cap)
+        };
+        if arr_key != IPC_PRIVATE {
+            let mut keys = SEM_KEYS.write();
+            if keys.get(&(ipc_ns_id, arr_key)) == Some(&semid) {
+                keys.remove_retaining_capacity(&(ipc_ns_id, arr_key));
+            }
         }
-        check_ipc_owner(&inner.perm, euid, has_cap_sys_admin)?;
-        if inner.perm.key != IPC_PRIVATE && keys.get(&(ipc_ns_id, inner.perm.key)) == Some(&semid) {
-            keys.remove_retaining_capacity(&(ipc_ns_id, inner.perm.key));
-        }
-        inner.removed = true;
-        drop(inner);
-        table.remove_retaining_capacity(&semid);
-        arr
+        let arr = table
+            .remove_retaining_capacity(&semid)
+            .ok_or(SyscallError::EINVAL)?;
+        (arr, cap_ok)
     };
     if Arc::strong_count(&arr) > 1 {
         arr.wait_q.wake_all();
+    } else if recycle_ok && SEM_UNDO_ACTIVE.load(Ordering::Relaxed) == 0 {
+        recycle_or_drop_sysv(&SEM_RECYCLE_POOL, arr);
+        return Ok(());
     }
     // Purge any SEM_UNDO entries targeting this removed semid.
     if SEM_UNDO_ACTIVE.load(Ordering::Relaxed) != 0 {
@@ -1766,41 +1857,74 @@ pub fn msg_get(
     }
 
     let id = next_i32_id(&NEXT_MSG_ID)?;
-    let bytes = arc_charge_bytes::<SysvMsgQueue>().map_err(|_| SyscallError::ENOMEM)?;
-    let charge = try_reserve_heap(HeapClass::CoreProcess, bytes)
-        .map_err(|_| SyscallError::ENOMEM)?
-        .commit()
-        .map_err(|_| SyscallError::ENOMEM)?;
     let now = now_unix_sec();
-    let q = Arc::try_new(SysvMsgQueue {
-        id,
-        rx_wait: net::WaitQueue::new(HeapClass::CoreProcess),
-        tx_wait: net::WaitQueue::new(HeapClass::CoreProcess),
-        inner: Mutex::new(MsgQueueInner {
-            ipc_ns_id,
-            perm: IpcPerm {
-                key,
-                uid: euid,
-                gid: egid,
-                cuid: euid,
-                cgid: egid,
-                mode: mode_bits,
-                seq: id as u16,
-                ..Default::default()
-            },
-            stime: 0,
-            rtime: 0,
-            ctime: now,
-            cbytes: 0,
-            qbytes: MSG_DEFAULT_QBYTES,
-            lspid: 0,
-            lrpid: 0,
-            msgs: AdmittedVec::new(HeapClass::CoreProcess),
-            removed: false,
-        }),
-        _arc_charge: charge,
-    })
-    .map_err(|_| SyscallError::ENOMEM)?;
+    let new_perm = IpcPerm {
+        key,
+        uid: euid,
+        gid: egid,
+        cuid: euid,
+        cgid: egid,
+        mode: mode_bits,
+        seq: id as u16,
+        ..Default::default()
+    };
+    let q = if let Some(mut reused) = try_pop_recycled_sysv(&MSG_RECYCLE_POOL) {
+        if let Some(inst) = Arc::get_mut(&mut reused) {
+            inst.id = id;
+            let inner = inst.inner.get_mut();
+            inner.ipc_ns_id = ipc_ns_id;
+            inner.perm = new_perm;
+            inner.stime = 0;
+            inner.rtime = 0;
+            inner.ctime = now;
+            inner.cbytes = 0;
+            inner.qbytes = MSG_DEFAULT_QBYTES;
+            inner.lspid = 0;
+            inner.lrpid = 0;
+            inner.removed = false;
+            reused
+        } else {
+            drop(reused);
+            return Err(SyscallError::ENOMEM);
+        }
+    } else {
+        let bytes = arc_charge_bytes::<SysvMsgQueue>().map_err(|_| SyscallError::ENOMEM)?;
+        let charge = try_reserve_heap(HeapClass::CoreProcess, bytes)
+            .map_err(|_| SyscallError::ENOMEM)?
+            .commit()
+            .map_err(|_| SyscallError::ENOMEM)?;
+        Arc::try_new(SysvMsgQueue {
+            id,
+            rx_wait: net::WaitQueue::new(HeapClass::CoreProcess),
+            tx_wait: net::WaitQueue::new(HeapClass::CoreProcess),
+            inner: Mutex::new(MsgQueueInner {
+                ipc_ns_id,
+                perm: new_perm,
+                stime: 0,
+                rtime: 0,
+                ctime: now,
+                cbytes: 0,
+                qbytes: MSG_DEFAULT_QBYTES,
+                lspid: 0,
+                lrpid: 0,
+                msgs: AdmittedVec::new(HeapClass::CoreProcess),
+                removed: false,
+            }),
+            _arc_charge: charge,
+        })
+        .map_err(|_| SyscallError::ENOMEM)?
+    };
+
+    if key == IPC_PRIVATE {
+        let mut table = MSG_TABLE.write();
+        if table.len() >= MSG_MAX_QUEUES {
+            return Err(SyscallError::ENOSPC);
+        }
+        table
+            .try_insert(id, q)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        return Ok(id);
+    }
 
     let mut table = MSG_TABLE.write();
     let mut keys = MSG_KEYS.write();
@@ -2298,26 +2422,36 @@ pub fn msg_ctl_rmid(
     euid: u32,
     has_cap_sys_admin: bool,
 ) -> Result<(), SyscallError> {
-    let q = {
+    let (q, recycle_ok) = {
         let mut table = MSG_TABLE.write();
-        let mut keys = MSG_KEYS.write();
-        let q = table.get(&msqid).cloned().ok_or(SyscallError::EINVAL)?;
-        let mut inner = q.inner.lock();
-        if inner.ipc_ns_id != ipc_ns_id {
-            return Err(SyscallError::EINVAL);
+        let (q_key, empty_ok) = {
+            let q_ref = table.get(&msqid).ok_or(SyscallError::EINVAL)?;
+            let mut inner = q_ref.inner.lock();
+            if inner.ipc_ns_id != ipc_ns_id {
+                return Err(SyscallError::EINVAL);
+            }
+            check_ipc_owner(&inner.perm, euid, has_cap_sys_admin)?;
+            let k = inner.perm.key;
+            inner.removed = true;
+            let ok = inner.msgs.is_empty() && inner.msgs.capacity() == 0;
+            (k, ok)
+        };
+        if q_key != IPC_PRIVATE {
+            let mut keys = MSG_KEYS.write();
+            if keys.get(&(ipc_ns_id, q_key)) == Some(&msqid) {
+                keys.remove_retaining_capacity(&(ipc_ns_id, q_key));
+            }
         }
-        check_ipc_owner(&inner.perm, euid, has_cap_sys_admin)?;
-        if inner.perm.key != IPC_PRIVATE && keys.get(&(ipc_ns_id, inner.perm.key)) == Some(&msqid) {
-            keys.remove_retaining_capacity(&(ipc_ns_id, inner.perm.key));
-        }
-        inner.removed = true;
-        drop(inner);
-        table.remove_retaining_capacity(&msqid);
-        q
+        let q = table
+            .remove_retaining_capacity(&msqid)
+            .ok_or(SyscallError::EINVAL)?;
+        (q, empty_ok)
     };
     if Arc::strong_count(&q) > 1 {
         q.rx_wait.wake_all();
         q.tx_wait.wake_all();
+    } else if recycle_ok {
+        recycle_or_drop_sysv(&MSG_RECYCLE_POOL, q);
     }
     Ok(())
 }

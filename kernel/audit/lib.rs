@@ -2517,12 +2517,12 @@ const MAX_AUDIT_CPUS: usize = 64;
 /// `FAST_AUDIT_CPUS..MAX_AUDIT_CPUS` retain a 256-slot ring. Hosted unit tests
 /// use 256 slots on CPU 0 to keep test BSS tiny and exercise overflow paths.
 #[cfg(target_os = "none")]
-const FAST_AUDIT_CPUS: usize = 8;
+const FAST_AUDIT_CPUS: usize = 4;
 #[cfg(not(target_os = "none"))]
 const FAST_AUDIT_CPUS: usize = 1;
 
 #[cfg(target_os = "none")]
-const FAST_AUDIT_BATCH: usize = 4096;
+const FAST_AUDIT_BATCH: usize = 8192;
 #[cfg(not(target_os = "none"))]
 const FAST_AUDIT_BATCH: usize = 256;
 
@@ -2919,7 +2919,7 @@ pub fn try_background_drain() {
     // so timer IRQs, TLB shootdowns, and `snapshot()`/`export()` never starve.
     const IDLE_POLL_SPINS: usize = 3_000;
     const CONTEND_RETRY_SPINS: usize = 32;
-    const BG_QUANTUM_EVENTS: usize = 128;
+    const BG_QUANTUM_EVENTS: usize = 512;
     let mut idle_spins = 0usize;
     let mut contend_spins = 0usize;
     let mut drained_any = false;
@@ -3050,11 +3050,11 @@ fn drain_all_per_cpu_with_token_bounded(
             // SAFETY: `cur` is strictly inside `[head, observed_tail)` published
             // by CPU `cpu` before `prod_state` Release, synchronized by Acquire
             // above. `AUDIT_RING` guarantees a single consumer.
-            let ev = unsafe { (*ring_ptr.add(cur & mask)).assume_init_read() };
+            let ev = unsafe { (*ring_ptr.add(cur & mask)).assume_init_ref() };
             if ev.accept_seq >= cutoff_seq {
                 break;
             }
-            if ring.push_staged_in_session(&ev, &mut preser, token, sha_scratch, &mut sw_scratch) {
+            if ring.push_staged_in_session(ev, &mut preser, token, sha_scratch, &mut sw_scratch) {
                 used_sha_ni = true;
             }
             cur = cur.wrapping_add(1) & AUDIT_TAIL_MASK;

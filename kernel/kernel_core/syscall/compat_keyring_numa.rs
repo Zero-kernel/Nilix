@@ -1015,9 +1015,14 @@ pub(super) fn sys_set_mempolicy_fast_on_cpu(
     if (pure == 2 || pure == 3) && !has_node0 {
         return Some(Err(SyscallError::EINVAL));
     }
-    crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+    let changed = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+        let prev = proc.numa_mempolicy;
         proc.numa_mempolicy = pure;
+        prev != pure
     })?;
+    if changed {
+        crate::process::bump_syscall_slow_event_seq();
+    }
     Some(Ok(0))
 }
 
@@ -1035,15 +1040,18 @@ pub(super) fn sys_set_mempolicy(mode: i32, nodemask: *const u64, maxnode: usize)
         process.lock().numa_mempolicy = pure;
     })
     .ok_or(SyscallError::ESRCH)?;
+    crate::process::bump_syscall_slow_event_seq();
     Ok(0)
 }
 
-/// Fast-leaf `get_mempolicy(239)` without `PROCESS_TABLE` lookup.
+/// Fast-leaf `get_mempolicy(239)` without `PROCESS_TABLE` lookup (and zero `Process.lock()`
+/// when `MPOL_F_ADDR` is unset, using `cached_policy` from `FastLeafSlot`).
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sys_get_mempolicy_fast_on_cpu(
     cpu: usize,
     pid: ProcessId,
+    cached_policy: u32,
     mode_ptr: *mut i32,
     nodemask_ptr: *mut u64,
     maxnode: usize,
@@ -1064,28 +1072,27 @@ pub(super) fn sys_get_mempolicy_fast_on_cpu(
     if (flags & MPOL_F_ADDR) == 0 && addr != 0 {
         return Some(Err(SyscallError::EINVAL));
     }
-    let (policy, addr_mapped) =
+    let (policy, addr_mapped) = if (flags & MPOL_F_ADDR) != 0 {
         crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
-            if (flags & MPOL_F_ADDR) != 0 {
-                let mm = proc.mm.lock();
-                let found = mm
-                    .mmap_regions
-                    .range(..=addr)
-                    .next_back()
-                    .is_some_and(|(&s, &e)| s.saturating_add(mmap_region_len(e)) > addr);
-                let range_mode = mm
-                    .mbind_policies
-                    .as_slice()
-                    .iter()
-                    .rev()
-                    .find(|&&(s, e, _)| addr >= s && addr < e)
-                    .map(|&(_, _, m)| m)
-                    .unwrap_or(proc.numa_mempolicy);
-                (range_mode, found)
-            } else {
-                (proc.numa_mempolicy, true)
-            }
-        })?;
+            let mm = proc.mm.lock();
+            let found = mm
+                .mmap_regions
+                .range(..=addr)
+                .next_back()
+                .is_some_and(|(&s, &e)| s.saturating_add(mmap_region_len(e)) > addr);
+            let range_mode = mm
+                .mbind_policies
+                .as_slice()
+                .iter()
+                .rev()
+                .find(|&&(s, e, _)| addr >= s && addr < e)
+                .map(|&(_, _, m)| m)
+                .unwrap_or(proc.numa_mempolicy);
+            (range_mode, found)
+        })?
+    } else {
+        (cached_policy, true)
+    };
     if !addr_mapped {
         return Some(Err(SyscallError::EFAULT));
     }
@@ -1095,8 +1102,15 @@ pub(super) fn sys_get_mempolicy_fast_on_cpu(
         } else {
             policy as i32
         };
-        if let Err(e) = copy_to_user(mode_ptr as *mut u8, &out_mode.to_ne_bytes()) {
-            return Some(Err(e));
+        if crate::usercopy::copy_to_user_safe_on_cpu(
+            cpu,
+            pid,
+            mode_ptr as *mut u8,
+            &out_mode.to_ne_bytes(),
+        )
+        .is_err()
+        {
+            return Some(Err(SyscallError::EFAULT));
         }
     }
     if !nodemask_ptr.is_null() && maxnode > 0 {
@@ -1106,8 +1120,10 @@ pub(super) fn sys_get_mempolicy_fast_on_cpu(
         // lint-repr-c-copy: allow (dense [u64; N] nodemask bitset, zero padding)
         let bytes =
             unsafe { core::slice::from_raw_parts(out_words.as_ptr().cast::<u8>(), words * 8) };
-        if let Err(e) = copy_to_user(nodemask_ptr as *mut u8, bytes) {
-            return Some(Err(e));
+        if crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, nodemask_ptr as *mut u8, bytes)
+            .is_err()
+        {
+            return Some(Err(SyscallError::EFAULT));
         }
     }
     Some(Ok(0))

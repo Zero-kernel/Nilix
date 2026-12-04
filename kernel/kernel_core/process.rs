@@ -867,6 +867,17 @@ pub trait FileOps: Send + Sync {
         None
     }
 
+    /// Zero-intermediate-copy pipe write: invokes `fill` directly into the
+    /// pipe's contiguous ring-buffer tail when space permits, eliminating the
+    /// 4 KiB staging buffer copy for `splice`/`tee`.
+    fn try_write_pipe_from_fn(
+        &self,
+        _max_len: usize,
+        _fill: &mut dyn FnMut(&mut [core::mem::MaybeUninit<u8>]) -> Option<Result<usize, SyscallError>>,
+    ) -> Option<Result<(usize, u64), SyscallError>> {
+        None
+    }
+
     /// Leaf-safe non-blocking pipe peek into an uninitialized caller buffer.
     fn try_peek_pipe_fast_uninit(
         &self,
@@ -14032,6 +14043,31 @@ impl FastLeafSlot {
     }
 
     #[inline(always)]
+    pub fn numa_mempolicy(&self) -> u32 {
+        #[cfg(target_os = "none")]
+        {
+            ((self.slot.personality.load(Ordering::Relaxed) >> 32) & 0xff) as u32
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            0
+        }
+    }
+
+    #[inline(always)]
+    pub fn ipc_ns_id(&self) -> Option<u64> {
+        #[cfg(target_os = "none")]
+        {
+            let encoded = self.slot.personality.load(Ordering::Relaxed) >> 40;
+            encoded.checked_sub(1)
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            None
+        }
+    }
+
+    #[inline(always)]
     pub fn slot_event_seq(&self) -> u64 {
         #[cfg(target_os = "none")]
         {
@@ -14623,7 +14659,13 @@ pub fn syscall_entry_prepare(
                     thread_group_ptr: Arc::as_ptr(&proc.thread_group) as usize,
                     net_ns_id: proc.net_ns.id().0,
                     sigactions_non_dfl_mask: proc.sigactions.non_dfl_mask(),
-                    personality: proc.personality as u64,
+                    personality: {
+                        let ipc_id = proc.ipc_ns.id().raw();
+                        let encoded_ipc = ipc_id.checked_add(1).filter(|&v| v < (1u64 << 24)).unwrap_or(0);
+                        (proc.personality as u64)
+                            | (((proc.numa_mempolicy & 0xff) as u64) << 32)
+                            | (encoded_ipc << 40)
+                    },
                 };
                 let is_root_user_ns = proc.user_ns.is_root();
                 let root_abs_fast = is_root_user_ns
