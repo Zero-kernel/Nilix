@@ -3049,7 +3049,7 @@ pub(super) fn kcov_access_error(error: crate::process::KcovAccessError) -> Sysca
 }
 
 #[cfg(all(test, feature = "kcov"))]
-mod r187_kcov_authorization_tests {
+mod kcov_authorization_tests {
     use super::*;
 
     #[test]
@@ -3062,11 +3062,11 @@ mod r187_kcov_authorization_tests {
 }
 
 #[cfg(test)]
-mod n2_7_sysinfo_rusage_priority_tests {
+mod sysinfo_rusage_priority_tests {
     use super::*;
 
     #[test]
-    fn n2_7_abi_struct_layouts_match_linux_x86_64() {
+    fn abi_struct_layouts_match_linux_x86_64() {
         assert_eq!(core::mem::size_of::<Rusage>(), 144);
         assert_eq!(core::mem::size_of::<Tms>(), 32);
         assert_eq!(core::mem::size_of::<SysInfo>(), 112);
@@ -3148,7 +3148,7 @@ mod n2_7_sysinfo_rusage_priority_tests {
     }
 
     #[test]
-    fn n2_7_nice_priority_conversion_and_clamping() {
+    fn nice_priority_conversion_and_clamping() {
         assert_eq!(clamp_nice(-99), -20);
         assert_eq!(clamp_nice(-20), -20);
         assert_eq!(clamp_nice(0), 0);
@@ -3165,7 +3165,7 @@ mod n2_7_sysinfo_rusage_priority_tests {
     }
 
     #[test]
-    fn n2_7_setpriority_permission_rules() {
+    fn setpriority_permission_rules() {
         // Unprivileged caller raising own nice (lowering priority) is allowed.
         assert_eq!(
             check_setpriority_permission(1000, false, Some(1000), Some(1000), 0, 5),
@@ -3189,7 +3189,7 @@ mod n2_7_sysinfo_rusage_priority_tests {
     }
 
     #[test]
-    fn n2_7_ticks_to_timeval_conversion() {
+    fn ticks_to_timeval_conversion() {
         assert_eq!(ticks_to_timeval(0), (0, 0));
         assert_eq!(ticks_to_timeval(1), (0, 1_000));
         assert_eq!(ticks_to_timeval(999), (0, 999_000));
@@ -3198,7 +3198,7 @@ mod n2_7_sysinfo_rusage_priority_tests {
     }
 
     #[test]
-    fn n2_7_invalid_selectors_and_null_pointers_rejected() {
+    fn invalid_selectors_and_null_pointers_rejected() {
         assert_eq!(
             sys_getrusage(42, 0x1000 as *mut u8, None),
             Err(SyscallError::EINVAL)
@@ -3219,7 +3219,7 @@ mod n2_7_sysinfo_rusage_priority_tests {
     }
 
     #[test]
-    fn wave3_sched_policy_priority_and_validation_contract() {
+    fn sched_policy_priority_and_validation_contract() {
         assert_eq!(sys_sched_get_priority_max(SCHED_FIFO as i32), Ok(99));
         assert_eq!(sys_sched_get_priority_min(SCHED_FIFO as i32), Ok(1));
         assert_eq!(sys_sched_get_priority_max(SCHED_RR as i32), Ok(99));

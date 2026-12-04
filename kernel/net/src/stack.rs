@@ -5270,7 +5270,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_51_malformed_transport_never_collapses_into_firewall_denial() {
+    fn malformed_transport_never_collapses_into_firewall_denial() {
         use crate::firewall::{firewall_remove_ns, firewall_table_for_ns, FirewallRule};
 
         // RF186-20 FIX: hosted net tests intentionally register no
@@ -5360,7 +5360,7 @@ mod tests {
 
     #[cfg(feature = "conntrack")]
     #[test]
-    fn rf180_41_reply_encapsulation_is_allocation_free_and_conntrack_is_deferred() {
+    fn reply_encapsulation_is_allocation_free_and_conntrack_is_deferred() {
         use crate::conntrack::{
             conntrack_table, ct_drain_ns, ct_process_tcp, CtProtoState, FlowKey, TcpCtState,
             IPPROTO_TCP,
@@ -5563,7 +5563,7 @@ mod tests {
 
     #[cfg(feature = "conntrack")]
     #[test]
-    fn rf192_3_prepared_rst_retries_a_pending_tracked_flow() {
+    fn prepared_rst_retries_a_pending_tracked_flow() {
         use crate::conntrack::{
             conntrack_table, ct_drain_ns, CtEgressResult, CtProtoState, FlowKey, L4Meta,
             TcpCtState, IPPROTO_TCP,
@@ -5683,7 +5683,7 @@ mod tests {
 
     #[cfg(feature = "conntrack")]
     #[test]
-    fn rf180_41_egress_firewall_drop_does_not_commit_reply_conntrack() {
+    fn egress_firewall_drop_does_not_commit_reply_conntrack() {
         use crate::conntrack::{
             conntrack_table, ct_drain_ns, CtProtoState, FlowKey, TcpCtState, IPPROTO_TCP,
         };
@@ -5853,7 +5853,7 @@ mod tests {
     }
 
     #[test]
-    fn n2_8_select_source_ip_consistency() {
+    fn select_source_ip_consistency() {
         // Explicit non-zero bound IP wins.
         assert_eq!(
             select_source_ip(Some([127, 0, 0, 2]), Ipv4Addr::LOCALHOST, 0),
@@ -5876,7 +5876,7 @@ mod tests {
     }
 
     #[test]
-    fn n2_8_loopback_udp_and_tcp_handshake_delivery() {
+    fn loopback_udp_and_tcp_handshake_delivery() {
         use crate::socket::{BindCharge, SocketLabel};
         use cap::{CapId, NamespaceId};
         use lsm::ProcessCtx;
@@ -6016,7 +6016,7 @@ mod tests {
     }
 
     #[test]
-    fn n4_5_wire_ipv6_icmpv6_ndp_and_loopback_v6_sockets() {
+    fn wire_ipv6_icmpv6_ndp_and_loopback_v6_sockets() {
         use crate::ipv6::{
             build_ndp_neighbor_solicitation, compute_ipv6_upper_checksum, ICMPV6_TYPE_ECHO_REPLY,
             ICMPV6_TYPE_NEIGHBOR_ADVERTISEMENT,

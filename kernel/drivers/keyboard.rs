@@ -578,7 +578,7 @@ mod tests {
     }
 
     #[test]
-    fn r190_3_concurrent_consumer_invalidates_peeked_prefix() {
+    fn concurrent_consumer_invalidates_peeked_prefix() {
         let mut buffer = KeyboardBuffer::new();
         for &ch in b"abc" {
             assert!(buffer.push(ch));

@@ -5622,7 +5622,7 @@ mod getdents_cookie_tests {
     use alloc::vec;
 
     #[test]
-    fn rf180_14_serializes_non_unit_resume_cookies_across_calls() {
+    fn serializes_non_unit_resume_cookies_across_calls() {
         let entries = [
             DirEntry {
                 name: "first".into(),
@@ -8207,11 +8207,11 @@ pub(super) fn sys_getcwd_fast(buf: *mut u8, size: usize) -> Option<SyscallResult
 }
 
 #[cfg(test)]
-mod n2_3_vfs_abi_tests {
+mod vfs_abi_tests {
     use super::*;
 
     #[test]
-    fn n2_3_statx_and_statfs_wire_layouts_match_linux_x86_64() {
+    fn statx_and_statfs_wire_layouts_match_linux_x86_64() {
         let vstat = VfsStat {
             dev: (5 << 8) | 1,
             ino: 42,
@@ -8284,7 +8284,7 @@ mod n2_3_vfs_abi_tests {
     }
 
     #[test]
-    fn n2_3_utime_spec_validation() {
+    fn utime_spec_validation() {
         assert_eq!(parse_utime_spec(0, 0x3fff_fffe), Ok(VfsUtimeSpec::Omit));
         assert_eq!(parse_utime_spec(0, 0x3fff_ffff), Ok(VfsUtimeSpec::Now));
         assert_eq!(
@@ -8302,7 +8302,7 @@ mod n2_3_vfs_abi_tests {
     }
 
     #[test]
-    fn wave1_preadv2_pwritev2_flags_and_offset_decoding() {
+    fn preadv2_pwritev2_flags_and_offset_decoding() {
         assert_eq!(preadv_pos_from_hilo(0, 0), 0);
         assert_eq!(preadv_pos_from_hilo(4096, 0), 4096);
         assert_eq!(preadv_pos_from_hilo(u64::MAX, u64::MAX), -1);
@@ -8315,7 +8315,7 @@ mod n2_3_vfs_abi_tests {
     }
 
     #[test]
-    fn wave2_close_range_overlap_and_splice_validation() {
+    fn close_range_overlap_and_splice_validation() {
         // close_range argument validation
         assert_eq!(validate_close_range_args(3, 10, 0), Ok(Some((3, 10))));
         assert_eq!(

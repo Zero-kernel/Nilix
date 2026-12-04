@@ -979,7 +979,7 @@ pub(super) fn sys_gettimeofday(tv: *mut TimeVal, _tz: usize) -> SyscallResult {
 }
 
 #[cfg(test)]
-mod n2_6b_timer_tests {
+mod timer_tests {
     use super::*;
     use crate::time::{
         advance_expired_timer, cleanup_all_timers_for_process, cleanup_posix_timers_for_exec,
@@ -989,7 +989,7 @@ mod n2_6b_timer_tests {
     };
 
     #[test]
-    fn n2_6b_nanosecond_conversions_and_alarm_rounding() {
+    fn nanosecond_conversions_and_alarm_rounding() {
         let ts = timespec_from_ns(1_795_838_400_123_456_789);
         assert_eq!(ts.tv_sec, 1_795_838_400);
         assert_eq!(ts.tv_nsec, 123_456_789);
@@ -1018,7 +1018,7 @@ mod n2_6b_timer_tests {
     }
 
     #[test]
-    fn n2_6b_clock_resolution_and_abstime_deadline_math() {
+    fn clock_resolution_and_abstime_deadline_math() {
         assert_eq!(crate::time::clock_resolution_ns(true), 1_000_000);
         assert!(crate::time::clock_resolution_ns(false) >= 1);
         assert_eq!(
@@ -1059,7 +1059,7 @@ mod n2_6b_timer_tests {
     }
 
     #[test]
-    fn n2_6b_real_itimer_and_overrun_advancement() {
+    fn real_itimer_and_overrun_advancement() {
         let tgid = 910_001usize;
         cleanup_all_timers_for_process(tgid);
         assert_eq!(get_real_itimer(tgid), (0, 0));
@@ -1084,7 +1084,7 @@ mod n2_6b_timer_tests {
     }
 
     #[test]
-    fn n2_6b_posix_timers_quota_lifecycle_and_exec_cleanup() {
+    fn posix_timers_quota_lifecycle_and_exec_cleanup() {
         let tgid = 910_002usize;
         cleanup_all_timers_for_process(tgid);
 

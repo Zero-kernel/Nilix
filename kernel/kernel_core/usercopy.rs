@@ -2926,7 +2926,7 @@ mod robust_usercopy_tests {
 
     #[test]
     #[cfg(target_os = "linux")]
-    fn ksa002_cmpxchg_mapped_success_and_mismatch() {
+    fn cmpxchg_mapped_success_and_mismatch() {
         let mut word = u32::MAX;
         let observed = unsafe { __zero_os_usercopy_cmpxchg_u32(&mut word, u32::MAX, 17) };
         assert_eq!(observed, u64::from(u32::MAX));
@@ -2940,7 +2940,7 @@ mod robust_usercopy_tests {
     }
 
     #[test]
-    fn td_usercopy_1_nofault_arm_matches_only_the_access_instructions() {
+    fn usercopy_nofault_arm_matches_only_the_access_instructions() {
         let get_u32 = __zero_os_usercopy_get_u32 as *const () as usize;
         let cmpxchg_u32 = __zero_os_usercopy_cmpxchg_u32 as *const () as usize;
         // Bind to assembler labels rather than an assumed instruction length.
@@ -2976,7 +2976,7 @@ mod robust_usercopy_tests {
 
     #[test]
     #[cfg(target_os = "linux")]
-    fn c3_put_u32_writes_only_the_destination_word() {
+    fn put_u32_writes_only_the_destination_word() {
         for value in [0, 0x501, u32::MAX] {
             let mut words = [17u32, !value, 23];
             // SAFETY: the destination is a live, aligned, writable u32.
@@ -2990,7 +2990,7 @@ mod robust_usercopy_tests {
 
     #[test]
     #[cfg(target_os = "linux")]
-    fn c3_put_u32_publishes_whole_words_under_contention() {
+    fn put_u32_publishes_whole_words_under_contention() {
         extern crate std;
         use core::sync::atomic::AtomicU32;
         use std::{sync::Barrier, thread};
@@ -3021,7 +3021,7 @@ mod robust_usercopy_tests {
 
     #[test]
     #[cfg(target_os = "linux")]
-    fn issue109_4_2_copy_bytes_mapped_sizes_and_alignments() {
+    fn copy_bytes_mapped_sizes_and_alignments() {
         let mut src = [0u8; 4096 + 31];
         for (i, byte) in src.iter_mut().enumerate() {
             *byte = ((i * 73) ^ (i >> 3) ^ 0x5A) as u8;
@@ -3055,7 +3055,7 @@ mod robust_usercopy_tests {
     }
 
     #[test]
-    fn issue109_4_2_boot_root_guard_rejects_boot_and_untracked_cr3() {
+    fn boot_root_guard_rejects_boot_and_untracked_cr3() {
         assert!(!is_user_address_space_active(0, 0));
         assert!(!is_user_address_space_active(0, 0x10_0000));
         assert!(!is_user_address_space_active(0x10_0000, 0));
@@ -3069,7 +3069,7 @@ mod robust_usercopy_tests {
     }
 
     #[test]
-    fn issue109_4_2_validate_user_range_rejects_boundaries_and_overflow() {
+    fn validate_user_range_rejects_boundaries_and_overflow() {
         assert!(!validate_user_range(0, 1));
         assert!(!validate_user_range(MMAP_MIN_ADDR - 1, 1));
         assert!(validate_user_range(MMAP_MIN_ADDR, 0));

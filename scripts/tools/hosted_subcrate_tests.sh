@@ -203,17 +203,17 @@ run_suite seccomp 20 0 \
 # test that is invalid in a hosted process. Keep the security-relevant RF186
 # allocator lifecycle pair executable and count-pinned until that legacy test
 # receives an explicit host-harness conversion.
-run_suite cap-rf186 3 10 \
+run_suite cap-backing 3 10 \
     --manifest-path kernel/cap/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness \
-    --lib --locked -- rf186_23_
+    --lib --locked -- cap_backing_
 
 run_suite cap-cloexec 1 12 \
     --manifest-path kernel/cap/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness \
-    --lib --locked -- ksa005_
+    --lib --locked -- cap_cloexec_
 
 # Includes the C3 port-uncharge drain's sequence gate, N2.8 loopback/firewall, N4.5 route/IPv6, and N4.6 firewall/TCP tests.
 run_suite net 154 0 \

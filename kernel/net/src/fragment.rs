@@ -1894,7 +1894,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_41_fragment_hole_growth_failure_is_transactional() {
+    fn fragment_hole_growth_failure_is_transactional() {
         mm::publish_heap_budgets();
         let mut queue = FragmentQueue::new(test_key(1), 1).expect("queue admission");
         queue.fail_next_hole_growth = true;
@@ -1910,7 +1910,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_41_fragment_map_growth_failure_is_transactional() {
+    fn fragment_map_growth_failure_is_transactional() {
         mm::publish_heap_budgets();
         let mut queue = FragmentQueue::new(test_key(2), 1).expect("queue admission");
         queue.fail_next_frag_map_growth = true;
@@ -1927,7 +1927,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_41_fragment_cache_index_admission_failure_publishes_nothing() {
+    fn fragment_cache_index_admission_failure_publishes_nothing() {
         mm::publish_heap_budgets();
         let cache = FragmentCache::new();
         cache.queues.lock().fail_next_growth_for_test();
@@ -1946,7 +1946,7 @@ mod tests {
     }
 
     #[test]
-    fn r188_u16_namespace_transaction_lanes_are_independent() {
+    fn namespace_transaction_lanes_are_independent() {
         let cache = FragmentCache::new();
         let first_ns = 1u64;
         let first_slot = FragmentCache::transaction_slot(first_ns);

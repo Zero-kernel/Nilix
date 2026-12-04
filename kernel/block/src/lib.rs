@@ -1468,7 +1468,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_22_failed_publication_rollback_quarantines_owner() {
+    fn failed_publication_rollback_quarantines_owner() {
         let rollbacks = Arc::new(AtomicUsize::new(0));
         let drops = Arc::new(AtomicUsize::new(0));
         let device: Arc<dyn BlockDevice> = Arc::new(RollbackTestDevice {

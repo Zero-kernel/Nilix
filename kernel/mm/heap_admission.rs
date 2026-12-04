@@ -2087,7 +2087,7 @@ mod tests {
     }
 
     #[test]
-    fn n3_1b_heap_scale_formula_and_runtime_budget_invariants() {
+    fn heap_scale_formula_and_runtime_budget_invariants() {
         use crate::memory::{compute_heap_scale_for_ram, MAX_HEAP_SCALE};
 
         // Verify RAM -> scale mapping from 64 MiB through 64 GiB.

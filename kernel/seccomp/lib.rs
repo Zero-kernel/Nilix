@@ -531,7 +531,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_28_filter_arc_charge_follows_the_complete_control_block_lifetime() {
+    fn filter_arc_charge_follows_the_complete_control_block_lifetime() {
         let mut original = SeccompState::new();
         original
             .add_filter(strict_filter())
@@ -617,7 +617,7 @@ mod tests {
 
     /// R180-2: overlapping JmpEq on the same nr — first Kill must win; fast bit clear.
     #[test]
-    fn r180_2_overlapping_jmpeq_must_not_fast_allow() {
+    fn overlapping_jmpeq_must_not_fast_allow() {
         let x = 42u64;
         let prog = vec![
             SeccompInsn::LdSyscallNr,
@@ -635,7 +635,7 @@ mod tests {
 
     /// R180-2: first-match Allow still fast-paths.
     #[test]
-    fn r180_2_first_allow_wins_fast_path() {
+    fn first_allow_wins_fast_path() {
         let x = 7u64;
         let prog = vec![
             SeccompInsn::LdSyscallNr,
@@ -652,7 +652,7 @@ mod tests {
 
     /// R180-2: any LdArg disables the entire fast_allow set (fail-closed).
     #[test]
-    fn r180_2_ldarg_disables_fast_allow() {
+    fn ldarg_disables_fast_allow() {
         let prog = vec![
             SeccompInsn::LdArg(0),
             SeccompInsn::JmpEq(0, 0, 1),
@@ -669,7 +669,7 @@ mod tests {
 
     /// R180-2: Log is not Allow — must not set the bit (side effects / severity).
     #[test]
-    fn r180_2_log_is_not_fast_allow() {
+    fn log_is_not_fast_allow() {
         let prog = vec![
             SeccompInsn::LdSyscallNr,
             SeccompInsn::JmpEq(0, 0, 1),
@@ -683,7 +683,7 @@ mod tests {
 
     /// R180-2: pledge/strict generators still receive fast bits (efficiency).
     #[test]
-    fn r180_2_strict_and_pledge_keep_fast_path() {
+    fn strict_and_pledge_keep_fast_path() {
         let strict = strict_filter();
         for nr in [0u64, 1, 15, 60, 231] {
             assert_eq!(strict.evaluate(nr, &[0; 6]), SeccompAction::Allow);

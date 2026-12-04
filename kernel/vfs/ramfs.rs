@@ -3915,7 +3915,7 @@ mod tests {
     }
 
     #[test]
-    fn n4_4_memfd_seals_shrink_grow_write_exec_and_seal_seal() {
+    fn memfd_seals_shrink_grow_write_exec_and_seal_seal() {
         let _serial = HEAP_TEST_LOCK.lock();
         publish_heap_admission();
         let fs = RamFs::try_new().unwrap();
@@ -3982,7 +3982,7 @@ mod tests {
     }
 
     #[test]
-    fn n4_4_memfd_shared_mmap_blocks_seal_write_until_detach() {
+    fn memfd_shared_mmap_blocks_seal_write_until_detach() {
         let _serial = HEAP_TEST_LOCK.lock();
         publish_heap_admission();
         let fs = RamFs::try_new().unwrap();

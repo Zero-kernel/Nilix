@@ -1335,7 +1335,7 @@ mod invariant_tests {
     }
 
     #[test]
-    fn rf186_11_shift_range_is_central_and_interpreter_is_fail_closed() {
+    fn shift_range_is_central_and_interpreter_is_fail_closed() {
         let invalid = vec![
             SeccompInsn::LdConst(u64::MAX),
             SeccompInsn::Shr(64),

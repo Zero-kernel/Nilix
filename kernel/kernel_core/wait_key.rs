@@ -886,7 +886,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn n4_2_wait_key_epoch_and_poll_slot_wake_lifecycle() {
+    fn wait_key_epoch_and_poll_slot_wake_lifecycle() {
         mm::publish_heap_budgets();
         let key = WaitKey::Pipe(0x4242_0001);
         let e0 = current_epoch(key);
@@ -907,7 +907,7 @@ mod tests {
     }
 
     #[test]
-    fn n4_2_wait_key_epoll_subscribe_unsubscribe_refcount() {
+    fn wait_key_epoll_subscribe_unsubscribe_refcount() {
         mm::publish_heap_budgets();
         let key = WaitKey::UnixSocket(0x4242_0002);
         subscribe_epoll(key, 777, false).expect("sub 1");

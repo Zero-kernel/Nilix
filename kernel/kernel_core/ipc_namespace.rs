@@ -435,7 +435,7 @@ mod tests {
     };
 
     #[test]
-    fn ksa003_ipc_constructor_failures_and_lifetime() {
+    fn ipc_constructor_failures_and_lifetime() {
         let root = Arc::new(IpcNamespace::new_root());
         check_constructor(
             |context| IpcNamespace::new_child_with_context(Arc::clone(&root), context),
@@ -453,7 +453,7 @@ mod tests {
     }
 
     #[test]
-    fn ksa003_ipc_depth_retains_and_releases_parents() {
+    fn ipc_depth_retains_and_releases_parents() {
         check_depth(
             Arc::new(IpcNamespace::new_root()),
             MAX_IPC_NS_LEVEL,
@@ -463,7 +463,7 @@ mod tests {
     }
 
     #[test]
-    fn ksa003_ipc_concurrent_limit() {
+    fn ipc_concurrent_limit() {
         let root = Arc::new(IpcNamespace::new_root());
         check_concurrent(|context| {
             IpcNamespace::new_child_with_context(Arc::clone(&root), context)

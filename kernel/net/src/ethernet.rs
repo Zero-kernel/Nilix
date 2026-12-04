@@ -261,7 +261,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rf180_41_ethernet_admission_failure_never_emits_a_runt_frame() {
+    fn ethernet_admission_failure_never_emits_a_runt_frame() {
         WirePacket::fail_next_admission_for_test();
         assert_eq!(
             try_build_ethernet_frame_from_parts(

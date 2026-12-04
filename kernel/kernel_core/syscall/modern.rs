@@ -482,7 +482,7 @@ pub fn try_rseq_on_irq_return(pid: ProcessId, mut user_rip: u64) -> Option<u64> 
 }
 
 #[cfg(test)]
-mod n4_4_modern_syscall_tests {
+mod modern_syscall_tests {
     use super::*;
 
     #[test]

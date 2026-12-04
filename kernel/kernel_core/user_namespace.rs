@@ -1098,7 +1098,7 @@ mod tests {
     use alloc::vec;
 
     #[test]
-    fn ksa003_user_constructor_failures_and_lifetime() {
+    fn user_constructor_failures_and_lifetime() {
         let root = Arc::new(UserNamespace::new_root());
         check_constructor(
             |context| UserNamespace::new_child_with_context(Arc::clone(&root), context),
@@ -1116,7 +1116,7 @@ mod tests {
     }
 
     #[test]
-    fn ksa003_user_depth_retains_and_releases_parents() {
+    fn user_depth_retains_and_releases_parents() {
         check_depth(
             Arc::new(UserNamespace::new_root()),
             MAX_USER_NS_LEVEL,
@@ -1126,7 +1126,7 @@ mod tests {
     }
 
     #[test]
-    fn ksa003_user_concurrent_limit() {
+    fn user_concurrent_limit() {
         let root = Arc::new(UserNamespace::new_root());
         check_concurrent(|context| {
             UserNamespace::new_child_with_context(Arc::clone(&root), context)
@@ -1182,7 +1182,7 @@ mod tests {
     }
 
     #[test]
-    fn r188_mapping_text_parser_is_strict_and_bounded() {
+    fn mapping_text_parser_is_strict_and_bounded() {
         let parsed = parse_mapping_text(b"0 1000 1\n10 2000 5\n").expect("valid map");
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[1].host_id, 2000);
@@ -1199,7 +1199,7 @@ mod tests {
     }
 
     #[test]
-    fn r188_mapping_validation_rejects_zero_and_overflow_ranges() {
+    fn mapping_validation_rejects_zero_and_overflow_ranges() {
         assert!(validate_mappings(&[UidGidMapping {
             ns_id: 0,
             host_id: 0,
@@ -1215,7 +1215,7 @@ mod tests {
     }
 
     #[test]
-    fn r188_parent_mapping_authorization_is_namespace_scoped() {
+    fn parent_mapping_authorization_is_namespace_scoped() {
         let root = ROOT_USER_NAMESPACE.clone();
         let target = UserNamespace::new_child(root.clone()).expect("target namespace");
         let mapping = vec![UidGidMapping {
@@ -1305,7 +1305,7 @@ mod tests {
     }
 
     #[test]
-    fn r188_nested_parent_mapping_requires_containment() {
+    fn nested_parent_mapping_requires_containment() {
         let root = ROOT_USER_NAMESPACE.clone();
         let parent = UserNamespace::new_child(root.clone()).expect("parent namespace");
         parent

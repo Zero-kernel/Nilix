@@ -4284,7 +4284,7 @@ pub fn run_pledge_semantic_parity_self_test() {
 /// exhaustive `DispatchedSyscall` match in `syscall_dispatcher`, fixed-errno
 /// stub probes, and the LSM hook census fences.
 #[cfg(test)]
-mod r190_11_dispatch_parity_tests {
+mod dispatch_parity_tests {
     use super::*;
     use alloc::string::String;
     use alloc::vec::Vec;
@@ -4675,11 +4675,11 @@ impl SyscallStats {
 }
 
 #[cfg(test)]
-mod wave5_syscall_tests {
+mod extended_syscall_tests {
     use super::*;
 
     #[test]
-    fn wave5_all_20_syscalls_dispatched_and_zero_pledge_exemptions() {
+    fn extended_syscalls_dispatched_and_zero_pledge_exemptions() {
         use seccomp::syscall_table::{
             lookup, DispatchStatus, DispatchedSyscall, PLEDGE_EXEMPTION_COUNT,
         };
@@ -4718,7 +4718,7 @@ mod wave5_syscall_tests {
     }
 
     #[test]
-    fn wave5_klog_ring_read_clear_and_wraparound() {
+    fn klog_ring_read_clear_and_wraparound() {
         // Drain streaming cursor and snapshot clear cursor independently.
         let mut drain = [0u8; 1024];
         while klog::syslog_read_unread(&mut drain) > 0 {}
@@ -4755,7 +4755,7 @@ mod wave5_syscall_tests {
     }
 
     #[test]
-    fn wave5_process_vm_span_validation() {
+    fn process_vm_span_validation() {
         assert!(ptrace::validate_remote_user_span(0x1000, 4096).is_ok());
         assert!(ptrace::validate_remote_user_span(0x1000, 0).is_ok());
         assert_eq!(
@@ -4769,7 +4769,7 @@ mod wave5_syscall_tests {
     }
 
     #[test]
-    fn wave5_time_helpers_validate_bounds() {
+    fn time_helpers_validate_bounds() {
         assert_eq!(
             time::timespec_to_ns(&TimeSpec {
                 tv_sec: 10,
@@ -4799,7 +4799,7 @@ mod wave5_syscall_tests {
     }
 
     #[test]
-    fn wave6_all_22_syscalls_dispatched_in_table() {
+    fn xattr_notify_syscalls_dispatched_in_table() {
         use seccomp::syscall_table::{lookup, DispatchStatus, DispatchedSyscall};
         let expected: &[(u64, &str)] = &[
             (188, "setxattr"),
@@ -4834,7 +4834,7 @@ mod wave5_syscall_tests {
     }
 
     #[test]
-    fn wave6_inotify_watch_event_read_and_rm_ignored() {
+    fn inotify_watch_event_read_and_rm_ignored() {
         use crate::fs_notify;
         let id = fs_notify::create_inotify(fs_notify::IN_NONBLOCK).expect("create inotify");
         let inst = fs_notify::get_inotify(id).expect("lookup inotify");
@@ -4889,7 +4889,7 @@ mod wave5_syscall_tests {
     }
 
     #[test]
-    fn wave6_fanotify_mark_event_read_and_flush() {
+    fn fanotify_mark_event_read_and_flush() {
         use crate::fs_notify;
         // 1. Privileged FD-mode instance + mount vs filesystem mark isolation.
         let id =
@@ -5010,7 +5010,7 @@ mod wave5_syscall_tests {
     }
 
     #[test]
-    fn wave6_inotify_efault_rollback_preserves_events() {
+    fn inotify_efault_rollback_preserves_events() {
         use crate::fs_notify;
         let id = fs_notify::create_inotify(fs_notify::IN_NONBLOCK).expect("create inotify");
         let inst = fs_notify::get_inotify(id).expect("lookup inotify");
@@ -5055,7 +5055,7 @@ mod wave5_syscall_tests {
     }
 
     #[test]
-    fn wave7_all_18_p1_ipc_syscalls_dispatched_in_table() {
+    fn all_18_p1_ipc_syscalls_dispatched_in_table() {
         use seccomp::syscall_table::{lookup, DispatchStatus, DispatchedSyscall};
         let expected: &[(u64, &str)] = &[
             (29, "shmget"),
@@ -5086,7 +5086,7 @@ mod wave5_syscall_tests {
     }
 
     #[test]
-    fn wave7_sysv_shm_create_stat_set_rmid_and_attach_refcount() {
+    fn sysv_shm_create_stat_set_rmid_and_attach_refcount() {
         use crate::ipc_sysv;
         let ns = 7001u64;
         let id = ipc_sysv::shm_get(
@@ -5147,7 +5147,7 @@ mod wave5_syscall_tests {
     }
 
     #[test]
-    fn wave7_sysv_sem_atomic_multiop_and_undo_exit_reversal() {
+    fn sysv_sem_atomic_multiop_and_undo_exit_reversal() {
         use crate::ipc_sysv;
         let ns = 7002u64;
         let semid = ipc_sysv::sem_get(
@@ -5214,7 +5214,7 @@ mod wave5_syscall_tests {
     }
 
     #[test]
-    fn wave7_sysv_msg_typed_receive_and_noerror() {
+    fn sysv_msg_typed_receive_and_noerror() {
         use crate::ipc_sysv;
         let ns = 7003u64;
         let qid = ipc_sysv::msg_get(
@@ -5289,7 +5289,7 @@ mod wave5_syscall_tests {
     }
 
     #[test]
-    fn wave7_posix_mq_priority_ordering_and_unlink_lifetime() {
+    fn posix_mq_priority_ordering_and_unlink_lifetime() {
         use crate::ipc_sysv;
         let ns = 7004u64;
         let id = ipc_sysv::mq_open(
@@ -5367,7 +5367,7 @@ mod wave5_syscall_tests {
     }
 
     #[test]
-    fn wave8_syscall_table_and_abi_layouts() {
+    fn syscall_table_and_abi_layouts() {
         let wave8_nrs = [
             428u64, 429, 430, 431, 432, 433, 440, 442, 448, 449, 451, 454, 455, 456, 457, 458, 467,
             468, 469, 470, 471, 472,
@@ -5388,7 +5388,7 @@ mod wave5_syscall_tests {
     }
 
     #[test]
-    fn wave8_futex2_flags_and_fs_context_fileops() {
+    fn futex2_flags_and_fs_context_fileops() {
         use crate::process::FileOps;
 
         let u32_priv = futex::decode_futex2_flags(0x82).expect("u32 private");
@@ -5413,7 +5413,7 @@ mod wave5_syscall_tests {
     }
 
     #[test]
-    fn wave9_syscall_table_and_abi_layouts() {
+    fn uring_security_syscall_table_and_abi_layouts() {
         let wave9_nrs = [
             298u64, 321, 323, 425, 426, 427, 444, 445, 446, 447, 453, 459, 460, 461, 462,
         ];
@@ -5435,7 +5435,7 @@ mod wave5_syscall_tests {
     }
 
     #[test]
-    fn wave9_mseal_interval_coalescing_and_overlap_checks() {
+    fn mseal_interval_coalescing_and_overlap_checks() {
         let mut mm = crate::process::MmState::new(0x1000_0000);
         assert!(!mm.is_range_sealed(0x2000, 0x4000));
         mm.seal_range(0x2000, 0x4000)
@@ -5452,7 +5452,7 @@ mod wave5_syscall_tests {
     }
 
     #[test]
-    fn wave9_ebpf_verifier_and_landlock_domain_rules() {
+    fn ebpf_verifier_and_landlock_domain_rules() {
         // Valid 2-insn program: mov64 r0, 0; exit
         let valid_prog = [
             [0xb7, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
@@ -5496,7 +5496,7 @@ mod wave5_syscall_tests {
     }
 
     #[test]
-    fn wave10_syscall_table_registered_and_dispatched() {
+    fn compat_keyring_numa_syscall_table_registered_and_dispatched() {
         let wave10_nrs = [
             78u64, 135, 136, 139, 153, 159, 163, 167, 168, 172, 173, 214, 215, 216, 219, 237, 238,
             239, 248, 249, 250, 251, 252, 256, 279, 303, 304, 305, 312, 329, 330, 331, 450,
@@ -5513,7 +5513,7 @@ mod wave5_syscall_tests {
     }
 
     #[test]
-    fn wave10_kcmp_obfuscation_and_mpol_validation() {
+    fn kcmp_obfuscation_and_mpol_validation() {
         assert_eq!(compat_keyring_numa::kcmp_order(0x1000, 0x1000), 0);
         let o12 = compat_keyring_numa::kcmp_order(0x1000, 0x2000);
         let o21 = compat_keyring_numa::kcmp_order(0x2000, 0x1000);
@@ -5530,7 +5530,7 @@ mod wave5_syscall_tests {
     }
 
     #[test]
-    fn wave11_full_386_syscall_parity_and_abi_layouts() {
+    fn full_386_syscall_parity_and_abi_layouts() {
         let wave11_nrs = [
             134u64, 154, 156, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 205, 206,
             207, 208, 209, 210, 211, 212, 236, 246, 313, 320, 333, 335, 336, 443,
@@ -5557,7 +5557,7 @@ mod wave5_syscall_tests {
     }
 
     #[test]
-    fn wave11_aio_context_queue_and_destroy_semantics() {
+    fn aio_context_queue_and_destroy_semantics() {
         let ctx = aio_legacy_compat::AioContext::try_new(2).unwrap();
         let e1 = aio_legacy_compat::IoEvent {
             data: 0xaa,

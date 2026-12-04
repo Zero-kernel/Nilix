@@ -4114,7 +4114,7 @@ mod id_map_tests {
     }
 
     #[test]
-    fn r188_id_map_write_is_single_bounded_record() {
+    fn id_map_write_is_single_bounded_record() {
         // The PCB fixture changes CoreProcess charges observed by VFS lifetime tests.
         let _serial = TEST_LOCK.lock();
         let (inode, _process) = fixture();
@@ -4125,7 +4125,7 @@ mod id_map_tests {
     }
 
     #[test]
-    fn r188_direct_parent_can_publish_unmapped_child_maps() {
+    fn direct_parent_can_publish_unmapped_child_maps() {
         let _serial = TEST_LOCK.lock();
         let root_user_ns = user_namespace::root_user_namespace();
         let child_user_ns =
@@ -4286,7 +4286,7 @@ mod thread_listing_tests {
     }
 
     #[test]
-    fn gap5_g8_task_listing_puts_the_leader_first() {
+    fn task_listing_puts_the_leader_first() {
         let mut members = [member(3, false), member(5, true), member(7, false)];
         order_task_members(&mut members);
         let expected = [member(5, true), member(3, false), member(7, false)];
@@ -4306,7 +4306,7 @@ mod thread_listing_tests {
     }
 
     #[test]
-    fn gap5_g8_stat_line_reports_num_threads_as_field_20() {
+    fn stat_line_reports_num_threads_as_field_20() {
         let mut line = String::new();
         write_stat_line(
             &mut line,
@@ -4357,7 +4357,7 @@ mod thread_listing_tests {
     }
 
     #[test]
-    fn gap5_g8_root_lists_leaders_and_task_dir_lists_members() {
+    fn root_lists_leaders_and_task_dir_lists_members() {
         let _serial = TEST_LOCK.lock();
         let root_user_ns = user_namespace::root_user_namespace();
 

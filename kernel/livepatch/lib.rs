@@ -2199,7 +2199,7 @@ mod tests {
     }
 
     #[test]
-    fn r188_retired_state_is_terminal_and_round_trips() {
+    fn retired_state_is_terminal_and_round_trips() {
         assert_eq!(
             PatchState::from_u8(PatchState::Retired as u8),
             PatchState::Retired
@@ -2208,7 +2208,7 @@ mod tests {
     }
 
     #[test]
-    fn r188_retired_exec_quarantine_deduplicates_regions() {
+    fn retired_exec_quarantine_deduplicates_regions() {
         let before = RETIRED_EXEC
             .lock()
             .iter()

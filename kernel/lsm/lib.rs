@@ -182,7 +182,7 @@ pub mod syscall_test {
         }
 
         #[test]
-        fn td_lsm_1_lost_subject_is_one_lookup_per_marked_syscall() {
+        fn lsm_lost_subject_is_one_lookup_per_marked_syscall() {
             let _marks = MARKS.lock();
             mark(ARM_NO_SUBJECT, 41).unwrap();
             note_syscall_entry(41);
@@ -204,7 +204,7 @@ pub mod syscall_test {
         }
 
         #[test]
-        fn td_lsm_1_test_policy_denies_only_the_marker() {
+        fn lsm_test_policy_denies_only_the_marker() {
             let _marks = MARKS.lock();
             mark(ARM_DENY, 7).unwrap();
             let marked = ProcessCtx::new(7, 7, 0, 0, 0, 0);
@@ -350,7 +350,7 @@ pub struct FeatureAbsentHook {
 ///   listed, if a listed hook is referenced from production code, or if a
 ///   guarded private API (capability delegation, IPC endpoints) gains a caller
 ///   that does not name its hook.
-/// - The kernel-core `r190_11_dispatch_parity_tests` fail if any syscall
+/// - The kernel-core `dispatch_parity_tests` fail if any syscall
 ///   number below gains a dispatch arm, unless the arm is a known fixed-errno
 ///   stub.
 ///
@@ -412,7 +412,7 @@ pub struct PartiallyWiredHook {
 ///
 /// Once a hook has one production caller the census counts it as wired, so
 /// listing the family here keeps the other syscalls fenced. The kernel-core
-/// `r190_11_dispatch_parity_tests` require the handler of every `wired`
+/// `dispatch_parity_tests` require the handler of every `wired`
 /// syscall to call the hook, and treat every `absent` syscall exactly like a
 /// [`FEATURE_ABSENT_HOOKS`] syscall: no dispatch arm, or a known fixed-errno
 /// stub. Giving an absent syscall an arm requires moving it to `wired`, which

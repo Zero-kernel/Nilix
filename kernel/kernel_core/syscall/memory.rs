@@ -117,7 +117,7 @@ pub(super) fn verify_user_memory(
 /// snapshot (`compute_cgroup_charged_bytes`: every non-PROT_NONE entry minus the
 /// uncharged lane) equals exactly what the call has charged.
 #[cfg(test)]
-mod r192_res_2_mremap_tests {
+mod res_2_mremap_tests {
     use super::{mremap_uncharged_reserve, relocation_table_bound, StagedTables};
     use alloc::vec::Vec;
     use x86_64::structures::paging::{FrameAllocator, PhysFrame};
@@ -127,7 +127,7 @@ mod r192_res_2_mremap_tests {
     const GIB: usize = 1 << 30;
 
     #[test]
-    fn r192_res_2a_relocation_table_bound_covers_every_region() {
+    fn res_2a_relocation_table_bound_covers_every_region() {
         assert_eq!(relocation_table_bound(0x10_0000_0000, 0), 0);
         // One page: its PT, PD and PDPT.
         assert_eq!(relocation_table_bound(0x10_0000_0000, 0x1000), 3);
@@ -147,7 +147,7 @@ mod r192_res_2_mremap_tests {
     }
 
     #[test]
-    fn r192_res_2a_staged_tables_hand_out_each_frame_once_and_record_it() {
+    fn res_2a_staged_tables_hand_out_each_frame_once_and_record_it() {
         let frame = |n: u64| PhysFrame::containing_address(PhysAddr::new(n * 0x1000));
         let mut pool = [Some(frame(1)), None, Some(frame(2)), Some(frame(3))];
         let mut recorded = Vec::with_capacity(2);
@@ -268,7 +268,7 @@ mod r192_res_2_mremap_tests {
     }
 
     #[test]
-    fn n3_2a_overcommit_policy_and_map_fixed_flag_contract() {
+    fn overcommit_policy_and_map_fixed_flag_contract() {
         use super::{
             check_overcommit_admission, mmap_range_errno, validate_mmap_flags, MmapArm,
             MmapRangeError, MmapShape, OvercommitPolicy, MAP_ANONYMOUS, MAP_FIXED,
@@ -368,7 +368,7 @@ mod r192_res_2_mremap_tests {
     }
 
     #[test]
-    fn n3_2a_madvise_and_mlockall_validation_contract() {
+    fn madvise_and_mlockall_validation_contract() {
         use super::{
             validate_madvise_advice, validate_mlockall_flags, MADV_DONTNEED, MADV_FREE,
             MADV_NORMAL, MADV_RANDOM, MADV_SEQUENTIAL, MADV_WILLNEED, MCL_CURRENT, MCL_FUTURE,
@@ -409,7 +409,7 @@ mod r192_res_2_mremap_tests {
     }
 
     #[test]
-    fn n3_2b_file_mmap_flags_and_offset_validation_contract() {
+    fn file_mmap_flags_and_offset_validation_contract() {
         use super::{
             validate_file_mmap_offset, validate_mmap_flags, MmapEntry, MmapShape, MAP_FIXED,
             MAP_FIXED_NOREPLACE, MAP_POPULATE, MAP_PRIVATE, MAP_SHARED, MMAP_REGION_FLAG_FILE,
@@ -518,7 +518,7 @@ mod r192_res_2_mremap_tests {
     }
 
     #[test]
-    fn n3_2b_file_mmap_eof_tail_zero_and_sigbus_classification() {
+    fn file_mmap_eof_tail_zero_and_sigbus_classification() {
         use super::file_page_copy_len;
 
         // 5000-byte file mapped at offset 0 for 3 pages (12288 bytes):
@@ -542,7 +542,7 @@ mod r192_res_2_mremap_tests {
     }
 
     #[test]
-    fn n3_2c_msync_args_and_flags_validation_contract() {
+    fn msync_args_and_flags_validation_contract() {
         use super::{validate_msync_args, MS_ASYNC, MS_INVALIDATE, MS_SYNC, USER_SPACE_TOP};
         use crate::syscall::SyscallError;
 
@@ -601,7 +601,7 @@ mod r192_res_2_mremap_tests {
 }
 
 #[cfg(test)]
-mod st_k2_p2a_preflight_tests {
+mod preflight_tests {
     use super::*;
     use alloc::vec::Vec;
     use core::cell::RefCell;

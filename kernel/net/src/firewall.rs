@@ -1131,7 +1131,7 @@ mod tests {
     }
 
     #[test]
-    fn r190_15_replace_rules_is_bounded_and_atomic() {
+    fn replace_rules_is_bounded_and_atomic() {
         let rule = |id| {
             FirewallRule::builder(id)
                 .action(FirewallAction::Accept)
@@ -1175,7 +1175,7 @@ mod tests {
     }
 
     #[test]
-    fn n2_8_default_firewall_loopback_policy() {
+    fn default_firewall_loopback_policy() {
         let table = FirewallTable::new_with_rules(FirewallAction::Drop, default_rules())
             .expect("default rules fit");
         let lo_new = FirewallPacket {
@@ -1224,7 +1224,7 @@ mod tests {
     }
 
     #[test]
-    fn n4_6_firewall_control_plane_commands_and_invariants() {
+    fn firewall_control_plane_commands_and_invariants() {
         let table = FirewallTable::new_with_rules(FirewallAction::Drop, default_rules())
             .expect("default rules fit");
 

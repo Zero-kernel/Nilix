@@ -1865,7 +1865,7 @@ mod tests {
     fn noop_uncharge(_owner: u64, _bytes: u64) {}
 
     #[test]
-    fn n3_1c_page_cache_ram_scaling_and_dirty_clear_for_writeback() {
+    fn page_cache_ram_scaling_and_dirty_clear_for_writeback() {
         const MIB: u64 = 1024 * 1024;
         const GIB: u64 = 1024 * MIB;
 

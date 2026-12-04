@@ -366,7 +366,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wave6_xattr_namespace_classification() {
+    fn xattr_namespace_classification() {
         assert_eq!(classify_xattr_name("user.foo"), Ok(XattrNamespace::User));
         assert_eq!(
             classify_xattr_name("trusted.bar"),
@@ -390,7 +390,7 @@ mod tests {
     }
 
     #[test]
-    fn wave6_xattr_store_crud_flags_and_trusted_filter() {
+    fn xattr_store_crud_flags_and_trusted_filter() {
         let fs_id = 0xfeed_0001;
         let ino = 42;
         purge_inode_xattrs(fs_id, ino);

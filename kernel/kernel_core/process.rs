@@ -15813,7 +15813,7 @@ mod standard_fd_tests {
     }
 
     #[test]
-    fn ksa013_nofile_bounds_numbers_and_preserves_existing_entries() {
+    fn nofile_bounds_numbers_and_preserves_existing_entries() {
         let mut process = fixture();
         process.initialize_standard_fds().unwrap();
         process.rlimits[RLIMIT_NOFILE].rlim_cur = 2;
@@ -15837,7 +15837,7 @@ mod standard_fd_tests {
     }
 
     #[test]
-    fn ksa013_reserved_commit_survives_lowering_but_new_replacement_does_not() {
+    fn reserved_commit_survives_lowering_but_new_replacement_does_not() {
         let mut process = fixture();
         let fd = process.reserve_fd_from_with_cloexec(10, true).unwrap();
         assert_eq!(fd, 10);
@@ -15868,7 +15868,7 @@ mod standard_fd_tests {
     }
 
     #[test]
-    fn ksa011_stale_children_keep_incomplete_table_fallback() {
+    fn stale_children_keep_incomplete_table_fallback() {
         let mut process = fixture();
         process.children.try_reserve(1).unwrap();
         process.children.push_reserved(1234).unwrap();
@@ -15881,7 +15881,7 @@ mod standard_fd_tests {
     }
 
     #[test]
-    fn ksa012_locked_job_control_preserves_generation_and_operation_order() {
+    fn locked_job_control_preserves_generation_and_operation_order() {
         let mut process = fixture();
         let (pid, generation) = (process.pid, process.generation);
         process.state = ProcessState::Ready;
@@ -15901,7 +15901,7 @@ mod standard_fd_tests {
     }
 
     #[test]
-    fn ksa012_resume_preserves_blocked_wait_unless_signal_is_actionable() {
+    fn resume_preserves_blocked_wait_unless_signal_is_actionable() {
         let mut process = fixture();
         let (pid, generation) = (process.pid, process.generation);
         let signal = crate::signal::Signal::SIGTERM;
@@ -15920,7 +15920,7 @@ mod standard_fd_tests {
     }
 
     #[test]
-    fn ksa012_stop_barrier_covers_ready_on_cpu_and_fatal_after_continue() {
+    fn stop_barrier_covers_ready_on_cpu_and_fatal_after_continue() {
         let mut process = fixture();
         let (pid, generation) = (process.pid, process.generation);
         process.on_cpu.store(true, Ordering::Release);
@@ -15959,7 +15959,7 @@ mod standard_fd_tests {
     }
 
     #[test]
-    fn ksa005_bootstrap_close_and_lowest_free_reservation() {
+    fn bootstrap_close_and_lowest_free_reservation() {
         let mut process = fixture();
         process.initialize_standard_fds().unwrap();
         assert_eq!(process.total_fd_charge_count(), 3);
@@ -15992,7 +15992,7 @@ mod standard_fd_tests {
     }
 
     #[test]
-    fn ksa005_bootstrap_admission_failure_is_atomic() {
+    fn bootstrap_admission_failure_is_atomic() {
         let mut process = fixture();
         process.set_cgroup_id(u64::MAX);
         assert!(process.initialize_standard_fds().is_err());
@@ -16007,7 +16007,7 @@ mod standard_fd_tests {
     }
 
     #[test]
-    fn gap5_fd_charge_owner_follows_membership() {
+    fn fd_charge_owner_follows_membership() {
         let mut process = fixture();
         assert_eq!(process.fd_charge_cgroup(), process.cgroup_id);
         process.set_cgroup_id(u64::MAX);
@@ -16023,7 +16023,7 @@ mod standard_fd_tests {
     }
 
     #[test]
-    fn gap5_shared_fd_table_is_one_table_with_one_charge() {
+    fn shared_fd_table_is_one_table_with_one_charge() {
         let mut first = fixture();
         let mut second = fixture();
         first.initialize_standard_fds().unwrap();
@@ -16055,7 +16055,7 @@ mod standard_fd_tests {
     }
 
     #[test]
-    fn gap5_fd_charge_conserved_across_copy_drop_and_rollback() {
+    fn fd_charge_conserved_across_copy_drop_and_rollback() {
         let mut parent = fixture();
         parent.initialize_standard_fds().unwrap();
         assert_eq!(parent.total_fd_charge_count(), 3);
@@ -16097,7 +16097,7 @@ mod standard_fd_tests {
     }
 
     #[test]
-    fn ksa005_duplicate_inheritance_and_cloexec_are_per_descriptor() {
+    fn duplicate_inheritance_and_cloexec_are_per_descriptor() {
         let mut parent = fixture();
         parent.initialize_standard_fds().unwrap();
         let copy = parent.get_fd(0).unwrap().try_clone_box().unwrap();
@@ -16163,7 +16163,7 @@ mod credential_gate_tests {
     }
 
     #[test]
-    fn rf186_credential_writer_claim_blocks_ordinary_reader_barging() {
+    fn credential_writer_claim_blocks_ordinary_reader_barging() {
         let identity = test_identity();
         let reader = identity.try_read().expect("initial ordinary reader");
         assert_eq!(
@@ -16190,7 +16190,7 @@ mod credential_gate_tests {
     }
 
     #[test]
-    fn rf186_derived_authorization_accounts_behind_pending_writer() {
+    fn derived_authorization_accounts_behind_pending_writer() {
         let identity = Arc::new(test_identity());
         let authorization = identity.begin_authorization();
         let derived = authorization.derive();
@@ -16217,7 +16217,7 @@ mod credential_gate_tests {
     }
 
     #[test]
-    fn gap5_concurrent_readers_never_fail_admission_without_a_writer() {
+    fn concurrent_readers_never_fail_admission_without_a_writer() {
         extern crate std;
         use std::sync::Barrier;
         use std::thread;
@@ -16246,7 +16246,7 @@ mod credential_gate_tests {
     }
 
     #[test]
-    fn gap5_writer_claim_excludes_concurrent_readers() {
+    fn writer_claim_excludes_concurrent_readers() {
         extern crate std;
         use std::sync::Barrier;
         use std::thread;
@@ -17750,7 +17750,7 @@ mod pid_window_tests {
     use super::*;
 
     #[test]
-    fn gap6_pid_allocation_recycles_inside_the_window() {
+    fn pid_allocation_recycles_inside_the_window() {
         let free_all = |_: ProcessId| true;
         // Inside the window the hint advances and wraps back to 1.
         assert_eq!(pick_global_pid(5, 16, 32_768, false, free_all), Some(5));
@@ -17772,7 +17772,7 @@ mod pid_window_tests {
     }
 
     #[test]
-    fn gap6_pid_allocation_leaves_the_window_only_when_needed() {
+    fn pid_allocation_leaves_the_window_only_when_needed() {
         // Every window PID busy: the next free PID above the window is used.
         let busy_window = |pid: ProcessId| pid >= 16;
         assert_eq!(pick_global_pid(3, 16, 32_768, false, busy_window), Some(16));
@@ -17830,7 +17830,7 @@ mod thread_group_tests {
     }
 
     #[test]
-    fn gap5_g1_membership_and_single_report_claim() {
+    fn membership_and_single_report_claim() {
         let group = ThreadGroup::new();
         assert_eq!(group.members(), 1);
         group.join_locked();
@@ -17843,7 +17843,7 @@ mod thread_group_tests {
     }
 
     #[test]
-    fn gap5_g1_last_thread_reports_a_torn_down_zombie_leader_once() {
+    fn last_thread_reports_a_torn_down_zombie_leader_once() {
         mm::publish_heap_budgets();
         let mut table = AdmittedVec::<Option<ProcessArc>>::new(HeapClass::CoreProcess);
         table.try_reserve_exact(4).expect("G1 table");
@@ -17919,7 +17919,7 @@ mod thread_group_tests {
     }
 
     #[test]
-    fn gap5_g8_last_live_member_and_zombie_leader_reaper_redirect() {
+    fn last_live_member_and_zombie_leader_reaper_redirect() {
         // The live count picks exactly one last member.
         let counted = ThreadGroup::new();
         counted.join_locked();
@@ -17969,7 +17969,7 @@ mod thread_group_tests {
     }
 
     #[test]
-    fn gap5_g7_group_signal_is_claimed_by_exactly_one_member() {
+    fn group_signal_is_claimed_by_exactly_one_member() {
         let leader = pcb(1, 7);
         let thread = pcb(2, 0);
         let group = Arc::clone(&leader.lock().thread_group);
@@ -18002,7 +18002,7 @@ mod thread_group_tests {
     }
 
     #[test]
-    fn gap5_g7_claimed_signals_go_back_and_the_chosen_member_hands_on() {
+    fn claimed_signals_go_back_and_the_chosen_member_hands_on() {
         let leader = pcb(1, 7);
         let thread = pcb(2, 0);
         let group = Arc::clone(&leader.lock().thread_group);
@@ -18344,7 +18344,7 @@ mod thread_group_tests {
     }
 
     #[test]
-    fn gap5_exec_handoff_gate_order_and_thread_state() {
+    fn exec_handoff_gate_order_and_thread_state() {
         mm::publish_heap_budgets();
         let leader = pcb(1, 7);
         let thread = pcb(2, 0);
@@ -18451,7 +18451,7 @@ mod thread_group_tests {
     }
 
     #[test]
-    fn gap5_exec_handoff_returns_to_the_publisher_when_the_leader_dies() {
+    fn exec_handoff_returns_to_the_publisher_when_the_leader_dies() {
         mm::publish_heap_budgets();
         let leader = pcb(1, 7);
         let state = {
@@ -18507,7 +18507,7 @@ mod thread_group_tests {
     }
 
     #[test]
-    fn gap5_exec_drain_closes_the_group_until_released() {
+    fn exec_drain_closes_the_group_until_released() {
         let group = ThreadGroup::new();
         assert!(!group.closed());
         assert!(group.try_begin_exec_drain());
@@ -18524,7 +18524,7 @@ mod thread_group_tests {
     }
 
     #[test]
-    fn gap5_process_directed_signal_skips_a_dying_sibling() {
+    fn process_directed_signal_skips_a_dying_sibling() {
         mm::publish_heap_budgets();
         let mut table = AdmittedVec::<Option<ProcessArc>>::new(HeapClass::CoreProcess);
         table.try_reserve_exact(4).expect("G7 table");
@@ -23813,7 +23813,7 @@ fn shared_fault_pt_provenance_and_capacity() {
 /// untracked basis and never inserts a ledger key.
 #[cfg(test)]
 #[test]
-fn r192_res_2_failed_populate_settles_pruned_and_surviving_tables() {
+fn res_2_failed_populate_settles_pruned_and_surviving_tables() {
     let frame = |addr: u64| PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(addr));
     let invariant = |state: &MmState| {
         state.pt_charged_bytes
@@ -24781,7 +24781,7 @@ mod process_hotpath_tests {
     }
 
     #[test]
-    fn n2_1_fd_ceiling_1024_rlimit_and_reservation_bitmap() {
+    fn fd_ceiling_1024_rlimit_and_reservation_bitmap() {
         assert_eq!(MAX_FD, 1024);
         assert_eq!(FD_RESERVATION_WORDS, 16);
 

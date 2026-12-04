@@ -1315,7 +1315,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ksa003_net_guard_rejection_and_rollback() {
+    fn net_guard_rejection_and_rollback() {
         static COUNTER: AtomicU32 = AtomicU32::new(1);
         static FULL: AtomicU32 = AtomicU32::new(u32::MAX);
         let guard = NsCountGuard::new(&COUNTER, 2).unwrap();
@@ -1335,7 +1335,7 @@ mod tests {
     }
 
     #[test]
-    fn ksa003_net_guard_concurrent_limit() {
+    fn net_guard_concurrent_limit() {
         extern crate std;
         use std::sync::Barrier;
         use std::thread;

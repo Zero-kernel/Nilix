@@ -309,7 +309,7 @@ mod tests {
     ];
 
     #[test]
-    fn r192_res_2_populate_maps_every_page_in_bounded_holds() {
+    fn res_2_populate_maps_every_page_in_bounded_holds() {
         for pages in [
             0,
             1,
@@ -332,7 +332,7 @@ mod tests {
     }
 
     #[test]
-    fn r192_res_2_data_frame_failure_rolls_back_the_mapped_prefix() {
+    fn res_2_data_frame_failure_rolls_back_the_mapped_prefix() {
         for fail in EDGES {
             let mut model = Model::new(PAGES);
             model.fail_alloc_at = Some(fail);
@@ -349,7 +349,7 @@ mod tests {
     }
 
     #[test]
-    fn r192_res_2_map_failure_rolls_back_and_prunes_the_failing_page() {
+    fn res_2_map_failure_rolls_back_and_prunes_the_failing_page() {
         for fail in EDGES {
             let mut model = Model::new(PAGES);
             model.fail_map_at = Some(fail);
@@ -364,7 +364,7 @@ mod tests {
     }
 
     #[test]
-    fn r192_res_2_precheck_refuses_before_any_allocation() {
+    fn res_2_precheck_refuses_before_any_allocation() {
         let mut model = Model::new(PAGES);
         model.free_pages = Some(PAGES - 1);
         assert_eq!(
@@ -376,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    fn r192_res_2_fatal_signal_between_chunks_rolls_back() {
+    fn res_2_fatal_signal_between_chunks_rolls_back() {
         let mut model = Model::new(PAGES);
         model.signal_after_holds = Some(1);
         assert_eq!(populate(&mut model, PAGES), Err(PopulateError::Interrupted));
@@ -392,7 +392,7 @@ mod tests {
     }
 
     #[test]
-    fn r192_res_2_count_unpruned_matches_a_set_difference() {
+    fn res_2_count_unpruned_matches_a_set_difference() {
         let mut recorded = [9u32, 3, 7, 1, 5];
         let mut pruned = [4u32, 7, 1, 8];
         assert_eq!(count_unpruned(&mut recorded, &mut pruned), 3);
@@ -403,7 +403,7 @@ mod tests {
     }
 
     #[test]
-    fn r192_res_2_rollback_unmaps_top_down_in_bounded_holds() {
+    fn res_2_rollback_unmaps_top_down_in_bounded_holds() {
         let mut model = Model::new(PAGES);
         assert_eq!(populate(&mut model, PAGES), Ok(()));
         rollback(&mut model, PAGES);
@@ -417,7 +417,7 @@ mod tests {
     }
 
     #[test]
-    fn n3_6_populate_and_rollback_invoke_resched_between_chunks() {
+    fn populate_and_rollback_invoke_resched_between_chunks() {
         // Single chunk: zero inter-chunk resched calls.
         let mut single = Model::new(POPULATE_CHUNK_PAGES);
         assert_eq!(populate(&mut single, POPULATE_CHUNK_PAGES), Ok(()));

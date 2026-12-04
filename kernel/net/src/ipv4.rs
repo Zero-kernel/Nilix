@@ -618,7 +618,7 @@ mod tests {
     }
 
     #[test]
-    fn n2_8_parse_ipv4_loopback_keeps_external_anti_spoofing() {
+    fn parse_ipv4_loopback_keeps_external_anti_spoofing() {
         let hdr = build_ipv4_header(
             Ipv4Addr::LOCALHOST,
             Ipv4Addr::LOCALHOST,

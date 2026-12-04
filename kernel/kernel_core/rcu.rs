@@ -1431,7 +1431,7 @@ mod tests {
     }
 
     #[test]
-    fn c3_flush_pending_slot_stays_occupied_until_the_batch_releases_it() {
+    fn flush_pending_slot_stays_occupied_until_the_batch_releases_it() {
         let mut pool = CallbackPool::<CAPACITY>::new();
         run_slot(&mut pool, CallbackClass::KernelStack, 0, 5);
         assert!(pool.defer_running_stack_release(0));
@@ -1452,7 +1452,7 @@ mod tests {
     }
 
     #[test]
-    fn c3_flush_pending_slot_can_only_be_released_or_quarantined() {
+    fn flush_pending_slot_can_only_be_released_or_quarantined() {
         let mut pool = CallbackPool::<CAPACITY>::new();
         run_slot(&mut pool, CallbackClass::KernelStack, 0, 5);
         assert!(pool.defer_running_stack_release(0));
@@ -1469,7 +1469,7 @@ mod tests {
     }
 
     #[test]
-    fn c3_flush_pending_transitions_refuse_every_other_state() {
+    fn flush_pending_transitions_refuse_every_other_state() {
         let mut pool = CallbackPool::<CAPACITY>::new();
         // 0 stays Free, 1 is Reserved, 2 is Queued, and 3 is a Running
         // callback of the general class.

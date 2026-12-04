@@ -3474,7 +3474,7 @@ mod tests {
     }
 
     #[test]
-    fn n4_1_socketpair_stream_and_shutdown_epipe() {
+    fn socketpair_stream_and_shutdown_epipe() {
         mm::publish_heap_budgets();
         let cred = test_cred(42, 1000, 1000);
         let (a, b) = create_unix_socketpair(
@@ -3555,7 +3555,7 @@ mod tests {
     }
 
     #[test]
-    fn n4_1_seqpacket_and_dgram_boundaries_and_truncation() {
+    fn seqpacket_and_dgram_boundaries_and_truncation() {
         mm::publish_heap_budgets();
         let cred = test_cred(77, 0, 0);
         let (a, b) = create_unix_socketpair(
@@ -3604,7 +3604,7 @@ mod tests {
     }
 
     #[test]
-    fn n4_1_abstract_namespace_isolation_and_listen_accept() {
+    fn abstract_namespace_isolation_and_listen_accept() {
         mm::publish_heap_budgets();
         let name = UnixAbstractName::from_slice(b"nilix-n4-1-abs").expect("abstract name");
         let s0 = create_unix_socket(
@@ -3673,7 +3673,7 @@ mod tests {
     }
 
     #[test]
-    fn n4_1_scm_rights_cycle_rejection_rollback_and_close_cleanup() {
+    fn scm_rights_cycle_rejection_rollback_and_close_cleanup() {
         let _serial = RIGHTS_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let before = global_inflight_fd_count();
@@ -3763,7 +3763,7 @@ mod tests {
     }
 
     #[test]
-    fn n4_1_connected_dgram_rejects_third_party_and_accept_queue_cycle() {
+    fn connected_dgram_rejects_third_party_and_accept_queue_cycle() {
         let _serial = RIGHTS_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let cred = test_cred(101, 1000, 1000);

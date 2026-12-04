@@ -641,11 +641,11 @@ unsafe fn write_reg64(base_virt: u64, offset: usize, value: u64) {
 }
 
 #[cfg(test)]
-mod n2_6b_rtc_tests {
+mod rtc_tests {
     use super::*;
 
     #[test]
-    fn n2_6b_civil_to_unix_secs_epoch_and_leap_years() {
+    fn civil_to_unix_secs_epoch_and_leap_years() {
         assert_eq!(civil_to_unix_secs(1970, 1, 1, 0, 0, 0), Some(0));
         assert_eq!(
             civil_to_unix_secs(2000, 2, 29, 12, 30, 45),
@@ -663,7 +663,7 @@ mod n2_6b_rtc_tests {
     }
 
     #[test]
-    fn n2_6b_decode_cmos_rtc_bcd_binary_and_12h() {
+    fn decode_cmos_rtc_bcd_binary_and_12h() {
         // BCD + 24h (status_b = 0x02): 2026-11-28 04:00:00 UTC
         assert_eq!(
             decode_cmos_rtc_fields(0x00, 0x00, 0x04, 0x28, 0x11, 0x26, 0x20, 0x02),

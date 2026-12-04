@@ -627,7 +627,7 @@ mod tests {
     }
 
     #[test]
-    fn p3_legacy_frcd_literal_records_decode_direction_independently_of_reason() {
+    fn legacy_frcd_literal_records_decode_direction_independently_of_reason() {
         for (hi, reason, write) in [
             (0x8000_0005_0000_0028, FaultReason::WriteToReadOnly, true),
             (0xc000_0006_0000_0028, FaultReason::ReadNotPermitted, false),
@@ -697,7 +697,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_fault_publication_precedes_record_w1c() {
+    fn fault_publication_precedes_record_w1c() {
         let events = Rc::new(RefCell::new(alloc::vec::Vec::new()));
         let mut backend = FakeBackend {
             status: FSTS_PPF,
@@ -733,7 +733,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_overflow_is_published_and_masked_before_status_w1c() {
+    fn overflow_is_published_and_masked_before_status_w1c() {
         let events = Rc::new(RefCell::new(alloc::vec::Vec::new()));
         let mut backend = FakeBackend {
             status: FSTS_PFO | FSTS_PPF,
@@ -768,7 +768,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_rejected_publication_retains_frcd_and_masks_capture() {
+    fn rejected_publication_retains_frcd_and_masks_capture() {
         let events = Rc::new(RefCell::new(alloc::vec::Vec::new()));
         let mut backend = FakeBackend {
             status: FSTS_PPF,

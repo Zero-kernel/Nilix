@@ -1730,7 +1730,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_39_rsdp_recovery_preserves_fail_closed_provenance() {
+    fn rsdp_recovery_preserves_fail_closed_provenance() {
         let fallback = (0x1234, 0x5678);
 
         assert_eq!(

@@ -305,7 +305,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn n3_5_xsave_config_and_default_state_contract() {
+    fn xsave_config_and_default_state_contract() {
         // 1. CPU without XSAVE -> legacy FXSAVE fallback.
         assert_eq!(select_xsave_config(0, 0x7, 832, 1), (0, false));
 

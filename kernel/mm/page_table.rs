@@ -4788,7 +4788,7 @@ mod user_page_access_tests {
     }
 
     #[test]
-    fn r192_lower_half_ownership_follows_every_level() {
+    fn lower_half_ownership_follows_every_level() {
         let tables = layout();
         let read = reader(&tables);
         let access = |addr: u64| classify_user_page(ROOT, addr, &read).0;
@@ -4822,7 +4822,7 @@ mod user_page_access_tests {
     }
 
     #[test]
-    fn r192_range_walk_reports_the_first_kernel_owned_page() {
+    fn range_walk_reports_the_first_kernel_owned_page() {
         let tables = layout();
         let read = reader(&tables);
         let first = |start: u64, len: u64| first_kernel_owned_in(ROOT, start, len, &read);
@@ -5772,7 +5772,7 @@ mod tests {
     }
 
     #[test]
-    fn n3_1a_direct_map_helpers_enforce_limit_and_separate_kernel_base() {
+    fn direct_map_helpers_enforce_limit_and_separate_kernel_base() {
         assert_eq!(PHYSICAL_MEMORY_OFFSET, 0xffff_8880_0000_0000);
         assert_eq!(KERNEL_VIRT_BASE, 0xffff_ffff_8000_0000);
         assert_ne!(PHYSICAL_MEMORY_OFFSET, KERNEL_VIRT_BASE);

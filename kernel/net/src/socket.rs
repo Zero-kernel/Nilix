@@ -15727,7 +15727,7 @@ mod tests {
     // never register one), the TX ownership predicate must admit ONLY the root
     // namespace — the fail-closed early-boot contract.
     #[test]
-    fn d1_iso_unregistered_device_gate_admits_only_root_ns() {
+    fn unregistered_device_gate_admits_only_root_ns() {
         assert!(
             netns_owns_device(0, 0),
             "unregistered gate must admit the root namespace"
@@ -15793,7 +15793,7 @@ mod tests {
     }
 
     #[test]
-    fn ksa013_socket_status_is_shared_and_independent_between_sockets() {
+    fn socket_status_is_shared_and_independent_between_sockets() {
         let socket = test_socket(0x1301, SocketType::Dgram, SocketProtocol::Udp);
         let duplicate = socket.clone();
         let independent = test_socket(0x1302, SocketType::Dgram, SocketProtocol::Udp);
@@ -15832,7 +15832,7 @@ mod tests {
     }
 
     #[test]
-    fn c3_port_uncharge_drain_takes_no_lock_until_an_event_is_stored() {
+    fn port_uncharge_drain_takes_no_lock_until_an_event_is_stored() {
         use std::sync::atomic::AtomicBool as StdAtomicBool;
         use std::sync::Arc as StdArc;
         use std::time::{Duration, Instant};
@@ -15885,7 +15885,7 @@ mod tests {
     }
 
     #[test]
-    fn c3_port_uncharge_stored_during_a_drain_is_drained_by_the_next() {
+    fn port_uncharge_stored_during_a_drain_is_drained_by_the_next() {
         let table = SocketTable::new();
         table.enqueue_port_uncharge(51, 1);
 
@@ -15943,7 +15943,7 @@ mod tests {
     }
 
     #[test]
-    fn c3_port_uncharge_sequence_moves_only_once_the_event_is_in_its_tier() {
+    fn port_uncharge_sequence_moves_only_once_the_event_is_in_its_tier() {
         use std::sync::atomic::AtomicBool as StdAtomicBool;
         use std::sync::Arc as StdArc;
         use std::time::Duration;
@@ -15986,7 +15986,7 @@ mod tests {
     }
 
     #[test]
-    fn r188_deferred_port_uncharge_overflow_is_retained_in_emergency_tier() {
+    fn deferred_port_uncharge_overflow_is_retained_in_emergency_tier() {
         let table = SocketTable::new();
         {
             let mut primary = table.port_uncharge_pending.lock();
@@ -16014,7 +16014,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_25_socket_arc_charge_outlives_payload_until_control_block_free() {
+    fn socket_arc_charge_outlives_payload_until_control_block_free() {
         let sock = test_socket(0x1800, SocketType::Dgram, SocketProtocol::Udp);
         let allocator = *Arc::allocator(&sock);
         assert!(allocator.charge_is_live_for_test());
@@ -16033,7 +16033,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_25_socket_arc_allocator_capability_is_single_use() {
+    fn socket_arc_allocator_capability_is_single_use() {
         let sock = test_socket(0x1801, SocketType::Dgram, SocketProtocol::Udp);
         let allocator = *Arc::allocator(&sock);
         let layout = Layout::from_size_align(64, 8).expect("valid test layout");
@@ -16053,7 +16053,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_25_standalone_wait_queue_uses_control_block_lifetime_charge() {
+    fn standalone_wait_queue_uses_control_block_lifetime_charge() {
         mm::publish_heap_budgets();
         let queue = WaitQueue::try_new_arc().expect("standalone wait-queue admission");
         let allocator = *Arc::allocator(&queue);
@@ -16065,7 +16065,7 @@ mod tests {
     }
 
     #[test]
-    fn r180_registry_fault_rolls_back_quota_id_and_publication() {
+    fn registry_fault_rolls_back_quota_id_and_publication() {
         mm::publish_heap_budgets();
         let table = SocketTable::new();
         table.sockets.write().fail_next_growth_for_test();
@@ -16083,7 +16083,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_36_stale_tcp_owner_cannot_remove_same_tuple_replacement() {
+    fn stale_tcp_owner_cannot_remove_same_tuple_replacement() {
         let _counter_guard = lock_test_tcp_counters();
         test_reset_counters();
         let table = SocketTable::new();
@@ -16191,7 +16191,7 @@ mod tests {
     }
 
     #[test]
-    fn r180_passive_syn_oom_has_no_counter_or_publication_drift() {
+    fn passive_syn_oom_has_no_counter_or_publication_drift() {
         let _counter_guard = lock_test_tcp_counters();
         test_reset_counters();
         let table = SocketTable::new();
@@ -16224,7 +16224,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_7_passive_syn_ack_build_failure_precedes_all_publication() {
+    fn passive_syn_ack_build_failure_precedes_all_publication() {
         let _counter_guard = lock_test_tcp_counters();
         test_reset_counters();
         let table = SocketTable::new();
@@ -16295,7 +16295,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_7_simultaneous_open_build_failure_preserves_complete_tcb() {
+    fn simultaneous_open_build_failure_preserves_complete_tcb() {
         let table = SocketTable::new();
         let namespace = NamespaceId(0x1808);
         let local_ip = Ipv4Addr([10, 0, 0, 1]);
@@ -16447,7 +16447,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_41_active_syn_ack_admission_failure_preserves_syn_sent_transaction() {
+    fn active_syn_ack_admission_failure_preserves_syn_sent_transaction() {
         let table = SocketTable::new();
         let namespace = NamespaceId(0x1841);
         let local_ip = Ipv4Addr([10, 0, 0, 1]);
@@ -16732,7 +16732,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_41_fast_retransmit_admission_failure_preserves_retry_state() {
+    fn fast_retransmit_admission_failure_preserves_retry_state() {
         mm::publish_heap_budgets();
         let table = SocketTable::new();
         let local_ip = Ipv4Addr([10, 0, 0, 1]);
@@ -16841,7 +16841,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_41_empty_send_buffer_duplicate_acks_cannot_poison_recovery() {
+    fn empty_send_buffer_duplicate_acks_cannot_poison_recovery() {
         let table = SocketTable::new();
         let local_ip = Ipv4Addr([10, 0, 0, 1]);
         let remote_ip = Ipv4Addr([10, 0, 0, 2]);
@@ -16883,7 +16883,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_41_fast_retransmit_queue_rejection_preserves_metadata() {
+    fn fast_retransmit_queue_rejection_preserves_metadata() {
         mm::publish_heap_budgets();
         let table = SocketTable::new();
         let local_ip = Ipv4Addr([10, 0, 0, 1]);
@@ -16962,7 +16962,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_41_newreno_partial_ack_allocation_failure_retries_pending_segment() {
+    fn newreno_partial_ack_allocation_failure_retries_pending_segment() {
         mm::publish_heap_budgets();
         let table = SocketTable::new();
         let local_ip = Ipv4Addr([10, 0, 0, 1]);
@@ -17044,7 +17044,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_41_newreno_queue_rejection_preserves_retransmit_metadata() {
+    fn newreno_queue_rejection_preserves_retransmit_metadata() {
         mm::publish_heap_budgets();
         let table = SocketTable::new();
         let local_ip = Ipv4Addr([10, 0, 0, 1]);
@@ -17105,7 +17105,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_41_timer_queue_rejection_preserves_data_fin_and_keepalive_metadata() {
+    fn timer_queue_rejection_preserves_data_fin_and_keepalive_metadata() {
         mm::publish_heap_budgets();
         let table = SocketTable::new();
         let local_ip = Ipv4Addr([10, 0, 0, 1]);
@@ -17223,7 +17223,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_41_peer_ack_generation_suppresses_false_rto_and_keepalive_publication() {
+    fn peer_ack_generation_suppresses_false_rto_and_keepalive_publication() {
         mm::publish_heap_budgets();
         let table = SocketTable::new();
         let local_ip = Ipv4Addr([10, 0, 0, 1]);
@@ -17375,7 +17375,7 @@ mod tests {
     }
 
     #[test]
-    fn rf186_3_all_timer_cleanup_kinds_roll_back_on_worklist_oom() {
+    fn all_timer_cleanup_kinds_roll_back_on_worklist_oom() {
         let mut completed_cases = 0usize;
         assert_timer_cleanup_reserve_failure_is_retryable(TcpState::TimeWait, true, |tcb| {
             tcb.time_wait_start = 1;
@@ -17417,7 +17417,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_7_ack_and_fin_progress_win_before_timer_transaction() {
+    fn ack_and_fin_progress_win_before_timer_transaction() {
         let table = SocketTable::new();
         let sock = test_socket(0x1808, SocketType::Stream, SocketProtocol::Tcp);
         let mut tcb = TcpControlBlock::new_client(
@@ -17457,7 +17457,7 @@ mod tests {
     }
 
     #[test]
-    fn r180_stateful_passive_publication_rolls_back_id_and_all_accounting() {
+    fn stateful_passive_publication_rolls_back_id_and_all_accounting() {
         let _counter_guard = lock_test_tcp_counters();
         test_reset_counters();
         let table = SocketTable::new();
@@ -17505,7 +17505,7 @@ mod tests {
     }
 
     #[test]
-    fn n4_6_published_passive_child_rebinds_wait_queues_and_partial_tcp_send() {
+    fn published_passive_child_rebinds_wait_queues_and_partial_tcp_send() {
         let _counter_guard = lock_test_tcp_counters();
         test_reset_counters();
         let table = SocketTable::new();
@@ -17573,7 +17573,7 @@ mod tests {
     }
 
     #[test]
-    fn r180_cookie_passive_publication_rolls_back_id_accept_and_active_count() {
+    fn cookie_passive_publication_rolls_back_id_accept_and_active_count() {
         let _counter_guard = lock_test_tcp_counters();
         test_reset_counters();
         let table = SocketTable::new();
@@ -17617,7 +17617,7 @@ mod tests {
     }
 
     #[test]
-    fn r180_listen_auto_bind_rollback_is_owner_checked_and_clears_metadata() {
+    fn listen_auto_bind_rollback_is_owner_checked_and_clears_metadata() {
         let table = SocketTable::new();
         let namespace = NamespaceId(45);
         let sock = test_socket_in_ns(77, SocketType::Stream, SocketProtocol::Tcp, namespace);
@@ -17645,7 +17645,7 @@ mod tests {
     }
 
     #[test]
-    fn r180_udp_queue_growth_dequeue_and_teardown_are_symmetric() {
+    fn udp_queue_growth_dequeue_and_teardown_are_symmetric() {
         let table = SocketTable::new();
         let sock = test_socket(0x1802, SocketType::Dgram, SocketProtocol::Udp);
         assert!(sock.enqueue_rx(Ipv4Addr([10, 0, 0, 2]), 40000, &[0x5a; 128], 1,));
@@ -17672,7 +17672,7 @@ mod tests {
     }
 
     #[test]
-    fn r180_tcp_all_retained_queue_states_drop_cleanly() {
+    fn tcp_all_retained_queue_states_drop_cleanly() {
         let sock = test_socket(0x1803, SocketType::Stream, SocketProtocol::Tcp);
         let mut tcb = TcpControlBlock::new_client(
             Ipv4Addr([10, 0, 0, 1]),
@@ -17716,7 +17716,7 @@ mod tests {
     }
 
     #[test]
-    fn r180_recv_gate_placeholder_is_removed_after_payload_growth_failure() {
+    fn recv_gate_placeholder_is_removed_after_payload_growth_failure() {
         let table = SocketTable::new();
         let namespace = NamespaceId(46);
         let mut tcb = TcpControlBlock::new_client(
@@ -17886,7 +17886,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_26_close_vs_bind_leaves_no_registry_metadata_or_quota_ghost() {
+    fn close_vs_bind_leaves_no_registry_metadata_or_quota_ghost() {
         mm::publish_heap_budgets();
         let table = Arc::new(SocketTable::new());
         let namespace = NamespaceId(0x1826_01);
@@ -17917,7 +17917,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_26_close_vs_connect_leaves_no_tuple_tcb_or_quota_ghost() {
+    fn close_vs_connect_leaves_no_tuple_tcb_or_quota_ghost() {
         mm::publish_heap_budgets();
         let table = Arc::new(SocketTable::new());
         let namespace = NamespaceId(0x1826_02);
@@ -17951,7 +17951,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_26_close_vs_listen_leaves_no_binding_tcb_or_backlog_ghost() {
+    fn close_vs_listen_leaves_no_binding_tcb_or_backlog_ghost() {
         mm::publish_heap_budgets();
         let table = Arc::new(SocketTable::new());
         let namespace = NamespaceId(0x1826_03);
@@ -18055,7 +18055,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_26_shutdown_established_close_race_returns_prepared_fin() {
+    fn shutdown_established_close_race_returns_prepared_fin() {
         assert_shutdown_close_race_returns_committed_fin(
             TcpState::Established,
             TcpState::FinWait1,
@@ -18064,7 +18064,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_26_shutdown_close_wait_close_race_returns_prepared_fin() {
+    fn shutdown_close_wait_close_race_returns_prepared_fin() {
         assert_shutdown_close_race_returns_committed_fin(
             TcpState::CloseWait,
             TcpState::LastAck,
@@ -18349,7 +18349,7 @@ mod tests {
     }
 
     #[test]
-    fn r190_2_udp_rx_queue_is_byte_capped_per_socket() {
+    fn udp_rx_queue_is_byte_capped_per_socket() {
         let sock = test_socket(190, SocketType::Dgram, SocketProtocol::Udp);
         let src = Ipv4Addr([10, 19, 0, 2]);
         let big = alloc::vec![0x42u8; crate::udp::UDP_MAX_PAYLOAD];
@@ -18460,7 +18460,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_27_zero_length_tcp_send_is_allocation_free_and_non_mutating() {
+    fn zero_length_tcp_send_is_allocation_free_and_non_mutating() {
         let table = SocketTable::new();
         let sock = test_socket(0x1827_01, SocketType::Stream, SocketProtocol::Tcp);
         let local_ip = Ipv4Addr([10, 27, 1, 1]);
@@ -18545,7 +18545,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_27_zero_length_udp_send_emits_header_only_datagram() {
+    fn zero_length_udp_send_emits_header_only_datagram() {
         let table = SocketTable::new();
         let sock = test_socket(0x1827_03, SocketType::Dgram, SocketProtocol::Udp);
         let src_ip = Ipv4Addr([10, 27, 2, 1]);
@@ -18587,7 +18587,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_27_zero_length_tcp_recv_is_immediate_and_non_consuming() {
+    fn zero_length_tcp_recv_is_immediate_and_non_consuming() {
         let table = SocketTable::new();
         let sock = test_socket(92, SocketType::Stream, SocketProtocol::Tcp);
         let local_ip = Ipv4Addr([10, 0, 0, 1]);
@@ -18631,7 +18631,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_27_zero_length_udp_recv_consumes_one_and_reports_source() {
+    fn zero_length_udp_recv_consumes_one_and_reports_source() {
         let table = SocketTable::new();
         let sock = test_socket(0x1827_05, SocketType::Dgram, SocketProtocol::Udp);
         assert!(sock.enqueue_rx(Ipv4Addr([10, 27, 3, 1]), 31_327, b"first", 1));

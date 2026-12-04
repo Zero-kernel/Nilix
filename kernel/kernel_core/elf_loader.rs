@@ -1879,7 +1879,7 @@ mod tests {
     }
 
     #[test]
-    fn n2_1_exec_image_append_read_and_e2big_limits() {
+    fn exec_image_append_read_and_e2big_limits() {
         assert_eq!(MAX_EXEC_IMAGE_BYTES, 64 * 1024 * 1024);
         assert!(MAX_EXEC_IMAGE_BYTES > 256 * 1024);
 
@@ -1920,7 +1920,7 @@ mod tests {
     }
 
     #[test]
-    fn n2_1_elf_segment_and_total_page_budgets() {
+    fn elf_segment_and_total_page_budgets() {
         assert_eq!(MAX_ELF_SEGMENT_PAGES, 16384);
         assert_eq!(MAX_ELF_TOTAL_PAGES, 32768);
 
@@ -1948,7 +1948,7 @@ mod tests {
     }
 
     #[test]
-    fn n2_1_validate_large_elf_and_phdr_bounds() {
+    fn validate_large_elf_and_phdr_bounds() {
         let len = 300 * 1024;
         let bytes = build_synthetic_elf64(len, USER_BASE as u64, len as u64, 2 * 1024 * 1024);
         let img = ExecImage::from_vec(bytes);
@@ -1975,7 +1975,7 @@ mod tests {
     }
 
     #[test]
-    fn n3_3_pie_et_dyn_and_pt_interp_parser_contract() {
+    fn pie_et_dyn_and_pt_interp_parser_contract() {
         // Build an ET_DYN PIE image with PT_LOAD at vaddr=0 and PT_INTERP pointing
         // to `/lib/ld-musl-x86_64.so.1\0`.
         let interp = b"/lib/ld-musl-x86_64.so.1\0";

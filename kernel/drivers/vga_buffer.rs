@@ -2342,13 +2342,13 @@ mod tests {
     }
 
     #[test]
-    fn td_serial_1_short_output_is_one_chunk() {
+    fn serial_short_output_is_one_chunk() {
         let input = "hello\nworld\n";
         assert_eq!(chunks(false, input), [input.as_bytes().to_vec()]);
     }
 
     #[test]
-    fn td_serial_1_overflow_splits_after_the_last_newline() {
+    fn serial_overflow_splits_after_the_last_newline() {
         let first = std::format!("{}\n", "a".repeat(199));
         let second = std::format!("{}\n", "b".repeat(99));
         let input = std::format!("{}{}", first, second);
@@ -2357,7 +2357,7 @@ mod tests {
     }
 
     #[test]
-    fn td_serial_1_long_line_splits_between_characters() {
+    fn serial_long_line_splits_between_characters() {
         let input = "\u{4e2d}".repeat(200);
         let emitted = chunks(false, &input);
         assert!(emitted.len() >= 3);
@@ -2365,7 +2365,7 @@ mod tests {
     }
 
     #[test]
-    fn td_serial_1_newline_at_the_start_still_terminates() {
+    fn serial_newline_at_the_start_still_terminates() {
         let input = std::format!("\n{}", "\u{4e2d}".repeat(100));
         let emitted = chunks(false, &input);
         assert_eq!(emitted[0], b"\n");
@@ -2373,7 +2373,7 @@ mod tests {
     }
 
     #[test]
-    fn td_serial_1_only_kernel_output_is_sanitized() {
+    fn serial_only_kernel_output_is_sanitized() {
         let input = "a\u{1b}[31mb\r\n";
         assert_eq!(chunks(false, input).concat(), input.as_bytes());
         assert_eq!(chunks(true, input).concat(), b"a?[31mb?\n");
@@ -2426,7 +2426,7 @@ mod tests {
     }
 
     #[test]
-    fn c3_display_backend_is_the_framebuffer_then_the_text_buffer_then_absent() {
+    fn display_backend_is_the_framebuffer_then_the_text_buffer_then_absent() {
         assert_eq!(display_backend(true, true), DisplayBackend::Framebuffer);
         assert_eq!(display_backend(true, false), DisplayBackend::Framebuffer);
         assert_eq!(display_backend(false, true), DisplayBackend::VgaText);
@@ -2436,7 +2436,7 @@ mod tests {
     /// The hosted process has nothing mapped at the text buffer's address,
     /// so a single access to it would end this test with a fault.
     #[test]
-    fn c3_console_output_reaches_only_the_serial_port_without_a_display() {
+    fn console_output_reaches_only_the_serial_port_without_a_display() {
         let _guard = serial_test_state();
         disable_text_display();
         assert_eq!(active_display(), DisplayBackend::Absent);
@@ -2452,7 +2452,7 @@ mod tests {
     /// has no display either, and `has_display` is what the kernel reports
     /// it from.
     #[test]
-    fn c3_a_framebuffer_refused_for_its_geometry_leaves_no_display() {
+    fn a_framebuffer_refused_for_its_geometry_leaves_no_display() {
         let _guard = serial_test_state();
         disable_text_display();
         // 1024 x 768 at four bytes a pixel does not fit in one page.
@@ -2471,7 +2471,7 @@ mod tests {
     }
 
     #[test]
-    fn td_serial_1_hold_releases_and_tracks_the_open_line() {
+    fn serial_hold_releases_and_tracks_the_open_line() {
         let _guard = serial_test_state();
         serial_emit(SerialStream::User(5), b"prompt> ");
         assert_eq!(SERIAL_OWNER_CPU.load(Ordering::SeqCst), NO_SERIAL_OWNER);
@@ -2487,7 +2487,7 @@ mod tests {
     }
 
     #[test]
-    fn td_serial_1_same_token_reentry_writes_without_the_lock() {
+    fn serial_same_token_reentry_writes_without_the_lock() {
         let _guard = serial_test_state();
         let me = console_owner_token();
         SERIAL_OWNER_CPU.store(me, Ordering::SeqCst);
@@ -2510,7 +2510,7 @@ mod tests {
     }
 
     #[test]
-    fn td_serial_1_stats_wait_for_a_complete_record() {
+    fn serial_stats_wait_for_a_complete_record() {
         let _guard = serial_test_state();
         SERIAL_OWNER_CPU.store(console_owner_token() + 1, Ordering::SeqCst);
         SERIAL_MAX_HOLD_TSC.store(123456, Ordering::Relaxed);
@@ -2532,7 +2532,7 @@ mod tests {
     }
 
     #[test]
-    fn td_serial_1_waiter_writes_after_the_other_cpu_releases() {
+    fn serial_waiter_writes_after_the_other_cpu_releases() {
         let _guard = serial_test_state();
         let other = console_owner_token() + 1;
         SERIAL_OWNER_CPU.store(other, Ordering::SeqCst);
@@ -2547,7 +2547,7 @@ mod tests {
     }
 
     #[test]
-    fn td_serial_1_panic_claim_keeps_the_lock_for_this_cpu() {
+    fn serial_panic_claim_keeps_the_lock_for_this_cpu() {
         let _guard = serial_test_state();
         serial_emit(SerialStream::Shell, b"/ nilix# ");
         PANIC_CLAIM_STARTED.store(false, Ordering::SeqCst);
@@ -2565,7 +2565,7 @@ mod tests {
     }
 
     #[test]
-    fn r190_13_serial_sanitizer_neutralizes_terminal_controls() {
+    fn serial_sanitizer_neutralizes_terminal_controls() {
         for ch in [
             '\u{1b}', '\r', '\u{7}', '\u{8}', '\u{0}', '\u{7f}', '\u{9b}',
         ] {

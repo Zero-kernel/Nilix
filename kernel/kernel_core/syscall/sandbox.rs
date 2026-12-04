@@ -982,7 +982,7 @@ pub(super) fn sys_arch_prctl(code: i32, addr: u64) -> SyscallResult {
 }
 
 #[cfg(test)]
-mod r190_5_segment_base_tests {
+mod segment_base_tests {
     use super::*;
 
     #[test]

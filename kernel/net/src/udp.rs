@@ -560,7 +560,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_41_udp_admission_failure_preserves_fail_closed_error() {
+    fn udp_admission_failure_preserves_fail_closed_error() {
         WirePacket::fail_next_admission_for_test();
         assert_eq!(
             build_udp_datagram(

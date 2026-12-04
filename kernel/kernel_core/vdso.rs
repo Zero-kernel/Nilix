@@ -681,7 +681,7 @@ mod tests {
     }
 
     #[test]
-    fn n3_4_vdso_elf_and_vvar_contract() {
+    fn vdso_elf_and_vvar_contract() {
         let mut page = [0u8; 4096];
         build_vdso_elf_page(&mut page);
 

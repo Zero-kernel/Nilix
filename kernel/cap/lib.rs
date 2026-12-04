@@ -1543,7 +1543,7 @@ mod tests {
     }
 
     #[test]
-    fn ksa005_exec_preserves_unflagged_fd_caps_and_revokes_native_cloexec() {
+    fn cap_cloexec_exec_preserves_unflagged_fd_caps_and_revokes_native() {
         let mut inner = CapTableInner::with_capacity(4);
         let file = inner
             .allocate(CapEntry::with_flags(
@@ -1665,7 +1665,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_37_prepared_capability_is_invisible_and_rollback_exact() {
+    fn prepared_capability_is_invisible_and_rollback_exact() {
         // Exercise the locked inner transaction directly so this remains a
         // true hosted test (x86 interrupt masking is privileged in user mode).
         let mut inner = CapTableInner::with_capacity(1);
@@ -1692,7 +1692,7 @@ mod tests {
     }
 
     #[test]
-    fn rf186_23_empty_rollback_reclaims_and_growth_target_is_bounded() {
+    fn cap_backing_empty_rollback_reclaims_and_growth_target_is_bounded() {
         // RF186-23 FIX: pin the distinction that the boot self-test missed.
         // A sole reservation cancellation reclaims all empty backing; it does
         // not promise that the next reservation reuses the old slot index.
@@ -1727,7 +1727,7 @@ mod tests {
     }
 
     #[test]
-    fn rf186_23_pinned_backing_reuses_slot_with_new_generation() {
+    fn cap_backing_pinned_reuses_slot_with_new_generation() {
         // Exact index reuse is a conditional internal behavior only while a
         // live capability pins the backing. Keep that case separate from the
         // empty-table reclamation contract above.
@@ -1758,7 +1758,7 @@ mod tests {
     }
 
     #[test]
-    fn rf186_23_try_new_empty_arc_allocates_zero_backing_until_growth() {
+    fn cap_backing_try_new_empty_arc_allocates_zero_until_growth() {
         let table = CapTable::try_new_empty_arc().expect("empty CapTable Arc allocation");
         let inner = table.inner.lock();
         assert!(inner.slots.is_empty());
@@ -1770,7 +1770,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_37_prepared_capability_survives_last_live_revoke() {
+    fn prepared_capability_survives_last_live_revoke() {
         let mut inner = CapTableInner::with_capacity(2);
         let live = inner
             .allocate(CapEntry::new(CapObject::Process(1), CapRights::SIGNAL))
@@ -1793,7 +1793,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_37_index_walk_revoke_defers_backing_reclamation() {
+    fn index_walk_revoke_defers_backing_reclamation() {
         let mut inner = CapTableInner::with_capacity(2);
         let first = inner
             .allocate(CapEntry::new(CapObject::Process(1), CapRights::SIGNAL))

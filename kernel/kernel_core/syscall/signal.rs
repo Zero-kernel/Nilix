@@ -3973,7 +3973,7 @@ pub fn deliver_forced_sigtrap_on_exception_return(
 }
 
 #[cfg(test)]
-mod n2_6a_signal_tests {
+mod signal_tests {
     use super::*;
     use crate::signal::{
         RtSigQueue, SigAltStack, SigInfo, Signal, MAX_QUEUED_RT_SIGNALS, MINSIGSTKSZ, SA_ONSTACK,
@@ -3981,7 +3981,7 @@ mod n2_6a_signal_tests {
     };
 
     #[test]
-    fn n2_6a_rt_sigqueue_fifo_and_bounded_capacity() {
+    fn rt_sigqueue_fifo_and_bounded_capacity() {
         let sig34 = Signal::from_raw(34).unwrap();
         let sig35 = Signal::from_raw(35).unwrap();
         assert!(sig34.is_realtime());
@@ -4021,7 +4021,7 @@ mod n2_6a_signal_tests {
     }
 
     #[test]
-    fn n2_6a_siginfo_wire_roundtrip_and_zero_padding() {
+    fn siginfo_wire_roundtrip_and_zero_padding() {
         let info = SigInfo {
             signo: 36,
             errno: 7,
@@ -4045,7 +4045,7 @@ mod n2_6a_signal_tests {
     }
 
     #[test]
-    fn n2_6a_sigaltstack_validation_and_on_stack_eperm() {
+    fn sigaltstack_validation_and_on_stack_eperm() {
         let mut cur = SigAltStack::disabled();
         let main_rsp = 0x7FFF_0000u64;
 
@@ -4156,7 +4156,7 @@ mod n2_6a_signal_tests {
     }
 
     #[test]
-    fn n2_6a_sa_onstack_layout_and_sigframe_full_fields() {
+    fn sa_onstack_layout_and_sigframe_full_fields() {
         let alt = SigAltStack {
             sp: 0x50_0000,
             size: MINSIGSTKSZ as u64,
@@ -4249,7 +4249,7 @@ mod n2_6a_signal_tests {
     }
 
     #[test]
-    fn n2_6a_sa_restart_syscall_classification() {
+    fn sa_restart_syscall_classification() {
         use seccomp::syscall_table as st;
         let z = [0u64; 6];
         for nr in [
@@ -4301,7 +4301,7 @@ mod n2_6a_signal_tests {
     }
 
     #[test]
-    fn n2_6a_process_group_rt_queue_and_sigwait_fifo() {
+    fn process_group_rt_queue_and_sigwait_fifo() {
         let proc_arc = Arc::new(crate::owner_lock::OwnerCpuMutex::new(
             crate::process::Process::new(901, 1, alloc::string::String::from("rt-test"), 10),
         ));

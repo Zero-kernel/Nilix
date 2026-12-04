@@ -1065,7 +1065,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rf180_41_wire_owner_reports_charge_and_fault_is_retryable() {
+    fn wire_owner_reports_charge_and_fault_is_retryable() {
         mm::publish_heap_budgets();
 
         let packet = WirePacket::try_copy_from_slice(&[0x5a; 128])
@@ -1093,7 +1093,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_41_multipart_bytes_and_in_place_prepend_are_exact() {
+    fn multipart_bytes_and_in_place_prepend_are_exact() {
         let mut packet = WirePacket::try_from_slices(&[&[1, 2], &[3, 4, 5]])
             .expect("multipart packet admission");
         assert_eq!(packet.as_slice(), &[1, 2, 3, 4, 5]);

@@ -718,7 +718,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_dma_gate_allows_only_absent_hardware_to_restore_legacy() {
+    fn dma_gate_allows_only_absent_hardware_to_restore_legacy() {
         let probing = IommuGateState::Legacy
             .begin_probe()
             .expect("legacy begins probing");
@@ -731,7 +731,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_dma_gate_requires_verified_hooks_before_active_commit() {
+    fn dma_gate_requires_verified_hooks_before_active_commit() {
         let probing = IommuGateState::Legacy
             .begin_probe()
             .expect("legacy begins probing");
@@ -744,7 +744,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_dma_hook_registration_rejects_conflicting_identity() {
+    fn dma_hook_registration_rejects_conflicting_identity() {
         let expected = IommuOps {
             kernel_domain_id: 0,
             map_range: map_a,

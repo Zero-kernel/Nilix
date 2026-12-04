@@ -292,7 +292,7 @@ pub(super) const fn child_sigaltstack_for_clone(
 }
 
 #[cfg(test)]
-mod rf186_clone_contract_tests {
+mod clone_contract_tests {
     use super::*;
 
     #[test]
@@ -337,7 +337,7 @@ mod rf186_clone_contract_tests {
     }
 
     #[test]
-    fn n4_4_clone3_args_validation_contract() {
+    fn clone3_args_validation_contract() {
         // Basic fork-like clone3 with SIGCHLD.
         let fork_args = CloneArgs {
             flags: 0,
@@ -6474,7 +6474,7 @@ pub(super) fn sys_waitid(
 /// `setpgid(2)`, `ThreadGroup` job-control ledger, and `ConsoleTty` state
 /// machines on the host target.
 #[cfg(all(test, feature = "host_harness", not(target_os = "none")))]
-mod st_k3_waitid_oracle_tests {
+mod waitid_oracle_tests {
     use super::*;
 
     #[test]
@@ -6571,7 +6571,7 @@ mod st_k3_waitid_oracle_tests {
     }
 
     #[test]
-    fn n2_5_wstatus_and_waitid_job_control_encoding() {
+    fn wstatus_and_waitid_job_control_encoding() {
         assert_eq!(WaitEventKind::Exited(42).encode_wstatus(), 42 << 8);
         assert_eq!(
             WaitEventKind::Stopped(19).encode_wstatus(),
@@ -6593,7 +6593,7 @@ mod st_k3_waitid_oracle_tests {
     }
 
     #[test]
-    fn n2_5_setpgid_posix_rules() {
+    fn setpgid_posix_rules() {
         // Self creating its own PGID succeeds when not a session leader.
         assert!(validate_setpgid_rules(10, 1, 10, 1, 1, false, 10, true).is_ok());
         // Session leader cannot change its own PGID -> EPERM.
@@ -6626,7 +6626,7 @@ mod st_k3_waitid_oracle_tests {
     }
 
     #[test]
-    fn n2_5_thread_group_job_wait_ledger_and_ctty_state() {
+    fn thread_group_job_wait_ledger_and_ctty_state() {
         let tg = crate::process::ThreadGroup::new();
         tg.init_job_control(50);
         assert_eq!(
@@ -6670,7 +6670,7 @@ mod st_k3_waitid_oracle_tests {
     }
 
     #[test]
-    fn n2_5_console_tty_attach_fg_pgid_and_steal_rules() {
+    fn console_tty_attach_fg_pgid_and_steal_rules() {
         // Exercise console_tty transitions using an isolated high session ID.
         let sid_a = 880_001;
         let sid_b = 880_002;
@@ -6739,7 +6739,7 @@ mod st_k3_waitid_oracle_tests {
     }
 
     #[test]
-    fn n2_4_setuid_setgid_and_cap_emulation_rules() {
+    fn setuid_setgid_and_cap_emulation_rules() {
         let mut root = crate::process::Credentials::with_ids(0, 0, 0, 0);
         assert!(root.has_cap(crate::process::CAP_SETUID));
         assert!(root.has_cap(crate::process::CAP_SETGID));
@@ -6774,7 +6774,7 @@ mod st_k3_waitid_oracle_tests {
     }
 
     #[test]
-    fn n2_4_setreuid_setresuid_and_fsuid_rules() {
+    fn setreuid_setresuid_and_fsuid_rules() {
         let mut c = crate::process::Credentials::with_ids(0, 0, 0, 0);
 
         // Temporarily drop euid to 1000 while retaining uid=0, suid=0.
@@ -6806,7 +6806,7 @@ mod st_k3_waitid_oracle_tests {
     }
 
     #[test]
-    fn n2_4_capget_capset_version_and_subset_rules() {
+    fn capget_capset_version_and_subset_rules() {
         assert_eq!(cap_version_entries(LINUX_CAPABILITY_VERSION_1), Some(1));
         assert_eq!(cap_version_entries(LINUX_CAPABILITY_VERSION_2), Some(2));
         assert_eq!(cap_version_entries(LINUX_CAPABILITY_VERSION_3), Some(2));
@@ -6834,7 +6834,7 @@ mod st_k3_waitid_oracle_tests {
     }
 
     #[test]
-    fn n2_4_exec_setid_respects_no_new_privs_and_sets_at_secure() {
+    fn exec_setid_respects_no_new_privs_and_sets_at_secure() {
         // Without no_new_privs: setuid=0 elevates euid and sets AT_SECURE=1.
         let (sc, tr) = super::exec::compute_exec_setid_transition(
             1000,

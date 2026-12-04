@@ -403,7 +403,7 @@ mod tests {
     use namespace_accounting::tests::{check_concurrent, check_constructor, check_depth};
 
     #[test]
-    fn ksa003_mount_constructor_failures_and_lifetime() {
+    fn mount_constructor_failures_and_lifetime() {
         let root = Arc::new(MountNamespace::new_root());
         check_constructor(
             |context| MountNamespace::new_child_with_context(Arc::clone(&root), context),
@@ -423,7 +423,7 @@ mod tests {
     }
 
     #[test]
-    fn ksa003_mount_depth_retains_and_releases_parents() {
+    fn mount_depth_retains_and_releases_parents() {
         check_depth(
             Arc::new(MountNamespace::new_root()),
             MAX_MNT_NS_LEVEL,
@@ -433,7 +433,7 @@ mod tests {
     }
 
     #[test]
-    fn ksa003_mount_concurrent_limit() {
+    fn mount_concurrent_limit() {
         let root = Arc::new(MountNamespace::new_root());
         check_concurrent(|context| {
             MountNamespace::new_child_with_context(Arc::clone(&root), context)

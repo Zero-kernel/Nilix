@@ -5711,7 +5711,7 @@ mod tests {
     }
 
     #[test]
-    fn gap5_futex_sibling_gate_wait_is_bounded_and_full_registry_fails_fast() {
+    fn futex_sibling_gate_wait_is_bounded_and_full_registry_fails_fast() {
         use alloc::vec::Vec;
 
         let _serial = crate::HEAP_TEST_LOCK.lock();

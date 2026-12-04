@@ -586,7 +586,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn n4_5_rtentry_decode_and_broadcast_math() {
+    fn rtentry_decode_and_broadcast_math() {
         let mut raw = [0u8; 120];
         let dst = encode_sockaddr_in_bytes([192, 168, 50, 0], 0);
         let gw = encode_sockaddr_in_bytes([10, 0, 2, 2], 0);

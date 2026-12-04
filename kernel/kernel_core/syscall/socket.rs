@@ -1855,7 +1855,7 @@ mod fd_open_transaction_tests {
     }
 
     #[test]
-    fn ksa013_nofile_rejection_precedes_truncate_finalization() {
+    fn nofile_rejection_precedes_truncate_finalization() {
         let (prepared, length, calls) = prepare_probe(false);
         let mut process = Process::new(0x004013, 1, String::from("nofile-open-test"), 120);
         process.rlimits[crate::process::RLIMIT_NOFILE].rlim_cur = 0;
@@ -1867,7 +1867,7 @@ mod fd_open_transaction_tests {
     }
 
     #[test]
-    fn ksa004_publication_preflight_errors_never_truncate() {
+    fn publication_preflight_errors_never_truncate() {
         for error in [
             SyscallError::ENOMEM,
             SyscallError::EMFILE,
@@ -1886,7 +1886,7 @@ mod fd_open_transaction_tests {
     }
 
     #[test]
-    fn ksa004_finalization_failure_returns_preflight_ownership() {
+    fn finalization_failure_returns_preflight_ownership() {
         let (prepared, length, calls) = prepare_probe(true);
         let resource = Arc::new(());
         let result = prepared.finish_after(|_| Ok(resource.clone()));
@@ -1897,7 +1897,7 @@ mod fd_open_transaction_tests {
     }
 
     #[test]
-    fn ksa004_success_truncates_once_after_preflight() {
+    fn success_truncates_once_after_preflight() {
         let (prepared, length, calls) = prepare_probe(false);
         let (descriptor, publication) = prepared
             .finish_after(|_| {
@@ -1914,7 +1914,7 @@ mod fd_open_transaction_tests {
     }
 
     #[test]
-    fn ksa005_poll_follows_objects_not_standard_fd_numbers() {
+    fn poll_follows_objects_not_standard_fd_numbers() {
         mm::publish_heap_budgets();
         let mut process = Process::new(0x004006, 1, String::from("poll-fd-test"), 120);
         for fd in 0..3 {
@@ -1941,7 +1941,7 @@ mod fd_open_transaction_tests {
 }
 
 #[cfg(test)]
-mod rf180_37_socket_publication_tests {
+mod socket_publication_tests {
     use super::*;
     use alloc::collections::VecDeque;
     use core::cell::Cell;
@@ -1955,7 +1955,7 @@ mod rf180_37_socket_publication_tests {
     }
 
     #[test]
-    fn rf180_37_socket_resource_failure_precedes_all_publication() {
+    fn socket_resource_failure_precedes_all_publication() {
         // RF180-37 FIX: deterministic ENOMEM/EMFILE injection at the exact
         // preflight boundary. The socket-publication closure is a tripwire;
         // capability publication is independently covered by cap's prepared-
@@ -1979,7 +1979,7 @@ mod rf180_37_socket_publication_tests {
     }
 
     #[test]
-    fn rf180_37_socket_publish_failure_drops_every_prepared_resource() {
+    fn socket_publish_failure_drops_every_prepared_resource() {
         let drops = Cell::new(0usize);
         let result = socket_publish_after_preflight(
             || Ok::<_, SyscallError>(DropMarker(&drops)),
@@ -1990,7 +1990,7 @@ mod rf180_37_socket_publication_tests {
     }
 
     #[test]
-    fn rf180_37_accept_failure_keeps_child_queued_and_retryable() {
+    fn accept_failure_keeps_child_queued_and_retryable() {
         for error in [SyscallError::ENOMEM, SyscallError::EMFILE] {
             let child = 0x1803_7000_u64;
             let mut queue = VecDeque::from([child]);
@@ -2026,7 +2026,7 @@ mod rf180_37_socket_publication_tests {
     }
 
     #[test]
-    fn rf180_37_accept_lost_race_releases_preflight_before_retry() {
+    fn accept_lost_race_releases_preflight_before_retry() {
         let drops = Cell::new(0usize);
         let attempt = accept_after_preflight(
             true,

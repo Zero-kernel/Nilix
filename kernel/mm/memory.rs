@@ -2331,7 +2331,7 @@ mod tests {
     }
 
     #[test]
-    fn r188_framebuffer_region_must_be_aligned_and_map_contained() {
+    fn framebuffer_region_must_be_aligned_and_map_contained() {
         const BASE: u64 = 0x0400_0000;
         let descriptors = [descriptor(EFI_CONVENTIONAL_MEMORY, BASE, 16)];
         let map = MemoryMapInfo {
@@ -2364,7 +2364,7 @@ mod tests {
     }
 
     #[test]
-    fn n3_1a_select_regions_merges_adjacent_and_spans_pci_hole_above_1gib() {
+    fn select_regions_merges_adjacent_and_spans_pci_hole_above_1gib() {
         let gib = 1024u64 * 1024 * 1024;
         // Simulated 4 GiB Q35 UEFI map:
         // - two adjacent conventional spans in low RAM (16 MiB..1 GiB + 1 GiB..3 GiB)

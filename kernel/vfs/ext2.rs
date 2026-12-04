@@ -4216,7 +4216,7 @@ mod hosted_journal_tests {
     }
 
     #[test]
-    fn r180_6_ordered_data_crash_boundaries() {
+    fn ordered_data_crash_boundaries() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         // Hosted filtering may run this test in isolation, before any sibling
         // publishes the kernel's whole-heap admission budgets.  Keep the crash
@@ -4234,7 +4234,7 @@ mod hosted_journal_tests {
     }
 
     #[test]
-    fn rf180_34_sparse_gap_plan_is_budget_bounded_without_cap_allocation() {
+    fn sparse_gap_plan_is_budget_bounded_without_cap_allocation() {
         mm::publish_heap_budgets();
         let mut traversal =
             super::SparseGapTraversalScratch::try_new(4096).expect("RF180-35 traversal scratch");
@@ -19625,7 +19625,7 @@ impl Inode for Ext2Inode {
 }
 
 #[cfg(test)]
-mod st_k4_barrier_tests {
+mod barrier_tests {
     use super::*;
     use block::{BlockError, DurabilityGuarantee};
     use core::sync::atomic::AtomicUsize;
@@ -20859,7 +20859,7 @@ mod ext2_fastpath_tests {
     }
 
     #[test]
-    fn n3_1c_page_cache_dirty_coherence_across_buffered_write_and_sync() {
+    fn page_cache_dirty_coherence_across_buffered_write_and_sync() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();

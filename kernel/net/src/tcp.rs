@@ -3693,7 +3693,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_41_tcp_wire_admission_failure_is_fail_closed() {
+    fn tcp_wire_admission_failure_is_fail_closed() {
         let src = Ipv4Addr::new(192, 0, 2, 1);
         let dst = Ipv4Addr::new(198, 51, 100, 2);
 
@@ -3729,7 +3729,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_41_tcp_option_wire_bytes_remain_exact() {
+    fn tcp_option_wire_bytes_remain_exact() {
         assert_eq!(
             serialize_tcp_option(&TcpOptionKind::Mss(1460)).as_slice(),
             &[2, 4, 0x05, 0xb4]
@@ -3771,7 +3771,7 @@ mod tests {
     }
 
     #[test]
-    fn rf186_3_active_timeout_owns_simultaneous_open_but_not_passive_child() {
+    fn active_timeout_owns_simultaneous_open_but_not_passive_child() {
         let local = Ipv4Addr::new(10, 0, 0, 1);
         let remote = Ipv4Addr::new(10, 0, 0, 2);
         let mut active = TcpControlBlock::new_client(local, 1000, remote, 2000, 1);
@@ -3794,7 +3794,7 @@ mod tests {
     }
 
     #[test]
-    fn r180_ooo_merge_preflights_complete_transitive_span() {
+    fn ooo_merge_preflights_complete_transitive_span() {
         mm::publish_heap_budgets();
         let mut tcb = TcpControlBlock::new_client(
             Ipv4Addr::new(10, 0, 0, 1),
@@ -3832,7 +3832,7 @@ mod tests {
     }
 
     #[test]
-    fn r180_ooo_queue_growth_failure_is_non_mutating() {
+    fn ooo_queue_growth_failure_is_non_mutating() {
         mm::publish_heap_budgets();
         let mut tcb = TcpControlBlock::new_client(
             Ipv4Addr::new(10, 0, 0, 1),
@@ -3849,7 +3849,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_7_ooo_merge_preserves_earliest_fin_across_wrap() {
+    fn ooo_merge_preserves_earliest_fin_across_wrap() {
         mm::publish_heap_budgets();
         let mut tcb = TcpControlBlock::new_client(
             Ipv4Addr::new(10, 0, 0, 1),

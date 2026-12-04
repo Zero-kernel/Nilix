@@ -4456,7 +4456,7 @@ mod tests {
     }
 
     #[test]
-    fn r190_8_chain_verifiers_reject_any_tampered_byte() {
+    fn chain_verifiers_reject_any_tampered_byte() {
         let mut events = Vec::new();
         let mut prev = ZERO_HASH;
         for timestamp in 1..=3 {
@@ -4521,7 +4521,7 @@ mod tests {
     }
 
     #[test]
-    fn rf186_14_cumulative_loss_survives_snapshot_delta_reset() {
+    fn cumulative_loss_survives_snapshot_delta_reset() {
         let mut ring = AuditRing::with_capacity(2).expect("private ring allocation");
         ring.push(private_test_event(1));
         ring.push(private_test_event(2));

@@ -719,7 +719,7 @@ mod tests {
     }
 
     #[test]
-    fn p3_legacy_irte_literal_words_include_nonzero_destination_and_sid() {
+    fn legacy_irte_literal_words_include_nonzero_destination_and_sid() {
         let entry = Irte::new_msi(0x31, 0xab, 0x1234);
         assert_eq!((entry.lo, entry.hi), (0x0000_ab00_0031_0001, 0x0004_1234));
         let decoded = Irte {
@@ -732,7 +732,7 @@ mod tests {
     }
 
     #[test]
-    fn p3_remappable_msi_literal_words_do_not_add_index_twice() {
+    fn remappable_msi_literal_words_do_not_add_index_twice() {
         for (index, address) in [
             (0, 0xfee0_0018),
             (1, 0xfee0_0038),

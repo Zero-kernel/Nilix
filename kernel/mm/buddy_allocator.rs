@@ -4679,7 +4679,7 @@ mod tests {
     }
 
     #[test]
-    fn n3_1a_multi_zone_pool_alloc_free_pcp_and_below_limit() {
+    fn multi_zone_pool_alloc_free_pcp_and_below_limit() {
         let low_base = 0x1000_0000u64; // 256 MiB
         let high_base = 0x1_0000_0000u64; // 4 GiB (above 3-4 GiB PCI hole)
         let zone_size = 512 * PAGE_SIZE; // 2 MiB per zone
@@ -4727,7 +4727,7 @@ mod tests {
     }
 
     #[test]
-    fn n3_1a_multi_zone_rejects_hole_addresses_and_preserves_refcount_guard() {
+    fn multi_zone_rejects_hole_addresses_and_preserves_refcount_guard() {
         let low_base = 0x1000_0000u64;
         let high_base = 0x1_0000_0000u64;
         let zone_size = 256 * PAGE_SIZE;
@@ -4773,7 +4773,7 @@ mod tests {
     }
 
     #[test]
-    fn n3_1c_buddy_low_watermark_formula_and_reclaim_hook_nonreentrant() {
+    fn buddy_low_watermark_formula_and_reclaim_hook_nonreentrant() {
         // Pure watermark formula across tiny, 256M, 2G, 4G, and 64G page counts.
         assert_eq!(compute_low_watermark_pages(0), 0);
         assert_eq!(compute_low_watermark_pages(32), 8);

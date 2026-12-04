@@ -3138,7 +3138,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_attach_invalidation_faults_never_commit_live() {
+    fn attach_invalidation_faults_never_commit_live() {
         assert_eq!(
             attach_completion_state(false, true),
             AttachmentState::Poisoned(ContextDisposition::PresentOrUnknown)
@@ -3155,7 +3155,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_detach_retry_preserves_cleared_ownership() {
+    fn detach_retry_preserves_cleared_ownership() {
         assert_eq!(
             detach_completion_state(false, true),
             Some(AttachmentState::Poisoned(
@@ -3170,7 +3170,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_only_stable_or_poisoned_records_can_begin_detach() {
+    fn only_stable_or_poisoned_records_can_begin_detach() {
         assert_eq!(
             begin_detach_state(AttachmentState::Live),
             Some((AttachmentState::DetachingPresent, false))
@@ -3185,7 +3185,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_all_transitional_records_participate_in_domain_scans() {
+    fn all_transitional_records_participate_in_domain_scans() {
         let domain_id = 9;
         let records = [
             AttachmentRecord {
@@ -3212,7 +3212,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_qi_tail_wraps_at_the_owned_queue_extent() {
+    fn qi_tail_wraps_at_the_owned_queue_extent() {
         assert_eq!(qi_descriptor_index(0), Some(0));
         assert_eq!(qi_descriptor_index(4080), Some(QI_QUEUE_ENTRIES - 1));
         assert_eq!(qi_next_tail(4080), Some(0));
@@ -3221,7 +3221,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_qi_completion_requires_an_exact_legal_head() {
+    fn qi_completion_requires_an_exact_legal_head() {
         assert_eq!(qi_decode_pointer(0x20), Some(0x20));
         assert_eq!(qi_decode_pointer(0x1000), None);
         assert!(qi_poll_completion(0x20, 1, || (0x20, 1, 0)));
@@ -3232,7 +3232,7 @@ mod tests {
     }
 
     #[test]
-    fn p3_qi_head_without_status_write_or_with_error_never_completes() {
+    fn qi_head_without_status_write_or_with_error_never_completes() {
         assert!(!qi_poll_completion(32, 7, || (32, 0, 0)));
         assert!(!qi_poll_completion(32, 7, || (32, 6, 0)));
         assert!(!qi_poll_completion(32, 7, || (32, 7, 0x10)));
@@ -3245,7 +3245,7 @@ mod tests {
     }
 
     #[test]
-    fn p3_qi_descriptors_match_legacy_raw_words() {
+    fn qi_descriptors_match_legacy_raw_words() {
         assert_eq!(
             CacheInvalidation::ContextDevice(0x28).descriptor().lo,
             0x0000_0028_0000_0031
@@ -3265,7 +3265,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_qi_timeout_sets_sticky_poison() {
+    fn qi_timeout_sets_sticky_poison() {
         let poisoned = AtomicBool::new(false);
         assert_eq!(
             qi_complete_or_poison(&poisoned, false),
@@ -3277,7 +3277,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_repeated_fault_sid_coalesces_without_losing_pending_ownership() {
+    fn repeated_fault_sid_coalesces_without_losing_pending_ownership() {
         let queue = PendingFaultQueue::new();
         let (record, lo, hi) = test_fault(0x4321);
         assert!(queue.publish(record, lo, hi));
@@ -3297,7 +3297,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_capture_and_drain_share_one_nonblocking_pipeline_owner() {
+    fn capture_and_drain_share_one_nonblocking_pipeline_owner() {
         let queue = PendingFaultQueue::new();
         assert!(queue.try_claim_capture());
         assert!(!queue.try_claim_drain());
@@ -3311,7 +3311,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_capture_contention_rearms_level_triggered_recapture() {
+    fn capture_contention_rearms_level_triggered_recapture() {
         let queue = PendingFaultQueue::new();
         assert!(queue.try_claim_drain());
         queue.request_recapture();
@@ -3331,7 +3331,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_failed_fault_consumer_retries_without_republication() {
+    fn failed_fault_consumer_retries_without_republication() {
         let queue = PendingFaultQueue::new();
         let (record, lo, hi) = test_fault(9);
         assert!(queue.publish(record, lo, hi));
@@ -3348,7 +3348,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_fault_drain_cursor_prevents_same_word_republication_starvation() {
+    fn fault_drain_cursor_prevents_same_word_republication_starvation() {
         let queue = PendingFaultQueue::new();
         let (low, low_lo, low_hi) = test_fault(1);
         let (high, high_lo, high_hi) = test_fault(2);
@@ -3374,7 +3374,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_failed_lower_sid_retry_does_not_starve_same_word_peer() {
+    fn failed_lower_sid_retry_does_not_starve_same_word_peer() {
         let queue = PendingFaultQueue::new();
         let (low, low_lo, low_hi) = test_fault(1);
         let (high, high_lo, high_hi) = test_fault(2);
@@ -3404,7 +3404,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_detail_exhaustion_escalates_to_unit_overflow_quarantine() {
+    fn detail_exhaustion_escalates_to_unit_overflow_quarantine() {
         let queue = PendingFaultQueue::new();
         for source_id in 0..FAULT_DETAIL_SLOTS as u16 {
             let (record, lo, hi) = test_fault(source_id);
@@ -3421,7 +3421,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_incomplete_registry_never_skips_global_retirement() {
+    fn incomplete_registry_never_skips_global_retirement() {
         assert_eq!(
             iotlb_retirement_scope(false, false),
             IotlbRetirementScope::Global
@@ -3441,7 +3441,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_translation_disable_state_machine_is_fail_closed() {
+    fn translation_disable_state_machine_is_fail_closed() {
         assert_eq!(
             translation_disable_action(true, true, true, false, false),
             TranslationDisableAction::AlreadyDisabled
@@ -3462,7 +3462,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_translation_enable_rejects_software_hardware_divergence() {
+    fn translation_enable_rejects_software_hardware_divergence() {
         assert_eq!(
             translation_enable_action(false, false),
             TranslationEnableAction::SetTe
@@ -3482,7 +3482,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_context_table_pointer_rejects_null_and_out_of_window() {
+    fn context_table_pointer_rejects_null_and_out_of_window() {
         assert!(!valid_context_table_phys(0));
         assert!(valid_context_table_phys(0x1000));
         assert!(!valid_context_table_phys(max_direct_map_phys()));
@@ -3490,7 +3490,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_sticky_fault_mask_cannot_be_reenabled() {
+    fn sticky_fault_mask_cannot_be_reenabled() {
         assert!(fault_interrupt_update_allowed(true, false));
         assert!(fault_interrupt_update_allowed(false, false));
         assert!(fault_interrupt_update_allowed(false, true));

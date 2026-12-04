@@ -2820,7 +2820,7 @@ impl kernel_core::process::MmapFileBacking for VfsMmapBacking {
 }
 
 #[cfg(test)]
-mod rf180_37_tests {
+mod tests {
     extern crate std;
 
     use super::*;
@@ -2864,7 +2864,7 @@ mod rf180_37_tests {
     }
 
     #[test]
-    fn ksa013_status_is_shared_without_changing_access_or_creation_state() {
+    fn status_is_shared_without_changing_access_or_creation_state() {
         let _serial = HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let inode = crate::ramfs::RamFsInode::new_file(0x1301, 1, 0o600, 0, 0).unwrap();
@@ -2893,7 +2893,7 @@ mod rf180_37_tests {
     }
 
     #[test]
-    fn ksa013_append_and_pwrite_follow_status_changes_through_duplicates() {
+    fn append_and_pwrite_follow_status_changes_through_duplicates() {
         let _serial = HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let inode = crate::ramfs::RamFsInode::new_file(0x1302, 1, 0o600, 0, 0).unwrap();
@@ -2965,7 +2965,7 @@ mod rf180_37_tests {
     }
 
     #[test]
-    fn ksa013_path_descriptions_reject_status_and_io_mutation() {
+    fn path_descriptions_reject_status_and_io_mutation() {
         let _serial = HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let descriptor = open_test_file(
@@ -2984,7 +2984,7 @@ mod rf180_37_tests {
     }
 
     #[test]
-    fn ksa013_concurrent_append_uses_inode_atomicity_after_fcntl_change() {
+    fn concurrent_append_uses_inode_atomicity_after_fcntl_change() {
         let _serial = HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let inode = crate::ramfs::RamFsInode::new_file(0x1303, 1, 0o600, 0, 0).unwrap();
@@ -3074,7 +3074,7 @@ mod rf180_37_tests {
     }
 
     #[test]
-    fn rf180_37_descriptor_and_shared_offset_charges_have_exact_lifetimes() {
+    fn descriptor_and_shared_offset_charges_have_exact_lifetimes() {
         let _serial = HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let before = mm::heap_class_snapshot(HeapClass::Vfs);
@@ -3155,7 +3155,7 @@ mod rf180_37_tests {
 }
 
 #[cfg(test)]
-mod st_k4_durability_tests {
+mod durability_tests {
     extern crate std;
 
     use super::*;

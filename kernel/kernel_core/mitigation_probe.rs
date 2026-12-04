@@ -163,7 +163,7 @@ mod tests {
     }
 
     #[test]
-    fn rf192_2_low_user_mapping_is_valid_after_identity_removal() {
+    fn low_user_mapping_is_valid_after_identity_removal() {
         let mapping = translate(0x1000, 0x10_0000, |table, _| match table {
             0x1000 => 0x2000 | PRESENT | USER,
             0x2000 => 0x3000 | PRESENT | USER,
@@ -176,7 +176,7 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "low supervisor alias retained")]
-    fn rf192_2_low_supervisor_huge_identity_alias_is_rejected() {
+    fn low_supervisor_huge_identity_alias_is_rejected() {
         let mapping = translate(0x1000, 0x10_0000, |table, _| match table {
             0x1000 => 0x2000 | PRESENT,
             0x2000 => 0x3000 | PRESENT,

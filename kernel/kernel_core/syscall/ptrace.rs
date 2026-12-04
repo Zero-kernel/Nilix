@@ -4725,7 +4725,7 @@ pub(super) fn sys_process_vm_writev(
 }
 
 #[cfg(test)]
-mod wave4_ptrace_tests {
+mod ptrace_tests {
     use super::*;
     use alloc::string::String;
 

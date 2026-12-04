@@ -910,7 +910,7 @@ pub(super) fn sys_futex_waitv(
 }
 
 #[cfg(test)]
-mod gap5_futex_abi_tests {
+mod futex_abi_tests {
     use super::*;
 
     #[test]

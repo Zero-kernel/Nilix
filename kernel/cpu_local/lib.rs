@@ -2372,7 +2372,7 @@ mod host_harness_tests {
     }
 
     #[test]
-    fn issue109_2_1_gs_base_identity_precedence_and_gate() {
+    fn gs_base_identity_precedence_and_gate() {
         use super::{
             identity_method_with_gs, IdentityMethod, GS_CPU_ID_OFFSET, GS_PER_CPU_DATA_PTR_OFFSET,
             REPORTS_RDPID, REPORTS_RDTSCP,

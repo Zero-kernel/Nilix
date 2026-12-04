@@ -9634,7 +9634,7 @@ mod tests {
     }
 
     #[test]
-    fn wave4_mount_umount_flags_options_busy_and_expire() {
+    fn mount_umount_flags_options_busy_and_expire() {
         use kernel_core::SyscallError;
 
         let _serial = crate::HEAP_TEST_LOCK.lock();

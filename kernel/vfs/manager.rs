@@ -1668,7 +1668,7 @@ mod readdir_cookie_tests {
     }
 
     #[test]
-    fn rf180_14_copy_fault_preserves_cookie_then_retry_commits() {
+    fn copy_fault_preserves_cookie_then_retry_commits() {
         let entries = [kernel_core::DirEntry {
             name: "entry".into(),
             ino: 1,
@@ -1689,7 +1689,7 @@ mod readdir_cookie_tests {
     }
 
     #[test]
-    fn rf180_38_first_entry_reserve_failure_returns_enomem_not_false_eof() {
+    fn first_entry_reserve_failure_returns_enomem_not_false_eof() {
         let reserve_result = deterministic_reserve_failure();
         assert!(
             reserve_result.is_err(),
@@ -1702,7 +1702,7 @@ mod readdir_cookie_tests {
     }
 
     #[test]
-    fn rf180_38_later_reserve_failure_commits_completed_prefix() {
+    fn later_reserve_failure_commits_completed_prefix() {
         let entries = [kernel_core::DirEntry {
             name: "complete".into(),
             ino: 7,
@@ -1732,13 +1732,13 @@ mod readdir_cookie_tests {
 }
 
 #[cfg(test)]
-mod rf180_37_open_tests {
+mod open_tests {
     use super::*;
 
     use crate::HEAP_TEST_LOCK as TEST_LOCK;
 
     #[test]
-    fn ksa004_prepared_open_cancellation_preserves_contents_and_success_truncates() {
+    fn prepared_open_cancellation_preserves_contents_and_success_truncates() {
         let _serial = TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let vfs = Vfs::new();
@@ -1795,7 +1795,7 @@ mod rf180_37_open_tests {
     }
 
     #[test]
-    fn ksa004_truncate_does_not_mutate_character_devices() {
+    fn truncate_does_not_mutate_character_devices() {
         let _serial = TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let vfs = Vfs::new();
@@ -2266,7 +2266,7 @@ fn vfs_readlink_callback(path: &str) -> Result<alloc::string::String, SyscallErr
 }
 
 #[cfg(test)]
-mod st_k4_manager_tests {
+mod manager_tests {
     use super::*;
     use kernel_core::ROOT_MNT_NAMESPACE;
 
@@ -2334,7 +2334,7 @@ mod st_k4_manager_tests {
     }
 
     #[test]
-    fn wave4_mount_and_umount2_syscall_flag_validation_and_cgroupfs_try_new() {
+    fn mount_and_umount2_syscall_flag_validation_and_cgroupfs_try_new() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let vfs = Vfs::new();

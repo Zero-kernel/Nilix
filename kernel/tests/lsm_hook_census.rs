@@ -6,7 +6,7 @@
 //! not be referenced from production code at all, and guarded private APIs
 //! (capability delegation, IPC endpoints) may only be called from files that
 //! name their hook. The syscall numbers of each listed family are checked
-//! against the dispatcher by kernel-core `r190_11_dispatch_parity_tests`.
+//! against the dispatcher by kernel-core `dispatch_parity_tests`.
 //! Limits: one call site counts as wired (per-emitter coverage is review's
 //! job), and calls through function pointers are not seen.
 //! R192 adds two source pins: the families in `lsm::PARTIALLY_WIRED_HOOKS`

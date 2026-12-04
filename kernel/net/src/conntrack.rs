@@ -2882,7 +2882,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_41_new_flow_queue_failure_publishes_no_conntrack_state() {
+    fn new_flow_queue_failure_publishes_no_conntrack_state() {
         let table = ConntrackTable::new();
         let (local, remote) = endpoints();
         let queued = Cell::new(false);
@@ -2913,7 +2913,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_41_existing_reply_queue_failure_preserves_transition_and_counters() {
+    fn existing_reply_queue_failure_preserves_transition_and_counters() {
         let table = ConntrackTable::new();
         let (local, remote) = endpoints();
         assert!(matches!(
@@ -2961,7 +2961,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_41_admission_rejection_never_invokes_device_queue() {
+    fn admission_rejection_never_invokes_device_queue() {
         let table = ConntrackTable::new();
         let (local, remote) = endpoints();
         for index in 0..CT_MAX_ENTRIES_PER_NS {
@@ -3009,7 +3009,7 @@ mod tests {
     }
 
     #[test]
-    fn r192_4_namespace_at_its_share_replaces_its_own_lru_flow() {
+    fn namespace_at_its_share_replaces_its_own_lru_flow() {
         let table = ConntrackTable::new();
         let (local, remote) = endpoints();
         let udp = L4Meta::new(0, 0);
@@ -3434,7 +3434,7 @@ mod tests {
     }
 
     #[test]
-    fn r192_4_udp_streams_are_replaced_only_after_ordinary_flows() {
+    fn udp_streams_are_replaced_only_after_ordinary_flows() {
         let (local, remote) = endpoints();
         let udp = L4Meta::new(0, 0);
         let own_flow = |port| FlowKey::from_packet(5, IPPROTO_UDP, local, remote, port, 53).0;
@@ -3528,7 +3528,7 @@ mod tests {
     }
 
     #[test]
-    fn r192_res_4_root_keeps_its_reserve_and_tenants_borrow_only_its_surplus() {
+    fn res_4_root_keeps_its_reserve_and_tenants_borrow_only_its_surplus() {
         let table = ConntrackTable::new();
         let (local, remote) = endpoints();
         let udp = L4Meta::new(0, 0);
@@ -3603,7 +3603,7 @@ mod tests {
     }
 
     #[test]
-    fn r192_4_global_eviction_prefers_ordinary_flows_before_udp_streams() {
+    fn global_eviction_prefers_ordinary_flows_before_udp_streams() {
         let table = ConntrackTable::new();
         let (local, remote) = endpoints();
         let udp = L4Meta::new(0, 0);
@@ -3688,7 +3688,7 @@ mod tests {
     }
 
     #[test]
-    fn r192_res_4_victims_prefer_flows_a_remote_peer_created() {
+    fn res_4_victims_prefer_flows_a_remote_peer_created() {
         let table = ConntrackTable::new();
         let (local, remote) = endpoints();
         let udp = L4Meta::new(0, 0);
@@ -3745,7 +3745,7 @@ mod tests {
     }
 
     #[test]
-    fn r192_res_4_a_validated_or_local_reset_retires_an_established_flow() {
+    fn res_4_a_validated_or_local_reset_retires_an_established_flow() {
         let table = ConntrackTable::new();
         let (local, remote) = endpoints();
         let syn = L4Meta::new(0x02, 0);
@@ -3856,7 +3856,7 @@ mod tests {
     }
 
     #[test]
-    fn r192_4_same_namespace_replacement_queue_failure_restores_the_victim() {
+    fn same_namespace_replacement_queue_failure_restores_the_victim() {
         let table = ConntrackTable::new();
         let (local, remote) = endpoints();
         let udp = L4Meta::new(0, 0);
@@ -3902,7 +3902,7 @@ mod tests {
     }
 
     #[test]
-    fn rf192_1_replacement_keeps_rollback_ownership_during_queue() {
+    fn replacement_keeps_rollback_ownership_during_queue() {
         let table = ConntrackTable::new();
         let (local, remote) = endpoints();
         let udp = L4Meta::new(0, 0);
@@ -4016,7 +4016,7 @@ mod tests {
     }
 
     #[test]
-    fn r188_replacement_publication_failure_restores_victim_and_namespace_charge() {
+    fn replacement_publication_failure_restores_victim_and_namespace_charge() {
         let table = ConntrackTable::new();
         let (local, remote) = endpoints();
 

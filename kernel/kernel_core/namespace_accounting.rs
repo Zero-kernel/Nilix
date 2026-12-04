@@ -257,7 +257,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn ksa003_permit_rejects_full_counter_without_wrap() {
+    fn permit_rejects_full_counter_without_wrap() {
         let counter = Box::leak(Box::new(AtomicU32::new(u32::MAX)));
         assert!(NamespaceCountPermit::try_acquire(counter, u32::MAX).is_err());
         assert_eq!(counter.load(Ordering::SeqCst), u32::MAX);

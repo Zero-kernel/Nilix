@@ -745,7 +745,7 @@ mod tests {
     }
 
     #[test]
-    fn r188_icmp_error_builders_are_rate_limited_before_serialization() {
+    fn icmp_error_builders_are_rate_limited_before_serialization() {
         ICMP_RATE_LIMITER.reset();
         let original = [0u8; 20];
         for _ in 0..20 {
