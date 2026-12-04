@@ -6352,9 +6352,10 @@ pub(super) fn sys_getdents64_fast_on_cpu(
 }
 
 /// Fast-leaf legacy `getdents(fd, dirp, count)` (syscall 78) for root-cgroup
-/// in-memory directories (`RamFs`): serializes `struct linux_dirent` directly
-/// under `files_ptr` lock with zero `Arc<Inode>` / `Arc<SharedOffset>` clone/drop
-/// and zero VFS callback hop.
+/// in-memory directories (`RamFs`): looks up the directory under `files_ptr`,
+/// serializes `struct linux_dirent` on stack, and holds the shared directory
+/// offset locked through `copy_to_user_safe_on_cpu` so the offset advances
+/// strictly after copyout succeeds (safe across shared `fork()`/`dup()` FDs).
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sys_getdents_fast_on_cpu(
@@ -6375,40 +6376,8 @@ pub(super) fn sys_getdents_fast_on_cpu(
     if vfs_cg != 0 || files_ptr == 0 {
         return None;
     }
-    const FAST_WIRE_CAP: usize = 4096;
-    let fast_cap = count.min(FAST_WIRE_CAP);
-    let mut stack = [core::mem::MaybeUninit::<u8>::uninit(); FAST_WIRE_CAP];
-    let step = unsafe {
-        crate::process::with_files_ptr_locked(files_ptr, |files| {
-            let Some(fd_ref) = files.get_fd_direct(fd) else {
-                return Some(Err(SyscallError::EBADF));
-            };
-            fd_ref.try_getdents_legacy_fast(&mut stack[..fast_cap])
-        })
-    }?;
-    match step {
-        Ok((written, old_offset)) => {
-            if written == 0 {
-                return Some(Ok(0));
-            }
-            // SAFETY: `try_getdents_legacy_fast` initialized `stack[..written]`.
-            // lint-repr-c-copy: allow (raw initialized linux_dirent wire buffer)
-            let bytes =
-                unsafe { core::slice::from_raw_parts(stack.as_ptr().cast::<u8>(), written) };
-            if crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, dirp, bytes).is_err() {
-                unsafe {
-                    crate::process::with_files_ptr_locked(files_ptr, |files| {
-                        if let Some(fd_ref) = files.get_fd_direct(fd) {
-                            fd_ref.try_rollback_read_offset(old_offset);
-                        }
-                    });
-                }
-                return Some(Err(SyscallError::EFAULT));
-            }
-            Some(Ok(written))
-        }
-        Err(e) => Some(Err(e)),
-    }
+    let cb = get_vfs_wave8_callbacks().ok()?;
+    (cb.readdir_legacy_fast)(cpu, pid, files_ptr, fd, count, dirp)
 }
 
 /// Fast-leaf `fstat(fd, statbuf)` for leaf-safe descriptors.

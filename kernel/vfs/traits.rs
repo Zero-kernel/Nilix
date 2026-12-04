@@ -1523,7 +1523,7 @@ impl Drop for FileHandle {
 
 impl FileHandle {
     #[inline(always)]
-    fn is_dir_cached(&self) -> bool {
+    pub(crate) fn is_dir_cached(&self) -> bool {
         (self.cached_bits & FILE_HANDLE_BIT_IS_DIR) != 0
     }
 
@@ -2430,37 +2430,6 @@ impl FileOps for FileHandle {
                 return Some(Err(SyscallError::EOVERFLOW));
             };
             let batch_res = self.inode.readdir_dirent64_batch(start_offset, dst)?;
-            match batch_res {
-                Ok((written, next_offset)) => {
-                    if written > 0 {
-                        *offset = next_offset as u64;
-                    }
-                    Some(Ok((written, old_offset)))
-                }
-                Err(e) => Some(Err(SyscallError::from(e))),
-            }
-        })
-    }
-
-    fn try_getdents_legacy_fast(
-        &self,
-        dst: &mut [core::mem::MaybeUninit<u8>],
-    ) -> Option<Result<(usize, u64), SyscallError>> {
-        if !self.inode.supports_dirent64_batch() || !lsm::is_permissive_noop() {
-            return None;
-        }
-        if !self.flags.allows_readdir() {
-            return Some(Err(SyscallError::EBADF));
-        }
-        if !self.is_dir_cached() {
-            return Some(Err(SyscallError::ENOTDIR));
-        }
-        self.offset.with_offset_mut(|offset| {
-            let old_offset = *offset;
-            let Ok(start_offset) = usize::try_from(old_offset) else {
-                return Some(Err(SyscallError::EOVERFLOW));
-            };
-            let batch_res = self.inode.readdir_dirent_legacy_batch(start_offset, dst)?;
             match batch_res {
                 Ok((written, next_offset)) => {
                     if written > 0 {
