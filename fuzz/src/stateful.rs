@@ -1,0 +1,340 @@
+//! Stateful production-component oracles. No privileged instructions or mock kernel.
+use kernel_core::{
+    cgroup::HostedPidAdmission,
+    signal::{PendingSignals, Signal},
+    steal_hint::{ScanOutcome, StealHint},
+    syscall::FutexWakeOp,
+    usercopy::UserAddr,
+};
+use std::collections::VecDeque;
+
+pub fn signal_sequence(data: &[u8]) {
+    let mut actual = PendingSignals::new();
+    let mut pending = [false; 64];
+    for op in data.chunks_exact(2).take(512) {
+        let n = op[1] as usize % 64;
+        let signal = Signal::from_raw(n as i32 + 1).unwrap();
+        match op[0] % 4 {
+            0 => {
+                actual.set(signal);
+                pending[n] = true;
+            }
+            1 => {
+                actual.clear(signal);
+                pending[n] = false;
+            }
+            2 => {
+                let expected = pending.iter().position(|&x| x);
+                assert_eq!(actual.take_next().map(|s| s.as_u8() as usize - 1), expected);
+                if let Some(i) = expected {
+                    pending[i] = false;
+                }
+            }
+            _ => {
+                actual.clear_all();
+                pending.fill(false);
+            }
+        }
+        assert_eq!(actual.has_pending(), pending.iter().any(|&x| x));
+        for (i, &want) in pending.iter().enumerate() {
+            assert_eq!(
+                actual.is_pending(Signal::from_raw(i as i32 + 1).unwrap()),
+                want
+            );
+        }
+    }
+    for raw in [-1, 0, 65, i32::MAX] {
+        assert!(Signal::from_raw(raw).is_err());
+    }
+}
+
+pub fn futex_word(encoded: u32, old: u32) {
+    let kind = (encoded >> 28) & 7;
+    let cmp = (encoded >> 24) & 15;
+    let result = FutexWakeOp::decode(encoded);
+    if kind > 4 || cmp > 5 {
+        assert!(result.is_err());
+        return;
+    }
+    let signed = |n: u32| if n >= 2048 { n as i64 - 4096 } else { n as i64 };
+    let arg = signed((encoded >> 12) & 4095);
+    let arg = if encoded & 0x8000_0000 != 0 {
+        2u32.pow(arg.rem_euclid(32) as u32)
+    } else {
+        arg as u32
+    };
+    let want = match kind {
+        0 => arg,
+        1 => (old as u64 + arg as u64) as u32,
+        2 => old | arg,
+        3 => old & !arg,
+        _ => old ^ arg,
+    };
+    let lhs = old as i32 as i64;
+    let rhs = signed(encoded & 4095);
+    let compare = match cmp {
+        0 => lhs == rhs,
+        1 => lhs != rhs,
+        2 => lhs < rhs,
+        3 => lhs <= rhs,
+        4 => lhs > rhs,
+        _ => lhs >= rhs,
+    };
+    let actual = result.unwrap();
+    assert_eq!(actual.apply(old), want, "word={encoded:#x} old={old:#x}");
+    assert_eq!(
+        actual.compare(old),
+        compare,
+        "word={encoded:#x} old={old:#x}"
+    );
+}
+
+pub fn syscall_address(base: u64, offset: u64) {
+    // Syscall user-pointer arithmetic only: this is not syscall execution.
+    let sum = base as u128 + offset as u128;
+    let address = UserAddr::new(base as usize);
+    assert_eq!(
+        address
+            .checked_add(offset as usize)
+            .map(|p| p.as_usize() as u128),
+        (sum <= u64::MAX as u128).then_some(sum)
+    );
+    assert_eq!(
+        address
+            .checked_offset(offset as usize)
+            .map(|p| p.as_usize() as u128),
+        (sum < 0x0000_8000_0000_0000).then_some(sum)
+    );
+}
+
+pub fn cgroup_sequence(initial: u64, limit: u64, data: &[u8]) {
+    let actual = HostedPidAdmission::new(initial);
+    let mut count = initial as u128;
+    for &op in data.iter().take(512) {
+        if op & 1 == 0 {
+            let maximum = if op & 2 == 0 { Some(limit) } else { None };
+            let accepted =
+                count < u64::MAX as u128 && maximum.is_none_or(|m| count + 1 <= m as u128);
+            assert_eq!(actual.admit(maximum), accepted);
+            if accepted {
+                count += 1;
+            }
+        } else {
+            actual.release();
+            count = count.saturating_sub(1);
+        }
+        assert_eq!(actual.count() as u128, count);
+    }
+}
+
+pub fn scheduler_sequence(data: &[u8]) {
+    let hint = StealHint::<4, 16>::new();
+    let mut generation = [0u64; 4];
+    let mut seen = [[None; 4]; 4];
+    for op in data.chunks_exact(3).take(512) {
+        let thief = op[1] as usize % 4;
+        let source = op[2] as usize % 4;
+        match op[0] % 4 {
+            0 => {
+                hint.publish_cpu(source);
+                generation[source] += 1;
+            }
+            1 | 2 => {
+                let seq = hint.scan_begin(thief, source, true).unwrap();
+                assert_eq!(seq, generation[source]);
+                // Publication between begin/end must invalidate the stale scan.
+                if op[0] % 4 == 2 {
+                    hint.publish_cpu(source);
+                    generation[source] += 1;
+                }
+                hint.scan_end(thief, source, seq, ScanOutcome::Conclusive);
+                seen[thief][source] = Some(seq);
+            }
+            _ => {
+                let seq = hint.scan_begin(thief, source, true).unwrap();
+                hint.scan_end(thief, source, seq, ScanOutcome::Inconclusive);
+            }
+        }
+        for t in 0..4 {
+            for s in 0..4 {
+                let skip = seen[t][s] == Some(generation[s]);
+                assert_eq!(hint.would_skip(t, s), skip);
+                assert_eq!(hint.scan_begin(t, s, false).is_none(), skip);
+            }
+        }
+    }
+}
+
+pub fn pipe_sequence(capacity: u8, data: &[u8]) {
+    let capacity = capacity as usize + 1;
+    let mut actual = ipc::pipe::HostedPipeBuffer::new(capacity);
+    let mut bytes = VecDeque::new();
+    let mut transaction = None;
+    for op in data.chunks_exact(3).take(512) {
+        let count = op[1] as usize;
+        let mut output = vec![0xa5; count];
+        match op[0] % 5 {
+            0 => {
+                let input = vec![op[2]; count];
+                let n = count.min(capacity - bytes.len());
+                assert_eq!(actual.write(&input), n);
+                bytes.extend(input[..n].iter().copied());
+            }
+            1 | 2 => {
+                let peek = op[0] % 5 == 2;
+                let n = if !peek && transaction.is_some() {
+                    0
+                } else {
+                    count.min(bytes.len())
+                };
+                let got = if peek {
+                    actual.peek(&mut output)
+                } else {
+                    actual.read(&mut output)
+                };
+                assert_eq!(got, n);
+                assert_eq!(
+                    &output[..n],
+                    &bytes.iter().copied().take(n).collect::<Vec<_>>()
+                );
+                assert!(output[n..].iter().all(|&x| x == 0xa5));
+                if !peek {
+                    bytes.drain(..n);
+                }
+            }
+            3 => {
+                let n = count.min(bytes.len());
+                let expected = if transaction.is_none() && n > 0 {
+                    Some(n)
+                } else {
+                    None
+                };
+                assert_eq!(actual.begin(&mut output), expected);
+                if let Some(n) = expected {
+                    assert_eq!(
+                        &output[..n],
+                        &bytes.iter().copied().take(n).collect::<Vec<_>>()
+                    );
+                    transaction = Some(n);
+                }
+            }
+            _ => {
+                if let Some(n) = transaction.take() {
+                    let commit = op[2] & 1 == 0;
+                    actual.finish(n, commit);
+                    if commit {
+                        bytes.drain(..n);
+                    }
+                }
+            }
+        }
+        assert_eq!(actual.available(), bytes.len());
+        assert_eq!(actual.space() + bytes.len(), capacity);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn inputs(mut test: impl FnMut(&[u8])) {
+        for seed in [1u64, 7, 0x5eed, 0xdeadbeef] {
+            let mut rng = seed;
+            for _ in 0..128 {
+                let mut data = [0u8; 768];
+                for byte in &mut data {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    *byte = rng as u8;
+                }
+                test(&data);
+            }
+        }
+    }
+    #[test]
+    fn signal_state_machine() {
+        inputs(signal_sequence);
+    }
+    #[test]
+    fn scheduler_state_machine() {
+        inputs(scheduler_sequence);
+    }
+    #[test]
+    fn pipe_state_machine() {
+        inputs(|d| pipe_sequence(d[0], &d[1..]));
+    }
+    #[test]
+    fn cgroup_state_machine() {
+        inputs(|d| {
+            for initial in [0, 1, u64::MAX - 1, u64::MAX] {
+                cgroup_sequence(initial, d[0] as u64, d);
+            }
+        });
+    }
+    #[test]
+    fn futex_arithmetic_differential() {
+        inputs(|d| {
+            for chunk in d.chunks_exact(8) {
+                futex_word(
+                    u32::from_le_bytes(chunk[..4].try_into().unwrap()),
+                    u32::from_le_bytes(chunk[4..].try_into().unwrap()),
+                );
+            }
+        });
+        for op in 0..16 {
+            for cmp in 0..16 {
+                for arg in [0, 1, 31, 32, 2047, 2048, 4095] {
+                    futex_word(op << 28 | cmp << 24 | arg << 12 | arg, 0x8000_0000);
+                }
+            }
+        }
+    }
+    #[test]
+    fn syscall_address_differential() {
+        for base in [0, 1, 0x7fff_ffff_ffff, 0x8000_0000_0000, u64::MAX] {
+            for offset in [0, 1, 4096, u64::MAX] {
+                syscall_address(base, offset);
+            }
+        }
+        inputs(|d| {
+            for chunk in d.chunks_exact(16) {
+                syscall_address(
+                    u64::from_le_bytes(chunk[..8].try_into().unwrap()),
+                    u64::from_le_bytes(chunk[8..].try_into().unwrap()),
+                );
+            }
+        });
+    }
+    #[test]
+    fn concurrent_pid_admission_never_exceeds_limit() {
+        let counter = std::sync::Arc::new(HostedPidAdmission::new(0));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let c = counter.clone();
+                std::thread::spawn(move || (0..100).filter(|_| c.admit(Some(31))).count())
+            })
+            .collect();
+        assert_eq!(
+            threads
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .sum::<usize>(),
+            31
+        );
+        assert_eq!(counter.count(), 31);
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let c = counter.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..100 {
+                        c.release();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(counter.count(), 0);
+    }
+}

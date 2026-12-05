@@ -13,13 +13,8 @@ This fuzzing framework uses `cargo-fuzz` (libFuzzer) to test kernel components f
 
 ## Fuzz Targets
 
-### 1. `fuzz_syscall` - System Call Fuzzing
-Tests syscall entry points with focus on R173/R174 fixes:
-- **CLOEXEC operations** (fcntl, pipe2) - R173-05/06
-- **Positioned I/O** (pread64, pwrite64) - R173-07
-- **Signal operations** (rt_sigaction, rt_sigprocmask) - R174
-- **Clone operations** - R174-A2
-- **Futex operations** - R172-08
+### 1. `fuzz_syscall`
+Production user-pointer arithmetic (overflow and user-space ceiling); syscall execution is in fuzz_syscall_qemu.
 
 ### 1b. `fuzz_syscall_qemu` - QEMU syscall execution
 
@@ -107,12 +102,8 @@ Tests filesystem operations:
 - **rmdir/unlink type gates** - R172 FOLLOW-ON
 - **Special paths** (/proc, /sys, /dev)
 
-### 3. `fuzz_signal_delivery` - Signal Handling
-Tests signal delivery mechanisms:
-- **IRQ-safe delivery** - R173-01
-- **Signal frame construction** and SROP defense
-- **Concurrent signal delivery**
-- **Signal during syscall** (EINTR) - M0-5
+### 3. `fuzz_signal_delivery`
+Production PendingSignals state transitions against an independent boolean-set reference.
 
 ### 4. `fuzz_memory_ops` - Physical range admission
 Calls the production physical-range validator with `(start, length, address_bits)`.
@@ -124,18 +115,11 @@ TLB, cgroup accounting or page-table mutation coverage. Use the QEMU executor
 for runtime operations. Old corpus bytes remain valid fuzz data but now decode
 as a different input schema; regenerate useful semantic seeds.
 
-### 5. `fuzz_ipc_message` - IPC Operations
-Tests inter-process communication:
-- Message size limits
-- Concurrent send/receive
-- EINTR precision - M0-5 SLICE 1b-1b
+### 5. `fuzz_ipc_message`
+Production pipe FIFO and read transaction commit/abort against a VecDeque reference.
 
-### 6. `fuzz_scheduler` - Scheduler Operations
-Tests scheduling:
-- Priority operations
-- CPU affinity
-- Context switch - R172-03 (steal-before-save)
-- sched_yield reproducer - R172-01
+### 6. `fuzz_scheduler`
+Production StealHint sequence publication and stale-scan invalidation.
 
 ### 7. `fuzz_network_packet` - Network Stack
 Tests packet handling:
@@ -143,11 +127,8 @@ Tests packet handling:
 - Protocol violations
 - Buffer overflows
 
-### 8. `fuzz_cgroup_ops` - Control Groups
-Tests cgroup operations:
-- Memory limits and accounting - R171/R174
-- Process attachment - R149-4
-- Delete operations (mem_pinned gate)
+### 8. `fuzz_cgroup_ops`
+Production pids admission/release with limit and overflow invariants.
 
 ### 9. `fuzz_elf_loader` - ELF Loading
 Tests ELF file parsing:
@@ -155,24 +136,8 @@ Tests ELF file parsing:
 - Overlapping segments
 - Invalid offsets
 
-### 10. `fuzz_futex_ops` - Futex Operations
-Tests futex synchronization:
-- WAIT/WAKE operations
-- Priority inheritance (PI) locks - R172-18
-- Bucket TOCTOU - R172-08
-- EINTR precision - M0-5 SLICE 1b-1b
-
-## Installation
-
-```bash
-# Install cargo-fuzz
-cargo install cargo-fuzz
-
-# Ensure nightly toolchain (already pinned in rust-toolchain.toml)
-rustup install nightly
-```
-
-## Usage
+### 10. `fuzz_futex_ops`
+Production FUTEX_WAKE_OP decoding/arithmetic against independent signed operand calculations.
 
 ### Run a specific fuzz target
 
@@ -261,28 +226,62 @@ sets a validated per-target timeout (1–1200 seconds). Required tool, feature a
 QEMU smoke checks run in the main `CI` workflow; this scheduled workflow owns
 only the longer private campaigns and fail-closed result manifests.
 
-**What actually runs kernel code:** `fuzz_elf_loader`, `fuzz_network_packet`,
-`fuzz_vfs_path`, and `fuzz_memory_ops` call production host-safe helpers.
-`fuzz_syscall_qemu` drives the actual guest. The other six scheduled targets
-still contain local models/input validation; passing them is not proof that
-the corresponding runtime subsystem is correct. Buddy/page-table harnesses are
-also models, and are not in the scheduled matrix.
+**Coverage contract:** [coverage.json](coverage.json) classifies every registered
+fuzz target. The `tools` PR gate checks that the campaign matrix agrees with
+this inventory, runs the actual hosted tests, and records a JSON execution
+report. Missing, ignored, duplicated or zero-test success cannot satisfy the
+nine named production regression oracles. The four historical mock tests may
+still execute, but never count toward this required set.
 
-The `tools` PR gate runs `properties::tests`: 16,384 generated path cases plus
-fixed regressions, and physical-range boundary/random cases. These use the same
-semantic oracles as libFuzzer. Paths check an independent rewrite reference,
-normalization idempotence, root escape rejection and split/rejoin consistency.
-The hosted VFS suite also compares the production reverse-byte renderer with
-an independent prepend implementation, including Unicode and atomic rejection
-at the 4096-byte limit. Fixed seeds make failures reproducible; libFuzzer adds
-ongoing exploration and crash minimization.
+All 11 scheduled targets now call production code or the real guest. Names
+are historical and do not imply whole-subsystem coverage:
 
-Hosted crypto tests run in both configured hosted profiles, checking published
-SHA-256 known answers, random streaming/chunk boundaries and SHA-NI/scalar
-agreement. Logs state whether hardware ran; a hardware-capable host must use
-it, and `NILIX_REQUIRE_SHA_NI=1` fails instead of accepting fallback when a
-hardware-only lane is required. Unsupported hosts still test scalar correctness.
-This does not establish real IRQ/FPU preservation on bare metal.
+| Target | Actual production surface | Not covered by this host target |
+|---|---|---|
+| syscall | UserAddr overflow/user-space arithmetic | syscall dispatch and effects |
+| signal_delivery | PendingSignals state machine, order, coalescing | signal frames, SROP, cross-CPU delivery |
+| ipc_message | PipeInner ring FIFO, peek, read commit/abort | blocking/wakeup, descriptor lifetime |
+| scheduler | StealHint generations, conclusive/stale scans | context switches, memory-order exploration |
+| cgroup_ops | pids admission/release, overflow; threaded limit test in PR | hierarchy, migration, memory accounting |
+| futex_ops | FUTEX_WAKE_OP signed decode, operation, comparison | wait queues, requeue and PI |
+| memory_ops | physical-range admission against u128 reference | mmap, page-table mutation, TLB |
+| vfs_path | normalization, root confinement, split, idempotence | inode/mount operations |
+| elf_loader / network_packet | real parsers | executing ELF / packet transport |
+| syscall_qemu | authenticated guest execution and coverage | exhaustive syscall semantics |
+
+Buddy/page-table harnesses remain **model-only**, excluded from the campaign
+matrix. They cannot be enabled as production campaigns without changing their
+classification and replacing the simplified implementation.
+
+Deterministic host regressions share the same assertions as nightly fuzzing.
+There are four-seed state-machine runs for signal/pipe/scheduler/cgroup,
+boundary and random differential cases for futex/address arithmetic, and an
+8-thread production pids admission/release test. Input operation counts are
+bounded to prevent one generated case from becoming an unbounded soak test.
+Existing hosted scheduler model tests and QEMU SMP/stress gates cover additional
+layers; sequential host state machines do not prove concurrent linearizability.
+
+The QEMU smoke gate verifies authenticated syscall returns as well as coverage:
+two getpid calls must return the same positive PID, while uname and sched_yield
+must succeed. The gate executes these calls on Linux too and compares normalized
+stability/success results, retaining `linux-reference.json`. It does not compare
+kernel-specific uname strings or claim general syscall compatibility. The host receipt is emitted only after authenticated decoding
+and serial/binary identity matching. Negative fixture tests ensure coverage
+cannot hide an errno, unstable PID, missing value or mismatched receipt.
+
+Hosted crypto tests run in debug/release with known answers, random streaming
+and SHA-NI/scalar comparison. Hardware-capable hosts must use SHA-NI;
+`NILIX_REQUIRE_SHA_NI=1` makes hardware mandatory. This does not establish
+bare-metal IRQ/FPU preservation.
+
+Input schemas changed when model stubs were replaced: regenerate semantic
+corpus seeds. Historical corpus bytes are still fuzz inputs, but their old
+operation meanings no longer apply.
+
+Next coverage layers, in order: real guest pipe/futex resource lifetime and
+wake behavior, hierarchical cgroup admission/rollback, signal-frame lifecycle,
+and weak-memory/concurrency model checking. Treat these as open gaps, not as
+coverage implied by a similarly named target.
 
 ## Best Practices
 
@@ -305,8 +304,7 @@ This does not establish real IRQ/FPU preservation on bare metal.
 - Critical for security (path traversal attacks)
 
 ### fuzz_signal_delivery
-- Tests IRQ-safe signal delivery (R173-01 fix)
-- SROP defense validation
+- PendingSignals ordering/coalescing/removal only (see coverage limits above)
 
 ### fuzz_memory_ops
 - Production physical range validation against an independent arithmetic oracle

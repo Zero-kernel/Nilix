@@ -155,7 +155,7 @@ case "$group" in
     tools)
         check fuzzer-tests -- cargo test --locked --manifest-path userspace/fuzzer/Cargo.toml --all-targets --target x86_64-unknown-linux-gnu
         check fuzzer-clippy -- cargo clippy --locked --manifest-path userspace/fuzzer/Cargo.toml --all-targets --target x86_64-unknown-linux-gnu -- -D warnings
-        check fuzz-properties -- cargo test --locked --manifest-path fuzz/Cargo.toml --lib properties::tests --target x86_64-unknown-linux-gnu
+        check fuzz-properties -- python3 scripts/tools/fuzz_coverage.py --output "$out/fuzz-coverage.json"
         check fuzz-features -- cargo check --locked --manifest-path fuzz/Cargo.toml --all-targets --all-features --target x86_64-unknown-linux-gnu
         check executor -- cargo test --locked --manifest-path userspace/nilix-syz-fuzzer/Cargo.toml --all-targets --target x86_64-unknown-linux-gnu
         ;;

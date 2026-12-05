@@ -1,0 +1,118 @@
+{
+  "version": 1,
+  "targets": {
+    "fuzz_buddy_allocator": {
+      "source": "fuzz/fuzz_targets/fuzz_buddy_allocator.rs",
+      "campaign": false,
+      "level": "model-only",
+      "regressions": [],
+      "scope": "Simplified model, excluded from campaigns and production coverage claims"
+    },
+    "fuzz_cgroup_ops": {
+      "source": "fuzz/fuzz_targets/fuzz_cgroup_ops.rs",
+      "campaign": true,
+      "level": "production-component",
+      "regressions": [
+        "stateful::tests::cgroup_state_machine"
+      ],
+      "oracle": "real:cgroup_sequence",
+      "scope": "pids admission, overflow and release; no hierarchy/migration"
+    },
+    "fuzz_elf_loader": {
+      "source": "fuzz/fuzz_targets/fuzz_elf_loader.rs",
+      "campaign": true,
+      "level": "production-parser",
+      "regressions": []
+    },
+    "fuzz_futex_ops": {
+      "source": "fuzz/fuzz_targets/fuzz_futex_ops.rs",
+      "campaign": true,
+      "level": "production-component",
+      "regressions": [
+        "stateful::tests::futex_arithmetic_differential"
+      ],
+      "oracle": "real:futex_word",
+      "scope": "FUTEX_WAKE_OP decode/arithmetic; no wait queues or PI"
+    },
+    "fuzz_ipc_message": {
+      "source": "fuzz/fuzz_targets/fuzz_ipc_message.rs",
+      "campaign": true,
+      "level": "production-component",
+      "regressions": [
+        "stateful::tests::pipe_state_machine"
+      ],
+      "oracle": "real:pipe_sequence",
+      "scope": "PipeInner ring and read commit/abort; no blocking/wakeup"
+    },
+    "fuzz_memory_ops": {
+      "source": "fuzz/fuzz_targets/fuzz_memory_ops.rs",
+      "campaign": true,
+      "level": "production-parser",
+      "regressions": [
+        "properties::tests::physical_range_properties_regression"
+      ],
+      "scope": "Production physical range admission only"
+    },
+    "fuzz_network_packet": {
+      "source": "fuzz/fuzz_targets/fuzz_network_packet.rs",
+      "campaign": true,
+      "level": "production-parser",
+      "regressions": []
+    },
+    "fuzz_page_table_ops": {
+      "source": "fuzz/fuzz_targets/fuzz_page_table_ops.rs",
+      "campaign": false,
+      "level": "model-only",
+      "regressions": [],
+      "scope": "Simplified model, excluded from campaigns and production coverage claims"
+    },
+    "fuzz_scheduler": {
+      "source": "fuzz/fuzz_targets/fuzz_scheduler.rs",
+      "campaign": true,
+      "level": "production-component",
+      "regressions": [
+        "stateful::tests::scheduler_state_machine"
+      ],
+      "oracle": "real:scheduler_sequence",
+      "scope": "StealHint publication and stale scans; no context switch"
+    },
+    "fuzz_signal_delivery": {
+      "source": "fuzz/fuzz_targets/fuzz_signal_delivery.rs",
+      "campaign": true,
+      "level": "production-component",
+      "regressions": [
+        "stateful::tests::signal_state_machine"
+      ],
+      "oracle": "real:signal_sequence",
+      "scope": "PendingSignals coalescing, order and removal; no signal-frame delivery"
+    },
+    "fuzz_syscall": {
+      "source": "fuzz/fuzz_targets/fuzz_syscall.rs",
+      "campaign": true,
+      "level": "production-component",
+      "regressions": [
+        "stateful::tests::syscall_address_differential"
+      ],
+      "oracle": "real:syscall_address",
+      "scope": "UserAddr arithmetic; no syscall execution"
+    },
+    "fuzz_syscall_qemu": {
+      "source": "fuzz/fuzz_targets/fuzz_syscall_qemu.rs",
+      "campaign": true,
+      "level": "guest-e2e",
+      "regressions": [],
+      "scope": "Authenticated guest execution and returns; host-guided fuzz mutations"
+    },
+    "fuzz_vfs_path": {
+      "source": "fuzz/fuzz_targets/fuzz_vfs_path.rs",
+      "campaign": true,
+      "level": "production-parser",
+      "regressions": [
+        "properties::tests::path_properties_regression"
+      ]
+    }
+  },
+  "additional_required_tests": [
+    "stateful::tests::concurrent_pid_admission_never_exceeds_limit"
+  ]
+}

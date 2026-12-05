@@ -532,6 +532,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "ipc"
+version = "0.1.0"
+dependencies = [
+ "audit",
+ "cap",
+ "drivers",
+ "kernel_core",
+ "klog",
+ "lazy_static",
+ "lsm",
+ "mm",
+ "spin",
+ "trace",
+ "vfs",
+ "x86_64",
+]
+
+[[package]]
 name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -709,6 +727,7 @@ dependencies = [
  "anyhow",
  "arbitrary",
  "hex",
+ "ipc",
  "kernel_core",
  "libfuzzer-sys",
  "mm",
