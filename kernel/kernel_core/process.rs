@@ -3573,6 +3573,8 @@ pub const RLIMIT_STACK: usize = 3;
 pub const RLIMIT_NOFILE: usize = 7;
 pub const RLIMIT_MEMLOCK: usize = 8;
 pub const RLIMIT_AS: usize = 9;
+pub const RLIMIT_RTPRIO: usize = 14;
+pub const RLIMIT_RTTIME: usize = 15;
 
 /// Default resource limits for a freshly-created process.
 ///
@@ -3605,6 +3607,12 @@ unsafe fn init_default_rlimits_in_place(dst: *mut [RLimit; RLIMIT_NLIMITS]) {
     elem.add(RLIMIT_STACK).write(RLimit {
         rlim_cur: crate::elf_loader::USER_STACK_TOP - crate::elf_loader::user_stack_usable_floor(),
         rlim_max: RLIM_INFINITY,
+    });
+    // Linux default: unprivileged tasks cannot raise real-time priority without
+    // CAP_SYS_NICE unless RLIMIT_RTPRIO is explicitly raised.
+    elem.add(RLIMIT_RTPRIO).write(RLimit {
+        rlim_cur: 0,
+        rlim_max: 0,
     });
 }
 
@@ -5790,6 +5798,15 @@ pub struct Process {
     pub sched_util_min: u32,
     pub sched_util_max: u32,
 
+    /// EEVDF virtual-time fair scheduling and real-time enqueue state.
+    pub eevdf: crate::sched_policy::EevdfEntity,
+
+    /// Non-zero timer tick deadline while this task is sleeping in `nanosleep` /
+    /// `clock_nanosleep`. Treated as non-runnable by the scheduler until
+    /// `now_tick >= sleep_until_tick` (or a signal/kill/ptrace interrupts it),
+    /// allowing sleeping `SCHED_FIFO`/`SCHED_RR` tasks to yield the CPU cleanly.
+    pub sleep_until_tick: AtomicU64,
+
     /// Priority Inheritance: 未应用 PI 的动态优先级基线
     ///
     /// When priority inheritance is active, `dynamic_priority` becomes the effective
@@ -6964,6 +6981,8 @@ impl Process {
                 sched_period: _,
                 sched_util_min: _,
                 sched_util_max: _,
+                eevdf: _,
+                sleep_until_tick: _,
                 oom_score_adj: _,
                 fs_base: _,
                 gs_base: _,
@@ -7156,6 +7175,10 @@ impl Process {
         addr_of_mut!((*dst).sched_period).write(0);
         addr_of_mut!((*dst).sched_util_min).write(0);
         addr_of_mut!((*dst).sched_util_max).write(1024);
+        addr_of_mut!((*dst).eevdf).write(crate::sched_policy::EevdfEntity::new_initial(
+            crate::sched_policy::NICE_0_LOAD,
+        ));
+        addr_of_mut!((*dst).sleep_until_tick).write(AtomicU64::new(0));
         addr_of_mut!((*dst).oom_score_adj).write(0);
         // TLS 支持
         addr_of_mut!((*dst).fs_base).write(0);
@@ -7344,6 +7367,7 @@ impl Process {
     pub fn set_cgroup_id(&mut self, cgroup_id: crate::cgroup::CgroupId) {
         self.cgroup_id = cgroup_id;
         self.files.lock().charge_cgroup = cgroup_id;
+        self.refresh_eevdf_weight();
         bump_syscall_slow_event_seq();
     }
 
@@ -7760,9 +7784,64 @@ impl Process {
 
     /// 重置时间片
     ///
-    /// Now factors in cgroup cpu_weight for resource governance.
+    /// - `SCHED_FIFO`: unlimited slice (`u32::MAX`, runs until block/yield/higher-RT preempt).
+    /// - `SCHED_RR`: fixed 100 ms quantum (`RR_TIMESLICE_TICKS`, matching `sched_rr_get_interval`).
+    /// - Fair policies: cgroup-weighted slice alongside EEVDF virtual deadline.
     pub fn reset_time_slice(&mut self) {
-        self.time_slice = calculate_time_slice_with_cgroup(self.dynamic_priority, self.cgroup_id);
+        self.time_slice = match self.sched_policy {
+            crate::sched_policy::SCHED_FIFO | crate::sched_policy::SCHED_DEADLINE => u32::MAX,
+            crate::sched_policy::SCHED_RR => crate::sched_policy::RR_TIMESLICE_TICKS,
+            _ => calculate_time_slice_with_cgroup(self.dynamic_priority, self.cgroup_id),
+        };
+    }
+
+    /// Recompute cached EEVDF load weight from current policy, nice, and hierarchical cgroup weight.
+    #[inline]
+    pub fn refresh_eevdf_weight(&mut self) {
+        let cg_scale = crate::cgroup::effective_cpu_weight_scale(self.cgroup_id);
+        let weight = crate::sched_policy::effective_fair_weight(
+            self.sched_policy,
+            self.nice.clamp(-20, 19) as i8,
+            cg_scale,
+        );
+        self.eevdf.update_weight(weight);
+    }
+
+    /// Classify this task into strict RealTime, Fair (EEVDF), or Idle class.
+    #[inline]
+    pub fn sched_class(&self) -> crate::sched_policy::SchedClass {
+        let has_rt_pi_boost = self.pi_boosts.values().any(|&p| p < 100);
+        crate::sched_policy::classify_task(self.sched_policy, has_rt_pi_boost)
+    }
+
+    /// Canonical ready-queue bucket key (`0..=99` strictly RT, `100..=139` Fair/Idle).
+    #[inline]
+    pub fn sched_queue_bucket(&self) -> Priority {
+        crate::sched_policy::sched_queue_bucket(self.sched_class(), self.effective_priority())
+    }
+
+    /// Returns `Some(wake_tick)` if this task is currently sleeping in `nanosleep` /
+    /// `clock_nanosleep` and has no pending kill, ptrace stop, or deliverable signal.
+    #[inline]
+    pub fn active_sleep_deadline(&self, now_tick: u64) -> Option<u64> {
+        let wake = self.sleep_until_tick.load(Ordering::Acquire);
+        if wake == 0 || now_tick >= wake {
+            return None;
+        }
+        if self.pending_kill.load(Ordering::Acquire)
+            || self.ptrace_request_stop_sig != 0
+            || self.exec_handoff.is_some()
+            || (!self.in_signal_handler
+                && ((self.wait_pending_bits() | self.ptrace_pending_bits()) & !self.blocked) != 0)
+        {
+            return None;
+        }
+        Some(wake)
+    }
+
+    #[inline]
+    pub fn is_sleeping_at(&self, now_tick: u64) -> bool {
+        self.active_sleep_deadline(now_tick).is_some()
     }
 
     // ========================================================================
@@ -7781,8 +7860,7 @@ impl Process {
         let effective = inherited.map_or(base, |p| core::cmp::min(p, base));
         if effective != self.dynamic_priority {
             self.dynamic_priority = effective;
-            self.time_slice =
-                calculate_time_slice_with_cgroup(self.dynamic_priority, self.cgroup_id);
+            self.reset_time_slice();
             true
         } else {
             false
@@ -8082,6 +8160,14 @@ impl Process {
             self.base_dynamic_priority = parent.base_dynamic_priority;
             self.dynamic_priority = parent.base_dynamic_priority;
         }
+        let cg_scale = crate::cgroup::effective_cpu_weight_scale(self.cgroup_id);
+        let weight = crate::sched_policy::effective_fair_weight(
+            self.sched_policy,
+            self.nice.clamp(-20, 19) as i8,
+            cg_scale,
+        );
+        self.eevdf = crate::sched_policy::EevdfEntity::new_initial(weight);
+        self.reset_time_slice();
     }
 
     /// 增加等待时间（调度器tick时调用）
@@ -9086,6 +9172,47 @@ fn calculate_time_slice_with_cgroup(priority: Priority, cgroup_id: crate::cgroup
 /// can observe the process count in O(1) without locking `PROCESS_TABLE` and
 /// every PCB.
 static LIVE_PROCESS_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Per-CPU earliest pending `nanosleep` / `clock_nanosleep` wake tick (0 = none).
+static SLEEP_WAKE_TRACKERS: [crate::sched_policy::PerCpuDeadlineTracker; cpu_local::MAX_CPUS] =
+    [const { crate::sched_policy::PerCpuDeadlineTracker::new() }; cpu_local::MAX_CPUS];
+
+/// Arm the per-CPU sleep wake tracker for `cpu` with `wake_tick`.
+#[inline]
+pub fn note_sleep_wake_tick(cpu: usize, wake_tick: u64) {
+    if wake_tick == 0 || cpu >= cpu_local::MAX_CPUS {
+        return;
+    }
+    SLEEP_WAKE_TRACKERS[cpu].note(wake_tick);
+}
+
+/// Snapshot the sleep-deadline overflow epoch for `cpu` before a full ready-queue scan.
+#[inline]
+pub fn begin_sleep_full_scan(cpu: usize) -> u64 {
+    if cpu >= cpu_local::MAX_CPUS {
+        return 0;
+    }
+    SLEEP_WAKE_TRACKERS[cpu].begin_full_scan()
+}
+
+/// Clear `cpu`'s sleep-deadline overflow fallback after a complete ready-queue scan.
+#[inline]
+pub fn finish_sleep_full_scan(cpu: usize, start_epoch: u64) {
+    if cpu >= cpu_local::MAX_CPUS {
+        return;
+    }
+    SLEEP_WAKE_TRACKERS[cpu].finish_full_scan(start_epoch);
+}
+
+/// Lock-free timer-tick poll returning `true` when any tracked sleeping task on
+/// `cpu` has reached its wake deadline (or overflow fallback is active).
+#[inline]
+pub fn poll_sleep_wake_tick(cpu: usize, now_tick: u64) -> bool {
+    if cpu >= cpu_local::MAX_CPUS {
+        return false;
+    }
+    SLEEP_WAKE_TRACKERS[cpu].poll(now_tick)
+}
 
 #[inline]
 pub fn live_process_count() -> usize {
@@ -10200,6 +10327,8 @@ fn try_pop_recycled_pcb_for_fork(
                 sched_period: _,
                 sched_util_min: _,
                 sched_util_max: _,
+                eevdf: _,
+                sleep_until_tick: _,
                 oom_score_adj: _,
                 fs_base: _,
                 gs_base: _,
@@ -10367,6 +10496,9 @@ fn try_pop_recycled_pcb_for_fork(
         proc.sched_period = 0;
         proc.sched_util_min = 0;
         proc.sched_util_max = 1024;
+        proc.eevdf =
+            crate::sched_policy::EevdfEntity::new_initial(crate::sched_policy::NICE_0_LOAD);
+        proc.sleep_until_tick.store(0, Ordering::Release);
         proc.oom_score_adj = 0;
         proc.fs_base = 0;
         proc.gs_base = 0;
@@ -15498,6 +15630,7 @@ pub(crate) fn request_process_exit_locked(
     // selectable. Every consumer that can act on the request takes this PCB
     // guard, so it cannot observe the post-publication normalization half-done.
     proc.pending_exit_code.store(exit_code, Ordering::Relaxed);
+    proc.sleep_until_tick.store(0, Ordering::Release);
     proc.pending_kill.store(true, Ordering::Release);
     bump_syscall_slow_event_seq();
 
@@ -15910,6 +16043,7 @@ pub fn resume_job_control_locked(
     }
     let make_ready = matches!(proc.state, ProcessState::Ready | ProcessState::Stopped)
         || (proc.state == ProcessState::Blocked && crate::signal::should_abort_pending_block(proc));
+    proc.sleep_until_tick.store(0, Ordering::Release);
     if make_ready {
         proc.enter_ready_at(crate::get_ticks());
     }
@@ -15944,6 +16078,7 @@ pub(crate) fn resume_ptrace_stop_locked(
     }
     let make_ready = matches!(proc.state, ProcessState::Ready | ProcessState::Stopped)
         || (proc.state == ProcessState::Blocked && crate::signal::should_abort_pending_block(proc));
+    proc.sleep_until_tick.store(0, Ordering::Release);
     if make_ready {
         proc.enter_ready_at(crate::get_ticks());
     }

@@ -116,6 +116,8 @@ enum CtrlKind {
     VfsDirMax,
     /// vfs_dir.current - Current in-flight dir-enumeration bytes (read-only)
     VfsDirCurrent,
+    /// cpu.stat - Hierarchical CPU usage and quota throttle statistics (read-only)
+    CpuStat,
 }
 
 impl CtrlKind {
@@ -140,6 +142,7 @@ impl CtrlKind {
             CtrlKind::PortsCurrent => "ports.current",
             CtrlKind::VfsDirMax => "vfs_dir.max",
             CtrlKind::VfsDirCurrent => "vfs_dir.current",
+            CtrlKind::CpuStat => "cpu.stat",
         }
     }
 
@@ -155,13 +158,16 @@ impl CtrlKind {
                 | CtrlKind::FilesCurrent
                 | CtrlKind::PortsCurrent
                 | CtrlKind::VfsDirCurrent
+                | CtrlKind::CpuStat
         )
     }
 
     /// Check if this control requires a specific controller to be enabled
     fn required_controller(&self) -> Option<CgroupControllers> {
         match self {
-            CtrlKind::CpuWeight | CtrlKind::CpuMax => Some(CgroupControllers::CPU),
+            CtrlKind::CpuWeight | CtrlKind::CpuMax | CtrlKind::CpuStat => {
+                Some(CgroupControllers::CPU)
+            }
             CtrlKind::MemoryMax | CtrlKind::MemoryHigh | CtrlKind::MemoryCurrent => {
                 Some(CgroupControllers::MEMORY)
             }
@@ -196,6 +202,7 @@ impl CtrlKind {
             CtrlKind::PortsCurrent,
             CtrlKind::VfsDirMax,
             CtrlKind::VfsDirCurrent,
+            CtrlKind::CpuStat,
         ]
     }
 
@@ -225,6 +232,7 @@ impl CtrlKind {
             "ports.current" => Some(CtrlKind::PortsCurrent),
             "vfs_dir.max" => Some(CtrlKind::VfsDirMax),
             "vfs_dir.current" => Some(CtrlKind::VfsDirCurrent),
+            "cpu.stat" => Some(CtrlKind::CpuStat),
             _ => None,
         }
     }
@@ -690,6 +698,42 @@ impl CgroupCtrlInode {
         Ok(self.format_content(&cgroup))
     }
 
+    /// Format `cpu.stat` into a fixed stack buffer without heap allocation.
+    fn format_cpu_stat_stack(
+        stats: &kernel_core::cgroup::CgroupStatsSnapshot,
+        out: &mut [u8; 256],
+    ) -> usize {
+        struct StackWriter<'a> {
+            buf: &'a mut [u8],
+            len: usize,
+        }
+        impl core::fmt::Write for StackWriter<'_> {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                let bytes = s.as_bytes();
+                let avail = self.buf.len().saturating_sub(self.len);
+                let n = bytes.len().min(avail);
+                self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
+                self.len += n;
+                Ok(())
+            }
+        }
+        let usage_usec = stats.cpu_time_ns / 1_000;
+        let throttled_usec = stats.cpu_throttled_ns / 1_000;
+        let mut w = StackWriter { buf: out, len: 0 };
+        let _ = core::fmt::write(
+            &mut w,
+            format_args!(
+                "usage_usec {}\nuser_usec {}\nsystem_usec 0\nnr_periods {}\nnr_throttled {}\nthrottled_usec {}\n",
+                usage_usec,
+                usage_usec,
+                stats.cpu_nr_periods,
+                stats.cpu_nr_throttled,
+                throttled_usec
+            ),
+        );
+        w.len
+    }
+
     /// Formatting only; callers must authorize before exposing these values.
     fn format_content(&self, cgroup: &CgroupArc) -> String {
         let limits = cgroup.limits();
@@ -804,6 +848,17 @@ impl CgroupCtrlInode {
                 None => String::from("max\n"),
             },
             CtrlKind::VfsDirCurrent => format!("{}\n", stats.vfs_dir_current),
+            CtrlKind::CpuStat => {
+                let mut stack_buf = [0u8; 256];
+                let len = Self::format_cpu_stat_stack(&stats, &mut stack_buf);
+                let mut s = String::new();
+                if s.try_reserve_exact(len).is_ok() {
+                    if let Ok(text) = core::str::from_utf8(&stack_buf[..len]) {
+                        s.push_str(text);
+                    }
+                }
+                s
+            }
         }
     }
 
@@ -1289,6 +1344,22 @@ impl Inode for CgroupCtrlInode {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        if self.kind == CtrlKind::CpuStat {
+            // Stack-formatted zero-allocation read path for `cpu.stat`.
+            let cgroup = self.authorized_cgroup()?;
+            let stats = cgroup.get_stats();
+            let mut stack_buf = [0u8; 256];
+            let len = Self::format_cpu_stat_stack(&stats, &mut stack_buf);
+            let content_bytes = &stack_buf[..len];
+            if offset as usize >= content_bytes.len() {
+                return Ok(0);
+            }
+            let start = offset as usize;
+            let end = core::cmp::min(start + buf.len(), content_bytes.len());
+            let n = end - start;
+            buf[..n].copy_from_slice(&content_bytes[start..end]);
+            return Ok(n);
+        }
         let content = self.read_content()?;
         let content_bytes = content.as_bytes();
 
@@ -1571,6 +1642,7 @@ mod tests {
         assert_eq!(CtrlKind::FilesMax.filename(), "files.max");
         assert_eq!(CtrlKind::PortsMax.filename(), "ports.max");
         assert_eq!(CtrlKind::VfsDirCurrent.filename(), "vfs_dir.current");
+        assert_eq!(CtrlKind::CpuStat.filename(), "cpu.stat");
     }
 
     #[test]
@@ -1580,6 +1652,7 @@ mod tests {
         assert!(CtrlKind::MemoryCurrent.is_readonly());
         assert!(CtrlKind::PidsCurrent.is_readonly());
         assert!(CtrlKind::IoStat.is_readonly());
+        assert!(CtrlKind::CpuStat.is_readonly());
         // J.2: *.max writable, *.current read-only.
         assert!(!CtrlKind::FilesMax.is_readonly());
         assert!(!CtrlKind::PortsMax.is_readonly());
@@ -1613,10 +1686,15 @@ mod tests {
             CtrlKind::from_filename("vfs_dir.max"),
             Some(CtrlKind::VfsDirMax)
         );
+        assert_eq!(CtrlKind::from_filename("cpu.stat"), Some(CtrlKind::CpuStat));
     }
 
     #[test]
     fn test_ctrl_kind_required_controller() {
+        assert_eq!(
+            CtrlKind::CpuStat.required_controller(),
+            Some(CgroupControllers::CPU)
+        );
         assert_eq!(
             CtrlKind::FilesMax.required_controller(),
             Some(CgroupControllers::FILES)

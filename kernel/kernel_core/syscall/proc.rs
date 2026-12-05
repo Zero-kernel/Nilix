@@ -4196,6 +4196,15 @@ where
             // run here; halt until an interrupt instead of polling. A child's
             // exit after the snapshot moves it or kicks this CPU.
             crate::wait_kick::halt_blocked_wait(snapshot);
+            if crate::process::blocked_wait_work_pending()
+                || (cpu_local::deferred_work_bits_raw()
+                    & (crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES
+                        | crate::scheduler_hook::DEFERRED_BIT_PROCESS_TIMERS
+                        | crate::scheduler_hook::DEFERRED_BIT_SOFT_PROGRESS))
+                    != 0
+            {
+                crate::reschedule_if_needed();
+            }
             resumed_from_block = parent.lock().state != ProcessState::Blocked;
         }
 
@@ -4756,11 +4765,16 @@ where
             crate::wait_kick::halt_blocked_wait(snapshot);
         }
         // Ready again, whether woken or not switched out at all.
-        let mut proc = caller.lock();
-        if proc.state == ProcessState::Blocked {
-            proc.enter_ready_at(crate::get_ticks());
+        {
+            let mut proc = caller.lock();
+            if proc.state == ProcessState::Blocked {
+                proc.enter_ready_at(crate::get_ticks());
+            }
+            proc.waiting_child = None;
         }
-        proc.waiting_child = None;
+        // Drain deferred IRQ work (e.g. serial Ctrl+C/Ctrl+Z stdin wakes targeting
+        // a sleeping foreground child) before looping back to wait4.
+        crate::reschedule_if_needed();
     }
 }
 

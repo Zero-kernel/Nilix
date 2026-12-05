@@ -1091,6 +1091,9 @@ impl CgroupStats {
             ports_events_max: self.ports_events_max.load(Ordering::Relaxed),
             vfs_dir_current: self.vfs_dir_current.load(Ordering::Relaxed),
             kmem_current: self.kmem_current.load(Ordering::Relaxed),
+            cpu_nr_periods: 0,
+            cpu_nr_throttled: 0,
+            cpu_throttled_ns: 0,
         }
     }
 
@@ -1309,6 +1312,9 @@ pub struct CgroupStatsSnapshot {
     pub ports_events_max: u32,
     pub vfs_dir_current: u64,
     pub kmem_current: u64,
+    pub cpu_nr_periods: u64,
+    pub cpu_nr_throttled: u64,
+    pub cpu_throttled_ns: u64,
 }
 
 // ============================================================================
@@ -1328,108 +1334,338 @@ pub struct CgroupStatsSnapshot {
 /// * `throttled_until_ns` - End of throttle window (0 = not throttled)
 /// * `throttle_events` - Counter of throttle events for statistics
 /// * `refreshing` - R110-2 FIX: Lock that serializes window refresh with charging
+/// Per-CPU lock-free earliest pending CPU-quota throttle expiry timestamp (ns).
+///
+/// `0` means no throttle wakeup is currently armed on that CPU. Per-CPU slots
+/// avoid cross-CPU cache-line contention and ensure one CPU's timer tick never
+/// consumes another CPU's throttle-replenishment wakeup on SMP.
+static THROTTLE_EXPIRY_TRACKERS: [crate::sched_policy::PerCpuDeadlineTracker; cpu_local::MAX_CPUS] =
+    [const { crate::sched_policy::PerCpuDeadlineTracker::new() }; cpu_local::MAX_CPUS];
+
+/// Arm the per-CPU cgroup throttle replenishment tracker on `cpu` for `until_ns`.
+#[inline]
+pub fn note_throttle_expiry_on_cpu(cpu: usize, until_ns: u64) {
+    if until_ns == 0 || cpu >= cpu_local::MAX_CPUS {
+        return;
+    }
+    THROTTLE_EXPIRY_TRACKERS[cpu].note(until_ns);
+}
+
+#[inline]
+fn note_throttle_expiry(until_ns: u64) {
+    note_throttle_expiry_on_cpu(cpu_local::current_cpu_id(), until_ns);
+}
+
+/// Snapshot the throttle overflow epoch for `cpu` before a full ready-queue scan.
+#[inline]
+pub fn begin_throttle_full_scan(cpu: usize) -> u64 {
+    if cpu >= cpu_local::MAX_CPUS {
+        return 0;
+    }
+    THROTTLE_EXPIRY_TRACKERS[cpu].begin_full_scan()
+}
+
+/// Clear `cpu`'s throttle overflow fallback after a complete ready-queue scan.
+#[inline]
+pub fn finish_throttle_full_scan(cpu: usize, start_epoch: u64) {
+    if cpu >= cpu_local::MAX_CPUS {
+        return;
+    }
+    THROTTLE_EXPIRY_TRACKERS[cpu].finish_full_scan(start_epoch);
+}
+
+/// Lock-free timer-tick poll returning `true` when any tracked cgroup CPU-quota
+/// throttle window on the current CPU has elapsed (or overflow fallback is active).
+#[inline]
+pub fn poll_throttle_replenishment(now_ns: u64) -> bool {
+    let cpu = cpu_local::current_cpu_id();
+    if cpu >= cpu_local::MAX_CPUS {
+        return false;
+    }
+    THROTTLE_EXPIRY_TRACKERS[cpu].poll(now_ns)
+}
+
+#[derive(Debug)]
+struct CpuQuotaInner {
+    /// Whether `period_start_ns` has been initialized for at least one window.
+    period_started: bool,
+    /// Start of the current quota period in nanoseconds since boot.
+    period_start_ns: u64,
+    /// CPU time consumed in the current period.
+    period_usage_ns: u64,
+    /// If non-zero, the cgroup is throttled until this timestamp (ns).
+    throttled_until_ns: u64,
+    /// Timestamp (ns) when throttling started in the current period (0 if not throttled).
+    throttled_start_ns: u64,
+    /// Deduplicates `nr_throttled` to at most one increment per quota period.
+    throttled_in_period: bool,
+    /// Number of times this cgroup has been throttled (per-charge counter).
+    throttle_events: u64,
+    /// Number of completed quota periods observed for `cpu.stat` (`nr_periods`).
+    nr_periods: u64,
+    /// Number of periods in which quota was exceeded (`nr_throttled`, once per period).
+    nr_throttled: u64,
+    /// Cumulative nanoseconds spent throttled across completed periods.
+    throttled_ns: u64,
+    /// Authoritative configured quota (`None` = unlimited), synchronized under `inner`
+    /// from `set_limit` so concurrent `charge_cpu_quota` cannot re-arm a cleared quota.
+    configured_max_ns: Option<u64>,
+    /// Authoritative configured period in nanoseconds.
+    configured_period_ns: u64,
+}
+
+impl CpuQuotaInner {
+    const fn new() -> Self {
+        Self {
+            period_started: false,
+            period_start_ns: 0,
+            period_usage_ns: 0,
+            throttled_until_ns: 0,
+            throttled_start_ns: 0,
+            throttled_in_period: false,
+            throttle_events: 0,
+            nr_periods: 0,
+            nr_throttled: 0,
+            throttled_ns: 0,
+            configured_max_ns: None,
+            configured_period_ns: 100_000_000,
+        }
+    }
+
+    #[inline]
+    fn finalize_throttle_segment(&mut self, end_ns: u64) {
+        if self.throttled_start_ns != 0 {
+            let cap = if self.throttled_until_ns != 0 {
+                end_ns.min(self.throttled_until_ns)
+            } else {
+                end_ns
+            };
+            let delta = cap.saturating_sub(self.throttled_start_ns);
+            if delta > 0 {
+                self.throttled_ns = self.throttled_ns.saturating_add(delta);
+            }
+            self.throttled_start_ns = 0;
+        }
+        self.throttled_until_ns = 0;
+    }
+
+    #[inline]
+    fn refresh_window_locked(&mut self, now_ns: u64, period_ns: u64) {
+        let eff_period = period_ns.max(1);
+        if !self.period_started {
+            self.period_started = true;
+            self.period_start_ns = now_ns;
+            self.period_usage_ns = 0;
+            self.throttled_until_ns = 0;
+            self.throttled_start_ns = 0;
+            self.throttled_in_period = false;
+            return;
+        }
+        let period_elapsed = now_ns.saturating_sub(self.period_start_ns) >= eff_period;
+        let throttle_expired = self.throttled_until_ns != 0 && now_ns >= self.throttled_until_ns;
+        if !period_elapsed && !throttle_expired {
+            return;
+        }
+        self.nr_periods = self.nr_periods.saturating_add(1);
+        self.finalize_throttle_segment(now_ns);
+        self.period_usage_ns = 0;
+        self.throttled_in_period = false;
+        self.period_start_ns = now_ns;
+    }
+
+    #[inline]
+    fn record_throttle_locked(&mut self, now_ns: u64, until_ns: u64) {
+        self.throttled_until_ns = until_ns;
+        self.throttle_events = self.throttle_events.saturating_add(1);
+        if !self.throttled_in_period {
+            self.throttled_in_period = true;
+            self.nr_throttled = self.nr_throttled.saturating_add(1);
+            self.throttled_start_ns = now_ns;
+        }
+    }
+}
+
 #[derive(Debug)]
 struct CpuQuotaState {
-    /// Start of the current quota period in nanoseconds since boot
-    period_start_ns: AtomicU64,
-    /// CPU time consumed in the current period
-    period_usage_ns: AtomicU64,
-    /// If non-zero, the cgroup is throttled until this time
-    throttled_until_ns: AtomicU64,
-    /// Number of times this cgroup has been throttled
-    throttle_events: AtomicU64,
-    /// True while the CAS winner is resetting per-period counters.
-    /// Chargers that observe `refreshing == true` skip charging for this tick
-    /// (fail-closed: the tick is lost, which is the same behavior as lock
-    /// contention on the limits mutex — documented as safe in charge_cpu_quota).
-    refreshing: AtomicBool,
+    /// Leaf mutex serializing all quota window transitions, charges, limit
+    /// updates, and `cpu.stat` reads. Always acquired with IRQs disabled (or
+    /// via `try_lock()` in IRQ/scheduler context); never nests any other lock.
+    inner: Mutex<CpuQuotaInner>,
+    /// Lock-free mirror of `inner.throttled_until_ns` for contended scheduler probes.
+    cached_throttled_until_ns: AtomicU64,
+}
+
+#[inline]
+fn with_quota_irq_lock<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(target_os = "none")]
+    {
+        x86_64::instructions::interrupts::without_interrupts(f)
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        f()
+    }
 }
 
 impl CpuQuotaState {
     /// Creates a new quota state with all fields zeroed.
     const fn new() -> Self {
         Self {
-            period_start_ns: AtomicU64::new(0),
-            period_usage_ns: AtomicU64::new(0),
-            throttled_until_ns: AtomicU64::new(0),
-            throttle_events: AtomicU64::new(0),
-            refreshing: AtomicBool::new(false),
+            inner: Mutex::new(CpuQuotaInner::new()),
+            cached_throttled_until_ns: AtomicU64::new(0),
         }
     }
 
-    /// Refresh the quota window if the period has elapsed.
-    ///
-    /// Called before charging or checking throttle state to ensure
-    /// we're accounting against the correct period.
-    ///
-    /// # R110-2 FIX: SMP-safe window refresh via refresh lock + CAS
-    ///
-    /// The refresh lock (`refreshing: AtomicBool`) is acquired **before** the
-    /// CAS on `period_start_ns`.  This ensures that:
-    ///
-    /// 1. Only one CPU can enter the refresh critical section at a time.
-    /// 2. `period_start_ns` is only updated **after** `period_usage_ns` and
-    ///    `throttled_until_ns` have been reset to 0.
-    /// 3. Concurrent chargers that observe `refreshing == true` skip the tick
-    ///    (fail-closed, same as limits-lock contention — documented as safe).
-    ///
-    /// The new period start is published last, so any CPU that observes the
-    /// fresh `period_start_ns` is guaranteed to see zeroed usage counters.
-    #[inline]
-    fn refresh_window(&self, now_ns: u64, period_ns: u64) {
-        let start = self.period_start_ns.load(Ordering::Acquire);
-
-        // Fast-path: still within the current accounting window.
-        if start != 0 && now_ns.saturating_sub(start) < period_ns {
-            return;
-        }
-
-        // Try to acquire the refresh lock (non-blocking, single-winner).
-        if self
-            .refreshing
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-            .is_err()
-        {
-            // Another CPU is already refreshing — this tick is skipped
-            // (fail-closed: chargers also check `is_refreshing()`).
-            return;
-        }
-
-        // We hold the refresh lock.  Re-check the window under the lock
-        // (another CPU may have completed a refresh between our initial
-        // check and the lock acquisition).
-        let start = self.period_start_ns.load(Ordering::Acquire);
-        if start != 0 && now_ns.saturating_sub(start) < period_ns {
-            self.refreshing.store(false, Ordering::Release);
-            return;
-        }
-
-        // Reset per-period counters BEFORE publishing the new start time.
-        // Any concurrent charger will see `refreshing == true` and skip.
-        self.period_usage_ns.store(0, Ordering::Release);
-        self.throttled_until_ns.store(0, Ordering::Release);
-
-        // Publish the new window start — chargers that observe this value
-        // are guaranteed to see zeroed usage/throttle counters above.
-        self.period_start_ns.store(now_ns, Ordering::Release);
-
-        // Release the refresh lock — chargers may resume.
-        self.refreshing.store(false, Ordering::Release);
+    /// Synchronize configured `(max_us, period_us)` from `set_limit` under IRQ-off
+    /// leaf lock. Returns `true` if an active throttle was cleared so the caller
+    /// can kick parked CPUs after dropping `limits`.
+    fn apply_limit(&self, max_us: u64, period_us: u64, now_ns: u64) -> bool {
+        with_quota_irq_lock(|| {
+            let mut inner = self.inner.lock();
+            inner.configured_period_ns = period_us.saturating_mul(1_000).max(1);
+            if max_us == u64::MAX {
+                inner.configured_max_ns = None;
+                let was_throttled = inner.throttled_until_ns != 0;
+                inner.finalize_throttle_segment(now_ns);
+                inner.throttled_in_period = false;
+                self.cached_throttled_until_ns.store(0, Ordering::Release);
+                was_throttled
+            } else {
+                let new_max_ns = max_us.saturating_mul(1_000);
+                inner.configured_max_ns = Some(new_max_ns);
+                if inner.throttled_until_ns != 0 && inner.period_usage_ns <= new_max_ns {
+                    inner.finalize_throttle_segment(now_ns);
+                    inner.throttled_in_period = false;
+                    self.cached_throttled_until_ns.store(0, Ordering::Release);
+                    true
+                } else {
+                    false
+                }
+            }
+        })
     }
 
-    /// Returns true if a window refresh is currently in progress.
-    ///
-    /// Callers (charge_cpu_quota) should skip charging when this is true
-    /// to avoid racing with the usage counter reset.
+    /// Apply a charge under an already-held `CpuQuotaInner` guard.
+    /// Returns `until_ns` (`> 0` if throttled, `0` if allowed or unlimited).
     #[inline]
-    fn is_refreshing(&self) -> bool {
-        self.refreshing.load(Ordering::Acquire)
+    fn charge_under_guard(
+        &self,
+        inner: &mut CpuQuotaInner,
+        delta_ns: u64,
+        now_ns: u64,
+        force_charge_while_throttled: bool,
+    ) -> u64 {
+        let Some(max_ns) = inner.configured_max_ns else {
+            self.cached_throttled_until_ns.store(0, Ordering::Release);
+            return 0;
+        };
+        let period_ns = inner.configured_period_ns;
+        inner.refresh_window_locked(now_ns, period_ns);
+        if inner.throttled_until_ns != 0 && now_ns < inner.throttled_until_ns {
+            let until = inner.throttled_until_ns;
+            if force_charge_while_throttled {
+                inner.period_usage_ns = inner.period_usage_ns.saturating_add(delta_ns);
+            }
+            self.cached_throttled_until_ns
+                .store(until, Ordering::Release);
+            return until;
+        }
+        inner.period_usage_ns = inner.period_usage_ns.saturating_add(delta_ns);
+        if inner.period_usage_ns > max_ns {
+            let until = inner
+                .period_start_ns
+                .saturating_add(period_ns)
+                .max(now_ns.saturating_add(1));
+            inner.record_throttle_locked(now_ns, until);
+            self.cached_throttled_until_ns
+                .store(until, Ordering::Release);
+            until
+        } else {
+            self.cached_throttled_until_ns.store(0, Ordering::Release);
+            0
+        }
+    }
+
+    /// Blocking process-context charge used by `flush_cpu_quota_debt`.
+    fn charge_blocking_debt(&self, debt_ns: u64, now_ns: u64) -> u64 {
+        with_quota_irq_lock(|| {
+            let mut inner = self.inner.lock();
+            let Some(max_ns) = inner.configured_max_ns else {
+                self.cached_throttled_until_ns.store(0, Ordering::Release);
+                return 0;
+            };
+            let period_ns = inner.configured_period_ns;
+            inner.refresh_window_locked(now_ns, period_ns);
+            inner.period_usage_ns = inner.period_usage_ns.saturating_add(debt_ns);
+            if inner.period_usage_ns > max_ns {
+                let until = inner
+                    .period_start_ns
+                    .saturating_add(period_ns)
+                    .max(now_ns.saturating_add(1));
+                inner.record_throttle_locked(now_ns, until);
+                self.cached_throttled_until_ns
+                    .store(until, Ordering::Release);
+                until
+            } else {
+                self.cached_throttled_until_ns
+                    .store(inner.throttled_until_ns, Ordering::Release);
+                inner.throttled_until_ns
+            }
+        })
+    }
+
+    /// IRQ-safe non-blocking throttle check (`try_lock` with lock-free mirror fallback).
+    #[inline]
+    fn try_check_throttled(&self, now_ns: u64) -> Option<u64> {
+        if let Some(mut inner) = self.inner.try_lock() {
+            let Some(_max_ns) = inner.configured_max_ns else {
+                self.cached_throttled_until_ns.store(0, Ordering::Release);
+                return None;
+            };
+            let period_ns = inner.configured_period_ns;
+            inner.refresh_window_locked(now_ns, period_ns);
+            let until = inner.throttled_until_ns;
+            self.cached_throttled_until_ns
+                .store(until, Ordering::Release);
+            if until != 0 && now_ns < until {
+                Some(until)
+            } else {
+                None
+            }
+        } else {
+            let until = self.cached_throttled_until_ns.load(Ordering::Acquire);
+            if until != 0 && now_ns < until {
+                Some(until)
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Monotonic, race-free `cpu.stat` snapshot under the leaf quota lock.
+    #[inline]
+    fn snapshot_stats(&self, now_ns: u64) -> (u64, u64, u64) {
+        with_quota_irq_lock(|| {
+            let inner = self.inner.lock();
+            let mut periods = inner.nr_periods;
+            if inner.period_started {
+                periods = periods.saturating_add(1);
+            }
+            let mut throttled_ns = inner.throttled_ns;
+            if inner.throttled_start_ns != 0 && inner.throttled_until_ns != 0 {
+                let end = now_ns.min(inner.throttled_until_ns);
+                throttled_ns =
+                    throttled_ns.saturating_add(end.saturating_sub(inner.throttled_start_ns));
+            }
+            (periods, inner.nr_throttled, throttled_ns)
+        })
     }
 
     /// Returns the number of throttle events.
+    #[allow(dead_code)]
     #[inline]
     fn throttle_count(&self) -> u64 {
-        self.throttle_events.load(Ordering::Relaxed)
+        with_quota_irq_lock(|| self.inner.lock().throttle_events)
     }
 }
 
@@ -1769,6 +2005,8 @@ pub struct CgroupNode {
     /// `try_charge_memory` avoids acquiring `limits.lock()`.
     memory_max_atomic: AtomicU64,
     memory_high_atomic: AtomicU64,
+    /// Lock-free mirror of `limits.cpu_weight` (default 100), updated under `limits.lock()`.
+    cpu_weight_atomic: AtomicU32,
 
     /// Lock-free statistics.
     stats: CgroupStats,
@@ -1831,6 +2069,7 @@ impl CgroupNode {
                 limits: Mutex::new(CgroupLimits::default()),
                 memory_max_atomic: AtomicU64::new(u64::MAX),
                 memory_high_atomic: AtomicU64::new(u64::MAX),
+                cpu_weight_atomic: AtomicU32::new(100),
                 stats: CgroupStats::new(),
                 processes: Mutex::new(AdmittedSet::new(HeapClass::Cgroup)),
                 membership_frozen: AtomicBool::new(false),
@@ -2208,6 +2447,7 @@ impl CgroupNode {
                 limits: Mutex::new(CgroupLimits::default()),
                 memory_max_atomic: AtomicU64::new(u64::MAX),
                 memory_high_atomic: AtomicU64::new(u64::MAX),
+                cpu_weight_atomic: AtomicU32::new(100),
                 stats: CgroupStats::new(),
                 processes: Mutex::new(AdmittedSet::new(HeapClass::Cgroup)),
                 membership_frozen: AtomicBool::new(false),
@@ -2815,38 +3055,47 @@ impl CgroupNode {
         }
 
         // Apply updates
-        let mut limits = self.limits.lock();
-        if let Some(v) = updated.cpu_weight {
-            limits.cpu_weight = Some(v);
+        let mut wake_unthrottled = false;
+        {
+            let mut limits = self.limits.lock();
+            if let Some(v) = updated.cpu_weight {
+                limits.cpu_weight = Some(v);
+                self.cpu_weight_atomic.store(v, Ordering::Release);
+            }
+            if let Some(v) = updated.cpu_max {
+                limits.cpu_max = Some(v);
+                let now_ns = crate::get_ticks().saturating_mul(1_000_000);
+                wake_unthrottled = self.cpu_quota.apply_limit(v.0, v.1, now_ns);
+            }
+            if let Some(v) = updated.memory_max {
+                limits.memory_max = Some(v);
+                self.memory_max_atomic.store(v, Ordering::Release);
+            }
+            if let Some(v) = updated.memory_high {
+                limits.memory_high = Some(v);
+                self.memory_high_atomic.store(v, Ordering::Release);
+            }
+            if let Some(v) = updated.pids_max {
+                limits.pids_max = Some(v);
+            }
+            if let Some(v) = updated.io_max_bytes_per_sec {
+                limits.io_max_bytes_per_sec = Some(v);
+            }
+            if let Some(v) = updated.io_max_iops_per_sec {
+                limits.io_max_iops_per_sec = Some(v);
+            }
+            if let Some(v) = updated.fds_max {
+                limits.fds_max = Some(v);
+            }
+            if let Some(v) = updated.ports_max {
+                limits.ports_max = Some(v);
+            }
+            if let Some(v) = updated.vfs_dir_max {
+                limits.vfs_dir_max = Some(v);
+            }
         }
-        if let Some(v) = updated.cpu_max {
-            limits.cpu_max = Some(v);
-        }
-        if let Some(v) = updated.memory_max {
-            limits.memory_max = Some(v);
-            self.memory_max_atomic.store(v, Ordering::Release);
-        }
-        if let Some(v) = updated.memory_high {
-            limits.memory_high = Some(v);
-            self.memory_high_atomic.store(v, Ordering::Release);
-        }
-        if let Some(v) = updated.pids_max {
-            limits.pids_max = Some(v);
-        }
-        if let Some(v) = updated.io_max_bytes_per_sec {
-            limits.io_max_bytes_per_sec = Some(v);
-        }
-        if let Some(v) = updated.io_max_iops_per_sec {
-            limits.io_max_iops_per_sec = Some(v);
-        }
-        if let Some(v) = updated.fds_max {
-            limits.fds_max = Some(v);
-        }
-        if let Some(v) = updated.ports_max {
-            limits.ports_max = Some(v);
-        }
-        if let Some(v) = updated.vfs_dir_max {
-            limits.vfs_dir_max = Some(v);
+        if wake_unthrottled {
+            let _ = crate::signal::kernel_kick_reschedule();
         }
 
         Ok(())
@@ -2863,9 +3112,15 @@ impl CgroupNode {
         )
     }
 
-    /// Returns a snapshot of current statistics.
+    /// Returns a snapshot of current statistics (including live CPU quota stats).
     pub fn get_stats(&self) -> CgroupStatsSnapshot {
-        self.stats.snapshot()
+        let mut snap = self.stats.snapshot();
+        let now_ns = crate::get_ticks().saturating_mul(1_000_000);
+        let (nr_periods, nr_throttled, throttled_ns) = self.cpu_quota.snapshot_stats(now_ns);
+        snap.cpu_nr_periods = nr_periods;
+        snap.cpu_nr_throttled = nr_throttled;
+        snap.cpu_throttled_ns = throttled_ns;
+        snap
     }
 
     /// Increments the manual reference count (R112-2: overflow-safe).
@@ -3829,17 +4084,52 @@ fn migrate_task_impl(
 /// every subsequent boost/clear and tick), while cpu.max is a hard
 /// enforcement gate that must never be bypassable by induced contention
 /// (FX-09 fail-direction rule).
+/// Lock-free leaf `cpu.weight` lookup (default 100).
 pub fn get_effective_cpu_weight(cgroup_id: CgroupId) -> u32 {
     const DEFAULT_WEIGHT: u32 = 100;
 
     if let Some(cgroup) = try_lookup_cgroup(cgroup_id) {
-        match cgroup.limits.try_lock() {
-            Some(limits) => limits.cpu_weight.unwrap_or(DEFAULT_WEIGHT),
-            None => DEFAULT_WEIGHT,
-        }
+        cgroup.cpu_weight_atomic.load(Ordering::Acquire)
     } else {
         DEFAULT_WEIGHT
     }
+}
+
+/// Lock-free hierarchical cgroup v2 `cpu.weight` scale for EEVDF scheduling.
+///
+/// Walks from `cgroup_id` up through its non-root ancestors (bounded by
+/// `MAX_CGROUP_DEPTH`), multiplying each CPU-controller node's relative weight
+/// (`weight / 100`) so nested cgroups inherit ancestor weight ratios cleanly.
+/// Returns a fixed-point scale where `100` == 1.0x, clamped to `[1, 10_000]`.
+pub fn effective_cpu_weight_scale(cgroup_id: CgroupId) -> u64 {
+    if cgroup_id == 0 {
+        return 100;
+    }
+    let Some(origin) = try_lookup_cgroup(cgroup_id) else {
+        return 100;
+    };
+    let mut num: u128 = 100;
+    let mut den: u128 = 1;
+    let mut depth: u32 = 0;
+    let mut cursor = Some(origin);
+    while let Some(cgroup) = cursor {
+        if cgroup.depth > 0 && cgroup.controllers.contains(CgroupControllers::CPU) {
+            let w = cgroup
+                .cpu_weight_atomic
+                .load(Ordering::Acquire)
+                .clamp(1, 10_000) as u128;
+            // Exact rational accumulation across MAX_CGROUP_DEPTH (<= 8):
+            // max numerator = 100 * 10_000^8 = 1e34 < u128::MAX (~3.4e38).
+            num = num.saturating_mul(w);
+            den = den.saturating_mul(100);
+        }
+        if depth >= MAX_CGROUP_DEPTH {
+            break;
+        }
+        depth = depth.saturating_add(1);
+        cursor = cgroup.parent();
+    }
+    (num / den.max(1)).clamp(1, 10_000) as u64
 }
 
 /// Checks if a task can be forked based on cgroup pids.max limit.
@@ -3882,9 +4172,28 @@ pub fn check_fork_allowed(cgroup_id: CgroupId) -> bool {
 /// harmless because CPU-time accounting is monotonic-add-only (no paired
 /// uncharge), so it can never underflow, orphan a charge, or breach a limit —
 /// the missing tick self-corrects on the next one.
+/// Records CPU time hierarchically for a cgroup and its CPU-enabled ancestors.
+///
+/// Invoked from `on_clock_tick` in timer-IRQ context (`IF=0`), so it uses
+/// `try_lookup_cgroup` + `Weak::upgrade` with zero mutex acquisitions.
 pub fn account_cpu_time(cgroup_id: CgroupId, delta_ns: u64) {
-    if let Some(cgroup) = try_lookup_cgroup(cgroup_id) {
-        cgroup.stats.add_cpu_time(delta_ns);
+    if delta_ns == 0 {
+        return;
+    }
+    let Some(origin) = try_lookup_cgroup(cgroup_id) else {
+        return;
+    };
+    let mut depth: u32 = 0;
+    let mut cursor = Some(origin);
+    while let Some(cgroup) = cursor {
+        if cgroup.id == 0 || cgroup.controllers.contains(CgroupControllers::CPU) {
+            cgroup.stats.add_cpu_time(delta_ns);
+        }
+        if depth >= MAX_CGROUP_DEPTH {
+            break;
+        }
+        depth = depth.saturating_add(1);
+        cursor = cgroup.parent();
     }
 }
 
@@ -5415,55 +5724,41 @@ pub fn charge_cpu_quota(cgroup_id: CgroupId, delta_ns: u64, now_ns: u64) -> CpuQ
         return CpuQuotaStatus::Unlimited;
     }
 
-    // Phase C: accumulate. No locks taken, NO early returns — once Phase B
-    // succeeds the delta ALWAYS lands at every quota-bearing level (or coasts
-    // inside that level's live throttle window, exactly as before).
-    let mut overall_throttle_until: u64 = 0;
-    for slot in chain.iter().take(chain_len) {
-        let Some((cgroup, max_us, period_us)) = slot else {
+    // Phase C: pre-acquire ALL `chain_len` leaf `CpuQuotaState::inner` locks
+    // in child-to-parent order before mutating any node. Any contention drops
+    // all guards with ZERO partial accumulation and returns `ContentionDeferred`.
+    let mut guards: [Option<spin::MutexGuard<'_, CpuQuotaInner>>; (MAX_CGROUP_DEPTH as usize) + 1] =
+        core::array::from_fn(|_| None);
+    for (idx, slot) in chain.iter().take(chain_len).enumerate() {
+        let Some((cgroup, _max_us, _period_us)) = slot else {
             continue;
         };
-        let period_ns = period_us.saturating_mul(1_000);
-        let max_ns = max_us.saturating_mul(1_000);
-        let quota = &cgroup.cpu_quota;
-
-        // Refresh the window if the period has elapsed
-        quota.refresh_window(now_ns, period_ns);
-
-        // Check if currently throttled
-        let throttle_until = quota.throttled_until_ns.load(Ordering::Acquire);
-        let mut should_charge = true;
-        if throttle_until != 0 {
-            if now_ns < throttle_until {
-                // Still in throttle window
-                overall_throttle_until = overall_throttle_until.max(throttle_until);
-                should_charge = false;
-            } else {
-                // Throttle expired — delegate to CAS-serialized
-                // refresh_window().
-                quota.refresh_window(now_ns, period_ns);
-            }
-        }
-
-        // Skip charging while a refresh is in progress.
-        if should_charge && !quota.is_refreshing() {
-            let used = quota
-                .period_usage_ns
-                .fetch_add(delta_ns, Ordering::SeqCst)
-                .saturating_add(delta_ns);
-
-            if used > max_ns {
-                // Quota exceeded — throttle until end of current period
-                let until = quota
-                    .period_start_ns
-                    .load(Ordering::Relaxed)
-                    .saturating_add(period_ns);
-                quota.throttled_until_ns.store(until, Ordering::SeqCst);
-                quota.throttle_events.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
-                overall_throttle_until = overall_throttle_until.max(until);
+        match cgroup.cpu_quota.inner.try_lock() {
+            Some(g) => guards[idx] = Some(g),
+            None => {
+                drop(guards);
+                return CpuQuotaStatus::ContentionDeferred(
+                    now_ns.saturating_add(LOCK_CONTENTION_THROTTLE_NS),
+                );
             }
         }
     }
+
+    let mut overall_throttle_until: u64 = 0;
+    for (idx, slot) in chain.iter().take(chain_len).enumerate() {
+        let (Some((cgroup, _max_us, _period_us)), Some(inner)) = (slot, guards[idx].as_mut())
+        else {
+            continue;
+        };
+        let until = cgroup
+            .cpu_quota
+            .charge_under_guard(inner, delta_ns, now_ns, false);
+        if until != 0 {
+            note_throttle_expiry(until);
+            overall_throttle_until = overall_throttle_until.max(until);
+        }
+    }
+    drop(guards);
 
     if overall_throttle_until != 0 {
         CpuQuotaStatus::Throttled(overall_throttle_until)
@@ -5482,12 +5777,6 @@ pub fn charge_cpu_quota(cgroup_id: CgroupId, delta_ns: u64, now_ns: u64) -> CpuQ
 /// lock so a concurrent `on_clock_tick` can never re-fold the same ns:
 /// `sys_cgroup_attach` and the cgroupfs `cgroup.procs` migration (both before
 /// re-pointing `proc.cgroup_id`), and `terminate_process` (exit).
-///
-/// The debt is accumulated unconditionally at every quota-bearing level
-/// (modulo the R110-2 `is_refreshing` guard) — it represents time the task
-/// actually RAN, so a live throttle window must not suppress it. A missing
-/// node (cgroup deleted concurrently — only reachable once emptied) drops the
-/// debt, bounded by one contention window.
 pub fn flush_cpu_quota_debt(cgroup_id: CgroupId, debt_ns: u64, now_ns: u64) {
     if debt_ns == 0 {
         return;
@@ -5496,29 +5785,9 @@ pub fn flush_cpu_quota_debt(cgroup_id: CgroupId, debt_ns: u64, now_ns: u64) {
     let mut cursor = lookup_cgroup(cgroup_id);
     while let Some(cgroup) = cursor {
         if cgroup.controllers.contains(CgroupControllers::CPU) {
-            let cpu_max = cgroup.limits.lock().cpu_max;
-            if let Some((max_us, period_us)) = cpu_max {
-                if max_us != u64::MAX {
-                    let period_ns = period_us.saturating_mul(1_000);
-                    let max_ns = max_us.saturating_mul(1_000);
-                    let quota = &cgroup.cpu_quota;
-                    quota.refresh_window(now_ns, period_ns);
-                    if !quota.is_refreshing() {
-                        let used = quota
-                            .period_usage_ns
-                            .fetch_add(debt_ns, Ordering::SeqCst)
-                            .saturating_add(debt_ns);
-                        if used > max_ns {
-                            let until = quota
-                                .period_start_ns
-                                .load(Ordering::Relaxed)
-                                .saturating_add(period_ns);
-                            quota.throttled_until_ns.store(until, Ordering::SeqCst);
-                            // lint-fetch-add: allow (statistics counter)
-                            quota.throttle_events.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                }
+            let until = cgroup.cpu_quota.charge_blocking_debt(debt_ns, now_ns);
+            if until != 0 {
+                note_throttle_expiry(until);
             }
         }
         if depth >= MAX_CGROUP_DEPTH {
@@ -5529,70 +5798,24 @@ pub fn flush_cpu_quota_debt(cgroup_id: CgroupId, debt_ns: u64, now_ns: u64) {
     }
 }
 
-/// Fast-path check if a cgroup is currently throttled.
+/// Fast-path check if a cgroup (or any ancestor) is currently throttled,
+/// optionally arming `note_cpu`'s replenishment deadline tracker.
 ///
-/// Used by the scheduler before selecting a task to avoid scheduling
-/// tasks from throttled cgroups.
-///
-/// # Safety Note
-///
-/// This function may be called with interrupts disabled (scheduler context).
-/// Uses `try_lock()` on the limits mutex to avoid deadlock.
-/// If the lock is contended, returns `None` (not throttled) - this is
-/// conservative but safe, as the throttle will be detected on the next check.
-///
-/// # Arguments
-///
-/// * `cgroup_id` - The cgroup to check
-/// * `now_ns` - Current time (nanoseconds since boot)
-///
-/// # Returns
-///
-/// * `Some(until_ns)` - Cgroup is throttled until the specified time
-/// * `None` - Cgroup is not throttled (or no CPU controller/quota)
-pub fn cpu_quota_is_throttled(cgroup_id: CgroupId, now_ns: u64) -> Option<u64> {
-    // Walk ancestors so parent throttling also blocks descendants.
+/// Safe to call with interrupts disabled (scheduler context): uses non-blocking
+/// `try_lookup_cgroup` and `try_lock` with a lock-free mirror fallback.
+pub fn cpu_quota_is_throttled_for_cpu(
+    cgroup_id: CgroupId,
+    now_ns: u64,
+    note_cpu: Option<usize>,
+) -> Option<u64> {
     let mut depth: u32 = 0;
-    // This is reached from select_next_locked
-    // (the scheduler pick path) inside without_interrupts — a THIRD IRQ-off
-    // registry reader the original finding missed. Use the non-blocking
-    // try_lookup_cgroup; on registry contention it yields None, the walk is
-    // skipped, and we return None (not throttled) — exactly this function's
-    // already-documented conservative contended-limits behavior (the throttle
-    // is detected on the next check). The ancestor walk uses parent()
-    // (Weak::upgrade, no registry), so only the entry lookup changes.
     let mut cursor = try_lookup_cgroup(cgroup_id);
     let mut overall_until: u64 = 0;
 
     while let Some(cgroup) = cursor {
         if cgroup.controllers.contains(CgroupControllers::CPU) {
-            // IRQ-safe: Use try_lock() to avoid deadlock in scheduler context.
-            // If contended, return None (existing conservative behavior).
-            let cpu_max = match cgroup.limits.try_lock() {
-                Some(limits) => limits.cpu_max,
-                None => return None,
-            };
-
-            if let Some((max_us, period_us)) = cpu_max {
-                if max_us != u64::MAX {
-                    let period_ns = period_us.saturating_mul(1_000);
-                    let quota = &cgroup.cpu_quota;
-
-                    // Refresh window first to check if throttle has expired
-                    quota.refresh_window(now_ns, period_ns);
-
-                    let until = quota.throttled_until_ns.load(Ordering::Acquire);
-                    if until != 0 {
-                        if now_ns < until {
-                            // Still throttled at this level
-                            overall_until = overall_until.max(until);
-                        } else {
-                            // Throttle expired — delegate to
-                            // CAS-serialized refresh_window().
-                            quota.refresh_window(now_ns, period_ns);
-                        }
-                    }
-                }
+            if let Some(until) = cgroup.cpu_quota.try_check_throttled(now_ns) {
+                overall_until = overall_until.max(until);
             }
         }
 
@@ -5604,10 +5827,20 @@ pub fn cpu_quota_is_throttled(cgroup_id: CgroupId, now_ns: u64) -> Option<u64> {
     }
 
     if overall_until != 0 {
+        if let Some(cpu) = note_cpu {
+            note_throttle_expiry_on_cpu(cpu, overall_until);
+        }
         Some(overall_until)
     } else {
         None
     }
+}
+
+/// Convenience wrapper checking `cgroup_id` and arming the current CPU's
+/// replenishment tracker when throttled.
+#[inline]
+pub fn cpu_quota_is_throttled(cgroup_id: CgroupId, now_ns: u64) -> Option<u64> {
+    cpu_quota_is_throttled_for_cpu(cgroup_id, now_ns, Some(cpu_local::current_cpu_id()))
 }
 
 // ============================================================================
@@ -8033,5 +8266,130 @@ mod cgroup_limit_tests {
         assert_eq!(node.stats.memory_current.load(Ordering::Acquire), 0);
         assert_eq!(node.stats.mem_pinned.load(Ordering::Acquire), 0);
         delete_cgroup(id).expect("delete soft-pt test cgroup");
+    }
+
+    #[test]
+    fn hierarchical_cpu_weight_quota_and_stat_replenishment() {
+        let parent = create_cgroup(0, CgroupControllers::CPU).expect("create parent cpu cg");
+        let child =
+            create_cgroup(parent.id(), CgroupControllers::CPU).expect("create child cpu cg");
+        let sibling = create_cgroup(0, CgroupControllers::CPU).expect("create sibling cpu cg");
+
+        parent
+            .set_limit(CgroupLimits {
+                cpu_weight: Some(200),
+                cpu_max: Some((40_000, 100_000)),
+                ..Default::default()
+            })
+            .expect("set parent cpu limits");
+        child
+            .set_limit(CgroupLimits {
+                cpu_weight: Some(50),
+                cpu_max: Some((20_000, 100_000)),
+                ..Default::default()
+            })
+            .expect("set child cpu limits");
+        sibling
+            .set_limit(CgroupLimits {
+                cpu_weight: Some(400),
+                ..Default::default()
+            })
+            .expect("set sibling cpu limits");
+
+        // Retry transient `CGROUP_REGISTRY.write()` contention from parallel hosted tests.
+        let wait_uncontended = || {
+            while try_lookup_cgroup(child.id()).is_none() {
+                thread::yield_now();
+            }
+        };
+
+        // Hierarchical weight: parent 200 * child 50 / 100 == 100; sibling == 400.
+        wait_uncontended();
+        assert_eq!(effective_cpu_weight_scale(parent.id()), 200);
+        assert_eq!(effective_cpu_weight_scale(child.id()), 100);
+        assert_eq!(effective_cpu_weight_scale(sibling.id()), 400);
+
+        // Hierarchical CPU time accounting propagates to parent and root.
+        let root_before = root_cgroup().get_stats().cpu_time_ns;
+        while child.get_stats().cpu_time_ns == 0 {
+            account_cpu_time(child.id(), 15_000_000);
+            if child.get_stats().cpu_time_ns == 0 {
+                thread::yield_now();
+            }
+        }
+        assert_eq!(child.get_stats().cpu_time_ns, 15_000_000);
+        assert_eq!(parent.get_stats().cpu_time_ns, 15_000_000);
+        assert!(root_cgroup().get_stats().cpu_time_ns >= root_before + 15_000_000);
+
+        // Charge child up to 20ms quota in period [100ms, 200ms) -> Allowed.
+        let charge_with_retry = |id: CgroupId, delta: u64, now: u64| loop {
+            match charge_cpu_quota(id, delta, now) {
+                CpuQuotaStatus::ContentionDeferred(_) => thread::yield_now(),
+                other => return other,
+            }
+        };
+        assert_eq!(
+            charge_with_retry(child.id(), 20_000_000, 100_000_000),
+            CpuQuotaStatus::Allowed
+        );
+        // Exceed child quota by 1ms -> Throttled until 200ms, sibling unaffected!
+        assert_eq!(
+            charge_with_retry(child.id(), 1_000_000, 121_000_000),
+            CpuQuotaStatus::Throttled(200_000_000)
+        );
+        let th = loop {
+            if let Some(until) = cpu_quota_is_throttled(child.id(), 150_000_000) {
+                break until;
+            }
+            thread::yield_now();
+        };
+        assert_eq!(th, 200_000_000);
+        assert_eq!(cpu_quota_is_throttled(sibling.id(), 150_000_000), None);
+        // Replenishment not yet due at 199ms, fires at 200ms.
+        assert!(!poll_throttle_replenishment(199_000_000));
+        assert!(poll_throttle_replenishment(200_000_000));
+        // Window refreshes cleanly at 200ms -> child unthrottled and cpu.stat updated!
+        loop {
+            wait_uncontended();
+            assert_eq!(cpu_quota_is_throttled(child.id(), 200_000_000), None);
+            if child.get_stats().cpu_nr_periods >= 2 {
+                break;
+            }
+            thread::yield_now();
+        }
+        let child_stats = child.get_stats();
+        assert!(child_stats.cpu_nr_periods >= 2);
+        assert_eq!(child_stats.cpu_nr_throttled, 1);
+        assert_eq!(child_stats.cpu_throttled_ns, 79_000_000);
+
+        // Verify exact rational hierarchy scaling without intermediate clamp distortion:
+        // parent = 1, child = 5_000, grandchild = 5_000 -> 100 * 0.01 * 50 * 50 = 2_500.
+        let grand = create_cgroup(child.id(), CgroupControllers::CPU).expect("create grand");
+        parent
+            .set_limit(CgroupLimits {
+                cpu_weight: Some(1),
+                ..Default::default()
+            })
+            .expect("set parent weight 1");
+        child
+            .set_limit(CgroupLimits {
+                cpu_weight: Some(5_000),
+                cpu_max: Some((u64::MAX, 100_000)),
+                ..Default::default()
+            })
+            .expect("set child weight 5000 + unlimited");
+        grand
+            .set_limit(CgroupLimits {
+                cpu_weight: Some(5_000),
+                ..Default::default()
+            })
+            .expect("set grand weight 5000");
+        wait_uncontended();
+        assert_eq!(effective_cpu_weight_scale(grand.id()), 2_500);
+
+        delete_cgroup(grand.id()).expect("delete grand");
+        delete_cgroup(child.id()).expect("delete child");
+        delete_cgroup(parent.id()).expect("delete parent");
+        delete_cgroup(sibling.id()).expect("delete sibling");
     }
 }

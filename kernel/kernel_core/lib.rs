@@ -97,6 +97,7 @@ pub mod populate;
 pub mod process;
 pub mod pty;
 pub mod rcu;
+pub mod sched_policy;
 pub mod scheduler_hook;
 #[cfg(feature = "shared_fault_reentry_probe")]
 pub mod shared_fault_reentry_probe;
@@ -425,12 +426,14 @@ pub use cgroup::{
     create_cgroup,
     delegate_cgroup,
     delete_cgroup,
+    effective_cpu_weight_scale,
     get_effective_cpu_weight,
     // Replaced update_memory_usage with read-only get_memory_usage
     get_memory_usage,
     init as init_cgroup,
     lookup_cgroup,
     migrate_task,
+    poll_throttle_replenishment,
     record_io_completion,
     root_cgroup,
     try_charge_memory,
