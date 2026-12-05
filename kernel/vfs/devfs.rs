@@ -986,6 +986,14 @@ fn make_dev(major: u32, minor: u32) -> u32 {
 // Block device implementation
 // ============================================================================
 
+/// Extract the backing [`BlockDevice`] handle from a `devfs` block-device inode.
+pub(crate) fn block_device_from_inode(inode: &dyn Inode) -> Option<Arc<dyn BlockDevice>> {
+    inode
+        .as_any()
+        .downcast_ref::<BlockDevInode>()
+        .map(|bdev| bdev.device.clone())
+}
+
 /// Block device inode (/dev/vdX, /dev/sdX, etc.)
 struct BlockDevInode {
     fs_id: u64,

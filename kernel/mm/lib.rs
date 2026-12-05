@@ -49,8 +49,10 @@ pub use admitted::{
     RetiredAdmittedVecCapacity,
 };
 pub use buddy_allocator::{
-    compute_low_watermark_pages, low_watermark_pages, low_watermark_reclaim_stats,
-    register_low_watermark_reclaim_hook, LowWatermarkReclaimHook, LowWatermarkReclaimStats,
+    alloc_2m_huge_frame_as_order0, compute_low_watermark_pages, low_watermark_pages,
+    low_watermark_reclaim_stats, register_low_watermark_reclaim_hook,
+    try_alloc_2m_huge_frame_as_order0_nonblocking, LowWatermarkReclaimHook,
+    LowWatermarkReclaimStats, HUGE_PAGE_2M_ORDER, HUGE_PAGE_2M_PAGES, HUGE_PAGE_2M_SIZE,
 };
 pub use capabilities::{
     run_memory_capability_self_test, NumaAllocation, NumaAllocator, NumaError, SlabCache,
@@ -98,19 +100,21 @@ pub use oom_killer::{
 };
 pub use page_cache::{
     compute_page_cache_max_pages_for_ram, configure_for_ram as configure_page_cache_for_ram,
-    find_or_create_page, init as init_page_cache, read_page, reclaim_pages,
-    run_page_cache_policy_self_test, runtime_page_cache_max_pages, writeback_dirty_pages,
-    writeback_page, GlobalPageCache, InodeId, MemoryPressureHandler, PageCacheEntry,
-    PageCacheStats, PageCacheUnchargeFn, PageIndex, PageState, WritebackStats, PAGE_CACHE,
-    PAGE_CACHE_CGROUP_CHARGE_BYTES, PAGE_CACHE_MAX_PAGES, PAGE_SIZE, PRESSURE_HANDLER,
+    find_or_create_page, init as init_page_cache, maybe_run_background_writeback, read_page,
+    reclaim_pages, register_writeback_hook, run_page_cache_policy_self_test,
+    runtime_page_cache_max_pages, writeback_dirty_pages, writeback_page, writeback_reclaim_stats,
+    DirtyWritebackHook, GlobalPageCache, InodeId, MemoryPressureHandler, PageCacheEntry,
+    PageCacheStats, PageCacheUnchargeFn, PageCacheWritebackStats, PageIndex, PageState,
+    WritebackStats, PAGE_CACHE, PAGE_CACHE_CGROUP_CHARGE_BYTES, PAGE_CACHE_MAX_PAGES, PAGE_SIZE,
+    PRESSURE_HANDLER,
 };
 pub use page_table::{
     as_pt_lock_shard, checked_physical_range, direct_map_limit, map_mmio, phys_to_virt,
     pt_lock_owner_cpu, register_boot_root, try_phys_to_virt, unmap_mmio, virt_to_phys_direct,
     with_as_pt_lock, with_current_manager, with_kernel_manager, with_kernel_pt_lock,
-    BatchMapUserError, MapError, PageTableManager, UnmapError, UpdateFlagsError, AS_PT_LOCK_SHARDS,
-    DEFAULT_DIRECT_MAP_LIMIT, DIRECT_MAP_PML4_INDEX, KERNEL_VIRT_BASE, KSTACK_REGION_BASE,
-    KSTACK_REGION_END, MAX_DIRECT_MAP_LIMIT, PHYSICAL_MEMORY_OFFSET,
+    BatchMapUserError, MapError, PageTableManager, UnmapError, UpdateFlagsError, UserLeafEntry,
+    AS_PT_LOCK_SHARDS, DEFAULT_DIRECT_MAP_LIMIT, DIRECT_MAP_PML4_INDEX, KERNEL_VIRT_BASE,
+    KSTACK_REGION_BASE, KSTACK_REGION_END, MAX_DIRECT_MAP_LIMIT, PHYSICAL_MEMORY_OFFSET,
 };
 pub use slab::SlabStats;
 pub use tlb_shootdown::{

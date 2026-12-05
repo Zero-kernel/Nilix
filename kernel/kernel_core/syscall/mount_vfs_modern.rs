@@ -278,7 +278,7 @@ pub(super) fn sys_fsopen(fs_name: *const u8, flags: u32) -> SyscallResult {
     let cloexec = (flags & FSOPEN_CLOEXEC) != 0;
     let ctx_file = with_user_path_str(fs_name, |name| {
         match name {
-            "ramfs" | "tmpfs" | "proc" | "devfs" | "sysfs" | "ext2" | "cgroup2" => {}
+            "ramfs" | "tmpfs" | "proc" | "devfs" | "sysfs" | "ext2" | "ext4" | "cgroup2" => {}
             _ => return Err(SyscallError::ENODEV),
         }
         FsContextFile::try_new(name, None)

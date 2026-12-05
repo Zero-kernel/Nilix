@@ -307,11 +307,12 @@ impl Ext2Fs {
         expected.atime = new.mtime;
         expected.mtime = new.mtime;
         expected.ctime = new.mtime;
+        let tail_slice = &scratch.block()
+            [target.start + size_of::<Ext2InodeRaw>()..target.start + self.inode_size as usize];
+        let expected_tail = self.new_inode_tail()?;
         if Self::inode_bytes(&expected) != Self::inode_bytes(&child)
-            || scratch.block()
-                [target.start + size_of::<Ext2InodeRaw>()..target.start + self.inode_size as usize]
-                .iter()
-                .any(|b| *b != 0)
+            || tail_slice.len() > expected_tail.len()
+            || tail_slice != &expected_tail[..tail_slice.len()]
         {
             return Err(FsError::Invalid);
         }
@@ -694,6 +695,29 @@ impl Ext2Fs {
             .ok_or(FsError::NoSpace)?;
         self.check_tree_size(raw, u64::from(size))?;
         let logical = raw.size_lo / self.block_size;
+        if (raw.flags & EXT4_EXTENTS_FL) != 0 {
+            let mut empty_dir = Vec::new();
+            empty_dir
+                .try_reserve_exact(self.block_size as usize)
+                .map_err(|_| FsError::NoMem)?;
+            empty_dir.resize(self.block_size as usize, 0u8);
+            empty_dir[4..6].copy_from_slice(&(self.block_size as u16).to_le_bytes());
+            let ts = TimeSpec::now().sec as u32;
+            let inode_target = self.inode_write_target(parent.ino)?;
+            return self.extent_write_chunk_locked(
+                parent,
+                raw,
+                journal,
+                inode_target,
+                scratch,
+                u64::from(raw.size_lo),
+                logical,
+                0,
+                &empty_dir,
+                u64::from(size),
+                ts,
+            );
+        }
         self.ensure_tree_path(parent, raw, logical, journal, scratch, None)?;
         let edge = self.tree_edge(raw, logical, 0, &[], &[], scratch)?;
         if edge.physical != 0 {
@@ -817,6 +841,9 @@ impl Ext2Fs {
         images: &[u8],
         scratch: &mut Ext2MutationScratch,
     ) -> Result<Option<u32>, FsError> {
+        if (raw.flags & EXT4_EXTENTS_FL) != 0 {
+            return self.map_extent_block(raw, logical, overlay, images, scratch);
+        }
         let path = self.block_path(logical)?;
         let mut physical = raw.block[path.root];
         for &index in &path.indices[..usize::from(path.depth)] {

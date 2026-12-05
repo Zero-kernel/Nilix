@@ -246,6 +246,7 @@ lazy_static::lazy_static! {
 pub fn init() {
     VFS.init();
     register_syscall_callbacks();
+    mm::page_cache::register_writeback_hook(vfs_writeback_dirty_callback);
 }
 
 // ============================================================================
@@ -2513,6 +2514,36 @@ fn vfs_sync_callback() -> Result<(), SyscallError> {
         return Err(SyscallError::EIO);
     }
     Ok(())
+}
+
+/// Bounded dirty-page writeback hook invoked by `mm::page_cache` under memory
+/// pressure or periodic background thresholds. Uses non-blocking mount/inode
+/// snapshots when `nonblocking == true` so reclaim can never self-deadlock.
+fn vfs_writeback_dirty_callback(target_pages: usize, nonblocking: bool) -> usize {
+    if target_pages == 0 {
+        return 0;
+    }
+    let filesystems = if nonblocking {
+        VFS.try_all_mounted_filesystems()
+    } else {
+        VFS.all_mounted_filesystems()
+    };
+    let Ok(filesystems) = filesystems else {
+        mm::page_cache::note_external_dirty_pages();
+        return 0;
+    };
+    let mut flushed = 0usize;
+    for filesystem in filesystems.iter() {
+        if flushed >= target_pages {
+            // Unvisited mounted filesystems may still hold dirty pages; re-arm
+            // the hint so a subsequent background writeback pass visits them.
+            mm::page_cache::note_external_dirty_pages();
+            break;
+        }
+        let remaining = target_pages - flushed;
+        flushed = flushed.saturating_add(filesystem.writeback_dirty(remaining, nonblocking));
+    }
+    flushed
 }
 
 /// Best-effort flush of every mounted filesystem across all live mount

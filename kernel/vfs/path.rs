@@ -2102,7 +2102,7 @@ pub(crate) fn resolve_at_with_canonical_path(
 /// structural and metadata mutation acquires `topology::write()`.
 #[inline]
 fn is_static_topology_fs(fs: &Arc<dyn FileSystem>) -> bool {
-    matches!(fs.fs_type(), "ramfs" | "ext2")
+    matches!(fs.fs_type(), "ramfs" | "ext2" | "ext4")
 }
 
 /// General path resolution starting either from `cwd` (`base == None`,
