@@ -1,0 +1,17 @@
+name: PR metadata notification
+
+# This job only emits a workflow completion event. The default-branch consumers
+# fetch PR metadata from the API; no PR code or artifact is executed with write access.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions: {}
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Notify metadata consumers
+        run: echo 'PR metadata notification'
