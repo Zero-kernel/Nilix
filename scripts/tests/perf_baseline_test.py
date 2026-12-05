@@ -3,6 +3,12 @@
 from __future__ import annotations
 
 import unittest
+import contextlib
+import io
+import json
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
 
 from scripts.gates.performance import perf_baseline as pb
 
@@ -87,6 +93,90 @@ class PerfBaselineTest(unittest.TestCase):
         ok2, missing2 = pb.check_host_hw_features(partial)
         self.assertFalse(ok2)
         self.assertEqual(missing2, ("ssse3", "sse4_1", "sha_ni", "fsrm"))
+
+
+class GuestLogTest(unittest.TestCase):
+    def test_startup_failure_retains_stderr(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake = root / "qemu"
+            fake.write_text("#!/bin/sh\necho 'synthetic QEMU startup failure' >&2\nexit 1\n")
+            fake.chmod(0o755)
+            log = root / "serial.log"
+            with patch.object(pb.shutil, "which", return_value=str(fake)):
+                with self.assertRaisesRegex(RuntimeError, "expected PID 1 exit"):
+                    pb.run_guest_benchmark(root, root / "disk", root / "ovmf",
+                                           cpus=4, mem="512M", accel="tcg",
+                                           timeout=2, serial_out=log)
+            self.assertIn("synthetic QEMU startup failure", log.read_text())
+
+
+class PerfCliTest(unittest.TestCase):
+    def run_cli(self, metrics=None, *, measure_only=False, profile=True, write=False):
+        metrics = dict(SAMPLE_BASELINE) if metrics is None else metrics
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            esp = root / "esp"
+            esp.mkdir()
+            (esp / "kernel.elf").touch()
+            busybox = root / "busybox"
+            busybox.touch()
+            baseline = root / "baseline.json"
+            if profile:
+                baseline.write_text(json.dumps({"profiles": {"kvm_4vcpu": {
+                    "mem": "512M", "accel": "kvm", "cpus": 4, "metrics": SAMPLE_BASELINE,
+                }}}))
+            out = root / "receipt.json"
+            new = root / "new.json"
+            serial = "\n".join(
+                f"PERF-METRIC name={k} value={v} unit={unit}"
+                for k, (v, unit) in metrics.items()
+            ) if metrics and isinstance(next(iter(metrics.values())), tuple) else "\n".join(
+                f"PERF-METRIC name={k} value={v} unit={pb.METRIC_SPECS[k][1]}"
+                for k, v in metrics.items()
+            )
+            args = ["--esp", str(esp), "--busybox", str(busybox),
+                    "--baseline", str(baseline), "--out", str(out)]
+            if measure_only:
+                args.append("--measure-only")
+            if write:
+                args += ["--write-baseline", str(new)]
+            with patch.object(pb, "find_ovmf", return_value=root / "ovmf"), \
+                 patch.object(pb, "compile_benchmark"), \
+                 patch.object(pb, "stage_perf_disk"), \
+                 patch.object(pb, "run_guest_benchmark", return_value=serial) as guest, \
+                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                status = pb.main(args)
+            return status, json.loads(out.read_text()) if out.exists() else None, guest.call_count, new.exists()
+
+    def test_missing_baseline_blocks_before_boot(self):
+        status, _, boots, _ = self.run_cli(profile=False)
+        self.assertEqual((status, boots), (2, 0))
+
+    def test_measurement_is_explicit_and_can_create_profile(self):
+        status, receipt, boots, wrote = self.run_cli(measure_only=True, profile=False, write=True)
+        self.assertEqual((status, boots, wrote), (0, 1, True))
+        self.assertEqual(receipt["mode"], "measurement")
+        self.assertNotIn("evaluation", receipt)
+
+    def test_measurement_rejects_invalid_data_without_writing_baseline(self):
+        missing = dict(SAMPLE_BASELINE)
+        del missing["epoll_pipe_ns"]
+        zero = dict(SAMPLE_BASELINE, syscall_getpid_ns=0)
+        wrong_unit = {k: (v, pb.METRIC_SPECS[k][1]) for k, v in SAMPLE_BASELINE.items()}
+        wrong_unit["syscall_getpid_ns"] = (200, "ms")
+        for metrics in (missing, zero, wrong_unit):
+            with self.subTest(metrics=metrics):
+                status, receipt, _, wrote = self.run_cli(metrics, measure_only=True, write=True)
+                self.assertEqual(status, 1)
+                self.assertTrue(receipt["measurement_errors"])
+                self.assertFalse(wrote)
+
+    def test_regression_verdict_remains_strict(self):
+        status, receipt, _, wrote = self.run_cli(dict(SAMPLE_BASELINE, syscall_getpid_ns=1000), write=True)
+        self.assertEqual(status, 1)
+        self.assertFalse(receipt["evaluation"]["ok"])
+        self.assertFalse(wrote)
 
 
 if __name__ == "__main__":

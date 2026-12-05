@@ -8,7 +8,7 @@ metric against a checked-in baseline JSON (fail-closed on regressions above
 `--threshold-pct`).
 
 Exit codes:
-  0 = PASS (all 8 metrics measured and within threshold)
+  0 = all 8 metrics valid; within threshold unless --measure-only
   1 = REGRESSION or guest failure
   2 = BLOCKED (missing prerequisite)
 """
@@ -227,7 +227,7 @@ def stage_perf_disk(disk_path: Path, busybox_bin: Path, bench_bin: Path) -> None
             ["debugfs", "-w", "-f", str(cmd_file), str(tmp_img)],
             check=True,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.STDOUT,
         )
         shutil.move(str(tmp_img), str(disk_path))
 
@@ -283,6 +283,7 @@ def run_guest_benchmark(
     accel: str,
     timeout: int,
     cpu_model: str = CPU_MODEL,
+    serial_out: Path | None = None,
 ) -> str:
     qemu = shutil.which("qemu-system-x86_64")
     if not qemu:
@@ -325,7 +326,7 @@ def run_guest_benchmark(
         cmd,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
+        stderr=subprocess.STDOUT,
     )
     assert proc.stdout is not None
     fd = proc.stdout.fileno()
@@ -358,6 +359,22 @@ def run_guest_benchmark(
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=5)
+        # Preserve buffered startup errors and the final serial tail even if
+        # QEMU exits before the next select iteration.
+        while True:
+            try:
+                chunk = os.read(fd, 8192)
+            except BlockingIOError:
+                break
+            if not chunk:
+                break
+            buf += chunk.decode("utf-8", errors="replace")
+        proc.stdout.close()
+        if proc.stdin is not None:
+            proc.stdin.close()
+        if serial_out is not None:
+            serial_out.parent.mkdir(parents=True, exist_ok=True)
+            serial_out.write_text(buf, encoding="utf-8")
 
     if FATAL_RE.search(buf):
         raise RuntimeError("fatal kernel panic or BB-ERROR observed")
@@ -385,6 +402,10 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--threshold-pct", type=float, default=35.0)
     parser.add_argument("--compare-host", action="store_true")
     parser.add_argument(
+        "--measure-only", action="store_true",
+        help="Validate and record measurements without comparing cross-machine baselines (shared CI)",
+    )
+    parser.add_argument(
         "--hw-features",
         action="store_true",
         help="Enable PCID/INVPCID KPTI, SHA-NI audit, and ERMS/FSRM (selects *_hw baseline profile)",
@@ -409,6 +430,23 @@ def main(argv: list[str]) -> int:
             )
             return 2
 
+    profile_key = resolve_profile_key(accel=args.accel, cpus=args.cpus, hw_features=args.hw_features)
+    baseline_metrics = None
+    if not args.measure_only:
+        try:
+            base_doc = json.loads(args.baseline.read_text(encoding="utf-8"))
+            profile = base_doc["profiles"][profile_key]
+            if profile["mem"] != args.mem or profile["accel"] != args.accel or profile["cpus"] != args.cpus:
+                raise ValueError("baseline configuration does not match this run")
+            baseline_metrics = profile["metrics"]
+            if not isinstance(baseline_metrics, dict):
+                raise ValueError("invalid baseline metrics")
+            if not evaluate_metrics(baseline_metrics, baseline_metrics).ok:
+                raise ValueError("incomplete or invalid baseline metrics")
+        except (OSError, KeyError, TypeError, ValueError) as error:
+            print(f"PERF-BASELINE BLOCKED: {error}; use --measure-only to collect a new profile", file=sys.stderr)
+            return 2
+
     cpu_model = resolve_cpu_model(hw_features=args.hw_features)
     ovmf = find_ovmf()
 
@@ -428,6 +466,7 @@ def main(argv: list[str]) -> int:
             accel=args.accel,
             timeout=args.timeout,
             cpu_model=cpu_model,
+            serial_out=args.out.with_suffix(".serial.log") if args.out else None,
         )
         parsed = parse_metrics(serial)
         measured = {k: v[0] for k, v in parsed.items()}
@@ -438,7 +477,6 @@ def main(argv: list[str]) -> int:
             host_parsed = parse_metrics(res.stdout)
             host_measured = {k: v[0] for k, v in host_parsed.items()}
 
-    profile_key = resolve_profile_key(accel=args.accel, cpus=args.cpus, hw_features=args.hw_features)
     receipt: dict[str, Any] = {
         "schema": "nilix.perf_baseline.v1",
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -448,39 +486,26 @@ def main(argv: list[str]) -> int:
         "mem": args.mem,
         "cpu_model": cpu_model,
         "host_arch": platform.machine(),
+        "host_kernel": platform.release(),
+        "host_cpu_count": os.cpu_count(),
+        "mode": "measurement" if args.measure_only else "regression",
         "metrics": measured,
     }
     if host_measured is not None:
         receipt["host_linux_metrics"] = host_measured
 
-    if args.write_baseline is not None:
-        doc: dict[str, Any] = {}
-        if args.write_baseline.is_file():
-            doc = json.loads(args.write_baseline.read_text(encoding="utf-8"))
-        doc.setdefault("schema", "nilix.perf_baseline.v1")
-        entry: dict[str, Any] = {
-            "accel": args.accel,
-            "cpus": args.cpus,
-            "mem": args.mem,
-            "metrics": measured,
-        }
-        if args.hw_features:
-            entry["hw_features"] = [f.lstrip("+") for f in HW_EXTRA_FEATURES.split(",") if f]
-        doc.setdefault("profiles", {})[profile_key] = entry
-        args.write_baseline.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        print(f"PERF-BASELINE WROTE profile={profile_key} to {args.write_baseline}")
-
-    eval_result: BaselineEval | None = None
-    if args.baseline.is_file():
-        base_doc = json.loads(args.baseline.read_text(encoding="utf-8"))
-        prof = base_doc.get("profiles", {}).get(profile_key)
-        if prof and isinstance(prof.get("metrics"), dict):
-            eval_result = evaluate_metrics(
-                measured,
-                prof["metrics"],
-                threshold_pct=args.threshold_pct,
-            )
-            receipt["evaluation"] = eval_result.to_dict()
+    # Self-comparison validates completeness and positivity in measurement mode;
+    # it is not recorded as a successful regression comparison.
+    validation = evaluate_metrics(measured, measured)
+    errors = list(validation.errors)
+    for name, (_, unit) in METRIC_SPECS.items():
+        if name in parsed and parsed[name][1] != unit:
+            errors.append(f"invalid unit for {name}: {parsed[name][1]} (expected {unit})")
+    eval_result = None
+    if baseline_metrics is not None:
+        eval_result = evaluate_metrics(measured, baseline_metrics, threshold_pct=args.threshold_pct)
+        receipt["evaluation"] = eval_result.to_dict()
+    receipt["measurement_errors"] = errors
 
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -501,9 +526,9 @@ def main(argv: list[str]) -> int:
                     line += f" | base={c.baseline} ({c.regression_pct:+.1f}% {c.status})"
         print(line)
 
-    if len(measured) != len(METRIC_SPECS):
-        missing = sorted(set(METRIC_SPECS) - set(measured))
-        print(f"PERF-BASELINE FAIL: missing metrics {missing}", file=sys.stderr)
+    if errors:
+        for error in errors:
+            print(f"PERF-BASELINE FAIL: {error}", file=sys.stderr)
         return 1
 
     if eval_result is not None and not eval_result.ok:
@@ -511,7 +536,25 @@ def main(argv: list[str]) -> int:
             print(f"PERF-BASELINE REGRESSION: {err}", file=sys.stderr)
         return 1
 
-    print(f"PERF-BASELINE OK profile={profile_key} metrics={len(measured)}/{len(METRIC_SPECS)}")
+    if args.write_baseline is not None:
+        doc: dict[str, Any] = {}
+        if args.write_baseline.is_file():
+            doc = json.loads(args.write_baseline.read_text(encoding="utf-8"))
+        doc.setdefault("schema", "nilix.perf_baseline.v1")
+        entry: dict[str, Any] = {
+            "accel": args.accel,
+            "cpus": args.cpus,
+            "mem": args.mem,
+            "metrics": measured,
+        }
+        if args.hw_features:
+            entry["hw_features"] = [f.lstrip("+") for f in HW_EXTRA_FEATURES.split(",") if f]
+        doc.setdefault("profiles", {})[profile_key] = entry
+        args.write_baseline.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        print(f"PERF-BASELINE WROTE profile={profile_key} to {args.write_baseline}")
+
+    verdict = "MEASURED" if args.measure_only else "OK"
+    print(f"PERF-BASELINE {verdict} profile={profile_key} metrics={len(measured)}/{len(METRIC_SPECS)}")
     return 0
 
 
