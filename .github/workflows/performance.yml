@@ -1,0 +1,66 @@
+name: Performance measurements
+on:
+  pull_request:
+    paths:
+      - 'kernel/**'
+      - 'userspace/perf_baseline.c'
+      - 'scripts/gates/performance/**'
+      - 'scripts/conformance/**'
+      - 'scripts/build/**'
+      - 'Makefile'
+      - 'Cargo.*'
+      - '.github/actions/setup-kernel/**'
+      - '.github/workflows/performance.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: performance-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-kernel
+        with:
+          qemu: 'true'
+          cache-key: performance
+      - name: Record runner and enable KVM
+        shell: bash
+        run: |
+          mkdir -p target/ci/performance
+          git rev-parse HEAD > target/ci/performance/commit.txt
+          lscpu > target/ci/performance/host-cpu.txt
+          rustc -Vv > target/ci/performance/rustc.txt
+          qemu-system-x86_64 --version > target/ci/performance/qemu.txt
+          test -c /dev/kvm
+          sudo chmod a+rw /dev/kvm
+      # Shared runners do not provide comparable absolute timing. Boot failures,
+      # missing/zero metrics and malformed units still fail; timings are evidence,
+      # not a regression verdict against a baseline from a different host CPU.
+      - name: Measure all eight guest workloads
+        shell: bash
+        run: |
+          set -o pipefail
+          make test-perf PERF_BASELINE_ARGS=--measure-only 2>&1 | tee target/ci/performance/run.log
+      - name: Publish measurements
+        if: always()
+        shell: bash
+        run: |
+          echo '### Performance measurements' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Shared-runner measurements only; no cross-machine speedup or regression claim.' >> "$GITHUB_STEP_SUMMARY"
+          if test -f target/ci/performance/baseline.json; then
+            echo '```json' >> "$GITHUB_STEP_SUMMARY"
+            cat target/ci/performance/baseline.json >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: performance-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/ci/performance/
+          if-no-files-found: error

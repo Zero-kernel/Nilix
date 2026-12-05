@@ -1,6 +1,7 @@
 //! Object-based mount traversal and process-root confinement.
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
 use core::any::Any;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use kernel_core::fs_context::{FsContextState, FsDirectoryHandle};
@@ -1526,39 +1527,60 @@ pub(crate) fn is_beneath(
     Err(FsError::NameTooLong)
 }
 
+/// Accumulate leaf-to-root components without repeatedly copying the suffix.
+/// Bytes are reversed only inside a Vec; no invalid UTF-8 String is constructed.
+/// Geometric growth keeps aggregate copying linear in the final path length.
+struct ReversePath(Vec<u8>);
+
+impl ReversePath {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn push_component(&mut self, name: &str) -> Result<(), FsError> {
+        if name.is_empty() {
+            return Ok(());
+        }
+        let additional = name.len().checked_add(1).ok_or(FsError::NameTooLong)?;
+        let length = self
+            .0
+            .len()
+            .checked_add(additional)
+            .ok_or(FsError::NameTooLong)?;
+        if length > 4096 {
+            return Err(FsError::NameTooLong);
+        }
+        self.0.try_reserve(additional).map_err(|_| FsError::NoMem)?;
+        self.0.extend(name.as_bytes().iter().rev().copied());
+        self.0.push(b'/');
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<String, FsError> {
+        if self.0.is_empty() {
+            self.0.try_reserve_exact(1).map_err(|_| FsError::NoMem)?;
+            self.0.push(b'/');
+        }
+        self.0.reverse();
+        String::from_utf8(self.0).map_err(|_| FsError::Invalid)
+    }
+}
+
 pub(crate) fn render_directory(
     start: &ResolvedPath,
     root: &ResolvedPath,
     view: &MountView,
 ) -> Result<String, FsError> {
     let mut path = start.clone();
-    let mut rendered = String::new();
+    let mut rendered = ReversePath::new();
     for _ in 0..MAX_ANCESTORS {
         if path.same(root) {
-            if rendered.is_empty() {
-                rendered.try_reserve_exact(1).map_err(|_| FsError::NoMem)?;
-                rendered.push('/');
-            }
-            return Ok(rendered);
+            return rendered.finish();
         }
         let Some((up, name, _)) = parent(&path, root, view, true, false)? else {
             return Err(FsError::NotFound);
         };
-        if !name.is_empty() {
-            let length = rendered
-                .len()
-                .checked_add(name.len() + 1)
-                .ok_or(FsError::NameTooLong)?;
-            if length > 4096 {
-                return Err(FsError::NameTooLong);
-            }
-            let mut next = String::new();
-            next.try_reserve_exact(length).map_err(|_| FsError::NoMem)?;
-            next.push('/');
-            next.push_str(&name);
-            next.push_str(&rendered);
-            rendered = next;
-        }
+        rendered.push_component(&name)?;
         if up.same(&path) {
             return Err(FsError::Invalid);
         }
@@ -1575,7 +1597,7 @@ pub(crate) fn render_entry(
     root: &ResolvedPath,
     view: &MountView,
 ) -> Result<String, FsError> {
-    let dir = render_directory(parent_dir, root, view)?;
+    let mut dir = render_directory(parent_dir, root, view)?;
     let needs_slash = !dir.ends_with('/');
     let length = dir
         .len()
@@ -1585,14 +1607,13 @@ pub(crate) fn render_entry(
     if length > 4096 {
         return Err(FsError::NameTooLong);
     }
-    let mut out = String::new();
-    out.try_reserve_exact(length).map_err(|_| FsError::NoMem)?;
-    out.push_str(&dir);
+    dir.try_reserve(length - dir.len())
+        .map_err(|_| FsError::NoMem)?;
     if needs_slash {
-        out.push('/');
+        dir.push('/');
     }
-    out.push_str(leaf);
-    Ok(out)
+    dir.push_str(leaf);
+    Ok(dir)
 }
 
 pub(crate) fn render_cwd(context: &OperationContext, view: &MountView) -> Result<String, FsError> {
@@ -2574,6 +2595,32 @@ pub(crate) fn resolve_parent_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reverse_path_preserves_utf8_root_and_length_limit() {
+        assert_eq!(ReversePath::new().finish().unwrap(), "/");
+        let mut path = ReversePath::new();
+        path.push_component("文件").unwrap();
+        path.push_component("").unwrap();
+        path.push_component("café").unwrap();
+        assert_eq!(path.finish().unwrap(), "/café/文件");
+
+        let mut path = ReversePath::new();
+        for _ in 0..2048 {
+            path.push_component("x").unwrap();
+        }
+        assert_eq!(path.push_component("y"), Err(FsError::NameTooLong));
+        let rendered = path.finish().unwrap();
+        assert_eq!(rendered.len(), 4096);
+        assert!(rendered.as_bytes().chunks_exact(2).all(|p| p == b"/x"));
+
+        let mut path = ReversePath::new();
+        assert_eq!(
+            path.push_component(&"x".repeat(4096)),
+            Err(FsError::NameTooLong)
+        );
+        assert_eq!(path.finish().unwrap(), "/");
+    }
 
     #[test]
     fn root_epoch_exhaustion_never_wraps_or_reuses_a_selection() {

@@ -188,26 +188,18 @@ class OtherCallerOutcomeTests(unittest.TestCase):
             self.fixture.work / "scripts" / "gates" / "performance" / "perf_regression_test.sh",
         )
 
-    def run_performance(self, serial: str, strict: bool):
-        # perf currently invokes the short timeout form. Fake QEMU writes its
-        # serial/intlog fixture and exits; this stub never starts a real guest.
-        self.fixture.write_tool("timeout", '#!/bin/bash\nshift\n"$@"\nexit 124\n')
-        with mock.patch.dict(os.environ, {"ZERO_OS_STRICT_TESTS": "1" if strict else "0"}):
-            return self.fixture.run_gate("perf_regression_test.sh", serial)
-
-    def test_missing_performance_measurements_are_qualified_or_strict_fail(self):
-        for strict, expected in ((False, 3), (True, 1)):
-            with self.subTest(strict=strict):
-                result = self.run_performance(gate_fixture.CLEAN, strict)
-                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
-                self.assertRegex(result.stdout, r"Passed:\s+0\b")
-                self.assertRegex(result.stdout, r"Deferred:\s+6\b")
-                self.assertNotIn("PERF-TEST PASS:", result.stdout)
-
-    def test_performance_panic_remains_failure(self):
-        result = self.run_performance(gate_fixture.CLEAN + "KERNEL PANIC\n", False)
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertNotIn("PERF-TEST PASS:", result.stdout)
+    def test_performance_wrapper_delegates_and_preserves_status(self):
+        # The compatibility entrypoint must invoke the dedicated benchmark,
+        # including its fail-closed status, rather than parse boot-only logs.
+        for status in (0, 1, 2):
+            with self.subTest(status=status):
+                self.fixture.write_tool("make", (
+                    '#!/bin/bash\n'
+                    'test "$#" -eq 1 && test "$1" = test-perf || exit 99\n'
+                    f'exit {status}\n'
+                ))
+                result = self.fixture.run_gate("perf_regression_test.sh", "")
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
 
     def test_final_caller_status_disambiguates_parser_json(self):
         disk = self.fixture.work / "attached disk.img"

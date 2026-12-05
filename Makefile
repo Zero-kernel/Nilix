@@ -447,6 +447,8 @@ PERF_BASELINE_ACCEL ?= kvm
 PERF_BASELINE_CPUS ?= 4
 PERF_BASELINE_MEM ?= 512M
 PERF_BASELINE_THRESHOLD ?= 35
+PERF_BASELINE_OUT ?= target/ci/performance/baseline.json
+PERF_BASELINE_ARGS ?=
 perf-baseline: build-busybox
 	@echo "=== Running N4.6 PERF-BASELINE microbenchmark gate ==="
 	bash scripts/conformance/build_busybox.sh target/conformance
@@ -457,7 +459,8 @@ perf-baseline: build-busybox
 		--mem "$(PERF_BASELINE_MEM)" \
 		--accel "$(PERF_BASELINE_ACCEL)" \
 		--threshold-pct "$(PERF_BASELINE_THRESHOLD)" \
-		--compare-host
+		--out "$(PERF_BASELINE_OUT)" \
+		--compare-host $(PERF_BASELINE_ARGS)
 
 perf-baseline-hw: build-busybox
 	@echo "=== Running N4.6 PERF-BASELINE hardware-accelerated gate (PCID/INVPCID + SHA-NI + ERMS/FSRM) ==="
@@ -470,7 +473,8 @@ perf-baseline-hw: build-busybox
 		--accel kvm \
 		--hw-features \
 		--threshold-pct "$(PERF_BASELINE_THRESHOLD)" \
-		--compare-host
+		--out "$(PERF_BASELINE_OUT)" \
+		--compare-host $(PERF_BASELINE_ARGS)
 
 # Compatibility alias for the deterministic KCOV guest executor build.
 build-fuzz-runner: build-kcov
@@ -1010,9 +1014,7 @@ stress-test-extended: build-stress ensure-ext3-image
 	@STRESS_DURATION=900 STRESS_CPUS=4 bash scripts/gates/stress/stress_test.sh "$(STRESS_ESP)"
 
 # Performance regression gate - prevents accidental slowdowns
-test-perf: build
-	@echo "=== Running Performance Regression Gate ==="
-	@bash scripts/gates/performance/perf_regression_test.sh esp
+test-perf: perf-baseline
 
 # Build a dedicated workload, kernel and ESP. The recorded argv/env plan is the
 # plan actually executed; status becomes 0 only after builds and packaging match.
@@ -1090,7 +1092,7 @@ test-comprehensive: build build-stress ensure-ext3-image
 	@STRESS_DURATION=900 bash scripts/gates/stress/stress_test.sh "$(STRESS_ESP)" || exit 1
 	@echo ""
 	@echo "9. Performance regression gate..."
-	@bash scripts/gates/performance/perf_regression_test.sh esp || exit 1
+	@$(MAKE) test-perf
 	@echo ""
 	@echo "=== ✅ Comprehensive Test Suite PASSED ==="
 
