@@ -728,11 +728,24 @@ impl PreSerializedKeyedEvent {
         let padded_len = ((len + 9) + 63) & !63;
         debug_assert!(padded_len <= MAX_SERIALIZED_EVENT_BYTES);
         // SAFETY: `len < padded_len - 8 < padded_len <= 256`.
+        // On the `AuditObject::None` fast path (`len = 104 + 8 * arg_count`),
+        // both `len` and `padded_len - 8` are exact multiples of 8, so 64-bit
+        // stores write the 0x80 delimiter + zero padding without invoking `memset`.
         unsafe {
             let p = self.buf.as_mut_ptr();
-            *p.add(len) = 0x80;
-            let zero_len = padded_len - 8 - (len + 1);
-            core::ptr::write_bytes(p.add(len + 1), 0, zero_len);
+            if (len & 7) == 0 {
+                p.add(len).cast::<u64>().write_unaligned(0x80u64.to_le());
+                let mut z = len + 8;
+                let end = padded_len - 8;
+                while z < end {
+                    p.add(z).cast::<u64>().write_unaligned(0u64);
+                    z += 8;
+                }
+            } else {
+                *p.add(len) = 0x80;
+                let zero_len = padded_len - 8 - (len + 1);
+                core::ptr::write_bytes(p.add(len + 1), 0, zero_len);
+            }
             let inner_bits = (64u64).wrapping_add(len as u64).wrapping_mul(8);
             p.add(padded_len - 8)
                 .cast::<u64>()
@@ -3171,7 +3184,7 @@ pub fn try_background_drain() {
     #[cfg(not(target_os = "none"))]
     const PACE_PAUSE_SPINS: usize = 16;
     const CONTEND_RETRY_SPINS: usize = 32;
-    const BG_QUANTUM_EVENTS: usize = 2048;
+    const BG_QUANTUM_EVENTS: usize = 4096;
     let mut contend_spins = 0usize;
     let mut quiet_passes = 0usize;
     let mut sha_scratch = kernel_crypto::sha256::ShaNiScratch::uninit();
@@ -3349,7 +3362,7 @@ fn drain_all_per_cpu_with_token_bounded(
             }
             cur = cur.wrapping_add(1) & AUDIT_TAIL_MASK;
             committed += 1;
-            if (committed & 15) == 0 {
+            if (committed & 63) == 0 {
                 meta.head.store(cur, Ordering::Release);
             }
         }
@@ -3993,7 +4006,7 @@ fn emit_syscall_fast_inner(
     if BG_DRAIN_ACTIVE.load(Ordering::Acquire) {
         for iter in 0..65536usize {
             core::hint::spin_loop();
-            if (iter & 3) == 3 {
+            if (iter & 15) == 15 {
                 if try_stage_again() {
                     return Ok(());
                 }

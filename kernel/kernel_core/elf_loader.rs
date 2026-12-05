@@ -1477,6 +1477,87 @@ pub fn validate_exec_image(image: &ExecImage) -> Result<(), ElfLoadError> {
 /// Z-10 / N2.1: Load a single `PT_LOAD` segment, zeroing and populating each
 /// allocated frame directly before mapping so no per-page tracking vector is
 /// allocated on the kernel heap.
+/// Stack-local batch cache for pre-zeroed order-0 physical frames during ELF
+/// segment and initial-stack loading.
+///
+/// Buddy Invariant S2 guarantees every order-0 frame returned by
+/// `alloc_physical_pages_batch` is already 4 KiB zero-filled, eliminating both
+/// per-page buddy lock acquisitions and redundant `memset(0, 4096)` on BSS and
+/// initial stack pages. Unused spares return via `free_prezeroed_pages_batch`.
+struct ElfDataFrameBatch {
+    frames: [PhysFrame<Size4KiB>; 32],
+    pos: usize,
+    len: usize,
+}
+
+impl ElfDataFrameBatch {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            frames: [PhysFrame::containing_address(x86_64::PhysAddr::new(0)); 32],
+            pos: 0,
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn pop_zeroed(&mut self, remaining_hint: usize) -> Option<PhysFrame<Size4KiB>> {
+        #[cfg(not(any(test, feature = "host_harness")))]
+        {
+            if self.pos == self.len {
+                let want = remaining_hint.clamp(1, self.frames.len());
+                let got = mm::buddy_allocator::alloc_physical_pages_batch(&mut self.frames[..want]);
+                if got == 0 {
+                    return None;
+                }
+                self.pos = 0;
+                self.len = got;
+            }
+            let frame = self.frames[self.pos];
+            self.pos += 1;
+            Some(frame)
+        }
+        #[cfg(any(test, feature = "host_harness"))]
+        {
+            let _ = remaining_hint;
+            let mut fallback = crate::syscall::RecordingFrameAllocator::new();
+            let frame = fallback.allocate_data_frame()?;
+            unsafe {
+                let base = phys_to_virt(frame.start_address()).as_mut_ptr::<u8>();
+                ptr::write_bytes(base, 0, PAGE_SIZE);
+            }
+            Some(frame)
+        }
+    }
+
+    #[inline]
+    fn free_data_frame(frame: PhysFrame<Size4KiB>) {
+        #[cfg(not(any(test, feature = "host_harness")))]
+        {
+            mm::buddy_allocator::free_physical_pages_batch(&[frame]);
+        }
+        #[cfg(any(test, feature = "host_harness"))]
+        {
+            let mut fallback = crate::syscall::RecordingFrameAllocator::new();
+            fallback.deallocate_frame(frame);
+        }
+    }
+}
+
+impl Drop for ElfDataFrameBatch {
+    fn drop(&mut self) {
+        #[cfg(not(any(test, feature = "host_harness")))]
+        if self.pos < self.len {
+            // SAFETY: unused spares from `alloc_physical_pages_batch` are
+            // exclusively owned, unmapped, and still 100% zeroed (Invariant S2).
+            unsafe {
+                mm::buddy_allocator::free_prezeroed_pages_batch(&self.frames[self.pos..self.len]);
+            }
+            self.pos = self.len;
+        }
+    }
+}
+
 fn load_segment_tracked<S: ElfImageSource + ?Sized>(
     source: &S,
     ph: &Elf64Phdr,
@@ -1555,6 +1636,7 @@ fn load_segment_tracked<S: ElfImageSource + ?Sized>(
     }
 
     let mut frame_alloc = crate::syscall::RecordingFrameAllocator::new();
+    let mut data_batch = ElfDataFrameBatch::new();
     kprintln!(
         "  load_segment: vaddr=0x{:x}, memsz={}, filesz={}, pages={}",
         vaddr,
@@ -1576,85 +1658,77 @@ fn load_segment_tracked<S: ElfImageSource + ?Sized>(
 
     let map_result = unsafe {
         page_table::with_current_manager(VirtAddr::new(0), |mgr| -> Result<(), ElfLoadError> {
-            for i in 0..page_count {
-                let va = VirtAddr::new((page_base + i * PAGE_SIZE) as u64);
-                let page: Page<Size4KiB> = Page::containing_address(va);
-                let start = if i == 0 { page_offset } else { 0 };
-                let copy_len = cmp::min(PAGE_SIZE - start, remaining_copy);
+            let start_page: Page<Size4KiB> =
+                Page::containing_address(VirtAddr::new(page_base as u64));
+            let res = mgr.map_user_pages_with_fn_no_flush(
+                start_page,
+                page_count,
+                &mut frame_alloc,
+                |i| -> Result<(PhysFrame<Size4KiB>, PageTableFlags), ElfLoadError> {
+                    let start = if i == 0 { page_offset } else { 0 };
+                    let copy_len = cmp::min(PAGE_SIZE - start, remaining_copy);
 
-                // Zero-copy shared read-only mapping for full page-aligned
-                // interior frames backed by an immutable `SharedExecFrames`.
-                #[cfg(not(any(test, feature = "host_harness")))]
-                if !writable && start == 0 && copy_len == PAGE_SIZE {
-                    if let Some(shared_frame) = source.borrow_shared_page_frame(src_off) {
-                        let phys = shared_frame.start_address().as_u64() as usize;
-                        if crate::fork::PAGE_REF_COUNT
-                            .acquire_shared_mapping(phys)
-                            .is_ok()
-                        {
-                            let ro_shared_flags = flags | crate::fork::cow_readonly_flag();
-                            if let Err(e) =
-                                mgr.map_page(page, shared_frame, ro_shared_flags, &mut frame_alloc)
+                    // Zero-copy shared read-only mapping for full page-aligned
+                    // interior frames backed by an immutable `SharedExecFrames`.
+                    #[cfg(not(any(test, feature = "host_harness")))]
+                    if !writable && start == 0 && copy_len == PAGE_SIZE {
+                        if let Some(shared_frame) = source.borrow_shared_page_frame(src_off) {
+                            let phys = shared_frame.start_address().as_u64() as usize;
+                            if crate::fork::PAGE_REF_COUNT
+                                .acquire_shared_mapping(phys)
+                                .is_ok()
                             {
-                                let _ = crate::fork::PAGE_REF_COUNT.release(phys);
-                                klog!(
-                                    Debug,
-                                    "ELF loader: map_page FAILED for shared va=0x{:x}: {:?}",
-                                    va.as_u64(),
-                                    e
-                                );
-                                return Err(ElfLoadError::MapFailed);
+                                let ro_shared_flags = flags | crate::fork::cow_readonly_flag();
+                                remaining_copy -= PAGE_SIZE;
+                                src_off += PAGE_SIZE;
+                                return Ok((shared_frame, ro_shared_flags));
                             }
-                            remaining_copy -= PAGE_SIZE;
-                            src_off += PAGE_SIZE;
-                            mapped_in_segment += 1;
-                            continue;
                         }
                     }
-                }
 
-                let frame = frame_alloc
-                    .allocate_data_frame()
-                    .ok_or(ElfLoadError::OutOfMemory)?;
-
-                // Populate the frame via direct physical map before mapping,
-                // zeroing only bytes not overwritten by `source.read_at`.
-                let base = phys_to_virt(frame.start_address()).as_mut_ptr::<u8>();
-                if copy_len > 0 {
-                    if start > 0 {
-                        ptr::write_bytes(base, 0, start);
+                    // Buddy order-0 Invariant S2 guarantees pre-zeroed frames;
+                    // only file-backed bytes need to be copied in.
+                    let remaining_pages = page_count.saturating_sub(i);
+                    let frame = data_batch
+                        .pop_zeroed(remaining_pages)
+                        .ok_or(ElfLoadError::OutOfMemory)?;
+                    if copy_len > 0 {
+                        let base = phys_to_virt(frame.start_address()).as_mut_ptr::<u8>();
+                        let dst = core::slice::from_raw_parts_mut(base.add(start), copy_len);
+                        if let Err(e) = source.read_at(src_off, dst) {
+                            ElfDataFrameBatch::free_data_frame(frame);
+                            return Err(e);
+                        }
+                        remaining_copy -= copy_len;
+                        src_off += copy_len;
                     }
-                    let dst = core::slice::from_raw_parts_mut(base.add(start), copy_len);
-                    if let Err(e) = source.read_at(src_off, dst) {
-                        frame_alloc.deallocate_frame(frame);
-                        return Err(e);
-                    }
-                    let tail_start = start + copy_len;
-                    if tail_start < PAGE_SIZE {
-                        ptr::write_bytes(base.add(tail_start), 0, PAGE_SIZE - tail_start);
-                    }
-                    remaining_copy -= copy_len;
-                    src_off += copy_len;
-                } else {
-                    ptr::write_bytes(base, 0, PAGE_SIZE);
+                    Ok((frame, flags))
+                },
+            );
+            match res {
+                Ok(()) => {
+                    mapped_in_segment = page_count;
+                    Ok(())
                 }
-
-                if let Err(e) = mgr.map_page(page, frame, flags, &mut frame_alloc) {
-                    klog!(
-                        Debug,
-                        "ELF loader: map_page FAILED for va=0x{:x}: {:?}",
-                        va.as_u64(),
-                        e
-                    );
-                    frame_alloc.deallocate_frame(frame);
-                    return Err(ElfLoadError::MapFailed);
+                Err((mapped, err)) => {
+                    mapped_in_segment = mapped;
+                    match err {
+                        Ok(map_err) => {
+                            klog!(
+                                Debug,
+                                "ELF loader: map_user_pages_no_flush FAILED at page {}: {:?}",
+                                mapped,
+                                map_err
+                            );
+                            Err(ElfLoadError::MapFailed)
+                        }
+                        Err(load_err) => Err(load_err),
+                    }
                 }
-
-                mapped_in_segment += 1;
             }
-            Ok(())
         })
     };
+    drop(data_batch);
 
     if mapped_in_segment > 0 {
         // Capacity was reserved above -> infallible.
@@ -1931,34 +2005,44 @@ fn allocate_user_stack_tracked(
         | PageTableFlags::NO_EXECUTE;
 
     let mut frame_alloc = crate::syscall::RecordingFrameAllocator::new();
+    let mut data_batch = ElfDataFrameBatch::new();
     let mut mapped_stack: usize = 0;
 
     let map_result = unsafe {
         page_table::with_current_manager(VirtAddr::new(0), |mgr| -> Result<(), ElfLoadError> {
-            for i in 0..eager_page_count {
-                let va = VirtAddr::new((eager_floor + i * PAGE_SIZE) as u64);
-                let page: Page<Size4KiB> = Page::containing_address(va);
-
-                let frame = frame_alloc
-                    .allocate_data_frame()
-                    .ok_or(ElfLoadError::OutOfMemory)?;
-
-                // Zero stack frame via direct physical map before mapping.
-                let base = phys_to_virt(frame.start_address()).as_mut_ptr::<u8>();
-                ptr::write_bytes(base, 0, PAGE_SIZE);
-
-                if let Err(e) = mgr.map_page(page, frame, flags, &mut frame_alloc) {
-                    klog!(
-                        Debug,
-                        "ELF loader: map_page FAILED for stack va=0x{:x}: {:?}",
-                        va.as_u64(),
-                        e
-                    );
-                    frame_alloc.deallocate_frame(frame);
-                    return Err(ElfLoadError::MapFailed);
+            let start_page: Page<Size4KiB> =
+                Page::containing_address(VirtAddr::new(eager_floor as u64));
+            let res = mgr.map_user_pages_with_fn_no_flush(
+                start_page,
+                eager_page_count,
+                &mut frame_alloc,
+                |i| -> Result<(PhysFrame<Size4KiB>, PageTableFlags), ElfLoadError> {
+                    let remaining_pages = eager_page_count.saturating_sub(i);
+                    let frame = data_batch
+                        .pop_zeroed(remaining_pages)
+                        .ok_or(ElfLoadError::OutOfMemory)?;
+                    Ok((frame, flags))
+                },
+            );
+            match res {
+                Ok(()) => {
+                    mapped_stack = eager_page_count;
                 }
-
-                mapped_stack += 1;
+                Err((mapped, err)) => {
+                    mapped_stack = mapped;
+                    return match err {
+                        Ok(map_err) => {
+                            klog!(
+                                Debug,
+                                "ELF loader: stack map_user_pages_no_flush FAILED at page {}: {:?}",
+                                mapped,
+                                map_err
+                            );
+                            Err(ElfLoadError::MapFailed)
+                        }
+                        Err(load_err) => Err(load_err),
+                    };
+                }
             }
             debug_assert!(
                 mgr.translate_addr(VirtAddr::new((usable_base - USER_STACK_GUARD_SIZE) as u64))
@@ -1968,6 +2052,7 @@ fn allocate_user_stack_tracked(
             Ok(())
         })
     };
+    drop(data_batch);
 
     if mapped_stack > 0 {
         tracked.push(MappedRange {

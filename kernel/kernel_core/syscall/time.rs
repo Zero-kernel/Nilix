@@ -297,6 +297,24 @@ pub(super) fn sys_time(tloc: *mut i64) -> SyscallResult {
 
 /// sys_clock_settime - set `CLOCK_REALTIME` wall clock (syscall 227).
 pub(super) fn sys_clock_settime(clockid: i32, tp: *const TimeSpec) -> SyscallResult {
+    sys_clock_settime_inner(None, clockid, tp)
+}
+
+#[inline(never)]
+pub(super) fn sys_clock_settime_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    clockid: i32,
+    tp: *const TimeSpec,
+) -> SyscallResult {
+    sys_clock_settime_inner(Some((cpu, pid)), clockid, tp)
+}
+
+fn sys_clock_settime_inner(
+    on_cpu: Option<(usize, ProcessId)>,
+    clockid: i32,
+    tp: *const TimeSpec,
+) -> SyscallResult {
     if clockid != CLOCK_REALTIME {
         return Err(SyscallError::EINVAL);
     }
@@ -311,8 +329,13 @@ pub(super) fn sys_clock_settime(clockid: i32, tp: *const TimeSpec) -> SyscallRes
             core::mem::size_of::<TimeSpec>(),
         )
     };
-    crate::usercopy::copy_from_user_safe(ts_bytes, tp as *const u8)
-        .map_err(|_| SyscallError::EFAULT)?;
+    let copy_res = match on_cpu {
+        Some((cpu, pid)) => {
+            crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, ts_bytes, tp as *const u8)
+        }
+        None => crate::usercopy::copy_from_user_safe(ts_bytes, tp as *const u8),
+    };
+    copy_res.map_err(|_| SyscallError::EFAULT)?;
     if ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1_000_000_000 {
         return Err(SyscallError::EINVAL);
     }
@@ -329,6 +352,24 @@ pub(super) fn sys_clock_settime(clockid: i32, tp: *const TimeSpec) -> SyscallRes
 
 /// sys_settimeofday - set wall-clock time and/or timezone (syscall 164).
 pub(super) fn sys_settimeofday(tv: *const TimeVal, tz: *const u8) -> SyscallResult {
+    sys_settimeofday_inner(None, tv, tz)
+}
+
+#[inline(never)]
+pub(super) fn sys_settimeofday_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    tv: *const TimeVal,
+    tz: *const u8,
+) -> SyscallResult {
+    sys_settimeofday_inner(Some((cpu, pid)), tv, tz)
+}
+
+fn sys_settimeofday_inner(
+    on_cpu: Option<(usize, ProcessId)>,
+    tv: *const TimeVal,
+    tz: *const u8,
+) -> SyscallResult {
     let parsed_tv = if !tv.is_null() {
         let mut val = TimeVal::default();
         // lint-repr-c-copy: allow (no-padding: TimeVal {i64,i64} = 16 bytes; user→kernel)
@@ -338,8 +379,13 @@ pub(super) fn sys_settimeofday(tv: *const TimeVal, tz: *const u8) -> SyscallResu
                 core::mem::size_of::<TimeVal>(),
             )
         };
-        crate::usercopy::copy_from_user_safe(bytes, tv as *const u8)
-            .map_err(|_| SyscallError::EFAULT)?;
+        let copy_res = match on_cpu {
+            Some((cpu, pid)) => {
+                crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, bytes, tv as *const u8)
+            }
+            None => crate::usercopy::copy_from_user_safe(bytes, tv as *const u8),
+        };
+        copy_res.map_err(|_| SyscallError::EFAULT)?;
         if val.tv_sec < 0 || val.tv_usec < 0 || val.tv_usec >= 1_000_000 {
             return Err(SyscallError::EINVAL);
         }
@@ -354,7 +400,13 @@ pub(super) fn sys_settimeofday(tv: *const TimeVal, tz: *const u8) -> SyscallResu
 
     if !tz.is_null() {
         let mut raw_tz = [0u8; 8];
-        crate::usercopy::copy_from_user_safe(&mut raw_tz, tz).map_err(|_| SyscallError::EFAULT)?;
+        let copy_res = match on_cpu {
+            Some((cpu, pid)) => {
+                crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut raw_tz, tz)
+            }
+            None => crate::usercopy::copy_from_user_safe(&mut raw_tz, tz),
+        };
+        copy_res.map_err(|_| SyscallError::EFAULT)?;
         let minuteswest = i32::from_ne_bytes([raw_tz[0], raw_tz[1], raw_tz[2], raw_tz[3]]);
         if !(-15 * 60..=15 * 60).contains(&minuteswest) {
             return Err(SyscallError::EINVAL);

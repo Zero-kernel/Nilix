@@ -1422,45 +1422,79 @@ pub(super) fn sys_rt_sigpending(
 /// `wait_kick::halt_blocked_wait` when this CPU is idle so
 /// `send_signal_inner_with_arc()` wakes the target immediately via a targeted
 /// cross-CPU kick IPI rather than waiting for the next timer tick.
-fn block_until_signal(pid: ProcessId) {
-    loop {
-        if wait_should_abort(pid) {
-            break;
-        }
-        match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
-            super::ptrace::WaitPtraceAction::None => {}
-            super::ptrace::WaitPtraceAction::ContinueWait => continue,
-            super::ptrace::WaitPtraceAction::AbortToSyscallExit => break,
-        }
-        if crate::signal::has_deliverable_signal(pid) {
-            break;
-        }
-
-        // Phase 1: Atomically commit `Blocked` under IRQs-off + PCB lock after
-        // rechecking pending kill/signal/ptrace (closing the lost-wakeup window
-        // against concurrent `send_signal`).
-        let (armed, vanished) = x86_64::instructions::interrupts::without_interrupts(|| {
-            let Some(proc_arc) = get_process(pid) else {
-                return (false, true);
+fn block_until_signal(pid: ProcessId, entry_proc: Option<&ProcessArc>) {
+    let owned_proc;
+    let proc_arc = match entry_proc {
+        Some(arc) => arc,
+        None => {
+            let Some(arc) = get_process(pid) else {
+                return;
             };
+            owned_proc = arc;
+            &owned_proc
+        }
+    };
+
+    loop {
+        // Phase 1: Atomically check abort/ptrace/deliverable-signal and commit
+        // `Blocked` under IRQs-off + PCB lock in ONE lock acquisition (closing
+        // the lost-wakeup window against concurrent `send_signal`).
+        enum PreBlock {
+            Armed,
+            Done,
+            Traced,
+        }
+        let pre = x86_64::instructions::interrupts::without_interrupts(|| {
             let mut proc = proc_arc.lock();
+            if proc.tracer_pid.is_some() {
+                return PreBlock::Traced;
+            }
             if crate::signal::should_abort_pending_block(&proc) {
-                return (false, false);
+                return PreBlock::Done;
             }
             proc.enter_blocked_at(crate::get_ticks());
-            (true, false)
+            PreBlock::Armed
         });
-        if vanished {
-            break;
-        }
-        if !armed {
-            continue;
+        match pre {
+            PreBlock::Done => break,
+            PreBlock::Armed => {}
+            PreBlock::Traced => {
+                if wait_should_abort(pid) {
+                    break;
+                }
+                match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+                    super::ptrace::WaitPtraceAction::None => {}
+                    super::ptrace::WaitPtraceAction::ContinueWait => continue,
+                    super::ptrace::WaitPtraceAction::AbortToSyscallExit => break,
+                }
+                let armed = x86_64::instructions::interrupts::without_interrupts(|| {
+                    let mut proc = proc_arc.lock();
+                    if crate::signal::should_abort_pending_block(&proc) {
+                        return false;
+                    }
+                    proc.enter_blocked_at(crate::get_ticks());
+                    true
+                });
+                if !armed {
+                    continue;
+                }
+            }
         }
 
-        // Phase 2 + 3: Service process-context deferred work (e.g. expired
-        // alarm/itimer SIGALRM delivery) and reschedule on every pass with
-        // interrupts enabled, then snapshot `wait_kick` and recheck the wait
-        // condition under IRQs-off before halting.
+        // Phase 2 + 3: Service process-context deferred work and reschedule
+        // while still `Blocked`, then snapshot `wait_kick` and recheck under
+        // IRQs-off before halting. On wake, immediately recheck state BEFORE
+        // running another reschedule pass so signal wakeups return promptly.
+        enum WaitStep {
+            Halt(crate::wait_kick::WaitSnapshot),
+            Done,
+            RecheckOuter,
+        }
+        enum PostHalt {
+            Done,
+            RecheckOuter,
+            Resched,
+        }
         loop {
             debug_assert!(
                 x86_64::instructions::interrupts::are_enabled(),
@@ -1468,23 +1502,59 @@ fn block_until_signal(pid: ProcessId) {
             );
             crate::drain_and_force_reschedule();
             let snapshot = crate::wait_kick::snapshot();
-            let keep_waiting = x86_64::instructions::interrupts::without_interrupts(|| {
-                let Some(proc_arc) = get_process(pid) else {
-                    return false;
-                };
+            let step = x86_64::instructions::interrupts::without_interrupts(|| {
                 let mut proc = proc_arc.lock();
                 if crate::signal::should_abort_pending_block(&proc) {
                     if proc.state == ProcessState::Blocked {
                         proc.enter_ready_at(crate::get_ticks());
                     }
-                    return false;
+                    return if proc.tracer_pid.is_some() {
+                        WaitStep::RecheckOuter
+                    } else {
+                        WaitStep::Done
+                    };
                 }
-                proc.state == ProcessState::Blocked
+                if proc.state == ProcessState::Blocked {
+                    WaitStep::Halt(snapshot)
+                } else {
+                    WaitStep::RecheckOuter
+                }
             });
-            if !keep_waiting {
-                break;
+            match step {
+                WaitStep::Done => return,
+                WaitStep::RecheckOuter => break,
+                WaitStep::Halt(snap) => {
+                    crate::wait_kick::halt_blocked_wait(snap);
+                    // After halt/haltpoll wake, recheck `proc` immediately:
+                    // if a signal already woke us, skip an extra
+                    // `drain_and_force_reschedule()` round-trip; if another
+                    // task became runnable while we are still `Blocked`,
+                    // loop to reschedule it.
+                    let post = x86_64::instructions::interrupts::without_interrupts(|| {
+                        let mut proc = proc_arc.lock();
+                        if crate::signal::should_abort_pending_block(&proc) {
+                            if proc.state == ProcessState::Blocked {
+                                proc.enter_ready_at(crate::get_ticks());
+                            }
+                            return if proc.tracer_pid.is_some() {
+                                PostHalt::RecheckOuter
+                            } else {
+                                PostHalt::Done
+                            };
+                        }
+                        if proc.state == ProcessState::Blocked {
+                            PostHalt::Resched
+                        } else {
+                            PostHalt::RecheckOuter
+                        }
+                    });
+                    match post {
+                        PostHalt::Done => return,
+                        PostHalt::RecheckOuter => break,
+                        PostHalt::Resched => continue,
+                    }
+                }
             }
-            crate::wait_kick::halt_blocked_wait(snapshot);
         }
     }
 }
@@ -1497,7 +1567,11 @@ fn block_until_signal(pid: ProcessId) {
 /// `saved_blocked` records the caller's original mask (restored by
 /// `rt_sigreturn`). Always returns `EINTR` and is never restarted by
 /// `SA_RESTART`.
-pub(super) fn sys_rt_sigsuspend(unewset: *const u8, sigsetsize: usize) -> SyscallResult {
+pub(super) fn sys_rt_sigsuspend(
+    unewset: *const u8,
+    sigsetsize: usize,
+    entry_proc: Option<&ProcessArc>,
+) -> SyscallResult {
     if sigsetsize != LINUX_KERNEL_SIGSET_SIZE {
         return Err(SyscallError::EINVAL);
     }
@@ -1509,8 +1583,15 @@ pub(super) fn sys_rt_sigsuspend(unewset: *const u8, sigsetsize: usize) -> Syscal
     let temp_mask = u64::from_ne_bytes(b);
 
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let (old_mask, retarget) = {
-        let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let owned_proc;
+    let proc_arc = match entry_proc {
+        Some(arc) => arc,
+        None => {
+            owned_proc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+            &owned_proc
+        }
+    };
+    let (old_mask, retarget, immediate_deliverable) = {
         let mut p = proc_arc.lock();
         let old = p.blocked;
         p.blocked = crate::signal::apply_sigprocmask(old, SIG_SETMASK, temp_mask);
@@ -1518,15 +1599,27 @@ pub(super) fn sys_rt_sigsuspend(unewset: *const u8, sigsetsize: usize) -> Syscal
         let retarget = p
             .recalc_shared_signals(true)
             .then(|| Arc::clone(&p.thread_group));
-        (old, retarget)
+        // Fast path: when a deliverable signal is already pending (and no
+        // tracer stop or fatal kill needs the wait loop), arm
+        // `poll_restore_blocked` in this same lock and return `EINTR` directly.
+        let immediate = p.tracer_pid.is_none()
+            && !p.pending_kill.load(core::sync::atomic::Ordering::Acquire)
+            && crate::signal::has_deliverable_signal_locked(&p);
+        if immediate {
+            p.poll_restore_blocked = Some(old);
+        }
+        (old, retarget, immediate)
     };
     if let Some(group) = retarget {
         crate::process::retarget_shared_signals(pid, &group);
     }
+    if immediate_deliverable {
+        return Err(SyscallError::EINTR);
+    }
 
-    block_until_signal(pid);
+    block_until_signal(pid, Some(proc_arc));
 
-    let retarget_after = if let Some(proc_arc) = get_process(pid) {
+    let retarget_after = {
         let mut p = proc_arc.lock();
         if crate::signal::has_deliverable_signal_locked(&p) {
             p.poll_restore_blocked = Some(old_mask);
@@ -1538,8 +1631,6 @@ pub(super) fn sys_rt_sigsuspend(unewset: *const u8, sigsetsize: usize) -> Syscal
             p.recalc_shared_signals(false)
                 .then(|| Arc::clone(&p.thread_group))
         }
-    } else {
-        None
     };
     if let Some(group) = retarget_after {
         crate::process::retarget_shared_signals(pid, &group);
@@ -1552,9 +1643,9 @@ pub(super) fn sys_rt_sigsuspend(unewset: *const u8, sigsetsize: usize) -> Syscal
 ///
 /// Always returns `EINTR` once a deliverable signal or kill arrives (never
 /// restarted by `SA_RESTART`, matching Linux).
-pub(super) fn sys_pause() -> SyscallResult {
+pub(super) fn sys_pause(entry_proc: Option<&ProcessArc>) -> SyscallResult {
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    block_until_signal(pid);
+    block_until_signal(pid, entry_proc);
     Err(SyscallError::EINTR)
 }
 

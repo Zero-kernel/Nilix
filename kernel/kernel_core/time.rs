@@ -1089,14 +1089,20 @@ pub(crate) fn gettime_posix_timer(
     tgid: crate::process::ProcessId,
     timer_id: i32,
 ) -> Result<(u64, u64), crate::syscall::SyscallError> {
+    let (expiry_ns, interval_ns) = {
+        let reg = TIMER_REGISTRY.lock();
+        let entry = reg
+            .posix
+            .iter()
+            .find(|e| e.tgid == tgid && e.timer_id == timer_id)
+            .ok_or(crate::syscall::SyscallError::EINVAL)?;
+        (entry.expiry_ns, entry.interval_ns)
+    };
+    if expiry_ns.is_none() {
+        return Ok((interval_ns, 0));
+    }
     let now = monotonic_ns();
-    let reg = TIMER_REGISTRY.lock();
-    let entry = reg
-        .posix
-        .iter()
-        .find(|e| e.tgid == tgid && e.timer_id == timer_id)
-        .ok_or(crate::syscall::SyscallError::EINVAL)?;
-    Ok(remaining_pair(entry.expiry_ns, entry.interval_ns, now))
+    Ok(remaining_pair(expiry_ns, interval_ns, now))
 }
 
 /// Query the overrun count of a POSIX timer owned by `tgid`.

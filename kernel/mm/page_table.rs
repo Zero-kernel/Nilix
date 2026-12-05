@@ -1667,6 +1667,142 @@ impl PageTableManager {
         Ok(())
     }
 
+    /// Map `count` contiguous 4 KiB user pages starting at `start_page` into fresh
+    /// unused PTEs in a single 4-level walk per 2 MiB PT without local `invlpg`.
+    ///
+    /// Designed for populating a newly-created, private user address space during
+    /// `execve` ELF segment and initial-stack loading:
+    /// - Enforces lower-half user bounds (`< USER_HALF_END`), rejects supervisor
+    ///   (identity-map) intermediate entries (`MapError::KernelOwned`), rejects huge
+    ///   leaves (`MapError::ParentEntryHugePage`), installs final `P|W|U` parent
+    ///   flags (LEAD-KPTI-PML4-1), and zero-initializes new table frames
+    ///   (LEAD-PT-ZERO-LINK-1).
+    /// - Calls `next_leaf(index)` ONLY after confirming the target PT slot is unused
+    ///   so mapping errors never leak a callback-allocated frame.
+    /// - Returns `Err((mapped, err))` with the exact installed prefix length on any
+    ///   error so callers can run deterministic rollback.
+    pub fn map_user_pages_with_fn_no_flush<E>(
+        &mut self,
+        start_page: Page<Size4KiB>,
+        count: usize,
+        frame_allocator: &mut impl FrameAllocator<Size4KiB>,
+        mut next_leaf: impl FnMut(usize) -> Result<(PhysFrame<Size4KiB>, PageTableFlags), E>,
+    ) -> Result<(), (usize, Result<MapError, E>)> {
+        if count == 0 {
+            return Ok(());
+        }
+        let start_u = start_page.start_address().as_u64();
+        let Some(span_bytes) = (count as u64)
+            .checked_sub(1)
+            .and_then(|n| n.checked_mul(4096))
+        else {
+            return Err((0, Ok(MapError::InvalidRange)));
+        };
+        let Some(last_u) = start_u.checked_add(span_bytes) else {
+            return Err((0, Ok(MapError::InvalidRange)));
+        };
+        if start_u >= USER_HALF_END || last_u >= USER_HALF_END {
+            return Err((0, Ok(MapError::KernelOwned)));
+        }
+        let last_page = Page::containing_address(VirtAddr::new(last_u));
+        self.assert_domain_allows_mutation(start_page);
+        self.assert_domain_allows_mutation(last_page);
+
+        let parent_flags =
+            PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE;
+        let phys_offset = self.mapper.phys_offset();
+        let mut zeroed_alloc = ZeroedTableFrames {
+            inner: frame_allocator,
+            phys_offset,
+        };
+        let pml4 = self.mapper.level_4_table_mut();
+
+        #[inline]
+        fn ensure_user_child_table<'a, A: FrameAllocator<Size4KiB>>(
+            entry: &mut PageTableEntry,
+            parent_flags: PageTableFlags,
+            alloc: &mut ZeroedTableFrames<'_, A>,
+        ) -> Result<&'a mut PageTable, MapError> {
+            let phys_offset = alloc.phys_offset.as_u64();
+            if entry.is_unused() {
+                let frame = alloc
+                    .allocate_frame()
+                    .ok_or(MapError::FrameAllocationFailed)?;
+                entry.set_frame(frame, parent_flags);
+                // SAFETY: `ZeroedTableFrames` zeroed the fresh offset-mapped frame.
+                return Ok(unsafe {
+                    &mut *(phys_offset.wrapping_add(frame.start_address().as_u64())
+                        as *mut PageTable)
+                });
+            }
+            let ef = entry.flags();
+            if !ef.contains(PageTableFlags::PRESENT) {
+                return Err(MapError::PageAlreadyMapped);
+            }
+            if !ef.contains(PageTableFlags::USER_ACCESSIBLE) {
+                return Err(MapError::KernelOwned);
+            }
+            if ef.contains(PageTableFlags::HUGE_PAGE) {
+                return Err(MapError::ParentEntryHugePage);
+            }
+            if !page_table_frame_address_valid(entry.addr().as_u64()) {
+                return Err(MapError::InvalidRange);
+            }
+            if !ef.contains(parent_flags) {
+                entry.set_addr(entry.addr(), ef | parent_flags);
+            }
+            // SAFETY: address validated above and caller holds AS PT lock.
+            Ok(
+                unsafe {
+                    &mut *(phys_offset.wrapping_add(entry.addr().as_u64()) as *mut PageTable)
+                },
+            )
+        }
+
+        let mut mapped = 0usize;
+        let mut cur_v = start_u;
+
+        while mapped < count {
+            let addr = VirtAddr::new(cur_v);
+            let p4 = usize::from(addr.p4_index());
+            let p3 = usize::from(addr.p3_index());
+            let p2 = usize::from(addr.p2_index());
+            let p1 = usize::from(addr.p1_index());
+
+            let pdpt = ensure_user_child_table(&mut pml4[p4], parent_flags, &mut zeroed_alloc)
+                .map_err(|e| (mapped, Ok(e)))?;
+            let pd = ensure_user_child_table(&mut pdpt[p3], parent_flags, &mut zeroed_alloc)
+                .map_err(|e| (mapped, Ok(e)))?;
+            let pt = ensure_user_child_table(&mut pd[p2], parent_flags, &mut zeroed_alloc)
+                .map_err(|e| (mapped, Ok(e)))?;
+
+            let chunk = (count - mapped).min(512 - p1);
+            for offset in 0..chunk {
+                let slot = &mut pt[p1 + offset];
+                if !slot.is_unused() {
+                    return Err((mapped, Ok(MapError::PageAlreadyMapped)));
+                }
+                let (frame, leaf_flags) = next_leaf(mapped).map_err(|e| (mapped, Err(e)))?;
+                debug_assert!(
+                    leaf_flags.contains(PageTableFlags::PRESENT)
+                        && leaf_flags.contains(PageTableFlags::USER_ACCESSIBLE)
+                        && !leaf_flags.contains(PageTableFlags::HUGE_PAGE)
+                );
+                const _: () = assert!(core::mem::size_of::<PageTableEntry>() == 8);
+                const _: () = assert!(core::mem::align_of::<PageTableEntry>() >= 8);
+                let atomic_slot = unsafe { &*(slot as *mut PageTableEntry).cast::<AtomicU64>() };
+                atomic_slot.store(
+                    frame.start_address().as_u64() | leaf_flags.bits(),
+                    Ordering::Release,
+                );
+                mapped += 1;
+                cur_v = cur_v.wrapping_add(4096);
+            }
+        }
+
+        Ok(())
+    }
+
     /// Prevalidate and clear a contiguous range of 4 KiB leaves in one walk per 2 MiB PT,
     /// without local `invlpg` (caller must ensure cross-CPU TLB invalidation before reuse).
     ///
@@ -5723,6 +5859,105 @@ mod tests {
                 error: MapError::PageAlreadyMapped,
             })
         );
+    }
+
+    #[test]
+    fn map_user_pages_with_fn_no_flush_straddles_2m_and_handles_errors_cleanly() {
+        let mut arena = HostedPtArena::new();
+        let mut mgr = unsafe { arena.manager(PtDomain::UserAddressSpace) };
+        let mut alloc = HostedFrameAlloc {
+            next_idx: 2,
+            limit_idx: 10,
+        };
+        let rx_flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+        let rw_flags = PageTableFlags::PRESENT
+            | PageTableFlags::WRITABLE
+            | PageTableFlags::USER_ACCESSIBLE
+            | PageTableFlags::NO_EXECUTE;
+
+        // Map 3 pages straddling the 2 MiB boundary (0x1f_f000, 0x20_0000, 0x20_1000)
+        // with per-page flags from the callback.
+        let start = Page::containing_address(VirtAddr::new(0x1f_f000));
+        mgr.map_user_pages_with_fn_no_flush::<&'static str>(start, 3, &mut alloc, |idx| {
+            let phys =
+                PhysFrame::containing_address(PhysAddr::new(0x10_0000 + (idx as u64) * 4096));
+            let flags = if idx == 0 { rx_flags } else { rw_flags };
+            Ok((phys, flags))
+        })
+        .expect("3-page 2 MiB-straddling map should succeed");
+
+        assert_eq!(
+            mgr.translate_addr(VirtAddr::new(0x1f_f000)),
+            Some(PhysAddr::new(0x10_0000))
+        );
+        assert_eq!(
+            mgr.translate_addr(VirtAddr::new(0x20_0000)),
+            Some(PhysAddr::new(0x10_1000))
+        );
+        assert_eq!(
+            mgr.translate_addr(VirtAddr::new(0x20_1000)),
+            Some(PhysAddr::new(0x10_2000))
+        );
+
+        // Collision at index 1 must NOT invoke callback for index 1 and must report mapped = 1.
+        let mut called = 0usize;
+        let err = mgr.map_user_pages_with_fn_no_flush::<&'static str>(
+            Page::containing_address(VirtAddr::new(0x1f_e000)),
+            2,
+            &mut alloc,
+            |idx| {
+                called += 1;
+                Ok((
+                    PhysFrame::containing_address(PhysAddr::new(0x20_0000 + (idx as u64) * 4096)),
+                    rw_flags,
+                ))
+            },
+        );
+        assert_eq!(err, Err((1, Ok(MapError::PageAlreadyMapped))));
+        assert_eq!(called, 1);
+
+        // Callback error on index 1 reports mapped = 1 and leaves slot 1 unmapped.
+        let err = mgr.map_user_pages_with_fn_no_flush::<&'static str>(
+            Page::containing_address(VirtAddr::new(0x20_2000)),
+            2,
+            &mut alloc,
+            |idx| {
+                if idx == 1 {
+                    return Err("boom");
+                }
+                Ok((
+                    PhysFrame::containing_address(PhysAddr::new(0x30_0000)),
+                    rw_flags,
+                ))
+            },
+        );
+        assert_eq!(err, Err((1, Err("boom"))));
+        assert_eq!(
+            mgr.translate_addr(VirtAddr::new(0x20_2000)),
+            Some(PhysAddr::new(0x30_0000))
+        );
+        assert_eq!(mgr.translate_addr(VirtAddr::new(0x20_3000)), None);
+
+        // Supervisor-only parent must be rejected with KernelOwned before callback runs.
+        arena.tables[1][1].set_addr(
+            PhysAddr::new(0x9000),
+            PageTableFlags::PRESENT | PageTableFlags::WRITABLE,
+        );
+        let mut sup_called = 0usize;
+        let sup_err = mgr.map_user_pages_with_fn_no_flush::<&'static str>(
+            Page::containing_address(VirtAddr::new(1u64 << 39)),
+            1,
+            &mut alloc,
+            |_| {
+                sup_called += 1;
+                Ok((
+                    PhysFrame::containing_address(PhysAddr::new(0x40_0000)),
+                    rw_flags,
+                ))
+            },
+        );
+        assert_eq!(sup_err, Err((0, Ok(MapError::KernelOwned))));
+        assert_eq!(sup_called, 0);
     }
 
     #[test]

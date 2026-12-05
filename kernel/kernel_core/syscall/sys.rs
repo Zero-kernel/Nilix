@@ -485,7 +485,6 @@ pub(super) fn sys_sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u8
         );
     }
 
-    crate::process::bump_syscall_slow_event_seq();
     Ok(0)
 }
 
