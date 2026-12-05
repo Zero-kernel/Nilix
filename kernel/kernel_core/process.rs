@@ -1044,6 +1044,12 @@ pub trait FileOps: Send + Sync {
         None
     }
 
+    /// Perform a full durability barrier (`fsync`/`fdatasync`) outside `Process` lock.
+    /// Non-syncable descriptors (pipes, sockets, anonymous FDs) return `EINVAL`.
+    fn fsync_file(&self) -> Result<(), SyscallError> {
+        Err(SyscallError::EINVAL)
+    }
+
     /// Acquire a regular-file backing handle for `mmap(2)`.
     ///
     /// Called OUTSIDE `Process` lock on a cloned `FileDescriptor` so inode stat,
@@ -12895,6 +12901,7 @@ pub struct HandoffThreadState {
     pub(crate) seccomp_state: SeccompState,
     pub(crate) seccomp_generation: u64,
     pub(crate) pledge_state: Option<PledgeState>,
+    pub(crate) landlock_domain: Option<Arc<crate::syscall::LandlockDomain>>,
     pub(crate) spec_ctrl_flags: u8,
     pub(crate) pid_ns_for_children: crate::pid_namespace::PidNamespaceArc,
     /// T's fd table and fs context, when they are not L's
@@ -13243,6 +13250,7 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
         old_fs,
         old_seccomp,
         old_pledge,
+        old_landlock,
         old_pid_ns,
         kick,
         incoming_ptrace,
@@ -13280,6 +13288,10 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
             .max(thread.seccomp_generation)
             .wrapping_add(1);
         let old_pledge = core::mem::replace(&mut proc.pledge_state, thread.pledge_state);
+        let old_landlock = core::mem::replace(&mut proc.landlock_domain, thread.landlock_domain);
+        if old_landlock.is_some() || proc.landlock_domain.is_some() {
+            bump_fs_ctx_mutation_seq();
+        }
         proc.spec_ctrl_flags
             .store(thread.spec_ctrl_flags, Ordering::Release);
         proc.sync_seccomp_or_pledge_flag();
@@ -13320,6 +13332,7 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
             old_fs,
             old_seccomp,
             old_pledge,
+            old_landlock,
             old_pid_ns,
             kick,
             thread.ptrace_transfer,
@@ -13336,6 +13349,7 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
     drop(old_fs);
     drop(old_seccomp);
     drop(old_pledge);
+    drop(old_landlock);
     drop(old_pid_ns);
     // Install the exec'ing non-leader's tracing relationship onto the
     // leader (matching Linux `de_thread`), validating tracer liveness outside
@@ -19437,6 +19451,7 @@ mod thread_group_tests {
                 seccomp_state: t.seccomp_state.try_clone().expect("seccomp clone"),
                 seccomp_generation: t.seccomp_generation,
                 pledge_state: None,
+                landlock_domain: None,
                 spec_ctrl_flags: t.spec_ctrl_flags.load(Ordering::Acquire),
                 pid_ns_for_children: t.pid_ns_for_children.clone(),
                 files: Some(Arc::clone(&t.files)),
@@ -19535,6 +19550,7 @@ mod thread_group_tests {
                 seccomp_state: l.seccomp_state.try_clone().expect("seccomp clone"),
                 seccomp_generation: 0,
                 pledge_state: None,
+                landlock_domain: None,
                 spec_ctrl_flags: 0,
                 pid_ns_for_children: l.pid_ns_for_children.clone(),
                 files: None,

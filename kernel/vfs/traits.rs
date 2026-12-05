@@ -675,6 +675,10 @@ struct SharedFileOffsetInner {
     pty_end: ManuallyDrop<Option<kernel_core::pty::PtyEndpoint>>,
     /// Active TUN/TAP endpoint guard for `/dev/net/tun` open file descriptions.
     tuntap_end: ManuallyDrop<Option<kernel_core::tuntap::TunTapEndpoint>>,
+    /// Parent directory inode captured at open time (when `O_PATH` or Landlock
+    /// FS restrictions are active) so `execveat(fd, "", AT_EMPTY_PATH)` can walk
+    /// ancestor hierarchies for directory-scoped Landlock `EXECUTE` rules.
+    parent_dir: ManuallyDrop<Option<Arc<dyn Inode>>>,
     /// True only between `PreparedFileHandle::finalize` and `finish_open()`.
     has_pending_context: core::sync::atomic::AtomicBool,
     /// True when this open file description incremented `Mount::active_writers`.
@@ -944,6 +948,7 @@ impl SharedFileOffset {
                 core::ptr::write(&mut inner.fifo_end, ManuallyDrop::new(None));
                 core::ptr::write(&mut inner.pty_end, ManuallyDrop::new(None));
                 core::ptr::write(&mut inner.tuntap_end, ManuallyDrop::new(None));
+                core::ptr::write(&mut inner.parent_dir, ManuallyDrop::new(None));
                 inner.has_pending_context.store(false, Ordering::Relaxed);
                 inner.writable_mount_guard.store(false, Ordering::Relaxed);
                 core::ptr::write(
@@ -969,6 +974,7 @@ impl SharedFileOffset {
             fifo_end: ManuallyDrop::new(None),
             pty_end: ManuallyDrop::new(None),
             tuntap_end: ManuallyDrop::new(None),
+            parent_dir: ManuallyDrop::new(None),
             has_pending_context: core::sync::atomic::AtomicBool::new(false),
             writable_mount_guard: core::sync::atomic::AtomicBool::new(false),
             pending_context: ManuallyDrop::new(spin::Mutex::new(None)),
@@ -980,6 +986,7 @@ impl SharedFileOffset {
             Err(_) => {
                 unsafe {
                     ManuallyDrop::drop(&mut inner.pending_context);
+                    ManuallyDrop::drop(&mut inner.parent_dir);
                     ManuallyDrop::drop(&mut inner.tuntap_end);
                     ManuallyDrop::drop(&mut inner.pty_end);
                     ManuallyDrop::drop(&mut inner.fifo_end);
@@ -1009,6 +1016,7 @@ impl SharedFileOffset {
         fifo_end: Option<crate::ramfs::FifoEnd>,
         pty_end: Option<kernel_core::pty::PtyEndpoint>,
         tuntap_end: Option<kernel_core::tuntap::TunTapEndpoint>,
+        parent_dir: Option<Arc<dyn Inode>>,
         context: Option<alloc::boxed::Box<crate::context::OperationContext>>,
         pre_reserved_writer: Option<crate::path::MountWriterGuard>,
         track_writable_mount: bool,
@@ -1037,6 +1045,7 @@ impl SharedFileOffset {
             *inner.fifo_end = fifo_end;
             *inner.pty_end = pty_end;
             *inner.tuntap_end = tuntap_end;
+            *inner.parent_dir = parent_dir;
             let has_ctx = context.is_some();
             *inner.pending_context.get_mut() = context;
             inner.has_pending_context.store(has_ctx, Ordering::Release);
@@ -1069,6 +1078,11 @@ impl SharedFileOffset {
     #[inline]
     fn tuntap_end(&self) -> Option<&kernel_core::tuntap::TunTapEndpoint> {
         unsafe { self.ptr.as_ref().tuntap_end.as_ref() }
+    }
+
+    #[inline]
+    pub(crate) fn parent_dir(&self) -> Option<&Arc<dyn Inode>> {
+        unsafe { self.ptr.as_ref().parent_dir.as_ref() }
     }
 
     #[inline]
@@ -1221,6 +1235,7 @@ impl Drop for SharedFileOffset {
                 }
             }
             ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).pending_context));
+            ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).parent_dir));
             ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).tuntap_end));
             ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).pty_end));
             ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).fifo_end));
@@ -1312,6 +1327,8 @@ pub struct PreparedFileHandle {
     owner: Option<FileLifetime>,
     context: Option<alloc::boxed::Box<crate::context::OperationContext>>,
     writer_guard: Option<crate::path::MountWriterGuard>,
+    parent_dir: Option<Arc<dyn Inode>>,
+    landlock_allow_truncate: bool,
 }
 
 #[derive(Clone)]
@@ -1346,7 +1363,19 @@ impl PreparedFileHandle {
             owner: None,
             context: None,
             writer_guard: None,
+            parent_dir: None,
+            landlock_allow_truncate: true,
         })
+    }
+
+    pub(crate) fn with_landlock_allow_truncate(mut self, allow: bool) -> Self {
+        self.landlock_allow_truncate = allow;
+        self
+    }
+
+    pub(crate) fn with_parent_dir(mut self, parent_dir: Option<Arc<dyn Inode>>) -> Self {
+        self.parent_dir = parent_dir;
+        self
     }
 
     pub(crate) fn with_writer_guard(
@@ -1469,6 +1498,7 @@ impl PreparedFileHandle {
             fifo_end,
             pty_end,
             tuntap_end,
+            self.parent_dir,
             self.context,
             self.writer_guard,
             track_writable_mount,
@@ -1486,6 +1516,9 @@ impl PreparedFileHandle {
         if leaf_safe {
             cached_bits |= FILE_HANDLE_BIT_LEAF_SAFE;
         }
+        if !self.landlock_allow_truncate {
+            cached_bits |= FILE_HANDLE_BIT_LANDLOCK_NO_TRUNCATE;
+        }
         self.descriptor.finalize(FileHandle {
             inode,
             offset: self.offset,
@@ -1501,6 +1534,7 @@ const FILE_HANDLE_BIT_IS_DIR: u8 = 1 << 0;
 const FILE_HANDLE_BIT_FSYNC_NOOP_RAMFS: u8 = 1 << 1;
 const FILE_HANDLE_BIT_IS_SPECIAL: u8 = 1 << 2;
 const FILE_HANDLE_BIT_LEAF_SAFE: u8 = 1 << 3;
+const FILE_HANDLE_BIT_LANDLOCK_NO_TRUNCATE: u8 = 1 << 4;
 
 #[non_exhaustive]
 pub struct FileHandle {
@@ -1627,6 +1661,16 @@ impl Drop for FileHandle {
 }
 
 impl FileHandle {
+    #[inline(always)]
+    pub(crate) fn landlock_allows_truncate(&self) -> bool {
+        (self.cached_bits & FILE_HANDLE_BIT_LANDLOCK_NO_TRUNCATE) == 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn pinned_parent(&self) -> Option<&Arc<dyn Inode>> {
+        self.offset.parent_dir()
+    }
+
     #[inline(always)]
     pub(crate) fn is_dir_cached(&self) -> bool {
         (self.cached_bits & FILE_HANDLE_BIT_IS_DIR) != 0
@@ -2358,6 +2402,13 @@ impl FileOps for FileHandle {
         }
     }
 
+    fn fsync_file(&self) -> Result<(), SyscallError> {
+        if self.flags.is_path() {
+            return Err(SyscallError::EBADF);
+        }
+        self.fsync().map_err(SyscallError::from)
+    }
+
     fn try_seek_fast(&self, offset: i64, whence: i32) -> Option<Result<u64, SyscallError>> {
         if self.offset.pty_end().is_some()
             || self.offset.fifo_end().is_some()
@@ -2904,6 +2955,9 @@ impl FileOps for FileHandle {
         let cur_flags = OpenFlags::new((self.flags.0 & !FILE_STATUS_MUTABLE) | status);
         if !cur_flags.is_writable() {
             return Some(Err(SyscallError::EINVAL));
+        }
+        if !self.landlock_allows_truncate() {
+            return Some(Err(SyscallError::EACCES));
         }
         if !self.is_special_cached() {
             if let FileLifetime::Mount(ref m) = *self.offset.owner() {

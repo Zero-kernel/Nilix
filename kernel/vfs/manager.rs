@@ -2094,6 +2094,9 @@ fn vfs_truncate_callback(fd: i32, length: u64) -> Result<(), SyscallError> {
             if !file.flags().is_writable() {
                 return Err(SyscallError::EINVAL);
             }
+            if !file.landlock_allows_truncate() {
+                return Err(SyscallError::EACCES);
+            }
             if file.pinned_mount().is_some_and(|m| m.is_readonly()) {
                 return Err(SyscallError::EROFS);
             }

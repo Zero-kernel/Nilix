@@ -2323,6 +2323,104 @@ impl Vfs {
         Ok(result)
     }
 
+    #[inline]
+    fn landlock_open_access(flags: OpenFlags, is_dir: bool) -> u64 {
+        if flags.is_path() {
+            return 0;
+        }
+        if is_dir {
+            return kernel_core::syscall::LANDLOCK_ACCESS_FS_READ_DIR;
+        }
+        let mut req = 0u64;
+        if flags.is_readable() {
+            req |= kernel_core::syscall::LANDLOCK_ACCESS_FS_READ_FILE;
+        }
+        if flags.is_writable() {
+            req |= kernel_core::syscall::LANDLOCK_ACCESS_FS_WRITE_FILE;
+        }
+        if flags.is_truncate() {
+            req |= kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE;
+        }
+        req
+    }
+
+    #[inline]
+    fn landlock_make_bit(file_type: FileType) -> u64 {
+        match file_type {
+            FileType::Directory => kernel_core::syscall::LANDLOCK_ACCESS_FS_MAKE_DIR,
+            FileType::Regular => kernel_core::syscall::LANDLOCK_ACCESS_FS_MAKE_REG,
+            FileType::Symlink => kernel_core::syscall::LANDLOCK_ACCESS_FS_MAKE_SYM,
+            FileType::CharDevice => kernel_core::syscall::LANDLOCK_ACCESS_FS_MAKE_CHAR,
+            FileType::BlockDevice => kernel_core::syscall::LANDLOCK_ACCESS_FS_MAKE_BLOCK,
+            FileType::Fifo => kernel_core::syscall::LANDLOCK_ACCESS_FS_MAKE_FIFO,
+            FileType::Socket => kernel_core::syscall::LANDLOCK_ACCESS_FS_MAKE_SOCK,
+        }
+    }
+
+    #[inline]
+    fn landlock_remove_bit(is_dir: bool) -> u64 {
+        if is_dir {
+            kernel_core::syscall::LANDLOCK_ACCESS_FS_REMOVE_DIR
+        } else {
+            kernel_core::syscall::LANDLOCK_ACCESS_FS_REMOVE_FILE
+        }
+    }
+
+    #[inline(never)]
+    fn landlock_check_path(
+        context: &OperationContext,
+        view: &MountView,
+        target: &ResolvedPath,
+        target_parent: Option<&ResolvedPath>,
+        required_access: u64,
+    ) -> Result<(), FsError> {
+        if required_access == 0 {
+            return Ok(());
+        }
+        let Some(ref domain) = context.landlock_domain else {
+            return Ok(());
+        };
+        if !domain.has_fs_restrictions() {
+            return Ok(());
+        }
+        let mut eval = domain.fs_evaluator();
+        path::walk_landlock_ancestors(target, target_parent, view, &mut eval);
+        if eval.permits(required_access) {
+            Ok(())
+        } else {
+            Err(FsError::PermDenied)
+        }
+    }
+
+    #[inline(never)]
+    fn landlock_check_reparent(
+        context: &OperationContext,
+        view: &MountView,
+        src_parent: &ResolvedPath,
+        dst_parent: &ResolvedPath,
+        is_dir: bool,
+    ) -> Result<(), FsError> {
+        if src_parent.same(dst_parent) {
+            return Ok(());
+        }
+        let Some(ref domain) = context.landlock_domain else {
+            return Ok(());
+        };
+        if !domain.has_fs_restrictions() {
+            return Ok(());
+        }
+        let mut src_eval = domain.fs_evaluator();
+        path::walk_landlock_ancestors(src_parent, None, view, &mut src_eval);
+        let mut dst_eval = domain.fs_evaluator();
+        path::walk_landlock_ancestors(dst_parent, None, view, &mut dst_eval);
+        if kernel_core::syscall::LandlockFsEvaluator::permits_reparent(&src_eval, &dst_eval, is_dir)
+        {
+            Ok(())
+        } else {
+            Err(FsError::CrossDev)
+        }
+    }
+
     fn lookup_using(
         &self,
         name: &str,
@@ -2380,8 +2478,17 @@ impl Vfs {
         let _topology = topology::read();
         let view = table.view.read();
         context.revalidate()?;
-        let (resolved, canonical, binding) =
-            path::resolve_with_canonical_path(context, &view, name, flags, final_link)?;
+        let (resolved, canonical, binding, parent_dir) =
+            path::resolve_at_with_canonical_path_and_parent(
+                context, &view, None, name, flags, final_link,
+            )?;
+        Self::landlock_check_path(
+            context,
+            &view,
+            &resolved,
+            parent_dir.as_ref(),
+            kernel_core::syscall::LANDLOCK_ACCESS_FS_EXECUTE,
+        )?;
         let handle = match binding {
             path::ExecBinding::ReusedHandle(existing) => existing,
             path::ExecBinding::NewLocation(location) => {
@@ -2672,7 +2779,10 @@ impl Vfs {
         egid: u32,
         event_seq: u64,
     ) -> Result<Option<FileDescriptor>, FsError> {
-        if !lsm::is_permissive_noop() || kernel_core::fs_notify::has_active_watches() {
+        if !lsm::is_permissive_noop()
+            || kernel_core::fs_notify::has_active_watches()
+            || kernel_core::syscall::has_active_landlock_fs_domains()
+        {
             return Ok(None);
         }
         let flags = OpenFlags::new(open_flags);
@@ -2734,7 +2844,10 @@ impl Vfs {
         egid: u32,
         event_seq: u64,
     ) -> Result<Option<FileDescriptor>, FsError> {
-        if !lsm::is_permissive_noop() || kernel_core::fs_notify::has_active_watches() {
+        if !lsm::is_permissive_noop()
+            || kernel_core::fs_notify::has_active_watches()
+            || kernel_core::syscall::has_active_landlock_fs_domains()
+        {
             return Ok(None);
         }
         let flags = OpenFlags::new(open_flags);
@@ -2817,7 +2930,10 @@ impl Vfs {
         egid: u32,
         event_seq: u64,
     ) -> Result<Option<()>, FsError> {
-        if !lsm::is_permissive_noop() || kernel_core::fs_notify::has_active_watches() {
+        if !lsm::is_permissive_noop()
+            || kernel_core::fs_notify::has_active_watches()
+            || kernel_core::syscall::has_active_landlock_fs_domains()
+        {
             return Ok(None);
         }
         let Some(table) = self.root_mount_table.get() else {
@@ -3000,7 +3116,10 @@ impl Vfs {
         egid: u32,
         event_seq: u64,
     ) -> Result<Option<()>, FsError> {
-        if !lsm::is_permissive_noop() || kernel_core::fs_notify::has_active_watches() {
+        if !lsm::is_permissive_noop()
+            || kernel_core::fs_notify::has_active_watches()
+            || kernel_core::syscall::has_active_landlock_fs_domains()
+        {
             return Ok(None);
         }
         let Some(table) = self.root_mount_table.get() else {
@@ -3185,7 +3304,10 @@ impl Vfs {
         egid: u32,
         event_seq: u64,
     ) -> Result<Option<()>, FsError> {
-        if !lsm::is_permissive_noop() || kernel_core::fs_notify::has_active_watches() {
+        if !lsm::is_permissive_noop()
+            || kernel_core::fs_notify::has_active_watches()
+            || kernel_core::syscall::has_active_landlock_fs_domains()
+        {
             return Ok(None);
         }
         let Some(table) = self.root_mount_table.get() else {
@@ -3250,7 +3372,10 @@ impl Vfs {
         egid: u32,
         event_seq: u64,
     ) -> Result<Option<()>, FsError> {
-        if !lsm::is_permissive_noop() || kernel_core::fs_notify::has_active_watches() {
+        if !lsm::is_permissive_noop()
+            || kernel_core::fs_notify::has_active_watches()
+            || kernel_core::syscall::has_active_landlock_fs_domains()
+        {
             return Ok(None);
         }
         let Some(table) = self.root_mount_table.get() else {
@@ -3367,7 +3492,10 @@ impl Vfs {
         egid: u32,
         event_seq: u64,
     ) -> Result<Option<()>, FsError> {
-        if !lsm::is_permissive_noop() || kernel_core::fs_notify::has_active_watches() {
+        if !lsm::is_permissive_noop()
+            || kernel_core::fs_notify::has_active_watches()
+            || kernel_core::syscall::has_active_landlock_fs_domains()
+        {
             return Ok(None);
         }
         let Some(table) = self.root_mount_table.get() else {
@@ -3805,7 +3933,14 @@ impl Vfs {
         // Pass 1's `topology::read()` + `table.view.read()`, and reuse the
         // topology-validated per-CPU positive path cache for root-namespace
         // absolute paths.
-        if authorize_is_noop && !flags.is_create() {
+        if authorize_is_noop
+            && !flags.is_create()
+            && !flags.is_path()
+            && context
+                .landlock_domain
+                .as_deref()
+                .is_none_or(|d| !d.has_fs_restrictions())
+        {
             let (resolved, stat_summary, writer_guard) = {
                 let _topology = topology::read();
                 let view = table.view.read();
@@ -3929,7 +4064,7 @@ impl Vfs {
             }
             return Ok((fd, Some(stat_summary)));
         }
-        let (plan, static_no_symlink, seq_before) = {
+        let (plan, static_no_symlink, seq_before, mut open_parent_dir, mut landlock_allow_truncate) = {
             let _topology = topology::read();
             let seq = topology::sequence();
             let view = table.view.read();
@@ -3938,7 +4073,7 @@ impl Vfs {
                 Some(h) => Some(h.resolved_path(&view)?),
                 None => None,
             };
-            let (plan, stable) = path::resolve_at_tracked(
+            let (plan, stable, parent_dir) = path::resolve_at_tracked_with_parent(
                 &context,
                 &view,
                 base.as_ref(),
@@ -3946,8 +4081,53 @@ impl Vfs {
                 resolve,
                 final_link,
                 flags.is_create(),
+                flags.is_path(),
             )?;
-            (plan, stable, seq)
+            let allow_trunc = match &plan {
+                Resolution::Found(path) => {
+                    Self::landlock_check_path(
+                        &context,
+                        &view,
+                        path,
+                        parent_dir.as_ref(),
+                        Self::landlock_open_access(flags, path.inode.is_dir()),
+                    )?;
+                    if flags.is_path() || path.inode.is_dir() {
+                        true
+                    } else {
+                        Self::landlock_check_path(
+                            &context,
+                            &view,
+                            path,
+                            parent_dir.as_ref(),
+                            kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE,
+                        )
+                        .is_ok()
+                    }
+                }
+                Resolution::Missing { parent, .. } => {
+                    let required = kernel_core::syscall::LANDLOCK_ACCESS_FS_MAKE_REG
+                        | Self::landlock_open_access(flags, false);
+                    Self::landlock_check_path(&context, &view, parent, None, required)?;
+                    if flags.is_path() {
+                        true
+                    } else {
+                        Self::landlock_check_path(
+                            &context,
+                            &view,
+                            parent,
+                            None,
+                            kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE,
+                        )
+                        .is_ok()
+                    }
+                }
+            };
+            let captured_parent = match &plan {
+                Resolution::Found(_) => parent_dir.map(|p| p.inode),
+                Resolution::Missing { parent, .. } => Some(Arc::clone(&parent.inode)),
+            };
+            (plan, stable, seq, captured_parent, allow_trunc)
         };
         let mut authorized_mode = None;
         let mut authorized_stat_summary: Option<(u64, u64, u32)> = None;
@@ -4034,7 +4214,7 @@ impl Vfs {
                         Some(h) => Some(h.resolved_path(&view)?),
                         None => None,
                     };
-                    let current = path::resolve_at(
+                    let (current, cur_parent) = path::resolve_at_with_parent_opt(
                         &context,
                         &view,
                         base.as_ref(),
@@ -4042,9 +4222,30 @@ impl Vfs {
                         resolve,
                         final_link,
                         false,
+                        flags.is_path(),
                     )?;
                     match current {
                         Resolution::Found(current) if expected.same(&current) => {
+                            Self::landlock_check_path(
+                                &context,
+                                &view,
+                                &current,
+                                cur_parent.as_ref(),
+                                Self::landlock_open_access(flags, current.inode.is_dir()),
+                            )?;
+                            if !flags.is_path() && !current.inode.is_dir() {
+                                landlock_allow_truncate = Self::landlock_check_path(
+                                    &context,
+                                    &view,
+                                    &current,
+                                    cur_parent.as_ref(),
+                                    kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE,
+                                )
+                                .is_ok();
+                            }
+                            if let Some(p) = cur_parent {
+                                open_parent_dir = Some(p.inode);
+                            }
                             let (stat, guard) = check_file(&current)?;
                             if Some(stat.mode_raw()) != authorized_mode {
                                 return Err(FsError::Again);
@@ -4087,6 +4288,20 @@ impl Vfs {
                         if !context.permits(&parent.inode.stat()?, false, true, true) {
                             return Err(FsError::PermDenied);
                         }
+                        let required = kernel_core::syscall::LANDLOCK_ACCESS_FS_MAKE_REG
+                            | Self::landlock_open_access(flags, false);
+                        Self::landlock_check_path(&context, &view, &parent, None, required)?;
+                        if !flags.is_path() {
+                            landlock_allow_truncate = Self::landlock_check_path(
+                                &context,
+                                &view,
+                                &parent,
+                                None,
+                                kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE,
+                            )
+                            .is_ok();
+                        }
+                        open_parent_dir = Some(Arc::clone(&parent.inode));
                         let mode = context.creation_mode(FileMode::regular(mode & 0o7777));
                         let parent_ino = parent.inode.ino();
                         let inode =
@@ -4161,7 +4376,10 @@ impl Vfs {
         } else {
             None
         };
-        let prepared = prepared.with_writer_guard(writer_guard);
+        let prepared = prepared
+            .with_writer_guard(writer_guard)
+            .with_landlock_allow_truncate(landlock_allow_truncate)
+            .with_parent_dir(open_parent_dir);
         let fd = if flags.is_truncate() && flags.is_writable() {
             let prepared = prepared.try_bind_path(&resolved, context)?;
             resolved.inode.open(flags, prepared)?
@@ -4290,6 +4508,13 @@ impl Vfs {
         if !context.permits(&current.inode.stat()?, false, true, true) {
             return Err(FsError::PermDenied);
         }
+        Self::landlock_check_path(
+            &context,
+            &view,
+            &current,
+            None,
+            Self::landlock_make_bit(mode.file_type),
+        )?;
         current.mount.clear_expire_mark();
         if current.mount.is_readonly() {
             return Err(FsError::ReadOnly);
@@ -4369,6 +4594,13 @@ impl Vfs {
         if !context.permits(&current.inode.stat()?, false, true, true) {
             return Err(FsError::PermDenied);
         }
+        Self::landlock_check_path(
+            &context,
+            &view,
+            &current,
+            None,
+            kernel_core::syscall::LANDLOCK_ACCESS_FS_MAKE_SYM,
+        )?;
         current.mount.clear_expire_mark();
         if current.mount.is_readonly() {
             return Err(FsError::ReadOnly);
@@ -4447,6 +4679,13 @@ impl Vfs {
                 return Err(FsError::PermDenied);
             }
             Self::sticky(&context, &stat, &child)?;
+            Self::landlock_check_path(
+                &context,
+                view,
+                &parent,
+                None,
+                Self::landlock_remove_bit(child.mode.is_dir()),
+            )?;
             Ok((parent, name, victim))
         };
         let preflight = if lsm::is_permissive_noop() {
@@ -4575,9 +4814,27 @@ impl Vfs {
                 return Err(FsError::PermDenied);
             }
             Self::sticky(&context, &old_stat, &source_stat)?;
+            let mut dst_req = Self::landlock_make_bit(source_stat.mode.file_type);
             if let Some(dest) = &dest {
-                Self::sticky(&context, &new_stat, &dest.stat()?)?;
+                let dest_stat = dest.stat()?;
+                Self::sticky(&context, &new_stat, &dest_stat)?;
+                dst_req |= Self::landlock_remove_bit(dest_stat.mode.is_dir());
             }
+            Self::landlock_check_path(
+                &context,
+                view,
+                &old_parent,
+                None,
+                Self::landlock_remove_bit(source_stat.mode.is_dir()),
+            )?;
+            Self::landlock_check_path(&context, view, &new_parent, None, dst_req)?;
+            Self::landlock_check_reparent(
+                &context,
+                view,
+                &old_parent,
+                &new_parent,
+                source_stat.mode.is_dir(),
+            )?;
             Ok((old_parent, old_name, new_parent, new_name, source, dest))
         };
         let preflight = if lsm::is_permissive_noop() {
@@ -4726,7 +4983,27 @@ impl Vfs {
 
     pub fn readdir(&self, name: &str) -> Result<Vec<DirEntry>, FsError> {
         let context = OperationContext::current()?;
-        let path = self.lookup_using(name, ResolveFlags::empty(), FinalLink::Follow, &context)?;
+        let path = self.observe(&context, |view| {
+            let resolved = path::resolve_at(
+                &context,
+                view,
+                None,
+                name,
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                false,
+            )?
+            .found()?;
+            resolved.mount.clear_expire_mark();
+            Self::landlock_check_path(
+                &context,
+                view,
+                &resolved,
+                None,
+                kernel_core::syscall::LANDLOCK_ACCESS_FS_READ_DIR,
+            )?;
+            Ok(resolved)
+        })?;
         let stat = path.inode.stat()?;
         if !stat.mode.is_dir() {
             return Err(FsError::NotDir);
@@ -4853,6 +5130,18 @@ impl Vfs {
                 let (resolved, exec_handle) = self
                     .observe(&context, |view| {
                         let resolved = handle.resolved_path(view)?;
+                        let target_parent = handle.pinned_parent().map(|parent_ino| ResolvedPath {
+                            mount: Arc::clone(&resolved.mount),
+                            inode: Arc::clone(parent_ino),
+                            epoch: view.epoch,
+                        });
+                        Self::landlock_check_path(
+                            &context,
+                            view,
+                            &resolved,
+                            target_parent.as_ref(),
+                            kernel_core::syscall::LANDLOCK_ACCESS_FS_EXECUTE,
+                        )?;
                         let exec_handle =
                             crate::path::ExecFileHandle::try_new(resolved.clone(), None)?;
                         self.register_exec_handle(&exec_handle)?;
@@ -4869,6 +5158,15 @@ impl Vfs {
                     Some(exec_handle as Arc<dyn kernel_core::fs_context::FsExecFileHandle>),
                 )
             } else {
+                // Enforce Landlock `EXECUTE` on unmounted anonymous FDs (e.g. `memfd_create`).
+                if let Some(ref domain) = context.landlock_domain {
+                    if !domain.permits_fs_access(
+                        kernel_core::syscall::LANDLOCK_ACCESS_FS_EXECUTE,
+                        &[(handle.inode.fs_id(), handle.inode.ino())],
+                    ) {
+                        return Err(SyscallError::EACCES);
+                    }
+                }
                 (Arc::clone(&handle.inode), None, None, None)
             }
         } else {
@@ -4890,17 +5188,32 @@ impl Vfs {
                             final_link,
                             empty_path,
                         )?;
+                        Self::landlock_check_path(
+                            &context,
+                            view,
+                            &resolved,
+                            None,
+                            kernel_core::syscall::LANDLOCK_ACCESS_FS_EXECUTE,
+                        )?;
                         let handle = crate::path::ExecFileHandle::try_new(resolved.clone(), None)?;
                         self.register_exec_handle(&handle)?;
                         return Ok((resolved, None, handle));
                     }
-                    let (resolved, canonical, binding) = path::resolve_at_with_canonical_path(
+                    let (resolved, canonical, binding, parent_dir) =
+                        path::resolve_at_with_canonical_path_and_parent(
+                            &context,
+                            view,
+                            base_resolved.as_ref(),
+                            name,
+                            ResolveFlags::empty(),
+                            final_link,
+                        )?;
+                    Self::landlock_check_path(
                         &context,
                         view,
-                        base_resolved.as_ref(),
-                        name,
-                        ResolveFlags::empty(),
-                        final_link,
+                        &resolved,
+                        parent_dir.as_ref(),
+                        kernel_core::syscall::LANDLOCK_ACCESS_FS_EXECUTE,
                     )?;
                     let handle = match binding {
                         path::ExecBinding::ReusedHandle(existing) => existing,
@@ -5417,6 +5730,44 @@ impl Vfs {
             return Err(FsError::NotDir);
         }
         Ok(Some(handle))
+    }
+
+    /// Resolve a `(dirfd, path, empty_path)` target under one `MountView`,
+    /// also returning the final parent directory when Landlock FS enforcement is active.
+    fn resolve_target_in_view_with_parent(
+        context: &OperationContext,
+        view: &MountView,
+        dirfd: i32,
+        base_handle: Option<&FileHandle>,
+        path: &str,
+        final_link: FinalLink,
+        empty_path: bool,
+    ) -> Result<(ResolvedPath, Option<ResolvedPath>), FsError> {
+        const AT_FDCWD: i32 = -100;
+        if path.is_empty() {
+            if !empty_path {
+                return Err(FsError::NotFound);
+            }
+            if dirfd == AT_FDCWD {
+                return Ok((path::handle_path(&context.fs.cwd, view)?, None));
+            }
+            let handle = base_handle.ok_or(FsError::BadFd)?;
+            return Ok((handle.resolved_path(view)?, None));
+        }
+        let base = match base_handle {
+            Some(h) => Some(h.resolved_path(view)?),
+            None => None,
+        };
+        let (res, parent_dir) = path::resolve_at_with_parent(
+            context,
+            view,
+            base.as_ref(),
+            path,
+            ResolveFlags::empty(),
+            final_link,
+            false,
+        )?;
+        Ok((res.found()?, parent_dir))
     }
 
     /// Resolve a `(dirfd, path, empty_path)` target under one `MountView`.
@@ -6121,6 +6472,13 @@ impl Vfs {
                 return Err(FsError::PermDenied);
             }
             Self::sticky(&context, &stat, &child)?;
+            Self::landlock_check_path(
+                &context,
+                view,
+                &parent,
+                None,
+                Self::landlock_remove_bit(child.mode.is_dir()),
+            )?;
             Ok((parent, name, victim))
         };
         let (parent, name, victim) = match self.observe(&context, plan) {
@@ -6218,6 +6576,13 @@ impl Vfs {
         if !context.permits(&current.inode.stat()?, false, true, true) {
             return Err(FsError::PermDenied);
         }
+        Self::landlock_check_path(
+            &context,
+            &view,
+            &current,
+            None,
+            Self::landlock_make_bit(mode.file_type),
+        )?;
         current.mount.clear_expire_mark();
         if current.mount.is_readonly() {
             return Err(FsError::ReadOnly);
@@ -6276,6 +6641,13 @@ impl Vfs {
                 return Err(FsError::PermDenied);
             }
             Self::sticky(&context, &stat, &child)?;
+            Self::landlock_check_path(
+                &context,
+                view,
+                &parent,
+                None,
+                Self::landlock_remove_bit(child.mode.is_dir()),
+            )?;
             Ok((parent, name, victim))
         };
         let preflight = if lsm::is_permissive_noop() {
@@ -6407,9 +6779,27 @@ impl Vfs {
                 return Err(FsError::PermDenied);
             }
             Self::sticky(&context, &old_stat, &source_stat)?;
+            let mut dst_req = Self::landlock_make_bit(source_stat.mode.file_type);
             if let Some(dest) = &dest {
-                Self::sticky(&context, &new_stat, &dest.stat()?)?;
+                let dest_stat = dest.stat()?;
+                Self::sticky(&context, &new_stat, &dest_stat)?;
+                dst_req |= Self::landlock_remove_bit(dest_stat.mode.is_dir());
             }
+            Self::landlock_check_path(
+                &context,
+                view,
+                &old_parent,
+                None,
+                Self::landlock_remove_bit(source_stat.mode.is_dir()),
+            )?;
+            Self::landlock_check_path(&context, view, &new_parent, None, dst_req)?;
+            Self::landlock_check_reparent(
+                &context,
+                view,
+                &old_parent,
+                &new_parent,
+                source_stat.mode.is_dir(),
+            )?;
             Ok((old_parent, old_name, new_parent, new_name, source, dest))
         };
         let preflight = if lsm::is_permissive_noop() {
@@ -6587,6 +6977,13 @@ impl Vfs {
         if !context.permits(&current.inode.stat()?, false, true, true) {
             return Err(FsError::PermDenied);
         }
+        Self::landlock_check_path(
+            &context,
+            &view,
+            &current,
+            None,
+            kernel_core::syscall::LANDLOCK_ACCESS_FS_MAKE_SYM,
+        )?;
         current.mount.clear_expire_mark();
         if current.mount.is_readonly() {
             return Err(FsError::ReadOnly);
@@ -8195,9 +8592,27 @@ impl Vfs {
 
     pub fn truncate_path(&self, name: &str, len: u64) -> Result<(), FsError> {
         let context = OperationContext::current()?;
-        let resolved =
-            self.lookup_using(name, ResolveFlags::empty(), FinalLink::Follow, &context)?;
-        resolved.mount.clear_expire_mark();
+        let resolved = self.observe(&context, |view| {
+            let (res, parent_dir) = path::resolve_at_with_parent(
+                &context,
+                view,
+                None,
+                name,
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                false,
+            )?;
+            let resolved = res.found()?;
+            resolved.mount.clear_expire_mark();
+            Self::landlock_check_path(
+                &context,
+                view,
+                &resolved,
+                parent_dir.as_ref(),
+                kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE,
+            )?;
+            Ok(resolved)
+        })?;
         let _writer_guard = crate::path::MountWriterGuard::try_acquire(&resolved.mount)?;
         let stat = resolved.inode.stat()?;
         if stat.mode.is_dir() {
@@ -8536,7 +8951,7 @@ impl Vfs {
             FinalLink::Return
         };
         let plan = |view: &MountView| {
-            let target = Self::resolve_target_in_view(
+            let (target, target_parent) = Self::resolve_target_in_view_with_parent(
                 &context,
                 view,
                 olddirfd,
@@ -8567,6 +8982,21 @@ impl Vfs {
             if !context.permits(&parent_stat, false, true, true) {
                 return Err(FsError::PermDenied);
             }
+            Self::landlock_check_path(
+                &context,
+                view,
+                &new_parent,
+                None,
+                Self::landlock_make_bit(target_stat.mode.file_type),
+            )?;
+            let reparent_src = target_parent.as_ref().unwrap_or(&target);
+            Self::landlock_check_reparent(
+                &context,
+                view,
+                reparent_src,
+                &new_parent,
+                target_stat.mode.is_dir(),
+            )?;
             Ok((target, new_parent, new_name))
         };
         let preflight = if lsm::is_permissive_noop() {

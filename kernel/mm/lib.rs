@@ -109,12 +109,14 @@ pub use page_cache::{
     PRESSURE_HANDLER,
 };
 pub use page_table::{
-    as_pt_lock_shard, checked_physical_range, direct_map_limit, map_mmio, phys_to_virt,
-    pt_lock_owner_cpu, register_boot_root, try_phys_to_virt, unmap_mmio, virt_to_phys_direct,
-    with_as_pt_lock, with_current_manager, with_kernel_manager, with_kernel_pt_lock,
-    BatchMapUserError, MapError, PageTableManager, UnmapError, UpdateFlagsError, UserLeafEntry,
-    AS_PT_LOCK_SHARDS, DEFAULT_DIRECT_MAP_LIMIT, DIRECT_MAP_PML4_INDEX, KERNEL_VIRT_BASE,
-    KSTACK_REGION_BASE, KSTACK_REGION_END, MAX_DIRECT_MAP_LIMIT, PHYSICAL_MEMORY_OFFSET,
+    as_pt_lock_shard, checked_physical_range, direct_map_limit, map_bpf_jit_code, map_mmio,
+    phys_to_virt, pt_lock_owner_cpu, register_boot_root, try_phys_to_virt, unmap_mmio,
+    virt_to_phys_direct, with_as_pt_lock, with_current_manager, with_kernel_manager,
+    with_kernel_pt_lock, BatchMapUserError, KernelJitExecRegion, MapError, PageTableManager,
+    UnmapError, UpdateFlagsError, UserLeafEntry, AS_PT_LOCK_SHARDS, BPF_JIT_REGION_BASE,
+    BPF_JIT_REGION_END, BPF_JIT_REGION_PAGES, DEFAULT_DIRECT_MAP_LIMIT, DIRECT_MAP_PML4_INDEX,
+    KERNEL_VIRT_BASE, KSTACK_REGION_BASE, KSTACK_REGION_END, MAX_BPF_JIT_PAGES,
+    MAX_DIRECT_MAP_LIMIT, PHYSICAL_MEMORY_OFFSET,
 };
 pub use slab::SlabStats;
 pub use tlb_shootdown::{
