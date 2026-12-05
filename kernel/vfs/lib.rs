@@ -92,6 +92,7 @@ mod identity;
 pub mod initramfs;
 pub mod manager;
 pub mod mount_namespace;
+pub mod overlayfs;
 mod path;
 pub mod procfs;
 pub mod ramfs;
@@ -109,6 +110,7 @@ pub use manager::{
     init, mount, normalize_path, open, readdir, register_block_device, split_path, stat, umount,
     VFS,
 };
+pub use overlayfs::{OverlayFs, OverlayInode, OverlayLayer};
 pub use procfs::ProcFs;
 pub use ramfs::{RamFs, RamFsInode};
 pub use traits::{

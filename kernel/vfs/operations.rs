@@ -1231,6 +1231,9 @@ impl Vfs {
             if current.inode.ino() != current.mount.fs.root_inode().ino() {
                 return Err(SyscallError::EINVAL);
             }
+            if (remount_flags & MS_RDONLY) == 0 && current.mount.fs.is_inherently_readonly() {
+                return Err(SyscallError::EROFS);
+            }
             // Linux `mount(2)` remount semantics: when the caller omits all
             // access-time flags, preserve the mount's current access-time bits
             // (`MS_NOATIME` / `MS_NODIRATIME`).
@@ -1584,6 +1587,201 @@ impl Vfs {
                     return Err(SyscallError::EINVAL);
                 }
                 crate::cgroupfs::CgroupFs::try_new().map_err(crate::manager::fs_error_to_syscall)?
+            }
+            "overlay" => {
+                let opts = non_empty_data.ok_or(SyscallError::EINVAL)?;
+                let mut lowerdir_opt: Option<&str> = None;
+                let mut upperdir_opt: Option<&str> = None;
+                let mut workdir_opt: Option<&str> = None;
+                for tok in opts.split(',').filter(|t| !t.is_empty()) {
+                    if let Some(val) = tok.strip_prefix("lowerdir=") {
+                        if val.is_empty() || lowerdir_opt.is_some() {
+                            return Err(SyscallError::EINVAL);
+                        }
+                        lowerdir_opt = Some(val);
+                    } else if let Some(val) = tok.strip_prefix("upperdir=") {
+                        if val.is_empty() || upperdir_opt.is_some() {
+                            return Err(SyscallError::EINVAL);
+                        }
+                        upperdir_opt = Some(val);
+                    } else if let Some(val) = tok.strip_prefix("workdir=") {
+                        if val.is_empty() || workdir_opt.is_some() {
+                            return Err(SyscallError::EINVAL);
+                        }
+                        workdir_opt = Some(val);
+                    } else if tok == "ro" {
+                        mount_flags |= MS_RDONLY;
+                    } else if tok == "rw" {
+                        if (flags & MS_RDONLY) != 0 {
+                            return Err(SyscallError::EINVAL);
+                        }
+                        mount_flags &= !MS_RDONLY;
+                    } else {
+                        return Err(SyscallError::EINVAL);
+                    }
+                }
+                let lowerdir_raw = lowerdir_opt.ok_or(SyscallError::EINVAL)?;
+                if upperdir_opt.is_some() != workdir_opt.is_some() {
+                    return Err(SyscallError::EINVAL);
+                }
+                if upperdir_opt.is_none() {
+                    mount_flags |= MS_RDONLY;
+                }
+
+                let mount_source = match source.filter(|s| !s.is_empty()) {
+                    Some(s) => Some(
+                        crate::path::MountSource::try_new(s)
+                            .map_err(crate::manager::fs_error_to_syscall)?,
+                    ),
+                    None => None,
+                };
+
+                // Resolve layers, pin backing mounts, acquire writer guards, validate
+                // overlap/workdir emptiness, and publish the mount atomically under
+                // `topology::write()` + `table.view.write()` (zero TOCTOU window).
+                let topology = topology::write();
+                let mutation = topology.context(&context);
+                mutation
+                    .defer(&retirement)
+                    .map_err(crate::manager::fs_error_to_syscall)?;
+                let mut view = table.view.write();
+                context
+                    .revalidate()
+                    .map_err(crate::manager::fs_error_to_syscall)?;
+
+                let mut resolved_lowers = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+                for raw_lower in lowerdir_raw.split(':') {
+                    if raw_lower.is_empty()
+                        || resolved_lowers.len() >= crate::overlayfs::MAX_LOWER_LAYERS
+                    {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    let lower_path = path::resolve(
+                        &context,
+                        &view,
+                        raw_lower,
+                        ResolveFlags::empty(),
+                        FinalLink::Follow,
+                        false,
+                    )
+                    .and_then(|r| r.found())
+                    .map_err(crate::manager::fs_error_to_syscall)?;
+                    if !lower_path.inode.is_dir() {
+                        return Err(SyscallError::ENOTDIR);
+                    }
+                    resolved_lowers
+                        .try_push(crate::overlayfs::OverlayLayer::pinned(
+                            Arc::clone(&lower_path.mount.fs),
+                            Arc::clone(&lower_path.inode),
+                            Arc::clone(&lower_path.mount),
+                        ))
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                }
+                if resolved_lowers.is_empty() {
+                    return Err(SyscallError::EINVAL);
+                }
+
+                let (resolved_upper, resolved_work, upper_guard, work_guard) =
+                    match (upperdir_opt, workdir_opt) {
+                        (Some(up_str), Some(wk_str)) => {
+                            let up_path = path::resolve(
+                                &context,
+                                &view,
+                                up_str,
+                                ResolveFlags::empty(),
+                                FinalLink::Follow,
+                                false,
+                            )
+                            .and_then(|r| r.found())
+                            .map_err(crate::manager::fs_error_to_syscall)?;
+                            let wk_path = path::resolve(
+                                &context,
+                                &view,
+                                wk_str,
+                                ResolveFlags::empty(),
+                                FinalLink::Follow,
+                                false,
+                            )
+                            .and_then(|r| r.found())
+                            .map_err(crate::manager::fs_error_to_syscall)?;
+                            if !up_path.inode.is_dir() || !wk_path.inode.is_dir() {
+                                return Err(SyscallError::ENOTDIR);
+                            }
+                            if up_path.mount.is_readonly() || wk_path.mount.is_readonly() {
+                                return Err(SyscallError::EROFS);
+                            }
+                            if up_path.inode.fs_id() != wk_path.inode.fs_id() {
+                                return Err(SyscallError::EINVAL);
+                            }
+                            if !crate::overlayfs::is_directory_empty(&wk_path.inode)
+                                .map_err(crate::manager::fs_error_to_syscall)?
+                            {
+                                return Err(SyscallError::ENOTEMPTY);
+                            }
+                            let up_guard =
+                                crate::path::MountWriterGuard::try_acquire(&up_path.mount)
+                                    .map_err(crate::manager::fs_error_to_syscall)?;
+                            let wk_guard = if !Arc::ptr_eq(&up_path.mount, &wk_path.mount) {
+                                Some(
+                                    crate::path::MountWriterGuard::try_acquire(&wk_path.mount)
+                                        .map_err(crate::manager::fs_error_to_syscall)?,
+                                )
+                            } else {
+                                None
+                            };
+                            (
+                                Some(crate::overlayfs::OverlayLayer::pinned(
+                                    Arc::clone(&up_path.mount.fs),
+                                    Arc::clone(&up_path.inode),
+                                    Arc::clone(&up_path.mount),
+                                )),
+                                Some(crate::overlayfs::OverlayLayer::pinned(
+                                    Arc::clone(&wk_path.mount.fs),
+                                    Arc::clone(&wk_path.inode),
+                                    Arc::clone(&wk_path.mount),
+                                )),
+                                Some(up_guard),
+                                wk_guard,
+                            )
+                        }
+                        _ => (None, None, None, None),
+                    };
+
+                let overlay_fs = crate::overlayfs::OverlayFs::try_new_with_guards(
+                    resolved_lowers,
+                    resolved_upper,
+                    resolved_work,
+                    upper_guard,
+                    work_guard,
+                )
+                .map_err(crate::manager::fs_error_to_syscall)?;
+
+                let current = path::resolve(
+                    &context,
+                    &view,
+                    target,
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    false,
+                )
+                .and_then(|r| r.found())
+                .map_err(crate::manager::fs_error_to_syscall)?;
+                if !current.same(&covered) {
+                    return Err(SyscallError::EAGAIN);
+                }
+                return self
+                    .insert_mount_with_optional_fs_state(
+                        &table,
+                        &mut view,
+                        Some(&current),
+                        overlay_fs,
+                        mount_flags,
+                        crate::path::MOUNT_PROP_PRIVATE,
+                        shared_fs_state,
+                        mount_source,
+                        &retirement,
+                    )
+                    .map_err(crate::manager::fs_error_to_syscall);
             }
             _ => return Err(SyscallError::ENODEV),
         };
@@ -2482,6 +2680,9 @@ impl Vfs {
             return Ok(None);
         };
         resolved.mount.clear_expire_mark();
+        if resolved.mount.fs.fs_type() == "overlay" {
+            return Ok(None);
+        }
         if resolved.mount.is_readonly() {
             return Err(FsError::ReadOnly);
         }
@@ -2541,6 +2742,9 @@ impl Vfs {
             return Ok(None);
         };
         resolved.mount.clear_expire_mark();
+        if resolved.mount.fs.fs_type() == "overlay" {
+            return Ok(None);
+        }
         if resolved.mount.is_readonly() {
             return Err(FsError::ReadOnly);
         }
@@ -2602,6 +2806,9 @@ impl Vfs {
             return Ok(None);
         };
         resolved.mount.clear_expire_mark();
+        if resolved.mount.fs.fs_type() == "overlay" {
+            return Ok(None);
+        }
         if resolved.mount.is_readonly() {
             return Err(FsError::ReadOnly);
         }
@@ -6908,6 +7115,7 @@ impl Vfs {
                                         "tmpfs" => 0x0102_1994,
                                         "ext2" => 0xef53,
                                         "proc" | "procfs" => 0x9fa0,
+                                        "overlay" => 0x794c_7630,
                                         "sysfs" => 0x6265_6572,
                                         "cgroup2" => 0x6367_7270,
                                         _ => 0x0102_1994,
@@ -7088,6 +7296,7 @@ impl Vfs {
                 "tmpfs" => 0x0102_1994,
                 "ext2" => 0xef53,
                 "proc" | "procfs" => 0x9fa0,
+                "overlay" => 0x794c_7630,
                 "sysfs" => 0x6265_6572,
                 "cgroup2" => 0x6367_7270,
                 _ => 0x0102_1994,
@@ -7806,7 +8015,7 @@ impl Vfs {
     ) -> Result<(), FsError> {
         let mut topology = topology::write_inode_metadata();
         let stat = inode.stat()?;
-        if stat.mode.is_dir() {
+        if stat.mode.is_dir() || inode.as_any().is::<crate::overlayfs::OverlayInode>() {
             topology.mark_structural();
         }
         if stat.mode.is_symlink() {
@@ -7906,7 +8115,7 @@ impl Vfs {
         };
         let mut topology = topology::write_inode_metadata();
         let stat = inode.stat()?;
-        if stat.mode.is_dir() {
+        if stat.mode.is_dir() || inode.as_any().is::<crate::overlayfs::OverlayInode>() {
             topology.mark_structural();
         }
         if context.uid != 0 {
@@ -8066,7 +8275,7 @@ impl Vfs {
             matches!(atime, VfsUtimeSpec::Set { .. }) || matches!(mtime, VfsUtimeSpec::Set { .. });
         let mut topology = topology::write_inode_metadata();
         let stat = inode.stat()?;
-        if stat.mode.is_dir() {
+        if stat.mode.is_dir() || inode.as_any().is::<crate::overlayfs::OverlayInode>() {
             topology.mark_structural();
         }
         if context.uid != 0 && context.uid != stat.uid {
@@ -11748,5 +11957,213 @@ mod tests {
         drop(pv_sub_proc);
         drop(pv_proc);
         pvfs.remove_namespace_id(pv_ns.id());
+    }
+
+    #[test]
+    fn overlay_mount_syscall_validates_options_and_mounts_merged_tree() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let vfs = crate::manager::Vfs::new();
+        let root_ram = crate::ramfs::RamFs::try_new().expect("root ramfs");
+        vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/", root_ram.clone())
+            .expect("mount /");
+
+        let _ = vfs
+            .create_trusted("/lower", FileMode::directory(0o755))
+            .expect("mkdir /lower");
+        let _ = vfs
+            .create_trusted("/upper", FileMode::directory(0o755))
+            .expect("mkdir /upper");
+        let _ = vfs
+            .create_trusted("/work", FileMode::directory(0o755))
+            .expect("mkdir /work");
+        let _ = vfs
+            .create_trusted("/merged", FileMode::directory(0o755))
+            .expect("mkdir /merged");
+        let hello = vfs
+            .create_trusted("/lower/hello.txt", FileMode::regular(0o644))
+            .expect("create /lower/hello.txt");
+        hello.write_at(0, b"overlay-hello").expect("write lower");
+        drop(hello);
+
+        let root_ctx = || context_at(&vfs, "/", "/", 0);
+
+        // Missing lowerdir or upperdir without workdir must fail with EINVAL.
+        assert_eq!(
+            vfs.mount_syscall_with_context(
+                Some("overlay"),
+                "/merged",
+                Some("overlay"),
+                0,
+                Some("upperdir=/upper"),
+                true,
+                Some(root_ctx()),
+            ),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            vfs.mount_syscall_with_context(
+                Some("overlay"),
+                "/merged",
+                Some("overlay"),
+                0,
+                Some("lowerdir=/lower,upperdir=/upper"),
+                true,
+                Some(root_ctx()),
+            ),
+            Err(SyscallError::EINVAL)
+        );
+
+        // Duplicate or empty options must fail with EINVAL.
+        assert_eq!(
+            vfs.mount_syscall_with_context(
+                Some("overlay"),
+                "/merged",
+                Some("overlay"),
+                0,
+                Some("lowerdir=/lower,lowerdir=/lower"),
+                true,
+                Some(root_ctx()),
+            ),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            vfs.mount_syscall_with_context(
+                Some("overlay"),
+                "/merged",
+                Some("overlay"),
+                0,
+                Some("lowerdir="),
+                true,
+                Some(root_ctx()),
+            ),
+            Err(SyscallError::EINVAL)
+        );
+
+        // Mount a separate tmpfs backing mount for upper/work to verify mount pinning
+        // (EBUSY on umount and RW->RO remount while overlay is mounted).
+        let _ = vfs
+            .create_trusted("/backing", FileMode::directory(0o755))
+            .expect("mkdir /backing");
+        vfs.mount_syscall_with_context(
+            Some("tmpfs"),
+            "/backing",
+            Some("tmpfs"),
+            0,
+            None,
+            true,
+            Some(root_ctx()),
+        )
+        .expect("mount /backing");
+        let _ = vfs
+            .create_trusted("/backing/upper", FileMode::directory(0o755))
+            .expect("mkdir /backing/upper");
+        let _ = vfs
+            .create_trusted("/backing/work", FileMode::directory(0o755))
+            .expect("mkdir /backing/work");
+
+        // Valid overlay mount succeeds and exposes lower files under /merged.
+        vfs.mount_syscall_with_context(
+            Some("overlay"),
+            "/merged",
+            Some("overlay"),
+            0,
+            Some("lowerdir=/lower,upperdir=/backing/upper,workdir=/backing/work"),
+            true,
+            Some(root_ctx()),
+        )
+        .expect("mount overlay");
+
+        // Backing mount is pinned busy against umount and RW->RO remount while overlay is live.
+        const MS_RDONLY: u64 = 1;
+        const MS_REMOUNT: u64 = 32;
+        assert_eq!(
+            vfs.umount2_syscall_with_context("/backing", 0, true, Some(root_ctx())),
+            Err(SyscallError::EBUSY)
+        );
+        assert_eq!(
+            vfs.mount_syscall_with_context(
+                None,
+                "/backing",
+                None,
+                MS_REMOUNT | MS_RDONLY,
+                None,
+                true,
+                Some(root_ctx()),
+            ),
+            Err(SyscallError::EBUSY)
+        );
+
+        let merged_hello = vfs
+            .lookup_using(
+                "/merged/hello.txt",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx(),
+            )
+            .expect("lookup /merged/hello.txt");
+        let mut buf = [0u8; 64];
+        let n = merged_hello.inode.read_at(0, &mut buf).expect("read");
+        assert_eq!(&buf[..n], b"overlay-hello");
+        assert_eq!(
+            merged_hello.mount.fs.statfs().unwrap().f_type,
+            crate::overlayfs::OVERLAYFS_SUPER_MAGIC
+        );
+
+        // Copy-up write via overlay leaves /lower/hello.txt intact.
+        merged_hello.inode.truncate(0).expect("truncate");
+        merged_hello
+            .inode
+            .write_at(0, b"overlay-updated")
+            .expect("write");
+        let n2 = merged_hello.inode.read_at(0, &mut buf).expect("read2");
+        assert_eq!(&buf[..n2], b"overlay-updated");
+        drop(merged_hello);
+
+        let lower_hello = vfs
+            .lookup_using(
+                "/lower/hello.txt",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx(),
+            )
+            .expect("lookup /lower/hello.txt");
+        let n3 = lower_hello.inode.read_at(0, &mut buf).expect("read lower");
+        assert_eq!(&buf[..n3], b"overlay-hello");
+        drop(lower_hello);
+
+        vfs.umount2_syscall_with_context("/merged", 0, true, Some(root_ctx()))
+            .expect("umount /merged");
+
+        // Once overlay is unmounted, /backing is unpinned and unmounts cleanly.
+        vfs.umount2_syscall_with_context("/backing", 0, true, Some(root_ctx()))
+            .expect("umount /backing");
+
+        // Lower-only overlay is inherently read-only: MS_REMOUNT clearing MS_RDONLY fails with EROFS.
+        vfs.mount_syscall_with_context(
+            Some("overlay"),
+            "/merged",
+            Some("overlay"),
+            0,
+            Some("lowerdir=/lower"),
+            true,
+            Some(root_ctx()),
+        )
+        .expect("mount lower-only overlay");
+        assert_eq!(
+            vfs.mount_syscall_with_context(
+                None,
+                "/merged",
+                None,
+                MS_REMOUNT,
+                None,
+                true,
+                Some(root_ctx()),
+            ),
+            Err(SyscallError::EROFS)
+        );
+        vfs.umount2_syscall_with_context("/merged", 0, true, Some(root_ctx()))
+            .expect("umount lower-only /merged");
     }
 }
