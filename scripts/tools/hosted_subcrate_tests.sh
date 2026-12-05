@@ -176,7 +176,7 @@ run_suite livepatch 3 0 \
     --manifest-path kernel/livepatch/Cargo.toml \
     --target x86_64-unknown-linux-gnu --lib --locked
 
-run_suite mm 102 0 \
+run_suite mm 106 0 \
     --manifest-path kernel/mm/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features host_harness \
@@ -235,7 +235,7 @@ run_suite crypto 3 0 \
     --manifest-path kernel/crypto/Cargo.toml \
     --target x86_64-unknown-linux-gnu --lib --locked -- --nocapture
 
-run_suite vfs 138 0 \
+run_suite vfs 141 0 \
     --manifest-path kernel/vfs/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features host_harness \

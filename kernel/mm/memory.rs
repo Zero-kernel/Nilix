@@ -1219,11 +1219,22 @@ fn select_regions_from_bootinfo(
     }
 
     // Filter to spans >= MIN_USABLE_REGION and keep the largest MAX_BUDDY_ZONES.
+    // Align large spans (>= 4 MiB) up to 2 MiB so buddy order-9 blocks are
+    // naturally 2 MiB physically aligned for huge-page allocation.
+    const HUGE_PAGE_2M_ALIGN: u64 = 2 * 1024 * 1024;
     let mut selected = [(0u64, 0u64); MAX_BUDDY_ZONES];
     let mut selected_count = 0usize;
     let mut total_conventional: u64 = 0;
 
-    for &(start, end) in &spans[..span_count] {
+    for &(raw_start, end) in &spans[..span_count] {
+        let mut start = raw_start;
+        let raw_len = end.saturating_sub(start);
+        if raw_len >= 2 * HUGE_PAGE_2M_ALIGN {
+            let aligned = align_up(start, HUGE_PAGE_2M_ALIGN);
+            if end.saturating_sub(aligned) >= MIN_USABLE_REGION {
+                start = aligned;
+            }
+        }
         let len = end.saturating_sub(start);
         if len < MIN_USABLE_REGION {
             continue;

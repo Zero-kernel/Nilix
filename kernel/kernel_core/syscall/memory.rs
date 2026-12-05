@@ -203,6 +203,7 @@ mod res_2_mremap_tests {
                 exact: false,
                 fixed: false,
                 populate: true,
+                hugetlb: false,
             })
         );
         assert_eq!(
@@ -213,6 +214,7 @@ mod res_2_mremap_tests {
                 exact: true,
                 fixed: false,
                 populate: true,
+                hugetlb: false,
             })
         );
         assert_eq!(
@@ -223,6 +225,7 @@ mod res_2_mremap_tests {
                 exact: false,
                 fixed: true,
                 populate: false,
+                hugetlb: false,
             })
         );
         assert!(validate_mmap_flags(MAP_SHARED | MAP_ANONYMOUS | MAP_POPULATE).is_err());
@@ -286,6 +289,7 @@ mod res_2_mremap_tests {
                 exact: false,
                 fixed: true,
                 populate: true,
+                hugetlb: false,
             })
         );
         assert_eq!(
@@ -296,6 +300,7 @@ mod res_2_mremap_tests {
                 exact: false,
                 fixed: true,
                 populate: false,
+                hugetlb: false,
             })
         );
         assert_eq!(
@@ -371,8 +376,8 @@ mod res_2_mremap_tests {
     fn madvise_and_mlockall_validation_contract() {
         use super::{
             validate_madvise_advice, validate_mlockall_flags, MADV_DONTNEED, MADV_FREE,
-            MADV_NORMAL, MADV_RANDOM, MADV_SEQUENTIAL, MADV_WILLNEED, MCL_CURRENT, MCL_FUTURE,
-            MCL_ONFAULT,
+            MADV_HUGEPAGE, MADV_NOHUGEPAGE, MADV_NORMAL, MADV_RANDOM, MADV_SEQUENTIAL,
+            MADV_WILLNEED, MCL_CURRENT, MCL_FUTURE, MCL_ONFAULT,
         };
         use crate::syscall::SyscallError;
 
@@ -383,6 +388,8 @@ mod res_2_mremap_tests {
             MADV_WILLNEED,
             MADV_DONTNEED,
             MADV_FREE,
+            MADV_HUGEPAGE,
+            MADV_NOHUGEPAGE,
         ] {
             assert_eq!(validate_madvise_advice(ok_adv), Ok(()));
         }
@@ -426,6 +433,7 @@ mod res_2_mremap_tests {
                 exact: false,
                 fixed: false,
                 populate: false,
+                hugetlb: false,
             })
         );
         assert_eq!(
@@ -436,6 +444,7 @@ mod res_2_mremap_tests {
                 exact: false,
                 fixed: true,
                 populate: false,
+                hugetlb: false,
             })
         );
         assert_eq!(
@@ -446,6 +455,7 @@ mod res_2_mremap_tests {
                 exact: true,
                 fixed: false,
                 populate: true,
+                hugetlb: false,
             })
         );
         // File-backed MAP_SHARED is accepted across auto/hint, MAP_FIXED,
@@ -458,6 +468,7 @@ mod res_2_mremap_tests {
                 exact: false,
                 fixed: false,
                 populate: false,
+                hugetlb: false,
             })
         );
         assert_eq!(
@@ -468,6 +479,7 @@ mod res_2_mremap_tests {
                 exact: false,
                 fixed: true,
                 populate: false,
+                hugetlb: false,
             })
         );
         assert_eq!(
@@ -478,6 +490,7 @@ mod res_2_mremap_tests {
                 exact: true,
                 fixed: false,
                 populate: true,
+                hugetlb: false,
             })
         );
         assert_eq!(
@@ -1083,6 +1096,11 @@ pub(super) const MAP_EXECUTABLE: i32 = 0x1000;
 pub(super) const MAP_NORESERVE: i32 = 0x4000;
 pub(super) const MAP_POPULATE: i32 = 0x8000;
 pub(super) const MAP_STACK: i32 = 0x2_0000;
+pub(super) const MAP_HUGETLB: i32 = 0x4_0000;
+pub(super) const MAP_HUGE_SHIFT: u32 = 26;
+pub(super) const MAP_HUGE_MASK: u32 = 0x3f;
+pub(super) const MAP_HUGE_2MB_LOG2: u32 = 21;
+pub(super) const MAP_HUGE_2MB: i32 = (MAP_HUGE_2MB_LOG2 << MAP_HUGE_SHIFT) as i32;
 pub(super) const MAP_FIXED_NOREPLACE: i32 = 0x10_0000;
 pub(super) const MAP_SHARED_VALIDATE: i32 = 0x03;
 pub(super) const SUPPORTED_MMAP_FLAGS: i32 = MAP_PRIVATE | MAP_ANONYMOUS;
@@ -1095,6 +1113,8 @@ pub(super) const MADV_SEQUENTIAL: i32 = 2;
 pub(super) const MADV_WILLNEED: i32 = 3;
 pub(super) const MADV_DONTNEED: i32 = 4;
 pub(super) const MADV_FREE: i32 = 8;
+pub(super) const MADV_HUGEPAGE: i32 = 14;
+pub(super) const MADV_NOHUGEPAGE: i32 = 15;
 
 /// Linux x86-64 `mlockall(2)` flag bits.
 pub(super) const MCL_CURRENT: i32 = 1;
@@ -1194,9 +1214,8 @@ fn admit_lazy_anon_overcommit(requested_pages: usize) -> bool {
 #[inline]
 pub(super) fn validate_madvise_advice(advice: i32) -> Result<(), SyscallError> {
     match advice {
-        MADV_NORMAL | MADV_RANDOM | MADV_SEQUENTIAL | MADV_WILLNEED | MADV_DONTNEED | MADV_FREE => {
-            Ok(())
-        }
+        MADV_NORMAL | MADV_RANDOM | MADV_SEQUENTIAL | MADV_WILLNEED | MADV_DONTNEED | MADV_FREE
+        | MADV_HUGEPAGE | MADV_NOHUGEPAGE => Ok(()),
         _ => Err(SyscallError::EINVAL),
     }
 }
@@ -1225,6 +1244,8 @@ pub(super) struct MmapShape {
     pub(super) fixed: bool,
     /// `MAP_POPULATE`: eagerly back private anonymous pages before returning.
     pub(super) populate: bool,
+    /// `MAP_HUGETLB`: explicit 2 MiB huge-page mapping (`MAP_HUGE_2MB` or default).
+    pub(super) hugetlb: bool,
 }
 
 #[inline]
@@ -1232,47 +1253,60 @@ pub(super) fn validate_mmap_flags(flags: i32) -> Result<MmapShape, SyscallError>
     let exact = flags & MAP_FIXED_NOREPLACE != 0;
     let fixed = flags & MAP_FIXED != 0;
     let populate = flags & MAP_POPULATE != 0;
+    let hugetlb = flags & MAP_HUGETLB != 0;
     if exact && fixed {
         return Err(SyscallError::EOPNOTSUPP);
     }
-    match flags
-        & !(MAP_FIXED_NOREPLACE
-            | MAP_FIXED
-            | MAP_POPULATE
-            | MAP_DENYWRITE
-            | MAP_EXECUTABLE
-            | MAP_NORESERVE
-            | MAP_STACK)
-    {
+    let huge_size_bits = ((flags as u32) >> MAP_HUGE_SHIFT) & MAP_HUGE_MASK;
+    if huge_size_bits != 0 {
+        if !hugetlb || huge_size_bits != MAP_HUGE_2MB_LOG2 {
+            return Err(SyscallError::EOPNOTSUPP);
+        }
+    }
+    let mut base_mask = MAP_FIXED_NOREPLACE
+        | MAP_FIXED
+        | MAP_POPULATE
+        | MAP_DENYWRITE
+        | MAP_EXECUTABLE
+        | MAP_NORESERVE
+        | MAP_STACK;
+    if hugetlb {
+        base_mask |= MAP_HUGETLB | ((MAP_HUGE_MASK << MAP_HUGE_SHIFT) as i32);
+    }
+    match flags & !base_mask {
         SUPPORTED_MMAP_FLAGS => Ok(MmapShape {
             anonymous: true,
             shared: false,
             exact,
             fixed,
             populate,
+            hugetlb,
         }),
-        SUPPORTED_SHARED_MMAP_FLAGS if !populate => Ok(MmapShape {
+        SUPPORTED_SHARED_MMAP_FLAGS if !populate && !hugetlb => Ok(MmapShape {
             anonymous: true,
             shared: true,
             exact,
             fixed,
             populate: false,
+            hugetlb: false,
         }),
         // file-backed private mapping (`MAP_PRIVATE` without `MAP_ANONYMOUS`).
-        MAP_PRIVATE => Ok(MmapShape {
+        MAP_PRIVATE if !hugetlb => Ok(MmapShape {
             anonymous: false,
             shared: false,
             exact,
             fixed,
             populate,
+            hugetlb: false,
         }),
         // file-backed shared mapping (`MAP_SHARED` without `MAP_ANONYMOUS`).
-        MAP_SHARED => Ok(MmapShape {
+        MAP_SHARED if !hugetlb => Ok(MmapShape {
             anonymous: false,
             shared: true,
             exact,
             fixed,
             populate,
+            hugetlb: false,
         }),
         _ => Err(SyscallError::EOPNOTSUPP),
     }
@@ -1447,8 +1481,26 @@ pub fn run_mmap_flags_self_test() {
                 exact,
                 fixed,
                 populate,
+                hugetlb: false,
             }),
             "supported mmap flags: {flags:#x}"
+        );
+    }
+    for flags in [
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB,
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_HUGE_2MB,
+    ] {
+        assert_eq!(
+            validate_mmap_flags(flags),
+            Ok(MmapShape {
+                anonymous: true,
+                shared: false,
+                exact: false,
+                fixed: false,
+                populate: false,
+                hugetlb: true,
+            }),
+            "supported hugetlb mmap flags: {flags:#x}"
         );
     }
     for flags in [
@@ -1459,7 +1511,9 @@ pub fn run_mmap_flags_self_test() {
         MAP_SHARED | MAP_FIXED | MAP_FIXED_NOREPLACE,
         MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
         MAP_SHARED | MAP_FIXED | MAP_ANONYMOUS | MAP_POPULATE,
-        MAP_PRIVATE | MAP_ANONYMOUS | 0x4_0000, // MAP_HUGETLB
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | ((30u32 << MAP_HUGE_SHIFT) as i32), // MAP_HUGE_1GB
+        MAP_SHARED | MAP_ANONYMOUS | MAP_HUGETLB,
+        MAP_PRIVATE | MAP_HUGETLB,
         -1,
     ] {
         assert_eq!(
@@ -4788,6 +4842,9 @@ pub(super) fn sys_munmap_4k_fast_on_cpu(
                 if mm.is_range_sealed(addr, end) {
                     return Some(Err(SyscallError::EPERM));
                 }
+                if mm.range_has_huge_policy(addr, end) {
+                    return None;
+                }
             }
             let entry = match mm.mmap_regions.get(&addr).copied() {
                 Some(e) => e,
@@ -4970,8 +5027,16 @@ pub(super) fn sys_mmap(
     let is_shared = shape.shared;
     let is_file = !shape.anonymous;
 
-    // 对齐到页边界（使用 checked_add 防止整数溢出）
-    let length_aligned = length.checked_add(0xfff).ok_or(SyscallError::EINVAL)? & !0xfff;
+    // 对齐到页边界（使用 checked_add 防止整数溢出）；MAP_HUGETLB 对齐到 2 MiB
+    let length_aligned = if shape.hugetlb {
+        let mask = mm::HUGE_PAGE_2M_SIZE - 1;
+        length.checked_add(mask).ok_or(SyscallError::EINVAL)? & !mask
+    } else {
+        length.checked_add(0xfff).ok_or(SyscallError::EINVAL)? & !0xfff
+    };
+    if shape.hugetlb && (shape.fixed || shape.exact) && (addr & (mm::HUGE_PAGE_2M_SIZE - 1)) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
 
     // Resolve file backing OUTSIDE `Process`/`MmState` locks so inode
     // stat, LSM permission checks, and fallible Arc allocation never run under
@@ -5134,9 +5199,27 @@ pub(super) fn sys_mmap(
         }
 
         // Place the mapping.
+        let pick_auto = |mm: &crate::process::MmState| -> Result<usize, SyscallError> {
+            let raw = auto_mmap_base(mm, length_aligned)?;
+            if shape.hugetlb {
+                let mask = mm::HUGE_PAGE_2M_SIZE - 1;
+                let aligned = raw.checked_add(mask).ok_or(SyscallError::ENOMEM)? & !mask;
+                let (win_start, win_end) = crate::elf_loader::user_mapping_reserved_window();
+                let resolved = resolve_auto_mmap_base(aligned, length_aligned, win_start, win_end);
+                Ok(resolved.checked_add(mask).ok_or(SyscallError::ENOMEM)? & !mask)
+            } else {
+                Ok(raw)
+            }
+        };
         let first = match arm {
-            MmapArm::Auto => auto_mmap_base(&mm, length_aligned)?,
-            MmapArm::Hint => addr & !0xfff,
+            MmapArm::Auto => pick_auto(&mm)?,
+            MmapArm::Hint => {
+                if shape.hugetlb {
+                    addr & !(mm::HUGE_PAGE_2M_SIZE - 1)
+                } else {
+                    addr & !0xfff
+                }
+            }
             MmapArm::Exact | MmapArm::Fixed => addr,
         };
         let (base, end, update_next) = match check_mmap_range(&mm, first, length_aligned) {
@@ -5159,7 +5242,7 @@ pub(super) fn sys_mmap(
                 {
                     coverage::trace_pc(1055); // sys_mmap hint fallback
                 }
-                let base = auto_mmap_base(&mm, length_aligned)?;
+                let base = pick_auto(&mm)?;
                 let end = check_mmap_range(&mm, base, length_aligned).map_err(|error| {
                     mmap_range_errno(MmapArm::Auto, error).unwrap_or(SyscallError::EINVAL)
                 })?;
@@ -5178,13 +5261,14 @@ pub(super) fn sys_mmap(
         // their DATA charge is taken by the first page fault. Private mappings
         // retain the eager whole-range cgroup charge so memory.max / OOM / exact
         // return-to-baseline accounting remain unchanged, while default
-        // `MAP_PRIVATE | MAP_ANONYMOUS` (without `MAP_POPULATE` or eager `MCL_FUTURE`)
-        // defers physical frame allocation and PTE installation to first page fault
-        // under the explicit `OvercommitPolicy`.
+        // `MAP_PRIVATE | MAP_ANONYMOUS` (without `MAP_POPULATE`, `MAP_HUGETLB`,
+        // or eager `MCL_FUTURE`) defers physical frame allocation and PTE
+        // installation to first page fault under the explicit `OvercommitPolicy`.
         let is_lazy_private = !is_file
             && !is_prot_none
             && !is_shared
             && !shape.populate
+            && !shape.hugetlb
             && !(lock_future && !lock_onfault);
         if is_lazy_private {
             let pages = length_aligned / 0x1000;
@@ -5325,6 +5409,29 @@ pub(super) fn sys_mmap(
                 mm.reclaim_empty_shared_fault_pt_capacity();
                 return Err(SyscallError::ENOMEM);
             }
+        }
+
+        if shape.hugetlb {
+            if mm
+                .set_huge_policy(base, end, crate::process::HUGE_POLICY_HUGETLB)
+                .is_err()
+            {
+                mm.mmap_regions.remove(&base);
+                if shared_region.is_some() {
+                    mm.shared_regions.remove(&base);
+                }
+                if file_region.is_some() {
+                    mm.file_regions.remove(&base);
+                }
+                if !is_prot_none && !is_shared {
+                    cgroup::uncharge_memory(proc.cgroup_id, length_aligned as u64);
+                }
+                drop(shared_region);
+                mm.reclaim_empty_shared_fault_pt_capacity();
+                return Err(SyscallError::ENOMEM);
+            }
+        } else {
+            mm.clear_huge_policy_range(base, end);
         }
 
         // Advance next_mmap_addr early so concurrent auto-mmaps don't collide.
@@ -5483,6 +5590,28 @@ pub(super) fn sys_mmap(
                 }
                 drop(removed_file);
                 drop(file_region);
+                return Err(error);
+            }
+        }
+    } else if shape.hugetlb {
+        match populate_huge_2m_pages(base, length_aligned, page_flags) {
+            Ok(frames) => (frames, None),
+            Err(failed) => {
+                let rollback_cgroup_id = {
+                    let proc = process.lock();
+                    let mut mm = mm_arc.lock();
+                    mm.mmap_regions.remove(&base);
+                    mm.clear_huge_policy_range(base, end);
+                    if update_next && mm.next_mmap_addr == end {
+                        mm.next_mmap_addr = old_next_mmap_addr;
+                    }
+                    failed.settle(&mut mm, proc.cgroup_id);
+                    proc.cgroup_id
+                };
+                cgroup::uncharge_memory(rollback_cgroup_id, length_aligned as u64);
+                let error = populate_errno(failed.error);
+                drop(failed);
+                drop(shared_region);
                 return Err(error);
             }
         }
@@ -5760,7 +5889,7 @@ pub(super) fn sys_munmap(
     // Phase 2 (no Process lock): perform PT unmap via with_current_manager().
     // Phase 3 (Process lock): remove PCB record and uncharge cgroup.
     // Phase 1 operates on shared MmState via mm Arc.
-    let (recorded_length, committed_flags, mm_arc) = {
+    let (recorded_length, committed_flags, mm_arc, has_huge_policy) = {
         let mut proc = process.lock();
         let mm_arc: Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>> =
             Arc::clone(&proc.mm);
@@ -5815,6 +5944,7 @@ pub(super) fn sys_munmap(
         {
             let was_present = mm.mmap_regions.remove(&addr).is_some();
             if was_present {
+                mm.clear_huge_policy_range(addr, addr.saturating_add(recorded_length));
                 mm.note_lazy_anon_removed(addr, recorded_length);
                 mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_sub(recorded_length as u64);
                 if (committed_flags & MMAP_REGION_FLAG_MLOCKED) != 0 {
@@ -5836,10 +5966,12 @@ pub(super) fn sys_munmap(
             return Err(SyscallError::EINVAL);
         }
 
+        let has_huge_policy = mm.range_has_huge_policy(addr, addr.saturating_add(recorded_length));
+
         // Do NOT capture cgroup_id here — it may change during
         // the lock-drop window (migration).  Re-read under lock in Phase 3.
         drop(mm);
-        (recorded_length, committed_flags, mm_arc)
+        (recorded_length, committed_flags, mm_arc, has_huge_policy)
     }; // Process lock + MmState lock dropped here — Phase 1 complete
 
     // Single-page (4 KiB) zero-allocation fast path: avoids `UnmappedFrameBuf`
@@ -5848,12 +5980,25 @@ pub(super) fn sys_munmap(
     // (`unmap_single_user_page_and_prune_no_flush`) and preserving 100% of
     // cross-CPU TLB shootdown, R171-CG1x0 free-after-remove PT
     // ledger accounting, and S2 data-frame scrubbing.
-    if length_aligned == 0x1000 {
+    // Skipped whenever `has_huge_policy` is set or if an unsplit 2 MiB PDE
+    // occupies `addr` (e.g., after a partial VMA split whose PT split OOM'd).
+    if length_aligned == 0x1000 && !has_huge_policy {
         use x86_64::structures::paging::PhysFrame;
 
-        let single_res: Result<(Option<PhysFrame>, [Option<PhysFrame>; 2], usize), SyscallError> = unsafe {
+        enum SingleUnmapOutcome {
+            Done(Option<PhysFrame>, [Option<PhysFrame>; 2], usize),
+            NeedsHugeSplit,
+        }
+
+        let single_res: SingleUnmapOutcome = unsafe {
             mm::page_table::with_current_manager_opt_sync(VirtAddr::new(0), |manager| {
                 let vaddr = VirtAddr::new(addr as u64);
+                if matches!(
+                    manager.inspect_user_leaf(vaddr),
+                    Some(mm::page_table::UserLeafEntry::Huge2M { .. })
+                ) {
+                    return (SingleUnmapOutcome::NeedsHugeSplit, false);
+                }
                 let (removed_leaf, pruned, pruned_len) =
                     manager.unmap_single_user_page_and_prune_no_flush(vaddr);
                 if removed_leaf.is_some() || pruned_len > 0 {
@@ -5865,147 +6010,159 @@ pub(super) fn sys_munmap(
                 }
                 // `unmap_single_user_page_and_prune_no_flush` clears only leaf
                 // PTE / PDE / PDPTE entries and never writes lower-half PML4.
-                (Ok((removed_leaf, pruned, pruned_len)), false)
+                (
+                    SingleUnmapOutcome::Done(removed_leaf, pruned, pruned_len),
+                    false,
+                )
             })
         };
 
-        let (removed_leaf, pruned_tables, pruned_len) = match single_res {
-            Ok(triple) => triple,
-            Err(e) => {
-                if let Some(slot) = mm_arc.lock().mmap_regions.get_mut(&addr) {
-                    *slot = MmapEntry::from_len_flags(recorded_length, committed_flags);
+        if let SingleUnmapOutcome::Done(removed_leaf, pruned_tables, pruned_len) = single_res {
+            // Release PAGE_REF_COUNT and scrub/free last-reference data frame
+            // OUTSIDE PT_LOCK (with interrupts enabled), strictly after shootdown.
+            if let Some(frame) = removed_leaf {
+                let phys_addr = frame.start_address().as_u64() as usize;
+                if PAGE_REF_COUNT.release(phys_addr).should_free_unmapped() {
+                    mm::buddy_allocator::free_physical_pages_batch(&[frame]);
                 }
-                return Err(e);
             }
-        };
 
-        // Release PAGE_REF_COUNT and scrub/free last-reference data frame
-        // OUTSIDE PT_LOCK (with interrupts enabled), strictly after shootdown.
-        if let Some(frame) = removed_leaf {
-            let phys_addr = frame.start_address().as_u64() as usize;
-            if PAGE_REF_COUNT.release(phys_addr).should_free_unmapped() {
-                mm::buddy_allocator::free_physical_pages_batch(&[frame]);
+            // Leak-safe stack carrier for up to 2 pruned table frames (PT + PD).
+            struct InlineTableReclaim {
+                frames: [Option<PhysFrame>; 2],
+                len: usize,
+                drained: bool,
             }
-        }
-
-        // Leak-safe stack carrier for up to 2 pruned table frames (PT + PD).
-        struct InlineTableReclaim {
-            frames: [Option<PhysFrame>; 2],
-            len: usize,
-            drained: bool,
-        }
-        impl Drop for InlineTableReclaim {
-            fn drop(&mut self) {
-                if !self.drained && self.len > 0 {
-                    let mut buf = [PhysFrame::containing_address(x86_64::PhysAddr::new(0)); 2];
-                    let mut n = 0usize;
-                    for f in self.frames.iter().take(self.len).flatten() {
-                        buf[n] = *f;
-                        n += 1;
+            impl Drop for InlineTableReclaim {
+                fn drop(&mut self) {
+                    if !self.drained && self.len > 0 {
+                        let mut buf = [PhysFrame::containing_address(x86_64::PhysAddr::new(0)); 2];
+                        let mut n = 0usize;
+                        for f in self.frames.iter().take(self.len).flatten() {
+                            buf[n] = *f;
+                            n += 1;
+                        }
+                        if n > 0 {
+                            // SAFETY: pruned tables were proven 100% zero and flushed.
+                            unsafe { mm::buddy_allocator::free_prezeroed_pages_batch(&buf[..n]) };
+                        }
+                        self.len = 0;
                     }
-                    if n > 0 {
-                        // SAFETY: pruned tables were proven 100% zero and flushed.
-                        unsafe { mm::buddy_allocator::free_prezeroed_pages_batch(&buf[..n]) };
+                }
+            }
+            let mut reclaim = InlineTableReclaim {
+                frames: pruned_tables,
+                len: pruned_len,
+                drained: false,
+            };
+            let removed_leaf_count = usize::from(removed_leaf.is_some());
+
+            let (shared_region_to_drop, file_region_to_drop) = {
+                let proc = process.lock();
+                let mut mm = mm_arc.lock();
+                let cgroup_id = proc.cgroup_id;
+
+                let was_present = mm.mmap_regions.remove(&addr).is_some();
+                if was_present {
+                    mm.clear_huge_policy_range(addr, addr.saturating_add(recorded_length));
+                }
+                if was_present
+                    && (committed_flags & MMAP_REGION_FLAG_LAZY_ANON) != 0
+                    && (committed_flags & (MMAP_REGION_FLAG_PROT_NONE | MMAP_REGION_FLAG_SHARED))
+                        == 0
+                {
+                    mm.note_lazy_anon_removed(addr, recorded_length);
+                } else if was_present && (committed_flags & MMAP_REGION_FLAG_LAZY_ANON) != 0 {
+                    mm.invalidate_lazy_anon_cache();
+                }
+                let shared_region = if committed_flags & MMAP_REGION_FLAG_SHARED != 0 {
+                    mm.shared_regions.remove(&addr)
+                } else {
+                    None
+                };
+                let file_region = if committed_flags & MMAP_REGION_FLAG_FILE != 0 {
+                    mm.file_regions.remove(&addr)
+                } else {
+                    None
+                };
+
+                if was_present && (committed_flags & MMAP_REGION_FLAG_MLOCKED) != 0 {
+                    mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_sub(recorded_length as u64);
+                }
+
+                let mut total_uncharge = 0u64;
+                if was_present
+                    && (committed_flags & (MMAP_REGION_FLAG_PROT_NONE | MMAP_REGION_FLAG_SHARED))
+                        == 0
+                {
+                    mm.vm_charged_bytes =
+                        mm.vm_charged_bytes.saturating_sub(recorded_length as u64);
+                    if (committed_flags & MMAP_REGION_FLAG_LAZY_ANON) != 0 && removed_leaf_count > 0
+                    {
+                        mm.lazy_anon_resident_bytes =
+                            mm.lazy_anon_resident_bytes.saturating_sub(0x1000);
                     }
-                    self.len = 0;
+                    total_uncharge = total_uncharge.saturating_add(length_aligned as u64);
                 }
-            }
-        }
-        let mut reclaim = InlineTableReclaim {
-            frames: pruned_tables,
-            len: pruned_len,
-            drained: false,
-        };
-        let removed_leaf_count = usize::from(removed_leaf.is_some());
 
-        let (shared_region_to_drop, file_region_to_drop) = {
-            let proc = process.lock();
-            let mut mm = mm_arc.lock();
-            let cgroup_id = proc.cgroup_id;
-
-            let was_present = mm.mmap_regions.remove(&addr).is_some();
-            if was_present
-                && (committed_flags & MMAP_REGION_FLAG_LAZY_ANON) != 0
-                && (committed_flags & (MMAP_REGION_FLAG_PROT_NONE | MMAP_REGION_FLAG_SHARED)) == 0
-            {
-                mm.note_lazy_anon_removed(addr, recorded_length);
-            } else if was_present && (committed_flags & MMAP_REGION_FLAG_LAZY_ANON) != 0 {
-                mm.invalidate_lazy_anon_cache();
-            }
-            let shared_region = if committed_flags & MMAP_REGION_FLAG_SHARED != 0 {
-                mm.shared_regions.remove(&addr)
-            } else {
-                None
-            };
-            let file_region = if committed_flags & MMAP_REGION_FLAG_FILE != 0 {
-                mm.file_regions.remove(&addr)
-            } else {
-                None
+                if mm.pt_ledger_authoritative {
+                    let pt_freed = mm.reclaim_pt_charges(
+                        reclaim
+                            .frames
+                            .iter()
+                            .take(reclaim.len)
+                            .flatten()
+                            .map(|f| f.start_address().as_u64()),
+                    );
+                    if pt_freed > 0 {
+                        mm.pt_charged_bytes = mm.pt_charged_bytes.saturating_sub(pt_freed);
+                        total_uncharge = total_uncharge.saturating_add(pt_freed);
+                    }
+                }
+                if total_uncharge > 0 {
+                    cgroup::uncharge_memory(cgroup_id, total_uncharge);
+                }
+                (shared_region, file_region)
             };
 
-            if was_present && (committed_flags & MMAP_REGION_FLAG_MLOCKED) != 0 {
-                mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_sub(recorded_length as u64);
-            }
-
-            let mut total_uncharge = 0u64;
-            if was_present
-                && (committed_flags & (MMAP_REGION_FLAG_PROT_NONE | MMAP_REGION_FLAG_SHARED)) == 0
-            {
-                mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_sub(recorded_length as u64);
-                if (committed_flags & MMAP_REGION_FLAG_LAZY_ANON) != 0 && removed_leaf_count > 0 {
-                    mm.lazy_anon_resident_bytes =
-                        mm.lazy_anon_resident_bytes.saturating_sub(0x1000);
+            if reclaim.len > 0 {
+                let mut buf = [PhysFrame::containing_address(x86_64::PhysAddr::new(0)); 2];
+                let mut n = 0usize;
+                for f in reclaim.frames.iter().take(reclaim.len).flatten() {
+                    buf[n] = *f;
+                    n += 1;
                 }
-                total_uncharge = total_uncharge.saturating_add(length_aligned as u64);
-            }
-
-            if mm.pt_ledger_authoritative {
-                let pt_freed = mm.reclaim_pt_charges(
-                    reclaim
-                        .frames
-                        .iter()
-                        .take(reclaim.len)
-                        .flatten()
-                        .map(|f| f.start_address().as_u64()),
-                );
-                if pt_freed > 0 {
-                    mm.pt_charged_bytes = mm.pt_charged_bytes.saturating_sub(pt_freed);
-                    total_uncharge = total_uncharge.saturating_add(pt_freed);
+                if n > 0 {
+                    // SAFETY: pruned tables were proven 100% zero, flushed across CPUs,
+                    // and removed from the per-AS PT ledger above.
+                    unsafe { mm::buddy_allocator::free_prezeroed_pages_batch(&buf[..n]) };
                 }
+                reclaim.len = 0;
             }
-            if total_uncharge > 0 {
-                cgroup::uncharge_memory(cgroup_id, total_uncharge);
-            }
-            (shared_region, file_region)
-        };
+            reclaim.drained = true;
 
-        if reclaim.len > 0 {
-            let mut buf = [PhysFrame::containing_address(x86_64::PhysAddr::new(0)); 2];
-            let mut n = 0usize;
-            for f in reclaim.frames.iter().take(reclaim.len).flatten() {
-                buf[n] = *f;
-                n += 1;
-            }
-            if n > 0 {
-                // SAFETY: pruned tables were proven 100% zero, flushed across CPUs,
-                // and removed from the per-AS PT ledger above.
-                unsafe { mm::buddy_allocator::free_prezeroed_pages_batch(&buf[..n]) };
-            }
-            reclaim.len = 0;
+            drop(shared_region_to_drop);
+            drop(file_region_to_drop);
+
+            #[cfg(debug_assertions)]
+            kprintln!(
+                "sys_munmap: pid={}, unmapped {} bytes at 0x{:x}",
+                pid,
+                length_aligned,
+                addr
+            );
+            return Ok(0);
         }
-        reclaim.drained = true;
+    }
 
-        drop(shared_region_to_drop);
-        drop(file_region_to_drop);
-
-        #[cfg(debug_assertions)]
-        kprintln!(
-            "sys_munmap: pid={}, unmapped {} bytes at 0x{:x}",
-            pid,
-            length_aligned,
-            addr
-        );
-        return Ok(0);
+    // Pre-split at most two partial boundary 2 MiB huge pages OUTSIDE PT_LOCK
+    // BEFORE clearing any leaf so the subsequent chunked unmap is infallible
+    // and OOM never leaks frames or leaves stale TLBs.
+    if let Err(e) = split_partial_boundary_huge_pages(&process, &mm_arc, addr, length_aligned) {
+        if let Some(slot) = mm_arc.lock().mmap_regions.get_mut(&addr) {
+            *slot = MmapEntry::from_len_flags(recorded_length, committed_flags);
+        }
+        return Err(e);
     }
 
     // 使用基于当前 CR3 的页表管理器进行取消映射
@@ -6021,7 +6178,6 @@ pub(super) fn sys_munmap(
     // extra overhead (preserving ST-K2-P2(b) remote-holder oracle); larger ranges
     // flush, batch-free data frames outside PT_LOCK, and cond_resched() per 2 MiB chunk.
     const UNMAP_INLINE_CAP: usize = crate::populate::POPULATE_CHUNK_PAGES;
-    const MUNMAP_HOLD_CHUNK_BYTES: usize = 512 * 0x1000; // 2 MiB
     struct UnmappedFrameBuf {
         inline: [core::mem::MaybeUninit<x86_64::structures::paging::PhysFrame>; UNMAP_INLINE_CAP],
         inline_len: usize,
@@ -6033,8 +6189,12 @@ pub(super) fn sys_munmap(
     let mut removed_leaf_count = 0usize;
     let mut chunk_off = 0usize;
     while chunk_off < length_aligned {
-        let chunk_len = (length_aligned - chunk_off).min(MUNMAP_HOLD_CHUNK_BYTES);
         let chunk_addr = addr + chunk_off;
+        // Align chunk end to the next 2 MiB boundary so wholly-covered interior
+        // 2 MiB huge pages are never split across two chunk holds.
+        let next_2m =
+            (chunk_addr & !(mm::HUGE_PAGE_2M_SIZE - 1)).saturating_add(mm::HUGE_PAGE_2M_SIZE);
+        let chunk_len = (length_aligned - chunk_off).min(next_2m - chunk_addr);
 
         let unmap_result: Result<
             (
@@ -6148,7 +6308,7 @@ pub(super) fn sys_munmap(
         };
 
         let (unmapped_frames, chunk_tables, chunk_leaf_count) = match unmap_result {
-            Ok(pair) => pair,
+            Ok(triple) => triple,
             Err(e) => {
                 // Roll back the PENDING_UNMAP marker so the region remains usable.
                 let _ = mm_arc.lock().mmap_regions.try_insert(
@@ -6257,6 +6417,9 @@ pub(super) fn sys_munmap(
         // Under shared MmState the first remover wins; a racing CLONE_VM sibling
         // sees the entry gone (the shared Mutex serializes; no double-remove).
         let was_present = mm.mmap_regions.remove(&addr).is_some();
+        if was_present {
+            mm.clear_huge_policy_range(addr, addr.saturating_add(recorded_length));
+        }
         if was_present
             && (committed_flags & MMAP_REGION_FLAG_LAZY_ANON) != 0
             && (committed_flags & (MMAP_REGION_FLAG_PROT_NONE | MMAP_REGION_FLAG_SHARED)) == 0
@@ -6531,6 +6694,9 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                 }
                 if mm.is_range_sealed(addr, addr.saturating_add(0x1000)) {
                     return Some(Err(SyscallError::EPERM));
+                }
+                if mm.range_has_huge_policy(addr, end) {
+                    return None;
                 }
                 let slot = mm.mmap_regions.get_mut(&addr)?;
                 if mmap_region_len(*slot) != 0x1000
@@ -7283,6 +7449,20 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             // Step-3 Process+MmState hold — migration-atomicity is untouched.
             // ---------------------------------------------------------------
             // Step 2: Unmap pages and free frames (COW-aware).
+            // Pre-split at most two partial boundary 2 MiB huge pages BEFORE
+            // clearing any leaves; roll back PENDING_MPROTECT cleanly on OOM.
+            if let Err(e) =
+                split_partial_boundary_huge_pages(&process, &mm_arc, region_base, region_len)
+            {
+                let mut mm = mm_arc.lock();
+                if let Some(entry) = mm.mmap_regions.get_mut(&region_base) {
+                    if entry.is_pending_mprotect() {
+                        entry.clear_pending_mprotect();
+                    }
+                }
+                return Err(e);
+            }
+
             // Fallible deferred frame collection with immediate flush+free on OOM.
             // Issue #109 §1.1 (H1): Always complete TLB shootdown BEFORE calling
             // `PAGE_REF_COUNT.release` so a concurrent process on another PT lock
@@ -7300,32 +7480,22 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                     let _ = unmapped_frames.try_reserve(region_len / 0x1000);
                     let mut removed_count = 0usize;
 
-                    for offset in (0..region_len).step_by(0x1000) {
-                        let page =
-                            Page::containing_address(VirtAddr::new((region_base + offset) as u64));
-
-                        let frame_opt = match manager.unmap_page(page) {
-                            Ok(frame) => Some(frame),
-                            Err(mm::page_table::UnmapError::PageNotMapped) => {
-                                manager.take_nonpresent_leaf_frame(page)
-                            }
-                            Err(_) => None,
-                        };
-
-                        if let Some(frame) = frame_opt {
+                    manager.unmap_user_range_no_flush(
+                        VirtAddr::new(region_base as u64),
+                        region_len,
+                        |page, frame| {
                             removed_count += 1;
                             if unmapped_frames.try_reserve(1).is_ok() {
                                 unmapped_frames.push(frame);
                             } else {
-                                // OOM fallback: flush this page before releasing refcount.
                                 mm::flush_current_as_page(page.start_address());
                                 let phys_addr = frame.start_address().as_u64() as usize;
                                 if PAGE_REF_COUNT.release(phys_addr).should_free_unmapped() {
                                     frame_alloc.deallocate_frame(frame);
                                 }
                             }
-                        }
-                    }
+                        },
+                    );
 
                     // Batch TLB shootdown BEFORE releasing any refcount or freeing frames.
                     if !unmapped_frames.is_empty() {
@@ -7540,31 +7710,116 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
         }
     };
 
-    // Reserve rollback storage before touching a PTE.
+    // Pre-split any partial boundary 2 MiB huge pages OUTSIDE PT_LOCK so Path C
+    // performs zero page-table allocations under PT_LOCK and only updates full
+    // 2 MiB huge pages or 4 KiB leaves in place.
+    split_partial_boundary_huge_pages(&process, &mm_arc, addr, len_aligned)?;
+
+    // Reserve rollback storage fallibly BEFORE touching any PTE or PDE.
     let page_count = len_aligned / 0x1000;
     let mut previous_pte_flags = SmallPteRollback::try_with_capacity(page_count)?;
+    let max_huge_count = len_aligned.div_ceil(mm::HUGE_PAGE_2M_SIZE) + 1;
+    let mut previous_huge_flags: vec::Vec<(VirtAddr, PageTableFlags)> = vec::Vec::new();
+    previous_huge_flags
+        .try_reserve_exact(max_huge_count)
+        .map_err(|_| SyscallError::ENOMEM)?;
 
     // Bound each PT_LOCK (IF=0) hold in mprotect Path C to 2 MiB (512 pages)
     // and cond_resched() between chunks while `MprotectPteReservation` pins the VMA.
-    const MPROTECT_HOLD_CHUNK_BYTES: usize = 512 * 0x1000; // 2 MiB
     let mut chunk_off = 0usize;
     let mut touched_any_pte = false;
+    let mut had_huge_flush = false;
     while chunk_off < len_aligned {
-        let chunk_end = (chunk_off + MPROTECT_HOLD_CHUNK_BYTES).min(len_aligned);
+        let chunk_start_va = addr + chunk_off;
+        // Align chunk end to the next 2 MiB boundary so wholly-covered interior
+        // 2 MiB huge pages never straddle a chunk boundary.
+        let next_2m =
+            (chunk_start_va & !(mm::HUGE_PAGE_2M_SIZE - 1)).saturating_add(mm::HUGE_PAGE_2M_SIZE);
+        let chunk_end = (chunk_off + (next_2m - chunk_start_va)).min(len_aligned);
         let chunk_res: Result<(), SyscallError> = unsafe {
             with_current_manager(VirtAddr::new(0), |manager| -> Result<(), SyscallError> {
-                for offset in (chunk_off..chunk_end).step_by(0x1000) {
-                    let vaddr = VirtAddr::new((addr + offset) as u64);
+                use mm::page_table::UserLeafEntry;
+                let mut offset = chunk_off;
+                while offset < chunk_end {
+                    let va_usize = addr + offset;
+                    let vaddr = VirtAddr::new(va_usize as u64);
+                    let remaining = chunk_end - offset;
+                    if let Some(UserLeafEntry::Huge2M {
+                        flags: current_flags,
+                        ..
+                    }) = manager.inspect_user_leaf(vaddr)
+                    {
+                        if (va_usize & (mm::HUGE_PAGE_2M_SIZE - 1)) == 0
+                            && remaining >= mm::HUGE_PAGE_2M_SIZE
+                        {
+                            let new_flags = reconcile_cow_mprotect_flags(current_flags, flags);
+                            if previous_huge_flags.len() >= previous_huge_flags.capacity() {
+                                for &(rb_va, rb_flags) in previous_huge_flags.iter().rev() {
+                                    let _ = manager
+                                        .update_user_huge_2m_flags_no_flush(rb_va, |_| {
+                                            Some(rb_flags)
+                                        });
+                                }
+                                for &(rollback_page, rollback_flags) in
+                                    previous_pte_flags.as_slice().iter().rev()
+                                {
+                                    let _ = manager.update_flags(rollback_page, rollback_flags);
+                                }
+                                mm::flush_current_as_all();
+                                return Err(SyscallError::ENOMEM);
+                            }
+                            previous_huge_flags.push((vaddr, current_flags));
+                            if manager
+                                .update_user_huge_2m_flags_no_flush(vaddr, |_| Some(new_flags))
+                                .is_err()
+                            {
+                                for &(rb_va, rb_flags) in previous_huge_flags.iter().rev() {
+                                    let _ = manager
+                                        .update_user_huge_2m_flags_no_flush(rb_va, |_| {
+                                            Some(rb_flags)
+                                        });
+                                }
+                                for &(rollback_page, rollback_flags) in
+                                    previous_pte_flags.as_slice().iter().rev()
+                                {
+                                    let _ = manager.update_flags(rollback_page, rollback_flags);
+                                }
+                                mm::flush_current_as_all();
+                                return Err(SyscallError::EFAULT);
+                            }
+                            touched_any_pte = true;
+                            had_huge_flush = true;
+                            offset += mm::HUGE_PAGE_2M_SIZE;
+                            continue;
+                        } else {
+                            // Defensive fallback: boundary pre-split should have
+                            // already split any partial 2 MiB huge page.
+                            for &(rb_va, rb_flags) in previous_huge_flags.iter().rev() {
+                                let _ = manager
+                                    .update_user_huge_2m_flags_no_flush(rb_va, |_| Some(rb_flags));
+                            }
+                            for &(rollback_page, rollback_flags) in
+                                previous_pte_flags.as_slice().iter().rev()
+                            {
+                                let _ = manager.update_flags(rollback_page, rollback_flags);
+                            }
+                            mm::flush_current_as_all();
+                            return Err(SyscallError::EAGAIN);
+                        }
+                    }
+
                     let page = Page::containing_address(vaddr);
                     let Some((_phys, current_flags)) = manager.translate_with_flags(vaddr) else {
+                        offset += 0x1000;
                         continue;
                     };
                     previous_pte_flags.push((page, current_flags));
                     let new_flags = reconcile_cow_mprotect_flags(current_flags, flags);
                     if manager.update_flags(page, new_flags).is_err() {
-                        // Restore every page already touched before releasing the
-                        // VMA claim. Capacity was reserved up front, so rollback
-                        // itself cannot allocate or fail for lack of bookkeeping.
+                        for &(rb_va, rb_flags) in previous_huge_flags.iter().rev() {
+                            let _ = manager
+                                .update_user_huge_2m_flags_no_flush(rb_va, |_| Some(rb_flags));
+                        }
                         for &(rollback_page, rollback_flags) in
                             previous_pte_flags.as_slice().iter().rev()
                         {
@@ -7574,6 +7829,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                         return Err(SyscallError::EFAULT);
                     }
                     touched_any_pte = true;
+                    offset += 0x1000;
                 }
                 Ok(())
             })
@@ -7586,8 +7842,18 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
     }
 
     // 刷新 TLB（仅在至少修改了一个存在页表项时才刷新）
-    if touched_any_pte {
-        mm::flush_current_as_range(VirtAddr::new(addr as u64), len_aligned);
+    if touched_any_pte || had_huge_flush {
+        if had_huge_flush {
+            let mask = mm::HUGE_PAGE_2M_SIZE - 1;
+            let flush_start = addr & !mask;
+            let flush_end = (addr + len_aligned + mask) & !mask;
+            mm::flush_current_as_range(
+                VirtAddr::new(flush_start as u64),
+                flush_end.saturating_sub(flush_start),
+            );
+        } else {
+            mm::flush_current_as_range(VirtAddr::new(addr as u64), len_aligned);
+        }
     }
 
     // Update mmap_regions protection display bits to match the
@@ -8279,6 +8545,20 @@ pub(super) fn sys_mremap(
             } else {
                 (0, 0)
             };
+            // If the source or shrunk tail contains any 2 MiB huge pages, split
+            // them to 4 KiB PTEs before staging the mremap hold so relocation
+            // and source unmapping both operate uniformly on 4 KiB leaves.
+            if removed_len != 0 {
+                if let Err(error) =
+                    split_huge_pages_in_range(&process, &mm_arc, removed_start, removed_len)
+                {
+                    populator.rollback_all();
+                    let failed = populator.into_failure(crate::populate::PopulateError::NoMemory(
+                        crate::populate::PopulateStage::MapPage,
+                    ));
+                    break 'phase2 Err((error, failed));
+                }
+            }
             // The relocation's tables are recorded with the tail's, and any it
             // prunes are carried with them. R192-RES-2a: they, their record
             // slots and the prune lists are all taken before the hold.
@@ -8702,6 +8982,7 @@ pub(super) fn sys_mremap(
                     SyscallError::ENOMEM
                 })?;
             mm.mmap_regions.remove(&tx.old_base);
+            mm.clear_huge_policy_range(tx.old_base, tx.old_base.saturating_add(tx.old_len));
         } else {
             mm.mmap_regions
                 .try_insert(tx.old_base, committed)
@@ -8712,6 +8993,12 @@ pub(super) fn sys_mremap(
                 })?;
             if tx.reserved_base != 0 {
                 mm.mmap_regions.remove(&tx.reserved_base);
+            }
+            if tx.new_len < tx.old_len {
+                mm.clear_huge_policy_range(
+                    tx.old_base.saturating_add(tx.new_len),
+                    tx.old_base.saturating_add(tx.old_len),
+                );
             }
         }
         if cleared_mlock_on_grow {
@@ -9033,10 +9320,382 @@ fn split_mmap_boundaries(
     Ok(())
 }
 
+/// Record and forced-charge page-table frames allocated while splitting a 2 MiB
+/// huge page into 512 4 KiB PTEs. Runs strictly outside `PT_LOCK` under the
+/// canonical `Process -> MmState -> cgroup` lock order.
+fn charge_process_split_pts(
+    process: &ProcessArc,
+    mm_arc: &Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>,
+    pt_frames: &[x86_64::structures::paging::PhysFrame],
+) {
+    if pt_frames.is_empty() {
+        return;
+    }
+    let pt_bytes = (pt_frames.len() as u64).saturating_mul(0x1000);
+    let proc = process.lock();
+    let mut mm = mm_arc.lock();
+    mm.record_pt_charge(pt_frames);
+    cgroup::charge_memory_forced(proc.cgroup_id, pt_bytes);
+}
+
+/// Convenience wrapper for split-PT charging when the caller does not already
+/// hold `ProcessArc` (e.g. `unmap_vma_pt_range`).
+fn charge_current_process_split_pts(pt_frames: &[x86_64::structures::paging::PhysFrame]) {
+    if pt_frames.is_empty() {
+        return;
+    }
+    if let Some(pid) = current_pid() {
+        if let Some(process) = get_process(pid) {
+            let mm_arc = {
+                let proc = process.lock();
+                Arc::clone(&proc.mm)
+            };
+            charge_process_split_pts(&process, &mm_arc, pt_frames);
+        }
+    }
+}
+
+/// Single-slot pre-allocated frame allocator used to split a 2 MiB PDE into a
+/// 4 KiB PT under `PT_LOCK` without ever invoking the buddy allocator while
+/// holding `PT_LOCK` (`IF=0`).
+struct SinglePreallocFrame {
+    slot: Option<x86_64::structures::paging::PhysFrame<x86_64::structures::paging::Size4KiB>>,
+}
+
+unsafe impl x86_64::structures::paging::FrameAllocator<x86_64::structures::paging::Size4KiB>
+    for SinglePreallocFrame
+{
+    fn allocate_frame(
+        &mut self,
+    ) -> Option<x86_64::structures::paging::PhysFrame<x86_64::structures::paging::Size4KiB>> {
+        self.slot.take()
+    }
+}
+
+/// Split one 2 MiB huge page at `va_2m` (2 MiB aligned) if currently resident
+/// as a user 2 MiB PDE. Allocates the replacement PT frame OUTSIDE `PT_LOCK` so
+/// buddy/reclaim never executes with `IF=0` / `PT_LOCK` held.
+fn split_single_2m_huge_page(
+    va_2m: usize,
+) -> Result<
+    Option<x86_64::structures::paging::PhysFrame<x86_64::structures::paging::Size4KiB>>,
+    SyscallError,
+> {
+    use mm::page_table::{with_current_manager, UserLeafEntry};
+    use x86_64::VirtAddr;
+
+    // Fast check under PT_LOCK before allocating a PT frame.
+    let is_huge = unsafe {
+        with_current_manager(VirtAddr::new(0), |manager| {
+            matches!(
+                manager.inspect_user_leaf(VirtAddr::new(va_2m as u64)),
+                Some(UserLeafEntry::Huge2M { .. })
+            )
+        })
+    };
+    if !is_huge {
+        return Ok(None);
+    }
+
+    // Allocate the 4 KiB PT frame strictly OUTSIDE PT_LOCK (`IF=1`).
+    let prealloc_frame =
+        mm::buddy_allocator::alloc_physical_pages(1).ok_or(SyscallError::ENOMEM)?;
+    let mut single = SinglePreallocFrame {
+        slot: Some(prealloc_frame),
+    };
+    let split_res = unsafe {
+        with_current_manager(VirtAddr::new(0), |manager| {
+            let r = manager.split_user_2m_to_4k_no_flush(VirtAddr::new(va_2m as u64), &mut single);
+            if let Ok(Some(_)) = r {
+                mm::flush_current_as_range(VirtAddr::new(va_2m as u64), mm::HUGE_PAGE_2M_SIZE);
+            }
+            r
+        })
+    };
+    if let Some(unused) = single.slot.take() {
+        mm::buddy_allocator::free_physical_pages_batch(&[unused]);
+    }
+    split_res.map_err(|_| SyscallError::ENOMEM)
+}
+
+/// Split ONLY the at-most-two partial boundary 2 MiB huge pages overlapping
+/// `[start, start + len)` (interior 2 MiB huge pages wholly covered by the
+/// range are left intact). Charges any newly allocated split PT frames.
+fn split_partial_boundary_huge_pages(
+    process: &ProcessArc,
+    mm_arc: &Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>,
+    start: usize,
+    len: usize,
+) -> Result<(), SyscallError> {
+    use x86_64::structures::paging::PhysFrame;
+
+    if len == 0 {
+        return Ok(());
+    }
+    let Some(end) = start.checked_add(len) else {
+        return Err(SyscallError::ENOMEM);
+    };
+    let mask = mm::HUGE_PAGE_2M_SIZE - 1;
+    let first_2m = start & !mask;
+    let last_2m = (end - 1) & !mask;
+    let mut boundaries = [None; 2];
+    let mut bcount = 0usize;
+    if (start & mask) != 0 || end < first_2m.saturating_add(mm::HUGE_PAGE_2M_SIZE) {
+        boundaries[bcount] = Some(first_2m);
+        bcount += 1;
+    }
+    if last_2m != first_2m && (end & mask) != 0 {
+        boundaries[bcount] = Some(last_2m);
+        bcount += 1;
+    }
+    let mut split_pts = [PhysFrame::containing_address(x86_64::PhysAddr::new(0)); 2];
+    let mut split_count = 0usize;
+    for b_va in boundaries.iter().take(bcount).flatten() {
+        match split_single_2m_huge_page(*b_va) {
+            Ok(Some(pt_frame)) => {
+                split_pts[split_count] = pt_frame;
+                split_count += 1;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                if split_count > 0 {
+                    charge_process_split_pts(process, mm_arc, &split_pts[..split_count]);
+                }
+                return Err(e);
+            }
+        }
+    }
+    if split_count > 0 {
+        charge_process_split_pts(process, mm_arc, &split_pts[..split_count]);
+    }
+    Ok(())
+}
+
+/// Current-process variant of `split_partial_boundary_huge_pages` for helpers
+/// that do not carry `process`/`mm_arc` handles.
+fn split_partial_boundary_huge_pages_current(start: usize, len: usize) -> Result<(), SyscallError> {
+    use x86_64::structures::paging::PhysFrame;
+
+    if len == 0 {
+        return Ok(());
+    }
+    let Some(end) = start.checked_add(len) else {
+        return Err(SyscallError::ENOMEM);
+    };
+    let mask = mm::HUGE_PAGE_2M_SIZE - 1;
+    let first_2m = start & !mask;
+    let last_2m = (end - 1) & !mask;
+    let mut boundaries = [None; 2];
+    let mut bcount = 0usize;
+    if (start & mask) != 0 || end < first_2m.saturating_add(mm::HUGE_PAGE_2M_SIZE) {
+        boundaries[bcount] = Some(first_2m);
+        bcount += 1;
+    }
+    if last_2m != first_2m && (end & mask) != 0 {
+        boundaries[bcount] = Some(last_2m);
+        bcount += 1;
+    }
+    let mut split_pts = [PhysFrame::containing_address(x86_64::PhysAddr::new(0)); 2];
+    let mut split_count = 0usize;
+    for b_va in boundaries.iter().take(bcount).flatten() {
+        match split_single_2m_huge_page(*b_va) {
+            Ok(Some(pt_frame)) => {
+                split_pts[split_count] = pt_frame;
+                split_count += 1;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                if split_count > 0 {
+                    charge_current_process_split_pts(&split_pts[..split_count]);
+                }
+                return Err(e);
+            }
+        }
+    }
+    if split_count > 0 {
+        charge_current_process_split_pts(&split_pts[..split_count]);
+    }
+    Ok(())
+}
+
+/// Split any resident user 2 MiB huge pages overlapping `[start, start + len)`
+/// into 512 4 KiB PTEs, flushing each split 2 MiB range and charging all newly
+/// allocated PT frames outside `PT_LOCK`.
+fn split_huge_pages_in_range(
+    process: &ProcessArc,
+    mm_arc: &Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>,
+    start: usize,
+    len: usize,
+) -> Result<(), SyscallError> {
+    use x86_64::structures::paging::PhysFrame;
+
+    if len == 0 {
+        return Ok(());
+    }
+    let mask = mm::HUGE_PAGE_2M_SIZE - 1;
+    let first_2m = start & !mask;
+    let Some(end) = start.checked_add(len) else {
+        return Err(SyscallError::ENOMEM);
+    };
+    let span_count = ((end - 1) & !mask).saturating_sub(first_2m) / mm::HUGE_PAGE_2M_SIZE + 1;
+    let mut new_pts: vec::Vec<PhysFrame> = vec::Vec::new();
+    new_pts
+        .try_reserve_exact(span_count)
+        .map_err(|_| SyscallError::ENOMEM)?;
+
+    let mut cur = first_2m;
+    while cur < end {
+        match split_single_2m_huge_page(cur) {
+            Ok(Some(pt_frame)) => {
+                new_pts.push(pt_frame);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                if !new_pts.is_empty() {
+                    charge_process_split_pts(process, mm_arc, &new_pts);
+                }
+                return Err(e);
+            }
+        }
+        cur = match cur.checked_add(mm::HUGE_PAGE_2M_SIZE) {
+            Some(next) => next,
+            None => break,
+        };
+    }
+    if !new_pts.is_empty() {
+        charge_process_split_pts(process, mm_arc, &new_pts);
+    }
+    Ok(())
+}
+
+/// Eagerly allocate and map 2 MiB physically-aligned huge pages over `[base, base + length_aligned)`.
+///
+/// Pre-allocates both huge data spans and up to 2 intermediate page-table frames
+/// strictly OUTSIDE `PT_LOCK`, avoiding any buddy/reclaim call with `IF=0`.
+/// On allocation or mapping failure, unmaps all already-installed 2 MiB huge
+/// pages, prunes empty intermediate tables, and returns a `FailedPopulate` for
+/// exact PT-ledger rollback settlement.
+fn populate_huge_2m_pages(
+    base: usize,
+    length_aligned: usize,
+    page_flags: PageTableFlags,
+) -> Result<vec::Vec<x86_64::structures::paging::PhysFrame>, FailedPopulate> {
+    use mm::page_table::with_current_manager;
+    use x86_64::structures::paging::{PhysFrame, Size4KiB};
+    use x86_64::VirtAddr;
+
+    let huge_count = length_aligned / mm::HUGE_PAGE_2M_SIZE;
+    let mut pt_frames: vec::Vec<PhysFrame<Size4KiB>> = vec::Vec::new();
+    if let Some(max_tables) = huge_count.checked_mul(2) {
+        if pt_frames.try_reserve_exact(max_tables).is_err() {
+            return Err(FailedPopulate::new(
+                crate::populate::PopulateError::NoMemory(crate::populate::PopulateStage::MapPage),
+                vec::Vec::new(),
+                pt_frames,
+            ));
+        }
+    } else {
+        return Err(FailedPopulate::new(
+            crate::populate::PopulateError::NoMemory(crate::populate::PopulateStage::MapPage),
+            vec::Vec::new(),
+            pt_frames,
+        ));
+    }
+
+    let mut mapped_bytes = 0usize;
+
+    while mapped_bytes < length_aligned {
+        let va_2m = base + mapped_bytes;
+        let huge_frame = match mm::buddy_allocator::alloc_2m_huge_frame_as_order0() {
+            Ok(f) => f,
+            Err(_) => {
+                let rollback_tables = if mapped_bytes > 0 {
+                    unmap_vma_pt_range(base, mapped_bytes, true)
+                        .map(|(_, t)| t)
+                        .unwrap_or_default()
+                } else {
+                    vec::Vec::new()
+                };
+                return Err(FailedPopulate::new(
+                    crate::populate::PopulateError::NoMemory(
+                        crate::populate::PopulateStage::DataFrame,
+                    ),
+                    rollback_tables,
+                    pt_frames,
+                ));
+            }
+        };
+
+        // Pre-allocate up to 2 intermediate table frames OUTSIDE PT_LOCK.
+        let mut table_pool: [Option<PhysFrame<Size4KiB>>; 2] = [None; 2];
+        for slot in table_pool.iter_mut() {
+            if let Some(frame) = mm::buddy_allocator::alloc_physical_pages(1) {
+                *slot = Some(frame);
+            } else {
+                break;
+            }
+        }
+        let mut used_tables: [Option<PhysFrame<Size4KiB>>; 2] = [None; 2];
+
+        let map_res = unsafe {
+            with_current_manager(VirtAddr::new(0), |manager| {
+                manager.map_user_huge_2m_no_flush(
+                    VirtAddr::new(va_2m as u64),
+                    huge_frame,
+                    page_flags,
+                    &mut table_pool,
+                    &mut used_tables,
+                )
+            })
+        };
+
+        // Return any unused pre-allocated table frames OUTSIDE PT_LOCK.
+        for slot in table_pool.iter_mut() {
+            if let Some(unused) = slot.take() {
+                mm::buddy_allocator::free_physical_pages_batch(&[unused]);
+            }
+        }
+
+        match map_res {
+            Ok((_pml4_mod, used_count)) => {
+                for frame in used_tables.iter().take(used_count).flatten() {
+                    pt_frames.push(*frame);
+                }
+                mapped_bytes += mm::HUGE_PAGE_2M_SIZE;
+                if mapped_bytes < length_aligned {
+                    crate::scheduler_hook::cond_resched();
+                }
+            }
+            Err(_) => {
+                unsafe { crate::fork::free_prezeroed_2m_huge_span(huge_frame) };
+                let rollback_tables = if mapped_bytes > 0 {
+                    unmap_vma_pt_range(base, mapped_bytes, true)
+                        .map(|(_, t)| t)
+                        .unwrap_or_default()
+                } else {
+                    vec::Vec::new()
+                };
+                return Err(FailedPopulate::new(
+                    crate::populate::PopulateError::NoMemory(
+                        crate::populate::PopulateStage::MapPage,
+                    ),
+                    rollback_tables,
+                    pt_frames,
+                ));
+            }
+        }
+    }
+
+    Ok(pt_frames)
+}
+
 /// Unmap all present leaves in `[base, base + len)`, perform cross-CPU TLB
 /// shootdown BEFORE releasing `PAGE_REF_COUNT`, and batch-free last-reference
 /// data frames outside `PT_LOCK`. Optionally prunes empty intermediate PT/PD
 /// tables (caller must reconcile and free reclaimed table frames after Phase 3).
+///
+/// Pre-splits at most two partial boundary 2 MiB huge pages BEFORE clearing
+/// any leaf so mid-unmap OOM cannot leak frames or skip TLB shootdowns.
 fn unmap_vma_pt_range(
     base: usize,
     len: usize,
@@ -9047,8 +9706,9 @@ fn unmap_vma_pt_range(
     use x86_64::structures::paging::PhysFrame;
     use x86_64::{PhysAddr, VirtAddr};
 
+    split_partial_boundary_huge_pages_current(base, len)?;
+
     const UNMAP_INLINE_CAP: usize = crate::populate::POPULATE_CHUNK_PAGES;
-    const UNMAP_HOLD_CHUNK_BYTES: usize = 512 * 0x1000; // 2 MiB
     struct UnmappedBuf {
         inline: [PhysFrame; UNMAP_INLINE_CAP],
         inline_len: usize,
@@ -9059,8 +9719,12 @@ fn unmap_vma_pt_range(
     let mut total_removed_leaves = 0usize;
     let mut chunk_off = 0usize;
     while chunk_off < len {
-        let chunk_len = (len - chunk_off).min(UNMAP_HOLD_CHUNK_BYTES);
         let chunk_base = base + chunk_off;
+        // Align chunk end to the next 2 MiB boundary so wholly-covered interior
+        // 2 MiB huge pages are never skipped by `unmap_user_range_no_flush`.
+        let next_2m =
+            (chunk_base & !(mm::HUGE_PAGE_2M_SIZE - 1)).saturating_add(mm::HUGE_PAGE_2M_SIZE);
+        let chunk_len = (len - chunk_off).min(next_2m - chunk_base);
 
         let (unmapped, chunk_tables, chunk_removed) = unsafe {
             with_current_manager(
@@ -9279,6 +9943,7 @@ fn evict_map_fixed_overlaps(
         let mut fast_removed_files: vec::Vec<crate::process::FileMmapRegion> = vec::Vec::new();
         for &(rb, rlen, rflags) in &fast_remove {
             if mm.mmap_regions.remove(&rb).is_some() {
+                mm.clear_huge_policy_range(rb, rb.saturating_add(rlen));
                 if (rflags & MMAP_REGION_FLAG_FILE) != 0 {
                     if let Some(fr) = mm.file_regions.remove(&rb) {
                         let _ = fast_removed_files.try_reserve(1);
@@ -9313,13 +9978,31 @@ fn evict_map_fixed_overlaps(
     };
     drop(fast_removed_files);
 
-    for (vma_base, vma_len, vma_flags) in live_unmap {
-        let (removed_leaf_count, mut table_frames) = unmap_vma_pt_range(vma_base, vma_len, true)?;
+    for idx in 0..live_unmap.len() {
+        let (vma_base, vma_len, vma_flags) = live_unmap[idx];
+        let (removed_leaf_count, mut table_frames) =
+            match unmap_vma_pt_range(vma_base, vma_len, true) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    // Pre-split failed before any leaves of this or subsequent VMAs were cleared;
+                    // clear PENDING_UNMAP on every remaining claimed VMA so none wedge.
+                    let mut mm = mm_arc.lock();
+                    for &(rb, rlen, rflags) in &live_unmap[idx..] {
+                        if let Some(slot) = mm.mmap_regions.get_mut(&rb) {
+                            *slot = MmapEntry::from_len_flags(rlen, rflags);
+                        }
+                    }
+                    return Err(e);
+                }
+            };
         let (shared_region, file_region) = {
             let proc = process.lock();
             let mut mm = mm_arc.lock();
             let cgroup_id = proc.cgroup_id;
             let was_present = mm.mmap_regions.remove(&vma_base).is_some();
+            if was_present {
+                mm.clear_huge_policy_range(vma_base, vma_base.saturating_add(vma_len));
+            }
             let shared_region = if (vma_flags & MMAP_REGION_FLAG_SHARED) != 0 {
                 mm.shared_regions.remove(&vma_base)
             } else {
@@ -9556,6 +10239,9 @@ pub(super) fn sys_madvise_on_cpu(
             if !mm.sealed_ranges.is_empty() && mm.is_range_sealed(addr, end) {
                 return Some(Err(SyscallError::EPERM));
             }
+            if mm.range_has_huge_policy(addr, end) {
+                return None;
+            }
             let entry = *mm.mmap_regions.get(&addr)?;
             if mmap_region_len(entry) != 0x1000
                 || entry.is_shared()
@@ -9647,6 +10333,20 @@ pub(super) fn sys_madvise_on_cpu(
             check_vma(re)?;
         }
 
+        if advice == MADV_HUGEPAGE {
+            mm.set_huge_policy(addr, end, crate::process::HUGE_POLICY_THP)?;
+            return Ok(0);
+        }
+        if advice == MADV_NOHUGEPAGE {
+            drop(mm);
+            drop(proc);
+            // Split resident 2 MiB huge pages FIRST so an OOM failure never leaves
+            // `HUGE_POLICY_NOHUGE` recorded while a 2 MiB PDE stays resident.
+            split_huge_pages_in_range(&process, &mm_arc, addr, len_aligned)?;
+            let mut mm = mm_arc.lock();
+            mm.set_huge_policy(addr, end, crate::process::HUGE_POLICY_NOHUGE)?;
+            return Ok(0);
+        }
         if advice != MADV_DONTNEED {
             return Ok(0);
         }
@@ -9765,7 +10465,9 @@ pub(super) fn sys_madvise_on_cpu(
         (mm_arc, targets)
     };
 
-    for (vma_base, vma_len, clip_start, clip_len, old_flags, opt_file) in dontneed_targets {
+    for idx in 0..dontneed_targets.len() {
+        let (vma_base, vma_len, clip_start, clip_len, old_flags, opt_file) =
+            dontneed_targets[idx].clone();
         if let Some(fr) = opt_file {
             // `MADV_DONTNEED` on a `MAP_PRIVATE` file-backed VMA discards
             // private modifications and reloads the underlying file's bytes.
@@ -9798,13 +10500,29 @@ pub(super) fn sys_madvise_on_cpu(
                     mm.record_pt_charge(&pt_frames);
                 }
             } else if let Err(err) = reload_res {
+                for &(rem_base, _, _, _, _, _) in &dontneed_targets[idx + 1..] {
+                    if let Some(slot) = mm.mmap_regions.get_mut(&rem_base) {
+                        slot.clear_pending_mprotect();
+                    }
+                }
                 return Err(err);
             }
             continue;
         }
         // Keep intermediate PT tables charged in the ledger (M2-1 SLICE-4e):
         // the next zero-fill fault reuses them without PT churn.
-        let (removed_leaf_count, _tables) = unmap_vma_pt_range(clip_start, clip_len, false)?;
+        let (removed_leaf_count, _tables) = match unmap_vma_pt_range(clip_start, clip_len, false) {
+            Ok(pair) => pair,
+            Err(err) => {
+                let mut mm = mm_arc.lock();
+                for &(rem_base, _, _, _, _, _) in &dontneed_targets[idx..] {
+                    if let Some(slot) = mm.mmap_regions.get_mut(&rem_base) {
+                        slot.clear_pending_mprotect();
+                    }
+                }
+                return Err(err);
+            }
+        };
         let _proc = process.lock();
         let mut mm = mm_arc.lock();
         if let Some(slot) = mm.mmap_regions.get_mut(&vma_base) {
@@ -10048,16 +10766,7 @@ pub(super) fn sys_mincore_fast_on_cpu(
             mm::page_table::with_user_root_manager(root_phys, |mgr| -> Result<(), SyscallError> {
                 for (i, slot) in chunk_buf.iter_mut().take(pages).enumerate() {
                     let va = addr + (i << 12);
-                    let page = x86_64::structures::paging::Page::containing_address(
-                        x86_64::VirtAddr::new(va as u64),
-                    );
-                    let present_user = matches!(
-                        mgr.lookup_present_leaf_mut(page),
-                        Ok(leaf)
-                            if leaf.flags().contains(
-                                PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE
-                            )
-                    );
+                    let present_user = mgr.is_user_page_resident(x86_64::VirtAddr::new(va as u64));
                     if present_user {
                         *slot = 1;
                     } else {
@@ -10153,16 +10862,7 @@ pub(super) fn sys_mincore(addr: usize, length: usize, vec: *mut u8) -> SyscallRe
             mm::page_table::with_user_root_manager(root_phys, |mgr| -> Result<(), SyscallError> {
                 for i in 0..pages {
                     let va = addr + (i << 12);
-                    let page = x86_64::structures::paging::Page::containing_address(
-                        x86_64::VirtAddr::new(va as u64),
-                    );
-                    let present_user = matches!(
-                        mgr.lookup_present_leaf_mut(page),
-                        Ok(leaf)
-                            if leaf.flags().contains(
-                                PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE
-                            )
-                    );
+                    let present_user = mgr.is_user_page_resident(x86_64::VirtAddr::new(va as u64));
                     if !present_user && !page_covered_by_mm(&mm, va) {
                         return Err(SyscallError::ENOMEM);
                     }
@@ -10193,19 +10893,8 @@ pub(super) fn sys_mincore(addr: usize, length: usize, vec: *mut u8) -> SyscallRe
                 mm::page_table::with_user_root_manager(root_phys, |mgr| {
                     for (i, slot) in chunk_buf.iter_mut().take(chunk).enumerate() {
                         let va = addr + ((page_idx + i) << 12);
-                        let page = x86_64::structures::paging::Page::containing_address(
-                            x86_64::VirtAddr::new(va as u64),
-                        );
-                        *slot = match mgr.lookup_present_leaf_mut(page) {
-                            Ok(leaf)
-                                if leaf.flags().contains(
-                                    PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE,
-                                ) =>
-                            {
-                                1
-                            }
-                            _ => 0,
-                        };
+                        *slot =
+                            u8::from(mgr.is_user_page_resident(x86_64::VirtAddr::new(va as u64)));
                     }
                 })
             };

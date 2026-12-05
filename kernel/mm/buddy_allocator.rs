@@ -18,6 +18,13 @@ const ORDER_COUNT: usize = 11;
 pub const MAX_BUDDY_ZONES: usize = 8;
 /// 页面大小（4KB）
 const PAGE_SIZE: usize = 4096;
+/// Buddy order for a 2 MiB huge page (2^9 * 4 KiB = 2 MiB).
+pub const HUGE_PAGE_2M_ORDER: usize = 9;
+/// Number of 4 KiB subpages in a 2 MiB huge page.
+pub const HUGE_PAGE_2M_PAGES: usize = 1usize << HUGE_PAGE_2M_ORDER;
+/// Size of a 2 MiB huge page in bytes.
+pub const HUGE_PAGE_2M_SIZE: usize = HUGE_PAGE_2M_PAGES * PAGE_SIZE;
+const HUGE_PAGE_2M_MASK: u64 = (HUGE_PAGE_2M_SIZE as u64) - 1;
 
 const PAGE_FREE: u8 = 0;
 const PAGE_ALLOC_START_BASE: u8 = 1;
@@ -1036,6 +1043,60 @@ impl BuddyAllocator {
         Ok((count, zeroed_mask))
     }
 
+    /// Allocate a physically 2 MiB-aligned contiguous span of 512 4 KiB frames
+    /// and convert all 512 subpages to independent `PAGE_ALLOC_ORDER0` ownership.
+    ///
+    /// Marking every subpage as order-0 lets any later 2 MiB -> 4 KiB page-table
+    /// split, CoW copy, partial `munmap`, or per-subpage free work seamlessly
+    /// through the standard order-0 path without `OrderMismatch` errors.
+    pub fn try_alloc_2m_huge_as_order0(&mut self) -> Result<(PhysFrame, bool), AllocError> {
+        if self.base_addr.as_u64() & HUGE_PAGE_2M_MASK == 0 {
+            let (frame, was_zeroed) = self.try_alloc_pages_internal(HUGE_PAGE_2M_ORDER)?;
+            let block_idx = ((frame.start_address().as_u64() - self.base_addr.as_u64())
+                / PAGE_SIZE as u64) as usize;
+            for index in block_idx..block_idx + HUGE_PAGE_2M_PAGES {
+                self.page_state.store(index, PAGE_ALLOC_ORDER0);
+            }
+            debug_assert_eq!(frame.start_address().as_u64() & HUGE_PAGE_2M_MASK, 0);
+            return Ok((frame, was_zeroed));
+        }
+
+        // Unaligned zone base fallback: allocate order-10 (4 MiB = 1024 pages),
+        // locate the guaranteed 2 MiB-aligned 512-page subwindow inside it,
+        // convert all 1024 pages to order-0, and return the prefix and suffix
+        // subpages to the buddy allocator so buddies coalesce naturally.
+        let (frame, was_zeroed) = self.try_alloc_pages_internal(HUGE_PAGE_2M_ORDER + 1)?;
+        let raw_phys = frame.start_address().as_u64();
+        let raw_idx = ((raw_phys - self.base_addr.as_u64()) / PAGE_SIZE as u64) as usize;
+        let total_pages = HUGE_PAGE_2M_PAGES * 2;
+        for index in raw_idx..raw_idx + total_pages {
+            self.page_state.store(index, PAGE_ALLOC_ORDER0);
+        }
+
+        let aligned_phys = (raw_phys + HUGE_PAGE_2M_MASK) & !HUGE_PAGE_2M_MASK;
+        let aligned_end = aligned_phys + HUGE_PAGE_2M_SIZE as u64;
+        let raw_end = raw_phys + (total_pages * PAGE_SIZE) as u64;
+        debug_assert!(aligned_phys >= raw_phys && aligned_end <= raw_end);
+
+        let mut cur = raw_phys;
+        while cur < aligned_phys {
+            let subframe = PhysFrame::containing_address(PhysAddr::new(cur));
+            let _ = self.try_free_pages_internal(subframe, 0, false);
+            cur += PAGE_SIZE as u64;
+        }
+        cur = aligned_end;
+        while cur < raw_end {
+            let subframe = PhysFrame::containing_address(PhysAddr::new(cur));
+            let _ = self.try_free_pages_internal(subframe, 0, false);
+            cur += PAGE_SIZE as u64;
+        }
+
+        Ok((
+            PhysFrame::containing_address(PhysAddr::new(aligned_phys)),
+            was_zeroed,
+        ))
+    }
+
     /// 释放内存块
     ///
     /// # Arguments
@@ -1503,6 +1564,24 @@ fn scrub_frame_phys(frame: PhysFrame) {
     }
 }
 
+/// Zero all 2 MiB of a freshly allocated contiguous 512-frame huge-page span.
+#[inline]
+fn scrub_2m_huge_frame_phys(frame: PhysFrame) {
+    #[cfg(not(feature = "host_harness"))]
+    {
+        let virt = crate::page_table::phys_to_virt(frame.start_address());
+        // SAFETY: caller holds exclusive ownership of all 512 contiguous order-0
+        // frames starting at `frame`, which lie inside the high-half direct map.
+        unsafe {
+            core::ptr::write_bytes(virt.as_mut_ptr::<u8>(), 0, HUGE_PAGE_2M_SIZE);
+        }
+    }
+    #[cfg(feature = "host_harness")]
+    {
+        let _ = frame;
+    }
+}
+
 #[inline]
 fn debug_assert_frame_zeroed_phys(frame: PhysFrame) {
     #[cfg(all(debug_assertions, not(feature = "host_harness")))]
@@ -1746,6 +1825,33 @@ impl BuddyZoneSet {
             };
             match z.try_alloc_pages(order) {
                 Ok(frame) => return Ok(frame),
+                Err(AllocError::Exhausted) => {}
+                Err(err) => {
+                    last_err = err;
+                    if matches!(
+                        err,
+                        AllocError::MetadataCorrupt | AllocError::AllocatorPoisoned
+                    ) {
+                        self.mark_all_poisoned();
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    fn try_alloc_2m_huge_as_order0(&mut self) -> Result<(PhysFrame, bool), AllocError> {
+        if self.len == 0 {
+            return Err(AllocError::AllocatorUnavailable);
+        }
+        let mut last_err = AllocError::Exhausted;
+        for idx in (0..self.len).rev() {
+            let Some(z) = self.zones[idx].as_mut() else {
+                continue;
+            };
+            match z.try_alloc_2m_huge_as_order0() {
+                Ok(res) => return Ok(res),
                 Err(AllocError::Exhausted) => {}
                 Err(err) => {
                     last_err = err;
@@ -2892,6 +2998,109 @@ impl PcpBuddyPool {
         alloc_once()
     }
 
+    fn try_alloc_2m_huge_as_order0_with<F>(
+        &self,
+        cpu_limit: usize,
+        run_oom: bool,
+        scrub_2m: F,
+    ) -> Result<PhysFrame, AllocError>
+    where
+        F: Fn(PhysFrame),
+    {
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(AllocError::AllocatorPoisoned);
+        }
+        let alloc_once = || -> Result<(PhysFrame, bool), AllocError> {
+            let mut guard = self.buddy.lock();
+            let res = guard.try_alloc_2m_huge_as_order0();
+            self.sync_buddy_free_pages(&guard);
+            if matches!(
+                res,
+                Err(AllocError::MetadataCorrupt | AllocError::AllocatorPoisoned)
+            ) {
+                self.poisoned.store(true, Ordering::Release);
+            }
+            res
+        };
+
+        let finish = |(frame, was_zeroed): (PhysFrame, bool)| -> PhysFrame {
+            if !was_zeroed {
+                scrub_2m(frame);
+            }
+            frame
+        };
+
+        match alloc_once() {
+            Ok(pair) => return Ok(finish(pair)),
+            Err(AllocError::Exhausted) => {}
+            Err(err) => return Err(err),
+        }
+
+        // Drain all CPUs' PCP caches and transient caches to coalesce contiguous
+        // order-9/order-10 blocks before attempting reclaim.
+        for _ in 0..4 {
+            let pcp_reclaimed = self.drain_all_pcp(cpu_limit);
+            let transient = oom_killer::reclaim_transient_caches_nonblocking();
+            if pcp_reclaimed > 0 || transient.reclaimed_pages > 0 {
+                match alloc_once() {
+                    Ok(pair) => return Ok(finish(pair)),
+                    Err(AllocError::Exhausted) => {}
+                    Err(err) => return Err(err),
+                }
+            } else if !transient.busy {
+                break;
+            } else {
+                core::hint::spin_loop();
+            }
+        }
+
+        if !run_oom {
+            return Err(AllocError::Exhausted);
+        }
+
+        let reclaimed =
+            invoke_low_watermark_reclaim(HUGE_PAGE_2M_PAGES.max(LOW_WATERMARK_RECLAIM_BATCH));
+        if reclaimed > 0 {
+            let _ = self.drain_all_pcp(cpu_limit);
+            match alloc_once() {
+                Ok(pair) => return Ok(finish(pair)),
+                Err(AllocError::Exhausted) => {}
+                Err(err) => return Err(err),
+            }
+        }
+
+        Err(AllocError::Exhausted)
+    }
+
+    fn try_alloc_2m_huge_as_order0_nonblocking_with<F>(
+        &self,
+        scrub_2m: F,
+    ) -> Result<PhysFrame, AllocError>
+    where
+        F: Fn(PhysFrame),
+    {
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(AllocError::AllocatorPoisoned);
+        }
+        let Some(mut guard) = self.buddy.try_lock() else {
+            return Err(AllocError::Busy);
+        };
+        let res = guard.try_alloc_2m_huge_as_order0();
+        self.sync_buddy_free_pages(&guard);
+        if matches!(
+            res,
+            Err(AllocError::MetadataCorrupt | AllocError::AllocatorPoisoned)
+        ) {
+            self.poisoned.store(true, Ordering::Release);
+        }
+        drop(guard);
+        let (frame, was_zeroed) = res?;
+        if !was_zeroed {
+            scrub_2m(frame);
+        }
+        Ok(frame)
+    }
+
     fn try_alloc_below_with(
         &self,
         order: usize,
@@ -3473,6 +3682,11 @@ fn invoke_low_watermark_reclaim(target_pages: usize) -> usize {
     }
     #[cfg(not(feature = "host_harness"))]
     {
+        if !x86_64::instructions::interrupts::are_enabled()
+            || crate::page_table::pt_lock_held_by_current_cpu()
+        {
+            return 0;
+        }
         let cpu = cpu_local::current_cpu();
         if cpu.in_irq() || cpu.in_soft_progress() {
             return 0;
@@ -3692,6 +3906,24 @@ pub fn alloc_physical_pages_batch_best_effort(out: &mut [PhysFrame]) -> usize {
 /// zero memset; refills a batch via `buddy.try_lock()` on miss.
 pub fn try_alloc_zeroed_order0_nonblocking() -> Result<PhysFrame, AllocError> {
     GLOBAL_BUDDY.try_alloc_zeroed_order0_nonblocking_with(current_pcp_cpu_id(), scrub_frame_phys)
+}
+
+/// Allocate a physically 2 MiB-aligned, zeroed 512-page span whose subpages are
+/// owned as independent order-0 frames (safe for subsequent 2 MiB -> 4 KiB
+/// split, CoW, and partial `munmap`).
+pub fn alloc_2m_huge_frame_as_order0() -> Result<PhysFrame, AllocError> {
+    GLOBAL_BUDDY.try_alloc_2m_huge_as_order0_with(
+        cpu_local::max_cpus(),
+        true,
+        scrub_2m_huge_frame_phys,
+    )
+}
+
+/// Non-blocking 2 MiB huge-page allocation safe for `#PF` demand-fault paths.
+/// Returns `Err(AllocError::Busy)` if the buddy lock is contended and
+/// `Err(AllocError::Exhausted)` if no contiguous 2 MiB span is available.
+pub fn try_alloc_2m_huge_frame_as_order0_nonblocking() -> Result<PhysFrame, AllocError> {
+    GLOBAL_BUDDY.try_alloc_2m_huge_as_order0_nonblocking_with(scrub_2m_huge_frame_phys)
 }
 
 /// Return an untouched, still-zeroed order-0 frame obtained from
@@ -4831,5 +5063,68 @@ mod tests {
         assert!(after.invocations >= before.invocations + 1);
         assert!(after.pages_reclaimed >= before.pages_reclaimed + 16);
         LOW_WATERMARK_RECLAIM_HOOK.store(prev_hook, Ordering::Release);
+    }
+
+    #[test]
+    fn alloc_2m_huge_as_order0_aligned_and_subpage_free_coalesces() {
+        let base = PhysAddr::new(0x0040_0000); // 4 MiB (2 MiB aligned)
+        let size = 4 * 1024 * 1024; // 4 MiB = 1024 pages
+        let mut alloc = BuddyAllocator::new(base, size).expect("init aligned buddy");
+        let initial_free = alloc.stats().free_pages;
+
+        let (huge, _zeroed) = alloc
+            .try_alloc_2m_huge_as_order0()
+            .expect("allocate 2 MiB huge span");
+        assert_eq!(
+            huge.start_address().as_u64() & HUGE_PAGE_2M_MASK,
+            0,
+            "2 MiB huge frame must be physically 2 MiB aligned"
+        );
+        assert_eq!(alloc.stats().free_pages, initial_free - HUGE_PAGE_2M_PAGES);
+
+        // Every subpage must be independently freeable as order-0 without OrderMismatch.
+        let huge_phys = huge.start_address().as_u64();
+        for i in 0..HUGE_PAGE_2M_PAGES {
+            let sub = PhysFrame::containing_address(PhysAddr::new(huge_phys + (i as u64) * 4096));
+            alloc
+                .try_free_pages(sub, 0)
+                .expect("free huge subpage as order-0");
+        }
+        assert_eq!(alloc.stats().free_pages, initial_free);
+
+        // Coalescing must allow re-allocating a fresh 2 MiB huge span immediately.
+        let (huge2, _) = alloc
+            .try_alloc_2m_huge_as_order0()
+            .expect("re-allocate coalesced 2 MiB huge span");
+        assert_eq!(huge2.start_address().as_u64() & HUGE_PAGE_2M_MASK, 0);
+    }
+
+    #[test]
+    fn alloc_2m_huge_as_order0_unaligned_zone_fallback() {
+        let base = PhysAddr::new(0x0010_1000); // 4 KiB aligned, NOT 2 MiB aligned
+        let size = 8 * 1024 * 1024; // 8 MiB = 2048 pages (contains order-10 block)
+        let mut alloc = BuddyAllocator::new(base, size).expect("init unaligned buddy");
+        let initial_free = alloc.stats().free_pages;
+
+        let (huge, _) = alloc
+            .try_alloc_2m_huge_as_order0()
+            .expect("order-10 fallback must find 2 MiB-aligned window");
+        let huge_phys = huge.start_address().as_u64();
+        assert_eq!(huge_phys & HUGE_PAGE_2M_MASK, 0);
+        assert!(huge_phys >= base.as_u64());
+        assert!(huge_phys + HUGE_PAGE_2M_SIZE as u64 <= base.as_u64() + size as u64);
+        assert_eq!(
+            alloc.stats().free_pages,
+            initial_free - HUGE_PAGE_2M_PAGES,
+            "prefix and suffix subpages must be returned to buddy"
+        );
+
+        for i in 0..HUGE_PAGE_2M_PAGES {
+            let sub = PhysFrame::containing_address(PhysAddr::new(huge_phys + (i as u64) * 4096));
+            alloc
+                .try_free_pages(sub, 0)
+                .expect("free unaligned-zone huge subpage as order-0");
+        }
+        assert_eq!(alloc.stats().free_pages, initial_free);
     }
 }

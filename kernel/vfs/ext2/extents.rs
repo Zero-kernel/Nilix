@@ -1,0 +1,2756 @@
+//! Ext4 extent-tree support (`EXT4_FEATURE_INCOMPAT_EXTENTS` / `EXT4_EXTENTS_FL`).
+//!
+//! Implements spec-compliant on-disk extent tree decoding, validation, multi-level
+//! lookup, mount-time ownership verification, ordered-data write allocation with
+//! contiguous coalescing and tree grow/split (depths 0..=5), unwritten-extent
+//! conversion, and full block + metadata reclamation on truncate and unlink.
+
+use super::*;
+
+pub(super) const EXT4_EXT_MAGIC: u16 = 0xF30A;
+pub(super) const EXT4_EXT_MAX_DEPTH: u16 = 5;
+pub(super) const EXT4_EXT_MAX_WRITTEN_LEN: u16 = 32_768;
+pub(super) const EXT4_EXT_ROOT_MAX_ENTRIES: u16 = 4;
+const EXT4_EXT_HEADER_SIZE: usize = 12;
+const EXT4_EXT_ENTRY_SIZE: usize = 12;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Ext4ExtentHeader {
+    pub magic: u16,
+    pub entries: u16,
+    pub max: u16,
+    pub depth: u16,
+    pub generation: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Ext4ExtentIdx {
+    pub logical: u32,
+    pub leaf_lo: u32,
+    pub leaf_hi: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Ext4Extent {
+    pub logical: u32,
+    pub raw_len: u16,
+    pub start_hi: u16,
+    pub start_lo: u32,
+}
+
+impl Ext4Extent {
+    #[inline]
+    pub fn is_unwritten(self) -> bool {
+        self.raw_len > EXT4_EXT_MAX_WRITTEN_LEN
+    }
+
+    #[inline]
+    pub fn len(self) -> u16 {
+        if self.is_unwritten() {
+            self.raw_len - EXT4_EXT_MAX_WRITTEN_LEN
+        } else {
+            self.raw_len
+        }
+    }
+
+    #[inline]
+    pub fn physical(self) -> Result<u32, FsError> {
+        if self.start_hi != 0 {
+            return Err(FsError::NotSupported);
+        }
+        if self.start_lo == 0 {
+            return Err(FsError::Invalid);
+        }
+        Ok(self.start_lo)
+    }
+
+    #[inline]
+    pub fn logical_end(self) -> Result<u64, FsError> {
+        u64::from(self.logical)
+            .checked_add(u64::from(self.len()))
+            .ok_or(FsError::Invalid)
+    }
+
+    #[inline]
+    pub fn written(logical: u32, len: u16, physical: u32) -> Self {
+        Self {
+            logical,
+            raw_len: len,
+            start_hi: 0,
+            start_lo: physical,
+        }
+    }
+
+    #[inline]
+    pub fn unwritten(logical: u32, len: u16, physical: u32) -> Result<Self, FsError> {
+        if len == 0 || len > EXT4_EXT_MAX_WRITTEN_LEN - 1 {
+            return Err(FsError::Invalid);
+        }
+        Ok(Self {
+            logical,
+            raw_len: len + EXT4_EXT_MAX_WRITTEN_LEN,
+            start_hi: 0,
+            start_lo: physical,
+        })
+    }
+}
+
+impl Ext4ExtentIdx {
+    #[inline]
+    pub fn leaf_block(self) -> Result<u32, FsError> {
+        if self.leaf_hi != 0 {
+            return Err(FsError::NotSupported);
+        }
+        if self.leaf_lo == 0 {
+            return Err(FsError::Invalid);
+        }
+        Ok(self.leaf_lo)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ExtentLookup {
+    Hole,
+    Mapped { physical: u32, unwritten: bool },
+}
+
+#[inline]
+pub(super) fn empty_root_block_words() -> [u32; 15] {
+    let mut bytes = [0u8; 60];
+    encode_header(
+        &mut bytes,
+        Ext4ExtentHeader {
+            magic: EXT4_EXT_MAGIC,
+            entries: 0,
+            max: EXT4_EXT_ROOT_MAX_ENTRIES,
+            depth: 0,
+            generation: 0,
+        },
+    );
+    bytes_to_block_words(&bytes)
+}
+
+#[inline]
+pub(super) fn is_empty_extent_root(raw: &Ext2InodeRaw) -> bool {
+    if raw.flags & EXT4_EXTENTS_FL == 0 {
+        return raw.block.iter().all(|&b| b == 0);
+    }
+    let bytes = root_bytes(raw);
+    match decode_header(&bytes) {
+        Ok(hdr) => {
+            hdr.magic == EXT4_EXT_MAGIC
+                && hdr.entries == 0
+                && hdr.depth == 0
+                && (1..=EXT4_EXT_ROOT_MAX_ENTRIES).contains(&hdr.max)
+        }
+        Err(_) => false,
+    }
+}
+
+/// Return the per-filesystem-block increment for `i_blocks` (`blocks_lo`):
+/// `1` when `EXT4_HUGE_FILE_FL` is set on the inode, otherwise `block_size / 512`.
+#[inline]
+pub(super) fn inode_block_units(raw: &Ext2InodeRaw, block_size: u32) -> u32 {
+    if (raw.flags & EXT4_HUGE_FILE_FL) != 0 {
+        1
+    } else {
+        block_size / 512
+    }
+}
+
+/// Validate the structural integrity of a 60-byte inline extent root header
+/// during JBD2 intent validation (without physical block bounds).
+pub(super) fn validate_extent_root_bytes(root_bytes: &[u8]) -> Result<(), FsError> {
+    if root_bytes.len() != 60 {
+        return Err(FsError::Invalid);
+    }
+    let hdr = decode_header(root_bytes)?;
+    if hdr.magic != EXT4_EXT_MAGIC
+        || hdr.depth > EXT4_EXT_MAX_DEPTH
+        || hdr.max == 0
+        || hdr.max > EXT4_EXT_ROOT_MAX_ENTRIES
+        || hdr.entries > hdr.max
+        || (hdr.depth > 0 && hdr.entries == 0)
+    {
+        return Err(FsError::Invalid);
+    }
+    Ok(())
+}
+
+#[inline]
+pub(super) fn root_bytes(raw: &Ext2InodeRaw) -> [u8; 60] {
+    let mut out = [0u8; 60];
+    for (i, &word) in raw.block.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    out
+}
+
+#[inline]
+pub(super) fn bytes_to_block_words(bytes: &[u8; 60]) -> [u32; 15] {
+    let mut words = [0u32; 15];
+    for (i, slot) in words.iter_mut().enumerate() {
+        *slot = u32::from_le_bytes([
+            bytes[i * 4],
+            bytes[i * 4 + 1],
+            bytes[i * 4 + 2],
+            bytes[i * 4 + 3],
+        ]);
+    }
+    words
+}
+
+#[inline]
+pub(super) fn write_root_bytes(raw: &mut Ext2InodeRaw, bytes: &[u8; 60]) {
+    raw.block = bytes_to_block_words(bytes);
+}
+
+#[inline]
+pub(super) fn max_entries_for_len(byte_len: usize) -> u16 {
+    if byte_len < EXT4_EXT_HEADER_SIZE {
+        return 0;
+    }
+    ((byte_len - EXT4_EXT_HEADER_SIZE) / EXT4_EXT_ENTRY_SIZE).min(u16::MAX as usize) as u16
+}
+
+pub(super) fn decode_header(buf: &[u8]) -> Result<Ext4ExtentHeader, FsError> {
+    if buf.len() < EXT4_EXT_HEADER_SIZE {
+        return Err(FsError::Invalid);
+    }
+    Ok(Ext4ExtentHeader {
+        magic: u16::from_le_bytes([buf[0], buf[1]]),
+        entries: u16::from_le_bytes([buf[2], buf[3]]),
+        max: u16::from_le_bytes([buf[4], buf[5]]),
+        depth: u16::from_le_bytes([buf[6], buf[7]]),
+        generation: u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
+    })
+}
+
+pub(super) fn encode_header(buf: &mut [u8], hdr: Ext4ExtentHeader) {
+    buf[0..2].copy_from_slice(&hdr.magic.to_le_bytes());
+    buf[2..4].copy_from_slice(&hdr.entries.to_le_bytes());
+    buf[4..6].copy_from_slice(&hdr.max.to_le_bytes());
+    buf[6..8].copy_from_slice(&hdr.depth.to_le_bytes());
+    buf[8..12].copy_from_slice(&hdr.generation.to_le_bytes());
+}
+
+pub(super) fn decode_idx(buf: &[u8], index: usize) -> Result<Ext4ExtentIdx, FsError> {
+    let off = EXT4_EXT_HEADER_SIZE
+        .checked_add(
+            index
+                .checked_mul(EXT4_EXT_ENTRY_SIZE)
+                .ok_or(FsError::Invalid)?,
+        )
+        .ok_or(FsError::Invalid)?;
+    let slice = buf
+        .get(off..off + EXT4_EXT_ENTRY_SIZE)
+        .ok_or(FsError::Invalid)?;
+    Ok(Ext4ExtentIdx {
+        logical: u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]),
+        leaf_lo: u32::from_le_bytes([slice[4], slice[5], slice[6], slice[7]]),
+        leaf_hi: u16::from_le_bytes([slice[8], slice[9]]),
+    })
+}
+
+pub(super) fn encode_idx(buf: &mut [u8], index: usize, idx: Ext4ExtentIdx) {
+    let off = EXT4_EXT_HEADER_SIZE + index * EXT4_EXT_ENTRY_SIZE;
+    buf[off..off + 4].copy_from_slice(&idx.logical.to_le_bytes());
+    buf[off + 4..off + 8].copy_from_slice(&idx.leaf_lo.to_le_bytes());
+    buf[off + 8..off + 10].copy_from_slice(&idx.leaf_hi.to_le_bytes());
+    buf[off + 10..off + 12].copy_from_slice(&0u16.to_le_bytes());
+}
+
+pub(super) fn decode_extent(buf: &[u8], index: usize) -> Result<Ext4Extent, FsError> {
+    let off = EXT4_EXT_HEADER_SIZE
+        .checked_add(
+            index
+                .checked_mul(EXT4_EXT_ENTRY_SIZE)
+                .ok_or(FsError::Invalid)?,
+        )
+        .ok_or(FsError::Invalid)?;
+    let slice = buf
+        .get(off..off + EXT4_EXT_ENTRY_SIZE)
+        .ok_or(FsError::Invalid)?;
+    Ok(Ext4Extent {
+        logical: u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]),
+        raw_len: u16::from_le_bytes([slice[4], slice[5]]),
+        start_hi: u16::from_le_bytes([slice[6], slice[7]]),
+        start_lo: u32::from_le_bytes([slice[8], slice[9], slice[10], slice[11]]),
+    })
+}
+
+pub(super) fn encode_extent(buf: &mut [u8], index: usize, ext: Ext4Extent) {
+    let off = EXT4_EXT_HEADER_SIZE + index * EXT4_EXT_ENTRY_SIZE;
+    buf[off..off + 4].copy_from_slice(&ext.logical.to_le_bytes());
+    buf[off + 4..off + 6].copy_from_slice(&ext.raw_len.to_le_bytes());
+    buf[off + 6..off + 8].copy_from_slice(&ext.start_hi.to_le_bytes());
+    buf[off + 8..off + 12].copy_from_slice(&ext.start_lo.to_le_bytes());
+}
+
+/// Validate an extent node header and every entry's ordering/bounds.
+pub(super) fn validate_node(
+    buf: &[u8],
+    expected_depth: Option<u16>,
+    blocks_count: u32,
+    first_data_block: u32,
+) -> Result<Ext4ExtentHeader, FsError> {
+    let hdr = decode_header(buf)?;
+    let cap = max_entries_for_len(buf.len());
+    if hdr.magic != EXT4_EXT_MAGIC
+        || hdr.depth > EXT4_EXT_MAX_DEPTH
+        || hdr.max == 0
+        || hdr.max > cap
+        || hdr.entries > hdr.max
+        || (hdr.depth > 0 && hdr.entries == 0)
+    {
+        return Err(FsError::Invalid);
+    }
+    if let Some(exp) = expected_depth {
+        if hdr.depth != exp {
+            return Err(FsError::Invalid);
+        }
+    }
+    if hdr.depth == 0 {
+        let mut prev_end: u64 = 0;
+        let max_logical_end: u64 = u64::from(u32::MAX) + 1;
+        for i in 0..usize::from(hdr.entries) {
+            let ext = decode_extent(buf, i)?;
+            let len = ext.len();
+            if len == 0 {
+                return Err(FsError::Invalid);
+            }
+            let phys = ext.physical()?;
+            let phys_end = u64::from(phys)
+                .checked_add(u64::from(len))
+                .ok_or(FsError::Invalid)?;
+            if phys < first_data_block || phys_end > u64::from(blocks_count) {
+                return Err(FsError::Invalid);
+            }
+            if i > 0 && u64::from(ext.logical) < prev_end {
+                return Err(FsError::Invalid);
+            }
+            prev_end = ext.logical_end()?;
+            if prev_end > max_logical_end {
+                return Err(FsError::Invalid);
+            }
+        }
+    } else {
+        let mut prev_logical: u32 = 0;
+        for i in 0..usize::from(hdr.entries) {
+            let idx = decode_idx(buf, i)?;
+            let leaf = idx.leaf_block()?;
+            if leaf < first_data_block || leaf >= blocks_count {
+                return Err(FsError::Invalid);
+            }
+            if i > 0 && idx.logical <= prev_logical {
+                return Err(FsError::Invalid);
+            }
+            prev_logical = idx.logical;
+        }
+    }
+    Ok(hdr)
+}
+
+/// Find the index of the last entry whose logical start <= `target`.
+fn search_idx(buf: &[u8], entries: u16, target: u32) -> Result<Option<usize>, FsError> {
+    let n = usize::from(entries);
+    if n == 0 {
+        return Ok(None);
+    }
+    let first = decode_idx(buf, 0)?;
+    if target < first.logical {
+        return Ok(None);
+    }
+    let mut lo = 0usize;
+    let mut hi = n;
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        if decode_idx(buf, mid)?.logical <= target {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(Some(lo))
+}
+
+/// Find the extent covering `target` (if any) in a validated leaf node.
+fn search_leaf(
+    buf: &[u8],
+    entries: u16,
+    target: u32,
+) -> Result<Option<(usize, Ext4Extent)>, FsError> {
+    let n = usize::from(entries);
+    if n == 0 {
+        return Ok(None);
+    }
+    let mut lo = 0usize;
+    let mut hi = n;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let ext = decode_extent(buf, mid)?;
+        if target < ext.logical {
+            hi = mid;
+        } else if u64::from(target) >= ext.logical_end()? {
+            lo = mid + 1;
+        } else {
+            return Ok(Some((mid, ext)));
+        }
+    }
+    Ok(None)
+}
+
+/// Return the insertion slot index (first entry with `logical >= target`) in a leaf.
+fn leaf_insert_pos(buf: &[u8], entries: u16, target: u32) -> Result<usize, FsError> {
+    let n = usize::from(entries);
+    let mut lo = 0usize;
+    let mut hi = n;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if decode_extent(buf, mid)?.logical < target {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(lo)
+}
+
+/// Shift leaf/index entries right by `shift` starting at `pos`.
+fn shift_entries_right(buf: &mut [u8], entries: usize, pos: usize, shift: usize) {
+    for i in (pos..entries).rev() {
+        let src = EXT4_EXT_HEADER_SIZE + i * EXT4_EXT_ENTRY_SIZE;
+        let dst = EXT4_EXT_HEADER_SIZE + (i + shift) * EXT4_EXT_ENTRY_SIZE;
+        buf.copy_within(src..src + EXT4_EXT_ENTRY_SIZE, dst);
+    }
+}
+
+/// Shift leaf/index entries left by `shift` starting at `pos + shift`.
+fn shift_entries_left(buf: &mut [u8], entries: usize, pos: usize, shift: usize) {
+    for i in pos..entries.saturating_sub(shift) {
+        let src = EXT4_EXT_HEADER_SIZE + (i + shift) * EXT4_EXT_ENTRY_SIZE;
+        let dst = EXT4_EXT_HEADER_SIZE + i * EXT4_EXT_ENTRY_SIZE;
+        buf.copy_within(src..src + EXT4_EXT_ENTRY_SIZE, dst);
+    }
+    let tail_start = EXT4_EXT_HEADER_SIZE + entries.saturating_sub(shift) * EXT4_EXT_ENTRY_SIZE;
+    let tail_end = EXT4_EXT_HEADER_SIZE + entries * EXT4_EXT_ENTRY_SIZE;
+    buf[tail_start..tail_end].fill(0);
+}
+
+/// Try inserting a single written block `(logical, phys)` into a leaf buffer
+/// with coalescing (right-extend, left-extend, and double-merge).
+/// Returns `Ok(true)` if inserted/coalesced, `Ok(false)` if the leaf is full
+/// and needs a grow/split first.
+fn try_insert_written_in_leaf(
+    buf: &mut [u8],
+    hdr: &mut Ext4ExtentHeader,
+    logical: u32,
+    phys: u32,
+) -> Result<bool, FsError> {
+    let n = usize::from(hdr.entries);
+    let pos = leaf_insert_pos(buf, hdr.entries, logical)?;
+
+    // Check right-extension of predecessor (`pos - 1`).
+    let can_merge_left = if pos > 0 {
+        let left = decode_extent(buf, pos - 1)?;
+        !left.is_unwritten()
+            && left.len() < EXT4_EXT_MAX_WRITTEN_LEN
+            && left.logical_end()? == u64::from(logical)
+            && u64::from(left.physical()?) + u64::from(left.len()) == u64::from(phys)
+    } else {
+        false
+    };
+
+    // Check left-extension of successor (`pos`).
+    let can_merge_right = if pos < n {
+        let right = decode_extent(buf, pos)?;
+        !right.is_unwritten()
+            && right.len() < EXT4_EXT_MAX_WRITTEN_LEN
+            && u64::from(logical) + 1 == u64::from(right.logical)
+            && u64::from(phys) + 1 == u64::from(right.physical()?)
+    } else {
+        false
+    };
+
+    if can_merge_left {
+        let mut left = decode_extent(buf, pos - 1)?;
+        if can_merge_right {
+            let right = decode_extent(buf, pos)?;
+            let combined = u32::from(left.len()) + 1 + u32::from(right.len());
+            if combined <= u32::from(EXT4_EXT_MAX_WRITTEN_LEN) {
+                left.raw_len = combined as u16;
+                encode_extent(buf, pos - 1, left);
+                shift_entries_left(buf, n, pos, 1);
+                hdr.entries -= 1;
+                encode_header(buf, *hdr);
+                return Ok(true);
+            }
+        }
+        left.raw_len += 1;
+        encode_extent(buf, pos - 1, left);
+        return Ok(true);
+    }
+
+    if can_merge_right {
+        let mut right = decode_extent(buf, pos)?;
+        right.logical = logical;
+        right.start_lo = phys;
+        right.raw_len += 1;
+        encode_extent(buf, pos, right);
+        return Ok(true);
+    }
+
+    if hdr.entries >= hdr.max {
+        return Ok(false);
+    }
+    shift_entries_right(buf, n, pos, 1);
+    encode_extent(buf, pos, Ext4Extent::written(logical, 1, phys));
+    hdr.entries += 1;
+    encode_header(buf, *hdr);
+    Ok(true)
+}
+
+/// Convert one logical block inside an existing unwritten extent at `slot`
+/// into a written 1-block extent, splitting into up to 3 extents.
+/// Returns `Ok(true)` on success, `Ok(false)` if the leaf lacks spare slots.
+fn try_convert_unwritten_in_leaf(
+    buf: &mut [u8],
+    hdr: &mut Ext4ExtentHeader,
+    slot: usize,
+    logical: u32,
+) -> Result<bool, FsError> {
+    let ext = decode_extent(buf, slot)?;
+    if !ext.is_unwritten() {
+        return Ok(true);
+    }
+    let ext_len = ext.len();
+    let phys_base = ext.physical()?;
+    let rel = logical.checked_sub(ext.logical).ok_or(FsError::Invalid)?;
+    if u64::from(rel) >= u64::from(ext_len) {
+        return Err(FsError::Invalid);
+    }
+    let prefix_len = rel as u16;
+    let suffix_len = ext_len - prefix_len - 1;
+    let pieces = usize::from(prefix_len > 0) + 1 + usize::from(suffix_len > 0);
+    let extra = pieces - 1;
+    let n = usize::from(hdr.entries);
+    if n + extra > usize::from(hdr.max) {
+        return Ok(false);
+    }
+
+    if extra > 0 {
+        shift_entries_right(buf, n, slot + 1, extra);
+    }
+    let mut write_idx = slot;
+    if prefix_len > 0 {
+        encode_extent(
+            buf,
+            write_idx,
+            Ext4Extent::unwritten(ext.logical, prefix_len, phys_base)?,
+        );
+        write_idx += 1;
+    }
+    let written_phys = phys_base.checked_add(rel).ok_or(FsError::Invalid)?;
+    encode_extent(
+        buf,
+        write_idx,
+        Ext4Extent::written(logical, 1, written_phys),
+    );
+    write_idx += 1;
+    if suffix_len > 0 {
+        let suffix_logical = logical.checked_add(1).ok_or(FsError::Invalid)?;
+        let suffix_phys = written_phys.checked_add(1).ok_or(FsError::Invalid)?;
+        encode_extent(
+            buf,
+            write_idx,
+            Ext4Extent::unwritten(suffix_logical, suffix_len, suffix_phys)?,
+        );
+    }
+    hdr.entries += extra as u16;
+    encode_header(buf, *hdr);
+    Ok(true)
+}
+
+/// Path entry recording the traversal from root down to leaf.
+#[derive(Clone, Copy, Debug)]
+struct ExtentPathLevel {
+    /// `None` for the inline inode root, `Some(phys_block)` for external blocks.
+    block: Option<u32>,
+    /// Index chosen at this level (for internal nodes).
+    idx_pos: usize,
+}
+
+impl Ext2Fs {
+    /// Look up `file_block` in an `EXT4_EXTENTS_FL` inode using optional journal overlay.
+    pub(super) fn lookup_extent_virtual(
+        &self,
+        raw: &Ext2InodeRaw,
+        file_block: u32,
+        overlay: &[JournalOverlayEntry],
+        images: &[u8],
+        scratch: &mut Ext2MutationScratch,
+    ) -> Result<ExtentLookup, FsError> {
+        let first_data = self.superblock.read().first_data_block;
+        let root = root_bytes(raw);
+        let mut hdr = validate_node(&root, None, self.blocks_count, first_data)?;
+        if hdr.depth == 0 {
+            return match search_leaf(&root, hdr.entries, file_block)? {
+                Some((_, ext)) => {
+                    let phys_base = ext.physical()?;
+                    let offset = file_block
+                        .checked_sub(ext.logical)
+                        .ok_or(FsError::Invalid)?;
+                    let physical = phys_base.checked_add(offset).ok_or(FsError::Invalid)?;
+                    Ok(ExtentLookup::Mapped {
+                        physical,
+                        unwritten: ext.is_unwritten(),
+                    })
+                }
+                None => Ok(ExtentLookup::Hole),
+            };
+        }
+
+        let Some(pos) = search_idx(&root, hdr.entries, file_block)? else {
+            return Ok(ExtentLookup::Hole);
+        };
+        let mut next_block = decode_idx(&root, pos)?.leaf_block()?;
+        let mut expected_depth = hdr.depth - 1;
+
+        loop {
+            self.read_tree_block(overlay, images, next_block, scratch)?;
+            hdr = validate_node(
+                scratch.block(),
+                Some(expected_depth),
+                self.blocks_count,
+                first_data,
+            )?;
+            if hdr.depth == 0 {
+                return match search_leaf(scratch.block(), hdr.entries, file_block)? {
+                    Some((_, ext)) => {
+                        let phys_base = ext.physical()?;
+                        let offset = file_block
+                            .checked_sub(ext.logical)
+                            .ok_or(FsError::Invalid)?;
+                        let physical = phys_base.checked_add(offset).ok_or(FsError::Invalid)?;
+                        Ok(ExtentLookup::Mapped {
+                            physical,
+                            unwritten: ext.is_unwritten(),
+                        })
+                    }
+                    None => Ok(ExtentLookup::Hole),
+                };
+            }
+            let Some(pos) = search_idx(scratch.block(), hdr.entries, file_block)? else {
+                return Ok(ExtentLookup::Hole);
+            };
+            next_block = decode_idx(scratch.block(), pos)?.leaf_block()?;
+            expected_depth -= 1;
+        }
+    }
+
+    /// Map a logical block for read paths: unwritten extents and holes both return `Ok(None)`.
+    pub(super) fn map_extent_block(
+        &self,
+        raw: &Ext2InodeRaw,
+        file_block: u32,
+        overlay: &[JournalOverlayEntry],
+        images: &[u8],
+        scratch: &mut Ext2MutationScratch,
+    ) -> Result<Option<u32>, FsError> {
+        match self.lookup_extent_virtual(raw, file_block, overlay, images, scratch)? {
+            ExtentLookup::Mapped {
+                physical,
+                unwritten: false,
+            } => self.validate_block(physical),
+            ExtentLookup::Mapped {
+                unwritten: true, ..
+            }
+            | ExtentLookup::Hole => Ok(None),
+        }
+    }
+
+    /// Map a journal inode (inode 8) block when the journal uses `EXT4_EXTENTS_FL`,
+    /// recording every external extent metadata block in `mapping_blocks`.
+    pub(super) fn map_journal_extent_block(
+        &self,
+        raw: &Ext2InodeRaw,
+        file_block: u32,
+        scratch: &mut Ext2MutationScratch,
+        mapping_blocks: &mut Vec<u32>,
+    ) -> Result<u32, FsError> {
+        let first_data = self.superblock.read().first_data_block;
+        let root = root_bytes(raw);
+        let mut hdr = validate_node(&root, None, self.blocks_count, first_data)?;
+        if hdr.depth == 0 {
+            let Some((_, ext)) = search_leaf(&root, hdr.entries, file_block)? else {
+                return Err(FsError::Invalid);
+            };
+            if ext.is_unwritten() {
+                return Err(FsError::Invalid);
+            }
+            let phys = ext
+                .physical()?
+                .checked_add(file_block - ext.logical)
+                .ok_or(FsError::Invalid)?;
+            return self.validate_block(phys)?.ok_or(FsError::Invalid);
+        }
+
+        let Some(pos) = search_idx(&root, hdr.entries, file_block)? else {
+            return Err(FsError::Invalid);
+        };
+        let mut next_block = decode_idx(&root, pos)?.leaf_block()?;
+        let mut expected_depth = hdr.depth - 1;
+
+        loop {
+            let valid_meta = self.validate_block(next_block)?.ok_or(FsError::Invalid)?;
+            self.record_journal_mapping_block(valid_meta, mapping_blocks)?;
+            self.read_physical_block(valid_meta, scratch.block_mut())?;
+            hdr = validate_node(
+                scratch.block(),
+                Some(expected_depth),
+                self.blocks_count,
+                first_data,
+            )?;
+            if hdr.depth == 0 {
+                let Some((_, ext)) = search_leaf(scratch.block(), hdr.entries, file_block)? else {
+                    return Err(FsError::Invalid);
+                };
+                if ext.is_unwritten() {
+                    return Err(FsError::Invalid);
+                }
+                let phys = ext
+                    .physical()?
+                    .checked_add(file_block - ext.logical)
+                    .ok_or(FsError::Invalid)?;
+                return self.validate_block(phys)?.ok_or(FsError::Invalid);
+            }
+            let Some(pos) = search_idx(scratch.block(), hdr.entries, file_block)? else {
+                return Err(FsError::Invalid);
+            };
+            next_block = decode_idx(scratch.block(), pos)?.leaf_block()?;
+            expected_depth -= 1;
+        }
+    }
+
+    /// Seek directly to the first **written** extent whose logical end exceeds
+    /// `from_logical` (`logical + len > from_logical`), returning
+    /// `Some((ext_logical, ext_phys, ext_len))` in O(depth + visited leaves) time
+    /// without scanning holes block-by-block.
+    pub(super) fn next_written_extent_from(
+        &self,
+        raw: &Ext2InodeRaw,
+        from_logical: u32,
+        scratch: &mut Ext2MutationScratch,
+    ) -> Result<Option<(u32, u32, u32)>, FsError> {
+        #[derive(Clone, Copy)]
+        struct SeekFrame {
+            block: Option<u32>,
+            depth: u16,
+            entries: u16,
+            next_idx: u16,
+        }
+
+        let first_data = self.superblock.read().first_data_block;
+        let root = root_bytes(raw);
+        let root_hdr = validate_node(&root, None, self.blocks_count, first_data)?;
+        let target_u64 = u64::from(from_logical);
+
+        if root_hdr.depth == 0 {
+            for i in 0..usize::from(root_hdr.entries) {
+                let ext = decode_extent(&root, i)?;
+                if ext.logical_end()? > target_u64 && !ext.is_unwritten() {
+                    return Ok(Some((ext.logical, ext.physical()?, u32::from(ext.len()))));
+                }
+            }
+            return Ok(None);
+        }
+
+        let start_idx0 = search_idx(&root, root_hdr.entries, from_logical)?.unwrap_or(0) as u16;
+        let mut stack = [SeekFrame {
+            block: None,
+            depth: 0,
+            entries: 0,
+            next_idx: 0,
+        }; (EXT4_EXT_MAX_DEPTH as usize) + 1];
+        stack[0] = SeekFrame {
+            block: None,
+            depth: root_hdr.depth,
+            entries: root_hdr.entries,
+            next_idx: start_idx0,
+        };
+        let mut sp = 1usize;
+
+        while sp > 0 {
+            let top = &mut stack[sp - 1];
+            if top.next_idx >= top.entries {
+                sp -= 1;
+                continue;
+            }
+            let idx_pos = usize::from(top.next_idx);
+            let parent_block = top.block;
+            let parent_depth = top.depth;
+            top.next_idx += 1;
+
+            let child_block = if let Some(pb) = parent_block {
+                self.read_physical_block(pb, scratch.block_mut())?;
+                decode_idx(scratch.block(), idx_pos)?.leaf_block()?
+            } else {
+                decode_idx(&root, idx_pos)?.leaf_block()?
+            };
+
+            self.read_physical_block(child_block, scratch.block_mut())?;
+            let child_hdr = validate_node(
+                scratch.block(),
+                Some(parent_depth - 1),
+                self.blocks_count,
+                first_data,
+            )?;
+
+            if child_hdr.depth == 0 {
+                for i in 0..usize::from(child_hdr.entries) {
+                    let ext = decode_extent(scratch.block(), i)?;
+                    if ext.logical_end()? > target_u64 && !ext.is_unwritten() {
+                        return Ok(Some((ext.logical, ext.physical()?, u32::from(ext.len()))));
+                    }
+                }
+            } else {
+                let start_idx = search_idx(scratch.block(), child_hdr.entries, from_logical)?
+                    .unwrap_or(0) as u16;
+                if sp >= stack.len() {
+                    return Err(FsError::Invalid);
+                }
+                stack[sp] = SeekFrame {
+                    block: Some(child_block),
+                    depth: child_hdr.depth,
+                    entries: child_hdr.entries,
+                    next_idx: start_idx,
+                };
+                sp += 1;
+            }
+        }
+        Ok(None)
+    }
+
+    /// Walk an entire extent tree iteratively (bounded depth <= 5) for mount-time
+    /// complete block-ownership verification, enforcing cross-node logical bounds,
+    /// parent index key ranges, and mapping-block budget accounting.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn collect_extent_inode_owners(
+        &self,
+        journal: &Ext2Journal,
+        overlay: &[JournalOverlayEntry],
+        post_images: &[u8],
+        raw: &Ext2InodeRaw,
+        work: &mut OwnershipWork,
+        inode_blocks: &mut u64,
+        scratch: &mut Ext2MutationScratch,
+    ) -> Result<(), FsError> {
+        #[derive(Clone, Copy)]
+        struct WalkFrame {
+            block: Option<u32>,
+            depth: u16,
+            entries: u16,
+            next_idx: u16,
+            min_logical: u64,
+            max_logical_excl: u64,
+        }
+
+        let first_data = self.superblock.read().first_data_block;
+        let root = root_bytes(raw);
+        let root_hdr = validate_node(&root, None, self.blocks_count, first_data)?;
+        let max_u32_excl = u64::from(u32::MAX) + 1;
+
+        if root_hdr.depth == 0 {
+            for i in 0..usize::from(root_hdr.entries) {
+                let ext = decode_extent(&root, i)?;
+                let phys_base = ext.physical()?;
+                let len = ext.len();
+                for off in 0..u32::from(len) {
+                    let phys = phys_base.checked_add(off).ok_or(FsError::Invalid)?;
+                    self.push_ordinary_owner(journal, work, phys)?;
+                    *inode_blocks = inode_blocks.checked_add(1).ok_or(FsError::Invalid)?;
+                }
+            }
+            return Ok(());
+        }
+
+        let mut stack = [WalkFrame {
+            block: None,
+            depth: 0,
+            entries: 0,
+            next_idx: 0,
+            min_logical: 0,
+            max_logical_excl: max_u32_excl,
+        }; (EXT4_EXT_MAX_DEPTH as usize) + 1];
+        stack[0] = WalkFrame {
+            block: None,
+            depth: root_hdr.depth,
+            entries: root_hdr.entries,
+            next_idx: 0,
+            min_logical: 0,
+            max_logical_excl: max_u32_excl,
+        };
+        let mut sp = 1usize;
+        let mut last_leaf_end: u64 = 0;
+
+        while sp > 0 {
+            let top = &mut stack[sp - 1];
+            if top.next_idx >= top.entries {
+                sp -= 1;
+                continue;
+            }
+            let idx_pos = usize::from(top.next_idx);
+            let parent_block = top.block;
+            let parent_depth = top.depth;
+            let parent_entries = usize::from(top.entries);
+            let parent_min = top.min_logical;
+            let parent_max = top.max_logical_excl;
+            top.next_idx += 1;
+
+            let (idx_entry, next_idx_logical) = if let Some(pb) = parent_block {
+                self.read_tree_block(overlay, post_images, pb, scratch)?;
+                let cur = decode_idx(scratch.block(), idx_pos)?;
+                let next_l = if idx_pos + 1 < parent_entries {
+                    u64::from(decode_idx(scratch.block(), idx_pos + 1)?.logical)
+                } else {
+                    parent_max
+                };
+                (cur, next_l)
+            } else {
+                let cur = decode_idx(&root, idx_pos)?;
+                let next_l = if idx_pos + 1 < parent_entries {
+                    u64::from(decode_idx(&root, idx_pos + 1)?.logical)
+                } else {
+                    parent_max
+                };
+                (cur, next_l)
+            };
+
+            let child_min = u64::from(idx_entry.logical);
+            if child_min < parent_min
+                || child_min >= next_idx_logical
+                || next_idx_logical > parent_max
+            {
+                return Err(FsError::Invalid);
+            }
+            let child_block = idx_entry.leaf_block()?;
+
+            work.account_mapping_block(self.block_size as usize)?;
+            self.push_ordinary_owner(journal, work, child_block)?;
+            *inode_blocks = inode_blocks.checked_add(1).ok_or(FsError::Invalid)?;
+
+            self.read_tree_block(overlay, post_images, child_block, scratch)?;
+            let child_hdr = validate_node(
+                scratch.block(),
+                Some(parent_depth - 1),
+                self.blocks_count,
+                first_data,
+            )?;
+
+            if child_hdr.depth == 0 {
+                for i in 0..usize::from(child_hdr.entries) {
+                    let ext = decode_extent(scratch.block(), i)?;
+                    let ext_start = u64::from(ext.logical);
+                    let ext_end = ext.logical_end()?;
+                    if ext_start < child_min
+                        || ext_end > next_idx_logical
+                        || ext_start < last_leaf_end
+                    {
+                        return Err(FsError::Invalid);
+                    }
+                    last_leaf_end = ext_end;
+                    let phys_base = ext.physical()?;
+                    let len = ext.len();
+                    for off in 0..u32::from(len) {
+                        let phys = phys_base.checked_add(off).ok_or(FsError::Invalid)?;
+                        self.push_ordinary_owner(journal, work, phys)?;
+                        *inode_blocks = inode_blocks.checked_add(1).ok_or(FsError::Invalid)?;
+                    }
+                }
+            } else {
+                let first_child_idx = decode_idx(scratch.block(), 0)?;
+                if u64::from(first_child_idx.logical) < child_min
+                    || u64::from(first_child_idx.logical) >= next_idx_logical
+                {
+                    return Err(FsError::Invalid);
+                }
+                if sp >= stack.len() {
+                    return Err(FsError::Invalid);
+                }
+                stack[sp] = WalkFrame {
+                    block: Some(child_block),
+                    depth: child_hdr.depth,
+                    entries: child_hdr.entries,
+                    next_idx: 0,
+                    min_logical: child_min,
+                    max_logical_excl: next_idx_logical,
+                };
+                sp += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Pre-allocated in-memory JBD2 transaction builder for ext4 extent-tree
+/// mutations. Prepares all pre-images and post-images (1..=6 homes) in memory
+/// BEFORE any disk I/O so OOM/validation failures never touch disk and every
+/// metadata update commits atomically through `commit_metadata_transaction_with_data`.
+struct ExtentTxBuilder {
+    block_size: usize,
+    count: usize,
+    homes: [u32; JOURNAL_MAX_METADATA_BLOCKS],
+    post_images: Ext2BlockBuf,
+    pre_images: Ext2BlockBuf,
+    alloc_or_free_phys: u32,
+    is_free: bool,
+    mapping_delta: i8,
+    sb_free_blocks: Option<u32>,
+    gd_update: Option<(usize, Ext2GroupDesc)>,
+}
+
+impl ExtentTxBuilder {
+    fn try_new(block_size: usize) -> Result<Self, FsError> {
+        let total = block_size
+            .checked_mul(JOURNAL_MAX_METADATA_BLOCKS)
+            .ok_or(FsError::Invalid)?;
+        let post_images = Ext2BlockBuf::try_new_zeroed(total)?;
+        let pre_images = Ext2BlockBuf::try_new_zeroed(total)?;
+        Ok(Self {
+            block_size,
+            count: 0,
+            homes: [0u32; JOURNAL_MAX_METADATA_BLOCKS],
+            post_images,
+            pre_images,
+            alloc_or_free_phys: 0,
+            is_free: false,
+            mapping_delta: 0,
+            sb_free_blocks: None,
+            gd_update: None,
+        })
+    }
+
+    fn stage_home(&mut self, home: u32, pre: &[u8], post: &[u8]) -> Result<(), FsError> {
+        if self.count >= JOURNAL_MAX_METADATA_BLOCKS
+            || pre.len() < self.block_size
+            || post.len() < self.block_size
+        {
+            return Err(FsError::NotSupported);
+        }
+        if self.homes[..self.count].contains(&home) {
+            return Err(FsError::Invalid);
+        }
+        let start = self.count * self.block_size;
+        let end = start + self.block_size;
+        self.homes[self.count] = home;
+        self.pre_images[start..end].copy_from_slice(&pre[..self.block_size]);
+        self.post_images[start..end].copy_from_slice(&post[..self.block_size]);
+        self.count += 1;
+        Ok(())
+    }
+
+    /// Stage a 1-block allocation (orders 0: bitmap, 1: GD, 2: SB) in memory
+    /// without mutating disk or in-memory counters.
+    fn stage_block_alloc(
+        &mut self,
+        fs: &Ext2Fs,
+        journal: &Ext2Journal,
+        candidate: u32,
+        scratch: &mut Ext2MutationScratch,
+    ) -> Result<(), FsError> {
+        fs.check_allocation_budget(1)?;
+        let sb = *fs.superblock.read();
+        if sb.free_blocks_count == 0
+            || candidate < sb.first_data_block
+            || candidate >= sb.blocks_count
+            || fs.is_structural_metadata_block(candidate)?
+            || journal.contains_physical(candidate)
+        {
+            return Err(FsError::NoSpace);
+        }
+        let rel = candidate - sb.first_data_block;
+        let group = usize::try_from(rel / sb.blocks_per_group).map_err(|_| FsError::Invalid)?;
+        let bit = usize::try_from(rel % sb.blocks_per_group).map_err(|_| FsError::Invalid)?;
+        let desc = *fs.group_descs.read().get(group).ok_or(FsError::Invalid)?;
+        if desc.free_blocks_count == 0 {
+            return Err(FsError::NoSpace);
+        }
+
+        // Order 0: block bitmap
+        fs.read_physical_block(desc.block_bitmap, scratch.block_mut())?;
+        let pre_bm = scratch.block();
+        let mask = 1u8 << (bit % 8);
+        if (pre_bm[bit / 8] & mask) != 0 {
+            return Err(FsError::NoSpace);
+        }
+        let mut post_bm = Ext2BlockBuf::try_new_zeroed(self.block_size)?;
+        post_bm.copy_from_slice(&pre_bm[..self.block_size]);
+        post_bm[bit / 8] |= mask;
+        self.stage_home(desc.block_bitmap, pre_bm, &post_bm)?;
+
+        // Order 1: group descriptor
+        let mut new_gd = desc;
+        new_gd.free_blocks_count = new_gd
+            .free_blocks_count
+            .checked_sub(1)
+            .ok_or(FsError::Invalid)?;
+        let gd_target = fs.group_desc_write_target(group)?;
+        fs.read_physical_block(gd_target.block, scratch.block_mut())?;
+        let pre_gd = scratch.block();
+        let mut post_gd = Ext2BlockBuf::try_new_zeroed(self.block_size)?;
+        post_gd.copy_from_slice(&pre_gd[..self.block_size]);
+        let gd_bytes = unsafe {
+            core::slice::from_raw_parts(
+                &new_gd as *const Ext2GroupDesc as *const u8,
+                size_of::<Ext2GroupDesc>(),
+            )
+        };
+        post_gd[gd_target.offset..gd_target.offset + size_of::<Ext2GroupDesc>()]
+            .copy_from_slice(gd_bytes);
+        self.stage_home(gd_target.block, pre_gd, &post_gd)?;
+
+        // Order 2: superblock
+        let mut new_sb = sb;
+        new_sb.free_blocks_count = new_sb
+            .free_blocks_count
+            .checked_sub(1)
+            .ok_or(FsError::Invalid)?;
+        let (sb_home, sb_off) = fs.superblock_home_target();
+        fs.read_physical_block(sb_home, scratch.block_mut())?;
+        let pre_sb = scratch.block();
+        let mut post_sb = Ext2BlockBuf::try_new_zeroed(self.block_size)?;
+        post_sb.copy_from_slice(&pre_sb[..self.block_size]);
+        let sb_bytes = unsafe {
+            core::slice::from_raw_parts(
+                &new_sb as *const Ext2Superblock as *const u8,
+                size_of::<Ext2Superblock>(),
+            )
+        };
+        post_sb[sb_off..sb_off + size_of::<Ext2Superblock>()].copy_from_slice(sb_bytes);
+        self.stage_home(sb_home, pre_sb, &post_sb)?;
+
+        self.alloc_or_free_phys = candidate;
+        self.is_free = false;
+        self.sb_free_blocks = Some(new_sb.free_blocks_count);
+        self.gd_update = Some((group, new_gd));
+        Ok(())
+    }
+
+    /// Stage a 1-block free (orders 0: bitmap, 1: GD, 2: SB) in memory without
+    /// mutating disk or in-memory counters.
+    fn stage_block_free(
+        &mut self,
+        fs: &Ext2Fs,
+        physical: u32,
+        scratch: &mut Ext2MutationScratch,
+    ) -> Result<(), FsError> {
+        let sb = *fs.superblock.read();
+        if physical < sb.first_data_block || physical >= sb.blocks_count {
+            return Err(FsError::Invalid);
+        }
+        let rel = physical - sb.first_data_block;
+        let group = usize::try_from(rel / sb.blocks_per_group).map_err(|_| FsError::Invalid)?;
+        let bit = usize::try_from(rel % sb.blocks_per_group).map_err(|_| FsError::Invalid)?;
+        let desc = *fs.group_descs.read().get(group).ok_or(FsError::Invalid)?;
+
+        // Order 0: block bitmap
+        fs.read_physical_block(desc.block_bitmap, scratch.block_mut())?;
+        let pre_bm = scratch.block();
+        let mask = 1u8 << (bit % 8);
+        if (pre_bm[bit / 8] & mask) == 0 {
+            return Err(FsError::Invalid);
+        }
+        let mut post_bm = Ext2BlockBuf::try_new_zeroed(self.block_size)?;
+        post_bm.copy_from_slice(&pre_bm[..self.block_size]);
+        post_bm[bit / 8] &= !mask;
+        self.stage_home(desc.block_bitmap, pre_bm, &post_bm)?;
+
+        // Order 1: group descriptor
+        let mut new_gd = desc;
+        new_gd.free_blocks_count = new_gd
+            .free_blocks_count
+            .checked_add(1)
+            .ok_or(FsError::Invalid)?;
+        let gd_target = fs.group_desc_write_target(group)?;
+        fs.read_physical_block(gd_target.block, scratch.block_mut())?;
+        let pre_gd = scratch.block();
+        let mut post_gd = Ext2BlockBuf::try_new_zeroed(self.block_size)?;
+        post_gd.copy_from_slice(&pre_gd[..self.block_size]);
+        let gd_bytes = unsafe {
+            core::slice::from_raw_parts(
+                &new_gd as *const Ext2GroupDesc as *const u8,
+                size_of::<Ext2GroupDesc>(),
+            )
+        };
+        post_gd[gd_target.offset..gd_target.offset + size_of::<Ext2GroupDesc>()]
+            .copy_from_slice(gd_bytes);
+        self.stage_home(gd_target.block, pre_gd, &post_gd)?;
+
+        // Order 2: superblock
+        let mut new_sb = sb;
+        new_sb.free_blocks_count = new_sb
+            .free_blocks_count
+            .checked_add(1)
+            .ok_or(FsError::Invalid)?;
+        let (sb_home, sb_off) = fs.superblock_home_target();
+        fs.read_physical_block(sb_home, scratch.block_mut())?;
+        let pre_sb = scratch.block();
+        let mut post_sb = Ext2BlockBuf::try_new_zeroed(self.block_size)?;
+        post_sb.copy_from_slice(&pre_sb[..self.block_size]);
+        let sb_bytes = unsafe {
+            core::slice::from_raw_parts(
+                &new_sb as *const Ext2Superblock as *const u8,
+                size_of::<Ext2Superblock>(),
+            )
+        };
+        post_sb[sb_off..sb_off + size_of::<Ext2Superblock>()].copy_from_slice(sb_bytes);
+        self.stage_home(sb_home, pre_sb, &post_sb)?;
+
+        self.alloc_or_free_phys = physical;
+        self.is_free = true;
+        self.sb_free_blocks = Some(new_sb.free_blocks_count);
+        self.gd_update = Some((group, new_gd));
+        Ok(())
+    }
+
+    /// Stage the inode table block as the final home (`index == count - 1`) and
+    /// commit atomically through JBD2 (`commit_metadata_transaction_with_data`).
+    #[allow(clippy::too_many_arguments)]
+    fn commit_with_inode(
+        mut self,
+        fs: &Ext2Fs,
+        journal: &mut Ext2Journal,
+        inode_no: u32,
+        inode_target: InodeWriteTarget,
+        raw_guard: &mut Ext2InodeRaw,
+        new_raw: &Ext2InodeRaw,
+        ordered_data: Option<(u32, &[u8])>,
+        scratch: &mut Ext2MutationScratch,
+    ) -> Result<(), FsError> {
+        fs.read_physical_block(inode_target.block, scratch.block_mut())?;
+        let pre_ino = scratch.block();
+        let mut post_ino = Ext2BlockBuf::try_new_zeroed(self.block_size)?;
+        post_ino.copy_from_slice(&pre_ino[..self.block_size]);
+        post_ino[inode_target.start..inode_target.start + size_of::<Ext2InodeRaw>()]
+            .copy_from_slice(Ext2Fs::inode_bytes(new_raw));
+        self.stage_home(inode_target.block, pre_ino, &post_ino)?;
+
+        let used_bytes = self.count * self.block_size;
+        let plan = ExtentJournalPlan {
+            inode_number: inode_no,
+            old_inode: *raw_guard,
+            metadata_count: self.count,
+            homes: self.homes,
+            post_images: &self.post_images[..used_bytes],
+            pre_images: &self.pre_images[..used_bytes],
+            alloc_or_free_phys: self.alloc_or_free_phys,
+            is_free: self.is_free,
+            mapping_delta: self.mapping_delta,
+        };
+        match fs.commit_metadata_transaction_with_data(
+            journal,
+            JournalMetadataPlan::Extent(&plan),
+            ordered_data,
+            scratch,
+        ) {
+            Ok(()) => {
+                if let Some(sb_free) = self.sb_free_blocks {
+                    fs.superblock.write().free_blocks_count = sb_free;
+                }
+                if let Some((group, new_gd)) = self.gd_update {
+                    fs.group_descs.write()[group] = new_gd;
+                }
+                *raw_guard = *new_raw;
+                Ok(())
+            }
+            Err(failure) => {
+                if failure.committed {
+                    if let Some(sb_free) = self.sb_free_blocks {
+                        fs.superblock.write().free_blocks_count = sb_free;
+                    }
+                    if let Some((group, new_gd)) = self.gd_update {
+                        fs.group_descs.write()[group] = new_gd;
+                    }
+                    *raw_guard = *new_raw;
+                }
+                if failure.poison {
+                    fs.io_faulted.store(true, Ordering::Release);
+                }
+                Err(failure.error)
+            }
+        }
+    }
+}
+
+impl Ext2Fs {
+    /// Read-only search for a free physical block candidate (preferring
+    /// `hint_phys` for contiguous extent coalescing) without mutating disk or
+    /// in-memory counters.
+    fn extent_find_free_block_candidate(
+        &self,
+        journal: &Ext2Journal,
+        hint_phys: Option<u32>,
+        scratch: &mut Ext2MutationScratch,
+    ) -> Result<u32, FsError> {
+        self.check_allocation_budget(1)?;
+        let sb = *self.superblock.read();
+        if sb.free_blocks_count == 0 {
+            return Err(FsError::NoSpace);
+        }
+        let groups = self.group_descs.read().len();
+
+        if let Some(candidate) = hint_phys {
+            if candidate >= sb.first_data_block
+                && candidate < sb.blocks_count
+                && !self.is_structural_metadata_block(candidate)?
+                && !journal.contains_physical(candidate)
+            {
+                let rel = candidate - sb.first_data_block;
+                let group = (rel / sb.blocks_per_group) as usize;
+                let bit = (rel % sb.blocks_per_group) as usize;
+                let desc = self.group_descs.read()[group];
+                if desc.free_blocks_count > 0 {
+                    self.read_physical_block(desc.block_bitmap, scratch.block_mut())?;
+                    let mask = 1u8 << (bit % 8);
+                    if (scratch.block()[bit / 8] & mask) == 0 {
+                        return Ok(candidate);
+                    }
+                }
+            }
+        }
+
+        for group in 0..groups {
+            let desc = self.group_descs.read()[group];
+            if desc.free_blocks_count == 0 {
+                continue;
+            }
+            let group_start = sb
+                .first_data_block
+                .checked_add(
+                    (group as u32)
+                        .checked_mul(sb.blocks_per_group)
+                        .ok_or(FsError::Invalid)?,
+                )
+                .ok_or(FsError::Invalid)?;
+            let group_blocks = cmp::min(
+                sb.blocks_per_group,
+                sb.blocks_count.saturating_sub(group_start),
+            );
+            self.read_physical_block(desc.block_bitmap, scratch.block_mut())?;
+            for bit in 0..group_blocks as usize {
+                let byte = scratch.block()[bit / 8];
+                let mask = 1u8 << (bit % 8);
+                if (byte & mask) != 0 {
+                    continue;
+                }
+                let candidate = group_start + bit as u32;
+                if self.is_structural_metadata_block(candidate)?
+                    || journal.contains_physical(candidate)
+                {
+                    continue;
+                }
+                return Ok(candidate);
+            }
+        }
+        Err(FsError::NoSpace)
+    }
+
+    /// Grow the extent tree root depth by 1 (`depth -> depth + 1`), moving all
+    /// inline root entries into a newly allocated external extent block in ONE
+    /// atomic JBD2 transaction (5 homes: bitmap, GD, SB, new child, inode).
+    fn extent_grow_root_depth(
+        &self,
+        inode_no: u32,
+        raw: &mut Ext2InodeRaw,
+        journal: &mut Ext2Journal,
+        inode_target: InodeWriteTarget,
+        scratch: &mut Ext2MutationScratch,
+    ) -> Result<(), FsError> {
+        let block_size = self.block_size as usize;
+        let first_data = self.superblock.read().first_data_block;
+        let root = root_bytes(raw);
+        let root_hdr = validate_node(&root, None, self.blocks_count, first_data)?;
+        // Cap writable tree growth at depth 0 -> 1 (up to 4 * 340 = 1,360 extents
+        // on 4 KiB blocks, covering up to 174 GiB per file) so every split and
+        // truncate step fits atomically inside `JOURNAL_MAX_METADATA_BLOCKS` (6)
+        // and never leaves an empty external internal index node on disk.
+        if root_hdr.depth != 0 || root_hdr.entries == 0 {
+            return Err(FsError::NotSupported);
+        }
+
+        let new_block = self.extent_find_free_block_candidate(journal, None, scratch)?;
+        let ext_max = max_entries_for_len(block_size);
+
+        let mut tx = ExtentTxBuilder::try_new(block_size)?;
+        tx.mapping_delta = 1;
+        tx.stage_block_alloc(self, journal, new_block, scratch)?;
+
+        // Read current disk contents of `new_block` for authentic pre-image hash,
+        // then build the new child extent block carrying all prior root entries.
+        let mut child_pre = Ext2BlockBuf::try_new_zeroed(block_size)?;
+        self.read_physical_block(new_block, &mut child_pre)?;
+        let mut child_post = Ext2BlockBuf::try_new_zeroed(block_size)?;
+        encode_header(
+            &mut child_post,
+            Ext4ExtentHeader {
+                magic: EXT4_EXT_MAGIC,
+                entries: root_hdr.entries,
+                max: ext_max,
+                depth: root_hdr.depth,
+                generation: root_hdr.generation,
+            },
+        );
+        let copy_len = usize::from(root_hdr.entries) * EXT4_EXT_ENTRY_SIZE;
+        child_post[EXT4_EXT_HEADER_SIZE..EXT4_EXT_HEADER_SIZE + copy_len]
+            .copy_from_slice(&root[EXT4_EXT_HEADER_SIZE..EXT4_EXT_HEADER_SIZE + copy_len]);
+        let first_logical = if root_hdr.depth == 0 {
+            decode_extent(&root, 0)?.logical
+        } else {
+            decode_idx(&root, 0)?.logical
+        };
+        tx.stage_home(new_block, &child_pre, &child_post)?;
+
+        // Rewrite inode inline root to depth + 1 pointing to `new_block`.
+        let mut next_raw = *raw;
+        let mut new_root = [0u8; 60];
+        encode_header(
+            &mut new_root,
+            Ext4ExtentHeader {
+                magic: EXT4_EXT_MAGIC,
+                entries: 1,
+                max: EXT4_EXT_ROOT_MAX_ENTRIES,
+                depth: root_hdr.depth + 1,
+                generation: root_hdr.generation,
+            },
+        );
+        encode_idx(
+            &mut new_root,
+            0,
+            Ext4ExtentIdx {
+                logical: first_logical,
+                leaf_lo: new_block,
+                leaf_hi: 0,
+            },
+        );
+        write_root_bytes(&mut next_raw, &new_root);
+        let units = inode_block_units(&next_raw, self.block_size);
+        next_raw.blocks_lo = next_raw
+            .blocks_lo
+            .checked_add(units)
+            .ok_or(FsError::Invalid)?;
+
+        tx.commit_with_inode(
+            self,
+            journal,
+            inode_no,
+            inode_target,
+            raw,
+            &next_raw,
+            None,
+            scratch,
+        )
+    }
+
+    /// Split a full external extent node at `path[level_idx]` into left + right
+    /// siblings and insert the right sibling's index entry into its parent in
+    /// ONE atomic JBD2 transaction (6 homes for depth-1 leaf split: bitmap, GD,
+    /// SB, right sibling, left sibling, inode).
+    #[allow(clippy::too_many_arguments)]
+    fn extent_split_node(
+        &self,
+        inode_no: u32,
+        raw: &mut Ext2InodeRaw,
+        journal: &mut Ext2Journal,
+        inode_target: InodeWriteTarget,
+        path: &[ExtentPathLevel],
+        level_idx: usize,
+        scratch: &mut Ext2MutationScratch,
+    ) -> Result<(), FsError> {
+        if level_idx == 0 {
+            return self.extent_grow_root_depth(inode_no, raw, journal, inode_target, scratch);
+        }
+
+        let parent_level = path[level_idx - 1];
+        let parent_full = if let Some(pb) = parent_level.block {
+            self.read_physical_block(pb, scratch.block_mut())?;
+            let ph = decode_header(scratch.block())?;
+            ph.entries >= ph.max
+        } else {
+            let root = root_bytes(raw);
+            let ph = decode_header(&root)?;
+            ph.entries >= ph.max
+        };
+        if parent_full {
+            return self.extent_split_node(
+                inode_no,
+                raw,
+                journal,
+                inode_target,
+                path,
+                level_idx - 1,
+                scratch,
+            );
+        }
+
+        // Splitting an external node whose parent is ALSO an external index block
+        // touches 7 distinct homes (bitmap + GD + SB + right + left + parent + inode),
+        // which exceeds `JOURNAL_MAX_METADATA_BLOCKS` (6). Fail closed cleanly
+        // BEFORE mutating anything on disk or in memory.
+        if parent_level.block.is_some() {
+            return Err(FsError::NotSupported);
+        }
+
+        let block_size = self.block_size as usize;
+        let node_block = path[level_idx].block.ok_or(FsError::Invalid)?;
+
+        let mut left_pre = Ext2BlockBuf::try_new_zeroed(block_size)?;
+        self.read_physical_block(node_block, &mut left_pre)?;
+        let mut left_hdr = decode_header(&left_pre)?;
+        let total = usize::from(left_hdr.entries);
+        if total < 2 || left_hdr.max < 2 {
+            return Err(FsError::Invalid);
+        }
+
+        let right_block =
+            self.extent_find_free_block_candidate(journal, Some(node_block + 1), scratch)?;
+        let mut tx = ExtentTxBuilder::try_new(block_size)?;
+        tx.mapping_delta = 1;
+        tx.stage_block_alloc(self, journal, right_block, scratch)?;
+
+        let split_at = total / 2;
+        let right_count = total - split_at;
+        let src_start = EXT4_EXT_HEADER_SIZE + split_at * EXT4_EXT_ENTRY_SIZE;
+        let copy_len = right_count * EXT4_EXT_ENTRY_SIZE;
+
+        // Stage right sibling.
+        let mut right_pre = Ext2BlockBuf::try_new_zeroed(block_size)?;
+        self.read_physical_block(right_block, &mut right_pre)?;
+        let mut right_post = Ext2BlockBuf::try_new_zeroed(block_size)?;
+        encode_header(
+            &mut right_post,
+            Ext4ExtentHeader {
+                magic: EXT4_EXT_MAGIC,
+                entries: right_count as u16,
+                max: left_hdr.max,
+                depth: left_hdr.depth,
+                generation: left_hdr.generation,
+            },
+        );
+        right_post[EXT4_EXT_HEADER_SIZE..EXT4_EXT_HEADER_SIZE + copy_len]
+            .copy_from_slice(&left_pre[src_start..src_start + copy_len]);
+        let right_first_logical = if left_hdr.depth == 0 {
+            decode_extent(&right_post, 0)?.logical
+        } else {
+            decode_idx(&right_post, 0)?.logical
+        };
+        tx.stage_home(right_block, &right_pre, &right_post)?;
+
+        // Stage shrunk left sibling.
+        let mut left_post = Ext2BlockBuf::try_new_zeroed(block_size)?;
+        left_post.copy_from_slice(&left_pre);
+        left_post[src_start..src_start + copy_len].fill(0);
+        left_hdr.entries = split_at as u16;
+        encode_header(&mut left_post, left_hdr);
+        tx.stage_home(node_block, &left_pre, &left_post)?;
+
+        // Update inline root parent & inode i_blocks.
+        let mut next_raw = *raw;
+        let insert_at = parent_level.idx_pos + 1;
+        let new_idx = Ext4ExtentIdx {
+            logical: right_first_logical,
+            leaf_lo: right_block,
+            leaf_hi: 0,
+        };
+        let mut root = root_bytes(&next_raw);
+        let mut ph = decode_header(&root)?;
+        shift_entries_right(&mut root, usize::from(ph.entries), insert_at, 1);
+        encode_idx(&mut root, insert_at, new_idx);
+        ph.entries += 1;
+        encode_header(&mut root, ph);
+        write_root_bytes(&mut next_raw, &root);
+
+        let units = inode_block_units(&next_raw, self.block_size);
+        next_raw.blocks_lo = next_raw
+            .blocks_lo
+            .checked_add(units)
+            .ok_or(FsError::Invalid)?;
+
+        tx.commit_with_inode(
+            self,
+            journal,
+            inode_no,
+            inode_target,
+            raw,
+            &next_raw,
+            None,
+            scratch,
+        )
+    }
+
+    /// Walk from root to the leaf covering (or enclosing) `file_block`, returning
+    /// the path and depth + 1 length.
+    fn extent_find_path(
+        &self,
+        raw: &Ext2InodeRaw,
+        file_block: u32,
+        scratch: &mut Ext2MutationScratch,
+    ) -> Result<([ExtentPathLevel; (EXT4_EXT_MAX_DEPTH as usize) + 1], usize), FsError> {
+        let first_data = self.superblock.read().first_data_block;
+        let mut path = [ExtentPathLevel {
+            block: None,
+            idx_pos: 0,
+        }; (EXT4_EXT_MAX_DEPTH as usize) + 1];
+
+        let root = root_bytes(raw);
+        let mut hdr = validate_node(&root, None, self.blocks_count, first_data)?;
+        if hdr.depth == 0 {
+            path[0] = ExtentPathLevel {
+                block: None,
+                idx_pos: 0,
+            };
+            return Ok((path, 1));
+        }
+
+        // `validate_node` guarantees `hdr.entries > 0` for `hdr.depth > 0`.
+        let pos0 = search_idx(&root, hdr.entries, file_block)?.unwrap_or(0);
+        path[0] = ExtentPathLevel {
+            block: None,
+            idx_pos: pos0,
+        };
+        let mut cur_block = decode_idx(&root, pos0)?.leaf_block()?;
+        let mut level = 1usize;
+        let mut expected_depth = hdr.depth - 1;
+
+        loop {
+            self.read_physical_block(cur_block, scratch.block_mut())?;
+            hdr = validate_node(
+                scratch.block(),
+                Some(expected_depth),
+                self.blocks_count,
+                first_data,
+            )?;
+            if hdr.depth == 0 {
+                path[level] = ExtentPathLevel {
+                    block: Some(cur_block),
+                    idx_pos: 0,
+                };
+                return Ok((path, level + 1));
+            }
+            let pos = search_idx(scratch.block(), hdr.entries, file_block)?.unwrap_or(0);
+            path[level] = ExtentPathLevel {
+                block: Some(cur_block),
+                idx_pos: pos,
+            };
+            cur_block = decode_idx(scratch.block(), pos)?.leaf_block()?;
+            level += 1;
+            expected_depth -= 1;
+        }
+    }
+
+    /// Stage any ancestor index `ei_block` decreases into `tx` and `next_raw`
+    /// atomically alongside a leaf insertion.
+    fn stage_fixup_min_logical(
+        &self,
+        tx: &mut ExtentTxBuilder,
+        next_raw: &mut Ext2InodeRaw,
+        path: &[ExtentPathLevel],
+        new_min_logical: u32,
+        scratch: &mut Ext2MutationScratch,
+    ) -> Result<(), FsError> {
+        if path.len() <= 1 {
+            return Ok(());
+        }
+        let block_size = self.block_size as usize;
+        for level in (0..path.len() - 1).rev() {
+            let p = path[level];
+            if let Some(pb) = p.block {
+                let mut pre = Ext2BlockBuf::try_new_zeroed(block_size)?;
+                self.read_physical_block(pb, &mut pre)?;
+                let mut idx = decode_idx(&pre, p.idx_pos)?;
+                if new_min_logical < idx.logical {
+                    let mut post = Ext2BlockBuf::try_new_zeroed(block_size)?;
+                    post.copy_from_slice(&pre);
+                    idx.logical = new_min_logical;
+                    encode_idx(&mut post, p.idx_pos, idx);
+                    tx.stage_home(pb, &pre, &post)?;
+                } else {
+                    break;
+                }
+            } else {
+                let mut root = root_bytes(next_raw);
+                let mut idx = decode_idx(&root, p.idx_pos)?;
+                if new_min_logical < idx.logical {
+                    idx.logical = new_min_logical;
+                    encode_idx(&mut root, p.idx_pos, idx);
+                    write_root_bytes(next_raw, &root);
+                }
+            }
+            if p.idx_pos != 0 {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Ordered-data JBD2-journaled write of one chunk inside `file_block` for
+    /// an `EXT4_EXTENTS_FL` inode.
+    ///
+    /// Handles existing written extents, unwritten-to-written conversion, new
+    /// block allocation with contiguous coalescing, and multi-level tree
+    /// grow/split — all atomically through `commit_metadata_transaction_with_data`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn extent_write_chunk_locked(
+        &self,
+        inode: &Ext2Inode,
+        raw_guard: &mut Ext2InodeRaw,
+        journal: &mut Ext2Journal,
+        inode_target: InodeWriteTarget,
+        scratch: &mut Ext2MutationScratch,
+        cursor: u64,
+        file_block: u32,
+        offset_in_block: usize,
+        chunk: &[u8],
+        published_size: u64,
+        ts: u32,
+    ) -> Result<(), FsError> {
+        let block_size = self.block_size as usize;
+
+        if journal.pending_txs > 0 {
+            if let Err(err) = self.checkpoint_pending_journal(journal, scratch) {
+                self.io_faulted.store(true, Ordering::Release);
+                return Err(err);
+            }
+        }
+
+        // Loop handles retries after an atomic root-grow or leaf-split.
+        for _ in 0..8 {
+            let (path, path_len) = self.extent_find_path(raw_guard, file_block, scratch)?;
+            let leaf_block = path[path_len - 1].block;
+
+            let (existing_slot, hint_phys) = if let Some(lb) = leaf_block {
+                self.read_physical_block(lb, scratch.block_mut())?;
+                let hdr = decode_header(scratch.block())?;
+                let found = search_leaf(scratch.block(), hdr.entries, file_block)?;
+                let pos = leaf_insert_pos(scratch.block(), hdr.entries, file_block)?;
+                let hint = if pos > 0 {
+                    let prev = decode_extent(scratch.block(), pos - 1)?;
+                    prev.physical()
+                        .ok()
+                        .and_then(|p| p.checked_add(u32::from(prev.len())))
+                } else {
+                    None
+                };
+                (found, hint)
+            } else {
+                let root = root_bytes(raw_guard);
+                let hdr = decode_header(&root)?;
+                let found = search_leaf(&root, hdr.entries, file_block)?;
+                let pos = leaf_insert_pos(&root, hdr.entries, file_block)?;
+                let hint = if pos > 0 {
+                    let prev = decode_extent(&root, pos - 1)?;
+                    prev.physical()
+                        .ok()
+                        .and_then(|p| p.checked_add(u32::from(prev.len())))
+                } else {
+                    None
+                };
+                (found, hint)
+            };
+
+            if let Some((slot, ext)) = existing_slot {
+                let phys = ext
+                    .physical()?
+                    .checked_add(file_block - ext.logical)
+                    .ok_or(FsError::Invalid)?;
+
+                if !ext.is_unwritten() {
+                    // Existing written extent: prepare full block payload and commit
+                    // ordered data + inode size/mtime atomically through JBD2.
+                    let mut data_buf = Ext2BlockBuf::try_new_zeroed(block_size)?;
+                    if chunk.len() == block_size {
+                        data_buf.copy_from_slice(chunk);
+                    } else {
+                        self.read_block(phys, &mut data_buf)?;
+                        data_buf[offset_in_block..offset_in_block + chunk.len()]
+                            .copy_from_slice(chunk);
+                    }
+                    let mut next_raw = *raw_guard;
+                    next_raw.size_lo = published_size as u32;
+                    next_raw.size_high_or_dir_acl = (published_size >> 32) as u32;
+                    next_raw.mtime = ts;
+                    next_raw.ctime = ts;
+                    if Self::inode_bytes(&next_raw) != Self::inode_bytes(raw_guard) {
+                        let tx = ExtentTxBuilder::try_new(block_size)?;
+                        tx.commit_with_inode(
+                            self,
+                            journal,
+                            inode.ino as u32,
+                            inode_target,
+                            raw_guard,
+                            &next_raw,
+                            Some((phys, &data_buf)),
+                            scratch,
+                        )?;
+                    } else {
+                        self.write_block(phys, &data_buf)?;
+                        self.flush_device()?;
+                    }
+                    let logical_size = inode.size.load(Ordering::Acquire).max(published_size);
+                    inode.size.store(logical_size, Ordering::Release);
+                    inode.publish_cached_write(cursor, chunk, false);
+                    return Ok(());
+                }
+
+                // Existing unwritten extent: check if leaf has space to split before writing.
+                let needs_split = if let Some(lb) = leaf_block {
+                    self.read_physical_block(lb, scratch.block_mut())?;
+                    let hdr = decode_header(scratch.block())?;
+                    usize::from(hdr.entries) + 2 > usize::from(hdr.max)
+                } else {
+                    let root = root_bytes(raw_guard);
+                    let hdr = decode_header(&root)?;
+                    usize::from(hdr.entries) + 2 > usize::from(hdr.max)
+                };
+                if needs_split {
+                    self.extent_split_node(
+                        inode.ino as u32,
+                        raw_guard,
+                        journal,
+                        inode_target,
+                        &path[..path_len],
+                        path_len - 1,
+                        scratch,
+                    )?;
+                    continue;
+                }
+
+                let mut data_buf = Ext2BlockBuf::try_new_zeroed(block_size)?;
+                data_buf[offset_in_block..offset_in_block + chunk.len()].copy_from_slice(chunk);
+
+                let mut tx = ExtentTxBuilder::try_new(block_size)?;
+                let mut next_raw = *raw_guard;
+                if let Some(lb) = leaf_block {
+                    let mut leaf_pre = Ext2BlockBuf::try_new_zeroed(block_size)?;
+                    self.read_physical_block(lb, &mut leaf_pre)?;
+                    let mut leaf_post = Ext2BlockBuf::try_new_zeroed(block_size)?;
+                    leaf_post.copy_from_slice(&leaf_pre);
+                    let mut hdr = decode_header(&leaf_post)?;
+                    let ok =
+                        try_convert_unwritten_in_leaf(&mut leaf_post, &mut hdr, slot, file_block)?;
+                    if !ok {
+                        return Err(FsError::Invalid);
+                    }
+                    tx.stage_home(lb, &leaf_pre, &leaf_post)?;
+                } else {
+                    let mut root = root_bytes(&next_raw);
+                    let mut hdr = decode_header(&root)?;
+                    let ok = try_convert_unwritten_in_leaf(&mut root, &mut hdr, slot, file_block)?;
+                    if !ok {
+                        return Err(FsError::Invalid);
+                    }
+                    write_root_bytes(&mut next_raw, &root);
+                }
+
+                next_raw.size_lo = published_size as u32;
+                next_raw.size_high_or_dir_acl = (published_size >> 32) as u32;
+                next_raw.mtime = ts;
+                next_raw.ctime = ts;
+                tx.commit_with_inode(
+                    self,
+                    journal,
+                    inode.ino as u32,
+                    inode_target,
+                    raw_guard,
+                    &next_raw,
+                    Some((phys, &data_buf)),
+                    scratch,
+                )?;
+                let logical_size = inode.size.load(Ordering::Acquire).max(published_size);
+                inode.size.store(logical_size, Ordering::Release);
+                inode.publish_cached_write(cursor, chunk, false);
+                return Ok(());
+            }
+
+            // Hole: find a free physical block candidate read-only, probe in-memory
+            // whether it fits/coalesces in the leaf; if full, split/grow atomically
+            // BEFORE allocating the data block.
+            let phys = self.extent_find_free_block_candidate(journal, hint_phys, scratch)?;
+
+            let mut leaf_pre_opt: Option<(u32, Ext2BlockBuf, Ext2BlockBuf)> = None;
+            let mut next_raw = *raw_guard;
+            let mut leaf_min_logical = file_block;
+            let fits = if let Some(lb) = leaf_block {
+                let mut leaf_pre = Ext2BlockBuf::try_new_zeroed(block_size)?;
+                self.read_physical_block(lb, &mut leaf_pre)?;
+                let mut leaf_post = Ext2BlockBuf::try_new_zeroed(block_size)?;
+                leaf_post.copy_from_slice(&leaf_pre);
+                let mut hdr = decode_header(&leaf_post)?;
+                let ok = try_insert_written_in_leaf(&mut leaf_post, &mut hdr, file_block, phys)?;
+                if ok {
+                    leaf_min_logical = decode_extent(&leaf_post, 0)?.logical;
+                    leaf_pre_opt = Some((lb, leaf_pre, leaf_post));
+                }
+                ok
+            } else {
+                let mut root = root_bytes(&next_raw);
+                let mut hdr = decode_header(&root)?;
+                let ok = try_insert_written_in_leaf(&mut root, &mut hdr, file_block, phys)?;
+                if ok {
+                    write_root_bytes(&mut next_raw, &root);
+                }
+                ok
+            };
+
+            if !fits {
+                self.extent_split_node(
+                    inode.ino as u32,
+                    raw_guard,
+                    journal,
+                    inode_target,
+                    &path[..path_len],
+                    path_len - 1,
+                    scratch,
+                )?;
+                continue;
+            }
+
+            let mut data_buf = Ext2BlockBuf::try_new_zeroed(block_size)?;
+            data_buf[offset_in_block..offset_in_block + chunk.len()].copy_from_slice(chunk);
+
+            let mut tx = ExtentTxBuilder::try_new(block_size)?;
+            tx.stage_block_alloc(self, journal, phys, scratch)?;
+            if let Some((lb, leaf_pre, leaf_post)) = leaf_pre_opt {
+                tx.stage_home(lb, &leaf_pre, &leaf_post)?;
+                self.stage_fixup_min_logical(
+                    &mut tx,
+                    &mut next_raw,
+                    &path[..path_len],
+                    leaf_min_logical,
+                    scratch,
+                )?;
+            }
+
+            let units = inode_block_units(&next_raw, self.block_size);
+            next_raw.blocks_lo = next_raw
+                .blocks_lo
+                .checked_add(units)
+                .ok_or(FsError::Invalid)?;
+            next_raw.size_lo = published_size as u32;
+            next_raw.size_high_or_dir_acl = (published_size >> 32) as u32;
+            next_raw.mtime = ts;
+            next_raw.ctime = ts;
+
+            tx.commit_with_inode(
+                self,
+                journal,
+                inode.ino as u32,
+                inode_target,
+                raw_guard,
+                &next_raw,
+                Some((phys, &data_buf)),
+                scratch,
+            )?;
+
+            let logical_size = inode.size.load(Ordering::Acquire).max(published_size);
+            inode.size.store(logical_size, Ordering::Release);
+            inode.publish_cached_write(cursor, chunk, false);
+            return Ok(());
+        }
+
+        Err(FsError::NoSpace)
+    }
+
+    /// Truncate an `EXT4_EXTENTS_FL` inode down to `new_size` (or grow it sparsely),
+    /// reclaiming all data blocks >= `ceil(new_size / block_size)` AND all external
+    /// extent metadata blocks that become empty — each step committed atomically
+    /// through JBD2 so power loss at any step leaves a consistent filesystem.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn extent_truncate_locked(
+        &self,
+        inode: &Ext2Inode,
+        raw_guard: &mut Ext2InodeRaw,
+        journal: &mut Ext2Journal,
+        inode_target: InodeWriteTarget,
+        scratch: &mut Ext2MutationScratch,
+        old_size: u64,
+        new_size: u64,
+        ts: u32,
+    ) -> Result<(), FsError> {
+        let block_size = u64::from(self.block_size);
+        let block_size_usize = self.block_size as usize;
+
+        if journal.pending_txs > 0 {
+            if let Err(err) = self.checkpoint_pending_journal(journal, scratch) {
+                self.io_faulted.store(true, Ordering::Release);
+                return Err(err);
+            }
+        }
+
+        if new_size > old_size {
+            // Sparse grow: seek directly across written extents covering `[old_size, new_size)`
+            // in O(depth + written extents) time so reads never expose stale disk data
+            // beyond prior EOF and large sparse holes never scan block-by-block.
+            let start_blk = old_size / block_size;
+            let end_blk = new_size.div_ceil(block_size);
+            let mut cur_blk = start_blk;
+            let mut zeroed_any = false;
+            while cur_blk < end_blk {
+                let Ok(cur_u32) = u32::try_from(cur_blk) else {
+                    break;
+                };
+                let Some((ext_logical, ext_phys, ext_len)) =
+                    self.next_written_extent_from(raw_guard, cur_u32, scratch)?
+                else {
+                    break;
+                };
+                let ext_start = u64::from(ext_logical);
+                if ext_start >= end_blk {
+                    break;
+                }
+                let ext_end = ext_start.saturating_add(u64::from(ext_len));
+                let first = cur_blk.max(ext_start);
+                let last = end_blk.min(ext_end);
+                for blk_idx in first..last {
+                    let offset_in_ext = (blk_idx - ext_start) as u32;
+                    let phys = ext_phys
+                        .checked_add(offset_in_ext)
+                        .ok_or(FsError::Invalid)?;
+                    let blk_start = blk_idx * block_size;
+                    let z_start = old_size.saturating_sub(blk_start) as usize;
+                    let z_end = (new_size.min(blk_start + block_size) - blk_start) as usize;
+                    if z_start < z_end {
+                        if z_start == 0 && z_end == block_size_usize {
+                            scratch.block_mut().fill(0);
+                        } else {
+                            self.read_block(phys, scratch.block_mut())?;
+                            scratch.block_mut()[z_start..z_end].fill(0);
+                        }
+                        self.write_block(phys, scratch.block())?;
+                        zeroed_any = true;
+                    }
+                }
+                cur_blk = last;
+            }
+            if zeroed_any {
+                self.flush_device()?;
+            }
+            let mut next_raw = *raw_guard;
+            next_raw.size_lo = new_size as u32;
+            next_raw.size_high_or_dir_acl = (new_size >> 32) as u32;
+            next_raw.mtime = ts;
+            next_raw.ctime = ts;
+            let tx = ExtentTxBuilder::try_new(block_size_usize)?;
+            tx.commit_with_inode(
+                self,
+                journal,
+                inode.ino as u32,
+                inode_target,
+                raw_guard,
+                &next_raw,
+                None,
+                scratch,
+            )?;
+            inode.size.store(new_size, Ordering::Release);
+            inode.zero_cached_range(old_size, new_size);
+            return Ok(());
+        }
+
+        // Ordered-data rule: zero partial tail of the kept final block before shrinking size.
+        let offset_in_block = (new_size % block_size) as usize;
+        if offset_in_block != 0 && new_size < old_size {
+            let file_block = u32::try_from(new_size / block_size).map_err(|_| FsError::Invalid)?;
+            if let Some(phys) = self.map_extent_block(raw_guard, file_block, &[], &[], scratch)? {
+                self.read_block(phys, scratch.block_mut())?;
+                scratch.block_mut()[offset_in_block..].fill(0);
+                self.write_block(phys, scratch.block())?;
+                self.flush_device()?;
+            }
+        }
+
+        let first_freed: u64 = new_size.div_ceil(block_size);
+        let first_data = self.superblock.read().first_data_block;
+
+        // Iteratively remove rightmost data blocks (one atomic JBD2 tx per freed
+        // block) and empty external extent blocks covering `>= first_freed`.
+        loop {
+            let mut path = [ExtentPathLevel {
+                block: None,
+                idx_pos: 0,
+            }; (EXT4_EXT_MAX_DEPTH as usize) + 1];
+            let root = root_bytes(raw_guard);
+            let root_hdr = validate_node(&root, None, self.blocks_count, first_data)?;
+            if root_hdr.entries == 0 {
+                break;
+            }
+
+            let mut path_len = 1usize;
+            if root_hdr.depth == 0 {
+                path[0] = ExtentPathLevel {
+                    block: None,
+                    idx_pos: usize::from(root_hdr.entries - 1),
+                };
+            } else {
+                let pos0 = usize::from(root_hdr.entries - 1);
+                path[0] = ExtentPathLevel {
+                    block: None,
+                    idx_pos: pos0,
+                };
+                let mut cur_block = decode_idx(&root, pos0)?.leaf_block()?;
+                let mut expected_depth = root_hdr.depth - 1;
+                loop {
+                    self.read_physical_block(cur_block, scratch.block_mut())?;
+                    let hdr = validate_node(
+                        scratch.block(),
+                        Some(expected_depth),
+                        self.blocks_count,
+                        first_data,
+                    )?;
+                    if hdr.entries == 0 {
+                        path[path_len] = ExtentPathLevel {
+                            block: Some(cur_block),
+                            idx_pos: 0,
+                        };
+                        path_len += 1;
+                        break;
+                    }
+                    let last_idx = usize::from(hdr.entries - 1);
+                    path[path_len] = ExtentPathLevel {
+                        block: Some(cur_block),
+                        idx_pos: last_idx,
+                    };
+                    path_len += 1;
+                    if hdr.depth == 0 {
+                        break;
+                    }
+                    cur_block = decode_idx(scratch.block(), last_idx)?.leaf_block()?;
+                    expected_depth -= 1;
+                }
+            }
+
+            let leaf_level = path[path_len - 1];
+            let units = inode_block_units(raw_guard, self.block_size);
+
+            if let Some(lb) = leaf_level.block {
+                let mut leaf_pre = Ext2BlockBuf::try_new_zeroed(block_size_usize)?;
+                self.read_physical_block(lb, &mut leaf_pre)?;
+                let mut hdr = decode_header(&leaf_pre)?;
+                if hdr.entries == 0 {
+                    // Unlink and free empty external extent node atomically.
+                    let parent = path[path_len - 2];
+                    let mut tx = ExtentTxBuilder::try_new(block_size_usize)?;
+                    tx.mapping_delta = -1;
+                    tx.stage_block_free(self, lb, scratch)?;
+                    let mut next_raw = *raw_guard;
+                    if let Some(pb) = parent.block {
+                        let mut p_pre = Ext2BlockBuf::try_new_zeroed(block_size_usize)?;
+                        self.read_physical_block(pb, &mut p_pre)?;
+                        let mut p_post = Ext2BlockBuf::try_new_zeroed(block_size_usize)?;
+                        p_post.copy_from_slice(&p_pre);
+                        let mut ph = decode_header(&p_post)?;
+                        // Never commit an external internal node (`depth > 0`) with
+                        // `entries == 0` (rejected by `validate_node`). Fail closed
+                        // before mutating disk when truncating a pre-existing depth>=2
+                        // image would empty an external index node.
+                        if ph.entries <= 1 {
+                            return Err(FsError::NotSupported);
+                        }
+                        shift_entries_left(&mut p_post, usize::from(ph.entries), parent.idx_pos, 1);
+                        ph.entries -= 1;
+                        encode_header(&mut p_post, ph);
+                        tx.stage_home(pb, &p_pre, &p_post)?;
+                    } else {
+                        let mut root_buf = root_bytes(&next_raw);
+                        let mut ph = decode_header(&root_buf)?;
+                        shift_entries_left(
+                            &mut root_buf,
+                            usize::from(ph.entries),
+                            parent.idx_pos,
+                            1,
+                        );
+                        ph.entries -= 1;
+                        if ph.entries == 0 {
+                            ph.depth = 0;
+                        }
+                        encode_header(&mut root_buf, ph);
+                        write_root_bytes(&mut next_raw, &root_buf);
+                    }
+                    next_raw.blocks_lo = next_raw
+                        .blocks_lo
+                        .checked_sub(units)
+                        .ok_or(FsError::Invalid)?;
+                    tx.commit_with_inode(
+                        self,
+                        journal,
+                        inode.ino as u32,
+                        inode_target,
+                        raw_guard,
+                        &next_raw,
+                        None,
+                        scratch,
+                    )?;
+                    continue;
+                }
+                if hdr.depth == 0 {
+                    let last = usize::from(hdr.entries - 1);
+                    let ext = decode_extent(&leaf_pre, last)?;
+                    let ext_len = ext.len();
+                    let ext_end = ext.logical_end()?;
+                    if ext_end <= first_freed {
+                        break;
+                    }
+                    // Free the single rightmost block of `ext` atomically through JBD2.
+                    let phys_base = ext.physical()?;
+                    let freed_phys = phys_base
+                        .checked_add(u32::from(ext_len - 1))
+                        .ok_or(FsError::Invalid)?;
+                    let mut leaf_post = Ext2BlockBuf::try_new_zeroed(block_size_usize)?;
+                    leaf_post.copy_from_slice(&leaf_pre);
+                    if ext_len == 1 {
+                        let off = EXT4_EXT_HEADER_SIZE + last * EXT4_EXT_ENTRY_SIZE;
+                        leaf_post[off..off + EXT4_EXT_ENTRY_SIZE].fill(0);
+                        hdr.entries -= 1;
+                        encode_header(&mut leaf_post, hdr);
+                    } else {
+                        let updated = if ext.is_unwritten() {
+                            Ext4Extent::unwritten(ext.logical, ext_len - 1, phys_base)?
+                        } else {
+                            Ext4Extent::written(ext.logical, ext_len - 1, phys_base)
+                        };
+                        encode_extent(&mut leaf_post, last, updated);
+                    }
+                    let mut next_raw = *raw_guard;
+                    next_raw.blocks_lo = next_raw
+                        .blocks_lo
+                        .checked_sub(units)
+                        .ok_or(FsError::Invalid)?;
+                    let mut tx = ExtentTxBuilder::try_new(block_size_usize)?;
+                    tx.stage_block_free(self, freed_phys, scratch)?;
+                    tx.stage_home(lb, &leaf_pre, &leaf_post)?;
+                    tx.commit_with_inode(
+                        self,
+                        journal,
+                        inode.ino as u32,
+                        inode_target,
+                        raw_guard,
+                        &next_raw,
+                        None,
+                        scratch,
+                    )?;
+                    continue;
+                }
+                break;
+            } else {
+                // Depth-0 inline root: free the single rightmost block atomically through JBD2.
+                let mut root_buf = root_bytes(raw_guard);
+                let mut hdr = decode_header(&root_buf)?;
+                let last = usize::from(hdr.entries - 1);
+                let ext = decode_extent(&root_buf, last)?;
+                let ext_len = ext.len();
+                let ext_end = ext.logical_end()?;
+                if ext_end <= first_freed {
+                    break;
+                }
+                let phys_base = ext.physical()?;
+                let freed_phys = phys_base
+                    .checked_add(u32::from(ext_len - 1))
+                    .ok_or(FsError::Invalid)?;
+                if ext_len == 1 {
+                    let off = EXT4_EXT_HEADER_SIZE + last * EXT4_EXT_ENTRY_SIZE;
+                    root_buf[off..off + EXT4_EXT_ENTRY_SIZE].fill(0);
+                    hdr.entries -= 1;
+                    encode_header(&mut root_buf, hdr);
+                } else {
+                    let updated = if ext.is_unwritten() {
+                        Ext4Extent::unwritten(ext.logical, ext_len - 1, phys_base)?
+                    } else {
+                        Ext4Extent::written(ext.logical, ext_len - 1, phys_base)
+                    };
+                    encode_extent(&mut root_buf, last, updated);
+                }
+                let mut next_raw = *raw_guard;
+                write_root_bytes(&mut next_raw, &root_buf);
+                next_raw.blocks_lo = next_raw
+                    .blocks_lo
+                    .checked_sub(units)
+                    .ok_or(FsError::Invalid)?;
+                let mut tx = ExtentTxBuilder::try_new(block_size_usize)?;
+                tx.stage_block_free(self, freed_phys, scratch)?;
+                tx.commit_with_inode(
+                    self,
+                    journal,
+                    inode.ino as u32,
+                    inode_target,
+                    raw_guard,
+                    &next_raw,
+                    None,
+                    scratch,
+                )?;
+            }
+        }
+
+        // Publish final size and timestamps atomically through JBD2.
+        let mut next_raw = *raw_guard;
+        next_raw.size_lo = new_size as u32;
+        next_raw.size_high_or_dir_acl = (new_size >> 32) as u32;
+        next_raw.mtime = ts;
+        next_raw.ctime = ts;
+        let tx = ExtentTxBuilder::try_new(block_size_usize)?;
+        tx.commit_with_inode(
+            self,
+            journal,
+            inode.ino as u32,
+            inode_target,
+            raw_guard,
+            &next_raw,
+            None,
+            scratch,
+        )?;
+        inode.discard_dirty_from_locked(self, new_size);
+        inode.size.store(new_size, Ordering::Release);
+        inode.zero_cached_range(new_size, old_size);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+    use block::{Bio, BlockDevice, BlockError, DurabilityGuarantee};
+
+    struct MemBlockDev {
+        data: Mutex<Vec<u8>>,
+    }
+
+    impl MemBlockDev {
+        fn new(bytes: Vec<u8>) -> Self {
+            Self {
+                data: Mutex::new(bytes),
+            }
+        }
+    }
+
+    impl BlockDevice for MemBlockDev {
+        fn name(&self) -> &str {
+            "ext4test0"
+        }
+        fn sector_size(&self) -> u32 {
+            512
+        }
+        fn capacity_sectors(&self) -> u64 {
+            (self.data.lock().len() / 512) as u64
+        }
+        fn is_read_only(&self) -> bool {
+            false
+        }
+        fn durability(&self) -> DurabilityGuarantee {
+            DurabilityGuarantee::FlushBarrier
+        }
+        fn read_sync(&self, sector: u64, buf: &mut [u8]) -> Result<usize, BlockError> {
+            let off = (sector as usize) * 512;
+            let guard = self.data.lock();
+            if off + buf.len() > guard.len() {
+                return Err(BlockError::Invalid);
+            }
+            buf.copy_from_slice(&guard[off..off + buf.len()]);
+            Ok(buf.len())
+        }
+        fn write_sync(&self, sector: u64, buf: &[u8]) -> Result<usize, BlockError> {
+            let off = (sector as usize) * 512;
+            let mut guard = self.data.lock();
+            if off + buf.len() > guard.len() {
+                return Err(BlockError::Invalid);
+            }
+            guard[off..off + buf.len()].copy_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&self) -> Result<(), BlockError> {
+            Ok(())
+        }
+        fn submit_bio(&self, _bio: Bio) -> Result<(), BlockError> {
+            Err(BlockError::NotSupported)
+        }
+    }
+
+    /// Build a minimal valid 4 KiB-block ext4 image with `EXTENTS | 64BIT | FLEX_BG`,
+    /// 64-byte group descriptors, 256-byte inodes, extent-mapped root dir & journal inode.
+    fn build_ext4_test_image() -> Vec<u8> {
+        const BLK: usize = 4096;
+        const TOTAL_BLOCKS: u32 = 128;
+        const INODE_SIZE: u16 = 256;
+        const INODES_COUNT: u32 = 64;
+        const JOURNAL_START: u32 = 12;
+        const JOURNAL_BLOCKS: u32 = 16;
+        const ROOT_DIR_BLOCK: u32 = 10;
+        const SEED_FILE_BLOCK: u32 = 11;
+
+        let mut img = vec![0u8; TOTAL_BLOCKS as usize * BLK];
+
+        // Superblock at byte 1024 (block 0).
+        let mut sb = Ext2Superblock {
+            inodes_count: INODES_COUNT,
+            blocks_count: TOTAL_BLOCKS,
+            r_blocks_count: 0,
+            free_blocks_count: TOTAL_BLOCKS - (JOURNAL_START + JOURNAL_BLOCKS),
+            free_inodes_count: INODES_COUNT - 11,
+            first_data_block: 0,
+            log_block_size: 2, // 4096
+            log_frag_size: 2,
+            blocks_per_group: TOTAL_BLOCKS,
+            frags_per_group: TOTAL_BLOCKS,
+            inodes_per_group: INODES_COUNT,
+            mtime: 0,
+            wtime: 0,
+            mnt_count: 0,
+            max_mnt_count: -1,
+            magic: EXT2_SUPER_MAGIC,
+            state: 1,
+            errors: 1,
+            minor_rev_level: 0,
+            lastcheck: 0,
+            checkinterval: 0,
+            creator_os: EXT2_OS_LINUX,
+            rev_level: 1,
+            def_resuid: 0,
+            def_resgid: 0,
+            first_ino: 11,
+            inode_size: INODE_SIZE,
+            block_group_nr: 0,
+            feature_compat: EXT3_FEATURE_COMPAT_HAS_JOURNAL,
+            feature_incompat: EXT2_FEATURE_INCOMPAT_FILETYPE
+                | EXT4_FEATURE_INCOMPAT_EXTENTS
+                | EXT4_FEATURE_INCOMPAT_64BIT
+                | EXT4_FEATURE_INCOMPAT_FLEX_BG,
+            feature_ro_compat: EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER
+                | EXT2_FEATURE_RO_COMPAT_LARGE_FILE
+                | EXT4_FEATURE_RO_COMPAT_HUGE_FILE
+                | EXT4_FEATURE_RO_COMPAT_DIR_NLINK
+                | EXT4_FEATURE_RO_COMPAT_EXTRA_ISIZE,
+            uuid: [0x42; 16],
+            volume_name: [0; 16],
+            last_mounted: [0; 64],
+            algo_bitmap: 0,
+            prealloc_blocks: 0,
+            prealloc_dir_blocks: 0,
+            reserved_gdt_blocks: 0,
+            journal_uuid: [0; 16],
+            journal_inum: 8,
+            journal_dev: 0,
+            last_orphan: 0,
+            _padding: [0; 788],
+        };
+        // Set s_desc_size = 64 at `_padding[18..20]`.
+        sb._padding[18..20].copy_from_slice(&64u16.to_le_bytes());
+        let sb_bytes =
+            unsafe { core::slice::from_raw_parts(&sb as *const Ext2Superblock as *const u8, 1024) };
+        img[1024..2048].copy_from_slice(sb_bytes);
+
+        // Block 1: 64-byte group descriptor (low 32 bytes populated, high 32 bytes zero).
+        // Layout:
+        // 0: superblock, 1: BGDT, 2: block bitmap, 3: inode bitmap, 4..8: inode table (64 * 256 / 4096 = 4 blocks)
+        // 8..10: unused structural gap? Keep tightly packed:
+        // 0: SB, 1: BGDT, 2: blk_bmp, 3: ino_bmp, 4..8: inode_table (4..=7), 10: root dir, 11: seed file, 12..28: journal.
+        // Mark blocks 0..28 allocated except 8..10 -> let's pack tightly:
+        // 0: SB, 1: BGDT, 2: blk_bmp, 3: ino_bmp, 4..8: inode_table (blocks 4,5,6,7),
+        // 8: root dir, 9: seed file, 10..26: journal (16 blocks).
+        let root_dir_blk: u32 = 8;
+        let seed_blk: u32 = 9;
+        let j_start: u32 = 10;
+        let used_blocks: u32 = j_start + JOURNAL_BLOCKS; // 26
+        let _ = (ROOT_DIR_BLOCK, SEED_FILE_BLOCK, JOURNAL_START);
+
+        // Update free_blocks_count in superblock to match exact used_blocks = 26.
+        sb.free_blocks_count = TOTAL_BLOCKS - used_blocks;
+        let sb_bytes =
+            unsafe { core::slice::from_raw_parts(&sb as *const Ext2Superblock as *const u8, 1024) };
+        img[1024..2048].copy_from_slice(sb_bytes);
+
+        let gd = Ext2GroupDesc {
+            block_bitmap: 2,
+            inode_bitmap: 3,
+            inode_table: 4,
+            free_blocks_count: (TOTAL_BLOCKS - used_blocks) as u16,
+            free_inodes_count: (INODES_COUNT - 11) as u16,
+            used_dirs_count: 1,
+            pad: 0,
+            reserved: [0; 12],
+        };
+        let gd_bytes =
+            unsafe { core::slice::from_raw_parts(&gd as *const Ext2GroupDesc as *const u8, 32) };
+        img[BLK..BLK + 32].copy_from_slice(gd_bytes);
+
+        // Block 2: block bitmap (bits 0..used_blocks set).
+        for b in 0..used_blocks as usize {
+            img[2 * BLK + b / 8] |= 1u8 << (b % 8);
+        }
+        // Block 3: inode bitmap (reserved 1..=10 + inode 12 = seed.bin; inode 11 free).
+        for bit in 0..10usize {
+            img[3 * BLK + bit / 8] |= 1u8 << (bit % 8);
+        }
+        img[3 * BLK + 11 / 8] |= 1u8 << (11 % 8);
+
+        let write_inode = |img: &mut [u8], ino: u32, raw: &Ext2InodeRaw| {
+            let idx = (ino - 1) as usize;
+            let off = 4 * BLK + idx * (INODE_SIZE as usize);
+            img[off..off + size_of::<Ext2InodeRaw>()].copy_from_slice(Ext2Fs::inode_bytes(raw));
+        };
+
+        let make_extent_root = |ext: Ext4Extent| -> [u32; 15] {
+            let mut buf = [0u8; 60];
+            encode_header(
+                &mut buf,
+                Ext4ExtentHeader {
+                    magic: EXT4_EXT_MAGIC,
+                    entries: 1,
+                    max: 4,
+                    depth: 0,
+                    generation: 0,
+                },
+            );
+            encode_extent(&mut buf, 0, ext);
+            bytes_to_block_words(&buf)
+        };
+
+        // Inode 2: root directory with EXT4_EXTENTS_FL.
+        let mut root_raw = Ext2InodeRaw::default();
+        root_raw.mode = EXT2_S_IFDIR | 0o755;
+        root_raw.links_count = 2;
+        root_raw.size_lo = BLK as u32;
+        root_raw.blocks_lo = (BLK / 512) as u32;
+        root_raw.flags = EXT4_EXTENTS_FL;
+        root_raw.block = make_extent_root(Ext4Extent::written(0, 1, root_dir_blk));
+        write_inode(&mut img, 2, &root_raw);
+
+        // Inode 8: journal inode with EXT4_EXTENTS_FL (1 contiguous extent of 16 blocks).
+        let mut j_raw = Ext2InodeRaw::default();
+        j_raw.mode = EXT2_S_IFREG | 0o600;
+        j_raw.links_count = 1;
+        j_raw.size_lo = JOURNAL_BLOCKS * BLK as u32;
+        j_raw.blocks_lo = JOURNAL_BLOCKS * (BLK / 512) as u32;
+        j_raw.flags = EXT4_EXTENTS_FL;
+        j_raw.block = make_extent_root(Ext4Extent::written(0, JOURNAL_BLOCKS as u16, j_start));
+        write_inode(&mut img, 8, &j_raw);
+
+        // Inode 12: pre-seeded file "seed.bin" with EXT4_EXTENTS_FL.
+        let mut seed_raw = Ext2InodeRaw::default();
+        seed_raw.mode = EXT2_S_IFREG | 0o644;
+        seed_raw.links_count = 1;
+        seed_raw.size_lo = 16;
+        seed_raw.blocks_lo = (BLK / 512) as u32;
+        seed_raw.flags = EXT4_EXTENTS_FL;
+        seed_raw.block = make_extent_root(Ext4Extent::written(0, 1, seed_blk));
+        write_inode(&mut img, 12, &seed_raw);
+        img[seed_blk as usize * BLK..seed_blk as usize * BLK + 16]
+            .copy_from_slice(b"EXT4-SEED-OKAY!!");
+
+        // Root directory entries: ".", "..", "seed.bin".
+        let dir = &mut img[root_dir_blk as usize * BLK..(root_dir_blk as usize + 1) * BLK];
+        // "." (12 bytes)
+        dir[0..4].copy_from_slice(&2u32.to_le_bytes());
+        dir[4..6].copy_from_slice(&12u16.to_le_bytes());
+        dir[6] = 1;
+        dir[7] = EXT2_FT_DIR;
+        dir[8] = b'.';
+        // ".." (12 bytes)
+        dir[12..16].copy_from_slice(&2u32.to_le_bytes());
+        dir[16..18].copy_from_slice(&12u16.to_le_bytes());
+        dir[18] = 2;
+        dir[19] = EXT2_FT_DIR;
+        dir[20..22].copy_from_slice(b"..");
+        // "seed.bin" (remaining bytes)
+        dir[24..28].copy_from_slice(&12u32.to_le_bytes());
+        dir[28..30].copy_from_slice(&((BLK - 24) as u16).to_le_bytes());
+        dir[30] = 8;
+        dir[31] = EXT2_FT_REG_FILE;
+        dir[32..40].copy_from_slice(b"seed.bin");
+
+        // JBD2 v2 superblock at journal block 0 (clean: s_start = 0).
+        let jsb = &mut img[j_start as usize * BLK..(j_start as usize + 1) * BLK];
+        jsb[0..4].copy_from_slice(&JBD2_MAGIC.to_be_bytes());
+        jsb[4..8].copy_from_slice(&JBD2_SUPERBLOCK_V2.to_be_bytes());
+        jsb[12..16].copy_from_slice(&(BLK as u32).to_be_bytes());
+        jsb[16..20].copy_from_slice(&JOURNAL_BLOCKS.to_be_bytes());
+        jsb[20..24].copy_from_slice(&1u32.to_be_bytes()); // s_first = 1
+        jsb[24..28].copy_from_slice(&1u32.to_be_bytes()); // s_sequence = 1
+        jsb[28..32].copy_from_slice(&0u32.to_be_bytes()); // s_start = 0
+        jsb[48..64].copy_from_slice(&[0x42; 16]); // s_uuid matches sb.uuid
+        jsb[64..68].copy_from_slice(&1u32.to_be_bytes()); // s_nr_users = 1
+
+        img
+    }
+
+    #[test]
+    fn ext4_extent_node_encode_decode_and_validation() {
+        let mut buf = [0u8; 60];
+        encode_header(
+            &mut buf,
+            Ext4ExtentHeader {
+                magic: EXT4_EXT_MAGIC,
+                entries: 2,
+                max: 4,
+                depth: 0,
+                generation: 0,
+            },
+        );
+        encode_extent(&mut buf, 0, Ext4Extent::written(0, 4, 100));
+        encode_extent(&mut buf, 1, Ext4Extent::unwritten(10, 3, 200).unwrap());
+
+        let hdr = validate_node(&buf, Some(0), 500, 0).expect("valid leaf node");
+        assert_eq!(hdr.entries, 2);
+        let e0 = decode_extent(&buf, 0).unwrap();
+        assert!(!e0.is_unwritten());
+        assert_eq!(e0.len(), 4);
+        assert_eq!(e0.physical().unwrap(), 100);
+        let e1 = decode_extent(&buf, 1).unwrap();
+        assert!(e1.is_unwritten());
+        assert_eq!(e1.len(), 3);
+        assert_eq!(e1.physical().unwrap(), 200);
+
+        // Overlapping extents must be rejected.
+        encode_extent(&mut buf, 1, Ext4Extent::written(3, 2, 200));
+        assert_eq!(validate_node(&buf, Some(0), 500, 0), Err(FsError::Invalid));
+
+        // Bad magic must be rejected.
+        buf[0] = 0;
+        assert_eq!(validate_node(&buf, Some(0), 500, 0), Err(FsError::Invalid));
+    }
+
+    #[test]
+    fn ext4_extent_leaf_coalesce_and_unwritten_conversion() {
+        let mut buf = [0u8; 60];
+        let mut hdr = Ext4ExtentHeader {
+            magic: EXT4_EXT_MAGIC,
+            entries: 0,
+            max: 4,
+            depth: 0,
+            generation: 0,
+        };
+        encode_header(&mut buf, hdr);
+
+        // Insert block 0 -> phys 10, then block 1 -> phys 11 (right-extend),
+        // then block 3 -> phys 13, then block 2 -> phys 12 (double-merge!).
+        assert!(try_insert_written_in_leaf(&mut buf, &mut hdr, 0, 10).unwrap());
+        assert!(try_insert_written_in_leaf(&mut buf, &mut hdr, 1, 11).unwrap());
+        assert_eq!(hdr.entries, 1);
+        assert_eq!(decode_extent(&buf, 0).unwrap().len(), 2);
+
+        assert!(try_insert_written_in_leaf(&mut buf, &mut hdr, 3, 13).unwrap());
+        assert_eq!(hdr.entries, 2);
+        assert!(try_insert_written_in_leaf(&mut buf, &mut hdr, 2, 12).unwrap());
+        assert_eq!(hdr.entries, 1);
+        let merged = decode_extent(&buf, 0).unwrap();
+        assert_eq!(merged.logical, 0);
+        assert_eq!(merged.len(), 4);
+        assert_eq!(merged.physical().unwrap(), 10);
+
+        // Unwritten extent [10..15) split around logical 12 -> 3 pieces!
+        encode_extent(&mut buf, 1, Ext4Extent::unwritten(10, 5, 50).unwrap());
+        hdr.entries = 2;
+        encode_header(&mut buf, hdr);
+        assert!(try_convert_unwritten_in_leaf(&mut buf, &mut hdr, 1, 12).unwrap());
+        assert_eq!(hdr.entries, 4);
+        let p0 = decode_extent(&buf, 1).unwrap();
+        let p1 = decode_extent(&buf, 2).unwrap();
+        let p2 = decode_extent(&buf, 3).unwrap();
+        assert!(p0.is_unwritten() && p0.logical == 10 && p0.len() == 2);
+        assert!(
+            !p1.is_unwritten() && p1.logical == 12 && p1.len() == 1 && p1.physical().unwrap() == 52
+        );
+        assert!(
+            p2.is_unwritten() && p2.logical == 13 && p2.len() == 2 && p2.physical().unwrap() == 53
+        );
+    }
+
+    #[test]
+    fn ext4_extent_live_mount_write_grow_truncate_and_remount() {
+        let _heap_guard = crate::HEAP_TEST_LOCK.lock();
+        let dev = Arc::new(MemBlockDev::new(build_ext4_test_image()));
+        let fs = Ext2Fs::mount(dev.clone()).expect("mount ext4 extent image");
+        assert_eq!(fs.fs_type(), "ext4");
+
+        // 1) Read pre-seeded extent-mapped file via extent map + block read.
+        let root = fs.root_inode();
+        let seed = fs.lookup(&root, "seed.bin").expect("lookup seed.bin");
+        let seed_ext2 = seed.as_any().downcast_ref::<Ext2Inode>().unwrap();
+        let seed_phys = fs
+            .map_file_block(&seed_ext2.raw.read(), 0)
+            .expect("map seed.bin block 0")
+            .expect("seed.bin block 0 mapped");
+        let mut blk_buf = [0u8; 4096];
+        fs.read_block(seed_phys, &mut blk_buf).unwrap();
+        assert_eq!(&blk_buf[..16], b"EXT4-SEED-OKAY!!");
+
+        let baseline_free = fs.statfs().unwrap().f_bfree;
+
+        // 2) Create a new file and write 6 non-contiguous sparse blocks (0, 2, 4, 6, 8, 10)
+        //    so the inline 4-entry extent root MUST grow from depth 0 -> depth 1!
+        let file = fs
+            .create(
+                &root,
+                "grown.bin",
+                FileMode::regular(0o644),
+                &crate::topology::write().setup(0, 0),
+            )
+            .expect("create grown.bin");
+        let file_ino = file.ino();
+
+        for (i, blk) in [0u64, 2, 4, 6, 8, 10].iter().enumerate() {
+            let payload = [(b'A' + i as u8); 16];
+            assert_eq!(file.write_at(blk * 4096, &payload).unwrap(), 16);
+        }
+        fs.sync().expect("sync grown.bin");
+
+        // Verify root grew to depth 1 and all 6 extents + sparse holes map accurately.
+        let ext2_file = file.as_any().downcast_ref::<Ext2Inode>().unwrap();
+        let raw_snap = *ext2_file.raw.read();
+        let root_hdr = decode_header(&root_bytes(&raw_snap)).unwrap();
+        assert_eq!(
+            root_hdr.depth, 1,
+            "6 non-contiguous extents must grow root to depth 1"
+        );
+
+        for (i, blk) in [0u32, 2, 4, 6, 8, 10].iter().enumerate() {
+            let phys = fs
+                .map_file_block(&raw_snap, *blk)
+                .expect("map extent block")
+                .expect("written extent must map");
+            fs.read_block(phys, &mut blk_buf).unwrap();
+            assert_eq!(&blk_buf[..16], &[(b'A' + i as u8); 16]);
+            // Odd gap blocks must map as sparse holes (`None`).
+            if *blk < 10 {
+                assert_eq!(fs.map_file_block(&raw_snap, *blk + 1).unwrap(), None);
+            }
+        }
+
+        // 3) Truncate to 0 and verify ALL 6 data blocks + 1 external extent block are reclaimed!
+        file.truncate(0).expect("truncate grown.bin to 0");
+        fs.sync().expect("sync after truncate");
+        let after_trunc_free = fs.statfs().unwrap().f_bfree;
+        assert_eq!(
+            after_trunc_free, baseline_free,
+            "truncate(0) must reclaim both data blocks and external extent block"
+        );
+        let post_hdr = decode_header(&root_bytes(&ext2_file.raw.read())).unwrap();
+        assert_eq!(post_hdr.depth, 0);
+        assert_eq!(post_hdr.entries, 0);
+
+        // 4) Unlink and remount from persisted image to verify complete mount-time ownership proof!
+        drop(file);
+        fs.unlink(
+            &root,
+            "grown.bin",
+            file_ino,
+            Some(false),
+            &crate::topology::write().setup(0, 0),
+        )
+        .expect("unlink grown.bin");
+        fs.shutdown_sync().expect("shutdown_sync");
+        drop(root);
+        drop(seed);
+        drop(fs);
+
+        let remounted = Ext2Fs::mount(dev).expect("remount ext4 image cleanly");
+        assert_eq!(remounted.fs_type(), "ext4");
+        assert_eq!(remounted.statfs().unwrap().f_bfree, baseline_free);
+    }
+}

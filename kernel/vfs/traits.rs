@@ -221,8 +221,8 @@ pub trait FileSystem: Send + Sync {
             "devpts" => 0x0000_1cd1_i64,          // DEVPTS_SUPER_MAGIC
             "proc" => 0x9fa0_i64,                 // PROC_SUPER_MAGIC
             "sysfs" => crate::sysfs::SYSFS_MAGIC as i64,
-            "cgroup2" => 0x6367_7270_i64, // CGROUP2_SUPER_MAGIC
-            "ext2" => 0xef53_i64,         // EXT2_SUPER_MAGIC
+            "cgroup2" => 0x6367_7270_i64,  // CGROUP2_SUPER_MAGIC
+            "ext2" | "ext4" => 0xef53_i64, // EXT2/EXT4_SUPER_MAGIC
             "overlay" => crate::overlayfs::OVERLAYFS_SUPER_MAGIC,
             _ => 0x5a45_524f_i64, // "ZERO" fallback magic
         };
@@ -258,6 +258,16 @@ pub trait FileSystem: Send + Sync {
     /// on-disk journal is left idle (`s_start == 0`).
     fn shutdown_sync(&self) -> Result<(), FsError> {
         self.sync()
+    }
+
+    /// Best-effort bounded dirty-page writeback for memory-pressure reclaim and
+    /// periodic background flushing.
+    ///
+    /// Returns the number of dirty pages persisted and freed/cleaned. When
+    /// `nonblocking == true`, implementations MUST avoid blocking on locks
+    /// that could already be held by a caller triggering buddy/cache reclaim.
+    fn writeback_dirty(&self, _target_pages: usize, _nonblocking: bool) -> usize {
+        0
     }
 
     /// Report a latched I/O failure without touching the device.

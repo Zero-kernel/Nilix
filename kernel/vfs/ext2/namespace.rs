@@ -299,6 +299,12 @@ impl NamespacePlan {
                     {
                         return Err(FsError::Invalid);
                     }
+                } else if (n.flags & EXT4_EXTENTS_FL) != 0
+                    && n.mode & EXT2_S_IFMT == EXT2_S_IFREG
+                    && fs.superblock.read().has_extents()
+                {
+                    expected.flags = EXT4_EXTENTS_FL;
+                    expected.block = extents::empty_root_block_words();
                 }
                 if Ext2Fs::inode_bytes(&expected) != Ext2Fs::inode_bytes(n) {
                     return Err(FsError::Invalid);
@@ -309,7 +315,8 @@ impl NamespacePlan {
                 if x.old_child.links_count != 0
                     || x.old_child.blocks_lo != 0
                     || (!inline
-                        && (x.old_child.size_lo != 0 || x.old_child.block.iter().any(|b| *b != 0)))
+                        && (x.old_child.size_lo != 0
+                            || !extents::is_empty_extent_root(&x.old_child)))
                     || (x.predecessor == 0 && x.old_head != i.new_ino)
                     || Ext2Fs::inode_bytes(&self.new_child) != Ext2Fs::inode_bytes(&zero)
                 {
@@ -361,7 +368,7 @@ impl NamespacePlan {
                 || (!inline
                     && (child.size_lo != 0
                         || child.size_high_or_dir_acl != 0
-                        || child.block.iter().any(|b| *b != 0)))
+                        || !extents::is_empty_extent_root(&child)))
                 || Ext2Fs::inode_bytes(&self.new_child) != Ext2Fs::inode_bytes(&zero)
             {
                 return Err(FsError::Invalid);
@@ -471,11 +478,16 @@ impl NamespacePlan {
         }
         if matches!(i.kind, INODE_FREE | ORPHAN_ALLOC | UNLINK_FREE) && home == target.block {
             let tail_len = fs.namespace_tail_len()?;
+            let new_tail = if i.kind == ORPHAN_ALLOC {
+                fs.new_inode_tail()?
+            } else {
+                [0; 128]
+            };
             change(
                 bytes,
                 target.start + size_of::<Ext2InodeRaw>(),
                 &x.old_tail[..tail_len],
-                &[0; 128][..tail_len],
+                &new_tail[..tail_len],
                 forward,
             )?;
         }
@@ -1392,7 +1404,7 @@ impl Ext2Fs {
             && (is_inline(&child_raw)
                 || (child_raw.size_lo == 0
                     && child_raw.size_high_or_dir_acl == 0
-                    && child_raw.block.iter().all(|&b| b == 0)));
+                    && extents::is_empty_extent_root(&child_raw)));
         let use_unlink_free = unlink_free_candidate && self.try_claim_for_unlink_free(&child);
         if !use_unlink_free {
             let chain = self.read_orphan_chain(journal, &[], &[], &mut scratch)?;
@@ -1859,6 +1871,10 @@ impl Ext2Fs {
             raw.mtime = raw.atime;
             raw.ctime = raw.atime;
             raw.dtime = sb.last_orphan;
+            if !directory && mode.is_file() && sb.has_extents() {
+                raw.flags = EXT4_EXTENTS_FL;
+                raw.block = extents::empty_root_block_words();
+            }
             if let Some(target) = target.filter(|target| target.len() < 60) {
                 raw.size_lo = target.len() as u32;
                 for (index, byte) in target.bytes().enumerate() {

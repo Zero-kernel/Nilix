@@ -2638,6 +2638,11 @@ pub struct MmState {
     /// `start`. Inherited across `fork()` and cleared on `execve()`.
     pub sealed_ranges: mm::AdmittedMap<usize, usize>,
 
+    /// Per-range 2 MiB huge-page policy intervals `start -> (end, policy)`
+    /// (`HUGE_POLICY_HUGETLB`, `HUGE_POLICY_THP`, or `HUGE_POLICY_NOHUGE`).
+    /// Inherited across `fork()`, trimmed on `munmap`/`mremap`, cleared on `execve()`.
+    pub huge_ranges: mm::AdmittedMap<usize, (usize, u8)>,
+
     /// `mbind(237)` per-range NUMA memory policy intervals `(start, end, mode)`.
     /// Inherited across `fork()` and cleared on `execve()`.
     pub mbind_policies: mm::AdmittedVec<(usize, usize, u32)>,
@@ -2895,7 +2900,175 @@ pub struct MmState {
     pub(crate) lazy_pt_bound_slots: usize,
 }
 
+/// Default huge-page policy (normal 4 KiB pages unless explicitly opted in).
+pub const HUGE_POLICY_NONE: u8 = 0;
+/// Explicit `MAP_HUGETLB` 2 MiB huge-page mapping.
+pub const HUGE_POLICY_HUGETLB: u8 = 1;
+/// Transparent huge-page (`MADV_HUGEPAGE`) eligible mapping (2 MiB with 4 KiB fallback).
+pub const HUGE_POLICY_THP: u8 = 2;
+/// Transparent huge-page opt-out (`MADV_NOHUGEPAGE`).
+pub const HUGE_POLICY_NOHUGE: u8 = 3;
+
 impl MmState {
+    /// Query whether `[va_2m, va_2m + 2 MiB)` is completely covered by a uniform
+    /// huge-page policy (`HUGE_POLICY_HUGETLB` or `HUGE_POLICY_THP`).
+    #[inline]
+    pub fn huge_policy_for_2m_span(&self, va_2m: usize) -> u8 {
+        if self.huge_ranges.is_empty() || (va_2m & (mm::HUGE_PAGE_2M_SIZE - 1)) != 0 {
+            return HUGE_POLICY_NONE;
+        }
+        let Some(end_2m) = va_2m.checked_add(mm::HUGE_PAGE_2M_SIZE) else {
+            return HUGE_POLICY_NONE;
+        };
+        if let Some((&_s, &(e, policy))) = self.huge_ranges.range(..=va_2m).next_back() {
+            if e >= end_2m {
+                return policy;
+            }
+        }
+        HUGE_POLICY_NONE
+    }
+
+    /// Return true iff `[start, end)` overlaps any huge-page-eligible (`HUGETLB` or `THP`) span.
+    #[inline]
+    pub fn range_has_huge_policy(&self, start: usize, end: usize) -> bool {
+        if self.huge_ranges.is_empty() || start >= end {
+            return false;
+        }
+        if let Some((&_s, &(prev_end, policy))) = self.huge_ranges.range(..start).next_back() {
+            if prev_end > start && (policy == HUGE_POLICY_HUGETLB || policy == HUGE_POLICY_THP) {
+                return true;
+            }
+        }
+        for (&s, &(_e, policy)) in self.huge_ranges.range(start..end) {
+            if s < end && (policy == HUGE_POLICY_HUGETLB || policy == HUGE_POLICY_THP) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Set huge-page policy over `[start, end)`, splitting or trimming overlapping
+    /// intervals and coalescing adjacent intervals with the same policy.
+    pub fn set_huge_policy(
+        &mut self,
+        start: usize,
+        end: usize,
+        policy: u8,
+    ) -> Result<(), crate::syscall::SyscallError> {
+        if start >= end {
+            return Ok(());
+        }
+        // Collect all intervals overlapping `[start, end)` (plus adjacent ones with same policy).
+        let mut overlapping: mm::AdmittedVec<(usize, usize, u8)> =
+            mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        if let Some((&ps, &(pe, pp))) = self.huge_ranges.range(..start).next_back() {
+            if pe > start || (pe == start && policy != HUGE_POLICY_NONE && pp == policy) {
+                overlapping
+                    .try_push((ps, pe, pp))
+                    .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
+            }
+        }
+        for (&s, &(e, p)) in self.huge_ranges.range(start..=end) {
+            if s < end || (s == end && policy != HUGE_POLICY_NONE && p == policy) {
+                overlapping
+                    .try_push((s, e, p))
+                    .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
+            }
+        }
+
+        // Compute replacement pieces before mutating so capacity check is conservative.
+        let mut replacements: mm::AdmittedVec<(usize, usize, u8)> =
+            mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        let mut merged_start = start;
+        let mut merged_end = end;
+
+        for &(s, e, p) in overlapping.as_slice() {
+            if s < start {
+                if policy != HUGE_POLICY_NONE && p == policy {
+                    merged_start = merged_start.min(s);
+                } else {
+                    replacements
+                        .try_push((s, start, p))
+                        .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
+                }
+            }
+            if e > end {
+                if policy != HUGE_POLICY_NONE && p == policy {
+                    merged_end = merged_end.max(e);
+                } else {
+                    replacements
+                        .try_push((end, e, p))
+                        .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
+                }
+            }
+        }
+        if policy != HUGE_POLICY_NONE {
+            replacements
+                .try_push((merged_start, merged_end, policy))
+                .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
+        }
+
+        let net_growth = replacements.len().saturating_sub(overlapping.len());
+        if self.huge_ranges.len().saturating_add(net_growth) > 1024 {
+            return Err(crate::syscall::SyscallError::ENOMEM);
+        }
+
+        for &(s, _, _) in overlapping.as_slice() {
+            let _ = self.huge_ranges.remove(&s);
+        }
+        let mut inserted_count = 0usize;
+        for &(s, e, p) in replacements.as_slice() {
+            if self.huge_ranges.try_insert(s, (e, p)).is_err() {
+                // Roll back already-inserted replacements and restore the original
+                // overlapping entries (which fit within the prior admitted footprint).
+                for &(rs, _, _) in &replacements.as_slice()[..inserted_count] {
+                    let _ = self.huge_ranges.remove(&rs);
+                }
+                for &(os, oe, op) in overlapping.as_slice() {
+                    let _ = self.huge_ranges.try_insert(os, (oe, op));
+                }
+                return Err(crate::syscall::SyscallError::ENOMEM);
+            }
+            inserted_count += 1;
+        }
+        Ok(())
+    }
+
+    /// Remove or split any huge-page policy intervals overlapping `[start, end)`.
+    /// Always guarantees no stale policy remains over `[start, end)` even under
+    /// heap admission exhaustion (falls back to removing overlapping entries if
+    /// splitting into two pieces cannot allocate a new map node).
+    pub fn clear_huge_policy_range(&mut self, start: usize, end: usize) {
+        if self.huge_ranges.is_empty() || start >= end {
+            return;
+        }
+        if self.set_huge_policy(start, end, HUGE_POLICY_NONE).is_ok() {
+            return;
+        }
+        // Fallback when splitting a spanning entry into two pieces hits OOM/cap:
+        // shrink the entry in place or remove overlapping keys so `[start, end)`
+        // NEVER retains a stale `HUGE_POLICY_HUGETLB` / `HUGE_POLICY_THP` entry.
+        loop {
+            let victim = self
+                .huge_ranges
+                .range(..end)
+                .next_back()
+                .filter(|(_, &(e, _))| e > start)
+                .map(|(&s, &(e, p))| (s, e, p));
+            let Some((s, e, p)) = victim else {
+                break;
+            };
+            let _ = self.huge_ranges.remove(&s);
+            if s < start {
+                // Prefix `[s, start)` uses at most the single slot we just freed.
+                let _ = self.huge_ranges.try_insert(s, (start, p));
+            } else if e > end {
+                // Suffix `[end, e)` uses at most the single slot we just freed.
+                let _ = self.huge_ranges.try_insert(end, (e, p));
+            }
+        }
+    }
+
     /// Check if any byte in `[start, end)` overlaps a sealed range (`mseal(462)`).
     #[inline]
     pub fn is_range_sealed(&self, start: usize, end: usize) -> bool {
@@ -2964,6 +3137,7 @@ impl MmState {
             shared_regions: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             file_regions: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             sealed_ranges: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
+            huge_ranges: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             mbind_policies: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
             aio_contexts: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
             elf_segments: None,
@@ -24288,12 +24462,22 @@ unsafe fn free_page_table_level(
                 continue;
             }
 
-            // No path maps a user huge page.
             if (raw_val & PTE_HUGE_BIT) != 0 {
-                klog_force!(
-                    "[MM] teardown: dropped an unexpected USER huge leaf (level {}); frame not freed",
-                    level
-                );
+                if level == 2 {
+                    let base_phys = raw_val & 0x000f_ffff_ffe0_0000;
+                    for sub in 0..mm::HUGE_PAGE_2M_PAGES {
+                        let sub_phys = PhysAddr::new(base_phys + (sub as u64) * 4096);
+                        free_leaf_frame(sub_phys, data_batch, zone0);
+                    }
+                    if allow_preempt {
+                        crate::scheduler_hook::cond_resched();
+                    }
+                } else {
+                    klog_force!(
+                        "[MM] teardown: dropped an unexpected USER huge leaf (level {}); frame not freed",
+                        level
+                    );
+                }
                 continue;
             }
 

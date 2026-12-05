@@ -16,7 +16,7 @@
 use alloc::collections::TryReserveError;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use spin::{Mutex, RwLock};
 use x86_64::{structures::paging::PhysFrame, PhysAddr};
 
@@ -134,6 +134,9 @@ pub struct PageCacheEntry {
     /// Whether the page has been modified since last writeback
     dirty: AtomicBool,
 
+    /// Monotonic timestamp (ms) when this page transitioned clean -> dirty (0 when clean).
+    dirty_since_ms: AtomicU64,
+
     /// Reference count (number of active users)
     refcount: AtomicU32,
 
@@ -176,6 +179,7 @@ impl PageCacheEntry {
             inode_id,
             index,
             dirty: AtomicBool::new(false),
+            dirty_since_ms: AtomicU64::new(0),
             refcount: AtomicU32::new(0), // Start with 0 (no active pins)
             state: AtomicU32::new(PageState::Invalid as u32),
             io_lock: Mutex::new(()),
@@ -220,6 +224,13 @@ impl PageCacheEntry {
     #[inline]
     pub fn clear_dirty(&self) {
         self.dirty.store(false, Ordering::Release);
+        self.dirty_since_ms.store(0, Ordering::Release);
+    }
+
+    /// Timestamp (ms) when this page was marked dirty, or 0 if clean/unknown.
+    #[inline]
+    pub fn dirty_since_ms(&self) -> u64 {
+        self.dirty_since_ms.load(Ordering::Acquire)
     }
 
     /// Get the current reference count
@@ -304,7 +315,9 @@ impl PageCacheEntry {
         // After LRU pop: index(1) + local var(1) = 2
         // Any external user would add more refs
         alloc::sync::Arc::strong_count(page) == 2
+            && page.refcount() == 0
             && !page.is_dirty()
+            && !matches!(page.state(), PageState::Reading | PageState::Writeback)
             && page.io_lock.try_lock().is_some()
     }
 }
@@ -711,6 +724,13 @@ impl GlobalPageCache {
                         committed: false,
                     });
                 }
+                // Never invoke synchronous VFS writeback directly from cache
+                // admission (callers may hold filesystem inode locks such as
+                // `Ext2Inode::raw` or `meta_cache`). Signal urgent deferred
+                // background writeback for safe top-level process context.
+                if self.nr_dirty.load(Ordering::Acquire) > 0 {
+                    request_background_writeback();
+                }
                 return None;
             }
         }
@@ -931,11 +951,17 @@ impl GlobalPageCache {
         }
     }
 
-    /// Mark a page as dirty
+    /// Mark a page as dirty, recording the current monotonic clock hint.
     pub fn mark_dirty(&self, page: &PageCacheEntry) {
+        self.mark_dirty_at(page, CURRENT_WRITEBACK_CLOCK_MS.load(Ordering::Relaxed));
+    }
+
+    /// Mark a page as dirty with an explicit monotonic timestamp (ms).
+    pub fn mark_dirty_at(&self, page: &PageCacheEntry, now_ms: u64) {
         // Swap, rather than a load followed by a store, so two writers cannot
         // both increment the global dirty count for the same page.
         if !page.dirty.swap(true, Ordering::AcqRel) {
+            page.dirty_since_ms.store(now_ms, Ordering::Release);
             self.nr_dirty.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
         }
     }
@@ -943,6 +969,7 @@ impl GlobalPageCache {
     /// Clear dirty flag on a page
     pub fn clear_dirty(&self, page: &PageCacheEntry) {
         if page.dirty.swap(false, Ordering::AcqRel) {
+            page.dirty_since_ms.store(0, Ordering::Release);
             self.nr_dirty.fetch_sub(1, Ordering::Relaxed);
         }
     }
@@ -966,6 +993,7 @@ impl GlobalPageCache {
             let page_index = page.index;
             let _io = page.lock_io();
             if page.dirty.swap(false, Ordering::AcqRel) {
+                page.dirty_since_ms.store(0, Ordering::Release);
                 self.nr_dirty.fetch_sub(1, Ordering::Relaxed);
                 cleared += 1;
             }
@@ -1068,11 +1096,38 @@ impl GlobalPageCache {
             self.nr_pages.fetch_sub(1, Ordering::Relaxed);
             self.release_slot();
             reclaimed += 1;
+            PAGES_RECLAIMED_TOTAL.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
 
             // Physical frame is freed by Drop impl when Arc refcount reaches 0
         }
 
         reclaimed
+    }
+
+    /// Return the age in milliseconds of the oldest dirty page currently in the
+    /// LRU (scanning from tail), or `0` if none have a recorded dirty timestamp.
+    pub fn oldest_dirty_age_ms(&self, now_ms: u64) -> u64 {
+        if self.nr_dirty.load(Ordering::Relaxed) == 0 || now_ms == 0 {
+            return 0;
+        }
+        let Some(lru) = self.lru.try_lock() else {
+            return 0;
+        };
+        let mut idx = lru.tail;
+        let mut scanned = 0usize;
+        while idx != u64::MAX && scanned < 64 {
+            if let Some(entry) = &lru.entries[idx as usize].entry {
+                if entry.is_dirty() {
+                    let since = entry.dirty_since_ms();
+                    if since != 0 && now_ms >= since {
+                        return now_ms - since;
+                    }
+                }
+            }
+            idx = lru.entries[idx as usize].prev;
+            scanned += 1;
+        }
+        0
     }
 
     /// Get cache statistics
@@ -1437,12 +1492,208 @@ where
     stats
 }
 
-/// Reclaim memory by evicting clean pages
+/// Filesystem dirty-writeback callback registered by VFS at boot.
 ///
-/// This function is called when memory pressure is high.
-/// Returns the number of pages freed.
+/// Arguments: `(target_pages, nonblocking)`. Returns the number of dirty pages
+/// persisted and made clean/freeable. When `nonblocking == true`, the callback
+/// MUST only use `try_lock`/`try_read`/`try_write` on filesystem locks so
+/// buddy/page-cache pressure reclaim can never self-deadlock on a caller that
+/// already holds an inode or mount lock.
+pub type DirtyWritebackHook = fn(usize, bool) -> usize;
+
+/// Cumulative reclaim and dirty writeback metrics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PageCacheWritebackStats {
+    pub pages_reclaimed: u64,
+    pub dirty_writeback_flushed: u64,
+    pub dirty_writeback_runs: u64,
+}
+
+static DIRTY_WRITEBACK_HOOK: AtomicUsize = AtomicUsize::new(0);
+static WRITEBACK_RECLAIM_ACTIVE: AtomicBool = AtomicBool::new(false);
+static WRITEBACK_URGENT: AtomicBool = AtomicBool::new(false);
+static EXTERNAL_DIRTY_HINT: AtomicBool = AtomicBool::new(false);
+static CURRENT_WRITEBACK_CLOCK_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_BG_WRITEBACK_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_BG_PERIODIC_FLUSH_MS: AtomicU64 = AtomicU64::new(0);
+static PAGES_RECLAIMED_TOTAL: AtomicU64 = AtomicU64::new(0);
+static DIRTY_WRITEBACK_FLUSHED_TOTAL: AtomicU64 = AtomicU64::new(0);
+static DIRTY_WRITEBACK_RUNS: AtomicU64 = AtomicU64::new(0);
+
+/// Minimum interval between background writeback threshold checks (ms).
+const BG_WRITEBACK_CHECK_INTERVAL_MS: u64 = 250;
+/// Age threshold after which dirty cached pages are written back automatically (ms).
+const DIRTY_PAGE_EXPIRE_MS: u64 = 5_000;
+/// Maximum dirty pages flushed per background writeback pass.
+const BG_WRITEBACK_BATCH_PAGES: usize = 64;
+
+/// Register the VFS dirty-writeback callback invoked by periodic background
+/// writeback in safe top-level process context (`IF=1`, no locks held).
+pub fn register_writeback_hook(hook: DirtyWritebackHook) {
+    DIRTY_WRITEBACK_HOOK.store(hook as usize, Ordering::Release);
+}
+
+/// Signal that dirty pages should be written back on the next safe top-level
+/// deferred-work pass (callable from any lock or IRQ context).
+#[inline]
+pub fn request_background_writeback() {
+    WRITEBACK_URGENT.store(true, Ordering::Release);
+}
+
+/// Hint that a mounted filesystem buffered dirty pages outside `PAGE_CACHE.nr_dirty`
+/// so periodic background writeback wakes up without polling idle systems.
+#[inline]
+pub fn note_external_dirty_pages() {
+    EXTERNAL_DIRTY_HINT.store(true, Ordering::Release);
+}
+
+/// Snapshot cumulative page-cache reclaim and dirty-writeback counters.
+pub fn writeback_reclaim_stats() -> PageCacheWritebackStats {
+    PageCacheWritebackStats {
+        pages_reclaimed: PAGES_RECLAIMED_TOTAL.load(Ordering::Relaxed),
+        dirty_writeback_flushed: DIRTY_WRITEBACK_FLUSHED_TOTAL.load(Ordering::Relaxed),
+        dirty_writeback_runs: DIRTY_WRITEBACK_RUNS.load(Ordering::Relaxed),
+    }
+}
+
+struct WritebackActiveGuard;
+impl Drop for WritebackActiveGuard {
+    fn drop(&mut self) {
+        WRITEBACK_RECLAIM_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+/// Invoke the registered VFS writeback hook strictly in safe top-level process
+/// context (`IF=1`, no page-table lock held), guarded against re-entrancy.
+///
+/// Returns `None` if writeback could not be invoked right now (unsafe context,
+/// hook unregistered, or another writeback pass is already active), preserving
+/// `EXTERNAL_DIRTY_HINT`. Otherwise clears `EXTERNAL_DIRTY_HINT` (when
+/// requested) immediately before invoking the hook and returns `Some(flushed)`.
+fn invoke_writeback_hook(
+    target_pages: usize,
+    nonblocking: bool,
+    clear_external_dirty_hint: bool,
+) -> Option<usize> {
+    if target_pages == 0 {
+        return Some(0);
+    }
+    #[cfg(not(feature = "host_harness"))]
+    {
+        if !x86_64::instructions::interrupts::are_enabled()
+            || crate::page_table::pt_lock_held_by_current_cpu()
+        {
+            return None;
+        }
+        let cpu = cpu_local::current_cpu();
+        if cpu.in_irq() || cpu.in_soft_progress() {
+            return None;
+        }
+    }
+    let raw = DIRTY_WRITEBACK_HOOK.load(Ordering::Acquire);
+    if raw == 0 {
+        return None;
+    }
+    if WRITEBACK_RECLAIM_ACTIVE
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return None;
+    }
+    let _guard = WritebackActiveGuard;
+    // Clear the external dirty hint only once we own WRITEBACK_RECLAIM_ACTIVE
+    // and are guaranteed to run the hook, so concurrent writers or skipped
+    // filesystems re-arming the hint are never lost.
+    if clear_external_dirty_hint {
+        EXTERNAL_DIRTY_HINT.store(false, Ordering::Release);
+    }
+    // SAFETY: `raw` was stored from a `DirtyWritebackHook` (`fn(usize, bool) -> usize`).
+    let hook: DirtyWritebackHook = unsafe { core::mem::transmute(raw) };
+    let flushed = hook(target_pages, nonblocking);
+    if flushed > 0 {
+        DIRTY_WRITEBACK_RUNS.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
+        DIRTY_WRITEBACK_FLUSHED_TOTAL.fetch_add(flushed as u64, Ordering::Relaxed);
+    }
+    Some(flushed)
+}
+
+/// Periodic background dirty-writeback trigger called from deferred tick work
+/// in safe top-level process context (`IF=1`, no locks held).
+///
+/// Flushes a bounded batch of dirty pages when:
+/// - Memory/cache reclaim raised `WRITEBACK_URGENT`, OR
+/// - Page-cache dirty ratio reaches >= 25% of cache capacity, OR
+/// - The oldest dirty page in the LRU exceeds `DIRTY_PAGE_EXPIRE_MS` (5 s), OR
+/// - A filesystem buffered dirty pages and `DIRTY_PAGE_EXPIRE_MS` has elapsed.
+pub fn maybe_run_background_writeback(now_ms: u64) -> usize {
+    if now_ms == 0 {
+        return 0;
+    }
+    CURRENT_WRITEBACK_CLOCK_MS.store(now_ms, Ordering::Relaxed);
+    let urgent = WRITEBACK_URGENT.load(Ordering::Acquire);
+    let last_check = LAST_BG_WRITEBACK_MS.load(Ordering::Relaxed);
+    if !urgent
+        && last_check != 0
+        && now_ms.saturating_sub(last_check) < BG_WRITEBACK_CHECK_INTERVAL_MS
+    {
+        return 0;
+    }
+    if LAST_BG_WRITEBACK_MS
+        .compare_exchange(last_check, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return 0;
+    }
+
+    let urgent_taken = WRITEBACK_URGENT.swap(false, Ordering::AcqRel);
+    let max_pages = PAGE_CACHE.max_pages();
+    let nr_dirty = PAGE_CACHE.nr_dirty.load(Ordering::Relaxed);
+    let dirty_ratio_high = max_pages > 0 && nr_dirty.saturating_mul(4) >= max_pages;
+    let dirty_age_expired = PAGE_CACHE.oldest_dirty_age_ms(now_ms) >= DIRTY_PAGE_EXPIRE_MS;
+    let external_dirty = EXTERNAL_DIRTY_HINT.load(Ordering::Acquire);
+    let last_periodic = LAST_BG_PERIODIC_FLUSH_MS.load(Ordering::Relaxed);
+    let periodic_due = external_dirty
+        && (last_periodic == 0 || now_ms.saturating_sub(last_periodic) >= DIRTY_PAGE_EXPIRE_MS);
+
+    if !urgent_taken && !dirty_ratio_high && !dirty_age_expired && !periodic_due {
+        return 0;
+    }
+    let Some(flushed) = invoke_writeback_hook(BG_WRITEBACK_BATCH_PAGES, true, external_dirty)
+    else {
+        if urgent_taken {
+            WRITEBACK_URGENT.store(true, Ordering::Release);
+        }
+        return 0;
+    };
+    if periodic_due {
+        LAST_BG_PERIODIC_FLUSH_MS.store(now_ms, Ordering::Release);
+    }
+    if flushed > 0 && urgent_taken {
+        // Evict newly cleaned pages from the LRU now that we are in safe context.
+        let _ = PAGE_CACHE.shrink(flushed);
+    }
+    flushed
+}
+
+/// Reclaim memory by evicting clean LRU pages immediately and signaling deferred
+/// background writeback if clean eviction fell short of `nr_to_reclaim`.
+///
+/// Synchronous filesystem writeback is intentionally NOT executed here because
+/// callers may hold filesystem locks (`Ext2Fs::meta_cache`, `Ext2Inode::raw`)
+/// or low-level memory locks. Returns the exact number of clean physical pages
+/// evicted.
 pub fn reclaim_pages(nr_to_reclaim: usize) -> usize {
-    PAGE_CACHE.shrink(nr_to_reclaim)
+    if nr_to_reclaim == 0 {
+        return 0;
+    }
+    let reclaimed = PAGE_CACHE.shrink(nr_to_reclaim);
+    if reclaimed < nr_to_reclaim
+        && (PAGE_CACHE.nr_dirty.load(Ordering::Relaxed) > 0
+            || EXTERNAL_DIRTY_HINT.load(Ordering::Relaxed))
+    {
+        request_background_writeback();
+    }
+    reclaimed
 }
 
 // focused policy probes. These callbacks deliberately contain no heap
@@ -1905,5 +2156,64 @@ mod tests {
         assert_eq!(cache.stats().nr_dirty, 0);
         assert_eq!(cache.shrink(4), 2);
         assert_eq!(cache.stats().nr_pages, 0);
+    }
+
+    #[test]
+    fn can_reclaim_rejects_pinned_reading_and_writeback_states() {
+        let cache = GlobalPageCache::new(8);
+        let p = find_or_create_page_in(&cache, 99, 0, 1, |_, _| true, noop_uncharge, || Some(200))
+            .expect("insert page");
+        p.set_state(PageState::Reading);
+        assert!(!PageCacheEntry::can_reclaim(&p));
+        p.set_state(PageState::Writeback);
+        assert!(!PageCacheEntry::can_reclaim(&p));
+        p.set_state(PageState::Uptodate);
+        p.get();
+        assert!(!PageCacheEntry::can_reclaim(&p));
+        assert!(p.put());
+        // Now clean, Uptodate, refcount==0, strong_count==3 (cache index + LRU + local `p`),
+        // so after dropping `p` shrink() must evict it.
+        drop(p);
+        assert_eq!(cache.shrink(2), 1);
+        assert_eq!(cache.stats().nr_pages, 0);
+    }
+
+    #[test]
+    fn dirty_age_and_writeback_hook_are_non_reentrant() {
+        let cache = GlobalPageCache::new(8);
+        let p = find_or_create_page_in(&cache, 105, 0, 1, |_, _| true, noop_uncharge, || Some(201))
+            .expect("insert page");
+        p.set_state(PageState::Uptodate);
+        cache.mark_dirty_at(&p, 1_000);
+        assert_eq!(p.dirty_since_ms(), 1_000);
+        assert_eq!(cache.oldest_dirty_age_ms(6_500), 5_500);
+        cache.clear_dirty(&p);
+        assert_eq!(p.dirty_since_ms(), 0);
+        drop(p);
+        assert_eq!(cache.shrink(2), 1);
+
+        static HOOK_CALLS: AtomicU64 = AtomicU64::new(0);
+        fn test_writeback_hook(target: usize, _nonblocking: bool) -> usize {
+            HOOK_CALLS.fetch_add(1, Ordering::AcqRel); // lint-fetch-add: allow (test counter)
+                                                       // Re-entrant call while hook is active must be suppressed and must
+                                                       // preserve EXTERNAL_DIRTY_HINT.
+            note_external_dirty_pages();
+            assert_eq!(invoke_writeback_hook(target, true, true), None);
+            assert!(EXTERNAL_DIRTY_HINT.load(Ordering::Acquire));
+            target.min(4)
+        }
+        let prev = DIRTY_WRITEBACK_HOOK.load(Ordering::Acquire);
+        HOOK_CALLS.store(0, Ordering::Release);
+        register_writeback_hook(test_writeback_hook);
+        let before = writeback_reclaim_stats();
+        let flushed = invoke_writeback_hook(8, true, true);
+        assert_eq!(flushed, Some(4));
+        assert!(EXTERNAL_DIRTY_HINT.load(Ordering::Acquire));
+        EXTERNAL_DIRTY_HINT.store(false, Ordering::Release);
+        assert_eq!(HOOK_CALLS.load(Ordering::Acquire), 1);
+        let after = writeback_reclaim_stats();
+        assert!(after.dirty_writeback_runs >= before.dirty_writeback_runs + 1);
+        assert!(after.dirty_writeback_flushed >= before.dirty_writeback_flushed + 4);
+        DIRTY_WRITEBACK_HOOK.store(prev, Ordering::Release);
     }
 }

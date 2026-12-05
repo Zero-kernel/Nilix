@@ -25,6 +25,58 @@ struct PinnedMountTree {
     nodes: mm::AdmittedVec<PinnedMountNode>,
 }
 
+/// Read-only adapter around a live `BlockDevice` used for `MS_RDONLY` / `-o ro`
+/// block-device mounts so the filesystem driver never issues writes or journal
+/// upgrades to the underlying device and permits RO-only images.
+struct ReadOnlyBlockDevice {
+    inner: Arc<dyn block::BlockDevice>,
+}
+
+impl block::BlockDevice for ReadOnlyBlockDevice {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+    fn sector_size(&self) -> u32 {
+        self.inner.sector_size()
+    }
+    fn max_sectors_per_bio(&self) -> u32 {
+        self.inner.max_sectors_per_bio()
+    }
+    fn capacity_sectors(&self) -> u64 {
+        self.inner.capacity_sectors()
+    }
+    fn is_read_only(&self) -> bool {
+        true
+    }
+    fn parent_name(&self) -> Option<&str> {
+        self.inner.parent_name()
+    }
+    fn partition_number(&self) -> Option<u32> {
+        self.inner.partition_number()
+    }
+    fn partition_start_lba(&self) -> Option<u64> {
+        self.inner.partition_start_lba()
+    }
+    fn submit_bio(&self, bio: block::Bio) -> Result<(), block::BlockError> {
+        if bio.op != block::BioOp::Read {
+            return Err(block::BlockError::ReadOnly);
+        }
+        self.inner.submit_bio(bio)
+    }
+    fn read_sync(&self, sector: u64, buf: &mut [u8]) -> Result<usize, block::BlockError> {
+        self.inner.read_sync(sector, buf)
+    }
+    fn write_sync(&self, _sector: u64, _buf: &[u8]) -> Result<usize, block::BlockError> {
+        Err(block::BlockError::ReadOnly)
+    }
+    fn write_batch_sync(&self, _writes: &[(u64, &[u8])]) -> Result<(), block::BlockError> {
+        Err(block::BlockError::ReadOnly)
+    }
+    fn flush(&self) -> Result<(), block::BlockError> {
+        Err(block::BlockError::ReadOnly)
+    }
+}
+
 const OPEN_PATH_CACHE_CPUS: usize = 64;
 const OPEN_PATH_CACHE_SLOTS: usize = 4;
 const OPEN_PATH_CACHE_MAX_LEN: usize = 64;
@@ -1900,6 +1952,47 @@ impl Vfs {
                         &retirement,
                     )
                     .map_err(crate::manager::fs_error_to_syscall);
+            }
+            "ext2" | "ext4" => {
+                if let Some(opts) = non_empty_data {
+                    for tok in opts.split(',').filter(|t| !t.is_empty()) {
+                        match tok {
+                            "ro" => mount_flags |= MS_RDONLY,
+                            "rw" => {
+                                if (flags & MS_RDONLY) != 0 {
+                                    return Err(SyscallError::EINVAL);
+                                }
+                                mount_flags &= !MS_RDONLY;
+                            }
+                            "nosuid" => mount_flags |= MS_NOSUID,
+                            "nodev" => mount_flags |= MS_NODEV,
+                            "noexec" => mount_flags |= MS_NOEXEC,
+                            _ => return Err(SyscallError::EINVAL),
+                        }
+                    }
+                }
+                let src_path = source
+                    .filter(|s| !s.is_empty())
+                    .ok_or(SyscallError::EINVAL)?;
+                // Resolve source through the caller's mount namespace and root
+                // directory rather than bypassing VFS lookup via global names.
+                let src_inode = self
+                    .lookup_path(src_path)
+                    .map_err(crate::manager::fs_error_to_syscall)?;
+                let blk_dev = crate::devfs::block_device_from_inode(src_inode.as_ref())
+                    .ok_or(SyscallError::EINVAL)?;
+                if blk_dev.is_read_only() && (mount_flags & MS_RDONLY) == 0 {
+                    return Err(SyscallError::EROFS);
+                }
+                let lease_key = Arc::as_ptr(&blk_dev) as *const () as usize;
+                let mount_dev: Arc<dyn block::BlockDevice> = if (mount_flags & MS_RDONLY) != 0 {
+                    Arc::try_new(ReadOnlyBlockDevice { inner: blk_dev })
+                        .map_err(|_| SyscallError::ENOMEM)?
+                } else {
+                    blk_dev
+                };
+                crate::ext2::Ext2Fs::mount_with_lease_key(mount_dev, lease_key)
+                    .map_err(crate::manager::fs_error_to_syscall)?
             }
             _ => return Err(SyscallError::ENODEV),
         };
@@ -7231,7 +7324,7 @@ impl Vfs {
                                     let magic: u64 = match fs_type {
                                         "ramfs" => 0x8584_58f6,
                                         "tmpfs" => 0x0102_1994,
-                                        "ext2" => 0xef53,
+                                        "ext2" | "ext4" => 0xef53,
                                         "proc" | "procfs" => 0x9fa0,
                                         "overlay" => 0x794c_7630,
                                         "sysfs" => 0x6265_6572,
@@ -7412,7 +7505,7 @@ impl Vfs {
             let magic: u64 = match fs_type {
                 "ramfs" => 0x8584_58f6,
                 "tmpfs" => 0x0102_1994,
-                "ext2" => 0xef53,
+                "ext2" | "ext4" => 0xef53,
                 "proc" | "procfs" => 0x9fa0,
                 "overlay" => 0x794c_7630,
                 "sysfs" => 0x6265_6572,
@@ -8832,6 +8925,45 @@ impl Vfs {
         let mut filesystems = mm::AdmittedVec::new(mm::HeapClass::Vfs);
         for table in tables.iter() {
             let view = table.view.read();
+            for mount in view.mounts.values() {
+                let seen = filesystems
+                    .iter()
+                    .any(|fs: &Arc<dyn FileSystem>| fs.fs_id() == mount.fs.fs_id());
+                if !seen {
+                    filesystems.try_reserve(1).map_err(|_| FsError::NoMem)?;
+                    filesystems
+                        .push_reserved(mount.fs.clone())
+                        .map_err(|_| FsError::NoMem)?;
+                }
+            }
+        }
+        Ok(filesystems)
+    }
+
+    /// Non-blocking snapshot of mounted filesystems using `try_read()` so
+    /// pressure-reclaim writeback can never deadlock on an active mount/umount.
+    pub(crate) fn try_all_mounted_filesystems(
+        &self,
+    ) -> Result<mm::AdmittedVec<Arc<dyn FileSystem>>, FsError> {
+        let mut tables = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        {
+            let Some(registry) = self.mount_tables.try_read() else {
+                return Ok(mm::AdmittedVec::new(mm::HeapClass::Vfs));
+            };
+            tables
+                .try_reserve_exact(registry.len())
+                .map_err(|_| FsError::NoMem)?;
+            for table in registry.values() {
+                tables
+                    .push_reserved(table.clone())
+                    .map_err(|_| FsError::NoMem)?;
+            }
+        }
+        let mut filesystems = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        for table in tables.iter() {
+            let Some(view) = table.view.try_read() else {
+                continue;
+            };
             for mount in view.mounts.values() {
                 let seen = filesystems
                     .iter()

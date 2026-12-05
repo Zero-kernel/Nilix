@@ -601,6 +601,14 @@ fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<Re
         crate::rcu::poll();
     }
 
+    // Background page-cache dirty writeback + deferred huge-page frame releases
+    // (strictly in process context with IF=1 and zero locks held).
+    if run_all || (claimed_bits & DEFERRED_BIT_PERIODIC_TICK) != 0 {
+        crate::fork::drain_deferred_huge_frees();
+        let now_ms = crate::time::current_timestamp_ms();
+        let _ = mm::page_cache::maybe_run_background_writeback(now_ms);
+    }
+
     // Clear coalesced IRQ-resched hint BEFORE consuming this CPU's
     // IRQ_RESCHED_PENDING slot so a racing IRQ re-arms both flags.
     current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_IRQ_RESCHED);
