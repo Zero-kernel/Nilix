@@ -121,7 +121,12 @@ static int ipc_lifetime_smoke(void) {
     sigemptyset(&ignored.sa_mask);
     if (sigaction(SIGPIPE, &ignored, &saved)) return ipc_probe_fail("sigpipe-ignore");
     // Repeated descriptor allocation catches stale endpoint/refcount state.
+    uint32_t seed = 0x4e494c49u;
     for (int round = 0; round < 64; ++round) {
+        for (unsigned i = 0; i < sizeof(input); ++i) {
+            seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+            input[i] = (unsigned char)seed;
+        }
         int fd[2];
         if (pipe(fd)) return ipc_probe_fail("pipe");
         // Real copyin/copyout faults: failed writes publish no bytes and failed
@@ -212,6 +217,9 @@ static void forged_handler(int number, siginfo_t *info, void *opaque) {
     context->uc_mcontext.gregs[forged_field] = (greg_t)forged_address;
 }
 static int signal_forged_return_smoke(void) {
+    // x86 kernels may report a bad restored stack as SIGBUS or SIGSEGV.
+    // Normalize only that documented memory-fault class; timeout, ordinary
+    // exit, missing handler receipt and every other signal remain failures.
     for (int which = 0; which < 4; ++which) {
         int ready[2];
         if (pipe(ready)) return ipc_probe_fail("forged-pipe");

@@ -1,6 +1,7 @@
 # Nilix Kernel Fuzz Testing Framework
 
-Comprehensive fuzzing suite for the Nilix kernel covering all major subsystems.
+Production-component fuzzing and bounded regression probes for the Nilix kernel.
+The scope of each target is explicit below; this is not whole-kernel coverage.
 
 ## Overview
 
@@ -366,3 +367,53 @@ When adding new fuzz targets:
 - [libFuzzer Documentation](https://llvm.org/docs/LibFuzzer.html)
 - [cargo-fuzz Book](https://rust-fuzz.github.io/book/cargo-fuzz.html)
 - [Rust Fuzz Project](https://github.com/rust-fuzz)
+
+## Layered regression contract
+
+`python3 scripts/tools/fuzz_coverage.py --output /tmp/fuzz-coverage.json`
+runs and checks named production regressions. It is an execution inventory, not
+kernel branch coverage. `--models` selects the separate bounded Loom suite.
+
+The shared `userspace/ipc_lifetime_probe.c` runs unchanged on Linux (glibc in CI)
+and Nilix musl at 1/4 vCPUs. Both must satisfy the exact ordered receipts:
+
+- 64 seeded pipe/FD lifecycle rounds; each round injects a real PROT_NONE
+  copyin and copyout fault, requiring EFAULT, no published write, and intact
+  unread data. The fixed xorshift seed is `0x4e494c49`; replay uses the same binary.
+- 24 blocked pipe cases: `/proc/<pid>/stat` must report sleeping after a child
+  handshake before last-writer EOF, last-reader EPIPE, or SIGUSR1 EINTR. Child
+  alarms bound missed wakes, and every child must be reaped successfully.
+- 32 futex enrollment/wake/timeout/cleanup rounds (positive wake count proves
+  queue enrollment); no stale waiter may remain.
+- 16 alternate-stack/mask restoration rounds, followed by four real signal
+  returns with invalid RIP/RSP. A handler receipt and SIGSEGV/SIGBUS termination
+  are required; the two memory-fault signals are the only normalized difference.
+
+Hosted extensions check 16,384 reproducible context inputs, 1,024 failed heap
+reservation growth/abort/commit cycles with owner-ledger conservation, concurrent
+FD-charge transfers and 256 successful membership migrations through the real
+cgroup registry. Counter snapshots are asserted after threads join, avoiding
+false failures from observing separate atomics mid-transaction. These are cgroup
+membership/accounting tests, not process scheduler migration tests.
+
+Replay the shared probe on Linux with:
+
+```sh
+cc -std=c11 -O2 -Wall -Wextra -Werror -pthread \
+  -DNILIX_IPC_PROBE_STANDALONE userspace/ipc_lifetime_probe.c -o /tmp/ipc-probe
+python3 scripts/gates/conformance/ipc_reference.py /tmp/ipc-probe
+```
+
+The same cases are mandatory in `bash scripts/ci/entrypoint.sh musl`; missing,
+duplicate, malformed or out-of-order receipts fail the gate. Stage names and
+case numbers in failure logs identify deterministic replay cases. Campaign
+minimization and guest evidence retention remain the existing separate mechanism.
+
+Existing Ext3 tests already inject torn writes and crash boundaries (including
+`ordered_data_crash_boundaries` and
+`namespace_create_rename_and_orphan_crash_boundaries`); this PR does not count
+those established checks as newly added coverage.
+
+Remaining scope: cross-subsystem allocator/I/O fault schedules, nested invalid signal
+frames, cross-subsystem resource ownership during process migration, and a
+coverage-guided guest mutator are not established by these bounded probes.
