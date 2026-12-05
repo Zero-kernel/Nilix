@@ -216,11 +216,24 @@ static void forged_handler(int number, siginfo_t *info, void *opaque) {
     if (write(forged_ready_fd, &ready, 1) != 1) _exit(30);
     context->uc_mcontext.gregs[forged_field] = (greg_t)forged_address;
 }
+static void *forged_thread(void *arg) {
+    (void)arg;
+    raise(SIGUSR1);
+    _exit(33);
+}
 static int signal_forged_return_smoke(void) {
+    // Numeric exit code 139 must stay distinguishable from SIGSEGV.
+    pid_t ordinary = fork();
+    if (ordinary < 0) return ipc_probe_fail("ordinary-exit-fork");
+    if (ordinary == 0) _exit(139);
+    int ordinary_status = 0;
+    if (waitpid(ordinary, &ordinary_status, 0) != ordinary ||
+        !WIFEXITED(ordinary_status) || WEXITSTATUS(ordinary_status) != 139)
+        return ipc_probe_fail("ordinary-exit-status");
     // x86 kernels may report a bad restored stack as SIGBUS or SIGSEGV.
     // Normalize only that documented memory-fault class; timeout, ordinary
     // exit, missing handler receipt and every other signal remain failures.
-    for (int which = 0; which < 4; ++which) {
+    for (int which = 0; which < 8; ++which) {
         int ready[2];
         if (pipe(ready)) return ipc_probe_fail("forged-pipe");
         pid_t pid = fork();
@@ -228,7 +241,7 @@ static int signal_forged_return_smoke(void) {
         if (pid == 0) {
             close(ready[0]);
             forged_ready_fd = ready[1];
-            forged_field = which < 2 ? REG_RIP : REG_RSP;
+            forged_field = which % 4 < 2 ? REG_RIP : REG_RSP;
             forged_address = which % 2 ? UINT64_C(0xffff800000000000) : UINT64_C(0x0100000000000000);
             struct sigaction action = {.sa_sigaction = forged_handler, .sa_flags = SA_SIGINFO};
             sigemptyset(&action.sa_mask);
@@ -236,7 +249,13 @@ static int signal_forged_return_smoke(void) {
             signal(SIGALRM, SIG_DFL);
             alarm(6);
             if (sigaction(SIGUSR1, &action, NULL)) _exit(31);
-            raise(SIGUSR1);
+            if (which >= 4) {
+                pthread_t thread;
+                if (pthread_create(&thread, NULL, forged_thread, NULL)) _exit(34);
+                pthread_join(thread, NULL);
+            } else {
+                raise(SIGUSR1);
+            }
             _exit(32); // An unsafe context must never return here.
         }
         close(ready[1]);
@@ -284,7 +303,7 @@ static int signal_frame_lifetime_smoke(void) {
         sigprocmask(SIG_SETMASK, &old_mask, NULL) || munmap(memory, bytes))
         return ipc_probe_fail("frame-teardown");
     if (signal_forged_return_smoke()) return 1;
-    puts("MUSL-SIGNAL-FRAME-OK rounds=16 forged=4");
+    puts("MUSL-SIGNAL-FRAME-OK rounds=16 forged=8");
     return 0;
 }
 

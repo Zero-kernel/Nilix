@@ -385,8 +385,8 @@ and Nilix musl at 1/4 vCPUs. Both must satisfy the exact ordered receipts:
   alarms bound missed wakes, and every child must be reaped successfully.
 - 32 futex enrollment/wake/timeout/cleanup rounds (positive wake count proves
   queue enrollment); no stale waiter may remain.
-- 16 alternate-stack/mask restoration rounds, followed by four real signal
-  returns with invalid RIP/RSP. A handler receipt and SIGSEGV/SIGBUS termination
+- 16 alternate-stack/mask restoration rounds, followed by eight real signal
+  returns with invalid RIP/RSP, from both leaders and non-leader pthreads. A handler receipt and SIGSEGV/SIGBUS termination
   are required; the two memory-fault signals are the only normalized difference.
 
 Hosted extensions check 16,384 reproducible context inputs, 1,024 failed heap
