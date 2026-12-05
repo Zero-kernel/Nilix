@@ -432,15 +432,15 @@ impl OverlayFs {
 
         let root_charge_bytes = arc_charge_bytes::<OverlayInode>().map_err(|_| FsError::NoMem)?;
         let root_charge = try_reserve_heap(HeapClass::Vfs, root_charge_bytes)
-            .map_err(|_| FsError::NoSpace)?
+            .map_err(|_| FsError::NoMem)?
             .commit()
-            .map_err(|_| FsError::NoSpace)?;
+            .map_err(|_| FsError::NoMem)?;
 
         let fs_charge_bytes = arc_charge_bytes::<OverlayFs>().map_err(|_| FsError::NoMem)?;
         let fs_charge = try_reserve_heap(HeapClass::Vfs, fs_charge_bytes)
-            .map_err(|_| FsError::NoSpace)?
+            .map_err(|_| FsError::NoMem)?
             .commit()
-            .map_err(|_| FsError::NoSpace)?;
+            .map_err(|_| FsError::NoMem)?;
 
         let root = Arc::try_new(OverlayInode {
             fs: spin::Once::new(),
@@ -562,9 +562,9 @@ impl OverlayFs {
     ) -> Result<Arc<OverlayInode>, FsError> {
         let charge_bytes = arc_charge_bytes::<OverlayInode>().map_err(|_| FsError::NoMem)?;
         let charge = try_reserve_heap(HeapClass::Vfs, charge_bytes)
-            .map_err(|_| FsError::NoSpace)?
+            .map_err(|_| FsError::NoMem)?
             .commit()
-            .map_err(|_| FsError::NoSpace)?;
+            .map_err(|_| FsError::NoMem)?;
         let fs_weak = self.self_weak.get().cloned().unwrap_or_default();
         let fs_once = spin::Once::new();
         fs_once.call_once(|| fs_weak);

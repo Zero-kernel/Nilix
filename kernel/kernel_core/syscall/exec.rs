@@ -1648,6 +1648,12 @@ pub(super) fn exec_from_bytes(
             }
         }
     }
+    // Release any POSIX byte-range advisory locks for descriptors closed by O_CLOEXEC.
+    if !cloexec_removed.is_empty() && crate::syscall::has_active_posix_locks() {
+        for desc in &cloexec_removed {
+            crate::syscall::release_posix_locks_for_closed_fd(exec_tgid, desc);
+        }
+    }
     drop(cloexec_removed);
 
     // Commit the exec - prevent guard from rolling back

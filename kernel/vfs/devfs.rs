@@ -125,7 +125,7 @@ impl DevFs {
         static NEXT_BLOCK_INO: AtomicU64 = AtomicU64::new(100);
         let ino = NEXT_BLOCK_INO
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_add(1))
-            .map_err(|_| FsError::NoSpace)?;
+            .map_err(|_| FsError::NoMem)?;
 
         let estimated_heap_bytes = arc_charge_bytes::<BlockDevInode>()
             .and_then(|arc_bytes| {
@@ -135,15 +135,15 @@ impl DevFs {
                         .ok_or(mm::HeapAdmissionError::ArithmeticOverflow)
                 })
             })
-            .map_err(|_| FsError::NoSpace)?;
+            .map_err(|_| FsError::NoMem)?;
         let mut reservation = try_reserve_heap(HeapClass::Device, estimated_heap_bytes)
-            .map_err(|_| FsError::NoSpace)?;
+            .map_err(|_| FsError::NoMem)?;
 
         // Prepare every heap-backed publication object before
         // mutating devfs. BlockDevInode embeds its RMW lock directly, so this is
         // the sole inode allocation and can fail recoverably.
         let mut key = String::new();
-        key.try_reserve(name.len()).map_err(|_| FsError::NoSpace)?;
+        key.try_reserve(name.len()).map_err(|_| FsError::NoMem)?;
         key.push_str(name);
         let actual_heap_bytes = arc_charge_bytes::<BlockDevInode>()
             .and_then(|arc_bytes| {
@@ -153,14 +153,21 @@ impl DevFs {
                         .ok_or(mm::HeapAdmissionError::ArithmeticOverflow)
                 })
             })
-            .map_err(|_| FsError::NoSpace)?;
+            .map_err(|_| FsError::NoMem)?;
         reservation
             .resize(actual_heap_bytes)
-            .map_err(|_| FsError::NoSpace)?;
-        let heap_charge = reservation.commit().map_err(|_| FsError::NoSpace)?;
+            .map_err(|_| FsError::NoMem)?;
+        let heap_charge = reservation.commit().map_err(|_| FsError::NoMem)?;
 
-        let inode = Arc::try_new(BlockDevInode::new(self.fs_id, ino, device, heap_charge))
-            .map_err(|_| FsError::NoSpace)?;
+        let minor = block::get_device_minor(name).unwrap_or((ino - 100) as u32);
+        let inode = Arc::try_new(BlockDevInode::new(
+            self.fs_id,
+            ino,
+            minor,
+            device,
+            heap_charge,
+        ))
+        .map_err(|_| FsError::NoMem)?;
 
         let mut entries = self.root.entries.write();
         if entries.contains_key(name) {
@@ -168,7 +175,7 @@ impl DevFs {
         }
         entries
             .insert_unique_reserved(key, inode)
-            .map_err(|_| FsError::NoSpace)?;
+            .map_err(|_| FsError::NoMem)?;
 
         Ok(())
     }
@@ -983,6 +990,7 @@ fn make_dev(major: u32, minor: u32) -> u32 {
 struct BlockDevInode {
     fs_id: u64,
     ino: u64,
+    minor: u32,
     device: Arc<dyn BlockDevice>,
     /// Lock for serializing read-modify-write operations
     rw_lock: Mutex<()>,
@@ -992,10 +1000,17 @@ struct BlockDevInode {
 }
 
 impl BlockDevInode {
-    fn new(fs_id: u64, ino: u64, device: Arc<dyn BlockDevice>, heap_charge: HeapCharge) -> Self {
+    fn new(
+        fs_id: u64,
+        ino: u64,
+        minor: u32,
+        device: Arc<dyn BlockDevice>,
+        heap_charge: HeapCharge,
+    ) -> Self {
         Self {
             fs_id,
             ino,
+            minor,
             device,
             rw_lock: Mutex::new(()),
             _heap_charge: heap_charge,
@@ -1014,14 +1029,15 @@ impl Inode for BlockDevInode {
 
     fn stat(&self) -> Result<Stat, FsError> {
         let geometry = self.device.geometry().map_err(|_| FsError::Invalid)?;
+        let minor = block::get_device_minor(self.device.name()).unwrap_or(self.minor);
         Ok(Stat {
             dev: self.fs_id,
             ino: self.ino,
             mode: FileMode::block_device(0o660),
             nlink: 1,
             uid: 0,
-            gid: 6,                                     // disk group
-            rdev: make_dev(8, (self.ino - 100) as u32), // major 8 = sd, minor = device index
+            gid: 6, // disk group
+            rdev: make_dev(block::BLOCK_DEV_MAJOR, minor),
             size: geometry.capacity_bytes(),
             blksize: geometry.sector_size(),
             blocks: geometry.stat_blocks(),
@@ -1256,7 +1272,7 @@ pub(crate) mod block_geometry_tests {
             .unwrap()
             .commit()
             .unwrap();
-        BlockDevInode::new(1, 100, device, charge)
+        BlockDevInode::new(1, 100, 0, device, charge)
     }
 
     #[test]

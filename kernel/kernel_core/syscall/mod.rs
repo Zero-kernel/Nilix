@@ -156,9 +156,9 @@ pub use futex::{FutexRequest, FutexWakeOp, FutexWakeOpCmp, FutexWakeOpKind};
 #[cfg(feature = "open_fault_probe")]
 pub use helpers::OpenFaultProbe;
 pub use helpers::{
-    cap_error_to_syscall, drain_deferred_stdin_wakes, init_blocking_waiter_registries,
-    invoke_vfs_shutdown_sync, lsm_error_to_syscall, lsm_process_ctx_from,
-    lsm_process_ctx_from_credentials, materialize_current_syscall_fpu,
+    cap_error_to_syscall, drain_deferred_stdin_wakes, has_active_posix_locks,
+    init_blocking_waiter_registries, invoke_vfs_shutdown_sync, lsm_error_to_syscall,
+    lsm_process_ctx_from, lsm_process_ctx_from_credentials, materialize_current_syscall_fpu,
     prepare_process_cap_allocation_authorized, register_fd_close_callback,
     register_fd_read_callback, register_fd_write_callback, register_futex_callback,
     register_get_frame_binding_callback, register_mount_ns_materialize_callback,
@@ -169,13 +169,14 @@ pub use helpers::{
     register_vfs_durability_callbacks, register_vfs_extended_callbacks,
     register_vfs_fallocate_callback, register_vfs_fast_abs_callbacks, register_vfs_flock_callback,
     register_vfs_lseek_callback, register_vfs_modern_mount_callbacks, register_vfs_open_callback,
-    register_vfs_open_with_resolve_callback, register_vfs_pread_callback,
-    register_vfs_pwrite_callback, register_vfs_read_file_at_callback,
+    register_vfs_open_with_resolve_callback, register_vfs_posix_lock_callbacks,
+    register_vfs_pread_callback, register_vfs_pwrite_callback, register_vfs_read_file_at_callback,
     register_vfs_read_file_callback, register_vfs_readdir_callback, register_vfs_readlink_callback,
     register_vfs_rename_callback, register_vfs_shutdown_sync_callback, register_vfs_stat_callback,
     register_vfs_stat_nofollow_callback, register_vfs_symlink_callback,
     register_vfs_truncate_callback, register_vfs_unlink_callback,
-    register_vfs_xattr_notify_callbacks, run_authorized_cap_grant_audit_self_test,
+    register_vfs_xattr_notify_callbacks, release_posix_locks_for_closed_fd,
+    release_posix_locks_for_process, run_authorized_cap_grant_audit_self_test,
     run_fd_publication_transaction_self_test, run_fileops_cap_id_self_test,
     run_fork_reconcile_refcount_self_test, run_saved_frame_binding_self_test,
     run_transient_io_admission_self_test, set_futex_active_buckets, set_syscall_frame_owner,
@@ -188,10 +189,10 @@ pub use helpers::{
     StagePendingTlsBasesCallback, SyscallFrame, VfsCreateCallback, VfsDirCopyout,
     VfsExtendedCallbacks, VfsFastAbsCallbacks, VfsFileAttr, VfsLseekCallback,
     VfsModernMountCallbacks, VfsOpenCallback, VfsOpenProcessSnapshot, VfsOpenWithResolveCallback,
-    VfsPreadCallback, VfsPwriteCallback, VfsReadFileAtCallback, VfsReadFileCallback,
-    VfsReaddirCallback, VfsReadlinkCallback, VfsRenameCallback, VfsStat, VfsStatCallback,
-    VfsStatFs, VfsStatNofollowCallback, VfsSymlinkCallback, VfsTruncateCallback, VfsUnlinkCallback,
-    VfsUtimeSpec, VfsXattrNotifyCallbacks,
+    VfsPosixLockCallbacks, VfsPreadCallback, VfsPwriteCallback, VfsReadFileAtCallback,
+    VfsReadFileCallback, VfsReaddirCallback, VfsReadlinkCallback, VfsRenameCallback, VfsStat,
+    VfsStatCallback, VfsStatFs, VfsStatNofollowCallback, VfsSymlinkCallback, VfsTruncateCallback,
+    VfsUnlinkCallback, VfsUtimeSpec, VfsXattrNotifyCallbacks,
 };
 pub use helpers::{current_syscall_frame_binding, is_valid_frame_binding};
 pub(crate) use helpers::{
@@ -2914,12 +2915,14 @@ fn try_dispatch_tier1_leaf(
             }
         }
         436 if arg2 == 0 => {
+            let tgid = slot.tgid() as usize;
             let files_ptr = slot.files_table_ptr();
             let cap_ptr = slot.cap_table_ptr();
             if !slot.verify_seqlock() {
                 return None;
             }
-            match sys_close_range_fast_on_cpu(arg0 as u32, arg1 as u32, 0, files_ptr, cap_ptr) {
+            match sys_close_range_fast_on_cpu(tgid, arg0 as u32, arg1 as u32, 0, files_ptr, cap_ptr)
+            {
                 Some(r) => r,
                 None => return None,
             }

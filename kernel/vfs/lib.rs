@@ -95,8 +95,10 @@ pub mod manager;
 pub mod mount_namespace;
 pub mod overlayfs;
 mod path;
+pub mod posix_lock;
 pub mod procfs;
 pub mod ramfs;
+pub mod sysfs;
 mod topology;
 pub mod traits;
 pub mod types;
@@ -115,6 +117,7 @@ pub use manager::{
 pub use overlayfs::{OverlayFs, OverlayInode, OverlayLayer};
 pub use procfs::ProcFs;
 pub use ramfs::{RamFs, RamFsInode};
+pub use sysfs::SysFs;
 pub use traits::{
     FileHandle, FileSystem, Inode, PreparedFileHandle, SharedFileOffset, WeakSharedFileOffset,
 };

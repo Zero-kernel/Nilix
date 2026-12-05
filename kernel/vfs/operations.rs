@@ -728,24 +728,9 @@ impl Vfs {
             ProcFs::try_new().expect("boot: procfs allocation failed"),
         )
         .expect("boot: procfs mount failed");
-        let sysfs = RamFs::try_new().expect("boot: sysfs allocation failed");
-        self.mount_in_namespace(&ns, "/sys", sysfs.clone())
+        let sysfs = crate::sysfs::SysFs::try_new().expect("boot: sysfs allocation failed");
+        self.mount_in_namespace(&ns, "/sys", sysfs)
             .expect("boot: sysfs mount failed");
-        {
-            let topology = topology::write();
-            let setup = topology.setup(0, 0);
-            let fs = sysfs
-                .create(
-                    &sysfs.root_inode(),
-                    "fs",
-                    FileMode::directory(0o755),
-                    &setup,
-                )
-                .expect("boot: sys/fs creation failed");
-            sysfs
-                .create(&fs, "cgroup", FileMode::directory(0o755), &setup)
-                .expect("boot: cgroup mount directory creation failed");
-        }
         self.mount_in_namespace(&ns, "/sys/fs/cgroup", CgroupFs::new())
             .expect("boot: cgroupfs mount failed");
         let root = self
@@ -756,7 +741,7 @@ impl Vfs {
             .directory_handle()
             .unwrap();
         kernel_core::fs_context::install_initial_directory(root);
-        klog_always!("VFS initialized: ramfs at /, devfs at /dev, procfs at /proc, cgroupfs at /sys/fs/cgroup");
+        klog_always!("VFS initialized: ramfs at /, devfs at /dev, procfs at /proc, sysfs at /sys, cgroupfs at /sys/fs/cgroup");
     }
 
     /// Explicit kernel setup entrypoint. Syscalls use mount(), with a complete
@@ -802,12 +787,13 @@ impl Vfs {
             ),
             None => None,
         };
+        let flags = if fs.is_inherently_readonly() { 1 } else { 0 };
         self.insert_mount_with_optional_fs_state(
             &table,
             &mut view,
             covered.as_ref(),
             fs,
-            0,
+            flags,
             crate::path::MOUNT_PROP_PRIVATE,
             shared_fs_state,
             None,
@@ -1522,6 +1508,8 @@ impl Vfs {
                 let mut root_mode: u32 = if fs_name == "tmpfs" { 0o1777 } else { 0o755 };
                 let mut root_uid: u32 = context.fsuid;
                 let mut root_gid: u32 = context.fsgid;
+                let mut max_bytes: usize = crate::ramfs::DEFAULT_TMPFS_MAX_BYTES;
+                let mut max_inodes: u64 = crate::ramfs::DEFAULT_TMPFS_MAX_INODES;
                 if let Some(opts) = non_empty_data {
                     for tok in opts.split(',').filter(|t| !t.is_empty()) {
                         if let Some(val) = tok.strip_prefix("mode=") {
@@ -1535,6 +1523,74 @@ impl Vfs {
                             root_uid = val.parse::<u32>().map_err(|_| SyscallError::EINVAL)?;
                         } else if let Some(val) = tok.strip_prefix("gid=") {
                             root_gid = val.parse::<u32>().map_err(|_| SyscallError::EINVAL)?;
+                        } else if fs_name == "tmpfs" && tok.starts_with("size=") {
+                            let val = &tok["size=".len()..];
+                            if val.is_empty() || val.starts_with('+') {
+                                return Err(SyscallError::EINVAL);
+                            }
+                            if let Some(pct_str) = val.strip_suffix('%') {
+                                if pct_str.starts_with('+') {
+                                    return Err(SyscallError::EINVAL);
+                                }
+                                let pct =
+                                    pct_str.parse::<usize>().map_err(|_| SyscallError::EINVAL)?;
+                                if pct > 100 {
+                                    return Err(SyscallError::EINVAL);
+                                }
+                                let pool = crate::ramfs::DEFAULT_TMPFS_MAX_BYTES.saturating_mul(2);
+                                max_bytes = if pct == 0 {
+                                    pool
+                                } else {
+                                    let raw = pool
+                                        .checked_mul(pct)
+                                        .map(|v| v / 100)
+                                        .ok_or(SyscallError::EINVAL)?;
+                                    raw.div_ceil(4096).saturating_mul(4096)
+                                };
+                            } else {
+                                let (num_str, mult): (&str, usize) = match val.as_bytes().last() {
+                                    Some(b'k' | b'K') => (&val[..val.len() - 1], 1024),
+                                    Some(b'm' | b'M') => (&val[..val.len() - 1], 1024 * 1024),
+                                    Some(b'g' | b'G') => {
+                                        (&val[..val.len() - 1], 1024 * 1024 * 1024)
+                                    }
+                                    _ => (val, 1),
+                                };
+                                if num_str.is_empty() || num_str.starts_with('+') {
+                                    return Err(SyscallError::EINVAL);
+                                }
+                                let raw =
+                                    num_str.parse::<usize>().map_err(|_| SyscallError::EINVAL)?;
+                                if raw == 0 {
+                                    // Linux tmpfs: size=0 disables per-mount size cap
+                                    // (still bounded by global RamFS memory budget).
+                                    max_bytes = 0;
+                                } else {
+                                    let bytes =
+                                        raw.checked_mul(mult).ok_or(SyscallError::EINVAL)?;
+                                    max_bytes = bytes
+                                        .checked_add(4095)
+                                        .map(|b| b & !4095)
+                                        .ok_or(SyscallError::EINVAL)?;
+                                }
+                            }
+                        } else if fs_name == "tmpfs" && tok.starts_with("nr_inodes=") {
+                            let val = &tok["nr_inodes=".len()..];
+                            if val.is_empty() || val.starts_with('+') {
+                                return Err(SyscallError::EINVAL);
+                            }
+                            let (num_str, mult): (&str, u64) = match val.as_bytes().last() {
+                                Some(b'k' | b'K') => (&val[..val.len() - 1], 1024),
+                                Some(b'm' | b'M') => (&val[..val.len() - 1], 1024 * 1024),
+                                Some(b'g' | b'G') => (&val[..val.len() - 1], 1024 * 1024 * 1024),
+                                _ => (val, 1),
+                            };
+                            if num_str.is_empty() || num_str.starts_with('+') {
+                                return Err(SyscallError::EINVAL);
+                            }
+                            let raw = num_str.parse::<u64>().map_err(|_| SyscallError::EINVAL)?;
+                            // Linux tmpfs: nr_inodes=0 means unlimited inodes (passed through as Some(0)).
+                            max_inodes = raw.checked_mul(mult).ok_or(SyscallError::EINVAL)?;
                         } else if tok == "ro" {
                             mount_flags |= MS_RDONLY;
                         } else if tok == "rw" {
@@ -1542,20 +1598,55 @@ impl Vfs {
                                 return Err(SyscallError::EINVAL);
                             }
                             mount_flags &= !MS_RDONLY;
+                        } else if tok == "nosuid" {
+                            mount_flags |= MS_NOSUID;
+                        } else if tok == "nodev" {
+                            mount_flags |= MS_NODEV;
+                        } else if tok == "noexec" {
+                            mount_flags |= MS_NOEXEC;
                         } else {
                             return Err(SyscallError::EINVAL);
                         }
                     }
                 }
                 if fs_name == "tmpfs" {
-                    crate::ramfs::RamFs::try_new_tmpfs_with_root_attrs(
-                        root_mode, root_uid, root_gid,
+                    crate::ramfs::RamFs::try_new_tmpfs_with_options(
+                        root_mode,
+                        root_uid,
+                        root_gid,
+                        Some(max_bytes),
+                        Some(max_inodes),
                     )
                     .map_err(crate::manager::fs_error_to_syscall)?
                 } else {
                     crate::ramfs::RamFs::try_new_with_root_attrs(root_mode, root_uid, root_gid)
                         .map_err(crate::manager::fs_error_to_syscall)?
                 }
+            }
+            "sysfs" => {
+                if let Some(opts) = non_empty_data {
+                    for tok in opts.split(',').filter(|t| !t.is_empty()) {
+                        match tok {
+                            "ro" => mount_flags |= MS_RDONLY,
+                            "rw" => {
+                                if (flags & MS_RDONLY) != 0 {
+                                    return Err(SyscallError::EINVAL);
+                                }
+                                // SysFs is inherently read-only.
+                            }
+                            "nosuid" => mount_flags |= MS_NOSUID,
+                            "nodev" => mount_flags |= MS_NODEV,
+                            "noexec" => mount_flags |= MS_NOEXEC,
+                            _ => return Err(SyscallError::EINVAL),
+                        }
+                    }
+                }
+                mount_flags |= MS_RDONLY;
+                let mount_net_ns = context
+                    .with_process(|process| Arc::clone(&process.lock().net_ns))
+                    .unwrap_or_else(kernel_core::net_namespace::current_or_root_net_ns);
+                crate::sysfs::SysFs::try_new_for_net_ns(mount_net_ns)
+                    .map_err(crate::manager::fs_error_to_syscall)?
             }
             "proc" => {
                 if non_empty_data.is_some() {

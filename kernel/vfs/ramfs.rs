@@ -149,26 +149,159 @@ fn quota_release(bytes: usize) {
     });
 }
 
-/// Transactional global quota charge.
+/// Default per-mount `tmpfs` byte limit (32 MiB, half of global ramfs budget).
+pub const DEFAULT_TMPFS_MAX_BYTES: usize = MAX_TOTAL_BYTES / 2;
+
+/// Default per-mount `tmpfs` inode limit.
+pub const DEFAULT_TMPFS_MAX_INODES: u64 = 65_536;
+
+/// Per-mount byte and inode quota tracker for `tmpfs` mounts.
+pub struct TmpfsQuota {
+    max_bytes: usize,
+    used_bytes: AtomicUsize,
+    max_inodes: u64,
+    used_inodes: AtomicU64,
+    _heap_charge: HeapCharge,
+}
+
+impl TmpfsQuota {
+    fn try_new(max_bytes: usize, max_inodes: u64) -> Result<Arc<Self>, FsError> {
+        let charge_bytes = heap_no_space(arc_charge_bytes::<Self>())?;
+        let reservation = heap_no_space(try_reserve_heap(HeapClass::RamFs, charge_bytes))?;
+        let charge = heap_no_space(reservation.commit())?;
+        Arc::try_new(Self {
+            max_bytes,
+            used_bytes: AtomicUsize::new(0),
+            max_inodes,
+            used_inodes: AtomicU64::new(0),
+            _heap_charge: charge,
+        })
+        .map_err(|_| FsError::NoSpace)
+    }
+
+    fn try_alloc_bytes(&self, bytes: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let mut current = self.used_bytes.load(Ordering::SeqCst);
+        loop {
+            let Some(next) = current.checked_add(bytes) else {
+                return false;
+            };
+            if next > self.max_bytes {
+                return false;
+            }
+            match self.used_bytes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    fn release_bytes(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let _ = self
+            .used_bytes
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                Some(cur.saturating_sub(bytes))
+            });
+    }
+
+    fn try_alloc_inode(&self) -> bool {
+        let mut current = self.used_inodes.load(Ordering::SeqCst);
+        loop {
+            let Some(next) = current.checked_add(1) else {
+                return false;
+            };
+            if next > self.max_inodes {
+                return false;
+            }
+            match self.used_inodes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    fn release_inode(&self) {
+        let _ = self
+            .used_inodes
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                Some(cur.saturating_sub(1))
+            });
+    }
+}
+
+/// Transactional per-mount inode quota guard for `tmpfs`.
+#[must_use = "the inode quota charge rolls back unless committed"]
+struct InodeQuotaGuard {
+    quota: Option<Arc<TmpfsQuota>>,
+}
+
+impl InodeQuotaGuard {
+    fn try_new(quota: Option<&Arc<TmpfsQuota>>) -> Result<Self, FsError> {
+        let Some(q) = quota else {
+            return Ok(Self { quota: None });
+        };
+        if !q.try_alloc_inode() {
+            return Err(FsError::NoSpace);
+        }
+        Ok(Self {
+            quota: Some(Arc::clone(q)),
+        })
+    }
+
+    fn commit(mut self) -> Option<Arc<TmpfsQuota>> {
+        self.quota.take()
+    }
+}
+
+impl Drop for InodeQuotaGuard {
+    fn drop(&mut self) {
+        if let Some(q) = self.quota.take() {
+            q.release_inode();
+        }
+    }
+}
+
+/// Transactional global + per-mount byte quota charge.
 ///
-/// R-MEDIUM-1 / R-MEDIUM-2 fix: RAMFS growth paths charge quota FIRST via this
-/// guard, then perform fallible in-place capacity reservation. The guard automatically
-/// releases its charge unless the reservation and resize succeed and `commit()` is called.
-/// This ordering prevents quota leaks, OOM panics, and uncharged-capacity bypasses.
+/// Charges quota FIRST via this guard, then performs fallible in-place capacity
+/// reservation. Automatically releases both charges unless `commit()` is called.
 #[must_use = "the quota charge rolls back unless committed"]
-struct QuotaGuard {
+struct QuotaGuard<'a> {
     bytes: usize,
+    mount_quota: Option<&'a TmpfsQuota>,
     committed: bool,
 }
 
-impl QuotaGuard {
-    fn try_new(bytes: usize) -> Result<Self, FsError> {
+impl<'a> QuotaGuard<'a> {
+    fn try_new(bytes: usize, mount_quota: Option<&'a TmpfsQuota>) -> Result<Self, FsError> {
         if !quota_try_alloc(bytes) {
             return Err(FsError::NoSpace);
+        }
+        if let Some(q) = mount_quota {
+            if !q.try_alloc_bytes(bytes) {
+                quota_release(bytes);
+                return Err(FsError::NoSpace);
+            }
         }
 
         Ok(Self {
             bytes,
+            mount_quota,
             committed: false,
         })
     }
@@ -178,9 +311,12 @@ impl QuotaGuard {
     }
 }
 
-impl Drop for QuotaGuard {
+impl Drop for QuotaGuard<'_> {
     fn drop(&mut self) {
         if !self.committed {
+            if let Some(q) = self.mount_quota {
+                q.release_bytes(self.bytes);
+            }
             quota_release(self.bytes);
         }
     }
@@ -243,14 +379,18 @@ impl FileState {
     /// the new allocation has been admitted, allocated, reconciled, and
     /// committed. This also compacts capacity on truncate, preventing churn
     /// from retaining an unbounded high-water allocation.
-    fn resize_data(&mut self, new_len: usize) -> Result<(), FsError> {
+    fn resize_data(
+        &mut self,
+        new_len: usize,
+        mount_quota: Option<&TmpfsQuota>,
+    ) -> Result<(), FsError> {
         let old_len = self.data.len();
         if new_len == old_len {
             return Ok(());
         }
 
         let growth_quota = if new_len > old_len {
-            Some(QuotaGuard::try_new(new_len - old_len)?)
+            Some(QuotaGuard::try_new(new_len - old_len, mount_quota)?)
         } else {
             None
         };
@@ -305,6 +445,9 @@ impl FileState {
         if let Some(guard) = growth_quota {
             guard.commit();
         } else {
+            if let Some(q) = mount_quota {
+                q.release_bytes(old_len - new_len);
+            }
             quota_release(old_len - new_len);
         }
         Ok(())
@@ -989,6 +1132,8 @@ pub struct RamFsInode {
     allocation_owner: Option<Arc<spin::Mutex<HeapCharge>>>,
     /// Present only on `memfd_create(2)` anonymous inodes (`None` for ordinary RamFS).
     memfd_seals: Option<spin::Mutex<MemfdSealState>>,
+    /// Present on `tmpfs` mounts to enforce per-mount byte and inode quotas.
+    mount_quota: Option<Arc<TmpfsQuota>>,
 }
 
 struct ParentState {
@@ -1152,7 +1297,9 @@ impl RamFsInode {
         uid: u32,
         gid: u32,
         retirement: &Arc<Retirement<RamFsInode>>,
+        mount_quota: Option<&Arc<TmpfsQuota>>,
     ) -> Result<Arc<Self>, FsError> {
+        let inode_quota = InodeQuotaGuard::try_new(mount_quota)?;
         let mode = FileMode::directory(perm);
         let arc_bytes = heap_no_space(arc_charge_bytes::<Self>())?;
         let owner_bytes = heap_no_space(arc_charge_bytes::<spin::Mutex<HeapCharge>>())?;
@@ -1163,6 +1310,7 @@ impl RamFsInode {
         let allocation_owner = Arc::try_new(spin::Mutex::new(heap_no_space(allocation.commit())?))
             .map_err(|_| FsError::NoSpace)?;
         let charge = heap_no_space(heap_no_space(try_reserve_heap(HeapClass::RamFs, 0))?.commit())?;
+        let committed_quota = inode_quota.commit();
         let inode = Arc::try_new(Self {
             fs_id,
             ino,
@@ -1185,6 +1333,7 @@ impl RamFsInode {
             retirement: Some(retirement.clone()),
             allocation_owner: Some(allocation_owner),
             memfd_seals: None,
+            mount_quota: committed_quota,
         })
         .map_err(|_| FsError::NoSpace)?;
         inode.self_weak.call_once(|| Arc::downgrade(&inode));
@@ -1199,11 +1348,24 @@ impl RamFsInode {
         uid: u32,
         gid: u32,
     ) -> Result<Arc<Self>, FsError> {
+        Self::new_file_with_quota(fs_id, ino, perm, uid, gid, None)
+    }
+
+    fn new_file_with_quota(
+        fs_id: u64,
+        ino: u64,
+        perm: u16,
+        uid: u32,
+        gid: u32,
+        mount_quota: Option<&Arc<TmpfsQuota>>,
+    ) -> Result<Arc<Self>, FsError> {
+        let inode_quota = InodeQuotaGuard::try_new(mount_quota)?;
         let mode = FileMode::regular(perm);
         let arc_bytes = heap_no_space(arc_charge_bytes::<Self>())?;
         let reservation = heap_no_space(try_reserve_heap(HeapClass::RamFs, arc_bytes))?;
         let charge = heap_no_space(reservation.commit())?;
         let cache_id = alloc_ramfs_cache_id()?;
+        let committed_quota = inode_quota.commit();
         let inode = Arc::try_new(Self {
             fs_id,
             ino,
@@ -1226,6 +1388,7 @@ impl RamFsInode {
             retirement: None,
             allocation_owner: None,
             memfd_seals: None,
+            mount_quota: committed_quota,
         })
         .map_err(|_| FsError::NoSpace)?;
         inode.self_weak.call_once(|| Arc::downgrade(&inode));
@@ -1247,10 +1410,11 @@ impl RamFsInode {
             initial_seals |= F_SEAL_EXEC;
         }
         let mode = FileMode::regular(perm);
-        let arc_bytes = heap_no_space(arc_charge_bytes::<Self>())?;
-        let reservation = heap_no_space(try_reserve_heap(HeapClass::RamFs, arc_bytes))?;
-        let charge = heap_no_space(reservation.commit())?;
-        let cache_id = alloc_ramfs_cache_id()?;
+        let arc_bytes = arc_charge_bytes::<Self>().map_err(|_| FsError::NoMem)?;
+        let reservation =
+            try_reserve_heap(HeapClass::RamFs, arc_bytes).map_err(|_| FsError::NoMem)?;
+        let charge = reservation.commit().map_err(|_| FsError::NoMem)?;
+        let cache_id = alloc_ramfs_cache_id().map_err(|_| FsError::NoMem)?;
         let inode = Arc::try_new(Self {
             fs_id,
             ino,
@@ -1276,8 +1440,9 @@ impl RamFsInode {
                 seals: initial_seals,
                 writable_shared_maps: 0,
             })),
+            mount_quota: None,
         })
-        .map_err(|_| FsError::NoSpace)?;
+        .map_err(|_| FsError::NoMem)?;
         inode.self_weak.call_once(|| Arc::downgrade(&inode));
         Ok(inode)
     }
@@ -1289,12 +1454,15 @@ impl RamFsInode {
         perm: u16,
         uid: u32,
         gid: u32,
+        mount_quota: Option<&Arc<TmpfsQuota>>,
     ) -> Result<Arc<Self>, FsError> {
+        let inode_quota = InodeQuotaGuard::try_new(mount_quota)?;
         let mode = FileMode::fifo(perm);
         let channel = FifoChannel::try_new()?;
         let arc_bytes = heap_no_space(arc_charge_bytes::<Self>())?;
         let reservation = heap_no_space(try_reserve_heap(HeapClass::RamFs, arc_bytes))?;
         let charge = heap_no_space(reservation.commit())?;
+        let committed_quota = inode_quota.commit();
         let inode = Arc::try_new(Self {
             fs_id,
             ino,
@@ -1315,6 +1483,7 @@ impl RamFsInode {
             retirement: None,
             allocation_owner: None,
             memfd_seals: None,
+            mount_quota: committed_quota,
         })
         .map_err(|_| FsError::NoSpace)?;
         inode.self_weak.call_once(|| Arc::downgrade(&inode));
@@ -1328,11 +1497,14 @@ impl RamFsInode {
         perm: u16,
         uid: u32,
         gid: u32,
+        mount_quota: Option<&Arc<TmpfsQuota>>,
     ) -> Result<Arc<Self>, FsError> {
+        let inode_quota = InodeQuotaGuard::try_new(mount_quota)?;
         let mode = FileMode::socket(perm);
         let arc_bytes = heap_no_space(arc_charge_bytes::<Self>())?;
         let reservation = heap_no_space(try_reserve_heap(HeapClass::RamFs, arc_bytes))?;
         let charge = heap_no_space(reservation.commit())?;
+        let committed_quota = inode_quota.commit();
         let inode = Arc::try_new(Self {
             fs_id,
             ino,
@@ -1352,6 +1524,7 @@ impl RamFsInode {
             retirement: None,
             allocation_owner: None,
             memfd_seals: None,
+            mount_quota: committed_quota,
         })
         .map_err(|_| FsError::NoSpace)?;
         inode.self_weak.call_once(|| Arc::downgrade(&inode));
@@ -1377,11 +1550,14 @@ impl RamFsInode {
         uid: u32,
         gid: u32,
         rdev: u64,
+        mount_quota: Option<&Arc<TmpfsQuota>>,
     ) -> Result<Arc<Self>, FsError> {
+        let inode_quota = InodeQuotaGuard::try_new(mount_quota)?;
         let mode = FileMode::char_device(perm);
         let arc_bytes = heap_no_space(arc_charge_bytes::<Self>())?;
         let reservation = heap_no_space(try_reserve_heap(HeapClass::RamFs, arc_bytes))?;
         let charge = heap_no_space(reservation.commit())?;
+        let committed_quota = inode_quota.commit();
         let inode = Arc::try_new(Self {
             fs_id,
             ino,
@@ -1402,6 +1578,7 @@ impl RamFsInode {
             retirement: None,
             allocation_owner: None,
             memfd_seals: None,
+            mount_quota: committed_quota,
         })
         .map_err(|_| FsError::NoSpace)?;
         inode.self_weak.call_once(|| Arc::downgrade(&inode));
@@ -1416,14 +1593,16 @@ impl RamFsInode {
         uid: u32,
         gid: u32,
         target: &str,
+        mount_quota: Option<&Arc<TmpfsQuota>>,
     ) -> Result<Arc<Self>, FsError> {
+        let inode_quota = InodeQuotaGuard::try_new(mount_quota)?;
         let mode = FileMode::symlink(perm);
         let target_len = target.len() as u64;
         let arc_bytes = heap_no_space(arc_charge_bytes::<Self>())?;
         let estimated_target = string_buffer_charge(target.len())?;
         let estimated_total = checked_charge_add(arc_bytes, estimated_target)?;
         let mut reservation = heap_no_space(try_reserve_heap(HeapClass::RamFs, estimated_total))?;
-        let quota_guard = QuotaGuard::try_new(target.len())?;
+        let quota_guard = QuotaGuard::try_new(target.len(), mount_quota.map(|q| q.as_ref()))?;
 
         let mut target_owned = String::new();
         target_owned
@@ -1438,6 +1617,7 @@ impl RamFsInode {
         // From this point the inode value owns the quota charge. Arc failure
         // drops the value and releases both quota and heap charge exactly once.
         quota_guard.commit();
+        let committed_quota = inode_quota.commit();
         let inode = Arc::try_new(Self {
             fs_id,
             ino,
@@ -1460,6 +1640,7 @@ impl RamFsInode {
             retirement: None,
             allocation_owner: None,
             memfd_seals: None,
+            mount_quota: committed_quota,
         })
         .map_err(|_| FsError::NoSpace)?;
         inode.self_weak.call_once(|| Arc::downgrade(&inode));
@@ -1748,7 +1929,7 @@ fn dir_subtree_contains_ino(root: &Arc<RamFsInode>, target_ino: u64) -> Result<b
         return Ok(true);
     }
     let mut stack: alloc::vec::Vec<Arc<RamFsInode>> = alloc::vec::Vec::new();
-    stack.try_reserve(1).map_err(|_| FsError::NoSpace)?;
+    stack.try_reserve(1).map_err(|_| FsError::NoMem)?;
     stack.push(root.clone());
     while let Some(node) = stack.pop() {
         // Snapshot this directory's children under a TRANSIENT read, then drop the lock before
@@ -1758,7 +1939,7 @@ fn dir_subtree_contains_ino(root: &Arc<RamFsInode>, target_ino: u64) -> Result<b
                 let guard = entries.read();
                 let mut v: alloc::vec::Vec<Arc<RamFsInode>> = alloc::vec::Vec::new();
                 v.try_reserve(guard.entries.len())
-                    .map_err(|_| FsError::NoSpace)?;
+                    .map_err(|_| FsError::NoMem)?;
                 for child in guard.entries.values() {
                     v.push(child.target().clone());
                 }
@@ -1771,7 +1952,7 @@ fn dir_subtree_contains_ino(root: &Arc<RamFsInode>, target_ino: u64) -> Result<b
                 return Ok(true);
             }
             if child.dir_entries().is_some() {
-                stack.try_reserve(1).map_err(|_| FsError::NoSpace)?;
+                stack.try_reserve(1).map_err(|_| FsError::NoMem)?;
                 stack.push(child);
             }
         }
@@ -1826,21 +2007,23 @@ impl Drop for RamFsInode {
         if self.has_cached_pages.load(Ordering::Acquire) && self.cache_id != 0 {
             mm::PAGE_CACHE.retire_inode(self.cache_id);
         }
-        // Release quota for file data when inode is freed
+        // Release byte and inode quota when inode is freed
         match &self.kind {
             NodeKind::File { state } => {
                 let state = state.read();
                 if !state.data.is_empty() {
+                    if let Some(ref q) = self.mount_quota {
+                        q.release_bytes(state.data.len());
+                    }
                     quota_release(state.data.len());
                 }
             }
             NodeKind::Symlink { state } => {
-                // SYM-QUOTA-BYPASS fix: symlink targets are charged at creation
-                // (RamFs::symlink), so release symmetrically here. This also
-                // reclaims the charge on the add_child-failure path, where the
-                // freshly-built (never-linked) symlink Arc drops.
                 let state = state.read();
                 if !state.target.is_empty() {
+                    if let Some(ref q) = self.mount_quota {
+                        q.release_bytes(state.target.len());
+                    }
                     quota_release(state.target.len());
                 }
             }
@@ -1848,6 +2031,9 @@ impl Drop for RamFsInode {
             | NodeKind::Fifo { .. }
             | NodeKind::Socket { .. }
             | NodeKind::CharDevice { .. } => {}
+        }
+        if let Some(ref q) = self.mount_quota {
+            q.release_inode();
         }
     }
 }
@@ -2528,7 +2714,7 @@ impl Inode for RamFsInode {
                 }
 
                 if required_len > current_len {
-                    state.resize_data(required_len)?;
+                    state.resize_data(required_len, self.mount_quota.as_deref())?;
                 } else if !data_in.is_empty() {
                     state.claim_for_write()?;
                 }
@@ -2592,7 +2778,7 @@ impl Inode for RamFsInode {
                 }
 
                 if required_len > offset {
-                    state.resize_data(required_len)?;
+                    state.resize_data(required_len, self.mount_quota.as_deref())?;
                 }
 
                 // Write data at EOF
@@ -2641,7 +2827,7 @@ impl Inode for RamFsInode {
                     }
                 }
 
-                state.resize_data(new_len)?;
+                state.resize_data(new_len, self.mount_quota.as_deref())?;
                 if new_len < old_len {
                     self.zero_page_cache_range(new_len, old_len);
                 }
@@ -2705,7 +2891,7 @@ impl Inode for RamFsInode {
                     if new_len > MAX_FILE_SIZE {
                         return Err(FsError::NoSpace);
                     }
-                    state.resize_data(new_len)?;
+                    state.resize_data(new_len, self.mount_quota.as_deref())?;
                     mutated = true;
                 }
 
@@ -2918,7 +3104,7 @@ impl Inode for RamFsInode {
                 guard.writable_shared_maps = guard
                     .writable_shared_maps
                     .checked_add(1)
-                    .ok_or(FsError::NoSpace)?;
+                    .ok_or(FsError::NoMem)?;
             }
         }
         if writable {
@@ -2931,7 +3117,7 @@ impl Inode for RamFsInode {
                     let mut guard = seal_lock.lock();
                     guard.writable_shared_maps = guard.writable_shared_maps.saturating_sub(1);
                 }
-                return Err(FsError::NoSpace);
+                return Err(FsError::NoMem);
             }
         }
         Ok(())
@@ -2946,7 +3132,7 @@ impl Inode for RamFsInode {
             guard.writable_shared_maps = guard
                 .writable_shared_maps
                 .checked_add(1)
-                .ok_or(FsError::NoSpace)?;
+                .ok_or(FsError::NoMem)?;
         }
         if self
             .writable_shared_maps
@@ -2957,7 +3143,7 @@ impl Inode for RamFsInode {
                 let mut guard = seal_lock.lock();
                 guard.writable_shared_maps = guard.writable_shared_maps.saturating_sub(1);
             }
-            return Err(FsError::NoSpace);
+            return Err(FsError::NoMem);
         }
         Ok(())
     }
@@ -3006,6 +3192,8 @@ pub struct RamFs {
     root: Arc<RamFsInode>,
     next_ino: AtomicU64,
     retirement: Arc<Retirement<RamFsInode>>,
+    /// Per-mount byte and inode quotas (present on `tmpfs`, `None` on `ramfs`).
+    mount_quota: Option<Arc<TmpfsQuota>>,
     /// Charge for the RamFs Arc allocation itself. The charged root inode has
     /// its own independent lifetime charge.
     _heap_charge: HeapCharge,
@@ -3024,18 +3212,39 @@ impl RamFs {
     /// Create a fresh `ramfs` instance with explicit root directory permission
     /// mode and ownership (applied before the mount is published).
     pub fn try_new_with_root_attrs(mode: u32, uid: u32, gid: u32) -> Result<Arc<Self>, FsError> {
-        Self::try_new_with_kind("ramfs", Self::RAMFS_MAGIC, mode, uid, gid)
+        Self::try_new_with_kind("ramfs", Self::RAMFS_MAGIC, mode, uid, gid, None)
     }
 
-    /// Create a fresh `tmpfs` instance with explicit root directory permission
-    /// mode and ownership, preserving `"tmpfs"` in `/proc/mounts` and
-    /// `TMPFS_MAGIC` (`0x01021994`) in `statfs(2)`.
+    /// Create a fresh `tmpfs` instance with default per-mount byte/inode quotas,
+    /// preserving `"tmpfs"` in `/proc/mounts` and `TMPFS_MAGIC` (`0x01021994`) in `statfs(2)`.
     pub fn try_new_tmpfs_with_root_attrs(
         mode: u32,
         uid: u32,
         gid: u32,
     ) -> Result<Arc<Self>, FsError> {
-        Self::try_new_with_kind("tmpfs", Self::TMPFS_MAGIC, mode, uid, gid)
+        Self::try_new_tmpfs_with_options(mode, uid, gid, None, None)
+    }
+
+    /// Create a fresh `tmpfs` instance with explicit `size=` and `nr_inodes=` quotas.
+    pub fn try_new_tmpfs_with_options(
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        max_bytes: Option<usize>,
+        max_inodes: Option<u64>,
+    ) -> Result<Arc<Self>, FsError> {
+        let eff_bytes = match max_bytes {
+            Some(0) => MAX_TOTAL_BYTES,
+            Some(b) => b.min(MAX_TOTAL_BYTES),
+            None => DEFAULT_TMPFS_MAX_BYTES,
+        };
+        let eff_inodes = match max_inodes {
+            Some(0) => u64::MAX,
+            Some(n) => n,
+            None => DEFAULT_TMPFS_MAX_INODES,
+        };
+        let quota = TmpfsQuota::try_new(eff_bytes, eff_inodes)?;
+        Self::try_new_with_kind("tmpfs", Self::TMPFS_MAGIC, mode, uid, gid, Some(quota))
     }
 
     fn try_new_with_kind(
@@ -3044,13 +3253,21 @@ impl RamFs {
         mode: u32,
         uid: u32,
         gid: u32,
+        mount_quota: Option<Arc<TmpfsQuota>>,
     ) -> Result<Arc<Self>, FsError> {
         let fs_arc_bytes = heap_no_space(arc_charge_bytes::<Self>())?;
         let reservation = heap_no_space(try_reserve_heap(HeapClass::RamFs, fs_arc_bytes))?;
-        // overflow-safe ID allocation (standardized per R105-5 pattern)
         let fs_id = crate::identity::allocate_fs_id()?;
         let retirement = Retirement::try_new(HeapClass::RamFs)?;
-        let root = RamFsInode::new_dir(fs_id, 1, (mode & 0o7777) as u16, uid, gid, &retirement)?;
+        let root = RamFsInode::new_dir(
+            fs_id,
+            1,
+            (mode & 0o7777) as u16,
+            uid,
+            gid,
+            &retirement,
+            mount_quota.as_ref(),
+        )?;
         let charge = heap_no_space(reservation.commit())?;
 
         Arc::try_new(Self {
@@ -3060,6 +3277,7 @@ impl RamFs {
             root,
             next_ino: AtomicU64::new(2),
             retirement,
+            mount_quota,
             _heap_charge: charge,
         })
         .map_err(|_| FsError::NoSpace)
@@ -3149,17 +3367,34 @@ impl FileSystem for RamFs {
     }
 
     fn statfs(&self) -> Result<FsStat, FsError> {
-        let total_blocks = (MAX_TOTAL_BYTES / 4096) as u64;
-        let used_blocks = (ramfs_bytes_used().div_ceil(4096)) as u64;
-        let free_blocks = total_blocks.saturating_sub(used_blocks);
+        let (total_blocks, free_blocks, f_files, f_ffree) = if let Some(ref q) = self.mount_quota {
+            let total = (q.max_bytes.div_ceil(4096)) as u64;
+            let used = (q.used_bytes.load(Ordering::Acquire).div_ceil(4096)) as u64;
+            let free = total.saturating_sub(used);
+            let (files, free_files) = if q.max_inodes == u64::MAX {
+                // Linux/POSIX convention: unlimited inodes report 0/0 in statfs.
+                (0, 0)
+            } else {
+                let used_files = q.used_inodes.load(Ordering::Acquire);
+                (q.max_inodes, q.max_inodes.saturating_sub(used_files))
+            };
+            (total, free, files, free_files)
+        } else {
+            let total = (MAX_TOTAL_BYTES / 4096) as u64;
+            let used = (ramfs_bytes_used().div_ceil(4096)) as u64;
+            let free = total.saturating_sub(used);
+            let files = 65536u64;
+            let free_files = files.saturating_sub(self.next_ino.load(Ordering::Relaxed));
+            (total, free, files, free_files)
+        };
         Ok(FsStat {
             f_type: self.magic,
             f_bsize: 4096,
             f_blocks: total_blocks,
             f_bfree: free_blocks,
             f_bavail: free_blocks,
-            f_files: 65536,
-            f_ffree: 65536u64.saturating_sub(self.next_ino.load(Ordering::Relaxed)),
+            f_files,
+            f_ffree,
             f_fsid: [self.fs_id as i32, (self.fs_id >> 32) as i32],
             f_namelen: 255,
             f_frsize: 4096,
@@ -3255,15 +3490,52 @@ impl FileSystem for RamFs {
 
         // Create new inode based on type
         let new_inode = if mode.is_dir() {
-            RamFsInode::new_dir(self.fs_id, ino, final_perm, uid, gid, &self.retirement)?
+            RamFsInode::new_dir(
+                self.fs_id,
+                ino,
+                final_perm,
+                uid,
+                gid,
+                &self.retirement,
+                self.mount_quota.as_ref(),
+            )?
         } else if mode.is_fifo() {
-            RamFsInode::new_fifo(self.fs_id, ino, final_perm, uid, gid)?
+            RamFsInode::new_fifo(
+                self.fs_id,
+                ino,
+                final_perm,
+                uid,
+                gid,
+                self.mount_quota.as_ref(),
+            )?
         } else if mode.is_socket() {
-            RamFsInode::new_socket(self.fs_id, ino, final_perm, uid, gid)?
+            RamFsInode::new_socket(
+                self.fs_id,
+                ino,
+                final_perm,
+                uid,
+                gid,
+                self.mount_quota.as_ref(),
+            )?
         } else if mode.is_char_device() {
-            RamFsInode::new_char_device(self.fs_id, ino, final_perm, uid, gid, 0)?
+            RamFsInode::new_char_device(
+                self.fs_id,
+                ino,
+                final_perm,
+                uid,
+                gid,
+                0,
+                self.mount_quota.as_ref(),
+            )?
         } else {
-            RamFsInode::new_file(self.fs_id, ino, final_perm, uid, gid)?
+            RamFsInode::new_file_with_quota(
+                self.fs_id,
+                ino,
+                final_perm,
+                uid,
+                gid,
+                self.mount_quota.as_ref(),
+            )?
         };
 
         // Publication is serialized with detach, and retained
@@ -3598,7 +3870,15 @@ impl FileSystem for RamFs {
         // fallible construction transaction. Parent key/backing admission is
         // handled independently by `add_child`; failure drops this inode and
         // rolls both lifetime charges back exactly once.
-        let inode = RamFsInode::new_symlink(self.fs_id, ino, 0o777, uid, gid, target)?;
+        let inode = RamFsInode::new_symlink(
+            self.fs_id,
+            ino,
+            0o777,
+            uid,
+            gid,
+            target,
+            self.mount_quota.as_ref(),
+        )?;
 
         // Publication is serialized with directory detach.
         let _topology_guard = RAMFS_TOPOLOGY_LOCK.lock();
@@ -4364,6 +4644,78 @@ mod tests {
             .iter()
             .any(|(i, _, n, dt)| *i == l_ino && n == "lnk" && *dt == 10));
         drop((root, fs));
+    }
+
+    #[test]
+    fn tmpfs_quota_enforces_size_and_inode_limits_and_updates_statfs() {
+        let _serial = HEAP_TEST_LOCK.lock();
+        publish_heap_admission();
+
+        // 16 KiB byte cap (4 pages), 4 total inodes (root + 3 children).
+        let fs = RamFs::try_new_tmpfs_with_options(0o1777, 0, 0, Some(16 * 1024), Some(4))
+            .expect("create bounded tmpfs");
+        let root = fs.root_inode();
+        let st0 = fs.statfs().expect("initial statfs");
+        assert_eq!(st0.f_type, RamFs::TMPFS_MAGIC);
+        assert_eq!(st0.f_blocks, 4);
+        assert_eq!(st0.f_bfree, 4);
+        assert_eq!(st0.f_files, 4);
+        assert_eq!(st0.f_ffree, 3); // root occupies 1 inode
+
+        let (f1, f2, f3) = {
+            let topology = crate::topology::write();
+            let setup = topology.setup(0, 0);
+            let f1 = fs
+                .create(&root, "a", FileMode::regular(0o644), &setup)
+                .expect("create a");
+            let f2 = fs
+                .create(&root, "b", FileMode::regular(0o644), &setup)
+                .expect("create b");
+            let f3 = fs
+                .create(&root, "c", FileMode::regular(0o644), &setup)
+                .expect("create c");
+            // 5th inode exceeds nr_inodes=4 -> ENOSPC.
+            assert_eq!(
+                fs.create(&root, "d", FileMode::regular(0o644), &setup)
+                    .err(),
+                Some(FsError::NoSpace)
+            );
+            (f1, f2, f3)
+        };
+        let st_full_inodes = fs.statfs().expect("statfs at inode limit");
+        assert_eq!(st_full_inodes.f_ffree, 0);
+
+        // Write 12 KiB succeeds, writing 8 KiB more exceeds 16 KiB -> ENOSPC.
+        let twelve_k = alloc::vec![0x5au8; 12 * 1024];
+        assert_eq!(f1.write_at(0, &twelve_k), Ok(12 * 1024));
+        let eight_k = alloc::vec![0xa5u8; 8 * 1024];
+        assert_eq!(f2.write_at(0, &eight_k), Err(FsError::NoSpace));
+        let st_mid = fs.statfs().expect("statfs after 12 KiB write");
+        assert_eq!(st_mid.f_bfree, 1);
+
+        // Truncate f1 to 0 reclaims bytes immediately.
+        f1.truncate(0).expect("truncate f1");
+        assert_eq!(fs.statfs().expect("statfs after truncate").f_bfree, 4);
+        assert_eq!(f2.write_at(0, &eight_k), Ok(8 * 1024));
+
+        // Unlink + drop f3 (and flush deferred topology retirement) reclaims an inode slot.
+        let f3_ino = f3.ino();
+        {
+            let topology = crate::topology::write();
+            let setup = topology.setup(0, 0);
+            fs.unlink(&root, "c", f3_ino, Some(false), &setup)
+                .expect("unlink c");
+        }
+        drop(f3);
+        assert_eq!(fs.statfs().expect("statfs after drop").f_ffree, 1);
+        let f4 = {
+            let topology = crate::topology::write();
+            let setup = topology.setup(0, 0);
+            fs.create(&root, "d", FileMode::regular(0o644), &setup)
+                .expect("create d after reclaim")
+        };
+
+        drop((f1, f2, f4, root, fs));
     }
 }
 

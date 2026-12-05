@@ -69,6 +69,8 @@ pub enum WaitKey {
     PidFd(u64),
     /// BSD `flock(2)` inode contention wait key (keyed by hashed `(fs_id, ino)`).
     Flock(u64),
+    /// POSIX / OFD `fcntl(2)` byte-range lock contention wait key (keyed by hashed `(fs_id, ino)`).
+    PosixLock(u64),
     /// `inotify(7)` instance readiness (keyed by `InotifyInstance::id`).
     Inotify(u64),
     /// `fanotify(7)` instance readiness (keyed by `FanotifyInstance::id`).
@@ -103,6 +105,7 @@ impl WaitKey {
             Self::SignalFd(id) => (10, id),
             Self::PidFd(id) => (12, id),
             Self::Flock(id) => (11, id),
+            Self::PosixLock(id) => (21, id),
             Self::Inotify(id) => (13, id),
             Self::Fanotify(id) => (14, id),
             Self::PosixMq(id) => (15, id),

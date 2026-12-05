@@ -717,8 +717,8 @@ fn fd_close_callback(
     let extract_fd = |process: &process::ProcessArc| -> Result<_, SyscallError> {
         let mut proc = process.lock();
         let removed = proc.remove_fd(fd).ok_or(SyscallError::EBADF)?;
+        let owner_tgid = proc.tgid;
         let detach = if epoll_active {
-            let tgid = proc.tgid;
             let arm = removed.poll_arm();
             if let Some(wk) = arm.wait_key() {
                 let write_end = arm.is_write_end();
@@ -726,7 +726,7 @@ fn fd_close_callback(
                 // still references the exact same (WaitKey, write_end) open
                 // file description (isolating pipe read vs write ends).
                 if !proc.has_fd_with_wait_key(wk, write_end) {
-                    Some((tgid, wk, write_end))
+                    Some((owner_tgid, wk, write_end))
                 } else {
                     None
                 }
@@ -736,9 +736,9 @@ fn fd_close_callback(
         } else {
             None
         };
-        Ok((removed, detach))
+        Ok((removed, detach, owner_tgid))
     };
-    let (removed, detach_info) = match entry_proc {
+    let (removed, detach_info, owner_tgid) = match entry_proc {
         Some(process) => extract_fd(process)?,
         None => {
             let pid = process::current_pid().ok_or(SyscallError::ESRCH)?;
@@ -748,6 +748,7 @@ fn fd_close_callback(
     if let Some((tgid, wk, write_end)) = detach_info {
         kernel_core::epoll::detach_watches_for_closed_fd(tgid, wk, write_end);
     }
+    kernel_core::syscall::release_posix_locks_for_closed_fd(owner_tgid, &removed);
     drop(removed);
 
     Ok(())

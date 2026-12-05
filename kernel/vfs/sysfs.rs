@@ -1,0 +1,1166 @@
+//! Linux-compatible `sysfs` pseudo-filesystem (mounted at `/sys`).
+//!
+//! Dynamically exposes live kernel device, block, network, CPU, and kernel
+//! metadata without mutable backing storage:
+//! - `/sys/block/<dev>/{size,ro,dev,queue/{logical_block_size,physical_block_size,max_sectors_kb}}`
+//! - `/sys/block/<dev>/<part>/{start,size,partition,ro,dev}`
+//! - `/sys/class/net/<iface>/{ifindex,mtu,operstate,address,flags,type}` (scoped to caller's netns)
+//! - `/sys/devices/system/cpu/{online,possible,present}`
+//! - `/sys/fs/cgroup` (mountpoint directory for `cgroup2`)
+//! - `/sys/kernel/{ostype,osrelease,version}`
+
+use alloc::string::String;
+use alloc::sync::Arc;
+use core::any::Any;
+use core::fmt::{self, Write as _};
+use kernel_core::net_namespace;
+use kernel_core::FileDescriptor;
+use mm::{arc_charge_bytes, try_reserve_heap, AdmittedString, HeapCharge, HeapClass};
+
+use crate::topology::MutationContext;
+use crate::traits::{DacMeta, DirectoryParent, FileSystem, Inode, OpenStat, PreparedFileHandle};
+use crate::types::{DirEntry, FileMode, FileType, FsError, OpenFlags, SetAttr, Stat, TimeSpec};
+
+/// Linux `SYSFS_MAGIC` (`0x6265_6572`).
+pub const SYSFS_MAGIC: u64 = 0x6265_6572;
+
+/// Fixed static inode numbers for top-level directories.
+const INO_ROOT: u64 = 1;
+const INO_FS: u64 = 2;
+const INO_FS_CGROUP: u64 = 3;
+const INO_BLOCK: u64 = 4;
+const INO_CLASS: u64 = 5;
+const INO_CLASS_NET: u64 = 6;
+const INO_DEVICES: u64 = 7;
+const INO_DEVICES_SYSTEM: u64 = 8;
+const INO_DEVICES_SYSTEM_CPU: u64 = 9;
+const INO_KERNEL: u64 = 10;
+
+/// Fixed-capacity stack formatter so sysfs attribute generation never triggers
+/// infallible heap allocations.
+struct StackBuf {
+    data: [u8; 256],
+    len: usize,
+}
+
+impl StackBuf {
+    const fn new() -> Self {
+        Self {
+            data: [0u8; 256],
+            len: 0,
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.data[..self.len]
+    }
+}
+
+impl fmt::Write for StackBuf {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let bytes = s.as_bytes();
+        let avail = self.data.len().saturating_sub(self.len);
+        let copy_n = bytes.len().min(avail);
+        self.data[self.len..self.len + copy_n].copy_from_slice(&bytes[..copy_n]);
+        self.len += copy_n;
+        Ok(())
+    }
+}
+
+/// Deterministic 64-bit FNV-1a hash for dynamic sysfs inode numbers (`>= 1024`).
+fn dynamic_ino(tag: u64, a: &str, b: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ tag;
+    for &byte in a.as_bytes() {
+        h ^= byte as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h ^= 0xFF;
+    h = h.wrapping_mul(0x0100_0000_01b3);
+    for &byte in b.as_bytes() {
+        h ^= byte as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    (h & 0x7FFF_FFFF_FFFF_FFFF).max(1024)
+}
+
+fn try_copy_str(s: &str) -> Result<String, FsError> {
+    let mut out = String::new();
+    out.try_reserve_exact(s.len()).map_err(|_| FsError::NoMem)?;
+    out.push_str(s);
+    Ok(out)
+}
+
+/// Format a 64-bit CPU bitmask into Linux sysfs CPU list syntax (e.g. `"0\n"`, `"0-1\n"`, `"0,2-3\n"`).
+fn format_cpu_mask(mask: u64, out: &mut StackBuf) {
+    let eff = if mask == 0 { 1u64 } else { mask };
+    let mut first = true;
+    let mut bit = 0u32;
+    while bit < 64 {
+        if (eff & (1u64 << bit)) == 0 {
+            bit += 1;
+            continue;
+        }
+        let start = bit;
+        while bit + 1 < 64 && (eff & (1u64 << (bit + 1))) != 0 {
+            bit += 1;
+        }
+        let end = bit;
+        if !first {
+            let _ = out.write_char(',');
+        }
+        first = false;
+        if start == end {
+            let _ = write!(out, "{}", start);
+        } else {
+            let _ = write!(out, "{}-{}", start, end);
+        }
+        bit += 1;
+    }
+    let _ = out.write_char('\n');
+}
+
+/// Read-only `sysfs` filesystem instance.
+pub struct SysFs {
+    fs_id: u64,
+    root: Arc<SysFsInode>,
+    pinned_net_ns: Option<Arc<net_namespace::NetNamespace>>,
+    _heap_charge: HeapCharge,
+}
+
+impl SysFs {
+    fn try_new_inner(
+        pinned_net_ns: Option<Arc<net_namespace::NetNamespace>>,
+    ) -> Result<Arc<Self>, FsError> {
+        let fs_id = crate::identity::allocate_fs_id()?;
+        let root = alloc_sysfs_inode(fs_id, INO_ROOT, SysFsKind::Root)?;
+        let fs_charge_bytes = arc_charge_bytes::<Self>().map_err(|_| FsError::NoMem)?;
+        let reservation =
+            try_reserve_heap(HeapClass::Vfs, fs_charge_bytes).map_err(|_| FsError::NoMem)?;
+        let charge = reservation.commit().map_err(|_| FsError::NoMem)?;
+        Arc::try_new(Self {
+            fs_id,
+            root,
+            pinned_net_ns,
+            _heap_charge: charge,
+        })
+        .map_err(|_| FsError::NoMem)
+    }
+
+    /// Fallibly create a new `sysfs` instance resolving `/sys/class/net` per caller netns.
+    pub fn try_new() -> Result<Arc<Self>, FsError> {
+        Self::try_new_inner(None)
+    }
+
+    /// Fallibly create a `sysfs` instance pinned to `net_ns` (matching Linux `mount("sysfs", ...)`).
+    pub fn try_new_for_net_ns(
+        net_ns: Arc<net_namespace::NetNamespace>,
+    ) -> Result<Arc<Self>, FsError> {
+        Self::try_new_inner(Some(net_ns))
+    }
+
+    /// Boot-time infallible wrapper (matches `DevFs::new` / `CgroupFs::new`).
+    pub fn new() -> Arc<Self> {
+        Self::try_new().expect("sysfs: boot initialization failed")
+    }
+
+    fn effective_net_ns(&self) -> Arc<net_namespace::NetNamespace> {
+        self.pinned_net_ns
+            .as_ref()
+            .map(Arc::clone)
+            .unwrap_or_else(net_namespace::current_or_root_net_ns)
+    }
+}
+
+#[derive(Clone)]
+enum BlockAttr {
+    Size,
+    Ro,
+    Dev,
+    Start,
+    Partition,
+    LogicalBlockSize,
+    PhysicalBlockSize,
+    MaxSectorsKb,
+}
+
+#[derive(Clone)]
+enum NetAttr {
+    Ifindex,
+    Mtu,
+    Operstate,
+    Address,
+    Flags,
+    Type,
+}
+
+#[derive(Clone)]
+enum CpuAttr {
+    Online,
+    Possible,
+    Present,
+}
+
+#[derive(Clone)]
+enum KernelAttr {
+    OsType,
+    OsRelease,
+    Version,
+}
+
+enum SysFsKind {
+    Root,
+    FsDir,
+    FsCgroupDir,
+    BlockDir,
+    BlockDiskDir {
+        disk: AdmittedString,
+    },
+    BlockQueueDir {
+        disk: AdmittedString,
+    },
+    BlockPartDir {
+        disk: AdmittedString,
+        part: AdmittedString,
+    },
+    BlockAttrFile {
+        dev_name: AdmittedString,
+        attr: BlockAttr,
+    },
+    ClassDir,
+    ClassNetDir {
+        pinned_net_ns: Option<Arc<net_namespace::NetNamespace>>,
+    },
+    NetIfaceDir {
+        iface: AdmittedString,
+        net_ns: Arc<net_namespace::NetNamespace>,
+    },
+    NetAttrFile {
+        iface: AdmittedString,
+        net_ns: Arc<net_namespace::NetNamespace>,
+        attr: NetAttr,
+    },
+    DevicesDir,
+    DevicesSystemDir,
+    DevicesSystemCpuDir,
+    CpuAttrFile(CpuAttr),
+    KernelDir,
+    KernelAttrFile(KernelAttr),
+}
+
+struct SysFsInode {
+    fs_id: u64,
+    ino: u64,
+    kind: SysFsKind,
+    _heap_charge: HeapCharge,
+}
+
+fn alloc_sysfs_inode(fs_id: u64, ino: u64, kind: SysFsKind) -> Result<Arc<SysFsInode>, FsError> {
+    let charge_bytes = arc_charge_bytes::<SysFsInode>().map_err(|_| FsError::NoMem)?;
+    let reservation = try_reserve_heap(HeapClass::Vfs, charge_bytes).map_err(|_| FsError::NoMem)?;
+    let charge = reservation.commit().map_err(|_| FsError::NoMem)?;
+    Arc::try_new(SysFsInode {
+        fs_id,
+        ino,
+        kind,
+        _heap_charge: charge,
+    })
+    .map_err(|_| FsError::NoMem)
+}
+
+impl SysFsInode {
+    #[inline]
+    fn is_dir_kind(&self) -> bool {
+        !matches!(
+            self.kind,
+            SysFsKind::BlockAttrFile { .. }
+                | SysFsKind::NetAttrFile { .. }
+                | SysFsKind::CpuAttrFile(_)
+                | SysFsKind::KernelAttrFile(_)
+        )
+    }
+
+    fn render_file(&self, out: &mut StackBuf) -> Result<(), FsError> {
+        match &self.kind {
+            SysFsKind::BlockAttrFile { dev_name, attr } => {
+                let dev = block::get_device(dev_name.as_str()).ok_or(FsError::NotFound)?;
+                let sector_size = dev.sector_size() as u64;
+                let sectors_512 = dev.capacity_sectors().saturating_mul(sector_size) / 512;
+                match attr {
+                    BlockAttr::Size => {
+                        let _ = writeln!(out, "{}", sectors_512);
+                    }
+                    BlockAttr::Ro => {
+                        let _ = writeln!(out, "{}", u8::from(dev.is_read_only()));
+                    }
+                    BlockAttr::Dev => {
+                        let minor =
+                            block::get_device_minor(dev_name.as_str()).ok_or(FsError::NotFound)?;
+                        let _ = writeln!(out, "{}:{}", block::BLOCK_DEV_MAJOR, minor);
+                    }
+                    BlockAttr::Start => {
+                        let start_lba = dev.partition_start_lba().ok_or(FsError::NotFound)?;
+                        let start_512 = start_lba.saturating_mul(sector_size) / 512;
+                        let _ = writeln!(out, "{}", start_512);
+                    }
+                    BlockAttr::Partition => {
+                        let num = dev.partition_number().ok_or(FsError::NotFound)?;
+                        let _ = writeln!(out, "{}", num);
+                    }
+                    BlockAttr::LogicalBlockSize | BlockAttr::PhysicalBlockSize => {
+                        let _ = writeln!(out, "{}", dev.sector_size());
+                    }
+                    BlockAttr::MaxSectorsKb => {
+                        let kb =
+                            (dev.max_sectors_per_bio() as u64).saturating_mul(sector_size) / 1024;
+                        let _ = writeln!(out, "{}", kb);
+                    }
+                }
+                Ok(())
+            }
+            SysFsKind::NetAttrFile {
+                iface,
+                net_ns,
+                attr,
+            } => {
+                let snap = net_namespace::lookup_netns_sysfs_iface(net_ns, iface.as_str())
+                    .map_err(|_| FsError::NoMem)?
+                    .ok_or(FsError::NotFound)?;
+                match attr {
+                    NetAttr::Ifindex => {
+                        let _ = writeln!(out, "{}", snap.ifindex);
+                    }
+                    NetAttr::Mtu => {
+                        let _ = writeln!(out, "{}", snap.mtu);
+                    }
+                    NetAttr::Operstate => {
+                        let _ = writeln!(out, "{}", if snap.up { "up" } else { "down" });
+                    }
+                    NetAttr::Address => {
+                        let m = snap.mac;
+                        let _ = writeln!(
+                            out,
+                            "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                            m[0], m[1], m[2], m[3], m[4], m[5]
+                        );
+                    }
+                    NetAttr::Flags => {
+                        let _ = writeln!(out, "0x{:x}", snap.flags);
+                    }
+                    NetAttr::Type => {
+                        let _ = writeln!(out, "{}", snap.arphrd);
+                    }
+                }
+                Ok(())
+            }
+            SysFsKind::CpuAttrFile(attr) => {
+                match attr {
+                    CpuAttr::Online | CpuAttr::Present => {
+                        format_cpu_mask(kernel_core::online_cpu_mask(), out);
+                    }
+                    CpuAttr::Possible => {
+                        let max_cpus = kernel_core::MAX_CPUS.min(64);
+                        let mask = if max_cpus == 64 {
+                            u64::MAX
+                        } else {
+                            (1u64 << max_cpus) - 1
+                        };
+                        format_cpu_mask(mask, out);
+                    }
+                }
+                Ok(())
+            }
+            SysFsKind::KernelAttrFile(attr) => {
+                match attr {
+                    KernelAttr::OsType => {
+                        let _ = writeln!(out, "Linux");
+                    }
+                    KernelAttr::OsRelease => {
+                        let _ = writeln!(out, "6.6.0-nilix");
+                    }
+                    KernelAttr::Version => {
+                        let _ = writeln!(out, "#1 SMP Nilix Microkernel");
+                    }
+                }
+                Ok(())
+            }
+            _ => Err(FsError::IsDir),
+        }
+    }
+}
+
+impl FileSystem for SysFs {
+    fn sync(&self) -> Result<(), FsError> {
+        Ok(())
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn fs_type(&self) -> &'static str {
+        "sysfs"
+    }
+
+    fn is_inherently_readonly(&self) -> bool {
+        true
+    }
+
+    fn root_inode(&self) -> Arc<dyn Inode> {
+        Arc::clone(&self.root) as Arc<dyn Inode>
+    }
+
+    fn directory_parent(&self, inode: &Arc<dyn Inode>) -> Result<Option<DirectoryParent>, FsError> {
+        if inode.fs_id() != self.fs_id {
+            return Err(FsError::CrossDev);
+        }
+        let node = inode
+            .as_any()
+            .downcast_ref::<SysFsInode>()
+            .ok_or(FsError::Invalid)?;
+        if !node.is_dir_kind() {
+            return Err(FsError::NotDir);
+        }
+        let (parent, name): (Arc<SysFsInode>, &str) = match &node.kind {
+            SysFsKind::Root => return Ok(None),
+            SysFsKind::FsDir => (Arc::clone(&self.root), "fs"),
+            SysFsKind::FsCgroupDir => (
+                alloc_sysfs_inode(self.fs_id, INO_FS, SysFsKind::FsDir)?,
+                "cgroup",
+            ),
+            SysFsKind::BlockDir => (Arc::clone(&self.root), "block"),
+            SysFsKind::BlockDiskDir { disk } => (
+                alloc_sysfs_inode(self.fs_id, INO_BLOCK, SysFsKind::BlockDir)?,
+                disk.as_str(),
+            ),
+            SysFsKind::BlockQueueDir { disk } => {
+                let disk_copy = AdmittedString::try_from_str(HeapClass::Vfs, disk.as_str())
+                    .map_err(|_| FsError::NoMem)?;
+                (
+                    alloc_sysfs_inode(
+                        self.fs_id,
+                        dynamic_ino(1, disk.as_str(), ""),
+                        SysFsKind::BlockDiskDir { disk: disk_copy },
+                    )?,
+                    "queue",
+                )
+            }
+            SysFsKind::BlockPartDir { disk, part } => {
+                let disk_copy = AdmittedString::try_from_str(HeapClass::Vfs, disk.as_str())
+                    .map_err(|_| FsError::NoMem)?;
+                (
+                    alloc_sysfs_inode(
+                        self.fs_id,
+                        dynamic_ino(1, disk.as_str(), ""),
+                        SysFsKind::BlockDiskDir { disk: disk_copy },
+                    )?,
+                    part.as_str(),
+                )
+            }
+            SysFsKind::ClassDir => (Arc::clone(&self.root), "class"),
+            SysFsKind::ClassNetDir { .. } => (
+                alloc_sysfs_inode(self.fs_id, INO_CLASS, SysFsKind::ClassDir)?,
+                "net",
+            ),
+            SysFsKind::NetIfaceDir { iface, .. } => (
+                alloc_sysfs_inode(
+                    self.fs_id,
+                    INO_CLASS_NET,
+                    SysFsKind::ClassNetDir {
+                        pinned_net_ns: self.pinned_net_ns.as_ref().map(Arc::clone),
+                    },
+                )?,
+                iface.as_str(),
+            ),
+            SysFsKind::DevicesDir => (Arc::clone(&self.root), "devices"),
+            SysFsKind::DevicesSystemDir => (
+                alloc_sysfs_inode(self.fs_id, INO_DEVICES, SysFsKind::DevicesDir)?,
+                "system",
+            ),
+            SysFsKind::DevicesSystemCpuDir => (
+                alloc_sysfs_inode(self.fs_id, INO_DEVICES_SYSTEM, SysFsKind::DevicesSystemDir)?,
+                "cpu",
+            ),
+            SysFsKind::KernelDir => (Arc::clone(&self.root), "kernel"),
+            SysFsKind::BlockAttrFile { .. }
+            | SysFsKind::NetAttrFile { .. }
+            | SysFsKind::CpuAttrFile(_)
+            | SysFsKind::KernelAttrFile(_) => return Err(FsError::NotDir),
+        };
+        Ok(Some(DirectoryParent {
+            inode: parent as Arc<dyn Inode>,
+            name: try_copy_str(name)?,
+            attached: true,
+        }))
+    }
+
+    fn create(
+        &self,
+        _parent: &Arc<dyn Inode>,
+        _name: &str,
+        _mode: FileMode,
+        _context: &MutationContext<'_>,
+    ) -> Result<Arc<dyn Inode>, FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    fn unlink(
+        &self,
+        _parent: &Arc<dyn Inode>,
+        _name: &str,
+        _expected_ino: u64,
+        _must_be_dir: Option<bool>,
+        _context: &MutationContext<'_>,
+    ) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    fn rename(
+        &self,
+        _old_parent: &Arc<dyn Inode>,
+        _old_name: &str,
+        _new_parent: &Arc<dyn Inode>,
+        _new_name: &str,
+        _noreplace: bool,
+        _expected_src_ino: u64,
+        _expected_dest_ino: Option<u64>,
+        _context: &MutationContext<'_>,
+    ) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    fn symlink(
+        &self,
+        _parent: &Arc<dyn Inode>,
+        _name: &str,
+        _target: &str,
+        _context: &MutationContext<'_>,
+    ) -> Result<Arc<dyn Inode>, FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    fn link(
+        &self,
+        _parent: &Arc<dyn Inode>,
+        _name: &str,
+        _target: &Arc<dyn Inode>,
+        _context: &MutationContext<'_>,
+    ) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    fn lookup(&self, parent: &Arc<dyn Inode>, name: &str) -> Result<Arc<dyn Inode>, FsError> {
+        let node = parent
+            .as_any()
+            .downcast_ref::<SysFsInode>()
+            .ok_or(FsError::Invalid)?;
+
+        let child: Arc<SysFsInode> = match &node.kind {
+            SysFsKind::Root => match name {
+                "fs" => alloc_sysfs_inode(self.fs_id, INO_FS, SysFsKind::FsDir)?,
+                "block" => alloc_sysfs_inode(self.fs_id, INO_BLOCK, SysFsKind::BlockDir)?,
+                "class" => alloc_sysfs_inode(self.fs_id, INO_CLASS, SysFsKind::ClassDir)?,
+                "devices" => alloc_sysfs_inode(self.fs_id, INO_DEVICES, SysFsKind::DevicesDir)?,
+                "kernel" => alloc_sysfs_inode(self.fs_id, INO_KERNEL, SysFsKind::KernelDir)?,
+                _ => return Err(FsError::NotFound),
+            },
+            SysFsKind::FsDir => match name {
+                "cgroup" => alloc_sysfs_inode(self.fs_id, INO_FS_CGROUP, SysFsKind::FsCgroupDir)?,
+                _ => return Err(FsError::NotFound),
+            },
+            SysFsKind::FsCgroupDir => return Err(FsError::NotFound),
+            SysFsKind::BlockDir => {
+                let dev = block::get_device(name).ok_or(FsError::NotFound)?;
+                if dev.parent_name().is_some() {
+                    return Err(FsError::NotFound);
+                }
+                let disk = AdmittedString::try_from_str(HeapClass::Vfs, name)
+                    .map_err(|_| FsError::NoMem)?;
+                alloc_sysfs_inode(
+                    self.fs_id,
+                    dynamic_ino(1, name, ""),
+                    SysFsKind::BlockDiskDir { disk },
+                )?
+            }
+            SysFsKind::BlockDiskDir { disk } => {
+                // Verify disk still exists.
+                let _ = block::get_device(disk.as_str()).ok_or(FsError::NotFound)?;
+                match name {
+                    "size" => alloc_sysfs_inode(
+                        self.fs_id,
+                        dynamic_ino(2, disk.as_str(), "size"),
+                        SysFsKind::BlockAttrFile {
+                            dev_name: AdmittedString::try_from_str(HeapClass::Vfs, disk.as_str())
+                                .map_err(|_| FsError::NoMem)?,
+                            attr: BlockAttr::Size,
+                        },
+                    )?,
+                    "ro" => alloc_sysfs_inode(
+                        self.fs_id,
+                        dynamic_ino(2, disk.as_str(), "ro"),
+                        SysFsKind::BlockAttrFile {
+                            dev_name: AdmittedString::try_from_str(HeapClass::Vfs, disk.as_str())
+                                .map_err(|_| FsError::NoMem)?,
+                            attr: BlockAttr::Ro,
+                        },
+                    )?,
+                    "dev" => alloc_sysfs_inode(
+                        self.fs_id,
+                        dynamic_ino(2, disk.as_str(), "dev"),
+                        SysFsKind::BlockAttrFile {
+                            dev_name: AdmittedString::try_from_str(HeapClass::Vfs, disk.as_str())
+                                .map_err(|_| FsError::NoMem)?,
+                            attr: BlockAttr::Dev,
+                        },
+                    )?,
+                    "queue" => alloc_sysfs_inode(
+                        self.fs_id,
+                        dynamic_ino(3, disk.as_str(), "queue"),
+                        SysFsKind::BlockQueueDir {
+                            disk: AdmittedString::try_from_str(HeapClass::Vfs, disk.as_str())
+                                .map_err(|_| FsError::NoMem)?,
+                        },
+                    )?,
+                    part_name => {
+                        let part_dev = block::get_device(part_name).ok_or(FsError::NotFound)?;
+                        if part_dev.parent_name() != Some(disk.as_str()) {
+                            return Err(FsError::NotFound);
+                        }
+                        alloc_sysfs_inode(
+                            self.fs_id,
+                            dynamic_ino(4, disk.as_str(), part_name),
+                            SysFsKind::BlockPartDir {
+                                disk: AdmittedString::try_from_str(HeapClass::Vfs, disk.as_str())
+                                    .map_err(|_| FsError::NoMem)?,
+                                part: AdmittedString::try_from_str(HeapClass::Vfs, part_name)
+                                    .map_err(|_| FsError::NoMem)?,
+                            },
+                        )?
+                    }
+                }
+            }
+            SysFsKind::BlockQueueDir { disk } => {
+                let _ = block::get_device(disk.as_str()).ok_or(FsError::NotFound)?;
+                let attr = match name {
+                    "logical_block_size" => BlockAttr::LogicalBlockSize,
+                    "physical_block_size" => BlockAttr::PhysicalBlockSize,
+                    "max_sectors_kb" => BlockAttr::MaxSectorsKb,
+                    _ => return Err(FsError::NotFound),
+                };
+                alloc_sysfs_inode(
+                    self.fs_id,
+                    dynamic_ino(5, disk.as_str(), name),
+                    SysFsKind::BlockAttrFile {
+                        dev_name: AdmittedString::try_from_str(HeapClass::Vfs, disk.as_str())
+                            .map_err(|_| FsError::NoMem)?,
+                        attr,
+                    },
+                )?
+            }
+            SysFsKind::BlockPartDir { disk: _, part } => {
+                let _ = block::get_device(part.as_str()).ok_or(FsError::NotFound)?;
+                let attr = match name {
+                    "start" => BlockAttr::Start,
+                    "size" => BlockAttr::Size,
+                    "partition" => BlockAttr::Partition,
+                    "ro" => BlockAttr::Ro,
+                    "dev" => BlockAttr::Dev,
+                    _ => return Err(FsError::NotFound),
+                };
+                alloc_sysfs_inode(
+                    self.fs_id,
+                    dynamic_ino(6, part.as_str(), name),
+                    SysFsKind::BlockAttrFile {
+                        dev_name: AdmittedString::try_from_str(HeapClass::Vfs, part.as_str())
+                            .map_err(|_| FsError::NoMem)?,
+                        attr,
+                    },
+                )?
+            }
+            SysFsKind::ClassDir => match name {
+                "net" => alloc_sysfs_inode(
+                    self.fs_id,
+                    INO_CLASS_NET,
+                    SysFsKind::ClassNetDir {
+                        pinned_net_ns: self.pinned_net_ns.as_ref().map(Arc::clone),
+                    },
+                )?,
+                _ => return Err(FsError::NotFound),
+            },
+            SysFsKind::ClassNetDir { pinned_net_ns } => {
+                let net_ns = pinned_net_ns
+                    .as_ref()
+                    .map(Arc::clone)
+                    .unwrap_or_else(|| self.effective_net_ns());
+                let found = net_namespace::lookup_netns_sysfs_iface(&net_ns, name)
+                    .map_err(|_| FsError::NoMem)?;
+                if found.is_none() {
+                    return Err(FsError::NotFound);
+                }
+                alloc_sysfs_inode(
+                    self.fs_id,
+                    dynamic_ino(7, name, ""),
+                    SysFsKind::NetIfaceDir {
+                        iface: AdmittedString::try_from_str(HeapClass::Vfs, name)
+                            .map_err(|_| FsError::NoMem)?,
+                        net_ns,
+                    },
+                )?
+            }
+            SysFsKind::NetIfaceDir { iface, net_ns } => {
+                let found = net_namespace::lookup_netns_sysfs_iface(net_ns, iface.as_str())
+                    .map_err(|_| FsError::NoMem)?;
+                if found.is_none() {
+                    return Err(FsError::NotFound);
+                }
+                let attr = match name {
+                    "ifindex" => NetAttr::Ifindex,
+                    "mtu" => NetAttr::Mtu,
+                    "operstate" => NetAttr::Operstate,
+                    "address" => NetAttr::Address,
+                    "flags" => NetAttr::Flags,
+                    "type" => NetAttr::Type,
+                    _ => return Err(FsError::NotFound),
+                };
+                alloc_sysfs_inode(
+                    self.fs_id,
+                    dynamic_ino(8, iface.as_str(), name),
+                    SysFsKind::NetAttrFile {
+                        iface: AdmittedString::try_from_str(HeapClass::Vfs, iface.as_str())
+                            .map_err(|_| FsError::NoMem)?,
+                        net_ns: Arc::clone(net_ns),
+                        attr,
+                    },
+                )?
+            }
+            SysFsKind::DevicesDir => match name {
+                "system" => {
+                    alloc_sysfs_inode(self.fs_id, INO_DEVICES_SYSTEM, SysFsKind::DevicesSystemDir)?
+                }
+                _ => return Err(FsError::NotFound),
+            },
+            SysFsKind::DevicesSystemDir => match name {
+                "cpu" => alloc_sysfs_inode(
+                    self.fs_id,
+                    INO_DEVICES_SYSTEM_CPU,
+                    SysFsKind::DevicesSystemCpuDir,
+                )?,
+                _ => return Err(FsError::NotFound),
+            },
+            SysFsKind::DevicesSystemCpuDir => {
+                let attr = match name {
+                    "online" => CpuAttr::Online,
+                    "possible" => CpuAttr::Possible,
+                    "present" => CpuAttr::Present,
+                    _ => return Err(FsError::NotFound),
+                };
+                alloc_sysfs_inode(
+                    self.fs_id,
+                    dynamic_ino(9, "cpu", name),
+                    SysFsKind::CpuAttrFile(attr),
+                )?
+            }
+            SysFsKind::KernelDir => {
+                let attr = match name {
+                    "ostype" => KernelAttr::OsType,
+                    "osrelease" => KernelAttr::OsRelease,
+                    "version" => KernelAttr::Version,
+                    _ => return Err(FsError::NotFound),
+                };
+                alloc_sysfs_inode(
+                    self.fs_id,
+                    dynamic_ino(10, "kernel", name),
+                    SysFsKind::KernelAttrFile(attr),
+                )?
+            }
+            SysFsKind::BlockAttrFile { .. }
+            | SysFsKind::NetAttrFile { .. }
+            | SysFsKind::CpuAttrFile(_)
+            | SysFsKind::KernelAttrFile(_) => return Err(FsError::NotDir),
+        };
+        Ok(child as Arc<dyn Inode>)
+    }
+}
+
+fn dir_entry(name: &str, ino: u64, file_type: FileType) -> Result<DirEntry, FsError> {
+    Ok(DirEntry {
+        name: try_copy_str(name)?,
+        ino,
+        file_type,
+    })
+}
+
+impl Inode for SysFsInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn is_dir(&self) -> bool {
+        self.is_dir_kind()
+    }
+
+    fn is_file(&self) -> bool {
+        !self.is_dir_kind()
+    }
+
+    fn dac_meta(&self) -> Result<DacMeta, FsError> {
+        Ok(DacMeta {
+            perm: if self.is_dir_kind() { 0o755 } else { 0o444 },
+            uid: 0,
+            gid: 0,
+        })
+    }
+
+    fn open_stat(&self) -> Result<OpenStat, FsError> {
+        let is_dir = self.is_dir_kind();
+        Ok(OpenStat {
+            dev: self.fs_id,
+            ino: self.ino,
+            file_type: if is_dir {
+                FileType::Directory
+            } else {
+                FileType::Regular
+            },
+            dac: DacMeta {
+                perm: if is_dir { 0o755 } else { 0o444 },
+                uid: 0,
+                gid: 0,
+            },
+        })
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        let (mode, size, nlink) = if self.is_dir_kind() {
+            (FileMode::directory(0o755), 0u64, 2u32)
+        } else {
+            let mut buf = StackBuf::new();
+            let sz = match self.render_file(&mut buf) {
+                Ok(()) => buf.as_slice().len() as u64,
+                Err(FsError::NoMem) => return Err(FsError::NoMem),
+                Err(_) => 0,
+            };
+            (FileMode::regular(0o444), sz, 1u32)
+        };
+        let now = TimeSpec::now();
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode,
+            nlink,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size,
+            blksize: 4096,
+            blocks: 0,
+            atime: now,
+            mtime: now,
+            ctime: now,
+        })
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        if self.is_dir_kind() {
+            return Err(FsError::IsDir);
+        }
+        let mut rendered = StackBuf::new();
+        self.render_file(&mut rendered)?;
+        let bytes = rendered.as_slice();
+        let off = usize::try_from(offset).unwrap_or(usize::MAX);
+        if off >= bytes.len() {
+            return Ok(0);
+        }
+        let n = (bytes.len() - off).min(buf.len());
+        buf[..n].copy_from_slice(&bytes[off..off + n]);
+        Ok(n)
+    }
+
+    fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    fn truncate(&self, _length: u64) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    fn setattr(&self, _attr: &SetAttr, _context: &MutationContext<'_>) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    fn fallocate(&self, _mode: i32, _offset: u64, _len: u64) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    fn append_write(&self, _data: &[u8]) -> Result<(usize, u64), FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
+        match &self.kind {
+            SysFsKind::Root => {
+                const ENTRIES: &[(&str, u64)] = &[
+                    ("block", INO_BLOCK),
+                    ("class", INO_CLASS),
+                    ("devices", INO_DEVICES),
+                    ("fs", INO_FS),
+                    ("kernel", INO_KERNEL),
+                ];
+                let Some(&(name, ino)) = ENTRIES.get(offset) else {
+                    return Ok(None);
+                };
+                Ok(Some((
+                    offset + 1,
+                    dir_entry(name, ino, FileType::Directory)?,
+                )))
+            }
+            SysFsKind::FsDir => {
+                if offset == 0 {
+                    Ok(Some((
+                        1,
+                        dir_entry("cgroup", INO_FS_CGROUP, FileType::Directory)?,
+                    )))
+                } else {
+                    Ok(None)
+                }
+            }
+            SysFsKind::FsCgroupDir => Ok(None),
+            SysFsKind::BlockDir => {
+                let all = block::list_devices().map_err(|_| FsError::NoMem)?;
+                let mut seen = 0usize;
+                for name in all {
+                    if let Some(dev) = block::get_device(&name) {
+                        if dev.parent_name().is_none() {
+                            if seen == offset {
+                                let ino = dynamic_ino(1, &name, "");
+                                return Ok(Some((
+                                    offset + 1,
+                                    dir_entry(&name, ino, FileType::Directory)?,
+                                )));
+                            }
+                            seen += 1;
+                        }
+                    }
+                }
+                Ok(None)
+            }
+            SysFsKind::BlockDiskDir { disk } => {
+                const FIXED: &[(&str, FileType, u64)] = &[
+                    ("dev", FileType::Regular, 2),
+                    ("queue", FileType::Directory, 3),
+                    ("ro", FileType::Regular, 2),
+                    ("size", FileType::Regular, 2),
+                ];
+                if let Some(&(name, ftype, tag)) = FIXED.get(offset) {
+                    return Ok(Some((
+                        offset + 1,
+                        dir_entry(name, dynamic_ino(tag, disk.as_str(), name), ftype)?,
+                    )));
+                }
+                let target_idx = offset - FIXED.len();
+                let all = block::list_devices().map_err(|_| FsError::NoMem)?;
+                let mut seen = 0usize;
+                for name in all {
+                    if let Some(dev) = block::get_device(&name) {
+                        if dev.parent_name() == Some(disk.as_str()) {
+                            if seen == target_idx {
+                                let ino = dynamic_ino(4, disk.as_str(), &name);
+                                return Ok(Some((
+                                    offset + 1,
+                                    dir_entry(&name, ino, FileType::Directory)?,
+                                )));
+                            }
+                            seen += 1;
+                        }
+                    }
+                }
+                Ok(None)
+            }
+            SysFsKind::BlockQueueDir { disk } => {
+                const ENTRIES: &[&str] = &[
+                    "logical_block_size",
+                    "max_sectors_kb",
+                    "physical_block_size",
+                ];
+                let Some(&name) = ENTRIES.get(offset) else {
+                    return Ok(None);
+                };
+                Ok(Some((
+                    offset + 1,
+                    dir_entry(name, dynamic_ino(5, disk.as_str(), name), FileType::Regular)?,
+                )))
+            }
+            SysFsKind::BlockPartDir { disk: _, part } => {
+                const ENTRIES: &[&str] = &["dev", "partition", "ro", "size", "start"];
+                let Some(&name) = ENTRIES.get(offset) else {
+                    return Ok(None);
+                };
+                Ok(Some((
+                    offset + 1,
+                    dir_entry(name, dynamic_ino(6, part.as_str(), name), FileType::Regular)?,
+                )))
+            }
+            SysFsKind::ClassDir => {
+                if offset == 0 {
+                    Ok(Some((
+                        1,
+                        dir_entry("net", INO_CLASS_NET, FileType::Directory)?,
+                    )))
+                } else {
+                    Ok(None)
+                }
+            }
+            SysFsKind::ClassNetDir { pinned_net_ns } => {
+                let net_ns = pinned_net_ns
+                    .as_ref()
+                    .map(Arc::clone)
+                    .unwrap_or_else(net_namespace::current_or_root_net_ns);
+                let ifaces =
+                    net_namespace::list_netns_sysfs_ifaces(&net_ns).map_err(|_| FsError::NoMem)?;
+                let Some(iface) = ifaces.get(offset) else {
+                    return Ok(None);
+                };
+                Ok(Some((
+                    offset + 1,
+                    dir_entry(
+                        &iface.name,
+                        dynamic_ino(7, &iface.name, ""),
+                        FileType::Directory,
+                    )?,
+                )))
+            }
+            SysFsKind::NetIfaceDir { iface, .. } => {
+                const ENTRIES: &[&str] =
+                    &["address", "flags", "ifindex", "mtu", "operstate", "type"];
+                let Some(&name) = ENTRIES.get(offset) else {
+                    return Ok(None);
+                };
+                Ok(Some((
+                    offset + 1,
+                    dir_entry(
+                        name,
+                        dynamic_ino(8, iface.as_str(), name),
+                        FileType::Regular,
+                    )?,
+                )))
+            }
+            SysFsKind::DevicesDir => {
+                if offset == 0 {
+                    Ok(Some((
+                        1,
+                        dir_entry("system", INO_DEVICES_SYSTEM, FileType::Directory)?,
+                    )))
+                } else {
+                    Ok(None)
+                }
+            }
+            SysFsKind::DevicesSystemDir => {
+                if offset == 0 {
+                    Ok(Some((
+                        1,
+                        dir_entry("cpu", INO_DEVICES_SYSTEM_CPU, FileType::Directory)?,
+                    )))
+                } else {
+                    Ok(None)
+                }
+            }
+            SysFsKind::DevicesSystemCpuDir => {
+                const ENTRIES: &[&str] = &["online", "possible", "present"];
+                let Some(&name) = ENTRIES.get(offset) else {
+                    return Ok(None);
+                };
+                Ok(Some((
+                    offset + 1,
+                    dir_entry(name, dynamic_ino(9, "cpu", name), FileType::Regular)?,
+                )))
+            }
+            SysFsKind::KernelDir => {
+                const ENTRIES: &[&str] = &["osrelease", "ostype", "version"];
+                let Some(&name) = ENTRIES.get(offset) else {
+                    return Ok(None);
+                };
+                Ok(Some((
+                    offset + 1,
+                    dir_entry(name, dynamic_ino(10, "kernel", name), FileType::Regular)?,
+                )))
+            }
+            _ => Err(FsError::NotDir),
+        }
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() {
+            return Err(if self.is_dir_kind() {
+                FsError::IsDir
+            } else {
+                FsError::ReadOnly
+            });
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read_to_string(inode: &Arc<dyn Inode>) -> String {
+        let mut buf = [0u8; 256];
+        let n = inode.read_at(0, &mut buf).expect("read sysfs file");
+        let text = core::str::from_utf8(&buf[..n]).expect("utf8");
+        try_copy_str(text).expect("copy test string")
+    }
+
+    #[test]
+    fn sysfs_exposes_kernel_cpu_net_and_cgroup_mountpoint() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let fs = SysFs::try_new().expect("create sysfs");
+        assert_eq!(fs.fs_type(), "sysfs");
+        let root = fs.root_inode();
+
+        // /sys/kernel/ostype
+        let kernel_dir = fs.lookup(&root, "kernel").expect("kernel dir");
+        let ostype = fs.lookup(&kernel_dir, "ostype").expect("ostype");
+        assert_eq!(read_to_string(&ostype), "Linux\n");
+
+        // /sys/fs/cgroup exists as a directory mountpoint
+        let fs_dir = fs.lookup(&root, "fs").expect("fs dir");
+        let cgroup_dir = fs.lookup(&fs_dir, "cgroup").expect("cgroup dir");
+        assert!(cgroup_dir.stat().unwrap().mode.is_dir());
+
+        // /sys/devices/system/cpu/online
+        let dev_dir = fs.lookup(&root, "devices").expect("devices");
+        let sys_dir = fs.lookup(&dev_dir, "system").expect("system");
+        let cpu_dir = fs.lookup(&sys_dir, "cpu").expect("cpu");
+        let online = fs.lookup(&cpu_dir, "online").expect("online");
+        assert!(!read_to_string(&online).is_empty());
+
+        // /sys/class/net/lo/{ifindex,operstate}
+        let class_dir = fs.lookup(&root, "class").expect("class");
+        let net_dir = fs.lookup(&class_dir, "net").expect("net");
+        let lo_dir = fs.lookup(&net_dir, "lo").expect("lo");
+        let lo_idx = fs.lookup(&lo_dir, "ifindex").expect("ifindex");
+        assert_eq!(read_to_string(&lo_idx), "1\n");
+        let lo_state = fs.lookup(&lo_dir, "operstate").expect("operstate");
+        assert_eq!(read_to_string(&lo_state), "up\n");
+
+        // Read-only enforcement
+        assert_eq!(ostype.write_at(0, b"nope"), Err(FsError::ReadOnly));
+    }
+}

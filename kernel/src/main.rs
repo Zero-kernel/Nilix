@@ -1262,9 +1262,43 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                 debug_assert_eq!(committed_name, name);
                 klog_always!("      ✓ Registered /dev/{} in devfs", name);
 
-                // Phase C: Test block write path (uses last sectors, outside filesystem)
-                // Gate destructive block test by debug_interfaces_enabled.
-                if compliance::policy().debug_interfaces_enabled {
+                // Discover GPT/MBR partitions on the whole disk and expose them in `/dev`.
+                let discovered_parts = match block::partition::discover_and_register_partitions(
+                    &device,
+                ) {
+                    Ok(parts) => {
+                        let mut published = alloc::vec::Vec::new();
+                        for (part_name, part_dev) in parts {
+                            if let Err(e) = vfs::register_block_device(&part_name, part_dev.clone())
+                            {
+                                let _ = block::unregister_device(&part_name);
+                                klog!(
+                                        Warn,
+                                        "      ! Partition {} devfs publish failed ({:?}); rolled back block registry",
+                                        part_name,
+                                        e
+                                    );
+                            } else {
+                                klog_always!("      ✓ Discovered partition /dev/{}", part_name);
+                                published.push((part_name, part_dev));
+                            }
+                        }
+                        published
+                    }
+                    Err(e) => {
+                        klog!(
+                            Warn,
+                            "      ! Partition scan on /dev/{} failed: {:?}",
+                            name,
+                            e
+                        );
+                        alloc::vec::Vec::new()
+                    }
+                };
+
+                // Phase C: Test block write path (uses last sectors, outside filesystem;
+                // skip on partitioned disks so GPT backup header at the tail LBA is preserved).
+                if compliance::policy().debug_interfaces_enabled && discovered_parts.is_empty() {
                     klog_always!("      [TEST] Block device write/read verification:");
                     if test_block_write(&device) {
                         klog_always!("      ✓ Block write path verified");
@@ -1273,31 +1307,50 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                     }
                 }
 
-                // Phase C: Try to mount the first ext2-formatted block device on /mnt.
+                // Phase C: Try to mount the first ext2-formatted partition (if partitioned)
+                // or raw whole block device on /mnt.
                 if !*mnt_mounted {
-                    match vfs::Ext2Fs::mount(device) {
-                        Ok(fs) => match vfs::VFS.mount_in_namespace(
-                            &kernel_core::ROOT_MNT_NAMESPACE,
-                            "/mnt",
-                            fs,
-                        ) {
-                            Ok(()) => {
+                    let mut mounted_part = false;
+                    for (part_name, part_dev) in &discovered_parts {
+                        if let Ok(fs) = vfs::Ext2Fs::mount(part_dev.clone()) {
+                            if vfs::VFS
+                                .mount_in_namespace(&kernel_core::ROOT_MNT_NAMESPACE, "/mnt", fs)
+                                .is_ok()
+                            {
                                 *mnt_mounted = true;
-                                klog_always!("      ✓ Mounted /dev/{} on /mnt as ext2", name);
+                                mounted_part = true;
+                                klog_always!("      ✓ Mounted /dev/{} on /mnt as ext2", part_name);
+                                break;
                             }
-                            Err(e) => klog!(
-                                Warn,
-                                "      ! Registered /dev/{} but failed to mount on /mnt: {:?}",
-                                name,
-                                e
-                            ),
-                        },
-                        Err(e) => klog!(
-                            Warn,
-                            "      ! Registered /dev/{} but failed to initialize ext2: {:?}",
-                            name,
-                            e
-                        ),
+                        }
+                    }
+                    if !mounted_part && discovered_parts.is_empty() {
+                        match vfs::Ext2Fs::mount(device) {
+                            Ok(fs) => match vfs::VFS.mount_in_namespace(
+                                &kernel_core::ROOT_MNT_NAMESPACE,
+                                "/mnt",
+                                fs,
+                            ) {
+                                Ok(()) => {
+                                    *mnt_mounted = true;
+                                    klog_always!("      ✓ Mounted /dev/{} on /mnt as ext2", name);
+                                }
+                                Err(e) => klog!(
+                                    Warn,
+                                    "      ! Registered /dev/{} but failed to mount on /mnt: {:?}",
+                                    name,
+                                    e
+                                ),
+                            },
+                            Err(e) => {
+                                klog!(
+                                    Warn,
+                                    "      ! Registered /dev/{} but failed to initialize ext2: {:?}",
+                                    name,
+                                    e
+                                );
+                            }
+                        }
                     }
                 }
             }

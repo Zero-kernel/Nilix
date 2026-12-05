@@ -39,10 +39,10 @@ use mm::{arc_charge_bytes, try_reserve_heap, HeapCharge, HeapClass};
 /// admission contract. The charge is embedded in each inode payload so it
 /// remains live exactly as long as the Arc.
 fn try_new_cgroupfs_arc<T>(build: impl FnOnce(HeapCharge) -> T) -> Result<Arc<T>, FsError> {
-    let bytes = arc_charge_bytes::<T>().map_err(|_| FsError::NoSpace)?;
-    let reservation = try_reserve_heap(HeapClass::Cgroup, bytes).map_err(|_| FsError::NoSpace)?;
-    let charge = reservation.commit().map_err(|_| FsError::NoSpace)?;
-    Arc::try_new(build(charge)).map_err(|_| FsError::NoSpace)
+    let bytes = arc_charge_bytes::<T>().map_err(|_| FsError::NoMem)?;
+    let reservation = try_reserve_heap(HeapClass::Cgroup, bytes).map_err(|_| FsError::NoMem)?;
+    let charge = reservation.commit().map_err(|_| FsError::NoMem)?;
+    Arc::try_new(build(charge)).map_err(|_| FsError::NoMem)
 }
 
 /// Deterministic inode computation replaces unstable NEXT_INO counter.
@@ -394,7 +394,7 @@ impl FileSystem for CgroupFs {
             }
             Err(CgroupError::DepthLimit) => Err(FsError::NoSpace),
             Err(CgroupError::CgroupLimit) => Err(FsError::NoSpace),
-            Err(CgroupError::OutOfMemory) => Err(FsError::NoSpace),
+            Err(CgroupError::OutOfMemory) => Err(FsError::NoMem),
             Err(CgroupError::ControllerDisabled) => Err(FsError::Invalid),
             Err(_) => Err(FsError::Invalid),
         }
@@ -437,7 +437,7 @@ impl FileSystem for CgroupFs {
         // CF-2 FIX: Find child cgroup by matching name against the pseudo-name (ID string)
         let child_id = parent_cgroup
             .children()
-            .map_err(|_| FsError::NoSpace)?
+            .map_err(|_| FsError::NoMem)?
             .iter()
             .copied()
             .find(|child_id| {
@@ -512,7 +512,7 @@ impl CgroupDirInode {
         // In a full implementation, we'd maintain a name->id mapping
         // For now, we check if the name matches any child cgroup ID
         let parent = cgroup::lookup_cgroup(self.cgroup_id).ok_or(FsError::NotFound)?;
-        let children = parent.children().map_err(|_| FsError::NoSpace)?;
+        let children = parent.children().map_err(|_| FsError::NoMem)?;
         for child_id in children.iter().copied() {
             // Simple matching: name could be the cgroup name or ID
             let id_str = format!("{}", child_id);
@@ -625,7 +625,7 @@ impl Inode for CgroupDirInode {
 
         // Then, list child cgroup directories
         let parent = cgroup::lookup_cgroup(self.cgroup_id).ok_or(FsError::NotFound)?;
-        let children = parent.children().map_err(|_| FsError::NoSpace)?;
+        let children = parent.children().map_err(|_| FsError::NoMem)?;
         let child_offset = offset - ctrl_count;
 
         if child_offset < children.len() {
@@ -1005,9 +1005,8 @@ impl CgroupCtrlInode {
                     drop(proc_guard);
                     return Err(match error {
                         CgroupError::NotFound => FsError::NotFound,
-                        CgroupError::FdsLimitExceeded | CgroupError::OutOfMemory => {
-                            FsError::NoSpace
-                        }
+                        CgroupError::FdsLimitExceeded => FsError::NoSpace,
+                        CgroupError::OutOfMemory => FsError::NoMem,
                         _ => FsError::Invalid,
                     });
                 }
@@ -1015,8 +1014,9 @@ impl CgroupCtrlInode {
                     cgroup::uncharge_fds(self.cgroup_id, fd_count);
                     drop(proc_guard);
                     return Err(match error {
-                        CgroupError::MemoryLimitExceeded => FsError::NoSpace,
-                        CgroupError::OutOfMemory => FsError::NoSpace,
+                        CgroupError::MemoryLimitExceeded | CgroupError::OutOfMemory => {
+                            FsError::NoMem
+                        }
                         CgroupError::NotFound => FsError::NotFound,
                         _ => FsError::Invalid,
                     });
@@ -1029,7 +1029,7 @@ impl CgroupCtrlInode {
                     return Err(match error {
                         CgroupError::Busy => FsError::Busy,
                         CgroupError::PidsLimitExceeded => FsError::NoSpace,
-                        CgroupError::OutOfMemory => FsError::NoSpace,
+                        CgroupError::OutOfMemory => FsError::NoMem,
                         CgroupError::TaskNotAttached => FsError::Invalid,
                         CgroupError::NotFound => FsError::NotFound,
                         _ => FsError::Invalid,
@@ -1390,7 +1390,7 @@ fn apply_limit(
         cgroup.check_limit_boundary(limits).map_err(|e| match e {
             CgroupError::PermissionDenied => FsError::PermDenied,
             CgroupError::InvalidLimit => FsError::Invalid,
-            CgroupError::OutOfMemory => FsError::NoSpace,
+            CgroupError::OutOfMemory => FsError::NoMem,
             _ => FsError::Invalid,
         })?;
     }
@@ -1398,7 +1398,7 @@ fn apply_limit(
         CgroupError::ControllerDisabled => FsError::Invalid,
         CgroupError::InvalidLimit => FsError::Invalid,
         CgroupError::PermissionDenied => FsError::PermDenied,
-        CgroupError::OutOfMemory => FsError::NoSpace,
+        CgroupError::OutOfMemory => FsError::NoMem,
         _ => FsError::Invalid,
     })
 }

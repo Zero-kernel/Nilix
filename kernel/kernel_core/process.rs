@@ -806,6 +806,12 @@ pub trait FileOps: Send + Sync {
         None
     }
 
+    /// Return `(fs_id, ino)` for VFS descriptors eligible for POSIX byte-range
+    /// advisory locks (used on close/dup/exec to drop process-owned locks).
+    fn posix_lock_inode(&self) -> Option<(u64, u64)> {
+        None
+    }
+
     /// Leaf-safe fast `fallocate(2)` directly on the underlying inode without cloning the handle.
     fn try_fallocate_fast(
         &self,
@@ -12925,6 +12931,7 @@ pub struct TakenExecHandoff {
 pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
     let (
         taken,
+        owner_tgid,
         released_fds,
         old_files,
         old_fs,
@@ -12975,6 +12982,7 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
         }
         let old_pid_ns =
             core::mem::replace(&mut proc.pid_ns_for_children, thread.pid_ns_for_children);
+        let owner_tgid = proc.tgid;
         let (released_fds, old_files) = match thread.files {
             Some(files) => {
                 // The handoff's owner count becomes L's.
@@ -13000,6 +13008,7 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
                 exec_former_tid: thread.exec_former_tid,
                 exec_former_tid_in_tracer_ns: thread.exec_former_tid_in_tracer_ns,
             },
+            owner_tgid,
             released_fds,
             old_files,
             old_fs,
@@ -13011,6 +13020,11 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
         )
     };
     // Descriptors and handles drop with no PCB lock held.
+    if !released_fds.is_empty() && crate::syscall::has_active_posix_locks() {
+        for desc in released_fds.values() {
+            crate::syscall::release_posix_locks_for_closed_fd(owner_tgid, desc);
+        }
+    }
     drop(released_fds);
     drop(old_files);
     drop(old_fs);
@@ -20820,6 +20834,10 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         drop(leader_chain);
         if last_live {
             crate::ipc_sysv::exit_sem_undo(tgid);
+            // Release all POSIX byte-range advisory locks when the last live
+            // thread of this thread group exits (before entering Zombie, so
+            // waiters wake immediately rather than waiting for parent reap).
+            crate::syscall::release_posix_locks_for_process(tgid);
         }
 
         // 处理 clear_child_tid (CLONE_CHILD_CLEARTID)

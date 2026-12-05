@@ -220,8 +220,9 @@ pub trait FileSystem: Send + Sync {
             "tmpfs" | "devfs" => 0x0102_1994_i64, // TMPFS_MAGIC
             "devpts" => 0x0000_1cd1_i64,          // DEVPTS_SUPER_MAGIC
             "proc" => 0x9fa0_i64,                 // PROC_SUPER_MAGIC
-            "cgroup2" => 0x6367_7270_i64,         // CGROUP2_SUPER_MAGIC
-            "ext2" => 0xef53_i64,                 // EXT2_SUPER_MAGIC
+            "sysfs" => crate::sysfs::SYSFS_MAGIC as i64,
+            "cgroup2" => 0x6367_7270_i64, // CGROUP2_SUPER_MAGIC
+            "ext2" => 0xef53_i64,         // EXT2_SUPER_MAGIC
             "overlay" => crate::overlayfs::OVERLAYFS_SUPER_MAGIC,
             _ => 0x5a45_524f_i64, // "ZERO" fallback magic
         };
@@ -1193,6 +1194,7 @@ impl Drop for SharedFileOffset {
             let owner_id = inner.flock_owner_id.swap(0, Ordering::AcqRel);
             if owner_id != 0 {
                 crate::flock::release_owner(owner_id);
+                crate::posix_lock::release_ofd_owner(owner_id);
             }
         }
         // SAFETY: `strong` just transitioned 1 -> 0 with Release/Acquire
@@ -2601,6 +2603,13 @@ impl FileOps for FileHandle {
             self.offset.flock_owner_id()
         };
         Some(Ok((self.inode.fs_id(), self.inode.ino(), owner_id)))
+    }
+
+    fn posix_lock_inode(&self) -> Option<(u64, u64)> {
+        if self.flags.is_path() {
+            return None;
+        }
+        Some((self.inode.fs_id(), self.inode.ino()))
     }
 
     fn try_fadvise_readahead_kind_fast(&self) -> Option<(u8, bool)> {

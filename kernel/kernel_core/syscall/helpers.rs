@@ -2080,6 +2080,17 @@ pub(super) static VFS_PREAD_CALLBACK: spin::Once<VfsPreadCallback> = spin::Once:
 pub(super) static VFS_PWRITE_CALLBACK: spin::Once<VfsPwriteCallback> = spin::Once::new();
 pub(super) static VFS_FLOCK_CALLBACK: spin::Once<fn(i32, i32) -> Result<(), SyscallError>> =
     spin::Once::new();
+
+/// VFS callbacks for POSIX (`F_GETLK`/`F_SETLK`/`F_SETLKW`) and OFD
+/// (`F_OFD_GETLK`/`F_OFD_SETLK`/`F_OFD_SETLKW`) byte-range advisory locks.
+pub struct VfsPosixLockCallbacks {
+    pub fcntl_lock: fn(i32, i32, &mut [u8; 32]) -> Result<bool, SyscallError>,
+    pub has_active_process_locks: fn() -> bool,
+    pub release_process_inode: fn(u64, u64, u64),
+    pub release_process_all: fn(u64),
+}
+
+static VFS_POSIX_LOCK_CALLBACKS: spin::Once<VfsPosixLockCallbacks> = spin::Once::new();
 pub(super) static VFS_FALLOCATE_CALLBACK: spin::Once<
     fn(i32, i32, u64, u64) -> Result<(), SyscallError>,
 > = spin::Once::new();
@@ -2117,6 +2128,45 @@ pub(super) fn get_vfs_pwrite_callback() -> Option<VfsPwriteCallback> {
 #[inline]
 pub(super) fn get_vfs_flock_callback() -> Option<fn(i32, i32) -> Result<(), SyscallError>> {
     VFS_FLOCK_CALLBACK.get().copied()
+}
+
+#[inline]
+pub(super) fn get_vfs_posix_lock_callbacks() -> Option<&'static VfsPosixLockCallbacks> {
+    VFS_POSIX_LOCK_CALLBACKS.get()
+}
+
+/// Fast lock-free check for whether any process currently holds a POSIX record lock.
+#[inline]
+pub fn has_active_posix_locks() -> bool {
+    VFS_POSIX_LOCK_CALLBACKS
+        .get()
+        .is_some_and(|cb| (cb.has_active_process_locks)())
+}
+
+/// Release any POSIX process locks held by `tgid` on the inode of `desc`.
+/// Must be called strictly outside Process/FilesTable locks.
+#[inline]
+pub fn release_posix_locks_for_closed_fd(
+    tgid: crate::process::ProcessId,
+    desc: &crate::process::FileDescriptor,
+) {
+    if let Some(cb) = VFS_POSIX_LOCK_CALLBACKS.get() {
+        if (cb.has_active_process_locks)() {
+            if let Some((fs_id, ino)) = desc.posix_lock_inode() {
+                (cb.release_process_inode)(tgid as u64, fs_id, ino);
+            }
+        }
+    }
+}
+
+/// Release all POSIX process locks owned by `tgid` across all inodes (on exit).
+#[inline]
+pub fn release_posix_locks_for_process(tgid: crate::process::ProcessId) {
+    if let Some(cb) = VFS_POSIX_LOCK_CALLBACKS.get() {
+        if (cb.has_active_process_locks)() {
+            (cb.release_process_all)(tgid as u64);
+        }
+    }
 }
 
 #[inline]
@@ -2386,6 +2436,11 @@ pub fn register_vfs_pwrite_callback(cb: VfsPwriteCallback) {
 /// Register BSD `flock(2)` callback.
 pub fn register_vfs_flock_callback(cb: fn(i32, i32) -> Result<(), SyscallError>) {
     VFS_FLOCK_CALLBACK.call_once(|| cb);
+}
+
+/// Register POSIX & OFD byte-range advisory lock callbacks.
+pub fn register_vfs_posix_lock_callbacks(cb: VfsPosixLockCallbacks) {
+    VFS_POSIX_LOCK_CALLBACKS.call_once(|| cb);
 }
 
 /// Register Linux `fallocate(2)` callback.
