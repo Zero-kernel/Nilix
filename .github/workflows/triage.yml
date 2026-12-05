@@ -3,9 +3,9 @@ name: Triage
 on:
   issues:
     types: [opened, reopened]
-  pull_request_target:
-    # Metadata-only: never check out or execute untrusted pull request code.
-    types: [opened, synchronize, reopened, edited]
+  workflow_run:
+    workflows: [PR metadata notification]
+    types: [completed]
   workflow_dispatch:
 
 permissions: {}
@@ -14,11 +14,15 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
 concurrency:
-  group: triage-${{ github.event.pull_request.number || github.event.issue.number || github.run_id }}
+  group: triage-${{ github.event.workflow_run.head_repository.id || github.repository_id }}-${{ github.event.workflow_run.head_branch || github.event.issue.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
   label:
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.event == 'pull_request' &&
+       github.event.workflow_run.conclusion == 'success')
     name: Apply ownership, risk, and size labels
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -27,6 +31,32 @@ jobs:
       issues: write
       pull-requests: write
     steps:
+      - name: Resolve current pull request from notification
+        id: resolve
+        if: github.event_name == 'workflow_run'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        with:
+          script: |
+            const run = context.payload.workflow_run;
+            // Read current metadata through the API, never from PR artifacts/code.
+            // Fork runs can have an empty pull_requests association.
+            const linked = run.pull_requests || [];
+            const candidates = linked.length
+              ? await Promise.all(linked.map(async ({number}) =>
+                  (await github.rest.pulls.get({...context.repo, pull_number: number})).data))
+              : await github.paginate(github.rest.pulls.list, {
+                  ...context.repo, state: "open", per_page: 100,
+                });
+            const current = candidates.filter(pr => pr.state === "open" &&
+              pr.base.repo.full_name === `${context.repo.owner}/${context.repo.repo}` &&
+              pr.head.sha === run.head_sha && pr.head.ref === run.head_branch);
+            if (current.length !== 1) {
+              core.info("No unique current PR for this notification; skip stale/closed runs.");
+              return;
+            }
+            core.setOutput("number", current[0].number);
+            core.setOutput("pull_request", JSON.stringify(current[0]));
+
       - name: Ensure managed labels exist
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
@@ -92,21 +122,25 @@ jobs:
             }
 
       - name: Label pull request by changed paths
-        if: github.event_name == 'pull_request_target'
+        if: steps.resolve.outputs.number != ''
         uses: actions/labeler@bf12e9b00b37c5c0ca2b87b79b2daf7891dbda13 # v7.0.0
         with:
           repo-token: ${{ github.token }}
           sync-labels: true
+          pr-number: ${{ steps.resolve.outputs.number }}
 
       - name: Apply pull request size label
-        if: github.event_name == 'pull_request_target'
+        if: steps.resolve.outputs.number != ''
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        env:
+          PR_JSON: ${{ steps.resolve.outputs.pull_request }}
         with:
           script: |
+            const pr = JSON.parse(process.env.PR_JSON);
             const sizeLabels = ["size: XS", "size: S", "size: M", "size: L", "size: XL"];
             const files = await github.paginate(github.rest.pulls.listFiles, {
               ...context.repo,
-              pull_number: context.payload.pull_request.number,
+              pull_number: pr.number,
               per_page: 100,
             });
 
@@ -124,14 +158,14 @@ jobs:
 
             const current = await github.paginate(github.rest.issues.listLabelsOnIssue, {
               ...context.repo,
-              issue_number: context.payload.pull_request.number,
+              issue_number: pr.number,
               per_page: 100,
             });
             for (const label of current) {
               if (sizeLabels.includes(label.name) && label.name !== target) {
                 await github.rest.issues.removeLabel({
                   ...context.repo,
-                  issue_number: context.payload.pull_request.number,
+                  issue_number: pr.number,
                   name: label.name,
                 });
               }
@@ -139,18 +173,21 @@ jobs:
             if (!current.some((label) => label.name === target)) {
               await github.rest.issues.addLabels({
                 ...context.repo,
-                issue_number: context.payload.pull_request.number,
+                issue_number: pr.number,
                 labels: [target],
               });
             }
             core.info(`Applied ${target} for ${changedLines} review lines.`);
 
       - name: Apply pull request title labels
-        if: github.event_name == 'pull_request_target'
+        if: steps.resolve.outputs.number != ''
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        env:
+          PR_JSON: ${{ steps.resolve.outputs.pull_request }}
         with:
           script: |
-            const title = context.payload.pull_request.title || "";
+            const pr = JSON.parse(process.env.PR_JSON);
+            const title = pr.title || "";
             const match = title.match(/^(feat|fix|perf|docs|test|ci)(?:\(([^)]+)\))?(!)?:\s+/i);
             const typeLabels = {
               feat: "enhancement",
@@ -162,23 +199,23 @@ jobs:
             };
             const current = await github.paginate(github.rest.issues.listLabelsOnIssue, {
               ...context.repo,
-              issue_number: context.payload.pull_request.number,
+              issue_number: pr.number,
               per_page: 100,
             });
             const isBreaking = match?.[3] === "!" ||
-              /\bBREAKING[ -]CHANGE\b/i.test(context.payload.pull_request.body || "");
+              /\bBREAKING[ -]CHANGE\b/i.test(pr.body || "");
             const hasBreaking = current.some((label) => label.name === "breaking change");
 
             if (isBreaking && !hasBreaking) {
               await github.rest.issues.addLabels({
                 ...context.repo,
-                issue_number: context.payload.pull_request.number,
+                issue_number: pr.number,
                 labels: ["breaking change"],
               });
             } else if (!isBreaking && hasBreaking) {
               await github.rest.issues.removeLabel({
                 ...context.repo,
-                issue_number: context.payload.pull_request.number,
+                issue_number: pr.number,
                 name: "breaking change",
               });
             }
@@ -198,7 +235,7 @@ jobs:
             if (missing.length > 0) {
               await github.rest.issues.addLabels({
                 ...context.repo,
-                issue_number: context.payload.pull_request.number,
+                issue_number: pr.number,
                 labels: missing,
               });
             }

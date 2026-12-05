@@ -11,9 +11,9 @@ name: Plan milestones
 on:
   issues:
     types: [opened, edited, reopened]
-  pull_request_target:
-    # Metadata-only: never check out or execute untrusted pull request code.
-    types: [opened, edited, reopened]
+  workflow_run:
+    workflows: [PR metadata notification]
+    types: [completed]
   push:
     # Backfill existing issues when the plan table changes.
     branches: [main]
@@ -27,11 +27,15 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
 concurrency:
-  group: plan-milestones-${{ github.event.pull_request.number || github.event.issue.number || github.run_id }}
+  group: plan-milestones-${{ github.event.workflow_run.head_repository.id || github.repository_id }}-${{ github.event.workflow_run.head_branch || github.event.issue.number || github.run_id }}
   cancel-in-progress: false
 
 jobs:
   assign:
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.event == 'pull_request' &&
+       github.event.workflow_run.conclusion == 'success')
     name: Assign plan milestones
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -39,7 +43,36 @@ jobs:
       issues: write
       pull-requests: write
     steps:
+      - name: Resolve current pull request from notification
+        id: resolve
+        if: github.event_name == 'workflow_run'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        with:
+          script: |
+            const run = context.payload.workflow_run;
+            // Read current metadata through the API, never from PR artifacts/code.
+            // Fork runs can have an empty pull_requests association.
+            const linked = run.pull_requests || [];
+            const candidates = linked.length
+              ? await Promise.all(linked.map(async ({number}) =>
+                  (await github.rest.pulls.get({...context.repo, pull_number: number})).data))
+              : await github.paginate(github.rest.pulls.list, {
+                  ...context.repo, state: "open", per_page: 100,
+                });
+            const current = candidates.filter(pr => pr.state === "open" &&
+              pr.base.repo.full_name === `${context.repo.owner}/${context.repo.repo}` &&
+              pr.head.sha === run.head_sha && pr.head.ref === run.head_branch);
+            if (current.length !== 1) {
+              core.info("No unique current PR for this notification; skip stale/closed runs.");
+              return;
+            }
+            core.setOutput("number", current[0].number);
+            core.setOutput("pull_request", JSON.stringify(current[0]));
+
       - name: Assign from the plan item line
+        if: github.event_name != 'workflow_run' || steps.resolve.outputs.number != ''
+        env:
+          PR_JSON: ${{ steps.resolve.outputs.pull_request }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
           script: |
@@ -102,7 +135,8 @@ jobs:
               core.info(`#${item.number}: ${plan} -> ${MILESTONES[key][0]}`);
             };
 
-            const single = context.payload.issue ?? context.payload.pull_request;
+            const single = context.payload.issue ??
+              (process.env.PR_JSON ? JSON.parse(process.env.PR_JSON) : null);
             if (single) {
               await assign(single);
               return;
