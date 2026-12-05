@@ -89,9 +89,30 @@ static KERNEL_GS_ASSERT: Once<fn()> = Once::new();
 /// no pending prev/affinity/balance/wake-kick work).
 static FAST_VOLUNTARY_YIELD_NOOP_CB: Once<fn(usize) -> bool> = Once::new();
 
+/// Callback registered by `sched` to re-bucket a task in its owning runqueue
+/// and arm preemption after its scheduling policy, RT priority, or nice value
+/// changes in process context (must be called with zero PCB/PROCESS_TABLE locks).
+static SCHED_PARAM_CHANGED_CB: Once<fn(usize)> = Once::new();
+
 /// Register the fast-leaf voluntary-yield no-op check (call once from sched init).
 pub fn register_fast_voluntary_yield_noop_callback(cb: fn(usize) -> bool) {
     let _ = FAST_VOLUNTARY_YIELD_NOOP_CB.call_once(|| cb);
+}
+
+/// Register the scheduling parameter change hook (call once from sched init).
+pub fn register_sched_param_changed_callback(cb: fn(usize)) {
+    let _ = SCHED_PARAM_CHANGED_CB.call_once(|| cb);
+}
+
+/// Notify the scheduler that `pid`'s scheduling policy, priority, or weight changed.
+///
+/// Caller MUST be in process context (`IF=1`) and hold NO `PROCESS_TABLE` or PCB locks
+/// so the scheduler can acquire `READY_QUEUE` (L3) -> `PCB` (L5) in canonical order.
+#[inline]
+pub fn notify_sched_param_changed(pid: usize) {
+    if let Some(cb) = SCHED_PARAM_CHANGED_CB.get().copied() {
+        cb(pid);
+    }
 }
 
 #[inline]

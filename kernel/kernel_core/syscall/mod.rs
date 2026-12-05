@@ -3140,22 +3140,11 @@ fn try_dispatch_tier1_leaf(
         314 => {
             let euid_egid = slot.euid_egid();
             let tgid = slot.tgid();
-            let (cap_eff, _, _) = slot.caps();
-            let root_ns = slot.is_root_user_ns();
             if !slot.verify_seqlock() {
                 return None;
             }
             let res = if arg0 == 0 {
-                let euid = euid_egid as u32;
-                let privileged = root_ns && (euid == 0 || (cap_eff & (1u64 << 23)) != 0);
-                match sys_sched_setattr_self_fast_on_cpu(
-                    cpu,
-                    pid,
-                    euid,
-                    privileged,
-                    arg1 as *mut u8,
-                    arg2 as u32,
-                ) {
+                match sys_sched_setattr_self_fast_on_cpu(cpu, pid, arg1 as *mut u8, arg2 as u32) {
                     Some(r) => r,
                     None => sys_sched_setattr(0, arg1 as *mut u8, arg2 as u32),
                 }

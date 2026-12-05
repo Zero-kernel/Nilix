@@ -1508,7 +1508,7 @@ fn capture_priority_caller_context() -> Result<PriorityCallerContext, SyscallErr
         .map_uid_from_ns(ns_euid)
         .ok_or(SyscallError::EPERM)?;
     let privileged = crate::current_is_host_root()
-        || (cap_effective & POSIX_CAP_SYS_NICE_BIT) != 0
+        || (caller_user_ns.is_root() && (cap_effective & POSIX_CAP_SYS_NICE_BIT) != 0)
         || current_has_cap_rights(cap::CapRights::ADMIN);
 
     Ok(PriorityCallerContext {
@@ -1669,29 +1669,44 @@ pub(super) fn sys_setpriority(which: i32, who: u32, prio: i32) -> SyscallResult 
     // never needs a full `PROCESS_TABLE` scan.
     if which == PRIO_PROCESS && who == 0 {
         let caller = current_pid().ok_or(SyscallError::ESRCH)?;
-        return crate::process::with_process_ref(caller, |proc_arc| -> SyscallResult {
-            let mut p = proc_arc.lock();
-            if new_nice < p.nice {
-                let creds = p.shared_credentials();
-                let c = creds.try_read().ok_or(SyscallError::EAGAIN)?;
-                let euid = p.user_ns.map_uid_from_ns(c.euid);
-                let privileged = euid == Some(0) || (c.cap_effective & POSIX_CAP_SYS_NICE_BIT) != 0;
-                if !privileged {
-                    return Err(SyscallError::EACCES);
+        let changed =
+            crate::process::with_process_ref(caller, |proc_arc| -> Result<bool, SyscallError> {
+                let mut p = proc_arc.lock();
+                if new_nice < p.nice {
+                    let creds = p.shared_credentials();
+                    let c = creds.try_read().ok_or(SyscallError::EAGAIN)?;
+                    let euid = p.user_ns.map_uid_from_ns(c.euid);
+                    let privileged = euid == Some(0)
+                        || (p.user_ns.is_root() && (c.cap_effective & POSIX_CAP_SYS_NICE_BIT) != 0)
+                        || p.has_cap_rights(cap::CapRights::ADMIN);
+                    if !privileged {
+                        return Err(SyscallError::EACCES);
+                    }
                 }
-            }
-            if p.nice != new_nice {
-                p.nice = new_nice;
-                let sched_prio =
-                    sched_compute_effective_priority(p.sched_policy, p.sched_rt_priority, new_nice);
-                p.priority = sched_prio;
-                p.base_dynamic_priority = sched_prio;
-                p.recompute_effective_priority();
-                crate::process::bump_syscall_slow_event_seq();
-            }
-            Ok(0)
-        })
-        .ok_or(SyscallError::ESRCH)?;
+                let mut changed = false;
+                if p.nice != new_nice {
+                    p.nice = new_nice;
+                    let sched_prio = sched_compute_effective_priority(
+                        p.sched_policy,
+                        p.sched_rt_priority,
+                        new_nice,
+                    );
+                    p.priority = sched_prio;
+                    p.base_dynamic_priority = sched_prio;
+                    p.recompute_effective_priority();
+                    p.refresh_eevdf_weight();
+                    crate::process::bump_syscall_slow_event_seq();
+                    changed = true;
+                }
+                Ok(changed)
+            })
+            .ok_or(SyscallError::ESRCH)??;
+        // Strictly outside `with_process_ref` (`PROCESS_TABLE.read()`, Level 5)
+        // so `on_sched_param_changed` can acquire `READY_QUEUE` (Level 3) -> `PCB` (Level 5).
+        if changed {
+            crate::scheduler_hook::notify_sched_param_changed(caller);
+        }
+        return Ok(0);
     }
 
     let ctx = capture_priority_caller_context()?;
@@ -1735,6 +1750,8 @@ pub(super) fn sys_setpriority(which: i32, who: u32, prio: i32) -> SyscallResult 
     // Pass 2: apply new nice value and recompute scheduler priority while
     // preserving RT / SCHED_IDLE / SCHED_DEADLINE scheduling policies.
     let mut any_changed = false;
+    let mut changed_pids = [0usize; 64];
+    let mut changed_len = 0usize;
     for slot in table.iter() {
         let Some(proc_arc) = slot else {
             continue;
@@ -1751,10 +1768,19 @@ pub(super) fn sys_setpriority(which: i32, who: u32, prio: i32) -> SyscallResult 
             p.priority = sched_prio;
             p.base_dynamic_priority = sched_prio;
             p.recompute_effective_priority();
+            p.refresh_eevdf_weight();
+            if changed_len < changed_pids.len() {
+                changed_pids[changed_len] = p.pid;
+                changed_len += 1;
+            }
         }
     }
+    drop(table);
     if any_changed {
         crate::process::bump_syscall_slow_event_seq();
+        for &pid in &changed_pids[..changed_len] {
+            crate::scheduler_hook::notify_sched_param_changed(pid);
+        }
     }
 
     Ok(0)
@@ -1855,8 +1881,9 @@ const SCHED_FLAG_ALL_SUPPORTED: u64 = SCHED_FLAG_RESET_ON_FORK
 const SCHED_ATTR_SIZE_VER0: usize = 48;
 const SCHED_ATTR_SIZE_VER1: usize = 56;
 const SCHED_UTIL_CLAMP_MAX: u32 = 1024;
-/// Default `SCHED_RR` time quantum (100 ms, matching Linux `RR_TIMESLICE`).
-const SCHED_RR_DEFAULT_QUANTUM_NS: i64 = 100_000_000;
+/// Default `SCHED_RR` time quantum (100 ms, derived from `RR_TIMESLICE_TICKS`).
+const SCHED_RR_DEFAULT_QUANTUM_NS: i64 =
+    (crate::sched_policy::RR_TIMESLICE_TICKS as i64) * 1_000_000;
 
 #[inline]
 pub(super) const fn sched_policy_is_rt(policy: u32) -> bool {
@@ -1946,15 +1973,19 @@ fn sched_resolve_target(pid: i32) -> Result<(ProcessId, ProcessArc), SyscallErro
 fn sched_caller_privilege() -> Result<(u32, bool), SyscallError> {
     let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let caller_arc = get_process(caller_pid).ok_or(SyscallError::ESRCH)?;
-    let (host_euid, cap_effective) = {
+    let (host_euid, cap_effective, is_root_ns) = {
         let caller = caller_arc.lock();
         let creds = caller.shared_credentials();
         let c = creds.try_read().ok_or(SyscallError::EAGAIN)?;
-        (caller.user_ns.map_uid_from_ns(c.euid), c.cap_effective)
+        (
+            caller.user_ns.map_uid_from_ns(c.euid),
+            c.cap_effective,
+            caller.user_ns.is_root(),
+        )
     };
-    // Honor POSIX CAP_SYS_NICE alongside host root and CapRights::ADMIN.
+    // Honor POSIX CAP_SYS_NICE (in root user_ns) alongside host root and CapRights::ADMIN.
     let privileged = crate::current_is_host_root()
-        || (cap_effective & POSIX_CAP_SYS_NICE_BIT) != 0
+        || (is_root_ns && (cap_effective & POSIX_CAP_SYS_NICE_BIT) != 0)
         || current_has_cap_rights(cap::CapRights::ADMIN);
     Ok((host_euid.unwrap_or(u32::MAX), privileged))
 }
@@ -2004,7 +2035,11 @@ fn sched_check_set_permission(
         return Err(SyscallError::EPERM);
     }
     if sched_policy_is_rt(new_policy) {
-        if target.sched_policy != new_policy || new_rt_prio > target.sched_rt_priority {
+        let rlim_rtprio = target.rlimits[crate::process::RLIMIT_RTPRIO].rlim_cur;
+        let allowed_by_rlimit = rlim_rtprio > 0 && (new_rt_prio as u64) <= rlim_rtprio;
+        if !allowed_by_rlimit
+            && (target.sched_policy != new_policy || new_rt_prio > target.sched_rt_priority)
+        {
             return Err(SyscallError::EPERM);
         }
     } else if new_nice < clamp_nice(target.nice) {
@@ -2080,8 +2115,8 @@ pub(super) fn sys_sched_setparam(pid: i32, param: *const i32) -> SyscallResult {
     }
 
     let (caller_euid, privileged) = sched_caller_privilege()?;
-    let (_gid, target_arc) = sched_resolve_target(pid)?;
-    {
+    let (target_pid, target_arc) = sched_resolve_target(pid)?;
+    let changed = {
         let mut t = target_arc.lock();
         if t.sched_policy == SCHED_DEADLINE {
             return Err(SyscallError::EINVAL);
@@ -2107,10 +2142,15 @@ pub(super) fn sys_sched_setparam(pid: i32, param: *const i32) -> SyscallResult {
         t.priority = eff;
         t.base_dynamic_priority = eff;
         t.recompute_effective_priority();
-        if changed {
-            drop(t);
-            crate::process::bump_syscall_slow_event_seq();
+        t.reset_time_slice();
+        if changed && sched_policy_is_rt(t.sched_policy) {
+            t.eevdf.rt_enqueue_seq = 0;
         }
+        changed
+    };
+    if changed {
+        crate::process::bump_syscall_slow_event_seq();
+        crate::scheduler_hook::notify_sched_param_changed(target_pid);
     }
     Ok(0)
 }
@@ -2140,8 +2180,8 @@ pub(super) fn sys_sched_setscheduler(pid: i32, policy: i32, param: *const i32) -
     }
 
     let (caller_euid, privileged) = sched_caller_privilege()?;
-    let (_gid, target_arc) = sched_resolve_target(pid)?;
-    {
+    let (target_pid, target_arc) = sched_resolve_target(pid)?;
+    let changed = {
         let mut t = target_arc.lock();
         sched_check_set_permission(
             caller_euid,
@@ -2153,9 +2193,11 @@ pub(super) fn sys_sched_setscheduler(pid: i32, policy: i32, param: *const i32) -
             reset_on_fork,
             false,
         )?;
+        let was_rt = crate::sched_policy::is_rt_class_policy(t.sched_policy);
         let changed = t.sched_policy != base_policy
             || t.sched_rt_priority != u_prio
             || t.sched_reset_on_fork != reset_on_fork;
+        let policy_or_prio_changed = t.sched_policy != base_policy || t.sched_rt_priority != u_prio;
         t.sched_policy = base_policy;
         t.sched_rt_priority = u_prio;
         t.sched_reset_on_fork = reset_on_fork;
@@ -2166,10 +2208,23 @@ pub(super) fn sys_sched_setscheduler(pid: i32, policy: i32, param: *const i32) -
         t.priority = eff;
         t.base_dynamic_priority = eff;
         t.recompute_effective_priority();
-        if changed {
-            drop(t);
-            crate::process::bump_syscall_slow_event_seq();
+        t.reset_time_slice();
+        t.refresh_eevdf_weight();
+        if policy_or_prio_changed {
+            if crate::sched_policy::is_rt_class_policy(base_policy) {
+                t.eevdf.rt_enqueue_seq = 0;
+            } else {
+                if was_rt {
+                    t.eevdf.vlag = 0;
+                }
+                t.eevdf.needs_vruntime_place = true;
+            }
         }
+        changed
+    };
+    if changed {
+        crate::process::bump_syscall_slow_event_seq();
+        crate::scheduler_hook::notify_sched_param_changed(target_pid);
     }
     Ok(0)
 }
@@ -2236,8 +2291,6 @@ pub(super) fn sys_sched_getparam_self_fast_on_cpu(
 pub(super) fn sys_sched_setattr_self_fast_on_cpu(
     cpu: usize,
     pid: ProcessId,
-    caller_euid: u32,
-    privileged: bool,
     attr_ptr: *mut u8,
     flags: u32,
 ) -> Option<SyscallResult> {
@@ -2328,7 +2381,7 @@ pub(super) fn sys_sched_setattr_self_fast_on_cpu(
     let nice_changed = crate::process::with_current_process_locked_on_cpu(
         cpu,
         pid,
-        |t| -> Result<bool, SyscallError> {
+        |t| -> Result<(bool, bool), SyscallError> {
             let old_nice = t.nice;
             let new_policy = if keep_policy {
                 t.sched_policy
@@ -2409,8 +2462,21 @@ pub(super) fn sys_sched_setattr_self_fast_on_cpu(
             if new_util_min > new_util_max {
                 return Err(SyscallError::EINVAL);
             }
+            // Derive caller identity and privilege strictly AFTER `copy_from_user`
+            // directly from `t` under the PCB lock (prevents userns EUID mismatch,
+            // CapRights::ADMIN omission, and sibling-thread privilege TOCTOU).
+            let (caller_host_euid, privileged) = {
+                let creds = t.shared_credentials();
+                let c = creds.try_read().ok_or(SyscallError::EAGAIN)?;
+                let host_euid = t.user_ns.map_uid_from_ns(c.euid);
+                let is_root_ns = t.user_ns.is_root();
+                let priv_ok = host_euid == Some(0)
+                    || (is_root_ns && (c.cap_effective & POSIX_CAP_SYS_NICE_BIT) != 0)
+                    || t.has_cap_rights(cap::CapRights::ADMIN);
+                (host_euid.unwrap_or(u32::MAX), priv_ok)
+            };
             sched_check_set_permission(
-                caller_euid,
+                caller_host_euid,
                 privileged,
                 t,
                 new_policy,
@@ -2419,6 +2485,10 @@ pub(super) fn sys_sched_setattr_self_fast_on_cpu(
                 reset_on_fork,
                 uclamp_min_flag || uclamp_max_flag,
             )?;
+            let was_rt = crate::sched_policy::is_rt_class_policy(t.sched_policy);
+            let policy_or_prio_changed = t.sched_policy != new_policy
+                || t.sched_rt_priority != new_rt_prio
+                || old_nice != new_nice;
             t.sched_policy = new_policy;
             t.sched_rt_priority = new_rt_prio;
             t.sched_reset_on_fork = reset_on_fork;
@@ -2432,13 +2502,28 @@ pub(super) fn sys_sched_setattr_self_fast_on_cpu(
             t.priority = eff;
             t.base_dynamic_priority = eff;
             t.recompute_effective_priority();
-            Ok(old_nice != new_nice)
+            t.reset_time_slice();
+            t.refresh_eevdf_weight();
+            if policy_or_prio_changed {
+                if crate::sched_policy::is_rt_class_policy(new_policy) {
+                    t.eevdf.rt_enqueue_seq = 0;
+                } else {
+                    if was_rt {
+                        t.eevdf.vlag = 0;
+                    }
+                    t.eevdf.needs_vruntime_place = true;
+                }
+            }
+            Ok((old_nice != new_nice, policy_or_prio_changed))
         },
     )?;
     match nice_changed {
-        Ok(changed) => {
-            if changed {
+        Ok((nice_delta, sched_delta)) => {
+            if nice_delta || sched_delta {
                 crate::process::bump_syscall_slow_event_seq();
+            }
+            if sched_delta {
+                crate::scheduler_hook::notify_sched_param_changed(pid);
             }
             Some(Ok(0))
         }
@@ -2548,7 +2633,7 @@ pub(super) fn sys_sched_setattr(pid: i32, attr_ptr: *mut u8, flags: u32) -> Sysc
     }
 
     let (caller_euid, privileged) = sched_caller_privilege()?;
-    let (_gid, target_arc) = sched_resolve_target(pid)?;
+    let (target_pid, target_arc) = sched_resolve_target(pid)?;
     let nice_changed = {
         let mut t = target_arc.lock();
         let old_nice = t.nice;
@@ -2641,6 +2726,10 @@ pub(super) fn sys_sched_setattr(pid: i32, attr_ptr: *mut u8, flags: u32) -> Sysc
             uclamp_min_flag || uclamp_max_flag,
         )?;
 
+        let was_rt = crate::sched_policy::is_rt_class_policy(t.sched_policy);
+        let policy_or_prio_changed = t.sched_policy != new_policy
+            || t.sched_rt_priority != new_rt_prio
+            || old_nice != new_nice;
         t.sched_policy = new_policy;
         t.sched_rt_priority = new_rt_prio;
         t.sched_reset_on_fork = reset_on_fork;
@@ -2654,10 +2743,25 @@ pub(super) fn sys_sched_setattr(pid: i32, attr_ptr: *mut u8, flags: u32) -> Sysc
         t.priority = eff;
         t.base_dynamic_priority = eff;
         t.recompute_effective_priority();
-        old_nice != new_nice
+        t.reset_time_slice();
+        t.refresh_eevdf_weight();
+        if policy_or_prio_changed {
+            if crate::sched_policy::is_rt_class_policy(new_policy) {
+                t.eevdf.rt_enqueue_seq = 0;
+            } else {
+                if was_rt {
+                    t.eevdf.vlag = 0;
+                }
+                t.eevdf.needs_vruntime_place = true;
+            }
+        }
+        (old_nice != new_nice, policy_or_prio_changed)
     };
-    if nice_changed {
+    if nice_changed.0 || nice_changed.1 {
         crate::process::bump_syscall_slow_event_seq();
+    }
+    if nice_changed.1 {
+        crate::scheduler_hook::notify_sched_param_changed(target_pid);
     }
     Ok(0)
 }

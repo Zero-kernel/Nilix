@@ -53,14 +53,48 @@ pub(super) fn sys_nanosleep(req: *const TimeSpec, rem: *mut TimeSpec) -> Syscall
     let deadline_tick = current_pid()
         .and_then(|pid| super::ptrace::take_ptrace_restart_deadline(pid, 35))
         .map_or(fresh_deadline, |saved| saved.min(fresh_deadline));
+    // RAII guard clearing `sleep_until_tick` on every return (deadline or EINTR).
+    struct SleepDeadlineGuard {
+        pid: Option<ProcessId>,
+    }
+    impl SleepDeadlineGuard {
+        fn arm(&self, deadline_tick: u64) {
+            if let Some(pid) = self.pid {
+                let _ = crate::process::with_process_ref(pid, |proc_arc| {
+                    proc_arc
+                        .lock()
+                        .sleep_until_tick
+                        .store(deadline_tick, core::sync::atomic::Ordering::Release);
+                });
+                crate::process::note_sleep_wake_tick(cpu_local::current_cpu_id(), deadline_tick);
+            }
+        }
+
+        fn disarm(&self) {
+            if let Some(pid) = self.pid {
+                let _ = crate::process::with_process_ref(pid, |proc_arc| {
+                    proc_arc
+                        .lock()
+                        .sleep_until_tick
+                        .store(0, core::sync::atomic::Ordering::Release);
+                });
+            }
+        }
+    }
+    impl Drop for SleepDeadlineGuard {
+        fn drop(&mut self) {
+            self.disarm();
+        }
+    }
+
+    let sleep_guard = SleepDeadlineGuard { pid: current_pid() };
     let mut interrupted = false;
     while crate::time::get_ticks() < deadline_tick {
-        // Honor a pending kill + deliverable handler signal EACH iteration. The
-        // old loop never checked, so a Running task in nanosleep ignored SIGKILL / OOM-kill /
-        // ns-init-death cascade AND any handler signal for the entire sleep window
-        // (uninterruptible, defeating the deferred-kill model that only fires at the RPL==3
-        // safe point this loop never reached). Break to EINTR so the task unwinds to that safe
-        // point (kill honored there; handler delivered on syscall return).
+        // Clear any armed sleep deadline BEFORE draining deferred work (TTY
+        // signals, timers) so a self-stop inside soft-progress never parks this
+        // task while holding a per-CPU soft-progress guard.
+        sleep_guard.disarm();
+        crate::scheduler_hook::reschedule_if_needed();
         if let Some(pid) = current_pid() {
             if wait_should_abort(pid) {
                 interrupted = true;
@@ -80,13 +114,28 @@ pub(super) fn sys_nanosleep(req: *const TimeSpec, rem: *mut TimeSpec) -> Syscall
                 break;
             }
         }
-        // Allow other processes to run
-        crate::reschedule_if_needed();
-        // Halt until next timer interrupt (reduces CPU usage)
+        if crate::time::get_ticks() >= deadline_tick {
+            break;
+        }
+        // Mark this task sleeping until `deadline_tick` and yield so lower-priority
+        // or fair tasks run immediately (critical for sleeping SCHED_FIFO/SCHED_RR tasks).
+        sleep_guard.arm(deadline_tick);
+        crate::scheduler_hook::force_reschedule();
+        if crate::time::get_ticks() >= deadline_tick {
+            break;
+        }
+        if let Some(pid) = current_pid() {
+            if wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid) {
+                interrupted = true;
+                break;
+            }
+        }
+        // Halt until next interrupt when no other task is runnable on this CPU.
         unsafe {
             core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
         }
     }
+    drop(sleep_guard);
 
     // Report the REMAINING time on EINTR (POSIX), 0 on normal completion.
     if !rem.is_null() {
@@ -521,8 +570,43 @@ pub(super) fn sys_clock_nanosleep(
             .map_or(fresh, |saved| saved.min(fresh))
     };
 
+    struct ClockSleepGuard {
+        pid: Option<ProcessId>,
+    }
+    impl ClockSleepGuard {
+        fn arm(&self, wake_tick: u64) {
+            if let Some(pid) = self.pid {
+                let _ = crate::process::with_process_ref(pid, |proc_arc| {
+                    proc_arc
+                        .lock()
+                        .sleep_until_tick
+                        .store(wake_tick, core::sync::atomic::Ordering::Release);
+                });
+                crate::process::note_sleep_wake_tick(cpu_local::current_cpu_id(), wake_tick);
+            }
+        }
+
+        fn disarm(&self) {
+            if let Some(pid) = self.pid {
+                let _ = crate::process::with_process_ref(pid, |proc_arc| {
+                    proc_arc
+                        .lock()
+                        .sleep_until_tick
+                        .store(0, core::sync::atomic::Ordering::Release);
+                });
+            }
+        }
+    }
+    impl Drop for ClockSleepGuard {
+        fn drop(&mut self) {
+            self.disarm();
+        }
+    }
+    let sleep_guard = ClockSleepGuard { pid: current_pid() };
     let mut interrupted = false;
     while crate::time::monotonic_ns() < deadline_mono {
+        sleep_guard.disarm();
+        crate::scheduler_hook::reschedule_if_needed();
         if let Some(pid) = current_pid() {
             if wait_should_abort(pid) {
                 interrupted = true;
@@ -544,7 +628,26 @@ pub(super) fn sys_clock_nanosleep(
                 break;
             }
         }
-        crate::reschedule_if_needed();
+        let now_mono = crate::time::monotonic_ns();
+        if now_mono >= deadline_mono {
+            break;
+        }
+        let rem_ns = deadline_mono.saturating_sub(now_mono);
+        let rem_ticks = (rem_ns / 1_000_000)
+            .saturating_add(u64::from(rem_ns % 1_000_000 != 0))
+            .max(1);
+        let wake_tick = crate::time::get_ticks().saturating_add(rem_ticks);
+        sleep_guard.arm(wake_tick);
+        crate::scheduler_hook::force_reschedule();
+        if crate::time::monotonic_ns() >= deadline_mono {
+            break;
+        }
+        if let Some(pid) = current_pid() {
+            if wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid) {
+                interrupted = true;
+                break;
+            }
+        }
         debug_assert!(
             x86_64::instructions::interrupts::are_enabled(),
             "clock_nanosleep loop must hlt with IRQs enabled"
@@ -553,6 +656,7 @@ pub(super) fn sys_clock_nanosleep(
             core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
         }
     }
+    drop(sleep_guard);
 
     // POSIX: `rem` is written ONLY on relative-sleep EINTR (never for TIMER_ABSTIME).
     if interrupted && !abstime && !rem.is_null() {
