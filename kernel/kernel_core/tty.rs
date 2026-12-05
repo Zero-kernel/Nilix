@@ -233,6 +233,10 @@ pub fn on_rx_byte_irq(byte: u8) -> RxAction {
 
 /// Allocation-free delivery of a TTY job-control signal to all live thread
 /// groups in `pgid`. Safe to invoke from soft-progress context.
+pub(crate) fn deliver_signal_to_pgid(pgid: ProcessId, signal: Signal) {
+    deliver_signal_to_pgid_noalloc(pgid, signal);
+}
+
 fn deliver_signal_to_pgid_noalloc(pgid: ProcessId, signal: Signal) {
     if pgid == 0 {
         return;

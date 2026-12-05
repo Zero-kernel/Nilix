@@ -74,6 +74,7 @@ mod ns;
 mod poll;
 mod proc;
 mod ptrace;
+mod pty_ioctl;
 mod sandbox;
 mod signal;
 mod socket;

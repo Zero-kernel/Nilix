@@ -617,6 +617,8 @@ pub enum PollArm {
         pidfd_id: u64,
         target_tgid: crate::process::ProcessId,
     },
+    /// A PTY master or slave fd; resolved to `Arc<PtyPair>` in the probe pass.
+    Pty { pty_gen: u64, is_master: bool },
 }
 
 impl PollArm {
@@ -641,6 +643,11 @@ impl PollArm {
             Self::TimerFd { timerfd_id, .. } => Some(WaitKey::TimerFd(*timerfd_id)),
             Self::SignalFd { signalfd_id, .. } => Some(WaitKey::SignalFd(*signalfd_id)),
             Self::PidFd { target_tgid, .. } => Some(WaitKey::PidFd(*target_tgid as u64)),
+            Self::Pty { pty_gen, is_master } => Some(if *is_master {
+                WaitKey::PtyMaster(*pty_gen)
+            } else {
+                WaitKey::PtySlave(*pty_gen)
+            }),
         }
     }
 

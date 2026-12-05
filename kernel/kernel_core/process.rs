@@ -732,6 +732,12 @@ pub trait FileOps: Send + Sync {
         false
     }
 
+    /// Returns lightweight PTY endpoint identity (`index`, `generation`, `is_master`)
+    /// without cloning an `Arc<PtyPair>` under a `Process` lock.
+    fn pty_endpoint(&self) -> Option<crate::pty::PtyEndpointRef> {
+        None
+    }
+
     /// (`SCM_RIGHTS`): clone this descriptor for cross-process transfer with
     /// an unbound (`None`) capability slot so the receiving process can mint and
     /// attach its own `CapId` via [`FileOps::set_cap_id`].
@@ -4818,8 +4824,8 @@ pub struct ThreadGroup {
     sid: AtomicUsize,
     /// True once this process has called `execve(2)` (POSIX `setpgid` EACCES gate).
     has_execed: AtomicBool,
-    /// True while this process is attached to the console controlling terminal.
-    has_ctty: AtomicBool,
+    /// Controlling terminal binding: `0` = none, `1` = console, `>= 2` = PTY generation.
+    ctty: AtomicU64,
     /// Bit-packed unreported job-control wait events:
     /// bits 0..8 = unreported stop signal (non-zero => WUNTRACED/WSTOPPED pending),
     /// bit 8     = unreported SIGCONT resume (1 => WCONTINUED pending).
@@ -4856,7 +4862,7 @@ impl ThreadGroup {
             pgid: AtomicUsize::new(0),
             sid: AtomicUsize::new(0),
             has_execed: AtomicBool::new(false),
-            has_ctty: AtomicBool::new(false),
+            ctty: AtomicU64::new(0),
             job_wait_state: core::sync::atomic::AtomicU32::new(0),
         }
     }
@@ -4877,7 +4883,7 @@ impl ThreadGroup {
         self.pgid.store(0, Ordering::Release);
         self.sid.store(0, Ordering::Release);
         self.has_execed.store(false, Ordering::Release);
-        self.has_ctty.store(false, Ordering::Release);
+        self.ctty.store(0, Ordering::Release);
         self.job_wait_state.store(0, Ordering::Release);
     }
 
@@ -4902,7 +4908,7 @@ impl ThreadGroup {
     pub(crate) fn inherit_job_control(&self, parent: &ThreadGroup) {
         self.pgid.store(parent.pgid(), Ordering::Release);
         self.sid.store(parent.sid(), Ordering::Release);
-        self.has_ctty.store(parent.has_ctty(), Ordering::Release);
+        self.ctty.store(parent.ctty_raw(), Ordering::Release);
         self.has_execed.store(false, Ordering::Release);
         self.job_wait_state.store(0, Ordering::Release);
     }
@@ -4938,14 +4944,88 @@ impl ThreadGroup {
         self.has_execed.store(true, Ordering::Release);
     }
 
+    /// Controlling terminal binding token (`0` = none, `1` = console, `>= 2` = PTY generation).
+    pub const CTTY_NONE: u64 = 0;
+    pub const CTTY_CONSOLE: u64 = 1;
+
+    #[inline]
+    pub fn ctty_raw(&self) -> u64 {
+        self.ctty.load(Ordering::Acquire)
+    }
+
     #[inline]
     pub fn has_ctty(&self) -> bool {
-        self.has_ctty.load(Ordering::Acquire)
+        self.ctty.load(Ordering::Acquire) != Self::CTTY_NONE
+    }
+
+    #[inline]
+    pub fn has_console_ctty(&self) -> bool {
+        self.ctty.load(Ordering::Acquire) == Self::CTTY_CONSOLE
+    }
+
+    #[inline]
+    pub fn ctty_pty_gen(&self) -> Option<u64> {
+        let v = self.ctty.load(Ordering::Acquire);
+        (v >= 2).then_some(v)
     }
 
     #[inline]
     pub fn set_has_ctty(&self, attached: bool) {
-        self.has_ctty.store(attached, Ordering::Release);
+        self.ctty.store(
+            if attached {
+                Self::CTTY_CONSOLE
+            } else {
+                Self::CTTY_NONE
+            },
+            Ordering::Release,
+        );
+    }
+
+    #[inline]
+    pub fn set_ctty_pty(&self, pty_generation: u64) {
+        debug_assert!(pty_generation >= 2);
+        self.ctty.store(pty_generation, Ordering::Release);
+    }
+
+    /// Atomically claim the console as this thread group's controlling terminal
+    /// only if no controlling terminal is currently attached.
+    #[inline]
+    pub fn try_claim_ctty_console(&self) -> Result<(), u64> {
+        self.ctty
+            .compare_exchange(
+                Self::CTTY_NONE,
+                Self::CTTY_CONSOLE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .map(|_| ())
+    }
+
+    /// Atomically claim `pty_generation` as this thread group's controlling
+    /// terminal only if no controlling terminal is currently attached.
+    #[inline]
+    pub fn try_claim_ctty_pty(&self, pty_generation: u64) -> Result<(), u64> {
+        debug_assert!(pty_generation >= 2);
+        self.ctty
+            .compare_exchange(
+                Self::CTTY_NONE,
+                pty_generation,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .map(|_| ())
+    }
+
+    /// Atomically clear this thread group's controlling terminal if and only if
+    /// it still points to `expected`.
+    #[inline]
+    pub fn clear_ctty_if_matches(&self, expected: u64) {
+        let _ = self.ctty.compare_exchange(
+            expected,
+            Self::CTTY_NONE,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 
     /// Record an unreported job-control stop (cancels any stale continued flag).
@@ -17024,6 +17104,42 @@ pub fn current_host_euid() -> Option<u32> {
     user_ns.map_uid_from_ns(ns_euid)
 }
 
+/// Map the current process's effective UID and GID through its user namespace
+/// into host IDs using `SharedCredentials::begin_authorization()` outside locks.
+pub fn current_host_euid_egid() -> Option<(u32, u32)> {
+    let pid = current_pid()?;
+    let proc_arc = get_process(pid)?;
+    let (creds_arc, user_ns) = {
+        let proc = proc_arc.lock();
+        (proc.shared_credentials(), proc.user_ns.clone())
+    };
+    let auth = creds_arc.begin_authorization();
+    let creds = auth.read();
+    let uid = user_ns.map_uid_from_ns(creds.euid).unwrap_or(65534);
+    let gid = user_ns.map_gid_from_ns(creds.egid).unwrap_or(65534);
+    Some((uid, gid))
+}
+
+/// Clear `ThreadGroup::ctty` on every live process in session `sid` whose
+/// controlling terminal still matches `expected_ctty`.
+///
+/// Must be called strictly outside `PtyPair::inner` and `PTY_REGISTRY` locks.
+pub(crate) fn clear_session_ctty(sid: ProcessId, expected_ctty: u64) {
+    if sid == 0 || expected_ctty == ThreadGroup::CTTY_NONE {
+        return;
+    }
+    let table = PROCESS_TABLE.lock();
+    for slot in table.iter().flatten() {
+        let proc = slot.lock();
+        if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated) {
+            continue;
+        }
+        if proc.thread_group.sid() == sid {
+            proc.thread_group.clear_ctty_if_matches(expected_ctty);
+        }
+    }
+}
+
 /// 判断当前进程是否为 host root（host-mapped euid == 0）。
 ///
 /// Host-global privilege gates (audit, FIPS, trace, cgroup governance,
@@ -20651,6 +20767,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             own_group.clear_job_wait_events();
             if tgid == own_group.sid() {
                 console_tty_release_session(tgid);
+                crate::pty::release_session_ctty(tgid);
             }
             if tgid == pid {
                 handle_namespace_init_death(pid, &pid_ns_chain);

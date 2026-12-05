@@ -223,6 +223,7 @@ pub struct Vfs {
     /// Shared superblock-level write gate for the singleton `DevFs` instance
     /// mounted at `/dev` and any subsequent `devtmpfs`/`devfs` mounts.
     devfs_write_state: RwLock<Option<Arc<crate::path::FsWriteState>>>,
+    devpts: RwLock<Option<Arc<crate::devpts::DevPtsFs>>>,
     retirement: RwLock<Option<Arc<crate::topology::Retirement<crate::path::Mount>>>>,
     exec_handles: RwLock<mm::AdmittedVec<alloc::sync::Weak<crate::path::ExecFileHandle>>>,
 }
@@ -649,7 +650,13 @@ fn vfs_lseek_callback(
         };
 
         file_handle.seek(offset, seek_whence).map_err(|e| match e {
-            FsError::Seek => SyscallError::EINVAL,
+            FsError::Seek => {
+                if file_handle.is_pty() || file_handle.is_fifo() {
+                    SyscallError::ESPIPE
+                } else {
+                    SyscallError::EINVAL
+                }
+            }
             FsError::Invalid => SyscallError::EINVAL,
             _ => SyscallError::EIO,
         })

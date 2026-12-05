@@ -143,6 +143,10 @@ pub enum EpollTarget {
     PidFd {
         pidfd_id: u64,
     },
+    Pty {
+        pty_gen: u64,
+        is_master: bool,
+    },
 }
 
 impl EpollTarget {
@@ -263,6 +267,9 @@ pub fn probe_epoll_target(target: &EpollTarget, depth_remaining: usize) -> u32 {
                     })
                 }
             }
+        }
+        EpollTarget::Pty { pty_gen, is_master } => {
+            poll_status_to_epoll_bits(&crate::pty::poll_status_by_generation(*pty_gen, *is_master))
         }
         EpollTarget::Epoll { epoll_id } => {
             if depth_remaining == 0 {

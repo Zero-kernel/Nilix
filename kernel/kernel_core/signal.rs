@@ -124,6 +124,7 @@ impl Signal {
     pub const SIGTSTP: Signal = Signal(20); // Stop typed at terminal
     pub const SIGTTIN: Signal = Signal(21); // Background read from tty
     pub const SIGTTOU: Signal = Signal(22); // Background write to tty
+    pub const SIGWINCH: Signal = Signal(28); // Terminal window size change
 
     /// First real-time signal number (Linux x86_64 `SIGRTMIN`).
     pub const SIGRTMIN: u8 = 32;
@@ -1736,7 +1737,7 @@ pub fn default_action(signal: Signal) -> SignalAction {
         SignalAction::Continue
     } else if signal.is_stop() {
         SignalAction::Stop
-    } else if signal == Signal::SIGCHLD {
+    } else if signal == Signal::SIGCHLD || signal == Signal::SIGWINCH {
         SignalAction::Ignore
     } else {
         SignalAction::Terminate
@@ -2831,6 +2832,7 @@ pub fn signal_name(signal: Signal) -> &'static str {
         20 => "SIGTSTP",
         21 => "SIGTTIN",
         22 => "SIGTTOU",
+        28 => "SIGWINCH",
         _ => "SIG???",
     }
 }

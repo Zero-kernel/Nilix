@@ -158,6 +158,14 @@ fn classify_epoll_target_from_files(
                 _ => Err(SyscallError::EBADF),
             })
             .map_err(cap_error_to_syscall)?,
+        crate::poll::PollArm::Pty { pty_gen, is_master } => {
+            let key = if is_master {
+                WaitKey::PtyMaster(pty_gen)
+            } else {
+                WaitKey::PtySlave(pty_gen)
+            };
+            Ok((owner_tgid, key, EpollTarget::Pty { pty_gen, is_master }))
+        }
         crate::poll::PollArm::Epoll { cap_id, epoll_id } => cap_table
             .with_entry(cap_id, |entry| match entry.object {
                 cap::CapObject::Epoll(id) if id == epoll_id => Ok((
@@ -420,6 +428,14 @@ fn classify_epoll_target_locked(
                 )),
                 _ => Err(SyscallError::EBADF),
             }
+        }
+        crate::poll::PollArm::Pty { pty_gen, is_master } => {
+            let key = if is_master {
+                WaitKey::PtyMaster(pty_gen)
+            } else {
+                WaitKey::PtySlave(pty_gen)
+            };
+            Ok((owner_tgid, key, EpollTarget::Pty { pty_gen, is_master }))
         }
         crate::poll::PollArm::Epoll { cap_id, epoll_id } => {
             let entry = proc

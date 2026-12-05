@@ -2624,7 +2624,7 @@ where
                 (st.dev, st.ino, st.mode)
             }
         };
-        let (fd, grant) = {
+        let (fd, grant, pty_ep) = {
             let mut proc = process.lock();
             if !proc.credentials_match_authorization(&authorization)
                 || proc.cred_generation() != credential_generation
@@ -2655,11 +2655,19 @@ where
             } else {
                 None
             };
+            let pty_ep = descriptor.pty_endpoint();
             let fd = commit_fd(&mut proc, descriptor);
-            (fd, grant)
+            (fd, grant, pty_ep)
         };
         if let Some(grant) = grant {
             grant.audit();
+        }
+        const O_NOCTTY_FLAG: u32 = 0o400;
+        const O_PATH_FLAG: u32 = 0o10000000;
+        if let Some(ep) = pty_ep {
+            if !ep.is_master && (open_flags & (O_NOCTTY_FLAG | O_PATH_FLAG)) == 0 {
+                crate::pty::maybe_auto_attach_ctty_by_ref(ep);
+            }
         }
         return Ok(fd as usize);
     }
@@ -2716,14 +2724,22 @@ where
             Ok(None)
         }
     })?;
-    let (fd, grant) = {
+    let (fd, grant, pty_ep) = {
         let mut proc = process.lock();
+        let pty_ep = descriptor.pty_endpoint();
         let fd = commit_fd(&mut proc, descriptor);
         let grant = prepared_cap.map(|(reservation, entry)| reservation.install(entry));
-        (fd, grant)
+        (fd, grant, pty_ep)
     };
     if let Some(grant) = grant {
         grant.audit();
+    }
+    const O_NOCTTY_FLAG: u32 = 0o400;
+    const O_PATH_FLAG: u32 = 0o10000000;
+    if let Some(ep) = pty_ep {
+        if !ep.is_master && (open_flags & (O_NOCTTY_FLAG | O_PATH_FLAG)) == 0 {
+            crate::pty::maybe_auto_attach_ctty_by_ref(ep);
+        }
     }
     Ok(fd as usize)
 }
@@ -3140,6 +3156,10 @@ pub(super) fn sys_ioctl(fd: i32, cmd: u64, arg: u64) -> SyscallResult {
     if let Some(res) = super::uring_security::try_security_fd_ioctl(fd, cmd, arg) {
         return res;
     }
+    // Dispatch PTY master/slave ioctls (`TIOCGPTN`, `TIOCSPTLCK`, `TC*`, `TIOC*`).
+    if let Some(res) = super::pty_ioctl::try_pty_ioctl(fd, cmd, arg) {
+        return res;
+    }
 
     let console = lookup_tty_ioctl_target(fd)?;
 
@@ -3222,13 +3242,13 @@ pub(super) fn sys_ioctl(fd: i32, cmd: u64, arg: u64) -> SyscallResult {
         TIOCSCTTY if console.is_some() => {
             let pid = current_pid().ok_or(SyscallError::ESRCH)?;
             let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
-            let (tgid, sid, pgid, has_ctty) = {
+            let (tgid, sid, pgid, ctty_raw) = {
                 let p = proc_arc.lock();
                 (
                     p.tgid,
                     p.thread_group.sid(),
                     p.thread_group.pgid(),
-                    p.thread_group.has_ctty(),
+                    p.thread_group.ctty_raw(),
                 )
             };
             // Must be a session leader.
@@ -3238,23 +3258,44 @@ pub(super) fn sys_ioctl(fd: i32, cmd: u64, arg: u64) -> SyscallResult {
             let steal = arg == 1;
             let privileged =
                 current_has_cap_rights(cap::CapRights::ADMIN) || crate::current_is_host_root();
-            if has_ctty && crate::process::console_tty_get_sid(sid, true).is_ok() {
+            if ctty_raw == crate::process::ThreadGroup::CTTY_CONSOLE
+                && crate::process::console_tty_get_sid(sid, true).is_ok()
+            {
                 return Ok(0);
             }
+            if ctty_raw != crate::process::ThreadGroup::CTTY_NONE {
+                return Err(SyscallError::EPERM);
+            }
             crate::process::console_tty_attach(sid, pgid, steal, privileged)?;
-            crate::tty::set_fg_pgid(pgid);
-            proc_arc.lock().thread_group.set_has_ctty(true);
-            Ok(0)
+            let claim = proc_arc.lock().thread_group.try_claim_ctty_console();
+            match claim {
+                Ok(()) => {
+                    crate::tty::set_fg_pgid(pgid);
+                    Ok(0)
+                }
+                Err(existing) if existing == crate::process::ThreadGroup::CTTY_CONSOLE => {
+                    crate::tty::set_fg_pgid(pgid);
+                    Ok(0)
+                }
+                Err(_) => {
+                    let _ = crate::process::console_tty_release_session(sid);
+                    Err(SyscallError::EPERM)
+                }
+            }
         }
         TIOCNOTTY if console.is_some() => {
             let pid = current_pid().ok_or(SyscallError::ESRCH)?;
             let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
-            let (tgid, sid, has_ctty) = {
+            let (tgid, sid, has_console_ctty) = {
                 let p = proc_arc.lock();
-                (p.tgid, p.thread_group.sid(), p.thread_group.has_ctty())
+                (
+                    p.tgid,
+                    p.thread_group.sid(),
+                    p.thread_group.has_console_ctty(),
+                )
             };
             // Verify this console is indeed the caller's controlling terminal.
-            let _ = crate::process::console_tty_get_sid(sid, has_ctty)?;
+            let _ = crate::process::console_tty_get_sid(sid, has_console_ctty)?;
             proc_arc.lock().thread_group.set_has_ctty(false);
             if tgid == sid {
                 if let Some(old_fg) = crate::process::console_tty_release_session(sid) {
@@ -3272,15 +3313,15 @@ pub(super) fn sys_ioctl(fd: i32, cmd: u64, arg: u64) -> SyscallResult {
             }
             let pid = current_pid().ok_or(SyscallError::ESRCH)?;
             let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
-            let (sid, has_ctty, owning_ns) = {
+            let (sid, has_console_ctty, owning_ns) = {
                 let p = proc_arc.lock();
                 (
                     p.thread_group.sid(),
-                    p.thread_group.has_ctty(),
+                    p.thread_group.has_console_ctty(),
                     crate::pid_namespace::owning_namespace(&p.pid_ns_chain),
                 )
             };
-            let fg_global = crate::process::console_tty_get_fg_pgid(sid, has_ctty)?;
+            let fg_global = crate::process::console_tty_get_fg_pgid(sid, has_console_ctty)?;
             let fg_view = match owning_ns {
                 Some(ns) => ns.lookup_ns_pid(fg_global).unwrap_or(0) as i32,
                 None => fg_global as i32,
@@ -3300,16 +3341,16 @@ pub(super) fn sys_ioctl(fd: i32, cmd: u64, arg: u64) -> SyscallResult {
             }
             let pid = current_pid().ok_or(SyscallError::ESRCH)?;
             let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
-            let (sid, has_ctty, owning_ns) = {
+            let (sid, has_console_ctty, owning_ns) = {
                 let p = proc_arc.lock();
                 (
                     p.thread_group.sid(),
-                    p.thread_group.has_ctty(),
+                    p.thread_group.has_console_ctty(),
                     crate::pid_namespace::owning_namespace(&p.pid_ns_chain),
                 )
             };
             // Verify caller has console ctty first.
-            let _ = crate::process::console_tty_get_sid(sid, has_ctty)?;
+            let _ = crate::process::console_tty_get_sid(sid, has_console_ctty)?;
             let target_global_pgid = match owning_ns {
                 Some(ns) => {
                     crate::pid_namespace::resolve_pid_in_namespace(&ns, req_pgid as ProcessId)
@@ -3320,7 +3361,7 @@ pub(super) fn sys_ioctl(fd: i32, cmd: u64, arg: u64) -> SyscallResult {
             if !crate::process::pgid_exists_in_session(target_global_pgid, sid) {
                 return Err(SyscallError::EPERM);
             }
-            crate::process::console_tty_set_fg_pgid(sid, has_ctty, target_global_pgid)?;
+            crate::process::console_tty_set_fg_pgid(sid, has_console_ctty, target_global_pgid)?;
             crate::tty::set_fg_pgid(target_global_pgid);
             Ok(0)
         }
@@ -3330,15 +3371,15 @@ pub(super) fn sys_ioctl(fd: i32, cmd: u64, arg: u64) -> SyscallResult {
             }
             let pid = current_pid().ok_or(SyscallError::ESRCH)?;
             let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
-            let (sid, has_ctty, owning_ns) = {
+            let (sid, has_console_ctty, owning_ns) = {
                 let p = proc_arc.lock();
                 (
                     p.thread_group.sid(),
-                    p.thread_group.has_ctty(),
+                    p.thread_group.has_console_ctty(),
                     crate::pid_namespace::owning_namespace(&p.pid_ns_chain),
                 )
             };
-            let tty_sid = crate::process::console_tty_get_sid(sid, has_ctty)?;
+            let tty_sid = crate::process::console_tty_get_sid(sid, has_console_ctty)?;
             let view_sid = match owning_ns {
                 Some(ns) => ns.lookup_ns_pid(tty_sid).unwrap_or(0) as i32,
                 None => tty_sid as i32,

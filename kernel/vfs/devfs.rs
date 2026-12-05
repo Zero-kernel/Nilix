@@ -43,7 +43,7 @@ impl DevFs {
         // reach DRIVER_OK. Later publication uses insert_unique_reserved and is
         // therefore allocator-independent.
         devices
-            .try_reserve_exact(6 + block::MAX_BLOCK_DEVICES)
+            .try_reserve_exact(8 + block::MAX_BLOCK_DEVICES)
             .expect("devfs: boot block-node slot reservation OOM");
 
         let null_inode = Arc::new(NullDevInode::new(fs_id));
@@ -74,6 +74,16 @@ impl DevFs {
         let random_inode = Arc::new(UrandomDevInode::new_random(fs_id));
         devices
             .try_insert("random".into(), random_inode)
+            .expect("devfs: boot device registration OOM");
+
+        let ptmx_inode = Arc::new(PtmxDevInode::new(fs_id));
+        devices
+            .try_insert("ptmx".into(), ptmx_inode)
+            .expect("devfs: boot device registration OOM");
+
+        let pts_dir_inode = Arc::new(DevMountDirInode::new(fs_id, 9));
+        devices
+            .try_insert("pts".into(), pts_dir_inode)
             .expect("devfs: boot device registration OOM");
 
         let root = Arc::new(DevDirInode {
@@ -565,9 +575,18 @@ impl Inode for TtyDevInode {
         if !flags.is_path() {
             let pid = kernel_core::current_pid().ok_or(FsError::NoDevice)?;
             let proc_arc = kernel_core::get_process(pid).ok_or(FsError::NoDevice)?;
-            let has_ctty = proc_arc.lock().thread_group.has_ctty();
-            if !has_ctty {
+            let (ctty_raw, caller_sid) = {
+                let proc = proc_arc.lock();
+                (proc.thread_group.ctty_raw(), proc.thread_group.sid())
+            };
+            if ctty_raw == kernel_core::process::ThreadGroup::CTTY_NONE {
                 return Err(FsError::NoDevice);
+            }
+            if ctty_raw >= 2 {
+                let endpoint = kernel_core::pty::open_slave_by_generation(ctty_raw, caller_sid)
+                    .map_err(crate::devpts::syscall_to_fs_error)?;
+                let inode: Arc<dyn Inode> = self;
+                return Ok(prepared.finalize_pty(inode, flags, endpoint));
             }
         }
         let inode: Arc<dyn Inode> = self;
@@ -700,6 +719,151 @@ impl Inode for UrandomDevInode {
     fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
         // Linux accepts writes to /dev/urandom and /dev/random (entropy mixing no-op).
         Ok(data.len())
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+// ============================================================================
+// /dev/ptmx and /dev/pts mountpoint implementation
+// ============================================================================
+
+/// `/dev/ptmx` (5:2) PTY master multiplexer character device inode.
+struct PtmxDevInode {
+    fs_id: u64,
+    ino: u64,
+}
+
+impl PtmxDevInode {
+    fn new(fs_id: u64) -> Self {
+        Self { fs_id, ino: 8 }
+    }
+}
+
+impl Inode for PtmxDevInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::char_device(0o666),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: make_dev(kernel_core::pty::PTMX_MAJOR, kernel_core::pty::PTMX_MINOR),
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_path() {
+            let inode: Arc<dyn Inode> = self;
+            return Ok(prepared.finalize(inode, flags, false));
+        }
+        let (uid, gid) =
+            kernel_core::process::current_host_euid_egid().ok_or(FsError::PermDenied)?;
+        let endpoint =
+            kernel_core::pty::allocate_pty(uid, gid).map_err(crate::devpts::syscall_to_fs_error)?;
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize_pty(inode, flags, endpoint))
+    }
+
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Err(FsError::Io)
+    }
+
+    fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::Io)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// Empty mountpoint directory inode inside `devfs` (e.g. `/dev/pts`).
+struct DevMountDirInode {
+    fs_id: u64,
+    ino: u64,
+}
+
+impl DevMountDirInode {
+    fn new(fs_id: u64, ino: u64) -> Self {
+        Self { fs_id, ino }
+    }
+}
+
+impl Inode for DevMountDirInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::directory(0o755),
+            nlink: 2,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() {
+            return Err(FsError::IsDir);
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+
+    fn is_dir(&self) -> bool {
+        true
+    }
+
+    fn readdir(&self, _offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
+        Ok(None)
     }
 
     fn as_any(&self) -> &dyn Any {

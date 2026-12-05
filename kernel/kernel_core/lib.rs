@@ -94,6 +94,7 @@ pub mod pid_namespace;
 pub mod poll;
 pub mod populate;
 pub mod process;
+pub mod pty;
 pub mod rcu;
 pub mod scheduler_hook;
 #[cfg(feature = "shared_fault_reentry_probe")]
