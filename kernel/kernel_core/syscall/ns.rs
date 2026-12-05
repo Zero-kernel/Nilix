@@ -2,6 +2,99 @@
 
 use super::*;
 
+/// Returns `true` when the calling process belongs to the initial (root) user
+/// namespace and holds host-root identity, effective POSIX `CAP_SYS_ADMIN`, or
+/// capability-table `CapRights::ADMIN`.
+///
+/// Uses `SharedCredentials::begin_authorization()` outside the PCB lock so
+/// concurrent sibling credential updates cannot trigger spurious `EPERM`.
+pub(super) fn caller_has_root_ns_admin() -> bool {
+    let Some(pid) = current_pid() else {
+        return false;
+    };
+    let Some(proc_arc) = get_process(pid) else {
+        return false;
+    };
+    let (user_ns, creds_arc, has_cap_admin) = {
+        let proc = proc_arc.lock();
+        if !proc.user_ns.is_root() {
+            return false;
+        }
+        (
+            Arc::clone(&proc.user_ns),
+            proc.shared_credentials(),
+            proc.has_cap_rights(cap::CapRights::ADMIN),
+        )
+    };
+    if has_cap_admin {
+        return true;
+    }
+    let auth = creds_arc.begin_authorization();
+    let creds = auth.read();
+    user_ns.map_uid_from_ns(creds.euid) == Some(0) || creds.has_cap(crate::process::CAP_SYS_ADMIN)
+}
+
+/// Check if `target` is a strict descendant of `ancestor` in the user namespace tree.
+fn user_ns_is_strict_descendant(
+    ancestor: &Arc<crate::user_namespace::UserNamespace>,
+    target: &Arc<crate::user_namespace::UserNamespace>,
+) -> bool {
+    let mut cursor = target.parent();
+    while let Some(ns) = cursor {
+        if Arc::ptr_eq(&ns, ancestor) {
+            return true;
+        }
+        cursor = ns.parent();
+    }
+    false
+}
+
+/// Translate `creds` from `source_ns` into `target_ns`, failing closed if any
+/// UID/GID has no representation in `target_ns`.
+fn translate_credentials_for_user_ns(
+    creds: &crate::process::Credentials,
+    source_ns: &crate::user_namespace::UserNamespace,
+    target_ns: &crate::user_namespace::UserNamespace,
+) -> Result<crate::process::Credentials, SyscallError> {
+    let map_uid = |id: u32| -> Result<u32, SyscallError> {
+        source_ns
+            .map_uid_from_ns(id)
+            .and_then(|host| target_ns.map_uid_to_ns(host))
+            .ok_or(SyscallError::EPERM)
+    };
+    let map_gid = |id: u32| -> Result<u32, SyscallError> {
+        source_ns
+            .map_gid_from_ns(id)
+            .and_then(|host| target_ns.map_gid_to_ns(host))
+            .ok_or(SyscallError::EPERM)
+    };
+    let mut groups = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+    if !creds.supplementary_groups.is_empty() {
+        groups
+            .try_reserve(creds.supplementary_groups.len())
+            .map_err(|_| SyscallError::ENOMEM)?;
+        for &g in creds.supplementary_groups.iter() {
+            groups
+                .try_push(map_gid(g)?)
+                .map_err(|_| SyscallError::ENOMEM)?;
+        }
+    }
+    Ok(crate::process::Credentials {
+        uid: map_uid(creds.uid)?,
+        gid: map_gid(creds.gid)?,
+        euid: map_uid(creds.euid)?,
+        egid: map_gid(creds.egid)?,
+        suid: map_uid(creds.suid)?,
+        sgid: map_gid(creds.sgid)?,
+        fsuid: map_uid(creds.fsuid)?,
+        fsgid: map_gid(creds.fsgid)?,
+        cap_effective: creds.cap_effective,
+        cap_permitted: creds.cap_permitted,
+        cap_inheritable: creds.cap_inheritable,
+        supplementary_groups: groups,
+    })
+}
+
 /// sys_unshare - Unshare namespaces for the current process
 ///
 /// Supports `CLONE_NEWPID`, `CLONE_NEWNS`, `CLONE_NEWUTS`, `CLONE_NEWIPC`,
@@ -53,13 +146,9 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
     let privileged_ns_mask =
         CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWNET | CLONE_NEWCGROUP;
     let creating_user_ns = flags & CLONE_NEWUSER != 0;
-    if (flags & privileged_ns_mask) != 0 && !creating_user_ns {
-        let has_cap_admin = current_has_cap_rights(cap::CapRights::ADMIN);
-        let is_root = crate::current_is_host_root();
-        if !is_root && !has_cap_admin {
-            kprintln!("[sys_unshare] permission denied: requires CAP_SYS_ADMIN or host root");
-            return Err(SyscallError::EPERM);
-        }
+    if (flags & privileged_ns_mask) != 0 && !creating_user_ns && !caller_has_root_ns_admin() {
+        kprintln!("[sys_unshare] permission denied: requires CAP_SYS_ADMIN or host root");
+        return Err(SyscallError::EPERM);
     }
 
     // Snapshot every source under one PCB lock.
@@ -94,10 +183,11 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
             Arc::strong_count(&proc.fs) > 1,
         )
     };
-    let publication_sources = crate::pid_namespace::PidPublicationSources::from_leaf(Arc::clone(
-        &current_pid_children_ns,
-    ))
-    .ok_or(SyscallError::EAGAIN)?;
+
+    // Chrooted processes may not create a new user namespace (Linux create_user_ns).
+    if creating_user_ns && fs_context.chrooted {
+        return Err(SyscallError::EPERM);
+    }
 
     // Single-threaded contract for CLONE_NEWNS and CLONE_NEWUSER.
     let requires_single_thread = (flags & (CLONE_NEWNS | CLONE_NEWUSER)) != 0;
@@ -111,33 +201,33 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
             return Err(SyscallError::EINVAL);
         }
     }
-    if creating_user_ns && (flags & (CLONE_NEWNS | CLONE_FS)) == 0 && fs_shared {
-        return Err(SyscallError::EINVAL);
-    }
 
     // PREPARE phase: construct all requested namespaces before locking PROCESS_TABLE.
-    let prepared_pid_ns = if flags & CLONE_NEWPID != 0 {
-        Some(
-            crate::pid_namespace::PidNamespace::new_child(current_pid_children_ns.clone())
-                .map_err(|e| {
-                    klog!(
-                        Error,
-                        "[sys_unshare] Failed to prepare PID namespace: {:?}",
-                        e
-                    );
-                    match e {
-                        crate::pid_namespace::PidNamespaceError::MaxDepthExceeded
-                        | crate::pid_namespace::PidNamespaceError::MaxNamespaces
-                        | crate::pid_namespace::PidNamespaceError::NamespaceShuttingDown
-                        | crate::pid_namespace::PidNamespaceError::NamespaceIdOverflow => {
-                            SyscallError::EAGAIN
-                        }
-                        _ => SyscallError::ENOMEM,
+    let (prepared_pid_ns, publication_sources) = if flags & CLONE_NEWPID != 0 {
+        let sources = crate::pid_namespace::PidPublicationSources::from_leaf(Arc::clone(
+            &current_pid_children_ns,
+        ))
+        .ok_or(SyscallError::EAGAIN)?;
+        let new_ns = crate::pid_namespace::PidNamespace::new_child(current_pid_children_ns.clone())
+            .map_err(|e| {
+                klog!(
+                    Error,
+                    "[sys_unshare] Failed to prepare PID namespace: {:?}",
+                    e
+                );
+                match e {
+                    crate::pid_namespace::PidNamespaceError::MaxDepthExceeded
+                    | crate::pid_namespace::PidNamespaceError::MaxNamespaces
+                    | crate::pid_namespace::PidNamespaceError::NamespaceShuttingDown
+                    | crate::pid_namespace::PidNamespaceError::NamespaceIdOverflow => {
+                        SyscallError::EAGAIN
                     }
-                })?,
-        )
+                    _ => SyscallError::ENOMEM,
+                }
+            })?;
+        (Some(new_ns), Some(sources))
     } else {
-        None
+        (None, None)
     };
 
     let (prepared_mount_ns, mut prepared_mount_table_guard, mut prepared_fs, binding_permit) =
@@ -181,7 +271,8 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
                 Some(new_fs_handle),
                 Some(bindings.permit),
             )
-        } else if (flags & CLONE_FS) != 0 && fs_shared {
+        } else if (flags & (CLONE_FS | CLONE_NEWUSER)) != 0 && fs_shared {
+            // Linux unshare(CLONE_NEWUSER) implicitly unshares CLONE_FS.
             let new_fs_handle = Arc::try_new(crate::fs_context::FsContextHandle::new(
                 fs_context.clone(),
                 fs_umask,
@@ -286,7 +377,7 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
     }
 
     // COMMIT: PID lifecycle source -> PROCESS_TABLE -> PCB canonical lock order.
-    let publish = || -> Result<DisplacedUnshare, SyscallError> {
+    let mut publish = || -> Result<DisplacedUnshare, SyscallError> {
         let table = crate::process::PROCESS_TABLE.lock();
         let live_slot = table
             .get(pid)
@@ -346,8 +437,11 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
         {
             return Err(SyscallError::EAGAIN);
         }
+        if creating_user_ns && proc.fs.is_chrooted() {
+            return Err(SyscallError::EPERM);
+        }
         if creating_user_ns && prepared_fs.is_none() && Arc::strong_count(&proc.fs) > 1 {
-            return Err(SyscallError::EINVAL);
+            return Err(SyscallError::EAGAIN);
         }
 
         let mut displaced = DisplacedUnshare {
@@ -412,14 +506,19 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
                 &mut proc.user_ns_for_children,
                 Arc::clone(new_ns),
             ));
+            crate::process::bump_fs_ctx_mutation_seq();
         }
         crate::process::bump_syscall_slow_event_seq();
         Ok(displaced)
     };
 
-    let displaced = publication_sources
-        .with_live_publication(publish)
-        .map_err(|_| SyscallError::EAGAIN)??;
+    let displaced = if let Some(ref sources) = publication_sources {
+        sources
+            .with_live_publication(publish)
+            .map_err(|_| SyscallError::EAGAIN)??
+    } else {
+        publish()?
+    };
 
     if let Some(guard) = prepared_mount_table_guard.as_mut() {
         guard.commit();
@@ -562,18 +661,6 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> SyscallResult {
     }
 
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    // Security: Require CAP_SYS_ADMIN (CapRights::ADMIN) or host root.
-    let is_root = crate::process::with_process_ref(pid, |proc_arc| {
-        let proc = proc_arc.lock();
-        proc.try_credentials_read()
-            .map(|c| proc.user_ns.map_uid_from_ns(c.euid) == Some(0))
-            .unwrap_or(false)
-    })
-    .unwrap_or(false);
-    if !is_root && !current_has_cap_rights(cap::CapRights::ADMIN) {
-        kprintln!("[sys_setns] Permission denied: requires CAP_SYS_ADMIN or root");
-        return Err(SyscallError::EPERM);
-    }
     if fd < 0 {
         return Err(SyscallError::EBADF);
     }
@@ -581,7 +668,16 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> SyscallResult {
     let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
 
     // Resolve target namespace descriptor and snapshot current namespaces under one PCB lock.
-    let (target, tgid, current_mount_ns, current_user_ns, current_owning_pid_ns, fs_context) = {
+    // Validate fd/nstype before privilege checks to match Linux errno precedence.
+    let (
+        target,
+        tgid,
+        current_mount_ns,
+        current_user_ns,
+        current_owning_pid_ns,
+        fs_context,
+        creds_arc,
+    ) = {
         let proc = proc_arc.lock();
         let fd_entry = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
         let any = fd_entry.as_any();
@@ -615,11 +711,20 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> SyscallResult {
             proc.user_ns.clone(),
             owning_pid_ns,
             proc.fs.state(),
+            proc.shared_credentials(),
         )
     };
 
     if nstype != 0 && nstype_u64 != target.ns_type() {
         return Err(SyscallError::EINVAL);
+    }
+
+    // Security: Require root-user-namespace host root, CAP_SYS_ADMIN, or CapRights::ADMIN.
+    if !caller_has_root_ns_admin() {
+        kprintln!(
+            "[sys_setns] Permission denied: requires root-namespace CAP_SYS_ADMIN or host root"
+        );
+        return Err(SyscallError::EPERM);
     }
 
     // Early type-specific validation (fail-fast before LSM / allocations).
@@ -630,10 +735,26 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> SyscallResult {
             return Err(SyscallError::EINVAL);
         }
     }
+    let mut prepared_user_creds: Option<Arc<crate::process::SharedCredentials>> = None;
+    let mut expected_cred_gen = 0u64;
     if let SetnsTarget::User(ref target_user_ns) = target {
+        if fs_context.chrooted {
+            return Err(SyscallError::EPERM);
+        }
         if Arc::ptr_eq(&current_user_ns, target_user_ns) {
             return Err(SyscallError::EINVAL);
         }
+        if !user_ns_is_strict_descendant(&current_user_ns, target_user_ns) {
+            return Err(SyscallError::EPERM);
+        }
+        let auth = creds_arc.begin_authorization();
+        expected_cred_gen = creds_arc.generation();
+        let translated =
+            translate_credentials_for_user_ns(&auth.read(), &current_user_ns, target_user_ns)?;
+        prepared_user_creds = Some(
+            Arc::try_new(crate::process::SharedCredentials::new(translated))
+                .map_err(|_| SyscallError::ENOMEM)?,
+        );
     }
     if let SetnsTarget::Pid(ref target_pid_ns) = target {
         if !pid_ns_is_self_or_descendant(&current_owning_pid_ns, target_pid_ns) {
@@ -698,19 +819,22 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> SyscallResult {
         User(
             Arc<crate::user_namespace::UserNamespace>,
             Arc<crate::user_namespace::UserNamespace>,
+            Arc<crate::process::SharedCredentials>,
         ),
     }
 
     let mut old_ns_id = 0u64;
 
-    let mut run_txn = || {
-        crate::process::with_process_registry_txn(|txn| {
-            if !txn.contains(pid) {
-                return Ok(Err(SyscallError::ESRCH));
-            }
-            let mut proc = txn.try_lock_process(pid)?;
+    let displaced = if requires_single_thread {
+        const TXN_MAX_RETRIES: usize = 64;
+        let mut last_result = None;
+        for _ in 0..TXN_MAX_RETRIES {
+            let res = crate::process::with_process_registry_txn(|txn| {
+                if !txn.contains(pid) {
+                    return Ok(Err(SyscallError::ESRCH));
+                }
+                let mut proc = txn.try_lock_process(pid)?;
 
-            if requires_single_thread {
                 let mut live_threads = 1usize;
                 txn.try_visit_all_except(None, |_pid, sibling| {
                     if sibling.tgid == tgid
@@ -729,35 +853,91 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> SyscallResult {
                 if Arc::strong_count(&proc.fs) > 1 {
                     return Ok(Err(SyscallError::EINVAL));
                 }
-            }
+                if proc.tgid != tgid {
+                    return Ok(Err(SyscallError::EAGAIN));
+                }
 
-            if proc.tgid != tgid {
-                return Ok(Err(SyscallError::EAGAIN));
-            }
-
-            let displaced = match &target {
-                SetnsTarget::Mount(target_ns) => {
-                    if !Arc::ptr_eq(&proc.mount_ns, &current_mount_ns) {
-                        return Ok(Err(SyscallError::EAGAIN));
-                    }
-                    let displaced_fs = match proc.fs.replace_if_matches(
-                        &fs_context,
-                        prepared_fs.take().expect("prepared setns filesystem state"),
-                    ) {
-                        Ok(displaced) => displaced,
-                        Err(rejected) => {
-                            prepared_fs = Some(rejected);
+                let displaced = match &target {
+                    SetnsTarget::Mount(target_ns) => {
+                        if !Arc::ptr_eq(&proc.mount_ns, &current_mount_ns) {
                             return Ok(Err(SyscallError::EAGAIN));
                         }
-                    };
-                    old_ns_id = proc.mount_ns.id().raw();
-                    let displaced_self =
-                        core::mem::replace(&mut proc.mount_ns, Arc::clone(target_ns));
-                    let displaced_children =
-                        core::mem::replace(&mut proc.mount_ns_for_children, Arc::clone(target_ns));
-                    crate::process::bump_fs_ctx_mutation_seq();
-                    DisplacedSetns::Mount(displaced_self, displaced_children, displaced_fs)
+                        let displaced_fs = match proc.fs.replace_if_matches(
+                            &fs_context,
+                            prepared_fs.take().expect("prepared setns filesystem state"),
+                        ) {
+                            Ok(displaced) => displaced,
+                            Err(rejected) => {
+                                prepared_fs = Some(rejected);
+                                return Ok(Err(SyscallError::EAGAIN));
+                            }
+                        };
+                        old_ns_id = proc.mount_ns.id().raw();
+                        let displaced_self =
+                            core::mem::replace(&mut proc.mount_ns, Arc::clone(target_ns));
+                        let displaced_children = core::mem::replace(
+                            &mut proc.mount_ns_for_children,
+                            Arc::clone(target_ns),
+                        );
+                        crate::process::bump_fs_ctx_mutation_seq();
+                        DisplacedSetns::Mount(displaced_self, displaced_children, displaced_fs)
+                    }
+                    SetnsTarget::User(target_ns) => {
+                        if proc.fs.is_chrooted() {
+                            return Ok(Err(SyscallError::EPERM));
+                        }
+                        if !Arc::ptr_eq(&proc.user_ns, &current_user_ns)
+                            || proc.cred_generation() != expected_cred_gen
+                        {
+                            return Ok(Err(SyscallError::EAGAIN));
+                        }
+                        let next_creds = prepared_user_creds
+                            .take()
+                            .expect("prepared translated credentials");
+                        old_ns_id = proc.user_ns.id().raw();
+                        let displaced_self =
+                            core::mem::replace(&mut proc.user_ns, Arc::clone(target_ns));
+                        let displaced_children = core::mem::replace(
+                            &mut proc.user_ns_for_children,
+                            Arc::clone(target_ns),
+                        );
+                        let displaced_creds = proc.replace_credentials_arc(next_creds);
+                        crate::process::bump_fs_ctx_mutation_seq();
+                        DisplacedSetns::User(displaced_self, displaced_children, displaced_creds)
+                    }
+                    _ => unreachable!("single-thread setns target mismatch"),
+                };
+                crate::process::bump_syscall_slow_event_seq();
+                Ok(Ok(displaced))
+            });
+            match res {
+                Ok(outcome) => {
+                    last_result = Some(outcome);
+                    break;
                 }
+                Err(_) => core::hint::spin_loop(),
+            }
+        }
+        match last_result {
+            Some(Ok(displaced)) => displaced,
+            Some(Err(err)) => return Err(err),
+            None => return Err(SyscallError::EAGAIN),
+        }
+    } else {
+        let mut publish_direct = || -> Result<DisplacedSetns, SyscallError> {
+            let table = crate::process::PROCESS_TABLE.lock();
+            let live_slot = table
+                .get(pid)
+                .and_then(Option::as_ref)
+                .is_some_and(|entry| Arc::ptr_eq(entry, &proc_arc));
+            if !live_slot {
+                return Err(SyscallError::ESRCH);
+            }
+            let mut proc = proc_arc.lock();
+            if proc.tgid != tgid {
+                return Err(SyscallError::EAGAIN);
+            }
+            let displaced = match &target {
                 SetnsTarget::Uts(target_ns) => {
                     old_ns_id = proc.uts_ns.id().raw();
                     let displaced_self =
@@ -792,35 +972,18 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> SyscallResult {
                         core::mem::replace(&mut proc.cgroup_ns, Arc::clone(target_ns));
                     DisplacedSetns::Cgroup(displaced_self)
                 }
-                SetnsTarget::User(target_ns) => {
-                    if Arc::ptr_eq(&proc.user_ns, target_ns) {
-                        return Ok(Err(SyscallError::EINVAL));
-                    }
-                    old_ns_id = proc.user_ns.id().raw();
-                    let displaced_self =
-                        core::mem::replace(&mut proc.user_ns, Arc::clone(target_ns));
-                    let displaced_children =
-                        core::mem::replace(&mut proc.user_ns_for_children, Arc::clone(target_ns));
-                    DisplacedSetns::User(displaced_self, displaced_children)
-                }
+                _ => unreachable!("direct setns target mismatch"),
             };
             crate::process::bump_syscall_slow_event_seq();
-            Ok(Ok(displaced))
-        })
-    };
-
-    let publication = if let Some(ref sources) = pid_sources {
-        sources
-            .with_live_publication(run_txn)
-            .map_err(|_| SyscallError::ENOMEM)?
-    } else {
-        run_txn()
-    };
-
-    let displaced = match publication {
-        Ok(Ok(displaced)) => displaced,
-        Ok(Err(err)) => return Err(err),
-        Err(_) => return Err(SyscallError::EAGAIN),
+            Ok(displaced)
+        };
+        if let Some(ref sources) = pid_sources {
+            sources
+                .with_live_publication(publish_direct)
+                .map_err(|_| SyscallError::ENOMEM)??
+        } else {
+            publish_direct()?
+        }
     };
     drop(binding_permit);
     drop(displaced);
@@ -1052,25 +1215,18 @@ fn copy_optional_user_cstr<'a>(
 /// outside the PCB lock so concurrent sibling credential updates that preserve
 /// `CAP_SYS_ADMIN` cannot cause spurious `EPERM`.
 fn current_has_mount_admin() -> bool {
-    if current_has_cap_rights(cap::CapRights::ADMIN) {
-        return true;
-    }
+    caller_has_root_ns_admin()
+}
+
+fn current_has_root_ns_obj_cap_admin() -> bool {
     let Some(pid) = current_pid() else {
         return false;
     };
     let Some(proc_arc) = get_process(pid) else {
         return false;
     };
-    let (user_ns, creds_arc) = {
-        let proc = proc_arc.lock();
-        (Arc::clone(&proc.user_ns), proc.shared_credentials())
-    };
-    let auth = creds_arc.begin_authorization();
-    let creds = auth.read();
-    if user_ns.map_uid_from_ns(creds.euid) == Some(0) {
-        return true;
-    }
-    user_ns.is_root() && creds.has_cap(crate::process::CAP_SYS_ADMIN)
+    let proc = proc_arc.lock();
+    proc.user_ns.is_root() && proc.has_cap_rights(cap::CapRights::ADMIN)
 }
 
 /// Linux `mount(2)` (syscall 165): mount a filesystem, bind-mount, remount, move,
@@ -1085,7 +1241,7 @@ pub(super) fn sys_mount(
     if target_ptr.is_null() {
         return Err(SyscallError::EFAULT);
     }
-    let has_obj_cap_admin = current_has_cap_rights(cap::CapRights::ADMIN);
+    let has_obj_cap_admin = current_has_root_ns_obj_cap_admin();
     if !has_obj_cap_admin && !current_has_mount_admin() {
         return Err(SyscallError::EPERM);
     }
@@ -1155,7 +1311,7 @@ pub(super) fn sys_umount2(target_ptr: *const u8, flags: u32) -> SyscallResult {
     if target_ptr.is_null() {
         return Err(SyscallError::EFAULT);
     }
-    let has_obj_cap_admin = current_has_cap_rights(cap::CapRights::ADMIN);
+    let has_obj_cap_admin = current_has_root_ns_obj_cap_admin();
     if !has_obj_cap_admin && !current_has_mount_admin() {
         return Err(SyscallError::EPERM);
     }

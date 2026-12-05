@@ -5060,7 +5060,19 @@ fn try_dispatch_tier1_leaf(
                 308 => {
                     let fd = arg0 as i32;
                     let nstype = arg1 as i32;
-                    if nstype == 0 && root_ns && (cap_eff & (1u64 << 21)) != 0 && fd < 0 {
+                    let nstype_u64 = nstype as u32 as u64;
+                    let valid_nstype = nstype == 0
+                        || matches!(
+                            nstype_u64,
+                            crate::CLONE_NEWNS
+                                | crate::CLONE_NEWUTS
+                                | crate::CLONE_NEWIPC
+                                | crate::CLONE_NEWNET
+                                | crate::CLONE_NEWPID
+                                | crate::CLONE_NEWCGROUP
+                                | crate::CLONE_NEWUSER
+                        );
+                    if valid_nstype && fd < 0 {
                         Err(SyscallError::EBADF)
                     } else {
                         sys_setns(fd, nstype)

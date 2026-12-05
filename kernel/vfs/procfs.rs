@@ -1589,7 +1589,9 @@ impl ResolvedProcNs {
 
     fn proc_ino(&self) -> u64 {
         match self {
-            Self::Mnt(ns) => kernel_core::namespace_proc_ino(0x0002_0000, ns.id().raw()),
+            Self::Mnt(ns) => {
+                kernel_core::namespace_proc_ino(kernel_core::CLONE_NEWNS, ns.id().raw())
+            }
             Self::Uts(ns) => {
                 kernel_core::namespace_proc_ino(kernel_core::CLONE_NEWUTS, ns.id().raw())
             }
@@ -1599,7 +1601,9 @@ impl ResolvedProcNs {
             Self::Net(ns) => {
                 kernel_core::namespace_proc_ino(kernel_core::CLONE_NEWNET, ns.id().raw())
             }
-            Self::Pid(ns) => kernel_core::namespace_proc_ino(0x2000_0000, ns.id().raw()),
+            Self::Pid(ns) => {
+                kernel_core::namespace_proc_ino(kernel_core::CLONE_NEWPID, ns.id().raw())
+            }
             Self::Cgroup(ns) => {
                 kernel_core::namespace_proc_ino(kernel_core::CLONE_NEWCGROUP, ns.id().raw())
             }
@@ -1806,8 +1810,33 @@ impl Inode for ProcPidNsEntryInode {
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         let ns = self.resolve_ns()?;
-        let rendered = alloc::format!("{}:[{}]", ns.link_prefix(), ns.proc_ino());
-        read_from_content(&rendered, offset, buf)
+        let mut stack_buf = [0u8; 32];
+        let mut len = 0usize;
+        let prefix = ns.link_prefix().as_bytes();
+        stack_buf[..prefix.len()].copy_from_slice(prefix);
+        len += prefix.len();
+        stack_buf[len] = b':';
+        stack_buf[len + 1] = b'[';
+        len += 2;
+        let mut num_buf = [0u8; 20];
+        let mut n = ns.proc_ino();
+        let mut digits = 0usize;
+        loop {
+            num_buf[digits] = b'0' + (n % 10) as u8;
+            digits += 1;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        for i in (0..digits).rev() {
+            stack_buf[len] = num_buf[i];
+            len += 1;
+        }
+        stack_buf[len] = b']';
+        len += 1;
+        let rendered = core::str::from_utf8(&stack_buf[..len]).map_err(|_| FsError::Invalid)?;
+        read_from_content(rendered, offset, buf)
     }
 
     fn is_dir(&self) -> bool {
@@ -1845,7 +1874,7 @@ impl Inode for ProcNsTargetInode {
 
     fn stat(&self) -> Result<Stat, FsError> {
         Ok(Stat {
-            dev: self.fs_id,
+            dev: kernel_core::NSFS_DEV_ID,
             ino: self.target.proc_ino(),
             mode: FileMode::regular(0o444),
             nlink: 1,
@@ -1864,8 +1893,12 @@ impl Inode for ProcNsTargetInode {
     fn open(
         self: Arc<Self>,
         flags: OpenFlags,
-        _prepared: PreparedFileHandle,
+        prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
+        if flags.is_path() {
+            let inode: Arc<dyn Inode> = self;
+            return Ok(prepared.finalize(inode, flags, false));
+        }
         if flags.is_writable() || flags.is_truncate() || flags.is_append() {
             return Err(FsError::ReadOnly);
         }
@@ -5133,6 +5166,7 @@ mod thread_listing_tests {
     #[test]
     fn proc_ns_target_inode_stat_and_open_fd() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
+        let proc_fs: Arc<dyn FileSystem> = ProcFs::try_new().expect("procfs fixture");
         let targets = [
             (
                 "mnt",
@@ -5182,7 +5216,7 @@ mod thread_listing_tests {
             seen_inos.push(expected_ino);
 
             let inode = try_new_procfs_arc(|charge| ProcNsTargetInode {
-                fs_id: 99,
+                fs_id: proc_fs.fs_id(),
                 target,
                 _heap_charge: Some(charge),
             })
@@ -5191,6 +5225,7 @@ mod thread_listing_tests {
             let st = inode.stat().expect("stat ns target");
             assert!(st.mode.is_file());
             assert_eq!(st.mode.perm, 0o444);
+            assert_eq!(st.dev, kernel_core::NSFS_DEV_ID);
             assert_eq!(st.ino, expected_ino);
 
             // Writable open fails closed with ReadOnly.
@@ -5200,13 +5235,24 @@ mod thread_listing_tests {
                 Err(FsError::ReadOnly)
             ));
 
-            // Read-only open returns the matching *NamespaceFd with matching st_ino.
+            // O_PATH open returns a path-only handle (not an active *NamespaceFd).
+            let path_prepared = PreparedFileHandle::try_new()
+                .expect("prepare O_PATH handle")
+                .bind_filesystem(Arc::clone(&proc_fs));
+            let path_fd = Arc::clone(&inode)
+                .open(OpenFlags(OpenFlags::O_PATH), path_prepared)
+                .expect("open ns target with O_PATH");
+            assert!(!path_fd.is_namespace_fd());
+
+            // Read-only open returns the matching *NamespaceFd with matching (st_dev, st_ino).
             let read_prepared = PreparedFileHandle::try_new().expect("prepare read handle");
             let fd = Arc::clone(&inode)
                 .open(OpenFlags(OpenFlags::O_RDONLY), read_prepared)
                 .expect("open ns target read-only");
+            assert!(fd.is_namespace_fd());
             assert_eq!(fd.type_name(), expected_type);
             let fd_st = fd.stat().expect("fstat ns fd");
+            assert_eq!(fd_st.dev, st.dev);
             assert_eq!(fd_st.ino, expected_ino);
             assert_eq!(fd_st.mode, 0o100444);
         }

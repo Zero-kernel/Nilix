@@ -1316,6 +1316,7 @@ pub(crate) fn initial_state(path: &ResolvedPath) -> Result<FsContextState, FsErr
         root: Some(root.clone()),
         cwd: Some(root),
         generation: 0,
+        chrooted: false,
     })
 }
 
@@ -2450,7 +2451,7 @@ fn resolve_at_inner(
                 .as_any()
                 .downcast_ref::<crate::procfs::ProcPidNsEntryInode>()
             {
-                if flags.beneath() || flags.in_root() {
+                if flags.beneath() || flags.in_root() || flags.no_xdev() {
                     return Err(FsError::CrossDev);
                 }
                 let target_inode = proc_ns.resolve_target_inode()?;

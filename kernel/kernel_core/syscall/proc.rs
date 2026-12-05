@@ -692,78 +692,49 @@ pub(super) fn sys_clone(
     // by deferring the check — the new user namespace grants CAP_SYS_ADMIN within it.
     let creating_user_ns = flags & CLONE_NEWUSER != 0;
 
-    // CLONE_NEWPID requires CAP_SYS_ADMIN or root, matching
-    // the gates on CLONE_NEWNS/NEWIPC/NEWNET. Previously ungated, allowing
-    // unprivileged PID namespace creation and quota exhaustion.
-    if flags & CLONE_NEWPID != 0 && !creating_user_ns {
-        let has_cap_admin = current_has_cap_rights(cap::CapRights::ADMIN);
-        let is_root = crate::current_is_host_root();
-        if !is_root && !has_cap_admin {
-            kprintln!("[sys_clone] CLONE_NEWPID denied: requires CAP_SYS_ADMIN or root");
-            return Err(SyscallError::EPERM);
-        }
+    // CLONE_NEWPID requires root-namespace CAP_SYS_ADMIN or host root.
+    if flags & CLONE_NEWPID != 0 && !creating_user_ns && !ns::caller_has_root_ns_admin() {
+        kprintln!("[sys_clone] CLONE_NEWPID denied: requires CAP_SYS_ADMIN or root");
+        return Err(SyscallError::EPERM);
     }
 
     // CLONE_NEWNS cannot be combined with CLONE_THREAD or CLONE_FS
-    // Mount namespace is per-process; threads and shared fs_struct must share the same mount namespace
     if flags & CLONE_NEWNS != 0 && (flags & CLONE_THREAD != 0 || flags & CLONE_FS != 0) {
         kprintln!("[sys_clone] CLONE_NEWNS cannot be combined with CLONE_THREAD or CLONE_FS");
         return Err(SyscallError::EINVAL);
     }
 
-    // Security: CLONE_NEWNS requires CAP_SYS_ADMIN (CapRights::ADMIN) or root
-    if flags & CLONE_NEWNS != 0 && !creating_user_ns {
-        let has_cap_admin = current_has_cap_rights(cap::CapRights::ADMIN);
-        // Fail-closed - missing credentials denies access (was unwrap_or(true))
-        // Use current_is_host_root() instead of namespace-local euid==0
-        // for consistency with sys_setns and cgroup governance gates.
-        let is_root = crate::current_is_host_root();
-        if !is_root && !has_cap_admin {
-            kprintln!("[sys_clone] CLONE_NEWNS denied: requires CAP_SYS_ADMIN or root");
-            return Err(SyscallError::EPERM);
-        }
+    // Security: CLONE_NEWNS requires root-namespace CAP_SYS_ADMIN or host root
+    if flags & CLONE_NEWNS != 0 && !creating_user_ns && !ns::caller_has_root_ns_admin() {
+        kprintln!("[sys_clone] CLONE_NEWNS denied: requires CAP_SYS_ADMIN or root");
+        return Err(SyscallError::EPERM);
     }
 
     // CLONE_NEWIPC cannot be combined with CLONE_THREAD
-    // IPC namespace is per-process; threads must share the same IPC namespace
     if flags & CLONE_NEWIPC != 0 && flags & CLONE_THREAD != 0 {
         kprintln!("[sys_clone] CLONE_NEWIPC cannot be combined with CLONE_THREAD");
         return Err(SyscallError::EINVAL);
     }
 
-    // Security: CLONE_NEWIPC requires CAP_SYS_ADMIN or root
-    if flags & CLONE_NEWIPC != 0 && !creating_user_ns {
-        let has_cap_admin = current_has_cap_rights(cap::CapRights::ADMIN);
-        // Fail-closed - missing credentials denies access (was unwrap_or(true))
-        // Use current_is_host_root() for consistency with sys_setns.
-        let is_root = crate::current_is_host_root();
-        if !is_root && !has_cap_admin {
-            kprintln!("[sys_clone] CLONE_NEWIPC denied: requires CAP_SYS_ADMIN or root");
-            return Err(SyscallError::EPERM);
-        }
+    // Security: CLONE_NEWIPC requires root-namespace CAP_SYS_ADMIN or host root
+    if flags & CLONE_NEWIPC != 0 && !creating_user_ns && !ns::caller_has_root_ns_admin() {
+        kprintln!("[sys_clone] CLONE_NEWIPC denied: requires CAP_SYS_ADMIN or root");
+        return Err(SyscallError::EPERM);
     }
 
     // CLONE_NEWNET cannot be combined with CLONE_THREAD
-    // Network namespace is per-process; threads must share the same network namespace
     if flags & CLONE_NEWNET != 0 && flags & CLONE_THREAD != 0 {
         kprintln!("[sys_clone] CLONE_NEWNET cannot be combined with CLONE_THREAD");
         return Err(SyscallError::EINVAL);
     }
 
-    // Security: CLONE_NEWNET requires CAP_NET_ADMIN (CapRights::ADMIN) or root
-    if flags & CLONE_NEWNET != 0 && !creating_user_ns {
-        let has_cap_admin = current_has_cap_rights(cap::CapRights::ADMIN);
-        // Fail-closed - missing credentials denies access (was unwrap_or(true))
-        // Use current_is_host_root() for consistency with sys_setns.
-        let is_root = crate::current_is_host_root();
-        if !is_root && !has_cap_admin {
-            kprintln!("[sys_clone] CLONE_NEWNET denied: requires CAP_NET_ADMIN or root");
-            return Err(SyscallError::EPERM);
-        }
+    // Security: CLONE_NEWNET requires root-namespace CAP_SYS_ADMIN or host root
+    if flags & CLONE_NEWNET != 0 && !creating_user_ns && !ns::caller_has_root_ns_admin() {
+        kprintln!("[sys_clone] CLONE_NEWNET denied: requires CAP_NET_ADMIN or root");
+        return Err(SyscallError::EPERM);
     }
 
     // CLONE_NEWUSER cannot be combined with CLONE_THREAD
-    // User namespace is per-process; threads must share the same user namespace
     if flags & CLONE_NEWUSER != 0 && flags & CLONE_THREAD != 0 {
         kprintln!("[sys_clone] CLONE_NEWUSER cannot be combined with CLONE_THREAD");
         return Err(SyscallError::EINVAL);
@@ -775,16 +746,15 @@ pub(super) fn sys_clone(
         return Err(SyscallError::EINVAL);
     }
 
-    // Security: CLONE_NEWUTS and CLONE_NEWCGROUP require CAP_SYS_ADMIN or root
-    if (flags & (CLONE_NEWUTS | CLONE_NEWCGROUP)) != 0 && !creating_user_ns {
-        let has_cap_admin = current_has_cap_rights(cap::CapRights::ADMIN);
-        let is_root = crate::current_is_host_root();
-        if !is_root && !has_cap_admin {
-            kprintln!(
-                "[sys_clone] CLONE_NEWUTS/CLONE_NEWCGROUP denied: requires CAP_SYS_ADMIN or root"
-            );
-            return Err(SyscallError::EPERM);
-        }
+    // Security: CLONE_NEWUTS and CLONE_NEWCGROUP require root-namespace CAP_SYS_ADMIN or host root
+    if (flags & (CLONE_NEWUTS | CLONE_NEWCGROUP)) != 0
+        && !creating_user_ns
+        && !ns::caller_has_root_ns_admin()
+    {
+        kprintln!(
+            "[sys_clone] CLONE_NEWUTS/CLONE_NEWCGROUP denied: requires CAP_SYS_ADMIN or root"
+        );
+        return Err(SyscallError::EPERM);
     }
 
     // Security: CLONE_NEWUSER does NOT require CAP_SYS_ADMIN or root.
@@ -906,6 +876,9 @@ pub(super) fn sys_clone(
         parent_files_table,           // Shared under CLONE_FILES
     ) = {
         let mut parent = parent_arc.lock();
+        if creating_user_ns && parent.fs.is_chrooted() {
+            return Err(SyscallError::EPERM);
+        }
         // Linux sched_fork rejects clone() by a SCHED_DEADLINE task without
         // SCHED_RESET_ON_FORK with EAGAIN.
         if parent.sched_policy == 6 && !parent.sched_reset_on_fork {

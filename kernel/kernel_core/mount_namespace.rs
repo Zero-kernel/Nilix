@@ -401,7 +401,10 @@ impl FileOps for MountNamespaceFd {
     }
 
     fn stat(&self) -> Result<crate::VfsStat, crate::SyscallError> {
-        Ok(crate::namespace_fd_stat(0x0002_0000, self.ns.id().raw()))
+        Ok(crate::namespace_fd_stat(
+            crate::CLONE_NEWNS,
+            self.ns.id().raw(),
+        ))
     }
 }
 

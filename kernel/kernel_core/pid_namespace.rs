@@ -2089,7 +2089,10 @@ impl crate::FileOps for PidNamespaceFd {
     }
 
     fn stat(&self) -> Result<crate::VfsStat, crate::SyscallError> {
-        Ok(crate::namespace_fd_stat(0x2000_0000, self.ns.id().raw()))
+        Ok(crate::namespace_fd_stat(
+            crate::CLONE_NEWPID,
+            self.ns.id().raw(),
+        ))
     }
 }
 

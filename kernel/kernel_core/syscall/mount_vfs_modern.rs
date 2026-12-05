@@ -1577,19 +1577,47 @@ pub(super) fn sys_listns(
         return Err(SyscallError::EINVAL);
     }
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let candidates = crate::process::with_process_ref(pid, |process| {
+    let (user_ns_ino, candidates) = crate::process::with_process_ref(pid, |process| {
         let proc = process.lock();
-        [
-            (CLONE_NEWNS_U32, proc.mount_ns.id().raw()),
-            (CLONE_NEWCGROUP_U32, proc.cgroup_ns.id().raw()),
-            (CLONE_NEWUTS_U32, proc.uts_ns.id().raw()),
-            (CLONE_NEWIPC_U32, proc.ipc_ns.id().raw()),
-            (CLONE_NEWUSER_U32, proc.user_ns.id().raw()),
-            (CLONE_NEWPID_U32, proc.pid_ns_for_children.id().raw()),
-            (CLONE_NEWNET_U32, proc.net_ns.id().raw()),
-        ]
+        let own_pid_ns = crate::pid_namespace::owning_namespace(&proc.pid_ns_chain)
+            .unwrap_or_else(|| Arc::clone(&crate::pid_namespace::ROOT_PID_NAMESPACE));
+        let user_ino = crate::namespace_proc_ino(crate::CLONE_NEWUSER, proc.user_ns.id().raw());
+        (
+            user_ino,
+            [
+                (
+                    CLONE_NEWNS_U32,
+                    crate::namespace_proc_ino(crate::CLONE_NEWNS, proc.mount_ns.id().raw()),
+                ),
+                (
+                    CLONE_NEWCGROUP_U32,
+                    crate::namespace_proc_ino(crate::CLONE_NEWCGROUP, proc.cgroup_ns.id().raw()),
+                ),
+                (
+                    CLONE_NEWUTS_U32,
+                    crate::namespace_proc_ino(crate::CLONE_NEWUTS, proc.uts_ns.id().raw()),
+                ),
+                (
+                    CLONE_NEWIPC_U32,
+                    crate::namespace_proc_ino(crate::CLONE_NEWIPC, proc.ipc_ns.id().raw()),
+                ),
+                (CLONE_NEWUSER_U32, user_ino),
+                (
+                    CLONE_NEWPID_U32,
+                    crate::namespace_proc_ino(crate::CLONE_NEWPID, own_pid_ns.id().raw()),
+                ),
+                (
+                    CLONE_NEWNET_U32,
+                    crate::namespace_proc_ino(crate::CLONE_NEWNET, proc.net_ns.id().raw()),
+                ),
+            ],
+        )
     })
     .ok_or(SyscallError::ESRCH)?;
+
+    if req.user_ns_id != 0 && req.user_ns_id != user_ns_ino {
+        return Ok(0);
+    }
 
     let mut ids = [0u64; 7];
     let mut len = 0usize;

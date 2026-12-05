@@ -331,6 +331,15 @@ pub use cgroup_namespace::{
     CgroupNamespaceFd, CgroupNsError, CLONE_NEWCGROUP, MAX_CGROUP_NS_LEVEL, ROOT_CGROUP_NAMESPACE,
 };
 
+/// `CLONE_NEWNS` flag for mount namespaces.
+pub const CLONE_NEWNS: u64 = 0x0002_0000;
+/// `CLONE_NEWPID` flag for PID namespaces.
+pub const CLONE_NEWPID: u64 = 0x2000_0000;
+/// Canonical synthetic device ID shared by `/proc/<pid>/ns/*` `stat(2)` and
+/// `*NamespaceFd::stat()` (`fstat(2)`) so `(st_dev, st_ino)` identity checks
+/// match across path-based and fd-based queries.
+pub const NSFS_DEV_ID: u64 = 0x6e73_6673;
+
 /// Canonical Linux-style nsfs inode number for `/proc/<pid>/ns/<type>` and
 /// `*NamespaceFd::stat()`. Guarantees non-colliding inode numbers across all
 /// namespace types and IDs.
@@ -338,13 +347,13 @@ pub const fn namespace_proc_ino(ns_type: u64, ns_id: u64) -> u64 {
     const NS_INO_BASE: u64 = 0xF000_0000;
     const NS_INO_STRIDE: u64 = 0x0010_0000;
     let band: u64 = match ns_type {
-        0x0002_0000 => 0, // CLONE_NEWNS (mnt)
-        0x0400_0000 => 1, // CLONE_NEWUTS (uts)
-        0x0800_0000 => 2, // CLONE_NEWIPC (ipc)
-        0x4000_0000 => 3, // CLONE_NEWNET (net)
-        0x2000_0000 => 4, // CLONE_NEWPID (pid)
-        0x0200_0000 => 5, // CLONE_NEWCGROUP (cgroup)
-        0x1000_0000 => 6, // CLONE_NEWUSER (user)
+        CLONE_NEWNS => 0,
+        CLONE_NEWUTS => 1,
+        CLONE_NEWIPC => 2,
+        CLONE_NEWNET => 3,
+        CLONE_NEWPID => 4,
+        CLONE_NEWCGROUP => 5,
+        CLONE_NEWUSER => 6,
         _ => 7,
     };
     if ns_id < NS_INO_STRIDE {
@@ -357,7 +366,7 @@ pub const fn namespace_proc_ino(ns_type: u64, ns_id: u64) -> u64 {
 /// Shared `VfsStat` builder for open namespace file descriptors (`S_IFREG | 0o444`).
 pub const fn namespace_fd_stat(ns_type: u64, ns_id: u64) -> VfsStat {
     VfsStat {
-        dev: 0,
+        dev: NSFS_DEV_ID,
         ino: namespace_proc_ino(ns_type, ns_id),
         nlink: 1,
         mode: 0o100444,

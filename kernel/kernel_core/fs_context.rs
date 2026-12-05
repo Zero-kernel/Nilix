@@ -23,6 +23,7 @@ pub struct FsContextState {
     pub root: Option<Arc<dyn FsDirectoryHandle>>,
     pub cwd: Option<Arc<dyn FsDirectoryHandle>>,
     pub generation: u64,
+    pub chrooted: bool,
 }
 
 static INITIAL_DIRECTORY: spin::RwLock<Option<Arc<dyn FsDirectoryHandle>>> =
@@ -98,6 +99,7 @@ impl Default for FsContextState {
             cwd: root.clone(),
             root,
             generation: 0,
+            chrooted: false,
         }
     }
 }
@@ -112,6 +114,7 @@ impl FsContextState {
             root: None,
             cwd: None,
             generation: 0,
+            chrooted: false,
         }
     }
 
@@ -128,6 +131,7 @@ impl FsContextState {
             }
         }
         self.generation == previous.generation
+            && self.chrooted == previous.chrooted
             && same(&self.root, &previous.root)
             && same(&self.cwd, &previous.cwd)
     }
@@ -195,6 +199,7 @@ impl FsContextHandle {
                 root: state.root.clone(),
                 cwd: None,
                 generation: state.generation,
+                chrooted: state.chrooted,
             };
             (out, umask, true)
         } else {
@@ -216,6 +221,12 @@ impl FsContextHandle {
 
     pub fn state(&self) -> FsContextState {
         self.inner.lock().clone()
+    }
+
+    /// True when this filesystem context has an active non-root `chroot(2)`.
+    #[inline]
+    pub fn is_chrooted(&self) -> bool {
+        self.inner.lock().chrooted
     }
 
     #[inline]
@@ -360,6 +371,7 @@ mod handle_tests {
             root: Some(dir.clone()),
             cwd: Some(dir),
             generation,
+            chrooted: false,
         }
     }
 

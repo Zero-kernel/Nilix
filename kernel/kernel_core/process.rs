@@ -7865,6 +7865,22 @@ impl Process {
         Arc::clone(&self.credentials)
     }
 
+    /// Atomically replace this process's shared credentials handle, returning
+    /// the displaced handle so the caller can drop it outside locks.
+    #[inline]
+    pub(crate) fn replace_credentials_arc(
+        &mut self,
+        next: Arc<SharedCredentials>,
+    ) -> Arc<SharedCredentials> {
+        core::mem::replace(&mut self.credentials, next)
+    }
+
+    /// Check whether this process's capability table holds `rights`.
+    #[inline]
+    pub(crate) fn has_cap_rights(&self, rights: cap::CapRights) -> bool {
+        self.cap_table.has_rights(rights)
+    }
+
     /// Bind an owned authorization token to this exact PCB credential identity.
     #[inline]
     pub fn credentials_match_authorization(&self, authorization: &CredentialAuthorization) -> bool {
