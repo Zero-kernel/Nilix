@@ -432,6 +432,7 @@ mod tests {
 
     #[test]
     fn flock_shared_exclusive_upgrade_downgrade_and_release() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
         let mut table = FlockTable::new();
         let key = FlockKey { fs_id: 7, ino: 42 };
         let mut wake_buf = [FlockKey { fs_id: 0, ino: 0 }; 8];

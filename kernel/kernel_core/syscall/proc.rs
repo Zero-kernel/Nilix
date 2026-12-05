@@ -484,7 +484,11 @@ pub(super) fn validate_clone3_args(args: &CloneArgs) -> Result<(u64, u64), Sysca
 /// and `size <= PAGE_SIZE (4096)`, zero-extends shorter structs, rejects non-zero
 /// trailing bytes beyond `sizeof(CloneArgs)` (88) with `E2BIG`, validates all fields,
 /// and delegates to `sys_clone`.
-pub(super) fn sys_clone3(uargs: *const u8, size: usize) -> SyscallResult {
+pub(super) fn sys_clone3(
+    uargs: *const u8,
+    size: usize,
+    entry_proc: Option<&ProcessArc>,
+) -> SyscallResult {
     const CLONE_ARGS_SIZE_VER0: usize = 64;
     const CLONE_ARGS_MAX_SIZE: usize = 4096;
     const KNOWN_SIZE: usize = core::mem::size_of::<CloneArgs>();
@@ -555,6 +559,7 @@ pub(super) fn sys_clone3(uargs: *const u8, size: usize) -> SyscallResult {
         args.parent_tid as *mut i32,
         args.child_tid as *mut i32,
         args.tls,
+        entry_proc,
     )
 }
 
@@ -574,7 +579,7 @@ pub(super) fn sys_clone3(uargs: *const u8, size: usize) -> SyscallResult {
 ///
 /// * 父进程：返回子进程/线程的 TID
 /// * 子进程/线程：返回 0（通过设置 context.rax = 0）
-pub(super) fn sys_vfork() -> SyscallResult {
+pub(super) fn sys_vfork(entry_proc: Option<&ProcessArc>) -> SyscallResult {
     // invariant (b): route through `sys_clone(CLONE_VFORK | CLONE_VM | SIGCHLD)`
     // so the child borrows the parent's `MmState` without double-charging cgroup memory
     // and suspends the parent until `execve` or `_exit`.
@@ -584,6 +589,7 @@ pub(super) fn sys_vfork() -> SyscallResult {
         core::ptr::null_mut(),
         core::ptr::null_mut(),
         0,
+        entry_proc,
     )
 }
 
@@ -593,6 +599,7 @@ pub(super) fn sys_clone(
     parent_tid: *mut i32,
     child_tid: *mut i32,
     tls: u64,
+    entry_proc: Option<&ProcessArc>,
 ) -> SyscallResult {
     // Gate clone debug prints behind debug_assertions to prevent
     // leaking user stack/instruction pointers and TLS base addresses.
@@ -606,8 +613,14 @@ pub(super) fn sys_clone(
     // On-demand syscall FPU materialization BEFORE acquiring any PCB lock.
     materialize_current_syscall_fpu();
 
-    let parent_pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let parent_arc = get_process(parent_pid).ok_or(SyscallError::ESRCH)?;
+    let (parent_pid, parent_arc) = match entry_proc {
+        Some(arc) => (current_pid().ok_or(SyscallError::ESRCH)?, Arc::clone(arc)),
+        None => {
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            let arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+            (pid, arc)
+        }
+    };
 
     // 支持的 flags
     // review-fix: CLONE_FS/FILES/SIGHAND are not accepted until their
@@ -786,6 +799,43 @@ pub(super) fn sys_clone(
     } else {
         0
     };
+
+    // Fast non-CLONE_VM fork delegation (musl `fork()` / `clone3(SIGCHLD)`):
+    // check SCHED_DEADLINE, sync live FS_BASE, enforce NON_VM_INCOMPATIBLE / stack
+    // validation, and delegate directly to `sys_fork_with_parent` BEFORE running
+    // the full CLONE_VM parent snapshot (`fd_table`, `cap_table`, 9 namespace Arcs)
+    // that the non-CLONE_VM branch would immediately discard.
+    if flags & CLONE_VM == 0 {
+        {
+            let mut parent = parent_arc.lock();
+            if parent.sched_policy == 6 && !parent.sched_reset_on_fork {
+                return Err(SyscallError::EAGAIN);
+            }
+            if current_fs_base != 0 {
+                parent.fs_base = current_fs_base;
+            }
+        }
+        if (flags & NON_VM_INCOMPATIBLE) != 0 || !stack.is_null() {
+            return Err(SyscallError::EINVAL);
+        }
+        match crate::fork::sys_fork_with_parent(parent_arc) {
+            Ok((_child_pid, parent_view_pid)) => return Ok(parent_view_pid),
+            Err(e) => {
+                use crate::fork::ForkError;
+                return Err(match e {
+                    ForkError::CgroupPidsLimitExceeded
+                    | ForkError::CgroupFilesLimitExceeded
+                    | ForkError::MmapTransientState
+                    | ForkError::CredentialBusy
+                    | ForkError::SchedulerAdmissionFailed => SyscallError::EAGAIN,
+                    ForkError::SecurityDenied => SyscallError::EPERM,
+                    ForkError::NamespaceTranslationFailed => SyscallError::EFAULT,
+                    ForkError::InvalidUserFrame => SyscallError::EFAULT,
+                    _ => SyscallError::ENOMEM,
+                });
+            }
+        }
+    }
 
     // 从父进程收集必要信息 (single consolidated parent PCB lock)
     let (

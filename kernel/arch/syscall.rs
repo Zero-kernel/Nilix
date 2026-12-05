@@ -1295,11 +1295,12 @@ extern "C" fn syscall_dispatcher_bridge_tier0(
     arg0: u64,
     arg1: u64,
     arg2: u64,
-    _arg3: u64,
-    _arg4: u64,
+    arg3: u64,
+    arg4: u64,
     _arg5: u64,
 ) -> i64 {
-    if let Some(ret) = kernel_core::syscall::try_dispatch_tier0_leaf(syscall_num, arg0, arg1, arg2)
+    if let Some(ret) =
+        kernel_core::syscall::try_dispatch_tier0_leaf(syscall_num, arg0, arg1, arg2, arg3, arg4)
     {
         return syscall_return_check_tf_inline(ret);
     }

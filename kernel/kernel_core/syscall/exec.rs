@@ -598,10 +598,7 @@ pub(super) fn exec_from_bytes(
 ) -> SyscallResult {
     use crate::elf_loader::load_elf_image_with_interp_and_stack_bytes;
     use crate::fork::create_fresh_address_space;
-    use crate::process::{
-        activate_memory_space, address_space_share_count, current_pid, thread_group_size,
-        ProcessState,
-    };
+    use crate::process::{address_space_share_count, current_pid, thread_group_size, ProcessState};
 
     // (Codex Fix A): enforce the current-task-only contract. The body below
     // switches the running CPU's CR3 and uses lsm_current_process_ctx(); a caller
@@ -1016,8 +1013,8 @@ pub(super) fn exec_from_bytes(
         !detaching_vfork_vm,
     );
 
-    // 切换到新地址空间 (KPTI user PML4 not yet created — pass 0)
-    activate_memory_space(new_memory_space, Some(0));
+    // 切换到新地址空间 (KPTI user PML4 not yet created — pass 0; private new AS is single_mm)
+    crate::process::activate_memory_space_exclusive(new_memory_space, Some(0), true);
 
     // 加载 ELF 映像
     // Let the guard handle rollback on error

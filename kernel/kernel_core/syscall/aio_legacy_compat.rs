@@ -1032,7 +1032,8 @@ pub(super) fn sys_io_cancel_on_cpu(
         return Err(SyscallError::EFAULT);
     }
     let mut probe = [0u8; 64];
-    crate::usercopy::copy_from_user_safe(&mut probe, iocb_ptr).map_err(|_| SyscallError::EFAULT)?;
+    crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut probe, iocb_ptr)
+        .map_err(|_| SyscallError::EFAULT)?;
     Err(SyscallError::EAGAIN)
 }
 

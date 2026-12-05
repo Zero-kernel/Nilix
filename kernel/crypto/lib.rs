@@ -175,8 +175,7 @@ pub mod sha256 {
         /// weakening stack scrubbing.
         #[repr(C, align(16))]
         pub struct ShaNiScratch {
-            xmm_save: [u128; 8],
-            state_save: [u128; 2],
+            xmm_save: [u128; 11],
         }
 
         impl ShaNiScratch {
@@ -230,251 +229,419 @@ pub mod sha256 {
                     core::arch::asm!(
                         $save_xmm,
 
+                        // Hoist byte-swap mask into xmm10 once per HMAC (reused across all inner blocks + outer unpack).
+                        "movdqa xmm10, [r10]",
+
                         // Pack ipad_state ([a,b,c,d], [e,f,g,h]) -> xmm1=[f,e,b,a], xmm2=[h,g,d,c]
-                "movdqu xmm7, [rdi + 0]",
-                "movdqu xmm2, [rdi + 16]",
-                "pshufd xmm7, xmm7, 0xB1",
-                "pshufd xmm2, xmm2, 0x1B",
-                "movdqa xmm1, xmm7",
-                "palignr xmm1, xmm2, 8",
-                "pblendw xmm2, xmm7, 0xF0",
+                        "movdqu xmm7, [rdi + 0]",
+                        "movdqu xmm2, [rdi + 16]",
+                        "pshufd xmm7, xmm7, 0xB1",
+                        "pshufd xmm2, xmm2, 0x1B",
+                        "movdqa xmm1, xmm7",
+                        "palignr xmm1, xmm2, 8",
+                        "pblendw xmm2, xmm7, 0xF0",
 
-                // Inner block loop: rdx = block_ptr, rcx = block_count
-                "2:",
-                "movdqu xmm3, [rdx + 0]",
-                "movdqu xmm4, [rdx + 16]",
-                "movdqu xmm5, [rdx + 32]",
-                "movdqu xmm6, [rdx + 48]",
-                "movdqa xmm7, [r10]",
-                "pshufb xmm3, xmm7",
-                "pshufb xmm4, xmm7",
-                "pshufb xmm5, xmm7",
-                "pshufb xmm6, xmm7",
-                "xor eax, eax", // phase = 0 (inner)
-                "jmp 4f",
+                        // Inner block loop: rdx = block_ptr, rcx = block_count
+                        "2:",
+                        "movdqu xmm3, [rdx + 0]",
+                        "movdqu xmm4, [rdx + 16]",
+                        "movdqu xmm5, [rdx + 32]",
+                        "movdqu xmm6, [rdx + 48]",
+                        "pshufb xmm3, xmm10",
+                        "pshufb xmm4, xmm10",
+                        "pshufb xmm5, xmm10",
+                        "pshufb xmm6, xmm10",
+                        "movdqa xmm8, xmm1",
+                        "movdqa xmm9, xmm2",
 
-                // Return point after inner block compression
-                "3:",
-                "add rdx, 64",
-                "dec rcx",
-                "jnz 2b",
+                        // Inner Rounds 0..3
+                        "movdqa xmm0, xmm3",
+                        "paddd xmm0, [r9 + 0]",
+                        "sha256rnds2 xmm2, xmm1",
+                        "pshufd xmm0, xmm0, 0x0E",
+                        "sha256rnds2 xmm1, xmm2",
+                        "sha256msg1 xmm3, xmm4",
 
-                // Unpack inner state xmm1=[f,e,b,a], xmm2=[h,g,d,c] directly into
-                // outer block MSG0=xmm3=[a,b,c,d], MSG1=xmm4=[e,f,g,h]
-                "pshufd xmm1, xmm1, 0x1B",
-                "pshufd xmm2, xmm2, 0xB1",
-                "movdqa xmm3, xmm1",
-                "pblendw xmm3, xmm2, 0xF0",
-                "movdqa xmm4, xmm2",
-                "palignr xmm4, xmm1, 8",
-                "movdqa xmm5, [r11 + 0]",
-                "movdqa xmm6, [r11 + 16]",
+                        // Inner Rounds 4..7
+                        "movdqa xmm0, xmm4",
+                        "paddd xmm0, [r9 + 16]",
+                        "sha256rnds2 xmm2, xmm1",
+                        "pshufd xmm0, xmm0, 0x0E",
+                        "sha256rnds2 xmm1, xmm2",
+                        "movdqa xmm7, xmm6",
+                        "palignr xmm7, xmm5, 4",
+                        "paddd xmm3, xmm7",
+                        "sha256msg2 xmm3, xmm6",
+                        "sha256msg1 xmm4, xmm5",
 
-                // Pack opad_state ([a,b,c,d], [e,f,g,h]) -> xmm1=[f,e,b,a], xmm2=[h,g,d,c]
-                "movdqu xmm7, [rsi + 0]",
-                "movdqu xmm2, [rsi + 16]",
-                "pshufd xmm7, xmm7, 0xB1",
-                "pshufd xmm2, xmm2, 0x1B",
-                "movdqa xmm1, xmm7",
-                "palignr xmm1, xmm2, 8",
-                "pblendw xmm2, xmm7, 0xF0",
-                "mov eax, 1", // phase = 1 (outer)
+                        // Inner Rounds 8..11
+                        "movdqa xmm0, xmm5",
+                        "paddd xmm0, [r9 + 32]",
+                        "sha256rnds2 xmm2, xmm1",
+                        "pshufd xmm0, xmm0, 0x0E",
+                        "sha256rnds2 xmm1, xmm2",
+                        "movdqa xmm7, xmm3",
+                        "palignr xmm7, xmm6, 4",
+                        "paddd xmm4, xmm7",
+                        "sha256msg2 xmm4, xmm3",
+                        "sha256msg1 xmm5, xmm6",
 
-                // Shared 64-round SHA-NI block compression
-                // Inputs: xmm1=STATE0, xmm2=STATE1, xmm3..xmm6=MSG0..MSG3, r9=&K[0]
-                "4:",
-                "movdqu [r8 + 128], xmm1",
-                "movdqu [r8 + 144], xmm2",
+                        // Inner Rounds 12..15
+                        "movdqa xmm0, xmm6",
+                        "paddd xmm0, [r9 + 48]",
+                        "sha256rnds2 xmm2, xmm1",
+                        "pshufd xmm0, xmm0, 0x0E",
+                        "sha256rnds2 xmm1, xmm2",
+                        "movdqa xmm7, xmm4",
+                        "palignr xmm7, xmm3, 4",
+                        "paddd xmm5, xmm7",
+                        "sha256msg2 xmm5, xmm4",
+                        "sha256msg1 xmm6, xmm3",
 
-                // Rounds 0..3
-                "movdqa xmm0, xmm3",
-                "paddd xmm0, [r9 + 0]",
-                "sha256rnds2 xmm2, xmm1",
-                "pshufd xmm0, xmm0, 0x0E",
-                "sha256rnds2 xmm1, xmm2",
-                "sha256msg1 xmm3, xmm4",
+                        // Inner Rounds 16..19
+                        "movdqa xmm0, xmm3",
+                        "paddd xmm0, [r9 + 64]",
+                        "sha256rnds2 xmm2, xmm1",
+                        "pshufd xmm0, xmm0, 0x0E",
+                        "sha256rnds2 xmm1, xmm2",
+                        "movdqa xmm7, xmm5",
+                        "palignr xmm7, xmm4, 4",
+                        "paddd xmm6, xmm7",
+                        "sha256msg2 xmm6, xmm5",
+                        "sha256msg1 xmm3, xmm4",
 
-                // Rounds 4..7
-                "movdqa xmm0, xmm4",
-                "paddd xmm0, [r9 + 16]",
-                "sha256rnds2 xmm2, xmm1",
-                "pshufd xmm0, xmm0, 0x0E",
-                "sha256rnds2 xmm1, xmm2",
-                "movdqa xmm7, xmm6",
-                "palignr xmm7, xmm5, 4",
-                "paddd xmm3, xmm7",
-                "sha256msg2 xmm3, xmm6",
-                "sha256msg1 xmm4, xmm5",
+                        // Inner Rounds 20..23
+                        "movdqa xmm0, xmm4",
+                        "paddd xmm0, [r9 + 80]",
+                        "sha256rnds2 xmm2, xmm1",
+                        "pshufd xmm0, xmm0, 0x0E",
+                        "sha256rnds2 xmm1, xmm2",
+                        "movdqa xmm7, xmm6",
+                        "palignr xmm7, xmm5, 4",
+                        "paddd xmm3, xmm7",
+                        "sha256msg2 xmm3, xmm6",
+                        "sha256msg1 xmm4, xmm5",
 
-                // Rounds 8..11
-                "movdqa xmm0, xmm5",
-                "paddd xmm0, [r9 + 32]",
-                "sha256rnds2 xmm2, xmm1",
-                "pshufd xmm0, xmm0, 0x0E",
-                "sha256rnds2 xmm1, xmm2",
-                "movdqa xmm7, xmm3",
-                "palignr xmm7, xmm6, 4",
-                "paddd xmm4, xmm7",
-                "sha256msg2 xmm4, xmm3",
-                "sha256msg1 xmm5, xmm6",
+                        // Inner Rounds 24..27
+                        "movdqa xmm0, xmm5",
+                        "paddd xmm0, [r9 + 96]",
+                        "sha256rnds2 xmm2, xmm1",
+                        "pshufd xmm0, xmm0, 0x0E",
+                        "sha256rnds2 xmm1, xmm2",
+                        "movdqa xmm7, xmm3",
+                        "palignr xmm7, xmm6, 4",
+                        "paddd xmm4, xmm7",
+                        "sha256msg2 xmm4, xmm3",
+                        "sha256msg1 xmm5, xmm6",
 
-                // Rounds 12..15
-                "movdqa xmm0, xmm6",
-                "paddd xmm0, [r9 + 48]",
-                "sha256rnds2 xmm2, xmm1",
-                "pshufd xmm0, xmm0, 0x0E",
-                "sha256rnds2 xmm1, xmm2",
-                "movdqa xmm7, xmm4",
-                "palignr xmm7, xmm3, 4",
-                "paddd xmm5, xmm7",
-                "sha256msg2 xmm5, xmm4",
-                "sha256msg1 xmm6, xmm3",
+                        // Inner Rounds 28..31
+                        "movdqa xmm0, xmm6",
+                        "paddd xmm0, [r9 + 112]",
+                        "sha256rnds2 xmm2, xmm1",
+                        "pshufd xmm0, xmm0, 0x0E",
+                        "sha256rnds2 xmm1, xmm2",
+                        "movdqa xmm7, xmm4",
+                        "palignr xmm7, xmm3, 4",
+                        "paddd xmm5, xmm7",
+                        "sha256msg2 xmm5, xmm4",
+                        "sha256msg1 xmm6, xmm3",
 
-                // Rounds 16..19
-                "movdqa xmm0, xmm3",
-                "paddd xmm0, [r9 + 64]",
-                "sha256rnds2 xmm2, xmm1",
-                "pshufd xmm0, xmm0, 0x0E",
-                "sha256rnds2 xmm1, xmm2",
-                "movdqa xmm7, xmm5",
-                "palignr xmm7, xmm4, 4",
-                "paddd xmm6, xmm7",
-                "sha256msg2 xmm6, xmm5",
-                "sha256msg1 xmm3, xmm4",
+                        // Inner Rounds 32..35
+                        "movdqa xmm0, xmm3",
+                        "paddd xmm0, [r9 + 128]",
+                        "sha256rnds2 xmm2, xmm1",
+                        "pshufd xmm0, xmm0, 0x0E",
+                        "sha256rnds2 xmm1, xmm2",
+                        "movdqa xmm7, xmm5",
+                        "palignr xmm7, xmm4, 4",
+                        "paddd xmm6, xmm7",
+                        "sha256msg2 xmm6, xmm5",
+                        "sha256msg1 xmm3, xmm4",
 
-                // Rounds 20..23
-                "movdqa xmm0, xmm4",
-                "paddd xmm0, [r9 + 80]",
-                "sha256rnds2 xmm2, xmm1",
-                "pshufd xmm0, xmm0, 0x0E",
-                "sha256rnds2 xmm1, xmm2",
-                "movdqa xmm7, xmm6",
-                "palignr xmm7, xmm5, 4",
-                "paddd xmm3, xmm7",
-                "sha256msg2 xmm3, xmm6",
-                "sha256msg1 xmm4, xmm5",
+                        // Inner Rounds 36..39
+                        "movdqa xmm0, xmm4",
+                        "paddd xmm0, [r9 + 144]",
+                        "sha256rnds2 xmm2, xmm1",
+                        "pshufd xmm0, xmm0, 0x0E",
+                        "sha256rnds2 xmm1, xmm2",
+                        "movdqa xmm7, xmm6",
+                        "palignr xmm7, xmm5, 4",
+                        "paddd xmm3, xmm7",
+                        "sha256msg2 xmm3, xmm6",
+                        "sha256msg1 xmm4, xmm5",
 
-                // Rounds 24..27
-                "movdqa xmm0, xmm5",
-                "paddd xmm0, [r9 + 96]",
-                "sha256rnds2 xmm2, xmm1",
-                "pshufd xmm0, xmm0, 0x0E",
-                "sha256rnds2 xmm1, xmm2",
-                "movdqa xmm7, xmm3",
-                "palignr xmm7, xmm6, 4",
-                "paddd xmm4, xmm7",
-                "sha256msg2 xmm4, xmm3",
-                "sha256msg1 xmm5, xmm6",
+                        // Inner Rounds 40..43
+                        "movdqa xmm0, xmm5",
+                        "paddd xmm0, [r9 + 160]",
+                        "sha256rnds2 xmm2, xmm1",
+                        "pshufd xmm0, xmm0, 0x0E",
+                        "sha256rnds2 xmm1, xmm2",
+                        "movdqa xmm7, xmm3",
+                        "palignr xmm7, xmm6, 4",
+                        "paddd xmm4, xmm7",
+                        "sha256msg2 xmm4, xmm3",
+                        "sha256msg1 xmm5, xmm6",
 
-                // Rounds 28..31
-                "movdqa xmm0, xmm6",
-                "paddd xmm0, [r9 + 112]",
-                "sha256rnds2 xmm2, xmm1",
-                "pshufd xmm0, xmm0, 0x0E",
-                "sha256rnds2 xmm1, xmm2",
-                "movdqa xmm7, xmm4",
-                "palignr xmm7, xmm3, 4",
-                "paddd xmm5, xmm7",
-                "sha256msg2 xmm5, xmm4",
-                "sha256msg1 xmm6, xmm3",
+                        // Inner Rounds 44..47
+                        "movdqa xmm0, xmm6",
+                        "paddd xmm0, [r9 + 176]",
+                        "sha256rnds2 xmm2, xmm1",
+                        "pshufd xmm0, xmm0, 0x0E",
+                        "sha256rnds2 xmm1, xmm2",
+                        "movdqa xmm7, xmm4",
+                        "palignr xmm7, xmm3, 4",
+                        "paddd xmm5, xmm7",
+                        "sha256msg2 xmm5, xmm4",
+                        "sha256msg1 xmm6, xmm3",
 
-                // Rounds 32..35
-                "movdqa xmm0, xmm3",
-                "paddd xmm0, [r9 + 128]",
-                "sha256rnds2 xmm2, xmm1",
-                "pshufd xmm0, xmm0, 0x0E",
-                "sha256rnds2 xmm1, xmm2",
-                "movdqa xmm7, xmm5",
-                "palignr xmm7, xmm4, 4",
-                "paddd xmm6, xmm7",
-                "sha256msg2 xmm6, xmm5",
-                "sha256msg1 xmm3, xmm4",
+                        // Inner Rounds 48..51
+                        "movdqa xmm0, xmm3",
+                        "paddd xmm0, [r9 + 192]",
+                        "sha256rnds2 xmm2, xmm1",
+                        "pshufd xmm0, xmm0, 0x0E",
+                        "sha256rnds2 xmm1, xmm2",
+                        "movdqa xmm7, xmm5",
+                        "palignr xmm7, xmm4, 4",
+                        "paddd xmm6, xmm7",
+                        "sha256msg2 xmm6, xmm5",
 
-                // Rounds 36..39
-                "movdqa xmm0, xmm4",
-                "paddd xmm0, [r9 + 144]",
-                "sha256rnds2 xmm2, xmm1",
-                "pshufd xmm0, xmm0, 0x0E",
-                "sha256rnds2 xmm1, xmm2",
-                "movdqa xmm7, xmm6",
-                "palignr xmm7, xmm5, 4",
-                "paddd xmm3, xmm7",
-                "sha256msg2 xmm3, xmm6",
-                "sha256msg1 xmm4, xmm5",
+                        // Inner Rounds 52..55
+                        "movdqa xmm0, xmm4",
+                        "paddd xmm0, [r9 + 208]",
+                        "sha256rnds2 xmm2, xmm1",
+                        "pshufd xmm0, xmm0, 0x0E",
+                        "sha256rnds2 xmm1, xmm2",
 
-                // Rounds 40..43
-                "movdqa xmm0, xmm5",
-                "paddd xmm0, [r9 + 160]",
-                "sha256rnds2 xmm2, xmm1",
-                "pshufd xmm0, xmm0, 0x0E",
-                "sha256rnds2 xmm1, xmm2",
-                "movdqa xmm7, xmm3",
-                "palignr xmm7, xmm6, 4",
-                "paddd xmm4, xmm7",
-                "sha256msg2 xmm4, xmm3",
-                "sha256msg1 xmm5, xmm6",
+                        // Inner Rounds 56..59
+                        "movdqa xmm0, xmm5",
+                        "paddd xmm0, [r9 + 224]",
+                        "sha256rnds2 xmm2, xmm1",
+                        "pshufd xmm0, xmm0, 0x0E",
+                        "sha256rnds2 xmm1, xmm2",
 
-                // Rounds 44..47
-                "movdqa xmm0, xmm6",
-                "paddd xmm0, [r9 + 176]",
-                "sha256rnds2 xmm2, xmm1",
-                "pshufd xmm0, xmm0, 0x0E",
-                "sha256rnds2 xmm1, xmm2",
-                "movdqa xmm7, xmm4",
-                "palignr xmm7, xmm3, 4",
-                "paddd xmm5, xmm7",
-                "sha256msg2 xmm5, xmm4",
-                "sha256msg1 xmm6, xmm3",
+                        // Inner Rounds 60..63
+                        "movdqa xmm0, xmm6",
+                        "paddd xmm0, [r9 + 240]",
+                        "sha256rnds2 xmm2, xmm1",
+                        "pshufd xmm0, xmm0, 0x0E",
+                        "sha256rnds2 xmm1, xmm2",
 
-                // Rounds 48..51
-                "movdqa xmm0, xmm3",
-                "paddd xmm0, [r9 + 192]",
-                "sha256rnds2 xmm2, xmm1",
-                "pshufd xmm0, xmm0, 0x0E",
-                "sha256rnds2 xmm1, xmm2",
-                "movdqa xmm7, xmm5",
-                "palignr xmm7, xmm4, 4",
-                "paddd xmm6, xmm7",
-                "sha256msg2 xmm6, xmm5",
+                        // Inner feed-forward state addition
+                        "paddd xmm1, xmm8",
+                        "paddd xmm2, xmm9",
 
-                // Rounds 52..55
-                "movdqa xmm0, xmm4",
-                "paddd xmm0, [r9 + 208]",
-                "sha256rnds2 xmm2, xmm1",
-                "pshufd xmm0, xmm0, 0x0E",
-                "sha256rnds2 xmm1, xmm2",
+                        "add rdx, 64",
+                        "dec rcx",
+                        "jnz 2b",
 
-                // Rounds 56..59
-                "movdqa xmm0, xmm5",
-                "paddd xmm0, [r9 + 224]",
-                "sha256rnds2 xmm2, xmm1",
-                "pshufd xmm0, xmm0, 0x0E",
-                "sha256rnds2 xmm1, xmm2",
+                        // Unpack inner state xmm1=[f,e,b,a], xmm2=[h,g,d,c] directly into
+                        // outer block MSG0=xmm3=[a,b,c,d], MSG1=xmm4=[e,f,g,h]
+                        "pshufd xmm1, xmm1, 0x1B",
+                        "pshufd xmm2, xmm2, 0xB1",
+                        "movdqa xmm3, xmm1",
+                        "pblendw xmm3, xmm2, 0xF0",
+                        "movdqa xmm4, xmm2",
+                        "palignr xmm4, xmm1, 8",
+                        "movdqa xmm5, [r11 + 0]",
+                        "movdqa xmm6, [r11 + 16]",
 
-                // Rounds 60..63
-                "movdqa xmm0, xmm6",
-                "paddd xmm0, [r9 + 240]",
-                "sha256rnds2 xmm2, xmm1",
-                "pshufd xmm0, xmm0, 0x0E",
-                "sha256rnds2 xmm1, xmm2",
+                        // Pack opad_state ([a,b,c,d], [e,f,g,h]) -> xmm1=[f,e,b,a], xmm2=[h,g,d,c]
+                        "movdqu xmm7, [rsi + 0]",
+                        "movdqu xmm2, [rsi + 16]",
+                        "pshufd xmm7, xmm7, 0xB1",
+                        "pshufd xmm2, xmm2, 0x1B",
+                        "movdqa xmm1, xmm7",
+                        "palignr xmm1, xmm2, 8",
+                        "pblendw xmm2, xmm7, 0xF0",
+                        "movdqa xmm8, xmm1",
+                        "movdqa xmm9, xmm2",
 
-                // Feed-forward state addition
-                "paddd xmm1, [r8 + 128]",
-                "paddd xmm2, [r8 + 144]",
+                        // Straight-line Outer Block (zero shared-subroutine branch misprediction)
+                        // Outer Rounds 0..3
+                        "movdqa xmm0, xmm3",
+                        "paddd xmm0, [r9 + 0]",
+                        "sha256rnds2 xmm2, xmm1",
+                        "pshufd xmm0, xmm0, 0x0E",
+                        "sha256rnds2 xmm1, xmm2",
+                        "sha256msg1 xmm3, xmm4",
 
-                "test eax, eax",
-                "jz 3b",
+                        // Outer Rounds 4..7
+                        "movdqa xmm0, xmm4",
+                        "paddd xmm0, [r9 + 16]",
+                        "sha256rnds2 xmm2, xmm1",
+                        "pshufd xmm0, xmm0, 0x0E",
+                        "sha256rnds2 xmm1, xmm2",
+                        "movdqa xmm7, xmm6",
+                        "palignr xmm7, xmm5, 4",
+                        "paddd xmm3, xmm7",
+                        "sha256msg2 xmm3, xmm6",
+                        "sha256msg1 xmm4, xmm5",
 
-                // Unpack outer digest into big-endian bytes in `out`
-                "pshufd xmm1, xmm1, 0x1B",
-                "pshufd xmm2, xmm2, 0xB1",
-                "movdqa xmm3, xmm1",
-                "pblendw xmm3, xmm2, 0xF0",
-                "movdqa xmm4, xmm2",
-                "palignr xmm4, xmm1, 8",
-                "movdqa xmm7, [r10]",
-                "pshufb xmm3, xmm7",
-                "pshufb xmm4, xmm7",
+                        // Outer Rounds 8..11
+                        "movdqa xmm0, xmm5",
+                        "paddd xmm0, [r9 + 32]",
+                        "sha256rnds2 xmm2, xmm1",
+                        "pshufd xmm0, xmm0, 0x0E",
+                        "sha256rnds2 xmm1, xmm2",
+                        "movdqa xmm7, xmm3",
+                        "palignr xmm7, xmm6, 4",
+                        "paddd xmm4, xmm7",
+                        "sha256msg2 xmm4, xmm3",
+                        "sha256msg1 xmm5, xmm6",
+
+                        // Outer Rounds 12..15
+                        "movdqa xmm0, xmm6",
+                        "paddd xmm0, [r9 + 48]",
+                        "sha256rnds2 xmm2, xmm1",
+                        "pshufd xmm0, xmm0, 0x0E",
+                        "sha256rnds2 xmm1, xmm2",
+                        "movdqa xmm7, xmm4",
+                        "palignr xmm7, xmm3, 4",
+                        "paddd xmm5, xmm7",
+                        "sha256msg2 xmm5, xmm4",
+                        "sha256msg1 xmm6, xmm3",
+
+                        // Outer Rounds 16..19
+                        "movdqa xmm0, xmm3",
+                        "paddd xmm0, [r9 + 64]",
+                        "sha256rnds2 xmm2, xmm1",
+                        "pshufd xmm0, xmm0, 0x0E",
+                        "sha256rnds2 xmm1, xmm2",
+                        "movdqa xmm7, xmm5",
+                        "palignr xmm7, xmm4, 4",
+                        "paddd xmm6, xmm7",
+                        "sha256msg2 xmm6, xmm5",
+                        "sha256msg1 xmm3, xmm4",
+
+                        // Outer Rounds 20..23
+                        "movdqa xmm0, xmm4",
+                        "paddd xmm0, [r9 + 80]",
+                        "sha256rnds2 xmm2, xmm1",
+                        "pshufd xmm0, xmm0, 0x0E",
+                        "sha256rnds2 xmm1, xmm2",
+                        "movdqa xmm7, xmm6",
+                        "palignr xmm7, xmm5, 4",
+                        "paddd xmm3, xmm7",
+                        "sha256msg2 xmm3, xmm6",
+                        "sha256msg1 xmm4, xmm5",
+
+                        // Outer Rounds 24..27
+                        "movdqa xmm0, xmm5",
+                        "paddd xmm0, [r9 + 96]",
+                        "sha256rnds2 xmm2, xmm1",
+                        "pshufd xmm0, xmm0, 0x0E",
+                        "sha256rnds2 xmm1, xmm2",
+                        "movdqa xmm7, xmm3",
+                        "palignr xmm7, xmm6, 4",
+                        "paddd xmm4, xmm7",
+                        "sha256msg2 xmm4, xmm3",
+                        "sha256msg1 xmm5, xmm6",
+
+                        // Outer Rounds 28..31
+                        "movdqa xmm0, xmm6",
+                        "paddd xmm0, [r9 + 112]",
+                        "sha256rnds2 xmm2, xmm1",
+                        "pshufd xmm0, xmm0, 0x0E",
+                        "sha256rnds2 xmm1, xmm2",
+                        "movdqa xmm7, xmm4",
+                        "palignr xmm7, xmm3, 4",
+                        "paddd xmm5, xmm7",
+                        "sha256msg2 xmm5, xmm4",
+                        "sha256msg1 xmm6, xmm3",
+
+                        // Outer Rounds 32..35
+                        "movdqa xmm0, xmm3",
+                        "paddd xmm0, [r9 + 128]",
+                        "sha256rnds2 xmm2, xmm1",
+                        "pshufd xmm0, xmm0, 0x0E",
+                        "sha256rnds2 xmm1, xmm2",
+                        "movdqa xmm7, xmm5",
+                        "palignr xmm7, xmm4, 4",
+                        "paddd xmm6, xmm7",
+                        "sha256msg2 xmm6, xmm5",
+                        "sha256msg1 xmm3, xmm4",
+
+                        // Outer Rounds 36..39
+                        "movdqa xmm0, xmm4",
+                        "paddd xmm0, [r9 + 144]",
+                        "sha256rnds2 xmm2, xmm1",
+                        "pshufd xmm0, xmm0, 0x0E",
+                        "sha256rnds2 xmm1, xmm2",
+                        "movdqa xmm7, xmm6",
+                        "palignr xmm7, xmm5, 4",
+                        "paddd xmm3, xmm7",
+                        "sha256msg2 xmm3, xmm6",
+                        "sha256msg1 xmm4, xmm5",
+
+                        // Outer Rounds 40..43
+                        "movdqa xmm0, xmm5",
+                        "paddd xmm0, [r9 + 160]",
+                        "sha256rnds2 xmm2, xmm1",
+                        "pshufd xmm0, xmm0, 0x0E",
+                        "sha256rnds2 xmm1, xmm2",
+                        "movdqa xmm7, xmm3",
+                        "palignr xmm7, xmm6, 4",
+                        "paddd xmm4, xmm7",
+                        "sha256msg2 xmm4, xmm3",
+                        "sha256msg1 xmm5, xmm6",
+
+                        // Outer Rounds 44..47
+                        "movdqa xmm0, xmm6",
+                        "paddd xmm0, [r9 + 176]",
+                        "sha256rnds2 xmm2, xmm1",
+                        "pshufd xmm0, xmm0, 0x0E",
+                        "sha256rnds2 xmm1, xmm2",
+                        "movdqa xmm7, xmm4",
+                        "palignr xmm7, xmm3, 4",
+                        "paddd xmm5, xmm7",
+                        "sha256msg2 xmm5, xmm4",
+                        "sha256msg1 xmm6, xmm3",
+
+                        // Outer Rounds 48..51
+                        "movdqa xmm0, xmm3",
+                        "paddd xmm0, [r9 + 192]",
+                        "sha256rnds2 xmm2, xmm1",
+                        "pshufd xmm0, xmm0, 0x0E",
+                        "sha256rnds2 xmm1, xmm2",
+                        "movdqa xmm7, xmm5",
+                        "palignr xmm7, xmm4, 4",
+                        "paddd xmm6, xmm7",
+                        "sha256msg2 xmm6, xmm5",
+
+                        // Outer Rounds 52..55
+                        "movdqa xmm0, xmm4",
+                        "paddd xmm0, [r9 + 208]",
+                        "sha256rnds2 xmm2, xmm1",
+                        "pshufd xmm0, xmm0, 0x0E",
+                        "sha256rnds2 xmm1, xmm2",
+
+                        // Outer Rounds 56..59
+                        "movdqa xmm0, xmm5",
+                        "paddd xmm0, [r9 + 224]",
+                        "sha256rnds2 xmm2, xmm1",
+                        "pshufd xmm0, xmm0, 0x0E",
+                        "sha256rnds2 xmm1, xmm2",
+
+                        // Outer Rounds 60..63
+                        "movdqa xmm0, xmm6",
+                        "paddd xmm0, [r9 + 240]",
+                        "sha256rnds2 xmm2, xmm1",
+                        "pshufd xmm0, xmm0, 0x0E",
+                        "sha256rnds2 xmm1, xmm2",
+
+                        // Outer feed-forward state addition
+                        "paddd xmm1, xmm8",
+                        "paddd xmm2, xmm9",
+
+                        // Unpack outer digest into big-endian bytes in `out`
+                        "pshufd xmm1, xmm1, 0x1B",
+                        "pshufd xmm2, xmm2, 0xB1",
+                        "movdqa xmm3, xmm1",
+                        "pblendw xmm3, xmm2, 0xF0",
+                        "movdqa xmm4, xmm2",
+                        "palignr xmm4, xmm1, 8",
+                        "pshufb xmm3, xmm10",
+                        "pshufb xmm4, xmm10",
                         "movdqu [r12 + 0], xmm3",
                         "movdqu [r12 + 16], xmm4",
 
@@ -489,7 +656,6 @@ pub mod sha256 {
                         in("r10") BSWAP_32_MASK.0.as_ptr(),
                         in("r11") OUTER_HMAC_TAIL.0.as_ptr(),
                         in("r12") out.as_mut_ptr(),
-                        out("eax") _,
                         options(nostack),
                     );
                 };
@@ -507,7 +673,10 @@ pub mod sha256 {
                  movdqu [r8 + 64], xmm4\n\
                  movdqu [r8 + 80], xmm5\n\
                  movdqu [r8 + 96], xmm6\n\
-                 movdqu [r8 + 112], xmm7",
+                 movdqu [r8 + 112], xmm7\n\
+                 movdqu [r8 + 128], xmm8\n\
+                 movdqu [r8 + 144], xmm9\n\
+                 movdqu [r8 + 160], xmm10",
                 "movdqu xmm0, [r8 + 0]\n\
                  movdqu xmm1, [r8 + 16]\n\
                  movdqu xmm2, [r8 + 32]\n\
@@ -515,7 +684,10 @@ pub mod sha256 {
                  movdqu xmm4, [r8 + 64]\n\
                  movdqu xmm5, [r8 + 80]\n\
                  movdqu xmm6, [r8 + 96]\n\
-                 movdqu xmm7, [r8 + 112]"
+                 movdqu xmm7, [r8 + 112]\n\
+                 movdqu xmm8, [r8 + 128]\n\
+                 movdqu xmm9, [r8 + 144]\n\
+                 movdqu xmm10, [r8 + 160]"
             );
         }
 
@@ -609,12 +781,12 @@ pub mod sha256 {
             }
         }
 
-        /// Internal RAII guard saving/restoring `xmm0..xmm7` (bare metal) and
+        /// Internal RAII guard saving/restoring `xmm0..xmm10` (bare metal) and
         /// `CR0.TS` once per SHA-NI batch on scope exit (including unwind).
         #[repr(C, align(16))]
         struct Cr0TsRestoreGuard {
             #[cfg(target_os = "none")]
-            xmm_save: core::mem::MaybeUninit<[u128; 8]>,
+            xmm_save: core::mem::MaybeUninit<[u128; 11]>,
             #[cfg(target_os = "none")]
             cr0_saved: u64,
         }
@@ -625,7 +797,7 @@ pub mod sha256 {
                 #[cfg(target_os = "none")]
                 {
                     // SAFETY: Interrupts remain disabled and CR0.TS == 0 until
-                    // restored below. Restoring `xmm0..xmm7` verbatim also erases
+                    // restored below. Restoring `xmm0..xmm10` verbatim also erases
                     // all SHA-NI key/chaining material from XMM registers.
                     unsafe {
                         core::arch::asm!(
@@ -637,6 +809,9 @@ pub mod sha256 {
                             "movdqu xmm5, [rax + 80]",
                             "movdqu xmm6, [rax + 96]",
                             "movdqu xmm7, [rax + 112]",
+                            "movdqu xmm8, [rax + 128]",
+                            "movdqu xmm9, [rax + 144]",
+                            "movdqu xmm10, [rax + 160]",
                             in("rax") self.xmm_save.as_ptr(),
                             options(nostack, preserves_flags),
                         );
@@ -654,8 +829,8 @@ pub mod sha256 {
                     }
                     // defense in depth: volatile-scrub saved user XMM stack buffer.
                     let p = self.xmm_save.as_mut_ptr().cast::<u64>();
-                    for i in 0..16 {
-                        // SAFETY: `xmm_save` is 128 bytes (16 u64s), 16-byte aligned.
+                    for i in 0..22 {
+                        // SAFETY: `xmm_save` is 176 bytes (22 u64s), 16-byte aligned.
                         unsafe { core::ptr::write_volatile(p.add(i), 0) };
                     }
                     core::sync::atomic::compiler_fence(Ordering::SeqCst);
@@ -737,7 +912,7 @@ pub mod sha256 {
             };
             #[cfg(target_os = "none")]
             // SAFETY: `CR0.TS == 0`, `CR0.EM == 0`, `CR4.OSFXSR == 1`, `IF == 0`,
-            // and `_cr0_guard.xmm_save` is 16-byte aligned for 128 bytes.
+            // and `_cr0_guard.xmm_save` is 16-byte aligned for 176 bytes.
             unsafe {
                 core::arch::asm!(
                     "movdqu [rax + 0], xmm0",
@@ -748,6 +923,9 @@ pub mod sha256 {
                     "movdqu [rax + 80], xmm5",
                     "movdqu [rax + 96], xmm6",
                     "movdqu [rax + 112], xmm7",
+                    "movdqu [rax + 128], xmm8",
+                    "movdqu [rax + 144], xmm9",
+                    "movdqu [rax + 160], xmm10",
                     in("rax") _cr0_guard.xmm_save.as_mut_ptr(),
                     options(nostack, preserves_flags),
                 );

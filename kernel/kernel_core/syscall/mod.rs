@@ -558,14 +558,17 @@ const TIER0_TAG: [u8; TIER0_TABLE_LEN] = {
     t[154] = 21; // modify_ldt(0|2)
                  // Tag 22..41: pure-argument validation rejects (non-EPERM/EACCES)
     t[151] = 22;
+    t[153] = 49; // vhangup (root + CAP_SYS_TTY_CONFIG -> EOPNOTSUPP)
     t[172] = 23;
     t[173] = 24;
     t[179] = 25;
     t[210] = 26;
     t[216] = 27;
     t[227] = 28;
+    t[298] = 47; // perf_event_open invalid flags / pid+cpu / null attr
     t[300] = 29;
     t[301] = 30;
+    t[320] = 50; // kexec_file_load (root + CAP_SYS_BOOT invalid flags / fd < 0)
     t[323] = 31;
     t[201] = 46; // time(NULL) -> realtime_ns / 1e9
     t[330] = 32;
@@ -581,6 +584,7 @@ const TIER0_TAG: [u8; TIER0_TABLE_LEN] = {
     t[447] = 41;
     t[448] = 42;
     t[453] = 43;
+    t[460] = 48; // lsm_set_self_attr invalid flags / attr / size
     t[472] = 44;
     t
 };
@@ -604,6 +608,8 @@ pub fn try_dispatch_tier0_leaf(
     _arg0: u64,
     _arg1: u64,
     _arg2: u64,
+    _arg3: u64,
+    _arg4: u64,
 ) -> Option<i64> {
     None
 }
@@ -616,7 +622,14 @@ pub fn try_dispatch_tier0_leaf(
 /// exact same cache line as `slow_event_seq`.
 #[cfg(not(feature = "kcov"))]
 #[inline(always)]
-pub fn try_dispatch_tier0_leaf(syscall_num: u64, arg0: u64, arg1: u64, arg2: u64) -> Option<i64> {
+pub fn try_dispatch_tier0_leaf(
+    syscall_num: u64,
+    arg0: u64,
+    arg1: u64,
+    arg2: u64,
+    arg3: u64,
+    arg4: u64,
+) -> Option<i64> {
     if (syscall_num as usize) >= TIER0_TABLE_LEN {
         return None;
     }
@@ -766,6 +779,8 @@ pub fn try_dispatch_tier0_leaf(syscall_num: u64, arg0: u64, arg1: u64, arg2: u64
         38 if ((arg2 as u32) & !(0x1000 | 0x100 | 0x800 | 0x8000)) != 0 => {
             SyscallError::EINVAL.as_i64()
         }
+        38 if arg3 == 0 => SyscallError::EFAULT.as_i64(),
+        38 if (arg4 as usize) < 32 || (arg4 as usize) > 4096 => SyscallError::EINVAL.as_i64(),
         39 if (arg0 as i32) < 0 => SyscallError::EBADF.as_i64(),
         40 if (arg1 as u32) != 0 => SyscallError::EINVAL.as_i64(),
         40 if (arg0 as i32) < 0 => SyscallError::EBADF.as_i64(),
@@ -788,6 +803,25 @@ pub fn try_dispatch_tier0_leaf(syscall_num: u64, arg0: u64, arg1: u64, arg2: u64
         44 if (arg0 as i32) < 0 => SyscallError::EBADF.as_i64(),
         45 if arg0 == 0 && arg1 == 0 && (arg2 as u32) == 1 => LANDLOCK_ABI_VERSION as i64,
         46 if arg0 == 0 => (crate::time::realtime_ns() / 1_000_000_000) as i64,
+        47 if (arg4 & !0x0f) != 0 || ((arg1 as i32) == -1 && (arg2 as i32) == -1) => {
+            SyscallError::EINVAL.as_i64()
+        }
+        47 if arg0 == 0 => SyscallError::EFAULT.as_i64(),
+        48 if (arg3 as u32) != 0 => SyscallError::EINVAL.as_i64(),
+        48 if !(100..=105).contains(&(arg0 as u32)) => SyscallError::EOPNOTSUPP.as_i64(),
+        48 if (arg2 as usize) < 32 => SyscallError::EINVAL.as_i64(),
+        49 if slot.is_root_user_ns() && (slot.caps().0 & (1u64 << 26)) != 0 => {
+            SyscallError::EOPNOTSUPP.as_i64()
+        }
+        50 if slot.is_root_user_ns() && (slot.caps().0 & (1u64 << 22)) != 0 => {
+            if ((arg4 as usize) & !0x7) != 0 {
+                SyscallError::EINVAL.as_i64()
+            } else if (arg0 as i32) < 0 {
+                SyscallError::EBADF.as_i64()
+            } else {
+                return None;
+            }
+        }
         _ => return None,
     };
     // Post-check: `IF=0` on bare-metal Tier-0 prevents local IRQ interleaving;
@@ -4454,22 +4488,44 @@ fn try_dispatch_tier1_leaf(
                 arg2 as *mut ITimerVal,
             )
         }
-        128 if arg2 != 0 => {
+        128 if arg2 != 0 && (arg3 as usize) == LINUX_KERNEL_SIGSET_SIZE && arg0 != 0 => {
             let mut ts = [0u8; 16];
-            if crate::usercopy::copy_from_user_safe(&mut ts, arg2 as *const u8).is_err() {
+            if crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut ts, arg2 as *const u8)
+                .is_err()
+            {
                 Err(SyscallError::EFAULT)
             } else {
                 let sec = i64::from_ne_bytes(ts[0..8].try_into().unwrap());
                 let nsec = i64::from_ne_bytes(ts[8..16].try_into().unwrap());
                 if sec == 0 && nsec == 0 {
-                    match sys_rt_sigtimedwait_poll_fast(
-                        pid,
-                        arg0 as *const u8,
-                        arg1 as *mut u8,
-                        arg3 as usize,
-                    ) {
-                        Some(r) => r,
-                        None => return None,
+                    let sigsetsize = arg3 as usize;
+                    let uthese = arg0 as *const u8;
+                    let uinfo = arg1 as *mut u8;
+                    if !uinfo.is_null() && validate_user_ptr_mut(uinfo, 128).is_err() {
+                        Err(SyscallError::EFAULT)
+                    } else {
+                        let mut mask_bytes = [0u8; LINUX_KERNEL_SIGSET_SIZE];
+                        if crate::usercopy::copy_from_user_safe_on_cpu(
+                            cpu,
+                            pid,
+                            &mut mask_bytes,
+                            uthese,
+                        )
+                        .is_err()
+                        {
+                            Err(SyscallError::EFAULT)
+                        } else if slot.blocked_sig_seq() == crate::process::blocked_signal_seq()
+                            && slot.verify_seqlock()
+                        {
+                            // No pending signals (not even blocked ones) in the system since
+                            // the slot was populated: zero-lock EAGAIN fast path.
+                            Err(SyscallError::EAGAIN)
+                        } else {
+                            match sys_rt_sigtimedwait_poll_fast(pid, uthese, uinfo, sigsetsize) {
+                                Some(r) => r,
+                                None => return None,
+                            }
+                        }
                     }
                 } else {
                     return None;
@@ -5113,7 +5169,14 @@ fn try_dispatch_tier1_leaf(
             }
             let r = if (arg0 as i32) > 0 && (arg0 as u64) == ns_tgid && arg2 != 0 {
                 let mut raw = [0u8; 128];
-                if copy_from_user(&mut raw, arg2 as *const u8).is_err() {
+                if crate::usercopy::copy_from_user_safe_on_cpu(
+                    cpu,
+                    pid,
+                    &mut raw,
+                    arg2 as *const u8,
+                )
+                .is_err()
+                {
                     Err(SyscallError::EFAULT)
                 } else {
                     Ok(0)
@@ -5141,7 +5204,14 @@ fn try_dispatch_tier1_leaf(
                 && arg3 != 0
             {
                 let mut raw = [0u8; 128];
-                if copy_from_user(&mut raw, arg3 as *const u8).is_err() {
+                if crate::usercopy::copy_from_user_safe_on_cpu(
+                    cpu,
+                    pid,
+                    &mut raw,
+                    arg3 as *const u8,
+                )
+                .is_err()
+                {
                     Err(SyscallError::EFAULT)
                 } else {
                     Ok(0)
@@ -5202,7 +5272,7 @@ fn try_dispatch_tier1_leaf(
                 }
             }
         }
-        164 => sys_settimeofday(arg0 as *const TimeVal, arg1 as *const u8),
+        164 => sys_settimeofday_on_cpu(cpu, pid, arg0 as *const TimeVal, arg1 as *const u8),
         167 => {
             let (cap_eff, _, _) = slot.caps();
             let root_ns = slot.is_root_user_ns();
@@ -5242,7 +5312,7 @@ fn try_dispatch_tier1_leaf(
         172 => sys_iopl(arg0 as u32),
         173 => sys_ioperm(arg0 as usize, arg1 as usize, arg2 as i32),
         179 => sys_quotactl(arg0 as u32, arg1 as *const u8, arg2 as u32, arg3 as *mut u8),
-        227 => sys_clock_settime(arg0 as i32, arg1 as *const TimeSpec),
+        227 => sys_clock_settime_on_cpu(cpu, pid, arg0 as i32, arg1 as *const TimeSpec),
         246 => {
             let (cap_eff, _, _) = slot.caps();
             let root_ns = slot.is_root_user_ns();
@@ -5512,7 +5582,7 @@ pub fn syscall_dispatcher(
     // KCOV builds must traverse the full syscall handlers so `coverage::trace_pc`
     // hooks (e.g. `sys_getpid_fast` edges 1110..1112) remain observable.
     #[cfg(not(feature = "kcov"))]
-    if let Some(ret) = try_dispatch_tier0_leaf(syscall_num, arg0, arg1, arg2) {
+    if let Some(ret) = try_dispatch_tier0_leaf(syscall_num, arg0, arg1, arg2, arg3, arg4) {
         return ret;
     }
 
@@ -5977,12 +6047,13 @@ fn syscall_dispatcher_full(
                 arg2 as *mut i32,
                 arg3 as *mut i32,
                 arg4,
+                entry_proc.as_ref(),
             ),
             Sc::Exit => sys_exit(arg0 as i32),
             Sc::ExitGroup => sys_exit_group(arg0 as i32),
             // vfork(58) routed through sys_clone(CLONE_VFORK | CLONE_VM | SIGCHLD)
             // satisfying M2-1 invariant (b) (shared MmState, zero independent fork charge).
-            Sc::Vfork => sys_vfork(),
+            Sc::Vfork => sys_vfork(entry_proc.as_ref()),
             Sc::Fork => sys_fork(entry_proc.as_ref()),
             // execve is now REAL path-based exec(pathname, argv, envp).
             // arg0 is a pathname pointer (NOT a raw ELF image) — the confused-deputy
@@ -6090,8 +6161,10 @@ fn syscall_dispatcher_full(
                 arg3 as usize,
             ),
             Sc::RtSigqueueinfo => sys_rt_sigqueueinfo(arg0 as i32, arg1 as i32, arg2 as *const u8),
-            Sc::RtSigsuspend => sys_rt_sigsuspend(arg0 as *const u8, arg1 as usize),
-            Sc::Pause => sys_pause(),
+            Sc::RtSigsuspend => {
+                sys_rt_sigsuspend(arg0 as *const u8, arg1 as usize, entry_proc.as_ref())
+            }
+            Sc::Pause => sys_pause(entry_proc.as_ref()),
             Sc::Sigaltstack => sys_sigaltstack(
                 arg0 as *const u8,
                 arg1 as *mut u8,
@@ -7124,7 +7197,7 @@ fn syscall_dispatcher_full(
             Sc::MemfdCreate => sys_memfd_create(arg0 as *const u8, arg1 as u32),
             Sc::Membarrier => sys_membarrier(arg0 as i32, arg1 as u32, arg2 as i32),
             Sc::Rseq => sys_rseq(arg0, arg1 as u32, arg2 as i32, arg3 as u32),
-            Sc::Clone3 => sys_clone3(arg0 as *const u8, arg1 as usize),
+            Sc::Clone3 => sys_clone3(arg0 as *const u8, arg1 as usize, entry_proc.as_ref()),
 
             // Memory management
             Sc::Mremap => sys_mremap(
@@ -7226,17 +7299,32 @@ fn audit_syscall_exit(
             syscall_num,
             24 | 39 | 102 | 104 | 107 | 108 | 110 | 111 | 112 | 186
         );
-        let _ = audit::emit_syscall_fast(
-            syscall_num,
-            args,
-            zero_arg,
-            outcome,
-            errno,
-            audit_pid as u32,
-            audit_creds.euid,
-            audit_creds.egid,
-            crate::time::get_ticks(),
-        );
+        if let Some(cpu) = cpu_local::try_current_cpu_id_gs_fast() {
+            let _ = audit::emit_syscall_fast_on_cpu(
+                cpu,
+                syscall_num,
+                args,
+                zero_arg,
+                outcome,
+                errno,
+                audit_pid as u32,
+                audit_creds.euid,
+                audit_creds.egid,
+                crate::time::get_ticks(),
+            );
+        } else {
+            let _ = audit::emit_syscall_fast(
+                syscall_num,
+                args,
+                zero_arg,
+                outcome,
+                errno,
+                audit_pid as u32,
+                audit_creds.euid,
+                audit_creds.egid,
+                crate::time::get_ticks(),
+            );
+        }
     }
 
     // LSM hook: notify security policy of syscall exit
