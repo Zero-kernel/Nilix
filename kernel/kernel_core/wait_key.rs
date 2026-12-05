@@ -71,6 +71,10 @@ pub enum WaitKey {
     Fanotify(u64),
     /// POSIX message queue readiness (keyed by `PosixMq::id`).
     PosixMq(u64),
+    /// PTY master endpoint readiness (keyed by unique `PtyPair::generation`).
+    PtyMaster(u64),
+    /// PTY slave endpoint readiness (keyed by unique `PtyPair::generation`).
+    PtySlave(u64),
     /// Physical console / stdin input readiness.
     ConsoleStdin,
     /// Physical console / stdout-stderr output identity (always writable).
@@ -96,6 +100,8 @@ impl WaitKey {
             Self::Inotify(id) => (13, id),
             Self::Fanotify(id) => (14, id),
             Self::PosixMq(id) => (15, id),
+            Self::PtyMaster(id) => (17, id),
+            Self::PtySlave(id) => (18, id),
             Self::ConsoleStdin => (5, 0),
             Self::ConsoleOut => (6, 0),
         };

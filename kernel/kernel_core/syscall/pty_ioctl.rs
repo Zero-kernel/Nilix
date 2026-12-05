@@ -1,0 +1,291 @@
+//! Syscall `ioctl(2)` dispatcher for pseudo-terminal (PTY) master and slave FDs.
+
+use super::*;
+use crate::pty::{
+    self, WinSize, FIONREAD, TCFLSH, TCGETS, TCSETS, TCSETSF, TCSETSW, TIOCGPGRP, TIOCGPTLCK,
+    TIOCGPTN, TIOCGSID, TIOCGWINSZ, TIOCNOTTY, TIOCSCTTY, TIOCSPGRP, TIOCSPTLCK, TIOCSWINSZ,
+};
+
+/// Resolve a PTY endpoint reference under ONE `Process` lock without cloning
+/// any `Arc<PtyPair>`, returning `None` for non-PTY file descriptors.
+fn lookup_pty_endpoint(fd: i32) -> Result<Option<pty::PtyEndpointRef>, SyscallError> {
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    crate::process::with_process_ref(pid, |process_arc| {
+        let proc = process_arc.lock();
+        let descriptor = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+        Ok(descriptor.pty_endpoint())
+    })
+    .ok_or(SyscallError::ESRCH)?
+}
+
+/// Dispatch PTY/TTY `ioctl(2)` commands on a PTY master or slave descriptor.
+/// Returns `None` if `fd` is not a PTY descriptor (so `sys_ioctl` falls through
+/// to console TTY / generic handling).
+pub(super) fn try_pty_ioctl(fd: i32, cmd: u64, arg: u64) -> Option<SyscallResult> {
+    let ep = match lookup_pty_endpoint(fd) {
+        Ok(Some(ep)) => ep,
+        Ok(None) => return None,
+        Err(err) => return Some(Err(err)),
+    };
+
+    Some(dispatch_pty_ioctl(ep, cmd, arg))
+}
+
+fn dispatch_pty_ioctl(ep: pty::PtyEndpointRef, cmd: u64, arg: u64) -> SyscallResult {
+    // Linux `ioctl(2)` takes `unsigned int cmd`; musl's `int ioctl(int, int, ...)`
+    // sign-extends `_IOR`/`_IOWR` commands (bit 31 set, e.g. `TIOCGPTN`).
+    let cmd = (cmd as u32) as u64;
+    let pair = pty::get_pty_by_generation(ep.generation).ok_or(SyscallError::EIO)?;
+
+    match cmd {
+        TIOCGPTN => {
+            if !ep.is_master {
+                return Err(SyscallError::ENOTTY);
+            }
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let ptn = pair.index();
+            copy_to_user(arg as *mut u8, &ptn.to_ne_bytes())?;
+            Ok(0)
+        }
+        TIOCSPTLCK => {
+            if !ep.is_master {
+                return Err(SyscallError::EINVAL);
+            }
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let mut raw = [0u8; 4];
+            copy_from_user(&mut raw, arg as *const u8)?;
+            let locked = i32::from_ne_bytes(raw) != 0;
+            pair.set_locked(locked);
+            Ok(0)
+        }
+        TIOCGPTLCK => {
+            if !ep.is_master {
+                return Err(SyscallError::EINVAL);
+            }
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let locked: i32 = if pair.is_locked() { 1 } else { 0 };
+            copy_to_user(arg as *mut u8, &locked.to_ne_bytes())?;
+            Ok(0)
+        }
+        TCGETS => {
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let termios = pair.get_termios_bytes();
+            copy_to_user(arg as *mut u8, &termios)?;
+            Ok(0)
+        }
+        TCSETS | TCSETSW | TCSETSF => {
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let mut termios_buf = [0u8; crate::tty::TERMIOS_SIZE];
+            copy_from_user(&mut termios_buf, arg as *const u8)?;
+            pair.set_termios_bytes(&termios_buf, cmd == TCSETSF);
+            Ok(0)
+        }
+        TCFLSH => {
+            pair.flush_queues(arg)?;
+            Ok(0)
+        }
+        TIOCGWINSZ => {
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let ws_bytes = pair.get_winsize().to_bytes();
+            copy_to_user(arg as *mut u8, &ws_bytes)?;
+            Ok(0)
+        }
+        TIOCSWINSZ => {
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let mut ws_buf = [0u8; 8];
+            copy_from_user(&mut ws_buf, arg as *const u8)?;
+            let next = WinSize::from_bytes(&ws_buf);
+            pair.set_winsize(next);
+            Ok(0)
+        }
+        FIONREAD => {
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let avail = pair.readable_bytes(ep.is_master).min(i32::MAX as usize) as i32;
+            copy_to_user(arg as *mut u8, &avail.to_ne_bytes())?;
+            Ok(0)
+        }
+        TIOCSCTTY => {
+            if ep.is_master {
+                return Err(SyscallError::EPERM);
+            }
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+            let (tgid, sid, pgid, ctty_raw) = {
+                let p = proc_arc.lock();
+                (
+                    p.tgid,
+                    p.thread_group.sid(),
+                    p.thread_group.pgid(),
+                    p.thread_group.ctty_raw(),
+                )
+            };
+            if tgid != sid {
+                return Err(SyscallError::EPERM);
+            }
+            if ctty_raw == ep.generation && pair.session_sid() == Some(sid) {
+                return Ok(0);
+            }
+            if ctty_raw != 0 {
+                return Err(SyscallError::EPERM);
+            }
+            let steal = arg == 1;
+            let privileged = super::ns::caller_has_root_ns_admin();
+            let displaced_sid = pair.attach_session(sid, pgid, steal, privileged)?;
+            // Clear displaced session's ctty before checking our own CAS so a steal
+            // rollback never leaves the displaced session wedged with stale ctty.
+            if let Some(old_sid) = displaced_sid {
+                crate::process::clear_session_ctty(old_sid, ep.generation);
+            }
+            let claim = proc_arc
+                .lock()
+                .thread_group
+                .try_claim_ctty_pty(ep.generation);
+            match claim {
+                Ok(()) => Ok(0),
+                Err(existing) if existing == ep.generation => Ok(0),
+                Err(_) => {
+                    // Another thread in this session leader bound a DIFFERENT ctty concurrently.
+                    let _ = pair.detach_session(sid);
+                    Err(SyscallError::EPERM)
+                }
+            }
+        }
+        TIOCNOTTY => {
+            if ep.is_master {
+                return Err(SyscallError::ENOTTY);
+            }
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+            let (tgid, sid, ctty_pty) = {
+                let p = proc_arc.lock();
+                (p.tgid, p.thread_group.sid(), p.thread_group.ctty_pty_gen())
+            };
+            if ctty_pty != Some(ep.generation) || pair.session_sid() != Some(sid) {
+                return Err(SyscallError::ENOTTY);
+            }
+            proc_arc
+                .lock()
+                .thread_group
+                .clear_ctty_if_matches(ep.generation);
+            if tgid == sid {
+                let old_fg = pair.detach_session(sid);
+                crate::process::clear_session_ctty(sid, ep.generation);
+                if let Some(old_fg) = old_fg {
+                    crate::tty::deliver_signal_to_pgid(old_fg, crate::signal::Signal::SIGHUP);
+                    crate::tty::deliver_signal_to_pgid(old_fg, crate::signal::Signal::SIGCONT);
+                }
+            }
+            Ok(0)
+        }
+        TIOCGPGRP => {
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+            let (sid, ctty_pty, owning_ns) = {
+                let p = proc_arc.lock();
+                (
+                    p.thread_group.sid(),
+                    p.thread_group.ctty_pty_gen(),
+                    crate::pid_namespace::owning_namespace(&p.pid_ns_chain),
+                )
+            };
+            let (tty_sid, fg_global) = pair.fg_pgid();
+            if ep.is_master {
+                if tty_sid.is_none() {
+                    return Err(SyscallError::ENOTTY);
+                }
+            } else if ctty_pty != Some(ep.generation) || tty_sid != Some(sid) {
+                return Err(SyscallError::ENOTTY);
+            }
+            let fg_view = match owning_ns {
+                Some(ns) => ns.lookup_ns_pid(fg_global).unwrap_or(0) as i32,
+                None => fg_global as i32,
+            };
+            copy_to_user(arg as *mut u8, &fg_view.to_ne_bytes())?;
+            Ok(0)
+        }
+        TIOCSPGRP => {
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            if ep.is_master {
+                return Err(SyscallError::ENOTTY);
+            }
+            let mut raw = [0u8; 4];
+            copy_from_user(&mut raw, arg as *const u8)?;
+            let req_pgid = i32::from_ne_bytes(raw);
+            if req_pgid <= 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+            let (sid, ctty_pty, owning_ns) = {
+                let p = proc_arc.lock();
+                (
+                    p.thread_group.sid(),
+                    p.thread_group.ctty_pty_gen(),
+                    crate::pid_namespace::owning_namespace(&p.pid_ns_chain),
+                )
+            };
+            if ctty_pty != Some(ep.generation) || pair.session_sid() != Some(sid) {
+                return Err(SyscallError::ENOTTY);
+            }
+            let target_global_pgid = match owning_ns {
+                Some(ns) => {
+                    crate::pid_namespace::resolve_pid_in_namespace(&ns, req_pgid as ProcessId)
+                        .ok_or(SyscallError::EPERM)?
+                }
+                None => req_pgid as ProcessId,
+            };
+            if !crate::process::pgid_exists_in_session(target_global_pgid, sid) {
+                return Err(SyscallError::EPERM);
+            }
+            pair.set_fg_pgid(sid, target_global_pgid)?;
+            Ok(0)
+        }
+        TIOCGSID => {
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+            let (sid, ctty_pty, owning_ns) = {
+                let p = proc_arc.lock();
+                (
+                    p.thread_group.sid(),
+                    p.thread_group.ctty_pty_gen(),
+                    crate::pid_namespace::owning_namespace(&p.pid_ns_chain),
+                )
+            };
+            let tty_sid = pair.session_sid().ok_or(SyscallError::ENOTTY)?;
+            if !ep.is_master && (ctty_pty != Some(ep.generation) || tty_sid != sid) {
+                return Err(SyscallError::ENOTTY);
+            }
+            let view_sid = match owning_ns {
+                Some(ns) => ns.lookup_ns_pid(tty_sid).unwrap_or(0) as i32,
+                None => tty_sid as i32,
+            };
+            copy_to_user(arg as *mut u8, &view_sid.to_ne_bytes())?;
+            Ok(0)
+        }
+        _ => Err(SyscallError::ENOTTY),
+    }
+}

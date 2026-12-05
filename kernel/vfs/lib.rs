@@ -86,6 +86,7 @@ mod allocation_probe;
 pub mod cgroupfs;
 mod context;
 pub mod devfs;
+pub mod devpts;
 pub mod ext2;
 pub mod flock;
 mod identity;
@@ -104,6 +105,7 @@ pub mod xattr;
 // Re-exports for convenience
 pub use cgroupfs::CgroupFs;
 pub use devfs::DevFs;
+pub use devpts::DevPtsFs;
 pub use ext2::{Ext2Fs, Ext2Inode};
 pub use initramfs::Initramfs;
 pub use manager::{

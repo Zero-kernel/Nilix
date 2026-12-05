@@ -1,0 +1,2139 @@
+//! Pseudo-Terminal (PTY) Subsystem & `N_TTY` Line Discipline.
+//!
+//! Provides POSIX/Linux-compatible PTY pairs (`/dev/ptmx` master cloning device +
+//! `devpts` slave nodes `/dev/pts/<N>`) backed by a bounded, heap-accounted
+//! registry and a full `N_TTY` line discipline.
+//!
+//! # Lock Ordering & Safety Invariants
+//! - Canonical lock hierarchy: `PTY_REGISTRY -> PtyPair::inner` (never reversed).
+//!   Neither lock is EVER held while acquiring `PROCESS_TABLE`, `Process`,
+//!   `WaitQueue`, `wait_key`, `epoll`, `send_signal_kernel`, or executing
+//!   usercopy callbacks.
+//! - Every PTY pair receives a unique monotonic `generation` ID (`>= 2`) via
+//!   checked `fetch_update`, preventing `WaitKey`, `epoll`, and controlling
+//!   terminal (`ThreadGroup::ctty`) ABA across recycled slot indices.
+//! - Heap memory for `PtyPair` and its three ring/edit buffers is admitted
+//!   under `HeapClass::Vfs` before publication and released on drop.
+
+use crate::poll::PollStatus;
+use crate::process::ProcessId;
+use crate::signal::Signal;
+use crate::syscall::SyscallError;
+use crate::tty::{
+    ConsoleTermios, ECHO, ECHOE, ECHOK, ICANON, ICRNL, ISIG, ONLCR, OPOST, TERMIOS_SIZE, VEOF,
+    VERASE, VINTR, VKILL, VMIN, VQUIT, VSUSP, VTIME,
+};
+use crate::wait_key::{self, WaitKey};
+use alloc::boxed::Box;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use mm::{arc_charge_bytes, try_reserve_heap, vec_charge_bytes, HeapCharge, HeapClass};
+use spin::Mutex;
+
+// ============================================================================
+// Constants & POSIX / Linux ABI Definitions
+// ============================================================================
+
+/// Maximum number of simultaneously active PTY pairs.
+pub const MAX_PTYS: usize = 64;
+
+/// Capacity (bytes) of each PTY queue (slave input, canonical edit, master input).
+pub const PTY_QUEUE_CAP: usize = 4096;
+
+/// Maximum number of committed canonical lines / EOF delimiters queued at once.
+const CANON_CHUNKS_CAP: usize = 128;
+
+/// Linux character device major for `/dev/pts/<N>` slave nodes (`UNIX98_PTY_SLAVE_MAJOR`).
+pub const DEVPTS_MAJOR: u32 = 136;
+
+/// Linux character device major/minor for `/dev/ptmx` (`TTYAUX_MAJOR`, minor 2).
+pub const PTMX_MAJOR: u32 = 5;
+pub const PTMX_MINOR: u32 = 2;
+
+// Additional Linux `c_iflag` bits
+pub const INLCR: u32 = 0x0040;
+pub const IGNCR: u32 = 0x0080;
+pub const IXON: u32 = 0x0400;
+
+// Additional Linux `c_oflag` bits
+pub const OCRNL: u32 = 0x0008;
+
+// Additional Linux `c_lflag` bits
+pub const ECHONL: u32 = 0x0040;
+pub const NOFLSH: u32 = 0x0080;
+pub const TOSTOP: u32 = 0x0100;
+pub const ECHOCTL: u32 = 0x0200;
+
+// Additional `c_cc` index
+pub const VEOL: usize = 11;
+
+// Linux x86_64 terminal / PTY ioctl command codes
+pub const TCGETS: u64 = 0x5401;
+pub const TCSETS: u64 = 0x5402;
+pub const TCSETSW: u64 = 0x5403;
+pub const TCSETSF: u64 = 0x5404;
+pub const TCFLSH: u64 = 0x540B;
+pub const TIOCSCTTY: u64 = 0x540E;
+pub const TIOCGPGRP: u64 = 0x540F;
+pub const TIOCSPGRP: u64 = 0x5410;
+pub const TIOCGWINSZ: u64 = 0x5413;
+pub const TIOCSWINSZ: u64 = 0x5414;
+pub const FIONREAD: u64 = 0x541B;
+pub const TIOCNOTTY: u64 = 0x5422;
+pub const TIOCGSID: u64 = 0x5429;
+pub const TIOCGPTN: u64 = 0x8004_5430;
+pub const TIOCSPTLCK: u64 = 0x4004_5431;
+pub const TIOCGPTLCK: u64 = 0x8004_5439;
+
+// `TCFLSH` selector arguments
+pub const TCIFLUSH: u64 = 0;
+pub const TCOFLUSH: u64 = 1;
+pub const TCIOFLUSH: u64 = 2;
+
+/// Linux `struct winsize` (8 bytes, deterministic field serialization).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WinSize {
+    pub ws_row: u16,
+    pub ws_col: u16,
+    pub ws_xpixel: u16,
+    pub ws_ypixel: u16,
+}
+
+impl WinSize {
+    pub const DEFAULT: Self = Self {
+        ws_row: 24,
+        ws_col: 80,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+
+    pub fn to_bytes(self) -> [u8; 8] {
+        let mut out = [0u8; 8];
+        out[0..2].copy_from_slice(&self.ws_row.to_ne_bytes());
+        out[2..4].copy_from_slice(&self.ws_col.to_ne_bytes());
+        out[4..6].copy_from_slice(&self.ws_xpixel.to_ne_bytes());
+        out[6..8].copy_from_slice(&self.ws_ypixel.to_ne_bytes());
+        out
+    }
+
+    pub fn from_bytes(raw: &[u8; 8]) -> Self {
+        Self {
+            ws_row: u16::from_ne_bytes([raw[0], raw[1]]),
+            ws_col: u16::from_ne_bytes([raw[2], raw[3]]),
+            ws_xpixel: u16::from_ne_bytes([raw[4], raw[5]]),
+            ws_ypixel: u16::from_ne_bytes([raw[6], raw[7]]),
+        }
+    }
+}
+
+/// Lightweight Copy handle identifying a PTY endpoint without holding an `Arc`.
+/// Returned from `FileOps::pty_endpoint()` under a `Process` lock so callers
+/// resolve `Arc<PtyPair>` strictly outside the `Process` lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PtyEndpointRef {
+    pub index: u32,
+    pub generation: u64,
+    pub is_master: bool,
+}
+
+/// Metadata snapshot for a live PTY slave node in `devpts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PtySlaveInfo {
+    pub index: u32,
+    pub generation: u64,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+// ============================================================================
+// Heap-Backed Fixed-Capacity Byte Ring Buffer
+// ============================================================================
+
+fn try_alloc_zeroed_buffer(len: usize) -> Result<Box<[u8]>, SyscallError> {
+    let mut vec = Vec::<u8>::new();
+    vec.try_reserve_exact(len)
+        .map_err(|_| SyscallError::ENOMEM)?;
+    vec.resize(len, 0);
+    Ok(vec.into_boxed_slice())
+}
+
+struct ByteRing {
+    buf: Box<[u8]>,
+    head: usize,
+    len: usize,
+}
+
+impl ByteRing {
+    fn try_new(cap: usize) -> Result<Self, SyscallError> {
+        Ok(Self {
+            buf: try_alloc_zeroed_buffer(cap)?,
+            head: 0,
+            len: 0,
+        })
+    }
+
+    #[inline]
+    fn cap(&self) -> usize {
+        self.buf.len()
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn is_full(&self) -> bool {
+        self.len >= self.buf.len()
+    }
+
+    #[inline]
+    fn available(&self) -> usize {
+        self.buf.len().saturating_sub(self.len)
+    }
+
+    fn clear(&mut self) {
+        self.head = 0;
+        self.len = 0;
+    }
+
+    fn push(&mut self, byte: u8) -> bool {
+        if self.len >= self.buf.len() {
+            return false;
+        }
+        let idx = (self.head + self.len) % self.buf.len();
+        self.buf[idx] = byte;
+        self.len += 1;
+        true
+    }
+
+    fn pop_into(&mut self, dst: &mut [u8], max_bytes: usize) -> usize {
+        let take = self.len.min(dst.len()).min(max_bytes);
+        if take == 0 {
+            return 0;
+        }
+        let cap = self.buf.len();
+        let first = take.min(cap - self.head);
+        dst[..first].copy_from_slice(&self.buf[self.head..self.head + first]);
+        if take > first {
+            let rem = take - first;
+            dst[first..take].copy_from_slice(&self.buf[..rem]);
+        }
+        self.head = (self.head + take) % cap;
+        self.len -= take;
+        if self.len == 0 {
+            self.head = 0;
+        }
+        take
+    }
+
+    /// Push bytes back to the front of the ring (used for lossless `EFAULT` rollback).
+    /// Returns the exact number of bytes restored (bounded by remaining ring capacity).
+    fn push_front_slice(&mut self, data: &[u8]) -> usize {
+        let cap = self.buf.len();
+        let mut restored = 0usize;
+        for &byte in data.iter().rev() {
+            if self.len >= cap {
+                break;
+            }
+            self.head = if self.head == 0 {
+                cap - 1
+            } else {
+                self.head - 1
+            };
+            self.buf[self.head] = byte;
+            self.len += 1;
+            restored += 1;
+        }
+        restored
+    }
+}
+
+/// Fixed-capacity ring of committed canonical chunk lengths.
+/// A value of `0` represents a zero-byte `VEOF` delimiter; a positive value `n`
+/// represents `n` contiguous bytes at the front of `slave_rx`.
+struct CanonChunkRing {
+    chunks: [u16; CANON_CHUNKS_CAP],
+    head: usize,
+    len: usize,
+}
+
+impl CanonChunkRing {
+    const fn new() -> Self {
+        Self {
+            chunks: [0u16; CANON_CHUNKS_CAP],
+            head: 0,
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn is_full(&self) -> bool {
+        self.len >= CANON_CHUNKS_CAP
+    }
+
+    fn clear(&mut self) {
+        self.head = 0;
+        self.len = 0;
+    }
+
+    fn push_back(&mut self, chunk_len: u16) -> bool {
+        if self.len >= CANON_CHUNKS_CAP {
+            return false;
+        }
+        let idx = (self.head + self.len) % CANON_CHUNKS_CAP;
+        self.chunks[idx] = chunk_len;
+        self.len += 1;
+        true
+    }
+
+    fn front(&self) -> Option<u16> {
+        if self.len == 0 {
+            None
+        } else {
+            Some(self.chunks[self.head])
+        }
+    }
+
+    fn pop_front(&mut self) -> Option<u16> {
+        if self.len == 0 {
+            return None;
+        }
+        let val = self.chunks[self.head];
+        self.head = (self.head + 1) % CANON_CHUNKS_CAP;
+        self.len -= 1;
+        if self.len == 0 {
+            self.head = 0;
+        }
+        Some(val)
+    }
+
+    fn consume_from_front(&mut self, n: u16) -> bool {
+        if self.len == 0 {
+            return false;
+        }
+        let cur = self.chunks[self.head];
+        if n >= cur {
+            self.pop_front();
+            true
+        } else {
+            self.chunks[self.head] = cur - n;
+            false
+        }
+    }
+
+    fn push_front(&mut self, n: u16) -> bool {
+        if self.len >= CANON_CHUNKS_CAP {
+            return false;
+        }
+        self.head = if self.head == 0 {
+            CANON_CHUNKS_CAP - 1
+        } else {
+            self.head - 1
+        };
+        self.chunks[self.head] = n;
+        self.len += 1;
+        true
+    }
+
+    fn total_bytes(&self) -> usize {
+        let mut total = 0usize;
+        for i in 0..self.len {
+            total = total.saturating_add(self.chunks[(self.head + i) % CANON_CHUNKS_CAP] as usize);
+        }
+        total
+    }
+}
+
+// ============================================================================
+// N_TTY Line Discipline
+// ============================================================================
+
+/// Pending signals produced by `ISIG` input processing to be delivered strictly
+/// outside the PTY spinlock.
+#[derive(Clone, Copy, Default)]
+struct PendingSignals {
+    signals: [Option<Signal>; 8],
+    count: usize,
+}
+
+impl PendingSignals {
+    fn push(&mut self, sig: Signal) {
+        if self.count < self.signals.len() {
+            self.signals[self.count] = Some(sig);
+            self.count += 1;
+        }
+    }
+
+    fn deliver(&self, pgid: ProcessId) {
+        if pgid == 0 || self.count == 0 {
+            return;
+        }
+        for i in 0..self.count {
+            if let Some(sig) = self.signals[i] {
+                crate::tty::deliver_signal_to_pgid(pgid, sig);
+            }
+        }
+    }
+}
+
+struct NttyDiscipline {
+    termios: ConsoleTermios,
+    /// Bytes ready for the slave to read.
+    slave_rx: ByteRing,
+    /// In-progress canonical edit line (not yet terminated by `\n`, `VEOL`, or `VEOF`).
+    canon_edit: Box<[u8]>,
+    canon_edit_len: usize,
+    /// Committed canonical chunk boundaries in `slave_rx`.
+    canon_chunks: CanonChunkRing,
+    /// Bytes ready for the master to read (slave writes + input echoes).
+    master_rx: ByteRing,
+}
+
+impl NttyDiscipline {
+    fn try_new() -> Result<Self, SyscallError> {
+        let mut termios = ConsoleTermios::posix_default();
+        termios.c_lflag |= ECHOCTL;
+        Ok(Self {
+            termios,
+            slave_rx: ByteRing::try_new(PTY_QUEUE_CAP)?,
+            canon_edit: try_alloc_zeroed_buffer(PTY_QUEUE_CAP)?,
+            canon_edit_len: 0,
+            canon_chunks: CanonChunkRing::new(),
+            master_rx: ByteRing::try_new(PTY_QUEUE_CAP)?,
+        })
+    }
+
+    #[inline]
+    fn is_canon(&self) -> bool {
+        (self.termios.c_lflag & ICANON) != 0
+    }
+
+    fn flush_input(&mut self) {
+        self.slave_rx.clear();
+        self.canon_edit_len = 0;
+        self.canon_chunks.clear();
+    }
+
+    fn flush_output(&mut self) {
+        self.master_rx.clear();
+    }
+
+    fn set_termios(&mut self, next: ConsoleTermios, flush_input: bool) {
+        let was_canon = self.is_canon();
+        self.termios = next;
+        if flush_input {
+            self.flush_input();
+            return;
+        }
+        // Transitioning from canonical to raw mode makes any in-progress edit
+        // bytes immediately readable without waiting for a newline.
+        if was_canon && !self.is_canon() {
+            for i in 0..self.canon_edit_len {
+                if !self.slave_rx.push(self.canon_edit[i]) {
+                    break;
+                }
+            }
+            self.canon_edit_len = 0;
+            self.canon_chunks.clear();
+        } else if !was_canon && self.is_canon() {
+            // Transitioning from raw to canonical wraps any already-buffered
+            // bytes as one ready chunk so they are not stranded.
+            self.canon_chunks.clear();
+            if !self.slave_rx.is_empty() {
+                let _ = self.canon_chunks.push_back(self.slave_rx.len() as u16);
+            }
+        }
+    }
+
+    /// Push a single output byte toward the master, applying `OPOST`/`ONLCR`/`OCRNL`.
+    /// Returns `false` if `master_rx` lacks space for the expanded output.
+    fn push_output_byte(&mut self, byte: u8) -> bool {
+        let oflag = self.termios.c_oflag;
+        if (oflag & OPOST) != 0 {
+            if byte == b'\n' && (oflag & ONLCR) != 0 {
+                if self.master_rx.available() < 2 {
+                    return false;
+                }
+                let _ = self.master_rx.push(b'\r');
+                let _ = self.master_rx.push(b'\n');
+                return true;
+            }
+            if byte == b'\r' && (oflag & OCRNL) != 0 {
+                return self.master_rx.push(b'\n');
+            }
+        }
+        self.master_rx.push(byte)
+    }
+
+    /// Best-effort echo helper (never blocks master input if master stopped reading echoes).
+    fn echo_byte_best_effort(&mut self, byte: u8) {
+        if byte < 0x20
+            && byte != b'\n'
+            && byte != b'\r'
+            && byte != b'\t'
+            && byte != 0x08
+            && (self.termios.c_lflag & ECHOCTL) != 0
+        {
+            let _ = self.push_output_byte(b'^');
+            let _ = self.push_output_byte(byte + 0x40);
+            return;
+        }
+        let _ = self.push_output_byte(byte);
+    }
+
+    fn echo_erase_best_effort(&mut self, erased: u8) {
+        if (self.termios.c_lflag & ECHOE) != 0 {
+            let cols = if erased < 0x20
+                && erased != b'\t'
+                && erased != 0x08
+                && (self.termios.c_lflag & ECHOCTL) != 0
+            {
+                2
+            } else {
+                1
+            };
+            for _ in 0..cols {
+                let _ = self.master_rx.push(0x08);
+                let _ = self.master_rx.push(b' ');
+                let _ = self.master_rx.push(0x08);
+            }
+        } else {
+            let _ = self.push_output_byte(self.termios.c_cc[VERASE]);
+        }
+    }
+
+    /// True if master can push at least one more input byte without overflow.
+    /// Maintains the liveness invariant `!slave_has_readable() => master_can_write()`
+    /// even when `canon_edit_len == PTY_QUEUE_CAP - 1` (4095) and `slave_rx` is empty.
+    fn master_can_write(&self) -> bool {
+        if self.is_canon() {
+            !self.canon_chunks.is_full()
+                && (self.slave_rx.available() > self.canon_edit_len.saturating_add(1)
+                    || (self.slave_rx.is_empty() && self.canon_edit_len < PTY_QUEUE_CAP))
+        } else {
+            !self.slave_rx.is_full()
+        }
+    }
+
+    /// True if slave can write at least one byte (accounting for `OPOST | ONLCR`
+    /// `\n` -> `\r\n` 2-byte expansion so `poll(POLLOUT)` never livelocks with `write`).
+    fn slave_can_write(&self) -> bool {
+        let needs_two = (self.termios.c_oflag & (OPOST | ONLCR)) == (OPOST | ONLCR);
+        let min_room = if needs_two { 2 } else { 1 };
+        self.master_rx.available() >= min_room
+    }
+
+    /// True if slave `read()` can currently return data (or a canonical EOF marker).
+    fn slave_has_readable(&self) -> bool {
+        if self.is_canon() {
+            !self.canon_chunks.is_empty()
+        } else {
+            !self.slave_rx.is_empty()
+        }
+    }
+
+    /// Number of bytes immediately readable by the slave (for `FIONREAD`).
+    fn slave_readable_bytes(&self) -> usize {
+        if self.is_canon() {
+            self.canon_chunks.total_bytes()
+        } else {
+            self.slave_rx.len()
+        }
+    }
+
+    /// Commit the current canonical edit buffer into `slave_rx` + `canon_chunks`.
+    /// Returns `false` if `slave_rx` or `canon_chunks` does not have room.
+    fn commit_canon_edit(&mut self) -> bool {
+        if self.canon_chunks.is_full() || self.slave_rx.available() < self.canon_edit_len {
+            return false;
+        }
+        let n = self.canon_edit_len;
+        for i in 0..n {
+            let ok = self.slave_rx.push(self.canon_edit[i]);
+            debug_assert!(ok);
+        }
+        self.canon_edit_len = 0;
+        let ok = self.canon_chunks.push_back(n as u16);
+        debug_assert!(ok);
+        true
+    }
+
+    /// Feed bytes written to the PTY master through the `N_TTY` input path.
+    /// Returns `(bytes_consumed, pending_signals, echoed_to_master, committed_canon, flushed_queues)`.
+    fn process_master_input(&mut self, data: &[u8]) -> (usize, PendingSignals, bool, bool, bool) {
+        let mut consumed = 0usize;
+        let mut pending_sigs = PendingSignals::default();
+        let mut echoed = false;
+        let mut committed_canon = false;
+        let mut flushed_queues = false;
+        let master_rx_before = self.master_rx.len();
+        // Reserve 1 byte in `canon_edit` so a terminating '\n'/'VEOL' always
+        // fits in an empty `slave_rx` without deadlocking at `PTY_QUEUE_CAP`.
+        let max_uncommitted = self.canon_edit.len().saturating_sub(1);
+
+        for &raw_byte in data {
+            let iflag = self.termios.c_iflag;
+            let lflag = self.termios.c_lflag;
+
+            // Input CR/NL translations (`IGNCR`, `ICRNL`, `INLCR`).
+            let byte = if raw_byte == b'\r' {
+                if (iflag & IGNCR) != 0 {
+                    consumed += 1;
+                    continue;
+                }
+                if (iflag & ICRNL) != 0 {
+                    b'\n'
+                } else {
+                    b'\r'
+                }
+            } else if raw_byte == b'\n' && (iflag & INLCR) != 0 {
+                b'\r'
+            } else {
+                raw_byte
+            };
+
+            // Signal generation (`ISIG`).
+            if (lflag & ISIG) != 0 && byte != 0 {
+                let sig = if byte == self.termios.c_cc[VINTR] {
+                    Some(Signal::SIGINT)
+                } else if byte == self.termios.c_cc[VQUIT] {
+                    Some(Signal::SIGQUIT)
+                } else if byte == self.termios.c_cc[VSUSP] {
+                    Some(Signal::SIGTSTP)
+                } else {
+                    None
+                };
+                if let Some(sig) = sig {
+                    if (lflag & NOFLSH) == 0 {
+                        self.flush_input();
+                        self.flush_output();
+                        flushed_queues = true;
+                    }
+                    if (lflag & ECHO) != 0 {
+                        self.echo_byte_best_effort(byte);
+                    }
+                    pending_sigs.push(sig);
+                    consumed += 1;
+                    continue;
+                }
+            }
+
+            if self.is_canon() {
+                let verase = self.termios.c_cc[VERASE];
+                let vkill = self.termios.c_cc[VKILL];
+                let veof = self.termios.c_cc[VEOF];
+                let veol = self.termios.c_cc[VEOL];
+
+                if verase != 0 && byte == verase {
+                    if self.canon_edit_len > 0 {
+                        self.canon_edit_len -= 1;
+                        let erased = self.canon_edit[self.canon_edit_len];
+                        if (lflag & ECHO) != 0 {
+                            self.echo_erase_best_effort(erased);
+                        }
+                    }
+                    consumed += 1;
+                    continue;
+                }
+
+                if vkill != 0 && byte == vkill {
+                    let prev_len = self.canon_edit_len;
+                    self.canon_edit_len = 0;
+                    if prev_len > 0 && (lflag & ECHO) != 0 {
+                        if (lflag & ECHOK) != 0 {
+                            let _ = self.push_output_byte(b'\n');
+                        }
+                    }
+                    consumed += 1;
+                    continue;
+                }
+
+                if veof != 0 && byte == veof {
+                    if !self.commit_canon_edit() {
+                        break;
+                    }
+                    committed_canon = true;
+                    consumed += 1;
+                    continue;
+                }
+
+                let is_line_end = byte == b'\n' || (veol != 0 && byte == veol);
+                if is_line_end {
+                    // Check room before mutating edit buffer so backpressure is clean.
+                    if self.canon_chunks.is_full()
+                        || self.slave_rx.available() < self.canon_edit_len + 1
+                    {
+                        break;
+                    }
+                    if self.canon_edit_len < self.canon_edit.len() {
+                        self.canon_edit[self.canon_edit_len] = byte;
+                        self.canon_edit_len += 1;
+                    }
+                    let committed = self.commit_canon_edit();
+                    debug_assert!(committed);
+                    committed_canon = true;
+                    if (lflag & ECHO) != 0 || (byte == b'\n' && (lflag & ECHONL) != 0) {
+                        self.echo_byte_best_effort(byte);
+                    }
+                    consumed += 1;
+                    continue;
+                }
+
+                // Regular canonical character: auto-commit if `canon_edit` reached `max_uncommitted`.
+                if self.canon_edit_len >= max_uncommitted {
+                    if !self.commit_canon_edit() {
+                        break;
+                    }
+                    committed_canon = true;
+                }
+                if self.slave_rx.available() <= self.canon_edit_len + 1 {
+                    break;
+                }
+                self.canon_edit[self.canon_edit_len] = byte;
+                self.canon_edit_len += 1;
+                if (lflag & ECHO) != 0 {
+                    self.echo_byte_best_effort(byte);
+                }
+                consumed += 1;
+            } else {
+                // Non-canonical (raw) mode: push directly into `slave_rx`.
+                if !self.slave_rx.push(byte) {
+                    break;
+                }
+                if (lflag & ECHO) != 0 {
+                    self.echo_byte_best_effort(byte);
+                }
+                consumed += 1;
+            }
+        }
+
+        if self.master_rx.len() != master_rx_before {
+            echoed = true;
+        }
+        (
+            consumed,
+            pending_sigs,
+            echoed,
+            committed_canon,
+            flushed_queues,
+        )
+    }
+
+    /// Feed bytes written to the PTY slave through the `N_TTY` output path.
+    /// Returns number of source bytes consumed.
+    fn process_slave_output(&mut self, data: &[u8]) -> usize {
+        let mut consumed = 0usize;
+        for &byte in data {
+            if !self.push_output_byte(byte) {
+                break;
+            }
+            consumed += 1;
+        }
+        consumed
+    }
+
+    /// Claim bytes for a slave `read(2)` into `dst`.
+    /// Returns `Some((count, consumed_chunk))` if data (or a canonical 0-byte EOF)
+    /// is available, or `None` if no data is ready yet.
+    fn claim_slave_read(&mut self, dst: &mut [u8]) -> Option<(usize, bool)> {
+        if self.is_canon() {
+            loop {
+                let front = self.canon_chunks.front()?;
+                if front == 0 {
+                    let _ = self.canon_chunks.pop_front();
+                    return Some((0, true));
+                }
+                let take = self.slave_rx.pop_into(dst, front as usize);
+                if take == 0 {
+                    // Defensive recovery: discard any stale positive chunk if `slave_rx` is empty.
+                    let _ = self.canon_chunks.pop_front();
+                    continue;
+                }
+                let popped = self.canon_chunks.consume_from_front(take as u16);
+                return Some((take, popped));
+            }
+        } else {
+            if self.slave_rx.is_empty() {
+                return None;
+            }
+            Some((self.slave_rx.pop_into(dst, dst.len()), false))
+        }
+    }
+
+    /// Roll back a claimed slave read on `copy_to_user` `EFAULT`, preserving
+    /// `canon_chunks.total_bytes() == slave_rx.len()` even across concurrent
+    /// writes, `TCSETS` mode switches, or `TCFLSH`.
+    fn rollback_slave_read(&mut self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        if self.is_canon() {
+            if self.canon_chunks.is_full() {
+                return;
+            }
+            let restored = self.slave_rx.push_front_slice(data);
+            if restored > 0 {
+                let ok = self.canon_chunks.push_front(restored as u16);
+                debug_assert!(ok);
+            }
+        } else {
+            let _ = self.slave_rx.push_front_slice(data);
+        }
+    }
+}
+
+// ============================================================================
+// PtyState, PtyPair, PtyEndpoint, and Global Registry
+// ============================================================================
+
+struct PtyState {
+    locked: bool,
+    master_open_count: usize,
+    slave_open_count: usize,
+    slave_ever_opened: bool,
+    session_sid: Option<ProcessId>,
+    fg_pgid: ProcessId,
+    winsize: WinSize,
+    owner_uid: u32,
+    owner_gid: u32,
+    discipline: NttyDiscipline,
+}
+
+/// Shared state for a single pseudo-terminal pair.
+pub struct PtyPair {
+    index: u32,
+    generation: u64,
+    inner: Mutex<PtyState>,
+    master_rx_wait: net::WaitQueue,
+    master_rx_seq: AtomicU64,
+    master_tx_wait: net::WaitQueue,
+    master_tx_seq: AtomicU64,
+    slave_rx_wait: net::WaitQueue,
+    slave_rx_seq: AtomicU64,
+    slave_tx_wait: net::WaitQueue,
+    slave_tx_seq: AtomicU64,
+    /// Kept last so `PtyPair` buffers drop before heap admission is released.
+    _heap_charge: HeapCharge,
+}
+
+impl PtyPair {
+    #[inline]
+    pub fn index(&self) -> u32 {
+        self.index
+    }
+
+    #[inline]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    #[inline]
+    fn bump_seq(seq: &AtomicU64) {
+        let _ = seq.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+            Some(v.wrapping_add(1))
+        });
+    }
+
+    fn wake_master_rx(&self) {
+        Self::bump_seq(&self.master_rx_seq);
+        self.master_rx_wait.wake_all();
+        wait_key::notify_wait_key(WaitKey::PtyMaster(self.generation));
+    }
+
+    fn wake_master_tx(&self) {
+        Self::bump_seq(&self.master_tx_seq);
+        self.master_tx_wait.wake_all();
+        wait_key::notify_wait_key(WaitKey::PtyMaster(self.generation));
+    }
+
+    fn wake_slave_rx(&self) {
+        Self::bump_seq(&self.slave_rx_seq);
+        self.slave_rx_wait.wake_all();
+        wait_key::notify_wait_key(WaitKey::PtySlave(self.generation));
+    }
+
+    fn wake_slave_tx(&self) {
+        Self::bump_seq(&self.slave_tx_seq);
+        self.slave_tx_wait.wake_all();
+        wait_key::notify_wait_key(WaitKey::PtySlave(self.generation));
+    }
+
+    fn wake_all_endpoints(&self) {
+        self.wake_master_rx();
+        self.wake_master_tx();
+        self.wake_slave_rx();
+        self.wake_slave_tx();
+    }
+
+    /// Non-consuming readiness snapshot for `poll`/`select`/`epoll`.
+    pub fn poll_status(&self, is_master: bool) -> PollStatus {
+        let st = self.inner.lock();
+        if is_master {
+            let slave_hup = st.slave_ever_opened && st.slave_open_count == 0;
+            PollStatus {
+                readable: !st.discipline.master_rx.is_empty(),
+                writable: !slave_hup && st.discipline.master_can_write(),
+                hup: slave_hup,
+                err: false,
+                rdhup: false,
+            }
+        } else {
+            let master_hup = st.master_open_count == 0;
+            PollStatus {
+                readable: st.discipline.slave_has_readable() || master_hup,
+                writable: !master_hup && st.discipline.slave_can_write(),
+                hup: master_hup,
+                err: false,
+                rdhup: false,
+            }
+        }
+    }
+
+    /// Query slave lock status (`TIOCGPTLCK`).
+    pub fn is_locked(&self) -> bool {
+        self.inner.lock().locked
+    }
+
+    /// Set slave lock status (`TIOCSPTLCK`).
+    pub fn set_locked(&self, locked: bool) {
+        self.inner.lock().locked = locked;
+    }
+
+    /// Serialize `struct termios` for `TCGETS`.
+    pub fn get_termios_bytes(&self) -> [u8; TERMIOS_SIZE] {
+        self.inner.lock().discipline.termios.to_bytes()
+    }
+
+    /// Update `struct termios` for `TCSETS`/`TCSETSW`/`TCSETSF`.
+    pub fn set_termios_bytes(&self, raw: &[u8; TERMIOS_SIZE], flush_input: bool) {
+        let parsed = ConsoleTermios::from_bytes(raw);
+        {
+            let mut st = self.inner.lock();
+            st.discipline.set_termios(parsed, flush_input);
+        }
+        self.wake_slave_rx();
+        self.wake_slave_tx();
+        self.wake_master_tx();
+    }
+
+    /// Flush input and/or output queues (`TCFLSH`).
+    pub fn flush_queues(&self, selector: u64) -> Result<(), SyscallError> {
+        {
+            let mut st = self.inner.lock();
+            match selector {
+                TCIFLUSH => st.discipline.flush_input(),
+                TCOFLUSH => st.discipline.flush_output(),
+                TCIOFLUSH => {
+                    st.discipline.flush_input();
+                    st.discipline.flush_output();
+                }
+                _ => return Err(SyscallError::EINVAL),
+            }
+        }
+        self.wake_all_endpoints();
+        Ok(())
+    }
+
+    /// Query `struct winsize` (`TIOCGWINSZ`).
+    pub fn get_winsize(&self) -> WinSize {
+        self.inner.lock().winsize
+    }
+
+    /// Update `struct winsize` (`TIOCSWINSZ`). Delivers `SIGWINCH` to the
+    /// foreground process group outside the lock if any window dimension changed.
+    pub fn set_winsize(&self, next: WinSize) {
+        let notify_pgid = {
+            let mut st = self.inner.lock();
+            let changed = st.winsize != next;
+            st.winsize = next;
+            if changed && st.fg_pgid != 0 {
+                st.fg_pgid
+            } else {
+                0
+            }
+        };
+        if notify_pgid != 0 {
+            crate::tty::deliver_signal_to_pgid(notify_pgid, Signal::SIGWINCH);
+        }
+    }
+
+    /// Readable byte count for `FIONREAD`.
+    pub fn readable_bytes(&self, is_master: bool) -> usize {
+        let st = self.inner.lock();
+        if is_master {
+            st.discipline.master_rx.len()
+        } else {
+            st.discipline.slave_readable_bytes()
+        }
+    }
+
+    /// Controlling-terminal `TIOCSCTTY` attach on a PTY slave.
+    /// Returns `Ok(Some(old_sid))` if an existing session was stolen so the caller
+    /// can clear `old_sid`'s `ThreadGroup::ctty` outside the PTY lock.
+    pub fn attach_session(
+        &self,
+        sid: ProcessId,
+        pgid: ProcessId,
+        steal: bool,
+        is_privileged: bool,
+    ) -> Result<Option<ProcessId>, SyscallError> {
+        let mut st = self.inner.lock();
+        if st.master_open_count == 0 {
+            return Err(SyscallError::EIO);
+        }
+        match st.session_sid {
+            None => {
+                st.session_sid = Some(sid);
+                st.fg_pgid = pgid;
+                let _ =
+                    ACTIVE_PTY_SESSIONS
+                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1));
+                Ok(None)
+            }
+            Some(owner) if owner == sid => Ok(None),
+            Some(old_sid) if steal && is_privileged => {
+                st.session_sid = Some(sid);
+                st.fg_pgid = pgid;
+                Ok(Some(old_sid))
+            }
+            Some(_) => Err(SyscallError::EPERM),
+        }
+    }
+
+    /// Auto-attach on first slave open without `O_NOCTTY` when the caller is a
+    /// session leader with no controlling terminal and the PTY has no session.
+    pub fn try_auto_attach_session(&self, sid: ProcessId, pgid: ProcessId) -> bool {
+        let mut st = self.inner.lock();
+        if st.master_open_count == 0 {
+            return false;
+        }
+        if st.session_sid.is_none() {
+            st.session_sid = Some(sid);
+            st.fg_pgid = pgid;
+            let _ = ACTIVE_PTY_SESSIONS
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Detach controlling session (`TIOCNOTTY` or session leader exit).
+    /// Returns former `fg_pgid` if the caller owned this PTY session.
+    pub fn detach_session(&self, sid: ProcessId) -> Option<ProcessId> {
+        let mut st = self.inner.lock();
+        if st.session_sid == Some(sid) {
+            let old_fg = st.fg_pgid;
+            st.session_sid = None;
+            st.fg_pgid = 0;
+            let _ = ACTIVE_PTY_SESSIONS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                Some(v.saturating_sub(1))
+            });
+            return (old_fg != 0).then_some(old_fg);
+        }
+        None
+    }
+
+    /// Query controlling session ID (`TIOCGSID`).
+    pub fn session_sid(&self) -> Option<ProcessId> {
+        self.inner.lock().session_sid
+    }
+
+    /// Query foreground process group (`TIOCGPGRP`).
+    pub fn fg_pgid(&self) -> (Option<ProcessId>, ProcessId) {
+        let st = self.inner.lock();
+        (st.session_sid, st.fg_pgid)
+    }
+
+    /// Update foreground process group (`TIOCSPGRP`) for `expected_sid`.
+    pub fn set_fg_pgid(
+        &self,
+        expected_sid: ProcessId,
+        new_fg_pgid: ProcessId,
+    ) -> Result<(), SyscallError> {
+        let mut st = self.inner.lock();
+        if st.session_sid != Some(expected_sid) {
+            return Err(SyscallError::ENOTTY);
+        }
+        st.fg_pgid = new_fg_pgid;
+        Ok(())
+    }
+
+    /// Transactional `read(2)` on PTY master or slave.
+    ///
+    /// Copies bytes to user via `commit` strictly outside `self.inner` lock and
+    /// restores the exact bytes/canonical chunk if `commit` fails (e.g. `EFAULT`).
+    pub fn read_with_commit(
+        &self,
+        is_master: bool,
+        buf: &mut [u8],
+        nonblock: bool,
+        commit: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
+    ) -> Result<usize, SyscallError> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if is_master {
+            self.read_master_with_commit(buf, nonblock, commit)
+        } else {
+            self.read_slave_with_commit(buf, nonblock, commit)
+        }
+    }
+
+    fn read_master_with_commit(
+        &self,
+        buf: &mut [u8],
+        nonblock: bool,
+        commit: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
+    ) -> Result<usize, SyscallError> {
+        loop {
+            let wait_epoch = self.master_rx_wait.wake_epoch();
+            let seq = self.master_rx_seq.load(Ordering::SeqCst);
+            let outcome = {
+                let mut st = self.inner.lock();
+                if !st.discipline.master_rx.is_empty() {
+                    let n = st.discipline.master_rx.pop_into(buf, buf.len());
+                    Ok(Some(n))
+                } else if st.slave_ever_opened && st.slave_open_count == 0 {
+                    // Linux: reading PTY master after all slave FDs closed returns EIO.
+                    Err(SyscallError::EIO)
+                } else {
+                    Ok(None)
+                }
+            };
+
+            match outcome {
+                Err(err) => return Err(err),
+                Ok(Some(n)) => {
+                    if let Err(err) = commit(&buf[..n]) {
+                        {
+                            let mut st = self.inner.lock();
+                            let _ = st.discipline.master_rx.push_front_slice(&buf[..n]);
+                        }
+                        self.wake_master_rx();
+                        return Err(err);
+                    }
+                    self.wake_slave_tx();
+                    return Ok(n);
+                }
+                Ok(None) => {
+                    if nonblock {
+                        return Err(SyscallError::EAGAIN);
+                    }
+                    if let Some(pid) = crate::process::current_pid() {
+                        if crate::syscall::should_interrupt_blocking_wait(pid) {
+                            return Err(SyscallError::EINTR);
+                        }
+                    }
+                    if self.master_rx_seq.load(Ordering::SeqCst) != seq {
+                        continue;
+                    }
+                    crate::reschedule_if_needed();
+                    if self.master_rx_seq.load(Ordering::SeqCst) != seq {
+                        continue;
+                    }
+                    match self.master_rx_wait.wait_since(wait_epoch, None) {
+                        net::WaitOutcome::Woken => continue,
+                        net::WaitOutcome::TimedOut => return Err(SyscallError::EAGAIN),
+                        net::WaitOutcome::Interrupted => return Err(SyscallError::EINTR),
+                        net::WaitOutcome::Closed => return Err(SyscallError::EIO),
+                        net::WaitOutcome::NoProcess => return Err(SyscallError::ESRCH),
+                    }
+                }
+            }
+        }
+    }
+
+    fn read_slave_with_commit(
+        &self,
+        buf: &mut [u8],
+        nonblock: bool,
+        commit: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
+    ) -> Result<usize, SyscallError> {
+        let mut deadline_ms: Option<u64> = None;
+        let mut last_raw_avail: usize = 0;
+
+        loop {
+            let wait_epoch = self.slave_rx_wait.wake_epoch();
+            let seq = self.slave_rx_seq.load(Ordering::SeqCst);
+            let step = {
+                let mut st = self.inner.lock();
+                let is_canon = st.discipline.is_canon();
+                let vmin = st.discipline.termios.c_cc[VMIN] as usize;
+                let vtime = st.discipline.termios.c_cc[VTIME] as u64;
+                let master_closed = st.master_open_count == 0;
+
+                if is_canon {
+                    if let Some((n, consumed_chunk)) = st.discipline.claim_slave_read(buf) {
+                        Ok(Some((n, consumed_chunk)))
+                    } else if master_closed {
+                        // EOF when master is closed and no buffered lines remain.
+                        Ok(Some((0, false)))
+                    } else {
+                        Ok(None)
+                    }
+                } else {
+                    let avail = st.discipline.slave_rx.len();
+                    let min_needed = if master_closed || nonblock {
+                        1
+                    } else if vmin == 0 {
+                        1
+                    } else {
+                        vmin.min(buf.len()).min(PTY_QUEUE_CAP)
+                    };
+                    if avail >= min_needed {
+                        let n = st.discipline.slave_rx.pop_into(buf, buf.len());
+                        Ok(Some((n, false)))
+                    } else if master_closed {
+                        // Drain any remaining bytes, or return 0 (EOF).
+                        let n = st.discipline.slave_rx.pop_into(buf, buf.len());
+                        Ok(Some((n, false)))
+                    } else if nonblock {
+                        Err((vmin, vtime, avail))
+                    } else if vmin == 0 && vtime == 0 {
+                        // POSIX raw polling read: return 0 immediately.
+                        Ok(Some((0, false)))
+                    } else if vmin > 0 && vtime > 0 && avail > 0 {
+                        // Inter-byte timer expired after partial arrival: return buffered bytes.
+                        if let Some(dl) = deadline_ms {
+                            if avail == last_raw_avail && crate::current_timestamp_ms() >= dl {
+                                let n = st.discipline.slave_rx.pop_into(buf, buf.len());
+                                Ok(Some((n, false)))
+                            } else {
+                                Err((vmin, vtime, avail))
+                            }
+                        } else {
+                            Err((vmin, vtime, avail))
+                        }
+                    } else {
+                        Err((vmin, vtime, avail))
+                    }
+                }
+            };
+
+            match step {
+                Ok(Some((n, consumed_chunk))) => {
+                    if n > 0 {
+                        if let Err(err) = commit(&buf[..n]) {
+                            {
+                                let mut st = self.inner.lock();
+                                st.discipline.rollback_slave_read(&buf[..n]);
+                            }
+                            self.wake_slave_rx();
+                            return Err(err);
+                        }
+                    }
+                    if n > 0 || consumed_chunk {
+                        self.wake_master_tx();
+                    }
+                    return Ok(n);
+                }
+                Ok(None) | Err(_) => {
+                    if nonblock {
+                        return Err(SyscallError::EAGAIN);
+                    }
+                    if let Some(pid) = crate::process::current_pid() {
+                        if crate::syscall::should_interrupt_blocking_wait(pid) {
+                            return Err(SyscallError::EINTR);
+                        }
+                    }
+                    let timeout_ns = match step {
+                        Err((0, vtime, _)) if vtime > 0 => {
+                            last_raw_avail = 0;
+                            let now = crate::current_timestamp_ms();
+                            let dl = *deadline_ms.get_or_insert_with(|| {
+                                now.saturating_add(vtime.saturating_mul(100))
+                            });
+                            if now >= dl {
+                                return Ok(0);
+                            }
+                            Some(dl.saturating_sub(now).saturating_mul(1_000_000))
+                        }
+                        Err((vmin, vtime, avail)) if vmin > 0 && vtime > 0 && avail > 0 => {
+                            let now = crate::current_timestamp_ms();
+                            if avail != last_raw_avail || deadline_ms.is_none() {
+                                last_raw_avail = avail;
+                                deadline_ms = Some(now.saturating_add(vtime.saturating_mul(100)));
+                            }
+                            let dl = deadline_ms.unwrap_or(now);
+                            if now >= dl {
+                                crate::reschedule_if_needed();
+                                continue;
+                            }
+                            Some(dl.saturating_sub(now).saturating_mul(1_000_000))
+                        }
+                        _ => {
+                            // Reset any stale timer when canonical, VTIME==0, or buffer drained to 0.
+                            deadline_ms = None;
+                            last_raw_avail = 0;
+                            None
+                        }
+                    };
+                    if self.slave_rx_seq.load(Ordering::SeqCst) != seq {
+                        continue;
+                    }
+                    crate::reschedule_if_needed();
+                    if self.slave_rx_seq.load(Ordering::SeqCst) != seq {
+                        continue;
+                    }
+                    match self.slave_rx_wait.wait_since(wait_epoch, timeout_ns) {
+                        net::WaitOutcome::Woken => continue,
+                        net::WaitOutcome::TimedOut => {
+                            if let Err((vmin, vtime, avail)) = step {
+                                if vmin > 0 && vtime > 0 && avail > 0 {
+                                    // Re-enter loop so the expired inter-byte timer claims `avail`.
+                                    continue;
+                                }
+                            }
+                            if timeout_ns.is_some() {
+                                return Ok(0);
+                            }
+                            return Err(SyscallError::EAGAIN);
+                        }
+                        net::WaitOutcome::Interrupted => return Err(SyscallError::EINTR),
+                        net::WaitOutcome::Closed => return Ok(0),
+                        net::WaitOutcome::NoProcess => return Err(SyscallError::ESRCH),
+                    }
+                }
+            }
+        }
+    }
+
+    /// `write(2)` to PTY master or slave.
+    pub fn write(
+        &self,
+        is_master: bool,
+        data: &[u8],
+        nonblock: bool,
+    ) -> Result<usize, SyscallError> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        if is_master {
+            self.write_master(data, nonblock)
+        } else {
+            self.write_slave(data, nonblock)
+        }
+    }
+
+    fn write_master(&self, data: &[u8], nonblock: bool) -> Result<usize, SyscallError> {
+        loop {
+            let wait_epoch = self.master_tx_wait.wake_epoch();
+            let seq = self.master_tx_seq.load(Ordering::SeqCst);
+            let (consumed, pending_sigs, fg_pgid, echoed, committed_canon, flushed, slave_hup) = {
+                let mut st = self.inner.lock();
+                if st.slave_ever_opened && st.slave_open_count == 0 {
+                    (0, PendingSignals::default(), 0, false, false, false, true)
+                } else {
+                    let (n, sigs, did_echo, did_commit, did_flush) =
+                        st.discipline.process_master_input(data);
+                    (n, sigs, st.fg_pgid, did_echo, did_commit, did_flush, false)
+                }
+            };
+
+            if slave_hup {
+                return Err(SyscallError::EIO);
+            }
+            if echoed {
+                self.wake_master_rx();
+            }
+            if flushed {
+                self.wake_slave_tx();
+                self.wake_master_tx();
+            }
+            if consumed > 0 || committed_canon {
+                self.wake_slave_rx();
+            }
+            if consumed > 0 {
+                pending_sigs.deliver(fg_pgid);
+                return Ok(consumed);
+            }
+
+            if nonblock {
+                return Err(SyscallError::EAGAIN);
+            }
+            if let Some(pid) = crate::process::current_pid() {
+                if crate::syscall::should_interrupt_blocking_wait(pid) {
+                    return Err(SyscallError::EINTR);
+                }
+            }
+            if self.master_tx_seq.load(Ordering::SeqCst) != seq {
+                continue;
+            }
+            crate::reschedule_if_needed();
+            if self.master_tx_seq.load(Ordering::SeqCst) != seq {
+                continue;
+            }
+            match self.master_tx_wait.wait_since(wait_epoch, None) {
+                net::WaitOutcome::Woken => continue,
+                net::WaitOutcome::TimedOut => return Err(SyscallError::EAGAIN),
+                net::WaitOutcome::Interrupted => return Err(SyscallError::EINTR),
+                net::WaitOutcome::Closed => return Err(SyscallError::EIO),
+                net::WaitOutcome::NoProcess => return Err(SyscallError::ESRCH),
+            }
+        }
+    }
+
+    fn write_slave(&self, data: &[u8], nonblock: bool) -> Result<usize, SyscallError> {
+        loop {
+            let wait_epoch = self.slave_tx_wait.wake_epoch();
+            let seq = self.slave_tx_seq.load(Ordering::SeqCst);
+            let (consumed, master_closed) = {
+                let mut st = self.inner.lock();
+                if st.master_open_count == 0 {
+                    (0, true)
+                } else {
+                    (st.discipline.process_slave_output(data), false)
+                }
+            };
+
+            if master_closed {
+                return Err(SyscallError::EIO);
+            }
+            if consumed > 0 {
+                self.wake_master_rx();
+                return Ok(consumed);
+            }
+
+            if nonblock {
+                return Err(SyscallError::EAGAIN);
+            }
+            if let Some(pid) = crate::process::current_pid() {
+                if crate::syscall::should_interrupt_blocking_wait(pid) {
+                    return Err(SyscallError::EINTR);
+                }
+            }
+            if self.slave_tx_seq.load(Ordering::SeqCst) != seq {
+                continue;
+            }
+            crate::reschedule_if_needed();
+            if self.slave_tx_seq.load(Ordering::SeqCst) != seq {
+                continue;
+            }
+            match self.slave_tx_wait.wait_since(wait_epoch, None) {
+                net::WaitOutcome::Woken => continue,
+                net::WaitOutcome::TimedOut => return Err(SyscallError::EAGAIN),
+                net::WaitOutcome::Interrupted => return Err(SyscallError::EINTR),
+                net::WaitOutcome::Closed => return Err(SyscallError::EIO),
+                net::WaitOutcome::NoProcess => return Err(SyscallError::ESRCH),
+            }
+        }
+    }
+}
+
+/// Owned open-file-description endpoint for a PTY master or slave.
+/// Stored in VFS `SharedFileOffsetInner` so `dup`/`fork` share one open-count
+/// and closing the last FD for that description triggers `Drop`.
+pub struct PtyEndpoint {
+    pair: Arc<PtyPair>,
+    is_master: bool,
+}
+
+impl PtyEndpoint {
+    #[inline]
+    pub fn index(&self) -> u32 {
+        self.pair.index
+    }
+
+    #[inline]
+    pub fn generation(&self) -> u64 {
+        self.pair.generation
+    }
+
+    #[inline]
+    pub fn is_master(&self) -> bool {
+        self.is_master
+    }
+
+    #[inline]
+    pub fn endpoint_ref(&self) -> PtyEndpointRef {
+        PtyEndpointRef {
+            index: self.pair.index,
+            generation: self.pair.generation,
+            is_master: self.is_master,
+        }
+    }
+
+    pub fn read_with_commit(
+        &self,
+        buf: &mut [u8],
+        nonblock: bool,
+        commit: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
+    ) -> Result<usize, SyscallError> {
+        self.pair
+            .read_with_commit(self.is_master, buf, nonblock, commit)
+    }
+
+    pub fn write(&self, data: &[u8], nonblock: bool) -> Result<usize, SyscallError> {
+        self.pair.write(self.is_master, data, nonblock)
+    }
+}
+
+impl Drop for PtyEndpoint {
+    fn drop(&mut self) {
+        let gen = self.pair.generation;
+        let (reclaim_slot, detached_sid, hangup_fg_pgid) = {
+            let mut st = self.pair.inner.lock();
+            let mut detached_sid: Option<ProcessId> = None;
+            let mut hup_pgid = 0usize;
+            if self.is_master {
+                st.master_open_count = st.master_open_count.saturating_sub(1);
+                if st.master_open_count == 0 {
+                    if let Some(sid) = st.session_sid.take() {
+                        detached_sid = Some(sid);
+                        hup_pgid = st.fg_pgid;
+                        st.fg_pgid = 0;
+                        let _ = ACTIVE_PTY_SESSIONS.fetch_update(
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                            |v| Some(v.saturating_sub(1)),
+                        );
+                    }
+                }
+            } else {
+                st.slave_open_count = st.slave_open_count.saturating_sub(1);
+            }
+            let both_closed = st.master_open_count == 0 && st.slave_open_count == 0;
+            // Defense-in-depth: never allow a reclaimed PTY to leave a session counter behind.
+            if both_closed {
+                if let Some(sid) = st.session_sid.take() {
+                    if detached_sid.is_none() {
+                        detached_sid = Some(sid);
+                    }
+                    st.fg_pgid = 0;
+                    let _ = ACTIVE_PTY_SESSIONS.fetch_update(
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                        |v| Some(v.saturating_sub(1)),
+                    );
+                }
+            }
+            (both_closed, detached_sid, hup_pgid)
+        };
+
+        // Wake peer readers/writers and poll/epoll waiters strictly outside locks.
+        self.pair.wake_all_endpoints();
+
+        if reclaim_slot {
+            let idx = self.pair.index as usize;
+            let removed = {
+                let mut reg = PTY_REGISTRY.lock();
+                if let Some(slot) = reg.get_mut(idx) {
+                    let should_remove = slot.as_ref().is_some_and(|arc| {
+                        arc.generation == gen && {
+                            let st = arc.inner.lock();
+                            st.master_open_count == 0 && st.slave_open_count == 0
+                        }
+                    });
+                    if should_remove {
+                        slot.take()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            drop(removed);
+            crate::epoll::detach_watches_for_wait_key(WaitKey::PtyMaster(gen));
+            crate::epoll::detach_watches_for_wait_key(WaitKey::PtySlave(gen));
+        }
+
+        if let Some(sid) = detached_sid {
+            crate::process::clear_session_ctty(sid, gen);
+        }
+        if hangup_fg_pgid != 0 {
+            crate::tty::deliver_signal_to_pgid(hangup_fg_pgid, Signal::SIGHUP);
+            crate::tty::deliver_signal_to_pgid(hangup_fg_pgid, Signal::SIGCONT);
+        }
+    }
+}
+
+// ============================================================================
+// Global Bounded PTY Registry
+// ============================================================================
+
+const NONE_PTY: Option<Arc<PtyPair>> = None;
+
+static PTY_REGISTRY: Mutex<[Option<Arc<PtyPair>>; MAX_PTYS]> = Mutex::new([NONE_PTY; MAX_PTYS]);
+
+/// Monotonic PTY generation IDs start at `2` so `ThreadGroup::ctty` can encode
+/// `0 = none`, `1 = console`, and `>= 2 = PTY generation` without collisions.
+static NEXT_PTY_GENERATION: AtomicU64 = AtomicU64::new(2);
+
+/// Lock-free count of PTYs currently bound to a controlling session so routine
+/// process exits skip scanning `PTY_REGISTRY`.
+static ACTIVE_PTY_SESSIONS: AtomicUsize = AtomicUsize::new(0);
+
+fn pty_pair_heap_charge_bytes() -> Result<usize, SyscallError> {
+    let arc_bytes = arc_charge_bytes::<PtyPair>().map_err(|_| SyscallError::ENOMEM)?;
+    let buf_bytes = vec_charge_bytes::<u8>(PTY_QUEUE_CAP).map_err(|_| SyscallError::ENOMEM)?;
+    let three_bufs = buf_bytes.checked_mul(3).ok_or(SyscallError::ENOMEM)?;
+    arc_bytes
+        .checked_add(three_bufs)
+        .ok_or(SyscallError::ENOMEM)
+}
+
+/// Allocate a new PTY pair (invoked when opening `/dev/ptmx`).
+pub fn allocate_pty(owner_uid: u32, owner_gid: u32) -> Result<PtyEndpoint, SyscallError> {
+    let generation = NEXT_PTY_GENERATION
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_add(1))
+        .map_err(|_| SyscallError::ENOSPC)?;
+
+    let charge_bytes = pty_pair_heap_charge_bytes()?;
+    let reservation =
+        try_reserve_heap(HeapClass::Vfs, charge_bytes).map_err(|_| SyscallError::ENOMEM)?;
+    let discipline = NttyDiscipline::try_new()?;
+    let heap_charge = reservation.commit().map_err(|_| SyscallError::ENOMEM)?;
+
+    let state = PtyState {
+        locked: true,
+        master_open_count: 1,
+        slave_open_count: 0,
+        slave_ever_opened: false,
+        session_sid: None,
+        fg_pgid: 0,
+        winsize: WinSize::DEFAULT,
+        owner_uid,
+        owner_gid,
+        discipline,
+    };
+
+    // Reserve a free slot first so we can stamp the exact PTY index cleanly.
+    let mut reg = PTY_REGISTRY.lock();
+    let free_idx = reg
+        .iter()
+        .position(Option::is_none)
+        .ok_or(SyscallError::ENOSPC)?;
+
+    let pair = Arc::try_new(PtyPair {
+        index: free_idx as u32,
+        generation,
+        inner: Mutex::new(state),
+        master_rx_wait: net::WaitQueue::new(HeapClass::Vfs),
+        master_rx_seq: AtomicU64::new(0),
+        master_tx_wait: net::WaitQueue::new(HeapClass::Vfs),
+        master_tx_seq: AtomicU64::new(0),
+        slave_rx_wait: net::WaitQueue::new(HeapClass::Vfs),
+        slave_rx_seq: AtomicU64::new(0),
+        slave_tx_wait: net::WaitQueue::new(HeapClass::Vfs),
+        slave_tx_seq: AtomicU64::new(0),
+        _heap_charge: heap_charge,
+    })
+    .map_err(|_| SyscallError::ENOMEM)?;
+
+    reg[free_idx] = Some(Arc::clone(&pair));
+    drop(reg);
+
+    Ok(PtyEndpoint {
+        pair,
+        is_master: true,
+    })
+}
+
+/// Open the slave endpoint for `/dev/pts/<index>`, verifying generation match,
+/// live master, and unlocked state (`TIOCSPTLCK(0)`).
+pub fn open_slave(index: u32, expected_generation: u64) -> Result<PtyEndpoint, SyscallError> {
+    let pair = {
+        let reg = PTY_REGISTRY.lock();
+        let slot = reg.get(index as usize).and_then(Option::as_ref);
+        match slot {
+            Some(arc) if arc.generation == expected_generation => Arc::clone(arc),
+            _ => return Err(SyscallError::EIO),
+        }
+    };
+
+    {
+        let mut st = pair.inner.lock();
+        if st.master_open_count == 0 || st.locked {
+            return Err(SyscallError::EIO);
+        }
+        st.slave_open_count = st
+            .slave_open_count
+            .checked_add(1)
+            .ok_or(SyscallError::EMFILE)?;
+        st.slave_ever_opened = true;
+    }
+
+    pair.wake_master_tx();
+    Ok(PtyEndpoint {
+        pair,
+        is_master: false,
+    })
+}
+
+/// Open the slave endpoint for a process's controlling PTY (`/dev/tty`),
+/// verifying that `caller_sid` still owns this PTY session.
+pub fn open_slave_by_generation(
+    generation: u64,
+    caller_sid: ProcessId,
+) -> Result<PtyEndpoint, SyscallError> {
+    let pair = get_pty_by_generation(generation).ok_or(SyscallError::ENXIO)?;
+    {
+        let mut st = pair.inner.lock();
+        if st.session_sid != Some(caller_sid) {
+            return Err(SyscallError::ENXIO);
+        }
+        if st.master_open_count == 0 {
+            return Err(SyscallError::EIO);
+        }
+        st.slave_open_count = st
+            .slave_open_count
+            .checked_add(1)
+            .ok_or(SyscallError::EMFILE)?;
+        st.slave_ever_opened = true;
+    }
+    pair.wake_master_tx();
+    Ok(PtyEndpoint {
+        pair,
+        is_master: false,
+    })
+}
+
+/// Look up a live `PtyPair` by its unique generation ID.
+pub fn get_pty_by_generation(generation: u64) -> Option<Arc<PtyPair>> {
+    if generation < 2 {
+        return None;
+    }
+    let reg = PTY_REGISTRY.lock();
+    for slot in reg.iter().flatten() {
+        if slot.generation == generation {
+            return Some(Arc::clone(slot));
+        }
+    }
+    None
+}
+
+/// Look up live `devpts` metadata for `/dev/pts/<index>`.
+pub fn lookup_active_pty(index: u32) -> Option<PtySlaveInfo> {
+    let pair = {
+        let reg = PTY_REGISTRY.lock();
+        reg.get(index as usize).and_then(Option::as_ref).cloned()?
+    };
+    let st = pair.inner.lock();
+    if st.master_open_count == 0 && st.slave_open_count == 0 {
+        return None;
+    }
+    Some(PtySlaveInfo {
+        index: pair.index,
+        generation: pair.generation,
+        uid: st.owner_uid,
+        gid: st.owner_gid,
+    })
+}
+
+/// Allocation-free snapshot of active PTY indices for `devpts` `readdir`.
+pub fn list_active_ptys(out: &mut [u32; MAX_PTYS]) -> usize {
+    let reg = PTY_REGISTRY.lock();
+    let mut count = 0usize;
+    for slot in reg.iter().flatten() {
+        if count < out.len() {
+            out[count] = slot.index;
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Non-consuming `poll`/`epoll` readiness probe keyed by `(pty_gen, is_master)`.
+pub fn poll_status_by_generation(pty_gen: u64, is_master: bool) -> PollStatus {
+    match get_pty_by_generation(pty_gen) {
+        Some(pair) => pair.poll_status(is_master),
+        None => PollStatus {
+            readable: true,
+            writable: false,
+            hup: true,
+            err: false,
+            rdhup: false,
+        },
+    }
+}
+
+/// Auto-attach a newly published PTY slave FD as the caller's controlling terminal
+/// when opened without `O_NOCTTY` by a session leader with no existing ctty.
+/// Uses atomic CAS on `ThreadGroup::ctty` to prevent multi-thread double-attachment.
+pub(crate) fn maybe_auto_attach_ctty_by_ref(ep: PtyEndpointRef) {
+    if ep.is_master {
+        return;
+    }
+    let Some(pair) = get_pty_by_generation(ep.generation) else {
+        return;
+    };
+    let Some(pid) = crate::process::current_pid() else {
+        return;
+    };
+    let Some(proc_arc) = crate::process::get_process(pid) else {
+        return;
+    };
+    let (tgid, sid, pgid, has_ctty) = {
+        let p = proc_arc.lock();
+        (
+            p.tgid,
+            p.thread_group.sid(),
+            p.thread_group.pgid(),
+            p.thread_group.has_ctty(),
+        )
+    };
+    if tgid != sid || has_ctty {
+        return;
+    }
+    if pair.try_auto_attach_session(sid, pgid) {
+        if let Err(existing) = proc_arc
+            .lock()
+            .thread_group
+            .try_claim_ctty_pty(ep.generation)
+        {
+            // Only detach if a sibling thread bound a DIFFERENT controlling terminal.
+            if existing != ep.generation {
+                let _ = pair.detach_session(sid);
+            }
+        }
+    }
+}
+
+/// Release any PTY controlling-terminal ownership held by exiting session leader `sid`.
+/// Clears `ThreadGroup::ctty` on remaining session members and sends `SIGHUP` + `SIGCONT`
+/// to the former foreground process group strictly outside all PTY locks.
+pub fn release_session_ctty(sid: ProcessId) {
+    if ACTIVE_PTY_SESSIONS.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut pairs: [Option<Arc<PtyPair>>; MAX_PTYS] = [NONE_PTY; MAX_PTYS];
+    let mut count = 0usize;
+    {
+        let reg = PTY_REGISTRY.lock();
+        for slot in reg.iter().flatten() {
+            if count < pairs.len() {
+                pairs[count] = Some(Arc::clone(slot));
+                count += 1;
+            }
+        }
+    }
+    for slot in &mut pairs[..count] {
+        if let Some(pair) = slot.take() {
+            let gen = pair.generation;
+            let (was_owner, old_fg) = {
+                let mut st = pair.inner.lock();
+                if st.session_sid == Some(sid) {
+                    let fg = st.fg_pgid;
+                    st.session_sid = None;
+                    st.fg_pgid = 0;
+                    let _ = ACTIVE_PTY_SESSIONS.fetch_update(
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                        |v| Some(v.saturating_sub(1)),
+                    );
+                    (true, fg)
+                } else {
+                    (false, 0)
+                }
+            };
+            if was_owner {
+                crate::process::clear_session_ctty(sid, gen);
+                if old_fg != 0 {
+                    crate::tty::deliver_signal_to_pgid(old_fg, Signal::SIGHUP);
+                    crate::tty::deliver_signal_to_pgid(old_fg, Signal::SIGCONT);
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spin::Mutex as TestMutex;
+
+    static PTY_TEST_SERIAL: TestMutex<()> = TestMutex::new(());
+
+    fn read_to_vec(ep: &PtyEndpoint, cap: usize, nonblock: bool) -> Result<Vec<u8>, SyscallError> {
+        let mut buf = alloc::vec![0u8; cap];
+        let mut out = Vec::new();
+        let n = ep.read_with_commit(&mut buf, nonblock, &mut |bytes| {
+            out.extend_from_slice(bytes);
+            Ok(())
+        })?;
+        assert_eq!(out.len(), n);
+        Ok(out)
+    }
+
+    #[test]
+    fn pty_allocate_lock_unlock_and_reuse_generation() {
+        let _guard = PTY_TEST_SERIAL.lock();
+
+        let master = allocate_pty(1000, 1000).expect("allocate pty");
+        let idx = master.index();
+        let gen1 = master.generation();
+        assert!(gen1 >= 2);
+
+        let pair = get_pty_by_generation(gen1).expect("lookup live pty");
+        assert!(pair.is_locked());
+
+        // Opening locked slave must fail with EIO.
+        assert_eq!(open_slave(idx, gen1).err(), Some(SyscallError::EIO));
+
+        // Unlock and open slave.
+        pair.set_locked(false);
+        let slave = open_slave(idx, gen1).expect("open unlocked slave");
+        let info = lookup_active_pty(idx).expect("devpts info");
+        assert_eq!(info.uid, 1000);
+        assert_eq!(info.gid, 1000);
+        assert_eq!(info.generation, gen1);
+
+        // Close both ends -> slot reclaimed and generation never reused.
+        drop(slave);
+        drop(master);
+        drop(pair);
+        assert!(get_pty_by_generation(gen1).is_none());
+
+        let master2 = allocate_pty(0, 0).expect("allocate second pty");
+        assert_ne!(master2.generation(), gen1);
+        drop(master2);
+    }
+
+    #[test]
+    fn pty_canonical_editing_echo_lines_and_eof() {
+        let _guard = PTY_TEST_SERIAL.lock();
+
+        let master = allocate_pty(0, 0).expect("allocate pty");
+        let pair = get_pty_by_generation(master.generation()).unwrap();
+        pair.set_locked(false);
+        let slave = open_slave(master.index(), master.generation()).expect("open slave");
+
+        // Type "ab" + DEL + "c\r" -> ICRNL turns '\r' into '\n', VERASE erases 'b'.
+        assert_eq!(master.write(b"ab\x7fc\r", true).unwrap(), 5);
+
+        // Slave receives "ac\n".
+        assert_eq!(read_to_vec(&slave, 64, true).unwrap(), b"ac\n");
+
+        // Master receives echo: "ab" + "\x08 \x08" + "c\r\n" (OPOST|ONLCR).
+        assert_eq!(read_to_vec(&master, 64, true).unwrap(), b"ab\x08 \x08c\r\n");
+
+        // Two lines committed together must be returned one line per read().
+        assert_eq!(master.write(b"one\ntwo\n", true).unwrap(), 8);
+        assert_eq!(read_to_vec(&slave, 64, true).unwrap(), b"one\n");
+        assert_eq!(read_to_vec(&slave, 64, true).unwrap(), b"two\n");
+        assert_eq!(
+            read_to_vec(&slave, 64, true).err(),
+            Some(SyscallError::EAGAIN)
+        );
+
+        // VKILL (^U) clears edit buffer before newline.
+        assert_eq!(master.write(b"junk\x15ok\n", true).unwrap(), 8);
+        assert_eq!(read_to_vec(&slave, 64, true).unwrap(), b"ok\n");
+
+        // VEOF (^D) on non-empty edit flushes without newline; second ^D delivers 0-byte EOF.
+        assert_eq!(master.write(b"abc\x04\x04", true).unwrap(), 5);
+        assert_eq!(read_to_vec(&slave, 64, true).unwrap(), b"abc");
+        assert_eq!(read_to_vec(&slave, 64, true).unwrap(), b"");
+        assert_eq!(
+            read_to_vec(&slave, 64, true).err(),
+            Some(SyscallError::EAGAIN)
+        );
+
+        drop(slave);
+        drop(master);
+    }
+
+    #[test]
+    fn pty_raw_mode_and_efault_rollback() {
+        let _guard = PTY_TEST_SERIAL.lock();
+
+        let master = allocate_pty(0, 0).expect("allocate pty");
+        let pair = get_pty_by_generation(master.generation()).unwrap();
+        pair.set_locked(false);
+        let slave = open_slave(master.index(), master.generation()).expect("open slave");
+
+        // Switch to raw mode (!ICANON, !ECHO, !OPOST, VMIN=1, VTIME=0).
+        let mut raw_t = ConsoleTermios::from_bytes(&pair.get_termios_bytes());
+        raw_t.c_lflag &= !(ICANON | ECHO | ISIG);
+        raw_t.c_oflag &= !OPOST;
+        raw_t.c_iflag &= !ICRNL;
+        raw_t.c_cc[VMIN] = 1;
+        raw_t.c_cc[VTIME] = 0;
+        pair.set_termios_bytes(&raw_t.to_bytes(), false);
+
+        // Master writes bytes without newline -> immediately readable by slave, zero echo.
+        assert_eq!(master.write(b"xyz", true).unwrap(), 3);
+        assert_eq!(
+            read_to_vec(&master, 16, true).err(),
+            Some(SyscallError::EAGAIN)
+        );
+
+        // Simulate EFAULT during copyout -> bytes must remain intact for next read.
+        let mut scratch = [0u8; 8];
+        let fault = slave.read_with_commit(&mut scratch, true, &mut |_| Err(SyscallError::EFAULT));
+        assert_eq!(fault, Err(SyscallError::EFAULT));
+        assert_eq!(read_to_vec(&slave, 8, true).unwrap(), b"xyz");
+
+        // Slave writes raw '\n' -> master receives '\n' (no '\r\n' since !OPOST).
+        assert_eq!(slave.write(b"hi\n", true).unwrap(), 3);
+        assert_eq!(read_to_vec(&master, 8, true).unwrap(), b"hi\n");
+
+        drop(slave);
+        drop(master);
+    }
+
+    #[test]
+    fn pty_hup_and_peer_close_semantics() {
+        let _guard = PTY_TEST_SERIAL.lock();
+
+        // Case 1: Master before slave ever opened has no HUP.
+        let master = allocate_pty(0, 0).expect("allocate pty");
+        let pair = get_pty_by_generation(master.generation()).unwrap();
+        let st_initial = pair.poll_status(true);
+        assert!(!st_initial.hup);
+        assert_eq!(
+            read_to_vec(&master, 16, true).err(),
+            Some(SyscallError::EAGAIN)
+        );
+
+        // Open slave, write buffered data, then close slave -> master drains then gets EIO + HUP.
+        pair.set_locked(false);
+        let slave = open_slave(master.index(), master.generation()).expect("open slave");
+        assert_eq!(slave.write(b"bye", true).unwrap(), 3);
+        drop(slave);
+
+        let st_after_slave_close = pair.poll_status(true);
+        assert!(st_after_slave_close.hup);
+        assert!(st_after_slave_close.readable);
+        assert_eq!(read_to_vec(&master, 16, true).unwrap(), b"bye");
+        assert_eq!(
+            read_to_vec(&master, 16, true).err(),
+            Some(SyscallError::EIO)
+        );
+        drop(master);
+        drop(pair);
+
+        // Case 2: Master closes while slave open -> slave drains then gets EOF (0) + HUP, write -> EIO.
+        let master2 = allocate_pty(0, 0).expect("allocate pty 2");
+        let pair2 = get_pty_by_generation(master2.generation()).unwrap();
+        pair2.set_locked(false);
+        let slave2 = open_slave(master2.index(), master2.generation()).expect("open slave 2");
+        assert_eq!(master2.write(b"last\n", true).unwrap(), 5);
+        drop(master2);
+
+        let st_slave = pair2.poll_status(false);
+        assert!(st_slave.hup);
+        assert!(st_slave.readable);
+        assert_eq!(read_to_vec(&slave2, 16, true).unwrap(), b"last\n");
+        assert_eq!(read_to_vec(&slave2, 16, true).unwrap(), b"");
+        assert_eq!(slave2.write(b"x", true).err(), Some(SyscallError::EIO));
+
+        drop(slave2);
+        drop(pair2);
+    }
+
+    #[test]
+    fn pty_isig_flushes_input_and_echoes_caret() {
+        let _guard = PTY_TEST_SERIAL.lock();
+
+        let mut disc = NttyDiscipline::try_new().expect("discipline");
+        let (n1, sigs1, _, _, _) = disc.process_master_input(b"hello");
+        assert_eq!(n1, 5);
+        assert_eq!(sigs1.count, 0);
+        assert_eq!(disc.canon_edit_len, 5);
+
+        let (n2, sigs2, echoed, _, flushed) = disc.process_master_input(b"\x03");
+        assert_eq!(n2, 1);
+        assert_eq!(sigs2.count, 1);
+        assert_eq!(sigs2.signals[0], Some(Signal::SIGINT));
+        assert!(echoed);
+        assert!(flushed);
+        // Default !NOFLSH clears both pending input edit buffer and pending output on ISIG, then echoes ^C.
+        assert_eq!(disc.canon_edit_len, 0);
+
+        let mut out = [0u8; 16];
+        let cap = out.len();
+        let m = disc.master_rx.pop_into(&mut out, cap);
+        assert_eq!(&out[..m], b"^C");
+    }
+
+    #[test]
+    fn pty_canon_max_line_onlcr_pollout_and_session_guards() {
+        let _guard = PTY_TEST_SERIAL.lock();
+
+        // 1. 4095 regular bytes + '\n' must commit cleanly and keep master_can_write() true.
+        let mut disc = NttyDiscipline::try_new().expect("discipline");
+        let line = alloc::vec![b'a'; PTY_QUEUE_CAP - 1];
+        let (n1, _, _, _, _) = disc.process_master_input(&line);
+        assert_eq!(n1, PTY_QUEUE_CAP - 1);
+        assert!(
+            disc.master_can_write(),
+            "poll(POLLOUT) must remain writable at 4095 uncommitted bytes when slave_rx is empty"
+        );
+        let (n2, _, _, committed, _) = disc.process_master_input(b"\n");
+        assert_eq!(n2, 1);
+        assert!(committed);
+        assert_eq!(disc.slave_readable_bytes(), PTY_QUEUE_CAP);
+
+        // 2. Under OPOST|ONLCR, slave_can_write requires >= 2 bytes free so poll(POLLOUT) won't livelock.
+        disc.flush_output();
+        for _ in 0..(PTY_QUEUE_CAP - 1) {
+            assert!(disc.master_rx.push(b'x'));
+        }
+        assert_eq!(disc.master_rx.available(), 1);
+        assert!(!disc.slave_can_write());
+        assert_eq!(disc.process_slave_output(b"\n"), 0);
+
+        // 3. Cross-session /dev/tty open is rejected with ENXIO; attach after master close fails EIO.
+        let master = allocate_pty(1000, 1000).expect("allocate pty");
+        let gen = master.generation();
+        let pair = get_pty_by_generation(gen).expect("pair");
+        pair.set_locked(false);
+        let slave = open_slave(master.index(), gen).expect("open slave");
+
+        assert_eq!(pair.attach_session(100, 100, false, false), Ok(None));
+        assert_eq!(
+            open_slave_by_generation(gen, 200).err(),
+            Some(SyscallError::ENXIO)
+        );
+        let tty_ok = open_slave_by_generation(gen, 100).expect("owner session /dev/tty");
+        drop(tty_ok);
+
+        // Steal from session 100 to session 200 -> session 100 immediately denied.
+        assert_eq!(pair.attach_session(200, 200, true, true), Ok(Some(100)));
+        assert_eq!(
+            open_slave_by_generation(gen, 100).err(),
+            Some(SyscallError::ENXIO)
+        );
+
+        // Close master -> attach_session must reject with EIO and ACTIVE_PTY_SESSIONS must return to 0.
+        let before_drop = ACTIVE_PTY_SESSIONS.load(Ordering::Acquire);
+        assert!(before_drop >= 1);
+        drop(master);
+        assert_eq!(
+            pair.attach_session(300, 300, false, false),
+            Err(SyscallError::EIO)
+        );
+        drop(slave);
+        drop(pair);
+    }
+
+    #[test]
+    fn pty_winsize_wire_roundtrip() {
+        let ws = WinSize {
+            ws_row: 40,
+            ws_col: 120,
+            ws_xpixel: 960,
+            ws_ypixel: 640,
+        };
+        assert_eq!(WinSize::from_bytes(&ws.to_bytes()), ws);
+    }
+}

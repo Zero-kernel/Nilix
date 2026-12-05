@@ -439,6 +439,8 @@ impl OpenFlags {
     pub const O_CREAT: u32 = 0o100;
     /// Fail if file exists (with O_CREAT)
     pub const O_EXCL: u32 = 0o200;
+    /// Do not assign controlling terminal on open (Linux x86-64 ABI)
+    pub const O_NOCTTY: u32 = 0o400;
     /// Truncate file to zero length
     pub const O_TRUNC: u32 = 0o1000;
     /// Append mode
@@ -525,6 +527,11 @@ impl OpenFlags {
     /// Check if exclusive creation is requested (O_EXCL)
     pub fn is_exclusive(&self) -> bool {
         (self.0 & Self::O_EXCL) != 0
+    }
+
+    /// Check if O_NOCTTY is set
+    pub fn is_noctty(&self) -> bool {
+        (self.0 & Self::O_NOCTTY) != 0
     }
 
     /// Check if final symlink should not be followed (O_NOFOLLOW)

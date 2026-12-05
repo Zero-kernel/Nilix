@@ -72,6 +72,11 @@ pub(super) enum FdKind {
         pidfd_id: u64,
         target_tgid: ProcessId,
     },
+    /// A PTY master or slave fd (Copy-only generation ID).
+    Pty {
+        pty_gen: u64,
+        is_master: bool,
+    },
     /// A socket fd whose capability no longer validates → report IN|ERR|HUP.
     SocketStale,
     /// Linux DEFAULT_POLLMASK (regular files, ns fds, unknown): always ready.
@@ -98,6 +103,11 @@ impl FdKind {
             Self::TimerFd { timerfd_id } => Some(WaitKey::TimerFd(*timerfd_id)),
             Self::SignalFd { signalfd_id } => Some(WaitKey::SignalFd(*signalfd_id)),
             Self::PidFd { target_tgid, .. } => Some(WaitKey::PidFd(*target_tgid as u64)),
+            Self::Pty { pty_gen, is_master } => Some(if *is_master {
+                WaitKey::PtyMaster(*pty_gen)
+            } else {
+                WaitKey::PtySlave(*pty_gen)
+            }),
             Self::SocketStale | Self::AlwaysReady | Self::Nval | Self::Skip => None,
         }
     }
@@ -184,6 +194,7 @@ pub(super) fn poll_classify(process: &crate::process::Process, fd: i32) -> FdKin
                     Err(_) => FdKind::SocketStale,
                 }
             }
+            crate::poll::PollArm::Pty { pty_gen, is_master } => FdKind::Pty { pty_gen, is_master },
             crate::poll::PollArm::Epoll { cap_id, epoll_id } => {
                 match process.capability_lookup(cap_id) {
                     Ok(entry) => match entry.object {
@@ -374,6 +385,9 @@ pub(super) fn poll_probe(kind: &FdKind) -> i16 {
                     })
                 }
             }
+        }
+        FdKind::Pty { pty_gen, is_master } => {
+            status_to_bits(&crate::pty::poll_status_by_generation(*pty_gen, *is_master))
         }
         FdKind::Epoll { epoll_id } => match crate::epoll::get_epoll_instance(*epoll_id) {
             None => POLLIN | POLLERR | POLLHUP,

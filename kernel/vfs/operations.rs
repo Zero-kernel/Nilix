@@ -462,6 +462,7 @@ impl Vfs {
             root_mount_table: spin::Once::new(),
             devfs: RwLock::new(None),
             devfs_write_state: RwLock::new(None),
+            devpts: RwLock::new(None),
             retirement: RwLock::new(None),
             exec_handles: RwLock::new(mm::AdmittedVec::new(HeapClass::Vfs)),
         }
@@ -717,6 +718,10 @@ impl Vfs {
         .expect("boot: devfs mount failed");
         *self.devfs.write() = Some(devfs);
         *self.devfs_write_state.write() = Some(devfs_fs_state);
+        let devpts = crate::devpts::DevPtsFs::new();
+        self.mount_in_namespace(&ns, "/dev/pts", devpts.clone())
+            .expect("boot: devpts mount failed");
+        *self.devpts.write() = Some(devpts);
         self.mount_in_namespace(
             &ns,
             "/proc",
@@ -1581,6 +1586,28 @@ impl Vfs {
                 shared_fs_state = self.devfs_write_state.read().clone();
                 let guard = self.devfs.read();
                 guard.as_ref().cloned().ok_or(SyscallError::ENODEV)?
+            }
+            "devpts" => {
+                if let Some(opts) = non_empty_data {
+                    for tok in opts.split(',').filter(|t| !t.is_empty()) {
+                        let valid = matches!(
+                            tok,
+                            "newinstance" | "rw" | "ro" | "nosuid" | "noexec" | "nodev"
+                        ) || tok.starts_with("mode=")
+                            || tok.starts_with("ptmxmode=")
+                            || tok.starts_with("gid=")
+                            || tok.starts_with("uid=");
+                        if !valid {
+                            return Err(SyscallError::EINVAL);
+                        }
+                    }
+                }
+                if let Some(existing) = self.devpts.read().as_ref() {
+                    existing.clone()
+                } else {
+                    crate::devpts::DevPtsFs::try_new()
+                        .map_err(crate::manager::fs_error_to_syscall)?
+                }
             }
             "cgroup2" => {
                 if non_empty_data.is_some() {

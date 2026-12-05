@@ -480,6 +480,9 @@ fn fd_read_callback(
             }
             return res.map_err(fs_error_to_syscall);
         }
+        if file_clone.is_pty() {
+            return file_clone.pty_read_with_commit(buf, copyout);
+        }
 
         // Serialize the shared open-file description, read at the
         // current offset, copy out, and publish the new offset last. A usercopy
