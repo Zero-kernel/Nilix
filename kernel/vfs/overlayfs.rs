@@ -498,6 +498,14 @@ impl OverlayFs {
             .map_err(|_| FsError::NoSpace)
     }
 
+    fn alloc_work_seq(&self) -> Result<u64, FsError> {
+        self.next_work_seq
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                cur.checked_add(1)
+            })
+            .map_err(|_| FsError::NoSpace)
+    }
+
     /// Look up or allocate the persistent overlay inode number for `(backing_fs_id, backing_ino)`.
     fn resolve_or_alloc_ino(&self, backing_fs_id: u64, backing_ino: u64) -> Result<u64, FsError> {
         let key = (backing_fs_id, backing_ino);
@@ -976,7 +984,7 @@ impl OverlayFs {
         let upper_inode: Arc<dyn Inode> = match lower_stat.mode.file_type {
             FileType::Regular => {
                 // Stage in `workdir` under a unique temporary name.
-                let seq = self.next_work_seq.fetch_add(1, Ordering::Relaxed);
+                let seq = self.alloc_work_seq()?;
                 let tmp_name = try_work_tmp_name(".copyup-", seq)?;
 
                 let staged = work_layer.fs.create(
@@ -1121,7 +1129,7 @@ impl OverlayFs {
                     .map_err(|_| FsError::Invalid)?;
 
                 // Stage symlink in `workdir` and atomically rename into `upperdir`.
-                let seq = self.next_work_seq.fetch_add(1, Ordering::Relaxed);
+                let seq = self.alloc_work_seq()?;
                 let tmp_name = try_work_tmp_name(".copyup-", seq)?;
 
                 let staged =
@@ -1187,7 +1195,7 @@ impl OverlayFs {
             }
             other @ (FileType::Fifo | FileType::Socket) => {
                 // Stage special node in `workdir`, apply metadata, and rename atomically.
-                let seq = self.next_work_seq.fetch_add(1, Ordering::Relaxed);
+                let seq = self.alloc_work_seq()?;
                 let tmp_name = try_work_tmp_name(".copyup-", seq)?;
 
                 let staged = work_layer.fs.create(
@@ -1403,7 +1411,7 @@ impl OverlayFs {
         context: &MutationContext<'_>,
     ) -> Result<(AdmittedString, Arc<dyn Inode>), FsError> {
         let work_layer = self.work_layer()?;
-        let seq = self.next_work_seq.fetch_add(1, Ordering::Relaxed);
+        let seq = self.alloc_work_seq()?;
         let tmp_name = try_work_tmp_name(".whiteout-", seq)?;
         let wh = work_layer.fs.create(
             &work_layer.root,
@@ -1561,7 +1569,7 @@ impl FileSystem for OverlayFs {
 
         let created_upper = if !mode.is_dir() && existing_whiteout.is_some() {
             // Stage non-directory creation in `workdir` and atomically replace whiteout.
-            let seq = self.next_work_seq.fetch_add(1, Ordering::Relaxed);
+            let seq = self.alloc_work_seq()?;
             let tmp_name = try_work_tmp_name(".create-", seq)?;
 
             let staged =
@@ -2217,7 +2225,7 @@ impl FileSystem for OverlayFs {
 
         let link_upper = if let Some(wh_ino) = existing_whiteout {
             // Stage in `workdir` and atomically replace whiteout.
-            let seq = self.next_work_seq.fetch_add(1, Ordering::Relaxed);
+            let seq = self.alloc_work_seq()?;
             let tmp_name = try_work_tmp_name(".symlink-", seq)?;
 
             let staged =
@@ -2825,9 +2833,11 @@ mod tests {
     }
 
     fn read_all(inode: &Arc<dyn Inode>) -> Vec<u8> {
-        let mut out = alloc::vec![0u8; 4096];
-        let n = inode.read_at(0, &mut out).expect("read_at");
-        out.truncate(n);
+        let mut buf = [0u8; 4096];
+        let n = inode.read_at(0, &mut buf).expect("read_at");
+        let mut out = Vec::new();
+        out.try_reserve_exact(n).expect("reserve read_all");
+        out.extend_from_slice(&buf[..n]);
         out
     }
 
