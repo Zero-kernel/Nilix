@@ -17,7 +17,7 @@ const SYSCALLS: &[u32] = &[
 ];
 
 pub const SMOKE_INPUTS: &[(&str, &[u8])] = &[
-    ("getpid", &[1, 1, 0]),
+    ("getpid", &[2, 1, 0, 1, 0]),
     ("uname", &[1, 12, 1, 3, 0x86, 0x01]),
 ];
 
@@ -113,6 +113,8 @@ mod tests {
                 args: vec![]
             }
         );
+        assert_eq!(pid.syscalls.len(), 2);
+        assert_eq!(pid.syscalls[0], pid.syscalls[1]);
         let uname = parse_fuzzer_input(SMOKE_INPUTS[1].1).unwrap();
         assert_eq!(uname.syscalls[0].number, 63);
         assert_eq!(

@@ -12,16 +12,8 @@ struct VfsPathFuzzInput {
     second: String,
 }
 
-// Drives the REAL kernel VFS path helpers in `kernel/vfs` — `normalize_path`
-// (the R32-VFS-1 `..`-escape guard used before every open/stat/mount) and
-// `split_path` (parent/basename). These run on user-supplied path strings BEFORE
-// any mount-table or inode state is touched, so they are pure and host-safe. The
-// goal is to prove no path string can panic them (index-out-of-range on multibyte
-// UTF-8 boundaries, empty components, all-slashes, etc.). A crash is a real
-// finding; a returned Err (PermDenied/Invalid) is correct behaviour.
+// Shared semantic oracle also runs deterministically on every relevant PR.
 fuzz_target!(|input: VfsPathFuzzInput| {
-    let _ = vfs::normalize_path(&input.path);
-    let _ = vfs::split_path(&input.path);
-    let _ = vfs::normalize_path(&input.second);
-    let _ = vfs::split_path(&input.second);
+    nilix_fuzz::properties::check_path(&input.path);
+    nilix_fuzz::properties::check_path(&input.second);
 });

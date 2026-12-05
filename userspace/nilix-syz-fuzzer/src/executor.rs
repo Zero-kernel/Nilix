@@ -237,6 +237,17 @@ impl QemuExecutor {
                         qemu_stderr,
                     }));
                 }
+                // Emit semantic evidence only AFTER binary authentication and
+                // serial/binary identity matching. Coverage alone is not behavior.
+                std::fs::write(
+                    work_dir.join("authenticated-returns.json"),
+                    serde_json::to_vec(&serde_json::json!({
+                        "sequence": encoded.binding.sequence_hex(),
+                        "run": encoded.binding.run_hex(),
+                        "program": encoded.binding.program_hex(),
+                        "returns": decoded.returns,
+                    }))?,
+                )?;
                 Ok(ExecutionResult::Success(decoded.coverage))
             }
             Observation::GuestFailure { stage, code } => Ok(ExecutionResult::Crash(CrashInfo {

@@ -2221,7 +2221,53 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::sha256::{with_sha_ni_batch_irqs_disabled, Sha256, ShaNiScratch};
+
+    #[test]
+    fn sha256_known_answers_and_random_streaming() {
+        // FIPS 180-4 / NIST SHA-256 known answers: independent of both paths.
+        for (input, hex) in [
+            (
+                b"".as_slice(),
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+            (
+                b"abc".as_slice(),
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+            (
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq".as_slice(),
+                "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+            ),
+        ] {
+            let mut expected = [0u8; 32];
+            for (i, byte) in expected.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap();
+            }
+            assert_eq!(Sha256::digest(input), expected);
+            assert_eq!(software_sha256_reference(input), expected);
+        }
+        let mut rng = 0x5eed_u64;
+        let mut data = [0u8; 8193];
+        for case in 0..512 {
+            for byte in &mut data {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                *byte = rng as u8;
+            }
+            let len = rng as usize % data.len();
+            let bytes = &data[1..1 + len]; // deliberately unaligned
+            let expected = software_sha256_reference(bytes);
+            assert_eq!(Sha256::digest(bytes), expected, "case {case}");
+            let mut stream = Sha256::new();
+            for chunk in bytes.chunks(1 + case % 257) {
+                stream.update(chunk);
+            }
+            assert_eq!(stream.finalize(), expected, "stream case {case}");
+        }
+    }
 
     fn software_sha256_reference(data: &[u8]) -> [u8; 32] {
         // Feed 31 bytes at a time so `compress_full_blocks` never crosses the
@@ -2318,6 +2364,21 @@ mod tests {
                 })
             })
         };
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(
+            used,
+            std::is_x86_feature_detected!("sha")
+                && std::is_x86_feature_detected!("ssse3")
+                && std::is_x86_feature_detected!("sse4.1"),
+            "hardware-capable host must exercise the SHA-NI batch path"
+        );
+        std::println!("SHA-NI batch hardware executed: {used}");
+        if std::env::var_os("NILIX_REQUIRE_SHA_NI").is_some() {
+            assert!(
+                used,
+                "CI required SHA-NI but only software fallback executed"
+            );
+        }
         if used {
             ShaNiScratch::scrub(&mut scratch);
         }

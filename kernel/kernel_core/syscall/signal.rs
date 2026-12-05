@@ -2,6 +2,32 @@
 
 use super::*;
 
+/// Bad frame termination is a signal outcome, not `_exit(139)`. Preserve that
+/// distinction for wait4/waitid, including a faulting non-leader whose parent
+/// waits on the retained group leader. Never hold two PCB locks or retain an
+/// Arc on the abandoned syscall stack across the no-return teardown.
+fn terminate_bad_signal_frame(pid: ProcessId) -> ! {
+    if let Some(current) = get_process(pid) {
+        let (leader_pid, group) = {
+            let mut process = current.lock();
+            process.term_sig = crate::signal::Signal::SIGSEGV.as_u8();
+            (process.tgid, Arc::clone(&process.thread_group))
+        };
+        drop(current);
+        if leader_pid != pid {
+            if let Some(leader) = get_process(leader_pid) {
+                let mut process = leader.lock();
+                // Numeric PIDs alone are not authority after exit/reuse.
+                if Arc::ptr_eq(&process.thread_group, &group) {
+                    process.term_sig = crate::signal::Signal::SIGSEGV.as_u8();
+                }
+            }
+        }
+        drop(group);
+    }
+    crate::process::terminate_group_self_and_halt(pid, 139)
+}
+
 /// sys_kill - 发送信号给进程
 ///
 /// # Arguments
@@ -248,7 +274,7 @@ pub(super) fn try_dispatch_kill_self_handler_fast(
         skip_red_zone,
     ) {
         Ok(l) => l,
-        Err(_) => crate::process::terminate_group_self_and_halt(pid, 139),
+        Err(_) => terminate_bad_signal_frame(pid),
     };
     if stack.needs_main_stack_backing(layout.frame_base, stack_floor_committed) {
         return None;
@@ -268,10 +294,10 @@ pub(super) fn try_dispatch_kill_self_handler_fast(
     )
     .is_err()
     {
-        crate::process::terminate_group_self_and_halt(pid, 139);
+        terminate_bad_signal_frame(pid);
     }
     if copy_to_user(layout.frame_base as *mut u8, buf).is_err() {
-        crate::process::terminate_group_self_and_halt(pid, 139);
+        terminate_bad_signal_frame(pid);
     }
 
     // Lock #2: single-lock commit with race re-validation.
@@ -402,13 +428,13 @@ pub(super) fn try_dispatch_rt_sigreturn_fast(
     let mut mc_uninit =
         [core::mem::MaybeUninit::<u8>::uninit(); crate::signal_frame::MCONTEXT_SIZE];
     if crate::usercopy::copy_from_user_uninit(&mut mc_uninit, mc_va as *const u8).is_err() {
-        crate::process::terminate_group_self_and_halt(pid, 139);
+        terminate_bad_signal_frame(pid);
     }
     let mc: &[u8; crate::signal_frame::MCONTEXT_SIZE] =
         unsafe { &*(mc_uninit.as_ptr() as *const [u8; crate::signal_frame::MCONTEXT_SIZE]) };
     let restored = match crate::signal_frame::parse_and_validate_mcontext(mc) {
         Ok(r) => r,
-        Err(()) => crate::process::terminate_group_self_and_halt(pid, 139),
+        Err(()) => terminate_bad_signal_frame(pid),
     };
 
     let fp_va = uc_va
@@ -423,7 +449,7 @@ pub(super) fn try_dispatch_rt_sigreturn_fast(
         )
     };
     if crate::usercopy::copy_from_user_uninit(fx_uninit, fp_va as *const u8).is_err() {
-        crate::process::terminate_group_self_and_halt(pid, 139);
+        terminate_bad_signal_frame(pid);
     }
     let fx_live: &mut [u8; crate::signal_frame::FXSAVE_SIZE] =
         unsafe { &mut *(fx_ptr as *mut [u8; crate::signal_frame::FXSAVE_SIZE]) };
@@ -2057,7 +2083,7 @@ pub(super) fn sys_rt_sigreturn(
         {
             drop(proc);
             drop(proc_arc);
-            crate::process::terminate_group_self_and_halt(pid, 139);
+            terminate_bad_signal_frame(pid);
         }
         proc.saved_frame_ptr
     };
@@ -2093,7 +2119,7 @@ pub(super) fn sys_rt_sigreturn(
         [core::mem::MaybeUninit::<u8>::uninit(); crate::signal_frame::MCONTEXT_SIZE];
     if crate::usercopy::copy_from_user_uninit(&mut mc_uninit, mc_va as *const u8).is_err() {
         drop(proc_arc);
-        crate::process::terminate_group_self_and_halt(pid, 139);
+        terminate_bad_signal_frame(pid);
     }
     // SAFETY: `copy_from_user_uninit` initialized all `MCONTEXT_SIZE` bytes.
     let mc: &[u8; crate::signal_frame::MCONTEXT_SIZE] =
@@ -2102,7 +2128,7 @@ pub(super) fn sys_rt_sigreturn(
         Ok(r) => r,
         Err(()) => {
             drop(proc_arc);
-            crate::process::terminate_group_self_and_halt(pid, 139);
+            terminate_bad_signal_frame(pid);
         }
     };
 
@@ -2122,7 +2148,7 @@ pub(super) fn sys_rt_sigreturn(
     };
     if crate::usercopy::copy_from_user_uninit(fx_uninit, fp_va as *const u8).is_err() {
         drop(proc_arc);
-        crate::process::terminate_group_self_and_halt(pid, 139);
+        terminate_bad_signal_frame(pid);
     }
     let fx_live: &mut [u8; crate::signal_frame::FXSAVE_SIZE] =
         unsafe { &mut *(fx_ptr as *mut [u8; crate::signal_frame::FXSAVE_SIZE]) };
@@ -3005,7 +3031,7 @@ pub(super) fn finish_signal_tail_step(
         // review: no PCB reference may outlive the abandoned stack.
         Err(_) => {
             drop(proc_arc);
-            crate::process::terminate_group_self_and_halt(pid, 139)
+            terminate_bad_signal_frame(pid)
         }
     };
     // SAFETY: `fpstate` (`bytes[440..]`) was written and sanitized above;
@@ -3026,7 +3052,7 @@ pub(super) fn finish_signal_tail_step(
     {
         // Corrupt layout (len mismatch) — same fatal disposition as a failed layout.
         drop(proc_arc);
-        crate::process::terminate_group_self_and_halt(pid, 139);
+        terminate_bad_signal_frame(pid);
     }
     // PRE-GROW the user stack to back the sigframe write
     // (Ring-0 writer #1 of 3). The sigframe writes to [frame_base, rsp), which may
@@ -3038,7 +3064,7 @@ pub(super) fn finish_signal_tail_step(
     ) {
         if ensure_stack_backed(pid, layout.frame_base as usize).is_err() {
             drop(proc_arc);
-            crate::process::terminate_group_self_and_halt(pid, 139);
+            terminate_bad_signal_frame(pid);
         }
     }
     // A copy_to_user fault (unmapped / over-grown stack) is fatal SIGSEGV — NEVER
@@ -3046,7 +3072,7 @@ pub(super) fn finish_signal_tail_step(
     // (that would recurse). The pending bit is still set; we do not return.
     if copy_to_user(layout.frame_base as *mut u8, buf).is_err() {
         drop(proc_arc);
-        crate::process::terminate_group_self_and_halt(pid, 139);
+        terminate_bad_signal_frame(pid);
     }
 
     // Phase 3: SINGLE-LOCK COMMIT — validate `saved_frame_ptr`, redirect the live

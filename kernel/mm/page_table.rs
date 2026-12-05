@@ -5116,6 +5116,12 @@ fn cpu_physical_address_bits() -> Option<u8> {
     Some(bits)
 }
 
+/// Host-only seam into the production range validator; no simulated mappings.
+#[cfg(feature = "host_harness")]
+pub fn validate_physical_range_for_test(start: u64, len: u64, bits: u8) -> Option<u64> {
+    checked_physical_range_for_bits(start, len, bits).map(|addr| addr.as_u64())
+}
+
 fn checked_physical_range_for_bits(start: u64, len: u64, bits: u8) -> Option<PhysAddr> {
     if len == 0 || bits == 0 || bits > 52 {
         return None;

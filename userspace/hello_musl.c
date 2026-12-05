@@ -29,6 +29,7 @@
 #include "vfs_context_probe.c"
 #include "tls_context_probe.c"
 #include "pthread_probe.c"
+#include "ipc_lifetime_probe.c"
 
 #ifdef KSA_OPEN_FAULT_PROBE
 #include "open_fault_probe.c"
@@ -429,6 +430,7 @@ int main(int argc, char *argv[]) {
     if (tid_clear_smoke()) return 1;
     if (tls_context_smoke()) return 1;
     if (pthread_smoke() || pthread_signal_smoke()) return 1;
+    if (ipc_lifetime_smoke() || signal_frame_lifetime_smoke()) return 1;
     if (vfs_context_probe()) return 1;
     if (wait_namespace_smoke() || blocked_default_signal_smoke()) return 1;
 #ifdef KSA_OPEN_FAULT_PROBE

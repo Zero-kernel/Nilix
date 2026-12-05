@@ -46,7 +46,23 @@ def source_identity(root, manifest, revision):
     }
 
 
-def check_guest_evidence(artifact_root, output):
+def linux_reference():
+    """Run the same small semantic contract on the Linux host.
+
+    PIDs differ between kernels; compare stability/success, not numeric identity.
+    uname field contents and general syscall behavior are outside this contract.
+    """
+    if os.uname().sysname != "Linux":
+        raise RuntimeError("syscall reference requires a Linux host")
+    first, second = os.getpid(), os.getpid()
+    if first <= 0 or first != second:
+        raise RuntimeError("Linux getpid reference failed")
+    os.sched_yield()  # raises on failure
+    return {"getpid": [1, 1], "uname": [0], "sched_yield": [0]}
+
+
+def check_guest_evidence(artifact_root, output, reference=None):
+    reference = linux_reference() if reference is None else reference
     runs = sorted(artifact_root.glob("nilix-syz-v2-*"))
     launched = re.findall(r"^NILIX_SYZ_QEMU_STARTED pid=([1-9][0-9]*) artifacts=(.+)$", output, re.M)
     if len(runs) != 3 or len(launched) != 3:
@@ -62,12 +78,31 @@ def check_guest_evidence(artifact_root, output):
         raise RuntimeError("missing zero authenticated coverage for sched_yield")
     zero_slot_runs = 0
     nonzero_slot_runs = 0
-    for run in runs:
+    # The adapter launches getpid, uname, then sched_yield in this order.
+    # Do not associate semantic expectations with lexicographic tempdir order.
+    for index, (_, run_path) in enumerate(launched):
+        run = Path(run_path)
         serial = (run / "serial.log").read_text(errors="replace")
         begins = re.findall(r"^NILIX_SYZ_V2_BEGIN (seq=\w+ run=\w+ program=\w+)\r?$", serial, re.M)
         passes = re.findall(r"^NILIX_SYZ_V2_PASS (seq=\w+ run=\w+ program=\w+) slots=([0-9]+) tag=[0-9a-f]{64}\r?$", serial, re.M)
         if len(begins) != 1 or len(passes) != 1 or passes[0][0] != begins[0]:
             raise RuntimeError(f"missing/mismatched guest completion: {run}")
+        receipt = json.loads((run / "authenticated-returns.json").read_text())
+        identity = f"seq={receipt.get('sequence')} run={receipt.get('run')} program={receipt.get('program')}"
+        if identity != begins[0]:
+            raise RuntimeError(f"semantic receipt identity mismatch: {run}")
+        values = receipt.get("returns")
+        if not isinstance(values, list) or any(type(v) is not int for v in values):
+            raise RuntimeError(f"invalid syscall return values: {run}")
+        if index == 0:
+            if len(values) != 2 or not 0 < values[0] <= 0x7fffffff or values[0] != values[1]:
+                raise RuntimeError("getpid must return the same positive PID twice")
+        elif values != [0]:
+            raise RuntimeError("uname/sched_yield returned an error despite valid coverage")
+        name = ("getpid", "uname", "sched_yield")[index]
+        normalized = [1, 1] if index == 0 else values
+        if normalized != reference[name]:
+            raise RuntimeError(f"Nilix/Linux semantic mismatch: {name}")
         if int(passes[0][1]) == 0:
             zero_slot_runs += 1
         else:
@@ -118,7 +153,9 @@ def main():
         if result.returncode != 0:
             raise RuntimeError(f"adapter exited {result.returncode}; see adapter.log")
         output = (run_root / "adapter.log").read_text(errors="replace")
-        check_guest_evidence(run_root / "guests", output)
+        reference = linux_reference()
+        (run_root / "linux-reference.json").write_text(json.dumps(reference, indent=2) + "\n")
+        check_guest_evidence(run_root / "guests", output, reference)
         for run in (run_root / "guests").glob("nilix-syz-v2-*"):
             if sha256(run / "esp/kernel.elf") != identity["kernel_sha256"]:
                 raise RuntimeError("executed kernel identity changed")
