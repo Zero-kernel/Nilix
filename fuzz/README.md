@@ -230,7 +230,7 @@ only the longer private campaigns and fail-closed result manifests.
 fuzz target. The `tools` PR gate checks that the campaign matrix agrees with
 this inventory, runs the actual hosted tests, and records a JSON execution
 report. Missing, ignored, duplicated or zero-test success cannot satisfy the
-nine named production regression oracles. The four historical mock tests may
+ten named production regression oracles. The four historical mock tests may
 still execute, but never count toward this required set.
 
 All 11 scheduled targets now call production code or the real guest. Names
@@ -278,10 +278,28 @@ Input schemas changed when model stubs were replaced: regenerate semantic
 corpus seeds. Historical corpus bytes are still fuzz inputs, but their old
 operation meanings no longer apply.
 
-Next coverage layers, in order: real guest pipe/futex resource lifetime and
-wake behavior, hierarchical cgroup admission/rollback, signal-frame lifecycle,
-and weak-memory/concurrency model checking. Treat these as open gaps, not as
-coverage implied by a similarly named target.
+Additional PR layers now include a real three-level cgroup FILES-accounting
+rollback test: leaf rejection, ancestor rejection through a sibling, exact-limit
+acceptance, root/parent/leaf conservation, repeated release and deletion.
+
+The musl lane runs the same IPC/signal C probe first on Linux, then inside Nilix
+with 1 and 4 CPUs. It covers 64 descriptor/pipe lifecycle rounds and 32 futex
+wait/wake/timeout rounds. A wake count of one proves real waiter enrollment;
+subsequent zero wake counts check queue cleanup. Sixteen signal-frame rounds
+check pending/blocking, SA_ONSTACK delivery, handler masking, sigreturn mask and
+stack restoration, and alternate-stack teardown. Exact ordered markers are
+required before guest completion. This is not general futex PI or signal-frame
+fuzzing; the host and guest also use different libc implementations.
+
+The tools lane additionally runs two bounded Loom checks on instrumented
+production StealHint methods and verifies their named test events. See
+[concurrency model scope and limitations](../tools/concurrency_models/README.md).
+The RMW/store backend reproducer is diagnostic, not passing production evidence.
+
+Remaining gaps include blocked-pipe wake timing, futex PI/requeue/cancellation,
+concurrent hierarchical migration/rollback, malicious signal-frame restoration,
+and wider weak-memory models. The current layers cover specific contracts;
+they do not establish full-kernel correctness.
 
 ## Best Practices
 

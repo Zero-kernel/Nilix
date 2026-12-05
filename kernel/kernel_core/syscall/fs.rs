@@ -1811,6 +1811,50 @@ pub(super) fn sys_writev(fd: i32, iov: *const Iovec, iovcnt: usize) -> SyscallRe
             // AF_UNIX send instead of splitting per iovec segment.
             return sys_unix_writev(cap_id, sock.id, nonblock, &iov_array);
         }
+        RwFdLookup::Socket(ResolvedSocketFd::Netlink {
+            cap_id,
+            entry,
+            sock,
+            ctx,
+            ..
+        }) => {
+            // Gather all iovecs into one atomic Netlink message (prevents splitting
+            // `[nlmsghdr, payload, nlattrs]` across separate `handle_netlink_send` calls).
+            if !entry.rights.allows(cap::CapRights::WRITE) {
+                return Err(SyscallError::EACCES);
+            }
+            if total_req == 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            if total_req > crate::netlink::MAX_NETLINK_REQ_BYTES {
+                return Err(SyscallError::EMSGSIZE);
+            }
+            let lsm_ctx = sock.lsm_ctx(Some(cap_id));
+            lsm::hook_net_send(&ctx, &lsm_ctx, total_req).map_err(lsm_error_to_syscall)?;
+            let mut kbuf =
+                mm::AdmittedVec::<u8>::try_zeroed(mm::HeapClass::SocketPayload, total_req)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+            let mut off = 0usize;
+            for iov in iov_array.iter() {
+                if iov.iov_len == 0 {
+                    continue;
+                }
+                validate_user_ptr(iov.iov_base as *const u8, iov.iov_len)?;
+                copy_from_user(
+                    &mut kbuf.as_mut_slice()[off..off + iov.iov_len],
+                    iov.iov_base as *const u8,
+                )?;
+                off += iov.iov_len;
+            }
+            let caller_pid = netlink_sock::caller_ns_tgid();
+            let is_admin = netlink_sock::caller_has_net_admin();
+            return crate::netlink::handle_netlink_send(
+                &sock,
+                kbuf.as_slice(),
+                caller_pid,
+                is_admin,
+            );
+        }
         RwFdLookup::Socket(_)
         | RwFdLookup::EventFd { .. }
         | RwFdLookup::TimerFd { .. }
@@ -1950,7 +1994,11 @@ pub(super) fn fd_is_socket(fd: i32, entry_proc: Option<&ProcessArc>) -> bool {
     };
     let proc = process.lock();
     proc.get_fd(fd)
-        .map(|obj| obj.as_any().is::<SocketFile>() || obj.as_any().is::<UnixSocketFile>())
+        .map(|obj| {
+            obj.as_any().is::<SocketFile>()
+                || obj.as_any().is::<UnixSocketFile>()
+                || obj.as_any().is::<NetlinkSocketFile>()
+        })
         .unwrap_or(false)
 }
 
@@ -5454,7 +5502,10 @@ pub(super) fn sys_fadvise64_fast_on_cpu(
                     Some(Ok(0))
                 };
             }
-            if fd_obj.as_any().is::<SocketFile>() || fd_obj.as_any().is::<UnixSocketFile>() {
+            if fd_obj.as_any().is::<SocketFile>()
+                || fd_obj.as_any().is::<UnixSocketFile>()
+                || fd_obj.as_any().is::<NetlinkSocketFile>()
+            {
                 return Some(Err(SyscallError::ESPIPE));
             }
             let st = match fd_obj.try_stat_fast()? {
@@ -5513,6 +5564,7 @@ pub(super) fn sys_readahead_fast_on_cpu(
             }
             if fd_obj.as_any().is::<SocketFile>()
                 || fd_obj.as_any().is::<UnixSocketFile>()
+                || fd_obj.as_any().is::<NetlinkSocketFile>()
                 || fd_obj.as_any().is::<crate::process::ConsoleFile>()
             {
                 return Some(Err(SyscallError::EINVAL));
@@ -6082,7 +6134,10 @@ pub(super) fn sys_fadvise64(fd: i32, _offset: i64, len: i64, advice: i32) -> Sys
         crate::process::with_process_ref(pid, |process| -> Result<FadviseStep, SyscallError> {
             let proc = process.lock();
             let fd_obj = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
-            if fd_obj.as_any().is::<SocketFile>() || fd_obj.as_any().is::<UnixSocketFile>() {
+            if fd_obj.as_any().is::<SocketFile>()
+                || fd_obj.as_any().is::<UnixSocketFile>()
+                || fd_obj.as_any().is::<NetlinkSocketFile>()
+            {
                 return Err(SyscallError::ESPIPE);
             }
             if let Some(res) = fd_obj.try_stat_fast() {
@@ -6134,6 +6189,7 @@ pub(super) fn sys_readahead(fd: i32, offset: i64, _count: usize) -> SyscallResul
             }
             if fd_obj.as_any().is::<SocketFile>()
                 || fd_obj.as_any().is::<UnixSocketFile>()
+                || fd_obj.as_any().is::<NetlinkSocketFile>()
                 || fd_obj.as_any().is::<crate::process::ConsoleFile>()
             {
                 return Err(SyscallError::EINVAL);

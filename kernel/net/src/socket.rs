@@ -8868,7 +8868,7 @@ impl SocketTable {
         let socket_id = sock.id;
 
         let mut keep_registered = false;
-        let mut fin_to_send: Option<(Ipv4Addr, WirePacket, u64)> = None;
+        let mut fin_to_send: Option<(Option<Ipv4Addr>, Ipv4Addr, WirePacket, u64)> = None;
 
         // TCP sockets may need to send FIN and stay registered for TIME_WAIT/ACK handling.
         if sock.proto == SocketProtocol::Tcp {
@@ -8913,7 +8913,9 @@ impl SocketTable {
                                     tcp_state.control.fin_sent_time = self.time_wait_now();
                                     tcp_state.control.fin_retries = 0;
                                     tcp_state.control.state = TcpState::FinWait1;
-                                    fin_to_send = Some((remote_ip, fin_segment, sock.net_ns_id.0));
+                                    let src_opt = (!local_ip.is_unspecified()).then_some(local_ip);
+                                    fin_to_send =
+                                        Some((src_opt, remote_ip, fin_segment, sock.net_ns_id.0));
                                 } else {
                                     keep_registered = false;
                                 }
@@ -8946,7 +8948,9 @@ impl SocketTable {
                                     tcp_state.control.fin_sent_time = self.time_wait_now();
                                     tcp_state.control.fin_retries = 0;
                                     tcp_state.control.state = TcpState::LastAck;
-                                    fin_to_send = Some((remote_ip, fin_segment, sock.net_ns_id.0));
+                                    let src_opt = (!local_ip.is_unspecified()).then_some(local_ip);
+                                    fin_to_send =
+                                        Some((src_opt, remote_ip, fin_segment, sock.net_ns_id.0));
                                 } else {
                                     keep_registered = false;
                                 }
@@ -9183,8 +9187,14 @@ impl SocketTable {
         }
 
         // Transmit FIN after releasing locks to avoid blocking critical sections.
-        if let Some((dst_ip, segment, ns_id)) = fin_to_send {
-            let _ = transmit_tcp_segment(dst_ip, &segment, ns_id);
+        if let Some((src_ip, dst_ip, segment, ns_id)) = fin_to_send {
+            let _ = crate::stack::transmit_tcp_segment_opts(
+                src_ip,
+                dst_ip,
+                &segment,
+                ns_id,
+                DEFAULT_IP_TTL,
+            );
         }
     }
 
@@ -10746,7 +10756,16 @@ impl SocketTable {
                         sack_blocks,
                         !payload.is_empty(),
                         header.window,
-                        |segment| transmit_tcp_segment(src_ip, segment, sock.net_ns_id.0).is_ok(),
+                        |segment| {
+                            crate::stack::transmit_tcp_segment_opts(
+                                (!dst_ip.is_unspecified()).then_some(dst_ip),
+                                src_ip,
+                                segment,
+                                sock.net_ns_id.0,
+                                DEFAULT_IP_TTL,
+                            )
+                            .is_ok()
+                        },
                     );
 
                     // apply_ack_and_cc ran handle_ack internally (freeing acked
@@ -13158,8 +13177,20 @@ impl SocketTable {
     /// the TCB lock. Queue rejection clears only the in-flight reservation; the
     /// pending work and original timestamps remain retryable.
     fn finish_data_retransmit(&self, work: DataRetransmitWork, now_ms: u64) -> bool {
+        let src_ip = work
+            .sock
+            .local_ip()
+            .map(Ipv4Addr)
+            .filter(|ip| !ip.is_unspecified());
         self.finish_data_retransmit_with_queue(work, now_ms, |dst_ip, packet, net_ns_id| {
-            transmit_tcp_segment(dst_ip, packet, net_ns_id).is_ok()
+            crate::stack::transmit_tcp_segment_opts(
+                src_ip,
+                dst_ip,
+                packet,
+                net_ns_id,
+                DEFAULT_IP_TTL,
+            )
+            .is_ok()
         })
     }
 
@@ -13224,8 +13255,20 @@ impl SocketTable {
     }
 
     fn finish_fin_retransmit(&self, work: FinRetransmitWork, now_ms: u64) -> bool {
+        let src_ip = work
+            .sock
+            .local_ip()
+            .map(Ipv4Addr)
+            .filter(|ip| !ip.is_unspecified());
         self.finish_fin_retransmit_with_queue(work, now_ms, |dst_ip, packet, net_ns_id| {
-            transmit_tcp_segment(dst_ip, packet, net_ns_id).is_ok()
+            crate::stack::transmit_tcp_segment_opts(
+                src_ip,
+                dst_ip,
+                packet,
+                net_ns_id,
+                DEFAULT_IP_TTL,
+            )
+            .is_ok()
         })
     }
 
@@ -13258,8 +13301,20 @@ impl SocketTable {
     }
 
     fn finish_keepalive(&self, work: KeepaliveWork) -> bool {
+        let src_ip = work
+            .sock
+            .local_ip()
+            .map(Ipv4Addr)
+            .filter(|ip| !ip.is_unspecified());
         self.finish_keepalive_with_queue(work, |dst_ip, packet, net_ns_id| {
-            transmit_tcp_segment(dst_ip, packet, net_ns_id).is_ok()
+            crate::stack::transmit_tcp_segment_opts(
+                src_ip,
+                dst_ip,
+                packet,
+                net_ns_id,
+                DEFAULT_IP_TTL,
+            )
+            .is_ok()
         })
     }
 

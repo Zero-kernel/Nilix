@@ -1270,6 +1270,10 @@ pub(super) fn sys_socket(domain: i32, type_: i32, protocol: i32) -> SyscallResul
     if domain as u32 == AF_UNIX {
         return sys_unix_socket(type_, protocol);
     }
+    // Netlink kernel-userspace control sockets (AF_NETLINK / NETLINK_ROUTE)
+    if domain as u32 == AF_NETLINK {
+        return sys_netlink_socket(type_, protocol);
+    }
 
     // Parse domain
     let domain_val =
@@ -1421,6 +1425,9 @@ pub(super) fn sys_bind(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> Syscal
     if let Some((cap_id, unix_id, _nonblock)) = try_unix_handle_from_fd(fd)? {
         return sys_unix_bind(cap_id, unix_id, addr as *const u8, addrlen);
     }
+    if let Some((cap_id, netlink_id, _nonblock)) = try_netlink_handle_from_fd(fd)? {
+        return sys_netlink_bind(cap_id, netlink_id, addr as *const u8, addrlen);
+    }
     let (cap_id, socket_id, _nonblock) = socket_handle_from_fd(fd)?;
     let (entry, socket) = resolve_socket(cap_id, socket_id)?;
 
@@ -1558,6 +1565,9 @@ pub(super) fn sys_listen(fd: i32, backlog: i32) -> SyscallResult {
     if let Some((cap_id, unix_id, _nonblock)) = try_unix_handle_from_fd(fd)? {
         return sys_unix_listen(cap_id, unix_id, backlog);
     }
+    if try_netlink_handle_from_fd(fd)?.is_some() {
+        return Err(SyscallError::EOPNOTSUPP);
+    }
     if backlog < 0 {
         return Err(SyscallError::EINVAL);
     }
@@ -1654,6 +1664,9 @@ pub(super) fn sys_accept_common(
             addrlen,
             accept_flags,
         );
+    }
+    if try_netlink_handle_from_fd(fd)?.is_some() {
+        return Err(SyscallError::EOPNOTSUPP);
     }
     let (cap_id, socket_id, listener_nonblock) = socket_handle_from_fd(fd)?;
     let (entry, socket) = resolve_socket(cap_id, socket_id)?;
@@ -2062,6 +2075,9 @@ pub(super) fn sys_connect(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> Sys
     if let Some((cap_id, unix_id, _nonblock)) = try_unix_handle_from_fd(fd)? {
         return sys_unix_connect(cap_id, unix_id, addr as *const u8, addrlen);
     }
+    if let Some((cap_id, netlink_id, _nonblock)) = try_netlink_handle_from_fd(fd)? {
+        return sys_netlink_connect(cap_id, netlink_id, addr as *const u8, addrlen);
+    }
     let (cap_id, socket_id, nonblock) = socket_handle_from_fd(fd)?;
     let (entry, socket) = resolve_socket(cap_id, socket_id)?;
 
@@ -2280,6 +2296,13 @@ pub(super) enum ResolvedSocketFd {
         ctx: lsm::ProcessCtx,
         cred: crate::unix_socket::UnixPeerCred,
     },
+    Netlink {
+        cap_id: cap::CapId,
+        entry: cap::CapEntry,
+        sock: Arc<crate::netlink::NetlinkSocketState>,
+        nonblock: bool,
+        ctx: lsm::ProcessCtx,
+    },
 }
 
 pub(super) enum SocketFdLookup {
@@ -2349,6 +2372,13 @@ pub(super) fn classify_rw_fd_fast_or_slow(
             ns_euid: u32,
             ns_egid: u32,
             non_root_user_ns: Option<Arc<crate::user_namespace::UserNamespace>>,
+        },
+        Netlink {
+            cap_id: cap::CapId,
+            netlink_id: u64,
+            cached_sock: Option<Arc<crate::netlink::NetlinkSocketState>>,
+            entry: cap::CapEntry,
+            ctx: lsm::ProcessCtx,
         },
     }
 
@@ -2503,6 +2533,26 @@ pub(super) fn classify_rw_fd_fast_or_slow(
                 non_root_user_ns,
             }));
         }
+        if let Some(nl_file) = any.downcast_ref::<NetlinkSocketFile>() {
+            let cap_id = nl_file.cap_id_val();
+            let netlink_id = nl_file.netlink_id;
+            let entry = proc
+                .capability_lookup(cap_id)
+                .map_err(cap_error_to_syscall)?;
+            match &entry.object {
+                cap::CapObject::NetlinkSocket(ref h) if h.socket_id == netlink_id => {}
+                _ => return Err(SyscallError::ENOTSOCK),
+            }
+            let ctx = lsm_process_ctx_from(proc)?;
+            let cached_sock = nl_file.cached_sock_upgrade();
+            return Ok(Step::SlowSocket(RawRwKind::Netlink {
+                cap_id,
+                netlink_id,
+                cached_sock,
+                entry,
+                ctx,
+            }));
+        }
         if let Some(direct) = fd_obj.direct_rw_arm() {
             slow_out.write(RwFdLookup::Direct(direct));
         } else {
@@ -2646,6 +2696,29 @@ pub(super) fn classify_rw_fd_fast_or_slow(
             }));
             Ok(None)
         }
+        Step::SlowSocket(RawRwKind::Netlink {
+            cap_id,
+            netlink_id,
+            cached_sock,
+            entry,
+            ctx,
+        }) => {
+            let sock = match cached_sock {
+                Some(s) => s,
+                None => {
+                    crate::netlink::get_netlink_socket(netlink_id).ok_or(SyscallError::EBADF)?
+                }
+            };
+            let nonblock = sock.is_nonblocking();
+            slow_out.write(RwFdLookup::Socket(ResolvedSocketFd::Netlink {
+                cap_id,
+                entry,
+                sock,
+                nonblock,
+                ctx,
+            }));
+            Ok(None)
+        }
     }
 }
 
@@ -2702,6 +2775,13 @@ pub(super) fn classify_rw_fd_unified(
             ns_euid: u32,
             ns_egid: u32,
             non_root_user_ns: Option<Arc<crate::user_namespace::UserNamespace>>,
+        },
+        Netlink {
+            cap_id: cap::CapId,
+            netlink_id: u64,
+            cached_sock: Option<Arc<crate::netlink::NetlinkSocketState>>,
+            entry: cap::CapEntry,
+            ctx: lsm::ProcessCtx,
         },
     }
 
@@ -2861,6 +2941,25 @@ pub(super) fn classify_rw_fd_unified(
                 ns_egid,
                 non_root_user_ns,
             }))
+        } else if let Some(nl_file) = any.downcast_ref::<NetlinkSocketFile>() {
+            let cap_id = nl_file.cap_id_val();
+            let netlink_id = nl_file.netlink_id;
+            let entry = proc
+                .capability_lookup(cap_id)
+                .map_err(cap_error_to_syscall)?;
+            match &entry.object {
+                cap::CapObject::NetlinkSocket(ref h) if h.socket_id == netlink_id => {}
+                _ => return Err(SyscallError::ENOTSOCK),
+            }
+            let ctx = lsm_process_ctx_from(&proc)?;
+            let cached_sock = nl_file.cached_sock_upgrade();
+            Ok(ClassifyOutcome::SocketRaw(RawRwKind::Netlink {
+                cap_id,
+                netlink_id,
+                cached_sock,
+                entry,
+                ctx,
+            }))
         } else if let Some(direct) = fd_obj.direct_rw_arm() {
             Ok(ClassifyOutcome::Immediate(RwFdLookup::Direct(direct)))
         } else {
@@ -2937,6 +3036,28 @@ pub(super) fn classify_rw_fd_unified(
                 cred,
             }))
         }
+        RawRwKind::Netlink {
+            cap_id,
+            netlink_id,
+            cached_sock,
+            entry,
+            ctx,
+        } => {
+            let sock = match cached_sock {
+                Some(s) => s,
+                None => {
+                    crate::netlink::get_netlink_socket(netlink_id).ok_or(SyscallError::EBADF)?
+                }
+            };
+            let nonblock = sock.is_nonblocking();
+            Ok(RwFdLookup::Socket(ResolvedSocketFd::Netlink {
+                cap_id,
+                entry,
+                sock,
+                nonblock,
+                ctx,
+            }))
+        }
     }
 }
 
@@ -2974,6 +3095,13 @@ pub(super) fn resolve_socket_fd_unified(
             ns_euid: u32,
             ns_egid: u32,
             non_root_user_ns: Option<Arc<crate::user_namespace::UserNamespace>>,
+        },
+        Netlink {
+            cap_id: cap::CapId,
+            netlink_id: u64,
+            cached_sock: Option<Arc<crate::netlink::NetlinkSocketState>>,
+            entry: cap::CapEntry,
+            ctx: lsm::ProcessCtx,
         },
     }
 
@@ -3051,6 +3179,26 @@ pub(super) fn resolve_socket_fd_unified(
                 ns_egid,
                 non_root_user_ns,
             }
+        } else if let Some(nl_file) = fd_obj.as_any().downcast_ref::<NetlinkSocketFile>() {
+            let cap_id = nl_file.cap_id_val();
+            let netlink_id = nl_file.netlink_id;
+            let entry = proc
+                .capability_lookup(cap_id)
+                .map_err(cap_error_to_syscall)?;
+            match &entry.object {
+                cap::CapObject::NetlinkSocket(ref h) if h.socket_id == netlink_id => {}
+                _ => return Err(SyscallError::ENOTSOCK),
+            }
+            let ctx = lsm_process_ctx_from(&proc)?;
+            // Lock-free Weak::upgrade only; Arc drops strictly outside `process.lock()`.
+            let cached_sock = nl_file.cached_sock_upgrade();
+            RawFdKind::Netlink {
+                cap_id,
+                netlink_id,
+                cached_sock,
+                entry,
+                ctx,
+            }
         } else {
             return Ok(SocketFdLookup::NotSocket);
         }
@@ -3112,6 +3260,28 @@ pub(super) fn resolve_socket_fd_unified(
                 cred,
             }))
         }
+        RawFdKind::Netlink {
+            cap_id,
+            netlink_id,
+            cached_sock,
+            entry,
+            ctx,
+        } => {
+            let sock = match cached_sock {
+                Some(s) => s,
+                None => {
+                    crate::netlink::get_netlink_socket(netlink_id).ok_or(SyscallError::EBADF)?
+                }
+            };
+            let nonblock = sock.is_nonblocking();
+            Ok(SocketFdLookup::Resolved(ResolvedSocketFd::Netlink {
+                cap_id,
+                entry,
+                sock,
+                nonblock,
+                ctx,
+            }))
+        }
     }
 }
 
@@ -3159,6 +3329,24 @@ pub(super) fn sys_sendto_resolved(
                 nonblock,
                 ctx,
                 cred,
+                buf,
+                len,
+                flag_bits,
+                dest_addr as *const u8,
+                addrlen,
+            );
+        }
+        ResolvedSocketFd::Netlink {
+            cap_id,
+            entry,
+            sock,
+            nonblock: _,
+            ctx: _,
+        } => {
+            return sys_netlink_sendto(
+                cap_id,
+                entry,
+                sock,
                 buf,
                 len,
                 flag_bits,
@@ -3612,6 +3800,25 @@ pub(super) fn sys_recvfrom_resolved(
                 addrlen,
             );
         }
+        ResolvedSocketFd::Netlink {
+            cap_id,
+            entry,
+            sock,
+            nonblock,
+            ctx: _,
+        } => {
+            return sys_netlink_recvfrom(
+                cap_id,
+                entry,
+                sock,
+                nonblock,
+                buf,
+                len,
+                flag_bits,
+                src_addr as *mut u8,
+                addrlen,
+            );
+        }
         ResolvedSocketFd::Inet {
             cap_id,
             entry,
@@ -3735,6 +3942,37 @@ pub(super) fn recv_socket_into_iovecs(
             None,
             msg_hdr_user,
         );
+    }
+    if let Some((cap_id, netlink_id, _nonblock)) = try_netlink_handle_from_fd(fd)? {
+        let (entry, sock) = resolve_netlink_socket(cap_id, netlink_id)?;
+        if !entry.rights.allows(cap::CapRights::READ) {
+            return Err(SyscallError::EACCES);
+        }
+        if total_cap > MAX_RW_SIZE {
+            return Err(SyscallError::EINVAL);
+        }
+        let ctx = lsm_current_process_ctx().ok_or(SyscallError::ESRCH)?;
+        let lsm_ctx = sock.lsm_ctx(Some(cap_id));
+        lsm::hook_net_recv(&ctx, &lsm_ctx, total_cap).map_err(lsm_error_to_syscall)?;
+        let peek = (flag_bits & MSG_PEEK) != 0;
+        let trunc_ret = (flag_bits & MSG_TRUNC) != 0;
+        return sock.recv_with_commit(peek, |data| {
+            let full_len = data.len();
+            let mut copied = 0usize;
+            for iov in iovs.iter() {
+                if copied >= full_len {
+                    break;
+                }
+                if iov.iov_len == 0 {
+                    continue;
+                }
+                let n = core::cmp::min(iov.iov_len, full_len - copied);
+                validate_user_ptr_mut(iov.iov_base as *mut u8, n)?;
+                copy_to_user(iov.iov_base as *mut u8, &data[copied..copied + n])?;
+                copied += n;
+            }
+            Ok(if trunc_ret { full_len } else { copied })
+        });
     }
     let (cap_id, socket_id, nonblock) = socket_handle_from_fd(fd)?;
     let (entry, socket) = resolve_socket(cap_id, socket_id)?;
@@ -3901,6 +4139,9 @@ pub(super) fn sys_sendmsg(fd: i32, msg: *const MsgHdr, flags: i32) -> SyscallRes
     if let Some((cap_id, unix_id, nonblock)) = try_unix_handle_from_fd(fd)? {
         return sys_unix_sendmsg(cap_id, unix_id, nonblock, msg, flag_bits);
     }
+    if let Some((cap_id, netlink_id, _nonblock)) = try_netlink_handle_from_fd(fd)? {
+        return sys_netlink_sendmsg(cap_id, netlink_id, msg, flag_bits);
+    }
     if flag_bits & !(MSG_DONTWAIT | MSG_NOSIGNAL) != 0 {
         return Err(SyscallError::EINVAL);
     }
@@ -4015,6 +4256,9 @@ pub(super) fn sys_sendmsg(fd: i32, msg: *const MsgHdr, flags: i32) -> SyscallRes
 /// `sys_readv`). Returns `EOPNOTSUPP` when `msg_controllen != 0`.
 pub(super) fn sys_recvmsg(fd: i32, msg: *mut MsgHdr, flags: i32) -> SyscallResult {
     let flag_bits = flags as u32;
+    if let Some((cap_id, netlink_id, nonblock)) = try_netlink_handle_from_fd(fd)? {
+        return sys_netlink_recvmsg(cap_id, netlink_id, nonblock, msg, flag_bits);
+    }
     if let Some((cap_id, unix_id, nonblock)) = try_unix_handle_from_fd(fd)? {
         let hdr = read_msghdr_from_user(msg as *const MsgHdr)?;
         if (hdr.msg_namelen as i32) < 0 {
@@ -4893,6 +5137,10 @@ pub(super) fn sys_getsockname(
     addrlen: *mut u32,
     entry_proc: Option<&ProcessArc>,
 ) -> SyscallResult {
+    if let Some((cap_id, netlink_id, _)) = try_netlink_handle_from_fd(fd)? {
+        let (_entry, sock) = resolve_netlink_socket(cap_id, netlink_id)?;
+        return sys_netlink_getsockname(sock, addr as *mut u8, addrlen);
+    }
     let socket = match resolve_socket_meta_fd(fd, entry_proc, false)? {
         ResolvedSocketMeta::Unix { socket, .. } => {
             return sys_unix_getsockname_resolved(socket, addr as *mut u8, addrlen);
@@ -4926,6 +5174,10 @@ pub(super) fn sys_getpeername(
     addrlen: *mut u32,
     entry_proc: Option<&ProcessArc>,
 ) -> SyscallResult {
+    if let Some((cap_id, netlink_id, _)) = try_netlink_handle_from_fd(fd)? {
+        let (_entry, sock) = resolve_netlink_socket(cap_id, netlink_id)?;
+        return sys_netlink_getpeername(sock, addr as *mut u8, addrlen);
+    }
     let socket = match resolve_socket_meta_fd(fd, entry_proc, false)? {
         ResolvedSocketMeta::Unix { socket, .. } => {
             return sys_unix_getpeername_resolved(socket, addr as *mut u8, addrlen);
@@ -4989,6 +5241,10 @@ pub(super) fn sys_setsockopt(
     optlen: u32,
     entry_proc: Option<&ProcessArc>,
 ) -> SyscallResult {
+    if let Some((cap_id, netlink_id, _)) = try_netlink_handle_from_fd(fd)? {
+        let (_entry, sock) = resolve_netlink_socket(cap_id, netlink_id)?;
+        return sys_netlink_setsockopt(cap_id, sock, level, optname, optval, optlen);
+    }
     let (cap_id, socket, lsm_ctx) = match resolve_socket_meta_fd(fd, entry_proc, true)? {
         ResolvedSocketMeta::Unix {
             cap_id,
@@ -5174,6 +5430,10 @@ pub(super) fn sys_getsockopt(
     optlen: *mut u32,
     entry_proc: Option<&ProcessArc>,
 ) -> SyscallResult {
+    if let Some((cap_id, netlink_id, _)) = try_netlink_handle_from_fd(fd)? {
+        let (_entry, sock) = resolve_netlink_socket(cap_id, netlink_id)?;
+        return sys_netlink_getsockopt(sock, level, optname, optval, optlen);
+    }
     let socket = match resolve_socket_meta_fd(fd, entry_proc, false)? {
         ResolvedSocketMeta::Unix { socket, .. } => {
             return sys_unix_getsockopt_resolved(socket, level, optname, optval, optlen);
@@ -5286,6 +5546,9 @@ pub(super) fn sys_shutdown(fd: i32, how: i32) -> SyscallResult {
     if let Some((cap_id, unix_id, _nonblock)) = try_unix_handle_from_fd(fd)? {
         return sys_unix_shutdown(cap_id, unix_id, how);
     }
+    if try_netlink_handle_from_fd(fd)?.is_some() {
+        return Err(SyscallError::EOPNOTSUPP);
+    }
     // Validate how parameter
     const SHUT_RD: i32 = 0;
     const SHUT_WR: i32 = 1;
@@ -5375,12 +5638,20 @@ pub(super) fn resolve_pinned_socket_from_desc(
             ns_egid: u32,
             non_root_user_ns: Option<Arc<crate::user_namespace::UserNamespace>>,
         },
+        Netlink {
+            cap_id: cap::CapId,
+            netlink_id: u64,
+            cached_sock: Option<Arc<crate::netlink::NetlinkSocketState>>,
+            entry: cap::CapEntry,
+            ctx: lsm::ProcessCtx,
+        },
     }
 
     let any = desc.as_any();
     let is_inet = any.downcast_ref::<SocketFile>();
     let is_unix = any.downcast_ref::<UnixSocketFile>();
-    if is_inet.is_none() && is_unix.is_none() {
+    let is_netlink = any.downcast_ref::<NetlinkSocketFile>();
+    if is_inet.is_none() && is_unix.is_none() && is_netlink.is_none() {
         return Ok(None);
     }
 
@@ -5405,6 +5676,25 @@ pub(super) fn resolve_pinned_socket_from_desc(
                     socket_id,
                     entry,
                     caller_ns_id,
+                    ctx,
+                })
+            } else if let Some(nl_file) = is_netlink {
+                let cap_id = nl_file.cap_id_val();
+                let netlink_id = nl_file.netlink_id;
+                let entry = proc
+                    .capability_lookup(cap_id)
+                    .map_err(cap_error_to_syscall)?;
+                match &entry.object {
+                    cap::CapObject::NetlinkSocket(ref h) if h.socket_id == netlink_id => {}
+                    _ => return Err(SyscallError::ENOTSOCK),
+                }
+                let ctx = lsm_process_ctx_from(&proc)?;
+                let cached_sock = nl_file.cached_sock_upgrade();
+                Ok(RawPinnedSocket::Netlink {
+                    cap_id,
+                    netlink_id,
+                    cached_sock,
+                    entry,
                     ctx,
                 })
             } else {
@@ -5516,6 +5806,28 @@ pub(super) fn resolve_pinned_socket_from_desc(
                 nonblock,
                 ctx,
                 cred,
+            }))
+        }
+        RawPinnedSocket::Netlink {
+            cap_id,
+            netlink_id,
+            cached_sock,
+            entry,
+            ctx,
+        } => {
+            let sock = match cached_sock {
+                Some(s) => s,
+                None => {
+                    crate::netlink::get_netlink_socket(netlink_id).ok_or(SyscallError::EBADF)?
+                }
+            };
+            let nonblock = sock.is_nonblocking();
+            Ok(Some(ResolvedSocketFd::Netlink {
+                cap_id,
+                entry,
+                sock,
+                nonblock,
+                ctx,
             }))
         }
     }
@@ -5633,6 +5945,22 @@ impl ResolvedSocketFd {
                 }
                 res
             }
+            ResolvedSocketFd::Netlink {
+                cap_id,
+                entry,
+                sock,
+                ctx,
+                ..
+            } => {
+                if !entry.rights.allows(cap::CapRights::WRITE) {
+                    return Err(SyscallError::EACCES);
+                }
+                let lsm_ctx = sock.lsm_ctx(Some(*cap_id));
+                lsm::hook_net_send(ctx, &lsm_ctx, data.len()).map_err(lsm_error_to_syscall)?;
+                let caller_pid = netlink_sock::caller_ns_tgid();
+                let is_admin = netlink_sock::caller_has_net_admin();
+                crate::netlink::handle_netlink_send(sock, data, caller_pid, is_admin)
+            }
         }
     }
 
@@ -5742,6 +6070,24 @@ impl ResolvedSocketFd {
                 }
                 crate::unix_socket::commit_unix_recv(sock, staged);
                 Ok(n)
+            }
+            ResolvedSocketFd::Netlink {
+                cap_id,
+                entry,
+                sock,
+                ctx,
+                ..
+            } => {
+                if !entry.rights.allows(cap::CapRights::READ) {
+                    return Err(SyscallError::EACCES);
+                }
+                let lsm_ctx = sock.lsm_ctx(Some(*cap_id));
+                lsm::hook_net_recv(ctx, &lsm_ctx, buf.len()).map_err(lsm_error_to_syscall)?;
+                sock.recv_with_commit(false, |msg| {
+                    let n = core::cmp::min(buf.len(), msg.len());
+                    buf[..n].copy_from_slice(&msg[..n]);
+                    on_data(&buf[..n])
+                })
             }
         }
     }

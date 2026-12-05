@@ -75,14 +75,21 @@ def verify_events(output, required):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--models", action="store_true")
     args = parser.parse_args()
     contract = json.loads((ROOT / "fuzz/coverage.json").read_text())
     report = {"status": "failed", "targets": contract["targets"]}
     status = 1
     try:
         required = validate_contract(ROOT, contract)
+        manifest = "fuzz/Cargo.toml"
+        if args.models:
+            manifest = "tools/concurrency_models/Cargo.toml"
+            required = {"tests::publication_cannot_be_hidden_by_a_stale_conclusive_scan",
+                        "tests::concurrent_publications_are_not_lost"}
+            report = {"status": "failed", "scope": "production StealHint; Loom preemption bound 2"}
         result = subprocess.run([
-            "cargo", "+nightly-2025-12-08", "test", "--locked", "--manifest-path", "fuzz/Cargo.toml",
+            "cargo", "+nightly-2025-12-08", "test", "--locked", "--manifest-path", manifest,
             "--target", "x86_64-unknown-linux-gnu", "--lib", "--", "--format=json", "-Z", "unstable-options",
         ], cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         print(result.stdout, end="")

@@ -125,6 +125,9 @@ pub enum EpollTarget {
         unix_id: u64,
         caller_ns_id: cap::NamespaceId,
     },
+    NetlinkSocket {
+        netlink_id: u64,
+    },
     Epoll {
         epoll_id: u64,
     },
@@ -246,6 +249,21 @@ pub fn probe_epoll_target(target: &EpollTarget, depth_remaining: usize) -> u32 {
                 }
             }
         },
+        EpollTarget::NetlinkSocket { netlink_id } => {
+            match crate::netlink::get_netlink_socket(*netlink_id) {
+                None => EPOLLIN | EPOLLERR | EPOLLHUP,
+                Some(s) => {
+                    let (readable, writable) = s.poll_readiness();
+                    poll_status_to_epoll_bits(&PollStatus {
+                        readable,
+                        writable,
+                        hup: false,
+                        err: false,
+                        rdhup: false,
+                    })
+                }
+            }
+        }
         EpollTarget::Epoll { epoll_id } => {
             if depth_remaining == 0 {
                 return 0;

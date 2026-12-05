@@ -1,0 +1,14 @@
+[package]
+name = "nilix-concurrency-models"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[workspace]
+members = ["."]
+
+[dev-dependencies]
+loom = "=0.7.2"
+# Keep the coroutine backend compatible with the kernel-pinned nightly.
+generator = "=0.8.4"

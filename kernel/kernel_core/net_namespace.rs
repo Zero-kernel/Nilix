@@ -922,14 +922,37 @@ impl NetNamespace {
         prefix_len: u8,
         gateway: Option<net::Ipv4Addr>,
     ) -> Result<(), net::RouteError> {
+        self.del_v4_route_scoped(dst, prefix_len, gateway, None)
+    }
+
+    /// Delete an IPv4 route optionally restricted to `ifindex`.
+    pub fn del_v4_route_scoped(
+        &self,
+        dst: net::Ipv4Addr,
+        prefix_len: u8,
+        gateway: Option<net::Ipv4Addr>,
+        ifindex: Option<u32>,
+    ) -> Result<(), net::RouteError> {
         if self.level == 0 {
-            return net::root_del_v4_route(dst, prefix_len, gateway);
+            return net::root_del_v4_route_scoped(dst, prefix_len, gateway, ifindex);
         }
         let mut rt = self.route_table.lock();
         let Some(table) = rt.as_mut() else {
             return Err(net::RouteError::NotFound);
         };
-        table.del_v4(dst, prefix_len, gateway)
+        table.del_v4_scoped(dst, prefix_len, gateway, ifindex)
+    }
+
+    /// Remove all IPv4 and IPv6 routes referencing `ifindex` in this namespace.
+    pub fn remove_routes_for_ifindex(&self, ifindex: u32) {
+        if self.level == 0 {
+            net::root_remove_routes_for_ifindex(ifindex);
+            return;
+        }
+        let mut rt = self.route_table.lock();
+        if let Some(table) = rt.as_mut() {
+            table.remove_routes_for_ifindex(ifindex);
+        }
     }
 
     /// Longest-prefix-match IPv4 route lookup in this namespace.
@@ -938,6 +961,9 @@ impl NetNamespace {
         dst: net::Ipv4Addr,
         our_ip: Option<net::Ipv4Addr>,
     ) -> net::RouteLookupV4 {
+        if net::veth::is_local_veth_ip(self.id.0, dst) {
+            return net::RouteLookupV4::Local;
+        }
         if self.level == 0 {
             return net::root_lookup_v4_route(dst).unwrap_or(net::RouteLookupV4::Unreachable);
         }
@@ -954,15 +980,27 @@ impl NetNamespace {
         }
     }
 
-    /// List all IPv4 routes in this namespace.
-    pub fn list_v4_routes(&self) -> Vec<net::Ipv4RouteEntry> {
+    /// List all IPv4 routes in this namespace (fallible, heap-accounted).
+    pub fn list_v4_routes(&self) -> Result<mm::AdmittedVec<net::Ipv4RouteEntry>, net::RouteError> {
         if self.level == 0 {
             return net::root_list_v4_routes();
         }
         let rt = self.route_table.lock();
         match rt.as_ref() {
-            Some(table) => table.routes_v4().to_vec(),
-            None => net::RouteTable::new_loopback_only().routes_v4().to_vec(),
+            Some(table) => table.try_list_v4(),
+            None => {
+                let mut out = mm::AdmittedVec::new(mm::HeapClass::NetnsConfig);
+                out.try_push(net::Ipv4RouteEntry {
+                    dst: net::Ipv4Addr([127, 0, 0, 0]),
+                    prefix_len: 8,
+                    gateway: None,
+                    ifindex: net::IFINDEX_LO,
+                    metric: 0,
+                    flags: net::RTF_UP,
+                })
+                .map_err(|_| net::RouteError::TableFull)?;
+                Ok(out)
+            }
         }
     }
 }
@@ -1147,6 +1185,16 @@ impl Drop for NetNamespace {
             // Clean up per-namespace firewall table to prevent
             // unbounded growth of the global FIREWALL_TABLES map.
             net::firewall::firewall_remove_ns(self.id.0);
+            // Clean up per-namespace NAT/forwarding state and virtual Ethernet pairs.
+            net::nat::nat_drain_ns(self.id.0);
+            let removed_peers = net::veth::veth_drain_ns(self.id.0);
+            for &(peer_ns_id, peer_ifindex) in removed_peers.as_slice() {
+                if peer_ns_id == 0 {
+                    net::root_remove_routes_for_ifindex(peer_ifindex);
+                } else if let Some(peer_ns) = lookup_net_ns(peer_ns_id) {
+                    peer_ns.remove_routes_for_ifindex(peer_ifindex);
+                }
+            }
             // Backstop the per-cgroup ephemeral-port budget — once this
             // namespace is destroyed, nothing ever allocates an ephemeral port in
             // it again, so the alloc-time reaper would never run and any still
@@ -1176,14 +1224,47 @@ impl Drop for NetNamespace {
 
 pub use net::FirewallControlError;
 
-/// Verify caller has network-administration privilege (`CAP_NET_ADMIN` / host root)
+/// Maximum total bytes emitted by `/proc/net/firewall` (firewall + NAT status).
+const MAX_PROC_FIREWALL_BYTES: usize = 16 * 1024;
+
+/// Returns `true` when the calling process belongs to the initial (root) user
+/// namespace and holds effective `CAP_NET_ADMIN`, `CAP_SYS_ADMIN`, or
+/// capability-table `CapRights::ADMIN`.
+///
+/// Enforces `user_ns.is_root()` so processes inside non-root user namespaces
+/// cannot mutate host or sibling network namespaces, and reads credentials
+/// outside the PCB lock via `begin_authorization()`.
+pub fn current_has_net_admin() -> bool {
+    let Some(pid) = crate::process::current_pid() else {
+        return false;
+    };
+    let Some(proc_arc) = crate::process::get_process(pid) else {
+        return false;
+    };
+    let (creds_arc, has_cap_admin) = {
+        let proc = proc_arc.lock();
+        if !proc.user_ns.is_root() {
+            return false;
+        }
+        (
+            proc.shared_credentials(),
+            proc.has_cap_rights(cap::CapRights::ADMIN),
+        )
+    };
+    if has_cap_admin {
+        return true;
+    }
+    let auth = creds_arc.begin_authorization();
+    let creds = auth.read();
+    creds.has_cap(crate::process::CAP_NET_ADMIN) || creds.has_cap(crate::process::CAP_SYS_ADMIN)
+}
+
+/// Verify caller has network-administration privilege (`CAP_NET_ADMIN` / root userns)
 /// and return the caller's network namespace ID.
 fn require_current_netns_firewall_admin() -> Result<u64, net::FirewallControlError> {
     let ns_id =
         crate::process::current_net_ns_id().ok_or(net::FirewallControlError::PermissionDenied)?;
-    if !crate::current_is_host_root()
-        && !crate::process::current_has_cap_rights(cap::CapRights::ADMIN)
-    {
+    if !current_has_net_admin() {
         return Err(net::FirewallControlError::PermissionDenied);
     }
     Ok(ns_id.raw())
@@ -1196,22 +1277,42 @@ pub fn current_can_admin_netns_firewall() -> bool {
 
 /// Format the current network namespace's firewall rules for `/proc/net/firewall`.
 ///
-/// Strictly scoped to the caller's network namespace and gated by host root or
-/// `CapRights::ADMIN` so unprivileged processes cannot inspect host/container policy.
+/// Strictly scoped to the caller's network namespace and gated by root-userns
+/// `CAP_NET_ADMIN` / `CapRights::ADMIN` so unprivileged processes cannot inspect
+/// host/container policy. Bounded by `MAX_PROC_FIREWALL_BYTES`.
 pub fn format_current_netns_firewall() -> Result<alloc::string::String, net::FirewallControlError> {
     let ns_id = require_current_netns_firewall_admin()?;
     let table =
         net::try_firewall_table_for_ns(ns_id).ok_or(net::FirewallControlError::OutOfMemory)?;
-    table.format_rules()
+    let mut out = table.format_rules()?;
+    let remaining = MAX_PROC_FIREWALL_BYTES.saturating_sub(out.len());
+    if remaining > 0 {
+        let nat_info = net::nat::format_nat_status(ns_id, remaining)
+            .map_err(|_| net::FirewallControlError::OutOfMemory)?;
+        if !nat_info.is_empty() {
+            out.try_reserve(nat_info.len())
+                .map_err(|_| net::FirewallControlError::OutOfMemory)?;
+            out.push_str(&nat_info);
+        }
+    }
+    Ok(out)
 }
 
 /// Apply a single control-plane command to the current network namespace's
-/// firewall table (via `/proc/net/firewall`).
+/// firewall or NAT/forwarding table (via `/proc/net/firewall`).
 ///
 /// Strictly scoped to the caller's network namespace and gated by host root or
-/// `CapRights::ADMIN`. Preserves R94-12 default-deny and `INVALID -> DROP`.
+/// `CapRights::ADMIN`.
 pub fn apply_current_netns_firewall_cmd(cmd: &str) -> Result<(), net::FirewallControlError> {
     let ns_id = require_current_netns_firewall_admin()?;
+    let trimmed = cmd.trim();
+    if let Some(nat_res) = net::nat::try_apply_nat_control_command(ns_id, trimmed) {
+        return nat_res.map_err(|err| match err {
+            net::nat::NatError::InvalidArgument => net::FirewallControlError::InvalidCommand,
+            net::nat::NatError::TableFull => net::FirewallControlError::TooManyRules,
+            net::nat::NatError::NoMemory => net::FirewallControlError::OutOfMemory,
+        });
+    }
     let table =
         net::try_firewall_table_for_ns(ns_id).ok_or(net::FirewallControlError::OutOfMemory)?;
     table.apply_control_command(cmd)

@@ -93,12 +93,14 @@ pub mod fragment;
 pub mod icmp;
 pub mod ipv4;
 pub mod ipv6;
+pub mod nat;
 mod pci;
 pub mod route;
 pub mod socket;
 pub mod stack;
 pub mod tcp;
 pub mod udp;
+pub mod veth;
 pub mod virtio_net;
 
 pub use admitted::WirePacket;
@@ -164,11 +166,12 @@ pub use socket::{
 pub use stack::{
     deliver_loopback_v6_chain, drain_parked_ready, handle_timer_tick, network_config, next_hop,
     prepare_arp_probe, process_frame, quiesce_rx_ingress_background, resolve_dst_mac,
-    root_add_v4_route, root_add_v6_route, root_del_v4_route, root_del_v6_route, root_eth0_flags,
-    root_eth0_mtu, root_list_v4_routes, root_list_v6_routes, root_lo_mtu, root_lookup_v4_route,
-    root_lookup_v6_route, rx_ingress_counters, rx_ingress_net_stats, rx_ingress_poll,
-    rx_ingress_poll_filtered, rx_ingress_poll_throttled, rx_ingress_pool_stats, select_source_ip,
-    set_root_eth0_flags, set_root_eth0_mtu, set_root_ipv4, set_root_lo_mtu, set_root_prefix_len,
+    root_add_v4_route, root_add_v6_route, root_del_v4_route, root_del_v4_route_scoped,
+    root_del_v6_route, root_eth0_flags, root_eth0_mtu, root_list_v4_routes, root_list_v6_routes,
+    root_lo_mtu, root_lookup_v4_route, root_lookup_v6_route, root_remove_routes_for_ifindex,
+    rx_ingress_counters, rx_ingress_net_stats, rx_ingress_poll, rx_ingress_poll_filtered,
+    rx_ingress_poll_throttled, rx_ingress_pool_stats, select_source_ip, set_root_eth0_flags,
+    set_root_eth0_mtu, set_root_ipv4, set_root_lo_mtu, set_root_prefix_len,
     transmit_prepared_reply, transmit_tcp_connect, transmit_tcp_connect_opts, transmit_tcp_segment,
     transmit_tcp_segment_opts, transmit_udp_datagram, transmit_udp_datagram_opts, tx_net_config,
     DropReason, NetConfigSnapshot, NetStats, NextHop, PreparedReply, PreparedReplyTxError,

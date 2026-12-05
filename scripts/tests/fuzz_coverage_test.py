@@ -9,7 +9,7 @@ class FuzzCoverageTests(unittest.TestCase):
         self.contract = json.loads((ROOT / "fuzz/coverage.json").read_text())
 
     def test_checked_in_contract(self):
-        self.assertEqual(len(validate_contract(ROOT, self.contract)), 9)
+        self.assertEqual(len(validate_contract(ROOT, self.contract)), 10)
 
     def test_missing_classification_rejected(self):
         del self.contract["targets"]["fuzz_syscall"]

@@ -274,12 +274,41 @@ impl RouteTable {
         Ok(())
     }
 
+    /// Remove all IPv4 and IPv6 routes referencing `ifindex` (used when a `veth`
+    /// endpoint is deleted or moved to another network namespace).
+    pub fn remove_routes_for_ifindex(&mut self, ifindex: u32) {
+        self.v4.retain(|r| r.ifindex != ifindex);
+        self.v6.retain(|r| r.ifindex != ifindex);
+    }
+
+    /// Return a fallible heap-accounted snapshot of all IPv4 routes.
+    pub fn try_list_v4(&self) -> Result<mm::AdmittedVec<Ipv4RouteEntry>, RouteError> {
+        let mut out = mm::AdmittedVec::new(mm::HeapClass::NetnsConfig);
+        out.try_reserve(self.v4.len())
+            .map_err(|_| RouteError::TableFull)?;
+        for &entry in &self.v4 {
+            out.try_push(entry).map_err(|_| RouteError::TableFull)?;
+        }
+        Ok(out)
+    }
+
     /// Delete a matching IPv4 route (`gateway == None` matches any gateway for `(dst, prefix_len)`).
     pub fn del_v4(
         &mut self,
         dst: Ipv4Addr,
         prefix_len: u8,
         gateway: Option<Ipv4Addr>,
+    ) -> Result<(), RouteError> {
+        self.del_v4_scoped(dst, prefix_len, gateway, None)
+    }
+
+    /// Delete a matching IPv4 route optionally restricted to `ifindex`.
+    pub fn del_v4_scoped(
+        &mut self,
+        dst: Ipv4Addr,
+        prefix_len: u8,
+        gateway: Option<Ipv4Addr>,
+        ifindex: Option<u32>,
     ) -> Result<(), RouteError> {
         if prefix_len > 32 {
             return Err(RouteError::InvalidPrefix);
@@ -289,6 +318,7 @@ impl RouteTable {
             r.dst == masked
                 && r.prefix_len == prefix_len
                 && gateway.map_or(true, |g| r.gateway == Some(g))
+                && ifindex.map_or(true, |idx| r.ifindex == idx)
         });
         match pos {
             Some(idx) => {

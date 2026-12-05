@@ -182,6 +182,17 @@ if ! verify_gate_termination; then
     echo "MUSL-CHECK FAIL: QEMU termination contract status=$qemu_status TERM=$term_events KILL=$kill_events"
     rc=1
 fi
+if ! awk '
+    index($0, "MUSL-IPC-LIFETIME-") == 1 { ip++ }
+    index($0, "MUSL-SIGNAL-FRAME-") == 1 { sp++ }
+    $0 == "MUSL-IPC-LIFETIME-OK pipes=64 futex=32" { i++; il=NR }
+    $0 == "MUSL-SIGNAL-FRAME-OK rounds=16" { s++; sl=NR }
+    $0 == "musl libc test passed!" { f++; fl=NR }
+    END { exit !(ip == 1 && sp == 1 && i == 1 && s == 1 && f == 1 && il < sl && sl < fl) }
+' "$ser"; then
+    echo "MUSL-CHECK FAIL: missing, duplicate, failed or unordered IPC/signal lifetime evidence"
+    rc=1
+fi
 for marker in MUSL-STANDARD-FD-OK MUSL-OPEN-TRUNC-OK MUSL-ROBUST-USERCOPY-OK MUSL-WAIT-NAMESPACE-OK MUSL-BLOCKED-SIGNAL-OK MUSL-FCNTL-LIMIT-OK MUSL-PTHREAD-SIGNAL-OK; do
     if ! grep -Fxq "$marker" "$ser"; then
         echo "MUSL-CHECK FAIL: guest regression marker missing ($marker)"

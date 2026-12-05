@@ -1,0 +1,732 @@
+//! Virtual Ethernet (`veth`) Interface Pair Registry
+//!
+//! Provides Linux-compatible virtual Ethernet pairs connecting two network
+//! namespaces (or two endpoints in the same namespace). Frames transmitted out
+//! one endpoint are delivered directly into its peer endpoint's owning network
+//! namespace without touching physical NIC DMA rings.
+//!
+//! # Locking & Accounting
+//! - All retained metadata lives in `mm::AdmittedMap` / `mm::AdmittedVec` under
+//!   `HeapClass::NetnsConfig`.
+//! - `VETH_REGISTRY` is a pure leaf `RwLock` (never held while invoking
+//!   `process_frame`, route table locks, or socket locks).
+//! - Endpoint interface indices start at `IFINDEX_VETH_BASE (3)`, strictly
+//!   disjoint from `IFINDEX_LO (1)` and `IFINDEX_ETH0 (2)`.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
+use mm::{AdmittedMap, AdmittedString, AdmittedVec, HeapClass};
+use spin::RwLock;
+
+use crate::ethernet::EthAddr;
+use crate::ipv4::Ipv4Addr;
+use crate::route::{
+    DEFAULT_ETH_MTU, IFF_BROADCAST, IFF_MULTICAST, IFF_RUNNING, IFF_UP, MAX_ETH_MTU, MIN_ETH_MTU,
+};
+
+/// First interface index allocated to virtual Ethernet endpoints (`lo=1`, `eth0=2`).
+pub const IFINDEX_VETH_BASE: u32 = 3;
+
+/// Maximum length of a Linux interface name (`IFNAMSIZ - 1`, excluding NUL).
+pub const MAX_IFNAME_LEN: usize = 15;
+
+/// Global upper bound on live `veth` endpoints (64 pairs) to bound kernel memory.
+pub const MAX_VETH_ENDPOINTS: usize = 128;
+
+/// Maximum IPv4 addresses assigned to a single `veth` endpoint.
+pub const MAX_VETH_ADDRS_PER_LINK: usize = 8;
+
+/// Errors returned by `veth` management operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VethError {
+    InvalidName,
+    InvalidAddress,
+    InvalidPrefix,
+    InvalidMtu,
+    NameExists,
+    AddrExists,
+    NotFound,
+    TableFull,
+    NoMemory,
+}
+
+/// One IPv4 address + CIDR prefix assigned to a `veth` endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VethIpv4Addr {
+    pub addr: Ipv4Addr,
+    pub prefix_len: u8,
+}
+
+/// Immutable snapshot of one `veth` endpoint (returned outside `VETH_REGISTRY` lock).
+#[derive(Debug, Clone)]
+pub struct VethLinkSnapshot {
+    pub ifindex: u32,
+    pub peer_ifindex: u32,
+    pub peer_ns_id: u64,
+    pub net_ns_id: u64,
+    pub name: String,
+    pub mac: EthAddr,
+    pub flags: u16,
+    pub mtu: u32,
+    pub tx_packets: u64,
+    pub tx_bytes: u64,
+    pub rx_packets: u64,
+    pub rx_bytes: u64,
+    pub addrs: Vec<VethIpv4Addr>,
+}
+
+/// Target peer metadata returned when transmitting a frame across a live `veth` pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VethTxPeer {
+    pub src_ifindex: u32,
+    pub src_mac: EthAddr,
+    pub src_ip: Option<Ipv4Addr>,
+    pub peer_ifindex: u32,
+    pub peer_ns_id: u64,
+    pub peer_mac: EthAddr,
+    pub mtu: u32,
+}
+
+/// Result of deleting a `veth` link (both endpoints are torn down).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeletedVethPair {
+    pub local_ns_id: u64,
+    pub local_ifindex: u32,
+    pub peer_ns_id: u64,
+    pub peer_ifindex: u32,
+}
+
+/// Internal per-endpoint state stored inside `VETH_REGISTRY`.
+struct VethEndpoint {
+    ifindex: u32,
+    peer_ifindex: u32,
+    net_ns_id: u64,
+    name: AdmittedString,
+    mac: EthAddr,
+    /// Administrative flags (`IFF_UP`, `IFF_BROADCAST`, `IFF_MULTICAST`).
+    /// Effective carrier (`IFF_RUNNING`) is computed dynamically from both peers.
+    admin_flags: u16,
+    mtu: u32,
+    addrs: AdmittedVec<VethIpv4Addr>,
+    tx_packets: u64,
+    tx_bytes: u64,
+    rx_packets: u64,
+    rx_bytes: u64,
+}
+
+struct VethRegistry {
+    endpoints: AdmittedMap<u32, VethEndpoint>,
+}
+
+impl VethRegistry {
+    const fn new() -> Self {
+        Self {
+            endpoints: AdmittedMap::new(HeapClass::NetnsConfig),
+        }
+    }
+
+    fn has_name_in_ns(&self, ns_id: u64, name: &str) -> bool {
+        self.endpoints
+            .iter()
+            .any(|(_, ep)| ep.net_ns_id == ns_id && ep.name.as_str() == name)
+    }
+
+    fn effective_flags(&self, ep: &VethEndpoint) -> u16 {
+        let mut flags = ep.admin_flags;
+        let peer_up = self
+            .endpoints
+            .get(&ep.peer_ifindex)
+            .is_some_and(|p| (p.admin_flags & IFF_UP) != 0);
+        if (ep.admin_flags & IFF_UP) != 0 && peer_up {
+            flags |= IFF_RUNNING;
+        } else {
+            flags &= !IFF_RUNNING;
+        }
+        flags
+    }
+
+    fn snapshot_endpoint(&self, ep: &VethEndpoint) -> Result<VethLinkSnapshot, VethError> {
+        let peer_ns_id = self
+            .endpoints
+            .get(&ep.peer_ifindex)
+            .map(|p| p.net_ns_id)
+            .unwrap_or(ep.net_ns_id);
+        let mut name = String::new();
+        name.try_reserve_exact(ep.name.len())
+            .map_err(|_| VethError::NoMemory)?;
+        name.push_str(ep.name.as_str());
+        let mut addrs = Vec::new();
+        addrs
+            .try_reserve_exact(ep.addrs.len())
+            .map_err(|_| VethError::NoMemory)?;
+        addrs.extend_from_slice(ep.addrs.as_slice());
+        Ok(VethLinkSnapshot {
+            ifindex: ep.ifindex,
+            peer_ifindex: ep.peer_ifindex,
+            peer_ns_id,
+            net_ns_id: ep.net_ns_id,
+            name,
+            mac: ep.mac,
+            flags: self.effective_flags(ep),
+            mtu: ep.mtu,
+            tx_packets: ep.tx_packets,
+            tx_bytes: ep.tx_bytes,
+            rx_packets: ep.rx_packets,
+            rx_bytes: ep.rx_bytes,
+            addrs,
+        })
+    }
+}
+
+static NEXT_VETH_IFINDEX: AtomicU32 = AtomicU32::new(IFINDEX_VETH_BASE);
+static VETH_REGISTRY: RwLock<VethRegistry> = RwLock::new(VethRegistry::new());
+
+/// Allocate the next globally unique `veth` interface index using checked arithmetic.
+fn alloc_veth_ifindex() -> Result<u32, VethError> {
+    NEXT_VETH_IFINDEX
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            cur.checked_add(1)
+        })
+        .map_err(|_| VethError::TableFull)
+}
+
+/// Derive a deterministic locally-administered unicast MAC address (`02:00:5e:..`)
+/// from an endpoint's interface index.
+#[inline]
+fn mac_for_ifindex(ifindex: u32) -> EthAddr {
+    let b = ifindex.to_be_bytes();
+    EthAddr([0x02, 0x00, 0x5e, b[1], b[2], b[3]])
+}
+
+/// Validate a Linux interface name (`1..=15` ASCII graphic chars, no `/`, NUL,
+/// whitespace, and not colliding with reserved built-in names `lo`/`eth0`).
+pub fn validate_ifname(name: &str) -> Result<(), VethError> {
+    if name.is_empty() || name.len() > MAX_IFNAME_LEN {
+        return Err(VethError::InvalidName);
+    }
+    if name == "lo" || name == "eth0" || name == "." || name == ".." {
+        return Err(VethError::NameExists);
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_graphic() && b != b'/' && b != b':')
+    {
+        return Err(VethError::InvalidName);
+    }
+    Ok(())
+}
+
+/// Create a linked `veth` pair `(name_a in ns_a, name_b in ns_b)`.
+///
+/// Both endpoints start administratively DOWN (`IFF_BROADCAST | IFF_MULTICAST`,
+/// matching Linux `ip link add type veth`), or callers may immediately bring them
+/// UP via [`set_veth_flags`]. Returns `(ifindex_a, ifindex_b)`.
+pub fn create_veth_pair(
+    ns_a: u64,
+    name_a: &str,
+    ns_b: u64,
+    name_b: &str,
+) -> Result<(u32, u32), VethError> {
+    validate_ifname(name_a)?;
+    validate_ifname(name_b)?;
+    if ns_a == ns_b && name_a == name_b {
+        return Err(VethError::NameExists);
+    }
+
+    let admitted_a = AdmittedString::try_from_str(HeapClass::NetnsConfig, name_a)
+        .map_err(|_| VethError::NoMemory)?;
+    let admitted_b = AdmittedString::try_from_str(HeapClass::NetnsConfig, name_b)
+        .map_err(|_| VethError::NoMemory)?;
+
+    let mut reg = VETH_REGISTRY.write();
+    if reg.endpoints.len().saturating_add(2) > MAX_VETH_ENDPOINTS {
+        return Err(VethError::TableFull);
+    }
+    if reg.has_name_in_ns(ns_a, name_a) || reg.has_name_in_ns(ns_b, name_b) {
+        return Err(VethError::NameExists);
+    }
+    reg.endpoints
+        .try_reserve(2)
+        .map_err(|_| VethError::NoMemory)?;
+
+    let idx_a = alloc_veth_ifindex()?;
+    let idx_b = alloc_veth_ifindex()?;
+
+    let ep_a = VethEndpoint {
+        ifindex: idx_a,
+        peer_ifindex: idx_b,
+        net_ns_id: ns_a,
+        name: admitted_a,
+        mac: mac_for_ifindex(idx_a),
+        admin_flags: IFF_BROADCAST | IFF_MULTICAST,
+        mtu: DEFAULT_ETH_MTU,
+        addrs: AdmittedVec::new(HeapClass::NetnsConfig),
+        tx_packets: 0,
+        tx_bytes: 0,
+        rx_packets: 0,
+        rx_bytes: 0,
+    };
+    let ep_b = VethEndpoint {
+        ifindex: idx_b,
+        peer_ifindex: idx_a,
+        net_ns_id: ns_b,
+        name: admitted_b,
+        mac: mac_for_ifindex(idx_b),
+        admin_flags: IFF_BROADCAST | IFF_MULTICAST,
+        mtu: DEFAULT_ETH_MTU,
+        addrs: AdmittedVec::new(HeapClass::NetnsConfig),
+        tx_packets: 0,
+        tx_bytes: 0,
+        rx_packets: 0,
+        rx_bytes: 0,
+    };
+
+    if reg.endpoints.try_insert(idx_a, ep_a).is_err() {
+        return Err(VethError::NoMemory);
+    }
+    if reg.endpoints.try_insert(idx_b, ep_b).is_err() {
+        reg.endpoints.remove(&idx_a);
+        return Err(VethError::NoMemory);
+    }
+    Ok((idx_a, idx_b))
+}
+
+/// Delete a `veth` endpoint in `ns_id` along with its linked peer endpoint.
+pub fn delete_veth_link(ns_id: u64, ifindex: u32) -> Result<DeletedVethPair, VethError> {
+    let mut local_ips = [Ipv4Addr::UNSPECIFIED; MAX_VETH_ADDRS_PER_LINK];
+    let mut local_ip_len = 0usize;
+    let mut peer_ips = [Ipv4Addr::UNSPECIFIED; MAX_VETH_ADDRS_PER_LINK];
+    let mut peer_ip_len = 0usize;
+    let deleted = {
+        let mut reg = VETH_REGISTRY.write();
+        let peer_ifindex = match reg.endpoints.get(&ifindex) {
+            Some(ep) if ep.net_ns_id == ns_id => ep.peer_ifindex,
+            _ => return Err(VethError::NotFound),
+        };
+        let local = reg.endpoints.remove(&ifindex).ok_or(VethError::NotFound)?;
+        for a in local.addrs.as_slice() {
+            if local_ip_len < local_ips.len() {
+                local_ips[local_ip_len] = a.addr;
+                local_ip_len += 1;
+            }
+        }
+        let peer_ns_id = if let Some(peer) = reg.endpoints.remove(&peer_ifindex) {
+            for a in peer.addrs.as_slice() {
+                if peer_ip_len < peer_ips.len() {
+                    peer_ips[peer_ip_len] = a.addr;
+                    peer_ip_len += 1;
+                }
+            }
+            peer.net_ns_id
+        } else {
+            ns_id
+        };
+        DeletedVethPair {
+            local_ns_id: local.net_ns_id,
+            local_ifindex: ifindex,
+            peer_ns_id,
+            peer_ifindex,
+        }
+    };
+    // Purge stale NAT rules/bindings after releasing VETH_REGISTRY lock.
+    crate::nat::nat_purge_ifindex(deleted.local_ns_id, deleted.local_ifindex);
+    for &ip in &local_ips[..local_ip_len] {
+        crate::nat::nat_purge_ip(deleted.local_ns_id, ip);
+    }
+    crate::nat::nat_purge_ifindex(deleted.peer_ns_id, deleted.peer_ifindex);
+    for &ip in &peer_ips[..peer_ip_len] {
+        crate::nat::nat_purge_ip(deleted.peer_ns_id, ip);
+    }
+    Ok(deleted)
+}
+
+/// Move a `veth` endpoint from `cur_ns_id` into `target_ns_id`.
+///
+/// Mirrors Linux `dev_change_net_namespace`: rejects name collision in
+/// `target_ns_id`, clears IPv4 addresses assigned in the old namespace, and
+/// transitions `net_ns_id` atomically while preserving the peer linkage.
+pub fn move_veth_to_ns(cur_ns_id: u64, ifindex: u32, target_ns_id: u64) -> Result<(), VethError> {
+    let mut old_ips = [Ipv4Addr::UNSPECIFIED; MAX_VETH_ADDRS_PER_LINK];
+    let mut old_ip_len = 0usize;
+    {
+        let mut reg = VETH_REGISTRY.write();
+        let mut name_buf = [0u8; MAX_IFNAME_LEN];
+        let name_len = match reg.endpoints.get(&ifindex) {
+            Some(ep) if ep.net_ns_id == cur_ns_id => {
+                if cur_ns_id == target_ns_id {
+                    return Ok(());
+                }
+                let bytes = ep.name.as_str().as_bytes();
+                let n = bytes.len().min(MAX_IFNAME_LEN);
+                name_buf[..n].copy_from_slice(&bytes[..n]);
+                n
+            }
+            _ => return Err(VethError::NotFound),
+        };
+        let name_str = core::str::from_utf8(&name_buf[..name_len]).unwrap_or("");
+        if reg.has_name_in_ns(target_ns_id, name_str) {
+            return Err(VethError::NameExists);
+        }
+        if let Some(ep) = reg.endpoints.get_mut(&ifindex) {
+            for a in ep.addrs.as_slice() {
+                if old_ip_len < old_ips.len() {
+                    old_ips[old_ip_len] = a.addr;
+                    old_ip_len += 1;
+                }
+            }
+            ep.net_ns_id = target_ns_id;
+            ep.addrs.clear();
+            // Linux brings moved veth devices DOWN in the destination namespace
+            // until explicitly configured there; keep admin_flags clear of IFF_UP.
+            ep.admin_flags &= !IFF_UP;
+        } else {
+            return Err(VethError::NotFound);
+        }
+    }
+    // Purge stale NAT rules/bindings in the old namespace after dropping VETH_REGISTRY.
+    crate::nat::nat_purge_ifindex(cur_ns_id, ifindex);
+    for &ip in &old_ips[..old_ip_len] {
+        crate::nat::nat_purge_ip(cur_ns_id, ip);
+    }
+    Ok(())
+}
+
+/// Update administrative flags (currently `IFF_UP`) on a `veth` endpoint.
+pub fn set_veth_flags(
+    ns_id: u64,
+    ifindex: u32,
+    flags: u16,
+    change_mask: u16,
+) -> Result<u16, VethError> {
+    let mut reg = VETH_REGISTRY.write();
+    {
+        let ep = reg
+            .endpoints
+            .get_mut(&ifindex)
+            .filter(|ep| ep.net_ns_id == ns_id)
+            .ok_or(VethError::NotFound)?;
+        let mask = change_mask & IFF_UP;
+        ep.admin_flags = (ep.admin_flags & !mask) | (flags & mask);
+    }
+    let ep = reg.endpoints.get(&ifindex).ok_or(VethError::NotFound)?;
+    Ok(reg.effective_flags(ep))
+}
+
+/// Update the MTU on a `veth` endpoint.
+pub fn set_veth_mtu(ns_id: u64, ifindex: u32, mtu: u32) -> Result<(), VethError> {
+    if !(MIN_ETH_MTU..=MAX_ETH_MTU).contains(&mtu) {
+        return Err(VethError::InvalidMtu);
+    }
+    let mut reg = VETH_REGISTRY.write();
+    let ep = reg
+        .endpoints
+        .get_mut(&ifindex)
+        .filter(|ep| ep.net_ns_id == ns_id)
+        .ok_or(VethError::NotFound)?;
+    ep.mtu = mtu;
+    Ok(())
+}
+
+/// Assign an IPv4 address (`addr/prefix_len`) to a `veth` endpoint.
+pub fn add_veth_ipv4(
+    ns_id: u64,
+    ifindex: u32,
+    addr: Ipv4Addr,
+    prefix_len: u8,
+) -> Result<(), VethError> {
+    if prefix_len == 0 || prefix_len > 32 {
+        return Err(VethError::InvalidPrefix);
+    }
+    if addr.is_unspecified() || addr.is_broadcast() || addr.is_multicast() || addr.is_loopback() {
+        return Err(VethError::InvalidAddress);
+    }
+    let mut reg = VETH_REGISTRY.write();
+    let ep = reg
+        .endpoints
+        .get_mut(&ifindex)
+        .filter(|ep| ep.net_ns_id == ns_id)
+        .ok_or(VethError::NotFound)?;
+    if ep
+        .addrs
+        .as_slice()
+        .iter()
+        .any(|a| a.addr == addr && a.prefix_len == prefix_len)
+    {
+        return Err(VethError::AddrExists);
+    }
+    if ep.addrs.len() >= MAX_VETH_ADDRS_PER_LINK {
+        return Err(VethError::TableFull);
+    }
+    ep.addrs
+        .try_push(VethIpv4Addr { addr, prefix_len })
+        .map_err(|_| VethError::NoMemory)
+}
+
+/// Remove an IPv4 address (`addr/prefix_len`) from a `veth` endpoint.
+pub fn del_veth_ipv4(
+    ns_id: u64,
+    ifindex: u32,
+    addr: Ipv4Addr,
+    prefix_len: u8,
+) -> Result<(), VethError> {
+    {
+        let mut reg = VETH_REGISTRY.write();
+        let ep = reg
+            .endpoints
+            .get_mut(&ifindex)
+            .filter(|ep| ep.net_ns_id == ns_id)
+            .ok_or(VethError::NotFound)?;
+        let pos = ep
+            .addrs
+            .as_slice()
+            .iter()
+            .position(|a| a.addr == addr && a.prefix_len == prefix_len)
+            .ok_or(VethError::NotFound)?;
+        let _ = ep.addrs.remove(pos);
+    }
+    crate::nat::nat_purge_ip(ns_id, addr);
+    Ok(())
+}
+
+/// List snapshots of all `veth` endpoints owned by `ns_id` (ordered by `ifindex`).
+pub fn list_veth_links(ns_id: u64) -> Result<Vec<VethLinkSnapshot>, VethError> {
+    let reg = VETH_REGISTRY.read();
+    let mut out = Vec::new();
+    for (_, ep) in reg.endpoints.iter() {
+        if ep.net_ns_id == ns_id {
+            out.try_reserve(1).map_err(|_| VethError::NoMemory)?;
+            out.push(reg.snapshot_endpoint(ep)?);
+        }
+    }
+    Ok(out)
+}
+
+/// Look up a single `veth` endpoint snapshot in `ns_id` by interface index.
+pub fn lookup_veth_by_index(ns_id: u64, ifindex: u32) -> Result<VethLinkSnapshot, VethError> {
+    let reg = VETH_REGISTRY.read();
+    let ep = reg
+        .endpoints
+        .get(&ifindex)
+        .filter(|ep| ep.net_ns_id == ns_id)
+        .ok_or(VethError::NotFound)?;
+    reg.snapshot_endpoint(ep)
+}
+
+/// Look up a single `veth` endpoint snapshot in `ns_id` by interface name.
+pub fn lookup_veth_by_name(ns_id: u64, name: &str) -> Result<VethLinkSnapshot, VethError> {
+    let reg = VETH_REGISTRY.read();
+    for (_, ep) in reg.endpoints.iter() {
+        if ep.net_ns_id == ns_id && ep.name.as_str() == name {
+            return reg.snapshot_endpoint(ep);
+        }
+    }
+    Err(VethError::NotFound)
+}
+
+/// Returns `true` iff `ip` is assigned to any `veth` endpoint in `ns_id`.
+pub fn is_local_veth_ip(ns_id: u64, ip: Ipv4Addr) -> bool {
+    let reg = VETH_REGISTRY.read();
+    let found = reg
+        .endpoints
+        .iter()
+        .any(|(_, ep)| ep.net_ns_id == ns_id && ep.addrs.as_slice().iter().any(|a| a.addr == ip));
+    found
+}
+
+/// Return the primary IPv4 address assigned to `(ns_id, ifindex)`, if any.
+pub fn veth_primary_ip(ns_id: u64, ifindex: u32) -> Option<Ipv4Addr> {
+    let reg = VETH_REGISTRY.read();
+    reg.endpoints
+        .get(&ifindex)
+        .filter(|ep| ep.net_ns_id == ns_id)
+        .and_then(|ep| ep.addrs.as_slice().first().map(|a| a.addr))
+}
+
+/// Return the MAC address of `(ns_id, ifindex)` if it exists in `ns_id`.
+pub fn veth_mac(ns_id: u64, ifindex: u32) -> Option<EthAddr> {
+    let reg = VETH_REGISTRY.read();
+    reg.endpoints
+        .get(&ifindex)
+        .filter(|ep| ep.net_ns_id == ns_id)
+        .map(|ep| ep.mac)
+}
+
+/// Resolve peer delivery info for transmitting a packet out `(ns_id, ifindex)`.
+///
+/// Returns `None` if the endpoint does not exist in `ns_id`, if its peer is
+/// missing, or if either endpoint is administratively DOWN (`!IFF_UP`).
+pub fn resolve_veth_tx_peer(ns_id: u64, ifindex: u32) -> Option<VethTxPeer> {
+    let reg = VETH_REGISTRY.read();
+    let src = reg.endpoints.get(&ifindex)?;
+    if src.net_ns_id != ns_id || (src.admin_flags & IFF_UP) == 0 {
+        return None;
+    }
+    let peer = reg.endpoints.get(&src.peer_ifindex)?;
+    if (peer.admin_flags & IFF_UP) == 0 {
+        return None;
+    }
+    Some(VethTxPeer {
+        src_ifindex: src.ifindex,
+        src_mac: src.mac,
+        src_ip: src.addrs.as_slice().first().map(|a| a.addr),
+        peer_ifindex: peer.ifindex,
+        peer_ns_id: peer.net_ns_id,
+        peer_mac: peer.mac,
+        mtu: src.mtu.min(peer.mtu),
+    })
+}
+
+/// Increment TX counter on `src_ifindex` and RX counter on `peer_ifindex`.
+pub fn record_veth_transfer(src_ifindex: u32, peer_ifindex: u32, frame_bytes: usize) {
+    let bytes = frame_bytes as u64;
+    let mut reg = VETH_REGISTRY.write();
+    if let Some(src) = reg.endpoints.get_mut(&src_ifindex) {
+        src.tx_packets = src.tx_packets.saturating_add(1);
+        src.tx_bytes = src.tx_bytes.saturating_add(bytes);
+    }
+    if let Some(peer) = reg.endpoints.get_mut(&peer_ifindex) {
+        peer.rx_packets = peer.rx_packets.saturating_add(1);
+        peer.rx_bytes = peer.rx_bytes.saturating_add(bytes);
+    }
+}
+
+/// Fixed-capacity stack result for zero-allocation [`veth_drain_ns`].
+pub struct DrainedVethPeers {
+    peers: [(u64, u32); MAX_VETH_ENDPOINTS],
+    len: usize,
+}
+
+impl DrainedVethPeers {
+    #[inline]
+    pub fn as_slice(&self) -> &[(u64, u32)] {
+        &self.peers[..self.len]
+    }
+}
+
+/// Drain all `veth` endpoints owned by a dying namespace `ns_id` and tear down
+/// their peers in other namespaces (matching Linux `veth_dellink` on netns exit).
+///
+/// Performs zero heap allocations so namespace teardown can never leak endpoints
+/// or lose peer cleanup records under OOM. Returns `(peer_ns_id, peer_ifindex)`
+/// pairs removed from surviving namespaces so the caller can purge stale routes.
+pub fn veth_drain_ns(ns_id: u64) -> DrainedVethPeers {
+    let mut peers = [(0u64, 0u32); MAX_VETH_ENDPOINTS];
+    let mut peer_len = 0usize;
+    let mut peer_ips = [(0u64, Ipv4Addr::UNSPECIFIED); MAX_VETH_ENDPOINTS];
+    let mut peer_ip_len = 0usize;
+
+    {
+        let mut reg = VETH_REGISTRY.write();
+        loop {
+            let mut batch = [0u32; 32];
+            let mut count = 0usize;
+            for (&idx, ep) in reg.endpoints.iter() {
+                if ep.net_ns_id == ns_id {
+                    batch[count] = idx;
+                    count += 1;
+                    if count == batch.len() {
+                        break;
+                    }
+                }
+            }
+            if count == 0 {
+                break;
+            }
+            for &idx in &batch[..count] {
+                if let Some(ep) = reg.endpoints.remove(&idx) {
+                    if let Some(peer) = reg.endpoints.remove(&ep.peer_ifindex) {
+                        if peer.net_ns_id != ns_id {
+                            if peer_len < peers.len() {
+                                peers[peer_len] = (peer.net_ns_id, peer.ifindex);
+                                peer_len += 1;
+                            }
+                            for a in peer.addrs.as_slice() {
+                                if peer_ip_len < peer_ips.len() {
+                                    peer_ips[peer_ip_len] = (peer.net_ns_id, a.addr);
+                                    peer_ip_len += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Purge stale NAT rules/bindings in surviving peer namespaces after releasing VETH_REGISTRY.
+    for &(peer_ns_id, peer_ifindex) in &peers[..peer_len] {
+        crate::nat::nat_purge_ifindex(peer_ns_id, peer_ifindex);
+    }
+    for &(peer_ns_id, ip) in &peer_ips[..peer_ip_len] {
+        crate::nat::nat_purge_ip(peer_ns_id, ip);
+    }
+
+    DrainedVethPeers {
+        peers,
+        len: peer_len,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn veth_lifecycle_move_addrs_and_drain() {
+        mm::publish_heap_budgets();
+
+        // Use high synthetic namespace IDs so parallel tests do not collide.
+        let ns_a = 900_001;
+        let ns_b = 900_002;
+        let (a_idx, b_idx) =
+            create_veth_pair(ns_a, "veth0", ns_a, "veth1").expect("create veth pair");
+        assert!(a_idx >= IFINDEX_VETH_BASE);
+        assert!(b_idx >= IFINDEX_VETH_BASE);
+        assert_ne!(a_idx, b_idx);
+
+        // Duplicate name rejected in same ns.
+        assert_eq!(
+            create_veth_pair(ns_a, "veth0", ns_a, "veth2"),
+            Err(VethError::NameExists)
+        );
+        // Reserved names rejected.
+        assert_eq!(
+            create_veth_pair(ns_a, "lo", ns_a, "veth2"),
+            Err(VethError::NameExists)
+        );
+
+        // Move veth1 into ns_b.
+        move_veth_to_ns(ns_a, b_idx, ns_b).expect("move peer to ns_b");
+        assert!(lookup_veth_by_name(ns_a, "veth1").is_err());
+        let b_snap = lookup_veth_by_name(ns_b, "veth1").expect("veth1 in ns_b");
+        assert_eq!(b_snap.ifindex, b_idx);
+        assert_eq!(b_snap.peer_ifindex, a_idx);
+        assert_eq!(b_snap.peer_ns_id, ns_a);
+
+        // Carrier (IFF_RUNNING) is only set when BOTH endpoints are IFF_UP.
+        assert!(resolve_veth_tx_peer(ns_a, a_idx).is_none());
+        let f_a = set_veth_flags(ns_a, a_idx, IFF_UP, IFF_UP).expect("up a");
+        assert_eq!(f_a & IFF_RUNNING, 0);
+        assert!(resolve_veth_tx_peer(ns_a, a_idx).is_none());
+        let f_b = set_veth_flags(ns_b, b_idx, IFF_UP, IFF_UP).expect("up b");
+        assert_ne!(f_b & IFF_RUNNING, 0);
+
+        // Assign IPv4 addresses and verify local IP lookup + TX peer resolution.
+        add_veth_ipv4(ns_a, a_idx, Ipv4Addr([10, 200, 0, 1]), 24).expect("addr a");
+        add_veth_ipv4(ns_b, b_idx, Ipv4Addr([10, 200, 0, 2]), 24).expect("addr b");
+        assert!(is_local_veth_ip(ns_a, Ipv4Addr([10, 200, 0, 1])));
+        assert!(!is_local_veth_ip(ns_a, Ipv4Addr([10, 200, 0, 2])));
+
+        let tx = resolve_veth_tx_peer(ns_a, a_idx).expect("live peer");
+        assert_eq!(tx.peer_ns_id, ns_b);
+        assert_eq!(tx.peer_ifindex, b_idx);
+        assert_eq!(tx.src_ip, Some(Ipv4Addr([10, 200, 0, 1])));
+
+        // Namespace teardown drains veth1 and also removes its peer veth0 in ns_a.
+        let removed_peers = veth_drain_ns(ns_b);
+        assert_eq!(removed_peers.as_slice(), &[(ns_a, a_idx)]);
+        assert!(lookup_veth_by_index(ns_a, a_idx).is_err());
+        assert!(lookup_veth_by_index(ns_b, b_idx).is_err());
+    }
+}

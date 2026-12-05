@@ -306,6 +306,60 @@ mod tests {
         });
     }
     #[test]
+    fn cgroup_hierarchy_rejection_rolls_back() {
+        use kernel_core::cgroup::{self, CgroupControllers, CgroupLimits};
+        mm::publish_heap_budgets();
+        cgroup::init();
+        let root = cgroup::root_cgroup();
+        let root_before = root.get_stats().fds_current;
+        let parent = cgroup::create_cgroup(0, CgroupControllers::FILES).unwrap();
+        parent
+            .set_limit(CgroupLimits {
+                fds_max: Some(64),
+                ..Default::default()
+            })
+            .unwrap();
+        let leaf = cgroup::create_cgroup(parent.id(), CgroupControllers::FILES).unwrap();
+        leaf.set_limit(CgroupLimits {
+            fds_max: Some(8),
+            ..Default::default()
+        })
+        .unwrap();
+        let sibling = cgroup::create_cgroup(parent.id(), CgroupControllers::FILES).unwrap();
+        sibling
+            .set_limit(CgroupLimits {
+                fds_max: Some(64),
+                ..Default::default()
+            })
+            .unwrap();
+        for round in 1..=32 {
+            let count = 1 + round % 8;
+            cgroup::try_charge_fds(leaf.id(), count).unwrap();
+            assert!(cgroup::try_charge_fds(leaf.id(), 9 - count).is_err());
+            assert_eq!(leaf.get_stats().fds_current, count);
+            assert_eq!(parent.get_stats().fds_current, count);
+            assert_eq!(root.get_stats().fds_current, root_before + count);
+            // Sibling fits its own limit but must fail at the shared ancestor.
+            assert!(cgroup::try_charge_fds(sibling.id(), 65 - count).is_err());
+            assert_eq!(sibling.get_stats().fds_current, 0);
+            assert_eq!(parent.get_stats().fds_current, count);
+            assert_eq!(root.get_stats().fds_current, root_before + count);
+            cgroup::try_charge_fds(sibling.id(), 64 - count).unwrap();
+            assert_eq!(parent.get_stats().fds_current, 64);
+            assert_eq!(root.get_stats().fds_current, root_before + 64);
+            cgroup::uncharge_fds(sibling.id(), 64 - count);
+            cgroup::uncharge_fds(leaf.id(), count);
+            assert_eq!(parent.get_stats().fds_current, 0);
+            assert_eq!(root.get_stats().fds_current, root_before);
+            assert_eq!(leaf.get_stats().fds_current, 0);
+            assert_eq!(sibling.get_stats().fds_current, 0);
+        }
+        cgroup::delete_cgroup(leaf.id()).unwrap();
+        cgroup::delete_cgroup(sibling.id()).unwrap();
+        cgroup::delete_cgroup(parent.id()).unwrap();
+    }
+
+    #[test]
     fn concurrent_pid_admission_never_exceeds_limit() {
         let counter = std::sync::Arc::new(HostedPidAdmission::new(0));
         let threads: Vec<_> = (0..8)

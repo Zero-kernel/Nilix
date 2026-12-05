@@ -692,11 +692,27 @@ const _: [(); 44] = [(); core::mem::offset_of!(SignalfdSiginfo, ssi_int)];
 const _: [(); 48] = [(); core::mem::offset_of!(SignalfdSiginfo, ssi_ptr)];
 const _: [(); 80] = [(); core::mem::offset_of!(SignalfdSiginfo, ssi_addr_lsb)];
 
-/// AF_UNSPEC / AF_UNIX / AF_INET / AF_INET6 constants (Linux x86_64 ABI)
+/// AF_UNSPEC / AF_UNIX / AF_INET / AF_INET6 / AF_NETLINK constants (Linux x86_64 ABI)
 pub(super) const AF_UNSPEC: u32 = 0;
 pub(super) const AF_UNIX: u32 = 1;
 pub(super) const AF_INET: u32 = 2;
 pub(super) const AF_INET6: u32 = 10;
+pub(super) const AF_NETLINK: u32 = 16;
+
+/// Linux `struct sockaddr_nl` (`<linux/netlink.h>`, 12 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SockAddrNl {
+    pub nl_family: u16,
+    pub nl_pad: u16,
+    pub nl_pid: u32,
+    pub nl_groups: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<SockAddrNl>() == 12);
+const _: [(); 0] = [(); core::mem::offset_of!(SockAddrNl, nl_family)];
+const _: [(); 4] = [(); core::mem::offset_of!(SockAddrNl, nl_pid)];
+const _: [(); 8] = [(); core::mem::offset_of!(SockAddrNl, nl_groups)];
 
 /// Socket file descriptor wrapper for fd_table.
 ///
@@ -1099,6 +1115,212 @@ impl Drop for UnixSocketFile {
         if let Some(sock) = crate::unix_socket::get_unix_socket(self.unix_id) {
             if sock.decrement_refcount() == 0 {
                 crate::unix_socket::close_unix_socket(self.unix_id);
+            }
+        }
+    }
+}
+
+/// `AF_NETLINK` control-plane socket file descriptor wrapper for `fd_table`.
+///
+/// 32 bytes (`align 8`), stored inline inside `FileDescriptor`'s 40-byte SBO.
+/// Shares `file_status_flags` via `Arc<AtomicU32>` so `fcntl(F_GETFL/F_SETFL)`
+/// and `is_nonblocking()` never acquire `NETLINK_TABLE` or drop `Arc<NetlinkSocketState>`
+/// while holding `Process` or `FilesTable` spinlocks.
+pub(crate) struct NetlinkSocketFile {
+    cap_id: core::sync::atomic::AtomicU64,
+    pub(super) netlink_id: u64,
+    cached_sock: alloc::sync::Weak<crate::netlink::NetlinkSocketState>,
+    status_flags: alloc::sync::Arc<core::sync::atomic::AtomicU32>,
+}
+
+const _: () = assert!(core::mem::size_of::<NetlinkSocketFile>() == 32);
+
+impl Clone for NetlinkSocketFile {
+    fn clone(&self) -> Self {
+        Self {
+            cap_id: core::sync::atomic::AtomicU64::new(
+                self.cap_id.load(core::sync::atomic::Ordering::Acquire),
+            ),
+            netlink_id: self.netlink_id,
+            cached_sock: self.cached_sock.clone(),
+            status_flags: alloc::sync::Arc::clone(&self.status_flags),
+        }
+    }
+}
+
+impl NetlinkSocketFile {
+    pub(super) fn new_with_sock(
+        cap_id: cap::CapId,
+        sock: &alloc::sync::Arc<crate::netlink::NetlinkSocketState>,
+    ) -> Self {
+        Self {
+            cap_id: core::sync::atomic::AtomicU64::new(cap_id.raw()),
+            netlink_id: sock.id,
+            cached_sock: alloc::sync::Arc::downgrade(sock),
+            status_flags: sock.file_status_flags_arc(),
+        }
+    }
+
+    pub(super) fn new_detached_with_sock(
+        netlink_id: u64,
+        cached_sock: alloc::sync::Weak<crate::netlink::NetlinkSocketState>,
+        status_flags: alloc::sync::Arc<core::sync::atomic::AtomicU32>,
+    ) -> Self {
+        Self {
+            cap_id: core::sync::atomic::AtomicU64::new(cap::CapId::INVALID.raw()),
+            netlink_id,
+            cached_sock,
+            status_flags,
+        }
+    }
+
+    /// Lock-free `Weak::upgrade` suitable for callers holding `Process` spinlock
+    /// (caller MUST drop the returned `Arc` strictly outside `Process` lock).
+    #[inline]
+    pub(super) fn cached_sock_upgrade(
+        &self,
+    ) -> Option<alloc::sync::Arc<crate::netlink::NetlinkSocketState>> {
+        self.cached_sock
+            .upgrade()
+            .filter(|s| s.id == self.netlink_id)
+    }
+
+    #[inline]
+    pub(super) fn resolve_sock(
+        &self,
+    ) -> Option<alloc::sync::Arc<crate::netlink::NetlinkSocketState>> {
+        if let Some(sock) = self.cached_sock_upgrade() {
+            return Some(sock);
+        }
+        crate::netlink::get_netlink_socket(self.netlink_id)
+    }
+
+    #[inline]
+    pub(super) fn is_nonblocking_fast(&self) -> bool {
+        (self
+            .status_flags
+            .load(core::sync::atomic::Ordering::Acquire)
+            & crate::process::FILE_STATUS_NONBLOCK)
+            != 0
+    }
+
+    #[inline]
+    pub(super) fn cap_id_val(&self) -> cap::CapId {
+        cap::CapId(self.cap_id.load(core::sync::atomic::Ordering::Acquire))
+    }
+}
+
+impl crate::process::FileOps for NetlinkSocketFile {
+    fn status_flags(&self) -> Result<u32, SyscallError> {
+        let flags = self
+            .status_flags
+            .load(core::sync::atomic::Ordering::Acquire);
+        Ok(2 | flags)
+    }
+
+    fn set_status_flags(&self, flags: u32) -> Result<(), SyscallError> {
+        let flags = crate::process::mutable_file_status_bits(flags)?;
+        self.status_flags
+            .store(flags, core::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    fn clone_box(&self) -> Result<crate::process::FileDescriptor, ()> {
+        self.try_clone_box()
+    }
+
+    fn try_clone_box(&self) -> Result<crate::process::FileDescriptor, ()> {
+        let prepared = crate::process::FileDescriptor::try_prepare(mm::HeapClass::SocketObject)?;
+        if let Some(sock) = self.resolve_sock() {
+            if !sock.increment_refcount() {
+                return Err(());
+            }
+        }
+        Ok(prepared.finalize(self.clone()))
+    }
+
+    fn try_clone_detached_for_transfer(&self) -> Result<crate::process::FileDescriptor, ()> {
+        let prepared = crate::process::FileDescriptor::try_prepare(mm::HeapClass::SocketObject)?;
+        if let Some(sock) = self.resolve_sock() {
+            if !sock.increment_refcount() {
+                return Err(());
+            }
+        }
+        Ok(prepared.finalize(NetlinkSocketFile::new_detached_with_sock(
+            self.netlink_id,
+            self.cached_sock.clone(),
+            alloc::sync::Arc::clone(&self.status_flags),
+        )))
+    }
+
+    fn cap_id(&self) -> Option<cap::CapId> {
+        let raw = self.cap_id.load(core::sync::atomic::Ordering::Acquire);
+        (raw != 0).then_some(cap::CapId(raw))
+    }
+
+    fn set_cap_id(&self, id: cap::CapId) {
+        let _ = self.cap_id.compare_exchange(
+            0,
+            id.raw(),
+            core::sync::atomic::Ordering::AcqRel,
+            core::sync::atomic::Ordering::Acquire,
+        );
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+        self
+    }
+
+    fn type_name(&self) -> &'static str {
+        "NetlinkSocketFile"
+    }
+
+    fn poll_arm(&self) -> crate::poll::PollArm {
+        crate::poll::PollArm::NetlinkSocket {
+            cap_id: self.cap_id_val(),
+            netlink_id: self.netlink_id,
+        }
+    }
+
+    fn stat(&self) -> Result<VfsStat, SyscallError> {
+        Ok(VfsStat {
+            dev: 0,
+            ino: self.netlink_id,
+            nlink: 1,
+            mode: S_IFSOCK | 0o666,
+            uid: 0,
+            gid: 0,
+            pad0: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime_sec: 0,
+            atime_nsec: 0,
+            mtime_sec: 0,
+            mtime_nsec: 0,
+            ctime_sec: 0,
+            ctime_nsec: 0,
+            unused0: 0,
+            unused1: 0,
+            unused2: 0,
+        })
+    }
+
+    fn try_stat_fast(&self) -> Option<Result<VfsStat, SyscallError>> {
+        Some(self.stat())
+    }
+}
+
+impl Drop for NetlinkSocketFile {
+    fn drop(&mut self) {
+        if let Some(sock) = crate::netlink::get_netlink_socket(self.netlink_id) {
+            if sock.decrement_refcount() == 0 {
+                crate::netlink::close_netlink_socket(self.netlink_id);
             }
         }
     }
