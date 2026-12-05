@@ -2,8 +2,16 @@
 
 `make test-perf` and the legacy `perf_regression_test.sh` entrypoint now run
 `perf_baseline.py` with the dedicated BusyBox guest. The eight workloads must
-all produce positive measurements with the expected units. Boot-only logs or
+all produce positive integer measurements with the expected units. Duplicate,
+unknown or malformed metric records are rejected; thresholds must be finite and
+non-negative. Invalid inputs never overwrite a baseline. Boot-only logs or
 missing measurements cannot qualify as a successful performance run.
+
+Collection requires an ordered benchmark success marker, PID 1 exit 0, and
+`CI-EXIT pid=1 code=0 stage=teardown-complete`. QEMU remains alive for a further
+2-second observation window within the overall timeout. Missing/duplicate or
+out-of-order completion records, late panics, premature QEMU exits and forced
+kills fail the run. Startup errors and the final serial tail are retained.
 
 For shared CI runners:
 

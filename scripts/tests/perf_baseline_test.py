@@ -7,6 +7,8 @@ import contextlib
 import io
 import json
 import tempfile
+import sys
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -104,15 +106,102 @@ class GuestLogTest(unittest.TestCase):
             fake.chmod(0o755)
             log = root / "serial.log"
             with patch.object(pb.shutil, "which", return_value=str(fake)):
-                with self.assertRaisesRegex(RuntimeError, "expected PID 1 exit"):
+                with self.assertRaisesRegex(RuntimeError, "QEMU exited"):
                     pb.run_guest_benchmark(root, root / "disk", root / "ovmf",
                                            cpus=4, mem="512M", accel="tcg",
                                            timeout=2, serial_out=log)
             self.assertIn("synthetic QEMU startup failure", log.read_text())
 
 
+class CompletionTest(unittest.TestCase):
+    prefix = "PERF-BASELINE-GUEST-OK\nProcess 1 terminated with exit code 0\n"
+    witness = "CI-EXIT pid=1 code=0 stage=teardown-complete\n"
+
+    def test_order_duplicates_codes_and_partial_records(self):
+        good = self.prefix + self.witness
+        self.assertFalse(pb.guest_completed(self.prefix))
+        self.assertFalse(pb.guest_completed(good.rstrip()))
+        self.assertTrue(pb.guest_completed(good, final=True))
+        for bad in (good.rstrip(), good + self.witness,
+                    self.witness + self.prefix,
+                    good.replace("code=0", "code=1"),
+                    good.replace("exit code 0", "exit code 1"),
+                    good.replace("teardown-complete", "unknown"),
+                    self.prefix + good):
+            with self.subTest(bad=bad), self.assertRaises(RuntimeError):
+                pb.guest_completed(bad, final=True)
+
+    def run_guest(self, code, *, timeout=2):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake = root / "qemu"
+            fake.write_text(f"#!{sys.executable}\nimport time\n" + code)
+            fake.chmod(0o755)
+            log = root / "serial.log"
+            with patch.object(pb.shutil, "which", return_value=str(fake)), \
+                 patch.object(pb, "SETTLE_SECONDS", 0.15), \
+                 patch.object(pb, "STOP_SECONDS", 0.2):
+                try:
+                    return pb.run_guest_benchmark(root, root / "disk", root / "ovmf",
+                                                  cpus=4, mem="512M", accel="tcg",
+                                                  timeout=timeout, serial_out=log)
+                finally:
+                    self.assertTrue(log.exists())
+                    self.last_log = log.read_text()
+
+    def test_waits_for_delayed_cleanup_and_collects_tail(self):
+        start = time.monotonic()
+        result = self.run_guest(f"print({self.prefix!r}, flush=True)\n"
+                                "time.sleep(0.1)\n"
+                                f"print({self.witness!r}, flush=True)\n"
+                                "time.sleep(0.05)\nprint('tail diagnostic', flush=True)\n"
+                                "time.sleep(5)\n")
+        self.assertIn("tail diagnostic", result)
+        self.assertGreaterEqual(time.monotonic() - start, 0.25)
+
+    def test_missing_cleanup_times_out(self):
+        with self.assertRaisesRegex(RuntimeError, "timed out"):
+            self.run_guest(f"print({self.prefix!r}, flush=True)\ntime.sleep(5)\n", timeout=0.25)
+
+    def test_late_panic_and_spontaneous_exit_fail(self):
+        for suffix in ("time.sleep(0.05)\nprint('KERNEL PANIC late', flush=True)\ntime.sleep(5)\n",
+                       "time.sleep(0.05)\n"):
+            with self.subTest(suffix=suffix), self.assertRaises(RuntimeError):
+                self.run_guest(f"print({(self.prefix + self.witness)!r}, flush=True)\n" + suffix)
+
+    def test_termination_failure_and_panic_cannot_pass(self):
+        for handler in ("signal.SIG_IGN", "lambda *_: sys.exit(17)",
+                        "lambda *_: (print('KERNEL PANIC during termination', flush=True), sys.exit(0))"):
+            with self.subTest(handler=handler), self.assertRaises(RuntimeError):
+                self.run_guest("import signal, sys\n"
+                               f"signal.signal(signal.SIGTERM, {handler})\n"
+                               f"print({(self.prefix + self.witness)!r}, flush=True)\n"
+                               "time.sleep(5)\n")
+
+
+class InvalidMetricTest(unittest.TestCase):
+    def test_duplicate_malformed_unknown_and_nonfinite_metrics_rejected(self):
+        good = "PERF-METRIC name=syscall_getpid_ns value=200 unit=ns\n"
+        for text in (good + good, good.replace("200", "nan"), good.replace("200", "inf"),
+                     good.replace("200", "-1"), good.replace("syscall_getpid_ns", "unknown")):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                pb.parse_metrics(text)
+
+    def test_invalid_thresholds_and_baseline_numbers_fail_closed(self):
+        for threshold in (float('nan'), float('inf'), float('-inf'), -1):
+            self.assertFalse(pb.evaluate_metrics(SAMPLE_BASELINE, SAMPLE_BASELINE,
+                                                threshold_pct=threshold).ok)
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                pb.main([f"--threshold-pct={threshold}", "--measure-only"])
+            self.assertEqual(error.exception.code, 2)
+        for value in (float('nan'), float('inf'), True, "200", 0, -1):
+            baseline = dict(SAMPLE_BASELINE, syscall_getpid_ns=value)
+            self.assertFalse(pb.evaluate_metrics(SAMPLE_BASELINE, baseline).ok)
+            self.assertFalse(pb.evaluate_metrics(baseline, SAMPLE_BASELINE).ok)
+
+
 class PerfCliTest(unittest.TestCase):
-    def run_cli(self, metrics=None, *, measure_only=False, profile=True, write=False):
+    def run_cli(self, metrics=None, *, measure_only=False, profile=True, write=False, serial_suffix=""):
         metrics = dict(SAMPLE_BASELINE) if metrics is None else metrics
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -135,6 +224,7 @@ class PerfCliTest(unittest.TestCase):
                 f"PERF-METRIC name={k} value={v} unit={pb.METRIC_SPECS[k][1]}"
                 for k, v in metrics.items()
             )
+            serial += serial_suffix
             args = ["--esp", str(esp), "--busybox", str(busybox),
                     "--baseline", str(baseline), "--out", str(out)]
             if measure_only:
@@ -171,6 +261,12 @@ class PerfCliTest(unittest.TestCase):
                 self.assertEqual(status, 1)
                 self.assertTrue(receipt["measurement_errors"])
                 self.assertFalse(wrote)
+
+    def test_duplicate_metric_does_not_write_baseline(self):
+        status, _, _, wrote = self.run_cli(measure_only=True, write=True,
+            serial_suffix="\nPERF-METRIC name=syscall_getpid_ns value=200 unit=ns\n")
+        self.assertEqual(status, 1)
+        self.assertFalse(wrote)
 
     def test_regression_verdict_remains_strict(self):
         status, receipt, _, wrote = self.run_cli(dict(SAMPLE_BASELINE, syscall_getpid_ns=1000), write=True)
