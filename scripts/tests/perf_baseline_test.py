@@ -114,7 +114,7 @@ class GuestLogTest(unittest.TestCase):
 
 
 class CompletionTest(unittest.TestCase):
-    prefix = "PERF-BASELINE-GUEST-OK\nProcess 1 terminated with exit code 0\n"
+    prefix = "TCP-REPLAY-OK rounds=12 bytes=6291456\nPERF-BASELINE-GUEST-OK\nProcess 1 terminated with exit code 0\n"
     witness = "CI-EXIT pid=1 code=0 stage=teardown-complete\n"
 
     def test_order_duplicates_codes_and_partial_records(self):
@@ -127,7 +127,10 @@ class CompletionTest(unittest.TestCase):
                     good.replace("code=0", "code=1"),
                     good.replace("exit code 0", "exit code 1"),
                     good.replace("teardown-complete", "unknown"),
-                    self.prefix + good):
+                    self.prefix + good,
+                    good.replace("TCP-REPLAY-OK rounds=12 bytes=6291456\n", ""),
+                    good.replace("rounds=12", "rounds=1"),
+                    good + "TCP-REPLAY-OK rounds=12 bytes=6291456\n"):
             with self.subTest(bad=bad), self.assertRaises(RuntimeError):
                 pb.guest_completed(bad, final=True)
 
