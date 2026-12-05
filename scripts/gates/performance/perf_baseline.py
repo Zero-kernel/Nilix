@@ -79,6 +79,10 @@ def guest_completed(text: str, *, final: bool = False) -> bool:
     if (witness[1] != "0" or len(exits) != 1 or exits[0][1][1] != "0"
             or len(success) != 1 or not success[0] < exits[0][0] < position):
         raise RuntimeError("exit-cleanup witness lacks ordered successful benchmark/PID 1 evidence")
+    replay = [i for i, line in enumerate(lines) if line.startswith("TCP-REPLAY-OK")]
+    if (len(replay) != 1 or lines[replay[0]] != "TCP-REPLAY-OK rounds=12 bytes=6291456"
+            or replay[0] >= success[0]):
+        raise RuntimeError("missing, malformed or out-of-order TCP replay witness")
     return True
 
 

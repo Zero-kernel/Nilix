@@ -307,7 +307,7 @@ static int bench_unix_stream(void) {
     return 0;
 }
 
-static int bench_tcp_loopback_once(uint64_t *out_mbps) {
+static int bench_tcp_loopback_once(uint64_t *out_mbps, int verify) {
     int lfd = socket(AF_INET, SOCK_STREAM, 0);
     if (lfd < 0) return 1;
     int one = 1;
@@ -355,6 +355,9 @@ static int bench_tcp_loopback_once(uint64_t *out_mbps) {
         (void)setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
         if (connect(cfd, (struct sockaddr *)&addr, sizeof(addr)) != 0) _exit(3);
         for (size_t i = 0; i < chunks; i++) {
+            if (verify) {
+                for (size_t j = 0; j < chunk; j++) buf[j] = (uint8_t)(i + j);
+            }
             size_t off = 0;
             while (off < chunk) {
                 ssize_t n = write(cfd, buf + off, chunk - off);
@@ -383,6 +386,11 @@ static int bench_tcp_loopback_once(uint64_t *out_mbps) {
         return 1;
     }
     close(lfd);
+    /* Let the sender fill the receive window in correctness replay only. */
+    if (verify) {
+        struct timespec delay = {0, 20000000};
+        nanosleep(&delay, NULL);
+    }
     uint64_t t0 = now_ns();
     for (size_t i = 0; i < chunks; i++) {
         if (read_all(afd, buf, chunk) != 0) {
@@ -390,6 +398,16 @@ static int bench_tcp_loopback_once(uint64_t *out_mbps) {
             free(buf);
             close(afd);
             return 1;
+        }
+        if (verify) {
+            for (size_t j = 0; j < chunk; j++) {
+                if (buf[j] != (uint8_t)(i + j)) {
+                    dprintf(2, "PERF-ERROR stage=tcp-content chunk=%zu offset=%zu\n", i, j);
+                    free(buf);
+                    close(afd);
+                    return 1;
+                }
+            }
         }
     }
     uint64_t elapsed_ns = now_ns() - t0;
@@ -407,7 +425,7 @@ static int bench_tcp_loopback_once(uint64_t *out_mbps) {
 static int bench_tcp_loopback(void) {
     uint64_t samples[3];
     for (int s = 0; s < 3; s++) {
-        if (bench_tcp_loopback_once(&samples[s]) != 0) return 1;
+        if (bench_tcp_loopback_once(&samples[s], 0) != 0) return 1;
     }
     emit_metric("tcp_loopback_mbps", median3(samples[0], samples[1], samples[2]), "Mbps");
     return 0;
@@ -421,6 +439,16 @@ int main(void) {
     if (bench_epoll_pipe() != 0) return 5;
     if (bench_unix_stream() != 0) return 6;
     if (bench_tcp_loopback() != 0) return 7;
+    /* Separate from all measured samples: repeat real fork/connect/write/read/
+       close paths while prior connections can still be in closing states. */
+    for (int round = 0; round < 12; round++) {
+        uint64_t ignored;
+        if (bench_tcp_loopback_once(&ignored, 1) != 0) {
+            dprintf(2, "PERF-ERROR stage=tcp-replay round=%d\n", round);
+            return 8;
+        }
+    }
+    printf("TCP-REPLAY-OK rounds=12 bytes=6291456\n");
     printf("PERF-BASELINE-GUEST-OK\n");
     fflush(stdout);
     return 0;

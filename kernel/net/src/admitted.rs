@@ -983,6 +983,22 @@ impl AdmittedByteQueue {
         }
     }
 
+    /// Detach drained backing without freeing it under the caller's metadata lock.
+    /// Unread bytes must remain available until the transport consumes them.
+    pub(crate) fn take_empty_backing(&mut self) -> Option<Self> {
+        if !self.is_empty() {
+            return None;
+        }
+        let mut empty = Self::new(self.buf.class);
+        empty.buf.budget = self.buf.budget.clone();
+        Some(core::mem::replace(self, empty))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn backing_capacity(&self) -> usize {
+        self.buf.values.capacity()
+    }
+
     #[inline]
     pub(crate) fn len(&self) -> usize {
         self.buf.len().saturating_sub(self.head)
@@ -1063,6 +1079,25 @@ impl AdmittedByteQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drained_byte_queue_detaches_backing_but_preserves_unread_data() {
+        mm::publish_heap_budgets();
+        let mut queue = AdmittedByteQueue::new(HeapClass::SocketPayload);
+        queue.try_extend_from_slice(&[1, 2, 3, 4]).unwrap();
+        queue.drain_prefix(2);
+        assert!(queue.take_empty_backing().is_none());
+        assert_eq!(queue.as_slice(), &[3, 4]);
+        queue.drain_prefix(2);
+        let old_capacity = queue.backing_capacity();
+        assert!(old_capacity >= 4);
+        let detached = queue.take_empty_backing().unwrap();
+        assert_eq!(detached.backing_capacity(), old_capacity);
+        assert_eq!(queue.backing_capacity(), 0);
+        drop(detached);
+        queue.try_extend_from_slice(&[5, 6]).unwrap();
+        assert_eq!(queue.as_slice(), &[5, 6]);
+    }
 
     #[test]
     fn wire_owner_reports_charge_and_fault_is_retryable() {

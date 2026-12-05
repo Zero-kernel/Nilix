@@ -8867,6 +8867,18 @@ impl SocketTable {
     fn finish_close(&self, sock: &SocketArc) {
         let socket_id = sock.id;
 
+        // A drained RX queue is no longer useful after the last user closes.
+        // Keeping its capacity through FIN/TIME_WAIT charges SocketPayload for
+        // up to the transport timeout and can make later connections fail ENOMEM.
+        // Detach under the TCB lock, but release the allocation/lease outside it.
+        let drained_rx = {
+            let mut guard = sock.tcp.lock();
+            guard
+                .as_mut()
+                .and_then(|tcp| tcp.control.recv_buffer.take_empty_backing())
+        };
+        drop(drained_rx);
+
         let mut keep_registered = false;
         let mut fin_to_send: Option<(Option<Ipv4Addr>, Ipv4Addr, WirePacket, u64)> = None;
 
@@ -15943,6 +15955,89 @@ mod tests {
             namespace,
         )
         .expect("hosted socket admission")
+    }
+
+    #[test]
+    fn tcp_loopback_close_releases_receive_backing() {
+        mm::publish_heap_budgets();
+        let table = SocketTable::new();
+        let ctx = ProcessCtx::new(1, 1, 0, 0, 0, 0);
+        let mut retained = alloc::vec::Vec::new();
+        for round in 0..8u64 {
+            let a = test_socket(0x9000 + round * 2, SocketType::Stream, SocketProtocol::Tcp);
+            let b = test_socket(0x9001 + round * 2, SocketType::Stream, SocketProtocol::Tcp);
+            let ap = 30000 + round as u16 * 2;
+            let bp = ap + 1;
+            for (sock, lp, rp) in [(&a, ap, bp), (&b, bp, ap)] {
+                sock.bind_local(Ipv4Addr::LOCALHOST, lp);
+                sock.set_remote(Ipv4Addr::LOCALHOST, rp);
+                let mut tcb = TcpControlBlock::new_client(
+                    Ipv4Addr::LOCALHOST,
+                    lp,
+                    Ipv4Addr::LOCALHOST,
+                    rp,
+                    1,
+                );
+                tcb.state = TcpState::Established;
+                tcb.snd_nxt = 100;
+                tcb.snd_una = 100;
+                tcb.rcv_nxt = 100;
+                sock.attach_tcp(tcb).unwrap();
+                let mut conns = table.tcp_conns.lock();
+                conns.ensure_capacity_for(1).unwrap();
+                conns
+                    .insert_unique_reserved(
+                        tcp_map_key_from_parts(
+                            NamespaceId(0),
+                            Ipv4Addr::LOCALHOST,
+                            lp,
+                            Ipv4Addr::LOCALHOST,
+                            rp,
+                        ),
+                        Arc::downgrade(sock),
+                    )
+                    .unwrap();
+                let mut sockets = table.sockets.write();
+                sockets.ensure_capacity_for(1).unwrap();
+                sockets
+                    .insert_unique_reserved(sock.id, sock.clone())
+                    .unwrap();
+            }
+            for _ in 0..8 {
+                assert_eq!(
+                    table.tcp_send_loopback_fast(&a, &ctx, CapId::INVALID, &[0x5a; 4096]),
+                    Ok(Some(4096)),
+                    "round={round}"
+                );
+            }
+            for _ in 0..8 {
+                assert_eq!(
+                    table
+                        .tcp_recv_with_commit(&b, &ctx, CapId::INVALID, 4096, Some(0), |bytes| {
+                            assert!(bytes.iter().all(|&b| b == 0x5a));
+                            Ok::<(), ()>(())
+                        })
+                        .unwrap(),
+                    4096
+                );
+            }
+            {
+                let mut guard = b.tcp.lock();
+                let tcb = &mut guard.as_mut().unwrap().control;
+                assert!(tcb.recv_buffer.backing_capacity() >= 32 * 1024);
+                // Hold the transport in a closing state without delivering a FIN
+                // into the global stack: this isolates delayed timer cleanup.
+                tcb.state = TcpState::FinWait2;
+            }
+            table.close(b.id);
+            {
+                let guard = b.tcp.lock();
+                let tcb = &guard.as_ref().unwrap().control;
+                assert_eq!(tcb.state, TcpState::FinWait2);
+                assert_eq!(tcb.recv_buffer.backing_capacity(), 0, "round={round}");
+            }
+            retained.push((a, b));
+        }
     }
 
     #[test]
