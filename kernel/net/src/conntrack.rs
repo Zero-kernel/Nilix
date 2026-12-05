@@ -1137,7 +1137,7 @@ impl ConntrackTable {
                 existing_reservation
             } else {
                 let initial_state = match proto {
-                    IPPROTO_TCP if l4.is_syn() && !l4.is_ack() => {
+                    IPPROTO_TCP if l4.is_syn() && !l4.is_ack() && !l4.is_fin() => {
                         CtProtoState::Tcp(TcpCtState::SynSent)
                     }
                     IPPROTO_TCP => {
@@ -1603,7 +1603,7 @@ impl ConntrackTable {
         // Determine initial state first (before acquiring lock)
         let initial_state = match proto {
             IPPROTO_TCP => {
-                if l4.is_syn() && !l4.is_ack() {
+                if l4.is_syn() && !l4.is_ack() && !l4.is_fin() {
                     CtProtoState::Tcp(TcpCtState::SynSent)
                 } else {
                     // Non-SYN packet without existing entry - invalid
@@ -1919,6 +1919,10 @@ impl ConntrackTable {
         proto: u8,
         l4: &L4Meta,
     ) -> (CtProtoState, CtDecision) {
+        // Reject illegal SYN+FIN packets BEFORE stripping ingress FIN.
+        if proto == IPPROTO_TCP && l4.is_syn() && l4.is_fin() {
+            return (entry.state, CtDecision::Invalid);
+        }
         // Conntrack has no TCP sequence/window evidence. Ignore ingress FIN
         // here; only the socket may accept it. Local FIN transitions still go
         // through the egress transaction and are published after queue success.
@@ -1996,6 +2000,11 @@ impl ConntrackTable {
         // Established lets spoofed RSTs pass the default firewall ACCEPT
         // rule, amplifying CPU load via socket-layer lock contention.
         // Related allows the firewall to distinguish RST from normal data.
+        // Reject illegal SYN+FIN combinations (RFC 793 / Linux nf_conntrack).
+        if l4.is_syn() && l4.is_fin() {
+            return (CtProtoState::Tcp(state), CtDecision::Invalid);
+        }
+
         if l4.is_rst() {
             return (CtProtoState::Tcp(state), CtDecision::Related);
         }
@@ -2066,7 +2075,15 @@ impl ConntrackTable {
         // - None is explicitly invalid.
         // - All other valid states indicate an active tracked connection.
         let is_pure_syn = l4.is_syn() && !l4.is_ack();
+        let is_expected_synack_reply = new_state == TcpCtState::SynRecv
+            && dir == ConntrackDir::Reply
+            && local_handshake == TcpLocalHandshake::SynQueued
+            && l4.is_syn()
+            && l4.is_ack()
+            && !l4.is_fin()
+            && l4.payload_len == 0;
         let decision = match (new_state, state) {
+            _ if is_expected_synack_reply => CtDecision::Related,
             (TcpCtState::SynSent | TcpCtState::SynRecv, _) => CtDecision::New,
             (TcpCtState::None, _) => CtDecision::Invalid,
             // HARDENING: If we stayed in ANY teardown state and a pure SYN

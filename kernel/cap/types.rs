@@ -424,6 +424,10 @@ pub enum CapObject {
     /// IPv4/IPv6 `CapObject::Socket` so IDs can never alias across domains).
     UnixSocket(Socket),
 
+    /// AF_NETLINK kernel-userspace control socket identity (plain data, disjoint
+    /// from `Socket` and `UnixSocket`).
+    NetlinkSocket(Socket),
+
     /// epoll instance identity (plain data, NO Arc).
     Epoll(u64),
 
@@ -480,6 +484,7 @@ impl CapObject {
             self,
             CapObject::Socket(_)
                 | CapObject::UnixSocket(_)
+                | CapObject::NetlinkSocket(_)
                 | CapObject::Epoll(_)
                 | CapObject::EventFd(_)
                 | CapObject::TimerFd(_)
@@ -499,6 +504,9 @@ impl fmt::Debug for CapObject {
             CapObject::Socket(_) => write!(f, "Socket"),
             CapObject::UnixSocket(s) => {
                 write!(f, "UnixSocket(id={}, ns={})", s.socket_id, s.net_ns_id)
+            }
+            CapObject::NetlinkSocket(s) => {
+                write!(f, "NetlinkSocket(id={}, ns={})", s.socket_id, s.net_ns_id)
             }
             CapObject::Epoll(id) => write!(f, "Epoll(id={})", id),
             CapObject::EventFd(id) => write!(f, "EventFd(id={})", id),
