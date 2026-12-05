@@ -114,6 +114,8 @@
   },
   "additional_required_tests": [
     "stateful::tests::concurrent_pid_admission_never_exceeds_limit",
-    "stateful::tests::cgroup_hierarchy_rejection_rolls_back"
+    "stateful::tests::cgroup_hierarchy_rejection_rolls_back",
+    "stateful::tests::hostile_signal_context_properties",
+    "stateful::tests::failed_heap_growth_preserves_owner_ledger"
   ]
 }

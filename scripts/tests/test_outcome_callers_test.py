@@ -250,8 +250,8 @@ class OtherCallerOutcomeTests(unittest.TestCase):
             "MUSL-BLOCKED-SIGNAL-OK", "MUSL-FCNTL-LIMIT-OK",
             *tls_cases, tls_done,
             "MUSL-PTHREAD-OK", "MUSL-PTHREAD-SIGNAL-OK",
-            "MUSL-IPC-LIFETIME-OK pipes=64 futex=32",
-            "MUSL-SIGNAL-FRAME-OK rounds=16",
+            "MUSL-IPC-LIFETIME-OK pipes=64 futex=32 faults=128 blocked=24",
+            "MUSL-SIGNAL-FRAME-OK rounds=16 forged=4",
             "MUSL-VFS-PIVOT-OK scope=transaction-fork-namespaces-descriptors-repeat",
             "MUSL-VFS-CONTEXT-OK scope=cwd-components-dac-ids-chroot",
             "musl libc test passed!",
@@ -264,7 +264,7 @@ class OtherCallerOutcomeTests(unittest.TestCase):
                      (serial, {"timeout_stderr": gate_fixture.TERM + "timeout: sending signal KILL to command\n"}, 1),
                      (serial + "MUSL-FCNTL-LIMIT-FAIL\n", {}, 1)]
         scenarios.extend((serial.replace(marker + "\n", ""), {}, 1) for marker in markers)
-        for marker in ("MUSL-IPC-LIFETIME-OK pipes=64 futex=32", "MUSL-SIGNAL-FRAME-OK rounds=16"):
+        for marker in ("MUSL-IPC-LIFETIME-OK pipes=64 futex=32 faults=128 blocked=24", "MUSL-SIGNAL-FRAME-OK rounds=16 forged=4"):
             scenarios.extend((content, {}, 1) for content in (
                 serial + marker + "\n",
                 serial.replace(marker, marker + " malformed"),

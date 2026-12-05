@@ -3,7 +3,7 @@
 import subprocess
 import sys
 
-EXPECTED = ["MUSL-IPC-LIFETIME-OK pipes=64 futex=32", "MUSL-SIGNAL-FRAME-OK rounds=16"]
+EXPECTED = ["MUSL-IPC-LIFETIME-OK pipes=64 futex=32 faults=128 blocked=24", "MUSL-SIGNAL-FRAME-OK rounds=16 forged=4"]
 
 
 def verify(output, status):

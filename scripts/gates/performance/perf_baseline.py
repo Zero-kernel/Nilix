@@ -377,7 +377,10 @@ def run_guest_benchmark(
     try:
         while time.monotonic() < deadline:
             if FATAL_RE.search(buf):
-                raise RuntimeError("fatal kernel panic or BB-ERROR observed during perf baseline")
+                evidence = [line for line in buf.splitlines()
+                            if FATAL_RE.search(line) or "PERF-ERROR" in line]
+                raise RuntimeError("fatal kernel panic or BB-ERROR observed during perf baseline: "
+                                   + " | ".join(evidence[-8:]))
             if proc.poll() is not None:
                 raise RuntimeError("QEMU exited before controlled collection")
             if guest_completed(buf):

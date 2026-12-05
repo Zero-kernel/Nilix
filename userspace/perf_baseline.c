@@ -386,6 +386,7 @@ static int bench_tcp_loopback_once(uint64_t *out_mbps) {
     uint64_t t0 = now_ns();
     for (size_t i = 0; i < chunks; i++) {
         if (read_all(afd, buf, chunk) != 0) {
+            dprintf(2, "PERF-ERROR stage=tcp-read errno=%d chunk=%zu\n", errno, i);
             free(buf);
             close(afd);
             return 1;

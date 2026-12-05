@@ -354,9 +354,154 @@ mod tests {
             assert_eq!(leaf.get_stats().fds_current, 0);
             assert_eq!(sibling.get_stats().fds_current, 0);
         }
+        // Concurrent sibling transfers use the real hierarchical charge path.
+        // Keep headroom for charge-before-uncharge, then verify conservation
+        // only at quiescent barriers (not inconsistent multi-counter snapshots).
+        cgroup::try_charge_fds(leaf.id(), 4).unwrap();
+        cgroup::try_charge_fds(sibling.id(), 4).unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let a = leaf.id();
+                let b = sibling.id();
+                scope.spawn(move || {
+                    for _ in 0..256 {
+                        if cgroup::migrate_fd_charges(1, a, b).is_ok() {
+                            // Four independent units; leaf capacity guarantees
+                            // every successful outbound unit can return.
+                            cgroup::migrate_fd_charges(1, b, a).unwrap();
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(leaf.get_stats().fds_current, 4);
+        assert_eq!(sibling.get_stats().fds_current, 4);
+        assert_eq!(parent.get_stats().fds_current, 8);
+        assert_eq!(root.get_stats().fds_current, root_before + 8);
+        cgroup::uncharge_fds(leaf.id(), 4);
+        cgroup::uncharge_fds(sibling.id(), 4);
+        assert_eq!(root.get_stats().fds_current, root_before);
+        // Membership migration uses real task IDs in the cgroup registry;
+        // scheduler/process execution is separately exercised in Ring 3.
+        let pids_before = root.get_stats().pids_current;
+        for task in 100000..100004 {
+            leaf.attach_task(task).unwrap();
+        }
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for task in 100000..100004 {
+                let barrier = &barrier;
+                let a = leaf.id();
+                let b = sibling.id();
+                scope.spawn(move || {
+                    barrier.wait();
+                    let mut from = a;
+                    let mut to = b;
+                    let mut successful = 0;
+                    for _ in 0..10000 {
+                        match cgroup::migrate_task(task, from, to) {
+                            Ok(()) => {
+                                std::mem::swap(&mut from, &mut to);
+                                successful += 1;
+                                if successful == 64 {
+                                    break;
+                                }
+                            }
+                            Err(cgroup::CgroupError::Busy) => std::thread::yield_now(),
+                            other => panic!("unexpected migration result: {other:?}"),
+                        }
+                    }
+                    assert_eq!(successful, 64, "bounded migration progress");
+                    assert_eq!(from, a);
+                });
+            }
+        });
+        assert_eq!(leaf.task_count(), 4);
+        assert_eq!(sibling.task_count(), 0);
+        assert_eq!(root.get_stats().pids_current, pids_before + 4);
+        for task in 100000..100004 {
+            assert!(leaf.has_task(task));
+            assert!(!sibling.has_task(task));
+            leaf.detach_task(task).unwrap();
+        }
+        assert_eq!(root.get_stats().pids_current, pids_before);
         cgroup::delete_cgroup(leaf.id()).unwrap();
         cgroup::delete_cgroup(sibling.id()).unwrap();
         cgroup::delete_cgroup(parent.id()).unwrap();
+    }
+
+    #[test]
+    fn failed_heap_growth_preserves_owner_ledger() {
+        use mm::heap_admission::{try_reserve_owned, HeapClass, HeapOwner};
+        let owner = HeapOwner::try_new().unwrap();
+        for bytes in 1..=1024 {
+            let mut reservation =
+                try_reserve_owned(HeapClass::SocketPayload, bytes, Some(owner.clone())).unwrap();
+            let before = owner.snapshot();
+            assert!(reservation.resize(usize::MAX).is_err());
+            assert_eq!(reservation.bytes(), bytes);
+            assert_eq!(owner.snapshot().used_bytes, before.used_bytes);
+            assert_eq!(owner.snapshot().limit_bytes, before.limit_bytes);
+            assert_eq!(owner.snapshot().rejected, before.rejected + 1);
+            // Aborting private construction releases its entire reservation.
+            drop(reservation);
+            assert!(owner.is_empty());
+            let committed = try_reserve_owned(HeapClass::SocketPayload, bytes, Some(owner.clone()))
+                .unwrap()
+                .commit()
+                .unwrap();
+            assert_eq!(owner.snapshot().used_bytes, bytes);
+            drop(committed);
+            assert!(owner.is_empty());
+        }
+    }
+
+    #[test]
+    fn hostile_signal_context_properties() {
+        use kernel_core::signal_frame::{parse_and_validate_mcontext, MCONTEXT_SIZE};
+        // Linux x86-64 sigcontext ABI offsets, deliberately not imported from
+        // the implementation: catches field-offset drift as well as policy.
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        for round in 0..16384 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let rip = if round % 2 == 0 {
+                seed & ((1 << 47) - 1)
+            } else {
+                seed
+            };
+            let rsp = if round % 3 == 0 {
+                seed.rotate_left(17)
+            } else {
+                0x7000_0000
+            };
+            let mut context = [0xa5; MCONTEXT_SIZE];
+            context[120..128].copy_from_slice(&rsp.to_le_bytes());
+            context[128..136].copy_from_slice(&rip.to_le_bytes());
+            context[136..144].copy_from_slice(&seed.to_le_bytes());
+            let parsed = parse_and_validate_mcontext(&context);
+            assert_eq!(
+                parsed.is_ok(),
+                rip < (1 << 47) && rsp < (1 << 47),
+                "round={round} rip={rip:#x} rsp={rsp:#x}"
+            );
+            if let Ok(restored) = parsed {
+                assert_eq!(restored.rip, rip);
+                assert_eq!(restored.rsp, rsp);
+                // Privileged flags + TF/DF forbidden; IF mandatory.
+                assert_eq!(restored.rflags & 0x1f7500, 0);
+                assert_eq!(restored.rflags & 0x200, 0x200);
+                assert_eq!(restored.rax, 0xa5a5a5a5a5a5a5a5);
+            }
+        }
+        for bad in [1u64 << 47, 1 << 48, 0xffff800000000000, u64::MAX] {
+            for offset in [120, 128] {
+                let mut context = [0; MCONTEXT_SIZE];
+                context[offset..offset + 8].copy_from_slice(&bad.to_le_bytes());
+                assert!(parse_and_validate_mcontext(&context).is_err());
+            }
+        }
     }
 
     #[test]

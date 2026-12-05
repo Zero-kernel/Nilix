@@ -15,13 +15,91 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
+#include <ucontext.h>
 
 static int ipc_probe_fail(const char *stage) {
     printf("MUSL-IPC-LIFETIME-FAIL stage=%s errno=%d\n", stage, errno);
     return 1;
+}
+
+// Read scheduler-visible state after a one-byte readiness handshake. The child
+// has no other blocking operation between that handshake and the tested syscall.
+static int ipc_wait_sleeping(pid_t pid) {
+    char path[64], text[512];
+    snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
+    struct timespec start, now;
+    if (clock_gettime(CLOCK_MONOTONIC, &start)) return -1;
+    do {
+        int fd = open(path, O_RDONLY);
+        if (fd < 0) return -1;
+        ssize_t n = read(fd, text, sizeof(text) - 1);
+        close(fd);
+        if (n > 0) {
+            text[n] = 0;
+            char *end = strrchr(text, ')');
+            if (end && end[1] == ' ' && end[2] == 'S') return 0;
+        }
+        sched_yield();
+        if (clock_gettime(CLOCK_MONOTONIC, &now)) return -1;
+    } while (now.tv_sec - start.tv_sec < 4);
+    return -1;
+}
+static void ipc_interrupt(int sig) { (void)sig; }
+static int ipc_blocked_pipe_smoke(void) {
+    struct sigaction action = {.sa_handler = ipc_interrupt}, old;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGUSR1, &action, &old)) return ipc_probe_fail("blocked-action");
+    for (int round = 0; round < 8; ++round) {
+        for (int mode = 0; mode < 3; ++mode) {
+            int fd[2], ready[2];
+            char byte = 'x';
+            if (pipe(fd) || pipe(ready)) return ipc_probe_fail("blocked-pipe");
+            if (mode == 1) {
+                if (fcntl(fd[1], F_SETFL, O_NONBLOCK)) return ipc_probe_fail("fill-flags");
+                char fill[4096]; memset(fill, 0x5a, sizeof(fill));
+                ssize_t n;
+                do { n = write(fd[1], fill, sizeof(fill)); } while (n > 0);
+                if (n != -1 || errno != EAGAIN || fcntl(fd[1], F_SETFL, 0))
+                    return ipc_probe_fail("fill-pipe");
+            }
+            pid_t pid = fork();
+            if (pid < 0) return ipc_probe_fail("blocked-fork");
+            if (pid == 0) {
+                signal(SIGALRM, SIG_DFL);
+                alarm(6); // Bound a missed wake; parent still reaps the child.
+                close(ready[0]);
+                close(mode == 1 ? fd[0] : fd[1]);
+                if (write(ready[1], &byte, 1) != 1) _exit(20);
+                close(ready[1]);
+                errno = 0;
+                ssize_t n = mode == 1 ? write(fd[1], &byte, 1) : read(fd[0], &byte, 1);
+                int error = errno;
+                close(mode == 1 ? fd[1] : fd[0]);
+                _exit(mode == 0 ? (n == 0 ? 0 : 21) :
+                      (n == -1 && error == (mode == 1 ? EPIPE : EINTR) ? 0 : 22));
+            }
+            close(ready[1]);
+            close(mode == 1 ? fd[1] : fd[0]);
+            int ok = read(ready[0], &byte, 1) == 1 && ipc_wait_sleeping(pid) == 0;
+            close(ready[0]);
+            if (ok && mode == 2) ok = kill(pid, SIGUSR1) == 0;
+            // Last reader/writer disappears only after observed blocking.
+            if (mode != 2 || !ok) close(mode == 1 ? fd[0] : fd[1]);
+            if (!ok) kill(pid, SIGKILL);
+            int status = 0;
+            pid_t reaped;
+            do { reaped = waitpid(pid, &status, 0); } while (reaped < 0 && errno == EINTR);
+            if (mode == 2 && ok) close(fd[1]);
+            if (!ok || reaped != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+                return ipc_probe_fail("blocked-result");
+        }
+    }
+    if (sigaction(SIGUSR1, &old, NULL)) return ipc_probe_fail("blocked-restore");
+    return 0;
 }
 
 struct ipc_futex_waiter { int word; int result; int error; };
@@ -36,6 +114,8 @@ static void *ipc_futex_wait(void *opaque) {
 
 static int ipc_lifetime_smoke(void) {
     unsigned char input[128], output[128];
+    void *bad = mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (bad == MAP_FAILED) return ipc_probe_fail("fault-page");
     for (unsigned i = 0; i < sizeof(input); ++i) input[i] = (unsigned char)(i * 37 + 11);
     struct sigaction ignored = {.sa_handler = SIG_IGN}, saved;
     sigemptyset(&ignored.sa_mask);
@@ -44,6 +124,19 @@ static int ipc_lifetime_smoke(void) {
     for (int round = 0; round < 64; ++round) {
         int fd[2];
         if (pipe(fd)) return ipc_probe_fail("pipe");
+        // Real copyin/copyout faults: failed writes publish no bytes and failed
+        // reads must not consume a small atomic pipe record.
+        errno = 0;
+        if (syscall(SYS_write, fd[1], bad, 128) != -1 || errno != EFAULT)
+            return ipc_probe_fail("copyin-efault");
+        struct pollfd empty = {.fd = fd[0], .events = POLLIN};
+        if (poll(&empty, 1, 0) != 0) return ipc_probe_fail("copyin-rollback");
+        if (write(fd[1], input, 128) != 128) return ipc_probe_fail("fault-record");
+        errno = 0;
+        if (syscall(SYS_read, fd[0], bad, 128) != -1 || errno != EFAULT)
+            return ipc_probe_fail("copyout-efault");
+        if (read(fd[0], output, 128) != 128 || memcmp(input, output, 128))
+            return ipc_probe_fail("copyout-rollback");
         int duplicate = dup(fd[1]);
         if (duplicate < 0 || close(fd[1])) return ipc_probe_fail("duplicate-writer");
         struct pollfd probe = {.fd = fd[0], .events = POLLIN};
@@ -62,6 +155,7 @@ static int ipc_lifetime_smoke(void) {
         if (write(fd[1], input, 1) != -1 || errno != EPIPE) return ipc_probe_fail("broken-pipe");
         if (close(fd[1])) return ipc_probe_fail("broken-pipe-close");
     }
+    if (ipc_blocked_pipe_smoke()) return 1;
     if (sigaction(SIGPIPE, &saved, NULL)) return ipc_probe_fail("sigpipe-restore");
     for (int round = 0; round < 32; ++round) {
         struct ipc_futex_waiter waiter = {.word = 0, .result = -99, .error = 0};
@@ -88,7 +182,8 @@ static int ipc_lifetime_smoke(void) {
         if (syscall(SYS_futex, &waiter.word, IPC_FUTEX_WAIT_PRIVATE, 0, &timeout, 0, 0) != -1 || errno != ETIMEDOUT) return ipc_probe_fail("timeout");
         if (syscall(SYS_futex, &waiter.word, IPC_FUTEX_WAKE_PRIVATE, 1, 0, 0, 0) != 0) return ipc_probe_fail("timeout-cleanup");
     }
-    puts("MUSL-IPC-LIFETIME-OK pipes=64 futex=32");
+    if (munmap(bad, 4096)) return ipc_probe_fail("fault-page-release");
+    puts("MUSL-IPC-LIFETIME-OK pipes=64 futex=32 faults=128 blocked=24");
     return 0;
 }
 
@@ -104,6 +199,49 @@ static void frame_handler(int number, siginfo_t *info, void *context) {
         sigprocmask(SIG_SETMASK, NULL, &mask) == 0 && sigismember(&mask, SIGUSR1) == 1 && sigismember(&mask, SIGUSR2) == 1;
     ++frame_calls;
     errno = saved_errno;
+}
+
+static int forged_field;
+static uint64_t forged_address;
+static volatile sig_atomic_t forged_ready_fd;
+static void forged_handler(int number, siginfo_t *info, void *opaque) {
+    (void)number; (void)info;
+    ucontext_t *context = opaque;
+    const char ready = 'f';
+    if (write(forged_ready_fd, &ready, 1) != 1) _exit(30);
+    context->uc_mcontext.gregs[forged_field] = (greg_t)forged_address;
+}
+static int signal_forged_return_smoke(void) {
+    for (int which = 0; which < 4; ++which) {
+        int ready[2];
+        if (pipe(ready)) return ipc_probe_fail("forged-pipe");
+        pid_t pid = fork();
+        if (pid < 0) return ipc_probe_fail("forged-fork");
+        if (pid == 0) {
+            close(ready[0]);
+            forged_ready_fd = ready[1];
+            forged_field = which < 2 ? REG_RIP : REG_RSP;
+            forged_address = which % 2 ? UINT64_C(0xffff800000000000) : UINT64_C(0x0100000000000000);
+            struct sigaction action = {.sa_sigaction = forged_handler, .sa_flags = SA_SIGINFO};
+            sigemptyset(&action.sa_mask);
+            signal(SIGSEGV, SIG_DFL);
+            signal(SIGALRM, SIG_DFL);
+            alarm(6);
+            if (sigaction(SIGUSR1, &action, NULL)) _exit(31);
+            raise(SIGUSR1);
+            _exit(32); // An unsafe context must never return here.
+        }
+        close(ready[1]);
+        char byte = 0;
+        ssize_t n = read(ready[0], &byte, 1);
+        close(ready[0]);
+        int status = 0;
+        pid_t reaped;
+        do { reaped = waitpid(pid, &status, 0); } while (reaped < 0 && errno == EINTR);
+        if (n != 1 || byte != 'f' || reaped != pid || !WIFSIGNALED(status) || (WTERMSIG(status) != SIGSEGV && WTERMSIG(status) != SIGBUS))
+            { printf("FORGED-DIAG case=%d ready=%zd byte=%d status=%x pid=%d reaped=%d\n", which,n,byte,status,(int)pid,(int)reaped); return ipc_probe_fail("forged-sigreturn-rejection"); }
+    }
+    return 0;
 }
 
 static int signal_frame_lifetime_smoke(void) {
@@ -137,7 +275,8 @@ static int signal_frame_lifetime_smoke(void) {
     if (sigaction(SIGUSR1, &old_action, NULL) || sigaltstack(&old_stack, NULL) ||
         sigprocmask(SIG_SETMASK, &old_mask, NULL) || munmap(memory, bytes))
         return ipc_probe_fail("frame-teardown");
-    puts("MUSL-SIGNAL-FRAME-OK rounds=16");
+    if (signal_forged_return_smoke()) return 1;
+    puts("MUSL-SIGNAL-FRAME-OK rounds=16 forged=4");
     return 0;
 }
 
