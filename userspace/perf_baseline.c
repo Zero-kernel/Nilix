@@ -365,6 +365,7 @@ static int bench_tcp_loopback_once(uint64_t *out_mbps) {
                         nanosleep(&ts, NULL);
                         continue;
                     }
+                    dprintf(2, "PERF-ERROR stage=tcp-write errno=%d chunk=%zu offset=%zu\n", errno, i, off);
                     _exit(4);
                 }
                 if (n == 0) _exit(5);
