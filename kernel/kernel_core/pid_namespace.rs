@@ -2031,6 +2031,71 @@ impl Drop for PidNamespace {
     }
 }
 
+// ============================================================================
+// PID Namespace File Descriptor (for /proc/[pid]/ns/pid and sys_setns)
+// ============================================================================
+
+/// File descriptor wrapper for a PID namespace (used by `sys_setns`).
+pub struct PidNamespaceFd {
+    ns: PidNamespaceArc,
+}
+
+impl PidNamespaceFd {
+    /// Create a new PID namespace file descriptor.
+    pub fn new(ns: PidNamespaceArc) -> Self {
+        Self { ns }
+    }
+
+    /// Get the underlying PID namespace.
+    pub fn namespace(&self) -> PidNamespaceArc {
+        Arc::clone(&self.ns)
+    }
+}
+
+impl crate::FileOps for PidNamespaceFd {
+    fn clone_box(&self) -> Result<crate::FileDescriptor, ()> {
+        self.try_clone_box()
+    }
+
+    fn try_clone_box(&self) -> Result<crate::FileDescriptor, ()> {
+        crate::FileDescriptor::try_new(
+            Self {
+                ns: Arc::clone(&self.ns),
+            },
+            HeapClass::CoreProcess,
+        )
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+        self
+    }
+
+    fn cap_id(&self) -> Option<cap::CapId> {
+        None
+    }
+
+    fn set_cap_id(&self, _id: cap::CapId) {}
+
+    fn type_name(&self) -> &'static str {
+        "pid_namespace_fd"
+    }
+
+    fn is_namespace_fd(&self) -> bool {
+        true
+    }
+
+    fn stat(&self) -> Result<crate::VfsStat, crate::SyscallError> {
+        Ok(crate::namespace_fd_stat(
+            crate::CLONE_NEWPID,
+            self.ns.id().raw(),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod root_fast_path_tests {
     use super::*;
