@@ -69,6 +69,7 @@ mod memory;
 mod modern;
 mod mount_vfs_modern;
 mod net_ioctl;
+mod netlink_sock;
 mod ns;
 mod poll;
 mod proc;
@@ -113,6 +114,8 @@ use modern::*;
 #[allow(unused_imports)]
 use mount_vfs_modern::*;
 #[allow(unused_imports)]
+use netlink_sock::*;
+#[allow(unused_imports)]
 use ns::*;
 #[allow(unused_imports)]
 use poll::*;
@@ -130,7 +133,6 @@ use socket::*;
 use sys::*;
 #[allow(unused_imports)]
 use time::*;
-#[allow(unused_imports)]
 use unix_sock::*;
 #[allow(unused_imports)]
 use uring_security::*;

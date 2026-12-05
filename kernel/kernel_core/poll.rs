@@ -598,6 +598,8 @@ pub enum PollArm {
     /// An AF_UNIX socket fd; resolved to `Arc<UnixSocketState>` fresh in
     /// the probe pass (Copy-only, never holds Drop-bearing state under Process lock).
     UnixSocket { cap_id: cap::CapId, unix_id: u64 },
+    /// An AF_NETLINK socket fd; resolved to `Arc<NetlinkSocketState>` in the probe pass.
+    NetlinkSocket { cap_id: cap::CapId, netlink_id: u64 },
     /// An epoll fd; resolved to `Arc<EpollInstance>` fresh in the probe pass.
     Epoll { cap_id: cap::CapId, epoll_id: u64 },
     /// An eventfd; resolved to `Arc<EventFdInstance>` fresh in the probe pass.
@@ -633,6 +635,7 @@ impl PollArm {
             Self::Dyn { wait_key, .. } => *wait_key,
             Self::Socket { socket_id, .. } => Some(WaitKey::InetSocket(*socket_id)),
             Self::UnixSocket { unix_id, .. } => Some(WaitKey::UnixSocket(*unix_id)),
+            Self::NetlinkSocket { netlink_id, .. } => Some(WaitKey::NetlinkSocket(*netlink_id)),
             Self::Epoll { epoll_id, .. } => Some(WaitKey::Epoll(*epoll_id)),
             Self::EventFd { eventfd_id, .. } => Some(WaitKey::EventFd(*eventfd_id)),
             Self::TimerFd { timerfd_id, .. } => Some(WaitKey::TimerFd(*timerfd_id)),

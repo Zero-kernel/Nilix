@@ -148,6 +148,16 @@ fn classify_epoll_target_from_files(
                 _ => Err(SyscallError::EBADF),
             })
             .map_err(cap_error_to_syscall)?,
+        crate::poll::PollArm::NetlinkSocket { cap_id, netlink_id } => cap_table
+            .with_entry(cap_id, |entry| match &entry.object {
+                cap::CapObject::NetlinkSocket(ref h) if h.socket_id == netlink_id => Ok((
+                    owner_tgid,
+                    WaitKey::NetlinkSocket(netlink_id),
+                    EpollTarget::NetlinkSocket { netlink_id },
+                )),
+                _ => Err(SyscallError::EBADF),
+            })
+            .map_err(cap_error_to_syscall)?,
         crate::poll::PollArm::Epoll { cap_id, epoll_id } => cap_table
             .with_entry(cap_id, |entry| match entry.object {
                 cap::CapObject::Epoll(id) if id == epoll_id => Ok((
@@ -394,6 +404,19 @@ fn classify_epoll_target_locked(
                         unix_id,
                         caller_ns_id: proc.net_ns.id(),
                     },
+                )),
+                _ => Err(SyscallError::EBADF),
+            }
+        }
+        crate::poll::PollArm::NetlinkSocket { cap_id, netlink_id } => {
+            let entry = proc
+                .capability_lookup(cap_id)
+                .map_err(cap_error_to_syscall)?;
+            match &entry.object {
+                cap::CapObject::NetlinkSocket(ref h) if h.socket_id == netlink_id => Ok((
+                    owner_tgid,
+                    WaitKey::NetlinkSocket(netlink_id),
+                    EpollTarget::NetlinkSocket { netlink_id },
                 )),
                 _ => Err(SyscallError::EBADF),
             }
