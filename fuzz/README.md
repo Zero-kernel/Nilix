@@ -114,13 +114,15 @@ Tests signal delivery mechanisms:
 - **Concurrent signal delivery**
 - **Signal during syscall** (EINTR) - M0-5
 
-### 4. `fuzz_memory_ops` - Memory Management
-Tests memory operations:
-- **mmap/munmap** with various flags
-- **mprotect** - R168-1 (double uncharge)
-- **brk** operations - R174-B4 (VA-reservation TOCTOU)
-- **Stack guard page** - M0-7
-- **Demand-grow** - M0-7 SLICE 4/5/6
+### 4. `fuzz_memory_ops` - Physical range admission
+Calls the production physical-range validator with `(start, length, address_bits)`.
+An independent u128 half-open reference checks zero length, overflow, valid
+and invalid CPU address widths, and the last legal byte. No simulated page
+mapping or syscall implementation is involved. The old mmap/mprotect/brk
+parameter-only stubs were removed; this target does **not** claim VM syscall,
+TLB, cgroup accounting or page-table mutation coverage. Use the QEMU executor
+for runtime operations. Old corpus bytes remain valid fuzz data but now decode
+as a different input schema; regenerate useful semantic seeds.
 
 ### 5. `fuzz_ipc_message` - IPC Operations
 Tests inter-process communication:
@@ -260,14 +262,27 @@ QEMU smoke checks run in the main `CI` workflow; this scheduled workflow owns
 only the longer private campaigns and fail-closed result manifests.
 
 **What actually runs kernel code:** `fuzz_elf_loader`, `fuzz_network_packet`,
-and `fuzz_vfs_path` link and drive the real kernel parsers
-(`kernel_core::validate_elf_image`, `net::parse_*`, `vfs::normalize_path` /
-`split_path`) — the pure, host-safe validation layers. This is possible because
-`mm`'s `#[global_allocator]` is compiled out under its `host_harness` feature
-(see `fuzz/Cargo.toml` and the `ALLOCATOR` static in `kernel/mm/memory.rs`), so
-the crate graph links against std's allocator. The remaining seven targets model
-hardware/stateful subsystems that are not host-callable without a mock harness,
-so they still exercise self-contained input-validation logic.
+`fuzz_vfs_path`, and `fuzz_memory_ops` call production host-safe helpers.
+`fuzz_syscall_qemu` drives the actual guest. The other six scheduled targets
+still contain local models/input validation; passing them is not proof that
+the corresponding runtime subsystem is correct. Buddy/page-table harnesses are
+also models, and are not in the scheduled matrix.
+
+The `tools` PR gate runs `properties::tests`: 16,384 generated path cases plus
+fixed regressions, and physical-range boundary/random cases. These use the same
+semantic oracles as libFuzzer. Paths check an independent rewrite reference,
+normalization idempotence, root escape rejection and split/rejoin consistency.
+The hosted VFS suite also compares the production reverse-byte renderer with
+an independent prepend implementation, including Unicode and atomic rejection
+at the 4096-byte limit. Fixed seeds make failures reproducible; libFuzzer adds
+ongoing exploration and crash minimization.
+
+Hosted crypto tests run in both configured hosted profiles, checking published
+SHA-256 known answers, random streaming/chunk boundaries and SHA-NI/scalar
+agreement. Logs state whether hardware ran; a hardware-capable host must use
+it, and `NILIX_REQUIRE_SHA_NI=1` fails instead of accepting fallback when a
+hardware-only lane is required. Unsupported hosts still test scalar correctness.
+This does not establish real IRQ/FPU preservation on bare metal.
 
 ## Best Practices
 
@@ -294,8 +309,8 @@ so they still exercise self-contained input-validation logic.
 - SROP defense validation
 
 ### fuzz_memory_ops
-- Tests cgroup charge accounting
-- Stack guard page and demand-grow
+- Production physical range validation against an independent arithmetic oracle
+- See scope limits above; no claim of cgroup/stack/TLB coverage
 
 ### fuzz_elf_loader
 - Tests R172-02 OOB-slice panic fix

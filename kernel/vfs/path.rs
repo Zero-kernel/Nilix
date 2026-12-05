@@ -2597,6 +2597,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reverse_path_matches_prepend_reference() {
+        let mut rng = 0x5eed_u64;
+        for case in 0..2048 {
+            let mut actual = ReversePath::new();
+            let mut expected = String::new();
+            for step in 0..80 {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                let names = ["", "a", "文件", "café", "🦀", "long-component"];
+                let name = names[rng as usize % names.len()].repeat((rng >> 8) as usize % 32);
+                let result = actual.push_component(&name);
+                if name.is_empty() {
+                    assert_eq!(result, Ok(()));
+                } else if expected.len() + name.len() + 1 > 4096 {
+                    assert_eq!(result, Err(FsError::NameTooLong));
+                } else {
+                    assert_eq!(result, Ok(()));
+                    expected = alloc::format!("/{name}{expected}");
+                }
+                // Continue after rejected additions to verify atomic failure.
+                assert_eq!(actual.0.len(), expected.len(), "case {case} step {step}");
+            }
+            if expected.is_empty() {
+                expected.push('/');
+            }
+            assert_eq!(actual.finish().unwrap(), expected, "case {case}");
+        }
+    }
+
+    #[test]
     fn reverse_path_preserves_utf8_root_and_length_limit() {
         assert_eq!(ReversePath::new().finish().unwrap(), "/");
         let mut path = ReversePath::new();

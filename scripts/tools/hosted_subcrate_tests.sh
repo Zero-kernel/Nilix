@@ -231,7 +231,11 @@ run_suite ipc-robust-futex 31 17 \
     --features mm/host_harness \
     --lib --locked -- robust_ futex_parity_ futex_pi_ pipe_close_
 
-run_suite vfs 131 0 \
+run_suite crypto 3 0 \
+    --manifest-path kernel/crypto/Cargo.toml \
+    --target x86_64-unknown-linux-gnu --lib --locked -- --nocapture
+
+run_suite vfs 132 0 \
     --manifest-path kernel/vfs/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features host_harness \
