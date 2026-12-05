@@ -1554,6 +1554,8 @@ pub(super) fn sys_listns(
     flags: u32,
 ) -> SyscallResult {
     const CLONE_NEWNS_U32: u32 = 0x0002_0000;
+    const CLONE_NEWCGROUP_U32: u32 = 0x0200_0000;
+    const CLONE_NEWUTS_U32: u32 = 0x0400_0000;
     const CLONE_NEWIPC_U32: u32 = 0x0800_0000;
     const CLONE_NEWUSER_U32: u32 = 0x1000_0000;
     const CLONE_NEWPID_U32: u32 = 0x2000_0000;
@@ -1579,6 +1581,8 @@ pub(super) fn sys_listns(
         let proc = process.lock();
         [
             (CLONE_NEWNS_U32, proc.mount_ns.id().raw()),
+            (CLONE_NEWCGROUP_U32, proc.cgroup_ns.id().raw()),
+            (CLONE_NEWUTS_U32, proc.uts_ns.id().raw()),
             (CLONE_NEWIPC_U32, proc.ipc_ns.id().raw()),
             (CLONE_NEWUSER_U32, proc.user_ns.id().raw()),
             (CLONE_NEWPID_U32, proc.pid_ns_for_children.id().raw()),
@@ -1587,7 +1591,7 @@ pub(super) fn sys_listns(
     })
     .ok_or(SyscallError::ESRCH)?;
 
-    let mut ids = [0u64; 5];
+    let mut ids = [0u64; 7];
     let mut len = 0usize;
     for &(ns_type, id) in &candidates {
         if req.ns_type != 0 && (req.ns_type & ns_type) == 0 {
@@ -1604,7 +1608,7 @@ pub(super) fn sys_listns(
     ids[..len].sort_unstable();
     let count = len.min(nr_ns_ids);
     if count > 0 {
-        let mut raw = [0u8; 48];
+        let mut raw = [0u8; 56];
         for (i, &id) in ids[..count].iter().enumerate() {
             raw[i * 8..i * 8 + 8].copy_from_slice(&id.to_ne_bytes());
         }

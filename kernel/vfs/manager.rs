@@ -572,6 +572,9 @@ fn finish_open_using(
     descriptor: &dyn kernel_core::process::FileOps,
     truncate_hook: fn(&LsmProcessCtx, u64, u64) -> lsm::LsmResult,
 ) -> Result<bool, FsError> {
+    if descriptor.is_namespace_fd() {
+        return Ok(false);
+    }
     let file = descriptor
         .as_any()
         .downcast_ref::<FileHandle>()

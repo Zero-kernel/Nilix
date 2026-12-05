@@ -5059,10 +5059,11 @@ fn try_dispatch_tier1_leaf(
                 }
                 308 => {
                     let fd = arg0 as i32;
-                    if root_ns && (cap_eff & (1u64 << 21)) != 0 && fd < 0 {
+                    let nstype = arg1 as i32;
+                    if nstype == 0 && root_ns && (cap_eff & (1u64 << 21)) != 0 && fd < 0 {
                         Err(SyscallError::EBADF)
                     } else {
-                        sys_setns(fd, arg1 as i32)
+                        sys_setns(fd, nstype)
                     }
                 }
                 313 => {

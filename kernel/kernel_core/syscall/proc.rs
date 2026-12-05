@@ -220,6 +220,10 @@ pub(super) const CLONE_NEWNET: u64 = crate::CLONE_NEWNET;
 /// NOTE: Unlike other namespaces, CLONE_NEWUSER does NOT require CAP_SYS_ADMIN or root.
 /// This is intentional to enable unprivileged container creation.
 pub(super) const CLONE_NEWUSER: u64 = crate::CLONE_NEWUSER;
+/// Create a new UTS namespace for the child
+pub(super) const CLONE_NEWUTS: u64 = crate::CLONE_NEWUTS;
+/// Create a new cgroup namespace for the child
+pub(super) const CLONE_NEWCGROUP: u64 = crate::CLONE_NEWCGROUP;
 
 // Bitmask of flags incompatible with non-CLONE_VM fork path.
 // Fork creates an independent child with COW address space, inherited namespaces,
@@ -230,6 +234,8 @@ pub(super) const CLONE_NEWUSER: u64 = crate::CLONE_NEWUSER;
 // on the fork delegation path. Reject every such semantic before sys_fork rather
 // than returning success after silently discarding part of the caller's request.
 pub(super) const NON_VM_INCOMPATIBLE: u64 = CLONE_NEWNS
+    | CLONE_NEWUTS
+    | CLONE_NEWCGROUP
     | CLONE_NEWIPC
     | CLONE_NEWNET
     | CLONE_NEWUSER
@@ -264,6 +270,8 @@ pub(super) const BASE_CLONE_FLAGS: u64 = CLONE_VM
     | CLONE_CHILD_SETTID
     | CLONE_NEWPID
     | CLONE_NEWNS
+    | CLONE_NEWUTS
+    | CLONE_NEWCGROUP
     | CLONE_NEWIPC
     | CLONE_NEWNET
     | CLONE_NEWUSER;
@@ -761,6 +769,24 @@ pub(super) fn sys_clone(
         return Err(SyscallError::EINVAL);
     }
 
+    // CLONE_NEWUTS / CLONE_NEWCGROUP cannot be combined with CLONE_THREAD
+    if (flags & (CLONE_NEWUTS | CLONE_NEWCGROUP)) != 0 && flags & CLONE_THREAD != 0 {
+        kprintln!("[sys_clone] CLONE_NEWUTS/CLONE_NEWCGROUP cannot be combined with CLONE_THREAD");
+        return Err(SyscallError::EINVAL);
+    }
+
+    // Security: CLONE_NEWUTS and CLONE_NEWCGROUP require CAP_SYS_ADMIN or root
+    if (flags & (CLONE_NEWUTS | CLONE_NEWCGROUP)) != 0 && !creating_user_ns {
+        let has_cap_admin = current_has_cap_rights(cap::CapRights::ADMIN);
+        let is_root = crate::current_is_host_root();
+        if !is_root && !has_cap_admin {
+            kprintln!(
+                "[sys_clone] CLONE_NEWUTS/CLONE_NEWCGROUP denied: requires CAP_SYS_ADMIN or root"
+            );
+            return Err(SyscallError::EPERM);
+        }
+    }
+
     // Security: CLONE_NEWUSER does NOT require CAP_SYS_ADMIN or root.
     // This is intentional - user namespaces enable unprivileged container creation.
     // The only restriction is the system-wide namespace count limit.
@@ -872,6 +898,8 @@ pub(super) fn sys_clone(
         parent_net_ns_for_children,   // Network namespace for children
         parent_user_ns,               // User namespace
         parent_user_ns_for_children,  // User namespace for children
+        parent_uts_ns,                // UTS namespace
+        parent_cgroup_ns,             // Cgroup namespace
         parent_fd_table_snapshot,     // fd_table snapshot under parent lock
         parent_cloexec_snapshot,      // cloexec_fds snapshot under parent lock
         parent_cap_table_clone,       // cap_table clone under parent lock
@@ -1041,6 +1069,8 @@ pub(super) fn sys_clone(
             parent.net_ns_for_children.clone(),   // Network namespace for children
             parent.user_ns.clone(),               // User namespace
             parent.user_ns_for_children.clone(),  // User namespace for children
+            parent.uts_ns.clone(),                // UTS namespace
+            parent.cgroup_ns.clone(),             // Cgroup namespace
             fd_snapshot,                          // fd_table snapshot
             cloexec_snapshot,                     // cloexec_fds snapshot
             cap_clone,                            // cap_table clone
@@ -1204,6 +1234,39 @@ pub(super) fn sys_clone(
                 klog!(Error, "[sys_clone] Failed to create IPC namespace: {:?}", e);
                 return Err(SyscallError::ENOMEM);
             }
+        }
+    } else {
+        None
+    };
+
+    // Handle CLONE_NEWUTS - create new UTS namespace
+    let new_uts_ns = if flags & CLONE_NEWUTS != 0 {
+        match crate::uts_namespace::clone_uts_namespace(parent_uts_ns.clone()) {
+            Ok(ns) => Some(ns),
+            Err(
+                crate::uts_namespace::UtsNsError::MaxDepthExceeded
+                | crate::uts_namespace::UtsNsError::MaxNamespaces
+                | crate::uts_namespace::UtsNsError::NamespaceIdOverflow,
+            ) => return Err(SyscallError::EAGAIN),
+            Err(_) => return Err(SyscallError::ENOMEM),
+        }
+    } else {
+        None
+    };
+
+    // Handle CLONE_NEWCGROUP - create new cgroup namespace rooted at caller's cgroup
+    let new_cgroup_ns = if flags & CLONE_NEWCGROUP != 0 {
+        match crate::cgroup_namespace::clone_cgroup_namespace(
+            parent_cgroup_ns.clone(),
+            parent_cgroup_id,
+        ) {
+            Ok(ns) => Some(ns),
+            Err(
+                crate::cgroup_namespace::CgroupNsError::MaxDepthExceeded
+                | crate::cgroup_namespace::CgroupNsError::MaxNamespaces
+                | crate::cgroup_namespace::CgroupNsError::NamespaceIdOverflow,
+            ) => return Err(SyscallError::EAGAIN),
+            Err(_) => return Err(SyscallError::ENOMEM),
         }
     } else {
         None
@@ -1969,6 +2032,18 @@ pub(super) fn sys_clone(
                 child.user_ns_for_children = Arc::clone(&parent_user_ns_for_children);
             }
         }
+        // UTS Namespace: Assign UTS namespace to child
+        if let Some(ref ns) = new_uts_ns {
+            child.uts_ns = Arc::clone(ns);
+        } else if !Arc::ptr_eq(&child.uts_ns, &parent_uts_ns) {
+            child.uts_ns = Arc::clone(&parent_uts_ns);
+        }
+        // Cgroup Namespace: Assign cgroup namespace to child
+        if let Some(ref ns) = new_cgroup_ns {
+            child.cgroup_ns = Arc::clone(ns);
+        } else if !Arc::ptr_eq(&child.cgroup_ns, &parent_cgroup_ns) {
+            child.cgroup_ns = Arc::clone(&parent_cgroup_ns);
+        }
         // Pre-populate cgroup/cpuset fields under this existing child lock.
         child.set_cgroup_id(parent_cgroup_id);
         child.cpuset_id = parent_cpuset_id;
@@ -2307,6 +2382,40 @@ pub(super) fn sys_clone(
                 parent_id,
             },
             &[56, flags, CLONE_NEWUSER],
+            0,
+            crate::time::current_timestamp_ms(),
+        );
+    }
+
+    if let Some(ref new_uts_ns) = new_uts_ns {
+        let parent_id = new_uts_ns.parent().map(|p| p.id().raw()).unwrap_or(0);
+        let _ = audit::emit(
+            AuditKind::Process,
+            AuditOutcome::Success,
+            get_audit_subject(),
+            AuditObject::Namespace {
+                ns_id: new_uts_ns.id().raw(),
+                ns_type: CLONE_NEWUTS as u32,
+                parent_id,
+            },
+            &[56, flags, CLONE_NEWUTS],
+            0,
+            crate::time::current_timestamp_ms(),
+        );
+    }
+
+    if let Some(ref new_cgroup_ns) = new_cgroup_ns {
+        let parent_id = new_cgroup_ns.parent().map(|p| p.id().raw()).unwrap_or(0);
+        let _ = audit::emit(
+            AuditKind::Process,
+            AuditOutcome::Success,
+            get_audit_subject(),
+            AuditObject::Namespace {
+                ns_id: new_cgroup_ns.id().raw(),
+                ns_type: CLONE_NEWCGROUP as u32,
+                parent_id,
+            },
+            &[56, flags, CLONE_NEWCGROUP],
             0,
             crate::time::current_timestamp_ms(),
         );

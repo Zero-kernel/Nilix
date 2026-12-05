@@ -698,38 +698,9 @@ pub(super) fn sys_getrandom(buf: *mut u8, len: usize, flags: u32) -> SyscallResu
 // 系统信息系统调用 (UTS / syslog / reboot)
 // ============================================================================
 
-/// Mutable UTS hostname / NIS domainname storage (fixed-size, zero heap).
-struct UtsStrings {
-    nodename: [u8; 65],
-    domainname: [u8; 65],
-}
-
-impl UtsStrings {
-    const fn default_init() -> Self {
-        let mut nodename = [0u8; 65];
-        let default_host = b"zero-node";
-        let mut i = 0;
-        while i < default_host.len() {
-            nodename[i] = default_host[i];
-            i += 1;
-        }
-        let mut domainname = [0u8; 65];
-        let default_dom = b"(none)";
-        let mut j = 0;
-        while j < default_dom.len() {
-            domainname[j] = default_dom[j];
-            j += 1;
-        }
-        Self {
-            nodename,
-            domainname,
-        }
-    }
-}
-
-static UTS_STRINGS: spin::RwLock<UtsStrings> = spin::RwLock::new(UtsStrings::default_init());
-
-/// Set once `sethostname(2)` or `setdomainname(2)` mutates `UTS_STRINGS`.
+/// Set once `sethostname(2)` or `setdomainname(2)` mutates any UTS namespace.
+/// While `false`, every UTS namespace (including child namespaces that copied
+/// untouched defaults) still carries `DEFAULT_UTS_BYTES`.
 static UTS_MODIFIED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 const fn build_default_uts_bytes() -> [u8; 390] {
@@ -812,7 +783,9 @@ pub(super) fn sys_uname(buf: *mut UtsName) -> SyscallResult {
     fill_field(&mut uts.version, "Security Foundation Phase A");
     fill_field(&mut uts.machine, "x86_64");
     {
-        let strings = UTS_STRINGS.read();
+        let uts_ns =
+            crate::current_uts_ns().unwrap_or_else(crate::uts_namespace::root_uts_namespace);
+        let strings = uts_ns.read_strings();
         uts.nodename = strings.nodename;
         uts.domainname = strings.domainname;
     }
@@ -850,13 +823,13 @@ fn set_uts_string(name: *const u8, len: usize, set_domain: bool) -> SyscallResul
         crate::usercopy::copy_from_user_safe(&mut buf[..len], name)
             .map_err(|_| SyscallError::EFAULT)?;
     }
-    UTS_MODIFIED.store(true, core::sync::atomic::Ordering::Release);
-    let mut strings = UTS_STRINGS.write();
+    let uts_ns = crate::current_uts_ns().ok_or(SyscallError::ESRCH)?;
     if set_domain {
-        strings.domainname = buf;
+        uts_ns.set_domainname(buf);
     } else {
-        strings.nodename = buf;
+        uts_ns.set_nodename(buf);
     }
+    UTS_MODIFIED.store(true, core::sync::atomic::Ordering::Release);
     Ok(0)
 }
 

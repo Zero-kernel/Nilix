@@ -2443,6 +2443,30 @@ fn resolve_at_inner(
                 cursor = end;
                 continue;
             }
+            // Follow `/proc/[pid]/ns/<type>` as a Linux magiclink directly
+            // to an openable nsfs target inode pinned to the target namespace.
+            if let Some(proc_ns) = next
+                .inode
+                .as_any()
+                .downcast_ref::<crate::procfs::ProcPidNsEntryInode>()
+            {
+                if flags.beneath() || flags.in_root() {
+                    return Err(FsError::CrossDev);
+                }
+                let target_inode = proc_ns.resolve_target_inode()?;
+                current = ResolvedPath {
+                    mount: Arc::clone(&next.mount),
+                    inode: target_inode,
+                    epoch: view.epoch,
+                };
+                if clear_expire {
+                    current.mount.clear_expire_mark();
+                }
+                last_step = None;
+                carried_exec = None;
+                cursor = end;
+                continue;
+            }
             let stat = next.inode.stat()?;
             if stat.size > 4096 {
                 return Err(FsError::NameTooLong);

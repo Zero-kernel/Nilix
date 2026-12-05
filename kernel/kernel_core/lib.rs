@@ -65,6 +65,7 @@ pub use drivers::vga_buffer;
 pub mod syscall_macros;
 
 pub mod cgroup;
+pub mod cgroup_namespace;
 pub mod elf_loader;
 pub mod exception_table;
 // `fallible_map` was relocated to the `mm` crate (so `net` can use it
@@ -106,6 +107,7 @@ pub mod unix_socket;
 pub mod user_namespace;
 pub mod user_stack;
 pub mod usercopy;
+pub mod uts_namespace;
 pub mod vdso;
 pub mod wait_key;
 pub mod wait_kick;
@@ -131,6 +133,7 @@ pub use process::{
     // PID Namespace: create process in specific namespace
     create_process_in_namespace,
     current_cgroup_id, // Cgroup ID for resource accounting
+    current_cgroup_ns, // Cgroup namespace
     current_credentials,
     current_egid,
     current_euid,
@@ -148,6 +151,7 @@ pub use process::{
     current_pid,
     current_supplementary_groups,
     current_umask,
+    current_uts_ns, // UTS namespace
     // Seccomp/Pledge support
     evaluate_seccomp,
     free_address_space,
@@ -307,7 +311,7 @@ pub use rcu::{
 pub use pid_namespace::{
     assign_pid_chain, detach_pid_chain, get_cascade_kill_pids, is_visible_in_namespace,
     owning_namespace, pid_in_namespace, pid_in_owning_namespace, resolve_pid_in_namespace,
-    PidNamespace, PidNamespaceArc, PidNamespaceArcAllocator, PidNamespaceError,
+    PidNamespace, PidNamespaceArc, PidNamespaceArcAllocator, PidNamespaceError, PidNamespaceFd,
     PidNamespaceMembership, PidNamespaceWeak, MAX_PID_NS_LEVEL, ROOT_PID_NAMESPACE,
 };
 // Mount namespace support
@@ -316,6 +320,65 @@ pub use mount_namespace::{
     print_namespace_info as print_mount_namespace_info, MountFlags, MountNamespace,
     MountNamespaceFd, MountNsError, MAX_MNT_NS_LEVEL, ROOT_MNT_NAMESPACE,
 };
+// UTS namespace support
+pub use uts_namespace::{
+    clone_uts_namespace, init as init_uts_namespace, root_uts_namespace, UtsNamespace,
+    UtsNamespaceFd, UtsNsError, UtsStrings, CLONE_NEWUTS, MAX_UTS_NS_LEVEL, ROOT_UTS_NAMESPACE,
+};
+// Cgroup namespace support
+pub use cgroup_namespace::{
+    clone_cgroup_namespace, init as init_cgroup_namespace, root_cgroup_namespace, CgroupNamespace,
+    CgroupNamespaceFd, CgroupNsError, CLONE_NEWCGROUP, MAX_CGROUP_NS_LEVEL, ROOT_CGROUP_NAMESPACE,
+};
+
+/// Canonical Linux-style nsfs inode number for `/proc/<pid>/ns/<type>` and
+/// `*NamespaceFd::stat()`. Guarantees non-colliding inode numbers across all
+/// namespace types and IDs.
+pub const fn namespace_proc_ino(ns_type: u64, ns_id: u64) -> u64 {
+    const NS_INO_BASE: u64 = 0xF000_0000;
+    const NS_INO_STRIDE: u64 = 0x0010_0000;
+    let band: u64 = match ns_type {
+        0x0002_0000 => 0, // CLONE_NEWNS (mnt)
+        0x0400_0000 => 1, // CLONE_NEWUTS (uts)
+        0x0800_0000 => 2, // CLONE_NEWIPC (ipc)
+        0x4000_0000 => 3, // CLONE_NEWNET (net)
+        0x2000_0000 => 4, // CLONE_NEWPID (pid)
+        0x0200_0000 => 5, // CLONE_NEWCGROUP (cgroup)
+        0x1000_0000 => 6, // CLONE_NEWUSER (user)
+        _ => 7,
+    };
+    if ns_id < NS_INO_STRIDE {
+        NS_INO_BASE + band * NS_INO_STRIDE + ns_id
+    } else {
+        (1u64 << 60) | (band << 56) | (ns_id & 0x00FF_FFFF_FFFF_FFFF)
+    }
+}
+
+/// Shared `VfsStat` builder for open namespace file descriptors (`S_IFREG | 0o444`).
+pub const fn namespace_fd_stat(ns_type: u64, ns_id: u64) -> VfsStat {
+    VfsStat {
+        dev: 0,
+        ino: namespace_proc_ino(ns_type, ns_id),
+        nlink: 1,
+        mode: 0o100444,
+        uid: 0,
+        gid: 0,
+        pad0: 0,
+        rdev: 0,
+        size: 0,
+        blksize: 4096,
+        blocks: 0,
+        atime_sec: 0,
+        atime_nsec: 0,
+        mtime_sec: 0,
+        mtime_nsec: 0,
+        ctime_sec: 0,
+        ctime_nsec: 0,
+        unused0: 0,
+        unused1: 0,
+        unused2: 0,
+    }
+}
 // IPC namespace support
 pub use ipc_namespace::{
     clone_ipc_namespace, init as init_ipc_namespace, print_ipc_namespace_info,

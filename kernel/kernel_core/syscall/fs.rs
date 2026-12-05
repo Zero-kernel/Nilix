@@ -2583,7 +2583,7 @@ where
             {
                 return Err(SyscallError::EAGAIN);
             }
-            let grant = if mode & S_IFMT == 0o100000 {
+            let grant = if mode & S_IFMT == 0o100000 && !descriptor.is_namespace_fd() {
                 let mut rights = cap::CapRights::empty();
                 let access_mode = open_flags & 0x3;
                 if access_mode == 0 || access_mode == 2 {
@@ -2637,7 +2637,7 @@ where
             }
             return Err(SyscallError::EAGAIN);
         }
-        if mode & S_IFMT == 0o100000 {
+        if mode & S_IFMT == 0o100000 && !descriptor.is_namespace_fd() {
             let mut rights = cap::CapRights::empty();
             let access_mode = open_flags & 0x3;
             if access_mode == 0 || access_mode == 2 {

@@ -1247,6 +1247,12 @@ fn fork_prepare_child_state(
     if !Arc::ptr_eq(&child.user_ns_for_children, &parent.user_ns_for_children) {
         child.user_ns_for_children = parent.user_ns_for_children.clone();
     }
+    if !Arc::ptr_eq(&child.uts_ns, &parent.uts_ns) {
+        child.uts_ns = parent.uts_ns.clone();
+    }
+    if !Arc::ptr_eq(&child.cgroup_ns, &parent.cgroup_ns) {
+        child.cgroup_ns = parent.cgroup_ns.clone();
+    }
 
     // 继承 Seccomp/Pledge 沙箱状态
     // - SeccompState.filters: Vec<Arc<SeccompFilter>> 通过 Arc 共享，避免深拷贝
