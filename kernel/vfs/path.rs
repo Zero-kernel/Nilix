@@ -1505,6 +1505,90 @@ pub(crate) fn parent(
     )))
 }
 
+pub(crate) fn walk_landlock_ancestors(
+    target: &ResolvedPath,
+    target_parent: Option<&ResolvedPath>,
+    view: &MountView,
+    eval: &mut kernel_core::syscall::LandlockFsEvaluator<'_>,
+) {
+    let mut last_seen = (target.inode.fs_id(), target.inode.ino());
+    eval.visit_ancestor(last_seen.0, last_seen.1);
+
+    let mut cur = if target.inode.is_dir() {
+        match view.canonical_same_mount(target) {
+            Ok(c) => c,
+            Err(_) => target.clone(),
+        }
+    } else if let Some(parent_dir) = target_parent {
+        let p = match view.canonical_same_mount(parent_dir) {
+            Ok(c) => c,
+            Err(_) => parent_dir.clone(),
+        };
+        let key = (p.inode.fs_id(), p.inode.ino());
+        if key != last_seen {
+            eval.visit_ancestor(key.0, key.1);
+            last_seen = key;
+        }
+        p
+    } else {
+        return;
+    };
+
+    for _ in 0..MAX_ANCESTORS {
+        let mut stopped = false;
+        for _ in 0..crate::mount_namespace::MAX_MOUNTS_PER_NS {
+            if cur.inode.ino() != cur.mount.fs.root_inode().ino() {
+                break;
+            }
+            if cur.mount.is_detached() {
+                stopped = true;
+                break;
+            }
+            let Some(edge) = cur.mount.parent.as_ref() else {
+                stopped = true;
+                break;
+            };
+            let Some(covered) = cur.mount.covered.as_ref() else {
+                stopped = true;
+                break;
+            };
+            let next = ResolvedPath {
+                mount: edge.target().clone(),
+                inode: covered.clone(),
+                epoch: view.epoch,
+            };
+            cur = match view.canonical_same_mount(&next) {
+                Ok(c) => c,
+                Err(_) => next,
+            };
+            let key = (cur.inode.fs_id(), cur.inode.ino());
+            if key != last_seen {
+                eval.visit_ancestor(key.0, key.1);
+                last_seen = key;
+            }
+        }
+        if stopped || cur.inode.ino() == cur.mount.fs.root_inode().ino() {
+            break;
+        }
+        let Ok(Some(observed)) = cur.mount.fs.directory_parent(&cur.inode) else {
+            break;
+        };
+        if !observed.attached {
+            break;
+        }
+        cur = ResolvedPath {
+            mount: cur.mount,
+            inode: observed.inode,
+            epoch: view.epoch,
+        };
+        let key = (cur.inode.fs_id(), cur.inode.ino());
+        if key != last_seen {
+            eval.visit_ancestor(key.0, key.1);
+            last_seen = key;
+        }
+    }
+}
+
 pub(crate) fn is_beneath(
     path: &ResolvedPath,
     root: &ResolvedPath,
@@ -2049,8 +2133,9 @@ pub(crate) fn resolve_with_expire_policy(
         allow_missing,
         false,
         clear_expire,
+        false,
     )
-    .map(|(res, _, _, _)| res)
+    .map(|(res, _, _, _, _)| res)
 }
 
 /// N4: How a resolved executable maps to an [`ExecFileHandle`].
@@ -2076,8 +2161,8 @@ pub(crate) fn resolve_with_canonical_path(
     flags: ResolveFlags,
     final_link: FinalLink,
 ) -> Result<(ResolvedPath, Option<String>, ExecBinding), FsError> {
-    let (res, canonical, binding, _) = resolve_at_inner(
-        context, view, None, input, flags, final_link, false, true, true,
+    let (res, canonical, binding, _, _) = resolve_at_inner(
+        context, view, None, input, flags, final_link, false, true, true, false,
     )?;
     Ok((res.found()?, canonical, binding))
 }
@@ -2092,10 +2177,34 @@ pub(crate) fn resolve_at_with_canonical_path(
     flags: ResolveFlags,
     final_link: FinalLink,
 ) -> Result<(ResolvedPath, Option<String>, ExecBinding), FsError> {
-    let (res, canonical, binding, _) = resolve_at_inner(
-        context, view, base, input, flags, final_link, false, true, true,
+    let (res, canonical, binding, _, _) = resolve_at_inner(
+        context, view, base, input, flags, final_link, false, true, true, false,
     )?;
     Ok((res.found()?, canonical, binding))
+}
+
+/// Like [`resolve_at_with_canonical_path`], also returning the final parent directory
+/// stepped from when Landlock filesystem restrictions are active.
+pub(crate) fn resolve_at_with_canonical_path_and_parent(
+    context: &OperationContext,
+    view: &MountView,
+    base: Option<&ResolvedPath>,
+    input: &str,
+    flags: ResolveFlags,
+    final_link: FinalLink,
+) -> Result<
+    (
+        ResolvedPath,
+        Option<String>,
+        ExecBinding,
+        Option<ResolvedPath>,
+    ),
+    FsError,
+> {
+    let (res, canonical, binding, _, parent_dir) = resolve_at_inner(
+        context, view, base, input, flags, final_link, false, true, true, false,
+    )?;
+    Ok((res.found()?, canonical, binding, parent_dir))
 }
 
 /// Returns `true` iff `fs` is a VFS-serialized static filesystem whose every
@@ -2126,8 +2235,63 @@ pub(crate) fn resolve_at(
         allow_missing,
         false,
         true,
+        false,
     )
-    .map(|(res, _, _, _)| res)
+    .map(|(res, _, _, _, _)| res)
+}
+
+/// Like [`resolve_at`], additionally returning the final parent directory stepped
+/// from when Landlock filesystem restrictions are active.
+pub(crate) fn resolve_at_with_parent(
+    context: &OperationContext,
+    view: &MountView,
+    base: Option<&ResolvedPath>,
+    input: &str,
+    flags: ResolveFlags,
+    final_link: FinalLink,
+    allow_missing: bool,
+) -> Result<(Resolution, Option<ResolvedPath>), FsError> {
+    resolve_at_inner(
+        context,
+        view,
+        base,
+        input,
+        flags,
+        final_link,
+        allow_missing,
+        false,
+        true,
+        false,
+    )
+    .map(|(res, _, _, _, parent_dir)| (res, parent_dir))
+}
+
+/// Like [`resolve_at_with_parent`], allowing callers (such as `O_PATH` opens)
+/// to capture the final parent directory even when Landlock is not yet active.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_at_with_parent_opt(
+    context: &OperationContext,
+    view: &MountView,
+    base: Option<&ResolvedPath>,
+    input: &str,
+    flags: ResolveFlags,
+    final_link: FinalLink,
+    allow_missing: bool,
+    force_parent: bool,
+) -> Result<(Resolution, Option<ResolvedPath>), FsError> {
+    resolve_at_inner(
+        context,
+        view,
+        base,
+        input,
+        flags,
+        final_link,
+        allow_missing,
+        false,
+        true,
+        force_parent,
+    )
+    .map(|(res, _, _, _, parent_dir)| (res, parent_dir))
 }
 
 /// Like [`resolve_at`], additionally returning `true` iff zero symlinks were
@@ -2153,8 +2317,37 @@ pub(crate) fn resolve_at_tracked(
         allow_missing,
         false,
         true,
+        false,
     )
-    .map(|(res, _, _, stable)| (res, stable))
+    .map(|(res, _, _, stable, _)| (res, stable))
+}
+
+/// Like [`resolve_at_tracked`], also returning the final parent directory stepped
+/// from when Landlock filesystem restrictions are active (or `force_parent` is true).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_at_tracked_with_parent(
+    context: &OperationContext,
+    view: &MountView,
+    base: Option<&ResolvedPath>,
+    input: &str,
+    flags: ResolveFlags,
+    final_link: FinalLink,
+    allow_missing: bool,
+    force_parent: bool,
+) -> Result<(Resolution, bool, Option<ResolvedPath>), FsError> {
+    resolve_at_inner(
+        context,
+        view,
+        base,
+        input,
+        flags,
+        final_link,
+        allow_missing,
+        false,
+        true,
+        force_parent,
+    )
+    .map(|(res, _, _, stable, parent_dir)| (res, stable, parent_dir))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2168,7 +2361,17 @@ fn resolve_at_inner(
     allow_missing: bool,
     want_canonical: bool,
     clear_expire: bool,
-) -> Result<(Resolution, Option<String>, ExecBinding, bool), FsError> {
+    force_parent: bool,
+) -> Result<
+    (
+        Resolution,
+        Option<String>,
+        ExecBinding,
+        bool,
+        Option<ResolvedPath>,
+    ),
+    FsError,
+> {
     validate_path(input)?;
     if flags.bits() & !0x3f != 0 || (flags.beneath() && flags.in_root()) {
         return Err(FsError::Invalid);
@@ -2230,6 +2433,12 @@ fn resolve_at_inner(
     let mut cursor = 0;
     let mut symlinks = 0;
     let mut all_static_fs = is_static_topology_fs(&current.mount.fs);
+    let track_parent = force_parent
+        || context
+            .landlock_domain
+            .as_deref()
+            .is_some_and(|d| d.has_fs_restrictions());
+    let mut last_parent_dir: Option<ResolvedPath> = None;
     let mut last_step: Option<(ResolvedPath, ExecEntryName)> = None;
     let mut carried_exec: Option<(Arc<ExecFileHandle>, String)> = None;
     loop {
@@ -2261,6 +2470,7 @@ fn resolve_at_inner(
                         canonical,
                         ExecBinding::ReusedHandle(orig_handle),
                         false,
+                        last_parent_dir,
                     ));
                 }
             }
@@ -2293,6 +2503,7 @@ fn resolve_at_inner(
                 canonical,
                 binding,
                 all_static_fs && symlinks == 0,
+                last_parent_dir,
             ));
         }
         let end = pending[cursor..]
@@ -2315,12 +2526,14 @@ fn resolve_at_inner(
         }
         if component == "." {
             last_step = None;
+            last_parent_dir = None;
             carried_exec = None;
             cursor = end;
             continue;
         }
         if component == ".." {
             last_step = None;
+            last_parent_dir = None;
             carried_exec = None;
             if current.same(&boundary) {
                 if flags.beneath() {
@@ -2364,6 +2577,7 @@ fn resolve_at_inner(
                     None,
                     ExecBinding::NewLocation(None),
                     false,
+                    None,
                 ));
             }
             Err(error) => return Err(error),
@@ -2372,9 +2586,9 @@ fn resolve_at_inner(
             return Err(FsError::CrossDev);
         }
         // Fast in-place step for non-symlink components when canonical path
-        // tracking is not requested: moves `current.mount` directly instead of
-        // cloning and immediately dropping the mount `Arc` on every component.
-        if !want_canonical && !inode.is_symlink() {
+        // tracking and Landlock parent tracking are not requested: moves
+        // `current.mount` directly instead of cloning and dropping the mount `Arc`.
+        if !want_canonical && !track_parent && !inode.is_symlink() {
             current.inode = inode;
             current.epoch = view.epoch;
             current = cross_down(current, view, context, flags.no_xdev(), clear_expire)?;
@@ -2423,7 +2637,14 @@ fn resolve_at_inner(
                         } else {
                             ExecBinding::NewLocation(None)
                         };
-                        return Ok((Resolution::Found(next), canonical, binding, false));
+                        let parent_out = if track_parent { Some(current) } else { None };
+                        return Ok((
+                            Resolution::Found(next),
+                            canonical,
+                            binding,
+                            false,
+                            parent_out,
+                        ));
                     }
                     FinalLink::Reject => return Err(FsError::SymlinkLoop),
                     FinalLink::Follow => {}
@@ -2457,6 +2678,11 @@ fn resolve_at_inner(
                     current.mount.clear_expire_mark();
                 }
                 last_step = None;
+                last_parent_dir = if track_parent {
+                    magic_handle.location().map(|loc| loc.parent.clone())
+                } else {
+                    None
+                };
                 carried_exec = if want_canonical {
                     Some((magic_handle, magic_fallback))
                 } else {
@@ -2476,6 +2702,9 @@ fn resolve_at_inner(
                     return Err(FsError::CrossDev);
                 }
                 let target_inode = proc_ns.resolve_target_inode()?;
+                if track_parent {
+                    last_parent_dir = Some(current);
+                }
                 current = ResolvedPath {
                     mount: Arc::clone(&next.mount),
                     inode: target_inode,
@@ -2528,12 +2757,16 @@ fn resolve_at_inner(
                 expanded.push_str(rest);
             }
             last_step = None;
+            last_parent_dir = None;
             carried_exec = None;
             pending_owned = Some(expanded);
             cursor = 0;
         } else {
             if want_canonical {
                 last_step = Some((current.clone(), ExecEntryName::try_new(component)?));
+            }
+            if track_parent {
+                last_parent_dir = Some(current);
             }
             carried_exec = None;
             current = next;

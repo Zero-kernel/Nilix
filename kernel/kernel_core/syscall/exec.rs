@@ -380,6 +380,7 @@ pub(super) fn begin_exec_handoff(
             seccomp_state,
             seccomp_generation: proc.seccomp_generation,
             pledge_state: proc.pledge_state.clone(),
+            landlock_domain: proc.landlock_domain.clone(),
             spec_ctrl_flags: proc
                 .spec_ctrl_flags
                 .load(core::sync::atomic::Ordering::Acquire),

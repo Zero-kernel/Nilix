@@ -100,7 +100,7 @@ pub(super) enum FdKind {
 
 impl FdKind {
     #[inline]
-    fn wait_key(&self) -> Option<crate::wait_key::WaitKey> {
+    pub(super) fn wait_key(&self) -> Option<crate::wait_key::WaitKey> {
         use crate::wait_key::WaitKey;
         match self {
             Self::ConsoleDevice { readable: true, .. } | Self::Stdin => Some(WaitKey::ConsoleStdin),
@@ -138,156 +138,161 @@ pub(super) fn poll_classify(process: &crate::process::Process, fd: i32) -> FdKin
     if fd < 0 {
         return FdKind::Skip;
     }
-    if let Some(console) = process.get_fd(fd).and_then(|ops| {
-        ops.as_any()
-            .downcast_ref::<crate::process::ConsoleFile>()
-            .copied()
-    }) {
+    match process.get_fd(fd) {
+        None => FdKind::Nval,
+        Some(ops) => poll_classify_ops(process, &**ops),
+    }
+}
+
+pub(super) fn poll_classify_ops(
+    process: &crate::process::Process,
+    ops: &dyn crate::process::FileOps,
+) -> FdKind {
+    if let Some(console) = ops
+        .as_any()
+        .downcast_ref::<crate::process::ConsoleFile>()
+        .copied()
+    {
         return if console.readable {
             FdKind::Stdin
         } else {
             FdKind::ConsoleOut
         };
     }
-    match process.get_fd(fd) {
-        None => FdKind::Nval,
-        Some(ops) => match ops.poll_arm() {
-            crate::poll::PollArm::Console { readable, writable } => {
-                FdKind::ConsoleDevice { readable, writable }
+    match ops.poll_arm() {
+        crate::poll::PollArm::Console { readable, writable } => {
+            FdKind::ConsoleDevice { readable, writable }
+        }
+        crate::poll::PollArm::AlwaysReady => FdKind::AlwaysReady,
+        crate::poll::PollArm::Dyn {
+            probe,
+            write_end,
+            wait_key,
+        } => FdKind::Dyn {
+            probe,
+            write_end,
+            wait_key,
+        },
+        crate::poll::PollArm::Socket { cap_id, socket_id } => {
+            // Validate the capability references this socket AND snapshot the
+            // caller's net-ns id, all under this ONE Process lock — the probe
+            // pass must never re-take the Process lock per socket fd.
+            match process.capability_lookup(cap_id) {
+                Ok(entry) => match &entry.object {
+                    cap::CapObject::Socket(ref h) if h.socket_id == socket_id => FdKind::Socket {
+                        socket_id,
+                        caller_ns_id: process.net_ns.id(),
+                    },
+                    _ => FdKind::SocketStale,
+                },
+                Err(_) => FdKind::SocketStale,
             }
-            crate::poll::PollArm::AlwaysReady => FdKind::AlwaysReady,
-            crate::poll::PollArm::Dyn {
-                probe,
-                write_end,
-                wait_key,
-            } => FdKind::Dyn {
-                probe,
-                write_end,
-                wait_key,
-            },
-            crate::poll::PollArm::Socket { cap_id, socket_id } => {
-                // Validate the capability references this socket AND snapshot the
-                // caller's net-ns id, all under this ONE Process lock — the probe
-                // pass must never re-take the Process lock per socket fd.
-                match process.capability_lookup(cap_id) {
-                    Ok(entry) => match &entry.object {
-                        cap::CapObject::Socket(ref h) if h.socket_id == socket_id => {
-                            FdKind::Socket {
-                                socket_id,
-                                caller_ns_id: process.net_ns.id(),
-                            }
+        }
+        crate::poll::PollArm::UnixSocket { cap_id, unix_id } => {
+            match process.capability_lookup(cap_id) {
+                Ok(entry) => match &entry.object {
+                    cap::CapObject::UnixSocket(ref h) if h.socket_id == unix_id => {
+                        FdKind::UnixSocket {
+                            unix_id,
+                            caller_ns_id: process.net_ns.id(),
                         }
-                        _ => FdKind::SocketStale,
-                    },
-                    Err(_) => FdKind::SocketStale,
-                }
-            }
-            crate::poll::PollArm::UnixSocket { cap_id, unix_id } => {
-                match process.capability_lookup(cap_id) {
-                    Ok(entry) => match &entry.object {
-                        cap::CapObject::UnixSocket(ref h) if h.socket_id == unix_id => {
-                            FdKind::UnixSocket {
-                                unix_id,
-                                caller_ns_id: process.net_ns.id(),
-                            }
-                        }
-                        _ => FdKind::SocketStale,
-                    },
-                    Err(_) => FdKind::SocketStale,
-                }
-            }
-            crate::poll::PollArm::NetlinkSocket { cap_id, netlink_id } => {
-                match process.capability_lookup(cap_id) {
-                    Ok(entry) => match &entry.object {
-                        cap::CapObject::NetlinkSocket(ref h) if h.socket_id == netlink_id => {
-                            FdKind::NetlinkSocket { netlink_id }
-                        }
-                        _ => FdKind::SocketStale,
-                    },
-                    Err(_) => FdKind::SocketStale,
-                }
-            }
-            crate::poll::PollArm::PacketSocket { cap_id, packet_id } => {
-                match process.capability_lookup(cap_id) {
-                    Ok(entry) => match &entry.object {
-                        cap::CapObject::PacketSocket(ref h) if h.socket_id == packet_id => {
-                            FdKind::PacketSocket {
-                                packet_id,
-                                caller_ns_id: process.net_ns.id(),
-                            }
-                        }
-                        _ => FdKind::SocketStale,
-                    },
-                    Err(_) => FdKind::SocketStale,
-                }
-            }
-            crate::poll::PollArm::TunTap {
-                dev_id,
-                ns_id,
-                ifindex,
-            } => FdKind::TunTap {
-                dev_id,
-                ns_id,
-                ifindex,
-            },
-            crate::poll::PollArm::Pty { pty_gen, is_master } => FdKind::Pty { pty_gen, is_master },
-            crate::poll::PollArm::Epoll { cap_id, epoll_id } => {
-                match process.capability_lookup(cap_id) {
-                    Ok(entry) => match entry.object {
-                        cap::CapObject::Epoll(id) if id == epoll_id => FdKind::Epoll { epoll_id },
-                        _ => FdKind::SocketStale,
-                    },
-                    Err(_) => FdKind::SocketStale,
-                }
-            }
-            crate::poll::PollArm::EventFd { cap_id, eventfd_id } => {
-                match process.capability_lookup(cap_id) {
-                    Ok(entry) => match entry.object {
-                        cap::CapObject::EventFd(id) if id == eventfd_id => {
-                            FdKind::EventFd { eventfd_id }
-                        }
-                        _ => FdKind::SocketStale,
-                    },
-                    Err(_) => FdKind::SocketStale,
-                }
-            }
-            crate::poll::PollArm::TimerFd { cap_id, timerfd_id } => {
-                match process.capability_lookup(cap_id) {
-                    Ok(entry) => match entry.object {
-                        cap::CapObject::TimerFd(id) if id == timerfd_id => {
-                            FdKind::TimerFd { timerfd_id }
-                        }
-                        _ => FdKind::SocketStale,
-                    },
-                    Err(_) => FdKind::SocketStale,
-                }
-            }
-            crate::poll::PollArm::SignalFd {
-                cap_id,
-                signalfd_id,
-            } => match process.capability_lookup(cap_id) {
-                Ok(entry) => match entry.object {
-                    cap::CapObject::SignalFd(id) if id == signalfd_id => {
-                        FdKind::SignalFd { signalfd_id }
                     }
                     _ => FdKind::SocketStale,
                 },
                 Err(_) => FdKind::SocketStale,
-            },
-            crate::poll::PollArm::PidFd {
-                cap_id,
-                pidfd_id,
-                target_tgid,
-            } => match process.capability_lookup(cap_id) {
-                Ok(entry) => match entry.object {
-                    cap::CapObject::PidFd(id) if id == pidfd_id => FdKind::PidFd {
-                        pidfd_id,
-                        target_tgid,
-                    },
+            }
+        }
+        crate::poll::PollArm::NetlinkSocket { cap_id, netlink_id } => {
+            match process.capability_lookup(cap_id) {
+                Ok(entry) => match &entry.object {
+                    cap::CapObject::NetlinkSocket(ref h) if h.socket_id == netlink_id => {
+                        FdKind::NetlinkSocket { netlink_id }
+                    }
                     _ => FdKind::SocketStale,
                 },
                 Err(_) => FdKind::SocketStale,
+            }
+        }
+        crate::poll::PollArm::PacketSocket { cap_id, packet_id } => {
+            match process.capability_lookup(cap_id) {
+                Ok(entry) => match &entry.object {
+                    cap::CapObject::PacketSocket(ref h) if h.socket_id == packet_id => {
+                        FdKind::PacketSocket {
+                            packet_id,
+                            caller_ns_id: process.net_ns.id(),
+                        }
+                    }
+                    _ => FdKind::SocketStale,
+                },
+                Err(_) => FdKind::SocketStale,
+            }
+        }
+        crate::poll::PollArm::TunTap {
+            dev_id,
+            ns_id,
+            ifindex,
+        } => FdKind::TunTap {
+            dev_id,
+            ns_id,
+            ifindex,
+        },
+        crate::poll::PollArm::Pty { pty_gen, is_master } => FdKind::Pty { pty_gen, is_master },
+        crate::poll::PollArm::Epoll { cap_id, epoll_id } => {
+            match process.capability_lookup(cap_id) {
+                Ok(entry) => match entry.object {
+                    cap::CapObject::Epoll(id) if id == epoll_id => FdKind::Epoll { epoll_id },
+                    _ => FdKind::SocketStale,
+                },
+                Err(_) => FdKind::SocketStale,
+            }
+        }
+        crate::poll::PollArm::EventFd { cap_id, eventfd_id } => {
+            match process.capability_lookup(cap_id) {
+                Ok(entry) => match entry.object {
+                    cap::CapObject::EventFd(id) if id == eventfd_id => {
+                        FdKind::EventFd { eventfd_id }
+                    }
+                    _ => FdKind::SocketStale,
+                },
+                Err(_) => FdKind::SocketStale,
+            }
+        }
+        crate::poll::PollArm::TimerFd { cap_id, timerfd_id } => {
+            match process.capability_lookup(cap_id) {
+                Ok(entry) => match entry.object {
+                    cap::CapObject::TimerFd(id) if id == timerfd_id => {
+                        FdKind::TimerFd { timerfd_id }
+                    }
+                    _ => FdKind::SocketStale,
+                },
+                Err(_) => FdKind::SocketStale,
+            }
+        }
+        crate::poll::PollArm::SignalFd {
+            cap_id,
+            signalfd_id,
+        } => match process.capability_lookup(cap_id) {
+            Ok(entry) => match entry.object {
+                cap::CapObject::SignalFd(id) if id == signalfd_id => {
+                    FdKind::SignalFd { signalfd_id }
+                }
+                _ => FdKind::SocketStale,
             },
+            Err(_) => FdKind::SocketStale,
+        },
+        crate::poll::PollArm::PidFd {
+            cap_id,
+            pidfd_id,
+            target_tgid,
+        } => match process.capability_lookup(cap_id) {
+            Ok(entry) => match entry.object {
+                cap::CapObject::PidFd(id) if id == pidfd_id => FdKind::PidFd {
+                    pidfd_id,
+                    target_tgid,
+                },
+                _ => FdKind::SocketStale,
+            },
+            Err(_) => FdKind::SocketStale,
         },
     }
 }

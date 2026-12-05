@@ -240,7 +240,14 @@ pub use socket::{
 };
 pub use sys::ComplianceStatusBuf;
 pub use time::run_startup_abi_self_test;
-pub use uring_security::LandlockDomain;
+pub use uring_security::{
+    has_active_landlock_fs_domains, LandlockDomain, LandlockFsEvaluator,
+    LANDLOCK_ACCESS_FS_EXECUTE, LANDLOCK_ACCESS_FS_MAKE_BLOCK, LANDLOCK_ACCESS_FS_MAKE_CHAR,
+    LANDLOCK_ACCESS_FS_MAKE_DIR, LANDLOCK_ACCESS_FS_MAKE_FIFO, LANDLOCK_ACCESS_FS_MAKE_REG,
+    LANDLOCK_ACCESS_FS_MAKE_SOCK, LANDLOCK_ACCESS_FS_MAKE_SYM, LANDLOCK_ACCESS_FS_READ_DIR,
+    LANDLOCK_ACCESS_FS_READ_FILE, LANDLOCK_ACCESS_FS_REFER, LANDLOCK_ACCESS_FS_REMOVE_DIR,
+    LANDLOCK_ACCESS_FS_REMOVE_FILE, LANDLOCK_ACCESS_FS_TRUNCATE, LANDLOCK_ACCESS_FS_WRITE_FILE,
+};
 
 /// Maximum number of mmap regions per process.
 ///
@@ -8891,18 +8898,31 @@ mod extended_syscall_tests {
                 allowed_access: 2,
             })
             .unwrap();
-        let dom = LandlockDomain {
-            parent: None,
-            depth: 1,
-            layer: uring_security::LandlockLayer {
-                handled_access_fs: 0,
+        let dom = LandlockDomain::try_new(
+            None,
+            1,
+            uring_security::LandlockLayer {
+                handled_access_fs: LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE,
                 handled_access_net: 2,
-                path_rules: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                path_rules: {
+                    let mut pr = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+                    pr.try_push(uring_security::LandlockPathRule {
+                        dev: 7,
+                        ino: 42,
+                        allowed_access: LANDLOCK_ACCESS_FS_READ_FILE,
+                    })
+                    .unwrap();
+                    pr
+                },
                 net_rules,
             },
-        };
+        )
+        .unwrap();
         assert!(dom.permits_net_port(443, 2));
         assert!(!dom.permits_net_port(80, 2));
+        assert!(dom.permits_fs_access(LANDLOCK_ACCESS_FS_READ_FILE, &[(7, 99), (7, 42)]));
+        assert!(!dom.permits_fs_access(LANDLOCK_ACCESS_FS_WRITE_FILE, &[(7, 99), (7, 42)]));
+        assert!(!dom.permits_fs_access(LANDLOCK_ACCESS_FS_READ_FILE, &[(7, 99), (7, 1)]));
     }
 
     #[test]

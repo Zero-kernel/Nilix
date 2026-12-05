@@ -2602,6 +2602,7 @@ pub(super) fn sys_open_internal(
             process: None,
             mount_ns,
             user_ns,
+            landlock_domain: proc.landlock_domain.clone(),
             fs,
             umask,
             snapshot_seq,

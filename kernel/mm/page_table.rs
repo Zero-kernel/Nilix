@@ -61,6 +61,16 @@ pub const APIC_PHYS_ADDR: u64 = 0xfee0_0000;
 pub const APIC_MMIO_SIZE: usize = 0x1000;
 pub const APIC_VIRT_ADDR: u64 = 0xffff_ffff_fee0_0000; // PML4[511] unused slot
 
+/// Dedicated high-half virtual window for W^X-sealed eBPF JIT images
+/// (`PML4[511]/PDPT[505]`, strictly below `KSTACK_REGION_BASE` and absent from
+/// user KPTI entry islands).
+pub const BPF_JIT_REGION_BASE: u64 = 0xffff_fffe_4000_0000;
+pub const BPF_JIT_REGION_PAGES: usize = 1024;
+pub const BPF_JIT_REGION_END: u64 = BPF_JIT_REGION_BASE + (BPF_JIT_REGION_PAGES as u64) * 4096;
+pub const MAX_BPF_JIT_PAGES: usize = 8;
+const _: () = assert!(PHYSICAL_MEMORY_OFFSET + MAX_DIRECT_MAP_LIMIT <= BPF_JIT_REGION_BASE);
+const _: () = assert!(BPF_JIT_REGION_END <= KSTACK_REGION_BASE);
+
 /// LEAD-KSTACK-WINDOW-1: the per-PID kernel-stack region, PML4[511]
 /// PDPT[506..=507]: `[KSTACK_REGION_BASE, KSTACK_REGION_END)`. The fixed
 /// high-half windows (MMIO, framebuffer, boot and per-CPU stacks, kernel image,
@@ -5982,6 +5992,502 @@ pub unsafe fn unmap_mmio(
     }
     drop(_pt_guard);
     Ok(())
+}
+
+// ============================================================================
+// W^X-Sealed Executable Mapping Region for eBPF JIT Images
+// ============================================================================
+
+/// Bitmap tracking allocated 4 KiB virtual slots in `BPF_JIT_REGION` (1024 pages = 16 * 64 bits).
+#[cfg(target_os = "none")]
+static BPF_JIT_SLOT_BITMAP: Mutex<[u64; BPF_JIT_REGION_PAGES / 64]> =
+    Mutex::new([0u64; BPF_JIT_REGION_PAGES / 64]);
+
+#[cfg(target_os = "none")]
+fn alloc_bpf_jit_va_slots(pages: usize) -> Option<usize> {
+    if pages == 0 || pages > MAX_BPF_JIT_PAGES {
+        return None;
+    }
+    let mut bitmap = BPF_JIT_SLOT_BITMAP.lock();
+    let mut run_start = 0usize;
+    let mut run_len = 0usize;
+    for slot in 0..BPF_JIT_REGION_PAGES {
+        let word = slot / 64;
+        let bit = slot % 64;
+        if (bitmap[word] & (1u64 << bit)) == 0 {
+            if run_len == 0 {
+                run_start = slot;
+            }
+            run_len += 1;
+            if run_len == pages {
+                for s in run_start..(run_start + pages) {
+                    bitmap[s / 64] |= 1u64 << (s % 64);
+                }
+                return Some(run_start);
+            }
+        } else {
+            run_len = 0;
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "none")]
+fn free_bpf_jit_va_slots(start_slot: usize, pages: usize) {
+    let mut bitmap = BPF_JIT_SLOT_BITMAP.lock();
+    for s in start_slot..(start_slot + pages).min(BPF_JIT_REGION_PAGES) {
+        bitmap[s / 64] &= !(1u64 << (s % 64));
+    }
+}
+
+/// Owned W^X-sealed executable kernel mapping for a JIT-compiled eBPF program.
+///
+/// While alive, the backing physical pages are mapped strictly `R-X` (supervisor-only,
+/// non-writable, executable) inside `BPF_JIT_REGION` (`PML4[511]/PDPT[505]`), and every
+/// kernel linear alias (`PML4[273]` direct map and, for frames `< 1 GiB`, `PML4[511]/PDPT[510]`)
+/// is demoted to 4 KiB and marked `R--` (`PRESENT | NO_EXECUTE`) so no writable alias exists
+/// anywhere in the page tables. Dropping unmaps the RX pages, shoots down TLBs across all CPUs,
+/// restores the linear aliases to `RW+NX`, zeroes the frames, and returns them to the buddy
+/// allocator.
+#[allow(dead_code)]
+pub struct KernelJitExecRegion {
+    virt_base: u64,
+    phys_frames: [u64; MAX_BPF_JIT_PAGES],
+    demoted_low_alias: [bool; MAX_BPF_JIT_PAGES],
+    page_count: usize,
+    code_len: usize,
+    start_slot: usize,
+}
+
+impl KernelJitExecRegion {
+    /// Entry virtual address of the sealed RX JIT code buffer.
+    #[inline]
+    pub fn entry_addr(&self) -> u64 {
+        self.virt_base
+    }
+
+    /// Length of the emitted machine code in bytes.
+    #[inline]
+    pub fn code_len(&self) -> usize {
+        self.code_len
+    }
+}
+
+#[cfg(target_os = "none")]
+unsafe fn ensure_pte_level_on_root(
+    root_phys: u64,
+    page: Page<Size4KiB>,
+    frame_allocator: &mut impl FrameAllocator<Size4KiB>,
+) -> Result<(), MapError> {
+    let phys_offset = get_phys_offset();
+    let pml4 = table_at(root_phys);
+
+    let pml4e = &mut pml4[page.p4_index()];
+    if pml4e.is_unused() {
+        return Err(MapError::ParentEntryHugePage);
+    }
+
+    let pdpt = &mut *(phys_offset + pml4e.addr().as_u64()).as_mut_ptr::<PageTable>();
+    let pdpte = &mut pdpt[page.p3_index()];
+    if pdpte.flags().contains(PageTableFlags::HUGE_PAGE) {
+        return Err(MapError::ParentEntryHugePage);
+    }
+    if pdpte.is_unused() {
+        let pd_frame = frame_allocator
+            .allocate_frame()
+            .ok_or(MapError::FrameAllocationFailed)?;
+        let pd_virt = phys_offset + pd_frame.start_address().as_u64();
+        core::ptr::write_bytes(pd_virt.as_mut_ptr::<u8>(), 0, 4096);
+        pdpte.set_addr(
+            pd_frame.start_address(),
+            PageTableFlags::PRESENT | PageTableFlags::WRITABLE,
+        );
+    }
+
+    let pd = &mut *(phys_offset + pdpte.addr().as_u64()).as_mut_ptr::<PageTable>();
+    let pde = &mut pd[page.p2_index()];
+    if pde.flags().contains(PageTableFlags::HUGE_PAGE) {
+        split_2m_entry(pde, frame_allocator)?;
+        let huge_base = page.start_address().as_u64() & !0x1f_ffffu64;
+        if huge_base >= USER_HALF_END {
+            crate::tlb_shootdown::flush_all_address_spaces();
+        } else {
+            crate::tlb_shootdown::flush_current_as_range(VirtAddr::new(huge_base), 0x20_0000);
+        }
+    } else if pde.is_unused() {
+        let pt_frame = frame_allocator
+            .allocate_frame()
+            .ok_or(MapError::FrameAllocationFailed)?;
+        let pt_virt = phys_offset + pt_frame.start_address().as_u64();
+        core::ptr::write_bytes(pt_virt.as_mut_ptr::<u8>(), 0, 4096);
+        pde.set_addr(
+            pt_frame.start_address(),
+            PageTableFlags::PRESENT | PageTableFlags::WRITABLE,
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "none")]
+unsafe fn pte_entry_mut_4k_on_root(
+    root_phys: u64,
+    va: VirtAddr,
+) -> Result<&'static mut PageTableEntry, MapError> {
+    let phys_offset = get_phys_offset();
+    let pml4 = table_at(root_phys);
+    let pml4e = &pml4[va.p4_index()];
+    if !pml4e.flags().contains(PageTableFlags::PRESENT) {
+        return Err(MapError::InvalidRange);
+    }
+    let pdpt = &mut *(phys_offset + pml4e.addr().as_u64()).as_mut_ptr::<PageTable>();
+    let pdpte = &pdpt[va.p3_index()];
+    if !pdpte.flags().contains(PageTableFlags::PRESENT)
+        || pdpte.flags().contains(PageTableFlags::HUGE_PAGE)
+    {
+        return Err(MapError::ParentEntryHugePage);
+    }
+    let pd = &mut *(phys_offset + pdpte.addr().as_u64()).as_mut_ptr::<PageTable>();
+    let pde = &pd[va.p2_index()];
+    if !pde.flags().contains(PageTableFlags::PRESENT)
+        || pde.flags().contains(PageTableFlags::HUGE_PAGE)
+    {
+        return Err(MapError::ParentEntryHugePage);
+    }
+    let pt = &mut *(phys_offset + pde.addr().as_u64()).as_mut_ptr::<PageTable>();
+    Ok(&mut pt[va.p1_index()])
+}
+
+#[cfg(target_os = "none")]
+unsafe fn is_va_mapped_writable_on_root(root_phys: u64, va: VirtAddr) -> bool {
+    let phys_offset = get_phys_offset();
+    let pml4 = table_at(root_phys);
+    let pml4e = &pml4[va.p4_index()];
+    if !pml4e
+        .flags()
+        .contains(PageTableFlags::PRESENT | PageTableFlags::WRITABLE)
+    {
+        return false;
+    }
+    let pdpt = &*(phys_offset + pml4e.addr().as_u64()).as_ptr::<PageTable>();
+    let pdpte = &pdpt[va.p3_index()];
+    if !pdpte
+        .flags()
+        .contains(PageTableFlags::PRESENT | PageTableFlags::WRITABLE)
+    {
+        return false;
+    }
+    if pdpte.flags().contains(PageTableFlags::HUGE_PAGE) {
+        return true;
+    }
+    let pd = &*(phys_offset + pdpte.addr().as_u64()).as_ptr::<PageTable>();
+    let pde = &pd[va.p2_index()];
+    if !pde
+        .flags()
+        .contains(PageTableFlags::PRESENT | PageTableFlags::WRITABLE)
+    {
+        return false;
+    }
+    if pde.flags().contains(PageTableFlags::HUGE_PAGE) {
+        return true;
+    }
+    let pt = &*(phys_offset + pde.addr().as_u64()).as_ptr::<PageTable>();
+    let pte = &pt[va.p1_index()];
+    pte.flags()
+        .contains(PageTableFlags::PRESENT | PageTableFlags::WRITABLE)
+}
+
+/// Allocate W^X-sealed executable kernel pages in `BPF_JIT_REGION`, copy `code`
+/// (with `0xCC` INT3 trap padding on the tail of the final page), mark every
+/// writable linear alias `RO+NX`, shoot down TLBs, and expose the code strictly `R-X`.
+pub fn map_bpf_jit_code(code: &[u8]) -> Result<KernelJitExecRegion, MapError> {
+    if code.is_empty() {
+        return Err(MapError::InvalidRange);
+    }
+    let pages = code.len().div_ceil(4096);
+    if pages > MAX_BPF_JIT_PAGES {
+        return Err(MapError::InvalidRange);
+    }
+
+    #[cfg(not(target_os = "none"))]
+    {
+        let _ = pages;
+        Err(MapError::InvalidRange)
+    }
+
+    #[cfg(target_os = "none")]
+    {
+        let mut phys_frames = [0u64; MAX_BPF_JIT_PAGES];
+        let mut demoted_low_alias = [false; MAX_BPF_JIT_PAGES];
+        let dm_limit = direct_map_limit();
+
+        // Phase 0: allocate physical frames and populate machine code via direct map.
+        for i in 0..pages {
+            let Some(frame) = crate::buddy_allocator::alloc_physical_pages(1) else {
+                for &p in &phys_frames[..i] {
+                    unsafe {
+                        let ptr = phys_to_virt(PhysAddr::new(p)).as_mut_ptr::<u8>();
+                        core::ptr::write_bytes(ptr, 0, 4096);
+                        crate::buddy_allocator::free_physical_pages(
+                            PhysFrame::containing_address(PhysAddr::new(p)),
+                            1,
+                        );
+                    }
+                }
+                return Err(MapError::FrameAllocationFailed);
+            };
+            let phys = frame.start_address().as_u64();
+            if phys >= dm_limit {
+                crate::buddy_allocator::free_physical_pages(frame, 1);
+                for &p in &phys_frames[..i] {
+                    unsafe {
+                        let ptr = phys_to_virt(PhysAddr::new(p)).as_mut_ptr::<u8>();
+                        core::ptr::write_bytes(ptr, 0, 4096);
+                        crate::buddy_allocator::free_physical_pages(
+                            PhysFrame::containing_address(PhysAddr::new(p)),
+                            1,
+                        );
+                    }
+                }
+                return Err(MapError::InvalidRange);
+            }
+            phys_frames[i] = phys;
+            unsafe {
+                let dst = phys_to_virt(PhysAddr::new(phys)).as_mut_ptr::<u8>();
+                // Pad unused tail bytes with `0xCC` (INT3) so stray branches trap.
+                core::ptr::write_bytes(dst, 0xCC, 4096);
+                let src_off = i * 4096;
+                let copy_len = (code.len() - src_off).min(4096);
+                core::ptr::copy_nonoverlapping(code.as_ptr().add(src_off), dst, copy_len);
+            }
+        }
+
+        let Some(start_slot) = alloc_bpf_jit_va_slots(pages) else {
+            for &p in &phys_frames[..pages] {
+                unsafe {
+                    let ptr = phys_to_virt(PhysAddr::new(p)).as_mut_ptr::<u8>();
+                    core::ptr::write_bytes(ptr, 0, 4096);
+                    crate::buddy_allocator::free_physical_pages(
+                        PhysFrame::containing_address(PhysAddr::new(p)),
+                        1,
+                    );
+                }
+            }
+            return Err(MapError::FrameAllocationFailed);
+        };
+        let virt_base = BPF_JIT_REGION_BASE + (start_slot as u64) * 4096;
+
+        // Phase 1: materialize 4 KiB PTEs for direct-map alias, optional <1 GiB kernel
+        // image alias, and the target BPF_JIT_REGION RX slots on the canonical kernel root
+        // before flipping any leaf flags.
+        let map_result: Result<(), MapError> = unsafe {
+            let _pt_guard = lock_kernel_pt();
+            let root_phys = edit_root(kpti_root_pair());
+            let mut frame_alloc = crate::memory::FrameAllocator::new();
+            let mut prep_err: Option<MapError> = None;
+            for i in 0..pages {
+                let phys = phys_frames[i];
+                let direct_va = phys_to_virt(PhysAddr::new(phys));
+                if let Err(e) = ensure_pte_level_on_root(
+                    root_phys,
+                    Page::<Size4KiB>::containing_address(direct_va),
+                    &mut frame_alloc,
+                ) {
+                    prep_err = Some(e);
+                    break;
+                }
+                if phys < DEFAULT_DIRECT_MAP_LIMIT {
+                    let low_alias_va = VirtAddr::new(KERNEL_VIRT_BASE + phys);
+                    if is_va_mapped_writable_on_root(root_phys, low_alias_va) {
+                        if let Err(e) = ensure_pte_level_on_root(
+                            root_phys,
+                            Page::<Size4KiB>::containing_address(low_alias_va),
+                            &mut frame_alloc,
+                        ) {
+                            prep_err = Some(e);
+                            break;
+                        }
+                        demoted_low_alias[i] = true;
+                    }
+                }
+                let jit_va = VirtAddr::new(virt_base + (i as u64) * 4096);
+                if let Err(e) = ensure_pte_level_on_root(
+                    root_phys,
+                    Page::<Size4KiB>::containing_address(jit_va),
+                    &mut frame_alloc,
+                ) {
+                    prep_err = Some(e);
+                    break;
+                }
+            }
+            if let Some(err) = prep_err {
+                Err(err)
+            } else {
+                // Phase 2: revoke WRITABLE on all linear aliases BEFORE mapping RX.
+                let ro_nx = PageTableFlags::PRESENT | PageTableFlags::NO_EXECUTE;
+                let rw_nx =
+                    PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
+                let mut demoted_pages = 0usize;
+                let mut mapped_rx_pages = 0usize;
+                let mut phase_err: Option<MapError> = None;
+
+                for i in 0..pages {
+                    let phys = phys_frames[i];
+                    let direct_va = phys_to_virt(PhysAddr::new(phys));
+                    match pte_entry_mut_4k_on_root(root_phys, direct_va) {
+                        Ok(pte) => pte.set_addr(PhysAddr::new(phys), ro_nx),
+                        Err(e) => {
+                            phase_err = Some(e);
+                            break;
+                        }
+                    }
+                    if demoted_low_alias[i] {
+                        let low_alias_va = VirtAddr::new(KERNEL_VIRT_BASE + phys);
+                        match pte_entry_mut_4k_on_root(root_phys, low_alias_va) {
+                            Ok(low_pte) => low_pte.set_addr(PhysAddr::new(phys), ro_nx),
+                            Err(e) => {
+                                if let Ok(pte) = pte_entry_mut_4k_on_root(root_phys, direct_va) {
+                                    pte.set_addr(PhysAddr::new(phys), rw_nx);
+                                }
+                                phase_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    demoted_pages = i + 1;
+                }
+
+                if phase_err.is_none() {
+                    crate::tlb_shootdown::flush_all_address_spaces();
+
+                    // Phase 3: map the JIT pages strictly R-X (PRESENT only: no W, no U, no NX).
+                    let rx_flags = PageTableFlags::PRESENT;
+                    for i in 0..pages {
+                        let phys = phys_frames[i];
+                        let jit_va = VirtAddr::new(virt_base + (i as u64) * 4096);
+                        match pte_entry_mut_4k_on_root(root_phys, jit_va) {
+                            Ok(jit_pte) => {
+                                jit_pte.set_addr(PhysAddr::new(phys), rx_flags);
+                                mapped_rx_pages = i + 1;
+                            }
+                            Err(e) => {
+                                phase_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if let Some(err) = phase_err {
+                    // Full W^X-safe rollback: unmap any RX pages -> flush -> restore RW+NX -> flush.
+                    if mapped_rx_pages > 0 {
+                        for i in 0..mapped_rx_pages {
+                            let jit_va = VirtAddr::new(virt_base + (i as u64) * 4096);
+                            if let Ok(pte) = pte_entry_mut_4k_on_root(root_phys, jit_va) {
+                                pte.set_unused();
+                            }
+                        }
+                        crate::tlb_shootdown::flush_all_address_spaces();
+                    }
+                    if demoted_pages > 0 {
+                        for i in 0..demoted_pages {
+                            let phys = phys_frames[i];
+                            let direct_va = phys_to_virt(PhysAddr::new(phys));
+                            if let Ok(pte) = pte_entry_mut_4k_on_root(root_phys, direct_va) {
+                                pte.set_addr(PhysAddr::new(phys), rw_nx);
+                            }
+                            if demoted_low_alias[i] {
+                                let low_alias_va = VirtAddr::new(KERNEL_VIRT_BASE + phys);
+                                if let Ok(low_pte) =
+                                    pte_entry_mut_4k_on_root(root_phys, low_alias_va)
+                                {
+                                    low_pte.set_addr(PhysAddr::new(phys), rw_nx);
+                                }
+                            }
+                        }
+                        crate::tlb_shootdown::flush_all_address_spaces();
+                    }
+                    Err(err)
+                } else {
+                    Ok(())
+                }
+            }
+        };
+
+        if let Err(err) = map_result {
+            free_bpf_jit_va_slots(start_slot, pages);
+            for &p in &phys_frames[..pages] {
+                unsafe {
+                    let ptr = phys_to_virt(PhysAddr::new(p)).as_mut_ptr::<u8>();
+                    core::ptr::write_bytes(ptr, 0, 4096);
+                    crate::buddy_allocator::free_physical_pages(
+                        PhysFrame::containing_address(PhysAddr::new(p)),
+                        1,
+                    );
+                }
+            }
+            return Err(err);
+        }
+
+        crate::tlb_shootdown::flush_all_address_spaces();
+        Ok(KernelJitExecRegion {
+            virt_base,
+            phys_frames,
+            demoted_low_alias,
+            page_count: pages,
+            code_len: code.len(),
+            start_slot,
+        })
+    }
+}
+
+impl Drop for KernelJitExecRegion {
+    fn drop(&mut self) {
+        #[cfg(target_os = "none")]
+        unsafe {
+            {
+                let _pt_guard = lock_kernel_pt();
+                let root_phys = edit_root(kpti_root_pair());
+                // Step 1: unmap all RX pages first so no CPU can execute them once writable.
+                for i in 0..self.page_count {
+                    let jit_va = VirtAddr::new(self.virt_base + (i as u64) * 4096);
+                    if let Ok(pte) = pte_entry_mut_4k_on_root(root_phys, jit_va) {
+                        pte.set_unused();
+                    }
+                }
+                crate::tlb_shootdown::flush_all_address_spaces();
+
+                // Step 2: restore linear aliases to RW+NX.
+                let rw_nx =
+                    PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
+                for i in 0..self.page_count {
+                    let phys = self.phys_frames[i];
+                    let direct_va = phys_to_virt(PhysAddr::new(phys));
+                    if let Ok(pte) = pte_entry_mut_4k_on_root(root_phys, direct_va) {
+                        pte.set_addr(PhysAddr::new(phys), rw_nx);
+                    }
+                    if self.demoted_low_alias[i] {
+                        let low_alias_va = VirtAddr::new(KERNEL_VIRT_BASE + phys);
+                        if let Ok(pte) = pte_entry_mut_4k_on_root(root_phys, low_alias_va) {
+                            pte.set_addr(PhysAddr::new(phys), rw_nx);
+                        }
+                    }
+                }
+            }
+            crate::tlb_shootdown::flush_all_address_spaces();
+
+            // Step 3: wipe JIT machine code and return frames & virtual slots.
+            for i in 0..self.page_count {
+                let phys = self.phys_frames[i];
+                let ptr = phys_to_virt(PhysAddr::new(phys)).as_mut_ptr::<u8>();
+                core::ptr::write_bytes(ptr, 0, 4096);
+                crate::buddy_allocator::free_physical_pages(
+                    PhysFrame::containing_address(PhysAddr::new(phys)),
+                    1,
+                );
+            }
+            free_bpf_jit_va_slots(self.start_slot, self.page_count);
+        }
+    }
 }
 
 unsafe fn detach_empty_mmio_tables(

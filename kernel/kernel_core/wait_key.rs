@@ -73,6 +73,8 @@ pub enum WaitKey {
     PosixLock(u64),
     /// `inotify(7)` instance readiness (keyed by `InotifyInstance::id`).
     Inotify(u64),
+    /// `io_uring(7)` completion queue readiness (keyed by `IoUringState::id`).
+    IoUring(u64),
     /// `fanotify(7)` instance readiness (keyed by `FanotifyInstance::id`).
     Fanotify(u64),
     /// POSIX message queue readiness (keyed by `PosixMq::id`).
@@ -107,6 +109,7 @@ impl WaitKey {
             Self::Flock(id) => (11, id),
             Self::PosixLock(id) => (21, id),
             Self::Inotify(id) => (13, id),
+            Self::IoUring(id) => (22, id),
             Self::Fanotify(id) => (14, id),
             Self::PosixMq(id) => (15, id),
             Self::PtyMaster(id) => (17, id),

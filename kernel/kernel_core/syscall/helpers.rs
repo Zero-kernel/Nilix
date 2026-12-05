@@ -1577,6 +1577,7 @@ pub struct VfsOpenProcessSnapshot {
     /// `None` denotes `ROOT_USER_NAMESPACE` (avoids bouncing the global root
     /// user namespace `Arc` refcount on every `open()`).
     pub user_ns: Option<alloc::sync::Arc<crate::user_namespace::UserNamespace>>,
+    pub landlock_domain: Option<alloc::sync::Arc<crate::syscall::LandlockDomain>>,
     pub fs: crate::fs_context::FsContextState,
     pub umask: u16,
     pub snapshot_seq: u64,

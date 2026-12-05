@@ -18,6 +18,8 @@ pub(crate) struct OperationContext {
     namespace: Option<Arc<MountNamespace>>,
     /// `None` denotes `ROOT_USER_NAMESPACE` (avoids global `Arc` refcount bounce).
     user_namespace: Option<Arc<UserNamespace>>,
+    /// Immutable Landlock enforcement stack captured alongside credentials.
+    pub landlock_domain: Option<Arc<kernel_core::syscall::LandlockDomain>>,
     pub fs: FsContextState,
     pub umask: u16,
     pub uid: u32,
@@ -87,32 +89,42 @@ impl OperationContext {
     fn current_with_cwd_hint(need_cwd: bool) -> Result<Self, FsError> {
         let pid = current_pid().ok_or(FsError::PermDenied)?;
         let root_mnt_ns_id = kernel_core::ROOT_MNT_NAMESPACE.id();
-        let (credentials, namespace, user_namespace, fs, umask, cwd_omitted, tgid, seq0) =
-            kernel_core::process::with_current_process_locked(pid, |proc| {
-                let seq0 = kernel_core::process::fs_ctx_mutation_seq();
-                let (fs, umask, cwd_omitted) = proc.fs.snapshot_for_open(need_cwd);
-                let mount_ns = if proc.mount_ns.id() == root_mnt_ns_id {
-                    None
-                } else {
-                    Some(proc.mount_ns.clone())
-                };
-                let user_ns = if proc.user_ns.is_root() {
-                    None
-                } else {
-                    Some(proc.user_ns.clone())
-                };
-                (
-                    proc.shared_credentials(),
-                    mount_ns,
-                    user_ns,
-                    fs,
-                    umask,
-                    cwd_omitted,
-                    proc.tgid,
-                    seq0,
-                )
-            })
-            .ok_or(FsError::PermDenied)?;
+        let (
+            credentials,
+            namespace,
+            user_namespace,
+            landlock_domain,
+            fs,
+            umask,
+            cwd_omitted,
+            tgid,
+            seq0,
+        ) = kernel_core::process::with_current_process_locked(pid, |proc| {
+            let seq0 = kernel_core::process::fs_ctx_mutation_seq();
+            let (fs, umask, cwd_omitted) = proc.fs.snapshot_for_open(need_cwd);
+            let mount_ns = if proc.mount_ns.id() == root_mnt_ns_id {
+                None
+            } else {
+                Some(proc.mount_ns.clone())
+            };
+            let user_ns = if proc.user_ns.is_root() {
+                None
+            } else {
+                Some(proc.user_ns.clone())
+            };
+            (
+                proc.shared_credentials(),
+                mount_ns,
+                user_ns,
+                proc.landlock_domain.clone(),
+                fs,
+                umask,
+                cwd_omitted,
+                proc.tgid,
+                seq0,
+            )
+        })
+        .ok_or(FsError::PermDenied)?;
         let authorization = credentials
             .try_begin_authorization()
             .ok_or(FsError::PermDenied)?;
@@ -137,10 +149,16 @@ impl OperationContext {
                 } else {
                     proc.fs.matches(&fs)
                 };
+                let ll_ok = match (&proc.landlock_domain, &landlock_domain) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    _ => false,
+                };
                 if !proc.credentials_match_authorization(&authorization)
                     || !Arc::ptr_eq(&proc.mount_ns, expected_mnt)
                     || !Arc::ptr_eq(&proc.user_ns, expected_usr)
                     || !fs_ok
+                    || !ll_ok
                 {
                     return Err(FsError::PermDenied);
                 }
@@ -155,6 +173,7 @@ impl OperationContext {
             authorization,
             namespace,
             user_namespace,
+            landlock_domain,
             fs,
             umask,
             snapshot_seq,
@@ -182,6 +201,7 @@ impl OperationContext {
             process,
             mount_ns: namespace,
             user_ns: user_namespace,
+            landlock_domain,
             fs,
             umask,
             snapshot_seq,
@@ -195,6 +215,7 @@ impl OperationContext {
             authorization,
             namespace,
             user_namespace,
+            landlock_domain,
             fs,
             umask,
             snapshot_seq,
@@ -210,6 +231,7 @@ impl OperationContext {
         authorization: CredentialAuthorization,
         namespace: Option<Arc<MountNamespace>>,
         user_namespace: Option<Arc<UserNamespace>>,
+        landlock_domain: Option<Arc<kernel_core::syscall::LandlockDomain>>,
         fs: FsContextState,
         umask: u16,
         snapshot_seq: u64,
@@ -279,6 +301,7 @@ impl OperationContext {
             authorization: Some(authorization),
             namespace,
             user_namespace,
+            landlock_domain,
             fs,
             umask,
             uid,
@@ -299,17 +322,49 @@ impl OperationContext {
         existing: Option<&CredentialAuthorization>,
     ) -> Result<Self, FsError> {
         let root_mnt_ns_id = kernel_core::ROOT_MNT_NAMESPACE.id();
-        let (authorization, namespace, user_namespace, fs, umask, tgid, snapshot_seq) =
-            if let Some(existing) = existing {
-                // Fast path (syscall open/openat): caller already holds a live
-                // `CredentialAuthorization` span, so derive and validate it
-                // inside ONE `Process` lock instead of locking twice.
-                let authorization = existing.derive();
+        let (
+            authorization,
+            namespace,
+            user_namespace,
+            landlock_domain,
+            fs,
+            umask,
+            tgid,
+            snapshot_seq,
+        ) = if let Some(existing) = existing {
+            // Fast path (syscall open/openat): caller already holds a live
+            // `CredentialAuthorization` span, so derive and validate it
+            // inside ONE `Process` lock instead of locking twice.
+            let authorization = existing.derive();
+            let proc = process.lock();
+            let seq = kernel_core::process::fs_ctx_mutation_seq();
+            if !proc.credentials_match_authorization(&authorization) {
+                return Err(FsError::PermDenied);
+            }
+            let (fs, umask) = proc.fs.snapshot();
+            let mount_ns = if proc.mount_ns.id() == root_mnt_ns_id {
+                None
+            } else {
+                Some(proc.mount_ns.clone())
+            };
+            let user_ns = if proc.user_ns.is_root() {
+                None
+            } else {
+                Some(proc.user_ns.clone())
+            };
+            (
+                authorization,
+                mount_ns,
+                user_ns,
+                proc.landlock_domain.clone(),
+                fs,
+                umask,
+                proc.tgid,
+                seq,
+            )
+        } else {
+            let (credentials, namespace, user_namespace, landlock_domain, fs, umask, tgid) = {
                 let proc = process.lock();
-                let seq = kernel_core::process::fs_ctx_mutation_seq();
-                if !proc.credentials_match_authorization(&authorization) {
-                    return Err(FsError::PermDenied);
-                }
                 let (fs, umask) = proc.fs.snapshot();
                 let mount_ns = if proc.mount_ns.id() == root_mnt_ns_id {
                     None
@@ -321,61 +376,54 @@ impl OperationContext {
                 } else {
                     Some(proc.user_ns.clone())
                 };
-                (authorization, mount_ns, user_ns, fs, umask, proc.tgid, seq)
-            } else {
-                let (credentials, namespace, user_namespace, fs, umask, tgid) = {
-                    let proc = process.lock();
-                    let (fs, umask) = proc.fs.snapshot();
-                    let mount_ns = if proc.mount_ns.id() == root_mnt_ns_id {
-                        None
-                    } else {
-                        Some(proc.mount_ns.clone())
-                    };
-                    let user_ns = if proc.user_ns.is_root() {
-                        None
-                    } else {
-                        Some(proc.user_ns.clone())
-                    };
-                    (
-                        proc.shared_credentials(),
-                        mount_ns,
-                        user_ns,
-                        fs,
-                        umask,
-                        proc.tgid,
-                    )
-                };
-                let authorization = credentials
-                    .try_begin_authorization()
-                    .ok_or(FsError::PermDenied)?;
-                let seq = {
-                    let proc = process.lock();
-                    let seq = kernel_core::process::fs_ctx_mutation_seq();
-                    let expected_mnt = namespace
-                        .as_ref()
-                        .unwrap_or(&*kernel_core::ROOT_MNT_NAMESPACE);
-                    let expected_usr = user_namespace
-                        .as_ref()
-                        .unwrap_or(&*kernel_core::ROOT_USER_NAMESPACE);
-                    if !proc.credentials_match_authorization(&authorization)
-                        || !Arc::ptr_eq(&proc.mount_ns, expected_mnt)
-                        || !Arc::ptr_eq(&proc.user_ns, expected_usr)
-                        || !proc.fs.matches(&fs)
-                    {
-                        return Err(FsError::PermDenied);
-                    }
-                    seq
-                };
                 (
-                    authorization,
-                    namespace,
-                    user_namespace,
+                    proc.shared_credentials(),
+                    mount_ns,
+                    user_ns,
+                    proc.landlock_domain.clone(),
                     fs,
                     umask,
-                    tgid,
-                    seq,
+                    proc.tgid,
                 )
             };
+            let authorization = credentials
+                .try_begin_authorization()
+                .ok_or(FsError::PermDenied)?;
+            let seq = {
+                let proc = process.lock();
+                let seq = kernel_core::process::fs_ctx_mutation_seq();
+                let expected_mnt = namespace
+                    .as_ref()
+                    .unwrap_or(&*kernel_core::ROOT_MNT_NAMESPACE);
+                let expected_usr = user_namespace
+                    .as_ref()
+                    .unwrap_or(&*kernel_core::ROOT_USER_NAMESPACE);
+                let ll_ok = match (&proc.landlock_domain, &landlock_domain) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    _ => false,
+                };
+                if !proc.credentials_match_authorization(&authorization)
+                    || !Arc::ptr_eq(&proc.mount_ns, expected_mnt)
+                    || !Arc::ptr_eq(&proc.user_ns, expected_usr)
+                    || !proc.fs.matches(&fs)
+                    || !ll_ok
+                {
+                    return Err(FsError::PermDenied);
+                }
+                seq
+            };
+            (
+                authorization,
+                namespace,
+                user_namespace,
+                landlock_domain,
+                fs,
+                umask,
+                tgid,
+                seq,
+            )
+        };
         Self::finish_from_parts(
             pid,
             tgid,
@@ -383,6 +431,7 @@ impl OperationContext {
             authorization,
             namespace,
             user_namespace,
+            landlock_domain,
             fs,
             umask,
             snapshot_seq,
@@ -399,6 +448,7 @@ impl OperationContext {
             authorization: None,
             namespace: Some(namespace),
             user_namespace: None,
+            landlock_domain: None,
             fs,
             umask: 0,
             uid: 0,
@@ -481,6 +531,11 @@ impl OperationContext {
         } else {
             proc.fs.matches(&self.fs)
         };
+        let ll_ok = match (&proc.landlock_domain, &self.landlock_domain) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
         if !self
             .authorization
             .as_ref()
@@ -489,6 +544,7 @@ impl OperationContext {
             || !Arc::ptr_eq(&proc.mount_ns, self.mount_namespace())
             || !Arc::ptr_eq(&proc.user_ns, self.user_namespace())
             || !fs_ok
+            || !ll_ok
         {
             return Err(FsError::PermDenied);
         }

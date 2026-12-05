@@ -66,6 +66,7 @@ pub mod syscall_macros;
 
 pub mod cgroup;
 pub mod cgroup_namespace;
+pub mod ebpf;
 pub mod elf_loader;
 pub mod exception_table;
 // `fallible_map` was relocated to the `mm` crate (so `net` can use it
