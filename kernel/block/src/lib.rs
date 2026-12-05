@@ -54,7 +54,11 @@ extern crate mm;
 pub mod geometry;
 pub use geometry::BlockGeometry;
 
+/// Standard block device major number shared between `/dev` (`devfs`) and `/sys/block` (`sysfs`).
+pub const BLOCK_DEV_MAJOR: u32 = 8;
+
 pub mod nvme;
+pub mod partition;
 pub mod pci;
 pub mod pcie;
 pub mod virtio;
@@ -512,6 +516,21 @@ pub trait BlockDevice: Send + Sync {
         false
     }
 
+    /// Parent whole-disk name if this device is a partition (e.g. `"vda"` for `"vda1"`).
+    fn parent_name(&self) -> Option<&str> {
+        None
+    }
+
+    /// 1-based partition number if this device is a partition.
+    fn partition_number(&self) -> Option<u32> {
+        None
+    }
+
+    /// Starting logical sector (LBA) on the parent device if this device is a partition.
+    fn partition_start_lba(&self) -> Option<u64> {
+        None
+    }
+
     /// Submit a BIO for asynchronous processing.
     ///
     /// Implementations may complete synchronously. Every terminal path calls
@@ -884,6 +903,16 @@ impl BlockDeviceRegistry {
         Ok(names)
     }
 
+    /// Look up the registered minor number for a device by name.
+    pub fn get_minor_by_name(&self, name: &str) -> Option<u32> {
+        let devices = self.devices.read();
+        devices
+            .iter()
+            .flatten()
+            .find(|registered| registered.device.name() == name)
+            .map(|registered| registered.minor)
+    }
+
     /// Get the number of registered devices.
     pub fn count(&self) -> usize {
         self.devices.read().iter().flatten().count()
@@ -927,6 +956,11 @@ pub fn get_device(name: &str) -> Option<Arc<dyn BlockDevice>> {
 /// Get a block device by minor number.
 pub fn get_device_by_minor(minor: u32) -> Option<Arc<dyn BlockDevice>> {
     BLOCK_REGISTRY.get_by_minor(minor)
+}
+
+/// Get the minor number for a registered block device by name.
+pub fn get_device_minor(name: &str) -> Option<u32> {
+    BLOCK_REGISTRY.get_minor_by_name(name)
 }
 
 /// List all registered block devices.

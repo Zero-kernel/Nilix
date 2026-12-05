@@ -326,7 +326,7 @@ impl Ext2MutationScratch {
         let mut block = Vec::new();
         block
             .try_reserve_exact(block_size)
-            .map_err(|_| FsError::NoSpace)?;
+            .map_err(|_| FsError::NoMem)?;
         block.resize(block_size, 0);
         Ok(Self {
             block,
@@ -4456,7 +4456,7 @@ fn fallible_lossy_name(bytes: &[u8]) -> Result<String, FsError> {
     if let Ok(valid) = core::str::from_utf8(bytes) {
         let mut out = String::new();
         out.try_reserve_exact(valid.len())
-            .map_err(|_| FsError::NoSpace)?;
+            .map_err(|_| FsError::NoMem)?;
         out.push_str(valid);
         return Ok(out);
     }
@@ -4464,7 +4464,7 @@ fn fallible_lossy_name(bytes: &[u8]) -> Result<String, FsError> {
     let worst_case = bytes.len().checked_mul(3).ok_or(FsError::Invalid)?;
     let mut out = String::new();
     out.try_reserve_exact(worst_case)
-        .map_err(|_| FsError::NoSpace)?;
+        .map_err(|_| FsError::NoMem)?;
     let mut rest = bytes;
     while !rest.is_empty() {
         match core::str::from_utf8(rest) {
@@ -8210,7 +8210,7 @@ impl Ext2Fs {
         // Mount is a recoverable path — OOM here returns FsError::NoSpace instead of aborting.
         let mut buf = Vec::new();
         buf.try_reserve_exact(read_len)
-            .map_err(|_| FsError::NoSpace)?;
+            .map_err(|_| FsError::NoMem)?;
         buf.resize(read_len, 0u8);
         // A newly published virtio device can report a transient queue-full or
         // DMA-allocation condition for the first metadata request immediately
@@ -13083,7 +13083,7 @@ impl Ext2Fs {
         let mut bitmap_buf = Vec::new();
         bitmap_buf
             .try_reserve_exact(self.block_size as usize)
-            .map_err(|_| FsError::NoSpace)?;
+            .map_err(|_| FsError::NoMem)?;
         bitmap_buf.resize(self.block_size as usize, 0u8);
         self.read_block(bitmap_block, &mut bitmap_buf)?;
 
@@ -13175,7 +13175,7 @@ impl Ext2Fs {
         let mut block_buf = Vec::new();
         block_buf
             .try_reserve_exact(self.block_size as usize)
-            .map_err(|_| FsError::NoSpace)?;
+            .map_err(|_| FsError::NoMem)?;
         block_buf.resize(self.block_size as usize, 0u8);
         self.read_block(inode_block, &mut block_buf)?;
 
@@ -15520,7 +15520,7 @@ impl Ext2Fs {
             ino,
             cache_id: NEXT_EXT2_CACHE_ID
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-                .map_err(|_| FsError::NoSpace)?,
+                .map_err(|_| FsError::NoMem)?,
             unlinked: AtomicBool::new(raw.links_count == 0),
             raw: RwLock::new(raw),
             size: AtomicU64::new(size),
@@ -17219,7 +17219,7 @@ impl Ext2Inode {
         let mut block_buf = Vec::new();
         block_buf
             .try_reserve_exact(fs.block_size as usize)
-            .map_err(|_| FsError::NoSpace)?;
+            .map_err(|_| FsError::NoMem)?;
         block_buf.resize(fs.block_size as usize, 0u8);
 
         while offset < file_size {
@@ -19177,7 +19177,7 @@ impl Inode for Ext2Inode {
         let mut block_buf = Vec::new();
         block_buf
             .try_reserve_exact(fs.block_size as usize)
-            .map_err(|_| FsError::NoSpace)?;
+            .map_err(|_| FsError::NoMem)?;
         // lint-fallible: PREALLOCATED(exact try_reserve_exact on the line above)
         block_buf.resize(fs.block_size as usize, 0u8);
         let min_rec = size_of::<Ext2DirEntryHead>();

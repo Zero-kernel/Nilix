@@ -995,7 +995,7 @@ impl ProcPidIdMapInode {
             // Root is an implicit identity map.  A u32 range cannot be
             // represented as count 2^32, so use the largest ABI value.
             out.try_push_str("0 0 4294967295\n")
-                .map_err(|_| FsError::NoSpace)?;
+                .map_err(|_| FsError::NoMem)?;
         } else {
             for mapping in mappings {
                 write!(
@@ -1003,7 +1003,7 @@ impl ProcPidIdMapInode {
                     "{} {} {}\n",
                     mapping.ns_id, mapping.host_id, mapping.count
                 )
-                .map_err(|_| FsError::NoSpace)?;
+                .map_err(|_| FsError::NoMem)?;
             }
         }
         Ok(out)
@@ -1094,7 +1094,7 @@ impl Inode for ProcPidIdMapInode {
             return Err(FsError::PermDenied);
         }
         let mappings = user_namespace::parse_mapping_text(data).map_err(|error| match error {
-            user_namespace::UserNsError::OutOfMemory => FsError::NoSpace,
+            user_namespace::UserNsError::OutOfMemory => FsError::NoMem,
             user_namespace::UserNsError::PermissionDenied => FsError::PermDenied,
             _ => FsError::Invalid,
         })?;
@@ -1108,7 +1108,7 @@ impl Inode for ProcPidIdMapInode {
             IdMapKind::Gid => ns.set_gid_map(mappings),
         };
         result.map(|_| data.len()).map_err(|error| match error {
-            user_namespace::UserNsError::OutOfMemory => FsError::NoSpace,
+            user_namespace::UserNsError::OutOfMemory => FsError::NoMem,
             user_namespace::UserNsError::PermissionDenied => FsError::PermDenied,
             user_namespace::UserNsError::MappingAlreadySet => FsError::Busy,
             _ => FsError::Invalid,
@@ -3197,7 +3197,7 @@ fn generate_schedstat() -> Result<AdmittedString, FsError> {
     let online = process::sched_online_cpu_mask();
     content
         .write_fmt(format_args!("cpus_online {}\n", online.count_ones()))
-        .map_err(|_| FsError::NoSpace)?;
+        .map_err(|_| FsError::NoMem)?;
     let mut remaining = online;
     while remaining != 0 {
         let cpu = remaining.trailing_zeros() as usize;
@@ -3208,7 +3208,7 @@ fn generate_schedstat() -> Result<AdmittedString, FsError> {
                 "cpu{} switches={} migrations_in={}\n",
                 cpu, switches, migrations_in
             ))
-            .map_err(|_| FsError::NoSpace)?;
+            .map_err(|_| FsError::NoMem)?;
     }
     content
         .write_fmt(format_args!(
@@ -3217,22 +3217,22 @@ fn generate_schedstat() -> Result<AdmittedString, FsError> {
             process::wait_over_wake_count(),
             process::idle_rearm_count()
         ))
-        .map_err(|_| FsError::NoSpace)?;
+        .map_err(|_| FsError::NoMem)?;
     let ipi_lines: [(&str, fn((u64, u64)) -> u64); 2] = [
         ("ipis_sent", |(sent, _)| sent),
         ("ipis_handled", |(_, handled)| handled),
     ];
     for (label, pick) in ipi_lines {
-        content.try_push_str(label).map_err(|_| FsError::NoSpace)?;
+        content.try_push_str(label).map_err(|_| FsError::NoMem)?;
         let mut remaining = online;
         while remaining != 0 {
             let cpu = remaining.trailing_zeros() as usize;
             remaining &= remaining - 1;
             content
                 .write_fmt(format_args!(" {}", pick(process::cpu_ipi_counters(cpu))))
-                .map_err(|_| FsError::NoSpace)?;
+                .map_err(|_| FsError::NoMem)?;
         }
-        content.try_push_str("\n").map_err(|_| FsError::NoSpace)?;
+        content.try_push_str("\n").map_err(|_| FsError::NoMem)?;
     }
     let tlb = mm::tlb_shootdown::get_stats();
     let pt = mm::page_table::pt_lock_stats();
@@ -3252,35 +3252,35 @@ fn generate_schedstat() -> Result<AdmittedString, FsError> {
             pt.hold_tsc,
             pt.hold_tsc_max
         ))
-        .map_err(|_| FsError::NoSpace)?;
+        .map_err(|_| FsError::NoMem)?;
     let kstack = kernel_core::kstack_flush::stats();
     content
         .write_fmt(format_args!(
             "kstack_flush batches={} stacks={} by_count={} by_age={} quarantined={}\n",
             kstack.batches, kstack.stacks, kstack.by_count, kstack.by_age, kstack.quarantined
         ))
-        .map_err(|_| FsError::NoSpace)?;
+        .map_err(|_| FsError::NoMem)?;
     let steal = kernel_core::steal_hint::hint().stats();
     content
         .write_fmt(format_args!(
             "steal scans={} hint_skips={} lock_skips={} stolen={} full_passes={}\n",
             steal.scans, steal.hint_skips, steal.lock_skips, steal.stolen, steal.full_passes
         ))
-        .map_err(|_| FsError::NoSpace)?;
+        .map_err(|_| FsError::NoMem)?;
     let (identity_method, identity_checks) = process::cpu_identity_stats();
     content
         .write_fmt(format_args!(
             "identity method={} checks={}\n",
             identity_method, identity_checks
         ))
-        .map_err(|_| FsError::NoSpace)?;
+        .map_err(|_| FsError::NoMem)?;
     let wait = kernel_core::wait_kick::stats();
     content
         .write_fmt(format_args!(
             "wait halts={} seq_aborts={} kicks={} targeted={} notified={}\n",
             wait.halts, wait.seq_aborts, wait.kicks, wait.targeted, wait.notified
         ))
-        .map_err(|_| FsError::NoSpace)?;
+        .map_err(|_| FsError::NoMem)?;
     let pcp = mm::buddy_allocator::pcp_stats();
     content
         .write_fmt(format_args!(
@@ -3293,7 +3293,7 @@ fn generate_schedstat() -> Result<AdmittedString, FsError> {
             pcp.frees_cached,
             pcp.cross_cpu_drains
         ))
-        .map_err(|_| FsError::NoSpace)?;
+        .map_err(|_| FsError::NoMem)?;
     Ok(content)
 }
 
@@ -3724,7 +3724,7 @@ fn list_pids_in(
     let mut snapshot = AdmittedVec::new(HeapClass::Procfs);
     snapshot
         .try_reserve_exact(live)
-        .map_err(|_| FsError::NoSpace)?;
+        .map_err(|_| FsError::NoMem)?;
     for (pid, slot) in table.iter().enumerate().skip(1) {
         let Some(proc_arc) = slot.as_ref() else {
             continue;
@@ -3746,7 +3746,7 @@ fn list_pids_in(
         }
         snapshot
             .push_reserved(pid as u32)
-            .map_err(|_| FsError::NoSpace)?;
+            .map_err(|_| FsError::NoMem)?;
     }
     Ok(snapshot)
 }
@@ -3823,7 +3823,7 @@ fn scan_thread_group(
     if let Some(out) = members.as_deref_mut() {
         let references = Arc::strong_count(&bound.lock().thread_group);
         out.try_reserve_exact(references.min(process::PID_MAX))
-            .map_err(|_| FsError::NoSpace)?;
+            .map_err(|_| FsError::NoMem)?;
     }
     let table = PROCESS_TABLE.lock();
     // Read under PROCESS_TABLE: the CLONE_THREAD commit installs a new
@@ -3862,7 +3862,7 @@ fn scan_thread_group(
                 leader,
             };
             // Normally within the reservation; any growth stays fallible.
-            out.try_push(member).map_err(|_| FsError::NoSpace)?;
+            out.try_push(member).map_err(|_| FsError::NoMem)?;
         }
     }
     drop(table);
@@ -4047,17 +4047,17 @@ fn get_process_cmdline(process: &BoundProcess) -> Result<AdmittedString, FsError
     let mut output = AdmittedString::new(HeapClass::Procfs);
     output
         .try_reserve(process.name.len().saturating_add(1))
-        .map_err(|_| FsError::NoSpace)?;
+        .map_err(|_| FsError::NoMem)?;
     output
         .try_push_str(process.name.as_str())
-        .map_err(|_| FsError::NoSpace)?;
-    output.try_push('\0').map_err(|_| FsError::NoSpace)?;
+        .map_err(|_| FsError::NoMem)?;
+    output.try_push('\0').map_err(|_| FsError::NoMem)?;
     Ok(output)
 }
 
 fn try_format_content(args: core::fmt::Arguments<'_>) -> Result<AdmittedString, FsError> {
     let mut content = AdmittedString::new(HeapClass::Procfs);
-    content.write_fmt(args).map_err(|_| FsError::NoSpace)?;
+    content.write_fmt(args).map_err(|_| FsError::NoMem)?;
     Ok(content)
 }
 
@@ -4070,11 +4070,11 @@ fn list_process_fds(process: &BoundProcess) -> Result<AdmittedVec<u32>, FsError>
     let mut snapshot = AdmittedVec::new(HeapClass::Procfs);
     snapshot
         .try_reserve_exact(files.fd_table.len())
-        .map_err(|_| FsError::NoSpace)?;
+        .map_err(|_| FsError::NoMem)?;
     for fd in files.fd_table.keys().copied() {
         snapshot
             .push_reserved(fd as u32)
-            .map_err(|_| FsError::NoSpace)?;
+            .map_err(|_| FsError::NoMem)?;
     }
     Ok(snapshot)
 }
@@ -4087,7 +4087,7 @@ fn get_fd_target(process: &BoundProcess, fd: u32) -> Result<AdmittedString, FsEr
     let files = process.files.lock();
     match files.fd_table.get(&(fd as i32)) {
         Some(fd_obj) => AdmittedString::try_from_str(HeapClass::Procfs, fd_obj.type_name())
-            .map_err(|_| FsError::NoSpace),
+            .map_err(|_| FsError::NoMem),
         None => Ok(AdmittedString::new(HeapClass::Procfs)),
     }
 }
@@ -4128,7 +4128,7 @@ fn generate_status(
         let creds = process.try_credentials_read().ok_or(FsError::Busy)?;
         StatusSnap {
             name: AdmittedString::try_from_str(HeapClass::Procfs, process.name.as_str())
-                .map_err(|_| FsError::NoSpace)?,
+                .map_err(|_| FsError::NoMem)?,
             umask: process.fs.umask(),
             state_char,
             state_name,
@@ -4172,7 +4172,7 @@ fn generate_status(
             s.gid,
             group.threads,
         )
-        .map_err(|_| FsError::NoSpace)?;
+        .map_err(|_| FsError::NoMem)?;
         Ok(output)
     }
 }
@@ -4196,7 +4196,7 @@ fn generate_stat(identity: &ProcIdentity, bound: &BoundProcess) -> Result<Admitt
         };
         (
             AdmittedString::try_from_str(HeapClass::Procfs, process.name.as_str())
-                .map_err(|_| FsError::NoSpace)?,
+                .map_err(|_| FsError::NoMem)?,
             state_char,
             process.priority,
         )
@@ -4221,7 +4221,7 @@ fn generate_stat(identity: &ProcIdentity, bound: &BoundProcess) -> Result<Admitt
             num_threads: group.threads,
         },
     )
-    .map_err(|_| FsError::NoSpace)?;
+    .map_err(|_| FsError::NoMem)?;
     Ok(output)
 }
 
@@ -4292,7 +4292,7 @@ fn generate_maps(bound: &BoundProcess) -> Result<AdmittedString, FsError> {
         let mut regions = AdmittedVec::new(HeapClass::Procfs);
         regions
             .try_reserve_exact(count)
-            .map_err(|_| FsError::NoSpace)?;
+            .map_err(|_| FsError::NoMem)?;
         for (&start, &entry) in mm.mmap_regions.iter().take(MAX_MAPS_ENTRIES) {
             let file_meta = mm
                 .file_regions
@@ -4300,7 +4300,7 @@ fn generate_maps(bound: &BoundProcess) -> Result<AdmittedString, FsError> {
                 .map(|r| (r.file_offset, r.backing.dev_ino()));
             regions
                 .push_reserved((start, entry.raw(), file_meta))
-                .map_err(|_| FsError::NoSpace)?;
+                .map_err(|_| FsError::NoMem)?;
         }
         let stack = proc.user_stack.map(|s| s.as_u64());
         (regions, stack)
@@ -4309,7 +4309,7 @@ fn generate_maps(bound: &BoundProcess) -> Result<AdmittedString, FsError> {
     let mut result = AdmittedString::new(HeapClass::Procfs);
     result
         .try_reserve(MAX_MAPS_OUTPUT + 128)
-        .map_err(|_| FsError::NoSpace)?;
+        .map_err(|_| FsError::NoMem)?;
     let mut entries = 0usize;
     let mut truncated = false;
 
@@ -4334,14 +4334,14 @@ fn generate_maps(bound: &BoundProcess) -> Result<AdmittedString, FsError> {
                 dev & 0xff,
                 ino
             )
-            .map_err(|_| FsError::NoSpace)?;
+            .map_err(|_| FsError::NoMem)?;
         } else {
             write!(
                 &mut result,
                 "{:016x}-{:016x} {} 00000000 00:00 0    [anon]\n",
                 start, end, perms_str
             )
-            .map_err(|_| FsError::NoSpace)?;
+            .map_err(|_| FsError::NoMem)?;
         }
         if result.len() > MAX_MAPS_OUTPUT {
             result.truncate(before);
@@ -4361,7 +4361,7 @@ fn generate_maps(bound: &BoundProcess) -> Result<AdmittedString, FsError> {
                     "{:016x}-{:016x} rw-p 00000000 00:00 0    [stack]\n",
                     stack_bottom, stack_top
                 )
-                .map_err(|_| FsError::NoSpace)?;
+                .map_err(|_| FsError::NoMem)?;
                 if result.len() > MAX_MAPS_OUTPUT {
                     result.truncate(before);
                     truncated = true;
@@ -4375,13 +4375,13 @@ fn generate_maps(bound: &BoundProcess) -> Result<AdmittedString, FsError> {
     if result.is_empty() && !truncated {
         result
             .try_push_str("0000000000400000-0000000000401000 r-xp 00000000 00:00 0    [code]\n")
-            .map_err(|_| FsError::NoSpace)?;
+            .map_err(|_| FsError::NoMem)?;
     }
 
     if truncated {
         result
             .try_push_str("... (truncated)\n")
-            .map_err(|_| FsError::NoSpace)?;
+            .map_err(|_| FsError::NoMem)?;
     }
 
     Ok(result)
@@ -4493,7 +4493,7 @@ fn generate_cpuinfo() -> Result<AdmittedString, FsError> {
          flags\t\t: fpu vme de pse tsc msr pae mce cx8\n\
          bogomips\t: 2000.00\n\n",
     )
-    .map_err(|_| FsError::NoSpace)
+    .map_err(|_| FsError::NoMem)
 }
 
 /// Generate /proc/uptime content

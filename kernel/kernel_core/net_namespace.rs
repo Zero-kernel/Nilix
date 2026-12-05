@@ -1348,6 +1348,222 @@ pub fn apply_current_netns_firewall_cmd(cmd: &str) -> Result<(), net::FirewallCo
     table.apply_control_command(cmd)
 }
 
+/// Snapshot of one network interface in the caller's network namespace for `/sys/class/net`.
+#[derive(Debug, Clone)]
+pub struct SysfsNetIfaceSnapshot {
+    pub name: alloc::string::String,
+    pub ifindex: u32,
+    pub mtu: u32,
+    pub flags: u16,
+    pub mac: [u8; 6],
+    pub arphrd: u16,
+    pub up: bool,
+}
+
+/// Return the current task's network namespace (or the root network namespace).
+pub fn current_or_root_net_ns() -> Arc<NetNamespace> {
+    if let Some(pid) = crate::process::current_pid() {
+        if let Some(proc_arc) = crate::process::get_process(pid) {
+            let proc = proc_arc.lock();
+            return Arc::clone(&proc.net_ns);
+        }
+    }
+    Arc::clone(&ROOT_NET_NAMESPACE)
+}
+
+fn try_copy_string(s: &str) -> Result<alloc::string::String, ()> {
+    let mut out = alloc::string::String::new();
+    out.try_reserve_exact(s.len()).map_err(|_| ())?;
+    out.push_str(s);
+    Ok(out)
+}
+
+/// List all network interfaces visible inside `ns`
+/// (`lo`, `eth0` if present, plus `veth`, `bridge`, and `tuntap` devices).
+pub fn list_netns_sysfs_ifaces(
+    ns: &Arc<NetNamespace>,
+) -> Result<alloc::vec::Vec<SysfsNetIfaceSnapshot>, ()> {
+    let ns_id = ns.id().0;
+    let veths = net::veth::list_veth_links(ns_id).map_err(|_| ())?;
+    let bridges = net::bridge::list_bridges(ns_id).map_err(|_| ())?;
+    let tuntaps = net::tuntap::list_tuntap_links(ns_id).map_err(|_| ())?;
+
+    let has_eth0 = ns.net_config().is_some() || ns_id == 0;
+    let total = 1usize
+        .saturating_add(usize::from(has_eth0))
+        .saturating_add(veths.len())
+        .saturating_add(bridges.len())
+        .saturating_add(tuntaps.len());
+
+    let mut out = alloc::vec::Vec::new();
+    out.try_reserve_exact(total).map_err(|_| ())?;
+
+    // Loopback (`lo`, ifindex 1)
+    out.push(SysfsNetIfaceSnapshot {
+        name: try_copy_string("lo")?,
+        ifindex: net::IFINDEX_LO,
+        mtu: ns.lo_mtu(),
+        flags: net::IFF_UP | net::IFF_LOOPBACK | net::IFF_RUNNING,
+        mac: [0u8; 6],
+        arphrd: net::packet_sock::ARPHRD_LOOPBACK,
+        up: true,
+    });
+
+    if has_eth0 {
+        let cfg = ns
+            .net_config()
+            .or_else(|| (ns_id == 0).then(net::network_config));
+        let flags = ns.eth0_flags();
+        out.push(SysfsNetIfaceSnapshot {
+            name: try_copy_string("eth0")?,
+            ifindex: net::IFINDEX_ETH0,
+            mtu: ns.eth0_mtu(),
+            flags,
+            mac: cfg.map(|c| c.our_mac.0).unwrap_or([0u8; 6]),
+            arphrd: net::packet_sock::ARPHRD_ETHER,
+            up: (flags & net::IFF_UP) != 0,
+        });
+    }
+
+    for v in veths {
+        out.push(SysfsNetIfaceSnapshot {
+            name: v.name,
+            ifindex: v.ifindex,
+            mtu: v.mtu,
+            flags: v.flags,
+            mac: v.mac.0,
+            arphrd: net::packet_sock::ARPHRD_ETHER,
+            up: (v.flags & net::IFF_UP) != 0,
+        });
+    }
+
+    for b in bridges {
+        out.push(SysfsNetIfaceSnapshot {
+            name: b.name,
+            ifindex: b.ifindex,
+            mtu: b.mtu,
+            flags: b.flags,
+            mac: b.mac.0,
+            arphrd: net::packet_sock::ARPHRD_ETHER,
+            up: (b.flags & net::IFF_UP) != 0,
+        });
+    }
+
+    for t in tuntaps {
+        let (arphrd, mac) = match t.mode {
+            net::tuntap::TunTapMode::Tap => (net::packet_sock::ARPHRD_ETHER, t.mac.0),
+            net::tuntap::TunTapMode::Tun => (net::packet_sock::ARPHRD_NONE, [0u8; 6]),
+        };
+        out.push(SysfsNetIfaceSnapshot {
+            name: t.name,
+            ifindex: t.ifindex,
+            mtu: t.mtu,
+            flags: t.flags,
+            mac,
+            arphrd,
+            up: (t.flags & net::IFF_UP) != 0,
+        });
+    }
+
+    Ok(out)
+}
+
+/// List all network interfaces visible inside the current task's network namespace.
+pub fn list_current_netns_sysfs_ifaces() -> Result<alloc::vec::Vec<SysfsNetIfaceSnapshot>, ()> {
+    let ns = current_or_root_net_ns();
+    list_netns_sysfs_ifaces(&ns)
+}
+
+/// Look up a single network interface by name in `ns`, propagating allocation failures.
+pub fn lookup_netns_sysfs_iface(
+    ns: &Arc<NetNamespace>,
+    name: &str,
+) -> Result<Option<SysfsNetIfaceSnapshot>, ()> {
+    let ns_id = ns.id().0;
+    if name == "lo" {
+        return Ok(Some(SysfsNetIfaceSnapshot {
+            name: try_copy_string("lo")?,
+            ifindex: net::IFINDEX_LO,
+            mtu: ns.lo_mtu(),
+            flags: net::IFF_UP | net::IFF_LOOPBACK | net::IFF_RUNNING,
+            mac: [0u8; 6],
+            arphrd: net::packet_sock::ARPHRD_LOOPBACK,
+            up: true,
+        }));
+    }
+    if name == "eth0" && (ns.net_config().is_some() || ns_id == 0) {
+        let cfg = ns
+            .net_config()
+            .or_else(|| (ns_id == 0).then(net::network_config));
+        let flags = ns.eth0_flags();
+        return Ok(Some(SysfsNetIfaceSnapshot {
+            name: try_copy_string("eth0")?,
+            ifindex: net::IFINDEX_ETH0,
+            mtu: ns.eth0_mtu(),
+            flags,
+            mac: cfg.map(|c| c.our_mac.0).unwrap_or([0u8; 6]),
+            arphrd: net::packet_sock::ARPHRD_ETHER,
+            up: (flags & net::IFF_UP) != 0,
+        }));
+    }
+    match net::veth::lookup_veth_by_name(ns_id, name) {
+        Ok(v) => {
+            return Ok(Some(SysfsNetIfaceSnapshot {
+                name: v.name,
+                ifindex: v.ifindex,
+                mtu: v.mtu,
+                flags: v.flags,
+                mac: v.mac.0,
+                arphrd: net::packet_sock::ARPHRD_ETHER,
+                up: (v.flags & net::IFF_UP) != 0,
+            }));
+        }
+        Err(net::veth::VethError::NoMemory) => return Err(()),
+        Err(_) => {}
+    }
+    match net::bridge::lookup_bridge_by_name(ns_id, name) {
+        Ok(b) => {
+            return Ok(Some(SysfsNetIfaceSnapshot {
+                name: b.name,
+                ifindex: b.ifindex,
+                mtu: b.mtu,
+                flags: b.flags,
+                mac: b.mac.0,
+                arphrd: net::packet_sock::ARPHRD_ETHER,
+                up: (b.flags & net::IFF_UP) != 0,
+            }));
+        }
+        Err(net::bridge::BridgeError::NoMemory) => return Err(()),
+        Err(_) => {}
+    }
+    match net::tuntap::lookup_tuntap_by_name(ns_id, name) {
+        Ok(t) => {
+            let (arphrd, mac) = match t.mode {
+                net::tuntap::TunTapMode::Tap => (net::packet_sock::ARPHRD_ETHER, t.mac.0),
+                net::tuntap::TunTapMode::Tun => (net::packet_sock::ARPHRD_NONE, [0u8; 6]),
+            };
+            return Ok(Some(SysfsNetIfaceSnapshot {
+                name: t.name,
+                ifindex: t.ifindex,
+                mtu: t.mtu,
+                flags: t.flags,
+                mac,
+                arphrd,
+                up: (t.flags & net::IFF_UP) != 0,
+            }));
+        }
+        Err(net::tuntap::TunTapError::NoMemory) => return Err(()),
+        Err(_) => {}
+    }
+    Ok(None)
+}
+
+/// Look up a single network interface by name in the current task's network namespace.
+pub fn lookup_current_netns_sysfs_iface(name: &str) -> Result<Option<SysfsNetIfaceSnapshot>, ()> {
+    let ns = current_or_root_net_ns();
+    lookup_netns_sysfs_iface(&ns, name)
+}
+
 // ============================================================================
 // Network Namespace File Descriptor (for sys_setns)
 // ============================================================================

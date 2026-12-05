@@ -235,8 +235,14 @@ pub(super) fn sys_fcntl(
     const F_SETFD: i32 = 2;
     const F_GETFL: i32 = 3;
     const F_SETFL: i32 = 4;
+    const F_GETLK: i32 = 5;
+    const F_SETLK: i32 = 6;
+    const F_SETLKW: i32 = 7;
     const F_SETOWN: i32 = 8;
     const F_GETOWN: i32 = 9;
+    const F_OFD_GETLK: i32 = 36;
+    const F_OFD_SETLK: i32 = 37;
+    const F_OFD_SETLKW: i32 = 38;
     const F_DUPFD_CLOEXEC: i32 = 1030;
     const F_ADD_SEALS: i32 = 1033;
     const F_GET_SEALS: i32 = 1034;
@@ -360,6 +366,25 @@ pub(super) fn sys_fcntl(
             descriptor.set_status_flags(arg as u32)?;
             Ok(0)
         }),
+
+        F_GETLK | F_SETLK | F_SETLKW | F_OFD_GETLK | F_OFD_SETLK | F_OFD_SETLKW => {
+            if fd < 0 {
+                return Err(SyscallError::EBADF);
+            }
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let cb = get_vfs_posix_lock_callbacks().ok_or(SyscallError::ENOSYS)?;
+            let mut raw = [0u8; 32];
+            crate::usercopy::copy_from_user_safe(&mut raw, arg as *const u8)
+                .map_err(|_| SyscallError::EFAULT)?;
+            let write_back = (cb.fcntl_lock)(fd, cmd, &mut raw)?;
+            if write_back {
+                crate::usercopy::copy_to_user_safe(arg as *mut u8, &raw)
+                    .map_err(|_| SyscallError::EFAULT)?;
+            }
+            Ok(0)
+        }
 
         F_SETOWN => {
             let pid = current_pid().ok_or(SyscallError::ESRCH)?;
@@ -4118,17 +4143,18 @@ pub(super) fn sys_dup2(oldfd: i32, newfd: i32, entry_proc: Option<&ProcessArc>) 
         if let Some(cid) = cid {
             proc.capability_increment_refcount(cid);
         }
+        let tgid = proc.tgid;
         let detach = if epoll_active {
             displaced.as_ref().and_then(|d| {
                 let arm = d.poll_arm();
                 let wk = arm.wait_key()?;
                 let write_end = arm.is_write_end();
-                (!proc.has_fd_with_wait_key(wk, write_end)).then_some((proc.tgid, wk, write_end))
+                (!proc.has_fd_with_wait_key(wk, write_end)).then_some((tgid, wk, write_end))
             })
         } else {
             None
         };
-        Ok((displaced, detach))
+        Ok((displaced, detach, tgid))
     };
     let outcome = if let Some(proc_arc) = entry_proc {
         dup2_in_proc(proc_arc)
@@ -4137,9 +4163,12 @@ pub(super) fn sys_dup2(oldfd: i32, newfd: i32, entry_proc: Option<&ProcessArc>) 
         crate::process::with_process_ref(pid, dup2_in_proc).ok_or(SyscallError::ESRCH)?
     };
     drop(rejected_fd);
-    let (old_fd_entry, detach_info) = outcome?;
+    let (old_fd_entry, detach_info, owner_tgid) = outcome?;
     if let Some((tgid, wk, write_end)) = detach_info {
         crate::epoll::detach_watches_for_closed_fd(tgid, wk, write_end);
+    }
+    if let Some(ref displaced) = old_fd_entry {
+        release_posix_locks_for_closed_fd(owner_tgid, displaced);
     }
     drop(old_fd_entry);
 
@@ -4202,17 +4231,18 @@ pub(super) fn sys_dup3(
             proc.capability_increment_refcount(cid);
         }
 
+        let tgid = proc.tgid;
         let detach = if epoll_active {
             removed.as_ref().and_then(|d| {
                 let arm = d.poll_arm();
                 let wk = arm.wait_key()?;
                 let write_end = arm.is_write_end();
-                (!proc.has_fd_with_wait_key(wk, write_end)).then_some((proc.tgid, wk, write_end))
+                (!proc.has_fd_with_wait_key(wk, write_end)).then_some((tgid, wk, write_end))
             })
         } else {
             None
         };
-        Ok((removed, detach))
+        Ok((removed, detach, tgid))
     };
     let outcome = if let Some(proc_arc) = entry_proc {
         dup3_in_proc(proc_arc)
@@ -4221,9 +4251,12 @@ pub(super) fn sys_dup3(
         crate::process::with_process_ref(pid, dup3_in_proc).ok_or(SyscallError::ESRCH)?
     };
     drop(rejected_fd);
-    let (old_fd_entry, detach_info) = outcome?;
+    let (old_fd_entry, detach_info, owner_tgid) = outcome?;
     if let Some((tgid, wk, write_end)) = detach_info {
         crate::epoll::detach_watches_for_closed_fd(tgid, wk, write_end);
+    }
+    if let Some(ref displaced) = old_fd_entry {
+        release_posix_locks_for_closed_fd(owner_tgid, displaced);
     }
     drop(old_fd_entry);
 
@@ -4360,6 +4393,7 @@ pub(super) fn sys_close_range(first: u32, last: u32, flags: u32) -> SyscallResul
                 if let Some((wk, write_end)) = detach {
                     crate::epoll::detach_watches_for_closed_fd(tgid, wk, write_end);
                 }
+                release_posix_locks_for_closed_fd(tgid, &desc);
                 drop(desc);
             }
         }
@@ -5667,6 +5701,7 @@ pub(super) fn sys_readahead_fast_on_cpu(
 /// instances are active, operating directly on `files_ptr` and `cap_ptr`.
 #[inline(never)]
 pub(super) fn sys_close_range_fast_on_cpu(
+    tgid: ProcessId,
     first: u32,
     last: u32,
     flags: u32,
@@ -5696,9 +5731,14 @@ pub(super) fn sys_close_range_fast_on_cpu(
                 files.remove_fd_range_no_cap_fast(lo, hi, &mut removed)
             })
         };
+        let posix_locks_active = has_active_posix_locks();
         for slot in removed.iter_mut().take(count) {
             // SAFETY: `remove_fd_range_no_cap_fast` initialized `removed[..count]`.
-            unsafe { slot.assume_init_drop() };
+            let desc = unsafe { slot.assume_init_read() };
+            if posix_locks_active {
+                release_posix_locks_for_closed_fd(tgid, &desc);
+            }
+            drop(desc);
         }
         let Some(next_fd) = resume_fd else {
             return Some(Ok(0));
@@ -5719,8 +5759,14 @@ pub(super) fn sys_close_range_fast_on_cpu(
                 },
             );
         }
+        let posix_locks_active = has_active_posix_locks();
         for slot in cap_removed.iter_mut().take(cap_count) {
-            drop(slot.take());
+            if let Some(desc) = slot.take() {
+                if posix_locks_active {
+                    release_posix_locks_for_closed_fd(tgid, &desc);
+                }
+                drop(desc);
+            }
         }
         return Some(Ok(0));
     }
@@ -5736,8 +5782,14 @@ pub(super) fn sys_close_range_fast_on_cpu(
             }
         });
     }
+    let posix_locks_active = has_active_posix_locks();
     for slot in removed.iter_mut().take(count) {
-        drop(slot.take());
+        if let Some(desc) = slot.take() {
+            if posix_locks_active {
+                release_posix_locks_for_closed_fd(tgid, &desc);
+            }
+            drop(desc);
+        }
     }
     Some(Ok(0))
 }
@@ -6955,6 +7007,7 @@ pub(super) fn sys_close_fast_on_cpu(
         if let Some(res) = no_cap {
             return match res {
                 Ok(removed) => {
+                    release_posix_locks_for_closed_fd(tgid, &removed);
                     drop(removed);
                     Some(Ok(0))
                 }
@@ -6993,6 +7046,7 @@ pub(super) fn sys_close_fast_on_cpu(
                 if let Some((wk, write_end)) = detach_info {
                     crate::epoll::detach_watches_for_closed_fd(tgid, wk, write_end);
                 }
+                release_posix_locks_for_closed_fd(tgid, &removed);
                 drop(removed);
                 Some(Ok(0))
             }
@@ -7003,13 +7057,13 @@ pub(super) fn sys_close_fast_on_cpu(
         let Some(removed) = proc.remove_fd(fd) else {
             return Err(SyscallError::EBADF);
         };
+        let owner_tgid = proc.tgid;
         let detach = if epoll_active {
-            let tgid = proc.tgid;
             let arm = removed.poll_arm();
             if let Some(wk) = arm.wait_key() {
                 let write_end = arm.is_write_end();
                 if !proc.has_fd_with_wait_key(wk, write_end) {
-                    Some((tgid, wk, write_end))
+                    Some((owner_tgid, wk, write_end))
                 } else {
                     None
                 }
@@ -7019,13 +7073,14 @@ pub(super) fn sys_close_fast_on_cpu(
         } else {
             None
         };
-        Ok((removed, detach))
+        Ok((removed, detach, owner_tgid))
     })?;
     match outcome {
-        Ok((removed, detach_info)) => {
+        Ok((removed, detach_info, owner_tgid)) => {
             if let Some((tgid, wk, write_end)) = detach_info {
                 crate::epoll::detach_watches_for_closed_fd(tgid, wk, write_end);
             }
+            release_posix_locks_for_closed_fd(owner_tgid, &removed);
             drop(removed);
             Some(Ok(0))
         }
@@ -7155,7 +7210,7 @@ pub(super) fn sys_dup_target_fast_on_cpu(
     }
     let cloexec = is_dup3 && (flags & O_CLOEXEC) != 0;
     let epoll_active = crate::epoll::has_active_watches();
-    if !epoll_active && files_ptr != 0 {
+    if !epoll_active && !has_active_posix_locks() && files_ptr != 0 {
         let limit = (rlim_nofile_cur.min(crate::process::MAX_FD as u32)) as i32;
         let mut rejected_fd: Option<crate::process::FileDescriptor> = None;
         let no_cap_res = unsafe {
@@ -7216,23 +7271,27 @@ pub(super) fn sys_dup_target_fast_on_cpu(
         if let Some(cid) = cid {
             proc.capability_increment_refcount(cid);
         }
+        let owner_tgid = proc.tgid;
         let detach = if epoll_active {
             displaced.as_ref().and_then(|d| {
                 let arm = d.poll_arm();
                 let wk = arm.wait_key()?;
                 let write_end = arm.is_write_end();
-                (!proc.has_fd_with_wait_key(wk, write_end)).then_some((proc.tgid, wk, write_end))
+                (!proc.has_fd_with_wait_key(wk, write_end)).then_some((owner_tgid, wk, write_end))
             })
         } else {
             None
         };
-        Ok((displaced, detach))
+        Ok((displaced, detach, owner_tgid))
     })?;
     drop(rejected_fd);
     match outcome {
-        Ok((old_fd_entry, detach_info)) => {
+        Ok((old_fd_entry, detach_info, owner_tgid)) => {
             if let Some((tgid, wk, write_end)) = detach_info {
                 crate::epoll::detach_watches_for_closed_fd(tgid, wk, write_end);
+            }
+            if let Some(ref displaced) = old_fd_entry {
+                release_posix_locks_for_closed_fd(owner_tgid, displaced);
             }
             drop(old_fd_entry);
             Some(Ok(newfd as usize))

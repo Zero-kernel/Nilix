@@ -2025,6 +2025,10 @@ pub(super) fn is_restartable_syscall(syscall_num: u64, args: &[u64; 6]) -> bool 
             // FUTEX_WAIT (0) or FUTEX_WAIT_BITSET (9) with NULL timeout only.
             (op == 0 || op == 9) && timeout_ptr == 0
         }
+        st::SYS_FCNTL => {
+            // F_SETLKW (7) and F_OFD_SETLKW (38) are SA_RESTART-restartable per Linux signal(7).
+            matches!(args[1] as i32, 7 | 38)
+        }
         _ => false,
     }
 }

@@ -383,7 +383,8 @@ pub(crate) fn fs_error_to_syscall(err: FsError) -> SyscallError {
         FsError::NotEmpty => SyscallError::ENOTEMPTY,
         FsError::Busy => SyscallError::EBUSY,
         FsError::ReadOnly => SyscallError::EROFS,
-        FsError::NoSpace | FsError::NoMem => SyscallError::ENOMEM,
+        FsError::NoSpace => SyscallError::ENOSPC,
+        FsError::NoMem => SyscallError::ENOMEM,
         FsError::Io => SyscallError::EIO,
         FsError::NameTooLong => SyscallError::ENAMETOOLONG,
         FsError::Invalid | FsError::Seek => SyscallError::EINVAL,
@@ -477,10 +478,16 @@ fn prepare_syscall_memfd(
     let op_ctx = crate::context::OperationContext::current_using(Some(authorization))
         .map_err(fs_error_to_syscall)?;
     let (uid, gid) = (op_ctx.uid, op_ctx.gid);
-    let fs = get_or_init_memfd_ramfs().map_err(fs_error_to_syscall)?;
+    let fs = get_or_init_memfd_ramfs().map_err(|err| match err {
+        FsError::NoSpace => SyscallError::ENOMEM,
+        other => fs_error_to_syscall(other),
+    })?;
     let inode = fs
         .create_memfd_inode(allow_sealing, noexec_seal, uid, gid)
-        .map_err(fs_error_to_syscall)?;
+        .map_err(|err| match err {
+            FsError::NoSpace => SyscallError::ENOMEM,
+            other => fs_error_to_syscall(other),
+        })?;
     let prepared_handle = PreparedFileHandle::try_new()
         .map_err(fs_error_to_syscall)?
         .bind_filesystem(fs as Arc<dyn FileSystem>);
@@ -962,6 +969,14 @@ pub fn register_syscall_callbacks() {
     kernel_core::register_vfs_pread_callback(vfs_pread_callback); // proper fix
     kernel_core::register_vfs_pwrite_callback(vfs_pwrite_callback); // proper fix
     kernel_core::syscall::register_vfs_flock_callback(vfs_flock_callback);
+    kernel_core::syscall::register_vfs_posix_lock_callbacks(
+        kernel_core::syscall::VfsPosixLockCallbacks {
+            fcntl_lock: vfs_fcntl_lock_callback,
+            has_active_process_locks: crate::posix_lock::has_active_process_locks,
+            release_process_inode: crate::posix_lock::release_process_inode,
+            release_process_all: crate::posix_lock::release_process_all,
+        },
+    );
     kernel_core::syscall::register_vfs_fallocate_callback(vfs_fallocate_callback);
     kernel_core::syscall::register_vfs_symlink_callback(vfs_symlink_callback);
     kernel_core::syscall::register_vfs_readlink_callback(vfs_readlink_callback);
@@ -2201,6 +2216,164 @@ fn vfs_flock_callback(fd: i32, operation: i32) -> Result<(), SyscallError> {
         ino: stat.ino,
     };
     crate::flock::apply_flock(key, owner_id, operation)
+}
+
+/// POSIX (`F_GETLK`/`F_SETLK`/`F_SETLKW`) and OFD
+/// (`F_OFD_GETLK`/`F_OFD_SETLK`/`F_OFD_SETLKW`) byte-range advisory lock callback.
+///
+/// Returns `Ok(true)` when `raw` was updated and must be copied back to userspace
+/// (`F_GETLK` / `F_OFD_GETLK`), or `Ok(false)` for lock-mutation commands.
+fn vfs_fcntl_lock_callback(fd: i32, cmd: i32, raw: &mut [u8; 32]) -> Result<bool, SyscallError> {
+    if fd < 0 {
+        return Err(SyscallError::EBADF);
+    }
+    let (is_ofd, is_get, blocking) = match cmd {
+        crate::posix_lock::F_GETLK => (false, true, false),
+        crate::posix_lock::F_SETLK => (false, false, false),
+        crate::posix_lock::F_SETLKW => (false, false, true),
+        crate::posix_lock::F_OFD_GETLK => (true, true, false),
+        crate::posix_lock::F_OFD_SETLK => (true, false, false),
+        crate::posix_lock::F_OFD_SETLKW => (true, false, true),
+        _ => return Err(SyscallError::EINVAL),
+    };
+
+    let mut fl = crate::posix_lock::PosixFlock::from_bytes(raw);
+    let pid = kernel_core::current_pid().ok_or(SyscallError::ESRCH)?;
+    let (maybe_file, tgid, caller_pid_ns) = kernel_core::process::with_process_ref(
+        pid,
+        |process| -> Result<
+            (
+                Option<FileHandle>,
+                usize,
+                Option<kernel_core::PidNamespaceArc>,
+            ),
+            SyscallError,
+        > {
+            let proc = process.lock();
+            let handle = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+            let file = handle.as_any().downcast_ref::<FileHandle>().cloned();
+            let pns = kernel_core::owning_namespace(&proc.pid_ns_chain);
+            Ok((file, proc.tgid, pns))
+        },
+    )
+    .ok_or(SyscallError::ESRCH)??;
+
+    let Some(file) = maybe_file else {
+        // Non-VFS descriptors (pipes, sockets, eventfd, etc.) do not support byte-range locks.
+        return Err(SyscallError::EINVAL);
+    };
+    if file.flags().is_path() {
+        return Err(SyscallError::EBADF);
+    }
+
+    if is_ofd && fl.l_pid != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+
+    let desired = match fl.l_type {
+        crate::posix_lock::F_RDLCK => Some(crate::posix_lock::RangeLockKind::Read),
+        crate::posix_lock::F_WRLCK => Some(crate::posix_lock::RangeLockKind::Write),
+        crate::posix_lock::F_UNLCK => {
+            if is_get {
+                return Err(SyscallError::EINVAL);
+            }
+            None
+        }
+        _ => return Err(SyscallError::EINVAL),
+    };
+    if !is_get {
+        match desired {
+            Some(crate::posix_lock::RangeLockKind::Read) if !file.flags().is_readable() => {
+                return Err(SyscallError::EBADF);
+            }
+            Some(crate::posix_lock::RangeLockKind::Write) if !file.flags().is_writable() => {
+                return Err(SyscallError::EBADF);
+            }
+            _ => {}
+        }
+    }
+
+    // Call FileHandle::stat() so LSM file_permission runs and SEEK_END sees live size.
+    let stat = file.stat()?;
+    let current_offset = *file.offset.lock();
+    let (start, end) = crate::posix_lock::normalize_byte_range(
+        fl.l_whence,
+        fl.l_start,
+        fl.l_len,
+        current_offset,
+        stat.size,
+    )?;
+
+    let key = crate::posix_lock::LockKey {
+        fs_id: file.inode.fs_id(),
+        ino: file.inode.ino(),
+    };
+
+    let owner = if is_ofd {
+        if desired.is_none() {
+            let existing = file.offset.flock_owner_id();
+            if existing == 0 {
+                return Ok(false);
+            }
+            crate::posix_lock::LockOwner::Ofd(existing)
+        } else if is_get {
+            // Query without allocating an OFD owner ID if this description has never locked.
+            crate::posix_lock::LockOwner::Ofd(file.offset.flock_owner_id())
+        } else {
+            crate::posix_lock::LockOwner::Ofd(file.offset.get_or_init_flock_owner_id()?)
+        }
+    } else {
+        crate::posix_lock::LockOwner::Process(tgid as u64)
+    };
+
+    if is_get {
+        let kind = desired.expect("validated non-unlock for F_GETLK");
+        if let Some(conflict) = crate::posix_lock::query_conflict(key, owner, kind, start, end) {
+            fl.l_type = conflict.kind.to_l_type();
+            fl.l_whence = crate::posix_lock::SEEK_SET;
+            fl.l_start = conflict.start as i64;
+            fl.l_len = if conflict.end == crate::posix_lock::OFFSET_MAX {
+                0
+            } else {
+                (conflict.end - conflict.start + 1) as i64
+            };
+            fl.l_pid = match conflict.owner {
+                crate::posix_lock::LockOwner::Ofd(_) => -1,
+                crate::posix_lock::LockOwner::Process(holder_tgid) => {
+                    match caller_pid_ns.as_ref() {
+                        Some(ns) => kernel_core::pid_in_namespace(ns, holder_tgid as usize)
+                            .unwrap_or(0) as i32,
+                        None => holder_tgid as i32,
+                    }
+                }
+            };
+        } else {
+            fl.l_type = crate::posix_lock::F_UNLCK;
+        }
+        *raw = fl.to_bytes();
+        Ok(true)
+    } else {
+        crate::posix_lock::apply_lock(key, owner, desired, start, end, blocking)?;
+        // Guard against a concurrent `close(fd)` / `dup2` in another thread racing
+        // with lock acquisition (matching Linux `fs/locks.c: fcntl_setlk`): if `fd`
+        // no longer refers to the same open file description, immediately drop this
+        // process's POSIX locks on the inode strictly outside the Process lock.
+        if !is_ofd && desired.is_some() {
+            let still_same_open_file = kernel_core::process::with_process_ref(pid, |process| {
+                let proc = process.lock();
+                proc.get_fd(fd).is_some_and(|h| {
+                    h.as_any().downcast_ref::<FileHandle>().is_some_and(|cur| {
+                        crate::traits::SharedFileOffset::ptr_eq(&cur.offset, &file.offset)
+                    })
+                })
+            })
+            .unwrap_or(false);
+            if !still_same_open_file {
+                crate::posix_lock::release_process_inode(tgid as u64, key.fs_id, key.ino);
+            }
+        }
+        Ok(false)
+    }
 }
 
 /// Linux `fallocate(2)` callback (syscall 285).
