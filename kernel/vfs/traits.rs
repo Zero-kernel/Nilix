@@ -41,6 +41,26 @@ pub trait FileSystem: Send + Sync {
         false
     }
 
+    /// Whether this filesystem can serve as an OverlayFS `upperdir`/`workdir`
+    /// (requires native `0:0` character-device whiteouts, atomic rename, and
+    /// extended attribute storage).
+    fn supports_overlay_upper(&self) -> bool {
+        false
+    }
+
+    /// Whether this filesystem is inherently read-only regardless of mount flags
+    /// (for example, a lower-only OverlayFS mount with no `upperdir`).
+    /// `MS_REMOUNT` refuses to clear `MS_RDONLY` on inherently read-only filesystems.
+    fn is_inherently_readonly(&self) -> bool {
+        false
+    }
+
+    /// Nesting depth if this filesystem is an OverlayFS mount (`0` for non-overlay
+    /// filesystems, `1..=MAX_OVERLAY_STACK_DEPTH` for stacked overlays).
+    fn overlay_stack_depth(&self) -> u8 {
+        0
+    }
+
     /// Get root inode
     fn root_inode(&self) -> Arc<dyn Inode>;
 
@@ -201,7 +221,8 @@ pub trait FileSystem: Send + Sync {
             "proc" => 0x9fa0_i64,                 // PROC_SUPER_MAGIC
             "cgroup2" => 0x6367_7270_i64,         // CGROUP2_SUPER_MAGIC
             "ext2" => 0xef53_i64,                 // EXT2_SUPER_MAGIC
-            _ => 0x5a45_524f_i64,                 // "ZERO" fallback magic
+            "overlay" => crate::overlayfs::OVERLAYFS_SUPER_MAGIC,
+            _ => 0x5a45_524f_i64, // "ZERO" fallback magic
         };
         let id = self.fs_id();
         Ok(FsStat {
