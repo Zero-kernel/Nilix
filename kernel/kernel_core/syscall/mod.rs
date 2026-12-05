@@ -4488,7 +4488,7 @@ fn try_dispatch_tier1_leaf(
                 arg2 as *mut ITimerVal,
             )
         }
-        128 if arg2 != 0 => {
+        128 if arg2 != 0 && (arg3 as usize) == LINUX_KERNEL_SIGSET_SIZE && arg0 != 0 => {
             let mut ts = [0u8; 16];
             if crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut ts, arg2 as *const u8)
                 .is_err()
@@ -4501,11 +4501,7 @@ fn try_dispatch_tier1_leaf(
                     let sigsetsize = arg3 as usize;
                     let uthese = arg0 as *const u8;
                     let uinfo = arg1 as *mut u8;
-                    if sigsetsize != LINUX_KERNEL_SIGSET_SIZE {
-                        Err(SyscallError::EINVAL)
-                    } else if uthese.is_null() {
-                        Err(SyscallError::EFAULT)
-                    } else if !uinfo.is_null() && validate_user_ptr_mut(uinfo, 128).is_err() {
+                    if !uinfo.is_null() && validate_user_ptr_mut(uinfo, 128).is_err() {
                         Err(SyscallError::EFAULT)
                     } else {
                         let mut mask_bytes = [0u8; LINUX_KERNEL_SIGSET_SIZE];

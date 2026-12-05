@@ -1506,9 +1506,11 @@ impl ElfDataFrameBatch {
         {
             if self.pos == self.len {
                 let want = remaining_hint.clamp(1, self.frames.len());
-                let got = mm::buddy_allocator::alloc_physical_pages_batch(&mut self.frames[..want]);
+                let got = mm::buddy_allocator::alloc_physical_pages_batch_best_effort(
+                    &mut self.frames[..want],
+                );
                 if got == 0 {
-                    return None;
+                    return mm::buddy_allocator::alloc_physical_pages(1);
                 }
                 self.pos = 0;
                 self.len = got;

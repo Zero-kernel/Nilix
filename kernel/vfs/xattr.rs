@@ -398,6 +398,7 @@ mod tests {
 
     #[test]
     fn xattr_store_crud_flags_and_trusted_filter() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
         let fs_id = 0xfeed_0001;
         let ino = 42;
         purge_inode_xattrs(fs_id, ino);
