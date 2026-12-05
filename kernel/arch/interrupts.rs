@@ -952,6 +952,43 @@ define_idt_stub_no_err!(tlb_shootdown_ipi_stub, tlb_shootdown_ipi_handler);
 define_idt_stub_no_err!(panic_ipi_stub, panic_ipi_handler);
 define_idt_stub_no_err!(spurious_interrupt_stub, spurious_interrupt_handler);
 
+// PCI MSI / MSI-X vectors (0x40..0x50): 16 SWAPGS+KPTI-safe naked stubs with
+// SMAP restoration (`clac_if_smap`), IRQ context tracking, and FPU save/restore.
+macro_rules! define_msi_irq_entry {
+    ($stub:ident, $body:ident, $slot:expr) => {
+        extern "C" fn $body(_frame: &mut InterruptStackFrameValue) {
+            clac_if_smap();
+            current_cpu().irq_enter();
+            unsafe {
+                irq_save_fpu();
+            }
+            crate::msi::dispatch_msi_irq($slot);
+            unsafe {
+                irq_restore_fpu();
+            }
+            current_cpu().irq_exit();
+        }
+        define_idt_stub_no_err!($stub, $body);
+    };
+}
+
+define_msi_irq_entry!(msi_irq_0_stub, msi_irq_0_handler, 0);
+define_msi_irq_entry!(msi_irq_1_stub, msi_irq_1_handler, 1);
+define_msi_irq_entry!(msi_irq_2_stub, msi_irq_2_handler, 2);
+define_msi_irq_entry!(msi_irq_3_stub, msi_irq_3_handler, 3);
+define_msi_irq_entry!(msi_irq_4_stub, msi_irq_4_handler, 4);
+define_msi_irq_entry!(msi_irq_5_stub, msi_irq_5_handler, 5);
+define_msi_irq_entry!(msi_irq_6_stub, msi_irq_6_handler, 6);
+define_msi_irq_entry!(msi_irq_7_stub, msi_irq_7_handler, 7);
+define_msi_irq_entry!(msi_irq_8_stub, msi_irq_8_handler, 8);
+define_msi_irq_entry!(msi_irq_9_stub, msi_irq_9_handler, 9);
+define_msi_irq_entry!(msi_irq_10_stub, msi_irq_10_handler, 10);
+define_msi_irq_entry!(msi_irq_11_stub, msi_irq_11_handler, 11);
+define_msi_irq_entry!(msi_irq_12_stub, msi_irq_12_handler, 12);
+define_msi_irq_entry!(msi_irq_13_stub, msi_irq_13_handler, 13);
+define_msi_irq_entry!(msi_irq_14_stub, msi_irq_14_handler, 14);
+define_msi_irq_entry!(msi_irq_15_stub, msi_irq_15_handler, 15);
+
 lazy_static! {
     /// 全局中断描述符表
     static ref IDT: InterruptDescriptorTable = {
@@ -1015,6 +1052,30 @@ lazy_static! {
             idt[0x31].set_handler_addr(x86_64::VirtAddr::new(iommu_probe_irq_stub as u64));
             // IRQ 4: Serial COM1
             idt[36].set_handler_addr(x86_64::VirtAddr::new(serial_interrupt_stub as u64));
+
+            // PCI MSI / MSI-X vectors (0x40..0x50)
+            let msi_stubs: [u64; crate::msi::MSI_VECTOR_COUNT] = [
+                msi_irq_0_stub as u64,
+                msi_irq_1_stub as u64,
+                msi_irq_2_stub as u64,
+                msi_irq_3_stub as u64,
+                msi_irq_4_stub as u64,
+                msi_irq_5_stub as u64,
+                msi_irq_6_stub as u64,
+                msi_irq_7_stub as u64,
+                msi_irq_8_stub as u64,
+                msi_irq_9_stub as u64,
+                msi_irq_10_stub as u64,
+                msi_irq_11_stub as u64,
+                msi_irq_12_stub as u64,
+                msi_irq_13_stub as u64,
+                msi_irq_14_stub as u64,
+                msi_irq_15_stub as u64,
+            ];
+            for (slot, &stub_addr) in msi_stubs.iter().enumerate() {
+                idt[crate::msi::MSI_VECTOR_BASE + slot as u8]
+                    .set_handler_addr(x86_64::VirtAddr::new(stub_addr));
+            }
 
             // IPI handlers (high vectors)
             idt[ipi::IPI_VECTOR_RESCHEDULE]

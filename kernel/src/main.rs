@@ -1188,15 +1188,40 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         klog_always!("      ! No network devices detected");
     }
 
-    // Phase C: Block Layer and Storage Foundation
+    // Phase C: PCIe ECAM, MSI/MSI-X, and Block Layer
     klog_always!("[7.55/8] Initializing Block Layer...");
+    block::pcie::register_msi_hooks(
+        arch::msi::alloc_msi_vector,
+        arch::msi::free_msi_vector,
+        arch::msi::default_target_lapic_id,
+        arch::msi::msi_irq_count,
+    );
+    if let Some(mcfg_bytes) = arch::smp::find_acpi_table(b"MCFG") {
+        match block::pcie::init_ecam_from_mcfg(mcfg_bytes) {
+            Ok(seg_count) => {
+                klog_always!(
+                    "      ✓ PCIe ECAM initialized from ACPI MCFG ({} segment(s))",
+                    seg_count
+                );
+            }
+            Err(err) => {
+                klog!(
+                    Warn,
+                    "      ! ACPI MCFG invalid ({:?}); using legacy PCI CF8/CFC",
+                    err
+                );
+            }
+        }
+    }
     block::init();
     #[cfg(feature = "block_probe")]
     unsafe {
         block::run_mmio_access_self_test();
     }
-    // Probe for virtio-blk devices and publish them transactionally.
-    if let Some(probed) = block::probe_devices(iommu_required) {
+    // Probe virtio-blk and NVMe sequentially so each device commits or rolls
+    // back its MMIO VA reservation before the next probe acquires HIGH_MMIO_OFFSET.
+    let mut mnt_mounted = false;
+    let publish_block_device = |probed: block::ProbedBlockDevice, mnt_mounted: &mut bool| {
         let name = probed.name();
         let device_for_registration = probed.device();
 
@@ -1240,27 +1265,32 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                     }
                 }
 
-                // Phase C: Try to mount as ext2 filesystem
-                match vfs::Ext2Fs::mount(device) {
-                    Ok(fs) => match vfs::VFS.mount_in_namespace(
-                        &kernel_core::ROOT_MNT_NAMESPACE,
-                        "/mnt",
-                        fs,
-                    ) {
-                        Ok(()) => klog_always!("      ✓ Mounted /dev/{} on /mnt as ext2", name),
+                // Phase C: Try to mount the first ext2-formatted block device on /mnt.
+                if !*mnt_mounted {
+                    match vfs::Ext2Fs::mount(device) {
+                        Ok(fs) => match vfs::VFS.mount_in_namespace(
+                            &kernel_core::ROOT_MNT_NAMESPACE,
+                            "/mnt",
+                            fs,
+                        ) {
+                            Ok(()) => {
+                                *mnt_mounted = true;
+                                klog_always!("      ✓ Mounted /dev/{} on /mnt as ext2", name);
+                            }
+                            Err(e) => klog!(
+                                Warn,
+                                "      ! Registered /dev/{} but failed to mount on /mnt: {:?}",
+                                name,
+                                e
+                            ),
+                        },
                         Err(e) => klog!(
                             Warn,
-                            "      ! Registered /dev/{} but failed to mount on /mnt: {:?}",
+                            "      ! Registered /dev/{} but failed to initialize ext2: {:?}",
                             name,
                             e
                         ),
-                    },
-                    Err(e) => klog!(
-                        Warn,
-                        "      ! Registered /dev/{} but failed to initialize ext2: {:?}",
-                        name,
-                        e
-                    ),
+                    }
                 }
             }
             Err(e) => {
@@ -1280,6 +1310,12 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                 // DMA buffers are freed; otherwise its final Arc is quarantined.
             }
         }
+    };
+    if let Some(probed) = block::probe_devices(iommu_required) {
+        publish_block_device(probed, &mut mnt_mounted);
+    }
+    if let Some(probed) = block::probe_nvme_devices(iommu_required) {
+        publish_block_device(probed, &mut mnt_mounted);
     }
 
     klog_always!("[7.6/8] Initializing audit subsystem...");

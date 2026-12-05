@@ -3000,6 +3000,14 @@ impl VtdUnit {
         Some(table)
     }
 
+    /// True if interrupt remapping was ever configured on this unit or either
+    /// IR/QI entered a poisoned fail-closed state.
+    pub fn has_ir_configured_or_poisoned(&self) -> bool {
+        self.ir_poisoned.load(Ordering::Acquire)
+            || self.qi_poisoned.load(Ordering::Acquire)
+            || self.ir_table.lock().is_some()
+    }
+
     /// Get the number of fault recording registers.
     pub fn num_fault_regs(&self) -> usize {
         // CAP.NFR is zero-based, so add 1
