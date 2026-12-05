@@ -246,6 +246,39 @@ pub enum PipeEndType {
     Write,
 }
 
+/// Thin hosted access to the production ring, including read commit/abort.
+/// This does not model blocking, descriptor lifetime or scheduler wakeups.
+#[cfg(feature = "host_harness")]
+pub struct HostedPipeBuffer(PipeInner);
+#[cfg(feature = "host_harness")]
+impl HostedPipeBuffer {
+    pub fn new(capacity: usize) -> Self {
+        assert!(capacity > 0 && capacity <= 4096);
+        Self(PipeInner::new(capacity).expect("bounded hosted allocation"))
+    }
+    pub fn read(&mut self, dst: &mut [u8]) -> usize {
+        self.0.read(dst)
+    }
+    pub fn write(&mut self, src: &[u8]) -> usize {
+        self.0.write(src)
+    }
+    pub fn peek(&self, dst: &mut [u8]) -> usize {
+        self.0.peek(dst)
+    }
+    pub fn begin(&mut self, dst: &mut [u8]) -> Option<usize> {
+        self.0.begin_read_transaction(dst)
+    }
+    pub fn finish(&mut self, count: usize, committed: bool) {
+        self.0.finish_read_transaction(count, committed);
+    }
+    pub fn available(&self) -> usize {
+        self.0.available()
+    }
+    pub fn space(&self) -> usize {
+        self.0.space()
+    }
+}
+
 /// 共享管道内部状态
 struct PipeInner {
     /// 环形缓冲区

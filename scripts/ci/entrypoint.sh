@@ -155,6 +155,8 @@ case "$group" in
     tools)
         check fuzzer-tests -- cargo test --locked --manifest-path userspace/fuzzer/Cargo.toml --all-targets --target x86_64-unknown-linux-gnu
         check fuzzer-clippy -- cargo clippy --locked --manifest-path userspace/fuzzer/Cargo.toml --all-targets --target x86_64-unknown-linux-gnu -- -D warnings
+        check concurrency-models -- python3 scripts/tools/fuzz_coverage.py --models --output "$out/concurrency-models.json"
+        check fuzz-properties -- python3 scripts/tools/fuzz_coverage.py --output "$out/fuzz-coverage.json"
         check fuzz-features -- cargo check --locked --manifest-path fuzz/Cargo.toml --all-targets --all-features --target x86_64-unknown-linux-gnu
         check executor -- cargo test --locked --manifest-path userspace/nilix-syz-fuzzer/Cargo.toml --all-targets --target x86_64-unknown-linux-gnu
         ;;
@@ -197,6 +199,8 @@ case "$group" in
         smp_32
         ;;
     musl)
+        gate ipc-linux-build -- cc -std=c11 -O2 -Wall -Wextra -Werror -pthread -DNILIX_IPC_PROBE_STANDALONE userspace/ipc_lifetime_probe.c -o "$out/ipc-linux.bin"
+        check ipc-linux -- python3 scripts/gates/conformance/ipc_reference.py "$out/ipc-linux.bin"
         gate build -- make build-musl-test
         for cpus in 1 4; do
             check_guest "musl-$cpus" -- env MUSL_CHECK_CPUS="$cpus" MUSL_CHECK_TIMEOUT=900 \

@@ -2793,20 +2793,26 @@ fn tlb_targeted_ap_worker() {
         }
     });
 
-    // Prime TLB with initial mapping (VA_PROBE -> F1).
-    let prime_val = unsafe { core::ptr::read_volatile(VA_PROBE as *const u64) };
-    AP_READ_PRIME.store(prime_val, Ordering::Release);
-    PHASE.store(2, Ordering::Release);
+    // Keep timer/IRQ entry and its CR3/TLB side effects outside the negative
+    // control window. Interrupts must be restored BEFORE Phase B, whose real
+    // shootdown IPI is the behavior under test. without_interrupts also restores
+    // IF on the abort path; the BSP bounds the handshake and publishes 99.
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        // Prime TLB with initial mapping (VA_PROBE -> F1).
+        let prime_val = unsafe { core::ptr::read_volatile(VA_PROBE as *const u64) };
+        AP_READ_PRIME.store(prime_val, Ordering::Release);
+        PHASE.store(2, Ordering::Release);
 
-    // Wait for Phase 3 (negative control read without shootdown) or abort (99).
-    while PHASE.load(Ordering::Acquire) < 3 {
-        spin_loop();
-    }
-    if PHASE.load(Ordering::Acquire) == 3 {
-        let neg_val = unsafe { core::ptr::read_volatile(VA_PROBE as *const u64) };
-        AP_READ_NEG.store(neg_val, Ordering::Release);
-        PHASE.store(4, Ordering::Release);
-    }
+        // Wait for Phase 3 (negative control read without shootdown) or abort (99).
+        while PHASE.load(Ordering::Acquire) < 3 {
+            spin_loop();
+        }
+        if PHASE.load(Ordering::Acquire) == 3 {
+            let neg_val = unsafe { core::ptr::read_volatile(VA_PROBE as *const u64) };
+            AP_READ_NEG.store(neg_val, Ordering::Release);
+            PHASE.store(4, Ordering::Release);
+        }
+    });
 
     // Wait for Phase 5 (positive control read after targeted shootdown IPI) or abort (99).
     while PHASE.load(Ordering::Acquire) < 5 {

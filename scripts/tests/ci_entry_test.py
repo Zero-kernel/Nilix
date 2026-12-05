@@ -70,7 +70,7 @@ raise SystemExit(int(os.environ.get('FAIL_REPORT', '0')))
     def test_build_failure_prevents_guest_launch_but_keeps_report(self):
         status, events = self.run_group('musl', FAIL_GATE='build')
         self.assertEqual(status, 7)
-        self.assertEqual(events, ['build', 'report'])
+        self.assertEqual(events, ['ipc-linux-build', 'ipc-linux', 'build', 'report'])
 
     def test_report_failure_cannot_silently_complete_the_group(self):
         status, events = self.run_group('quality', FAIL_REPORT='1')

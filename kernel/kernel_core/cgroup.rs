@@ -1250,6 +1250,27 @@ impl CgroupStats {
     }
 }
 
+/// Isolated production pids accounting for hosted state-machine/concurrency tests.
+#[cfg(feature = "host_harness")]
+pub struct HostedPidAdmission(CgroupStats);
+#[cfg(feature = "host_harness")]
+impl HostedPidAdmission {
+    pub fn new(initial: u64) -> Self {
+        let stats = CgroupStats::new();
+        stats.pids_current.store(initial, Ordering::SeqCst);
+        Self(stats)
+    }
+    pub fn admit(&self, limit: Option<u64>) -> bool {
+        try_increment_pids(&self.0, limit).is_ok()
+    }
+    pub fn release(&self) {
+        self.0.decrement_pids();
+    }
+    pub fn count(&self) -> u64 {
+        self.0.pids_current.load(Ordering::SeqCst)
+    }
+}
+
 fn try_increment_pids(stats: &CgroupStats, limit: Option<u64>) -> Result<(), ()> {
     stats
         .pids_current

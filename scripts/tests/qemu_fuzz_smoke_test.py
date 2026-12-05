@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Synthetic evidence fixtures; these tests do not execute a guest."""
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -21,6 +22,10 @@ class GuestEvidenceTests(unittest.TestCase):
                 f"NILIX_SYZ_V2_BEGIN {identity}\n"
                 f"NILIX_SYZ_V2_PASS {identity} slots={slots} tag={'c' * 64}\n"
             )
+            (run / "authenticated-returns.json").write_text(json.dumps({
+                "sequence": f"{index:016x}", "run": "a" * 32, "program": "b" * 64,
+                "returns": [42, 42] if index == 0 else [0],
+            }))
             (run / "syz-result.host.bin").write_bytes(b"synthetic fixture")
             (run / "syz-disk.img").write_bytes(b"synthetic disk fixture")
             disk_hash = sha256(run / "syz-disk.img")
@@ -31,6 +36,28 @@ class GuestEvidenceTests(unittest.TestCase):
             else:
                 self.output += f"QEMU-FUZZ-ZERO-SMOKE PASS name={name} occupied=0\n"
         self.output += "QEMU-FUZZ-SMOKE PASS seeds=3\n"
+
+    def test_coverage_success_does_not_hide_wrong_syscall_results(self):
+        for index, values in [(0, [42, 43]), (0, [0, 0]), (0, [42]),
+                              (0, [True, True]), (1, [-14]), (2, [1])]:
+            path = self.root / f"nilix-syz-v2-{index}/authenticated-returns.json"
+            original = path.read_text()
+            receipt = json.loads(original)
+            receipt["returns"] = values
+            path.write_text(json.dumps(receipt))
+            try:
+                with self.subTest(index=index, values=values), self.assertRaises(RuntimeError):
+                    check_guest_evidence(self.root, self.output)
+            finally:
+                path.write_text(original)
+
+    def test_semantic_receipt_must_match_authenticated_run(self):
+        path = self.root / "nilix-syz-v2-0/authenticated-returns.json"
+        receipt = json.loads(path.read_text())
+        receipt["run"] = "d" * 32
+        path.write_text(json.dumps(receipt))
+        with self.assertRaises(RuntimeError):
+            check_guest_evidence(self.root, self.output)
 
     def test_complete_fixture(self):
         check_guest_evidence(self.root, self.output)
