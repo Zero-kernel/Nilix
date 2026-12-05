@@ -4828,6 +4828,8 @@ impl Vfs {
                     .checked_add(1)
                     .ok_or(FsError::Again)?;
                 if change_root {
+                    let is_ns_root = view.root_path().is_ok_and(|ns_root| current.same(&ns_root));
+                    replacement.chrooted = !is_ns_root;
                     replacement.root = Some(handle.clone());
                     if !path::is_beneath(
                         &path::handle_path(&context.fs.cwd, &view)?,
@@ -4908,6 +4910,8 @@ impl Vfs {
                 .checked_add(1)
                 .ok_or(FsError::Again)?;
             if change_root {
+                let is_ns_root = view.root_path().is_ok_and(|ns_root| current.same(&ns_root));
+                replacement.chrooted = !is_ns_root;
                 replacement.root = Some(handle.clone());
                 if !path::is_beneath(
                     &path::handle_path(&context.fs.cwd, &view)?,
@@ -8410,6 +8414,7 @@ impl Vfs {
                 root: Some(transfer(&root, root_in_source, &state.root)?),
                 cwd: Some(transfer(&cwd, cwd_in_source, &state.cwd)?),
                 generation: state.generation.checked_add(1).ok_or(FsError::Again)?,
+                chrooted: state.chrooted,
             }
         };
         let bytes = mm::allocation_charge_bytes(
@@ -8556,6 +8561,7 @@ mod tests {
                 root: Some(root.directory_handle().unwrap()),
                 cwd: Some(cwd.directory_handle().unwrap()),
                 generation: 0,
+                chrooted: false,
             },
         );
         context.uid = uid;
@@ -9472,6 +9478,7 @@ mod tests {
                 root: None,
                 cwd: None,
                 generation: 0,
+                chrooted: false,
             });
         assert!(matches!(
             OperationContext::from_process(pid, process, Some(&authorization)),
@@ -10559,6 +10566,7 @@ mod tests {
                 root: cwd_ctx.fs.root.clone(),
                 cwd: Some(next_cwd),
                 generation: cwd_ctx.fs.generation,
+                chrooted: cwd_ctx.fs.chrooted,
             };
             cwd_ctx = OperationContext::trusted(ROOT_MNT_NAMESPACE.clone(), next_fs);
         }

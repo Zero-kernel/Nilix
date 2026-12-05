@@ -1554,6 +1554,8 @@ pub(super) fn sys_listns(
     flags: u32,
 ) -> SyscallResult {
     const CLONE_NEWNS_U32: u32 = 0x0002_0000;
+    const CLONE_NEWCGROUP_U32: u32 = 0x0200_0000;
+    const CLONE_NEWUTS_U32: u32 = 0x0400_0000;
     const CLONE_NEWIPC_U32: u32 = 0x0800_0000;
     const CLONE_NEWUSER_U32: u32 = 0x1000_0000;
     const CLONE_NEWPID_U32: u32 = 0x2000_0000;
@@ -1575,19 +1577,49 @@ pub(super) fn sys_listns(
         return Err(SyscallError::EINVAL);
     }
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let candidates = crate::process::with_process_ref(pid, |process| {
+    let (user_ns_ino, candidates) = crate::process::with_process_ref(pid, |process| {
         let proc = process.lock();
-        [
-            (CLONE_NEWNS_U32, proc.mount_ns.id().raw()),
-            (CLONE_NEWIPC_U32, proc.ipc_ns.id().raw()),
-            (CLONE_NEWUSER_U32, proc.user_ns.id().raw()),
-            (CLONE_NEWPID_U32, proc.pid_ns_for_children.id().raw()),
-            (CLONE_NEWNET_U32, proc.net_ns.id().raw()),
-        ]
+        let own_pid_ns = crate::pid_namespace::owning_namespace(&proc.pid_ns_chain)
+            .unwrap_or_else(|| Arc::clone(&crate::pid_namespace::ROOT_PID_NAMESPACE));
+        let user_ino = crate::namespace_proc_ino(crate::CLONE_NEWUSER, proc.user_ns.id().raw());
+        (
+            user_ino,
+            [
+                (
+                    CLONE_NEWNS_U32,
+                    crate::namespace_proc_ino(crate::CLONE_NEWNS, proc.mount_ns.id().raw()),
+                ),
+                (
+                    CLONE_NEWCGROUP_U32,
+                    crate::namespace_proc_ino(crate::CLONE_NEWCGROUP, proc.cgroup_ns.id().raw()),
+                ),
+                (
+                    CLONE_NEWUTS_U32,
+                    crate::namespace_proc_ino(crate::CLONE_NEWUTS, proc.uts_ns.id().raw()),
+                ),
+                (
+                    CLONE_NEWIPC_U32,
+                    crate::namespace_proc_ino(crate::CLONE_NEWIPC, proc.ipc_ns.id().raw()),
+                ),
+                (CLONE_NEWUSER_U32, user_ino),
+                (
+                    CLONE_NEWPID_U32,
+                    crate::namespace_proc_ino(crate::CLONE_NEWPID, own_pid_ns.id().raw()),
+                ),
+                (
+                    CLONE_NEWNET_U32,
+                    crate::namespace_proc_ino(crate::CLONE_NEWNET, proc.net_ns.id().raw()),
+                ),
+            ],
+        )
     })
     .ok_or(SyscallError::ESRCH)?;
 
-    let mut ids = [0u64; 5];
+    if req.user_ns_id != 0 && req.user_ns_id != user_ns_ino {
+        return Ok(0);
+    }
+
+    let mut ids = [0u64; 7];
     let mut len = 0usize;
     for &(ns_type, id) in &candidates {
         if req.ns_type != 0 && (req.ns_type & ns_type) == 0 {
@@ -1604,7 +1636,7 @@ pub(super) fn sys_listns(
     ids[..len].sort_unstable();
     let count = len.min(nr_ns_ids);
     if count > 0 {
-        let mut raw = [0u8; 48];
+        let mut raw = [0u8; 56];
         for (i, &id) in ids[..count].iter().enumerate() {
             raw[i * 8..i * 8 + 8].copy_from_slice(&id.to_ne_bytes());
         }

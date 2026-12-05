@@ -395,6 +395,17 @@ impl FileOps for MountNamespaceFd {
     fn type_name(&self) -> &'static str {
         "mount_namespace_fd"
     }
+
+    fn is_namespace_fd(&self) -> bool {
+        true
+    }
+
+    fn stat(&self) -> Result<crate::VfsStat, crate::SyscallError> {
+        Ok(crate::namespace_fd_stat(
+            crate::CLONE_NEWNS,
+            self.ns.id().raw(),
+        ))
+    }
 }
 
 #[cfg(test)]

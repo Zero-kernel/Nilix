@@ -726,6 +726,12 @@ pub trait FileOps: Send + Sync {
         // Default: no-op for non-cap-bearing types
     }
 
+    /// Returns `true` when this descriptor is a namespace handle returned by
+    /// opening `/proc/[pid]/ns/*` (non-truncatable, non-capability-bearing).
+    fn is_namespace_fd(&self) -> bool {
+        false
+    }
+
     /// (`SCM_RIGHTS`): clone this descriptor for cross-process transfer with
     /// an unbound (`None`) capability slot so the receiving process can mint and
     /// attach its own `CapId` via [`FileOps::set_cap_id`].
@@ -5844,6 +5850,13 @@ pub struct Process {
     /// User namespace for children (set by CLONE_NEWUSER)
     pub user_ns_for_children: Arc<crate::user_namespace::UserNamespace>,
 
+    // ========== UTS & Cgroup Namespace Support ==========
+    /// UTS namespace of this process (isolated hostname / domainname)
+    pub uts_ns: Arc<crate::uts_namespace::UtsNamespace>,
+
+    /// Cgroup namespace of this process (isolated cgroup v2 hierarchy root)
+    pub cgroup_ns: Arc<crate::cgroup_namespace::CgroupNamespace>,
+
     // ========== F.2: Cgroup v2 Support ==========
     /// Cgroup ID this process belongs to.
     ///
@@ -6706,6 +6719,8 @@ impl Process {
                 net_ns_for_children: _,
                 user_ns: _,
                 user_ns_for_children: _,
+                uts_ns: _,
+                cgroup_ns: _,
                 cgroup_id: _,
                 exec_in_progress: _,
                 procfs_unpublished: _,
@@ -6909,6 +6924,10 @@ impl Process {
         addr_of_mut!((*dst).user_ns).write(crate::user_namespace::ROOT_USER_NAMESPACE.clone());
         addr_of_mut!((*dst).user_ns_for_children)
             .write(crate::user_namespace::ROOT_USER_NAMESPACE.clone());
+        // UTS & Cgroup namespaces - default to root namespaces
+        addr_of_mut!((*dst).uts_ns).write(crate::uts_namespace::ROOT_UTS_NAMESPACE.clone());
+        addr_of_mut!((*dst).cgroup_ns)
+            .write(crate::cgroup_namespace::ROOT_CGROUP_NAMESPACE.clone());
         // Cgroup v2 - default to root cgroup
         addr_of_mut!((*dst).cgroup_id).write(0);
         // Not mid-exec at construction.
@@ -7844,6 +7863,22 @@ impl Process {
     #[inline]
     pub fn shared_credentials(&self) -> Arc<SharedCredentials> {
         Arc::clone(&self.credentials)
+    }
+
+    /// Atomically replace this process's shared credentials handle, returning
+    /// the displaced handle so the caller can drop it outside locks.
+    #[inline]
+    pub(crate) fn replace_credentials_arc(
+        &mut self,
+        next: Arc<SharedCredentials>,
+    ) -> Arc<SharedCredentials> {
+        core::mem::replace(&mut self.credentials, next)
+    }
+
+    /// Check whether this process's capability table holds `rights`.
+    #[inline]
+    pub(crate) fn has_cap_rights(&self, rights: cap::CapRights) -> bool {
+        self.cap_table.has_rights(rights)
     }
 
     /// Bind an owned authorization token to this exact PCB credential identity.
@@ -9643,6 +9678,15 @@ fn try_recycle_reaped_pcb(
                 ) {
                     proc.user_ns_for_children = crate::user_namespace::ROOT_USER_NAMESPACE.clone();
                 }
+                if !Arc::ptr_eq(&proc.uts_ns, &crate::uts_namespace::ROOT_UTS_NAMESPACE) {
+                    proc.uts_ns = crate::uts_namespace::ROOT_UTS_NAMESPACE.clone();
+                }
+                if !Arc::ptr_eq(
+                    &proc.cgroup_ns,
+                    &crate::cgroup_namespace::ROOT_CGROUP_NAMESPACE,
+                ) {
+                    proc.cgroup_ns = crate::cgroup_namespace::ROOT_CGROUP_NAMESPACE.clone();
+                }
                 (true, owner_key, child_uid.unwrap(), proc.name.capacity())
             }
         }
@@ -9911,6 +9955,8 @@ fn try_pop_recycled_pcb_for_fork(
                 net_ns_for_children: _,
                 user_ns: _,
                 user_ns_for_children: _,
+                uts_ns: _,
+                cgroup_ns: _,
                 cgroup_id: _,
                 exec_in_progress: _,
                 procfs_unpublished: _,
@@ -17159,6 +17205,24 @@ pub fn current_ipc_ns() -> Option<Arc<crate::ipc_namespace::IpcNamespace>> {
     let slot = table.get(pid)?;
     let proc = slot.as_ref()?.lock();
     Some(proc.ipc_ns.clone())
+}
+
+/// Returns the current process's UTS namespace.
+pub fn current_uts_ns() -> Option<Arc<crate::uts_namespace::UtsNamespace>> {
+    let pid = current_pid()?;
+    let table = PROCESS_TABLE.lock();
+    let slot = table.get(pid)?;
+    let proc = slot.as_ref()?.lock();
+    Some(proc.uts_ns.clone())
+}
+
+/// Returns the current process's cgroup namespace.
+pub fn current_cgroup_ns() -> Option<Arc<crate::cgroup_namespace::CgroupNamespace>> {
+    let pid = current_pid()?;
+    let table = PROCESS_TABLE.lock();
+    let slot = table.get(pid)?;
+    let proc = slot.as_ref()?.lock();
+    Some(proc.cgroup_ns.clone())
 }
 
 /// 获取当前进程的网络命名空间

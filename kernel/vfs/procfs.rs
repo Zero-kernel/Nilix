@@ -224,6 +224,21 @@ impl FileSystem for ProcFs {
                 attached: true,
             }));
         }
+        if let Some(directory) = inode.as_any().downcast_ref::<ProcPidNsDirInode>() {
+            if validate_proc_identity_binding(&directory.identity).is_none() {
+                return Err(FsError::NotFound);
+            }
+            let parent = try_new_procfs_arc(|charge| ProcPidDirInode {
+                fs_id: self.fs_id,
+                identity: directory.identity.clone(),
+                _heap_charge: Some(charge),
+            })?;
+            return Ok(Some(crate::traits::DirectoryParent {
+                inode: parent,
+                name: crate::types::try_dirent_name("ns")?,
+                attached: true,
+            }));
+        }
         // G8: /proc/[pid]/task → /proc/[pid]
         if let Some(directory) = inode.as_any().downcast_ref::<ProcPidTaskDirInode>() {
             if validate_proc_identity_binding(&directory.identity).is_none() {
@@ -303,6 +318,11 @@ impl FileSystem for ProcFs {
         // Resolve entries under /proc/[pid]/fd
         if let Some(fd_dir) = parent.as_any().downcast_ref::<ProcPidFdDirInode>() {
             return fd_dir.lookup_child(name);
+        }
+
+        // Resolve entries under /proc/[pid]/ns
+        if let Some(ns_dir) = parent.as_any().downcast_ref::<ProcPidNsDirInode>() {
+            return ns_dir.lookup_child(name);
         }
 
         // G8: /proc/[pid]/task and /proc/[pid]/task/[tid]
@@ -750,14 +770,14 @@ impl Inode for ProcThreadSelfSymlink {
 
 /// Entries of /proc/[pid]/. New entries are appended so older entries keep
 /// their offsets.
-const PID_DIR_ENTRIES: [&str; 9] = [
-    "status", "cmdline", "stat", "maps", "uid_map", "gid_map", "fd", "task", "exe",
+const PID_DIR_ENTRIES: [&str; 10] = [
+    "status", "cmdline", "stat", "maps", "uid_map", "gid_map", "fd", "task", "exe", "ns",
 ];
 
 /// Entries of /proc/[pid]/task/[tid]/: the per-pid entries without `task`,
 /// as on Linux.
-const TASK_TID_DIR_ENTRIES: [&str; 8] = [
-    "status", "cmdline", "stat", "maps", "uid_map", "gid_map", "fd", "exe",
+const TASK_TID_DIR_ENTRIES: [&str; 9] = [
+    "status", "cmdline", "stat", "maps", "uid_map", "gid_map", "fd", "exe", "ns",
 ];
 
 /// One fixed entry of a per-pid or per-task directory.
@@ -769,7 +789,7 @@ fn pid_dir_readdir(
     let Some(&name) = entries.get(offset) else {
         return Ok(None);
     };
-    let file_type = if matches!(name, "fd" | "task") {
+    let file_type = if matches!(name, "fd" | "task" | "ns") {
         FileType::Directory
     } else if name == "exe" {
         FileType::Symlink
@@ -852,6 +872,11 @@ impl ProcPidDirInode {
                 _heap_charge: Some(charge),
             })?),
             "exe" => Ok(try_new_procfs_arc(|charge| ProcPidExeInode {
+                fs_id: self.fs_id,
+                identity: self.identity.clone(),
+                _heap_charge: Some(charge),
+            })?),
+            "ns" => Ok(try_new_procfs_arc(|charge| ProcPidNsDirInode {
                 fs_id: self.fs_id,
                 identity: self.identity.clone(),
                 _heap_charge: Some(charge),
@@ -1199,71 +1224,71 @@ fn is_same_or_ancestor_user_ns(
     false
 }
 
-impl ProcPidExeInode {
-    /// N4: Enforce Linux `PTRACE_MODE_READ_FSCREDS` + `lsm::hook_ptrace(..., READ)`
-    /// atomically bound to the exact `(exe_path, credentials)` snapshot observed
-    /// under the target PCB lock.
-    fn authorize_proc_exe_read(&self) -> Result<Arc<kernel_core::process::ExePathEntry>, FsError> {
-        let target_bound =
-            validate_proc_identity_binding(&self.identity).ok_or(FsError::PermDenied)?;
-        let caller_pid = process::current_pid().ok_or(FsError::PermDenied)?;
-        let caller_arc = {
-            let table = PROCESS_TABLE.lock();
-            table
-                .get(caller_pid)
-                .and_then(|slot| slot.as_ref())
-                .cloned()
-                .ok_or(FsError::PermDenied)?
+/// Enforce Linux `PTRACE_MODE_READ_FSCREDS` + `lsm::hook_ptrace(..., READ)`
+/// atomically bound to a snapshot extracted under the target PCB lock.
+fn authorize_proc_ptrace_read<T>(
+    identity: &ProcIdentity,
+    extract: impl FnOnce(&kernel_core::process::Process) -> T,
+) -> Result<T, FsError> {
+    let target_bound = validate_proc_identity_binding(identity).ok_or(FsError::PermDenied)?;
+    let caller_pid = process::current_pid().ok_or(FsError::PermDenied)?;
+    let caller_arc = {
+        let table = PROCESS_TABLE.lock();
+        table
+            .get(caller_pid)
+            .and_then(|slot| slot.as_ref())
+            .cloned()
+            .ok_or(FsError::PermDenied)?
+    };
+
+    // Snapshot caller identity first (never nest two PCB locks).
+    let (
+        caller_group,
+        caller_user_ns,
+        caller_fsuid,
+        caller_fsgid,
+        caller_cap_effective,
+        tracer_ctx,
+    ) = {
+        let caller = caller_arc.lock();
+        let creds = caller.try_credentials_read().ok_or(FsError::Again)?;
+        let user_ns = Arc::clone(&caller.user_ns);
+        let fsuid = user_ns.map_uid_from_ns(creds.fsuid);
+        let fsgid = user_ns.map_gid_from_ns(creds.fsgid);
+        let h_uid = user_ns.map_uid_from_ns(creds.uid);
+        let h_gid = user_ns.map_gid_from_ns(creds.gid);
+        let h_euid = user_ns.map_uid_from_ns(creds.euid);
+        let h_egid = user_ns.map_gid_from_ns(creds.egid);
+        let ctx = match (h_uid, h_gid, h_euid, h_egid) {
+            (Some(uid), Some(gid), Some(euid), Some(egid)) => Some(lsm::ProcessCtx::new(
+                caller.pid,
+                caller.tgid,
+                uid,
+                gid,
+                euid,
+                egid,
+            )),
+            _ => None,
         };
+        (
+            Arc::clone(&caller.thread_group),
+            user_ns,
+            fsuid,
+            fsgid,
+            creds.cap_effective,
+            ctx,
+        )
+    };
 
-        // Snapshot caller identity first (never nest two PCB locks).
-        let (
-            caller_group,
-            caller_user_ns,
-            caller_fsuid,
-            caller_fsgid,
-            caller_cap_effective,
-            tracer_ctx,
-        ) =
-            {
-                let caller = caller_arc.lock();
-                let creds = caller.try_credentials_read().ok_or(FsError::Again)?;
-                let user_ns = Arc::clone(&caller.user_ns);
-                let fsuid = user_ns.map_uid_from_ns(creds.fsuid);
-                let fsgid = user_ns.map_gid_from_ns(creds.fsgid);
-                let h_uid = user_ns.map_uid_from_ns(creds.uid);
-                let h_gid = user_ns.map_gid_from_ns(creds.gid);
-                let h_euid = user_ns.map_uid_from_ns(creds.euid);
-                let h_egid = user_ns.map_gid_from_ns(creds.egid);
-                let ctx =
-                    match (h_uid, h_gid, h_euid, h_egid) {
-                        (Some(uid), Some(gid), Some(euid), Some(egid)) => Some(
-                            lsm::ProcessCtx::new(caller.pid, caller.tgid, uid, gid, euid, egid),
-                        ),
-                        _ => None,
-                    };
-                (
-                    Arc::clone(&caller.thread_group),
-                    user_ns,
-                    fsuid,
-                    fsgid,
-                    creds.cap_effective,
-                    ctx,
-                )
-            };
-
-        // Atomically bind `exe_path`, dumpability, and target credentials under
-        // one target PCB lock. While `exec_in_progress` is set, foreign readers
-        // fail closed with `Again` so they can never observe a newly-published
-        // set-ID executable paired with its pre-exec credentials.
-        let (exe_entry, foreign_check) = {
+    let (value, foreign_check) =
+        {
             let target = target_bound.lock();
-            if target.generation != self.identity.generation || !proc_task_visible(&target) {
+            if target.generation != identity.generation || !proc_task_visible(&target) {
                 return Err(FsError::PermDenied);
             }
-            let entry = target.exe_path.clone();
+            let value = extract(&target);
             if Arc::ptr_eq(&target.thread_group, &caller_group) {
-                (entry, None)
+                (value, None)
             } else {
                 if target.exec_in_progress {
                     return Err(FsError::Again);
@@ -1288,7 +1313,7 @@ impl ProcPidExeInode {
                         _ => None,
                     };
                 (
-                    entry,
+                    value,
                     Some((
                         user_ns,
                         target_dumpable,
@@ -1306,71 +1331,72 @@ impl ProcPidExeInode {
             }
         };
 
-        if let Some((
-            target_user_ns,
-            target_dumpable,
-            mm_user_ns,
-            target_cap_permitted,
-            t_uid,
-            t_euid,
-            t_suid,
-            t_gid,
-            t_egid,
-            t_sgid,
-            target_ctx,
-        )) = foreign_check
+    if let Some((
+        target_user_ns,
+        target_dumpable,
+        mm_user_ns,
+        target_cap_permitted,
+        t_uid,
+        t_euid,
+        t_suid,
+        t_gid,
+        t_egid,
+        t_sgid,
+        target_ctx,
+    )) = foreign_check
+    {
+        let caller_has_ptrace_cap = (caller_cap_effective & CAP_SYS_PTRACE_BIT) != 0;
+        let cap_ok =
+            caller_has_ptrace_cap && is_same_or_ancestor_user_ns(&caller_user_ns, &target_user_ns);
+        if !target_dumpable
+            && !(caller_has_ptrace_cap && is_same_or_ancestor_user_ns(&caller_user_ns, &mm_user_ns))
         {
-            let caller_has_ptrace_cap = (caller_cap_effective & CAP_SYS_PTRACE_BIT) != 0;
-            let cap_ok = caller_has_ptrace_cap
-                && is_same_or_ancestor_user_ns(&caller_user_ns, &target_user_ns);
-            // A CLONE_VM child may move into a new user namespace while its
-            // nondumpable image still belongs to an ancestor. Authority over
-            // the task's credentials does not grant authority over that image.
-            if !target_dumpable
-                && !(caller_has_ptrace_cap
-                    && is_same_or_ancestor_user_ns(&caller_user_ns, &mm_user_ns))
-            {
-                return Err(FsError::PermDenied);
-            }
-            // Linux `ptrace_may_access(PTRACE_MODE_READ_FSCREDS)`:
-            // - Nondumpable images independently require authority in mm.user_ns.
-            // - Same-ID non-privileged reads require caller effective caps to cover
-            //   target permitted caps within the same user namespace.
-            let ids_and_caps_match = target_dumpable
-                && Arc::ptr_eq(&caller_user_ns, &target_user_ns)
-                && (target_cap_permitted & !caller_cap_effective) == 0
-                && match (
-                    caller_fsuid,
-                    caller_fsgid,
-                    t_uid,
-                    t_euid,
-                    t_suid,
-                    t_gid,
-                    t_egid,
-                    t_sgid,
-                ) {
-                    (
-                        Some(cu),
-                        Some(cg),
-                        Some(tu),
-                        Some(teu),
-                        Some(tsu),
-                        Some(tg),
-                        Some(teg),
-                        Some(tsg),
-                    ) => cu == tu && cu == teu && cu == tsu && cg == tg && cg == teg && cg == tsg,
-                    _ => false,
-                };
-            if !ids_and_caps_match && !cap_ok {
-                return Err(FsError::PermDenied);
-            }
-            let tracer_ctx = tracer_ctx.ok_or(FsError::PermDenied)?;
-            let target_ctx = target_ctx.ok_or(FsError::PermDenied)?;
-            lsm::hook_ptrace(&tracer_ctx, &target_ctx, lsm::ptrace_op::READ)
-                .map_err(|_| FsError::PermDenied)?;
+            return Err(FsError::PermDenied);
         }
+        let ids_and_caps_match = target_dumpable
+            && Arc::ptr_eq(&caller_user_ns, &target_user_ns)
+            && (target_cap_permitted & !caller_cap_effective) == 0
+            && match (
+                caller_fsuid,
+                caller_fsgid,
+                t_uid,
+                t_euid,
+                t_suid,
+                t_gid,
+                t_egid,
+                t_sgid,
+            ) {
+                (
+                    Some(cu),
+                    Some(cg),
+                    Some(tu),
+                    Some(teu),
+                    Some(tsu),
+                    Some(tg),
+                    Some(teg),
+                    Some(tsg),
+                ) => cu == tu && cu == teu && cu == tsu && cg == tg && cg == teg && cg == tsg,
+                _ => false,
+            };
+        if !ids_and_caps_match && !cap_ok {
+            return Err(FsError::PermDenied);
+        }
+        let tracer_ctx = tracer_ctx.ok_or(FsError::PermDenied)?;
+        let target_ctx = target_ctx.ok_or(FsError::PermDenied)?;
+        lsm::hook_ptrace(&tracer_ctx, &target_ctx, lsm::ptrace_op::READ)
+            .map_err(|_| FsError::PermDenied)?;
+    }
 
-        exe_entry.ok_or(FsError::NotFound)
+    Ok(value)
+}
+
+impl ProcPidExeInode {
+    /// N4: Enforce Linux `PTRACE_MODE_READ_FSCREDS` + `lsm::hook_ptrace(..., READ)`
+    /// atomically bound to the exact `(exe_path, credentials)` snapshot observed
+    /// under the target PCB lock.
+    fn authorize_proc_exe_read(&self) -> Result<Arc<kernel_core::process::ExePathEntry>, FsError> {
+        authorize_proc_ptrace_read(&self.identity, |target| target.exe_path.clone())?
+            .ok_or(FsError::NotFound)
     }
 
     /// N4: Resolve `/proc/[pid]/exe` as a magiclink directly to the pinned
@@ -1471,6 +1497,416 @@ impl Inode for ProcPidExeInode {
 
     fn is_symlink(&self) -> bool {
         true
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+// ============================================================================
+// /proc/[pid]/ns/ Directory & Namespace Magiclinks
+// ============================================================================
+
+const NS_DIR_ENTRIES: [&str; 8] = [
+    "mnt",
+    "uts",
+    "ipc",
+    "net",
+    "pid",
+    "pid_for_children",
+    "cgroup",
+    "user",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProcNsKind {
+    Mnt,
+    Uts,
+    Ipc,
+    Net,
+    Pid,
+    PidForChildren,
+    Cgroup,
+    User,
+}
+
+impl ProcNsKind {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "mnt" => Some(Self::Mnt),
+            "uts" => Some(Self::Uts),
+            "ipc" => Some(Self::Ipc),
+            "net" => Some(Self::Net),
+            "pid" => Some(Self::Pid),
+            "pid_for_children" => Some(Self::PidForChildren),
+            "cgroup" => Some(Self::Cgroup),
+            "user" => Some(Self::User),
+            _ => None,
+        }
+    }
+
+    fn index(self) -> u64 {
+        match self {
+            Self::Mnt => 0,
+            Self::Uts => 1,
+            Self::Ipc => 2,
+            Self::Net => 3,
+            Self::Pid => 4,
+            Self::PidForChildren => 5,
+            Self::Cgroup => 6,
+            Self::User => 7,
+        }
+    }
+}
+
+enum ResolvedProcNs {
+    Mnt(Arc<kernel_core::MountNamespace>),
+    Uts(Arc<kernel_core::UtsNamespace>),
+    Ipc(Arc<kernel_core::IpcNamespace>),
+    Net(Arc<kernel_core::NetNamespace>),
+    Pid(kernel_core::PidNamespaceArc),
+    Cgroup(Arc<kernel_core::CgroupNamespace>),
+    User(Arc<kernel_core::UserNamespace>),
+}
+
+impl ResolvedProcNs {
+    fn link_prefix(&self) -> &'static str {
+        match self {
+            Self::Mnt(_) => "mnt",
+            Self::Uts(_) => "uts",
+            Self::Ipc(_) => "ipc",
+            Self::Net(_) => "net",
+            Self::Pid(_) => "pid",
+            Self::Cgroup(_) => "cgroup",
+            Self::User(_) => "user",
+        }
+    }
+
+    fn proc_ino(&self) -> u64 {
+        match self {
+            Self::Mnt(ns) => {
+                kernel_core::namespace_proc_ino(kernel_core::CLONE_NEWNS, ns.id().raw())
+            }
+            Self::Uts(ns) => {
+                kernel_core::namespace_proc_ino(kernel_core::CLONE_NEWUTS, ns.id().raw())
+            }
+            Self::Ipc(ns) => {
+                kernel_core::namespace_proc_ino(kernel_core::CLONE_NEWIPC, ns.id().raw())
+            }
+            Self::Net(ns) => {
+                kernel_core::namespace_proc_ino(kernel_core::CLONE_NEWNET, ns.id().raw())
+            }
+            Self::Pid(ns) => {
+                kernel_core::namespace_proc_ino(kernel_core::CLONE_NEWPID, ns.id().raw())
+            }
+            Self::Cgroup(ns) => {
+                kernel_core::namespace_proc_ino(kernel_core::CLONE_NEWCGROUP, ns.id().raw())
+            }
+            Self::User(ns) => {
+                kernel_core::namespace_proc_ino(kernel_core::CLONE_NEWUSER, ns.id().raw())
+            }
+        }
+    }
+
+    fn open_fd(&self) -> Result<FileDescriptor, FsError> {
+        Ok(match self {
+            Self::Mnt(ns) => FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)
+                .map_err(|_| FsError::NoMem)?
+                .finalize(kernel_core::MountNamespaceFd::new(Arc::clone(ns))),
+            Self::Uts(ns) => FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)
+                .map_err(|_| FsError::NoMem)?
+                .finalize(kernel_core::UtsNamespaceFd::new(Arc::clone(ns))),
+            Self::Ipc(ns) => FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)
+                .map_err(|_| FsError::NoMem)?
+                .finalize(kernel_core::IpcNamespaceFd::new(Arc::clone(ns))),
+            Self::Net(ns) => FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)
+                .map_err(|_| FsError::NoMem)?
+                .finalize(kernel_core::NetNamespaceFd::new(Arc::clone(ns))),
+            Self::Pid(ns) => FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)
+                .map_err(|_| FsError::NoMem)?
+                .finalize(kernel_core::PidNamespaceFd::new(Arc::clone(ns))),
+            Self::Cgroup(ns) => FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)
+                .map_err(|_| FsError::NoMem)?
+                .finalize(kernel_core::CgroupNamespaceFd::new(Arc::clone(ns))),
+            Self::User(ns) => FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)
+                .map_err(|_| FsError::NoMem)?
+                .finalize(kernel_core::UserNamespaceFd::new(Arc::clone(ns))),
+        })
+    }
+}
+
+struct ProcPidNsDirInode {
+    fs_id: u64,
+    identity: ProcIdentity,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl ProcPidNsDirInode {
+    fn lookup_child(&self, name: &str) -> Result<Arc<dyn Inode>, FsError> {
+        if validate_proc_identity(&self.identity).is_none() {
+            return Err(FsError::PermDenied);
+        }
+        let kind = ProcNsKind::from_name(name).ok_or(FsError::NotFound)?;
+        Ok(try_new_procfs_arc(|charge| ProcPidNsEntryInode {
+            fs_id: self.fs_id,
+            identity: self.identity.clone(),
+            kind,
+            _heap_charge: Some(charge),
+        })?)
+    }
+}
+
+impl Inode for ProcPidNsDirInode {
+    fn ino(&self) -> u64 {
+        90000 + self.identity.display_pid as u64
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
+        let (uid, gid) = get_process_owner(&process)?;
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino(),
+            mode: FileMode::directory(0o511),
+            nlink: 2,
+            uid,
+            gid,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() {
+            return Err(FsError::IsDir);
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+
+    fn is_dir(&self) -> bool {
+        true
+    }
+
+    fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
+        if validate_proc_identity(&self.identity).is_none() {
+            return Err(FsError::PermDenied);
+        }
+        let Some(&name) = NS_DIR_ENTRIES.get(offset) else {
+            return Ok(None);
+        };
+        Ok(Some((
+            offset + 1,
+            DirEntry {
+                name: crate::types::try_dirent_name(name)?,
+                ino: self.ino().wrapping_mul(16).wrapping_add(offset as u64),
+                file_type: FileType::Symlink,
+            },
+        )))
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// Magiclink inode representing `/proc/[pid]/ns/<type>`.
+pub(crate) struct ProcPidNsEntryInode {
+    fs_id: u64,
+    identity: ProcIdentity,
+    kind: ProcNsKind,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl ProcPidNsEntryInode {
+    fn resolve_ns(&self) -> Result<ResolvedProcNs, FsError> {
+        let kind = self.kind;
+        authorize_proc_ptrace_read(&self.identity, |target| match kind {
+            ProcNsKind::Mnt => ResolvedProcNs::Mnt(Arc::clone(&target.mount_ns)),
+            ProcNsKind::Uts => ResolvedProcNs::Uts(Arc::clone(&target.uts_ns)),
+            ProcNsKind::Ipc => ResolvedProcNs::Ipc(Arc::clone(&target.ipc_ns)),
+            ProcNsKind::Net => ResolvedProcNs::Net(Arc::clone(&target.net_ns)),
+            ProcNsKind::Pid => ResolvedProcNs::Pid(
+                kernel_core::owning_namespace(&target.pid_ns_chain)
+                    .unwrap_or_else(|| Arc::clone(&kernel_core::ROOT_PID_NAMESPACE)),
+            ),
+            ProcNsKind::PidForChildren => {
+                ResolvedProcNs::Pid(Arc::clone(&target.pid_ns_for_children))
+            }
+            ProcNsKind::Cgroup => ResolvedProcNs::Cgroup(Arc::clone(&target.cgroup_ns)),
+            ProcNsKind::User => ResolvedProcNs::User(Arc::clone(&target.user_ns)),
+        })
+    }
+
+    /// Resolve this magiclink directly into an openable nsfs target inode.
+    pub(crate) fn resolve_target_inode(&self) -> Result<Arc<dyn Inode>, FsError> {
+        let target = self.resolve_ns()?;
+        Ok(try_new_procfs_arc(|charge| ProcNsTargetInode {
+            fs_id: self.fs_id,
+            target,
+            _heap_charge: Some(charge),
+        })?)
+    }
+}
+
+impl Inode for ProcPidNsEntryInode {
+    fn ino(&self) -> u64 {
+        (90000 + self.identity.display_pid as u64) * 16 + self.kind.index()
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
+        let (uid, gid) = get_process_owner(&process)?;
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino(),
+            mode: FileMode::new(FileType::Symlink, 0o777),
+            nlink: 1,
+            uid,
+            gid,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        _flags: OpenFlags,
+        _prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        Err(FsError::Invalid)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let ns = self.resolve_ns()?;
+        let mut stack_buf = [0u8; 32];
+        let mut len = 0usize;
+        let prefix = ns.link_prefix().as_bytes();
+        stack_buf[..prefix.len()].copy_from_slice(prefix);
+        len += prefix.len();
+        stack_buf[len] = b':';
+        stack_buf[len + 1] = b'[';
+        len += 2;
+        let mut num_buf = [0u8; 20];
+        let mut n = ns.proc_ino();
+        let mut digits = 0usize;
+        loop {
+            num_buf[digits] = b'0' + (n % 10) as u8;
+            digits += 1;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        for i in (0..digits).rev() {
+            stack_buf[len] = num_buf[i];
+            len += 1;
+        }
+        stack_buf[len] = b']';
+        len += 1;
+        let rendered = core::str::from_utf8(&stack_buf[..len]).map_err(|_| FsError::Invalid)?;
+        read_from_content(rendered, offset, buf)
+    }
+
+    fn is_dir(&self) -> bool {
+        false
+    }
+
+    fn is_symlink(&self) -> bool {
+        true
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// Target nsfs pseudo-file resolved when following `/proc/[pid]/ns/<type>`.
+struct ProcNsTargetInode {
+    fs_id: u64,
+    target: ResolvedProcNs,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl Inode for ProcNsTargetInode {
+    fn ino(&self) -> u64 {
+        self.target.proc_ino()
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: kernel_core::NSFS_DEV_ID,
+            ino: self.target.proc_ino(),
+            mode: FileMode::regular(0o444),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_path() {
+            let inode: Arc<dyn Inode> = self;
+            return Ok(prepared.finalize(inode, flags, false));
+        }
+        if flags.is_writable() || flags.is_truncate() || flags.is_append() {
+            return Err(FsError::ReadOnly);
+        }
+        self.target.open_fd()
+    }
+
+    fn is_dir(&self) -> bool {
+        false
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -4725,5 +5161,100 @@ mod thread_listing_tests {
             fw.write_at(0, &[b'a'; MAX_FIREWALL_CMD_BYTES + 1]),
             Err(FsError::Invalid)
         ));
+    }
+
+    #[test]
+    fn proc_ns_target_inode_stat_and_open_fd() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let proc_fs: Arc<dyn FileSystem> = ProcFs::try_new().expect("procfs fixture");
+        let targets = [
+            (
+                "mnt",
+                ResolvedProcNs::Mnt(kernel_core::ROOT_MNT_NAMESPACE.clone()),
+                "mount_namespace_fd",
+            ),
+            (
+                "uts",
+                ResolvedProcNs::Uts(kernel_core::ROOT_UTS_NAMESPACE.clone()),
+                "uts_namespace_fd",
+            ),
+            (
+                "ipc",
+                ResolvedProcNs::Ipc(kernel_core::ROOT_IPC_NAMESPACE.clone()),
+                "ipc_namespace_fd",
+            ),
+            (
+                "net",
+                ResolvedProcNs::Net(kernel_core::ROOT_NET_NAMESPACE.clone()),
+                "net_namespace_fd",
+            ),
+            (
+                "pid",
+                ResolvedProcNs::Pid(kernel_core::ROOT_PID_NAMESPACE.clone()),
+                "pid_namespace_fd",
+            ),
+            (
+                "cgroup",
+                ResolvedProcNs::Cgroup(kernel_core::ROOT_CGROUP_NAMESPACE.clone()),
+                "cgroup_namespace_fd",
+            ),
+            (
+                "user",
+                ResolvedProcNs::User(kernel_core::ROOT_USER_NAMESPACE.clone()),
+                "user_namespace_fd",
+            ),
+        ];
+
+        let mut seen_inos = alloc::vec::Vec::new();
+        for (prefix, target, expected_type) in targets {
+            assert_eq!(target.link_prefix(), prefix);
+            let expected_ino = target.proc_ino();
+            assert!(
+                !seen_inos.contains(&expected_ino),
+                "namespace inode numbers must be distinct across types"
+            );
+            seen_inos.push(expected_ino);
+
+            let inode = try_new_procfs_arc(|charge| ProcNsTargetInode {
+                fs_id: proc_fs.fs_id(),
+                target,
+                _heap_charge: Some(charge),
+            })
+            .expect("allocate ProcNsTargetInode");
+
+            let st = inode.stat().expect("stat ns target");
+            assert!(st.mode.is_file());
+            assert_eq!(st.mode.perm, 0o444);
+            assert_eq!(st.dev, kernel_core::NSFS_DEV_ID);
+            assert_eq!(st.ino, expected_ino);
+
+            // Writable open fails closed with ReadOnly.
+            let write_prepared = PreparedFileHandle::try_new().expect("prepare write handle");
+            assert!(matches!(
+                Arc::clone(&inode).open(OpenFlags(OpenFlags::O_WRONLY), write_prepared),
+                Err(FsError::ReadOnly)
+            ));
+
+            // O_PATH open returns a path-only handle (not an active *NamespaceFd).
+            let path_prepared = PreparedFileHandle::try_new()
+                .expect("prepare O_PATH handle")
+                .bind_filesystem(Arc::clone(&proc_fs));
+            let path_fd = Arc::clone(&inode)
+                .open(OpenFlags(OpenFlags::O_PATH), path_prepared)
+                .expect("open ns target with O_PATH");
+            assert!(!path_fd.is_namespace_fd());
+
+            // Read-only open returns the matching *NamespaceFd with matching (st_dev, st_ino).
+            let read_prepared = PreparedFileHandle::try_new().expect("prepare read handle");
+            let fd = Arc::clone(&inode)
+                .open(OpenFlags(OpenFlags::O_RDONLY), read_prepared)
+                .expect("open ns target read-only");
+            assert!(fd.is_namespace_fd());
+            assert_eq!(fd.type_name(), expected_type);
+            let fd_st = fd.stat().expect("fstat ns fd");
+            assert_eq!(fd_st.dev, st.dev);
+            assert_eq!(fd_st.ino, expected_ino);
+            assert_eq!(fd_st.mode, 0o100444);
+        }
     }
 }
