@@ -1396,6 +1396,68 @@ pub fn assign_device_to_vm(device: PciDeviceId, vm_domain_id: DomainId) -> Iommu
     Ok(handle)
 }
 
+/// Allocate and program a VT-d Interrupt Remapping Table Entry (IRTE) for a
+/// host PCI device's MSI / MSI-X vector when VT-d interrupt remapping is active.
+///
+/// Returns `Ok(None)` ONLY when the IOMMU is genuinely absent (`NotAvailable`)
+/// or active without interrupt remapping configured. Fails closed if IOMMU
+/// initialization failed, IR/QI is poisoned, or `dest_lapic_id > 255`.
+pub fn allocate_device_msi_irte(
+    device: PciDeviceId,
+    vector: u8,
+    dest_lapic_id: u32,
+) -> IommuResult<Option<IrteHandle>> {
+    match ensure_iommu_ready() {
+        Ok(()) => {}
+        Err(IommuError::NotAvailable) => return Ok(None),
+        Err(err) => return Err(err),
+    }
+    let unit = resolve_unit(&device)?;
+    let ir_table = match unit.interrupt_remapping_table() {
+        Some(table) => table,
+        None => {
+            if unit.has_ir_configured_or_poisoned() {
+                return Err(IommuError::HardwareInitFailed);
+            }
+            return Ok(None);
+        }
+    };
+    if dest_lapic_id > 255 {
+        return Err(IommuError::InvalidRange);
+    }
+    let irte_index = ir_table
+        .allocate_index()
+        .ok_or(IommuError::HardwareInitFailed)?;
+    let irte = Irte::new_msi(vector, dest_lapic_id, device.source_id());
+    ir_table.set_entry(irte_index, irte);
+    if let Err(err) = unit.invalidate_interrupt_entry_cache() {
+        let _ =
+            ir_table.free_index_with_iec(irte_index, || unit.invalidate_interrupt_entry_cache());
+        return Err(err);
+    }
+    Ok(Some(IrteHandle::new(
+        irte_index,
+        device.source_id(),
+        vector,
+    )))
+}
+
+/// Release a VT-d IRTE previously allocated by [`allocate_device_msi_irte`].
+pub fn free_device_msi_irte(device: PciDeviceId, handle: IrteHandle) -> IommuResult<()> {
+    match ensure_iommu_ready() {
+        Ok(()) => {}
+        Err(IommuError::NotAvailable) => return Ok(()),
+        Err(err) => return Err(err),
+    }
+    let unit = resolve_unit(&device)?;
+    let Some(ir_table) = unit.interrupt_remapping_table() else {
+        return Ok(());
+    };
+    let _ =
+        ir_table.free_index_with_iec(handle.index, || unit.invalidate_interrupt_entry_cache())?;
+    Ok(())
+}
+
 /// Unassign a PCI device from a VM domain.
 ///
 /// This function reverses the assignment sequence:

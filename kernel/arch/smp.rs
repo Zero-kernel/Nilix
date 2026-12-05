@@ -2114,6 +2114,41 @@ pub(crate) fn phys_slice(phys: u64, len: usize) -> Option<&'static [u8]> {
     mm::read_firmware_bytes(phys, len)
 }
 
+/// Locate an ACPI SDT table by 4-byte signature (e.g., `b"MCFG"`), validate its
+/// header bounds and byte checksum, and return its raw firmware byte slice.
+pub fn find_acpi_table(sig: &[u8; 4]) -> Option<&'static [u8]> {
+    unsafe {
+        let (rsdt_phys, xsdt_phys) = find_rsdp()?;
+        let table_phys = if xsdt_phys != 0 {
+            find_table_xsdt(xsdt_phys, sig).or_else(|| {
+                if rsdt_phys != 0 {
+                    find_table_rsdt(rsdt_phys, sig)
+                } else {
+                    None
+                }
+            })
+        } else if rsdt_phys != 0 {
+            find_table_rsdt(rsdt_phys, sig)
+        } else {
+            None
+        }?;
+        let header = read_sdt_header(table_phys)?;
+        if &header.signature != sig {
+            return None;
+        }
+        let total_len = header.length as usize;
+        if total_len < core::mem::size_of::<SdtHeader>() || total_len > MAX_ACPI_CHILD_TABLE_BYTES {
+            return None;
+        }
+        let bytes = phys_slice(table_phys, total_len)?;
+        let checksum = bytes.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+        if checksum != 0 {
+            return None;
+        }
+        Some(bytes)
+    }
+}
+
 /// Upper bound on an RSDT/XSDT `header.length` (mirrors
 /// `iommu::dmar::MAX_ACPI_ROOT_TABLE_BYTES`). Below 1 GiB `read_firmware_bytes`
 /// returns a direct-map slice of whatever length the header claims, so the

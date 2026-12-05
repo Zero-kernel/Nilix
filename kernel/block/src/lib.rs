@@ -54,7 +54,9 @@ extern crate mm;
 pub mod geometry;
 pub use geometry::BlockGeometry;
 
+pub mod nvme;
 pub mod pci;
+pub mod pcie;
 pub mod virtio;
 
 use alloc::boxed::Box;
@@ -588,6 +590,10 @@ pub trait BlockDevice: Send + Sync {
     fn rollback_unpublished(&self) -> Result<(), BlockError> {
         Ok(())
     }
+
+    /// Finalize auxiliary driver-owned MMIO mappings (e.g., dedicated MSI-X
+    /// tables) once kernel publication commits.
+    fn commit_published(&self) {}
 }
 
 // ============================================================================
@@ -936,6 +942,7 @@ pub fn list_devices() -> Result<Vec<String>, BlockError> {
 pub struct ProbedBlockDevice {
     pending: Option<(Arc<dyn BlockDevice>, &'static str)>,
     mmio_mapping: Option<BlockPciMmioMapping>,
+    single_mmio: Option<MappedMmioWindow>,
 }
 
 impl ProbedBlockDevice {
@@ -943,6 +950,7 @@ impl ProbedBlockDevice {
         Self {
             pending: Some((device, name)),
             mmio_mapping: None,
+            single_mmio: None,
         }
     }
 
@@ -954,6 +962,19 @@ impl ProbedBlockDevice {
         Self {
             pending: Some((device, name)),
             mmio_mapping: Some(mmio_mapping),
+            single_mmio: None,
+        }
+    }
+
+    pub(crate) fn new_single_mmio(
+        device: Arc<dyn BlockDevice>,
+        name: &'static str,
+        single_mmio: MappedMmioWindow,
+    ) -> Self {
+        Self {
+            pending: Some((device, name)),
+            mmio_mapping: None,
+            single_mmio: Some(single_mmio),
         }
     }
 
@@ -979,9 +1000,15 @@ impl ProbedBlockDevice {
         if let Some(mapping) = self.mmio_mapping.take() {
             mapping.commit();
         }
-        self.pending
+        if let Some(mut single) = self.single_mmio.take() {
+            single.commit();
+        }
+        let (device, name) = self
+            .pending
             .take()
-            .expect("probed block device committed twice")
+            .expect("probed block device committed twice");
+        device.commit_published();
+        (device, name)
     }
 }
 
@@ -1006,6 +1033,9 @@ impl Drop for ProbedBlockDevice {
                 // quiescence could not be proven. Reusing it would let a later
                 // device inherit an alias still associated with failed hardware.
                 mapping.quarantine();
+            }
+            if let Some(mut single) = self.single_mmio.take() {
+                single.commit();
             }
         }
     }
@@ -1038,6 +1068,124 @@ const HIGH_MMIO_VIRT_SIZE: u64 = 256 * 1024 * 1024;
 /// Serialized VA allocator. Its guard remains held until the probed block
 /// device either commits publication or rolls back, making the bump rewindable.
 static HIGH_MMIO_OFFSET: Mutex<u64> = Mutex::new(0);
+
+/// Standalone RAII MMIO mapping inside `HIGH_MMIO_VIRT_BASE` used by PCIe ECAM,
+/// MSI-X tables, and NVMe BAR0 windows. Unmaps and rewinds the VA bump allocator
+/// (when at the top) on drop unless committed.
+pub(crate) struct MappedMmioWindow {
+    reservation_start: u64,
+    reservation_end: u64,
+    virt_base: u64,
+    len: usize,
+    committed: bool,
+}
+
+impl MappedMmioWindow {
+    #[inline]
+    pub(crate) fn virt_base(&self) -> u64 {
+        self.virt_base
+    }
+
+    pub(crate) fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for MappedMmioWindow {
+    fn drop(&mut self) {
+        if self.committed || self.len == 0 {
+            return;
+        }
+        let mut frame_allocator = mm::FrameAllocator::new();
+        let unmap_res = unsafe {
+            mm::unmap_mmio(
+                x86_64::VirtAddr::new(self.virt_base),
+                self.len,
+                &mut frame_allocator,
+            )
+        };
+        if let Err(err) = unmap_res {
+            klog!(
+                Error,
+                "block: MMIO window rollback unmap failed at {:#x} (len={}): {:?}",
+                self.virt_base,
+                self.len,
+                err
+            );
+            // Do not recycle VA space when unmap failed.
+            return;
+        }
+        let mut offset = HIGH_MMIO_OFFSET.lock();
+        if *offset == self.reservation_end {
+            *offset = self.reservation_start;
+        }
+    }
+}
+
+/// Reserve VA space in `HIGH_MMIO_VIRT_BASE` and map a validated page-aligned
+/// physical MMIO range `[phys, phys + len)`.
+pub(crate) fn map_single_mmio_window(
+    phys: u64,
+    len: usize,
+) -> Result<MappedMmioWindow, BlockError> {
+    if len == 0 || (phys & 0xFFF) != 0 {
+        return Err(BlockError::Invalid);
+    }
+    let aligned_len = (len.checked_add(4095).ok_or(BlockError::Invalid)?) & !0xFFF;
+    mm::checked_physical_range(phys, aligned_len as u64).ok_or(BlockError::Invalid)?;
+    let phys_addr = x86_64::PhysAddr::try_new(phys).map_err(|_| BlockError::Invalid)?;
+    let last_phys = phys
+        .checked_add((aligned_len - 1) as u64)
+        .ok_or(BlockError::Invalid)?;
+    x86_64::PhysAddr::try_new(last_phys).map_err(|_| BlockError::Invalid)?;
+
+    let (reservation_start, reservation_end, virt_base) = {
+        let mut offset = HIGH_MMIO_OFFSET.lock();
+        let start = *offset;
+        let end = start
+            .checked_add(aligned_len as u64)
+            .filter(|e| *e <= HIGH_MMIO_VIRT_SIZE)
+            .ok_or(BlockError::NoMem)?;
+        let virt = HIGH_MMIO_VIRT_BASE
+            .checked_add(start)
+            .ok_or(BlockError::NoMem)?;
+        HIGH_MMIO_VIRT_BASE
+            .checked_add(end)
+            .ok_or(BlockError::NoMem)?;
+        *offset = end;
+        (start, end, virt)
+    };
+
+    let mut frame_allocator = mm::FrameAllocator::new();
+    let map_res = unsafe {
+        mm::map_mmio(
+            x86_64::VirtAddr::new(virt_base),
+            phys_addr,
+            aligned_len,
+            &mut frame_allocator,
+        )
+    };
+    if map_res.is_err() {
+        let mut offset = HIGH_MMIO_OFFSET.lock();
+        if *offset == reservation_end {
+            *offset = reservation_start;
+        }
+        return Err(BlockError::NoMem);
+    }
+
+    Ok(MappedMmioWindow {
+        reservation_start,
+        reservation_end,
+        virt_base,
+        len: aligned_len,
+        committed: false,
+    })
+}
+
+/// Probe PCIe / PCI buses for NVMe block devices (`01:08:02`).
+pub fn probe_nvme_devices(iommu_required: bool) -> Option<ProbedBlockDevice> {
+    nvme::probe_nvme_device(iommu_required)
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 struct BlockMmioWindow {

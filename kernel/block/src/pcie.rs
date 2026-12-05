@@ -1,0 +1,1398 @@
+//! PCIe Extended Configuration Access Mechanism (ECAM), Capability Walking,
+//! and PCI MSI / MSI-X Interrupt Configuration.
+//!
+//! Parses ACPI `MCFG` tables to discover memory-mapped PCIe configuration
+//! spaces (4 KiB per function), maps active bus windows on demand into the
+//! block high-MMIO region, falls back to legacy I/O port `0xCF8`/`0xCFC`
+//! configuration access when `MCFG` is absent, walks standard and PCIe
+//! extended capability lists with cycle protection, and configures MSI-X / MSI
+//! interrupt delivery (including Intel VT-d interrupt remapping when active).
+//!
+//! # Lock Ordering
+//! - `iommu::PCI_CONFIG_LOCK` -> `ECAM_STATE` -> `HIGH_MMIO_OFFSET` (never reversed
+//!   within PCIe/NVMe paths).
+//! - All PCI Command register read-modify-write and BAR sizing transactions
+//!   execute atomically under `iommu::PCI_CONFIG_LOCK`.
+//! - Boot-sequential precondition: callers holding a legacy `BlockPciMmioMapping`
+//!   (which pins `HIGH_MMIO_OFFSET`) must commit or drop it before probing
+//!   subsequent PCIe devices (enforced by sequential `publish_block_device` in
+//!   `kernel/src/main.rs`).
+
+use core::arch::asm;
+use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{AtomicBool, Ordering};
+use iommu::{IrteHandle, PciDeviceId};
+use spin::Mutex;
+
+use crate::MappedMmioWindow;
+
+// ============================================================================
+// Constants
+// ============================================================================
+
+/// Maximum number of ACPI `MCFG` segment entries retained.
+pub const MAX_ECAM_SEGMENTS: usize = 8;
+
+/// Maximum number of ECAM bus windows (1 MiB each) mapped simultaneously.
+const MAX_MAPPED_ECAM_BUSES: usize = 16;
+
+/// Size of one PCIe ECAM bus window: 32 devices * 8 functions * 4 KiB = 1 MiB.
+pub const ECAM_BYTES_PER_BUS: u64 = 1024 * 1024;
+
+/// Size of one PCIe function's extended configuration space (4 KiB).
+pub const PCIE_CONFIG_SPACE_BYTES: usize = 4096;
+
+/// Legacy PCI configuration I/O ports.
+const PCI_CONFIG_ADDRESS: u16 = 0xCF8;
+const PCI_CONFIG_DATA: u16 = 0xCFC;
+
+// Standard PCI configuration register offsets
+pub const PCI_REG_VENDOR_ID: u16 = 0x00;
+pub const PCI_REG_COMMAND: u16 = 0x04;
+pub const PCI_REG_STATUS: u16 = 0x06;
+pub const PCI_REG_CLASS_REV: u16 = 0x08;
+pub const PCI_REG_HEADER_TYPE: u16 = 0x0E;
+pub const PCI_REG_BAR0: u16 = 0x10;
+pub const PCI_REG_SECONDARY_BUS: u16 = 0x19;
+pub const PCI_REG_CAP_PTR: u16 = 0x34;
+
+// PCI Command register bits
+pub const PCI_CMD_IO_SPACE: u16 = 1 << 0;
+pub const PCI_CMD_MEMORY_SPACE: u16 = 1 << 1;
+pub const PCI_CMD_BUS_MASTER: u16 = 1 << 2;
+pub const PCI_CMD_INTX_DISABLE: u16 = 1 << 10;
+
+// PCI Status register bits
+pub const PCI_STATUS_CAP_LIST: u16 = 1 << 4;
+
+// Standard PCI Capability IDs
+pub const PCI_CAP_ID_MSI: u8 = 0x05;
+pub const PCI_CAP_ID_EXP: u8 = 0x10;
+pub const PCI_CAP_ID_MSIX: u8 = 0x11;
+
+// MSI capability Message Control bits
+const MSI_CTRL_ENABLE: u16 = 1 << 0;
+const MSI_CTRL_64BIT: u16 = 1 << 7;
+const MSI_CTRL_PVM: u16 = 1 << 8;
+const MSI_CTRL_MME_MASK: u16 = 0x7 << 4;
+
+// MSI-X capability Message Control bits
+const MSIX_CTRL_TABLE_SIZE_MASK: u16 = 0x07FF;
+const MSIX_CTRL_FUNC_MASK: u16 = 1 << 14;
+const MSIX_CTRL_ENABLE: u16 = 1 << 15;
+
+/// Standard x86 LAPIC MSI message address base (`0xFEE0_0000`).
+const LAPIC_MSI_ADDR_BASE: u64 = 0xFEE0_0000;
+
+/// Maximum capability hops to prevent firmware-crafted infinite loops.
+const MAX_STD_CAP_HOPS: usize = 48;
+const MAX_EXT_CAP_HOPS: usize = 64;
+
+/// ACPI `MCFG` fixed header size (36-byte SDT header + 8 reserved bytes).
+const MCFG_HEADER_BYTES: usize = 44;
+/// Size of one ACPI `MCFG` configuration space base address allocation entry.
+const MCFG_ENTRY_BYTES: usize = 16;
+
+// ============================================================================
+// Types
+// ============================================================================
+
+/// PCIe Bus/Device/Function address with PCI segment group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PciBdf {
+    pub segment: u16,
+    pub bus: u8,
+    pub device: u8,
+    pub function: u8,
+}
+
+impl PciBdf {
+    #[inline]
+    pub const fn new(segment: u16, bus: u8, device: u8, function: u8) -> Self {
+        Self {
+            segment,
+            bus,
+            device,
+            function,
+        }
+    }
+
+    #[inline]
+    pub const fn to_iommu_id(self) -> PciDeviceId {
+        PciDeviceId::new(self.segment, self.bus, self.device, self.function)
+    }
+}
+
+/// Validated ACPI `MCFG` ECAM segment descriptor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct EcamSegment {
+    pub base_address: u64,
+    pub segment_group: u16,
+    pub start_bus: u8,
+    pub end_bus: u8,
+}
+
+impl EcamSegment {
+    /// Physical base address for `bus` within this segment, if covered.
+    pub fn bus_phys_base(&self, bus: u8) -> Option<u64> {
+        if bus < self.start_bus || bus > self.end_bus {
+            return None;
+        }
+        let bus_offset = (bus as u64).checked_mul(ECAM_BYTES_PER_BUS)?;
+        self.base_address.checked_add(bus_offset)
+    }
+}
+
+/// Errors returned by PCIe `MCFG` parsing and capability / MSI configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PcieError {
+    AlreadyInitialized,
+    InvalidSignature,
+    InvalidLength,
+    InvalidChecksum,
+    InvalidEntry,
+    AddressOverflow,
+    NoMsiAllocator,
+    NoMsiCapability,
+    NoFreeVector,
+    MmioMapFailed,
+    IommuIrFailed,
+}
+
+/// Sized MMIO BAR descriptor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PciBarInfo {
+    pub phys_base: u64,
+    pub size: u64,
+    pub is_64bit: bool,
+}
+
+/// Pre-probed MSI-X table metadata (captured BEFORE enabling a controller's
+/// MSE/BME so `configure_msix` never sizes BARs on a live running device).
+#[derive(Clone, Copy, Debug)]
+pub struct PreprobedMsixBar {
+    pub bir: u8,
+    pub bar: PciBarInfo,
+}
+
+/// Interrupt mode programmed for a PCI device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MsiMode {
+    Msi,
+    MsiX,
+}
+
+/// Active MSI or MSI-X interrupt allocation owned by a PCI device driver.
+pub struct MsiAllocation {
+    pub vector: u8,
+    pub mode: MsiMode,
+    pub bdf: PciBdf,
+    pub cap_offset: u8,
+    /// Dedicated MMIO mapping for MSI-X table if it was not inside caller's BAR0.
+    msix_table_mapping: Option<MappedMmioWindow>,
+    /// Virtual address of MSI-X entry 0 (within either `msix_table_mapping` or caller BAR0).
+    msix_entry0_virt: u64,
+    /// Optional Intel VT-d Interrupt Remapping Table Entry handle.
+    ir_handle: Option<IrteHandle>,
+    active: bool,
+}
+
+impl MsiAllocation {
+    #[inline]
+    pub fn vector(&self) -> u8 {
+        self.vector
+    }
+
+    #[inline]
+    pub fn mode(&self) -> MsiMode {
+        self.mode
+    }
+
+    #[inline]
+    pub fn irq_count(&self) -> u64 {
+        msi_irq_count(self.vector)
+    }
+
+    /// Disable the hardware MSI / MSI-X source, verify disable via config
+    /// readback, release any VT-d IRTE, and free the allocated IDT vector.
+    pub fn disable(mut self) {
+        self.disable_inner();
+    }
+
+    fn disable_inner(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        {
+            let _pci_guard = iommu::PCI_CONFIG_LOCK.lock();
+            match self.mode {
+                MsiMode::Msi => {
+                    let ctrl_off = self.cap_offset as u16 + 2;
+                    let ctrl = config_read16_locked(self.bdf, ctrl_off);
+                    config_write16_locked(self.bdf, ctrl_off, ctrl & !MSI_CTRL_ENABLE);
+                    let _ = config_read16_locked(self.bdf, ctrl_off);
+                }
+                MsiMode::MsiX => {
+                    let ctrl_off = self.cap_offset as u16 + 2;
+                    let ctrl = config_read16_locked(self.bdf, ctrl_off);
+                    // Disable MSI-X in PCI config space FIRST (safe even if BAR0 was already unmapped).
+                    config_write16_locked(
+                        self.bdf,
+                        ctrl_off,
+                        (ctrl | MSIX_CTRL_FUNC_MASK) & !MSIX_CTRL_ENABLE,
+                    );
+                    let _ = config_read16_locked(self.bdf, ctrl_off);
+                    // Only touch MSI-X table MMIO if we still own a dedicated mapping
+                    // AND the device's PCI Memory Space Enable (MSE) bit is still set.
+                    if self.msix_table_mapping.is_some()
+                        && self.msix_entry0_virt != 0
+                        && (config_read16_locked(self.bdf, PCI_REG_COMMAND) & PCI_CMD_MEMORY_SPACE)
+                            != 0
+                    {
+                        unsafe {
+                            write_volatile((self.msix_entry0_virt + 12) as *mut u32, 1);
+                            let _ = read_volatile((self.msix_entry0_virt + 12) as *const u32);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(handle) = self.ir_handle.take() {
+            let _ = iommu::free_device_msi_irte(self.bdf.to_iommu_id(), handle);
+        }
+        free_msi_vector_hook(self.vector);
+        let _ = self.msix_table_mapping.take();
+    }
+
+    /// Commit any dedicated MSI-X table MMIO mapping once device publication commits.
+    pub fn commit_mmio(&mut self) {
+        if let Some(ref mut mapping) = self.msix_table_mapping {
+            mapping.commit();
+        }
+    }
+
+    /// Quarantine this MSI allocation without releasing vector/IRTE/MMIO (used
+    /// when controller DMA quiescence could not be proven).
+    pub fn quarantine(mut self) {
+        self.active = false;
+        if let Some(ref mut mapping) = self.msix_table_mapping {
+            mapping.commit();
+        }
+        let _ = self.ir_handle.take();
+    }
+}
+
+impl Drop for MsiAllocation {
+    fn drop(&mut self) {
+        self.disable_inner();
+    }
+}
+
+// ============================================================================
+// Pure ACPI MCFG Table Parser (Host-Testable)
+// ============================================================================
+
+/// Parse and validate an ACPI `MCFG` table into up to `MAX_ECAM_SEGMENTS`
+/// [`EcamSegment`] records.
+pub fn parse_mcfg_table(
+    bytes: &[u8],
+) -> Result<([EcamSegment; MAX_ECAM_SEGMENTS], usize), PcieError> {
+    if bytes.len() < MCFG_HEADER_BYTES {
+        return Err(PcieError::InvalidLength);
+    }
+    if &bytes[0..4] != b"MCFG" {
+        return Err(PcieError::InvalidSignature);
+    }
+    let declared_len = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    if declared_len < MCFG_HEADER_BYTES || declared_len > bytes.len() {
+        return Err(PcieError::InvalidLength);
+    }
+    let table = &bytes[..declared_len];
+    let checksum = table.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+    if checksum != 0 {
+        return Err(PcieError::InvalidChecksum);
+    }
+
+    let entries_bytes = declared_len - MCFG_HEADER_BYTES;
+    if entries_bytes % MCFG_ENTRY_BYTES != 0 {
+        return Err(PcieError::InvalidLength);
+    }
+    let entry_count = entries_bytes / MCFG_ENTRY_BYTES;
+    if entry_count == 0 {
+        return Err(PcieError::InvalidLength);
+    }
+
+    let mut out = [EcamSegment::default(); MAX_ECAM_SEGMENTS];
+    let mut stored = 0usize;
+
+    for i in 0..entry_count {
+        let off = MCFG_HEADER_BYTES + i * MCFG_ENTRY_BYTES;
+        let base_address = u64::from_le_bytes([
+            table[off],
+            table[off + 1],
+            table[off + 2],
+            table[off + 3],
+            table[off + 4],
+            table[off + 5],
+            table[off + 6],
+            table[off + 7],
+        ]);
+        let segment_group = u16::from_le_bytes([table[off + 8], table[off + 9]]);
+        let start_bus = table[off + 10];
+        let end_bus = table[off + 11];
+
+        if base_address == 0
+            || (base_address & (ECAM_BYTES_PER_BUS - 1)) != 0
+            || start_bus > end_bus
+        {
+            return Err(PcieError::InvalidEntry);
+        }
+        // Validate the entire physical span covered by `start_bus..=end_bus`.
+        let bus_count = (end_bus as u64 - start_bus as u64) + 1;
+        let span_start = base_address
+            .checked_add((start_bus as u64).saturating_mul(ECAM_BYTES_PER_BUS))
+            .ok_or(PcieError::AddressOverflow)?;
+        let span_bytes = bus_count
+            .checked_mul(ECAM_BYTES_PER_BUS)
+            .ok_or(PcieError::AddressOverflow)?;
+        let _span_end = span_start
+            .checked_add(span_bytes)
+            .ok_or(PcieError::AddressOverflow)?;
+
+        if stored < MAX_ECAM_SEGMENTS {
+            out[stored] = EcamSegment {
+                base_address,
+                segment_group,
+                start_bus,
+                end_bus,
+            };
+            stored += 1;
+        }
+    }
+
+    Ok((out, stored))
+}
+
+// ============================================================================
+// Pure Capability Walkers (Host-Testable)
+// ============================================================================
+
+/// Walk a PCI device's standard capability list (offsets `0x40..0xFC`) using a
+/// caller-supplied 32-bit aligned config reader `read32(aligned_offset)`.
+/// Rejects malformed pointers and firmware cycles.
+pub fn walk_standard_capabilities(
+    mut read32: impl FnMut(u16) -> u32,
+    target_cap_id: u8,
+) -> Option<u8> {
+    let status = (read32(PCI_REG_COMMAND) >> 16) as u16;
+    if (status & PCI_STATUS_CAP_LIST) == 0 {
+        return None;
+    }
+    let mut ptr = (read32(PCI_REG_CAP_PTR) & 0xFC) as u8;
+    // 64 aligned dword slots cover offsets 0x00..0xFC (bits 0..63).
+    let mut visited = 0u64;
+
+    for _ in 0..MAX_STD_CAP_HOPS {
+        if ptr < 0x40 {
+            return None;
+        }
+        let slot = (ptr >> 2) as u32;
+        if (visited & (1u64 << slot)) != 0 {
+            return None;
+        }
+        visited |= 1u64 << slot;
+
+        let hdr = read32(ptr as u16);
+        let cap_id = (hdr & 0xFF) as u8;
+        let next = ((hdr >> 8) & 0xFC) as u8;
+        if cap_id == target_cap_id {
+            return Some(ptr);
+        }
+        if next == 0 {
+            return None;
+        }
+        ptr = next;
+    }
+    None
+}
+
+/// Walk a PCIe device's extended capability list (offsets `0x100..0xFFC`) using
+/// a caller-supplied 32-bit aligned config reader `read32(aligned_offset)`.
+/// Rejects malformed pointers and firmware cycles.
+pub fn walk_extended_capabilities(
+    mut read32: impl FnMut(u16) -> u32,
+    target_ext_cap_id: u16,
+) -> Option<u16> {
+    let mut ptr: u16 = 0x100;
+    let mut visited_offsets = [0u16; MAX_EXT_CAP_HOPS];
+
+    for hop in 0..MAX_EXT_CAP_HOPS {
+        if ptr < 0x100 || ptr >= 0xFFC || (ptr & 0x3) != 0 {
+            return None;
+        }
+        if visited_offsets[..hop].contains(&ptr) {
+            return None;
+        }
+        visited_offsets[hop] = ptr;
+
+        let hdr = read32(ptr);
+        if hdr == 0 || hdr == u32::MAX {
+            return None;
+        }
+        let ext_id = (hdr & 0xFFFF) as u16;
+        let next = ((hdr >> 20) & 0xFFC) as u16;
+        if ext_id == target_ext_cap_id {
+            return Some(ptr);
+        }
+        if next == 0 {
+            return None;
+        }
+        ptr = next;
+    }
+    None
+}
+
+// ============================================================================
+// Global ECAM Registry & On-Demand Bus Mapping
+// ============================================================================
+
+struct MappedEcamBus {
+    segment: u16,
+    bus: u8,
+    virt_base: u64,
+    mapping: MappedMmioWindow,
+    pinned: bool,
+}
+
+struct EcamState {
+    segments: [EcamSegment; MAX_ECAM_SEGMENTS],
+    segment_count: usize,
+    mapped_buses: [Option<MappedEcamBus>; MAX_MAPPED_ECAM_BUSES],
+}
+
+impl EcamState {
+    const fn new() -> Self {
+        Self {
+            segments: [EcamSegment {
+                base_address: 0,
+                segment_group: 0,
+                start_bus: 0,
+                end_bus: 0,
+            }; MAX_ECAM_SEGMENTS],
+            segment_count: 0,
+            mapped_buses: [const { None }; MAX_MAPPED_ECAM_BUSES],
+        }
+    }
+
+    fn find_bus_phys(&self, segment: u16, bus: u8) -> Option<u64> {
+        for seg in &self.segments[..self.segment_count] {
+            if seg.segment_group == segment {
+                if let Some(phys) = seg.bus_phys_base(bus) {
+                    return Some(phys);
+                }
+            }
+        }
+        None
+    }
+
+    fn get_or_map_bus_virt(&mut self, segment: u16, bus: u8) -> Option<u64> {
+        for entry in self.mapped_buses.iter().flatten() {
+            if entry.segment == segment && entry.bus == bus {
+                return Some(entry.virt_base);
+            }
+        }
+        let phys = self.find_bus_phys(segment, bus)?;
+        let free_slot = match self.mapped_buses.iter().position(Option::is_none) {
+            Some(slot) => slot,
+            None => {
+                // Evict an unpinned probe bus window if all slots are occupied.
+                let evict = self
+                    .mapped_buses
+                    .iter()
+                    .position(|slot| slot.as_ref().is_some_and(|b| !b.pinned))?;
+                let _ = self.mapped_buses[evict].take();
+                evict
+            }
+        };
+        let mapping = crate::map_single_mmio_window(phys, ECAM_BYTES_PER_BUS as usize).ok()?;
+        let virt = mapping.virt_base();
+        self.mapped_buses[free_slot] = Some(MappedEcamBus {
+            segment,
+            bus,
+            virt_base: virt,
+            mapping,
+            pinned: false,
+        });
+        Some(virt)
+    }
+
+    fn pin_bus(&mut self, segment: u16, bus: u8) {
+        for entry in self.mapped_buses.iter_mut().flatten() {
+            if entry.segment == segment && entry.bus == bus {
+                entry.pinned = true;
+                entry.mapping.commit();
+                break;
+            }
+        }
+    }
+
+    fn release_unpinned_bus(&mut self, segment: u16, bus: u8) {
+        for slot in self.mapped_buses.iter_mut() {
+            if slot
+                .as_ref()
+                .is_some_and(|b| b.segment == segment && b.bus == bus && !b.pinned)
+            {
+                let _ = slot.take();
+                break;
+            }
+        }
+    }
+}
+
+static ECAM_STATE: Mutex<EcamState> = Mutex::new(EcamState::new());
+static ECAM_AVAILABLE: AtomicBool = AtomicBool::new(false);
+
+/// Initialize PCIe ECAM configuration access from a raw ACPI `MCFG` table.
+/// Rejects repeat initialization once already configured so mapped bus windows
+/// can never become stale.
+pub fn init_ecam_from_mcfg(mcfg_bytes: &[u8]) -> Result<usize, PcieError> {
+    let (segments, count) = parse_mcfg_table(mcfg_bytes)?;
+    let mut state = ECAM_STATE.lock();
+    if state.segment_count != 0 {
+        return Err(PcieError::AlreadyInitialized);
+    }
+    state.segments = segments;
+    state.segment_count = count;
+    ECAM_AVAILABLE.store(count > 0, Ordering::Release);
+    Ok(count)
+}
+
+/// True if at least one ACPI `MCFG` ECAM segment has been registered.
+#[inline]
+pub fn ecam_is_available() -> bool {
+    ECAM_AVAILABLE.load(Ordering::Acquire)
+}
+
+/// Return a snapshot of discovered ECAM segments (for diagnostics and scanning).
+pub fn ecam_segments() -> ([EcamSegment; MAX_ECAM_SEGMENTS], usize) {
+    let state = ECAM_STATE.lock();
+    (state.segments, state.segment_count)
+}
+
+/// Pin a mapped ECAM bus window permanently (called once a live driver binds a
+/// device on `(segment, bus)`).
+pub fn pin_ecam_bus(segment: u16, bus: u8) {
+    if ecam_is_available() {
+        ECAM_STATE.lock().pin_bus(segment, bus);
+    }
+}
+
+/// Release an unpinned ECAM bus mapping after probing an empty bus so unused
+/// buses neither exhaust `MAX_MAPPED_ECAM_BUSES` nor leak VA space.
+pub fn release_unused_ecam_bus(segment: u16, bus: u8) {
+    if ecam_is_available() {
+        let _pci_guard = iommu::PCI_CONFIG_LOCK.lock();
+        ECAM_STATE.lock().release_unpinned_bus(segment, bus);
+    }
+}
+
+// ============================================================================
+// Configuration Space Access (ECAM with Legacy CF8/CFC Fallback)
+// ============================================================================
+
+#[inline]
+unsafe fn outl(port: u16, val: u32) {
+    asm!("out dx, eax", in("dx") port, in("eax") val, options(nostack, preserves_flags));
+}
+
+#[inline]
+unsafe fn inl(port: u16) -> u32 {
+    let val: u32;
+    asm!("in eax, dx", out("eax") val, in("dx") port, options(nostack, preserves_flags));
+    val
+}
+
+#[inline]
+unsafe fn outw(port: u16, val: u16) {
+    asm!("out dx, ax", in("dx") port, in("ax") val, options(nostack, preserves_flags));
+}
+
+fn legacy_read32_locked(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
+    let aligned = (offset & 0xFC) as u32;
+    let address = 0x8000_0000u32
+        | ((bus as u32) << 16)
+        | ((dev as u32) << 11)
+        | ((func as u32) << 8)
+        | aligned;
+    unsafe {
+        outl(PCI_CONFIG_ADDRESS, address);
+        inl(PCI_CONFIG_DATA)
+    }
+}
+
+fn legacy_write32_locked(bus: u8, dev: u8, func: u8, offset: u8, val: u32) {
+    let aligned = (offset & 0xFC) as u32;
+    let address = 0x8000_0000u32
+        | ((bus as u32) << 16)
+        | ((dev as u32) << 11)
+        | ((func as u32) << 8)
+        | aligned;
+    unsafe {
+        outl(PCI_CONFIG_ADDRESS, address);
+        outl(PCI_CONFIG_DATA, val);
+    }
+}
+
+/// Write 16 bits directly to `0xCFC + (offset & 2)` so writing `PCI_REG_COMMAND`
+/// (`0x04`) never clobbers latched RW1C bits in `PCI_REG_STATUS` (`0x06`).
+fn legacy_write16_locked(bus: u8, dev: u8, func: u8, offset: u8, val: u16) {
+    let aligned = (offset & 0xFC) as u32;
+    let address = 0x8000_0000u32
+        | ((bus as u32) << 16)
+        | ((dev as u32) << 11)
+        | ((func as u32) << 8)
+        | aligned;
+    let port = PCI_CONFIG_DATA + ((offset & 2) as u16);
+    unsafe {
+        outl(PCI_CONFIG_ADDRESS, address);
+        outw(port, val);
+    }
+}
+
+/// Caller must hold `iommu::PCI_CONFIG_LOCK`.
+fn ecam_addr_locked(bdf: PciBdf, offset: u16, access_width: u16) -> Option<u64> {
+    if !ecam_is_available()
+        || bdf.device >= 32
+        || bdf.function >= 8
+        || offset.checked_add(access_width)? > PCIE_CONFIG_SPACE_BYTES as u16
+    {
+        return None;
+    }
+    let bus_virt = ECAM_STATE
+        .lock()
+        .get_or_map_bus_virt(bdf.segment, bdf.bus)?;
+    let fn_off = ((bdf.device as u64) << 15) | ((bdf.function as u64) << 12) | (offset as u64);
+    bus_virt.checked_add(fn_off)
+}
+
+fn config_read32_locked(bdf: PciBdf, offset: u16) -> u32 {
+    if offset >= PCIE_CONFIG_SPACE_BYTES as u16 || bdf.device >= 32 || bdf.function >= 8 {
+        return u32::MAX;
+    }
+    let aligned = offset & 0xFFC;
+    if let Some(addr) = ecam_addr_locked(bdf, aligned, 4) {
+        return unsafe { read_volatile(addr as *const u32) };
+    }
+    if bdf.segment != 0 || aligned >= 256 {
+        return u32::MAX;
+    }
+    legacy_read32_locked(bdf.bus, bdf.device, bdf.function, aligned as u8)
+}
+
+fn config_write32_locked(bdf: PciBdf, offset: u16, val: u32) {
+    if offset >= PCIE_CONFIG_SPACE_BYTES as u16 || bdf.device >= 32 || bdf.function >= 8 {
+        return;
+    }
+    let aligned = offset & 0xFFC;
+    if let Some(addr) = ecam_addr_locked(bdf, aligned, 4) {
+        unsafe { write_volatile(addr as *mut u32, val) };
+        return;
+    }
+    if bdf.segment != 0 || aligned >= 256 {
+        return;
+    }
+    legacy_write32_locked(bdf.bus, bdf.device, bdf.function, aligned as u8, val);
+}
+
+#[inline]
+fn config_read16_locked(bdf: PciBdf, offset: u16) -> u16 {
+    if offset >= PCIE_CONFIG_SPACE_BYTES as u16 {
+        return u16::MAX;
+    }
+    let shift = ((offset & 2) * 8) as u32;
+    (config_read32_locked(bdf, offset & 0xFFC) >> shift) as u16
+}
+
+fn config_write16_locked(bdf: PciBdf, offset: u16, val: u16) {
+    if offset >= PCIE_CONFIG_SPACE_BYTES as u16 || bdf.device >= 32 || bdf.function >= 8 {
+        return;
+    }
+    let aligned16 = offset & 0xFFE;
+    if let Some(addr) = ecam_addr_locked(bdf, aligned16, 2) {
+        unsafe { write_volatile(addr as *mut u16, val) };
+        return;
+    }
+    if bdf.segment != 0 || aligned16 >= 256 {
+        return;
+    }
+    legacy_write16_locked(bdf.bus, bdf.device, bdf.function, aligned16 as u8, val);
+}
+
+/// Read 32 bits from PCI/PCIe configuration space (supports full 4 KiB offset
+/// via ECAM, or 256-byte offset via legacy CF8/CFC on segment 0).
+pub fn config_read32(bdf: PciBdf, offset: u16) -> u32 {
+    if offset >= PCIE_CONFIG_SPACE_BYTES as u16 {
+        return u32::MAX;
+    }
+    let _guard = iommu::PCI_CONFIG_LOCK.lock();
+    config_read32_locked(bdf, offset)
+}
+
+/// Write 32 bits to PCI/PCIe configuration space.
+pub fn config_write32(bdf: PciBdf, offset: u16, val: u32) {
+    if offset >= PCIE_CONFIG_SPACE_BYTES as u16 {
+        return;
+    }
+    let _guard = iommu::PCI_CONFIG_LOCK.lock();
+    config_write32_locked(bdf, offset, val);
+}
+
+/// Read 16 bits from PCI/PCIe configuration space.
+#[inline]
+pub fn config_read16(bdf: PciBdf, offset: u16) -> u16 {
+    if offset >= PCIE_CONFIG_SPACE_BYTES as u16 {
+        return u16::MAX;
+    }
+    let _guard = iommu::PCI_CONFIG_LOCK.lock();
+    config_read16_locked(bdf, offset)
+}
+
+/// Read 8 bits from PCI/PCIe configuration space.
+#[inline]
+pub fn config_read8(bdf: PciBdf, offset: u16) -> u8 {
+    if offset >= PCIE_CONFIG_SPACE_BYTES as u16 {
+        return u8::MAX;
+    }
+    let _guard = iommu::PCI_CONFIG_LOCK.lock();
+    let shift = ((offset & 3) * 8) as u32;
+    (config_read32_locked(bdf, offset & 0xFFC) >> shift) as u8
+}
+
+/// Write 16 bits to PCI/PCIe configuration space.
+pub fn config_write16(bdf: PciBdf, offset: u16, val: u16) {
+    if offset >= PCIE_CONFIG_SPACE_BYTES as u16 {
+        return;
+    }
+    let _guard = iommu::PCI_CONFIG_LOCK.lock();
+    config_write16_locked(bdf, offset, val);
+}
+
+/// Locate standard PCI capability `cap_id` for `bdf`.
+pub fn find_capability(bdf: PciBdf, cap_id: u8) -> Option<u8> {
+    let _guard = iommu::PCI_CONFIG_LOCK.lock();
+    walk_standard_capabilities(|off| config_read32_locked(bdf, off), cap_id)
+}
+
+/// Locate PCIe extended capability `ext_cap_id` (`0x100..0xFFC`) for `bdf`.
+/// Returns `None` when ECAM is unavailable.
+pub fn find_extended_capability(bdf: PciBdf, ext_cap_id: u16) -> Option<u16> {
+    if !ecam_is_available() {
+        return None;
+    }
+    let _guard = iommu::PCI_CONFIG_LOCK.lock();
+    walk_extended_capabilities(|off| config_read32_locked(bdf, off), ext_cap_id)
+}
+
+/// Atomically disable and verify PCI Memory Space Enable and Bus Master Enable
+/// under `iommu::PCI_CONFIG_LOCK`.
+#[must_use]
+pub fn disable_memory_and_bus_master(bdf: PciBdf) -> bool {
+    let _guard = iommu::PCI_CONFIG_LOCK.lock();
+    let cmd = config_read16_locked(bdf, PCI_REG_COMMAND);
+    let mask = PCI_CMD_MEMORY_SPACE | PCI_CMD_BUS_MASTER;
+    config_write16_locked(bdf, PCI_REG_COMMAND, cmd & !mask);
+    (config_read16_locked(bdf, PCI_REG_COMMAND) & mask) == 0
+}
+
+/// Atomically enable and verify PCI Memory Space Enable and Bus Master Enable
+/// under `iommu::PCI_CONFIG_LOCK`.
+pub fn enable_memory_and_bus_master(bdf: PciBdf) -> bool {
+    let _guard = iommu::PCI_CONFIG_LOCK.lock();
+    let cmd = config_read16_locked(bdf, PCI_REG_COMMAND);
+    let mask = PCI_CMD_MEMORY_SPACE | PCI_CMD_BUS_MASTER;
+    config_write16_locked(bdf, PCI_REG_COMMAND, cmd | mask);
+    (config_read16_locked(bdf, PCI_REG_COMMAND) & mask) == mask
+}
+
+/// Probe and size an MMIO BAR (`bar_index` in `0..=5`) atomically under
+/// `iommu::PCI_CONFIG_LOCK`.
+///
+/// Validates:
+/// - `bar_index` is not the upper half of a preceding 64-bit BAR
+/// - BAR is MMIO (`bit 0 == 0`) with valid type `0` (32-bit) or `2` (64-bit)
+/// - MSE and BME are cleared and verified `0` before writing sizing all-ones
+/// - Power-of-two size, natural alignment (`phys_base % size == 0`), no overflow
+pub fn probe_mmio_bar(bdf: PciBdf, bar_index: u8) -> Option<PciBarInfo> {
+    if bar_index >= 6 {
+        return None;
+    }
+    let _guard = iommu::PCI_CONFIG_LOCK.lock();
+    probe_mmio_bar_locked(bdf, bar_index)
+}
+
+fn probe_mmio_bar_locked(bdf: PciBdf, bar_index: u8) -> Option<PciBarInfo> {
+    if bar_index >= 6 {
+        return None;
+    }
+    // Walk BARs 0..bar_index so an upper half of a 64-bit BAR can never be misread as a BAR.
+    let mut i = 0u8;
+    while i < bar_index {
+        let raw = config_read32_locked(bdf, PCI_REG_BAR0 + (i as u16) * 4);
+        let is_mem = (raw & 1) == 0;
+        let is_64 = is_mem && (((raw >> 1) & 0x3) == 0x2);
+        if is_64 {
+            if i + 1 == bar_index {
+                return None;
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+
+    let bar_off = PCI_REG_BAR0 + (bar_index as u16) * 4;
+    let orig_cmd = config_read16_locked(bdf, PCI_REG_COMMAND);
+    let orig_lo = config_read32_locked(bdf, bar_off);
+
+    // Must be an MMIO BAR (bit 0 == 0) with valid type 0 (32-bit) or 2 (64-bit).
+    if (orig_lo & 1) != 0 {
+        return None;
+    }
+    let bar_type = (orig_lo >> 1) & 0x3;
+    let is_64bit = match bar_type {
+        0 => false,
+        2 => {
+            if bar_index >= 5 {
+                return None;
+            }
+            true
+        }
+        _ => return None,
+    };
+    let orig_hi = if is_64bit {
+        config_read32_locked(bdf, bar_off + 4)
+    } else {
+        0
+    };
+
+    let phys_base = ((orig_hi as u64) << 32) | ((orig_lo & !0xFu32) as u64);
+    if phys_base == 0 {
+        return None;
+    }
+
+    // Clear and verify MSE/BME/IOSE before writing all-ones to size the BAR.
+    let decode_mask = PCI_CMD_MEMORY_SPACE | PCI_CMD_BUS_MASTER | PCI_CMD_IO_SPACE;
+    config_write16_locked(bdf, PCI_REG_COMMAND, orig_cmd & !decode_mask);
+    if (config_read16_locked(bdf, PCI_REG_COMMAND) & (PCI_CMD_MEMORY_SPACE | PCI_CMD_BUS_MASTER))
+        != 0
+    {
+        config_write16_locked(bdf, PCI_REG_COMMAND, orig_cmd);
+        return None;
+    }
+
+    config_write32_locked(bdf, bar_off, u32::MAX);
+    let size_lo = config_read32_locked(bdf, bar_off);
+    let size_hi = if is_64bit {
+        config_write32_locked(bdf, bar_off + 4, u32::MAX);
+        config_read32_locked(bdf, bar_off + 4)
+    } else {
+        u32::MAX
+    };
+
+    // Restore original BAR registers and command register immediately.
+    config_write32_locked(bdf, bar_off, orig_lo);
+    if is_64bit {
+        config_write32_locked(bdf, bar_off + 4, orig_hi);
+    }
+    config_write16_locked(bdf, PCI_REG_COMMAND, orig_cmd);
+
+    let mask = ((size_hi as u64) << 32) | ((size_lo & !0xFu32) as u64);
+    if mask == 0 || mask == u64::MAX {
+        return None;
+    }
+    let size = (!mask).wrapping_add(1);
+    if size == 0 || !size.is_power_of_two() || (phys_base & (size - 1)) != 0 {
+        return None;
+    }
+    phys_base.checked_add(size)?;
+
+    Some(PciBarInfo {
+        phys_base,
+        size,
+        is_64bit,
+    })
+}
+
+/// Pre-probe a device's MSI-X table BAR (if it uses a separate BAR or lies
+/// outside BAR0) while MSE/BME are still disabled during controller bring-up.
+pub fn preprobe_msix_bar(bdf: PciBdf) -> Option<PreprobedMsixBar> {
+    let _guard = iommu::PCI_CONFIG_LOCK.lock();
+    let cap = walk_standard_capabilities(|off| config_read32_locked(bdf, off), PCI_CAP_ID_MSIX)?;
+    if (cap as u16) + 12 > 0x100 {
+        return None;
+    }
+    let table_reg = config_read32_locked(bdf, cap as u16 + 4);
+    let bir = (table_reg & 0x7) as u8;
+    let bar = probe_mmio_bar_locked(bdf, bir)?;
+    Some(PreprobedMsixBar { bir, bar })
+}
+
+// ============================================================================
+// MSI / MSI-X Interrupt Allocator Hooks & Device Programming
+// ============================================================================
+
+struct MsiHooks {
+    alloc_vector: fn(Option<fn(u8)>) -> Option<u8>,
+    free_vector: fn(u8),
+    target_lapic_id: fn() -> u32,
+    irq_count: fn(u8) -> u64,
+}
+
+static MSI_HOOKS: spin::Once<MsiHooks> = spin::Once::new();
+
+/// Register architecture-level MSI vector allocator callbacks (`arch::msi`).
+pub fn register_msi_hooks(
+    alloc_vector: fn(Option<fn(u8)>) -> Option<u8>,
+    free_vector: fn(u8),
+    target_lapic_id: fn() -> u32,
+    irq_count: fn(u8) -> u64,
+) {
+    MSI_HOOKS.call_once(|| MsiHooks {
+        alloc_vector,
+        free_vector,
+        target_lapic_id,
+        irq_count,
+    });
+}
+
+fn free_msi_vector_hook(vector: u8) {
+    if let Some(hooks) = MSI_HOOKS.get() {
+        (hooks.free_vector)(vector);
+    }
+}
+
+/// Query cumulative MSI interrupt count for `vector`.
+pub fn msi_irq_count(vector: u8) -> u64 {
+    MSI_HOOKS.get().map(|h| (h.irq_count)(vector)).unwrap_or(0)
+}
+
+/// Compute MSI `(addr_lo, addr_hi, data)` for direct LAPIC delivery (requires
+/// 8-bit xAPIC destination ID `<= 255`).
+pub fn encode_direct_msi_message(dest_lapic_id: u32, vector: u8) -> Option<(u32, u32, u32)> {
+    if dest_lapic_id > 255 {
+        return None;
+    }
+    let addr = LAPIC_MSI_ADDR_BASE | ((dest_lapic_id as u64) << 12);
+    Some((addr as u32, (addr >> 32) as u32, vector as u32))
+}
+
+/// Enable PCI MSI-X (preferred) or MSI (fallback) for `bdf`, routing vector 0
+/// to `handler` on the BSP LAPIC (using VT-d interrupt remapping when active).
+///
+/// Requires any separate MSI-X BAR to be passed via `preprobed_msix_bar` so
+/// this function NEVER clears MSE/BME or sizes BARs on a live controller.
+pub fn enable_device_msi(
+    bdf: PciBdf,
+    handler: Option<fn(u8)>,
+    bar0_mapped: Option<(u64, u64, usize)>,
+    preprobed_msix_bar: Option<PreprobedMsixBar>,
+) -> Result<MsiAllocation, PcieError> {
+    let hooks = MSI_HOOKS.get().ok_or(PcieError::NoMsiAllocator)?;
+    let msix_cap = find_capability(bdf, PCI_CAP_ID_MSIX);
+    let msi_cap = find_capability(bdf, PCI_CAP_ID_MSI);
+    if msix_cap.is_none() && msi_cap.is_none() {
+        return Err(PcieError::NoMsiCapability);
+    }
+
+    let dest_lapic = (hooks.target_lapic_id)();
+    let vector = (hooks.alloc_vector)(handler).ok_or(PcieError::NoFreeVector)?;
+
+    // Allocate VT-d IRTE if interrupt remapping is active; fail closed on IOMMU error.
+    let mut ir_handle = match iommu::allocate_device_msi_irte(bdf.to_iommu_id(), vector, dest_lapic)
+    {
+        Ok(handle) => handle,
+        Err(_) => {
+            (hooks.free_vector)(vector);
+            return Err(PcieError::IommuIrFailed);
+        }
+    };
+
+    let (addr_lo, addr_hi, msg_data) = match ir_handle {
+        Some(ref handle) => (
+            handle.msi_address_lo(),
+            handle.msi_address_hi(),
+            handle.msi_data(),
+        ),
+        None => match encode_direct_msi_message(dest_lapic, vector) {
+            Some(msg) => msg,
+            None => {
+                (hooks.free_vector)(vector);
+                return Err(PcieError::IommuIrFailed);
+            }
+        },
+    };
+
+    // Prefer MSI-X when present.
+    if let Some(cap) = msix_cap {
+        match configure_msix(
+            bdf,
+            cap,
+            msi_cap,
+            vector,
+            addr_lo,
+            addr_hi,
+            msg_data,
+            ir_handle.take(),
+            bar0_mapped,
+            preprobed_msix_bar,
+        ) {
+            Ok(alloc) => return Ok(alloc),
+            Err(returned_ir) => {
+                ir_handle = returned_ir;
+            }
+        }
+    }
+
+    // Fall back to standard MSI.
+    if let Some(cap) = msi_cap {
+        return configure_msi(
+            bdf,
+            cap,
+            msix_cap,
+            vector,
+            addr_lo,
+            addr_hi,
+            msg_data,
+            ir_handle.take(),
+        );
+    }
+
+    if let Some(handle) = ir_handle {
+        let _ = iommu::free_device_msi_irte(bdf.to_iommu_id(), handle);
+    }
+    (hooks.free_vector)(vector);
+    Err(PcieError::NoMsiCapability)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn configure_msix(
+    bdf: PciBdf,
+    cap: u8,
+    msi_cap: Option<u8>,
+    vector: u8,
+    addr_lo: u32,
+    addr_hi: u32,
+    msg_data: u32,
+    ir_handle: Option<IrteHandle>,
+    bar0_mapped: Option<(u64, u64, usize)>,
+    preprobed_msix_bar: Option<PreprobedMsixBar>,
+) -> Result<MsiAllocation, Option<IrteHandle>> {
+    // MSI-X capability header is 12 bytes (offsets cap..cap+12 must fit inside 256B config space).
+    if (cap as u16) + 12 > 0x100 {
+        return Err(ir_handle);
+    }
+
+    let (ctrl, table_entries, bir, table_offset) = {
+        let _guard = iommu::PCI_CONFIG_LOCK.lock();
+        let ctrl = config_read16_locked(bdf, cap as u16 + 2);
+        let table_entries = ((ctrl & MSIX_CTRL_TABLE_SIZE_MASK) as usize) + 1;
+        let table_reg = config_read32_locked(bdf, cap as u16 + 4);
+        let bir = (table_reg & 0x7) as u8;
+        let table_offset = (table_reg & !0x7u32) as u64;
+        (ctrl, table_entries, bir, table_offset)
+    };
+    let Some(table_bytes) = table_entries.checked_mul(16) else {
+        return Err(ir_handle);
+    };
+
+    let (dedicated_mapping, entry0_virt) = if bir == 0
+        && bar0_mapped.is_some_and(|(_, _, len)| {
+            table_offset
+                .checked_add(table_bytes as u64)
+                .is_some_and(|end| end <= len as u64)
+        }) {
+        let (_, bar0_virt, _) = bar0_mapped.unwrap();
+        let Some(virt) = bar0_virt.checked_add(table_offset) else {
+            return Err(ir_handle);
+        };
+        (None, virt)
+    } else if let Some(pre) = preprobed_msix_bar.filter(|p| p.bir == bir) {
+        let Some(table_end) = table_offset.checked_add(table_bytes as u64) else {
+            return Err(ir_handle);
+        };
+        if table_end > pre.bar.size {
+            return Err(ir_handle);
+        }
+        let Some(table_phys) = pre.bar.phys_base.checked_add(table_offset) else {
+            return Err(ir_handle);
+        };
+        let page_phys = table_phys & !0xFFFu64;
+        let page_off = table_phys - page_phys;
+        let map_len = ((page_off + table_bytes as u64 + 4095) & !0xFFFu64) as usize;
+        let Ok(mapping) = crate::map_single_mmio_window(page_phys, map_len) else {
+            return Err(ir_handle);
+        };
+        let Some(virt) = mapping.virt_base().checked_add(page_off) else {
+            return Err(ir_handle);
+        };
+        (Some(mapping), virt)
+    } else {
+        // Never call probe_mmio_bar on a live device; fall back to MSI if BAR wasn't pre-probed.
+        return Err(ir_handle);
+    };
+
+    // Enforce PCIe mutual exclusion: disable standard MSI if present, disable INTx,
+    // and enable MSI-X with Function Mask set while programming the table.
+    {
+        let _guard = iommu::PCI_CONFIG_LOCK.lock();
+        if let Some(mcap) = msi_cap {
+            if (mcap as u16) + 4 <= 0x100 {
+                let mctrl = config_read16_locked(bdf, mcap as u16 + 2);
+                if (mctrl & MSI_CTRL_ENABLE) != 0 {
+                    config_write16_locked(bdf, mcap as u16 + 2, mctrl & !MSI_CTRL_ENABLE);
+                }
+            }
+        }
+        let cmd = config_read16_locked(bdf, PCI_REG_COMMAND);
+        config_write16_locked(bdf, PCI_REG_COMMAND, cmd | PCI_CMD_INTX_DISABLE);
+        config_write16_locked(
+            bdf,
+            cap as u16 + 2,
+            ctrl | MSIX_CTRL_ENABLE | MSIX_CTRL_FUNC_MASK,
+        );
+    }
+
+    // Mask all unused MSI-X table entries (1..table_entries) before clearing Function Mask.
+    for idx in 1..table_entries {
+        let entry_ctrl = entry0_virt + (idx as u64) * 16 + 12;
+        unsafe {
+            write_volatile(entry_ctrl as *mut u32, 1u32);
+        }
+    }
+
+    // Program MSI-X Table Entry 0 (addr_lo, addr_hi, msg_data, vector_ctrl=0) and flush via readback.
+    unsafe {
+        write_volatile(entry0_virt as *mut u32, addr_lo);
+        write_volatile((entry0_virt + 4) as *mut u32, addr_hi);
+        write_volatile((entry0_virt + 8) as *mut u32, msg_data);
+        write_volatile((entry0_virt + 12) as *mut u32, 0u32);
+        let _ = read_volatile((entry0_virt + 12) as *const u32);
+    }
+
+    // Clear Function Mask so entry 0 can deliver interrupts.
+    {
+        let _guard = iommu::PCI_CONFIG_LOCK.lock();
+        config_write16_locked(
+            bdf,
+            cap as u16 + 2,
+            (ctrl | MSIX_CTRL_ENABLE) & !MSIX_CTRL_FUNC_MASK,
+        );
+    }
+
+    Ok(MsiAllocation {
+        vector,
+        mode: MsiMode::MsiX,
+        bdf,
+        cap_offset: cap,
+        msix_table_mapping: dedicated_mapping,
+        msix_entry0_virt: entry0_virt,
+        ir_handle,
+        active: true,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn configure_msi(
+    bdf: PciBdf,
+    cap: u8,
+    msix_cap: Option<u8>,
+    vector: u8,
+    addr_lo: u32,
+    addr_hi: u32,
+    msg_data: u32,
+    ir_handle: Option<IrteHandle>,
+) -> Result<MsiAllocation, PcieError> {
+    if (cap as u16) + 10 > 0x100 {
+        if let Some(handle) = ir_handle {
+            let _ = iommu::free_device_msi_irte(bdf.to_iommu_id(), handle);
+        }
+        free_msi_vector_hook(vector);
+        return Err(PcieError::NoMsiCapability);
+    }
+
+    let _guard = iommu::PCI_CONFIG_LOCK.lock();
+    let ctrl = config_read16_locked(bdf, cap as u16 + 2);
+    let is_64bit = (ctrl & MSI_CTRL_64BIT) != 0;
+    let has_pvm = (ctrl & MSI_CTRL_PVM) != 0;
+    let required_bytes: u16 = match (is_64bit, has_pvm) {
+        (false, false) => 12,
+        (true, false) => 16,
+        (false, true) => 20,
+        (true, true) => 24,
+    };
+    if (cap as u16) + required_bytes > 0x100 || (!is_64bit && addr_hi != 0) {
+        drop(_guard);
+        if let Some(handle) = ir_handle {
+            let _ = iommu::free_device_msi_irte(bdf.to_iommu_id(), handle);
+        }
+        free_msi_vector_hook(vector);
+        return Err(PcieError::NoMsiCapability);
+    }
+
+    // Enforce PCIe mutual exclusion: ensure MSI-X is disabled if present.
+    if let Some(xcap) = msix_cap {
+        if (xcap as u16) + 4 <= 0x100 {
+            let xctrl = config_read16_locked(bdf, xcap as u16 + 2);
+            if (xctrl & MSIX_CTRL_ENABLE) != 0 {
+                config_write16_locked(
+                    bdf,
+                    xcap as u16 + 2,
+                    (xctrl | MSIX_CTRL_FUNC_MASK) & !MSIX_CTRL_ENABLE,
+                );
+            }
+        }
+    }
+
+    // Disable MSI while updating address/data registers.
+    config_write16_locked(bdf, cap as u16 + 2, ctrl & !MSI_CTRL_ENABLE);
+    config_write32_locked(bdf, cap as u16 + 4, addr_lo);
+    if is_64bit {
+        config_write32_locked(bdf, cap as u16 + 8, addr_hi);
+        config_write16_locked(bdf, cap as u16 + 12, (msg_data & 0xFFFF) as u16);
+        if has_pvm {
+            config_write32_locked(bdf, cap as u16 + 16, 0);
+        }
+    } else {
+        config_write16_locked(bdf, cap as u16 + 8, (msg_data & 0xFFFF) as u16);
+        if has_pvm {
+            config_write32_locked(bdf, cap as u16 + 12, 0);
+        }
+    }
+
+    // Disable legacy INTx and enable 1-vector MSI (`MME = 0`, `Enable = 1`).
+    let cmd = config_read16_locked(bdf, PCI_REG_COMMAND);
+    config_write16_locked(bdf, PCI_REG_COMMAND, cmd | PCI_CMD_INTX_DISABLE);
+    let next_ctrl = (ctrl & !MSI_CTRL_MME_MASK) | MSI_CTRL_ENABLE;
+    config_write16_locked(bdf, cap as u16 + 2, next_ctrl);
+
+    Ok(MsiAllocation {
+        vector,
+        mode: MsiMode::Msi,
+        bdf,
+        cap_offset: cap,
+        msix_table_mapping: None,
+        msix_entry0_virt: 0,
+        ir_handle,
+        active: true,
+    })
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_mcfg(entries: &[(u64, u16, u8, u8)]) -> alloc::vec::Vec<u8> {
+        let total = MCFG_HEADER_BYTES + entries.len() * MCFG_ENTRY_BYTES;
+        let mut buf = alloc::vec![0u8; total];
+        buf[0..4].copy_from_slice(b"MCFG");
+        buf[4..8].copy_from_slice(&(total as u32).to_le_bytes());
+        buf[8] = 1; // revision
+        for (i, &(base, seg, start_bus, end_bus)) in entries.iter().enumerate() {
+            let off = MCFG_HEADER_BYTES + i * MCFG_ENTRY_BYTES;
+            buf[off..off + 8].copy_from_slice(&base.to_le_bytes());
+            buf[off + 8..off + 10].copy_from_slice(&seg.to_le_bytes());
+            buf[off + 10] = start_bus;
+            buf[off + 11] = end_bus;
+        }
+        let sum = buf.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+        buf[9] = 0u8.wrapping_sub(sum);
+        buf
+    }
+
+    #[test]
+    fn mcfg_parser_accepts_valid_multi_segment_table() {
+        let raw = build_mcfg(&[(0xB000_0000, 0, 0, 255), (0xC000_0000, 1, 0, 31)]);
+        let (segs, count) = parse_mcfg_table(&raw).expect("valid MCFG");
+        assert_eq!(count, 2);
+        assert_eq!(segs[0].base_address, 0xB000_0000);
+        assert_eq!(segs[0].segment_group, 0);
+        assert_eq!(segs[0].start_bus, 0);
+        assert_eq!(segs[0].end_bus, 255);
+        assert_eq!(segs[0].bus_phys_base(3), Some(0xB030_0000));
+        assert_eq!(segs[1].segment_group, 1);
+        assert_eq!(segs[1].bus_phys_base(32), None);
+    }
+
+    #[test]
+    fn mcfg_parser_rejects_bad_checksum_alignment_and_bus_order() {
+        let mut bad_cksum = build_mcfg(&[(0xB000_0000, 0, 0, 15)]);
+        bad_cksum[9] ^= 1;
+        assert_eq!(
+            parse_mcfg_table(&bad_cksum),
+            Err(PcieError::InvalidChecksum)
+        );
+
+        let unaligned = build_mcfg(&[(0xB000_1000, 0, 0, 15)]);
+        assert_eq!(parse_mcfg_table(&unaligned), Err(PcieError::InvalidEntry));
+
+        let bad_range = build_mcfg(&[(0xB000_0000, 0, 10, 5)]);
+        assert_eq!(parse_mcfg_table(&bad_range), Err(PcieError::InvalidEntry));
+    }
+
+    #[test]
+    fn capability_walkers_find_msi_msix_and_break_cycles() {
+        let mut cfg = [0u32; 1024]; // 4 KiB config space
+        cfg[1] = (PCI_STATUS_CAP_LIST as u32) << 16;
+        cfg[0x34 / 4] = 0x40;
+        cfg[0x40 / 4] = (0x60u32 << 8) | (PCI_CAP_ID_EXP as u32);
+        cfg[0x60 / 4] = (0x80u32 << 8) | (PCI_CAP_ID_MSI as u32);
+        cfg[0x80 / 4] = PCI_CAP_ID_MSIX as u32;
+
+        cfg[0x100 / 4] = (0x200u32 << 20) | (1u32 << 16) | 0x0001;
+        cfg[0x200 / 4] = (1u32 << 16) | 0x000E;
+
+        let read32 = |off: u16| cfg[(off as usize) / 4];
+        assert_eq!(
+            walk_standard_capabilities(read32, PCI_CAP_ID_EXP),
+            Some(0x40)
+        );
+        assert_eq!(
+            walk_standard_capabilities(read32, PCI_CAP_ID_MSI),
+            Some(0x60)
+        );
+        assert_eq!(
+            walk_standard_capabilities(read32, PCI_CAP_ID_MSIX),
+            Some(0x80)
+        );
+        assert_eq!(walk_standard_capabilities(read32, 0x09), None);
+
+        assert_eq!(walk_extended_capabilities(read32, 0x0001), Some(0x100));
+        assert_eq!(walk_extended_capabilities(read32, 0x000E), Some(0x200));
+        assert_eq!(walk_extended_capabilities(read32, 0x0010), None);
+
+        // Inject cycles in both standard and extended capability lists.
+        cfg[0x80 / 4] = (0x40u32 << 8) | (PCI_CAP_ID_MSIX as u32);
+        cfg[0x200 / 4] = (0x100u32 << 20) | (1u32 << 16) | 0x000E;
+        let read_cyc = |off: u16| cfg[(off as usize) / 4];
+        assert_eq!(walk_standard_capabilities(read_cyc, 0x99), None);
+        assert_eq!(walk_extended_capabilities(read_cyc, 0x9999), None);
+    }
+
+    #[test]
+    fn direct_msi_message_encoding_rejects_x2apic_dest_ids() {
+        assert_eq!(
+            encode_direct_msi_message(0, 0x40),
+            Some((0xFEE0_0000, 0, 0x40))
+        );
+        assert_eq!(
+            encode_direct_msi_message(3, 0x47),
+            Some((0xFEE0_3000, 0, 0x47))
+        );
+        assert_eq!(encode_direct_msi_message(256, 0x40), None);
+    }
+}
