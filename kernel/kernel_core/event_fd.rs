@@ -601,6 +601,109 @@ pub fn get_eventfd(id: u64) -> Option<Arc<EventFdInstance>> {
     EVENTFD_TABLE.read().get(&id).cloned()
 }
 
+const EVENTFD_RECYCLE_CAP: usize = 4;
+static EVENTFD_RECYCLE_POOL: Mutex<[Option<(usize, Arc<EventFdInstance>)>; EVENTFD_RECYCLE_CAP]> =
+    Mutex::new([const { None }; EVENTFD_RECYCLE_CAP]);
+static TIMERFD_RECYCLE_POOL: Mutex<[Option<(usize, Arc<TimerFdInstance>)>; EVENTFD_RECYCLE_CAP]> =
+    Mutex::new([const { None }; EVENTFD_RECYCLE_CAP]);
+static SIGNALFD_RECYCLE_POOL: Mutex<[Option<(usize, Arc<SignalFdInstance>)>; EVENTFD_RECYCLE_CAP]> =
+    Mutex::new([const { None }; EVENTFD_RECYCLE_CAP]);
+static EVENTFD_RECYCLE_RECLAIM_REG: spin::Once<()> = spin::Once::new();
+
+fn drain_eventfd_pool_all<T>(
+    pool: &Mutex<[Option<(usize, Arc<T>)>; EVENTFD_RECYCLE_CAP]>,
+) -> usize {
+    let mut dropped = [const { None }; EVENTFD_RECYCLE_CAP];
+    let mut n = 0usize;
+    if let Some(mut g) = pool.try_lock() {
+        for slot in g.iter_mut() {
+            if let Some((_, a)) = slot.take() {
+                dropped[n] = Some(a);
+                n += 1;
+            }
+        }
+    }
+    drop(dropped);
+    n
+}
+
+fn drain_eventfd_pool_for_owner<T>(
+    pool: &Mutex<[Option<(usize, Arc<T>)>; EVENTFD_RECYCLE_CAP]>,
+    owner_key: usize,
+) -> usize {
+    let mut dropped = [const { None }; EVENTFD_RECYCLE_CAP];
+    let mut n = 0usize;
+    let mut g = pool.lock();
+    for slot in g.iter_mut() {
+        if slot.as_ref().is_some_and(|(k, _)| *k == owner_key) {
+            if let Some((_, a)) = slot.take() {
+                dropped[n] = Some(a);
+                n += 1;
+            }
+        }
+    }
+    drop(g);
+    drop(dropped);
+    n
+}
+
+fn drain_all_eventfd_recycle_pools() -> usize {
+    drain_eventfd_pool_all(&EVENTFD_RECYCLE_POOL)
+        + drain_eventfd_pool_all(&TIMERFD_RECYCLE_POOL)
+        + drain_eventfd_pool_all(&SIGNALFD_RECYCLE_POOL)
+}
+
+fn drain_eventfd_recycle_pools_for_owner(owner_key: usize) -> usize {
+    drain_eventfd_pool_for_owner(&EVENTFD_RECYCLE_POOL, owner_key)
+        + drain_eventfd_pool_for_owner(&TIMERFD_RECYCLE_POOL, owner_key)
+        + drain_eventfd_pool_for_owner(&SIGNALFD_RECYCLE_POOL, owner_key)
+}
+
+#[inline]
+fn try_pop_recycled_arc<T>(
+    pool: &Mutex<[Option<(usize, Arc<T>)>; EVENTFD_RECYCLE_CAP]>,
+) -> Option<Arc<T>> {
+    let owner_key = mm::heap_admission::current_owner_key();
+    if owner_key == 0 {
+        return None;
+    }
+    let mut g = pool.try_lock()?;
+    for slot in g.iter_mut() {
+        if slot.as_ref().is_some_and(|(k, _)| *k == owner_key) {
+            return slot.take().map(|(_, a)| a);
+        }
+    }
+    None
+}
+
+#[inline]
+fn recycle_or_drop_arc<T>(
+    pool: &Mutex<[Option<(usize, Arc<T>)>; EVENTFD_RECYCLE_CAP]>,
+    owner_key: usize,
+    inst: Arc<T>,
+) {
+    if owner_key == 0 || Arc::strong_count(&inst) != 1 {
+        drop(inst);
+        return;
+    }
+    EVENTFD_RECYCLE_RECLAIM_REG.call_once(|| {
+        mm::heap_admission::register_cache_reclaim_callback(drain_all_eventfd_recycle_pools);
+        mm::heap_admission::register_owner_cache_drain_callback(
+            drain_eventfd_recycle_pools_for_owner,
+        );
+    });
+    let mut leftover = Some(inst);
+    if let Some(mut g) = pool.try_lock() {
+        for slot in g.iter_mut() {
+            if slot.is_none() {
+                *slot = leftover.take().map(|a| (owner_key, a));
+                break;
+            }
+        }
+    }
+    drop(leftover);
+}
+
 pub fn create_eventfd(
     initval: u32,
     semaphore: bool,
@@ -609,7 +712,27 @@ pub fn create_eventfd(
     let id = NEXT_EVENTFD_ID
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1))
         .map_err(|_| SyscallError::EMFILE)?;
-    let efd = EventFdInstance::try_new_arc(id, initval, semaphore, nonblock)?;
+    let efd = if let Some(mut reused) = try_pop_recycled_arc(&EVENTFD_RECYCLE_POOL) {
+        if let Some(inst) = Arc::get_mut(&mut reused) {
+            inst.id = id;
+            inst.semaphore = semaphore;
+            *inst.nonblock.get_mut() = nonblock;
+            *inst.refcount.get_mut() = 1;
+            *inst.rx_seq.get_mut() = 0;
+            *inst.tx_seq.get_mut() = 0;
+            let inner = inst.inner.get_mut();
+            inner.count = initval as u64;
+            inner.closed = false;
+            inner.rx_waiters = 0;
+            inner.tx_waiters = 0;
+            reused
+        } else {
+            drop(reused);
+            EventFdInstance::try_new_arc(id, initval, semaphore, nonblock)?
+        }
+    } else {
+        EventFdInstance::try_new_arc(id, initval, semaphore, nonblock)?
+    };
     let mut table = EVENTFD_TABLE.write();
     if table.len() >= EVENTFD_MAX_INSTANCES {
         drop(table);
@@ -625,9 +748,17 @@ pub fn create_eventfd(
 }
 
 pub fn close_eventfd(id: u64) {
-    let Some(efd) = EVENTFD_TABLE.write().remove(&id) else {
+    let Some(efd) = EVENTFD_TABLE.write().remove_retaining_capacity(&id) else {
         return;
     };
+    let fast_uncontended = Arc::strong_count(&efd) == 1
+        && !wait_key::has_active_waiters()
+        && !crate::epoll::has_active_watches();
+    if fast_uncontended {
+        let owner_key = efd._arc_charge.owner_key();
+        recycle_or_drop_arc(&EVENTFD_RECYCLE_POOL, owner_key, efd);
+        return;
+    }
     {
         let mut g = efd.inner.lock();
         g.closed = true;
@@ -1012,7 +1143,26 @@ pub fn create_timerfd(clockid: i32, nonblock: bool) -> Result<Arc<TimerFdInstanc
     let id = NEXT_TIMERFD_ID
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1))
         .map_err(|_| SyscallError::EMFILE)?;
-    let tfd = TimerFdInstance::try_new_arc(id, clockid, nonblock)?;
+    let tfd = if let Some(mut reused) = try_pop_recycled_arc(&TIMERFD_RECYCLE_POOL) {
+        if let Some(inst) = Arc::get_mut(&mut reused) {
+            inst.id = id;
+            inst.clockid = clockid;
+            *inst.nonblock.get_mut() = nonblock;
+            *inst.refcount.get_mut() = 1;
+            *inst.notify_seq.get_mut() = 0;
+            let inner = inst.inner.get_mut();
+            inner.expiry_mono_ns = None;
+            inner.interval_ns = 0;
+            inner.expirations = 0;
+            inner.closed = false;
+            reused
+        } else {
+            drop(reused);
+            TimerFdInstance::try_new_arc(id, clockid, nonblock)?
+        }
+    } else {
+        TimerFdInstance::try_new_arc(id, clockid, nonblock)?
+    };
     let mut table = TIMERFD_TABLE.write();
     if table.len() >= TIMERFD_MAX_INSTANCES {
         drop(table);
@@ -1028,15 +1178,27 @@ pub fn create_timerfd(clockid: i32, nonblock: bool) -> Result<Arc<TimerFdInstanc
 }
 
 pub fn close_timerfd(id: u64) {
-    let Some(tfd) = TIMERFD_TABLE.write().remove(&id) else {
+    let Some(tfd) = TIMERFD_TABLE.write().remove_retaining_capacity(&id) else {
         return;
     };
-    {
+    let was_armed = {
         let mut g = tfd.inner.lock();
+        let armed = g.expiry_mono_ns.is_some();
         g.closed = true;
         g.expiry_mono_ns = None;
+        armed
+    };
+    if was_armed {
+        recompute_next_timerfd_expiry();
     }
-    recompute_next_timerfd_expiry();
+    if Arc::strong_count(&tfd) == 1
+        && !wait_key::has_active_waiters()
+        && !crate::epoll::has_active_watches()
+    {
+        let owner_key = tfd._arc_charge.owner_key();
+        recycle_or_drop_arc(&TIMERFD_RECYCLE_POOL, owner_key, tfd);
+        return;
+    }
     tfd.bump_notify_seq();
     tfd.wait_q.close();
     tfd.wait_q.wake_all();
@@ -1597,7 +1759,22 @@ pub fn create_signalfd(
     let id = NEXT_SIGNALFD_ID
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1))
         .map_err(|_| SyscallError::EMFILE)?;
-    let sfd = SignalFdInstance::try_new_arc(id, raw_mask, nonblock)?;
+    let sfd = if let Some(mut reused) = try_pop_recycled_arc(&SIGNALFD_RECYCLE_POOL) {
+        if let Some(inst) = Arc::get_mut(&mut reused) {
+            inst.id = id;
+            *inst.mask.get_mut() = raw_mask & !crate::signal::uncatchable_mask();
+            *inst.nonblock.get_mut() = nonblock;
+            *inst.closed.get_mut() = false;
+            *inst.refcount.get_mut() = 1;
+            *inst.notify_seq.get_mut() = 0;
+            reused
+        } else {
+            drop(reused);
+            SignalFdInstance::try_new_arc(id, raw_mask, nonblock)?
+        }
+    } else {
+        SignalFdInstance::try_new_arc(id, raw_mask, nonblock)?
+    };
     let mut table = SIGNALFD_TABLE.write();
     if table.len() >= SIGNALFD_MAX_INSTANCES {
         drop(table);
@@ -1617,7 +1794,7 @@ pub fn create_signalfd(
 pub fn close_signalfd(id: u64) {
     let Some(sfd) = ({
         let mut table = SIGNALFD_TABLE.write();
-        let removed = table.remove(&id);
+        let removed = table.remove_retaining_capacity(&id);
         if removed.is_some() {
             let prev = ACTIVE_SIGNALFDS.fetch_sub(1, Ordering::AcqRel);
             debug_assert!(prev > 0, "ACTIVE_SIGNALFDS underflow");
@@ -1626,6 +1803,14 @@ pub fn close_signalfd(id: u64) {
     }) else {
         return;
     };
+    if Arc::strong_count(&sfd) == 1
+        && !wait_key::has_active_waiters()
+        && !crate::epoll::has_active_watches()
+    {
+        let owner_key = sfd._arc_charge.owner_key();
+        recycle_or_drop_arc(&SIGNALFD_RECYCLE_POOL, owner_key, sfd);
+        return;
+    }
     sfd.closed.store(true, Ordering::Release);
     sfd.bump_notify_seq();
     sfd.wait_q.close();
@@ -1849,7 +2034,7 @@ pub fn create_pidfd(
 }
 
 pub fn close_pidfd(id: u64) {
-    let removed = { PIDFD_TABLE.write().remove(&id) };
+    let removed = { PIDFD_TABLE.write().remove_retaining_capacity(&id) };
     drop(removed);
 }
 

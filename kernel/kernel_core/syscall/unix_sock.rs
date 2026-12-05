@@ -1291,21 +1291,33 @@ pub(super) fn sys_unix_sendmsg(
         .map_err(|_| SyscallError::ENOMEM)?;
     drop(staging);
 
-    let proc_ctx = lsm_current_process_ctx().ok_or(SyscallError::ESRCH)?;
-    let mut lsm_ctx = sock.lsm_ctx(Some(cap_id));
-    if let Some(ref t) = explicit_target {
-        lsm_ctx.remote = t.bound_addr().lsm_hash();
+    let proc_ctx = if !lsm::is_permissive_noop() || hdr.msg_controllen != 0 {
+        Some(lsm_current_process_ctx().ok_or(SyscallError::ESRCH)?)
+    } else {
+        None
+    };
+    if let Some(ref pctx) = proc_ctx {
+        if !lsm::is_permissive_noop() {
+            let mut lsm_ctx = sock.lsm_ctx(Some(cap_id));
+            if let Some(ref t) = explicit_target {
+                lsm_ctx.remote = t.bound_addr().lsm_hash();
+            }
+            lsm::hook_net_send(pctx, &lsm_ctx, data.len()).map_err(lsm_error_to_syscall)?;
+        }
     }
-    lsm::hook_net_send(&proc_ctx, &lsm_ctx, data.len()).map_err(lsm_error_to_syscall)?;
 
-    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
-    let (rights, explicit_cred) = parse_sendmsg_control(
-        &process,
-        &proc_ctx,
-        hdr.msg_control as *const u8,
-        hdr.msg_controllen,
-    )?;
+    let (rights, explicit_cred) = if hdr.msg_controllen != 0 {
+        let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+        let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+        parse_sendmsg_control(
+            &process,
+            proc_ctx.as_ref().ok_or(SyscallError::ESRCH)?,
+            hdr.msg_control as *const u8,
+            hdr.msg_controllen,
+        )?
+    } else {
+        (AdmittedVec::new(HeapClass::SocketPayload), None)
+    };
 
     let cred = match explicit_cred {
         Some(c) => c,
@@ -1387,10 +1399,12 @@ pub(super) fn sys_unix_recvfrom_resolved(
             return Ok(n);
         }
     } else if sock.ty == UnixSockType::Dgram && !is_peek && src_addr.is_null() {
-        if let Some(n) = unix_socket::recv_unix_dgram_fast(&sock, len, timeout, |off, slice| {
-            let dst = unsafe { buf.add(off) };
-            copy_to_user(dst, slice)
-        })? {
+        if let Some((n, _truncated)) =
+            unix_socket::recv_unix_dgram_fast(&sock, len, timeout, |off, slice| {
+                let dst = unsafe { buf.add(off) };
+                copy_to_user(dst, slice)
+            })?
+        {
             return Ok(n);
         }
     }
@@ -1433,13 +1447,306 @@ pub(super) fn sys_unix_recvfrom_resolved(
 pub(super) fn sys_sendto_unix_fast_on_cpu(
     cpu: usize,
     pid: ProcessId,
+    files_ptr: usize,
+    cap_ptr: usize,
+    net_ns_id: cap::NamespaceId,
     fd: i32,
     buf: *const u8,
     len: usize,
     flags: u32,
 ) -> Option<SyscallResult> {
-    if fd < 0 || (flags & !(MSG_DONTWAIT | MSG_NOSIGNAL)) != 0 || len > UNIX_MAX_MSG_BYTES {
+    if files_ptr == 0
+        || cap_ptr == 0
+        || fd < 0
+        || (flags & !(MSG_DONTWAIT | MSG_NOSIGNAL)) != 0
+        || len > UNIX_MAX_MSG_BYTES
+    {
         return None;
+    }
+    let resolved = unsafe {
+        crate::process::with_files_and_cap_ptrs_locked(files_ptr, cap_ptr, |files, cap_table| {
+            let fd_ref = files.get_fd_direct(fd)?;
+            let usf = fd_ref.as_any().downcast_ref::<UnixSocketFile>()?;
+            let unix_id = usf.unix_id;
+            let cap_id = usf.cap_id_val();
+            let rights = cap_table
+                .with_entry(cap_id, |entry| {
+                    if !matches!(&entry.object, cap::CapObject::UnixSocket(h) if h.socket_id == unix_id)
+                    {
+                        return Err(SyscallError::EBADF);
+                    }
+                    Ok(entry.rights)
+                })
+                .ok()?
+                .ok()?;
+            if !rights.allows(cap::CapRights::WRITE) {
+                return Some(Err(SyscallError::EACCES));
+            }
+            let sock = usf.cached_sock_upgrade()?;
+            if sock.net_ns_id != net_ns_id {
+                return None;
+            }
+            Some(Ok(sock))
+        })
+    }?;
+    let sock = match resolved {
+        Ok(s) => s,
+        Err(e) => return Some(Err(e)),
+    };
+    if len > 0 {
+        if let Err(e) = validate_user_ptr(buf, len) {
+            return Some(Err(e));
+        }
+    }
+    let nonblock = (sock.file_status_flags() & 0o4000) != 0 || (flags & MSG_DONTWAIT) != 0;
+    let res = match sock.ty {
+        UnixSockType::Stream => unix_socket::send_unix_stream_direct(
+            &sock,
+            len,
+            UnixPeerCred::default(),
+            Some(0),
+            |off, dst| {
+                let src = unsafe { buf.add(off) };
+                crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, dst, src)
+                    .map_err(|_| SyscallError::EFAULT)
+            },
+        ),
+        UnixSockType::Dgram => {
+            unix_socket::send_unix_dgram_direct(&sock, len, Some(0), |off, dst| {
+                let src = unsafe { buf.add(off) };
+                crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, dst, src)
+                    .map_err(|_| SyscallError::EFAULT)
+            })
+        }
+        UnixSockType::SeqPacket => return None,
+    };
+    match res {
+        Ok(Some(n)) => Some(Ok(n)),
+        Ok(None) => None,
+        Err(SyscallError::EAGAIN) if !nonblock => None,
+        // EPIPE needs SIGPIPE delivery unless MSG_NOSIGNAL is set.
+        Err(SyscallError::EPIPE) if (flags & MSG_NOSIGNAL) == 0 => None,
+        Err(e) => Some(Err(e)),
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sys_recvfrom_unix_fast_ex_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    files_ptr: usize,
+    cap_ptr: usize,
+    net_ns_id: cap::NamespaceId,
+    fd: i32,
+    buf: *mut u8,
+    len: usize,
+    flags: u32,
+) -> Option<Result<(usize, bool), SyscallError>> {
+    if files_ptr == 0 || cap_ptr == 0 || fd < 0 || (flags & !MSG_DONTWAIT) != 0 || len > MAX_RW_SIZE
+    {
+        return None;
+    }
+    let resolved = unsafe {
+        crate::process::with_files_and_cap_ptrs_locked(files_ptr, cap_ptr, |files, cap_table| {
+            let fd_ref = files.get_fd_direct(fd)?;
+            let usf = fd_ref.as_any().downcast_ref::<UnixSocketFile>()?;
+            let unix_id = usf.unix_id;
+            let cap_id = usf.cap_id_val();
+            let rights = cap_table
+                .with_entry(cap_id, |entry| {
+                    if !matches!(&entry.object, cap::CapObject::UnixSocket(h) if h.socket_id == unix_id)
+                    {
+                        return Err(SyscallError::EBADF);
+                    }
+                    Ok(entry.rights)
+                })
+                .ok()?
+                .ok()?;
+            if !rights.allows(cap::CapRights::READ) {
+                return Some(Err(SyscallError::EACCES));
+            }
+            let sock = usf.cached_sock_upgrade()?;
+            if sock.net_ns_id != net_ns_id {
+                return None;
+            }
+            Some(Ok(sock))
+        })
+    }?;
+    let sock = match resolved {
+        Ok(s) => s,
+        Err(e) => return Some(Err(e)),
+    };
+    if len > 0 {
+        if let Err(e) = validate_user_ptr_mut(buf, len) {
+            return Some(Err(e));
+        }
+    }
+    let nonblock = (sock.file_status_flags() & 0o4000) != 0 || (flags & MSG_DONTWAIT) != 0;
+    let res = match sock.ty {
+        UnixSockType::Stream if len > 0 => {
+            unix_socket::recv_unix_stream_fast(&sock, len, Some(0), |off, slice| {
+                let dst = unsafe { buf.add(off) };
+                crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, dst, slice)
+                    .map_err(|_| SyscallError::EFAULT)
+            })
+            .map(|opt| opt.map(|n| (n, false)))
+        }
+        UnixSockType::Dgram => {
+            unix_socket::recv_unix_dgram_fast(&sock, len, Some(0), |off, slice| {
+                let dst = unsafe { buf.add(off) };
+                crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, dst, slice)
+                    .map_err(|_| SyscallError::EFAULT)
+            })
+        }
+        _ => return None,
+    };
+    match res {
+        Ok(Some(pair)) => Some(Ok(pair)),
+        Ok(None) => None,
+        Err(SyscallError::EAGAIN) if !nonblock => None,
+        Err(e) => Some(Err(e)),
+    }
+}
+
+/// Tier-1 fast-leaf connected `AF_UNIX` (`SOCK_STREAM` / `SOCK_DGRAM`) non-blocking
+/// receive (`recvfrom(fd, buf, len, flags, NULL, NULL)` or `read(fd, buf, len)`).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_recvfrom_unix_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    files_ptr: usize,
+    cap_ptr: usize,
+    net_ns_id: cap::NamespaceId,
+    fd: i32,
+    buf: *mut u8,
+    len: usize,
+    flags: u32,
+) -> Option<SyscallResult> {
+    sys_recvfrom_unix_fast_ex_on_cpu(cpu, pid, files_ptr, cap_ptr, net_ns_id, fd, buf, len, flags)
+        .map(|res| res.map(|(n, _truncated)| n))
+}
+
+/// Tier-1 fast path for connected `AF_UNIX` `sendmsg(46)` when `msg_iovlen == 1`
+/// and no explicit destination or ancillary control data is attached.
+#[inline(never)]
+pub(super) fn sys_sendmsg_unix_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    fd: i32,
+    msg: *const MsgHdr,
+    flags: u32,
+) -> Option<SyscallResult> {
+    if fd < 0 || (flags & !(MSG_DONTWAIT | MSG_NOSIGNAL)) != 0 || msg.is_null() {
+        return None;
+    }
+    let hdr = match read_msghdr_from_user(msg) {
+        Ok(h) => h,
+        Err(_) => return None,
+    };
+    if !hdr.msg_name.is_null()
+        || hdr.msg_namelen != 0
+        || hdr.msg_controllen != 0
+        || hdr.msg_iovlen != 1
+        || hdr.msg_iov.is_null()
+    {
+        return None;
+    }
+    let mut iov_raw = [0u8; 16];
+    if copy_from_user(&mut iov_raw, hdr.msg_iov as *const u8).is_err() {
+        return None;
+    }
+    let base = usize::from_ne_bytes(iov_raw[0..8].try_into().unwrap()) as *const u8;
+    let len = usize::from_ne_bytes(iov_raw[8..16].try_into().unwrap());
+    let slot = crate::process::try_current_fast_leaf_slot()?;
+    let files_ptr = slot.files_table_ptr();
+    let cap_ptr = slot.cap_table_ptr();
+    let net_ns_id = cap::NamespaceId(slot.net_ns_id());
+    if !slot.verify_seqlock() {
+        return None;
+    }
+    sys_sendto_unix_fast_on_cpu(
+        cpu, pid, files_ptr, cap_ptr, net_ns_id, fd, base, len, flags,
+    )
+}
+
+/// Tier-1 fast path for connected `AF_UNIX` `recvmsg(47)` when `msg_iovlen == 1`
+/// and no peer-name or control output buffer is requested.
+#[inline(never)]
+pub(super) fn sys_recvmsg_unix_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    fd: i32,
+    msg: *mut MsgHdr,
+    flags: u32,
+) -> Option<SyscallResult> {
+    if fd < 0 || (flags & !MSG_DONTWAIT) != 0 || msg.is_null() {
+        return None;
+    }
+    let hdr = match read_msghdr_from_user(msg as *const MsgHdr) {
+        Ok(h) => h,
+        Err(_) => return None,
+    };
+    if !hdr.msg_name.is_null()
+        || hdr.msg_namelen != 0
+        || hdr.msg_controllen != 0
+        || hdr.msg_iovlen != 1
+        || hdr.msg_iov.is_null()
+    {
+        return None;
+    }
+    let mut iov_raw = [0u8; 16];
+    if copy_from_user(&mut iov_raw, hdr.msg_iov as *const u8).is_err() {
+        return None;
+    }
+    let base = usize::from_ne_bytes(iov_raw[0..8].try_into().unwrap()) as *mut u8;
+    let len = usize::from_ne_bytes(iov_raw[8..16].try_into().unwrap());
+    let slot = crate::process::try_current_fast_leaf_slot()?;
+    let files_ptr = slot.files_table_ptr();
+    let cap_ptr = slot.cap_table_ptr();
+    let net_ns_id = cap::NamespaceId(slot.net_ns_id());
+    if !slot.verify_seqlock() {
+        return None;
+    }
+    let res = sys_recvfrom_unix_fast_ex_on_cpu(
+        cpu, pid, files_ptr, cap_ptr, net_ns_id, fd, base, len, flags,
+    )?;
+    match res {
+        Ok((n, truncated)) => {
+            // Update `msg_flags` (offset 48 in x86_64 `struct msghdr`) to reflect
+            // `MSG_TRUNC` on datagram truncation or clear stale input flags.
+            let out_flags: i32 = if truncated { MSG_TRUNC as i32 } else { 0 };
+            if out_flags != hdr.msg_flags {
+                let flags_ptr = unsafe { (msg as *mut u8).add(48) };
+                if let Err(e) = copy_to_user(flags_ptr, &out_flags.to_ne_bytes()) {
+                    return Some(Err(e));
+                }
+            }
+            Some(Ok(n))
+        }
+        Err(e) => Some(Err(e)),
+    }
+}
+
+/// Tier-1 batched fast path for connected `AF_UNIX` `SOCK_DGRAM` `sendmmsg(307)`
+/// when messages have single iovecs and no control data or explicit destination.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_sendmmsg_unix_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    fd: i32,
+    msgvec: *mut MMsgHdr,
+    vlen: u32,
+    flags: u32,
+) -> Option<SyscallResult> {
+    if fd < 0 || (flags & !(MSG_DONTWAIT | MSG_NOSIGNAL)) != 0 || msgvec.is_null() {
+        return None;
+    }
+    let count = (vlen as usize).min(1024);
+    if count == 0 {
+        return Some(Ok(0));
     }
     let resolved = crate::process::with_current_files_and_cap_locked_on_cpu(
         cpu,
@@ -1463,7 +1770,7 @@ pub(super) fn sys_sendto_unix_fast_on_cpu(
                 return Some(Err(SyscallError::EACCES));
             }
             let sock = usf.cached_sock_upgrade()?;
-            if sock.net_ns_id != net_ns_id {
+            if sock.net_ns_id != net_ns_id || sock.ty != UnixSockType::Dgram {
                 return None;
             }
             Some(Ok(sock))
@@ -1473,55 +1780,120 @@ pub(super) fn sys_sendto_unix_fast_on_cpu(
         Ok(s) => s,
         Err(e) => return Some(Err(e)),
     };
-    if len > 0 {
-        if let Err(e) = validate_user_ptr(buf, len) {
-            return Some(Err(e));
-        }
-    }
     let nonblock = (sock.file_status_flags() & 0o4000) != 0 || (flags & MSG_DONTWAIT) != 0;
-    let res = match sock.ty {
-        UnixSockType::Stream => unix_socket::send_unix_stream_direct(
-            &sock,
-            len,
-            UnixPeerCred::default(),
-            Some(0),
-            |off, dst| {
-                let src = unsafe { buf.add(off) };
-                copy_from_user(dst, src)
-            },
-        ),
-        UnixSockType::Dgram => {
-            unix_socket::send_unix_dgram_direct(&sock, len, Some(0), |off, dst| {
-                let src = unsafe { buf.add(off) };
-                copy_from_user(dst, src)
-            })
+    let base_addr = msgvec as usize;
+    let stride = core::mem::size_of::<MMsgHdr>();
+    let mut datagrams = 0usize;
+    let mut hdr_raw = [0u8; 56];
+    let mut iov_raw = [0u8; 16];
+
+    for i in 0..count {
+        let Some(elem_addr) = base_addr.checked_add(i.checked_mul(stride)?) else {
+            return Some(if datagrams > 0 {
+                Ok(datagrams)
+            } else {
+                Err(SyscallError::EFAULT)
+            });
+        };
+        if copy_from_user(&mut hdr_raw, elem_addr as *const u8).is_err() {
+            return Some(if datagrams > 0 {
+                Ok(datagrams)
+            } else {
+                Err(SyscallError::EFAULT)
+            });
         }
-        UnixSockType::SeqPacket => return None,
-    };
-    match res {
-        Ok(Some(n)) => Some(Ok(n)),
-        Ok(None) => None,
-        Err(SyscallError::EAGAIN) if !nonblock => None,
-        // EPIPE needs SIGPIPE delivery unless MSG_NOSIGNAL is set.
-        Err(SyscallError::EPIPE) if (flags & MSG_NOSIGNAL) == 0 => None,
-        Err(e) => Some(Err(e)),
+        let msg_name = u64::from_ne_bytes(hdr_raw[0..8].try_into().unwrap());
+        let msg_namelen = u32::from_ne_bytes(hdr_raw[8..12].try_into().unwrap());
+        let msg_iov = u64::from_ne_bytes(hdr_raw[16..24].try_into().unwrap()) as *const u8;
+        let msg_iovlen = u64::from_ne_bytes(hdr_raw[24..32].try_into().unwrap()) as usize;
+        let msg_control = u64::from_ne_bytes(hdr_raw[32..40].try_into().unwrap());
+        let msg_controllen = u64::from_ne_bytes(hdr_raw[40..48].try_into().unwrap());
+        if (msg_name != 0 && msg_namelen != 0)
+            || msg_iovlen != 1
+            || (msg_control != 0 && msg_controllen != 0)
+            || msg_iov.is_null()
+        {
+            return if datagrams == 0 {
+                None
+            } else {
+                Some(Ok(datagrams))
+            };
+        }
+        if copy_from_user(&mut iov_raw, msg_iov).is_err() {
+            return Some(if datagrams > 0 {
+                Ok(datagrams)
+            } else {
+                Err(SyscallError::EFAULT)
+            });
+        }
+        let buf = usize::from_ne_bytes(iov_raw[0..8].try_into().unwrap()) as *const u8;
+        let len = usize::from_ne_bytes(iov_raw[8..16].try_into().unwrap());
+        if len > UNIX_MAX_MSG_BYTES {
+            return if datagrams == 0 {
+                None
+            } else {
+                Some(Ok(datagrams))
+            };
+        }
+        if len > 0 && validate_user_ptr(buf, len).is_err() {
+            return Some(if datagrams > 0 {
+                Ok(datagrams)
+            } else {
+                Err(SyscallError::EFAULT)
+            });
+        }
+        match unix_socket::send_unix_dgram_direct(&sock, len, Some(0), |off, dst| {
+            let src = unsafe { buf.add(off) };
+            copy_from_user(dst, src)
+        }) {
+            Ok(Some(sent)) => {
+                let len_ptr = (elem_addr + core::mem::offset_of!(MMsgHdr, msg_len)) as *mut u8;
+                let len_u32 = sent.min(u32::MAX as usize) as u32;
+                if crate::usercopy::copy_to_user_safe(len_ptr, &len_u32.to_ne_bytes()).is_err() {
+                    return Some(if datagrams > 0 {
+                        Ok(datagrams)
+                    } else {
+                        Err(SyscallError::EFAULT)
+                    });
+                }
+                datagrams += 1;
+            }
+            Ok(None) => {
+                return if datagrams == 0 {
+                    None
+                } else {
+                    Some(Ok(datagrams))
+                }
+            }
+            Err(SyscallError::EAGAIN) if !nonblock && datagrams == 0 => return None,
+            Err(SyscallError::EPIPE) if (flags & MSG_NOSIGNAL) == 0 && datagrams == 0 => {
+                return None;
+            }
+            Err(e) => return Some(if datagrams > 0 { Ok(datagrams) } else { Err(e) }),
+        }
     }
+    Some(Ok(datagrams))
 }
 
-/// Tier-1 fast-leaf connected `AF_UNIX` (`SOCK_STREAM` / `SOCK_DGRAM`) non-blocking
-/// receive (`recvfrom(fd, buf, len, flags, NULL, NULL)` or `read(fd, buf, len)`).
+/// Tier-1 batched fast path for connected `AF_UNIX` `SOCK_DGRAM` `recvmmsg(299)`
+/// when non-blocking (or `MSG_DONTWAIT`) with single iovecs and no control/timeout.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn sys_recvfrom_unix_fast_on_cpu(
+pub(super) fn sys_recvmmsg_unix_fast_on_cpu(
     cpu: usize,
     pid: ProcessId,
     fd: i32,
-    buf: *mut u8,
-    len: usize,
+    msgvec: *mut MMsgHdr,
+    vlen: u32,
     flags: u32,
+    timeout: *mut u8,
 ) -> Option<SyscallResult> {
-    if fd < 0 || (flags & !MSG_DONTWAIT) != 0 || len > MAX_RW_SIZE {
+    if fd < 0 || !timeout.is_null() || (flags & !MSG_DONTWAIT) != 0 || msgvec.is_null() {
         return None;
+    }
+    let count = (vlen as usize).min(1024);
+    if count == 0 {
+        return Some(Ok(0));
     }
     let resolved = crate::process::with_current_files_and_cap_locked_on_cpu(
         cpu,
@@ -1545,7 +1917,7 @@ pub(super) fn sys_recvfrom_unix_fast_on_cpu(
                 return Some(Err(SyscallError::EACCES));
             }
             let sock = usf.cached_sock_upgrade()?;
-            if sock.net_ns_id != net_ns_id {
+            if sock.net_ns_id != net_ns_id || sock.ty != UnixSockType::Dgram {
                 return None;
             }
             Some(Ok(sock))
@@ -1555,33 +1927,110 @@ pub(super) fn sys_recvfrom_unix_fast_on_cpu(
         Ok(s) => s,
         Err(e) => return Some(Err(e)),
     };
-    if len > 0 {
-        if let Err(e) = validate_user_ptr_mut(buf, len) {
-            return Some(Err(e));
-        }
-    }
     let nonblock = (sock.file_status_flags() & 0o4000) != 0 || (flags & MSG_DONTWAIT) != 0;
-    let res = match sock.ty {
-        UnixSockType::Stream if len > 0 => {
-            unix_socket::recv_unix_stream_fast(&sock, len, Some(0), |off, slice| {
-                let dst = unsafe { buf.add(off) };
-                copy_to_user(dst, slice)
-            })
+    let base_addr = msgvec as usize;
+    let stride = core::mem::size_of::<MMsgHdr>();
+    let mut datagrams = 0usize;
+    let mut hdr_raw = [0u8; 56];
+    let mut iov_raw = [0u8; 16];
+
+    for i in 0..count {
+        let Some(elem_addr) = base_addr.checked_add(i.checked_mul(stride)?) else {
+            return Some(if datagrams > 0 {
+                Ok(datagrams)
+            } else {
+                Err(SyscallError::EFAULT)
+            });
+        };
+        if copy_from_user(&mut hdr_raw, elem_addr as *const u8).is_err() {
+            return Some(if datagrams > 0 {
+                Ok(datagrams)
+            } else {
+                Err(SyscallError::EFAULT)
+            });
         }
-        UnixSockType::Dgram => {
-            unix_socket::recv_unix_dgram_fast(&sock, len, Some(0), |off, slice| {
-                let dst = unsafe { buf.add(off) };
-                copy_to_user(dst, slice)
-            })
+        let msg_name = u64::from_ne_bytes(hdr_raw[0..8].try_into().unwrap());
+        let msg_namelen = u32::from_ne_bytes(hdr_raw[8..12].try_into().unwrap());
+        let msg_iov = u64::from_ne_bytes(hdr_raw[16..24].try_into().unwrap()) as *const u8;
+        let msg_iovlen = u64::from_ne_bytes(hdr_raw[24..32].try_into().unwrap()) as usize;
+        let msg_control = u64::from_ne_bytes(hdr_raw[32..40].try_into().unwrap());
+        let msg_controllen = u64::from_ne_bytes(hdr_raw[40..48].try_into().unwrap());
+        let msg_flags_in = i32::from_ne_bytes(hdr_raw[48..52].try_into().unwrap());
+        if (msg_name != 0 && msg_namelen != 0)
+            || msg_iovlen != 1
+            || (msg_control != 0 && msg_controllen != 0)
+            || msg_iov.is_null()
+        {
+            return if datagrams == 0 {
+                None
+            } else {
+                Some(Ok(datagrams))
+            };
         }
-        _ => return None,
-    };
-    match res {
-        Ok(Some(n)) => Some(Ok(n)),
-        Ok(None) => None,
-        Err(SyscallError::EAGAIN) if !nonblock => None,
-        Err(e) => Some(Err(e)),
+        if copy_from_user(&mut iov_raw, msg_iov).is_err() {
+            return Some(if datagrams > 0 {
+                Ok(datagrams)
+            } else {
+                Err(SyscallError::EFAULT)
+            });
+        }
+        let buf = usize::from_ne_bytes(iov_raw[0..8].try_into().unwrap()) as *mut u8;
+        let len = usize::from_ne_bytes(iov_raw[8..16].try_into().unwrap());
+        if len > MAX_RW_SIZE {
+            return if datagrams == 0 {
+                None
+            } else {
+                Some(Ok(datagrams))
+            };
+        }
+        if len > 0 && validate_user_ptr_mut(buf, len).is_err() {
+            return Some(if datagrams > 0 {
+                Ok(datagrams)
+            } else {
+                Err(SyscallError::EFAULT)
+            });
+        }
+        match unix_socket::recv_unix_dgram_fast(&sock, len, Some(0), |off, slice| {
+            let dst = unsafe { buf.add(off) };
+            copy_to_user(dst, slice)
+        }) {
+            Ok(Some((n, truncated))) => {
+                let out_flags: i32 = if truncated { MSG_TRUNC as i32 } else { 0 };
+                if out_flags != msg_flags_in {
+                    let flags_ptr = (elem_addr + 48) as *mut u8;
+                    if crate::usercopy::copy_to_user_safe(flags_ptr, &out_flags.to_ne_bytes())
+                        .is_err()
+                    {
+                        return Some(if datagrams > 0 {
+                            Ok(datagrams)
+                        } else {
+                            Err(SyscallError::EFAULT)
+                        });
+                    }
+                }
+                let len_ptr = (elem_addr + core::mem::offset_of!(MMsgHdr, msg_len)) as *mut u8;
+                let len_u32 = n.min(u32::MAX as usize) as u32;
+                if crate::usercopy::copy_to_user_safe(len_ptr, &len_u32.to_ne_bytes()).is_err() {
+                    return Some(if datagrams > 0 {
+                        Ok(datagrams)
+                    } else {
+                        Err(SyscallError::EFAULT)
+                    });
+                }
+                datagrams += 1;
+            }
+            Ok(None) => {
+                return if datagrams == 0 {
+                    None
+                } else {
+                    Some(Ok(datagrams))
+                }
+            }
+            Err(SyscallError::EAGAIN) if !nonblock && datagrams == 0 => return None,
+            Err(e) => return Some(if datagrams > 0 { Ok(datagrams) } else { Err(e) }),
+        }
     }
+    Some(Ok(datagrams))
 }
 
 /// Shared vectored receive core for `sys_readv` and `sys_recvmsg` on `AF_UNIX`.

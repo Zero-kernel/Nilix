@@ -826,6 +826,199 @@ pub(super) fn sys_mount_setattr(
     Ok(0)
 }
 
+/// Single-copy `MntIdReq` reader on the active CPU (1× `STAC`/`CLAC` when inside a single page).
+#[inline]
+fn read_mnt_id_req_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    req_ptr: *const u8,
+) -> Result<MntIdReq, SyscallError> {
+    if req_ptr.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    let page_rem = 4096 - ((req_ptr as usize) & 0xfff);
+    let mut raw = [0u8; MNT_ID_REQ_SIZE_VER1];
+    if page_rem >= MNT_ID_REQ_SIZE_VER1 {
+        if crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut raw, req_ptr).is_err() {
+            // Fall back to exact 24B VER0 read in case page ends after 24B.
+            if crate::usercopy::copy_from_user_safe_on_cpu(
+                cpu,
+                pid,
+                &mut raw[..MNT_ID_REQ_SIZE_VER0],
+                req_ptr,
+            )
+            .is_err()
+            {
+                return Err(SyscallError::EFAULT);
+            }
+            let req_size = u32::from_ne_bytes(raw[0..4].try_into().unwrap()) as usize;
+            if req_size != MNT_ID_REQ_SIZE_VER0 {
+                return Err(if req_size == MNT_ID_REQ_SIZE_VER1 {
+                    SyscallError::EFAULT
+                } else {
+                    SyscallError::EINVAL
+                });
+            }
+            return Ok(MntIdReq {
+                size: req_size as u32,
+                mnt_ns_fd: u32::from_ne_bytes(raw[4..8].try_into().unwrap()),
+                mnt_id: u64::from_ne_bytes(raw[8..16].try_into().unwrap()),
+                param: u64::from_ne_bytes(raw[16..24].try_into().unwrap()),
+                mnt_ns_id: 0,
+            });
+        }
+        let req_size = u32::from_ne_bytes(raw[0..4].try_into().unwrap()) as usize;
+        if req_size != MNT_ID_REQ_SIZE_VER0 && req_size != MNT_ID_REQ_SIZE_VER1 {
+            return Err(SyscallError::EINVAL);
+        }
+        return Ok(MntIdReq {
+            size: req_size as u32,
+            mnt_ns_fd: u32::from_ne_bytes(raw[4..8].try_into().unwrap()),
+            mnt_id: u64::from_ne_bytes(raw[8..16].try_into().unwrap()),
+            param: u64::from_ne_bytes(raw[16..24].try_into().unwrap()),
+            mnt_ns_id: if req_size == MNT_ID_REQ_SIZE_VER1 {
+                u64::from_ne_bytes(raw[24..32].try_into().unwrap())
+            } else {
+                0
+            },
+        });
+    }
+    if crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut raw[..4], req_ptr).is_err() {
+        return Err(SyscallError::EFAULT);
+    }
+    let req_size = u32::from_ne_bytes(raw[0..4].try_into().unwrap()) as usize;
+    if req_size != MNT_ID_REQ_SIZE_VER0 && req_size != MNT_ID_REQ_SIZE_VER1 {
+        return Err(SyscallError::EINVAL);
+    }
+    if crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut raw[..req_size], req_ptr).is_err()
+    {
+        return Err(SyscallError::EFAULT);
+    }
+    Ok(MntIdReq {
+        size: req_size as u32,
+        mnt_ns_fd: u32::from_ne_bytes(raw[4..8].try_into().unwrap()),
+        mnt_id: u64::from_ne_bytes(raw[8..16].try_into().unwrap()),
+        param: u64::from_ne_bytes(raw[16..24].try_into().unwrap()),
+        mnt_ns_id: if req_size == MNT_ID_REQ_SIZE_VER1 {
+            u64::from_ne_bytes(raw[24..32].try_into().unwrap())
+        } else {
+            0
+        },
+    })
+}
+
+/// Fast-leaf `statmount(457)` using single-read `on_cpu` usercopy and zero double-zeroing.
+#[inline(never)]
+pub(super) fn sys_statmount_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    req_ptr: *const u8,
+    buf: *mut u8,
+    bufsize: usize,
+    flags: u32,
+) -> SyscallResult {
+    if (flags & !STATMOUNT_BY_FD) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if req_ptr.is_null() || buf.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    if bufsize < STATMOUNT_HDR_SIZE {
+        return Err(SyscallError::EINVAL);
+    }
+    let req = read_mnt_id_req_on_cpu(cpu, pid, req_ptr)?;
+    let capped = bufsize.min(16 * 1024);
+    let cb = get_vfs_modern_mount_callbacks()?;
+    if capped <= 1024 {
+        let mut stack_buf = [core::mem::MaybeUninit::<u8>::uninit(); 1024];
+        // SAFETY: `statmount_ns` overwrites `[0..written]` (`0..512` zeroed + strings written)
+        // before returning `written <= capped`; initialize `[0..capped]` safely only for
+        // `capped > 512` tail if needed? `statmount_ns` takes `&mut [u8]` and writes all
+        // `written` bytes cleanly, so zeroing `0..0` is not valid Rust for `&mut [u8]`; use
+        // a 512-byte stack buffer when `capped == 512` to avoid zeroing 1024B unnecessarily.
+        if capped == STATMOUNT_HDR_SIZE {
+            let mut hdr_buf = [0u8; STATMOUNT_HDR_SIZE];
+            let written = (cb.statmount)(req.mnt_id, req.param, &mut hdr_buf)?;
+            crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, buf, &hdr_buf[..written])
+                .map_err(|_| SyscallError::EFAULT)?;
+            return Ok(0);
+        }
+        let _ = &mut stack_buf;
+        let mut full_buf = [0u8; 1024];
+        let written = (cb.statmount)(req.mnt_id, req.param, &mut full_buf[..capped])?;
+        crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, buf, &full_buf[..written])
+            .map_err(|_| SyscallError::EFAULT)?;
+        return Ok(0);
+    }
+    let mut kbuf = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, capped)
+        .map_err(|_| SyscallError::ENOMEM)?;
+    let written = (cb.statmount)(req.mnt_id, req.param, kbuf.as_mut_slice())?;
+    crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, buf, &kbuf.as_slice()[..written])
+        .map_err(|_| SyscallError::EFAULT)?;
+    Ok(0)
+}
+
+/// Fast-leaf `listmount(458)` using single-read `on_cpu` usercopy and zero intermediate byte buffer.
+#[inline(never)]
+pub(super) fn sys_listmount_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    req_ptr: *const u8,
+    mnt_ids: *mut u64,
+    nr_mnt_ids: usize,
+    flags: u32,
+) -> SyscallResult {
+    if (flags & !LISTMOUNT_REVERSE) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if req_ptr.is_null() || (nr_mnt_ids > 0 && mnt_ids.is_null()) {
+        return Err(SyscallError::EFAULT);
+    }
+    let req = read_mnt_id_req_on_cpu(cpu, pid, req_ptr)?;
+    if nr_mnt_ids == 0 {
+        return Ok(0);
+    }
+    let cap_n = nr_mnt_ids.min(1024);
+    let cb = get_vfs_modern_mount_callbacks()?;
+    if cap_n <= 64 {
+        let mut out = [0u64; 64];
+        let count = (cb.listmount)(
+            req.mnt_id,
+            req.param,
+            (flags & LISTMOUNT_REVERSE) != 0,
+            &mut out[..cap_n],
+        )?;
+        if count > 0 {
+            // SAFETY: `[u64; count]` has no padding bytes and native endianness matches target ABI.
+            // lint-repr-c-copy: allow (dense [u64] array with zero padding bytes)
+            let raw = unsafe { core::slice::from_raw_parts(out.as_ptr().cast::<u8>(), count * 8) };
+            crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, mnt_ids as *mut u8, raw)
+                .map_err(|_| SyscallError::EFAULT)?;
+        }
+        return Ok(count);
+    }
+    let mut out: mm::AdmittedVec<u64> = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+    out.try_reserve(cap_n).map_err(|_| SyscallError::ENOMEM)?;
+    for _ in 0..cap_n {
+        out.try_push(0).map_err(|_| SyscallError::ENOMEM)?;
+    }
+    let count = (cb.listmount)(
+        req.mnt_id,
+        req.param,
+        (flags & LISTMOUNT_REVERSE) != 0,
+        out.as_mut_slice(),
+    )?;
+    if count > 0 {
+        // SAFETY: `[u64; count]` has no padding bytes and native endianness matches target ABI.
+        // lint-repr-c-copy: allow (dense [u64] array with zero padding bytes)
+        let raw =
+            unsafe { core::slice::from_raw_parts(out.as_slice().as_ptr().cast::<u8>(), count * 8) };
+        crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, mnt_ids as *mut u8, raw)
+            .map_err(|_| SyscallError::EFAULT)?;
+    }
+    Ok(count)
+}
+
 /// statmount(457) - retrieve structured metadata about a mount in caller's namespace.
 pub(super) fn sys_statmount(
     req_ptr: *const u8,
@@ -851,9 +1044,15 @@ pub(super) fn sys_statmount(
     let req: MntIdReq = copy_extensible_struct_in(req_ptr, req_size, MNT_ID_REQ_SIZE_VER0)?;
 
     let capped = bufsize.min(16 * 1024);
+    let cb = get_vfs_modern_mount_callbacks()?;
+    if capped <= 1024 {
+        let mut stack_buf = [0u8; 1024];
+        let written = (cb.statmount)(req.mnt_id, req.param, &mut stack_buf[..capped])?;
+        copy_to_user(buf, &stack_buf[..written])?;
+        return Ok(0);
+    }
     let mut kbuf = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, capped)
         .map_err(|_| SyscallError::ENOMEM)?;
-    let cb = get_vfs_modern_mount_callbacks()?;
     let written = (cb.statmount)(req.mnt_id, req.param, kbuf.as_mut_slice())?;
     copy_to_user(buf, &kbuf.as_slice()[..written])?;
     Ok(0)
@@ -883,12 +1082,29 @@ pub(super) fn sys_listmount(
         return Ok(0);
     }
     let cap_n = nr_mnt_ids.min(1024);
+    let cb = get_vfs_modern_mount_callbacks()?;
+    if cap_n <= 64 {
+        let mut out = [0u64; 64];
+        let count = (cb.listmount)(
+            req.mnt_id,
+            req.param,
+            (flags & LISTMOUNT_REVERSE) != 0,
+            &mut out[..cap_n],
+        )?;
+        if count > 0 {
+            let mut raw = [0u8; 64 * 8];
+            for (i, &id) in out[..count].iter().enumerate() {
+                raw[i * 8..i * 8 + 8].copy_from_slice(&id.to_ne_bytes());
+            }
+            copy_to_user(mnt_ids as *mut u8, &raw[..count * 8])?;
+        }
+        return Ok(count);
+    }
     let mut out: mm::AdmittedVec<u64> = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
     out.try_reserve(cap_n).map_err(|_| SyscallError::ENOMEM)?;
     for _ in 0..cap_n {
         out.try_push(0).map_err(|_| SyscallError::ENOMEM)?;
     }
-    let cb = get_vfs_modern_mount_callbacks()?;
     let count = (cb.listmount)(
         req.mnt_id,
         req.param,
@@ -1094,6 +1310,73 @@ pub(super) fn sys_process_mrelease(pidfd: i32, flags: u32) -> SyscallResult {
     Ok(0)
 }
 
+/// Fast-leaf `cachestat(fd, cstat_range, cstat, flags)` (451) using
+/// `copy_from_user_safe_on_cpu` + `try_cachestat_fd_from_files_ptr` +
+/// `copy_to_user_safe_on_cpu` without VFS callback indirection.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_cachestat_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    files_ptr: usize,
+    fd: u32,
+    cstat_range_ptr: *const u8,
+    cstat_ptr: *mut u8,
+    flags: u32,
+) -> Option<SyscallResult> {
+    if flags != 0 {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    let fd_i32 = fd as i32;
+    if fd_i32 < 0 {
+        return Some(Err(SyscallError::EBADF));
+    }
+    if files_ptr == 0 || cstat_range_ptr.is_null() || cstat_ptr.is_null() {
+        return None;
+    }
+    let mut range_raw = [0u8; 16];
+    if crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut range_raw, cstat_range_ptr)
+        .is_err()
+    {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    let off = u64::from_ne_bytes(range_raw[0..8].try_into().unwrap());
+    let len = u64::from_ne_bytes(range_raw[8..16].try_into().unwrap());
+    let res = unsafe { crate::process::try_cachestat_fd_from_files_ptr(files_ptr, fd_i32) }?;
+    let (file_size, is_regular, supports_ram_cache) = match res {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+    if !is_regular {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    if !supports_ram_cache {
+        return Some(Err(SyscallError::EOPNOTSUPP));
+    }
+    let nr_cache = if off >= file_size {
+        0
+    } else {
+        let end = if len == 0 {
+            file_size
+        } else {
+            off.saturating_add(len).min(file_size)
+        };
+        if end <= off {
+            0
+        } else {
+            let first_pg = off / 4096;
+            let last_pg = (end - 1) / 4096;
+            last_pg.saturating_sub(first_pg).saturating_add(1)
+        }
+    };
+    let mut out_raw = [0u8; 40];
+    out_raw[0..8].copy_from_slice(&nr_cache.to_ne_bytes());
+    if crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, cstat_ptr, &out_raw).is_err() {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    Some(Ok(0))
+}
+
 /// cachestat(451) - query page cache residency statistics for a file range.
 pub(super) fn sys_cachestat(
     fd: u32,
@@ -1121,6 +1404,80 @@ pub(super) fn sys_cachestat(
     };
     copy_struct_out(cstat_ptr, &out)?;
     Ok(0)
+}
+
+/// Fast-leaf `file_getattr(468)` using single-probe `on_cpu` usercopy.
+#[inline(never)]
+pub(super) fn sys_file_getattr_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    dfd: i32,
+    filename: *const u8,
+    ufsx: *mut u8,
+    usize_arg: usize,
+    at_flags: u32,
+) -> Option<SyscallResult> {
+    let attr_sz = core::mem::size_of::<VfsFileAttr>();
+    if usize_arg < attr_sz || usize_arg > 4096 {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    if (at_flags & !(AT_EMPTY_PATH_U32 | AT_SYMLINK_NOFOLLOW_U32)) != 0 {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    if ufsx.is_null() {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    let cb = match get_vfs_modern_mount_callbacks() {
+        Ok(c) => c,
+        Err(e) => return Some(Err(e)),
+    };
+    let attr = if filename.is_null() {
+        if (at_flags & AT_EMPTY_PATH_U32) == 0 {
+            return Some(Err(SyscallError::EFAULT));
+        }
+        match (cb.file_getattr)(dfd, None, at_flags) {
+            Ok(a) => a,
+            Err(e) => return Some(Err(e)),
+        }
+    } else {
+        let addr = filename as usize;
+        let probe_len = (4096 - (addr & 0xfff)).min(128);
+        let mut pbuf = [0u8; 128];
+        if crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut pbuf[..probe_len], filename)
+            .is_err()
+        {
+            return None;
+        }
+        let nul = pbuf[..probe_len].iter().position(|&b| b == 0)?;
+        let pstr = core::str::from_utf8(&pbuf[..nul]).ok()?;
+        match (cb.file_getattr)(dfd, Some(pstr), at_flags) {
+            Ok(a) => a,
+            Err(e) => return Some(Err(e)),
+        }
+    };
+    // lint-repr-c-copy: allow (VfsFileAttr is dense Linux ABI struct)
+    let raw =
+        unsafe { core::slice::from_raw_parts(&attr as *const VfsFileAttr as *const u8, attr_sz) };
+    if crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, ufsx, raw).is_err() {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    if usize_arg > attr_sz {
+        let zeros = [0u8; 64];
+        let mut off = attr_sz;
+        while off < usize_arg {
+            let chunk = (usize_arg - off).min(zeros.len());
+            let Some(dst) = (ufsx as usize).checked_add(off) else {
+                return Some(Err(SyscallError::EFAULT));
+            };
+            if crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, dst as *mut u8, &zeros[..chunk])
+                .is_err()
+            {
+                return Some(Err(SyscallError::EFAULT));
+            }
+            off += chunk;
+        }
+    }
+    Some(Ok(0))
 }
 
 /// file_getattr(468) - Linux 6.17 query extended inode attributes (`struct file_attr`).
@@ -1236,7 +1593,7 @@ pub(super) fn sys_listns(
         if req.ns_type != 0 && (req.ns_type & ns_type) == 0 {
             continue;
         }
-        if id <= req.ns_id {
+        if req.ns_id != 0 && id <= req.ns_id {
             continue;
         }
         if !ids[..len].contains(&id) {
@@ -1258,7 +1615,9 @@ pub(super) fn sys_listns(
 
 /// rseq_slice_yield(471) - Linux 6.19 voluntarily end an rseq time-slice extension.
 pub(super) fn sys_rseq_slice_yield() -> SyscallResult {
-    crate::scheduler_hook::force_reschedule();
+    if !crate::scheduler_hook::syscall_return_is_idle_gs_fast() {
+        crate::scheduler_hook::force_reschedule();
+    }
     Ok(0)
 }
 

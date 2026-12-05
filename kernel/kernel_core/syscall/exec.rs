@@ -632,8 +632,9 @@ pub(super) fn exec_from_bytes(
     // group drain, so an LSM denial, a name allocation failure or a header
     // pre-flight failure ends no sibling. Segment checks (range, filesz/memsz,
     // stack overlap) run in load_elf, after the drain.
-    let bin_hash =
-        audit::hash_binary_prefix(elf_data.prefix_slice(EXEC_HASH_WINDOW), EXEC_HASH_WINDOW);
+    let bin_hash = elf_data.cached_prefix_hash().unwrap_or_else(|| {
+        audit::hash_binary_prefix(elf_data.prefix_slice(EXEC_HASH_WINDOW), EXEC_HASH_WINDOW)
+    });
 
     // exec step 2 (review F4): a handed-over exec was already checked
     // by the exec'ing thread for this image and the group's shared
@@ -672,10 +673,12 @@ pub(super) fn exec_from_bytes(
         Ok(Some(interp_path)) => {
             let interp_img = exec_read_file(&interp_path)?.image;
             if !via_handoff {
-                let interp_hash = audit::hash_binary_prefix(
-                    interp_img.prefix_slice(EXEC_HASH_WINDOW),
-                    EXEC_HASH_WINDOW,
-                );
+                let interp_hash = interp_img.cached_prefix_hash().unwrap_or_else(|| {
+                    audit::hash_binary_prefix(
+                        interp_img.prefix_slice(EXEC_HASH_WINDOW),
+                        EXEC_HASH_WINDOW,
+                    )
+                });
                 let exec_ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
                 if let Err(err) = lsm::hook_task_exec(&exec_ctx, interp_hash) {
                     return Err(lsm_error_to_syscall(err));

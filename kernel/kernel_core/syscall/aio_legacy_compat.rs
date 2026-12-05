@@ -165,9 +165,11 @@ impl AioContext {
         if wake_waiters {
             // lint-fetch-add: allow (monotonic wake sequence counter)
             self.notify_seq.fetch_add(1, Ordering::SeqCst);
-            self.wait_q.wake_all();
+            if self.wait_q.has_waiters() {
+                self.wait_q.wake_all();
+            }
         }
-        if wake_destroy {
+        if wake_destroy && self.destroy_wait_q.has_waiters() {
             self.destroy_wait_q.wake_all();
         }
     }
@@ -272,6 +274,25 @@ fn next_aio_ctx_id() -> Result<u64, SyscallError> {
             cur.checked_add(0x1000)
         })
         .map_err(|_| SyscallError::EAGAIN)
+}
+
+fn lookup_aio_ctx_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    ctx_id: u64,
+) -> Option<Result<Arc<AioContext>, SyscallError>> {
+    if ctx_id == 0 {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+        let mm = proc.mm.lock();
+        mm.aio_contexts
+            .as_slice()
+            .iter()
+            .find(|(id, _)| *id == ctx_id)
+            .map(|(_, ctx)| Arc::clone(ctx))
+            .ok_or(SyscallError::EINVAL)
+    })
 }
 
 fn lookup_aio_ctx(ctx_id: u64) -> Result<Arc<AioContext>, SyscallError> {
@@ -414,7 +435,112 @@ pub(super) fn sys_io_destroy(ctx_id: u64) -> SyscallResult {
     Ok(0)
 }
 
+/// Fast-leaf `io_submit(209)` for single non-eventfd `PREAD`/`PWRITE`/`NOOP` requests
+/// on leaf-safe files (zero `PROCESS_TABLE`, uses `sys_pread64_fast_on_cpu`/`sys_pwrite64_fast_on_cpu`).
+#[inline(never)]
+pub(super) fn sys_io_submit_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    files_ptr: usize,
+    ctx_id: u64,
+    nr: i64,
+    iocbpp: *const usize,
+) -> Option<SyscallResult> {
+    if nr != 1 || iocbpp.is_null() || files_ptr == 0 {
+        return None;
+    }
+    let ctx_arc = match lookup_aio_ctx_on_cpu(cpu, pid, ctx_id)? {
+        Ok(c) => c,
+        Err(e) => return Some(Err(e)),
+    };
+    let mut ptr_raw = [0u8; 8];
+    if let Err(e) = copy_from_user(&mut ptr_raw, iocbpp as *const u8) {
+        return Some(Err(e));
+    }
+    let iocb_ptr = usize::from_ne_bytes(ptr_raw);
+    if iocb_ptr == 0 {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    let mut iocb_raw = [0u8; 64];
+    if let Err(e) = copy_from_user(&mut iocb_raw, iocb_ptr as *const u8) {
+        return Some(Err(e));
+    }
+    let iocb = parse_iocb(&iocb_raw);
+    if iocb.aio_reserved2 != 0
+        || iocb.aio_flags != 0
+        || iocb.aio_rw_flags != 0
+        || !matches!(
+            iocb.aio_lio_opcode,
+            IOCB_CMD_PREAD | IOCB_CMD_PWRITE | IOCB_CMD_NOOP
+        )
+    {
+        return None;
+    }
+    let fd = iocb.aio_fildes as i32;
+    if fd < 0 && iocb.aio_lio_opcode != IOCB_CMD_NOOP {
+        return Some(Err(SyscallError::EBADF));
+    }
+    if let Err(e) = ctx_arc.try_reserve_slot() {
+        return Some(Err(e));
+    }
+    let slot_guard = AioSlotGuard::new(&ctx_arc);
+    let io_res: Result<usize, SyscallError> = match iocb.aio_lio_opcode {
+        IOCB_CMD_PREAD => match sys_pread64_fast_on_cpu(
+            cpu,
+            pid,
+            files_ptr,
+            fd,
+            iocb.aio_buf as *mut u8,
+            iocb.aio_nbytes as usize,
+            iocb.aio_offset,
+        ) {
+            Some(r) => r,
+            None => sys_pread64(
+                fd,
+                iocb.aio_buf as *mut u8,
+                iocb.aio_nbytes as usize,
+                iocb.aio_offset,
+            ),
+        },
+        IOCB_CMD_PWRITE => match sys_pwrite64_fast_on_cpu(
+            cpu,
+            pid,
+            files_ptr,
+            fd,
+            iocb.aio_buf as *const u8,
+            iocb.aio_nbytes as usize,
+            iocb.aio_offset,
+        ) {
+            Some(r) => r,
+            None => sys_pwrite64(
+                fd,
+                iocb.aio_buf as *const u8,
+                iocb.aio_nbytes as usize,
+                iocb.aio_offset,
+            ),
+        },
+        IOCB_CMD_NOOP => Ok(0),
+        _ => unreachable!(),
+    };
+    let completion_res: i64 = match io_res {
+        Ok(n) => n as i64,
+        Err(SyscallError::EBADF) => {
+            drop(slot_guard);
+            return Some(Err(SyscallError::EBADF));
+        }
+        Err(e) => e as i32 as i64,
+    };
+    slot_guard.finish(IoEvent {
+        data: iocb.aio_data,
+        obj: iocb_ptr as u64,
+        res: completion_res,
+        res2: 0,
+    });
+    Some(Ok(1))
+}
+
 /// io_submit(209) - submit asynchronous I/O blocks for execution.
+#[inline(never)]
 pub(super) fn sys_io_submit(ctx_id: u64, nr: i64, iocbpp: *const usize) -> SyscallResult {
     if nr < 0 {
         return Err(SyscallError::EINVAL);
@@ -595,6 +721,82 @@ pub(super) fn sys_io_submit(ctx_id: u64, nr: i64, iocbpp: *const usize) -> Sysca
     Ok(submitted)
 }
 
+/// Non-blocking fast path for `io_getevents(208)` / `io_pgetevents(333)` (returns `None` only when
+/// fewer than `min_nr` completions are ready and blocking is required).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_io_getevents_nonblock_fast(
+    cpu: usize,
+    pid: ProcessId,
+    ctx_id: u64,
+    min_nr: i64,
+    nr: i64,
+    events_ptr: *mut u8,
+    timeout_ptr: *const u8,
+) -> Option<SyscallResult> {
+    if min_nr < 0 || nr < 0 || min_nr > nr {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    let ctx_arc = match lookup_aio_ctx_on_cpu(cpu, pid, ctx_id)? {
+        Ok(c) => c,
+        Err(e) => return Some(Err(e)),
+    };
+    let max_nr = match usize::try_from(nr) {
+        Ok(v) => v,
+        Err(_) => return Some(Err(SyscallError::EINVAL)),
+    };
+    let min_want = match usize::try_from(min_nr) {
+        Ok(v) => v,
+        Err(_) => return Some(Err(SyscallError::EINVAL)),
+    };
+    if max_nr > 0 && events_ptr.is_null() {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    let mut is_zero_timeout = false;
+    if !timeout_ptr.is_null() {
+        let mut ts_raw = [0u8; 16];
+        if copy_from_user(&mut ts_raw, timeout_ptr).is_err() {
+            return Some(Err(SyscallError::EFAULT));
+        }
+        let tv_sec = i64::from_ne_bytes(ts_raw[0..8].try_into().unwrap());
+        let tv_nsec = i64::from_ne_bytes(ts_raw[8..16].try_into().unwrap());
+        if tv_sec < 0 || !(0..1_000_000_000).contains(&tv_nsec) {
+            return Some(Err(SyscallError::EINVAL));
+        }
+        is_zero_timeout = tv_sec == 0 && tv_nsec == 0;
+    }
+    if max_nr == 0 {
+        return Some(Ok(0));
+    }
+    let mut copied = 0usize;
+    while copied < max_nr {
+        let Some(ev) = ctx_arc.pop_front() else {
+            break;
+        };
+        let Some(dst) = (events_ptr as usize).checked_add(copied * 32) else {
+            ctx_arc.push_front_infallible(ev);
+            return Some(if copied > 0 {
+                Ok(copied)
+            } else {
+                Err(SyscallError::EFAULT)
+            });
+        };
+        let raw = serialize_io_event(&ev);
+        if let Err(e) = copy_to_user(dst as *mut u8, &raw) {
+            ctx_arc.push_front_infallible(ev);
+            return Some(if copied > 0 { Ok(copied) } else { Err(e) });
+        }
+        copied += 1;
+    }
+    if copied >= min_want || is_zero_timeout {
+        return Some(Ok(copied));
+    }
+    if copied > 0 {
+        return Some(Ok(copied));
+    }
+    None
+}
+
 /// io_getevents(208) - read asynchronous I/O completion events from a context.
 pub(super) fn sys_io_getevents(
     ctx_id: u64,
@@ -726,6 +928,7 @@ pub(super) fn sys_io_getevents(
 }
 
 /// io_pgetevents(333) - `io_getevents` with an atomic temporary signal mask.
+#[inline(never)]
 pub(super) fn sys_io_pgetevents(
     ctx_id: u64,
     min_nr: i64,
@@ -801,6 +1004,38 @@ pub(super) fn sys_io_pgetevents(
 }
 
 /// io_cancel(210) - attempt to cancel an in-flight AIO operation.
+pub(super) fn sys_io_cancel_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    ctx_id: u64,
+    iocb_ptr: *const u8,
+    result_ptr: *mut u8,
+) -> SyscallResult {
+    if ctx_id == 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    let found = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+        let mm = proc.mm.lock();
+        mm.aio_contexts
+            .as_slice()
+            .iter()
+            .any(|(id, _)| *id == ctx_id)
+    });
+    match found {
+        Some(true) => {}
+        Some(false) => return Err(SyscallError::EINVAL),
+        None => {
+            let _ctx = lookup_aio_ctx(ctx_id)?;
+        }
+    }
+    if iocb_ptr.is_null() || result_ptr.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    let mut probe = [0u8; 64];
+    crate::usercopy::copy_from_user_safe(&mut probe, iocb_ptr).map_err(|_| SyscallError::EFAULT)?;
+    Err(SyscallError::EAGAIN)
+}
+
 pub(super) fn sys_io_cancel(
     ctx_id: u64,
     iocb_ptr: *const u8,
@@ -822,6 +1057,7 @@ pub(super) fn sys_io_cancel(
 // ============================================================================
 
 /// modify_ldt(154) - get or set a per-process Local Descriptor Table.
+#[inline(never)]
 pub(super) fn sys_modify_ldt(func: i32, ptr: *mut u8, bytecount: usize) -> SyscallResult {
     match func {
         0 | 2 => {

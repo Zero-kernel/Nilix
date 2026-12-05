@@ -120,6 +120,300 @@ fn resolve_timerfd(
 // eventfd(284) & eventfd2(290)
 // ============================================================================
 
+/// Shared single-lock Tier-1 fast installer for capability-backed FDs
+/// (`epoll`, `eventfd`, `timerfd`, `signalfd`, `pidfd`) when LSM is permissive
+/// and the process is in the root cgroup (`cgroup_id == 0`).
+///
+/// Locks `(files_ptr, cap_ptr)` ONCE, validates FD limit & map capacity before
+/// allocating the capability, installs the descriptor, and emits the exact
+/// `AuditCapOperation::Allocate` audit event outside the lock.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn install_cap_fd_fast_on_cpu<F>(
+    pid: ProcessId,
+    files_ptr: usize,
+    cap_ptr: usize,
+    rlim_nofile_cur: u32,
+    euid_egid: u64,
+    cloexec: bool,
+    cap_entry: cap::CapEntry,
+    make_desc: F,
+) -> Result<usize, SyscallError>
+where
+    F: FnOnce(cap::CapId) -> crate::process::FileDescriptor,
+{
+    let limit = (rlim_nofile_cur.min(crate::process::MAX_FD as u32)) as i32;
+    let (fd, cap_id) = unsafe {
+        crate::process::with_files_and_cap_ptrs_locked(files_ptr, cap_ptr, |files, cap_table| {
+            files.allocate_fd_with_cap_fast(cap_table, cloexec, limit, cap_entry, make_desc)
+        })
+    }?;
+    if audit::is_active() {
+        let subject =
+            audit::AuditSubject::new(pid as u32, euid_egid as u32, (euid_egid >> 32) as u32, None);
+        let _ = audit::emit_capability_event(
+            audit::AuditOutcome::Success,
+            subject,
+            cap_id.raw(),
+            audit::AuditCapOperation::Allocate,
+            None,
+            0,
+            crate::time::get_ticks(),
+        );
+    }
+    Ok(fd as usize)
+}
+
+/// Fast-leaf `eventfd2(initval, flags)` (284 / 290) using single-lock
+/// `(files_ptr, cap_ptr)` publication.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_eventfd2_fast_on_cpu(
+    pid: ProcessId,
+    initval: u32,
+    flags: u32,
+    files_ptr: usize,
+    cap_ptr: usize,
+    rlim_nofile_cur: u32,
+    euid_egid: u64,
+    cgroup_id: u64,
+) -> Option<SyscallResult> {
+    if (flags & !EFD_VALID_FLAGS) != 0 {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    if files_ptr == 0 || cap_ptr == 0 || cgroup_id != 0 {
+        return None;
+    }
+    let semaphore = (flags & EFD_SEMAPHORE) != 0;
+    let nonblock = (flags & EFD_NONBLOCK) != 0;
+    let cloexec = (flags & EFD_CLOEXEC) != 0;
+    let descriptor = match crate::process::FileDescriptor::try_prepare(HeapClass::SocketObject) {
+        Ok(d) => d,
+        Err(_) => return Some(Err(SyscallError::ENOMEM)),
+    };
+    let efd = match event_fd::create_eventfd(initval, semaphore, nonblock) {
+        Ok(e) => e,
+        Err(err) => return Some(Err(err)),
+    };
+    let efd_id = efd.id;
+    let cap_entry = cap::CapEntry::with_flags(
+        cap::CapObject::EventFd(efd_id),
+        cap::CapRights::READ | cap::CapRights::WRITE,
+        cap::CapFlags::empty(),
+    );
+    match install_cap_fd_fast_on_cpu(
+        pid,
+        files_ptr,
+        cap_ptr,
+        rlim_nofile_cur,
+        euid_egid,
+        cloexec,
+        cap_entry,
+        |cap_id| descriptor.finalize(EventFdFile::new_with_cached(cap_id, efd_id, Some(efd))),
+    ) {
+        Ok(fd) => Some(Ok(fd)),
+        Err(err) => {
+            event_fd::close_eventfd(efd_id);
+            Some(Err(err))
+        }
+    }
+}
+
+/// Fast-leaf `timerfd_create(clockid, flags)` (283) using single-lock
+/// `(files_ptr, cap_ptr)` publication.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_timerfd_create_fast_on_cpu(
+    pid: ProcessId,
+    clockid: i32,
+    flags: u32,
+    files_ptr: usize,
+    cap_ptr: usize,
+    rlim_nofile_cur: u32,
+    euid_egid: u64,
+    cgroup_id: u64,
+) -> Option<SyscallResult> {
+    if (flags & !TFD_VALID_CREATE_FLAGS) != 0 {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    if !matches!(
+        clockid,
+        event_fd::CLOCK_REALTIME | event_fd::CLOCK_MONOTONIC | event_fd::CLOCK_BOOTTIME
+    ) {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    if files_ptr == 0 || cap_ptr == 0 || cgroup_id != 0 {
+        return None;
+    }
+    let nonblock = (flags & TFD_NONBLOCK) != 0;
+    let cloexec = (flags & TFD_CLOEXEC) != 0;
+    let descriptor = match crate::process::FileDescriptor::try_prepare(HeapClass::SocketObject) {
+        Ok(d) => d,
+        Err(_) => return Some(Err(SyscallError::ENOMEM)),
+    };
+    let tfd = match event_fd::create_timerfd(clockid, nonblock) {
+        Ok(t) => t,
+        Err(err) => return Some(Err(err)),
+    };
+    let tfd_id = tfd.id;
+    let tfd_weak = Arc::downgrade(&tfd);
+    drop(tfd);
+    let cap_entry = cap::CapEntry::with_flags(
+        cap::CapObject::TimerFd(tfd_id),
+        cap::CapRights::READ | cap::CapRights::WRITE,
+        cap::CapFlags::empty(),
+    );
+    match install_cap_fd_fast_on_cpu(
+        pid,
+        files_ptr,
+        cap_ptr,
+        rlim_nofile_cur,
+        euid_egid,
+        cloexec,
+        cap_entry,
+        |cap_id| descriptor.finalize(TimerFdFile::new_with_cached(cap_id, tfd_id, tfd_weak)),
+    ) {
+        Ok(fd) => Some(Ok(fd)),
+        Err(err) => {
+            event_fd::close_timerfd(tfd_id);
+            Some(Err(err))
+        }
+    }
+}
+
+/// Fast-leaf `signalfd4(-1, mask, sigsetsize, flags)` (282 / 289) using
+/// `copy_from_user_safe_on_cpu` + single-lock `(files_ptr, cap_ptr)` publication.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_signalfd4_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    fd: i32,
+    mask_ptr: *const u8,
+    sigsetsize: usize,
+    flags: u32,
+    files_ptr: usize,
+    cap_ptr: usize,
+    rlim_nofile_cur: u32,
+    euid_egid: u64,
+    cgroup_id: u64,
+) -> Option<SyscallResult> {
+    if (flags & !SFD_VALID_FLAGS) != 0 || sigsetsize != SIGSET_WIRE_SIZE {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    if mask_ptr.is_null() {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    if fd != -1 || files_ptr == 0 || cap_ptr == 0 || cgroup_id != 0 {
+        return None;
+    }
+    let mut raw_bytes = [0u8; SIGSET_WIRE_SIZE];
+    if crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut raw_bytes, mask_ptr).is_err() {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    let raw_mask = u64::from_ne_bytes(raw_bytes);
+    let nonblock = (flags & SFD_NONBLOCK) != 0;
+    let cloexec = (flags & SFD_CLOEXEC) != 0;
+    let descriptor = match crate::process::FileDescriptor::try_prepare(HeapClass::SocketObject) {
+        Ok(d) => d,
+        Err(_) => return Some(Err(SyscallError::ENOMEM)),
+    };
+    let sfd = match event_fd::create_signalfd(raw_mask, nonblock) {
+        Ok(s) => s,
+        Err(err) => return Some(Err(err)),
+    };
+    let sfd_id = sfd.id;
+    let cap_entry = cap::CapEntry::with_flags(
+        cap::CapObject::SignalFd(sfd_id),
+        cap::CapRights::READ | cap::CapRights::WRITE,
+        cap::CapFlags::empty(),
+    );
+    match install_cap_fd_fast_on_cpu(
+        pid,
+        files_ptr,
+        cap_ptr,
+        rlim_nofile_cur,
+        euid_egid,
+        cloexec,
+        cap_entry,
+        |cap_id| descriptor.finalize(SignalFdFile::new_with_cached(cap_id, sfd_id, Some(sfd))),
+    ) {
+        Ok(new_fd) => Some(Ok(new_fd)),
+        Err(err) => {
+            event_fd::close_signalfd(sfd_id);
+            Some(Err(err))
+        }
+    }
+}
+
+/// Fast-leaf `pidfd_open(target_pid, flags)` (434) for self (`target_pid == ns_tgid`)
+/// using single-lock `(files_ptr, cap_ptr)` publication.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_pidfd_open_fast_on_cpu(
+    cpu: usize,
+    caller_pid: ProcessId,
+    target_pid: i32,
+    flags: u32,
+    ns_tgid: u64,
+    files_ptr: usize,
+    cap_ptr: usize,
+    rlim_nofile_cur: u32,
+    euid_egid: u64,
+    cgroup_id: u64,
+) -> Option<SyscallResult> {
+    if (flags & !event_fd::PIDFD_VALID_FLAGS) != 0 || target_pid <= 0 {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    if files_ptr == 0
+        || cap_ptr == 0
+        || cgroup_id != 0
+        || ns_tgid == 0
+        || (target_pid as u64) != ns_tgid
+    {
+        return None;
+    }
+    let (target_tgid, target_generation, is_leader) =
+        crate::process::with_current_process_locked_on_cpu(cpu, caller_pid, |p| {
+            (p.tgid, p.generation, p.pid == p.tgid)
+        })?;
+    if !is_leader {
+        return None;
+    }
+    let nonblock = (flags & event_fd::PIDFD_NONBLOCK) != 0;
+    let descriptor = match crate::process::FileDescriptor::try_prepare(HeapClass::SocketObject) {
+        Ok(d) => d,
+        Err(_) => return Some(Err(SyscallError::ENOMEM)),
+    };
+    let pfd = match event_fd::create_pidfd(target_tgid, target_generation, nonblock) {
+        Ok(p) => p,
+        Err(err) => return Some(Err(err)),
+    };
+    let pfd_id = pfd.id;
+    drop(pfd);
+    let cap_entry = cap::CapEntry::with_flags(
+        cap::CapObject::PidFd(pfd_id),
+        cap::CapRights::READ | cap::CapRights::WRITE,
+        cap::CapFlags::empty(),
+    );
+    match install_cap_fd_fast_on_cpu(
+        caller_pid,
+        files_ptr,
+        cap_ptr,
+        rlim_nofile_cur,
+        euid_egid,
+        true,
+        cap_entry,
+        |cap_id| descriptor.finalize(PidFdFile::new(cap_id, pfd_id, target_tgid)),
+    ) {
+        Ok(fd) => Some(Ok(fd)),
+        Err(err) => {
+            event_fd::close_pidfd(pfd_id);
+            Some(Err(err))
+        }
+    }
+}
+
 /// Linux `eventfd(2)` (syscall 284).
 pub(super) fn sys_eventfd(initval: u32) -> SyscallResult {
     sys_eventfd2(initval, 0)
@@ -466,6 +760,78 @@ pub(super) fn sys_pidfd_open(pid: i32, flags: u32) -> SyscallResult {
     let audited = grant.audit();
     debug_assert_eq!(cap_id, audited);
     Ok(fd as usize)
+}
+
+/// Fast-leaf `pidfd_send_signal(pidfd, 0, NULL, 0)` (424) targeting the caller's own
+/// thread group (liveness check). Caller emits `audit::emit_syscall_fast` on `Ok`.
+#[inline(never)]
+pub(super) fn sys_pidfd_send_signal_self0_fast_on_cpu(
+    files_ptr: usize,
+    self_tgid: ProcessId,
+    pidfd: i32,
+    sig: i32,
+    uinfo: *const u8,
+    flags: u32,
+) -> Option<SyscallResult> {
+    if sig != 0 || !uinfo.is_null() || flags != 0 || pidfd < 0 || files_ptr == 0 {
+        return None;
+    }
+    let target_tgid = unsafe {
+        crate::process::with_files_ptr_locked(files_ptr, |files| {
+            let desc = files.get_fd_direct(pidfd)?;
+            let pfd = desc.as_any().downcast_ref::<PidFdFile>()?;
+            Some(pfd.target_tgid)
+        })
+    }?;
+    if target_tgid != self_tgid {
+        return None;
+    }
+    Some(Ok(0))
+}
+
+/// Fast-leaf `pidfd_getfd(pidfd, targetfd, 0)` (438) when `pidfd` targets the caller's
+/// own thread group under permissive LSM. Duplicates `targetfd` with `O_CLOEXEC`.
+/// Caller emits `audit::emit_syscall_fast` on `Ok`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_pidfd_getfd_self_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    self_tgid: ProcessId,
+    pidfd: i32,
+    targetfd: i32,
+    flags: u32,
+    nofile: u32,
+    files_ptr: usize,
+    cap_ptr: usize,
+) -> Option<SyscallResult> {
+    if flags != 0 || pidfd < 0 || targetfd < 0 || files_ptr == 0 || cap_ptr == 0 {
+        return None;
+    }
+    let is_self_and_xfer = unsafe {
+        crate::process::with_files_and_cap_ptrs_locked(files_ptr, cap_ptr, |files, cap_table| {
+            let pdesc = files.get_fd_direct(pidfd)?;
+            let pfd = pdesc.as_any().downcast_ref::<PidFdFile>()?;
+            if pfd.target_tgid != self_tgid {
+                return None;
+            }
+            let tdesc = files.get_fd_direct(targetfd)?;
+            if let Some(cid) = tdesc.cap_id() {
+                let noxfer = cap_table
+                    .with_entry(cid, |e| e.flags.contains(cap::CapFlags::NOXFER))
+                    .unwrap_or(true);
+                if noxfer {
+                    return None;
+                }
+            }
+            Some(true)
+        })
+    }?;
+    if !is_self_and_xfer {
+        return None;
+    }
+    // Duplicate `targetfd` with `O_CLOEXEC` using the existing fast dup path.
+    super::fs::sys_dup_cloexec_fast_on_cpu(cpu, pid, targetfd, nofile, files_ptr, cap_ptr)
 }
 
 /// `pidfd_send_signal(pidfd, sig, info, flags)` (Linux x86_64 syscall 424).

@@ -70,6 +70,7 @@ core::arch::global_asm!(
     // Copy one byte from user space [rsi] to kernel space [rdi]
     // Returns 0 on success, 1 on fault
     .global __zero_os_usercopy_get_u8
+    .hidden __zero_os_usercopy_get_u8
 __zero_os_usercopy_get_u8:
 .Lget_u8_access:
     mov al, [rsi]           // Read byte from user space - may fault here
@@ -93,6 +94,7 @@ __zero_os_usercopy_get_u8:
     // four byte loads can synthesize a value that never existed concurrently.
     // Returns 0 on success, 1 on fault.
     .global __zero_os_usercopy_get_u32
+    .hidden __zero_os_usercopy_get_u32
 __zero_os_usercopy_get_u32:
     .global __zero_os_usercopy_get_u32_access
 __zero_os_usercopy_get_u32_access:
@@ -117,6 +119,7 @@ __zero_os_usercopy_get_u32_access:
     // concurrent userspace update from being synthesized from torn halves.
     // Returns 0 on success, 1 on fault.
     .global __zero_os_usercopy_get_u64
+    .hidden __zero_os_usercopy_get_u64
 __zero_os_usercopy_get_u64:
 .Lget_u64_access:
     mov rax, qword ptr [rsi] // Aligned atomic user load - may fault here
@@ -136,6 +139,7 @@ __zero_os_usercopy_get_u64:
     // Write one byte (sil) to user space [rdi]
     // Returns 0 on success, 1 on fault
     .global __zero_os_usercopy_put_u8
+    .hidden __zero_os_usercopy_put_u8
 __zero_os_usercopy_put_u8:
 .Lput_u8_access:
     mov [rdi], sil          // Write byte to user space - may fault here
@@ -154,6 +158,7 @@ __zero_os_usercopy_put_u8:
 
     // One naturally aligned 32-bit store to user memory.
     .global __zero_os_usercopy_put_u32
+    .hidden __zero_os_usercopy_put_u32
 __zero_os_usercopy_put_u32:
 .Lput_u32_access:
     mov dword ptr [rdi], esi
@@ -171,6 +176,7 @@ __zero_os_usercopy_put_u32:
 
     // One 64-bit store to user memory (fast path for 8-byte copy_to_user).
     .global __zero_os_usercopy_put_u64
+    .hidden __zero_os_usercopy_put_u64
 __zero_os_usercopy_put_u64:
 .Lput_u64_access:
     mov qword ptr [rdi], rsi
@@ -188,6 +194,7 @@ __zero_os_usercopy_put_u64:
 
     // Two 64-bit stores to user memory (16-byte copy_to_user: rlimit, timespec, etc.).
     .global __zero_os_usercopy_put_u64x2
+    .hidden __zero_os_usercopy_put_u64x2
 __zero_os_usercopy_put_u64x2:
 .Lput_u64x2_a0:
     mov qword ptr [rdi], rsi
@@ -209,6 +216,7 @@ __zero_os_usercopy_put_u64x2:
 
     // Three 64-bit stores to user memory (24-byte copy_to_user: sigaltstack).
     .global __zero_os_usercopy_put_u64x3
+    .hidden __zero_os_usercopy_put_u64x3
 __zero_os_usercopy_put_u64x3:
 .Lput_u64x3_a0:
     mov qword ptr [rdi], rsi
@@ -234,6 +242,7 @@ __zero_os_usercopy_put_u64x3:
 
     // Four 64-bit stores to user memory (32-byte copy_to_user: rt_sigaction).
     .global __zero_os_usercopy_put_u64x4
+    .hidden __zero_os_usercopy_put_u64x4
 __zero_os_usercopy_put_u64x4:
 .Lput_u64x4_a0:
     mov qword ptr [rdi], rsi
@@ -268,6 +277,7 @@ __zero_os_usercopy_put_u64x4:
     // teardown distinguish a racing owner update from an unmapped word and
     // fail closed on the latter.
     .global __zero_os_usercopy_cmpxchg_u32
+    .hidden __zero_os_usercopy_cmpxchg_u32
 __zero_os_usercopy_cmpxchg_u32:
     mov eax, esi
 .Lcmpxchg_u32_access:
@@ -293,6 +303,7 @@ __zero_os_usercopy_cmpxchg_u32_access:
     // Returns:
     //   rax = remaining uncopied byte count (0 = complete success, >0 = faulted)
     .global __zero_os_usercopy_copy_bytes
+    .hidden __zero_os_usercopy_copy_bytes
 __zero_os_usercopy_copy_bytes:
     mov rcx, rdx            // rcx = byte count for rep movsb
     cld                     // Guarantee forward copy (DF=0)
@@ -318,6 +329,7 @@ __zero_os_usercopy_copy_bytes_access:
     //   rdi = dst, rsi = src, rdx = len (> 0)
     // Returns 0 on success, 1 on fault.
     .global __zero_os_usercopy_copy_small
+    .hidden __zero_os_usercopy_copy_small
 __zero_os_usercopy_copy_small:
     cmp rdx, 32
     jb .Lcs_check8
@@ -480,6 +492,242 @@ extern "C" {
     static __zero_os_usercopy_cmpxchg_u32_access: u8;
 }
 
+/// Direct PC-relative call wrappers for bare-metal PIE builds: avoids GOT
+/// indirect `call *GOT(%rip)` + System V ABI caller-saved clobber assumptions
+/// (these asm helpers clobber ONLY `rax` and flags, eliminating 5 callee-saved
+/// spills in hot usercopy functions while keeping `.ex_table` intact).
+#[inline(always)]
+unsafe fn call_get_u8(dst: *mut u8, src: *const u8) -> u32 {
+    #[cfg(target_os = "none")]
+    {
+        let fault: u32;
+        core::arch::asm!(
+            "call {f}",
+            f = sym __zero_os_usercopy_get_u8,
+            in("rdi") dst,
+            in("rsi") src,
+            lateout("eax") fault,
+        );
+        fault
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        __zero_os_usercopy_get_u8(dst, src)
+    }
+}
+
+#[inline(always)]
+unsafe fn call_get_u32(dst: *mut u32, src: *const u32) -> u32 {
+    #[cfg(target_os = "none")]
+    {
+        let fault: u32;
+        core::arch::asm!(
+            "call {f}",
+            f = sym __zero_os_usercopy_get_u32,
+            in("rdi") dst,
+            in("rsi") src,
+            lateout("eax") fault,
+        );
+        fault
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        __zero_os_usercopy_get_u32(dst, src)
+    }
+}
+
+#[inline(always)]
+unsafe fn call_copy_small(dst: *mut u8, src: *const u8, len: usize) -> u32 {
+    #[cfg(target_os = "none")]
+    {
+        let fault: u32;
+        core::arch::asm!(
+            "call {f}",
+            f = sym __zero_os_usercopy_copy_small,
+            inout("rdi") dst => _,
+            inout("rsi") src => _,
+            inout("rdx") len => _,
+            lateout("eax") fault,
+            out("rcx") _,
+            out("r8") _,
+            out("r9") _,
+        );
+        fault
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        __zero_os_usercopy_copy_small(dst, src, len)
+    }
+}
+
+#[inline(always)]
+unsafe fn call_copy_bytes(dst: *mut u8, src: *const u8, len: usize) -> usize {
+    #[cfg(target_os = "none")]
+    {
+        let rem: usize;
+        core::arch::asm!(
+            "call {f}",
+            f = sym __zero_os_usercopy_copy_bytes,
+            inout("rdi") dst => _,
+            inout("rsi") src => _,
+            inout("rdx") len => _,
+            lateout("rax") rem,
+            out("rcx") _,
+        );
+        rem
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        __zero_os_usercopy_copy_bytes(dst, src, len)
+    }
+}
+
+#[inline(always)]
+unsafe fn call_get_u64(dst: *mut u64, src: *const u64) -> u32 {
+    #[cfg(target_os = "none")]
+    {
+        let fault: u32;
+        core::arch::asm!(
+            "call {f}",
+            f = sym __zero_os_usercopy_get_u64,
+            in("rdi") dst,
+            in("rsi") src,
+            lateout("eax") fault,
+        );
+        fault
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        __zero_os_usercopy_get_u64(dst, src)
+    }
+}
+
+#[inline(always)]
+unsafe fn call_put_u8(dst: *mut u8, val: u8) -> u32 {
+    #[cfg(target_os = "none")]
+    {
+        let fault: u32;
+        core::arch::asm!(
+            "call {f}",
+            f = sym __zero_os_usercopy_put_u8,
+            in("rdi") dst,
+            in("sil") val,
+            lateout("eax") fault,
+        );
+        fault
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        __zero_os_usercopy_put_u8(dst, val)
+    }
+}
+
+#[inline(always)]
+unsafe fn call_put_u32(dst: *mut u32, val: u32) -> u32 {
+    #[cfg(target_os = "none")]
+    {
+        let fault: u32;
+        core::arch::asm!(
+            "call {f}",
+            f = sym __zero_os_usercopy_put_u32,
+            in("rdi") dst,
+            in("esi") val,
+            lateout("eax") fault,
+        );
+        fault
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        __zero_os_usercopy_put_u32(dst, val)
+    }
+}
+
+#[inline(always)]
+unsafe fn call_put_u64(dst: *mut u64, val: u64) -> u32 {
+    #[cfg(target_os = "none")]
+    {
+        let fault: u32;
+        core::arch::asm!(
+            "call {f}",
+            f = sym __zero_os_usercopy_put_u64,
+            in("rdi") dst,
+            in("rsi") val,
+            lateout("eax") fault,
+        );
+        fault
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        __zero_os_usercopy_put_u64(dst, val)
+    }
+}
+
+#[inline(always)]
+unsafe fn call_put_u64x2(dst: *mut u64, w0: u64, w1: u64) -> u32 {
+    #[cfg(target_os = "none")]
+    {
+        let fault: u32;
+        core::arch::asm!(
+            "call {f}",
+            f = sym __zero_os_usercopy_put_u64x2,
+            in("rdi") dst,
+            in("rsi") w0,
+            in("rdx") w1,
+            lateout("eax") fault,
+        );
+        fault
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        __zero_os_usercopy_put_u64x2(dst, w0, w1)
+    }
+}
+
+#[inline(always)]
+unsafe fn call_put_u64x3(dst: *mut u64, w0: u64, w1: u64, w2: u64) -> u32 {
+    #[cfg(target_os = "none")]
+    {
+        let fault: u32;
+        core::arch::asm!(
+            "call {f}",
+            f = sym __zero_os_usercopy_put_u64x3,
+            in("rdi") dst,
+            in("rsi") w0,
+            in("rdx") w1,
+            in("rcx") w2,
+            lateout("eax") fault,
+        );
+        fault
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        __zero_os_usercopy_put_u64x3(dst, w0, w1, w2)
+    }
+}
+
+#[inline(always)]
+unsafe fn call_put_u64x4(dst: *mut u64, w0: u64, w1: u64, w2: u64, w3: u64) -> u32 {
+    #[cfg(target_os = "none")]
+    {
+        let fault: u32;
+        core::arch::asm!(
+            "call {f}",
+            f = sym __zero_os_usercopy_put_u64x4,
+            in("rdi") dst,
+            in("rsi") w0,
+            in("rdx") w1,
+            in("rcx") w2,
+            in("r8") w3,
+            lateout("eax") fault,
+        );
+        fault
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        __zero_os_usercopy_put_u64x4(dst, w0, w1, w2, w3)
+    }
+}
+
 /// Whether `ip` is the user-access instruction of
 /// `__zero_os_usercopy_get_u32` or `__zero_os_usercopy_cmpxchg_u32`, the only
 /// helpers that run with `nofault` set.
@@ -550,7 +798,7 @@ pub fn smap_enabled_cached() -> bool {
 const USERCOPY_MAX_CPUS: usize = 64;
 
 /// Maximum copy size routed through the zero-CLI fast small-copy path.
-const USERCOPY_SMALL_FAST_MAX: usize = 256;
+const USERCOPY_SMALL_FAST_MAX: usize = 512;
 
 /// Per-CPU usercopy state and SMAP nesting depth in one 64-byte cache line.
 ///
@@ -1142,7 +1390,7 @@ pub const MMAP_MIN_ADDR: usize = 0x10000; // 64KB
 /// 4KB (page size) is a good balance:
 /// - Small enough to not noticeably delay timer interrupts (~1ms @ 1GHz)
 /// - Large enough to amortize the interrupt enable/disable overhead
-const USERCOPY_CHUNK_SIZE: usize = 4096;
+const USERCOPY_CHUNK_SIZE: usize = 32768;
 
 /// Smaller chunk size for user-string copy helpers.
 ///
@@ -1183,33 +1431,12 @@ fn is_aligned(ptr: usize, align: usize) -> bool {
 ///
 /// Rejects pointers below MMAP_MIN_ADDR to prevent NULL dereference
 /// exploitation attacks.
-#[inline]
+#[inline(always)]
 fn validate_user_range(ptr: usize, len: usize) -> bool {
-    // Null pointer is always invalid
-    if ptr == 0 {
+    if ptr < MMAP_MIN_ADDR || ptr >= USER_SPACE_TOP {
         return false;
     }
-    // Reject pointers below MMAP_MIN_ADDR
-    // This prevents NULL dereference exploitation
-    if ptr < MMAP_MIN_ADDR {
-        return false;
-    }
-    // Pointer must be in user space (below canonical hole)
-    if ptr >= USER_SPACE_TOP {
-        return false;
-    }
-    // Zero-length is valid if pointer itself is in user space
-    // This enables pointer validation without actual access
-    if len == 0 {
-        return true;
-    }
-    // Check for overflow and ensure end is within user space
-    // Note: end is exclusive, and USER_SPACE_TOP marks the start of
-    // the canonical hole, so end must be strictly less than USER_SPACE_TOP
-    match ptr.checked_add(len) {
-        Some(end) => end < USER_SPACE_TOP, // Strict less-than (exclusive end)
-        None => false,
-    }
+    len <= (USER_SPACE_TOP - 1) - ptr
 }
 
 /// Validate that an address range is in user space with alignment check
@@ -1559,6 +1786,21 @@ pub fn fault_in_user_page(addr: UserAddr, write: bool) -> Result<(), ()> {
 /// # Safety
 /// The caller must ensure `dst` is a valid kernel buffer.
 pub fn copy_from_user_safe(dst: &mut [u8], src: *const u8) -> Result<(), ()> {
+    let cpu_id = cpu_local::try_current_cpu_id_gs_fast().unwrap_or_else(current_cpu_id);
+    let pid = crate::process::current_pid_on_cpu(cpu_id).unwrap_or(0);
+    copy_from_user_safe_on_cpu(cpu_id, pid, dst, src)
+}
+
+/// Pre-resolved `(cpu_id, pid)` variant of [`copy_from_user_safe`] for hot
+/// Tier-1 leaf syscalls, skipping redundant per-CPU ID and current-PID loads
+/// and using direct PC-relative calls to the exception-tabled assembly helpers.
+#[inline]
+pub fn copy_from_user_safe_on_cpu(
+    cpu_id: usize,
+    pid: usize,
+    dst: &mut [u8],
+    src: *const u8,
+) -> Result<(), ()> {
     let len = dst.len();
     if len == 0 {
         return Ok(());
@@ -1570,28 +1812,27 @@ pub fn copy_from_user_safe(dst: &mut [u8], src: *const u8) -> Result<(), ()> {
         return Err(());
     }
 
-    // Perf Phase 6: Zero-CLI fast paths for small copies (<= 256 bytes),
-    // avoiding `pushfq`/`cli`/`sti`, `CpuLocal` indirection, and `rep movsb` startup.
+    // Zero-CLI fast paths for small copies (<= 512 bytes), avoiding
+    // `pushfq`/`cli`/`sti`, `CpuLocal` indirection, and `rep movsb` startup.
     if len <= USERCOPY_SMALL_FAST_MAX {
-        let _scope = UserCopyScope::enter_fast(src_base, len, false).ok_or(())?;
+        let _scope =
+            UserCopyScope::enter_fast_on_cpu(cpu_id, pid, src_base, len, false).ok_or(())?;
         match len {
             1 => {
-                if unsafe { __zero_os_usercopy_get_u8(dst.as_mut_ptr(), src_base as *const u8) }
-                    != 0
-                {
+                if unsafe { call_get_u8(dst.as_mut_ptr(), src_base as *const u8) } != 0 {
                     return Err(());
                 }
             }
             4 => {
                 let mut val = 0u32;
-                if unsafe { __zero_os_usercopy_get_u32(&mut val, src_base as *const u32) } != 0 {
+                if unsafe { call_get_u32(&mut val, src_base as *const u32) } != 0 {
                     return Err(());
                 }
                 dst.copy_from_slice(&val.to_ne_bytes());
             }
             8 => {
                 let mut val = 0u64;
-                if unsafe { __zero_os_usercopy_get_u64(&mut val, src_base as *const u64) } != 0 {
+                if unsafe { call_get_u64(&mut val, src_base as *const u64) } != 0 {
                     return Err(());
                 }
                 dst.copy_from_slice(&val.to_ne_bytes());
@@ -1599,23 +1840,17 @@ pub fn copy_from_user_safe(dst: &mut [u8], src: *const u8) -> Result<(), ()> {
             16 => {
                 let mut lo = 0u64;
                 let mut hi = 0u64;
-                if unsafe { __zero_os_usercopy_get_u64(&mut lo, src_base as *const u64) } != 0 {
+                if unsafe { call_get_u64(&mut lo, src_base as *const u64) } != 0 {
                     return Err(());
                 }
-                if unsafe {
-                    __zero_os_usercopy_get_u64(&mut hi, src_base.wrapping_add(8) as *const u64)
-                } != 0
-                {
+                if unsafe { call_get_u64(&mut hi, src_base.wrapping_add(8) as *const u64) } != 0 {
                     return Err(());
                 }
                 dst[0..8].copy_from_slice(&lo.to_ne_bytes());
                 dst[8..16].copy_from_slice(&hi.to_ne_bytes());
             }
             _ => {
-                if unsafe {
-                    __zero_os_usercopy_copy_small(dst.as_mut_ptr(), src_base as *const u8, len)
-                } != 0
-                {
+                if unsafe { call_copy_small(dst.as_mut_ptr(), src_base as *const u8, len) } != 0 {
                     return Err(());
                 }
             }
@@ -1634,7 +1869,9 @@ pub fn copy_from_user_safe(dst: &mut [u8], src: *const u8) -> Result<(), ()> {
         let chunk_len = chunk_end - offset;
         let user_chunk_start = src_base.wrapping_add(offset);
 
-        let _scope = UserCopyScope::enter_fast(user_chunk_start, chunk_len, false).ok_or(())?;
+        let _scope =
+            UserCopyScope::enter_fast_on_cpu(cpu_id, pid, user_chunk_start, chunk_len, false)
+                .ok_or(())?;
 
         // SAFETY: user range validated in [MMAP_MIN_ADDR, USER_SPACE_TOP);
         // dst is a disjoint kernel slice; `.ex_table` recovers any user #PF.
@@ -1781,7 +2018,7 @@ pub fn check_empty_path_and_copy_to_user_on_cpu(
     }
     let scope = UserCopyScope::enter_fast_on_cpu(cpu_id, pid, path_addr, 1, false).ok_or(())?;
     let mut first = 0u8;
-    if unsafe { __zero_os_usercopy_get_u8(&mut first, path_addr as *const u8) } != 0 {
+    if unsafe { call_get_u8(&mut first, path_addr as *const u8) } != 0 {
         return Err(());
     }
     if first != 0 {
@@ -1863,13 +2100,13 @@ pub fn copy_to_user_safe_on_cpu(
             UserCopyScope::enter_fast_on_cpu(cpu_id, pid, dst_base, len, false).ok_or(())?;
         match len {
             1 => {
-                if unsafe { __zero_os_usercopy_put_u8(dst_base as *mut u8, src[0]) } != 0 {
+                if unsafe { call_put_u8(dst_base as *mut u8, src[0]) } != 0 {
                     return Err(());
                 }
             }
             4 => {
                 let val = u32::from_ne_bytes([src[0], src[1], src[2], src[3]]);
-                if unsafe { __zero_os_usercopy_put_u32(dst_base as *mut u32, val) } != 0 {
+                if unsafe { call_put_u32(dst_base as *mut u32, val) } != 0 {
                     return Err(());
                 }
             }
@@ -1877,7 +2114,7 @@ pub fn copy_to_user_safe_on_cpu(
                 let val = u64::from_ne_bytes([
                     src[0], src[1], src[2], src[3], src[4], src[5], src[6], src[7],
                 ]);
-                if unsafe { __zero_os_usercopy_put_u64(dst_base as *mut u64, val) } != 0 {
+                if unsafe { call_put_u64(dst_base as *mut u64, val) } != 0 {
                     return Err(());
                 }
             }
@@ -1888,7 +2125,7 @@ pub fn copy_to_user_safe_on_cpu(
                 let w1 = u64::from_ne_bytes([
                     src[8], src[9], src[10], src[11], src[12], src[13], src[14], src[15],
                 ]);
-                if unsafe { __zero_os_usercopy_put_u64x2(dst_base as *mut u64, w0, w1) } != 0 {
+                if unsafe { call_put_u64x2(dst_base as *mut u64, w0, w1) } != 0 {
                     return Err(());
                 }
             }
@@ -1902,7 +2139,7 @@ pub fn copy_to_user_safe_on_cpu(
                 let w2 = u64::from_ne_bytes([
                     src[16], src[17], src[18], src[19], src[20], src[21], src[22], src[23],
                 ]);
-                if unsafe { __zero_os_usercopy_put_u64x3(dst_base as *mut u64, w0, w1, w2) } != 0 {
+                if unsafe { call_put_u64x3(dst_base as *mut u64, w0, w1, w2) } != 0 {
                     return Err(());
                 }
             }
@@ -1919,9 +2156,7 @@ pub fn copy_to_user_safe_on_cpu(
                 let w3 = u64::from_ne_bytes([
                     src[24], src[25], src[26], src[27], src[28], src[29], src[30], src[31],
                 ]);
-                if unsafe { __zero_os_usercopy_put_u64x4(dst_base as *mut u64, w0, w1, w2, w3) }
-                    != 0
-                {
+                if unsafe { call_put_u64x4(dst_base as *mut u64, w0, w1, w2, w3) } != 0 {
                     return Err(());
                 }
             }
@@ -1971,11 +2206,36 @@ pub fn copy_to_user_safe_on_cpu(
     Ok(())
 }
 
+/// Write two `u64` words directly to user space under one `UserCopyScope`
+/// (`clock_gettime`, `clock_getres`, `gettimeofday`) with zero stack slice or
+/// length-dispatch overhead.
+#[inline(always)]
+pub fn copy_to_user_u64x2_on_cpu(
+    cpu_id: usize,
+    pid: usize,
+    dst: *mut u8,
+    w0: u64,
+    w1: u64,
+) -> Result<(), ()> {
+    let dst_base = dst as usize;
+    if !validate_user_range(dst_base, 16) {
+        return Err(());
+    }
+    let _scope = UserCopyScope::enter_fast_on_cpu(cpu_id, pid, dst_base, 16, false).ok_or(())?;
+    if unsafe { call_put_u64x2(dst_base as *mut u64, w0, w1) } != 0 {
+        return Err(());
+    }
+    Ok(())
+}
+
 /// Write three `u32` values to three user pointers under a single SMAP/IRQ
 /// guard (used by `getresuid`/`getresgid` to avoid 3× `cli`/`stac`/`clac`/`sti`).
 /// Updates the per-CPU usercopy range before each store so `#PF` fault
 /// attribution stays exact for non-contiguous destination pointers.
-pub fn copy_to_user_u32_triple(
+#[inline]
+pub fn copy_to_user_u32_triple_on_cpu(
+    cpu_id: usize,
+    pid: usize,
     first_dst: *mut u32,
     first_val: u32,
     second_dst: *mut u32,
@@ -1992,16 +2252,400 @@ pub fn copy_to_user_u32_triple(
     {
         return Err(());
     }
-    let scope = UserCopyScope::enter_fast(first_addr, 4, false).ok_or(())?;
-    if unsafe { __zero_os_usercopy_put_u32(first_addr as *mut u32, first_val) } != 0 {
+    let scope = UserCopyScope::enter_fast_on_cpu(cpu_id, pid, first_addr, 4, false).ok_or(())?;
+    if unsafe { call_put_u32(first_addr as *mut u32, first_val) } != 0 {
         return Err(());
     }
     scope.set_range(second_addr, 4);
-    if unsafe { __zero_os_usercopy_put_u32(second_addr as *mut u32, second_val) } != 0 {
+    if unsafe { call_put_u32(second_addr as *mut u32, second_val) } != 0 {
         return Err(());
     }
     scope.set_range(third_addr, 4);
-    if unsafe { __zero_os_usercopy_put_u32(third_addr as *mut u32, third_val) } != 0 {
+    if unsafe { call_put_u32(third_addr as *mut u32, third_val) } != 0 {
+        return Err(());
+    }
+    Ok(())
+}
+
+/// Scatter-copy `src` across validated user `iovs` (`(base, len)`) under ONE
+/// `UserCopyScope` (`1× STAC` + `1× CLAC`), updating per-CPU fault range per
+/// segment for exact `#PF` attribution. Intended for `<= 4096` total bytes.
+#[inline]
+pub fn copy_to_user_iov_on_cpu(
+    cpu_id: usize,
+    pid: usize,
+    iovs: &[(usize, usize)],
+    src: &[u8],
+) -> Result<(), ()> {
+    let total = src.len();
+    if total == 0 {
+        return Ok(());
+    }
+    let mut coalesced = [(0usize, 0usize); 8];
+    let mut c_len = 0usize;
+    let mut rem_check = total;
+    for &(base, len) in iovs {
+        if rem_check == 0 {
+            break;
+        }
+        if len == 0 {
+            continue;
+        }
+        let take = len.min(rem_check);
+        if !validate_user_range(base, take) {
+            return Err(());
+        }
+        if c_len > 0 && coalesced[c_len - 1].0.wrapping_add(coalesced[c_len - 1].1) == base {
+            coalesced[c_len - 1].1 += take;
+        } else if c_len < coalesced.len() {
+            coalesced[c_len] = (base, take);
+            c_len += 1;
+        } else {
+            // Fallback for >8 segments: copy uncoalesced directly below.
+            c_len = usize::MAX;
+            break;
+        }
+        rem_check -= take;
+    }
+    if c_len == 0 {
+        return Ok(());
+    }
+    if c_len != usize::MAX {
+        let (first_base, first_len) = coalesced[0];
+        let scope =
+            UserCopyScope::enter_fast_on_cpu(cpu_id, pid, first_base, first_len, false).ok_or(())?;
+        let mut off = 0usize;
+        for (idx, &(base, take)) in coalesced[..c_len].iter().enumerate() {
+            if idx != 0 {
+                scope.set_range(base, take);
+            }
+            let seg = &src[off..off + take];
+            if take <= USERCOPY_SMALL_FAST_MAX {
+                if unsafe { call_copy_small(base as *mut u8, seg.as_ptr(), take) } != 0 {
+                    return Err(());
+                }
+            } else if unsafe { call_copy_bytes(base as *mut u8, seg.as_ptr(), take) } != 0 {
+                return Err(());
+            }
+            off += take;
+        }
+        return Ok(());
+    }
+    let mut first_nonempty: Option<(usize, usize)> = None;
+    let mut rem_check = total;
+    for &(base, len) in iovs {
+        if rem_check == 0 {
+            break;
+        }
+        if len == 0 {
+            continue;
+        }
+        let take = len.min(rem_check);
+        if !validate_user_range(base, take) {
+            return Err(());
+        }
+        if first_nonempty.is_none() {
+            first_nonempty = Some((base, take));
+        }
+        rem_check -= take;
+    }
+    let Some((first_base, first_len)) = first_nonempty else {
+        return Ok(());
+    };
+    let scope =
+        UserCopyScope::enter_fast_on_cpu(cpu_id, pid, first_base, first_len, false).ok_or(())?;
+    let mut off = 0usize;
+    let mut is_first = true;
+    for &(base, len) in iovs {
+        if off >= total {
+            break;
+        }
+        if len == 0 {
+            continue;
+        }
+        let take = len.min(total - off);
+        if !is_first {
+            scope.set_range(base, take);
+        }
+        is_first = false;
+        let seg = &src[off..off + take];
+        if take <= USERCOPY_SMALL_FAST_MAX {
+            if unsafe { call_copy_small(base as *mut u8, seg.as_ptr(), take) } != 0 {
+                return Err(());
+            }
+        } else if unsafe { call_copy_bytes(base as *mut u8, seg.as_ptr(), take) } != 0 {
+            return Err(());
+        }
+        off += take;
+    }
+    Ok(())
+}
+
+/// Gather-copy validated user `iovs` (`(base, len)`) into uninitialized kernel
+/// buffer `dst` under ONE `UserCopyScope` (`1× STAC` + `1× CLAC`), updating
+/// per-CPU fault range per segment. Returns total bytes copied (`<= dst.len()`).
+#[inline]
+pub fn copy_from_user_iov_uninit_on_cpu(
+    cpu_id: usize,
+    pid: usize,
+    dst: &mut [core::mem::MaybeUninit<u8>],
+    iovs: &[(usize, usize)],
+) -> Result<usize, ()> {
+    let cap = dst.len();
+    let mut first_nonempty: Option<(usize, usize)> = None;
+    let mut total = 0usize;
+    for &(base, len) in iovs {
+        if len == 0 {
+            continue;
+        }
+        let next = total.checked_add(len).ok_or(())?;
+        if next > cap || !validate_user_range(base, len) {
+            return Err(());
+        }
+        if first_nonempty.is_none() {
+            first_nonempty = Some((base, len));
+        }
+        total = next;
+    }
+    let Some((first_base, first_len)) = first_nonempty else {
+        return Ok(0);
+    };
+    let scope =
+        UserCopyScope::enter_fast_on_cpu(cpu_id, pid, first_base, first_len, false).ok_or(())?;
+    let dst_ptr = dst.as_mut_ptr().cast::<u8>();
+    let mut off = 0usize;
+    let mut is_first = true;
+    for &(base, len) in iovs {
+        if len == 0 {
+            continue;
+        }
+        if !is_first {
+            scope.set_range(base, len);
+        }
+        is_first = false;
+        let out_ptr = unsafe { dst_ptr.add(off) };
+        if len <= USERCOPY_SMALL_FAST_MAX {
+            if unsafe { call_copy_small(out_ptr, base as *const u8, len) } != 0 {
+                return Err(());
+            }
+        } else if unsafe { call_copy_bytes(out_ptr, base as *const u8, len) } != 0 {
+            return Err(());
+        }
+        off += len;
+    }
+    Ok(off)
+}
+
+/// Copy multiple disjoint `(user_dst, kernel_src)` segments inside ONE `UserCopyScope`
+/// (`cli; stac; ...; clac; sti`), eliminating redundant SMAP transitions for syscalls
+/// returning both a payload buffer and metadata (`mq_timedreceive`, `getsockname`, `recvfrom`).
+pub fn copy_to_user_segs_on_cpu(
+    cpu_id: usize,
+    pid: usize,
+    segs: &[(*mut u8, &[u8])],
+) -> Result<(), ()> {
+    let mut first_nonempty: Option<(usize, usize)> = None;
+    for &(dst, src) in segs {
+        if src.is_empty() {
+            continue;
+        }
+        let addr = dst as usize;
+        if !validate_user_range(addr, src.len()) {
+            return Err(());
+        }
+        if first_nonempty.is_none() {
+            first_nonempty = Some((addr, src.len()));
+        }
+    }
+    let Some((first_addr, first_len)) = first_nonempty else {
+        return Ok(());
+    };
+    let scope =
+        UserCopyScope::enter_fast_on_cpu(cpu_id, pid, first_addr, first_len, false).ok_or(())?;
+    let mut is_first = true;
+    for &(dst, src) in segs {
+        if src.is_empty() {
+            continue;
+        }
+        let len = src.len();
+        if !is_first {
+            scope.set_range(dst as usize, len);
+        }
+        is_first = false;
+        if len <= USERCOPY_SMALL_FAST_MAX {
+            if unsafe { call_copy_small(dst, src.as_ptr(), len) } != 0 {
+                return Err(());
+            }
+        } else if unsafe { call_copy_bytes(dst, src.as_ptr(), len) } != 0 {
+            return Err(());
+        }
+    }
+    Ok(())
+}
+
+/// Fused single-iovec copy-from-user (`iov_ptr` 16B header + `base[..len]` payload)
+/// inside ONE `UserCopyScope` (`cli; stac; ...; clac; sti`), saving a full SMAP
+/// window on single-segment `vmsplice` / `pwritev` calls (`<= dst.len()`).
+/// Returns `Ok(Some(len))` on success, `Ok(None)` if `len > dst.len()`, or `Err(())` on fault.
+pub fn copy_from_user_single_iov_uninit_on_cpu(
+    cpu_id: usize,
+    pid: usize,
+    iov_ptr: *const u8,
+    dst: &mut [core::mem::MaybeUninit<u8>],
+) -> Result<Option<usize>, ()> {
+    let iov_addr = iov_ptr as usize;
+    if !validate_user_range(iov_addr, 16) {
+        return Err(());
+    }
+    let scope = UserCopyScope::enter_fast_on_cpu(cpu_id, pid, iov_addr, 16, false).ok_or(())?;
+    let mut raw_iov = [0u8; 16];
+    if unsafe { call_copy_small(raw_iov.as_mut_ptr(), iov_addr as *const u8, 16) } != 0 {
+        return Err(());
+    }
+    let base = usize::from_ne_bytes(raw_iov[0..8].try_into().unwrap());
+    let len = usize::from_ne_bytes(raw_iov[8..16].try_into().unwrap());
+    if len == 0 {
+        return Ok(Some(0));
+    }
+    if len > dst.len() {
+        return Ok(None);
+    }
+    if !validate_user_range(base, len) {
+        return Err(());
+    }
+    scope.set_range(base, len);
+    let out_ptr = dst.as_mut_ptr().cast::<u8>();
+    if len <= USERCOPY_SMALL_FAST_MAX {
+        if unsafe { call_copy_small(out_ptr, base as *const u8, len) } != 0 {
+            return Err(());
+        }
+    } else if unsafe { call_copy_bytes(out_ptr, base as *const u8, len) } != 0 {
+        return Err(());
+    }
+    Ok(Some(len))
+}
+
+/// Fused multi-iovec (`1..=8`) copy-from-user (`iov_ptr` array + all segment
+/// payloads) inside ONE `UserCopyScope` (`1× STAC` + `1× CLAC`), coalescing
+/// adjacent contiguous segments and avoiding zero-initializing the `iovec` staging
+/// buffer. Returns `Ok(Some(total))` on success, `Ok(None)` if any segment has
+/// negative `isize` length or total exceeds `dst.len()`, or `Err(())` on fault.
+pub fn copy_from_user_iov_array_uninit_on_cpu(
+    cpu_id: usize,
+    pid: usize,
+    iov_ptr: *const u8,
+    iovcnt: usize,
+    dst: &mut [core::mem::MaybeUninit<u8>],
+) -> Result<Option<usize>, ()> {
+    if iovcnt == 0 || iovcnt > 8 {
+        return Ok(None);
+    }
+    let iov_addr = iov_ptr as usize;
+    let iov_bytes = iovcnt * 16;
+    if !validate_user_range(iov_addr, iov_bytes) {
+        return Err(());
+    }
+    let scope =
+        UserCopyScope::enter_fast_on_cpu(cpu_id, pid, iov_addr, iov_bytes, false).ok_or(())?;
+    let mut raw_iovs = [core::mem::MaybeUninit::<u8>::uninit(); 8 * 16];
+    if unsafe {
+        call_copy_small(
+            raw_iovs.as_mut_ptr().cast::<u8>(),
+            iov_addr as *const u8,
+            iov_bytes,
+        )
+    } != 0
+    {
+        return Err(());
+    }
+    let cap = dst.len();
+    let mut segs = [(0usize, 0usize); 8];
+    let mut seg_cnt = 0usize;
+    let mut total = 0usize;
+    // SAFETY: `call_copy_small` initialized `raw_iovs[..iov_bytes]`.
+    let raw_ptr = raw_iovs.as_ptr().cast::<u8>();
+    for i in 0..iovcnt {
+        let base = unsafe { core::ptr::read_unaligned(raw_ptr.add(i * 16).cast::<usize>()) };
+        let len = unsafe { core::ptr::read_unaligned(raw_ptr.add(i * 16 + 8).cast::<usize>()) };
+        if (len as isize) < 0 {
+            return Ok(None);
+        }
+        if len == 0 {
+            continue;
+        }
+        let Some(next) = total.checked_add(len) else {
+            return Ok(None);
+        };
+        if next > cap {
+            return Ok(None);
+        }
+        if !validate_user_range(base, len) {
+            return Err(());
+        }
+        if seg_cnt > 0 && segs[seg_cnt - 1].0.wrapping_add(segs[seg_cnt - 1].1) == base {
+            segs[seg_cnt - 1].1 += len;
+        } else {
+            segs[seg_cnt] = (base, len);
+            seg_cnt += 1;
+        }
+        total = next;
+    }
+    if total == 0 {
+        return Ok(Some(0));
+    }
+    let dst_ptr = dst.as_mut_ptr().cast::<u8>();
+    let mut off = 0usize;
+    for &(base, len) in &segs[..seg_cnt] {
+        scope.set_range(base, len);
+        let out_ptr = unsafe { dst_ptr.add(off) };
+        if len <= USERCOPY_SMALL_FAST_MAX {
+            if unsafe { call_copy_small(out_ptr, base as *const u8, len) } != 0 {
+                return Err(());
+            }
+        } else if unsafe { call_copy_bytes(out_ptr, base as *const u8, len) } != 0 {
+            return Err(());
+        }
+        off += len;
+    }
+    Ok(Some(off))
+}
+
+pub fn copy_to_user_u32_triple(
+    first_dst: *mut u32,
+    first_val: u32,
+    second_dst: *mut u32,
+    second_val: u32,
+    third_dst: *mut u32,
+    third_val: u32,
+) -> Result<(), ()> {
+    let cpu_id = cpu_local::try_current_cpu_id_gs_fast().unwrap_or_else(current_cpu_id);
+    let pid = crate::process::current_pid_on_cpu(cpu_id).unwrap_or(0);
+    copy_to_user_u32_triple_on_cpu(
+        cpu_id, pid, first_dst, first_val, second_dst, second_val, third_dst, third_val,
+    )
+}
+
+/// Pre-resolved `(cpu_id, pid)` variant of [`copy_to_user_u32_pair`].
+#[inline]
+pub fn copy_to_user_u32_pair_on_cpu(
+    cpu_id: usize,
+    pid: usize,
+    first_dst: *mut u32,
+    first_val: u32,
+    second_dst: *mut u32,
+    second_val: u32,
+) -> Result<(), ()> {
+    let first_addr = first_dst as usize;
+    let second_addr = second_dst as usize;
+    if !validate_user_range(first_addr, 4) || !validate_user_range(second_addr, 4) {
+        return Err(());
+    }
+    let scope = UserCopyScope::enter_fast_on_cpu(cpu_id, pid, first_addr, 4, false).ok_or(())?;
+    if unsafe { call_put_u32(first_addr as *mut u32, first_val) } != 0 {
+        return Err(());
+    }
+    scope.set_range(second_addr, 4);
+    if unsafe { call_put_u32(second_addr as *mut u32, second_val) } != 0 {
         return Err(());
     }
     Ok(())
@@ -2015,20 +2659,9 @@ pub fn copy_to_user_u32_pair(
     second_dst: *mut u32,
     second_val: u32,
 ) -> Result<(), ()> {
-    let first_addr = first_dst as usize;
-    let second_addr = second_dst as usize;
-    if !validate_user_range(first_addr, 4) || !validate_user_range(second_addr, 4) {
-        return Err(());
-    }
-    let scope = UserCopyScope::enter_fast(first_addr, 4, false).ok_or(())?;
-    if unsafe { __zero_os_usercopy_put_u32(first_addr as *mut u32, first_val) } != 0 {
-        return Err(());
-    }
-    scope.set_range(second_addr, 4);
-    if unsafe { __zero_os_usercopy_put_u32(second_addr as *mut u32, second_val) } != 0 {
-        return Err(());
-    }
-    Ok(())
+    let cpu_id = cpu_local::try_current_cpu_id_gs_fast().unwrap_or_else(current_cpu_id);
+    let pid = crate::process::current_pid_on_cpu(cpu_id).unwrap_or(0);
+    copy_to_user_u32_pair_on_cpu(cpu_id, pid, first_dst, first_val, second_dst, second_val)
 }
 
 /// Read up to three optional `u64` words from user pointers under a single

@@ -1077,6 +1077,17 @@ impl FsDirectoryHandle for DirectoryHandle {
     }
 }
 
+#[inline]
+pub(crate) fn directory_handle_same_inode(
+    handle: &Arc<dyn FsDirectoryHandle>,
+    inode: &Arc<dyn Inode>,
+) -> bool {
+    handle
+        .as_any()
+        .downcast_ref::<DirectoryHandle>()
+        .is_some_and(|dir| Arc::ptr_eq(&dir.path.inode, inode))
+}
+
 /// N4: Fallibly heap-admitted shared directory-entry name for [`ExecFileHandle`].
 /// Prepared BEFORE a filesystem rename commits so post-commit rename
 /// publication is allocation-free and infallible. Charges BOTH the `Arc`

@@ -177,17 +177,24 @@ pub(super) fn sys_prlimit64(
         }
     };
 
-    // Codex Fix: snapshot privilege BEFORE the PCB lock — current_is_host_root()
-    // re-locks PROCESS_TABLE + the Process, so calling it under the lock deadlocks.
-    let is_root = crate::process::current_is_host_root();
-
     let idx = resource as usize;
     let old = {
         let mut proc = self_proc.lock();
         let old = proc.rlimits[idx];
+        // Raising the hard limit requires host root; check inline under PCB lock
+        // only when needed (avoids re-locking PROCESS_TABLE on the common path).
+        let is_root = if nv.rlim_max > old.rlim_max {
+            proc.try_credentials_read()
+                .map(|c| proc.user_ns.map_uid_from_ns(c.euid) == Some(0))
+                .unwrap_or(false)
+        } else {
+            false
+        };
         let stored = validate_rlimit_change(old, nv, is_root)?;
-        proc.rlimits[idx] = stored;
-        crate::process::bump_syscall_slow_event_seq();
+        if stored.rlim_cur != old.rlim_cur || stored.rlim_max != old.rlim_max {
+            proc.rlimits[idx] = stored;
+            crate::process::bump_syscall_slow_event_seq();
+        }
         old
     };
 
@@ -350,6 +357,48 @@ pub(super) fn normalize_affinity_mask(mask: u64) -> Result<u64, SyscallError> {
 /// # E.5 Implementation Notes
 /// If the target process is currently running on a CPU not in the new mask,
 /// a reschedule is triggered to migrate it to an allowed CPU.
+/// Tier-1 fast-leaf `sched_setaffinity(203)` for self no-op mask updates
+/// (`pid == 0 || pid == ns_tgid || pid == ns_tid` and normalized mask equals
+/// cached `slot.allowed_cpus()`).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_sched_setaffinity_self_fast_on_cpu(
+    cpu: usize,
+    cur_pid: ProcessId,
+    ns_tgid: u64,
+    ns_tid: u64,
+    cached_allowed_cpus: u64,
+    target_pid: i32,
+    cpusetsize: usize,
+    mask: *const u8,
+) -> Option<SyscallResult> {
+    if mask.is_null() {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    if cpusetsize < core::mem::size_of::<u64>() {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    let is_self = target_pid == 0
+        || (target_pid > 0
+            && (target_pid as u64 == ns_tid || (ns_tgid != 0 && target_pid as u64 == ns_tgid)));
+    if !is_self {
+        return None;
+    }
+    let mut mask_bytes = [0u8; 8];
+    if crate::usercopy::copy_from_user_safe_on_cpu(cpu, cur_pid, &mut mask_bytes, mask).is_err() {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    let new_mask = match normalize_affinity_mask(u64::from_ne_bytes(mask_bytes)) {
+        Ok(m) => m,
+        Err(e) => return Some(Err(e)),
+    };
+    if new_mask == cached_allowed_cpus {
+        Some(Ok(0))
+    } else {
+        None
+    }
+}
+
 pub(super) fn sys_sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u8) -> SyscallResult {
     use core::mem::size_of;
 
@@ -403,6 +452,7 @@ pub(super) fn sys_sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u8
         // and may now have to steal it. Publish under the PCB lock, after
         // the mask is written.
         crate::process::note_publication(target_pid);
+        crate::process::bump_syscall_slow_event_seq();
     }
     let is_on_cpu = proc.on_cpu.load(core::sync::atomic::Ordering::Acquire);
     drop(proc);
@@ -1335,7 +1385,9 @@ fn build_sysinfo(cached_cgroup_id: Option<crate::cgroup::CgroupId>) -> SysInfo {
         }
     }
 
-    let (free_pages, total_pages) = mm::buddy_allocator::free_and_total_pages().unwrap_or((0, 0));
+    let (free_pages, total_pages) = mm::buddy_allocator::free_and_total_pages_fast()
+        .or_else(mm::buddy_allocator::free_and_total_pages)
+        .unwrap_or((0, 0));
     let totalram = (total_pages as u64).saturating_mul(4096);
     let freeram = (free_pages as u64).saturating_mul(4096);
     let bufferram = mm::page_cache::PAGE_CACHE.nr_pages().saturating_mul(4096);
@@ -1359,6 +1411,23 @@ fn build_sysinfo(cached_cgroup_id: Option<crate::cgroup::CgroupId>) -> SysInfo {
     }
 }
 
+/// `sysinfo(info)` (Linux x86_64 syscall 99) fast `on_cpu` variant.
+pub(super) fn sys_sysinfo_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    info_ptr: *mut u8,
+    cgroup_id: crate::cgroup::CgroupId,
+) -> SyscallResult {
+    if info_ptr.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    let info = build_sysinfo(Some(cgroup_id));
+    let bytes = info.to_le_bytes();
+    crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, info_ptr, &bytes)
+        .map_err(|_| SyscallError::EFAULT)?;
+    Ok(0)
+}
+
 /// `sysinfo(info)` (Linux x86_64 syscall 99).
 pub(super) fn sys_sysinfo(
     info_ptr: *mut u8,
@@ -1371,6 +1440,39 @@ pub(super) fn sys_sysinfo(
     let bytes = info.to_le_bytes();
     crate::usercopy::copy_to_user_safe(info_ptr, &bytes).map_err(|_| SyscallError::EFAULT)?;
     Ok(0)
+}
+
+/// `times(buf)` (Linux x86_64 syscall 100) fast `on_cpu` variant.
+pub(super) fn sys_times_on_cpu(cpu: usize, pid: ProcessId, buf_ptr: *mut u8) -> SyscallResult {
+    let now_ticks = crate::time::get_ticks();
+    if !buf_ptr.is_null() {
+        let (tgid, self_ticks, single_member) =
+            crate::process::with_current_process_locked_on_cpu(cpu, pid, |p| {
+                (p.tgid, p.cpu_time, p.thread_group.members() <= 1)
+            })
+            .or_else(|| {
+                crate::process::with_process_ref(pid, |proc_arc| {
+                    let p = proc_arc.lock();
+                    (p.tgid, p.cpu_time, p.thread_group.members() <= 1)
+                })
+            })
+            .ok_or(SyscallError::ESRCH)?;
+        let group_ticks = if single_member {
+            self_ticks
+        } else {
+            thread_group_cpu_ticks(tgid)
+        };
+        let tms = Tms {
+            tms_utime: group_ticks as i64,
+            tms_stime: 0,
+            tms_cutime: 0,
+            tms_cstime: 0,
+        };
+        let bytes = tms.to_le_bytes();
+        crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, buf_ptr, &bytes)
+            .map_err(|_| SyscallError::EFAULT)?;
+    }
+    Ok(now_ticks as usize)
 }
 
 /// `times(buf)` (Linux x86_64 syscall 100).
@@ -1590,6 +1692,36 @@ pub(super) fn sys_setpriority(which: i32, who: u32, prio: i32) -> SyscallResult 
         return Err(SyscallError::EINVAL);
     }
     let new_nice = clamp_nice(prio);
+
+    // Fast path: setting the caller's own nice value (`PRIO_PROCESS, who == 0`)
+    // never needs a full `PROCESS_TABLE` scan.
+    if which == PRIO_PROCESS && who == 0 {
+        let caller = current_pid().ok_or(SyscallError::ESRCH)?;
+        return crate::process::with_process_ref(caller, |proc_arc| -> SyscallResult {
+            let mut p = proc_arc.lock();
+            if new_nice < p.nice {
+                let creds = p.shared_credentials();
+                let c = creds.try_read().ok_or(SyscallError::EAGAIN)?;
+                let euid = p.user_ns.map_uid_from_ns(c.euid);
+                let privileged = euid == Some(0) || (c.cap_effective & POSIX_CAP_SYS_NICE_BIT) != 0;
+                if !privileged {
+                    return Err(SyscallError::EACCES);
+                }
+            }
+            if p.nice != new_nice {
+                p.nice = new_nice;
+                let sched_prio =
+                    sched_compute_effective_priority(p.sched_policy, p.sched_rt_priority, new_nice);
+                p.priority = sched_prio;
+                p.base_dynamic_priority = sched_prio;
+                p.recompute_effective_priority();
+                crate::process::bump_syscall_slow_event_seq();
+            }
+            Ok(0)
+        })
+        .ok_or(SyscallError::ESRCH)?;
+    }
+
     let ctx = capture_priority_caller_context()?;
     let target = resolve_priority_target(&ctx, which, who)?;
 
@@ -1630,6 +1762,7 @@ pub(super) fn sys_setpriority(which: i32, who: u32, prio: i32) -> SyscallResult 
 
     // Pass 2: apply new nice value and recompute scheduler priority while
     // preserving RT / SCHED_IDLE / SCHED_DEADLINE scheduling policies.
+    let mut any_changed = false;
     for slot in table.iter() {
         let Some(proc_arc) = slot else {
             continue;
@@ -1638,14 +1771,19 @@ pub(super) fn sys_setpriority(which: i32, who: u32, prio: i32) -> SyscallResult 
         if !process_matches_priority_target(&p, &ctx, &target) {
             continue;
         }
-        p.nice = new_nice;
-        let sched_prio =
-            sched_compute_effective_priority(p.sched_policy, p.sched_rt_priority, new_nice);
-        p.priority = sched_prio;
-        p.base_dynamic_priority = sched_prio;
-        p.recompute_effective_priority();
+        if p.nice != new_nice {
+            any_changed = true;
+            p.nice = new_nice;
+            let sched_prio =
+                sched_compute_effective_priority(p.sched_policy, p.sched_rt_priority, new_nice);
+            p.priority = sched_prio;
+            p.base_dynamic_priority = sched_prio;
+            p.recompute_effective_priority();
+        }
     }
-    crate::process::bump_syscall_slow_event_seq();
+    if any_changed {
+        crate::process::bump_syscall_slow_event_seq();
+    }
 
     Ok(0)
 }
@@ -1654,6 +1792,42 @@ pub(super) fn sys_setpriority(which: i32, who: u32, prio: i32) -> SyscallResult 
 ///
 /// Writes the current logical CPU ID to `*cpu` (if non-NULL) and NUMA node `0`
 /// to `*node` (if non-NULL). `tcache` is deprecated and ignored per Linux ABI.
+#[inline]
+pub(super) fn sys_getcpu_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    cpu_ptr: *mut u32,
+    node_ptr: *mut u32,
+) -> SyscallResult {
+    let cpu_id = cpu as u32;
+    let node_id = 0u32;
+
+    if !cpu_ptr.is_null() && !node_ptr.is_null() {
+        crate::usercopy::copy_to_user_u32_pair_on_cpu(cpu, pid, cpu_ptr, cpu_id, node_ptr, node_id)
+            .map_err(|_| SyscallError::EFAULT)?;
+        return Ok(0);
+    }
+    if !cpu_ptr.is_null() {
+        crate::usercopy::copy_to_user_safe_on_cpu(
+            cpu,
+            pid,
+            cpu_ptr as *mut u8,
+            &cpu_id.to_le_bytes(),
+        )
+        .map_err(|_| SyscallError::EFAULT)?;
+    }
+    if !node_ptr.is_null() {
+        crate::usercopy::copy_to_user_safe_on_cpu(
+            cpu,
+            pid,
+            node_ptr as *mut u8,
+            &node_id.to_le_bytes(),
+        )
+        .map_err(|_| SyscallError::EFAULT)?;
+    }
+    Ok(0)
+}
+
 pub(super) fn sys_getcpu(cpu_ptr: *mut u32, node_ptr: *mut u32, _tcache: usize) -> SyscallResult {
     let cpu_id = cpu_local::current_cpu_id() as u32;
     let node_id = 0u32;
@@ -1955,13 +2129,17 @@ pub(super) fn sys_sched_setparam(pid: i32, param: *const i32) -> SyscallResult {
             t.sched_reset_on_fork,
             false,
         )?;
+        let changed = t.sched_rt_priority != u_prio;
         t.sched_rt_priority = u_prio;
         let eff = sched_compute_effective_priority(t.sched_policy, u_prio, t.nice);
         t.priority = eff;
         t.base_dynamic_priority = eff;
         t.recompute_effective_priority();
+        if changed {
+            drop(t);
+            crate::process::bump_syscall_slow_event_seq();
+        }
     }
-    crate::process::bump_syscall_slow_event_seq();
     Ok(0)
 }
 
@@ -2003,6 +2181,9 @@ pub(super) fn sys_sched_setscheduler(pid: i32, policy: i32, param: *const i32) -
             reset_on_fork,
             false,
         )?;
+        let changed = t.sched_policy != base_policy
+            || t.sched_rt_priority != u_prio
+            || t.sched_reset_on_fork != reset_on_fork;
         t.sched_policy = base_policy;
         t.sched_rt_priority = u_prio;
         t.sched_reset_on_fork = reset_on_fork;
@@ -2013,8 +2194,11 @@ pub(super) fn sys_sched_setscheduler(pid: i32, policy: i32, param: *const i32) -
         t.priority = eff;
         t.base_dynamic_priority = eff;
         t.recompute_effective_priority();
+        if changed {
+            drop(t);
+            crate::process::bump_syscall_slow_event_seq();
+        }
     }
-    crate::process::bump_syscall_slow_event_seq();
     Ok(0)
 }
 
@@ -2039,7 +2223,259 @@ pub(super) fn sys_sched_rr_get_interval(pid: i32, tp: *mut u8) -> SyscallResult 
     Ok(0)
 }
 
+/// Fast-leaf `sched_getscheduler(0)` (145) using `with_current_process_locked_on_cpu`.
+#[inline(never)]
+pub(super) fn sys_sched_getscheduler_self_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+) -> Option<SyscallResult> {
+    let val = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+        let mut p = proc.sched_policy;
+        if proc.sched_reset_on_fork {
+            p |= SCHED_RESET_ON_FORK;
+        }
+        p as usize
+    })?;
+    Some(Ok(val))
+}
+
+/// Fast-leaf `sched_getparam(0, param)` (143) using `with_current_process_locked_on_cpu`.
+#[inline(never)]
+pub(super) fn sys_sched_getparam_self_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    param: *mut i32,
+) -> Option<SyscallResult> {
+    if param.is_null() {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    let prio = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+        proc.sched_rt_priority as i32
+    })?;
+    Some(
+        crate::usercopy::copy_to_user_safe(param as *mut u8, &prio.to_ne_bytes())
+            .map(|()| 0)
+            .map_err(|_| SyscallError::EFAULT),
+    )
+}
+
+/// Fast-leaf `sched_setattr(0, attr, 0)` (314) for self-target without `PROCESS_TABLE` lookup.
+#[inline(never)]
+pub(super) fn sys_sched_setattr_self_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    caller_euid: u32,
+    privileged: bool,
+    attr_ptr: *mut u8,
+    flags: u32,
+) -> Option<SyscallResult> {
+    if flags != 0 || attr_ptr.is_null() {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    let mut buf = [0u8; SCHED_ATTR_SIZE_VER1];
+    // Read minimum v0 struct (48B) in one shot; fall back if larger than v1 or invalid.
+    if crate::usercopy::copy_from_user_safe_on_cpu(
+        cpu,
+        pid,
+        &mut buf[..SCHED_ATTR_SIZE_VER0],
+        attr_ptr as *const u8,
+    )
+    .is_err()
+    {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    let mut user_size = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    if user_size == 0 {
+        user_size = SCHED_ATTR_SIZE_VER0;
+    }
+    if user_size < SCHED_ATTR_SIZE_VER0 {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    if user_size > SCHED_ATTR_SIZE_VER1 {
+        return None;
+    }
+    if user_size > SCHED_ATTR_SIZE_VER0 {
+        let ptr = (attr_ptr as usize).checked_add(SCHED_ATTR_SIZE_VER0)? as *const u8;
+        if crate::usercopy::copy_from_user_safe_on_cpu(
+            cpu,
+            pid,
+            &mut buf[SCHED_ATTR_SIZE_VER0..user_size],
+            ptr,
+        )
+        .is_err()
+        {
+            return Some(Err(SyscallError::EFAULT));
+        }
+    }
+
+    let rd_u32 = |o: usize| u32::from_ne_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
+    let rd_i32 = |o: usize| i32::from_ne_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
+    let rd_u64 = |o: usize| {
+        u64::from_ne_bytes([
+            buf[o],
+            buf[o + 1],
+            buf[o + 2],
+            buf[o + 3],
+            buf[o + 4],
+            buf[o + 5],
+            buf[o + 6],
+            buf[o + 7],
+        ])
+    };
+    let req_policy_raw = rd_u32(4);
+    let sched_flags = rd_u64(8);
+    let req_nice = rd_i32(16);
+    let req_priority = rd_u32(20);
+    let req_runtime = rd_u64(24);
+    let req_deadline = rd_u64(32);
+    let req_period = rd_u64(40);
+    let req_util_min = rd_u32(48);
+    let req_util_max = rd_u32(52);
+
+    if (sched_flags & !SCHED_FLAG_ALL_SUPPORTED) != 0 {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    let keep_policy = (sched_flags & SCHED_FLAG_KEEP_POLICY) != 0;
+    let keep_params = (sched_flags & SCHED_FLAG_KEEP_PARAMS) != 0;
+    if !keep_policy && (req_policy_raw & SCHED_RESET_ON_FORK) != 0 {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    let reset_on_fork = (sched_flags & SCHED_FLAG_RESET_ON_FORK) != 0;
+    let dl_only_flags = (sched_flags & (SCHED_FLAG_RECLAIM | SCHED_FLAG_DL_OVERRUN)) != 0;
+    let uclamp_min_flag = (sched_flags & SCHED_FLAG_UTIL_CLAMP_MIN) != 0;
+    let uclamp_max_flag = (sched_flags & SCHED_FLAG_UTIL_CLAMP_MAX) != 0;
+    if (uclamp_min_flag || uclamp_max_flag) && user_size < SCHED_ATTR_SIZE_VER1 {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    if (uclamp_min_flag && req_util_min > SCHED_UTIL_CLAMP_MAX)
+        || (uclamp_max_flag && req_util_max > SCHED_UTIL_CLAMP_MAX)
+    {
+        return Some(Err(SyscallError::EINVAL));
+    }
+
+    let nice_changed = crate::process::with_current_process_locked_on_cpu(
+        cpu,
+        pid,
+        |t| -> Result<bool, SyscallError> {
+            let old_nice = t.nice;
+            let new_policy = if keep_policy {
+                t.sched_policy
+            } else {
+                req_policy_raw
+            };
+            if !sched_policy_is_valid_attr(new_policy) {
+                return Err(SyscallError::EINVAL);
+            }
+            if dl_only_flags && new_policy != SCHED_DEADLINE {
+                return Err(SyscallError::EINVAL);
+            }
+            let (new_rt_prio, new_nice, new_runtime, new_deadline, new_period) = if keep_params {
+                let (min_p, max_p) =
+                    sched_priority_range(new_policy).ok_or(SyscallError::EINVAL)?;
+                if t.sched_rt_priority < min_p || t.sched_rt_priority > max_p {
+                    return Err(SyscallError::EINVAL);
+                }
+                if new_policy == SCHED_DEADLINE
+                    && (t.sched_runtime == 0
+                        || t.sched_deadline < 1024
+                        || t.sched_runtime > t.sched_deadline
+                        || t.sched_deadline > t.sched_period)
+                {
+                    return Err(SyscallError::EINVAL);
+                }
+                (
+                    t.sched_rt_priority,
+                    t.nice,
+                    t.sched_runtime,
+                    t.sched_deadline,
+                    t.sched_period,
+                )
+            } else {
+                let (min_p, max_p) =
+                    sched_priority_range(new_policy).ok_or(SyscallError::EINVAL)?;
+                if req_priority < min_p || req_priority > max_p {
+                    return Err(SyscallError::EINVAL);
+                }
+                if matches!(new_policy, SCHED_OTHER | SCHED_BATCH)
+                    && !(-20..=19).contains(&req_nice)
+                {
+                    return Err(SyscallError::EINVAL);
+                }
+                if new_policy == SCHED_DEADLINE {
+                    let period = if req_period == 0 {
+                        req_deadline
+                    } else {
+                        req_period
+                    };
+                    if req_runtime == 0
+                        || req_deadline < 1024
+                        || req_runtime > req_deadline
+                        || req_deadline > period
+                    {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    (0, t.nice, req_runtime, req_deadline, period)
+                } else {
+                    let nice_val = if matches!(new_policy, SCHED_OTHER | SCHED_BATCH) {
+                        req_nice
+                    } else {
+                        t.nice
+                    };
+                    (req_priority, nice_val, 0, 0, 0)
+                }
+            };
+            let new_util_min = if uclamp_min_flag {
+                req_util_min
+            } else {
+                t.sched_util_min
+            };
+            let new_util_max = if uclamp_max_flag {
+                req_util_max
+            } else {
+                t.sched_util_max
+            };
+            if new_util_min > new_util_max {
+                return Err(SyscallError::EINVAL);
+            }
+            sched_check_set_permission(
+                caller_euid,
+                privileged,
+                t,
+                new_policy,
+                new_rt_prio,
+                new_nice,
+                reset_on_fork,
+                uclamp_min_flag || uclamp_max_flag,
+            )?;
+            t.sched_policy = new_policy;
+            t.sched_rt_priority = new_rt_prio;
+            t.sched_reset_on_fork = reset_on_fork;
+            t.nice = new_nice;
+            t.sched_runtime = new_runtime;
+            t.sched_deadline = new_deadline;
+            t.sched_period = new_period;
+            t.sched_util_min = new_util_min;
+            t.sched_util_max = new_util_max;
+            let eff = sched_compute_effective_priority(new_policy, new_rt_prio, new_nice);
+            t.priority = eff;
+            t.base_dynamic_priority = eff;
+            t.recompute_effective_priority();
+            Ok(old_nice != new_nice)
+        },
+    )?;
+    match nice_changed {
+        Ok(changed) => {
+            if changed {
+                crate::process::bump_syscall_slow_event_seq();
+            }
+            Some(Ok(0))
+        }
+        Err(e) => Some(Err(e)),
+    }
+}
+
 /// `sched_setattr(pid, attr, flags)` (Linux x86_64 syscall 314).
+#[inline(never)]
 pub(super) fn sys_sched_setattr(pid: i32, attr_ptr: *mut u8, flags: u32) -> SyscallResult {
     if pid < 0 || flags != 0 || attr_ptr.is_null() {
         return Err(SyscallError::EINVAL);
@@ -2141,8 +2577,9 @@ pub(super) fn sys_sched_setattr(pid: i32, attr_ptr: *mut u8, flags: u32) -> Sysc
 
     let (caller_euid, privileged) = sched_caller_privilege()?;
     let (_gid, target_arc) = sched_resolve_target(pid)?;
-    {
+    let nice_changed = {
         let mut t = target_arc.lock();
+        let old_nice = t.nice;
         let new_policy = if keep_policy {
             t.sched_policy
         } else {
@@ -2245,12 +2682,68 @@ pub(super) fn sys_sched_setattr(pid: i32, attr_ptr: *mut u8, flags: u32) -> Sysc
         t.priority = eff;
         t.base_dynamic_priority = eff;
         t.recompute_effective_priority();
+        old_nice != new_nice
+    };
+    if nice_changed {
+        crate::process::bump_syscall_slow_event_seq();
     }
-    crate::process::bump_syscall_slow_event_seq();
     Ok(0)
 }
 
+/// Fast-leaf `sched_getattr(0, attr, size, 0)` (315) without `PROCESS_TABLE` lookup.
+#[inline(never)]
+pub(super) fn sys_sched_getattr_self_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    attr_ptr: *mut u8,
+    size: u32,
+    flags: u32,
+) -> Option<SyscallResult> {
+    let usize_len = size as usize;
+    if flags != 0 || attr_ptr.is_null() || usize_len < SCHED_ATTR_SIZE_VER0 || usize_len > 4096 {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    if usize_len > SCHED_ATTR_SIZE_VER1 {
+        return None;
+    }
+    let (policy, reset_on_fork, nice, rt_prio, runtime, deadline, period, util_min, util_max) =
+        crate::process::with_current_process_locked_on_cpu(cpu, pid, |t| {
+            (
+                t.sched_policy,
+                t.sched_reset_on_fork,
+                t.nice,
+                t.sched_rt_priority,
+                t.sched_runtime,
+                t.sched_deadline,
+                t.sched_period,
+                t.sched_util_min,
+                t.sched_util_max,
+            )
+        })?;
+    let mut out = [0u8; SCHED_ATTR_SIZE_VER1];
+    let sched_flags: u64 = if reset_on_fork {
+        SCHED_FLAG_RESET_ON_FORK
+    } else {
+        0
+    };
+    out[0..4].copy_from_slice(&(usize_len as u32).to_ne_bytes());
+    out[4..8].copy_from_slice(&policy.to_ne_bytes());
+    out[8..16].copy_from_slice(&sched_flags.to_ne_bytes());
+    out[16..20].copy_from_slice(&nice.to_ne_bytes());
+    out[20..24].copy_from_slice(&rt_prio.to_ne_bytes());
+    out[24..32].copy_from_slice(&runtime.to_ne_bytes());
+    out[32..40].copy_from_slice(&deadline.to_ne_bytes());
+    out[40..48].copy_from_slice(&period.to_ne_bytes());
+    out[48..52].copy_from_slice(&util_min.to_ne_bytes());
+    out[52..56].copy_from_slice(&util_max.to_ne_bytes());
+    match crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, attr_ptr, &out[..usize_len]) {
+        Ok(()) => Some(Ok(0)),
+        Err(_) => Some(Err(SyscallError::EFAULT)),
+    }
+}
+
 /// `sched_getattr(pid, attr, size, flags)` (Linux x86_64 syscall 315).
+#[inline(never)]
 pub(super) fn sys_sched_getattr(
     pid: i32,
     attr_ptr: *mut u8,

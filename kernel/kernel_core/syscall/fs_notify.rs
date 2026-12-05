@@ -9,6 +9,47 @@ use crate::fs_notify::{
 
 const CAP_SYS_ADMIN_NOTIFY: u32 = 21;
 
+/// Fast-leaf `inotify_init1(flags)` (253 / 294) using single-lock `files_ptr`
+/// FD installation when in the root cgroup.
+#[inline(never)]
+pub(super) fn sys_inotify_init1_fast_on_cpu(
+    flags: i32,
+    files_ptr: usize,
+    rlim_nofile_cur: u32,
+    cgroup_id: u64,
+) -> Option<SyscallResult> {
+    let flags_u32 = flags as u32;
+    if (flags_u32 & !IN_VALID_INIT_FLAGS) != 0 {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    if files_ptr == 0 || cgroup_id != 0 {
+        return None;
+    }
+    let cloexec = (flags_u32 & IN_CLOEXEC) != 0;
+    let descriptor = match crate::process::FileDescriptor::try_prepare(mm::HeapClass::CoreProcess) {
+        Ok(d) => d,
+        Err(_) => return Some(Err(SyscallError::ENOMEM)),
+    };
+    let id = match fs_notify::create_inotify(flags_u32) {
+        Ok(id) => id,
+        Err(e) => return Some(Err(e)),
+    };
+    let desc = descriptor.finalize(InotifyFile::new_detached(id));
+    let limit = (rlim_nofile_cur.min(crate::process::MAX_FD as u32)) as i32;
+    let res = unsafe {
+        crate::process::with_files_ptr_locked(files_ptr, |files| {
+            files.allocate_fd_no_cap_fast(desc, cloexec, limit)
+        })
+    };
+    match res {
+        Ok(fd) => Some(Ok(fd as usize)),
+        Err(rejected) => {
+            drop(rejected);
+            Some(Err(SyscallError::EMFILE))
+        }
+    }
+}
+
 /// inotify_init(253) - create an inotify instance with default flags (0).
 pub(super) fn sys_inotify_init() -> SyscallResult {
     sys_inotify_init1(0)

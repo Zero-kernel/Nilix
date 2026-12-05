@@ -4852,34 +4852,52 @@ pub(super) fn sys_gettid() -> SyscallResult {
 /// 返回调用进程的 TID（当前等于 PID）
 ///
 /// PID Namespace: Returns the namespace-local TID.
+pub(super) fn sys_set_tid_address_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    tidptr: *mut i32,
+    cached_ns_tid: u64,
+) -> SyscallResult {
+    if !tidptr.is_null() {
+        validate_user_ptr_mut(tidptr as *mut u8, mem::size_of::<i32>())?;
+    }
+    if let Some(ns_tid) = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+        proc.clear_child_tid = tidptr as u64;
+        if cached_ns_tid != 0 {
+            Some(cached_ns_tid as ProcessId)
+        } else {
+            crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain)
+        }
+    }) {
+        return ns_tid.ok_or(SyscallError::EFAULT);
+    }
+    sys_set_tid_address(tidptr, None)
+}
+
 pub(super) fn sys_set_tid_address(
     tidptr: *mut i32,
     entry_proc: Option<&ProcessArc>,
 ) -> SyscallResult {
-    // 验证用户指针（如果非空）
+    // 验证用户指针（如果非空）— Linux set_tid_address stores the pointer
+    // without faulting the page; write happens on thread exit.
     if !tidptr.is_null() {
         validate_user_ptr_mut(tidptr as *mut u8, mem::size_of::<i32>())?;
-        verify_user_memory(tidptr as *const u8, mem::size_of::<i32>(), true)?;
     }
 
-    let fallback;
-    let process = match entry_proc {
-        Some(arc) => arc,
-        None => {
-            let global_pid = current_pid().ok_or(SyscallError::ESRCH)?;
-            fallback = get_process(global_pid).ok_or(SyscallError::ESRCH)?;
-            &fallback
-        }
-    };
-
-    // 保存指针到进程控制块
-    let ns_tid = {
+    let ns_tid = if let Some(process) = entry_proc {
         let mut proc = process.lock();
         proc.clear_child_tid = tidptr as u64;
-        // Return the TID from the owning namespace
-        // Translation failure returns EFAULT instead of leaking global TID.
         crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain)
             .ok_or(SyscallError::EFAULT)?
+    } else {
+        let global_pid = current_pid().ok_or(SyscallError::ESRCH)?;
+        crate::process::with_process_ref(global_pid, |process| -> Result<ProcessId, SyscallError> {
+            let mut proc = process.lock();
+            proc.clear_child_tid = tidptr as u64;
+            crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain)
+                .ok_or(SyscallError::EFAULT)
+        })
+        .ok_or(SyscallError::ESRCH)??
     };
 
     // 返回当前 TID (namespace-local)
@@ -4902,6 +4920,27 @@ pub(super) fn sys_get_robust_list(
         return Err(SyscallError::ESRCH);
     }
     let caller = current_pid().ok_or(SyscallError::ESRCH)?;
+    // Fast path for self-query (`pid == 0`): single lock, zero Arc clones.
+    if pid == 0 {
+        let head =
+            crate::process::with_process_ref(caller, |proc_arc| -> Result<u64, SyscallError> {
+                let t = proc_arc.lock();
+                if matches!(t.state, ProcessState::Zombie | ProcessState::Terminated) {
+                    return Err(SyscallError::ESRCH);
+                }
+                Ok(t.robust_list_head)
+            })
+            .ok_or(SyscallError::ESRCH)??;
+        if head_ptr.is_null() || len_ptr.is_null() {
+            return Err(SyscallError::EFAULT);
+        }
+        let len: u64 = 24;
+        crate::usercopy::copy_to_user_safe(len_ptr as *mut u8, &len.to_ne_bytes())
+            .map_err(|_| SyscallError::EFAULT)?;
+        crate::usercopy::copy_to_user_safe(head_ptr as *mut u8, &head.to_ne_bytes())
+            .map_err(|_| SyscallError::EFAULT)?;
+        return Ok(0);
+    }
     let (caller_group, caller_ns) = {
         let proc_arc = get_process(caller).ok_or(SyscallError::ESRCH)?;
         let proc = proc_arc.lock();
@@ -4976,6 +5015,39 @@ pub(super) fn sys_get_robust_list(
 /// # Returns
 ///
 /// 成功返回 0
+pub(super) fn sys_set_robust_list_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    head: *const u8,
+    len: usize,
+) -> SyscallResult {
+    const ROBUST_LIST_HEAD_SIZE: usize = 24;
+    if head.is_null() {
+        if crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+            proc.robust_list_head = 0;
+            proc.robust_list_len = 0;
+        })
+        .is_some()
+        {
+            return Ok(0);
+        }
+        return sys_set_robust_list(head, len);
+    }
+    if len != ROBUST_LIST_HEAD_SIZE {
+        return Err(SyscallError::EINVAL);
+    }
+    validate_user_ptr(head, len)?;
+    if crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+        proc.robust_list_head = head as u64;
+        proc.robust_list_len = len;
+    })
+    .is_some()
+    {
+        return Ok(0);
+    }
+    sys_set_robust_list(head, len)
+}
+
 pub(super) fn sys_set_robust_list(head: *const u8, len: usize) -> SyscallResult {
     /// Linux robust_list_head 结构大小
     /// struct robust_list_head {
@@ -4986,13 +5058,15 @@ pub(super) fn sys_set_robust_list(head: *const u8, len: usize) -> SyscallResult 
     const ROBUST_LIST_HEAD_SIZE: usize = 24;
 
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
 
     // 允许 NULL 指针（用于清除）
     if head.is_null() {
-        let mut proc = process.lock();
-        proc.robust_list_head = 0;
-        proc.robust_list_len = 0;
+        crate::process::with_process_ref(pid, |process| {
+            let mut proc = process.lock();
+            proc.robust_list_head = 0;
+            proc.robust_list_len = 0;
+        })
+        .ok_or(SyscallError::ESRCH)?;
         return Ok(0);
     }
 
@@ -5001,14 +5075,14 @@ pub(super) fn sys_set_robust_list(head: *const u8, len: usize) -> SyscallResult 
         return Err(SyscallError::EINVAL);
     }
 
-    // 验证用户内存
+    // 验证用户内存范围（Linux set_robust_list 仅校验地址合法性，退出时再安全读取）
     validate_user_ptr(head, len)?;
-    verify_user_memory(head, len, false)?;
-
-    // 保存到进程控制块
-    let mut proc = process.lock();
-    proc.robust_list_head = head as u64;
-    proc.robust_list_len = len;
+    crate::process::with_process_ref(pid, |process| {
+        let mut proc = process.lock();
+        proc.robust_list_head = head as u64;
+        proc.robust_list_len = len;
+    })
+    .ok_or(SyscallError::ESRCH)?;
 
     Ok(0)
 }
@@ -5417,14 +5491,18 @@ pub(super) fn sys_setuid(uid: u32) -> SyscallResult {
     if uid == u32::MAX {
         return Err(SyscallError::EINVAL);
     }
-    let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
-    lsm::hook_task_setuid(&ctx, uid, u32::MAX).map_err(lsm_error_to_syscall)?;
+    if !lsm::is_permissive_noop() {
+        let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
+        lsm::hook_task_setuid(&ctx, uid, u32::MAX).map_err(lsm_error_to_syscall)?;
+    }
     let (shared, mm_arc) = current_creds_and_mm()?;
     let mut inner_err = None;
+    let mut changed = false;
     let res = shared.mutate(|creds| {
         let old = (creds.euid, creds.fsuid);
         match apply_setuid_locked(creds, uid) {
             Ok(true) => {
+                changed = true;
                 if (creds.euid, creds.fsuid) != old {
                     mm_arc.lock().dumpable = false;
                 }
@@ -5439,7 +5517,9 @@ pub(super) fn sys_setuid(uid: u32) -> SyscallResult {
     });
     match res {
         Ok(()) => {
-            crate::process::bump_syscall_slow_event_seq();
+            if changed {
+                crate::process::bump_syscall_slow_event_seq();
+            }
             Ok(0)
         }
         Err(e) => Err(inner_err.unwrap_or_else(|| creds_err_to_syscall(e))),
@@ -5451,14 +5531,18 @@ pub(super) fn sys_setgid(gid: u32) -> SyscallResult {
     if gid == u32::MAX {
         return Err(SyscallError::EINVAL);
     }
-    let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
-    lsm::hook_task_setuid(&ctx, u32::MAX, gid).map_err(lsm_error_to_syscall)?;
+    if !lsm::is_permissive_noop() {
+        let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
+        lsm::hook_task_setuid(&ctx, u32::MAX, gid).map_err(lsm_error_to_syscall)?;
+    }
     let (shared, mm_arc) = current_creds_and_mm()?;
     let mut inner_err = None;
+    let mut changed = false;
     let res = shared.mutate(|creds| {
         let old = (creds.egid, creds.fsgid);
         match apply_setgid_locked(creds, gid) {
             Ok(true) => {
+                changed = true;
                 if (creds.egid, creds.fsgid) != old {
                     mm_arc.lock().dumpable = false;
                 }
@@ -5473,7 +5557,9 @@ pub(super) fn sys_setgid(gid: u32) -> SyscallResult {
     });
     match res {
         Ok(()) => {
-            crate::process::bump_syscall_slow_event_seq();
+            if changed {
+                crate::process::bump_syscall_slow_event_seq();
+            }
             Ok(0)
         }
         Err(e) => Err(inner_err.unwrap_or_else(|| creds_err_to_syscall(e))),
@@ -5482,14 +5568,18 @@ pub(super) fn sys_setgid(gid: u32) -> SyscallResult {
 
 /// `setreuid(113)`
 pub(super) fn sys_setreuid(ruid: u32, euid: u32) -> SyscallResult {
-    let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
-    lsm::hook_task_setresuid(&ctx, ruid, euid, u32::MAX).map_err(lsm_error_to_syscall)?;
+    if !lsm::is_permissive_noop() {
+        let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
+        lsm::hook_task_setresuid(&ctx, ruid, euid, u32::MAX).map_err(lsm_error_to_syscall)?;
+    }
     let (shared, mm_arc) = current_creds_and_mm()?;
     let mut inner_err = None;
+    let mut changed = false;
     let res = shared.mutate(|creds| {
         let old = (creds.euid, creds.fsuid);
         match apply_setreuid_locked(creds, ruid, euid) {
             Ok(true) => {
+                changed = true;
                 if (creds.euid, creds.fsuid) != old {
                     mm_arc.lock().dumpable = false;
                 }
@@ -5504,7 +5594,9 @@ pub(super) fn sys_setreuid(ruid: u32, euid: u32) -> SyscallResult {
     });
     match res {
         Ok(()) => {
-            crate::process::bump_syscall_slow_event_seq();
+            if changed {
+                crate::process::bump_syscall_slow_event_seq();
+            }
             Ok(0)
         }
         Err(e) => Err(inner_err.unwrap_or_else(|| creds_err_to_syscall(e))),
@@ -5513,14 +5605,18 @@ pub(super) fn sys_setreuid(ruid: u32, euid: u32) -> SyscallResult {
 
 /// `setregid(114)`
 pub(super) fn sys_setregid(rgid: u32, egid: u32) -> SyscallResult {
-    let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
-    lsm::hook_task_setresuid(&ctx, rgid, egid, u32::MAX).map_err(lsm_error_to_syscall)?;
+    if !lsm::is_permissive_noop() {
+        let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
+        lsm::hook_task_setresuid(&ctx, rgid, egid, u32::MAX).map_err(lsm_error_to_syscall)?;
+    }
     let (shared, mm_arc) = current_creds_and_mm()?;
     let mut inner_err = None;
+    let mut changed = false;
     let res = shared.mutate(|creds| {
         let old = (creds.egid, creds.fsgid);
         match apply_setregid_locked(creds, rgid, egid) {
             Ok(true) => {
+                changed = true;
                 if (creds.egid, creds.fsgid) != old {
                     mm_arc.lock().dumpable = false;
                 }
@@ -5535,7 +5631,9 @@ pub(super) fn sys_setregid(rgid: u32, egid: u32) -> SyscallResult {
     });
     match res {
         Ok(()) => {
-            crate::process::bump_syscall_slow_event_seq();
+            if changed {
+                crate::process::bump_syscall_slow_event_seq();
+            }
             Ok(0)
         }
         Err(e) => Err(inner_err.unwrap_or_else(|| creds_err_to_syscall(e))),
@@ -5544,14 +5642,21 @@ pub(super) fn sys_setregid(rgid: u32, egid: u32) -> SyscallResult {
 
 /// `setresuid(117)`
 pub(super) fn sys_setresuid(ruid: u32, euid: u32, suid: u32) -> SyscallResult {
-    let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
-    lsm::hook_task_setresuid(&ctx, ruid, euid, suid).map_err(lsm_error_to_syscall)?;
+    if !lsm::is_permissive_noop() {
+        let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
+        lsm::hook_task_setresuid(&ctx, ruid, euid, suid).map_err(lsm_error_to_syscall)?;
+    }
+    if ruid == u32::MAX && euid == u32::MAX && suid == u32::MAX {
+        return Ok(0);
+    }
     let (shared, mm_arc) = current_creds_and_mm()?;
     let mut inner_err = None;
+    let mut changed = false;
     let res = shared.mutate(|creds| {
         let old = (creds.euid, creds.fsuid);
         match apply_setresuid_locked(creds, ruid, euid, suid) {
             Ok(true) => {
+                changed = true;
                 if (creds.euid, creds.fsuid) != old {
                     mm_arc.lock().dumpable = false;
                 }
@@ -5566,7 +5671,9 @@ pub(super) fn sys_setresuid(ruid: u32, euid: u32, suid: u32) -> SyscallResult {
     });
     match res {
         Ok(()) => {
-            crate::process::bump_syscall_slow_event_seq();
+            if changed {
+                crate::process::bump_syscall_slow_event_seq();
+            }
             Ok(0)
         }
         Err(e) => Err(inner_err.unwrap_or_else(|| creds_err_to_syscall(e))),
@@ -5598,14 +5705,21 @@ pub(super) fn sys_getresuid(
 
 /// `setresgid(119)`
 pub(super) fn sys_setresgid(rgid: u32, egid: u32, sgid: u32) -> SyscallResult {
-    let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
-    lsm::hook_task_setresuid(&ctx, rgid, egid, sgid).map_err(lsm_error_to_syscall)?;
+    if !lsm::is_permissive_noop() {
+        let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
+        lsm::hook_task_setresuid(&ctx, rgid, egid, sgid).map_err(lsm_error_to_syscall)?;
+    }
+    if rgid == u32::MAX && egid == u32::MAX && sgid == u32::MAX {
+        return Ok(0);
+    }
     let (shared, mm_arc) = current_creds_and_mm()?;
     let mut inner_err = None;
+    let mut changed = false;
     let res = shared.mutate(|creds| {
         let old = (creds.egid, creds.fsgid);
         match apply_setresgid_locked(creds, rgid, egid, sgid) {
             Ok(true) => {
+                changed = true;
                 if (creds.egid, creds.fsgid) != old {
                     mm_arc.lock().dumpable = false;
                 }
@@ -5620,7 +5734,9 @@ pub(super) fn sys_setresgid(rgid: u32, egid: u32, sgid: u32) -> SyscallResult {
     });
     match res {
         Ok(()) => {
-            crate::process::bump_syscall_slow_event_seq();
+            if changed {
+                crate::process::bump_syscall_slow_event_seq();
+            }
             Ok(0)
         }
         Err(e) => Err(inner_err.unwrap_or_else(|| creds_err_to_syscall(e))),
@@ -5652,7 +5768,17 @@ pub(super) fn sys_getresgid(
 
 /// `setfsuid(122)` — Linux always returns the previous `fsuid`.
 pub(super) fn sys_setfsuid(fsuid: u32) -> SyscallResult {
-    let lsm_allowed = if fsuid == u32::MAX {
+    if fsuid == u32::MAX {
+        let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+        let prev = crate::process::with_process_ref(pid, |proc_arc| -> Result<u32, SyscallError> {
+            let proc = proc_arc.lock();
+            let creds = proc.try_credentials_read().ok_or(SyscallError::EPERM)?;
+            Ok(creds.fsuid)
+        })
+        .ok_or(SyscallError::ESRCH)??;
+        return Ok(prev as usize);
+    }
+    let lsm_allowed = if lsm::is_permissive_noop() {
         true
     } else {
         let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
@@ -5677,7 +5803,17 @@ pub(super) fn sys_setfsuid(fsuid: u32) -> SyscallResult {
 
 /// `setfsgid(123)` — Linux always returns the previous `fsgid`.
 pub(super) fn sys_setfsgid(fsgid: u32) -> SyscallResult {
-    let lsm_allowed = if fsgid == u32::MAX {
+    if fsgid == u32::MAX {
+        let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+        let prev = crate::process::with_process_ref(pid, |proc_arc| -> Result<u32, SyscallError> {
+            let proc = proc_arc.lock();
+            let creds = proc.try_credentials_read().ok_or(SyscallError::EPERM)?;
+            Ok(creds.fsgid)
+        })
+        .ok_or(SyscallError::ESRCH)??;
+        return Ok(prev as usize);
+    }
+    let lsm_allowed = if lsm::is_permissive_noop() {
         true
     } else {
         let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
@@ -5767,8 +5903,30 @@ pub(super) fn sys_setgroups(size: usize, list: *const u32) -> SyscallResult {
                 u32::from_ne_bytes([raw[i * 4], raw[i * 4 + 1], raw[i * 4 + 2], raw[i * 4 + 3]]);
         }
     }
-    let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
-    lsm::hook_task_setgroups(&ctx, &gids[..size]).map_err(lsm_error_to_syscall)?;
+    if !lsm::is_permissive_noop() {
+        let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
+        lsm::hook_task_setgroups(&ctx, &gids[..size]).map_err(lsm_error_to_syscall)?;
+    }
+    // Fast no-op path when setting empty groups on a privileged caller whose
+    // supplementary group list is already empty (avoids global fast-cache flush).
+    if size == 0 {
+        if let Some(pid) = current_pid() {
+            if let Some(fast) = crate::process::with_process_ref(pid, |proc_arc| {
+                let proc = proc_arc.lock();
+                if let Some(c) = proc.try_credentials_read() {
+                    let has_cap_setgid = (c.cap_effective & (1u64 << 6)) != 0;
+                    if (c.euid == 0 || has_cap_setgid) && c.supplementary_groups.is_empty() {
+                        return Some(Ok(0));
+                    }
+                }
+                None
+            }) {
+                if let Some(res) = fast {
+                    return res;
+                }
+            }
+        }
+    }
     crate::process::set_current_supplementary_groups(&gids[..size])
         .map_err(creds_err_to_syscall)?;
     crate::process::bump_syscall_slow_event_seq();
@@ -5973,9 +6131,13 @@ pub(super) fn sys_capset(hdrp: *const u8, datap: *const u8) -> SyscallResult {
 
     let shared = crate::process::current_shared_credentials().ok_or(SyscallError::ESRCH)?;
     let mut inner_err = None;
+    let mut changed = false;
     let res = shared.mutate(
         |creds| match apply_capset_locked(creds, new_eff, new_perm, new_inh) {
-            Ok(true) => Ok(crate::process::CredentialMutation::Changed(())),
+            Ok(true) => {
+                changed = true;
+                Ok(crate::process::CredentialMutation::Changed(()))
+            }
             Ok(false) => Ok(crate::process::CredentialMutation::Unchanged(())),
             Err(e) => {
                 inner_err = Some(e);
@@ -5985,7 +6147,9 @@ pub(super) fn sys_capset(hdrp: *const u8, datap: *const u8) -> SyscallResult {
     );
     match res {
         Ok(()) => {
-            crate::process::bump_syscall_slow_event_seq();
+            if changed {
+                crate::process::bump_syscall_slow_event_seq();
+            }
             Ok(0)
         }
         Err(e) => Err(inner_err.unwrap_or_else(|| creds_err_to_syscall(e))),
@@ -6131,14 +6295,19 @@ pub(super) fn sys_getsid(
 /// whose PGID equals the caller's TGID (including the caller itself).
 pub(super) fn sys_setsid() -> SyscallResult {
     let caller = current_pid().ok_or(SyscallError::ESRCH)?;
-    let (caller_tgid, owning_ns) = {
-        let arc = get_process(caller).ok_or(SyscallError::ESRCH)?;
+    let (caller_tgid, owning_ns) = crate::process::with_process_ref(caller, |arc| {
         let p = arc.lock();
-        (
+        // Fast reject: if the caller itself is already a process group leader,
+        // `setsid()` always returns `EPERM` without scanning `PROCESS_TABLE`.
+        if p.thread_group.pgid() == p.tgid {
+            return Err(SyscallError::EPERM);
+        }
+        Ok((
             p.tgid,
             crate::pid_namespace::owning_namespace(&p.pid_ns_chain),
-        )
-    };
+        ))
+    })
+    .ok_or(SyscallError::ESRCH)??;
 
     {
         let table = crate::process::PROCESS_TABLE.lock();
@@ -6204,6 +6373,24 @@ pub(super) fn sys_setpgid(pid: i32, pgid: i32) -> SyscallResult {
         return Err(SyscallError::EINVAL);
     }
     let caller = current_pid().ok_or(SyscallError::ESRCH)?;
+    // Fast path for self (`pid == 0 && pgid == 0`): no PROCESS_TABLE scan needed.
+    if pid == 0 && pgid == 0 {
+        return crate::process::with_process_ref(caller, |arc| -> SyscallResult {
+            let p = arc.lock();
+            if matches!(p.state, ProcessState::Zombie | ProcessState::Terminated) {
+                return Err(SyscallError::ESRCH);
+            }
+            let tgid = p.tgid;
+            if tgid == p.thread_group.sid() {
+                return Err(SyscallError::EPERM);
+            }
+            if p.thread_group.pgid() != tgid {
+                p.thread_group.set_pgid(tgid);
+            }
+            Ok(0)
+        })
+        .ok_or(SyscallError::ESRCH)?;
+    }
     let (caller_tgid, caller_sid, owning_ns) = {
         let arc = get_process(caller).ok_or(SyscallError::ESRCH)?;
         let p = arc.lock();
@@ -6392,6 +6579,22 @@ pub(super) fn sys_waitid(
     options: i32,
 ) -> Result<usize, SyscallError> {
     let (mut target, opts) = waitid_validate_args(idtype, id, options)?;
+    // Fast path: `waitid(P_ALL, ..., WNOHANG)` when caller has zero children and
+    // zero ptrace tracees immediately returns `ECHILD` without locking `PROCESS_TABLE`.
+    if matches!(target, WaitTarget::Any) && opts.nohang {
+        if let Some(caller_pid) = current_pid() {
+            if let Some(no_children) = crate::process::with_process_ref(caller_pid, |p| {
+                let g = p.lock();
+                g.children.is_empty()
+                    && g.ptrace_attached_count == 0
+                    && g.ptrace_exit_reports.is_empty()
+            }) {
+                if no_children {
+                    return Err(SyscallError::ECHILD);
+                }
+            }
+        }
+    }
     if let WaitTarget::Pgid(local_pgid) = target {
         let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
         let caller = get_process(caller_pid).ok_or(SyscallError::ESRCH)?;

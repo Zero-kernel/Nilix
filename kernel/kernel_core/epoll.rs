@@ -1049,10 +1049,106 @@ static EPOLL_GRAPH_LOCK: Mutex<()> = Mutex::new(());
 
 static NEXT_EPOLL_ID: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_EPOLL_INSTANCES: AtomicUsize = AtomicUsize::new(0);
+static TOTAL_EPOLL_WATCHES: AtomicUsize = AtomicUsize::new(0);
+
+const EPOLL_RECYCLE_CAP: usize = 4;
+static EPOLL_RECYCLE_POOL: Mutex<[Option<(usize, Arc<EpollInstance>)>; EPOLL_RECYCLE_CAP]> =
+    Mutex::new([const { None }; EPOLL_RECYCLE_CAP]);
+static EPOLL_RECYCLE_RECLAIM_REG: spin::Once<()> = spin::Once::new();
+
+fn drain_all_recycled_epolls() -> usize {
+    let mut dropped = [const { None }; EPOLL_RECYCLE_CAP];
+    let mut n = 0usize;
+    if let Some(mut pool) = EPOLL_RECYCLE_POOL.try_lock() {
+        for slot in pool.iter_mut() {
+            if let Some((_, a)) = slot.take() {
+                dropped[n] = Some(a);
+                n += 1;
+            }
+        }
+    }
+    drop(dropped);
+    n
+}
+
+fn drain_recycled_epolls_for_owner(owner_key: usize) -> usize {
+    let mut dropped = [const { None }; EPOLL_RECYCLE_CAP];
+    let mut n = 0usize;
+    let mut pool = EPOLL_RECYCLE_POOL.lock();
+    for slot in pool.iter_mut() {
+        if slot.as_ref().is_some_and(|(k, _)| *k == owner_key) {
+            if let Some((_, a)) = slot.take() {
+                dropped[n] = Some(a);
+                n += 1;
+            }
+        }
+    }
+    drop(pool);
+    drop(dropped);
+    n
+}
+
+#[inline]
+fn try_pop_recycled_epoll(id: u64) -> Option<Arc<EpollInstance>> {
+    let owner_key = mm::heap_admission::current_owner_key();
+    if owner_key == 0 {
+        return None;
+    }
+    let mut ep = {
+        let mut pool = EPOLL_RECYCLE_POOL.try_lock()?;
+        let mut found = None;
+        for slot in pool.iter_mut() {
+            if slot.as_ref().is_some_and(|(k, _)| *k == owner_key) {
+                found = slot.take().map(|(_, a)| a);
+                break;
+            }
+        }
+        found?
+    };
+    if let Some(inst) = Arc::get_mut(&mut ep) {
+        inst.id = id;
+        *inst.refcount.get_mut() = 1;
+        *inst.waiters_count.get_mut() = 0;
+        *inst.notify_seq.get_mut() = 0;
+        let inner = inst.inner.get_mut();
+        inner.closed = false;
+        return Some(ep);
+    }
+    drop(ep);
+    None
+}
+
+#[inline]
+fn recycle_or_drop_epoll(ep: Arc<EpollInstance>) {
+    let owner_key = ep._arc_charge.owner_key();
+    if owner_key == 0 || Arc::strong_count(&ep) != 1 {
+        drop(ep);
+        return;
+    }
+    EPOLL_RECYCLE_RECLAIM_REG.call_once(|| {
+        mm::heap_admission::register_cache_reclaim_callback(drain_all_recycled_epolls);
+        mm::heap_admission::register_owner_cache_drain_callback(drain_recycled_epolls_for_owner);
+    });
+    let mut leftover = Some(ep);
+    if let Some(mut pool) = EPOLL_RECYCLE_POOL.try_lock() {
+        for slot in pool.iter_mut() {
+            if slot.is_none() {
+                *slot = leftover.take().map(|a| (owner_key, a));
+                break;
+            }
+        }
+    }
+    drop(leftover);
+}
 
 #[inline]
 pub fn has_active_instances() -> bool {
     ACTIVE_EPOLL_INSTANCES.load(Ordering::Acquire) != 0
+}
+
+#[inline]
+pub fn has_active_watches() -> bool {
+    TOTAL_EPOLL_WATCHES.load(Ordering::Acquire) != 0
 }
 
 fn alloc_epoll_id() -> Result<u64, SyscallError> {
@@ -1071,7 +1167,10 @@ pub fn get_epoll_instance(id: u64) -> Option<Arc<EpollInstance>> {
 /// Create and register a new `EpollInstance`.
 pub fn create_epoll_instance() -> Result<Arc<EpollInstance>, SyscallError> {
     let id = alloc_epoll_id()?;
-    let ep = EpollInstance::try_new_arc(id)?;
+    let ep = match try_pop_recycled_epoll(id) {
+        Some(recycled) => recycled,
+        None => EpollInstance::try_new_arc(id)?,
+    };
 
     let mut table = EPOLL_TABLE.write();
     if table.len() >= EPOLL_MAX_INSTANCES {
@@ -1093,7 +1192,7 @@ pub fn create_epoll_instance() -> Result<Arc<EpollInstance>, SyscallError> {
 pub fn close_epoll_instance(id: u64) {
     let Some(ep) = ({
         let mut table = EPOLL_TABLE.write();
-        let removed = table.remove(&id);
+        let removed = table.remove_retaining_capacity(&id);
         if removed.is_some() {
             let prev = ACTIVE_EPOLL_INSTANCES.fetch_sub(1, Ordering::AcqRel);
             debug_assert!(prev > 0, "ACTIVE_EPOLL_INSTANCES underflow");
@@ -1103,6 +1202,18 @@ pub fn close_epoll_instance(id: u64) {
         return;
     };
 
+    if Arc::strong_count(&ep) == 1 && !crate::wait_key::has_active_waiters() {
+        let empty_unallocated = {
+            let mut inner = ep.inner.lock();
+            inner.closed = true;
+            inner.watches.is_empty() && inner.watches.capacity() == 0
+        };
+        if empty_unallocated && !has_active_watches() {
+            recycle_or_drop_epoll(ep);
+            return;
+        }
+    }
+
     let drained_watches = {
         let mut inner = ep.inner.lock();
         inner.closed = true;
@@ -1111,6 +1222,9 @@ pub fn close_epoll_instance(id: u64) {
             AdmittedVec::new(HeapClass::SocketObject),
         )
     };
+    if !drained_watches.is_empty() {
+        TOTAL_EPOLL_WATCHES.fetch_sub(drained_watches.len(), Ordering::AcqRel);
+    }
 
     // Unsubscribe all wait-key entries strictly outside ep.inner lock.
     for w in drained_watches.as_slice() {
@@ -1367,7 +1481,11 @@ pub fn epoll_ctl_add(
                 last_ready_bits: 0,
             };
             match inner.watches.try_push(watch) {
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    // lint-fetch-add: allow (bounded active epoll watch count)
+                    TOTAL_EPOLL_WATCHES.fetch_add(1, Ordering::AcqRel);
+                    Ok(())
+                }
                 Err((_, returned)) => {
                     dropped_watch = Some(returned);
                     Err(SyscallError::ENOMEM)
@@ -1458,6 +1576,7 @@ pub fn epoll_ctl_del(
         };
         inner.watches.remove(pos).expect("valid pos")
     };
+    TOTAL_EPOLL_WATCHES.fetch_sub(1, Ordering::AcqRel);
     let exclusive = (removed.events & EPOLLEXCLUSIVE) != 0;
     wait_key::unsubscribe_epoll(wait_key, ep.id, exclusive);
     drop(removed);
@@ -1471,7 +1590,7 @@ pub fn epoll_ctl_del(
 ///
 /// MUST be called strictly outside `Process` lock.
 pub fn detach_watches_for_closed_fd(owner_tgid: ProcessId, wait_key: WaitKey, write_end: bool) {
-    if !has_active_instances() {
+    if !has_active_watches() {
         return;
     }
 
@@ -1507,6 +1626,7 @@ pub fn detach_watches_for_closed_fd(owner_tgid: ProcessId, wait_key: WaitKey, wr
             let Some(w) = removed else {
                 break;
             };
+            TOTAL_EPOLL_WATCHES.fetch_sub(1, Ordering::AcqRel);
             let exclusive = (w.events & EPOLLEXCLUSIVE) != 0;
             wait_key::unsubscribe_epoll(w.wait_key, ep_id, exclusive);
             drop(w);
@@ -1521,7 +1641,7 @@ pub fn detach_watches_for_closed_fd(owner_tgid: ProcessId, wait_key: WaitKey, wr
 ///
 /// MUST be called strictly outside `Process` and object locks.
 pub fn detach_watches_for_wait_key_end(wait_key: WaitKey, write_end: bool) {
-    if !has_active_instances() {
+    if !has_active_watches() {
         return;
     }
 
@@ -1556,6 +1676,7 @@ pub fn detach_watches_for_wait_key_end(wait_key: WaitKey, write_end: bool) {
             let Some(w) = removed else {
                 break;
             };
+            TOTAL_EPOLL_WATCHES.fetch_sub(1, Ordering::AcqRel);
             let exclusive = (w.events & EPOLLEXCLUSIVE) != 0;
             wait_key::unsubscribe_epoll(w.wait_key, ep_id, exclusive);
             drop(w);
@@ -1569,7 +1690,7 @@ pub fn detach_watches_for_wait_key_end(wait_key: WaitKey, write_end: bool) {
 ///
 /// MUST be called strictly outside `Process` and object locks.
 pub fn detach_watches_for_wait_key(wait_key: WaitKey) {
-    if !has_active_instances() {
+    if !has_active_watches() {
         return;
     }
 
@@ -1606,6 +1727,7 @@ pub fn detach_watches_for_wait_key(wait_key: WaitKey) {
             let Some(w) = removed else {
                 break;
             };
+            TOTAL_EPOLL_WATCHES.fetch_sub(1, Ordering::AcqRel);
             let exclusive = (w.events & EPOLLEXCLUSIVE) != 0;
             wait_key::unsubscribe_epoll(w.wait_key, ep_id, exclusive);
             drop(w);

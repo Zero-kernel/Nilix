@@ -414,6 +414,12 @@ pub trait Inode: Send + Sync {
         false
     }
 
+    /// Optional lightweight `(size, is_regular_file)` query for `cachestat(451)`
+    /// avoiding full 144-byte `Stat` construction.
+    fn size_and_is_file_fast(&self) -> Option<(u64, bool)> {
+        None
+    }
+
     /// Read data at given offset
     ///
     /// Default implementation returns NotSupported. Regular files should override.
@@ -593,6 +599,13 @@ pub trait Inode: Send + Sync {
 
     /// Roll back a writable upgrade on multi-VMA `mprotect` failure.
     fn mmap_shared_rollback_writable(&self) {}
+
+    /// Return true if any writable `MAP_SHARED` mapping is currently attached
+    /// to this inode. Callers that cache immutable file bytes (such as the
+    /// executable image cache) must bypass the cache while true.
+    fn has_writable_shared_mappings(&self) -> bool {
+        false
+    }
 
     /// Get as Any for downcasting
     fn as_any(&self) -> &dyn Any;
@@ -871,6 +884,12 @@ impl SharedFileOffset {
         // SAFETY: this strong owner keeps the complete allocation live for the
         // returned borrow; AtomicU32 supplies shared access without aliasing writes.
         unsafe { &self.ptr.as_ref().status }
+    }
+
+    #[inline]
+    pub(crate) fn is_unshared(&self) -> bool {
+        // SAFETY: this strong owner keeps the allocation live.
+        unsafe { self.ptr.as_ref().strong.load(Ordering::Acquire) == 1 }
     }
 
     fn try_new() -> Result<Self, FsError> {
@@ -1689,6 +1708,7 @@ impl FileHandle {
         *offset += n as u64;
         drop(offset);
         if n > 0 {
+            crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
             emit_file_io_notify(
                 &self.inode,
                 &self.offset,
@@ -1727,6 +1747,7 @@ impl FileHandle {
             *offset = final_offset;
             drop(offset);
             if n > 0 {
+                crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
                 emit_file_io_notify(
                     &self.inode,
                     &self.offset,
@@ -1746,6 +1767,7 @@ impl FileHandle {
         *offset += n as u64;
         drop(offset);
         if n > 0 {
+            crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
             emit_file_io_notify(
                 &self.inode,
                 &self.offset,
@@ -1769,7 +1791,7 @@ impl FileHandle {
             return Err(FsError::Seek);
         }
         let sync = flags.is_sync();
-        if flags.is_append() {
+        let res = if flags.is_append() {
             if sync {
                 self.inode.append_write(data).map(|(count, _)| count)
             } else {
@@ -1781,7 +1803,11 @@ impl FileHandle {
             self.inode.write_at(offset, data)
         } else {
             self.inode.write_buffered_at(offset, data)
+        };
+        if matches!(res, Ok(n) if n > 0) {
+            crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
         }
+        res
     }
 
     /// Seek to new offset
@@ -2036,6 +2062,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
             }
             drop(offset);
             if written > 0 {
+                crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
                 emit_file_io_notify(
                     &self.inode,
                     &self.offset,
@@ -2057,6 +2084,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         }
         drop(offset);
         if written > 0 {
+            crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
             emit_file_io_notify(
                 &self.inode,
                 &self.offset,
@@ -2148,6 +2176,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
             return Err(SyscallError::EIO);
         }
         if count > 0 {
+            crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
             emit_file_io_notify(
                 &self.inode,
                 &self.offset,
@@ -2364,6 +2393,104 @@ impl FileOps for FileHandle {
         }))
     }
 
+    fn try_xattr_target_fast(&self) -> Option<(u64, u64, u32, u32, u32, bool, bool)> {
+        if self.flags.is_path() || !self.is_leaf_safe_cached() || !lsm::is_permissive_noop() {
+            return None;
+        }
+        let st = self.inode.stat().ok()?;
+        let is_readonly = self.pinned_mount().is_some_and(|mount| mount.is_readonly());
+        let supports_xattr = self.filesystem().supports_in_memory_xattr();
+        Some((
+            self.inode.fs_id(),
+            st.ino,
+            st.mode.to_raw(),
+            st.uid,
+            st.gid,
+            is_readonly,
+            supports_xattr,
+        ))
+    }
+
+    fn try_cachestat_target_fast(&self) -> Option<(u64, bool, bool)> {
+        if self.flags.is_path() || !self.is_leaf_safe_cached() || !lsm::is_permissive_noop() {
+            return None;
+        }
+        let (size, is_file) = if let Some(pair) = self.inode.size_and_is_file_fast() {
+            pair
+        } else {
+            let st = self.inode.stat().ok()?;
+            (st.size, st.mode.is_file())
+        };
+        let supports_ram_cache = self
+            .pinned_mount()
+            .is_some_and(|mount| mount.fs.supports_in_memory_xattr());
+        Some((size, is_file, supports_ram_cache))
+    }
+
+    fn try_flock_target_fast(
+        &self,
+        init_owner: bool,
+    ) -> Option<Result<(u64, u64, u64), SyscallError>> {
+        if !self.is_leaf_safe_cached() || !lsm::is_permissive_noop() {
+            return None;
+        }
+        if self.flags.is_path() {
+            return Some(Err(SyscallError::EBADF));
+        }
+        let owner_id = if init_owner {
+            match self.offset.get_or_init_flock_owner_id() {
+                Ok(id) => id,
+                Err(e) => return Some(Err(e)),
+            }
+        } else {
+            self.offset.flock_owner_id()
+        };
+        Some(Ok((self.inode.fs_id(), self.inode.ino(), owner_id)))
+    }
+
+    fn try_fadvise_readahead_kind_fast(&self) -> Option<(u8, bool)> {
+        if !self.is_leaf_safe_cached() {
+            return None;
+        }
+        let readable = !self.flags.is_path() && self.flags.is_readable();
+        let kind = if self.offset.fifo_end().is_some() {
+            2
+        } else if self.is_dir_cached() {
+            1
+        } else {
+            0
+        };
+        Some((kind, readable))
+    }
+
+    fn try_fallocate_fast(
+        &self,
+        mode: i32,
+        offset: u64,
+        len: u64,
+    ) -> Option<Result<(), SyscallError>> {
+        if !self.is_leaf_safe_cached() || !lsm::is_permissive_noop() {
+            return None;
+        }
+        if self.flags.is_path() || !self.flags.is_writable() {
+            return Some(Err(SyscallError::EBADF));
+        }
+        if self.pinned_mount().is_some_and(|m| m.is_readonly()) {
+            return Some(Err(SyscallError::EROFS));
+        }
+        if self.is_dir_cached() {
+            return Some(Err(SyscallError::EISDIR));
+        }
+        if self.offset.fifo_end().is_some() {
+            return Some(Err(SyscallError::ESPIPE));
+        }
+        Some(
+            self.inode
+                .fallocate(mode, offset, len)
+                .map_err(|e| e.into()),
+        )
+    }
+
     fn try_read_fast_uninit(
         &self,
         dst: &mut [core::mem::MaybeUninit<u8>],
@@ -2442,6 +2569,53 @@ impl FileOps for FileHandle {
         })
     }
 
+    fn try_getdents_legacy_fast(
+        &self,
+        dst: &mut [core::mem::MaybeUninit<u8>],
+    ) -> Option<Result<(usize, u64), SyscallError>> {
+        if !self.inode.supports_dirent64_batch() || !lsm::is_permissive_noop() {
+            return None;
+        }
+        if !self.flags.allows_readdir() {
+            return Some(Err(SyscallError::EBADF));
+        }
+        if !self.is_dir_cached() {
+            return Some(Err(SyscallError::ENOTDIR));
+        }
+        if !self.offset.is_unshared() {
+            return None;
+        }
+        self.offset.with_offset_mut(|offset| {
+            let old_offset = *offset;
+            let Ok(start_offset) = usize::try_from(old_offset) else {
+                return Some(Err(SyscallError::EOVERFLOW));
+            };
+            let batch_res = self.inode.readdir_dirent_legacy_batch(start_offset, dst)?;
+            match batch_res {
+                Ok((written, next_offset)) => {
+                    if written > 0 {
+                        *offset = next_offset as u64;
+                    }
+                    Some(Ok((written, old_offset)))
+                }
+                Err(e) => Some(Err(SyscallError::from(e))),
+            }
+        })
+    }
+
+    fn try_inode_identity_fast(&self) -> Option<(u64, u64)> {
+        if !self.is_leaf_safe_cached()
+            || !self.seekable
+            || self.is_dir_cached()
+            || self.is_special_cached()
+            || self.flags.is_path()
+            || self.offset.fifo_end().is_some()
+        {
+            return None;
+        }
+        Some((self.inode.fs_id(), self.inode.ino()))
+    }
+
     fn try_pread_fast_uninit(
         &self,
         offset: u64,
@@ -2512,6 +2686,9 @@ impl FileOps for FileHandle {
         } else {
             self.inode.write_at(offset, data)
         };
+        if matches!(res, Ok(n) if n > 0) {
+            crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
+        }
         Some(res.map_err(SyscallError::from))
     }
 
@@ -2543,7 +2720,170 @@ impl FileOps for FileHandle {
                 }
             }
         }
-        Some(self.inode.truncate(len).map_err(SyscallError::from))
+        let res = self.inode.truncate(len);
+        if res.is_ok() {
+            crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
+        }
+        Some(res.map_err(SyscallError::from))
+    }
+
+    fn try_fchmod_fast(&self, mode: u32, euid: u32, egid: u32) -> Option<Result<(), SyscallError>> {
+        if !self.is_leaf_safe_cached()
+            || !lsm::is_permissive_noop()
+            || kernel_core::fs_notify::has_active_watches()
+            || self.flags.is_path()
+            || self.offset.has_pending_context()
+        {
+            return None;
+        }
+        // Always acquire MountWriterGuard on the pinned mount (even for
+        // special files such as named FIFOs) so read-only mounts return EROFS
+        // and concurrent MS_REMOUNT|MS_RDONLY is serialized across setattr.
+        let _writer_guard = if let FileLifetime::Mount(ref m) = *self.offset.owner() {
+            match crate::path::MountWriterGuard::try_acquire(m) {
+                Ok(guard) => Some(guard),
+                Err(e) => return Some(Err(SyscallError::from(e))),
+            }
+        } else {
+            None
+        };
+        // Hold the metadata write lock from stat() through setattr() so
+        // concurrent chown/chmod cannot race between ownership checks and write.
+        let mut topology = crate::topology::write_inode_metadata();
+        let stat = match self.inode.stat() {
+            Ok(s) => s,
+            Err(e) => return Some(Err(SyscallError::from(e))),
+        };
+        if stat.mode.is_dir() {
+            topology.mark_structural();
+        }
+        if stat.mode.is_symlink() {
+            return Some(Err(SyscallError::EOPNOTSUPP));
+        }
+        if euid != 0 && euid != stat.uid {
+            return Some(Err(SyscallError::EPERM));
+        }
+        let mut new_perm = (mode & 0o7777) as u16;
+        if euid != 0 && (new_perm & 0o2000 != 0) && egid != stat.gid {
+            new_perm &= !0o2000;
+        }
+        let mutation = topology.setup(euid, egid);
+        let attr = crate::types::SetAttr {
+            mode: Some(new_perm),
+            ..Default::default()
+        };
+        Some(
+            self.inode
+                .setattr(&attr, &mutation)
+                .map_err(SyscallError::from),
+        )
+    }
+
+    fn try_fchown_fast(
+        &self,
+        uid: u32,
+        gid: u32,
+        euid: u32,
+        egid: u32,
+    ) -> Option<Result<(), SyscallError>> {
+        if !self.is_leaf_safe_cached()
+            || !lsm::is_permissive_noop()
+            || kernel_core::fs_notify::has_active_watches()
+            || self.flags.is_path()
+            || self.offset.has_pending_context()
+        {
+            return None;
+        }
+        // Always acquire MountWriterGuard on the pinned mount (even for
+        // special files) so read-only mounts return EROFS and concurrent
+        // MS_REMOUNT|MS_RDONLY is serialized across setattr.
+        let _writer_guard = if let FileLifetime::Mount(ref m) = *self.offset.owner() {
+            match crate::path::MountWriterGuard::try_acquire(m) {
+                Ok(guard) => Some(guard),
+                Err(e) => return Some(Err(SyscallError::from(e))),
+            }
+        } else {
+            None
+        };
+        let req_uid = (uid != u32::MAX).then_some(uid);
+        let req_gid = (gid != u32::MAX).then_some(gid);
+        // Hold the metadata write lock from stat() through setattr() so
+        // concurrent chown/chmod cannot race between ownership checks and write.
+        let mut topology = crate::topology::write_inode_metadata();
+        let stat = match self.inode.stat() {
+            Ok(s) => s,
+            Err(e) => return Some(Err(SyscallError::from(e))),
+        };
+        if stat.mode.is_dir() {
+            topology.mark_structural();
+        }
+        if euid != 0 {
+            if euid != stat.uid {
+                return Some(Err(SyscallError::EPERM));
+            }
+            if let Some(new_u) = req_uid {
+                if new_u != stat.uid {
+                    return Some(Err(SyscallError::EPERM));
+                }
+            }
+            if let Some(new_g) = req_gid {
+                if new_g != stat.gid && new_g != egid {
+                    return None; // fall back to check supplementary groups
+                }
+            }
+        }
+        let mutation = topology.setup(euid, egid);
+        let attr = crate::types::SetAttr {
+            uid: req_uid,
+            gid: req_gid,
+            clear_setid: req_uid.is_some() || req_gid.is_some(),
+            ..Default::default()
+        };
+        Some(
+            self.inode
+                .setattr(&attr, &mutation)
+                .map_err(SyscallError::from),
+        )
+    }
+
+    fn try_fchdir_same_cwd_fast(
+        &self,
+        fs_ptr: usize,
+        euid: u32,
+        egid: u32,
+    ) -> Option<Result<(), SyscallError>> {
+        if fs_ptr == 0 || !lsm::is_permissive_noop() || self.flags.is_path() {
+            return None;
+        }
+        if !self.is_dir_cached() {
+            return Some(Err(SyscallError::ENOTDIR));
+        }
+        if euid != 0 {
+            let dac = match self.inode.dac_meta() {
+                Ok(d) => d,
+                Err(e) => return Some(Err(SyscallError::from(e))),
+            };
+            let perm = dac.perm;
+            let allowed = if euid == dac.uid {
+                (perm & 0o100) != 0
+            } else if egid == dac.gid {
+                (perm & 0o010) != 0
+            } else {
+                (perm & 0o001) != 0
+            };
+            if !allowed {
+                return None;
+            }
+        }
+        // SAFETY: `fs_ptr` is the live per-CPU seqlock-verified `FsContextHandle`
+        // for the running task (same invariant as `umask` in Tier-0).
+        let fs_state =
+            unsafe { (*(fs_ptr as *const kernel_core::fs_context::FsContextHandle)).state() };
+        let cwd_handle = fs_state.cwd.as_ref()?;
+        if crate::path::directory_handle_same_inode(cwd_handle, &self.inode) {
+            return Some(Ok(()));
+        }
+        None
     }
 
     fn try_poll_ready_fast(&self, events: u16) -> Option<u16> {
@@ -2584,6 +2924,11 @@ impl FileOps for FileHandle {
             if cur_flags.is_append() {
                 match self.inode.append_write(data) {
                     Ok((written, final_offset)) => {
+                        if written > 0 {
+                            crate::manager::operations::invalidate_exec_image_cache_ino(
+                                self.inode.ino(),
+                            );
+                        }
                         if self.seekable {
                             *offset = final_offset;
                         }
@@ -2595,6 +2940,11 @@ impl FileOps for FileHandle {
             let write_pos = *offset;
             match self.inode.write_at(write_pos, data) {
                 Ok(written) => {
+                    if written > 0 {
+                        crate::manager::operations::invalidate_exec_image_cache_ino(
+                            self.inode.ino(),
+                        );
+                    }
                     if self.seekable {
                         *offset = write_pos.saturating_add(written as u64);
                     }
@@ -2765,9 +3115,14 @@ impl kernel_core::process::MmapFileBacking for VfsMmapBacking {
         page: &mm::PageCacheEntry,
         sync_to_disk: bool,
     ) -> Result<(), SyscallError> {
-        self.inode
+        let res = self
+            .inode
             .mmap_sync_page(page_index, page, sync_to_disk)
-            .map_err(SyscallError::from)
+            .map_err(SyscallError::from);
+        if res.is_ok() {
+            crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
+        }
+        res
     }
 
     fn sync_file(&self) -> Result<(), SyscallError> {
@@ -2798,6 +3153,9 @@ impl kernel_core::process::MmapFileBacking for VfsMmapBacking {
             }
             return Err(err);
         }
+        if writable {
+            crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
+        }
         Ok(())
     }
 
@@ -2813,6 +3171,7 @@ impl kernel_core::process::MmapFileBacking for VfsMmapBacking {
             }
             return Err(err);
         }
+        crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
         Ok(())
     }
 

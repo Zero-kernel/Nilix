@@ -1561,6 +1561,49 @@ pub(super) fn sys_pause() -> SyscallResult {
 /// sys_rt_sigtimedwait - synchronously wait for and consume a queued signal (128).
 ///
 /// Consumes any pending signal matching `*uthese` (even if blocked), writes its
+/// Tier-1 zero-timeout non-blocking poll fast path for `rt_sigtimedwait(128)`.
+#[inline(never)]
+pub(super) fn sys_rt_sigtimedwait_poll_fast(
+    pid: ProcessId,
+    uthese: *const u8,
+    uinfo: *mut u8,
+    sigsetsize: usize,
+) -> Option<SyscallResult> {
+    if sigsetsize != LINUX_KERNEL_SIGSET_SIZE {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    if uthese.is_null() {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    if !uinfo.is_null() {
+        if let Err(e) = validate_user_ptr_mut(uinfo, 128) {
+            return Some(Err(e));
+        }
+    }
+    let mut mask_bytes = [0u8; LINUX_KERNEL_SIGSET_SIZE];
+    if let Err(e) = copy_from_user(&mut mask_bytes, uthese) {
+        return Some(Err(e));
+    }
+    let these = u64::from_ne_bytes(mask_bytes) & !crate::signal::uncatchable_mask();
+    let taken = crate::process::with_process_ref(pid, |proc_arc| {
+        let mut proc = proc_arc.lock();
+        proc.take_pending_for_sigwait(these)
+    })?;
+    match taken {
+        None => Some(Err(SyscallError::EAGAIN)),
+        Some((sig, info)) => {
+            if !uinfo.is_null() {
+                let mut raw = [0u8; 128];
+                info.write_wire_bytes(&mut raw);
+                if let Err(e) = copy_to_user(uinfo, &raw) {
+                    return Some(Err(e));
+                }
+            }
+            Some(Ok(sig.as_i32() as usize))
+        }
+    }
+}
+
 /// 128-byte `siginfo_t` to `uinfo` when non-null, and returns the signal number.
 /// Never restarted by `SA_RESTART`.
 pub(super) fn sys_rt_sigtimedwait(

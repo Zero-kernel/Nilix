@@ -810,10 +810,30 @@ pub(super) fn sys_futex_waitv(
     }
     let clock_bit = validate_futex2_clockid(timeout, clockid)?;
     let n = nr_futexes as usize;
+
+    // Single-waiter fast path: avoid heap allocation and delegate directly to sys_futex_wait.
+    if n == 1 {
+        let w = read_futex_waitv_entry(waiters, 0)?;
+        if w.reserved != 0 {
+            return Err(SyscallError::EINVAL);
+        }
+        let f = decode_futex2_flags(w.flags)?;
+        let addr = validate_futex2_addr_and_val(w.uaddr, w.val, f)?;
+        let single_flags = FUTEX2_SIZE_U32 | if f.private { FUTEX2_PRIVATE } else { 0 };
+        sys_futex_wait(
+            addr,
+            w.val,
+            FUTEX_BITSET_MATCH_ANY as u64,
+            single_flags,
+            timeout,
+            clockid,
+        )?;
+        return Ok(0);
+    }
+
     let mut entries: mm::AdmittedVec<(usize, u32)> =
         mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
     entries.try_reserve(n).map_err(|_| SyscallError::ENOMEM)?;
-    let mut single_flags = FUTEX2_SIZE_U32;
     for i in 0..n {
         let w = read_futex_waitv_entry(waiters, i)?;
         if w.reserved != 0 {
@@ -821,26 +841,9 @@ pub(super) fn sys_futex_waitv(
         }
         let f = decode_futex2_flags(w.flags)?;
         let addr = validate_futex2_addr_and_val(w.uaddr, w.val, f)?;
-        if i == 0 && f.private {
-            single_flags |= FUTEX2_PRIVATE;
-        }
         entries
             .try_push((addr, w.val as u32))
             .map_err(|_| SyscallError::ENOMEM)?;
-    }
-
-    // Single-waiter fast path delegates directly to sys_futex (exact wakeup + ptrace restart).
-    if n == 1 {
-        let (addr, val) = entries.as_slice()[0];
-        sys_futex_wait(
-            addr,
-            val as u64,
-            FUTEX_BITSET_MATCH_ANY as u64,
-            single_flags,
-            timeout,
-            clockid,
-        )?;
-        return Ok(0);
     }
 
     // Parse optional absolute deadline for multi-waiter waitv.

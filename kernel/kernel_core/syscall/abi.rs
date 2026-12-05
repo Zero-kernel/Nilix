@@ -1268,10 +1268,19 @@ impl crate::process::FileOps for EpollFile {
 
 impl Drop for EpollFile {
     fn drop(&mut self) {
-        if let Some(ep) = crate::epoll::get_epoll_instance(self.epoll_id) {
-            if ep.decrement_refcount() == 0 {
-                crate::epoll::close_epoll_instance(self.epoll_id);
-            }
+        let close = if let Some(ep) = self.cached.take() {
+            let last = ep.decrement_refcount() == 0;
+            drop(ep);
+            last
+        } else if let Some(ep) = crate::epoll::get_epoll_instance(self.epoll_id) {
+            let last = ep.decrement_refcount() == 0;
+            drop(ep);
+            last
+        } else {
+            false
+        };
+        if close {
+            crate::epoll::close_epoll_instance(self.epoll_id);
         }
     }
 }
@@ -1441,14 +1450,19 @@ impl crate::process::FileOps for EventFdFile {
 
 impl Drop for EventFdFile {
     fn drop(&mut self) {
-        if let Some(efd) = self.cached.as_deref() {
-            if efd.decrement_refcount() == 0 {
-                crate::event_fd::close_eventfd(self.eventfd_id);
-            }
+        let close = if let Some(efd) = self.cached.take() {
+            let last = efd.decrement_refcount() == 0;
+            drop(efd);
+            last
         } else if let Some(efd) = crate::event_fd::get_eventfd(self.eventfd_id) {
-            if efd.decrement_refcount() == 0 {
-                crate::event_fd::close_eventfd(self.eventfd_id);
-            }
+            let last = efd.decrement_refcount() == 0;
+            drop(efd);
+            last
+        } else {
+            false
+        };
+        if close {
+            crate::event_fd::close_eventfd(self.eventfd_id);
         }
     }
 }
@@ -1609,10 +1623,19 @@ impl crate::process::FileOps for TimerFdFile {
 
 impl Drop for TimerFdFile {
     fn drop(&mut self) {
-        if let Some(tfd) = crate::event_fd::get_timerfd(self.timerfd_id) {
-            if tfd.decrement_refcount() == 0 {
-                crate::event_fd::close_timerfd(self.timerfd_id);
-            }
+        let close = if let Some(tfd) = self.cached.upgrade() {
+            let last = tfd.decrement_refcount() == 0;
+            drop(tfd);
+            last
+        } else if let Some(tfd) = crate::event_fd::get_timerfd(self.timerfd_id) {
+            let last = tfd.decrement_refcount() == 0;
+            drop(tfd);
+            last
+        } else {
+            false
+        };
+        if close {
+            crate::event_fd::close_timerfd(self.timerfd_id);
         }
     }
 }
@@ -1782,14 +1805,19 @@ impl crate::process::FileOps for SignalFdFile {
 
 impl Drop for SignalFdFile {
     fn drop(&mut self) {
-        if let Some(sfd) = self.cached.as_deref() {
-            if sfd.decrement_refcount() == 0 {
-                crate::event_fd::close_signalfd(self.signalfd_id);
-            }
+        let close = if let Some(sfd) = self.cached.take() {
+            let last = sfd.decrement_refcount() == 0;
+            drop(sfd);
+            last
         } else if let Some(sfd) = crate::event_fd::get_signalfd(self.signalfd_id) {
-            if sfd.decrement_refcount() == 0 {
-                crate::event_fd::close_signalfd(self.signalfd_id);
-            }
+            let last = sfd.decrement_refcount() == 0;
+            drop(sfd);
+            last
+        } else {
+            false
+        };
+        if close {
+            crate::event_fd::close_signalfd(self.signalfd_id);
         }
     }
 }
@@ -2379,6 +2407,7 @@ impl Drop for FanotifyFile {
 /// Open file description for a POSIX message queue (`mq_open(2)`).
 pub struct MqFile {
     pub mq_id: u64,
+    pub mq: Option<alloc::sync::Arc<crate::ipc_sysv::PosixMq>>,
     pub readable: bool,
     pub writable: bool,
     nonblock: core::sync::atomic::AtomicBool,
@@ -2388,6 +2417,23 @@ impl MqFile {
     pub fn new(mq_id: u64, readable: bool, writable: bool, nonblock: bool) -> Self {
         Self {
             mq_id,
+            mq: crate::ipc_sysv::get_mq(mq_id),
+            readable,
+            writable,
+            nonblock: core::sync::atomic::AtomicBool::new(nonblock),
+        }
+    }
+
+    pub fn from_arc(
+        mq_id: u64,
+        mq: alloc::sync::Arc<crate::ipc_sysv::PosixMq>,
+        readable: bool,
+        writable: bool,
+        nonblock: bool,
+    ) -> Self {
+        Self {
+            mq_id,
+            mq: Some(mq),
             readable,
             writable,
             nonblock: core::sync::atomic::AtomicBool::new(nonblock),
@@ -2416,12 +2462,13 @@ impl crate::process::FileOps for MqFile {
     fn clone_box(&self) -> Result<FileDescriptor, ()> {
         let prepared = FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)?;
         crate::ipc_sysv::mq_retain_handle(self.mq_id);
-        Ok(prepared.finalize(Self::new(
-            self.mq_id,
-            self.readable,
-            self.writable,
-            self.is_nonblock(),
-        )))
+        Ok(prepared.finalize(Self {
+            mq_id: self.mq_id,
+            mq: self.mq.clone(),
+            readable: self.readable,
+            writable: self.writable,
+            nonblock: core::sync::atomic::AtomicBool::new(self.is_nonblock()),
+        }))
     }
 
     fn as_any(&self) -> &dyn core::any::Any {
@@ -2531,7 +2578,7 @@ impl crate::process::FileOps for MqFile {
 
 impl Drop for MqFile {
     fn drop(&mut self) {
-        crate::ipc_sysv::mq_release_handle(self.mq_id);
+        crate::ipc_sysv::mq_release_handle_arc(self.mq_id, self.mq.take());
     }
 }
 

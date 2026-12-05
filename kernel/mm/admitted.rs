@@ -169,6 +169,11 @@ impl<T> AdmittedVec<T> {
     }
 
     #[inline]
+    pub fn charge_owner_key(&self) -> usize {
+        self.charge.as_ref().map_or(0, HeapCharge::owner_key)
+    }
+
+    #[inline]
     pub fn as_slice(&self) -> &[T] {
         self.values.as_slice()
     }
@@ -614,6 +619,11 @@ impl<T> AdmittedDeque<T> {
     #[inline]
     pub fn capacity(&self) -> usize {
         self.values.capacity()
+    }
+
+    #[inline]
+    pub fn charge_owner_key(&self) -> usize {
+        self.charge.as_ref().map_or(0, HeapCharge::owner_key)
     }
 
     #[inline]

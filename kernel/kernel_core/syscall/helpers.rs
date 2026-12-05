@@ -1929,6 +1929,9 @@ pub struct VfsFastAbsCallbacks {
         -> Result<Option<crate::process::FileDescriptor>, SyscallError>,
     pub fast_mkdir_abs: fn(&str, u32, u16, u32, u32, u64) -> Result<Option<()>, SyscallError>,
     pub fast_chmod_abs: fn(&str, u32, bool, u32, u32, u64) -> Result<Option<()>, SyscallError>,
+    pub fast_chown_abs: fn(&str, u32, u32, bool, u32, u32, u64) -> Result<Option<()>, SyscallError>,
+    pub fast_truncate_abs: fn(&str, u64, u32, u32, u64) -> Result<Option<()>, SyscallError>,
+    pub fast_chdir_abs: fn(&str, usize, u32, u32, u64) -> Result<Option<()>, SyscallError>,
     pub fast_utimens_abs: fn(
         &str,
         VfsUtimeSpec,
@@ -2047,6 +2050,8 @@ pub struct VfsModernMountCallbacks {
     /// shared directory offset locked through `copy_to_user_safe_on_cpu`.
     pub readdir_legacy_fast:
         fn(usize, ProcessId, usize, i32, usize, *mut u8) -> Option<Result<usize, SyscallError>>,
+    /// Non-blocking Tier-1 `flock(73)` probe (returns `None` only when lock is contended or non-leaf).
+    pub try_flock_nonblock: fn(i32, i32) -> Option<Result<(), SyscallError>>,
 }
 
 static VFS_MODERN_MOUNT_CALLBACKS: spin::Once<VfsModernMountCallbacks> = spin::Once::new();

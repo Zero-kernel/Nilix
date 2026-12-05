@@ -104,7 +104,7 @@ pub fn can_fast_voluntary_yield_noop(cpu: usize) -> bool {
 #[inline(always)]
 pub fn syscall_return_is_idle() -> bool {
     let per_cpu = current_cpu();
-    DEFERRED_WORK_BITS.0.load(Ordering::Acquire) == 0
+    cpu_local::deferred_work_bits_raw() == 0
         && !per_cpu.need_resched.load(Ordering::Acquire)
         && per_cpu.sched_pending_flags.load(Ordering::Acquire) == 0
         && !net::has_pending_port_uncharges_fast()
@@ -117,7 +117,7 @@ pub fn syscall_return_is_idle_gs_fast() -> bool {
     let Some(per_cpu) = cpu_local::try_current_cpu_gs_fast() else {
         return false;
     };
-    DEFERRED_WORK_BITS.0.load(Ordering::Acquire) == 0
+    cpu_local::deferred_work_bits_raw() == 0
         && !per_cpu.need_resched.load(Ordering::Acquire)
         && per_cpu.sched_pending_flags.load(Ordering::Acquire) == 0
         && !net::has_pending_port_uncharges_fast()
@@ -202,9 +202,6 @@ static PROCESS_DEFERRED_WORK_READY: AtomicBool = AtomicBool::new(false);
 /// `mark_process_deferred_work_ready()`. When `DEFERRED_WORK_BITS == 0`,
 /// `reschedule_if_needed_syscall_return()` proves in a single L1 load that
 /// deferred-work readiness is published and no deferred subsystem has pending work.
-#[repr(align(64))]
-struct CacheAlignedAtomicU32(AtomicU32);
-
 pub const DEFERRED_BIT_SOFT_PROGRESS: u32 = 1 << 0;
 pub const DEFERRED_BIT_TCP_TIMERS: u32 = 1 << 1;
 pub const DEFERRED_BIT_PROCESS_TIMERS: u32 = 1 << 2;
@@ -219,15 +216,12 @@ pub const DEFERRED_BIT_BALANCE_DUE: u32 = 1 << 10;
 const DEFERRED_BIT_NOT_READY: u32 = 1 << 31;
 const DEFERRED_WORK_CLEAR_MASK: u32 = !DEFERRED_BIT_NOT_READY;
 
-static DEFERRED_WORK_BITS: CacheAlignedAtomicU32 =
-    CacheAlignedAtomicU32(AtomicU32::new(DEFERRED_BIT_NOT_READY));
-
 /// Mark one or more coalesced deferred-work bits pending (`SeqCst`).
 /// Must be called AFTER setting the producer's subsystem flag so consumers that
 /// clear `DEFERRED_WORK_BITS` before draining cannot miss concurrent publications.
 #[inline]
 pub fn notify_deferred_work(bits: u32) {
-    DEFERRED_WORK_BITS.0.fetch_or(bits, Ordering::SeqCst);
+    cpu_local::set_syscall_fast_blocker(bits as u64);
 }
 
 /// R169-L9/L10/L11: cadence of the global stranded-port-charge sweep. One
@@ -282,9 +276,7 @@ pub fn request_soft_progress_from_irq() {
 #[inline]
 pub fn mark_process_deferred_work_ready() {
     PROCESS_DEFERRED_WORK_READY.store(true, Ordering::Release);
-    DEFERRED_WORK_BITS
-        .0
-        .fetch_and(!DEFERRED_BIT_NOT_READY, Ordering::SeqCst);
+    cpu_local::clear_syscall_fast_blocker(DEFERRED_BIT_NOT_READY as u64);
 }
 
 /// Whether process-context deferred work may run on this CPU.
@@ -416,7 +408,7 @@ pub fn on_scheduler_tick() {
 #[inline(always)]
 pub fn reschedule_if_needed_syscall_return() {
     let per_cpu = current_cpu();
-    if DEFERRED_WORK_BITS.0.load(Ordering::Acquire) == 0
+    if cpu_local::deferred_work_bits_raw() == 0
         && !per_cpu.need_resched.load(Ordering::Acquire)
         && per_cpu.sched_pending_flags.load(Ordering::Acquire) == 0
         && !net::has_pending_port_uncharges_fast()
@@ -535,9 +527,7 @@ fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<Re
     // producer that publishes after this `fetch_and` re-arms its bit for the
     // next pass. `post_drain.is_some()` (RF180-54 AP boot barrier) always runs
     // every drain unconditionally.
-    let claimed_bits = DEFERRED_WORK_BITS
-        .0
-        .fetch_and(!DEFERRED_WORK_CLEAR_MASK, Ordering::SeqCst);
+    let claimed_bits = cpu_local::claim_deferred_work_bits(DEFERRED_WORK_CLEAR_MASK);
     let run_all = post_drain.is_some();
 
     // Share the same level-triggered handoff as the CPL3 IRQ-return soft

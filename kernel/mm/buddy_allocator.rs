@@ -1893,6 +1893,8 @@ struct PcpBuddyPool {
     /// Used strictly as a conservative lock-free fast path in `has_at_least_free_pages()`
     /// when far from OOM (`>= required + LOCKFREE_FREE_HEADROOM_PAGES`).
     buddy_free_pages: AtomicUsize,
+    /// Total managed pages mirrored under `self.buddy.lock()` for lock-free `sysinfo`.
+    buddy_total_pages: AtomicUsize,
     poisoned: AtomicBool,
     stat_misses: AtomicU64,
     stat_refills: AtomicU64,
@@ -1909,6 +1911,7 @@ impl PcpBuddyPool {
             zone_views: [const { ZoneStateView::empty() }; MAX_BUDDY_ZONES],
             zone_count: AtomicUsize::new(0),
             buddy_free_pages: AtomicUsize::new(0),
+            buddy_total_pages: AtomicUsize::new(0),
             poisoned: AtomicBool::new(false),
             stat_misses: AtomicU64::new(0),
             stat_refills: AtomicU64::new(0),
@@ -1920,8 +1923,9 @@ impl PcpBuddyPool {
 
     #[inline]
     fn sync_buddy_free_pages(&self, guard: &BuddyZoneSet) {
-        let free = guard.free_and_total_pages().map_or(0, |(f, _)| f);
+        let (free, total) = guard.free_and_total_pages().unwrap_or((0, 0));
         self.buddy_free_pages.store(free, Ordering::Release);
+        self.buddy_total_pages.store(total, Ordering::Release);
     }
 
     fn publish(&self, allocator: BuddyAllocator) {
@@ -3164,6 +3168,26 @@ impl PcpBuddyPool {
         Some((total_free, total_pages))
     }
 
+    /// Lock-free approximate `(free_pages, total_pages)` for `sysinfo(2)`
+    /// (zero `self.buddy.lock()`, scans only online CPUs' PCP counts).
+    #[inline]
+    fn free_and_total_pages_fast(&self) -> Option<(usize, usize)> {
+        let total_pages = self.buddy_total_pages.load(Ordering::Acquire);
+        if total_pages == 0 {
+            return None;
+        }
+        let buddy_free = self.buddy_free_pages.load(Ordering::Acquire);
+        let online = cpu_local::num_online_cpus().clamp(1, self.pcp.len());
+        let mut cached = 0usize;
+        for slot in &self.pcp[..online] {
+            cached = cached.saturating_add(slot.cached_count.load(Ordering::Relaxed));
+        }
+        Some((
+            buddy_free.saturating_add(cached).min(total_pages),
+            total_pages,
+        ))
+    }
+
     fn pcp_stats(&self) -> PcpStats {
         let mut hits = 0u64;
         let mut frees_cached = 0u64;
@@ -3859,6 +3883,12 @@ pub fn has_at_least_free_pages(required: usize) -> bool {
 /// Integer-only `(free_pages, total_pages)` snapshot including PCP cached pages.
 pub fn free_and_total_pages() -> Option<(usize, usize)> {
     GLOBAL_BUDDY.free_and_total_pages_with_pcp()
+}
+
+/// Lock-free approximate `(free_pages, total_pages)` snapshot for `sysinfo(2)`.
+#[inline]
+pub fn free_and_total_pages_fast() -> Option<(usize, usize)> {
+    GLOBAL_BUDDY.free_and_total_pages_fast()
 }
 
 // 测试代码已移除（no_std环境不支持标准测试框架）

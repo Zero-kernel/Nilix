@@ -74,6 +74,240 @@ static OPEN_PATH_CACHE_DIRTY_MASK: AtomicU64 = AtomicU64::new(0);
 static OPEN_PATH_CACHE: [PerCpuOpenPathCache; OPEN_PATH_CACHE_CPUS] =
     [const { PerCpuOpenPathCache::new() }; OPEN_PATH_CACHE_CPUS];
 
+const EXEC_IMAGE_CACHE_SLOTS: usize = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ExecCacheKey {
+    fs_id: u64,
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+}
+
+impl ExecCacheKey {
+    #[inline]
+    fn from_inode_stat(inode: &Arc<dyn Inode>, stat: &Stat) -> Self {
+        Self {
+            fs_id: inode.fs_id(),
+            dev: stat.dev,
+            ino: stat.ino,
+            size: stat.size,
+            mtime_sec: stat.mtime.sec,
+            mtime_nsec: stat.mtime.nsec,
+            ctime_sec: stat.ctime.sec,
+            ctime_nsec: stat.ctime.nsec,
+        }
+    }
+}
+
+struct ExecCacheEntry {
+    key: ExecCacheKey,
+    image: kernel_core::ExecImage,
+    last_use: u64,
+}
+
+struct ExecImageCacheState {
+    slots: [Option<ExecCacheEntry>; EXEC_IMAGE_CACHE_SLOTS],
+    tick: u64,
+}
+
+impl ExecImageCacheState {
+    const fn new() -> Self {
+        Self {
+            slots: [const { None }; EXEC_IMAGE_CACHE_SLOTS],
+            tick: 0,
+        }
+    }
+
+    #[inline]
+    fn recompute_mask(&self) -> u64 {
+        let mut mask = 0u64;
+        for entry in self.slots.iter().flatten() {
+            mask |= exec_cache_ino_bit(entry.key.ino);
+        }
+        mask
+    }
+}
+
+#[inline]
+const fn exec_cache_ino_bit(ino: u64) -> u64 {
+    1u64 << ((ino.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as u32)
+}
+
+static EXEC_CACHE_INO_MASK: AtomicU64 = AtomicU64::new(0);
+static EXEC_IMAGE_CACHE: Mutex<ExecImageCacheState> = Mutex::new(ExecImageCacheState::new());
+
+/// Evict any cached immutable executable image matching `ino`.
+///
+/// Fast path is a single relaxed load + bit test (<1 ns) when `ino` is not cached.
+#[inline]
+pub(crate) fn invalidate_exec_image_cache_ino(ino: u64) {
+    let bit = exec_cache_ino_bit(ino);
+    if (EXEC_CACHE_INO_MASK.load(Ordering::Relaxed) & bit) == 0 {
+        return;
+    }
+    invalidate_exec_image_cache_ino_slow(ino);
+}
+
+#[cold]
+#[inline(never)]
+fn invalidate_exec_image_cache_ino_slow(ino: u64) {
+    let mut dropped: [Option<ExecCacheEntry>; EXEC_IMAGE_CACHE_SLOTS] =
+        [const { None }; EXEC_IMAGE_CACHE_SLOTS];
+    let mut drop_count = 0usize;
+    {
+        let mut cache = EXEC_IMAGE_CACHE.lock();
+        let mut changed = false;
+        for slot in &mut cache.slots {
+            if slot.as_ref().is_some_and(|e| e.key.ino == ino) {
+                dropped[drop_count] = slot.take();
+                drop_count += 1;
+                changed = true;
+            }
+        }
+        if changed {
+            EXEC_CACHE_INO_MASK.store(cache.recompute_mask(), Ordering::Release);
+        }
+    }
+    drop(dropped);
+}
+
+/// Evict all cached immutable executable images (e.g. on unmount).
+pub(crate) fn invalidate_exec_image_cache_all() {
+    if EXEC_CACHE_INO_MASK.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let drained = {
+        let mut cache = EXEC_IMAGE_CACHE.lock();
+        EXEC_CACHE_INO_MASK.store(0, Ordering::Release);
+        core::mem::replace(&mut cache.slots, [const { None }; EXEC_IMAGE_CACHE_SLOTS])
+    };
+    drop(drained);
+}
+
+fn probe_exec_image_cache(
+    key: &ExecCacheKey,
+    setid: kernel_core::ExecSetid,
+) -> Option<kernel_core::ExecImage> {
+    let bit = exec_cache_ino_bit(key.ino);
+    if (EXEC_CACHE_INO_MASK.load(Ordering::Acquire) & bit) == 0 {
+        return None;
+    }
+    let mut cache = EXEC_IMAGE_CACHE.lock();
+    let tick = cache.tick.wrapping_add(1);
+    cache.tick = tick;
+    for entry in cache.slots.iter_mut().flatten() {
+        if entry.key == *key {
+            entry.last_use = tick;
+            return entry.image.try_clone_shared_with_setid(setid);
+        }
+    }
+    None
+}
+
+fn insert_exec_image_cache(key: ExecCacheKey, image: kernel_core::ExecImage) {
+    let evicted = {
+        let mut cache = EXEC_IMAGE_CACHE.lock();
+        let tick = cache.tick.wrapping_add(1);
+        cache.tick = tick;
+        let mut target_idx = None;
+        let mut oldest_idx = 0usize;
+        let mut oldest_tick = u64::MAX;
+        for (idx, slot) in cache.slots.iter().enumerate() {
+            match slot {
+                None => {
+                    target_idx = Some(idx);
+                    break;
+                }
+                Some(entry) if entry.key == key => {
+                    target_idx = Some(idx);
+                    break;
+                }
+                Some(entry) => {
+                    if entry.last_use < oldest_tick {
+                        oldest_tick = entry.last_use;
+                        oldest_idx = idx;
+                    }
+                }
+            }
+        }
+        let idx = target_idx.unwrap_or(oldest_idx);
+        let old = cache.slots[idx].replace(ExecCacheEntry {
+            key,
+            image,
+            last_use: tick,
+        });
+        EXEC_CACHE_INO_MASK.store(cache.recompute_mask(), Ordering::Release);
+        old
+    };
+    drop(evicted);
+}
+
+fn read_inode_into_exec_image_cached(
+    inode: &Arc<dyn Inode>,
+    stat: &Stat,
+    setid: kernel_core::ExecSetid,
+    max: usize,
+) -> Result<kernel_core::ExecImage, SyscallError> {
+    let key = ExecCacheKey::from_inode_stat(inode, stat);
+    let cacheable = !inode.has_writable_shared_mappings();
+    if cacheable && stat.size <= max as u64 {
+        if let Some(hit) = probe_exec_image_cache(&key, setid) {
+            return Ok(hit);
+        }
+    }
+
+    let mut image = kernel_core::ExecImage::new();
+    let mut offset = 0u64;
+    let mut bytes = [0u8; 4096];
+    loop {
+        let count = inode
+            .read_at(offset, &mut bytes)
+            .map_err(fs_error_to_syscall)?;
+        if count > bytes.len() {
+            return Err(SyscallError::EIO);
+        }
+        if count == 0 {
+            break;
+        }
+        image.try_append(&bytes[..count], max)?;
+        offset += count as u64;
+    }
+    image.set_setid(setid);
+
+    // Promote paged images into immutable shared page-cache frames so repeat
+    // `execve`/`execveat` calls skip file reads, frame copies, and SHA-256 re-hashing.
+    // Never cache while any writable `MAP_SHARED` mapping is active (or raced in
+    // during the read), and re-check after insertion to pair with `SeqCst`
+    // increment + invalidation on writable attach/upgrade.
+    if cacheable
+        && image.is_paged()
+        && image.len() as u64 == stat.size
+        && !inode.has_writable_shared_mappings()
+    {
+        match image.try_into_shared_cacheable() {
+            Ok(shared) => {
+                if let Some(cache_copy) =
+                    shared.try_clone_shared_with_setid(kernel_core::ExecSetid::default())
+                {
+                    insert_exec_image_cache(key, cache_copy);
+                    if inode.has_writable_shared_mappings() {
+                        invalidate_exec_image_cache_ino(inode.ino());
+                    }
+                }
+                return Ok(shared);
+            }
+            Err(Some(unshared)) => return Ok(unshared),
+            Err(None) => return Err(SyscallError::ENOMEM),
+        }
+    }
+    Ok(image)
+}
+
 #[inline]
 fn open_path_cache_cpu() -> usize {
     #[cfg(target_os = "none")]
@@ -776,6 +1010,7 @@ impl Vfs {
                 removed
             };
         drop(removed);
+        invalidate_exec_image_cache_all();
         Ok(())
     }
 
@@ -1405,7 +1640,11 @@ impl Vfs {
         flags: u32,
         has_cap_admin: bool,
     ) -> Result<(), kernel_core::SyscallError> {
-        self.umount2_syscall_with_context(name, flags, has_cap_admin, None)
+        let res = self.umount2_syscall_with_context(name, flags, has_cap_admin, None);
+        if res.is_ok() {
+            invalidate_exec_image_cache_all();
+        }
+        res
     }
 
     fn umount2_syscall_with_context(
@@ -1978,6 +2217,25 @@ impl Vfs {
         let Some(table) = self.root_mount_table.get() else {
             return Ok(None);
         };
+        // Fast path for root `"/"` (`ustat` / `statfs("/")`): read root mount's
+        // `statfs()` directly under `table.view.read()` with zero `Arc` clones
+        // and no `topology::read()` or path walk when the root is volatile in-memory.
+        if name == "/" {
+            let view = table.view.read();
+            if kernel_core::process::syscall_slow_event_seq() != event_seq {
+                return Ok(None);
+            }
+            if let Some(root_id) = view.root {
+                if let Some(mount) = view.mounts.get(&root_id) {
+                    if mount.fs.is_volatile_noop_fsync() {
+                        mount.clear_expire_mark();
+                        let mut stat = mount.fs.statfs()?;
+                        stat.f_flags |= mount.statfs_flags();
+                        return Ok(Some(stat));
+                    }
+                }
+            }
+        }
         let resolved = {
             let _topology = topology::read();
             let view = table.view.read();
@@ -2250,6 +2508,179 @@ impl Vfs {
         Ok(Some(()))
     }
 
+    /// Zero-`OperationContext` single-lock fast path for `chown`/`lchown`/`fchownat(AT_FDCWD, abs, ...)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fast_chown_abs(
+        &self,
+        name: &str,
+        uid: u32,
+        gid: u32,
+        nofollow: bool,
+        euid: u32,
+        egid: u32,
+        event_seq: u64,
+    ) -> Result<Option<()>, FsError> {
+        if !lsm::is_permissive_noop() || kernel_core::fs_notify::has_active_watches() {
+            return Ok(None);
+        }
+        let Some(table) = self.root_mount_table.get() else {
+            return Ok(None);
+        };
+        let final_link = if nofollow {
+            FinalLink::Return
+        } else {
+            FinalLink::Follow
+        };
+        let mut topology = topology::write_inode_metadata();
+        let view = table.view.read();
+        if kernel_core::process::syscall_slow_event_seq() != event_seq {
+            return Ok(None);
+        }
+        let Some(resolved) = Self::resolve_abs_root_cached(&view, name, final_link, euid, egid)?
+        else {
+            return Ok(None);
+        };
+        resolved.mount.clear_expire_mark();
+        if resolved.mount.is_readonly() {
+            return Err(FsError::ReadOnly);
+        }
+        let req_uid = (uid != u32::MAX).then_some(uid);
+        let req_gid = (gid != u32::MAX).then_some(gid);
+        let stat = resolved.inode.stat()?;
+        if euid != 0 {
+            if euid != stat.uid {
+                return Err(FsError::NotPermitted);
+            }
+            if let Some(new_u) = req_uid {
+                if new_u != stat.uid {
+                    return Err(FsError::NotPermitted);
+                }
+            }
+            if let Some(new_g) = req_gid {
+                if new_g != stat.gid && new_g != egid {
+                    return Err(FsError::NotPermitted);
+                }
+            }
+        }
+        if stat.mode.is_dir() {
+            topology.mark_structural();
+        }
+        let mutation = topology.setup(euid, egid);
+        let attr = crate::types::SetAttr {
+            uid: req_uid,
+            gid: req_gid,
+            clear_setid: req_uid.is_some() || req_gid.is_some(),
+            ..Default::default()
+        };
+        resolved.inode.setattr(&attr, &mutation)?;
+        Ok(Some(()))
+    }
+
+    /// Zero-`OperationContext` single-lock fast path for `truncate(abs, length)`.
+    pub fn fast_truncate_abs(
+        &self,
+        name: &str,
+        length: u64,
+        euid: u32,
+        egid: u32,
+        event_seq: u64,
+    ) -> Result<Option<()>, FsError> {
+        if !lsm::is_permissive_noop() || kernel_core::fs_notify::has_active_watches() {
+            return Ok(None);
+        }
+        let Some(table) = self.root_mount_table.get() else {
+            return Ok(None);
+        };
+        let _topology = topology::read();
+        let view = table.view.read();
+        if kernel_core::process::syscall_slow_event_seq() != event_seq {
+            return Ok(None);
+        }
+        let Some(resolved) =
+            Self::resolve_abs_root_cached(&view, name, FinalLink::Follow, euid, egid)?
+        else {
+            return Ok(None);
+        };
+        resolved.mount.clear_expire_mark();
+        if resolved.mount.is_readonly() {
+            return Err(FsError::ReadOnly);
+        }
+        let stat = resolved.inode.stat()?;
+        if stat.mode.is_dir() {
+            return Err(FsError::IsDir);
+        }
+        if euid != 0 {
+            let perm = stat.mode.perm;
+            let allowed = if euid == stat.uid {
+                (perm & 0o200) != 0
+            } else if egid == stat.gid {
+                (perm & 0o020) != 0
+            } else {
+                (perm & 0o002) != 0
+            };
+            if !allowed {
+                return Err(FsError::PermDenied);
+            }
+        }
+        resolved.inode.truncate(length)?;
+        invalidate_exec_image_cache_ino(stat.ino);
+        Ok(Some(()))
+    }
+
+    /// Zero-`OperationContext` fast path for `chdir(abs)` in root mount/user namespace.
+    pub fn fast_chdir_abs(
+        &self,
+        name: &str,
+        fs_ptr: usize,
+        euid: u32,
+        egid: u32,
+        event_seq: u64,
+    ) -> Result<Option<()>, FsError> {
+        if fs_ptr == 0 || !lsm::is_permissive_noop() {
+            return Ok(None);
+        }
+        let Some(table) = self.root_mount_table.get() else {
+            return Ok(None);
+        };
+        let _topology = topology::read();
+        let view = table.view.read();
+        if kernel_core::process::syscall_slow_event_seq() != event_seq {
+            return Ok(None);
+        }
+        let Some(resolved) =
+            Self::resolve_abs_root_cached(&view, name, FinalLink::Follow, euid, egid)?
+        else {
+            return Ok(None);
+        };
+        resolved.mount.clear_expire_mark();
+        let stat = resolved.inode.stat()?;
+        if !stat.mode.is_dir() {
+            return Err(FsError::NotDir);
+        }
+        if euid != 0 {
+            let perm = stat.mode.perm;
+            let allowed = if euid == stat.uid {
+                (perm & 0o100) != 0
+            } else if egid == stat.gid {
+                (perm & 0o010) != 0
+            } else {
+                (perm & 0o001) != 0
+            };
+            if !allowed {
+                return Err(FsError::PermDenied);
+            }
+        }
+        // Fast no-op when `chdir(abs)` already targets the current working directory.
+        let fs_handle = unsafe { &*(fs_ptr as *const kernel_core::fs_context::FsContextHandle) };
+        let fs_state = fs_handle.state();
+        if let Some(ref cur_cwd) = fs_state.cwd {
+            if path::directory_handle_same_inode(cur_cwd, &resolved.inode) {
+                return Ok(Some(()));
+            }
+        }
+        Ok(None)
+    }
+
     /// Zero-`OperationContext` single-lock fast path for `utimensat(AT_FDCWD, abs, ...)`
     /// in root mount/user namespace with empty groups and permissive LSM.
     #[allow(clippy::too_many_arguments)]
@@ -2384,6 +2815,7 @@ impl Vfs {
             .mount
             .fs
             .unlink(&parent.inode, leaf, victim_ino, must_dir, &mutation)?;
+        invalidate_exec_image_cache_ino(victim_ino);
         if !self.exec_handles.read().is_empty() {
             self.notify_exec_handles_unlinked(&parent, leaf);
         }
@@ -3656,6 +4088,7 @@ impl Vfs {
             must_dir,
             &mutation,
         )?;
+        invalidate_exec_image_cache_ino(victim_ino);
         self.notify_exec_handles_unlinked(&current, &current_name);
         drop(view);
         drop(mutation);
@@ -3917,10 +4350,42 @@ impl Vfs {
         max: usize,
     ) -> Result<kernel_core::syscall::ExecReadResult, SyscallError> {
         let context = OperationContext::current().map_err(fs_error_to_syscall)?;
-        let mut image = kernel_core::ExecImage::new();
-        let (setid, canonical_path, file_handle) =
-            self.read_exec_using_sink(name, context, |chunk| image.try_append(chunk, max))?;
-        image.set_setid(setid);
+        let (path, canonical_path, file_handle) = self
+            .lookup_using_with_canonical_path(
+                name,
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &context,
+            )
+            .map_err(fs_error_to_syscall)?;
+        path.mount.clear_expire_mark();
+        if path.mount.is_noexec() {
+            return Err(SyscallError::EACCES);
+        }
+        let stat = path.inode.stat().map_err(fs_error_to_syscall)?;
+        if stat.mode.is_dir() {
+            return Err(SyscallError::EISDIR);
+        }
+        if !stat.mode.is_file()
+            || (stat.mode.perm & 0o111) == 0
+            || !context.permits(&stat, true, false, true)
+        {
+            return Err(SyscallError::EACCES);
+        }
+        lsm::hook_file_open(
+            &context.subject,
+            stat.ino,
+            LsmOpenFlags(0),
+            &LsmFileCtx::new(stat.ino, stat.mode.to_raw(), hash_path(name)),
+        )
+        .map_err(|_| SyscallError::EACCES)?;
+        let nosuid = path.mount.is_nosuid();
+        let mode_raw = stat.mode.to_raw();
+        let setid = kernel_core::ExecSetid {
+            setuid: (!nosuid && mode_raw & 0o4000 != 0).then_some(stat.uid),
+            setgid: (!nosuid && mode_raw & 0o2000 != 0).then_some(stat.gid),
+        };
+        let image = read_inode_into_exec_image_cached(&path.inode, &stat, setid, max)?;
         Ok(kernel_core::syscall::ExecReadResult {
             image,
             canonical_path,
@@ -4073,23 +4538,7 @@ impl Vfs {
             setuid: (!nosuid && mode_raw & 0o4000 != 0).then_some(stat.uid),
             setgid: (!nosuid && mode_raw & 0o2000 != 0).then_some(stat.gid),
         };
-        let mut image = kernel_core::ExecImage::new();
-        let mut offset = 0u64;
-        let mut bytes = [0u8; 4096];
-        loop {
-            let count = target_inode
-                .read_at(offset, &mut bytes)
-                .map_err(fs_error_to_syscall)?;
-            if count > bytes.len() {
-                return Err(SyscallError::EIO);
-            }
-            if count == 0 {
-                break;
-            }
-            image.try_append(&bytes[..count], max)?;
-            offset += count as u64;
-        }
-        image.set_setid(setid);
+        let image = read_inode_into_exec_image_cached(&target_inode, &stat, setid, max)?;
         Ok(kernel_core::syscall::ExecReadResult {
             image,
             canonical_path,
@@ -4336,6 +4785,89 @@ impl Vfs {
         if change_root && context.uid != 0 {
             return Err(FsError::NotPermitted);
         }
+        let table = self.ensure_namespace_table(context.mount_namespace())?;
+        // Single-pass fast path when LSM is permissive-noop: no unlocked LSM hook
+        // runs between lookup and publication, and chdir/chroot never mutate the
+        // mount tree, so `topology::read()` avoids global open-cache invalidation.
+        if lsm::is_permissive_noop() {
+            let old = {
+                let _topology = topology::read();
+                let view = table.view.read();
+                context.revalidate()?;
+                let current = path::resolve(
+                    &context,
+                    &view,
+                    name,
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    false,
+                )?
+                .found()?;
+                current.mount.clear_expire_mark();
+                let stat = current.inode.stat()?;
+                if !stat.mode.is_dir() {
+                    return Err(FsError::NotDir);
+                }
+                if !context.permits(&stat, false, false, true) {
+                    return Err(FsError::PermDenied);
+                }
+                // Fast no-op when `chdir` targets the current working directory.
+                if !change_root {
+                    if let Some(ref cur_cwd) = context.fs.cwd {
+                        if let Ok(cwd_path) = path::handle_path(&Some(cur_cwd.clone()), &view) {
+                            if cwd_path.same(&current) {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+                let handle = current.directory_handle()?;
+                let mut replacement = context.fs.clone();
+                replacement.generation = replacement
+                    .generation
+                    .checked_add(1)
+                    .ok_or(FsError::Again)?;
+                if change_root {
+                    replacement.root = Some(handle.clone());
+                    if !path::is_beneath(
+                        &path::handle_path(&context.fs.cwd, &view)?,
+                        &current,
+                        &view,
+                        false,
+                    )? {
+                        replacement.cwd = Some(handle);
+                    }
+                } else {
+                    replacement.cwd = Some(handle);
+                }
+                let published = context
+                    .with_process(|process| {
+                        let proc = process.lock();
+                        if !Arc::ptr_eq(&proc.mount_ns, context.mount_namespace())
+                            || !Arc::ptr_eq(&proc.user_ns, context.user_namespace())
+                            || !context
+                                .authorization
+                                .as_ref()
+                                .map(|auth| proc.credentials_match_authorization(auth))
+                                .unwrap_or(false)
+                        {
+                            Err(replacement)
+                        } else {
+                            proc.fs.replace_if_matches(&context.fs, replacement)
+                        }
+                    })
+                    .ok_or(FsError::PermDenied)?;
+                match published {
+                    Ok(displaced) => displaced,
+                    Err(rejected) => {
+                        drop(rejected);
+                        return Err(FsError::Again);
+                    }
+                }
+            };
+            drop(old);
+            return Ok(());
+        }
         let resolved =
             self.lookup_using(name, ResolveFlags::empty(), FinalLink::Follow, &context)?;
         resolved.mount.clear_expire_mark();
@@ -4348,9 +4880,8 @@ impl Vfs {
         }
         lsm::hook_file_permission(&context.subject, stat.ino, 1)
             .map_err(|_| FsError::PermDenied)?;
-        let table = self.ensure_namespace_table(context.mount_namespace())?;
         let old = {
-            let _topology = topology::write();
+            let _topology = topology::read();
             let view = table.view.read();
             context.revalidate()?;
             let current = path::resolve(
@@ -4639,7 +5170,128 @@ impl Vfs {
             .map_err(crate::manager::fs_error_to_syscall)
     }
 
-    /// `setxattr` / `lsetxattr` / `fsetxattr` / `setxattrat`.
+    /// Fast xattr target metadata resolved without `OperationContext` or heap
+    /// allocations when LSM is permissive no-op and the caller runs in the root
+    /// user namespace with empty supplementary groups.
+    fn try_resolve_xattr_target_fast(
+        &self,
+        dirfd: i32,
+        path: Option<&str>,
+        follow: bool,
+        empty_path: bool,
+    ) -> Result<Option<(u64, u64, u32, u32, u32, bool, bool, u32, u32, bool)>, FsError> {
+        if !lsm::is_permissive_noop() {
+            return Ok(None);
+        }
+        let Some(slot) = kernel_core::process::try_current_fast_leaf_slot() else {
+            return Ok(None);
+        };
+        if !slot.is_root_user_ns() || !slot.groups_empty() {
+            return Ok(None);
+        }
+        let euid_egid = slot.euid_egid();
+        let euid = euid_egid as u32;
+        let egid = (euid_egid >> 32) as u32;
+        let (cap_eff, _, _) = slot.caps();
+        let is_root_admin = (cap_eff & (1u64 << 21)) != 0; // CAP_SYS_ADMIN
+        let files_ptr = slot.files_table_ptr();
+        let root_abs_fast = slot.root_abs_fast();
+        let event_seq = slot.event_seq;
+        if !slot.verify_seqlock() {
+            return Ok(None);
+        }
+
+        // Fast path A: FD-based (`fgetxattr`/`fsetxattr`/`flistxattr`/`fremovexattr`).
+        if path.is_none() && empty_path && files_ptr != 0 {
+            let found = unsafe {
+                kernel_core::process::try_xattr_fd_target_from_files_ptr(files_ptr, dirfd)
+            };
+            return match found {
+                Some(Ok((fs_id, ino, mode_bits, uid, gid, is_ro, supports))) => Ok(Some((
+                    fs_id,
+                    ino,
+                    mode_bits,
+                    uid,
+                    gid,
+                    is_ro,
+                    supports,
+                    euid,
+                    egid,
+                    is_root_admin,
+                ))),
+                Some(Err(_)) => Err(FsError::BadFd),
+                None => Ok(None),
+            };
+        }
+
+        // Fast path B: Absolute path in root mount namespace (`AT_FDCWD`).
+        const AT_FDCWD_I32: i32 = -100;
+        if dirfd == AT_FDCWD_I32 && root_abs_fast {
+            if let Some(name) = path {
+                if name.starts_with('/') {
+                    let Some(table) = self.root_mount_table.get() else {
+                        return Ok(None);
+                    };
+                    let final_link = if follow {
+                        FinalLink::Follow
+                    } else {
+                        FinalLink::Return
+                    };
+                    let _topology = topology::read();
+                    let view = table.view.read();
+                    if kernel_core::process::syscall_slow_event_seq() != event_seq {
+                        return Ok(None);
+                    }
+                    let Some(resolved) =
+                        Self::resolve_abs_root_cached(&view, name, final_link, euid, egid)?
+                    else {
+                        return Ok(None);
+                    };
+                    resolved.mount.clear_expire_mark();
+                    let stat = resolved.inode.stat()?;
+                    return Ok(Some((
+                        resolved.inode.fs_id(),
+                        stat.ino,
+                        stat.mode.to_raw(),
+                        stat.uid,
+                        stat.gid,
+                        resolved.mount.is_readonly(),
+                        resolved.mount.fs.supports_in_memory_xattr(),
+                        euid,
+                        egid,
+                        is_root_admin,
+                    )));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    #[inline]
+    fn fast_xattr_dac_allows(
+        euid: u32,
+        egid: u32,
+        mode_bits: u32,
+        uid: u32,
+        gid: u32,
+        need_read: bool,
+        need_write: bool,
+    ) -> bool {
+        if euid == 0 {
+            return true;
+        }
+        let shift = if euid == uid {
+            6
+        } else if egid == gid {
+            3
+        } else {
+            0
+        };
+        let perms = (mode_bits >> shift) & 0o7;
+        (!need_read || (perms & 0o4) != 0) && (!need_write || (perms & 0o2) != 0)
+    }
+
+    /// Set an extended attribute via `setxattr` / `lsetxattr` / `fsetxattr` / `setxattrat`.
     pub fn xattr_set_at(
         &self,
         dirfd: i32,
@@ -4655,6 +5307,51 @@ impl Vfs {
         let ns = classify_xattr_name(name)?;
         let follow = (at_flags & 0x100) == 0;
         let empty_path = (at_flags & 0x1000) != 0;
+
+        if !kernel_core::fs_notify::has_active_watches() {
+            if let Some((
+                fs_id,
+                ino,
+                mode_bits,
+                uid,
+                gid,
+                is_readonly,
+                supports_xattr,
+                euid,
+                egid,
+                is_root_admin,
+            )) = self
+                .try_resolve_xattr_target_fast(dirfd, path, follow, empty_path)
+                .map_err(crate::manager::fs_error_to_syscall)?
+            {
+                if !supports_xattr {
+                    return Err(SyscallError::EOPNOTSUPP);
+                }
+                if is_readonly {
+                    return Err(SyscallError::EROFS);
+                }
+                match ns {
+                    XattrNamespace::Trusted | XattrNamespace::Security | XattrNamespace::System => {
+                        if !is_root_admin {
+                            return Err(SyscallError::EPERM);
+                        }
+                    }
+                    XattrNamespace::User => {
+                        let ftype = mode_bits & 0o170000;
+                        if ftype != 0o100000 && ftype != 0o040000 {
+                            return Err(SyscallError::EPERM);
+                        }
+                        if !Self::fast_xattr_dac_allows(
+                            euid, egid, mode_bits, uid, gid, false, true,
+                        ) {
+                            return Err(SyscallError::EACCES);
+                        }
+                    }
+                }
+                return store_setxattr(fs_id, ino, name, value, flags);
+            }
+        }
+
         let (resolved, stat, context) = self
             .resolve_xattr_or_watch_target(dirfd, path, follow, empty_path)
             .map_err(crate::manager::fs_error_to_syscall)?;
@@ -4685,21 +5382,23 @@ impl Vfs {
                 .map_err(|_| SyscallError::EACCES)?;
         }
         store_setxattr(resolved.inode.fs_id(), stat.ino, name, value, flags)?;
-        let obj = crate::traits::make_fanotify_object(&resolved.mount, &resolved.inode);
-        kernel_core::fs_notify::emit_vfs_event_with_object(
-            resolved.inode.fs_id(),
-            resolved.mount.id,
-            stat.ino,
-            None,
-            kernel_core::fs_notify::IN_ATTRIB,
-            0,
-            None,
-            obj,
-        );
+        if kernel_core::fs_notify::has_active_watches() {
+            let obj = crate::traits::make_fanotify_object(&resolved.mount, &resolved.inode);
+            kernel_core::fs_notify::emit_vfs_event_with_object(
+                resolved.inode.fs_id(),
+                resolved.mount.id,
+                stat.ino,
+                None,
+                kernel_core::fs_notify::IN_ATTRIB,
+                0,
+                None,
+                obj,
+            );
+        }
         Ok(())
     }
 
-    /// `getxattr` / `lgetxattr` / `fgetxattr` / `getxattrat`.
+    /// Read an extended attribute via `getxattr` / `lgetxattr` / `fgetxattr` / `getxattrat`.
     pub fn xattr_get_at(
         &self,
         dirfd: i32,
@@ -4714,6 +5413,45 @@ impl Vfs {
         let ns = classify_xattr_name(name)?;
         let follow = (at_flags & 0x100) == 0;
         let empty_path = (at_flags & 0x1000) != 0;
+
+        if let Some((
+            fs_id,
+            ino,
+            mode_bits,
+            uid,
+            gid,
+            _is_readonly,
+            supports_xattr,
+            euid,
+            egid,
+            is_root_admin,
+        )) = self
+            .try_resolve_xattr_target_fast(dirfd, path, follow, empty_path)
+            .map_err(crate::manager::fs_error_to_syscall)?
+        {
+            if !supports_xattr {
+                return Err(SyscallError::EOPNOTSUPP);
+            }
+            match ns {
+                XattrNamespace::Trusted => {
+                    if !is_root_admin {
+                        return Err(SyscallError::ENODATA);
+                    }
+                }
+                XattrNamespace::User => {
+                    let ftype = mode_bits & 0o170000;
+                    if ftype != 0o100000 && ftype != 0o040000 {
+                        return Err(SyscallError::ENODATA);
+                    }
+                    if !Self::fast_xattr_dac_allows(euid, egid, mode_bits, uid, gid, true, false) {
+                        return Err(SyscallError::EACCES);
+                    }
+                }
+                XattrNamespace::Security | XattrNamespace::System => {}
+            }
+            return store_getxattr(fs_id, ino, name, dst);
+        }
+
         let (resolved, stat, context) = self
             .resolve_xattr_or_watch_target(dirfd, path, follow, empty_path)
             .map_err(crate::manager::fs_error_to_syscall)?;
@@ -4744,7 +5482,7 @@ impl Vfs {
         store_getxattr(resolved.inode.fs_id(), stat.ino, name, dst)
     }
 
-    /// `listxattr` / `llistxattr` / `flistxattr` / `listxattrat`.
+    /// List extended attributes via `listxattr` / `llistxattr` / `flistxattr` / `listxattrat`.
     pub fn xattr_list_at(
         &self,
         dirfd: i32,
@@ -4757,6 +5495,28 @@ impl Vfs {
 
         let follow = (at_flags & 0x100) == 0;
         let empty_path = (at_flags & 0x1000) != 0;
+
+        if let Some((
+            fs_id,
+            ino,
+            _mode_bits,
+            _uid,
+            _gid,
+            _is_readonly,
+            supports_xattr,
+            _euid,
+            _egid,
+            is_root_admin,
+        )) = self
+            .try_resolve_xattr_target_fast(dirfd, path, follow, empty_path)
+            .map_err(crate::manager::fs_error_to_syscall)?
+        {
+            if !supports_xattr {
+                return Err(SyscallError::EOPNOTSUPP);
+            }
+            return store_listxattr(fs_id, ino, is_root_admin, dst);
+        }
+
         let (resolved, stat, context) = self
             .resolve_xattr_or_watch_target(dirfd, path, follow, empty_path)
             .map_err(crate::manager::fs_error_to_syscall)?;
@@ -4771,7 +5531,7 @@ impl Vfs {
         store_listxattr(resolved.inode.fs_id(), stat.ino, include_trusted, dst)
     }
 
-    /// `removexattr` / `lremovexattr` / `fremovexattr` / `removexattrat`.
+    /// Remove an extended attribute via `removexattr` / `lremovexattr` / `fremovexattr` / `removexattrat`.
     pub fn xattr_remove_at(
         &self,
         dirfd: i32,
@@ -4785,6 +5545,51 @@ impl Vfs {
         let ns = classify_xattr_name(name)?;
         let follow = (at_flags & 0x100) == 0;
         let empty_path = (at_flags & 0x1000) != 0;
+
+        if !kernel_core::fs_notify::has_active_watches() {
+            if let Some((
+                fs_id,
+                ino,
+                mode_bits,
+                uid,
+                gid,
+                is_readonly,
+                supports_xattr,
+                euid,
+                egid,
+                is_root_admin,
+            )) = self
+                .try_resolve_xattr_target_fast(dirfd, path, follow, empty_path)
+                .map_err(crate::manager::fs_error_to_syscall)?
+            {
+                if !supports_xattr {
+                    return Err(SyscallError::EOPNOTSUPP);
+                }
+                if is_readonly {
+                    return Err(SyscallError::EROFS);
+                }
+                match ns {
+                    XattrNamespace::Trusted | XattrNamespace::Security | XattrNamespace::System => {
+                        if !is_root_admin {
+                            return Err(SyscallError::EPERM);
+                        }
+                    }
+                    XattrNamespace::User => {
+                        let ftype = mode_bits & 0o170000;
+                        if ftype != 0o100000 && ftype != 0o040000 {
+                            return Err(SyscallError::EPERM);
+                        }
+                        if !Self::fast_xattr_dac_allows(
+                            euid, egid, mode_bits, uid, gid, false, true,
+                        ) {
+                            return Err(SyscallError::EACCES);
+                        }
+                    }
+                }
+                return store_removexattr(fs_id, ino, name);
+            }
+        }
+
         let (resolved, stat, context) = self
             .resolve_xattr_or_watch_target(dirfd, path, follow, empty_path)
             .map_err(crate::manager::fs_error_to_syscall)?;
@@ -4815,17 +5620,19 @@ impl Vfs {
                 .map_err(|_| SyscallError::EACCES)?;
         }
         store_removexattr(resolved.inode.fs_id(), stat.ino, name)?;
-        let obj = crate::traits::make_fanotify_object(&resolved.mount, &resolved.inode);
-        kernel_core::fs_notify::emit_vfs_event_with_object(
-            resolved.inode.fs_id(),
-            resolved.mount.id,
-            stat.ino,
-            None,
-            kernel_core::fs_notify::IN_ATTRIB,
-            0,
-            None,
-            obj,
-        );
+        if kernel_core::fs_notify::has_active_watches() {
+            let obj = crate::traits::make_fanotify_object(&resolved.mount, &resolved.inode);
+            kernel_core::fs_notify::emit_vfs_event_with_object(
+                resolved.inode.fs_id(),
+                resolved.mount.id,
+                stat.ino,
+                None,
+                kernel_core::fs_notify::IN_ATTRIB,
+                0,
+                None,
+                obj,
+            );
+        }
         Ok(())
     }
 
@@ -5101,6 +5908,7 @@ impl Vfs {
             must_dir,
             &mutation,
         )?;
+        invalidate_exec_image_cache_ino(victim_ino);
         self.notify_exec_handles_unlinked(&current, &current_name);
         drop(view);
         drop(mutation);
@@ -5544,23 +6352,36 @@ impl Vfs {
         if handle.flags().is_path() {
             return Err(FsError::BadFd);
         }
-        let stat = handle.inode().stat()?;
-        if !stat.mode.is_dir() {
-            return Err(FsError::NotDir);
+        if !lsm::is_permissive_noop() {
+            let stat = handle.inode().stat()?;
+            if !stat.mode.is_dir() {
+                return Err(FsError::NotDir);
+            }
+            if !context.permits(&stat, false, false, true) {
+                return Err(FsError::PermDenied);
+            }
+            lsm::hook_file_permission(&context.subject, stat.ino, 1)
+                .map_err(|_| FsError::PermDenied)?;
         }
-        if !context.permits(&stat, false, false, true) {
-            return Err(FsError::PermDenied);
-        }
-        lsm::hook_file_permission(&context.subject, stat.ino, 1)
-            .map_err(|_| FsError::PermDenied)?;
         let table = self.ensure_namespace_table(context.mount_namespace())?;
         let old = {
-            let _topology = topology::write();
+            let _topology = topology::read();
             let view = table.view.read();
             context.revalidate()?;
             let current = handle.resolved_path(&view)?;
-            if !context.permits(&current.inode.stat()?, false, false, true) {
+            let stat = current.inode.stat()?;
+            if !stat.mode.is_dir() {
+                return Err(FsError::NotDir);
+            }
+            if !context.permits(&stat, false, false, true) {
                 return Err(FsError::PermDenied);
+            }
+            if let Some(ref cur_cwd) = context.fs.cwd {
+                if let Ok(cwd_path) = path::handle_path(&Some(cur_cwd.clone()), &view) {
+                    if cwd_path.same(&current) {
+                        return Ok(());
+                    }
+                }
             }
             let dir_handle = current.directory_handle()?;
             let mut replacement = context.fs.clone();
@@ -5889,6 +6710,65 @@ impl Vfs {
         out: &mut [u64],
     ) -> Result<usize, FsError> {
         const LSMT_ROOT: u64 = u64::MAX;
+
+        // Fast path: caller is in the root mount namespace with no pending slow events.
+        if let Some(slot) = kernel_core::process::try_current_fast_leaf_slot() {
+            if slot.root_abs_fast() {
+                let event_seq = slot.event_seq;
+                if slot.verify_seqlock() {
+                    if let Some(table) = self.root_mount_table.get() {
+                        let _topology = topology::read();
+                        let view = table.view.read();
+                        if kernel_core::process::syscall_slow_event_seq() == event_seq {
+                            let target_parent = if mnt_id == LSMT_ROOT {
+                                view.root.ok_or(FsError::NotFound)?
+                            } else {
+                                if !view.mounts.contains_key(&mnt_id) {
+                                    return Err(FsError::NotFound);
+                                }
+                                mnt_id
+                            };
+                            let mut written = 0usize;
+                            if !reverse {
+                                for (&id, m) in view.mounts.iter() {
+                                    if mnt_id != LSMT_ROOT
+                                        && !(m.parent_id == target_parent && id != target_parent)
+                                    {
+                                        continue;
+                                    }
+                                    if last_mnt_id != 0 && id <= last_mnt_id {
+                                        continue;
+                                    }
+                                    if written >= out.len() {
+                                        break;
+                                    }
+                                    out[written] = id;
+                                    written += 1;
+                                }
+                            } else {
+                                for (&id, m) in view.mounts.iter().rev() {
+                                    if mnt_id != LSMT_ROOT
+                                        && !(m.parent_id == target_parent && id != target_parent)
+                                    {
+                                        continue;
+                                    }
+                                    if last_mnt_id != 0 && id >= last_mnt_id {
+                                        continue;
+                                    }
+                                    if written >= out.len() {
+                                        break;
+                                    }
+                                    out[written] = id;
+                                    written += 1;
+                                }
+                            }
+                            return Ok(written);
+                        }
+                    }
+                }
+            }
+        }
+
         let context = OperationContext::current()?;
         let table = self.ensure_namespace_table(context.mount_namespace())?;
         let _topology = topology::read();
@@ -5968,6 +6848,153 @@ impl Vfs {
         if out.len() < STATMOUNT_HDR_SIZE {
             return Err(SyscallError::EINVAL);
         }
+
+        // Fast path: caller is in the root mount namespace and does not request
+        // mountpoint path reconstruction (zero `OperationContext`, zero heap allocs).
+        if (req_mask & STATMOUNT_MNT_POINT) == 0 {
+            if let Some(slot) = kernel_core::process::try_current_fast_leaf_slot() {
+                if slot.root_abs_fast() {
+                    let event_seq = slot.event_seq;
+                    if slot.verify_seqlock() {
+                        if let Some(table) = self.root_mount_table.get() {
+                            let _topology = topology::read();
+                            let view = table.view.read();
+                            if kernel_core::process::syscall_slow_event_seq() == event_seq {
+                                let resolved_id = if mnt_id == u64::MAX {
+                                    view.root.ok_or(SyscallError::ENOENT)?
+                                } else {
+                                    mnt_id
+                                };
+                                let mount =
+                                    view.mounts.get(&resolved_id).ok_or(SyscallError::ENOENT)?;
+                                let fs_type = mount.fs.fs_type();
+                                let sb_source = mount
+                                    .state
+                                    .source
+                                    .as_ref()
+                                    .map(|s| s.as_str())
+                                    .unwrap_or(fs_type);
+                                out[..STATMOUNT_HDR_SIZE].fill(0);
+                                let mut str_cursor = 0usize;
+                                let append_str =
+                                    |buf: &mut [u8],
+                                     cursor: &mut usize,
+                                     s: &str|
+                                     -> Result<u32, SyscallError> {
+                                        let bytes = s.as_bytes();
+                                        let need = bytes
+                                            .len()
+                                            .checked_add(1)
+                                            .ok_or(SyscallError::ENOMEM)?;
+                                        let start = STATMOUNT_HDR_SIZE + *cursor;
+                                        if start.checked_add(need).is_none_or(|e| e > buf.len()) {
+                                            return Err(SyscallError::EOVERFLOW);
+                                        }
+                                        buf[start..start + bytes.len()].copy_from_slice(bytes);
+                                        buf[start + bytes.len()] = 0;
+                                        let off = *cursor as u32;
+                                        *cursor += need;
+                                        Ok(off)
+                                    };
+                                let mut got_mask = 0u64;
+                                if (req_mask & STATMOUNT_SB_BASIC) != 0 {
+                                    got_mask |= STATMOUNT_SB_BASIC;
+                                    let magic: u64 = match fs_type {
+                                        "ramfs" => 0x8584_58f6,
+                                        "tmpfs" => 0x0102_1994,
+                                        "ext2" => 0xef53,
+                                        "proc" | "procfs" => 0x9fa0,
+                                        "sysfs" => 0x6265_6572,
+                                        "cgroup2" => 0x6367_7270,
+                                        _ => 0x0102_1994,
+                                    };
+                                    let sb_flags: u32 = if mount.is_readonly() { 1 } else { 0 };
+                                    out[24..32].copy_from_slice(&magic.to_ne_bytes());
+                                    out[32..36].copy_from_slice(&sb_flags.to_ne_bytes());
+                                }
+                                if (req_mask & STATMOUNT_MNT_BASIC) != 0 {
+                                    got_mask |= STATMOUNT_MNT_BASIC;
+                                    let parent_id = if mount.parent_id == 0 {
+                                        mount.id
+                                    } else {
+                                        mount.parent_id
+                                    };
+                                    let mflags = mount.flags();
+                                    let mut mnt_attr = 0u64;
+                                    if (mflags & crate::path::MOUNT_FLAG_RDONLY) != 0 {
+                                        mnt_attr |= 0x1;
+                                    }
+                                    if (mflags & crate::path::MOUNT_FLAG_NOSUID) != 0 {
+                                        mnt_attr |= 0x2;
+                                    }
+                                    if (mflags & crate::path::MOUNT_FLAG_NODEV) != 0 {
+                                        mnt_attr |= 0x4;
+                                    }
+                                    if (mflags & crate::path::MOUNT_FLAG_NOEXEC) != 0 {
+                                        mnt_attr |= 0x8;
+                                    }
+                                    if (mflags & crate::path::MOUNT_FLAG_NOATIME) != 0 {
+                                        mnt_attr |= 0x10;
+                                    }
+                                    if (mflags & crate::path::MOUNT_FLAG_NODIRATIME) != 0 {
+                                        mnt_attr |= 0x80;
+                                    }
+                                    if (mflags & crate::path::MOUNT_FLAG_NOSYMFOLLOW) != 0 {
+                                        mnt_attr |= 0x0020_0000;
+                                    }
+                                    let prop_flag: u64 = if mount
+                                        .state
+                                        .propagation
+                                        .load(core::sync::atomic::Ordering::Acquire)
+                                        == crate::path::MOUNT_PROP_UNBINDABLE
+                                    {
+                                        1u64 << 17
+                                    } else {
+                                        1u64 << 18
+                                    };
+                                    out[40..48].copy_from_slice(&mount.id.to_ne_bytes());
+                                    out[48..56].copy_from_slice(&parent_id.to_ne_bytes());
+                                    out[56..60].copy_from_slice(&(mount.id as u32).to_ne_bytes());
+                                    out[60..64].copy_from_slice(&(parent_id as u32).to_ne_bytes());
+                                    out[64..72].copy_from_slice(&mnt_attr.to_ne_bytes());
+                                    out[72..80].copy_from_slice(&prop_flag.to_ne_bytes());
+                                }
+                                if (req_mask & STATMOUNT_FS_TYPE) != 0 {
+                                    let off = append_str(out, &mut str_cursor, fs_type)?;
+                                    out[36..40].copy_from_slice(&off.to_ne_bytes());
+                                    got_mask |= STATMOUNT_FS_TYPE;
+                                }
+                                if (req_mask & STATMOUNT_MNT_ROOT) != 0 {
+                                    let off = append_str(out, &mut str_cursor, "/")?;
+                                    out[104..108].copy_from_slice(&off.to_ne_bytes());
+                                    got_mask |= STATMOUNT_MNT_ROOT;
+                                }
+                                if (req_mask & STATMOUNT_MNT_NS_ID) != 0 {
+                                    let ns_id =
+                                        kernel_core::mount_namespace::ROOT_MNT_NAMESPACE.id().raw();
+                                    out[112..120].copy_from_slice(&ns_id.to_ne_bytes());
+                                    got_mask |= STATMOUNT_MNT_NS_ID;
+                                }
+                                if (req_mask & STATMOUNT_SB_SOURCE) != 0 {
+                                    let off = append_str(out, &mut str_cursor, sb_source)?;
+                                    out[124..128].copy_from_slice(&off.to_ne_bytes());
+                                    got_mask |= STATMOUNT_SB_SOURCE;
+                                }
+                                if (req_mask & STATMOUNT_SUPPORTED_MASK) != 0 {
+                                    out[144..152].copy_from_slice(&SUPPORTED.to_ne_bytes());
+                                    got_mask |= STATMOUNT_SUPPORTED_MASK;
+                                }
+                                let total_size = STATMOUNT_HDR_SIZE + str_cursor;
+                                out[0..4].copy_from_slice(&(total_size as u32).to_ne_bytes());
+                                out[8..16].copy_from_slice(&got_mask.to_ne_bytes());
+                                return Ok(total_size);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let context = OperationContext::current().map_err(crate::manager::fs_error_to_syscall)?;
         let table = self
             .ensure_namespace_table(context.mount_namespace())
@@ -6157,6 +7184,12 @@ impl Vfs {
     ) -> Result<kernel_core::syscall::VfsFileAttr, kernel_core::syscall::SyscallError> {
         let follow = (at_flags & 0x100) == 0;
         let empty_path = (at_flags & 0x1000) != 0;
+        if let Some((fs_id, ino, _, _, _, _, _, _, _, _)) = self
+            .try_resolve_xattr_target_fast(dirfd, path, follow, empty_path)
+            .map_err(crate::manager::fs_error_to_syscall)?
+        {
+            return Ok(crate::xattr::store_file_getattr(fs_id, ino));
+        }
         let (resolved, stat, context) = self
             .resolve_xattr_or_watch_target(dirfd, path, follow, empty_path)
             .map_err(crate::manager::fs_error_to_syscall)?;
@@ -6659,6 +7692,43 @@ impl Vfs {
     ) -> Result<(u64, u64, u64, u64, u64), kernel_core::syscall::SyscallError> {
         use kernel_core::syscall::SyscallError;
 
+        let compute_pages = |file_size: u64| -> u64 {
+            if off >= file_size {
+                0
+            } else {
+                let end = if len == 0 {
+                    file_size
+                } else {
+                    off.saturating_add(len).min(file_size)
+                };
+                if end <= off {
+                    0
+                } else {
+                    let first_pg = off / 4096;
+                    let last_pg = (end - 1) / 4096;
+                    last_pg.saturating_sub(first_pg).saturating_add(1)
+                }
+            }
+        };
+
+        if let Some(slot) = kernel_core::process::try_current_fast_leaf_slot() {
+            let files_ptr = slot.files_table_ptr();
+            if files_ptr != 0 && slot.verify_seqlock() {
+                if let Some(res) =
+                    unsafe { kernel_core::process::try_cachestat_fd_from_files_ptr(files_ptr, fd) }
+                {
+                    let (file_size, is_regular, supports_ram_cache) = res?;
+                    if !is_regular {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    if !supports_ram_cache {
+                        return Err(SyscallError::EOPNOTSUPP);
+                    }
+                    return Ok((compute_pages(file_size), 0, 0, 0, 0));
+                }
+            }
+        }
+
         let context = OperationContext::current().map_err(crate::manager::fs_error_to_syscall)?;
         let handle =
             Self::fd_file_handle(&context, fd).map_err(crate::manager::fs_error_to_syscall)?;
@@ -6717,7 +7787,11 @@ impl Vfs {
         }
         lsm::hook_file_truncate(&context.subject, stat.ino, len)
             .map_err(|_| FsError::PermDenied)?;
-        resolved.inode.truncate(len)
+        let res = resolved.inode.truncate(len);
+        if res.is_ok() {
+            invalidate_exec_image_cache_ino(stat.ino);
+        }
+        res
     }
 
     fn apply_chmod_on_inode(
@@ -6726,8 +7800,11 @@ impl Vfs {
         inode: &Arc<dyn Inode>,
         mode: u32,
     ) -> Result<(), FsError> {
-        let topology = topology::write();
+        let mut topology = topology::write_inode_metadata();
         let stat = inode.stat()?;
+        if stat.mode.is_dir() {
+            topology.mark_structural();
+        }
         if stat.mode.is_symlink() {
             return Err(FsError::OpNotSupp);
         }
@@ -6823,8 +7900,11 @@ impl Vfs {
                     .ok_or(FsError::Invalid)?,
             )
         };
-        let topology = topology::write();
+        let mut topology = topology::write_inode_metadata();
         let stat = inode.stat()?;
+        if stat.mode.is_dir() {
+            topology.mark_structural();
+        }
         if context.uid != 0 {
             if context.uid != stat.uid {
                 return Err(FsError::NotPermitted);
@@ -6980,8 +8060,11 @@ impl Vfs {
         }
         let has_explicit_set =
             matches!(atime, VfsUtimeSpec::Set { .. }) || matches!(mtime, VfsUtimeSpec::Set { .. });
-        let topology = topology::write();
+        let mut topology = topology::write_inode_metadata();
         let stat = inode.stat()?;
+        if stat.mode.is_dir() {
+            topology.mark_structural();
+        }
         if context.uid != 0 && context.uid != stat.uid {
             if has_explicit_set {
                 return Err(FsError::NotPermitted);

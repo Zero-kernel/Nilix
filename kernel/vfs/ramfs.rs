@@ -960,6 +960,10 @@ pub struct RamFsInode {
     cache_id: u64,
     /// Fast-path gate; stays `false` until a shared mapping loads a page.
     has_cached_pages: AtomicBool,
+    /// Number of live writable `MAP_SHARED` mappings on this inode (all RamFS
+    /// files, not just memfds) so `ExecImageCache` stays coherent across direct
+    /// userspace stores.
+    writable_shared_maps: AtomicUsize,
     meta: RwLock<Meta>,
     /// Lock-free atomic mirrors of `meta.mode.perm` and `(meta.uid, meta.gid)`
     /// updated under `self.meta.write()` in `setattr()` for zero-lock directory
@@ -1159,6 +1163,7 @@ impl RamFsInode {
             ino,
             cache_id: 0,
             has_cached_pages: AtomicBool::new(false),
+            writable_shared_maps: AtomicUsize::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
@@ -1199,6 +1204,7 @@ impl RamFsInode {
             ino,
             cache_id,
             has_cached_pages: AtomicBool::new(false),
+            writable_shared_maps: AtomicUsize::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
@@ -1245,6 +1251,7 @@ impl RamFsInode {
             ino,
             cache_id,
             has_cached_pages: AtomicBool::new(false),
+            writable_shared_maps: AtomicUsize::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
@@ -1288,6 +1295,7 @@ impl RamFsInode {
             ino,
             cache_id: 0,
             has_cached_pages: AtomicBool::new(false),
+            writable_shared_maps: AtomicUsize::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
@@ -1325,6 +1333,7 @@ impl RamFsInode {
             ino,
             cache_id: 0,
             has_cached_pages: AtomicBool::new(false),
+            writable_shared_maps: AtomicUsize::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
@@ -1379,6 +1388,7 @@ impl RamFsInode {
             ino,
             cache_id: 0,
             has_cached_pages: AtomicBool::new(false),
+            writable_shared_maps: AtomicUsize::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
@@ -2034,18 +2044,27 @@ impl Inode for RamFsInode {
             }
             // SAFETY: `*pos + reclen <= dst.len()`; we initialize every single
             // byte in `[0..reclen)` (header + name + NUL + alignment padding).
+            // Since `reclen = (19 + name.len() + 1 + 7) & !7 >= 24`, the trailing
+            // NUL+padding spans 1..=8 bytes, so zeroing the final 8-byte word
+            // first covers all trailing zero bytes in one store with no `memset`.
             unsafe {
                 let p = dst.as_mut_ptr().add(*pos).cast::<u8>();
-                core::ptr::copy_nonoverlapping(ino.to_ne_bytes().as_ptr(), p, 8);
-                core::ptr::copy_nonoverlapping(next_cookie.to_ne_bytes().as_ptr(), p.add(8), 8);
-                core::ptr::copy_nonoverlapping(
-                    (reclen as u16).to_ne_bytes().as_ptr(),
-                    p.add(16),
-                    2,
-                );
+                core::ptr::write_unaligned(p.add(reclen - 8).cast::<u64>(), 0u64);
+                core::ptr::write_unaligned(p.cast::<u64>(), ino);
+                core::ptr::write_unaligned(p.add(8).cast::<i64>(), next_cookie);
+                core::ptr::write_unaligned(p.add(16).cast::<u16>(), reclen as u16);
                 p.add(18).write(d_type);
-                core::ptr::copy_nonoverlapping(name.as_ptr(), p.add(HEADER), name.len());
-                core::ptr::write_bytes(p.add(HEADER + name.len()), 0, reclen - HEADER - name.len());
+                let nlen = name.len();
+                let np = name.as_ptr();
+                let dp = p.add(HEADER);
+                if nlen <= 8 {
+                    for i in 0..nlen {
+                        dp.add(i).write(*np.add(i));
+                    }
+                } else {
+                    // lint-repr-c-copy: allow (raw filename bytes)
+                    core::ptr::copy_nonoverlapping(np, dp, nlen);
+                }
             }
             *pos += reclen;
             Ok(true)
@@ -2141,21 +2160,28 @@ impl Inode for RamFsInode {
             }
             // SAFETY: `*pos + reclen <= dst.len()`; we initialize every single
             // byte in `[0..reclen)` (header + name + NUL + zero pad + d_type).
+            // Since `reclen = (18 + name.len() + 2 + 7) & !7 >= 24`, trailing
+            // NUL + pad + d_type spans 2..=9 bytes, so zeroing `[reclen-8..reclen)`
+            // before writing the header/name and writing NUL at `18 + name.len()`
+            // covers every padding byte without calling `memset`.
             unsafe {
                 let p = dst.as_mut_ptr().add(*pos).cast::<u8>();
-                core::ptr::copy_nonoverlapping(ino.to_ne_bytes().as_ptr(), p, 8);
-                core::ptr::copy_nonoverlapping(next_cookie.to_ne_bytes().as_ptr(), p.add(8), 8);
-                core::ptr::copy_nonoverlapping(
-                    (reclen as u16).to_ne_bytes().as_ptr(),
-                    p.add(16),
-                    2,
-                );
-                core::ptr::copy_nonoverlapping(name.as_ptr(), p.add(HEADER), name.len());
-                core::ptr::write_bytes(
-                    p.add(HEADER + name.len()),
-                    0,
-                    reclen - HEADER - name.len() - 1,
-                );
+                core::ptr::write_unaligned(p.add(reclen - 8).cast::<u64>(), 0u64);
+                core::ptr::write_unaligned(p.cast::<u64>(), ino);
+                core::ptr::write_unaligned(p.add(8).cast::<i64>(), next_cookie);
+                core::ptr::write_unaligned(p.add(16).cast::<u16>(), reclen as u16);
+                let nlen = name.len();
+                let np = name.as_ptr();
+                let dp = p.add(HEADER);
+                if nlen <= 8 {
+                    for i in 0..nlen {
+                        dp.add(i).write(*np.add(i));
+                    }
+                } else {
+                    // lint-repr-c-copy: allow (raw filename bytes)
+                    core::ptr::copy_nonoverlapping(np, dp, nlen);
+                }
+                dp.add(nlen).write(0);
                 p.add(reclen - 1).write(d_type);
             }
             *pos += reclen;
@@ -2207,6 +2233,12 @@ impl Inode for RamFsInode {
             self.kind,
             NodeKind::File { .. } | NodeKind::Dir { .. } | NodeKind::Symlink { .. }
         )
+    }
+
+    #[inline]
+    fn size_and_is_file_fast(&self) -> Option<(u64, bool)> {
+        let size = self.meta.read().size;
+        Some((size, matches!(self.kind, NodeKind::File { .. })))
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
@@ -2783,6 +2815,10 @@ impl Inode for RamFsInode {
         Ok(())
     }
 
+    fn has_writable_shared_mappings(&self) -> bool {
+        self.writable_shared_maps.load(Ordering::SeqCst) > 0
+    }
+
     fn try_mmap_shared_attach(&self, writable: bool) -> Result<(), FsError> {
         if let Some(ref seal_lock) = self.memfd_seals {
             let mut guard = seal_lock.lock();
@@ -2794,6 +2830,19 @@ impl Inode for RamFsInode {
                     .writable_shared_maps
                     .checked_add(1)
                     .ok_or(FsError::NoSpace)?;
+            }
+        }
+        if writable {
+            if self
+                .writable_shared_maps
+                .fetch_update(Ordering::SeqCst, Ordering::Acquire, |c| c.checked_add(1))
+                .is_err()
+            {
+                if let Some(ref seal_lock) = self.memfd_seals {
+                    let mut guard = seal_lock.lock();
+                    guard.writable_shared_maps = guard.writable_shared_maps.saturating_sub(1);
+                }
+                return Err(FsError::NoSpace);
             }
         }
         Ok(())
@@ -2810,11 +2859,27 @@ impl Inode for RamFsInode {
                 .checked_add(1)
                 .ok_or(FsError::NoSpace)?;
         }
+        if self
+            .writable_shared_maps
+            .fetch_update(Ordering::SeqCst, Ordering::Acquire, |c| c.checked_add(1))
+            .is_err()
+        {
+            if let Some(ref seal_lock) = self.memfd_seals {
+                let mut guard = seal_lock.lock();
+                guard.writable_shared_maps = guard.writable_shared_maps.saturating_sub(1);
+            }
+            return Err(FsError::NoSpace);
+        }
         Ok(())
     }
 
     fn mmap_shared_detach_with_mode(&self, writable: bool) {
         if writable {
+            let _ =
+                self.writable_shared_maps
+                    .fetch_update(Ordering::SeqCst, Ordering::Acquire, |c| {
+                        Some(c.saturating_sub(1))
+                    });
             if let Some(ref seal_lock) = self.memfd_seals {
                 let mut guard = seal_lock.lock();
                 guard.writable_shared_maps = guard.writable_shared_maps.saturating_sub(1);
@@ -2823,6 +2888,11 @@ impl Inode for RamFsInode {
     }
 
     fn mmap_shared_rollback_writable(&self) {
+        let _ = self
+            .writable_shared_maps
+            .fetch_update(Ordering::SeqCst, Ordering::Acquire, |c| {
+                Some(c.saturating_sub(1))
+            });
         if let Some(ref seal_lock) = self.memfd_seals {
             let mut guard = seal_lock.lock();
             guard.writable_shared_maps = guard.writable_shared_maps.saturating_sub(1);
