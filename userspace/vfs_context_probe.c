@@ -26,6 +26,12 @@
 #ifndef SYS_pivot_root
 #define SYS_pivot_root 155
 #endif
+#ifndef SYS_mount
+#define SYS_mount 165
+#endif
+#ifndef SYS_umount2
+#define SYS_umount2 166
+#endif
 
 struct vctx_open_how {
     uint64_t flags, mode, resolve;
@@ -85,9 +91,9 @@ static void vctx_exit(int code) {
 
 /* Each observer establishes its own cwd/root/namespace before the parent pivots.
  * Pipes make that ordering explicit on both one-CPU and SMP guests. */
-static int vctx_pivot_observe(int which, const char *base, const char *old_leaf,
-                              const char *marker, int ready, int gate) {
-    char expected[256], old_marker[128], byte = 0;
+static int vctx_pivot_observe(int which, const char *base, const char *pivot_mnt,
+                              const char *old_leaf, const char *marker, int ready, int gate) {
+    char expected[256], old_marker[192], byte = 0;
     int setup = 0;
     if (which == 0) setup = chdir("/");
     if (which == 1) setup = chdir(base);
@@ -98,7 +104,7 @@ static int vctx_pivot_observe(int which, const char *base, const char *old_leaf,
     if (setup || read(gate, &byte, 1) != 1 || byte != 'G') return 92;
     close(gate);
     snprintf(expected, sizeof(expected), "/%s%s", old_leaf, base);
-    snprintf(old_marker, sizeof(old_marker), "/sys/%s", marker);
+    snprintf(old_marker, sizeof(old_marker), "%s/%s", pivot_mnt, marker);
     char new_marker[128];
     snprintf(new_marker, sizeof(new_marker), "/%s", marker);
     if (which == 0)
@@ -115,22 +121,31 @@ static int vctx_pivot_observe(int which, const char *base, const char *old_leaf,
 }
 
 static int vctx_pivot_run(const char *base) {
-    char old_leaf[64], marker[64], put_old[128], marker_path[128];
-    char link_path[128], marker_root[96], old_root[96], expected[256], put_back[192];
+    char pivot_mnt[160], child_dir[192], child_mnt[224];
+    char old_leaf[64], marker[64], put_old[224], marker_path[224];
+    char link_path[224], marker_root[96], old_root[96], expected[256], put_back[256];
     pid_t children[4] = {-1, -1, -1, -1};
     int gates[4] = {-1, -1, -1, -1};
     int ready[2] = {-1, -1}, gate[2] = {-1, -1};
     const char *stage = "setup copied namespace";
     int failed = 1, held = -1;
     struct stat before, after;
+    snprintf(pivot_mnt, sizeof(pivot_mnt), "%s/pivot-mnt-%ld", base, (long)getpid());
+    snprintf(child_dir, sizeof(child_dir), "%s/sub", pivot_mnt);
+    snprintf(child_mnt, sizeof(child_mnt), "%s/sub/child", pivot_mnt);
     snprintf(old_leaf, sizeof(old_leaf), "ksa-pivot-old-%ld", (long)getpid());
     snprintf(marker, sizeof(marker), "ksa-pivot-new-%ld", (long)getpid());
-    snprintf(put_old, sizeof(put_old), "/sys/%s", old_leaf);
-    snprintf(marker_path, sizeof(marker_path), "/sys/%s", marker);
+    snprintf(put_old, sizeof(put_old), "%s/%s", pivot_mnt, old_leaf);
+    snprintf(marker_path, sizeof(marker_path), "%s/%s", pivot_mnt, marker);
     snprintf(marker_root, sizeof(marker_root), "/%s", marker);
     snprintf(old_root, sizeof(old_root), "/%s", old_leaf);
-    snprintf(link_path, sizeof(link_path), "/sys/ksa-pivot-link-%ld", (long)getpid());
-    if (syscall(SYS_unshare, CLONE_NEWNS) || mkdir(put_old, 0755) ||
+    snprintf(link_path, sizeof(link_path), "%s/ksa-pivot-link-%ld", pivot_mnt, (long)getpid());
+    if (syscall(SYS_unshare, CLONE_NEWNS) ||
+        mkdir(pivot_mnt, 0755) ||
+        syscall(SYS_mount, "none", pivot_mnt, "tmpfs", 0, NULL) ||
+        mkdir(child_dir, 0755) || mkdir(child_mnt, 0755) ||
+        syscall(SYS_mount, "none", child_mnt, "tmpfs", 0, NULL) ||
+        mkdir(put_old, 0755) ||
         vctx_put(marker_path, 'N', 0644) || symlink(marker_root, link_path) ||
         (held = open("public", O_RDONLY)) < 0 || fstat(held, &before)) goto done;
 
@@ -139,7 +154,7 @@ static int vctx_pivot_run(const char *base) {
     if (syscall(SYS_pivot_root, "jail", "jail/deep") != -1 ||
         errno != EINVAL || !vctx_cwd_is(base)) goto done;
     errno = 0;
-    if (syscall(SYS_pivot_root, "/sys", "/sys") != -1 ||
+    if (syscall(SYS_pivot_root, pivot_mnt, pivot_mnt) != -1 ||
         errno != EINVAL || !vctx_cwd_is(base)) goto done;
 
     stage = "prepare concurrent observers";
@@ -152,7 +167,7 @@ static int vctx_pivot_run(const char *base) {
             close(ready[0]);
             close(gate[1]);
             close(held);
-            vctx_exit(vctx_pivot_observe(which, base, old_leaf, marker, ready[1], gate[0]));
+            vctx_exit(vctx_pivot_observe(which, base, pivot_mnt, old_leaf, marker, ready[1], gate[0]));
         }
         close(ready[1]); ready[1] = -1;
         close(gate[0]); gate[0] = -1;
@@ -163,12 +178,12 @@ static int vctx_pivot_run(const char *base) {
     }
 
     stage = "publish pivot";
-    if (syscall(SYS_pivot_root, "/sys", put_old)) goto done;
+    if (syscall(SYS_pivot_root, pivot_mnt, put_old)) goto done;
     snprintf(expected, sizeof(expected), "/%s%s", old_leaf, base);
     snprintf(link_path, sizeof(link_path), "/ksa-pivot-link-%ld", (long)getpid());
     if (!vctx_cwd_is(expected) || !vctx_read_is(open(marker_root, O_RDONLY), 'N') ||
         !vctx_read_is(open(link_path, O_RDONLY), 'N') ||
-        stat("/fs/cgroup", &after) || !S_ISDIR(after.st_mode) ||
+        stat("/sub/child", &after) || !S_ISDIR(after.st_mode) ||
         fstat(held, &after) || after.st_ino != before.st_ino ||
         after.st_dev != before.st_dev) goto done;
     if (!vctx_read_is(held, 'P')) { held = -1; goto done; }
@@ -193,11 +208,11 @@ static int vctx_pivot_run(const char *base) {
     if (vctx_wait(child)) goto done;
 
     stage = "reverse pivot and inherited current root";
-    snprintf(put_back, sizeof(put_back), "/%s/sys/ksa-put-back-%ld", old_leaf, (long)getpid());
+    snprintf(put_back, sizeof(put_back), "/%s%s/ksa-put-back-%ld", old_leaf, pivot_mnt, (long)getpid());
     if (mkdir(put_back, 0755) || syscall(SYS_pivot_root, old_root, put_back) ||
         !vctx_cwd_is("/") || stat("/musl-test", &after) || chdir(base) ||
         !vctx_cwd_is(base) || !vctx_read_is(open("public", O_RDONLY), 'P')) goto done;
-    snprintf(marker_path, sizeof(marker_path), "/sys/ksa-put-back-%ld/%s", (long)getpid(), marker);
+    snprintf(marker_path, sizeof(marker_path), "%s/ksa-put-back-%ld/%s", pivot_mnt, (long)getpid(), marker);
     if (!vctx_read_is(open(marker_path, O_RDONLY), 'N')) goto done;
     failed = 0;
 done:
@@ -437,15 +452,22 @@ static int vctx_child_checks(const char *base, int which) {
         return 0;
     }
     if (which == 5) {
-        char target[160], link[64];
+        char xdev[160], target[160], link[64];
+        snprintf(xdev, sizeof(xdev), "%s/xdev-%ld", base, (long)getpid());
         snprintf(target, sizeof(target), "%s/public", base);
         snprintf(link, sizeof(link), "ksa-vfs-return-%ld", (long)getpid());
-        if (chdir("/sys") || symlink(target, link)) return 46;
+        if (syscall(SYS_unshare, CLONE_NEWNS) || mkdir(xdev, 0755) ||
+            syscall(SYS_mount, "none", xdev, "tmpfs", 0, NULL) ||
+            chdir(xdev) || symlink(target, link)) return 46;
         errno = 0;
         int fd = vctx_open(link, 0x01);
         if (fd >= 0) { close(fd); return 47; }
         if (errno != EXDEV || !vctx_read_is(open(link, O_RDONLY), 'P')) return 48;
-        return unlink(link) ? 49 : 0;
+        int rc = unlink(link) ? 49 : 0;
+        chdir(base);
+        syscall(SYS_umount2, xdev, 0);
+        rmdir(xdev);
+        return rc;
     }
     return 44;
 }
