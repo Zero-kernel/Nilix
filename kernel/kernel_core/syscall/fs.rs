@@ -1855,6 +1855,39 @@ pub(super) fn sys_writev(fd: i32, iov: *const Iovec, iovcnt: usize) -> SyscallRe
                 is_admin,
             );
         }
+        RwFdLookup::Socket(ResolvedSocketFd::Packet {
+            cap_id,
+            entry,
+            sock,
+            ctx,
+            ..
+        }) => {
+            if !entry.rights.allows(cap::CapRights::WRITE) {
+                return Err(SyscallError::EACCES);
+            }
+            let total_req = iovec_total_len(&iov_array)?;
+            if total_req == 0 || total_req > net::packet_sock::MAX_PACKET_FRAME_BYTES {
+                return Err(SyscallError::EMSGSIZE);
+            }
+            let lsm_ctx = sock.lsm_ctx(Some(cap_id));
+            lsm::hook_net_send(&ctx, &lsm_ctx, total_req).map_err(lsm_error_to_syscall)?;
+            let mut kbuf =
+                mm::AdmittedVec::<u8>::try_zeroed(mm::HeapClass::SocketPayload, total_req)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+            let mut off = 0usize;
+            for iov in iov_array.iter() {
+                if iov.iov_len == 0 {
+                    continue;
+                }
+                validate_user_ptr(iov.iov_base as *const u8, iov.iov_len)?;
+                copy_from_user(
+                    &mut kbuf.as_mut_slice()[off..off + iov.iov_len],
+                    iov.iov_base as *const u8,
+                )?;
+                off += iov.iov_len;
+            }
+            return packet_sock::send_packet_buffer(&sock, kbuf.as_slice(), core::ptr::null(), 0);
+        }
         RwFdLookup::Socket(_)
         | RwFdLookup::EventFd { .. }
         | RwFdLookup::TimerFd { .. }
@@ -1998,6 +2031,7 @@ pub(super) fn fd_is_socket(fd: i32, entry_proc: Option<&ProcessArc>) -> bool {
             obj.as_any().is::<SocketFile>()
                 || obj.as_any().is::<UnixSocketFile>()
                 || obj.as_any().is::<NetlinkSocketFile>()
+                || obj.as_any().is::<PacketSocketFile>()
         })
         .unwrap_or(false)
 }
@@ -3158,6 +3192,10 @@ pub(super) fn sys_ioctl(fd: i32, cmd: u64, arg: u64) -> SyscallResult {
     }
     // Dispatch PTY master/slave ioctls (`TIOCGPTN`, `TIOCSPTLCK`, `TC*`, `TIOC*`).
     if let Some(res) = super::pty_ioctl::try_pty_ioctl(fd, cmd, arg) {
+        return res;
+    }
+    // Dispatch `/dev/net/tun` ioctls (`TUNSETIFF`, `TUNGETIFF`, `TUNSETPERSIST`, `TUNGETFEATURES`).
+    if let Some(res) = super::packet_sock::try_tuntap_ioctl(fd, cmd, arg) {
         return res;
     }
 
@@ -5546,6 +5584,7 @@ pub(super) fn sys_fadvise64_fast_on_cpu(
             if fd_obj.as_any().is::<SocketFile>()
                 || fd_obj.as_any().is::<UnixSocketFile>()
                 || fd_obj.as_any().is::<NetlinkSocketFile>()
+                || fd_obj.as_any().is::<PacketSocketFile>()
             {
                 return Some(Err(SyscallError::ESPIPE));
             }
@@ -5606,6 +5645,7 @@ pub(super) fn sys_readahead_fast_on_cpu(
             if fd_obj.as_any().is::<SocketFile>()
                 || fd_obj.as_any().is::<UnixSocketFile>()
                 || fd_obj.as_any().is::<NetlinkSocketFile>()
+                || fd_obj.as_any().is::<PacketSocketFile>()
                 || fd_obj.as_any().is::<crate::process::ConsoleFile>()
             {
                 return Some(Err(SyscallError::EINVAL));
@@ -6178,6 +6218,7 @@ pub(super) fn sys_fadvise64(fd: i32, _offset: i64, len: i64, advice: i32) -> Sys
             if fd_obj.as_any().is::<SocketFile>()
                 || fd_obj.as_any().is::<UnixSocketFile>()
                 || fd_obj.as_any().is::<NetlinkSocketFile>()
+                || fd_obj.as_any().is::<PacketSocketFile>()
             {
                 return Err(SyscallError::ESPIPE);
             }
@@ -6231,6 +6272,7 @@ pub(super) fn sys_readahead(fd: i32, offset: i64, _count: usize) -> SyscallResul
             if fd_obj.as_any().is::<SocketFile>()
                 || fd_obj.as_any().is::<UnixSocketFile>()
                 || fd_obj.as_any().is::<NetlinkSocketFile>()
+                || fd_obj.as_any().is::<PacketSocketFile>()
                 || fd_obj.as_any().is::<crate::process::ConsoleFile>()
             {
                 return Err(SyscallError::EINVAL);

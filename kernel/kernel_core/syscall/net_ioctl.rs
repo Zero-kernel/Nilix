@@ -327,14 +327,24 @@ pub(super) fn try_socket_ioctl(fd: i32, cmd: u64, arg: u64) -> Option<SyscallRes
         return None;
     }
 
-    // Only intercept if fd is a valid INET/INET6 socket in the caller's namespace.
-    let (cap_id, socket_id, _nonblock) = match socket_handle_from_fd(fd) {
-        Ok(triple) => triple,
-        Err(SyscallError::ENOTSOCK) | Err(SyscallError::EBADF) => return None,
+    // Intercept if fd is a valid INET/INET6, AF_PACKET, or AF_INET SOCK_RAW socket.
+    match socket_handle_from_fd(fd) {
+        Ok((cap_id, socket_id, _nonblock)) => {
+            if let Err(e) = resolve_socket(cap_id, socket_id) {
+                return Some(Err(e));
+            }
+        }
+        Err(SyscallError::ENOTSOCK) => match super::packet_sock::try_packet_handle_from_fd(fd) {
+            Ok(Some((cap_id, packet_id, _))) => {
+                if let Err(e) = super::packet_sock::resolve_packet_socket(cap_id, packet_id) {
+                    return Some(Err(e));
+                }
+            }
+            Ok(None) => return None,
+            Err(e) => return Some(Err(e)),
+        },
+        Err(SyscallError::EBADF) => return None,
         Err(e) => return Some(Err(e)),
-    };
-    if let Err(e) = resolve_socket(cap_id, socket_id) {
-        return Some(Err(e));
     }
 
     Some(handle_net_ioctl(cmd, arg))
@@ -395,19 +405,48 @@ fn handle_net_ioctl(cmd: u64, arg: u64) -> SyscallResult {
                 ifr.ifr_data[2],
                 ifr.ifr_data[3],
             ]);
-            let iface = resolve_iface_by_index(&ns, idx)?;
-            match iface {
-                NetIface::Lo => write_ifname(&mut ifr.ifr_name, "lo"),
-                NetIface::Eth0 => write_ifname(&mut ifr.ifr_name, "eth0"),
+            if let Ok(iface) = resolve_iface_by_index(&ns, idx) {
+                match iface {
+                    NetIface::Lo => write_ifname(&mut ifr.ifr_name, "lo"),
+                    NetIface::Eth0 => write_ifname(&mut ifr.ifr_name, "eth0"),
+                }
+            } else if idx > 0 {
+                let ns_id = ns.id().0;
+                let u_idx = idx as u32;
+                if let Ok(v) = net::veth::lookup_veth_by_index(ns_id, u_idx) {
+                    write_ifname(&mut ifr.ifr_name, v.name.as_str());
+                } else if let Ok(b) = net::bridge::lookup_bridge_by_index(ns_id, u_idx) {
+                    write_ifname(&mut ifr.ifr_name, b.name.as_str());
+                } else if let Ok(t) = net::tuntap::lookup_tuntap_by_index(ns_id, u_idx) {
+                    write_ifname(&mut ifr.ifr_name, t.name.as_str());
+                } else {
+                    return Err(SyscallError::ENODEV);
+                }
+            } else {
+                return Err(SyscallError::ENODEV);
             }
             write_ifreq(arg, &ifr)?;
             Ok(0)
         }
         SIOCGIFINDEX => {
             let mut ifr = read_ifreq(arg)?;
-            let idx = match resolve_iface_by_name(&ns, &ifr.ifr_name)? {
-                NetIface::Lo => IFINDEX_LO as i32,
-                NetIface::Eth0 => IFINDEX_ETH0 as i32,
+            let idx = if let Ok(iface) = resolve_iface_by_name(&ns, &ifr.ifr_name) {
+                match iface {
+                    NetIface::Lo => IFINDEX_LO as i32,
+                    NetIface::Eth0 => IFINDEX_ETH0 as i32,
+                }
+            } else {
+                let name = parse_ifname(&ifr.ifr_name).ok_or(SyscallError::ENODEV)?;
+                let ns_id = ns.id().0;
+                if let Ok(v) = net::veth::lookup_veth_by_name(ns_id, name) {
+                    v.ifindex as i32
+                } else if let Ok(b) = net::bridge::lookup_bridge_by_name(ns_id, name) {
+                    b.ifindex as i32
+                } else if let Ok(t) = net::tuntap::lookup_tuntap_by_name(ns_id, name) {
+                    t.ifindex as i32
+                } else {
+                    return Err(SyscallError::ENODEV);
+                }
             };
             ifr.ifr_data[0..4].copy_from_slice(&idx.to_ne_bytes());
             write_ifreq(arg, &ifr)?;
@@ -415,9 +454,23 @@ fn handle_net_ioctl(cmd: u64, arg: u64) -> SyscallResult {
         }
         SIOCGIFFLAGS => {
             let mut ifr = read_ifreq(arg)?;
-            let flags: u16 = match resolve_iface_by_name(&ns, &ifr.ifr_name)? {
-                NetIface::Lo => IFF_UP | IFF_LOOPBACK | IFF_RUNNING,
-                NetIface::Eth0 => ns.eth0_flags(),
+            let flags: u16 = if let Ok(iface) = resolve_iface_by_name(&ns, &ifr.ifr_name) {
+                match iface {
+                    NetIface::Lo => IFF_UP | IFF_LOOPBACK | IFF_RUNNING,
+                    NetIface::Eth0 => ns.eth0_flags(),
+                }
+            } else {
+                let name = parse_ifname(&ifr.ifr_name).ok_or(SyscallError::ENODEV)?;
+                let ns_id = ns.id().0;
+                if let Ok(v) = net::veth::lookup_veth_by_name(ns_id, name) {
+                    v.flags
+                } else if let Ok(b) = net::bridge::lookup_bridge_by_name(ns_id, name) {
+                    b.flags
+                } else if let Ok(t) = net::tuntap::lookup_tuntap_by_name(ns_id, name) {
+                    t.flags
+                } else {
+                    return Err(SyscallError::ENODEV);
+                }
             };
             ifr.ifr_data[0..2].copy_from_slice(&flags.to_ne_bytes());
             write_ifreq(arg, &ifr)?;
@@ -443,12 +496,37 @@ fn handle_net_ioctl(cmd: u64, arg: u64) -> SyscallResult {
         }
         SIOCGIFADDR => {
             let mut ifr = read_ifreq(arg)?;
-            let ip = match resolve_iface_by_name(&ns, &ifr.ifr_name)? {
-                NetIface::Lo => [127, 0, 0, 1],
-                NetIface::Eth0 => ns_eth0_config(&ns)
+            let ip = match resolve_iface_by_name(&ns, &ifr.ifr_name) {
+                Ok(NetIface::Lo) => [127, 0, 0, 1],
+                Ok(NetIface::Eth0) => ns_eth0_config(&ns)
                     .ok_or(SyscallError::EADDRNOTAVAIL)?
                     .our_ip
                     .octets(),
+                Err(_) => {
+                    let name = parse_ifname(&ifr.ifr_name).ok_or(SyscallError::ENODEV)?;
+                    let ns_id = ns.id().0;
+                    if let Ok(snap) = net::veth::lookup_veth_by_name(ns_id, name) {
+                        snap.addrs
+                            .first()
+                            .ok_or(SyscallError::EADDRNOTAVAIL)?
+                            .addr
+                            .octets()
+                    } else if let Ok(snap) = net::bridge::lookup_bridge_by_name(ns_id, name) {
+                        snap.addrs
+                            .first()
+                            .ok_or(SyscallError::EADDRNOTAVAIL)?
+                            .addr
+                            .octets()
+                    } else if let Ok(snap) = net::tuntap::lookup_tuntap_by_name(ns_id, name) {
+                        snap.addrs
+                            .first()
+                            .ok_or(SyscallError::EADDRNOTAVAIL)?
+                            .addr
+                            .octets()
+                    } else {
+                        return Err(SyscallError::ENODEV);
+                    }
+                }
             };
             ifr.ifr_data[0..16].copy_from_slice(&encode_sockaddr_in_bytes(ip, 0));
             write_ifreq(arg, &ifr)?;
@@ -520,9 +598,22 @@ fn handle_net_ioctl(cmd: u64, arg: u64) -> SyscallResult {
         }
         SIOCGIFMTU => {
             let mut ifr = read_ifreq(arg)?;
-            let mtu = match resolve_iface_by_name(&ns, &ifr.ifr_name)? {
-                NetIface::Lo => ns.lo_mtu() as i32,
-                NetIface::Eth0 => ns.eth0_mtu() as i32,
+            let mtu = match resolve_iface_by_name(&ns, &ifr.ifr_name) {
+                Ok(NetIface::Lo) => ns.lo_mtu() as i32,
+                Ok(NetIface::Eth0) => ns.eth0_mtu() as i32,
+                Err(_) => {
+                    let name = parse_ifname(&ifr.ifr_name).ok_or(SyscallError::ENODEV)?;
+                    let ns_id = ns.id().0;
+                    if let Ok(snap) = net::veth::lookup_veth_by_name(ns_id, name) {
+                        snap.mtu as i32
+                    } else if let Ok(snap) = net::bridge::lookup_bridge_by_name(ns_id, name) {
+                        snap.mtu as i32
+                    } else if let Ok(snap) = net::tuntap::lookup_tuntap_by_name(ns_id, name) {
+                        snap.mtu as i32
+                    } else {
+                        return Err(SyscallError::ENODEV);
+                    }
+                }
             };
             ifr.ifr_data[0..4].copy_from_slice(&mtu.to_ne_bytes());
             write_ifreq(arg, &ifr)?;
@@ -550,11 +641,29 @@ fn handle_net_ioctl(cmd: u64, arg: u64) -> SyscallResult {
         }
         SIOCGIFHWADDR => {
             let mut ifr = read_ifreq(arg)?;
-            let (family, mac) = match resolve_iface_by_name(&ns, &ifr.ifr_name)? {
-                NetIface::Lo => (ARPHRD_LOOPBACK, [0u8; 6]),
-                NetIface::Eth0 => {
+            let (family, mac) = match resolve_iface_by_name(&ns, &ifr.ifr_name) {
+                Ok(NetIface::Lo) => (ARPHRD_LOOPBACK, [0u8; 6]),
+                Ok(NetIface::Eth0) => {
                     let cfg = ns_eth0_config(&ns).ok_or(SyscallError::ENODEV)?;
                     (ARPHRD_ETHER, cfg.our_mac.0)
+                }
+                Err(_) => {
+                    let name = parse_ifname(&ifr.ifr_name).ok_or(SyscallError::ENODEV)?;
+                    let ns_id = ns.id().0;
+                    if let Ok(snap) = net::veth::lookup_veth_by_name(ns_id, name) {
+                        (ARPHRD_ETHER, snap.mac.0)
+                    } else if let Ok(snap) = net::bridge::lookup_bridge_by_name(ns_id, name) {
+                        (ARPHRD_ETHER, snap.mac.0)
+                    } else if let Ok(snap) = net::tuntap::lookup_tuntap_by_name(ns_id, name) {
+                        match snap.mode {
+                            net::tuntap::TunTapMode::Tap => (ARPHRD_ETHER, snap.mac.0),
+                            net::tuntap::TunTapMode::Tun => {
+                                (net::packet_sock::ARPHRD_NONE, [0u8; 6])
+                            }
+                        }
+                    } else {
+                        return Err(SyscallError::ENODEV);
+                    }
                 }
             };
             ifr.ifr_data.fill(0);

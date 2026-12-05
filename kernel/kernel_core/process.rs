@@ -738,6 +738,13 @@ pub trait FileOps: Send + Sync {
         None
     }
 
+    /// Returns a cloned `/dev/net/tun` endpoint handle if this descriptor refers
+    /// to an open `/dev/net/tun` file (caller MUST drop the returned handle
+    /// strictly outside the `Process` lock).
+    fn tuntap_endpoint(&self) -> Option<crate::tuntap::TunTapEndpoint> {
+        None
+    }
+
     /// (`SCM_RIGHTS`): clone this descriptor for cross-process transfer with
     /// an unbound (`None`) capability slot so the receiving process can mint and
     /// attach its own `CapId` via [`FileOps::set_cap_id`].
@@ -15959,6 +15966,7 @@ pub const CAP_SETGID: u32 = 6;
 pub const CAP_SETUID: u32 = 7;
 pub const CAP_SETPCAP: u32 = 8;
 pub const CAP_NET_ADMIN: u32 = 12;
+pub const CAP_NET_RAW: u32 = 13;
 pub const CAP_IPC_LOCK: u32 = 14;
 pub const CAP_SYS_ADMIN: u32 = 21;
 pub const CAP_LAST_CAP: u32 = 40;

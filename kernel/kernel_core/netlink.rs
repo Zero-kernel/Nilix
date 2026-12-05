@@ -65,6 +65,7 @@ pub const NLM_F_CREATE: u16 = 0x0400;
 pub const RTM_NEWLINK: u16 = 16;
 pub const RTM_DELLINK: u16 = 17;
 pub const RTM_GETLINK: u16 = 18;
+pub const RTM_SETLINK: u16 = 19;
 pub const RTM_NEWADDR: u16 = 20;
 pub const RTM_DELADDR: u16 = 21;
 pub const RTM_GETADDR: u16 = 22;
@@ -78,6 +79,7 @@ pub const IFLA_BROADCAST: u16 = 2;
 pub const IFLA_IFNAME: u16 = 3;
 pub const IFLA_MTU: u16 = 4;
 pub const IFLA_LINK: u16 = 5;
+pub const IFLA_MASTER: u16 = 10;
 pub const IFLA_LINKINFO: u16 = 18;
 pub const IFLA_NET_NS_PID: u16 = 19;
 pub const IFLA_NET_NS_FD: u16 = 28;
@@ -110,6 +112,7 @@ pub const NLA_TYPE_MASK: u16 = 0x3fff;
 /// ARP hardware types (`<linux/if_arp.h>`).
 pub const ARPHRD_ETHER: u16 = 1;
 pub const ARPHRD_LOOPBACK: u16 = 772;
+pub const ARPHRD_NONE: u16 = 0xFFFE;
 
 /// Routing table / protocol / scope / type constants (`<linux/rtnetlink.h>`).
 pub const RT_TABLE_MAIN: u8 = 254;
@@ -715,6 +718,59 @@ fn build_nlmsg_error(
     Ok(b.into_vec())
 }
 
+fn map_bridge_err(err: net::bridge::BridgeError) -> SyscallError {
+    match err {
+        net::bridge::BridgeError::InvalidName
+        | net::bridge::BridgeError::InvalidAddress
+        | net::bridge::BridgeError::InvalidPrefix
+        | net::bridge::BridgeError::InvalidMtu
+        | net::bridge::BridgeError::InvalidPort => SyscallError::EINVAL,
+        net::bridge::BridgeError::NameExists | net::bridge::BridgeError::AddrExists => {
+            SyscallError::EEXIST
+        }
+        net::bridge::BridgeError::AlreadyEnslaved => SyscallError::EBUSY,
+        net::bridge::BridgeError::NotFound => SyscallError::ENODEV,
+        net::bridge::BridgeError::TableFull | net::bridge::BridgeError::NoMemory => {
+            SyscallError::ENOMEM
+        }
+    }
+}
+
+fn map_tuntap_err(err: net::tuntap::TunTapError) -> SyscallError {
+    match err {
+        net::tuntap::TunTapError::InvalidName
+        | net::tuntap::TunTapError::InvalidFlags
+        | net::tuntap::TunTapError::InvalidAddress
+        | net::tuntap::TunTapError::InvalidPrefix
+        | net::tuntap::TunTapError::InvalidMtu
+        | net::tuntap::TunTapError::InvalidPacket => SyscallError::EINVAL,
+        net::tuntap::TunTapError::NameExists | net::tuntap::TunTapError::AddrExists => {
+            SyscallError::EEXIST
+        }
+        net::tuntap::TunTapError::Busy => SyscallError::EBUSY,
+        net::tuntap::TunTapError::NotFound => SyscallError::ENODEV,
+        net::tuntap::TunTapError::WouldBlock => SyscallError::EAGAIN,
+        net::tuntap::TunTapError::LinkDown => SyscallError::ENETDOWN,
+        net::tuntap::TunTapError::TableFull | net::tuntap::TunTapError::NoMemory => {
+            SyscallError::ENOMEM
+        }
+    }
+}
+
+fn lookup_virtual_ifindex_by_name(ns_id: u64, name: &str) -> Result<u32, SyscallError> {
+    if let Ok(v) = net::veth::lookup_veth_by_name(ns_id, name) {
+        return Ok(v.ifindex);
+    }
+    if let Ok(b) = net::bridge::lookup_bridge_by_name(ns_id, name) {
+        return Ok(b.ifindex);
+    }
+    if let Ok(t) = net::tuntap::lookup_tuntap_by_name(ns_id, name) {
+        return Ok(t.ifindex);
+    }
+    Err(SyscallError::ENODEV)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn append_ifinfomsg(
     b: &mut NlMsgBuilder,
     flags: u16,
@@ -728,6 +784,8 @@ fn append_ifinfomsg(
     mac: [u8; 6],
     broadcast: [u8; 6],
     veth_peer_ifindex: Option<u32>,
+    link_kind: Option<&str>,
+    master_ifindex: Option<u32>,
 ) -> Result<(), SyscallError> {
     let start = b.begin_msg(RTM_NEWLINK, flags, seq, port_id)?;
     // struct ifinfomsg (16 bytes)
@@ -742,8 +800,13 @@ fn append_ifinfomsg(
     b.put_attr(IFLA_BROADCAST, &broadcast)?;
     if let Some(peer_idx) = veth_peer_ifindex {
         b.put_attr_u32(IFLA_LINK, peer_idx)?;
+    }
+    if let Some(master_idx) = master_ifindex {
+        b.put_attr_u32(IFLA_MASTER, master_idx)?;
+    }
+    if let Some(kind) = link_kind {
         let li_start = b.begin_nested(IFLA_LINKINFO)?;
-        b.put_attr_strz(IFLA_INFO_KIND, "veth")?;
+        b.put_attr_strz(IFLA_INFO_KIND, kind)?;
         b.finish_nested(li_start)?;
     }
     b.finish_msg(start)
@@ -991,7 +1054,7 @@ pub fn handle_netlink_send(
 
         let res = match hdr.nlmsg_type {
             RTM_GETLINK => handle_rtm_getlink(sock, &hdr, body, port_id),
-            RTM_NEWLINK => require_net_admin(is_admin)
+            RTM_NEWLINK | RTM_SETLINK => require_net_admin(is_admin)
                 .and_then(|()| handle_rtm_newlink(sock, &hdr, body, port_id)),
             RTM_DELLINK => require_net_admin(is_admin)
                 .and_then(|()| handle_rtm_dellink(sock, &hdr, body, port_id)),
@@ -1070,6 +1133,8 @@ fn handle_rtm_getlink(
             [0u8; 6],
             [0u8; 6],
             None,
+            None,
+            None,
         )?;
         matched_any = true;
     }
@@ -1090,6 +1155,8 @@ fn handle_rtm_getlink(
                 cfg.our_mac.0,
                 [0xff; 6],
                 None,
+                None,
+                None,
             )?;
             matched_any = true;
         }
@@ -1101,6 +1168,7 @@ fn handle_rtm_getlink(
         if is_dump || matches_single(link.ifindex, link.name.as_str()) {
             // Only emit IFLA_LINK when the peer lives in the same namespace.
             let same_ns_peer = (link.peer_ns_id == ns_id).then_some(link.peer_ifindex);
+            let master = net::bridge::bridge_master_of(ns_id, link.ifindex);
             append_ifinfomsg(
                 &mut b,
                 msg_flags,
@@ -1114,6 +1182,61 @@ fn handle_rtm_getlink(
                 link.mac.0,
                 [0xff; 6],
                 same_ns_peer,
+                Some("veth"),
+                master,
+            )?;
+            matched_any = true;
+        }
+    }
+
+    // 4. All Layer-2 `bridge` interfaces owned by this namespace
+    let bridges = net::bridge::list_bridges(ns_id).map_err(map_bridge_err)?;
+    for br in bridges {
+        if is_dump || matches_single(br.ifindex, br.name.as_str()) {
+            append_ifinfomsg(
+                &mut b,
+                msg_flags,
+                hdr.nlmsg_seq,
+                port_id,
+                ARPHRD_ETHER,
+                br.ifindex as i32,
+                br.flags as u32,
+                br.name.as_str(),
+                br.mtu,
+                br.mac.0,
+                [0xff; 6],
+                None,
+                Some("bridge"),
+                None,
+            )?;
+            matched_any = true;
+        }
+    }
+
+    // 5. All `tun`/`tap` interfaces owned by this namespace
+    let tuntaps = net::tuntap::list_tuntap_links(ns_id).map_err(map_tuntap_err)?;
+    for dev in tuntaps {
+        if is_dump || matches_single(dev.ifindex, dev.name.as_str()) {
+            let (hatype, kind, bcast) = match dev.mode {
+                net::tuntap::TunTapMode::Tun => (ARPHRD_NONE, "tun", [0u8; 6]),
+                net::tuntap::TunTapMode::Tap => (ARPHRD_ETHER, "tun", [0xff; 6]),
+            };
+            let master = net::bridge::bridge_master_of(ns_id, dev.ifindex);
+            append_ifinfomsg(
+                &mut b,
+                msg_flags,
+                hdr.nlmsg_seq,
+                port_id,
+                hatype,
+                dev.ifindex as i32,
+                dev.flags as u32,
+                dev.name.as_str(),
+                dev.mtu,
+                dev.mac.0,
+                bcast,
+                None,
+                Some(kind),
+                master,
             )?;
             matched_any = true;
         }
@@ -1146,6 +1269,7 @@ fn handle_rtm_newlink(
 
     let mut ifname: Option<&str> = None;
     let mut mtu: Option<u32> = None;
+    let mut master_ifindex: Option<u32> = None;
     let mut ns_fd: Option<i32> = None;
     let mut ns_pid: Option<u32> = None;
     let mut info_kind: Option<&str> = None;
@@ -1156,6 +1280,7 @@ fn handle_rtm_newlink(
         match ty {
             IFLA_IFNAME => ifname = Some(parse_nla_str(val)?),
             IFLA_MTU => mtu = Some(parse_nla_u32(val)?),
+            IFLA_MASTER => master_ifindex = Some(parse_nla_u32(val)?),
             IFLA_NET_NS_FD => ns_fd = Some(parse_nla_i32(val)?),
             IFLA_NET_NS_PID => ns_pid = Some(parse_nla_u32(val)?),
             IFLA_LINKINFO => {
@@ -1182,7 +1307,46 @@ fn handle_rtm_newlink(
     let ns = &sock.net_ns;
     let ns_id = ns.id().0;
 
-    if (hdr.nlmsg_flags & NLM_F_CREATE) != 0 {
+    if (hdr.nlmsg_flags & NLM_F_CREATE) != 0 && hdr.nlmsg_type == RTM_NEWLINK {
+        if info_kind == Some("bridge") {
+            if let Some(m) = mtu {
+                if !(net::MIN_ETH_MTU..=net::MAX_ETH_MTU).contains(&m) {
+                    return Err(SyscallError::EINVAL);
+                }
+            }
+            let target_ns = resolve_target_net_ns(ns_fd, ns_pid)?.unwrap_or_else(|| Arc::clone(ns));
+            check_lsm_device_move(0, ns_id, target_ns.id().0)?;
+            let br_name = ifname.ok_or(SyscallError::EINVAL)?;
+            let br_idx =
+                net::bridge::create_bridge(target_ns.id().0, br_name).map_err(map_bridge_err)?;
+            let apply_res: Result<(), SyscallError> = (|| {
+                if let Some(m) = mtu {
+                    net::bridge::set_bridge_mtu(target_ns.id().0, br_idx, m)
+                        .map_err(map_bridge_err)?;
+                }
+                if (ifi_change & (net::IFF_UP as u32)) != 0
+                    || (ifi_flags & (net::IFF_UP as u32)) != 0
+                {
+                    net::bridge::set_bridge_flags(
+                        target_ns.id().0,
+                        br_idx,
+                        ifi_flags as u16,
+                        (ifi_change | ifi_flags) as u16,
+                    )
+                    .map_err(map_bridge_err)?;
+                }
+                Ok(())
+            })();
+            if let Err(err) = apply_res {
+                let _ = net::bridge::delete_bridge(target_ns.id().0, br_idx);
+                return Err(err);
+            }
+            if (hdr.nlmsg_flags & NLM_F_ACK) != 0 {
+                let ack = build_nlmsg_error(hdr, 0, port_id)?;
+                sock.enqueue_response(ack)?;
+            }
+            return Ok(());
+        }
         if info_kind != Some("veth") {
             return Err(SyscallError::EOPNOTSUPP);
         }
@@ -1301,7 +1465,7 @@ fn handle_rtm_newlink(
         return Ok(());
     }
 
-    // Modifying an existing link (`up`/`down`, `mtu`, or `netns` move).
+    // Modifying an existing link (`up`/`down`, `mtu`, `master`, or `netns` move).
     let target_ifindex: u32 = if ifi_index > 0 {
         ifi_index as u32
     } else if let Some(name) = ifname {
@@ -1310,15 +1474,13 @@ fn handle_rtm_newlink(
         } else if name == "eth0" {
             net::IFINDEX_ETH0
         } else {
-            net::veth::lookup_veth_by_name(ns_id, name)
-                .map_err(map_veth_err)?
-                .ifindex
+            lookup_virtual_ifindex_by_name(ns_id, name)?
         }
     } else {
         return Err(SyscallError::EINVAL);
     };
 
-    if target_ifindex >= net::veth::IFINDEX_VETH_BASE {
+    if net::veth::is_veth_ifindex(target_ifindex) {
         // Validate MTU upfront before moving the device across namespaces.
         if let Some(m) = mtu {
             if !(net::MIN_ETH_MTU..=net::MAX_ETH_MTU).contains(&m) {
@@ -1336,6 +1498,16 @@ fn handle_rtm_newlink(
                 active_ns = target_ns;
             }
         }
+        // Verify ownership in `active_ns` BEFORE applying master/MTU/flag mutations.
+        net::veth::lookup_veth_by_index(active_ns.id().0, target_ifindex).map_err(map_veth_err)?;
+        if let Some(master_idx) = master_ifindex {
+            if master_idx == 0 {
+                net::bridge::detach_bridge_port_in_ns(active_ns.id().0, target_ifindex);
+            } else {
+                net::bridge::add_bridge_port(active_ns.id().0, master_idx, target_ifindex)
+                    .map_err(map_bridge_err)?;
+            }
+        }
         if let Some(m) = mtu {
             net::veth::set_veth_mtu(active_ns.id().0, target_ifindex, m).map_err(map_veth_err)?;
         }
@@ -1347,6 +1519,48 @@ fn handle_rtm_newlink(
                 ifi_change as u16,
             )
             .map_err(map_veth_err)?;
+        }
+    } else if net::bridge::is_bridge_ifindex(target_ifindex) {
+        if ns_fd.is_some() || ns_pid.is_some() || master_ifindex.is_some() {
+            return Err(SyscallError::EOPNOTSUPP);
+        }
+        if let Some(m) = mtu {
+            net::bridge::set_bridge_mtu(ns_id, target_ifindex, m).map_err(map_bridge_err)?;
+        }
+        if ifi_change != 0 {
+            net::bridge::set_bridge_flags(
+                ns_id,
+                target_ifindex,
+                ifi_flags as u16,
+                ifi_change as u16,
+            )
+            .map_err(map_bridge_err)?;
+        }
+    } else if net::tuntap::is_tuntap_ifindex(target_ifindex) {
+        if ns_fd.is_some() || ns_pid.is_some() {
+            return Err(SyscallError::EOPNOTSUPP);
+        }
+        // Verify ownership in `ns_id` BEFORE applying master/MTU/flag mutations.
+        net::tuntap::lookup_tuntap_by_index(ns_id, target_ifindex).map_err(map_tuntap_err)?;
+        if let Some(master_idx) = master_ifindex {
+            if master_idx == 0 {
+                net::bridge::detach_bridge_port_in_ns(ns_id, target_ifindex);
+            } else {
+                net::bridge::add_bridge_port(ns_id, master_idx, target_ifindex)
+                    .map_err(map_bridge_err)?;
+            }
+        }
+        if let Some(m) = mtu {
+            net::tuntap::set_tuntap_mtu(ns_id, target_ifindex, m).map_err(map_tuntap_err)?;
+        }
+        if ifi_change != 0 {
+            net::tuntap::set_tuntap_flags(
+                ns_id,
+                target_ifindex,
+                ifi_flags as u16,
+                ifi_change as u16,
+            )
+            .map_err(map_tuntap_err)?;
         }
     } else if target_ifindex == net::IFINDEX_ETH0 {
         if effective_net_config(ns).is_none() {
@@ -1406,23 +1620,24 @@ fn handle_rtm_dellink(
     let target_ifindex: u32 = if ifi_index > 0 {
         ifi_index as u32
     } else if let Some(name) = ifname {
-        net::veth::lookup_veth_by_name(ns_id, name)
-            .map_err(map_veth_err)?
-            .ifindex
+        lookup_virtual_ifindex_by_name(ns_id, name)?
     } else {
         return Err(SyscallError::EINVAL);
     };
 
-    if target_ifindex < net::veth::IFINDEX_VETH_BASE {
+    if net::veth::is_veth_ifindex(target_ifindex) {
+        let deleted = net::veth::delete_veth_link(ns_id, target_ifindex).map_err(map_veth_err)?;
+        sock.net_ns.remove_routes_for_ifindex(deleted.local_ifindex);
+        if deleted.peer_ns_id == ns_id {
+            sock.net_ns.remove_routes_for_ifindex(deleted.peer_ifindex);
+        } else if let Some(peer_ns) = lookup_net_ns(deleted.peer_ns_id) {
+            peer_ns.remove_routes_for_ifindex(deleted.peer_ifindex);
+        }
+    } else if net::bridge::is_bridge_ifindex(target_ifindex) {
+        net::bridge::delete_bridge(ns_id, target_ifindex).map_err(map_bridge_err)?;
+        sock.net_ns.remove_routes_for_ifindex(target_ifindex);
+    } else {
         return Err(SyscallError::EOPNOTSUPP);
-    }
-
-    let deleted = net::veth::delete_veth_link(ns_id, target_ifindex).map_err(map_veth_err)?;
-    sock.net_ns.remove_routes_for_ifindex(deleted.local_ifindex);
-    if deleted.peer_ns_id == ns_id {
-        sock.net_ns.remove_routes_for_ifindex(deleted.peer_ifindex);
-    } else if let Some(peer_ns) = lookup_net_ns(deleted.peer_ns_id) {
-        peer_ns.remove_routes_for_ifindex(deleted.peer_ifindex);
     }
 
     if (hdr.nlmsg_flags & NLM_F_ACK) != 0 {
@@ -1496,6 +1711,44 @@ fn handle_rtm_getaddr(
                 )?;
             }
         }
+        let bridges = net::bridge::list_bridges(ns_id).map_err(map_bridge_err)?;
+        for br in bridges {
+            if filter_index != 0 && filter_index != br.ifindex {
+                continue;
+            }
+            for a in &br.addrs {
+                append_ifaddrmsg(
+                    &mut b,
+                    NLM_F_MULTI,
+                    hdr.nlmsg_seq,
+                    port_id,
+                    br.ifindex,
+                    a.addr,
+                    a.prefix_len,
+                    RT_SCOPE_UNIVERSE,
+                    br.name.as_str(),
+                )?;
+            }
+        }
+        let tuntaps = net::tuntap::list_tuntap_links(ns_id).map_err(map_tuntap_err)?;
+        for dev in tuntaps {
+            if filter_index != 0 && filter_index != dev.ifindex {
+                continue;
+            }
+            for a in &dev.addrs {
+                append_ifaddrmsg(
+                    &mut b,
+                    NLM_F_MULTI,
+                    hdr.nlmsg_seq,
+                    port_id,
+                    dev.ifindex,
+                    a.addr,
+                    a.prefix_len,
+                    RT_SCOPE_UNIVERSE,
+                    dev.name.as_str(),
+                )?;
+            }
+        }
     }
     append_nlmsg_done(&mut b, hdr.nlmsg_seq, port_id)?;
     sock.enqueue_response(b.into_vec())?;
@@ -1530,8 +1783,14 @@ fn handle_rtm_newaddr(
     let ip = local_ip.or(addr_ip).ok_or(SyscallError::EINVAL)?;
     let ns_id = sock.net_ns.id().0;
 
-    if ifindex >= net::veth::IFINDEX_VETH_BASE {
-        net::veth::add_veth_ipv4(ns_id, ifindex, ip, prefix_len).map_err(map_veth_err)?;
+    if net::is_virtual_ifindex(ifindex) {
+        if net::veth::is_veth_ifindex(ifindex) {
+            net::veth::add_veth_ipv4(ns_id, ifindex, ip, prefix_len).map_err(map_veth_err)?;
+        } else if net::bridge::is_bridge_ifindex(ifindex) {
+            net::bridge::add_bridge_ipv4(ns_id, ifindex, ip, prefix_len).map_err(map_bridge_err)?;
+        } else {
+            net::tuntap::add_tuntap_ipv4(ns_id, ifindex, ip, prefix_len).map_err(map_tuntap_err)?;
+        }
         // Automatically install the connected subnet route (matching Linux `inet_insert_ifa`).
         let connected = net::Ipv4RouteEntry {
             dst: net::mask_v4_prefix(ip, prefix_len),
@@ -1544,7 +1803,13 @@ fn handle_rtm_newaddr(
         match sock.net_ns.add_v4_route(connected) {
             Ok(()) | Err(net::RouteError::Exists) => {}
             Err(e) => {
-                let _ = net::veth::del_veth_ipv4(ns_id, ifindex, ip, prefix_len);
+                if net::veth::is_veth_ifindex(ifindex) {
+                    let _ = net::veth::del_veth_ipv4(ns_id, ifindex, ip, prefix_len);
+                } else if net::bridge::is_bridge_ifindex(ifindex) {
+                    let _ = net::bridge::del_bridge_ipv4(ns_id, ifindex, ip, prefix_len);
+                } else {
+                    let _ = net::tuntap::del_tuntap_ipv4(ns_id, ifindex, ip, prefix_len);
+                }
                 return Err(map_route_err(e));
             }
         }
@@ -1587,16 +1852,39 @@ fn handle_rtm_deladdr(
     let ip = local_ip.or(addr_ip).ok_or(SyscallError::EINVAL)?;
     let ns_id = sock.net_ns.id().0;
 
-    if ifindex >= net::veth::IFINDEX_VETH_BASE {
-        net::veth::del_veth_ipv4(ns_id, ifindex, ip, prefix_len).map_err(map_veth_err)?;
+    if net::is_virtual_ifindex(ifindex) {
         let subnet = net::mask_v4_prefix(ip, prefix_len);
-        let still_has_subnet = net::veth::lookup_veth_by_index(ns_id, ifindex)
-            .map(|link| {
-                link.addrs.iter().any(|a| {
-                    a.prefix_len == prefix_len && net::mask_v4_prefix(a.addr, prefix_len) == subnet
+        let still_has_subnet = if net::veth::is_veth_ifindex(ifindex) {
+            net::veth::del_veth_ipv4(ns_id, ifindex, ip, prefix_len).map_err(map_veth_err)?;
+            net::veth::lookup_veth_by_index(ns_id, ifindex)
+                .map(|link| {
+                    link.addrs.iter().any(|a| {
+                        a.prefix_len == prefix_len
+                            && net::mask_v4_prefix(a.addr, prefix_len) == subnet
+                    })
                 })
-            })
-            .unwrap_or(false);
+                .unwrap_or(false)
+        } else if net::bridge::is_bridge_ifindex(ifindex) {
+            net::bridge::del_bridge_ipv4(ns_id, ifindex, ip, prefix_len).map_err(map_bridge_err)?;
+            net::bridge::lookup_bridge_by_index(ns_id, ifindex)
+                .map(|br| {
+                    br.addrs.iter().any(|a| {
+                        a.prefix_len == prefix_len
+                            && net::mask_v4_prefix(a.addr, prefix_len) == subnet
+                    })
+                })
+                .unwrap_or(false)
+        } else {
+            net::tuntap::del_tuntap_ipv4(ns_id, ifindex, ip, prefix_len).map_err(map_tuntap_err)?;
+            net::tuntap::lookup_tuntap_by_index(ns_id, ifindex)
+                .map(|dev| {
+                    dev.addrs.iter().any(|a| {
+                        a.prefix_len == prefix_len
+                            && net::mask_v4_prefix(a.addr, prefix_len) == subnet
+                    })
+                })
+                .unwrap_or(false)
+        };
         if !still_has_subnet {
             let _ = sock
                 .net_ns
@@ -1685,8 +1973,12 @@ fn handle_rtm_newroute(
         if effective_net_config(ns).is_none() {
             return Err(SyscallError::ENODEV);
         }
-    } else if oif >= net::veth::IFINDEX_VETH_BASE {
+    } else if net::veth::is_veth_ifindex(oif) {
         net::veth::lookup_veth_by_index(ns_id, oif).map_err(map_veth_err)?;
+    } else if net::bridge::is_bridge_ifindex(oif) {
+        net::bridge::lookup_bridge_by_index(ns_id, oif).map_err(map_bridge_err)?;
+    } else if net::tuntap::is_tuntap_ifindex(oif) {
+        net::tuntap::lookup_tuntap_by_index(ns_id, oif).map_err(map_tuntap_err)?;
     } else if oif != net::IFINDEX_LO {
         return Err(SyscallError::ENODEV);
     }

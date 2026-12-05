@@ -1183,6 +1183,14 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     // Phase D: Network Layer
     klog_always!("[7.54/8] Initializing Network Layer...");
     net::tcp::register_weak_isn_audit_hook(audit_weak_isn_observation);
+    net::tuntap::register_tuntap_wake_hook(|dev_id| {
+        kernel_core::wait_key::notify_wait_key(kernel_core::wait_key::WaitKey::TunTap(dev_id));
+    });
+    net::packet_sock::register_packet_wake_hook(|sock_id| {
+        kernel_core::wait_key::notify_wait_key(kernel_core::wait_key::WaitKey::PacketSocket(
+            sock_id,
+        ));
+    });
     let net_devices = net::init(iommu_required);
     if net_devices == 0 {
         klog_always!("      ! No network devices detected");

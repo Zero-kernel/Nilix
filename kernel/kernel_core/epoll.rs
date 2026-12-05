@@ -128,6 +128,15 @@ pub enum EpollTarget {
     NetlinkSocket {
         netlink_id: u64,
     },
+    PacketSocket {
+        packet_id: u64,
+        caller_ns_id: cap::NamespaceId,
+    },
+    TunTap {
+        dev_id: u64,
+        ns_id: u64,
+        ifindex: u32,
+    },
     Epoll {
         epoll_id: u64,
     },
@@ -267,6 +276,17 @@ pub fn probe_epoll_target(target: &EpollTarget, depth_remaining: usize) -> u32 {
                     })
                 }
             }
+        }
+        EpollTarget::PacketSocket {
+            packet_id,
+            caller_ns_id,
+        } => match crate::packet_sock::get_packet_socket(*packet_id) {
+            None => EPOLLIN | EPOLLERR | EPOLLHUP,
+            Some(s) if s.net_ns_id() != *caller_ns_id => EPOLLIN | EPOLLERR | EPOLLHUP,
+            Some(s) => poll_status_to_epoll_bits(&s.poll_readiness()),
+        },
+        EpollTarget::TunTap { ns_id, ifindex, .. } => {
+            poll_status_to_epoll_bits(&crate::tuntap::poll_status_for_ifindex(*ns_id, *ifindex))
         }
         EpollTarget::Pty { pty_gen, is_master } => {
             poll_status_to_epoll_bits(&crate::pty::poll_status_by_generation(*pty_gen, *is_master))
