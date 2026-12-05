@@ -158,6 +158,37 @@ fn classify_epoll_target_from_files(
                 _ => Err(SyscallError::EBADF),
             })
             .map_err(cap_error_to_syscall)?,
+        crate::poll::PollArm::PacketSocket { cap_id, packet_id } => cap_table
+            .with_entry(cap_id, |entry| match &entry.object {
+                cap::CapObject::PacketSocket(ref h) if h.socket_id == packet_id => Ok((
+                    owner_tgid,
+                    WaitKey::PacketSocket(packet_id),
+                    EpollTarget::PacketSocket {
+                        packet_id,
+                        caller_ns_id: net_ns_id,
+                    },
+                )),
+                _ => Err(SyscallError::EBADF),
+            })
+            .map_err(cap_error_to_syscall)?,
+        crate::poll::PollArm::TunTap {
+            dev_id,
+            ns_id,
+            ifindex,
+        } => {
+            if dev_id == 0 || ifindex == 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            Ok((
+                owner_tgid,
+                WaitKey::TunTap(dev_id),
+                EpollTarget::TunTap {
+                    dev_id,
+                    ns_id,
+                    ifindex,
+                },
+            ))
+        }
         crate::poll::PollArm::Pty { pty_gen, is_master } => {
             let key = if is_master {
                 WaitKey::PtyMaster(pty_gen)
@@ -428,6 +459,40 @@ fn classify_epoll_target_locked(
                 )),
                 _ => Err(SyscallError::EBADF),
             }
+        }
+        crate::poll::PollArm::PacketSocket { cap_id, packet_id } => {
+            let entry = proc
+                .capability_lookup(cap_id)
+                .map_err(cap_error_to_syscall)?;
+            match &entry.object {
+                cap::CapObject::PacketSocket(ref h) if h.socket_id == packet_id => Ok((
+                    owner_tgid,
+                    WaitKey::PacketSocket(packet_id),
+                    EpollTarget::PacketSocket {
+                        packet_id,
+                        caller_ns_id: proc.net_ns.id(),
+                    },
+                )),
+                _ => Err(SyscallError::EBADF),
+            }
+        }
+        crate::poll::PollArm::TunTap {
+            dev_id,
+            ns_id,
+            ifindex,
+        } => {
+            if dev_id == 0 || ifindex == 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            Ok((
+                owner_tgid,
+                WaitKey::TunTap(dev_id),
+                EpollTarget::TunTap {
+                    dev_id,
+                    ns_id,
+                    ifindex,
+                },
+            ))
         }
         crate::poll::PollArm::Pty { pty_gen, is_master } => {
             let key = if is_master {

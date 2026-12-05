@@ -53,6 +53,10 @@ pub enum WaitKey {
     UnixSocket(u64),
     /// `AF_NETLINK` control socket (keyed by `NetlinkSocketState::id`).
     NetlinkSocket(u64),
+    /// `AF_PACKET` or `AF_INET` `SOCK_RAW` socket (keyed by `PacketSocketState::id`).
+    PacketSocket(u64),
+    /// `/dev/net/tun` virtual network interface readiness (keyed by `TunTapDevice::dev_id`).
+    TunTap(u64),
     /// Nested `epoll` instance (keyed by `EpollInstance::id`).
     Epoll(u64),
     /// `eventfd(2)` instance (keyed by `EventFdInstance::id`).
@@ -91,6 +95,8 @@ impl WaitKey {
             Self::InetSocket(id) => (2, id),
             Self::UnixSocket(id) => (3, id),
             Self::NetlinkSocket(id) => (16, id),
+            Self::PacketSocket(id) => (19, id),
+            Self::TunTap(id) => (20, id),
             Self::Epoll(id) => (4, id),
             Self::EventFd(id) => (8, id),
             Self::TimerFd(id) => (9, id),

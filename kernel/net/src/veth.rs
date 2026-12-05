@@ -27,6 +27,14 @@ use crate::route::{
 
 /// First interface index allocated to virtual Ethernet endpoints (`lo=1`, `eth0=2`).
 pub const IFINDEX_VETH_BASE: u32 = 3;
+/// Exclusive upper bound of virtual Ethernet interface indices (disjoint from bridges/tuntap).
+pub const IFINDEX_VETH_END: u32 = 0x0100_0000;
+
+/// Returns `true` iff `ifindex` belongs to the `veth` interface range.
+#[inline]
+pub const fn is_veth_ifindex(ifindex: u32) -> bool {
+    ifindex >= IFINDEX_VETH_BASE && ifindex < IFINDEX_VETH_END
+}
 
 /// Maximum length of a Linux interface name (`IFNAMSIZ - 1`, excluding NUL).
 pub const MAX_IFNAME_LEN: usize = 15;
@@ -186,9 +194,19 @@ static VETH_REGISTRY: RwLock<VethRegistry> = RwLock::new(VethRegistry::new());
 fn alloc_veth_ifindex() -> Result<u32, VethError> {
     NEXT_VETH_IFINDEX
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-            cur.checked_add(1)
+            let next = cur.checked_add(1)?;
+            if next <= IFINDEX_VETH_END {
+                Some(next)
+            } else {
+                None
+            }
         })
         .map_err(|_| VethError::TableFull)
+}
+
+/// Returns `true` iff any `veth` endpoint in `ns_id` currently owns `name`.
+pub fn veth_name_exists_in_ns(ns_id: u64, name: &str) -> bool {
+    VETH_REGISTRY.read().has_name_in_ns(ns_id, name)
 }
 
 /// Derive a deterministic locally-administered unicast MAC address (`02:00:5e:..`)
@@ -238,6 +256,15 @@ pub fn create_veth_pair(
         .map_err(|_| VethError::NoMemory)?;
     let admitted_b = AdmittedString::try_from_str(HeapClass::NetnsConfig, name_b)
         .map_err(|_| VethError::NoMemory)?;
+
+    let _admin = crate::VIRTUAL_IFACE_ADMIN_LOCK.lock();
+    if crate::bridge::bridge_name_exists_in_ns(ns_a, name_a)
+        || crate::tuntap::tuntap_name_exists_in_ns(ns_a, name_a)
+        || crate::bridge::bridge_name_exists_in_ns(ns_b, name_b)
+        || crate::tuntap::tuntap_name_exists_in_ns(ns_b, name_b)
+    {
+        return Err(VethError::NameExists);
+    }
 
     let mut reg = VETH_REGISTRY.write();
     if reg.endpoints.len().saturating_add(2) > MAX_VETH_ENDPOINTS {
@@ -299,37 +326,44 @@ pub fn delete_veth_link(ns_id: u64, ifindex: u32) -> Result<DeletedVethPair, Vet
     let mut peer_ips = [Ipv4Addr::UNSPECIFIED; MAX_VETH_ADDRS_PER_LINK];
     let mut peer_ip_len = 0usize;
     let deleted = {
-        let mut reg = VETH_REGISTRY.write();
-        let peer_ifindex = match reg.endpoints.get(&ifindex) {
-            Some(ep) if ep.net_ns_id == ns_id => ep.peer_ifindex,
-            _ => return Err(VethError::NotFound),
-        };
-        let local = reg.endpoints.remove(&ifindex).ok_or(VethError::NotFound)?;
-        for a in local.addrs.as_slice() {
-            if local_ip_len < local_ips.len() {
-                local_ips[local_ip_len] = a.addr;
-                local_ip_len += 1;
-            }
-        }
-        let peer_ns_id = if let Some(peer) = reg.endpoints.remove(&peer_ifindex) {
-            for a in peer.addrs.as_slice() {
-                if peer_ip_len < peer_ips.len() {
-                    peer_ips[peer_ip_len] = a.addr;
-                    peer_ip_len += 1;
+        let _admin = crate::VIRTUAL_IFACE_ADMIN_LOCK.lock();
+        let deleted = {
+            let mut reg = VETH_REGISTRY.write();
+            let peer_ifindex = match reg.endpoints.get(&ifindex) {
+                Some(ep) if ep.net_ns_id == ns_id => ep.peer_ifindex,
+                _ => return Err(VethError::NotFound),
+            };
+            let local = reg.endpoints.remove(&ifindex).ok_or(VethError::NotFound)?;
+            for a in local.addrs.as_slice() {
+                if local_ip_len < local_ips.len() {
+                    local_ips[local_ip_len] = a.addr;
+                    local_ip_len += 1;
                 }
             }
-            peer.net_ns_id
-        } else {
-            ns_id
+            let peer_ns_id = if let Some(peer) = reg.endpoints.remove(&peer_ifindex) {
+                for a in peer.addrs.as_slice() {
+                    if peer_ip_len < peer_ips.len() {
+                        peer_ips[peer_ip_len] = a.addr;
+                        peer_ip_len += 1;
+                    }
+                }
+                peer.net_ns_id
+            } else {
+                ns_id
+            };
+            DeletedVethPair {
+                local_ns_id: local.net_ns_id,
+                local_ifindex: ifindex,
+                peer_ns_id,
+                peer_ifindex,
+            }
         };
-        DeletedVethPair {
-            local_ns_id: local.net_ns_id,
-            local_ifindex: ifindex,
-            peer_ns_id,
-            peer_ifindex,
-        }
+        // Detach deleted veth endpoints from any master bridge under VIRTUAL_IFACE_ADMIN_LOCK
+        // (after releasing VETH_REGISTRY, preserving strict admin -> leaf lock ordering).
+        crate::bridge::detach_bridge_port(deleted.local_ifindex);
+        crate::bridge::detach_bridge_port(deleted.peer_ifindex);
+        deleted
     };
-    // Purge stale NAT rules/bindings after releasing VETH_REGISTRY lock.
     crate::nat::nat_purge_ifindex(deleted.local_ns_id, deleted.local_ifindex);
     for &ip in &local_ips[..local_ip_len] {
         crate::nat::nat_purge_ip(deleted.local_ns_id, ip);
@@ -350,41 +384,56 @@ pub fn move_veth_to_ns(cur_ns_id: u64, ifindex: u32, target_ns_id: u64) -> Resul
     let mut old_ips = [Ipv4Addr::UNSPECIFIED; MAX_VETH_ADDRS_PER_LINK];
     let mut old_ip_len = 0usize;
     {
-        let mut reg = VETH_REGISTRY.write();
+        let _admin = crate::VIRTUAL_IFACE_ADMIN_LOCK.lock();
+        // Read the endpoint name first so we can check bridge/tuntap collisions without nesting locks.
         let mut name_buf = [0u8; MAX_IFNAME_LEN];
-        let name_len = match reg.endpoints.get(&ifindex) {
-            Some(ep) if ep.net_ns_id == cur_ns_id => {
-                if cur_ns_id == target_ns_id {
-                    return Ok(());
+        let name_len = {
+            let reg = VETH_REGISTRY.read();
+            match reg.endpoints.get(&ifindex) {
+                Some(ep) if ep.net_ns_id == cur_ns_id => {
+                    if cur_ns_id == target_ns_id {
+                        return Ok(());
+                    }
+                    let bytes = ep.name.as_str().as_bytes();
+                    let n = bytes.len().min(MAX_IFNAME_LEN);
+                    name_buf[..n].copy_from_slice(&bytes[..n]);
+                    n
                 }
-                let bytes = ep.name.as_str().as_bytes();
-                let n = bytes.len().min(MAX_IFNAME_LEN);
-                name_buf[..n].copy_from_slice(&bytes[..n]);
-                n
+                _ => return Err(VethError::NotFound),
             }
-            _ => return Err(VethError::NotFound),
         };
         let name_str = core::str::from_utf8(&name_buf[..name_len]).unwrap_or("");
-        if reg.has_name_in_ns(target_ns_id, name_str) {
+        if crate::bridge::bridge_name_exists_in_ns(target_ns_id, name_str)
+            || crate::tuntap::tuntap_name_exists_in_ns(target_ns_id, name_str)
+        {
             return Err(VethError::NameExists);
         }
-        if let Some(ep) = reg.endpoints.get_mut(&ifindex) {
-            for a in ep.addrs.as_slice() {
-                if old_ip_len < old_ips.len() {
-                    old_ips[old_ip_len] = a.addr;
-                    old_ip_len += 1;
-                }
+        {
+            let mut reg = VETH_REGISTRY.write();
+            if reg.has_name_in_ns(target_ns_id, name_str) {
+                return Err(VethError::NameExists);
             }
-            ep.net_ns_id = target_ns_id;
-            ep.addrs.clear();
-            // Linux brings moved veth devices DOWN in the destination namespace
-            // until explicitly configured there; keep admin_flags clear of IFF_UP.
-            ep.admin_flags &= !IFF_UP;
-        } else {
-            return Err(VethError::NotFound);
+            if let Some(ep) = reg.endpoints.get_mut(&ifindex) {
+                for a in ep.addrs.as_slice() {
+                    if old_ip_len < old_ips.len() {
+                        old_ips[old_ip_len] = a.addr;
+                        old_ip_len += 1;
+                    }
+                }
+                ep.net_ns_id = target_ns_id;
+                ep.addrs.clear();
+                // Linux brings moved veth devices DOWN in the destination namespace
+                // until explicitly configured there; keep admin_flags clear of IFF_UP.
+                ep.admin_flags &= !IFF_UP;
+            } else {
+                return Err(VethError::NotFound);
+            }
         }
+        // Detach from any bridge in the old namespace while still holding
+        // VIRTUAL_IFACE_ADMIN_LOCK (and after releasing VETH_REGISTRY) so a concurrent
+        // `add_bridge_port` in `target_ns_id` cannot race with detachment.
+        crate::bridge::detach_bridge_port_in_ns(cur_ns_id, ifindex);
     }
-    // Purge stale NAT rules/bindings in the old namespace after dropping VETH_REGISTRY.
     crate::nat::nat_purge_ifindex(cur_ns_id, ifindex);
     for &ip in &old_ips[..old_ip_len] {
         crate::nat::nat_purge_ip(cur_ns_id, ip);
@@ -617,34 +666,37 @@ pub fn veth_drain_ns(ns_id: u64) -> DrainedVethPeers {
     let mut peer_ip_len = 0usize;
 
     {
-        let mut reg = VETH_REGISTRY.write();
-        loop {
-            let mut batch = [0u32; 32];
-            let mut count = 0usize;
-            for (&idx, ep) in reg.endpoints.iter() {
-                if ep.net_ns_id == ns_id {
-                    batch[count] = idx;
-                    count += 1;
-                    if count == batch.len() {
-                        break;
+        let _admin = crate::VIRTUAL_IFACE_ADMIN_LOCK.lock();
+        {
+            let mut reg = VETH_REGISTRY.write();
+            loop {
+                let mut batch = [0u32; 32];
+                let mut count = 0usize;
+                for (&idx, ep) in reg.endpoints.iter() {
+                    if ep.net_ns_id == ns_id {
+                        batch[count] = idx;
+                        count += 1;
+                        if count == batch.len() {
+                            break;
+                        }
                     }
                 }
-            }
-            if count == 0 {
-                break;
-            }
-            for &idx in &batch[..count] {
-                if let Some(ep) = reg.endpoints.remove(&idx) {
-                    if let Some(peer) = reg.endpoints.remove(&ep.peer_ifindex) {
-                        if peer.net_ns_id != ns_id {
-                            if peer_len < peers.len() {
-                                peers[peer_len] = (peer.net_ns_id, peer.ifindex);
-                                peer_len += 1;
-                            }
-                            for a in peer.addrs.as_slice() {
-                                if peer_ip_len < peer_ips.len() {
-                                    peer_ips[peer_ip_len] = (peer.net_ns_id, a.addr);
-                                    peer_ip_len += 1;
+                if count == 0 {
+                    break;
+                }
+                for &idx in &batch[..count] {
+                    if let Some(ep) = reg.endpoints.remove(&idx) {
+                        if let Some(peer) = reg.endpoints.remove(&ep.peer_ifindex) {
+                            if peer.net_ns_id != ns_id {
+                                if peer_len < peers.len() {
+                                    peers[peer_len] = (peer.net_ns_id, peer.ifindex);
+                                    peer_len += 1;
+                                }
+                                for a in peer.addrs.as_slice() {
+                                    if peer_ip_len < peer_ips.len() {
+                                        peer_ips[peer_ip_len] = (peer.net_ns_id, a.addr);
+                                        peer_ip_len += 1;
+                                    }
                                 }
                             }
                         }
@@ -652,9 +704,14 @@ pub fn veth_drain_ns(ns_id: u64) -> DrainedVethPeers {
                 }
             }
         }
+        // Detach peer ports from any surviving bridges under VIRTUAL_IFACE_ADMIN_LOCK
+        // so a concurrent `add_bridge_port` in a surviving peer namespace cannot enslave
+        // a deleted peer ifindex.
+        for &(peer_ns_id, peer_ifindex) in &peers[..peer_len] {
+            crate::bridge::detach_bridge_port_in_ns(peer_ns_id, peer_ifindex);
+        }
     }
 
-    // Purge stale NAT rules/bindings in surviving peer namespaces after releasing VETH_REGISTRY.
     for &(peer_ns_id, peer_ifindex) in &peers[..peer_len] {
         crate::nat::nat_purge_ifindex(peer_ns_id, peer_ifindex);
     }

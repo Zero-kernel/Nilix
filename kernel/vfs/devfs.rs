@@ -43,7 +43,7 @@ impl DevFs {
         // reach DRIVER_OK. Later publication uses insert_unique_reserved and is
         // therefore allocator-independent.
         devices
-            .try_reserve_exact(8 + block::MAX_BLOCK_DEVICES)
+            .try_reserve_exact(9 + block::MAX_BLOCK_DEVICES)
             .expect("devfs: boot block-node slot reservation OOM");
 
         let null_inode = Arc::new(NullDevInode::new(fs_id));
@@ -85,6 +85,23 @@ impl DevFs {
         devices
             .try_insert("pts".into(), pts_dir_inode)
             .expect("devfs: boot device registration OOM");
+
+        let mut net_entries: FallibleOrderedMap<String, Arc<dyn Inode>> = FallibleOrderedMap::new();
+        net_entries
+            .try_reserve_exact(1)
+            .expect("devfs: boot /dev/net slot reservation OOM");
+        let tun_inode = Arc::new(TunDevInode::new(fs_id));
+        net_entries
+            .try_insert("tun".into(), tun_inode)
+            .expect("devfs: boot /dev/net/tun registration OOM");
+        let net_dir_inode = Arc::new(DevDirInode {
+            fs_id,
+            ino: 10,
+            entries: RwLock::new(net_entries),
+        });
+        devices
+            .try_insert("net".into(), net_dir_inode)
+            .expect("devfs: boot /dev/net registration OOM");
 
         let root = Arc::new(DevDirInode {
             fs_id,
@@ -183,12 +200,11 @@ impl FileSystem for DevFs {
     }
 
     fn lookup(&self, parent: &Arc<dyn Inode>, name: &str) -> Result<Arc<dyn Inode>, FsError> {
-        // Only root directory lookup supported
-        if parent.ino() != 1 {
-            return Err(FsError::NotDir);
-        }
-
-        let entries = self.root.entries.read();
+        let dir = parent
+            .as_any()
+            .downcast_ref::<DevDirInode>()
+            .ok_or(FsError::NotDir)?;
+        let entries = dir.entries.read();
         entries.get(name).cloned().ok_or(FsError::NotFound)
     }
 }
@@ -788,6 +804,80 @@ impl Inode for PtmxDevInode {
             kernel_core::pty::allocate_pty(uid, gid).map_err(crate::devpts::syscall_to_fs_error)?;
         let inode: Arc<dyn Inode> = self;
         Ok(prepared.finalize_pty(inode, flags, endpoint))
+    }
+
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Err(FsError::Io)
+    }
+
+    fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::Io)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// `/dev/net/tun` (10:200) virtual TUN/TAP character device inode.
+struct TunDevInode {
+    fs_id: u64,
+    ino: u64,
+}
+
+impl TunDevInode {
+    fn new(fs_id: u64) -> Self {
+        Self { fs_id, ino: 11 }
+    }
+}
+
+impl Inode for TunDevInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::char_device(0o666),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: make_dev(
+                kernel_core::tuntap::TUN_DEV_MAJOR,
+                kernel_core::tuntap::TUN_DEV_MINOR,
+            ),
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_path() {
+            let inode: Arc<dyn Inode> = self;
+            return Ok(prepared.finalize(inode, flags, false));
+        }
+        let endpoint = kernel_core::tuntap::open_tuntap_endpoint()
+            .map_err(crate::devpts::syscall_to_fs_error)?;
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize_tuntap(inode, flags, endpoint))
     }
 
     fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {

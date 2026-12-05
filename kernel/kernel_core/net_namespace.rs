@@ -961,7 +961,7 @@ impl NetNamespace {
         dst: net::Ipv4Addr,
         our_ip: Option<net::Ipv4Addr>,
     ) -> net::RouteLookupV4 {
-        if net::veth::is_local_veth_ip(self.id.0, dst) {
+        if net::stack::is_local_virtual_ip(self.id.0, dst) {
             return net::RouteLookupV4::Local;
         }
         if self.level == 0 {
@@ -1185,8 +1185,11 @@ impl Drop for NetNamespace {
             // Clean up per-namespace firewall table to prevent
             // unbounded growth of the global FIREWALL_TABLES map.
             net::firewall::firewall_remove_ns(self.id.0);
-            // Clean up per-namespace NAT/forwarding state and virtual Ethernet pairs.
+            // Clean up per-namespace NAT/forwarding state, bridges, TUN/TAP, packet sockets, and veth pairs.
             net::nat::nat_drain_ns(self.id.0);
+            let _ = net::bridge::bridge_drain_ns(self.id.0);
+            net::tuntap::tuntap_drain_ns(self.id.0);
+            net::packet_sock::packet_sock_drain_ns(self.id.0);
             let removed_peers = net::veth::veth_drain_ns(self.id.0);
             for &(peer_ns_id, peer_ifindex) in removed_peers.as_slice() {
                 if peer_ns_id == 0 {
@@ -1257,6 +1260,33 @@ pub fn current_has_net_admin() -> bool {
     let auth = creds_arc.begin_authorization();
     let creds = auth.read();
     creds.has_cap(crate::process::CAP_NET_ADMIN) || creds.has_cap(crate::process::CAP_SYS_ADMIN)
+}
+
+/// Return `true` iff the current process belongs to the root user namespace and
+/// holds `CAP_NET_RAW` or `CapRights::ADMIN`.
+pub fn current_has_net_raw() -> bool {
+    let Some(pid) = crate::process::current_pid() else {
+        return false;
+    };
+    let Some(proc_arc) = crate::process::get_process(pid) else {
+        return false;
+    };
+    let (creds_arc, has_cap_admin) = {
+        let proc = proc_arc.lock();
+        if !proc.user_ns.is_root() {
+            return false;
+        }
+        (
+            proc.shared_credentials(),
+            proc.has_cap_rights(cap::CapRights::ADMIN),
+        )
+    };
+    if has_cap_admin {
+        return true;
+    }
+    let auth = creds_arc.begin_authorization();
+    let creds = auth.read();
+    creds.has_cap(crate::process::CAP_NET_RAW)
 }
 
 /// Verify caller has network-administration privilege (`CAP_NET_ADMIN` / root userns)

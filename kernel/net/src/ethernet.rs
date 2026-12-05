@@ -46,7 +46,7 @@ pub const ETHERTYPE_VLAN: u16 = 0x8100;
 // ============================================================================
 
 /// A 6-byte Ethernet MAC address
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EthAddr(pub [u8; 6]);
 
 impl EthAddr {
@@ -60,6 +60,17 @@ impl EthAddr {
 
     /// Zero address (00:00:00:00:00:00)
     pub const ZERO: EthAddr = EthAddr::new(0, 0, 0, 0, 0, 0);
+
+    /// Check if this is the all-zero MAC address
+    #[inline]
+    pub const fn is_zero(&self) -> bool {
+        self.0[0] == 0
+            && self.0[1] == 0
+            && self.0[2] == 0
+            && self.0[3] == 0
+            && self.0[4] == 0
+            && self.0[5] == 0
+    }
 
     /// Check if this is the broadcast address
     #[inline]

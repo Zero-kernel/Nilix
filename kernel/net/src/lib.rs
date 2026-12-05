@@ -84,6 +84,7 @@ use spin::{Mutex, Once, RwLock};
 use x86_64::{PhysAddr, VirtAddr};
 
 pub mod arp;
+pub mod bridge;
 pub mod buffer;
 pub mod conntrack;
 pub mod device;
@@ -94,14 +95,31 @@ pub mod icmp;
 pub mod ipv4;
 pub mod ipv6;
 pub mod nat;
+pub mod packet_sock;
 mod pci;
 pub mod route;
 pub mod socket;
 pub mod stack;
 pub mod tcp;
+pub mod tuntap;
 pub mod udp;
 pub mod veth;
 pub mod virtio_net;
+
+/// Serializes control-plane create/delete/move/enslave mutations across
+/// `veth`, `bridge`, and `tuntap` registries so interface names are globally
+/// unique within every network namespace without nesting registry `RwLock`s.
+/// NEVER acquired on packet RX/TX fast paths.
+pub(crate) static VIRTUAL_IFACE_ADMIN_LOCK: Mutex<()> = Mutex::new(());
+
+/// Returns `true` iff `ifindex` belongs to any dynamic virtual interface
+/// (`veth`, `bridge`, or `tuntap`).
+#[inline]
+pub const fn is_virtual_ifindex(ifindex: u32) -> bool {
+    veth::is_veth_ifindex(ifindex)
+        || bridge::is_bridge_ifindex(ifindex)
+        || tuntap::is_tuntap_ifindex(ifindex)
+}
 
 pub use admitted::WirePacket;
 

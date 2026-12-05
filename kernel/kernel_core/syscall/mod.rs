@@ -71,6 +71,7 @@ mod mount_vfs_modern;
 mod net_ioctl;
 mod netlink_sock;
 mod ns;
+mod packet_sock;
 mod poll;
 mod proc;
 mod ptrace;
@@ -118,6 +119,8 @@ use mount_vfs_modern::*;
 use netlink_sock::*;
 #[allow(unused_imports)]
 use ns::*;
+#[allow(unused_imports)]
+use packet_sock::*;
 #[allow(unused_imports)]
 use poll::*;
 #[allow(unused_imports)]

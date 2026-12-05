@@ -1,0 +1,1035 @@
+//! Virtual TUN (Layer-3) and TAP (Layer-2) Network Devices (`/dev/net/tun`)
+//!
+//! Provides Linux-compatible TUN/TAP interfaces allowing userspace daemons
+//! (VPNs, overlay tunnels, CNI plugins) to read packets routed out a virtual
+//! network interface and write packets directly into the kernel network stack.
+//!
+//! # Locking & Accounting
+//! - Metadata lives in `mm::AdmittedMap` / `mm::AdmittedVec` / `mm::AdmittedString`
+//!   under `HeapClass::NetnsConfig`.
+//! - Queued RX packet payloads live in `mm::AdmittedDeque<AdmittedVec<u8>>`
+//!   under `HeapClass::SocketPayload`, strictly bounded per device.
+//! - `TUNTAP_REGISTRY` is a pure leaf `RwLock` (never held while invoking
+//!   `process_frame`, `VETH_REGISTRY`, `BRIDGE_REGISTRY`, route, or socket locks).
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use mm::{AdmittedDeque, AdmittedMap, AdmittedString, AdmittedVec, HeapClass};
+use spin::{Once, RwLock};
+
+use crate::ethernet::{EthAddr, ETHERTYPE_IPV4, ETHERTYPE_IPV6};
+use crate::ipv4::Ipv4Addr;
+use crate::route::{
+    DEFAULT_ETH_MTU, IFF_BROADCAST, IFF_MULTICAST, IFF_RUNNING, IFF_UP, MAX_ETH_MTU, MIN_ETH_MTU,
+};
+use crate::veth::{validate_ifname, MAX_IFNAME_LEN};
+
+/// First interface index allocated to TUN/TAP devices.
+pub const IFINDEX_TUNTAP_BASE: u32 = 0x0200_0000;
+/// Exclusive upper bound of TUN/TAP interface indices.
+pub const IFINDEX_TUNTAP_END: u32 = 0x0300_0000;
+
+/// Linux `IFF_POINTOPOINT` flag (set on Layer-3 TUN devices).
+pub const IFF_POINTOPOINT: u16 = 0x0010;
+/// Linux `IFF_NOARP` flag (set on Layer-3 TUN devices).
+pub const IFF_NOARP: u16 = 0x0080;
+
+/// Linux `TUNSETIFF` ioctl (`_IOW('T', 202, int)`).
+pub const TUNSETIFF: u32 = 0x4004_54CA;
+/// Linux `TUNSETPERSIST` ioctl (`_IOW('T', 203, int)`).
+pub const TUNSETPERSIST: u32 = 0x4004_54CB;
+/// Linux `TUNGETFEATURES` ioctl (`_IOR('T', 207, unsigned int)`).
+pub const TUNGETFEATURES: u32 = 0x8004_54CF;
+/// Linux `TUNGETIFF` ioctl (`_IOR('T', 210, unsigned int)`).
+pub const TUNGETIFF: u32 = 0x8004_54D2;
+
+/// Linux `TUNSETIFF` flags.
+pub const IFF_TUN: u16 = 0x0001;
+pub const IFF_TAP: u16 = 0x0002;
+pub const IFF_NO_PI: u16 = 0x1000;
+pub const IFF_TUN_EXCL: u16 = 0x8000;
+
+/// Size of the 4-byte `struct tun_pi { u16 flags; u16 proto; }` header.
+pub const TUN_PI_LEN: usize = 4;
+
+/// Global upper bound on live TUN/TAP devices across all namespaces.
+pub const MAX_TUNTAP_DEVICES: usize = 64;
+/// Maximum IPv4 addresses assigned to a single TUN/TAP device.
+pub const MAX_TUNTAP_ADDRS: usize = 8;
+/// Maximum queued RX packets per TUN/TAP device.
+pub const MAX_TUNTAP_RX_PACKETS: usize = 64;
+/// Maximum queued RX bytes per TUN/TAP device (128 KiB).
+pub const MAX_TUNTAP_RX_BYTES: usize = 128 * 1024;
+/// Maximum single packet length accepted on TUN/TAP write/read.
+pub const MAX_TUNTAP_PACKET_BYTES: usize = 65536;
+
+/// Returns `true` iff `ifindex` belongs to the TUN/TAP range.
+#[inline]
+pub const fn is_tuntap_ifindex(ifindex: u32) -> bool {
+    ifindex >= IFINDEX_TUNTAP_BASE && ifindex < IFINDEX_TUNTAP_END
+}
+
+/// Layer-3 TUN vs Layer-2 TAP mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TunTapMode {
+    Tun,
+    Tap,
+}
+
+/// Errors returned by TUN/TAP management and I/O operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TunTapError {
+    InvalidName,
+    InvalidFlags,
+    InvalidAddress,
+    InvalidPrefix,
+    InvalidMtu,
+    InvalidPacket,
+    NameExists,
+    AddrExists,
+    Busy,
+    NotFound,
+    WouldBlock,
+    LinkDown,
+    TableFull,
+    NoMemory,
+}
+
+/// One IPv4 address + CIDR prefix assigned to a TUN/TAP device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TunTapIpv4Addr {
+    pub addr: Ipv4Addr,
+    pub prefix_len: u8,
+}
+
+/// Immutable snapshot of one TUN/TAP device (returned outside `TUNTAP_REGISTRY`).
+#[derive(Debug, Clone)]
+pub struct TunTapLinkSnapshot {
+    pub dev_id: u64,
+    pub ifindex: u32,
+    pub net_ns_id: u64,
+    pub name: String,
+    pub mode: TunTapMode,
+    pub no_pi: bool,
+    pub mac: EthAddr,
+    pub flags: u16,
+    pub mtu: u32,
+    pub persistent: bool,
+    pub attached: bool,
+    pub tx_packets: u64,
+    pub tx_bytes: u64,
+    pub rx_packets: u64,
+    pub rx_bytes: u64,
+    pub addrs: Vec<TunTapIpv4Addr>,
+}
+
+/// Result returned when attaching an open `/dev/net/tun` handle via `TUNSETIFF`.
+#[derive(Debug, Clone)]
+pub struct TunTapAttachInfo {
+    pub dev_id: u64,
+    pub ifindex: u32,
+    pub name: String,
+    pub mode: TunTapMode,
+    pub no_pi: bool,
+}
+
+/// Hook invoked outside `TUNTAP_REGISTRY` whenever a TUN/TAP device's readiness changes.
+static TUNTAP_WAKE_HOOK: Once<fn(u64)> = Once::new();
+
+/// Register the kernel wait-key wakeup callback for TUN/TAP devices (called at boot).
+pub fn register_tuntap_wake_hook(hook: fn(u64)) {
+    TUNTAP_WAKE_HOOK.call_once(|| hook);
+}
+
+#[inline]
+fn wake_tuntap_waiters(dev_id: u64) {
+    if let Some(hook) = TUNTAP_WAKE_HOOK.get() {
+        hook(dev_id);
+    }
+}
+
+struct TunTapDevice {
+    dev_id: u64,
+    ifindex: u32,
+    net_ns_id: u64,
+    name: AdmittedString,
+    mode: TunTapMode,
+    no_pi: bool,
+    mac: EthAddr,
+    admin_flags: u16,
+    mtu: u32,
+    persistent: bool,
+    attached: bool,
+    addrs: AdmittedVec<TunTapIpv4Addr>,
+    /// Packets sent by the kernel stack waiting for userspace `read()`.
+    rx_queue: AdmittedDeque<AdmittedVec<u8>>,
+    rx_queued_bytes: usize,
+    /// Number of popped packets currently in-flight outside `TUNTAP_REGISTRY`
+    /// awaiting userspace copy-out commit (protects rollback capacity & bounds).
+    in_flight_reads: usize,
+    in_flight_bytes: usize,
+    tx_packets: u64,
+    tx_bytes: u64,
+    rx_packets: u64,
+    rx_bytes: u64,
+}
+
+struct TunTapRegistry {
+    devices: AdmittedMap<u32, TunTapDevice>,
+}
+
+impl TunTapRegistry {
+    const fn new() -> Self {
+        Self {
+            devices: AdmittedMap::new(HeapClass::NetnsConfig),
+        }
+    }
+
+    fn has_name_in_ns(&self, ns_id: u64, name: &str) -> bool {
+        self.devices
+            .iter()
+            .any(|(_, d)| d.net_ns_id == ns_id && d.name.as_str() == name)
+    }
+
+    fn effective_flags(dev: &TunTapDevice) -> u16 {
+        let mut flags = dev.admin_flags;
+        if (dev.admin_flags & IFF_UP) != 0 && dev.attached {
+            flags |= IFF_RUNNING;
+        } else {
+            flags &= !IFF_RUNNING;
+        }
+        flags
+    }
+
+    fn snapshot_device(dev: &TunTapDevice) -> Result<TunTapLinkSnapshot, TunTapError> {
+        let mut name = String::new();
+        name.try_reserve_exact(dev.name.len())
+            .map_err(|_| TunTapError::NoMemory)?;
+        name.push_str(dev.name.as_str());
+
+        let mut addrs = Vec::new();
+        addrs
+            .try_reserve_exact(dev.addrs.len())
+            .map_err(|_| TunTapError::NoMemory)?;
+        addrs.extend_from_slice(dev.addrs.as_slice());
+
+        Ok(TunTapLinkSnapshot {
+            dev_id: dev.dev_id,
+            ifindex: dev.ifindex,
+            net_ns_id: dev.net_ns_id,
+            name,
+            mode: dev.mode,
+            no_pi: dev.no_pi,
+            mac: dev.mac,
+            flags: Self::effective_flags(dev),
+            mtu: dev.mtu,
+            persistent: dev.persistent,
+            attached: dev.attached,
+            tx_packets: dev.tx_packets,
+            tx_bytes: dev.tx_bytes,
+            rx_packets: dev.rx_packets,
+            rx_bytes: dev.rx_bytes,
+            addrs,
+        })
+    }
+}
+
+static NEXT_TUNTAP_IFINDEX: AtomicU32 = AtomicU32::new(IFINDEX_TUNTAP_BASE);
+static NEXT_TUNTAP_DEV_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_AUTO_TUN_SEQ: AtomicU64 = AtomicU64::new(0);
+static NEXT_AUTO_TAP_SEQ: AtomicU64 = AtomicU64::new(0);
+static TUNTAP_REGISTRY: RwLock<TunTapRegistry> = RwLock::new(TunTapRegistry::new());
+
+fn alloc_tuntap_ifindex() -> Result<u32, TunTapError> {
+    NEXT_TUNTAP_IFINDEX
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            let next = cur.checked_add(1)?;
+            if next <= IFINDEX_TUNTAP_END {
+                Some(next)
+            } else {
+                None
+            }
+        })
+        .map_err(|_| TunTapError::TableFull)
+}
+
+fn alloc_tuntap_dev_id() -> Result<u64, TunTapError> {
+    NEXT_TUNTAP_DEV_ID
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            cur.checked_add(1)
+        })
+        .map_err(|_| TunTapError::TableFull)
+}
+
+#[inline]
+fn mac_for_tuntap_ifindex(ifindex: u32) -> EthAddr {
+    let b = ifindex.to_be_bytes();
+    EthAddr([0x02, 0x54, 0x00, b[1], b[2], b[3]])
+}
+
+/// Returns `true` iff any TUN/TAP device in `ns_id` owns `name`.
+pub fn tuntap_name_exists_in_ns(ns_id: u64, name: &str) -> bool {
+    TUNTAP_REGISTRY.read().has_name_in_ns(ns_id, name)
+}
+
+/// Returns `true` iff `ifindex` is a TAP (Layer-2) device in `ns_id`.
+pub fn is_tuntap_tap_in_ns(ns_id: u64, ifindex: u32) -> bool {
+    let reg = TUNTAP_REGISTRY.read();
+    reg.devices
+        .get(&ifindex)
+        .is_some_and(|d| d.net_ns_id == ns_id && d.mode == TunTapMode::Tap)
+}
+
+/// Attach or create a TUN/TAP device in `ns_id` for `TUNSETIFF`.
+///
+/// If `requested_name` is empty or contains `%d`, automatically allocates
+/// `tun<N>` / `tap<N>`. If an unattached persistent device with the exact name
+/// already exists in `ns_id` with matching mode (and `IFF_TUN_EXCL` is not set),
+/// re-attaches to it.
+pub fn attach_or_create_tuntap(
+    ns_id: u64,
+    requested_name: &str,
+    flags: u16,
+) -> Result<TunTapAttachInfo, TunTapError> {
+    let is_tun = (flags & IFF_TUN) != 0;
+    let is_tap = (flags & IFF_TAP) != 0;
+    if is_tun == is_tap {
+        return Err(TunTapError::InvalidFlags);
+    }
+    let mode = if is_tun {
+        TunTapMode::Tun
+    } else {
+        TunTapMode::Tap
+    };
+    let no_pi = (flags & IFF_NO_PI) != 0;
+    let excl = (flags & IFF_TUN_EXCL) != 0;
+
+    let _admin = crate::VIRTUAL_IFACE_ADMIN_LOCK.lock();
+
+    // Generate automatic name when empty or containing `%d` without any infallible heap growth.
+    let resolved_name: String = if requested_name.is_empty() || requested_name.contains("%d") {
+        let (prefix, suffix) = if requested_name.is_empty() {
+            (
+                match mode {
+                    TunTapMode::Tun => "tun",
+                    TunTapMode::Tap => "tap",
+                },
+                "",
+            )
+        } else if let Some(idx) = requested_name.find("%d") {
+            let p = &requested_name[..idx];
+            let s = &requested_name[idx + 2..];
+            // Reject multiple format specifiers or overly long templates before consuming sequence IDs.
+            if s.contains('%') || p.contains('%') || p.len() + s.len() + 1 > MAX_IFNAME_LEN {
+                return Err(TunTapError::InvalidName);
+            }
+            (p, s)
+        } else {
+            return Err(TunTapError::InvalidName);
+        };
+        // Validate template with a probe digit before touching global counters.
+        let mut probe_buf = [0u8; MAX_IFNAME_LEN];
+        let mut probe_len = 0usize;
+        if prefix.len() + 1 + suffix.len() > MAX_IFNAME_LEN {
+            return Err(TunTapError::InvalidName);
+        }
+        probe_buf[..prefix.len()].copy_from_slice(prefix.as_bytes());
+        probe_len += prefix.len();
+        probe_buf[probe_len] = b'0';
+        probe_len += 1;
+        probe_buf[probe_len..probe_len + suffix.len()].copy_from_slice(suffix.as_bytes());
+        probe_len += suffix.len();
+        let probe_str =
+            core::str::from_utf8(&probe_buf[..probe_len]).map_err(|_| TunTapError::InvalidName)?;
+        if validate_ifname(probe_str).is_err() {
+            return Err(TunTapError::InvalidName);
+        }
+
+        let counter = match mode {
+            TunTapMode::Tun => &NEXT_AUTO_TUN_SEQ,
+            TunTapMode::Tap => &NEXT_AUTO_TAP_SEQ,
+        };
+        let mut name_buf = [0u8; MAX_IFNAME_LEN];
+        let mut name_len = 0usize;
+        let mut found = false;
+        for _ in 0..MAX_TUNTAP_DEVICES * 2 {
+            let seq = counter
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| c.checked_add(1))
+                .map_err(|_| TunTapError::TableFull)?;
+            // Format `seq` into a small stack decimal buffer.
+            let mut digits = [0u8; 20];
+            let mut d_pos = digits.len();
+            let mut n = seq;
+            loop {
+                d_pos -= 1;
+                digits[d_pos] = b'0' + (n % 10) as u8;
+                n /= 10;
+                if n == 0 {
+                    break;
+                }
+            }
+            let digit_slice = &digits[d_pos..];
+            let total_len = prefix.len() + digit_slice.len() + suffix.len();
+            if total_len > MAX_IFNAME_LEN {
+                return Err(TunTapError::InvalidName);
+            }
+            name_buf[..prefix.len()].copy_from_slice(prefix.as_bytes());
+            name_buf[prefix.len()..prefix.len() + digit_slice.len()].copy_from_slice(digit_slice);
+            name_buf[prefix.len() + digit_slice.len()..total_len]
+                .copy_from_slice(suffix.as_bytes());
+            let Ok(cand) = core::str::from_utf8(&name_buf[..total_len]) else {
+                return Err(TunTapError::InvalidName);
+            };
+            if validate_ifname(cand).is_ok()
+                && !crate::veth::veth_name_exists_in_ns(ns_id, cand)
+                && !crate::bridge::bridge_name_exists_in_ns(ns_id, cand)
+                && !TUNTAP_REGISTRY.read().has_name_in_ns(ns_id, cand)
+            {
+                name_len = total_len;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Err(TunTapError::TableFull);
+        }
+        let chosen =
+            core::str::from_utf8(&name_buf[..name_len]).map_err(|_| TunTapError::InvalidName)?;
+        let mut s = String::new();
+        s.try_reserve_exact(chosen.len())
+            .map_err(|_| TunTapError::NoMemory)?;
+        s.push_str(chosen);
+        s
+    } else {
+        validate_ifname(requested_name).map_err(|e| match e {
+            crate::veth::VethError::NameExists => TunTapError::NameExists,
+            _ => TunTapError::InvalidName,
+        })?;
+        let mut s = String::new();
+        s.try_reserve_exact(requested_name.len())
+            .map_err(|_| TunTapError::NoMemory)?;
+        s.push_str(requested_name);
+        s
+    };
+
+    // Check name collisions with veth/bridge first.
+    if crate::veth::veth_name_exists_in_ns(ns_id, &resolved_name)
+        || crate::bridge::bridge_name_exists_in_ns(ns_id, &resolved_name)
+    {
+        return Err(TunTapError::NameExists);
+    }
+
+    let mut reg = TUNTAP_REGISTRY.write();
+
+    // Check if an existing TUN/TAP with this name already exists in `ns_id`.
+    if let Some((_, existing)) = reg
+        .devices
+        .iter_mut()
+        .find(|(_, d)| d.net_ns_id == ns_id && d.name.as_str() == resolved_name.as_str())
+    {
+        if excl {
+            return Err(TunTapError::NameExists);
+        }
+        if existing.mode != mode {
+            return Err(TunTapError::InvalidFlags);
+        }
+        if existing.attached {
+            return Err(TunTapError::Busy);
+        }
+        existing.attached = true;
+        existing.no_pi = no_pi;
+        return Ok(TunTapAttachInfo {
+            dev_id: existing.dev_id,
+            ifindex: existing.ifindex,
+            name: resolved_name,
+            mode: existing.mode,
+            no_pi: existing.no_pi,
+        });
+    }
+
+    if reg.devices.len() >= MAX_TUNTAP_DEVICES {
+        return Err(TunTapError::TableFull);
+    }
+
+    let admitted_name = AdmittedString::try_from_str(HeapClass::NetnsConfig, &resolved_name)
+        .map_err(|_| TunTapError::NoMemory)?;
+    reg.devices
+        .try_reserve(1)
+        .map_err(|_| TunTapError::NoMemory)?;
+
+    let ifindex = alloc_tuntap_ifindex()?;
+    let dev_id = alloc_tuntap_dev_id()?;
+    let admin_flags = match mode {
+        TunTapMode::Tun => IFF_POINTOPOINT | IFF_NOARP | IFF_MULTICAST,
+        TunTapMode::Tap => IFF_BROADCAST | IFF_MULTICAST,
+    };
+
+    let dev = TunTapDevice {
+        dev_id,
+        ifindex,
+        net_ns_id: ns_id,
+        name: admitted_name,
+        mode,
+        no_pi,
+        mac: mac_for_tuntap_ifindex(ifindex),
+        admin_flags,
+        mtu: DEFAULT_ETH_MTU,
+        persistent: false,
+        attached: true,
+        addrs: AdmittedVec::new(HeapClass::NetnsConfig),
+        rx_queue: AdmittedDeque::new(HeapClass::SocketPayload),
+        rx_queued_bytes: 0,
+        in_flight_reads: 0,
+        in_flight_bytes: 0,
+        tx_packets: 0,
+        tx_bytes: 0,
+        rx_packets: 0,
+        rx_bytes: 0,
+    };
+    reg.devices
+        .try_insert(ifindex, dev)
+        .map_err(|_| TunTapError::NoMemory)?;
+
+    Ok(TunTapAttachInfo {
+        dev_id,
+        ifindex,
+        name: resolved_name,
+        mode,
+        no_pi,
+    })
+}
+
+/// Toggle persistence (`TUNSETPERSIST`) on an attached TUN/TAP device.
+pub fn set_tuntap_persist(ns_id: u64, ifindex: u32, persist: bool) -> Result<(), TunTapError> {
+    let mut reg = TUNTAP_REGISTRY.write();
+    let dev = reg
+        .devices
+        .get_mut(&ifindex)
+        .filter(|d| d.net_ns_id == ns_id)
+        .ok_or(TunTapError::NotFound)?;
+    dev.persistent = persist;
+    Ok(())
+}
+
+/// Detach the owning `/dev/net/tun` FD. If non-persistent, deletes the device
+/// and returns `(true, dev_id)` so callers can purge routes and bridge ports.
+pub fn detach_tuntap(ns_id: u64, ifindex: u32) -> (bool, Option<u64>) {
+    let mut local_ips = [Ipv4Addr::UNSPECIFIED; MAX_TUNTAP_ADDRS];
+    let mut local_ip_len = 0usize;
+    let mut deleted = false;
+    let mut dev_id = None;
+
+    {
+        let _admin = crate::VIRTUAL_IFACE_ADMIN_LOCK.lock();
+        {
+            let mut reg = TUNTAP_REGISTRY.write();
+            if let Some(dev) = reg.devices.get_mut(&ifindex) {
+                if dev.net_ns_id == ns_id {
+                    dev_id = Some(dev.dev_id);
+                    dev.attached = false;
+                    // Flush stale queued packets on detach (matches Linux `tun_detach` so
+                    // detached persistent devices do not pin SocketPayload memory or deliver
+                    // packets framed under an outdated `IFF_NO_PI` setting on re-attach).
+                    while dev.rx_queue.pop_front_retaining_capacity().is_some() {}
+                    if dev.in_flight_reads == 0 {
+                        dev.rx_queue.reclaim_empty_capacity();
+                    }
+                    dev.rx_queued_bytes = 0;
+                    if !dev.persistent {
+                        if let Some(removed) = reg.devices.remove(&ifindex) {
+                            deleted = true;
+                            for a in removed.addrs.as_slice() {
+                                if local_ip_len < local_ips.len() {
+                                    local_ips[local_ip_len] = a.addr;
+                                    local_ip_len += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if deleted {
+            crate::bridge::detach_bridge_port_in_ns(ns_id, ifindex);
+        }
+    }
+
+    if deleted {
+        crate::nat::nat_purge_ifindex(ns_id, ifindex);
+        for &ip in &local_ips[..local_ip_len] {
+            crate::nat::nat_purge_ip(ns_id, ip);
+        }
+    }
+    if let Some(id) = dev_id {
+        wake_tuntap_waiters(id);
+    }
+    (deleted, dev_id)
+}
+
+/// Enqueue a packet from the kernel network stack into a TUN/TAP device's RX
+/// queue for userspace `read()`.
+///
+/// For `Tun`, `payload` is a raw IPv4/IPv6 packet.
+/// For `Tap`, `payload` is a full Ethernet frame.
+pub fn enqueue_kernel_to_tuntap(
+    ns_id: u64,
+    ifindex: u32,
+    payload: &[u8],
+    ethertype: u16,
+) -> Result<(), TunTapError> {
+    if payload.is_empty() || payload.len() > MAX_TUNTAP_PACKET_BYTES {
+        return Err(TunTapError::InvalidPacket);
+    }
+
+    let wake_dev_id = {
+        let mut reg = TUNTAP_REGISTRY.write();
+        let dev = reg
+            .devices
+            .get_mut(&ifindex)
+            .filter(|d| d.net_ns_id == ns_id)
+            .ok_or(TunTapError::NotFound)?;
+        if (dev.admin_flags & IFF_UP) == 0 || !dev.attached {
+            return Err(TunTapError::LinkDown);
+        }
+        let max_payload = match dev.mode {
+            TunTapMode::Tun => dev.mtu as usize,
+            TunTapMode::Tap => crate::ethernet::ETH_HEADER_LEN + dev.mtu as usize,
+        };
+        if payload.len() > max_payload {
+            return Err(TunTapError::InvalidPacket);
+        }
+        let need_pi = !dev.no_pi;
+        let total_len = payload
+            .len()
+            .checked_add(if need_pi { TUN_PI_LEN } else { 0 })
+            .ok_or(TunTapError::InvalidPacket)?;
+        if dev.rx_queue.len().saturating_add(dev.in_flight_reads) >= MAX_TUNTAP_RX_PACKETS
+            || dev
+                .rx_queued_bytes
+                .saturating_add(dev.in_flight_bytes)
+                .saturating_add(total_len)
+                > MAX_TUNTAP_RX_BYTES
+        {
+            return Err(TunTapError::WouldBlock);
+        }
+
+        let mut buf = AdmittedVec::new(HeapClass::SocketPayload);
+        buf.try_reserve_exact(total_len)
+            .map_err(|_| TunTapError::NoMemory)?;
+        if need_pi {
+            let pi_proto = ethertype.to_be_bytes();
+            buf.try_extend_from_slice(&[0u8, 0u8, pi_proto[0], pi_proto[1]])
+                .map_err(|_| TunTapError::NoMemory)?;
+        }
+        buf.try_extend_from_slice(payload)
+            .map_err(|_| TunTapError::NoMemory)?;
+
+        dev.rx_queue
+            .try_push_back(buf)
+            .map_err(|_| TunTapError::NoMemory)?;
+        dev.rx_queued_bytes = dev.rx_queued_bytes.saturating_add(total_len);
+        dev.tx_packets = dev.tx_packets.saturating_add(1);
+        dev.tx_bytes = dev.tx_bytes.saturating_add(payload.len() as u64);
+        dev.dev_id
+    };
+
+    wake_tuntap_waiters(wake_dev_id);
+    Ok(())
+}
+
+/// Pop the next queued packet for userspace `read()` on `/dev/net/tun`.
+/// Truncates cleanly into `dst` if `dst.len() < packet.len()` (Linux datagram semantics).
+pub fn dequeue_tuntap_rx(ns_id: u64, ifindex: u32, dst: &mut [u8]) -> Result<usize, TunTapError> {
+    dequeue_tuntap_rx_with_commit(ns_id, ifindex, dst, |_| Ok::<(), ()>(())).map_err(|r| match r {
+        Ok(e) => e,
+        Err(()) => TunTapError::InvalidPacket,
+    })
+}
+
+/// Transactional dequeue: copies the front packet into `dst` under lock, drops
+/// the lock before running `commit(&dst[..copy_len])`, and restores the packet
+/// to the front of the queue if `commit` fails (e.g. `EFAULT`).
+pub fn dequeue_tuntap_rx_with_commit<E, F>(
+    ns_id: u64,
+    ifindex: u32,
+    dst: &mut [u8],
+    commit: F,
+) -> Result<usize, Result<TunTapError, E>>
+where
+    F: FnOnce(&[u8]) -> Result<(), E>,
+{
+    let (pkt, pkt_len) = {
+        let mut reg = TUNTAP_REGISTRY.write();
+        let dev = reg
+            .devices
+            .get_mut(&ifindex)
+            .filter(|d| d.net_ns_id == ns_id)
+            .ok_or(Ok(TunTapError::NotFound))?;
+        let Some(pkt) = dev.rx_queue.pop_front_retaining_capacity() else {
+            return Err(Ok(TunTapError::WouldBlock));
+        };
+        let pkt_len = pkt.len();
+        dev.rx_queued_bytes = dev.rx_queued_bytes.saturating_sub(pkt_len);
+        dev.in_flight_reads = dev.in_flight_reads.saturating_add(1);
+        dev.in_flight_bytes = dev.in_flight_bytes.saturating_add(pkt_len);
+        (pkt, pkt_len)
+    };
+    let copy_len = pkt_len.min(dst.len());
+    dst[..copy_len].copy_from_slice(&pkt.as_slice()[..copy_len]);
+    if let Err(err) = commit(&dst[..copy_len]) {
+        let wake_id = {
+            let mut reg = TUNTAP_REGISTRY.write();
+            if let Some(dev) = reg
+                .devices
+                .get_mut(&ifindex)
+                .filter(|d| d.net_ns_id == ns_id)
+            {
+                dev.in_flight_reads = dev.in_flight_reads.saturating_sub(1);
+                dev.in_flight_bytes = dev.in_flight_bytes.saturating_sub(pkt_len);
+                let restored = dev
+                    .rx_queue
+                    .push_front_reserved(pkt)
+                    .or_else(|p| dev.rx_queue.try_push_front(p).map_err(|(_, p)| p))
+                    .is_ok();
+                if restored {
+                    dev.rx_queued_bytes = dev.rx_queued_bytes.saturating_add(pkt_len);
+                    Some(dev.dev_id)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(dev_id) = wake_id {
+            wake_tuntap_waiters(dev_id);
+        }
+        return Err(Err(err));
+    }
+    let mut reg = TUNTAP_REGISTRY.write();
+    if let Some(dev) = reg
+        .devices
+        .get_mut(&ifindex)
+        .filter(|d| d.net_ns_id == ns_id)
+    {
+        dev.in_flight_reads = dev.in_flight_reads.saturating_sub(1);
+        dev.in_flight_bytes = dev.in_flight_bytes.saturating_sub(pkt_len);
+        if dev.rx_queue.is_empty() && dev.in_flight_reads == 0 {
+            dev.rx_queue.reclaim_empty_capacity();
+        }
+    }
+    Ok(copy_len)
+}
+
+/// Return `true` iff at least one packet is queued for userspace `read()`.
+pub fn tuntap_has_rx(ns_id: u64, ifindex: u32) -> bool {
+    let reg = TUNTAP_REGISTRY.read();
+    reg.devices
+        .get(&ifindex)
+        .is_some_and(|d| d.net_ns_id == ns_id && !d.rx_queue.is_empty())
+}
+
+/// Validate a userspace `write()` into a TUN/TAP device (checking link-up, attachment,
+/// PI framing, and MTU), returning `(mode, no_pi, mtu, mac)` so `net::stack` can inject
+/// the frame outside locks. Call [`record_tuntap_rx_accepted`] after successful injection.
+pub fn prepare_tuntap_user_write(
+    ns_id: u64,
+    ifindex: u32,
+    raw_len: usize,
+) -> Result<(TunTapMode, bool, u32, EthAddr), TunTapError> {
+    let reg = TUNTAP_REGISTRY.read();
+    let dev = reg
+        .devices
+        .get(&ifindex)
+        .filter(|d| d.net_ns_id == ns_id)
+        .ok_or(TunTapError::NotFound)?;
+    if (dev.admin_flags & IFF_UP) == 0 || !dev.attached {
+        return Err(TunTapError::LinkDown);
+    }
+    let pi_len = if dev.no_pi { 0 } else { TUN_PI_LEN };
+    if raw_len <= pi_len || raw_len > MAX_TUNTAP_PACKET_BYTES {
+        return Err(TunTapError::InvalidPacket);
+    }
+    let payload_len = raw_len - pi_len;
+    let max_payload = match dev.mode {
+        TunTapMode::Tun => dev.mtu as usize,
+        TunTapMode::Tap => crate::ethernet::ETH_HEADER_LEN + dev.mtu as usize,
+    };
+    if payload_len > max_payload {
+        return Err(TunTapError::InvalidPacket);
+    }
+    Ok((dev.mode, dev.no_pi, dev.mtu, dev.mac))
+}
+
+/// Commit RX packet/byte counters on a TUN/TAP device after userspace frame injection succeeds.
+pub fn record_tuntap_rx_accepted(ns_id: u64, ifindex: u32, payload_len: usize) {
+    let mut reg = TUNTAP_REGISTRY.write();
+    if let Some(dev) = reg
+        .devices
+        .get_mut(&ifindex)
+        .filter(|d| d.net_ns_id == ns_id)
+    {
+        dev.rx_packets = dev.rx_packets.saturating_add(1);
+        dev.rx_bytes = dev.rx_bytes.saturating_add(payload_len as u64);
+    }
+}
+
+/// Update administrative flags (`IFF_UP`) on a TUN/TAP device.
+pub fn set_tuntap_flags(
+    ns_id: u64,
+    ifindex: u32,
+    new_flags: u16,
+    change_mask: u16,
+) -> Result<u16, TunTapError> {
+    let mut reg = TUNTAP_REGISTRY.write();
+    let dev = reg
+        .devices
+        .get_mut(&ifindex)
+        .filter(|d| d.net_ns_id == ns_id)
+        .ok_or(TunTapError::NotFound)?;
+    if (change_mask & IFF_UP) != 0 {
+        if (new_flags & IFF_UP) != 0 {
+            dev.admin_flags |= IFF_UP;
+        } else {
+            dev.admin_flags &= !IFF_UP;
+        }
+    }
+    Ok(TunTapRegistry::effective_flags(dev))
+}
+
+/// Update the MTU on a TUN/TAP device.
+pub fn set_tuntap_mtu(ns_id: u64, ifindex: u32, mtu: u32) -> Result<(), TunTapError> {
+    if !(MIN_ETH_MTU..=MAX_ETH_MTU).contains(&mtu) {
+        return Err(TunTapError::InvalidMtu);
+    }
+    let mut reg = TUNTAP_REGISTRY.write();
+    let dev = reg
+        .devices
+        .get_mut(&ifindex)
+        .filter(|d| d.net_ns_id == ns_id)
+        .ok_or(TunTapError::NotFound)?;
+    dev.mtu = mtu;
+    Ok(())
+}
+
+/// Assign an IPv4 address (`addr/prefix_len`) to a TUN/TAP device.
+pub fn add_tuntap_ipv4(
+    ns_id: u64,
+    ifindex: u32,
+    addr: Ipv4Addr,
+    prefix_len: u8,
+) -> Result<(), TunTapError> {
+    if addr.is_unspecified() || addr.is_loopback() || addr.is_broadcast() || addr.is_multicast() {
+        return Err(TunTapError::InvalidAddress);
+    }
+    if prefix_len == 0 || prefix_len > 32 {
+        return Err(TunTapError::InvalidPrefix);
+    }
+    let mut reg = TUNTAP_REGISTRY.write();
+    let dev = reg
+        .devices
+        .get_mut(&ifindex)
+        .filter(|d| d.net_ns_id == ns_id)
+        .ok_or(TunTapError::NotFound)?;
+    if dev
+        .addrs
+        .as_slice()
+        .iter()
+        .any(|a| a.addr == addr && a.prefix_len == prefix_len)
+    {
+        return Err(TunTapError::AddrExists);
+    }
+    if dev.addrs.len() >= MAX_TUNTAP_ADDRS {
+        return Err(TunTapError::TableFull);
+    }
+    dev.addrs
+        .try_push(TunTapIpv4Addr { addr, prefix_len })
+        .map_err(|_| TunTapError::NoMemory)?;
+    Ok(())
+}
+
+/// Remove an IPv4 address from a TUN/TAP device.
+pub fn del_tuntap_ipv4(
+    ns_id: u64,
+    ifindex: u32,
+    addr: Ipv4Addr,
+    prefix_len: u8,
+) -> Result<(), TunTapError> {
+    {
+        let mut reg = TUNTAP_REGISTRY.write();
+        let dev = reg
+            .devices
+            .get_mut(&ifindex)
+            .filter(|d| d.net_ns_id == ns_id)
+            .ok_or(TunTapError::NotFound)?;
+        let pos = dev
+            .addrs
+            .as_slice()
+            .iter()
+            .position(|a| a.addr == addr && (prefix_len == 0 || a.prefix_len == prefix_len))
+            .ok_or(TunTapError::NotFound)?;
+        dev.addrs.remove(pos);
+    }
+    crate::nat::nat_purge_ip(ns_id, addr);
+    Ok(())
+}
+
+/// List snapshots of all TUN/TAP devices in `ns_id`.
+pub fn list_tuntap_links(ns_id: u64) -> Result<Vec<TunTapLinkSnapshot>, TunTapError> {
+    let reg = TUNTAP_REGISTRY.read();
+    let mut out = Vec::new();
+    for (_, dev) in reg.devices.iter() {
+        if dev.net_ns_id == ns_id {
+            out.try_reserve(1).map_err(|_| TunTapError::NoMemory)?;
+            out.push(TunTapRegistry::snapshot_device(dev)?);
+        }
+    }
+    Ok(out)
+}
+
+/// Look up a TUN/TAP snapshot in `ns_id` by `ifindex`.
+pub fn lookup_tuntap_by_index(ns_id: u64, ifindex: u32) -> Result<TunTapLinkSnapshot, TunTapError> {
+    let reg = TUNTAP_REGISTRY.read();
+    let dev = reg
+        .devices
+        .get(&ifindex)
+        .filter(|d| d.net_ns_id == ns_id)
+        .ok_or(TunTapError::NotFound)?;
+    TunTapRegistry::snapshot_device(dev)
+}
+
+/// Look up a TUN/TAP snapshot in `ns_id` by interface name.
+pub fn lookup_tuntap_by_name(ns_id: u64, name: &str) -> Result<TunTapLinkSnapshot, TunTapError> {
+    let reg = TUNTAP_REGISTRY.read();
+    let dev = reg
+        .devices
+        .iter()
+        .find_map(|(_, d)| (d.net_ns_id == ns_id && d.name.as_str() == name).then_some(d))
+        .ok_or(TunTapError::NotFound)?;
+    TunTapRegistry::snapshot_device(dev)
+}
+
+/// Returns `true` iff `ip` is assigned to any TUN/TAP device in `ns_id`.
+pub fn is_local_tuntap_ip(ns_id: u64, ip: Ipv4Addr) -> bool {
+    let reg = TUNTAP_REGISTRY.read();
+    let found = reg
+        .devices
+        .iter()
+        .any(|(_, d)| d.net_ns_id == ns_id && d.addrs.as_slice().iter().any(|a| a.addr == ip));
+    found
+}
+
+/// Return the primary IPv4 address assigned to TUN/TAP `ifindex` in `ns_id`.
+pub fn tuntap_primary_ip(ns_id: u64, ifindex: u32) -> Option<Ipv4Addr> {
+    let reg = TUNTAP_REGISTRY.read();
+    let dev = reg.devices.get(&ifindex).filter(|d| d.net_ns_id == ns_id)?;
+    dev.addrs.as_slice().first().map(|a| a.addr)
+}
+
+/// Return `(mode, mtu, mac, primary_ip)` for an UP & attached TUN/TAP egress target.
+pub fn resolve_tuntap_tx(
+    ns_id: u64,
+    ifindex: u32,
+) -> Option<(TunTapMode, u32, EthAddr, Option<Ipv4Addr>)> {
+    let reg = TUNTAP_REGISTRY.read();
+    let dev = reg.devices.get(&ifindex).filter(|d| d.net_ns_id == ns_id)?;
+    if (dev.admin_flags & IFF_UP) == 0 || !dev.attached {
+        return None;
+    }
+    Some((
+        dev.mode,
+        dev.mtu,
+        dev.mac,
+        dev.addrs.as_slice().first().map(|a| a.addr),
+    ))
+}
+
+/// Drain all TUN/TAP devices owned by a dying namespace `ns_id`.
+pub fn tuntap_drain_ns(ns_id: u64) {
+    let mut removed_ids = [0u64; MAX_TUNTAP_DEVICES];
+    let mut removed_ifindices = [0u32; MAX_TUNTAP_DEVICES];
+    let mut len = 0usize;
+
+    {
+        let mut reg = TUNTAP_REGISTRY.write();
+        for (&ifindex, dev) in reg.devices.iter() {
+            if dev.net_ns_id == ns_id && len < MAX_TUNTAP_DEVICES {
+                removed_ifindices[len] = ifindex;
+                removed_ids[len] = dev.dev_id;
+                len += 1;
+            }
+        }
+        for &ifindex in &removed_ifindices[..len] {
+            reg.devices.remove(&ifindex);
+        }
+    }
+
+    for &ifindex in &removed_ifindices[..len] {
+        crate::bridge::detach_bridge_port(ifindex);
+    }
+    for &id in &removed_ids[..len] {
+        wake_tuntap_waiters(id);
+    }
+}
+
+/// Extract EtherType from a Layer-3 IP packet (IPv4 or IPv6) for `tun_pi`.
+#[inline]
+pub fn detect_ip_ethertype(pkt: &[u8]) -> Option<u16> {
+    let version = pkt.first()? >> 4;
+    match version {
+        4 => Some(ETHERTYPE_IPV4),
+        6 => Some(ETHERTYPE_IPV6),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tuntap_lifecycle_pi_framing_and_drain() {
+        let ns = 8301;
+        let info = attach_or_create_tuntap(ns, "tun0", IFF_TUN).expect("create tun0");
+        assert!(is_tuntap_ifindex(info.ifindex));
+        assert_eq!(info.name, "tun0");
+        assert_eq!(info.mode, TunTapMode::Tun);
+        assert!(!info.no_pi);
+
+        // Busy while attached.
+        assert_eq!(
+            attach_or_create_tuntap(ns, "tun0", IFF_TUN).unwrap_err(),
+            TunTapError::Busy
+        );
+
+        // Down -> enqueue fails with LinkDown.
+        assert_eq!(
+            enqueue_kernel_to_tuntap(ns, info.ifindex, &[0x45; 20], ETHERTYPE_IPV4),
+            Err(TunTapError::LinkDown)
+        );
+
+        // Bring UP & enqueue packet -> read includes 4-byte tun_pi header.
+        set_tuntap_flags(ns, info.ifindex, IFF_UP, IFF_UP).expect("up");
+        add_tuntap_ipv4(ns, info.ifindex, Ipv4Addr([10, 8, 0, 1]), 24).expect("ip");
+        assert!(is_local_tuntap_ip(ns, Ipv4Addr([10, 8, 0, 1])));
+
+        let pkt = [
+            0x45u8, 0, 0, 20, 0, 0, 0, 0, 64, 1, 0, 0, 10, 8, 0, 1, 10, 8, 0, 2,
+        ];
+        enqueue_kernel_to_tuntap(ns, info.ifindex, &pkt, ETHERTYPE_IPV4).expect("enqueue");
+        assert!(tuntap_has_rx(ns, info.ifindex));
+
+        let mut out = [0u8; 64];
+        let n = dequeue_tuntap_rx(ns, info.ifindex, &mut out).expect("dequeue");
+        assert_eq!(n, TUN_PI_LEN + pkt.len());
+        assert_eq!(&out[..4], &[0, 0, 0x08, 0x00]);
+        assert_eq!(&out[4..n], &pkt);
+        assert!(!tuntap_has_rx(ns, info.ifindex));
+
+        // Non-persistent detach deletes the interface.
+        let (deleted, _) = detach_tuntap(ns, info.ifindex);
+        assert!(deleted);
+        assert!(lookup_tuntap_by_index(ns, info.ifindex).is_err());
+    }
+}

@@ -483,6 +483,9 @@ fn fd_read_callback(
         if file_clone.is_pty() {
             return file_clone.pty_read_with_commit(buf, copyout);
         }
+        if file_clone.is_tuntap() {
+            return file_clone.tuntap_read_with_commit(buf, copyout);
+        }
 
         // Serialize the shared open-file description, read at the
         // current offset, copy out, and publish the new offset last. A usercopy

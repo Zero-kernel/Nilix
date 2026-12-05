@@ -1326,6 +1326,206 @@ impl Drop for NetlinkSocketFile {
     }
 }
 
+/// File descriptor wrapper for `AF_PACKET` (`SOCK_RAW` / `SOCK_DGRAM`) and
+/// `AF_INET` `SOCK_RAW` sockets (32 bytes, stored inline inside `FileDescriptor` SBO).
+pub(crate) struct PacketSocketFile {
+    cap_id: core::sync::atomic::AtomicU64,
+    pub(super) packet_id: u64,
+    cached_sock: alloc::sync::Weak<crate::packet_sock::PacketSocketState>,
+    status_flags: alloc::sync::Arc<core::sync::atomic::AtomicU32>,
+}
+
+const _: () = assert!(core::mem::size_of::<PacketSocketFile>() == 32);
+
+impl Clone for PacketSocketFile {
+    fn clone(&self) -> Self {
+        Self {
+            cap_id: core::sync::atomic::AtomicU64::new(
+                self.cap_id.load(core::sync::atomic::Ordering::Acquire),
+            ),
+            packet_id: self.packet_id,
+            cached_sock: self.cached_sock.clone(),
+            status_flags: alloc::sync::Arc::clone(&self.status_flags),
+        }
+    }
+}
+
+impl PacketSocketFile {
+    pub(super) fn new_with_sock(
+        cap_id: cap::CapId,
+        sock: &alloc::sync::Arc<crate::packet_sock::PacketSocketState>,
+    ) -> Self {
+        Self {
+            cap_id: core::sync::atomic::AtomicU64::new(cap_id.raw()),
+            packet_id: sock.id,
+            cached_sock: alloc::sync::Arc::downgrade(sock),
+            status_flags: sock.file_status_flags_arc(),
+        }
+    }
+
+    pub(super) fn new_detached_with_sock(
+        packet_id: u64,
+        cached_sock: alloc::sync::Weak<crate::packet_sock::PacketSocketState>,
+        status_flags: alloc::sync::Arc<core::sync::atomic::AtomicU32>,
+    ) -> Self {
+        Self {
+            cap_id: core::sync::atomic::AtomicU64::new(cap::CapId::INVALID.raw()),
+            packet_id,
+            cached_sock,
+            status_flags,
+        }
+    }
+
+    #[inline]
+    pub(super) fn cached_sock_upgrade(
+        &self,
+    ) -> Option<alloc::sync::Arc<crate::packet_sock::PacketSocketState>> {
+        self.cached_sock
+            .upgrade()
+            .filter(|s| s.id == self.packet_id)
+    }
+
+    #[inline]
+    pub(super) fn resolve_sock(
+        &self,
+    ) -> Option<alloc::sync::Arc<crate::packet_sock::PacketSocketState>> {
+        if let Some(sock) = self.cached_sock_upgrade() {
+            return Some(sock);
+        }
+        crate::packet_sock::get_packet_socket(self.packet_id)
+    }
+
+    #[inline]
+    pub(super) fn is_nonblocking_fast(&self) -> bool {
+        (self
+            .status_flags
+            .load(core::sync::atomic::Ordering::Acquire)
+            & crate::process::FILE_STATUS_NONBLOCK)
+            != 0
+    }
+
+    #[inline]
+    pub(super) fn cap_id_val(&self) -> cap::CapId {
+        cap::CapId(self.cap_id.load(core::sync::atomic::Ordering::Acquire))
+    }
+}
+
+impl crate::process::FileOps for PacketSocketFile {
+    fn status_flags(&self) -> Result<u32, SyscallError> {
+        let flags = self
+            .status_flags
+            .load(core::sync::atomic::Ordering::Acquire);
+        Ok(2 | flags)
+    }
+
+    fn set_status_flags(&self, flags: u32) -> Result<(), SyscallError> {
+        let flags = crate::process::mutable_file_status_bits(flags)?;
+        self.status_flags
+            .store(flags, core::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    fn clone_box(&self) -> Result<crate::process::FileDescriptor, ()> {
+        self.try_clone_box()
+    }
+
+    fn try_clone_box(&self) -> Result<crate::process::FileDescriptor, ()> {
+        let prepared = crate::process::FileDescriptor::try_prepare(mm::HeapClass::SocketObject)?;
+        if let Some(sock) = self.resolve_sock() {
+            if !sock.increment_refcount() {
+                return Err(());
+            }
+        }
+        Ok(prepared.finalize(self.clone()))
+    }
+
+    fn try_clone_detached_for_transfer(&self) -> Result<crate::process::FileDescriptor, ()> {
+        let prepared = crate::process::FileDescriptor::try_prepare(mm::HeapClass::SocketObject)?;
+        if let Some(sock) = self.resolve_sock() {
+            if !sock.increment_refcount() {
+                return Err(());
+            }
+        }
+        Ok(prepared.finalize(PacketSocketFile::new_detached_with_sock(
+            self.packet_id,
+            self.cached_sock.clone(),
+            alloc::sync::Arc::clone(&self.status_flags),
+        )))
+    }
+
+    fn cap_id(&self) -> Option<cap::CapId> {
+        let raw = self.cap_id.load(core::sync::atomic::Ordering::Acquire);
+        (raw != 0).then_some(cap::CapId(raw))
+    }
+
+    fn set_cap_id(&self, id: cap::CapId) {
+        let _ = self.cap_id.compare_exchange(
+            0,
+            id.raw(),
+            core::sync::atomic::Ordering::AcqRel,
+            core::sync::atomic::Ordering::Acquire,
+        );
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+        self
+    }
+
+    fn type_name(&self) -> &'static str {
+        "PacketSocketFile"
+    }
+
+    fn poll_arm(&self) -> crate::poll::PollArm {
+        crate::poll::PollArm::PacketSocket {
+            cap_id: self.cap_id_val(),
+            packet_id: self.packet_id,
+        }
+    }
+
+    fn stat(&self) -> Result<VfsStat, SyscallError> {
+        Ok(VfsStat {
+            dev: 0,
+            ino: self.packet_id,
+            nlink: 1,
+            mode: S_IFSOCK | 0o666,
+            uid: 0,
+            gid: 0,
+            pad0: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime_sec: 0,
+            atime_nsec: 0,
+            mtime_sec: 0,
+            mtime_nsec: 0,
+            ctime_sec: 0,
+            ctime_nsec: 0,
+            unused0: 0,
+            unused1: 0,
+            unused2: 0,
+        })
+    }
+
+    fn try_stat_fast(&self) -> Option<Result<VfsStat, SyscallError>> {
+        Some(self.stat())
+    }
+}
+
+impl Drop for PacketSocketFile {
+    fn drop(&mut self) {
+        if let Some(sock) = crate::packet_sock::get_packet_socket(self.packet_id) {
+            if sock.decrement_refcount() == 0 {
+                crate::packet_sock::remove_packet_socket(self.packet_id);
+            }
+        }
+    }
+}
+
 /// `epoll(7)` file descriptor wrapper for `fd_table`.
 ///
 /// 24 bytes (`align 8`), stored 100% inline inside `FileDescriptor`'s 40-byte SBO.

@@ -428,6 +428,10 @@ pub enum CapObject {
     /// from `Socket` and `UnixSocket`).
     NetlinkSocket(Socket),
 
+    /// AF_PACKET or AF_INET SOCK_RAW socket identity (plain data, disjoint from
+    /// TCP/UDP `Socket`, `UnixSocket`, and `NetlinkSocket`).
+    PacketSocket(Socket),
+
     /// epoll instance identity (plain data, NO Arc).
     Epoll(u64),
 
@@ -485,6 +489,7 @@ impl CapObject {
             CapObject::Socket(_)
                 | CapObject::UnixSocket(_)
                 | CapObject::NetlinkSocket(_)
+                | CapObject::PacketSocket(_)
                 | CapObject::Epoll(_)
                 | CapObject::EventFd(_)
                 | CapObject::TimerFd(_)
@@ -507,6 +512,9 @@ impl fmt::Debug for CapObject {
             }
             CapObject::NetlinkSocket(s) => {
                 write!(f, "NetlinkSocket(id={}, ns={})", s.socket_id, s.net_ns_id)
+            }
+            CapObject::PacketSocket(s) => {
+                write!(f, "PacketSocket(id={}, ns={})", s.socket_id, s.net_ns_id)
             }
             CapObject::Epoll(id) => write!(f, "Epoll(id={})", id),
             CapObject::EventFd(id) => write!(f, "EventFd(id={})", id),

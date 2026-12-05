@@ -51,6 +51,17 @@ pub(super) enum FdKind {
     NetlinkSocket {
         netlink_id: u64,
     },
+    /// A live AF_PACKET or AF_INET SOCK_RAW socket fd (cap validated, ns snapshotted under Process lock).
+    PacketSocket {
+        packet_id: u64,
+        caller_ns_id: cap::NamespaceId,
+    },
+    /// A `/dev/net/tun` fd (Copy-only identifiers).
+    TunTap {
+        dev_id: u64,
+        ns_id: u64,
+        ifindex: u32,
+    },
     /// A live epoll fd (cap validated under the Process lock).
     Epoll {
         epoll_id: u64,
@@ -98,6 +109,8 @@ impl FdKind {
             Self::Socket { socket_id, .. } => Some(WaitKey::InetSocket(*socket_id)),
             Self::UnixSocket { unix_id, .. } => Some(WaitKey::UnixSocket(*unix_id)),
             Self::NetlinkSocket { netlink_id } => Some(WaitKey::NetlinkSocket(*netlink_id)),
+            Self::PacketSocket { packet_id, .. } => Some(WaitKey::PacketSocket(*packet_id)),
+            Self::TunTap { dev_id, .. } => (*dev_id != 0).then_some(WaitKey::TunTap(*dev_id)),
             Self::Epoll { epoll_id } => Some(WaitKey::Epoll(*epoll_id)),
             Self::EventFd { eventfd_id } => Some(WaitKey::EventFd(*eventfd_id)),
             Self::TimerFd { timerfd_id } => Some(WaitKey::TimerFd(*timerfd_id)),
@@ -194,6 +207,29 @@ pub(super) fn poll_classify(process: &crate::process::Process, fd: i32) -> FdKin
                     Err(_) => FdKind::SocketStale,
                 }
             }
+            crate::poll::PollArm::PacketSocket { cap_id, packet_id } => {
+                match process.capability_lookup(cap_id) {
+                    Ok(entry) => match &entry.object {
+                        cap::CapObject::PacketSocket(ref h) if h.socket_id == packet_id => {
+                            FdKind::PacketSocket {
+                                packet_id,
+                                caller_ns_id: process.net_ns.id(),
+                            }
+                        }
+                        _ => FdKind::SocketStale,
+                    },
+                    Err(_) => FdKind::SocketStale,
+                }
+            }
+            crate::poll::PollArm::TunTap {
+                dev_id,
+                ns_id,
+                ifindex,
+            } => FdKind::TunTap {
+                dev_id,
+                ns_id,
+                ifindex,
+            },
             crate::poll::PollArm::Pty { pty_gen, is_master } => FdKind::Pty { pty_gen, is_master },
             crate::poll::PollArm::Epoll { cap_id, epoll_id } => {
                 match process.capability_lookup(cap_id) {
@@ -385,6 +421,17 @@ pub(super) fn poll_probe(kind: &FdKind) -> i16 {
                     })
                 }
             }
+        }
+        FdKind::PacketSocket {
+            packet_id,
+            caller_ns_id,
+        } => match crate::packet_sock::get_packet_socket(*packet_id) {
+            None => POLLIN | POLLERR | POLLHUP,
+            Some(s) if s.net_ns_id() != *caller_ns_id => POLLIN | POLLERR | POLLHUP,
+            Some(s) => status_to_bits(&s.poll_readiness()),
+        },
+        FdKind::TunTap { ns_id, ifindex, .. } => {
+            status_to_bits(&crate::tuntap::poll_status_for_ifindex(*ns_id, *ifindex))
         }
         FdKind::Pty { pty_gen, is_master } => {
             status_to_bits(&crate::pty::poll_status_by_generation(*pty_gen, *is_master))
