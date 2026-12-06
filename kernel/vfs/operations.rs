@@ -6265,6 +6265,18 @@ impl Vfs {
         path::render_mounts_locks(&context, &mut locks)
     }
 
+    /// Render active mounts in Linux `/proc/<pid>/mountinfo` format for a
+    /// target process's snapshotted mount namespace and root handle.
+    pub(crate) fn render_mountinfo_for_process(
+        &self,
+        mount_ns: &Arc<MountNamespace>,
+        fs_root: &Option<Arc<dyn kernel_core::fs_context::FsDirectoryHandle>>,
+    ) -> Result<mm::AdmittedString, FsError> {
+        let table = self.ensure_namespace_table(mount_ns)?;
+        let mut locks = path::ViewLock::new_releasable(&table);
+        path::render_mountinfo_locks(fs_root, &mut locks)
+    }
+
     #[cfg(test)]
     pub(crate) fn render_mounts_in_namespace(
         &self,

@@ -2465,6 +2465,166 @@ pub(crate) fn render_mounts_locks(
     Ok(out)
 }
 
+/// Format active mounts visible under `root_handle` in Linux `/proc/<pid>/mountinfo` format:
+/// `<mount_id> <parent_id> 0:<fs_id> / <target> <mount_opts> - <fstype> <source> <super_opts>\n`.
+pub(crate) fn render_mountinfo_locks(
+    root_handle: &Option<Arc<dyn kernel_core::fs_context::FsDirectoryHandle>>,
+    locks: &mut ViewLock<'_>,
+) -> Result<mm::AdmittedString, FsError> {
+    use core::fmt::Write;
+    let (root, snapshot) = {
+        let view = locks.view();
+        let root = handle_path(root_handle, view)?;
+        let mut snap: AdmittedVec<(Arc<Mount>, u64)> = AdmittedVec::new(HeapClass::Procfs);
+        snap.try_reserve(view.mounts.len())
+            .map_err(|_| FsError::NoMem)?;
+        for (_, mount) in view.mounts.iter() {
+            snap.try_push((mount.clone(), view.epoch))
+                .map_err(|_| FsError::NoMem)?;
+        }
+        (root, snap)
+    };
+    struct MountInfoRow {
+        target: mm::AdmittedString,
+        mount_id: u64,
+        parent_id: u64,
+        fs_id: u64,
+        source: Option<Arc<MountSource>>,
+        fs_type: &'static str,
+        readonly: bool,
+        flags: u64,
+    }
+    let mut entries: AdmittedVec<MountInfoRow> = AdmittedVec::new(HeapClass::Procfs);
+    entries
+        .try_reserve(snapshot.len())
+        .map_err(|_| FsError::NoMem)?;
+
+    for (mount, epoch) in snapshot.iter() {
+        let mut cur = mount.root(*epoch);
+        let mut rendered = mm::AdmittedString::new(HeapClass::Procfs);
+        let mut reached_root = false;
+        // When the target process is chrooted into a subdirectory of `mount`,
+        // `mount.root()` is an ancestor of `root` so walking upward never hits
+        // `root`; emit the containing mount as `"/"` (matching Linux `show_mountinfo`).
+        if mount.id == root.mount.id {
+            rendered.try_push_str("/").map_err(|_| FsError::NoMem)?;
+            reached_root = true;
+        } else {
+            for _ in 0..MAX_ANCESTORS {
+                if cur.same(&root) {
+                    if rendered.is_empty() {
+                        rendered.try_push_str("/").map_err(|_| FsError::NoMem)?;
+                    }
+                    reached_root = true;
+                    break;
+                }
+                let up_res = parent_with_locks(&cur, &root, locks, true, false);
+                let Ok(Some((up, name, _))) = up_res else {
+                    break;
+                };
+                if !name.is_empty() {
+                    let length = rendered
+                        .len()
+                        .checked_add(name.len() + 1)
+                        .ok_or(FsError::NameTooLong)?;
+                    if length > 4096 {
+                        return Err(FsError::NameTooLong);
+                    }
+                    let mut next = mm::AdmittedString::new(HeapClass::Procfs);
+                    next.try_reserve(length).map_err(|_| FsError::NoMem)?;
+                    next.try_push_str("/").map_err(|_| FsError::NoMem)?;
+                    next.try_push_str(&name).map_err(|_| FsError::NoMem)?;
+                    next.try_push_str(rendered.as_str())
+                        .map_err(|_| FsError::NoMem)?;
+                    rendered = next;
+                }
+                if up.same(&cur) {
+                    break;
+                }
+                cur = up;
+            }
+        }
+        if reached_root {
+            let parent_id = if mount.parent_id == 0 {
+                mount.id
+            } else {
+                mount.parent_id
+            };
+            entries
+                .try_push(MountInfoRow {
+                    target: rendered,
+                    mount_id: mount.id,
+                    parent_id,
+                    fs_id: mount.fs.fs_id(),
+                    source: mount.state.source.clone(),
+                    fs_type: mount.fs.fs_type(),
+                    readonly: mount.is_readonly(),
+                    flags: mount.flags(),
+                })
+                .map_err(|_| FsError::NoMem)?;
+        }
+    }
+
+    entries.sort_unstable_by(|a, b| {
+        a.target
+            .as_str()
+            .cmp(b.target.as_str())
+            .then_with(|| a.mount_id.cmp(&b.mount_id))
+    });
+
+    let write_mount_opts =
+        |out: &mut mm::AdmittedString, readonly: bool, flags: u64| -> Result<(), FsError> {
+            out.write_str(if readonly { "ro" } else { "rw" })
+                .map_err(|_| FsError::NoMem)?;
+            if (flags & MOUNT_FLAG_NOSUID) != 0 {
+                out.write_str(",nosuid").map_err(|_| FsError::NoMem)?;
+            }
+            if (flags & MOUNT_FLAG_NODEV) != 0 {
+                out.write_str(",nodev").map_err(|_| FsError::NoMem)?;
+            }
+            if (flags & MOUNT_FLAG_NOEXEC) != 0 {
+                out.write_str(",noexec").map_err(|_| FsError::NoMem)?;
+            }
+            if (flags & MOUNT_FLAG_NOSYMFOLLOW) != 0 {
+                out.write_str(",nosymfollow").map_err(|_| FsError::NoMem)?;
+            }
+            if (flags & MOUNT_FLAG_NOATIME) != 0 {
+                out.write_str(",noatime").map_err(|_| FsError::NoMem)?;
+            }
+            if (flags & MOUNT_FLAG_NODIRATIME) != 0 {
+                out.write_str(",nodiratime").map_err(|_| FsError::NoMem)?;
+            }
+            Ok(())
+        };
+
+    let mut out = mm::AdmittedString::new(HeapClass::Procfs);
+    for row in entries.iter() {
+        let source_field = row
+            .source
+            .as_deref()
+            .map(MountSource::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(row.fs_type);
+        write!(
+            &mut out,
+            "{} {} 0:{} / ",
+            row.mount_id, row.parent_id, row.fs_id
+        )
+        .map_err(|_| FsError::NoMem)?;
+        write_escaped_mount_field(&mut out, &row.target)?;
+        out.write_str(" ").map_err(|_| FsError::NoMem)?;
+        write_mount_opts(&mut out, row.readonly, row.flags)?;
+        out.write_str(" - ").map_err(|_| FsError::NoMem)?;
+        write_escaped_mount_field(&mut out, row.fs_type)?;
+        out.write_str(" ").map_err(|_| FsError::NoMem)?;
+        write_escaped_mount_field(&mut out, source_field)?;
+        out.write_str(" ").map_err(|_| FsError::NoMem)?;
+        write_mount_opts(&mut out, row.readonly, row.flags)?;
+        out.write_str("\n").map_err(|_| FsError::NoMem)?;
+    }
+    Ok(out)
+}
+
 pub(crate) fn resolve(
     context: &OperationContext,
     view: &MountView,

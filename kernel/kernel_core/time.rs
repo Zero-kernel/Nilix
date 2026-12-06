@@ -742,6 +742,14 @@ pub fn next_idle_wake_delta_ns(cpu: usize) -> u64 {
             }
             max_delta_ns = max_delta_ns.min(throttle_until_ns.saturating_sub(ref_ns));
         }
+
+        if let Some(dl_replenish_ns) = crate::process::earliest_dl_replenish_ns(c) {
+            let tick_ns = now_tick.saturating_mul(1_000_000);
+            if dl_replenish_ns == 0 || dl_replenish_ns <= tick_ns {
+                return MIN_IDLE_NS;
+            }
+            max_delta_ns = max_delta_ns.min(dl_replenish_ns.saturating_sub(tick_ns));
+        }
     }
 
     // Check global POSIX / `ITIMER_REAL` and `timerfd` deadlines (serviced on BSP).
@@ -1173,6 +1181,13 @@ pub(crate) fn settime_posix_timer(
 ) -> Result<(u64, u64), crate::syscall::SyscallError> {
     let now = monotonic_ns();
     let offset = wall_clock_offset_ns();
+    // Snapshot the caller's time namespace BEFORE acquiring `TIMER_REGISTRY`
+    // (never nest PCB lock underneath TIMER_REGISTRY).
+    let caller_time_ns = if abstime && crate::time_namespace::any_nonzero_timens_offsets() {
+        crate::process::current_time_ns()
+    } else {
+        None
+    };
     let mut reg = TIMER_REGISTRY.lock();
     let entry = reg
         .posix
@@ -1180,7 +1195,30 @@ pub(crate) fn settime_posix_timer(
         .find(|e| e.tgid == tgid && e.timer_id == timer_id)
         .ok_or(crate::syscall::SyscallError::EINVAL)?;
     let prev = remaining_pair(entry.expiry_ns, entry.interval_ns, now);
-    entry.expiry_ns = compute_timer_deadline_ns(value_ns, abstime, entry.clock, now, offset);
+    // Check `value_ns == 0` (disarm) BEFORE unapplying the TimeNamespace offset
+    // so a non-zero past absolute deadline in a positive-offset TimeNamespace
+    // arms `Some(0)` for immediate expiry rather than silently disarming.
+    entry.expiry_ns = if value_ns == 0 {
+        None
+    } else if abstime {
+        match entry.clock {
+            TimerClock::Realtime => {
+                compute_timer_deadline_ns(value_ns, true, entry.clock, now, offset)
+            }
+            TimerClock::Monotonic => Some(
+                caller_time_ns
+                    .as_ref()
+                    .map_or(value_ns, |tns| tns.unapply_monotonic_ns(value_ns)),
+            ),
+            TimerClock::Boottime => Some(
+                caller_time_ns
+                    .as_ref()
+                    .map_or(value_ns, |tns| tns.unapply_boottime_ns(value_ns)),
+            ),
+        }
+    } else {
+        compute_timer_deadline_ns(value_ns, false, entry.clock, now, offset)
+    };
     entry.interval_ns = if entry.expiry_ns.is_some() {
         interval_ns
     } else {

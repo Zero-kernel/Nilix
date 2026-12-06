@@ -5084,6 +5084,7 @@ fn try_dispatch_tier1_leaf(
                                 | crate::CLONE_NEWPID
                                 | crate::CLONE_NEWCGROUP
                                 | crate::CLONE_NEWUSER
+                                | crate::CLONE_NEWTIME
                         );
                     if valid_nstype && fd < 0 {
                         Err(SyscallError::EBADF)

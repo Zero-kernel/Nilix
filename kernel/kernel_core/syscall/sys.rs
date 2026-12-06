@@ -445,6 +445,15 @@ pub(super) fn sys_sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u8
     // Update PCB and get info needed for reschedule decision
     let proc_arc = get_process(target_pid).ok_or(SyscallError::ESRCH)?;
     let mut proc = proc_arc.lock();
+    // Global CBS admission covers all online CPUs; disallow narrowing a
+    // SCHED_DEADLINE task's affinity below the online CPU set (matching Linux).
+    let online_mask = crate::process::sched_online_cpu_mask();
+    if proc.sched_policy == SCHED_DEADLINE
+        && online_mask != 0
+        && (new_mask & online_mask) != online_mask
+    {
+        return Err(SyscallError::EBUSY);
+    }
     let old_mask = proc.allowed_cpus;
     proc.allowed_cpus = new_mask;
     if old_mask != new_mask {
@@ -1867,19 +1876,21 @@ pub(super) const SCHED_RESET_ON_FORK: u32 = 0x4000_0000;
 
 /// `sched_setattr(2)` / `sched_getattr(2)` flags.
 pub(super) const SCHED_FLAG_RESET_ON_FORK: u64 = 0x01;
-pub(super) const SCHED_FLAG_RECLAIM: u64 = 0x02;
-pub(super) const SCHED_FLAG_DL_OVERRUN: u64 = 0x04;
 pub(super) const SCHED_FLAG_KEEP_POLICY: u64 = 0x08;
 pub(super) const SCHED_FLAG_KEEP_PARAMS: u64 = 0x10;
 pub(super) const SCHED_FLAG_UTIL_CLAMP_MIN: u64 = 0x20;
 pub(super) const SCHED_FLAG_UTIL_CLAMP_MAX: u64 = 0x40;
 const SCHED_FLAG_ALL_SUPPORTED: u64 = SCHED_FLAG_RESET_ON_FORK
-    | SCHED_FLAG_RECLAIM
-    | SCHED_FLAG_DL_OVERRUN
     | SCHED_FLAG_KEEP_POLICY
     | SCHED_FLAG_KEEP_PARAMS
     | SCHED_FLAG_UTIL_CLAMP_MIN
     | SCHED_FLAG_UTIL_CLAMP_MAX;
+
+/// Upper bound on `SCHED_DEADLINE` runtime/deadline/period values (`2^63 - 1`,
+/// matching Linux `__checkparam_dl`).
+const SCHED_DL_MAX_NS: u64 = i64::MAX as u64;
+/// Minimum accepted `SCHED_DEADLINE` runtime (`1024` ns).
+const SCHED_DL_MIN_RUNTIME_NS: u64 = 1024;
 
 /// Linux `struct sched_attr` wire sizes (VER0 = 48 bytes, VER1 = 56 bytes).
 const SCHED_ATTR_SIZE_VER0: usize = 48;
@@ -1964,7 +1975,9 @@ fn sched_resolve_target(pid: i32) -> Result<(ProcessId, ProcessArc), SyscallErro
         let t = target_arc.lock();
         if matches!(
             t.state,
-            crate::process::ProcessState::Zombie | crate::process::ProcessState::Terminated
+            crate::process::ProcessState::Provisioning
+                | crate::process::ProcessState::Zombie
+                | crate::process::ProcessState::Terminated
         ) {
             return Err(SyscallError::ESRCH);
         }
@@ -2122,6 +2135,14 @@ pub(super) fn sys_sched_setparam(pid: i32, param: *const i32) -> SyscallResult {
     let (target_pid, target_arc) = sched_resolve_target(pid)?;
     let changed = {
         let mut t = target_arc.lock();
+        if matches!(
+            t.state,
+            crate::process::ProcessState::Provisioning
+                | crate::process::ProcessState::Zombie
+                | crate::process::ProcessState::Terminated
+        ) {
+            return Err(SyscallError::ESRCH);
+        }
         if t.sched_policy == SCHED_DEADLINE {
             return Err(SyscallError::EINVAL);
         }
@@ -2187,6 +2208,14 @@ pub(super) fn sys_sched_setscheduler(pid: i32, policy: i32, param: *const i32) -
     let (target_pid, target_arc) = sched_resolve_target(pid)?;
     let changed = {
         let mut t = target_arc.lock();
+        if matches!(
+            t.state,
+            crate::process::ProcessState::Provisioning
+                | crate::process::ProcessState::Zombie
+                | crate::process::ProcessState::Terminated
+        ) {
+            return Err(SyscallError::ESRCH);
+        }
         sched_check_set_permission(
             caller_euid,
             privileged,
@@ -2208,6 +2237,7 @@ pub(super) fn sys_sched_setscheduler(pid: i32, policy: i32, param: *const i32) -
         t.sched_runtime = 0;
         t.sched_deadline = 0;
         t.sched_period = 0;
+        t.dl.release_bandwidth();
         let eff = sched_compute_effective_priority(base_policy, u_prio, t.nice);
         t.priority = eff;
         t.base_dynamic_priority = eff;
@@ -2244,7 +2274,7 @@ pub(super) fn sys_sched_rr_get_interval(pid: i32, tp: *mut u8) -> SyscallResult 
     let (_gid, target_arc) = sched_resolve_target(pid)?;
     let policy = { target_arc.lock().sched_policy };
     let (tv_sec, tv_nsec): (i64, i64) = match policy {
-        SCHED_FIFO => (0, 0),
+        SCHED_FIFO | SCHED_DEADLINE => (0, 0),
         _ => (0, SCHED_RR_DEFAULT_QUANTUM_NS),
     };
     let mut out = [0u8; 16];
@@ -2370,7 +2400,6 @@ pub(super) fn sys_sched_setattr_self_fast_on_cpu(
         return Some(Err(SyscallError::EINVAL));
     }
     let reset_on_fork = (sched_flags & SCHED_FLAG_RESET_ON_FORK) != 0;
-    let dl_only_flags = (sched_flags & (SCHED_FLAG_RECLAIM | SCHED_FLAG_DL_OVERRUN)) != 0;
     let uclamp_min_flag = (sched_flags & SCHED_FLAG_UTIL_CLAMP_MIN) != 0;
     let uclamp_max_flag = (sched_flags & SCHED_FLAG_UTIL_CLAMP_MAX) != 0;
     if (uclamp_min_flag || uclamp_max_flag) && user_size < SCHED_ATTR_SIZE_VER1 {
@@ -2386,6 +2415,14 @@ pub(super) fn sys_sched_setattr_self_fast_on_cpu(
         cpu,
         pid,
         |t| -> Result<(bool, bool), SyscallError> {
+            if matches!(
+                t.state,
+                crate::process::ProcessState::Provisioning
+                    | crate::process::ProcessState::Zombie
+                    | crate::process::ProcessState::Terminated
+            ) {
+                return Err(SyscallError::ESRCH);
+            }
             let old_nice = t.nice;
             let new_policy = if keep_policy {
                 t.sched_policy
@@ -2395,30 +2432,31 @@ pub(super) fn sys_sched_setattr_self_fast_on_cpu(
             if !sched_policy_is_valid_attr(new_policy) {
                 return Err(SyscallError::EINVAL);
             }
-            if dl_only_flags && new_policy != SCHED_DEADLINE {
-                return Err(SyscallError::EINVAL);
-            }
             let (new_rt_prio, new_nice, new_runtime, new_deadline, new_period) = if keep_params {
                 let (min_p, max_p) =
                     sched_priority_range(new_policy).ok_or(SyscallError::EINVAL)?;
                 if t.sched_rt_priority < min_p || t.sched_rt_priority > max_p {
                     return Err(SyscallError::EINVAL);
                 }
-                if new_policy == SCHED_DEADLINE
-                    && (t.sched_runtime == 0
+                if new_policy == SCHED_DEADLINE {
+                    if t.sched_runtime < SCHED_DL_MIN_RUNTIME_NS
                         || t.sched_deadline < 1024
                         || t.sched_runtime > t.sched_deadline
-                        || t.sched_deadline > t.sched_period)
-                {
-                    return Err(SyscallError::EINVAL);
+                        || t.sched_deadline > t.sched_period
+                        || t.sched_period > SCHED_DL_MAX_NS
+                    {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    (
+                        t.sched_rt_priority,
+                        t.nice,
+                        t.sched_runtime,
+                        t.sched_deadline,
+                        t.sched_period,
+                    )
+                } else {
+                    (t.sched_rt_priority, t.nice, 0, 0, 0)
                 }
-                (
-                    t.sched_rt_priority,
-                    t.nice,
-                    t.sched_runtime,
-                    t.sched_deadline,
-                    t.sched_period,
-                )
             } else {
                 let (min_p, max_p) =
                     sched_priority_range(new_policy).ok_or(SyscallError::EINVAL)?;
@@ -2436,10 +2474,11 @@ pub(super) fn sys_sched_setattr_self_fast_on_cpu(
                     } else {
                         req_period
                     };
-                    if req_runtime == 0
+                    if req_runtime < SCHED_DL_MIN_RUNTIME_NS
                         || req_deadline < 1024
                         || req_runtime > req_deadline
                         || req_deadline > period
+                        || period > SCHED_DL_MAX_NS
                     {
                         return Err(SyscallError::EINVAL);
                     }
@@ -2489,10 +2528,45 @@ pub(super) fn sys_sched_setattr_self_fast_on_cpu(
                 reset_on_fork,
                 uclamp_min_flag || uclamp_max_flag,
             )?;
+            let was_dl = t.sched_policy == SCHED_DEADLINE;
             let was_rt = crate::sched_policy::is_rt_class_policy(t.sched_policy);
+            let dl_params_changed = t.sched_policy != new_policy
+                || t.sched_runtime != new_runtime
+                || t.sched_deadline != new_deadline
+                || t.sched_period != new_period;
             let policy_or_prio_changed = t.sched_policy != new_policy
                 || t.sched_rt_priority != new_rt_prio
-                || old_nice != new_nice;
+                || old_nice != new_nice
+                || dl_params_changed;
+            if new_policy == SCHED_DEADLINE {
+                let online_mask = crate::process::sched_online_cpu_mask();
+                if online_mask != 0 && (t.allowed_cpus & online_mask) != online_mask {
+                    return Err(SyscallError::EPERM);
+                }
+                let new_bw = crate::sched_policy::dl_task_bw_units(new_runtime, new_period);
+                let old_bw = t.dl.reserved_bw_units;
+                if new_bw != old_bw {
+                    crate::sched_policy::dl_admission_update(
+                        old_bw,
+                        new_bw,
+                        cpu_local::num_online_cpus(),
+                    )
+                    .map_err(|()| SyscallError::EBUSY)?;
+                    t.dl.reserved_bw_units = new_bw;
+                }
+                if !was_dl {
+                    let now_ns = crate::time::get_ticks().saturating_mul(1_000_000);
+                    t.dl.init_cbs(now_ns, new_runtime, new_deadline);
+                } else if dl_params_changed {
+                    // Already SCHED_DEADLINE: never unthrottle or refill budget
+                    // on a parameter tweak; clamp remaining runtime to new cap.
+                    t.dl.remaining_runtime_ns =
+                        t.dl.remaining_runtime_ns
+                            .min(new_runtime.min(i64::MAX as u64) as i64);
+                }
+            } else {
+                t.dl.release_bandwidth();
+            }
             t.sched_policy = new_policy;
             t.sched_rt_priority = new_rt_prio;
             t.sched_reset_on_fork = reset_on_fork;
@@ -2622,7 +2696,6 @@ pub(super) fn sys_sched_setattr(pid: i32, attr_ptr: *mut u8, flags: u32) -> Sysc
         return Err(SyscallError::EINVAL);
     }
     let reset_on_fork = (sched_flags & SCHED_FLAG_RESET_ON_FORK) != 0;
-    let dl_only_flags = (sched_flags & (SCHED_FLAG_RECLAIM | SCHED_FLAG_DL_OVERRUN)) != 0;
     let uclamp_min_flag = (sched_flags & SCHED_FLAG_UTIL_CLAMP_MIN) != 0;
     let uclamp_max_flag = (sched_flags & SCHED_FLAG_UTIL_CLAMP_MAX) != 0;
 
@@ -2640,6 +2713,14 @@ pub(super) fn sys_sched_setattr(pid: i32, attr_ptr: *mut u8, flags: u32) -> Sysc
     let (target_pid, target_arc) = sched_resolve_target(pid)?;
     let nice_changed = {
         let mut t = target_arc.lock();
+        if matches!(
+            t.state,
+            crate::process::ProcessState::Provisioning
+                | crate::process::ProcessState::Zombie
+                | crate::process::ProcessState::Terminated
+        ) {
+            return Err(SyscallError::ESRCH);
+        }
         let old_nice = t.nice;
         let new_policy = if keep_policy {
             t.sched_policy
@@ -2649,30 +2730,31 @@ pub(super) fn sys_sched_setattr(pid: i32, attr_ptr: *mut u8, flags: u32) -> Sysc
         if !sched_policy_is_valid_attr(new_policy) {
             return Err(SyscallError::EINVAL);
         }
-        if dl_only_flags && new_policy != SCHED_DEADLINE {
-            return Err(SyscallError::EINVAL);
-        }
 
         let (new_rt_prio, new_nice, new_runtime, new_deadline, new_period) = if keep_params {
             let (min_p, max_p) = sched_priority_range(new_policy).ok_or(SyscallError::EINVAL)?;
             if t.sched_rt_priority < min_p || t.sched_rt_priority > max_p {
                 return Err(SyscallError::EINVAL);
             }
-            if new_policy == SCHED_DEADLINE
-                && (t.sched_runtime == 0
+            if new_policy == SCHED_DEADLINE {
+                if t.sched_runtime < SCHED_DL_MIN_RUNTIME_NS
                     || t.sched_deadline < 1024
                     || t.sched_runtime > t.sched_deadline
-                    || t.sched_deadline > t.sched_period)
-            {
-                return Err(SyscallError::EINVAL);
+                    || t.sched_deadline > t.sched_period
+                    || t.sched_period > SCHED_DL_MAX_NS
+                {
+                    return Err(SyscallError::EINVAL);
+                }
+                (
+                    t.sched_rt_priority,
+                    t.nice,
+                    t.sched_runtime,
+                    t.sched_deadline,
+                    t.sched_period,
+                )
+            } else {
+                (t.sched_rt_priority, t.nice, 0, 0, 0)
             }
-            (
-                t.sched_rt_priority,
-                t.nice,
-                t.sched_runtime,
-                t.sched_deadline,
-                t.sched_period,
-            )
         } else {
             let (min_p, max_p) = sched_priority_range(new_policy).ok_or(SyscallError::EINVAL)?;
             if req_priority < min_p || req_priority > max_p {
@@ -2687,10 +2769,11 @@ pub(super) fn sys_sched_setattr(pid: i32, attr_ptr: *mut u8, flags: u32) -> Sysc
                 } else {
                     req_period
                 };
-                if req_runtime == 0
+                if req_runtime < SCHED_DL_MIN_RUNTIME_NS
                     || req_deadline < 1024
                     || req_runtime > req_deadline
                     || req_deadline > period
+                    || period > SCHED_DL_MAX_NS
                 {
                     return Err(SyscallError::EINVAL);
                 }
@@ -2730,10 +2813,45 @@ pub(super) fn sys_sched_setattr(pid: i32, attr_ptr: *mut u8, flags: u32) -> Sysc
             uclamp_min_flag || uclamp_max_flag,
         )?;
 
+        let was_dl = t.sched_policy == SCHED_DEADLINE;
         let was_rt = crate::sched_policy::is_rt_class_policy(t.sched_policy);
+        let dl_params_changed = t.sched_policy != new_policy
+            || t.sched_runtime != new_runtime
+            || t.sched_deadline != new_deadline
+            || t.sched_period != new_period;
         let policy_or_prio_changed = t.sched_policy != new_policy
             || t.sched_rt_priority != new_rt_prio
-            || old_nice != new_nice;
+            || old_nice != new_nice
+            || dl_params_changed;
+        if new_policy == SCHED_DEADLINE {
+            let online_mask = crate::process::sched_online_cpu_mask();
+            if online_mask != 0 && (t.allowed_cpus & online_mask) != online_mask {
+                return Err(SyscallError::EPERM);
+            }
+            let new_bw = crate::sched_policy::dl_task_bw_units(new_runtime, new_period);
+            let old_bw = t.dl.reserved_bw_units;
+            if new_bw != old_bw {
+                crate::sched_policy::dl_admission_update(
+                    old_bw,
+                    new_bw,
+                    cpu_local::num_online_cpus(),
+                )
+                .map_err(|()| SyscallError::EBUSY)?;
+                t.dl.reserved_bw_units = new_bw;
+            }
+            if !was_dl {
+                let now_ns = crate::time::get_ticks().saturating_mul(1_000_000);
+                t.dl.init_cbs(now_ns, new_runtime, new_deadline);
+            } else if dl_params_changed {
+                // Already SCHED_DEADLINE: never unthrottle or refill budget on
+                // a parameter tweak; clamp remaining runtime to the new cap.
+                t.dl.remaining_runtime_ns =
+                    t.dl.remaining_runtime_ns
+                        .min(new_runtime.min(i64::MAX as u64) as i64);
+            }
+        } else {
+            t.dl.release_bandwidth();
+        }
         t.sched_policy = new_policy;
         t.sched_rt_priority = new_rt_prio;
         t.sched_reset_on_fork = reset_on_fork;

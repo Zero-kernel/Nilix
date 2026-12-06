@@ -64,15 +64,302 @@ pub const SCHED_PRIO_TO_WEIGHT: [u64; 40] = [
     /*  10 */ 110, 87, 70, 56, 45, /*  15 */ 36, 29, 23, 18, 15,
 ];
 
+/// Fixed-point scale for `SCHED_DEADLINE` CBS admission control (`2^20`).
+pub const DL_BW_SCALE: u64 = 1 << 20;
+/// Maximum fraction of total online CPU capacity assignable to `SCHED_DEADLINE`
+/// tasks (95%, matching Linux `sched_rt_runtime_us = 950_000 / 1_000_000`).
+pub const DL_MAX_BW_NUM: u64 = 950_000;
+pub const DL_MAX_BW_DEN: u64 = 1_000_000;
+
+/// Global sum of admitted `SCHED_DEADLINE` task bandwidths in `DL_BW_SCALE` units.
+static DL_TOTAL_BW_UNITS: AtomicU64 = AtomicU64::new(0);
+
+/// Compute the ceiling fixed-point CBS bandwidth units (`runtime / period * DL_BW_SCALE`)
+/// for a `SCHED_DEADLINE` task (`runtime > 0`, `period >= runtime`).
+#[inline]
+pub const fn dl_task_bw_units(runtime_ns: u64, period_ns: u64) -> u64 {
+    if runtime_ns == 0 || period_ns == 0 {
+        return 0;
+    }
+    let num = (runtime_ns as u128)
+        .saturating_mul(DL_BW_SCALE as u128)
+        .saturating_add((period_ns as u128) - 1);
+    let units = num / (period_ns as u128);
+    if units == 0 {
+        1
+    } else if units > u64::MAX as u128 {
+        u64::MAX
+    } else {
+        units as u64
+    }
+}
+
+/// Compute the global CBS admission ceiling for `online_cpus` CPUs.
+#[inline]
+pub const fn dl_max_bw_units(online_cpus: usize) -> u64 {
+    let cpus = if online_cpus == 0 {
+        1u128
+    } else {
+        online_cpus as u128
+    };
+    let max = (cpus
+        .saturating_mul(DL_MAX_BW_NUM as u128)
+        .saturating_mul(DL_BW_SCALE as u128))
+        / (DL_MAX_BW_DEN as u128);
+    if max > u64::MAX as u128 {
+        u64::MAX
+    } else {
+        max as u64
+    }
+}
+
+/// Atomically adjust the global `SCHED_DEADLINE` admission ledger from `old_bw`
+/// to `new_bw`, failing with `Err(())` (`EBUSY`) if a single task exceeds
+/// `dl_max_bw_units(1)` (95% of 1 CPU) or total bandwidth would exceed
+/// `dl_max_bw_units(online_cpus)`.
+pub fn dl_admission_update(old_bw: u64, new_bw: u64, online_cpus: usize) -> Result<(), ()> {
+    if new_bw > dl_max_bw_units(1) {
+        return Err(());
+    }
+    let cap = dl_max_bw_units(online_cpus);
+    let mut cur = DL_TOTAL_BW_UNITS.load(AtomicOrdering::Acquire);
+    loop {
+        let base = cur.saturating_sub(old_bw);
+        let next = base.checked_add(new_bw).ok_or(())?;
+        if new_bw > old_bw && next > cap {
+            return Err(());
+        }
+        match DL_TOTAL_BW_UNITS.compare_exchange_weak(
+            cur,
+            next,
+            AtomicOrdering::AcqRel,
+            AtomicOrdering::Acquire,
+        ) {
+            Ok(_) => return Ok(()),
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+/// Release previously admitted `SCHED_DEADLINE` bandwidth units back to the global ledger.
+pub fn dl_admission_release(bw: u64) {
+    if bw == 0 {
+        return;
+    }
+    let mut cur = DL_TOTAL_BW_UNITS.load(AtomicOrdering::Acquire);
+    loop {
+        let next = cur.saturating_sub(bw);
+        match DL_TOTAL_BW_UNITS.compare_exchange_weak(
+            cur,
+            next,
+            AtomicOrdering::AcqRel,
+            AtomicOrdering::Acquire,
+        ) {
+            Ok(_) => return,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+/// Snapshot of total currently admitted `SCHED_DEADLINE` bandwidth units.
+#[inline]
+pub fn dl_total_bw_units() -> u64 {
+    DL_TOTAL_BW_UNITS.load(AtomicOrdering::Acquire)
+}
+
+/// Per-task `SCHED_DEADLINE` Constant Bandwidth Server (CBS) runtime state.
+///
+/// Automatically releases any reserved global CBS admission bandwidth on `Drop`
+/// so killed, exited, or dropped processes can never leak system DL capacity.
+#[derive(Debug, Default)]
+pub struct DeadlineEntity {
+    /// Current CBS absolute deadline (in monotonic scheduler tick-ns).
+    pub abs_deadline_ns: u64,
+    /// Remaining execution budget in the current CBS period (ns).
+    pub remaining_runtime_ns: i64,
+    /// Earliest timestamp (ns) at which a throttled task may be replenished.
+    pub replenish_ns: u64,
+    /// `true` while CBS runtime budget is exhausted until `replenish_ns`.
+    pub throttled: bool,
+    /// `true` only after a genuine non-runnable (`Blocked`/`Sleeping`/`Stopped`)
+    /// transition so `check_cbs_wakeup` runs once on wakeup and never resets
+    /// deadlines of already-runnable preempted tasks on ready-queue scans.
+    pub needs_cbs_wakeup: bool,
+    /// Admitted bandwidth units currently reserved in `DL_TOTAL_BW_UNITS`.
+    pub reserved_bw_units: u64,
+    /// Monotonic count of CBS budget exhaustion / overrun events.
+    pub overrun_count: u64,
+}
+
+impl Drop for DeadlineEntity {
+    fn drop(&mut self) {
+        self.release_bandwidth();
+    }
+}
+
+impl DeadlineEntity {
+    /// Release any reserved CBS bandwidth back to the global admission ledger (idempotent).
+    #[inline]
+    pub fn release_bandwidth(&mut self) {
+        let bw = core::mem::take(&mut self.reserved_bw_units);
+        if bw > 0 {
+            dl_admission_release(bw);
+        }
+        self.throttled = false;
+        self.needs_cbs_wakeup = false;
+        self.replenish_ns = 0;
+        self.remaining_runtime_ns = 0;
+        self.abs_deadline_ns = 0;
+        self.overrun_count = 0;
+    }
+
+    /// Initialize a fresh CBS period starting at `now_ns`.
+    #[inline]
+    pub fn init_cbs(&mut self, now_ns: u64, runtime_ns: u64, deadline_ns: u64) {
+        self.remaining_runtime_ns = runtime_ns.min(i64::MAX as u64) as i64;
+        self.abs_deadline_ns = now_ns.saturating_add(deadline_ns);
+        self.replenish_ns = 0;
+        self.throttled = false;
+        self.needs_cbs_wakeup = false;
+    }
+
+    /// Return `true` if this task is currently CBS-throttled at `now_ns`.
+    #[inline]
+    pub const fn is_throttled_at(&self, now_ns: u64) -> bool {
+        self.throttled && now_ns < self.replenish_ns
+    }
+
+    /// Replenish a throttled CBS server whose `replenish_ns` has elapsed.
+    ///
+    /// Preserves carried-over overrun budget & deadline computed by `account_exec`
+    /// when `remaining_runtime_ns > 0 && abs_deadline_ns > now_ns`; otherwise
+    /// starts a fresh CBS window at `now_ns`.
+    #[inline]
+    pub fn replenish(&mut self, now_ns: u64, runtime_ns: u64, deadline_ns: u64) {
+        let rt_i64 = runtime_ns.min(i64::MAX as u64) as i64;
+        if self.remaining_runtime_ns > 0 && self.abs_deadline_ns > now_ns {
+            self.remaining_runtime_ns = self.remaining_runtime_ns.min(rt_i64);
+        } else {
+            self.remaining_runtime_ns = rt_i64;
+            self.abs_deadline_ns = now_ns.saturating_add(deadline_ns);
+        }
+        self.replenish_ns = 0;
+        self.throttled = false;
+        self.needs_cbs_wakeup = false;
+    }
+
+    /// Apply the CBS wakeup rule (Abeni & Buttazzo / Linux `dl_entity_overflow`):
+    /// if `abs_deadline <= now_ns` or `remaining / (abs_deadline - now_ns) > runtime / deadline`,
+    /// start a fresh CBS window at `now_ns`.
+    ///
+    /// Must ONLY be called once per genuine wakeup (`needs_cbs_wakeup == true`),
+    /// never on already-runnable preempted tasks sitting in the ready queue.
+    #[inline]
+    pub fn check_cbs_wakeup(
+        &mut self,
+        now_ns: u64,
+        runtime_ns: u64,
+        deadline_ns: u64,
+        _period_ns: u64,
+    ) {
+        self.needs_cbs_wakeup = false;
+        if self.throttled {
+            if now_ns >= self.replenish_ns {
+                self.replenish(now_ns, runtime_ns, deadline_ns);
+            }
+            return;
+        }
+        if self.abs_deadline_ns <= now_ns || self.remaining_runtime_ns <= 0 {
+            self.init_cbs(now_ns, runtime_ns, deadline_ns);
+            return;
+        }
+        let time_left = self.abs_deadline_ns - now_ns;
+        let lhs = (self.remaining_runtime_ns as u128).saturating_mul(deadline_ns as u128);
+        let rhs = (runtime_ns as u128).saturating_mul(time_left as u128);
+        if lhs > rhs {
+            self.init_cbs(now_ns, runtime_ns, deadline_ns);
+        }
+    }
+
+    /// Account `delta_ns` of CPU execution on a `SCHED_DEADLINE` task using
+    /// standard CBS multi-period overrun carry-over (Linux `replenish_dl_entity`).
+    ///
+    /// Returns `true` if the task exhausted its CBS budget and needs rescheduling
+    /// (throttled until `replenish_ns` to pay back any negative overrun debt).
+    #[inline]
+    pub fn account_exec(
+        &mut self,
+        delta_ns: u64,
+        now_ns: u64,
+        runtime_ns: u64,
+        deadline_ns: u64,
+        period_ns: u64,
+    ) -> bool {
+        if self.abs_deadline_ns == 0 {
+            self.init_cbs(now_ns, runtime_ns, deadline_ns);
+        }
+        let dec = delta_ns.min(i64::MAX as u64) as i64;
+        self.remaining_runtime_ns = self.remaining_runtime_ns.saturating_sub(dec);
+        if self.remaining_runtime_ns > 0 {
+            return false;
+        }
+        self.overrun_count = self.overrun_count.saturating_add(1);
+        let rt = runtime_ns.max(1) as u128;
+        let per = period_ns.max(1) as u128;
+        let dl = deadline_ns.min(period_ns) as u128;
+        let deficit = (-(self.remaining_runtime_ns as i128)) as u128;
+        let periods = (deficit / rt).saturating_add(1);
+        let added_rt = periods.saturating_mul(rt).min(i64::MAX as u128) as i128;
+        let new_remaining = (self.remaining_runtime_ns as i128)
+            .saturating_add(added_rt)
+            .clamp(1, runtime_ns.min(i64::MAX as u64) as i128) as i64;
+        let new_deadline = (self.abs_deadline_ns as u128)
+            .saturating_add(periods.saturating_mul(per))
+            .min(u64::MAX as u128) as u64;
+        let next_replenish = new_deadline.saturating_sub(dl as u64);
+
+        self.abs_deadline_ns = new_deadline;
+        self.remaining_runtime_ns = new_remaining;
+        if next_replenish > now_ns {
+            self.throttled = true;
+            self.replenish_ns = next_replenish;
+        } else {
+            self.throttled = false;
+            self.replenish_ns = 0;
+            self.abs_deadline_ns = now_ns.saturating_add(deadline_ns);
+            self.remaining_runtime_ns = runtime_ns.min(i64::MAX as u64) as i64;
+        }
+        true
+    }
+
+    /// Linux `yield_task_dl()` semantics: surrender remaining runtime in the
+    /// current CBS period and throttle until the next replenishment instant.
+    #[inline]
+    pub fn yield_period(&mut self, now_ns: u64, runtime_ns: u64, deadline_ns: u64, period_ns: u64) {
+        let next_replenish = self
+            .abs_deadline_ns
+            .saturating_add(period_ns.saturating_sub(deadline_ns));
+        self.remaining_runtime_ns = 0;
+        if next_replenish > now_ns {
+            self.throttled = true;
+            self.replenish_ns = next_replenish;
+        } else {
+            self.replenish(now_ns, runtime_ns, deadline_ns);
+        }
+    }
+}
+
 /// Strict scheduling class precedence (lower variant discriminant = higher precedence).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SchedClass {
-    /// `SCHED_FIFO`, `SCHED_RR`, `SCHED_DEADLINE`, or a PI-boosted task (`effective_priority < 100`).
-    RealTime = 0,
+    /// `SCHED_DEADLINE`: Earliest Deadline First (EDF) with CBS bandwidth cap.
+    Deadline = 0,
+    /// `SCHED_FIFO`, `SCHED_RR`, or a PI-boosted task (`effective_priority < 100`).
+    RealTime = 1,
     /// `SCHED_OTHER` / `SCHED_BATCH` scheduled via EEVDF.
-    Fair = 1,
-    /// `SCHED_IDLE` strictly subordinated to `RealTime` and `Fair`.
-    Idle = 2,
+    Fair = 2,
+    /// `SCHED_IDLE` strictly subordinated to `Deadline`, `RealTime`, and `Fair`.
+    Idle = 3,
 }
 
 /// Classify a task by its scheduling policy and whether it carries an active
@@ -82,7 +369,9 @@ pub enum SchedClass {
 /// real-time policy or active RT PI boost) remain strictly in `SchedClass::Fair`.
 #[inline]
 pub const fn classify_task(policy: u32, has_rt_pi_boost: bool) -> SchedClass {
-    if has_rt_pi_boost || matches!(policy, SCHED_FIFO | SCHED_RR | SCHED_DEADLINE) {
+    if policy == SCHED_DEADLINE {
+        SchedClass::Deadline
+    } else if has_rt_pi_boost || matches!(policy, SCHED_FIFO | SCHED_RR) {
         SchedClass::RealTime
     } else if policy == SCHED_IDLE {
         SchedClass::Idle
@@ -92,15 +381,17 @@ pub const fn classify_task(policy: u32, has_rt_pi_boost: bool) -> SchedClass {
 }
 
 /// Map `(class, effective_priority)` to a canonical ready-queue bucket so that:
-/// - `RealTime` tasks always live in `0..=99`
+/// - `Deadline` tasks exclusively occupy bucket `0`
+/// - `RealTime` tasks exclusively occupy `1..=99` (bijective for RT prios `0..=98`)
 /// - `Fair` tasks always live in `100..=139`
 /// - `Idle` tasks always live in `139`
 #[inline]
 pub const fn sched_queue_bucket(class: SchedClass, effective_priority: u8) -> u8 {
     match class {
+        SchedClass::Deadline => 0,
         SchedClass::RealTime => {
-            if effective_priority < 100 {
-                effective_priority
+            if effective_priority < 99 {
+                effective_priority + 1
             } else {
                 99
             }
@@ -538,6 +829,7 @@ pub struct SchedCandidate {
     pub class: SchedClass,
     pub effective_priority: u8,
     pub rt_enqueue_seq: u64,
+    pub dl_abs_deadline_ns: u64,
     pub vruntime: i64,
     pub vdeadline: i64,
     pub weight: u64,
@@ -591,10 +883,14 @@ pub fn compare_fair_candidates(
     }
 }
 
-/// Compare two scheduling candidates across all classes (`RealTime < Fair < Idle`).
+/// Compare two scheduling candidates across all classes (`Deadline < RealTime < Fair < Idle`).
 pub fn compare_candidates(a: &SchedCandidate, b: &SchedCandidate, avg_vruntime: i64) -> Ordering {
     match a.class.cmp(&b.class) {
         Ordering::Equal => match a.class {
+            SchedClass::Deadline => a
+                .dl_abs_deadline_ns
+                .cmp(&b.dl_abs_deadline_ns)
+                .then_with(|| a.pid.cmp(&b.pid)),
             SchedClass::RealTime => a
                 .effective_priority
                 .cmp(&b.effective_priority)
@@ -608,7 +904,9 @@ pub fn compare_candidates(a: &SchedCandidate, b: &SchedCandidate, avg_vruntime: 
 
 /// Decide whether `challenger` should preempt a still-runnable `current` task.
 ///
-/// Enforces strict POSIX real-time guarantees:
+/// Enforces strict `Deadline < RealTime < Fair < Idle` precedence:
+/// - `SCHED_DEADLINE` strictly preempts `RealTime`/`Fair`/`Idle`, and EDF
+///   preempts any `SCHED_DEADLINE` task with a strictly later `dl_abs_deadline_ns`.
 /// - A real-time task is NEVER preempted by a fair/idle task or a lower-priority
 ///   real-time task, even on `voluntary_yield == true`.
 /// - An equal-priority real-time peer preempts `current` only on
@@ -629,6 +927,11 @@ pub fn should_preempt_current(
         Ordering::Less => true,
         Ordering::Greater => false,
         Ordering::Equal => match current.class {
+            SchedClass::Deadline => {
+                challenger.dl_abs_deadline_ns < current.dl_abs_deadline_ns
+                    || (voluntary_yield
+                        && challenger.dl_abs_deadline_ns <= current.dl_abs_deadline_ns)
+            }
             SchedClass::RealTime => {
                 if challenger.effective_priority < current.effective_priority {
                     true
@@ -699,6 +1002,7 @@ mod tests {
                 class: SchedClass::Fair,
                 effective_priority: 120,
                 rt_enqueue_seq: 0,
+                dl_abs_deadline_ns: 0,
                 vruntime: a.vruntime,
                 vdeadline: a.vdeadline,
                 weight: a.weight,
@@ -708,6 +1012,7 @@ mod tests {
                 class: SchedClass::Fair,
                 effective_priority: 120,
                 rt_enqueue_seq: 0,
+                dl_abs_deadline_ns: 0,
                 vruntime: b.vruntime,
                 vdeadline: b.vdeadline,
                 weight: b.weight,
@@ -742,6 +1047,7 @@ mod tests {
             class: SchedClass::Fair,
             effective_priority: 120,
             rt_enqueue_seq: 0,
+            dl_abs_deadline_ns: 0,
             vruntime: 9_000_000,
             vdeadline: 15_000_000,
             weight: NICE_0_LOAD,
@@ -752,6 +1058,7 @@ mod tests {
             class: SchedClass::Fair,
             effective_priority: 120,
             rt_enqueue_seq: 0,
+            dl_abs_deadline_ns: 0,
             vruntime: 11_000_000,
             vdeadline: 12_000_000,
             weight: NICE_0_LOAD,
@@ -790,6 +1097,7 @@ mod tests {
             class: SchedClass::RealTime,
             effective_priority: 10,
             rt_enqueue_seq: 5,
+            dl_abs_deadline_ns: 0,
             vruntime: 0,
             vdeadline: 0,
             weight: NICE_0_LOAD,
@@ -799,6 +1107,7 @@ mod tests {
             class: SchedClass::RealTime,
             effective_priority: 50,
             rt_enqueue_seq: 1,
+            dl_abs_deadline_ns: 0,
             vruntime: 0,
             vdeadline: 0,
             weight: NICE_0_LOAD,
@@ -808,6 +1117,7 @@ mod tests {
             class: SchedClass::RealTime,
             effective_priority: 50,
             rt_enqueue_seq: 2,
+            dl_abs_deadline_ns: 0,
             vruntime: 0,
             vdeadline: 0,
             weight: NICE_0_LOAD,
@@ -817,6 +1127,7 @@ mod tests {
             class: SchedClass::Fair,
             effective_priority: 100,
             rt_enqueue_seq: 0,
+            dl_abs_deadline_ns: 0,
             vruntime: -1_000_000,
             vdeadline: 0,
             weight: 88761,
@@ -826,6 +1137,7 @@ mod tests {
             class: SchedClass::Idle,
             effective_priority: 139,
             rt_enqueue_seq: 0,
+            dl_abs_deadline_ns: 0,
             vruntime: -1_000_000,
             vdeadline: 0,
             weight: SCHED_IDLE_WEIGHT,
@@ -874,13 +1186,91 @@ mod tests {
         assert_eq!(classify_task(SCHED_OTHER, false), SchedClass::Fair);
         assert_eq!(sched_queue_bucket(SchedClass::Fair, 50), 120);
         assert_eq!(classify_task(SCHED_OTHER, true), SchedClass::RealTime);
-        assert_eq!(sched_queue_bucket(SchedClass::RealTime, 49), 49);
+        assert_eq!(sched_queue_bucket(SchedClass::RealTime, 49), 50);
+        assert_eq!(sched_queue_bucket(SchedClass::RealTime, 0), 1);
         assert_eq!(classify_task(SCHED_FIFO, false), SchedClass::RealTime);
         assert_eq!(classify_task(SCHED_RR, false), SchedClass::RealTime);
         assert_eq!(classify_task(SCHED_IDLE, false), SchedClass::Idle);
         assert_eq!(sched_queue_bucket(SchedClass::Idle, 50), 139);
+        assert_eq!(classify_task(SCHED_DEADLINE, false), SchedClass::Deadline);
+        assert_eq!(sched_queue_bucket(SchedClass::Deadline, 99), 0);
         assert!(is_rt_class_policy(SCHED_DEADLINE));
         assert!(!is_rt_class_policy(SCHED_OTHER));
+
+        // EDF precedence and CBS admission / throttling / replenishment checks.
+        let dl_early = SchedCandidate {
+            pid: 20,
+            class: SchedClass::Deadline,
+            effective_priority: 0,
+            rt_enqueue_seq: 0,
+            dl_abs_deadline_ns: 20_000_000,
+            vruntime: 0,
+            vdeadline: 0,
+            weight: NICE_0_LOAD,
+        };
+        let dl_late = SchedCandidate {
+            pid: 21,
+            class: SchedClass::Deadline,
+            effective_priority: 0,
+            rt_enqueue_seq: 0,
+            dl_abs_deadline_ns: 50_000_000,
+            vruntime: 0,
+            vdeadline: 0,
+            weight: NICE_0_LOAD,
+        };
+        let rt_top = SchedCandidate {
+            pid: 22,
+            class: SchedClass::RealTime,
+            effective_priority: 0,
+            rt_enqueue_seq: 1,
+            dl_abs_deadline_ns: 0,
+            vruntime: 0,
+            vdeadline: 0,
+            weight: NICE_0_LOAD,
+        };
+        assert_eq!(compare_candidates(&dl_early, &dl_late, 0), Ordering::Less);
+        assert!(should_preempt_current(&dl_late, &dl_early, 0, false));
+        assert!(!should_preempt_current(&dl_early, &dl_late, 0, false));
+        assert!(should_preempt_current(&rt_top, &dl_late, 0, false));
+        assert!(!should_preempt_current(&dl_late, &rt_top, 0, true));
+
+        let mut dl = DeadlineEntity::default();
+        dl.init_cbs(0, 10_000_000, 20_000_000);
+        assert!(!dl.account_exec(5_000_000, 5_000_000, 10_000_000, 20_000_000, 50_000_000));
+        assert!(dl.account_exec(5_000_000, 10_000_000, 10_000_000, 20_000_000, 50_000_000));
+        assert!(dl.is_throttled_at(10_000_000));
+        assert_eq!(dl.replenish_ns, 50_000_000);
+        assert!(!dl.is_throttled_at(50_000_000));
+        dl.replenish(50_000_000, 10_000_000, 20_000_000);
+        assert_eq!(dl.abs_deadline_ns, 70_000_000);
+        assert_eq!(dl.remaining_runtime_ns, 10_000_000);
+
+        // Multi-period CBS overrun carry-over: a 1024ns/1ms task running a full
+        // 1ms tick must be throttled across ~975 periods instead of getting a
+        // free immediate refill.
+        let mut overrun = DeadlineEntity::default();
+        overrun.init_cbs(0, 1024, 1024);
+        assert!(overrun.account_exec(1_000_000, 1_000_000, 1024, 1024, 1_000_000));
+        assert!(overrun.is_throttled_at(1_000_000));
+        assert!(overrun.replenish_ns > 900_000_000);
+
+        // Constrained-deadline CBS wakeup rule uses deadline_ns (not period_ns):
+        // at t=0 with full runtime and deadline < period, deadline must NOT shift.
+        let mut constrained = DeadlineEntity::default();
+        constrained.init_cbs(0, 10_000_000, 20_000_000);
+        constrained.check_cbs_wakeup(0, 10_000_000, 20_000_000, 50_000_000);
+        assert_eq!(constrained.abs_deadline_ns, 20_000_000);
+
+        // CBS bandwidth admission: single-task >95% fails even on SMP, and
+        // 60% + 40% > 95% on 1 CPU must fail; releasing restores capacity.
+        let bw96 = dl_task_bw_units(96_000_000, 100_000_000);
+        assert!(dl_admission_update(0, bw96, 4).is_err());
+        let bw60 = dl_task_bw_units(60_000_000, 100_000_000);
+        let bw40 = dl_task_bw_units(40_000_000, 100_000_000);
+        assert!(dl_admission_update(0, bw60, 1).is_ok());
+        assert!(dl_admission_update(0, bw40, 1).is_err());
+        dl_admission_release(bw60);
+        assert_eq!(dl_total_bw_units(), 0);
     }
 
     #[test]

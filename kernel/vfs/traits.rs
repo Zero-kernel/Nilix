@@ -678,6 +678,10 @@ struct SharedFileOffsetInner {
     /// ownership is nonzero, matching Arc's reclamation discipline.
     weak: AtomicUsize,
     value: ManuallyDrop<spin::Mutex<u64>>,
+    /// Lock-free mirror of `*value`, updated on every offset guard drop and
+    /// `with_offset_mut` exit so `/proc/<pid>/fdinfo/<fd>` can inspect the
+    /// position without acquiring `value` underneath `PCB -> files`.
+    offset_mirror: AtomicU64,
     /// Mutable status belongs to the same open description as the offset.
     status: AtomicU32,
     /// Lazily allocated monotonic BSD `flock(2)` owner ID (`0` = never locked).
@@ -969,6 +973,7 @@ impl SharedFileOffset {
                 inner.strong.store(1, Ordering::Relaxed);
                 inner.weak.store(1, Ordering::Relaxed);
                 core::ptr::write(&mut inner.value, ManuallyDrop::new(spin::Mutex::new(0)));
+                inner.offset_mirror.store(0, Ordering::Relaxed);
                 inner.status.store(0, Ordering::Relaxed);
                 inner.flock_owner_id.store(0, Ordering::Relaxed);
                 core::ptr::write(&mut inner.owner, ManuallyDrop::new(None));
@@ -999,6 +1004,7 @@ impl SharedFileOffset {
             strong: AtomicUsize::new(1),
             weak: AtomicUsize::new(1),
             value: ManuallyDrop::new(spin::Mutex::new(0)),
+            offset_mirror: AtomicU64::new(0),
             status: AtomicU32::new(0),
             flock_owner_id: AtomicU64::new(0),
             owner: ManuallyDrop::new(None),
@@ -1191,6 +1197,24 @@ impl SharedFileOffset {
         unsafe { self.ptr.as_ref().strong.load(Ordering::Acquire) }
     }
 
+    /// Lock-free snapshot of the current file offset for `/proc/<pid>/fdinfo/<fd>`.
+    #[inline]
+    pub fn load_lockfree(&self) -> u64 {
+        unsafe { self.ptr.as_ref().offset_mirror.load(Ordering::Acquire) }
+    }
+
+    /// Acquire the file-offset mutex, returning an RAII guard that publishes the
+    /// updated value to `offset_mirror` before releasing the spinlock.
+    #[inline]
+    pub fn lock(&self) -> SharedFileOffsetGuard<'_> {
+        let inner = unsafe { self.ptr.as_ref() };
+        let guard = inner.value.lock();
+        SharedFileOffsetGuard {
+            guard,
+            mirror: &inner.offset_mirror,
+        }
+    }
+
     /// Execute `f` against the mutable file offset.
     ///
     /// Fast path for callers already holding the owning `FilesTable` lock: when
@@ -1207,11 +1231,13 @@ impl SharedFileOffset {
             // SAFETY: caller holds exclusive access to the sole `FileHandle`
             // (under `FilesTable` lock), and `strong == 1 && weak == 1` proves
             // no other strong or weak handle exists to contend on `value`.
-            let val = unsafe {
+            let (val, mirror) = unsafe {
                 let value_ptr = core::ptr::addr_of_mut!((*self.ptr.as_ptr()).value);
-                (*value_ptr).get_mut()
+                ((*value_ptr).get_mut(), &self.ptr.as_ref().offset_mirror)
             };
-            return f(val);
+            let ret = f(val);
+            mirror.store(*val, Ordering::Release);
+            return ret;
         }
         let mut guard = self.lock();
         f(&mut guard)
@@ -1258,6 +1284,36 @@ impl Deref for SharedFileOffset {
 
     fn deref(&self) -> &Self::Target {
         unsafe { &*(&self.ptr.as_ref().value as *const ManuallyDrop<_> as *const spin::Mutex<u64>) }
+    }
+}
+
+/// RAII guard for [`SharedFileOffset::lock`] that mirrors the latest offset to
+/// the lock-free `offset_mirror` atomic before dropping the underlying spinlock.
+pub struct SharedFileOffsetGuard<'a> {
+    guard: spin::MutexGuard<'a, u64>,
+    mirror: &'a AtomicU64,
+}
+
+impl Deref for SharedFileOffsetGuard<'_> {
+    type Target = u64;
+
+    #[inline]
+    fn deref(&self) -> &u64 {
+        &self.guard
+    }
+}
+
+impl core::ops::DerefMut for SharedFileOffsetGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut u64 {
+        &mut self.guard
+    }
+}
+
+impl Drop for SharedFileOffsetGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.mirror.store(*self.guard, Ordering::Release);
     }
 }
 
@@ -1893,6 +1949,15 @@ impl FileHandle {
     pub fn flags(&self) -> OpenFlags {
         let status = self.offset.status().load(Ordering::Relaxed);
         OpenFlags::new((self.flags.0 & !FILE_STATUS_MUTABLE) | status)
+    }
+
+    /// Return the owning mount ID for `/proc/<pid>/fdinfo/<fd>` (`0` for standalone handles).
+    #[inline]
+    pub(crate) fn mount_id(&self) -> u64 {
+        match *self.offset.owner() {
+            FileLifetime::Mount(ref mount) => mount.id,
+            _ => 0,
+        }
     }
 
     /// U.S2 SLICE-3B: Get the underlying inode for cap allocation.

@@ -112,6 +112,7 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
         | CLONE_NEWNET
         | CLONE_NEWCGROUP
         | CLONE_NEWUSER
+        | crate::CLONE_NEWTIME
         | CLONE_FS
         | CLONE_SYSVSEM;
     let unsupported = flags & !supported;
@@ -143,8 +144,13 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
     // combined with other CLONE_NEW* flags, matches Linux/sys_clone by creating
     // the child user namespace first). CLONE_FS/CLONE_SYSVSEM alone do not
     // require privilege.
-    let privileged_ns_mask =
-        CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWNET | CLONE_NEWCGROUP;
+    let privileged_ns_mask = CLONE_NEWPID
+        | CLONE_NEWNS
+        | CLONE_NEWUTS
+        | CLONE_NEWIPC
+        | CLONE_NEWNET
+        | CLONE_NEWCGROUP
+        | crate::CLONE_NEWTIME;
     let creating_user_ns = flags & CLONE_NEWUSER != 0;
     if (flags & privileged_ns_mask) != 0 && !creating_user_ns && !caller_has_root_ns_admin() {
         kprintln!("[sys_unshare] permission denied: requires CAP_SYS_ADMIN or host root");
@@ -162,6 +168,7 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
         current_net_ns,
         current_cgroup_ns,
         current_user_ns,
+        current_time_children_ns,
         fs_context,
         fs_umask,
         fs_shared,
@@ -178,6 +185,7 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
             proc.net_ns.clone(),
             proc.cgroup_ns.clone(),
             proc.user_ns.clone(),
+            proc.time_ns_for_children.clone(),
             fs_state,
             umask,
             Arc::strong_count(&proc.fs) > 1,
@@ -361,6 +369,27 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
         None
     };
 
+    let prepared_time_ns = if flags & crate::CLONE_NEWTIME != 0 {
+        let owner_user_ns = prepared_user_ns
+            .as_ref()
+            .unwrap_or(&current_user_ns)
+            .clone();
+        Some(
+            crate::time_namespace::clone_time_namespace_with_owner(
+                current_time_children_ns.clone(),
+                owner_user_ns,
+            )
+            .map_err(|e| match e {
+                crate::time_namespace::TimeNsError::MaxDepthExceeded
+                | crate::time_namespace::TimeNsError::MaxNamespaces
+                | crate::time_namespace::TimeNsError::NamespaceIdOverflow => SyscallError::EAGAIN,
+                crate::time_namespace::TimeNsError::OutOfMemory => SyscallError::ENOMEM,
+            })?,
+        )
+    } else {
+        None
+    };
+
     struct DisplacedUnshare {
         pid_children: Option<crate::pid_namespace::PidNamespaceArc>,
         mount: Option<Arc<crate::mount_namespace::MountNamespace>>,
@@ -373,6 +402,7 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
         cgroup: Option<Arc<crate::cgroup_namespace::CgroupNamespace>>,
         user: Option<Arc<crate::user_namespace::UserNamespace>>,
         user_children: Option<Arc<crate::user_namespace::UserNamespace>>,
+        time_children: Option<Arc<crate::time_namespace::TimeNamespace>>,
         fs: Option<Arc<crate::fs_context::FsContextHandle>>,
     }
 
@@ -424,6 +454,8 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
             && (!Arc::ptr_eq(&proc.cgroup_ns, &current_cgroup_ns) || proc.cgroup_id != cgroup_id);
         let user_source_changed =
             prepared_user_ns.is_some() && !Arc::ptr_eq(&proc.user_ns, &current_user_ns);
+        let time_source_changed = prepared_time_ns.is_some()
+            && !Arc::ptr_eq(&proc.time_ns_for_children, &current_time_children_ns);
 
         if proc.tgid != tgid
             || pid_source_changed
@@ -434,6 +466,7 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
             || net_source_changed
             || cgroup_source_changed
             || user_source_changed
+            || time_source_changed
         {
             return Err(SyscallError::EAGAIN);
         }
@@ -456,6 +489,7 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
             cgroup: None,
             user: None,
             user_children: None,
+            time_children: None,
             fs: None,
         };
 
@@ -507,6 +541,15 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
                 Arc::clone(new_ns),
             ));
             crate::process::bump_fs_ctx_mutation_seq();
+        }
+        if let Some(ref new_ns) = prepared_time_ns {
+            // Linux time_namespaces(7): unshare(CLONE_NEWTIME) changes only
+            // `time_ns_for_children` so caller can configure `timens_offsets`
+            // before spawning the first child process.
+            displaced.time_children = Some(core::mem::replace(
+                &mut proc.time_ns_for_children,
+                Arc::clone(new_ns),
+            ));
         }
         crate::process::bump_syscall_slow_event_seq();
         Ok(displaced)
@@ -570,6 +613,10 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
         let parent_id = new_ns.parent().map(|p| p.id().raw()).unwrap_or(0);
         emit_ns_audit(new_ns.id().raw(), CLONE_NEWUSER, parent_id);
     }
+    if let Some(new_ns) = prepared_time_ns {
+        let parent_id = new_ns.parent().map(|p| p.id().raw()).unwrap_or(0);
+        emit_ns_audit(new_ns.id().raw(), crate::CLONE_NEWTIME, parent_id);
+    }
 
     Ok(0)
 }
@@ -583,6 +630,7 @@ enum SetnsTarget {
     Pid(crate::pid_namespace::PidNamespaceArc),
     Cgroup(Arc<crate::cgroup_namespace::CgroupNamespace>),
     User(Arc<crate::user_namespace::UserNamespace>),
+    Time(Arc<crate::time_namespace::TimeNamespace>),
 }
 
 impl SetnsTarget {
@@ -595,6 +643,7 @@ impl SetnsTarget {
             Self::Pid(_) => CLONE_NEWPID,
             Self::Cgroup(_) => CLONE_NEWCGROUP,
             Self::User(_) => CLONE_NEWUSER,
+            Self::Time(_) => crate::CLONE_NEWTIME,
         }
     }
 
@@ -607,6 +656,7 @@ impl SetnsTarget {
             Self::Pid(ns) => ns.id().raw(),
             Self::Cgroup(ns) => ns.id().raw(),
             Self::User(ns) => ns.id().raw(),
+            Self::Time(ns) => ns.id().raw(),
         }
     }
 
@@ -619,6 +669,7 @@ impl SetnsTarget {
             Self::Pid(ns) => ns.parent().map(|p| p.id().raw()).unwrap_or(0),
             Self::Cgroup(ns) => ns.parent().map(|p| p.id().raw()).unwrap_or(0),
             Self::User(ns) => ns.parent().map(|p| p.id().raw()).unwrap_or(0),
+            Self::Time(ns) => ns.parent().map(|p| p.id().raw()).unwrap_or(0),
         }
     }
 }
@@ -654,6 +705,7 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> SyscallResult {
                 | CLONE_NEWPID
                 | CLONE_NEWCGROUP
                 | CLONE_NEWUSER
+                | crate::CLONE_NEWTIME
         );
     if !valid_nstype {
         kprintln!("[sys_setns] Invalid nstype: 0x{:x}", nstype);
@@ -698,6 +750,8 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> SyscallResult {
             SetnsTarget::Cgroup(ns_fd.namespace())
         } else if let Some(ns_fd) = any.downcast_ref::<crate::user_namespace::UserNamespaceFd>() {
             SetnsTarget::User(ns_fd.namespace())
+        } else if let Some(ns_fd) = any.downcast_ref::<crate::time_namespace::TimeNamespaceFd>() {
+            SetnsTarget::Time(ns_fd.namespace())
         } else {
             kprintln!("[sys_setns] fd {} is not a namespace fd", fd);
             return Err(SyscallError::EINVAL);
@@ -821,6 +875,7 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> SyscallResult {
             Arc<crate::user_namespace::UserNamespace>,
             Arc<crate::process::SharedCredentials>,
         ),
+        Time(Arc<crate::time_namespace::TimeNamespace>),
     }
 
     let mut old_ns_id = 0u64;
@@ -971,6 +1026,12 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> SyscallResult {
                     let displaced_self =
                         core::mem::replace(&mut proc.cgroup_ns, Arc::clone(target_ns));
                     DisplacedSetns::Cgroup(displaced_self)
+                }
+                SetnsTarget::Time(target_ns) => {
+                    old_ns_id = proc.time_ns_for_children.id().raw();
+                    let displaced_children =
+                        core::mem::replace(&mut proc.time_ns_for_children, Arc::clone(target_ns));
+                    DisplacedSetns::Time(displaced_children)
                 }
                 _ => unreachable!("direct setns target mismatch"),
             };

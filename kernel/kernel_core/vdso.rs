@@ -474,13 +474,16 @@ pub fn is_initialized() -> bool {
     VDSO_FRAMES.is_completed()
 }
 
-/// Returns `true` if `frame` is either of the globally shared read-only
-/// `[vvar, vdso]` physical frames mapped into every user address space.
+/// Returns `true` if `frame` is any globally shared read-only vDSO/vvar frame
+/// (`vvar`, default `vdso`, or `timens`-fallback `vdso`).
 #[inline]
 pub fn is_shared_frame(frame: PhysFrame<Size4KiB>) -> bool {
     VDSO_FRAMES
         .get()
         .is_some_and(|&(vvar, vdso)| frame == vvar || frame == vdso)
+        || VDSO_TIMENS_FRAME
+            .get()
+            .is_some_and(|&timens| frame == timens)
 }
 
 /// IRQ-safe, lock-free (`try_lock`) update of the shared `vvar` timekeeping page.
@@ -562,21 +565,149 @@ pub fn update_vvar_time(monotonic_ns: u64, wall_offset_ns: u64, tsc_now: u64) {
     VVAR_UPDATE_LOCK.store(false, Ordering::Release);
 }
 
+/// Global read-only `vvar`, default `vdso`, and `timens`-fallback `vdso` frames.
+static VDSO_TIMENS_FRAME: Once<PhysFrame<Size4KiB>> = Once::new();
+
+/// Build the `timens`-safe vDSO ELF page: identical ELF headers/symbols to the
+/// default vDSO, except `__vdso_clock_gettime` directly issues
+/// `mov eax, 228; syscall; ret` so per-namespace `CLONE_NEWTIME` monotonic and
+/// boottime offsets are always applied accurately.
+fn build_timens_vdso_elf_page(page: &mut [u8; 4096]) {
+    build_vdso_elf_page(page);
+    // Patch entry of `__vdso_clock_gettime` (offset 0x480):
+    //   b8 e4 00 00 00  -> mov eax, 228 (SYS_clock_gettime)
+    //   0f 05           -> syscall
+    //   c3              -> ret
+    const SYSCALL_STUB: [u8; 8] = [0xb8, 0xe4, 0x00, 0x00, 0x00, 0x0f, 0x05, 0xc3];
+    page[OFF_CLOCK_GETTIME..OFF_CLOCK_GETTIME + SYSCALL_STUB.len()].copy_from_slice(&SYSCALL_STUB);
+}
+
+/// Lazily allocate and pin the immortal `timens`-fallback vDSO page.
+pub fn ensure_timens_vdso_frame() -> Result<PhysFrame<Size4KiB>, SyscallError> {
+    if let Some(&frame) = VDSO_TIMENS_FRAME.get() {
+        return Ok(frame);
+    }
+    let mut alloc = FrameAllocator::new();
+    let frame = alloc.allocate_frame().ok_or(SyscallError::ENOMEM)?;
+    let phys = frame.start_address().as_u64() as usize;
+    unsafe {
+        let ptr = phys_to_virt(frame.start_address()).as_mut_ptr::<[u8; 4096]>();
+        build_timens_vdso_elf_page(&mut *ptr);
+    }
+    if PAGE_REF_COUNT.track_shared_frame(phys).is_err() {
+        alloc.deallocate_frame(frame);
+        return Err(SyscallError::ENOMEM);
+    }
+    let mut winner = false;
+    let installed = *VDSO_TIMENS_FRAME.call_once(|| {
+        winner = true;
+        frame
+    });
+    if !winner {
+        let _ = PAGE_REF_COUNT.release(phys);
+        alloc.deallocate_frame(frame);
+    }
+    Ok(installed)
+}
+
+/// Replace the read-only `vdso_va` leaf PTE in an unpublished forked child
+/// address space (`child_pml4_phys`) with the `timens`-fallback vDSO page.
+///
+/// Caller must pre-ensure `ensure_timens_vdso_frame()` and pre-acquire one
+/// shared refcount on `timens_frame` before the fork commit point so this
+/// swap is 100% infallible.
+///
+/// # Safety
+/// `child_pml4_phys` must be a valid, unpublished PML4 root owned exclusively
+/// by the caller.
+pub unsafe fn switch_vdso_to_timens_in_as(
+    child_pml4_phys: usize,
+    vdso_va: usize,
+    timens_frame: PhysFrame<Size4KiB>,
+) -> bool {
+    use x86_64::structures::paging::PageTable;
+    use x86_64::PhysAddr;
+
+    if child_pml4_phys == 0 || (vdso_va & 0xfff) != 0 {
+        return false;
+    }
+    let va = VirtAddr::new(vdso_va as u64);
+    let p4 = &*(phys_to_virt(PhysAddr::new(child_pml4_phys as u64)).as_ptr::<PageTable>());
+    let p4e = &p4[va.p4_index()];
+    if !p4e.flags().contains(PageTableFlags::PRESENT) {
+        return false;
+    }
+    let p3 = &*(phys_to_virt(p4e.addr()).as_ptr::<PageTable>());
+    let p3e = &p3[va.p3_index()];
+    if !p3e.flags().contains(PageTableFlags::PRESENT)
+        || p3e.flags().contains(PageTableFlags::HUGE_PAGE)
+    {
+        return false;
+    }
+    let p2 = &*(phys_to_virt(p3e.addr()).as_ptr::<PageTable>());
+    let p2e = &p2[va.p2_index()];
+    if !p2e.flags().contains(PageTableFlags::PRESENT)
+        || p2e.flags().contains(PageTableFlags::HUGE_PAGE)
+    {
+        return false;
+    }
+    let p1 = &mut *(phys_to_virt(p2e.addr()).as_mut_ptr::<PageTable>());
+    let p1e = &mut p1[va.p1_index()];
+    if !p1e.flags().contains(PageTableFlags::PRESENT) {
+        return false;
+    }
+    let old_frame = match p1e.frame() {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    if !is_shared_frame(old_frame) {
+        return false;
+    }
+    let old_phys = old_frame.start_address().as_u64() as usize;
+    let new_phys = timens_frame.start_address().as_u64() as usize;
+    if old_phys == new_phys {
+        return false;
+    }
+    p1e.set_frame(
+        timens_frame,
+        PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE,
+    );
+    let _ = PAGE_REF_COUNT.release(old_phys);
+    true
+}
+
 /// Map the global read-only `vvar` (`vvar_va`, RO+NX) and `vdso` (`vdso_va`, RO+X)
 /// pages into the currently active user address space.
 ///
-/// Both pages acquire a shared mapping refcount in `PAGE_REF_COUNT` so `fork()` and
-/// `free_address_space()` manage them identically to read-only shared frames without
-/// ever freeing the underlying immortal pages.
+/// When `use_timens_vdso` is `true` (process is in a `CLONE_NEWTIME` namespace
+/// with non-zero clock offsets), maps the `timens`-fallback vDSO page so
+/// `__vdso_clock_gettime` routes through `SYS_clock_gettime`.
 pub fn map_vdso_into_current_as(
     vvar_va: usize,
     vdso_va: usize,
+) -> Result<Vec<PhysFrame<Size4KiB>>, SyscallError> {
+    map_vdso_into_current_as_ex(
+        vvar_va,
+        vdso_va,
+        crate::process::current_process_has_timens_offsets(),
+    )
+}
+
+pub fn map_vdso_into_current_as_ex(
+    vvar_va: usize,
+    vdso_va: usize,
+    use_timens_vdso: bool,
 ) -> Result<Vec<PhysFrame<Size4KiB>>, SyscallError> {
     if (vvar_va & 0xfff) != 0 || (vdso_va & 0xfff) != 0 || vdso_va != vvar_va.wrapping_add(0x1000) {
         return Err(SyscallError::EINVAL);
     }
 
-    let (vvar_frame, vdso_frame) = ensure_vdso_frames()?;
+    let (vvar_frame, default_vdso_frame) = ensure_vdso_frames()?;
+    let vdso_frame = if use_timens_vdso {
+        ensure_timens_vdso_frame()?
+    } else {
+        default_vdso_frame
+    };
     let vvar_phys = vvar_frame.start_address().as_u64() as usize;
     let vdso_phys = vdso_frame.start_address().as_u64() as usize;
 

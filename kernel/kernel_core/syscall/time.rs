@@ -233,13 +233,29 @@ pub(super) fn timeval_pair_to_ns(sec: i64, usec: i64) -> Result<u64, SyscallErro
         .saturating_add((usec as u64).saturating_mul(1_000)))
 }
 
-/// Read the nanosecond timestamp for a supported `CLOCK_*` id.
+/// Read the nanosecond timestamp for a supported `CLOCK_*` id, applying active
+/// `CLONE_NEWTIME` namespace offsets to `CLOCK_MONOTONIC`, `CLOCK_MONOTONIC_COARSE`,
+/// and `CLOCK_BOOTTIME` (never `CLOCK_REALTIME` or `CLOCK_MONOTONIC_RAW`).
 #[inline]
 pub(super) fn read_clock_ns(clockid: i32) -> Result<u64, SyscallError> {
     match clockid {
         CLOCK_REALTIME | CLOCK_REALTIME_COARSE => Ok(crate::time::realtime_ns()),
-        CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME => {
-            Ok(crate::time::monotonic_ns())
+        CLOCK_MONOTONIC_RAW => Ok(crate::time::monotonic_ns()),
+        CLOCK_MONOTONIC | CLOCK_MONOTONIC_COARSE => {
+            let host_ns = crate::time::monotonic_ns();
+            if !crate::time_namespace::any_nonzero_timens_offsets() {
+                return Ok(host_ns);
+            }
+            Ok(crate::process::current_time_ns()
+                .map_or(host_ns, |ns| ns.apply_monotonic_ns(host_ns)))
+        }
+        CLOCK_BOOTTIME => {
+            let host_ns = crate::time::monotonic_ns();
+            if !crate::time_namespace::any_nonzero_timens_offsets() {
+                return Ok(host_ns);
+            }
+            Ok(crate::process::current_time_ns()
+                .map_or(host_ns, |ns| ns.apply_boottime_ns(host_ns)))
         }
         _ => Err(SyscallError::EINVAL),
     }
@@ -561,7 +577,22 @@ pub(super) fn sys_clock_nanosleep(
             crate::time::TimerClock::Realtime => {
                 req_ns.saturating_sub(crate::time::wall_clock_offset_ns())
             }
-            crate::time::TimerClock::Monotonic | crate::time::TimerClock::Boottime => req_ns,
+            crate::time::TimerClock::Monotonic => {
+                if crate::time_namespace::any_nonzero_timens_offsets() {
+                    crate::process::current_time_ns()
+                        .map_or(req_ns, |tns| tns.unapply_monotonic_ns(req_ns))
+                } else {
+                    req_ns
+                }
+            }
+            crate::time::TimerClock::Boottime => {
+                if crate::time_namespace::any_nonzero_timens_offsets() {
+                    crate::process::current_time_ns()
+                        .map_or(req_ns, |tns| tns.unapply_boottime_ns(req_ns))
+                } else {
+                    req_ns
+                }
+            }
         }
     } else {
         let fresh = now_mono.saturating_add(req_ns);
