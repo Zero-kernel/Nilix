@@ -89,6 +89,10 @@ pub enum WaitKey {
     FuseReply(u64),
     /// Linux `evdev` input device readiness (`/dev/input/eventN`).
     Evdev(u64),
+    /// Linux `userfaultfd(323)` event queue readiness (`read`/`poll`/`epoll`).
+    Userfaultfd(u64),
+    /// Linux `userfaultfd(323)` blocked `#PF` faulting-thread wait key.
+    UserfaultPage(u64),
     /// Physical console / stdin input readiness.
     ConsoleStdin,
     /// Physical console / stdout-stderr output identity (always writable).
@@ -123,6 +127,8 @@ impl WaitKey {
             Self::FuseDev(id) => (23, id),
             Self::FuseReply(id) => (24, id),
             Self::Evdev(id) => (25, id),
+            Self::Userfaultfd(id) => (26, id),
+            Self::UserfaultPage(id) => (27, id),
             Self::ConsoleStdin => (5, 0),
             Self::ConsoleOut => (6, 0),
         };

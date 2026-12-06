@@ -1191,6 +1191,9 @@ fn fork_prepare_child_state(
             mbind_policies: child_mbind_policies,
             // Linux io_setup(2): AIO contexts are NOT inherited across fork().
             aio_contexts: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            uffd_ranges: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            mm_exec_gen: 0,
+            swap_out_in_progress: false,
             elf_segments: child_elf_segments,
             saved_auxv: parent_mm.saved_auxv.clone(),
 
@@ -1797,7 +1800,12 @@ unsafe fn copy_page_table_cow_with_shared_and_pool(
             0,
             shared_ranges,
         ) {
-            rollback_prepared_child_clone(child_pml4, &mut table_frames, &mut frame_alloc);
+            rollback_prepared_child_clone(
+                child_pml4,
+                &mut table_frames,
+                &mut plan,
+                &mut frame_alloc,
+            );
             return Err(error);
         }
         #[cfg(debug_assertions)]
@@ -1816,7 +1824,12 @@ unsafe fn copy_page_table_cow_with_shared_and_pool(
             match create_kpti_user_pml4_with_pool(child_page_table, Some(table_pool)) {
                 Ok((_user_frame, user_phys)) => user_phys,
                 Err(error) => {
-                    rollback_prepared_child_clone(child_pml4, &mut table_frames, &mut frame_alloc);
+                    rollback_prepared_child_clone(
+                        child_pml4,
+                        &mut table_frames,
+                        &mut plan,
+                        &mut frame_alloc,
+                    );
                     return Err(error);
                 }
             }
@@ -1834,7 +1847,12 @@ unsafe fn copy_page_table_cow_with_shared_and_pool(
             if user_memory_space != 0 {
                 free_kpti_user_pml4(user_memory_space);
             }
-            rollback_prepared_child_clone(child_pml4, &mut table_frames, &mut frame_alloc);
+            rollback_prepared_child_clone(
+                child_pml4,
+                &mut table_frames,
+                &mut plan,
+                &mut frame_alloc,
+            );
             return Err(error);
         }
         #[cfg(debug_assertions)]
@@ -2240,7 +2258,9 @@ pub unsafe fn handle_cow_page_fault(pid: ProcessId, fault_addr: usize) -> CowFau
                 let mut unique_flags = flags;
                 unique_flags.remove(cow_flag());
                 unique_flags.remove(cow_readonly_flag());
-                unique_flags.insert(PageTableFlags::WRITABLE);
+                if !unique_flags.contains(mm::page_table::PTE_UFFD_WP) {
+                    unique_flags.insert(PageTableFlags::WRITABLE);
+                }
                 if leaf.replace(old_frame, old_frame, unique_flags).is_err() {
                     let restored = PAGE_REF_COUNT
                         .restore_unique_claim(old_frame.start_address().as_u64() as usize);
@@ -2307,7 +2327,9 @@ pub unsafe fn handle_cow_page_fault(pid: ProcessId, fault_addr: usize) -> CowFau
         let mut new_flags = flags;
         new_flags.remove(cow_flag());
         new_flags.remove(cow_readonly_flag());
-        new_flags.insert(PageTableFlags::WRITABLE);
+        if !new_flags.contains(mm::page_table::PTE_UFFD_WP) {
+            new_flags.insert(PageTableFlags::WRITABLE);
+        }
 
         #[cfg(feature = "syscall_test")]
         cow_test::before_replace(pid, page.start_address().as_u64() as usize);
@@ -2405,14 +2427,27 @@ const COW_UNIQUE_CLAIMED: u32 = u32::MAX;
 pub struct SharedPage {
     pub phys_addr: usize,
     pub owner: crate::cgroup::CgroupId,
+    /// Bitmask of additional kernel linear aliases (`SECRET_ALIAS_LOW`,
+    /// `SECRET_ALIAS_BOOT_ID`) unmapped for `memfd_secret(447)` pages.
+    pub secret_aliases: u8,
 }
 
-/// Result of attempting to resolve a non-present shared-anonymous page.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Result of attempting to resolve a non-present shared-anonymous or demand page.
 pub enum SharedFaultResult {
     Handled,
     Busy,
     NotShared,
+    /// Fault hit a swapped-out page PTE; caller must drop all spinlocks,
+    /// enable interrupts (`sti`), and invoke `crate::swap::handle_swap_in_fault`.
+    NeedsSwapIn(u64),
+    /// Fault hit a `userfaultfd(323)` registered range; caller must drop all spinlocks,
+    /// enable interrupts (`sti`), and invoke `crate::userfaultfd::handle_userfault_block`.
+    NeedsUserfault {
+        uffd: Arc<crate::userfaultfd::UserfaultfdState>,
+        page_va: usize,
+        is_write: bool,
+        is_wp: bool,
+    },
     Fatal(CowFaultFailure),
     /// The named lock is held by the context this fault
     /// interrupted on the same CPU. Retrying could never succeed.
@@ -2589,6 +2624,22 @@ pub unsafe fn handle_demand_page_fault(
                     }
                 }
 
+                if crate::swap::has_active_swap() {
+                    let swap_res =
+                        probe_swap_pte_fault_locked(&mm_state, fault_addr, is_write, is_exec);
+                    if !matches!(swap_res, SharedFaultResult::NotShared) {
+                        return swap_res;
+                    }
+                }
+
+                if allow_private_demand && !mm_state.uffd_ranges.is_empty() {
+                    let uffd_res =
+                        probe_uffd_missing_fault_locked(&mm_state, fault_addr, is_write, is_exec);
+                    if !matches!(uffd_res, SharedFaultResult::NotShared) {
+                        return uffd_res;
+                    }
+                }
+
                 if allow_private_demand {
                     handle_private_anon_page_fault_locked(
                         proc,
@@ -2633,6 +2684,21 @@ pub unsafe fn handle_demand_page_fault(
             }
         }
 
+        if crate::swap::has_active_swap() {
+            let swap_res = probe_swap_pte_fault_locked(&mm_state, fault_addr, is_write, is_exec);
+            if !matches!(swap_res, SharedFaultResult::NotShared) {
+                return swap_res;
+            }
+        }
+
+        if allow_private_demand && !mm_state.uffd_ranges.is_empty() {
+            let uffd_res =
+                probe_uffd_missing_fault_locked(&mm_state, fault_addr, is_write, is_exec);
+            if !matches!(uffd_res, SharedFaultResult::NotShared) {
+                return uffd_res;
+            }
+        }
+
         if allow_private_demand {
             handle_private_anon_page_fault_locked(
                 &proc,
@@ -2655,6 +2721,107 @@ pub unsafe fn handle_demand_page_fault(
 
 pub unsafe fn handle_shared_page_fault(pid: ProcessId, fault_addr: usize) -> SharedFaultResult {
     handle_demand_page_fault(pid, fault_addr, false, false, false)
+}
+
+/// Inspect the current leaf PTE for a swapped-out entry while holding
+/// `Process -> MmState`. Never allocates or acquires `SWAP_AREAS`.
+unsafe fn probe_swap_pte_fault_locked(
+    mm_state: &crate::process::MmState,
+    fault_addr: usize,
+    is_write: bool,
+    is_exec: bool,
+) -> SharedFaultResult {
+    let page_base = fault_addr & !0xfff;
+    let virt = VirtAddr::new(page_base as u64);
+    let Some(raw_opt) =
+        mm::page_table::try_with_current_manager_opt_sync(VirtAddr::new(0), |mgr| {
+            (mgr.read_raw_user_pte(virt), false)
+        })
+    else {
+        return SharedFaultResult::Busy;
+    };
+    let Some(raw) = raw_opt else {
+        return SharedFaultResult::NotShared;
+    };
+    let Some((_, _, mut prot_r, mut prot_w, mut prot_x)) = mm::page_table::decode_swap_pte(raw)
+    else {
+        return SharedFaultResult::NotShared;
+    };
+    if mm_state.fork_in_progress {
+        return SharedFaultResult::Busy;
+    }
+    if let Some((&vma_base, &entry)) = mm_state.mmap_regions.range(..=page_base).next_back() {
+        if page_base < vma_base.saturating_add(entry.len()) {
+            if entry.has_transient() {
+                return SharedFaultResult::Busy;
+            }
+            if entry.is_prot_none() {
+                return SharedFaultResult::NotShared;
+            }
+            prot_r = prot_r && entry.prot_read();
+            prot_w = prot_w && entry.prot_write();
+            prot_x = prot_x && entry.prot_exec();
+        }
+    }
+    if (is_write && !prot_w) || (is_exec && !prot_x) || (!prot_r && !prot_w && !prot_x) {
+        return SharedFaultResult::NotShared;
+    }
+    SharedFaultResult::NeedsSwapIn(raw)
+}
+
+/// Check if a non-present private-anonymous fault falls inside a `userfaultfd(323)`
+/// `UFFDIO_REGISTER_MODE_MISSING` range while holding `Process -> MmState`.
+unsafe fn probe_uffd_missing_fault_locked(
+    mm_state: &crate::process::MmState,
+    fault_addr: usize,
+    is_write: bool,
+    is_exec: bool,
+) -> SharedFaultResult {
+    let page_base = fault_addr & !0xfff;
+    let Some(uffd) =
+        mm_state.lookup_uffd_for_fault(page_base, crate::userfaultfd::UFFDIO_REGISTER_MODE_MISSING)
+    else {
+        return SharedFaultResult::NotShared;
+    };
+    let Some((&vma_base, &entry)) = mm_state.mmap_regions.range(..=page_base).next_back() else {
+        return SharedFaultResult::NotShared;
+    };
+    if page_base >= vma_base.saturating_add(entry.len())
+        || entry.is_shared()
+        || entry.is_file()
+        || entry.is_prot_none()
+        || mm_state.is_secret_page(page_base)
+    {
+        return SharedFaultResult::NotShared;
+    }
+    if mm_state.fork_in_progress || entry.has_transient() {
+        return SharedFaultResult::Busy;
+    }
+    if (is_write && !entry.prot_write())
+        || (is_exec && !entry.prot_exec())
+        || (!entry.prot_read() && !entry.prot_write() && !entry.prot_exec())
+    {
+        return SharedFaultResult::NotShared;
+    }
+    // If a concurrent `UFFDIO_COPY` / `UFFDIO_ZEROPAGE` already installed the
+    // page while we were entering `#PF`, flush local TLB and retry cleanly.
+    let virt = VirtAddr::new(page_base as u64);
+    match mm::page_table::try_with_current_manager(VirtAddr::new(0), |mgr| {
+        mgr.translate_with_flags(virt).is_some()
+    }) {
+        None => return SharedFaultResult::Busy,
+        Some(true) => {
+            mm::tlb_shootdown::flush_page_local(virt);
+            return SharedFaultResult::Handled;
+        }
+        Some(false) => {}
+    }
+    SharedFaultResult::NeedsUserfault {
+        uffd,
+        page_va: page_base,
+        is_write,
+        is_wp: false,
+    }
 }
 
 unsafe fn handle_shared_page_fault_locked(
@@ -2715,8 +2882,16 @@ unsafe fn handle_shared_page_fault_locked(
     }
 
     let Some(result) = region.with_slots_try(|slots| {
+        if index >= slots.len() {
+            return SharedFaultResult::Fatal(CowFaultFailure::MetadataCorrupt);
+        }
         let slot = &mut slots[index];
         let existing = *slot;
+        if existing.is_none() && region.is_secret() {
+            // `memfd_secret` pages are eagerly materialized and direct-map
+            // unmapped in process context; never allocate inside `#PF`.
+            return SharedFaultResult::Fatal(CowFaultFailure::MappingFailed);
+        }
         let virt = VirtAddr::new(page_base as u64);
         // A peer may have resolved this same not-present fault while this CPU
         // waited. Check before reservation: memory.max may now be exactly full.
@@ -2872,6 +3047,7 @@ unsafe fn handle_shared_page_fault_locked(
                     *slot = Some(SharedPage {
                         phys_addr: frame.start_address().as_u64() as usize,
                         owner: proc.cgroup_id,
+                        secret_aliases: 0,
                     });
                 }
                 charge.commit();
@@ -3500,16 +3676,37 @@ unsafe fn handle_private_anon_page_fault_locked(
 }
 
 /// Shared-anonymous physical page slot table shared across `MAP_SHARED | MAP_ANONYMOUS`
-/// forks and SysV SHM (`shmget`/`shmat`) attachments.
+/// forks, SysV SHM (`shmget`/`shmat`), `io_uring`/`perf_event` rings, and
+/// `memfd_secret(447)` direct-map-unmapped secret memory.
+static ACTIVE_SECRETMEM_COUNT: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// Fast lock-free check indicating whether any `memfd_secret(447)` backing is live.
+#[inline]
+pub fn has_active_secretmem() -> bool {
+    ACTIVE_SECRETMEM_COUNT.load(Ordering::Acquire) != 0
+}
+
 #[derive(Debug)]
 pub struct SharedAnonPages {
     page_count: usize,
+    /// `true` for `memfd_secret(447)` backing whose physical frames are unmapped
+    /// from the kernel direct map until final teardown + zero-scrub.
+    is_secret: bool,
     pages: Mutex<Vec<Option<SharedPage>>>,
     _metadata_charge: mm::HeapCharge,
 }
 
 impl SharedAnonPages {
     pub fn try_new(length: usize) -> Result<Arc<Self>, ()> {
+        Self::try_new_inner(length, false)
+    }
+
+    pub fn try_new_secret(length: usize) -> Result<Arc<Self>, ()> {
+        Self::try_new_inner(length, true)
+    }
+
+    fn try_new_inner(length: usize, is_secret: bool) -> Result<Arc<Self>, ()> {
         let page_count = length.checked_div(0x1000).ok_or(())?;
         if page_count == 0 || page_count > 1 << 20 {
             return Err(());
@@ -3535,12 +3732,25 @@ impl SharedAnonPages {
             return Err(());
         }
         let charge = reservation.commit().map_err(|_| ())?;
+        // Increment ACTIVE_SECRETMEM_COUNT BEFORE constructing `Self` so Drop
+        // always pairs 1:1 even if `Arc::try_new` fails with OOM.
+        if is_secret {
+            // Bounded by live secretmem backing count; decremented symmetrically in Drop.
+            // lint-fetch-add: allow
+            ACTIVE_SECRETMEM_COUNT.fetch_add(1, Ordering::AcqRel);
+        }
         Arc::try_new(Self {
             page_count,
+            is_secret,
             pages: Mutex::new(pages),
             _metadata_charge: charge,
         })
         .map_err(|_| ())
+    }
+
+    #[inline]
+    pub fn is_secret(&self) -> bool {
+        self.is_secret
     }
 
     #[inline]
@@ -3556,9 +3766,64 @@ impl SharedAnonPages {
             .count()
     }
 
+    /// Eagerly materialize, zero-fill, pin, and direct-map-unmap every backing
+    /// page for a `memfd_secret(447)` region in process context.
+    pub fn ensure_all_secret_pages_allocated(
+        &self,
+        owner: crate::cgroup::CgroupId,
+    ) -> Result<(), ()> {
+        if !self.is_secret {
+            return Err(());
+        }
+        let mut pages = self.pages.lock();
+        let mut allocator = FrameAllocator::new();
+        for slot in pages.iter_mut() {
+            if slot.is_some() {
+                continue;
+            }
+            let charge =
+                crate::cgroup::FaultMemoryCharge::try_new(owner, 0x1000).map_err(|_| ())?;
+            let frame = allocator.allocate_frame().ok_or(())?;
+            let phys_u64 = frame.start_address().as_u64();
+            let phys_addr = phys_u64 as usize;
+            if PAGE_REF_COUNT.track_shared_frame(phys_addr).is_err() {
+                allocator.deallocate_frame(frame);
+                return Err(());
+            }
+            // Zero the page while still mapped in the direct map.
+            #[cfg(target_os = "none")]
+            {
+                let virt = mm::page_table::phys_to_virt(frame.start_address());
+                // lint-repr-c-copy: allow (zero-fill freshly allocated 4 KiB secretmem frame)
+                let page_slice =
+                    unsafe { core::slice::from_raw_parts_mut(virt.as_mut_ptr::<u8>(), 4096) };
+                page_slice.fill(0);
+            }
+            let secret_aliases = match mm::page_table::unmap_direct_map_page(frame.start_address())
+            {
+                Ok(mask) => mask,
+                Err(_) => {
+                    let _ = PAGE_REF_COUNT.release(phys_addr);
+                    allocator.deallocate_frame(frame);
+                    return Err(());
+                }
+            };
+            *slot = Some(SharedPage {
+                phys_addr,
+                owner,
+                secret_aliases,
+            });
+            charge.commit();
+        }
+        Ok(())
+    }
+
     /// Eagerly materialize and zero-fill every backing page of a
     /// `SharedAnonPages` object (used by `io_uring` SQ/CQ rings and SQE arrays).
     pub fn ensure_all_pages_allocated(&self, owner: crate::cgroup::CgroupId) -> Result<(), ()> {
+        if self.is_secret {
+            return self.ensure_all_secret_pages_allocated(owner);
+        }
         let mut pages = self.pages.lock();
         let mut allocator = FrameAllocator::new();
         for slot in pages.iter_mut() {
@@ -3578,7 +3843,11 @@ impl SharedAnonPages {
             let page_slice =
                 unsafe { core::slice::from_raw_parts_mut(virt.as_mut_ptr::<u8>(), 4096) };
             page_slice.fill(0);
-            *slot = Some(SharedPage { phys_addr, owner });
+            *slot = Some(SharedPage {
+                phys_addr,
+                owner,
+                secret_aliases: 0,
+            });
             charge.commit();
         }
         Ok(())
@@ -3586,6 +3855,9 @@ impl SharedAnonPages {
 
     /// Read bytes from materialized shared backing pages at `offset`.
     pub fn read_bytes(&self, offset: usize, dst: &mut [u8]) -> Result<(), ()> {
+        if self.is_secret {
+            return Err(());
+        }
         let total = self.page_count.checked_mul(0x1000).ok_or(())?;
         let end = offset.checked_add(dst.len()).ok_or(())?;
         if end > total {
@@ -3613,6 +3885,9 @@ impl SharedAnonPages {
 
     /// Write bytes into materialized shared backing pages at `offset`.
     pub fn write_bytes(&self, offset: usize, src: &[u8]) -> Result<(), ()> {
+        if self.is_secret {
+            return Err(());
+        }
         let total = self.page_count.checked_mul(0x1000).ok_or(())?;
         let end = offset.checked_add(src.len()).ok_or(())?;
         if end > total {
@@ -3641,7 +3916,7 @@ impl SharedAnonPages {
 
     /// Atomic Acquire load of a 4-byte aligned `u32` inside shared backing pages.
     pub fn load_u32_acquire(&self, offset: usize) -> Option<u32> {
-        if (offset & 3) != 0 {
+        if self.is_secret || (offset & 3) != 0 {
             return None;
         }
         let total = self.page_count.checked_mul(0x1000)?;
@@ -3658,6 +3933,9 @@ impl SharedAnonPages {
     /// Snapshot immutable direct-map virtual addresses of all eagerly materialized
     /// pages into `out` (used by lock-free IRQ-safe `perf_event` ring buffer writers).
     pub fn snapshot_direct_map_vas(&self, out: &mut [usize]) -> Result<usize, ()> {
+        if self.is_secret {
+            return Err(());
+        }
         let pages = self.pages.lock();
         if pages.len() > out.len() {
             return Err(());
@@ -3672,7 +3950,7 @@ impl SharedAnonPages {
 
     /// Atomic Release store of a 4-byte aligned `u32` inside shared backing pages.
     pub fn store_u32_release(&self, offset: usize, val: u32) -> bool {
-        if (offset & 3) != 0 {
+        if self.is_secret || (offset & 3) != 0 {
             return false;
         }
         let Some(total) = self.page_count.checked_mul(0x1000) else {
@@ -3694,6 +3972,9 @@ impl SharedAnonPages {
 
 impl Drop for SharedAnonPages {
     fn drop(&mut self) {
+        if self.is_secret {
+            ACTIVE_SECRETMEM_COUNT.fetch_sub(1, Ordering::AcqRel);
+        }
         // All PTE references must have been removed before this Arc reaches
         // zero.  Release the region pin and the first-toucher cgroup charge
         // for each materialized page; invalid metadata fails leak-safe.
@@ -3709,9 +3990,28 @@ impl Drop for SharedAnonPages {
                 .release(page.phys_addr)
                 .should_free_unmapped();
             if did_free {
-                allocator.deallocate_frame(PhysFrame::containing_address(PhysAddr::new(
-                    page.phys_addr as u64,
-                )));
+                let frame = PhysFrame::containing_address(PhysAddr::new(page.phys_addr as u64));
+                if self.is_secret {
+                    if mm::page_table::remap_direct_map_page(
+                        frame.start_address(),
+                        page.secret_aliases,
+                    )
+                    .is_ok()
+                    {
+                        #[cfg(target_os = "none")]
+                        unsafe {
+                            let ptr = mm::page_table::phys_to_virt(frame.start_address())
+                                .as_mut_ptr::<u8>();
+                            for off in 0..4096usize {
+                                core::ptr::write_volatile(ptr.add(off), 0);
+                            }
+                            core::sync::atomic::compiler_fence(Ordering::SeqCst);
+                        }
+                        allocator.deallocate_frame(frame);
+                    }
+                } else {
+                    allocator.deallocate_frame(frame);
+                }
             }
             crate::cgroup::uncharge_memory(page.owner, 0x1000);
             #[cfg(feature = "syscall_test")]
@@ -3738,6 +4038,7 @@ impl Drop for SharedAnonPages {
 pub struct SharedAnonRegion {
     pub base: usize,
     pub page_count: usize,
+    pub page_offset: usize,
     pub prot: i32,
     backing: Arc<SharedAnonPages>,
     /// Set for SysV SHM attachments (`shmat`); `Drop` calls `shm_on_detach`.
@@ -3757,9 +4058,28 @@ impl SharedAnonRegion {
         shm_id: Option<i32>,
     ) -> Result<Arc<Self>, ()> {
         let page_count = backing.page_count();
+        Self::try_new_from_backing_slice(base, 0, page_count, prot, backing, shm_id)
+    }
+
+    pub fn try_new_from_backing_slice(
+        base: usize,
+        page_offset: usize,
+        page_count: usize,
+        prot: i32,
+        backing: Arc<SharedAnonPages>,
+        shm_id: Option<i32>,
+    ) -> Result<Arc<Self>, ()> {
+        if page_count == 0
+            || page_offset
+                .checked_add(page_count)
+                .is_none_or(|e| e > backing.page_count())
+        {
+            return Err(());
+        }
         Arc::try_new(Self {
             base,
             page_count,
+            page_offset,
             prot,
             backing,
             shm_id,
@@ -3774,6 +4094,7 @@ impl SharedAnonRegion {
         let cloned = Arc::try_new(Self {
             base: self.base,
             page_count: self.page_count,
+            page_offset: self.page_offset,
             prot: self.prot,
             backing: Arc::clone(&self.backing),
             shm_id: self.shm_id,
@@ -3786,25 +4107,45 @@ impl SharedAnonRegion {
     }
 
     #[inline]
+    pub fn is_secret(&self) -> bool {
+        self.backing.is_secret()
+    }
+
+    #[inline]
     pub fn backing_identity(&self) -> usize {
         Arc::as_ptr(&self.backing) as usize
     }
 
     #[inline]
     pub fn slot(&self, index: usize) -> Option<SharedPage> {
-        self.backing.pages.try_lock()?.get(index).copied().flatten()
+        if index >= self.page_count {
+            return None;
+        }
+        self.backing
+            .pages
+            .try_lock()?
+            .get(self.page_offset.checked_add(index)?)
+            .copied()
+            .flatten()
     }
 
     #[inline]
     pub fn with_slots_try<T>(&self, f: impl FnOnce(&mut [Option<SharedPage>]) -> T) -> Option<T> {
         let mut pages = self.backing.pages.try_lock()?;
-        Some(f(&mut pages[..]))
+        let end = self.page_offset.checked_add(self.page_count)?;
+        let slice = pages.get_mut(self.page_offset..end)?;
+        Some(f(slice))
     }
 
     #[inline]
     pub fn with_slots<T>(&self, f: impl FnOnce(&mut [Option<SharedPage>]) -> T) -> T {
         let mut pages = self.backing.pages.lock();
-        f(&mut pages[..])
+        let end = self
+            .page_offset
+            .saturating_add(self.page_count)
+            .min(pages.len());
+        let start = self.page_offset.min(end);
+        f(&mut pages[start..end])
     }
 
     pub fn resident_pages(&self) -> usize {
@@ -4052,6 +4393,18 @@ impl PhysicalPageRefCount {
         match Self::slot(phys_addr) {
             Some(slot) => Self::claim_unique_slot(slot),
             None => CowUniqueClaim::Invalid,
+        }
+    }
+
+    /// Returns `true` when `phys_addr` is mapped exclusively by a single owner
+    /// (either untracked `0` or sole remaining tracked reference `1`).
+    pub fn is_sole_owner(&self, phys_addr: usize) -> bool {
+        match Self::slot(phys_addr) {
+            Some(slot) => {
+                let v = slot.load(Ordering::Acquire);
+                v == 0 || v == 1
+            }
+            None => false,
         }
     }
 
@@ -4486,6 +4839,9 @@ struct CowClonePlan {
     parent_dirty_indices: [u16; COW_MAX_FAST_PARENT_UPDATES],
     parent_dirty_len: usize,
     parent_dirty_overflow: bool,
+    /// Swap PTEs duplicated into the child during PREPARE so rollback frees
+    /// every duplicated swap slot reference without leaking.
+    swap_dups: mm::AdmittedVec<u64>,
 }
 
 impl CowClonePlan {
@@ -4497,6 +4853,7 @@ impl CowClonePlan {
             parent_dirty_indices: [0; COW_MAX_FAST_PARENT_UPDATES],
             parent_dirty_len: 0,
             parent_dirty_overflow: false,
+            swap_dups: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
         }
     }
 
@@ -4670,6 +5027,7 @@ const RAW_PTE_USER: u64 = 1 << 2;
 const RAW_PTE_HUGE: u64 = 1 << 7;
 const RAW_PTE_COW: u64 = 1 << 9;
 const RAW_PTE_COW_RO: u64 = 1 << 10;
+const RAW_PTE_UFFD_WP: u64 = mm::page_table::PTE_UFFD_WP.bits();
 const RAW_PTE_ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
 
 /// Specialized leaf-level (PT, level 1) COW clone using 8x-u64 cache-line
@@ -4714,6 +5072,20 @@ fn clone_leaf_pt(
         let words = [w0, w1, w2, w3, w4, w5, w6, w7];
         for (off, &raw) in words.iter().enumerate() {
             if (raw & RAW_PTE_PRESENT) == 0 {
+                if mm::page_table::is_swap_pte(raw) {
+                    let idx = base_idx + off;
+                    plan.swap_dups
+                        .try_reserve(1)
+                        .map_err(|_| ForkError::MemoryAllocationFailed)?;
+                    if crate::swap::dup_swap_slot(raw) {
+                        let _ = plan.swap_dups.try_push(raw);
+                        unsafe {
+                            *child_ptr.add(idx) = raw;
+                        }
+                    } else {
+                        return Err(ForkError::PageTableCopyFailed);
+                    }
+                }
                 continue;
             }
             let idx = base_idx + off;
@@ -4738,12 +5110,15 @@ fn clone_leaf_pt(
 
             let original_flags = PageTableFlags::from_bits_truncate(raw);
             let phys_addr = PhysAddr::new(raw & RAW_PTE_ADDR_MASK);
+            // Child does NOT inherit `uffd_ranges`, so always strip `RAW_PTE_UFFD_WP`
+            // from `child_raw`. A `PTE_UFFD_WP` page is a writable private page held
+            // read-only for WP tracking, so treat it as writable-intent COW (`RAW_PTE_COW`).
             let child_raw = if shared {
-                raw & !(RAW_PTE_COW | RAW_PTE_COW_RO)
-            } else if (raw & (RAW_PTE_WRITABLE | RAW_PTE_COW)) != 0 {
-                (raw & !(RAW_PTE_WRITABLE | RAW_PTE_COW_RO)) | RAW_PTE_COW
+                raw & !(RAW_PTE_COW | RAW_PTE_COW_RO | RAW_PTE_UFFD_WP)
+            } else if (raw & (RAW_PTE_WRITABLE | RAW_PTE_COW | RAW_PTE_UFFD_WP)) != 0 {
+                (raw & !(RAW_PTE_WRITABLE | RAW_PTE_COW_RO | RAW_PTE_UFFD_WP)) | RAW_PTE_COW
             } else {
-                (raw & !RAW_PTE_COW) | RAW_PTE_COW_RO
+                (raw & !(RAW_PTE_COW | RAW_PTE_UFFD_WP)) | RAW_PTE_COW_RO
             };
 
             let leaf_idx = plan.leaf_updates.len();
@@ -4927,7 +5302,10 @@ fn cloned_leaf_flags(planned: &LeafUpdate) -> PageTableFlags {
             flags.remove(cow_readonly_flag());
             return flags;
         }
-        if flags.contains(PageTableFlags::WRITABLE) || flags.contains(cow_flag()) {
+        if flags.contains(PageTableFlags::WRITABLE)
+            || flags.contains(cow_flag())
+            || flags.contains(mm::page_table::PTE_UFFD_WP)
+        {
             flags.remove(PageTableFlags::WRITABLE);
             flags.remove(cow_readonly_flag());
             flags.insert(cow_flag());
@@ -4942,7 +5320,9 @@ fn cloned_leaf_flags(planned: &LeafUpdate) -> PageTableFlags {
 /// Populate one unpublished child leaf.  Parent state and refcounts are not
 /// touched, so this is safe to discard on any later PREPARE failure.
 fn build_child_leaf(child_entry: &mut PageTableEntry, planned: &LeafUpdate) {
-    child_entry.set_addr(planned.phys_addr, cloned_leaf_flags(planned));
+    let mut child_flags = cloned_leaf_flags(planned);
+    child_flags.remove(mm::page_table::PTE_UFFD_WP);
+    child_entry.set_addr(planned.phys_addr, child_flags);
 }
 
 /// COMMIT: apply all parent COW protections from the PT_LOCK-stable
@@ -4988,8 +5368,13 @@ unsafe fn commit_parent_cow(plan: &CowClonePlan) {
 fn rollback_prepared_child_clone(
     child_pml4: &mut PageTable,
     table_frames: &mut InlineTableFrames,
+    plan: &mut CowClonePlan,
     frame_alloc: &mut FrameAllocator,
 ) {
+    for &raw in plan.swap_dups.as_slice() {
+        crate::swap::free_swap_slot(raw);
+    }
+    plan.swap_dups.clear();
     for index in 0..256 {
         child_pml4[index].set_unused();
     }
@@ -5314,6 +5699,7 @@ pub fn run_cow_refcount_self_test() {
             slots[0] = Some(SharedPage {
                 phys_addr: shared_phys,
                 owner,
+                secret_aliases: 0,
             });
         })
         .expect("shared probe slot lock");

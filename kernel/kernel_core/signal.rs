@@ -1601,6 +1601,37 @@ pub fn has_deliverable_signal(pid: ProcessId) -> bool {
         .is_some()
 }
 
+/// Return the signal number of a pending unblocked fatal signal (`SIGKILL` or
+/// any signal resolving to `Terminate` / `CoreDump`), or `None` if no fatal
+/// signal is pending. Used by blocking `#PF` waits (`userfaultfd`) to terminate
+/// promptly on fatal signals without livelocking on catchable signals.
+pub fn pending_fatal_signal(pid: ProcessId) -> Option<u8> {
+    let arc = process::get_process(pid)?;
+    let proc = arc.lock();
+    if proc
+        .pending_kill
+        .load(core::sync::atomic::Ordering::Acquire)
+    {
+        return Some(Signal::SIGKILL.as_u8());
+    }
+    let actions = proc.sigactions.lock();
+    let mut unblocked = proc.wait_pending_bits() & !(proc.blocked & !Signal::SIGKILL.bit());
+    while unblocked != 0 {
+        let bit = unblocked.trailing_zeros() as u8;
+        unblocked &= unblocked - 1;
+        let Some(sig) = Signal::from_index(bit) else {
+            continue;
+        };
+        if matches!(
+            resolve_disposition(&actions, sig),
+            Disposition::Default(SignalAction::Terminate)
+        ) {
+            return Some(sig.as_u8());
+        }
+    }
+    None
+}
+
 /// Check actionable catchable signals through an already-held PCB guard.
 /// Only the `SignalTable` leaf lock is taken. Defaults remain actionable during a handler;
 /// caught signals follow the existing no-nested-handler-frame policy.

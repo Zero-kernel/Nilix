@@ -603,6 +603,9 @@ fn finish_open_using(
     if stat.mode.file_type != FileType::Regular {
         return Ok(false);
     }
+    if kernel_core::swap::is_active_swap_inode(stat.dev, stat.ino) {
+        return Err(FsError::Busy);
+    }
     let context = context.ok_or(FsError::PermDenied)?;
     if !context.permits(&stat, file.flags().is_readable(), true, false) {
         return Err(FsError::PermDenied);
@@ -1031,6 +1034,41 @@ pub fn register_syscall_callbacks() {
                 .map_err(fs_error_to_syscall)
         },
         cgroup_id_from_fd: |fd| VFS.cgroup_id_from_fd(fd).map_err(fs_error_to_syscall),
+    });
+    kernel_core::swap::register_vfs_swap_callbacks(kernel_core::swap::VfsSwapCallbacks {
+        open: |path| {
+            let flags = OpenFlags(OpenFlags::O_RDWR);
+            let fd = VFS.open(path, flags, 0).map_err(fs_error_to_syscall)?;
+            let handle = fd
+                .as_any()
+                .downcast_ref::<crate::traits::FileHandle>()
+                .ok_or(SyscallError::EINVAL)?;
+            let st = handle.inode().stat().map_err(fs_error_to_syscall)?;
+            if !st.mode.is_file() && st.mode.file_type != crate::types::FileType::BlockDevice {
+                return Err(SyscallError::EINVAL);
+            }
+            Ok((fd, st.dev, st.ino, st.size))
+        },
+        read_at: |fd, offset, buf| {
+            let handle = fd
+                .as_any()
+                .downcast_ref::<crate::traits::FileHandle>()
+                .ok_or(SyscallError::EINVAL)?;
+            handle
+                .inode()
+                .read_at(offset, buf)
+                .map_err(fs_error_to_syscall)
+        },
+        write_at: |fd, offset, buf| {
+            let handle = fd
+                .as_any()
+                .downcast_ref::<crate::traits::FileHandle>()
+                .ok_or(SyscallError::EINVAL)?;
+            handle
+                .inode()
+                .write_at(offset, buf)
+                .map_err(fs_error_to_syscall)
+        },
     });
     kernel_core::syscall::register_vfs_symlink_callback(vfs_symlink_callback);
     kernel_core::syscall::register_vfs_readlink_callback(vfs_readlink_callback);
@@ -2157,6 +2195,9 @@ fn vfs_truncate_callback(fd: i32, length: u64) -> Result<(), SyscallError> {
         })
         .ok_or(SyscallError::ESRCH)??;
     let stat = file.inode.stat().map_err(fs_error_to_syscall)?;
+    if kernel_core::swap::is_active_swap_inode(stat.dev, stat.ino) {
+        return Err(SyscallError::EBUSY);
+    }
     lsm::hook_file_truncate(&context.subject, stat.ino, length).map_err(|_| SyscallError::EPERM)?;
     file.inode.truncate(length).map_err(fs_error_to_syscall)?;
     operations::invalidate_exec_image_cache_ino(stat.ino);
@@ -2491,6 +2532,9 @@ fn vfs_fallocate_callback(fd: i32, mode: i32, offset: u64, len: u64) -> Result<(
         .ok_or(SyscallError::ESRCH)??;
 
     let stat = file.inode.stat().map_err(fs_error_to_syscall)?;
+    if kernel_core::swap::is_active_swap_inode(stat.dev, stat.ino) {
+        return Err(SyscallError::EBUSY);
+    }
     match stat.mode.file_type {
         FileType::Regular => {}
         FileType::Directory => return Err(SyscallError::EISDIR),

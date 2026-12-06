@@ -1615,6 +1615,27 @@ pub fn read_user_u32_atomic_nofault(src: UserAddr) -> Result<u32, ()> {
     read_user_u32_atomic_inner(src, true)
 }
 
+/// Return true if it is safe for a Ring-0 usercopy slow path to synchronously
+/// swap in pages for `pid` (outside SMAP/usercopy scopes, with interrupts enabled).
+#[inline]
+fn can_swap_in_from_usercopy(cpu_id: usize, pid: usize) -> bool {
+    if pid == 0 || !crate::swap::has_active_swap() {
+        return false;
+    }
+    let slot = percpu_usercopy_slot(cpu_id);
+    if slot.active.load(Ordering::Relaxed) || slot.smap_depth.load(Ordering::Relaxed) != 0 {
+        return false;
+    }
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    {
+        x86_64::instructions::interrupts::are_enabled()
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    {
+        false
+    }
+}
+
 fn read_user_u32_atomic_inner(src: UserAddr, nofault: bool) -> Result<u32, ()> {
     let addr = src.as_usize();
     if addr & (core::mem::align_of::<u32>() - 1) != 0
@@ -1623,16 +1644,32 @@ fn read_user_u32_atomic_inner(src: UserAddr, nofault: bool) -> Result<u32, ()> {
         return Err(());
     }
 
-    let _scope = UserCopyScope::enter_fast(addr, core::mem::size_of::<u32>(), nofault).ok_or(())?;
-
-    let mut value = 0u32;
-    let status =
-        unsafe { __zero_os_usercopy_get_u32(&mut value, src.as_const_ptr().cast::<u32>()) };
-    if status == 0 {
-        Ok(value)
-    } else {
-        Err(())
+    let attempt = || -> Result<u32, ()> {
+        let _scope =
+            UserCopyScope::enter_fast(addr, core::mem::size_of::<u32>(), nofault).ok_or(())?;
+        let mut value = 0u32;
+        let status =
+            unsafe { __zero_os_usercopy_get_u32(&mut value, src.as_const_ptr().cast::<u32>()) };
+        if status == 0 {
+            Ok(value)
+        } else {
+            Err(())
+        }
+    };
+    if let Ok(v) = attempt() {
+        return Ok(v);
     }
+    if !nofault {
+        let cpu_id = current_cpu_id();
+        let pid = current_pid_raw();
+        if can_swap_in_from_usercopy(cpu_id, pid)
+            && crate::swap::try_swap_in_user_range_for_pid(pid, addr, core::mem::size_of::<u32>())
+                > 0
+        {
+            return attempt();
+        }
+    }
+    Err(())
 }
 
 /// fault-tolerant, atomic-width robust-list pointer read.
@@ -1650,16 +1687,29 @@ pub fn read_user_u64_atomic(src: UserAddr) -> Result<u64, ()> {
         return Err(());
     }
 
-    let _scope = UserCopyScope::enter_fast(addr, core::mem::size_of::<u64>(), false).ok_or(())?;
-
-    let mut value = 0u64;
-    let status =
-        unsafe { __zero_os_usercopy_get_u64(&mut value, src.as_const_ptr().cast::<u64>()) };
-    if status == 0 {
-        Ok(value)
-    } else {
-        Err(())
+    let attempt = || -> Result<u64, ()> {
+        let _scope =
+            UserCopyScope::enter_fast(addr, core::mem::size_of::<u64>(), false).ok_or(())?;
+        let mut value = 0u64;
+        let status =
+            unsafe { __zero_os_usercopy_get_u64(&mut value, src.as_const_ptr().cast::<u64>()) };
+        if status == 0 {
+            Ok(value)
+        } else {
+            Err(())
+        }
+    };
+    if let Ok(v) = attempt() {
+        return Ok(v);
     }
+    let cpu_id = current_cpu_id();
+    let pid = current_pid_raw();
+    if can_swap_in_from_usercopy(cpu_id, pid)
+        && crate::swap::try_swap_in_user_range_for_pid(pid, addr, core::mem::size_of::<u64>()) > 0
+    {
+        return attempt();
+    }
+    Err(())
 }
 
 /// fault-tolerant atomic compare-and-exchange of a user futex word.
@@ -1697,17 +1747,32 @@ fn compare_exchange_user_u32_inner(
         return Err(());
     }
 
-    let _scope =
-        UserCopyScope::enter_irq_disabled(addr, core::mem::size_of::<u32>(), nofault).ok_or(())?;
-
-    let observed = unsafe {
-        __zero_os_usercopy_cmpxchg_u32(dst.as_mut_ptr().cast::<u32>(), expected, desired)
+    let attempt = || -> Result<bool, ()> {
+        let _scope = UserCopyScope::enter_irq_disabled(addr, core::mem::size_of::<u32>(), nofault)
+            .ok_or(())?;
+        let observed = unsafe {
+            __zero_os_usercopy_cmpxchg_u32(dst.as_mut_ptr().cast::<u32>(), expected, desired)
+        };
+        if observed & 0x1_0000_0000 != 0 {
+            Err(())
+        } else {
+            Ok(observed as u32 == expected)
+        }
     };
-    if observed & 0x1_0000_0000 != 0 {
-        Err(())
-    } else {
-        Ok(observed as u32 == expected)
+    if let Ok(v) = attempt() {
+        return Ok(v);
     }
+    if !nofault {
+        let cpu_id = current_cpu_id();
+        let pid = current_pid_raw();
+        if can_swap_in_from_usercopy(cpu_id, pid)
+            && crate::swap::try_swap_in_user_range_for_pid(pid, addr, core::mem::size_of::<u32>())
+                > 0
+        {
+            return attempt();
+        }
+    }
+    Err(())
 }
 
 /// Publish an aligned user word with one x86 store. A sibling can update the
@@ -1720,15 +1785,28 @@ pub fn write_user_u32_atomic(dst: UserAddr, value: u32) -> Result<(), ()> {
         return Err(());
     }
 
-    let _scope = UserCopyScope::enter_fast(addr, len, false).ok_or(())?;
-    // SAFETY: the aligned word fits in one validated user page. The assembly
-    // store has an exception-table fixup for a mapping that changes or faults.
-    let status = unsafe { __zero_os_usercopy_put_u32(dst.as_mut_ptr().cast(), value) };
-    if status == 0 {
-        Ok(())
-    } else {
-        Err(())
+    let attempt = || -> Result<(), ()> {
+        let _scope = UserCopyScope::enter_fast(addr, len, false).ok_or(())?;
+        // SAFETY: the aligned word fits in one validated user page. The assembly
+        // store has an exception-table fixup for a mapping that changes or faults.
+        let status = unsafe { __zero_os_usercopy_put_u32(dst.as_mut_ptr().cast(), value) };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(())
+        }
+    };
+    if attempt().is_ok() {
+        return Ok(());
     }
+    let cpu_id = current_cpu_id();
+    let pid = current_pid_raw();
+    if can_swap_in_from_usercopy(cpu_id, pid)
+        && crate::swap::try_swap_in_user_range_for_pid(pid, addr, len) > 0
+    {
+        return attempt();
+    }
+    Err(())
 }
 
 /// Make the user page holding `addr` present for a later read or,
@@ -1796,6 +1874,32 @@ pub fn copy_from_user_safe(dst: &mut [u8], src: *const u8) -> Result<(), ()> {
 /// and using direct PC-relative calls to the exception-tabled assembly helpers.
 #[inline]
 pub fn copy_from_user_safe_on_cpu(
+    cpu_id: usize,
+    pid: usize,
+    dst: &mut [u8],
+    src: *const u8,
+) -> Result<(), ()> {
+    if copy_from_user_safe_on_cpu_once(cpu_id, pid, dst, src).is_ok() {
+        return Ok(());
+    }
+    if can_swap_in_from_usercopy(cpu_id, pid) {
+        let mut swapped_total = 0usize;
+        while swapped_total < 1024 {
+            let swapped = crate::swap::try_swap_in_user_range_for_pid(pid, src as usize, dst.len());
+            if swapped == 0 {
+                break;
+            }
+            swapped_total += swapped;
+            if copy_from_user_safe_on_cpu_once(cpu_id, pid, dst, src).is_ok() {
+                return Ok(());
+            }
+        }
+    }
+    Err(())
+}
+
+#[inline]
+fn copy_from_user_safe_on_cpu_once(
     cpu_id: usize,
     pid: usize,
     dst: &mut [u8],
@@ -1911,6 +2015,32 @@ pub fn copy_from_user_uninit(
 /// Tier-1 leaf syscalls, skipping redundant per-CPU ID and current-PID loads.
 #[inline]
 pub fn copy_from_user_uninit_on_cpu(
+    cpu_id: usize,
+    pid: usize,
+    dst: &mut [core::mem::MaybeUninit<u8>],
+    src: *const u8,
+) -> Result<(), ()> {
+    if copy_from_user_uninit_on_cpu_once(cpu_id, pid, dst, src).is_ok() {
+        return Ok(());
+    }
+    if can_swap_in_from_usercopy(cpu_id, pid) {
+        let mut swapped_total = 0usize;
+        while swapped_total < 1024 {
+            let swapped = crate::swap::try_swap_in_user_range_for_pid(pid, src as usize, dst.len());
+            if swapped == 0 {
+                break;
+            }
+            swapped_total += swapped;
+            if copy_from_user_uninit_on_cpu_once(cpu_id, pid, dst, src).is_ok() {
+                return Ok(());
+            }
+        }
+    }
+    Err(())
+}
+
+#[inline]
+fn copy_from_user_uninit_on_cpu_once(
     cpu_id: usize,
     pid: usize,
     dst: &mut [core::mem::MaybeUninit<u8>],
@@ -2077,6 +2207,32 @@ pub fn copy_to_user_safe(dst: *mut u8, src: &[u8]) -> Result<(), ()> {
 /// leaf syscalls, skipping redundant per-CPU ID and current-PID loads.
 #[inline]
 pub fn copy_to_user_safe_on_cpu(
+    cpu_id: usize,
+    pid: usize,
+    dst: *mut u8,
+    src: &[u8],
+) -> Result<(), ()> {
+    if copy_to_user_safe_on_cpu_once(cpu_id, pid, dst, src).is_ok() {
+        return Ok(());
+    }
+    if can_swap_in_from_usercopy(cpu_id, pid) {
+        let mut swapped_total = 0usize;
+        while swapped_total < 1024 {
+            let swapped = crate::swap::try_swap_in_user_range_for_pid(pid, dst as usize, src.len());
+            if swapped == 0 {
+                break;
+            }
+            swapped_total += swapped;
+            if copy_to_user_safe_on_cpu_once(cpu_id, pid, dst, src).is_ok() {
+                return Ok(());
+            }
+        }
+    }
+    Err(())
+}
+
+#[inline]
+fn copy_to_user_safe_on_cpu_once(
     cpu_id: usize,
     pid: usize,
     dst: *mut u8,

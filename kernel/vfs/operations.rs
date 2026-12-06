@@ -3502,6 +3502,9 @@ impl Vfs {
         if stat.mode.is_dir() {
             return Err(FsError::IsDir);
         }
+        if kernel_core::swap::is_active_swap_inode(stat.dev, stat.ino) {
+            return Err(FsError::Busy);
+        }
         if euid != 0 {
             let perm = stat.mode.perm;
             let allowed = if euid == stat.uid {
@@ -10009,6 +10012,9 @@ impl Vfs {
         }
         if !stat.mode.is_file() {
             return Err(FsError::Invalid);
+        }
+        if kernel_core::swap::is_active_swap_inode(stat.dev, stat.ino) {
+            return Err(FsError::Busy);
         }
         if !context.permits(&stat, false, true, false) {
             return Err(FsError::PermDenied);

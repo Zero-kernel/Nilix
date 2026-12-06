@@ -477,6 +477,10 @@ impl ProcRootInode {
                 fs_id: self.fs_id,
                 _heap_charge: Some(charge),
             })?),
+            "swaps" => Ok(try_new_procfs_arc(|charge| ProcSwapsInode {
+                fs_id: self.fs_id,
+                _heap_charge: Some(charge),
+            })?),
             _ => {
                 // Try to parse as PID
                 if let Ok(ns_pid) = name.parse::<u32>() {
@@ -552,6 +556,7 @@ impl Inode for ProcRootInode {
             "mounts",
             "net",
             "sys",
+            "swaps",
         ];
 
         if offset < static_entries.len() {
@@ -563,6 +568,11 @@ impl Inode for ProcRootInode {
             } else {
                 FileType::Regular
             };
+            let ino = if name == "swaps" {
+                20
+            } else {
+                (offset + 2) as u64
+            };
             return Ok(Some((
                 offset + 1,
                 DirEntry {
@@ -570,7 +580,7 @@ impl Inode for ProcRootInode {
                     // not fallible — a small allocation still aborts the kernel on
                     // an exhausted heap.
                     name: crate::types::try_dirent_name(name)?,
-                    ino: (offset + 2) as u64,
+                    ino,
                     file_type,
                 },
             )));
@@ -3254,6 +3264,65 @@ impl Inode for ProcTaskTidDirInode {
 }
 
 // ============================================================================
+// /proc/swaps
+// ============================================================================
+
+struct ProcSwapsInode {
+    fs_id: u64,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl Inode for ProcSwapsInode {
+    fn ino(&self) -> u64 {
+        20
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: 20,
+            mode: FileMode::regular(0o444),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let content = kernel_core::swap::format_proc_swaps().map_err(|_| FsError::NoMem)?;
+        read_from_content(&content, offset, buf)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+// ============================================================================
 // /proc/meminfo
 // ============================================================================
 
@@ -5833,6 +5902,8 @@ fn generate_meminfo() -> Result<AdmittedString, FsError> {
     let cached_kb = cache_stats.nr_pages as usize * 4;
     let buffers_kb = cache_stats.nr_dirty as usize * 4;
     let available_kb = free_kb + cached_kb;
+    let (swap_total_kb, swap_used_kb) = kernel_core::swap::swap_stats_kb();
+    let swap_free_kb = swap_total_kb.saturating_sub(swap_used_kb);
 
     try_format_content(format_args!(
         "MemTotal:       {:8} kB\n\
@@ -5851,8 +5922,8 @@ fn generate_meminfo() -> Result<AdmittedString, FsError> {
         available_kb,
         buffers_kb,
         cached_kb,
-        0,          // SwapTotal - no swap
-        0,          // SwapFree - no swap
+        swap_total_kb,
+        swap_free_kb,
         used_kb,    // Active = used pages
         cached_kb,  // Inactive = cached pages
         buffers_kb, // Dirty = dirty pages in cache

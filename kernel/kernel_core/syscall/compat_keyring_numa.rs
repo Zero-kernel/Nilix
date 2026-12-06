@@ -353,16 +353,18 @@ pub(super) fn sys_acct(filename: *const u8) -> SyscallResult {
     with_user_path_str(filename, |_| Err(SyscallError::EOPNOTSUPP))
 }
 
-/// swapon(167) - start swapping to file/device (not supported in Nilix).
+/// swapon(167) - start swapping to file/device.
 pub(super) fn sys_swapon(path: *const u8, swapflags: i32) -> SyscallResult {
-    const SWAP_VALID_MASK: i32 = 0x0007_ffff;
     if !current_has_root_cap(CAP_SYS_ADMIN)? {
         return Err(SyscallError::EPERM);
     }
-    if (swapflags & !SWAP_VALID_MASK) != 0 {
+    if (swapflags & !crate::swap::SWAP_VALID_FLAGS) != 0 {
         return Err(SyscallError::EINVAL);
     }
-    with_user_path_str(path, |_| Err(SyscallError::EOPNOTSUPP))
+    with_user_path_str(path, |p| {
+        crate::swap::swapon_path(p, swapflags)?;
+        Ok(0)
+    })
 }
 
 /// swapoff(168) - stop swapping to file/device.
@@ -370,7 +372,10 @@ pub(super) fn sys_swapoff(path: *const u8) -> SyscallResult {
     if !current_has_root_cap(CAP_SYS_ADMIN)? {
         return Err(SyscallError::EPERM);
     }
-    with_user_path_str(path, |_| Err(SyscallError::EINVAL))
+    with_user_path_str(path, |p| {
+        crate::swap::swapoff_path(p)?;
+        Ok(0)
+    })
 }
 
 /// iopl(172) - change I/O privilege level (Ring-3 I/O ports isolated).

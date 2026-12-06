@@ -4323,6 +4323,10 @@ pub(super) fn sys_ftruncate(fd: i32, length: i64) -> SyscallResult {
     if length < 0 {
         return Err(SyscallError::EINVAL);
     }
+    if let Some(res) = super::uring_security::try_secretmem_ftruncate(fd, length as u64) {
+        res?;
+        return Ok(0);
+    }
 
     // 通过回调执行截断（无锁原子读取）
     let truncate_fn = get_vfs_truncate_callback().ok_or(SyscallError::ENOSYS)?;

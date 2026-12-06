@@ -511,6 +511,10 @@ fn peek_tracee_word(
 
             // Step 1: Try present leaf PTE under `AS_PT_LOCK`.
             // SAFETY: `proc` and `proc.mm` locks pin `root_phys` alive; read-only walk.
+            // Never touch direct-map-unmapped `memfd_secret(447)` regions from ptrace.
+            if mm_guard.is_secret_page(page_base) {
+                return Err(SyscallError::EIO);
+            }
             let present_res = unsafe {
                 with_user_root_manager(root_phys, |mgr| -> Result<bool, SyscallError> {
                     match mgr.lookup_present_leaf_mut(page) {
@@ -617,7 +621,7 @@ pub(crate) fn ptrace_cow_broken_flags(flags: PageTableFlags) -> PageTableFlags {
     let mut new_flags = flags;
     new_flags.remove(cow_flag());
     new_flags.remove(cow_readonly_flag());
-    if is_writable_cow {
+    if is_writable_cow && !new_flags.contains(mm::page_table::PTE_UFFD_WP) {
         new_flags.insert(PageTableFlags::WRITABLE);
     }
     new_flags
@@ -703,6 +707,11 @@ fn poke_tracee_word(
                     Err(SyscallError),
                 }
 
+                // Never touch direct-map-unmapped `memfd_secret(447)` regions from ptrace.
+                if mm_guard.is_secret_page(page_base) {
+                    break 'step ChunkOutcome::Err(SyscallError::EIO);
+                }
+
                 // Step 1: Fast path for already-present leaf PTE under `AS_PT_LOCK`.
                 let present_step = unsafe {
                     mm::page_table::with_user_root_manager_sync(
@@ -723,11 +732,11 @@ fn poke_tracee_word(
                             let mut frame_out = leaf.frame();
 
                             // Protect globally shared read-only `[vvar, vdso]` frames
-                            // from ptrace writes so a debugger breakpoint in one
-                            // process can never mutate shared pages of unrelated tasks.
+                            // and direct-map-unmapped `memfd_secret(447)` pages.
                             if (mm_guard.vvar_va != 0 && page_base == mm_guard.vvar_va)
                                 || (mm_guard.vdso_va != 0 && page_base == mm_guard.vdso_va)
                                 || crate::vdso::is_shared_frame(frame_out)
+                                || mm_guard.is_secret_page(page_base)
                             {
                                 return (PresentCheck::Err(SyscallError::EIO), false);
                             }
@@ -925,6 +934,7 @@ fn poke_tracee_word(
                                         slots[index] = Some(SharedPage {
                                             phys_addr,
                                             owner: target_cgroup_id,
+                                            secret_aliases: 0,
                                         });
                                         charge.commit();
                                         ChunkOutcome::Advanced(chunk)
@@ -3873,6 +3883,14 @@ fn read_remote_vm_chunk(
         let page_off = cur & 0xfff;
         let chunk = (out.len() - copied).min(4096 - page_off);
 
+        // Never touch direct-map-unmapped `memfd_secret(447)` pages via process_vm_readv.
+        if mm_guard.is_secret_page(page_base) {
+            return if copied > 0 {
+                Ok(copied)
+            } else {
+                Err(SyscallError::EFAULT)
+            };
+        }
         // SAFETY: `proc` and `mm_guard` pin `root_phys` alive; read-only walk.
         let present_res = unsafe {
             with_user_root_manager(root_phys, |mgr| -> Result<bool, SyscallError> {
@@ -4052,6 +4070,11 @@ fn write_remote_vm_chunk(
                 Err(SyscallError),
             }
 
+            // Never touch direct-map-unmapped `memfd_secret(447)` pages via process_vm_writev.
+            if mm_guard.is_secret_page(page_base) {
+                break 'step StepRes::Err(SyscallError::EFAULT);
+            }
+
             let present_step = unsafe {
                 mm::page_table::with_user_root_manager_sync(
                     root_phys,
@@ -4072,6 +4095,7 @@ fn write_remote_vm_chunk(
                         if (mm_guard.vvar_va != 0 && page_base == mm_guard.vvar_va)
                             || (mm_guard.vdso_va != 0 && page_base == mm_guard.vdso_va)
                             || crate::vdso::is_shared_frame(frame_out)
+                            || mm_guard.is_secret_page(page_base)
                         {
                             return (PresentCheck::Err(SyscallError::EFAULT), false);
                         }
@@ -4232,6 +4256,7 @@ fn write_remote_vm_chunk(
                                     slots[index] = Some(SharedPage {
                                         phys_addr,
                                         owner: target_cgroup_id,
+                                        secret_aliases: 0,
                                     });
                                     charge.commit();
                                     StepRes::Advanced(chunk)
@@ -4690,7 +4715,8 @@ pub(super) fn sys_process_vm_rw_self_fast_on_cpu(
     flags: usize,
     is_write: bool,
 ) -> Option<SyscallResult> {
-    if flags != 0
+    if crate::fork::has_active_secretmem()
+        || flags != 0
         || target_pid <= 0
         || target_pid as u64 != self_ns_tgid
         || liovcnt != 1

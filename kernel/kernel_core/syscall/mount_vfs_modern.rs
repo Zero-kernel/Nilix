@@ -1253,17 +1253,23 @@ pub(super) fn sys_process_madvise(
                 return Ok(());
             }
             // Verify full VMA coverage in target_mm before counting advisory bytes.
-            let mm = target_mm.lock();
-            let mut cur = base;
-            while cur < end {
-                let Some((&vma_start, &entry)) = mm.mmap_regions.range(..=cur).next_back() else {
-                    return Err(SyscallError::ENOMEM);
-                };
-                let vma_end = vma_start.saturating_add(mmap_region_len(entry));
-                if vma_end <= cur {
-                    return Err(SyscallError::ENOMEM);
+            {
+                let mm = target_mm.lock();
+                let mut cur = base;
+                while cur < end {
+                    let Some((&vma_start, &entry)) = mm.mmap_regions.range(..=cur).next_back()
+                    else {
+                        return Err(SyscallError::ENOMEM);
+                    };
+                    let vma_end = vma_start.saturating_add(mmap_region_len(entry));
+                    if vma_end <= cur {
+                        return Err(SyscallError::ENOMEM);
+                    }
+                    cur = vma_end;
                 }
-                cur = vma_end;
+            }
+            if behavior == MADV_PAGEOUT {
+                let _ = crate::swap::swap_out_user_range(&target_proc, base, len_aligned)?;
             }
             Ok(())
         })();
