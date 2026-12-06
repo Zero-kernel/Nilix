@@ -448,9 +448,9 @@ pub fn poll_watchdogs(now_ms: u64) -> usize {
             tripped_count += 1;
             increment_counter(TraceCounter::WatchdogTrips, 1);
 
-            // Fire the hung_task tracepoint
+            // Fire the hung_task tracepoint (timestamp normalized to nanoseconds)
             let _ = TRACE_WATCHDOG_HANG.emit(
-                now_ms,
+                now_ms.saturating_mul(1_000_000),
                 &[
                     slot.task_id.load(Ordering::Relaxed),
                     overdue,

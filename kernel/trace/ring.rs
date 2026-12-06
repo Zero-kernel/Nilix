@@ -1,0 +1,455 @@
+//! Lock-free, zero-allocation trace ring buffer backing `tracefs` (`/sys/kernel/tracing`).
+//!
+//! # Concurrency Model
+//! - Fixed static ring (`TRACE_RING_CAPACITY = 256` slots).
+//! - Each slot stores its payload strictly in `[AtomicU64; TRACE_SLOT_WORDS]` guarded by
+//!   a per-slot seqlock (`AtomicU64`): odd = writer in progress, even = committed snapshot.
+//! - Writers mask local IRQs (on bare-metal x86_64) and use bounded CAS retries so an IRQ
+//!   landing on a contended slot drops cleanly instead of deadlocking.
+//! - Readers load the raw `u64` words atomically, verify `s1 == s2 && (s1 & 1) == 0`, and
+//!   only decode typed fields (`bool`, `TraceCategory`) after seqlock validation (zero UB).
+//! - Clearing the ring (`clear_trace_ring`) advances `TRACE_CLEAR_FLOOR` atomically in O(1).
+
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+
+use crate::counters::{increment_counter, TraceCounter};
+use crate::{TraceCategory, TraceRecord};
+
+/// Number of entries in the fixed static trace ring buffer (power of two).
+pub const TRACE_RING_CAPACITY: usize = 256;
+const TRACE_RING_MASK: usize = TRACE_RING_CAPACITY - 1;
+
+/// Maximum event name bytes stored inline per ring entry.
+pub const TRACE_EVENT_NAME_MAX: usize = 32;
+/// Maximum free-form message bytes stored inline (for `trace_marker`).
+pub const TRACE_MARKER_MSG_MAX: usize = 48;
+
+/// Number of `u64` words per atomic slot:
+/// `[ticket, timestamp_ns, pid, meta0, msg_len, args[0..4], name[0..4], msg[0..6]]` = 19 words.
+const TRACE_SLOT_WORDS: usize = 19;
+const MAX_SLOT_WRITE_RETRIES: usize = 64;
+
+#[inline]
+fn without_local_irqs<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    {
+        let rflags: u64;
+        // SAFETY: Reading RFLAGS and temporarily masking local interrupts in Ring 0
+        // restores the exact prior IF bit before returning.
+        unsafe {
+            core::arch::asm!(
+                "pushfq",
+                "pop {0}",
+                "cli",
+                out(reg) rflags,
+                options(nomem, preserves_flags),
+            );
+        }
+        let res = f();
+        if (rflags & 0x200) != 0 {
+            unsafe {
+                core::arch::asm!("sti", options(nomem, nostack, preserves_flags));
+            }
+        }
+        res
+    }
+    #[cfg(not(all(target_os = "none", target_arch = "x86_64")))]
+    {
+        f()
+    }
+}
+
+/// Built-in tracer identifiers exposed via `/sys/kernel/tracing/current_tracer`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TracerKind {
+    Nop = 0,
+    Function = 1,
+    Kprobe = 2,
+}
+
+impl TracerKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Nop => "nop",
+            Self::Function => "function",
+            Self::Kprobe => "kprobe",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim() {
+            "nop" => Some(Self::Nop),
+            "function" => Some(Self::Function),
+            "kprobe" => Some(Self::Kprobe),
+            _ => None,
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Function,
+            2 => Self::Kprobe,
+            _ => Self::Nop,
+        }
+    }
+}
+
+fn decode_category(v: u8) -> TraceCategory {
+    match v {
+        0 => TraceCategory::Sched,
+        1 => TraceCategory::Syscall,
+        2 => TraceCategory::Memory,
+        3 => TraceCategory::Ipc,
+        4 => TraceCategory::Net,
+        5 => TraceCategory::Watchdog,
+        6 => TraceCategory::Storage,
+        7 => TraceCategory::Security,
+        _ => TraceCategory::Custom,
+    }
+}
+
+/// Snapshot of a single entry read out of the lock-free trace ring.
+#[derive(Clone, Copy)]
+pub struct TraceRingEntry {
+    pub ticket: u64,
+    pub timestamp_ns: u64,
+    pub cpu: u32,
+    pub pid: u64,
+    pub category: TraceCategory,
+    pub is_marker: bool,
+    pub name: [u8; TRACE_EVENT_NAME_MAX],
+    pub name_len: u8,
+    pub args: [u64; 4],
+    pub arg_count: u8,
+    pub msg: [u8; TRACE_MARKER_MSG_MAX],
+    pub msg_len: u8,
+}
+
+impl TraceRingEntry {
+    pub const fn empty() -> Self {
+        Self {
+            ticket: 0,
+            timestamp_ns: 0,
+            cpu: 0,
+            pid: 0,
+            category: TraceCategory::Custom,
+            is_marker: false,
+            name: [0u8; TRACE_EVENT_NAME_MAX],
+            name_len: 0,
+            args: [0u64; 4],
+            arg_count: 0,
+            msg: [0u8; TRACE_MARKER_MSG_MAX],
+            msg_len: 0,
+        }
+    }
+
+    pub fn name_str(&self) -> &str {
+        let len = (self.name_len as usize).min(TRACE_EVENT_NAME_MAX);
+        core::str::from_utf8(&self.name[..len]).unwrap_or("unknown")
+    }
+
+    pub fn msg_str(&self) -> &str {
+        let len = (self.msg_len as usize).min(TRACE_MARKER_MSG_MAX);
+        core::str::from_utf8(&self.msg[..len]).unwrap_or("")
+    }
+
+    fn encode_words(&self) -> [u64; TRACE_SLOT_WORDS] {
+        let mut w = [0u64; TRACE_SLOT_WORDS];
+        w[0] = self.ticket;
+        w[1] = self.timestamp_ns;
+        w[2] = self.pid;
+        w[3] = (self.cpu as u64)
+            | ((self.category as u8 as u64) << 32)
+            | ((self.is_marker as u64) << 40)
+            | (((self.name_len as usize).min(TRACE_EVENT_NAME_MAX) as u64) << 48)
+            | (((self.arg_count as usize).min(4) as u64) << 56);
+        w[4] = (self.msg_len as usize).min(TRACE_MARKER_MSG_MAX) as u64;
+        w[5] = self.args[0];
+        w[6] = self.args[1];
+        w[7] = self.args[2];
+        w[8] = self.args[3];
+        for i in 0..4 {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&self.name[i * 8..(i + 1) * 8]);
+            w[9 + i] = u64::from_le_bytes(b);
+        }
+        for i in 0..6 {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&self.msg[i * 8..(i + 1) * 8]);
+            w[13 + i] = u64::from_le_bytes(b);
+        }
+        w
+    }
+
+    fn decode_words(w: &[u64; TRACE_SLOT_WORDS]) -> Self {
+        let meta0 = w[3];
+        let cpu = meta0 as u32;
+        let category = decode_category((meta0 >> 32) as u8);
+        let is_marker = ((meta0 >> 40) & 1) != 0;
+        let name_len = ((meta0 >> 48) as u8).min(TRACE_EVENT_NAME_MAX as u8);
+        let arg_count = ((meta0 >> 56) as u8).min(4);
+        let msg_len = (w[4] as u8).min(TRACE_MARKER_MSG_MAX as u8);
+        let mut name = [0u8; TRACE_EVENT_NAME_MAX];
+        for i in 0..4 {
+            name[i * 8..(i + 1) * 8].copy_from_slice(&w[9 + i].to_le_bytes());
+        }
+        let mut msg = [0u8; TRACE_MARKER_MSG_MAX];
+        for i in 0..6 {
+            msg[i * 8..(i + 1) * 8].copy_from_slice(&w[13 + i].to_le_bytes());
+        }
+        Self {
+            ticket: w[0],
+            timestamp_ns: w[1],
+            cpu,
+            pid: w[2],
+            category,
+            is_marker,
+            name,
+            name_len,
+            args: [w[5], w[6], w[7], w[8]],
+            arg_count,
+            msg,
+            msg_len,
+        }
+    }
+}
+
+struct TraceRingSlot {
+    /// Seqlock word: odd = writer active, even = committed.
+    seq: AtomicU64,
+    /// Atomic payload words (eliminates data-race and torn-enum/bool UB).
+    words: [AtomicU64; TRACE_SLOT_WORDS],
+}
+
+impl TraceRingSlot {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            words: [const { AtomicU64::new(0) }; TRACE_SLOT_WORDS],
+        }
+    }
+
+    /// Write an entry under masked local IRQs with bounded CAS retries.
+    /// Returns `false` (dropping cleanly) if contended beyond `MAX_SLOT_WRITE_RETRIES`.
+    fn write(&self, entry: TraceRingEntry) -> bool {
+        let encoded = entry.encode_words();
+        without_local_irqs(|| {
+            let mut cur = self.seq.load(Ordering::Acquire);
+            for _ in 0..MAX_SLOT_WRITE_RETRIES {
+                if (cur & 1) != 0 {
+                    core::hint::spin_loop();
+                    cur = self.seq.load(Ordering::Acquire);
+                    continue;
+                }
+                match self.seq.compare_exchange_weak(
+                    cur,
+                    cur.wrapping_add(1),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        for (dst, &val) in self.words.iter().zip(encoded.iter()) {
+                            dst.store(val, Ordering::Relaxed);
+                        }
+                        self.seq.store(cur.wrapping_add(2), Ordering::Release);
+                        return true;
+                    }
+                    Err(next) => cur = next,
+                }
+            }
+            false
+        })
+    }
+
+    fn read(&self) -> Option<TraceRingEntry> {
+        let mut raw = [0u64; TRACE_SLOT_WORDS];
+        for _ in 0..8 {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if s1 == 0 || (s1 & 1) != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            for (dst, src) in raw.iter_mut().zip(self.words.iter()) {
+                *dst = src.load(Ordering::Relaxed);
+            }
+            core::sync::atomic::fence(Ordering::Acquire);
+            let s2 = self.seq.load(Ordering::Acquire);
+            if s1 == s2 {
+                return Some(TraceRingEntry::decode_words(&raw));
+            }
+        }
+        None
+    }
+}
+
+struct TraceRing {
+    slots: [TraceRingSlot; TRACE_RING_CAPACITY],
+}
+
+impl TraceRing {
+    const fn new() -> Self {
+        Self {
+            slots: [const { TraceRingSlot::new() }; TRACE_RING_CAPACITY],
+        }
+    }
+}
+
+static TRACE_RING: TraceRing = TraceRing::new();
+static TRACING_ON: AtomicBool = AtomicBool::new(false);
+static CURRENT_TRACER: AtomicU8 = AtomicU8::new(TracerKind::Nop as u8);
+static TRACE_WRITE_TICKET: AtomicU64 = AtomicU64::new(1);
+static TRACE_CLEAR_FLOOR: AtomicU64 = AtomicU64::new(1);
+
+/// Optional lock-free hook notifying `perf_event_open(PERF_TYPE_TRACEPOINT)` samplers.
+pub type PerfTracepointHook = fn(trace_id: u32, timestamp_ns: u64, cpu: u32);
+static PERF_TP_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Register the lock-free `PERF_TYPE_TRACEPOINT` notification hook (called once at boot).
+pub fn register_perf_tracepoint_hook(hook: PerfTracepointHook) {
+    PERF_TP_HOOK.store(hook as usize, Ordering::Release);
+}
+
+#[inline]
+pub fn notify_perf_tracepoint(trace_id: u32, timestamp_ns: u64, cpu: u32) {
+    let raw = PERF_TP_HOOK.load(Ordering::Acquire);
+    if raw != 0 {
+        // SAFETY: `register_perf_tracepoint_hook` only stores valid `PerfTracepointHook` fn pointers.
+        let hook: PerfTracepointHook = unsafe { core::mem::transmute(raw) };
+        hook(trace_id, timestamp_ns, cpu);
+    }
+}
+
+/// Returns whether ring-buffer tracing (`/sys/kernel/tracing/tracing_on`) is enabled.
+#[inline]
+pub fn is_tracing_on() -> bool {
+    TRACING_ON.load(Ordering::Acquire)
+}
+
+/// Enable or disable ring-buffer tracing.
+#[inline]
+pub fn set_tracing_on(on: bool) {
+    TRACING_ON.store(on, Ordering::Release);
+}
+
+/// Return the active tracer kind (`/sys/kernel/tracing/current_tracer`).
+#[inline]
+pub fn current_tracer() -> TracerKind {
+    TracerKind::from_u8(CURRENT_TRACER.load(Ordering::Acquire))
+}
+
+/// Select the active tracer kind.
+#[inline]
+pub fn set_current_tracer(kind: TracerKind) {
+    CURRENT_TRACER.store(kind as u8, Ordering::Release);
+}
+
+/// Clear all visible trace ring entries in O(1) without locking or mutating slots.
+pub fn clear_trace_ring() {
+    let head = TRACE_WRITE_TICKET.load(Ordering::Acquire);
+    TRACE_CLEAR_FLOOR.store(head, Ordering::Release);
+}
+
+fn push_entry(mut entry: TraceRingEntry) {
+    let ticket = TRACE_WRITE_TICKET.fetch_add(1, Ordering::AcqRel);
+    entry.ticket = ticket;
+    let slot_idx = (ticket as usize) & TRACE_RING_MASK;
+    if !TRACE_RING.slots[slot_idx].write(entry) {
+        increment_counter(TraceCounter::TracepointsDropped, 1);
+    }
+}
+
+/// Record a kernel tracepoint into the trace ring if `tracing_on == 1`.
+pub fn record_tracepoint(name: &str, record: &TraceRecord) {
+    if !is_tracing_on() {
+        return;
+    }
+    let mut entry = TraceRingEntry::empty();
+    entry.timestamp_ns = record.timestamp;
+    entry.cpu = record.cpu as u32;
+    entry.category = record.category;
+    entry.is_marker = false;
+    let name_bytes = name.as_bytes();
+    let nlen = name_bytes.len().min(TRACE_EVENT_NAME_MAX);
+    entry.name[..nlen].copy_from_slice(&name_bytes[..nlen]);
+    entry.name_len = nlen as u8;
+    let argc = (record.arg_count as usize).min(4);
+    entry.args[..argc].copy_from_slice(&record.args[..argc]);
+    entry.arg_count = argc as u8;
+    push_entry(entry);
+}
+
+/// Record a userspace `trace_marker` message into the trace ring if `tracing_on == 1`.
+pub fn write_trace_marker(pid: u64, timestamp_ns: u64, msg: &[u8]) {
+    if !is_tracing_on() {
+        return;
+    }
+    let mut entry = TraceRingEntry::empty();
+    entry.timestamp_ns = timestamp_ns;
+    entry.cpu = cpu_local::current_cpu_id() as u32;
+    entry.pid = pid;
+    entry.category = TraceCategory::Custom;
+    entry.is_marker = true;
+    let marker_name = b"tracing_mark_write";
+    entry.name[..marker_name.len()].copy_from_slice(marker_name);
+    entry.name_len = marker_name.len() as u8;
+
+    let mut trimmed = msg;
+    while trimmed.last().is_some_and(|&b| b == b'\n' || b == b'\r') {
+        trimmed = &trimmed[..trimmed.len() - 1];
+    }
+    let mlen = trimmed.len().min(TRACE_MARKER_MSG_MAX);
+    for (dst, &b) in entry.msg[..mlen].iter_mut().zip(&trimmed[..mlen]) {
+        *dst = if (0x20..=0x7e).contains(&b) { b } else { b' ' };
+    }
+    entry.msg_len = mlen as u8;
+    push_entry(entry);
+}
+
+/// Snapshot the newest visible ring entries in chronological ticket order into `out`.
+/// Returns the number of entries written.
+pub fn snapshot_trace_ring(out: &mut [TraceRingEntry]) -> usize {
+    if out.is_empty() {
+        return 0;
+    }
+    let floor = TRACE_CLEAR_FLOOR.load(Ordering::Acquire);
+    let head = TRACE_WRITE_TICKET.load(Ordering::Acquire);
+    if head <= floor {
+        return 0;
+    }
+    let want = out.len().min(TRACE_RING_CAPACITY) as u64;
+    let start = floor.max(head.saturating_sub(want));
+    let mut count = 0usize;
+    for ticket in start..head {
+        let slot = &TRACE_RING.slots[(ticket as usize) & TRACE_RING_MASK];
+        if let Some(entry) = slot.read() {
+            if entry.ticket == ticket && count < out.len() {
+                out[count] = entry;
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trace_ring_marker_snapshot_and_clear() {
+        clear_trace_ring();
+        set_tracing_on(true);
+        write_trace_marker(42, 1_234_567_890, b"hello tracefs\n");
+        let mut buf = [TraceRingEntry::empty(); 8];
+        let n = snapshot_trace_ring(&mut buf);
+        assert!(n >= 1);
+        assert_eq!(buf[n - 1].pid, 42);
+        assert!(buf[n - 1].is_marker);
+        assert_eq!(buf[n - 1].msg_str(), "hello tracefs");
+
+        clear_trace_ring();
+        assert_eq!(snapshot_trace_ring(&mut buf), 0);
+        set_tracing_on(false);
+    }
+}

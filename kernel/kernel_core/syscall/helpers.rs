@@ -2095,6 +2095,48 @@ pub struct VfsPosixLockCallbacks {
 }
 
 static VFS_POSIX_LOCK_CALLBACKS: spin::Once<VfsPosixLockCallbacks> = spin::Once::new();
+/// VFS callbacks for creating and writing ELF64 core dump files in the dying process's
+/// VFS context without touching its FD table.
+#[derive(Clone, Copy)]
+pub struct VfsCoredumpCallbacks {
+    pub open: fn(&str) -> Result<crate::process::FileDescriptor, SyscallError>,
+    pub write: fn(&crate::process::FileDescriptor, &[u8]) -> Result<usize, SyscallError>,
+    pub unlink: fn(&str) -> Result<(), SyscallError>,
+}
+
+static VFS_COREDUMP_CALLBACKS: spin::Once<VfsCoredumpCallbacks> = spin::Once::new();
+
+pub fn register_vfs_coredump_callbacks(cb: VfsCoredumpCallbacks) {
+    VFS_COREDUMP_CALLBACKS.call_once(|| cb);
+}
+
+#[inline]
+pub(crate) fn get_vfs_coredump_callbacks() -> Option<VfsCoredumpCallbacks> {
+    VFS_COREDUMP_CALLBACKS.get().copied()
+}
+
+/// VFS callbacks for `bpffs` object pinning (`BPF_OBJ_PIN` / `BPF_OBJ_GET`)
+/// and resolving a cgroup2 directory FD to its `cgroup_id` (`BPF_PROG_ATTACH` / `BPF_LINK_CREATE`).
+#[derive(Clone, Copy)]
+pub struct VfsBpfCallbacks {
+    pub pin_obj:
+        fn(&str, alloc::sync::Arc<dyn core::any::Any + Send + Sync>) -> Result<(), SyscallError>,
+    pub get_obj:
+        fn(&str, bool) -> Result<alloc::sync::Arc<dyn core::any::Any + Send + Sync>, SyscallError>,
+    pub cgroup_id_from_fd: fn(i32) -> Result<u64, SyscallError>,
+}
+
+static VFS_BPF_CALLBACKS: spin::Once<VfsBpfCallbacks> = spin::Once::new();
+
+pub fn register_vfs_bpf_callbacks(cb: VfsBpfCallbacks) {
+    VFS_BPF_CALLBACKS.call_once(|| cb);
+}
+
+#[inline]
+pub(crate) fn get_vfs_bpf_callbacks() -> Result<VfsBpfCallbacks, SyscallError> {
+    VFS_BPF_CALLBACKS.get().copied().ok_or(SyscallError::ENOSYS)
+}
+
 pub(super) static VFS_FALLOCATE_CALLBACK: spin::Once<
     fn(i32, i32, u64, u64) -> Result<(), SyscallError>,
 > = spin::Once::new();

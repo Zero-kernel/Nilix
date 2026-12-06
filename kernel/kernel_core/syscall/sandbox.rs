@@ -467,6 +467,38 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
             );
             Ok(0)
         }
+        SECCOMP_GET_ACTION_AVAIL => {
+            // SECCOMP_GET_ACTION_AVAIL (Linux ABI: op=2, flags=0, args=*const u32)
+            if flags != 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            if args == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let mut raw = [0u8; 4];
+            copy_from_user(&mut raw, args as *const u8)?;
+            let action = u32::from_ne_bytes(raw);
+            // Linux SECCOMP_RET_* action constants supported by Nilix seccomp.
+            const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
+            const SECCOMP_RET_KILL_THREAD: u32 = 0x0000_0000;
+            const SECCOMP_RET_TRAP: u32 = 0x0003_0000;
+            const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+            const SECCOMP_RET_LOG: u32 = 0x7ffc_0000;
+            const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+            if matches!(
+                action,
+                SECCOMP_RET_KILL_PROCESS
+                    | SECCOMP_RET_KILL_THREAD
+                    | SECCOMP_RET_TRAP
+                    | SECCOMP_RET_ERRNO
+                    | SECCOMP_RET_LOG
+                    | SECCOMP_RET_ALLOW
+            ) {
+                Ok(0)
+            } else {
+                Err(SyscallError::EOPNOTSUPP)
+            }
+        }
         _ => Err(SyscallError::EINVAL),
     }
 }
@@ -557,6 +589,32 @@ pub(super) fn sys_prctl(
         lsm::syscall_test::PR_SYSCALL_TEST_LSM_MARK => {
             let pid = current_pid().ok_or(SyscallError::ESRCH)?;
             lsm::syscall_test::mark(arg2, pid).map_err(|()| SyscallError::EINVAL)?;
+            Ok(0)
+        }
+        PR_GET_DUMPABLE => {
+            if arg2 != 0 || arg3 != 0 || _arg4 != 0 || _arg5 != 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+            let proc = proc_arc.lock();
+            let mm = proc.mm.lock();
+            Ok(usize::from(mm.dumpable))
+        }
+        PR_SET_DUMPABLE => {
+            if arg3 != 0 || _arg4 != 0 || _arg5 != 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            let next = match arg2 {
+                0 => false,
+                1 => true,
+                _ => return Err(SyscallError::EINVAL),
+            };
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+            let proc = proc_arc.lock();
+            let mut mm = proc.mm.lock();
+            mm.dumpable = next;
             Ok(0)
         }
         PR_SET_NAME => {

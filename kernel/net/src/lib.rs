@@ -187,6 +187,10 @@ pub use route::{
     RTF_GATEWAY, RTF_HOST, RTF_UP,
 };
 pub use socket::{
+    bpf_net_hooks, register_bpf_net_hooks, BpfNetHooks, BpfPktMeta, SocketBpfFilter, XDP_ABORTED,
+    XDP_DROP, XDP_PASS, XDP_REDIRECT, XDP_TX,
+};
+pub use socket::{
     has_pending_port_uncharges_fast, register_cgroup_port_hooks, register_netns_device_hooks,
     register_socket_wait_hooks, socket_table, BindCharge, CgroupPortHooks, LoopbackUdpFastError,
     NetNsDeviceHooks, PendingDatagram, RecvTransactionError, SerializedTcpPacket,

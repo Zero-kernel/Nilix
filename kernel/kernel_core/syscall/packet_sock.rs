@@ -1056,8 +1056,36 @@ pub(super) fn sys_packet_setsockopt(
     let lsm_ctx = sock.lsm_ctx(Some(cap_id));
     lsm::hook_net_setsockopt(&task_ctx, &lsm_ctx, level, optname).map_err(lsm_error_to_syscall)?;
 
+    if (level, optname) == (PKT_SOL_SOCKET, SO_DETACH_BPF) {
+        net::packet_sock::set_packet_socket_bpf_filter(sock.id, None).map_err(|err| match err {
+            net::packet_sock::PacketSockError::NotFound => SyscallError::ENOENT,
+            other => map_packet_sock_err(other),
+        })?;
+        return Ok(0);
+    }
+
     if optval.is_null() {
         return Err(SyscallError::EFAULT);
+    }
+
+    if (level, optname) == (PKT_SOL_SOCKET, SO_ATTACH_FILTER) {
+        let filter = uring_security::build_socket_cbpf_filter_from_user(optval, optlen)?;
+        net::packet_sock::set_packet_socket_bpf_filter(sock.id, Some(filter))
+            .map_err(map_packet_sock_err)?;
+        return Ok(0);
+    }
+    if (level, optname) == (PKT_SOL_SOCKET, SO_ATTACH_BPF) {
+        if optlen < 4 {
+            return Err(SyscallError::EINVAL);
+        }
+        validate_user_ptr(optval, 4)?;
+        let mut raw = [0u8; 4];
+        copy_from_user(&mut raw, optval)?;
+        let prog_fd = i32::from_ne_bytes(raw);
+        let filter = uring_security::build_socket_bpf_filter_from_fd(prog_fd)?;
+        net::packet_sock::set_packet_socket_bpf_filter(sock.id, Some(filter))
+            .map_err(map_packet_sock_err)?;
+        return Ok(0);
     }
 
     if (level, optname) == (PKT_SOL_SOCKET, PKT_SO_RCVTIMEO) {

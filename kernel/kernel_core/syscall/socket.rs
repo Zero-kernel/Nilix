@@ -3784,6 +3784,18 @@ pub(super) fn send_tcp_payload(
     nonblock: bool,
     flags: u32,
 ) -> SyscallResult {
+    if let Some(hooks) = net::bpf_net_hooks() {
+        if hooks.has_active_cgroup_inet() {
+            let family = if socket.domain == net::SocketDomain::Inet6 {
+                10
+            } else {
+                2
+            };
+            if !hooks.run_cgroup_inet_egress(socket.cgroup_id, data, family, 6) {
+                return Err(SyscallError::EPERM);
+            }
+        }
+    }
     if is_native_v6_peer(socket) {
         return net::socket_table()
             .tcp_v6_send_loopback(socket, ctx, cap_id, data)
@@ -3895,6 +3907,18 @@ pub(super) fn send_udp_payload(
     dst_port: u16,
     data: &[u8],
 ) -> SyscallResult {
+    if let Some(hooks) = net::bpf_net_hooks() {
+        if hooks.has_active_cgroup_inet() {
+            let family = if socket.domain == net::SocketDomain::Inet6 {
+                10
+            } else {
+                2
+            };
+            if !hooks.run_cgroup_inet_egress(socket.cgroup_id, data, family, 17) {
+                return Err(SyscallError::EPERM);
+            }
+        }
+    }
     let src_ip = net::select_source_ip(socket.local_ip(), dst_ip, socket.net_ns_id.0);
     if dst_ip.is_loopback() {
         if let Some(sent) = net::socket_table()
@@ -5130,6 +5154,7 @@ pub(super) fn sys_sendto_udp_fast_on_cpu(
         || (addrlen as usize) < core::mem::size_of::<SockAddrIn>()
         || len > 4096
         || !lsm::is_permissive_noop()
+        || net::bpf_net_hooks().is_some_and(|h| h.has_active_cgroup_inet())
     {
         return None;
     }
@@ -5199,6 +5224,9 @@ pub(super) fn sys_sendto_udp_fast_on_cpu(
     } else {
         &[]
     };
+    if net::bpf_net_hooks().is_some_and(|h| h.has_active_cgroup_inet()) {
+        return None;
+    }
     let src_ip = net::select_source_ip(socket.local_ip(), dst_ip, socket.net_ns_id.0);
     let dummy_ctx = lsm::ProcessCtx::new(pid, pid, 0, 0, 0, 0);
     match net::socket_table().send_udp_v4_loopback_fast(
@@ -5672,6 +5700,24 @@ pub(super) fn sys_setsockopt(
             let us = read_timeval_us()?;
             socket.set_sndtimeo_us(us);
             Ok(0)
+        }
+        (SOL_SOCKET, SO_ATTACH_BPF) => {
+            let prog_fd = read_i32_opt()?;
+            let filter = uring_security::build_socket_bpf_filter_from_fd(prog_fd)?;
+            socket.set_bpf_filter(filter);
+            Ok(0)
+        }
+        (SOL_SOCKET, SO_ATTACH_FILTER) => {
+            let filter = uring_security::build_socket_cbpf_filter_from_user(optval, optlen)?;
+            socket.set_bpf_filter(filter);
+            Ok(0)
+        }
+        (SOL_SOCKET, SO_DETACH_BPF) => {
+            if socket.detach_bpf_filter() {
+                Ok(0)
+            } else {
+                Err(SyscallError::ENOENT)
+            }
         }
         (IPPROTO_TCP, TCP_NODELAY) => {
             if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {

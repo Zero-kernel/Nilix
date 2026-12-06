@@ -2408,6 +2408,24 @@ pub(super) fn sys_unix_setsockopt_resolved(
             let _ = read_i32_opt()?;
             Ok(0)
         }
+        (SOL_SOCKET, SO_ATTACH_BPF) => {
+            let prog_fd = read_i32_opt()?;
+            let filter = uring_security::build_socket_bpf_filter_from_fd(prog_fd)?;
+            sock.set_bpf_filter(filter);
+            Ok(0)
+        }
+        (SOL_SOCKET, SO_ATTACH_FILTER) => {
+            let filter = uring_security::build_socket_cbpf_filter_from_user(optval, optlen)?;
+            sock.set_bpf_filter(filter);
+            Ok(0)
+        }
+        (SOL_SOCKET, SO_DETACH_BPF) => {
+            if sock.detach_bpf_filter() {
+                Ok(0)
+            } else {
+                Err(SyscallError::ENOENT)
+            }
+        }
         _ => Err(SyscallError::ENOPROTOOPT),
     }
 }

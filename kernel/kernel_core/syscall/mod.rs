@@ -153,6 +153,7 @@ pub use cgroups::CgroupStatsBuf;
 pub use exec::run_exec_disambiguation_self_test;
 pub(crate) use fs::FdPublicationReservation;
 pub use futex::{FutexRequest, FutexWakeOp, FutexWakeOpCmp, FutexWakeOpKind};
+pub(crate) use helpers::get_vfs_coredump_callbacks;
 #[cfg(feature = "open_fault_probe")]
 pub use helpers::OpenFaultProbe;
 pub use helpers::{
@@ -165,7 +166,8 @@ pub use helpers::{
     register_mount_ns_materialize_rollback_callback, register_pipe_callback,
     register_set_frame_binding_callback, register_set_frame_owner_callback,
     register_stage_pending_tls_bases_callback, register_syscall_frame_callback,
-    register_syscall_frame_mut_callback, register_vfs_create_callback,
+    register_syscall_frame_mut_callback, register_vfs_bpf_callbacks,
+    register_vfs_coredump_callbacks, register_vfs_create_callback,
     register_vfs_device_ioctl_callback, register_vfs_durability_callbacks,
     register_vfs_extended_callbacks, register_vfs_fallocate_callback,
     register_vfs_fast_abs_callbacks, register_vfs_flock_callback, register_vfs_lseek_callback,
@@ -187,13 +189,14 @@ pub use helpers::{
     FdWriteCallback, FileType, FutexCallback, GetFrameBindingCallback, GetSyscallFrameCallback,
     GetSyscallFrameMutCallback, MountNsMaterializeCallback, MountNsMaterializeRollbackCallback,
     PipeCreateCallback, PreparedVfsOpen, SetFrameBindingCallback, SetFrameOwnerCallback,
-    StagePendingTlsBasesCallback, SyscallFrame, VfsCreateCallback, VfsDirCopyout,
-    VfsExtendedCallbacks, VfsFastAbsCallbacks, VfsFileAttr, VfsLseekCallback,
-    VfsModernMountCallbacks, VfsOpenCallback, VfsOpenProcessSnapshot, VfsOpenWithResolveCallback,
-    VfsPosixLockCallbacks, VfsPreadCallback, VfsPwriteCallback, VfsReadFileAtCallback,
-    VfsReadFileCallback, VfsReaddirCallback, VfsReadlinkCallback, VfsRenameCallback, VfsStat,
-    VfsStatCallback, VfsStatFs, VfsStatNofollowCallback, VfsSymlinkCallback, VfsTruncateCallback,
-    VfsUnlinkCallback, VfsUtimeSpec, VfsXattrNotifyCallbacks,
+    StagePendingTlsBasesCallback, SyscallFrame, VfsBpfCallbacks, VfsCoredumpCallbacks,
+    VfsCreateCallback, VfsDirCopyout, VfsExtendedCallbacks, VfsFastAbsCallbacks, VfsFileAttr,
+    VfsLseekCallback, VfsModernMountCallbacks, VfsOpenCallback, VfsOpenProcessSnapshot,
+    VfsOpenWithResolveCallback, VfsPosixLockCallbacks, VfsPreadCallback, VfsPwriteCallback,
+    VfsReadFileAtCallback, VfsReadFileCallback, VfsReaddirCallback, VfsReadlinkCallback,
+    VfsRenameCallback, VfsStat, VfsStatCallback, VfsStatFs, VfsStatNofollowCallback,
+    VfsSymlinkCallback, VfsTruncateCallback, VfsUnlinkCallback, VfsUtimeSpec,
+    VfsXattrNotifyCallbacks,
 };
 pub use helpers::{current_syscall_frame_binding, is_valid_frame_binding};
 pub(crate) use helpers::{
@@ -218,6 +221,7 @@ pub use memory::{
 };
 pub use modern::try_rseq_on_irq_return;
 pub use poll::run_poll_socket_arm_self_test;
+pub(crate) use ptrace::read_tracee_regs;
 pub use ptrace::{
     handle_ptrace_breakpoint_trap, handle_ptrace_debug_trap, handle_ptrace_irq_stop,
     has_pending_ptrace_wait_stop, should_interrupt_blocking_wait, take_current_syscall_iretq,
@@ -242,12 +246,14 @@ pub use socket::{
 pub use sys::ComplianceStatusBuf;
 pub use time::run_startup_abi_self_test;
 pub use uring_security::{
-    has_active_landlock_fs_domains, LandlockDomain, LandlockFsEvaluator,
-    LANDLOCK_ACCESS_FS_EXECUTE, LANDLOCK_ACCESS_FS_MAKE_BLOCK, LANDLOCK_ACCESS_FS_MAKE_CHAR,
-    LANDLOCK_ACCESS_FS_MAKE_DIR, LANDLOCK_ACCESS_FS_MAKE_FIFO, LANDLOCK_ACCESS_FS_MAKE_REG,
-    LANDLOCK_ACCESS_FS_MAKE_SOCK, LANDLOCK_ACCESS_FS_MAKE_SYM, LANDLOCK_ACCESS_FS_READ_DIR,
-    LANDLOCK_ACCESS_FS_READ_FILE, LANDLOCK_ACCESS_FS_REFER, LANDLOCK_ACCESS_FS_REMOVE_DIR,
-    LANDLOCK_ACCESS_FS_REMOVE_FILE, LANDLOCK_ACCESS_FS_TRUNCATE, LANDLOCK_ACCESS_FS_WRITE_FILE,
+    has_active_landlock_fs_domains, perf_on_pmu_overflow_sample, perf_on_timer_tick_sample,
+    register_bpf_net_hooks, register_pmu_hw_callbacks, LandlockDomain, LandlockFsEvaluator,
+    PmuHwCallbacks, LANDLOCK_ACCESS_FS_EXECUTE, LANDLOCK_ACCESS_FS_MAKE_BLOCK,
+    LANDLOCK_ACCESS_FS_MAKE_CHAR, LANDLOCK_ACCESS_FS_MAKE_DIR, LANDLOCK_ACCESS_FS_MAKE_FIFO,
+    LANDLOCK_ACCESS_FS_MAKE_REG, LANDLOCK_ACCESS_FS_MAKE_SOCK, LANDLOCK_ACCESS_FS_MAKE_SYM,
+    LANDLOCK_ACCESS_FS_READ_DIR, LANDLOCK_ACCESS_FS_READ_FILE, LANDLOCK_ACCESS_FS_REFER,
+    LANDLOCK_ACCESS_FS_REMOVE_DIR, LANDLOCK_ACCESS_FS_REMOVE_FILE, LANDLOCK_ACCESS_FS_TRUNCATE,
+    LANDLOCK_ACCESS_FS_WRITE_FILE,
 };
 
 /// Maximum number of mmap regions per process.
@@ -5138,7 +5144,7 @@ fn try_dispatch_tier1_leaf(
             emit_tier1_audit(cpu, 272, &args, tgid, euid_egid);
             Ok(0)
         }
-        317 if (arg0 as u32) > 1 => Err(SyscallError::EINVAL),
+        317 if (arg0 as u32) > 2 => Err(SyscallError::EINVAL),
         // Zero-signal probes (`sig == 0`): can never deliver a signal or terminate self.
         200 if (arg1 as i32) == 0 => {
             let euid_egid = slot.euid_egid();
@@ -5741,6 +5747,7 @@ fn syscall_dispatcher_full(
             ) {
                 crate::process::SyscallEntryState::Exit(exit_code) => {
                     increment_counter(TraceCounter::SyscallExit, 1);
+                    let _ = crate::coredump::maybe_write_coredump(pid, exit_code);
                     terminate_self_and_halt(pid, exit_code);
                 }
                 crate::process::SyscallEntryState::MissingProcess => {
@@ -5806,6 +5813,7 @@ fn syscall_dispatcher_full(
                         ) {
                             crate::process::SyscallEntryState::Exit(exit_code) => {
                                 increment_counter(TraceCounter::SyscallExit, 1);
+                                let _ = crate::coredump::maybe_write_coredump(pid, exit_code);
                                 terminate_self_and_halt(pid, exit_code);
                             }
                             crate::process::SyscallEntryState::MissingProcess => {
@@ -7475,6 +7483,7 @@ fn finish_syscall_tail_raw(
                 }
                 SignalTailStep::Exit(exit_code) => {
                     drop(proc_arc);
+                    let _ = crate::coredump::maybe_write_coredump(pid, exit_code);
                     // Use centralized terminate_self_and_halt().
                     terminate_self_and_halt(pid, exit_code);
                 }

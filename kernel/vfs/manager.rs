@@ -988,6 +988,49 @@ pub fn register_syscall_callbacks() {
         },
     );
     kernel_core::syscall::register_vfs_fallocate_callback(vfs_fallocate_callback);
+    kernel_core::syscall::register_vfs_coredump_callbacks(
+        kernel_core::syscall::VfsCoredumpCallbacks {
+            open: |path| {
+                // Linux coredump hardening: never overwrite pre-existing files, hardlinks,
+                // symlinks, devices, or FIFOs; require O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK.
+                let flags = OpenFlags(
+                    OpenFlags::O_WRONLY
+                        | OpenFlags::O_CREAT
+                        | OpenFlags::O_EXCL
+                        | OpenFlags::O_NOFOLLOW
+                        | OpenFlags::O_NONBLOCK,
+                );
+                let fd = VFS.open(path, flags, 0o600).map_err(fs_error_to_syscall)?;
+                let handle = fd
+                    .as_any()
+                    .downcast_ref::<crate::traits::FileHandle>()
+                    .ok_or(SyscallError::EBADF)?;
+                let st = handle.inode().stat().map_err(fs_error_to_syscall)?;
+                if !st.mode.is_file() || st.nlink != 1 {
+                    drop(fd);
+                    let _ = VFS.unlink(path, Some(false));
+                    return Err(SyscallError::EACCES);
+                }
+                Ok(fd)
+            },
+            write: |fd, buf| {
+                let handle = fd
+                    .as_any()
+                    .downcast_ref::<crate::traits::FileHandle>()
+                    .ok_or(SyscallError::EBADF)?;
+                handle.write(buf).map_err(fs_error_to_syscall)
+            },
+            unlink: |path| VFS.unlink(path, Some(false)).map_err(fs_error_to_syscall),
+        },
+    );
+    kernel_core::syscall::register_vfs_bpf_callbacks(kernel_core::syscall::VfsBpfCallbacks {
+        pin_obj: |path, obj| VFS.bpf_pin_object(path, obj).map_err(fs_error_to_syscall),
+        get_obj: |path, want_write| {
+            VFS.bpf_get_pinned_object(path, want_write)
+                .map_err(fs_error_to_syscall)
+        },
+        cgroup_id_from_fd: |fd| VFS.cgroup_id_from_fd(fd).map_err(fs_error_to_syscall),
+    });
     kernel_core::syscall::register_vfs_symlink_callback(vfs_symlink_callback);
     kernel_core::syscall::register_vfs_readlink_callback(vfs_readlink_callback);
     kernel_core::syscall::register_vfs_stat_nofollow_callback(vfs_stat_nofollow_callback); // (lstat)

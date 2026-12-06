@@ -280,6 +280,24 @@ impl FileSystem for ProcFs {
                 attached: true,
             }));
         }
+        if inode.as_any().is::<ProcSysDirInode>() {
+            return Ok(Some(crate::traits::DirectoryParent {
+                inode: self.root.clone(),
+                name: crate::types::try_dirent_name("sys")?,
+                attached: true,
+            }));
+        }
+        if inode.as_any().is::<ProcSysKernelDirInode>() {
+            let parent: Arc<dyn Inode> = try_new_procfs_arc(|charge| ProcSysDirInode {
+                fs_id: self.fs_id,
+                _heap_charge: Some(charge),
+            })?;
+            return Ok(Some(crate::traits::DirectoryParent {
+                inode: parent,
+                name: crate::types::try_dirent_name("kernel")?,
+                attached: true,
+            }));
+        }
         Err(FsError::NotDir)
     }
     fn fs_id(&self) -> u64 {
@@ -341,6 +359,14 @@ impl FileSystem for ProcFs {
         // Resolve entries under /proc/net
         if let Some(net_dir) = parent.as_any().downcast_ref::<ProcNetDirInode>() {
             return net_dir.lookup_child(name);
+        }
+
+        // Resolve entries under /proc/sys and /proc/sys/kernel
+        if let Some(sys_dir) = parent.as_any().downcast_ref::<ProcSysDirInode>() {
+            return sys_dir.lookup_child(name);
+        }
+        if let Some(kernel_dir) = parent.as_any().downcast_ref::<ProcSysKernelDirInode>() {
+            return kernel_dir.lookup_child(name);
         }
 
         Err(FsError::NotFound)
@@ -427,6 +453,10 @@ impl ProcRootInode {
                 fs_id: self.fs_id,
                 _heap_charge: Some(charge),
             })?),
+            "sys" => Ok(try_new_procfs_arc(|charge| ProcSysDirInode {
+                fs_id: self.fs_id,
+                _heap_charge: Some(charge),
+            })?),
             _ => {
                 // Try to parse as PID
                 if let Ok(ns_pid) = name.parse::<u32>() {
@@ -501,13 +531,14 @@ impl Inode for ProcRootInode {
             "thread-self",
             "mounts",
             "net",
+            "sys",
         ];
 
         if offset < static_entries.len() {
             let name = static_entries[offset];
             let file_type = if matches!(name, "self" | "thread-self") {
                 FileType::Symlink
-            } else if name == "net" {
+            } else if matches!(name, "net" | "sys") {
                 FileType::Directory
             } else {
                 FileType::Regular
@@ -2956,6 +2987,264 @@ impl Inode for ProcMountsInode {
 
 /// Maximum single-write command length accepted by `/proc/net/firewall`.
 const MAX_FIREWALL_CMD_BYTES: usize = 256;
+
+/// `/proc/sys` directory inode (inode 13).
+struct ProcSysDirInode {
+    fs_id: u64,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl ProcSysDirInode {
+    fn lookup_child(&self, name: &str) -> Result<Arc<dyn Inode>, FsError> {
+        match name {
+            "kernel" => Ok(try_new_procfs_arc(|charge| ProcSysKernelDirInode {
+                fs_id: self.fs_id,
+                _heap_charge: Some(charge),
+            })?),
+            _ => Err(FsError::NotFound),
+        }
+    }
+}
+
+impl Inode for ProcSysDirInode {
+    fn ino(&self) -> u64 {
+        13
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: 13,
+            mode: FileMode::directory(0o555),
+            nlink: 2,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() {
+            return Err(FsError::IsDir);
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+
+    fn is_dir(&self) -> bool {
+        true
+    }
+
+    fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
+        if offset == 0 {
+            return Ok(Some((
+                1,
+                DirEntry {
+                    name: crate::types::try_dirent_name("kernel")?,
+                    ino: 14,
+                    file_type: FileType::Directory,
+                },
+            )));
+        }
+        Ok(None)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// `/proc/sys/kernel` directory inode (inode 14).
+struct ProcSysKernelDirInode {
+    fs_id: u64,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl ProcSysKernelDirInode {
+    fn lookup_child(&self, name: &str) -> Result<Arc<dyn Inode>, FsError> {
+        match name {
+            "core_pattern" => Ok(try_new_procfs_arc(|charge| ProcCorePatternInode {
+                fs_id: self.fs_id,
+                _heap_charge: Some(charge),
+            })?),
+            _ => Err(FsError::NotFound),
+        }
+    }
+}
+
+impl Inode for ProcSysKernelDirInode {
+    fn ino(&self) -> u64 {
+        14
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: 14,
+            mode: FileMode::directory(0o555),
+            nlink: 2,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() {
+            return Err(FsError::IsDir);
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+
+    fn is_dir(&self) -> bool {
+        true
+    }
+
+    fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
+        if offset == 0 {
+            return Ok(Some((
+                1,
+                DirEntry {
+                    name: crate::types::try_dirent_name("core_pattern")?,
+                    ino: 15,
+                    file_type: FileType::Regular,
+                },
+            )));
+        }
+        Ok(None)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// `/proc/sys/kernel/core_pattern` sysctl file (inode 15).
+struct ProcCorePatternInode {
+    fs_id: u64,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl Inode for ProcCorePatternInode {
+    fn ino(&self) -> u64 {
+        15
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: 15,
+            mode: FileMode::regular(0o644),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() {
+            let is_root = kernel_core::process::current_pid()
+                .and_then(|pid| {
+                    kernel_core::process::with_process_ref(pid, |p| {
+                        let proc = p.lock();
+                        proc.user_ns.is_root()
+                            && proc
+                                .try_credentials_read()
+                                .map(|c| c.euid == 0)
+                                .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false);
+            if !is_root {
+                return Err(FsError::PermDenied);
+            }
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let mut raw = [0u8; kernel_core::coredump::CORE_PATTERN_MAX_LEN + 2];
+        let len = kernel_core::coredump::read_core_pattern_line(&mut raw);
+        let off = offset as usize;
+        if off >= len {
+            return Ok(0);
+        }
+        let avail = &raw[off..len];
+        let n = avail.len().min(buf.len());
+        buf[..n].copy_from_slice(&avail[..n]);
+        Ok(n)
+    }
+
+    fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        kernel_core::coredump::write_core_pattern(data).map_err(|_| FsError::Invalid)?;
+        Ok(data.len())
+    }
+
+    fn truncate(&self, _length: u64) -> Result<(), FsError> {
+        Ok(())
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
 
 /// `/proc/net` directory inode (inode 11).
 struct ProcNetDirInode {

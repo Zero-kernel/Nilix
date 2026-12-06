@@ -66,6 +66,7 @@ pub mod syscall_macros;
 
 pub mod cgroup;
 pub mod cgroup_namespace;
+pub mod coredump;
 pub mod ebpf;
 pub mod elf_loader;
 pub mod exception_table;
@@ -522,6 +523,7 @@ pub fn init() {
     // upcall). Must be after process::init + cgroup registry init; precedes
     // userspace, so any non-zero cgroup charge always sees a registered hook.
     syscall::register_cgroup_port_hooks();
+    syscall::register_bpf_net_hooks();
 
     // Register the TX device-ownership hooks (net ->
     // net_namespace upcall). Must precede userspace so no child netns can ever

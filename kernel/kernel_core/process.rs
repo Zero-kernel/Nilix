@@ -2602,6 +2602,41 @@ impl Default for Context {
 /// `FallibleOrderedMap` (next-phase #11 / R165-14) whose only growth path is the
 /// allocation-fallible `try_clone`, so an infallible `derive(Clone)` would
 /// reintroduce the OOM-abort class. Use `try_*` paths instead.
+/// Heap-allocated, admitted snapshot of the ELF auxiliary vector (`AT_*` pairs),
+/// shared via `Arc` across `fork()` and omitted (`None`) for processes that never
+/// ran `execve`, keeping `MmState` small on low-RAM boot budgets.
+#[derive(Debug)]
+pub struct SavedAuxv {
+    entries: mm::AdmittedVec<(u64, u64)>,
+    _charge: mm::HeapCharge,
+}
+
+impl SavedAuxv {
+    pub fn try_new_arc(pairs: &[(u64, u64)]) -> Result<Arc<Self>, ()> {
+        let cap = pairs.len().min(crate::coredump::MAX_SAVED_AUXV);
+        let mut entries = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        entries.try_reserve_exact(cap).map_err(|_| ())?;
+        for &pair in &pairs[..cap] {
+            entries.try_push(pair).map_err(|_| ())?;
+        }
+        let arc_bytes = mm::arc_charge_bytes::<Self>().map_err(|_| ())?;
+        let charge = mm::try_reserve_heap(mm::HeapClass::CoreProcess, arc_bytes)
+            .map_err(|_| ())?
+            .commit()
+            .map_err(|_| ())?;
+        Arc::try_new(Self {
+            entries,
+            _charge: charge,
+        })
+        .map_err(|_| ())
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[(u64, u64)] {
+        self.entries.as_slice()
+    }
+}
+
 #[derive(Debug)]
 pub struct MmState {
     /// mmap region tracking (base_addr -> length_with_flags).
@@ -2669,6 +2704,10 @@ pub struct MmState {
     /// via `Arc` across `fork()` so RELRO `mprotect` visibility requires zero
     /// per-fork heap allocations.
     pub elf_segments: Option<Arc<Vec<(usize, usize)>>>,
+
+    /// Saved auxiliary vector `(tag, val)` pairs populated on `execve` and shared via
+    /// `Arc` across `fork()`, emitted as `NT_AUXV` in ELF64 core dumps.
+    pub saved_auxv: Option<Arc<SavedAuxv>>,
 
     /// Heap start address (page-aligned end of ELF BSS)
     pub brk_start: usize,
@@ -3154,6 +3193,7 @@ impl MmState {
             mbind_policies: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
             aio_contexts: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
             elf_segments: None,
+            saved_auxv: None,
             brk_start: 0,
             brk: 0,
             next_mmap_addr,
@@ -3583,6 +3623,7 @@ pub const RLIMIT_NLIMITS: usize = 16;
 
 // Linux x86-64 resource indices (the ones referenced by name; the array spans 0..16).
 pub const RLIMIT_STACK: usize = 3;
+pub const RLIMIT_CORE: usize = 4;
 pub const RLIMIT_NOFILE: usize = 7;
 pub const RLIMIT_MEMLOCK: usize = 8;
 pub const RLIMIT_AS: usize = 9;
@@ -3619,6 +3660,11 @@ unsafe fn init_default_rlimits_in_place(dst: *mut [RLimit; RLIMIT_NLIMITS]) {
     // Derived from single-sourced mapped floor.
     elem.add(RLIMIT_STACK).write(RLimit {
         rlim_cur: crate::elf_loader::USER_STACK_TOP - crate::elf_loader::user_stack_usable_floor(),
+        rlim_max: RLIM_INFINITY,
+    });
+    // Linux default: core dumps disabled (soft=0, hard=RLIM_INFINITY) until opted in.
+    elem.add(RLIMIT_CORE).write(RLimit {
+        rlim_cur: 0,
         rlim_max: RLIM_INFINITY,
     });
     // Linux default: unprivileged tasks cannot raise real-time priority without
@@ -5038,6 +5084,14 @@ pub struct ThreadGroup {
     /// bits 0..8 = unreported stop signal (non-zero => WUNTRACED/WSTOPPED pending),
     /// bit 8     = unreported SIGCONT resume (1 => WCONTINUED pending).
     job_wait_state: core::sync::atomic::AtomicU32,
+    /// Single-winner atomic claim preventing concurrent SMP sibling threads from
+    /// racing to write duplicate core dumps on the same thread group.
+    core_dump_claimed: AtomicBool,
+    /// Fatal signal recorded for the thread group (propagated to leader on exit
+    /// so `wait4`/`waitid` observes `WIFSIGNALED`/`WCOREDUMP` even if a non-leader crashed).
+    group_term_sig: core::sync::atomic::AtomicU32,
+    /// True iff a core dump succeeded for this thread group.
+    group_core_dumped: AtomicBool,
 }
 
 impl ThreadGroup {
@@ -5072,6 +5126,9 @@ impl ThreadGroup {
             has_execed: AtomicBool::new(false),
             ctty: AtomicU64::new(0),
             job_wait_state: core::sync::atomic::AtomicU32::new(0),
+            core_dump_claimed: AtomicBool::new(false),
+            group_term_sig: core::sync::atomic::AtomicU32::new(0),
+            group_core_dumped: AtomicBool::new(false),
         }
     }
 
@@ -5093,6 +5150,33 @@ impl ThreadGroup {
         self.has_execed.store(false, Ordering::Release);
         self.ctty.store(0, Ordering::Release);
         self.job_wait_state.store(0, Ordering::Release);
+        self.core_dump_claimed.store(false, Ordering::Release);
+        self.group_term_sig.store(0, Ordering::Release);
+        self.group_core_dumped.store(false, Ordering::Release);
+    }
+
+    /// Atomically claim core dump generation for this thread group (at most one thread wins).
+    #[inline]
+    pub fn try_claim_coredump(&self) -> bool {
+        self.core_dump_claimed
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Record the thread group's core-dump outcome so the leader zombie exposes
+    /// `WIFSIGNALED | WCOREDUMP` / `CLD_DUMPED` even when a non-leader crashed.
+    #[inline]
+    pub fn record_coredump_outcome(&self, sig: u32, dumped: bool) {
+        self.group_core_dumped.store(dumped, Ordering::Release);
+        self.group_term_sig.store(sig, Ordering::Release);
+    }
+
+    /// Read `(group_term_sig, group_core_dumped)` recorded for this thread group.
+    #[inline]
+    pub fn coredump_outcome(&self) -> (u32, bool) {
+        let sig = self.group_term_sig.load(Ordering::Acquire);
+        let dumped = self.group_core_dumped.load(Ordering::Acquire);
+        (sig, dumped)
     }
 
     // ── N2.5: Process group, session, ctty, and job-control wait ledger ──
@@ -5553,6 +5637,184 @@ impl Default for ThreadGroup {
     }
 }
 
+/// Maximum byte length of a single per-process LSM security attribute string.
+pub const LSM_ATTR_MAX_LEN: usize = 128;
+
+/// Per-process Linux Security Module self attributes (`lsm_get_self_attr` / `lsm_set_self_attr`).
+///
+/// Stored behind `Option<Arc<LsmTaskAttrs>>` on `Process` (copy-on-write on mutation, O(1) on fork)
+/// using heap-admitted `Option<AdmittedString>` slots so processes that never customize LSM labels
+/// pay zero extra heap allocation and mutations stay small on the 16 KiB guarded kernel stack.
+#[derive(Debug)]
+pub struct LsmTaskAttrs {
+    pub current: Option<mm::AdmittedString>,
+    pub exec: Option<mm::AdmittedString>,
+    pub fscreate: Option<mm::AdmittedString>,
+    pub keycreate: Option<mm::AdmittedString>,
+    pub prev: Option<mm::AdmittedString>,
+    pub sockcreate: Option<mm::AdmittedString>,
+    _charge: mm::HeapCharge,
+}
+
+fn clone_opt_admitted_str(
+    src: &Option<mm::AdmittedString>,
+) -> Result<Option<mm::AdmittedString>, ()> {
+    match src {
+        Some(s) => Ok(Some(
+            mm::AdmittedString::try_from_str(mm::HeapClass::CoreProcess, s.as_str())
+                .map_err(|_| ())?,
+        )),
+        None => Ok(None),
+    }
+}
+
+fn opt_admitted_from_ascii(value: &[u8]) -> Result<Option<mm::AdmittedString>, ()> {
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let s = core::str::from_utf8(value).map_err(|_| ())?;
+    Ok(Some(
+        mm::AdmittedString::try_from_str(mm::HeapClass::CoreProcess, s).map_err(|_| ())?,
+    ))
+}
+
+impl LsmTaskAttrs {
+    pub const DEFAULT_CURRENT: &'static [u8] = b"unconfined";
+
+    pub fn get(&self, attr: u32) -> Option<&[u8]> {
+        let slot = match attr {
+            lsm::LSM_ATTR_CURRENT => &self.current,
+            lsm::LSM_ATTR_EXEC => &self.exec,
+            lsm::LSM_ATTR_FSCREATE => &self.fscreate,
+            lsm::LSM_ATTR_KEYCREATE => &self.keycreate,
+            lsm::LSM_ATTR_PREV => &self.prev,
+            lsm::LSM_ATTR_SOCKCREATE => &self.sockcreate,
+            _ => return None,
+        };
+        slot.as_ref().map(|s| s.as_str().as_bytes())
+    }
+
+    pub fn is_all_empty(&self) -> bool {
+        self.current.is_none()
+            && self.exec.is_none()
+            && self.fscreate.is_none()
+            && self.keycreate.is_none()
+            && self.prev.is_none()
+            && self.sockcreate.is_none()
+    }
+
+    /// Build a new copy-on-write `Arc<LsmTaskAttrs>` with `attr` updated to `value`,
+    /// returning `Ok(None)` if all slots become empty.
+    pub fn try_updated_arc(
+        prev: Option<&Self>,
+        attr: u32,
+        value: &[u8],
+    ) -> Result<Option<Arc<Self>>, ()> {
+        if value.len() > LSM_ATTR_MAX_LEN {
+            return Err(());
+        }
+        let mut current = match prev {
+            Some(p) => clone_opt_admitted_str(&p.current)?,
+            None => None,
+        };
+        let mut exec = match prev {
+            Some(p) => clone_opt_admitted_str(&p.exec)?,
+            None => None,
+        };
+        let mut fscreate = match prev {
+            Some(p) => clone_opt_admitted_str(&p.fscreate)?,
+            None => None,
+        };
+        let mut keycreate = match prev {
+            Some(p) => clone_opt_admitted_str(&p.keycreate)?,
+            None => None,
+        };
+        let prev_slot = match prev {
+            Some(p) => clone_opt_admitted_str(&p.prev)?,
+            None => None,
+        };
+        let mut sockcreate = match prev {
+            Some(p) => clone_opt_admitted_str(&p.sockcreate)?,
+            None => None,
+        };
+        let new_val = opt_admitted_from_ascii(value)?;
+        match attr {
+            lsm::LSM_ATTR_CURRENT => current = new_val,
+            lsm::LSM_ATTR_EXEC => exec = new_val,
+            lsm::LSM_ATTR_FSCREATE => fscreate = new_val,
+            lsm::LSM_ATTR_KEYCREATE => keycreate = new_val,
+            lsm::LSM_ATTR_SOCKCREATE => sockcreate = new_val,
+            _ => return Err(()),
+        }
+        if current.is_none()
+            && exec.is_none()
+            && fscreate.is_none()
+            && keycreate.is_none()
+            && prev_slot.is_none()
+            && sockcreate.is_none()
+        {
+            return Ok(None);
+        }
+        let arc_bytes = mm::arc_charge_bytes::<Self>().map_err(|_| ())?;
+        let charge = mm::try_reserve_heap(mm::HeapClass::CoreProcess, arc_bytes)
+            .map_err(|_| ())?
+            .commit()
+            .map_err(|_| ())?;
+        let arc = Arc::try_new(Self {
+            current,
+            exec,
+            fscreate,
+            keycreate,
+            prev: prev_slot,
+            sockcreate,
+            _charge: charge,
+        })
+        .map_err(|_| ())?;
+        Ok(Some(arc))
+    }
+
+    /// Compute post-`execve` LSM attributes directly into a heap-admitted `Arc`:
+    /// if `exec` was staged, promote `current` -> `prev` and `exec` -> `current`;
+    /// always clear transient creation attributes (`exec`, `fscreate`, `keycreate`, `sockcreate`).
+    pub fn try_promoted_for_exec_arc(&self) -> Result<Option<Arc<Self>>, ()> {
+        let (next_current, next_prev) = if let Some(ref staged_exec) = self.exec {
+            let old_cur = self
+                .current
+                .as_ref()
+                .map(|s| s.as_str().as_bytes())
+                .unwrap_or(Self::DEFAULT_CURRENT);
+            (
+                opt_admitted_from_ascii(staged_exec.as_str().as_bytes())?,
+                opt_admitted_from_ascii(old_cur)?,
+            )
+        } else {
+            (
+                clone_opt_admitted_str(&self.current)?,
+                clone_opt_admitted_str(&self.prev)?,
+            )
+        };
+        if next_current.is_none() && next_prev.is_none() {
+            return Ok(None);
+        }
+        let arc_bytes = mm::arc_charge_bytes::<Self>().map_err(|_| ())?;
+        let charge = mm::try_reserve_heap(mm::HeapClass::CoreProcess, arc_bytes)
+            .map_err(|_| ())?
+            .commit()
+            .map_err(|_| ())?;
+        let arc = Arc::try_new(Self {
+            current: next_current,
+            exec: None,
+            fscreate: None,
+            keycreate: None,
+            prev: next_prev,
+            sockcreate: None,
+            _charge: charge,
+        })
+        .map_err(|_| ())?;
+        Ok(Some(arc))
+    }
+}
+
 #[derive(Debug)]
 pub struct Process {
     /// 进程ID（唯一标识，也是 Linux 语义中的 tid）
@@ -5781,6 +6043,8 @@ pub struct Process {
     /// Non-zero signal number (1..=64) when this task terminated due to a fatal
     /// signal rather than normal `_exit`/`exit_group`, carried into `PtraceExitReport`.
     pub term_sig: u8,
+    /// `true` when an ELF core dump was successfully written during fatal signal termination.
+    pub core_dumped: bool,
     /// Number of currently attached tracees owned by this tracer (used to
     /// pre-reserve one `ptrace_exit_reports` slot per outstanding attachment).
     pub ptrace_attached_count: usize,
@@ -6211,6 +6475,9 @@ pub struct Process {
 
     /// Landlock unprivileged sandboxing domain stack (inherited across fork/clone/exec).
     pub landlock_domain: Option<Arc<crate::syscall::LandlockDomain>>,
+
+    /// Per-process Linux Security Module self attributes (`lsm_get_self_attr` / `lsm_set_self_attr`).
+    pub lsm_attrs: Option<Arc<LsmTaskAttrs>>,
 
     /// Linux execution domain (`personality(135)`), I/O scheduling priority
     /// (`ioprio_set(251)`/`ioprio_get(252)`), and NUMA memory policy (`set_mempolicy(238)`).
@@ -6938,6 +7205,7 @@ impl Process {
                 ptrace_deferred_sig: _,
                 ptrace_interrupt_restart: _,
                 term_sig: _,
+                core_dumped: _,
                 ptrace_attached_count: _,
                 ptrace_exit_reports: _,
                 priority: _,
@@ -7028,6 +7296,7 @@ impl Process {
                 seccomp_state: _,
                 pledge_state: _,
                 landlock_domain: _,
+                lsm_attrs: _,
                 personality: _,
                 ioprio: _,
                 numa_mempolicy: _,
@@ -7115,6 +7384,7 @@ impl Process {
         addr_of_mut!((*dst).ptrace_deferred_sig).write(None);
         addr_of_mut!((*dst).ptrace_interrupt_restart).write(false);
         addr_of_mut!((*dst).term_sig).write(0);
+        addr_of_mut!((*dst).core_dumped).write(false);
         addr_of_mut!((*dst).ptrace_attached_count).write(0);
         addr_of_mut!((*dst).ptrace_exit_reports).write(AdmittedVec::new(HeapClass::CoreProcess));
         addr_of_mut!((*dst).priority).write(priority);
@@ -7240,6 +7510,7 @@ impl Process {
         addr_of_mut!((*dst).seccomp_state).write(SeccompState::new());
         addr_of_mut!((*dst).pledge_state).write(None);
         addr_of_mut!((*dst).landlock_domain).write(None);
+        addr_of_mut!((*dst).lsm_attrs).write(None);
         addr_of_mut!((*dst).personality).write(0);
         addr_of_mut!((*dst).ioprio).write(0);
         addr_of_mut!((*dst).numa_mempolicy).write(0);
@@ -10001,6 +10272,7 @@ fn try_recycle_reaped_pcb(
             proc.seccomp_state = SeccompState::new();
             proc.pledge_state = None;
             proc.landlock_domain = None;
+            proc.lsm_attrs = None;
             proc.personality = 0;
             proc.ioprio = 0;
             proc.numa_mempolicy = 0;
@@ -10284,6 +10556,7 @@ fn try_pop_recycled_pcb_for_fork(
                 ptrace_deferred_sig: _,
                 ptrace_interrupt_restart: _,
                 term_sig: _,
+                core_dumped: _,
                 ptrace_attached_count: _,
                 ptrace_exit_reports: _,
                 priority: _,
@@ -10374,6 +10647,7 @@ fn try_pop_recycled_pcb_for_fork(
                 seccomp_state: _,
                 pledge_state: _,
                 landlock_domain: _,
+                lsm_attrs: _,
                 personality: _,
                 ioprio: _,
                 numa_mempolicy: _,
@@ -10458,6 +10732,7 @@ fn try_pop_recycled_pcb_for_fork(
         proc.ptrace_deferred_sig = None;
         proc.ptrace_interrupt_restart = false;
         proc.term_sig = 0;
+        proc.core_dumped = false;
         proc.ptrace_attached_count = 0;
         proc.ptrace_exit_reports.clear();
         proc.priority = priority;
@@ -12909,6 +13184,7 @@ pub struct HandoffThreadState {
     pub(crate) seccomp_generation: u64,
     pub(crate) pledge_state: Option<PledgeState>,
     pub(crate) landlock_domain: Option<Arc<crate::syscall::LandlockDomain>>,
+    pub(crate) lsm_attrs: Option<Arc<LsmTaskAttrs>>,
     pub(crate) spec_ctrl_flags: u8,
     pub(crate) pid_ns_for_children: crate::pid_namespace::PidNamespaceArc,
     /// T's fd table and fs context, when they are not L's
@@ -13258,6 +13534,7 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
         old_seccomp,
         old_pledge,
         old_landlock,
+        old_lsm_attrs,
         old_pid_ns,
         kick,
         incoming_ptrace,
@@ -13296,6 +13573,7 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
             .wrapping_add(1);
         let old_pledge = core::mem::replace(&mut proc.pledge_state, thread.pledge_state);
         let old_landlock = core::mem::replace(&mut proc.landlock_domain, thread.landlock_domain);
+        let old_lsm_attrs = core::mem::replace(&mut proc.lsm_attrs, thread.lsm_attrs);
         if old_landlock.is_some() || proc.landlock_domain.is_some() {
             bump_fs_ctx_mutation_seq();
         }
@@ -13340,6 +13618,7 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
             old_seccomp,
             old_pledge,
             old_landlock,
+            old_lsm_attrs,
             old_pid_ns,
             kick,
             thread.ptrace_transfer,
@@ -13357,6 +13636,7 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
     drop(old_seccomp);
     drop(old_pledge);
     drop(old_landlock);
+    drop(old_lsm_attrs);
     drop(old_pid_ns);
     // Install the exec'ing non-leader's tracing relationship onto the
     // leader (matching Linux `de_thread`), validating tracer liveness outside
@@ -19462,6 +19742,7 @@ mod thread_group_tests {
                 seccomp_generation: t.seccomp_generation,
                 pledge_state: None,
                 landlock_domain: None,
+                lsm_attrs: None,
                 spec_ctrl_flags: t.spec_ctrl_flags.load(Ordering::Acquire),
                 pid_ns_for_children: t.pid_ns_for_children.clone(),
                 files: Some(Arc::clone(&t.files)),
@@ -19561,6 +19842,7 @@ mod thread_group_tests {
                 seccomp_generation: 0,
                 pledge_state: None,
                 landlock_domain: None,
+                lsm_attrs: None,
                 spec_ctrl_flags: 0,
                 pid_ns_for_children: l.pid_ns_for_children.clone(),
                 files: None,
@@ -20580,6 +20862,10 @@ pub fn terminate_group_self_and_halt(pid: ProcessId, exit_code: i32) -> ! {
         let mut p = process.lock();
         p.group_fatal = true;
     }
+    // Write ELF core dump (if signal is core-dumping, RLIMIT_CORE > 0, and dumpable)
+    // with interrupts enabled and all L5 locks released before teardown destroys VMAs.
+    x86_64::instructions::interrupts::enable();
+    let _ = crate::coredump::maybe_write_coredump(pid, exit_code);
     terminate_self_and_halt(pid, exit_code)
 }
 
@@ -20758,6 +21044,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             crate::pid_namespace::ExitPidIdentity,
             Arc<crate::user_namespace::UserNamespace>,
             u8,
+            bool,
         )>;
         let mut creds_for_exit_uid: Option<Arc<SharedCredentials>> = None;
         let mut captured_exit_uid: Option<u32> = None;
@@ -20898,6 +21185,13 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                     .iter()
                     .map(|member| (member.ns.id().raw(), member.pid)),
             );
+            if proc.tgid == pid && proc.term_sig == 0 {
+                let (grp_sig, grp_dumped) = proc.thread_group.coredump_outcome();
+                if grp_sig != 0 {
+                    proc.term_sig = grp_sig as u8;
+                    proc.core_dumped = grp_dumped;
+                }
+            }
             detached_tracer = tracer_handoff_meta.map(|(tpid, tgen)| {
                 (
                     tpid,
@@ -20906,6 +21200,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                     proc.exit_pid_identity,
                     Arc::clone(&proc.user_ns),
                     proc.term_sig,
+                    proc.core_dumped,
                 )
             });
             // G8: leave the live set exactly once. A leader that exits
@@ -21287,8 +21582,15 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         // translate `si_uid` into the waiting tracer's user namespace.
         let mut notify_nonchild_tracer: Option<(ProcessId, ProcessId, u32, i32, i32)> = None;
         let mut reserved_for_nonchild_tracer = false;
-        if let Some((tpid, tgen, child_pgid, child_exit_pid_identity, tracee_user_ns, term_sig)) =
-            detached_tracer
+        if let Some((
+            tpid,
+            tgen,
+            child_pgid,
+            child_exit_pid_identity,
+            tracee_user_ns,
+            term_sig,
+            core_dumped,
+        )) = detached_tracer
         {
             let parent_tgid = get_process(parent_pid)
                 .map(|p| p.lock().tgid)
@@ -21318,7 +21620,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                             .and_then(|kuid| tracer.user_ns.map_uid_to_ns(kuid))
                             .unwrap_or(65534);
                         let (cld_code, cld_status) = if term_sig != 0 {
-                            (2i32, term_sig as i32) // CLD_KILLED
+                            (if core_dumped { 3i32 } else { 2i32 }, term_sig as i32)
                         } else {
                             (1i32, exit_code & 0xff) // CLD_EXITED
                         };
@@ -21329,6 +21631,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                             pgid: child_pgid,
                             exit_code,
                             term_sig,
+                            core_dumped,
                             host_uid,
                             claimed: false,
                         };
@@ -22259,6 +22562,8 @@ pub struct PtraceExitReport {
     /// Non-zero signal number when the tracee was killed by a signal (so `wait4`
     /// reports `WIFSIGNALED` and `waitid` reports `CLD_KILLED`).
     pub term_sig: u8,
+    /// `true` when an ELF core dump was successfully written during fatal signal termination.
+    pub core_dumped: bool,
     /// Host-mapped global KUID captured at tracee exit so `waitid` translates
     /// `si_uid` into the waiting tracer's user namespace even after reap.
     pub host_uid: Option<u32>,

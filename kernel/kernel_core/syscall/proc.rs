@@ -1836,6 +1836,7 @@ pub(super) fn sys_clone(
         child.seccomp_state = parent_seccomp_state;
         child.pledge_state = parent_pledge_state;
         child.landlock_domain = parent.landlock_domain.clone();
+        child.lsm_attrs = parent.lsm_attrs.clone();
         child.personality = parent.personality;
         child.ioprio = parent.ioprio;
         child.numa_mempolicy = parent.numa_mempolicy;
@@ -2618,7 +2619,7 @@ pub(super) struct WaitOptions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum WaitEventKind {
     Exited(i32),
-    Signaled(u8),
+    Signaled { sig: u8, dumped: bool },
     Stopped(u8),
     PtraceEvent { sig: u8, event: u8 },
     Continued,
@@ -2630,7 +2631,7 @@ impl WaitEventKind {
     pub(super) const fn encode_wstatus(self) -> i32 {
         match self {
             Self::Exited(code) => (code & 0xff) << 8,
-            Self::Signaled(sig) => (sig as i32) & 0x7f,
+            Self::Signaled { sig, dumped } => ((sig as i32) & 0x7f) | if dumped { 0x80 } else { 0 },
             Self::Stopped(sig) => ((sig as i32) << 8) | 0x7f,
             Self::PtraceEvent { sig, event } => ((event as i32) << 16) | ((sig as i32) << 8) | 0x7f,
             Self::Continued => 0xffff,
@@ -2642,7 +2643,9 @@ impl WaitEventKind {
     pub(super) const fn encode_waitid_code_status(self) -> (i32, i32) {
         match self {
             Self::Exited(code) => (CLD_EXITED, code & 0xff),
-            Self::Signaled(sig) => (CLD_KILLED, sig as i32),
+            Self::Signaled { sig, dumped } => {
+                (if dumped { CLD_DUMPED } else { CLD_KILLED }, sig as i32)
+            }
             Self::Stopped(sig) => (CLD_STOPPED, sig as i32),
             Self::PtraceEvent { sig, event } => (CLD_TRAPPED, ((event as i32) << 8) | (sig as i32)),
             Self::Continued => (CLD_CONTINUED, crate::signal::Signal::SIGCONT.as_i32()),
@@ -3339,7 +3342,10 @@ where
                         return None;
                     }
                     let event = if child.term_sig != 0 {
-                        WaitEventKind::Signaled(child.term_sig)
+                        WaitEventKind::Signaled {
+                            sig: child.term_sig,
+                            dumped: child.core_dumped,
+                        }
                     } else {
                         WaitEventKind::Exited(child.exit_code.unwrap_or(0))
                     };
@@ -3667,7 +3673,10 @@ where
             };
             if let Some(rep) = cached_match {
                 let event = if rep.term_sig != 0 {
-                    WaitEventKind::Signaled(rep.term_sig)
+                    WaitEventKind::Signaled {
+                        sig: rep.term_sig,
+                        dumped: rep.core_dumped,
+                    }
                 } else {
                     WaitEventKind::Exited(rep.exit_code)
                 };
@@ -3889,7 +3898,10 @@ where
                         && child.thread_group.members() == 1
                     {
                         let event = if child.term_sig != 0 {
-                            WaitEventKind::Signaled(child.term_sig)
+                            WaitEventKind::Signaled {
+                                sig: child.term_sig,
+                                dumped: child.core_dumped,
+                            }
                         } else {
                             WaitEventKind::Exited(child.exit_code.unwrap_or(0))
                         };
@@ -4080,10 +4092,10 @@ where
                     proc.enter_ready_at(crate::get_ticks());
                     return Ok(Some(outcome));
                 }
-                WaitEventKind::Exited(_) | WaitEventKind::Signaled(_) => {
+                WaitEventKind::Exited(_) | WaitEventKind::Signaled { .. } => {
                     let exit_code = match event {
                         WaitEventKind::Exited(code) => code,
-                        WaitEventKind::Signaled(sig) => 128 + sig as i32,
+                        WaitEventKind::Signaled { sig, .. } => 128 + sig as i32,
                         _ => 0,
                     };
                     // G8: the group may have gained a thread that waits too; one
@@ -4455,7 +4467,10 @@ where
                         continue;
                     }
                     let event = if child.term_sig != 0 {
-                        WaitEventKind::Signaled(child.term_sig)
+                        WaitEventKind::Signaled {
+                            sig: child.term_sig,
+                            dumped: child.core_dumped,
+                        }
                     } else {
                         WaitEventKind::Exited(child.exit_code.unwrap_or(0))
                     };
@@ -4547,7 +4562,10 @@ where
         }
         if let Some((owner_pid, rep)) = cached_report {
             let event = if rep.term_sig != 0 {
-                WaitEventKind::Signaled(rep.term_sig)
+                WaitEventKind::Signaled {
+                    sig: rep.term_sig,
+                    dumped: rep.core_dumped,
+                }
             } else {
                 WaitEventKind::Exited(rep.exit_code)
             };
@@ -4674,7 +4692,7 @@ where
                     }
                     return Ok(Some(outcome));
                 }
-                WaitEventKind::Exited(_) | WaitEventKind::Signaled(_) => {
+                WaitEventKind::Exited(_) | WaitEventKind::Signaled { .. } => {
                     if let Err(e) = publish(&outcome) {
                         if !nowait {
                             crate::process::release_wait_reap(child_pid);
@@ -6318,6 +6336,8 @@ pub(super) const WNOWAIT: i32 = 0x0100_0000;
 pub(super) const CLD_EXITED: i32 = 1;
 /// `si_code` for a child killed by a signal (`CLD_KILLED`).
 pub(super) const CLD_KILLED: i32 = 2;
+/// `si_code` for a child killed by a signal with a core dump (`CLD_DUMPED`).
+pub(super) const CLD_DUMPED: i32 = 3;
 /// `si_code` for a traced child that hit a ptrace trap/event (`CLD_TRAPPED`).
 pub(super) const CLD_TRAPPED: i32 = 4;
 /// `si_code` for a child that stopped (N2.5 `WUNTRACED`/`WSTOPPED`).

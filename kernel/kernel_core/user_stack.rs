@@ -102,6 +102,8 @@ pub struct UserStackLayout {
     pub argc: u64,
     /// VA of the `argv[0]` pointer slot (diagnostic only).
     pub argv_base: u64,
+    /// Snapshot of the auxiliary vector pairs written onto the stack (for ELF `NT_AUXV` core dumps).
+    pub saved_auxv: Option<alloc::sync::Arc<crate::process::SavedAuxv>>,
 }
 
 /// Pure-arithmetic layout plan — computed WITHOUT touching user memory so it is
@@ -448,10 +450,13 @@ pub fn build_initial_user_stack(
     // SMAP window; copy_to_user validates the destination range).
     crate::syscall::copy_to_user(plan.buf_base as *mut u8, &buf)?;
 
+    let saved_auxv = crate::process::SavedAuxv::try_new_arc(&plan.auxv).ok();
+
     Ok(UserStackLayout {
         rsp: plan.buf_base,
         argc: argv.len() as u64,
         argv_base: plan.buf_base + WORD, // argv[0] pointer slot.
+        saved_auxv,
     })
 }
 

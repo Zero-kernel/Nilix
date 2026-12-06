@@ -83,6 +83,7 @@ extern crate klog;
 
 #[cfg(all(test, feature = "host_harness"))]
 mod allocation_probe;
+pub mod bpffs;
 pub mod cgroupfs;
 mod context;
 pub mod devfs;
@@ -103,6 +104,7 @@ pub mod procfs;
 pub mod ramfs;
 pub mod sysfs;
 mod topology;
+pub mod tracefs;
 pub mod traits;
 pub mod types;
 pub mod xattr;

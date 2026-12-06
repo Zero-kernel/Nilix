@@ -86,6 +86,7 @@ use spin::Mutex;
 pub mod counters;
 pub mod kdump;
 pub mod profiler;
+pub mod ring;
 pub mod watchdog;
 
 // Re-export public API
@@ -393,6 +394,11 @@ impl Tracepoint {
             cb(&record);
         }
 
+        // Record into tracefs lock-free ring buffer when tracing_on is active.
+        ring::record_tracepoint(self.name, &record);
+        // Notify PERF_TYPE_TRACEPOINT subscribers (lock-free fast path when none).
+        ring::notify_perf_tracepoint(self.id.0, timestamp, record.cpu as u32);
+
         counters::increment_counter(counters::TraceCounter::TracepointsEmitted, 1);
         Ok(())
     }
@@ -439,8 +445,11 @@ impl TraceRegistry {
         self.slots.iter().flatten().find(|tp| tp.id == id).copied()
     }
 
-    fn list(&self) -> Vec<TracepointInfo> {
+    fn list(&self) -> Result<Vec<TracepointInfo>, TraceError> {
+        let count = self.slots.iter().flatten().count();
         let mut out = Vec::new();
+        out.try_reserve_exact(count)
+            .map_err(|_| TraceError::RegistryFull)?;
         for tp in self.slots.iter().flatten() {
             out.push(TracepointInfo {
                 id: tp.id,
@@ -450,7 +459,7 @@ impl TraceRegistry {
                 enabled: tp.is_enabled(),
             });
         }
-        out
+        Ok(out)
     }
 }
 
@@ -546,7 +555,7 @@ pub fn lookup_tracepoint(id: TraceId) -> Option<&'static Tracepoint> {
 /// Returns [`TraceError::AccessDenied`] if the read guard denies access.
 pub fn tracepoints() -> Result<Vec<TracepointInfo>, TraceError> {
     ensure_metrics_read_allowed()?;
-    Ok(TRACE_REGISTRY.lock().list())
+    TRACE_REGISTRY.lock().list()
 }
 
 /// Enable a registered tracepoint by ID.
@@ -579,12 +588,39 @@ pub fn disable_tracepoint(id: TraceId) -> Result<(), TraceError> {
     }
 }
 
+/// Built-in scheduler context-switch tracepoint (`sched:sched_switch`, ID 1).
+pub static TP_SCHED_SWITCH: Tracepoint = Tracepoint::new(
+    TraceId::new(1),
+    "sched_switch",
+    TraceCategory::Sched,
+    &["prev_pid", "next_pid"],
+);
+
+/// Built-in syscall entry tracepoint (`syscall:sys_enter`, ID 2).
+pub static TP_SYS_ENTER: Tracepoint = Tracepoint::new(
+    TraceId::new(2),
+    "sys_enter",
+    TraceCategory::Syscall,
+    &["nr", "arg0"],
+);
+
+/// Built-in timer tick tracepoint (`custom:timer_tick`, ID 3).
+pub static TP_TIMER_TICK: Tracepoint = Tracepoint::new(
+    TraceId::new(3),
+    "timer_tick",
+    TraceCategory::Custom,
+    &["pid", "rip"],
+);
+
 /// Initialize the trace subsystem.
 ///
 /// Registers built-in tracepoints and initializes internal state.
 /// Must be called during kernel boot before subsystems begin emitting events.
 pub fn init() {
     // Register built-in tracepoints
+    let _ = register_tracepoint(&TP_SCHED_SWITCH);
+    let _ = register_tracepoint(&TP_SYS_ENTER);
+    let _ = register_tracepoint(&TP_TIMER_TICK);
     let _ = register_tracepoint(&watchdog::TRACE_WATCHDOG_HANG);
 
     klog_always!("[trace] Observability subsystem initialized");

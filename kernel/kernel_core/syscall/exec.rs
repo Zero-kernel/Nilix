@@ -381,6 +381,7 @@ pub(super) fn begin_exec_handoff(
             seccomp_generation: proc.seccomp_generation,
             pledge_state: proc.pledge_state.clone(),
             landlock_domain: proc.landlock_domain.clone(),
+            lsm_attrs: proc.lsm_attrs.clone(),
             spec_ctrl_flags: proc
                 .spec_ctrl_flags
                 .load(core::sync::atomic::Ordering::Acquire),
@@ -1172,6 +1173,7 @@ pub(super) fn exec_from_bytes(
             mm.apply_exec_access(stack_creds.at_secure, &exec_user_ns);
             mm.elf_charged_bytes = load_result.charged_bytes;
             mm.elf_segments = new_elf_segments.clone();
+            mm.saved_auxv = stack_layout.saved_auxv.clone();
             mm.stack_floor_committed = load_result.stack_floor as usize;
             mm.stack_top = load_result.stack_top as usize;
             mm.vvar_va = load_result.vvar_va;
@@ -1182,6 +1184,20 @@ pub(super) fn exec_from_bytes(
         Some((new_mm, new_mm_res))
     } else {
         None
+    };
+
+    // Pre-build promoted post-exec LSM attributes before the point of no return
+    // (no heap allocation inside the commit PCB lock).
+    let prepared_lsm_attrs: Option<Option<Arc<crate::process::LsmTaskAttrs>>> = {
+        let cur = process.lock().lsm_attrs.clone();
+        if let Some(attrs) = cur {
+            let promoted = attrs
+                .try_promoted_for_exec_arc()
+                .map_err(|_| SyscallError::ENOMEM)?;
+            Some(promoted)
+        } else {
+            None
+        }
     };
 
     // N4: Linearize `memory_space` / `user_memory_space` (and optional vfork
@@ -1206,6 +1222,7 @@ pub(super) fn exec_from_bytes(
         old_file_regions,
         exec_tgid,
         displaced_exe_path,
+        displaced_lsm_attrs,
         vfork_parent_to_wake,
     ) = {
         let mut proc = process.lock();
@@ -1382,6 +1399,7 @@ pub(super) fn exec_from_bytes(
             mm.exec_pending_bytes = 0;
             mm.elf_charged_bytes = load_result.charged_bytes;
             mm.elf_segments = new_elf_segments;
+            mm.saved_auxv = stack_layout.saved_auxv.clone();
             mm.stack_floor_committed = load_result.stack_floor as usize;
             mm.stack_top = load_result.stack_top as usize;
             mm.vvar_va = load_result.vvar_va;
@@ -1581,6 +1599,11 @@ pub(super) fn exec_from_bytes(
         // pure move (no allocation) under this same already-held Process lock.
         proc.commit_prepared_name(comm_name);
         let displaced_exe_path = proc.commit_prepared_exe_path(prepared_exe_path);
+        let displaced_lsm_attrs = if let Some(next_attrs) = prepared_lsm_attrs {
+            core::mem::replace(&mut proc.lsm_attrs, next_attrs)
+        } else {
+            None
+        };
         let vfork_parent_to_wake = proc.vfork_parent.take();
 
         (
@@ -1590,10 +1613,12 @@ pub(super) fn exec_from_bytes(
             old_file_regions,
             exec_tgid,
             displaced_exe_path,
+            displaced_lsm_attrs,
             vfork_parent_to_wake,
         )
     };
     drop(displaced_exe_path);
+    drop(displaced_lsm_attrs);
 
     // Commit post-exec saved/effective setuid/setgid credentials outside
     // the Process lock (past the point of no return, so failed execs never
