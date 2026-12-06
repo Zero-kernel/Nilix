@@ -507,16 +507,51 @@ impl UnixRingStorage {
 
     #[inline]
     fn len(&self) -> usize {
-        let tail = self.tx.tail.load(Ordering::Acquire);
+        // Sample `head -> tail -> head2` so a concurrent consumer advancing
+        // `head` past an older `tail` load cannot wrap `tail.wrapping_sub(head)`
+        // to `usize::MAX - delta`.
+        for _ in 0..8 {
+            let head = self.rx.head.load(Ordering::Acquire);
+            let tail = self.tx.tail.load(Ordering::Acquire);
+            let head2 = self.rx.head.load(Ordering::Acquire);
+            if head == head2 {
+                let diff = tail.wrapping_sub(head);
+                if diff <= self.cap {
+                    return diff;
+                }
+            }
+        }
         let head = self.rx.head.load(Ordering::Acquire);
-        tail.wrapping_sub(head)
+        let tail = self.tx.tail.load(Ordering::Acquire);
+        let diff = tail.wrapping_sub(head);
+        if diff <= self.cap {
+            diff
+        } else {
+            0
+        }
     }
 
     #[inline]
     fn msg_len(&self) -> usize {
-        let tail = self.tx.msg_tail.load(Ordering::Acquire);
+        for _ in 0..8 {
+            let head = self.rx.msg_head.load(Ordering::Acquire);
+            let tail = self.tx.msg_tail.load(Ordering::Acquire);
+            let head2 = self.rx.msg_head.load(Ordering::Acquire);
+            if head == head2 {
+                let diff = tail.wrapping_sub(head);
+                if diff <= UNIX_MAX_QUEUE_MSGS {
+                    return diff;
+                }
+            }
+        }
         let head = self.rx.msg_head.load(Ordering::Acquire);
-        tail.wrapping_sub(head)
+        let tail = self.tx.msg_tail.load(Ordering::Acquire);
+        let diff = tail.wrapping_sub(head);
+        if diff <= UNIX_MAX_QUEUE_MSGS {
+            diff
+        } else {
+            0
+        }
     }
 
     /// # Safety
@@ -1047,22 +1082,132 @@ impl UnixSocketState {
         self.inner.lock().state == UnixConnState::Listening
     }
 
+    /// Peek the payload length of the first length-prefixed datagram record in
+    /// `self.ring` under `rx_busy` reader synchronization.
+    ///
+    /// Returns:
+    /// - `Some(len)` when a coherent ring snapshot was taken (`0` if empty or closed).
+    /// - `None` when the ring transitioned to slow-path/retargeted (caller should
+    ///   re-check `inner.rx_queue`) or `rx_busy` remained contended.
+    fn peek_ring_dgram_len(&self) -> Option<usize> {
+        struct RxBusyGuard<'a> {
+            ring: &'a UnixRingStorage,
+        }
+        impl Drop for RxBusyGuard<'_> {
+            #[inline]
+            fn drop(&mut self) {
+                self.ring.rx.rx_busy.store(false, Ordering::Release);
+            }
+        }
+
+        let Some(ring) = self.ring.get() else {
+            return Some(0);
+        };
+        let flags = self.fast_flags.load(Ordering::Acquire);
+        if (flags & FAST_CLOSED) != 0 {
+            return Some(0);
+        }
+        if (flags & (FAST_SLOW_PATH | FAST_DGRAM_RETARGETED)) != 0 {
+            return None;
+        }
+
+        let mut acquired = false;
+        for _ in 0..64 {
+            if ring
+                .rx
+                .rx_busy
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
+                .is_ok()
+            {
+                acquired = true;
+                break;
+            }
+            if (self.fast_flags.load(Ordering::Acquire)
+                & (FAST_CLOSED | FAST_SLOW_PATH | FAST_DGRAM_RETARGETED))
+                != 0
+            {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        if !acquired {
+            return None;
+        }
+        let _rx_guard = RxBusyGuard { ring };
+
+        // Dekker re-check AFTER publishing `rx_busy = true` (`SeqCst`).
+        let flags2 = self.fast_flags.load(Ordering::SeqCst);
+        if (flags2 & FAST_CLOSED) != 0 {
+            return Some(0);
+        }
+        if (flags2 & (FAST_SLOW_PATH | FAST_DGRAM_RETARGETED)) != 0 {
+            return None;
+        }
+
+        let head = ring.rx.head.load(Ordering::Relaxed);
+        let tail = ring.tx.tail.load(Ordering::Acquire);
+        let avail = tail.wrapping_sub(head);
+        if avail < 4 || avail > ring.cap {
+            return Some(0);
+        }
+
+        let mask = ring.cap - 1;
+        let hdr_off = head & mask;
+        let mut hdr = [0u8; 4];
+        if hdr_off + 4 <= ring.cap {
+            hdr.copy_from_slice(unsafe { ring.read_slice(hdr_off, 4) });
+        } else {
+            for (i, slot) in hdr.iter_mut().enumerate() {
+                let p = (head.wrapping_add(i)) & mask;
+                *slot = unsafe { ring.read_slice(p, 1)[0] };
+            }
+        }
+        let msg_len = u32::from_le_bytes(hdr) as usize;
+        if msg_len.checked_add(4).is_some_and(|n| n <= avail) {
+            Some(msg_len)
+        } else {
+            Some(0)
+        }
+    }
+
     /// Return unread byte count for Linux `ioctl(FIONREAD / SIOCINQ)`.
     ///
     /// - Listening sockets return `EINVAL`.
-    /// - `SOCK_STREAM` returns total unread buffered bytes (`rx_queue` + `stream_ring`).
-    /// - `SOCK_DGRAM` / `SOCK_SEQPACKET` returns the size of the next queued message (or 0).
+    /// - `SOCK_STREAM` and `SOCK_SEQPACKET` return total unread payload bytes
+    ///   (matching Linux `unix_inq_len`, which sums all queued records for
+    ///   `SOCK_SEQPACKET`).
+    /// - `SOCK_DGRAM` returns the payload size of the next queued datagram
+    ///   (checking `rx_queue` first, then the lock-free SPSC datagram ring).
     pub fn fionread_bytes(&self) -> Result<usize, crate::syscall::SyscallError> {
+        {
+            let inner = self.inner.lock();
+            if inner.state == UnixConnState::Listening {
+                return Err(crate::syscall::SyscallError::EINVAL);
+            }
+            match self.ty {
+                UnixSockType::Stream | UnixSockType::SeqPacket => {
+                    return Ok(self.total_queued_bytes(&inner));
+                }
+                UnixSockType::Dgram => {
+                    if let Some(front) = inner.rx_queue.front() {
+                        return Ok(front.remaining_len());
+                    }
+                }
+            }
+        }
+
+        // `SOCK_DGRAM` with empty `rx_queue`: peek the lock-free datagram ring
+        // strictly outside `self.inner.lock()` to preserve `inner -> !rx_busy` order.
+        if let Some(len) = self.peek_ring_dgram_len() {
+            return Ok(len);
+        }
+
+        // Ring transitioned to slow path (or drained into `rx_queue`); re-check `rx_queue`.
         let inner = self.inner.lock();
         if inner.state == UnixConnState::Listening {
             return Err(crate::syscall::SyscallError::EINVAL);
         }
-        match self.ty {
-            UnixSockType::Stream => Ok(self.total_queued_bytes(&inner)),
-            UnixSockType::Dgram | UnixSockType::SeqPacket => {
-                Ok(inner.rx_queue.front().map_or(0, |msg| msg.remaining_len()))
-            }
-        }
+        Ok(inner.rx_queue.front().map_or(0, |msg| msg.remaining_len()))
     }
 
     #[inline]
@@ -3963,6 +4108,73 @@ mod tests {
         assert_eq!(da.fionread_bytes(), Ok(3));
         close_unix_socket(da.id);
         close_unix_socket(db.id);
+
+        // Ring-backed `SOCK_DGRAM` socketpair via `send_unix_dgram_direct` (rx_queue stays empty).
+        let (rda, rdb) =
+            create_unix_socketpair(UnixSockType::Dgram, ns, test_ctx(204), cred).expect("rdgram");
+        assert_eq!(rda.fionread_bytes(), Ok(0));
+        let sent1 = send_unix_dgram_direct(&rdb, 5, Some(0), |off, dst| {
+            dst.copy_from_slice(&b"hello"[off..off + dst.len()]);
+            Ok(())
+        })
+        .expect("direct dgram 1");
+        assert_eq!(sent1, Some(5));
+        let sent2 = send_unix_dgram_direct(&rdb, 9, Some(0), |off, dst| {
+            dst.copy_from_slice(&b"123456789"[off..off + dst.len()]);
+            Ok(())
+        })
+        .expect("direct dgram 2");
+        assert_eq!(sent2, Some(9));
+        assert!(rda.inner.lock().rx_queue.is_empty());
+        assert_eq!(rda.fionread_bytes(), Ok(5));
+        let mut rbuf = [0u8; 16];
+        let recvd1 = recv_unix_dgram_fast(&rda, rbuf.len(), Some(0), |off, src| {
+            rbuf[off..off + src.len()].copy_from_slice(src);
+            Ok(())
+        })
+        .expect("recv direct 1");
+        assert_eq!(recvd1, Some((5, false)));
+        assert_eq!(rda.fionread_bytes(), Ok(9));
+        close_unix_socket(rda.id);
+        close_unix_socket(rdb.id);
+
+        // `SOCK_SEQPACKET` FIONREAD sums all queued unread payload bytes (Linux `unix_inq_len`).
+        let (qa, qb) = create_unix_socketpair(UnixSockType::SeqPacket, ns, test_ctx(205), cred)
+            .expect("seqpacket");
+        assert_eq!(qa.fionread_bytes(), Ok(0));
+        assert_eq!(
+            send_unix_message(
+                &qb,
+                None,
+                payload(b"abc"),
+                AdmittedVec::new(HeapClass::SocketPayload),
+                cred,
+                Some(0),
+            ),
+            Ok(3)
+        );
+        assert_eq!(
+            send_unix_message(
+                &qb,
+                None,
+                payload(b"123456"),
+                AdmittedVec::new(HeapClass::SocketPayload),
+                cred,
+                Some(0),
+            ),
+            Ok(6)
+        );
+        assert_eq!(qa.fionread_bytes(), Ok(9));
+        close_unix_socket(qa.id);
+        close_unix_socket(qb.id);
+
+        // Coherent `UnixRingStorage::len()` never wraps to `INT_MAX` if `head > tail`.
+        let ring = UnixRingStorage::try_new(64).expect("ring");
+        ring.rx.head.store(16, Ordering::Release);
+        ring.tx.tail.store(8, Ordering::Release);
+        assert_eq!(ring.len(), 0);
+        ring.tx.tail.store(28, Ordering::Release);
+        assert_eq!(ring.len(), 12);
 
         let listener =
             create_unix_socket(UnixSockType::Stream, ns, test_ctx(203), cred).expect("listener");

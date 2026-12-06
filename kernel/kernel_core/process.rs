@@ -745,16 +745,6 @@ pub trait FileOps: Send + Sync {
         None
     }
 
-    /// Return the unread byte count for Linux `ioctl(FIONREAD / SIOCINQ)`.
-    ///
-    /// Called strictly AFTER dropping `Process` and `FilesTable` locks because
-    /// socket implementations acquire socket sub-locks. Returns `None` when
-    /// this descriptor kind does not support `FIONREAD` (falls through to
-    /// console/TTY or `ENOTTY`).
-    fn fionread_bytes(&self) -> Option<Result<usize, SyscallError>> {
-        self.fionread_bytes_lockfree().map(Ok)
-    }
-
     /// Returns a cloned `/dev/net/tun` endpoint handle if this descriptor refers
     /// to an open `/dev/net/tun` file (caller MUST drop the returned handle
     /// strictly outside the `Process` lock).

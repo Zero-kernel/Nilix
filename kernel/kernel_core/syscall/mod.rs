@@ -504,7 +504,10 @@ fn finish_fast_leaf_err(
     let ret = err.as_i64();
     if crate::process::syscall_slow_event_seq() != slot.event_seq {
         increment_counter_on_cpu(cpu, TraceCounter::SyscallEntry, 1);
-        return finish_syscall_tail_raw(ret, false, None, None, false, slot.event_seq);
+        let restart_nr = (ret == SyscallError::EINTR.as_i64()
+            && is_restartable_syscall(syscall_num, &args))
+        .then_some(syscall_num);
+        return finish_syscall_tail_raw(ret, false, restart_nr, None, false, slot.event_seq);
     }
     let exit_idle = (cpu_local::syscall_fast_blockers()
         & (cpu_local::SYSCALL_BLOCKER_DEFERRED_MASK | cpu_local::SYSCALL_BLOCKER_PORT_UNCHARGE))
@@ -576,7 +579,8 @@ const TIER0_TAG: [u8; TIER0_TABLE_LEN] = {
     t[140] = 15; // getpriority(0, 0)
     t[12] = 16; // brk(0)
     t[115] = 17; // getgroups (empty)
-    t[95] = 18; // umask
+                 // umask(95) mutates FsContext and routes through Tier-1 (`sys_umask_fast_on_cpu`)
+                 // so a reschedule/slow-event fallback can never double-execute the mutation.
     t[324] = 19; // membarrier(QUERY, 0)
     t[135] = 20; // personality(0xffffffff)
     t[154] = 21; // modify_ldt(0|2)
@@ -724,25 +728,6 @@ pub fn try_dispatch_tier0_leaf(
             brk as i64
         }
         17 if (arg0 as i32) >= 0 && slot.groups_empty() => 0,
-        18 => {
-            // Mutating arm: MUST validate event_seq + seqlock BEFORE dereferencing `fs_ctx_ptr`.
-            let fs_ptr = slot.fs_ctx_ptr();
-            if fs_ptr == 0
-                || !slot.verify_seqlock()
-                || cpu_local::syscall_slow_event_seq() != slot.event_seq
-            {
-                return None;
-            }
-            // SAFETY: Non-preemptible Ring-0 execution on `cpu` for running task `pid`;
-            // `fs_ctx_ptr` points to the live `Arc<FsContext>` held by `pid`'s PCB,
-            // invalidated before any `unshare(CLONE_FS)` or task exit via
-            // `SYSCALL_SLOW_EVENT_SEQ`.
-            let old = unsafe {
-                (*(fs_ptr as *const crate::fs_context::FsContextHandle))
-                    .set_umask((arg0 & 0o777) as u16)
-            };
-            old as i64
-        }
         19 if (arg0 as i32) == modern::MEMBARRIER_CMD_QUERY && (arg1 as u32) == 0 => {
             modern::MEMBARRIER_SUPPORTED_CMDS as i64
         }
@@ -1238,11 +1223,19 @@ fn try_dispatch_tier1_leaf(
             if !slot.verify_seqlock() {
                 return None;
             }
+            let alt = crate::signal::SigAltStack { sp, size, flags };
+            if alt.is_enabled() {
+                // Userspace may have switched onto an enabled alternate stack
+                // outside signal delivery; fall back to `sys_sigaltstack` to
+                // derive `SS_ONSTACK` dynamically from the live frame RSP.
+                return None;
+            }
             if arg1 != 0 {
+                let (out_sp, out_flags, out_size) = alt.as_stack_t_fields(0);
                 let mut raw = [0u8; 24];
-                raw[0..8].copy_from_slice(&sp.to_ne_bytes());
-                raw[8..12].copy_from_slice(&flags.to_ne_bytes());
-                raw[16..24].copy_from_slice(&size.to_ne_bytes());
+                raw[0..8].copy_from_slice(&out_sp.to_ne_bytes());
+                raw[8..12].copy_from_slice(&out_flags.to_ne_bytes());
+                raw[16..24].copy_from_slice(&out_size.to_ne_bytes());
                 crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, arg1 as *mut u8, &raw)
                     .map(|()| 0)
                     .map_err(|_| SyscallError::EFAULT)
@@ -4141,10 +4134,20 @@ fn try_dispatch_tier1_leaf(
         }
         16 if arg1 == 0x541B => {
             let files_ptr = slot.files_table_ptr();
+            let cap_ptr = slot.cap_table_ptr();
+            let caller_ns_id = cap::NamespaceId::new(slot.net_ns_id());
             if !slot.verify_seqlock() {
                 return None;
             }
-            match sys_ioctl_fionread_fast_on_cpu(cpu, pid, files_ptr, arg0 as i32, arg2) {
+            match sys_ioctl_fionread_fast_on_cpu(
+                cpu,
+                pid,
+                files_ptr,
+                cap_ptr,
+                caller_ns_id,
+                arg0 as i32,
+                arg2,
+            ) {
                 Some(r) => r,
                 None => return None,
             }
@@ -5542,10 +5545,13 @@ fn try_dispatch_tier1_leaf(
     };
     if crate::process::syscall_slow_event_seq() != slot.event_seq {
         increment_counter_on_cpu(cpu, TraceCounter::SyscallEntry, 1);
+        let restart_nr = (ret == SyscallError::EINTR.as_i64()
+            && is_restartable_syscall(syscall_num, &args))
+        .then_some(syscall_num);
         return Some(finish_syscall_tail_raw(
             ret,
             false,
-            None,
+            restart_nr,
             None,
             false,
             slot.event_seq,

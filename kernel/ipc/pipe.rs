@@ -2668,10 +2668,6 @@ impl FileOps for PipeHandle {
         Some(self.pipe.available_read_bytes())
     }
 
-    fn fionread_bytes(&self) -> Option<Result<usize, SyscallError>> {
-        Some(Ok(self.pipe.available_read_bytes()))
-    }
-
     fn pipe_read_opt_nonblock(
         &self,
         dst: &mut [u8],
@@ -3423,7 +3419,6 @@ mod tests {
         assert_eq!(written, 14);
         assert_eq!(read_end.fionread_bytes_lockfree(), Some(14));
         assert_eq!(write_end.fionread_bytes_lockfree(), Some(14));
-        assert_eq!(read_end.fionread_bytes(), Some(Ok(14)));
 
         let mut buf = [0u8; 5];
         let n = read_end.read(&mut buf).expect("partial read");
