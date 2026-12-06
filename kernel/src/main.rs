@@ -966,11 +966,18 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
             }
         }
 
-        // BSP-TIMER-1: calibration only programs channel 2. Program IRQ0's
-        // channel 0 explicitly; firmware commonly leaves it at just 18.2 Hz.
+        // BSP-TIMER-1: program BSP timer (LAPIC TSC-deadline when supported, else PIT ch0)
+        // and wire tickless NO_HZ_IDLE hooks into wait_kick.
         unsafe {
             arch::apic::init_bsp_tick();
         }
+        kernel_core::wait_kick::register_tickless_idle_hooks(
+            kernel_core::wait_kick::TicklessIdleHooks {
+                enter_idle: arch::apic::enter_tickless_idle,
+                exit_idle: arch::apic::exit_tickless_idle,
+                is_tickless: arch::apic::is_cpu_in_tickless_idle,
+            },
+        );
 
         // Initialize BSP's per-CPU data
         // Get kernel stack top from GDT (set during arch::interrupts::init)
@@ -1221,6 +1228,13 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
             }
         }
     }
+    // Parse ACPI FADT + DSDT \_S5 AFTER HPET/MADT/DMAR/MCFG so critical boot
+    // tables always get first claim on the firmware arena, then wire sys_reboot(2).
+    let _ = arch::acpi::init();
+    kernel_core::syscall::register_power_control_hooks(kernel_core::syscall::PowerControlHooks {
+        reboot: arch::reboot,
+        power_off: arch::shutdown,
+    });
     block::init();
     #[cfg(feature = "block_probe")]
     unsafe {
@@ -1376,6 +1390,9 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         publish_block_device(probed, &mut mnt_mounted);
     }
     if let Some(probed) = block::probe_nvme_devices(iommu_required) {
+        publish_block_device(probed, &mut mnt_mounted);
+    }
+    if let Some(probed) = block::probe_ahci_devices(iommu_required) {
         publish_block_device(probed, &mut mnt_mounted);
     }
 

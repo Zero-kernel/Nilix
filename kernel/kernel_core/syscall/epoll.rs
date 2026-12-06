@@ -202,6 +202,11 @@ fn classify_epoll_target_from_files(
             WaitKey::FuseDev(conn_id),
             EpollTarget::FuseDev { conn_id },
         )),
+        crate::poll::PollArm::Evdev { client_id } => Ok((
+            owner_tgid,
+            WaitKey::Evdev(0),
+            EpollTarget::Evdev { client_id },
+        )),
         crate::poll::PollArm::Epoll { cap_id, epoll_id } => cap_table
             .with_entry(cap_id, |entry| match entry.object {
                 cap::CapObject::Epoll(id) if id == epoll_id => Ok((
@@ -347,28 +352,34 @@ pub(super) fn sys_epoll_ctl_fast_on_cpu(
         }
         EPOLL_CTL_MOD => {
             let (events, data) = user_event.expect("MOD parsed event");
-            let (wait_key, write_end) = match fast_key {
-                Some(pair) => pair,
+            let (wait_key, write_end, evdev_cid) = match fast_key {
+                Some((wk, we)) => (wk, we, None),
                 None => {
                     let (_owner_tgid, wk, target) = full_target.expect("MOD full target");
                     let we = target.is_write_end();
+                    let cid = target.evdev_client_id();
                     drop(target);
-                    (wk, we)
+                    (wk, we, cid)
                 }
             };
-            epoll::epoll_ctl_mod(&ep, target_fd, wait_key, write_end, events, data).map(|()| 0)
+            epoll::epoll_ctl_mod_for_target(
+                &ep, target_fd, wait_key, write_end, evdev_cid, events, data,
+            )
+            .map(|()| 0)
         }
         EPOLL_CTL_DEL => {
-            let (wait_key, write_end) = match fast_key {
-                Some(pair) => pair,
+            let (wait_key, write_end, evdev_cid) = match fast_key {
+                Some((wk, we)) => (wk, we, None),
                 None => {
                     let (_owner_tgid, wk, target) = full_target.expect("DEL full target");
                     let we = target.is_write_end();
+                    let cid = target.evdev_client_id();
                     drop(target);
-                    (wk, we)
+                    (wk, we, cid)
                 }
             };
-            epoll::epoll_ctl_del(&ep, target_fd, wait_key, write_end).map(|()| 0)
+            epoll::epoll_ctl_del_for_target(&ep, target_fd, wait_key, write_end, evdev_cid)
+                .map(|()| 0)
         }
         _ => Err(SyscallError::EINVAL),
     };
@@ -511,6 +522,11 @@ fn classify_epoll_target_locked(
             owner_tgid,
             WaitKey::FuseDev(conn_id),
             EpollTarget::FuseDev { conn_id },
+        )),
+        crate::poll::PollArm::Evdev { client_id } => Ok((
+            owner_tgid,
+            WaitKey::Evdev(0),
+            EpollTarget::Evdev { client_id },
         )),
         crate::poll::PollArm::Epoll { cap_id, epoll_id } => {
             let entry = proc
@@ -845,14 +861,18 @@ pub(super) fn sys_epoll_ctl(
         EPOLL_CTL_MOD => {
             let (events, data) = user_event.expect("MOD parsed event");
             let write_end = target.is_write_end();
+            let evdev_cid = target.evdev_client_id();
             drop(target);
-            epoll::epoll_ctl_mod(&ep, target_fd, wait_key, write_end, events, data)?;
+            epoll::epoll_ctl_mod_for_target(
+                &ep, target_fd, wait_key, write_end, evdev_cid, events, data,
+            )?;
             Ok(0)
         }
         EPOLL_CTL_DEL => {
             let write_end = target.is_write_end();
+            let evdev_cid = target.evdev_client_id();
             drop(target);
-            epoll::epoll_ctl_del(&ep, target_fd, wait_key, write_end)?;
+            epoll::epoll_ctl_del_for_target(&ep, target_fd, wait_key, write_end, evdev_cid)?;
             Ok(0)
         }
         _ => Err(SyscallError::EINVAL),

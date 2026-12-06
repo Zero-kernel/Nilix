@@ -140,6 +140,9 @@ pub enum EpollTarget {
     FuseDev {
         conn_id: u64,
     },
+    Evdev {
+        client_id: u64,
+    },
     Epoll {
         epoll_id: u64,
     },
@@ -172,6 +175,15 @@ impl EpollTarget {
                 ..
             }
         )
+    }
+
+    /// Return the per-open-file-description `evdev` client ID, if applicable.
+    #[inline]
+    pub const fn evdev_client_id(&self) -> Option<u64> {
+        match self {
+            Self::Evdev { client_id } => Some(*client_id),
+            _ => None,
+        }
     }
 }
 
@@ -293,6 +305,9 @@ pub fn probe_epoll_target(target: &EpollTarget, depth_remaining: usize) -> u32 {
         }
         EpollTarget::FuseDev { conn_id } => {
             poll_status_to_epoll_bits(&crate::fuse_channel::poll_fuse_dev(*conn_id))
+        }
+        EpollTarget::Evdev { client_id } => {
+            poll_status_to_epoll_bits(&crate::evdev::poll_evdev_client(*client_id))
         }
         EpollTarget::Pty { pty_gen, is_master } => {
             poll_status_to_epoll_bits(&crate::pty::poll_status_by_generation(*pty_gen, *is_master))
@@ -1509,7 +1524,10 @@ pub fn epoll_ctl_add(
         if inner.closed {
             Err(SyscallError::EBADF)
         } else if inner.watches.as_slice().iter().any(|w| {
-            w.fd == fd && w.wait_key == wait_key && w.target.is_write_end() == target.is_write_end()
+            w.fd == fd
+                && w.wait_key == wait_key
+                && w.target.is_write_end() == target.is_write_end()
+                && w.target.evdev_client_id() == target.evdev_client_id()
         }) {
             Err(SyscallError::EEXIST)
         } else if inner.watches.len() >= EPOLL_MAX_WATCHES {
@@ -1571,6 +1589,19 @@ pub fn epoll_ctl_mod(
     raw_events: u32,
     data: u64,
 ) -> Result<(), SyscallError> {
+    epoll_ctl_mod_for_target(ep, fd, wait_key, write_end, None, raw_events, data)
+}
+
+/// Modify an existing watch matching `(fd, wait_key, write_end, evdev_client_id)`.
+pub fn epoll_ctl_mod_for_target(
+    ep: &Arc<EpollInstance>,
+    fd: i32,
+    wait_key: WaitKey,
+    write_end: bool,
+    evdev_client_id: Option<u64>,
+    raw_events: u32,
+    data: u64,
+) -> Result<(), SyscallError> {
     if (raw_events & EPOLLEXCLUSIVE) != 0 {
         return Err(SyscallError::EINVAL);
     }
@@ -1579,11 +1610,12 @@ pub fn epoll_ctl_mod(
         if inner.closed {
             return Err(SyscallError::EBADF);
         }
-        let Some(watch) =
-            inner.watches.as_mut_slice().iter_mut().find(|w| {
-                w.fd == fd && w.wait_key == wait_key && w.target.is_write_end() == write_end
-            })
-        else {
+        let Some(watch) = inner.watches.as_mut_slice().iter_mut().find(|w| {
+            w.fd == fd
+                && w.wait_key == wait_key
+                && w.target.is_write_end() == write_end
+                && w.target.evdev_client_id() == evdev_client_id
+        }) else {
             return Err(SyscallError::ENOENT);
         };
         if (watch.events & EPOLLEXCLUSIVE) != 0 {
@@ -1615,13 +1647,27 @@ pub fn epoll_ctl_del(
     wait_key: WaitKey,
     write_end: bool,
 ) -> Result<(), SyscallError> {
+    epoll_ctl_del_for_target(ep, fd, wait_key, write_end, None)
+}
+
+/// Delete a watch matching `(fd, wait_key, write_end, evdev_client_id)`.
+pub fn epoll_ctl_del_for_target(
+    ep: &Arc<EpollInstance>,
+    fd: i32,
+    wait_key: WaitKey,
+    write_end: bool,
+    evdev_client_id: Option<u64>,
+) -> Result<(), SyscallError> {
     let removed = {
         let mut inner = ep.inner.lock();
         if inner.closed {
             return Err(SyscallError::EBADF);
         }
         let Some(pos) = inner.watches.as_slice().iter().position(|w| {
-            w.fd == fd && w.wait_key == wait_key && w.target.is_write_end() == write_end
+            w.fd == fd
+                && w.wait_key == wait_key
+                && w.target.is_write_end() == write_end
+                && w.target.evdev_client_id() == evdev_client_id
         }) else {
             return Err(SyscallError::ENOENT);
         };
@@ -1634,6 +1680,53 @@ pub fn epoll_ctl_del(
     Ok(())
 }
 
+/// Detach all epoll watches bound to a specific `/dev/input/event0` open file
+/// description (`client_id`) when its final handle drops.
+///
+/// MUST be called strictly outside `Process` and `EVDEV_CLIENTS` locks.
+pub fn detach_watches_for_evdev_client(client_id: u64) {
+    if !has_active_watches() {
+        return;
+    }
+
+    let mut ids = [0u64; EPOLL_MAX_INSTANCES];
+    let mut n = 0usize;
+    {
+        let table = EPOLL_TABLE.read();
+        for &id in table.keys() {
+            if n < ids.len() {
+                ids[n] = id;
+                n += 1;
+            }
+        }
+    }
+
+    for &ep_id in &ids[..n] {
+        let Some(ep) = get_epoll_instance(ep_id) else {
+            continue;
+        };
+        loop {
+            let removed = {
+                let mut inner = ep.inner.lock();
+                if let Some(pos) = inner.watches.as_slice().iter().position(|w| {
+                    matches!(w.target, EpollTarget::Evdev { client_id: cid } if cid == client_id)
+                }) {
+                    inner.watches.remove(pos)
+                } else {
+                    None
+                }
+            };
+            let Some(w) = removed else {
+                break;
+            };
+            TOTAL_EPOLL_WATCHES.fetch_sub(1, Ordering::AcqRel);
+            let exclusive = (w.events & EPOLLEXCLUSIVE) != 0;
+            wait_key::unsubscribe_epoll(w.wait_key, ep_id, exclusive);
+            drop(w);
+        }
+    }
+}
+
 /// Detach all epoll watches registered by `owner_tgid` for `(wait_key, write_end)`
 /// once that process closes its last FD referencing that open file description
 /// (handles `dup` -> close original -> close dup, and isolates pipe read vs
@@ -1641,7 +1734,9 @@ pub fn epoll_ctl_del(
 ///
 /// MUST be called strictly outside `Process` lock.
 pub fn detach_watches_for_closed_fd(owner_tgid: ProcessId, wait_key: WaitKey, write_end: bool) {
-    if !has_active_watches() {
+    // Evdev clients share `WaitKey::Evdev(0)` across independent opens; their
+    // watches detach per open file description in `EvdevClientInner::drop`.
+    if matches!(wait_key, WaitKey::Evdev(_)) || !has_active_watches() {
         return;
     }
 

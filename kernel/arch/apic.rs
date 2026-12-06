@@ -50,7 +50,7 @@
 
 use core::hint::spin_loop;
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use x86_64::instructions::port::{Port, PortWriteOnly};
 
 // ============================================================================
@@ -283,9 +283,285 @@ const PIT_CHANNEL2_OUT_BIT: u8 = 1 << 5;
 /// Calibration window length in milliseconds
 const LAPIC_CALIBRATION_WINDOW_MS: u32 = 10;
 
+/// IA32_TSC_DEADLINE MSR (Intel SDM Vol. 3A §10.5.4.1).
+const IA32_TSC_DEADLINE_MSR: u32 = 0x6E0;
+
+/// Calibrated TSC ticks per millisecond (derived alongside LAPIC calibration).
+static TSC_TICKS_PER_MS: AtomicU64 = AtomicU64::new(0);
+/// Whether LAPIC TSC-deadline timer mode is active across CPUs.
+static TSC_DEADLINE_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Whether BSP switched from PIT IRQ0 to LAPIC TSC-deadline timer mode.
+static BSP_TSC_DEADLINE_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Total `NO_HZ_IDLE` tickless idle entries across all CPUs.
+static NOHZ_IDLE_ENTRIES: AtomicU64 = AtomicU64::new(0);
+/// Total skipped 1 ms ticks saved by `NO_HZ_IDLE`.
+static NOHZ_TICKS_SKIPPED: AtomicU64 = AtomicU64::new(0);
+/// Per-CPU monotonic TSC anchor of the last accounted millisecond tick.
+///
+/// Preserves exact fractional sub-millisecond remainder across early non-timer
+/// wakeups so high-frequency IPIs can never stall `TICK_COUNT` or cause slow drift.
+static PER_CPU_LAST_TICK_TSC: [AtomicU64; cpu_local::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; cpu_local::MAX_CPUS];
+/// Whether `cpu` is currently parked in tickless `NO_HZ_IDLE` (updated with `SeqCst`
+/// to pair with `rcu::IDLE_EQS_CPU_MASK` for BSP/AP Dekker wakeup closure).
+static PER_CPU_IN_TICKLESS: [AtomicBool; cpu_local::MAX_CPUS] =
+    [const { AtomicBool::new(false) }; cpu_local::MAX_CPUS];
+/// Per-CPU flag recording whether `start_lapic_timer()` actually enabled
+/// LAPIC TSC-deadline mode on that CPU (checked locally via CPUID on each AP).
+static PER_CPU_TSC_DEADLINE_ENABLED: [AtomicBool; cpu_local::MAX_CPUS] =
+    [const { AtomicBool::new(false) }; cpu_local::MAX_CPUS];
+
+/// Snapshot of LAPIC TSC-deadline and `NO_HZ_IDLE` runtime telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TscDeadlineStats {
+    pub supported: bool,
+    pub active: bool,
+    pub bsp_active: bool,
+    pub tsc_ticks_per_ms: u64,
+    pub nohz_idle_entries: u64,
+    pub nohz_ticks_skipped: u64,
+}
+
+#[inline]
+fn read_tsc_serialized() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let low: u32;
+        let high: u32;
+        core::arch::asm!(
+            "lfence",
+            "rdtsc",
+            out("eax") low,
+            out("edx") high,
+            options(nomem, nostack, preserves_flags)
+        );
+        ((high as u64) << 32) | (low as u64)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        0
+    }
+}
+
+/// Return whether the CPU advertises LAPIC TSC-deadline mode (`CPUID.01H:ECX[24]`).
+#[inline]
+pub fn tsc_deadline_supported() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::x86_64::__cpuid(0).eax >= 1
+            && (core::arch::x86_64::__cpuid(1).ecx & (1 << 24)) != 0
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Return whether LAPIC TSC-deadline mode is active.
+#[inline]
+pub fn tsc_deadline_active() -> bool {
+    TSC_DEADLINE_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Return whether the BSP uses LAPIC TSC-deadline mode (instead of legacy PIT IRQ0).
+#[inline]
+pub fn bsp_tsc_deadline_active() -> bool {
+    BSP_TSC_DEADLINE_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Return whether `cpu_id` receives vector 32 timer interrupts from LAPIC TSC-deadline.
+#[inline]
+pub fn cpu_uses_tsc_deadline(cpu_id: usize) -> bool {
+    cpu_id < cpu_local::MAX_CPUS && PER_CPU_TSC_DEADLINE_ENABLED[cpu_id].load(Ordering::Acquire)
+}
+
+/// Lock-free `SeqCst` query whether `cpu_id` is currently parked in tickless `NO_HZ_IDLE`.
+#[inline]
+pub fn is_cpu_in_tickless_idle(cpu_id: usize) -> bool {
+    cpu_id < cpu_local::MAX_CPUS && PER_CPU_IN_TICKLESS[cpu_id].load(Ordering::SeqCst)
+}
+
+/// Return calibrated TSC ticks per millisecond (0 if uncalibrated).
+#[inline]
+pub fn tsc_ticks_per_ms() -> u64 {
+    TSC_TICKS_PER_MS.load(Ordering::Acquire)
+}
+
+/// Return a snapshot of LAPIC TSC-deadline and `NO_HZ_IDLE` statistics.
+pub fn tsc_deadline_stats() -> TscDeadlineStats {
+    TscDeadlineStats {
+        supported: tsc_deadline_supported(),
+        active: tsc_deadline_active(),
+        bsp_active: bsp_tsc_deadline_active(),
+        tsc_ticks_per_ms: tsc_ticks_per_ms(),
+        nohz_idle_entries: NOHZ_IDLE_ENTRIES.load(Ordering::Acquire),
+        nohz_ticks_skipped: NOHZ_TICKS_SKIPPED.load(Ordering::Acquire),
+    }
+}
+
+/// Compute TSC cycles for `delta_ns` nanoseconds using calibrated `tsc_per_ms`.
+#[inline]
+pub const fn ns_to_tsc_cycles(delta_ns: u64, tsc_per_ms: u64) -> u64 {
+    if tsc_per_ms == 0 || delta_ns == 0 {
+        return 0;
+    }
+    let cycles = ((delta_ns as u128).saturating_mul(tsc_per_ms as u128)) / 1_000_000u128;
+    if cycles == 0 {
+        1
+    } else if cycles > u64::MAX as u128 {
+        u64::MAX
+    } else {
+        cycles as u64
+    }
+}
+
+/// Enter tickless `NO_HZ_IDLE` on `cpu` with local IRQs disabled right before `sti; hlt`.
+///
+/// Refuses entry if `now_tsc - PER_CPU_LAST_TICK_TSC[cpu] >= tsc_per_ms` so an
+/// overdue tick fires immediately even under continuous sub-millisecond IPIs.
+/// Otherwise programs `IA32_TSC_DEADLINE` relative to the monotonic anchor and
+/// publishes `PER_CPU_IN_TICKLESS[cpu] = true` with `SeqCst`.
+pub fn enter_tickless_idle(cpu: usize, delta_ns: u64) -> bool {
+    if cpu >= cpu_local::MAX_CPUS || !cpu_uses_tsc_deadline(cpu) {
+        return false;
+    }
+    let tsc_per_ms = TSC_TICKS_PER_MS.load(Ordering::Acquire);
+    if tsc_per_ms == 0 || delta_ns < 2_000_000 {
+        return false;
+    }
+    let delta_cycles = ns_to_tsc_cycles(delta_ns, tsc_per_ms);
+    if delta_cycles <= tsc_per_ms {
+        return false;
+    }
+    let now_tsc = read_tsc_serialized().max(1);
+    let mut last_tick = PER_CPU_LAST_TICK_TSC[cpu].load(Ordering::Acquire);
+    if last_tick == 0 {
+        last_tick = now_tsc;
+        PER_CPU_LAST_TICK_TSC[cpu].store(last_tick, Ordering::Release);
+    }
+    if now_tsc.wrapping_sub(last_tick) >= tsc_per_ms {
+        // A millisecond tick is already due: refuse tickless suppression and
+        // fire an immediate timer interrupt so `TICK_COUNT` and RCU never stall.
+        let immediate = now_tsc.wrapping_add(1);
+        unsafe {
+            wrmsr(
+                IA32_TSC_DEADLINE_MSR,
+                if immediate == 0 { 1 } else { immediate },
+            );
+        }
+        return false;
+    }
+    // Align deadline to monotonic tick anchor (`last_tick + delta_cycles > now_tsc`).
+    let target = last_tick.wrapping_add(delta_cycles);
+    PER_CPU_IN_TICKLESS[cpu].store(true, Ordering::SeqCst);
+    unsafe {
+        wrmsr(IA32_TSC_DEADLINE_MSR, if target == 0 { 1 } else { target });
+    }
+    // lint-fetch-add: allow (monotonic telemetry counter)
+    NOHZ_IDLE_ENTRIES.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// Exit tickless `NO_HZ_IDLE` on `cpu` after `hlt` returns (local IRQs masked).
+///
+/// If a non-timer IRQ (e.g., Reschedule IPI, keyboard) woke this CPU early before
+/// the programmed tickless deadline fired, advances `PER_CPU_LAST_TICK_TSC[cpu]`
+/// by whole elapsed milliseconds (preserving exact fractional remainder), re-arms
+/// the next 1 ms tick relative to `last_tick + tsc_per_ms`, and returns elapsed
+/// milliseconds for BSP `TICK_COUNT` catch-up. Returns `0` if the timer IRQ
+/// already handled wakeup.
+pub fn exit_tickless_idle(cpu: usize) -> u64 {
+    if cpu >= cpu_local::MAX_CPUS {
+        return 0;
+    }
+    if !PER_CPU_IN_TICKLESS[cpu].swap(false, Ordering::SeqCst) {
+        // Timer IRQ already exited tickless idle, advanced anchor, and re-armed 1 ms.
+        return 0;
+    }
+    let tsc_per_ms = TSC_TICKS_PER_MS.load(Ordering::Acquire);
+    let now_tsc = read_tsc_serialized().max(1);
+    let mut last_tick = PER_CPU_LAST_TICK_TSC[cpu].load(Ordering::Acquire);
+    let mut elapsed_ms = 0u64;
+    if tsc_per_ms > 0 {
+        if last_tick == 0 {
+            last_tick = now_tsc;
+            PER_CPU_LAST_TICK_TSC[cpu].store(last_tick, Ordering::Release);
+        } else {
+            let whole_ms = now_tsc.wrapping_sub(last_tick) / tsc_per_ms;
+            if whole_ms > 0 {
+                last_tick = last_tick.wrapping_add(whole_ms.wrapping_mul(tsc_per_ms));
+                PER_CPU_LAST_TICK_TSC[cpu].store(last_tick, Ordering::Release);
+                elapsed_ms = whole_ms;
+                if whole_ms > 1 {
+                    // lint-fetch-add: allow (monotonic telemetry counter)
+                    NOHZ_TICKS_SKIPPED.fetch_add(whole_ms - 1, Ordering::Relaxed);
+                }
+            }
+        }
+        if cpu_uses_tsc_deadline(cpu) {
+            // Re-arm relative to monotonic `last_tick + tsc_per_ms` so sub-ms
+            // wakeups never discard fractional elapsed time.
+            let target = last_tick.wrapping_add(tsc_per_ms);
+            unsafe {
+                wrmsr(IA32_TSC_DEADLINE_MSR, if target == 0 { 1 } else { target });
+            }
+        }
+    }
+    elapsed_ms
+}
+
+/// Handle a LAPIC TSC-deadline timer interrupt on `cpu`: exits tickless idle if
+/// active, computes exact elapsed ticks (>= 1) from `PER_CPU_LAST_TICK_TSC[cpu]`,
+/// preserves fractional remainder, and re-arms the next 1 ms deadline.
+#[inline]
+pub fn on_tsc_deadline_timer_irq(cpu: usize) -> u64 {
+    let tsc_per_ms = TSC_TICKS_PER_MS.load(Ordering::Acquire);
+    let now_tsc = read_tsc_serialized().max(1);
+    let mut delta_ticks = 1u64;
+    let mut next_target = now_tsc.wrapping_add(tsc_per_ms.max(1));
+
+    if cpu < cpu_local::MAX_CPUS {
+        let was_tickless = PER_CPU_IN_TICKLESS[cpu].swap(false, Ordering::SeqCst);
+        if tsc_per_ms > 0 {
+            let last_tick = PER_CPU_LAST_TICK_TSC[cpu].load(Ordering::Acquire);
+            if last_tick != 0 {
+                let whole_ms = now_tsc.wrapping_sub(last_tick) / tsc_per_ms;
+                if whole_ms >= 1 {
+                    let new_last = last_tick.wrapping_add(whole_ms.wrapping_mul(tsc_per_ms));
+                    PER_CPU_LAST_TICK_TSC[cpu].store(new_last, Ordering::Release);
+                    delta_ticks = whole_ms;
+                    if was_tickless && whole_ms > 1 {
+                        // lint-fetch-add: allow (monotonic telemetry counter)
+                        NOHZ_TICKS_SKIPPED.fetch_add(whole_ms - 1, Ordering::Relaxed);
+                    }
+                    next_target = new_last.wrapping_add(tsc_per_ms);
+                } else {
+                    PER_CPU_LAST_TICK_TSC[cpu].store(now_tsc, Ordering::Release);
+                    next_target = now_tsc.wrapping_add(tsc_per_ms);
+                }
+            } else {
+                PER_CPU_LAST_TICK_TSC[cpu].store(now_tsc, Ordering::Release);
+                next_target = now_tsc.wrapping_add(tsc_per_ms);
+            }
+        }
+    }
+    if tsc_per_ms > 0 {
+        unsafe {
+            wrmsr(
+                IA32_TSC_DEADLINE_MSR,
+                if next_target == 0 { 1 } else { next_target },
+            );
+        }
+    }
+    delta_ticks
+}
+
 /// Establish the BSP's nominal millisecond tick independently of firmware.
-/// Channel 0 continues to use IRQ0 -> PIC -> BSP LINT0 (ExtINT); the BSP's
-/// LAPIC timer stays masked, so each IRQ advances the global clock only once.
+///
+/// When LAPIC TSC-deadline mode is supported and calibrated (`CPUID.01H:ECX[24]`),
+/// masks legacy 8259 PIC IRQ0 and switches the BSP to LAPIC TSC-deadline mode
+/// (enabling tickless `NO_HZ_IDLE`). Otherwise programs PIT channel 0 at 1000 Hz
+/// via IRQ0 -> PIC -> BSP LINT0 (ExtINT) with BSP `LVT_TIMER` masked.
 ///
 /// # Safety
 /// Call once on the BSP during boot, before AP startup and enabling interrupts.
@@ -295,6 +571,28 @@ pub unsafe fn init_bsp_tick() {
         !x86_64::instructions::interrupts::are_enabled(),
         "init_bsp_tick: interrupts must be disabled"
     );
+    if tsc_deadline_active() && tsc_deadline_supported() {
+        // Quiesce PIT channel 0 (mode 0 one-shot, count 0) and mask 8259 PIC
+        // IRQ0 (bit 0 of port 0x21) so legacy PIT no longer toggles or wakes BSP,
+        // preserving IRQ1 (keyboard) and IRQ4 (COM1).
+        let mut command = PortWriteOnly::<u8>::new(PIT_COMMAND_PORT);
+        let mut channel0 = PortWriteOnly::<u8>::new(PIT_CHANNEL0_DATA_PORT);
+        command.write(0x30);
+        channel0.write(0);
+        channel0.write(0);
+
+        let mut pic1_data = Port::<u8>::new(0x21);
+        let mask = pic1_data.read();
+        pic1_data.write(mask | 0x01);
+        BSP_TSC_DEADLINE_ACTIVE.store(true, Ordering::Release);
+        start_lapic_timer();
+        klog_always!(
+            "[BSP-TIMER] LAPIC TSC-deadline active (tsc_per_ms={}, NO_HZ_IDLE enabled)",
+            tsc_ticks_per_ms()
+        );
+        return;
+    }
+
     let mut command = PortWriteOnly::<u8>::new(PIT_COMMAND_PORT);
     let mut channel0 = PortWriteOnly::<u8>::new(PIT_CHANNEL0_DATA_PORT);
     // Channel 0, low byte then high byte, mode 3 periodic, binary counter.
@@ -555,23 +853,54 @@ pub unsafe fn calibrate_lapic_timer() -> Result<u32, &'static str> {
     }
 
     // HPET: Prefer HPET-based calibration for higher precision
-    if let Some(result) = calibrate_with_hpet() {
-        return Ok(result);
+    let res = if let Some(result) = calibrate_with_hpet() {
+        Ok(result)
+    } else {
+        // Fallback to PIT-based calibration
+        calibrate_with_pit()
+    };
+
+    if res.is_ok() && tsc_deadline_supported() && TSC_TICKS_PER_MS.load(Ordering::Acquire) >= 1_000
+    {
+        TSC_DEADLINE_ACTIVE.store(true, Ordering::Release);
+        klog_always!(
+            "[APIC] TSC-deadline mode enabled (CPUID.01H:ECX[24]=1, tsc_per_ms={})",
+            TSC_TICKS_PER_MS.load(Ordering::Acquire)
+        );
     }
 
-    // Fallback to PIT-based calibration
-    calibrate_with_pit()
+    res
 }
 
-/// HPET: Calibrate LAPIC timer using HPET as the reference clock.
+#[inline]
+fn hpet_elapsed_ticks(now: u64, start: u64, counter_64bit: bool) -> u64 {
+    if counter_64bit {
+        now.wrapping_sub(start)
+    } else {
+        (now as u32).wrapping_sub(start as u32) as u64
+    }
+}
+
+#[inline]
+fn median3(mut a: u64, mut b: u64, mut c: u64) -> u64 {
+    if a > b {
+        core::mem::swap(&mut a, &mut b);
+    }
+    if b > c {
+        core::mem::swap(&mut b, &mut c);
+    }
+    if a > b {
+        core::mem::swap(&mut a, &mut b);
+    }
+    b
+}
+
+/// HPET: Calibrate LAPIC timer and TSC frequency using HPET as the reference clock.
 ///
-/// HPET typically runs at ~14.318 MHz (compared to PIT's ~1.193 MHz),
-/// providing more accurate calibration results.
-///
-/// # Returns
-///
-/// - `Some(init_count)` on successful calibration
-/// - `None` if HPET is not available or calibration fails
+/// Computes ticks/ms from the ACTUAL elapsed HPET counter delta (respecting
+/// 32-bit vs 64-bit HPET wrap) across 3 bracketed trials and takes the median,
+/// preventing host vCPU preemption skew from miscalibrating `TSC_TICKS_PER_MS`
+/// or `LAPIC_TIMER_INIT_COUNT`.
 ///
 /// # Safety
 ///
@@ -579,49 +908,77 @@ pub unsafe fn calibrate_lapic_timer() -> Result<u32, &'static str> {
 unsafe fn calibrate_with_hpet() -> Option<u32> {
     use crate::hpet;
 
-    // Check if HPET is initialized
     let info = hpet::info()?;
+    if info.frequency_hz == 0 {
+        return None;
+    }
 
-    // Calculate the number of HPET ticks for the calibration window
     let window_ms = LAPIC_CALIBRATION_WINDOW_MS as u64;
     let window_ticks = info.frequency_hz.saturating_mul(window_ms) / 1000;
     if window_ticks == 0 {
         return None;
     }
 
-    // Configure LAPIC timer in masked one-shot mode
     lapic_write(
         lapic::LVT_TIMER,
         LAPIC_TIMER_VECTOR | lvt_bits::TIMER_ONESHOT | lvt_bits::MASKED,
     );
     lapic_write(lapic::TIMER_DIVIDE, timer_divide::DIV_16);
 
-    // Start LAPIC countdown
-    let hpet_start = hpet::read_main_counter()?;
-    lapic_write(lapic::TIMER_INIT, u32::MAX);
-
-    // Wait for HPET window to elapse
     const MAX_HPET_POLLS: u64 = 200_000_000;
-    let mut polls: u64 = 0;
-    loop {
-        let hpet_now = hpet::read_main_counter()?;
-        if hpet_now.wrapping_sub(hpet_start) >= window_ticks {
-            break;
+    const TRIALS: usize = 3;
+    let mut tsc_samples = [0u64; TRIALS];
+    let mut lapic_samples = [0u64; TRIALS];
+    let mut valid = 0usize;
+
+    for _ in 0..TRIALS {
+        let tsc_s0 = read_tsc_serialized();
+        let hpet_start = hpet::read_main_counter()?;
+        let tsc_s1 = read_tsc_serialized();
+        let tsc_start = tsc_s0.wrapping_add(tsc_s1.wrapping_sub(tsc_s0) / 2);
+        lapic_write(lapic::TIMER_INIT, u32::MAX);
+
+        let mut polls: u64 = 0;
+        loop {
+            let hpet_now = hpet::read_main_counter()?;
+            if hpet_elapsed_ticks(hpet_now, hpet_start, info.counter_64bit) >= window_ticks {
+                break;
+            }
+            polls = polls.wrapping_add(1);
+            if polls >= MAX_HPET_POLLS {
+                lapic_write(lapic::TIMER_INIT, 0);
+                klog!(Warn, "[APIC] calibrate_with_hpet: HPET wait timeout");
+                return None;
+            }
+            spin_loop();
         }
-        polls = polls.wrapping_add(1);
-        if polls >= MAX_HPET_POLLS {
-            lapic_write(lapic::TIMER_INIT, 0);
-            klog!(Warn, "[APIC] calibrate_with_hpet: HPET wait timeout");
-            return None;
+
+        let tsc_e0 = read_tsc_serialized();
+        let lapic_cur = lapic_read(lapic::TIMER_CURRENT);
+        let hpet_end = hpet::read_main_counter()?;
+        let tsc_e1 = read_tsc_serialized();
+        lapic_write(lapic::TIMER_INIT, 0);
+
+        let actual_hpet = hpet_elapsed_ticks(hpet_end, hpet_start, info.counter_64bit);
+        let lapic_delta = (u32::MAX - lapic_cur) as u64;
+        if actual_hpet == 0 || lapic_delta == 0 {
+            continue;
         }
-        spin_loop();
+        let tsc_end = tsc_e0.wrapping_add(tsc_e1.wrapping_sub(tsc_e0) / 2);
+        let tsc_delta = tsc_end.wrapping_sub(tsc_start);
+        let denom = (actual_hpet as u128).saturating_mul(1_000u128);
+        let half = denom / 2;
+        let tsc_per_ms =
+            ((tsc_delta as u128).saturating_mul(info.frequency_hz as u128) + half) / denom;
+        let lapic_per_ms =
+            ((lapic_delta as u128).saturating_mul(info.frequency_hz as u128) + half) / denom;
+
+        tsc_samples[valid] = tsc_per_ms.min(u64::MAX as u128) as u64;
+        lapic_samples[valid] = lapic_per_ms.min(u32::MAX as u128) as u64;
+        valid += 1;
     }
 
-    // Read LAPIC timer and stop it
-    let elapsed = u32::MAX - lapic_read(lapic::TIMER_CURRENT);
-    lapic_write(lapic::TIMER_INIT, 0);
-
-    if elapsed == 0 {
+    if valid == 0 {
         klog!(
             Warn,
             "[APIC] calibrate_with_hpet: LAPIC timer did not decrement"
@@ -629,10 +986,20 @@ unsafe fn calibrate_with_hpet() -> Option<u32> {
         return None;
     }
 
-    // Calculate ticks per millisecond with rounding
-    let per_ms = ((elapsed as u64) + (window_ms / 2)) / window_ms;
-    let calibrated = per_ms.min(u32::MAX as u64) as u32;
+    let (tsc_per_ms, lapic_per_ms) = if valid == 3 {
+        (
+            median3(tsc_samples[0], tsc_samples[1], tsc_samples[2]),
+            median3(lapic_samples[0], lapic_samples[1], lapic_samples[2]),
+        )
+    } else {
+        (tsc_samples[0], lapic_samples[0])
+    };
 
+    if tsc_per_ms >= 1_000 {
+        TSC_TICKS_PER_MS.store(tsc_per_ms, Ordering::Release);
+    }
+
+    let calibrated = lapic_per_ms.min(u32::MAX as u64) as u32;
     if calibrated == 0 {
         klog!(
             Warn,
@@ -643,19 +1010,18 @@ unsafe fn calibrate_with_hpet() -> Option<u32> {
 
     LAPIC_TIMER_INIT_COUNT.store(calibrated, Ordering::Relaxed);
     klog_always!(
-        "[APIC] LAPIC timer calibrated via HPET: {} ticks in {} ms -> init_count={} (div=16, ~1kHz)",
-        elapsed,
-        window_ms,
-        calibrated
+        "[APIC] LAPIC timer calibrated via HPET ({} samples): init_count={} tsc_per_ms={} (div=16, ~1kHz)",
+        valid,
+        calibrated,
+        tsc_per_ms
     );
     Some(calibrated)
 }
 
-/// Calibrate LAPIC timer using PIT channel 2 as the reference clock.
+/// Calibrate LAPIC timer and TSC using PIT channel 2 as the reference clock.
 ///
-/// Programs PIT channel 2 as a one-shot gate timer (using port 0x61 to toggle
-/// the gate) for a fixed window, measures the LAPIC timer decrement over that
-/// period, and derives an initial count that yields ~1kHz ticks.
+/// Runs 3 trials and selects the minimum elapsed counts so host vCPU preemption
+/// (which can only inflate measured counts over a fixed PIT gate window) is rejected.
 ///
 /// # Safety
 ///
@@ -666,57 +1032,61 @@ unsafe fn calibrate_with_pit() -> Result<u32, &'static str> {
     let mut pit_gate = Port::<u8>::new(PIT_CHANNEL2_GATE_PORT);
 
     let saved_gate = pit_gate.read();
-    // Hold gate low and disconnect speaker to avoid audible clicks.
-    pit_gate.write(saved_gate & !(PIT_CHANNEL2_GATE_BIT | PIT_CHANNEL2_SPEAKER_BIT));
-
-    // Calculate PIT reload value for the calibration window
-    let pit_reload = ((PIT_FREQUENCY_HZ as u64 * LAPIC_CALIBRATION_WINDOW_MS as u64) + 500) / 1000;
+    let pit_window_ms = LAPIC_CALIBRATION_WINDOW_MS as u64;
+    let pit_reload = ((PIT_FREQUENCY_HZ as u64 * pit_window_ms) + 500) / 1000;
     if pit_reload == 0 || pit_reload > u16::MAX as u64 {
         klog!(
             Warn,
             "[APIC] calibrate_lapic_timer: invalid PIT reload value {}",
             pit_reload
         );
-        pit_gate.write(saved_gate);
         return Err("invalid pit reload");
     }
 
-    // Channel 2, lobyte/hibyte, mode 0 (one-shot), binary.
-    pit_cmd.write(0b1011_0000);
-    pit_ch2.write(pit_reload as u8);
-    pit_ch2.write((pit_reload >> 8) as u8);
-
-    // Prepare LAPIC timer in masked one-shot mode to avoid spurious IRQs.
     lapic_write(
         lapic::LVT_TIMER,
         LAPIC_TIMER_VECTOR | lvt_bits::TIMER_ONESHOT | lvt_bits::MASKED,
     );
     lapic_write(lapic::TIMER_DIVIDE, timer_divide::DIV_16);
 
-    // Start PIT window and LAPIC countdown close together.
-    pit_gate.write((saved_gate & !PIT_CHANNEL2_SPEAKER_BIT) | PIT_CHANNEL2_GATE_BIT);
-    lapic_write(lapic::TIMER_INIT, u32::MAX);
-
-    // Wait for PIT terminal count signaled via OUT bit.
-    let mut polls: u32 = 0;
     const MAX_PIT_POLLS: u32 = 50_000_000;
-    while pit_gate.read() & PIT_CHANNEL2_OUT_BIT == 0 {
-        polls = polls.wrapping_add(1);
-        if polls >= MAX_PIT_POLLS {
-            pit_gate.write(saved_gate);
-            lapic_write(lapic::TIMER_INIT, 0);
-            klog!(Warn, "[APIC] calibrate_lapic_timer: PIT wait timeout");
-            return Err("pit timeout");
-        }
-        spin_loop();
-    }
+    const TRIALS: usize = 3;
+    let mut min_elapsed = u64::MAX;
+    let mut min_tsc_delta = u64::MAX;
 
-    let elapsed = u32::MAX - lapic_read(lapic::TIMER_CURRENT);
-    // Stop LAPIC timer and restore speaker port state.
-    lapic_write(lapic::TIMER_INIT, 0);
+    for _ in 0..TRIALS {
+        pit_gate.write(saved_gate & !(PIT_CHANNEL2_GATE_BIT | PIT_CHANNEL2_SPEAKER_BIT));
+        pit_cmd.write(0b1011_0000);
+        pit_ch2.write(pit_reload as u8);
+        pit_ch2.write((pit_reload >> 8) as u8);
+
+        pit_gate.write((saved_gate & !PIT_CHANNEL2_SPEAKER_BIT) | PIT_CHANNEL2_GATE_BIT);
+        let tsc_start = read_tsc_serialized();
+        lapic_write(lapic::TIMER_INIT, u32::MAX);
+
+        let mut polls: u32 = 0;
+        while pit_gate.read() & PIT_CHANNEL2_OUT_BIT == 0 {
+            polls = polls.wrapping_add(1);
+            if polls >= MAX_PIT_POLLS {
+                pit_gate.write(saved_gate);
+                lapic_write(lapic::TIMER_INIT, 0);
+                klog!(Warn, "[APIC] calibrate_lapic_timer: PIT wait timeout");
+                return Err("pit timeout");
+            }
+            spin_loop();
+        }
+
+        let tsc_end = read_tsc_serialized();
+        let elapsed = (u32::MAX - lapic_read(lapic::TIMER_CURRENT)) as u64;
+        lapic_write(lapic::TIMER_INIT, 0);
+        if elapsed > 0 {
+            min_elapsed = min_elapsed.min(elapsed);
+            min_tsc_delta = min_tsc_delta.min(tsc_end.wrapping_sub(tsc_start));
+        }
+    }
     pit_gate.write(saved_gate);
 
-    if elapsed == 0 {
+    if min_elapsed == u64::MAX {
         klog!(
             Warn,
             "[APIC] calibrate_lapic_timer: LAPIC timer did not decrement"
@@ -724,9 +1094,12 @@ unsafe fn calibrate_with_pit() -> Result<u32, &'static str> {
         return Err("lapic timer not running");
     }
 
-    // Calculate ticks per millisecond and round
-    let per_ms = ((elapsed as u64) + (LAPIC_CALIBRATION_WINDOW_MS as u64 / 2))
-        / LAPIC_CALIBRATION_WINDOW_MS as u64;
+    let tsc_per_ms = (min_tsc_delta + (pit_window_ms / 2)) / pit_window_ms;
+    if tsc_per_ms >= 1_000 {
+        TSC_TICKS_PER_MS.store(tsc_per_ms, Ordering::Release);
+    }
+
+    let per_ms = (min_elapsed + (pit_window_ms / 2)) / pit_window_ms;
     let calibrated = per_ms.min(u32::MAX as u64) as u32;
 
     if calibrated == 0 {
@@ -739,10 +1112,11 @@ unsafe fn calibrate_with_pit() -> Result<u32, &'static str> {
 
     LAPIC_TIMER_INIT_COUNT.store(calibrated, Ordering::Relaxed);
     klog_always!(
-        "[APIC] LAPIC timer calibrated: {} ticks in {} ms -> init_count={} (div=16, ~1kHz)",
-        elapsed,
+        "[APIC] LAPIC timer calibrated via PIT: {} ticks in {} ms -> init_count={} tsc_per_ms={} (div=16, ~1kHz)",
+        min_elapsed,
         LAPIC_CALIBRATION_WINDOW_MS,
-        calibrated
+        calibrated,
+        tsc_per_ms
     );
     Ok(calibrated)
 }
@@ -759,6 +1133,35 @@ unsafe fn calibrate_with_pit() -> Result<u32, &'static str> {
 /// - IDT entry for vector 32 must be configured
 /// - Should be called after LAPIC initialization
 pub unsafe fn start_lapic_timer() {
+    let cpu = cpu_local::current_cpu_id();
+    // Verify `CPUID.01H:ECX[24]` locally on every CPU (including APs) before
+    // programming `IA32_TSC_DEADLINE`.
+    if tsc_deadline_active() && tsc_deadline_supported() {
+        let tsc_per_ms = TSC_TICKS_PER_MS.load(Ordering::Acquire);
+        if tsc_per_ms > 0 {
+            lapic_write(
+                lapic::LVT_TIMER,
+                LAPIC_TIMER_VECTOR | lvt_bits::TIMER_TSC_DEADLINE,
+            );
+            // Intel SDM Vol. 3A §10.5.4.1: serialize LVT mode transition before WRMSR(IA32_TSC_DEADLINE).
+            core::arch::asm!("mfence", options(nostack, preserves_flags));
+            let now_tsc = read_tsc_serialized().max(1);
+            if cpu < cpu_local::MAX_CPUS {
+                PER_CPU_LAST_TICK_TSC[cpu].store(now_tsc, Ordering::Release);
+                PER_CPU_IN_TICKLESS[cpu].store(false, Ordering::SeqCst);
+                PER_CPU_TSC_DEADLINE_ENABLED[cpu].store(true, Ordering::Release);
+            }
+            let target = now_tsc.wrapping_add(tsc_per_ms);
+            wrmsr(IA32_TSC_DEADLINE_MSR, if target == 0 { 1 } else { target });
+            return;
+        }
+    }
+
+    if cpu < cpu_local::MAX_CPUS {
+        PER_CPU_IN_TICKLESS[cpu].store(false, Ordering::SeqCst);
+        PER_CPU_TSC_DEADLINE_ENABLED[cpu].store(false, Ordering::Release);
+    }
+
     let initial_count = LAPIC_TIMER_INIT_COUNT.load(Ordering::Relaxed).max(1); // Ensure non-zero to actually start the timer
 
     // Set divider to 16 for reasonable count range
@@ -776,12 +1179,20 @@ pub unsafe fn start_lapic_timer() {
 
 /// Stop the LAPIC timer.
 ///
-/// Masks the timer interrupt and clears the initial count.
+/// Masks the timer interrupt and clears the initial count / TSC deadline.
 ///
 /// # Safety
 ///
 /// LAPIC must be enabled.
 pub unsafe fn stop_lapic_timer() {
+    let cpu = cpu_local::current_cpu_id();
+    if cpu_uses_tsc_deadline(cpu) {
+        wrmsr(IA32_TSC_DEADLINE_MSR, 0);
+        if cpu < cpu_local::MAX_CPUS {
+            PER_CPU_IN_TICKLESS[cpu].store(false, Ordering::SeqCst);
+            PER_CPU_TSC_DEADLINE_ENABLED[cpu].store(false, Ordering::Release);
+        }
+    }
     // Mask the timer
     lapic_write(lapic::LVT_TIMER, lvt_bits::MASKED);
     // Clear initial count to stop
@@ -794,9 +1205,15 @@ pub unsafe fn stop_lapic_timer() {
 ///
 /// LAPIC must be mapped.
 pub unsafe fn lapic_timer_running() -> bool {
+    const TIMER_MODE_MASK: u32 = 0b11 << 17;
     let lvt = lapic_read(lapic::LVT_TIMER);
-    // Timer is running if not masked and has non-zero count
-    (lvt & lvt_bits::MASKED) == 0 && lapic_read(lapic::TIMER_CURRENT) > 0
+    if (lvt & lvt_bits::MASKED) != 0 {
+        return false;
+    }
+    if (lvt & TIMER_MODE_MASK) == lvt_bits::TIMER_TSC_DEADLINE {
+        return rdmsr(IA32_TSC_DEADLINE_MSR) != 0;
+    }
+    lapic_read(lapic::TIMER_CURRENT) > 0
 }
 
 /// Check if LAPIC is enabled in hardware
@@ -1487,5 +1904,23 @@ mod tests {
         assert_eq!(decode_lapic_id(15, true), 15);
         assert_eq!(decode_lapic_id(0x0F00_0000, true), 0x0F00_0000);
         assert_eq!(decode_lapic_id(0xFFFF_FFFF, true), 0xFFFF_FFFF);
+    }
+
+    #[test]
+    fn tsc_deadline_ns_to_cycles_conversion() {
+        // 3 GHz CPU => 3_000_000 TSC cycles per millisecond
+        assert_eq!(ns_to_tsc_cycles(1_000_000, 3_000_000), 3_000_000);
+        assert_eq!(ns_to_tsc_cycles(32_000_000, 3_000_000), 96_000_000);
+        assert_eq!(ns_to_tsc_cycles(500_000, 3_000_000), 1_500_000);
+        assert_eq!(ns_to_tsc_cycles(1, 3_000_000), 3);
+        assert_eq!(ns_to_tsc_cycles(1, 100), 1); // non-zero floor
+        assert_eq!(ns_to_tsc_cycles(0, 3_000_000), 0);
+        assert_eq!(ns_to_tsc_cycles(1_000_000, 0), 0);
+
+        // 32-bit HPET wrap and 3-sample median helper
+        assert_eq!(hpet_elapsed_ticks(10, 0xFFFF_FFF6, false), 20);
+        assert_eq!(hpet_elapsed_ticks(10, u64::MAX - 9, true), 20);
+        assert_eq!(median3(300, 100, 200), 200);
+        assert_eq!(median3(50, 900, 55), 55);
     }
 }

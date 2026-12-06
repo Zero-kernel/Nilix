@@ -471,6 +471,27 @@ impl PerCpuDeadlineTracker {
         }
         fired || self.overflow.load(AtomicOrdering::Acquire)
     }
+
+    /// Return the earliest pending non-zero deadline on this CPU, `Some(0)` if
+    /// overflow fallback is active (caller must wake on next 1 ms tick), or
+    /// `None` if no sleep deadlines are tracked.
+    #[inline]
+    pub fn earliest(&self) -> Option<u64> {
+        if self.overflow.load(AtomicOrdering::Acquire) {
+            return Some(0);
+        }
+        let mut min_deadline: Option<u64> = None;
+        for slot in &self.slots {
+            let v = slot.load(AtomicOrdering::Acquire);
+            if v != 0 {
+                min_deadline = Some(match min_deadline {
+                    Some(cur) => cur.min(v),
+                    None => v,
+                });
+            }
+        }
+        min_deadline
+    }
 }
 
 impl Default for PerCpuDeadlineTracker {

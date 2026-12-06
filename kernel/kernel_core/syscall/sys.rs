@@ -958,8 +958,10 @@ pub(super) fn sys_reboot(magic: u32, magic2: u32, cmd: u32, _arg: usize) -> Sysc
             super::invoke_vfs_shutdown_sync();
             #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
             {
+                super::invoke_power_reboot();
                 drivers::vga_buffer::flush_serial_for_shutdown();
                 unsafe {
+                    core::arch::asm!("cli", options(nostack, nomem));
                     core::arch::asm!("mov al, 0xFE", "out 0x64, al", options(nostack, nomem));
                     core::arch::asm!("cli");
                     #[repr(C, packed)]
@@ -981,8 +983,10 @@ pub(super) fn sys_reboot(magic: u32, magic2: u32, cmd: u32, _arg: usize) -> Sysc
             super::invoke_vfs_shutdown_sync();
             #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
             {
+                super::invoke_power_off();
                 drivers::vga_buffer::flush_serial_for_shutdown();
                 unsafe {
+                    core::arch::asm!("cli", options(nostack, nomem));
                     core::arch::asm!(
                         "mov dx, 0x604",
                         "mov ax, 0x2000",

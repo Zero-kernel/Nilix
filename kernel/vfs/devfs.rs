@@ -43,7 +43,7 @@ impl DevFs {
         // reach DRIVER_OK. Later publication uses insert_unique_reserved and is
         // therefore allocator-independent.
         devices
-            .try_reserve_exact(11 + block::MAX_BLOCK_DEVICES)
+            .try_reserve_exact(12 + block::MAX_BLOCK_DEVICES)
             .expect("devfs: boot block-node slot reservation OOM");
 
         let null_inode = Arc::new(NullDevInode::new(fs_id));
@@ -112,6 +112,24 @@ impl DevFs {
         devices
             .try_insert("fuse".into(), fuse_inode)
             .expect("devfs: boot /dev/fuse registration OOM");
+
+        let mut input_entries: FallibleOrderedMap<String, Arc<dyn Inode>> =
+            FallibleOrderedMap::new();
+        input_entries
+            .try_reserve_exact(1)
+            .expect("devfs: boot /dev/input slot reservation OOM");
+        let evdev_inode = Arc::new(EvdevDevInode::new(fs_id));
+        input_entries
+            .try_insert("event0".into(), evdev_inode)
+            .expect("devfs: boot /dev/input/event0 registration OOM");
+        let input_dir_inode = Arc::new(DevDirInode {
+            fs_id,
+            ino: 14,
+            entries: RwLock::new(input_entries),
+        });
+        devices
+            .try_insert("input".into(), input_dir_inode)
+            .expect("devfs: boot /dev/input registration OOM");
 
         let root = Arc::new(DevDirInode {
             fs_id,
@@ -1061,6 +1079,80 @@ pub(crate) fn is_loop_control_inode(inode: &dyn Inode) -> bool {
 /// True if `inode` is the `/dev/fuse` character device.
 pub(crate) fn is_fuse_dev_inode(inode: &dyn Inode) -> bool {
     inode.as_any().is::<FuseDevInode>()
+}
+
+/// `/dev/input/event0` (13:64) Linux `evdev` keyboard input character device inode.
+struct EvdevDevInode {
+    fs_id: u64,
+    ino: u64,
+}
+
+impl EvdevDevInode {
+    fn new(fs_id: u64) -> Self {
+        Self { fs_id, ino: 15 }
+    }
+}
+
+impl Inode for EvdevDevInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::char_device(0o660),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: make_dev(
+                kernel_core::evdev::INPUT_DEV_MAJOR,
+                kernel_core::evdev::EVDEV_DEV_MINOR_BASE,
+            ),
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_path() {
+            let inode: Arc<dyn Inode> = self;
+            return Ok(prepared.finalize(inode, flags, false));
+        }
+        let endpoint = kernel_core::evdev::EvdevEndpoint::open_new()
+            .map_err(crate::devpts::syscall_to_fs_error)?;
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize_evdev(inode, flags, endpoint))
+    }
+
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Err(FsError::Io)
+    }
+
+    fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::Io)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
 }
 
 /// Empty mountpoint directory inode inside `devfs` (e.g. `/dev/pts`).

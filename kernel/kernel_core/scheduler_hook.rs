@@ -594,9 +594,10 @@ fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<Re
     // Drain deferred per-cgroup port uncharges in process context.
     net::socket_table().drain_deferred_port_uncharges();
 
-    // Drain deferred stdin wakes from keyboard/serial IRQ.
+    // Drain deferred stdin and evdev wakes from keyboard/serial IRQ.
     if run_all || (claimed_bits & (DEFERRED_BIT_STDIN_WAKES | DEFERRED_BIT_PERIODIC_TICK)) != 0 {
         crate::syscall::drain_deferred_stdin_wakes();
+        crate::evdev::drain_deferred_evdev_wakes();
     }
 
     // Reap empty socket wait-queue BTreeMap nodes.

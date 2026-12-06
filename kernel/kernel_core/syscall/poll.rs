@@ -66,6 +66,10 @@ pub(super) enum FdKind {
     FuseDev {
         conn_id: u64,
     },
+    /// A `/dev/input/event0` fd (Copy-only client ID).
+    Evdev {
+        client_id: u64,
+    },
     /// A live epoll fd (cap validated under the Process lock).
     Epoll {
         epoll_id: u64,
@@ -116,6 +120,7 @@ impl FdKind {
             Self::PacketSocket { packet_id, .. } => Some(WaitKey::PacketSocket(*packet_id)),
             Self::TunTap { dev_id, .. } => (*dev_id != 0).then_some(WaitKey::TunTap(*dev_id)),
             Self::FuseDev { conn_id } => Some(WaitKey::FuseDev(*conn_id)),
+            Self::Evdev { .. } => Some(WaitKey::Evdev(0)),
             Self::Epoll { epoll_id } => Some(WaitKey::Epoll(*epoll_id)),
             Self::EventFd { eventfd_id } => Some(WaitKey::EventFd(*eventfd_id)),
             Self::TimerFd { timerfd_id } => Some(WaitKey::TimerFd(*timerfd_id)),
@@ -242,6 +247,7 @@ pub(super) fn poll_classify_ops(
             ifindex,
         },
         crate::poll::PollArm::FuseDev { conn_id } => FdKind::FuseDev { conn_id },
+        crate::poll::PollArm::Evdev { client_id } => FdKind::Evdev { client_id },
         crate::poll::PollArm::Pty { pty_gen, is_master } => FdKind::Pty { pty_gen, is_master },
         crate::poll::PollArm::Epoll { cap_id, epoll_id } => {
             match process.capability_lookup(cap_id) {
@@ -447,6 +453,7 @@ pub(super) fn poll_probe(kind: &FdKind) -> i16 {
         FdKind::FuseDev { conn_id } => {
             status_to_bits(&crate::fuse_channel::poll_fuse_dev(*conn_id))
         }
+        FdKind::Evdev { client_id } => status_to_bits(&crate::evdev::poll_evdev_client(*client_id)),
         FdKind::Pty { pty_gen, is_master } => {
             status_to_bits(&crate::pty::poll_status_by_generation(*pty_gen, *is_master))
         }

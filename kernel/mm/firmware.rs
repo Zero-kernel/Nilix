@@ -183,3 +183,72 @@ pub fn read_firmware_bytes(phys: u64, len: usize) -> Option<&'static [u8]> {
     // SAFETY: the range is initialized and never written again.
     Some(unsafe { core::slice::from_raw_parts(dst, len) })
 }
+
+/// Copy `dst.len()` bytes of firmware memory at physical `phys` into caller-owned
+/// `dst` WITHOUT consuming the permanent 64 KiB `ARENA`.
+///
+/// Used for large transient ACPI tables (such as DSDT AML) that are parsed once
+/// and dropped immediately so they never starve subsequent MADT/HPET/DMAR/MCFG
+/// table reads on >= 2 GiB UEFI guests.
+pub fn copy_firmware_bytes(phys: u64, dst: &mut [u8]) -> bool {
+    let len = dst.len();
+    if phys == 0 || len == 0 {
+        return false;
+    }
+    let Some(end) = u64::try_from(len).ok().and_then(|n| phys.checked_add(n)) else {
+        return false;
+    };
+    if end <= direct_map_limit() {
+        let virt = (PHYSICAL_MEMORY_OFFSET + phys) as *const u8;
+        // SAFETY: the range lies inside the always-present direct map.
+        unsafe {
+            core::ptr::copy_nonoverlapping(virt, dst.as_mut_ptr(), len);
+        }
+        return true;
+    }
+    if crate::page_table::checked_physical_range(phys, len as u64).is_none() {
+        return false;
+    }
+    if !firmware_range_contains(phys, end) {
+        return false;
+    }
+
+    // Serialize access to `FIRMWARE_WINDOW` using `ARENA_USED` without bumping it.
+    let _window_guard = ARENA_USED.lock();
+    let window = Page::<Size4KiB>::containing_address(VirtAddr::new(FIRMWARE_WINDOW));
+    let flags = PageTableFlags::PRESENT | PageTableFlags::NO_EXECUTE;
+    let mut frames = FrameAllocator::new();
+    let mut copied = 0usize;
+    while copied < len {
+        let cursor = phys + copied as u64;
+        let page = cursor & !(PAGE_BYTES - 1);
+        let offset = (cursor - page) as usize;
+        let chunk = core::cmp::min(len - copied, PAGE_BYTES as usize - offset);
+        let frame = PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(page));
+        // SAFETY: `FIRMWARE_WINDOW` is serialized by `_window_guard` and unmapped
+        // after every page copy.
+        let ok = unsafe {
+            let mapped = with_kernel_manager(VirtAddr::new(PHYSICAL_MEMORY_OFFSET), |manager| {
+                manager.map_page(window, frame, flags, &mut frames)
+            })
+            .is_ok();
+            if !mapped {
+                return false;
+            }
+            core::ptr::copy_nonoverlapping(
+                (FIRMWARE_WINDOW as *const u8).add(offset),
+                dst.as_mut_ptr().add(copied),
+                chunk,
+            );
+            with_kernel_manager(VirtAddr::new(PHYSICAL_MEMORY_OFFSET), |manager| {
+                manager.unmap_page(window)
+            })
+            .is_ok()
+        };
+        if !ok {
+            return false;
+        }
+        copied += chunk;
+    }
+    true
+}

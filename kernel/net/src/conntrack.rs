@@ -2533,9 +2533,10 @@ impl ConntrackTable {
 
 static CONNTRACK_TABLE: Once<ConntrackTable> = Once::new();
 
-// Only hosted tests that mutate the global singleton take this
-// guard. The singleton's production concurrency remains fully exercised and
-// production code must never acquire a test-serialization lock.
+// Hosted tests that mutate the global singleton or saturate the process-wide
+// `HeapClass::Conntrack` admission ledger take this guard. The singleton's
+// production concurrency remains fully exercised and production code must
+// never acquire a test-serialization lock.
 #[cfg(all(test, feature = "conntrack"))]
 pub(crate) static GLOBAL_CONNTRACK_TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -2979,6 +2980,7 @@ mod tests {
 
     #[test]
     fn admission_rejection_never_invokes_device_queue() {
+        let _serial = GLOBAL_CONNTRACK_TEST_LOCK.lock();
         let table = ConntrackTable::new();
         let (local, remote) = endpoints();
         for index in 0..CT_MAX_ENTRIES_PER_NS {
@@ -3027,6 +3029,7 @@ mod tests {
 
     #[test]
     fn namespace_at_its_share_replaces_its_own_lru_flow() {
+        let _serial = GLOBAL_CONNTRACK_TEST_LOCK.lock();
         let table = ConntrackTable::new();
         let (local, remote) = endpoints();
         let udp = L4Meta::new(0, 0);
@@ -3117,6 +3120,7 @@ mod tests {
 
     #[test]
     fn udp_pressure_keeps_new_peer_admission_available() {
+        let _serial = GLOBAL_CONNTRACK_TEST_LOCK.lock();
         let (_, remote) = endpoints();
         for (ns, limit) in [(5, CT_MAX_ENTRIES_PER_NS), (CT_ROOT_NS, CT_MAX_ENTRIES)] {
             let table = ConntrackTable::new();
@@ -3182,6 +3186,7 @@ mod tests {
 
     #[test]
     fn graceful_close_releases_namespace_capacity_after_socket_confirmation() {
+        let _serial = GLOBAL_CONNTRACK_TEST_LOCK.lock();
         let table = ConntrackTable::new();
         let (local, remote) = endpoints();
         for index in 0..CT_MAX_ENTRIES_PER_NS {
@@ -3381,6 +3386,7 @@ mod tests {
 
     #[test]
     fn udp_stream_replacement_rolls_back_on_queue_failure() {
+        let _serial = GLOBAL_CONNTRACK_TEST_LOCK.lock();
         let table = ConntrackTable::new();
         let (local, remote) = endpoints();
         for index in 0..CT_MAX_ENTRIES_PER_NS {
@@ -3417,6 +3423,7 @@ mod tests {
 
     #[test]
     fn udp_fallback_never_evicts_established_tcp() {
+        let _serial = GLOBAL_CONNTRACK_TEST_LOCK.lock();
         let table = ConntrackTable::new();
         let (local, remote) = endpoints();
         for index in 0..CT_MAX_ENTRIES_PER_NS {
@@ -3452,6 +3459,7 @@ mod tests {
 
     #[test]
     fn udp_streams_are_replaced_only_after_ordinary_flows() {
+        let _serial = GLOBAL_CONNTRACK_TEST_LOCK.lock();
         let (local, remote) = endpoints();
         let udp = L4Meta::new(0, 0);
         let own_flow = |port| FlowKey::from_packet(5, IPPROTO_UDP, local, remote, port, 53).0;
@@ -3546,6 +3554,7 @@ mod tests {
 
     #[test]
     fn res_4_root_keeps_its_reserve_and_tenants_borrow_only_its_surplus() {
+        let _serial = GLOBAL_CONNTRACK_TEST_LOCK.lock();
         let table = ConntrackTable::new();
         let (local, remote) = endpoints();
         let udp = L4Meta::new(0, 0);
@@ -3621,6 +3630,7 @@ mod tests {
 
     #[test]
     fn global_eviction_prefers_ordinary_flows_before_udp_streams() {
+        let _serial = GLOBAL_CONNTRACK_TEST_LOCK.lock();
         let table = ConntrackTable::new();
         let (local, remote) = endpoints();
         let udp = L4Meta::new(0, 0);
@@ -3706,6 +3716,7 @@ mod tests {
 
     #[test]
     fn res_4_victims_prefer_flows_a_remote_peer_created() {
+        let _serial = GLOBAL_CONNTRACK_TEST_LOCK.lock();
         let table = ConntrackTable::new();
         let (local, remote) = endpoints();
         let udp = L4Meta::new(0, 0);
@@ -3874,6 +3885,7 @@ mod tests {
 
     #[test]
     fn same_namespace_replacement_queue_failure_restores_the_victim() {
+        let _serial = GLOBAL_CONNTRACK_TEST_LOCK.lock();
         let table = ConntrackTable::new();
         let (local, remote) = endpoints();
         let udp = L4Meta::new(0, 0);
@@ -3920,6 +3932,7 @@ mod tests {
 
     #[test]
     fn replacement_keeps_rollback_ownership_during_queue() {
+        let _serial = GLOBAL_CONNTRACK_TEST_LOCK.lock();
         let table = ConntrackTable::new();
         let (local, remote) = endpoints();
         let udp = L4Meta::new(0, 0);
@@ -4034,6 +4047,7 @@ mod tests {
 
     #[test]
     fn replacement_publication_failure_restores_victim_and_namespace_charge() {
+        let _serial = GLOBAL_CONNTRACK_TEST_LOCK.lock();
         let table = ConntrackTable::new();
         let (local, remote) = endpoints();
 

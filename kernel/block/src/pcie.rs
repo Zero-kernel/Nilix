@@ -805,6 +805,22 @@ pub fn disable_memory_and_bus_master(bdf: PciBdf) -> bool {
     (config_read16_locked(bdf, PCI_REG_COMMAND) & mask) == 0
 }
 
+/// Atomically enable PCI Memory Space Enable while ensuring Bus Master Enable
+/// stays DISABLED under `iommu::PCI_CONFIG_LOCK`.
+///
+/// Drivers must use this before probing MMIO registers and programming DMA base
+/// addresses so no pre-existing bootloader/firmware DMA engine can fire while
+/// BME is active.
+#[must_use]
+pub fn enable_memory_space_only(bdf: PciBdf) -> bool {
+    let _guard = iommu::PCI_CONFIG_LOCK.lock();
+    let cmd = config_read16_locked(bdf, PCI_REG_COMMAND);
+    let next = (cmd | PCI_CMD_MEMORY_SPACE) & !PCI_CMD_BUS_MASTER;
+    config_write16_locked(bdf, PCI_REG_COMMAND, next);
+    let readback = config_read16_locked(bdf, PCI_REG_COMMAND);
+    (readback & (PCI_CMD_MEMORY_SPACE | PCI_CMD_BUS_MASTER)) == PCI_CMD_MEMORY_SPACE
+}
+
 /// Atomically enable and verify PCI Memory Space Enable and Bus Master Enable
 /// under `iommu::PCI_CONFIG_LOCK`.
 pub fn enable_memory_and_bus_master(bdf: PciBdf) -> bool {

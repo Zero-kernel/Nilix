@@ -88,6 +88,7 @@ pub mod bridge;
 pub mod buffer;
 pub mod conntrack;
 pub mod device;
+pub mod e1000;
 pub mod ethernet;
 pub mod firewall;
 pub mod fragment;
@@ -136,6 +137,7 @@ pub use buffer::{BufPool, NetBuf};
 pub use device::{
     DeviceCaps, LinkStatus, MacAddress, NetDevice, NetError, OperatingMode, RxError, TxError,
 };
+pub use e1000::{decode_e1000_status, is_supported_e1000_pci_id, E1000Device};
 pub use ethernet::{
     build_ethernet_frame, parse_ethernet, parse_ethernet_vlan, try_build_ethernet_frame_from_parts,
     try_build_vlan_ethernet_frame_from_parts, EthAddr, EthError, EthHeader, VlanTag, ETHERTYPE_ARP,
@@ -297,6 +299,8 @@ struct RegisteredDevice {
 struct NetDeviceRegistry {
     devices: RwLock<Vec<RegisteredDevice>>,
     next_index: AtomicUsize,
+    /// Lock-free mirror of `devices.len()` (safe to query with IRQs masked).
+    fast_count: AtomicUsize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -310,6 +314,7 @@ impl NetDeviceRegistry {
         Self {
             devices: RwLock::new(Vec::new()),
             next_index: AtomicUsize::new(0),
+            fast_count: AtomicUsize::new(0),
         }
     }
 
@@ -358,6 +363,7 @@ impl NetDeviceRegistry {
             index,
             device,
         });
+        self.fast_count.store(devices.len(), Ordering::Release);
 
         Ok(index)
     }
@@ -494,6 +500,14 @@ pub fn device_tx_stats(name: &str) -> Option<DeviceTxStats> {
 /// Get the number of registered devices.
 pub fn device_count() -> usize {
     registry().count()
+}
+
+/// Lock-free check whether at least one network device has been registered.
+#[inline]
+pub fn has_registered_devices_lockfree() -> bool {
+    NET_REGISTRY
+        .get()
+        .is_some_and(|r| r.fast_count.load(Ordering::Acquire) > 0)
 }
 
 /// List names of all registered network devices.
@@ -657,6 +671,11 @@ impl ProbedPciNetDevice {
                     .take()
                     .expect("unpublished PCI device MMIO rollback owner"),
             );
+            let _ = iommu::detach_device(iommu::PciDeviceId::from_bdf(
+                self.slot.bus,
+                self.slot.device,
+                self.slot.function,
+            ));
         } else {
             // Losing either proof forbids releasing DMA-backed ownership or
             // unmapping registers. Keep both alive, but never retain the global
@@ -688,7 +707,7 @@ impl Drop for ProbedPciNetDevice {
         // remain identical in every build.
         #[cfg(not(test))]
         klog_force!(
-            "RF186-4: virtio-net {:02x}:{:02x}.{} rollback reset_acked={} contained={}; quarantined device and MMIO ownership",
+            "RF186-4: pci-net {:02x}:{:02x}.{} rollback reset_acked={} contained={}; quarantined device and MMIO ownership",
             self.slot.bus,
             self.slot.device,
             self.slot.function,
@@ -722,6 +741,11 @@ fn publish_probed_pci_device_with_fault(
 
 fn rollback_inactive_pci_mapping(slot: &pci::PciSlot, mapping: PciMmioMapping) {
     if pci::try_disable_memory_and_bus_master(slot) {
+        let _ = iommu::detach_device(iommu::PciDeviceId::from_bdf(
+            slot.bus,
+            slot.device,
+            slot.function,
+        ));
         drop(mapping);
         return;
     }
@@ -884,6 +908,64 @@ unsafe fn map_virtio_pci_regions(
     Ok(transaction)
 }
 
+/// Map a single page-aligned PCI BAR MMIO window (e.g., Intel `e1000` BAR0)
+/// inside the dedicated network MMIO virtual address range with RAII rollback.
+unsafe fn map_single_pci_bar(phys: u64, len: usize) -> Result<PciMmioMapping, NetError> {
+    if phys == 0 || len == 0 || (phys & 0xFFF) != 0 || (len & 0xFFF) != 0 {
+        return Err(NetError::InvalidConfig);
+    }
+    let span = len as u64;
+    let allocator = NET_MMIO_OFFSET.lock();
+    let reservation_start = *allocator;
+    let reservation_end = reservation_start
+        .checked_add(span)
+        .filter(|end| *end <= NET_MMIO_VIRT_SIZE)
+        .ok_or(NetError::IoError)?;
+    let virt_anchor = NET_MMIO_VIRT_BASE
+        .checked_add(reservation_start)
+        .ok_or(NetError::IoError)?;
+    NET_MMIO_VIRT_BASE
+        .checked_add(reservation_end)
+        .ok_or(NetError::IoError)?;
+    let virt_offset = virt_anchor.wrapping_sub(phys);
+    let mut windows = [MmioPageWindow::default(); 4];
+    windows[0] = MmioPageWindow { phys, len };
+    let mut transaction = PciMmioMapping {
+        allocator: Some(allocator),
+        reservation_start,
+        phys_anchor: phys,
+        virt_anchor,
+        windows,
+        window_count: 0,
+        virt_offset,
+        committed: false,
+        #[cfg(test)]
+        lifecycle_log: None,
+    };
+    let mut frame_allocator = mm::FrameAllocator::new();
+    let phys_addr = PhysAddr::try_new(phys).map_err(|_| NetError::IoError)?;
+    let last_phys = phys
+        .checked_add(len.saturating_sub(1) as u64)
+        .ok_or(NetError::IoError)?;
+    PhysAddr::try_new(last_phys).map_err(|_| NetError::IoError)?;
+    mm::map_mmio(
+        VirtAddr::new(virt_anchor),
+        phys_addr,
+        len,
+        &mut frame_allocator,
+    )
+    .map_err(|error| {
+        klog!(Error, "      [NET MMIO] BAR mapping failed: {:?}", error);
+        NetError::IoError
+    })?;
+    transaction.window_count = 1;
+    **transaction
+        .allocator
+        .as_mut()
+        .expect("MMIO allocator guard") = reservation_end;
+    Ok(transaction)
+}
+
 // ============================================================================
 // Initialization
 // ============================================================================
@@ -907,8 +989,8 @@ pub fn init(iommu_required: bool) -> usize {
     if pci_devices.is_empty() {
         klog_always!("      No virtio-net devices found");
     } else {
-        for (idx, pci_dev) in pci_devices.iter().enumerate() {
-            let name = alloc::format!("eth{}", idx);
+        for pci_dev in pci_devices.iter() {
+            let name = alloc::format!("eth{}", registered);
 
             // Map the MMIO regions for this device.
             // After security hardening, identity mapping is read-only,
@@ -917,7 +999,13 @@ pub fn init(iommu_required: bool) -> usize {
                 Ok(mapping) => mapping,
                 Err(e) => {
                     // Disable bus mastering on MMIO mapping failure
-                    pci::disable_bus_master(&pci_dev.slot);
+                    if pci::try_disable_memory_and_bus_master(&pci_dev.slot) {
+                        let _ = iommu::detach_device(iommu::PciDeviceId::from_bdf(
+                            pci_dev.slot.bus,
+                            pci_dev.slot.device,
+                            pci_dev.slot.function,
+                        ));
+                    }
                     klog!(Error,
                         "      ! MMIO mapping failed for {:02x}:{:02x}.{}: {:?} (bus master disabled)",
                         pci_dev.slot.bus,
@@ -1009,6 +1097,106 @@ pub fn init(iommu_required: bool) -> usize {
                         e
                     );
                 }
+            }
+        }
+    }
+
+    // Probe PCI for Intel e1000 / 82540EM Gigabit Ethernet controllers.
+    let e1000_devices = pci::probe_e1000(iommu_required);
+    for pci_dev in e1000_devices.iter() {
+        let name = alloc::format!("eth{}", registered);
+        let mapping = match unsafe { map_single_pci_bar(pci_dev.mmio_base, pci_dev.mmio_len) } {
+            Ok(mapping) => mapping,
+            Err(e) => {
+                if pci::try_disable_memory_and_bus_master(&pci_dev.slot) {
+                    let _ = iommu::detach_device(iommu::PciDeviceId::from_bdf(
+                        pci_dev.slot.bus,
+                        pci_dev.slot.device,
+                        pci_dev.slot.function,
+                    ));
+                }
+                klog!(
+                    Error,
+                    "      ! e1000 MMIO mapping failed for {:02x}:{:02x}.{}: {:?}",
+                    pci_dev.slot.bus,
+                    pci_dev.slot.device,
+                    pci_dev.slot.function,
+                    e
+                );
+                continue;
+            }
+        };
+        if !pci::enable_memory_space(&pci_dev.slot) {
+            rollback_inactive_pci_mapping(&pci_dev.slot, mapping);
+            klog!(Error, "      ! e1000 MSE activation failed");
+            continue;
+        }
+        let mmio_virt = mapping.virt_anchor;
+        let device = match unsafe {
+            E1000Device::probe_pci(mmio_virt, pci_dev.mmio_len, pci_dev.device_id, &name)
+        } {
+            Ok(device) => device,
+            Err(e) => {
+                rollback_inactive_pci_mapping(&pci_dev.slot, mapping);
+                klog!(
+                    Error,
+                    "      ! e1000 probe @ {:02x}:{:02x}.{} failed: {:?}",
+                    pci_dev.slot.bus,
+                    pci_dev.slot.device,
+                    pci_dev.slot.function,
+                    e
+                );
+                continue;
+            }
+        };
+        let boxed: Box<dyn NetDevice> = match Box::try_new(device) {
+            Ok(device) => device,
+            Err(_) => {
+                rollback_inactive_pci_mapping(&pci_dev.slot, mapping);
+                klog!(Error, "      ! e1000 owner allocation failed");
+                continue;
+            }
+        };
+        let handle = match Arc::try_new(Mutex::new(boxed)) {
+            Ok(handle) => handle,
+            Err(_) => {
+                rollback_inactive_pci_mapping(&pci_dev.slot, mapping);
+                klog!(Error, "      ! e1000 shared owner allocation failed");
+                continue;
+            }
+        };
+        let probed = ProbedPciNetDevice::new(pci_dev.slot, handle, mapping);
+        if !pci::enable_bus_master(&pci_dev.slot) {
+            drop(probed);
+            klog!(Error, "      ! e1000 BME activation failed");
+            continue;
+        }
+        if let Err(error) = unsafe { probed.handle().lock().activate_unpublished() } {
+            drop(probed);
+            klog!(Error, "      ! e1000 activation failed: {:?}", error);
+            continue;
+        }
+        let (mac, link) = {
+            let device = probed.handle();
+            let device = device.lock();
+            (device.mac_address(), device.link_status())
+        };
+        match publish_probed_pci_device(registry(), probed) {
+            Ok(_) => {
+                klog_always!(
+                    "      ✓ {} (e1000 {:#06x}) @ {:02x}:{:02x}.{} MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link={}",
+                    name,
+                    pci_dev.device_id,
+                    pci_dev.slot.bus,
+                    pci_dev.slot.device,
+                    pci_dev.slot.function,
+                    mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
+                    if link.up { "up" } else { "down" }
+                );
+                registered += 1;
+            }
+            Err(e) => {
+                klog!(Error, "      ! Failed to register e1000 {}: {:?}", name, e);
             }
         }
     }

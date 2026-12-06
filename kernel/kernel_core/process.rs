@@ -752,6 +752,12 @@ pub trait FileOps: Send + Sync {
         None
     }
 
+    /// Returns the `/dev/input/event0` client ID if this descriptor refers to an
+    /// open `evdev` device (Copy-only, zero allocation under `Process` lock).
+    fn evdev_client_id(&self) -> Option<u64> {
+        None
+    }
+
     /// (`SCM_RIGHTS`): clone this descriptor for cross-process transfer with
     /// an unbound (`None`) capability slot so the receiving process can mint and
     /// attach its own `CapId` via [`FileOps::set_cap_id`].
@@ -9496,6 +9502,16 @@ pub fn poll_sleep_wake_tick(cpu: usize, now_tick: u64) -> bool {
         return false;
     }
     SLEEP_WAKE_TRACKERS[cpu].poll(now_tick)
+}
+
+/// Query the earliest pending sleep wake tick on `cpu` for tickless `NO_HZ_IDLE`
+/// deadline planning (`Some(0)` indicates overflow fallback -> cap to 1 ms).
+#[inline]
+pub fn earliest_sleep_wake_tick(cpu: usize) -> Option<u64> {
+    if cpu >= cpu_local::MAX_CPUS {
+        return None;
+    }
+    SLEEP_WAKE_TRACKERS[cpu].earliest()
 }
 
 #[inline]

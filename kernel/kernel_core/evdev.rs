@@ -1,0 +1,867 @@
+//! Linux `evdev` input event subsystem (`/dev/input/event0`).
+//!
+//! Provides a lock-free, IRQ-safe broadcast ring of Linux ABI 24-byte
+//! `struct input_event` records fed by the PS/2 keyboard IRQ handler (Set 1
+//! scancodes including `0xE0` extended sequences) as well as writable event
+//! injection via `write("/dev/input/event0")`.
+//!
+//! Each open file description receives an independent `EvdevEndpoint` cursor
+//! initialized to the current ring head, with full non-blocking/blocking `read`,
+//! `poll`/`select`/`epoll` integration (`WaitKey::Evdev(0)`), and standard
+//! Linux `EVIOC*` ioctls (`EVIOCGVERSION`, `EVIOCGID`, `EVIOCGNAME`,
+//! `EVIOCGPHYS`, `EVIOCGBIT`, `EVIOCGKEY`, `EVIOCGRAB`).
+
+use alloc::sync::{Arc, Weak};
+use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
+use spin::{Mutex, RwLock};
+
+use crate::poll::PollStatus;
+use crate::syscall::SyscallError;
+use crate::wait_key::{self, PollWaitGuard, WaitKey};
+
+/// Linux char device major for input devices (`/dev/input/eventN`).
+pub const INPUT_DEV_MAJOR: u32 = 13;
+/// Linux char device minor base for `evdev` (`event0` = 64).
+pub const EVDEV_DEV_MINOR_BASE: u32 = 64;
+
+/// `evdev` protocol version reported by `EVIOCGVERSION` (`0x010001`).
+pub const EVDEV_PROTOCOL_VERSION: u32 = 0x0001_0001;
+
+/// Linux input bus ID for PS/2 i8042 keyboard (`BUS_I8042`).
+pub const BUS_I8042: u16 = 0x11;
+
+/// Linux input event types (`EV_*`).
+pub const EV_SYN: u16 = 0x00;
+pub const EV_KEY: u16 = 0x01;
+pub const EV_MAX: u16 = 0x1F;
+
+/// Linux sync event codes (`SYN_*`).
+pub const SYN_REPORT: u16 = 0x00;
+
+/// Maximum Linux keycode tracked in `KEY_STATE_BITS` (`0..256`).
+pub const EVDEV_MAX_KEYCODE: u16 = 255;
+
+/// Size in bytes of Linux x86_64 `struct input_event`.
+pub const INPUT_EVENT_SIZE: usize = 24;
+
+/// Capacity of the lock-free global broadcast ring (must be power of two).
+const EVDEV_RING_CAPACITY: usize = 256;
+const EVDEV_RING_MASK: usize = EVDEV_RING_CAPACITY - 1;
+
+/// Maximum concurrent open `/dev/input/event0` clients.
+const MAX_EVDEV_CLIENTS: usize = 64;
+
+/// Maximum events accepted in a single `write("/dev/input/event0")` call.
+const MAX_WRITE_EVENTS: usize = EVDEV_RING_CAPACITY;
+
+/// Linux x86_64 `struct input_event` (24 bytes, zero padding).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InputEvent {
+    pub tv_sec: i64,
+    pub tv_usec: i64,
+    pub type_: u16,
+    pub code: u16,
+    pub value: i32,
+}
+
+const _: () = assert!(core::mem::size_of::<InputEvent>() == INPUT_EVENT_SIZE);
+
+impl InputEvent {
+    /// Encode to Linux x86_64 little-endian 24-byte wire representation.
+    #[inline]
+    pub fn to_le_bytes(self) -> [u8; INPUT_EVENT_SIZE] {
+        let mut out = [0u8; INPUT_EVENT_SIZE];
+        out[0..8].copy_from_slice(&self.tv_sec.to_le_bytes());
+        out[8..16].copy_from_slice(&self.tv_usec.to_le_bytes());
+        out[16..18].copy_from_slice(&self.type_.to_le_bytes());
+        out[18..20].copy_from_slice(&self.code.to_le_bytes());
+        out[20..24].copy_from_slice(&self.value.to_le_bytes());
+        out
+    }
+
+    /// Decode from Linux x86_64 little-endian 24-byte wire representation.
+    #[inline]
+    pub fn from_le_bytes(src: &[u8; INPUT_EVENT_SIZE]) -> Self {
+        Self {
+            tv_sec: i64::from_le_bytes([
+                src[0], src[1], src[2], src[3], src[4], src[5], src[6], src[7],
+            ]),
+            tv_usec: i64::from_le_bytes([
+                src[8], src[9], src[10], src[11], src[12], src[13], src[14], src[15],
+            ]),
+            type_: u16::from_le_bytes([src[16], src[17]]),
+            code: u16::from_le_bytes([src[18], src[19]]),
+            value: i32::from_le_bytes([src[20], src[21], src[22], src[23]]),
+        }
+    }
+}
+
+/// Lock-free atomic seqlock slot storing one `InputEvent` without `UnsafeCell` UB.
+struct EvdevRingSlot {
+    /// Even (`== ticket * 2 + 2`) when stable, odd while writer updates words.
+    seq: AtomicU64,
+    tv_sec: AtomicU64,
+    tv_usec: AtomicU64,
+    /// Packed `(type_ as u64) | ((code as u64) << 16) | (((value as u32) as u64) << 32)`.
+    meta: AtomicU64,
+}
+
+enum SlotReadResult {
+    Ready(InputEvent),
+    NotYetPublished,
+    Overwritten,
+}
+
+impl EvdevRingSlot {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            tv_sec: AtomicU64::new(0),
+            tv_usec: AtomicU64::new(0),
+            meta: AtomicU64::new(0),
+        }
+    }
+
+    fn write(&self, ticket: u64, ev: InputEvent) {
+        let odd_seq = ticket.wrapping_mul(2).wrapping_add(1);
+        let even_seq = ticket.wrapping_mul(2).wrapping_add(2);
+        let packed =
+            (ev.type_ as u64) | ((ev.code as u64) << 16) | (((ev.value as u32) as u64) << 32);
+
+        // Publish odd sequence number strictly BEFORE payload stores so any
+        // concurrent reader observes the write-in-progress via Acquire fence.
+        self.seq.store(odd_seq, Ordering::Relaxed);
+        fence(Ordering::Release);
+        self.tv_sec.store(ev.tv_sec as u64, Ordering::Relaxed);
+        self.tv_usec.store(ev.tv_usec as u64, Ordering::Relaxed);
+        self.meta.store(packed, Ordering::Relaxed);
+        self.seq.store(even_seq, Ordering::Release);
+    }
+
+    fn read(&self, ticket: u64) -> SlotReadResult {
+        let expected_seq = ticket.wrapping_mul(2).wrapping_add(2);
+        let s1 = self.seq.load(Ordering::Acquire);
+        if s1 < expected_seq {
+            return SlotReadResult::NotYetPublished;
+        }
+        if s1 > expected_seq {
+            return SlotReadResult::Overwritten;
+        }
+        let tv_sec = self.tv_sec.load(Ordering::Relaxed) as i64;
+        let tv_usec = self.tv_usec.load(Ordering::Relaxed) as i64;
+        let packed = self.meta.load(Ordering::Relaxed);
+        core::sync::atomic::fence(Ordering::Acquire);
+        let s2 = self.seq.load(Ordering::Acquire);
+        if s2 != expected_seq {
+            return SlotReadResult::Overwritten;
+        }
+        SlotReadResult::Ready(InputEvent {
+            tv_sec,
+            tv_usec,
+            type_: (packed & 0xFFFF) as u16,
+            code: ((packed >> 16) & 0xFFFF) as u16,
+            value: ((packed >> 32) as u32) as i32,
+        })
+    }
+}
+
+/// Leaf IRQ-safe writer lock serializing ring slot publication across CPUs
+/// and IRQ/process contexts. NEVER nests any other lock and NEVER allocates.
+static EVDEV_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Global lock-free-reader ring of input events for `/dev/input/event0`.
+static EVDEV_RING: [EvdevRingSlot; EVDEV_RING_CAPACITY] =
+    [const { EvdevRingSlot::new() }; EVDEV_RING_CAPACITY];
+
+/// Monotonic published event count (only advanced AFTER slot payload + even seq are written).
+static EVDEV_HEAD: AtomicU64 = AtomicU64::new(0);
+
+/// Client ID holding exclusive `EVIOCGRAB`, or `0` when ungrabbed.
+static EVDEV_GRABBED_BY: AtomicU64 = AtomicU64::new(0);
+
+/// Deferred wakeup flag set in IRQ context and drained in process context.
+static EVDEV_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// PS/2 Set 1 extended scancode prefix state (`0xE0` = 1, `0xE1` skip count = 2..3).
+static PS2_EXTENDED_STATE: AtomicU32 = AtomicU32::new(0);
+
+/// Current pressed-key state bitmap (`EV_KEY` codes `0..256`, 4 * 64 bits).
+static KEY_STATE_BITS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Next monotonic `evdev` client ID.
+static NEXT_EVDEV_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Fixed-capacity table of active per-open `evdev` client cursors (zero heap
+/// allocations under lock; weak refs so `EvdevClientInner::drop` cleans up).
+static EVDEV_CLIENTS: RwLock<[Option<(u64, Weak<EvdevClientInner>)>; MAX_EVDEV_CLIENTS]> =
+    RwLock::new([const { None }; MAX_EVDEV_CLIENTS]);
+
+/// Shared state for one open `/dev/input/event0` file description.
+struct EvdevClientInner {
+    client_id: u64,
+    cursor: AtomicU64,
+    /// Serializes concurrent `read()` calls sharing the same open file
+    /// description (`dup`/`fork`) without holding a spinlock across usercopy.
+    read_in_flight: AtomicBool,
+}
+
+struct ReadInFlightGuard<'a>(&'a AtomicBool);
+
+impl Drop for ReadInFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+impl Drop for EvdevClientInner {
+    fn drop(&mut self) {
+        let released_grab = EVDEV_GRABBED_BY
+            .compare_exchange(self.client_id, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+        {
+            let mut table = EVDEV_CLIENTS.write();
+            for slot in table.iter_mut() {
+                if matches!(slot, Some((id, _)) if *id == self.client_id) {
+                    *slot = None;
+                    break;
+                }
+            }
+        }
+        // Strictly outside `EVDEV_CLIENTS` lock: detach any epoll watches bound
+        // to this open file description and wake clients blocked on grab release.
+        crate::epoll::detach_watches_for_evdev_client(self.client_id);
+        if released_grab {
+            notify_evdev_waiters_process_context();
+        }
+    }
+}
+
+/// Handle stored inside a VFS `FileHandle`'s `SharedFileOffsetInner` for `/dev/input/event0`.
+///
+/// Cloning shares the exact same per-open cursor (`dup`/`fork` semantics).
+/// Dropping the final `EvdevEndpoint` removes the client from `EVDEV_CLIENTS`.
+#[derive(Clone)]
+pub struct EvdevEndpoint {
+    inner: Arc<EvdevClientInner>,
+}
+
+impl EvdevEndpoint {
+    /// Open a new independent `/dev/input/event0` client positioned at the current ring head.
+    pub fn open_new() -> Result<Self, SyscallError> {
+        let client_id = NEXT_EVDEV_CLIENT_ID
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                cur.checked_add(1)
+            })
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let head = EVDEV_HEAD.load(Ordering::Acquire);
+        let inner = Arc::try_new(EvdevClientInner {
+            client_id,
+            cursor: AtomicU64::new(head),
+            read_in_flight: AtomicBool::new(false),
+        })
+        .map_err(|_| SyscallError::ENOMEM)?;
+
+        let mut table = EVDEV_CLIENTS.write();
+        let mut free_slot: Option<usize> = None;
+        for (idx, entry) in table.iter_mut().enumerate() {
+            if let Some((_, weak)) = entry {
+                if weak.strong_count() == 0 {
+                    *entry = None;
+                }
+            }
+            if entry.is_none() && free_slot.is_none() {
+                free_slot = Some(idx);
+            }
+        }
+        let Some(idx) = free_slot else {
+            return Err(SyscallError::EMFILE);
+        };
+        table[idx] = Some((client_id, Arc::downgrade(&inner)));
+        Ok(Self { inner })
+    }
+
+    #[inline]
+    pub fn client_id(&self) -> u64 {
+        self.inner.client_id
+    }
+
+    /// Read one or more 24-byte `struct input_event` records from this client's cursor.
+    ///
+    /// Matches Linux `evdev_read`:
+    /// - Returns `EINVAL` if `buf.len() < 24`.
+    /// - Returns `EAGAIN` if non-blocking and no unread events exist.
+    /// - Blocks on `WaitKey::Evdev(0)` until events arrive or a pending signal interrupts (`EINTR`).
+    pub fn read(&self, buf: &mut [u8], nonblock: bool) -> Result<usize, SyscallError> {
+        let mut nop = |_: &[u8]| Ok(());
+        self.read_with_commit(buf, nonblock, &mut nop)
+    }
+
+    /// Transactional read from `/dev/input/event0`: invokes `commit(&buf[..bytes])`
+    /// BEFORE advancing this client's cursor so a copyout `EFAULT` never loses events.
+    pub fn read_with_commit(
+        &self,
+        buf: &mut [u8],
+        nonblock: bool,
+        commit: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
+    ) -> Result<usize, SyscallError> {
+        if buf.len() < INPUT_EVENT_SIZE {
+            return Err(SyscallError::EINVAL);
+        }
+        let has_sig =
+            || crate::process::current_pid().is_some_and(crate::signal::has_deliverable_signal);
+
+        // Serialize concurrent readers sharing this open file description
+        // (`dup`/`fork`) without holding a spinlock across usercopy.
+        let _read_guard = loop {
+            if self
+                .inner
+                .read_in_flight
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                break ReadInFlightGuard(&self.inner.read_in_flight);
+            }
+            if nonblock {
+                return Err(SyscallError::EAGAIN);
+            }
+            if has_sig() {
+                return Err(SyscallError::EINTR);
+            }
+            crate::scheduler_hook::force_reschedule();
+        };
+
+        let max_events = buf.len() / INPUT_EVENT_SIZE;
+
+        loop {
+            let grabbed_by = EVDEV_GRABBED_BY.load(Ordering::Acquire);
+            let blocked_by_grab = grabbed_by != 0 && grabbed_by != self.inner.client_id;
+
+            let head = EVDEV_HEAD.load(Ordering::Acquire);
+            let start_cur = self.inner.cursor.load(Ordering::Acquire);
+            let oldest = head.saturating_sub(EVDEV_RING_CAPACITY as u64);
+            let mut cur = start_cur.max(oldest);
+            let mut written = 0usize;
+
+            if !blocked_by_grab {
+                while written < max_events && cur < head {
+                    let slot = &EVDEV_RING[(cur as usize) & EVDEV_RING_MASK];
+                    match slot.read(cur) {
+                        SlotReadResult::Ready(ev) => {
+                            let off = written * INPUT_EVENT_SIZE;
+                            buf[off..off + INPUT_EVENT_SIZE].copy_from_slice(&ev.to_le_bytes());
+                            written += 1;
+                            cur = cur.saturating_add(1);
+                        }
+                        SlotReadResult::NotYetPublished => {
+                            // Defensive: `EVDEV_HEAD` is published strictly after
+                            // slot completion, so this should not persist; stop batch.
+                            break;
+                        }
+                        SlotReadResult::Overwritten => {
+                            // Ring wrapped past `cur`; skip overwritten slot.
+                            cur = cur.saturating_add(1);
+                        }
+                    }
+                }
+            }
+
+            if written > 0 {
+                let total_bytes = written * INPUT_EVENT_SIZE;
+                commit(&buf[..total_bytes])?;
+                let _ = self.inner.cursor.fetch_max(cur, Ordering::AcqRel);
+                return Ok(total_bytes);
+            }
+            if !blocked_by_grab && cur > start_cur {
+                let _ = self.inner.cursor.fetch_max(cur, Ordering::AcqRel);
+            }
+            if nonblock {
+                return Err(SyscallError::EAGAIN);
+            }
+
+            // Block until an event arrives on `/dev/input/event0` (or grab releases) or a signal interrupts.
+            if has_sig() {
+                return Err(SyscallError::EINTR);
+            }
+            if let Some(wait_guard) = PollWaitGuard::try_acquire(&[WaitKey::Evdev(0)]) {
+                wait_guard.prepare_scan();
+                let cur_grab = EVDEV_GRABBED_BY.load(Ordering::Acquire);
+                let can_read_now = (cur_grab == 0 || cur_grab == self.inner.client_id)
+                    && self.inner.cursor.load(Ordering::Acquire)
+                        < EVDEV_HEAD.load(Ordering::Acquire);
+                if can_read_now {
+                    continue;
+                }
+                if has_sig() {
+                    return Err(SyscallError::EINTR);
+                }
+                if matches!(
+                    wait_guard.wait_with_timeout(None),
+                    net::WaitOutcome::Interrupted
+                ) {
+                    return Err(SyscallError::EINTR);
+                }
+            } else {
+                crate::scheduler_hook::force_reschedule();
+            }
+            if has_sig() {
+                return Err(SyscallError::EINTR);
+            }
+        }
+    }
+
+    /// Inject one or more 24-byte `struct input_event` records (matches Linux `evdev_write`).
+    pub fn write(&self, data: &[u8]) -> Result<usize, SyscallError> {
+        if data.len() < INPUT_EVENT_SIZE || (data.len() % INPUT_EVENT_SIZE) != 0 {
+            return Err(SyscallError::EINVAL);
+        }
+        // Bound per-call event injection so userspace cannot spin with IRQs
+        // masked over arbitrarily large write buffers.
+        let count = (data.len() / INPUT_EVENT_SIZE).min(MAX_WRITE_EVENTS);
+        let now_ns = crate::time::realtime_ns();
+        let default_sec = (now_ns / 1_000_000_000) as i64;
+        let default_usec = ((now_ns % 1_000_000_000) / 1_000) as i64;
+
+        for i in 0..count {
+            let off = i * INPUT_EVENT_SIZE;
+            let chunk: &[u8; INPUT_EVENT_SIZE] = data[off..off + INPUT_EVENT_SIZE]
+                .try_into()
+                .map_err(|_| SyscallError::EINVAL)?;
+            let mut ev = InputEvent::from_le_bytes(chunk);
+            if ev.tv_sec == 0 && ev.tv_usec == 0 {
+                ev.tv_sec = default_sec;
+                ev.tv_usec = default_usec;
+            }
+            push_event_raw(ev);
+        }
+        // In process context, wake all evdev readers/pollers immediately.
+        notify_evdev_waiters_process_context();
+        Ok(count * INPUT_EVENT_SIZE)
+    }
+}
+
+/// Query poll readiness for an open `evdev` client ID.
+pub fn poll_evdev_client(client_id: u64) -> PollStatus {
+    let client = {
+        let table = EVDEV_CLIENTS.read();
+        table
+            .iter()
+            .flatten()
+            .find(|(id, _)| *id == client_id)
+            .and_then(|(_, w)| w.upgrade())
+    };
+    let Some(client) = client else {
+        return PollStatus {
+            readable: false,
+            writable: false,
+            hup: true,
+            err: true,
+            rdhup: false,
+        };
+    };
+    let grabbed_by = EVDEV_GRABBED_BY.load(Ordering::Acquire);
+    let allowed = grabbed_by == 0 || grabbed_by == client_id;
+    let readable =
+        allowed && client.cursor.load(Ordering::Acquire) < EVDEV_HEAD.load(Ordering::Acquire);
+    drop(client);
+    PollStatus {
+        readable,
+        writable: true,
+        hup: false,
+        err: false,
+        rdhup: false,
+    }
+}
+
+/// Update `KEY_STATE_BITS` bitmap for an `EV_KEY` event.
+#[inline]
+fn update_key_state_bitmap(code: u16, value: i32) {
+    if code > EVDEV_MAX_KEYCODE {
+        return;
+    }
+    let word = (code as usize) >> 6;
+    let bit = 1u64 << ((code as usize) & 63);
+    if value != 0 {
+        KEY_STATE_BITS[word].fetch_or(bit, Ordering::Release);
+    } else {
+        KEY_STATE_BITS[word].fetch_and(!bit, Ordering::Release);
+    }
+}
+
+#[inline]
+fn with_evdev_write_lock<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    {
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let _guard = EVDEV_WRITE_LOCK.lock();
+            f()
+        })
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    {
+        let _guard = EVDEV_WRITE_LOCK.lock();
+        f()
+    }
+}
+
+/// Push a single `InputEvent` into the broadcast ring (safe in IRQ and process context).
+///
+/// Writes the seqlock slot strictly BEFORE advancing `EVDEV_HEAD` so readers
+/// never observe an unpublished ticket.
+fn push_event_raw(ev: InputEvent) {
+    if ev.type_ == EV_KEY {
+        update_key_state_bitmap(ev.code, ev.value);
+    }
+    with_evdev_write_lock(|| {
+        let ticket = EVDEV_HEAD.load(Ordering::Relaxed);
+        let slot = &EVDEV_RING[(ticket as usize) & EVDEV_RING_MASK];
+        slot.write(ticket, ev);
+        EVDEV_HEAD.store(ticket.wrapping_add(1), Ordering::Release);
+    });
+}
+
+/// Atomically publish a `(EV_KEY, EV_SYN)` event pair under one IRQ-safe lock
+/// acquisition so concurrent producers cannot interleave between key and sync.
+fn push_event_pair_raw(first: InputEvent, second: InputEvent) {
+    if first.type_ == EV_KEY {
+        update_key_state_bitmap(first.code, first.value);
+    }
+    if second.type_ == EV_KEY {
+        update_key_state_bitmap(second.code, second.value);
+    }
+    with_evdev_write_lock(|| {
+        let ticket = EVDEV_HEAD.load(Ordering::Relaxed);
+        let slot0 = &EVDEV_RING[(ticket as usize) & EVDEV_RING_MASK];
+        slot0.write(ticket, first);
+        let next = ticket.wrapping_add(1);
+        let slot1 = &EVDEV_RING[(next as usize) & EVDEV_RING_MASK];
+        slot1.write(next, second);
+        EVDEV_HEAD.store(ticket.wrapping_add(2), Ordering::Release);
+    });
+}
+
+/// Notify all `evdev` waiters directly in safe process context.
+fn notify_evdev_waiters_process_context() {
+    wait_key::notify_wait_key(WaitKey::Evdev(0));
+}
+
+/// Translate one PS/2 Set 1 scancode byte (maintaining `0xE0`/`0xE1` prefix state)
+/// into a Linux `(KEY_* code, value)` pair (`value = 1` press, `0` release).
+pub fn translate_ps2_scancode_stateful(state: &AtomicU32, scancode: u8) -> Option<(u16, i32)> {
+    let cur = state.load(Ordering::Acquire);
+    if cur >= 2 {
+        // Skip remaining bytes of 0xE1 Pause sequence.
+        let next = if cur == 2 { 3 } else { 0 };
+        state.store(next, Ordering::Release);
+        return None;
+    }
+    if scancode == 0xE0 {
+        state.store(1, Ordering::Release);
+        return None;
+    }
+    if scancode == 0xE1 {
+        state.store(2, Ordering::Release);
+        return None;
+    }
+
+    let extended = cur == 1;
+    if extended {
+        state.store(0, Ordering::Release);
+    }
+
+    let released = (scancode & 0x80) != 0;
+    let make = scancode & 0x7F;
+    let value = if released { 0 } else { 1 };
+
+    let keycode = if extended {
+        match make {
+            0x1C => 96,  // KEY_KPENTER
+            0x1D => 97,  // KEY_RIGHTCTRL
+            0x35 => 98,  // KEY_KPSLASH
+            0x37 => 99,  // KEY_SYSRQ
+            0x38 => 100, // KEY_RIGHTALT
+            0x47 => 102, // KEY_HOME
+            0x48 => 103, // KEY_UP
+            0x49 => 104, // KEY_PAGEUP
+            0x4B => 105, // KEY_LEFT
+            0x4D => 106, // KEY_RIGHT
+            0x4F => 107, // KEY_END
+            0x50 => 108, // KEY_DOWN
+            0x51 => 109, // KEY_PAGEDOWN
+            0x52 => 110, // KEY_INSERT
+            0x53 => 111, // KEY_DELETE
+            0x5B => 125, // KEY_LEFTMETA
+            0x5C => 126, // KEY_RIGHTMETA
+            0x5D => 127, // KEY_COMPOSE
+            _ => return None,
+        }
+    } else if (0x01..=0x58).contains(&make) {
+        // Linux input-event-codes.h matches PS/2 Set 1 make codes 0x01..=0x58 1:1.
+        make as u16
+    } else {
+        return None;
+    };
+
+    Some((keycode, value))
+}
+
+/// IRQ-safe entry point invoked from `arch::interrupts::keyboard_interrupt_handler`.
+///
+/// Translates the PS/2 scancode, pushes `(EV_KEY, keycode, value)` + `(EV_SYN, SYN_REPORT, 0)`
+/// into the lock-free ring, bumps `WaitKey::Evdev(0)` epoch, and schedules a deferred
+/// process-context wake (zero mutexes, zero allocations).
+pub fn push_ps2_scancode_irq(scancode: u8) {
+    let Some((keycode, value)) = translate_ps2_scancode_stateful(&PS2_EXTENDED_STATE, scancode)
+    else {
+        return;
+    };
+    let now_ns = crate::time::realtime_ns();
+    let tv_sec = (now_ns / 1_000_000_000) as i64;
+    let tv_usec = ((now_ns % 1_000_000_000) / 1_000) as i64;
+
+    push_event_pair_raw(
+        InputEvent {
+            tv_sec,
+            tv_usec,
+            type_: EV_KEY,
+            code: keycode,
+            value,
+        },
+        InputEvent {
+            tv_sec,
+            tv_usec,
+            type_: EV_SYN,
+            code: SYN_REPORT,
+            value: 0,
+        },
+    );
+
+    wait_key::bump_wait_key_epoch_irq(WaitKey::Evdev(0));
+    EVDEV_WAKE_PENDING.store(true, Ordering::Release);
+    crate::scheduler_hook::notify_deferred_work(crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES);
+}
+
+/// Drain deferred `evdev` IRQ wakes in safe process context (called from `scheduler_hook`).
+pub fn drain_deferred_evdev_wakes() {
+    if !EVDEV_WAKE_PENDING.load(Ordering::Acquire)
+        || !EVDEV_WAKE_PENDING.swap(false, Ordering::AcqRel)
+    {
+        return;
+    }
+    if !wait_key::try_notify_wait_key(WaitKey::Evdev(0)) {
+        EVDEV_WAKE_PENDING.store(true, Ordering::Release);
+        crate::scheduler_hook::notify_deferred_work(
+            crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES,
+        );
+    }
+}
+
+/// Populate the supported `KEY_*` bitmask into `out` (zero-initialized by caller).
+fn fill_supported_key_bits(out: &mut [u8]) {
+    let set_bit = |buf: &mut [u8], code: usize| {
+        let byte = code / 8;
+        if byte < buf.len() {
+            buf[byte] |= 1u8 << (code % 8);
+        }
+    };
+    for code in 1..=0x58usize {
+        set_bit(out, code);
+    }
+    for &code in &[
+        96usize, 97, 98, 99, 100, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 125, 126, 127,
+    ] {
+        set_bit(out, code);
+    }
+}
+
+/// Handle Linux `EVIOC*` ioctls on `/dev/input/event0`.
+pub fn handle_evdev_ioctl(client_id: u64, cmd: u64, arg: u64) -> Result<usize, SyscallError> {
+    use crate::syscall::copy_to_user;
+
+    let cmd32 = cmd as u32;
+    let dir = (cmd32 >> 30) & 0x3;
+    let size = ((cmd32 >> 16) & 0x3FFF) as usize;
+    let ioc_type = ((cmd32 >> 8) & 0xFF) as u8;
+    let nr = (cmd32 & 0xFF) as u8;
+
+    if ioc_type != b'E' {
+        return Err(SyscallError::ENOTTY);
+    }
+
+    const IOC_WRITE: u32 = 1;
+    const IOC_READ: u32 = 2;
+
+    match (dir, nr) {
+        // EVIOCGVERSION: _IOR('E', 0x01, int) — exact 4-byte size.
+        (IOC_READ, 0x01) if size == 4 => {
+            copy_to_user(arg as *mut u8, &EVDEV_PROTOCOL_VERSION.to_le_bytes())?;
+            Ok(0)
+        }
+        // EVIOCGID: _IOR('E', 0x02, struct input_id) — exact 8-byte size.
+        (IOC_READ, 0x02) if size == 8 => {
+            let mut raw = [0u8; 8];
+            raw[0..2].copy_from_slice(&BUS_I8042.to_le_bytes()); // bustype
+            raw[2..4].copy_from_slice(&0x0001u16.to_le_bytes()); // vendor
+            raw[4..6].copy_from_slice(&0x0001u16.to_le_bytes()); // product
+            raw[6..8].copy_from_slice(&0x0100u16.to_le_bytes()); // version
+            copy_to_user(arg as *mut u8, &raw)?;
+            Ok(0)
+        }
+        // EVIOCGNAME(len): _IOC(_IOC_READ, 'E', 0x06, len)
+        (IOC_READ, 0x06) => {
+            let name = b"AT Translated Set 2 keyboard\0";
+            let copy_len = size.min(name.len());
+            if copy_len > 0 {
+                copy_to_user(arg as *mut u8, &name[..copy_len])?;
+            }
+            Ok(copy_len)
+        }
+        // EVIOCGPHYS(len): _IOC(_IOC_READ, 'E', 0x07, len)
+        (IOC_READ, 0x07) => {
+            let phys = b"isa0060/serio0/input0\0";
+            let copy_len = size.min(phys.len());
+            if copy_len > 0 {
+                copy_to_user(arg as *mut u8, &phys[..copy_len])?;
+            }
+            Ok(copy_len)
+        }
+        // EVIOCGKEY(len): _IOC(_IOC_READ, 'E', 0x18, len)
+        (IOC_READ, 0x18) => {
+            let copy_len = size.min(32);
+            let mut bits = [0u8; 32];
+            for (i, word) in KEY_STATE_BITS.iter().enumerate() {
+                bits[i * 8..i * 8 + 8].copy_from_slice(&word.load(Ordering::Acquire).to_le_bytes());
+            }
+            if copy_len > 0 {
+                copy_to_user(arg as *mut u8, &bits[..copy_len])?;
+            }
+            Ok(copy_len)
+        }
+        // EVIOCGBIT(ev, len): _IOC(_IOC_READ, 'E', 0x20 + ev, len)
+        (IOC_READ, 0x20..=0x3F) => {
+            let ev = (nr - 0x20) as u16;
+            let copy_len = size.min(64);
+            let mut bits = [0u8; 64];
+            match ev {
+                0 => {
+                    bits[0] = (1u8 << EV_SYN) | (1u8 << EV_KEY);
+                }
+                EV_KEY => {
+                    fill_supported_key_bits(&mut bits);
+                }
+                _ => {}
+            }
+            if copy_len > 0 {
+                copy_to_user(arg as *mut u8, &bits[..copy_len])?;
+            }
+            Ok(copy_len)
+        }
+        // EVIOCGRAB: _IOW('E', 0x90, int) — Linux passes grab flag directly in `arg`
+        // (`arg != 0` acquires exclusive grab, `arg == 0` releases).
+        (IOC_WRITE, 0x90) if size == 4 => {
+            if arg != 0 {
+                EVDEV_GRABBED_BY
+                    .compare_exchange(0, client_id, Ordering::AcqRel, Ordering::Acquire)
+                    .map_err(|_| SyscallError::EBUSY)?;
+                Ok(0)
+            } else {
+                EVDEV_GRABBED_BY
+                    .compare_exchange(client_id, 0, Ordering::AcqRel, Ordering::Acquire)
+                    .map_err(|_| SyscallError::EINVAL)?;
+                notify_evdev_waiters_process_context();
+                Ok(0)
+            }
+        }
+        _ => Err(SyscallError::ENOTTY),
+    }
+}
+
+/// Dispatch `EVIOC*` ioctls when `fd` refers to an open `/dev/input/event0` descriptor.
+pub fn try_evdev_ioctl(fd: i32, cmd: u64, arg: u64) -> Option<Result<usize, SyscallError>> {
+    if fd < 0 {
+        return None;
+    }
+    let pid = crate::process::current_pid()?;
+    let client_id = crate::process::with_process_ref(pid, |process| {
+        let proc = process.lock();
+        let fd_obj = proc.get_fd(fd)?;
+        fd_obj.evdev_client_id()
+    })
+    .flatten()?;
+    Some(handle_evdev_ioctl(client_id, cmd, arg))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ps2_scancode_set1_and_extended_translation() {
+        let state = AtomicU32::new(0);
+        // 'A' (0x1E) press & release
+        assert_eq!(translate_ps2_scancode_stateful(&state, 0x1E), Some((30, 1)));
+        assert_eq!(translate_ps2_scancode_stateful(&state, 0x9E), Some((30, 0)));
+        // Extended Arrow Up (0xE0, 0x48) press & release (0xE0, 0xC8)
+        assert_eq!(translate_ps2_scancode_stateful(&state, 0xE0), None);
+        assert_eq!(
+            translate_ps2_scancode_stateful(&state, 0x48),
+            Some((103, 1))
+        );
+        assert_eq!(translate_ps2_scancode_stateful(&state, 0xE0), None);
+        assert_eq!(
+            translate_ps2_scancode_stateful(&state, 0xC8),
+            Some((103, 0))
+        );
+        // InputEvent wire roundtrip
+        let ev = InputEvent {
+            tv_sec: 1234,
+            tv_usec: 567890,
+            type_: EV_KEY,
+            code: 30,
+            value: 1,
+        };
+        assert_eq!(InputEvent::from_le_bytes(&ev.to_le_bytes()), ev);
+    }
+
+    #[test]
+    fn evdev_endpoint_write_and_read_isolation() {
+        let client_a = EvdevEndpoint::open_new().expect("open client A");
+        let client_b = EvdevEndpoint::open_new().expect("open client B");
+        let ev = InputEvent {
+            tv_sec: 10,
+            tv_usec: 20,
+            type_: EV_KEY,
+            code: 28,
+            value: 1,
+        };
+        assert_eq!(client_a.write(&ev.to_le_bytes()), Ok(INPUT_EVENT_SIZE));
+
+        let mut buf_a = [0u8; INPUT_EVENT_SIZE];
+        let mut buf_b = [0u8; INPUT_EVENT_SIZE];
+        assert_eq!(client_a.read(&mut buf_a, true), Ok(INPUT_EVENT_SIZE));
+        assert_eq!(client_b.read(&mut buf_b, true), Ok(INPUT_EVENT_SIZE));
+        assert_eq!(InputEvent::from_le_bytes(&buf_a), ev);
+        assert_eq!(InputEvent::from_le_bytes(&buf_b), ev);
+        assert_eq!(client_a.read(&mut buf_a, true), Err(SyscallError::EAGAIN));
+
+        // Exclusive EVIOCGRAB: client A grabs, client B gets EBUSY and sees no events,
+        // dropping client A automatically releases the grab for client B.
+        const EVIOCGRAB: u64 = (1u64 << 30) | (4u64 << 16) | ((b'E' as u64) << 8) | 0x90;
+        assert_eq!(
+            handle_evdev_ioctl(client_a.client_id(), EVIOCGRAB, 1),
+            Ok(0)
+        );
+        assert_eq!(
+            handle_evdev_ioctl(client_b.client_id(), EVIOCGRAB, 1),
+            Err(SyscallError::EBUSY)
+        );
+        assert_eq!(client_a.write(&ev.to_le_bytes()), Ok(INPUT_EVENT_SIZE));
+        assert!(!poll_evdev_client(client_b.client_id()).readable);
+        assert_eq!(client_b.read(&mut buf_b, true), Err(SyscallError::EAGAIN));
+        assert!(poll_evdev_client(client_a.client_id()).readable);
+        assert_eq!(client_a.read(&mut buf_a, true), Ok(INPUT_EVENT_SIZE));
+        drop(client_a);
+        assert!(poll_evdev_client(client_b.client_id()).readable);
+        assert_eq!(client_b.read(&mut buf_b, true), Ok(INPUT_EVENT_SIZE));
+    }
+}

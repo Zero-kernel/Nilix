@@ -256,6 +256,19 @@ impl NetBuf {
         Some(unsafe { slice::from_raw_parts(self.dma.virt_ptr().add(start), len) })
     }
 
+    /// Returns the IOMMU-mapped DMA IOVA of the current data start.
+    #[inline]
+    pub fn dma_iova(&self) -> u64 {
+        self.dma.iova() + self.data_offset as u64
+    }
+
+    /// Returns the remaining backing DMA capacity in bytes from `data_offset`
+    /// to the end of the underlying DMA allocation.
+    #[inline]
+    pub fn dma_tail_capacity(&self) -> usize {
+        self.dma.size().saturating_sub(self.data_offset)
+    }
+
     /// Returns the physical address of the current data start.
     ///
     /// Use this address for DMA operations when the device needs to read
@@ -283,11 +296,11 @@ impl NetBuf {
     /// could be exposed to DMA devices. We must zero the complete buffer
     /// including tailroom in case future offload features expose it.
     pub fn reset(&mut self) {
-        // Zero the entire buffer including tailroom
-        // This ensures no stale data is visible even if tailroom becomes
-        // device-accessible in future (e.g., offloads, trailers)
+        // Zero the ENTIRE backing DMA allocation (not just `total_len`), so
+        // hardware writing up to its configured RX buffer size (e.g. e1000 2048B)
+        // or trailers can never leave stale bytes across buffer reuse.
         unsafe {
-            core::ptr::write_bytes(self.dma.virt_ptr(), 0, self.total_len);
+            core::ptr::write_bytes(self.dma.virt_ptr(), 0, self.dma.size());
         }
 
         self.data_offset = self.headroom;

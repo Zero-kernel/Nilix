@@ -87,6 +87,8 @@ pub enum WaitKey {
     FuseDev(u64),
     /// Synchronous FUSE VFS request reply waiter (keyed by request `unique` ID).
     FuseReply(u64),
+    /// Linux `evdev` input device readiness (`/dev/input/eventN`).
+    Evdev(u64),
     /// Physical console / stdin input readiness.
     ConsoleStdin,
     /// Physical console / stdout-stderr output identity (always writable).
@@ -120,6 +122,7 @@ impl WaitKey {
             Self::PtySlave(id) => (18, id),
             Self::FuseDev(id) => (23, id),
             Self::FuseReply(id) => (24, id),
+            Self::Evdev(id) => (25, id),
             Self::ConsoleStdin => (5, 0),
             Self::ConsoleOut => (6, 0),
         };

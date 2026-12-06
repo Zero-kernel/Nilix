@@ -544,7 +544,19 @@ pub fn clock_resolution_ns(coarse: bool) -> u64 {
 /// 应由定时器中断处理程序调用
 #[inline]
 pub fn on_timer_tick() {
-    let current = TICK_COUNT.fetch_add(1, Ordering::SeqCst) + 1; // lint-fetch-add: allow (monotonic counter)
+    on_timer_tick_delta(1);
+}
+
+/// Advance global tick count by `delta` ms (>= 1) and run BSP tick housekeeping.
+///
+/// Used both by the 1 kHz periodic tick (`delta == 1`) and by tickless `NO_HZ_IDLE`
+/// wakeups on BSP (`delta >= 1`) so `get_ticks()`, vDSO resync, POSIX timers,
+/// `timerfd`, and TCP sweeps never stall during multi-millisecond idle sleeps.
+#[inline]
+pub fn on_timer_tick_delta(delta: u64) {
+    let step = delta.max(1);
+    let prev = TICK_COUNT.fetch_add(step, Ordering::SeqCst); // lint-fetch-add: allow (monotonic tick counter)
+    let current = prev.saturating_add(step);
 
     // Periodically resync both the kernel TSC timekeeper and the shared vvar
     // page from a single authoritative HPET read every 8 ticks (~8 ms) once
@@ -552,7 +564,8 @@ pub fn on_timer_tick() {
     // HPET-free avoids injecting periodic MMIO VM-exits during oversubscribed
     // 32-vCPU boot validation while keeping steady-state drift strictly zero.
     let mut cached_mono: Option<u64> = None;
-    if (current & 0x7) == 0 && crate::vdso::is_initialized() {
+    let crossed_resync_boundary = (prev >> 3) != (current >> 3);
+    if crossed_resync_boundary && crate::vdso::is_initialized() {
         let (mono, tsc_mid) = resync_tsc_from_hpet_and_read();
         cached_mono = Some(mono);
         crate::vdso::update_vvar_time(mono, wall_clock_offset_ns(), tsc_mid);
@@ -651,6 +664,100 @@ pub fn on_timer_tick() {
         crate::scheduler_hook::notify_deferred_work(crate::scheduler_hook::DEFERRED_BIT_TCP_TIMERS);
         crate::request_resched_from_irq();
     }
+}
+
+/// Compute the maximum safe tickless `NO_HZ_IDLE` sleep duration (in nanoseconds)
+/// for `cpu`, bounded by all pending timers, sleep deadlines, and housekeeping cadence.
+///
+/// Always returns at least `1_000_000` ns (1 ms). Called with local IRQs disabled
+/// immediately before `sti; hlt` in `wait_kick::HaltSite::Idle`.
+pub fn next_idle_wake_delta_ns(cpu: usize) -> u64 {
+    const MIN_IDLE_NS: u64 = 1_000_000; // 1 ms
+                                        // Keep BSP well under `TSC_MAX_INTERP_NS` (64 ms) so vDSO/TSC anchor never
+                                        // goes stale and network RX / watchdogs remain responsive.
+    const BSP_MAX_IDLE_NS: u64 = 32_000_000; // 32 ms
+    const BSP_ACTIVE_MAX_IDLE_NS: u64 = 10_000_000; // 10 ms when vDSO/net active
+    const AP_MAX_IDLE_NS: u64 = 100_000_000; // 100 ms (APs wake instantly on IPI)
+
+    if cpu == 0 {
+        // Mirror Linux's `tick_do_timer_cpu` invariant: BSP drives global
+        // `TICK_COUNT` and global POSIX/timerfd deadlines, so BSP must stay on
+        // 1 ms ticks whenever any AP is active or deferred timer work is queued.
+        if PROCESS_TIMER_DEFERRED.load(Ordering::Acquire)
+            || TCP_TIMER_DEFERRED.load(Ordering::Acquire)
+            || !crate::rcu::all_other_online_cpus_idle(0)
+        {
+            return MIN_IDLE_NS;
+        }
+    }
+
+    let mut max_delta_ns = if cpu == 0 {
+        if crate::vdso::is_initialized() || net::has_registered_devices_lockfree() {
+            BSP_ACTIVE_MAX_IDLE_NS
+        } else {
+            BSP_MAX_IDLE_NS
+        }
+    } else {
+        AP_MAX_IDLE_NS
+    };
+
+    let now_tick = get_ticks();
+    let now_ns = monotonic_ns();
+
+    // When BSP sleeps ticklessly (all CPUs idle), scan sleep & cgroup throttle
+    // deadlines across EVERY online CPU so `TICK_COUNT` advances in time for
+    // remote AP sleepers and throttled tasks. APs scan their own trackers.
+    let mut scan_mask = if cpu == 0 {
+        let online = cpu_local::online_cpu_mask();
+        if online == 0 {
+            1u64
+        } else {
+            online
+        }
+    } else if cpu < 64 {
+        1u64 << cpu
+    } else {
+        0
+    };
+
+    while scan_mask != 0 {
+        let c = scan_mask.trailing_zeros() as usize;
+        scan_mask &= scan_mask - 1;
+
+        if let Some(wake_tick) = crate::process::earliest_sleep_wake_tick(c) {
+            if wake_tick == 0 || wake_tick <= now_tick {
+                return MIN_IDLE_NS;
+            }
+            let delta_ns = wake_tick.saturating_sub(now_tick).saturating_mul(1_000_000);
+            max_delta_ns = max_delta_ns.min(delta_ns);
+        }
+
+        if let Some(throttle_until_ns) = crate::cgroup::earliest_throttle_expiry_ns(c) {
+            // `throttle_until_ns` is compared against `get_ticks() * 1_000_000`
+            // on timer ticks as well as monotonic_ns; bound by the tighter of both.
+            let tick_ns = now_tick.saturating_mul(1_000_000);
+            let ref_ns = now_ns.min(tick_ns);
+            if throttle_until_ns == 0 || throttle_until_ns <= ref_ns {
+                return MIN_IDLE_NS;
+            }
+            max_delta_ns = max_delta_ns.min(throttle_until_ns.saturating_sub(ref_ns));
+        }
+    }
+
+    // Check global POSIX / `ITIMER_REAL` and `timerfd` deadlines (serviced on BSP).
+    if cpu == 0 {
+        let next_proc = NEXT_TIMER_EXPIRY_NS.load(Ordering::Acquire);
+        let next_tfd = crate::event_fd::next_timerfd_expiry_ns();
+        let earliest_ns = next_proc.min(next_tfd);
+        if earliest_ns != u64::MAX {
+            if earliest_ns <= now_ns {
+                return MIN_IDLE_NS;
+            }
+            max_delta_ns = max_delta_ns.min(earliest_ns.saturating_sub(now_ns));
+        }
+    }
+
+    max_delta_ns.max(MIN_IDLE_NS)
 }
 
 /// 获取当前时钟计数（自启动以来的时钟周期数）
