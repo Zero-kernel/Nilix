@@ -870,6 +870,8 @@ pub(super) fn sys_clone(
         parent_user_ns_for_children,  // User namespace for children
         parent_uts_ns,                // UTS namespace
         parent_cgroup_ns,             // Cgroup namespace
+        parent_time_ns,               // Time namespace
+        parent_time_ns_for_children,  // Time namespace for children
         parent_fd_table_snapshot,     // fd_table snapshot under parent lock
         parent_cloexec_snapshot,      // cloexec_fds snapshot under parent lock
         parent_cap_table_clone,       // cap_table clone under parent lock
@@ -1044,6 +1046,8 @@ pub(super) fn sys_clone(
             parent.user_ns_for_children.clone(),  // User namespace for children
             parent.uts_ns.clone(),                // UTS namespace
             parent.cgroup_ns.clone(),             // Cgroup namespace
+            parent.time_ns.clone(),               // Time namespace
+            parent.time_ns_for_children.clone(),  // Time namespace for children
             fd_snapshot,                          // fd_table snapshot
             cloexec_snapshot,                     // cloexec_fds snapshot
             cap_clone,                            // cap_table clone
@@ -1074,6 +1078,12 @@ pub(super) fn sys_clone(
         // work; the install site re-checks under the parent lock.
         if parent_exec_in_progress {
             return Err(SyscallError::EBUSY);
+        }
+        // Linux copy_process: a CLONE_VM child (non-thread) cannot enter a
+        // different time namespace while sharing the parent's mm/vDSO.
+        if flags & CLONE_THREAD == 0 && !Arc::ptr_eq(&parent_time_ns, &parent_time_ns_for_children)
+        {
+            return Err(SyscallError::EINVAL);
         }
         (parent_space, true)
     } else {
@@ -1815,7 +1825,17 @@ pub(super) fn sys_clone(
             child_arc.lock().release_displaced_charge(freed);
         }
         let parent = parent_arc.lock();
-        if parent.seccomp_installing || parent.seccomp_generation != parent_seccomp_generation {
+        let dl_fork_forbidden = parent.sched_policy == crate::sched_policy::SCHED_DEADLINE
+            && !parent.sched_reset_on_fork;
+        if parent.seccomp_installing
+            || parent.seccomp_generation != parent_seccomp_generation
+            || dl_fork_forbidden
+        {
+            let err = if dl_fork_forbidden {
+                SyscallError::EAGAIN
+            } else {
+                SyscallError::EBUSY
+            };
             drop(parent);
             let mut child = child_arc.lock();
             child.state = ProcessState::Terminated;
@@ -1829,7 +1849,7 @@ pub(super) fn sys_clone(
                 parent.lock().children.retain(|&p| p != child_pid);
             }
             cleanup_unscheduled_process(child_pid);
-            return Err(SyscallError::EBUSY);
+            return Err(err);
         }
         let mut child = child_arc.lock();
         child.inherit_sched_from(&parent);
@@ -2017,6 +2037,13 @@ pub(super) fn sys_clone(
             child.cgroup_ns = Arc::clone(ns);
         } else if !Arc::ptr_eq(&child.cgroup_ns, &parent_cgroup_ns) {
             child.cgroup_ns = Arc::clone(&parent_cgroup_ns);
+        }
+        // Time Namespace: CLONE_VM child stays in parent's active time_ns.
+        if !Arc::ptr_eq(&child.time_ns, &parent_time_ns) {
+            child.time_ns = Arc::clone(&parent_time_ns);
+        }
+        if !Arc::ptr_eq(&child.time_ns_for_children, &parent_time_ns_for_children) {
+            child.time_ns_for_children = Arc::clone(&parent_time_ns_for_children);
         }
         // Pre-populate cgroup/cpuset fields under this existing child lock.
         child.set_cgroup_id(parent_cgroup_id);

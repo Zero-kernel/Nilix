@@ -1222,6 +1222,7 @@ fn check_guarded_syscall_args(promises: PledgePromises, syscall_nr: u64, args: &
     const PROT_EXEC: i32 = 0x4;
 
     // Clone flags
+    const CLONE_NEWTIME: u64 = 0x0000_0080;
     const CLONE_VM: u64 = 0x0000_0100;
     const CLONE_SIGHAND: u64 = 0x0000_0800;
     const CLONE_THREAD: u64 = 0x0001_0000;
@@ -1232,7 +1233,8 @@ fn check_guarded_syscall_args(promises: PledgePromises, syscall_nr: u64, args: &
     const CLONE_NEWUSER: u64 = 0x1000_0000;
     const CLONE_NEWPID: u64 = 0x2000_0000;
     const CLONE_NEWNET: u64 = 0x4000_0000;
-    const NS_DISALLOWED: u64 = CLONE_NEWNS
+    const NS_DISALLOWED: u64 = CLONE_NEWTIME
+        | CLONE_NEWNS
         | CLONE_NEWCGROUP
         | CLONE_NEWUTS
         | CLONE_NEWIPC

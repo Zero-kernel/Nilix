@@ -309,6 +309,8 @@ pub enum FsError {
     Interrupted,
     /// Operation not supported on this object/flag combination (EOPNOTSUPP).
     OpNotSupp,
+    /// Numerical result out of range (ERANGE).
+    Range,
 }
 
 impl FsError {
@@ -339,6 +341,7 @@ impl FsError {
             FsError::NoDevice => -6,      // ENXIO
             FsError::Interrupted => -4,   // EINTR
             FsError::OpNotSupp => -95,    // EOPNOTSUPP
+            FsError::Range => -34,        // ERANGE
         }
     }
 }
@@ -414,6 +417,7 @@ impl From<FsError> for SyscallError {
             FsError::NoDevice => SyscallError::ENXIO,
             FsError::Interrupted => SyscallError::EINTR,
             FsError::OpNotSupp => SyscallError::EOPNOTSUPP,
+            FsError::Range => SyscallError::ERANGE,
             FsError::CrossDev => SyscallError::EXDEV,
             FsError::SymlinkLoop => SyscallError::ELOOP,
             FsError::NotSupported => SyscallError::ENOSYS,

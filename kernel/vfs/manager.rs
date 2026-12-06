@@ -399,6 +399,7 @@ pub(crate) fn fs_error_to_syscall(err: FsError) -> SyscallError {
         FsError::NoDevice => SyscallError::ENXIO,
         FsError::Interrupted => SyscallError::EINTR,
         FsError::OpNotSupp => SyscallError::EOPNOTSUPP,
+        FsError::Range => SyscallError::ERANGE,
         FsError::CrossDev => SyscallError::EXDEV,
         FsError::SymlinkLoop => SyscallError::ELOOP,
         FsError::NotSupported => SyscallError::ENOSYS,

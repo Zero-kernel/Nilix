@@ -582,11 +582,43 @@ impl InlineSharedRanges {
 
 /// Prepared child metadata returned by `fork_prepare_child_state` after its
 /// stack frame has unwound and before the recursive COW page-table clone runs.
+/// RAII guard for a pre-acquired `VDSO_TIMENS_FRAME` shared mapping refcount.
+/// Automatically releases `PAGE_REF_COUNT` on every error path or if the frozen
+/// child time namespace ultimately has zero clock offsets.
+struct TimensVdsoGuard {
+    frame: Option<PhysFrame<Size4KiB>>,
+}
+
+impl TimensVdsoGuard {
+    #[inline]
+    fn none() -> Self {
+        Self { frame: None }
+    }
+
+    #[inline]
+    fn take(&mut self) -> Option<PhysFrame<Size4KiB>> {
+        self.frame.take()
+    }
+}
+
+impl Drop for TimensVdsoGuard {
+    fn drop(&mut self) {
+        if let Some(frame) = self.frame.take() {
+            let _ = PAGE_REF_COUNT.release(frame.start_address().as_u64() as usize);
+        }
+    }
+}
+
 struct PreparedForkState {
     shared_ranges: InlineSharedRanges,
     child_fd_count: u64,
     charge_guard: ForkChargeGuard,
     child_cpuset_id: u32,
+    child_vdso_va: usize,
+    /// Pre-acquired shared mapping refcount for `VDSO_TIMENS_FRAME` whenever the
+    /// child enters a non-root `TimeNamespace` that is unfrozen or already has
+    /// non-zero clock offsets.
+    timens_vdso_guard: TimensVdsoGuard,
 }
 
 /// Phase 1 of `fork_inner`: copy context, FDs, capabilities, credentials, VFS,
@@ -888,6 +920,13 @@ fn fork_prepare_child_state(
     child.time_slice = parent.time_slice;
     child.cpu_time = 0;
 
+    // Reject SCHED_DEADLINE fork without SCHED_FLAG_RESET_ON_FORK under the
+    // held parent PCB lock so a concurrent `sched_setattr(parent, SCHED_DEADLINE)`
+    // after the pre-fork check can never spawn an unadmitted DL child.
+    if parent.sched_policy == crate::sched_policy::SCHED_DEADLINE && !parent.sched_reset_on_fork {
+        return Err(ForkError::SchedulerAdmissionFailed);
+    }
+
     // Priority Inheritance + Wave 3: inherit scheduling policy, nice,
     // RT/deadline params (honoring SCHED_RESET_ON_FORK), and base priority.
     // pi_boosts and waiting_on_futex remain empty for the child.
@@ -921,7 +960,7 @@ fn fork_prepare_child_state(
     // We pre-allocate into a Vec first to detect OOM early.
     //
     // Lock ordering: Process (held) → MmState — never reverse.
-    let fork_charge_bytes = {
+    let (fork_charge_bytes, child_vdso_va) = {
         let parent_mm = parent.mm.lock();
 
         // Re-check every transient at the actual snapshot point.  The early
@@ -1222,6 +1261,7 @@ fn fork_prepare_child_state(
             lazy_anon_region_count: 0,
             lazy_pt_bound_slots: 0,
         };
+        let child_vdso_va = parent_mm.vdso_va;
         child_mm
             .reserve_shared_fault_pt(None)
             .map_err(|_| ForkError::MemoryAllocationFailed)?;
@@ -1230,7 +1270,7 @@ fn fork_prepare_child_state(
         // instead of allocating and dropping a second `Arc`.
         *child_mm_guard = child_mm;
         drop(child_mm_guard);
-        charge_bytes
+        (charge_bytes, child_vdso_va)
     };
 
     // 复制 TLS 状态（FS/GS base）
@@ -1270,6 +1310,33 @@ fn fork_prepare_child_state(
     if !Arc::ptr_eq(&child.cgroup_ns, &parent.cgroup_ns) {
         child.cgroup_ns = parent.cgroup_ns.clone();
     }
+    // Time Namespace: child enters `parent.time_ns_for_children` (frozen at fork commit).
+    // Pre-pin `VDSO_TIMENS_FRAME` whenever the namespace is non-root and either
+    // already has non-zero offsets OR is still unfrozen (a concurrent writer could
+    // install non-zero offsets before `child.time_ns.freeze()` at commit time).
+    // `TimensVdsoGuard` automatically releases the refcount on every error path
+    // or if the frozen namespace ends up with zero offsets.
+    let child_time_ns = parent.time_ns_for_children.clone();
+    if !Arc::ptr_eq(&child.time_ns, &child_time_ns) {
+        child.time_ns = Arc::clone(&child_time_ns);
+    }
+    if !Arc::ptr_eq(&child.time_ns_for_children, &child_time_ns) {
+        child.time_ns_for_children = Arc::clone(&child_time_ns);
+    }
+    let timens_vdso_guard = if child_vdso_va != 0
+        && !child_time_ns.is_root()
+        && (!child_time_ns.is_frozen() || child_time_ns.has_nonzero_offsets())
+    {
+        let frame = crate::vdso::ensure_timens_vdso_frame()
+            .map_err(|_| ForkError::MemoryAllocationFailed)?;
+        let phys = frame.start_address().as_u64() as usize;
+        PAGE_REF_COUNT
+            .acquire_shared_mapping(phys)
+            .map_err(|_| ForkError::MemoryAllocationFailed)?;
+        TimensVdsoGuard { frame: Some(frame) }
+    } else {
+        TimensVdsoGuard::none()
+    };
 
     // 继承 Seccomp/Pledge 沙箱状态
     // - SeccompState.filters: Vec<Arc<SeccompFilter>> 通过 Arc 共享，避免深拷贝
@@ -1316,15 +1383,16 @@ fn fork_prepare_child_state(
     let child_fd_count = child.files.lock().fd_table.len() as u64;
     let mut charge_guard = ForkChargeGuard::new(parent.cgroup_id);
     if child_fd_count != 0 || fork_charge_bytes != 0 {
-        crate::cgroup::try_charge_fork_resources(
+        if let Err(err) = crate::cgroup::try_charge_fork_resources(
             parent.cgroup_id,
             child_fd_count,
             fork_charge_bytes,
-        )
-        .map_err(|err| match err {
-            crate::cgroup::CgroupError::FdsLimitExceeded => ForkError::CgroupFilesLimitExceeded,
-            _ => ForkError::MemoryAllocationFailed,
-        })?;
+        ) {
+            return Err(match err {
+                crate::cgroup::CgroupError::FdsLimitExceeded => ForkError::CgroupFilesLimitExceeded,
+                _ => ForkError::MemoryAllocationFailed,
+            });
+        }
         charge_guard.fd_count = child_fd_count;
         charge_guard.memory_bytes = fork_charge_bytes;
     }
@@ -1339,6 +1407,8 @@ fn fork_prepare_child_state(
         child_fd_count,
         charge_guard,
         child_cpuset_id,
+        child_vdso_va,
+        timens_vdso_guard,
     })
 }
 
@@ -1358,6 +1428,8 @@ fn fork_inner(
         child_fd_count,
         mut charge_guard,
         child_cpuset_id,
+        child_vdso_va,
+        mut timens_vdso_guard,
     } = fork_prepare_child_state(parent, child_process, child_credentials)?;
 
     // The parent-PTE COW transition is the COMMIT point.
@@ -1367,9 +1439,12 @@ fn fork_inner(
     // so nothing below this call can return an error after parent PTEs have
     // become read-only.
     let mut table_pool = CowTableFramePool::new_for_fork();
-    let child_root_frame = table_pool
-        .alloc()
-        .ok_or(ForkError::MemoryAllocationFailed)?;
+    let child_root_frame = match table_pool.alloc() {
+        Some(f) => f,
+        None => {
+            return Err(ForkError::MemoryAllocationFailed);
+        }
+    };
     // Buddy order-0 Invariant S2 guarantees every allocated frame is zeroed.
     unsafe {
         debug_assert_table_zeroed(child_root_frame);
@@ -1397,6 +1472,23 @@ fn fork_inner(
     let mut child = child_process.lock();
     child.memory_space = child_memory_space;
     child.user_memory_space = child_user_memory_space;
+    // Freeze the child's time namespace FIRST at the exact fork commit point so
+    // any concurrent `/proc/<parent>/timens_offsets` writer either completes
+    // before we inspect `has_nonzero_offsets()` or fails with `EACCES`.
+    child.time_ns.freeze();
+    if child.time_ns.has_nonzero_offsets() {
+        if let Some(frame) = timens_vdso_guard.take() {
+            let swapped = unsafe {
+                crate::vdso::switch_vdso_to_timens_in_as(child_memory_space, child_vdso_va, frame)
+            };
+            if !swapped {
+                let _ = PAGE_REF_COUNT.release(frame.start_address().as_u64() as usize);
+            }
+        }
+    }
+    // Any unused `timens_vdso_guard` frame (zero offsets after freeze) is
+    // released automatically when `timens_vdso_guard` drops.
+    drop(timens_vdso_guard);
 
     // The admission charge becomes owned by the child at the same commit.
     // No error path exists below this assignment; normal exit now performs

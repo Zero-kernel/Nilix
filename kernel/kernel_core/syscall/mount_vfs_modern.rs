@@ -1555,6 +1555,7 @@ pub(super) fn sys_listns(
     nr_ns_ids: usize,
     flags: u32,
 ) -> SyscallResult {
+    const CLONE_NEWTIME_U32: u32 = 0x0000_0080;
     const CLONE_NEWNS_U32: u32 = 0x0002_0000;
     const CLONE_NEWCGROUP_U32: u32 = 0x0200_0000;
     const CLONE_NEWUTS_U32: u32 = 0x0400_0000;
@@ -1612,6 +1613,10 @@ pub(super) fn sys_listns(
                     CLONE_NEWNET_U32,
                     crate::namespace_proc_ino(crate::CLONE_NEWNET, proc.net_ns.id().raw()),
                 ),
+                (
+                    CLONE_NEWTIME_U32,
+                    crate::namespace_proc_ino(crate::CLONE_NEWTIME, proc.time_ns.id().raw()),
+                ),
             ],
         )
     })
@@ -1621,7 +1626,7 @@ pub(super) fn sys_listns(
         return Ok(0);
     }
 
-    let mut ids = [0u64; 7];
+    let mut ids = [0u64; 8];
     let mut len = 0usize;
     for &(ns_type, id) in &candidates {
         if req.ns_type != 0 && (req.ns_type & ns_type) == 0 {
@@ -1638,7 +1643,7 @@ pub(super) fn sys_listns(
     ids[..len].sort_unstable();
     let count = len.min(nr_ns_ids);
     if count > 0 {
-        let mut raw = [0u8; 56];
+        let mut raw = [0u8; 64];
         for (i, &id) in ids[..count].iter().enumerate() {
             raw[i * 8..i * 8 + 8].copy_from_slice(&id.to_ne_bytes());
         }

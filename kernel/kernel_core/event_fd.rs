@@ -911,6 +911,25 @@ impl TimerFdInstance {
         let abstime = (flags & TFD_TIMER_ABSTIME) != 0;
         let now_mono = crate::time::monotonic_ns();
         let now_real = crate::time::wall_clock_offset_ns().saturating_add(now_mono);
+        // Snapshot the caller's time namespace BEFORE acquiring `self.inner.lock()`
+        // so we never nest PCB locks underneath the timerfd spinlock.
+        let caller_time_ns = if abstime
+            && self.clockid != CLOCK_REALTIME
+            && crate::time_namespace::any_nonzero_timens_offsets()
+        {
+            crate::process::current_time_ns()
+        } else {
+            None
+        };
+        let now_clock = match self.clockid {
+            CLOCK_REALTIME => now_real,
+            CLOCK_BOOTTIME => caller_time_ns
+                .as_ref()
+                .map_or(now_mono, |tns| tns.apply_boottime_ns(now_mono)),
+            _ => caller_time_ns
+                .as_ref()
+                .map_or(now_mono, |tns| tns.apply_monotonic_ns(now_mono)),
+        };
 
         let (old_interval, old_remaining, expired_now) = {
             let mut g = self.inner.lock();
@@ -934,10 +953,11 @@ impl TimerFdInstance {
                 (old_int, old_rem, false)
             } else {
                 g.interval_ns = new_interval_ns;
-                if abstime && self.clockid == CLOCK_REALTIME && new_value_ns <= now_real {
-                    // Exact CLOCK_REALTIME past-deadline math (never clamps at boot-time
-                    // 0 in monotonic space, preserving exact overrun count and periodic phase).
-                    let overdue = now_real.saturating_sub(new_value_ns);
+                if abstime && new_value_ns <= now_clock {
+                    // Exact past-deadline math in the timer's clock domain (including
+                    // CLOCK_REALTIME and positive-offset TimeNamespace clocks), never
+                    // clamping at boot-time 0 in monotonic space.
+                    let overdue = now_clock.saturating_sub(new_value_ns);
                     if new_interval_ns == 0 {
                         g.expirations = 1;
                         g.expiry_mono_ns = None;
@@ -950,11 +970,7 @@ impl TimerFdInstance {
                     (old_int, old_rem, true)
                 } else {
                     let target_mono = if abstime {
-                        if self.clockid == CLOCK_REALTIME {
-                            now_mono.saturating_add(new_value_ns.saturating_sub(now_real))
-                        } else {
-                            new_value_ns
-                        }
+                        now_mono.saturating_add(new_value_ns.saturating_sub(now_clock))
                     } else {
                         now_mono.saturating_add(new_value_ns)
                     };

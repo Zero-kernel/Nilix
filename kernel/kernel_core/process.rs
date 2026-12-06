@@ -6084,6 +6084,9 @@ pub struct Process {
     /// EEVDF virtual-time fair scheduling and real-time enqueue state.
     pub eevdf: crate::sched_policy::EevdfEntity,
 
+    /// `SCHED_DEADLINE` Constant Bandwidth Server (CBS) runtime state.
+    pub dl: crate::sched_policy::DeadlineEntity,
+
     /// Non-zero timer tick deadline while this task is sleeping in `nanosleep` /
     /// `clock_nanosleep`. Treated as non-runnable by the scheduler until
     /// `now_tick >= sleep_until_tick` (or a signal/kill/ptrace interrupts it),
@@ -6417,12 +6420,18 @@ pub struct Process {
     /// User namespace for children (set by CLONE_NEWUSER)
     pub user_ns_for_children: Arc<crate::user_namespace::UserNamespace>,
 
-    // ========== UTS & Cgroup Namespace Support ==========
+    // ========== UTS, Cgroup & Time Namespace Support ==========
     /// UTS namespace of this process (isolated hostname / domainname)
     pub uts_ns: Arc<crate::uts_namespace::UtsNamespace>,
 
     /// Cgroup namespace of this process (isolated cgroup v2 hierarchy root)
     pub cgroup_ns: Arc<crate::cgroup_namespace::CgroupNamespace>,
+
+    /// Time namespace of this process (isolated CLOCK_MONOTONIC / CLOCK_BOOTTIME offsets)
+    pub time_ns: Arc<crate::time_namespace::TimeNamespace>,
+
+    /// Time namespace inherited by future child processes (modified by unshare/setns(CLONE_NEWTIME))
+    pub time_ns_for_children: Arc<crate::time_namespace::TimeNamespace>,
 
     // ========== F.2: Cgroup v2 Support ==========
     /// Cgroup ID this process belongs to.
@@ -7269,6 +7278,7 @@ impl Process {
                 sched_util_min: _,
                 sched_util_max: _,
                 eevdf: _,
+                dl: _,
                 sleep_until_tick: _,
                 oom_score_adj: _,
                 fs_base: _,
@@ -7294,6 +7304,8 @@ impl Process {
                 user_ns_for_children: _,
                 uts_ns: _,
                 cgroup_ns: _,
+                time_ns: _,
+                time_ns_for_children: _,
                 cgroup_id: _,
                 exec_in_progress: _,
                 procfs_unpublished: _,
@@ -7467,6 +7479,7 @@ impl Process {
         addr_of_mut!((*dst).eevdf).write(crate::sched_policy::EevdfEntity::new_initial(
             crate::sched_policy::NICE_0_LOAD,
         ));
+        addr_of_mut!((*dst).dl).write(crate::sched_policy::DeadlineEntity::default());
         addr_of_mut!((*dst).sleep_until_tick).write(AtomicU64::new(0));
         addr_of_mut!((*dst).oom_score_adj).write(0);
         // TLS 支持
@@ -7507,6 +7520,9 @@ impl Process {
         addr_of_mut!((*dst).uts_ns).write(crate::uts_namespace::ROOT_UTS_NAMESPACE.clone());
         addr_of_mut!((*dst).cgroup_ns)
             .write(crate::cgroup_namespace::ROOT_CGROUP_NAMESPACE.clone());
+        addr_of_mut!((*dst).time_ns).write(crate::time_namespace::ROOT_TIME_NAMESPACE.clone());
+        addr_of_mut!((*dst).time_ns_for_children)
+            .write(crate::time_namespace::ROOT_TIME_NAMESPACE.clone());
         // Cgroup v2 - default to root cgroup
         addr_of_mut!((*dst).cgroup_id).write(0);
         // Not mid-exec at construction.
@@ -8336,8 +8352,15 @@ impl Process {
     #[inline]
     pub fn enter_ready_at(&mut self, now_tick: u64) {
         let on_cpu = self.on_cpu.load(Ordering::Acquire);
+        let waking_from_non_runnable = matches!(
+            self.state,
+            ProcessState::Blocked | ProcessState::Sleeping | ProcessState::Stopped
+        ) || self.stopped;
         let starts_new_epoch = self.state != ProcessState::Ready || self.stopped || on_cpu;
         self.state = ProcessState::Ready;
+        if waking_from_non_runnable && self.sched_policy == crate::sched_policy::SCHED_DEADLINE {
+            self.dl.needs_cbs_wakeup = true;
+        }
         if starts_new_epoch {
             self.wait_ticks = 0;
             self.wait_age_tick = now_tick;
@@ -8372,6 +8395,9 @@ impl Process {
     #[inline]
     pub fn enter_blocked_at(&mut self, now_tick: u64) {
         self.state = ProcessState::Blocked;
+        if self.sched_policy == crate::sched_policy::SCHED_DEADLINE {
+            self.dl.needs_cbs_wakeup = true;
+        }
         self.wait_ticks = 0;
         self.wait_age_tick = now_tick;
     }
@@ -8413,10 +8439,14 @@ impl Process {
     /// Inherit POSIX/Linux scheduling policy, nice value, RT/deadline
     /// parameters, and honor `SCHED_RESET_ON_FORK` for child processes/threads.
     pub fn inherit_sched_from(&mut self, parent: &Process) {
+        // Release any stale/raced CBS bandwidth before overwriting scheduling
+        // parameters, and never copy SCHED_DEADLINE into an unadmitted child.
+        self.dl.release_bandwidth();
         self.sched_reset_on_fork = false;
         self.sched_util_min = parent.sched_util_min;
         self.sched_util_max = parent.sched_util_max;
-        if parent.sched_reset_on_fork {
+        if parent.sched_reset_on_fork || parent.sched_policy == crate::sched_policy::SCHED_DEADLINE
+        {
             // Linux SCHED_RESET_ON_FORK only resets RT/deadline policies
             // (SCHED_FIFO=1, SCHED_RR=2, SCHED_DEADLINE=6) to SCHED_OTHER=0; it
             // preserves SCHED_BATCH(3) and SCHED_IDLE(5) so an unprivileged
@@ -8442,9 +8472,9 @@ impl Process {
         } else {
             self.sched_policy = parent.sched_policy;
             self.sched_rt_priority = parent.sched_rt_priority;
-            self.sched_runtime = parent.sched_runtime;
-            self.sched_deadline = parent.sched_deadline;
-            self.sched_period = parent.sched_period;
+            self.sched_runtime = 0;
+            self.sched_deadline = 0;
+            self.sched_period = 0;
             self.nice = parent.nice;
             self.priority = parent.priority;
             self.base_dynamic_priority = parent.base_dynamic_priority;
@@ -9504,6 +9534,57 @@ pub fn poll_sleep_wake_tick(cpu: usize, now_tick: u64) -> bool {
     SLEEP_WAKE_TRACKERS[cpu].poll(now_tick)
 }
 
+/// Per-CPU lock-free `SCHED_DEADLINE` CBS replenishment deadline trackers.
+static DL_REPLENISH_TRACKERS: [crate::sched_policy::PerCpuDeadlineTracker; cpu_local::MAX_CPUS] =
+    [const { crate::sched_policy::PerCpuDeadlineTracker::new() }; cpu_local::MAX_CPUS];
+
+/// Record a throttled `SCHED_DEADLINE` replenishment timestamp (ns) on `cpu`.
+#[inline]
+pub fn note_dl_replenish_ns(cpu: usize, replenish_ns: u64) {
+    if replenish_ns == 0 || cpu >= cpu_local::MAX_CPUS {
+        return;
+    }
+    DL_REPLENISH_TRACKERS[cpu].note(replenish_ns);
+}
+
+/// Snapshot the `SCHED_DEADLINE` replenishment overflow epoch before a full ready-queue scan.
+#[inline]
+pub fn begin_dl_full_scan(cpu: usize) -> u64 {
+    if cpu >= cpu_local::MAX_CPUS {
+        return 0;
+    }
+    DL_REPLENISH_TRACKERS[cpu].begin_full_scan()
+}
+
+/// Clear `cpu`'s `SCHED_DEADLINE` replenishment overflow fallback after a complete scan.
+#[inline]
+pub fn finish_dl_full_scan(cpu: usize, start_epoch: u64) {
+    if cpu >= cpu_local::MAX_CPUS {
+        return;
+    }
+    DL_REPLENISH_TRACKERS[cpu].finish_full_scan(start_epoch);
+}
+
+/// Lock-free timer-tick poll returning `true` when any tracked `SCHED_DEADLINE`
+/// replenishment window on `cpu` has elapsed.
+#[inline]
+pub fn poll_dl_replenish_ns(cpu: usize, now_ns: u64) -> bool {
+    if cpu >= cpu_local::MAX_CPUS {
+        return false;
+    }
+    DL_REPLENISH_TRACKERS[cpu].poll(now_ns)
+}
+
+/// Query the earliest pending `SCHED_DEADLINE` replenishment timestamp (ns) on `cpu`
+/// for tickless `NO_HZ_IDLE` deadline planning.
+#[inline]
+pub fn earliest_dl_replenish_ns(cpu: usize) -> Option<u64> {
+    if cpu >= cpu_local::MAX_CPUS {
+        return None;
+    }
+    DL_REPLENISH_TRACKERS[cpu].earliest()
+}
+
 /// Query the earliest pending sleep wake tick on `cpu` for tickless `NO_HZ_IDLE`
 /// deadline planning (`Some(0)` indicates overflow fallback -> cap to 1 ms).
 #[inline]
@@ -10221,6 +10302,9 @@ fn try_recycle_reaped_pcb(
             return;
         };
         let mut proc = process_mutex.lock();
+        // Defensively release any lingering CBS bandwidth before parking the
+        // PCB in the recycle pool (parking suppresses `Drop for DeadlineEntity`).
+        proc.dl.release_bandwidth();
         let owner_key = proc
             ._heap_charge
             .as_ref()
@@ -10381,6 +10465,15 @@ fn try_recycle_reaped_pcb(
                     &crate::cgroup_namespace::ROOT_CGROUP_NAMESPACE,
                 ) {
                     proc.cgroup_ns = crate::cgroup_namespace::ROOT_CGROUP_NAMESPACE.clone();
+                }
+                if !Arc::ptr_eq(&proc.time_ns, &crate::time_namespace::ROOT_TIME_NAMESPACE) {
+                    proc.time_ns = crate::time_namespace::ROOT_TIME_NAMESPACE.clone();
+                }
+                if !Arc::ptr_eq(
+                    &proc.time_ns_for_children,
+                    &crate::time_namespace::ROOT_TIME_NAMESPACE,
+                ) {
+                    proc.time_ns_for_children = crate::time_namespace::ROOT_TIME_NAMESPACE.clone();
                 }
                 (true, owner_key, child_uid.unwrap(), proc.name.capacity())
             }
@@ -10630,6 +10723,7 @@ fn try_pop_recycled_pcb_for_fork(
                 sched_util_min: _,
                 sched_util_max: _,
                 eevdf: _,
+                dl: _,
                 sleep_until_tick: _,
                 oom_score_adj: _,
                 fs_base: _,
@@ -10655,6 +10749,8 @@ fn try_pop_recycled_pcb_for_fork(
                 user_ns_for_children: _,
                 uts_ns: _,
                 cgroup_ns: _,
+                time_ns: _,
+                time_ns_for_children: _,
                 cgroup_id: _,
                 exec_in_progress: _,
                 procfs_unpublished: _,
@@ -10802,6 +10898,7 @@ fn try_pop_recycled_pcb_for_fork(
         proc.sched_util_max = 1024;
         proc.eevdf =
             crate::sched_policy::EevdfEntity::new_initial(crate::sched_policy::NICE_0_LOAD);
+        proc.dl.release_bandwidth();
         proc.sleep_until_tick.store(0, Ordering::Release);
         proc.oom_score_adj = 0;
         proc.fs_base = 0;
@@ -16580,6 +16677,7 @@ pub fn try_defer_pending_process_exit(pid: ProcessId) -> IrqExitDefer {
     // Only after that claim succeeds may the IRQ path consume the request and
     // publish the provisional lifecycle state used by deferred teardown.
     proc.state = ProcessState::Zombie;
+    proc.dl.release_bandwidth();
     proc.exit_code = Some(exit_code);
     proc.pending_kill.store(false, Ordering::Release);
     IrqExitDefer::Queued
@@ -17991,6 +18089,17 @@ pub fn current_cgroup_ns() -> Option<Arc<crate::cgroup_namespace::CgroupNamespac
     let slot = table.get(pid)?;
     let proc = slot.as_ref()?.lock();
     Some(proc.cgroup_ns.clone())
+}
+
+/// Returns the current process's time namespace.
+pub fn current_time_ns() -> Option<Arc<crate::time_namespace::TimeNamespace>> {
+    let pid = current_pid()?;
+    with_process_ref(pid, |process| process.lock().time_ns.clone())
+}
+
+/// Fast check whether the current process's active time namespace has non-zero clock offsets.
+pub fn current_process_has_timens_offsets() -> bool {
+    current_time_ns().is_some_and(|ns| ns.has_nonzero_offsets())
 }
 
 /// 获取当前进程的网络命名空间
@@ -21097,6 +21206,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                 return;
             }
             proc.state = ProcessState::Zombie;
+            proc.dl.release_bandwidth();
             proc.exit_code = Some(exit_code);
             parent_pid = proc.ppid;
             vfork_parent = proc.vfork_parent.take();
@@ -23712,6 +23822,7 @@ pub fn cleanup_zombie(pid: ProcessId) {
                     let mm_sole_owner = Arc::strong_count(&proc.mm) == 1;
                     if proc.memory_space == 0 || mm_sole_owner {
                         proc.state = ProcessState::Terminated;
+                        proc.dl.release_bandwidth();
                         let reaped_pid = proc.pid;
                         let reaped_generation = proc.generation;
                         let tgid = proc.tgid;
@@ -23773,6 +23884,7 @@ pub fn cleanup_zombie(pid: ProcessId) {
                         && proc.teardown_done.load(Ordering::Acquire)
                     {
                         proc.state = ProcessState::Terminated;
+                        proc.dl.release_bandwidth();
                         let reaped_pid = proc.pid;
                         let reaped_generation = proc.generation;
                         let tgid = proc.tgid;

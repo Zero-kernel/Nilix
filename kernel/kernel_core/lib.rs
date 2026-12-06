@@ -110,6 +110,7 @@ pub mod signal_frame;
 pub mod steal_hint;
 pub mod syscall;
 pub mod time;
+pub mod time_namespace;
 pub mod tty;
 pub mod tuntap;
 pub mod unix_socket;
@@ -159,6 +160,7 @@ pub use process::{
     current_net_ns_id,    // Network namespace ID for partitioning
     current_pid,
     current_supplementary_groups,
+    current_time_ns, // Time namespace
     current_umask,
     current_uts_ns, // UTS namespace
     // Seccomp/Pledge support
@@ -339,6 +341,12 @@ pub use cgroup_namespace::{
     clone_cgroup_namespace, init as init_cgroup_namespace, root_cgroup_namespace, CgroupNamespace,
     CgroupNamespaceFd, CgroupNsError, CLONE_NEWCGROUP, MAX_CGROUP_NS_LEVEL, ROOT_CGROUP_NAMESPACE,
 };
+// Time namespace support
+pub use time_namespace::{
+    clone_time_namespace, init as init_time_namespace, root_time_namespace, TimeNamespace,
+    TimeNamespaceFd, TimeNsError, TimeNsOffsets, CLONE_NEWTIME, MAX_TIME_NS_LEVEL,
+    ROOT_TIME_NAMESPACE,
+};
 
 /// `CLONE_NEWNS` flag for mount namespaces.
 pub const CLONE_NEWNS: u64 = 0x0002_0000;
@@ -363,7 +371,8 @@ pub const fn namespace_proc_ino(ns_type: u64, ns_id: u64) -> u64 {
         CLONE_NEWPID => 4,
         CLONE_NEWCGROUP => 5,
         CLONE_NEWUSER => 6,
-        _ => 7,
+        CLONE_NEWTIME => 7,
+        _ => 8,
     };
     if ns_id < NS_INO_STRIDE {
         NS_INO_BASE + band * NS_INO_STRIDE + ns_id
