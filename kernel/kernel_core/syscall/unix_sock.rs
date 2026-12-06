@@ -948,20 +948,6 @@ pub(super) fn sys_unix_bind(
     }
 }
 
-pub(super) fn sys_unix_listen(cap_id: cap::CapId, unix_id: u64, backlog: i32) -> SyscallResult {
-    let (entry, sock) = resolve_unix_socket(cap_id, unix_id)?;
-    if !entry.rights.allows(cap::CapRights::LISTEN) {
-        return Err(SyscallError::EACCES);
-    }
-    let effective_backlog = if backlog <= 0 { 1u32 } else { backlog as u32 };
-    let proc_ctx = lsm_current_process_ctx().ok_or(SyscallError::ESRCH)?;
-    let lsm_ctx = sock.lsm_ctx(Some(cap_id));
-    lsm::hook_net_listen(&proc_ctx, &lsm_ctx, effective_backlog).map_err(lsm_error_to_syscall)?;
-
-    unix_socket::listen_unix(&sock, effective_backlog)?;
-    Ok(0)
-}
-
 pub(super) fn sys_unix_accept(
     cap_id: cap::CapId,
     unix_id: u64,
@@ -2496,20 +2482,4 @@ pub(super) fn sys_unix_getsockopt_resolved(
         }
         _ => Err(SyscallError::ENOPROTOOPT),
     }
-}
-
-pub(super) fn sys_unix_shutdown(cap_id: cap::CapId, unix_id: u64, how: i32) -> SyscallResult {
-    if !(0..=2).contains(&how) {
-        return Err(SyscallError::EINVAL);
-    }
-    let (entry, sock) = resolve_unix_socket(cap_id, unix_id)?;
-    if how != 0 && !entry.rights.allows(cap::CapRights::WRITE) {
-        return Err(SyscallError::EACCES);
-    }
-    let proc_ctx = lsm_current_process_ctx().ok_or(SyscallError::ESRCH)?;
-    let lsm_ctx = sock.lsm_ctx(Some(cap_id));
-    lsm::hook_net_shutdown(&proc_ctx, &lsm_ctx, how).map_err(lsm_error_to_syscall)?;
-
-    unix_socket::shutdown_unix(&sock, how)?;
-    Ok(0)
 }

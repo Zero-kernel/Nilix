@@ -2594,41 +2594,60 @@ fn try_dispatch_tier1_leaf(
                 return None;
             }
             let sig_i32 = arg1 as i32;
-            let sig_is_dfl =
-                (1..=64).contains(&sig_i32) && (non_dfl & (1u64 << (sig_i32 - 1))) == 0;
-            let fast_res = if sig_is_dfl
-                && tg_ptr != 0
+            if sig_i32 == 0
+                && lsm::is_permissive_noop()
                 && tgid == pid as u64
+                && ns_tgid != 0
                 && (arg0 as i32) > 0
-                && (arg0 as u64) == ns_tid
+                && (arg0 as u64) == ns_tgid
             {
-                let visible_pid = if ns_tgid != 0 { ns_tgid } else { tgid };
-                sys_kill_self_blocked_direct(tg_ptr, visible_pid, uid_gid as u32, sig_i32, blocked)
-            } else {
-                None
-            };
-            let fast_res = fast_res.or_else(|| {
-                sys_kill_self_blocked_fast_on_cpu(cpu, pid, arg0 as i32, sig_i32, sig_is_dfl)
-            });
-            match fast_res {
-                Some((Ok(v), true)) => {
-                    if audit::is_active() {
-                        let _ = audit::emit_syscall_fast(
-                            62,
-                            &args,
-                            false,
-                            AuditOutcome::Success,
-                            0,
-                            tgid as u32,
-                            euid_egid as u32,
-                            (euid_egid >> 32) as u32,
-                            crate::time::get_ticks(),
-                        );
-                    }
-                    Ok(v)
+                if audit::is_active() {
+                    emit_tier1_audit(cpu, 62, &args, tgid, euid_egid);
                 }
-                Some((Err(e), true)) => Err(e),
-                _ => return None,
+                Ok(0)
+            } else {
+                let sig_is_dfl =
+                    (1..=64).contains(&sig_i32) && (non_dfl & (1u64 << (sig_i32 - 1))) == 0;
+                let fast_res = if sig_is_dfl
+                    && tg_ptr != 0
+                    && tgid == pid as u64
+                    && (arg0 as i32) > 0
+                    && (arg0 as u64) == ns_tid
+                {
+                    let visible_pid = if ns_tgid != 0 { ns_tgid } else { tgid };
+                    sys_kill_self_blocked_direct(
+                        tg_ptr,
+                        visible_pid,
+                        uid_gid as u32,
+                        sig_i32,
+                        blocked,
+                    )
+                } else {
+                    None
+                };
+                let fast_res = fast_res.or_else(|| {
+                    sys_kill_self_blocked_fast_on_cpu(cpu, pid, arg0 as i32, sig_i32, sig_is_dfl)
+                });
+                match fast_res {
+                    Some((Ok(v), true)) => {
+                        if audit::is_active() {
+                            let _ = audit::emit_syscall_fast(
+                                62,
+                                &args,
+                                false,
+                                AuditOutcome::Success,
+                                0,
+                                tgid as u32,
+                                euid_egid as u32,
+                                (euid_egid >> 32) as u32,
+                                crate::time::get_ticks(),
+                            );
+                        }
+                        Ok(v)
+                    }
+                    Some((Err(e), true)) => Err(e),
+                    _ => return None,
+                }
             }
         }
         63 => {
@@ -2918,15 +2937,21 @@ fn try_dispatch_tier1_leaf(
                 None => return None,
             }
         }
-        436 if arg2 == 0 => {
+        436 if (arg2 as u32) == 0 || (arg2 as u32) == 4 => {
             let tgid = slot.tgid() as usize;
             let files_ptr = slot.files_table_ptr();
             let cap_ptr = slot.cap_table_ptr();
             if !slot.verify_seqlock() {
                 return None;
             }
-            match sys_close_range_fast_on_cpu(tgid, arg0 as u32, arg1 as u32, 0, files_ptr, cap_ptr)
-            {
+            match sys_close_range_fast_on_cpu(
+                tgid,
+                arg0 as u32,
+                arg1 as u32,
+                arg2 as u32,
+                files_ptr,
+                cap_ptr,
+            ) {
                 Some(r) => r,
                 None => return None,
             }
@@ -3973,6 +3998,7 @@ fn try_dispatch_tier1_leaf(
                 }
             }
         }
+        329 if (arg3 as i32) != -1 => Err(SyscallError::EINVAL),
         329 if arg1 <= 4096 && (arg3 as i32) == -1 => {
             sys_mprotect(arg0 as usize, arg1 as usize, arg2 as i32)
         }
@@ -4172,7 +4198,85 @@ fn try_dispatch_tier1_leaf(
             Some(r) => r,
             None => sys_recvmsg(arg0 as i32, arg1 as *mut MsgHdr, arg2 as i32),
         },
-        52 => sys_getpeername(arg0 as i32, arg1 as *mut SockAddrIn, arg2 as *mut u32, None),
+        48 => {
+            if !slot.is_root_user_ns() {
+                return None;
+            }
+            let tgid = slot.tgid() as ProcessId;
+            let uid_gid = slot.uid_gid();
+            let euid_egid = slot.euid_egid();
+            let files_ptr = slot.files_table_ptr();
+            let cap_ptr = slot.cap_table_ptr();
+            let caller_ns_id = cap::NamespaceId::new(slot.net_ns_id());
+            if !slot.verify_seqlock() {
+                return None;
+            }
+            match sys_shutdown_fast_on_cpu(
+                pid,
+                tgid,
+                uid_gid,
+                euid_egid,
+                files_ptr,
+                cap_ptr,
+                caller_ns_id,
+                arg0 as i32,
+                arg1 as i32,
+            ) {
+                Some(r) => r,
+                None => sys_shutdown(arg0 as i32, arg1 as i32),
+            }
+        }
+        50 => {
+            if !slot.is_root_user_ns() {
+                return None;
+            }
+            let tgid = slot.tgid() as ProcessId;
+            let uid_gid = slot.uid_gid();
+            let euid_egid = slot.euid_egid();
+            let files_ptr = slot.files_table_ptr();
+            let cap_ptr = slot.cap_table_ptr();
+            let caller_ns_id = cap::NamespaceId::new(slot.net_ns_id());
+            if !slot.verify_seqlock() {
+                return None;
+            }
+            match sys_listen_fast_on_cpu(
+                pid,
+                tgid,
+                uid_gid,
+                euid_egid,
+                files_ptr,
+                cap_ptr,
+                caller_ns_id,
+                arg0 as i32,
+                arg1 as i32,
+            ) {
+                Some(r) => r,
+                None => sys_listen(arg0 as i32, arg1 as i32),
+            }
+        }
+        52 => {
+            let files_ptr = slot.files_table_ptr();
+            let cap_ptr = slot.cap_table_ptr();
+            let net_ns_id = cap::NamespaceId::new(slot.net_ns_id());
+            if !slot.verify_seqlock() {
+                return None;
+            }
+            match sys_getpeername_fast_on_cpu(
+                cpu,
+                pid,
+                files_ptr,
+                cap_ptr,
+                net_ns_id,
+                arg0 as i32,
+                arg1 as *mut SockAddrIn,
+                arg2 as *mut u32,
+            ) {
+                Some(r) => r,
+                None => {
+                    sys_getpeername(arg0 as i32, arg1 as *mut SockAddrIn, arg2 as *mut u32, None)
+                }
+            }
+        }
         75 => {
             let files_ptr = slot.files_table_ptr();
             if !slot.verify_seqlock() {
@@ -5156,6 +5260,50 @@ fn try_dispatch_tier1_leaf(
             Ok(0)
         }
         317 if (arg0 as u32) > 2 => Err(SyscallError::EINVAL),
+        317 if (arg0 as u32) == 2 => {
+            let euid_egid = slot.euid_egid();
+            let tgid = slot.tgid();
+            if !slot.verify_seqlock() {
+                return None;
+            }
+            let r = if (arg1 as u32) != 0 {
+                Err(SyscallError::EINVAL)
+            } else if arg2 == 0 {
+                Err(SyscallError::EFAULT)
+            } else {
+                let mut raw = [0u8; 4];
+                if crate::usercopy::copy_from_user_safe_on_cpu(
+                    cpu,
+                    pid,
+                    &mut raw,
+                    arg2 as *const u8,
+                )
+                .is_err()
+                {
+                    Err(SyscallError::EFAULT)
+                } else {
+                    const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
+                    const SECCOMP_RET_KILL_THREAD: u32 = 0x0000_0000;
+                    const SECCOMP_RET_TRAP: u32 = 0x0003_0000;
+                    const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+                    const SECCOMP_RET_LOG: u32 = 0x7ffc_0000;
+                    const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+                    match u32::from_ne_bytes(raw) {
+                        SECCOMP_RET_KILL_PROCESS
+                        | SECCOMP_RET_KILL_THREAD
+                        | SECCOMP_RET_TRAP
+                        | SECCOMP_RET_ERRNO
+                        | SECCOMP_RET_LOG
+                        | SECCOMP_RET_ALLOW => Ok(0),
+                        _ => Err(SyscallError::EOPNOTSUPP),
+                    }
+                }
+            };
+            if r.is_ok() && audit::is_active() {
+                emit_tier1_audit(cpu, 317, &args, tgid, euid_egid);
+            }
+            r
+        }
         // Zero-signal probes (`sig == 0`): can never deliver a signal or terminate self.
         200 if (arg1 as i32) == 0 => {
             let euid_egid = slot.euid_egid();

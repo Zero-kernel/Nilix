@@ -4893,6 +4893,28 @@ impl FdState {
         }
     }
 
+    /// Fast check whether any open descriptor exists in `lo..=hi`.
+    ///
+    /// Used by `sys_close_range_fast_on_cpu` so empty ranges (including wide
+    /// ranges such as `close_range(100, ~0U, 0)` or ranges when epoll watches
+    /// exist on unrelated FDs) can return `Ok(0)` immediately without touching
+    /// `CapTable` or `epoll`.
+    #[inline]
+    pub(crate) fn has_any_fd_in_range(&self, lo: i32, hi: i32) -> bool {
+        if self.fd_table.is_empty() || lo > hi {
+            return false;
+        }
+        if (hi - lo) < 32 {
+            for fd in lo..=hi {
+                if self.fd_table.contains_key(&fd) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        self.fd_table.keys().any(|&fd| fd >= lo && fd <= hi)
+    }
+
     /// Single-lock fast `close_range(lo..=hi, 0)` for capability-free descriptors
     /// without acquiring `CapTable` lock or zero-initializing an `Option` array.
     /// Removes all cap-free FDs in `lo..=hi` into `out[..count]` and returns

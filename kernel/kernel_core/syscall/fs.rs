@@ -5988,8 +5988,14 @@ pub(super) fn sys_readahead_fast_on_cpu(
     }
 }
 
-/// Fast-leaf `close_range(first, last, 0)` (436) for small ranges when no epoll
-/// instances are active, operating directly on `files_ptr` and `cap_ptr`.
+/// Fast-leaf `close_range(first, last, flags)` (436) operating directly on
+/// `files_ptr` and `cap_ptr`.
+///
+/// - Any empty range (`!has_any_fd_in_range(lo, hi)`) for `flags == 0` or
+///   `CLOSE_RANGE_CLOEXEC` returns `Ok(0)` immediately — even for wide ranges
+///   (`span >= 32`) or while unrelated epoll watches are active.
+/// - Non-empty small ranges (`flags == 0`, `span < 32`, no active epoll watches)
+///   close descriptors directly under `files_ptr` / `(files_ptr, cap_ptr)`.
 #[inline(never)]
 pub(super) fn sys_close_range_fast_on_cpu(
     tgid: ProcessId,
@@ -5999,7 +6005,7 @@ pub(super) fn sys_close_range_fast_on_cpu(
     files_ptr: usize,
     cap_ptr: usize,
 ) -> Option<SyscallResult> {
-    if flags != 0 || files_ptr == 0 || cap_ptr == 0 {
+    if (flags != 0 && flags != CLOSE_RANGE_CLOEXEC) || files_ptr == 0 || cap_ptr == 0 {
         return None;
     }
     if first > last {
@@ -6011,8 +6017,13 @@ pub(super) fn sys_close_range_fast_on_cpu(
     let lo = first as i32;
     let hi = last.min(i32::MAX as u32) as i32;
     let span = (hi - lo) as usize;
-    if span >= 32 || crate::epoll::has_active_watches() {
-        return None;
+    if flags == CLOSE_RANGE_CLOEXEC || span >= 32 || crate::epoll::has_active_watches() {
+        let has_any = unsafe {
+            crate::process::with_files_ptr_locked(files_ptr, |files| {
+                files.has_any_fd_in_range(lo, hi)
+            })
+        };
+        return if has_any { None } else { Some(Ok(0)) };
     }
     if span < 8 {
         let mut removed =
@@ -10156,5 +10167,28 @@ mod vfs_abi_tests {
 
         crate::unix_socket::close_unix_socket(sa.id);
         crate::unix_socket::close_unix_socket(sb.id);
+    }
+
+    #[test]
+    fn close_range_has_any_fd_in_range_bounds() {
+        let table = crate::process::FilesTable::new();
+        let mut files = table.lock();
+        assert!(!files.has_any_fd_in_range(0, i32::MAX));
+        assert!(!files.has_any_fd_in_range(500, 505));
+
+        let desc = crate::process::FileDescriptor::try_new(
+            crate::process::ConsoleFile { readable: false },
+            mm::HeapClass::SocketObject,
+        )
+        .expect("console desc");
+        files.fd_table.try_insert(7, desc).expect("insert fd 7");
+
+        assert!(!files.has_any_fd_in_range(0, 6));
+        assert!(files.has_any_fd_in_range(7, 7));
+        assert!(files.has_any_fd_in_range(0, 7));
+        assert!(files.has_any_fd_in_range(7, 20));
+        assert!(!files.has_any_fd_in_range(8, 30));
+        assert!(!files.has_any_fd_in_range(8, i32::MAX));
+        assert!(files.has_any_fd_in_range(0, i32::MAX));
     }
 }
