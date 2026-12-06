@@ -3275,7 +3275,7 @@ impl Vfs {
         euid: u32,
         egid: u32,
         event_seq: u64,
-    ) -> Result<Option<FileDescriptor>, FsError> {
+    ) -> Result<Option<(FileDescriptor, u64, u64)>, FsError> {
         if !lsm::is_permissive_noop()
             || kernel_core::fs_notify::has_active_watches()
             || kernel_core::syscall::has_active_landlock_fs_domains()
@@ -3324,8 +3324,11 @@ impl Vfs {
         }
         resolved.mount.clear_expire_mark();
         let prepared = PreparedFileHandle::try_new()?.bind_mount_only_owned(resolved.mount);
-        let fd = prepared.finalize(resolved.inode, flags, true);
-        Ok(Some(fd))
+        let fd = resolved.inode.open(flags, prepared)?;
+        if fd.is_namespace_fd() {
+            return Ok(None);
+        }
+        Ok(Some((fd, stat.dev, stat.ino)))
     }
 
     /// Zero-`OperationContext` fast path for pure `O_RDONLY` opens on existing
@@ -3337,7 +3340,7 @@ impl Vfs {
         euid: u32,
         egid: u32,
         event_seq: u64,
-    ) -> Result<Option<FileDescriptor>, FsError> {
+    ) -> Result<Option<(FileDescriptor, u64, u64)>, FsError> {
         self.fast_open_rdonly_at(None, name, open_flags, euid, egid, event_seq)
     }
 
@@ -3412,7 +3415,10 @@ impl Vfs {
             } else {
                 None
             };
-            let eff_perm = ((mode as u16) & 0o7777) & !umask;
+            let mut eff_perm = ((mode as u16) & 0o7777) & !umask;
+            if euid != 0 {
+                eff_perm &= !0o6000;
+            }
             let mutation = topology.setup(euid, egid);
             let inode = parent.mount.fs.create(
                 &parent.inode,
@@ -13526,11 +13532,14 @@ mod tests {
             Err(FsError::Invalid)
         ));
 
-        // openat O_RDONLY relative to dirfd reads expected content; O_NOFOLLOW on symlink -> ELOOP.
-        let opened = vfs
+        // openat O_RDONLY relative to dirfd reads expected content & returns (dev, ino);
+        // O_NOFOLLOW on symlink -> ELOOP.
+        let (opened, open_dev, open_ino) = vfs
             .fast_open_rdonly_at(Some(&dir_fd), "file.txt", OpenFlags::O_RDONLY, 0, 0, seq)
             .unwrap()
             .expect("rel fast open");
+        assert_eq!(open_dev, st_abs.dev);
+        assert_eq!(open_ino, st_abs.ino);
         let mut data = [0u8; 32];
         let nr = opened
             .as_any()
@@ -13552,6 +13561,36 @@ mod tests {
             ),
             Err(FsError::SymlinkLoop)
         ));
+
+        // Non-root fast_open_create_abs strips set-ID bits (matching creation_mode).
+        assert_eq!(
+            vfs.fast_chmod_abs("/dir", 0o777, false, 0, 0, seq).unwrap(),
+            Some(())
+        );
+        let created_nonroot = vfs
+            .fast_open_create_abs(
+                "/dir/nonroot_suid.txt",
+                OpenFlags::O_CREAT | OpenFlags::O_WRONLY,
+                0o6755,
+                0o022,
+                1000,
+                1000,
+                seq,
+            )
+            .unwrap()
+            .expect("non-root fast_open_create_abs");
+        drop(created_nonroot);
+        let (st_nonroot, _) = vfs
+            .fast_stat_at(Some(&dir_fd), "nonroot_suid.txt", true, 0, 0, seq)
+            .unwrap()
+            .unwrap();
+        assert_eq!(st_nonroot.mode.perm, 0o0755);
+        vfs.unlink_trusted("/dir/nonroot_suid.txt", Some(false))
+            .unwrap();
+        assert_eq!(
+            vfs.fast_chmod_abs("/dir", 0o755, false, 0, 0, seq).unwrap(),
+            Some(())
+        );
 
         // utimensat relative to dirfd updates timestamps on regular file without clearing cache.
         assert_eq!(
@@ -13657,7 +13696,7 @@ mod tests {
             .unwrap()
             .expect("O_PATH dirfd fast stat");
         assert_eq!(st.size, 8);
-        let opened = vfs
+        let (opened, open_dev, open_ino) = vfs
             .fast_open_rdonly_at(
                 Some(&opath_dir_fd),
                 "data.txt",
@@ -13668,6 +13707,8 @@ mod tests {
             )
             .unwrap()
             .expect("O_PATH dirfd fast open");
+        assert_eq!(open_dev, st.dev);
+        assert_eq!(open_ino, st.ino);
         drop(opened);
 
         // Detach `/mnt` with MNT_DETACH while opath_dir_fd is still open:
@@ -13690,6 +13731,39 @@ mod tests {
             )
             .unwrap()
             .is_none());
+
+        // Pinned bpffs object reports FileType::Regular, but BpfPinnedInode::open
+        // must reject direct opens with ENXIO (FsError::NoDevice) on the dirfd fast path.
+        vfs.create_trusted("/bpf", FileMode::directory(0o755))
+            .unwrap();
+        let bpffs = crate::bpffs::BpfFs::try_new().unwrap();
+        bpffs
+            .root_inode()
+            .as_any()
+            .downcast_ref::<crate::bpffs::BpfDirInode>()
+            .unwrap()
+            .pin_object("prog", Arc::new(42u32), 0, 0)
+            .unwrap();
+        vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/bpf", bpffs)
+            .unwrap();
+        let bpf_ctx = context_at(&vfs, "/", "/", 0);
+        let (bpf_dir_fd, _) = vfs
+            .open_at_authorized_with_stat(
+                None,
+                "/bpf",
+                OpenFlags::from_bits(OpenFlags::O_RDONLY | OpenFlags::O_DIRECTORY),
+                0,
+                ResolveFlags::empty(),
+                PreparedFileHandle::try_new,
+                bpf_ctx,
+                true,
+                |_, _, _| Ok(()),
+            )
+            .unwrap();
+        assert!(matches!(
+            vfs.fast_open_rdonly_at(Some(&bpf_dir_fd), "prog", OpenFlags::O_RDONLY, 0, 0, seq),
+            Err(FsError::NoDevice)
+        ));
     }
 
     #[test]

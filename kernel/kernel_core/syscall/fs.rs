@@ -9149,16 +9149,17 @@ pub(super) fn sys_statx_at_fast(
     event_seq: u64,
 ) -> Option<SyscallResult> {
     const AT_SYMLINK_NOFOLLOW: i32 = 0x100;
+    const AT_NO_AUTOMOUNT: i32 = 0x800;
     const AT_EMPTY_PATH: i32 = 0x1000;
     const AT_STATX_SYNC_MASK: i32 = 0x6000;
-    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH | AT_STATX_SYNC_MASK) != 0 {
+    if path.is_null() || statxbuf.is_null() {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    if flags & !(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH | AT_STATX_SYNC_MASK) != 0 {
         return Some(Err(SyscallError::EINVAL));
     }
     if flags & AT_EMPTY_PATH != 0 {
         return None;
-    }
-    if path.is_null() || statxbuf.is_null() {
-        return Some(Err(SyscallError::EFAULT));
     }
     let cb = get_vfs_fast_abs_callbacks()?;
     let mut stack = [core::mem::MaybeUninit::<u8>::uninit(); 256];
@@ -9715,6 +9716,8 @@ pub(super) fn sys_open_at_fast_on_cpu(
     cpu: usize,
     pid: ProcessId,
     files_ptr: usize,
+    cap_ptr: usize,
+    cgroup_id: u64,
     dirfd: i32,
     path: *const u8,
     open_flags: u32,
@@ -9731,10 +9734,14 @@ pub(super) fn sys_open_at_fast_on_cpu(
         0o3 | O_CREAT | 0o200 | 0o1000 | 0o2000 | 0o4000 | 0o400000 | 0o2000000 | 0o100000;
     let is_creat = (open_flags & O_CREAT) != 0;
     if is_creat {
-        if (open_flags & !CREAT_ALLOWED) != 0 {
+        if dirfd != AT_FDCWD || (open_flags & !CREAT_ALLOWED) != 0 {
             return None;
         }
-    } else if (open_flags & !RDONLY_ALLOWED) != 0 {
+    } else if (open_flags & !RDONLY_ALLOWED) != 0
+        || files_ptr == 0
+        || cap_ptr == 0
+        || cgroup_id != 0
+    {
         return None;
     }
     if path.is_null() {
@@ -9757,42 +9764,77 @@ pub(super) fn sys_open_at_fast_on_cpu(
     let Ok(path_str) = core::str::from_utf8(slice) else {
         return Some(Err(SyscallError::EINVAL));
     };
+    let cloexec = (open_flags & 0o2000000) != 0;
+    if is_creat {
+        let fd_obj = match (cb.fast_open_create_abs)(
+            path_str, open_flags, mode, umask, euid, egid, event_seq,
+        ) {
+            Ok(Some(fd)) => fd,
+            Ok(None) => return None,
+            Err(e) => return Some(Err(e)),
+        };
+        let limit = (rlim_nofile_cur.min(crate::process::MAX_FD as u32)) as i32;
+        let mut rejected_fd: Option<crate::process::FileDescriptor> = None;
+        let res = crate::process::with_current_files_locked_on_cpu(cpu, pid, |files| {
+            match files.allocate_fd_no_cap_fast(fd_obj, cloexec, limit) {
+                Ok(fd) => Ok(fd as usize),
+                Err(rejected) => {
+                    rejected_fd = Some(rejected);
+                    Err(SyscallError::EMFILE)
+                }
+            }
+        });
+        drop(rejected_fd);
+        return res;
+    }
     let dir_desc = match clone_dirfd_for_fast_at(files_ptr, dirfd, is_abs) {
         Ok(d) => d,
         Err(opt_err) => return opt_err.map(Err),
     };
-    let open_res = if is_creat {
-        (cb.fast_open_create_abs)(path_str, open_flags, mode, umask, euid, egid, event_seq)
-    } else {
-        (cb.fast_open_rdonly_at)(
-            dir_desc.as_ref(),
-            path_str,
-            open_flags,
-            euid,
-            egid,
-            event_seq,
-        )
-    };
+    let open_res = (cb.fast_open_rdonly_at)(
+        dir_desc.as_ref(),
+        path_str,
+        open_flags,
+        euid,
+        egid,
+        event_seq,
+    );
     drop(dir_desc);
-    let fd_obj = match open_res {
-        Ok(Some(fd)) => fd,
+    let (fd_obj, dev, ino) = match open_res {
+        Ok(Some(v)) => v,
         Ok(None) => return None,
         Err(e) => return Some(Err(e)),
     };
-    let cloexec = (open_flags & 0o2000000) != 0;
-    let limit = (rlim_nofile_cur.min(crate::process::MAX_FD as u32)) as i32;
-    let mut rejected_fd: Option<crate::process::FileDescriptor> = None;
-    let res = crate::process::with_current_files_locked_on_cpu(cpu, pid, |files| {
-        match files.allocate_fd_no_cap_fast(fd_obj, cloexec, limit) {
-            Ok(fd) => Ok(fd as usize),
-            Err(rejected) => {
-                rejected_fd = Some(rejected);
-                Err(SyscallError::EMFILE)
-            }
-        }
-    });
-    drop(rejected_fd);
-    res
+    let cap_entry = cap::CapEntry::with_flags(
+        cap::CapObject::RegularFile(cap::RegularFile {
+            inode_id: ino,
+            fs_id: dev,
+        }),
+        cap::CapRights::READ,
+        cap::CapFlags::empty(),
+    );
+    let euid_egid = ((egid as u64) << 32) | (euid as u64);
+    let mut fd_slot = Some(fd_obj);
+    let res = super::event_fd::install_cap_fd_fast_on_cpu(
+        pid,
+        files_ptr,
+        cap_ptr,
+        rlim_nofile_cur,
+        euid_egid,
+        cloexec,
+        cap_entry,
+        |cap_id| {
+            let mut d = fd_slot.take().expect("fast open descriptor");
+            d.set_cap_id(cap_id);
+            d
+        },
+    );
+    drop(fd_slot);
+    match res {
+        Ok(fd) => Some(Ok(fd)),
+        Err(SyscallError::EAGAIN) => None,
+        Err(e) => Some(Err(e)),
+    }
 }
 
 #[inline(never)]
@@ -9800,6 +9842,9 @@ pub(super) fn sys_open_at_fast_on_cpu(
 pub(super) fn sys_open_abs_fast_on_cpu(
     cpu: usize,
     pid: ProcessId,
+    files_ptr: usize,
+    cap_ptr: usize,
+    cgroup_id: u64,
     path: *const u8,
     open_flags: u32,
     mode: u32,
@@ -9812,7 +9857,9 @@ pub(super) fn sys_open_abs_fast_on_cpu(
     sys_open_at_fast_on_cpu(
         cpu,
         pid,
-        0,
+        files_ptr,
+        cap_ptr,
+        cgroup_id,
         AT_FDCWD,
         path,
         open_flags,
@@ -10107,6 +10154,8 @@ pub(super) fn sys_openat2_rdonly_at_fast_on_cpu(
     cpu: usize,
     pid: ProcessId,
     files_ptr: usize,
+    cap_ptr: usize,
+    cgroup_id: u64,
     dirfd: i32,
     path: *const u8,
     how: *const OpenHow,
@@ -10136,6 +10185,8 @@ pub(super) fn sys_openat2_rdonly_at_fast_on_cpu(
         cpu,
         pid,
         files_ptr,
+        cap_ptr,
+        cgroup_id,
         dirfd,
         path,
         flags as u32,

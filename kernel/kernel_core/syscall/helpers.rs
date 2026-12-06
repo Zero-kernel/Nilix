@@ -1932,15 +1932,15 @@ pub struct VfsFastAbsCallbacks {
         u64,
     ) -> Result<Option<usize>, SyscallError>,
     pub fast_statfs_abs: fn(&str, u32, u32, u64) -> Result<Option<VfsStatFs>, SyscallError>,
-    pub fast_open_rdonly_at: fn(
-        Option<&crate::process::FileDescriptor>,
-        &str,
-        u32,
-        u32,
-        u32,
-        u64,
-    )
-        -> Result<Option<crate::process::FileDescriptor>, SyscallError>,
+    pub fast_open_rdonly_at:
+        fn(
+            Option<&crate::process::FileDescriptor>,
+            &str,
+            u32,
+            u32,
+            u32,
+            u64,
+        ) -> Result<Option<(crate::process::FileDescriptor, u64, u64)>, SyscallError>,
     pub fast_open_create_abs: fn(
         &str,
         u32,
