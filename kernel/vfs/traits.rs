@@ -696,6 +696,8 @@ struct SharedFileOffsetInner {
     tuntap_end: ManuallyDrop<Option<kernel_core::tuntap::TunTapEndpoint>>,
     /// Active `/dev/fuse` channel endpoint guard for FUSE daemon descriptors.
     fuse_end: ManuallyDrop<Option<kernel_core::fuse_channel::FuseDevEndpoint>>,
+    /// Active `/dev/input/event0` evdev client cursor guard.
+    evdev_end: ManuallyDrop<Option<kernel_core::evdev::EvdevEndpoint>>,
     /// Active per-open FUSE file handle (`fh`) for files/dirs opened on a FUSE mount.
     fuse_open: ManuallyDrop<Option<kernel_core::fuse_channel::FuseOpenFileState>>,
     /// Active open-file-description reference for `/dev/loopN` (`LO_FLAGS_AUTOCLEAR`).
@@ -974,6 +976,7 @@ impl SharedFileOffset {
                 core::ptr::write(&mut inner.pty_end, ManuallyDrop::new(None));
                 core::ptr::write(&mut inner.tuntap_end, ManuallyDrop::new(None));
                 core::ptr::write(&mut inner.fuse_end, ManuallyDrop::new(None));
+                core::ptr::write(&mut inner.evdev_end, ManuallyDrop::new(None));
                 core::ptr::write(&mut inner.fuse_open, ManuallyDrop::new(None));
                 core::ptr::write(&mut inner.loop_open, ManuallyDrop::new(None));
                 core::ptr::write(&mut inner.parent_dir, ManuallyDrop::new(None));
@@ -1003,6 +1006,7 @@ impl SharedFileOffset {
             pty_end: ManuallyDrop::new(None),
             tuntap_end: ManuallyDrop::new(None),
             fuse_end: ManuallyDrop::new(None),
+            evdev_end: ManuallyDrop::new(None),
             fuse_open: ManuallyDrop::new(None),
             loop_open: ManuallyDrop::new(None),
             parent_dir: ManuallyDrop::new(None),
@@ -1020,6 +1024,7 @@ impl SharedFileOffset {
                     ManuallyDrop::drop(&mut inner.parent_dir);
                     ManuallyDrop::drop(&mut inner.loop_open);
                     ManuallyDrop::drop(&mut inner.fuse_open);
+                    ManuallyDrop::drop(&mut inner.evdev_end);
                     ManuallyDrop::drop(&mut inner.fuse_end);
                     ManuallyDrop::drop(&mut inner.tuntap_end);
                     ManuallyDrop::drop(&mut inner.pty_end);
@@ -1052,6 +1057,7 @@ impl SharedFileOffset {
         pty_end: Option<kernel_core::pty::PtyEndpoint>,
         tuntap_end: Option<kernel_core::tuntap::TunTapEndpoint>,
         fuse_end: Option<kernel_core::fuse_channel::FuseDevEndpoint>,
+        evdev_end: Option<kernel_core::evdev::EvdevEndpoint>,
         fuse_open: Option<kernel_core::fuse_channel::FuseOpenFileState>,
         loop_open: Option<crate::loopdev::LoopOpenGuard>,
         parent_dir: Option<Arc<dyn Inode>>,
@@ -1084,6 +1090,7 @@ impl SharedFileOffset {
             *inner.pty_end = pty_end;
             *inner.tuntap_end = tuntap_end;
             *inner.fuse_end = fuse_end;
+            *inner.evdev_end = evdev_end;
             *inner.fuse_open = fuse_open;
             *inner.loop_open = loop_open;
             *inner.parent_dir = parent_dir;
@@ -1124,6 +1131,11 @@ impl SharedFileOffset {
     #[inline]
     fn fuse_end(&self) -> Option<&kernel_core::fuse_channel::FuseDevEndpoint> {
         unsafe { self.ptr.as_ref().fuse_end.as_ref() }
+    }
+
+    #[inline]
+    fn evdev_end(&self) -> Option<&kernel_core::evdev::EvdevEndpoint> {
+        unsafe { self.ptr.as_ref().evdev_end.as_ref() }
     }
 
     #[inline]
@@ -1289,6 +1301,7 @@ impl Drop for SharedFileOffset {
             ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).parent_dir));
             ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).loop_open));
             ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).fuse_open));
+            ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).evdev_end));
             ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).fuse_end));
             ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).tuntap_end));
             ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).pty_end));
@@ -1474,7 +1487,9 @@ impl PreparedFileHandle {
         flags: OpenFlags,
         seekable: bool,
     ) -> FileDescriptor {
-        self.finalize_inner(inode, flags, seekable, None, None, None, None, None, None)
+        self.finalize_inner(
+            inode, flags, seekable, None, None, None, None, None, None, None,
+        )
     }
 
     pub(crate) fn finalize_fifo(
@@ -1488,6 +1503,7 @@ impl PreparedFileHandle {
             flags,
             false,
             Some(fifo_end),
+            None,
             None,
             None,
             None,
@@ -1512,6 +1528,7 @@ impl PreparedFileHandle {
             None,
             None,
             None,
+            None,
         )
     }
 
@@ -1528,6 +1545,7 @@ impl PreparedFileHandle {
             None,
             None,
             Some(tuntap_end),
+            None,
             None,
             None,
             None,
@@ -1550,6 +1568,27 @@ impl PreparedFileHandle {
             Some(fuse_end),
             None,
             None,
+            None,
+        )
+    }
+
+    pub(crate) fn finalize_evdev(
+        self,
+        inode: Arc<dyn Inode>,
+        flags: OpenFlags,
+        evdev_end: kernel_core::evdev::EvdevEndpoint,
+    ) -> FileDescriptor {
+        self.finalize_inner(
+            inode,
+            flags,
+            false,
+            None,
+            None,
+            None,
+            None,
+            Some(evdev_end),
+            None,
+            None,
         )
     }
 
@@ -1564,6 +1603,7 @@ impl PreparedFileHandle {
             inode,
             flags,
             seekable,
+            None,
             None,
             None,
             None,
@@ -1588,6 +1628,7 @@ impl PreparedFileHandle {
             None,
             None,
             None,
+            None,
             Some(loop_open),
         )
     }
@@ -1602,6 +1643,7 @@ impl PreparedFileHandle {
         pty_end: Option<kernel_core::pty::PtyEndpoint>,
         tuntap_end: Option<kernel_core::tuntap::TunTapEndpoint>,
         fuse_end: Option<kernel_core::fuse_channel::FuseDevEndpoint>,
+        evdev_end: Option<kernel_core::evdev::EvdevEndpoint>,
         fuse_open: Option<kernel_core::fuse_channel::FuseOpenFileState>,
         loop_open: Option<crate::loopdev::LoopOpenGuard>,
     ) -> FileDescriptor {
@@ -1623,6 +1665,7 @@ impl PreparedFileHandle {
             || pty_end.is_some()
             || tuntap_end.is_some()
             || fuse_end.is_some()
+            || evdev_end.is_some()
             || matches!(
                 inode.open_stat().map(|s| s.file_type),
                 Ok(crate::types::FileType::CharDevice
@@ -1635,6 +1678,7 @@ impl PreparedFileHandle {
             && pty_end.is_none()
             && tuntap_end.is_none()
             && fuse_end.is_none()
+            && evdev_end.is_none()
             && fuse_open.is_none()
             && owner.filesystem().is_volatile_noop_fsync()
             && inode.is_fsync_eligible();
@@ -1648,6 +1692,7 @@ impl PreparedFileHandle {
             pty_end,
             tuntap_end,
             fuse_end,
+            evdev_end,
             fuse_open,
             loop_open,
             self.parent_dir,
@@ -1995,6 +2040,21 @@ impl FileHandle {
         fuse.read_with_commit(buf, self.flags().is_nonblock(), commit)
     }
 
+    /// True if this open handle is `/dev/input/event0` (`evdev`).
+    pub fn is_evdev(&self) -> bool {
+        self.offset.evdev_end().is_some()
+    }
+
+    /// Transactional read from `/dev/input/event0` (honoring O_NONBLOCK).
+    pub fn evdev_read_with_commit(
+        &self,
+        buf: &mut [u8],
+        commit: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
+    ) -> Result<usize, SyscallError> {
+        let evdev = self.offset.evdev_end().ok_or(SyscallError::EBADF)?;
+        evdev.read_with_commit(buf, self.flags().is_nonblock(), commit)
+    }
+
     /// Return the per-open FUSE file handle (`fh`) if this file was opened on a FUSE mount.
     pub fn fuse_open_fh(&self) -> Option<u64> {
         self.offset.fuse_open().map(|s| s.fh())
@@ -2083,6 +2143,11 @@ impl FileHandle {
                 .read(buf, self.flags().is_nonblock())
                 .map_err(crate::devpts::syscall_to_fs_error);
         }
+        if let Some(evdev) = self.offset.evdev_end() {
+            return evdev
+                .read(buf, self.flags().is_nonblock())
+                .map_err(crate::devpts::syscall_to_fs_error);
+        }
 
         // FUSE regular files: NEVER hold SharedFileOffset spinlock across blocking IPC.
         if let Some(fh) = self.fuse_open_fh() {
@@ -2145,6 +2210,11 @@ impl FileHandle {
         }
         if let Some(fuse) = self.offset.fuse_end() {
             return fuse.write(data).map_err(crate::devpts::syscall_to_fs_error);
+        }
+        if let Some(evdev) = self.offset.evdev_end() {
+            return evdev
+                .write(data)
+                .map_err(crate::devpts::syscall_to_fs_error);
         }
 
         let sync = flags.is_sync();
@@ -2666,6 +2736,7 @@ impl FileOps for FileHandle {
             || self.offset.pty_end().is_some()
             || self.offset.tuntap_end().is_some()
             || self.offset.fuse_end().is_some()
+            || self.offset.evdev_end().is_some()
             || self.offset.fuse_open().is_some()
             || self.offset.has_pending_context()
         {
@@ -2705,6 +2776,7 @@ impl FileOps for FileHandle {
             || self.offset.fifo_end().is_some()
             || self.offset.tuntap_end().is_some()
             || self.offset.fuse_end().is_some()
+            || self.offset.evdev_end().is_some()
         {
             return Some(Err(SyscallError::ESPIPE));
         }
@@ -2764,6 +2836,11 @@ impl FileOps for FileHandle {
                 conn_id: fuse.conn_id(),
             };
         }
+        if let Some(evdev) = self.offset.evdev_end() {
+            return kernel_core::poll::PollArm::Evdev {
+                client_id: evdev.client_id(),
+            };
+        }
         if self.inode.as_any().is::<crate::devfs::ConsoleDevInode>()
             || self.inode.as_any().is::<crate::devfs::TtyDevInode>()
         {
@@ -2787,6 +2864,10 @@ impl FileOps for FileHandle {
 
     fn fuse_dev_endpoint(&self) -> Option<kernel_core::fuse_channel::FuseDevEndpoint> {
         self.offset.fuse_end().cloned()
+    }
+
+    fn evdev_client_id(&self) -> Option<u64> {
+        self.offset.evdev_end().map(|ep| ep.client_id())
     }
 
     fn status_flags(&self) -> Result<u32, SyscallError> {
@@ -2983,6 +3064,7 @@ impl FileOps for FileHandle {
             || self.offset.pty_end().is_some()
             || self.offset.tuntap_end().is_some()
             || self.offset.fuse_end().is_some()
+            || self.offset.evdev_end().is_some()
         {
             2
         } else if self.is_dir_cached() {
@@ -3015,6 +3097,7 @@ impl FileOps for FileHandle {
             || self.offset.pty_end().is_some()
             || self.offset.tuntap_end().is_some()
             || self.offset.fuse_end().is_some()
+            || self.offset.evdev_end().is_some()
         {
             return Some(Err(SyscallError::ESPIPE));
         }
@@ -3035,6 +3118,7 @@ impl FileOps for FileHandle {
             || self.offset.pty_end().is_some()
             || self.offset.tuntap_end().is_some()
             || self.offset.fuse_end().is_some()
+            || self.offset.evdev_end().is_some()
             || self.offset.fuse_open().is_some()
             || self.offset.has_pending_context()
         {
@@ -3151,6 +3235,7 @@ impl FileOps for FileHandle {
             || self.offset.pty_end().is_some()
             || self.offset.tuntap_end().is_some()
             || self.offset.fuse_end().is_some()
+            || self.offset.evdev_end().is_some()
         {
             return None;
         }
@@ -3168,6 +3253,7 @@ impl FileOps for FileHandle {
             || self.offset.pty_end().is_some()
             || self.offset.tuntap_end().is_some()
             || self.offset.fuse_end().is_some()
+            || self.offset.evdev_end().is_some()
             || self.offset.fuse_open().is_some()
             || self.offset.has_pending_context()
         {
@@ -3210,6 +3296,7 @@ impl FileOps for FileHandle {
             || self.offset.pty_end().is_some()
             || self.offset.tuntap_end().is_some()
             || self.offset.fuse_end().is_some()
+            || self.offset.evdev_end().is_some()
             || self.offset.fuse_open().is_some()
             || self.offset.has_pending_context()
         {
@@ -3248,6 +3335,7 @@ impl FileOps for FileHandle {
             && self.offset.pty_end().is_none()
             && self.offset.tuntap_end().is_none()
             && self.offset.fuse_end().is_none()
+            && self.offset.evdev_end().is_none()
             && self.offset.fuse_open().is_none()
             && !self.offset.has_pending_context()
     }
@@ -3260,6 +3348,7 @@ impl FileOps for FileHandle {
             || self.offset.pty_end().is_some()
             || self.offset.tuntap_end().is_some()
             || self.offset.fuse_end().is_some()
+            || self.offset.evdev_end().is_some()
             || self.offset.fuse_open().is_some()
             || self.offset.has_pending_context()
         {
@@ -3451,6 +3540,7 @@ impl FileOps for FileHandle {
             || self.offset.pty_end().is_some()
             || self.offset.tuntap_end().is_some()
             || self.offset.fuse_end().is_some()
+            || self.offset.evdev_end().is_some()
             || self.inode.as_any().is::<crate::devfs::ConsoleDevInode>()
             || self.inode.as_any().is::<crate::devfs::TtyDevInode>()
         {
@@ -3467,6 +3557,7 @@ impl FileOps for FileHandle {
             || self.offset.pty_end().is_some()
             || self.offset.tuntap_end().is_some()
             || self.offset.fuse_end().is_some()
+            || self.offset.evdev_end().is_some()
             || self.offset.fuse_open().is_some()
             || self.offset.has_pending_context()
         {
@@ -3533,6 +3624,7 @@ impl FileOps for FileHandle {
             || self.offset.pty_end().is_some()
             || self.offset.tuntap_end().is_some()
             || self.offset.fuse_end().is_some()
+            || self.offset.evdev_end().is_some()
         {
             return Err(SyscallError::ENODEV);
         }

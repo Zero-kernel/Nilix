@@ -2463,6 +2463,35 @@ pub fn register_vfs_durability_callbacks(
     });
 }
 
+/// Architecture power-control callbacks (ACPI FADT reboot / S5 poweroff)
+/// registered at boot by `kernel/src/main.rs`.
+#[derive(Clone, Copy)]
+pub struct PowerControlHooks {
+    pub reboot: fn() -> !,
+    pub power_off: fn() -> !,
+}
+
+static POWER_CONTROL_HOOKS: spin::Once<PowerControlHooks> = spin::Once::new();
+
+/// Register architecture reboot/poweroff hooks for `sys_reboot(2)`.
+pub fn register_power_control_hooks(hooks: PowerControlHooks) {
+    POWER_CONTROL_HOOKS.call_once(|| hooks);
+}
+
+/// Invoke registered architecture reboot hook if present.
+pub fn invoke_power_reboot() {
+    if let Some(hooks) = POWER_CONTROL_HOOKS.get() {
+        (hooks.reboot)();
+    }
+}
+
+/// Invoke registered architecture power-off hook if present.
+pub fn invoke_power_off() {
+    if let Some(hooks) = POWER_CONTROL_HOOKS.get() {
+        (hooks.power_off)();
+    }
+}
+
 /// Register the VFS shutdown sync hook invoked before PID 1 emits `CI-EXIT`.
 pub fn register_vfs_shutdown_sync_callback(cb: fn()) {
     VFS_SHUTDOWN_SYNC_CALLBACK.call_once(|| cb);

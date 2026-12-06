@@ -59,7 +59,7 @@ pub use capabilities::{
     SlabError, SwapEntry, SwapError, SwapSlotTable, ThpError, ThpMapping, MAX_NUMA_NODES,
     THP_PAGE_COUNT, THP_SIZE,
 };
-pub use firmware::read_firmware_bytes;
+pub use firmware::{copy_firmware_bytes, read_firmware_bytes};
 pub use heap_admission::{
     admission_scale, allocation_charge_bytes, arc_charge_bytes, check_coexistence,
     class_snapshot as heap_class_snapshot, run_heap_admission_boundary_self_test,

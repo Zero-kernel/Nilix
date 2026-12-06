@@ -1220,6 +1220,13 @@ fn recompute_next_timerfd_expiry() {
     NEXT_TIMERFD_EXPIRY_NS.store(earliest, Ordering::Release);
 }
 
+/// Lock-free query returning the earliest armed `timerfd` deadline in
+/// monotonic nanoseconds (`u64::MAX` when no `timerfd` is armed).
+#[inline]
+pub fn next_timerfd_expiry_ns() -> u64 {
+    NEXT_TIMERFD_EXPIRY_NS.load(Ordering::Acquire)
+}
+
 /// Lock-free IRQ check called from `time::on_timer_tick()`.
 /// Costs ONE `Acquire` load when no timerfd is armed.
 #[inline]

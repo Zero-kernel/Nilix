@@ -1,0 +1,828 @@
+//! Intel `e1000` / `82540EM` Gigabit Ethernet PCI NIC driver.
+//!
+//! Implements [`NetDevice`] with IOMMU-backed DMA descriptor rings
+//! (`mm::dma::alloc_dma_buffer`), EEPROM/RAL0 MAC discovery, bounded
+//! hardware reset/quiescence (`rollback_unpublished`), and strict
+//! `rx_owned_rx_buffers()` / `rx_recycle_pending()` accounting.
+
+use alloc::collections::VecDeque;
+use alloc::string::String;
+use core::ptr::{addr_of, read_volatile, write_volatile};
+use core::sync::atomic::{fence, Ordering};
+
+use mm::dma::{alloc_dma_buffer, DmaBuffer};
+
+use crate::buffer::{BufPool, NetBuf};
+use crate::device::{
+    DeviceCaps, LinkStatus, MacAddress, NetDevice, OperatingMode, RxError, TxError,
+};
+use crate::NetError;
+
+// ============================================================================
+// Intel e1000 PCI IDs & MMIO Register Offsets
+// ============================================================================
+
+/// Intel PCI Vendor ID.
+pub const INTEL_PCI_VENDOR: u16 = 0x8086;
+
+/// Supported Intel e1000 / e1000e PCI Device IDs.
+pub const E1000_DEVICE_IDS: &[u16] = &[
+    0x100E, // 82540EM Gigabit Ethernet Controller (QEMU default `-device e1000`)
+    0x100F, // 82545EM Gigabit Ethernet Controller (Copper)
+    0x1004, // 82543GC Gigabit Ethernet Controller
+    0x10D3, // 82574L Gigabit Network Connection (QEMU `-device e1000e`)
+    0x10EA, // 82577LM Gigabit Network Connection
+];
+
+/// Minimum required BAR0 MMIO aperture size (128 KiB).
+pub const E1000_MIN_MMIO_LEN: usize = 0x20000;
+
+/// Register offsets within BAR0 MMIO space.
+const REG_CTRL: usize = 0x0000; // Device Control
+const REG_STATUS: usize = 0x0008; // Device Status
+const REG_EECD: usize = 0x0010; // EEPROM/Flash Control
+const REG_EERD: usize = 0x0014; // EEPROM Read
+const REG_ICR: usize = 0x00C0; // Interrupt Cause Read
+const REG_IMS: usize = 0x00D0; // Interrupt Mask Set/Read
+const REG_IMC: usize = 0x00D8; // Interrupt Mask Clear
+const REG_RCTL: usize = 0x0100; // Receive Control
+const REG_TCTL: usize = 0x0400; // Transmit Control
+const REG_TIPG: usize = 0x0410; // Transmit Inter-Packet Gap
+const REG_RDBAL: usize = 0x2800; // RX Descriptor Base Low
+const REG_RDBAH: usize = 0x2804; // RX Descriptor Base High
+const REG_RDLEN: usize = 0x2808; // RX Descriptor Length (bytes, multiple of 128)
+const REG_RDH: usize = 0x2810; // RX Descriptor Head
+const REG_RDT: usize = 0x2818; // RX Descriptor Tail
+const REG_TDBAL: usize = 0x3800; // TX Descriptor Base Low
+const REG_TDBAH: usize = 0x3804; // TX Descriptor Base High
+const REG_TDLEN: usize = 0x3808; // TX Descriptor Length (bytes, multiple of 128)
+const REG_TDH: usize = 0x3810; // TX Descriptor Head
+const REG_TDT: usize = 0x3818; // TX Descriptor Tail
+const REG_MTA_BASE: usize = 0x5200; // Multicast Table Array (128 u32 entries)
+const REG_RAL0: usize = 0x5400; // Receive Address Low 0
+const REG_RAH0: usize = 0x5404; // Receive Address High 0
+
+// CTRL register bits
+const CTRL_FD: u32 = 1 << 0; // Full Duplex
+const CTRL_ASDE: u32 = 1 << 5; // Auto-Speed Detection Enable
+const CTRL_SLU: u32 = 1 << 6; // Set Link Up
+const CTRL_ILOS: u32 = 1 << 7; // Invert Loss-of-Signal
+const CTRL_RST: u32 = 1 << 26; // Device Reset
+const CTRL_VME: u32 = 1 << 30; // VLAN Mode Enable
+const CTRL_PHY_RST: u32 = 1 << 31; // PHY Reset
+
+// STATUS register bits
+const STATUS_FD: u32 = 1 << 0;
+const STATUS_LU: u32 = 1 << 1;
+const STATUS_SPEED_MASK: u32 = 0x3 << 6;
+const STATUS_SPEED_10: u32 = 0x0 << 6;
+const STATUS_SPEED_100: u32 = 0x1 << 6;
+const STATUS_SPEED_1000: u32 = 0x2 << 6;
+
+// EECD / EERD bits
+const EECD_AUTO_RD: u32 = 1 << 9; // EEPROM Auto-Read Done
+const EERD_START: u32 = 1 << 0;
+const EERD_DONE_8254X: u32 = 1 << 4;
+const EERD_DONE_E1000E: u32 = 1 << 1;
+
+/// Hardware-configured receive buffer size (`RCTL.BSIZE = 0`, `BSEX = 0`).
+const E1000_RX_BUF_BYTES: usize = 2048;
+
+// RCTL bits
+const RCTL_EN: u32 = 1 << 1; // Receiver Enable
+const RCTL_BAM: u32 = 1 << 15; // Broadcast Accept Mode
+const RCTL_BSIZE_2048: u32 = 0x0 << 16; // 2048-byte RX buffers (BSEX=0)
+const RCTL_SECRC: u32 = 1 << 26; // Strip Ethernet CRC
+
+// TCTL bits
+const TCTL_EN: u32 = 1 << 1; // Transmitter Enable
+const TCTL_PSP: u32 = 1 << 3; // Pad Short Packets (to 60 bytes)
+const TCTL_CT_SHIFT: u32 = 4; // Collision Threshold (0x10)
+const TCTL_COLD_SHIFT: u32 = 12; // Collision Distance (0x40 full-duplex)
+
+// RAH0 valid bit
+const RAH_AV: u32 = 1 << 31;
+
+// Descriptor ring sizes (power of two; 64 * 16 = 1024 bytes, multiple of 128)
+const TX_RING_SIZE: usize = 64;
+const RX_RING_SIZE: usize = 64;
+const MAX_RX_READY_QUEUE: usize = 64;
+
+// TX Descriptor command & status bits
+const TCMD_EOP: u8 = 1 << 0; // End of Packet
+const TCMD_IFCS: u8 = 1 << 1; // Insert FCS/CRC
+const TCMD_RS: u8 = 1 << 3; // Report Status
+const TSTA_DD: u8 = 1 << 0; // Descriptor Done
+
+// RX Descriptor status & error bits
+const RSTA_DD: u8 = 1 << 0; // Descriptor Done
+const RSTA_EOP: u8 = 1 << 1; // End of Packet
+
+// Bounded MMIO polling limits
+const RESET_MAX_POLLS: usize = 1_000_000;
+const EECD_SETTLE_MAX_POLLS: usize = 100_000;
+const EERD_MAX_POLLS: usize = 100_000;
+
+/// Legacy e1000 Transmit Descriptor (16 bytes, Intel SDM / PCIe GbE Controller Manual §3.3.3).
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct E1000TxDesc {
+    pub addr: u64,
+    pub length: u16,
+    pub cso: u8,
+    pub cmd: u8,
+    pub status: u8,
+    pub css: u8,
+    pub special: u16,
+}
+
+/// Legacy e1000 Receive Descriptor (16 bytes, §3.2.3).
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct E1000RxDesc {
+    pub addr: u64,
+    pub length: u16,
+    pub checksum: u16,
+    pub status: u8,
+    pub errors: u8,
+    pub special: u16,
+}
+
+const _: () = assert!(core::mem::size_of::<E1000TxDesc>() == 16);
+const _: () = assert!(core::mem::size_of::<E1000RxDesc>() == 16);
+
+/// Check whether `(vendor, device_id)` matches a supported Intel `e1000` controller.
+#[inline]
+pub fn is_supported_e1000_pci_id(vendor: u16, device_id: u16) -> bool {
+    vendor == INTEL_PCI_VENDOR && E1000_DEVICE_IDS.contains(&device_id)
+}
+
+/// Decode `e1000` `STATUS` register bits into a [`LinkStatus`].
+#[inline]
+pub fn decode_e1000_status(status: u32) -> LinkStatus {
+    let up = (status & STATUS_LU) != 0;
+    let full_duplex = (status & STATUS_FD) != 0;
+    let speed_mbps = match status & STATUS_SPEED_MASK {
+        STATUS_SPEED_10 => 10,
+        STATUS_SPEED_100 => 100,
+        STATUS_SPEED_1000 => 1000,
+        _ => 1000,
+    };
+    LinkStatus {
+        up,
+        speed_mbps: Some(speed_mbps),
+        full_duplex: Some(full_duplex),
+    }
+}
+
+/// Intel `e1000` / `82540EM` Gigabit Ethernet driver instance.
+pub struct E1000Device {
+    name: String,
+    device_id: u16,
+    mmio_virt: u64,
+    mmio_len: usize,
+    mac: MacAddress,
+    operating_mode: OperatingMode,
+    activated: bool,
+
+    // IOMMU-backed DMA descriptor rings (4 KiB page each, 4096-byte aligned).
+    tx_ring_dma: DmaBuffer,
+    rx_ring_dma: DmaBuffer,
+
+    // Software ownership mirrors for in-flight TX/RX DMA buffers.
+    tx_buffers: [Option<NetBuf>; TX_RING_SIZE],
+    rx_buffers: [Option<NetBuf>; RX_RING_SIZE],
+    tx_tail: usize,
+    tx_clean: usize,
+    tx_in_flight: usize,
+    rx_tail: usize,
+    rx_clean: usize,
+    rx_posted_count: usize,
+    /// Set while draining a multi-descriptor (jumbo / >2048B) frame so all
+    /// trailing fragments are discarded until the terminating `RSTA_EOP`.
+    rx_dropping_jumbo: bool,
+
+    rx_ready: VecDeque<NetBuf>,
+    rx_recycle: VecDeque<NetBuf>,
+
+    // Telemetry counters.
+    tx_packets: u64,
+    tx_bytes: u64,
+    rx_packets: u64,
+    rx_bytes: u64,
+    tx_errors: u64,
+    rx_errors: u64,
+    rx_dropped: u64,
+}
+
+// SAFETY: `E1000Device` owns its DMA rings and MMIO mapping exclusively and is
+// always accessed under the registry's per-device `Mutex`.
+unsafe impl Send for E1000Device {}
+
+impl E1000Device {
+    #[inline]
+    fn read_reg(&self, offset: usize) -> u32 {
+        debug_assert!(offset + 4 <= self.mmio_len);
+        // SAFETY: BAR0 MMIO window was validated (`>= E1000_MIN_MMIO_LEN`) and mapped UC.
+        unsafe { read_volatile((self.mmio_virt + offset as u64) as *const u32) }
+    }
+
+    #[inline]
+    fn write_reg(&self, offset: usize, value: u32) {
+        debug_assert!(offset + 4 <= self.mmio_len);
+        // SAFETY: BAR0 MMIO window was validated (`>= E1000_MIN_MMIO_LEN`) and mapped UC.
+        unsafe { write_volatile((self.mmio_virt + offset as u64) as *mut u32, value) }
+    }
+
+    #[inline]
+    fn tx_desc_ptr(&self, idx: usize) -> *mut E1000TxDesc {
+        debug_assert!(idx < TX_RING_SIZE);
+        // SAFETY: `tx_ring_dma` is 4096 bytes (`>= TX_RING_SIZE * 16`) and 4 KiB aligned.
+        unsafe { (self.tx_ring_dma.virt_ptr() as *mut E1000TxDesc).add(idx) }
+    }
+
+    #[inline]
+    fn rx_desc_ptr(&self, idx: usize) -> *mut E1000RxDesc {
+        debug_assert!(idx < RX_RING_SIZE);
+        // SAFETY: `rx_ring_dma` is 4096 bytes (`>= RX_RING_SIZE * 16`) and 4 KiB aligned.
+        unsafe { (self.rx_ring_dma.virt_ptr() as *mut E1000RxDesc).add(idx) }
+    }
+
+    /// Read a 16-bit word from the e1000 EEPROM via `EERD`.
+    fn read_eeprom_word(&self, word_addr: u8) -> Option<u16> {
+        // 82574L / e1000e uses bit 1 for DONE and addr<<2; 8254x uses bit 4 and addr<<8.
+        let is_e1000e = matches!(self.device_id, 0x10D3 | 0x10EA);
+        let (cmd, done_mask) = if is_e1000e {
+            (((word_addr as u32) << 2) | EERD_START, EERD_DONE_E1000E)
+        } else {
+            (((word_addr as u32) << 8) | EERD_START, EERD_DONE_8254X)
+        };
+        self.write_reg(REG_EERD, cmd);
+        for _ in 0..EERD_MAX_POLLS {
+            let val = self.read_reg(REG_EERD);
+            if (val & done_mask) != 0 {
+                return Some((val >> 16) as u16);
+            }
+            core::hint::spin_loop();
+        }
+        None
+    }
+
+    /// Read MAC address from RAL0/RAH0 or EEPROM, then program RAL0/RAH0 cleanly.
+    fn read_and_program_mac(&mut self) -> Result<MacAddress, NetError> {
+        let ral = self.read_reg(REG_RAL0);
+        let rah = self.read_reg(REG_RAH0);
+        let mut mac = [
+            (ral & 0xFF) as u8,
+            ((ral >> 8) & 0xFF) as u8,
+            ((ral >> 16) & 0xFF) as u8,
+            ((ral >> 24) & 0xFF) as u8,
+            (rah & 0xFF) as u8,
+            ((rah >> 8) & 0xFF) as u8,
+        ];
+        let valid_ra =
+            (rah & RAH_AV) != 0 && mac != [0u8; 6] && mac != [0xFFu8; 6] && (mac[0] & 1) == 0;
+
+        if !valid_ra {
+            if let (Some(w0), Some(w1), Some(w2)) = (
+                self.read_eeprom_word(0),
+                self.read_eeprom_word(1),
+                self.read_eeprom_word(2),
+            ) {
+                let ee_mac = [
+                    (w0 & 0xFF) as u8,
+                    (w0 >> 8) as u8,
+                    (w1 & 0xFF) as u8,
+                    (w1 >> 8) as u8,
+                    (w2 & 0xFF) as u8,
+                    (w2 >> 8) as u8,
+                ];
+                if ee_mac != [0u8; 6] && ee_mac != [0xFFu8; 6] && (ee_mac[0] & 1) == 0 {
+                    mac = ee_mac;
+                }
+            }
+        }
+
+        if mac == [0u8; 6] || mac == [0xFFu8; 6] || (mac[0] & 1) != 0 {
+            return Err(NetError::InvalidConfig);
+        }
+
+        self.mac = mac;
+        self.program_ral0_rah0(mac);
+        Ok(mac)
+    }
+
+    fn program_ral0_rah0(&self, mac: MacAddress) {
+        let ral = (mac[0] as u32)
+            | ((mac[1] as u32) << 8)
+            | ((mac[2] as u32) << 16)
+            | ((mac[3] as u32) << 24);
+        let rah = (mac[4] as u32) | ((mac[5] as u32) << 8) | RAH_AV;
+        self.write_reg(REG_RAL0, ral);
+        self.write_reg(REG_RAH0, rah);
+    }
+
+    /// Issue a bounded global device reset and silence all interrupts & DMA engines.
+    fn reset_and_quiesce(&self) -> bool {
+        self.write_reg(REG_IMC, 0xFFFF_FFFF);
+        self.write_reg(REG_RCTL, 0);
+        self.write_reg(REG_TCTL, 0);
+        let _ = self.read_reg(REG_ICR);
+
+        let ctrl = self.read_reg(REG_CTRL);
+        self.write_reg(REG_CTRL, ctrl | CTRL_RST);
+        fence(Ordering::SeqCst);
+
+        let mut cleared = false;
+        for _ in 0..RESET_MAX_POLLS {
+            if (self.read_reg(REG_CTRL) & CTRL_RST) == 0 {
+                cleared = true;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        // Wait boundedly for EEPROM auto-read completion after reset clears
+        // (Intel SDM §13.4.3 / §14.3). Virtual NICs without EEPROM settle quickly.
+        if cleared {
+            for _ in 0..EECD_SETTLE_MAX_POLLS {
+                if (self.read_reg(REG_EECD) & EECD_AUTO_RD) != 0 {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+        }
+        self.write_reg(REG_IMC, 0xFFFF_FFFF);
+        self.write_reg(REG_RCTL, 0);
+        self.write_reg(REG_TCTL, 0);
+        let _ = self.read_reg(REG_ICR);
+        fence(Ordering::SeqCst);
+        cleared
+    }
+
+    /// Probe and prepare an Intel `e1000` device (MSE enabled, BME STILL disabled).
+    ///
+    /// DMA engines (`RCTL`/`TCTL`) remain disabled until `activate_unpublished()`
+    /// runs after PCI Bus Master Enable (`BME`) is set.
+    pub unsafe fn probe_pci(
+        mmio_virt: u64,
+        mmio_len: usize,
+        device_id: u16,
+        name: &str,
+    ) -> Result<Self, NetError> {
+        if mmio_virt == 0 || mmio_len < E1000_MIN_MMIO_LEN {
+            return Err(NetError::InvalidConfig);
+        }
+        let tx_ring_dma = alloc_dma_buffer(4096).map_err(|_| NetError::NoMemory)?;
+        let rx_ring_dma = alloc_dma_buffer(4096).map_err(|_| NetError::NoMemory)?;
+        // Zero both descriptor rings cleanly.
+        core::ptr::write_bytes(tx_ring_dma.virt_ptr(), 0, 4096);
+        core::ptr::write_bytes(rx_ring_dma.virt_ptr(), 0, 4096);
+
+        // Fallibly pre-allocate the device name and RX queues so the RX/IRQ
+        // hot paths never trigger heap allocation or OOM panics.
+        let mut dev_name = String::new();
+        dev_name
+            .try_reserve_exact(name.len())
+            .map_err(|_| NetError::NoMemory)?;
+        dev_name.push_str(name);
+
+        let mut rx_ready = VecDeque::new();
+        rx_ready
+            .try_reserve_exact(MAX_RX_READY_QUEUE)
+            .map_err(|_| NetError::NoMemory)?;
+        let mut rx_recycle = VecDeque::new();
+        rx_recycle
+            .try_reserve_exact(RX_RING_SIZE)
+            .map_err(|_| NetError::NoMemory)?;
+
+        let mut dev = Self {
+            name: dev_name,
+            device_id,
+            mmio_virt,
+            mmio_len,
+            mac: [0u8; 6],
+            operating_mode: OperatingMode::Polling,
+            activated: false,
+            tx_ring_dma,
+            rx_ring_dma,
+            tx_buffers: [const { None }; TX_RING_SIZE],
+            rx_buffers: [const { None }; RX_RING_SIZE],
+            tx_tail: 0,
+            tx_clean: 0,
+            tx_in_flight: 0,
+            rx_tail: 0,
+            rx_clean: 0,
+            rx_posted_count: 0,
+            rx_dropping_jumbo: false,
+            rx_ready,
+            rx_recycle,
+            tx_packets: 0,
+            tx_bytes: 0,
+            rx_packets: 0,
+            rx_bytes: 0,
+            tx_errors: 0,
+            rx_errors: 0,
+            rx_dropped: 0,
+        };
+
+        if !dev.reset_and_quiesce() {
+            return Err(NetError::IoError);
+        }
+
+        // Bring PHY/MAC link up (ASDE | SLU | FD) and clear VLAN/reset bits.
+        let mut ctrl = dev.read_reg(REG_CTRL);
+        ctrl |= CTRL_SLU | CTRL_ASDE | CTRL_FD;
+        ctrl &= !(CTRL_ILOS | CTRL_VME | CTRL_PHY_RST);
+        dev.write_reg(REG_CTRL, ctrl);
+
+        // Clear multicast table array (128 dwords).
+        for idx in 0..128usize {
+            dev.write_reg(REG_MTA_BASE + idx * 4, 0);
+        }
+
+        // Discover and program MAC address.
+        let _ = dev.read_and_program_mac()?;
+
+        Ok(dev)
+    }
+
+    /// Drain completed RX descriptors into `rx_ready` (or `rx_recycle` on error/overflow).
+    fn drain_rx_completions(&mut self) -> bool {
+        let mut work = false;
+        while self.rx_posted_count > 0 {
+            let idx = self.rx_clean;
+            let desc_ptr = self.rx_desc_ptr(idx);
+            // SAFETY: `idx < RX_RING_SIZE`. Read `status` FIRST, then emit an
+            // Acquire fence AFTER observing `DD == 1` so subsequent reads of
+            // `length`, `errors`, and the DMA packet payload cannot be reordered
+            // before hardware's writeback.
+            let status = unsafe { read_volatile(addr_of!((*desc_ptr).status)) };
+            if (status & RSTA_DD) == 0 {
+                break;
+            }
+            fence(Ordering::Acquire);
+            let frame_len = unsafe { read_volatile(addr_of!((*desc_ptr).length)) } as usize;
+            let errors = unsafe { read_volatile(addr_of!((*desc_ptr).errors)) };
+
+            let Some(mut buf) = self.rx_buffers[idx].take() else {
+                break;
+            };
+            self.rx_clean = (self.rx_clean + 1) % RX_RING_SIZE;
+            self.rx_posted_count -= 1;
+            work = true;
+
+            let is_eop = (status & RSTA_EOP) != 0;
+            if !is_eop {
+                // Multi-descriptor (jumbo) frame: discard this fragment and
+                // keep discarding subsequent fragments until `RSTA_EOP`.
+                self.rx_dropping_jumbo = true;
+                self.rx_errors = self.rx_errors.saturating_add(1);
+                buf.reset();
+                debug_assert!(self.rx_recycle.len() < self.rx_recycle.capacity());
+                if self.rx_recycle.len() < RX_RING_SIZE {
+                    self.rx_recycle.push_back(buf);
+                }
+                continue;
+            }
+            if self.rx_dropping_jumbo {
+                // Terminating EOP fragment of an oversized multi-descriptor frame.
+                self.rx_dropping_jumbo = false;
+                self.rx_errors = self.rx_errors.saturating_add(1);
+                buf.reset();
+                debug_assert!(self.rx_recycle.len() < self.rx_recycle.capacity());
+                if self.rx_recycle.len() < RX_RING_SIZE {
+                    self.rx_recycle.push_back(buf);
+                }
+                continue;
+            }
+
+            let valid_frame = errors == 0 && frame_len >= 14 && buf.set_len(frame_len);
+            if !valid_frame {
+                self.rx_errors = self.rx_errors.saturating_add(1);
+                buf.reset();
+                debug_assert!(self.rx_recycle.len() < self.rx_recycle.capacity());
+                if self.rx_recycle.len() < RX_RING_SIZE {
+                    self.rx_recycle.push_back(buf);
+                }
+                continue;
+            }
+
+            if self.rx_ready.len() >= MAX_RX_READY_QUEUE {
+                self.rx_dropped = self.rx_dropped.saturating_add(1);
+                buf.reset();
+                debug_assert!(self.rx_recycle.len() < self.rx_recycle.capacity());
+                if self.rx_recycle.len() < RX_RING_SIZE {
+                    self.rx_recycle.push_back(buf);
+                }
+                continue;
+            }
+
+            self.rx_packets = self.rx_packets.saturating_add(1);
+            self.rx_bytes = self.rx_bytes.saturating_add(frame_len as u64);
+            self.rx_ready.push_back(buf);
+        }
+        work
+    }
+
+    /// Post a single RX buffer into the hardware ring at `self.rx_tail` without
+    /// ringing `REG_RDT` (caller batches one `REG_RDT` write per replenish pass).
+    fn post_one_rx_buffer_no_doorbell(&mut self, mut buf: NetBuf) -> Result<(), NetBuf> {
+        if !self.activated || self.rx_posted_count >= RX_RING_SIZE - 1 {
+            return Err(buf);
+        }
+        buf.reset();
+        // Hardware is configured for 2048-byte RX buffers (`RCTL_BSIZE_2048`);
+        // refuse any buffer whose backing DMA tailroom cannot hold 2048 bytes.
+        if buf.dma_tail_capacity() < E1000_RX_BUF_BYTES {
+            return Err(buf);
+        }
+        let idx = self.rx_tail;
+        let desc = E1000RxDesc {
+            addr: buf.dma_iova(),
+            length: 0,
+            checksum: 0,
+            status: 0,
+            errors: 0,
+            special: 0,
+        };
+        // SAFETY: `idx < RX_RING_SIZE`, slot is currently software-owned (`rx_buffers[idx].is_none()`).
+        unsafe {
+            write_volatile(self.rx_desc_ptr(idx), desc);
+        }
+        fence(Ordering::Release);
+        self.rx_buffers[idx] = Some(buf);
+        self.rx_tail = (self.rx_tail + 1) % RX_RING_SIZE;
+        self.rx_posted_count += 1;
+        Ok(())
+    }
+}
+
+impl NetDevice for E1000Device {
+    unsafe fn activate_unpublished(&mut self) -> Result<(), NetError> {
+        // Program TX descriptor ring.
+        let tx_phys = self.tx_ring_dma.iova();
+        self.write_reg(REG_TDBAL, tx_phys as u32);
+        self.write_reg(REG_TDBAH, (tx_phys >> 32) as u32);
+        self.write_reg(
+            REG_TDLEN,
+            (TX_RING_SIZE * core::mem::size_of::<E1000TxDesc>()) as u32,
+        );
+        self.write_reg(REG_TDH, 0);
+        self.write_reg(REG_TDT, 0);
+        self.write_reg(REG_TIPG, 0x0060_200A);
+        self.write_reg(
+            REG_TCTL,
+            TCTL_EN | TCTL_PSP | (0x10 << TCTL_CT_SHIFT) | (0x40 << TCTL_COLD_SHIFT),
+        );
+
+        // Program RX descriptor ring (RDT=0 == RDH=0 until `replenish_rx` posts buffers).
+        let rx_phys = self.rx_ring_dma.iova();
+        self.write_reg(REG_RDBAL, rx_phys as u32);
+        self.write_reg(REG_RDBAH, (rx_phys >> 32) as u32);
+        self.write_reg(
+            REG_RDLEN,
+            (RX_RING_SIZE * core::mem::size_of::<E1000RxDesc>()) as u32,
+        );
+        self.write_reg(REG_RDH, 0);
+        self.write_reg(REG_RDT, 0);
+        self.write_reg(REG_RCTL, RCTL_EN | RCTL_BAM | RCTL_BSIZE_2048 | RCTL_SECRC);
+
+        fence(Ordering::SeqCst);
+        self.activated = true;
+        Ok(())
+    }
+
+    fn rollback_unpublished(&mut self) -> bool {
+        self.activated = false;
+        self.reset_and_quiesce()
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn mac_address(&self) -> MacAddress {
+        self.mac
+    }
+
+    fn set_mac_address(&mut self, mac: MacAddress) -> Result<(), NetError> {
+        if mac == [0u8; 6] || mac == [0xFFu8; 6] || (mac[0] & 1) != 0 {
+            return Err(NetError::InvalidConfig);
+        }
+        self.mac = mac;
+        self.program_ral0_rah0(mac);
+        Ok(())
+    }
+
+    fn capabilities(&self) -> DeviceCaps {
+        DeviceCaps::minimal()
+    }
+
+    fn link_status(&self) -> LinkStatus {
+        decode_e1000_status(self.read_reg(REG_STATUS))
+    }
+
+    fn operating_mode(&self) -> OperatingMode {
+        self.operating_mode
+    }
+
+    fn set_operating_mode(&mut self, mode: OperatingMode) -> Result<(), NetError> {
+        self.operating_mode = mode;
+        Ok(())
+    }
+
+    fn enable_interrupts(&mut self) -> Result<(), NetError> {
+        // RX Timer, Link Status Change, TX Descriptor Written Back.
+        self.write_reg(REG_IMS, (1 << 7) | (1 << 2) | (1 << 0));
+        Ok(())
+    }
+
+    fn disable_interrupts(&mut self) -> Result<(), NetError> {
+        self.write_reg(REG_IMC, 0xFFFF_FFFF);
+        let _ = self.read_reg(REG_ICR);
+        Ok(())
+    }
+
+    fn transmit(&mut self, buf: NetBuf) -> Result<(), (TxError, NetBuf)> {
+        if !self.activated {
+            return Err((TxError::IoError, buf));
+        }
+        self.reclaim_tx();
+
+        let len = buf.len();
+        if len == 0 || len > 1536 {
+            self.tx_errors = self.tx_errors.saturating_add(1);
+            return Err((TxError::InvalidBuffer, buf));
+        }
+        if self.tx_in_flight >= TX_RING_SIZE - 1 {
+            return Err((TxError::QueueFull, buf));
+        }
+
+        let idx = self.tx_tail;
+        let desc = E1000TxDesc {
+            addr: buf.dma_iova(),
+            length: len as u16,
+            cso: 0,
+            cmd: TCMD_EOP | TCMD_IFCS | TCMD_RS,
+            status: 0,
+            css: 0,
+            special: 0,
+        };
+        // SAFETY: `idx < TX_RING_SIZE`, slot is free (`tx_in_flight < TX_RING_SIZE - 1`).
+        unsafe {
+            write_volatile(self.tx_desc_ptr(idx), desc);
+        }
+        fence(Ordering::Release);
+        self.tx_buffers[idx] = Some(buf);
+        self.tx_tail = (self.tx_tail + 1) % TX_RING_SIZE;
+        self.tx_in_flight += 1;
+        self.write_reg(REG_TDT, self.tx_tail as u32);
+        Ok(())
+    }
+
+    fn reclaim_tx(&mut self) -> usize {
+        let mut reclaimed = 0usize;
+        while self.tx_in_flight > 0 {
+            let idx = self.tx_clean;
+            let desc_ptr = self.tx_desc_ptr(idx);
+            // SAFETY: `idx < TX_RING_SIZE`. Read `status` FIRST, then emit an
+            // Acquire fence AFTER observing `DD == 1` before freeing the buffer.
+            let status = unsafe { read_volatile(addr_of!((*desc_ptr).status)) };
+            if (status & TSTA_DD) == 0 {
+                break;
+            }
+            fence(Ordering::Acquire);
+            if let Some(buf) = self.tx_buffers[idx].take() {
+                self.tx_packets = self.tx_packets.saturating_add(1);
+                self.tx_bytes = self.tx_bytes.saturating_add(buf.len() as u64);
+                drop(buf);
+            }
+            self.tx_clean = (self.tx_clean + 1) % TX_RING_SIZE;
+            self.tx_in_flight -= 1;
+            reclaimed += 1;
+        }
+        reclaimed
+    }
+
+    fn tx_queue_space(&self) -> usize {
+        (TX_RING_SIZE - 1).saturating_sub(self.tx_in_flight)
+    }
+
+    fn receive(&mut self) -> Result<Option<NetBuf>, RxError> {
+        if self.rx_ready.is_empty() {
+            let _ = self.drain_rx_completions();
+        }
+        Ok(self.rx_ready.pop_front())
+    }
+
+    fn replenish_rx(&mut self, pool: &BufPool, count: usize) -> usize {
+        if !self.activated {
+            return 0;
+        }
+        let mut posted = 0usize;
+        // First repost internally recycled buffers (ownership-neutral).
+        while posted < count && self.rx_posted_count < RX_RING_SIZE - 1 {
+            let Some(buf) = self.rx_recycle.pop_front() else {
+                break;
+            };
+            match self.post_one_rx_buffer_no_doorbell(buf) {
+                Ok(()) => posted += 1,
+                Err(buf) => {
+                    self.rx_recycle.push_front(buf);
+                    break;
+                }
+            }
+        }
+        // Then pull fresh buffers from the shared pool up to `count`.
+        while posted < count && self.rx_posted_count < RX_RING_SIZE - 1 {
+            let Some(buf) = pool.alloc() else {
+                break;
+            };
+            match self.post_one_rx_buffer_no_doorbell(buf) {
+                Ok(()) => posted += 1,
+                Err(buf) => {
+                    pool.free(buf);
+                    break;
+                }
+            }
+        }
+        if posted > 0 {
+            // Intel SDM §3.2.6: hardware owns descriptors in [RDH, RDT), so RDT
+            // points one past the last posted descriptor (`self.rx_tail`).
+            self.write_reg(REG_RDT, self.rx_tail as u32);
+        }
+        posted
+    }
+
+    fn rx_owned_rx_buffers(&self) -> usize {
+        self.rx_posted_count + self.rx_ready.len() + self.rx_recycle.len()
+    }
+
+    fn rx_recycle_pending(&self) -> usize {
+        self.rx_recycle.len()
+    }
+
+    fn poll(&mut self) -> bool {
+        let tx_done = self.reclaim_tx() > 0;
+        let rx_done = self.drain_rx_completions();
+        tx_done || rx_done
+    }
+
+    fn handle_interrupt(&mut self) {
+        // Acknowledge hardware interrupt cause only. Never reclaim TX buffers
+        // (which frees `DmaBuffer`s) or run RX heap paths in hard-IRQ context;
+        // completions are drained by the polling/NAPI context via `poll()`.
+        let _cause = self.read_reg(REG_ICR);
+    }
+
+    fn tx_packets(&self) -> u64 {
+        self.tx_packets
+    }
+
+    fn tx_bytes(&self) -> u64 {
+        self.tx_bytes
+    }
+
+    fn rx_packets(&self) -> u64 {
+        self.rx_packets
+    }
+
+    fn rx_bytes(&self) -> u64 {
+        self.rx_bytes
+    }
+
+    fn tx_errors(&self) -> u64 {
+        self.tx_errors
+    }
+
+    fn rx_errors(&self) -> u64 {
+        self.rx_errors
+    }
+
+    fn rx_dropped(&self) -> u64 {
+        self.rx_dropped
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn e1000_pci_id_and_status_decoding() {
+        assert!(is_supported_e1000_pci_id(0x8086, 0x100E));
+        assert!(is_supported_e1000_pci_id(0x8086, 0x10D3));
+        assert!(!is_supported_e1000_pci_id(0x1AF4, 0x1000));
+        assert!(!is_supported_e1000_pci_id(0x8086, 0x9999));
+
+        let st = decode_e1000_status(STATUS_LU | STATUS_FD | STATUS_SPEED_1000);
+        assert!(st.up);
+        assert_eq!(st.full_duplex, Some(true));
+        assert_eq!(st.speed_mbps, Some(1000));
+
+        let st_down = decode_e1000_status(STATUS_SPEED_100);
+        assert!(!st_down.up);
+        assert_eq!(st_down.full_duplex, Some(false));
+        assert_eq!(st_down.speed_mbps, Some(100));
+    }
+}

@@ -24,6 +24,7 @@ extern crate drivers;
 #[macro_use]
 extern crate klog;
 
+pub mod acpi;
 pub mod apic;
 pub mod context_switch;
 pub mod cpu_protection;
@@ -121,14 +122,17 @@ pub fn serial_write_str(s: &str) {
     drivers::vga_buffer::shell_serial_write(s.as_bytes());
 }
 
-/// System reboot via keyboard controller
+/// System reboot via ACPI FADT `RESET_REG`, PCI `0xCF9`, keyboard controller, or triple fault.
 pub fn reboot() -> ! {
     drivers::vga_buffer::flush_serial_for_shutdown();
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    x86_64::instructions::interrupts::disable();
+    acpi::try_acpi_reset();
     unsafe {
-        // Method 1: Keyboard controller reset
+        // Fallback 1: Keyboard controller reset
         core::arch::asm!("mov al, 0xFE", "out 0x64, al", options(nostack, nomem));
 
-        // Method 2: Triple fault (if keyboard controller fails)
+        // Fallback 2: Triple fault (if keyboard controller fails)
         core::arch::asm!("cli");
 
         // Load invalid IDT to trigger triple fault
@@ -151,11 +155,14 @@ pub fn reboot() -> ! {
     }
 }
 
-/// System shutdown via ACPI
+/// System shutdown via ACPI FADT `PM1a_CNT_BLK`/`\_S5`, with QEMU/Bochs fallback.
 pub fn shutdown() -> ! {
     drivers::vga_buffer::flush_serial_for_shutdown();
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    x86_64::instructions::interrupts::disable();
+    acpi::try_acpi_poweroff();
     unsafe {
-        // Try QEMU/Bochs magic port shutdown
+        // Fallback: QEMU/Bochs magic port shutdown
         core::arch::asm!(
             "mov dx, 0x604",
             "mov ax, 0x2000",
@@ -163,7 +170,6 @@ pub fn shutdown() -> ! {
             options(nostack, nomem)
         );
 
-        // Try ACPI shutdown (simplified)
         core::arch::asm!(
             "mov dx, 0xB004",
             "mov ax, 0x3400",

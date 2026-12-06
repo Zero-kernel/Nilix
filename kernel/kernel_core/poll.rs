@@ -629,6 +629,8 @@ pub enum PollArm {
     Pty { pty_gen: u64, is_master: bool },
     /// A `/dev/fuse` descriptor (Copy-only connection ID).
     FuseDev { conn_id: u64 },
+    /// A `/dev/input/event0` descriptor (Copy-only client ID).
+    Evdev { client_id: u64 },
 }
 
 impl PollArm {
@@ -661,6 +663,7 @@ impl PollArm {
                 WaitKey::PtySlave(*pty_gen)
             }),
             Self::FuseDev { conn_id } => Some(WaitKey::FuseDev(*conn_id)),
+            Self::Evdev { .. } => Some(WaitKey::Evdev(0)),
         }
     }
 

@@ -669,10 +669,83 @@ fn rcu_preempt_disable_stable_cpu() -> usize {
 /// Uses `rcu_preempt_disable_stable_cpu()` to bind both preemption disable
 /// and reader counter increment to the same CPU ID, preventing counter
 /// mismatch under eventual preemption/migration support.
+/// Bitmask of CPUs currently halted in `NO_HZ_IDLE` extended quiescent state
+/// (dynticks idle). A CPU sets its bit with `SeqCst` only when `IF=0` and
+/// `RCU_READERS[cpu] == 0`, and clears it with `SeqCst` before any subsequent
+/// RCU read-side section can dereference an RCU-protected pointer.
+static IDLE_EQS_CPU_MASK: AtomicU64 = AtomicU64::new(0);
+
+/// Enter RCU extended quiescent state (dynticks idle) on `cpu` before `sti; hlt`.
+///
+/// Must be called with local IRQs disabled at `HaltSite::Idle`. Fails closed
+/// (`false`) if `cpu` currently holds an RCU read-side lock.
+#[inline]
+pub fn enter_idle_eqs(cpu: usize) -> bool {
+    if cpu >= 64 {
+        return false;
+    }
+    let depth = RCU_READERS
+        .with_cpu(cpu, |counter| counter.load(Ordering::Acquire))
+        .unwrap_or(1);
+    if depth != 0 {
+        return false;
+    }
+    if let Some(per_cpu) = PER_CPU_DATA.get_cpu(cpu) {
+        let epoch = GLOBAL_EPOCH.load(Ordering::Acquire);
+        per_cpu.rcu_epoch.fetch_max(epoch, Ordering::Release);
+    }
+    IDLE_EQS_CPU_MASK.fetch_or(1u64 << cpu, Ordering::SeqCst);
+    true
+}
+
+/// Exit RCU extended quiescent state on `cpu` immediately after `hlt` returns
+/// with local IRQs disabled.
+#[inline]
+pub fn exit_idle_eqs(cpu: usize) {
+    if cpu >= 64 {
+        return;
+    }
+    IDLE_EQS_CPU_MASK.fetch_and(!(1u64 << cpu), Ordering::SeqCst);
+    let depth = RCU_READERS
+        .with_cpu(cpu, |counter| counter.load(Ordering::Acquire))
+        .unwrap_or(1);
+    if depth == 0 {
+        if let Some(per_cpu) = PER_CPU_DATA.get_cpu(cpu) {
+            let epoch = GLOBAL_EPOCH.load(Ordering::Acquire);
+            per_cpu.rcu_epoch.fetch_max(epoch, Ordering::Release);
+        }
+    }
+}
+
+/// Return whether every online CPU other than `cpu` is currently parked in
+/// `HaltSite::Idle` EQS.
+#[inline]
+pub fn all_other_online_cpus_idle(cpu: usize) -> bool {
+    let online = online_cpu_mask();
+    let others = if cpu < 64 {
+        online & !(1u64 << cpu)
+    } else {
+        online
+    };
+    if others == 0 {
+        return true;
+    }
+    (others & !IDLE_EQS_CPU_MASK.load(Ordering::SeqCst)) == 0
+}
+
 #[inline]
 pub fn rcu_read_lock() {
     // Disable preemption and bind reader accounting to a stable CPU slot.
     let cpu_id = rcu_preempt_disable_stable_cpu();
+    // If an IRQ handler wakes an EQS-idle CPU and enters an RCU read-side
+    // critical section before `exit_idle_eqs()` runs, leave EQS with `SeqCst`
+    // before any RCU pointer dereference.
+    if cpu_id < 64 {
+        let bit = 1u64 << cpu_id;
+        if (IDLE_EQS_CPU_MASK.load(Ordering::Relaxed) & bit) != 0 {
+            IDLE_EQS_CPU_MASK.fetch_and(!bit, Ordering::SeqCst);
+        }
+    }
     RCU_READERS
         .with_cpu(cpu_id, |counter| {
             counter.fetch_add(1, Ordering::Acquire); // lint-fetch-add: allow (per-CPU depth counter)
@@ -1131,11 +1204,18 @@ fn highest_quiescent_epoch(global: u64) -> u64 {
     if online == 0 {
         online = 1; // Early BSP-only fallback.
     }
+    let idle_eqs = IDLE_EQS_CPU_MASK.load(Ordering::SeqCst);
 
     let mut safe = global;
     while online != 0 {
         let cpu_id = online.trailing_zeros() as usize;
         online &= online - 1;
+        if cpu_id < 64 && (idle_eqs & (1u64 << cpu_id)) != 0 {
+            // CPU is in extended quiescent state (HaltSite::Idle): it holds no
+            // pre-existing RCU readers and any future reader clears its EQS bit
+            // with SeqCst before loading any RCU-protected pointer.
+            continue;
+        }
         let Some(per_cpu) = PER_CPU_DATA.get_cpu(cpu_id) else {
             // An online bit without initialized per-CPU state is inconsistent.
             // Refuse to advance rather than guessing that the CPU is quiescent.

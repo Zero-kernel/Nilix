@@ -56,6 +56,15 @@ pub struct VirtioNetPciDevice {
     pub addrs: VirtioPciAddrs,
 }
 
+/// Discovered Intel `e1000` / `82540EM` Gigabit Ethernet PCI device.
+#[derive(Debug, Clone, Copy)]
+pub struct E1000PciDevice {
+    pub slot: PciSlot,
+    pub device_id: u16,
+    pub mmio_base: u64,
+    pub mmio_len: usize,
+}
+
 // ============================================================================
 // PCI Probing
 // ============================================================================
@@ -235,6 +244,122 @@ pub fn probe_virtio_net(iommu_required: bool) -> Vec<VirtioNetPciDevice> {
                         func
                     );
                 }
+            }
+        }
+    }
+
+    devices
+}
+
+/// Probe PCI buses for Intel `e1000` / `82540EM` Gigabit Ethernet controllers.
+///
+/// Follows the exact same fail-closed IOMMU & BAR-sizing discipline as `probe_virtio_net`:
+/// MSE/BME are cleared prior to BAR0 sizing and IOMMU attach, and remain disabled until
+/// MMIO mapping and device initialization succeed.
+pub fn probe_e1000(iommu_required: bool) -> Vec<E1000PciDevice> {
+    let mut devices = Vec::new();
+
+    for bus in 0u8..8 {
+        for dev in 0u8..32 {
+            let header_type = pci_read8(bus, dev, 0, 0x0E);
+            let max_func = if header_type & 0x80 != 0 { 8 } else { 1 };
+
+            for func in 0u8..max_func {
+                let vendor_device = pci_read32(bus, dev, func, 0x00);
+                let vendor = (vendor_device & 0xFFFF) as u16;
+                if vendor == 0xFFFF {
+                    if func == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                let device_id = ((vendor_device >> 16) & 0xFFFF) as u16;
+                if !crate::e1000::is_supported_e1000_pci_id(vendor, device_id) {
+                    continue;
+                }
+
+                klog!(
+                    Info,
+                    "    Probing Intel e1000 candidate: {:02x}:{:02x}.{} device={:#x}",
+                    bus,
+                    dev,
+                    func,
+                    device_id
+                );
+
+                disable_memory_and_bus_master_bdf(bus, dev, func);
+
+                // Size and validate BAR0 while MSE/BME are disabled and BEFORE
+                // attaching to the IOMMU so malformed devices never leak an
+                // IOMMU attachment.
+                let Some(bar0) = size_bar(bus, dev, func, 0) else {
+                    klog!(
+                        Error,
+                        "    ! e1000 {:02x}:{:02x}.{} BAR0 sizing failed",
+                        bus,
+                        dev,
+                        func
+                    );
+                    continue;
+                };
+                if bar0.len < crate::e1000::E1000_MIN_MMIO_LEN as u64
+                    || bar0.len > (16 * 1024 * 1024)
+                {
+                    klog!(
+                        Error,
+                        "    ! e1000 {:02x}:{:02x}.{} invalid BAR0 len {:#x}",
+                        bus,
+                        dev,
+                        func,
+                        bar0.len
+                    );
+                    continue;
+                }
+
+                let pci_id = PciDeviceId::from_bdf(bus, dev, func);
+                match attach_device(pci_id) {
+                    Ok(()) => {}
+                    Err(iommu::IommuError::NotAvailable) => {
+                        if iommu_required {
+                            klog_force!(
+                                "    ! [SECURE] Refusing bus-master for e1000 {:02x}:{:02x}.{} — no IOMMU isolation",
+                                bus,
+                                dev,
+                                func
+                            );
+                            continue;
+                        }
+                        klog!(
+                            Warn,
+                            "    ! e1000 {:02x}:{:02x}.{} proceeding without IOMMU",
+                            bus,
+                            dev,
+                            func
+                        );
+                    }
+                    Err(err) => {
+                        klog!(
+                            Error,
+                            "    ! e1000 {:02x}:{:02x}.{} IOMMU attach failed: {:?}",
+                            bus,
+                            dev,
+                            func,
+                            err
+                        );
+                        continue;
+                    }
+                }
+
+                devices.push(E1000PciDevice {
+                    slot: PciSlot {
+                        bus,
+                        device: dev,
+                        function: func,
+                    },
+                    device_id,
+                    mmio_base: bar0.base,
+                    mmio_len: bar0.len as usize,
+                });
             }
         }
     }

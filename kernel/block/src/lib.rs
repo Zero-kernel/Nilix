@@ -63,6 +63,7 @@ pub const LOOP_DEV_MAJOR: u32 = 7;
 /// Linux extended block device major number (used for loop partitions `/dev/loopNpM`).
 pub const BLOCK_EXT_MAJOR: u32 = 259;
 
+pub mod ahci;
 pub mod nvme;
 pub mod partition;
 pub mod pci;
@@ -1236,6 +1237,11 @@ pub(crate) fn map_single_mmio_window(
 /// Probe PCIe / PCI buses for NVMe block devices (`01:08:02`).
 pub fn probe_nvme_devices(iommu_required: bool) -> Option<ProbedBlockDevice> {
     nvme::probe_nvme_device(iommu_required)
+}
+
+/// Probe PCIe / PCI buses for AHCI/SATA block devices (`01:06:01`).
+pub fn probe_ahci_devices(iommu_required: bool) -> Option<ProbedBlockDevice> {
+    ahci::probe_ahci_device(iommu_required)
 }
 
 #[derive(Clone, Copy, Debug, Default)]

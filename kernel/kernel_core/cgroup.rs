@@ -1385,6 +1385,17 @@ pub fn poll_throttle_replenishment(now_ns: u64) -> bool {
     THROTTLE_EXPIRY_TRACKERS[cpu].poll(now_ns)
 }
 
+/// Query the earliest pending cgroup CPU-quota throttle replenishment deadline
+/// (in monotonic ns) on `cpu` for tickless `NO_HZ_IDLE` planning (`Some(0)`
+/// indicates overflow fallback -> cap to 1 ms).
+#[inline]
+pub fn earliest_throttle_expiry_ns(cpu: usize) -> Option<u64> {
+    if cpu >= cpu_local::MAX_CPUS {
+        return None;
+    }
+    THROTTLE_EXPIRY_TRACKERS[cpu].earliest()
+}
+
 #[derive(Debug)]
 struct CpuQuotaInner {
     /// Whether `period_start_ns` has been initialized for at least one window.

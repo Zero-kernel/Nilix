@@ -3265,6 +3265,10 @@ pub(super) fn sys_ioctl(fd: i32, cmd: u64, arg: u64) -> SyscallResult {
     if let Some(res) = super::packet_sock::try_tuntap_ioctl(fd, cmd, arg) {
         return res;
     }
+    // Dispatch `/dev/input/event0` Linux evdev ioctls (`EVIOCGVERSION`, `EVIOCGID`, `EVIOCGNAME`, `EVIOCGBIT`, `EVIOCGKEY`).
+    if let Some(res) = crate::evdev::try_evdev_ioctl(fd, cmd, arg) {
+        return res;
+    }
     // Dispatch VFS block/loop/FUSE device ioctls (`LOOP_*`, `LOOP_CTL_*`, `BLK*`, `FUSE_DEV_IOC_CLONE`).
     if let Some(cb) = super::helpers::get_vfs_device_ioctl_callback() {
         if let Some(res) = cb(fd, cmd, arg) {

@@ -2766,15 +2766,17 @@ extern "C" fn timer_interrupt_body(
     let cpu_id = cpu_local::current_cpu_id();
     let is_bsp = cpu_id == 0;
 
-    // No UART output from timer IRQ context. The former first-tick
-    // "[T:X]" marker wrote THR from hard IRQ context without exclusion, so it
-    // interleaved with console output on other CPUs and spent up to six bounded
-    // LSR polls per AP inside the handler. Nothing consumed it. AP timer
-    // liveness is visible through INTERRUPT_STATS and the per-CPU counters.
+    let uses_tsc_deadline = apic::cpu_uses_tsc_deadline(cpu_id);
+    let delta_ticks = if uses_tsc_deadline {
+        apic::on_tsc_deadline_timer_irq(cpu_id)
+    } else {
+        1
+    };
+
     // Only BSP should increment global tick count to avoid time advancing N× faster
     // APs get their own LAPIC timer interrupts but don't maintain wall-clock time
     let timestamp_ms = if is_bsp {
-        kernel_core::on_timer_tick();
+        kernel_core::time::on_timer_tick_delta(delta_ticks);
         drivers::vga_buffer::serial_tx_kick_if_pending();
 
         // Observability: Poll watchdogs for hung-task detection.
@@ -2812,11 +2814,11 @@ extern "C" fn timer_interrupt_body(
     // All CPUs need scheduler ticks for time slice management
     on_scheduler_tick();
 
-    // EOI handling: BSP sends to both PIC and LAPIC, AP only to LAPIC
-    // Sending PIC EOI from AP could clear in-service bit while BSP handles real PIC IRQ
+    // EOI handling: legacy BSP PIT IRQ0 sends to both PIC and LAPIC;
+    // LAPIC TSC-deadline (BSP or AP) and AP periodic timers send only LAPIC EOI.
     unsafe {
-        if is_bsp {
-            // BSP: Send EOI to 8259 PIC (IRQ0 comes from PIT)
+        if is_bsp && !uses_tsc_deadline {
+            // BSP (PIT IRQ0): Send EOI to 8259 PIC
             core::arch::asm!("mov al, 0x20; out 0x20, al", options(nostack, nomem));
         }
         // All CPUs: Send EOI to LAPIC
@@ -3221,9 +3223,10 @@ extern "C" fn keyboard_interrupt_handler(_stack_frame: &mut InterruptStackFrameV
         core::arch::asm!("in al, 0x60", out("al") scancode, options(nostack, nomem));
     }
 
-    // 将扫描码传递给键盘驱动进行处理
+    // 将扫描码传递给键盘驱动和 Linux evdev 子系统进行处理
     // 键盘驱动会解码扫描码并将字符放入输入缓冲区
     drivers::push_scancode(scancode);
+    kernel_core::evdev::push_ps2_scancode_irq(scancode);
 
     // 唤醒等待 stdin 输入的进程
     kernel_core::wake_stdin_waiters();
