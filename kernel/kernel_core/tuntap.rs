@@ -55,9 +55,13 @@ impl Drop for TunTapHandle {
         let state = *self.attached.lock();
         if let Some(st) = state {
             let ns_id = self.net_ns.id().0;
-            let (deleted, dev_id) = net::tuntap::detach_tuntap(ns_id, st.ifindex);
+            let (deleted, dev_id, cascade_vlans) = net::tuntap::detach_tuntap(ns_id, st.ifindex);
             if deleted {
                 self.net_ns.remove_routes_for_ifindex(st.ifindex);
+                for &vidx in cascade_vlans.as_slice() {
+                    self.net_ns.remove_routes_for_ifindex(vidx);
+                    crate::netlink::emit_netdev_uevent(ns_id, "remove", "", vidx);
+                }
             }
             if let Some(id) = dev_id {
                 crate::epoll::detach_watches_for_wait_key(WaitKey::TunTap(id));
@@ -182,9 +186,12 @@ impl TunTapEndpoint {
         };
         if let Some(st) = state {
             let ns_id = self.handle.net_ns.id().0;
-            let (deleted, dev_id) = net::tuntap::detach_tuntap(ns_id, st.ifindex);
+            let (deleted, dev_id, cascade_vlans) = net::tuntap::detach_tuntap(ns_id, st.ifindex);
             if deleted {
                 self.handle.net_ns.remove_routes_for_ifindex(st.ifindex);
+                for &vidx in cascade_vlans.as_slice() {
+                    self.handle.net_ns.remove_routes_for_ifindex(vidx);
+                }
             }
             if let Some(id) = dev_id {
                 crate::epoll::detach_watches_for_wait_key(WaitKey::TunTap(id));
@@ -277,7 +284,7 @@ impl TunTapEndpoint {
         let st = (*self.handle.attached.lock()).ok_or(SyscallError::EBADF)?;
         let ns_id = self.handle.net_ns.id().0;
         let (mode, no_pi, mtu, _mac) =
-            net::tuntap::prepare_tuntap_user_write(ns_id, st.ifindex, data.len())
+            net::tuntap::prepare_tuntap_user_write(ns_id, st.ifindex, data)
                 .map_err(map_tuntap_error)?;
 
         let payload = if no_pi {
@@ -297,7 +304,15 @@ impl TunTapEndpoint {
                 net::stack::inject_tuntap_ipv4(ns_id, st.ifindex, payload)
             }
             net::tuntap::TunTapMode::Tap => {
-                if payload.len() > 14 + mtu as usize {
+                let vlan_overhead = if payload.len() >= net::ethernet::ETH_HEADER_LEN
+                    && u16::from_be_bytes([payload[12], payload[13]])
+                        == net::ethernet::ETHERTYPE_VLAN
+                {
+                    net::ethernet::ETH_VLAN_TAG_LEN
+                } else {
+                    0
+                };
+                if payload.len() > net::ethernet::ETH_HEADER_LEN + vlan_overhead + mtu as usize {
                     return Err(SyscallError::EMSGSIZE);
                 }
                 net::stack::inject_tuntap_ethernet(ns_id, st.ifindex, payload)

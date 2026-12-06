@@ -653,7 +653,7 @@ fn verify_l4_checksum(pkt: &[u8]) -> bool {
             old_cksum != 0 && compute_udp_checksum(old_src, old_dst, &l4[..udp_len]) == 0
         }
         Some(Ipv4Proto::Icmp) => compute_checksum(l4, l4.len()) == 0,
-        None => false,
+        Some(Ipv4Proto::Igmp) | None => false,
     }
 }
 
@@ -723,7 +723,7 @@ pub fn rewrite_ipv4_packet(
             let cksum = compute_checksum(l4, l4.len());
             l4[2..4].copy_from_slice(&cksum.to_be_bytes());
         }
-        None => return false,
+        Some(Ipv4Proto::Igmp) | None => return false,
     }
     true
 }

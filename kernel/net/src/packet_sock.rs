@@ -452,6 +452,12 @@ pub fn has_active_capture_sockets() -> bool {
         || ACTIVE_RAW_IPV4_SOCKS.load(Ordering::Acquire) != 0
 }
 
+/// Returns `true` iff any `AF_PACKET` socket is currently open.
+#[inline]
+pub fn has_active_packet_sockets() -> bool {
+    ACTIVE_PACKET_SOCKS.load(Ordering::Acquire) != 0
+}
+
 /// Returns `true` iff any `AF_INET` `SOCK_RAW` socket is currently open.
 #[inline]
 pub fn has_active_raw_ipv4_sockets() -> bool {

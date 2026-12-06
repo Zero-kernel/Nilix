@@ -75,7 +75,7 @@
 
 #[cfg(test)]
 use alloc::vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use spin::{Mutex, Once};
 
 use crate::admitted::{AdmittedByteQueue, AdmittedVec, WirePacket};
@@ -430,6 +430,261 @@ pub struct AckUpdate {
     pub newly_acked: u32,
     /// True if this ACK did not advance snd_una (duplicate ACK).
     pub duplicate: bool,
+}
+
+/// Maximum length of a Linux `TCP_CONGESTION` algorithm name (including NUL).
+pub const TCP_CA_NAME_MAX: usize = 16;
+
+/// Upper bound on TCP congestion window (16 MiB) to keep arithmetic bounded.
+pub const TCP_MAX_CWND_BYTES: u32 = 16 * 1024 * 1024;
+
+/// Wire size of an aligned TCP Timestamps option (`NOP + NOP + TSopt(10)`).
+pub const TCP_TIMESTAMP_OPT_ALIGNED_LEN: usize = 12;
+
+/// PAWS idle validity window (24 days in milliseconds, per RFC 7323 §5.2).
+pub const TCP_PAWS_IDLE_MS: u64 = 24 * 86_400 * 1000;
+
+/// Maximum SACK blocks that fit alongside an aligned 12-byte Timestamps option
+/// (`12 + 2 NOP + 2 hdr + 3 * 8 = 40 <= 40`).
+pub const TCP_SACK_MAX_BLOCKS_WITH_TS: usize = 3;
+
+/// Pluggable TCP congestion control algorithm selector (`TCP_CONGESTION`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TcpCongestionAlgorithm {
+    /// Classic NewReno (RFC 5681 / RFC 6582).
+    Reno = 0,
+    /// CUBIC congestion control (RFC 8312; Linux default).
+    Cubic = 1,
+    /// Bottleneck Bandwidth and Round-trip propagation time (BBRv1).
+    Bbr = 2,
+}
+
+impl TcpCongestionAlgorithm {
+    /// Parse a Linux `TCP_CONGESTION` algorithm name (NUL-terminated or raw).
+    pub fn from_name(name: &str) -> Option<Self> {
+        let trimmed = name.trim_end_matches('\0');
+        match trimmed {
+            "reno" => Some(Self::Reno),
+            "cubic" => Some(Self::Cubic),
+            "bbr" => Some(Self::Bbr),
+            _ => None,
+        }
+    }
+
+    /// Return the canonical Linux `TCP_CONGESTION` algorithm name.
+    pub const fn as_name(self) -> &'static str {
+        match self {
+            Self::Reno => "reno",
+            Self::Cubic => "cubic",
+            Self::Bbr => "bbr",
+        }
+    }
+
+    /// Convert from raw atomic representation (defaults to CUBIC on unknown value).
+    pub const fn from_u8(raw: u8) -> Self {
+        match raw {
+            0 => Self::Reno,
+            1 => Self::Cubic,
+            2 => Self::Bbr,
+            _ => Self::Cubic,
+        }
+    }
+
+    /// Convert to raw atomic representation.
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+/// System-wide default TCP congestion control algorithm (CUBIC, matching Linux).
+static DEFAULT_CONGESTION_ALGORITHM: AtomicU8 = AtomicU8::new(TcpCongestionAlgorithm::Cubic as u8);
+
+/// Read the system-wide default TCP congestion control algorithm.
+#[inline]
+pub fn default_congestion_algorithm() -> TcpCongestionAlgorithm {
+    TcpCongestionAlgorithm::from_u8(DEFAULT_CONGESTION_ALGORITHM.load(Ordering::Relaxed))
+}
+
+/// Set the system-wide default TCP congestion control algorithm for new connections.
+#[inline]
+pub fn set_default_congestion_algorithm(algo: TcpCongestionAlgorithm) {
+    DEFAULT_CONGESTION_ALGORITHM.store(algo.as_u8(), Ordering::Relaxed);
+}
+
+/// Per-connection CUBIC congestion control state (RFC 8312).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CubicState {
+    /// Window size (in MSS segments) just prior to the last congestion event.
+    pub w_max_segs: u32,
+    /// Previous `w_max_segs` used for RFC 8312 §4.6 fast convergence.
+    pub w_last_max_segs: u32,
+    /// Monotonic timestamp (ms) when the current congestion avoidance epoch started.
+    pub epoch_start_ms: u64,
+    /// Origin window point (in MSS segments) for the cubic curve.
+    pub origin_point_segs: u32,
+    /// Cubic inflection time `K` in milliseconds.
+    pub k_ms: u64,
+}
+
+/// BBR congestion control operating mode.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BbrMode {
+    /// Exponential startup probing to discover bottleneck bandwidth.
+    #[default]
+    Startup = 0,
+    /// Drain the startup queue down to BDP.
+    Drain = 1,
+    /// Steady-state cyclic bandwidth probing (8-phase pacing gain cycle).
+    ProbeBw = 2,
+    /// Periodic 200ms minimum-RTT probe (cwnd = 4*MSS).
+    ProbeRtt = 3,
+}
+
+/// Per-connection BBR congestion control state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BbrState {
+    /// Current BBR state machine phase.
+    pub mode: BbrMode,
+    /// Estimated bottleneck bandwidth in bytes per second.
+    pub btl_bw_bps: u64,
+    /// Minimum observed round-trip propagation time in microseconds (0 = unset).
+    pub rt_prop_us: u64,
+    /// Timestamp (ms) when `rt_prop_us` was last refreshed.
+    pub rt_prop_stamp_ms: u64,
+    /// Timestamp (ms) when the current `ProbeRtt` dwell finishes (0 = pending).
+    pub probe_rtt_done_ms: u64,
+    /// Cumulative delivered bytes.
+    pub delivered_bytes: u64,
+    /// Start timestamp (ms) of the current delivery-rate sample window.
+    pub rate_window_start_ms: u64,
+    /// Bytes delivered within the current delivery-rate sample window.
+    pub rate_window_bytes: u64,
+    /// Fixed-point pacing gain (denominator = 256).
+    pub pacing_gain_num: u16,
+    /// Fixed-point cwnd gain (denominator = 256).
+    pub cwnd_gain_num: u16,
+    /// Current ProbeBW gain cycle index (`0..8`).
+    pub cycle_idx: u8,
+    /// Timestamp (ms) when the current ProbeBW cycle phase began.
+    pub cycle_stamp_ms: u64,
+    /// Peak bandwidth observed during Startup for full-pipe detection.
+    pub full_bw_bps: u64,
+    /// Consecutive Startup rounds with <25% bandwidth increase.
+    pub full_bw_count: u8,
+    /// Computed target pacing rate in bytes per second.
+    pub pacing_rate_bps: u64,
+}
+
+impl Default for BbrState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BbrState {
+    /// Fixed-point gain scale denominator (1.0 == 256).
+    pub const GAIN_UNIT: u16 = 256;
+    /// Startup pacing gain (~2.89x = 2/ln(2)).
+    pub const STARTUP_PACING_GAIN: u16 = 739;
+    /// Drain pacing gain (~0.35x = ln(2)/2).
+    pub const DRAIN_PACING_GAIN: u16 = 89;
+    /// Startup/Drain/ProbeBW cwnd gain (2.0x).
+    pub const HIGH_CWND_GAIN: u16 = 512;
+    /// 8-phase ProbeBW pacing gain cycle: [1.25, 0.75, 1, 1, 1, 1, 1, 1].
+    pub const PROBE_BW_GAINS: [u16; 8] = [320, 192, 256, 256, 256, 256, 256, 256];
+    /// Minimum RTT expiry interval before entering `ProbeRtt` (10 seconds).
+    pub const RT_PROP_FILTER_MS: u64 = 10_000;
+    /// Dwell duration in `ProbeRtt` (200 ms).
+    pub const PROBE_RTT_DURATION_MS: u64 = 200;
+
+    /// Construct fresh Startup BBR state.
+    pub const fn new() -> Self {
+        Self {
+            mode: BbrMode::Startup,
+            btl_bw_bps: 0,
+            rt_prop_us: 0,
+            rt_prop_stamp_ms: 0,
+            probe_rtt_done_ms: 0,
+            delivered_bytes: 0,
+            rate_window_start_ms: 0,
+            rate_window_bytes: 0,
+            pacing_gain_num: Self::STARTUP_PACING_GAIN,
+            cwnd_gain_num: Self::HIGH_CWND_GAIN,
+            cycle_idx: 0,
+            cycle_stamp_ms: 0,
+            full_bw_bps: 0,
+            full_bw_count: 0,
+            pacing_rate_bps: 0,
+        }
+    }
+}
+
+/// Algorithm-specific per-connection congestion control data (`Copy`, zero heap).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TcpCongestionData {
+    Reno,
+    Cubic(CubicState),
+    Bbr(BbrState),
+}
+
+impl TcpCongestionData {
+    /// Construct initial per-algorithm state for the selected algorithm.
+    pub const fn for_algorithm(algo: TcpCongestionAlgorithm) -> Self {
+        match algo {
+            TcpCongestionAlgorithm::Reno => Self::Reno,
+            TcpCongestionAlgorithm::Cubic => Self::Cubic(CubicState {
+                w_max_segs: 0,
+                w_last_max_segs: 0,
+                epoch_start_ms: 0,
+                origin_point_segs: 0,
+                k_ms: 0,
+            }),
+            TcpCongestionAlgorithm::Bbr => Self::Bbr(BbrState::new()),
+        }
+    }
+
+    /// Return the active congestion control algorithm discriminant.
+    pub const fn algorithm(&self) -> TcpCongestionAlgorithm {
+        match self {
+            Self::Reno => TcpCongestionAlgorithm::Reno,
+            Self::Cubic(_) => TcpCongestionAlgorithm::Cubic,
+            Self::Bbr(_) => TcpCongestionAlgorithm::Bbr,
+        }
+    }
+}
+
+/// Exact floor integer cube root for `u64` (used by CUBIC `K` computation).
+#[inline]
+pub fn integer_cbrt_u64(n: u64) -> u64 {
+    if n < 2 {
+        return n;
+    }
+    let mut lo: u64 = 1;
+    let mut hi: u64 = core::cmp::min(n, 2_642_245); // floor(cbrt(u64::MAX))
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let cube = (mid as u128) * (mid as u128) * (mid as u128);
+        if cube <= n as u128 {
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    hi
+}
+
+/// Wraparound-safe 32-bit TCP timestamp comparison (`a < b`, RFC 7323 §5.2).
+#[inline]
+pub fn ts_lt(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) < 0
+}
+
+/// Wraparound-safe 32-bit TCP timestamp comparison (`a >= b`, RFC 7323 §5.2).
+#[inline]
+pub fn ts_ge(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) >= 0
 }
 
 /// Actions that congestion control may request.
@@ -800,8 +1055,10 @@ fn serialize_tcp_options_into(options: &[TcpOptionKind], output: &mut [u8; 40]) 
         }
     }
 
-    // Append End-of-List if not present and space permits.
-    if !has_end && used < max_opts {
+    // Append End-of-List only when options are not already 32-bit aligned
+    // (RFC 793 §3.1). Skipping redundant EOL on aligned blocks keeps
+    // `[Nop, Nop, Timestamps]` at its exact 12-byte wire size.
+    if !has_end && (used & 3) != 0 && used < max_opts {
         output[used] = 0;
         used += 1;
     }
@@ -878,6 +1135,10 @@ pub(crate) struct PendingHandshakeCommit {
     pub snd_wscale: u8,
     pub wscale_received: bool,
     pub sack_received: bool,
+    pub ts_enabled: bool,
+    pub ts_recent: u32,
+    pub ts_recent_age_ms: u64,
+    pub last_ack_sent: u32,
     pub snd_mss: u16,
     pub cwnd: u32,
     pub snd_wnd: u32,
@@ -927,6 +1188,8 @@ pub struct TcpControlBlock {
     pub dup_ack_count: u8,
     /// Current congestion control state.
     pub congestion_state: TcpCongestionState,
+    /// Pluggable per-connection congestion control algorithm and state.
+    pub congestion_data: TcpCongestionData,
     /// Recovery point for NewReno partial ACK handling.
     ///
     /// Set to snd_nxt when entering fast recovery. A full ACK (ack >= recover)
@@ -969,6 +1232,20 @@ pub struct TcpControlBlock {
     pub highest_sacked: u32,
     /// Number of bytes currently buffered in the OOO queue (for window accounting).
     pub ooo_bytes: u32,
+
+    // === Timestamps / PAWS / RTTM (RFC 7323) ===
+    /// True if we sent TSopt in our SYN/SYN-ACK.
+    pub ts_requested: bool,
+    /// True if both sides negotiated RFC 7323 Timestamps.
+    pub ts_enabled: bool,
+    /// Most recent valid peer TSval to echo as TSecr (RFC 7323 §4.3).
+    pub ts_recent: u32,
+    /// Monotonic timestamp (ms) when `ts_recent` was last updated.
+    pub ts_recent_age_ms: u64,
+    /// Last acknowledgment number sent to peer (RFC 7323 §4.3).
+    pub last_ack_sent: u32,
+    /// Per-connection random timestamp offset to avoid exposing kernel uptime.
+    pub ts_offset: u32,
 
     // === Retransmission State ===
     /// Current retransmission timeout in milliseconds
@@ -1169,6 +1446,7 @@ impl TcpControlBlock {
             ssthresh: TCP_INITIAL_SSTHRESH,
             dup_ack_count: 0,
             congestion_state: TcpCongestionState::SlowStart,
+            congestion_data: TcpCongestionData::for_algorithm(default_congestion_algorithm()),
             recover: 0,
             irs: 0,
             rcv_nxt: 0,
@@ -1183,6 +1461,12 @@ impl TcpControlBlock {
             sack_received: false,
             highest_sacked: iss,
             ooo_bytes: 0,
+            ts_requested: false,
+            ts_enabled: false,
+            ts_recent: 0,
+            ts_recent_age_ms: 0,
+            last_ack_sent: 0,
+            ts_offset: generate_ts_offset(local_ip, local_port, remote_ip, remote_port),
             rto_ms: TCP_INITIAL_RTO_MS,
             srtt_us: 0,
             rttvar_us: 0,
@@ -1282,6 +1566,107 @@ impl TcpControlBlock {
         // Ensure cwnd is at least 1 MSS to allow progress
         let effective_wnd = core::cmp::min(self.snd_wnd, self.cwnd.max(self.snd_mss as u32));
         effective_wnd.saturating_sub(bytes_in_flight)
+    }
+
+    /// Return the active congestion control algorithm for this TCB.
+    #[inline]
+    pub fn congestion_algorithm(&self) -> TcpCongestionAlgorithm {
+        self.congestion_data.algorithm()
+    }
+
+    /// Switch the active congestion control algorithm for this TCB.
+    ///
+    /// Keeps current `cwnd` / `ssthresh` while resetting algorithm-specific
+    /// estimator state cleanly.
+    #[inline]
+    pub fn set_congestion_algorithm(&mut self, algo: TcpCongestionAlgorithm) {
+        if self.congestion_data.algorithm() != algo {
+            self.congestion_data = TcpCongestionData::for_algorithm(algo);
+        }
+    }
+
+    /// True if RFC 7323 Timestamps have been negotiated on both sides.
+    #[inline]
+    pub fn timestamps_enabled(&self) -> bool {
+        self.ts_enabled
+    }
+
+    /// Compute the outbound RFC 7323 TSval for the current monotonic clock (ms).
+    #[inline]
+    pub fn current_ts_val(&self, now_ms: u64) -> u32 {
+        (now_ms as u32).wrapping_add(self.ts_offset)
+    }
+
+    /// Compute effective maximum TCP data payload length per segment, deducting
+    /// the 12-byte aligned Timestamps option when negotiated.
+    #[inline]
+    pub fn effective_data_mss(&self, base_mss: usize) -> usize {
+        if self.ts_enabled {
+            base_mss
+                .saturating_sub(TCP_TIMESTAMP_OPT_ALIGNED_LEN)
+                .max(64)
+        } else {
+            base_mss.max(64)
+        }
+    }
+
+    /// RFC 7323 §5.2 PAWS (Protection Against Wrapped Sequences) validation.
+    ///
+    /// Returns `true` if the segment timestamp is acceptable, or `false` if the
+    /// segment is an old duplicate whose TSval precedes `ts_recent`.
+    #[inline]
+    pub fn check_paws(&self, seg_ts_val: u32, now_ms: u64) -> bool {
+        if !self.ts_enabled {
+            return true;
+        }
+        // RFC 7323 §5.2: if the connection has been idle for >24 days,
+        // `ts_recent` is considered invalid and PAWS does not reject.
+        if now_ms.saturating_sub(self.ts_recent_age_ms) > TCP_PAWS_IDLE_MS {
+            return true;
+        }
+        ts_ge(seg_ts_val, self.ts_recent)
+    }
+
+    /// Record that an ACK covering `self.rcv_nxt` is being transmitted (RFC 7323 §4.3).
+    #[inline]
+    pub fn record_ack_sent(&mut self) {
+        self.last_ack_sent = self.rcv_nxt;
+    }
+
+    /// RFC 7323 §4.3 update of `TS.Recent` from an acceptable incoming segment.
+    ///
+    /// Updates `ts_recent` when `seg_ts_val >= ts_recent` and the segment starts
+    /// at or before `last_ack_sent` (filling the left edge of the receive window).
+    #[inline]
+    pub fn update_ts_recent(&mut self, seg_ts_val: u32, seg_seq: u32, now_ms: u64) {
+        if !self.ts_enabled {
+            return;
+        }
+        let idle_expired = now_ms.saturating_sub(self.ts_recent_age_ms) > TCP_PAWS_IDLE_MS;
+        if (idle_expired || ts_ge(seg_ts_val, self.ts_recent))
+            && (seq_le(seg_seq, self.last_ack_sent) || seg_seq == self.rcv_nxt)
+        {
+            self.ts_recent = seg_ts_val;
+            self.ts_recent_age_ms = now_ms;
+        }
+    }
+
+    /// RFC 7323 §4.1 RTTM (Round-Trip Time Measurement) from an echoed TSecr.
+    ///
+    /// Unlike Karn's algorithm, timestamp-based RTTM remains valid even for
+    /// retransmitted segments. Returns `true` if a valid RTT sample was applied.
+    pub fn update_rtt_from_timestamp(&mut self, seg_ts_ecr: u32, now_ms: u64) -> bool {
+        if !self.ts_enabled || seg_ts_ecr == 0 {
+            return false;
+        }
+        let now_ts = self.current_ts_val(now_ms);
+        let delta_ms = now_ts.wrapping_sub(seg_ts_ecr) as i32;
+        if delta_ms < 0 || (delta_ms as u64) > 600_000 {
+            return false;
+        }
+        let rtt_us = (delta_ms as u64).max(1).saturating_mul(1000);
+        update_rtt(self, rtt_us);
+        true
     }
 
     /// Check if window scaling is enabled for this connection.
@@ -1594,8 +1979,13 @@ impl TcpControlBlock {
     /// reservation. Callers already handle the empty-blocks case as a plain
     /// ACK, making silent degradation correct protocol behaviour.
     pub fn generate_sack_blocks(&self) -> SackBlocks {
+        let max_blocks = if self.ts_enabled {
+            TCP_SACK_MAX_BLOCKS_WITH_TS
+        } else {
+            TCP_SACK_MAX_BLOCKS
+        };
         let mut blocks = SackBlocks::new();
-        for seg in self.ooo_queue.iter().rev().take(TCP_SACK_MAX_BLOCKS) {
+        for seg in self.ooo_queue.iter().rev().take(max_blocks) {
             // FIN occupies one sequence number after the data
             // payload.  Include it in right_edge so the peer doesn't
             // unnecessarily retransmit the FIN position.
@@ -2088,19 +2478,30 @@ pub fn update_congestion_control(
     acked_bytes: u32,
     duplicate_ack: bool,
     ack_num: u32,
+    now_ms: u64,
 ) -> CongestionAction {
+    let mss = (tcb.snd_mss as u32).max(1);
+
     if acked_bytes > 0 {
         // New data acknowledged - reset duplicate ACK counter
         tcb.dup_ack_count = 0;
 
-        let mss = tcb.snd_mss as u32;
+        match tcb.congestion_data {
+            TcpCongestionData::Bbr(_) => {
+                return update_bbr_on_ack(tcb, acked_bytes, ack_num, now_ms, mss);
+            }
+            TcpCongestionData::Cubic(_) => {
+                return update_cubic_on_ack(tcb, acked_bytes, ack_num, now_ms, mss);
+            }
+            TcpCongestionData::Reno => {}
+        }
 
         match tcb.congestion_state {
             TcpCongestionState::SlowStart => {
                 // Slow start: exponential growth
                 // cwnd += min(N, SMSS) for each ACK
                 let growth = core::cmp::min(acked_bytes, mss).max(1);
-                tcb.cwnd = tcb.cwnd.saturating_add(growth);
+                tcb.cwnd = tcb.cwnd.saturating_add(growth).min(TCP_MAX_CWND_BYTES);
 
                 // Transition to congestion avoidance when cwnd >= ssthresh
                 if tcb.cwnd >= tcb.ssthresh {
@@ -2111,7 +2512,10 @@ pub fn update_congestion_control(
                 // RFC 5681: Congestion avoidance - linear growth
                 // cwnd += SMSS * SMSS / cwnd (approximately 1 MSS per RTT)
                 let increment = mss.saturating_mul(mss).saturating_div(tcb.cwnd.max(1));
-                tcb.cwnd = tcb.cwnd.saturating_add(increment.max(1));
+                tcb.cwnd = tcb
+                    .cwnd
+                    .saturating_add(increment.max(1))
+                    .min(TCP_MAX_CWND_BYTES);
             }
             TcpCongestionState::FastRecovery => {
                 // NewReno partial ACK handling
@@ -2141,23 +2545,14 @@ pub fn update_congestion_control(
     // Handle duplicate ACKs
     if duplicate_ack {
         tcb.dup_ack_count = tcb.dup_ack_count.saturating_add(1);
-        let mss = tcb.snd_mss as u32;
 
         // Only enter fast recovery if not already in it (RFC 6582).
         // After a partial ACK, dup_ack_count resets to 0, so subsequent dup ACKs
         // would hit this branch again. The state check prevents re-cutting ssthresh.
         if tcb.congestion_state != TcpCongestionState::FastRecovery {
             // RFC 3042 Limited Transmit on first/second duplicate ACK.
-            //
-            // For small-window connections that may never accumulate 3 dup ACKs,
-            // send new data on the first two dup ACKs if:
-            //   FlightSize + SMSS <= cwnd + 2*SMSS
-            //
-            // This helps generate additional ACKs to reach the fast retransmit
-            // threshold without waiting for RTO.
             if tcb.dup_ack_count <= 2 {
                 let flight = tcb.bytes_in_flight();
-                // Check: can we send one more MSS under RFC 3042 allowance?
                 if flight.saturating_add(mss) <= tcb.cwnd.saturating_add(2 * mss) {
                     return CongestionAction::LimitedTransmit;
                 }
@@ -2165,30 +2560,310 @@ pub fn update_congestion_control(
 
             if tcb.dup_ack_count == 3 {
                 // Triple duplicate ACK - enter fast retransmit/recovery
-                // RFC 5681 Section 3.2: ssthresh = max(FlightSize/2, 2*SMSS)
                 let flight = tcb.bytes_in_flight().max(mss);
-                tcb.ssthresh = core::cmp::max(flight / 2, 2 * mss);
-
-                // cwnd = ssthresh + 3*SMSS (account for segments that triggered dup ACKs)
-                tcb.cwnd = tcb.ssthresh.saturating_add(3 * mss);
+                match &mut tcb.congestion_data {
+                    TcpCongestionData::Reno => {
+                        // RFC 5681 §3.2: beta = 0.5
+                        tcb.ssthresh = core::cmp::max(flight / 2, 2 * mss);
+                        tcb.cwnd = tcb.ssthresh.saturating_add(3 * mss);
+                    }
+                    TcpCongestionData::Cubic(cubic) => {
+                        // RFC 8312 §4.5 / §4.6: beta_cubic = 0.7 with fast convergence
+                        let cur_segs = (tcb.cwnd / mss).max(2);
+                        let mut w_max = cur_segs;
+                        if w_max < cubic.w_last_max_segs {
+                            cubic.w_last_max_segs = w_max;
+                            // Fast convergence: W_max = W_max * (1 + beta) / 2 = 0.85 * W_max
+                            w_max = ((w_max as u64 * 17) / 20).max(2) as u32;
+                        } else {
+                            cubic.w_last_max_segs = w_max;
+                        }
+                        cubic.w_max_segs = w_max;
+                        cubic.epoch_start_ms = 0;
+                        let reduced = ((flight as u64 * 7) / 10) as u32;
+                        tcb.ssthresh = core::cmp::max(reduced, 2 * mss);
+                        tcb.cwnd = tcb.ssthresh.saturating_add(3 * mss);
+                    }
+                    TcpCongestionData::Bbr(_) => {
+                        // BBR is rate/BDP-based: do not collapse ssthresh/cwnd on single loss;
+                        // hold cwnd near flight during fast recovery and restore BDP on exit.
+                        tcb.ssthresh = core::cmp::max(tcb.cwnd, 4 * mss);
+                        tcb.cwnd = core::cmp::max(flight.saturating_add(mss), 4 * mss);
+                    }
+                }
                 tcb.congestion_state = TcpCongestionState::FastRecovery;
-
-                // Set recovery point for NewReno partial ACK detection
                 tcb.recover = tcb.snd_nxt;
-
                 return CongestionAction::FastRetransmit;
             }
         }
 
         // Window inflation on any dup ACK during fast recovery (RFC 6582).
-        // Changed from dup_ack_count > 3 to > 0 so dup ACKs after partial ACK
-        // (when dup_ack_count restarts from 0) still inflate cwnd to keep pipe full.
         if tcb.congestion_state == TcpCongestionState::FastRecovery && tcb.dup_ack_count > 0 {
-            tcb.cwnd = tcb.cwnd.saturating_add(mss);
+            tcb.cwnd = tcb.cwnd.saturating_add(mss).min(TCP_MAX_CWND_BYTES);
         }
     }
 
     CongestionAction::None
+}
+
+/// CUBIC ACK processing (RFC 8312).
+fn update_cubic_on_ack(
+    tcb: &mut TcpControlBlock,
+    acked_bytes: u32,
+    ack_num: u32,
+    now_ms: u64,
+    mss: u32,
+) -> CongestionAction {
+    match tcb.congestion_state {
+        TcpCongestionState::SlowStart => {
+            let growth = core::cmp::min(acked_bytes, mss).max(1);
+            tcb.cwnd = tcb.cwnd.saturating_add(growth).min(TCP_MAX_CWND_BYTES);
+            if tcb.cwnd >= tcb.ssthresh {
+                tcb.congestion_state = TcpCongestionState::CongestionAvoidance;
+                if let TcpCongestionData::Cubic(ref mut cubic) = tcb.congestion_data {
+                    cubic.epoch_start_ms = 0;
+                }
+            }
+            CongestionAction::None
+        }
+        TcpCongestionState::FastRecovery => {
+            if seq_ge(ack_num, tcb.recover) {
+                tcb.cwnd = tcb.ssthresh.max(mss);
+                tcb.congestion_state = TcpCongestionState::CongestionAvoidance;
+                if let TcpCongestionData::Cubic(ref mut cubic) = tcb.congestion_data {
+                    cubic.epoch_start_ms = 0;
+                }
+                CongestionAction::None
+            } else {
+                tcb.cwnd = tcb
+                    .ssthresh
+                    .saturating_add(3 * mss)
+                    .saturating_sub(acked_bytes)
+                    .max(mss);
+                CongestionAction::RetransmitNext
+            }
+        }
+        TcpCongestionState::CongestionAvoidance => {
+            let rtt_ms = (tcb.srtt_us / 1000).max(1);
+            let cwnd_segs = (tcb.cwnd / mss).max(1);
+            if let TcpCongestionData::Cubic(ref mut cubic) = tcb.congestion_data {
+                if cubic.epoch_start_ms == 0 {
+                    cubic.epoch_start_ms = now_ms.max(1);
+                    if cwnd_segs < cubic.w_max_segs {
+                        // K = cbrt((W_max - cwnd) / C) seconds, C = 0.4 => 1/C = 2.5
+                        // In milliseconds: K_ms = cbrt((W_max - cwnd) * 2_500_000_000)
+                        let diff = (cubic.w_max_segs - cwnd_segs) as u64;
+                        cubic.k_ms = integer_cbrt_u64(diff.saturating_mul(2_500_000_000));
+                        cubic.origin_point_segs = cubic.w_max_segs;
+                    } else {
+                        cubic.k_ms = 0;
+                        cubic.origin_point_segs = cwnd_segs;
+                    }
+                }
+
+                let t_ms = now_ms.saturating_sub(cubic.epoch_start_ms);
+                let t_plus_rtt_ms = t_ms.saturating_add(rtt_ms);
+                let dt_ms = if t_plus_rtt_ms >= cubic.k_ms {
+                    t_plus_rtt_ms - cubic.k_ms
+                } else {
+                    cubic.k_ms - t_plus_rtt_ms
+                };
+                // C * (dt_s)^3 = 0.4 * (dt_ms / 1000)^3 = 4 * dt_ms^3 / 10_000_000_000
+                let dt_clamped = dt_ms.min(1_000_000) as u128;
+                let delta_segs = ((4u128 * dt_clamped * dt_clamped * dt_clamped)
+                    / 10_000_000_000u128)
+                    .min(u32::MAX as u128) as u32;
+                let w_cubic = if t_plus_rtt_ms >= cubic.k_ms {
+                    cubic.origin_point_segs.saturating_add(delta_segs)
+                } else {
+                    cubic.origin_point_segs.saturating_sub(delta_segs)
+                };
+
+                // RFC 8312 §4.2 TCP-friendly region:
+                // W_est(t) = W_max * 0.7 + (3 * 0.3 / 1.7) * (t / RTT)
+                let w_base = ((cubic.w_max_segs as u64 * 7) / 10) as u32;
+                let rtt_elapsed = (t_ms / rtt_ms).min(u32::MAX as u64);
+                let w_est = w_base.saturating_add(((rtt_elapsed * 9) / 17) as u32);
+                let target_segs = core::cmp::max(w_cubic, w_est);
+
+                // RFC 8312 / Linux `cnt >= 2`: cap per-ACK cwnd growth to at most
+                // half an MSS so long idle or app-limited epochs cannot burst cwnd.
+                let max_per_ack = (mss / 2).max(1);
+                let increment = if target_segs > cwnd_segs {
+                    // Grow toward target over 1 RTT (~cwnd_segs ACKs)
+                    let gap_bytes = (target_segs - cwnd_segs).saturating_mul(mss);
+                    let per_ack = gap_bytes / cwnd_segs.max(1);
+                    per_ack
+                        .max(mss.saturating_mul(mss) / tcb.cwnd.max(1))
+                        .clamp(1, max_per_ack)
+                } else {
+                    // Concave floor: minimal additive probe
+                    let reno_inc = mss.saturating_mul(mss) / tcb.cwnd.max(1);
+                    (reno_inc / 10).clamp(1, max_per_ack)
+                };
+                tcb.cwnd = tcb.cwnd.saturating_add(increment).min(TCP_MAX_CWND_BYTES);
+            }
+            CongestionAction::None
+        }
+    }
+}
+
+/// BBR ACK processing (bottleneck bandwidth & min-RTT model).
+fn update_bbr_on_ack(
+    tcb: &mut TcpControlBlock,
+    acked_bytes: u32,
+    ack_num: u32,
+    now_ms: u64,
+    mss: u32,
+) -> CongestionAction {
+    let mut action = CongestionAction::None;
+    if tcb.congestion_state == TcpCongestionState::FastRecovery {
+        if seq_ge(ack_num, tcb.recover) {
+            tcb.congestion_state = TcpCongestionState::CongestionAvoidance;
+        } else {
+            action = CongestionAction::RetransmitNext;
+        }
+    }
+
+    let rtt_sample_us = if tcb.srtt_us > 0 {
+        tcb.srtt_us
+    } else {
+        10_000 // 10ms fallback prior to first RTT sample
+    };
+
+    let bytes_in_flight = tcb.bytes_in_flight();
+    if let TcpCongestionData::Bbr(ref mut bbr) = tcb.congestion_data {
+        bbr.delivered_bytes = bbr.delivered_bytes.saturating_add(acked_bytes as u64);
+        if bbr.rate_window_start_ms == 0 {
+            bbr.rate_window_start_ms = now_ms;
+        }
+        bbr.rate_window_bytes = bbr.rate_window_bytes.saturating_add(acked_bytes as u64);
+
+        // Update min-RTT filter (10s window).
+        let rt_prop_expired = bbr.rt_prop_us == 0
+            || now_ms.saturating_sub(bbr.rt_prop_stamp_ms) >= BbrState::RT_PROP_FILTER_MS;
+        if bbr.rt_prop_us == 0 || rtt_sample_us <= bbr.rt_prop_us || rt_prop_expired {
+            bbr.rt_prop_us = rtt_sample_us.max(1_000);
+            bbr.rt_prop_stamp_ms = now_ms;
+        }
+
+        // Compute delivery-rate sample in bytes/sec.
+        let elapsed_ms = now_ms.saturating_sub(bbr.rate_window_start_ms);
+        let rtt_ms = (bbr.rt_prop_us / 1000).max(1);
+        let sample_bps = if elapsed_ms >= rtt_ms {
+            let bps = ((bbr.rate_window_bytes as u128) * 1_000u128) / (elapsed_ms as u128);
+            bbr.rate_window_start_ms = now_ms;
+            bbr.rate_window_bytes = 0;
+            bps.min(u64::MAX as u128) as u64
+        } else {
+            // Instantaneous lower-bound sample when ACKs arrive within one RTT
+            let denom_us = bbr.rt_prop_us.max(1_000) as u128;
+            let bps = ((bbr.rate_window_bytes as u128) * 1_000_000u128) / denom_us;
+            bps.min(u64::MAX as u128) as u64
+        };
+
+        if sample_bps >= bbr.btl_bw_bps {
+            bbr.btl_bw_bps = sample_bps;
+        } else if elapsed_ms >= rtt_ms {
+            // Gentle EWMA decay (15/16) when rate drops over a full RTT window
+            bbr.btl_bw_bps = (bbr.btl_bw_bps / 16)
+                .saturating_mul(15)
+                .saturating_add(sample_bps / 16);
+        }
+
+        // State transitions: Startup -> Drain -> ProbeBw <-> ProbeRtt
+        match bbr.mode {
+            BbrMode::Startup => {
+                bbr.pacing_gain_num = BbrState::STARTUP_PACING_GAIN;
+                bbr.cwnd_gain_num = BbrState::HIGH_CWND_GAIN;
+                // Check for full pipe (3 rounds without >= 25% bandwidth increase)
+                let growth_threshold =
+                    (bbr.full_bw_bps.saturating_mul(5) / 4).max(bbr.full_bw_bps.saturating_add(1));
+                if bbr.btl_bw_bps >= growth_threshold && bbr.btl_bw_bps > 0 {
+                    bbr.full_bw_bps = bbr.btl_bw_bps;
+                    bbr.full_bw_count = 0;
+                } else if elapsed_ms >= rtt_ms {
+                    bbr.full_bw_count = bbr.full_bw_count.saturating_add(1);
+                    if bbr.full_bw_count >= 3 {
+                        bbr.mode = BbrMode::Drain;
+                        bbr.pacing_gain_num = BbrState::DRAIN_PACING_GAIN;
+                        bbr.cwnd_gain_num = BbrState::GAIN_UNIT;
+                    }
+                }
+            }
+            BbrMode::Drain => {
+                bbr.pacing_gain_num = BbrState::DRAIN_PACING_GAIN;
+                // Use 1.0x BDP cwnd gain during Drain so backlogged senders
+                // reduce bytes_in_flight down to BDP even without timer pacing.
+                bbr.cwnd_gain_num = BbrState::GAIN_UNIT;
+                let bdp = (((bbr.btl_bw_bps as u128) * (bbr.rt_prop_us as u128)) / 1_000_000u128)
+                    .min(TCP_MAX_CWND_BYTES as u128) as u32;
+                if bytes_in_flight <= bdp.max(4 * mss) {
+                    bbr.mode = BbrMode::ProbeBw;
+                    bbr.cycle_idx = 0;
+                    bbr.cycle_stamp_ms = now_ms;
+                    bbr.pacing_gain_num = BbrState::PROBE_BW_GAINS[0];
+                    bbr.cwnd_gain_num = BbrState::HIGH_CWND_GAIN;
+                }
+            }
+            BbrMode::ProbeBw => {
+                if rt_prop_expired && now_ms > 0 {
+                    bbr.mode = BbrMode::ProbeRtt;
+                    bbr.pacing_gain_num = BbrState::GAIN_UNIT;
+                    bbr.cwnd_gain_num = BbrState::GAIN_UNIT;
+                    bbr.probe_rtt_done_ms = now_ms.saturating_add(BbrState::PROBE_RTT_DURATION_MS);
+                } else if now_ms.saturating_sub(bbr.cycle_stamp_ms) >= rtt_ms {
+                    bbr.cycle_idx = (bbr.cycle_idx + 1) % (BbrState::PROBE_BW_GAINS.len() as u8);
+                    bbr.cycle_stamp_ms = now_ms;
+                    bbr.pacing_gain_num = BbrState::PROBE_BW_GAINS[bbr.cycle_idx as usize];
+                    bbr.cwnd_gain_num = BbrState::HIGH_CWND_GAIN;
+                }
+            }
+            BbrMode::ProbeRtt => {
+                bbr.pacing_gain_num = BbrState::GAIN_UNIT;
+                bbr.cwnd_gain_num = BbrState::GAIN_UNIT;
+                if now_ms >= bbr.probe_rtt_done_ms {
+                    bbr.rt_prop_stamp_ms = now_ms;
+                    bbr.mode = BbrMode::ProbeBw;
+                    bbr.cycle_idx = 0;
+                    bbr.cycle_stamp_ms = now_ms;
+                    bbr.pacing_gain_num = BbrState::PROBE_BW_GAINS[0];
+                    bbr.cwnd_gain_num = BbrState::HIGH_CWND_GAIN;
+                }
+            }
+        }
+
+        // Compute target pacing rate and BDP-based cwnd.
+        bbr.pacing_rate_bps = ((bbr.btl_bw_bps as u128 * bbr.pacing_gain_num as u128)
+            / (BbrState::GAIN_UNIT as u128))
+            .min(u64::MAX as u128) as u64;
+
+        let target_cwnd = if bbr.mode == BbrMode::ProbeRtt {
+            4 * mss
+        } else {
+            let bdp = ((bbr.btl_bw_bps as u128) * (bbr.rt_prop_us as u128)) / 1_000_000u128;
+            let gained = (bdp * bbr.cwnd_gain_num as u128) / (BbrState::GAIN_UNIT as u128);
+            let min_cwnd = (4 * mss) as u128;
+            gained.max(min_cwnd).min(TCP_MAX_CWND_BYTES as u128) as u32
+        };
+
+        if tcb.congestion_state != TcpCongestionState::FastRecovery {
+            if bbr.mode == BbrMode::ProbeRtt {
+                tcb.cwnd = target_cwnd;
+            } else if tcb.cwnd < target_cwnd {
+                tcb.cwnd = core::cmp::min(tcb.cwnd.saturating_add(acked_bytes), target_cwnd);
+            } else {
+                tcb.cwnd = target_cwnd;
+            }
+            tcb.congestion_state = if bbr.mode == BbrMode::Startup {
+                TcpCongestionState::SlowStart
+            } else {
+                TcpCongestionState::CongestionAvoidance
+            };
+        }
+    }
+
+    action
 }
 
 /// Handle retransmission timeout - enter loss recovery (RFC 5681 Section 3.1).
@@ -2203,9 +2878,28 @@ pub fn update_congestion_control(
 /// - dup_ack_count = 0
 /// - recover = snd_nxt (R55-1: reset recovery point)
 pub fn handle_retransmission_timeout(tcb: &mut TcpControlBlock) {
-    let flight = tcb.bytes_in_flight().max(tcb.snd_mss as u32);
-    tcb.ssthresh = core::cmp::max(flight / 2, 2 * tcb.snd_mss as u32);
-    tcb.cwnd = tcb.snd_mss as u32; // Back to 1 SMSS
+    let mss = (tcb.snd_mss as u32).max(1);
+    let flight = tcb.bytes_in_flight().max(mss);
+    match &mut tcb.congestion_data {
+        TcpCongestionData::Reno => {
+            tcb.ssthresh = core::cmp::max(flight / 2, 2 * mss);
+        }
+        TcpCongestionData::Cubic(cubic) => {
+            cubic.w_max_segs = (tcb.cwnd / mss).max(2);
+            cubic.w_last_max_segs = cubic.w_max_segs;
+            cubic.epoch_start_ms = 0;
+            let reduced = ((flight as u64 * 7) / 10) as u32;
+            tcb.ssthresh = core::cmp::max(reduced, 2 * mss);
+        }
+        TcpCongestionData::Bbr(bbr) => {
+            bbr.mode = BbrMode::Startup;
+            bbr.pacing_gain_num = BbrState::STARTUP_PACING_GAIN;
+            bbr.cwnd_gain_num = BbrState::HIGH_CWND_GAIN;
+            bbr.full_bw_count = 0;
+            tcb.ssthresh = core::cmp::max(flight / 2, 2 * mss);
+        }
+    }
+    tcb.cwnd = mss; // Back to 1 SMSS
     tcb.congestion_state = TcpCongestionState::SlowStart;
     tcb.recover = tcb.snd_nxt; // Reset recovery point
     tcb.dup_ack_count = 0;
@@ -2266,6 +2960,19 @@ pub fn validate_cwnd_after_idle(tcb: &mut TcpControlBlock, now_ms: u64) {
                 break;
             }
             new_cwnd = new_cwnd.saturating_div(2).max(floor);
+        }
+    }
+
+    // Reset algorithm-specific epoch / rate timers across idle intervals so
+    // CUBIC does not extrapolate across idle time and BBR restarts its rate window.
+    match &mut tcb.congestion_data {
+        TcpCongestionData::Reno => {}
+        TcpCongestionData::Cubic(cubic) => {
+            cubic.epoch_start_ms = 0;
+        }
+        TcpCongestionData::Bbr(bbr) => {
+            bbr.rate_window_start_ms = 0;
+            bbr.rate_window_bytes = 0;
         }
     }
 
@@ -3073,6 +3780,46 @@ fn isn_secret() -> u64 {
 /// # Returns
 ///
 /// Cryptographically unpredictable ISN for the connection
+/// Compute a per-connection RFC 7323 timestamp offset keyed by `isn_secret()`
+/// and the 4-tuple so wire `TSval` values do not leak host monotonic uptime.
+pub fn generate_ts_offset(
+    local_ip: Ipv4Addr,
+    local_port: u16,
+    remote_ip: Ipv4Addr,
+    remote_port: u16,
+) -> u32 {
+    let secret = isn_secret();
+    let tuple_ip = u64::from_be_bytes([
+        local_ip.0[0],
+        local_ip.0[1],
+        local_ip.0[2],
+        local_ip.0[3],
+        remote_ip.0[0],
+        remote_ip.0[1],
+        remote_ip.0[2],
+        remote_ip.0[3],
+    ]);
+    let tuple_port = ((local_port as u64) << 48) | ((remote_port as u64) << 32) | 0x7473_6f66u64; // domain tag "tsof"
+    let mut v0 = secret ^ 0x7473_6f66_6673_6574u64; // "tsoffset"
+    let mut v1 = tuple_ip ^ 0x646f_7261_6e64_6f6du64;
+    let mut v2 = tuple_port ^ 0x6c79_6765_6e65_7261u64;
+    let mut v3 = secret.rotate_left(29) ^ 0x7465_6462_7974_6573u64;
+    for _ in 0..4 {
+        v0 = v0.wrapping_add(v1);
+        v1 = v1.rotate_left(13) ^ v0;
+        v0 = v0.rotate_left(32);
+        v2 = v2.wrapping_add(v3);
+        v3 = v3.rotate_left(16) ^ v2;
+        v0 = v0.wrapping_add(v3);
+        v3 = v3.rotate_left(21) ^ v0;
+        v2 = v2.wrapping_add(v1);
+        v1 = v1.rotate_left(17) ^ v2;
+        v2 = v2.rotate_left(32);
+    }
+    let mixed = v0 ^ v1 ^ v2 ^ v3;
+    ((mixed >> 32) as u32) ^ (mixed as u32)
+}
+
 pub fn generate_isn(
     local_ip: Ipv4Addr,
     local_port: u16,
@@ -3886,5 +4633,178 @@ mod tests {
         assert_eq!(merged.data.as_slice(), &[1, 1, 1, 1]);
         assert!(merged.fin);
         assert_eq!(tcb.ooo_bytes, 4);
+    }
+
+    #[test]
+    fn cubic_and_bbr_congestion_control_behavior() {
+        assert_eq!(
+            TcpCongestionAlgorithm::from_name("cubic\0"),
+            Some(TcpCongestionAlgorithm::Cubic)
+        );
+        assert_eq!(
+            TcpCongestionAlgorithm::from_name("bbr"),
+            Some(TcpCongestionAlgorithm::Bbr)
+        );
+        assert_eq!(
+            TcpCongestionAlgorithm::from_name("reno"),
+            Some(TcpCongestionAlgorithm::Reno)
+        );
+        assert_eq!(TcpCongestionAlgorithm::from_name("unknown"), None);
+        assert_eq!(integer_cbrt_u64(0), 0);
+        assert_eq!(integer_cbrt_u64(27), 3);
+        assert_eq!(integer_cbrt_u64(1_000_000_000), 1000);
+
+        let local = Ipv4Addr::new(10, 0, 0, 1);
+        let remote = Ipv4Addr::new(10, 0, 0, 2);
+
+        // CUBIC: beta = 0.7 on triple-dup ACK loss and concave/convex growth in CA.
+        let mut cubic_tcb = TcpControlBlock::new_client(local, 12345, remote, 80, 1000);
+        cubic_tcb.set_congestion_algorithm(TcpCongestionAlgorithm::Cubic);
+        cubic_tcb.snd_mss = 1460;
+        cubic_tcb.cwnd = 20 * 1460;
+        cubic_tcb.snd_una = 1000;
+        cubic_tcb.snd_nxt = 1000 + 20 * 1460;
+        cubic_tcb.srtt_us = 20_000; // 20ms RTT
+
+        assert_eq!(
+            update_congestion_control(&mut cubic_tcb, 0, true, 1000, 100),
+            CongestionAction::LimitedTransmit
+        );
+        assert_eq!(
+            update_congestion_control(&mut cubic_tcb, 0, true, 1000, 105),
+            CongestionAction::LimitedTransmit
+        );
+        assert_eq!(
+            update_congestion_control(&mut cubic_tcb, 0, true, 1000, 110),
+            CongestionAction::FastRetransmit
+        );
+        // 0.7 * (20 * 1460) = 20440 > Reno's 0.5 * 29200 = 14600
+        assert_eq!(cubic_tcb.ssthresh, 20_440);
+        assert_eq!(cubic_tcb.congestion_state, TcpCongestionState::FastRecovery);
+
+        // Full ACK exits FastRecovery into CA and grows along the cubic curve.
+        let full_ack = cubic_tcb.recover;
+        assert_eq!(
+            update_congestion_control(&mut cubic_tcb, 1460, false, full_ack, 200),
+            CongestionAction::None
+        );
+        assert_eq!(
+            cubic_tcb.congestion_state,
+            TcpCongestionState::CongestionAvoidance
+        );
+        let cwnd_after_fr = cubic_tcb.cwnd;
+        update_congestion_control(&mut cubic_tcb, 1460, false, full_ack + 1460, 1500);
+        assert!(cubic_tcb.cwnd > cwnd_after_fr);
+
+        // BBR: estimates bottleneck bandwidth + min RTT and does not halve cwnd on 3 dup ACKs.
+        let mut bbr_tcb = TcpControlBlock::new_client(local, 12346, remote, 80, 5000);
+        bbr_tcb.set_congestion_algorithm(TcpCongestionAlgorithm::Bbr);
+        bbr_tcb.snd_mss = 1460;
+        bbr_tcb.srtt_us = 10_000; // 10ms RTT
+        bbr_tcb.snd_una = 5000;
+        bbr_tcb.snd_nxt = 5000 + 10 * 1460;
+        // Feed 4 RTT windows of steady bandwidth to transition Startup -> Drain -> ProbeBw.
+        for round in 1..=6u64 {
+            let t = round * 20;
+            update_congestion_control(
+                &mut bbr_tcb,
+                4 * 1460,
+                false,
+                5000 + (round as u32) * 1460,
+                t,
+            );
+        }
+        let bbr_cwnd_before_loss = bbr_tcb.cwnd;
+        if let TcpCongestionData::Bbr(st) = bbr_tcb.congestion_data {
+            assert!(st.btl_bw_bps > 0);
+            assert!(st.pacing_rate_bps > 0);
+            assert_eq!(st.rt_prop_us, 10_000);
+            assert_ne!(st.mode, BbrMode::Startup);
+        } else {
+            panic!("expected BBR state");
+        }
+        // Single loss event triggers FastRetransmit without halving ssthresh below 4*MSS.
+        update_congestion_control(&mut bbr_tcb, 0, true, 5000, 200);
+        update_congestion_control(&mut bbr_tcb, 0, true, 5000, 201);
+        assert_eq!(
+            update_congestion_control(&mut bbr_tcb, 0, true, 5000, 202),
+            CongestionAction::FastRetransmit
+        );
+        assert!(bbr_tcb.ssthresh >= bbr_cwnd_before_loss.min(4 * 1460));
+    }
+
+    #[test]
+    fn rfc7323_timestamps_paws_and_rttm() {
+        // Aligned 12-byte [Nop, Nop, Timestamps] must NOT emit redundant EOL padding.
+        let ts_bytes = serialize_tcp_options(&[
+            TcpOptionKind::Nop,
+            TcpOptionKind::Nop,
+            TcpOptionKind::Timestamps {
+                ts_val: 0x0102_0304,
+                ts_ecr: 0x0506_0708,
+            },
+        ]);
+        assert_eq!(ts_bytes.len(), TCP_TIMESTAMP_OPT_ALIGNED_LEN);
+        let seg = build_tcp_segment_with_options(
+            Ipv4Addr::new(127, 0, 0, 1),
+            Ipv4Addr::new(127, 0, 0, 1),
+            40000,
+            8080,
+            1000,
+            2000,
+            TCP_FLAG_ACK,
+            65535,
+            &[
+                TcpOptionKind::Nop,
+                TcpOptionKind::Nop,
+                TcpOptionKind::Timestamps {
+                    ts_val: 0x0102_0304,
+                    ts_ecr: 0x0506_0708,
+                },
+            ],
+            &[],
+        );
+        let hdr = parse_tcp_header(seg.as_slice()).expect("parse ts header");
+        let parsed = parse_tcp_options(seg.as_slice(), &hdr);
+        assert_eq!(parsed.timestamps, Some((0x0102_0304, 0x0506_0708)));
+
+        // Wraparound-safe 32-bit timestamp comparison.
+        assert!(ts_lt(u32::MAX, 0));
+        assert!(ts_ge(0, u32::MAX));
+
+        // PAWS rejection + 24-day idle bypass + RTTM measurement.
+        let mut tcb = TcpControlBlock::new_client(
+            Ipv4Addr::new(127, 0, 0, 1),
+            40000,
+            Ipv4Addr::new(127, 0, 0, 1),
+            8080,
+            10_000,
+        );
+        tcb.ts_enabled = true;
+        tcb.ts_recent = 500;
+        tcb.ts_recent_age_ms = 1_000;
+        tcb.rcv_nxt = 20_000;
+        tcb.last_ack_sent = 20_000;
+
+        // Effective data MSS deducts 12 bytes when timestamps are enabled.
+        assert_eq!(tcb.effective_data_mss(1460), 1448);
+
+        // Stale TSval < ts_recent rejected by PAWS within 24-day window.
+        assert!(!tcb.check_paws(499, 2_000));
+        // Fresh TSval >= ts_recent accepted.
+        assert!(tcb.check_paws(500, 2_000));
+        assert!(tcb.check_paws(550, 2_000));
+        // Idle > 24 days bypasses stale ts_recent.
+        assert!(tcb.check_paws(100, 1_000 + TCP_PAWS_IDLE_MS + 1));
+
+        // TS.Recent updates on in-order segment.
+        tcb.update_ts_recent(600, 20_000, 2_500);
+        assert_eq!(tcb.ts_recent, 600);
+        assert_eq!(tcb.ts_recent_age_ms, 2_500);
+
+        // RTTM updates SRTT from echoed TSecr.
+        let sent_ts = tcb.current_ts_val(2_000);
+        assert!(tcb.update_rtt_from_timestamp(sent_ts, 2_050));
+        assert_eq!(tcb.srtt_us, 50_000);
     }
 }

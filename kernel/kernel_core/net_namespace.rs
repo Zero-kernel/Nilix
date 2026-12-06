@@ -1185,10 +1185,12 @@ impl Drop for NetNamespace {
             // Clean up per-namespace firewall table to prevent
             // unbounded growth of the global FIREWALL_TABLES map.
             net::firewall::firewall_remove_ns(self.id.0);
-            // Clean up per-namespace NAT/forwarding state, bridges, TUN/TAP, packet sockets, and veth pairs.
+            // Clean up per-namespace NAT/forwarding state, bridges, TUN/TAP, packet sockets, IGMP groups, and veth pairs.
             net::nat::nat_drain_ns(self.id.0);
+            net::igmp::cleanup_namespace(self.id.0);
             let _ = net::bridge::bridge_drain_ns(self.id.0);
             net::tuntap::tuntap_drain_ns(self.id.0);
+            net::vlan::vlan_drain_ns(self.id.0);
             net::packet_sock::packet_sock_drain_ns(self.id.0);
             let removed_peers = net::veth::veth_drain_ns(self.id.0);
             for &(peer_ns_id, peer_ifindex) in removed_peers.as_slice() {
@@ -1260,6 +1262,51 @@ pub fn current_has_net_admin() -> bool {
     let auth = creds_arc.begin_authorization();
     let creds = auth.read();
     creds.has_cap(crate::process::CAP_NET_ADMIN) || creds.has_cap(crate::process::CAP_SYS_ADMIN)
+}
+
+/// Return `true` iff the current process belongs to the root user namespace and
+/// holds POSIX capability `cap_bit` (or `CapRights::ADMIN`).
+fn current_has_root_userns_cap(cap_bit: u32) -> bool {
+    let Some(pid) = crate::process::current_pid() else {
+        return false;
+    };
+    let Some(proc_arc) = crate::process::get_process(pid) else {
+        return false;
+    };
+    let (creds_arc, has_cap_admin) = {
+        let proc = proc_arc.lock();
+        if !proc.user_ns.is_root() {
+            return false;
+        }
+        (
+            proc.shared_credentials(),
+            proc.has_cap_rights(cap::CapRights::ADMIN),
+        )
+    };
+    if has_cap_admin {
+        return true;
+    }
+    let auth = creds_arc.begin_authorization();
+    let creds = auth.read();
+    creds.has_cap(cap_bit)
+}
+
+/// Return `true` iff the current process belongs to the root user namespace and
+/// holds `CAP_AUDIT_CONTROL` (or `CapRights::ADMIN`).
+pub fn current_has_audit_control() -> bool {
+    current_has_root_userns_cap(crate::process::CAP_AUDIT_CONTROL)
+}
+
+/// Return `true` iff the current process belongs to the root user namespace and
+/// holds `CAP_AUDIT_WRITE` (or `CapRights::ADMIN`).
+pub fn current_has_audit_write() -> bool {
+    current_has_root_userns_cap(crate::process::CAP_AUDIT_WRITE)
+}
+
+/// Return `true` iff the current process belongs to the root user namespace and
+/// holds `CAP_AUDIT_READ` (or `CapRights::ADMIN`).
+pub fn current_has_audit_read() -> bool {
+    current_has_root_userns_cap(crate::process::CAP_AUDIT_READ)
 }
 
 /// Return `true` iff the current process belongs to the root user namespace and

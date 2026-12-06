@@ -92,6 +92,7 @@ pub mod ethernet;
 pub mod firewall;
 pub mod fragment;
 pub mod icmp;
+pub mod igmp;
 pub mod ipv4;
 pub mod ipv6;
 pub mod nat;
@@ -105,6 +106,7 @@ pub mod tuntap;
 pub mod udp;
 pub mod veth;
 pub mod virtio_net;
+pub mod vlan;
 
 /// Serializes control-plane create/delete/move/enslave mutations across
 /// `veth`, `bridge`, and `tuntap` registries so interface names are globally
@@ -119,6 +121,7 @@ pub const fn is_virtual_ifindex(ifindex: u32) -> bool {
     veth::is_veth_ifindex(ifindex)
         || bridge::is_bridge_ifindex(ifindex)
         || tuntap::is_tuntap_ifindex(ifindex)
+        || vlan::is_vlan_ifindex(ifindex)
 }
 
 pub use admitted::WirePacket;
@@ -134,8 +137,9 @@ pub use device::{
     DeviceCaps, LinkStatus, MacAddress, NetDevice, NetError, OperatingMode, RxError, TxError,
 };
 pub use ethernet::{
-    build_ethernet_frame, parse_ethernet, try_build_ethernet_frame_from_parts, EthAddr, EthError,
-    EthHeader, ETHERTYPE_ARP, ETHERTYPE_IPV4, ETHERTYPE_IPV6,
+    build_ethernet_frame, parse_ethernet, parse_ethernet_vlan, try_build_ethernet_frame_from_parts,
+    try_build_vlan_ethernet_frame_from_parts, EthAddr, EthError, EthHeader, VlanTag, ETHERTYPE_ARP,
+    ETHERTYPE_IPV4, ETHERTYPE_IPV6, ETHERTYPE_VLAN, ETH_VLAN_TAG_LEN, VLAN_ID_MAX, VLAN_ID_MIN,
 };
 pub use firewall::{
     firewall_default_rules, firewall_remove_ns, firewall_table, firewall_table_for_ns, log_match,
@@ -151,6 +155,16 @@ pub use icmp::{
     build_dest_unreachable_limited, build_echo_reply, build_time_exceeded_limited, parse_icmp,
     IcmpError, IcmpHeader, TokenBucket, ICMP_RATE_LIMITER, ICMP_TYPE_DEST_UNREACHABLE,
     ICMP_TYPE_ECHO_REPLY, ICMP_TYPE_ECHO_REQUEST, ICMP_TYPE_TIME_EXCEEDED,
+};
+pub use igmp::{
+    build_igmp_v2_leave, build_igmp_v2_report, build_igmp_v3_report,
+    cleanup_namespace as igmp_cleanup_namespace, is_member as igmp_is_member,
+    join_group as igmp_join_group, joined_groups_for_ns as igmp_joined_groups_for_ns,
+    leave_group as igmp_leave_group, parse_igmp, IgmpError, IgmpMessage, MulticastError,
+    DEFAULT_IP_MULTICAST_TTL, IGMPV3_CHANGE_TO_EXCLUDE, IGMPV3_CHANGE_TO_INCLUDE,
+    IGMPV3_MODE_IS_EXCLUDE, IGMPV3_MODE_IS_INCLUDE, IGMP_MEMBERSHIP_QUERY, IGMP_PROTO,
+    IGMP_V1_MEMBERSHIP_REPORT, IGMP_V2_LEAVE_GROUP, IGMP_V2_LEN, IGMP_V2_MEMBERSHIP_REPORT,
+    IGMP_V3_MEMBERSHIP_REPORT, IP_MAX_MEMBERSHIPS,
 };
 pub use ipv4::{
     build_ipv4_header, compute_checksum, parse_ipv4, parse_ipv4_loopback, try_build_ipv4_header,
@@ -189,29 +203,33 @@ pub use stack::{
     root_lo_mtu, root_lookup_v4_route, root_lookup_v6_route, root_remove_routes_for_ifindex,
     rx_ingress_counters, rx_ingress_net_stats, rx_ingress_poll, rx_ingress_poll_filtered,
     rx_ingress_poll_throttled, rx_ingress_pool_stats, select_source_ip, set_root_eth0_flags,
-    set_root_eth0_mtu, set_root_ipv4, set_root_lo_mtu, set_root_prefix_len,
+    set_root_eth0_mtu, set_root_ipv4, set_root_lo_mtu, set_root_prefix_len, transmit_igmp_v2,
     transmit_prepared_reply, transmit_tcp_connect, transmit_tcp_connect_opts, transmit_tcp_segment,
-    transmit_tcp_segment_opts, transmit_udp_datagram, transmit_udp_datagram_opts, tx_net_config,
-    DropReason, NetConfigSnapshot, NetStats, NextHop, PreparedReply, PreparedReplyTxError,
-    ProcessResult, RxIngressCounters, RxIngressQuiesceGuard, RxPoolStats, RX_BUF_POOL_SIZE,
-    RX_DEVICE_OUTSTANDING_CAP, RX_INGRESS_POLL_BUDGET,
+    transmit_tcp_segment_opts, transmit_udp_datagram, transmit_udp_datagram_opts,
+    transmit_udp_multicast_opts, tx_net_config, DropReason, NetConfigSnapshot, NetStats, NextHop,
+    PreparedReply, PreparedReplyTxError, ProcessResult, RxIngressCounters, RxIngressQuiesceGuard,
+    RxPoolStats, RX_BUF_POOL_SIZE, RX_DEVICE_OUTSTANDING_CAP, RX_INGRESS_POLL_BUDGET,
 };
 pub use tcp::{
     build_tcp_segment, build_tcp_segment_with_options, calc_wscale, compute_tcp_checksum,
-    decode_window, encode_window, generate_isn, generate_syn_cookie_isn, handle_ack,
-    handle_retransmission_timeout, initial_cwnd, parse_tcp_header, parse_tcp_options, seq_ge,
-    seq_gt, seq_in_window, seq_le, seq_lt, serialize_tcp_option, serialize_tcp_options,
+    decode_window, default_congestion_algorithm, encode_window, generate_isn,
+    generate_syn_cookie_isn, handle_ack, handle_retransmission_timeout, initial_cwnd,
+    integer_cbrt_u64, parse_tcp_header, parse_tcp_options, seq_ge, seq_gt, seq_in_window, seq_le,
+    seq_lt, serialize_tcp_option, serialize_tcp_options, set_default_congestion_algorithm,
     syn_cookie_select_mss, try_build_tcp_segment, try_build_tcp_segment_with_options,
-    try_compute_tcp_checksum, update_congestion_control, update_rtt, validate_cwnd_after_idle,
-    validate_syn_cookie, verify_tcp_checksum, AckUpdate, CongestionAction, SynCookieData,
-    TcpCongestionState, TcpConnKey, TcpControlBlock, TcpError, TcpHeader, TcpOptionKind,
-    TcpOptions, TcpResult, TcpSegment, TcpState, TcpStats, TCP_DEFAULT_MSS,
-    TCP_DEFAULT_RCV_WINDOW_BYTES, TCP_DEFAULT_WINDOW, TCP_ETHERNET_MSS, TCP_FIN_TIMEOUT_MS,
-    TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST, TCP_FLAG_SYN, TCP_FLAG_URG,
-    TCP_HEADER_MAX_LEN, TCP_HEADER_MIN_LEN, TCP_INITIAL_SSTHRESH, TCP_LOOPBACK_MSS,
-    TCP_MAX_ACCEPT_BACKLOG, TCP_MAX_FIN_RETRIES, TCP_MAX_RETRIES, TCP_MAX_RTO_MS,
-    TCP_MAX_SCALED_WINDOW, TCP_MAX_SEND_SIZE, TCP_MAX_SYN_BACKLOG, TCP_MAX_WINDOW_SCALE, TCP_PROTO,
-    TCP_SYN_COOKIE_MAX_AGE_MS, TCP_SYN_COOKIE_MSS_TABLE, TCP_TIME_WAIT_MS,
+    try_compute_tcp_checksum, ts_ge, ts_lt, update_congestion_control, update_rtt,
+    validate_cwnd_after_idle, validate_syn_cookie, verify_tcp_checksum, AckUpdate, BbrMode,
+    BbrState, CongestionAction, CubicState, SynCookieData, TcpCongestionAlgorithm,
+    TcpCongestionData, TcpCongestionState, TcpConnKey, TcpControlBlock, TcpError, TcpHeader,
+    TcpOptionKind, TcpOptions, TcpResult, TcpSegment, TcpState, TcpStats, TCP_CA_NAME_MAX,
+    TCP_DEFAULT_MSS, TCP_DEFAULT_RCV_WINDOW_BYTES, TCP_DEFAULT_WINDOW, TCP_ETHERNET_MSS,
+    TCP_FIN_TIMEOUT_MS, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST, TCP_FLAG_SYN,
+    TCP_FLAG_URG, TCP_HEADER_MAX_LEN, TCP_HEADER_MIN_LEN, TCP_INITIAL_SSTHRESH, TCP_LOOPBACK_MSS,
+    TCP_MAX_ACCEPT_BACKLOG, TCP_MAX_CWND_BYTES, TCP_MAX_FIN_RETRIES, TCP_MAX_RETRIES,
+    TCP_MAX_RTO_MS, TCP_MAX_SCALED_WINDOW, TCP_MAX_SEND_SIZE, TCP_MAX_SYN_BACKLOG,
+    TCP_MAX_WINDOW_SCALE, TCP_PAWS_IDLE_MS, TCP_PROTO, TCP_SACK_MAX_BLOCKS_WITH_TS,
+    TCP_SYN_COOKIE_MAX_AGE_MS, TCP_SYN_COOKIE_MSS_TABLE, TCP_TIMESTAMP_OPT_ALIGNED_LEN,
+    TCP_TIME_WAIT_MS,
 };
 pub use udp::{
     build_udp_datagram, compute_udp_checksum, parse_udp, parse_udp_header, verify_udp_checksum,

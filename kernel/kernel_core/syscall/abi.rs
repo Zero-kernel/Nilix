@@ -315,6 +315,7 @@ pub(super) const SO_ERROR: i32 = 4;
 pub(super) const SO_SNDBUF: i32 = 7;
 pub(super) const SO_RCVBUF: i32 = 8;
 pub(super) const SO_KEEPALIVE: i32 = 9;
+pub(super) const SO_REUSEPORT: i32 = 15;
 pub(super) const SO_PASSCRED: i32 = 16;
 pub(super) const SO_PEERCRED: i32 = 17;
 pub(super) const SO_RCVTIMEO: i32 = 20;
@@ -323,9 +324,15 @@ pub(super) const SO_ACCEPTCONN: i32 = 30;
 
 /// IPPROTO_TCP option names (Linux x86_64 ABI)
 pub(super) const TCP_NODELAY: i32 = 1;
+pub(super) const TCP_CONGESTION: i32 = 13;
 
 /// IPPROTO_IP option names (Linux x86_64 ABI)
 pub(super) const IP_TTL: i32 = 2;
+pub(super) const IP_MULTICAST_IF: i32 = 32;
+pub(super) const IP_MULTICAST_TTL: i32 = 33;
+pub(super) const IP_MULTICAST_LOOP: i32 = 34;
+pub(super) const IP_ADD_MEMBERSHIP: i32 = 35;
+pub(super) const IP_DROP_MEMBERSHIP: i32 = 36;
 
 /// IPPROTO_IPV6 option names (Linux x86_64 ABI, N4.5)
 pub(super) const IPV6_UNICAST_HOPS: i32 = 16;
@@ -349,6 +356,8 @@ pub(super) const SIOCGIFMTU: u64 = 0x8921;
 pub(super) const SIOCSIFMTU: u64 = 0x8922;
 pub(super) const SIOCGIFHWADDR: u64 = 0x8927;
 pub(super) const SIOCGIFINDEX: u64 = 0x8933;
+pub(super) const SIOCGIFVLAN: u64 = 0x8982;
+pub(super) const SIOCSIFVLAN: u64 = 0x8983;
 pub(super) const ARPHRD_ETHER: u16 = 1;
 pub(super) const ARPHRD_LOOPBACK: u16 = 772;
 

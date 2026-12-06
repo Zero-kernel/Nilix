@@ -559,14 +559,19 @@ impl FirewallTable {
 
         let proto_tok = parts.next().ok_or(FirewallControlError::InvalidCommand)?;
         let (proto, dport): (Ipv4Proto, Option<u16>) = match proto_tok {
-            "icmp" => {
+            "icmp" | "igmp" => {
                 if parts.next().is_some() {
                     return Err(FirewallControlError::InvalidCommand);
                 }
                 if verb == "reject" {
                     return Err(FirewallControlError::InvalidCommand);
                 }
-                (Ipv4Proto::Icmp, None)
+                let p = if proto_tok == "icmp" {
+                    Ipv4Proto::Icmp
+                } else {
+                    Ipv4Proto::Igmp
+                };
+                (p, None)
             }
             "tcp" | "udp" => {
                 let field = parts.next().ok_or(FirewallControlError::InvalidCommand)?;
@@ -694,6 +699,7 @@ impl FirewallTable {
                     Ipv4Proto::Tcp => "tcp",
                     Ipv4Proto::Udp => "udp",
                     Ipv4Proto::Icmp => "icmp",
+                    Ipv4Proto::Igmp => "igmp",
                 };
                 let _ = write!(line, " proto={}", p);
             }

@@ -41,6 +41,54 @@ pub const ETHERTYPE_IPV6: u16 = 0x86DD;
 /// VLAN-tagged frame (802.1Q)
 pub const ETHERTYPE_VLAN: u16 = 0x8100;
 
+/// 802.1Q VLAN tag length in bytes (2-byte TCI + 2-byte inner EtherType).
+pub const ETH_VLAN_TAG_LEN: usize = 4;
+
+/// Minimum valid 802.1Q VLAN ID (VID 0 is priority-only).
+pub const VLAN_ID_MIN: u16 = 1;
+
+/// Maximum valid 802.1Q VLAN ID (VID 4095 is reserved).
+pub const VLAN_ID_MAX: u16 = 4094;
+
+/// Decoded IEEE 802.1Q Tag Control Information (TCI).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VlanTag {
+    /// 12-bit VLAN Identifier (`1..=4094` for normal VLANs).
+    pub vid: u16,
+    /// 3-bit Priority Code Point (`0..=7`).
+    pub pcp: u8,
+    /// 1-bit Drop Eligible Indicator.
+    pub dei: bool,
+}
+
+impl VlanTag {
+    /// Create a VLAN tag with default PCP=0 and DEI=false.
+    #[inline]
+    pub const fn new(vid: u16) -> Self {
+        Self {
+            vid: vid & 0x0fff,
+            pcp: 0,
+            dei: false,
+        }
+    }
+
+    /// Decode a 16-bit network-order TCI field.
+    #[inline]
+    pub const fn from_tci(tci: u16) -> Self {
+        Self {
+            vid: tci & 0x0fff,
+            pcp: ((tci >> 13) & 0x07) as u8,
+            dei: (tci & 0x1000) != 0,
+        }
+    }
+
+    /// Encode into a 16-bit TCI field.
+    #[inline]
+    pub const fn to_tci(self) -> u16 {
+        ((self.pcp as u16 & 0x07) << 13) | (if self.dei { 0x1000 } else { 0 }) | (self.vid & 0x0fff)
+    }
+}
+
 // ============================================================================
 // MAC Address
 // ============================================================================
@@ -253,6 +301,79 @@ pub fn try_build_ethernet_frame_from_parts(
         offset = end;
     }
     Ok(frame)
+}
+
+/// Parse an Ethernet II frame with optional IEEE 802.1Q VLAN tag (`0x8100`).
+///
+/// If the outer EtherType is `ETHERTYPE_VLAN`, extracts the 4-byte tag and
+/// returns `(EthHeader { dst, src, ethertype: inner_ethertype }, Some(tag), inner_payload)`.
+/// Rejects truncated tags cleanly.
+pub fn parse_ethernet_vlan(frame: &[u8]) -> Result<(EthHeader, Option<VlanTag>, &[u8]), EthError> {
+    let (hdr, payload) = parse_ethernet(frame)?;
+    if hdr.ethertype == ETHERTYPE_VLAN {
+        if payload.len() < ETH_VLAN_TAG_LEN {
+            return Err(EthError::Truncated);
+        }
+        let tci = u16::from_be_bytes([payload[0], payload[1]]);
+        let inner_ethertype = u16::from_be_bytes([payload[2], payload[3]]);
+        // Reject nested 802.1Q (QinQ) tags so egress/ingress checks cannot be bypassed.
+        if inner_ethertype == ETHERTYPE_VLAN {
+            return Err(EthError::UnsupportedProtocol);
+        }
+        let inner_hdr = EthHeader {
+            dst: hdr.dst,
+            src: hdr.src,
+            ethertype: inner_ethertype,
+        };
+        Ok((
+            inner_hdr,
+            Some(VlanTag::from_tci(tci)),
+            &payload[ETH_VLAN_TAG_LEN..],
+        ))
+    } else {
+        Ok((hdr, None, payload))
+    }
+}
+
+/// Build an 802.1Q VLAN-tagged Ethernet frame from payload parts in one admitted allocation.
+pub fn try_build_vlan_ethernet_frame_from_parts(
+    dst: EthAddr,
+    src: EthAddr,
+    tag: VlanTag,
+    inner_ethertype: u16,
+    payload_parts: &[&[u8]],
+) -> Result<WirePacket, EthError> {
+    let payload_len = payload_parts
+        .iter()
+        .try_fold(0usize, |len, part| len.checked_add(part.len()))
+        .ok_or(EthError::FrameTooLarge)?;
+    let hdr_len = ETH_HEADER_LEN + ETH_VLAN_TAG_LEN;
+    let total = hdr_len
+        .checked_add(payload_len)
+        .ok_or(EthError::FrameTooLarge)?;
+    let mut frame = WirePacket::try_zeroed(total).map_err(|_| EthError::AllocationFailed)?;
+    let buf = frame.as_mut_slice();
+    buf[0..6].copy_from_slice(&dst.0);
+    buf[6..12].copy_from_slice(&src.0);
+    buf[12..14].copy_from_slice(&ETHERTYPE_VLAN.to_be_bytes());
+    buf[14..16].copy_from_slice(&tag.to_tci().to_be_bytes());
+    buf[16..18].copy_from_slice(&inner_ethertype.to_be_bytes());
+    let mut offset = hdr_len;
+    for part in payload_parts {
+        let end = offset + part.len();
+        buf[offset..end].copy_from_slice(part);
+        offset = end;
+    }
+    Ok(frame)
+}
+
+/// Insert an 802.1Q VLAN tag into an existing untagged Ethernet II frame.
+pub fn try_retag_ethernet_frame(frame: &[u8], tag: VlanTag) -> Result<WirePacket, EthError> {
+    let (hdr, payload) = parse_ethernet(frame)?;
+    if hdr.ethertype == ETHERTYPE_VLAN {
+        return Err(EthError::UnsupportedProtocol);
+    }
+    try_build_vlan_ethernet_frame_from_parts(hdr.dst, hdr.src, tag, hdr.ethertype, &[payload])
 }
 
 /// Build a frame from discontiguous payload parts with one admitted allocation.

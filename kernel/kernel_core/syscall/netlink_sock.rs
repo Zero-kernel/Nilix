@@ -13,7 +13,11 @@ use alloc::sync::Arc;
 use mm::{AdmittedVec, HeapClass};
 
 use super::*;
-use crate::netlink::{self, NetlinkSocketState, MAX_NETLINK_REQ_BYTES, NETLINK_ROUTE, SOL_NETLINK};
+use crate::netlink::{
+    self, NetlinkCallerCaps, NetlinkSocketState, MAX_NETLINK_REQ_BYTES, NETLINK_ADD_MEMBERSHIP,
+    NETLINK_AUDIT, NETLINK_DROP_MEMBERSHIP, SOL_NETLINK,
+};
+use crate::wait_key::{PollWaitGuard, WaitKey};
 
 /// Linux `SOCK_RAW` socket type constant.
 const SOCK_RAW: u32 = 3;
@@ -111,7 +115,8 @@ pub(super) fn sys_netlink_socket(type_: i32, protocol: i32) -> SyscallResult {
     if clean_ty != SOCK_RAW && clean_ty != SOCK_DGRAM {
         return Err(SyscallError::EPROTOTYPE);
     }
-    if protocol as u32 != NETLINK_ROUTE {
+    let proto = protocol as u32;
+    if !netlink::is_supported_netlink_protocol(proto) {
         return Err(SyscallError::EPROTONOSUPPORT);
     }
 
@@ -153,7 +158,7 @@ pub(super) fn sys_netlink_socket(type_: i32, protocol: i32) -> SyscallResult {
     } else {
         0
     };
-    let sock = netlink::create_netlink_socket(net_ns, clean_ty, NETLINK_ROUTE, status_flags)?;
+    let sock = netlink::create_netlink_socket(net_ns, clean_ty, proto, status_flags)?;
 
     let rights = cap::CapRights::READ | cap::CapRights::WRITE | cap::CapRights::BIND;
     let cap_entry = cap::CapEntry::with_flags(
@@ -262,6 +267,12 @@ pub(super) fn sys_netlink_bind(
     let sa = read_sockaddr_nl(addr, addrlen)?;
     if sa.nl_family != AF_NETLINK as u16 {
         return Err(SyscallError::EINVAL);
+    }
+    if sock.protocol == NETLINK_AUDIT
+        && sa.nl_groups != 0
+        && !crate::net_namespace::current_has_audit_read()
+    {
+        return Err(SyscallError::EPERM);
     }
     let task_ctx = current_lsm_process_ctx()?;
     let lsm_ctx = sock.lsm_ctx(Some(cap_id));
@@ -372,8 +383,57 @@ pub(super) fn sys_netlink_sendto(
     copy_from_user(kbuf.as_mut_slice(), buf)?;
 
     let caller_pid = caller_ns_tgid();
-    let is_admin = caller_has_net_admin();
-    netlink::handle_netlink_send(&sock, kbuf.as_slice(), caller_pid, is_admin)
+    let caps = NetlinkCallerCaps::from_current_process();
+    netlink::handle_netlink_send_with_caps(&sock, kbuf.as_slice(), caller_pid, caps)
+}
+
+/// Blocking-aware transactional Netlink receive helper.
+///
+/// Mirrors `packet_recv_with_commit_blocking`: loops on `WaitKey::NetlinkSocket`
+/// when `!dontwait` and `rx_queue` is empty, returning `EINTR` on pending signals
+/// and immediately propagating non-empty `on_msg` errors (`EFAULT`/`EINVAL`).
+pub(super) fn netlink_recv_with_commit_blocking<T, F>(
+    sock: &NetlinkSocketState,
+    peek: bool,
+    dontwait: bool,
+    mut on_msg: F,
+) -> Result<T, SyscallError>
+where
+    F: FnMut(&[u8], u32) -> Result<T, SyscallError>,
+{
+    let key = WaitKey::NetlinkSocket(sock.id);
+    loop {
+        match sock.recv_with_commit(peek, |msg, grp| on_msg(msg, grp)) {
+            Ok(val) => return Ok(val),
+            Err(SyscallError::EAGAIN) if sock.peek_message_len().is_none() => {
+                if dontwait {
+                    return Err(SyscallError::EAGAIN);
+                }
+                if current_pid().is_some_and(crate::signal::has_pending_signals) {
+                    return Err(SyscallError::EINTR);
+                }
+                if let Some(wait_guard) = PollWaitGuard::try_acquire(&[key]) {
+                    wait_guard.prepare_scan();
+                    if sock.peek_message_len().is_some() {
+                        continue;
+                    }
+                    if current_pid().is_some_and(crate::signal::has_pending_signals) {
+                        return Err(SyscallError::EINTR);
+                    }
+                    match wait_guard.wait_with_timeout(None) {
+                        net::WaitOutcome::Interrupted => return Err(SyscallError::EINTR),
+                        net::WaitOutcome::TimedOut => return Err(SyscallError::EAGAIN),
+                        net::WaitOutcome::Woken
+                        | net::WaitOutcome::Closed
+                        | net::WaitOutcome::NoProcess => {}
+                    }
+                } else {
+                    crate::scheduler_hook::force_reschedule();
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// `recvfrom(fd, buf, len, flags, src_addr, addrlen)` on `AF_NETLINK`.
@@ -403,9 +463,9 @@ pub(super) fn sys_netlink_recvfrom(
 
     let peek = (flags & NL_MSG_PEEK) != 0;
     let trunc_ret = (flags & NL_MSG_TRUNC) != 0;
-    let _dontwait = nonblock || (flags & NL_MSG_DONTWAIT) != 0;
+    let dontwait = nonblock || (flags & NL_MSG_DONTWAIT) != 0;
 
-    sock.recv_with_commit(peek, |msg| {
+    netlink_recv_with_commit_blocking(&sock, peek, dontwait, |msg, src_groups| {
         let full_len = msg.len();
         let copy_len = core::cmp::min(len, full_len);
         if copy_len > 0 {
@@ -417,7 +477,7 @@ pub(super) fn sys_netlink_recvfrom(
                 nl_family: AF_NETLINK as u16,
                 nl_pad: 0,
                 nl_pid: 0, // Kernel sender
-                nl_groups: 0,
+                nl_groups: src_groups,
             };
             write_sockaddr_nl(&kernel_sa, src_addr, addrlen)?;
         }
@@ -480,8 +540,8 @@ pub(super) fn sys_netlink_sendmsg(
     }
 
     let caller_pid = caller_ns_tgid();
-    let is_admin = caller_has_net_admin();
-    netlink::handle_netlink_send(&sock, kbuf.as_slice(), caller_pid, is_admin)
+    let caps = NetlinkCallerCaps::from_current_process();
+    netlink::handle_netlink_send_with_caps(&sock, kbuf.as_slice(), caller_pid, caps)
 }
 
 /// `recvmsg(fd, msg, flags)` on `AF_NETLINK`.
@@ -517,9 +577,9 @@ pub(super) fn sys_netlink_recvmsg(
 
     let peek = (flags & NL_MSG_PEEK) != 0;
     let trunc_ret = (flags & NL_MSG_TRUNC) != 0;
-    let _dontwait = nonblock || (flags & NL_MSG_DONTWAIT) != 0;
+    let dontwait = nonblock || (flags & NL_MSG_DONTWAIT) != 0;
 
-    sock.recv_with_commit(peek, |data| {
+    netlink_recv_with_commit_blocking(&sock, peek, dontwait, |data, src_groups| {
         let full_len = data.len();
         let mut copied = 0usize;
         for iov in iov_array.iter() {
@@ -540,10 +600,11 @@ pub(super) fn sys_netlink_recvmsg(
                 nl_family: AF_NETLINK as u16,
                 nl_pad: 0,
                 nl_pid: 0,
-                nl_groups: 0,
+                nl_groups: src_groups,
             };
             let mut bytes = [0u8; 12];
             bytes[0..2].copy_from_slice(&kernel_sa.nl_family.to_ne_bytes());
+            bytes[8..12].copy_from_slice(&kernel_sa.nl_groups.to_ne_bytes());
             let name_copy = core::cmp::min(hdr.msg_namelen as usize, bytes.len());
             if name_copy > 0 {
                 validate_user_ptr_mut(hdr.msg_name, name_copy)?;
@@ -609,7 +670,25 @@ pub(super) fn sys_netlink_setsockopt(
             if (optlen as usize) < 4 {
                 return Err(SyscallError::EINVAL);
             }
-            Ok(0)
+            let mut raw = [0u8; 4];
+            copy_from_user(&mut raw, optval)?;
+            let val = i32::from_ne_bytes(raw);
+            match optname {
+                NETLINK_ADD_MEMBERSHIP => {
+                    if sock.protocol == NETLINK_AUDIT
+                        && !crate::net_namespace::current_has_audit_read()
+                    {
+                        return Err(SyscallError::EPERM);
+                    }
+                    sock.add_membership(val)?;
+                    Ok(0)
+                }
+                NETLINK_DROP_MEMBERSHIP => {
+                    sock.drop_membership(val)?;
+                    Ok(0)
+                }
+                _ => Err(SyscallError::ENOPROTOOPT),
+            }
         }
         _ => Err(SyscallError::ENOPROTOOPT),
     }
