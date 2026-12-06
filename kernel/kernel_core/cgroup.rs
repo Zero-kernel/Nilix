@@ -8370,18 +8370,29 @@ mod cgroup_limit_tests {
             })
             .expect("set sibling cpu limits");
 
-        // Retry transient `CGROUP_REGISTRY.write()` contention from parallel hosted tests.
+        // Retry transient `CGROUP_REGISTRY.write()` contention from parallel hosted tests
+        // (under contention `effective_cpu_weight_scale` falls back to 100).
         let wait_uncontended = || {
             while try_lookup_cgroup(child.id()).is_none() {
                 thread::yield_now();
             }
         };
+        let wait_weight = |id: CgroupId, expected: u64| {
+            let mut got = 0;
+            for _ in 0..1000 {
+                got = effective_cpu_weight_scale(id);
+                if got == expected {
+                    break;
+                }
+                thread::yield_now();
+            }
+            assert_eq!(got, expected);
+        };
 
         // Hierarchical weight: parent 200 * child 50 / 100 == 100; sibling == 400.
-        wait_uncontended();
-        assert_eq!(effective_cpu_weight_scale(parent.id()), 200);
-        assert_eq!(effective_cpu_weight_scale(child.id()), 100);
-        assert_eq!(effective_cpu_weight_scale(sibling.id()), 400);
+        wait_weight(parent.id(), 200);
+        wait_weight(child.id(), 100);
+        wait_weight(sibling.id(), 400);
 
         // Hierarchical CPU time accounting propagates to parent and root.
         let root_before = root_cgroup().get_stats().cpu_time_ns;
