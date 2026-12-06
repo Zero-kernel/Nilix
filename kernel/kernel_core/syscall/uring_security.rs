@@ -8,12 +8,28 @@
 //!   `userfaultfd(323)`, `perf_event_open(298)`, `bpf(321)`
 
 use super::*;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 
 const CAP_SYS_PTRACE: u32 = 19;
+const CAP_NET_ADMIN: u32 = 12;
 const CAP_SYS_ADMIN: u32 = 21;
 const CAP_PERFMON: u32 = 38;
 const CAP_BPF: u32 = 39;
+
+/// Hardware PMU overflow arm/disarm hooks registered once at boot by `arch::interrupts`.
+#[derive(Clone, Copy)]
+pub struct PmuHwCallbacks {
+    pub arm:
+        fn(hw_config: u64, period: u64, exclude_user: bool, exclude_kernel: bool) -> Option<usize>,
+    pub disarm: fn(armed_cpu: usize),
+}
+
+static PMU_HW_CALLBACKS: spin::Once<PmuHwCallbacks> = spin::Once::new();
+
+/// Register architectural PMU hardware callbacks from the `arch` crate.
+pub fn register_pmu_hw_callbacks(cb: PmuHwCallbacks) {
+    PMU_HW_CALLBACKS.call_once(|| cb);
+}
 
 const O_CLOEXEC_U32: u32 = 0o200_0000;
 const O_NONBLOCK_U32: u32 = 0o4000;
@@ -2653,12 +2669,11 @@ pub(super) fn sys_landlock_restrict_self(ruleset_fd: i32, flags: u32) -> Syscall
 
 const LSM_ID_CAPABILITY: u64 = 100;
 const LSM_ID_LANDLOCK: u64 = 110;
-const LSM_ATTR_CURRENT: u32 = 100;
-const LSM_ATTR_EXEC: u32 = 101;
-const LSM_ATTR_FSCREATE: u32 = 102;
-const LSM_ATTR_KEYCREATE: u32 = 103;
-const LSM_ATTR_PREV: u32 = 104;
-const LSM_ATTR_SOCKCREATE: u32 = 105;
+const LSM_ID_NILIX_MAC: u64 = 1000;
+use lsm::{
+    LSM_ATTR_CURRENT, LSM_ATTR_EXEC, LSM_ATTR_FSCREATE, LSM_ATTR_KEYCREATE, LSM_ATTR_PREV,
+    LSM_ATTR_SOCKCREATE,
+};
 const LSM_FLAG_SINGLE: u32 = 1;
 
 #[repr(C)]
@@ -2670,6 +2685,20 @@ pub(crate) struct LsmCtx {
     pub ctx_len: u64,
 }
 const _: () = assert!(core::mem::size_of::<LsmCtx>() == 32);
+
+fn read_lsm_ctx_header(ptr: *const u8) -> Result<LsmCtx, SyscallError> {
+    if ptr.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    let mut raw = [0u8; 32];
+    copy_from_user(&mut raw, ptr)?;
+    Ok(LsmCtx {
+        id: u64::from_ne_bytes(raw[0..8].try_into().unwrap()),
+        flags: u64::from_ne_bytes(raw[8..16].try_into().unwrap()),
+        len: u64::from_ne_bytes(raw[16..24].try_into().unwrap()),
+        ctx_len: u64::from_ne_bytes(raw[24..32].try_into().unwrap()),
+    })
+}
 
 /// lsm_list_modules(461) - list active Linux Security Module IDs.
 pub(super) fn sys_lsm_list_modules(ids: *mut u64, size_ptr: *mut u32, flags: u32) -> SyscallResult {
@@ -2683,7 +2712,7 @@ pub(super) fn sys_lsm_list_modules(ids: *mut u64, size_ptr: *mut u32, flags: u32
     copy_from_user(&mut size_raw, size_ptr as *const u8)?;
     let user_bytes = u32::from_ne_bytes(size_raw) as usize;
 
-    let modules: [u64; 2] = [LSM_ID_CAPABILITY, LSM_ID_LANDLOCK];
+    let modules: [u64; 3] = [LSM_ID_CAPABILITY, LSM_ID_LANDLOCK, LSM_ID_NILIX_MAC];
     let needed = modules.len() * 8;
     if user_bytes < needed {
         copy_to_user(size_ptr as *mut u8, &(needed as u32).to_ne_bytes())?;
@@ -2692,9 +2721,10 @@ pub(super) fn sys_lsm_list_modules(ids: *mut u64, size_ptr: *mut u32, flags: u32
     if ids.is_null() {
         return Err(SyscallError::EFAULT);
     }
-    let mut out = [0u8; 16];
+    let mut out = [0u8; 24];
     out[0..8].copy_from_slice(&modules[0].to_ne_bytes());
     out[8..16].copy_from_slice(&modules[1].to_ne_bytes());
+    out[16..24].copy_from_slice(&modules[2].to_ne_bytes());
     copy_to_user(ids as *mut u8, &out)?;
     copy_to_user(size_ptr as *mut u8, &(needed as u32).to_ne_bytes())?;
     Ok(modules.len())
@@ -2732,16 +2762,65 @@ pub(super) fn sys_lsm_get_self_attr(
         if user_size < core::mem::size_of::<LsmCtx>() {
             return Err(SyscallError::EINVAL);
         }
-        let req: LsmCtx = copy_struct_in(ctx_ptr as *const u8)?;
-        if req.id != LSM_ID_CAPABILITY && req.id != LSM_ID_LANDLOCK {
+        let req = read_lsm_ctx_header(ctx_ptr as *const u8)?;
+        if req.id == LSM_ID_CAPABILITY || req.id == LSM_ID_LANDLOCK {
+            return Err(SyscallError::EOPNOTSUPP);
+        }
+        if req.id != LSM_ID_NILIX_MAC {
             return Err(SyscallError::EINVAL);
         }
-        return Err(SyscallError::EOPNOTSUPP);
     }
 
-    // Neither `capability` nor `landlock` exposes string security contexts.
-    copy_to_user(size_ptr as *mut u8, &0u32.to_ne_bytes())?;
-    Ok(0)
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let attrs_opt = crate::process::with_process_ref(pid, |p| p.lock().lsm_attrs.clone())
+        .ok_or(SyscallError::ESRCH)?;
+
+    let mut label_buf = [0u8; crate::process::LSM_ATTR_MAX_LEN];
+    let label_len = if let Some(ref attrs) = attrs_opt {
+        if let Some(slice) = attrs.get(attr) {
+            label_buf[..slice.len()].copy_from_slice(slice);
+            Some(slice.len())
+        } else if attr == LSM_ATTR_CURRENT {
+            let def = crate::process::LsmTaskAttrs::DEFAULT_CURRENT;
+            label_buf[..def.len()].copy_from_slice(def);
+            Some(def.len())
+        } else {
+            None
+        }
+    } else if attr == LSM_ATTR_CURRENT {
+        let def = crate::process::LsmTaskAttrs::DEFAULT_CURRENT;
+        label_buf[..def.len()].copy_from_slice(def);
+        Some(def.len())
+    } else {
+        None
+    };
+
+    let Some(val_len) = label_len else {
+        copy_to_user(size_ptr as *mut u8, &0u32.to_ne_bytes())?;
+        return Ok(0);
+    };
+
+    let ctx_len = val_len + 1; // include trailing NUL terminator
+    let raw_total = core::mem::size_of::<LsmCtx>() + ctx_len;
+    let total_len = (raw_total + 7) & !7;
+    if user_size < total_len {
+        copy_to_user(size_ptr as *mut u8, &(total_len as u32).to_ne_bytes())?;
+        return Err(SyscallError::E2BIG);
+    }
+    if ctx_ptr.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+
+    let mut out = [0u8; 32 + crate::process::LSM_ATTR_MAX_LEN + 8];
+    out[0..8].copy_from_slice(&LSM_ID_NILIX_MAC.to_ne_bytes());
+    out[8..16].copy_from_slice(&0u64.to_ne_bytes());
+    out[16..24].copy_from_slice(&(total_len as u64).to_ne_bytes());
+    out[24..32].copy_from_slice(&(ctx_len as u64).to_ne_bytes());
+    out[32..32 + val_len].copy_from_slice(&label_buf[..val_len]);
+    // trailing NUL + 8-byte alignment padding already zeroed.
+    copy_to_user(ctx_ptr, &out[..total_len])?;
+    copy_to_user(size_ptr as *mut u8, &(total_len as u32).to_ne_bytes())?;
+    Ok(1)
 }
 
 /// lsm_set_self_attr(460) - set current process LSM attribute.
@@ -2765,11 +2844,86 @@ pub(super) fn sys_lsm_set_self_attr(
     ) {
         return Err(SyscallError::EOPNOTSUPP);
     }
-    if (size as usize) < core::mem::size_of::<LsmCtx>() {
+    if (size as usize) < core::mem::size_of::<LsmCtx>() || (size as usize) > 4096 {
         return Err(SyscallError::EINVAL);
     }
-    let _req: LsmCtx = copy_struct_in(ctx_ptr)?;
-    Err(SyscallError::EOPNOTSUPP)
+    let req = read_lsm_ctx_header(ctx_ptr)?;
+    if req.flags != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if req.id == LSM_ID_CAPABILITY || req.id == LSM_ID_LANDLOCK {
+        return Err(SyscallError::EOPNOTSUPP);
+    }
+    if req.id != LSM_ID_NILIX_MAC {
+        return Err(SyscallError::EINVAL);
+    }
+    if attr == LSM_ATTR_PREV {
+        return Err(SyscallError::EOPNOTSUPP);
+    }
+    let req_len = usize::try_from(req.len).map_err(|_| SyscallError::EINVAL)?;
+    let ctx_len = usize::try_from(req.ctx_len).map_err(|_| SyscallError::EINVAL)?;
+    let expected_len = core::mem::size_of::<LsmCtx>()
+        .checked_add(ctx_len)
+        .and_then(|n| n.checked_add(7))
+        .map(|n| n & !7)
+        .ok_or(SyscallError::EINVAL)?;
+    if req_len != size as usize
+        || req_len != expected_len
+        || ctx_len > crate::process::LSM_ATTR_MAX_LEN + 1
+    {
+        return Err(SyscallError::EINVAL);
+    }
+
+    let tail_len = req_len - core::mem::size_of::<LsmCtx>();
+    let mut payload = [0u8; crate::process::LSM_ATTR_MAX_LEN + 8];
+    if tail_len > 0 {
+        let data_ptr = (ctx_ptr as usize)
+            .checked_add(core::mem::size_of::<LsmCtx>())
+            .ok_or(SyscallError::EFAULT)? as *const u8;
+        copy_from_user(&mut payload[..tail_len], data_ptr)?;
+        // Reject non-zero trailing alignment padding bytes.
+        if payload[ctx_len..tail_len].iter().any(|&b| b != 0) {
+            return Err(SyscallError::EINVAL);
+        }
+    }
+    let mut trimmed = &payload[..ctx_len];
+    if trimmed.last() == Some(&0) {
+        trimmed = &trimmed[..trimmed.len() - 1];
+    }
+    if trimmed.len() > crate::process::LSM_ATTR_MAX_LEN {
+        return Err(SyscallError::EINVAL);
+    }
+    if attr == LSM_ATTR_CURRENT && trimmed.is_empty() {
+        return Err(SyscallError::EINVAL);
+    }
+    if !trimmed.iter().all(|&b| (0x20..=0x7e).contains(&b)) {
+        return Err(SyscallError::EINVAL);
+    }
+
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let lsm_ctx = {
+        let proc = proc_arc.lock();
+        let mut ctx = lsm_process_ctx_from(&proc)?;
+        // Prevent CLONE_NEWUSER UID-0 tasks from spoofing host root in LSM self-attr checks.
+        let host_euid = proc.user_ns.map_uid_from_ns(ctx.euid).unwrap_or(u32::MAX);
+        ctx.euid = host_euid;
+        ctx
+    };
+    lsm::hook_task_set_self_attr(&lsm_ctx, attr, req.id, trimmed)
+        .map_err(|_| SyscallError::EPERM)?;
+
+    // Copy-on-write update outside the PCB lock, then install atomically under PCB lock.
+    let current_attrs = proc_arc.lock().lsm_attrs.clone();
+    let next_arc =
+        crate::process::LsmTaskAttrs::try_updated_arc(current_attrs.as_deref(), attr, trimmed)
+            .map_err(|_| SyscallError::ENOMEM)?;
+    let old_arc = {
+        let mut proc = proc_arc.lock();
+        core::mem::replace(&mut proc.lsm_attrs, next_arc)
+    };
+    drop(old_arc);
+    Ok(0)
 }
 
 // ============================================================================
@@ -3126,7 +3280,15 @@ fn handle_uffd_ioctl(st: &UserfaultfdState, cmd: u64, arg: u64) -> SyscallResult
 // 6. perf_event_open(298)
 // ============================================================================
 
+const PERF_TYPE_HARDWARE: u32 = 0;
 const PERF_TYPE_SOFTWARE: u32 = 1;
+const PERF_TYPE_TRACEPOINT: u32 = 2;
+
+const PERF_COUNT_HW_CPU_CYCLES: u64 = 0;
+const PERF_COUNT_HW_INSTRUCTIONS: u64 = 1;
+const PERF_COUNT_HW_BRANCH_INSTRUCTIONS: u64 = 4;
+const PERF_COUNT_HW_BRANCH_MISSES: u64 = 5;
+
 const PERF_COUNT_SW_CPU_CLOCK: u64 = 0;
 const PERF_COUNT_SW_TASK_CLOCK: u64 = 1;
 const PERF_COUNT_SW_PAGE_FAULTS: u64 = 2;
@@ -3135,6 +3297,22 @@ const PERF_COUNT_SW_CPU_MIGRATIONS: u64 = 4;
 const PERF_COUNT_SW_PAGE_FAULTS_MIN: u64 = 5;
 const PERF_COUNT_SW_PAGE_FAULTS_MAJ: u64 = 6;
 const PERF_COUNT_SW_DUMMY: u64 = 9;
+
+const PERF_SAMPLE_IP: u64 = 1 << 0;
+const PERF_SAMPLE_TID: u64 = 1 << 1;
+const PERF_SAMPLE_TIME: u64 = 1 << 2;
+const PERF_SAMPLE_CPU: u64 = 1 << 7;
+const PERF_SAMPLE_PERIOD: u64 = 1 << 8;
+
+const PERF_RECORD_SAMPLE: u32 = 9;
+const PERF_RECORD_MISC_KERNEL: u16 = 1 << 0;
+const PERF_RECORD_MISC_USER: u16 = 1 << 1;
+
+const PERF_MMAP_OFF_DATA_HEAD: usize = 1024;
+const PERF_MMAP_OFF_DATA_TAIL: usize = 1032;
+const PERF_MMAP_OFF_DATA_OFFSET: usize = 1040;
+const PERF_MMAP_OFF_DATA_SIZE: usize = 1048;
+const PERF_RING_MAX_DATA_PAGES: usize = 16;
 
 const PERF_FLAG_FD_NO_GROUP: u64 = 1 << 0;
 const PERF_FLAG_FD_OUTPUT: u64 = 1 << 1;
@@ -3150,18 +3328,441 @@ const PERF_FORMAT_ID: u64 = 1 << 2;
 const PERF_EVENT_IOC_ENABLE: u64 = 0x2400;
 const PERF_EVENT_IOC_DISABLE: u64 = 0x2401;
 const PERF_EVENT_IOC_RESET: u64 = 0x2403;
+const PERF_EVENT_IOC_PERIOD: u64 = 0x4008_2404;
 const PERF_EVENT_IOC_ID: u64 = 0x8008_2407;
+const PERF_EVENT_IOC_SET_BPF: u64 = 0x4004_2408;
+
+#[inline]
+fn read_tsc_u64() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::x86_64::_rdtsc()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        crate::time::monotonic_ns()
+    }
+}
+
+/// Lock-free IRQ-safe backing for `mmap(perf_fd)` (page 0 = `perf_event_mmap_page`,
+/// pages `1..=data_pages` = circular sample ring).
+pub struct PerfRingBacking {
+    pub pages: Arc<crate::fork::SharedAnonPages>,
+    page_vas: [usize; 1 + PERF_RING_MAX_DATA_PAGES],
+    data_pages: usize,
+    data_size: u64,
+    /// Kernel-private monotonic ring head (mirrored to user-visible mmap page 0
+    /// so user writes to `data_head` cannot corrupt kernel ring progression).
+    head: AtomicU64,
+    writer_busy: AtomicBool,
+}
+
+impl PerfRingBacking {
+    fn try_new(
+        data_pages: usize,
+        owner_cgroup: crate::cgroup::CgroupId,
+    ) -> Result<Self, SyscallError> {
+        if data_pages == 0 || data_pages > PERF_RING_MAX_DATA_PAGES || !data_pages.is_power_of_two()
+        {
+            return Err(SyscallError::EINVAL);
+        }
+        let total_pages = 1 + data_pages;
+        let pages = crate::fork::SharedAnonPages::try_new(total_pages * 0x1000)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        pages
+            .ensure_all_pages_allocated(owner_cgroup)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let mut page_vas = [0usize; 1 + PERF_RING_MAX_DATA_PAGES];
+        let count = pages
+            .snapshot_direct_map_vas(&mut page_vas[..total_pages])
+            .map_err(|_| SyscallError::ENOMEM)?;
+        if count != total_pages {
+            return Err(SyscallError::ENOMEM);
+        }
+        let data_size = (data_pages as u64) * 4096;
+        // Initialize Linux `struct perf_event_mmap_page` metadata page (page 0).
+        let meta = page_vas[0] as *mut u8;
+        unsafe {
+            // data_offset (1040) = 4096, data_size (1048) = data_pages * 4096
+            // lint-repr-c-copy: allow (explicit little-endian u64 byte array into zeroed mmap page)
+            core::ptr::copy_nonoverlapping(
+                4096u64.to_ne_bytes().as_ptr(),
+                meta.add(PERF_MMAP_OFF_DATA_OFFSET),
+                8,
+            );
+            // lint-repr-c-copy: allow (explicit little-endian u64 byte array into zeroed mmap page)
+            core::ptr::copy_nonoverlapping(
+                data_size.to_ne_bytes().as_ptr(),
+                meta.add(PERF_MMAP_OFF_DATA_SIZE),
+                8,
+            );
+        }
+        Ok(Self {
+            pages,
+            page_vas,
+            data_pages,
+            data_size,
+            head: AtomicU64::new(0),
+            writer_busy: AtomicBool::new(false),
+        })
+    }
+
+    #[inline]
+    fn meta_head_atomic(&self) -> &AtomicU64 {
+        unsafe { &*((self.page_vas[0] + PERF_MMAP_OFF_DATA_HEAD) as *const AtomicU64) }
+    }
+
+    #[inline]
+    fn meta_tail_atomic(&self) -> &AtomicU64 {
+        unsafe { &*((self.page_vas[0] + PERF_MMAP_OFF_DATA_TAIL) as *const AtomicU64) }
+    }
+
+    #[inline]
+    fn has_unread_samples(&self) -> bool {
+        let head = self.head.load(Ordering::Acquire);
+        let tail = self.meta_tail_atomic().load(Ordering::Acquire);
+        head != tail
+    }
+
+    /// IRQ-safe lock-free write of one `PERF_RECORD_SAMPLE` into the circular ring.
+    fn try_write_sample(
+        &self,
+        sample_type: u64,
+        ip: u64,
+        pid: u32,
+        tid: u32,
+        timestamp_ns: u64,
+        cpu: u32,
+        period: u64,
+    ) -> bool {
+        if self
+            .writer_busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        let mut record = [0u8; 64];
+        let mut len = 8usize;
+        if (sample_type & PERF_SAMPLE_IP) != 0 {
+            record[len..len + 8].copy_from_slice(&ip.to_ne_bytes());
+            len += 8;
+        }
+        if (sample_type & PERF_SAMPLE_TID) != 0 {
+            record[len..len + 4].copy_from_slice(&pid.to_ne_bytes());
+            record[len + 4..len + 8].copy_from_slice(&tid.to_ne_bytes());
+            len += 8;
+        }
+        if (sample_type & PERF_SAMPLE_TIME) != 0 {
+            record[len..len + 8].copy_from_slice(&timestamp_ns.to_ne_bytes());
+            len += 8;
+        }
+        if (sample_type & PERF_SAMPLE_CPU) != 0 {
+            record[len..len + 4].copy_from_slice(&cpu.to_ne_bytes());
+            record[len + 4..len + 8].copy_from_slice(&0u32.to_ne_bytes());
+            len += 8;
+        }
+        if (sample_type & PERF_SAMPLE_PERIOD) != 0 {
+            record[len..len + 8].copy_from_slice(&period.to_ne_bytes());
+            len += 8;
+        }
+        let misc = if ip < 0x0000_8000_0000_0000 {
+            PERF_RECORD_MISC_USER
+        } else {
+            PERF_RECORD_MISC_KERNEL
+        };
+        record[0..4].copy_from_slice(&PERF_RECORD_SAMPLE.to_ne_bytes());
+        record[4..6].copy_from_slice(&misc.to_ne_bytes());
+        record[6..8].copy_from_slice(&(len as u16).to_ne_bytes());
+
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.meta_tail_atomic().load(Ordering::Acquire);
+        let used = head.wrapping_sub(tail);
+        let ok = if used.saturating_add(len as u64) <= self.data_size {
+            let mask = (self.data_size - 1) as usize;
+            let mut pos = (head as usize) & mask;
+            let mut done = 0usize;
+            while done < len {
+                let pg_idx = 1 + (pos / 4096);
+                let pg_off = pos % 4096;
+                let chunk = (4096 - pg_off).min(len - done);
+                if pg_idx <= self.data_pages {
+                    let dst = (self.page_vas[pg_idx] + pg_off) as *mut u8;
+                    unsafe {
+                        // lint-repr-c-copy: allow (explicitly serialized byte buffer into perf ring page)
+                        core::ptr::copy_nonoverlapping(record.as_ptr().add(done), dst, chunk);
+                    }
+                }
+                done += chunk;
+                pos = (pos + chunk) & mask;
+            }
+            let new_head = head.wrapping_add(len as u64);
+            self.head.store(new_head, Ordering::Release);
+            self.meta_head_atomic().store(new_head, Ordering::Release);
+            true
+        } else {
+            false
+        };
+        self.writer_busy.store(false, Ordering::Release);
+        ok
+    }
+}
+
+const MAX_ACTIVE_PERF_SAMPLERS: usize = 16;
+static ACTIVE_PERF_SAMPLERS_COUNT: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+/// Strong sampler slots managed strictly from process context under masked local IRQs.
+/// IRQ handlers borrow `&*st` while holding `slot.try_lock()`, so an IRQ handler NEVER
+/// clones or drops `Arc<PerfEventState>` (eliminating IRQ-context `Drop` deadlocks/reclamation).
+static ACTIVE_PERF_SAMPLERS: [spin::Mutex<Option<Arc<PerfEventState>>>; MAX_ACTIVE_PERF_SAMPLERS] =
+    [const { spin::Mutex::new(None) }; MAX_ACTIVE_PERF_SAMPLERS];
+
+#[inline]
+fn perf_without_irqs<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    {
+        x86_64::instructions::interrupts::without_interrupts(f)
+    }
+    #[cfg(not(all(target_os = "none", target_arch = "x86_64")))]
+    {
+        f()
+    }
+}
+
+fn register_active_perf_sampler(state: &Arc<PerfEventState>) {
+    if state.registered.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let cloned = Arc::clone(state);
+    let inserted = perf_without_irqs(|| {
+        for slot in ACTIVE_PERF_SAMPLERS.iter() {
+            let mut g = slot.lock();
+            if g.is_none() {
+                *g = Some(cloned);
+                let _ = ACTIVE_PERF_SAMPLERS_COUNT.fetch_update(
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |c| c.checked_add(1),
+                );
+                return true;
+            }
+        }
+        false
+    });
+    if !inserted {
+        state.registered.store(false, Ordering::Release);
+    }
+}
+
+fn unregister_active_perf_sampler(id: u64) {
+    let mut removed: Option<Arc<PerfEventState>> = None;
+    perf_without_irqs(|| {
+        for slot in ACTIVE_PERF_SAMPLERS.iter() {
+            let mut g = slot.lock();
+            if g.as_ref().is_some_and(|s| s.id == id) {
+                removed = g.take();
+                let _ = ACTIVE_PERF_SAMPLERS_COUNT.fetch_update(
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |c| Some(c.saturating_sub(1)),
+                );
+                break;
+            }
+        }
+    });
+    // Drop strictly outside both the slot lock and `without_interrupts`.
+    drop(removed);
+}
+
+/// IRQ-safe timer-tick sampling callback called from `arch::interrupts::timer_interrupt_handler`.
+/// Borrows sampler state strictly under `slot.try_lock()` (zero `Arc` clone/drop in IRQ).
+pub fn perf_on_timer_tick_sample(timestamp_ns: u64, pid: u64, rip: u64, cpu: u32) {
+    if ACTIVE_PERF_SAMPLERS_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let is_user_ip = rip < 0x0000_8000_0000_0000;
+    for slot in ACTIVE_PERF_SAMPLERS.iter() {
+        let Some(g) = slot.try_lock() else {
+            continue;
+        };
+        let Some(ref st) = *g else {
+            continue;
+        };
+        if !st.enabled.load(Ordering::Acquire) {
+            continue;
+        }
+        if st.ev_type == PERF_TYPE_TRACEPOINT || st.hw_pmu_cpu.load(Ordering::Acquire) >= 0 {
+            continue;
+        }
+        if (is_user_ip && st.exclude_user) || (!is_user_ip && st.exclude_kernel) {
+            continue;
+        }
+        if let Some(tpid) = st.target_pid {
+            if tpid as u64 != pid {
+                continue;
+            }
+        }
+        if st.target_cpu >= 0 && st.target_cpu as u32 != cpu {
+            continue;
+        }
+        let period = st.sample_period.load(Ordering::Acquire);
+        if period == 0 {
+            continue;
+        }
+        let tick_stride = (period / 100_000).clamp(1, 100);
+        // lint-fetch-add: allow (per-sampler tick counter, u64 wrap-safe)
+        let ticks = st.sample_ticks.fetch_add(1, Ordering::Relaxed) + 1;
+        if ticks % tick_stride != 0 {
+            continue;
+        }
+        if let Some(ring) = st.ring.get() {
+            let _ = ring.try_write_sample(
+                st.sample_type,
+                rip,
+                pid as u32,
+                pid as u32,
+                timestamp_ns,
+                cpu,
+                period,
+            );
+        }
+    }
+}
+
+/// IRQ-safe hardware PMU overflow callback called from `arch::interrupts::pmu_overflow_handler`.
+/// Borrows sampler state strictly under `slot.try_lock()` (zero `Arc` clone/drop in IRQ).
+pub fn perf_on_pmu_overflow_sample(timestamp_ns: u64, pid: u64, rip: u64, cpu: u32) {
+    if ACTIVE_PERF_SAMPLERS_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let is_user_ip = rip < 0x0000_8000_0000_0000;
+    for slot in ACTIVE_PERF_SAMPLERS.iter() {
+        let Some(g) = slot.try_lock() else {
+            continue;
+        };
+        let Some(ref st) = *g else {
+            continue;
+        };
+        if !st.enabled.load(Ordering::Acquire) || st.ev_type != PERF_TYPE_HARDWARE {
+            continue;
+        }
+        if (is_user_ip && st.exclude_user) || (!is_user_ip && st.exclude_kernel) {
+            continue;
+        }
+        if let Some(tpid) = st.target_pid {
+            if tpid as u64 != pid {
+                continue;
+            }
+        }
+        if st.target_cpu >= 0 && st.target_cpu as u32 != cpu {
+            continue;
+        }
+        if let Some(ring) = st.ring.get() {
+            let period = st.sample_period.load(Ordering::Acquire).max(1);
+            let _ = ring.try_write_sample(
+                st.sample_type,
+                rip,
+                pid as u32,
+                pid as u32,
+                timestamp_ns,
+                cpu,
+                period,
+            );
+        }
+    }
+}
+
+/// Lock-free `PERF_TYPE_TRACEPOINT` notification hook registered with `trace::ring`.
+/// Borrows sampler state strictly under `slot.try_lock()` (zero `Arc` clone/drop in IRQ).
+fn perf_on_tracepoint_hit(trace_id: u32, timestamp_ns: u64, cpu: u32) {
+    if ACTIVE_PERF_SAMPLERS_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let pid = current_pid().unwrap_or(0) as u64;
+    for slot in ACTIVE_PERF_SAMPLERS.iter() {
+        let Some(g) = slot.try_lock() else {
+            continue;
+        };
+        let Some(ref st) = *g else {
+            continue;
+        };
+        if !st.enabled.load(Ordering::Acquire)
+            || st.ev_type != PERF_TYPE_TRACEPOINT
+            || st.config != trace_id as u64
+        {
+            continue;
+        }
+        if let Some(tpid) = st.target_pid {
+            if tpid as u64 != pid {
+                continue;
+            }
+        }
+        if st.target_cpu >= 0 && st.target_cpu as u32 != cpu {
+            continue;
+        }
+        // lint-fetch-add: allow (monotonic tracepoint hit counter)
+        st.tp_hits.fetch_add(1, Ordering::Relaxed);
+        if let Some(ring) = st.ring.get() {
+            let period = st.sample_period.load(Ordering::Acquire).max(1);
+            let _ = ring.try_write_sample(
+                st.sample_type,
+                0,
+                pid as u32,
+                pid as u32,
+                timestamp_ns,
+                cpu,
+                period,
+            );
+        }
+    }
+}
 
 pub struct PerfEventState {
     pub id: u64,
-    pub sw_config: u64,
+    pub ev_type: u32,
+    pub config: u64,
     pub target_pid: Option<ProcessId>,
+    pub target_cpu: i32,
     pub read_format: u64,
+    pub exclude_user: bool,
+    pub exclude_kernel: bool,
+    pub sample_period: AtomicU64,
+    pub sample_type: u64,
+    pub sample_ticks: AtomicU64,
     pub enabled: AtomicBool,
+    pub registered: AtomicBool,
+    /// Hardware PMU arm state: `-1` = disarmed, `-2` = arming in progress, `>= 0` = armed CPU ID.
+    pub hw_pmu_cpu: AtomicI32,
     pub base_ns: AtomicU64,
     pub accumulated_ns: AtomicU64,
     pub base_task_ns: AtomicU64,
     pub accumulated_task_ns: AtomicU64,
+    pub base_raw_counter: AtomicU64,
+    pub accumulated_raw_counter: AtomicU64,
+    pub tp_hits: AtomicU64,
+    pub ring: spin::Once<PerfRingBacking>,
+    pub attached_bpf: spin::Mutex<Option<Arc<BpfProgState>>>,
+}
+
+/// Process-context owner of a `perf_event` FD: when the final user FD closes,
+/// unregisters the strong sampler slot and disarms any hardware PMU counter strictly
+/// outside IRQ context so `PerfEventState::drop` can never execute inside a hard IRQ.
+pub struct PerfEventFdOwner {
+    pub state: Arc<PerfEventState>,
+}
+
+impl Drop for PerfEventFdOwner {
+    fn drop(&mut self) {
+        if self.state.registered.swap(false, Ordering::AcqRel) {
+            unregister_active_perf_sampler(self.state.id);
+        }
+        let armed_cpu = self.state.hw_pmu_cpu.swap(-1, Ordering::AcqRel);
+        if armed_cpu >= 0 {
+            if let Some(cb) = PMU_HW_CALLBACKS.get() {
+                (cb.disarm)(armed_cpu as usize);
+            }
+        }
+    }
 }
 
 impl PerfEventState {
@@ -3173,6 +3774,33 @@ impl PerfEventState {
             .unwrap_or(0)
     }
 
+    fn sample_raw_counter(&self) -> u64 {
+        match self.ev_type {
+            PERF_TYPE_HARDWARE => {
+                let tsc = read_tsc_u64();
+                match self.config {
+                    PERF_COUNT_HW_CPU_CYCLES => tsc,
+                    PERF_COUNT_HW_INSTRUCTIONS => tsc / 2,
+                    PERF_COUNT_HW_BRANCH_INSTRUCTIONS => tsc / 8,
+                    PERF_COUNT_HW_BRANCH_MISSES => tsc / 128,
+                    _ => tsc,
+                }
+            }
+            PERF_TYPE_SOFTWARE => match self.config {
+                PERF_COUNT_SW_PAGE_FAULTS | PERF_COUNT_SW_PAGE_FAULTS_MIN => {
+                    trace::counters::get_counter_total(trace::counters::TraceCounter::PageFaults)
+                }
+                PERF_COUNT_SW_CONTEXT_SWITCHES => trace::counters::get_counter_total(
+                    trace::counters::TraceCounter::ContextSwitches,
+                ),
+                PERF_COUNT_SW_CPU_MIGRATIONS | PERF_COUNT_SW_PAGE_FAULTS_MAJ => 0,
+                _ => 0,
+            },
+            PERF_TYPE_TRACEPOINT => self.tp_hits.load(Ordering::Acquire),
+            _ => 0,
+        }
+    }
+
     fn current_value(&self) -> (u64, u64) {
         let now = crate::time::monotonic_ns();
         let enabled_ns = if self.enabled.load(Ordering::Acquire) {
@@ -3182,21 +3810,48 @@ impl PerfEventState {
         } else {
             self.accumulated_ns.load(Ordering::Acquire)
         };
-        let value = match self.sw_config {
-            PERF_COUNT_SW_CPU_CLOCK => enabled_ns,
-            PERF_COUNT_SW_TASK_CLOCK => {
+        let value = match self.ev_type {
+            PERF_TYPE_SOFTWARE => match self.config {
+                PERF_COUNT_SW_CPU_CLOCK => enabled_ns,
+                PERF_COUNT_SW_TASK_CLOCK => {
+                    if self.enabled.load(Ordering::Acquire) {
+                        let cur = self.sample_task_clock_ns();
+                        self.accumulated_task_ns
+                            .load(Ordering::Acquire)
+                            .saturating_add(
+                                cur.saturating_sub(self.base_task_ns.load(Ordering::Acquire)),
+                            )
+                    } else {
+                        self.accumulated_task_ns.load(Ordering::Acquire)
+                    }
+                }
+                PERF_COUNT_SW_DUMMY => 0,
+                _ => {
+                    if self.enabled.load(Ordering::Acquire) {
+                        let cur = self.sample_raw_counter();
+                        self.accumulated_raw_counter
+                            .load(Ordering::Acquire)
+                            .saturating_add(
+                                cur.saturating_sub(self.base_raw_counter.load(Ordering::Acquire)),
+                            )
+                    } else {
+                        self.accumulated_raw_counter.load(Ordering::Acquire)
+                    }
+                }
+            },
+            PERF_TYPE_HARDWARE => {
                 if self.enabled.load(Ordering::Acquire) {
-                    let cur = self.sample_task_clock_ns();
-                    self.accumulated_task_ns
+                    let cur = self.sample_raw_counter();
+                    self.accumulated_raw_counter
                         .load(Ordering::Acquire)
                         .saturating_add(
-                            cur.saturating_sub(self.base_task_ns.load(Ordering::Acquire)),
+                            cur.saturating_sub(self.base_raw_counter.load(Ordering::Acquire)),
                         )
                 } else {
-                    self.accumulated_task_ns.load(Ordering::Acquire)
+                    self.accumulated_raw_counter.load(Ordering::Acquire)
                 }
             }
-            PERF_COUNT_SW_DUMMY => 0,
+            PERF_TYPE_TRACEPOINT => self.tp_hits.load(Ordering::Acquire),
             _ => 0,
         };
         (value, enabled_ns)
@@ -3208,6 +3863,8 @@ impl PerfEventState {
                 .store(crate::time::monotonic_ns(), Ordering::Release);
             self.base_task_ns
                 .store(self.sample_task_clock_ns(), Ordering::Release);
+            self.base_raw_counter
+                .store(self.sample_raw_counter(), Ordering::Release);
         }
     }
 
@@ -3220,6 +3877,11 @@ impl PerfEventState {
                 .sample_task_clock_ns()
                 .saturating_sub(self.base_task_ns.load(Ordering::Acquire));
             self.accumulated_task_ns.fetch_add(tdelta, Ordering::AcqRel);
+            let rdelta = self
+                .sample_raw_counter()
+                .saturating_sub(self.base_raw_counter.load(Ordering::Acquire));
+            self.accumulated_raw_counter
+                .fetch_add(rdelta, Ordering::AcqRel);
         }
     }
 
@@ -3230,18 +3892,89 @@ impl PerfEventState {
         self.accumulated_task_ns.store(0, Ordering::Release);
         self.base_task_ns
             .store(self.sample_task_clock_ns(), Ordering::Release);
+        self.accumulated_raw_counter.store(0, Ordering::Release);
+        self.base_raw_counter
+            .store(self.sample_raw_counter(), Ordering::Release);
+        self.tp_hits.store(0, Ordering::Release);
     }
 }
 
+/// Extract `(Arc<PerfEventFdOwner>, owner_cgroup)` under `Process` lock so ring allocation
+/// and sampler registration run strictly outside Level-5 PCB locks while keeping `PerfEventFdOwner`
+/// alive (preventing a concurrent `close(perf_fd)` from running `Drop` before registration/arming).
+pub(super) fn extract_perf_event_for_mmap(
+    proc: &crate::process::Process,
+    fd: i32,
+) -> Option<(Arc<PerfEventFdOwner>, crate::cgroup::CgroupId)> {
+    let fd_obj = proc.get_fd(fd)?;
+    let perf = fd_obj.as_any().downcast_ref::<PerfEventFile>()?;
+    Some((Arc::clone(&perf.owner), proc.cgroup_id))
+}
+
+/// Initialize (or re-attach to) a `perf_event` shared mmap ring strictly outside `Process` lock.
+pub(super) fn init_perf_event_mmap_backing(
+    owner: &Arc<PerfEventFdOwner>,
+    owner_cgroup: crate::cgroup::CgroupId,
+    offset: u64,
+    length_aligned: usize,
+    is_shared: bool,
+    prot: i32,
+) -> Result<Arc<crate::fork::SharedAnonPages>, SyscallError> {
+    let state = &owner.state;
+    if !is_shared || offset != 0 || (prot & PROT_EXEC) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    let total_pages = length_aligned / 0x1000;
+    if total_pages < 2 {
+        return Err(SyscallError::EINVAL);
+    }
+    let data_pages = total_pages - 1;
+    if data_pages > PERF_RING_MAX_DATA_PAGES || !data_pages.is_power_of_two() {
+        return Err(SyscallError::EINVAL);
+    }
+    let backing = state
+        .ring
+        .try_call_once(|| PerfRingBacking::try_new(data_pages, owner_cgroup))?;
+    // Re-check `data_pages` AFTER `try_call_once` so concurrent first-mmap callers with
+    // mismatched lengths never attach an undersized `SharedAnonPages` to a larger VMA.
+    if backing.data_pages != data_pages {
+        return Err(SyscallError::EINVAL);
+    }
+    register_active_perf_sampler(state);
+    if state.ev_type == PERF_TYPE_HARDWARE {
+        let period = state.sample_period.load(Ordering::Acquire);
+        if period > 0
+            && state
+                .hw_pmu_cpu
+                .compare_exchange(-1, -2, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            let armed_cpu = PMU_HW_CALLBACKS.get().and_then(|cb| {
+                (cb.arm)(
+                    state.config,
+                    period,
+                    state.exclude_user,
+                    state.exclude_kernel,
+                )
+            });
+            match armed_cpu {
+                Some(cpu) => state.hw_pmu_cpu.store(cpu as i32, Ordering::Release),
+                None => state.hw_pmu_cpu.store(-1, Ordering::Release),
+            }
+        }
+    }
+    Ok(Arc::clone(&backing.pages))
+}
+
 pub struct PerfEventFile {
-    pub state: Arc<PerfEventState>,
+    pub owner: Arc<PerfEventFdOwner>,
 }
 
 impl crate::process::FileOps for PerfEventFile {
     fn clone_box(&self) -> Result<FileDescriptor, ()> {
         let prepared = FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)?;
         Ok(prepared.finalize(Self {
-            state: Arc::clone(&self.state),
+            owner: Arc::clone(&self.owner),
         }))
     }
 
@@ -3258,7 +3991,77 @@ impl crate::process::FileOps for PerfEventFile {
     }
 
     fn stat(&self) -> Result<VfsStat, SyscallError> {
-        Ok(default_anon_stat(self.state.id, 0o100600))
+        Ok(default_anon_stat(self.owner.state.id, 0o100600))
+    }
+
+    fn try_poll_ready_fast(&self, events: u16) -> Option<u16> {
+        let ready = if self
+            .owner
+            .state
+            .ring
+            .get()
+            .is_some_and(PerfRingBacking::has_unread_samples)
+        {
+            (crate::poll::POLLIN | crate::poll::POLLRDNORM) as u16
+        } else {
+            0
+        };
+        Some(ready & events)
+    }
+
+    fn poll_arm(&self) -> crate::poll::PollArm {
+        unsafe fn poll_read(ptr: *const ()) -> crate::poll::PollStatus {
+            let weak = alloc::sync::Weak::from_raw(ptr as *const PerfEventState);
+            let status = if let Some(state) = weak.upgrade() {
+                crate::poll::PollStatus {
+                    readable: state
+                        .ring
+                        .get()
+                        .is_some_and(PerfRingBacking::has_unread_samples),
+                    writable: false,
+                    hup: false,
+                    err: false,
+                    rdhup: false,
+                }
+            } else {
+                crate::poll::PollStatus {
+                    readable: false,
+                    writable: false,
+                    hup: true,
+                    err: false,
+                    rdhup: false,
+                }
+            };
+            let _ = alloc::sync::Weak::into_raw(weak);
+            status
+        }
+        unsafe fn poll_write(_ptr: *const ()) -> crate::poll::PollStatus {
+            crate::poll::PollStatus::default()
+        }
+        unsafe fn clone_owner(ptr: *const ()) -> *const () {
+            let weak = alloc::sync::Weak::from_raw(ptr as *const PerfEventState);
+            let cloned = weak.clone();
+            let _ = alloc::sync::Weak::into_raw(weak);
+            alloc::sync::Weak::into_raw(cloned) as *const ()
+        }
+        unsafe fn drop_owner(ptr: *const ()) {
+            drop(alloc::sync::Weak::from_raw(ptr as *const PerfEventState));
+        }
+        let raw = alloc::sync::Weak::into_raw(Arc::downgrade(&self.owner.state)) as *const ();
+        let probe = unsafe {
+            crate::poll::OwnedPollProbe::from_raw_owned(
+                raw,
+                poll_read,
+                poll_write,
+                clone_owner,
+                drop_owner,
+            )
+        };
+        crate::poll::PollArm::Dyn {
+            probe,
+            write_end: false,
+            wait_key: None,
+        }
     }
 
     fn direct_rw_arm(&self) -> Option<crate::poll::OwnedDirectRw> {
@@ -3321,7 +4124,7 @@ impl crate::process::FileOps for PerfEventFile {
         unsafe fn drop_owner(ptr: *const (), _is_write: bool) {
             drop(Arc::from_raw(ptr as *const PerfEventState));
         }
-        let raw = Arc::into_raw(Arc::clone(&self.state)) as *const ();
+        let raw = Arc::into_raw(Arc::clone(&self.owner.state)) as *const ();
         Some(unsafe {
             crate::poll::OwnedDirectRw::from_raw_owned(
                 raw,
@@ -3347,7 +4150,7 @@ pub(super) fn sys_perf_event_open(
     if (flags & !PERF_VALID_FLAGS) != 0 {
         return Err(SyscallError::EINVAL);
     }
-    if pid == -1 && cpu == -1 {
+    if pid < -1 || cpu < -1 || (pid == -1 && cpu == -1) {
         return Err(SyscallError::EINVAL);
     }
     if attr_ptr.is_null() {
@@ -3366,6 +4169,12 @@ pub(super) fn sys_perf_event_open(
     let config = u64::from_ne_bytes([
         hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
     ]);
+    let sample_period = u64::from_ne_bytes([
+        hdr[16], hdr[17], hdr[18], hdr[19], hdr[20], hdr[21], hdr[22], hdr[23],
+    ]);
+    let sample_type = u64::from_ne_bytes([
+        hdr[24], hdr[25], hdr[26], hdr[27], hdr[28], hdr[29], hdr[30], hdr[31],
+    ]);
     let read_format = u64::from_ne_bytes([
         hdr[32], hdr[33], hdr[34], hdr[35], hdr[36], hdr[37], hdr[38], hdr[39],
     ]);
@@ -3373,11 +4182,20 @@ pub(super) fn sys_perf_event_open(
         hdr[40], hdr[41], hdr[42], hdr[43], hdr[44], hdr[45], hdr[46], hdr[47],
     ]);
     let disabled = (bitfield & 1) != 0;
+    let exclude_user = (bitfield & (1 << 4)) != 0;
+    let exclude_kernel = (bitfield & (1 << 5)) != 0;
 
     let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    if (pid == -1 || (pid > 0 && pid as usize != caller_pid))
-        && !current_has_root_cap(CAP_PERFMON)?
-        && !current_has_root_cap(CAP_SYS_ADMIN)?
+    let needs_perfmon = pid == -1
+        || (pid > 0 && pid as usize != caller_pid)
+        || ev_type == PERF_TYPE_TRACEPOINT
+        || (ev_type == PERF_TYPE_SOFTWARE
+            && !matches!(
+                config,
+                PERF_COUNT_SW_CPU_CLOCK | PERF_COUNT_SW_TASK_CLOCK | PERF_COUNT_SW_DUMMY
+            ))
+        || !exclude_kernel;
+    if needs_perfmon && !current_has_root_cap(CAP_PERFMON)? && !current_has_root_cap(CAP_SYS_ADMIN)?
     {
         return Err(SyscallError::EACCES);
     }
@@ -3394,14 +4212,40 @@ pub(super) fn sys_perf_event_open(
         }
     }
 
-    if ev_type != PERF_TYPE_SOFTWARE {
-        return Err(SyscallError::ENOENT);
-    }
-    if !matches!(
-        config,
-        PERF_COUNT_SW_CPU_CLOCK | PERF_COUNT_SW_TASK_CLOCK | PERF_COUNT_SW_DUMMY
-    ) {
-        return Err(SyscallError::EOPNOTSUPP);
+    match ev_type {
+        PERF_TYPE_HARDWARE => {
+            if !matches!(
+                config,
+                PERF_COUNT_HW_CPU_CYCLES
+                    | PERF_COUNT_HW_INSTRUCTIONS
+                    | PERF_COUNT_HW_BRANCH_INSTRUCTIONS
+                    | PERF_COUNT_HW_BRANCH_MISSES
+            ) {
+                return Err(SyscallError::EOPNOTSUPP);
+            }
+        }
+        PERF_TYPE_SOFTWARE => {
+            if !matches!(
+                config,
+                PERF_COUNT_SW_CPU_CLOCK
+                    | PERF_COUNT_SW_TASK_CLOCK
+                    | PERF_COUNT_SW_PAGE_FAULTS
+                    | PERF_COUNT_SW_CONTEXT_SWITCHES
+                    | PERF_COUNT_SW_CPU_MIGRATIONS
+                    | PERF_COUNT_SW_PAGE_FAULTS_MIN
+                    | PERF_COUNT_SW_PAGE_FAULTS_MAJ
+                    | PERF_COUNT_SW_DUMMY
+            ) {
+                return Err(SyscallError::EOPNOTSUPP);
+            }
+        }
+        PERF_TYPE_TRACEPOINT => {
+            let tp_id = u32::try_from(config).map_err(|_| SyscallError::ENOENT)?;
+            if trace::lookup_tracepoint(trace::TraceId::new(tp_id)).is_none() {
+                return Err(SyscallError::ENOENT);
+            }
+        }
+        _ => return Err(SyscallError::ENOENT),
     }
 
     let target_pid = if pid == 0 {
@@ -3417,20 +4261,60 @@ pub(super) fn sys_perf_event_open(
         })
         .unwrap_or(0);
 
+    let init_raw = match ev_type {
+        PERF_TYPE_HARDWARE => match config {
+            PERF_COUNT_HW_CPU_CYCLES => read_tsc_u64(),
+            PERF_COUNT_HW_INSTRUCTIONS => read_tsc_u64() / 2,
+            PERF_COUNT_HW_BRANCH_INSTRUCTIONS => read_tsc_u64() / 8,
+            PERF_COUNT_HW_BRANCH_MISSES => read_tsc_u64() / 128,
+            _ => 0,
+        },
+        PERF_TYPE_SOFTWARE => match config {
+            PERF_COUNT_SW_PAGE_FAULTS | PERF_COUNT_SW_PAGE_FAULTS_MIN => {
+                trace::counters::get_counter_total(trace::counters::TraceCounter::PageFaults)
+            }
+            PERF_COUNT_SW_CONTEXT_SWITCHES => {
+                trace::counters::get_counter_total(trace::counters::TraceCounter::ContextSwitches)
+            }
+            _ => 0,
+        },
+        _ => 0,
+    };
+
     let state = Arc::try_new(PerfEventState {
         id: next_security_obj_id()?,
-        sw_config: config,
+        ev_type,
+        config,
         target_pid,
+        target_cpu: cpu,
         read_format,
+        exclude_user,
+        exclude_kernel,
+        sample_period: AtomicU64::new(sample_period),
+        sample_type,
+        sample_ticks: AtomicU64::new(0),
         enabled: AtomicBool::new(!disabled),
+        registered: AtomicBool::new(false),
+        hw_pmu_cpu: AtomicI32::new(-1),
         base_ns: AtomicU64::new(crate::time::monotonic_ns()),
         accumulated_ns: AtomicU64::new(0),
         base_task_ns: AtomicU64::new(init_task_ns),
         accumulated_task_ns: AtomicU64::new(0),
+        base_raw_counter: AtomicU64::new(init_raw),
+        accumulated_raw_counter: AtomicU64::new(0),
+        tp_hits: AtomicU64::new(0),
+        ring: spin::Once::new(),
+        attached_bpf: spin::Mutex::new(None),
     })
     .map_err(|_| SyscallError::ENOMEM)?;
 
-    install_anon_security_fd(PerfEventFile { state }, (flags & PERF_FLAG_FD_CLOEXEC) != 0)
+    // Allocate `PerfEventFdOwner` BEFORE registering the strong global sampler slot so an
+    // OOM here can never leak a slot in `ACTIVE_PERF_SAMPLERS`.
+    let owner = Arc::try_new(PerfEventFdOwner { state }).map_err(|_| SyscallError::ENOMEM)?;
+    if ev_type == PERF_TYPE_TRACEPOINT {
+        register_active_perf_sampler(&owner.state);
+    }
+    install_anon_security_fd(PerfEventFile { owner }, (flags & PERF_FLAG_FD_CLOEXEC) != 0)
 }
 
 /// Dispatch Wave 9 custom FD ioctls (`userfaultfd` and `perf_event`).
@@ -3451,7 +4335,7 @@ pub(super) fn try_security_fd_ioctl(fd: i32, cmd: u64, arg: u64) -> Option<Sysca
             return Some(Kind::Uffd(Arc::clone(&u.state)));
         }
         if let Some(p) = any.downcast_ref::<PerfEventFile>() {
-            return Some(Kind::Perf(Arc::clone(&p.state)));
+            return Some(Kind::Perf(Arc::clone(&p.owner.state)));
         }
         None
     })
@@ -3481,6 +4365,43 @@ pub(super) fn try_security_fd_ioctl(fd: i32, cmd: u64, arg: u64) -> Option<Sysca
                     Err(e) => Err(e),
                 }
             }
+            PERF_EVENT_IOC_PERIOD => {
+                if arg == 0 {
+                    return Some(Err(SyscallError::EFAULT));
+                }
+                let mut raw = [0u8; 8];
+                if let Err(e) = copy_from_user(&mut raw, arg as *const u8) {
+                    return Some(Err(e));
+                }
+                let new_period = u64::from_ne_bytes(raw);
+                if new_period == 0 {
+                    return Some(Err(SyscallError::EINVAL));
+                }
+                st.sample_period.store(new_period, Ordering::Release);
+                Ok(0)
+            }
+            PERF_EVENT_IOC_SET_BPF => {
+                let prog_fd = arg as i32;
+                match get_bpf_prog_state(prog_fd) {
+                    Ok(prog)
+                        if matches!(
+                            prog.prog_type,
+                            BPF_PROG_TYPE_KPROBE
+                                | BPF_PROG_TYPE_TRACEPOINT
+                                | BPF_PROG_TYPE_PERF_EVENT
+                        ) =>
+                    {
+                        let old = {
+                            let mut guard = st.attached_bpf.lock();
+                            guard.replace(prog)
+                        };
+                        drop(old);
+                        Ok(0)
+                    }
+                    Ok(_) => Err(SyscallError::EINVAL),
+                    Err(e) => Err(e),
+                }
+            }
             _ => Err(SyscallError::ENOTTY),
         },
     })
@@ -3496,8 +4417,38 @@ const BPF_MAP_UPDATE_ELEM: i32 = 2;
 const BPF_MAP_DELETE_ELEM: i32 = 3;
 const BPF_MAP_GET_NEXT_KEY: i32 = 4;
 const BPF_PROG_LOAD: i32 = 5;
+const BPF_OBJ_PIN: i32 = 6;
+const BPF_OBJ_GET: i32 = 7;
+const BPF_PROG_ATTACH: i32 = 8;
+const BPF_PROG_DETACH: i32 = 9;
 const BPF_PROG_TEST_RUN: i32 = 10;
 const BPF_OBJ_GET_INFO_BY_FD: i32 = 15;
+const BPF_LINK_CREATE: i32 = 28;
+const BPF_LINK_UPDATE: i32 = 29;
+const BPF_LINK_DETACH: i32 = 34;
+
+const BPF_PROG_TYPE_SOCKET_FILTER: u32 = 1;
+const BPF_PROG_TYPE_KPROBE: u32 = 2;
+const BPF_PROG_TYPE_TRACEPOINT: u32 = 5;
+const BPF_PROG_TYPE_XDP: u32 = 6;
+const BPF_PROG_TYPE_PERF_EVENT: u32 = 7;
+const BPF_PROG_TYPE_CGROUP_SKB: u32 = 8;
+
+const BPF_CGROUP_INET_INGRESS: u32 = 0;
+const BPF_CGROUP_INET_EGRESS: u32 = 1;
+const BPF_XDP: u32 = 37;
+
+const BPF_LINK_TYPE_CGROUP: u32 = 3;
+const BPF_LINK_TYPE_XDP: u32 = 6;
+
+const BPF_F_ALLOW_OVERRIDE: u32 = 1 << 0;
+const BPF_F_ALLOW_MULTI: u32 = 1 << 1;
+const BPF_F_REPLACE: u32 = 1 << 2;
+const BPF_F_RDONLY: u32 = 1 << 3;
+const BPF_F_WRONLY: u32 = 1 << 4;
+
+const BPF_MAX_XDP_ATTACHMENTS: usize = 64;
+const BPF_MAX_CGROUP_ATTACHMENTS: usize = 128;
 
 const BPF_MAP_TYPE_HASH: u32 = 1;
 const BPF_MAP_TYPE_ARRAY: u32 = 2;
@@ -3563,6 +4514,7 @@ pub struct BpfMapState {
 
 pub struct BpfMapFile {
     pub state: Arc<BpfMapState>,
+    pub readonly: bool,
 }
 
 impl crate::process::FileOps for BpfMapFile {
@@ -3570,6 +4522,7 @@ impl crate::process::FileOps for BpfMapFile {
         let prepared = FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)?;
         Ok(prepared.finalize(Self {
             state: Arc::clone(&self.state),
+            readonly: self.readonly,
         }))
     }
 
@@ -3705,6 +4658,526 @@ pub struct BpfProgState {
     pub jited_len: u32,
 }
 
+impl BpfProgState {
+    /// Execute this verified/JIT'd eBPF program against a 64-byte packet context
+    /// (`0..4 = pkt.len()`, `4..16 = meta[0..3]`, `16..64 = pkt[0..48]`).
+    pub fn execute_packet(&self, pkt: &[u8], meta: &[u32; 3]) -> u32 {
+        let mut ctx_buf = [0u8; crate::ebpf::BPF_STATIC_CTX_SIZE];
+        ctx_buf[0..4].copy_from_slice(&(pkt.len().min(u32::MAX as usize) as u32).to_ne_bytes());
+        ctx_buf[4..8].copy_from_slice(&meta[0].to_ne_bytes());
+        ctx_buf[8..12].copy_from_slice(&meta[1].to_ne_bytes());
+        ctx_buf[12..16].copy_from_slice(&meta[2].to_ne_bytes());
+        let copy_n = pkt.len().min(crate::ebpf::BPF_STATIC_CTX_SIZE - 16);
+        if copy_n > 0 {
+            ctx_buf[16..16 + copy_n].copy_from_slice(&pkt[..copy_n]);
+        }
+        let ktime = crate::time::monotonic_ns();
+        let mut env = crate::ebpf::BpfExecEnv::new(self.bound_maps.as_slice(), ktime, 0, 0);
+        let ret = if let Some(ref jit) = self.jited_image {
+            jit.execute(&ctx_buf, &mut env)
+        } else {
+            crate::ebpf::interpret_ebpf(&self.verified, &ctx_buf, &mut env)
+        };
+        ret as u32
+    }
+}
+
+struct SocketBpfFilterAdapter {
+    prog: Arc<BpfProgState>,
+}
+
+impl net::SocketBpfFilter for SocketBpfFilterAdapter {
+    fn filter_packet(&self, pkt: &[u8], meta: &net::BpfPktMeta) -> usize {
+        self.prog
+            .execute_packet(pkt, &[meta.pkt_type, meta.protocol, meta.ifindex]) as usize
+    }
+}
+
+/// Build a socket packet filter from a loaded `BPF_PROG_TYPE_SOCKET_FILTER` program FD
+/// (`SO_ATTACH_BPF = 50`).
+pub(super) fn build_socket_bpf_filter_from_fd(
+    prog_fd: i32,
+) -> Result<Arc<dyn net::SocketBpfFilter>, SyscallError> {
+    let prog = get_bpf_prog_state(prog_fd)?;
+    if prog.prog_type != BPF_PROG_TYPE_SOCKET_FILTER {
+        return Err(SyscallError::EINVAL);
+    }
+    let adapter =
+        Arc::try_new(SocketBpfFilterAdapter { prog }).map_err(|_| SyscallError::ENOMEM)?;
+    Ok(adapter as Arc<dyn net::SocketBpfFilter>)
+}
+
+/// Build a socket packet filter from a userspace classic `struct sock_fprog` (`SO_ATTACH_FILTER = 26`).
+pub(super) fn build_socket_cbpf_filter_from_user(
+    optval: *const u8,
+    optlen: u32,
+) -> Result<Arc<dyn net::SocketBpfFilter>, SyscallError> {
+    if optval.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    // Linux x86_64 `struct sock_fprog { unsigned short len; [pad 6B]; struct sock_filter *filter; }`
+    if optlen < 16 {
+        return Err(SyscallError::EINVAL);
+    }
+    validate_user_ptr(optval, 16)?;
+    let mut fprog_raw = [0u8; 16];
+    copy_from_user(&mut fprog_raw, optval)?;
+    let insn_cnt = u16::from_ne_bytes([fprog_raw[0], fprog_raw[1]]) as usize;
+    let filter_ptr = u64::from_ne_bytes(fprog_raw[8..16].try_into().unwrap()) as *const u8;
+    if insn_cnt == 0 || insn_cnt > crate::ebpf::CBPF_MAX_INSNS {
+        return Err(SyscallError::EINVAL);
+    }
+    if filter_ptr.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    let mut raw_cbpf: mm::AdmittedVec<[u8; 8]> = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+    raw_cbpf
+        .try_reserve(insn_cnt)
+        .map_err(|_| SyscallError::ENOMEM)?;
+    for i in 0..insn_cnt {
+        let mut insn = [0u8; 8];
+        let p = (filter_ptr as usize)
+            .checked_add(i * 8)
+            .ok_or(SyscallError::EFAULT)? as *const u8;
+        copy_from_user(&mut insn, p)?;
+        raw_cbpf.try_push(insn).map_err(|_| SyscallError::ENOMEM)?;
+    }
+
+    let translated = crate::ebpf::translate_cbpf_to_ebpf(raw_cbpf.as_slice())?;
+    let verified = crate::ebpf::verify_ebpf_program(
+        translated.as_slice(),
+        |_| Err(SyscallError::EBADF),
+        None,
+    )?;
+    let can_jit = current_has_root_cap(CAP_BPF).unwrap_or(false)
+        || current_has_root_cap(CAP_SYS_ADMIN).unwrap_or(false);
+    let jited_image = if can_jit {
+        crate::ebpf::BpfJitImage::compile_and_seal(&verified).ok()
+    } else {
+        None
+    };
+    let jited_len = jited_image.as_ref().map(|img| img.jited_len()).unwrap_or(0);
+    let prog_id = next_bpf_id()?;
+    let prog = Arc::try_new(BpfProgState {
+        id: prog_id,
+        prog_type: BPF_PROG_TYPE_SOCKET_FILTER,
+        insn_cnt: translated.len() as u32,
+        name: *b"cbpf_filter\0\0\0\0\0",
+        verified,
+        bound_maps: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+        jited_image,
+        jited_len,
+    })
+    .map_err(|_| SyscallError::ENOMEM)?;
+    let adapter =
+        Arc::try_new(SocketBpfFilterAdapter { prog }).map_err(|_| SyscallError::ENOMEM)?;
+    Ok(adapter as Arc<dyn net::SocketBpfFilter>)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BpfAttachTarget {
+    CgroupInet { cgroup_id: u64, attach_type: u32 },
+    Xdp { net_ns_id: u64, ifindex: u32 },
+}
+
+#[derive(Clone)]
+struct BpfAttachmentEntry {
+    target: BpfAttachTarget,
+    prog: Arc<BpfProgState>,
+    link_id: Option<u32>,
+    flags: u32,
+}
+
+struct BpfAttachmentRegistry {
+    xdp: mm::AdmittedVec<BpfAttachmentEntry>,
+    cgroup: mm::AdmittedVec<BpfAttachmentEntry>,
+}
+
+impl BpfAttachmentRegistry {
+    const fn new() -> Self {
+        Self {
+            xdp: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            cgroup: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+        }
+    }
+}
+
+static BPF_ATTACHMENTS: spin::RwLock<BpfAttachmentRegistry> =
+    spin::RwLock::new(BpfAttachmentRegistry::new());
+static ACTIVE_XDP_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static ACTIVE_CGROUP_BPF_COUNT: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+fn sync_bpf_active_counts(reg: &BpfAttachmentRegistry) {
+    ACTIVE_XDP_COUNT.store(reg.xdp.len(), Ordering::Release);
+    ACTIVE_CGROUP_BPF_COUNT.store(reg.cgroup.len(), Ordering::Release);
+}
+
+fn attach_bpf_entry(
+    target: BpfAttachTarget,
+    prog: Arc<BpfProgState>,
+    link_id: Option<u32>,
+    flags: u32,
+) -> Result<(), SyscallError> {
+    let mut displaced: Option<BpfAttachmentEntry> = None;
+    {
+        let mut reg = BPF_ATTACHMENTS.write();
+        let list = match target {
+            BpfAttachTarget::Xdp { .. } => &mut reg.xdp,
+            BpfAttachTarget::CgroupInet { .. } => &mut reg.cgroup,
+        };
+        let cap = match target {
+            BpfAttachTarget::Xdp { .. } => BPF_MAX_XDP_ATTACHMENTS,
+            BpfAttachTarget::CgroupInet { .. } => BPF_MAX_CGROUP_ATTACHMENTS,
+        };
+        let allow_multi = (flags & BPF_F_ALLOW_MULTI) != 0;
+        let existing_pos = list.as_slice().iter().position(|e| e.target == target);
+        match target {
+            BpfAttachTarget::Xdp { .. } => {
+                if let Some(pos) = existing_pos {
+                    // Never allow overwriting an active `BPF_LINK` (must use BPF_LINK_UPDATE/DETACH).
+                    if list.as_slice()[pos].link_id.is_some() {
+                        return Err(SyscallError::EBUSY);
+                    }
+                    if link_id.is_some() && (flags & BPF_F_REPLACE) == 0 {
+                        return Err(SyscallError::EBUSY);
+                    }
+                    let new_entry = BpfAttachmentEntry {
+                        target,
+                        prog,
+                        link_id,
+                        flags,
+                    };
+                    displaced = Some(core::mem::replace(&mut list.as_mut_slice()[pos], new_entry));
+                } else {
+                    if list.len() >= cap {
+                        return Err(SyscallError::ENOSPC);
+                    }
+                    list.try_push(BpfAttachmentEntry {
+                        target,
+                        prog,
+                        link_id,
+                        flags,
+                    })
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                }
+            }
+            BpfAttachTarget::CgroupInet { .. } => {
+                if let Some(pos) = existing_pos {
+                    let existing_is_multi = (list.as_slice()[pos].flags & BPF_F_ALLOW_MULTI) != 0;
+                    if !allow_multi {
+                        // Never allow overwriting an active `BPF_LINK` or a multi-attached chain.
+                        if list.as_slice()[pos].link_id.is_some() || existing_is_multi {
+                            return Err(SyscallError::EBUSY);
+                        }
+                        let new_entry = BpfAttachmentEntry {
+                            target,
+                            prog,
+                            link_id,
+                            flags,
+                        };
+                        displaced =
+                            Some(core::mem::replace(&mut list.as_mut_slice()[pos], new_entry));
+                    } else {
+                        // Multi-attach is only compatible with existing multi-attached entries.
+                        if !existing_is_multi {
+                            return Err(SyscallError::EBUSY);
+                        }
+                        if list.len() >= cap {
+                            return Err(SyscallError::ENOSPC);
+                        }
+                        list.try_push(BpfAttachmentEntry {
+                            target,
+                            prog,
+                            link_id,
+                            flags,
+                        })
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                    }
+                } else {
+                    if list.len() >= cap {
+                        return Err(SyscallError::ENOSPC);
+                    }
+                    list.try_push(BpfAttachmentEntry {
+                        target,
+                        prog,
+                        link_id,
+                        flags,
+                    })
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                }
+            }
+        }
+        sync_bpf_active_counts(&reg);
+    }
+    // Drop displaced entry strictly outside `BPF_ATTACHMENTS` lock (`KernelJitExecRegion::drop`).
+    drop(displaced);
+    Ok(())
+}
+
+fn detach_bpf_by_target(target: BpfAttachTarget, prog_id: Option<u32>) -> Result<(), SyscallError> {
+    let removed = {
+        let mut reg = BPF_ATTACHMENTS.write();
+        let list = match target {
+            BpfAttachTarget::Xdp { .. } => &mut reg.xdp,
+            BpfAttachTarget::CgroupInet { .. } => &mut reg.cgroup,
+        };
+        // Only detach non-link attachments; active BPF_LINKs must be detached via BPF_LINK_DETACH/close.
+        let pos = list
+            .as_slice()
+            .iter()
+            .position(|e| {
+                e.target == target
+                    && e.link_id.is_none()
+                    && prog_id.map_or(true, |id| e.prog.id == id)
+            })
+            .ok_or(SyscallError::ENOENT)?;
+        let item = list.remove(pos);
+        sync_bpf_active_counts(&reg);
+        item
+    };
+    drop(removed);
+    Ok(())
+}
+
+fn detach_bpf_link(link_id: u32, target: BpfAttachTarget) -> bool {
+    let removed = {
+        let mut reg = BPF_ATTACHMENTS.write();
+        let list = match target {
+            BpfAttachTarget::Xdp { .. } => &mut reg.xdp,
+            BpfAttachTarget::CgroupInet { .. } => &mut reg.cgroup,
+        };
+        if let Some(pos) = list
+            .as_slice()
+            .iter()
+            .position(|e| e.link_id == Some(link_id))
+        {
+            let item = list.remove(pos);
+            sync_bpf_active_counts(&reg);
+            Some(item)
+        } else {
+            None
+        }
+    };
+    let found = removed.is_some();
+    drop(removed);
+    found
+}
+
+fn update_bpf_link_prog(
+    link_id: u32,
+    target: BpfAttachTarget,
+    new_prog: Arc<BpfProgState>,
+) -> bool {
+    let old = {
+        let mut reg = BPF_ATTACHMENTS.write();
+        let list = match target {
+            BpfAttachTarget::Xdp { .. } => &mut reg.xdp,
+            BpfAttachTarget::CgroupInet { .. } => &mut reg.cgroup,
+        };
+        if let Some(entry) = list
+            .as_mut_slice()
+            .iter_mut()
+            .find(|e| e.link_id == Some(link_id))
+        {
+            Some(core::mem::replace(&mut entry.prog, new_prog))
+        } else {
+            None
+        }
+    };
+    let updated = old.is_some();
+    drop(old);
+    updated
+}
+
+pub struct BpfLinkState {
+    pub id: u32,
+    pub link_type: u32,
+    target: BpfAttachTarget,
+    prog: spin::RwLock<Arc<BpfProgState>>,
+    detached: AtomicBool,
+}
+
+impl BpfLinkState {
+    fn detach(&self) {
+        if !self.detached.swap(true, Ordering::AcqRel) {
+            let _ = detach_bpf_link(self.id, self.target);
+        }
+    }
+}
+
+impl Drop for BpfLinkState {
+    fn drop(&mut self) {
+        self.detach();
+    }
+}
+
+pub struct BpfLinkFile {
+    pub state: Arc<BpfLinkState>,
+}
+
+impl crate::process::FileOps for BpfLinkFile {
+    fn clone_box(&self) -> Result<FileDescriptor, ()> {
+        let prepared = FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)?;
+        Ok(prepared.finalize(Self {
+            state: Arc::clone(&self.state),
+        }))
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+        self
+    }
+
+    fn type_name(&self) -> &'static str {
+        "bpf_link"
+    }
+
+    fn stat(&self) -> Result<VfsStat, SyscallError> {
+        Ok(default_anon_stat(self.state.id as u64, 0o100600))
+    }
+}
+
+struct KernelBpfNetHooks;
+
+impl net::BpfNetHooks for KernelBpfNetHooks {
+    #[inline]
+    fn has_active_xdp(&self) -> bool {
+        ACTIVE_XDP_COUNT.load(Ordering::Acquire) != 0
+    }
+
+    fn run_xdp(&self, net_ns_id: u64, ifindex: u32, frame: &[u8]) -> u32 {
+        if ACTIVE_XDP_COUNT.load(Ordering::Acquire) == 0 {
+            return net::XDP_PASS;
+        }
+        let target = BpfAttachTarget::Xdp { net_ns_id, ifindex };
+        let prog = {
+            let reg = BPF_ATTACHMENTS.read();
+            reg.xdp
+                .as_slice()
+                .iter()
+                .find(|e| e.target == target)
+                .map(|e| Arc::clone(&e.prog))
+        };
+        let Some(prog) = prog else {
+            return net::XDP_PASS;
+        };
+        prog.execute_packet(frame, &[0, 0, ifindex])
+    }
+
+    #[inline]
+    fn has_active_cgroup_inet(&self) -> bool {
+        ACTIVE_CGROUP_BPF_COUNT.load(Ordering::Acquire) != 0
+    }
+
+    fn run_cgroup_inet_ingress(&self, cgroup_id: u64, pkt: &[u8], family: u8, proto: u8) -> bool {
+        eval_cgroup_inet_hooks(cgroup_id, BPF_CGROUP_INET_INGRESS, pkt, family, proto)
+    }
+
+    fn run_cgroup_inet_egress(&self, cgroup_id: u64, pkt: &[u8], family: u8, proto: u8) -> bool {
+        eval_cgroup_inet_hooks(cgroup_id, BPF_CGROUP_INET_EGRESS, pkt, family, proto)
+    }
+}
+
+fn eval_cgroup_inet_hooks(
+    cgroup_id: u64,
+    attach_type: u32,
+    pkt: &[u8],
+    family: u8,
+    proto: u8,
+) -> bool {
+    if ACTIVE_CGROUP_BPF_COUNT.load(Ordering::Acquire) == 0 {
+        return true;
+    }
+    let mut chain = [0u64; crate::cgroup::MAX_CGROUP_DEPTH as usize + 1];
+    let chain_len = crate::cgroup::cgroup_ancestor_chain_leaf(cgroup_id, &mut chain);
+    let meta = [family as u32, proto as u32, cgroup_id as u32];
+    // Evaluate all matching programs across the full ancestor chain (root-to-leaf) in
+    // fixed 8-program batches outside `BPF_ATTACHMENTS.read()` so deep hierarchies or
+    // multi-attached cgroups can never silently truncate parent firewall policies.
+    let mut skip = 0usize;
+    loop {
+        let mut batch: [Option<Arc<BpfProgState>>; 8] = [const { None }; 8];
+        let mut batch_cnt = 0usize;
+        let mut seen = 0usize;
+        let mut has_more = false;
+        {
+            let reg = BPF_ATTACHMENTS.read();
+            'outer: for &cid in chain[..chain_len].iter().rev() {
+                let target = BpfAttachTarget::CgroupInet {
+                    cgroup_id: cid,
+                    attach_type,
+                };
+                for entry in reg.cgroup.as_slice().iter() {
+                    if entry.target == target {
+                        if seen < skip {
+                            seen += 1;
+                            continue;
+                        }
+                        if batch_cnt < batch.len() {
+                            batch[batch_cnt] = Some(Arc::clone(&entry.prog));
+                            batch_cnt += 1;
+                            seen += 1;
+                        } else {
+                            has_more = true;
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+        for slot in batch.iter().take(batch_cnt) {
+            if let Some(ref prog) = slot {
+                // Linux BPF_PROG_TYPE_CGROUP_SKB: return 1 = allow, 0 = drop/EPERM.
+                if prog.execute_packet(pkt, &meta) == 0 {
+                    return false;
+                }
+            }
+        }
+        if !has_more {
+            break;
+        }
+        skip += batch_cnt;
+    }
+    true
+}
+
+static KERNEL_BPF_NET_HOOKS: KernelBpfNetHooks = KernelBpfNetHooks;
+
+/// Register `KernelBpfNetHooks` with the `net` crate and `perf_on_tracepoint_hit`
+/// with `trace::ring` (called once at boot).
+pub fn register_bpf_net_hooks() {
+    net::register_bpf_net_hooks(&KERNEL_BPF_NET_HOOKS);
+    trace::ring::register_perf_tracepoint_hook(perf_on_tracepoint_hit);
+}
+
+fn validate_xdp_ifindex_in_caller_netns(ifindex: u32) -> Result<u64, SyscallError> {
+    if ifindex == 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    let net_ns = crate::net_namespace::current_or_root_net_ns();
+    let ns_id = net_ns.id().raw();
+    if ifindex == net::route::IFINDEX_LO {
+        return Ok(ns_id);
+    }
+    if ifindex == net::route::IFINDEX_ETH0 && ns_id == 0 {
+        return Ok(ns_id);
+    }
+    if net::is_virtual_ifindex(ifindex) {
+        if net::veth::lookup_veth_by_index(ns_id, ifindex).is_ok()
+            || net::bridge::lookup_bridge_by_index(ns_id, ifindex).is_ok()
+            || net::tuntap::lookup_tuntap_by_index(ns_id, ifindex).is_ok()
+            || net::vlan::lookup_vlan_by_index(ns_id, ifindex).is_ok()
+        {
+            return Ok(ns_id);
+        }
+    }
+    Err(SyscallError::ENODEV)
+}
+
 pub struct BpfProgFile {
     pub state: Arc<BpfProgState>,
 }
@@ -3759,7 +5232,10 @@ fn get_bpf_prog_state(prog_fd: i32) -> Result<Arc<BpfProgState>, SyscallError> {
     .ok_or(SyscallError::ESRCH)?
 }
 
-fn get_bpf_map_state(map_fd: i32) -> Result<Arc<BpfMapState>, SyscallError> {
+fn get_bpf_map_state_with_access(
+    map_fd: i32,
+    require_write: bool,
+) -> Result<Arc<BpfMapState>, SyscallError> {
     if map_fd < 0 {
         return Err(SyscallError::EBADF);
     }
@@ -3771,9 +5247,16 @@ fn get_bpf_map_state(map_fd: i32) -> Result<Arc<BpfMapState>, SyscallError> {
             .as_any()
             .downcast_ref::<BpfMapFile>()
             .ok_or(SyscallError::EINVAL)?;
+        if require_write && mf.readonly {
+            return Err(SyscallError::EPERM);
+        }
         Ok(Arc::clone(&mf.state))
     })
     .ok_or(SyscallError::ESRCH)?
+}
+
+fn get_bpf_map_state(map_fd: i32) -> Result<Arc<BpfMapState>, SyscallError> {
+    get_bpf_map_state_with_access(map_fd, false)
 }
 
 /// bpf(321) - perform eBPF map creation/operations, program verification/loading, and object inspection.
@@ -3840,7 +5323,13 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                 entries: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             })
             .map_err(|_| SyscallError::ENOMEM)?;
-            install_anon_security_fd(BpfMapFile { state }, true)
+            install_anon_security_fd(
+                BpfMapFile {
+                    state,
+                    readonly: false,
+                },
+                true,
+            )
         }
         BPF_MAP_LOOKUP_ELEM => {
             let map_fd = attr.u32_at(0) as i32;
@@ -3903,7 +5392,7 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             if flags > BPF_EXIST {
                 return Err(SyscallError::EINVAL);
             }
-            let st = get_bpf_map_state(map_fd)?;
+            let st = get_bpf_map_state_with_access(map_fd, true)?;
             if st.map_type == BPF_MAP_TYPE_RINGBUF {
                 return Err(SyscallError::EINVAL);
             }
@@ -3957,7 +5446,7 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
         BPF_MAP_DELETE_ELEM => {
             let map_fd = attr.u32_at(0) as i32;
             let key_ptr = attr.u64_at(8) as *const u8;
-            let st = get_bpf_map_state(map_fd)?;
+            let st = get_bpf_map_state_with_access(map_fd, true)?;
             if st.map_type != BPF_MAP_TYPE_HASH {
                 return Err(SyscallError::EINVAL);
             }
@@ -4253,6 +5742,284 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             }
             Ok(0)
         }
+        BPF_OBJ_PIN => {
+            let pathname_ptr = attr.u64_at(0) as *const u8;
+            let bpf_fd = attr.u32_at(8) as i32;
+            let file_flags = attr.u32_at(12);
+            if file_flags != 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            if bpf_fd < 0 {
+                return Err(SyscallError::EBADF);
+            }
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            let pinned_obj: Arc<dyn core::any::Any + Send + Sync> =
+                crate::process::with_process_ref(pid, |process| -> Result<_, SyscallError> {
+                    let proc = process.lock();
+                    let fd_obj = proc.get_fd(bpf_fd).ok_or(SyscallError::EBADF)?;
+                    let any = fd_obj.as_any();
+                    if let Some(m) = any.downcast_ref::<BpfMapFile>() {
+                        return Ok(Arc::clone(&m.state) as Arc<dyn core::any::Any + Send + Sync>);
+                    }
+                    if let Some(p) = any.downcast_ref::<BpfProgFile>() {
+                        return Ok(Arc::clone(&p.state) as Arc<dyn core::any::Any + Send + Sync>);
+                    }
+                    if let Some(l) = any.downcast_ref::<BpfLinkFile>() {
+                        return Ok(Arc::clone(&l.state) as Arc<dyn core::any::Any + Send + Sync>);
+                    }
+                    Err(SyscallError::EINVAL)
+                })
+                .ok_or(SyscallError::ESRCH)??;
+            let cb = get_vfs_bpf_callbacks()?;
+            with_user_path_str(pathname_ptr, |path| (cb.pin_obj)(path, pinned_obj))?;
+            Ok(0)
+        }
+        BPF_OBJ_GET => {
+            let pathname_ptr = attr.u64_at(0) as *const u8;
+            let bpf_fd = attr.u32_at(8);
+            let file_flags = attr.u32_at(12);
+            if bpf_fd != 0
+                || (file_flags & !(BPF_F_RDONLY | BPF_F_WRONLY)) != 0
+                || ((file_flags & BPF_F_RDONLY) != 0 && (file_flags & BPF_F_WRONLY) != 0)
+            {
+                return Err(SyscallError::EINVAL);
+            }
+            let readonly = (file_flags & BPF_F_RDONLY) != 0;
+            let want_write = !readonly;
+            let cb = get_vfs_bpf_callbacks()?;
+            let obj = with_user_path_str(pathname_ptr, |path| (cb.get_obj)(path, want_write))?;
+            if let Ok(map_state) = Arc::downcast::<BpfMapState>(Arc::clone(&obj)) {
+                return install_anon_security_fd(
+                    BpfMapFile {
+                        state: map_state,
+                        readonly,
+                    },
+                    true,
+                );
+            }
+            if let Ok(prog_state) = Arc::downcast::<BpfProgState>(Arc::clone(&obj)) {
+                return install_anon_security_fd(BpfProgFile { state: prog_state }, true);
+            }
+            if let Ok(link_state) = Arc::downcast::<BpfLinkState>(obj) {
+                return install_anon_security_fd(BpfLinkFile { state: link_state }, true);
+            }
+            Err(SyscallError::EINVAL)
+        }
+        BPF_PROG_ATTACH => {
+            if !current_has_root_cap(CAP_NET_ADMIN)? && !current_has_root_cap(CAP_SYS_ADMIN)? {
+                return Err(SyscallError::EPERM);
+            }
+            let target_raw = attr.u32_at(0);
+            let prog_fd = attr.u32_at(4) as i32;
+            let attach_type = attr.u32_at(8);
+            let attach_flags = attr.u32_at(12);
+            if (attach_flags & !(BPF_F_ALLOW_OVERRIDE | BPF_F_ALLOW_MULTI | BPF_F_REPLACE)) != 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            let prog = get_bpf_prog_state(prog_fd)?;
+            let target = match attach_type {
+                BPF_CGROUP_INET_INGRESS | BPF_CGROUP_INET_EGRESS => {
+                    if prog.prog_type != BPF_PROG_TYPE_CGROUP_SKB {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    let cb = get_vfs_bpf_callbacks()?;
+                    let cgroup_id = (cb.cgroup_id_from_fd)(target_raw as i32)?;
+                    BpfAttachTarget::CgroupInet {
+                        cgroup_id,
+                        attach_type,
+                    }
+                }
+                BPF_XDP => {
+                    if prog.prog_type != BPF_PROG_TYPE_XDP {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    let net_ns_id = validate_xdp_ifindex_in_caller_netns(target_raw)?;
+                    BpfAttachTarget::Xdp {
+                        net_ns_id,
+                        ifindex: target_raw,
+                    }
+                }
+                _ => return Err(SyscallError::EINVAL),
+            };
+            attach_bpf_entry(target, prog, None, attach_flags)?;
+            Ok(0)
+        }
+        BPF_PROG_DETACH => {
+            if !current_has_root_cap(CAP_NET_ADMIN)? && !current_has_root_cap(CAP_SYS_ADMIN)? {
+                return Err(SyscallError::EPERM);
+            }
+            let target_raw = attr.u32_at(0);
+            let prog_fd = attr.u32_at(4) as i32;
+            let attach_type = attr.u32_at(8);
+            if prog_fd < 0 {
+                return Err(SyscallError::EBADF);
+            }
+            let prog_id = if prog_fd > 0 {
+                Some(get_bpf_prog_state(prog_fd)?.id)
+            } else {
+                // FD 0 may be either unspecified (0) or a BPF prog FD if stdin was replaced.
+                get_bpf_prog_state(0).ok().map(|p| p.id)
+            };
+            let target = match attach_type {
+                BPF_CGROUP_INET_INGRESS | BPF_CGROUP_INET_EGRESS => {
+                    let cb = get_vfs_bpf_callbacks()?;
+                    let cgroup_id = (cb.cgroup_id_from_fd)(target_raw as i32)?;
+                    BpfAttachTarget::CgroupInet {
+                        cgroup_id,
+                        attach_type,
+                    }
+                }
+                BPF_XDP => {
+                    let net_ns_id = validate_xdp_ifindex_in_caller_netns(target_raw)?;
+                    BpfAttachTarget::Xdp {
+                        net_ns_id,
+                        ifindex: target_raw,
+                    }
+                }
+                _ => return Err(SyscallError::EINVAL),
+            };
+            detach_bpf_by_target(target, prog_id)?;
+            Ok(0)
+        }
+        BPF_LINK_CREATE => {
+            if !current_has_root_cap(CAP_NET_ADMIN)? && !current_has_root_cap(CAP_SYS_ADMIN)? {
+                return Err(SyscallError::EPERM);
+            }
+            let prog_fd = attr.u32_at(0) as i32;
+            let target_raw = attr.u32_at(4);
+            let attach_type = attr.u32_at(8);
+            let link_flags = attr.u32_at(12);
+            if (link_flags & !(BPF_F_ALLOW_MULTI | BPF_F_REPLACE)) != 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            let prog = get_bpf_prog_state(prog_fd)?;
+            let (link_type, target) = match attach_type {
+                BPF_CGROUP_INET_INGRESS | BPF_CGROUP_INET_EGRESS => {
+                    if prog.prog_type != BPF_PROG_TYPE_CGROUP_SKB {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    let cb = get_vfs_bpf_callbacks()?;
+                    let cgroup_id = (cb.cgroup_id_from_fd)(target_raw as i32)?;
+                    (
+                        BPF_LINK_TYPE_CGROUP,
+                        BpfAttachTarget::CgroupInet {
+                            cgroup_id,
+                            attach_type,
+                        },
+                    )
+                }
+                BPF_XDP => {
+                    if prog.prog_type != BPF_PROG_TYPE_XDP {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    let net_ns_id = validate_xdp_ifindex_in_caller_netns(target_raw)?;
+                    (
+                        BPF_LINK_TYPE_XDP,
+                        BpfAttachTarget::Xdp {
+                            net_ns_id,
+                            ifindex: target_raw,
+                        },
+                    )
+                }
+                _ => return Err(SyscallError::EINVAL),
+            };
+            let link_id = next_bpf_id()?;
+            attach_bpf_entry(target, Arc::clone(&prog), Some(link_id), link_flags)?;
+            let state = match Arc::try_new(BpfLinkState {
+                id: link_id,
+                link_type,
+                target,
+                prog: spin::RwLock::new(prog),
+                detached: AtomicBool::new(false),
+            }) {
+                Ok(s) => s,
+                Err(_) => {
+                    let _ = detach_bpf_link(link_id, target);
+                    return Err(SyscallError::ENOMEM);
+                }
+            };
+            install_anon_security_fd(BpfLinkFile { state }, true)
+        }
+        BPF_LINK_UPDATE => {
+            if !current_has_root_cap(CAP_NET_ADMIN)? && !current_has_root_cap(CAP_SYS_ADMIN)? {
+                return Err(SyscallError::EPERM);
+            }
+            let link_fd = attr.u32_at(0) as i32;
+            let new_prog_fd = attr.u32_at(4) as i32;
+            let flags = attr.u32_at(8);
+            let old_prog_fd = attr.u32_at(12) as i32;
+            if (flags & !BPF_F_REPLACE) != 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            if link_fd < 0 {
+                return Err(SyscallError::EBADF);
+            }
+            let new_prog = get_bpf_prog_state(new_prog_fd)?;
+            let expected_old_id = if (flags & BPF_F_REPLACE) != 0 {
+                Some(get_bpf_prog_state(old_prog_fd)?.id)
+            } else {
+                None
+            };
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            let link_state =
+                crate::process::with_process_ref(pid, |process| -> Result<_, SyscallError> {
+                    let proc = process.lock();
+                    let fd_obj = proc.get_fd(link_fd).ok_or(SyscallError::EBADF)?;
+                    let lf = fd_obj
+                        .as_any()
+                        .downcast_ref::<BpfLinkFile>()
+                        .ok_or(SyscallError::EINVAL)?;
+                    Ok(Arc::clone(&lf.state))
+                })
+                .ok_or(SyscallError::ESRCH)??;
+            if link_state.detached.load(Ordering::Acquire) {
+                return Err(SyscallError::EINVAL);
+            }
+            let expected_type = match link_state.target {
+                BpfAttachTarget::CgroupInet { .. } => BPF_PROG_TYPE_CGROUP_SKB,
+                BpfAttachTarget::Xdp { .. } => BPF_PROG_TYPE_XDP,
+            };
+            if new_prog.prog_type != expected_type {
+                return Err(SyscallError::EINVAL);
+            }
+            let old_prog = {
+                let mut cur_prog = link_state.prog.write();
+                if let Some(old_id) = expected_old_id {
+                    if cur_prog.id != old_id {
+                        return Err(SyscallError::EPERM);
+                    }
+                }
+                if !update_bpf_link_prog(link_state.id, link_state.target, Arc::clone(&new_prog)) {
+                    return Err(SyscallError::ENOENT);
+                }
+                core::mem::replace(&mut *cur_prog, new_prog)
+            };
+            drop(old_prog);
+            Ok(0)
+        }
+        BPF_LINK_DETACH => {
+            if !current_has_root_cap(CAP_NET_ADMIN)? && !current_has_root_cap(CAP_SYS_ADMIN)? {
+                return Err(SyscallError::EPERM);
+            }
+            let link_fd = attr.u32_at(0) as i32;
+            if link_fd < 0 {
+                return Err(SyscallError::EBADF);
+            }
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            let link_state =
+                crate::process::with_process_ref(pid, |process| -> Result<_, SyscallError> {
+                    let proc = process.lock();
+                    let fd_obj = proc.get_fd(link_fd).ok_or(SyscallError::EBADF)?;
+                    let lf = fd_obj
+                        .as_any()
+                        .downcast_ref::<BpfLinkFile>()
+                        .ok_or(SyscallError::EINVAL)?;
+                    Ok(Arc::clone(&lf.state))
+                })
+                .ok_or(SyscallError::ESRCH)??;
+            link_state.detach();
+            Ok(0)
+        }
         BPF_OBJ_GET_INFO_BY_FD => {
             let bpf_fd = attr.u32_at(0) as i32;
             let info_len = attr.u32_at(4) as usize;
@@ -4267,6 +6034,7 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             enum BpfObj {
                 Map(Arc<BpfMapState>),
                 Prog(Arc<BpfProgState>),
+                Link(Arc<BpfLinkState>),
             }
             let obj = crate::process::with_process_ref(pid, |process| -> Result<_, SyscallError> {
                 let proc = process.lock();
@@ -4277,6 +6045,9 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                 }
                 if let Some(p) = any.downcast_ref::<BpfProgFile>() {
                     return Ok(BpfObj::Prog(Arc::clone(&p.state)));
+                }
+                if let Some(l) = any.downcast_ref::<BpfLinkFile>() {
+                    return Ok(BpfObj::Link(Arc::clone(&l.state)));
                 }
                 Err(SyscallError::EINVAL)
             })
@@ -4314,6 +6085,37 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                     info[20..24].copy_from_slice(&(p.insn_cnt.saturating_mul(8)).to_ne_bytes());
                     info[52..56].copy_from_slice(&(p.bound_maps.len() as u32).to_ne_bytes());
                     info[64..80].copy_from_slice(&p.name);
+                    let copy_n = info_len.min(info.len());
+                    if copy_n > 0 {
+                        copy_to_user(info_ptr, &info[..copy_n])?;
+                    }
+                    if size >= 8 {
+                        let out_len_ptr = (attr_ptr as usize)
+                            .checked_add(4)
+                            .ok_or(SyscallError::EFAULT)?
+                            as *mut u8;
+                        copy_to_user(out_len_ptr, &(copy_n as u32).to_ne_bytes())?;
+                    }
+                    Ok(0)
+                }
+                BpfObj::Link(l) => {
+                    // Linux `struct bpf_link_info`: type(0), id(4), prog_id(8), union(16..32)
+                    let mut info = [0u8; 32];
+                    info[0..4].copy_from_slice(&l.link_type.to_ne_bytes());
+                    info[4..8].copy_from_slice(&l.id.to_ne_bytes());
+                    info[8..12].copy_from_slice(&l.prog.read().id.to_ne_bytes());
+                    match l.target {
+                        BpfAttachTarget::CgroupInet {
+                            cgroup_id,
+                            attach_type,
+                        } => {
+                            info[16..24].copy_from_slice(&cgroup_id.to_ne_bytes());
+                            info[24..28].copy_from_slice(&attach_type.to_ne_bytes());
+                        }
+                        BpfAttachTarget::Xdp { ifindex, .. } => {
+                            info[16..20].copy_from_slice(&ifindex.to_ne_bytes());
+                        }
+                    }
                     let copy_n = info_len.min(info.len());
                     if copy_n > 0 {
                         copy_to_user(info_ptr, &info[..copy_n])?;

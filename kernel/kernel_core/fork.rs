@@ -1153,6 +1153,7 @@ fn fork_prepare_child_state(
             // Linux io_setup(2): AIO contexts are NOT inherited across fork().
             aio_contexts: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
             elf_segments: child_elf_segments,
+            saved_auxv: parent_mm.saved_auxv.clone(),
 
             brk_start: parent_mm.brk_start,
             brk: parent_mm.brk,
@@ -1281,6 +1282,7 @@ fn fork_prepare_child_state(
         .map_err(|_| ForkError::MemoryAllocationFailed)?;
     child.pledge_state = parent.pledge_state.clone();
     child.landlock_domain = parent.landlock_domain.clone();
+    child.lsm_attrs = parent.lsm_attrs.clone();
     child.personality = parent.personality;
     child.ioprio = parent.ioprio;
     child.numa_mempolicy = parent.numa_mempolicy;
@@ -3559,6 +3561,21 @@ impl SharedAnonPages {
         let virt = mm::page_table::phys_to_virt(PhysAddr::new(page.phys_addr as u64));
         let ptr = unsafe { virt.as_ptr::<u8>().add(offset % 0x1000).cast::<AtomicU32>() };
         Some(unsafe { (*ptr).load(Ordering::Acquire) })
+    }
+
+    /// Snapshot immutable direct-map virtual addresses of all eagerly materialized
+    /// pages into `out` (used by lock-free IRQ-safe `perf_event` ring buffer writers).
+    pub fn snapshot_direct_map_vas(&self, out: &mut [usize]) -> Result<usize, ()> {
+        let pages = self.pages.lock();
+        if pages.len() > out.len() {
+            return Err(());
+        }
+        for (i, slot) in pages.iter().enumerate() {
+            let page = slot.ok_or(())?;
+            let virt = mm::page_table::phys_to_virt(PhysAddr::new(page.phys_addr as u64));
+            out[i] = virt.as_u64() as usize;
+        }
+        Ok(pages.len())
     }
 
     /// Atomic Release store of a 4-byte aligned `u32` inside shared backing pages.

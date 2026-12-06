@@ -35,6 +35,8 @@ const INO_DEVICES: u64 = 7;
 const INO_DEVICES_SYSTEM: u64 = 8;
 const INO_DEVICES_SYSTEM_CPU: u64 = 9;
 const INO_KERNEL: u64 = 10;
+const INO_FS_BPF: u64 = 11;
+const INO_KERNEL_TRACING: u64 = 12;
 
 /// Fixed-capacity stack formatter so sysfs attribute generation never triggers
 /// infallible heap allocations.
@@ -211,6 +213,7 @@ enum SysFsKind {
     Root,
     FsDir,
     FsCgroupDir,
+    FsBpfDir,
     BlockDir,
     BlockDiskDir {
         disk: AdmittedString,
@@ -244,6 +247,7 @@ enum SysFsKind {
     DevicesSystemCpuDir,
     CpuAttrFile(CpuAttr),
     KernelDir,
+    KernelTracingDir,
     KernelAttrFile(KernelAttr),
 }
 
@@ -429,6 +433,10 @@ impl FileSystem for SysFs {
                 alloc_sysfs_inode(self.fs_id, INO_FS, SysFsKind::FsDir)?,
                 "cgroup",
             ),
+            SysFsKind::FsBpfDir => (
+                alloc_sysfs_inode(self.fs_id, INO_FS, SysFsKind::FsDir)?,
+                "bpf",
+            ),
             SysFsKind::BlockDir => (Arc::clone(&self.root), "block"),
             SysFsKind::BlockDiskDir { disk } => (
                 alloc_sysfs_inode(self.fs_id, INO_BLOCK, SysFsKind::BlockDir)?,
@@ -483,6 +491,10 @@ impl FileSystem for SysFs {
                 "cpu",
             ),
             SysFsKind::KernelDir => (Arc::clone(&self.root), "kernel"),
+            SysFsKind::KernelTracingDir => (
+                alloc_sysfs_inode(self.fs_id, INO_KERNEL, SysFsKind::KernelDir)?,
+                "tracing",
+            ),
             SysFsKind::BlockAttrFile { .. }
             | SysFsKind::NetAttrFile { .. }
             | SysFsKind::CpuAttrFile(_)
@@ -567,9 +579,10 @@ impl FileSystem for SysFs {
             },
             SysFsKind::FsDir => match name {
                 "cgroup" => alloc_sysfs_inode(self.fs_id, INO_FS_CGROUP, SysFsKind::FsCgroupDir)?,
+                "bpf" => alloc_sysfs_inode(self.fs_id, INO_FS_BPF, SysFsKind::FsBpfDir)?,
                 _ => return Err(FsError::NotFound),
             },
-            SysFsKind::FsCgroupDir => return Err(FsError::NotFound),
+            SysFsKind::FsCgroupDir | SysFsKind::FsBpfDir => return Err(FsError::NotFound),
             SysFsKind::BlockDir => {
                 let dev = block::get_device(name).ok_or(FsError::NotFound)?;
                 if dev.parent_name().is_some() {
@@ -762,18 +775,23 @@ impl FileSystem for SysFs {
                 )?
             }
             SysFsKind::KernelDir => {
-                let attr = match name {
-                    "ostype" => KernelAttr::OsType,
-                    "osrelease" => KernelAttr::OsRelease,
-                    "version" => KernelAttr::Version,
-                    _ => return Err(FsError::NotFound),
-                };
-                alloc_sysfs_inode(
-                    self.fs_id,
-                    dynamic_ino(10, "kernel", name),
-                    SysFsKind::KernelAttrFile(attr),
-                )?
+                if name == "tracing" {
+                    alloc_sysfs_inode(self.fs_id, INO_KERNEL_TRACING, SysFsKind::KernelTracingDir)?
+                } else {
+                    let attr = match name {
+                        "ostype" => KernelAttr::OsType,
+                        "osrelease" => KernelAttr::OsRelease,
+                        "version" => KernelAttr::Version,
+                        _ => return Err(FsError::NotFound),
+                    };
+                    alloc_sysfs_inode(
+                        self.fs_id,
+                        dynamic_ino(10, "kernel", name),
+                        SysFsKind::KernelAttrFile(attr),
+                    )?
+                }
             }
+            SysFsKind::KernelTracingDir => return Err(FsError::NotFound),
             SysFsKind::BlockAttrFile { .. }
             | SysFsKind::NetAttrFile { .. }
             | SysFsKind::CpuAttrFile(_)
@@ -918,17 +936,18 @@ impl Inode for SysFsInode {
                     dir_entry(name, ino, FileType::Directory)?,
                 )))
             }
-            SysFsKind::FsDir => {
-                if offset == 0 {
-                    Ok(Some((
-                        1,
-                        dir_entry("cgroup", INO_FS_CGROUP, FileType::Directory)?,
-                    )))
-                } else {
-                    Ok(None)
-                }
-            }
-            SysFsKind::FsCgroupDir => Ok(None),
+            SysFsKind::FsDir => match offset {
+                0 => Ok(Some((
+                    1,
+                    dir_entry("bpf", INO_FS_BPF, FileType::Directory)?,
+                ))),
+                1 => Ok(Some((
+                    2,
+                    dir_entry("cgroup", INO_FS_CGROUP, FileType::Directory)?,
+                ))),
+                _ => Ok(None),
+            },
+            SysFsKind::FsCgroupDir | SysFsKind::FsBpfDir | SysFsKind::KernelTracingDir => Ok(None),
             SysFsKind::BlockDir => {
                 let all = block::list_devices().map_err(|_| FsError::NoMem)?;
                 let mut seen = 0usize;
@@ -1079,14 +1098,21 @@ impl Inode for SysFsInode {
                 )))
             }
             SysFsKind::KernelDir => {
-                const ENTRIES: &[&str] = &["osrelease", "ostype", "version"];
-                let Some(&name) = ENTRIES.get(offset) else {
+                const ENTRIES: &[(&str, u64, FileType)] = &[
+                    ("osrelease", 0, FileType::Regular),
+                    ("ostype", 0, FileType::Regular),
+                    ("tracing", INO_KERNEL_TRACING, FileType::Directory),
+                    ("version", 0, FileType::Regular),
+                ];
+                let Some(&(name, fixed_ino, ftype)) = ENTRIES.get(offset) else {
                     return Ok(None);
                 };
-                Ok(Some((
-                    offset + 1,
-                    dir_entry(name, dynamic_ino(10, "kernel", name), FileType::Regular)?,
-                )))
+                let ino = if fixed_ino != 0 {
+                    fixed_ino
+                } else {
+                    dynamic_ino(10, "kernel", name)
+                };
+                Ok(Some((offset + 1, dir_entry(name, ino, ftype)?)))
             }
             _ => Err(FsError::NotDir),
         }

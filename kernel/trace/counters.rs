@@ -312,6 +312,20 @@ impl TraceCounterSnapshot {
     }
 }
 
+/// Read the lock-free monotonic aggregate of a single counter across all CPUs.
+///
+/// Safe to invoke from any context (including IRQ handlers and `perf_event_open`
+/// software counter sampling) with zero locks and zero heap allocations.
+#[inline]
+pub fn get_counter_total(counter: TraceCounter) -> u64 {
+    let max = cpu_local::max_cpus().min(cpu_local::MAX_CPUS);
+    let mut sum = 0u64;
+    for slot in &PER_CPU_COUNTERS[..max] {
+        sum = sum.wrapping_add(slot.load_single(counter));
+    }
+    sum
+}
+
 /// Aggregate counters across all CPUs.
 ///
 /// This function is guarded by the read guard installed via

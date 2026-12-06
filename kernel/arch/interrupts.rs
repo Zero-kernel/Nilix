@@ -951,6 +951,7 @@ define_idt_stub_no_err!(reschedule_ipi_stub, reschedule_ipi_handler);
 define_idt_stub_no_err!(tlb_shootdown_ipi_stub, tlb_shootdown_ipi_handler);
 define_idt_stub_no_err!(panic_ipi_stub, panic_ipi_handler);
 define_idt_stub_no_err!(spurious_interrupt_stub, spurious_interrupt_handler);
+define_idt_stub_no_err!(pmu_overflow_stub, pmu_overflow_handler);
 
 // PCI MSI / MSI-X vectors (0x40..0x50): 16 SWAPGS+KPTI-safe naked stubs with
 // SMAP restoration (`clac_if_smap`), IRQ context tracking, and FPU save/restore.
@@ -1086,6 +1087,15 @@ lazy_static! {
             idt[ipi::IPI_VECTOR_PANIC]
                 .set_handler_addr(x86_64::VirtAddr::new(panic_ipi_stub as u64));
 
+            // Register PMU overflow handler (vector 0xF9)
+            idt[crate::pmu::PMU_OVERFLOW_VECTOR]
+                .set_handler_addr(x86_64::VirtAddr::new(pmu_overflow_stub as u64));
+            kernel_core::syscall::register_pmu_hw_callbacks(
+                kernel_core::syscall::PmuHwCallbacks {
+                    arm: crate::pmu::arm_pmu_overflow_irq,
+                    disarm: crate::pmu::disarm_pmu_overflow_irq,
+                },
+            );
             // LAPIC Spurious Interrupt Vector (SIVR = 0xFF).
             // Per Intel SDM Vol. 3A Section 10.9, spurious interrupts must NOT
             // receive EOI. This handler is intentionally a no-op.
@@ -2787,7 +2797,15 @@ extern "C" fn timer_interrupt_body(
     // extremely short-lived, but profiler samples are best-effort anyway.
     let timestamp_ns = timestamp_ms.saturating_mul(1_000_000);
     let pid = current_pid().unwrap_or(0) as u64;
-    record_pc_sample(timestamp_ns, pid, stack_frame.instruction_pointer.as_u64());
+    let rip = stack_frame.instruction_pointer.as_u64();
+    record_pc_sample(timestamp_ns, pid, rip);
+    kernel_core::syscall::perf_on_timer_tick_sample(
+        timestamp_ns,
+        pid,
+        rip,
+        cpu_local::current_cpu_id() as u32,
+    );
+    let _ = trace::TP_TIMER_TICK.emit(timestamp_ns, &[pid, rip]);
 
     // 通过钩子调用调度器的时钟 tick 处理
     // 调度器会更新时间片并设置 NEED_RESCHED 标志（如需要）
@@ -3607,4 +3625,19 @@ extern "C" fn spurious_interrupt_handler(_stack_frame: &mut InterruptStackFrameV
     // Intentionally no EOI — spurious interrupts must not be acknowledged.
     // Per Intel SDM Vol. 3A Section 10.9, the ISR bit is NOT set for
     // spurious interrupts, so an EOI would clear the wrong bit.
+}
+
+/// Hardware PMU counter overflow interrupt handler (vector 0xF9).
+extern "C" fn pmu_overflow_handler(stack_frame: &mut InterruptStackFrameValue) {
+    clac_if_smap();
+    if crate::pmu::acknowledge_pmu_overflow() {
+        let rip = stack_frame.instruction_pointer.as_u64();
+        let pid = current_pid().unwrap_or(0) as u64;
+        let ts = kernel_core::time::monotonic_ns();
+        let cpu = cpu_local::current_cpu_id() as u32;
+        kernel_core::syscall::perf_on_pmu_overflow_sample(ts, pid, rip, cpu);
+    }
+    unsafe {
+        apic::lapic_eoi();
+    }
 }

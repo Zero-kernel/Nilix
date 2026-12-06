@@ -9,6 +9,7 @@ use super::*;
 /// Seccomp operation modes
 pub(super) const SECCOMP_SET_MODE_STRICT: u32 = 0;
 pub(super) const SECCOMP_SET_MODE_FILTER: u32 = 1;
+pub(super) const SECCOMP_GET_ACTION_AVAIL: u32 = 2;
 
 /// Seccomp mode return values for prctl(PR_GET_SECCOMP)
 pub(super) const SECCOMP_MODE_DISABLED: usize = 0;
@@ -16,6 +17,8 @@ pub(super) const SECCOMP_MODE_STRICT: usize = 1;
 pub(super) const SECCOMP_MODE_FILTER: usize = 2;
 
 /// prctl option codes (Linux x86_64 ABI)
+pub(super) const PR_GET_DUMPABLE: i32 = 3;
+pub(super) const PR_SET_DUMPABLE: i32 = 4;
 pub(super) const PR_SET_NAME: i32 = 15;
 pub(super) const PR_GET_NAME: i32 = 16;
 pub(super) const PR_GET_SECCOMP: i32 = 21;
@@ -316,6 +319,9 @@ pub(super) const SO_SNDBUF: i32 = 7;
 pub(super) const SO_RCVBUF: i32 = 8;
 pub(super) const SO_KEEPALIVE: i32 = 9;
 pub(super) const SO_REUSEPORT: i32 = 15;
+pub(super) const SO_ATTACH_FILTER: i32 = 26;
+pub(super) const SO_DETACH_BPF: i32 = 27;
+pub(super) const SO_ATTACH_BPF: i32 = 50;
 pub(super) const SO_PASSCRED: i32 = 16;
 pub(super) const SO_PEERCRED: i32 = 17;
 pub(super) const SO_RCVTIMEO: i32 = 20;

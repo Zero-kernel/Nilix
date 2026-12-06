@@ -29,6 +29,14 @@ use cap::{CapId, CapRights};
 
 use crate::{FileCtx, IpcCtx, NetControlCtx, NetCtx, OpenFlags, ProcessCtx, SignalCtx, SyscallCtx};
 
+/// Linux `LSM_ATTR_*` attribute selectors (shared across `lsm` and `kernel_core`).
+pub const LSM_ATTR_CURRENT: u32 = 100;
+pub const LSM_ATTR_EXEC: u32 = 101;
+pub const LSM_ATTR_FSCREATE: u32 = 102;
+pub const LSM_ATTR_KEYCREATE: u32 = 103;
+pub const LSM_ATTR_PREV: u32 = 104;
+pub const LSM_ATTR_SOCKCREATE: u32 = 105;
+
 // ============================================================================
 // LSM Result and Error Types
 // ============================================================================
@@ -166,6 +174,18 @@ pub trait LsmPolicy: Send + Sync {
 
     /// Called when a process modifies capabilities.
     fn task_cap_modify(&self, task: &ProcessCtx, cap_id: CapId, op: u32) -> LsmResult {
+        Ok(())
+    }
+
+    /// Called when a task updates one of its own LSM security attributes via
+    /// `lsm_set_self_attr(460)`.
+    fn task_set_self_attr(
+        &self,
+        task: &ProcessCtx,
+        attr: u32,
+        lsm_id: u64,
+        value: &[u8],
+    ) -> LsmResult {
         Ok(())
     }
 
@@ -638,6 +658,16 @@ impl LsmPolicy for DenyAllPolicy {
         Err(LsmError::Denied)
     }
 
+    fn task_set_self_attr(
+        &self,
+        _task: &ProcessCtx,
+        _attr: u32,
+        _lsm_id: u64,
+        _value: &[u8],
+    ) -> LsmResult {
+        Err(LsmError::Denied)
+    }
+
     // VFS hooks
     fn file_lookup(&self, _task: &ProcessCtx, _parent_inode: u64, _name_hash: u64) -> LsmResult {
         Err(LsmError::Denied)
@@ -991,6 +1021,27 @@ impl LsmPolicy for SecureBaselinePolicy {
         } else {
             Ok(())
         }
+    }
+
+    fn task_set_self_attr(
+        &self,
+        task: &ProcessCtx,
+        attr: u32,
+        _lsm_id: u64,
+        value: &[u8],
+    ) -> LsmResult {
+        if attr == LSM_ATTR_PREV {
+            return Err(LsmError::Denied);
+        }
+        // Prevent non-host-root tasks from resetting their active or post-exec
+        // security label back to "unconfined".
+        if matches!(attr, LSM_ATTR_CURRENT | LSM_ATTR_EXEC)
+            && task.euid != 0
+            && value == b"unconfined"
+        {
+            return Err(LsmError::Denied);
+        }
+        Ok(())
     }
 
     // kpatch_load / kpatch_enable / kpatch_disable / kpatch_unload:

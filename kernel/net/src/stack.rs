@@ -554,6 +554,16 @@ pub fn process_frame(
         crate::route::IFINDEX_ETH0
     };
 
+    // XDP ingress hook (runs at earliest L2 RX point before MAC/AF_PACKET/IP).
+    if let Some(hooks) = crate::socket::bpf_net_hooks() {
+        if hooks.has_active_xdp() {
+            let action = hooks.run_xdp(net_ns_id.0, rx_ifindex, frame);
+            if action == crate::socket::XDP_DROP || action == crate::socket::XDP_ABORTED {
+                return ProcessResult::Handled;
+            }
+        }
+    }
+
     // MAC filtering: accept frames addressed to us, broadcast, IPv6 Ethernet
     // multicast (33:33:xx:xx:xx:xx, RFC 2464 §7), or IPv4 Ethernet multicast
     // (01:00:5e:00:00:00..01:00:5e:7f:ff:ff, RFC 1112 §6.4).
@@ -3799,6 +3809,15 @@ fn deliver_veth_chain_queue(queue: &mut VirtualHopQueue, now_ms: u64) {
                 ETH_HEADER_SIZE + crate::ethernet::ETH_VLAN_TAG_LEN + hop.ip_pkt.len(),
             );
             hop.in_ifindex = vlan_idx;
+        }
+
+        if let Some(hooks) = crate::socket::bpf_net_hooks() {
+            if hooks.has_active_xdp() {
+                let action = hooks.run_xdp(ns_id, hop.in_ifindex, hop.ip_pkt.as_slice());
+                if action == crate::socket::XDP_DROP || action == crate::socket::XDP_ABORTED {
+                    continue;
+                }
+            }
         }
 
         let is_lo_in = hop.in_ifindex == crate::route::IFINDEX_LO;
@@ -8875,6 +8894,7 @@ mod tests {
     #[test]
     fn vlan_8021q_tagging_demux_and_isolation() {
         mm::publish_heap_budgets();
+        let _serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
         // 1. 802.1Q wire build & parse roundtrip.
         let src = EthAddr([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
         let dst = EthAddr([0x02, 0x66, 0x77, 0x88, 0x99, 0xaa]);

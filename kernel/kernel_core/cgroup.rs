@@ -3411,12 +3411,85 @@ pub fn try_lookup_cgroup(id: CgroupId) -> Option<CgroupArc> {
 /// Creates a new child cgroup under the specified parent.
 ///
 /// This is a convenience wrapper around `CgroupNode::new_child()`.
+/// Fixed-size leaf mirror of `(child_cgroup_id, parent_cgroup_id)` pairs so
+/// Level-8 net dataplane hooks (`BPF_CGROUP_INET_INGRESS` / `EGRESS`) can walk
+/// a socket's cgroup ancestor chain WITHOUT ever acquiring Level-5 `CGROUP_REGISTRY`.
+const CGROUP_PARENT_LEAF_CAP: usize = MAX_CGROUPS;
+static CGROUP_PARENT_LEAF: spin::RwLock<[(u64, u64); CGROUP_PARENT_LEAF_CAP]> =
+    spin::RwLock::new([(0, 0); CGROUP_PARENT_LEAF_CAP]);
+
+fn record_cgroup_parent_leaf(child_id: CgroupId, parent_id: CgroupId) {
+    if child_id == 0 {
+        return;
+    }
+    let mut table = CGROUP_PARENT_LEAF.write();
+    for slot in table.iter_mut() {
+        if slot.0 == child_id {
+            slot.1 = parent_id;
+            return;
+        }
+    }
+    for slot in table.iter_mut() {
+        if slot.0 == 0 {
+            *slot = (child_id, parent_id);
+            return;
+        }
+    }
+}
+
+fn remove_cgroup_parent_leaf(child_id: CgroupId) {
+    if child_id == 0 {
+        return;
+    }
+    let mut table = CGROUP_PARENT_LEAF.write();
+    for slot in table.iter_mut() {
+        if slot.0 == child_id {
+            *slot = (0, 0);
+            return;
+        }
+    }
+}
+
+/// Populate `out` with `[cgroup_id, parent, ..., 0]` (up to `MAX_CGROUP_DEPTH + 1` = 9
+/// entries) using strictly the Level-8 leaf mirror (never locks `CGROUP_REGISTRY`).
+pub(crate) fn cgroup_ancestor_chain_leaf(
+    cgroup_id: CgroupId,
+    out: &mut [u64; MAX_CGROUP_DEPTH as usize + 1],
+) -> usize {
+    let mut len = 0usize;
+    out[len] = cgroup_id;
+    len += 1;
+    if cgroup_id == 0 {
+        return len;
+    }
+    let table = CGROUP_PARENT_LEAF.read();
+    let mut cur = cgroup_id;
+    while cur != 0 && len < out.len() {
+        let mut parent = 0u64;
+        for &(cid, pid) in table.iter() {
+            if cid == cur {
+                parent = pid;
+                break;
+            }
+        }
+        out[len] = parent;
+        len += 1;
+        if parent == cur {
+            break;
+        }
+        cur = parent;
+    }
+    len
+}
+
 pub fn create_cgroup(
     parent_id: CgroupId,
     controllers: CgroupControllers,
 ) -> Result<CgroupArc, CgroupError> {
     let parent = lookup_cgroup(parent_id).ok_or(CgroupError::NotFound)?;
-    CgroupNode::new_child(&parent, controllers)
+    let child = CgroupNode::new_child(&parent, controllers)?;
+    record_cgroup_parent_leaf(child.id, parent_id);
+    Ok(child)
 }
 
 /// Delegate management of a cgroup subtree to `uid`.
@@ -3674,6 +3747,7 @@ pub fn delete_cgroup(id: CgroupId) -> Result<(), CgroupError> {
     drop(removed);
     drop(parent);
     drop(node);
+    remove_cgroup_parent_leaf(id);
     Ok(())
 }
 
@@ -8296,18 +8370,29 @@ mod cgroup_limit_tests {
             })
             .expect("set sibling cpu limits");
 
-        // Retry transient `CGROUP_REGISTRY.write()` contention from parallel hosted tests.
+        // Retry transient `CGROUP_REGISTRY.write()` contention from parallel hosted tests
+        // (under contention `effective_cpu_weight_scale` falls back to 100).
         let wait_uncontended = || {
             while try_lookup_cgroup(child.id()).is_none() {
                 thread::yield_now();
             }
         };
+        let wait_weight = |id: CgroupId, expected: u64| {
+            let mut got = 0;
+            for _ in 0..1000 {
+                got = effective_cpu_weight_scale(id);
+                if got == expected {
+                    break;
+                }
+                thread::yield_now();
+            }
+            assert_eq!(got, expected);
+        };
 
         // Hierarchical weight: parent 200 * child 50 / 100 == 100; sibling == 400.
-        wait_uncontended();
-        assert_eq!(effective_cpu_weight_scale(parent.id()), 200);
-        assert_eq!(effective_cpu_weight_scale(child.id()), 100);
-        assert_eq!(effective_cpu_weight_scale(sibling.id()), 400);
+        wait_weight(parent.id(), 200);
+        wait_weight(child.id(), 100);
+        wait_weight(sibling.id(), 400);
 
         // Hierarchical CPU time accounting propagates to parent and root.
         let root_before = root_cgroup().get_stats().cpu_time_ns;

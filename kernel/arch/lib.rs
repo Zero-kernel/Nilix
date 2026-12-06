@@ -33,6 +33,7 @@ pub mod interrupts;
 pub mod invpcid;
 pub mod ipi;
 pub mod msi;
+pub mod pmu;
 pub mod smp;
 pub mod syscall;
 

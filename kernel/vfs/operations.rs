@@ -791,6 +791,18 @@ impl Vfs {
             .expect("boot: sysfs mount failed");
         self.mount_in_namespace(&ns, "/sys/fs/cgroup", CgroupFs::new())
             .expect("boot: cgroupfs mount failed");
+        self.mount_in_namespace(
+            &ns,
+            "/sys/fs/bpf",
+            crate::bpffs::BpfFs::try_new().expect("boot: bpffs allocation failed"),
+        )
+        .expect("boot: bpffs mount failed");
+        self.mount_in_namespace(
+            &ns,
+            "/sys/kernel/tracing",
+            crate::tracefs::TraceFs::try_new().expect("boot: tracefs allocation failed"),
+        )
+        .expect("boot: tracefs mount failed");
         let root = self
             .ensure_namespace_table(&ns)
             .unwrap()
@@ -1818,6 +1830,18 @@ impl Vfs {
                     return Err(SyscallError::EINVAL);
                 }
                 crate::cgroupfs::CgroupFs::try_new().map_err(crate::manager::fs_error_to_syscall)?
+            }
+            "bpf" => {
+                if non_empty_data.is_some() {
+                    return Err(SyscallError::EINVAL);
+                }
+                crate::bpffs::BpfFs::try_new().map_err(crate::manager::fs_error_to_syscall)?
+            }
+            "tracefs" => {
+                if non_empty_data.is_some() {
+                    return Err(SyscallError::EINVAL);
+                }
+                crate::tracefs::TraceFs::try_new().map_err(crate::manager::fs_error_to_syscall)?
             }
             "overlay" => {
                 let opts = non_empty_data.ok_or(SyscallError::EINVAL)?;
@@ -4910,6 +4934,81 @@ impl Vfs {
     }
     pub fn stat_trusted(&self, name: &str) -> Result<Stat, FsError> {
         self.stat_using(name, true, self.trusted_context(&ROOT_MNT_NAMESPACE)?)
+    }
+
+    /// Pin an eBPF object under `path` inside a mounted `bpffs` directory.
+    pub fn bpf_pin_object(
+        &self,
+        path: &str,
+        obj: Arc<dyn core::any::Any + Send + Sync>,
+    ) -> Result<(), FsError> {
+        let context = OperationContext::current_for_path(path)?;
+        let (parent, name, trailing) = self.observe_locks(&context, |locks| {
+            path::resolve_parent_locks(&context, locks, path)
+        })?;
+        if trailing {
+            return Err(FsError::IsDir);
+        }
+        if parent.mount.is_readonly() {
+            return Err(FsError::ReadOnly);
+        }
+        let stat = parent.inode.stat()?;
+        if !context.permits(&stat, false, true, true) {
+            return Err(FsError::PermDenied);
+        }
+        let bpf_dir = parent
+            .inode
+            .as_any()
+            .downcast_ref::<crate::bpffs::BpfDirInode>()
+            .ok_or(FsError::Invalid)?;
+        bpf_dir.pin_object(&name, obj, context.subject.euid, context.subject.egid)
+    }
+
+    /// Retrieve a previously pinned eBPF object from `path` inside `bpffs`.
+    pub fn bpf_get_pinned_object(
+        &self,
+        path: &str,
+        want_write: bool,
+    ) -> Result<Arc<dyn core::any::Any + Send + Sync>, FsError> {
+        let context = OperationContext::current_for_path(path)?;
+        let resolved =
+            self.lookup_using(path, ResolveFlags::empty(), FinalLink::Follow, &context)?;
+        if want_write && resolved.mount.is_readonly() {
+            return Err(FsError::ReadOnly);
+        }
+        let stat = resolved.inode.stat()?;
+        if !context.permits(&stat, true, want_write, false) {
+            return Err(FsError::PermDenied);
+        }
+        let pinned = resolved
+            .inode
+            .as_any()
+            .downcast_ref::<crate::bpffs::BpfPinnedInode>()
+            .ok_or(FsError::Invalid)?;
+        Ok(pinned.pinned_object())
+    }
+
+    /// Resolve a cgroup2 directory FD (`target_fd`) to its `cgroup_id`.
+    pub fn cgroup_id_from_fd(&self, fd: i32) -> Result<u64, FsError> {
+        if fd < 0 {
+            return Err(FsError::BadFd);
+        }
+        let pid = kernel_core::process::current_pid().ok_or(FsError::PermDenied)?;
+        kernel_core::process::with_process_ref(pid, |p| {
+            let proc = p.lock();
+            let desc = proc.get_fd(fd).ok_or(FsError::BadFd)?;
+            let handle = desc
+                .as_any()
+                .downcast_ref::<crate::traits::FileHandle>()
+                .ok_or(FsError::Invalid)?;
+            let cg_dir = handle
+                .inode()
+                .as_any()
+                .downcast_ref::<crate::cgroupfs::CgroupDirInode>()
+                .ok_or(FsError::Invalid)?;
+            Ok(cg_dir.cgroup_id())
+        })
+        .ok_or(FsError::BadFd)?
     }
 
     fn create_using(
@@ -8930,6 +9029,8 @@ impl Vfs {
                                         "overlay" => 0x794c_7630,
                                         "sysfs" => 0x6265_6572,
                                         "cgroup2" => 0x6367_7270,
+                                        "bpf" => crate::bpffs::BPF_FS_MAGIC,
+                                        "tracefs" => 0x7472_6163,
                                         _ => 0x0102_1994,
                                     };
                                     let sb_flags: u32 = if mount.is_readonly() { 1 } else { 0 };
@@ -9121,6 +9222,8 @@ impl Vfs {
                 "overlay" => 0x794c_7630,
                 "sysfs" => 0x6265_6572,
                 "cgroup2" => 0x6367_7270,
+                "bpf" => crate::bpffs::BPF_FS_MAGIC,
+                "tracefs" => 0x7472_6163,
                 _ => 0x0102_1994,
             };
             let sb_flags: u32 = if mount.is_readonly() { 1 } else { 0 };

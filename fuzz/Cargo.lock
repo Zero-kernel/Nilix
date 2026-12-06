@@ -1196,6 +1196,7 @@ dependencies = [
  "mm",
  "security",
  "spin",
+ "trace",
 ]
 
 [[package]]

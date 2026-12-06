@@ -67,7 +67,8 @@ pub mod policy;
 
 pub use policy::{
     run_secure_baseline_self_test, DenyAllPolicy, LsmError, LsmPolicy, LsmResult, PermissivePolicy,
-    SecureBaselinePolicy, SECURE_BASELINE,
+    SecureBaselinePolicy, LSM_ATTR_CURRENT, LSM_ATTR_EXEC, LSM_ATTR_FSCREATE, LSM_ATTR_KEYCREATE,
+    LSM_ATTR_PREV, LSM_ATTR_SOCKCREATE, SECURE_BASELINE,
 };
 #[cfg(feature = "syscall_test")]
 pub use policy::{SyscallTestPolicy, SYSCALL_TEST_POLICY};
@@ -1298,6 +1299,30 @@ pub fn hook_task_prctl(task: &ProcessCtx, option: i32, arg2: u64) -> LsmResult {
     #[cfg(not(feature = "lsm"))]
     {
         let _ = (task, option, arg2);
+        Ok(())
+    }
+}
+
+/// Hook: `lsm_set_self_attr(460)` attribute update mediation.
+#[inline]
+pub fn hook_task_set_self_attr(
+    task: &ProcessCtx,
+    attr: u32,
+    lsm_id: u64,
+    value: &[u8],
+) -> LsmResult {
+    #[cfg(feature = "lsm")]
+    {
+        let res = policy().task_set_self_attr(task, attr, lsm_id, value);
+        if let Err(ref err) = res {
+            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            emit_denial_audit(subject, AuditObject::None, "task_set_self_attr", err);
+        }
+        res
+    }
+    #[cfg(not(feature = "lsm"))]
+    {
+        let _ = (task, attr, lsm_id, value);
         Ok(())
     }
 }

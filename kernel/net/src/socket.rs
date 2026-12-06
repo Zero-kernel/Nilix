@@ -448,6 +448,60 @@ fn cgroup_port_hooks() -> Option<&'static dyn CgroupPortHooks> {
 }
 
 // ============================================================================
+// eBPF Socket Filter, XDP, and Cgroup INET Hooks (net <-> kernel_core)
+// ============================================================================
+
+/// Packet metadata passed to an attached socket eBPF filter (`SO_ATTACH_BPF` / `SO_ATTACH_FILTER`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BpfPktMeta {
+    pub pkt_type: u32,
+    pub protocol: u32,
+    pub ifindex: u32,
+}
+
+/// Verified/JIT-compiled eBPF socket filter trait implemented in `kernel_core`.
+pub trait SocketBpfFilter: Send + Sync {
+    /// Returns `0` to drop the packet, or `> 0` to keep `min(ret, pkt.len())` bytes.
+    fn filter_packet(&self, pkt: &[u8], meta: &BpfPktMeta) -> usize;
+}
+
+/// Linux XDP return actions (`enum xdp_action`).
+pub const XDP_ABORTED: u32 = 0;
+pub const XDP_DROP: u32 = 1;
+pub const XDP_PASS: u32 = 2;
+pub const XDP_TX: u32 = 3;
+pub const XDP_REDIRECT: u32 = 4;
+
+/// Registered dataplane hooks for XDP and cgroup INET eBPF programs.
+///
+/// All methods MUST be safe to call under Level-8 net locks (never acquiring Level-5
+/// `Process` or `CGROUP_REGISTRY` locks).
+pub trait BpfNetHooks: Send + Sync {
+    /// Fast-path check: true iff at least one XDP program is currently attached.
+    fn has_active_xdp(&self) -> bool;
+    /// Run XDP program attached to `(net_ns_id, ifindex)` on ingress frame.
+    fn run_xdp(&self, net_ns_id: u64, ifindex: u32, frame: &[u8]) -> u32;
+    /// Fast-path check: true iff at least one cgroup INET eBPF program is attached.
+    fn has_active_cgroup_inet(&self) -> bool;
+    /// Run cgroup INET ingress filter(s) for `cgroup_id` (and ancestors). Returns `true` to allow.
+    fn run_cgroup_inet_ingress(&self, cgroup_id: u64, pkt: &[u8], family: u8, proto: u8) -> bool;
+    /// Run cgroup INET egress filter(s) for `cgroup_id` (and ancestors). Returns `true` to allow.
+    fn run_cgroup_inet_egress(&self, cgroup_id: u64, pkt: &[u8], family: u8, proto: u8) -> bool;
+}
+
+static BPF_NET_HOOKS: spin::Once<&'static dyn BpfNetHooks> = spin::Once::new();
+
+/// Register the eBPF dataplane hooks (called once during `kernel_core` init).
+pub fn register_bpf_net_hooks(hooks: &'static dyn BpfNetHooks) {
+    BPF_NET_HOOKS.call_once(|| hooks);
+}
+
+#[inline]
+pub fn bpf_net_hooks() -> Option<&'static dyn BpfNetHooks> {
+    BPF_NET_HOOKS.get().copied()
+}
+
+// ============================================================================
 // Device ownership verification hook
 // ============================================================================
 //
@@ -1998,6 +2052,13 @@ pub struct SocketState {
     /// Joined IPv4 multicast groups `(group, ifindex)` owned by this socket.
     /// Allocates 0 heap bytes unless `IP_ADD_MEMBERSHIP` is invoked.
     multicast_groups: Mutex<AdmittedVec<(Ipv4Addr, u32)>>,
+    /// Creator's cgroup ID captured at socket creation (used by `BPF_CGROUP_INET_*`
+    /// hooks without acquiring Level-5 `CGROUP_REGISTRY` inside Level-8 net paths).
+    pub cgroup_id: u64,
+    /// Fast-path indicator for whether a `SO_ATTACH_BPF` / `SO_ATTACH_FILTER` program is installed.
+    has_bpf_filter: AtomicBool,
+    /// Optional attached eBPF/cBPF socket packet filter.
+    bpf_filter: Mutex<Option<Arc<dyn SocketBpfFilter>>>,
 }
 
 impl core::fmt::Debug for SocketState {
@@ -2023,6 +2084,9 @@ impl SocketState {
         net_ns_id: NamespaceId,
     ) -> Result<SocketArc, SocketError> {
         let owner_generation = next_nonzero_generation(&NEXT_SOCKET_OWNER_GENERATION)?;
+        let creator_cgroup_id = cgroup_port_hooks()
+            .and_then(|h| h.current_cgroup_id())
+            .unwrap_or(0);
         try_new_socket_arc(SocketState {
             id,
             owner_generation,
@@ -2067,7 +2131,53 @@ impl SocketState {
             opt_multicast_loop: AtomicBool::new(true),
             opt_multicast_if: AtomicU32::new(0),
             multicast_groups: Mutex::new(AdmittedVec::new(HeapClass::SocketObject)),
+            cgroup_id: creator_cgroup_id,
+            has_bpf_filter: AtomicBool::new(false),
+            bpf_filter: Mutex::new(None),
         })
+    }
+
+    /// Install a `SO_ATTACH_BPF` / `SO_ATTACH_FILTER` packet filter on this socket.
+    pub fn set_bpf_filter(&self, filter: Arc<dyn SocketBpfFilter>) {
+        // Drop any displaced filter strictly outside `self.bpf_filter.lock()` because
+        // `KernelJitExecRegion::drop` acquires kernel PT lock + cross-CPU TLB shootdown.
+        let old = {
+            let mut guard = self.bpf_filter.lock();
+            let prev = guard.replace(filter);
+            self.has_bpf_filter.store(true, Ordering::Release);
+            prev
+        };
+        drop(old);
+    }
+
+    /// Detach any installed socket BPF filter. Returns `true` if one was attached.
+    pub fn detach_bpf_filter(&self) -> bool {
+        let old = {
+            let mut guard = self.bpf_filter.lock();
+            let prev = guard.take();
+            self.has_bpf_filter.store(false, Ordering::Release);
+            prev
+        };
+        let had = old.is_some();
+        drop(old);
+        had
+    }
+
+    /// Fast-path check: true if a socket BPF filter is currently installed.
+    #[inline]
+    pub fn has_bpf_filter(&self) -> bool {
+        self.has_bpf_filter.load(Ordering::Acquire)
+    }
+
+    /// Evaluate the attached socket BPF filter against `pkt`.
+    /// Returns `None` if no filter is attached, or `Some(verdict_bytes)`.
+    #[inline]
+    pub fn eval_bpf_filter(&self, pkt: &[u8], meta: &BpfPktMeta) -> Option<usize> {
+        if !self.has_bpf_filter.load(Ordering::Acquire) {
+            return None;
+        }
+        let filter = self.bpf_filter.lock().clone()?;
+        Some(filter.filter_packet(pkt, meta))
     }
 
     /// `IPV6_V6ONLY` option (`false` = dual-stack, `true` = IPv6-only).
@@ -8630,6 +8740,9 @@ impl SocketTable {
         else {
             return Ok(None);
         };
+        if bpf_net_hooks().is_some_and(|h| h.has_active_cgroup_inet()) || peer.has_bpf_filter() {
+            return Ok(None);
+        }
         // Avoid self-deadlock on TCP simultaneous self-connect; fall back.
         if peer.id == sock.id || peer.is_closed() {
             return Ok(None);
@@ -9506,10 +9619,34 @@ impl SocketTable {
             }
         }
 
+        if let Some(hooks) = bpf_net_hooks() {
+            if hooks.has_active_cgroup_inet()
+                && !hooks.run_cgroup_inet_ingress(sock.cgroup_id, data, 2, 17)
+            {
+                sock.rx_dropped.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+        let mut delivered = data;
+        if let Some(keep) = sock.eval_bpf_filter(
+            delivered,
+            &BpfPktMeta {
+                pkt_type: 0,
+                protocol: crate::ethernet::ETHERTYPE_IPV4 as u32,
+                ifindex: 0,
+            },
+        ) {
+            if keep == 0 {
+                sock.rx_dropped.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            delivered = &delivered[..keep.min(delivered.len())];
+        }
+
         // Removed pre-allocation of data.to_vec() before cap checks.
         // enqueue_rx now performs queue depth and global byte cap checks BEFORE
         // allocating/copying the attacker-controlled payload.
-        let _ = sock.enqueue_rx(src_ip, src_port, data, now_ticks);
+        let _ = sock.enqueue_rx(src_ip, src_port, delivered, now_ticks);
     }
 
     /// Deliver an inbound IPv4 multicast UDP datagram to ALL sockets in
@@ -10739,7 +10876,28 @@ impl SocketTable {
         let sock =
             match self.lookup_tcp_conn(net_ns_id, dst_ip, header.dst_port, src_ip, header.src_port)
             {
-                Some(s) => s,
+                Some(s) => {
+                    if let Some(hooks) = bpf_net_hooks() {
+                        if hooks.has_active_cgroup_inet()
+                            && !hooks.run_cgroup_inet_ingress(s.cgroup_id, payload, 2, 6)
+                        {
+                            return None;
+                        }
+                    }
+                    if !payload.is_empty()
+                        && s.eval_bpf_filter(
+                            payload,
+                            &BpfPktMeta {
+                                pkt_type: 0,
+                                protocol: crate::ethernet::ETHERTYPE_IPV4 as u32,
+                                ifindex: 0,
+                            },
+                        ) == Some(0)
+                    {
+                        return None;
+                    }
+                    s
+                }
                 None => {
                     // Passive open handling for inbound SYN
                     let is_syn = header.flags & TCP_FLAG_SYN != 0;
@@ -16410,7 +16568,30 @@ impl SocketTable {
         let Some(sock) = matched[idx].take() else {
             return false;
         };
-        sock.enqueue_datagram_v6(src_ip6, src_port, payload, now_ticks)
+        if let Some(hooks) = bpf_net_hooks() {
+            if hooks.has_active_cgroup_inet()
+                && !hooks.run_cgroup_inet_ingress(sock.cgroup_id, payload, 10, 17)
+            {
+                sock.rx_dropped.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+        }
+        let mut delivered = payload;
+        if let Some(keep) = sock.eval_bpf_filter(
+            delivered,
+            &BpfPktMeta {
+                pkt_type: 0,
+                protocol: crate::ethernet::ETHERTYPE_IPV6 as u32,
+                ifindex: 0,
+            },
+        ) {
+            if keep == 0 {
+                sock.rx_dropped.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+            delivered = &delivered[..keep.min(delivered.len())];
+        }
+        sock.enqueue_datagram_v6(src_ip6, src_port, delivered, now_ticks)
     }
 
     /// Send a UDP datagram over IPv6 loopback (`::1` / local IPv6) with
@@ -16434,6 +16615,13 @@ impl SocketTable {
         ctx.remote_port = dst_port;
         ctx.cap = Some(cap_id);
         hook_net_send(current, &ctx, payload.len()).map_err(|_| SocketError::PermissionDenied)?;
+        if let Some(hooks) = bpf_net_hooks() {
+            if hooks.has_active_cgroup_inet()
+                && !hooks.run_cgroup_inet_egress(sock.cgroup_id, payload, 10, 17)
+            {
+                return Err(SocketError::PermissionDenied);
+            }
+        }
 
         let (src_ip6, src_port) = {
             let meta = sock.meta_snapshot();
@@ -16642,6 +16830,25 @@ impl SocketTable {
         };
 
         if let Some(sock) = existing {
+            if let Some(hooks) = bpf_net_hooks() {
+                if hooks.has_active_cgroup_inet()
+                    && !hooks.run_cgroup_inet_ingress(sock.cgroup_id, payload, 10, 6)
+                {
+                    return None;
+                }
+            }
+            if !payload.is_empty()
+                && sock.eval_bpf_filter(
+                    payload,
+                    &BpfPktMeta {
+                        pkt_type: 0,
+                        protocol: crate::ethernet::ETHERTYPE_IPV6 as u32,
+                        ifindex: 0,
+                    },
+                ) == Some(0)
+            {
+                return None;
+            }
             if (header.flags & TCP_FLAG_RST) != 0 {
                 let was_syn_sent = sock.tcp_state() == Some(TcpState::SynSent);
                 if let Some(ref mut tcp_st) = *sock.tcp.lock() {

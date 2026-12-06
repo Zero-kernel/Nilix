@@ -483,7 +483,7 @@ impl FileSystem for CgroupFs {
 // ============================================================================
 
 /// Directory inode representing a cgroup
-struct CgroupDirInode {
+pub(crate) struct CgroupDirInode {
     fs_id: u64,
     ino: u64,
     cgroup_id: CgroupId,
@@ -491,6 +491,10 @@ struct CgroupDirInode {
 }
 
 impl CgroupDirInode {
+    #[inline]
+    pub(crate) fn cgroup_id(&self) -> CgroupId {
+        self.cgroup_id
+    }
     /// Look up a child by name (control file or child cgroup directory)
     fn lookup_child(&self, fs_id: u64, name: &str) -> Result<Arc<dyn Inode>, FsError> {
         // First, check if it's a control file

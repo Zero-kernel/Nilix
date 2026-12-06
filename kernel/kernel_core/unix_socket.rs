@@ -685,6 +685,8 @@ pub struct UnixSocketState {
     rx_wait: net::WaitQueue,
     tx_wait: net::WaitQueue,
     accept_wait: net::WaitQueue,
+    has_bpf_filter: AtomicBool,
+    bpf_filter: Mutex<Option<Arc<dyn net::SocketBpfFilter>>>,
     inner: Mutex<UnixInner>,
     /// Heap charge covering this `Arc<UnixSocketState>` allocation.
     _arc_charge: HeapCharge,
@@ -724,10 +726,52 @@ impl UnixSocketState {
             rx_wait: net::WaitQueue::new(HeapClass::SocketObject),
             tx_wait: net::WaitQueue::new(HeapClass::SocketObject),
             accept_wait: net::WaitQueue::new(HeapClass::SocketObject),
+            has_bpf_filter: AtomicBool::new(false),
+            bpf_filter: Mutex::new(None),
             inner: Mutex::new(UnixInner::new()),
             _arc_charge: charge,
         })
         .map_err(|_| SyscallError::ENOMEM)
+    }
+
+    #[inline]
+    pub fn set_bpf_filter(&self, filter: Arc<dyn net::SocketBpfFilter>) {
+        // Drop any displaced filter strictly outside `self.bpf_filter.lock()` because
+        // `KernelJitExecRegion::drop` acquires kernel PT lock + cross-CPU TLB shootdown.
+        let old = {
+            let mut guard = self.bpf_filter.lock();
+            let prev = guard.replace(filter);
+            self.has_bpf_filter.store(true, Ordering::Release);
+            prev
+        };
+        drop(old);
+    }
+
+    #[inline]
+    pub fn detach_bpf_filter(&self) -> bool {
+        let old = {
+            let mut guard = self.bpf_filter.lock();
+            let prev = guard.take();
+            self.has_bpf_filter.store(false, Ordering::Release);
+            prev
+        };
+        let had = old.is_some();
+        drop(old);
+        had
+    }
+
+    #[inline]
+    pub fn has_bpf_filter(&self) -> bool {
+        self.has_bpf_filter.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn eval_bpf_filter(&self, pkt: &[u8]) -> Option<usize> {
+        if !self.has_bpf_filter.load(Ordering::Acquire) {
+            return None;
+        }
+        let filter = self.bpf_filter.lock().clone()?;
+        Some(filter.filter_packet(pkt, &net::BpfPktMeta::default()))
     }
 
     #[inline]
@@ -1993,10 +2037,20 @@ pub fn send_unix_message(
     };
 
     let has_rights = !rights.is_empty();
+    let original_payload_len = data.len();
+    let mut data = data;
+    if let Some(keep) = target.eval_bpf_filter(data.as_slice()) {
+        if keep == 0 {
+            return Ok(original_payload_len);
+        }
+        while data.len() > keep {
+            let _ = data.pop();
+        }
+    }
     let payload_len = data.len();
     // Zero-length stream write with no rights is a POSIX no-op (after state check).
     if sender.ty == UnixSockType::Stream && payload_len == 0 && !has_rights {
-        return Ok(0);
+        return Ok(original_payload_len);
     }
 
     let mut pending_msg = Some(UnixMessage {
@@ -2172,6 +2226,13 @@ where
 {
     if sender.ty != UnixSockType::Stream {
         return Ok(None);
+    }
+    if let Some(peer_w) = sender.fast_peer.get() {
+        if let Some(peer) = peer_w.upgrade() {
+            if peer.has_bpf_filter() {
+                return Ok(None);
+            }
+        }
     }
     if len > UNIX_MAX_MSG_BYTES {
         return Err(SyscallError::EMSGSIZE);
@@ -2646,7 +2707,7 @@ where
     let Some(target) = sender.fast_peer.get().and_then(|w| w.upgrade()) else {
         return Err(SyscallError::EPIPE);
     };
-    if target.ty != UnixSockType::Dgram {
+    if target.ty != UnixSockType::Dgram || target.has_bpf_filter() {
         return Ok(None);
     }
 

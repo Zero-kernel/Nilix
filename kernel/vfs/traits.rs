@@ -236,7 +236,9 @@ pub trait FileSystem: Send + Sync {
             "devpts" => 0x0000_1cd1_i64,          // DEVPTS_SUPER_MAGIC
             "proc" => 0x9fa0_i64,                 // PROC_SUPER_MAGIC
             "sysfs" => crate::sysfs::SYSFS_MAGIC as i64,
-            "cgroup2" => 0x6367_7270_i64,  // CGROUP2_SUPER_MAGIC
+            "cgroup2" => 0x6367_7270_i64, // CGROUP2_SUPER_MAGIC
+            "bpf" => crate::bpffs::BPF_FS_MAGIC as i64,
+            "tracefs" => 0x7472_6163_i64,  // TRACEFS_MAGIC
             "ext2" | "ext4" => 0xef53_i64, // EXT2/EXT4_SUPER_MAGIC
             "vfat" | "fat32" | "msdos" => crate::fat32::MSDOS_SUPER_MAGIC,
             "fuse" | "fuseblk" => crate::fuse::FUSE_SUPER_MAGIC,

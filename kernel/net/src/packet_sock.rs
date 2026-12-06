@@ -120,6 +120,7 @@ struct PacketSocketEntry {
     /// awaiting userspace copy-out commit (protects rollback capacity & bounds).
     in_flight_reads: usize,
     in_flight_bytes: usize,
+    bpf_filter: Option<alloc::sync::Arc<dyn crate::socket::SocketBpfFilter>>,
 }
 
 struct PacketSockRegistry {
@@ -186,6 +187,7 @@ pub fn create_packet_socket(
         rx_queued_bytes: 0,
         in_flight_reads: 0,
         in_flight_bytes: 0,
+        bpf_filter: None,
     };
     reg.sockets
         .try_insert(id, entry)
@@ -223,6 +225,12 @@ pub fn packet_sock_drain_ns(ns_id: u64) {
     loop {
         let mut wake_ids = [0u64; 32];
         let mut wake_len = 0usize;
+        // Extract attached BPF filters under lock and drop them strictly AFTER releasing
+        // `PACKET_SOCK_REGISTRY.write()` so `KernelJitExecRegion::drop` never acquires
+        // Level-2 page-table locks / TLB shootdown under Level-8 network locks.
+        let mut dropped_filters: [Option<alloc::sync::Arc<dyn crate::socket::SocketBpfFilter>>;
+            32] = [const { None }; 32];
+        let mut dropped_len = 0usize;
         {
             let mut reg = PACKET_SOCK_REGISTRY.write();
             for (&id, entry) in reg.sockets.iter() {
@@ -235,7 +243,13 @@ pub fn packet_sock_drain_ns(ns_id: u64) {
                 }
             }
             for &id in &wake_ids[..wake_len] {
-                if let Some(entry) = reg.sockets.remove(&id) {
+                if let Some(mut entry) = reg.sockets.remove(&id) {
+                    if let Some(filter) = entry.bpf_filter.take() {
+                        if dropped_len < dropped_filters.len() {
+                            dropped_filters[dropped_len] = Some(filter);
+                            dropped_len += 1;
+                        }
+                    }
                     match entry.kind {
                         PacketSockKind::PacketRaw | PacketSockKind::PacketDgram => {
                             ACTIVE_PACKET_SOCKS.fetch_sub(1, Ordering::Release);
@@ -247,6 +261,7 @@ pub fn packet_sock_drain_ns(ns_id: u64) {
                 }
             }
         }
+        drop(dropped_filters);
         if wake_len == 0 {
             break;
         }
@@ -464,6 +479,29 @@ pub fn has_active_raw_ipv4_sockets() -> bool {
     ACTIVE_RAW_IPV4_SOCKS.load(Ordering::Acquire) != 0
 }
 
+/// Attach or detach a `SO_ATTACH_BPF` / `SO_ATTACH_FILTER` / `SO_DETACH_BPF`
+/// packet filter on an `AF_PACKET` or `AF_INET` `SOCK_RAW` socket.
+pub fn set_packet_socket_bpf_filter(
+    sock_id: u64,
+    filter: Option<alloc::sync::Arc<dyn crate::socket::SocketBpfFilter>>,
+) -> Result<(), PacketSockError> {
+    // Drop any displaced BPF filter strictly outside `PACKET_SOCK_REGISTRY.write()`
+    // so `KernelJitExecRegion::drop` never runs PT lock / TLB shootdown under L8 locks.
+    let old = {
+        let mut reg = PACKET_SOCK_REGISTRY.write();
+        let entry = reg
+            .sockets
+            .get_mut(&sock_id)
+            .ok_or(PacketSockError::NotFound)?;
+        if filter.is_none() && entry.bpf_filter.is_none() {
+            return Err(PacketSockError::NotFound);
+        }
+        core::mem::replace(&mut entry.bpf_filter, filter)
+    };
+    drop(old);
+    Ok(())
+}
+
 /// Tap an L2 Ethernet frame for matching `AF_PACKET` sockets in `net_ns_id`.
 ///
 /// Zero-cost when no `AF_PACKET` sockets exist; slow path is `#[inline(never)]`
@@ -486,18 +524,22 @@ fn tap_packet_frame_slow(net_ns_id: u64, ifindex: u32, hatype: u16, pkttype: u8,
     let ethertype_host = u16::from_be_bytes([frame[12], frame[13]]);
     let protocol_be = u16::from_ne_bytes([frame[12], frame[13]]);
 
-    let mut wake_ids = [0u64; MAX_PACKET_SOCKETS];
-    let mut wake_len = 0usize;
-
+    // Phase 1: Snapshot candidate sockets + BPF filters under read lock, then release
+    // `PACKET_SOCK_REGISTRY` BEFORE executing eBPF programs or allocating payloads.
+    let mut candidates: AdmittedVec<(
+        u64,
+        bool,
+        Option<alloc::sync::Arc<dyn crate::socket::SocketBpfFilter>>,
+    )> = AdmittedVec::new(HeapClass::SocketObject);
     {
-        let mut reg = PACKET_SOCK_REGISTRY.write();
-        for (&id, entry) in reg.sockets.iter_mut() {
+        let reg = PACKET_SOCK_REGISTRY.read();
+        for (&id, entry) in reg.sockets.iter() {
             if entry.net_ns_id != net_ns_id {
                 continue;
             }
-            let slice = match entry.kind {
-                PacketSockKind::PacketRaw => frame,
-                PacketSockKind::PacketDgram => &frame[ETH_HEADER_SIZE..],
+            let is_raw = match entry.kind {
+                PacketSockKind::PacketRaw => true,
+                PacketSockKind::PacketDgram => false,
                 PacketSockKind::InetRaw { .. } => continue,
             };
             if entry.bound_ifindex != 0 && entry.bound_ifindex != ifindex {
@@ -508,36 +550,80 @@ fn tap_packet_frame_slow(net_ns_id: u64, ifindex: u32, hatype: u16, pkttype: u8,
             {
                 continue;
             }
+            if candidates
+                .try_push((id, is_raw, entry.bpf_filter.clone()))
+                .is_err()
+            {
+                break;
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return;
+    }
+
+    // Phase 2: Evaluate filters and stage payloads strictly outside `PACKET_SOCK_REGISTRY`.
+    let bpf_meta = crate::socket::BpfPktMeta {
+        pkt_type: pkttype as u32,
+        protocol: ethertype_host as u32,
+        ifindex,
+    };
+    let mut staged: AdmittedVec<(u64, QueuedPacket)> = AdmittedVec::new(HeapClass::SocketObject);
+    for (id, is_raw, filter_opt) in candidates.as_slice() {
+        let mut slice = if *is_raw {
+            frame
+        } else {
+            &frame[ETH_HEADER_SIZE..]
+        };
+        if let Some(ref filter) = filter_opt {
+            let keep = filter.filter_packet(slice, &bpf_meta);
+            if keep == 0 {
+                continue;
+            }
+            slice = &slice[..keep.min(slice.len())];
+        }
+        let mut payload = AdmittedVec::new(HeapClass::SocketPayload);
+        if payload.try_reserve_exact(slice.len()).is_err()
+            || payload.try_extend_from_slice(slice).is_err()
+        {
+            continue;
+        }
+        let meta = CapturedMeta {
+            protocol_be,
+            ifindex,
+            hatype,
+            pkttype,
+            src_mac,
+            src_ipv4: Ipv4Addr::UNSPECIFIED,
+        };
+        let _ = staged.try_push((*id, QueuedPacket { meta, payload }));
+    }
+    drop(candidates);
+    if staged.is_empty() {
+        return;
+    }
+
+    // Phase 3: Enqueue surviving staged packets under write lock.
+    let mut wake_ids = [0u64; MAX_PACKET_SOCKETS];
+    let mut wake_len = 0usize;
+    {
+        let mut reg = PACKET_SOCK_REGISTRY.write();
+        while let Some((id, pkt)) = staged.pop() {
+            let Some(entry) = reg.sockets.get_mut(&id) else {
+                continue;
+            };
+            let pkt_len = pkt.payload.len();
             if entry.rx_queue.len().saturating_add(entry.in_flight_reads) >= MAX_PACKET_RX_FRAMES
                 || entry
                     .rx_queued_bytes
                     .saturating_add(entry.in_flight_bytes)
-                    .saturating_add(slice.len())
+                    .saturating_add(pkt_len)
                     > MAX_PACKET_RX_BYTES
             {
                 continue;
             }
-
-            let mut payload = AdmittedVec::new(HeapClass::SocketPayload);
-            if payload.try_reserve_exact(slice.len()).is_err()
-                || payload.try_extend_from_slice(slice).is_err()
-            {
-                continue;
-            }
-            let meta = CapturedMeta {
-                protocol_be,
-                ifindex,
-                hatype,
-                pkttype,
-                src_mac,
-                src_ipv4: Ipv4Addr::UNSPECIFIED,
-            };
-            if entry
-                .rx_queue
-                .try_push_back(QueuedPacket { meta, payload })
-                .is_ok()
-            {
-                entry.rx_queued_bytes = entry.rx_queued_bytes.saturating_add(slice.len());
+            if entry.rx_queue.try_push_back(pkt).is_ok() {
+                entry.rx_queued_bytes = entry.rx_queued_bytes.saturating_add(pkt_len);
                 if wake_len < wake_ids.len() {
                     wake_ids[wake_len] = id;
                     wake_len += 1;
@@ -588,12 +674,14 @@ fn tap_packet_ipv4_slow(
     let ethertype_host = crate::ethernet::ETHERTYPE_IPV4;
     let protocol_be = ethertype_host.to_be();
 
-    let mut wake_ids = [0u64; MAX_PACKET_SOCKETS];
-    let mut wake_len = 0usize;
-
+    let mut candidates: AdmittedVec<(
+        u64,
+        bool,
+        Option<alloc::sync::Arc<dyn crate::socket::SocketBpfFilter>>,
+    )> = AdmittedVec::new(HeapClass::SocketObject);
     {
-        let mut reg = PACKET_SOCK_REGISTRY.write();
-        for (&id, entry) in reg.sockets.iter_mut() {
+        let reg = PACKET_SOCK_REGISTRY.read();
+        for (&id, entry) in reg.sockets.iter() {
             if entry.net_ns_id != net_ns_id {
                 continue;
             }
@@ -610,47 +698,88 @@ fn tap_packet_ipv4_slow(
             {
                 continue;
             }
-            let total_len = ip_pkt.len() + if include_l2 { ETH_HEADER_SIZE } else { 0 };
+            if candidates
+                .try_push((id, include_l2, entry.bpf_filter.clone()))
+                .is_err()
+            {
+                break;
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return;
+    }
+
+    let bpf_meta = crate::socket::BpfPktMeta {
+        pkt_type: pkttype as u32,
+        protocol: ethertype_host as u32,
+        ifindex,
+    };
+    let mut l2_hdr = [0u8; ETH_HEADER_SIZE];
+    l2_hdr[0..6].copy_from_slice(&dst_mac.0);
+    l2_hdr[6..12].copy_from_slice(&src_mac.0);
+    l2_hdr[12..14].copy_from_slice(&ethertype_host.to_be_bytes());
+
+    let mut staged: AdmittedVec<(u64, QueuedPacket)> = AdmittedVec::new(HeapClass::SocketObject);
+    for (id, include_l2, filter_opt) in candidates.as_slice() {
+        let full_len = ip_pkt.len() + if *include_l2 { ETH_HEADER_SIZE } else { 0 };
+        let mut payload = AdmittedVec::new(HeapClass::SocketPayload);
+        if payload.try_reserve_exact(full_len).is_err() {
+            continue;
+        }
+        if *include_l2 && payload.try_extend_from_slice(&l2_hdr).is_err() {
+            continue;
+        }
+        if payload.try_extend_from_slice(ip_pkt).is_err() {
+            continue;
+        }
+        // Evaluate BPF filter on the exact wire view (`L2+IP` for SOCK_RAW, `IP` for SOCK_DGRAM)
+        // completely outside `PACKET_SOCK_REGISTRY`.
+        if let Some(ref filter) = filter_opt {
+            let keep = filter.filter_packet(payload.as_slice(), &bpf_meta);
+            if keep == 0 {
+                continue;
+            }
+            let keep_len = keep.min(payload.len());
+            while payload.len() > keep_len {
+                let _ = payload.pop();
+            }
+        }
+        let meta = CapturedMeta {
+            protocol_be,
+            ifindex,
+            hatype,
+            pkttype,
+            src_mac,
+            src_ipv4: Ipv4Addr::UNSPECIFIED,
+        };
+        let _ = staged.try_push((*id, QueuedPacket { meta, payload }));
+    }
+    drop(candidates);
+    if staged.is_empty() {
+        return;
+    }
+
+    let mut wake_ids = [0u64; MAX_PACKET_SOCKETS];
+    let mut wake_len = 0usize;
+    {
+        let mut reg = PACKET_SOCK_REGISTRY.write();
+        while let Some((id, pkt)) = staged.pop() {
+            let Some(entry) = reg.sockets.get_mut(&id) else {
+                continue;
+            };
+            let pkt_len = pkt.payload.len();
             if entry.rx_queue.len().saturating_add(entry.in_flight_reads) >= MAX_PACKET_RX_FRAMES
                 || entry
                     .rx_queued_bytes
                     .saturating_add(entry.in_flight_bytes)
-                    .saturating_add(total_len)
+                    .saturating_add(pkt_len)
                     > MAX_PACKET_RX_BYTES
             {
                 continue;
             }
-
-            let mut payload = AdmittedVec::new(HeapClass::SocketPayload);
-            if payload.try_reserve_exact(total_len).is_err() {
-                continue;
-            }
-            if include_l2 {
-                let mut hdr = [0u8; ETH_HEADER_SIZE];
-                hdr[0..6].copy_from_slice(&dst_mac.0);
-                hdr[6..12].copy_from_slice(&src_mac.0);
-                hdr[12..14].copy_from_slice(&ethertype_host.to_be_bytes());
-                if payload.try_extend_from_slice(&hdr).is_err() {
-                    continue;
-                }
-            }
-            if payload.try_extend_from_slice(ip_pkt).is_err() {
-                continue;
-            }
-            let meta = CapturedMeta {
-                protocol_be,
-                ifindex,
-                hatype,
-                pkttype,
-                src_mac,
-                src_ipv4: Ipv4Addr::UNSPECIFIED,
-            };
-            if entry
-                .rx_queue
-                .try_push_back(QueuedPacket { meta, payload })
-                .is_ok()
-            {
-                entry.rx_queued_bytes = entry.rx_queued_bytes.saturating_add(total_len);
+            if entry.rx_queue.try_push_back(pkt).is_ok() {
+                entry.rx_queued_bytes = entry.rx_queued_bytes.saturating_add(pkt_len);
                 if wake_len < wake_ids.len() {
                     wake_ids[wake_len] = id;
                     wake_len += 1;
@@ -684,12 +813,13 @@ fn tap_raw_ipv4_slow(net_ns_id: u64, ip_pkt: &[u8]) {
     let src_ipv4 = Ipv4Addr([ip_pkt[12], ip_pkt[13], ip_pkt[14], ip_pkt[15]]);
     let dst_ipv4 = Ipv4Addr([ip_pkt[16], ip_pkt[17], ip_pkt[18], ip_pkt[19]]);
 
-    let mut wake_ids = [0u64; MAX_PACKET_SOCKETS];
-    let mut wake_len = 0usize;
-
+    let mut candidates: AdmittedVec<(
+        u64,
+        Option<alloc::sync::Arc<dyn crate::socket::SocketBpfFilter>>,
+    )> = AdmittedVec::new(HeapClass::SocketObject);
     {
-        let mut reg = PACKET_SOCK_REGISTRY.write();
-        for (&id, entry) in reg.sockets.iter_mut() {
+        let reg = PACKET_SOCK_REGISTRY.read();
+        for (&id, entry) in reg.sockets.iter() {
             if entry.net_ns_id != net_ns_id {
                 continue;
             }
@@ -703,36 +833,71 @@ fn tap_raw_ipv4_slow(net_ns_id: u64, ip_pkt: &[u8]) {
             if !entry.bound_ipv4.is_unspecified() && entry.bound_ipv4 != dst_ipv4 {
                 continue;
             }
+            if candidates.try_push((id, entry.bpf_filter.clone())).is_err() {
+                break;
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return;
+    }
+
+    let bpf_meta = crate::socket::BpfPktMeta {
+        pkt_type: PACKET_HOST as u32,
+        protocol: ip_proto as u32,
+        ifindex: 0,
+    };
+    let mut staged: AdmittedVec<(u64, QueuedPacket)> = AdmittedVec::new(HeapClass::SocketObject);
+    for (id, filter_opt) in candidates.as_slice() {
+        let mut raw_slice = ip_pkt;
+        if let Some(ref filter) = filter_opt {
+            let keep = filter.filter_packet(raw_slice, &bpf_meta);
+            if keep == 0 {
+                continue;
+            }
+            raw_slice = &raw_slice[..keep.min(raw_slice.len())];
+        }
+        let mut payload = AdmittedVec::new(HeapClass::SocketPayload);
+        if payload.try_reserve_exact(raw_slice.len()).is_err()
+            || payload.try_extend_from_slice(raw_slice).is_err()
+        {
+            continue;
+        }
+        let meta = CapturedMeta {
+            protocol_be: (ip_proto as u16).to_be(),
+            ifindex: 0,
+            hatype: 0,
+            pkttype: PACKET_HOST,
+            src_mac: EthAddr::ZERO,
+            src_ipv4,
+        };
+        let _ = staged.try_push((*id, QueuedPacket { meta, payload }));
+    }
+    drop(candidates);
+    if staged.is_empty() {
+        return;
+    }
+
+    let mut wake_ids = [0u64; MAX_PACKET_SOCKETS];
+    let mut wake_len = 0usize;
+    {
+        let mut reg = PACKET_SOCK_REGISTRY.write();
+        while let Some((id, pkt)) = staged.pop() {
+            let Some(entry) = reg.sockets.get_mut(&id) else {
+                continue;
+            };
+            let pkt_len = pkt.payload.len();
             if entry.rx_queue.len().saturating_add(entry.in_flight_reads) >= MAX_PACKET_RX_FRAMES
                 || entry
                     .rx_queued_bytes
                     .saturating_add(entry.in_flight_bytes)
-                    .saturating_add(ip_pkt.len())
+                    .saturating_add(pkt_len)
                     > MAX_PACKET_RX_BYTES
             {
                 continue;
             }
-
-            let mut payload = AdmittedVec::new(HeapClass::SocketPayload);
-            if payload.try_reserve_exact(ip_pkt.len()).is_err()
-                || payload.try_extend_from_slice(ip_pkt).is_err()
-            {
-                continue;
-            }
-            let meta = CapturedMeta {
-                protocol_be: (ip_proto as u16).to_be(),
-                ifindex: 0,
-                hatype: 0,
-                pkttype: PACKET_HOST,
-                src_mac: EthAddr::ZERO,
-                src_ipv4,
-            };
-            if entry
-                .rx_queue
-                .try_push_back(QueuedPacket { meta, payload })
-                .is_ok()
-            {
-                entry.rx_queued_bytes = entry.rx_queued_bytes.saturating_add(ip_pkt.len());
+            if entry.rx_queue.try_push_back(pkt).is_ok() {
+                entry.rx_queued_bytes = entry.rx_queued_bytes.saturating_add(pkt_len);
                 if wake_len < wake_ids.len() {
                     wake_ids[wake_len] = id;
                     wake_len += 1;

@@ -2331,6 +2331,297 @@ impl BpfJitImage {
 // Hosted Unit Tests
 // ============================================================================
 
+/// Maximum classic BPF (`struct sock_filter`) instructions accepted by `SO_ATTACH_FILTER`.
+pub const CBPF_MAX_INSNS: usize = 512;
+
+#[inline]
+fn encode_ebpf_insn(code: u8, dst: u8, src: u8, off: i16, imm: i32) -> [u8; 8] {
+    let mut out = [0u8; 8];
+    out[0] = code;
+    out[1] = (dst & 0x0f) | ((src & 0x0f) << 4);
+    out[2..4].copy_from_slice(&off.to_le_bytes());
+    out[4..8].copy_from_slice(&imm.to_le_bytes());
+    out
+}
+
+/// Translate classic Linux socket BPF (`struct sock_filter`: `{ code: u16, jt: u8, jf: u8, k: u32 }`)
+/// into verified eBPF bytecode operating on the 64-byte packet context (`0..4 = len`, `16..64 = pkt[0..48]`).
+///
+/// Register convention:
+/// - `R6`: saved context pointer (`R1`)
+/// - `R0`: classic accumulator `A`
+/// - `R7`: classic index register `X`
+pub fn translate_cbpf_to_ebpf(
+    raw_cbpf: &[[u8; 8]],
+) -> Result<mm::AdmittedVec<[u8; 8]>, SyscallError> {
+    if raw_cbpf.is_empty() || raw_cbpf.len() > CBPF_MAX_INSNS {
+        return Err(SyscallError::EINVAL);
+    }
+
+    // First pass: decode and compute emitted instruction counts per cBPF instruction.
+    let mut starts: mm::AdmittedVec<usize> = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+    starts
+        .try_reserve(raw_cbpf.len() + 1)
+        .map_err(|_| SyscallError::ENOMEM)?;
+
+    let mut cursor: usize = 3; // Prologue: R6=R1, R0=0, R7=0
+    let mut has_abs_load = false;
+    for (idx, raw) in raw_cbpf.iter().enumerate() {
+        starts.try_push(cursor).map_err(|_| SyscallError::ENOMEM)?;
+        let code = u16::from_ne_bytes([raw[0], raw[1]]);
+        let jt = raw[2] as usize;
+        let jf = raw[3] as usize;
+        let k = u32::from_ne_bytes([raw[4], raw[5], raw[6], raw[7]]);
+        let emit_cnt = match code {
+            // LD/LDX immediate or LEN, MISC TAX/TXA
+            0x00 | 0x01 | 0x80 | 0x81 | 0x07 | 0x87 => 1,
+            // LD ABS byte (pkt.len bounds check + load)
+            0x30 => {
+                if k >= 48 {
+                    return Err(SyscallError::EINVAL);
+                }
+                has_abs_load = true;
+                3
+            }
+            // LD ABS half/word (pkt.len bounds check + load + big-endian byte swap)
+            0x28 => {
+                if k > 46 {
+                    return Err(SyscallError::EINVAL);
+                }
+                has_abs_load = true;
+                4
+            }
+            0x20 => {
+                if k > 44 {
+                    return Err(SyscallError::EINVAL);
+                }
+                has_abs_load = true;
+                4
+            }
+            // ALU_K / ALU_X (ADD, SUB, MUL, DIV, OR, AND, LSH, RSH, XOR, MOD)
+            0x04 | 0x14 | 0x24 | 0x34 | 0x44 | 0x54 | 0x64 | 0x74 | 0x94 | 0xa4 | 0x0c | 0x1c
+            | 0x2c | 0x3c | 0x4c | 0x5c | 0x6c | 0x7c | 0x9c | 0xac => 1,
+            // JMP JA
+            0x05 => {
+                let target = idx.checked_add(1).and_then(|v| v.checked_add(k as usize));
+                if target.is_none_or(|t| t >= raw_cbpf.len()) {
+                    return Err(SyscallError::EINVAL);
+                }
+                1
+            }
+            // Conditional JMP (JEQ/JGT/JGE/JSET with K or X)
+            0x15 | 0x25 | 0x35 | 0x45 | 0x1d | 0x2d | 0x3d | 0x4d => {
+                let t_true = idx.checked_add(1).and_then(|v| v.checked_add(jt));
+                let t_false = idx.checked_add(1).and_then(|v| v.checked_add(jf));
+                if t_true.is_none_or(|t| t >= raw_cbpf.len())
+                    || t_false.is_none_or(|t| t >= raw_cbpf.len())
+                {
+                    return Err(SyscallError::EINVAL);
+                }
+                if jf > 0 {
+                    2
+                } else {
+                    1
+                }
+            }
+            // RET K (mov r0, k; exit)
+            0x06 => 2,
+            // RET A (exit)
+            0x16 => 1,
+            _ => return Err(SyscallError::EINVAL),
+        };
+        cursor = cursor.checked_add(emit_cnt).ok_or(SyscallError::EINVAL)?;
+        if cursor > BPF_MAX_INSNS {
+            return Err(SyscallError::EINVAL);
+        }
+    }
+    starts.try_push(cursor).map_err(|_| SyscallError::ENOMEM)?;
+    let ret_zero_pc = cursor;
+    let total_insns = if has_abs_load {
+        cursor.checked_add(2).ok_or(SyscallError::EINVAL)?
+    } else {
+        cursor
+    };
+    if total_insns > BPF_MAX_INSNS {
+        return Err(SyscallError::EINVAL);
+    }
+
+    // Second pass: emit eBPF instructions with resolved forward jump offsets.
+    let mut out: mm::AdmittedVec<[u8; 8]> = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+    out.try_reserve(total_insns)
+        .map_err(|_| SyscallError::ENOMEM)?;
+    // Prologue: R6 = R1; R0 = 0; R7 = 0
+    out.try_push(encode_ebpf_insn(BPF_ALU64 | BPF_MOV | BPF_X, 6, 1, 0, 0))
+        .map_err(|_| SyscallError::ENOMEM)?;
+    out.try_push(encode_ebpf_insn(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0))
+        .map_err(|_| SyscallError::ENOMEM)?;
+    out.try_push(encode_ebpf_insn(BPF_ALU64 | BPF_MOV | BPF_K, 7, 0, 0, 0))
+        .map_err(|_| SyscallError::ENOMEM)?;
+
+    for (idx, raw) in raw_cbpf.iter().enumerate() {
+        let code = u16::from_ne_bytes([raw[0], raw[1]]);
+        let jt = raw[2] as usize;
+        let jf = raw[3] as usize;
+        let k = u32::from_ne_bytes([raw[4], raw[5], raw[6], raw[7]]);
+        let k_i32 = k as i32;
+        match code {
+            0x00 => out
+                .try_push(encode_ebpf_insn(BPF_ALU | BPF_MOV | BPF_K, 0, 0, 0, k_i32))
+                .map_err(|_| SyscallError::ENOMEM)?,
+            0x01 => out
+                .try_push(encode_ebpf_insn(BPF_ALU | BPF_MOV | BPF_K, 7, 0, 0, k_i32))
+                .map_err(|_| SyscallError::ENOMEM)?,
+            0x80 => out
+                .try_push(encode_ebpf_insn(BPF_LDX | BPF_MEM | BPF_W, 0, 6, 0, 0))
+                .map_err(|_| SyscallError::ENOMEM)?,
+            0x81 => out
+                .try_push(encode_ebpf_insn(BPF_LDX | BPF_MEM | BPF_W, 7, 6, 0, 0))
+                .map_err(|_| SyscallError::ENOMEM)?,
+            0x07 => out
+                .try_push(encode_ebpf_insn(BPF_ALU | BPF_MOV | BPF_X, 7, 0, 0, 0))
+                .map_err(|_| SyscallError::ENOMEM)?,
+            0x87 => out
+                .try_push(encode_ebpf_insn(BPF_ALU | BPF_MOV | BPF_X, 0, 7, 0, 0))
+                .map_err(|_| SyscallError::ENOMEM)?,
+            0x30 => {
+                // Classic BPF LD ABS B aborts with verdict 0 if k + 1 > pkt.len().
+                out.try_push(encode_ebpf_insn(BPF_LDX | BPF_MEM | BPF_W, 8, 6, 0, 0))
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                let jlt_pc = out.len();
+                let drop_off = i16::try_from(ret_zero_pc as isize - (jlt_pc as isize + 1))
+                    .map_err(|_| SyscallError::EINVAL)?;
+                out.try_push(encode_ebpf_insn(
+                    BPF_JMP32 | BPF_JLT | BPF_K,
+                    8,
+                    0,
+                    drop_off,
+                    (k + 1) as i32,
+                ))
+                .map_err(|_| SyscallError::ENOMEM)?;
+                out.try_push(encode_ebpf_insn(
+                    BPF_LDX | BPF_MEM | BPF_B,
+                    0,
+                    6,
+                    (16 + k) as i16,
+                    0,
+                ))
+                .map_err(|_| SyscallError::ENOMEM)?;
+            }
+            0x28 => {
+                out.try_push(encode_ebpf_insn(BPF_LDX | BPF_MEM | BPF_W, 8, 6, 0, 0))
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                let jlt_pc = out.len();
+                let drop_off = i16::try_from(ret_zero_pc as isize - (jlt_pc as isize + 1))
+                    .map_err(|_| SyscallError::EINVAL)?;
+                out.try_push(encode_ebpf_insn(
+                    BPF_JMP32 | BPF_JLT | BPF_K,
+                    8,
+                    0,
+                    drop_off,
+                    (k + 2) as i32,
+                ))
+                .map_err(|_| SyscallError::ENOMEM)?;
+                out.try_push(encode_ebpf_insn(
+                    BPF_LDX | BPF_MEM | BPF_H,
+                    0,
+                    6,
+                    (16 + k) as i16,
+                    0,
+                ))
+                .map_err(|_| SyscallError::ENOMEM)?;
+                out.try_push(encode_ebpf_insn(BPF_ALU | BPF_END | BPF_TO_BE, 0, 0, 0, 16))
+                    .map_err(|_| SyscallError::ENOMEM)?;
+            }
+            0x20 => {
+                out.try_push(encode_ebpf_insn(BPF_LDX | BPF_MEM | BPF_W, 8, 6, 0, 0))
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                let jlt_pc = out.len();
+                let drop_off = i16::try_from(ret_zero_pc as isize - (jlt_pc as isize + 1))
+                    .map_err(|_| SyscallError::EINVAL)?;
+                out.try_push(encode_ebpf_insn(
+                    BPF_JMP32 | BPF_JLT | BPF_K,
+                    8,
+                    0,
+                    drop_off,
+                    (k + 4) as i32,
+                ))
+                .map_err(|_| SyscallError::ENOMEM)?;
+                out.try_push(encode_ebpf_insn(
+                    BPF_LDX | BPF_MEM | BPF_W,
+                    0,
+                    6,
+                    (16 + k) as i16,
+                    0,
+                ))
+                .map_err(|_| SyscallError::ENOMEM)?;
+                out.try_push(encode_ebpf_insn(BPF_ALU | BPF_END | BPF_TO_BE, 0, 0, 0, 32))
+                    .map_err(|_| SyscallError::ENOMEM)?;
+            }
+            0x04 | 0x14 | 0x24 | 0x34 | 0x44 | 0x54 | 0x64 | 0x74 | 0x94 | 0xa4 => {
+                let alu_op = (code as u8) & 0xf0;
+                out.try_push(encode_ebpf_insn(BPF_ALU | alu_op | BPF_K, 0, 0, 0, k_i32))
+                    .map_err(|_| SyscallError::ENOMEM)?;
+            }
+            0x0c | 0x1c | 0x2c | 0x3c | 0x4c | 0x5c | 0x6c | 0x7c | 0x9c | 0xac => {
+                let alu_op = (code as u8) & 0xf0;
+                out.try_push(encode_ebpf_insn(BPF_ALU | alu_op | BPF_X, 0, 7, 0, 0))
+                    .map_err(|_| SyscallError::ENOMEM)?;
+            }
+            0x05 => {
+                let cur_pc = out.len();
+                let target_pc = starts.as_slice()[idx + 1 + k as usize];
+                let off = i16::try_from(target_pc as isize - (cur_pc as isize + 1))
+                    .map_err(|_| SyscallError::EINVAL)?;
+                out.try_push(encode_ebpf_insn(BPF_JMP | BPF_JA, 0, 0, off, 0))
+                    .map_err(|_| SyscallError::ENOMEM)?;
+            }
+            0x15 | 0x25 | 0x35 | 0x45 | 0x1d | 0x2d | 0x3d | 0x4d => {
+                let is_x = (code & 0x08) != 0;
+                let jmp_op = (code as u8) & 0xf0;
+                let cur_pc = out.len();
+                let true_pc = starts.as_slice()[idx + 1 + jt];
+                let true_off = i16::try_from(true_pc as isize - (cur_pc as isize + 1))
+                    .map_err(|_| SyscallError::EINVAL)?;
+                let ebpf_op = BPF_JMP32 | jmp_op | if is_x { BPF_X } else { BPF_K };
+                out.try_push(encode_ebpf_insn(
+                    ebpf_op,
+                    0,
+                    if is_x { 7 } else { 0 },
+                    true_off,
+                    if is_x { 0 } else { k_i32 },
+                ))
+                .map_err(|_| SyscallError::ENOMEM)?;
+                if jf > 0 {
+                    let cur_pc2 = out.len();
+                    let false_pc = starts.as_slice()[idx + 1 + jf];
+                    let false_off = i16::try_from(false_pc as isize - (cur_pc2 as isize + 1))
+                        .map_err(|_| SyscallError::EINVAL)?;
+                    out.try_push(encode_ebpf_insn(BPF_JMP | BPF_JA, 0, 0, false_off, 0))
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                }
+            }
+            0x06 => {
+                out.try_push(encode_ebpf_insn(BPF_ALU | BPF_MOV | BPF_K, 0, 0, 0, k_i32))
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                out.try_push(encode_ebpf_insn(BPF_JMP | BPF_EXIT, 0, 0, 0, 0))
+                    .map_err(|_| SyscallError::ENOMEM)?;
+            }
+            0x16 => {
+                out.try_push(encode_ebpf_insn(BPF_JMP | BPF_EXIT, 0, 0, 0, 0))
+                    .map_err(|_| SyscallError::ENOMEM)?;
+            }
+            _ => return Err(SyscallError::EINVAL),
+        }
+    }
+    if has_abs_load {
+        out.try_push(encode_ebpf_insn(BPF_ALU | BPF_MOV | BPF_K, 0, 0, 0, 0))
+            .map_err(|_| SyscallError::ENOMEM)?;
+        out.try_push(encode_ebpf_insn(BPF_JMP | BPF_EXIT, 0, 0, 0, 0))
+            .map_err(|_| SyscallError::ENOMEM)?;
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2633,5 +2924,45 @@ mod tests {
         let ctx = [0u8; BPF_STATIC_CTX_SIZE];
         let mut env = BpfExecEnv::new(&[], 1000, 99, 1000);
         assert_eq!(interpret_ebpf(&verified, &ctx, &mut env), 1056);
+    }
+
+    #[test]
+    fn cbpf_socket_filter_translation_and_execution() {
+        mm::publish_heap_budgets();
+        fn cbpf(code: u16, jt: u8, jf: u8, k: u32) -> [u8; 8] {
+            let mut b = [0u8; 8];
+            b[0..2].copy_from_slice(&code.to_ne_bytes());
+            b[2] = jt;
+            b[3] = jf;
+            b[4..8].copy_from_slice(&k.to_ne_bytes());
+            b
+        }
+        // Classic BPF: load byte at pkt[0]; if == 0xAA return 64, else return 0.
+        let prog = [
+            cbpf(0x30, 0, 0, 0),    // ldb [0]
+            cbpf(0x15, 0, 1, 0xAA), // jeq #0xAA, next, +1
+            cbpf(0x06, 0, 0, 64),   // ret #64
+            cbpf(0x06, 0, 0, 0),    // ret #0
+        ];
+        let translated = translate_cbpf_to_ebpf(&prog).expect("cbpf translate");
+        let verified =
+            verify_ebpf_program(translated.as_slice(), |_| Err(SyscallError::EBADF), None)
+                .expect("translated cbpf must verify");
+
+        let mut ctx_pass = [0u8; BPF_STATIC_CTX_SIZE];
+        ctx_pass[0..4].copy_from_slice(&4u32.to_ne_bytes());
+        ctx_pass[16] = 0xAA;
+        let mut env = BpfExecEnv::new(&[], 0, 1, 0);
+        assert_eq!(interpret_ebpf(&verified, &ctx_pass, &mut env), 64);
+
+        let mut ctx_drop = [0u8; BPF_STATIC_CTX_SIZE];
+        ctx_drop[0..4].copy_from_slice(&4u32.to_ne_bytes());
+        ctx_drop[16] = 0x55;
+        assert_eq!(interpret_ebpf(&verified, &ctx_drop, &mut env), 0);
+
+        // Short/empty packet (len == 0) must abort LD ABS and return 0 (drop).
+        let mut ctx_short = [0u8; BPF_STATIC_CTX_SIZE];
+        ctx_short[16] = 0xAA;
+        assert_eq!(interpret_ebpf(&verified, &ctx_short, &mut env), 0);
     }
 }
