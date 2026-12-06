@@ -2461,6 +2461,12 @@ where
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
             .is_err()
         {
+            // Non-blocking / Tier-1 on-CPU callers (`timeout_ns == Some(0)`)
+            // must fall back before yielding so they never migrate CPUs before
+            // an entry-CPU `copy_from_user_safe_on_cpu`.
+            if timeout_ns == Some(0) {
+                return Ok(None);
+            }
             if let Some(pid) = crate::process::current_pid() {
                 if crate::syscall::should_interrupt_blocking_wait(pid) {
                     return Err(SyscallError::EINTR);
@@ -4069,6 +4075,26 @@ mod tests {
             Ok(9)
         );
         assert_eq!(sa.fionread_bytes(), Ok(9));
+        // Non-blocking `send_unix_stream_direct` (`timeout_ns == Some(0)`) must
+        // immediately return `Ok(None)` on `tx_busy` contention without yielding.
+        let (fsa, fsb) =
+            create_unix_socketpair(UnixSockType::Stream, ns, test_ctx(206), cred).expect("fast");
+        let init_sent = send_unix_stream_direct(&fsb, 4, cred, Some(0), |off, dst| {
+            dst.copy_from_slice(&b"ping"[off..off + dst.len()]);
+            Ok(())
+        })
+        .expect("init fast stream send");
+        assert_eq!(init_sent, Some(4));
+        let stream_ring = fsa.ring.get().expect("stream ring allocated");
+        stream_ring.tx.tx_busy.store(true, Ordering::SeqCst);
+        let busy_res = send_unix_stream_direct(&fsb, 4, cred, Some(0), |off, dst| {
+            dst.copy_from_slice(&b"pong"[off..off + dst.len()]);
+            Ok(())
+        });
+        stream_ring.tx.tx_busy.store(false, Ordering::SeqCst);
+        assert_eq!(busy_res, Ok(None));
+        close_unix_socket(fsa.id);
+        close_unix_socket(fsb.id);
         close_unix_socket(sa.id);
         close_unix_socket(sb.id);
 
