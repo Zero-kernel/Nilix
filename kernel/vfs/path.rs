@@ -2126,7 +2126,36 @@ pub(crate) fn resolve_abs_root_fast_tracked(
         return Ok(None);
     }
     validate_path(input)?;
-    let mut current = view.root_path()?;
+    let start = view.root_path()?;
+    resolve_from_start_fast_tracked(view, start, input, final_link, euid, egid)
+}
+
+/// Relative-path analogue of [`resolve_abs_root_fast_tracked`] starting from a
+/// validated directory `base` (`dirfd`), sharing the exact same single-pass
+/// non-allocating walk, DAC search checks, submount crossing, and fallback rules.
+pub(crate) fn resolve_rel_base_fast_tracked(
+    view: &MountView,
+    base: ResolvedPath,
+    input: &str,
+    final_link: FinalLink,
+    euid: u32,
+    egid: u32,
+) -> Result<Option<(ResolvedPath, bool)>, FsError> {
+    if input.is_empty() || input.starts_with('/') {
+        return Ok(None);
+    }
+    validate_path(input)?;
+    resolve_from_start_fast_tracked(view, base, input, final_link, euid, egid)
+}
+
+fn resolve_from_start_fast_tracked(
+    view: &MountView,
+    mut current: ResolvedPath,
+    input: &str,
+    final_link: FinalLink,
+    euid: u32,
+    egid: u32,
+) -> Result<Option<(ResolvedPath, bool)>, FsError> {
     current.mount.clear_expire_mark();
     let mut all_static = is_static_topology_fs(&current.mount.fs);
     let bytes = input.as_bytes();

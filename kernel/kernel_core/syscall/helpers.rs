@@ -1901,16 +1901,39 @@ pub(super) fn get_vfs_extended_callbacks() -> Result<&'static VfsExtendedCallbac
 }
 
 /// Zero-`OperationContext` fast-path callbacks for root-namespace, default-root,
-/// empty-groups, permissive-LSM absolute pathname operations and zero-heap `getcwd`.
+/// empty-groups, permissive-LSM absolute & `dirfd`-relative pathname operations
+/// and zero-heap `getcwd`.
 pub struct VfsFastAbsCallbacks {
-    pub fast_stat_abs:
-        fn(&str, bool, u32, u32, u64) -> Result<Option<(VfsStat, u64)>, SyscallError>,
-    pub fast_access_abs:
-        fn(&str, i32, bool, u32, u32, u32, u32, u64) -> Result<Option<()>, SyscallError>,
-    pub fast_readlink_abs_into:
-        fn(&str, &mut [u8], u32, u32, u64) -> Result<Option<usize>, SyscallError>,
+    pub fast_stat_at: fn(
+        Option<&crate::process::FileDescriptor>,
+        &str,
+        bool,
+        u32,
+        u32,
+        u64,
+    ) -> Result<Option<(VfsStat, u64)>, SyscallError>,
+    pub fast_access_at: fn(
+        Option<&crate::process::FileDescriptor>,
+        &str,
+        i32,
+        bool,
+        u32,
+        u32,
+        u32,
+        u32,
+        u64,
+    ) -> Result<Option<()>, SyscallError>,
+    pub fast_readlink_at_into: fn(
+        Option<&crate::process::FileDescriptor>,
+        &str,
+        &mut [u8],
+        u32,
+        u32,
+        u64,
+    ) -> Result<Option<usize>, SyscallError>,
     pub fast_statfs_abs: fn(&str, u32, u32, u64) -> Result<Option<VfsStatFs>, SyscallError>,
-    pub fast_open_rdonly_abs: fn(
+    pub fast_open_rdonly_at: fn(
+        Option<&crate::process::FileDescriptor>,
         &str,
         u32,
         u32,
@@ -1933,7 +1956,8 @@ pub struct VfsFastAbsCallbacks {
     pub fast_chown_abs: fn(&str, u32, u32, bool, u32, u32, u64) -> Result<Option<()>, SyscallError>,
     pub fast_truncate_abs: fn(&str, u64, u32, u32, u64) -> Result<Option<()>, SyscallError>,
     pub fast_chdir_abs: fn(&str, usize, u32, u32, u64) -> Result<Option<()>, SyscallError>,
-    pub fast_utimens_abs: fn(
+    pub fast_utimens_at: fn(
+        Option<&crate::process::FileDescriptor>,
         &str,
         VfsUtimeSpec,
         VfsUtimeSpec,

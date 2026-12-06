@@ -1875,15 +1875,18 @@ fn try_dispatch_tier1_leaf(
                 None => return None,
             }
         }
-        262 if (arg0 as i32) == AT_FDCWD && (arg3 as i32 & !0x100) == 0 => {
+        262 if (arg3 as i32 & !0x100) == 0 => {
             if !slot.root_abs_fast() {
                 return None;
             }
+            let files_ptr = slot.files_table_ptr();
             let euid_egid = slot.euid_egid();
             if !slot.verify_seqlock() {
                 return None;
             }
-            match sys_stat_abs_fast(
+            match sys_stat_at_fast(
+                files_ptr,
+                arg0 as i32,
                 arg1 as *const u8,
                 arg2 as *mut VfsStat,
                 (arg3 as i32 & 0x100) == 0,
@@ -1895,15 +1898,18 @@ fn try_dispatch_tier1_leaf(
                 None => return None,
             }
         }
-        332 if (arg0 as i32) == AT_FDCWD => {
+        332 => {
             if !slot.root_abs_fast() {
                 return None;
             }
+            let files_ptr = slot.files_table_ptr();
             let euid_egid = slot.euid_egid();
             if !slot.verify_seqlock() {
                 return None;
             }
-            match sys_statx_abs_fast(
+            match sys_statx_at_fast(
+                files_ptr,
+                arg0 as i32,
                 arg1 as *const u8,
                 arg2 as i32,
                 arg4 as *mut u8,
@@ -1939,10 +1945,11 @@ fn try_dispatch_tier1_leaf(
                 None => return None,
             }
         }
-        439 if (arg0 as i32) == AT_FDCWD && (arg3 as i32 & !(0x100 | 0x200)) == 0 => {
+        439 if (arg3 as i32 & !(0x100 | 0x200)) == 0 => {
             if !slot.root_abs_fast() {
                 return None;
             }
+            let files_ptr = slot.files_table_ptr();
             let uid_gid = slot.uid_gid();
             let euid_egid = slot.euid_egid();
             if !slot.verify_seqlock() {
@@ -1956,7 +1963,9 @@ fn try_dispatch_tier1_leaf(
             } else {
                 (uid_gid as u32, (uid_gid >> 32) as u32)
             };
-            match sys_access_abs_fast(
+            match sys_access_at_fast(
+                files_ptr,
+                arg0 as i32,
                 arg1 as *const u8,
                 arg2 as i32,
                 (arg3 as i32 & 0x100) == 0,
@@ -1990,15 +1999,18 @@ fn try_dispatch_tier1_leaf(
                 None => return None,
             }
         }
-        267 if (arg0 as i32) == AT_FDCWD => {
+        267 => {
             if !slot.root_abs_fast() {
                 return None;
             }
+            let files_ptr = slot.files_table_ptr();
             let euid_egid = slot.euid_egid();
             if !slot.verify_seqlock() {
                 return None;
             }
-            match sys_readlink_abs_fast(
+            match sys_readlink_at_fast(
+                files_ptr,
+                arg0 as i32,
                 arg1 as *const u8,
                 arg2 as *mut u8,
                 arg3 as usize,
@@ -2029,15 +2041,18 @@ fn try_dispatch_tier1_leaf(
                 None => return None,
             }
         }
-        280 if (arg0 as i32) == AT_FDCWD && arg1 != 0 => {
+        280 if arg1 != 0 => {
             if !slot.root_abs_fast() {
                 return None;
             }
+            let files_ptr = slot.files_table_ptr();
             let euid_egid = slot.euid_egid();
             if !slot.verify_seqlock() {
                 return None;
             }
-            match sys_utimensat_abs_fast(
+            match sys_utimensat_at_fast(
+                files_ptr,
+                arg0 as i32,
                 arg1 as *const u8,
                 arg2 as *const u8,
                 arg3 as i32,
@@ -2422,10 +2437,11 @@ fn try_dispatch_tier1_leaf(
                 None => return None,
             }
         }
-        257 if (arg0 as i32) == AT_FDCWD => {
+        257 => {
             if !slot.root_abs_fast() {
                 return None;
             }
+            let files_ptr = slot.files_table_ptr();
             let euid_egid = slot.euid_egid();
             let nofile = slot.rlim_nofile_cur();
             let fs_ptr = slot.fs_ctx_ptr();
@@ -2437,9 +2453,11 @@ fn try_dispatch_tier1_leaf(
             } else {
                 0
             };
-            match sys_open_abs_fast_on_cpu(
+            match sys_open_at_fast_on_cpu(
                 cpu,
                 pid,
+                files_ptr,
+                arg0 as i32,
                 arg1 as *const u8,
                 arg2 as u32,
                 arg3 as u32,
@@ -2453,18 +2471,20 @@ fn try_dispatch_tier1_leaf(
                 None => return None,
             }
         }
-        437 if (arg0 as i32) == AT_FDCWD => {
+        437 => {
             if !slot.root_abs_fast() {
                 return None;
             }
+            let files_ptr = slot.files_table_ptr();
             let euid_egid = slot.euid_egid();
             let nofile = slot.rlim_nofile_cur();
             if !slot.verify_seqlock() {
                 return None;
             }
-            match sys_openat2_rdonly_abs_fast_on_cpu(
+            match sys_openat2_rdonly_at_fast_on_cpu(
                 cpu,
                 pid,
+                files_ptr,
                 arg0 as i32,
                 arg1 as *const u8,
                 arg2 as *const OpenHow,
@@ -2995,15 +3015,18 @@ fn try_dispatch_tier1_leaf(
                 None => return None,
             }
         }
-        261 if (arg0 as i32) == AT_FDCWD => {
+        261 => {
             if !slot.root_abs_fast() {
                 return None;
             }
+            let files_ptr = slot.files_table_ptr();
             let euid_egid = slot.euid_egid();
             if !slot.verify_seqlock() {
                 return None;
             }
-            match sys_utimes_abs_fast(
+            match sys_utimes_at_fast(
+                files_ptr,
+                arg0 as i32,
                 arg1 as *const u8,
                 arg2 as *const u8,
                 euid_egid as u32,
@@ -4395,13 +4418,16 @@ fn try_dispatch_tier1_leaf(
             }
         }
         269 => {
-            if (arg0 as i32) == AT_FDCWD && slot.root_abs_fast() {
+            if slot.root_abs_fast() {
+                let files_ptr = slot.files_table_ptr();
                 let uid_gid = slot.uid_gid();
                 let euid_egid = slot.euid_egid();
                 if !slot.verify_seqlock() {
                     return None;
                 }
-                match sys_access_abs_fast(
+                match sys_access_at_fast(
+                    files_ptr,
+                    arg0 as i32,
                     arg1 as *const u8,
                     arg2 as i32,
                     true,
@@ -5106,7 +5132,8 @@ fn try_dispatch_tier1_leaf(
                                     if let Ok(path_str) = core::str::from_utf8(&buf[..nul]) {
                                         if let Some(cb) = get_vfs_fast_abs_callbacks() {
                                             let follow = (flags & 8) == 0;
-                                            match (cb.fast_stat_abs)(
+                                            match (cb.fast_stat_at)(
+                                                None,
                                                 path_str,
                                                 follow,
                                                 euid,
