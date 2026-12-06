@@ -505,18 +505,41 @@ impl UnixRingStorage {
         })
     }
 
+    /// Coherent linearizable snapshot of unread bytes in the ring.
+    ///
+    /// Samples `head -> tail -> head2`, retrying whenever a concurrent consumer
+    /// advances `head` across the `tail` load. Once `head == head2`, `tail` was
+    /// observed while the consumer sat at `head`, so the ring invariant
+    /// guarantees `0 <= tail.wrapping_sub(head) <= self.cap`.
     #[inline]
     fn len(&self) -> usize {
-        let tail = self.tx.tail.load(Ordering::Acquire);
-        let head = self.rx.head.load(Ordering::Acquire);
-        tail.wrapping_sub(head)
+        let mut head = self.rx.head.load(Ordering::Acquire);
+        loop {
+            let tail = self.tx.tail.load(Ordering::Acquire);
+            let head2 = self.rx.head.load(Ordering::Acquire);
+            if head == head2 {
+                let diff = tail.wrapping_sub(head);
+                return if diff <= self.cap { diff } else { 0 };
+            }
+            head = head2;
+            core::hint::spin_loop();
+        }
     }
 
+    /// Coherent linearizable snapshot of queued datagram count in the ring.
     #[inline]
     fn msg_len(&self) -> usize {
-        let tail = self.tx.msg_tail.load(Ordering::Acquire);
-        let head = self.rx.msg_head.load(Ordering::Acquire);
-        tail.wrapping_sub(head)
+        let mut head = self.rx.msg_head.load(Ordering::Acquire);
+        loop {
+            let tail = self.tx.msg_tail.load(Ordering::Acquire);
+            let head2 = self.rx.msg_head.load(Ordering::Acquire);
+            if head == head2 {
+                let diff = tail.wrapping_sub(head);
+                return if diff <= UNIX_MAX_QUEUE_MSGS { diff } else { 0 };
+            }
+            head = head2;
+            core::hint::spin_loop();
+        }
     }
 
     /// # Safety
@@ -623,6 +646,10 @@ struct UnixInner {
     /// `UNIX_MAX_QUEUE_MSGS` and reserves `staged_slots + 1` deque capacity so
     /// commit/rollback push-front is always allocation-free and infallible.
     staged_slots: usize,
+    /// Original unread payload length of the front boundary-preserving message
+    /// currently popped for a non-peek staged receive, kept visible to
+    /// `FIONREAD` until `commit_unix_recv` or `rollback_unix_recv` completes.
+    staged_front_len: Option<usize>,
     /// `AF_UNIX` socket IDs currently held in an active staged receive's
     /// `SCM_RIGHTS` array (visible to `check_rights_acyclic` until commit or
     /// rollback releases ownership).
@@ -649,6 +676,7 @@ impl UnixInner {
             queued_bytes: 0,
             rx_in_progress: false,
             staged_slots: 0,
+            staged_front_len: None,
             staged_unix_ids: [0u64; SCM_MAX_FD],
             staged_unix_len: 0,
         }
@@ -1045,6 +1073,130 @@ impl UnixSocketState {
     #[inline]
     pub fn is_listening(&self) -> bool {
         self.inner.lock().state == UnixConnState::Listening
+    }
+
+    /// Internal `FIONREAD` / `SIOCINQ` implementation for `AF_UNIX` sockets.
+    ///
+    /// For `SOCK_DGRAM`, serializes the ring-header peek with `flush_stream_ring_locked`
+    /// and `close_unix_socket` under `self.inner.lock()` while taking a non-blocking
+    /// `rx_busy` lock to exclude lock-free `recv_unix_dgram_fast`. On `rx_busy`
+    /// contention, `inner` is released before retrying; when `allow_yield` is
+    /// `false` (Tier-1 on-CPU fast path), returns `None` instead of yielding so
+    /// the caller falls back to full `sys_ioctl` without migrating CPUs.
+    fn fionread_bytes_inner(
+        &self,
+        allow_yield: bool,
+    ) -> Option<Result<usize, crate::syscall::SyscallError>> {
+        struct RxBusyGuard<'a> {
+            ring: &'a UnixRingStorage,
+        }
+        impl Drop for RxBusyGuard<'_> {
+            #[inline]
+            fn drop(&mut self) {
+                self.ring.rx.rx_busy.store(false, Ordering::Release);
+            }
+        }
+
+        let mut spins = 0usize;
+        loop {
+            let inner = self.inner.lock();
+            if inner.state == UnixConnState::Listening {
+                return Some(Err(crate::syscall::SyscallError::EINVAL));
+            }
+            match self.ty {
+                UnixSockType::Stream | UnixSockType::SeqPacket => {
+                    return Some(Ok(self.total_queued_bytes(&inner)));
+                }
+                UnixSockType::Dgram => {
+                    if let Some(len) = inner.staged_front_len {
+                        return Some(Ok(len));
+                    }
+                    if let Some(front) = inner.rx_queue.front() {
+                        return Some(Ok(front.remaining_len()));
+                    }
+                    let Some(ring) = self.ring.get() else {
+                        return Some(Ok(0));
+                    };
+                    if (self.fast_flags.load(Ordering::Acquire) & FAST_CLOSED) != 0 {
+                        return Some(Ok(0));
+                    }
+                    if ring
+                        .rx
+                        .rx_busy
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        let _rx_guard = RxBusyGuard { ring };
+                        if (self.fast_flags.load(Ordering::SeqCst) & FAST_CLOSED) != 0 {
+                            return Some(Ok(0));
+                        }
+                        let head = ring.rx.head.load(Ordering::Relaxed);
+                        let tail = ring.tx.tail.load(Ordering::Acquire);
+                        let avail = tail.wrapping_sub(head);
+                        if avail < 4 || avail > ring.cap {
+                            return Some(Ok(0));
+                        }
+                        let mask = ring.cap - 1;
+                        let hdr_off = head & mask;
+                        let mut hdr = [0u8; 4];
+                        if hdr_off + 4 <= ring.cap {
+                            hdr.copy_from_slice(unsafe { ring.read_slice(hdr_off, 4) });
+                        } else {
+                            for (i, slot) in hdr.iter_mut().enumerate() {
+                                let p = (head.wrapping_add(i)) & mask;
+                                *slot = unsafe { ring.read_slice(p, 1)[0] };
+                            }
+                        }
+                        let msg_len = u32::from_le_bytes(hdr) as usize;
+                        let out = if msg_len.checked_add(4).is_some_and(|n| n <= avail) {
+                            msg_len
+                        } else {
+                            0
+                        };
+                        return Some(Ok(out));
+                    }
+                }
+            }
+            drop(inner);
+
+            spins = spins.wrapping_add(1);
+            if !allow_yield {
+                if spins >= 16 {
+                    return None;
+                }
+                core::hint::spin_loop();
+            } else if (spins & 0x3f) == 0 {
+                crate::cond_resched();
+            } else {
+                core::hint::spin_loop();
+            }
+        }
+    }
+
+    /// Non-yielding `ioctl(FIONREAD / SIOCINQ)` query for Tier-1 on-CPU paths.
+    ///
+    /// Returns `None` if a datagram ring reader holds `rx_busy` and yielding
+    /// would be required, allowing the caller to fall back to `sys_ioctl`.
+    #[inline]
+    pub fn try_fionread_bytes_nonblocking(
+        &self,
+    ) -> Option<Result<usize, crate::syscall::SyscallError>> {
+        self.fionread_bytes_inner(false)
+    }
+
+    /// Return unread byte count for Linux `ioctl(FIONREAD / SIOCINQ)`.
+    ///
+    /// - Listening sockets return `EINVAL`.
+    /// - `SOCK_STREAM` and `SOCK_SEQPACKET` return total unread payload bytes
+    ///   (matching Linux `unix_inq_len`, which sums all queued records for
+    ///   `SOCK_SEQPACKET`).
+    /// - `SOCK_DGRAM` returns the payload size of the next queued datagram
+    ///   (preserving any in-flight staged receive before commit/rollback, then
+    ///   checking `rx_queue` and the lock-free SPSC datagram ring).
+    #[inline]
+    pub fn fionread_bytes(&self) -> Result<usize, crate::syscall::SyscallError> {
+        self.fionread_bytes_inner(true)
+            .expect("blocking fionread_bytes_inner always resolves")
     }
 
     #[inline]
@@ -2217,8 +2369,39 @@ pub fn send_unix_message(
 pub fn send_unix_stream_direct<F>(
     sender: &Arc<UnixSocketState>,
     len: usize,
+    sender_cred: UnixPeerCred,
+    timeout_ns: Option<u64>,
+    copy_in_fn: F,
+) -> Result<Option<usize>, SyscallError>
+where
+    F: FnMut(usize, &mut [u8]) -> Result<(), SyscallError>,
+{
+    send_unix_stream_direct_inner(sender, len, sender_cred, timeout_ns, true, copy_in_fn)
+}
+
+/// Non-yielding variant of [`send_unix_stream_direct`] for Tier-1 on-CPU callers
+/// that capture `cpu` before usercopy: falls back (`Ok(None)`) immediately on
+/// `tx_busy` contention instead of calling `cond_resched()`.
+#[inline(never)]
+pub fn send_unix_stream_direct_non_yielding<F>(
+    sender: &Arc<UnixSocketState>,
+    len: usize,
+    sender_cred: UnixPeerCred,
+    copy_in_fn: F,
+) -> Result<Option<usize>, SyscallError>
+where
+    F: FnMut(usize, &mut [u8]) -> Result<(), SyscallError>,
+{
+    send_unix_stream_direct_inner(sender, len, sender_cred, Some(0), false, copy_in_fn)
+}
+
+#[inline(never)]
+fn send_unix_stream_direct_inner<F>(
+    sender: &Arc<UnixSocketState>,
+    len: usize,
     _sender_cred: UnixPeerCred,
     timeout_ns: Option<u64>,
+    allow_yield: bool,
     mut copy_in_fn: F,
 ) -> Result<Option<usize>, SyscallError>
 where
@@ -2309,6 +2492,14 @@ where
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
             .is_err()
         {
+            // Tier-1 on-CPU callers (`allow_yield == false`) must fall back
+            // before yielding so they never migrate CPUs before an entry-CPU
+            // `copy_from_user_safe_on_cpu`. Ordinary full-path callers keep
+            // retrying `tx_busy` so nonblocking sends still write available
+            // prefixes rather than failing via `send_unix_message`.
+            if !allow_yield {
+                return Ok(None);
+            }
             if let Some(pid) = crate::process::current_pid() {
                 if crate::syscall::should_interrupt_blocking_wait(pid) {
                     return Err(SyscallError::EINTR);
@@ -3038,6 +3229,7 @@ pub fn begin_unix_recv(
                 let mut inner = self.sock.inner.lock();
                 inner.rx_in_progress = false;
                 inner.staged_slots = 0;
+                inner.staged_front_len = None;
                 inner.staged_unix_len = 0;
                 self.sock.sync_slow_flag(&inner);
             }
@@ -3157,6 +3349,7 @@ pub fn begin_unix_recv(
                         // Record staged slot + in-flight AF_UNIX rights before unlock
                         // so concurrent sends preserve deque capacity and see cycle edges.
                         inner.staged_slots = 1;
+                        inner.staged_front_len = Some(full_len);
                         let mut slen = 0usize;
                         for r in rights.as_slice() {
                             if let Some(uid) = r.unix_id {
@@ -3440,6 +3633,7 @@ pub fn commit_unix_recv(sock: &Arc<UnixSocketState>, mut staged: StagedUnixRecv)
             }
             inner.queued_bytes = inner.queued_bytes.saturating_sub(staged.committed_bytes);
             inner.staged_slots = 0;
+            inner.staged_front_len = None;
             inner.staged_unix_len = 0;
         }
         inner.rx_in_progress = false;
@@ -3489,6 +3683,7 @@ pub fn rollback_unix_recv(sock: &Arc<UnixSocketState>, mut staged: StagedUnixRec
                 );
             }
             inner.staged_slots = 0;
+            inner.staged_front_len = None;
             inner.staged_unix_len = 0;
         }
         inner.rx_in_progress = false;
@@ -3891,6 +4086,204 @@ mod tests {
         );
 
         close_unix_socket(client.id);
+        close_unix_socket(listener.id);
+    }
+
+    #[test]
+    fn unix_socket_fionread_stream_dgram_and_listener() {
+        let ns = cap::NamespaceId(8842);
+        let cred = test_cred(1000, 1000, 1000);
+        let (sa, sb) =
+            create_unix_socketpair(UnixSockType::Stream, ns, test_ctx(201), cred).expect("pair");
+        assert_eq!(sa.fionread_bytes(), Ok(0));
+        assert_eq!(
+            send_unix_message(
+                &sb,
+                None,
+                payload(b"stream123"),
+                AdmittedVec::new(HeapClass::SocketPayload),
+                cred,
+                Some(0),
+            ),
+            Ok(9)
+        );
+        assert_eq!(sa.fionread_bytes(), Ok(9));
+        // Tier-1 `send_unix_stream_direct_non_yielding` must immediately return
+        // `Ok(None)` on `tx_busy` contention without yielding.
+        let (fsa, fsb) =
+            create_unix_socketpair(UnixSockType::Stream, ns, test_ctx(206), cred).expect("fast");
+        let init_sent = send_unix_stream_direct_non_yielding(&fsb, 4, cred, |off, dst| {
+            dst.copy_from_slice(&b"ping"[off..off + dst.len()]);
+            Ok(())
+        })
+        .expect("init fast stream send");
+        assert_eq!(init_sent, Some(4));
+        let stream_ring = fsa.ring.get().expect("stream ring allocated");
+        stream_ring.tx.tx_busy.store(true, Ordering::SeqCst);
+        let busy_res = send_unix_stream_direct_non_yielding(&fsb, 4, cred, |off, dst| {
+            dst.copy_from_slice(&b"pong"[off..off + dst.len()]);
+            Ok(())
+        });
+        stream_ring.tx.tx_busy.store(false, Ordering::SeqCst);
+        assert_eq!(busy_res, Ok(None));
+        close_unix_socket(fsa.id);
+        close_unix_socket(fsb.id);
+        close_unix_socket(sa.id);
+        close_unix_socket(sb.id);
+
+        let (da, db) =
+            create_unix_socketpair(UnixSockType::Dgram, ns, test_ctx(202), cred).expect("dgram");
+        assert_eq!(da.fionread_bytes(), Ok(0));
+        assert_eq!(
+            send_unix_message(
+                &db,
+                None,
+                payload(b"abc"),
+                AdmittedVec::new(HeapClass::SocketPayload),
+                cred,
+                Some(0),
+            ),
+            Ok(3)
+        );
+        assert_eq!(
+            send_unix_message(
+                &db,
+                None,
+                payload(b"123456"),
+                AdmittedVec::new(HeapClass::SocketPayload),
+                cred,
+                Some(0),
+            ),
+            Ok(6)
+        );
+        // Datagram FIONREAD reports the length of the NEXT datagram, not total sum,
+        // and preserves the front record length while a staged receive is in-flight
+        // prior to commit or rollback (e.g., during SCM_RIGHTS FD reservation).
+        assert_eq!(da.fionread_bytes(), Ok(3));
+        let staged = begin_unix_recv(&da, 64, false, Some(0)).expect("stage dgram 1");
+        assert_eq!(da.fionread_bytes(), Ok(3));
+        rollback_unix_recv(&da, staged);
+        assert_eq!(da.fionread_bytes(), Ok(3));
+        let staged2 = begin_unix_recv(&da, 64, false, Some(0)).expect("stage dgram 1 again");
+        assert_eq!(da.fionread_bytes(), Ok(3));
+        commit_unix_recv(&da, staged2);
+        assert_eq!(da.fionread_bytes(), Ok(6));
+        close_unix_socket(da.id);
+        close_unix_socket(db.id);
+
+        // Ring-backed `SOCK_DGRAM` socketpair via `send_unix_dgram_direct` (rx_queue stays empty).
+        let (rda, rdb) =
+            create_unix_socketpair(UnixSockType::Dgram, ns, test_ctx(204), cred).expect("rdgram");
+        assert_eq!(rda.fionread_bytes(), Ok(0));
+        let sent1 = send_unix_dgram_direct(&rdb, 5, Some(0), |off, dst| {
+            dst.copy_from_slice(&b"hello"[off..off + dst.len()]);
+            Ok(())
+        })
+        .expect("direct dgram 1");
+        assert_eq!(sent1, Some(5));
+        // Enabling `SO_PASSCRED` sets `FAST_SLOW_PATH` without draining `ring`;
+        // `FIONREAD` must still report the 5-byte ring-backed datagram.
+        rda.set_passcred(true);
+        assert!(rda.inner.lock().rx_queue.is_empty());
+        assert_eq!(rda.fionread_bytes(), Ok(5));
+        assert_eq!(rda.try_fionread_bytes_nonblocking(), Some(Ok(5)));
+        // When `rx_busy` is held by another reader, the Tier-1 non-yielding
+        // helper must return `None` (triggering fallback without `cond_resched()`).
+        let dgram_ring = rda.ring.get().expect("dgram ring allocated");
+        dgram_ring.rx.rx_busy.store(true, Ordering::SeqCst);
+        assert_eq!(rda.try_fionread_bytes_nonblocking(), None);
+        dgram_ring.rx.rx_busy.store(false, Ordering::SeqCst);
+        rda.set_passcred(false);
+
+        let sent2 = send_unix_dgram_direct(&rdb, 9, Some(0), |off, dst| {
+            dst.copy_from_slice(&b"123456789"[off..off + dst.len()]);
+            Ok(())
+        })
+        .expect("direct dgram 2");
+        assert_eq!(sent2, Some(9));
+        assert!(rda.inner.lock().rx_queue.is_empty());
+        assert_eq!(rda.fionread_bytes(), Ok(5));
+        let mut rbuf = [0u8; 16];
+        let recvd1 = recv_unix_dgram_fast(&rda, rbuf.len(), Some(0), |off, src| {
+            rbuf[off..off + src.len()].copy_from_slice(src);
+            Ok(())
+        })
+        .expect("recv direct 1");
+        assert_eq!(recvd1, Some((5, false)));
+        assert_eq!(rda.fionread_bytes(), Ok(9));
+        close_unix_socket(rda.id);
+        close_unix_socket(rdb.id);
+
+        // `SOCK_SEQPACKET` FIONREAD sums all queued unread payload bytes (Linux `unix_inq_len`).
+        let (qa, qb) = create_unix_socketpair(UnixSockType::SeqPacket, ns, test_ctx(205), cred)
+            .expect("seqpacket");
+        assert_eq!(qa.fionread_bytes(), Ok(0));
+        assert_eq!(
+            send_unix_message(
+                &qb,
+                None,
+                payload(b"abc"),
+                AdmittedVec::new(HeapClass::SocketPayload),
+                cred,
+                Some(0),
+            ),
+            Ok(3)
+        );
+        assert_eq!(
+            send_unix_message(
+                &qb,
+                None,
+                payload(b"123456"),
+                AdmittedVec::new(HeapClass::SocketPayload),
+                cred,
+                Some(0),
+            ),
+            Ok(6)
+        );
+        assert_eq!(qa.fionread_bytes(), Ok(9));
+        close_unix_socket(qa.id);
+        close_unix_socket(qb.id);
+
+        // Coherent `UnixRingStorage::len()` handles wrapping indices and never
+        // drops to 0 on a continuously saturated full ring.
+        let ring = Arc::new(UnixRingStorage::try_new(64).expect("ring"));
+        ring.rx.head.store(usize::MAX - 10, Ordering::Release);
+        ring.tx.tail.store(5, Ordering::Release);
+        assert_eq!(ring.len(), 16);
+
+        ring.rx.head.store(0, Ordering::Release);
+        ring.tx.tail.store(64, Ordering::Release);
+        let done = Arc::new(AtomicBool::new(false));
+        let ring_rw = Arc::clone(&ring);
+        let done_rw = Arc::clone(&done);
+        extern crate std;
+        let worker = std::thread::spawn(move || {
+            let mut h = 0usize;
+            let mut t = 64usize;
+            while !done_rw.load(Ordering::Relaxed) {
+                // Consume 1 byte then immediately refill 1 byte: occupancy stays in [63, 64].
+                h = h.wrapping_add(1);
+                ring_rw.rx.head.store(h, Ordering::SeqCst);
+                t = t.wrapping_add(1);
+                ring_rw.tx.tail.store(t, Ordering::SeqCst);
+            }
+        });
+        for _ in 0..50_000 {
+            let n = ring.len();
+            assert!(
+                (63..=64).contains(&n),
+                "saturated full ring reported incoherent length {n}"
+            );
+        }
+        done.store(true, Ordering::Relaxed);
+        worker.join().expect("ring stress thread");
+
+        let listener =
+            create_unix_socket(UnixSockType::Stream, ns, test_ctx(203), cred).expect("listener");
+        let name = UnixAbstractName::from_slice(b"nilix-fionread-listen").expect("name");
+        bind_unix_abstract(&listener, name).expect("bind");
+        listen_unix(&listener, 4).expect("listen");
+        assert_eq!(listener.fionread_bytes(), Err(SyscallError::EINVAL));
         close_unix_socket(listener.id);
     }
 }

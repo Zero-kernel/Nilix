@@ -1235,7 +1235,7 @@ pub fn current_syscall_frame_binding() -> (u64, u64) {
 /// PCB-saved pair, so the owner-checked mutable accessor yields the live frame after a
 /// blocked syscall has resumed (the block zeroed the per-CPU `frame_ptr`).
 #[inline]
-pub(super) fn publish_syscall_frame_binding(frame_ptr: u64, owner_pid: u64) {
+pub fn publish_syscall_frame_binding(frame_ptr: u64, owner_pid: u64) {
     if let Some(&cb) = SET_FRAME_BINDING_CALLBACK.get() {
         cb(frame_ptr, owner_pid);
     }

@@ -2776,6 +2776,31 @@ impl SocketState {
         }
     }
 
+    /// Return the unread byte count for Linux `ioctl(FIONREAD / SIOCINQ)`.
+    ///
+    /// Follows Linux semantics:
+    /// - Listening TCP sockets return `Err(SocketError::InvalidState)` (`EINVAL`).
+    /// - Connected/closing TCP sockets return buffered `recv_buffer.len()`.
+    /// - UDP / Raw datagram sockets return the length of the next queued datagram (or 0).
+    ///
+    /// Lock discipline: holds at most one socket sub-lock (`listen`, `tcp`, or `rx_queue`)
+    /// at a time, never nesting them.
+    pub fn fionread_bytes(&self) -> Result<usize, SocketError> {
+        match self.ty {
+            SocketType::Stream => {
+                if self.listen.lock().is_some() {
+                    return Err(SocketError::InvalidState);
+                }
+                let tg = self.tcp.lock();
+                Ok(tg.as_ref().map_or(0, |tcp| tcp.control.recv_buffer.len()))
+            }
+            _ => {
+                let queue = self.rx_queue.lock();
+                Ok(queue.first().map_or(0, |pkt| pkt.data.len()))
+            }
+        }
+    }
+
     /// Get a clone of the TCP state waiters (for blocking connect/wakeups).
     fn tcp_waiters(&self) -> Option<WaitQueueArc> {
         self.tcp
@@ -20740,5 +20765,61 @@ mod tests {
         table.close(m2.id);
         assert!(!crate::igmp::is_member(ns.0, group));
         table.close(non_member.id);
+    }
+
+    #[test]
+    fn socket_fionread_reports_udp_next_datagram_and_rejects_tcp_listener() {
+        mm::publish_heap_budgets();
+        let table = SocketTable::new();
+        let ns = NamespaceId(77_003);
+        let ctx = ProcessCtx::new(21, 21, 0, 0, 0, 0);
+        let lbl = SocketLabel {
+            creator: ctx,
+            secmark: 0,
+        };
+
+        let udp = table.create_udp_socket(lbl, ns).expect("create udp");
+        let port = table
+            .bind_udp(
+                &udp,
+                &ctx,
+                CapId::INVALID,
+                Ipv4Addr::new(127, 0, 0, 1),
+                None,
+                false,
+                BindCharge::Ephemeral,
+            )
+            .expect("bind udp");
+        assert_eq!(udp.fionread_bytes(), Ok(0));
+        assert!(table.deliver_udp(ns, port, Ipv4Addr::new(127, 0, 0, 1), 50001, b"first", 1,));
+        assert!(table.deliver_udp(
+            ns,
+            port,
+            Ipv4Addr::new(127, 0, 0, 1),
+            50001,
+            b"second-longer",
+            2,
+        ));
+        assert_eq!(udp.fionread_bytes(), Ok(5));
+        table.close(udp.id);
+
+        let tcp = table.create_tcp_socket(lbl, ns).expect("create tcp");
+        assert_eq!(tcp.fionread_bytes(), Ok(0));
+        table
+            .bind_tcp(
+                &tcp,
+                &ctx,
+                CapId::INVALID,
+                Ipv4Addr::new(127, 0, 0, 1),
+                None,
+                false,
+                BindCharge::Ephemeral,
+            )
+            .expect("bind tcp");
+        table
+            .listen(&tcp, &ctx, CapId::INVALID, 8, false)
+            .expect("listen tcp");
+        assert_eq!(tcp.fionread_bytes(), Err(SocketError::InvalidState));
+        table.close(tcp.id);
     }
 }

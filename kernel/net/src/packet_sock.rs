@@ -351,6 +351,20 @@ pub fn packet_socket_has_rx(sock_id: u64) -> bool {
         .is_some_and(|e| !e.rx_queue.is_empty())
 }
 
+/// Returns the first queued packet's payload length for an `AF_INET` `SOCK_RAW`
+/// (`PacketSockKind::InetRaw`) socket (`Ok(Some(0))` if empty), `Ok(None)` for
+/// `AF_PACKET` sockets, or `Err(())` if `sock_id` is not registered.
+pub fn inet_raw_fionread_bytes(sock_id: u64) -> Result<Option<usize>, ()> {
+    let reg = PACKET_SOCK_REGISTRY.read();
+    let entry = reg.sockets.get(&sock_id).ok_or(())?;
+    match entry.kind {
+        PacketSockKind::InetRaw { .. } => Ok(Some(
+            entry.rx_queue.front().map_or(0, |pkt| pkt.payload.len()),
+        )),
+        PacketSockKind::PacketRaw | PacketSockKind::PacketDgram => Ok(None),
+    }
+}
+
 /// Dequeue (or peek) the next captured frame/packet into `dst`.
 /// Returns `(copied_bytes, original_len, meta)`.
 pub fn recv_packet_socket(
@@ -977,5 +991,57 @@ mod tests {
         close_packet_socket(dgram_pkt_id);
         close_packet_socket(other_ns_id);
         close_packet_socket(icmp_raw_id);
+    }
+
+    #[test]
+    fn inet_raw_fionread_reports_next_packet_and_ignores_af_packet() {
+        let ns = 0x51a0u64;
+        let raw_pkt_id = create_packet_socket(ns, PacketSockKind::PacketRaw, ETH_P_ALL)
+            .expect("create AF_PACKET RAW");
+        let icmp_raw_id = create_packet_socket(
+            ns,
+            PacketSockKind::InetRaw {
+                proto: IPPROTO_ICMP,
+                hdrincl: false,
+            },
+            0,
+        )
+        .expect("create AF_INET SOCK_RAW ICMP");
+
+        assert_eq!(inet_raw_fionread_bytes(raw_pkt_id), Ok(None));
+        assert_eq!(inet_raw_fionread_bytes(icmp_raw_id), Ok(Some(0)));
+
+        let mut pkt1 = [0u8; 28];
+        pkt1[0] = 0x45;
+        pkt1[3] = 28;
+        pkt1[8] = 64;
+        pkt1[9] = IPPROTO_ICMP;
+        pkt1[12..16].copy_from_slice(&[10, 0, 0, 2]);
+        pkt1[16..20].copy_from_slice(&[10, 0, 0, 1]);
+
+        let mut pkt2 = [0u8; 40];
+        pkt2[0] = 0x45;
+        pkt2[3] = 40;
+        pkt2[8] = 64;
+        pkt2[9] = IPPROTO_ICMP;
+        pkt2[12..16].copy_from_slice(&[10, 0, 0, 2]);
+        pkt2[16..20].copy_from_slice(&[10, 0, 0, 1]);
+
+        tap_raw_ipv4(ns, &pkt1);
+        tap_raw_ipv4(ns, &pkt2);
+        assert_eq!(inet_raw_fionread_bytes(icmp_raw_id), Ok(Some(28)));
+
+        let mut buf = [0u8; 64];
+        let (n1, _, _) = recv_packet_socket(icmp_raw_id, &mut buf, false).expect("recv pkt1");
+        assert_eq!(n1, 28);
+        assert_eq!(inet_raw_fionread_bytes(icmp_raw_id), Ok(Some(40)));
+
+        let (n2, _, _) = recv_packet_socket(icmp_raw_id, &mut buf, false).expect("recv pkt2");
+        assert_eq!(n2, 40);
+        assert_eq!(inet_raw_fionread_bytes(icmp_raw_id), Ok(Some(0)));
+
+        close_packet_socket(raw_pkt_id);
+        close_packet_socket(icmp_raw_id);
+        assert_eq!(inet_raw_fionread_bytes(icmp_raw_id), Err(()));
     }
 }

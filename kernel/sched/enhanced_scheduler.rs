@@ -4451,6 +4451,7 @@ impl Scheduler {
                         drop(current_guard);
                         mm::heap_admission::set_current_owner(None);
                         process::set_current_pid(None);
+                        kernel_core::syscall::publish_syscall_frame_binding(0, 0);
                         process::note_context_switch(local_cpu);
                         if !selection.complete_cycle || candidate_deferred {
                             current_cpu().set_need_resched();
@@ -4532,6 +4533,13 @@ impl Scheduler {
                                 let old_spec_ib = (old.spec_ctrl_flags.load(Ordering::Acquire)
                                     & process::SPEC_FLAG_IB)
                                     != 0;
+                                let (fp, owner) =
+                                    kernel_core::syscall::current_syscall_frame_binding();
+                                if kernel_core::syscall::is_valid_frame_binding(fp, owner, old_pid)
+                                {
+                                    old.saved_frame_ptr = fp;
+                                    old.saved_frame_owner = owner;
+                                }
                                 Self::save_outgoing_tls_and_fpu(old_pid, &mut old);
                                 old.enter_ready_at(kernel_core::get_ticks());
                                 let old_ctx_ptr = &mut old.context as *mut _ as *mut ArchContext;
@@ -4542,6 +4550,7 @@ impl Scheduler {
                                 drop(current_guard);
                                 mm::heap_admission::set_current_owner(None);
                                 process::set_current_pid(None);
+                                kernel_core::syscall::publish_syscall_frame_binding(0, 0);
                                 process::note_context_switch(local_cpu);
                                 if !selection.complete_cycle
                                     || candidate_deferred
@@ -4978,6 +4987,7 @@ impl Scheduler {
         drop(current_guard);
         mm::heap_admission::set_current_owner(Some(next_heap_owner));
         process::set_current_pid(Some(next_pid));
+        kernel_core::syscall::publish_syscall_frame_binding(0, next_pid as u64);
         process::note_context_switch(local_cpu);
         record_sched_stat_switch(local_cpu);
 
