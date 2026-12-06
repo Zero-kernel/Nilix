@@ -223,6 +223,87 @@ pub(super) fn sys_ioctl_cloexec_fast_on_cpu(
     })
 }
 
+enum FionreadTarget {
+    Immediate(usize),
+    InetSocket(u64),
+    UnixSocket(Option<Arc<crate::unix_socket::UnixSocketState>>),
+}
+
+#[inline]
+fn resolve_fionread_target(desc: &crate::process::FileDescriptor) -> Option<FionreadTarget> {
+    if let Some(bytes) = desc.fionread_bytes_lockfree() {
+        return Some(FionreadTarget::Immediate(bytes));
+    }
+    if let Some(sf) = desc.as_any().downcast_ref::<SocketFile>() {
+        return Some(FionreadTarget::InetSocket(sf.socket_id));
+    }
+    if let Some(usf) = desc.as_any().downcast_ref::<UnixSocketFile>() {
+        return Some(FionreadTarget::UnixSocket(usf.resolve_sock()));
+    }
+    None
+}
+
+#[inline]
+fn eval_fionread_target(target: FionreadTarget) -> Result<i32, SyscallError> {
+    let bytes = match target {
+        FionreadTarget::Immediate(n) => n,
+        FionreadTarget::InetSocket(socket_id) => {
+            let sock = net::socket_table()
+                .get(socket_id)
+                .ok_or(SyscallError::EBADF)?;
+            sock.fionread_bytes().map_err(|_| SyscallError::EINVAL)?
+        }
+        FionreadTarget::UnixSocket(Some(sock)) => sock.fionread_bytes()?,
+        FionreadTarget::UnixSocket(None) => return Err(SyscallError::EBADF),
+    };
+    Ok(bytes.min(i32::MAX as usize) as i32)
+}
+
+/// Fast-leaf `ioctl(fd, FIONREAD, arg)` for pipes, AF_UNIX, and INET sockets.
+///
+/// Extracts lock-free pipe length or lightweight socket handle under `files_ptr`,
+/// drops `files_ptr` BEFORE acquiring any socket sub-lock or performing usercopy.
+#[inline(never)]
+pub(super) fn sys_ioctl_fionread_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    files_ptr: usize,
+    fd: i32,
+    arg: u64,
+) -> Option<SyscallResult> {
+    if files_ptr == 0 {
+        return None;
+    }
+    if fd < 0 {
+        return Some(Err(SyscallError::EBADF));
+    }
+    let target = unsafe {
+        crate::process::with_files_ptr_locked(files_ptr, |files| {
+            let Some(desc) = files.get_fd_direct(fd) else {
+                return Err(SyscallError::EBADF);
+            };
+            Ok(resolve_fionread_target(&desc))
+        })
+    };
+    let target = match target {
+        Ok(Some(t)) => t,
+        Ok(None) => return None,
+        Err(e) => return Some(Err(e)),
+    };
+    let bytes_i32 = match eval_fionread_target(target) {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+    if arg == 0 {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    let raw = bytes_i32.to_ne_bytes();
+    if crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, arg as *mut u8, &raw).is_err() {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    Some(Ok(0))
+}
+
 pub(super) fn sys_fcntl(
     fd: i32,
     cmd: i32,
@@ -3260,6 +3341,27 @@ pub(super) fn sys_ioctl(fd: i32, cmd: u64, arg: u64) -> SyscallResult {
     // Dispatch PTY master/slave ioctls (`TIOCGPTN`, `TIOCSPTLCK`, `TC*`, `TIOC*`).
     if let Some(res) = super::pty_ioctl::try_pty_ioctl(fd, cmd, arg) {
         return res;
+    }
+    // Dispatch `FIONREAD` (`0x541B` / `SIOCINQ`) for pipes, AF_UNIX, and INET sockets.
+    // Console/TTY descriptors return `None` here and fall through to `lookup_tty_ioctl_target`.
+    if cmd == 0x541B {
+        let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+        let target = crate::process::with_process_ref(pid, |process_arc| {
+            let proc = process_arc.lock();
+            let desc = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+            Ok::<_, SyscallError>(resolve_fionread_target(&desc))
+        })
+        .ok_or(SyscallError::ESRCH)??;
+        if let Some(target) = target {
+            let bytes_i32 = eval_fionread_target(target)?;
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let raw = bytes_i32.to_ne_bytes();
+            crate::usercopy::copy_to_user_safe(arg as *mut u8, &raw)
+                .map_err(|_| SyscallError::EFAULT)?;
+            return Ok(0);
+        }
     }
     // Dispatch `/dev/net/tun` ioctls (`TUNSETIFF`, `TUNGETIFF`, `TUNSETPERSIST`, `TUNGETFEATURES`).
     if let Some(res) = super::packet_sock::try_tuntap_ioctl(fd, cmd, arg) {

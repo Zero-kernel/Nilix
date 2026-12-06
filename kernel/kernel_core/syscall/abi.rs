@@ -794,6 +794,13 @@ impl crate::process::FileOps for SocketFile {
         Ok(())
     }
 
+    fn fionread_bytes(&self) -> Option<Result<usize, SyscallError>> {
+        let Some(socket) = net::socket_table().get(self.socket_id) else {
+            return Some(Err(SyscallError::EBADF));
+        };
+        Some(socket.fionread_bytes().map_err(|_| SyscallError::EINVAL))
+    }
+
     fn clone_box(&self) -> Result<crate::process::FileDescriptor, ()> {
         // Increment the SOCKET refcount on clone (for dup/fork POSIX semantics).
         //
@@ -1037,6 +1044,13 @@ impl crate::process::FileOps for UnixSocketFile {
         let sock = self.resolve_sock().ok_or(SyscallError::EBADF)?;
         sock.set_file_status_flags(flags);
         Ok(())
+    }
+
+    fn fionread_bytes(&self) -> Option<Result<usize, SyscallError>> {
+        let Some(sock) = self.resolve_sock() else {
+            return Some(Err(SyscallError::EBADF));
+        };
+        Some(sock.fionread_bytes())
     }
 
     fn clone_box(&self) -> Result<crate::process::FileDescriptor, ()> {

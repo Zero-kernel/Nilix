@@ -2731,6 +2731,16 @@ pub(super) fn maybe_deliver_pending_signal<'a>(
             flags,
             mask,
         } if !proc.in_signal_handler => {
+            // Tasks entering via Tier-0/Tier-1/FastLeafSlot do not pre-write
+            // `proc.saved_frame_ptr` at entry when they have not context-switched
+            // out; snapshot the live per-CPU binding first (always owner-bound
+            // by scheduler switch-in), falling back to the context-switch-saved
+            // PCB binding when the syscall blocked/preempted (`live_fp == 0`).
+            let (live_fp, live_owner) = current_syscall_frame_binding();
+            if is_valid_frame_binding(live_fp, live_owner, pid) {
+                proc.saved_frame_ptr = live_fp;
+                proc.saved_frame_owner = live_owner;
+            }
             let valid_fp =
                 is_valid_frame_binding(proc.saved_frame_ptr, proc.saved_frame_owner, pid);
             if valid_fp {

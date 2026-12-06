@@ -199,7 +199,9 @@ pub use helpers::{
     VfsStatNofollowCallback, VfsSymlinkCallback, VfsTruncateCallback, VfsUnlinkCallback,
     VfsUtimeSpec, VfsXattrNotifyCallbacks,
 };
-pub use helpers::{current_syscall_frame_binding, is_valid_frame_binding};
+pub use helpers::{
+    current_syscall_frame_binding, is_valid_frame_binding, publish_syscall_frame_binding,
+};
 pub(crate) use helpers::{
     get_vfs_modern_mount_callbacks, get_vfs_xattr_notify_callbacks, stage_pending_tls_bases,
     WAITER_REGISTRY_MAX_ENTRIES,
@@ -4133,6 +4135,16 @@ fn try_dispatch_tier1_leaf(
                 return None;
             }
             match sys_ioctl_cloexec_fast_on_cpu(files_ptr, arg0 as i32, arg1 == 0x5451) {
+                Some(r) => r,
+                None => return None,
+            }
+        }
+        16 if arg1 == 0x541B => {
+            let files_ptr = slot.files_table_ptr();
+            if !slot.verify_seqlock() {
+                return None;
+            }
+            match sys_ioctl_fionread_fast_on_cpu(cpu, pid, files_ptr, arg0 as i32, arg2) {
                 Some(r) => r,
                 None => return None,
             }

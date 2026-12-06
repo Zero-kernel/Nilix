@@ -1047,6 +1047,24 @@ impl UnixSocketState {
         self.inner.lock().state == UnixConnState::Listening
     }
 
+    /// Return unread byte count for Linux `ioctl(FIONREAD / SIOCINQ)`.
+    ///
+    /// - Listening sockets return `EINVAL`.
+    /// - `SOCK_STREAM` returns total unread buffered bytes (`rx_queue` + `stream_ring`).
+    /// - `SOCK_DGRAM` / `SOCK_SEQPACKET` returns the size of the next queued message (or 0).
+    pub fn fionread_bytes(&self) -> Result<usize, crate::syscall::SyscallError> {
+        let inner = self.inner.lock();
+        if inner.state == UnixConnState::Listening {
+            return Err(crate::syscall::SyscallError::EINVAL);
+        }
+        match self.ty {
+            UnixSockType::Stream => Ok(self.total_queued_bytes(&inner)),
+            UnixSockType::Dgram | UnixSockType::SeqPacket => {
+                Ok(inner.rx_queue.front().map_or(0, |msg| msg.remaining_len()))
+            }
+        }
+    }
+
     #[inline]
     pub fn peer_cred(&self) -> Option<UnixPeerCred> {
         self.inner.lock().peer_cred
@@ -3891,6 +3909,67 @@ mod tests {
         );
 
         close_unix_socket(client.id);
+        close_unix_socket(listener.id);
+    }
+
+    #[test]
+    fn unix_socket_fionread_stream_dgram_and_listener() {
+        let ns = cap::NamespaceId(8842);
+        let cred = test_cred(1000, 1000, 1000);
+        let (sa, sb) =
+            create_unix_socketpair(UnixSockType::Stream, ns, test_ctx(201), cred).expect("pair");
+        assert_eq!(sa.fionread_bytes(), Ok(0));
+        assert_eq!(
+            send_unix_message(
+                &sb,
+                None,
+                payload(b"stream123"),
+                AdmittedVec::new(HeapClass::SocketPayload),
+                cred,
+                Some(0),
+            ),
+            Ok(9)
+        );
+        assert_eq!(sa.fionread_bytes(), Ok(9));
+        close_unix_socket(sa.id);
+        close_unix_socket(sb.id);
+
+        let (da, db) =
+            create_unix_socketpair(UnixSockType::Dgram, ns, test_ctx(202), cred).expect("dgram");
+        assert_eq!(da.fionread_bytes(), Ok(0));
+        assert_eq!(
+            send_unix_message(
+                &db,
+                None,
+                payload(b"abc"),
+                AdmittedVec::new(HeapClass::SocketPayload),
+                cred,
+                Some(0),
+            ),
+            Ok(3)
+        );
+        assert_eq!(
+            send_unix_message(
+                &db,
+                None,
+                payload(b"123456"),
+                AdmittedVec::new(HeapClass::SocketPayload),
+                cred,
+                Some(0),
+            ),
+            Ok(6)
+        );
+        // Datagram FIONREAD reports the length of the NEXT datagram, not total sum.
+        assert_eq!(da.fionread_bytes(), Ok(3));
+        close_unix_socket(da.id);
+        close_unix_socket(db.id);
+
+        let listener =
+            create_unix_socket(UnixSockType::Stream, ns, test_ctx(203), cred).expect("listener");
+        let name = UnixAbstractName::from_slice(b"nilix-fionread-listen").expect("name");
+        bind_unix_abstract(&listener, name).expect("bind");
+        listen_unix(&listener, 4).expect("listen");
+        assert_eq!(listener.fionread_bytes(), Err(SyscallError::EINVAL));
         close_unix_socket(listener.id);
     }
 }
