@@ -43,7 +43,7 @@ impl DevFs {
         // reach DRIVER_OK. Later publication uses insert_unique_reserved and is
         // therefore allocator-independent.
         devices
-            .try_reserve_exact(9 + block::MAX_BLOCK_DEVICES)
+            .try_reserve_exact(11 + block::MAX_BLOCK_DEVICES)
             .expect("devfs: boot block-node slot reservation OOM");
 
         let null_inode = Arc::new(NullDevInode::new(fs_id));
@@ -102,6 +102,16 @@ impl DevFs {
         devices
             .try_insert("net".into(), net_dir_inode)
             .expect("devfs: boot /dev/net registration OOM");
+
+        let loop_ctl_inode = Arc::new(LoopControlDevInode::new(fs_id));
+        devices
+            .try_insert("loop-control".into(), loop_ctl_inode)
+            .expect("devfs: boot /dev/loop-control registration OOM");
+
+        let fuse_inode = Arc::new(FuseDevInode::new(fs_id));
+        devices
+            .try_insert("fuse".into(), fuse_inode)
+            .expect("devfs: boot /dev/fuse registration OOM");
 
         let root = Arc::new(DevDirInode {
             fs_id,
@@ -904,6 +914,155 @@ impl Inode for TunDevInode {
     }
 }
 
+/// `/dev/loop-control` (10:237) loop device control character device inode.
+struct LoopControlDevInode {
+    fs_id: u64,
+    ino: u64,
+}
+
+impl LoopControlDevInode {
+    fn new(fs_id: u64) -> Self {
+        Self { fs_id, ino: 12 }
+    }
+}
+
+impl Inode for LoopControlDevInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::char_device(0o660),
+            nlink: 1,
+            uid: 0,
+            gid: 6,
+            rdev: make_dev(10, 237),
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Err(FsError::Invalid)
+    }
+
+    fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::Invalid)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// `/dev/fuse` (10:229) FUSE daemon transport character device inode.
+struct FuseDevInode {
+    fs_id: u64,
+    ino: u64,
+}
+
+impl FuseDevInode {
+    fn new(fs_id: u64) -> Self {
+        Self { fs_id, ino: 13 }
+    }
+}
+
+impl Inode for FuseDevInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::char_device(0o666),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: make_dev(
+                kernel_core::fuse_channel::FUSE_DEV_MAJOR,
+                kernel_core::fuse_channel::FUSE_DEV_MINOR,
+            ),
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_path() {
+            let inode: Arc<dyn Inode> = self;
+            return Ok(prepared.finalize(inode, flags, false));
+        }
+        let endpoint = kernel_core::fuse_channel::FuseDevEndpoint::open_new()
+            .map_err(crate::devpts::syscall_to_fs_error)?;
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize_fuse_dev(inode, flags, endpoint))
+    }
+
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Err(FsError::Io)
+    }
+
+    fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::Io)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// True if `inode` is the `/dev/loop-control` character device.
+pub(crate) fn is_loop_control_inode(inode: &dyn Inode) -> bool {
+    inode.as_any().is::<LoopControlDevInode>()
+}
+
+/// True if `inode` is the `/dev/fuse` character device.
+pub(crate) fn is_fuse_dev_inode(inode: &dyn Inode) -> bool {
+    inode.as_any().is::<FuseDevInode>()
+}
+
 /// Empty mountpoint directory inode inside `devfs` (e.g. `/dev/pts`).
 struct DevMountDirInode {
     fs_id: u64,
@@ -1037,7 +1196,11 @@ impl Inode for BlockDevInode {
 
     fn stat(&self) -> Result<Stat, FsError> {
         let geometry = self.device.geometry().map_err(|_| FsError::Invalid)?;
-        let minor = block::get_device_minor(self.device.name()).unwrap_or(self.minor);
+        let minor = self
+            .device
+            .dev_minor_override()
+            .or_else(|| block::get_device_minor(self.device.name()))
+            .unwrap_or(self.minor);
         Ok(Stat {
             dev: self.fs_id,
             ino: self.ino,
@@ -1045,7 +1208,7 @@ impl Inode for BlockDevInode {
             nlink: 1,
             uid: 0,
             gid: 6, // disk group
-            rdev: make_dev(block::BLOCK_DEV_MAJOR, minor),
+            rdev: make_dev(self.device.dev_major(), minor),
             size: geometry.capacity_bytes(),
             blksize: geometry.sector_size(),
             blocks: geometry.stat_blocks(),
@@ -1060,8 +1223,17 @@ impl Inode for BlockDevInode {
         flags: OpenFlags,
         prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
+        let loop_guard = if !flags.is_path() {
+            crate::loopdev::acquire_loop_open_guard(&self.device)
+        } else {
+            None
+        };
         let inode: Arc<dyn Inode> = self;
-        Ok(prepared.finalize(inode, flags, true))
+        if let Some(guard) = loop_guard {
+            Ok(prepared.finalize_loop_dev(inode, flags, guard))
+        } else {
+            Ok(prepared.finalize(inode, flags, true))
+        }
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {

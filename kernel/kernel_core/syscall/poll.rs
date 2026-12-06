@@ -62,6 +62,10 @@ pub(super) enum FdKind {
         ns_id: u64,
         ifindex: u32,
     },
+    /// A `/dev/fuse` fd (Copy-only connection ID).
+    FuseDev {
+        conn_id: u64,
+    },
     /// A live epoll fd (cap validated under the Process lock).
     Epoll {
         epoll_id: u64,
@@ -111,6 +115,7 @@ impl FdKind {
             Self::NetlinkSocket { netlink_id } => Some(WaitKey::NetlinkSocket(*netlink_id)),
             Self::PacketSocket { packet_id, .. } => Some(WaitKey::PacketSocket(*packet_id)),
             Self::TunTap { dev_id, .. } => (*dev_id != 0).then_some(WaitKey::TunTap(*dev_id)),
+            Self::FuseDev { conn_id } => Some(WaitKey::FuseDev(*conn_id)),
             Self::Epoll { epoll_id } => Some(WaitKey::Epoll(*epoll_id)),
             Self::EventFd { eventfd_id } => Some(WaitKey::EventFd(*eventfd_id)),
             Self::TimerFd { timerfd_id } => Some(WaitKey::TimerFd(*timerfd_id)),
@@ -236,6 +241,7 @@ pub(super) fn poll_classify_ops(
             ns_id,
             ifindex,
         },
+        crate::poll::PollArm::FuseDev { conn_id } => FdKind::FuseDev { conn_id },
         crate::poll::PollArm::Pty { pty_gen, is_master } => FdKind::Pty { pty_gen, is_master },
         crate::poll::PollArm::Epoll { cap_id, epoll_id } => {
             match process.capability_lookup(cap_id) {
@@ -437,6 +443,9 @@ pub(super) fn poll_probe(kind: &FdKind) -> i16 {
         },
         FdKind::TunTap { ns_id, ifindex, .. } => {
             status_to_bits(&crate::tuntap::poll_status_for_ifindex(*ns_id, *ifindex))
+        }
+        FdKind::FuseDev { conn_id } => {
+            status_to_bits(&crate::fuse_channel::poll_fuse_dev(*conn_id))
         }
         FdKind::Pty { pty_gen, is_master } => {
             status_to_bits(&crate::pty::poll_status_by_generation(*pty_gen, *is_master))

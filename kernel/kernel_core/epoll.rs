@@ -137,6 +137,9 @@ pub enum EpollTarget {
         ns_id: u64,
         ifindex: u32,
     },
+    FuseDev {
+        conn_id: u64,
+    },
     Epoll {
         epoll_id: u64,
     },
@@ -287,6 +290,9 @@ pub fn probe_epoll_target(target: &EpollTarget, depth_remaining: usize) -> u32 {
         },
         EpollTarget::TunTap { ns_id, ifindex, .. } => {
             poll_status_to_epoll_bits(&crate::tuntap::poll_status_for_ifindex(*ns_id, *ifindex))
+        }
+        EpollTarget::FuseDev { conn_id } => {
+            poll_status_to_epoll_bits(&crate::fuse_channel::poll_fuse_dev(*conn_id))
         }
         EpollTarget::Pty { pty_gen, is_master } => {
             poll_status_to_epoll_bits(&crate::pty::poll_status_by_generation(*pty_gen, *is_master))

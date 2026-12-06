@@ -83,6 +83,10 @@ pub enum WaitKey {
     PtyMaster(u64),
     /// PTY slave endpoint readiness (keyed by unique `PtyPair::generation`).
     PtySlave(u64),
+    /// `/dev/fuse` character device readiness (keyed by `FuseChannel::conn_id`).
+    FuseDev(u64),
+    /// Synchronous FUSE VFS request reply waiter (keyed by request `unique` ID).
+    FuseReply(u64),
     /// Physical console / stdin input readiness.
     ConsoleStdin,
     /// Physical console / stdout-stderr output identity (always writable).
@@ -114,6 +118,8 @@ impl WaitKey {
             Self::PosixMq(id) => (15, id),
             Self::PtyMaster(id) => (17, id),
             Self::PtySlave(id) => (18, id),
+            Self::FuseDev(id) => (23, id),
+            Self::FuseReply(id) => (24, id),
             Self::ConsoleStdin => (5, 0),
             Self::ConsoleOut => (6, 0),
         };

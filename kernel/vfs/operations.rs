@@ -48,6 +48,12 @@ impl block::BlockDevice for ReadOnlyBlockDevice {
     fn is_read_only(&self) -> bool {
         true
     }
+    fn dev_major(&self) -> u32 {
+        self.inner.dev_major()
+    }
+    fn dev_minor_override(&self) -> Option<u32> {
+        self.inner.dev_minor_override()
+    }
     fn parent_name(&self) -> Option<&str> {
         self.inner.parent_name()
     }
@@ -599,21 +605,21 @@ impl Vfs {
     ) -> Result<String, FsError> {
         let nlink_zero = handle.target.inode.stat()?.nlink == 0;
         let table = self.ensure_namespace_table(context.mount_namespace())?;
-        let _topology = topology::read();
-        let view = table.view.read();
+        let mut locks = path::ViewLock::new_releasable(&table);
         context.revalidate()?;
-        let root = path::handle_path(&context.fs.root, &view)?;
+        let root = path::handle_path(&context.fs.root, locks.view())?;
         let mut deleted = nlink_zero;
         let live_path = if let Some(loc) = handle.location() {
             if loc.unlinked {
                 deleted = true;
             } else if !deleted {
-                match loc
-                    .parent
-                    .mount
-                    .fs
-                    .lookup(&loc.parent.inode, loc.name.as_str())
-                {
+                let blocking = loc.parent.mount.fs.is_userspace_blocking();
+                match locks.with_released_if(blocking, || {
+                    loc.parent
+                        .mount
+                        .fs
+                        .lookup(&loc.parent.inode, loc.name.as_str())
+                }) {
                     Ok(ino) => {
                         if ino.fs_id() != handle.target.inode.fs_id()
                             || ino.ino() != handle.target.inode.ino()
@@ -625,7 +631,7 @@ impl Vfs {
                     Err(err) => return Err(err),
                 }
             }
-            match path::render_entry(&loc.parent, loc.name.as_str(), &root, &view) {
+            match path::render_entry_locks(&loc.parent, loc.name.as_str(), &root, &mut locks) {
                 Ok(rendered) => Some(rendered),
                 Err(FsError::NotFound | FsError::NameTooLong) => None,
                 Err(err) => return Err(err),
@@ -974,8 +980,8 @@ impl Vfs {
         if context.uid != 0 {
             return Err(FsError::PermDenied);
         }
-        let covered =
-            self.lookup_using(name, ResolveFlags::empty(), FinalLink::Follow, &context)?;
+        let (covered, covered_blocking) =
+            self.lookup_using_tracked(name, ResolveFlags::empty(), FinalLink::Follow, &context)?;
         lsm::hook_file_permission(&context.subject, covered.inode.ino(), 1)
             .map_err(|_| FsError::PermDenied)?;
         lsm::hook_file_mount(&context.subject, 0, hash_path(name), 0, 0)
@@ -987,18 +993,23 @@ impl Vfs {
         mutation.defer(&retirement)?;
         let mut view = table.view.write();
         context.revalidate()?;
-        let current = path::resolve(
-            &context,
-            &view,
-            name,
-            ResolveFlags::empty(),
-            FinalLink::Follow,
-            false,
-        )?
-        .found()?;
-        if !current.same(&covered) {
-            return Err(FsError::Again);
-        }
+        let current = if covered_blocking {
+            view.canonical_same_mount(&covered)?
+        } else {
+            let cur = path::resolve(
+                &context,
+                &view,
+                name,
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                false,
+            )?
+            .found()?;
+            if !cur.same(&covered) {
+                return Err(FsError::Again);
+            }
+            cur
+        };
         self.insert_mount(&table, &mut view, Some(&current), fs, &retirement)
     }
 
@@ -1006,7 +1017,8 @@ impl Vfs {
         if context.uid != 0 {
             return Err(FsError::PermDenied);
         }
-        let target = self.lookup_using(name, ResolveFlags::empty(), FinalLink::Follow, &context)?;
+        let (target, target_blocking) =
+            self.lookup_using_tracked(name, ResolveFlags::empty(), FinalLink::Follow, &context)?;
         lsm::hook_file_umount(&context.subject, hash_path(name), 0)
             .map_err(|_| FsError::PermDenied)?;
         let table = self.ensure_namespace_table(context.mount_namespace())?;
@@ -1015,17 +1027,24 @@ impl Vfs {
                 let _topology = topology::write();
                 let mut view = table.view.write();
                 context.revalidate()?;
-                let current = path::resolve(
-                    &context,
-                    &view,
-                    name,
-                    ResolveFlags::empty(),
-                    FinalLink::Follow,
-                    false,
-                )?
-                .found()?;
-                if !current.same(&target) {
-                    return Err(FsError::Again);
+                let parent_blocking = target
+                    .mount
+                    .parent
+                    .as_ref()
+                    .is_some_and(|p| p.target().fs.is_userspace_blocking());
+                if !target_blocking && !parent_blocking {
+                    let current = path::resolve(
+                        &context,
+                        &view,
+                        name,
+                        ResolveFlags::empty(),
+                        FinalLink::Follow,
+                        false,
+                    )?
+                    .found()?;
+                    if !current.same(&target) {
+                        return Err(FsError::Again);
+                    }
                 }
                 if Some(target.mount.id) == view.root
                     || target.inode.ino() != target.mount.fs.root_inode().ino()
@@ -1190,8 +1209,8 @@ impl Vfs {
             return Err(SyscallError::EPERM);
         }
 
-        let covered = self
-            .lookup_using(target, ResolveFlags::empty(), FinalLink::Follow, &context)
+        let (covered, covered_blocking) = self
+            .lookup_using_tracked(target, ResolveFlags::empty(), FinalLink::Follow, &context)
             .map_err(crate::manager::fs_error_to_syscall)?;
         if !covered.inode.is_dir() {
             return Err(SyscallError::ENOTDIR);
@@ -1251,19 +1270,25 @@ impl Vfs {
             context
                 .revalidate()
                 .map_err(crate::manager::fs_error_to_syscall)?;
-            let current = path::resolve(
-                &context,
-                &view,
-                target,
-                ResolveFlags::empty(),
-                FinalLink::Follow,
-                false,
-            )
-            .and_then(|r| r.found())
-            .map_err(crate::manager::fs_error_to_syscall)?;
-            if !current.same(&covered) {
-                return Err(SyscallError::EAGAIN);
-            }
+            let current = if covered_blocking {
+                view.canonical_same_mount(&covered)
+                    .map_err(crate::manager::fs_error_to_syscall)?
+            } else {
+                let cur = path::resolve(
+                    &context,
+                    &view,
+                    target,
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    false,
+                )
+                .and_then(|r| r.found())
+                .map_err(crate::manager::fs_error_to_syscall)?;
+                if !cur.same(&covered) {
+                    return Err(SyscallError::EAGAIN);
+                }
+                cur
+            };
             if !view
                 .mounts
                 .get(&current.mount.id)
@@ -1304,8 +1329,8 @@ impl Vfs {
                 Some(s) if !s.is_empty() => s,
                 _ => return Err(SyscallError::ENOENT),
             };
-            let src_resolved = self
-                .lookup_using(src_path, ResolveFlags::empty(), FinalLink::Follow, &context)
+            let (src_resolved, src_blocking) = self
+                .lookup_using_tracked(src_path, ResolveFlags::empty(), FinalLink::Follow, &context)
                 .map_err(crate::manager::fs_error_to_syscall)?;
             if !src_resolved.inode.is_dir() {
                 return Err(SyscallError::ENOTDIR);
@@ -1319,29 +1344,44 @@ impl Vfs {
             context
                 .revalidate()
                 .map_err(crate::manager::fs_error_to_syscall)?;
-            let current_src = path::resolve(
-                &context,
-                &view,
-                src_path,
-                ResolveFlags::empty(),
-                FinalLink::Follow,
-                false,
-            )
-            .and_then(|r| r.found())
-            .map_err(crate::manager::fs_error_to_syscall)?;
-            let current_dst = path::resolve(
-                &context,
-                &view,
-                target,
-                ResolveFlags::empty(),
-                FinalLink::Follow,
-                false,
-            )
-            .and_then(|r| r.found())
-            .map_err(crate::manager::fs_error_to_syscall)?;
-            if !current_src.same(&src_resolved) || !current_dst.same(&covered) {
-                return Err(SyscallError::EAGAIN);
-            }
+            let current_src = if src_blocking {
+                view.canonical_same_mount(&src_resolved)
+                    .map_err(crate::manager::fs_error_to_syscall)?
+            } else {
+                let cur = path::resolve(
+                    &context,
+                    &view,
+                    src_path,
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    false,
+                )
+                .and_then(|r| r.found())
+                .map_err(crate::manager::fs_error_to_syscall)?;
+                if !cur.same(&src_resolved) {
+                    return Err(SyscallError::EAGAIN);
+                }
+                cur
+            };
+            let current_dst = if covered_blocking {
+                view.canonical_same_mount(&covered)
+                    .map_err(crate::manager::fs_error_to_syscall)?
+            } else {
+                let cur = path::resolve(
+                    &context,
+                    &view,
+                    target,
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    false,
+                )
+                .and_then(|r| r.found())
+                .map_err(crate::manager::fs_error_to_syscall)?;
+                if !cur.same(&covered) {
+                    return Err(SyscallError::EAGAIN);
+                }
+                cur
+            };
             if !view
                 .mounts
                 .get(&current_src.mount.id)
@@ -1393,19 +1433,25 @@ impl Vfs {
             context
                 .revalidate()
                 .map_err(crate::manager::fs_error_to_syscall)?;
-            let current = path::resolve(
-                &context,
-                &view,
-                target,
-                ResolveFlags::empty(),
-                FinalLink::Follow,
-                false,
-            )
-            .and_then(|r| r.found())
-            .map_err(crate::manager::fs_error_to_syscall)?;
-            if !current.same(&covered) {
-                return Err(SyscallError::EAGAIN);
-            }
+            let current = if covered_blocking {
+                view.canonical_same_mount(&covered)
+                    .map_err(crate::manager::fs_error_to_syscall)?
+            } else {
+                let cur = path::resolve(
+                    &context,
+                    &view,
+                    target,
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    false,
+                )
+                .and_then(|r| r.found())
+                .map_err(crate::manager::fs_error_to_syscall)?;
+                if !cur.same(&covered) {
+                    return Err(SyscallError::EAGAIN);
+                }
+                cur
+            };
             if !view
                 .mounts
                 .get(&current.mount.id)
@@ -1439,8 +1485,8 @@ impl Vfs {
                 Some(s) if !s.is_empty() => s,
                 _ => return Err(SyscallError::ENOENT),
             };
-            let src_resolved = self
-                .lookup_using(src_path, ResolveFlags::empty(), FinalLink::Follow, &context)
+            let (src_resolved, src_blocking) = self
+                .lookup_using_tracked(src_path, ResolveFlags::empty(), FinalLink::Follow, &context)
                 .map_err(crate::manager::fs_error_to_syscall)?;
             let topology = topology::write();
             let mutation = topology.context(&context);
@@ -1452,29 +1498,44 @@ impl Vfs {
                 context
                     .revalidate()
                     .map_err(crate::manager::fs_error_to_syscall)?;
-                let current_src = path::resolve(
-                    &context,
-                    &view,
-                    src_path,
-                    ResolveFlags::empty(),
-                    FinalLink::Follow,
-                    false,
-                )
-                .and_then(|r| r.found())
-                .map_err(crate::manager::fs_error_to_syscall)?;
-                let current_dst = path::resolve(
-                    &context,
-                    &view,
-                    target,
-                    ResolveFlags::empty(),
-                    FinalLink::Follow,
-                    false,
-                )
-                .and_then(|r| r.found())
-                .map_err(crate::manager::fs_error_to_syscall)?;
-                if !current_src.same(&src_resolved) || !current_dst.same(&covered) {
-                    return Err(SyscallError::EAGAIN);
-                }
+                let current_src = if src_blocking {
+                    view.canonical_same_mount(&src_resolved)
+                        .map_err(crate::manager::fs_error_to_syscall)?
+                } else {
+                    let cur = path::resolve(
+                        &context,
+                        &view,
+                        src_path,
+                        ResolveFlags::empty(),
+                        FinalLink::Follow,
+                        false,
+                    )
+                    .and_then(|r| r.found())
+                    .map_err(crate::manager::fs_error_to_syscall)?;
+                    if !cur.same(&src_resolved) {
+                        return Err(SyscallError::EAGAIN);
+                    }
+                    cur
+                };
+                let current_dst = if covered_blocking {
+                    view.canonical_same_mount(&covered)
+                        .map_err(crate::manager::fs_error_to_syscall)?
+                } else {
+                    let cur = path::resolve(
+                        &context,
+                        &view,
+                        target,
+                        ResolveFlags::empty(),
+                        FinalLink::Follow,
+                        false,
+                    )
+                    .and_then(|r| r.found())
+                    .map_err(crate::manager::fs_error_to_syscall)?;
+                    if !cur.same(&covered) {
+                        return Err(SyscallError::EAGAIN);
+                    }
+                    cur
+                };
                 if !view
                     .mounts
                     .get(&current_src.mount.id)
@@ -1806,9 +1867,75 @@ impl Vfs {
                     None => None,
                 };
 
-                // Resolve layers, pin backing mounts, acquire writer guards, validate
-                // overlap/workdir emptiness, and publish the mount atomically under
-                // `topology::write()` + `table.view.write()` (zero TOCTOU window).
+                // Pre-resolve overlay layers using releasable locks so any FUSE
+                // layer or symlink is rejected BEFORE acquiring `topology::write()`.
+                let mut pre_lowers: mm::AdmittedVec<(ResolvedPath, bool)> =
+                    mm::AdmittedVec::new(mm::HeapClass::Vfs);
+                for raw_lower in lowerdir_raw.split(':') {
+                    if raw_lower.is_empty()
+                        || pre_lowers.len() >= crate::overlayfs::MAX_LOWER_LAYERS
+                    {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    let (lower_path, lower_blocking) = self
+                        .lookup_using_tracked(
+                            raw_lower,
+                            ResolveFlags::empty(),
+                            FinalLink::Follow,
+                            &context,
+                        )
+                        .map_err(crate::manager::fs_error_to_syscall)?;
+                    if !lower_path.inode.is_dir() {
+                        return Err(SyscallError::ENOTDIR);
+                    }
+                    if lower_path.mount.fs.is_userspace_blocking() {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    pre_lowers
+                        .try_push((lower_path, lower_blocking))
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                }
+                if pre_lowers.is_empty() {
+                    return Err(SyscallError::EINVAL);
+                }
+
+                let pre_upper_work = match (upperdir_opt, workdir_opt) {
+                    (Some(up_str), Some(wk_str)) => {
+                        let (up_path, up_blocking) = self
+                            .lookup_using_tracked(
+                                up_str,
+                                ResolveFlags::empty(),
+                                FinalLink::Follow,
+                                &context,
+                            )
+                            .map_err(crate::manager::fs_error_to_syscall)?;
+                        let (wk_path, wk_blocking) = self
+                            .lookup_using_tracked(
+                                wk_str,
+                                ResolveFlags::empty(),
+                                FinalLink::Follow,
+                                &context,
+                            )
+                            .map_err(crate::manager::fs_error_to_syscall)?;
+                        if !up_path.inode.is_dir() || !wk_path.inode.is_dir() {
+                            return Err(SyscallError::ENOTDIR);
+                        }
+                        if up_path.mount.fs.is_userspace_blocking()
+                            || wk_path.mount.fs.is_userspace_blocking()
+                        {
+                            return Err(SyscallError::EINVAL);
+                        }
+                        Some((
+                            (up_str, up_path, up_blocking),
+                            (wk_str, wk_path, wk_blocking),
+                        ))
+                    }
+                    _ => None,
+                };
+
+                // Revalidate non-blocking layers, acquire writer guards, validate
+                // overlap/workdir emptiness, and publish atomically under
+                // `topology::write()` + `table.view.write()`.
                 let topology = topology::write();
                 let mutation = topology.context(&context);
                 mutation
@@ -1820,24 +1947,33 @@ impl Vfs {
                     .map_err(crate::manager::fs_error_to_syscall)?;
 
                 let mut resolved_lowers = mm::AdmittedVec::new(mm::HeapClass::Vfs);
-                for raw_lower in lowerdir_raw.split(':') {
-                    if raw_lower.is_empty()
-                        || resolved_lowers.len() >= crate::overlayfs::MAX_LOWER_LAYERS
-                    {
-                        return Err(SyscallError::EINVAL);
-                    }
-                    let lower_path = path::resolve(
-                        &context,
-                        &view,
-                        raw_lower,
-                        ResolveFlags::empty(),
-                        FinalLink::Follow,
-                        false,
-                    )
-                    .and_then(|r| r.found())
-                    .map_err(crate::manager::fs_error_to_syscall)?;
+                for (raw_lower, (pre_lower, lower_blocking)) in
+                    lowerdir_raw.split(':').zip(pre_lowers.as_slice().iter())
+                {
+                    let lower_path = if *lower_blocking {
+                        view.canonical_same_mount(pre_lower)
+                            .map_err(crate::manager::fs_error_to_syscall)?
+                    } else {
+                        let cur = path::resolve(
+                            &context,
+                            &view,
+                            raw_lower,
+                            ResolveFlags::empty(),
+                            FinalLink::Follow,
+                            false,
+                        )
+                        .and_then(|r| r.found())
+                        .map_err(crate::manager::fs_error_to_syscall)?;
+                        if !cur.same(pre_lower) {
+                            return Err(SyscallError::EAGAIN);
+                        }
+                        cur
+                    };
                     if !lower_path.inode.is_dir() {
                         return Err(SyscallError::ENOTDIR);
+                    }
+                    if lower_path.mount.fs.is_userspace_blocking() {
+                        return Err(SyscallError::EINVAL);
                     }
                     resolved_lowers
                         .try_push(crate::overlayfs::OverlayLayer::pinned(
@@ -1847,14 +1983,15 @@ impl Vfs {
                         ))
                         .map_err(|_| SyscallError::ENOMEM)?;
                 }
-                if resolved_lowers.is_empty() {
-                    return Err(SyscallError::EINVAL);
-                }
 
-                let (resolved_upper, resolved_work, upper_guard, work_guard) =
-                    match (upperdir_opt, workdir_opt) {
-                        (Some(up_str), Some(wk_str)) => {
-                            let up_path = path::resolve(
+                let (resolved_upper, resolved_work, upper_guard, work_guard) = match pre_upper_work
+                {
+                    Some(((up_str, pre_up, up_blocking), (wk_str, pre_wk, wk_blocking))) => {
+                        let up_path = if up_blocking {
+                            view.canonical_same_mount(&pre_up)
+                                .map_err(crate::manager::fs_error_to_syscall)?
+                        } else {
+                            let cur = path::resolve(
                                 &context,
                                 &view,
                                 up_str,
@@ -1864,7 +2001,16 @@ impl Vfs {
                             )
                             .and_then(|r| r.found())
                             .map_err(crate::manager::fs_error_to_syscall)?;
-                            let wk_path = path::resolve(
+                            if !cur.same(&pre_up) {
+                                return Err(SyscallError::EAGAIN);
+                            }
+                            cur
+                        };
+                        let wk_path = if wk_blocking {
+                            view.canonical_same_mount(&pre_wk)
+                                .map_err(crate::manager::fs_error_to_syscall)?
+                        } else {
+                            let cur = path::resolve(
                                 &context,
                                 &view,
                                 wk_str,
@@ -1874,48 +2020,57 @@ impl Vfs {
                             )
                             .and_then(|r| r.found())
                             .map_err(crate::manager::fs_error_to_syscall)?;
-                            if !up_path.inode.is_dir() || !wk_path.inode.is_dir() {
-                                return Err(SyscallError::ENOTDIR);
+                            if !cur.same(&pre_wk) {
+                                return Err(SyscallError::EAGAIN);
                             }
-                            if up_path.mount.is_readonly() || wk_path.mount.is_readonly() {
-                                return Err(SyscallError::EROFS);
-                            }
-                            if up_path.inode.fs_id() != wk_path.inode.fs_id() {
-                                return Err(SyscallError::EINVAL);
-                            }
-                            if !crate::overlayfs::is_directory_empty(&wk_path.inode)
-                                .map_err(crate::manager::fs_error_to_syscall)?
-                            {
-                                return Err(SyscallError::ENOTEMPTY);
-                            }
-                            let up_guard =
-                                crate::path::MountWriterGuard::try_acquire(&up_path.mount)
-                                    .map_err(crate::manager::fs_error_to_syscall)?;
-                            let wk_guard = if !Arc::ptr_eq(&up_path.mount, &wk_path.mount) {
-                                Some(
-                                    crate::path::MountWriterGuard::try_acquire(&wk_path.mount)
-                                        .map_err(crate::manager::fs_error_to_syscall)?,
-                                )
-                            } else {
-                                None
-                            };
-                            (
-                                Some(crate::overlayfs::OverlayLayer::pinned(
-                                    Arc::clone(&up_path.mount.fs),
-                                    Arc::clone(&up_path.inode),
-                                    Arc::clone(&up_path.mount),
-                                )),
-                                Some(crate::overlayfs::OverlayLayer::pinned(
-                                    Arc::clone(&wk_path.mount.fs),
-                                    Arc::clone(&wk_path.inode),
-                                    Arc::clone(&wk_path.mount),
-                                )),
-                                Some(up_guard),
-                                wk_guard,
-                            )
+                            cur
+                        };
+                        if !up_path.inode.is_dir() || !wk_path.inode.is_dir() {
+                            return Err(SyscallError::ENOTDIR);
                         }
-                        _ => (None, None, None, None),
-                    };
+                        if up_path.mount.fs.is_userspace_blocking()
+                            || wk_path.mount.fs.is_userspace_blocking()
+                        {
+                            return Err(SyscallError::EINVAL);
+                        }
+                        if up_path.mount.is_readonly() || wk_path.mount.is_readonly() {
+                            return Err(SyscallError::EROFS);
+                        }
+                        if up_path.inode.fs_id() != wk_path.inode.fs_id() {
+                            return Err(SyscallError::EINVAL);
+                        }
+                        if !crate::overlayfs::is_directory_empty(&wk_path.inode)
+                            .map_err(crate::manager::fs_error_to_syscall)?
+                        {
+                            return Err(SyscallError::ENOTEMPTY);
+                        }
+                        let up_guard = crate::path::MountWriterGuard::try_acquire(&up_path.mount)
+                            .map_err(crate::manager::fs_error_to_syscall)?;
+                        let wk_guard = if !Arc::ptr_eq(&up_path.mount, &wk_path.mount) {
+                            Some(
+                                crate::path::MountWriterGuard::try_acquire(&wk_path.mount)
+                                    .map_err(crate::manager::fs_error_to_syscall)?,
+                            )
+                        } else {
+                            None
+                        };
+                        (
+                            Some(crate::overlayfs::OverlayLayer::pinned(
+                                Arc::clone(&up_path.mount.fs),
+                                Arc::clone(&up_path.inode),
+                                Arc::clone(&up_path.mount),
+                            )),
+                            Some(crate::overlayfs::OverlayLayer::pinned(
+                                Arc::clone(&wk_path.mount.fs),
+                                Arc::clone(&wk_path.inode),
+                                Arc::clone(&wk_path.mount),
+                            )),
+                            Some(up_guard),
+                            wk_guard,
+                        )
+                    }
+                    None => (None, None, None, None),
+                };
 
                 let overlay_fs = crate::overlayfs::OverlayFs::try_new_with_guards(
                     resolved_lowers,
@@ -1926,19 +2081,25 @@ impl Vfs {
                 )
                 .map_err(crate::manager::fs_error_to_syscall)?;
 
-                let current = path::resolve(
-                    &context,
-                    &view,
-                    target,
-                    ResolveFlags::empty(),
-                    FinalLink::Follow,
-                    false,
-                )
-                .and_then(|r| r.found())
-                .map_err(crate::manager::fs_error_to_syscall)?;
-                if !current.same(&covered) {
-                    return Err(SyscallError::EAGAIN);
-                }
+                let current = if covered_blocking {
+                    view.canonical_same_mount(&covered)
+                        .map_err(crate::manager::fs_error_to_syscall)?
+                } else {
+                    let cur = path::resolve(
+                        &context,
+                        &view,
+                        target,
+                        ResolveFlags::empty(),
+                        FinalLink::Follow,
+                        false,
+                    )
+                    .and_then(|r| r.found())
+                    .map_err(crate::manager::fs_error_to_syscall)?;
+                    if !cur.same(&covered) {
+                        return Err(SyscallError::EAGAIN);
+                    }
+                    cur
+                };
                 return self
                     .insert_mount_with_optional_fs_state(
                         &table,
@@ -1985,13 +2146,135 @@ impl Vfs {
                     return Err(SyscallError::EROFS);
                 }
                 let lease_key = Arc::as_ptr(&blk_dev) as *const () as usize;
+                let parent_lease_key = blk_dev
+                    .parent_name()
+                    .and_then(block::get_device)
+                    .map(|p| Arc::as_ptr(&p) as *const () as usize)
+                    .unwrap_or(0);
                 let mount_dev: Arc<dyn block::BlockDevice> = if (mount_flags & MS_RDONLY) != 0 {
                     Arc::try_new(ReadOnlyBlockDevice { inner: blk_dev })
                         .map_err(|_| SyscallError::ENOMEM)?
                 } else {
                     blk_dev
                 };
-                crate::ext2::Ext2Fs::mount_with_lease_key(mount_dev, lease_key)
+                crate::ext2::Ext2Fs::mount_with_lease_keys(mount_dev, lease_key, parent_lease_key)
+                    .map_err(crate::manager::fs_error_to_syscall)?
+            }
+            "vfat" | "fat32" | "msdos" => {
+                let mut fat_opts = crate::fat32::Fat32MountOptions::default();
+                if (mount_flags & MS_RDONLY) != 0 {
+                    fat_opts.readonly = true;
+                }
+                if let Some(opts) = non_empty_data {
+                    for tok in opts.split(',').filter(|t| !t.is_empty()) {
+                        if tok == "ro" {
+                            mount_flags |= MS_RDONLY;
+                            fat_opts.readonly = true;
+                        } else if tok == "rw" {
+                            if (flags & MS_RDONLY) != 0 {
+                                return Err(SyscallError::EINVAL);
+                            }
+                            mount_flags &= !MS_RDONLY;
+                            fat_opts.readonly = false;
+                        } else if tok == "nosuid" {
+                            mount_flags |= MS_NOSUID;
+                        } else if tok == "nodev" {
+                            mount_flags |= MS_NODEV;
+                        } else if tok == "noexec" {
+                            mount_flags |= MS_NOEXEC;
+                        } else if let Some(val) = tok.strip_prefix("uid=") {
+                            fat_opts.uid = val.parse::<u32>().map_err(|_| SyscallError::EINVAL)?;
+                        } else if let Some(val) = tok.strip_prefix("gid=") {
+                            fat_opts.gid = val.parse::<u32>().map_err(|_| SyscallError::EINVAL)?;
+                        } else if let Some(val) = tok.strip_prefix("umask=") {
+                            let m =
+                                u16::from_str_radix(val, 8).map_err(|_| SyscallError::EINVAL)?;
+                            fat_opts.fmask = m & 0o777;
+                            fat_opts.dmask = m & 0o777;
+                        } else if let Some(val) = tok.strip_prefix("fmask=") {
+                            let m =
+                                u16::from_str_radix(val, 8).map_err(|_| SyscallError::EINVAL)?;
+                            fat_opts.fmask = m & 0o777;
+                        } else if let Some(val) = tok.strip_prefix("dmask=") {
+                            let m =
+                                u16::from_str_radix(val, 8).map_err(|_| SyscallError::EINVAL)?;
+                            fat_opts.dmask = m & 0o777;
+                        } else if tok == "utf8"
+                            || tok.starts_with("shortname=")
+                            || tok.starts_with("iocharset=")
+                            || tok.starts_with("codepage=")
+                            || tok.starts_with("errors=")
+                        {
+                            // Accepted standard vfat compatibility options.
+                        } else {
+                            return Err(SyscallError::EINVAL);
+                        }
+                    }
+                }
+                let src_path = source
+                    .filter(|s| !s.is_empty())
+                    .ok_or(SyscallError::EINVAL)?;
+                let src_inode = self
+                    .lookup_path(src_path)
+                    .map_err(crate::manager::fs_error_to_syscall)?;
+                let blk_dev = crate::devfs::block_device_from_inode(src_inode.as_ref())
+                    .ok_or(SyscallError::EINVAL)?;
+                if blk_dev.is_read_only() && (mount_flags & MS_RDONLY) == 0 {
+                    return Err(SyscallError::EROFS);
+                }
+                let lease_key = Arc::as_ptr(&blk_dev) as *const () as usize;
+                let parent_lease_key = blk_dev
+                    .parent_name()
+                    .and_then(block::get_device)
+                    .map(|p| Arc::as_ptr(&p) as *const () as usize)
+                    .unwrap_or(0);
+                let mount_dev: Arc<dyn block::BlockDevice> = if (mount_flags & MS_RDONLY) != 0 {
+                    fat_opts.readonly = true;
+                    Arc::try_new(ReadOnlyBlockDevice { inner: blk_dev })
+                        .map_err(|_| SyscallError::ENOMEM)?
+                } else {
+                    blk_dev
+                };
+                crate::fat32::Fat32Fs::mount_with_options_and_parent(
+                    mount_dev,
+                    lease_key,
+                    parent_lease_key,
+                    fat_opts,
+                )
+                .map_err(crate::manager::fs_error_to_syscall)?
+            }
+            s if s == "fuse" || s == "fuseblk" || s.starts_with("fuse.") => {
+                let data_str = non_empty_data.ok_or(SyscallError::EINVAL)?;
+                let mut fuse_opts = crate::fuse::parse_fuse_mount_options(data_str)?;
+                if (mount_flags & MS_RDONLY) != 0 {
+                    fuse_opts.readonly = true;
+                } else if fuse_opts.readonly {
+                    mount_flags |= MS_RDONLY;
+                }
+                for tok in data_str.split(',').filter(|t| !t.is_empty()) {
+                    match tok {
+                        "nosuid" => mount_flags |= MS_NOSUID,
+                        "nodev" => mount_flags |= MS_NODEV,
+                        "noexec" => mount_flags |= MS_NOEXEC,
+                        _ => {}
+                    }
+                }
+                let pid = kernel_core::process::current_pid().ok_or(SyscallError::ESRCH)?;
+                let fh = kernel_core::process::with_process_ref(pid, |p| {
+                    let proc = p.lock();
+                    let desc = proc.get_fd(fuse_opts.fd).ok_or(SyscallError::EBADF)?;
+                    desc.as_any()
+                        .downcast_ref::<crate::traits::FileHandle>()
+                        .cloned()
+                        .ok_or(SyscallError::EINVAL)
+                })
+                .ok_or(SyscallError::ESRCH)??;
+                if !fh.flags().is_readable() || !fh.flags().is_writable() {
+                    return Err(SyscallError::EINVAL);
+                }
+                let fuse_end = fh.fuse_endpoint().ok_or(SyscallError::EINVAL)?;
+                let channel = fuse_end.channel();
+                crate::fuse::FuseFs::mount(channel, fuse_opts)
                     .map_err(crate::manager::fs_error_to_syscall)?
             }
             _ => return Err(SyscallError::ENODEV),
@@ -2014,19 +2297,25 @@ impl Vfs {
         context
             .revalidate()
             .map_err(crate::manager::fs_error_to_syscall)?;
-        let current = path::resolve(
-            &context,
-            &view,
-            target,
-            ResolveFlags::empty(),
-            FinalLink::Follow,
-            false,
-        )
-        .and_then(|r| r.found())
-        .map_err(crate::manager::fs_error_to_syscall)?;
-        if !current.same(&covered) {
-            return Err(SyscallError::EAGAIN);
-        }
+        let current = if covered_blocking {
+            view.canonical_same_mount(&covered)
+                .map_err(crate::manager::fs_error_to_syscall)?
+        } else {
+            let cur = path::resolve(
+                &context,
+                &view,
+                target,
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                false,
+            )
+            .and_then(|r| r.found())
+            .map_err(crate::manager::fs_error_to_syscall)?;
+            if !cur.same(&covered) {
+                return Err(SyscallError::EAGAIN);
+            }
+            cur
+        };
         self.insert_mount_with_optional_fs_state(
             &table,
             &mut view,
@@ -2096,8 +2385,8 @@ impl Vfs {
         } else {
             FinalLink::Follow
         };
-        let target = self
-            .lookup_using_raw(
+        let (target, target_blocking) = self
+            .lookup_using_raw_tracked(
                 name,
                 ResolveFlags::empty(),
                 final_link,
@@ -2117,19 +2406,26 @@ impl Vfs {
             context
                 .revalidate()
                 .map_err(crate::manager::fs_error_to_syscall)?;
-            let current = path::resolve_with_expire_policy(
-                &context,
-                &view,
-                name,
-                ResolveFlags::empty(),
-                final_link,
-                false,
-                (flags & MNT_EXPIRE) == 0,
-            )
-            .and_then(|r| r.found())
-            .map_err(crate::manager::fs_error_to_syscall)?;
-            if !current.same(&target) {
-                return Err(SyscallError::EAGAIN);
+            let parent_is_blocking = target
+                .mount
+                .parent
+                .as_ref()
+                .is_some_and(|p| p.target().fs.is_userspace_blocking());
+            if !target_blocking && !parent_is_blocking {
+                let current = path::resolve_with_expire_policy(
+                    &context,
+                    &view,
+                    name,
+                    ResolveFlags::empty(),
+                    final_link,
+                    false,
+                    (flags & MNT_EXPIRE) == 0,
+                )
+                .and_then(|r| r.found())
+                .map_err(crate::manager::fs_error_to_syscall)?;
+                if !current.same(&target) {
+                    return Err(SyscallError::EAGAIN);
+                }
             }
             if target.inode.ino() != target.mount.fs.root_inode().ino() {
                 return Err(SyscallError::EINVAL);
@@ -2150,7 +2446,6 @@ impl Vfs {
             // under `topology::write()`, with per-CPU `OPEN_PATH_CACHE` already
             // cleared by `topology::write()`).
             let caller_mount_ns = Arc::clone(context.mount_namespace());
-            drop(current);
             drop(target);
             drop(context);
 
@@ -2431,6 +2726,16 @@ impl Vfs {
         self.lookup_using_raw(name, flags, final_link, context, true)
     }
 
+    fn lookup_using_tracked(
+        &self,
+        name: &str,
+        flags: ResolveFlags,
+        final_link: FinalLink,
+        context: &OperationContext,
+    ) -> Result<(ResolvedPath, bool), FsError> {
+        self.lookup_using_raw_tracked(name, flags, final_link, context, true)
+    }
+
     fn lookup_using_raw(
         &self,
         name: &str,
@@ -2439,13 +2744,24 @@ impl Vfs {
         context: &OperationContext,
         clear_expire: bool,
     ) -> Result<ResolvedPath, FsError> {
+        self.lookup_using_raw_tracked(name, flags, final_link, context, clear_expire)
+            .map(|(resolved, _)| resolved)
+    }
+
+    fn lookup_using_raw_tracked(
+        &self,
+        name: &str,
+        flags: ResolveFlags,
+        final_link: FinalLink,
+        context: &OperationContext,
+        clear_expire: bool,
+    ) -> Result<(ResolvedPath, bool), FsError> {
         let table = self.ensure_namespace_table(context.mount_namespace())?;
-        let _topology = topology::read();
-        let view = table.view.read();
+        let mut locks = path::ViewLock::new_releasable(&table);
         context.revalidate()?;
-        let resolved = path::resolve_with_expire_policy(
+        let resolved = path::resolve_with_expire_policy_locks(
             context,
-            &view,
+            &mut locks,
             name,
             flags,
             final_link,
@@ -2456,7 +2772,9 @@ impl Vfs {
         if clear_expire {
             resolved.mount.clear_expire_mark();
         }
-        Ok(resolved)
+        let touched_blocking =
+            locks.touched_blocking() || resolved.mount.fs.is_userspace_blocking();
+        Ok((resolved, touched_blocking))
     }
 
     #[allow(clippy::type_complexity)]
@@ -2475,16 +2793,15 @@ impl Vfs {
         FsError,
     > {
         let table = self.ensure_namespace_table(context.mount_namespace())?;
-        let _topology = topology::read();
-        let view = table.view.read();
+        let mut locks = path::ViewLock::new_releasable(&table);
         context.revalidate()?;
         let (resolved, canonical, binding, parent_dir) =
-            path::resolve_at_with_canonical_path_and_parent(
-                context, &view, None, name, flags, final_link,
+            path::resolve_at_with_canonical_path_and_parent_locks(
+                context, &mut locks, None, name, flags, final_link,
             )?;
         Self::landlock_check_path(
             context,
-            &view,
+            locks.view(),
             &resolved,
             parent_dir.as_ref(),
             kernel_core::syscall::LANDLOCK_ACCESS_FS_EXECUTE,
@@ -2493,14 +2810,29 @@ impl Vfs {
             path::ExecBinding::ReusedHandle(existing) => existing,
             path::ExecBinding::NewLocation(location) => {
                 let handle = crate::path::ExecFileHandle::try_new(resolved.clone(), location)?;
-                // Register BEFORE releasing `_topology = topology::read()` so no
-                // concurrent `rename`/`unlink` (which takes `topology::write()`) can
-                // commit between capturing `location` and publishing this handle.
                 self.register_exec_handle(&handle)?;
                 handle
             }
         };
         Ok((resolved, canonical, handle))
+    }
+
+    fn observe_locks<R>(
+        &self,
+        context: &OperationContext,
+        observe: impl FnOnce(&mut path::ViewLock<'_>) -> Result<R, FsError>,
+    ) -> Result<R, FsError> {
+        if context.is_root_mount_ns() {
+            if let Some(table) = self.root_mount_table.get() {
+                let mut locks = path::ViewLock::new_releasable(table);
+                context.revalidate()?;
+                return observe(&mut locks);
+            }
+        }
+        let table = self.ensure_namespace_table(context.mount_namespace())?;
+        let mut locks = path::ViewLock::new_releasable(&table);
+        context.revalidate()?;
+        observe(&mut locks)
     }
 
     fn observe<R>(
@@ -3654,16 +3986,14 @@ impl Vfs {
             .ok_or(FsError::PermDenied)?;
         if is_root_ns {
             if let Some(table) = self.root_mount_table.get() {
-                let _topology = topology::read();
-                let view = table.view.read();
-                return path::render_cwd_into(&fs, &view, dst);
+                let mut locks = path::ViewLock::new_releasable(table);
+                return path::render_cwd_into_locks(&fs, &mut locks, dst);
             }
         }
         let ns = ns_opt.as_ref().unwrap_or(&*ROOT_MNT_NAMESPACE);
         let table = self.ensure_namespace_table(ns)?;
-        let _topology = topology::read();
-        let view = table.view.read();
-        path::render_cwd_into(&fs, &view, dst)
+        let mut locks = path::ViewLock::new_releasable(&table);
+        path::render_cwd_into_locks(&fs, &mut locks, dst)
     }
 
     pub fn lookup_path(&self, name: &str) -> Result<Arc<dyn Inode>, FsError> {
@@ -3936,52 +4266,39 @@ impl Vfs {
         if authorize_is_noop
             && !flags.is_create()
             && !flags.is_path()
+            && !crate::fuse::has_active_fuse_mounts()
             && context
                 .landlock_domain
                 .as_deref()
                 .is_none_or(|d| !d.has_fs_restrictions())
         {
-            let (resolved, stat_summary, writer_guard) = {
+            let fast_resolved = {
                 let _topology = topology::read();
                 let view = table.view.read();
-                context.revalidate()?;
-                let cache_eligible = base_handle.is_none()
-                    && resolve == ResolveFlags::empty()
-                    && context.is_root_mount_ns()
-                    && context.groups.is_empty()
-                    && name.starts_with('/')
-                    && !name.ends_with('/')
-                    && name.len() <= OPEN_PATH_CACHE_MAX_LEN
-                    && !name.contains('\0');
-                let cache_key = if cache_eligible {
-                    path::root_identity(&context.fs.root, &view).map(|(root_mnt_id, root_ino)| {
-                        (topology::sequence(), root_mnt_id, root_ino)
-                    })
-                } else {
+                // Re-check after acquiring `topology::read()` so a concurrent
+                // `mount -t fuse` cannot race past the pre-lock check.
+                if crate::fuse::has_active_fuse_mounts() {
                     None
-                };
-                let (path, open_stat, guard) = if let Some((seq, root_mnt_id, root_ino)) = cache_key
-                {
-                    if let Some(hit) = probe_open_path_cache(
-                        seq,
-                        view.epoch,
-                        root_mnt_id,
-                        root_ino,
-                        context.uid,
-                        context.gid,
-                        matches!(final_link, FinalLink::Follow),
-                        name,
-                    ) {
-                        let (st, g) = check_file(&hit)?;
-                        (hit, st, g)
+                } else {
+                    context.revalidate()?;
+                    let cache_eligible = base_handle.is_none()
+                        && resolve == ResolveFlags::empty()
+                        && context.is_root_mount_ns()
+                        && context.groups.is_empty()
+                        && name.starts_with('/')
+                        && !name.ends_with('/')
+                        && name.len() <= OPEN_PATH_CACHE_MAX_LEN
+                        && !name.contains('\0');
+                    let cache_key = if cache_eligible {
+                        path::root_identity(&context.fs.root, &view).map(
+                            |(root_mnt_id, root_ino)| (topology::sequence(), root_mnt_id, root_ino),
+                        )
                     } else {
-                        let (plan, static_no_symlink) = path::resolve_at_tracked(
-                            &context, &view, None, name, resolve, final_link, false,
-                        )?;
-                        let resolved_path = plan.found()?;
-                        let (st, g) = check_file(&resolved_path)?;
-                        if static_no_symlink && st.file_type == FileType::Regular {
-                            insert_open_path_cache(
+                        None
+                    };
+                    let (path, open_stat, guard) =
+                        if let Some((seq, root_mnt_id, root_ino)) = cache_key {
+                            if let Some(hit) = probe_open_path_cache(
                                 seq,
                                 view.epoch,
                                 root_mnt_id,
@@ -3990,92 +4307,121 @@ impl Vfs {
                                 context.gid,
                                 matches!(final_link, FinalLink::Follow),
                                 name,
-                                &resolved_path,
-                            );
-                        }
-                        (resolved_path, st, g)
-                    }
-                } else {
-                    let base = match base_handle {
-                        Some(h) => Some(h.resolved_path(&view)?),
-                        None => None,
-                    };
-                    let (plan, _) = path::resolve_at_tracked(
-                        &context,
-                        &view,
-                        base.as_ref(),
-                        name,
-                        resolve,
-                        final_link,
-                        false,
-                    )?;
-                    let resolved_path = plan.found()?;
-                    let (st, g) = check_file(&resolved_path)?;
-                    (resolved_path, st, g)
-                };
-                let summary = (open_stat.dev, open_stat.ino, open_stat.mode_raw());
-                (path, summary, guard)
-            };
-            let notify_info = if kernel_core::fs_notify::has_active_watches() && !flags.is_path() {
-                Some((
-                    resolved.inode.fs_id(),
-                    resolved.mount.id,
-                    resolved.inode.ino(),
-                    resolved.inode.is_dir(),
-                    crate::traits::make_fanotify_object(&resolved.mount, &resolved.inode),
-                ))
-            } else {
-                None
-            };
-            let prepared = prepared.with_writer_guard(writer_guard);
-            let prepared = if flags.is_truncate() && flags.is_writable() {
-                prepared.try_bind_path(&resolved, context)?
-            } else {
-                prepared.bind_mount_only_owned(resolved.mount)
-            };
-            let fd = resolved.inode.open(flags, prepared)?;
-            if let Some((fs_id, mount_id, ino, is_dir, obj)) = notify_info {
-                let mut open_mask = kernel_core::fs_notify::IN_OPEN;
-                if is_dir {
-                    open_mask |= kernel_core::fs_notify::IN_ISDIR;
+                            ) {
+                                let (st, g) = check_file(&hit)?;
+                                (hit, st, g)
+                            } else {
+                                let (plan, static_no_symlink) = path::resolve_at_tracked(
+                                    &context, &view, None, name, resolve, final_link, false,
+                                )?;
+                                let resolved_path = plan.found()?;
+                                let (st, g) = check_file(&resolved_path)?;
+                                if static_no_symlink && st.file_type == FileType::Regular {
+                                    insert_open_path_cache(
+                                        seq,
+                                        view.epoch,
+                                        root_mnt_id,
+                                        root_ino,
+                                        context.uid,
+                                        context.gid,
+                                        matches!(final_link, FinalLink::Follow),
+                                        name,
+                                        &resolved_path,
+                                    );
+                                }
+                                (resolved_path, st, g)
+                            }
+                        } else {
+                            let base = match base_handle {
+                                Some(h) => Some(h.resolved_path(&view)?),
+                                None => None,
+                            };
+                            let (plan, _) = path::resolve_at_tracked(
+                                &context,
+                                &view,
+                                base.as_ref(),
+                                name,
+                                resolve,
+                                final_link,
+                                false,
+                            )?;
+                            let resolved_path = plan.found()?;
+                            let (st, g) = check_file(&resolved_path)?;
+                            (resolved_path, st, g)
+                        };
+                    let summary = (open_stat.dev, open_stat.ino, open_stat.mode_raw());
+                    Some((path, summary, guard))
                 }
-                kernel_core::fs_notify::emit_vfs_event_with_object(
-                    fs_id,
-                    mount_id,
-                    ino,
-                    None,
-                    open_mask,
-                    0,
-                    None,
-                    obj.clone(),
-                );
-                if flags.is_truncate() && flags.is_writable() && !is_dir {
+            };
+            if let Some((resolved, stat_summary, writer_guard)) = fast_resolved {
+                let notify_info =
+                    if kernel_core::fs_notify::has_active_watches() && !flags.is_path() {
+                        Some((
+                            resolved.inode.fs_id(),
+                            resolved.mount.id,
+                            resolved.inode.ino(),
+                            resolved.inode.is_dir(),
+                            crate::traits::make_fanotify_object(&resolved.mount, &resolved.inode),
+                        ))
+                    } else {
+                        None
+                    };
+                let prepared = prepared.with_writer_guard(writer_guard);
+                let prepared = if flags.is_truncate() && flags.is_writable() {
+                    prepared.try_bind_path(&resolved, context)?
+                } else {
+                    prepared.bind_mount_only_owned(resolved.mount)
+                };
+                let fd = resolved.inode.open(flags, prepared)?;
+                if let Some((fs_id, mount_id, ino, is_dir, obj)) = notify_info {
+                    let mut open_mask = kernel_core::fs_notify::IN_OPEN;
+                    if is_dir {
+                        open_mask |= kernel_core::fs_notify::IN_ISDIR;
+                    }
                     kernel_core::fs_notify::emit_vfs_event_with_object(
                         fs_id,
                         mount_id,
                         ino,
                         None,
-                        kernel_core::fs_notify::IN_MODIFY,
+                        open_mask,
                         0,
                         None,
-                        obj,
+                        obj.clone(),
                     );
+                    if flags.is_truncate() && flags.is_writable() && !is_dir {
+                        kernel_core::fs_notify::emit_vfs_event_with_object(
+                            fs_id,
+                            mount_id,
+                            ino,
+                            None,
+                            kernel_core::fs_notify::IN_MODIFY,
+                            0,
+                            None,
+                            obj,
+                        );
+                    }
                 }
+                return Ok((fd, Some(stat_summary)));
             }
-            return Ok((fd, Some(stat_summary)));
         }
-        let (plan, static_no_symlink, seq_before, mut open_parent_dir, mut landlock_allow_truncate) = {
-            let _topology = topology::read();
+        let (
+            plan,
+            static_no_symlink,
+            seq_before,
+            mut open_parent_dir,
+            mut landlock_allow_truncate,
+            pass1_touched_blocking,
+        ) = {
+            let mut locks = path::ViewLock::new_releasable(&table);
             let seq = topology::sequence();
-            let view = table.view.read();
             context.revalidate()?;
             let base = match base_handle {
-                Some(h) => Some(h.resolved_path(&view)?),
+                Some(h) => Some(h.resolved_path(locks.view())?),
                 None => None,
             };
-            let (plan, stable, parent_dir) = path::resolve_at_tracked_with_parent(
+            let (plan, stable, parent_dir) = path::resolve_at_tracked_with_parent_locks(
                 &context,
-                &view,
+                &mut locks,
                 base.as_ref(),
                 name,
                 resolve,
@@ -4087,7 +4433,7 @@ impl Vfs {
                 Resolution::Found(path) => {
                     Self::landlock_check_path(
                         &context,
-                        &view,
+                        locks.view(),
                         path,
                         parent_dir.as_ref(),
                         Self::landlock_open_access(flags, path.inode.is_dir()),
@@ -4097,7 +4443,7 @@ impl Vfs {
                     } else {
                         Self::landlock_check_path(
                             &context,
-                            &view,
+                            locks.view(),
                             path,
                             parent_dir.as_ref(),
                             kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE,
@@ -4108,13 +4454,13 @@ impl Vfs {
                 Resolution::Missing { parent, .. } => {
                     let required = kernel_core::syscall::LANDLOCK_ACCESS_FS_MAKE_REG
                         | Self::landlock_open_access(flags, false);
-                    Self::landlock_check_path(&context, &view, parent, None, required)?;
+                    Self::landlock_check_path(&context, locks.view(), parent, None, required)?;
                     if flags.is_path() {
                         true
                     } else {
                         Self::landlock_check_path(
                             &context,
-                            &view,
+                            locks.view(),
                             parent,
                             None,
                             kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE,
@@ -4127,7 +4473,15 @@ impl Vfs {
                 Resolution::Found(_) => parent_dir.map(|p| p.inode),
                 Resolution::Missing { parent, .. } => Some(Arc::clone(&parent.inode)),
             };
-            (plan, stable, seq, captured_parent, allow_trunc)
+            let touched_blocking = locks.touched_blocking();
+            (
+                plan,
+                stable,
+                seq,
+                captured_parent,
+                allow_trunc,
+                touched_blocking,
+            )
         };
         let mut authorized_mode = None;
         let mut authorized_stat_summary: Option<(u64, u64, u32)> = None;
@@ -4189,85 +4543,88 @@ impl Vfs {
                     .map_err(|_| FsError::PermDenied)?;
             }
         }
-        let (resolved, created, created_parent_info, writer_guard) =
-            if let Resolution::Found(expected) = &plan {
-                // Existing-file open performs zero topology mutation: revalidate
-                // under a shared `topology::read()` lock instead of serializing
-                // all CPUs behind `topology::write()`.
-                let _topology = topology::read();
-                let view = table.view.read();
-                context.revalidate()?;
-                if static_no_symlink
-                    && base_handle.is_none()
-                    && topology::sequence() == seq_before
-                    && view.epoch == expected.epoch
-                {
-                    // Zero VFS structural/metadata mutations (`topology::write()`
-                    // covers create/unlink/rename/mount/umount/chmod/chown/setattr),
-                    // zero mount-view changes, and revalidated credentials/root/cwd
-                    // prove `name` still resolves identically to `expected`; acquire
-                    // any mount writer reservation under this same `topology::read()`.
-                    let (_, guard) = check_file(expected)?;
-                    (expected.clone(), false, None, guard)
-                } else {
-                    let base = match base_handle {
-                        Some(h) => Some(h.resolved_path(&view)?),
-                        None => None,
-                    };
-                    let (current, cur_parent) = path::resolve_at_with_parent_opt(
-                        &context,
-                        &view,
-                        base.as_ref(),
-                        name,
-                        resolve,
-                        final_link,
-                        false,
-                        flags.is_path(),
-                    )?;
-                    match current {
-                        Resolution::Found(current) if expected.same(&current) => {
-                            Self::landlock_check_path(
-                                &context,
-                                &view,
-                                &current,
-                                cur_parent.as_ref(),
-                                Self::landlock_open_access(flags, current.inode.is_dir()),
-                            )?;
-                            if !flags.is_path() && !current.inode.is_dir() {
-                                landlock_allow_truncate = Self::landlock_check_path(
-                                    &context,
-                                    &view,
-                                    &current,
-                                    cur_parent.as_ref(),
-                                    kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE,
-                                )
-                                .is_ok();
-                            }
-                            if let Some(p) = cur_parent {
-                                open_parent_dir = Some(p.inode);
-                            }
-                            let (stat, guard) = check_file(&current)?;
-                            if Some(stat.mode_raw()) != authorized_mode {
-                                return Err(FsError::Again);
-                            }
-                            authorized_stat_summary = Some((stat.dev, stat.ino, stat.mode_raw()));
-                            (current, false, None, guard)
-                        }
-                        _ => return Err(FsError::Again),
-                    }
-                }
+        let (resolved, created, created_parent_info, writer_guard) = if let Resolution::Found(
+            expected,
+        ) = &plan
+        {
+            // Existing-file open performs zero topology mutation: revalidate
+            // under a shared `topology::read()` lock (releasing around any
+            // userspace-blocking FUSE RPC) instead of serializing all CPUs
+            // behind `topology::write()`.
+            let mut locks = path::ViewLock::new_releasable(&table);
+            context.revalidate()?;
+            if static_no_symlink
+                && base_handle.is_none()
+                && topology::sequence() == seq_before
+                && locks.view().epoch == expected.epoch
+            {
+                let (_, guard) = locks
+                    .with_released_if(expected.mount.fs.is_userspace_blocking(), || {
+                        check_file(expected)
+                    })?;
+                (expected.clone(), false, None, guard)
             } else {
-                let topology = topology::write();
-                let mutation = topology.context(&context);
-                let view = table.view.read();
-                context.revalidate()?;
                 let base = match base_handle {
-                    Some(h) => Some(h.resolved_path(&view)?),
+                    Some(h) => Some(h.resolved_path(locks.view())?),
                     None => None,
                 };
-                let current = path::resolve_at(
+                let (current, cur_parent) = path::resolve_at_with_parent_opt_locks(
                     &context,
-                    &view,
+                    &mut locks,
+                    base.as_ref(),
+                    name,
+                    resolve,
+                    final_link,
+                    false,
+                    flags.is_path(),
+                )?;
+                match current {
+                    Resolution::Found(current) if expected.same(&current) => {
+                        Self::landlock_check_path(
+                            &context,
+                            locks.view(),
+                            &current,
+                            cur_parent.as_ref(),
+                            Self::landlock_open_access(flags, current.inode.is_dir()),
+                        )?;
+                        if !flags.is_path() && !current.inode.is_dir() {
+                            landlock_allow_truncate = Self::landlock_check_path(
+                                &context,
+                                locks.view(),
+                                &current,
+                                cur_parent.as_ref(),
+                                kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE,
+                            )
+                            .is_ok();
+                        }
+                        if let Some(p) = cur_parent {
+                            open_parent_dir = Some(p.inode);
+                        }
+                        let (stat, guard) = locks
+                            .with_released_if(current.mount.fs.is_userspace_blocking(), || {
+                                check_file(&current)
+                            })?;
+                        if Some(stat.mode_raw()) != authorized_mode {
+                            return Err(FsError::Again);
+                        }
+                        authorized_stat_summary = Some((stat.dev, stat.ino, stat.mode_raw()));
+                        (current, false, None, guard)
+                    }
+                    _ => return Err(FsError::Again),
+                }
+            }
+        } else if matches!(&plan, Resolution::Missing { parent, .. } if parent.mount.fs.is_userspace_blocking())
+        {
+            let (parent, create_name, view_epoch) = {
+                let mut locks = path::ViewLock::new_releasable(&table);
+                context.revalidate()?;
+                let base = match base_handle {
+                    Some(h) => Some(h.resolved_path(locks.view())?),
+                    None => None,
+                };
+                let current = path::resolve_at_locks(
+                    &context,
+                    &mut locks,
                     base.as_ref(),
                     name,
                     resolve,
@@ -4285,44 +4642,134 @@ impl Vfs {
                         if parent.mount.is_readonly() {
                             return Err(FsError::ReadOnly);
                         }
-                        if !context.permits(&parent.inode.stat()?, false, true, true) {
+                        let parent_stat = locks
+                            .with_released_if(parent.mount.fs.is_userspace_blocking(), || {
+                                parent.inode.stat()
+                            })?;
+                        if !context.permits(&parent_stat, false, true, true) {
                             return Err(FsError::PermDenied);
                         }
                         let required = kernel_core::syscall::LANDLOCK_ACCESS_FS_MAKE_REG
                             | Self::landlock_open_access(flags, false);
-                        Self::landlock_check_path(&context, &view, &parent, None, required)?;
+                        Self::landlock_check_path(&context, locks.view(), &parent, None, required)?;
                         if !flags.is_path() {
                             landlock_allow_truncate = Self::landlock_check_path(
                                 &context,
-                                &view,
+                                locks.view(),
                                 &parent,
                                 None,
                                 kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE,
                             )
                             .is_ok();
                         }
-                        open_parent_dir = Some(Arc::clone(&parent.inode));
-                        let mode = context.creation_mode(FileMode::regular(mode & 0o7777));
-                        let parent_ino = parent.inode.ino();
-                        let inode =
-                            parent
-                                .mount
-                                .fs
-                                .create(&parent.inode, &name, mode, &mutation)?;
-                        (
-                            ResolvedPath {
-                                mount: parent.mount,
-                                inode,
-                                epoch: view.epoch,
-                            },
-                            true,
-                            Some((parent_ino, name)),
-                            None,
-                        )
+                        let epoch = locks.view().epoch;
+                        (parent, name, epoch)
                     }
                     _ => return Err(FsError::Again),
                 }
             };
+            open_parent_dir = Some(Arc::clone(&parent.inode));
+            let mode = context.creation_mode(FileMode::regular(mode & 0o7777));
+            let parent_ino = parent.inode.ino();
+            let unlocked = topology::unlocked_for_userspace_fs();
+            let mutation = unlocked.context(&context);
+            let inode = parent
+                .mount
+                .fs
+                .create(&parent.inode, &create_name, mode, &mutation)?;
+            topology::notify_unlocked_mutation();
+            (
+                ResolvedPath {
+                    mount: parent.mount,
+                    inode,
+                    epoch: view_epoch,
+                },
+                true,
+                Some((parent_ino, create_name)),
+                None,
+            )
+        } else {
+            let topology = topology::write();
+            let mutation = topology.context(&context);
+            let view = table.view.read();
+            context.revalidate()?;
+            let current = if pass1_touched_blocking {
+                match &plan {
+                    Resolution::Missing { parent, name } => {
+                        let cur_parent = view.canonical_same_mount(parent)?;
+                        if cur_parent.mount.fs.lookup(&cur_parent.inode, name).is_ok() {
+                            return Err(FsError::Again);
+                        }
+                        Resolution::Missing {
+                            parent: cur_parent,
+                            name: name.clone(),
+                        }
+                    }
+                    _ => return Err(FsError::Again),
+                }
+            } else {
+                let base = match base_handle {
+                    Some(h) => Some(h.resolved_path(&view)?),
+                    None => None,
+                };
+                path::resolve_at(
+                    &context,
+                    &view,
+                    base.as_ref(),
+                    name,
+                    resolve,
+                    final_link,
+                    flags.is_create(),
+                )?
+            };
+            match (&plan, current) {
+                (
+                    Resolution::Missing {
+                        parent: expected,
+                        name: expected_name,
+                    },
+                    Resolution::Missing { parent, name },
+                ) if parent.same(expected) && name == *expected_name => {
+                    if parent.mount.is_readonly() {
+                        return Err(FsError::ReadOnly);
+                    }
+                    if !context.permits(&parent.inode.stat()?, false, true, true) {
+                        return Err(FsError::PermDenied);
+                    }
+                    let required = kernel_core::syscall::LANDLOCK_ACCESS_FS_MAKE_REG
+                        | Self::landlock_open_access(flags, false);
+                    Self::landlock_check_path(&context, &view, &parent, None, required)?;
+                    if !flags.is_path() {
+                        landlock_allow_truncate = Self::landlock_check_path(
+                            &context,
+                            &view,
+                            &parent,
+                            None,
+                            kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE,
+                        )
+                        .is_ok();
+                    }
+                    open_parent_dir = Some(Arc::clone(&parent.inode));
+                    let mode = context.creation_mode(FileMode::regular(mode & 0o7777));
+                    let parent_ino = parent.inode.ino();
+                    let inode = parent
+                        .mount
+                        .fs
+                        .create(&parent.inode, &name, mode, &mutation)?;
+                    (
+                        ResolvedPath {
+                            mount: parent.mount,
+                            inode,
+                            epoch: view.epoch,
+                        },
+                        true,
+                        Some((parent_ino, name)),
+                        None,
+                    )
+                }
+                _ => return Err(FsError::Again),
+            }
+        };
         let mut writer_guard = writer_guard;
         if created {
             resolved.mount.clear_expire_mark();
@@ -4341,16 +4788,15 @@ impl Vfs {
             // Creation selected this real inode. Its open hook executes with no
             // topology/filesystem lock, then identity is checked before opening.
             authorize(&context, &resolved, &stat)?;
-            let _topology = topology::read();
-            let view = table.view.read();
+            let mut locks = path::ViewLock::new_releasable(&table);
             context.revalidate()?;
             let base = match base_handle {
-                Some(h) => Some(h.resolved_path(&view)?),
+                Some(h) => Some(h.resolved_path(locks.view())?),
                 None => None,
             };
-            let current = path::resolve_at(
+            let current = path::resolve_at_locks(
                 &context,
-                &view,
+                &mut locks,
                 base.as_ref(),
                 name,
                 resolve,
@@ -4358,7 +4804,10 @@ impl Vfs {
                 false,
             )?
             .found()?;
-            let (cur_stat, guard) = check_file(&current)?;
+            let (cur_stat, guard) = locks
+                .with_released_if(current.mount.fs.is_userspace_blocking(), || {
+                    check_file(&current)
+                })?;
             if !current.same(&resolved) || cur_stat.mode_raw() != stat.mode.to_raw() {
                 return Err(FsError::Again);
             }
@@ -4470,11 +4919,15 @@ impl Vfs {
         context: OperationContext,
     ) -> Result<Arc<dyn Inode>, FsError> {
         let mode = context.creation_mode(mode);
-        let preflight = if lsm::is_permissive_noop() {
+        let preflight = if lsm::is_permissive_noop() && !crate::fuse::has_active_fuse_mounts() {
             None
         } else {
-            let (parent, name, trailing) =
-                self.observe(&context, |view| path::resolve_parent(&context, view, input))?;
+            let (parent, name, trailing, touched_blocking) =
+                self.observe_locks(&context, |locks| {
+                    let (parent, name, trailing) =
+                        path::resolve_parent_locks(&context, locks, input)?;
+                    Ok((parent, name, trailing, locks.touched_blocking()))
+                })?;
             if trailing && !mode.is_dir() {
                 return Err(FsError::NotDir);
             }
@@ -4482,29 +4935,90 @@ impl Vfs {
             if !context.permits(&stat, false, true, true) {
                 return Err(FsError::PermDenied);
             }
-            if mode.is_dir() {
-                lsm::hook_file_mkdir(&context.subject, stat.ino, hash_path(&name), mode.to_raw())
+            if !lsm::is_permissive_noop() {
+                if mode.is_dir() {
+                    lsm::hook_file_mkdir(
+                        &context.subject,
+                        stat.ino,
+                        hash_path(&name),
+                        mode.to_raw(),
+                    )
                     .map_err(|_| FsError::PermDenied)?;
-            } else {
-                lsm::hook_file_create(&context.subject, stat.ino, hash_path(&name), mode.to_raw())
+                } else {
+                    lsm::hook_file_create(
+                        &context.subject,
+                        stat.ino,
+                        hash_path(&name),
+                        mode.to_raw(),
+                    )
                     .map_err(|_| FsError::PermDenied)?;
+                }
             }
-            Some((parent, name))
+            if parent.mount.fs.is_userspace_blocking() {
+                self.observe_locks(&context, |locks| {
+                    Self::landlock_check_path(
+                        &context,
+                        locks.view(),
+                        &parent,
+                        None,
+                        Self::landlock_make_bit(mode.file_type),
+                    )
+                })?;
+                parent.mount.clear_expire_mark();
+                if parent.mount.is_readonly() {
+                    return Err(FsError::ReadOnly);
+                }
+                let fs_id = parent.inode.fs_id();
+                let mount_id = parent.mount.id;
+                let parent_ino = parent.inode.ino();
+                let unlocked = topology::unlocked_for_userspace_fs();
+                let mutation = unlocked.context(&context);
+                let created = parent
+                    .mount
+                    .fs
+                    .create(&parent.inode, &name, mode, &mutation)?;
+                topology::notify_unlocked_mutation();
+                let child_ino = created.ino();
+                let obj = crate::traits::make_fanotify_object(&parent.mount, &created);
+                let mut mask = kernel_core::fs_notify::IN_CREATE;
+                if mode.is_dir() {
+                    mask |= kernel_core::fs_notify::IN_ISDIR;
+                }
+                kernel_core::fs_notify::emit_vfs_event_with_object(
+                    fs_id,
+                    mount_id,
+                    child_ino,
+                    Some(parent_ino),
+                    mask,
+                    0,
+                    Some(&name),
+                    obj,
+                );
+                return Ok(created);
+            }
+            Some((parent, name, touched_blocking))
         };
         let table = self.ensure_namespace_table(context.mount_namespace())?;
         let topology = topology::write();
         let mutation = topology.context(&context);
         let view = table.view.read();
         context.revalidate()?;
-        let (current, current_name, trailing) = path::resolve_parent(&context, &view, input)?;
-        if trailing && !mode.is_dir() {
-            return Err(FsError::NotDir);
-        }
-        if let Some((parent, name)) = preflight {
-            if !current.same(&parent) || current_name != name {
-                return Err(FsError::Again);
+        let (current, current_name) = match preflight {
+            Some((parent, name, true)) => (view.canonical_same_mount(&parent)?, name),
+            preflight => {
+                let (current, current_name, trailing) =
+                    path::resolve_parent(&context, &view, input)?;
+                if trailing && !mode.is_dir() {
+                    return Err(FsError::NotDir);
+                }
+                if let Some((parent, name, _)) = preflight {
+                    if !current.same(&parent) || current_name != name {
+                        return Err(FsError::Again);
+                    }
+                }
+                (current, current_name)
             }
-        }
+        };
         if !context.permits(&current.inode.stat()?, false, true, true) {
             return Err(FsError::PermDenied);
         }
@@ -4566,8 +5080,10 @@ impl Vfs {
         if target.len() > 4096 || target.contains('\0') {
             return Err(FsError::NameTooLong);
         }
-        let (parent, name, trailing) =
-            self.observe(&context, |view| path::resolve_parent(&context, view, input))?;
+        let (parent, name, trailing, touched_blocking) = self.observe_locks(&context, |locks| {
+            let (parent, name, trailing) = path::resolve_parent_locks(&context, locks, input)?;
+            Ok((parent, name, trailing, locks.touched_blocking()))
+        })?;
         if trailing {
             return Err(FsError::NotDir);
         }
@@ -4582,15 +5098,43 @@ impl Vfs {
             hash_path(target),
         )
         .map_err(|_| FsError::PermDenied)?;
+        if parent.mount.fs.is_userspace_blocking() {
+            self.observe_locks(&context, |locks| {
+                Self::landlock_check_path(
+                    &context,
+                    locks.view(),
+                    &parent,
+                    None,
+                    kernel_core::syscall::LANDLOCK_ACCESS_FS_MAKE_SYM,
+                )
+            })?;
+            parent.mount.clear_expire_mark();
+            if parent.mount.is_readonly() {
+                return Err(FsError::ReadOnly);
+            }
+            let unlocked = topology::unlocked_for_userspace_fs();
+            let mutation = unlocked.context(&context);
+            parent
+                .mount
+                .fs
+                .symlink(&parent.inode, &name, target, &mutation)?;
+            topology::notify_unlocked_mutation();
+            return Ok(());
+        }
         let table = self.ensure_namespace_table(context.mount_namespace())?;
         let topology = topology::write();
         let mutation = topology.context(&context);
         let view = table.view.read();
         context.revalidate()?;
-        let (current, current_name, _) = path::resolve_parent(&context, &view, input)?;
-        if !current.same(&parent) || current_name != name {
-            return Err(FsError::Again);
-        }
+        let current = if touched_blocking {
+            view.canonical_same_mount(&parent)?
+        } else {
+            let (current, current_name, _) = path::resolve_parent(&context, &view, input)?;
+            if !current.same(&parent) || current_name != name {
+                return Err(FsError::Again);
+            }
+            current
+        };
         if !context.permits(&current.inode.stat()?, false, true, true) {
             return Err(FsError::PermDenied);
         }
@@ -4667,11 +5211,13 @@ impl Vfs {
         must_dir: Option<bool>,
         context: OperationContext,
     ) -> Result<(), FsError> {
-        let plan = |view: &MountView| {
-            let (parent, name, trailing) = path::resolve_parent(&context, view, input)?;
-            let victim = parent.mount.fs.lookup(&parent.inode, &name)?;
-            let stat = parent.inode.stat()?;
-            let child = victim.stat()?;
+        let plan_locks = |locks: &mut path::ViewLock<'_>| {
+            let (parent, name, trailing) = path::resolve_parent_locks(&context, locks, input)?;
+            let blocking = parent.mount.fs.is_userspace_blocking();
+            let victim = locks
+                .with_released_if(blocking, || parent.mount.fs.lookup(&parent.inode, &name))?;
+            let stat = locks.with_released_if(blocking, || parent.inode.stat())?;
+            let child = locks.with_released_if(blocking, || victim.stat())?;
             if trailing && !child.mode.is_dir() {
                 return Err(FsError::NotDir);
             }
@@ -4681,41 +5227,103 @@ impl Vfs {
             Self::sticky(&context, &stat, &child)?;
             Self::landlock_check_path(
                 &context,
-                view,
+                locks.view(),
                 &parent,
                 None,
                 Self::landlock_remove_bit(child.mode.is_dir()),
             )?;
-            Ok((parent, name, victim))
+            Ok((parent, name, victim, child, locks.touched_blocking()))
         };
-        let preflight = if lsm::is_permissive_noop() {
+        let preflight = if lsm::is_permissive_noop() && !crate::fuse::has_active_fuse_mounts() {
             None
         } else {
-            let (parent, name, victim) = self.observe(&context, plan)?;
-            if must_dir == Some(true) {
-                lsm::hook_file_rmdir(&context.subject, parent.inode.ino(), hash_path(&name))
-                    .map_err(|_| FsError::PermDenied)?;
-            } else {
-                lsm::hook_file_unlink(&context.subject, parent.inode.ino(), hash_path(&name))
-                    .map_err(|_| FsError::PermDenied)?;
+            let (parent, name, victim, child_stat, touched_blocking) =
+                self.observe_locks(&context, plan_locks)?;
+            if !lsm::is_permissive_noop() {
+                if must_dir == Some(true) {
+                    lsm::hook_file_rmdir(&context.subject, parent.inode.ino(), hash_path(&name))
+                        .map_err(|_| FsError::PermDenied)?;
+                } else {
+                    lsm::hook_file_unlink(&context.subject, parent.inode.ino(), hash_path(&name))
+                        .map_err(|_| FsError::PermDenied)?;
+                }
             }
-            Some((parent, name, victim))
+            if parent.mount.fs.is_userspace_blocking() {
+                if self.covered_in_any_namespace(&victim) {
+                    return Err(FsError::Busy);
+                }
+                parent.mount.clear_expire_mark();
+                if parent.mount.is_readonly() {
+                    return Err(FsError::ReadOnly);
+                }
+                let fs_id = parent.inode.fs_id();
+                let mount_id = parent.mount.id;
+                let parent_ino = parent.inode.ino();
+                let victim_ino = victim.ino();
+                let victim_is_dir = child_stat.mode.is_dir();
+                let last_link = child_stat.nlink <= 1;
+                let victim_exclusive = Arc::strong_count(&victim) == 1;
+                drop(victim);
+                let unlocked = topology::unlocked_for_userspace_fs();
+                let mutation = unlocked.context(&context);
+                parent
+                    .mount
+                    .fs
+                    .unlink(&parent.inode, &name, victim_ino, must_dir, &mutation)?;
+                topology::notify_unlocked_mutation();
+                invalidate_exec_image_cache_ino(victim_ino);
+                self.notify_exec_handles_unlinked(&parent, &name);
+                let mut mask = kernel_core::fs_notify::IN_DELETE;
+                if victim_is_dir {
+                    mask |= kernel_core::fs_notify::IN_ISDIR;
+                }
+                kernel_core::fs_notify::emit_vfs_event_with_object(
+                    fs_id,
+                    mount_id,
+                    victim_ino,
+                    Some(parent_ino),
+                    mask,
+                    0,
+                    Some(&name),
+                    None,
+                );
+                if last_link && victim_exclusive {
+                    kernel_core::fs_notify::notify_inode_destroyed(fs_id, victim_ino);
+                }
+                return Ok(());
+            }
+            Some((parent, name, victim, touched_blocking))
         };
         let table = self.ensure_namespace_table(context.mount_namespace())?;
         let topology = topology::write();
         let mutation = topology.context(&context);
         let view = table.view.read();
         context.revalidate()?;
-        let (current, current_name, current_victim) = plan(&view)?;
-        if let Some((parent, name, victim)) = preflight {
-            if !current.same(&parent)
-                || current_name != name
-                || current_victim.ino() != victim.ino()
-            {
-                return Err(FsError::Again);
+        let (current, current_name, current_victim) = match preflight {
+            Some((parent, name, victim, true)) => {
+                let current = view.canonical_same_mount(&parent)?;
+                let current_victim = current.mount.fs.lookup(&current.inode, &name)?;
+                if current_victim.ino() != victim.ino() {
+                    return Err(FsError::Again);
+                }
+                drop(victim);
+                (current, name, current_victim)
             }
-            drop(victim);
-        }
+            preflight => {
+                let mut borrowed = path::ViewLock::Borrowed(&view);
+                let (current, current_name, current_victim, _, _) = plan_locks(&mut borrowed)?;
+                if let Some((parent, name, victim, _)) = preflight {
+                    if !current.same(&parent)
+                        || current_name != name
+                        || current_victim.ino() != victim.ino()
+                    {
+                        return Err(FsError::Again);
+                    }
+                    drop(victim);
+                }
+                (current, current_name, current_victim)
+            }
+        };
         if self.covered_in_any_namespace(&current_victim) {
             return Err(FsError::Busy);
         }
@@ -4787,27 +5395,33 @@ impl Vfs {
         noreplace: bool,
         context: OperationContext,
     ) -> Result<(), FsError> {
-        let plan = |view: &MountView| {
-            let (old_parent, old_name, old_trailing) = path::resolve_parent(&context, view, old)?;
-            let (new_parent, new_name, new_trailing) = path::resolve_parent(&context, view, new)?;
+        let plan_locks = |locks: &mut path::ViewLock<'_>| {
+            let (old_parent, old_name, old_trailing) =
+                path::resolve_parent_locks(&context, locks, old)?;
+            let (new_parent, new_name, new_trailing) =
+                path::resolve_parent_locks(&context, locks, new)?;
             if old_parent.mount.id != new_parent.mount.id
                 || !Arc::ptr_eq(&old_parent.mount.state, &new_parent.mount.state)
             {
                 return Err(FsError::CrossDev);
             }
-            let fs = &old_parent.mount.fs;
-            let source = fs.lookup(&old_parent.inode, &old_name)?;
-            let dest = match fs.lookup(&new_parent.inode, &new_name) {
+            let blocking = old_parent.mount.fs.is_userspace_blocking();
+            let source = locks.with_released_if(blocking, || {
+                old_parent.mount.fs.lookup(&old_parent.inode, &old_name)
+            })?;
+            let dest = match locks.with_released_if(blocking, || {
+                old_parent.mount.fs.lookup(&new_parent.inode, &new_name)
+            }) {
                 Ok(inode) => Some(inode),
                 Err(FsError::NotFound) => None,
                 Err(error) => return Err(error),
             };
-            let source_stat = source.stat()?;
+            let source_stat = locks.with_released_if(blocking, || source.stat())?;
             if (old_trailing || new_trailing) && !source_stat.mode.is_dir() {
                 return Err(FsError::NotDir);
             }
-            let old_stat = old_parent.inode.stat()?;
-            let new_stat = new_parent.inode.stat()?;
+            let old_stat = locks.with_released_if(blocking, || old_parent.inode.stat())?;
+            let new_stat = locks.with_released_if(blocking, || new_parent.inode.stat())?;
             if !context.permits(&old_stat, false, true, true)
                 || !context.permits(&new_stat, false, true, true)
             {
@@ -4816,41 +5430,141 @@ impl Vfs {
             Self::sticky(&context, &old_stat, &source_stat)?;
             let mut dst_req = Self::landlock_make_bit(source_stat.mode.file_type);
             if let Some(dest) = &dest {
-                let dest_stat = dest.stat()?;
+                let dest_stat = locks.with_released_if(blocking, || dest.stat())?;
                 Self::sticky(&context, &new_stat, &dest_stat)?;
                 dst_req |= Self::landlock_remove_bit(dest_stat.mode.is_dir());
             }
             Self::landlock_check_path(
                 &context,
-                view,
+                locks.view(),
                 &old_parent,
                 None,
                 Self::landlock_remove_bit(source_stat.mode.is_dir()),
             )?;
-            Self::landlock_check_path(&context, view, &new_parent, None, dst_req)?;
+            Self::landlock_check_path(&context, locks.view(), &new_parent, None, dst_req)?;
             Self::landlock_check_reparent(
                 &context,
-                view,
+                locks.view(),
                 &old_parent,
                 &new_parent,
                 source_stat.mode.is_dir(),
             )?;
-            Ok((old_parent, old_name, new_parent, new_name, source, dest))
+            Ok((
+                old_parent,
+                old_name,
+                new_parent,
+                new_name,
+                source,
+                dest,
+                locks.touched_blocking(),
+            ))
         };
-        let preflight = if lsm::is_permissive_noop() {
+        let preflight = if lsm::is_permissive_noop() && !crate::fuse::has_active_fuse_mounts() {
             None
         } else {
-            let (old_parent, old_name, new_parent, new_name, source, dest) =
-                self.observe(&context, plan)?;
-            lsm::hook_file_rename(
-                &context.subject,
-                old_parent.inode.ino(),
-                hash_path(&old_name),
-                new_parent.inode.ino(),
-                hash_path(&new_name),
-            )
-            .map_err(|_| FsError::PermDenied)?;
-            Some((old_parent, old_name, new_parent, new_name, source, dest))
+            let (old_parent, old_name, new_parent, new_name, source, dest, touched_blocking) =
+                self.observe_locks(&context, plan_locks)?;
+            if !lsm::is_permissive_noop() {
+                lsm::hook_file_rename(
+                    &context.subject,
+                    old_parent.inode.ino(),
+                    hash_path(&old_name),
+                    new_parent.inode.ino(),
+                    hash_path(&new_name),
+                )
+                .map_err(|_| FsError::PermDenied)?;
+            }
+            if old_parent.mount.fs.is_userspace_blocking() {
+                if let Some(dest) = &dest {
+                    if self.covered_in_any_namespace(dest) {
+                        return Err(FsError::Busy);
+                    }
+                }
+                old_parent.mount.clear_expire_mark();
+                if old_parent.mount.is_readonly() || new_parent.mount.is_readonly() {
+                    return Err(FsError::ReadOnly);
+                }
+                let prepared_exec_name = crate::path::ExecEntryName::try_new(&new_name)?;
+                let unlocked = topology::unlocked_for_userspace_fs();
+                let mutation = unlocked.context(&context);
+                old_parent.mount.fs.rename(
+                    &old_parent.inode,
+                    &old_name,
+                    &new_parent.inode,
+                    &new_name,
+                    noreplace,
+                    source.ino(),
+                    dest.as_ref().map(|d| d.ino()),
+                    &mutation,
+                )?;
+                topology::notify_unlocked_mutation();
+                let same_inode_noop = dest.as_ref().is_some_and(|dest_inode| {
+                    dest_inode.fs_id() == source.fs_id() && dest_inode.ino() == source.ino()
+                });
+                let fs_id = source.fs_id();
+                let old_mount_id = old_parent.mount.id;
+                let new_mount_id = new_parent.mount.id;
+                let src_ino = source.ino();
+                let src_is_dir = source.is_dir();
+                let old_parent_ino = old_parent.inode.ino();
+                let new_parent_ino = new_parent.inode.ino();
+                let obj = crate::traits::make_fanotify_object(&new_parent.mount, &source);
+                if !same_inode_noop {
+                    self.notify_exec_handles_renamed(
+                        &old_parent,
+                        &old_name,
+                        &new_parent,
+                        &prepared_exec_name,
+                        &source,
+                    );
+                    let cookie = (src_ino as u32).wrapping_mul(2654435761) | 1;
+                    let dir_bit = if src_is_dir {
+                        kernel_core::fs_notify::IN_ISDIR
+                    } else {
+                        0
+                    };
+                    kernel_core::fs_notify::emit_vfs_event_with_object(
+                        fs_id,
+                        old_mount_id,
+                        src_ino,
+                        Some(old_parent_ino),
+                        kernel_core::fs_notify::IN_MOVED_FROM | dir_bit,
+                        cookie,
+                        Some(&old_name),
+                        obj.clone(),
+                    );
+                    kernel_core::fs_notify::emit_vfs_event_with_object(
+                        fs_id,
+                        new_mount_id,
+                        src_ino,
+                        Some(new_parent_ino),
+                        kernel_core::fs_notify::IN_MOVED_TO | dir_bit,
+                        cookie,
+                        Some(&new_name),
+                        obj.clone(),
+                    );
+                    kernel_core::fs_notify::emit_vfs_event_with_object(
+                        fs_id,
+                        new_mount_id,
+                        src_ino,
+                        None,
+                        kernel_core::fs_notify::IN_MOVE_SELF,
+                        0,
+                        None,
+                        obj,
+                    );
+                }
+                return Ok(());
+            }
+            Some((
+                old_parent,
+                old_name,
+                new_parent,
+                new_name,
+                source,
+                dest,
+                touched_blocking,
+            ))
         };
         let table = self.ensure_namespace_table(context.mount_namespace())?;
         let topology = topology::write();
@@ -4864,19 +5578,66 @@ impl Vfs {
             current_new_name,
             current_source,
             current_dest,
-        ) = plan(&view)?;
-        if let Some((old_parent, old_name, new_parent, new_name, source, dest)) = preflight {
-            if !current_old.same(&old_parent)
-                || current_old_name != old_name
-                || !current_new.same(&new_parent)
-                || current_new_name != new_name
-                || current_source.ino() != source.ino()
-                || current_dest.as_ref().map(|inode| inode.ino())
-                    != dest.as_ref().map(|inode| inode.ino())
-            {
-                return Err(FsError::Again);
+        ) = match preflight {
+            Some((old_parent, old_name, new_parent, new_name, source, dest, true)) => {
+                let current_old = view.canonical_same_mount(&old_parent)?;
+                let current_new = view.canonical_same_mount(&new_parent)?;
+                let current_source = current_old.mount.fs.lookup(&current_old.inode, &old_name)?;
+                let current_dest = match current_old.mount.fs.lookup(&current_new.inode, &new_name)
+                {
+                    Ok(inode) => Some(inode),
+                    Err(FsError::NotFound) => None,
+                    Err(error) => return Err(error),
+                };
+                if current_source.ino() != source.ino()
+                    || current_dest.as_ref().map(|i| i.ino()) != dest.as_ref().map(|i| i.ino())
+                {
+                    return Err(FsError::Again);
+                }
+                (
+                    current_old,
+                    old_name,
+                    current_new,
+                    new_name,
+                    current_source,
+                    current_dest,
+                )
             }
-        }
+            preflight => {
+                let mut borrowed = path::ViewLock::Borrowed(&view);
+                let (
+                    current_old,
+                    current_old_name,
+                    current_new,
+                    current_new_name,
+                    current_source,
+                    current_dest,
+                    _,
+                ) = plan_locks(&mut borrowed)?;
+                if let Some((old_parent, old_name, new_parent, new_name, source, dest, _)) =
+                    preflight
+                {
+                    if !current_old.same(&old_parent)
+                        || current_old_name != old_name
+                        || !current_new.same(&new_parent)
+                        || current_new_name != new_name
+                        || current_source.ino() != source.ino()
+                        || current_dest.as_ref().map(|inode| inode.ino())
+                            != dest.as_ref().map(|inode| inode.ino())
+                    {
+                        return Err(FsError::Again);
+                    }
+                }
+                (
+                    current_old,
+                    current_old_name,
+                    current_new,
+                    current_new_name,
+                    current_source,
+                    current_dest,
+                )
+            }
+        };
         if let Some(dest) = &current_dest {
             if self.covered_in_any_namespace(dest) {
                 return Err(FsError::Busy);
@@ -4983,10 +5744,10 @@ impl Vfs {
 
     pub fn readdir(&self, name: &str) -> Result<Vec<DirEntry>, FsError> {
         let context = OperationContext::current()?;
-        let path = self.observe(&context, |view| {
-            let resolved = path::resolve_at(
+        let path = self.observe_locks(&context, |locks| {
+            let resolved = path::resolve_at_locks(
                 &context,
-                view,
+                locks,
                 None,
                 name,
                 ResolveFlags::empty(),
@@ -4997,7 +5758,7 @@ impl Vfs {
             resolved.mount.clear_expire_mark();
             Self::landlock_check_path(
                 &context,
-                view,
+                locks.view(),
                 &resolved,
                 None,
                 kernel_core::syscall::LANDLOCK_ACCESS_FS_READ_DIR,
@@ -5173,15 +5934,15 @@ impl Vfs {
             let base_handle = Self::target_base_handle(&context, dirfd, name, empty_path)
                 .map_err(fs_error_to_syscall)?;
             let (resolved, canonical, exec_handle) = self
-                .observe(&context, |view| {
+                .observe_locks(&context, |locks| {
                     let base_resolved = match base_handle.as_ref() {
-                        Some(h) => Some(h.resolved_path(view)?),
+                        Some(h) => Some(h.resolved_path(locks.view())?),
                         None => None,
                     };
                     if name.is_empty() && empty_path {
-                        let resolved = Self::resolve_target_in_view(
+                        let resolved = Self::resolve_target_in_locks(
                             &context,
-                            view,
+                            locks,
                             dirfd,
                             base_handle.as_ref(),
                             name,
@@ -5190,7 +5951,7 @@ impl Vfs {
                         )?;
                         Self::landlock_check_path(
                             &context,
-                            view,
+                            locks.view(),
                             &resolved,
                             None,
                             kernel_core::syscall::LANDLOCK_ACCESS_FS_EXECUTE,
@@ -5200,9 +5961,9 @@ impl Vfs {
                         return Ok((resolved, None, handle));
                     }
                     let (resolved, canonical, binding, parent_dir) =
-                        path::resolve_at_with_canonical_path_and_parent(
+                        path::resolve_at_with_canonical_path_and_parent_locks(
                             &context,
-                            view,
+                            locks,
                             base_resolved.as_ref(),
                             name,
                             ResolveFlags::empty(),
@@ -5210,7 +5971,7 @@ impl Vfs {
                         )?;
                     Self::landlock_check_path(
                         &context,
-                        view,
+                        locks.view(),
                         &resolved,
                         parent_dir.as_ref(),
                         kernel_core::syscall::LANDLOCK_ACCESS_FS_EXECUTE,
@@ -5390,10 +6151,9 @@ impl Vfs {
     pub fn getcwd(&self) -> Result<String, FsError> {
         let context = OperationContext::current()?;
         let table = self.ensure_namespace_table(context.mount_namespace())?;
-        let _topology = topology::read();
+        let mut locks = path::ViewLock::new_releasable(&table);
         context.revalidate()?;
-        let result = path::render_cwd(&context, &table.view.read());
-        result
+        path::render_cwd_locks(&context, &mut locks)
     }
 
     /// Render active mounts in the caller's mount namespace and root view
@@ -5401,10 +6161,9 @@ impl Vfs {
     pub(crate) fn render_mounts(&self) -> Result<mm::AdmittedString, FsError> {
         let context = OperationContext::current()?;
         let table = self.ensure_namespace_table(context.mount_namespace())?;
-        let _topology = topology::read();
+        let mut locks = path::ViewLock::new_releasable(&table);
         context.revalidate()?;
-        let result = path::render_mounts(&context, &table.view.read());
-        result
+        path::render_mounts_locks(&context, &mut locks)
     }
 
     #[cfg(test)]
@@ -5414,10 +6173,9 @@ impl Vfs {
     ) -> Result<mm::AdmittedString, FsError> {
         let context = self.trusted_context(ns)?;
         let table = self.ensure_namespace_table(context.mount_namespace())?;
-        let _topology = topology::read();
+        let mut locks = path::ViewLock::new_releasable(&table);
         context.revalidate()?;
-        let result = path::render_mounts(&context, &table.view.read());
-        result
+        path::render_mounts_locks(&context, &mut locks)
     }
 
     /// Preserve Zero-OS access()'s effective-ID contract. Resolve, test the raw
@@ -5462,10 +6220,10 @@ impl Vfs {
         if mode & !7 != 0 {
             return Err(FsError::Invalid);
         }
-        let resolve = |view: &MountView| {
-            let resolved = path::resolve(
+        let resolve = |locks: &mut path::ViewLock<'_>| {
+            let resolved = path::resolve_locks(
                 &context,
-                view,
+                locks,
                 name,
                 ResolveFlags::empty(),
                 FinalLink::Follow,
@@ -5473,7 +6231,9 @@ impl Vfs {
             )?
             .found()?;
             resolved.mount.clear_expire_mark();
-            let stat = resolved.inode.stat()?;
+            let stat = locks.with_released_if(resolved.mount.fs.is_userspace_blocking(), || {
+                resolved.inode.stat()
+            })?;
             if (mode & 2 != 0)
                 && resolved.mount.is_readonly()
                 && !matches!(
@@ -5494,15 +6254,15 @@ impl Vfs {
             }
             Ok(resolved)
         };
-        let expected = self.observe(&context, resolve)?;
+        let expected = self.observe_locks(&context, resolve)?;
         // Include F_OK (mask zero); missing context or a denied hook is never
         // interpreted as permission. Reentrant hooks run outside topology locks.
         if permissive_noop {
             return Ok(());
         }
         authorize(&context, &expected, mode as u32)?;
-        self.observe(&context, |view| {
-            let current = resolve(view)?;
+        self.observe_locks(&context, |locks| {
+            let current = resolve(locks)?;
             if current.same(&expected) {
                 Ok(())
             } else {
@@ -5522,12 +6282,11 @@ impl Vfs {
         // mount tree, so `topology::read()` avoids global open-cache invalidation.
         if lsm::is_permissive_noop() {
             let old = {
-                let _topology = topology::read();
-                let view = table.view.read();
+                let mut locks = path::ViewLock::new_releasable(&table);
                 context.revalidate()?;
-                let current = path::resolve(
+                let current = path::resolve_locks(
                     &context,
-                    &view,
+                    &mut locks,
                     name,
                     ResolveFlags::empty(),
                     FinalLink::Follow,
@@ -5535,7 +6294,10 @@ impl Vfs {
                 )?
                 .found()?;
                 current.mount.clear_expire_mark();
-                let stat = current.inode.stat()?;
+                let stat = locks
+                    .with_released_if(current.mount.fs.is_userspace_blocking(), || {
+                        current.inode.stat()
+                    })?;
                 if !stat.mode.is_dir() {
                     return Err(FsError::NotDir);
                 }
@@ -5545,7 +6307,9 @@ impl Vfs {
                 // Fast no-op when `chdir` targets the current working directory.
                 if !change_root {
                     if let Some(ref cur_cwd) = context.fs.cwd {
-                        if let Ok(cwd_path) = path::handle_path(&Some(cur_cwd.clone()), &view) {
+                        if let Ok(cwd_path) =
+                            path::handle_path(&Some(cur_cwd.clone()), locks.view())
+                        {
                             if cwd_path.same(&current) {
                                 return Ok(());
                             }
@@ -5559,15 +6323,14 @@ impl Vfs {
                     .checked_add(1)
                     .ok_or(FsError::Again)?;
                 if change_root {
-                    let is_ns_root = view.root_path().is_ok_and(|ns_root| current.same(&ns_root));
+                    let is_ns_root = locks
+                        .view()
+                        .root_path()
+                        .is_ok_and(|ns_root| current.same(&ns_root));
                     replacement.chrooted = !is_ns_root;
                     replacement.root = Some(handle.clone());
-                    if !path::is_beneath(
-                        &path::handle_path(&context.fs.cwd, &view)?,
-                        &current,
-                        &view,
-                        false,
-                    )? {
+                    let cur_cwd = path::handle_path(&context.fs.cwd, locks.view())?;
+                    if !path::is_beneath_locks(&cur_cwd, &current, &mut locks, false)? {
                         replacement.cwd = Some(handle);
                     }
                 } else {
@@ -5614,12 +6377,11 @@ impl Vfs {
         lsm::hook_file_permission(&context.subject, stat.ino, 1)
             .map_err(|_| FsError::PermDenied)?;
         let old = {
-            let _topology = topology::read();
-            let view = table.view.read();
+            let mut locks = path::ViewLock::new_releasable(&table);
             context.revalidate()?;
-            let current = path::resolve(
+            let current = path::resolve_locks(
                 &context,
-                &view,
+                &mut locks,
                 name,
                 ResolveFlags::empty(),
                 FinalLink::Follow,
@@ -5629,7 +6391,11 @@ impl Vfs {
             if !current.same(&resolved) {
                 return Err(FsError::Again);
             }
-            if !context.permits(&current.inode.stat()?, false, false, true) {
+            let cur_stat = locks
+                .with_released_if(current.mount.fs.is_userspace_blocking(), || {
+                    current.inode.stat()
+                })?;
+            if !context.permits(&cur_stat, false, false, true) {
                 return Err(FsError::PermDenied);
             }
             // Select the handle's epoch in the final guarded view. A pivot
@@ -5641,15 +6407,14 @@ impl Vfs {
                 .checked_add(1)
                 .ok_or(FsError::Again)?;
             if change_root {
-                let is_ns_root = view.root_path().is_ok_and(|ns_root| current.same(&ns_root));
+                let is_ns_root = locks
+                    .view()
+                    .root_path()
+                    .is_ok_and(|ns_root| current.same(&ns_root));
                 replacement.chrooted = !is_ns_root;
                 replacement.root = Some(handle.clone());
-                if !path::is_beneath(
-                    &path::handle_path(&context.fs.cwd, &view)?,
-                    &current,
-                    &view,
-                    false,
-                )? {
+                let cur_cwd = path::handle_path(&context.fs.cwd, locks.view())?;
+                if !path::is_beneath_locks(&cur_cwd, &current, &mut locks, false)? {
                     replacement.cwd = Some(handle);
                 }
             } else {
@@ -5732,8 +6497,84 @@ impl Vfs {
         Ok(Some(handle))
     }
 
+    /// Resolve a `(dirfd, path, empty_path)` target under a releasable `ViewLock`,
+    /// also returning the final parent directory when Landlock FS enforcement is active.
+    fn resolve_target_in_locks_with_parent(
+        context: &OperationContext,
+        locks: &mut path::ViewLock<'_>,
+        dirfd: i32,
+        base_handle: Option<&FileHandle>,
+        path: &str,
+        final_link: FinalLink,
+        empty_path: bool,
+    ) -> Result<(ResolvedPath, Option<ResolvedPath>), FsError> {
+        const AT_FDCWD: i32 = -100;
+        if path.is_empty() {
+            if !empty_path {
+                return Err(FsError::NotFound);
+            }
+            if dirfd == AT_FDCWD {
+                return Ok((path::handle_path(&context.fs.cwd, locks.view())?, None));
+            }
+            let handle = base_handle.ok_or(FsError::BadFd)?;
+            return Ok((handle.resolved_path(locks.view())?, None));
+        }
+        let base = match base_handle {
+            Some(h) => Some(h.resolved_path(locks.view())?),
+            None => None,
+        };
+        let (res, parent_dir) = path::resolve_at_with_parent_locks(
+            context,
+            locks,
+            base.as_ref(),
+            path,
+            ResolveFlags::empty(),
+            final_link,
+            false,
+        )?;
+        Ok((res.found()?, parent_dir))
+    }
+
+    /// Resolve a `(dirfd, path, empty_path)` target under a releasable `ViewLock`.
+    fn resolve_target_in_locks(
+        context: &OperationContext,
+        locks: &mut path::ViewLock<'_>,
+        dirfd: i32,
+        base_handle: Option<&FileHandle>,
+        path: &str,
+        final_link: FinalLink,
+        empty_path: bool,
+    ) -> Result<ResolvedPath, FsError> {
+        const AT_FDCWD: i32 = -100;
+        if path.is_empty() {
+            if !empty_path {
+                return Err(FsError::NotFound);
+            }
+            if dirfd == AT_FDCWD {
+                return path::handle_path(&context.fs.cwd, locks.view());
+            }
+            let handle = base_handle.ok_or(FsError::BadFd)?;
+            return handle.resolved_path(locks.view());
+        }
+        let base = match base_handle {
+            Some(h) => Some(h.resolved_path(locks.view())?),
+            None => None,
+        };
+        path::resolve_at_locks(
+            context,
+            locks,
+            base.as_ref(),
+            path,
+            ResolveFlags::empty(),
+            final_link,
+            false,
+        )?
+        .found()
+    }
+
     /// Resolve a `(dirfd, path, empty_path)` target under one `MountView`,
     /// also returning the final parent directory when Landlock FS enforcement is active.
+    #[allow(dead_code)]
     fn resolve_target_in_view_with_parent(
         context: &OperationContext,
         view: &MountView,
@@ -5841,10 +6682,10 @@ impl Vfs {
         } else {
             FinalLink::Return
         };
-        let resolved = self.observe(&context, |view| {
-            Self::resolve_target_in_view(
+        let resolved = self.observe_locks(&context, |locks| {
+            Self::resolve_target_in_locks(
                 &context,
-                view,
+                locks,
                 dirfd,
                 base_handle.as_ref(),
                 name,
@@ -5878,10 +6719,10 @@ impl Vfs {
         } else {
             FinalLink::Return
         };
-        let resolved = self.observe(&context, |view| {
-            Self::resolve_target_in_view(
+        let resolved = self.observe_locks(&context, |locks| {
+            Self::resolve_target_in_locks(
                 &context,
-                view,
+                locks,
                 dirfd,
                 base_handle.as_ref(),
                 name,
@@ -6418,10 +7259,10 @@ impl Vfs {
     pub fn resolve_socket_at(&self, dirfd: i32, name: &str) -> Result<Option<Stat>, FsError> {
         let context = OperationContext::current()?;
         let base_handle = Self::target_base_handle(&context, dirfd, name, false)?;
-        let resolved = self.observe(&context, |view| {
-            Self::resolve_target_in_view(
+        let resolved = self.observe_locks(&context, |locks| {
+            Self::resolve_target_in_locks(
                 &context,
-                view,
+                locks,
                 dirfd,
                 base_handle.as_ref(),
                 name,
@@ -6455,16 +7296,18 @@ impl Vfs {
     ) -> Result<(), FsError> {
         let context = OperationContext::current()?;
         let base_handle = Self::dirfd_base_handle(&context, dirfd, input, false)?;
-        let plan = |view: &MountView| {
+        let plan_locks = |locks: &mut path::ViewLock<'_>| {
             let base = match base_handle.as_ref() {
-                Some(h) => Some(h.resolved_path(view)?),
+                Some(h) => Some(h.resolved_path(locks.view())?),
                 None => None,
             };
             let (parent, name, trailing) =
-                path::resolve_parent_at(&context, view, base.as_ref(), input)?;
-            let victim = parent.mount.fs.lookup(&parent.inode, &name)?;
-            let stat = parent.inode.stat()?;
-            let child = victim.stat()?;
+                path::resolve_parent_at_locks(&context, locks, base.as_ref(), input)?;
+            let blocking = parent.mount.fs.is_userspace_blocking();
+            let victim = locks
+                .with_released_if(blocking, || parent.mount.fs.lookup(&parent.inode, &name))?;
+            let stat = locks.with_released_if(blocking, || parent.inode.stat())?;
+            let child = locks.with_released_if(blocking, || victim.stat())?;
             if trailing && !child.mode.is_dir() {
                 return Err(FsError::NotDir);
             }
@@ -6474,32 +7317,62 @@ impl Vfs {
             Self::sticky(&context, &stat, &child)?;
             Self::landlock_check_path(
                 &context,
-                view,
+                locks.view(),
                 &parent,
                 None,
                 Self::landlock_remove_bit(child.mode.is_dir()),
             )?;
-            Ok((parent, name, victim))
+            Ok((parent, name, victim, locks.touched_blocking()))
         };
-        let (parent, name, victim) = match self.observe(&context, plan) {
-            Ok(tuple) => tuple,
-            Err(FsError::NotFound) => return Ok(()),
-            Err(e) => return Err(e),
-        };
+        let (parent, name, victim, touched_blocking) =
+            match self.observe_locks(&context, plan_locks) {
+                Ok(tuple) => tuple,
+                Err(FsError::NotFound) => return Ok(()),
+                Err(e) => return Err(e),
+            };
         if victim.ino() != expected_ino {
             return Ok(());
         }
         lsm::hook_file_unlink(&context.subject, parent.inode.ino(), hash_path(&name))
             .map_err(|_| FsError::PermDenied)?;
+        if parent.mount.fs.is_userspace_blocking() {
+            if self.covered_in_any_namespace(&victim) {
+                return Err(FsError::Busy);
+            }
+            parent.mount.clear_expire_mark();
+            if parent.mount.is_readonly() {
+                return Err(FsError::ReadOnly);
+            }
+            drop(victim);
+            let unlocked = topology::unlocked_for_userspace_fs();
+            let mutation = unlocked.context(&context);
+            parent
+                .mount
+                .fs
+                .unlink(&parent.inode, &name, expected_ino, Some(false), &mutation)?;
+            topology::notify_unlocked_mutation();
+            return Ok(());
+        }
         let table = self.ensure_namespace_table(context.mount_namespace())?;
         let topology = topology::write();
         let mutation = topology.context(&context);
         let view = table.view.read();
         context.revalidate()?;
-        let (current, current_name, current_victim) = match plan(&view) {
-            Ok(tuple) => tuple,
-            Err(FsError::NotFound) => return Ok(()),
-            Err(e) => return Err(e),
+        let (current, current_name, current_victim) = if touched_blocking {
+            let current = view.canonical_same_mount(&parent)?;
+            let current_victim = match current.mount.fs.lookup(&current.inode, &name) {
+                Ok(v) => v,
+                Err(FsError::NotFound) => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            (current, name.clone(), current_victim)
+        } else {
+            let mut borrowed = path::ViewLock::Borrowed(&view);
+            match plan_locks(&mut borrowed) {
+                Ok((c, cn, cv, _)) => (c, cn, cv),
+                Err(FsError::NotFound) => return Ok(()),
+                Err(e) => return Err(e),
+            }
         };
         if !current.same(&parent) || current_name != name || current_victim.ino() != expected_ino {
             return Ok(());
@@ -6528,16 +7401,19 @@ impl Vfs {
         let context = OperationContext::current_for_path(input)?;
         let base_handle = Self::dirfd_base_handle(&context, dirfd, input, false)?;
         let mode = context.creation_mode(mode);
-        let preflight = if lsm::is_permissive_noop() {
+        let preflight = if lsm::is_permissive_noop() && !crate::fuse::has_active_fuse_mounts() {
             None
         } else {
-            let (parent, name, trailing) = self.observe(&context, |view| {
-                let base = match base_handle.as_ref() {
-                    Some(h) => Some(h.resolved_path(view)?),
-                    None => None,
-                };
-                path::resolve_parent_at(&context, view, base.as_ref(), input)
-            })?;
+            let (parent, name, trailing, touched_blocking) =
+                self.observe_locks(&context, |locks| {
+                    let base = match base_handle.as_ref() {
+                        Some(h) => Some(h.resolved_path(locks.view())?),
+                        None => None,
+                    };
+                    let (parent, name, trailing) =
+                        path::resolve_parent_at_locks(&context, locks, base.as_ref(), input)?;
+                    Ok((parent, name, trailing, locks.touched_blocking()))
+                })?;
             if trailing && !mode.is_dir() {
                 return Err(FsError::NotDir);
             }
@@ -6545,34 +7421,94 @@ impl Vfs {
             if !context.permits(&stat, false, true, true) {
                 return Err(FsError::PermDenied);
             }
-            if mode.is_dir() {
-                lsm::hook_file_mkdir(&context.subject, stat.ino, hash_path(&name), mode.to_raw())
+            if !lsm::is_permissive_noop() {
+                if mode.is_dir() {
+                    lsm::hook_file_mkdir(
+                        &context.subject,
+                        stat.ino,
+                        hash_path(&name),
+                        mode.to_raw(),
+                    )
                     .map_err(|_| FsError::PermDenied)?;
-            } else {
-                lsm::hook_file_create(&context.subject, stat.ino, hash_path(&name), mode.to_raw())
+                } else {
+                    lsm::hook_file_create(
+                        &context.subject,
+                        stat.ino,
+                        hash_path(&name),
+                        mode.to_raw(),
+                    )
                     .map_err(|_| FsError::PermDenied)?;
+                }
             }
-            Some((parent, name))
+            if parent.mount.fs.is_userspace_blocking() {
+                self.observe_locks(&context, |locks| {
+                    Self::landlock_check_path(
+                        &context,
+                        locks.view(),
+                        &parent,
+                        None,
+                        Self::landlock_make_bit(mode.file_type),
+                    )
+                })?;
+                parent.mount.clear_expire_mark();
+                if parent.mount.is_readonly() {
+                    return Err(FsError::ReadOnly);
+                }
+                let fs_id = parent.inode.fs_id();
+                let mount_id = parent.mount.id;
+                let parent_ino = parent.inode.ino();
+                let unlocked = topology::unlocked_for_userspace_fs();
+                let mutation = unlocked.context(&context);
+                let created = parent
+                    .mount
+                    .fs
+                    .create(&parent.inode, &name, mode, &mutation)?;
+                topology::notify_unlocked_mutation();
+                let child_ino = created.ino();
+                let obj = crate::traits::make_fanotify_object(&parent.mount, &created);
+                let mut mask = kernel_core::fs_notify::IN_CREATE;
+                if mode.is_dir() {
+                    mask |= kernel_core::fs_notify::IN_ISDIR;
+                }
+                kernel_core::fs_notify::emit_vfs_event_with_object(
+                    fs_id,
+                    mount_id,
+                    child_ino,
+                    Some(parent_ino),
+                    mask,
+                    0,
+                    Some(&name),
+                    obj,
+                );
+                return Ok(created);
+            }
+            Some((parent, name, touched_blocking))
         };
         let table = self.ensure_namespace_table(context.mount_namespace())?;
         let topology = topology::write();
         let mutation = topology.context(&context);
         let view = table.view.read();
         context.revalidate()?;
-        let base = match base_handle.as_ref() {
-            Some(h) => Some(h.resolved_path(&view)?),
-            None => None,
-        };
-        let (current, current_name, trailing) =
-            path::resolve_parent_at(&context, &view, base.as_ref(), input)?;
-        if trailing && !mode.is_dir() {
-            return Err(FsError::NotDir);
-        }
-        if let Some((parent, name)) = preflight {
-            if !current.same(&parent) || current_name != name {
-                return Err(FsError::Again);
+        let (current, current_name) = match preflight {
+            Some((parent, name, true)) => (view.canonical_same_mount(&parent)?, name),
+            preflight => {
+                let base = match base_handle.as_ref() {
+                    Some(h) => Some(h.resolved_path(&view)?),
+                    None => None,
+                };
+                let (current, current_name, trailing) =
+                    path::resolve_parent_at(&context, &view, base.as_ref(), input)?;
+                if trailing && !mode.is_dir() {
+                    return Err(FsError::NotDir);
+                }
+                if let Some((parent, name, _)) = preflight {
+                    if !current.same(&parent) || current_name != name {
+                        return Err(FsError::Again);
+                    }
+                }
+                (current, current_name)
             }
-        }
+        };
         if !context.permits(&current.inode.stat()?, false, true, true) {
             return Err(FsError::PermDenied);
         }
@@ -6624,16 +7560,18 @@ impl Vfs {
     ) -> Result<(), FsError> {
         let context = OperationContext::current_for_path(input)?;
         let base_handle = Self::dirfd_base_handle(&context, dirfd, input, false)?;
-        let plan = |view: &MountView| {
+        let plan_locks = |locks: &mut path::ViewLock<'_>| {
             let base = match base_handle.as_ref() {
-                Some(h) => Some(h.resolved_path(view)?),
+                Some(h) => Some(h.resolved_path(locks.view())?),
                 None => None,
             };
             let (parent, name, trailing) =
-                path::resolve_parent_at(&context, view, base.as_ref(), input)?;
-            let victim = parent.mount.fs.lookup(&parent.inode, &name)?;
-            let stat = parent.inode.stat()?;
-            let child = victim.stat()?;
+                path::resolve_parent_at_locks(&context, locks, base.as_ref(), input)?;
+            let blocking = parent.mount.fs.is_userspace_blocking();
+            let victim = locks
+                .with_released_if(blocking, || parent.mount.fs.lookup(&parent.inode, &name))?;
+            let stat = locks.with_released_if(blocking, || parent.inode.stat())?;
+            let child = locks.with_released_if(blocking, || victim.stat())?;
             if trailing && !child.mode.is_dir() {
                 return Err(FsError::NotDir);
             }
@@ -6643,41 +7581,103 @@ impl Vfs {
             Self::sticky(&context, &stat, &child)?;
             Self::landlock_check_path(
                 &context,
-                view,
+                locks.view(),
                 &parent,
                 None,
                 Self::landlock_remove_bit(child.mode.is_dir()),
             )?;
-            Ok((parent, name, victim))
+            Ok((parent, name, victim, child, locks.touched_blocking()))
         };
-        let preflight = if lsm::is_permissive_noop() {
+        let preflight = if lsm::is_permissive_noop() && !crate::fuse::has_active_fuse_mounts() {
             None
         } else {
-            let (parent, name, victim) = self.observe(&context, plan)?;
-            if must_dir == Some(true) {
-                lsm::hook_file_rmdir(&context.subject, parent.inode.ino(), hash_path(&name))
-                    .map_err(|_| FsError::PermDenied)?;
-            } else {
-                lsm::hook_file_unlink(&context.subject, parent.inode.ino(), hash_path(&name))
-                    .map_err(|_| FsError::PermDenied)?;
+            let (parent, name, victim, child_stat, touched_blocking) =
+                self.observe_locks(&context, plan_locks)?;
+            if !lsm::is_permissive_noop() {
+                if must_dir == Some(true) {
+                    lsm::hook_file_rmdir(&context.subject, parent.inode.ino(), hash_path(&name))
+                        .map_err(|_| FsError::PermDenied)?;
+                } else {
+                    lsm::hook_file_unlink(&context.subject, parent.inode.ino(), hash_path(&name))
+                        .map_err(|_| FsError::PermDenied)?;
+                }
             }
-            Some((parent, name, victim))
+            if parent.mount.fs.is_userspace_blocking() {
+                if self.covered_in_any_namespace(&victim) {
+                    return Err(FsError::Busy);
+                }
+                parent.mount.clear_expire_mark();
+                if parent.mount.is_readonly() {
+                    return Err(FsError::ReadOnly);
+                }
+                let fs_id = parent.inode.fs_id();
+                let mount_id = parent.mount.id;
+                let parent_ino = parent.inode.ino();
+                let victim_ino = victim.ino();
+                let victim_is_dir = child_stat.mode.is_dir();
+                let last_link = child_stat.nlink <= 1;
+                let victim_exclusive = Arc::strong_count(&victim) == 1;
+                drop(victim);
+                let unlocked = topology::unlocked_for_userspace_fs();
+                let mutation = unlocked.context(&context);
+                parent
+                    .mount
+                    .fs
+                    .unlink(&parent.inode, &name, victim_ino, must_dir, &mutation)?;
+                topology::notify_unlocked_mutation();
+                invalidate_exec_image_cache_ino(victim_ino);
+                self.notify_exec_handles_unlinked(&parent, &name);
+                let mut mask = kernel_core::fs_notify::IN_DELETE;
+                if victim_is_dir {
+                    mask |= kernel_core::fs_notify::IN_ISDIR;
+                }
+                kernel_core::fs_notify::emit_vfs_event_with_object(
+                    fs_id,
+                    mount_id,
+                    victim_ino,
+                    Some(parent_ino),
+                    mask,
+                    0,
+                    Some(&name),
+                    None,
+                );
+                if last_link && victim_exclusive {
+                    kernel_core::fs_notify::notify_inode_destroyed(fs_id, victim_ino);
+                }
+                return Ok(());
+            }
+            Some((parent, name, victim, touched_blocking))
         };
         let table = self.ensure_namespace_table(context.mount_namespace())?;
         let topology = topology::write();
         let mutation = topology.context(&context);
         let view = table.view.read();
         context.revalidate()?;
-        let (current, current_name, current_victim) = plan(&view)?;
-        if let Some((parent, name, victim)) = preflight {
-            if !current.same(&parent)
-                || current_name != name
-                || current_victim.ino() != victim.ino()
-            {
-                return Err(FsError::Again);
+        let (current, current_name, current_victim) = match preflight {
+            Some((parent, name, victim, true)) => {
+                let current = view.canonical_same_mount(&parent)?;
+                let current_victim = current.mount.fs.lookup(&current.inode, &name)?;
+                if current_victim.ino() != victim.ino() {
+                    return Err(FsError::Again);
+                }
+                drop(victim);
+                (current, name, current_victim)
             }
-            drop(victim);
-        }
+            preflight => {
+                let mut borrowed = path::ViewLock::Borrowed(&view);
+                let (current, current_name, current_victim, _, _) = plan_locks(&mut borrowed)?;
+                if let Some((parent, name, victim, _)) = preflight {
+                    if !current.same(&parent)
+                        || current_name != name
+                        || current_victim.ino() != victim.ino()
+                    {
+                        return Err(FsError::Again);
+                    }
+                    drop(victim);
+                }
+                (current, current_name, current_victim)
+            }
+        };
         if self.covered_in_any_namespace(&current_victim) {
             return Err(FsError::Busy);
         }
@@ -6742,37 +7742,41 @@ impl Vfs {
         let context = OperationContext::current()?;
         let old_base = Self::dirfd_base_handle(&context, olddirfd, old, false)?;
         let new_base = Self::dirfd_base_handle(&context, newdirfd, new, false)?;
-        let plan = |view: &MountView| {
+        let plan_locks = |locks: &mut path::ViewLock<'_>| {
             let ob = match old_base.as_ref() {
-                Some(h) => Some(h.resolved_path(view)?),
+                Some(h) => Some(h.resolved_path(locks.view())?),
                 None => None,
             };
             let nb = match new_base.as_ref() {
-                Some(h) => Some(h.resolved_path(view)?),
+                Some(h) => Some(h.resolved_path(locks.view())?),
                 None => None,
             };
             let (old_parent, old_name, old_trailing) =
-                path::resolve_parent_at(&context, view, ob.as_ref(), old)?;
+                path::resolve_parent_at_locks(&context, locks, ob.as_ref(), old)?;
             let (new_parent, new_name, new_trailing) =
-                path::resolve_parent_at(&context, view, nb.as_ref(), new)?;
+                path::resolve_parent_at_locks(&context, locks, nb.as_ref(), new)?;
             if old_parent.mount.id != new_parent.mount.id
                 || !Arc::ptr_eq(&old_parent.mount.state, &new_parent.mount.state)
             {
                 return Err(FsError::CrossDev);
             }
-            let fs = &old_parent.mount.fs;
-            let source = fs.lookup(&old_parent.inode, &old_name)?;
-            let dest = match fs.lookup(&new_parent.inode, &new_name) {
+            let blocking = old_parent.mount.fs.is_userspace_blocking();
+            let source = locks.with_released_if(blocking, || {
+                old_parent.mount.fs.lookup(&old_parent.inode, &old_name)
+            })?;
+            let dest = match locks.with_released_if(blocking, || {
+                old_parent.mount.fs.lookup(&new_parent.inode, &new_name)
+            }) {
                 Ok(inode) => Some(inode),
                 Err(FsError::NotFound) => None,
                 Err(error) => return Err(error),
             };
-            let source_stat = source.stat()?;
+            let source_stat = locks.with_released_if(blocking, || source.stat())?;
             if (old_trailing || new_trailing) && !source_stat.mode.is_dir() {
                 return Err(FsError::NotDir);
             }
-            let old_stat = old_parent.inode.stat()?;
-            let new_stat = new_parent.inode.stat()?;
+            let old_stat = locks.with_released_if(blocking, || old_parent.inode.stat())?;
+            let new_stat = locks.with_released_if(blocking, || new_parent.inode.stat())?;
             if !context.permits(&old_stat, false, true, true)
                 || !context.permits(&new_stat, false, true, true)
             {
@@ -6781,41 +7785,141 @@ impl Vfs {
             Self::sticky(&context, &old_stat, &source_stat)?;
             let mut dst_req = Self::landlock_make_bit(source_stat.mode.file_type);
             if let Some(dest) = &dest {
-                let dest_stat = dest.stat()?;
+                let dest_stat = locks.with_released_if(blocking, || dest.stat())?;
                 Self::sticky(&context, &new_stat, &dest_stat)?;
                 dst_req |= Self::landlock_remove_bit(dest_stat.mode.is_dir());
             }
             Self::landlock_check_path(
                 &context,
-                view,
+                locks.view(),
                 &old_parent,
                 None,
                 Self::landlock_remove_bit(source_stat.mode.is_dir()),
             )?;
-            Self::landlock_check_path(&context, view, &new_parent, None, dst_req)?;
+            Self::landlock_check_path(&context, locks.view(), &new_parent, None, dst_req)?;
             Self::landlock_check_reparent(
                 &context,
-                view,
+                locks.view(),
                 &old_parent,
                 &new_parent,
                 source_stat.mode.is_dir(),
             )?;
-            Ok((old_parent, old_name, new_parent, new_name, source, dest))
+            Ok((
+                old_parent,
+                old_name,
+                new_parent,
+                new_name,
+                source,
+                dest,
+                locks.touched_blocking(),
+            ))
         };
-        let preflight = if lsm::is_permissive_noop() {
+        let preflight = if lsm::is_permissive_noop() && !crate::fuse::has_active_fuse_mounts() {
             None
         } else {
-            let (old_parent, old_name, new_parent, new_name, source, dest) =
-                self.observe(&context, plan)?;
-            lsm::hook_file_rename(
-                &context.subject,
-                old_parent.inode.ino(),
-                hash_path(&old_name),
-                new_parent.inode.ino(),
-                hash_path(&new_name),
-            )
-            .map_err(|_| FsError::PermDenied)?;
-            Some((old_parent, old_name, new_parent, new_name, source, dest))
+            let (old_parent, old_name, new_parent, new_name, source, dest, touched_blocking) =
+                self.observe_locks(&context, plan_locks)?;
+            if !lsm::is_permissive_noop() {
+                lsm::hook_file_rename(
+                    &context.subject,
+                    old_parent.inode.ino(),
+                    hash_path(&old_name),
+                    new_parent.inode.ino(),
+                    hash_path(&new_name),
+                )
+                .map_err(|_| FsError::PermDenied)?;
+            }
+            if old_parent.mount.fs.is_userspace_blocking() {
+                if let Some(dest) = &dest {
+                    if self.covered_in_any_namespace(dest) {
+                        return Err(FsError::Busy);
+                    }
+                }
+                old_parent.mount.clear_expire_mark();
+                if old_parent.mount.is_readonly() || new_parent.mount.is_readonly() {
+                    return Err(FsError::ReadOnly);
+                }
+                let prepared_exec_name = crate::path::ExecEntryName::try_new(&new_name)?;
+                let unlocked = topology::unlocked_for_userspace_fs();
+                let mutation = unlocked.context(&context);
+                old_parent.mount.fs.rename(
+                    &old_parent.inode,
+                    &old_name,
+                    &new_parent.inode,
+                    &new_name,
+                    noreplace,
+                    source.ino(),
+                    dest.as_ref().map(|d| d.ino()),
+                    &mutation,
+                )?;
+                topology::notify_unlocked_mutation();
+                let same_inode_noop = dest.as_ref().is_some_and(|dest_inode| {
+                    dest_inode.fs_id() == source.fs_id() && dest_inode.ino() == source.ino()
+                });
+                let fs_id = source.fs_id();
+                let old_mount_id = old_parent.mount.id;
+                let new_mount_id = new_parent.mount.id;
+                let src_ino = source.ino();
+                let src_is_dir = source.is_dir();
+                let old_parent_ino = old_parent.inode.ino();
+                let new_parent_ino = new_parent.inode.ino();
+                let obj = crate::traits::make_fanotify_object(&new_parent.mount, &source);
+                if !same_inode_noop {
+                    self.notify_exec_handles_renamed(
+                        &old_parent,
+                        &old_name,
+                        &new_parent,
+                        &prepared_exec_name,
+                        &source,
+                    );
+                    let cookie = (src_ino as u32).wrapping_mul(2654435761) | 1;
+                    let dir_bit = if src_is_dir {
+                        kernel_core::fs_notify::IN_ISDIR
+                    } else {
+                        0
+                    };
+                    kernel_core::fs_notify::emit_vfs_event_with_object(
+                        fs_id,
+                        old_mount_id,
+                        src_ino,
+                        Some(old_parent_ino),
+                        kernel_core::fs_notify::IN_MOVED_FROM | dir_bit,
+                        cookie,
+                        Some(&old_name),
+                        obj.clone(),
+                    );
+                    kernel_core::fs_notify::emit_vfs_event_with_object(
+                        fs_id,
+                        new_mount_id,
+                        src_ino,
+                        Some(new_parent_ino),
+                        kernel_core::fs_notify::IN_MOVED_TO | dir_bit,
+                        cookie,
+                        Some(&new_name),
+                        obj.clone(),
+                    );
+                    kernel_core::fs_notify::emit_vfs_event_with_object(
+                        fs_id,
+                        new_mount_id,
+                        src_ino,
+                        None,
+                        kernel_core::fs_notify::IN_MOVE_SELF,
+                        0,
+                        None,
+                        obj,
+                    );
+                }
+                return Ok(());
+            }
+            Some((
+                old_parent,
+                old_name,
+                new_parent,
+                new_name,
+                source,
+                dest,
+                touched_blocking,
+            ))
         };
         let table = self.ensure_namespace_table(context.mount_namespace())?;
         let topology = topology::write();
@@ -6829,19 +7933,66 @@ impl Vfs {
             current_new_name,
             current_source,
             current_dest,
-        ) = plan(&view)?;
-        if let Some((old_parent, old_name, new_parent, new_name, source, dest)) = preflight {
-            if !current_old.same(&old_parent)
-                || current_old_name != old_name
-                || !current_new.same(&new_parent)
-                || current_new_name != new_name
-                || current_source.ino() != source.ino()
-                || current_dest.as_ref().map(|inode| inode.ino())
-                    != dest.as_ref().map(|inode| inode.ino())
-            {
-                return Err(FsError::Again);
+        ) = match preflight {
+            Some((old_parent, old_name, new_parent, new_name, source, dest, true)) => {
+                let current_old = view.canonical_same_mount(&old_parent)?;
+                let current_new = view.canonical_same_mount(&new_parent)?;
+                let current_source = current_old.mount.fs.lookup(&current_old.inode, &old_name)?;
+                let current_dest = match current_old.mount.fs.lookup(&current_new.inode, &new_name)
+                {
+                    Ok(inode) => Some(inode),
+                    Err(FsError::NotFound) => None,
+                    Err(error) => return Err(error),
+                };
+                if current_source.ino() != source.ino()
+                    || current_dest.as_ref().map(|i| i.ino()) != dest.as_ref().map(|i| i.ino())
+                {
+                    return Err(FsError::Again);
+                }
+                (
+                    current_old,
+                    old_name,
+                    current_new,
+                    new_name,
+                    current_source,
+                    current_dest,
+                )
             }
-        }
+            preflight => {
+                let mut borrowed = path::ViewLock::Borrowed(&view);
+                let (
+                    current_old,
+                    current_old_name,
+                    current_new,
+                    current_new_name,
+                    current_source,
+                    current_dest,
+                    _,
+                ) = plan_locks(&mut borrowed)?;
+                if let Some((old_parent, old_name, new_parent, new_name, source, dest, _)) =
+                    preflight
+                {
+                    if !current_old.same(&old_parent)
+                        || current_old_name != old_name
+                        || !current_new.same(&new_parent)
+                        || current_new_name != new_name
+                        || current_source.ino() != source.ino()
+                        || current_dest.as_ref().map(|inode| inode.ino())
+                            != dest.as_ref().map(|inode| inode.ino())
+                    {
+                        return Err(FsError::Again);
+                    }
+                }
+                (
+                    current_old,
+                    current_old_name,
+                    current_new,
+                    current_new_name,
+                    current_source,
+                    current_dest,
+                )
+            }
+        };
         if let Some(dest) = &current_dest {
             if self.covered_in_any_namespace(dest) {
                 return Err(FsError::Busy);
@@ -6939,12 +8090,14 @@ impl Vfs {
         }
         let context = OperationContext::current()?;
         let base_handle = Self::dirfd_base_handle(&context, newdirfd, linkpath, false)?;
-        let (parent, name, trailing) = self.observe(&context, |view| {
+        let (parent, name, trailing, touched_blocking) = self.observe_locks(&context, |locks| {
             let base = match base_handle.as_ref() {
-                Some(h) => Some(h.resolved_path(view)?),
+                Some(h) => Some(h.resolved_path(locks.view())?),
                 None => None,
             };
-            path::resolve_parent_at(&context, view, base.as_ref(), linkpath)
+            let (parent, name, trailing) =
+                path::resolve_parent_at_locks(&context, locks, base.as_ref(), linkpath)?;
+            Ok((parent, name, trailing, locks.touched_blocking()))
         })?;
         if trailing {
             return Err(FsError::NotDir);
@@ -6960,20 +8113,48 @@ impl Vfs {
             hash_path(target),
         )
         .map_err(|_| FsError::PermDenied)?;
+        if parent.mount.fs.is_userspace_blocking() {
+            self.observe_locks(&context, |locks| {
+                Self::landlock_check_path(
+                    &context,
+                    locks.view(),
+                    &parent,
+                    None,
+                    kernel_core::syscall::LANDLOCK_ACCESS_FS_MAKE_SYM,
+                )
+            })?;
+            parent.mount.clear_expire_mark();
+            if parent.mount.is_readonly() {
+                return Err(FsError::ReadOnly);
+            }
+            let unlocked = topology::unlocked_for_userspace_fs();
+            let mutation = unlocked.context(&context);
+            parent
+                .mount
+                .fs
+                .symlink(&parent.inode, &name, target, &mutation)?;
+            topology::notify_unlocked_mutation();
+            return Ok(());
+        }
         let table = self.ensure_namespace_table(context.mount_namespace())?;
         let topology = topology::write();
         let mutation = topology.context(&context);
         let view = table.view.read();
         context.revalidate()?;
-        let base = match base_handle.as_ref() {
-            Some(h) => Some(h.resolved_path(&view)?),
-            None => None,
+        let current = if touched_blocking {
+            view.canonical_same_mount(&parent)?
+        } else {
+            let base = match base_handle.as_ref() {
+                Some(h) => Some(h.resolved_path(&view)?),
+                None => None,
+            };
+            let (current, current_name, _) =
+                path::resolve_parent_at(&context, &view, base.as_ref(), linkpath)?;
+            if !current.same(&parent) || current_name != name {
+                return Err(FsError::Again);
+            }
+            current
         };
-        let (current, current_name, _) =
-            path::resolve_parent_at(&context, &view, base.as_ref(), linkpath)?;
-        if !current.same(&parent) || current_name != name {
-            return Err(FsError::Again);
-        }
         if !context.permits(&current.inode.stat()?, false, true, true) {
             return Err(FsError::PermDenied);
         }
@@ -6998,14 +8179,14 @@ impl Vfs {
     pub fn readlink_at(&self, dirfd: i32, name: &str) -> Result<String, FsError> {
         let context = OperationContext::current_for_path(name)?;
         let base_handle = Self::dirfd_base_handle(&context, dirfd, name, false)?;
-        let path = self.observe(&context, |view| {
+        let path = self.observe_locks(&context, |locks| {
             let base = match base_handle.as_ref() {
-                Some(h) => Some(h.resolved_path(view)?),
+                Some(h) => Some(h.resolved_path(locks.view())?),
                 None => None,
             };
-            path::resolve_at(
+            path::resolve_at_locks(
                 &context,
-                view,
+                locks,
                 base.as_ref(),
                 name,
                 ResolveFlags::empty(),
@@ -7041,14 +8222,14 @@ impl Vfs {
     ) -> Result<Result<usize, String>, FsError> {
         let context = OperationContext::current_for_path(name)?;
         let base_handle = Self::dirfd_base_handle(&context, dirfd, name, false)?;
-        let path = self.observe(&context, |view| {
+        let path = self.observe_locks(&context, |locks| {
             let base = match base_handle.as_ref() {
-                Some(h) => Some(h.resolved_path(view)?),
+                Some(h) => Some(h.resolved_path(locks.view())?),
                 None => None,
             };
-            path::resolve_at(
+            path::resolve_at_locks(
                 &context,
-                view,
+                locks,
                 base.as_ref(),
                 name,
                 ResolveFlags::empty(),
@@ -7114,14 +8295,14 @@ impl Vfs {
             }
             Ok(())
         };
-        let resolve = |view: &MountView| {
+        let resolve = |locks: &mut path::ViewLock<'_>| {
             let base = match base_handle.as_ref() {
-                Some(h) => Some(h.resolved_path(view)?),
+                Some(h) => Some(h.resolved_path(locks.view())?),
                 None => None,
             };
-            let resolved = path::resolve_at(
+            let resolved = path::resolve_at_locks(
                 &context,
-                view,
+                locks,
                 base.as_ref(),
                 name,
                 ResolveFlags::empty(),
@@ -7130,7 +8311,9 @@ impl Vfs {
             )?
             .found()?;
             resolved.mount.clear_expire_mark();
-            let stat = resolved.inode.stat()?;
+            let stat = locks.with_released_if(resolved.mount.fs.is_userspace_blocking(), || {
+                resolved.inode.stat()
+            })?;
             if (mode & 2 != 0)
                 && resolved.mount.is_readonly()
                 && !matches!(
@@ -7149,12 +8332,12 @@ impl Vfs {
             check_dac(&stat)?;
             Ok(resolved)
         };
-        let expected = self.observe(&context, resolve)?;
+        let expected = self.observe_locks(&context, resolve)?;
         if !lsm::is_permissive_noop() {
             lsm::hook_file_permission(&context.subject, expected.inode.ino(), mode as u32)
                 .map_err(|_| FsError::PermDenied)?;
-            return self.observe(&context, |view| {
-                let current = resolve(view)?;
+            return self.observe_locks(&context, |locks| {
+                let current = resolve(locks)?;
                 if current.same(&expected) {
                     Ok(())
                 } else {
@@ -7184,11 +8367,12 @@ impl Vfs {
         }
         let table = self.ensure_namespace_table(context.mount_namespace())?;
         let old = {
-            let _topology = topology::read();
-            let view = table.view.read();
+            let mut locks = path::ViewLock::new_releasable(&table);
             context.revalidate()?;
-            let current = handle.resolved_path(&view)?;
-            let stat = current.inode.stat()?;
+            let current = handle.resolved_path(locks.view())?;
+            let stat = locks.with_released_if(current.mount.fs.is_userspace_blocking(), || {
+                current.inode.stat()
+            })?;
             if !stat.mode.is_dir() {
                 return Err(FsError::NotDir);
             }
@@ -7196,7 +8380,7 @@ impl Vfs {
                 return Err(FsError::PermDenied);
             }
             if let Some(ref cur_cwd) = context.fs.cwd {
-                if let Ok(cwd_path) = path::handle_path(&Some(cur_cwd.clone()), &view) {
+                if let Ok(cwd_path) = path::handle_path(&Some(cur_cwd.clone()), locks.view()) {
                     if cwd_path.same(&current) {
                         return Ok(());
                     }
@@ -7270,11 +8454,14 @@ impl Vfs {
             .map_err(|_| FsError::PermDenied)?;
         let table = self.ensure_namespace_table(context.mount_namespace())?;
         let old = {
-            let _topology = topology::write();
-            let view = table.view.read();
+            let mut locks = path::ViewLock::new_releasable(&table);
             context.revalidate()?;
-            let current = handle.resolved_path(&view)?;
-            if !context.permits(&current.inode.stat()?, false, false, true) {
+            let current = handle.resolved_path(locks.view())?;
+            let cur_stat = locks
+                .with_released_if(current.mount.fs.is_userspace_blocking(), || {
+                    current.inode.stat()
+                })?;
+            if !context.permits(&cur_stat, false, false, true) {
                 return Err(FsError::PermDenied);
             }
             let dir_handle = current.directory_handle()?;
@@ -7284,12 +8471,8 @@ impl Vfs {
                 .checked_add(1)
                 .ok_or(FsError::Again)?;
             replacement.root = Some(dir_handle.clone());
-            if !path::is_beneath(
-                &path::handle_path(&context.fs.cwd, &view)?,
-                &current,
-                &view,
-                false,
-            )? {
+            let cur_cwd = path::handle_path(&context.fs.cwd, locks.view())?;
+            if !path::is_beneath_locks(&cur_cwd, &current, &mut locks, false)? {
                 replacement.cwd = Some(dir_handle);
             }
             let published = context
@@ -7339,17 +8522,17 @@ impl Vfs {
         } else {
             FinalLink::Return
         };
-        self.observe(&context, |view| {
-            let resolved = Self::resolve_target_in_view(
+        self.observe_locks(&context, |locks| {
+            let resolved = Self::resolve_target_in_locks(
                 &context,
-                view,
+                locks,
                 dirfd,
                 base_handle.as_ref(),
                 path_str,
                 final_link,
                 empty_path,
             )?;
-            let root = path::handle_path(&context.fs.root, view)?;
+            let root = path::handle_path(&context.fs.root, locks.view())?;
             let mut cur = resolved;
             let mut parts: mm::AdmittedVec<mm::AdmittedString> =
                 mm::AdmittedVec::new(mm::HeapClass::Vfs);
@@ -7357,7 +8540,8 @@ impl Vfs {
                 if cur.same(&root) {
                     break;
                 }
-                let Some((up, comp, _)) = path::parent(&cur, &root, view, true, false)? else {
+                let Some((up, comp, _)) = path::parent_with_locks(&cur, &root, locks, true, false)?
+                else {
                     break;
                 };
                 if !comp.is_empty() {
@@ -7436,23 +8620,41 @@ impl Vfs {
         let empty_path = (at_flags & AT_EMPTY_PATH_U32) != 0;
         let path_str = name.unwrap_or("");
         let base_handle = Self::target_base_handle(&context, dirfd, path_str, empty_path)?;
+        let final_link = if follow {
+            FinalLink::Follow
+        } else {
+            FinalLink::Return
+        };
+        let (pre_resolved, pre_blocking) = self.observe_locks(&context, |locks| {
+            let r = Self::resolve_target_in_locks(
+                &context,
+                locks,
+                dirfd,
+                base_handle.as_ref(),
+                path_str,
+                final_link,
+                empty_path,
+            )?;
+            let blocking = locks.touched_blocking() || r.mount.fs.is_userspace_blocking();
+            Ok((r, blocking))
+        })?;
         let table = self.ensure_namespace_table(context.mount_namespace())?;
         let _topology = topology::write();
         let view = table.view.read();
         context.revalidate()?;
-        let resolved = Self::resolve_target_in_view(
-            &context,
-            &view,
-            dirfd,
-            base_handle.as_ref(),
-            path_str,
-            if follow {
-                FinalLink::Follow
-            } else {
-                FinalLink::Return
-            },
-            empty_path,
-        )?;
+        let resolved = if pre_blocking {
+            view.canonical_same_mount(&pre_resolved)?
+        } else {
+            Self::resolve_target_in_view(
+                &context,
+                &view,
+                dirfd,
+                base_handle.as_ref(),
+                path_str,
+                final_link,
+                empty_path,
+            )?
+        };
         let map_attr_to_ms = |bits: u64| -> u64 {
             let mut f = 0u64;
             if (bits & MOUNT_ATTR_RDONLY) != 0 {
@@ -7722,6 +8924,8 @@ impl Vfs {
                                         "ramfs" => 0x8584_58f6,
                                         "tmpfs" => 0x0102_1994,
                                         "ext2" | "ext4" => 0xef53,
+                                        "vfat" | "fat32" | "msdos" => 0x4d44,
+                                        "fuse" | "fuseblk" => 0x6573_5546,
                                         "proc" | "procfs" => 0x9fa0,
                                         "overlay" => 0x794c_7630,
                                         "sysfs" => 0x6265_6572,
@@ -7819,18 +9023,27 @@ impl Vfs {
         let table = self
             .ensure_namespace_table(context.mount_namespace())
             .map_err(crate::manager::fs_error_to_syscall)?;
-        let _topology = topology::read();
-        let view = table.view.read();
+        let mut locks = path::ViewLock::new_releasable(&table);
         context
             .revalidate()
             .map_err(crate::manager::fs_error_to_syscall)?;
 
-        let resolved_id = if mnt_id == u64::MAX {
-            view.root.ok_or(SyscallError::ENOENT)?
-        } else {
-            mnt_id
+        let (mount, root_path, view_epoch) = {
+            let view = locks.view();
+            let resolved_id = if mnt_id == u64::MAX {
+                view.root.ok_or(SyscallError::ENOENT)?
+            } else {
+                mnt_id
+            };
+            let mount = view
+                .mounts
+                .get(&resolved_id)
+                .ok_or(SyscallError::ENOENT)?
+                .clone();
+            let root_path = path::handle_path(&context.fs.root, view)
+                .map_err(crate::manager::fs_error_to_syscall)?;
+            (mount, root_path, view.epoch)
         };
-        let mount = view.mounts.get(&resolved_id).ok_or(SyscallError::ENOENT)?;
         let fs_type = mount.fs.fs_type();
         let sb_source = mount
             .state
@@ -7838,18 +9051,17 @@ impl Vfs {
             .as_ref()
             .map(|s| s.as_str())
             .unwrap_or(fs_type);
-        let root_path = path::handle_path(&context.fs.root, &view)
-            .map_err(crate::manager::fs_error_to_syscall)?;
         let mut mnt_point = mm::AdmittedString::new(mm::HeapClass::Vfs);
         {
-            let mut cur = mount.root(view.epoch);
+            let mut cur = mount.root(view_epoch);
             let mut parts: mm::AdmittedVec<mm::AdmittedString> =
                 mm::AdmittedVec::new(mm::HeapClass::Vfs);
             for _ in 0..256 {
                 if cur.same(&root_path) {
                     break;
                 }
-                let Ok(Some((up, comp, _))) = path::parent(&cur, &root_path, &view, true, false)
+                let Ok(Some((up, comp, _))) =
+                    path::parent_with_locks(&cur, &root_path, &mut locks, true, false)
                 else {
                     break;
                 };
@@ -7903,6 +9115,8 @@ impl Vfs {
                 "ramfs" => 0x8584_58f6,
                 "tmpfs" => 0x0102_1994,
                 "ext2" | "ext4" => 0xef53,
+                "vfat" | "fat32" | "msdos" => 0x4d44,
+                "fuse" | "fuseblk" => 0x6573_5546,
                 "proc" | "procfs" => 0x9fa0,
                 "overlay" => 0x794c_7630,
                 "sysfs" => 0x6265_6572,
@@ -8088,16 +9302,17 @@ impl Vfs {
         } else {
             FinalLink::Return
         };
-        self.observe(&context, |view| {
-            let resolved = Self::resolve_target_in_view(
+        self.observe_locks(&context, |locks| {
+            let resolved = Self::resolve_target_in_locks(
                 &context,
-                view,
+                locks,
                 dirfd,
                 base_handle.as_ref(),
                 path_str,
                 final_link,
                 empty_path,
             )?;
+            let view = locks.view();
             if !view
                 .mounts
                 .get(&resolved.mount.id)
@@ -8206,6 +9421,21 @@ impl Vfs {
         } else {
             FinalLink::Return
         };
+        let (pre_target, target_blocking) = self
+            .observe_locks(&context, |locks| {
+                let r = Self::resolve_target_in_locks(
+                    &context,
+                    locks,
+                    to_dfd,
+                    base_handle.as_ref(),
+                    path_str,
+                    final_link,
+                    to_empty,
+                )?;
+                let blocking = locks.touched_blocking() || r.mount.fs.is_userspace_blocking();
+                Ok((r, blocking))
+            })
+            .map_err(crate::manager::fs_error_to_syscall)?;
         let table = self
             .ensure_namespace_table(context.mount_namespace())
             .map_err(crate::manager::fs_error_to_syscall)?;
@@ -8222,16 +9452,21 @@ impl Vfs {
             .revalidate()
             .map_err(crate::manager::fs_error_to_syscall)?;
 
-        let target = Self::resolve_target_in_view(
-            &context,
-            &view,
-            to_dfd,
-            base_handle.as_ref(),
-            path_str,
-            final_link,
-            to_empty,
-        )
-        .map_err(crate::manager::fs_error_to_syscall)?;
+        let target = if target_blocking {
+            view.canonical_same_mount(&pre_target)
+                .map_err(crate::manager::fs_error_to_syscall)?
+        } else {
+            Self::resolve_target_in_view(
+                &context,
+                &view,
+                to_dfd,
+                base_handle.as_ref(),
+                path_str,
+                final_link,
+                to_empty,
+            )
+            .map_err(crate::manager::fs_error_to_syscall)?
+        };
 
         if view.mounts.len().saturating_add(tree.nodes.len())
             > crate::mount_namespace::MAX_MOUNTS_PER_NS
@@ -8351,6 +9586,42 @@ impl Vfs {
             .map_err(crate::manager::fs_error_to_syscall)?;
         let to_base = Self::target_base_handle(&context, to_dfd, to_str, to_empty)
             .map_err(crate::manager::fs_error_to_syscall)?;
+        let from_final = if from_follow {
+            FinalLink::Follow
+        } else {
+            FinalLink::Return
+        };
+        let to_final = if to_follow {
+            FinalLink::Follow
+        } else {
+            FinalLink::Return
+        };
+        let (pre_src, pre_dst, move_blocking) = self
+            .observe_locks(&context, |locks| {
+                let s = Self::resolve_target_in_locks(
+                    &context,
+                    locks,
+                    from_dfd,
+                    from_base.as_ref(),
+                    from_str,
+                    from_final,
+                    from_empty,
+                )?;
+                let d = Self::resolve_target_in_locks(
+                    &context,
+                    locks,
+                    to_dfd,
+                    to_base.as_ref(),
+                    to_str,
+                    to_final,
+                    to_empty,
+                )?;
+                let blocking = locks.touched_blocking()
+                    || s.mount.fs.is_userspace_blocking()
+                    || d.mount.fs.is_userspace_blocking();
+                Ok((s, d, blocking))
+            })
+            .map_err(crate::manager::fs_error_to_syscall)?;
         let table = self
             .ensure_namespace_table(context.mount_namespace())
             .map_err(crate::manager::fs_error_to_syscall)?;
@@ -8368,34 +9639,37 @@ impl Vfs {
             context
                 .revalidate()
                 .map_err(crate::manager::fs_error_to_syscall)?;
-            let current_src = Self::resolve_target_in_view(
-                &context,
-                &view,
-                from_dfd,
-                from_base.as_ref(),
-                from_str,
-                if from_follow {
-                    FinalLink::Follow
-                } else {
-                    FinalLink::Return
-                },
-                from_empty,
-            )
-            .map_err(crate::manager::fs_error_to_syscall)?;
-            let current_dst = Self::resolve_target_in_view(
-                &context,
-                &view,
-                to_dfd,
-                to_base.as_ref(),
-                to_str,
-                if to_follow {
-                    FinalLink::Follow
-                } else {
-                    FinalLink::Return
-                },
-                to_empty,
-            )
-            .map_err(crate::manager::fs_error_to_syscall)?;
+            let (current_src, current_dst) = if move_blocking {
+                (
+                    view.canonical_same_mount(&pre_src)
+                        .map_err(crate::manager::fs_error_to_syscall)?,
+                    view.canonical_same_mount(&pre_dst)
+                        .map_err(crate::manager::fs_error_to_syscall)?,
+                )
+            } else {
+                (
+                    Self::resolve_target_in_view(
+                        &context,
+                        &view,
+                        from_dfd,
+                        from_base.as_ref(),
+                        from_str,
+                        from_final,
+                        from_empty,
+                    )
+                    .map_err(crate::manager::fs_error_to_syscall)?,
+                    Self::resolve_target_in_view(
+                        &context,
+                        &view,
+                        to_dfd,
+                        to_base.as_ref(),
+                        to_str,
+                        to_final,
+                        to_empty,
+                    )
+                    .map_err(crate::manager::fs_error_to_syscall)?,
+                )
+            };
 
             if !view
                 .mounts
@@ -8592,10 +9866,10 @@ impl Vfs {
 
     pub fn truncate_path(&self, name: &str, len: u64) -> Result<(), FsError> {
         let context = OperationContext::current()?;
-        let resolved = self.observe(&context, |view| {
-            let (res, parent_dir) = path::resolve_at_with_parent(
+        let resolved = self.observe_locks(&context, |locks| {
+            let (res, parent_dir) = path::resolve_at_with_parent_locks(
                 &context,
-                view,
+                locks,
                 None,
                 name,
                 ResolveFlags::empty(),
@@ -8606,7 +9880,7 @@ impl Vfs {
             resolved.mount.clear_expire_mark();
             Self::landlock_check_path(
                 &context,
-                view,
+                locks.view(),
                 &resolved,
                 parent_dir.as_ref(),
                 kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE,
@@ -8639,6 +9913,34 @@ impl Vfs {
         inode: &Arc<dyn Inode>,
         mode: u32,
     ) -> Result<(), FsError> {
+        if crate::fuse::is_fuse_inode(inode.as_ref()) {
+            let stat = inode.stat()?;
+            if stat.mode.is_symlink() {
+                return Err(FsError::OpNotSupp);
+            }
+            if context.uid != 0 && context.uid != stat.uid {
+                return Err(FsError::NotPermitted);
+            }
+            let mut new_perm = (mode & 0o7777) as u16;
+            if context.uid != 0
+                && (new_perm & 0o2000 != 0)
+                && context.gid != stat.gid
+                && !context.groups.as_slice().contains(&stat.gid)
+            {
+                new_perm &= !0o2000;
+            }
+            lsm::hook_file_chmod(&context.subject, stat.ino, u32::from(new_perm))
+                .map_err(|_| FsError::PermDenied)?;
+            let unlocked = topology::unlocked_for_userspace_fs();
+            let mutation = unlocked.context(context);
+            let attr = crate::types::SetAttr {
+                mode: Some(new_perm),
+                ..Default::default()
+            };
+            let res = inode.setattr(&attr, &mutation);
+            topology::notify_unlocked_mutation();
+            return res;
+        }
         let mut topology = topology::write_inode_metadata();
         let stat = inode.stat()?;
         if stat.mode.is_dir() || inode.as_any().is::<crate::overlayfs::OverlayInode>() {
@@ -8683,10 +9985,10 @@ impl Vfs {
         } else {
             FinalLink::Follow
         };
-        let resolved = self.observe(&context, |view| {
-            Self::resolve_target_in_view(
+        let resolved = self.observe_locks(&context, |locks| {
+            Self::resolve_target_in_locks(
                 &context,
-                view,
+                locks,
                 dirfd,
                 base_handle.as_ref(),
                 name,
@@ -8739,6 +10041,42 @@ impl Vfs {
                     .ok_or(FsError::Invalid)?,
             )
         };
+        if crate::fuse::is_fuse_inode(inode.as_ref()) {
+            let stat = inode.stat()?;
+            if context.uid != 0 {
+                if context.uid != stat.uid {
+                    return Err(FsError::NotPermitted);
+                }
+                if let Some(new_u) = req_uid {
+                    if new_u != stat.uid {
+                        return Err(FsError::NotPermitted);
+                    }
+                }
+                if let Some(new_g) = req_gid {
+                    if new_g != stat.gid
+                        && new_g != context.gid
+                        && !context.groups.as_slice().contains(&new_g)
+                    {
+                        return Err(FsError::NotPermitted);
+                    }
+                }
+            }
+            let target_uid = req_uid.unwrap_or(stat.uid);
+            let target_gid = req_gid.unwrap_or(stat.gid);
+            lsm::hook_file_chown(&context.subject, stat.ino, target_uid, target_gid)
+                .map_err(|_| FsError::PermDenied)?;
+            let unlocked = topology::unlocked_for_userspace_fs();
+            let mutation = unlocked.context(context);
+            let attr = crate::types::SetAttr {
+                uid: req_uid,
+                gid: req_gid,
+                clear_setid: req_uid.is_some() || req_gid.is_some(),
+                ..Default::default()
+            };
+            let res = inode.setattr(&attr, &mutation);
+            topology::notify_unlocked_mutation();
+            return res;
+        }
         let mut topology = topology::write_inode_metadata();
         let stat = inode.stat()?;
         if stat.mode.is_dir() || inode.as_any().is::<crate::overlayfs::OverlayInode>() {
@@ -8804,10 +10142,10 @@ impl Vfs {
         } else {
             FinalLink::Follow
         };
-        let resolved = self.observe(&context, |view| {
-            Self::resolve_target_in_view(
+        let resolved = self.observe_locks(&context, |locks| {
+            Self::resolve_target_in_locks(
                 &context,
-                view,
+                locks,
                 dirfd,
                 base_handle.as_ref(),
                 name,
@@ -8872,10 +10210,10 @@ impl Vfs {
                     } else {
                         FinalLink::Follow
                     };
-                    let resolved = self.observe(&context, |view| {
-                        Self::resolve_target_in_view(
+                    let resolved = self.observe_locks(&context, |locks| {
+                        Self::resolve_target_in_locks(
                             &context,
-                            view,
+                            locks,
                             dirfd,
                             base_handle.as_ref(),
                             path_str,
@@ -8899,6 +10237,35 @@ impl Vfs {
         }
         let has_explicit_set =
             matches!(atime, VfsUtimeSpec::Set { .. }) || matches!(mtime, VfsUtimeSpec::Set { .. });
+        if crate::fuse::is_fuse_inode(inode.as_ref()) {
+            let stat = inode.stat()?;
+            if context.uid != 0 && context.uid != stat.uid {
+                if has_explicit_set {
+                    return Err(FsError::NotPermitted);
+                }
+                if !context.permits(&stat, false, true, false) {
+                    return Err(FsError::PermDenied);
+                }
+            }
+            let now = crate::types::TimeSpec::realtime_now();
+            let to_ts = |spec: VfsUtimeSpec| -> Option<crate::types::TimeSpec> {
+                match spec {
+                    VfsUtimeSpec::Omit => None,
+                    VfsUtimeSpec::Now => Some(now),
+                    VfsUtimeSpec::Set { sec, nsec } => Some(crate::types::TimeSpec { sec, nsec }),
+                }
+            };
+            let unlocked = topology::unlocked_for_userspace_fs();
+            let mutation = unlocked.context(&context);
+            let attr = crate::types::SetAttr {
+                atime: to_ts(atime),
+                mtime: to_ts(mtime),
+                ..Default::default()
+            };
+            let res = inode.setattr(&attr, &mutation);
+            topology::notify_unlocked_mutation();
+            return res;
+        }
         let mut topology = topology::write_inode_metadata();
         let stat = inode.stat()?;
         if stat.mode.is_dir() || inode.as_any().is::<crate::overlayfs::OverlayInode>() {
@@ -8950,10 +10317,10 @@ impl Vfs {
         } else {
             FinalLink::Return
         };
-        let plan = |view: &MountView| {
-            let (target, target_parent) = Self::resolve_target_in_view_with_parent(
+        let plan_locks = |locks: &mut path::ViewLock<'_>| {
+            let (target, target_parent) = Self::resolve_target_in_locks_with_parent(
                 &context,
-                view,
+                locks,
                 olddirfd,
                 old_base.as_ref(),
                 oldpath,
@@ -8961,11 +10328,11 @@ impl Vfs {
                 empty_path,
             )?;
             let nb = match new_base.as_ref() {
-                Some(h) => Some(h.resolved_path(view)?),
+                Some(h) => Some(h.resolved_path(locks.view())?),
                 None => None,
             };
             let (new_parent, new_name, trailing) =
-                path::resolve_parent_at(&context, view, nb.as_ref(), newpath)?;
+                path::resolve_parent_at_locks(&context, locks, nb.as_ref(), newpath)?;
             if trailing {
                 return Err(FsError::NotDir);
             }
@@ -8974,17 +10341,18 @@ impl Vfs {
             {
                 return Err(FsError::CrossDev);
             }
-            let target_stat = target.inode.stat()?;
+            let blocking = target.mount.fs.is_userspace_blocking();
+            let target_stat = locks.with_released_if(blocking, || target.inode.stat())?;
             if target_stat.mode.is_dir() {
                 return Err(FsError::NotPermitted);
             }
-            let parent_stat = new_parent.inode.stat()?;
+            let parent_stat = locks.with_released_if(blocking, || new_parent.inode.stat())?;
             if !context.permits(&parent_stat, false, true, true) {
                 return Err(FsError::PermDenied);
             }
             Self::landlock_check_path(
                 &context,
-                view,
+                locks.view(),
                 &new_parent,
                 None,
                 Self::landlock_make_bit(target_stat.mode.file_type),
@@ -8992,37 +10360,70 @@ impl Vfs {
             let reparent_src = target_parent.as_ref().unwrap_or(&target);
             Self::landlock_check_reparent(
                 &context,
-                view,
+                locks.view(),
                 reparent_src,
                 &new_parent,
                 target_stat.mode.is_dir(),
             )?;
-            Ok((target, new_parent, new_name))
+            Ok((target, new_parent, new_name, locks.touched_blocking()))
         };
-        let preflight = if lsm::is_permissive_noop() {
+        let preflight = if lsm::is_permissive_noop() && !crate::fuse::has_active_fuse_mounts() {
             None
         } else {
-            let (target, new_parent, new_name) = self.observe(&context, plan)?;
-            lsm::hook_file_link(
-                &context.subject,
-                target.inode.ino(),
-                new_parent.inode.ino(),
-                hash_path(&new_name),
-            )
-            .map_err(|_| FsError::PermDenied)?;
-            Some((target, new_parent, new_name))
+            let (target, new_parent, new_name, touched_blocking) =
+                self.observe_locks(&context, plan_locks)?;
+            if !lsm::is_permissive_noop() {
+                lsm::hook_file_link(
+                    &context.subject,
+                    target.inode.ino(),
+                    new_parent.inode.ino(),
+                    hash_path(&new_name),
+                )
+                .map_err(|_| FsError::PermDenied)?;
+            }
+            if new_parent.mount.fs.is_userspace_blocking() {
+                new_parent.mount.clear_expire_mark();
+                if new_parent.mount.is_readonly() {
+                    return Err(FsError::ReadOnly);
+                }
+                let unlocked = topology::unlocked_for_userspace_fs();
+                let mutation = unlocked.context(&context);
+                let res = new_parent.mount.fs.link(
+                    &new_parent.inode,
+                    &new_name,
+                    &target.inode,
+                    &mutation,
+                );
+                topology::notify_unlocked_mutation();
+                return res;
+            }
+            Some((target, new_parent, new_name, touched_blocking))
         };
         let table = self.ensure_namespace_table(context.mount_namespace())?;
         let topology = topology::write();
         let mutation = topology.context(&context);
         let view = table.view.read();
         context.revalidate()?;
-        let (cur_target, cur_parent, cur_name) = plan(&view)?;
-        if let Some((target, new_parent, new_name)) = preflight {
-            if !cur_target.same(&target) || !cur_parent.same(&new_parent) || cur_name != new_name {
-                return Err(FsError::Again);
+        let (cur_target, cur_parent, cur_name) = match preflight {
+            Some((target, new_parent, new_name, true)) => (
+                view.canonical_same_mount(&target)?,
+                view.canonical_same_mount(&new_parent)?,
+                new_name,
+            ),
+            preflight => {
+                let mut borrowed = path::ViewLock::Borrowed(&view);
+                let (cur_target, cur_parent, cur_name, _) = plan_locks(&mut borrowed)?;
+                if let Some((target, new_parent, new_name, _)) = preflight {
+                    if !cur_target.same(&target)
+                        || !cur_parent.same(&new_parent)
+                        || cur_name != new_name
+                    {
+                        return Err(FsError::Again);
+                    }
+                }
+                (cur_target, cur_parent, cur_name)
             }
-        }
+        };
         cur_parent.mount.clear_expire_mark();
         if cur_parent.mount.is_readonly() {
             return Err(FsError::ReadOnly);
@@ -9053,31 +10454,42 @@ impl Vfs {
         Ok(stat)
     }
 
+    #[cfg(test)]
     fn pivot_pair(
         context: &OperationContext,
         view: &MountView,
         new_name: &str,
         old_name: &str,
     ) -> Result<(ResolvedPath, ResolvedPath), FsError> {
+        let mut locks = path::ViewLock::Borrowed(view);
+        Self::pivot_pair_locks(context, &mut locks, new_name, old_name).map(|(n, o, _)| (n, o))
+    }
+
+    fn pivot_pair_locks(
+        context: &OperationContext,
+        locks: &mut path::ViewLock<'_>,
+        new_name: &str,
+        old_name: &str,
+    ) -> Result<(ResolvedPath, ResolvedPath, bool), FsError> {
         if context.uid != 0 {
             return Err(FsError::NotPermitted);
         }
-        let root = view.root_path()?;
-        if !path::handle_path(&context.fs.root, view)?.same(&root) {
+        let root = locks.view().root_path()?;
+        if !path::handle_path(&context.fs.root, locks.view())?.same(&root) {
             return Err(FsError::NotPermitted);
         }
-        let new_root = path::resolve(
+        let new_root = path::resolve_locks(
             context,
-            view,
+            locks,
             new_name,
             ResolveFlags::empty(),
             FinalLink::Follow,
             false,
         )?
         .found()?;
-        let put_old = path::resolve(
+        let put_old = path::resolve_locks(
             context,
-            view,
+            locks,
             old_name,
             ResolveFlags::empty(),
             FinalLink::Follow,
@@ -9085,7 +10497,8 @@ impl Vfs {
         )?
         .found()?;
         for path in [&new_root, &put_old] {
-            let stat = path.inode.stat()?;
+            let stat = locks
+                .with_released_if(path.mount.fs.is_userspace_blocking(), || path.inode.stat())?;
             if !stat.mode.is_dir() {
                 return Err(FsError::NotDir);
             }
@@ -9093,13 +10506,15 @@ impl Vfs {
                 return Err(FsError::PermDenied);
             }
         }
+        let beneath = path::is_beneath_locks(&put_old, &new_root, locks, true)?;
+        let view = locks.view();
         if new_root.mount.id == root.mount.id
             || !view.mounts.contains_key(&new_root.mount.id)
             || new_root.inode.ino() != new_root.mount.fs.root_inode().ino()
             || new_root.mount.parent.is_none()
             || put_old.mount.id != new_root.mount.id
             || put_old.same(&new_root)
-            || !path::is_beneath(&put_old, &new_root, view, true)?
+            || !beneath
         {
             return Err(FsError::Invalid);
         }
@@ -9113,7 +10528,10 @@ impl Vfs {
         }) {
             return Err(FsError::Busy);
         }
-        Ok((new_root, put_old))
+        let blocking = locks.touched_blocking()
+            || new_root.mount.fs.is_userspace_blocking()
+            || put_old.mount.fs.is_userspace_blocking();
+        Ok((new_root, put_old, blocking))
     }
 
     /// Rebind any process `fs.root` / `fs.cwd` (and `INITIAL_DIRECTORY` in the
@@ -9169,8 +10587,8 @@ impl Vfs {
     where
         H: FnOnce(&OperationContext, &ResolvedPath, &ResolvedPath) -> Result<(), FsError>,
     {
-        let (new_root, put_old) = self.observe(&context, |view| {
-            Self::pivot_pair(&context, view, new_name, old_name)
+        let (new_root, put_old, pivot_blocking) = self.observe_locks(&context, |locks| {
+            Self::pivot_pair_locks(&context, locks, new_name, old_name)
         })?;
         authorize(&context, &new_root, &put_old)?;
         let table = self.ensure_namespace_table(context.mount_namespace())?;
@@ -9180,10 +10598,42 @@ impl Vfs {
             topology.context(&context).defer(&retirement)?;
             let mut view = table.view.write();
             context.revalidate()?;
-            let (current_new, current_old) = Self::pivot_pair(&context, &view, new_name, old_name)?;
-            if !current_new.same(&new_root) || !current_old.same(&put_old) {
-                return Err(FsError::Again);
-            }
+            let (current_new, current_old) = if pivot_blocking {
+                let cn = view.canonical_same_mount(&new_root)?;
+                let co = view.canonical_same_mount(&put_old)?;
+                let root = view.root_path()?;
+                if !path::handle_path(&context.fs.root, &view)?.same(&root) {
+                    return Err(FsError::NotPermitted);
+                }
+                if cn.mount.id == root.mount.id
+                    || !view.mounts.contains_key(&cn.mount.id)
+                    || cn.inode.ino() != cn.mount.fs.root_inode().ino()
+                    || cn.mount.parent.is_none()
+                    || co.mount.id != cn.mount.id
+                    || co.same(&cn)
+                {
+                    return Err(FsError::Invalid);
+                }
+                if view.mounts.values().any(|mount| {
+                    mount.parent.as_ref().map(|parent| parent.id) == Some(co.mount.id)
+                        && mount
+                            .covered
+                            .as_ref()
+                            .map(|inode| (inode.fs_id(), inode.ino()))
+                            == Some((co.inode.fs_id(), co.inode.ino()))
+                }) {
+                    return Err(FsError::Busy);
+                }
+                (cn, co)
+            } else {
+                let mut borrowed = path::ViewLock::Borrowed(&view);
+                let (cn, co, _) =
+                    Self::pivot_pair_locks(&context, &mut borrowed, new_name, old_name)?;
+                if !cn.same(&new_root) || !co.same(&put_old) {
+                    return Err(FsError::Again);
+                }
+                (cn, co)
+            };
             let prepared = view.prepare_pivot(&current_new, &current_old, &retirement)?;
             let new_root_handle = prepared.root_path()?.directory_handle()?;
             let old_view = core::mem::replace(&mut *view, prepared);
@@ -9421,6 +10871,16 @@ impl Vfs {
             .cloned()
             .ok_or(FsError::NotFound)?;
         devfs.register_block_device(name, device)
+    }
+
+    pub fn unregister_block_device(&self, name: &str) -> Result<(), FsError> {
+        let devfs = self
+            .devfs
+            .read()
+            .as_ref()
+            .cloned()
+            .ok_or(FsError::NotFound)?;
+        devfs.unregister_block_device(name)
     }
 }
 
