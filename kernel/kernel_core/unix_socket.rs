@@ -505,52 +505,40 @@ impl UnixRingStorage {
         })
     }
 
+    /// Coherent linearizable snapshot of unread bytes in the ring.
+    ///
+    /// Samples `head -> tail -> head2`, retrying whenever a concurrent consumer
+    /// advances `head` across the `tail` load. Once `head == head2`, `tail` was
+    /// observed while the consumer sat at `head`, so the ring invariant
+    /// guarantees `0 <= tail.wrapping_sub(head) <= self.cap`.
     #[inline]
     fn len(&self) -> usize {
-        // Sample `head -> tail -> head2` so a concurrent consumer advancing
-        // `head` past an older `tail` load cannot wrap `tail.wrapping_sub(head)`
-        // to `usize::MAX - delta`.
-        for _ in 0..8 {
-            let head = self.rx.head.load(Ordering::Acquire);
+        let mut head = self.rx.head.load(Ordering::Acquire);
+        loop {
             let tail = self.tx.tail.load(Ordering::Acquire);
             let head2 = self.rx.head.load(Ordering::Acquire);
             if head == head2 {
                 let diff = tail.wrapping_sub(head);
-                if diff <= self.cap {
-                    return diff;
-                }
+                return if diff <= self.cap { diff } else { 0 };
             }
-        }
-        let head = self.rx.head.load(Ordering::Acquire);
-        let tail = self.tx.tail.load(Ordering::Acquire);
-        let diff = tail.wrapping_sub(head);
-        if diff <= self.cap {
-            diff
-        } else {
-            0
+            head = head2;
+            core::hint::spin_loop();
         }
     }
 
+    /// Coherent linearizable snapshot of queued datagram count in the ring.
     #[inline]
     fn msg_len(&self) -> usize {
-        for _ in 0..8 {
-            let head = self.rx.msg_head.load(Ordering::Acquire);
+        let mut head = self.rx.msg_head.load(Ordering::Acquire);
+        loop {
             let tail = self.tx.msg_tail.load(Ordering::Acquire);
             let head2 = self.rx.msg_head.load(Ordering::Acquire);
             if head == head2 {
                 let diff = tail.wrapping_sub(head);
-                if diff <= UNIX_MAX_QUEUE_MSGS {
-                    return diff;
-                }
+                return if diff <= UNIX_MAX_QUEUE_MSGS { diff } else { 0 };
             }
-        }
-        let head = self.rx.msg_head.load(Ordering::Acquire);
-        let tail = self.tx.msg_tail.load(Ordering::Acquire);
-        let diff = tail.wrapping_sub(head);
-        if diff <= UNIX_MAX_QUEUE_MSGS {
-            diff
-        } else {
-            0
+            head = head2;
+            core::hint::spin_loop();
         }
     }
 
@@ -658,6 +646,10 @@ struct UnixInner {
     /// `UNIX_MAX_QUEUE_MSGS` and reserves `staged_slots + 1` deque capacity so
     /// commit/rollback push-front is always allocation-free and infallible.
     staged_slots: usize,
+    /// Original unread payload length of the front boundary-preserving message
+    /// currently popped for a non-peek staged receive, kept visible to
+    /// `FIONREAD` until `commit_unix_recv` or `rollback_unix_recv` completes.
+    staged_front_len: Option<usize>,
     /// `AF_UNIX` socket IDs currently held in an active staged receive's
     /// `SCM_RIGHTS` array (visible to `check_rights_acyclic` until commit or
     /// rollback releases ownership).
@@ -684,6 +676,7 @@ impl UnixInner {
             queued_bytes: 0,
             rx_in_progress: false,
             staged_slots: 0,
+            staged_front_len: None,
             staged_unix_ids: [0u64; SCM_MAX_FD],
             staged_unix_len: 0,
         }
@@ -1085,10 +1078,15 @@ impl UnixSocketState {
     /// Peek the payload length of the first length-prefixed datagram record in
     /// `self.ring` under `rx_busy` reader synchronization.
     ///
-    /// Returns:
-    /// - `Some(len)` when a coherent ring snapshot was taken (`0` if empty or closed).
-    /// - `None` when the ring transitioned to slow-path/retargeted (caller should
-    ///   re-check `inner.rx_queue`) or `rx_busy` remained contended.
+    /// Does not bail on `FAST_SLOW_PATH` or `FAST_DGRAM_RETARGETED` because
+    /// `set_passcred(true)` and datagram retargeting set those flags without
+    /// draining `self.ring`; holding `rx_busy` (`SeqCst`) prevents concurrent
+    /// `recv_unix_dgram_fast`, `flush_stream_ring_locked`, and `close_unix_socket`
+    /// reclamation while the header is read.
+    ///
+    /// Returns `Some(len)` when a framed datagram is present in `self.ring`, or
+    /// `None` when the ring is unallocated, closed, or empty (caller re-checks
+    /// `inner.staged_front_len` / `inner.rx_queue`).
     fn peek_ring_dgram_len(&self) -> Option<usize> {
         struct RxBusyGuard<'a> {
             ring: &'a UnixRingStorage,
@@ -1100,47 +1098,33 @@ impl UnixSocketState {
             }
         }
 
-        let Some(ring) = self.ring.get() else {
-            return Some(0);
-        };
-        let flags = self.fast_flags.load(Ordering::Acquire);
-        if (flags & FAST_CLOSED) != 0 {
-            return Some(0);
-        }
-        if (flags & (FAST_SLOW_PATH | FAST_DGRAM_RETARGETED)) != 0 {
-            return None;
-        }
-
-        let mut acquired = false;
-        for _ in 0..64 {
+        let ring = self.ring.get()?;
+        let mut spins = 0usize;
+        loop {
+            if (self.fast_flags.load(Ordering::Acquire) & FAST_CLOSED) != 0 {
+                return None;
+            }
             if ring
                 .rx
                 .rx_busy
                 .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
                 .is_ok()
             {
-                acquired = true;
                 break;
             }
-            if (self.fast_flags.load(Ordering::Acquire)
-                & (FAST_CLOSED | FAST_SLOW_PATH | FAST_DGRAM_RETARGETED))
-                != 0
-            {
-                break;
+            spins = spins.wrapping_add(1);
+            if (spins & 0x3f) == 0 {
+                crate::cond_resched();
+            } else {
+                core::hint::spin_loop();
             }
-            core::hint::spin_loop();
-        }
-        if !acquired {
-            return None;
         }
         let _rx_guard = RxBusyGuard { ring };
 
-        // Dekker re-check AFTER publishing `rx_busy = true` (`SeqCst`).
-        let flags2 = self.fast_flags.load(Ordering::SeqCst);
-        if (flags2 & FAST_CLOSED) != 0 {
-            return Some(0);
-        }
-        if (flags2 & (FAST_SLOW_PATH | FAST_DGRAM_RETARGETED)) != 0 {
+        // Dekker re-check AFTER publishing `rx_busy = true` (`SeqCst`):
+        // guarantees `close_unix_socket` cannot free `ring.backing` and
+        // `flush_stream_ring_locked` cannot drain `ring` while we hold `rx_busy`.
+        if (self.fast_flags.load(Ordering::SeqCst) & FAST_CLOSED) != 0 {
             return None;
         }
 
@@ -1148,7 +1132,7 @@ impl UnixSocketState {
         let tail = ring.tx.tail.load(Ordering::Acquire);
         let avail = tail.wrapping_sub(head);
         if avail < 4 || avail > ring.cap {
-            return Some(0);
+            return None;
         }
 
         let mask = ring.cap - 1;
@@ -1166,7 +1150,7 @@ impl UnixSocketState {
         if msg_len.checked_add(4).is_some_and(|n| n <= avail) {
             Some(msg_len)
         } else {
-            Some(0)
+            None
         }
     }
 
@@ -1177,7 +1161,8 @@ impl UnixSocketState {
     ///   (matching Linux `unix_inq_len`, which sums all queued records for
     ///   `SOCK_SEQPACKET`).
     /// - `SOCK_DGRAM` returns the payload size of the next queued datagram
-    ///   (checking `rx_queue` first, then the lock-free SPSC datagram ring).
+    ///   (preserving any in-flight staged receive before commit/rollback, then
+    ///   checking `rx_queue` and the lock-free SPSC datagram ring).
     pub fn fionread_bytes(&self) -> Result<usize, crate::syscall::SyscallError> {
         {
             let inner = self.inner.lock();
@@ -1189,6 +1174,9 @@ impl UnixSocketState {
                     return Ok(self.total_queued_bytes(&inner));
                 }
                 UnixSockType::Dgram => {
+                    if let Some(len) = inner.staged_front_len {
+                        return Ok(len);
+                    }
                     if let Some(front) = inner.rx_queue.front() {
                         return Ok(front.remaining_len());
                     }
@@ -1202,10 +1190,13 @@ impl UnixSocketState {
             return Ok(len);
         }
 
-        // Ring transitioned to slow path (or drained into `rx_queue`); re-check `rx_queue`.
+        // Ring was empty or drained into `rx_queue`; re-check staged/queued records.
         let inner = self.inner.lock();
         if inner.state == UnixConnState::Listening {
             return Err(crate::syscall::SyscallError::EINVAL);
+        }
+        if let Some(len) = inner.staged_front_len {
+            return Ok(len);
         }
         Ok(inner.rx_queue.front().map_or(0, |msg| msg.remaining_len()))
     }
@@ -3201,6 +3192,7 @@ pub fn begin_unix_recv(
                 let mut inner = self.sock.inner.lock();
                 inner.rx_in_progress = false;
                 inner.staged_slots = 0;
+                inner.staged_front_len = None;
                 inner.staged_unix_len = 0;
                 self.sock.sync_slow_flag(&inner);
             }
@@ -3320,6 +3312,7 @@ pub fn begin_unix_recv(
                         // Record staged slot + in-flight AF_UNIX rights before unlock
                         // so concurrent sends preserve deque capacity and see cycle edges.
                         inner.staged_slots = 1;
+                        inner.staged_front_len = Some(full_len);
                         let mut slen = 0usize;
                         for r in rights.as_slice() {
                             if let Some(uid) = r.unix_id {
@@ -3603,6 +3596,7 @@ pub fn commit_unix_recv(sock: &Arc<UnixSocketState>, mut staged: StagedUnixRecv)
             }
             inner.queued_bytes = inner.queued_bytes.saturating_sub(staged.committed_bytes);
             inner.staged_slots = 0;
+            inner.staged_front_len = None;
             inner.staged_unix_len = 0;
         }
         inner.rx_in_progress = false;
@@ -3652,6 +3646,7 @@ pub fn rollback_unix_recv(sock: &Arc<UnixSocketState>, mut staged: StagedUnixRec
                 );
             }
             inner.staged_slots = 0;
+            inner.staged_front_len = None;
             inner.staged_unix_len = 0;
         }
         inner.rx_in_progress = false;
@@ -4104,8 +4099,18 @@ mod tests {
             ),
             Ok(6)
         );
-        // Datagram FIONREAD reports the length of the NEXT datagram, not total sum.
+        // Datagram FIONREAD reports the length of the NEXT datagram, not total sum,
+        // and preserves the front record length while a staged receive is in-flight
+        // prior to commit or rollback (e.g., during SCM_RIGHTS FD reservation).
         assert_eq!(da.fionread_bytes(), Ok(3));
+        let staged = begin_unix_recv(&da, 64, false, Some(0)).expect("stage dgram 1");
+        assert_eq!(da.fionread_bytes(), Ok(3));
+        rollback_unix_recv(&da, staged);
+        assert_eq!(da.fionread_bytes(), Ok(3));
+        let staged2 = begin_unix_recv(&da, 64, false, Some(0)).expect("stage dgram 1 again");
+        assert_eq!(da.fionread_bytes(), Ok(3));
+        commit_unix_recv(&da, staged2);
+        assert_eq!(da.fionread_bytes(), Ok(6));
         close_unix_socket(da.id);
         close_unix_socket(db.id);
 
@@ -4119,6 +4124,13 @@ mod tests {
         })
         .expect("direct dgram 1");
         assert_eq!(sent1, Some(5));
+        // Enabling `SO_PASSCRED` sets `FAST_SLOW_PATH` without draining `ring`;
+        // `FIONREAD` must still report the 5-byte ring-backed datagram.
+        rda.set_passcred(true);
+        assert!(rda.inner.lock().rx_queue.is_empty());
+        assert_eq!(rda.fionread_bytes(), Ok(5));
+        rda.set_passcred(false);
+
         let sent2 = send_unix_dgram_direct(&rdb, 9, Some(0), |off, dst| {
             dst.copy_from_slice(&b"123456789"[off..off + dst.len()]);
             Ok(())
@@ -4168,13 +4180,39 @@ mod tests {
         close_unix_socket(qa.id);
         close_unix_socket(qb.id);
 
-        // Coherent `UnixRingStorage::len()` never wraps to `INT_MAX` if `head > tail`.
-        let ring = UnixRingStorage::try_new(64).expect("ring");
-        ring.rx.head.store(16, Ordering::Release);
-        ring.tx.tail.store(8, Ordering::Release);
-        assert_eq!(ring.len(), 0);
-        ring.tx.tail.store(28, Ordering::Release);
-        assert_eq!(ring.len(), 12);
+        // Coherent `UnixRingStorage::len()` handles wrapping indices and never
+        // drops to 0 on a continuously saturated full ring.
+        let ring = Arc::new(UnixRingStorage::try_new(64).expect("ring"));
+        ring.rx.head.store(usize::MAX - 10, Ordering::Release);
+        ring.tx.tail.store(5, Ordering::Release);
+        assert_eq!(ring.len(), 16);
+
+        ring.rx.head.store(0, Ordering::Release);
+        ring.tx.tail.store(64, Ordering::Release);
+        let done = Arc::new(AtomicBool::new(false));
+        let ring_rw = Arc::clone(&ring);
+        let done_rw = Arc::clone(&done);
+        extern crate std;
+        let worker = std::thread::spawn(move || {
+            let mut h = 0usize;
+            let mut t = 64usize;
+            while !done_rw.load(Ordering::Relaxed) {
+                // Consume 1 byte then immediately refill 1 byte: occupancy stays in [63, 64].
+                h = h.wrapping_add(1);
+                ring_rw.rx.head.store(h, Ordering::SeqCst);
+                t = t.wrapping_add(1);
+                ring_rw.tx.tail.store(t, Ordering::SeqCst);
+            }
+        });
+        for _ in 0..50_000 {
+            let n = ring.len();
+            assert!(
+                (63..=64).contains(&n),
+                "saturated full ring reported incoherent length {n}"
+            );
+        }
+        done.store(true, Ordering::Relaxed);
+        worker.join().expect("ring stress thread");
 
         let listener =
             create_unix_socket(UnixSockType::Stream, ns, test_ctx(203), cred).expect("listener");
