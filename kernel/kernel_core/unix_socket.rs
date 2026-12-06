@@ -1075,19 +1075,18 @@ impl UnixSocketState {
         self.inner.lock().state == UnixConnState::Listening
     }
 
-    /// Peek the payload length of the first length-prefixed datagram record in
-    /// `self.ring` under `rx_busy` reader synchronization.
+    /// Internal `FIONREAD` / `SIOCINQ` implementation for `AF_UNIX` sockets.
     ///
-    /// Does not bail on `FAST_SLOW_PATH` or `FAST_DGRAM_RETARGETED` because
-    /// `set_passcred(true)` and datagram retargeting set those flags without
-    /// draining `self.ring`; holding `rx_busy` (`SeqCst`) prevents concurrent
-    /// `recv_unix_dgram_fast`, `flush_stream_ring_locked`, and `close_unix_socket`
-    /// reclamation while the header is read.
-    ///
-    /// Returns `Some(len)` when a framed datagram is present in `self.ring`, or
-    /// `None` when the ring is unallocated, closed, or empty (caller re-checks
-    /// `inner.staged_front_len` / `inner.rx_queue`).
-    fn peek_ring_dgram_len(&self) -> Option<usize> {
+    /// For `SOCK_DGRAM`, serializes the ring-header peek with `flush_stream_ring_locked`
+    /// and `close_unix_socket` under `self.inner.lock()` while taking a non-blocking
+    /// `rx_busy` lock to exclude lock-free `recv_unix_dgram_fast`. On `rx_busy`
+    /// contention, `inner` is released before retrying; when `allow_yield` is
+    /// `false` (Tier-1 on-CPU fast path), returns `None` instead of yielding so
+    /// the caller falls back to full `sys_ioctl` without migrating CPUs.
+    fn fionread_bytes_inner(
+        &self,
+        allow_yield: bool,
+    ) -> Option<Result<usize, crate::syscall::SyscallError>> {
         struct RxBusyGuard<'a> {
             ring: &'a UnixRingStorage,
         }
@@ -1098,60 +1097,91 @@ impl UnixSocketState {
             }
         }
 
-        let ring = self.ring.get()?;
         let mut spins = 0usize;
         loop {
-            if (self.fast_flags.load(Ordering::Acquire) & FAST_CLOSED) != 0 {
-                return None;
+            let inner = self.inner.lock();
+            if inner.state == UnixConnState::Listening {
+                return Some(Err(crate::syscall::SyscallError::EINVAL));
             }
-            if ring
-                .rx
-                .rx_busy
-                .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
-                .is_ok()
-            {
-                break;
+            match self.ty {
+                UnixSockType::Stream | UnixSockType::SeqPacket => {
+                    return Some(Ok(self.total_queued_bytes(&inner)));
+                }
+                UnixSockType::Dgram => {
+                    if let Some(len) = inner.staged_front_len {
+                        return Some(Ok(len));
+                    }
+                    if let Some(front) = inner.rx_queue.front() {
+                        return Some(Ok(front.remaining_len()));
+                    }
+                    let Some(ring) = self.ring.get() else {
+                        return Some(Ok(0));
+                    };
+                    if (self.fast_flags.load(Ordering::Acquire) & FAST_CLOSED) != 0 {
+                        return Some(Ok(0));
+                    }
+                    if ring
+                        .rx
+                        .rx_busy
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        let _rx_guard = RxBusyGuard { ring };
+                        if (self.fast_flags.load(Ordering::SeqCst) & FAST_CLOSED) != 0 {
+                            return Some(Ok(0));
+                        }
+                        let head = ring.rx.head.load(Ordering::Relaxed);
+                        let tail = ring.tx.tail.load(Ordering::Acquire);
+                        let avail = tail.wrapping_sub(head);
+                        if avail < 4 || avail > ring.cap {
+                            return Some(Ok(0));
+                        }
+                        let mask = ring.cap - 1;
+                        let hdr_off = head & mask;
+                        let mut hdr = [0u8; 4];
+                        if hdr_off + 4 <= ring.cap {
+                            hdr.copy_from_slice(unsafe { ring.read_slice(hdr_off, 4) });
+                        } else {
+                            for (i, slot) in hdr.iter_mut().enumerate() {
+                                let p = (head.wrapping_add(i)) & mask;
+                                *slot = unsafe { ring.read_slice(p, 1)[0] };
+                            }
+                        }
+                        let msg_len = u32::from_le_bytes(hdr) as usize;
+                        let out = if msg_len.checked_add(4).is_some_and(|n| n <= avail) {
+                            msg_len
+                        } else {
+                            0
+                        };
+                        return Some(Ok(out));
+                    }
+                }
             }
+            drop(inner);
+
             spins = spins.wrapping_add(1);
-            if (spins & 0x3f) == 0 {
+            if !allow_yield {
+                if spins >= 16 {
+                    return None;
+                }
+                core::hint::spin_loop();
+            } else if (spins & 0x3f) == 0 {
                 crate::cond_resched();
             } else {
                 core::hint::spin_loop();
             }
         }
-        let _rx_guard = RxBusyGuard { ring };
+    }
 
-        // Dekker re-check AFTER publishing `rx_busy = true` (`SeqCst`):
-        // guarantees `close_unix_socket` cannot free `ring.backing` and
-        // `flush_stream_ring_locked` cannot drain `ring` while we hold `rx_busy`.
-        if (self.fast_flags.load(Ordering::SeqCst) & FAST_CLOSED) != 0 {
-            return None;
-        }
-
-        let head = ring.rx.head.load(Ordering::Relaxed);
-        let tail = ring.tx.tail.load(Ordering::Acquire);
-        let avail = tail.wrapping_sub(head);
-        if avail < 4 || avail > ring.cap {
-            return None;
-        }
-
-        let mask = ring.cap - 1;
-        let hdr_off = head & mask;
-        let mut hdr = [0u8; 4];
-        if hdr_off + 4 <= ring.cap {
-            hdr.copy_from_slice(unsafe { ring.read_slice(hdr_off, 4) });
-        } else {
-            for (i, slot) in hdr.iter_mut().enumerate() {
-                let p = (head.wrapping_add(i)) & mask;
-                *slot = unsafe { ring.read_slice(p, 1)[0] };
-            }
-        }
-        let msg_len = u32::from_le_bytes(hdr) as usize;
-        if msg_len.checked_add(4).is_some_and(|n| n <= avail) {
-            Some(msg_len)
-        } else {
-            None
-        }
+    /// Non-yielding `ioctl(FIONREAD / SIOCINQ)` query for Tier-1 on-CPU paths.
+    ///
+    /// Returns `None` if a datagram ring reader holds `rx_busy` and yielding
+    /// would be required, allowing the caller to fall back to `sys_ioctl`.
+    #[inline]
+    pub fn try_fionread_bytes_nonblocking(
+        &self,
+    ) -> Option<Result<usize, crate::syscall::SyscallError>> {
+        self.fionread_bytes_inner(false)
     }
 
     /// Return unread byte count for Linux `ioctl(FIONREAD / SIOCINQ)`.
@@ -1163,42 +1193,10 @@ impl UnixSocketState {
     /// - `SOCK_DGRAM` returns the payload size of the next queued datagram
     ///   (preserving any in-flight staged receive before commit/rollback, then
     ///   checking `rx_queue` and the lock-free SPSC datagram ring).
+    #[inline]
     pub fn fionread_bytes(&self) -> Result<usize, crate::syscall::SyscallError> {
-        {
-            let inner = self.inner.lock();
-            if inner.state == UnixConnState::Listening {
-                return Err(crate::syscall::SyscallError::EINVAL);
-            }
-            match self.ty {
-                UnixSockType::Stream | UnixSockType::SeqPacket => {
-                    return Ok(self.total_queued_bytes(&inner));
-                }
-                UnixSockType::Dgram => {
-                    if let Some(len) = inner.staged_front_len {
-                        return Ok(len);
-                    }
-                    if let Some(front) = inner.rx_queue.front() {
-                        return Ok(front.remaining_len());
-                    }
-                }
-            }
-        }
-
-        // `SOCK_DGRAM` with empty `rx_queue`: peek the lock-free datagram ring
-        // strictly outside `self.inner.lock()` to preserve `inner -> !rx_busy` order.
-        if let Some(len) = self.peek_ring_dgram_len() {
-            return Ok(len);
-        }
-
-        // Ring was empty or drained into `rx_queue`; re-check staged/queued records.
-        let inner = self.inner.lock();
-        if inner.state == UnixConnState::Listening {
-            return Err(crate::syscall::SyscallError::EINVAL);
-        }
-        if let Some(len) = inner.staged_front_len {
-            return Ok(len);
-        }
-        Ok(inner.rx_queue.front().map_or(0, |msg| msg.remaining_len()))
+        self.fionread_bytes_inner(true)
+            .expect("blocking fionread_bytes_inner always resolves")
     }
 
     #[inline]
@@ -4129,6 +4127,13 @@ mod tests {
         rda.set_passcred(true);
         assert!(rda.inner.lock().rx_queue.is_empty());
         assert_eq!(rda.fionread_bytes(), Ok(5));
+        assert_eq!(rda.try_fionread_bytes_nonblocking(), Some(Ok(5)));
+        // When `rx_busy` is held by another reader, the Tier-1 non-yielding
+        // helper must return `None` (triggering fallback without `cond_resched()`).
+        let dgram_ring = rda.ring.get().expect("dgram ring allocated");
+        dgram_ring.rx.rx_busy.store(true, Ordering::SeqCst);
+        assert_eq!(rda.try_fionread_bytes_nonblocking(), None);
+        dgram_ring.rx.rx_busy.store(false, Ordering::SeqCst);
         rda.set_passcred(false);
 
         let sent2 = send_unix_dgram_direct(&rdb, 9, Some(0), |off, dst| {

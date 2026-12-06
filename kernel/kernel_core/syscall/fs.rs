@@ -299,20 +299,26 @@ where
 }
 
 #[inline]
-fn eval_fionread_target(target: FionreadTarget) -> Result<i32, SyscallError> {
+fn eval_fionread_target_opt(
+    target: FionreadTarget,
+    allow_yield: bool,
+) -> Option<Result<i32, SyscallError>> {
     let bytes = match target {
         FionreadTarget::Immediate(n) => n,
         FionreadTarget::InetSocket {
             socket_id,
             caller_ns_id,
         } => {
-            let sock = net::socket_table()
-                .get(socket_id)
-                .ok_or(SyscallError::EBADF)?;
+            let Some(sock) = net::socket_table().get(socket_id) else {
+                return Some(Err(SyscallError::EBADF));
+            };
             if sock.net_ns_id != caller_ns_id {
-                return Err(SyscallError::EACCES);
+                return Some(Err(SyscallError::EACCES));
             }
-            sock.fionread_bytes().map_err(|_| SyscallError::EINVAL)?
+            match sock.fionread_bytes() {
+                Ok(n) => n,
+                Err(_) => return Some(Err(SyscallError::EINVAL)),
+            }
         }
         FionreadTarget::UnixSocket {
             unix_id,
@@ -321,12 +327,23 @@ fn eval_fionread_target(target: FionreadTarget) -> Result<i32, SyscallError> {
         } => {
             let sock = match cached_sock {
                 Some(s) => s,
-                None => crate::unix_socket::get_unix_socket(unix_id).ok_or(SyscallError::EBADF)?,
+                None => match crate::unix_socket::get_unix_socket(unix_id) {
+                    Some(s) => s,
+                    None => return Some(Err(SyscallError::EBADF)),
+                },
             };
             if sock.net_ns_id != caller_ns_id {
-                return Err(SyscallError::EACCES);
+                return Some(Err(SyscallError::EACCES));
             }
-            sock.fionread_bytes()?
+            let res = if allow_yield {
+                sock.fionread_bytes()
+            } else {
+                sock.try_fionread_bytes_nonblocking()?
+            };
+            match res {
+                Ok(n) => n,
+                Err(e) => return Some(Err(e)),
+            }
         }
         FionreadTarget::PacketSocket {
             packet_id,
@@ -335,21 +352,27 @@ fn eval_fionread_target(target: FionreadTarget) -> Result<i32, SyscallError> {
         } => {
             let sock = match cached_sock {
                 Some(s) => s,
-                None => {
-                    crate::packet_sock::get_packet_socket(packet_id).ok_or(SyscallError::EBADF)?
-                }
+                None => match crate::packet_sock::get_packet_socket(packet_id) {
+                    Some(s) => s,
+                    None => return Some(Err(SyscallError::EBADF)),
+                },
             };
             if sock.net_ns_id() != caller_ns_id {
-                return Err(SyscallError::EACCES);
+                return Some(Err(SyscallError::EACCES));
             }
             match net::packet_sock::inet_raw_fionread_bytes(packet_id) {
                 Ok(Some(n)) => n,
-                Ok(None) => return Err(SyscallError::ENOTTY),
-                Err(()) => return Err(SyscallError::EBADF),
+                Ok(None) => return Some(Err(SyscallError::ENOTTY)),
+                Err(()) => return Some(Err(SyscallError::EBADF)),
             }
         }
     };
-    Ok(bytes.min(i32::MAX as usize) as i32)
+    Some(Ok(bytes.min(i32::MAX as usize) as i32))
+}
+
+#[inline]
+fn eval_fionread_target(target: FionreadTarget) -> Result<i32, SyscallError> {
+    eval_fionread_target_opt(target, true).expect("blocking eval_fionread_target always resolves")
 }
 
 /// Fast-leaf `ioctl(fd, FIONREAD, arg)` for pipes, AF_UNIX, INET, and IPv4 raw sockets.
@@ -391,7 +414,10 @@ pub(super) fn sys_ioctl_fionread_fast_on_cpu(
         Ok(None) => return None,
         Err(e) => return Some(Err(e)),
     };
-    let bytes_i32 = match eval_fionread_target(target) {
+    // Non-yielding evaluation: if a contended AF_UNIX datagram ring would
+    // require `cond_resched()`, fall back to full `sys_ioctl` so `cpu` never
+    // goes stale before `copy_to_user_safe_on_cpu`.
+    let bytes_i32 = match eval_fionread_target_opt(target, false)? {
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
