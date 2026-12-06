@@ -486,6 +486,67 @@ fn fd_read_callback(
         if file_clone.is_tuntap() {
             return file_clone.tuntap_read_with_commit(buf, copyout);
         }
+        if file_clone.is_fuse_dev() {
+            return file_clone.fuse_dev_read_with_commit(buf, copyout);
+        }
+        // FUSE regular files: never hold SharedFileOffset spinlock across blocking FUSE IPC.
+        if file_clone.fuse_open_fh().is_some() {
+            let start_offset = *file_clone.offset.lock();
+            let mut commit_error = None;
+            let mut committed_len = None;
+            let mut committed_next_offset = None;
+            let staging_capacity = buf.len();
+            let mut commit = |bytes: &[u8]| {
+                if committed_len.is_some() {
+                    return Err(vfs::types::FsError::Io);
+                }
+                if bytes.len() > staging_capacity {
+                    commit_error = Some(SyscallError::EIO);
+                    return Err(vfs::types::FsError::Io);
+                }
+                let advance = match u64::try_from(bytes.len()) {
+                    Ok(advance) => advance,
+                    Err(_) => {
+                        commit_error = Some(SyscallError::EOVERFLOW);
+                        return Err(vfs::types::FsError::Io);
+                    }
+                };
+                let next_offset = match start_offset.checked_add(advance) {
+                    Some(next) => next,
+                    None => {
+                        commit_error = Some(SyscallError::EOVERFLOW);
+                        return Err(vfs::types::FsError::Io);
+                    }
+                };
+                match copyout(bytes) {
+                    Ok(()) => {
+                        committed_len = Some(bytes.len());
+                        committed_next_offset = Some(next_offset);
+                        Ok(())
+                    }
+                    Err(error) => {
+                        commit_error = Some(error);
+                        Err(vfs::types::FsError::Io)
+                    }
+                }
+            };
+            let count_result =
+                file_clone.read_at_with_commit_for_handle(start_offset, buf, &mut commit);
+            drop(commit);
+            if let Some(error) = commit_error {
+                return Err(error);
+            }
+            let count = match (count_result, committed_len) {
+                (Ok(0), None) => 0,
+                (Ok(_), Some(committed)) | (Err(_), Some(committed)) => committed.min(buf.len()),
+                (Ok(_), None) => return Err(fs_error_to_syscall(vfs::types::FsError::Io)),
+                (Err(error), None) => return Err(fs_error_to_syscall(error)),
+            };
+            if let Some(next_offset) = committed_next_offset {
+                *file_clone.offset.lock() = next_offset;
+            }
+            return Ok(count);
+        }
 
         // Serialize the shared open-file description, read at the
         // current offset, copy out, and publish the new offset last. A usercopy
@@ -540,9 +601,7 @@ fn fd_read_callback(
                 }
             }
         };
-        let count_result = file_clone
-            .inode
-            .read_at_with_commit(*offset, buf, &mut commit);
+        let count_result = file_clone.read_at_with_commit_for_handle(*offset, buf, &mut commit);
         drop(commit);
         if let Some(error) = commit_error {
             return Err(error);

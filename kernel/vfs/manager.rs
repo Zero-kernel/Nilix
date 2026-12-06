@@ -245,6 +245,7 @@ lazy_static::lazy_static! {
 /// Initialize the global VFS
 pub fn init() {
     VFS.init();
+    crate::loopdev::init_default_loop_devices();
     register_syscall_callbacks();
     mm::page_cache::register_writeback_hook(vfs_writeback_dirty_callback);
 }
@@ -363,6 +364,11 @@ pub fn umount(path: &str) -> Result<(), FsError> {
 /// ```
 pub fn register_block_device(name: &str, device: Arc<dyn BlockDevice>) -> Result<(), FsError> {
     VFS.register_block_device(name, device)
+}
+
+/// Unregister a block device from `/dev` (`devfs`).
+pub fn unregister_block_device(name: &str) -> Result<(), FsError> {
+    VFS.unregister_block_device(name)
 }
 
 // ============================================================================
@@ -970,6 +976,9 @@ pub fn register_syscall_callbacks() {
     kernel_core::register_vfs_pread_callback(vfs_pread_callback); // proper fix
     kernel_core::register_vfs_pwrite_callback(vfs_pwrite_callback); // proper fix
     kernel_core::syscall::register_vfs_flock_callback(vfs_flock_callback);
+    kernel_core::syscall::register_vfs_device_ioctl_callback(
+        crate::loopdev::handle_vfs_device_ioctl,
+    );
     kernel_core::syscall::register_vfs_posix_lock_callbacks(
         kernel_core::syscall::VfsPosixLockCallbacks {
             fcntl_lock: vfs_fcntl_lock_callback,
@@ -2662,10 +2671,19 @@ fn vfs_pread_callback(fd: i32, buf: &mut [u8], offset: u64) -> Result<usize, Sys
     .ok_or(SyscallError::ESRCH)??;
     // Process lock released before positioned read
 
-    let count = file
-        .inode
-        .read_at(offset, buf)
-        .map_err(fs_error_to_syscall)?;
+    let count = if let Some(fh) = file.fuse_open_fh() {
+        match crate::fuse::fuse_inode_read_fh(file.inode.as_ref(), fh, offset, buf) {
+            Some(res) => res.map_err(fs_error_to_syscall)?,
+            None => file
+                .inode
+                .read_at(offset, buf)
+                .map_err(fs_error_to_syscall)?,
+        }
+    } else {
+        file.inode
+            .read_at(offset, buf)
+            .map_err(fs_error_to_syscall)?
+    };
     if count > buf.len() {
         return Err(SyscallError::EIO);
     }

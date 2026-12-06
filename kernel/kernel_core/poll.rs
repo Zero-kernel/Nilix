@@ -627,6 +627,8 @@ pub enum PollArm {
     },
     /// A PTY master or slave fd; resolved to `Arc<PtyPair>` in the probe pass.
     Pty { pty_gen: u64, is_master: bool },
+    /// A `/dev/fuse` descriptor (Copy-only connection ID).
+    FuseDev { conn_id: u64 },
 }
 
 impl PollArm {
@@ -658,6 +660,7 @@ impl PollArm {
             } else {
                 WaitKey::PtySlave(*pty_gen)
             }),
+            Self::FuseDev { conn_id } => Some(WaitKey::FuseDev(*conn_id)),
         }
     }
 

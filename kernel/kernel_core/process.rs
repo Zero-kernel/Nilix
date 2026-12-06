@@ -745,6 +745,13 @@ pub trait FileOps: Send + Sync {
         None
     }
 
+    /// Returns a cloned `/dev/fuse` endpoint handle if this descriptor refers
+    /// to an open `/dev/fuse` file (caller MUST drop the returned handle
+    /// strictly outside the `Process` lock).
+    fn fuse_dev_endpoint(&self) -> Option<crate::fuse_channel::FuseDevEndpoint> {
+        None
+    }
+
     /// (`SCM_RIGHTS`): clone this descriptor for cross-process transfer with
     /// an unbound (`None`) capability slot so the receiving process can mint and
     /// attach its own `CapId` via [`FileOps::set_cap_id`].

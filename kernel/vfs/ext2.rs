@@ -8125,42 +8125,74 @@ pub fn run_ext2_create_self_test() {
     klog_always!("    KSA-014 Ext2 unsupported OS writes rejected before mutation");
 }
 
-/// Exclusive mount lease preventing concurrent live `Ext2Fs` mounts from
-/// sharing the same underlying `BlockDevice` (split-brain / live-journal
-/// corruption protection). Released automatically when `Ext2Fs` drops.
-struct BlockMountLease {
+/// Exclusive mount lease preventing concurrent live block-backed filesystem mounts
+/// (`Ext2Fs`, `Fat32Fs`) from sharing the same underlying `BlockDevice` OR mounting
+/// both a whole disk and one of its partitions simultaneously (split-brain /
+/// live-metadata corruption protection). Released automatically on drop.
+pub(crate) struct BlockMountLease {
     key: usize,
+    parent_key: usize,
 }
 
-static ACTIVE_BLOCK_MOUNTS: Mutex<[usize; 64]> = Mutex::new([0usize; 64]);
+static ACTIVE_BLOCK_MOUNTS: Mutex<[(usize, usize); 64]> = Mutex::new([(0usize, 0usize); 64]);
 
 impl BlockMountLease {
-    fn acquire(key: usize) -> Result<Self, FsError> {
+    pub(crate) fn acquire(key: usize) -> Result<Self, FsError> {
+        Self::acquire_with_parent(key, 0)
+    }
+
+    pub(crate) fn acquire_with_parent(key: usize, parent_key: usize) -> Result<Self, FsError> {
         if key == 0 {
             return Err(FsError::Invalid);
         }
         let mut slots = ACTIVE_BLOCK_MOUNTS.lock();
-        if slots.iter().any(|&k| k == key) {
+        if slots.iter().any(|&(ek, ep)| {
+            ek != 0
+                && (ek == key || (parent_key != 0 && ek == parent_key) || (ep != 0 && ep == key))
+        }) {
             return Err(FsError::Busy);
         }
         let empty = slots
             .iter_mut()
-            .find(|slot| **slot == 0)
+            .find(|slot| slot.0 == 0)
             .ok_or(FsError::NoMem)?;
-        *empty = key;
-        Ok(Self { key })
+        *empty = (key, parent_key);
+        Ok(Self { key, parent_key })
+    }
+
+    pub(crate) fn is_tree_mounted(key: usize) -> bool {
+        if key == 0 {
+            return false;
+        }
+        let slots = ACTIVE_BLOCK_MOUNTS.lock();
+        Self::slots_contain_tree(&slots, key)
+    }
+
+    #[inline]
+    pub(crate) fn slots_contain_tree(slots: &[(usize, usize); 64], key: usize) -> bool {
+        key != 0 && slots.iter().any(|&(ek, ep)| ek == key || ep == key)
+    }
+
+    /// Execute `f` while holding `ACTIVE_BLOCK_MOUNTS` so loop-device state
+    /// transitions cannot race with concurrent `BlockMountLease::acquire_with_parent`.
+    pub(crate) fn with_table_lock<R>(f: impl FnOnce(&[(usize, usize); 64]) -> R) -> R {
+        let slots = ACTIVE_BLOCK_MOUNTS.lock();
+        f(&slots)
     }
 }
 
 impl Drop for BlockMountLease {
     fn drop(&mut self) {
-        let mut slots = ACTIVE_BLOCK_MOUNTS.lock();
-        for slot in slots.iter_mut() {
-            if *slot == self.key {
-                *slot = 0;
-                break;
+        {
+            let mut slots = ACTIVE_BLOCK_MOUNTS.lock();
+            for slot in slots.iter_mut() {
+                if slot.0 == self.key {
+                    *slot = (0, 0);
+                    break;
+                }
             }
         }
+        crate::loopdev::on_block_mount_released(self.key, self.parent_key);
     }
 }
 
@@ -8275,7 +8307,15 @@ impl Ext2Fs {
         dev: Arc<dyn BlockDevice>,
         lease_key: usize,
     ) -> Result<Arc<Self>, FsError> {
-        let mount_lease = BlockMountLease::acquire(lease_key)?;
+        Self::mount_with_lease_keys(dev, lease_key, 0)
+    }
+
+    pub fn mount_with_lease_keys(
+        dev: Arc<dyn BlockDevice>,
+        lease_key: usize,
+        parent_lease_key: usize,
+    ) -> Result<Arc<Self>, FsError> {
+        let mount_lease = BlockMountLease::acquire_with_parent(lease_key, parent_lease_key)?;
         // Read superblock
         let (superblock, block_size) = Self::read_super(&dev)?;
 
@@ -17396,6 +17436,15 @@ impl Ext2Fs {
 }
 
 impl FileSystem for Ext2Fs {
+    fn is_loop_backed(&self) -> bool {
+        self.dev.dev_major() == block::LOOP_DEV_MAJOR
+            || self.dev.dev_major() == block::BLOCK_EXT_MAJOR
+                && self
+                    .dev
+                    .parent_name()
+                    .is_some_and(|p| p.starts_with("loop"))
+    }
+
     /// `Ok` means the mount is healthy, every buffered dirty write has
     /// been persisted via ordered-data JBD2 transactions, and a device barrier
     /// that the device can stand behind completed after this call began.

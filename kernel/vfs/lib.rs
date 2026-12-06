@@ -88,9 +88,12 @@ mod context;
 pub mod devfs;
 pub mod devpts;
 pub mod ext2;
+pub mod fat32;
 pub mod flock;
+pub mod fuse;
 mod identity;
 pub mod initramfs;
+pub mod loopdev;
 pub mod manager;
 pub mod mount_namespace;
 pub mod overlayfs;
@@ -109,10 +112,13 @@ pub use cgroupfs::CgroupFs;
 pub use devfs::DevFs;
 pub use devpts::DevPtsFs;
 pub use ext2::{Ext2Fs, Ext2Inode};
+pub use fat32::{Fat32Fs, Fat32Inode, Fat32MountOptions};
+pub use fuse::{FuseFs, FuseInode, FuseMountOptions};
 pub use initramfs::Initramfs;
+pub use loopdev::LoopBlockDevice;
 pub use manager::{
     init, mount, normalize_path, open, readdir, register_block_device, split_path, stat, umount,
-    VFS,
+    unregister_block_device, VFS,
 };
 pub use overlayfs::{OverlayFs, OverlayInode, OverlayLayer};
 pub use procfs::ProcFs;

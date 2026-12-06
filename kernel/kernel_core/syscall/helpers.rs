@@ -2081,6 +2081,9 @@ pub(super) static VFS_PREAD_CALLBACK: spin::Once<VfsPreadCallback> = spin::Once:
 pub(super) static VFS_PWRITE_CALLBACK: spin::Once<VfsPwriteCallback> = spin::Once::new();
 pub(super) static VFS_FLOCK_CALLBACK: spin::Once<fn(i32, i32) -> Result<(), SyscallError>> =
     spin::Once::new();
+pub(super) static VFS_DEVICE_IOCTL_CALLBACK: spin::Once<
+    fn(i32, u64, u64) -> Option<SyscallResult>,
+> = spin::Once::new();
 
 /// VFS callbacks for POSIX (`F_GETLK`/`F_SETLK`/`F_SETLKW`) and OFD
 /// (`F_OFD_GETLK`/`F_OFD_SETLK`/`F_OFD_SETLKW`) byte-range advisory locks.
@@ -2129,6 +2132,12 @@ pub(super) fn get_vfs_pwrite_callback() -> Option<VfsPwriteCallback> {
 #[inline]
 pub(super) fn get_vfs_flock_callback() -> Option<fn(i32, i32) -> Result<(), SyscallError>> {
     VFS_FLOCK_CALLBACK.get().copied()
+}
+
+#[inline]
+pub(super) fn get_vfs_device_ioctl_callback() -> Option<fn(i32, u64, u64) -> Option<SyscallResult>>
+{
+    VFS_DEVICE_IOCTL_CALLBACK.get().copied()
 }
 
 #[inline]
@@ -2437,6 +2446,11 @@ pub fn register_vfs_pwrite_callback(cb: VfsPwriteCallback) {
 /// Register BSD `flock(2)` callback.
 pub fn register_vfs_flock_callback(cb: fn(i32, i32) -> Result<(), SyscallError>) {
     VFS_FLOCK_CALLBACK.call_once(|| cb);
+}
+
+/// Register VFS block/loop/FUSE device ioctl dispatcher callback.
+pub fn register_vfs_device_ioctl_callback(cb: fn(i32, u64, u64) -> Option<SyscallResult>) {
+    VFS_DEVICE_IOCTL_CALLBACK.call_once(|| cb);
 }
 
 /// Register POSIX & OFD byte-range advisory lock callbacks.

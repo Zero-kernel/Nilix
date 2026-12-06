@@ -80,6 +80,7 @@ pub mod fork;
 pub mod fpu;
 pub mod fs_context;
 pub mod fs_notify;
+pub mod fuse_channel;
 pub mod ipc_namespace;
 pub mod ipc_sysv;
 pub mod kstack_flush;

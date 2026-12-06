@@ -1913,12 +1913,53 @@ pub(super) fn sys_writev(fd: i32, iov: *const Iovec, iovcnt: usize) -> SyscallRe
             }
             return packet_sock::send_packet_buffer(&sock, kbuf.as_slice(), core::ptr::null(), 0);
         }
+        RwFdLookup::Other { .. } => {
+            // Standard libfuse daemons submit replies via `writev(fuse_fd, [hdr, payload])`.
+            // Gather all iovecs into one contiguous FUSE reply frame so `write_reply`
+            // receives header + payload atomically instead of splitting per iovec.
+            let fuse_lookup = current_pid().and_then(|pid| {
+                crate::process::with_process_ref(pid, |p| {
+                    let proc = p.lock();
+                    let desc = proc.get_fd(fd)?;
+                    let ep = desc.fuse_dev_endpoint()?;
+                    let flags = desc.status_flags().ok()?;
+                    let accmode = flags & 0x3;
+                    let writable = accmode == 1 || accmode == 2; // O_WRONLY | O_RDWR
+                    Some((ep, writable))
+                })
+                .flatten()
+            });
+            if let Some((fuse_ep, writable)) = fuse_lookup {
+                if !writable {
+                    return Err(SyscallError::EBADF);
+                }
+                if total_req < crate::fuse_channel::FUSE_OUT_HEADER_LEN
+                    || total_req > crate::fuse_channel::FUSE_MAX_PACKET_SIZE
+                {
+                    return Err(SyscallError::EINVAL);
+                }
+                let mut kbuf = mm::AdmittedVec::<u8>::try_zeroed(mm::HeapClass::Device, total_req)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                let mut off = 0usize;
+                for iov in iov_array.iter() {
+                    if iov.iov_len == 0 {
+                        continue;
+                    }
+                    validate_user_ptr(iov.iov_base as *const u8, iov.iov_len)?;
+                    copy_from_user(
+                        &mut kbuf.as_mut_slice()[off..off + iov.iov_len],
+                        iov.iov_base as *const u8,
+                    )?;
+                    off += iov.iov_len;
+                }
+                return fuse_ep.write(kbuf.as_slice());
+            }
+        }
         RwFdLookup::Socket(_)
         | RwFdLookup::EventFd { .. }
         | RwFdLookup::TimerFd { .. }
         | RwFdLookup::SignalFd { .. }
-        | RwFdLookup::PidFd
-        | RwFdLookup::Other { .. } => {}
+        | RwFdLookup::PidFd => {}
     }
 
     // 逐个写入每个缓冲区
@@ -3223,6 +3264,12 @@ pub(super) fn sys_ioctl(fd: i32, cmd: u64, arg: u64) -> SyscallResult {
     // Dispatch `/dev/net/tun` ioctls (`TUNSETIFF`, `TUNGETIFF`, `TUNSETPERSIST`, `TUNGETFEATURES`).
     if let Some(res) = super::packet_sock::try_tuntap_ioctl(fd, cmd, arg) {
         return res;
+    }
+    // Dispatch VFS block/loop/FUSE device ioctls (`LOOP_*`, `LOOP_CTL_*`, `BLK*`, `FUSE_DEV_IOC_CLONE`).
+    if let Some(cb) = super::helpers::get_vfs_device_ioctl_callback() {
+        if let Some(res) = cb(fd, cmd, arg) {
+            return res;
+        }
     }
 
     let console = lookup_tty_ioctl_target(fd)?;

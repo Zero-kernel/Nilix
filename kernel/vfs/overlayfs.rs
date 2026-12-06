@@ -1485,6 +1485,11 @@ impl FileSystem for OverlayFs {
         self.upper.is_none()
     }
 
+    fn is_loop_backed(&self) -> bool {
+        self.upper.as_ref().is_some_and(|u| u.fs.is_loop_backed())
+            || self.lowers.as_slice().iter().any(|l| l.fs.is_loop_backed())
+    }
+
     fn overlay_stack_depth(&self) -> u8 {
         self.stack_depth
     }

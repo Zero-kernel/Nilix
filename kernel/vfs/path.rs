@@ -1396,6 +1396,287 @@ fn cross_down_in_view(
     Err(FsError::SymlinkLoop)
 }
 
+/// Lock wrapper allowing path resolution to hold `TOPOLOGY` + `MountTable::view`
+/// for zero-overhead non-blocking walks while releasing BOTH spinlocks around
+/// any userspace-blocking filesystem RPC (FUSE) to prevent deadlocks.
+pub(crate) enum ViewLock<'a> {
+    Borrowed(&'a MountView),
+    Releasable {
+        table: &'a NamespaceMountTable,
+        topo: Option<spin::RwLockReadGuard<'static, ()>>,
+        view: Option<spin::RwLockReadGuard<'a, MountView>>,
+        touched_blocking: bool,
+    },
+}
+
+impl<'a> ViewLock<'a> {
+    pub(crate) fn new_releasable(table: &'a NamespaceMountTable) -> Self {
+        let topo = crate::topology::read();
+        let view = table.view.read();
+        Self::Releasable {
+            table,
+            topo: Some(topo),
+            view: Some(view),
+            touched_blocking: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn touched_blocking(&self) -> bool {
+        match self {
+            Self::Borrowed(_) => false,
+            Self::Releasable {
+                touched_blocking, ..
+            } => *touched_blocking,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn view(&self) -> &MountView {
+        match self {
+            Self::Borrowed(v) => v,
+            Self::Releasable { view, .. } => view
+                .as_ref()
+                .expect("ViewLock::view called while locks released"),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn reject_blocking_if_borrowed(&self, blocking: bool) -> Result<(), FsError> {
+        if blocking && matches!(self, Self::Borrowed(_)) {
+            Err(FsError::Again)
+        } else {
+            Ok(())
+        }
+    }
+
+    #[inline]
+    pub(crate) fn with_released_if<T>(
+        &mut self,
+        blocking: bool,
+        f: impl FnOnce() -> Result<T, FsError>,
+    ) -> Result<T, FsError> {
+        if !blocking {
+            return f();
+        }
+        match self {
+            // Fail closed when a non-releasable topology/view lock encounters a
+            // userspace-blocking filesystem (e.g., symlink swap or concurrent mount
+            // TOCTOU), forcing the caller to retry on the releasable lock path.
+            Self::Borrowed(_) => Err(FsError::Again),
+            Self::Releasable {
+                table,
+                topo,
+                view,
+                touched_blocking,
+            } => {
+                *touched_blocking = true;
+                *view = None;
+                *topo = None;
+                let res = f();
+                *topo = Some(crate::topology::read());
+                *view = Some(table.view.read());
+                res
+            }
+        }
+    }
+}
+
+fn cross_down_with_locks(
+    mut path: ResolvedPath,
+    locks: &mut ViewLock<'_>,
+    context: &OperationContext,
+    no_xdev: bool,
+    clear_expire: bool,
+) -> Result<ResolvedPath, FsError> {
+    if !path.inode.is_dir() {
+        return Ok(path);
+    }
+    let in_current_view = {
+        let view = locks.view();
+        view.mounts
+            .get(&path.mount.id)
+            .is_some_and(|m| Arc::ptr_eq(&m.state, &path.mount.state))
+    };
+    if in_current_view {
+        for _ in 0..crate::mount_namespace::MAX_MOUNTS_PER_NS {
+            let crossing_opt = {
+                let view = locks.view();
+                if view.mounts.len() <= 1 {
+                    return Ok(path);
+                }
+                let bloom_valid = view.covered_bloom_count == view.mounts.len();
+                let cur_ino = path.inode.ino();
+                if bloom_valid && (view.covered_ino_bloom & (1u64 << (cur_ino & 63))) == 0 {
+                    return Ok(path);
+                }
+                let cur_mount_id = path.mount.id;
+                let cur_fs_id = path.inode.fs_id();
+                view.mounts
+                    .values()
+                    .find(|mount| {
+                        mount.parent_id == cur_mount_id
+                            && mount.covered_fs_id == cur_fs_id
+                            && mount.covered_ino == cur_ino
+                            && mount.covered.is_some()
+                    })
+                    .cloned()
+            };
+            let Some(mount) = crossing_opt else {
+                return Ok(path);
+            };
+            if no_xdev {
+                return Err(FsError::CrossDev);
+            }
+            if context.uid != 0 {
+                let blocking = path.mount.fs.is_userspace_blocking();
+                let dac = locks.with_released_if(blocking, || path.inode.dac_meta())?;
+                if !context.permits_dac(&dac, false, false, true) {
+                    return Err(FsError::PermDenied);
+                }
+            }
+            if clear_expire {
+                mount.clear_expire_mark();
+            }
+            let epoch = locks.view().epoch;
+            path = mount.root(epoch);
+            locks.reject_blocking_if_borrowed(path.mount.fs.is_userspace_blocking())?;
+        }
+        return Err(FsError::SymlinkLoop);
+    }
+    // Cross-namespace retained directory FD: resolve mount crossings through the
+    // owner namespace table while releasing BOTH `owner_view` and `locks`
+    // around any userspace-blocking `dac_meta()` RPC.
+    let owner_ns = path.mount.owner_ns_id();
+    let cur_ns = locks.view().ns_id;
+    if owner_ns != cur_ns && !path.mount.is_detached() {
+        if let Some(owner_table) = path.mount.owner_table() {
+            for _ in 0..crate::mount_namespace::MAX_MOUNTS_PER_NS {
+                let crossing_opt = {
+                    let owner_view = owner_table.view.read();
+                    if !owner_view
+                        .mounts
+                        .get(&path.mount.id)
+                        .is_some_and(|m| Arc::ptr_eq(&m.state, &path.mount.state))
+                    {
+                        return Ok(path);
+                    }
+                    if owner_view.mounts.len() <= 1 {
+                        return Ok(path);
+                    }
+                    let bloom_valid = owner_view.covered_bloom_count == owner_view.mounts.len();
+                    let cur_ino = path.inode.ino();
+                    if bloom_valid && (owner_view.covered_ino_bloom & (1u64 << (cur_ino & 63))) == 0
+                    {
+                        return Ok(path);
+                    }
+                    let cur_mount_id = path.mount.id;
+                    let cur_fs_id = path.inode.fs_id();
+                    let found = owner_view
+                        .mounts
+                        .values()
+                        .find(|mount| {
+                            mount.parent_id == cur_mount_id
+                                && mount.covered_fs_id == cur_fs_id
+                                && mount.covered_ino == cur_ino
+                                && mount.covered.is_some()
+                        })
+                        .map(|m| (m.clone(), owner_view.epoch));
+                    found
+                };
+                let Some((mount, owner_epoch)) = crossing_opt else {
+                    return Ok(path);
+                };
+                if no_xdev {
+                    return Err(FsError::CrossDev);
+                }
+                if context.uid != 0 {
+                    let blocking = path.mount.fs.is_userspace_blocking();
+                    let dac = locks.with_released_if(blocking, || path.inode.dac_meta())?;
+                    if !context.permits_dac(&dac, false, false, true) {
+                        return Err(FsError::PermDenied);
+                    }
+                }
+                if clear_expire {
+                    mount.clear_expire_mark();
+                }
+                path = mount.root(owner_epoch);
+                locks.reject_blocking_if_borrowed(path.mount.fs.is_userspace_blocking())?;
+            }
+            return Err(FsError::SymlinkLoop);
+        }
+    }
+    Ok(path)
+}
+
+pub(crate) fn parent_with_locks(
+    path: &ResolvedPath,
+    boundary: &ResolvedPath,
+    locks: &mut ViewLock<'_>,
+    visible: bool,
+    no_xdev: bool,
+) -> Result<Option<(ResolvedPath, String, bool)>, FsError> {
+    if path.same(boundary) && Arc::ptr_eq(&path.mount.state, &boundary.mount.state) {
+        return Ok(None);
+    }
+    let mut path = locks.view().canonical_same_mount(path)?;
+    for _ in 0..crate::mount_namespace::MAX_MOUNTS_PER_NS {
+        if path.inode.ino() != path.mount.fs.root_inode().ino() {
+            break;
+        }
+        if path.mount.is_detached() {
+            return Ok(None);
+        }
+        let Some(edge) = path.mount.parent.as_ref() else {
+            return Ok(None);
+        };
+        if no_xdev {
+            return Err(FsError::CrossDev);
+        }
+        let view = locks.view();
+        if visible
+            && !view
+                .mounts
+                .get(&path.mount.id)
+                .is_some_and(|m| Arc::ptr_eq(&m.state, &path.mount.state))
+        {
+            return Err(FsError::NotFound);
+        }
+        let covered = path.mount.covered.as_ref().ok_or(FsError::Invalid)?.clone();
+        let next = ResolvedPath {
+            mount: edge.target().clone(),
+            inode: covered,
+            epoch: view.epoch,
+        };
+        path = view.canonical_same_mount(&next)?;
+        if path.same(boundary) && Arc::ptr_eq(&path.mount.state, &boundary.mount.state) {
+            return Ok(Some((path, String::new(), true)));
+        }
+    }
+    if path.inode.ino() == path.mount.fs.root_inode().ino() {
+        return Err(FsError::SymlinkLoop);
+    }
+    let blocking = path.mount.fs.is_userspace_blocking();
+    let Some(observed) =
+        locks.with_released_if(blocking, || path.mount.fs.directory_parent(&path.inode))?
+    else {
+        return Ok(None);
+    };
+    if visible && !observed.attached {
+        return Err(FsError::NotFound);
+    }
+    let epoch = locks.view().epoch;
+    Ok(Some((
+        ResolvedPath {
+            mount: path.mount,
+            inode: observed.inode,
+            epoch,
+        },
+        observed.name,
+        observed.attached,
+    )))
+}
+
 fn cross_down(
     path: ResolvedPath,
     view: &MountView,
@@ -1567,7 +1848,10 @@ pub(crate) fn walk_landlock_ancestors(
                 last_seen = key;
             }
         }
-        if stopped || cur.inode.ino() == cur.mount.fs.root_inode().ino() {
+        if stopped
+            || cur.inode.ino() == cur.mount.fs.root_inode().ino()
+            || cur.mount.fs.is_userspace_blocking()
+        {
             break;
         }
         let Ok(Some(observed)) = cur.mount.fs.directory_parent(&cur.inode) else {
@@ -1595,12 +1879,22 @@ pub(crate) fn is_beneath(
     view: &MountView,
     visible: bool,
 ) -> Result<bool, FsError> {
+    let mut locks = ViewLock::Borrowed(view);
+    is_beneath_locks(path, root, &mut locks, visible)
+}
+
+pub(crate) fn is_beneath_locks(
+    path: &ResolvedPath,
+    root: &ResolvedPath,
+    locks: &mut ViewLock<'_>,
+    visible: bool,
+) -> Result<bool, FsError> {
     let mut path = path.clone();
     for _ in 0..MAX_ANCESTORS {
         if path.same(root) {
             return Ok(true);
         }
-        let Some((up, _, _)) = parent(&path, root, view, visible, false)? else {
+        let Some((up, _, _)) = parent_with_locks(&path, root, locks, visible, false)? else {
             return Ok(false);
         };
         if up.same(&path) {
@@ -1655,13 +1949,22 @@ pub(crate) fn render_directory(
     root: &ResolvedPath,
     view: &MountView,
 ) -> Result<String, FsError> {
+    let mut locks = ViewLock::Borrowed(view);
+    render_directory_locks(start, root, &mut locks)
+}
+
+pub(crate) fn render_directory_locks(
+    start: &ResolvedPath,
+    root: &ResolvedPath,
+    locks: &mut ViewLock<'_>,
+) -> Result<String, FsError> {
     let mut path = start.clone();
     let mut rendered = ReversePath::new();
     for _ in 0..MAX_ANCESTORS {
         if path.same(root) {
             return rendered.finish();
         }
-        let Some((up, name, _)) = parent(&path, root, view, true, false)? else {
+        let Some((up, name, _)) = parent_with_locks(&path, root, locks, true, false)? else {
             return Err(FsError::NotFound);
         };
         rendered.push_component(&name)?;
@@ -1681,7 +1984,17 @@ pub(crate) fn render_entry(
     root: &ResolvedPath,
     view: &MountView,
 ) -> Result<String, FsError> {
-    let mut dir = render_directory(parent_dir, root, view)?;
+    let mut locks = ViewLock::Borrowed(view);
+    render_entry_locks(parent_dir, leaf, root, &mut locks)
+}
+
+pub(crate) fn render_entry_locks(
+    parent_dir: &ResolvedPath,
+    leaf: &str,
+    root: &ResolvedPath,
+    locks: &mut ViewLock<'_>,
+) -> Result<String, FsError> {
+    let mut dir = render_directory_locks(parent_dir, root, locks)?;
     let needs_slash = !dir.ends_with('/');
     let length = dir
         .len()
@@ -1701,9 +2014,17 @@ pub(crate) fn render_entry(
 }
 
 pub(crate) fn render_cwd(context: &OperationContext, view: &MountView) -> Result<String, FsError> {
-    let root = handle_path(&context.fs.root, view)?;
-    let cwd = handle_path(&context.fs.cwd, view)?;
-    render_directory(&cwd, &root, view)
+    let mut locks = ViewLock::Borrowed(view);
+    render_cwd_locks(context, &mut locks)
+}
+
+pub(crate) fn render_cwd_locks(
+    context: &OperationContext,
+    locks: &mut ViewLock<'_>,
+) -> Result<String, FsError> {
+    let root = handle_path(&context.fs.root, locks.view())?;
+    let cwd = handle_path(&context.fs.cwd, locks.view())?;
+    render_directory_locks(&cwd, &root, locks)
 }
 
 /// Zero-heap `getcwd(2)` renderer: writes the NUL-free path bytes into `dst`
@@ -1714,8 +2035,17 @@ pub(crate) fn render_cwd_into(
     view: &MountView,
     dst: &mut [u8],
 ) -> Result<usize, FsError> {
-    let root = handle_path(&fs.root, view)?;
-    let cwd = handle_path(&fs.cwd, view)?;
+    let mut locks = ViewLock::Borrowed(view);
+    render_cwd_into_locks(fs, &mut locks, dst)
+}
+
+pub(crate) fn render_cwd_into_locks(
+    fs: &FsContextState,
+    locks: &mut ViewLock<'_>,
+    dst: &mut [u8],
+) -> Result<usize, FsError> {
+    let root = handle_path(&fs.root, locks.view())?;
+    let cwd = handle_path(&fs.cwd, locks.view())?;
     if cwd.same(&root) {
         if dst.is_empty() {
             return Err(FsError::NameTooLong);
@@ -1742,7 +2072,7 @@ pub(crate) fn render_cwd_into(
             dst[..len].copy_from_slice(&scratch[write_pos..]);
             return Ok(len);
         }
-        let Some((up, name, _)) = parent(&path, &root, view, true, false)? else {
+        let Some((up, name, _)) = parent_with_locks(&path, &root, locks, true, false)? else {
             return Err(FsError::NotFound);
         };
         if !name.is_empty() {
@@ -1810,10 +2140,16 @@ pub(crate) fn resolve_abs_root_fast_tracked(
             cursor += 1;
         }
         if cursor == len {
+            if current.mount.fs.is_userspace_blocking() {
+                return Ok(None);
+            }
             if bytes[len - 1] == b'/' && !current.inode.is_dir() {
                 return Err(FsError::NotDir);
             }
             return Ok(Some((current, all_static)));
+        }
+        if current.mount.fs.is_userspace_blocking() {
+            return Ok(None);
         }
         let mut end = cursor;
         while end < len && bytes[end] != b'/' {
@@ -1906,6 +2242,9 @@ pub(crate) fn resolve_abs_root_fast_tracked(
                     }
                     mount.clear_expire_mark();
                     current = mount.root(view.epoch);
+                    if current.mount.fs.is_userspace_blocking() {
+                        return Ok(None);
+                    }
                     all_static &= is_static_topology_fs(&current.mount.fs);
                 }
             }
@@ -1952,6 +2291,9 @@ pub(crate) fn resolve_parent_abs_root_fast<'a>(
     else {
         return Ok(None);
     };
+    if parent.mount.fs.is_userspace_blocking() {
+        return Ok(None);
+    }
     if !parent.inode.is_dir() {
         return Err(FsError::NotDir);
     }
@@ -2002,20 +2344,40 @@ fn write_escaped_mount_field(out: &mut mm::AdmittedString, value: &str) -> Resul
 
 /// Format active mounts visible under the caller's process root in Linux
 /// `/proc/mounts` format: `<source> <target> <fstype> <opts> 0 0\n`.
+#[allow(dead_code)]
 pub(crate) fn render_mounts(
     context: &OperationContext,
     view: &MountView,
 ) -> Result<mm::AdmittedString, FsError> {
+    let mut locks = ViewLock::Borrowed(view);
+    render_mounts_locks(context, &mut locks)
+}
+
+pub(crate) fn render_mounts_locks(
+    context: &OperationContext,
+    locks: &mut ViewLock<'_>,
+) -> Result<mm::AdmittedString, FsError> {
     use core::fmt::Write;
-    let root = handle_path(&context.fs.root, view)?;
+    let (root, snapshot) = {
+        let view = locks.view();
+        let root = handle_path(&context.fs.root, view)?;
+        let mut snap: AdmittedVec<(Arc<Mount>, u64)> = AdmittedVec::new(HeapClass::Procfs);
+        snap.try_reserve(view.mounts.len())
+            .map_err(|_| FsError::NoMem)?;
+        for (_, mount) in view.mounts.iter() {
+            snap.try_push((mount.clone(), view.epoch))
+                .map_err(|_| FsError::NoMem)?;
+        }
+        (root, snap)
+    };
     let mut entries: AdmittedVec<(String, Option<Arc<MountSource>>, &'static str, bool, u64)> =
         AdmittedVec::new(HeapClass::Procfs);
     entries
-        .try_reserve(view.mounts.len())
+        .try_reserve(snapshot.len())
         .map_err(|_| FsError::NoMem)?;
 
-    for (_, mount) in view.mounts.iter() {
-        let mut cur = mount.root(view.epoch);
+    for (mount, epoch) in snapshot.iter() {
+        let mut cur = mount.root(*epoch);
         let mut rendered = String::new();
         let mut reached_root = false;
         for _ in 0..MAX_ANCESTORS {
@@ -2027,7 +2389,7 @@ pub(crate) fn render_mounts(
                 reached_root = true;
                 break;
             }
-            let up_res = parent(&cur, &root, view, true, false);
+            let up_res = parent_with_locks(&cur, &root, locks, true, false);
             let Ok(Some((up, name, _))) = up_res else {
                 break;
             };
@@ -2114,6 +2476,25 @@ pub(crate) fn resolve(
     resolve_with_expire_policy(context, view, input, flags, final_link, allow_missing, true)
 }
 
+pub(crate) fn resolve_locks(
+    context: &OperationContext,
+    locks: &mut ViewLock<'_>,
+    input: &str,
+    flags: ResolveFlags,
+    final_link: FinalLink,
+    allow_missing: bool,
+) -> Result<Resolution, FsError> {
+    resolve_with_expire_policy_locks(
+        context,
+        locks,
+        input,
+        flags,
+        final_link,
+        allow_missing,
+        true,
+    )
+}
+
 pub(crate) fn resolve_with_expire_policy(
     context: &OperationContext,
     view: &MountView,
@@ -2123,9 +2504,30 @@ pub(crate) fn resolve_with_expire_policy(
     allow_missing: bool,
     clear_expire: bool,
 ) -> Result<Resolution, FsError> {
+    let mut locks = ViewLock::Borrowed(view);
+    resolve_with_expire_policy_locks(
+        context,
+        &mut locks,
+        input,
+        flags,
+        final_link,
+        allow_missing,
+        clear_expire,
+    )
+}
+
+pub(crate) fn resolve_with_expire_policy_locks(
+    context: &OperationContext,
+    locks: &mut ViewLock<'_>,
+    input: &str,
+    flags: ResolveFlags,
+    final_link: FinalLink,
+    allow_missing: bool,
+    clear_expire: bool,
+) -> Result<Resolution, FsError> {
     resolve_at_inner(
         context,
-        view,
+        locks,
         None,
         input,
         flags,
@@ -2161,8 +2563,9 @@ pub(crate) fn resolve_with_canonical_path(
     flags: ResolveFlags,
     final_link: FinalLink,
 ) -> Result<(ResolvedPath, Option<String>, ExecBinding), FsError> {
+    let mut locks = ViewLock::Borrowed(view);
     let (res, canonical, binding, _, _) = resolve_at_inner(
-        context, view, None, input, flags, final_link, false, true, true, false,
+        context, &mut locks, None, input, flags, final_link, false, true, true, false,
     )?;
     Ok((res.found()?, canonical, binding))
 }
@@ -2177,8 +2580,9 @@ pub(crate) fn resolve_at_with_canonical_path(
     flags: ResolveFlags,
     final_link: FinalLink,
 ) -> Result<(ResolvedPath, Option<String>, ExecBinding), FsError> {
+    let mut locks = ViewLock::Borrowed(view);
     let (res, canonical, binding, _, _) = resolve_at_inner(
-        context, view, base, input, flags, final_link, false, true, true, false,
+        context, &mut locks, base, input, flags, final_link, false, true, true, false,
     )?;
     Ok((res.found()?, canonical, binding))
 }
@@ -2201,8 +2605,30 @@ pub(crate) fn resolve_at_with_canonical_path_and_parent(
     ),
     FsError,
 > {
+    let mut locks = ViewLock::Borrowed(view);
+    resolve_at_with_canonical_path_and_parent_locks(
+        context, &mut locks, base, input, flags, final_link,
+    )
+}
+
+pub(crate) fn resolve_at_with_canonical_path_and_parent_locks(
+    context: &OperationContext,
+    locks: &mut ViewLock<'_>,
+    base: Option<&ResolvedPath>,
+    input: &str,
+    flags: ResolveFlags,
+    final_link: FinalLink,
+) -> Result<
+    (
+        ResolvedPath,
+        Option<String>,
+        ExecBinding,
+        Option<ResolvedPath>,
+    ),
+    FsError,
+> {
     let (res, canonical, binding, _, parent_dir) = resolve_at_inner(
-        context, view, base, input, flags, final_link, false, true, true, false,
+        context, locks, base, input, flags, final_link, false, true, true, false,
     )?;
     Ok((res.found()?, canonical, binding, parent_dir))
 }
@@ -2225,9 +2651,30 @@ pub(crate) fn resolve_at(
     final_link: FinalLink,
     allow_missing: bool,
 ) -> Result<Resolution, FsError> {
+    let mut locks = ViewLock::Borrowed(view);
+    resolve_at_locks(
+        context,
+        &mut locks,
+        base,
+        input,
+        flags,
+        final_link,
+        allow_missing,
+    )
+}
+
+pub(crate) fn resolve_at_locks(
+    context: &OperationContext,
+    locks: &mut ViewLock<'_>,
+    base: Option<&ResolvedPath>,
+    input: &str,
+    flags: ResolveFlags,
+    final_link: FinalLink,
+    allow_missing: bool,
+) -> Result<Resolution, FsError> {
     resolve_at_inner(
         context,
-        view,
+        locks,
         base,
         input,
         flags,
@@ -2251,9 +2698,30 @@ pub(crate) fn resolve_at_with_parent(
     final_link: FinalLink,
     allow_missing: bool,
 ) -> Result<(Resolution, Option<ResolvedPath>), FsError> {
+    let mut locks = ViewLock::Borrowed(view);
+    resolve_at_with_parent_locks(
+        context,
+        &mut locks,
+        base,
+        input,
+        flags,
+        final_link,
+        allow_missing,
+    )
+}
+
+pub(crate) fn resolve_at_with_parent_locks(
+    context: &OperationContext,
+    locks: &mut ViewLock<'_>,
+    base: Option<&ResolvedPath>,
+    input: &str,
+    flags: ResolveFlags,
+    final_link: FinalLink,
+    allow_missing: bool,
+) -> Result<(Resolution, Option<ResolvedPath>), FsError> {
     resolve_at_inner(
         context,
-        view,
+        locks,
         base,
         input,
         flags,
@@ -2279,9 +2747,33 @@ pub(crate) fn resolve_at_with_parent_opt(
     allow_missing: bool,
     force_parent: bool,
 ) -> Result<(Resolution, Option<ResolvedPath>), FsError> {
+    let mut locks = ViewLock::Borrowed(view);
+    resolve_at_with_parent_opt_locks(
+        context,
+        &mut locks,
+        base,
+        input,
+        flags,
+        final_link,
+        allow_missing,
+        force_parent,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_at_with_parent_opt_locks(
+    context: &OperationContext,
+    locks: &mut ViewLock<'_>,
+    base: Option<&ResolvedPath>,
+    input: &str,
+    flags: ResolveFlags,
+    final_link: FinalLink,
+    allow_missing: bool,
+    force_parent: bool,
+) -> Result<(Resolution, Option<ResolvedPath>), FsError> {
     resolve_at_inner(
         context,
-        view,
+        locks,
         base,
         input,
         flags,
@@ -2307,9 +2799,30 @@ pub(crate) fn resolve_at_tracked(
     final_link: FinalLink,
     allow_missing: bool,
 ) -> Result<(Resolution, bool), FsError> {
+    let mut locks = ViewLock::Borrowed(view);
+    resolve_at_tracked_locks(
+        context,
+        &mut locks,
+        base,
+        input,
+        flags,
+        final_link,
+        allow_missing,
+    )
+}
+
+pub(crate) fn resolve_at_tracked_locks(
+    context: &OperationContext,
+    locks: &mut ViewLock<'_>,
+    base: Option<&ResolvedPath>,
+    input: &str,
+    flags: ResolveFlags,
+    final_link: FinalLink,
+    allow_missing: bool,
+) -> Result<(Resolution, bool), FsError> {
     resolve_at_inner(
         context,
-        view,
+        locks,
         base,
         input,
         flags,
@@ -2335,9 +2848,33 @@ pub(crate) fn resolve_at_tracked_with_parent(
     allow_missing: bool,
     force_parent: bool,
 ) -> Result<(Resolution, bool, Option<ResolvedPath>), FsError> {
+    let mut locks = ViewLock::Borrowed(view);
+    resolve_at_tracked_with_parent_locks(
+        context,
+        &mut locks,
+        base,
+        input,
+        flags,
+        final_link,
+        allow_missing,
+        force_parent,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_at_tracked_with_parent_locks(
+    context: &OperationContext,
+    locks: &mut ViewLock<'_>,
+    base: Option<&ResolvedPath>,
+    input: &str,
+    flags: ResolveFlags,
+    final_link: FinalLink,
+    allow_missing: bool,
+    force_parent: bool,
+) -> Result<(Resolution, bool, Option<ResolvedPath>), FsError> {
     resolve_at_inner(
         context,
-        view,
+        locks,
         base,
         input,
         flags,
@@ -2353,7 +2890,7 @@ pub(crate) fn resolve_at_tracked_with_parent(
 #[allow(clippy::too_many_arguments)]
 fn resolve_at_inner(
     context: &OperationContext,
-    view: &MountView,
+    locks: &mut ViewLock<'_>,
     base: Option<&ResolvedPath>,
     input: &str,
     flags: ResolveFlags,
@@ -2382,27 +2919,25 @@ fn resolve_at_inner(
     if flags.beneath() && input.starts_with('/') {
         return Err(FsError::CrossDev);
     }
-    let root = handle_path(&context.fs.root, view)?;
+    let root = handle_path(&context.fs.root, locks.view())?;
     let needs_start_dir =
         base.is_some() || !input.starts_with('/') || flags.beneath() || flags.in_root();
     let owned_boundary: Option<ResolvedPath>;
     let (boundary, mut current): (&ResolvedPath, ResolvedPath) = if !needs_start_dir {
-        // Absolute path without RESOLVE_BENEATH/RESOLVE_IN_ROOT: borrow `root`
-        // as boundary and clone only `current` (saving 1 Mount + 1 Inode Arc clone).
         (&root, root.clone())
     } else {
         let start_dir = match base {
             Some(dir) => {
-                let canonical = view.canonical_same_mount(dir)?;
+                let canonical = locks.view().canonical_same_mount(dir)?;
                 if !canonical.inode.is_dir() {
                     return Err(FsError::NotDir);
                 }
                 canonical
             }
             None => {
-                let cwd = handle_path(&context.fs.cwd, view)?;
+                let cwd = handle_path(&context.fs.cwd, locks.view())?;
                 if (!input.starts_with('/') || flags.beneath() || flags.in_root())
-                    && !is_beneath(&cwd, &root, view, false)?
+                    && !is_beneath_locks(&cwd, &root, locks, false)?
                 {
                     return Err(FsError::PermDenied);
                 }
@@ -2422,6 +2957,7 @@ fn resolve_at_inner(
             (&root, initial)
         }
     };
+    locks.reject_blocking_if_borrowed(current.mount.fs.is_userspace_blocking())?;
     // A stored cwd/root is already an exact mount/inode capability. A later
     // overmount must not retarget it; only a name lookup enters a mount edge.
     // Borrow `input` directly with zero heap allocation; allocate an owned
@@ -2453,7 +2989,7 @@ fn resolve_at_inner(
             if want_canonical {
                 if let Some((orig_handle, orig_fallback)) = carried_exec {
                     let canonical = if let Some(loc) = orig_handle.location() {
-                        match render_entry(&loc.parent, loc.name.as_str(), &root, view) {
+                        match render_entry_locks(&loc.parent, loc.name.as_str(), &root, locks) {
                             Ok(path) => Some(path),
                             Err(FsError::NotFound | FsError::NameTooLong) => {
                                 (!orig_fallback.is_empty()).then_some(orig_fallback)
@@ -2476,13 +3012,13 @@ fn resolve_at_inner(
             }
             let canonical = if want_canonical {
                 if let Some((ref parent_dir, ref leaf)) = last_step {
-                    match render_entry(parent_dir, leaf.as_str(), &root, view) {
+                    match render_entry_locks(parent_dir, leaf.as_str(), &root, locks) {
                         Ok(path) => Some(path),
                         Err(FsError::NotFound | FsError::NameTooLong) => None,
                         Err(err) => return Err(err),
                     }
                 } else if current.inode.is_dir() {
-                    match render_directory(&current, &root, view) {
+                    match render_directory_locks(&current, &root, locks) {
                         Ok(path) => Some(path),
                         Err(FsError::NotFound | FsError::NameTooLong) => None,
                         Err(err) => return Err(err),
@@ -2517,9 +3053,12 @@ fn resolve_at_inner(
         if !current.inode.is_dir() {
             return Err(FsError::NotDir);
         }
-        if context.uid != 0 && !context.permits_dac(&current.inode.dac_meta()?, false, false, true)
-        {
-            return Err(FsError::PermDenied);
+        let cur_blocking = current.mount.fs.is_userspace_blocking();
+        if context.uid != 0 {
+            let dac = locks.with_released_if(cur_blocking, || current.inode.dac_meta())?;
+            if !context.permits_dac(&dac, false, false, true) {
+                return Err(FsError::PermDenied);
+            }
         }
         if component.len() > 255 {
             return Err(FsError::NameTooLong);
@@ -2540,7 +3079,7 @@ fn resolve_at_inner(
                     return Err(FsError::CrossDev);
                 }
             } else if let Some((up, _, _)) =
-                parent(&current, &boundary, view, false, flags.no_xdev())?
+                parent_with_locks(&current, &boundary, locks, false, flags.no_xdev())?
             {
                 current = up;
                 if clear_expire {
@@ -2552,12 +3091,6 @@ fn resolve_at_inner(
             cursor = end;
             continue;
         }
-        // per-component MAC mediation. `hook_file_lookup` had no
-        // caller, so the walk itself (as opposed to the final operation) was
-        // invisible to policy. It runs after the DAC search check and before
-        // the filesystem lookup, keyed like the other file hooks.
-        // Skip FNV-1a component hashing + hook dispatch when the active LSM
-        // policy is the built-in `PermissivePolicy` no-op.
         if !lsm::is_permissive_noop() {
             lsm::hook_file_lookup(
                 &context.subject,
@@ -2566,7 +3099,9 @@ fn resolve_at_inner(
             )
             .map_err(|_| FsError::PermDenied)?;
         }
-        let inode = match current.mount.fs.lookup(&current.inode, component) {
+        let inode = match locks.with_released_if(cur_blocking, || {
+            current.mount.fs.lookup(&current.inode, component)
+        }) {
             Ok(inode) => inode,
             Err(FsError::NotFound) if allow_missing && is_last && !trailing_slash => {
                 return Ok((
@@ -2585,13 +3120,11 @@ fn resolve_at_inner(
         if inode.fs_id() != current.mount.fs.fs_id() {
             return Err(FsError::CrossDev);
         }
-        // Fast in-place step for non-symlink components when canonical path
-        // tracking and Landlock parent tracking are not requested: moves
-        // `current.mount` directly instead of cloning and dropping the mount `Arc`.
         if !want_canonical && !track_parent && !inode.is_symlink() {
             current.inode = inode;
-            current.epoch = view.epoch;
-            current = cross_down(current, view, context, flags.no_xdev(), clear_expire)?;
+            current.epoch = locks.view().epoch;
+            current =
+                cross_down_with_locks(current, locks, context, flags.no_xdev(), clear_expire)?;
             if all_static_fs && !is_static_topology_fs(&current.mount.fs) {
                 all_static_fs = false;
             }
@@ -2599,13 +3132,14 @@ fn resolve_at_inner(
             cursor = end;
             continue;
         }
-        let next = cross_down(
+        let epoch_now = locks.view().epoch;
+        let next = cross_down_with_locks(
             ResolvedPath {
                 mount: current.mount.clone(),
                 inode,
-                epoch: view.epoch,
+                epoch: epoch_now,
             },
-            view,
+            locks,
             context,
             flags.no_xdev(),
             clear_expire,
@@ -2621,7 +3155,7 @@ fn resolve_at_inner(
                 match final_link {
                     FinalLink::Return => {
                         let canonical = if want_canonical {
-                            match render_entry(&current, component, &root, view) {
+                            match render_entry_locks(&current, component, &root, locks) {
                                 Ok(path) => Some(path),
                                 Err(FsError::NotFound | FsError::NameTooLong) => None,
                                 Err(err) => return Err(err),
@@ -2673,7 +3207,7 @@ fn resolve_at_inner(
                 if flags.no_xdev() && magic_handle.target.mount.id != next.mount.id {
                     return Err(FsError::CrossDev);
                 }
-                current = view.canonical_same_mount(&magic_handle.target)?;
+                current = locks.view().canonical_same_mount(&magic_handle.target)?;
                 if clear_expire {
                     current.mount.clear_expire_mark();
                 }
@@ -2708,7 +3242,7 @@ fn resolve_at_inner(
                 current = ResolvedPath {
                     mount: Arc::clone(&next.mount),
                     inode: target_inode,
-                    epoch: view.epoch,
+                    epoch: locks.view().epoch,
                 };
                 if clear_expire {
                     current.mount.clear_expire_mark();
@@ -2718,14 +3252,16 @@ fn resolve_at_inner(
                 cursor = end;
                 continue;
             }
-            let stat = next.inode.stat()?;
+            let next_blocking = next.mount.fs.is_userspace_blocking();
+            let stat = locks.with_released_if(next_blocking, || next.inode.stat())?;
             if stat.size > 4096 {
                 return Err(FsError::NameTooLong);
             }
             let mut bytes = alloc::vec::Vec::new();
             bytes.try_reserve_exact(4097).map_err(|_| FsError::NoMem)?;
             bytes.resize(4097, 0);
-            let length = next.inode.read_at(0, &mut bytes)?;
+            let length =
+                locks.with_released_if(next_blocking, || next.inode.read_at(0, &mut bytes))?;
             if length >= bytes.len() {
                 return Err(FsError::NameTooLong);
             }
@@ -2783,9 +3319,27 @@ pub(crate) fn resolve_parent(
     resolve_parent_at(context, view, None, path)
 }
 
+pub(crate) fn resolve_parent_locks(
+    context: &OperationContext,
+    locks: &mut ViewLock<'_>,
+    path: &str,
+) -> Result<(ResolvedPath, String, bool), FsError> {
+    resolve_parent_at_locks(context, locks, None, path)
+}
+
 pub(crate) fn resolve_parent_at(
     context: &OperationContext,
     view: &MountView,
+    base: Option<&ResolvedPath>,
+    path: &str,
+) -> Result<(ResolvedPath, String, bool), FsError> {
+    let mut locks = ViewLock::Borrowed(view);
+    resolve_parent_at_locks(context, &mut locks, base, path)
+}
+
+pub(crate) fn resolve_parent_at_locks(
+    context: &OperationContext,
+    locks: &mut ViewLock<'_>,
     base: Option<&ResolvedPath>,
     path: &str,
 ) -> Result<(ResolvedPath, String, bool), FsError> {
@@ -2806,9 +3360,9 @@ pub(crate) fn resolve_parent_at(
     if name.len() > 255 {
         return Err(FsError::NameTooLong);
     }
-    let parent = resolve_at(
+    let parent = resolve_at_locks(
         context,
-        view,
+        locks,
         base,
         prefix,
         ResolveFlags::empty(),
@@ -2819,7 +3373,9 @@ pub(crate) fn resolve_parent_at(
     if !parent.inode.is_dir() {
         return Err(FsError::NotDir);
     }
-    if !context.permits(&parent.inode.stat()?, false, false, true) {
+    let blocking = parent.mount.fs.is_userspace_blocking();
+    let st = locks.with_released_if(blocking, || parent.inode.stat())?;
+    if !context.permits(&st, false, false, true) {
         return Err(FsError::PermDenied);
     }
     Ok((parent, crate::types::try_dirent_name(name)?, trailing))

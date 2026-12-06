@@ -197,6 +197,11 @@ fn classify_epoll_target_from_files(
             };
             Ok((owner_tgid, key, EpollTarget::Pty { pty_gen, is_master }))
         }
+        crate::poll::PollArm::FuseDev { conn_id } => Ok((
+            owner_tgid,
+            WaitKey::FuseDev(conn_id),
+            EpollTarget::FuseDev { conn_id },
+        )),
         crate::poll::PollArm::Epoll { cap_id, epoll_id } => cap_table
             .with_entry(cap_id, |entry| match entry.object {
                 cap::CapObject::Epoll(id) if id == epoll_id => Ok((
@@ -502,6 +507,11 @@ fn classify_epoll_target_locked(
             };
             Ok((owner_tgid, key, EpollTarget::Pty { pty_gen, is_master }))
         }
+        crate::poll::PollArm::FuseDev { conn_id } => Ok((
+            owner_tgid,
+            WaitKey::FuseDev(conn_id),
+            EpollTarget::FuseDev { conn_id },
+        )),
         crate::poll::PollArm::Epoll { cap_id, epoll_id } => {
             let entry = proc
                 .capability_lookup(cap_id)

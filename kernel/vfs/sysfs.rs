@@ -293,9 +293,11 @@ impl SysFsInode {
                         let _ = writeln!(out, "{}", u8::from(dev.is_read_only()));
                     }
                     BlockAttr::Dev => {
-                        let minor =
-                            block::get_device_minor(dev_name.as_str()).ok_or(FsError::NotFound)?;
-                        let _ = writeln!(out, "{}:{}", block::BLOCK_DEV_MAJOR, minor);
+                        let minor = dev
+                            .dev_minor_override()
+                            .or_else(|| block::get_device_minor(dev_name.as_str()))
+                            .ok_or(FsError::NotFound)?;
+                        let _ = writeln!(out, "{}:{}", dev.dev_major(), minor);
                     }
                     BlockAttr::Start => {
                         let start_lba = dev.partition_start_lba().ok_or(FsError::NotFound)?;

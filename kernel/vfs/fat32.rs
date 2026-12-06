@@ -1,0 +1,3525 @@
+//! FAT32 (`vfat`) read-write filesystem over [`block::BlockDevice`].
+//!
+//! Supports standard FAT32 volumes (UEFI ESPs, removable media, and loop-backed
+//! disk images) with:
+//! - Validated BPB and FSInfo parsing with exclusive [`BlockMountLease`] protection.
+//! - Read/write 28-bit FAT table management with mirror synchronization across
+//!   all FAT copies and cycle-guarded cluster-chain traversal.
+//! - 8.3 short-name and VFAT Long File Name (UCS-2 / UTF-16LE) directory entries,
+//!   case-insensitive lookup, and collision-safe short-name generation.
+//! - Regular file I/O (`read_at`, `write_at`, `append_write`, `truncate`, `setattr`),
+//!   directories (`mkdir`, `rmdir`, `readdir`), `unlink` (with deferred cluster
+//!   reclaim for open-unlinked files), and atomic same-/cross-directory `rename`.
+
+use alloc::string::String;
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+use core::any::Any;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use block::{BlockDevice, BlockError, DurabilityGuarantee};
+use kernel_core::process::FileDescriptor;
+use mm::fallible_map::FallibleOrderedMap;
+use spin::Mutex;
+
+use crate::ext2::BlockMountLease;
+use crate::topology::MutationContext;
+use crate::traits::{DirectoryParent, FileSystem, Inode, PreparedFileHandle};
+use crate::types::{
+    try_dirent_name, DirEntry, FileMode, FileType, FsError, FsStat, OpenFlags, SetAttr, Stat,
+    TimeSpec,
+};
+
+/// Linux `MSDOS_SUPER_MAGIC` (`statfs(2)`).
+pub const MSDOS_SUPER_MAGIC: i64 = 0x4d44;
+
+const ROOT_INO: u64 = 1;
+const DIR_ENTRY_SIZE: usize = 32;
+const MAX_LFN_CHARS: usize = 255;
+const MAX_LFN_ENTRIES: usize = 20;
+const MAX_CLUSTER_SIZE: usize = 65536;
+
+const FAT32_MASK: u32 = 0x0FFF_FFFF;
+const FAT32_FREE: u32 = 0x0000_0000;
+const FAT32_BAD: u32 = 0x0FFF_FFF7;
+const FAT32_EOC_MIN: u32 = 0x0FFF_FFF8;
+const FAT32_EOC_WRITE: u32 = 0x0FFF_FFFF;
+
+const ATTR_READ_ONLY: u8 = 0x01;
+const ATTR_HIDDEN: u8 = 0x02;
+const ATTR_SYSTEM: u8 = 0x04;
+const ATTR_VOLUME_ID: u8 = 0x08;
+const ATTR_DIRECTORY: u8 = 0x10;
+const ATTR_ARCHIVE: u8 = 0x20;
+const ATTR_LFN: u8 = ATTR_READ_ONLY | ATTR_HIDDEN | ATTR_SYSTEM | ATTR_VOLUME_ID;
+
+const NT_RES_LOWER_BASE: u8 = 0x08;
+const NT_RES_LOWER_EXT: u8 = 0x10;
+
+const FSINFO_LEAD_SIG: u32 = 0x4161_5252;
+const FSINFO_STRUCT_SIG: u32 = 0x6141_7272;
+const FSINFO_TRAIL_SIG: u32 = 0xAA55_0000;
+const FSINFO_UNKNOWN: u32 = 0xFFFF_FFFF;
+
+/// Mount options for `vfat` / `fat32`.
+#[derive(Debug, Clone, Copy)]
+pub struct Fat32MountOptions {
+    pub uid: u32,
+    pub gid: u32,
+    pub fmask: u16,
+    pub dmask: u16,
+    pub readonly: bool,
+}
+
+impl Default for Fat32MountOptions {
+    fn default() -> Self {
+        Self {
+            uid: 0,
+            gid: 0,
+            fmask: 0o022,
+            dmask: 0o022,
+            readonly: false,
+        }
+    }
+}
+
+/// Validated FAT32 volume geometry parsed from the Boot Parameter Block (BPB).
+#[derive(Debug, Clone, Copy)]
+struct Fat32Geometry {
+    dev_sector_size: u64,
+    bytes_per_sector: u32,
+    sectors_per_cluster: u32,
+    cluster_size: usize,
+    reserved_sectors: u32,
+    num_fats: u32,
+    fat_size_sectors: u32,
+    total_sectors: u32,
+    first_data_sector: u64,
+    data_clusters: u32,
+    root_cluster: u32,
+    fs_info_sector: Option<u32>,
+    volume_bytes: u64,
+}
+
+impl Fat32Geometry {
+    #[inline]
+    fn max_cluster(&self) -> u32 {
+        // Guaranteed not to overflow because `data_clusters <= 0x0FFF_FFF5`.
+        self.data_clusters + 2
+    }
+
+    #[inline]
+    fn is_valid_cluster(&self, cluster: u32) -> bool {
+        cluster >= 2 && cluster < self.max_cluster()
+    }
+
+    #[inline]
+    fn cluster_byte_offset(&self, cluster: u32) -> Result<u64, FsError> {
+        if !self.is_valid_cluster(cluster) {
+            return Err(FsError::Io);
+        }
+        let cluster_rel = u64::from(cluster - 2);
+        let sector = self
+            .first_data_sector
+            .checked_add(
+                cluster_rel
+                    .checked_mul(u64::from(self.sectors_per_cluster))
+                    .ok_or(FsError::Io)?,
+            )
+            .ok_or(FsError::Io)?;
+        sector
+            .checked_mul(u64::from(self.bytes_per_sector))
+            .ok_or(FsError::Io)
+    }
+
+    #[inline]
+    fn fat_entry_offset(&self, fat_idx: u32, cluster: u32) -> Result<u64, FsError> {
+        if !self.is_valid_cluster(cluster) || fat_idx >= self.num_fats {
+            return Err(FsError::Io);
+        }
+        let fat_start_sector = u64::from(self.reserved_sectors)
+            .checked_add(
+                u64::from(fat_idx)
+                    .checked_mul(u64::from(self.fat_size_sectors))
+                    .ok_or(FsError::Io)?,
+            )
+            .ok_or(FsError::Io)?;
+        let fat_start_byte = fat_start_sector
+            .checked_mul(u64::from(self.bytes_per_sector))
+            .ok_or(FsError::Io)?;
+        fat_start_byte
+            .checked_add(u64::from(cluster) * 4)
+            .ok_or(FsError::Io)
+    }
+}
+
+/// Location of a directory entry on disk (parent directory's first cluster and
+/// 32-byte slot indices).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct DirEntryLoc {
+    parent_cluster: u32,
+    short_slot: usize,
+}
+
+/// Live in-memory metadata for an active or cached FAT32 inode.
+#[derive(Debug, Clone)]
+struct Fat32InodeMeta {
+    ino: u64,
+    is_root: bool,
+    is_dir: bool,
+    attr: u8,
+    first_cluster: u32,
+    size: u32,
+    parent_cluster: u32,
+    first_slot: usize,
+    short_slot: usize,
+    atime: TimeSpec,
+    mtime: TimeSpec,
+    ctime: TimeSpec,
+    unlinked: bool,
+}
+
+/// Persistent parent/slot metadata for every visited non-root directory,
+/// keyed by its `first_cluster`, so `..` and `directory_parent` remain accurate
+/// at arbitrary depth even after intermediate `Arc<Fat32Inode>` handles drop.
+#[derive(Debug, Clone)]
+struct DirParentInfo {
+    parent_cluster: u32,
+    first_slot: usize,
+    short_slot: usize,
+    ino: u64,
+    attr: u8,
+    atime: TimeSpec,
+    mtime: TimeSpec,
+    ctime: TimeSpec,
+}
+
+struct Fat32State {
+    free_clusters: Option<u32>,
+    next_free_hint: u32,
+    fsinfo_dirty: bool,
+    inodes: FallibleOrderedMap<u64, Weak<Fat32Inode>>,
+    metas: FallibleOrderedMap<u64, Fat32InodeMeta>,
+    loc_to_ino: FallibleOrderedMap<DirEntryLoc, u64>,
+    dir_info: FallibleOrderedMap<u32, DirParentInfo>,
+}
+
+/// Mounted FAT32 (`vfat`) filesystem instance.
+pub struct Fat32Fs {
+    fs_id: u64,
+    dev: Arc<dyn BlockDevice>,
+    geom: Fat32Geometry,
+    opts: Fat32MountOptions,
+    state: Mutex<Fat32State>,
+    self_ref: Mutex<Option<Weak<Fat32Fs>>>,
+    root_inode: Mutex<Option<Arc<Fat32Inode>>>,
+    next_dynamic_ino: AtomicU64,
+    _mount_lease: BlockMountLease,
+}
+
+/// An open or referenced FAT32 file or directory inode.
+pub struct Fat32Inode {
+    fs: Weak<Fat32Fs>,
+    fs_id: u64,
+    ino: u64,
+    is_dir: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedDirEntry {
+    name: String,
+    short_name: [u8; 11],
+    attr: u8,
+    first_cluster: u32,
+    size: u32,
+    first_slot: usize,
+    short_slot: usize,
+    atime: TimeSpec,
+    mtime: TimeSpec,
+    ctime: TimeSpec,
+}
+
+#[inline]
+fn map_block_error(err: BlockError) -> FsError {
+    match err {
+        BlockError::ReadOnly => FsError::ReadOnly,
+        BlockError::NoMem => FsError::NoMem,
+        BlockError::Invalid | BlockError::TooLarge => FsError::Invalid,
+        BlockError::NotSupported => FsError::NotSupported,
+        BlockError::PermissionDenied => FsError::PermDenied,
+        BlockError::Busy => FsError::Busy,
+        BlockError::NotFound => FsError::NotFound,
+        BlockError::Io | BlockError::Offline | BlockError::MediaError => FsError::Io,
+    }
+}
+
+#[inline]
+fn make_slot_ino(parent_cluster: u32, short_slot: usize) -> u64 {
+    // Root is always 1. Non-root directories have `parent_cluster >= 2`, so
+    // `(parent_cluster << 20)` is always >= 2 MiB, never colliding with ROOT_INO.
+    // If a directory ever exceeds 2^20 entries, fall back to mixing the high bits.
+    let slot_lo = (short_slot as u64) & 0xF_FFFF;
+    let slot_hi = (short_slot as u64) >> 20;
+    ((u64::from(parent_cluster) ^ (slot_hi.wrapping_mul(0x9E37))) << 20) | (slot_lo + 2)
+}
+
+fn read_u16_le(buf: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([buf[off], buf[off + 1]])
+}
+
+fn read_u32_le(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+fn write_u16_le(buf: &mut [u8], off: usize, val: u16) {
+    buf[off..off + 2].copy_from_slice(&val.to_le_bytes());
+}
+
+fn write_u32_le(buf: &mut [u8], off: usize, val: u32) {
+    buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+}
+
+fn alloc_zero_vec(len: usize) -> Result<Vec<u8>, FsError> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).map_err(|_| FsError::NoMem)?;
+    buf.resize(len, 0);
+    Ok(buf)
+}
+
+fn try_clone_str(s: &str) -> Result<String, FsError> {
+    let mut out = String::new();
+    out.try_reserve_exact(s.len()).map_err(|_| FsError::NoMem)?;
+    out.push_str(s);
+    Ok(out)
+}
+
+fn read_raw_bytes(
+    dev: &dyn BlockDevice,
+    dev_sector_size: u64,
+    volume_bytes: u64,
+    byte_off: u64,
+    out: &mut [u8],
+) -> Result<(), FsError> {
+    if out.is_empty() {
+        return Ok(());
+    }
+    let end = byte_off.checked_add(out.len() as u64).ok_or(FsError::Io)?;
+    if end > volume_bytes {
+        return Err(FsError::Io);
+    }
+
+    let sec_sz = dev_sector_size as usize;
+    let mut cur_off = byte_off;
+    let mut written = 0usize;
+
+    // Fast path: sector-aligned full-sector reads.
+    if (cur_off % dev_sector_size) == 0 && (out.len() % sec_sz) == 0 {
+        let max_bytes = (dev.max_sectors_per_bio() as usize)
+            .saturating_mul(sec_sz)
+            .max(sec_sz);
+        while written < out.len() {
+            let chunk = (out.len() - written).min(max_bytes);
+            let chunk = (chunk / sec_sz) * sec_sz;
+            let sector = cur_off / dev_sector_size;
+            let n = dev
+                .read_sync(sector, &mut out[written..written + chunk])
+                .map_err(map_block_error)?;
+            if n < chunk {
+                return Err(FsError::Io);
+            }
+            cur_off += chunk as u64;
+            written += chunk;
+        }
+        return Ok(());
+    }
+
+    let mut scratch = alloc_zero_vec(sec_sz)?;
+    while written < out.len() {
+        let sector = cur_off / dev_sector_size;
+        let in_sec = (cur_off % dev_sector_size) as usize;
+        let remain = out.len() - written;
+        let take = remain.min(sec_sz - in_sec);
+        let n = dev
+            .read_sync(sector, &mut scratch)
+            .map_err(map_block_error)?;
+        if n < sec_sz {
+            return Err(FsError::Io);
+        }
+        out[written..written + take].copy_from_slice(&scratch[in_sec..in_sec + take]);
+        cur_off += take as u64;
+        written += take;
+    }
+    Ok(())
+}
+
+fn write_raw_bytes(
+    dev: &dyn BlockDevice,
+    dev_sector_size: u64,
+    volume_bytes: u64,
+    byte_off: u64,
+    data: &[u8],
+) -> Result<(), FsError> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    if dev.is_read_only() {
+        return Err(FsError::ReadOnly);
+    }
+    let end = byte_off.checked_add(data.len() as u64).ok_or(FsError::Io)?;
+    if end > volume_bytes {
+        return Err(FsError::Io);
+    }
+
+    let sec_sz = dev_sector_size as usize;
+    let mut cur_off = byte_off;
+    let mut consumed = 0usize;
+
+    if (cur_off % dev_sector_size) == 0 && (data.len() % sec_sz) == 0 {
+        let max_bytes = (dev.max_sectors_per_bio() as usize)
+            .saturating_mul(sec_sz)
+            .max(sec_sz);
+        while consumed < data.len() {
+            let chunk = (data.len() - consumed).min(max_bytes);
+            let chunk = (chunk / sec_sz) * sec_sz;
+            let sector = cur_off / dev_sector_size;
+            let n = dev
+                .write_sync(sector, &data[consumed..consumed + chunk])
+                .map_err(map_block_error)?;
+            if n < chunk {
+                return Err(FsError::Io);
+            }
+            cur_off += chunk as u64;
+            consumed += chunk;
+        }
+        return Ok(());
+    }
+
+    let mut scratch = alloc_zero_vec(sec_sz)?;
+    while consumed < data.len() {
+        let sector = cur_off / dev_sector_size;
+        let in_sec = (cur_off % dev_sector_size) as usize;
+        let remain = data.len() - consumed;
+        let take = remain.min(sec_sz - in_sec);
+        if in_sec != 0 || take < sec_sz {
+            let n = dev
+                .read_sync(sector, &mut scratch)
+                .map_err(map_block_error)?;
+            if n < sec_sz {
+                return Err(FsError::Io);
+            }
+        }
+        scratch[in_sec..in_sec + take].copy_from_slice(&data[consumed..consumed + take]);
+        let n = dev.write_sync(sector, &scratch).map_err(map_block_error)?;
+        if n < sec_sz {
+            return Err(FsError::Io);
+        }
+        cur_off += take as u64;
+        consumed += take;
+    }
+    Ok(())
+}
+
+/// Convert DOS date + time + 10ms tenths into a POSIX [`TimeSpec`].
+fn dos_to_timespec(date: u16, time: u16, tenths: u8) -> TimeSpec {
+    if date == 0 {
+        return TimeSpec::new(0, 0);
+    }
+    let year = 1980i64 + i64::from((date >> 9) & 0x7F);
+    let month = ((date >> 5) & 0x0F).clamp(1, 12) as i64;
+    let day = (date & 0x1F).clamp(1, 31) as i64;
+    let hour = i64::from((time >> 11) & 0x1F).min(23);
+    let min = i64::from((time >> 5) & 0x3F).min(59);
+    let sec = (i64::from(time & 0x1F) * 2 + i64::from(tenths / 100)).min(59);
+    let nsec = i64::from(tenths % 100) * 10_000_000;
+
+    // Civil-to-days algorithm (Howard Hinnant), epoch 1970-01-01.
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m_adj = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * m_adj + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+
+    let total_sec = days * 86_400 + hour * 3_600 + min * 60 + sec;
+    TimeSpec::new(total_sec.max(0), nsec)
+}
+
+/// Convert a POSIX [`TimeSpec`] into DOS `(date, time, tenths)`.
+fn timespec_to_dos(ts: TimeSpec) -> (u16, u16, u8) {
+    let sec = ts.sec.max(315_532_800); // clamp to 1980-01-01
+    let days = sec.div_euclid(86_400);
+    let sod = sec.rem_euclid(86_400);
+
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u16;
+    let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u16;
+    let year = (y + if month <= 2 { 1 } else { 0 }).clamp(1980, 2107) as u16;
+
+    let hour = (sod / 3600) as u16;
+    let min = ((sod % 3600) / 60) as u16;
+    let s = (sod % 60) as u16;
+    let tenths =
+        ((s % 2) as u8) * 100 + ((ts.nsec.clamp(0, 999_999_999) / 10_000_000) as u8).min(99);
+
+    let dos_date = ((year - 1980) << 9) | (month << 5) | day;
+    let dos_time = (hour << 11) | (min << 5) | (s / 2);
+    (dos_date, dos_time, tenths)
+}
+
+/// Compute the VFAT 8-bit checksum over an 11-byte 8.3 directory name.
+fn short_name_checksum(short: &[u8; 11]) -> u8 {
+    let mut sum: u8 = 0;
+    for &b in short {
+        sum = sum.rotate_right(1).wrapping_add(b);
+    }
+    sum
+}
+
+/// Case-insensitive ASCII filename comparison (Linux `vfat` default semantics).
+fn fat_name_eq(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+fn is_valid_short_char(b: u8) -> bool {
+    matches!(
+        b,
+        b'A'..=b'Z'
+            | b'0'..=b'9'
+            | b'$'
+            | b'%'
+            | b'\''
+            | b'-'
+            | b'_'
+            | b'@'
+            | b'~'
+            | b'`'
+            | b'!'
+            | b'('
+            | b')'
+            | b'{'
+            | b'}'
+            | b'^'
+            | b'#'
+            | b'&'
+    )
+}
+
+fn is_forbidden_lfn_char(c: char) -> bool {
+    (c as u32) < 0x20 || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+}
+
+/// Validate a FAT32/VFAT filename for creation or rename.
+fn validate_fat_filename(name: &str) -> Result<(), FsError> {
+    if name.is_empty() || name == "." || name == ".." {
+        return Err(FsError::Invalid);
+    }
+    if name.ends_with(' ') || name.ends_with('.') {
+        return Err(FsError::Invalid);
+    }
+    let mut utf16_len = 0usize;
+    for c in name.chars() {
+        if is_forbidden_lfn_char(c) {
+            return Err(FsError::Invalid);
+        }
+        utf16_len += c.len_utf16();
+        if utf16_len > MAX_LFN_CHARS {
+            return Err(FsError::NameTooLong);
+        }
+    }
+    Ok(())
+}
+
+/// Attempt to encode `name` as an exact 8.3 entry (with optional NT lowercase
+/// flags) without needing VFAT LFN slots.
+fn try_encode_pure_short_name(name: &str) -> Option<([u8; 11], u8)> {
+    if !name.is_ascii() {
+        return None;
+    }
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes[0] == b'.' || bytes[0] == b' ' {
+        return None;
+    }
+    let mut dot_pos = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'.' {
+            if dot_pos.is_some() {
+                return None;
+            }
+            dot_pos = Some(i);
+        }
+    }
+    let (base, ext) = match dot_pos {
+        Some(pos) => (&bytes[..pos], &bytes[pos + 1..]),
+        None => (bytes, &[][..]),
+    };
+    if base.is_empty() || base.len() > 8 || ext.len() > 3 {
+        return None;
+    }
+
+    let mut short = [b' '; 11];
+    let mut base_has_upper = false;
+    let mut base_has_lower = false;
+    for (i, &b) in base.iter().enumerate() {
+        if b.is_ascii_lowercase() {
+            base_has_lower = true;
+        } else if b.is_ascii_uppercase() {
+            base_has_upper = true;
+        }
+        let up = b.to_ascii_uppercase();
+        if !is_valid_short_char(up) {
+            return None;
+        }
+        short[i] = up;
+    }
+    if base_has_upper && base_has_lower {
+        return None;
+    }
+
+    let mut ext_has_upper = false;
+    let mut ext_has_lower = false;
+    for (i, &b) in ext.iter().enumerate() {
+        if b.is_ascii_lowercase() {
+            ext_has_lower = true;
+        } else if b.is_ascii_uppercase() {
+            ext_has_upper = true;
+        }
+        let up = b.to_ascii_uppercase();
+        if !is_valid_short_char(up) {
+            return None;
+        }
+        short[8 + i] = up;
+    }
+    if ext_has_upper && ext_has_lower {
+        return None;
+    }
+
+    let mut nt_res = 0u8;
+    if base_has_lower {
+        nt_res |= NT_RES_LOWER_BASE;
+    }
+    if ext_has_lower {
+        nt_res |= NT_RES_LOWER_EXT;
+    }
+    Some((short, nt_res))
+}
+
+/// Generate a collision-free 8.3 short name (`BASENA~N.EXT`) for an LFN entry.
+fn generate_unique_short_name(
+    name: &str,
+    existing: &[ParsedDirEntry],
+    ignore_short_slots: &[usize],
+) -> Result<[u8; 11], FsError> {
+    let mut base_chars = [b' '; 8];
+    let mut base_len = 0usize;
+    let mut ext_chars = [b' '; 3];
+    let mut ext_len = 0usize;
+
+    let last_dot = name.rfind('.').filter(|&pos| pos > 0);
+    let (base_str, ext_str) = match last_dot {
+        Some(pos) => (&name[..pos], &name[pos + 1..]),
+        None => (name, ""),
+    };
+
+    for b in base_str.bytes() {
+        let up = b.to_ascii_uppercase();
+        if is_valid_short_char(up) && up != b'~' {
+            if base_len < 8 {
+                base_chars[base_len] = up;
+                base_len += 1;
+            }
+        }
+    }
+    if base_len == 0 {
+        base_chars[0] = b'_';
+        base_len = 1;
+    }
+    for b in ext_str.bytes() {
+        let up = b.to_ascii_uppercase();
+        if is_valid_short_char(up) && up != b'~' {
+            if ext_len < 3 {
+                ext_chars[ext_len] = up;
+                ext_len += 1;
+            }
+        }
+    }
+
+    for num in 1u32..=999_999 {
+        let mut digits = [0u8; 8];
+        let mut dlen = 0usize;
+        let mut n = num;
+        while n > 0 {
+            digits[dlen] = b'0' + (n % 10) as u8;
+            n /= 10;
+            dlen += 1;
+        }
+        let suffix_len = 1 + dlen; // '~' + digits
+        let prefix_len = base_len.min(8usize.saturating_sub(suffix_len));
+        let mut candidate = [b' '; 11];
+        candidate[..prefix_len].copy_from_slice(&base_chars[..prefix_len]);
+        candidate[prefix_len] = b'~';
+        for j in 0..dlen {
+            candidate[prefix_len + 1 + j] = digits[dlen - 1 - j];
+        }
+        candidate[8..8 + ext_len].copy_from_slice(&ext_chars[..ext_len]);
+
+        if !existing
+            .iter()
+            .any(|e| !ignore_short_slots.contains(&e.short_slot) && e.short_name == candidate)
+        {
+            return Ok(candidate);
+        }
+    }
+    Err(FsError::NoSpace)
+}
+
+/// Decode an 8.3 short directory entry into a UTF-8 [`String`].
+fn decode_short_name(short: &[u8; 11], nt_res: u8) -> Result<String, FsError> {
+    let base_end = short[..8]
+        .iter()
+        .rposition(|&b| b != b' ')
+        .map_or(0, |p| p + 1);
+    let ext_end = short[8..11]
+        .iter()
+        .rposition(|&b| b != b' ')
+        .map_or(0, |p| p + 1);
+
+    let lower_base = (nt_res & NT_RES_LOWER_BASE) != 0;
+    let lower_ext = (nt_res & NT_RES_LOWER_EXT) != 0;
+
+    let total = base_end + if ext_end > 0 { 1 + ext_end } else { 0 };
+    let mut out = String::new();
+    // High-bit OEM bytes (including 0x05 -> 0xE5) encode as 2-byte UTF-8 chars.
+    out.try_reserve_exact(total * 2)
+        .map_err(|_| FsError::NoMem)?;
+
+    for (i, &raw) in short[..base_end].iter().enumerate() {
+        let b = if i == 0 && raw == 0x05 { 0xE5 } else { raw };
+        let ch = if lower_base {
+            b.to_ascii_lowercase()
+        } else {
+            b
+        };
+        out.push(ch as char);
+    }
+    if ext_end > 0 {
+        out.push('.');
+        for &b in &short[8..8 + ext_end] {
+            let ch = if lower_ext { b.to_ascii_lowercase() } else { b };
+            out.push(ch as char);
+        }
+    }
+    Ok(out)
+}
+
+/// Decode accumulated UTF-16LE LFN code units into a UTF-8 [`String`].
+fn decode_lfn_utf16(units: &[u16]) -> Result<String, FsError> {
+    let len = units
+        .iter()
+        .position(|&u| u == 0x0000 || u == 0xFFFF)
+        .unwrap_or(units.len());
+    let slice = &units[..len];
+
+    let mut out = String::new();
+    out.try_reserve(slice.len()).map_err(|_| FsError::NoMem)?;
+    for decoded in char::decode_utf16(slice.iter().copied()) {
+        let c = decoded.unwrap_or('\u{FFFD}');
+        out.try_reserve(c.len_utf8()).map_err(|_| FsError::NoMem)?;
+        out.push(c);
+    }
+    Ok(out)
+}
+
+/// Extract the 13 UTF-16LE code units from a single 32-byte LFN directory entry.
+fn extract_lfn_units(raw: &[u8; 32]) -> [u16; 13] {
+    let mut u = [0u16; 13];
+    for i in 0..5 {
+        u[i] = read_u16_le(raw, 1 + i * 2);
+    }
+    for i in 0..6 {
+        u[5 + i] = read_u16_le(raw, 14 + i * 2);
+    }
+    for i in 0..2 {
+        u[11 + i] = read_u16_le(raw, 28 + i * 2);
+    }
+    u
+}
+
+/// Encode a single 32-byte LFN directory entry.
+fn encode_lfn_slot(seq_ord: u8, checksum: u8, units: &[u16; 13]) -> [u8; 32] {
+    let mut raw = [0u8; 32];
+    raw[0] = seq_ord;
+    for i in 0..5 {
+        write_u16_le(&mut raw, 1 + i * 2, units[i]);
+    }
+    raw[11] = ATTR_LFN;
+    raw[12] = 0;
+    raw[13] = checksum;
+    for i in 0..6 {
+        write_u16_le(&mut raw, 14 + i * 2, units[5 + i]);
+    }
+    raw[26] = 0;
+    raw[27] = 0;
+    for i in 0..2 {
+        write_u16_le(&mut raw, 28 + i * 2, units[11 + i]);
+    }
+    raw
+}
+
+/// Encode a 32-byte standard 8.3 directory entry.
+fn encode_short_slot(
+    short_name: &[u8; 11],
+    attr: u8,
+    nt_res: u8,
+    first_cluster: u32,
+    size: u32,
+    ctime: TimeSpec,
+    mtime: TimeSpec,
+    atime: TimeSpec,
+) -> [u8; 32] {
+    let mut raw = [0u8; 32];
+    raw[..11].copy_from_slice(short_name);
+    raw[11] = attr;
+    raw[12] = nt_res;
+
+    let (cdate, ctime_dos, ctenths) = timespec_to_dos(ctime);
+    let (mdate, mtime_dos, _) = timespec_to_dos(mtime);
+    let (adate, _, _) = timespec_to_dos(atime);
+
+    raw[13] = ctenths;
+    write_u16_le(&mut raw, 14, ctime_dos);
+    write_u16_le(&mut raw, 16, cdate);
+    write_u16_le(&mut raw, 18, adate);
+    write_u16_le(&mut raw, 20, ((first_cluster >> 16) & 0x0FFF) as u16);
+    write_u16_le(&mut raw, 22, mtime_dos);
+    write_u16_le(&mut raw, 24, mdate);
+    write_u16_le(&mut raw, 26, (first_cluster & 0xFFFF) as u16);
+    write_u32_le(&mut raw, 28, size);
+    raw
+}
+
+/// Build the full sequence of 32-byte directory slots (LFN slots if required,
+/// followed by the 8.3 short-name slot) for a new or renamed entry.
+fn build_dir_entry_slots(
+    name: &str,
+    attr: u8,
+    first_cluster: u32,
+    size: u32,
+    ctime: TimeSpec,
+    mtime: TimeSpec,
+    atime: TimeSpec,
+    existing: &[ParsedDirEntry],
+    ignore_short_slots: &[usize],
+) -> Result<Vec<[u8; 32]>, FsError> {
+    if let Some((short, nt_res)) = try_encode_pure_short_name(name) {
+        let collides = existing
+            .iter()
+            .any(|e| !ignore_short_slots.contains(&e.short_slot) && e.short_name == short);
+        if !collides {
+            let mut slots = Vec::new();
+            slots.try_reserve_exact(1).map_err(|_| FsError::NoMem)?;
+            slots.push(encode_short_slot(
+                &short,
+                attr,
+                nt_res,
+                first_cluster,
+                size,
+                ctime,
+                mtime,
+                atime,
+            ));
+            return Ok(slots);
+        }
+    }
+
+    let short = generate_unique_short_name(name, existing, ignore_short_slots)?;
+    let cksum = short_name_checksum(&short);
+
+    let mut utf16 = Vec::new();
+    utf16.try_reserve(name.len()).map_err(|_| FsError::NoMem)?;
+    for u in name.encode_utf16() {
+        utf16.try_reserve(1).map_err(|_| FsError::NoMem)?;
+        utf16.push(u);
+    }
+    if utf16.len() > MAX_LFN_CHARS {
+        return Err(FsError::NameTooLong);
+    }
+
+    let lfn_count = utf16.len().div_ceil(13);
+    if lfn_count == 0 || lfn_count > MAX_LFN_ENTRIES {
+        return Err(FsError::NameTooLong);
+    }
+
+    let mut slots = Vec::new();
+    slots
+        .try_reserve_exact(lfn_count + 1)
+        .map_err(|_| FsError::NoMem)?;
+
+    for rev in (0..lfn_count).rev() {
+        let start = rev * 13;
+        let mut units = [0xFFFFu16; 13];
+        for j in 0..13 {
+            let idx = start + j;
+            if idx < utf16.len() {
+                units[j] = utf16[idx];
+            } else if idx == utf16.len() {
+                units[j] = 0x0000;
+            }
+        }
+        let mut ord = (rev + 1) as u8;
+        if rev + 1 == lfn_count {
+            ord |= 0x40;
+        }
+        slots.push(encode_lfn_slot(ord, cksum, &units));
+    }
+
+    slots.push(encode_short_slot(
+        &short,
+        attr,
+        0,
+        first_cluster,
+        size,
+        ctime,
+        mtime,
+        atime,
+    ));
+    Ok(slots)
+}
+
+impl Fat32Fs {
+    /// Mount a FAT32 volume using the block device pointer as the exclusive mount lease key.
+    pub fn mount(dev: Arc<dyn BlockDevice>) -> Result<Arc<Self>, FsError> {
+        let lease_key = Arc::as_ptr(&dev) as *const () as usize;
+        Self::mount_with_options(dev, lease_key, Fat32MountOptions::default())
+    }
+
+    /// Mount a FAT32 volume with explicit lease key and mount options.
+    pub fn mount_with_options(
+        dev: Arc<dyn BlockDevice>,
+        lease_key: usize,
+        opts: Fat32MountOptions,
+    ) -> Result<Arc<Self>, FsError> {
+        Self::mount_with_options_and_parent(dev, lease_key, 0, opts)
+    }
+
+    /// Mount a FAT32 volume with explicit device/parent lease keys and mount options.
+    pub fn mount_with_options_and_parent(
+        dev: Arc<dyn BlockDevice>,
+        lease_key: usize,
+        parent_lease_key: usize,
+        mut opts: Fat32MountOptions,
+    ) -> Result<Arc<Self>, FsError> {
+        let mount_lease = BlockMountLease::acquire_with_parent(lease_key, parent_lease_key)?;
+
+        let dev_geom = dev.geometry().map_err(map_block_error)?;
+        let dev_sector_size = u64::from(dev_geom.sector_size());
+        let dev_capacity = dev_geom.capacity_bytes();
+        if dev_capacity < 512 {
+            return Err(FsError::Invalid);
+        }
+        if dev.is_read_only() {
+            opts.readonly = true;
+        }
+
+        // Read boot sector (first 512 bytes).
+        let mut bpb = [0u8; 512];
+        read_raw_bytes(dev.as_ref(), dev_sector_size, dev_capacity, 0, &mut bpb)?;
+
+        if bpb[510] != 0x55 || bpb[511] != 0xAA {
+            return Err(FsError::Invalid);
+        }
+
+        let bytes_per_sector = u32::from(read_u16_le(&bpb, 11));
+        if !(512..=4096).contains(&bytes_per_sector) || !bytes_per_sector.is_power_of_two() {
+            return Err(FsError::Invalid);
+        }
+        let sectors_per_cluster = u32::from(bpb[13]);
+        if sectors_per_cluster == 0
+            || sectors_per_cluster > 128
+            || !sectors_per_cluster.is_power_of_two()
+        {
+            return Err(FsError::Invalid);
+        }
+        let cluster_size = (bytes_per_sector as usize)
+            .checked_mul(sectors_per_cluster as usize)
+            .ok_or(FsError::Invalid)?;
+        if cluster_size == 0 || cluster_size > MAX_CLUSTER_SIZE {
+            return Err(FsError::Invalid);
+        }
+
+        let reserved_sectors = u32::from(read_u16_le(&bpb, 14));
+        let num_fats = u32::from(bpb[16]);
+        let root_entry_count = read_u16_le(&bpb, 17);
+        let total_sectors_16 = u32::from(read_u16_le(&bpb, 19));
+        let fat_size_16 = read_u16_le(&bpb, 22);
+        let total_sectors_32 = read_u32_le(&bpb, 32);
+        let fat_size_32 = read_u32_le(&bpb, 36);
+        let fs_version = read_u16_le(&bpb, 42);
+        let root_cluster = read_u32_le(&bpb, 44);
+        let fs_info_raw = read_u16_le(&bpb, 48);
+
+        // Enforce FAT32 structural invariants.
+        if reserved_sectors == 0
+            || num_fats == 0
+            || num_fats > 4
+            || root_entry_count != 0
+            || fat_size_16 != 0
+            || fat_size_32 == 0
+            || fs_version != 0
+        {
+            return Err(FsError::Invalid);
+        }
+
+        let total_sectors = if total_sectors_32 != 0 {
+            total_sectors_32
+        } else {
+            total_sectors_16
+        };
+        if total_sectors == 0 {
+            return Err(FsError::Invalid);
+        }
+
+        let volume_bytes = u64::from(total_sectors)
+            .checked_mul(u64::from(bytes_per_sector))
+            .ok_or(FsError::Invalid)?;
+        if volume_bytes > dev_capacity {
+            return Err(FsError::Invalid);
+        }
+
+        let fat_total_sectors = u64::from(num_fats)
+            .checked_mul(u64::from(fat_size_32))
+            .ok_or(FsError::Invalid)?;
+        let first_data_sector = u64::from(reserved_sectors)
+            .checked_add(fat_total_sectors)
+            .ok_or(FsError::Invalid)?;
+        if first_data_sector >= u64::from(total_sectors) {
+            return Err(FsError::Invalid);
+        }
+
+        let data_sectors = u64::from(total_sectors) - first_data_sector;
+        let data_clusters_u64 = data_sectors / u64::from(sectors_per_cluster);
+        if data_clusters_u64 < 2 || data_clusters_u64 > 0x0FFF_FFF5 {
+            return Err(FsError::Invalid);
+        }
+        let data_clusters = data_clusters_u64 as u32;
+
+        // Verify the FAT table is large enough to index every data cluster.
+        let fat_bytes = u64::from(fat_size_32)
+            .checked_mul(u64::from(bytes_per_sector))
+            .ok_or(FsError::Invalid)?;
+        let fat_entries = fat_bytes / 4;
+        if u64::from(data_clusters) + 2 > fat_entries {
+            return Err(FsError::Invalid);
+        }
+
+        if root_cluster < 2 || root_cluster >= data_clusters + 2 {
+            return Err(FsError::Invalid);
+        }
+
+        let fs_info_sector = if fs_info_raw != 0
+            && fs_info_raw != 0xFFFF
+            && u32::from(fs_info_raw) < reserved_sectors
+        {
+            Some(u32::from(fs_info_raw))
+        } else {
+            None
+        };
+
+        let geom = Fat32Geometry {
+            dev_sector_size,
+            bytes_per_sector,
+            sectors_per_cluster,
+            cluster_size,
+            reserved_sectors,
+            num_fats,
+            fat_size_sectors: fat_size_32,
+            total_sectors,
+            first_data_sector,
+            data_clusters,
+            root_cluster,
+            fs_info_sector,
+            volume_bytes,
+        };
+
+        // Optionally read FSInfo free-cluster count & next-free hint.
+        let mut free_clusters = None;
+        let mut next_free_hint = 2u32;
+        if let Some(fi_sec) = fs_info_sector {
+            let mut fi = [0u8; 512];
+            let fi_off = u64::from(fi_sec) * u64::from(bytes_per_sector);
+            if read_raw_bytes(dev.as_ref(), dev_sector_size, volume_bytes, fi_off, &mut fi).is_ok()
+                && read_u32_le(&fi, 0) == FSINFO_LEAD_SIG
+                && read_u32_le(&fi, 484) == FSINFO_STRUCT_SIG
+                && read_u32_le(&fi, 508) == FSINFO_TRAIL_SIG
+            {
+                let free = read_u32_le(&fi, 488);
+                let hint = read_u32_le(&fi, 492);
+                if free != FSINFO_UNKNOWN && free <= data_clusters {
+                    free_clusters = Some(free);
+                }
+                if hint != FSINFO_UNKNOWN && geom.is_valid_cluster(hint) {
+                    next_free_hint = hint;
+                }
+            }
+        }
+
+        let fs_id = crate::identity::allocate_fs_id()?;
+        let now = TimeSpec::realtime_now();
+
+        let mut metas = FallibleOrderedMap::new();
+        metas
+            .try_insert(
+                ROOT_INO,
+                Fat32InodeMeta {
+                    ino: ROOT_INO,
+                    is_root: true,
+                    is_dir: true,
+                    attr: ATTR_DIRECTORY,
+                    first_cluster: root_cluster,
+                    size: 0,
+                    parent_cluster: root_cluster,
+                    first_slot: 0,
+                    short_slot: 0,
+                    atime: now,
+                    mtime: now,
+                    ctime: now,
+                    unlinked: false,
+                },
+            )
+            .map_err(|_| FsError::NoMem)?;
+
+        let fs = Arc::try_new(Self {
+            fs_id,
+            dev,
+            geom,
+            opts,
+            state: Mutex::new(Fat32State {
+                free_clusters,
+                next_free_hint,
+                fsinfo_dirty: false,
+                inodes: FallibleOrderedMap::new(),
+                metas,
+                loc_to_ino: FallibleOrderedMap::new(),
+                dir_info: FallibleOrderedMap::new(),
+            }),
+            self_ref: Mutex::new(None),
+            root_inode: Mutex::new(None),
+            next_dynamic_ino: AtomicU64::new(1u64 << 52),
+            _mount_lease: mount_lease,
+        })
+        .map_err(|_| FsError::NoMem)?;
+
+        let root = Arc::try_new(Fat32Inode {
+            fs: Arc::downgrade(&fs),
+            fs_id,
+            ino: ROOT_INO,
+            is_dir: true,
+        })
+        .map_err(|_| FsError::NoMem)?;
+
+        {
+            let mut st = fs.state.lock();
+            st.inodes
+                .try_insert(ROOT_INO, Arc::downgrade(&root))
+                .map_err(|_| FsError::NoMem)?;
+        }
+        *fs.self_ref.lock() = Some(Arc::downgrade(&fs));
+        *fs.root_inode.lock() = Some(root);
+
+        Ok(fs)
+    }
+
+    fn read_bytes(&self, byte_off: u64, out: &mut [u8]) -> Result<(), FsError> {
+        read_raw_bytes(
+            self.dev.as_ref(),
+            self.geom.dev_sector_size,
+            self.geom.volume_bytes,
+            byte_off,
+            out,
+        )
+    }
+
+    fn write_bytes(&self, byte_off: u64, data: &[u8]) -> Result<(), FsError> {
+        if self.is_inherently_readonly() {
+            return Err(FsError::ReadOnly);
+        }
+        write_raw_bytes(
+            self.dev.as_ref(),
+            self.geom.dev_sector_size,
+            self.geom.volume_bytes,
+            byte_off,
+            data,
+        )
+    }
+
+    fn read_fat_entry(&self, cluster: u32) -> Result<u32, FsError> {
+        let off = self.geom.fat_entry_offset(0, cluster)?;
+        let mut raw = [0u8; 4];
+        self.read_bytes(off, &mut raw)?;
+        Ok(u32::from_le_bytes(raw) & FAT32_MASK)
+    }
+
+    fn write_fat_entry(&self, cluster: u32, val28: u32) -> Result<(), FsError> {
+        if self.opts.readonly {
+            return Err(FsError::ReadOnly);
+        }
+        let off0 = self.geom.fat_entry_offset(0, cluster)?;
+        let mut existing = [0u8; 4];
+        self.read_bytes(off0, &mut existing)?;
+        let preserved_high = u32::from_le_bytes(existing) & !FAT32_MASK;
+        let encoded = (preserved_high | (val28 & FAT32_MASK)).to_le_bytes();
+
+        for fat_idx in 0..self.geom.num_fats {
+            let off = self.geom.fat_entry_offset(fat_idx, cluster)?;
+            self.write_bytes(off, &encoded)?;
+        }
+        Ok(())
+    }
+
+    fn next_cluster(&self, cluster: u32) -> Result<Option<u32>, FsError> {
+        let entry = self.read_fat_entry(cluster)?;
+        if entry >= FAT32_EOC_MIN {
+            Ok(None)
+        } else if entry == FAT32_FREE || entry == FAT32_BAD || !self.geom.is_valid_cluster(entry) {
+            Err(FsError::Io)
+        } else {
+            Ok(Some(entry))
+        }
+    }
+
+    /// Follow a cluster chain with O(1) Brent cycle detection and optional prefix cap.
+    fn collect_chain_bounded(
+        &self,
+        start: u32,
+        max_clusters: Option<usize>,
+    ) -> Result<Vec<u32>, FsError> {
+        let mut chain = Vec::new();
+        if start == 0 || max_clusters == Some(0) {
+            return Ok(chain);
+        }
+        let mut cur = start;
+        let max_len = match max_clusters {
+            Some(cap) => cap.min(self.geom.data_clusters as usize),
+            None => self.geom.data_clusters as usize,
+        };
+        let mut power = 1usize;
+        let mut lam = 0usize;
+        let mut tortoise = start;
+        loop {
+            if !self.geom.is_valid_cluster(cur) || chain.len() >= max_len {
+                if max_clusters.is_some() && chain.len() >= max_len {
+                    break;
+                }
+                return Err(FsError::Io);
+            }
+            chain.try_reserve(1).map_err(|_| FsError::NoMem)?;
+            chain.push(cur);
+            if max_clusters.is_some() && chain.len() >= max_len {
+                break;
+            }
+            match self.next_cluster(cur)? {
+                Some(next) => {
+                    if next == tortoise {
+                        return Err(FsError::Io);
+                    }
+                    lam += 1;
+                    if lam == power {
+                        tortoise = next;
+                        power = power.saturating_mul(2);
+                        lam = 0;
+                    }
+                    cur = next;
+                }
+                None => break,
+            }
+        }
+        Ok(chain)
+    }
+
+    /// Follow a full cluster chain with O(1) cycle and upper-bound protection.
+    fn collect_chain(&self, start: u32) -> Result<Vec<u32>, FsError> {
+        self.collect_chain_bounded(start, None)
+    }
+
+    fn count_free_clusters(&self, st: &mut Fat32State) -> Result<u32, FsError> {
+        if let Some(c) = st.free_clusters {
+            return Ok(c);
+        }
+        let mut free = 0u32;
+        let max_cluster = self.geom.max_cluster();
+        let bps = self.geom.bytes_per_sector as usize;
+        let mut sec_buf = alloc_zero_vec(bps)?;
+        let fat_base =
+            u64::from(self.geom.reserved_sectors) * u64::from(self.geom.bytes_per_sector);
+
+        let mut loaded_sec = u64::MAX;
+        for c in 2..max_cluster {
+            let byte_in_fat = u64::from(c) * 4;
+            let sec = byte_in_fat / (bps as u64);
+            if sec != loaded_sec {
+                self.read_bytes(fat_base + sec * (bps as u64), &mut sec_buf)?;
+                loaded_sec = sec;
+            }
+            let off = (byte_in_fat % (bps as u64)) as usize;
+            let val = read_u32_le(&sec_buf, off) & FAT32_MASK;
+            if val == FAT32_FREE {
+                free = free.saturating_add(1);
+            }
+        }
+        st.free_clusters = Some(free);
+        Ok(free)
+    }
+
+    fn alloc_cluster(&self, st: &mut Fat32State, zero_fill: bool) -> Result<u32, FsError> {
+        if self.opts.readonly {
+            return Err(FsError::ReadOnly);
+        }
+        let max_cluster = self.geom.max_cluster();
+        let start = if self.geom.is_valid_cluster(st.next_free_hint) {
+            st.next_free_hint
+        } else {
+            2
+        };
+
+        let mut chosen = None;
+        for pass in 0..2 {
+            let (lo, hi) = if pass == 0 {
+                (start, max_cluster)
+            } else {
+                (2, start)
+            };
+            for c in lo..hi {
+                if self.read_fat_entry(c)? == FAT32_FREE {
+                    chosen = Some(c);
+                    break;
+                }
+            }
+            if chosen.is_some() {
+                break;
+            }
+        }
+        let cluster = chosen.ok_or(FsError::NoSpace)?;
+
+        if zero_fill {
+            let zero_buf = alloc_zero_vec(self.geom.cluster_size)?;
+            let off = self.geom.cluster_byte_offset(cluster)?;
+            self.write_bytes(off, &zero_buf)?;
+        }
+
+        self.write_fat_entry(cluster, FAT32_EOC_WRITE)?;
+
+        if let Some(ref mut free) = st.free_clusters {
+            *free = free.saturating_sub(1);
+        }
+        st.next_free_hint = if cluster + 1 < max_cluster {
+            cluster + 1
+        } else {
+            2
+        };
+        st.fsinfo_dirty = true;
+        Ok(cluster)
+    }
+
+    fn free_chain(&self, st: &mut Fat32State, start: u32) -> Result<(), FsError> {
+        if start == 0 {
+            return Ok(());
+        }
+        let chain = self.collect_chain(start)?;
+        for &c in &chain {
+            self.write_fat_entry(c, FAT32_FREE)?;
+            if let Some(ref mut free) = st.free_clusters {
+                *free = (*free).saturating_add(1).min(self.geom.data_clusters);
+            }
+            if c < st.next_free_hint {
+                st.next_free_hint = c;
+            }
+        }
+        st.fsinfo_dirty = true;
+        Ok(())
+    }
+
+    fn flush_fsinfo_locked(&self, st: &mut Fat32State) -> Result<(), FsError> {
+        if self.opts.readonly || !st.fsinfo_dirty {
+            return Ok(());
+        }
+        let Some(fi_sec) = self.geom.fs_info_sector else {
+            st.fsinfo_dirty = false;
+            return Ok(());
+        };
+        let fi_off = u64::from(fi_sec) * u64::from(self.geom.bytes_per_sector);
+        let mut fi = [0u8; 512];
+        self.read_bytes(fi_off, &mut fi)?;
+        if read_u32_le(&fi, 0) == FSINFO_LEAD_SIG
+            && read_u32_le(&fi, 484) == FSINFO_STRUCT_SIG
+            && read_u32_le(&fi, 508) == FSINFO_TRAIL_SIG
+        {
+            write_u32_le(&mut fi, 488, st.free_clusters.unwrap_or(FSINFO_UNKNOWN));
+            write_u32_le(&mut fi, 492, st.next_free_hint);
+            self.write_bytes(fi_off, &fi)?;
+        }
+        st.fsinfo_dirty = false;
+        Ok(())
+    }
+
+    fn read_dir_slot(&self, chain: &[u32], slot_idx: usize) -> Result<[u8; 32], FsError> {
+        let slots_per_cluster = self.geom.cluster_size / DIR_ENTRY_SIZE;
+        let ci = slot_idx / slots_per_cluster;
+        let si = slot_idx % slots_per_cluster;
+        let cluster = *chain.get(ci).ok_or(FsError::Io)?;
+        let off = self.geom.cluster_byte_offset(cluster)? + (si * DIR_ENTRY_SIZE) as u64;
+        let mut raw = [0u8; 32];
+        self.read_bytes(off, &mut raw)?;
+        Ok(raw)
+    }
+
+    fn write_dir_slot(
+        &self,
+        chain: &[u32],
+        slot_idx: usize,
+        raw: &[u8; 32],
+    ) -> Result<(), FsError> {
+        let slots_per_cluster = self.geom.cluster_size / DIR_ENTRY_SIZE;
+        let ci = slot_idx / slots_per_cluster;
+        let si = slot_idx % slots_per_cluster;
+        let cluster = *chain.get(ci).ok_or(FsError::Io)?;
+        let off = self.geom.cluster_byte_offset(cluster)? + (si * DIR_ENTRY_SIZE) as u64;
+        self.write_bytes(off, raw)
+    }
+
+    /// Scan all live directory entries in the directory starting at `dir_cluster`.
+    fn scan_directory(&self, dir_cluster: u32) -> Result<Vec<ParsedDirEntry>, FsError> {
+        let chain = self.collect_chain(dir_cluster)?;
+        let slots_per_cluster = self.geom.cluster_size / DIR_ENTRY_SIZE;
+        let mut cluster_buf = alloc_zero_vec(self.geom.cluster_size)?;
+        let mut entries = Vec::new();
+
+        let mut lfn_active = false;
+        let mut lfn_expected_seq = 0u8;
+        let mut lfn_checksum = 0u8;
+        let mut lfn_first_slot = 0usize;
+        let mut lfn_total_parts = 0usize;
+        let mut lfn_parts = [[0xFFFFu16; 13]; MAX_LFN_ENTRIES];
+
+        for (ci, &cluster) in chain.iter().enumerate() {
+            let off = self.geom.cluster_byte_offset(cluster)?;
+            self.read_bytes(off, &mut cluster_buf)?;
+
+            for si in 0..slots_per_cluster {
+                let slot_idx = ci * slots_per_cluster + si;
+                let mut raw = [0u8; 32];
+                raw.copy_from_slice(&cluster_buf[si * DIR_ENTRY_SIZE..(si + 1) * DIR_ENTRY_SIZE]);
+
+                if raw[0] == 0x00 {
+                    return Ok(entries);
+                }
+                if raw[0] == 0xE5 {
+                    lfn_active = false;
+                    continue;
+                }
+
+                let attr = raw[11];
+                if attr == ATTR_LFN {
+                    let ord = raw[0];
+                    let seq = ord & 0x3F;
+                    if (ord & 0x80) != 0
+                        || raw[12] != 0
+                        || raw[26] != 0
+                        || raw[27] != 0
+                        || seq == 0
+                        || (seq as usize) > MAX_LFN_ENTRIES
+                    {
+                        lfn_active = false;
+                        continue;
+                    }
+                    if (ord & 0x40) != 0 {
+                        lfn_active = true;
+                        lfn_total_parts = seq as usize;
+                        lfn_expected_seq = seq;
+                        lfn_checksum = raw[13];
+                        lfn_first_slot = slot_idx;
+                        lfn_parts[(seq - 1) as usize] = extract_lfn_units(&raw);
+                        lfn_expected_seq -= 1;
+                    } else if lfn_active && seq == lfn_expected_seq && raw[13] == lfn_checksum {
+                        lfn_parts[(seq - 1) as usize] = extract_lfn_units(&raw);
+                        lfn_expected_seq -= 1;
+                    } else {
+                        lfn_active = false;
+                    }
+                    continue;
+                }
+
+                // Skip volume label entries.
+                if (attr & ATTR_VOLUME_ID) != 0 {
+                    lfn_active = false;
+                    continue;
+                }
+
+                let mut short_name = [0u8; 11];
+                short_name.copy_from_slice(&raw[..11]);
+                let nt_res = raw[12];
+
+                let (name, first_slot) = if lfn_active
+                    && lfn_expected_seq == 0
+                    && short_name_checksum(&short_name) == lfn_checksum
+                {
+                    let mut utf16 = Vec::new();
+                    utf16
+                        .try_reserve_exact(lfn_total_parts * 13)
+                        .map_err(|_| FsError::NoMem)?;
+                    for part in &lfn_parts[..lfn_total_parts] {
+                        utf16.extend_from_slice(part);
+                    }
+                    (decode_lfn_utf16(&utf16)?, lfn_first_slot)
+                } else {
+                    (decode_short_name(&short_name, nt_res)?, slot_idx)
+                };
+                lfn_active = false;
+
+                let clus_hi = u32::from(read_u16_le(&raw, 20) & 0x0FFF);
+                let clus_lo = u32::from(read_u16_le(&raw, 26));
+                let first_cluster = (clus_hi << 16) | clus_lo;
+                let size = read_u32_le(&raw, 28);
+
+                if name.is_empty() || name.contains('/') || name.contains('\0') {
+                    continue;
+                }
+
+                let ctime = dos_to_timespec(read_u16_le(&raw, 16), read_u16_le(&raw, 14), raw[13]);
+                let mtime = dos_to_timespec(read_u16_le(&raw, 24), read_u16_le(&raw, 22), 0);
+                let atime = dos_to_timespec(read_u16_le(&raw, 18), 0, 0);
+
+                entries.try_reserve(1).map_err(|_| FsError::NoMem)?;
+                entries.push(ParsedDirEntry {
+                    name,
+                    short_name,
+                    attr,
+                    first_cluster,
+                    size,
+                    first_slot,
+                    short_slot: slot_idx,
+                    atime,
+                    mtime,
+                    ctime,
+                });
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Find or allocate `needed` contiguous free slots in `dir_cluster`, extending
+    /// the directory cluster chain if necessary, and write `slots` there.
+    /// Returns `(first_slot, short_slot)`.
+    fn insert_dir_slots(
+        &self,
+        st: &mut Fat32State,
+        dir_cluster: u32,
+        slots: &[[u8; 32]],
+    ) -> Result<(usize, usize), FsError> {
+        if !self.geom.is_valid_cluster(dir_cluster) || slots.is_empty() {
+            return Err(FsError::Io);
+        }
+        let needed = slots.len();
+        let mut chain = self.collect_chain(dir_cluster)?;
+        if chain.is_empty() {
+            return Err(FsError::Io);
+        }
+        let slots_per_cluster = self.geom.cluster_size / DIR_ENTRY_SIZE;
+        let mut cluster_buf = alloc_zero_vec(self.geom.cluster_size)?;
+
+        let mut run_start = 0usize;
+        let mut run_len = 0usize;
+        let mut found_start = None;
+        let mut eod_slot: Option<usize> = None;
+
+        'outer: for (ci, &cluster) in chain.iter().enumerate() {
+            let off = self.geom.cluster_byte_offset(cluster)?;
+            self.read_bytes(off, &mut cluster_buf)?;
+            for si in 0..slots_per_cluster {
+                let slot_idx = ci * slots_per_cluster + si;
+                let lead = cluster_buf[si * DIR_ENTRY_SIZE];
+                if lead == 0x00 && eod_slot.is_none() {
+                    eod_slot = Some(slot_idx);
+                }
+                if eod_slot.is_some() || lead == 0xE5 {
+                    if run_len == 0 {
+                        run_start = slot_idx;
+                    }
+                    run_len += 1;
+                    if run_len >= needed {
+                        found_start = Some(run_start);
+                        break 'outer;
+                    }
+                } else {
+                    run_len = 0;
+                }
+            }
+        }
+
+        let prev_tail = *chain.last().ok_or(FsError::Io)?;
+        let mut first_new: Option<u32> = None;
+
+        let start_slot = if let Some(s) = found_start {
+            s
+        } else {
+            // Allocate enough new zeroed clusters at the tail of the directory,
+            // pre-reserving `chain` and rolling back every newly allocated cluster
+            // if ENOSPC/NoMem/Io occurs midway.
+            let total_existing_slots = chain.len() * slots_per_cluster;
+            let start = if run_len > 0 && run_start + run_len == total_existing_slots {
+                run_start
+            } else {
+                total_existing_slots
+            };
+            let missing_slots = (start + needed).saturating_sub(total_existing_slots);
+            let extra_clusters = missing_slots.div_ceil(slots_per_cluster);
+            chain
+                .try_reserve(extra_clusters)
+                .map_err(|_| FsError::NoMem)?;
+
+            for _ in 0..extra_clusters {
+                let new_cluster = match self.alloc_cluster(st, true) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = self.write_fat_entry(prev_tail, FAT32_EOC_WRITE);
+                        if let Some(first_c) = first_new {
+                            let _ = self.free_chain(st, first_c);
+                        }
+                        return Err(e);
+                    }
+                };
+                let last = *chain.last().ok_or(FsError::Io)?;
+                if let Err(e) = self.write_fat_entry(last, new_cluster) {
+                    let _ = self.free_chain(st, new_cluster);
+                    let _ = self.write_fat_entry(prev_tail, FAT32_EOC_WRITE);
+                    if let Some(first_c) = first_new {
+                        let _ = self.free_chain(st, first_c);
+                    }
+                    return Err(e);
+                }
+                if first_new.is_none() {
+                    first_new = Some(new_cluster);
+                }
+                chain.push(new_cluster);
+            }
+            start
+        };
+
+        // Write LFN entries first and the 8.3 entry last so crash readers never
+        // observe a dangling 8.3 entry without its LFN. Roll back on I/O error.
+        for (i, slot) in slots.iter().enumerate() {
+            if let Err(e) = self.write_dir_slot(&chain, start_slot + i, slot) {
+                for j in (0..i).rev() {
+                    let mut dead = [0u8; 32];
+                    dead[0] = 0xE5;
+                    let _ = self.write_dir_slot(&chain, start_slot + j, &dead);
+                }
+                if let Some(first_c) = first_new {
+                    let _ = self.write_fat_entry(prev_tail, FAT32_EOC_WRITE);
+                    let _ = self.free_chain(st, first_c);
+                }
+                return Err(e);
+            }
+        }
+
+        // If we wrote at or past the old end-of-directory sentinel, ensure the
+        // immediately following slot (when within the current chain) carries `0x00`.
+        let next_slot = start_slot + needed;
+        if let Some(old_eod) = eod_slot {
+            if next_slot >= old_eod && next_slot < chain.len() * slots_per_cluster {
+                let zero_slot = [0u8; 32];
+                let _ = self.write_dir_slot(&chain, next_slot, &zero_slot);
+            }
+        }
+
+        Ok((start_slot, start_slot + needed - 1))
+    }
+
+    /// Mark directory slots `[first_slot..=short_slot]` as deleted (`0xE5`).
+    fn mark_slots_deleted(
+        &self,
+        dir_cluster: u32,
+        first_slot: usize,
+        short_slot: usize,
+    ) -> Result<(), FsError> {
+        let chain = self.collect_chain(dir_cluster)?;
+        // Delete the 8.3 slot first so the entry disappears atomically from
+        // concurrent/crash readers before wiping LFN slots.
+        for slot_idx in (first_slot..=short_slot).rev() {
+            let mut raw = self.read_dir_slot(&chain, slot_idx)?;
+            raw[0] = 0xE5;
+            self.write_dir_slot(&chain, slot_idx, &raw)?;
+        }
+        Ok(())
+    }
+
+    /// Persist updated metadata (`first_cluster`, `size`, `attr`, timestamps) to
+    /// an inode's on-disk 8.3 directory entry.
+    fn write_back_dir_entry(&self, meta: &Fat32InodeMeta) -> Result<(), FsError> {
+        if meta.is_root || meta.unlinked {
+            return Ok(());
+        }
+        let chain = self.collect_chain(meta.parent_cluster)?;
+        let mut raw = self.read_dir_slot(&chain, meta.short_slot)?;
+        raw[11] = meta.attr;
+        let (cdate, ctime_dos, ctenths) = timespec_to_dos(meta.ctime);
+        let (mdate, mtime_dos, _) = timespec_to_dos(meta.mtime);
+        let (adate, _, _) = timespec_to_dos(meta.atime);
+        raw[13] = ctenths;
+        write_u16_le(&mut raw, 14, ctime_dos);
+        write_u16_le(&mut raw, 16, cdate);
+        write_u16_le(&mut raw, 18, adate);
+        write_u16_le(&mut raw, 20, ((meta.first_cluster >> 16) & 0x0FFF) as u16);
+        write_u16_le(&mut raw, 22, mtime_dos);
+        write_u16_le(&mut raw, 24, mdate);
+        write_u16_le(&mut raw, 26, (meta.first_cluster & 0xFFFF) as u16);
+        write_u32_le(&mut raw, 28, if meta.is_dir { 0 } else { meta.size });
+        self.write_dir_slot(&chain, meta.short_slot, &raw)
+    }
+
+    /// Resolve or instantiate an [`Arc<Fat32Inode>`] for a parsed directory entry.
+    fn get_or_insert_inode_locked(
+        &self,
+        st: &mut Fat32State,
+        parent_cluster: u32,
+        entry: &ParsedDirEntry,
+    ) -> Result<Arc<Fat32Inode>, FsError> {
+        let loc = DirEntryLoc {
+            parent_cluster,
+            short_slot: entry.short_slot,
+        };
+        let ino = if let Some(&existing_ino) = st.loc_to_ino.get(&loc) {
+            existing_ino
+        } else {
+            let candidate = make_slot_ino(parent_cluster, entry.short_slot);
+            if st.metas.contains_key(&candidate) {
+                self.next_dynamic_ino
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_add(1))
+                    .map_err(|_| FsError::NoMem)?
+            } else {
+                candidate
+            }
+        };
+
+        if let Some(weak) = st.inodes.get(&ino) {
+            if let Some(arc) = weak.upgrade() {
+                return Ok(arc);
+            }
+        }
+
+        let is_dir = (entry.attr & ATTR_DIRECTORY) != 0;
+        let weak_fs = self.self_ref.lock().clone().ok_or(FsError::Io)?;
+        let inode = Arc::try_new(Fat32Inode {
+            fs: weak_fs,
+            fs_id: self.fs_id,
+            ino,
+            is_dir,
+        })
+        .map_err(|_| FsError::NoMem)?;
+
+        let meta = Fat32InodeMeta {
+            ino,
+            is_root: false,
+            is_dir,
+            attr: entry.attr,
+            first_cluster: entry.first_cluster,
+            size: if is_dir { 0 } else { entry.size },
+            parent_cluster,
+            first_slot: entry.first_slot,
+            short_slot: entry.short_slot,
+            atime: entry.atime,
+            mtime: entry.mtime,
+            ctime: entry.ctime,
+            unlinked: false,
+        };
+
+        st.metas.try_insert(ino, meta).map_err(|_| FsError::NoMem)?;
+        st.loc_to_ino
+            .try_insert(loc, ino)
+            .map_err(|_| FsError::NoMem)?;
+        st.inodes
+            .try_insert(ino, Arc::downgrade(&inode))
+            .map_err(|_| FsError::NoMem)?;
+        if is_dir && entry.first_cluster != 0 {
+            st.dir_info
+                .try_insert(
+                    entry.first_cluster,
+                    DirParentInfo {
+                        parent_cluster,
+                        first_slot: entry.first_slot,
+                        short_slot: entry.short_slot,
+                        ino,
+                        attr: entry.attr,
+                        atime: entry.atime,
+                        mtime: entry.mtime,
+                        ctime: entry.ctime,
+                    },
+                )
+                .map_err(|_| FsError::NoMem)?;
+        }
+        Ok(inode)
+    }
+
+    /// Resolve an [`Arc<Fat32Inode>`] for a directory identified by its
+    /// `first_cluster`, reconstructing it from `dir_info` or grandparent scan
+    /// even if intermediate `Arc<Fat32Inode>` handles were already dropped.
+    fn resolve_dir_inode_by_cluster_locked(
+        &self,
+        st: &mut Fat32State,
+        target_cluster: u32,
+    ) -> Result<Arc<Fat32Inode>, FsError> {
+        if target_cluster == 0 || target_cluster == self.geom.root_cluster {
+            return self.root_inode.lock().as_ref().cloned().ok_or(FsError::Io);
+        }
+        if !self.geom.is_valid_cluster(target_cluster) {
+            return Err(FsError::Io);
+        }
+        // Fast path: live cached inode.
+        for (&ino, meta) in st.metas.iter() {
+            if meta.is_dir && !meta.unlinked && meta.first_cluster == target_cluster {
+                if let Some(weak) = st.inodes.get(&ino) {
+                    if let Some(arc) = weak.upgrade() {
+                        return Ok(arc);
+                    }
+                }
+            }
+        }
+        // Reconstruct from remembered directory parent metadata when available.
+        if let Some(info) = st.dir_info.get(&target_cluster).cloned() {
+            let loc = DirEntryLoc {
+                parent_cluster: info.parent_cluster,
+                short_slot: info.short_slot,
+            };
+            let ino = if let Some(&existing) = st.loc_to_ino.get(&loc) {
+                existing
+            } else if !st.metas.contains_key(&info.ino) {
+                info.ino
+            } else {
+                make_slot_ino(info.parent_cluster, info.short_slot)
+            };
+            let weak_fs = self.self_ref.lock().clone().ok_or(FsError::Io)?;
+            let inode = Arc::try_new(Fat32Inode {
+                fs: weak_fs,
+                fs_id: self.fs_id,
+                ino,
+                is_dir: true,
+            })
+            .map_err(|_| FsError::NoMem)?;
+            let meta = Fat32InodeMeta {
+                ino,
+                is_root: false,
+                is_dir: true,
+                attr: info.attr,
+                first_cluster: target_cluster,
+                size: 0,
+                parent_cluster: info.parent_cluster,
+                first_slot: info.first_slot,
+                short_slot: info.short_slot,
+                atime: info.atime,
+                mtime: info.mtime,
+                ctime: info.ctime,
+                unlinked: false,
+            };
+            st.metas.try_insert(ino, meta).map_err(|_| FsError::NoMem)?;
+            st.loc_to_ino
+                .try_insert(loc, ino)
+                .map_err(|_| FsError::NoMem)?;
+            st.inodes
+                .try_insert(ino, Arc::downgrade(&inode))
+                .map_err(|_| FsError::NoMem)?;
+            return Ok(inode);
+        }
+        // Fallback: inspect `..` inside `target_cluster` to find its grandparent,
+        // then scan the grandparent to recover the directory's slot entry.
+        let child_entries = self.scan_directory(target_cluster)?;
+        let grandparent_cluster = child_entries
+            .iter()
+            .find(|e| e.name == "..")
+            .map(|e| {
+                if e.first_cluster == 0 {
+                    self.geom.root_cluster
+                } else {
+                    e.first_cluster
+                }
+            })
+            .ok_or(FsError::NotFound)?;
+        let gp_entries = self.scan_directory(grandparent_cluster)?;
+        let found = gp_entries
+            .iter()
+            .find(|e| (e.attr & ATTR_DIRECTORY) != 0 && e.first_cluster == target_cluster)
+            .ok_or(FsError::NotFound)?;
+        self.get_or_insert_inode_locked(st, grandparent_cluster, found)
+    }
+
+    fn require_dir_cluster_locked(
+        &self,
+        st: &Fat32State,
+        inode: &Arc<dyn Inode>,
+    ) -> Result<u32, FsError> {
+        if inode.fs_id() != self.fs_id {
+            return Err(FsError::CrossDev);
+        }
+        let meta = st.metas.get(&inode.ino()).ok_or(FsError::NotFound)?;
+        if !meta.is_dir {
+            return Err(FsError::NotDir);
+        }
+        if meta.unlinked {
+            return Err(FsError::NotFound);
+        }
+        if !self.geom.is_valid_cluster(meta.first_cluster) {
+            return Err(FsError::Io);
+        }
+        Ok(meta.first_cluster)
+    }
+
+    /// Check whether `ancestor_cluster` is an ancestor of `dir_cluster` (for rename cycle prevention).
+    fn is_ancestor_dir(
+        &self,
+        ancestor_cluster: u32,
+        mut cur_cluster: u32,
+    ) -> Result<bool, FsError> {
+        let max_depth = self.geom.data_clusters.min(4096);
+        for _ in 0..max_depth {
+            if cur_cluster == ancestor_cluster {
+                return Ok(true);
+            }
+            if cur_cluster == self.geom.root_cluster || cur_cluster == 0 {
+                return Ok(false);
+            }
+            let entries = self.scan_directory(cur_cluster)?;
+            let dotdot = entries.iter().find(|e| e.name == "..");
+            match dotdot {
+                Some(e) => {
+                    let parent = if e.first_cluster == 0 {
+                        self.geom.root_cluster
+                    } else {
+                        e.first_cluster
+                    };
+                    if parent == cur_cluster {
+                        return Ok(false);
+                    }
+                    cur_cluster = parent;
+                }
+                None => return Ok(false),
+            }
+        }
+        Err(FsError::Io)
+    }
+
+    /// Ensure a file's cluster chain has at least `needed_clusters` clusters.
+    /// Rolls back all newly allocated clusters if `ENOSPC`/`NoMem`/`Io` occurs midway.
+    fn ensure_file_clusters(
+        &self,
+        st: &mut Fat32State,
+        first_cluster: &mut u32,
+        needed_clusters: usize,
+    ) -> Result<Vec<u32>, FsError> {
+        let mut chain = self.collect_chain(*first_cluster)?;
+        if chain.len() >= needed_clusters {
+            return Ok(chain);
+        }
+        let extra = needed_clusters - chain.len();
+        chain.try_reserve(extra).map_err(|_| FsError::NoMem)?;
+        let orig_first = *first_cluster;
+        let prev_tail = chain.last().copied();
+        let mut first_new: Option<u32> = None;
+
+        for _ in 0..extra {
+            let new_c = match self.alloc_cluster(st, true) {
+                Ok(c) => c,
+                Err(e) => {
+                    if let Some(tail) = prev_tail {
+                        let _ = self.write_fat_entry(tail, FAT32_EOC_WRITE);
+                    } else {
+                        *first_cluster = orig_first;
+                    }
+                    if let Some(fn_c) = first_new {
+                        let _ = self.free_chain(st, fn_c);
+                    }
+                    return Err(e);
+                }
+            };
+            if let Some(&last) = chain.last() {
+                if let Err(e) = self.write_fat_entry(last, new_c) {
+                    let _ = self.free_chain(st, new_c);
+                    if let Some(tail) = prev_tail {
+                        let _ = self.write_fat_entry(tail, FAT32_EOC_WRITE);
+                    } else {
+                        *first_cluster = orig_first;
+                    }
+                    if let Some(fn_c) = first_new {
+                        let _ = self.free_chain(st, fn_c);
+                    }
+                    return Err(e);
+                }
+            } else {
+                *first_cluster = new_c;
+            }
+            if first_new.is_none() {
+                first_new = Some(new_c);
+            }
+            chain.push(new_c);
+        }
+        Ok(chain)
+    }
+
+    fn truncate_locked(&self, st: &mut Fat32State, ino: u64, new_len: u64) -> Result<(), FsError> {
+        if self.is_inherently_readonly() {
+            return Err(FsError::ReadOnly);
+        }
+        let new_size = u32::try_from(new_len).map_err(|_| FsError::Invalid)?;
+        let (is_dir, old_size, mut first_cluster) = {
+            let meta = st.metas.get(&ino).ok_or(FsError::NotFound)?;
+            (meta.is_dir, meta.size, meta.first_cluster)
+        };
+        if is_dir {
+            return Err(FsError::IsDir);
+        }
+
+        let cs = self.geom.cluster_size as u64;
+        let needed_clusters = if new_size == 0 {
+            0usize
+        } else {
+            (u64::from(new_size).div_ceil(cs)) as usize
+        };
+
+        if new_size < old_size {
+            let chain = self.collect_chain(first_cluster)?;
+            if needed_clusters == 0 {
+                if first_cluster != 0 {
+                    self.free_chain(st, first_cluster)?;
+                    first_cluster = 0;
+                }
+            } else if needed_clusters < chain.len() {
+                let new_last = chain[needed_clusters - 1];
+                let to_free = chain[needed_clusters];
+                self.write_fat_entry(new_last, FAT32_EOC_WRITE)?;
+                self.free_chain(st, to_free)?;
+            }
+            // Zero the tail of the new last cluster so future extension never leaks stale bytes.
+            if needed_clusters > 0 && needed_clusters <= chain.len() {
+                let tail_off = (new_size as usize) % self.geom.cluster_size;
+                if tail_off != 0 {
+                    let zero_len = self.geom.cluster_size - tail_off;
+                    let zeros = alloc_zero_vec(zero_len)?;
+                    let c_off = self.geom.cluster_byte_offset(chain[needed_clusters - 1])?;
+                    self.write_bytes(c_off + tail_off as u64, &zeros)?;
+                }
+            }
+        } else if new_size > old_size {
+            let chain = self.ensure_file_clusters(st, &mut first_cluster, needed_clusters)?;
+            // Zero the gap inside the previous last cluster if old_size was mid-cluster.
+            if old_size > 0 {
+                let old_tail = (old_size as usize) % self.geom.cluster_size;
+                if old_tail != 0 {
+                    let old_ci = ((old_size as usize) - 1) / self.geom.cluster_size;
+                    if let Some(&c) = chain.get(old_ci) {
+                        let gap_end =
+                            if ((new_size as usize) - 1) / self.geom.cluster_size == old_ci {
+                                (new_size as usize) - old_ci * self.geom.cluster_size
+                            } else {
+                                self.geom.cluster_size
+                            };
+                        if gap_end > old_tail {
+                            let zeros = alloc_zero_vec(gap_end - old_tail)?;
+                            let c_off = self.geom.cluster_byte_offset(c)?;
+                            self.write_bytes(c_off + old_tail as u64, &zeros)?;
+                        }
+                    }
+                }
+            }
+        }
+
+        let now = TimeSpec::realtime_now();
+        let meta_clone = {
+            let meta = st.metas.get_mut(&ino).ok_or(FsError::NotFound)?;
+            meta.first_cluster = first_cluster;
+            meta.size = new_size;
+            meta.mtime = now;
+            meta.ctime = now;
+            meta.clone()
+        };
+        self.write_back_dir_entry(&meta_clone)?;
+        Ok(())
+    }
+
+    fn write_at_locked(
+        &self,
+        st: &mut Fat32State,
+        ino: u64,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<usize, FsError> {
+        if self.is_inherently_readonly() {
+            return Err(FsError::ReadOnly);
+        }
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let end_u64 = offset
+            .checked_add(data.len() as u64)
+            .ok_or(FsError::Invalid)?;
+        let end_u32 = u32::try_from(end_u64).map_err(|_| FsError::Invalid)?;
+
+        let (is_dir, old_size, mut first_cluster) = {
+            let meta = st.metas.get(&ino).ok_or(FsError::NotFound)?;
+            (meta.is_dir, meta.size, meta.first_cluster)
+        };
+        if is_dir {
+            return Err(FsError::IsDir);
+        }
+
+        let cs = self.geom.cluster_size;
+        let needed_clusters = (end_u64.div_ceil(cs as u64)) as usize;
+        let chain = self.ensure_file_clusters(st, &mut first_cluster, needed_clusters)?;
+
+        // If writing past old_size, zero any gap within the old last cluster.
+        if offset > u64::from(old_size) && old_size > 0 {
+            let old_tail = (old_size as usize) % cs;
+            if old_tail != 0 {
+                let old_ci = ((old_size as usize) - 1) / cs;
+                if let Some(&c) = chain.get(old_ci) {
+                    let write_start_ci = (offset as usize) / cs;
+                    let gap_end = if write_start_ci == old_ci {
+                        (offset as usize) % cs
+                    } else {
+                        cs
+                    };
+                    if gap_end > old_tail {
+                        let zeros = alloc_zero_vec(gap_end - old_tail)?;
+                        let c_off = self.geom.cluster_byte_offset(c)?;
+                        self.write_bytes(c_off + old_tail as u64, &zeros)?;
+                    }
+                }
+            }
+        }
+
+        let mut written = 0usize;
+        let mut cur_off = offset as usize;
+        while written < data.len() {
+            let ci = cur_off / cs;
+            let in_c = cur_off % cs;
+            let take = (data.len() - written).min(cs - in_c);
+            let cluster = *chain.get(ci).ok_or(FsError::Io)?;
+            let disk_off = self.geom.cluster_byte_offset(cluster)? + in_c as u64;
+            self.write_bytes(disk_off, &data[written..written + take])?;
+            written += take;
+            cur_off += take;
+        }
+
+        let now = TimeSpec::realtime_now();
+        let meta_clone = {
+            let meta = st.metas.get_mut(&ino).ok_or(FsError::NotFound)?;
+            meta.first_cluster = first_cluster;
+            if end_u32 > meta.size {
+                meta.size = end_u32;
+            }
+            meta.mtime = now;
+            meta.ctime = now;
+            meta.clone()
+        };
+        self.write_back_dir_entry(&meta_clone)?;
+        Ok(written)
+    }
+}
+
+impl FileSystem for Fat32Fs {
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn fs_type(&self) -> &'static str {
+        "vfat"
+    }
+
+    fn is_inherently_readonly(&self) -> bool {
+        self.opts.readonly || self.dev.is_read_only()
+    }
+
+    fn is_loop_backed(&self) -> bool {
+        self.dev.dev_major() == block::LOOP_DEV_MAJOR
+            || self.dev.dev_major() == block::BLOCK_EXT_MAJOR
+                && self
+                    .dev
+                    .parent_name()
+                    .is_some_and(|p| p.starts_with("loop"))
+    }
+
+    fn root_inode(&self) -> Arc<dyn Inode> {
+        self.root_inode
+            .lock()
+            .as_ref()
+            .expect("fat32: root inode missing")
+            .clone()
+    }
+
+    fn lookup(&self, parent: &Arc<dyn Inode>, name: &str) -> Result<Arc<dyn Inode>, FsError> {
+        if name.is_empty() {
+            return Err(FsError::NotFound);
+        }
+        let mut st = self.state.lock();
+        let dir_cluster = self.require_dir_cluster_locked(&st, parent)?;
+
+        if name == "." {
+            return Ok(parent.clone());
+        }
+        if name == ".." {
+            if parent.ino() == ROOT_INO {
+                return Ok(parent.clone());
+            }
+            let entries = self.scan_directory(dir_cluster)?;
+            let parent_cluster = entries
+                .iter()
+                .find(|e| e.name == "..")
+                .map(|e| {
+                    if e.first_cluster == 0 {
+                        self.geom.root_cluster
+                    } else {
+                        e.first_cluster
+                    }
+                })
+                .unwrap_or(self.geom.root_cluster);
+            if parent_cluster == self.geom.root_cluster {
+                return Ok(self.root_inode());
+            }
+            let parent_inode = self.resolve_dir_inode_by_cluster_locked(&mut st, parent_cluster)?;
+            return Ok(parent_inode);
+        }
+
+        let entries = self.scan_directory(dir_cluster)?;
+        let entry = entries
+            .iter()
+            .find(|e| fat_name_eq(&e.name, name))
+            .ok_or(FsError::NotFound)?;
+        let inode = self.get_or_insert_inode_locked(&mut st, dir_cluster, entry)?;
+        Ok(inode)
+    }
+
+    fn directory_parent(&self, dir: &Arc<dyn Inode>) -> Result<Option<DirectoryParent>, FsError> {
+        if dir.fs_id() != self.fs_id {
+            return Err(FsError::CrossDev);
+        }
+        if dir.ino() == ROOT_INO {
+            return Ok(None);
+        }
+        let mut st = self.state.lock();
+        let meta = st.metas.get(&dir.ino()).ok_or(FsError::NotFound)?.clone();
+        if !meta.is_dir {
+            return Err(FsError::NotDir);
+        }
+        if meta.is_root {
+            return Ok(None);
+        }
+        let parent_inode =
+            self.resolve_dir_inode_by_cluster_locked(&mut st, meta.parent_cluster)?;
+        if meta.unlinked {
+            return Ok(Some(DirectoryParent {
+                inode: parent_inode,
+                name: String::new(),
+                attached: false,
+            }));
+        }
+        let parent_entries = self.scan_directory(meta.parent_cluster)?;
+        if let Some(entry) = parent_entries
+            .iter()
+            .find(|e| e.short_slot == meta.short_slot && e.first_cluster == meta.first_cluster)
+            .or_else(|| {
+                parent_entries.iter().find(|e| {
+                    (e.attr & ATTR_DIRECTORY) != 0 && e.first_cluster == meta.first_cluster
+                })
+            })
+        {
+            return Ok(Some(DirectoryParent {
+                inode: parent_inode,
+                name: try_clone_str(&entry.name)?,
+                attached: true,
+            }));
+        }
+        Ok(Some(DirectoryParent {
+            inode: parent_inode,
+            name: String::new(),
+            attached: false,
+        }))
+    }
+
+    fn create(
+        &self,
+        parent: &Arc<dyn Inode>,
+        name: &str,
+        mode: FileMode,
+        _context: &MutationContext<'_>,
+    ) -> Result<Arc<dyn Inode>, FsError> {
+        if self.is_inherently_readonly() {
+            return Err(FsError::ReadOnly);
+        }
+        validate_fat_filename(name)?;
+        match mode.file_type {
+            FileType::Regular | FileType::Directory => {}
+            _ => return Err(FsError::NotSupported),
+        }
+
+        let mut st = self.state.lock();
+        let dir_cluster = self.require_dir_cluster_locked(&st, parent)?;
+        let existing = self.scan_directory(dir_cluster)?;
+        if existing.iter().any(|e| fat_name_eq(&e.name, name)) {
+            return Err(FsError::Exists);
+        }
+
+        let now = TimeSpec::realtime_now();
+        let is_dir = mode.file_type == FileType::Directory;
+        let mut attr = if is_dir { ATTR_DIRECTORY } else { ATTR_ARCHIVE };
+        if !is_dir && (mode.perm & 0o222) == 0 {
+            attr |= ATTR_READ_ONLY;
+        }
+
+        let first_cluster = if is_dir {
+            let c = self.alloc_cluster(&mut st, true)?;
+            // Populate '.' and '..' entries in the new directory cluster.
+            let dot_name = *b".          ";
+            let dotdot_name = *b"..         ";
+            let parent_dotdot_cluster = if dir_cluster == self.geom.root_cluster {
+                0
+            } else {
+                dir_cluster
+            };
+            let dot_slot = encode_short_slot(&dot_name, ATTR_DIRECTORY, 0, c, 0, now, now, now);
+            let dotdot_slot = encode_short_slot(
+                &dotdot_name,
+                ATTR_DIRECTORY,
+                0,
+                parent_dotdot_cluster,
+                0,
+                now,
+                now,
+                now,
+            );
+            let c_off = self.geom.cluster_byte_offset(c)?;
+            if let Err(e) = self
+                .write_bytes(c_off, &dot_slot)
+                .and_then(|_| self.write_bytes(c_off + 32, &dotdot_slot))
+            {
+                let _ = self.free_chain(&mut st, c);
+                return Err(e);
+            }
+            c
+        } else {
+            0
+        };
+
+        let slots = match build_dir_entry_slots(
+            name,
+            attr,
+            first_cluster,
+            0,
+            now,
+            now,
+            now,
+            &existing,
+            &[],
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                if first_cluster != 0 {
+                    let _ = self.free_chain(&mut st, first_cluster);
+                }
+                return Err(e);
+            }
+        };
+
+        let (first_slot, short_slot) = match self.insert_dir_slots(&mut st, dir_cluster, &slots) {
+            Ok(pos) => pos,
+            Err(e) => {
+                if first_cluster != 0 {
+                    let _ = self.free_chain(&mut st, first_cluster);
+                }
+                return Err(e);
+            }
+        };
+
+        let mut short_name = [b' '; 11];
+        if let Some(last) = slots.last() {
+            short_name.copy_from_slice(&last[..11]);
+        }
+        let parsed = ParsedDirEntry {
+            name: try_clone_str(name)?,
+            short_name,
+            attr,
+            first_cluster,
+            size: 0,
+            first_slot,
+            short_slot,
+            atime: now,
+            mtime: now,
+            ctime: now,
+        };
+        let inode = self.get_or_insert_inode_locked(&mut st, dir_cluster, &parsed)?;
+        Ok(inode)
+    }
+
+    fn unlink(
+        &self,
+        parent: &Arc<dyn Inode>,
+        name: &str,
+        expected_ino: u64,
+        must_be_dir: Option<bool>,
+        _context: &MutationContext<'_>,
+    ) -> Result<(), FsError> {
+        if self.is_inherently_readonly() {
+            return Err(FsError::ReadOnly);
+        }
+        if name.is_empty() || name == "." || name == ".." {
+            return Err(FsError::Invalid);
+        }
+
+        let mut st = self.state.lock();
+        let dir_cluster = self.require_dir_cluster_locked(&st, parent)?;
+        let entries = self.scan_directory(dir_cluster)?;
+        let entry = entries
+            .iter()
+            .find(|e| fat_name_eq(&e.name, name))
+            .ok_or(FsError::NotFound)?;
+
+        let loc = DirEntryLoc {
+            parent_cluster: dir_cluster,
+            short_slot: entry.short_slot,
+        };
+        let live_ino = st
+            .loc_to_ino
+            .get(&loc)
+            .copied()
+            .unwrap_or_else(|| make_slot_ino(dir_cluster, entry.short_slot));
+        if live_ino != expected_ino {
+            return Err(FsError::NotFound);
+        }
+
+        let is_dir = (entry.attr & ATTR_DIRECTORY) != 0;
+        match must_be_dir {
+            Some(true) if !is_dir => return Err(FsError::NotDir),
+            Some(false) if is_dir => return Err(FsError::IsDir),
+            _ => {}
+        }
+
+        if is_dir && entry.first_cluster != 0 {
+            let children = self.scan_directory(entry.first_cluster)?;
+            if children.iter().any(|c| c.name != "." && c.name != "..") {
+                return Err(FsError::NotEmpty);
+            }
+        }
+
+        self.mark_slots_deleted(dir_cluster, entry.first_slot, entry.short_slot)?;
+        st.loc_to_ino.remove(&loc);
+        if is_dir && entry.first_cluster != 0 {
+            st.dir_info.remove(&entry.first_cluster);
+        }
+
+        // If an Arc<Fat32Inode> is still open, defer freeing its cluster chain
+        // until the last handle drops (POSIX open-then-unlink semantics).
+        let still_live = st.inodes.get(&live_ino).and_then(|w| w.upgrade()).is_some();
+        if still_live {
+            if let Some(meta) = st.metas.get_mut(&live_ino) {
+                meta.unlinked = true;
+            }
+        } else {
+            st.inodes.remove(&live_ino);
+            let cluster_to_free = st
+                .metas
+                .remove(&live_ino)
+                .map(|m| m.first_cluster)
+                .unwrap_or(entry.first_cluster);
+            if cluster_to_free != 0 {
+                self.free_chain(&mut st, cluster_to_free)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn rename(
+        &self,
+        old_parent: &Arc<dyn Inode>,
+        old_name: &str,
+        new_parent: &Arc<dyn Inode>,
+        new_name: &str,
+        noreplace: bool,
+        expected_src_ino: u64,
+        expected_dest_ino: Option<u64>,
+        _context: &MutationContext<'_>,
+    ) -> Result<(), FsError> {
+        if self.is_inherently_readonly() {
+            return Err(FsError::ReadOnly);
+        }
+        if old_name.is_empty() || old_name == "." || old_name == ".." {
+            return Err(FsError::Invalid);
+        }
+        validate_fat_filename(new_name)?;
+
+        let mut st = self.state.lock();
+        let old_dir_cluster = self.require_dir_cluster_locked(&st, old_parent)?;
+        let new_dir_cluster = self.require_dir_cluster_locked(&st, new_parent)?;
+
+        let old_entries = self.scan_directory(old_dir_cluster)?;
+        let src_idx = old_entries
+            .iter()
+            .position(|e| fat_name_eq(&e.name, old_name))
+            .ok_or(FsError::NotFound)?;
+        let src_first_slot = old_entries[src_idx].first_slot;
+        let src_short_slot = old_entries[src_idx].short_slot;
+        let src_attr = old_entries[src_idx].attr;
+        let src_first_cluster = old_entries[src_idx].first_cluster;
+        let src_size = old_entries[src_idx].size;
+        let src_atime = old_entries[src_idx].atime;
+        let src_mtime = old_entries[src_idx].mtime;
+        let src_ctime = old_entries[src_idx].ctime;
+        let src_exact_same_name = old_entries[src_idx].name == new_name;
+
+        let src_loc = DirEntryLoc {
+            parent_cluster: old_dir_cluster,
+            short_slot: src_short_slot,
+        };
+        let src_ino = st
+            .loc_to_ino
+            .get(&src_loc)
+            .copied()
+            .unwrap_or_else(|| make_slot_ino(old_dir_cluster, src_short_slot));
+        if src_ino != expected_src_ino {
+            return Err(FsError::NotFound);
+        }
+
+        let same_dir = old_dir_cluster == new_dir_cluster;
+        let new_entries_owned = if same_dir {
+            None
+        } else {
+            Some(self.scan_directory(new_dir_cluster)?)
+        };
+        let new_entries: &[ParsedDirEntry] = new_entries_owned
+            .as_deref()
+            .unwrap_or(old_entries.as_slice());
+        let dst_info = new_entries
+            .iter()
+            .find(|e| fat_name_eq(&e.name, new_name))
+            .map(|e| (e.first_slot, e.short_slot, e.attr, e.first_cluster));
+
+        // Revalidate expected destination inode.
+        match (dst_info, expected_dest_ino) {
+            (Some((_, dst_short_slot, _, _)), Some(exp)) => {
+                let dst_loc = DirEntryLoc {
+                    parent_cluster: new_dir_cluster,
+                    short_slot: dst_short_slot,
+                };
+                let actual = st
+                    .loc_to_ino
+                    .get(&dst_loc)
+                    .copied()
+                    .unwrap_or_else(|| make_slot_ino(new_dir_cluster, dst_short_slot));
+                if actual != exp {
+                    return Err(FsError::NotFound);
+                }
+            }
+            (Some(_), None) => {
+                return Err(FsError::Exists);
+            }
+            (None, Some(_)) => return Err(FsError::NotFound),
+            (None, None) => {}
+        }
+
+        // Case-only or identical rename in the same directory.
+        if same_dir && fat_name_eq(old_name, new_name) {
+            if noreplace {
+                return Err(FsError::Exists);
+            }
+            if src_exact_same_name {
+                return Ok(());
+            }
+        }
+
+        if dst_info.is_some() && noreplace {
+            return Err(FsError::Exists);
+        }
+
+        let src_is_dir = (src_attr & ATTR_DIRECTORY) != 0;
+
+        // Prevent moving a directory into its own subtree.
+        if src_is_dir && !same_dir && src_first_cluster != 0 {
+            if self.is_ancestor_dir(src_first_cluster, new_dir_cluster)? {
+                return Err(FsError::Invalid);
+            }
+        }
+
+        // Validate destination replacement compatibility BEFORE mutating disk.
+        let mut replacing_dst: Option<(usize, usize, u32, u64, bool)> = None;
+        if let Some((dst_first_slot, dst_short_slot, dst_attr, dst_first_cluster)) = dst_info {
+            let dst_loc = DirEntryLoc {
+                parent_cluster: new_dir_cluster,
+                short_slot: dst_short_slot,
+            };
+            let dst_ino = st
+                .loc_to_ino
+                .get(&dst_loc)
+                .copied()
+                .unwrap_or_else(|| make_slot_ino(new_dir_cluster, dst_short_slot));
+            if dst_ino != src_ino {
+                let dst_is_dir = (dst_attr & ATTR_DIRECTORY) != 0;
+                if src_is_dir && !dst_is_dir {
+                    return Err(FsError::NotDir);
+                }
+                if !src_is_dir && dst_is_dir {
+                    return Err(FsError::IsDir);
+                }
+                if dst_is_dir && dst_first_cluster != 0 {
+                    let children = self.scan_directory(dst_first_cluster)?;
+                    if children.iter().any(|c| c.name != "." && c.name != "..") {
+                        return Err(FsError::NotEmpty);
+                    }
+                }
+                replacing_dst = Some((
+                    dst_first_slot,
+                    dst_short_slot,
+                    dst_first_cluster,
+                    dst_ino,
+                    dst_is_dir,
+                ));
+            }
+        }
+
+        // Pull most up-to-date cluster/size from live metadata if cached.
+        let (cur_cluster, cur_size, cur_attr, ctime, mtime, atime) =
+            if let Some(meta) = st.metas.get(&src_ino) {
+                (
+                    meta.first_cluster,
+                    meta.size,
+                    meta.attr,
+                    meta.ctime,
+                    meta.mtime,
+                    meta.atime,
+                )
+            } else {
+                (
+                    src_first_cluster,
+                    src_size,
+                    src_attr,
+                    src_ctime,
+                    src_mtime,
+                    src_atime,
+                )
+            };
+
+        // Ignore slots belonging to entries we are about to remove in `new_dir_cluster`
+        // when checking 8.3 short-name collisions.
+        let mut ignore_slots = [usize::MAX; 2];
+        let mut ignore_len = 0usize;
+        if same_dir {
+            ignore_slots[ignore_len] = src_short_slot;
+            ignore_len += 1;
+        }
+        if let Some((_, dst_short_slot, _, _, _)) = replacing_dst {
+            ignore_slots[ignore_len] = dst_short_slot;
+            ignore_len += 1;
+        }
+
+        // Insert the new destination entry FIRST so an ENOSPC/NoMem/Io failure
+        // leaves BOTH the source and any existing destination completely intact.
+        let slots = build_dir_entry_slots(
+            new_name,
+            cur_attr,
+            cur_cluster,
+            cur_size,
+            ctime,
+            mtime,
+            atime,
+            new_entries,
+            &ignore_slots[..ignore_len],
+        )?;
+        let (new_first_slot, new_short_slot) =
+            self.insert_dir_slots(&mut st, new_dir_cluster, &slots)?;
+
+        // Delete the old source directory entry now that the destination exists.
+        // On I/O failure, roll back the newly inserted destination slots.
+        if let Err(e) = self.mark_slots_deleted(old_dir_cluster, src_first_slot, src_short_slot) {
+            let _ = self.mark_slots_deleted(new_dir_cluster, new_first_slot, new_short_slot);
+            return Err(e);
+        }
+
+        // Now remove the replaced destination entry (if any) and free/defer its clusters.
+        if let Some((dst_first_slot, dst_short_slot, dst_first_cluster, dst_ino, dst_is_dir)) =
+            replacing_dst
+        {
+            let _ = self.mark_slots_deleted(new_dir_cluster, dst_first_slot, dst_short_slot);
+            st.loc_to_ino.remove(&DirEntryLoc {
+                parent_cluster: new_dir_cluster,
+                short_slot: dst_short_slot,
+            });
+            if dst_is_dir && dst_first_cluster != 0 {
+                st.dir_info.remove(&dst_first_cluster);
+            }
+            let dst_live = st.inodes.get(&dst_ino).and_then(|w| w.upgrade()).is_some();
+            if dst_live {
+                if let Some(meta) = st.metas.get_mut(&dst_ino) {
+                    meta.unlinked = true;
+                }
+            } else {
+                st.inodes.remove(&dst_ino);
+                let to_free = st
+                    .metas
+                    .remove(&dst_ino)
+                    .map(|m| m.first_cluster)
+                    .unwrap_or(dst_first_cluster);
+                if to_free != 0 {
+                    let _ = self.free_chain(&mut st, to_free);
+                }
+            }
+        }
+
+        // Update `..` entry when moving a directory across parents.
+        if src_is_dir && !same_dir && cur_cluster != 0 {
+            let child_chain = self.collect_chain(cur_cluster)?;
+            if !child_chain.is_empty() {
+                let mut dotdot = self.read_dir_slot(&child_chain, 1)?;
+                if &dotdot[..11] == b"..         " {
+                    let parent_clus = if new_dir_cluster == self.geom.root_cluster {
+                        0
+                    } else {
+                        new_dir_cluster
+                    };
+                    write_u16_le(&mut dotdot, 20, ((parent_clus >> 16) & 0x0FFF) as u16);
+                    write_u16_le(&mut dotdot, 26, (parent_clus & 0xFFFF) as u16);
+                    self.write_dir_slot(&child_chain, 1, &dotdot)?;
+                }
+            }
+        }
+
+        // Update in-memory inode location & directory parent mapping so open
+        // handles and `..` / `getcwd` track the moved slot.
+        st.loc_to_ino.remove(&src_loc);
+        let new_loc = DirEntryLoc {
+            parent_cluster: new_dir_cluster,
+            short_slot: new_short_slot,
+        };
+        if let Some(meta) = st.metas.get_mut(&src_ino) {
+            meta.parent_cluster = new_dir_cluster;
+            meta.first_slot = new_first_slot;
+            meta.short_slot = new_short_slot;
+            st.loc_to_ino
+                .try_insert(new_loc, src_ino)
+                .map_err(|_| FsError::NoMem)?;
+        }
+        if src_is_dir && cur_cluster != 0 {
+            let _ = st.dir_info.try_insert(
+                cur_cluster,
+                DirParentInfo {
+                    parent_cluster: new_dir_cluster,
+                    first_slot: new_first_slot,
+                    short_slot: new_short_slot,
+                    ino: src_ino,
+                    attr: cur_attr,
+                    atime,
+                    mtime,
+                    ctime,
+                },
+            );
+        }
+
+        Ok(())
+    }
+
+    fn statfs(&self) -> Result<FsStat, FsError> {
+        let mut st = self.state.lock();
+        let free = self.count_free_clusters(&mut st)?;
+        let fsid_lo = (self.fs_id & 0xFFFF_FFFF) as i32;
+        let fsid_hi = ((self.fs_id >> 32) & 0xFFFF_FFFF) as i32;
+        Ok(FsStat {
+            f_type: MSDOS_SUPER_MAGIC,
+            f_bsize: self.geom.cluster_size as i64,
+            f_blocks: u64::from(self.geom.data_clusters),
+            f_bfree: u64::from(free),
+            f_bavail: u64::from(free),
+            f_files: 0,
+            f_ffree: 0,
+            f_fsid: [fsid_lo, fsid_hi],
+            f_namelen: MAX_LFN_CHARS as i64,
+            f_frsize: self.geom.cluster_size as i64,
+            f_flags: if self.opts.readonly { 1 } else { 0 },
+        })
+    }
+
+    fn sync(&self) -> Result<(), FsError> {
+        let mut st = self.state.lock();
+        self.flush_fsinfo_locked(&mut st)?;
+        drop(st);
+        if self.opts.readonly || self.dev.is_read_only() {
+            return Ok(());
+        }
+        match self.dev.durability() {
+            DurabilityGuarantee::WriteThrough => Ok(()),
+            DurabilityGuarantee::FlushBarrier => self.dev.flush().map_err(map_block_error),
+            DurabilityGuarantee::Unsupported => Err(FsError::NotSupported),
+        }
+    }
+
+    fn shutdown_sync(&self) -> Result<(), FsError> {
+        let mut st = self.state.lock();
+        let _ = self.flush_fsinfo_locked(&mut st);
+        drop(st);
+        if !self.opts.readonly && !self.dev.is_read_only() {
+            let _ = self.dev.flush();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Fat32Inode {
+    fn drop(&mut self) {
+        if self.ino == ROOT_INO {
+            return;
+        }
+        if let Some(fs) = self.fs.upgrade() {
+            let mut st = fs.state.lock();
+            // Only remove if the cache still points to a dead Weak (i.e. not replaced).
+            let dead = st
+                .inodes
+                .get(&self.ino)
+                .map(|w| w.strong_count() == 0)
+                .unwrap_or(true);
+            if dead {
+                st.inodes.remove(&self.ino);
+                if let Some(meta) = st.metas.remove(&self.ino) {
+                    if meta.unlinked {
+                        if meta.first_cluster != 0 {
+                            let _ = fs.free_chain(&mut st, meta.first_cluster);
+                        }
+                    } else {
+                        let loc = DirEntryLoc {
+                            parent_cluster: meta.parent_cluster,
+                            short_slot: meta.short_slot,
+                        };
+                        if st.loc_to_ino.get(&loc).copied() == Some(self.ino) {
+                            st.loc_to_ino.remove(&loc);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Inode for Fat32Inode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn is_dir(&self) -> bool {
+        self.is_dir
+    }
+
+    fn is_file(&self) -> bool {
+        !self.is_dir
+    }
+
+    fn is_fsync_eligible(&self) -> bool {
+        true
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        let fs = self.fs.upgrade().ok_or(FsError::Io)?;
+        let st = fs.state.lock();
+        let meta = st.metas.get(&self.ino).ok_or(FsError::NotFound)?;
+
+        let mode = if meta.is_dir {
+            FileMode::directory(0o777 & !fs.opts.dmask)
+        } else {
+            let mut perm = 0o777 & !fs.opts.fmask;
+            if (meta.attr & ATTR_READ_ONLY) != 0 {
+                perm &= !0o222;
+            }
+            FileMode::regular(perm)
+        };
+
+        let size = if meta.is_dir {
+            fs.geom.cluster_size as u64
+        } else {
+            u64::from(meta.size)
+        };
+        let blocks = size.div_ceil(512);
+
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode,
+            nlink: if meta.unlinked {
+                0
+            } else if meta.is_dir {
+                2
+            } else {
+                1
+            },
+            uid: fs.opts.uid,
+            gid: fs.opts.gid,
+            rdev: 0,
+            size,
+            blksize: fs.geom.cluster_size as u32,
+            blocks,
+            atime: meta.atime,
+            mtime: meta.mtime,
+            ctime: meta.ctime,
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let seekable = !self.is_dir;
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, seekable))
+    }
+
+    fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
+        if !self.is_dir {
+            return Err(FsError::NotDir);
+        }
+        let fs = self.fs.upgrade().ok_or(FsError::Io)?;
+        let st = fs.state.lock();
+        let meta = st.metas.get(&self.ino).ok_or(FsError::NotFound)?;
+        if meta.unlinked {
+            return Ok(None);
+        }
+        let dir_cluster = meta.first_cluster;
+
+        // Synthesize '.' and '..' at offsets 0 and 1 so root and subdirectories
+        // behave consistently with POSIX/Linux `vfat`.
+        if offset == 0 {
+            return Ok(Some((
+                1,
+                DirEntry {
+                    name: try_dirent_name(".")?,
+                    ino: self.ino,
+                    file_type: FileType::Directory,
+                },
+            )));
+        }
+        if offset == 1 {
+            let parent_ino = if self.ino == ROOT_INO || meta.parent_cluster == fs.geom.root_cluster
+            {
+                ROOT_INO
+            } else if let Some(info) = st.dir_info.get(&meta.parent_cluster) {
+                info.ino
+            } else {
+                st.metas
+                    .iter()
+                    .find(|(_, m)| {
+                        m.is_dir && !m.unlinked && m.first_cluster == meta.parent_cluster
+                    })
+                    .map(|(&ino, _)| ino)
+                    .unwrap_or(ROOT_INO)
+            };
+            return Ok(Some((
+                2,
+                DirEntry {
+                    name: try_dirent_name("..")?,
+                    ino: parent_ino,
+                    file_type: FileType::Directory,
+                },
+            )));
+        }
+
+        // Cursor for real entries is `short_slot + 2` so deleting earlier entries
+        // mid-iteration never skips subsequent entries.
+        let min_slot = offset - 2;
+        let entries = fs.scan_directory(dir_cluster)?;
+        for entry in entries.iter() {
+            if entry.name == "." || entry.name == ".." {
+                continue;
+            }
+            if entry.short_slot >= min_slot {
+                let loc = DirEntryLoc {
+                    parent_cluster: dir_cluster,
+                    short_slot: entry.short_slot,
+                };
+                let ino = st
+                    .loc_to_ino
+                    .get(&loc)
+                    .copied()
+                    .unwrap_or_else(|| make_slot_ino(dir_cluster, entry.short_slot));
+                let file_type = if (entry.attr & ATTR_DIRECTORY) != 0 {
+                    FileType::Directory
+                } else {
+                    FileType::Regular
+                };
+                let name = try_dirent_name(&entry.name)?;
+                let next_offset = entry.short_slot.checked_add(3).ok_or(FsError::Invalid)?;
+                return Ok(Some((
+                    next_offset,
+                    DirEntry {
+                        name,
+                        ino,
+                        file_type,
+                    },
+                )));
+            }
+        }
+        Ok(None)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        if self.is_dir {
+            return Err(FsError::IsDir);
+        }
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let fs = self.fs.upgrade().ok_or(FsError::Io)?;
+        let st = fs.state.lock();
+        let meta = st.metas.get(&self.ino).ok_or(FsError::NotFound)?;
+        let file_size = u64::from(meta.size);
+        if offset >= file_size {
+            return Ok(0);
+        }
+        let to_read = (buf.len() as u64).min(file_size - offset) as usize;
+        if to_read == 0 || meta.first_cluster == 0 {
+            return Ok(0);
+        }
+
+        let cs = fs.geom.cluster_size;
+        let end_u64 = offset.checked_add(to_read as u64).ok_or(FsError::Io)?;
+        let needed_clusters = (end_u64.div_ceil(cs as u64)) as usize;
+        let chain = fs.collect_chain_bounded(meta.first_cluster, Some(needed_clusters))?;
+        let mut read = 0usize;
+        let mut cur_off = offset as usize;
+        while read < to_read {
+            let ci = cur_off / cs;
+            let in_c = cur_off % cs;
+            let take = (to_read - read).min(cs - in_c);
+            let cluster = *chain.get(ci).ok_or(FsError::Io)?;
+            let disk_off = fs.geom.cluster_byte_offset(cluster)? + in_c as u64;
+            fs.read_bytes(disk_off, &mut buf[read..read + take])?;
+            read += take;
+            cur_off += take;
+        }
+        Ok(read)
+    }
+
+    fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        if self.is_dir {
+            return Err(FsError::IsDir);
+        }
+        let fs = self.fs.upgrade().ok_or(FsError::Io)?;
+        let mut st = fs.state.lock();
+        fs.write_at_locked(&mut st, self.ino, offset, data)
+    }
+
+    fn append_write(&self, data: &[u8]) -> Result<(usize, u64), FsError> {
+        if self.is_dir {
+            return Err(FsError::IsDir);
+        }
+        let fs = self.fs.upgrade().ok_or(FsError::Io)?;
+        let mut st = fs.state.lock();
+        let start = u64::from(st.metas.get(&self.ino).ok_or(FsError::NotFound)?.size);
+        let written = fs.write_at_locked(&mut st, self.ino, start, data)?;
+        Ok((written, start + written as u64))
+    }
+
+    fn truncate(&self, len: u64) -> Result<(), FsError> {
+        let fs = self.fs.upgrade().ok_or(FsError::Io)?;
+        let mut st = fs.state.lock();
+        fs.truncate_locked(&mut st, self.ino, len)
+    }
+
+    fn setattr(&self, attr: &SetAttr, _context: &MutationContext<'_>) -> Result<(), FsError> {
+        let fs = self.fs.upgrade().ok_or(FsError::Io)?;
+        if fs.opts.readonly || fs.dev.is_read_only() {
+            return Err(FsError::ReadOnly);
+        }
+        let mut st = fs.state.lock();
+        let mut updated = st.metas.get(&self.ino).ok_or(FsError::NotFound)?.clone();
+        if let Some(mode) = attr.mode {
+            if !updated.is_dir {
+                if (mode & 0o222) == 0 {
+                    updated.attr |= ATTR_READ_ONLY;
+                } else {
+                    updated.attr &= !ATTR_READ_ONLY;
+                }
+            }
+        }
+        if let Some(atime) = attr.atime {
+            updated.atime = atime;
+        }
+        if let Some(mtime) = attr.mtime {
+            updated.mtime = mtime;
+        }
+        updated.ctime = TimeSpec::realtime_now();
+        fs.write_back_dir_entry(&updated)?;
+        if updated.is_dir && updated.first_cluster != 0 {
+            if let Some(info) = st.dir_info.get_mut(&updated.first_cluster) {
+                info.attr = updated.attr;
+                info.atime = updated.atime;
+                info.mtime = updated.mtime;
+                info.ctime = updated.ctime;
+            }
+        }
+        if let Some(meta) = st.metas.get_mut(&self.ino) {
+            *meta = updated;
+        }
+        Ok(())
+    }
+
+    fn flush_buffered(&self) -> Result<(), FsError> {
+        let fs = self.fs.upgrade().ok_or(FsError::Io)?;
+        fs.sync()
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// Format an in-memory or block-device byte buffer as a valid FAT32 volume.
+/// Exposed for tests and image creation helpers.
+#[cfg(test)]
+pub(crate) fn format_fat32_buffer(total_sectors: u32, sectors_per_cluster: u8) -> Vec<u8> {
+    let bps: usize = 512;
+    let reserved: u16 = 32;
+    let num_fats: u8 = 2;
+    let spc = u32::from(sectors_per_cluster);
+    // Compute FAT size large enough for all data clusters.
+    let approx_clusters = (total_sectors - u32::from(reserved)) / spc;
+    let fat_size_32 = ((approx_clusters + 2) * 4).div_ceil(bps as u32).max(1);
+    let first_data = u32::from(reserved) + u32::from(num_fats) * fat_size_32;
+    let data_clusters = (total_sectors - first_data) / spc;
+
+    let mut img = alloc::vec![0u8; (total_sectors as usize) * bps];
+
+    // Boot sector (BPB)
+    img[0] = 0xEB;
+    img[1] = 0x58;
+    img[2] = 0x90;
+    img[3..11].copy_from_slice(b"NILIXFAT");
+    write_u16_le(&mut img, 11, bps as u16);
+    img[13] = sectors_per_cluster;
+    write_u16_le(&mut img, 14, reserved);
+    img[16] = num_fats;
+    write_u16_le(&mut img, 17, 0); // root_entry_count == 0
+    write_u16_le(&mut img, 19, 0); // total_sectors_16 == 0
+    img[21] = 0xF8; // media descriptor
+    write_u16_le(&mut img, 22, 0); // fat_size_16 == 0
+    write_u32_le(&mut img, 32, total_sectors);
+    write_u32_le(&mut img, 36, fat_size_32);
+    write_u16_le(&mut img, 42, 0); // fs_version
+    write_u32_le(&mut img, 44, 2); // root_cluster = 2
+    write_u16_le(&mut img, 48, 1); // fs_info_sector = 1
+    write_u16_le(&mut img, 50, 6); // backup boot sector
+    img[66] = 0x29;
+    img[82..90].copy_from_slice(b"FAT32   ");
+    img[510] = 0x55;
+    img[511] = 0xAA;
+
+    // FSInfo sector at sector 1
+    let fi_off = bps;
+    write_u32_le(&mut img, fi_off, FSINFO_LEAD_SIG);
+    write_u32_le(&mut img, fi_off + 484, FSINFO_STRUCT_SIG);
+    write_u32_le(&mut img, fi_off + 488, data_clusters.saturating_sub(1));
+    write_u32_le(&mut img, fi_off + 492, 3);
+    write_u32_le(&mut img, fi_off + 508, FSINFO_TRAIL_SIG);
+
+    // Initialize both FAT tables: entries 0, 1 (reserved) and 2 (root dir EOC).
+    for fat_idx in 0..u32::from(num_fats) {
+        let base = (u32::from(reserved) + fat_idx * fat_size_32) as usize * bps;
+        write_u32_le(&mut img, base, 0x0FFF_FFF8);
+        write_u32_le(&mut img, base + 4, 0x0FFF_FFFF);
+        write_u32_le(&mut img, base + 8, FAT32_EOC_WRITE);
+    }
+
+    img
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::topology;
+    use alloc::vec;
+    use block::Bio;
+    use core::sync::atomic::AtomicBool;
+
+    struct MemBlockDevice {
+        name: &'static str,
+        data: Mutex<Vec<u8>>,
+        readonly: AtomicBool,
+    }
+
+    impl MemBlockDevice {
+        fn test_new(name: &'static str, data: Vec<u8>) -> Arc<Self> {
+            Arc::new(Self {
+                name,
+                data: Mutex::new(data),
+                readonly: AtomicBool::new(false),
+            })
+        }
+    }
+
+    impl BlockDevice for MemBlockDevice {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn capacity_sectors(&self) -> u64 {
+            (self.data.lock().len() / 512) as u64
+        }
+
+        fn is_read_only(&self) -> bool {
+            self.readonly.load(Ordering::Acquire)
+        }
+
+        fn submit_bio(&self, bio: Bio) -> Result<(), BlockError> {
+            bio.complete(Err(BlockError::NotSupported));
+            Err(BlockError::NotSupported)
+        }
+
+        fn read_sync(&self, sector: u64, buf: &mut [u8]) -> Result<usize, BlockError> {
+            let off = (sector as usize) * 512;
+            let data = self.data.lock();
+            if off + buf.len() > data.len() {
+                return Err(BlockError::Invalid);
+            }
+            buf.copy_from_slice(&data[off..off + buf.len()]);
+            Ok(buf.len())
+        }
+
+        fn write_sync(&self, sector: u64, buf: &[u8]) -> Result<usize, BlockError> {
+            if self.is_read_only() {
+                return Err(BlockError::ReadOnly);
+            }
+            let off = (sector as usize) * 512;
+            let mut data = self.data.lock();
+            if off + buf.len() > data.len() {
+                return Err(BlockError::Invalid);
+            }
+            data[off..off + buf.len()].copy_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&self) -> Result<(), BlockError> {
+            Ok(())
+        }
+
+        fn durability(&self) -> DurabilityGuarantee {
+            DurabilityGuarantee::FlushBarrier
+        }
+    }
+
+    fn test_mutation_ctx() -> (topology::WriteGuard, ()) {
+        (topology::write(), ())
+    }
+
+    #[test]
+    fn test_fat32_mount_create_lfn_read_write_and_remount() {
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        let img = format_fat32_buffer(2048, 2); // 1 MiB volume, 1 KiB clusters
+        let dev = MemBlockDevice::test_new("fat32test0", img);
+
+        let long_name = "Very Long Unicode File Name — 测试文档.txt";
+        let payload = vec![0x5Au8; 3072]; // spans 3 clusters
+
+        {
+            let fs = Fat32Fs::mount(dev.clone()).expect("mount fat32");
+            assert_eq!(fs.fs_type(), "vfat");
+            let stfs = fs.statfs().expect("statfs");
+            assert_eq!(stfs.f_type, MSDOS_SUPER_MAGIC);
+            assert!(stfs.f_bfree > 0);
+
+            let root = fs.root_inode();
+            let (guard, _) = test_mutation_ctx();
+            let ctx = guard.setup(0, 0);
+
+            // Create both an 8.3 short file and an LFN file.
+            let short_file = fs
+                .create(&root, "README.TXT", FileMode::regular(0o644), &ctx)
+                .expect("create 8.3");
+            assert_eq!(short_file.write_at(0, b"hello fat32").expect("write"), 11);
+            let (app_n, new_end) = short_file.append_write(b"!").expect("append");
+            assert_eq!(app_n, 1);
+            assert_eq!(new_end, 12);
+
+            let lfn_file = fs
+                .create(&root, long_name, FileMode::regular(0o644), &ctx)
+                .expect("create LFN");
+            assert_eq!(
+                lfn_file.write_at(0, &payload).expect("write lfn"),
+                payload.len()
+            );
+            lfn_file.truncate(2500).expect("truncate down");
+            assert_eq!(lfn_file.stat().expect("stat").size, 2500);
+
+            // Case-insensitive lookup works on both 8.3 and LFN.
+            let found_ci = fs
+                .lookup(&root, "readme.txt")
+                .expect("case-insensitive lookup");
+            assert_eq!(found_ci.ino(), short_file.ino());
+
+            // Sync persists FSInfo and flushes block device.
+            fs.sync().expect("sync");
+        }
+
+        // Remount from the same backing device and verify persistence.
+        let fs2 = Fat32Fs::mount(dev.clone()).expect("remount fat32");
+        let root2 = fs2.root_inode();
+
+        let short2 = fs2.lookup(&root2, "README.TXT").expect("lookup short");
+        let mut buf = [0u8; 32];
+        let n = short2.read_at(0, &mut buf).expect("read short");
+        assert_eq!(&buf[..n], b"hello fat32!");
+
+        let lfn2 = fs2.lookup(&root2, long_name).expect("lookup lfn");
+        let mut lfn_buf = vec![0u8; 3000];
+        let ln = lfn2.read_at(0, &mut lfn_buf).expect("read lfn");
+        assert_eq!(ln, 2500);
+        assert!(lfn_buf[..2500].iter().all(|&b| b == 0x5A));
+    }
+
+    #[test]
+    fn test_fat32_mkdir_rename_unlink_and_open_unlinked() {
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        let img = format_fat32_buffer(2048, 2);
+        let dev = MemBlockDevice::test_new("fat32test1", img);
+        let fs = Fat32Fs::mount(dev).expect("mount");
+        let root = fs.root_inode();
+        let (guard, _) = test_mutation_ctx();
+        let ctx = guard.setup(0, 0);
+
+        let dir_a = fs
+            .create(&root, "dir_alpha", FileMode::directory(0o755), &ctx)
+            .expect("mkdir dir_alpha");
+        let dir_b = fs
+            .create(&root, "dir_beta", FileMode::directory(0o755), &ctx)
+            .expect("mkdir dir_beta");
+
+        let file = fs
+            .create(&dir_a, "moving_file.dat", FileMode::regular(0o644), &ctx)
+            .expect("create");
+        assert_eq!(file.write_at(0, b"payload-1234").expect("write"), 12);
+        let orig_ino = file.ino();
+
+        // Cross-directory rename preserves inode identity and content.
+        fs.rename(
+            &dir_a,
+            "moving_file.dat",
+            &dir_b,
+            "renamed_file.dat",
+            true,
+            orig_ino,
+            None,
+            &ctx,
+        )
+        .expect("rename");
+        assert!(matches!(
+            fs.lookup(&dir_a, "moving_file.dat"),
+            Err(FsError::NotFound)
+        ));
+        let moved = fs.lookup(&dir_b, "renamed_file.dat").expect("lookup moved");
+        assert_eq!(moved.ino(), orig_ino);
+
+        // Non-empty rmdir fails with NotEmpty.
+        let dir_b_ino = dir_b.ino();
+        assert!(matches!(
+            fs.unlink(&root, "dir_beta", dir_b_ino, Some(true), &ctx),
+            Err(FsError::NotEmpty)
+        ));
+
+        // Open-then-unlink keeps data readable until last Arc drops, then reclaims clusters.
+        let free_before = fs.statfs().expect("statfs").f_bfree;
+        fs.unlink(&dir_b, "renamed_file.dat", orig_ino, Some(false), &ctx)
+            .expect("unlink");
+        assert!(matches!(
+            fs.lookup(&dir_b, "renamed_file.dat"),
+            Err(FsError::NotFound)
+        ));
+        let mut rbuf = [0u8; 16];
+        assert_eq!(file.read_at(0, &mut rbuf).expect("read open-unlinked"), 12);
+        assert_eq!(&rbuf[..12], b"payload-1234");
+        drop(file);
+        drop(moved);
+        let free_after = fs.statfs().expect("statfs").f_bfree;
+        assert_eq!(free_after, free_before + 1);
+
+        // Now dir_beta is empty and can be removed.
+        fs.unlink(&root, "dir_beta", dir_b_ino, Some(true), &ctx)
+            .expect("rmdir empty");
+    }
+
+    #[test]
+    fn test_fat32_rejects_readonly_writes_and_corrupt_bpb() {
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        // Corrupt BPB (bad signature) must fail mount.
+        let bad = MemBlockDevice::test_new("fat32bad", vec![0u8; 512 * 64]);
+        assert!(matches!(Fat32Fs::mount(bad), Err(FsError::Invalid)));
+
+        // Read-only mount rejects create.
+        let img = format_fat32_buffer(1024, 1);
+        let dev = MemBlockDevice::test_new("fat32ro", img);
+        let lease_key = Arc::as_ptr(&dev) as *const () as usize;
+        let opts = Fat32MountOptions {
+            readonly: true,
+            ..Fat32MountOptions::default()
+        };
+        let fs = Fat32Fs::mount_with_options(dev, lease_key, opts).expect("mount ro");
+        let root = fs.root_inode();
+        let (guard, _) = test_mutation_ctx();
+        let ctx = guard.setup(0, 0);
+        assert!(matches!(
+            fs.create(&root, "nope.txt", FileMode::regular(0o644), &ctx),
+            Err(FsError::ReadOnly)
+        ));
+    }
+
+    #[test]
+    fn test_fat32_detects_circular_fat_chain() {
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        let mut img = format_fat32_buffer(1024, 1);
+        // Point root cluster 2 back to itself in FAT0 (cycle!).
+        let fat0_off = 32 * 512;
+        write_u32_le(&mut img, fat0_off + 8, 2);
+        let dev = MemBlockDevice::test_new("fat32cycle", img);
+        let fs = Fat32Fs::mount(dev).expect("mount");
+        let root = fs.root_inode();
+        assert!(matches!(fs.lookup(&root, "anything"), Err(FsError::Io)));
+    }
+
+    #[test]
+    fn test_fat32_directory_expansion_and_readdir() {
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        let img = format_fat32_buffer(2048, 1); // 512-byte clusters (16 dir slots/cluster)
+        let dev = MemBlockDevice::test_new("fat32grow", img);
+        let fs = Fat32Fs::mount(dev).expect("mount");
+        let root = fs.root_inode();
+        let (guard, _) = test_mutation_ctx();
+        let ctx = guard.setup(0, 0);
+
+        // Create 20 long-named files to force multi-cluster directory growth.
+        for i in 0..20u32 {
+            let name = alloc::format!("long_filename_entry_{:02}.data", i);
+            let f = fs
+                .create(&root, &name, FileMode::regular(0o644), &ctx)
+                .expect("create in growing dir");
+            assert_eq!(f.write_at(0, name.as_bytes()).expect("write"), name.len());
+        }
+
+        // Enumerate via readdir and verify '.' + '..' + all 20 entries.
+        let mut names = Vec::new();
+        let mut off = 0usize;
+        while let Some((next, ent)) = root.readdir(off).expect("readdir") {
+            assert!(next > off);
+            names.push(ent.name);
+            off = next;
+        }
+        assert_eq!(names.len(), 22);
+        assert_eq!(names[0], ".");
+        assert_eq!(names[1], "..");
+        assert!(names.iter().any(|n| n == "long_filename_entry_00.data"));
+        assert!(names.iter().any(|n| n == "long_filename_entry_19.data"));
+    }
+
+    #[test]
+    fn test_fat32_deep_dotdot_and_directory_parent_after_arc_drop() {
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        let img = format_fat32_buffer(1024, 1);
+        let dev = MemBlockDevice::test_new("fat32depth", img);
+        let fs = Fat32Fs::mount(dev).expect("mount");
+        let root = fs.root_inode();
+        let (guard, _) = test_mutation_ctx();
+        let ctx = guard.setup(0, 0);
+
+        let a = fs
+            .create(&root, "alpha", FileMode::directory(0o755), &ctx)
+            .expect("mkdir alpha");
+        let a_ino = a.ino();
+        let b = fs
+            .create(&a, "beta", FileMode::directory(0o755), &ctx)
+            .expect("mkdir beta");
+        let b_ino = b.ino();
+        let c = fs
+            .create(&b, "gamma", FileMode::directory(0o755), &ctx)
+            .expect("mkdir gamma");
+
+        // Drop intermediate Arc<Fat32Inode> handles to prove reconstruction works.
+        drop(b);
+        drop(a);
+
+        let parent_of_c = fs.lookup(&c, "..").expect("lookup c/..");
+        assert_eq!(parent_of_c.ino(), b_ino);
+        assert_ne!(parent_of_c.ino(), root.ino());
+
+        let dp_c = fs
+            .directory_parent(&c)
+            .expect("directory_parent(c)")
+            .expect("c has parent");
+        assert!(dp_c.attached);
+        assert_eq!(dp_c.name, "gamma");
+        assert_eq!(dp_c.inode.ino(), b_ino);
+
+        let dp_b = fs
+            .directory_parent(&dp_c.inode)
+            .expect("directory_parent(b)")
+            .expect("b has parent");
+        assert!(dp_b.attached);
+        assert_eq!(dp_b.name, "beta");
+        assert_eq!(dp_b.inode.ino(), a_ino);
+
+        let dp_a = fs
+            .directory_parent(&dp_b.inode)
+            .expect("directory_parent(a)")
+            .expect("a has parent");
+        assert!(dp_a.attached);
+        assert_eq!(dp_a.name, "alpha");
+        assert_eq!(dp_a.inode.ino(), root.ino());
+    }
+
+    #[test]
+    fn test_fat32_stable_readdir_cursor_during_unlink() {
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        let img = format_fat32_buffer(1024, 1);
+        let dev = MemBlockDevice::test_new("fat32cursor", img);
+        let fs = Fat32Fs::mount(dev).expect("mount");
+        let root = fs.root_inode();
+        let (guard, _) = test_mutation_ctx();
+        let ctx = guard.setup(0, 0);
+
+        let f1 = fs
+            .create(&root, "one.txt", FileMode::regular(0o644), &ctx)
+            .expect("f1");
+        let f1_ino = f1.ino();
+        drop(f1);
+        let _f2 = fs
+            .create(&root, "two.txt", FileMode::regular(0o644), &ctx)
+            .expect("f2");
+        let _f3 = fs
+            .create(&root, "three.txt", FileMode::regular(0o644), &ctx)
+            .expect("f3");
+
+        let (off1, e0) = root.readdir(0).unwrap().unwrap();
+        assert_eq!(e0.name, ".");
+        let (off2, e1) = root.readdir(off1).unwrap().unwrap();
+        assert_eq!(e1.name, "..");
+        let (off3, e2) = root.readdir(off2).unwrap().unwrap();
+        assert_eq!(e2.name, "one.txt");
+
+        // Unlink the entry we just returned; next readdir must NOT skip "two.txt".
+        fs.unlink(&root, "one.txt", f1_ino, Some(false), &ctx)
+            .expect("unlink one");
+
+        let (off4, e3) = root.readdir(off3).unwrap().unwrap();
+        assert_eq!(e3.name, "two.txt");
+        let (off5, e4) = root.readdir(off4).unwrap().unwrap();
+        assert_eq!(e4.name, "three.txt");
+        assert!(root.readdir(off5).unwrap().is_none());
+    }
+}

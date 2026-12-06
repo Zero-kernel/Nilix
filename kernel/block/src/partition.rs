@@ -552,9 +552,13 @@ impl PartitionBlockDevice {
         })
     }
 
-    /// Translate and bounds-check `[sector, sector + count)` within this partition.
+    /// Translate and bounds-check `[sector, sector + count)` within this partition,
+    /// ensuring the parent device's logical sector size has not changed since discovery.
     #[inline]
     fn translate_range(&self, sector: u64, count: u64) -> Result<u64, BlockError> {
+        if self.parent.sector_size() != self.sector_size {
+            return Err(BlockError::Invalid);
+        }
         let rel_end = sector.checked_add(count).ok_or(BlockError::Invalid)?;
         if rel_end > self.sector_count {
             return Err(BlockError::Invalid);
@@ -588,6 +592,15 @@ impl BlockDevice for PartitionBlockDevice {
 
     fn is_read_only(&self) -> bool {
         self.parent.is_read_only()
+    }
+
+    fn dev_major(&self) -> u32 {
+        let pmaj = self.parent.dev_major();
+        if pmaj == crate::LOOP_DEV_MAJOR {
+            crate::BLOCK_EXT_MAJOR
+        } else {
+            pmaj
+        }
     }
 
     fn parent_name(&self) -> Option<&str> {

@@ -57,6 +57,12 @@ pub use geometry::BlockGeometry;
 /// Standard block device major number shared between `/dev` (`devfs`) and `/sys/block` (`sysfs`).
 pub const BLOCK_DEV_MAJOR: u32 = 8;
 
+/// Linux loop block device major number (`/dev/loopN`).
+pub const LOOP_DEV_MAJOR: u32 = 7;
+
+/// Linux extended block device major number (used for loop partitions `/dev/loopNpM`).
+pub const BLOCK_EXT_MAJOR: u32 = 259;
+
 pub mod nvme;
 pub mod partition;
 pub mod pci;
@@ -514,6 +520,17 @@ pub trait BlockDevice: Send + Sync {
     /// Check if the device is read-only.
     fn is_read_only(&self) -> bool {
         false
+    }
+
+    /// Linux block device major number reported in `stat(2)` and `/sys/block/<dev>/dev`.
+    fn dev_major(&self) -> u32 {
+        BLOCK_DEV_MAJOR
+    }
+
+    /// Optional explicit minor number (e.g. `N` for `/dev/loopN`). When `None`,
+    /// consumers use the registry-assigned minor.
+    fn dev_minor_override(&self) -> Option<u32> {
+        None
     }
 
     /// Parent whole-disk name if this device is a partition (e.g. `"vda"` for `"vda1"`).

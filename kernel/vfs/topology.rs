@@ -74,6 +74,24 @@ pub(crate) fn write_inode_metadata() -> WriteGuard {
     }
 }
 
+/// Construct a lock-free `WriteGuard` token for userspace-blocking filesystems
+/// (FUSE) so `TOPOLOGY` spinlock is NEVER held while sleeping on daemon IPC.
+/// Callers MUST invoke [`notify_unlocked_mutation`] after the FUSE RPC finishes
+/// to advance `TOPOLOGY_SEQ` / `STRUCTURAL_SEQ` and flush `OPEN_PATH_CACHE`.
+pub(crate) fn unlocked_for_userspace_fs() -> WriteGuard {
+    WriteGuard {
+        lock: None,
+        structural: false,
+        deferred: Mutex::new(core::array::from_fn(|_| None)),
+    }
+}
+
+/// Advance topology/structural sequence numbers and invalidate `OPEN_PATH_CACHE`
+/// after a userspace-blocking filesystem mutation completes outside `TOPOLOGY`.
+pub(crate) fn notify_unlocked_mutation() {
+    let _guard = write();
+}
+
 trait DeferredDrain: Send + Sync {
     fn hold(&self);
     fn release(&self);
