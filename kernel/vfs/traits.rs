@@ -2998,6 +2998,10 @@ impl FileOps for FileHandle {
         self.try_clone_detached_descriptor()
     }
 
+    fn is_vfs_dir(&self) -> Option<bool> {
+        Some(self.is_dir_cached())
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }

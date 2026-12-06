@@ -1287,21 +1287,29 @@ pub fn register_syscall_callbacks() {
     );
     kernel_core::syscall::register_vfs_fast_abs_callbacks(
         kernel_core::syscall::VfsFastAbsCallbacks {
-            fast_stat_abs: |path, follow, euid, egid, event_seq| match VFS
-                .fast_stat_abs(path, follow, euid, egid, event_seq)
+            fast_stat_at: |dir_fd, path, follow, euid, egid, event_seq| match VFS
+                .fast_stat_at(dir_fd, path, follow, euid, egid, event_seq)
                 .map_err(fs_error_to_syscall)?
             {
                 Some((stat, mnt_id)) => Ok(Some((vfs_stat_from(stat)?, mnt_id))),
                 None => Ok(None),
             },
-            fast_access_abs: |path, mode, follow, check_uid, check_gid, euid, egid, event_seq| {
-                VFS.fast_access_abs(
-                    path, mode, follow, check_uid, check_gid, euid, egid, event_seq,
+            fast_access_at: |dir_fd,
+                             path,
+                             mode,
+                             follow,
+                             check_uid,
+                             check_gid,
+                             euid,
+                             egid,
+                             event_seq| {
+                VFS.fast_access_at(
+                    dir_fd, path, mode, follow, check_uid, check_gid, euid, egid, event_seq,
                 )
                 .map_err(fs_error_to_syscall)
             },
-            fast_readlink_abs_into: |path, dst, euid, egid, event_seq| {
-                VFS.fast_readlink_abs_into(path, dst, euid, egid, event_seq)
+            fast_readlink_at_into: |dir_fd, path, dst, euid, egid, event_seq| {
+                VFS.fast_readlink_at_into(dir_fd, path, dst, euid, egid, event_seq)
                     .map_err(fs_error_to_syscall)
             },
             fast_statfs_abs: |path, euid, egid, event_seq| match VFS
@@ -1323,8 +1331,8 @@ pub fn register_syscall_callbacks() {
                 })),
                 None => Ok(None),
             },
-            fast_open_rdonly_abs: |path, flags, euid, egid, event_seq| {
-                VFS.fast_open_rdonly_abs(path, flags, euid, egid, event_seq)
+            fast_open_rdonly_at: |dir_fd, path, flags, euid, egid, event_seq| {
+                VFS.fast_open_rdonly_at(dir_fd, path, flags, euid, egid, event_seq)
                     .map_err(fs_error_to_syscall)
             },
             fast_open_create_abs: |path, flags, mode, umask, euid, egid, event_seq| {
@@ -1351,8 +1359,8 @@ pub fn register_syscall_callbacks() {
                 VFS.fast_chdir_abs(path, fs_ptr, euid, egid, event_seq)
                     .map_err(fs_error_to_syscall)
             },
-            fast_utimens_abs: |path, atime, mtime, nofollow, euid, egid, event_seq| {
-                VFS.fast_utimens_abs(path, atime, mtime, nofollow, euid, egid, event_seq)
+            fast_utimens_at: |dir_fd, path, atime, mtime, nofollow, euid, egid, event_seq| {
+                VFS.fast_utimens_at(dir_fd, path, atime, mtime, nofollow, euid, egid, event_seq)
                     .map_err(fs_error_to_syscall)
             },
             fast_unlink_abs: |path, must_dir, euid, egid, event_seq| {

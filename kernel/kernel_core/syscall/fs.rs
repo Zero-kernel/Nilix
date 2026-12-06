@@ -9047,8 +9047,45 @@ pub(super) fn sys_writev_fast_on_cpu(
     Some(step)
 }
 
+#[inline]
+fn clone_dirfd_for_fast_at(
+    files_ptr: usize,
+    dirfd: i32,
+    is_abs_path: bool,
+) -> Result<Option<crate::process::FileDescriptor>, Option<SyscallError>> {
+    if is_abs_path {
+        return Ok(None);
+    }
+    if dirfd == AT_FDCWD {
+        return Err(None);
+    }
+    if dirfd < 0 {
+        return Err(Some(SyscallError::EBADF));
+    }
+    if files_ptr == 0 {
+        return Err(None);
+    }
+    unsafe {
+        crate::process::with_files_ptr_locked(files_ptr, |files| {
+            let Some(fd_ref) = files.get_fd_direct(dirfd) else {
+                return Err(Some(SyscallError::EBADF));
+            };
+            if fd_ref.is_vfs_dir() != Some(true) {
+                return Err(Some(SyscallError::ENOTDIR));
+            }
+            match fd_ref.try_clone_box() {
+                Ok(cloned) => Ok(Some(cloned)),
+                Err(_) => Err(None),
+            }
+        })
+    }
+}
+
 #[inline(never)]
-pub(super) fn sys_stat_abs_fast(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_stat_at_fast(
+    files_ptr: usize,
+    dirfd: i32,
     path: *const u8,
     statbuf: *mut VfsStat,
     follow: bool,
@@ -9066,13 +9103,19 @@ pub(super) fn sys_stat_abs_fast(
         Ok(None) => return None,
         Err(()) => return Some(Err(SyscallError::EFAULT)),
     };
-    if slice.is_empty() || slice[0] != b'/' {
+    if slice.is_empty() {
         return None;
     }
     let Ok(path_str) = core::str::from_utf8(slice) else {
         return Some(Err(SyscallError::EINVAL));
     };
-    match (cb.fast_stat_abs)(path_str, follow, euid, egid, event_seq) {
+    let dir_desc = match clone_dirfd_for_fast_at(files_ptr, dirfd, slice[0] == b'/') {
+        Ok(d) => d,
+        Err(opt_err) => return opt_err.map(Err),
+    };
+    let res = (cb.fast_stat_at)(dir_desc.as_ref(), path_str, follow, euid, egid, event_seq);
+    drop(dir_desc);
+    match res {
         Ok(Some((stat, _mnt_id))) => {
             Some(copy_vfs_stat_to_user_fast(statbuf, &stat, Some(true)).map(|()| 0))
         }
@@ -9082,7 +9125,22 @@ pub(super) fn sys_stat_abs_fast(
 }
 
 #[inline(never)]
-pub(super) fn sys_statx_abs_fast(
+pub(super) fn sys_stat_abs_fast(
+    path: *const u8,
+    statbuf: *mut VfsStat,
+    follow: bool,
+    euid: u32,
+    egid: u32,
+    event_seq: u64,
+) -> Option<SyscallResult> {
+    sys_stat_at_fast(0, AT_FDCWD, path, statbuf, follow, euid, egid, event_seq)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_statx_at_fast(
+    files_ptr: usize,
+    dirfd: i32,
     path: *const u8,
     flags: i32,
     statxbuf: *mut u8,
@@ -9091,15 +9149,70 @@ pub(super) fn sys_statx_abs_fast(
     event_seq: u64,
 ) -> Option<SyscallResult> {
     const AT_SYMLINK_NOFOLLOW: i32 = 0x100;
+    const AT_NO_AUTOMOUNT: i32 = 0x800;
     const AT_EMPTY_PATH: i32 = 0x1000;
     const AT_STATX_SYNC_MASK: i32 = 0x6000;
-    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH | AT_STATX_SYNC_MASK) != 0 {
+    if path.is_null() || statxbuf.is_null() {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    if flags & !(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH | AT_STATX_SYNC_MASK) != 0 {
         return Some(Err(SyscallError::EINVAL));
     }
     if flags & AT_EMPTY_PATH != 0 {
         return None;
     }
-    if path.is_null() || statxbuf.is_null() {
+    let cb = get_vfs_fast_abs_callbacks()?;
+    let mut stack = [core::mem::MaybeUninit::<u8>::uninit(); 256];
+    let slice = match crate::usercopy::copy_user_cstring_into_uninit(path, &mut stack) {
+        Ok(Some(s)) => s,
+        Ok(None) => return None,
+        Err(()) => return Some(Err(SyscallError::EFAULT)),
+    };
+    if slice.is_empty() {
+        return None;
+    }
+    let Ok(path_str) = core::str::from_utf8(slice) else {
+        return Some(Err(SyscallError::EINVAL));
+    };
+    let dir_desc = match clone_dirfd_for_fast_at(files_ptr, dirfd, slice[0] == b'/') {
+        Ok(d) => d,
+        Err(opt_err) => return opt_err.map(Err),
+    };
+    let follow = (flags & AT_SYMLINK_NOFOLLOW) == 0;
+    let res = (cb.fast_stat_at)(dir_desc.as_ref(), path_str, follow, euid, egid, event_seq);
+    drop(dir_desc);
+    match res {
+        Ok(Some((stat, mnt_id))) => {
+            let wire = serialize_statx(&stat, mnt_id);
+            Some(
+                crate::usercopy::copy_to_user_safe(statxbuf, &wire)
+                    .map(|()| 0)
+                    .map_err(|_| SyscallError::EFAULT),
+            )
+        }
+        Ok(None) => None,
+        Err(e) => Some(Err(e)),
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_access_at_fast(
+    files_ptr: usize,
+    dirfd: i32,
+    path: *const u8,
+    mode: i32,
+    follow: bool,
+    check_uid: u32,
+    check_gid: u32,
+    euid: u32,
+    egid: u32,
+    event_seq: u64,
+) -> Option<SyscallResult> {
+    if mode & !7 != 0 {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    if path.is_null() {
         return Some(Err(SyscallError::EFAULT));
     }
     let cb = get_vfs_fast_abs_callbacks()?;
@@ -9109,22 +9222,30 @@ pub(super) fn sys_statx_abs_fast(
         Ok(None) => return None,
         Err(()) => return Some(Err(SyscallError::EFAULT)),
     };
-    if slice.is_empty() || slice[0] != b'/' {
+    if slice.is_empty() {
         return None;
     }
     let Ok(path_str) = core::str::from_utf8(slice) else {
         return Some(Err(SyscallError::EINVAL));
     };
-    let follow = (flags & AT_SYMLINK_NOFOLLOW) == 0;
-    match (cb.fast_stat_abs)(path_str, follow, euid, egid, event_seq) {
-        Ok(Some((stat, mnt_id))) => {
-            let wire = serialize_statx(&stat, mnt_id);
-            Some(
-                crate::usercopy::copy_to_user_safe(statxbuf, &wire)
-                    .map(|()| 0)
-                    .map_err(|_| SyscallError::EFAULT),
-            )
-        }
+    let dir_desc = match clone_dirfd_for_fast_at(files_ptr, dirfd, slice[0] == b'/') {
+        Ok(d) => d,
+        Err(opt_err) => return opt_err.map(Err),
+    };
+    let res = (cb.fast_access_at)(
+        dir_desc.as_ref(),
+        path_str,
+        mode,
+        follow,
+        check_uid,
+        check_gid,
+        euid,
+        egid,
+        event_seq,
+    );
+    drop(dir_desc);
+    match res {
+        Ok(Some(())) => Some(Ok(0)),
         Ok(None) => None,
         Err(e) => Some(Err(e)),
     }
@@ -9142,33 +9263,16 @@ pub(super) fn sys_access_abs_fast(
     egid: u32,
     event_seq: u64,
 ) -> Option<SyscallResult> {
-    if path.is_null() {
-        return Some(Err(SyscallError::EFAULT));
-    }
-    let cb = get_vfs_fast_abs_callbacks()?;
-    let mut stack = [core::mem::MaybeUninit::<u8>::uninit(); 256];
-    let slice = match crate::usercopy::copy_user_cstring_into_uninit(path, &mut stack) {
-        Ok(Some(s)) => s,
-        Ok(None) => return None,
-        Err(()) => return Some(Err(SyscallError::EFAULT)),
-    };
-    if slice.is_empty() || slice[0] != b'/' {
-        return None;
-    }
-    let Ok(path_str) = core::str::from_utf8(slice) else {
-        return Some(Err(SyscallError::EINVAL));
-    };
-    match (cb.fast_access_abs)(
-        path_str, mode, follow, check_uid, check_gid, euid, egid, event_seq,
-    ) {
-        Ok(Some(())) => Some(Ok(0)),
-        Ok(None) => None,
-        Err(e) => Some(Err(e)),
-    }
+    sys_access_at_fast(
+        0, AT_FDCWD, path, mode, follow, check_uid, check_gid, euid, egid, event_seq,
+    )
 }
 
 #[inline(never)]
-pub(super) fn sys_readlink_abs_fast(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_readlink_at_fast(
+    files_ptr: usize,
+    dirfd: i32,
     path: *const u8,
     buf: *mut u8,
     bufsiz: usize,
@@ -9189,15 +9293,28 @@ pub(super) fn sys_readlink_abs_fast(
         Ok(None) => return None,
         Err(()) => return Some(Err(SyscallError::EFAULT)),
     };
-    if slice.is_empty() || slice[0] != b'/' {
+    if slice.is_empty() {
         return None;
     }
     let Ok(path_str) = core::str::from_utf8(slice) else {
         return Some(Err(SyscallError::EINVAL));
     };
+    let dir_desc = match clone_dirfd_for_fast_at(files_ptr, dirfd, slice[0] == b'/') {
+        Ok(d) => d,
+        Err(opt_err) => return opt_err.map(Err),
+    };
     let mut dst = [0u8; 256];
     let cap = bufsiz.min(dst.len());
-    match (cb.fast_readlink_abs_into)(path_str, &mut dst[..cap], euid, egid, event_seq) {
+    let res = (cb.fast_readlink_at_into)(
+        dir_desc.as_ref(),
+        path_str,
+        &mut dst[..cap],
+        euid,
+        egid,
+        event_seq,
+    );
+    drop(dir_desc);
+    match res {
         Ok(Some(n)) => Some(
             crate::usercopy::copy_to_user_safe(buf, &dst[..n])
                 .map(|()| n)
@@ -9206,6 +9323,18 @@ pub(super) fn sys_readlink_abs_fast(
         Ok(None) => None,
         Err(e) => Some(Err(e)),
     }
+}
+
+#[inline(never)]
+pub(super) fn sys_readlink_abs_fast(
+    path: *const u8,
+    buf: *mut u8,
+    bufsiz: usize,
+    euid: u32,
+    egid: u32,
+    event_seq: u64,
+) -> Option<SyscallResult> {
+    sys_readlink_at_fast(0, AT_FDCWD, path, buf, bufsiz, euid, egid, event_seq)
 }
 
 #[inline(never)]
@@ -9248,7 +9377,9 @@ pub(super) fn sys_statfs_abs_fast(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn sys_utimensat_abs_fast(
+pub(super) fn sys_utimensat_at_fast(
+    files_ptr: usize,
+    dirfd: i32,
     path: *const u8,
     times: *const u8,
     flags: i32,
@@ -9291,13 +9422,18 @@ pub(super) fn sys_utimensat_abs_fast(
         Ok(None) => return None,
         Err(()) => return Some(Err(SyscallError::EFAULT)),
     };
-    if slice.is_empty() || slice[0] != b'/' {
+    if slice.is_empty() {
         return None;
     }
     let Ok(path_str) = core::str::from_utf8(slice) else {
         return Some(Err(SyscallError::EINVAL));
     };
-    match (cb.fast_utimens_abs)(
+    let dir_desc = match clone_dirfd_for_fast_at(files_ptr, dirfd, slice[0] == b'/') {
+        Ok(d) => d,
+        Err(opt_err) => return opt_err.map(Err),
+    };
+    let res = (cb.fast_utimens_at)(
+        dir_desc.as_ref(),
         path_str,
         atime,
         mtime,
@@ -9305,7 +9441,9 @@ pub(super) fn sys_utimensat_abs_fast(
         euid,
         egid,
         event_seq,
-    ) {
+    );
+    drop(dir_desc);
+    match res {
         Ok(Some(())) => Some(Ok(0)),
         Ok(None) => None,
         Err(e) => Some(Err(e)),
@@ -9357,16 +9495,19 @@ pub(super) fn sys_utime_abs_fast(
     let Ok(path_str) = core::str::from_utf8(slice) else {
         return Some(Err(SyscallError::EINVAL));
     };
-    match (cb.fast_utimens_abs)(path_str, atime, mtime, false, euid, egid, event_seq) {
+    match (cb.fast_utimens_at)(None, path_str, atime, mtime, false, euid, egid, event_seq) {
         Ok(Some(())) => Some(Ok(0)),
         Ok(None) => None,
         Err(e) => Some(Err(e)),
     }
 }
 
-/// Fast-leaf `utimes(235)` / `futimesat(261, AT_FDCWD)` on absolute paths.
+/// Fast-leaf `utimes(235)` / `futimesat(261)` on absolute or `dirfd`-relative paths.
 #[inline(never)]
-pub(super) fn sys_utimes_abs_fast(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_utimes_at_fast(
+    files_ptr: usize,
+    dirfd: i32,
     path: *const u8,
     times: *const u8,
     euid: u32,
@@ -9408,17 +9549,44 @@ pub(super) fn sys_utimes_abs_fast(
         Ok(None) => return None,
         Err(()) => return Some(Err(SyscallError::EFAULT)),
     };
-    if slice.is_empty() || slice[0] != b'/' {
+    if slice.is_empty() {
         return None;
     }
     let Ok(path_str) = core::str::from_utf8(slice) else {
         return Some(Err(SyscallError::EINVAL));
     };
-    match (cb.fast_utimens_abs)(path_str, atime, mtime, false, euid, egid, event_seq) {
+    let dir_desc = match clone_dirfd_for_fast_at(files_ptr, dirfd, slice[0] == b'/') {
+        Ok(d) => d,
+        Err(opt_err) => return opt_err.map(Err),
+    };
+    let res = (cb.fast_utimens_at)(
+        dir_desc.as_ref(),
+        path_str,
+        atime,
+        mtime,
+        false,
+        euid,
+        egid,
+        event_seq,
+    );
+    drop(dir_desc);
+    match res {
         Ok(Some(())) => Some(Ok(0)),
         Ok(None) => None,
         Err(e) => Some(Err(e)),
     }
+}
+
+/// Fast-leaf `utimes(235)` on absolute paths.
+#[inline(never)]
+pub(super) fn sys_utimes_abs_fast(
+    path: *const u8,
+    times: *const u8,
+    euid: u32,
+    egid: u32,
+    event_seq: u64,
+) -> Option<SyscallResult> {
+    sys_utimes_at_fast(0, AT_FDCWD, path, times, euid, egid, event_seq)
 }
 
 #[inline(never)]
@@ -9544,13 +9712,18 @@ pub(super) fn sys_rename_abs_fast(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn sys_open_abs_fast_on_cpu(
+pub(super) fn sys_open_at_fast_on_cpu(
     cpu: usize,
     pid: ProcessId,
+    files_ptr: usize,
+    cap_ptr: usize,
+    cgroup_id: u64,
+    dirfd: i32,
     path: *const u8,
     open_flags: u32,
     mode: u32,
     umask: u16,
+    audit_uid_gid: u64,
     euid: u32,
     egid: u32,
     event_seq: u64,
@@ -9560,12 +9733,19 @@ pub(super) fn sys_open_abs_fast_on_cpu(
     const RDONLY_ALLOWED: u32 = 0o2000000 | 0o4000 | 0o400000 | 0o1000000 | 0o100000;
     const CREAT_ALLOWED: u32 =
         0o3 | O_CREAT | 0o200 | 0o1000 | 0o2000 | 0o4000 | 0o400000 | 0o2000000 | 0o100000;
+    if rlim_nofile_cur == u32::MAX {
+        return None;
+    }
     let is_creat = (open_flags & O_CREAT) != 0;
     if is_creat {
-        if (open_flags & !CREAT_ALLOWED) != 0 {
+        if dirfd != AT_FDCWD || (open_flags & !CREAT_ALLOWED) != 0 {
             return None;
         }
-    } else if (open_flags & !RDONLY_ALLOWED) != 0 {
+    } else if (open_flags & !RDONLY_ALLOWED) != 0
+        || files_ptr == 0
+        || cap_ptr == 0
+        || cgroup_id != 0
+    {
         return None;
     }
     if path.is_null() {
@@ -9578,39 +9758,123 @@ pub(super) fn sys_open_abs_fast_on_cpu(
         Ok(None) => return None,
         Err(()) => return Some(Err(SyscallError::EFAULT)),
     };
-    if slice.is_empty() || slice[0] != b'/' {
+    if slice.is_empty() {
+        return None;
+    }
+    let is_abs = slice[0] == b'/';
+    if is_creat && !is_abs {
         return None;
     }
     let Ok(path_str) = core::str::from_utf8(slice) else {
         return Some(Err(SyscallError::EINVAL));
     };
-    let fd_obj = if is_creat {
-        match (cb.fast_open_create_abs)(path_str, open_flags, mode, umask, euid, egid, event_seq) {
-            Ok(Some(fd)) => fd,
-            Ok(None) => return None,
-            Err(e) => return Some(Err(e)),
-        }
-    } else {
-        match (cb.fast_open_rdonly_abs)(path_str, open_flags, euid, egid, event_seq) {
-            Ok(Some(fd)) => fd,
-            Ok(None) => return None,
-            Err(e) => return Some(Err(e)),
-        }
-    };
     let cloexec = (open_flags & 0o2000000) != 0;
-    let limit = (rlim_nofile_cur.min(crate::process::MAX_FD as u32)) as i32;
-    let mut rejected_fd: Option<crate::process::FileDescriptor> = None;
-    let res = crate::process::with_current_files_locked_on_cpu(cpu, pid, |files| {
-        match files.allocate_fd_no_cap_fast(fd_obj, cloexec, limit) {
-            Ok(fd) => Ok(fd as usize),
-            Err(rejected) => {
-                rejected_fd = Some(rejected);
-                Err(SyscallError::EMFILE)
+    if is_creat {
+        let fd_obj = match (cb.fast_open_create_abs)(
+            path_str, open_flags, mode, umask, euid, egid, event_seq,
+        ) {
+            Ok(Some(fd)) => fd,
+            Ok(None) => return None,
+            Err(e) => return Some(Err(e)),
+        };
+        let limit = (rlim_nofile_cur.min(crate::process::MAX_FD as u32)) as i32;
+        let mut rejected_fd: Option<crate::process::FileDescriptor> = None;
+        let res = crate::process::with_current_files_locked_on_cpu(cpu, pid, |files| {
+            match files.allocate_fd_no_cap_fast(fd_obj, cloexec, limit) {
+                Ok(fd) => Ok(fd as usize),
+                Err(rejected) => {
+                    rejected_fd = Some(rejected);
+                    Err(SyscallError::EMFILE)
+                }
             }
-        }
-    });
-    drop(rejected_fd);
-    res
+        });
+        drop(rejected_fd);
+        return res;
+    }
+    let dir_desc = match clone_dirfd_for_fast_at(files_ptr, dirfd, is_abs) {
+        Ok(d) => d,
+        Err(opt_err) => return opt_err.map(Err),
+    };
+    let open_res = (cb.fast_open_rdonly_at)(
+        dir_desc.as_ref(),
+        path_str,
+        open_flags,
+        euid,
+        egid,
+        event_seq,
+    );
+    drop(dir_desc);
+    let (fd_obj, dev, ino) = match open_res {
+        Ok(Some(v)) => v,
+        Ok(None) => return None,
+        Err(e) => return Some(Err(e)),
+    };
+    let cap_entry = cap::CapEntry::with_flags(
+        cap::CapObject::RegularFile(cap::RegularFile {
+            inode_id: ino,
+            fs_id: dev,
+        }),
+        cap::CapRights::READ,
+        cap::CapFlags::empty(),
+    );
+    let mut fd_slot = Some(fd_obj);
+    let res = super::event_fd::install_cap_fd_fast_on_cpu(
+        pid,
+        files_ptr,
+        cap_ptr,
+        rlim_nofile_cur,
+        audit_uid_gid,
+        cloexec,
+        cap_entry,
+        |cap_id| {
+            let mut d = fd_slot.take().expect("fast open descriptor");
+            d.set_cap_id(cap_id);
+            d
+        },
+    );
+    drop(fd_slot);
+    match res {
+        Ok(fd) => Some(Ok(fd)),
+        Err(SyscallError::EAGAIN) => None,
+        Err(e) => Some(Err(e)),
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_open_abs_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    files_ptr: usize,
+    cap_ptr: usize,
+    cgroup_id: u64,
+    path: *const u8,
+    open_flags: u32,
+    mode: u32,
+    umask: u16,
+    audit_uid_gid: u64,
+    euid: u32,
+    egid: u32,
+    event_seq: u64,
+    rlim_nofile_cur: u32,
+) -> Option<SyscallResult> {
+    sys_open_at_fast_on_cpu(
+        cpu,
+        pid,
+        files_ptr,
+        cap_ptr,
+        cgroup_id,
+        AT_FDCWD,
+        path,
+        open_flags,
+        mode,
+        umask,
+        audit_uid_gid,
+        euid,
+        egid,
+        event_seq,
+        rlim_nofile_cur,
+    )
 }
 
 #[inline(never)]
@@ -9891,19 +10155,23 @@ pub(super) fn sys_ustat_fast_on_cpu(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn sys_openat2_rdonly_abs_fast_on_cpu(
+pub(super) fn sys_openat2_rdonly_at_fast_on_cpu(
     cpu: usize,
     pid: ProcessId,
+    files_ptr: usize,
+    cap_ptr: usize,
+    cgroup_id: u64,
     dirfd: i32,
     path: *const u8,
     how: *const OpenHow,
     size: usize,
+    audit_uid_gid: u64,
     euid: u32,
     egid: u32,
     event_seq: u64,
     rlim_nofile_cur: u32,
 ) -> Option<SyscallResult> {
-    if dirfd != AT_FDCWD || path.is_null() || how.is_null() {
+    if path.is_null() || how.is_null() {
         return None;
     }
     if size != core::mem::size_of::<OpenHow>() {
@@ -9919,13 +10187,18 @@ pub(super) fn sys_openat2_rdonly_abs_fast_on_cpu(
     if mode != 0 || resolve != 0 || flags > u32::MAX as u64 || (flags & 0o100) != 0 {
         return None;
     }
-    sys_open_abs_fast_on_cpu(
+    sys_open_at_fast_on_cpu(
         cpu,
         pid,
+        files_ptr,
+        cap_ptr,
+        cgroup_id,
+        dirfd,
         path,
         flags as u32,
         0,
         0,
+        audit_uid_gid,
         euid,
         egid,
         event_seq,

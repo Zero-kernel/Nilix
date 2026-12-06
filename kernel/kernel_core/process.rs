@@ -745,6 +745,14 @@ pub trait FileOps: Send + Sync {
         None
     }
 
+    /// Lock-free VFS directory check for `*at` dirfd fast paths:
+    /// - `Some(true)`: VFS `FileHandle` opened on a directory (safe to inline-clone).
+    /// - `Some(false)`: VFS `FileHandle` opened on a non-directory (`ENOTDIR`).
+    /// - `None`: non-VFS descriptor such as pipe/socket/console (`ENOTDIR`).
+    fn is_vfs_dir(&self) -> Option<bool> {
+        None
+    }
+
     /// Returns a cloned `/dev/net/tun` endpoint handle if this descriptor refers
     /// to an open `/dev/net/tun` file (caller MUST drop the returned handle
     /// strictly outside the `Process` lock).

@@ -2933,10 +2933,102 @@ impl Vfs {
         path::resolve_abs_root_fast(view, name, final_link, euid, egid)
     }
 
+    #[inline]
+    fn resolve_fast_cached(
+        view: &MountView,
+        dir_fd: Option<&FileDescriptor>,
+        name: &str,
+        final_link: FinalLink,
+        euid: u32,
+        egid: u32,
+    ) -> Result<Option<ResolvedPath>, FsError> {
+        if name.starts_with('/') {
+            return Self::resolve_abs_root_cached(view, name, final_link, euid, egid);
+        }
+        if name.is_empty() {
+            return Ok(None);
+        }
+        let Some(desc) = dir_fd else {
+            return Ok(None);
+        };
+        let handle = desc
+            .as_any()
+            .downcast_ref::<FileHandle>()
+            .ok_or(FsError::NotDir)?;
+        if !handle.inode().is_dir() {
+            return Err(FsError::NotDir);
+        }
+        let Some(pinned) = handle.pinned_mount() else {
+            return Ok(None);
+        };
+        let Some(active) = view.mounts.get(&pinned.id) else {
+            return Ok(None);
+        };
+        if !Arc::ptr_eq(&active.state, &pinned.state)
+            || !Arc::ptr_eq(&active.fs, &pinned.fs)
+            || handle.inode().fs_id() != active.fs.fs_id()
+        {
+            return Ok(None);
+        }
+        let follow = matches!(final_link, FinalLink::Follow);
+        let cache_ok =
+            !name.ends_with('/') && name.len() <= OPEN_PATH_CACHE_MAX_LEN && !name.contains('\0');
+        if cache_ok {
+            let seq = topology::structural_sequence();
+            let base_mnt_id = active.id;
+            let base_ino = handle.inode().ino();
+            if let Some(hit) = probe_open_path_cache(
+                seq,
+                view.epoch,
+                base_mnt_id,
+                base_ino,
+                euid,
+                egid,
+                follow,
+                name,
+            ) {
+                active.clear_expire_mark();
+                return Ok(Some(hit));
+            }
+            let base = ResolvedPath {
+                mount: active.clone(),
+                inode: handle.inode().clone(),
+                epoch: view.epoch,
+            };
+            let Some((resolved, all_static)) =
+                path::resolve_rel_base_fast_tracked(view, base, name, final_link, euid, egid)?
+            else {
+                return Ok(None);
+            };
+            if all_static {
+                insert_open_path_cache(
+                    seq,
+                    view.epoch,
+                    base_mnt_id,
+                    base_ino,
+                    euid,
+                    egid,
+                    follow,
+                    name,
+                    &resolved,
+                );
+            }
+            return Ok(Some(resolved));
+        }
+        let base = ResolvedPath {
+            mount: active.clone(),
+            inode: handle.inode().clone(),
+            epoch: view.epoch,
+        };
+        path::resolve_rel_base_fast_tracked(view, base, name, final_link, euid, egid)
+            .map(|opt| opt.map(|(resolved, _)| resolved))
+    }
+
     /// Zero-`OperationContext` fast path for `stat`/`lstat`/`newfstatat`/`statx`
-    /// on absolute paths in root mount/user namespace with default root & empty groups.
-    pub fn fast_stat_abs(
+    /// on absolute paths or `dirfd`-relative paths in root mount/user namespace.
+    pub fn fast_stat_at(
         &self,
+        dir_fd: Option<&FileDescriptor>,
         name: &str,
         follow: bool,
         euid: u32,
@@ -2960,7 +3052,7 @@ impl Vfs {
             if kernel_core::process::syscall_slow_event_seq() != event_seq {
                 return Ok(None);
             }
-            match Self::resolve_abs_root_cached(&view, name, final_link, euid, egid)? {
+            match Self::resolve_fast_cached(&view, dir_fd, name, final_link, euid, egid)? {
                 Some(r) => r,
                 None => return Ok(None),
             }
@@ -2970,10 +3062,25 @@ impl Vfs {
         Ok(Some((stat, resolved.mount.id)))
     }
 
-    /// Zero-`OperationContext` fast path for `access`/`faccessat2` on absolute paths.
-    #[allow(clippy::too_many_arguments)]
-    pub fn fast_access_abs(
+    /// Zero-`OperationContext` fast path for `stat`/`lstat`/`newfstatat`/`statx`
+    /// on absolute paths in root mount/user namespace with default root & empty groups.
+    pub fn fast_stat_abs(
         &self,
+        name: &str,
+        follow: bool,
+        euid: u32,
+        egid: u32,
+        event_seq: u64,
+    ) -> Result<Option<(Stat, u64)>, FsError> {
+        self.fast_stat_at(None, name, follow, euid, egid, event_seq)
+    }
+
+    /// Zero-`OperationContext` fast path for `access`/`faccessat`/`faccessat2`
+    /// on absolute paths or `dirfd`-relative paths.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fast_access_at(
+        &self,
+        dir_fd: Option<&FileDescriptor>,
         name: &str,
         mode: i32,
         follow: bool,
@@ -3002,7 +3109,8 @@ impl Vfs {
         if kernel_core::process::syscall_slow_event_seq() != event_seq {
             return Ok(None);
         }
-        let Some(resolved) = Self::resolve_abs_root_cached(&view, name, final_link, euid, egid)?
+        let Some(resolved) =
+            Self::resolve_fast_cached(&view, dir_fd, name, final_link, euid, egid)?
         else {
             return Ok(None);
         };
@@ -3034,9 +3142,29 @@ impl Vfs {
         Ok(Some(()))
     }
 
-    /// Zero-`OperationContext` fast path for `readlink`/`readlinkat` on absolute paths.
-    pub fn fast_readlink_abs_into(
+    /// Zero-`OperationContext` fast path for `access`/`faccessat2` on absolute paths.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fast_access_abs(
         &self,
+        name: &str,
+        mode: i32,
+        follow: bool,
+        check_uid: u32,
+        check_gid: u32,
+        euid: u32,
+        egid: u32,
+        event_seq: u64,
+    ) -> Result<Option<()>, FsError> {
+        self.fast_access_at(
+            None, name, mode, follow, check_uid, check_gid, euid, egid, event_seq,
+        )
+    }
+
+    /// Zero-`OperationContext` fast path for `readlink`/`readlinkat` on absolute
+    /// or `dirfd`-relative paths.
+    pub fn fast_readlink_at_into(
+        &self,
+        dir_fd: Option<&FileDescriptor>,
         name: &str,
         dst: &mut [u8],
         euid: u32,
@@ -3055,7 +3183,7 @@ impl Vfs {
             if kernel_core::process::syscall_slow_event_seq() != event_seq {
                 return Ok(None);
             }
-            match Self::resolve_abs_root_cached(&view, name, FinalLink::Return, euid, egid)? {
+            match Self::resolve_fast_cached(&view, dir_fd, name, FinalLink::Return, euid, egid)? {
                 Some(r) => r,
                 None => return Ok(None),
             }
@@ -3073,6 +3201,18 @@ impl Vfs {
         let copy_len = size.min(dst.len());
         dst[..copy_len].copy_from_slice(&small[..copy_len]);
         Ok(Some(copy_len))
+    }
+
+    /// Zero-`OperationContext` fast path for `readlink`/`readlinkat` on absolute paths.
+    pub fn fast_readlink_abs_into(
+        &self,
+        name: &str,
+        dst: &mut [u8],
+        euid: u32,
+        egid: u32,
+        event_seq: u64,
+    ) -> Result<Option<usize>, FsError> {
+        self.fast_readlink_at_into(None, name, dst, euid, egid, event_seq)
     }
 
     /// Zero-`OperationContext` fast path for `statfs` on absolute paths.
@@ -3126,15 +3266,16 @@ impl Vfs {
     }
 
     /// Zero-`OperationContext` fast path for pure `O_RDONLY` opens on existing
-    /// regular files via absolute paths in root mount/user namespace.
-    pub fn fast_open_rdonly_abs(
+    /// regular files via absolute or `dirfd`-relative paths in root mount/user namespace.
+    pub fn fast_open_rdonly_at(
         &self,
+        dir_fd: Option<&FileDescriptor>,
         name: &str,
         open_flags: u32,
         euid: u32,
         egid: u32,
         event_seq: u64,
-    ) -> Result<Option<FileDescriptor>, FsError> {
+    ) -> Result<Option<(FileDescriptor, u64, u64)>, FsError> {
         if !lsm::is_permissive_noop()
             || kernel_core::fs_notify::has_active_watches()
             || kernel_core::syscall::has_active_landlock_fs_domains()
@@ -3166,7 +3307,7 @@ impl Vfs {
             if kernel_core::process::syscall_slow_event_seq() != event_seq {
                 return Ok(None);
             }
-            match Self::resolve_abs_root_cached(&view, name, final_link, euid, egid)? {
+            match Self::resolve_fast_cached(&view, dir_fd, name, final_link, euid, egid)? {
                 Some(r) => r,
                 None => return Ok(None),
             }
@@ -3183,8 +3324,24 @@ impl Vfs {
         }
         resolved.mount.clear_expire_mark();
         let prepared = PreparedFileHandle::try_new()?.bind_mount_only_owned(resolved.mount);
-        let fd = prepared.finalize(resolved.inode, flags, true);
-        Ok(Some(fd))
+        let fd = resolved.inode.open(flags, prepared)?;
+        if fd.is_namespace_fd() {
+            return Ok(None);
+        }
+        Ok(Some((fd, stat.dev, stat.ino)))
+    }
+
+    /// Zero-`OperationContext` fast path for pure `O_RDONLY` opens on existing
+    /// regular files via absolute paths in root mount/user namespace.
+    pub fn fast_open_rdonly_abs(
+        &self,
+        name: &str,
+        open_flags: u32,
+        euid: u32,
+        egid: u32,
+        event_seq: u64,
+    ) -> Result<Option<(FileDescriptor, u64, u64)>, FsError> {
+        self.fast_open_rdonly_at(None, name, open_flags, euid, egid, event_seq)
     }
 
     /// Zero-`OperationContext` single-lock fast path for creating a brand-new
@@ -3258,7 +3415,10 @@ impl Vfs {
             } else {
                 None
             };
-            let eff_perm = ((mode as u16) & 0o7777) & !umask;
+            let mut eff_perm = ((mode as u16) & 0o7777) & !umask;
+            if euid != 0 {
+                eff_perm &= !0o6000;
+            }
             let mutation = topology.setup(euid, egid);
             let inode = parent.mount.fs.create(
                 &parent.inode,
@@ -3577,11 +3737,13 @@ impl Vfs {
         Ok(None)
     }
 
-    /// Zero-`OperationContext` single-lock fast path for `utimensat(AT_FDCWD, abs, ...)`
-    /// in root mount/user namespace with empty groups and permissive LSM.
+    /// Zero-`OperationContext` single-lock fast path for `utimensat`/`futimesat`/`utimes`/`utime`
+    /// on absolute or `dirfd`-relative paths in root mount/user namespace with empty groups
+    /// and permissive LSM.
     #[allow(clippy::too_many_arguments)]
-    pub fn fast_utimens_abs(
+    pub fn fast_utimens_at(
         &self,
+        dir_fd: Option<&FileDescriptor>,
         name: &str,
         atime: kernel_core::syscall::VfsUtimeSpec,
         mtime: kernel_core::syscall::VfsUtimeSpec,
@@ -3603,12 +3765,13 @@ impl Vfs {
             FinalLink::Follow
         };
         let both_omit = matches!(atime, VfsUtimeSpec::Omit) && matches!(mtime, VfsUtimeSpec::Omit);
-        let topology = topology::write();
+        let mut topology = topology::write_inode_metadata();
         let view = table.view.read();
         if kernel_core::process::syscall_slow_event_seq() != event_seq {
             return Ok(None);
         }
-        let Some(resolved) = path::resolve_abs_root_fast(&view, name, final_link, euid, egid)?
+        let Some(resolved) =
+            Self::resolve_fast_cached(&view, dir_fd, name, final_link, euid, egid)?
         else {
             return Ok(None);
         };
@@ -3617,12 +3780,18 @@ impl Vfs {
             let _ = resolved.inode.stat()?;
             return Ok(Some(()));
         }
+        if resolved.mount.fs.fs_type() == "overlay" {
+            return Ok(None);
+        }
         if resolved.mount.is_readonly() {
             return Err(FsError::ReadOnly);
         }
         let has_explicit_set =
             matches!(atime, VfsUtimeSpec::Set { .. }) || matches!(mtime, VfsUtimeSpec::Set { .. });
         let stat = resolved.inode.stat()?;
+        if stat.mode.is_dir() {
+            topology.mark_structural();
+        }
         if euid != 0 && euid != stat.uid {
             if has_explicit_set {
                 return Err(FsError::NotPermitted);
@@ -3652,6 +3821,21 @@ impl Vfs {
         };
         resolved.inode.setattr(&attr, &mutation)?;
         Ok(Some(()))
+    }
+
+    /// Zero-`OperationContext` single-lock fast path for `utimensat(AT_FDCWD, abs, ...)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fast_utimens_abs(
+        &self,
+        name: &str,
+        atime: kernel_core::syscall::VfsUtimeSpec,
+        mtime: kernel_core::syscall::VfsUtimeSpec,
+        nofollow: bool,
+        euid: u32,
+        egid: u32,
+        event_seq: u64,
+    ) -> Result<Option<()>, FsError> {
+        self.fast_utimens_at(None, name, atime, mtime, nofollow, euid, egid, event_seq)
     }
 
     /// Zero-`OperationContext` single-lock fast path for `unlink`/`unlinkat(AT_FDCWD, abs, 0)`.
@@ -13192,6 +13376,394 @@ mod tests {
         vfs.umount_in_namespace(&ROOT_MNT_NAMESPACE, "/sub")
             .expect("cached open entry must never pin mount against umount");
         assert_eq!(OPEN_PATH_CACHE_DIRTY_MASK.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn fast_at_dirfd_stat_access_readlink_open_utimens_and_cache_invalidation() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        lsm::init();
+        let vfs = fixture();
+
+        vfs.create_trusted("/dir", FileMode::directory(0o755))
+            .unwrap();
+        vfs.create_trusted("/dir/sub", FileMode::directory(0o755))
+            .unwrap();
+        let f = vfs
+            .create_trusted("/dir/file.txt", FileMode::regular(0o644))
+            .unwrap();
+        f.write_at(0, b"hello-dirfd").unwrap();
+        drop(f);
+        let nested = vfs
+            .create_trusted("/dir/sub/nested.txt", FileMode::regular(0o644))
+            .unwrap();
+        nested.write_at(0, b"nested").unwrap();
+        drop(nested);
+        vfs.symlink_trusted("/dir/link", "file.txt").unwrap();
+
+        let open_ctx = |path: &str, flags: u32| {
+            let ctx = context_at(&vfs, "/", "/", 0);
+            vfs.open_at_authorized_with_stat(
+                None,
+                path,
+                OpenFlags::from_bits(flags),
+                0,
+                ResolveFlags::empty(),
+                PreparedFileHandle::try_new,
+                ctx,
+                true,
+                |_, _, _| Ok(()),
+            )
+            .unwrap()
+            .0
+        };
+        let dir_fd = open_ctx("/dir", OpenFlags::O_RDONLY | OpenFlags::O_DIRECTORY);
+        let file_fd = open_ctx("/dir/file.txt", OpenFlags::O_RDONLY);
+        assert_eq!(dir_fd.is_vfs_dir(), Some(true));
+        assert_eq!(file_fd.is_vfs_dir(), Some(false));
+
+        let seq = kernel_core::process::syscall_slow_event_seq();
+
+        // stat relative to dirfd (miss + hit) matches fast_stat_abs.
+        let (st_abs, mnt_abs) = vfs
+            .fast_stat_abs("/dir/file.txt", true, 0, 0, seq)
+            .unwrap()
+            .expect("abs fast stat");
+        let (st_rel1, mnt_rel1) = vfs
+            .fast_stat_at(Some(&dir_fd), "file.txt", true, 0, 0, seq)
+            .unwrap()
+            .expect("rel fast stat miss");
+        let (st_rel2, mnt_rel2) = vfs
+            .fast_stat_at(Some(&dir_fd), "file.txt", true, 0, 0, seq)
+            .unwrap()
+            .expect("rel fast stat cache hit");
+        assert_eq!(st_abs.ino, st_rel1.ino);
+        assert_eq!(st_abs.size, st_rel1.size);
+        assert_eq!(st_rel1.ino, st_rel2.ino);
+        assert_eq!(st_rel1.size, st_rel2.size);
+        assert_eq!(mnt_abs, mnt_rel1);
+        assert_eq!(mnt_rel1, mnt_rel2);
+        assert_ne!(OPEN_PATH_CACHE_DIRTY_MASK.load(Ordering::Acquire), 0);
+
+        // Multi-component relative path and non-following symlink stat.
+        let (st_nested, _) = vfs
+            .fast_stat_at(Some(&dir_fd), "sub/nested.txt", true, 0, 0, seq)
+            .unwrap()
+            .expect("nested rel fast stat");
+        assert_eq!(st_nested.size, 6);
+        let (st_link, _) = vfs
+            .fast_stat_at(Some(&dir_fd), "link", false, 0, 0, seq)
+            .unwrap()
+            .expect("nofollow symlink stat");
+        assert!(st_link.mode.is_symlink());
+        assert!(vfs
+            .fast_stat_at(Some(&dir_fd), "link", true, 0, 0, seq)
+            .unwrap()
+            .is_none());
+        assert!(vfs
+            .fast_stat_at(Some(&dir_fd), "../dir/file.txt", true, 0, 0, seq)
+            .unwrap()
+            .is_none());
+
+        // Non-directory dirfd -> ENOTDIR for relative path, ignored for absolute path.
+        assert!(matches!(
+            vfs.fast_stat_at(Some(&file_fd), "file.txt", true, 0, 0, seq),
+            Err(FsError::NotDir)
+        ));
+        assert!(vfs
+            .fast_stat_at(Some(&file_fd), "/dir/file.txt", true, 0, 0, seq)
+            .unwrap()
+            .is_some());
+
+        // access relative to dirfd: R_OK allowed for uid 1000, W_OK denied, bad mode -> EINVAL.
+        assert_eq!(
+            vfs.fast_access_at(
+                Some(&dir_fd),
+                "file.txt",
+                4,
+                true,
+                1000,
+                1000,
+                1000,
+                1000,
+                seq
+            )
+            .unwrap(),
+            Some(())
+        );
+        assert!(matches!(
+            vfs.fast_access_at(
+                Some(&dir_fd),
+                "file.txt",
+                2,
+                true,
+                1000,
+                1000,
+                1000,
+                1000,
+                seq
+            ),
+            Err(FsError::PermDenied)
+        ));
+        assert!(matches!(
+            vfs.fast_access_at(
+                Some(&dir_fd),
+                "file.txt",
+                8,
+                true,
+                1000,
+                1000,
+                1000,
+                1000,
+                seq
+            ),
+            Err(FsError::Invalid)
+        ));
+
+        // readlinkat relative to dirfd: symlink returns target, regular file returns EINVAL.
+        let mut link_buf = [0u8; 32];
+        let n = vfs
+            .fast_readlink_at_into(Some(&dir_fd), "link", &mut link_buf, 0, 0, seq)
+            .unwrap()
+            .expect("rel readlink hit");
+        assert_eq!(&link_buf[..n], b"file.txt");
+        assert!(matches!(
+            vfs.fast_readlink_at_into(Some(&dir_fd), "file.txt", &mut link_buf, 0, 0, seq),
+            Err(FsError::Invalid)
+        ));
+
+        // openat O_RDONLY relative to dirfd reads expected content & returns (dev, ino);
+        // O_NOFOLLOW on symlink -> ELOOP.
+        let (opened, open_dev, open_ino) = vfs
+            .fast_open_rdonly_at(Some(&dir_fd), "file.txt", OpenFlags::O_RDONLY, 0, 0, seq)
+            .unwrap()
+            .expect("rel fast open");
+        assert_eq!(open_dev, st_abs.dev);
+        assert_eq!(open_ino, st_abs.ino);
+        let mut data = [0u8; 32];
+        let nr = opened
+            .as_any()
+            .downcast_ref::<FileHandle>()
+            .expect("FileHandle")
+            .inode()
+            .read_at(0, &mut data)
+            .unwrap();
+        assert_eq!(&data[..nr], b"hello-dirfd");
+        drop(opened);
+        assert!(matches!(
+            vfs.fast_open_rdonly_at(
+                Some(&dir_fd),
+                "link",
+                OpenFlags::O_RDONLY | OpenFlags::O_NOFOLLOW,
+                0,
+                0,
+                seq
+            ),
+            Err(FsError::SymlinkLoop)
+        ));
+
+        // Non-root fast_open_create_abs strips set-ID bits (matching creation_mode).
+        assert_eq!(
+            vfs.fast_chmod_abs("/dir", 0o777, false, 0, 0, seq).unwrap(),
+            Some(())
+        );
+        let created_nonroot = vfs
+            .fast_open_create_abs(
+                "/dir/nonroot_suid.txt",
+                OpenFlags::O_CREAT | OpenFlags::O_WRONLY,
+                0o6755,
+                0o022,
+                1000,
+                1000,
+                seq,
+            )
+            .unwrap()
+            .expect("non-root fast_open_create_abs");
+        drop(created_nonroot);
+        let (st_nonroot, _) = vfs
+            .fast_stat_at(Some(&dir_fd), "nonroot_suid.txt", true, 0, 0, seq)
+            .unwrap()
+            .unwrap();
+        assert_eq!(st_nonroot.mode.perm, 0o0755);
+        vfs.unlink_trusted("/dir/nonroot_suid.txt", Some(false))
+            .unwrap();
+        assert_eq!(
+            vfs.fast_chmod_abs("/dir", 0o755, false, 0, 0, seq).unwrap(),
+            Some(())
+        );
+
+        // utimensat relative to dirfd updates timestamps on regular file without clearing cache.
+        assert_eq!(
+            vfs.fast_utimens_at(
+                Some(&dir_fd),
+                "file.txt",
+                kernel_core::syscall::VfsUtimeSpec::Set {
+                    sec: 1234,
+                    nsec: 567
+                },
+                kernel_core::syscall::VfsUtimeSpec::Set {
+                    sec: 2345,
+                    nsec: 678
+                },
+                false,
+                0,
+                0,
+                seq,
+            )
+            .unwrap(),
+            Some(())
+        );
+        assert_ne!(OPEN_PATH_CACHE_DIRTY_MASK.load(Ordering::Acquire), 0);
+        let (st_after, _) = vfs
+            .fast_stat_at(Some(&dir_fd), "file.txt", true, 0, 0, seq)
+            .unwrap()
+            .unwrap();
+        assert_eq!(st_after.atime.sec, 1234);
+        assert_eq!(st_after.atime.nsec, 567);
+        assert_eq!(st_after.mtime.sec, 2345);
+        assert_eq!(st_after.mtime.nsec, 678);
+
+        // Chmod directory 0o600 must invalidate OPEN_PATH_CACHE and deny search for uid 1000.
+        assert_eq!(
+            vfs.fast_chmod_abs("/dir", 0o600, false, 0, 0, seq).unwrap(),
+            Some(())
+        );
+        assert_eq!(OPEN_PATH_CACHE_DIRTY_MASK.load(Ordering::Acquire), 0);
+        assert!(matches!(
+            vfs.fast_stat_at(Some(&dir_fd), "file.txt", true, 1000, 1000, seq),
+            Err(FsError::PermDenied)
+        ));
+        assert_eq!(
+            vfs.fast_chmod_abs("/dir", 0o755, false, 0, 0, seq).unwrap(),
+            Some(())
+        );
+
+        // Populate cache again, rename file, and verify stale relative name returns NotFound.
+        assert!(vfs
+            .fast_stat_at(Some(&dir_fd), "file.txt", true, 0, 0, seq)
+            .unwrap()
+            .is_some());
+        vfs.rename_trusted("/dir/file.txt", "/dir/moved.txt", false)
+            .unwrap();
+        assert!(matches!(
+            vfs.fast_stat_at(Some(&dir_fd), "file.txt", true, 0, 0, seq),
+            Err(FsError::NotFound)
+        ));
+        assert!(vfs
+            .fast_stat_at(Some(&dir_fd), "moved.txt", true, 0, 0, seq)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn fast_at_dirfd_opath_succeeds_and_detached_mount_falls_back() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        lsm::init();
+        let vfs = fixture();
+
+        vfs.create_trusted("/mnt", FileMode::directory(0o755))
+            .unwrap();
+        let sub_fs = RamFs::try_new().unwrap();
+        vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/mnt", sub_fs)
+            .unwrap();
+        let f = vfs
+            .create_trusted("/mnt/data.txt", FileMode::regular(0o644))
+            .unwrap();
+        f.write_at(0, b"submount").unwrap();
+        drop(f);
+
+        let ctx = context_at(&vfs, "/", "/", 0);
+        let (opath_dir_fd, _) = vfs
+            .open_at_authorized_with_stat(
+                None,
+                "/mnt",
+                OpenFlags::from_bits(OpenFlags::O_PATH | OpenFlags::O_DIRECTORY),
+                0,
+                ResolveFlags::empty(),
+                PreparedFileHandle::try_new,
+                ctx,
+                true,
+                |_, _, _| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(opath_dir_fd.is_vfs_dir(), Some(true));
+
+        let seq = kernel_core::process::syscall_slow_event_seq();
+        // O_PATH directory fd works on fast_stat_at and fast_open_rdonly_at.
+        let (st, _) = vfs
+            .fast_stat_at(Some(&opath_dir_fd), "data.txt", true, 0, 0, seq)
+            .unwrap()
+            .expect("O_PATH dirfd fast stat");
+        assert_eq!(st.size, 8);
+        let (opened, open_dev, open_ino) = vfs
+            .fast_open_rdonly_at(
+                Some(&opath_dir_fd),
+                "data.txt",
+                OpenFlags::O_RDONLY,
+                0,
+                0,
+                seq,
+            )
+            .unwrap()
+            .expect("O_PATH dirfd fast open");
+        assert_eq!(open_dev, st.dev);
+        assert_eq!(open_ino, st.ino);
+        drop(opened);
+
+        // Detach `/mnt` with MNT_DETACH while opath_dir_fd is still open:
+        // fast path must fall back cleanly (`Ok(None)`), never using stale view.
+        let umount_ctx = context_at(&vfs, "/", "/", 0);
+        vfs.umount2_syscall_with_context("/mnt", 2, true, Some(umount_ctx))
+            .unwrap();
+        assert!(vfs
+            .fast_stat_at(Some(&opath_dir_fd), "data.txt", true, 0, 0, seq)
+            .unwrap()
+            .is_none());
+        assert!(vfs
+            .fast_open_rdonly_at(
+                Some(&opath_dir_fd),
+                "data.txt",
+                OpenFlags::O_RDONLY,
+                0,
+                0,
+                seq
+            )
+            .unwrap()
+            .is_none());
+
+        // Pinned bpffs object reports FileType::Regular, but BpfPinnedInode::open
+        // must reject direct opens with ENXIO (FsError::NoDevice) on the dirfd fast path.
+        vfs.create_trusted("/bpf", FileMode::directory(0o755))
+            .unwrap();
+        let bpffs = crate::bpffs::BpfFs::try_new().unwrap();
+        bpffs
+            .root_inode()
+            .as_any()
+            .downcast_ref::<crate::bpffs::BpfDirInode>()
+            .unwrap()
+            .pin_object("prog", Arc::new(42u32), 0, 0)
+            .unwrap();
+        vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/bpf", bpffs)
+            .unwrap();
+        let bpf_ctx = context_at(&vfs, "/", "/", 0);
+        let (bpf_dir_fd, _) = vfs
+            .open_at_authorized_with_stat(
+                None,
+                "/bpf",
+                OpenFlags::from_bits(OpenFlags::O_RDONLY | OpenFlags::O_DIRECTORY),
+                0,
+                ResolveFlags::empty(),
+                PreparedFileHandle::try_new,
+                bpf_ctx,
+                true,
+                |_, _, _| Ok(()),
+            )
+            .unwrap();
+        assert!(matches!(
+            vfs.fast_open_rdonly_at(Some(&bpf_dir_fd), "prog", OpenFlags::O_RDONLY, 0, 0, seq),
+            Err(FsError::NoDevice)
+        ));
     }
 
     #[test]
