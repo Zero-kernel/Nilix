@@ -1104,28 +1104,44 @@ pub fn sem_get(
     Ok(id)
 }
 
-/// Single-operation uncontended fast path for `semop`/`semtimedop` (zero 1 KiB
-/// stack array init, zero blocking, safe for Tier-1 dispatch).
-/// Returns `None` if the operation would block or requires multi-op/SEM_UNDO handling.
+/// Maximum number of `Sembuf` operations handled on the zero-alloc Tier-1
+/// non-blocking fast path (`try_sem_op_batch_nonblock`).
+pub const FAST_SEM_MAX_OPS: usize = 8;
+
+/// Multi-operation (`1..=FAST_SEM_MAX_OPS`) uncontended fast path for
+/// `semop`/`semtimedop` (zero heap allocation, atomic all-or-nothing simulation,
+/// safe for Tier-1 dispatch).
+/// Returns `None` if any operation would block, carries `SEM_UNDO`, or exceeds
+/// `FAST_SEM_MAX_OPS`.
 #[allow(clippy::too_many_arguments)]
-pub fn try_sem_op_single_nonblock(
+pub fn try_sem_op_batch_nonblock(
     ipc_ns_id: u64,
     semid: i32,
-    op: Sembuf,
+    ops: &[Sembuf],
     tgid: usize,
     euid: u32,
     egid: u32,
     has_cap_ipc_owner: bool,
 ) -> Option<Result<(), SyscallError>> {
-    if (op.sem_flg & (SEM_UNDO as i16)) != 0 {
+    if ops.is_empty() || ops.len() > FAST_SEM_MAX_OPS {
         return None;
+    }
+    let mut need_write = false;
+    let mut need_read = false;
+    for op in ops {
+        if (op.sem_flg & (SEM_UNDO as i16)) != 0 {
+            return None;
+        }
+        if op.sem_op == 0 {
+            need_read = true;
+        } else {
+            need_write = true;
+        }
     }
     let arr = match SEM_TABLE.read().get(&semid).cloned() {
         Some(a) => a,
         None => return Some(Err(SyscallError::EINVAL)),
     };
-    let need_write = op.sem_op != 0;
-    let need_read = op.sem_op == 0;
     let mut inner = arr.inner.lock();
     if inner.removed {
         return Some(Err(SyscallError::EIDRM));
@@ -1144,41 +1160,91 @@ pub fn try_sem_op_single_nonblock(
     ) {
         return Some(Err(e));
     }
-    let idx = op.sem_num as usize;
-    if idx >= inner.sems.len() {
-        return Some(Err(SyscallError::EFBIG));
+    let nsems = inner.sems.len();
+    // Simulate all operations atomically on compact stack staging arrays so
+    // duplicate `sem_num` entries see earlier deltas and a later failure/block
+    // never mutates semaphore state.
+    let mut staged_num = [0u16; FAST_SEM_MAX_OPS];
+    let mut staged_val = [0i32; FAST_SEM_MAX_OPS];
+    let mut staged_len = 0usize;
+    for op in ops {
+        let idx = op.sem_num as usize;
+        if idx >= nsems {
+            return Some(Err(SyscallError::EFBIG));
+        }
+        let slot_idx = staged_num[..staged_len]
+            .iter()
+            .position(|&n| n == op.sem_num);
+        let cur = match slot_idx {
+            Some(s) => staged_val[s],
+            None => inner.sems.as_slice()[idx].val,
+        };
+        if op.sem_op == 0 {
+            if cur != 0 {
+                return if (op.sem_flg & (IPC_NOWAIT as i16)) != 0 {
+                    Some(Err(SyscallError::EAGAIN))
+                } else {
+                    None
+                };
+            }
+        } else {
+            let next = cur.saturating_add(op.sem_op as i32);
+            if next < 0 {
+                return if (op.sem_flg & (IPC_NOWAIT as i16)) != 0 {
+                    Some(Err(SyscallError::EAGAIN))
+                } else {
+                    None
+                };
+            }
+            if next > SEM_VMX {
+                return Some(Err(SyscallError::ERANGE));
+            }
+            match slot_idx {
+                Some(s) => staged_val[s] = next,
+                None => {
+                    staged_num[staged_len] = op.sem_num;
+                    staged_val[staged_len] = next;
+                    staged_len += 1;
+                }
+            }
+        }
     }
-    let cur = inner.sems.as_slice()[idx].val;
-    if op.sem_op == 0 {
-        if cur != 0 {
-            return if (op.sem_flg & (IPC_NOWAIT as i16)) != 0 {
-                Some(Err(SyscallError::EAGAIN))
-            } else {
-                None
-            };
-        }
-    } else {
-        let next = cur.saturating_add(op.sem_op as i32);
-        if next < 0 {
-            return if (op.sem_flg & (IPC_NOWAIT as i16)) != 0 {
-                Some(Err(SyscallError::EAGAIN))
-            } else {
-                None
-            };
-        }
-        if next > SEM_VMX {
-            return Some(Err(SyscallError::ERANGE));
-        }
-        let s = &mut inner.sems.as_mut_slice()[idx];
-        s.val = next;
+    for i in 0..staged_len {
+        let s = &mut inner.sems.as_mut_slice()[staged_num[i] as usize];
+        s.val = staged_val[i];
         s.pid = tgid as i32;
     }
     inner.otime = now_unix_sec();
     drop(inner);
-    if arr.wait_q.has_waiters() {
-        arr.wait_q.wake_all();
-    }
+    // Advance wake epoch unconditionally so a waiter racing between releasing
+    // `arr.inner` and entering `wait_since` cannot miss a wakeup (`wake_all`
+    // skips registry lookup when no waiters are registered).
+    arr.wait_q.wake_all();
     Some(Ok(()))
+}
+
+/// Single-operation uncontended fast path for `semop`/`semtimedop` (zero 1 KiB
+/// stack array init, zero blocking, safe for Tier-1 dispatch).
+/// Returns `None` if the operation would block or requires `SEM_UNDO` handling.
+#[allow(clippy::too_many_arguments)]
+pub fn try_sem_op_single_nonblock(
+    ipc_ns_id: u64,
+    semid: i32,
+    op: Sembuf,
+    tgid: usize,
+    euid: u32,
+    egid: u32,
+    has_cap_ipc_owner: bool,
+) -> Option<Result<(), SyscallError>> {
+    try_sem_op_batch_nonblock(
+        ipc_ns_id,
+        semid,
+        core::slice::from_ref(&op),
+        tgid,
+        euid,
+        egid,
+        has_cap_ipc_owner,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3585,5 +3651,97 @@ impl PosixMq {
                 Ok(())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sem_op_batch_nonblock_atomic_commit_and_rollback() {
+        let ns = 0x5e01u64;
+        let semid =
+            sem_get(ns, IPC_PRIVATE, 2, IPC_CREAT | 0o600, 1000, 1000, false).expect("sem_get");
+
+        // Multi-op batch on the same semaphore (+2, -1) and second semaphore (+3) commits atomically.
+        let batch_ok = [
+            Sembuf {
+                sem_num: 0,
+                sem_op: 2,
+                sem_flg: 0,
+            },
+            Sembuf {
+                sem_num: 0,
+                sem_op: -1,
+                sem_flg: 0,
+            },
+            Sembuf {
+                sem_num: 1,
+                sem_op: 3,
+                sem_flg: 0,
+            },
+        ];
+        let arr = SEM_TABLE
+            .read()
+            .get(&semid)
+            .cloned()
+            .expect("sem array registered");
+        let epoch_before = arr.wait_q.wake_epoch();
+        assert_eq!(
+            try_sem_op_batch_nonblock(ns, semid, &batch_ok, 42, 1000, 1000, false),
+            Some(Ok(()))
+        );
+        assert!(
+            arr.wait_q.wake_epoch() > epoch_before,
+            "semop batch commit must advance wait_q wake_epoch unconditionally"
+        );
+        let vals = sem_ctl_getall(ns, semid, 1000, 1000, false).expect("getall after commit");
+        assert_eq!(vals.as_slice(), &[1u16, 3u16]);
+
+        // Failing second op (IPC_NOWAIT underflow) must leave sem 0 untouched.
+        let batch_fail = [
+            Sembuf {
+                sem_num: 0,
+                sem_op: 5,
+                sem_flg: 0,
+            },
+            Sembuf {
+                sem_num: 1,
+                sem_op: -10,
+                sem_flg: IPC_NOWAIT as i16,
+            },
+        ];
+        assert_eq!(
+            try_sem_op_batch_nonblock(ns, semid, &batch_fail, 42, 1000, 1000, false),
+            Some(Err(SyscallError::EAGAIN))
+        );
+        let vals2 = sem_ctl_getall(ns, semid, 1000, 1000, false).expect("getall after rollback");
+        assert_eq!(vals2.as_slice(), &[1u16, 3u16]);
+
+        // Blocking op without IPC_NOWAIT returns None (fallback to blocking sem_timedop).
+        let batch_block = [Sembuf {
+            sem_num: 0,
+            sem_op: -5,
+            sem_flg: 0,
+        }];
+        assert_eq!(
+            try_sem_op_batch_nonblock(ns, semid, &batch_block, 42, 1000, 1000, false),
+            None
+        );
+
+        // SEM_UNDO returns None (fallback to undo-aware sem_timedop).
+        let batch_undo = [Sembuf {
+            sem_num: 0,
+            sem_op: 1,
+            sem_flg: SEM_UNDO,
+        }];
+        assert_eq!(
+            try_sem_op_batch_nonblock(ns, semid, &batch_undo, 42, 1000, 1000, false),
+            None
+        );
+
+        // Clean up semaphore set.
+        sem_ctl_rmid(ns, semid, 1000, false).expect("rmid");
     }
 }

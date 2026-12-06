@@ -857,20 +857,43 @@ pub(super) fn sys_semop_fast_on_cpu(
     nsops: usize,
     timeout: *const u8,
 ) -> Option<SyscallResult> {
-    if nsops != 1 || sops.is_null() {
+    if nsops == 0 || nsops > ipc_sysv::FAST_SEM_MAX_OPS || sops.is_null() {
         return None;
     }
-    if !timeout.is_null() && copy_user_timespec_rel_ns(timeout).is_err() {
-        return None;
+    if !timeout.is_null() {
+        let mut ts_raw = [0u8; 16];
+        if crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut ts_raw, timeout).is_err() {
+            return Some(Err(SyscallError::EFAULT));
+        }
+        let tv_sec = i64::from_ne_bytes(ts_raw[0..8].try_into().unwrap());
+        let tv_nsec = i64::from_ne_bytes(ts_raw[8..16].try_into().unwrap());
+        if tv_sec < 0 || !(0..1_000_000_000).contains(&tv_nsec) {
+            return Some(Err(SyscallError::EINVAL));
+        }
     }
-    let mut raw = [0u8; core::mem::size_of::<Sembuf>()];
-    if crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut raw, sops).is_err() {
+    let elem_size = core::mem::size_of::<Sembuf>();
+    let total_bytes = nsops * elem_size;
+    let mut raw = [0u8; ipc_sysv::FAST_SEM_MAX_OPS * core::mem::size_of::<Sembuf>()];
+    if crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut raw[..total_bytes], sops).is_err()
+    {
         return Some(Err(SyscallError::EFAULT));
     }
-    // lint-repr-c-copy: allow (Sembuf is 6B Linux ABI struct)
-    let op: Sembuf = unsafe { core::ptr::read_unaligned(raw.as_ptr().cast::<Sembuf>()) };
-    ipc_sysv::try_sem_op_single_nonblock(ipc_ns_id, semid, op, tgid, euid, egid, has_cap_ipc_owner)
-        .map(|r| r.map(|()| 0))
+    let mut ops = [Sembuf::default(); ipc_sysv::FAST_SEM_MAX_OPS];
+    for (i, slot) in ops.iter_mut().take(nsops).enumerate() {
+        // lint-repr-c-copy: allow (Sembuf is 6B packed Linux ABI struct)
+        *slot =
+            unsafe { core::ptr::read_unaligned(raw.as_ptr().add(i * elem_size).cast::<Sembuf>()) };
+    }
+    ipc_sysv::try_sem_op_batch_nonblock(
+        ipc_ns_id,
+        semid,
+        &ops[..nsops],
+        tgid,
+        euid,
+        egid,
+        has_cap_ipc_owner,
+    )
+    .map(|r| r.map(|()| 0))
 }
 
 /// Fast-leaf `msgsnd(69)` for small payloads (`<= 256B`) when non-blocking.

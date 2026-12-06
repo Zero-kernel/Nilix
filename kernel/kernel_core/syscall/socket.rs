@@ -1572,60 +1572,247 @@ pub(super) fn sys_bind(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> Syscal
 /// - Verifies CapRights::BIND if auto-bind is needed
 /// - Invokes LSM hook_net_listen for policy check
 /// - Auto-binds to ephemeral port if not already bound
-pub(super) fn sys_listen(fd: i32, backlog: i32) -> SyscallResult {
-    if let Some((cap_id, unix_id, _nonblock)) = try_unix_handle_from_fd(fd)? {
-        return sys_unix_listen(cap_id, unix_id, backlog);
+enum ResolvedListenTarget {
+    Unix {
+        cap_id: cap::CapId,
+        unix_id: u64,
+        cached_sock: Option<Arc<crate::unix_socket::UnixSocketState>>,
+        rights: cap::CapRights,
+    },
+    Inet {
+        cap_id: cap::CapId,
+        socket_id: u64,
+        rights: cap::CapRights,
+        has_net_bind_cap: bool,
+    },
+}
+
+#[inline]
+fn resolve_listen_fd_checked<F, H>(
+    desc: &crate::process::FileDescriptor,
+    backlog: i32,
+    mut check_cap: F,
+    mut has_net_bind: H,
+) -> Result<ResolvedListenTarget, SyscallError>
+where
+    F: FnMut(
+        cap::CapId,
+        &dyn Fn(&cap::CapEntry) -> Result<cap::CapRights, SyscallError>,
+    ) -> Result<cap::CapRights, SyscallError>,
+    H: FnMut() -> bool,
+{
+    let any = desc.as_any();
+    if let Some(usf) = any.downcast_ref::<UnixSocketFile>() {
+        let cap_id = usf.cap_id_val();
+        let unix_id = usf.unix_id;
+        let rights = check_cap(cap_id, &|entry| match &entry.object {
+            cap::CapObject::UnixSocket(ref h) if h.socket_id == unix_id => Ok(entry.rights),
+            _ => Err(SyscallError::ENOTSOCK),
+        })?;
+        return Ok(ResolvedListenTarget::Unix {
+            cap_id,
+            unix_id,
+            cached_sock: usf.cached_sock_upgrade(),
+            rights,
+        });
     }
-    if try_netlink_handle_from_fd(fd)?.is_some() || try_packet_handle_from_fd(fd)?.is_some() {
+    if any.is::<NetlinkSocketFile>() || any.is::<PacketSocketFile>() {
         return Err(SyscallError::EOPNOTSUPP);
     }
     if backlog < 0 {
         return Err(SyscallError::EINVAL);
     }
-
-    let (cap_id, socket_id, _nonblock) = socket_handle_from_fd(fd)?;
-    let (entry, socket) = resolve_socket(cap_id, socket_id)?;
-
-    // Only TCP sockets can listen
-    if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
-        return Err(SyscallError::EOPNOTSUPP);
+    if let Some(sf) = any.downcast_ref::<SocketFile>() {
+        let cap_id = sf.cap_id_val();
+        let socket_id = sf.socket_id;
+        let rights = check_cap(cap_id, &|entry| match &entry.object {
+            cap::CapObject::Socket(ref h) if h.socket_id == socket_id => Ok(entry.rights),
+            _ => Err(SyscallError::ENOTSOCK),
+        })?;
+        return Ok(ResolvedListenTarget::Inet {
+            cap_id,
+            socket_id,
+            rights,
+            has_net_bind_cap: has_net_bind(),
+        });
     }
+    Err(SyscallError::ENOTSOCK)
+}
 
-    // LISTEN right required for listen()
-    if !entry.rights.allows(cap::CapRights::LISTEN) {
-        return Err(SyscallError::EACCES);
+#[inline]
+fn execute_listen_target(
+    target: ResolvedListenTarget,
+    caller_ns_id: cap::NamespaceId,
+    backlog: i32,
+    ctx: &lsm::ProcessCtx,
+    is_host_root: bool,
+) -> SyscallResult {
+    match target {
+        ResolvedListenTarget::Unix {
+            cap_id,
+            unix_id,
+            cached_sock,
+            rights,
+        } => {
+            let sock = match cached_sock {
+                Some(s) => s,
+                None => crate::unix_socket::get_unix_socket(unix_id).ok_or(SyscallError::EBADF)?,
+            };
+            if sock.net_ns_id != caller_ns_id {
+                return Err(SyscallError::EACCES);
+            }
+            if !rights.allows(cap::CapRights::LISTEN) {
+                return Err(SyscallError::EACCES);
+            }
+            let effective_backlog = if backlog <= 0 { 1u32 } else { backlog as u32 };
+            if !lsm::is_permissive_noop() {
+                let lsm_ctx = sock.lsm_ctx(Some(cap_id));
+                lsm::hook_net_listen(ctx, &lsm_ctx, effective_backlog)
+                    .map_err(lsm_error_to_syscall)?;
+            }
+            crate::unix_socket::listen_unix(&sock, effective_backlog)?;
+            Ok(0)
+        }
+        ResolvedListenTarget::Inet {
+            cap_id,
+            socket_id,
+            rights,
+            has_net_bind_cap,
+        } => {
+            let socket = net::socket_table()
+                .get(socket_id)
+                .ok_or(SyscallError::EBADF)?;
+            if socket.net_ns_id != caller_ns_id {
+                return Err(SyscallError::EACCES);
+            }
+            if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
+                return Err(SyscallError::EOPNOTSUPP);
+            }
+            if !rights.allows(cap::CapRights::LISTEN) {
+                return Err(SyscallError::EACCES);
+            }
+            if socket.local_port().is_none() && !rights.allows(cap::CapRights::BIND) {
+                return Err(SyscallError::EACCES);
+            }
+            let can_bind_privileged = is_host_root || has_net_bind_cap;
+            if socket.domain == net::SocketDomain::Inet6 && socket.local_port().is_none() {
+                net::socket_table()
+                    .bind_tcp_v6(
+                        &socket,
+                        ctx,
+                        cap_id,
+                        net::Ipv6Addr::UNSPECIFIED,
+                        None,
+                        can_bind_privileged,
+                    )
+                    .map_err(socket_error_to_syscall)?;
+            }
+            net::socket_table()
+                .listen(&socket, ctx, cap_id, backlog as u32, can_bind_privileged)
+                .map_err(socket_error_to_syscall)?;
+            Ok(0)
+        }
     }
+}
 
-    // BIND right required only if listen() must auto-bind
-    if socket.local_port().is_none() && !entry.rights.allows(cap::CapRights::BIND) {
-        return Err(SyscallError::EACCES);
+/// Tier-1 fast-leaf `listen(50)` using pre-verified `(files_ptr, cap_ptr, net_ns_id)`
+/// and `FastLeafSlot` credentials (root user namespace only; single lock instead of 8).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_listen_fast_on_cpu(
+    pid: ProcessId,
+    tgid: ProcessId,
+    uid_gid: u64,
+    euid_egid: u64,
+    files_ptr: usize,
+    cap_ptr: usize,
+    caller_ns_id: cap::NamespaceId,
+    fd: i32,
+    backlog: i32,
+) -> Option<SyscallResult> {
+    if files_ptr == 0 || cap_ptr == 0 {
+        return None;
     }
-
-    let ctx = lsm_current_process_ctx().ok_or(SyscallError::ESRCH)?;
-
-    // Compute privileged-port permission for auto-bind
-    // Use host-mapped root check instead of namespace euid==0.
-    let has_net_bind_cap = current_has_cap_rights(cap::CapRights::NET_BIND_SERVICE);
-    let can_bind_privileged = crate::current_is_host_root() || has_net_bind_cap;
-
-    if socket.domain == net::SocketDomain::Inet6 && socket.local_port().is_none() {
-        net::socket_table()
-            .bind_tcp_v6(
-                &socket,
-                &ctx,
-                cap_id,
-                net::Ipv6Addr::UNSPECIFIED,
-                None,
-                can_bind_privileged,
+    if fd < 0 {
+        return Some(Err(SyscallError::EBADF));
+    }
+    let resolved = unsafe {
+        crate::process::with_files_and_cap_ptrs_locked(files_ptr, cap_ptr, |files, cap_table| {
+            let desc = files.get_fd_direct(fd).ok_or(SyscallError::EBADF)?;
+            resolve_listen_fd_checked(
+                &desc,
+                backlog,
+                |cap_id, check| {
+                    cap_table
+                        .with_entry(cap_id, check)
+                        .map_err(cap_error_to_syscall)?
+                },
+                || cap_table.has_rights(cap::CapRights::NET_BIND_SERVICE),
             )
-            .map_err(socket_error_to_syscall)?;
+        })
+    };
+    let target = match resolved {
+        Ok(t) => t,
+        Err(e) => return Some(Err(e)),
+    };
+    let euid = euid_egid as u32;
+    let ctx = lsm::ProcessCtx::new(
+        pid,
+        tgid,
+        uid_gid as u32,
+        (uid_gid >> 32) as u32,
+        euid,
+        (euid_egid >> 32) as u32,
+    );
+    Some(execute_listen_target(
+        target,
+        caller_ns_id,
+        backlog,
+        &ctx,
+        euid == 0,
+    ))
+}
+
+pub(super) fn sys_listen(fd: i32, backlog: i32) -> SyscallResult {
+    if fd < 0 {
+        return Err(SyscallError::EBADF);
     }
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let (target, caller_ns_id, ctx, ns_euid, non_root_user_ns) =
+        crate::process::with_process_ref(pid, |process_arc| {
+            let proc = process_arc.lock();
+            let desc = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+            let target = resolve_listen_fd_checked(
+                &desc,
+                backlog,
+                |cap_id, check| {
+                    let entry = proc
+                        .capability_lookup(cap_id)
+                        .map_err(cap_error_to_syscall)?;
+                    check(&entry)
+                },
+                || proc.has_cap_rights(cap::CapRights::NET_BIND_SERVICE),
+            )?;
+            let creds = proc.try_credentials_read().ok_or(SyscallError::EAGAIN)?;
+            let ns_euid = creds.euid;
+            let ctx = lsm_process_ctx_from_credentials(&proc, &creds);
+            drop(creds);
+            let caller_ns_id = proc.net_ns.id();
+            let non_root_user_ns = if proc.user_ns.is_root() {
+                None
+            } else {
+                Some(Arc::clone(&proc.user_ns))
+            };
+            Ok::<_, SyscallError>((target, caller_ns_id, ctx, ns_euid, non_root_user_ns))
+        })
+        .ok_or(SyscallError::ESRCH)??;
 
-    net::socket_table()
-        .listen(&socket, &ctx, cap_id, backlog as u32, can_bind_privileged)
-        .map_err(socket_error_to_syscall)?;
-
-    Ok(0)
+    // Resolve host root strictly outside `Process.lock()` to preserve `PCB -> user_ns` order.
+    let is_host_root = match non_root_user_ns {
+        None => ns_euid == 0,
+        Some(user_ns) => user_ns.map_uid_from_ns(ns_euid) == Some(0),
+    };
+    execute_listen_target(target, caller_ns_id, backlog, &ctx, is_host_root)
 }
 
 /// sys_accept - Accept a pending TCP connection (syscall 43, R51-1).
@@ -5507,6 +5694,225 @@ pub(super) fn sys_getsockname(
     Ok(0)
 }
 
+/// Tier-1 fast-leaf `getpeername(52)` for IPv4 INET and `AF_UNIX` sockets using
+/// pre-verified `(files_ptr, cap_ptr, net_ns_id)` and on-CPU usercopy.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_getpeername_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    files_ptr: usize,
+    cap_ptr: usize,
+    net_ns_id: cap::NamespaceId,
+    fd: i32,
+    addr: *mut SockAddrIn,
+    addrlen: *mut u32,
+) -> Option<SyscallResult> {
+    if files_ptr == 0 || cap_ptr == 0 || fd < 0 || addr.is_null() || addrlen.is_null() {
+        return None;
+    }
+    enum PeerTarget {
+        Inet(u64),
+        Unix {
+            unix_id: u64,
+            cached_sock: Option<Arc<crate::unix_socket::UnixSocketState>>,
+        },
+    }
+    let resolved = unsafe {
+        crate::process::with_files_and_cap_ptrs_locked(files_ptr, cap_ptr, |files, cap_table| {
+            let Some(fd_obj) = files.get_fd_direct(fd) else {
+                return Some(Err(SyscallError::EBADF));
+            };
+            let any = fd_obj.as_any();
+            if let Some(sock_file) = any.downcast_ref::<SocketFile>() {
+                let cap_id = sock_file.cap_id_val();
+                let socket_id = sock_file.socket_id;
+                let cap_ok = cap_table
+                    .with_entry(cap_id, |entry| match &entry.object {
+                        cap::CapObject::Socket(ref h) if h.socket_id == socket_id => Ok(()),
+                        _ => Err(SyscallError::ENOTSOCK),
+                    })
+                    .map_err(cap_error_to_syscall);
+                return match cap_ok {
+                    Ok(Ok(())) => Some(Ok(PeerTarget::Inet(socket_id))),
+                    Ok(Err(e)) | Err(e) => Some(Err(e)),
+                };
+            }
+            if let Some(usf) = any.downcast_ref::<UnixSocketFile>() {
+                let cap_id = usf.cap_id_val();
+                let unix_id = usf.unix_id;
+                let cap_ok = cap_table
+                    .with_entry(cap_id, |entry| match &entry.object {
+                        cap::CapObject::UnixSocket(ref h) if h.socket_id == unix_id => Ok(()),
+                        _ => Err(SyscallError::ENOTSOCK),
+                    })
+                    .map_err(cap_error_to_syscall);
+                return match cap_ok {
+                    Ok(Ok(())) => Some(Ok(PeerTarget::Unix {
+                        unix_id,
+                        cached_sock: usf.cached_sock_upgrade(),
+                    })),
+                    Ok(Err(e)) | Err(e) => Some(Err(e)),
+                };
+            }
+            if any.is::<NetlinkSocketFile>() || any.is::<PacketSocketFile>() {
+                return None;
+            }
+            Some(Err(SyscallError::ENOTSOCK))
+        })
+    }?;
+    let target = match resolved {
+        Ok(t) => t,
+        Err(e) => return Some(Err(e)),
+    };
+
+    match target {
+        PeerTarget::Inet(socket_id) => {
+            let Some(socket) = net::socket_table().get(socket_id) else {
+                return Some(Err(SyscallError::EBADF));
+            };
+            if socket.net_ns_id != net_ns_id {
+                return Some(Err(SyscallError::EACCES));
+            }
+            if socket.ty == net::SocketType::Stream && socket.proto == net::SocketProtocol::Tcp {
+                match socket.tcp_state() {
+                    Some(
+                        net::TcpState::Established
+                        | net::TcpState::CloseWait
+                        | net::TcpState::FinWait1
+                        | net::TcpState::FinWait2
+                        | net::TcpState::Closing
+                        | net::TcpState::LastAck
+                        | net::TcpState::TimeWait,
+                    ) => {}
+                    _ => return Some(Err(SyscallError::ENOTCONN)),
+                }
+            }
+            if socket.domain == net::SocketDomain::Inet6 {
+                return None;
+            }
+            let (rip, rport) = match (socket.remote_ip(), socket.remote_port()) {
+                (Some(ip), Some(port)) if port != 0 => (ip, port),
+                _ => return Some(Err(SyscallError::ENOTCONN)),
+            };
+            let mut len_bytes = [0u8; 4];
+            if crate::usercopy::copy_from_user_safe_on_cpu(
+                cpu,
+                pid,
+                &mut len_bytes,
+                addrlen as *const u8,
+            )
+            .is_err()
+            {
+                return Some(Err(SyscallError::EFAULT));
+            }
+            let provided_len = u32::from_ne_bytes(len_bytes);
+            if (provided_len as i32) < 0 {
+                return Some(Err(SyscallError::EINVAL));
+            }
+            let out = SockAddrIn::from_addr(rip, rport);
+            // lint-repr-c-copy: allow (no-padding: SockAddrIn {u16,u16,[u8;4],[u8;8]} = 16 bytes)
+            let addr_bytes = unsafe {
+                core::slice::from_raw_parts(
+                    &out as *const SockAddrIn as *const u8,
+                    core::mem::size_of::<SockAddrIn>(),
+                )
+            };
+            let copy_len = (provided_len as usize).min(addr_bytes.len());
+            let actual_len = (addr_bytes.len() as u32).to_ne_bytes();
+            if copy_len > 0 {
+                let segs: [(*mut u8, &[u8]); 2] = [
+                    (addr as *mut u8, &addr_bytes[..copy_len]),
+                    (addrlen as *mut u8, &actual_len),
+                ];
+                if crate::usercopy::copy_to_user_segs_on_cpu(cpu, pid, &segs).is_err()
+                    && (crate::usercopy::copy_to_user_safe(
+                        addr as *mut u8,
+                        &addr_bytes[..copy_len],
+                    )
+                    .is_err()
+                        || crate::usercopy::copy_to_user_safe(addrlen as *mut u8, &actual_len)
+                            .is_err())
+                {
+                    return Some(Err(SyscallError::EFAULT));
+                }
+            } else if crate::usercopy::copy_to_user_safe_on_cpu(
+                cpu,
+                pid,
+                addrlen as *mut u8,
+                &actual_len,
+            )
+            .is_err()
+            {
+                return Some(Err(SyscallError::EFAULT));
+            }
+            Some(Ok(0))
+        }
+        PeerTarget::Unix {
+            unix_id,
+            cached_sock,
+        } => {
+            let sock = match cached_sock {
+                Some(s) => s,
+                None => match crate::unix_socket::get_unix_socket(unix_id) {
+                    Some(s) => s,
+                    None => return Some(Err(SyscallError::EBADF)),
+                },
+            };
+            if sock.net_ns_id != net_ns_id {
+                return Some(Err(SyscallError::EACCES));
+            }
+            let peer = match sock.peer_bound_addr() {
+                Ok(p) => p,
+                Err(e) => return Some(Err(e)),
+            };
+            let mut len_bytes = [0u8; 4];
+            if crate::usercopy::copy_from_user_safe_on_cpu(
+                cpu,
+                pid,
+                &mut len_bytes,
+                addrlen as *const u8,
+            )
+            .is_err()
+            {
+                return Some(Err(SyscallError::EFAULT));
+            }
+            let provided_len = u32::from_ne_bytes(len_bytes);
+            if (provided_len as i32) < 0 {
+                return Some(Err(SyscallError::EINVAL));
+            }
+            let mut wire = [0u8; 2 + crate::unix_socket::UNIX_PATH_MAX];
+            let actual_len = peer.encode_wire(&mut wire);
+            let copy_len = (provided_len as usize).min(actual_len);
+            let actual_bytes = (actual_len as u32).to_ne_bytes();
+            if copy_len > 0 {
+                let segs: [(*mut u8, &[u8]); 2] = [
+                    (addr as *mut u8, &wire[..copy_len]),
+                    (addrlen as *mut u8, &actual_bytes),
+                ];
+                if crate::usercopy::copy_to_user_segs_on_cpu(cpu, pid, &segs).is_err()
+                    && (crate::usercopy::copy_to_user_safe(addr as *mut u8, &wire[..copy_len])
+                        .is_err()
+                        || crate::usercopy::copy_to_user_safe(addrlen as *mut u8, &actual_bytes)
+                            .is_err())
+                {
+                    return Some(Err(SyscallError::EFAULT));
+                }
+            } else if crate::usercopy::copy_to_user_safe_on_cpu(
+                cpu,
+                pid,
+                addrlen as *mut u8,
+                &actual_bytes,
+            )
+            .is_err()
+            {
+                return Some(Err(SyscallError::EFAULT));
+            }
+            Some(Ok(0))
+        }
+    }
+}
+
 /// sys_getpeername - Get remote peer address of a connected socket (syscall 52).
 pub(super) fn sys_getpeername(
     fd: i32,
@@ -6089,72 +6495,223 @@ pub(super) fn sys_getsockopt(
 /// # Security
 /// - Verifies CapRights::WRITE for SHUT_WR/SHUT_RDWR
 /// - Invokes LSM hook_net_shutdown for policy check
-pub(super) fn sys_shutdown(fd: i32, how: i32) -> SyscallResult {
-    if let Some((cap_id, unix_id, _nonblock)) = try_unix_handle_from_fd(fd)? {
-        return sys_unix_shutdown(cap_id, unix_id, how);
+enum ResolvedShutdownTarget {
+    Unix {
+        cap_id: cap::CapId,
+        unix_id: u64,
+        cached_sock: Option<Arc<crate::unix_socket::UnixSocketState>>,
+        rights: cap::CapRights,
+    },
+    Inet {
+        cap_id: cap::CapId,
+        socket_id: u64,
+        rights: cap::CapRights,
+    },
+}
+
+#[inline]
+fn resolve_shutdown_fd_checked<F>(
+    desc: &crate::process::FileDescriptor,
+    how: i32,
+    mut check_cap: F,
+) -> Result<ResolvedShutdownTarget, SyscallError>
+where
+    F: FnMut(
+        cap::CapId,
+        &dyn Fn(&cap::CapEntry) -> Result<cap::CapRights, SyscallError>,
+    ) -> Result<cap::CapRights, SyscallError>,
+{
+    let any = desc.as_any();
+    if let Some(usf) = any.downcast_ref::<UnixSocketFile>() {
+        if !(0..=2).contains(&how) {
+            return Err(SyscallError::EINVAL);
+        }
+        let cap_id = usf.cap_id_val();
+        let unix_id = usf.unix_id;
+        let rights = check_cap(cap_id, &|entry| match &entry.object {
+            cap::CapObject::UnixSocket(ref h) if h.socket_id == unix_id => Ok(entry.rights),
+            _ => Err(SyscallError::ENOTSOCK),
+        })?;
+        return Ok(ResolvedShutdownTarget::Unix {
+            cap_id,
+            unix_id,
+            cached_sock: usf.cached_sock_upgrade(),
+            rights,
+        });
     }
-    if try_netlink_handle_from_fd(fd)?.is_some() || try_packet_handle_from_fd(fd)?.is_some() {
+    if any.is::<NetlinkSocketFile>() || any.is::<PacketSocketFile>() {
         return Err(SyscallError::EOPNOTSUPP);
     }
-    // Validate how parameter
-    const SHUT_RD: i32 = 0;
-    const SHUT_WR: i32 = 1;
-    const SHUT_RDWR: i32 = 2;
-
-    if how != SHUT_RD && how != SHUT_WR && how != SHUT_RDWR {
+    if !(0..=2).contains(&how) {
         return Err(SyscallError::EINVAL);
     }
-
-    let (cap_id, socket_id, _nonblock) = socket_handle_from_fd(fd)?;
-    let (entry, socket) = resolve_socket(cap_id, socket_id)?;
-
-    // Only TCP sockets support shutdown
-    if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
-        return Err(SyscallError::EOPNOTSUPP);
+    if let Some(sf) = any.downcast_ref::<SocketFile>() {
+        let cap_id = sf.cap_id_val();
+        let socket_id = sf.socket_id;
+        let rights = check_cap(cap_id, &|entry| match &entry.object {
+            cap::CapObject::Socket(ref h) if h.socket_id == socket_id => Ok(entry.rights),
+            _ => Err(SyscallError::ENOTSOCK),
+        })?;
+        return Ok(ResolvedShutdownTarget::Inet {
+            cap_id,
+            socket_id,
+            rights,
+        });
     }
+    Err(SyscallError::ENOTSOCK)
+}
 
-    // WRITE right required for SHUT_WR or SHUT_RDWR
-    if how != SHUT_RD && !entry.rights.allows(cap::CapRights::WRITE) {
-        return Err(SyscallError::EACCES);
-    }
+#[inline]
+fn execute_shutdown_target(
+    target: ResolvedShutdownTarget,
+    caller_ns_id: cap::NamespaceId,
+    how: i32,
+    ctx: &lsm::ProcessCtx,
+) -> SyscallResult {
+    const SHUT_RD: i32 = 0;
 
-    // Get current process context
-    let ctx = lsm_current_process_ctx().ok_or(SyscallError::ESRCH)?;
-
-    if is_native_v6_peer(&socket) {
-        let mut net_ctx = net::socket_table().ctx_from_socket(&socket);
-        net_ctx.cap = Some(cap_id);
-        lsm::hook_net_shutdown(&ctx, &net_ctx, how).map_err(lsm_error_to_syscall)?;
-        if how != SHUT_RD {
-            net::socket_table()
-                .tcp_v6_shutdown_wr(&socket)
-                .map_err(socket_error_to_syscall)?;
-        }
-        return Ok(0);
-    }
-
-    // Call tcp_shutdown
-    match net::socket_table().tcp_shutdown(&socket, &ctx, cap_id, how) {
-        Ok(Some(fin_segment)) => {
-            // Transmit the FIN segment
-            if let Some(dst_ip) = socket.remote_ip() {
-                let src_ip = socket
-                    .local_ip()
-                    .map(net::Ipv4Addr)
-                    .filter(|ip| !ip.is_unspecified());
-                let _ = net::transmit_tcp_segment_opts(
-                    src_ip,
-                    net::Ipv4Addr(dst_ip),
-                    &fin_segment,
-                    socket.net_ns_id.0,
-                    socket.ip_ttl(),
-                );
+    match target {
+        ResolvedShutdownTarget::Unix {
+            cap_id,
+            unix_id,
+            cached_sock,
+            rights,
+        } => {
+            let sock = match cached_sock {
+                Some(s) => s,
+                None => crate::unix_socket::get_unix_socket(unix_id).ok_or(SyscallError::EBADF)?,
+            };
+            if sock.net_ns_id != caller_ns_id {
+                return Err(SyscallError::EACCES);
             }
+            if how != SHUT_RD && !rights.allows(cap::CapRights::WRITE) {
+                return Err(SyscallError::EACCES);
+            }
+            if !lsm::is_permissive_noop() {
+                let lsm_ctx = sock.lsm_ctx(Some(cap_id));
+                lsm::hook_net_shutdown(ctx, &lsm_ctx, how).map_err(lsm_error_to_syscall)?;
+            }
+            crate::unix_socket::shutdown_unix(&sock, how)?;
             Ok(0)
         }
-        Ok(None) => Ok(0), // SHUT_RD or FIN already sent
-        Err(e) => Err(socket_error_to_syscall(e)),
+        ResolvedShutdownTarget::Inet {
+            cap_id,
+            socket_id,
+            rights,
+        } => {
+            let socket = net::socket_table()
+                .get(socket_id)
+                .ok_or(SyscallError::EBADF)?;
+            if socket.net_ns_id != caller_ns_id {
+                return Err(SyscallError::EACCES);
+            }
+            if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
+                return Err(SyscallError::EOPNOTSUPP);
+            }
+            if how != SHUT_RD && !rights.allows(cap::CapRights::WRITE) {
+                return Err(SyscallError::EACCES);
+            }
+            if is_native_v6_peer(&socket) {
+                let mut net_ctx = net::socket_table().ctx_from_socket(&socket);
+                net_ctx.cap = Some(cap_id);
+                lsm::hook_net_shutdown(ctx, &net_ctx, how).map_err(lsm_error_to_syscall)?;
+                if how != SHUT_RD {
+                    net::socket_table()
+                        .tcp_v6_shutdown_wr(&socket)
+                        .map_err(socket_error_to_syscall)?;
+                }
+                return Ok(0);
+            }
+            match net::socket_table().tcp_shutdown(&socket, ctx, cap_id, how) {
+                Ok(Some(fin_segment)) => {
+                    if let Some(dst_ip) = socket.remote_ip() {
+                        let src_ip = socket
+                            .local_ip()
+                            .map(net::Ipv4Addr)
+                            .filter(|ip| !ip.is_unspecified());
+                        let _ = net::transmit_tcp_segment_opts(
+                            src_ip,
+                            net::Ipv4Addr(dst_ip),
+                            &fin_segment,
+                            socket.net_ns_id.0,
+                            socket.ip_ttl(),
+                        );
+                    }
+                    Ok(0)
+                }
+                Ok(None) => Ok(0),
+                Err(e) => Err(socket_error_to_syscall(e)),
+            }
+        }
     }
+}
+
+/// Tier-1 fast-leaf `shutdown(48)` using pre-verified `(files_ptr, cap_ptr, net_ns_id)`
+/// and `FastLeafSlot` credentials (single lock instead of 6).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_shutdown_fast_on_cpu(
+    pid: ProcessId,
+    tgid: ProcessId,
+    uid_gid: u64,
+    euid_egid: u64,
+    files_ptr: usize,
+    cap_ptr: usize,
+    caller_ns_id: cap::NamespaceId,
+    fd: i32,
+    how: i32,
+) -> Option<SyscallResult> {
+    if files_ptr == 0 || cap_ptr == 0 {
+        return None;
+    }
+    if fd < 0 {
+        return Some(Err(SyscallError::EBADF));
+    }
+    let resolved = unsafe {
+        crate::process::with_files_and_cap_ptrs_locked(files_ptr, cap_ptr, |files, cap_table| {
+            let desc = files.get_fd_direct(fd).ok_or(SyscallError::EBADF)?;
+            resolve_shutdown_fd_checked(&desc, how, |cap_id, check| {
+                cap_table
+                    .with_entry(cap_id, check)
+                    .map_err(cap_error_to_syscall)?
+            })
+        })
+    };
+    let target = match resolved {
+        Ok(t) => t,
+        Err(e) => return Some(Err(e)),
+    };
+    let ctx = lsm::ProcessCtx::new(
+        pid,
+        tgid,
+        uid_gid as u32,
+        (uid_gid >> 32) as u32,
+        euid_egid as u32,
+        (euid_egid >> 32) as u32,
+    );
+    Some(execute_shutdown_target(target, caller_ns_id, how, &ctx))
+}
+
+pub(super) fn sys_shutdown(fd: i32, how: i32) -> SyscallResult {
+    if fd < 0 {
+        return Err(SyscallError::EBADF);
+    }
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let (target, caller_ns_id, ctx) = crate::process::with_process_ref(pid, |process_arc| {
+        let proc = process_arc.lock();
+        let desc = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+        let target = resolve_shutdown_fd_checked(&desc, how, |cap_id, check| {
+            let entry = proc
+                .capability_lookup(cap_id)
+                .map_err(cap_error_to_syscall)?;
+            check(&entry)
+        })?;
+        let ctx = lsm_process_ctx_from(&proc)?;
+        let caller_ns_id = proc.net_ns.id();
+        Ok::<_, SyscallError>((target, caller_ns_id, ctx))
+    })
+    .ok_or(SyscallError::ESRCH)??;
+    execute_shutdown_target(target, caller_ns_id, how, &ctx)
 }
 
 /// Resolve a pinned `FileDescriptor` into a `ResolvedSocketFd` if it is an
