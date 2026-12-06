@@ -1216,9 +1216,10 @@ pub fn try_sem_op_batch_nonblock(
     }
     inner.otime = now_unix_sec();
     drop(inner);
-    if arr.wait_q.has_waiters() {
-        arr.wait_q.wake_all();
-    }
+    // Advance wake epoch unconditionally so a waiter racing between releasing
+    // `arr.inner` and entering `wait_since` cannot miss a wakeup (`wake_all`
+    // skips registry lookup when no waiters are registered).
+    arr.wait_q.wake_all();
     Some(Ok(()))
 }
 
@@ -3681,9 +3682,19 @@ mod tests {
                 sem_flg: 0,
             },
         ];
+        let arr = SEM_TABLE
+            .read()
+            .get(&semid)
+            .cloned()
+            .expect("sem array registered");
+        let epoch_before = arr.wait_q.wake_epoch();
         assert_eq!(
             try_sem_op_batch_nonblock(ns, semid, &batch_ok, 42, 1000, 1000, false),
             Some(Ok(()))
+        );
+        assert!(
+            arr.wait_q.wake_epoch() > epoch_before,
+            "semop batch commit must advance wait_q wake_epoch unconditionally"
         );
         let vals = sem_ctl_getall(ns, semid, 1000, 1000, false).expect("getall after commit");
         assert_eq!(vals.as_slice(), &[1u16, 3u16]);

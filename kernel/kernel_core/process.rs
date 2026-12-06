@@ -4904,15 +4904,7 @@ impl FdState {
         if self.fd_table.is_empty() || lo > hi {
             return false;
         }
-        if (hi - lo) < 32 {
-            for fd in lo..=hi {
-                if self.fd_table.contains_key(&fd) {
-                    return true;
-                }
-            }
-            return false;
-        }
-        self.fd_table.keys().any(|&fd| fd >= lo && fd <= hi)
+        self.fd_table.range(lo..=hi).next().is_some()
     }
 
     /// Single-lock fast `close_range(lo..=hi, 0)` for capability-free descriptors

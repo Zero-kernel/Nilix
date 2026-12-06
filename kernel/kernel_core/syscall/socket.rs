@@ -5825,7 +5825,15 @@ pub(super) fn sys_getpeername_fast_on_cpu(
                     (addr as *mut u8, &addr_bytes[..copy_len]),
                     (addrlen as *mut u8, &actual_len),
                 ];
-                if crate::usercopy::copy_to_user_segs_on_cpu(cpu, pid, &segs).is_err() {
+                if crate::usercopy::copy_to_user_segs_on_cpu(cpu, pid, &segs).is_err()
+                    && (crate::usercopy::copy_to_user_safe(
+                        addr as *mut u8,
+                        &addr_bytes[..copy_len],
+                    )
+                    .is_err()
+                        || crate::usercopy::copy_to_user_safe(addrlen as *mut u8, &actual_len)
+                            .is_err())
+                {
                     return Some(Err(SyscallError::EFAULT));
                 }
             } else if crate::usercopy::copy_to_user_safe_on_cpu(
@@ -5882,7 +5890,12 @@ pub(super) fn sys_getpeername_fast_on_cpu(
                     (addr as *mut u8, &wire[..copy_len]),
                     (addrlen as *mut u8, &actual_bytes),
                 ];
-                if crate::usercopy::copy_to_user_segs_on_cpu(cpu, pid, &segs).is_err() {
+                if crate::usercopy::copy_to_user_segs_on_cpu(cpu, pid, &segs).is_err()
+                    && (crate::usercopy::copy_to_user_safe(addr as *mut u8, &wire[..copy_len])
+                        .is_err()
+                        || crate::usercopy::copy_to_user_safe(addrlen as *mut u8, &actual_bytes)
+                            .is_err())
+                {
                     return Some(Err(SyscallError::EFAULT));
                 }
             } else if crate::usercopy::copy_to_user_safe_on_cpu(
