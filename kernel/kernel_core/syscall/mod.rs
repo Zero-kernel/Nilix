@@ -2384,6 +2384,7 @@ fn try_dispatch_tier1_leaf(
             let files_ptr = slot.files_table_ptr();
             let cap_ptr = slot.cap_table_ptr();
             let cgroup_id = slot.cgroup_id();
+            let uid_gid = slot.uid_gid();
             let euid_egid = slot.euid_egid();
             let nofile = slot.rlim_nofile_cur();
             let fs_ptr = slot.fs_ctx_ptr();
@@ -2405,6 +2406,7 @@ fn try_dispatch_tier1_leaf(
                 arg1 as u32,
                 arg2 as u32,
                 umask,
+                uid_gid,
                 euid_egid as u32,
                 (euid_egid >> 32) as u32,
                 slot.event_seq,
@@ -2423,6 +2425,7 @@ fn try_dispatch_tier1_leaf(
             let files_ptr = slot.files_table_ptr();
             let cap_ptr = slot.cap_table_ptr();
             let cgroup_id = slot.cgroup_id();
+            let uid_gid = slot.uid_gid();
             let euid_egid = slot.euid_egid();
             let nofile = slot.rlim_nofile_cur();
             let fs_ptr = slot.fs_ctx_ptr();
@@ -2440,6 +2443,7 @@ fn try_dispatch_tier1_leaf(
                 CREAT_FLAGS,
                 arg1 as u32,
                 umask,
+                uid_gid,
                 euid_egid as u32,
                 (euid_egid >> 32) as u32,
                 slot.event_seq,
@@ -2456,6 +2460,7 @@ fn try_dispatch_tier1_leaf(
             let files_ptr = slot.files_table_ptr();
             let cap_ptr = slot.cap_table_ptr();
             let cgroup_id = slot.cgroup_id();
+            let uid_gid = slot.uid_gid();
             let euid_egid = slot.euid_egid();
             let nofile = slot.rlim_nofile_cur();
             let fs_ptr = slot.fs_ctx_ptr();
@@ -2478,6 +2483,7 @@ fn try_dispatch_tier1_leaf(
                 arg2 as u32,
                 arg3 as u32,
                 umask,
+                uid_gid,
                 euid_egid as u32,
                 (euid_egid >> 32) as u32,
                 slot.event_seq,
@@ -2494,6 +2500,7 @@ fn try_dispatch_tier1_leaf(
             let files_ptr = slot.files_table_ptr();
             let cap_ptr = slot.cap_table_ptr();
             let cgroup_id = slot.cgroup_id();
+            let uid_gid = slot.uid_gid();
             let euid_egid = slot.euid_egid();
             let nofile = slot.rlim_nofile_cur();
             if !slot.verify_seqlock() {
@@ -2509,6 +2516,7 @@ fn try_dispatch_tier1_leaf(
                 arg1 as *const u8,
                 arg2 as *const OpenHow,
                 arg3 as usize,
+                uid_gid,
                 euid_egid as u32,
                 (euid_egid >> 32) as u32,
                 slot.event_seq,

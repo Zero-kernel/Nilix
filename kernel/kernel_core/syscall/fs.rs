@@ -9723,6 +9723,7 @@ pub(super) fn sys_open_at_fast_on_cpu(
     open_flags: u32,
     mode: u32,
     umask: u16,
+    audit_uid_gid: u64,
     euid: u32,
     egid: u32,
     event_seq: u64,
@@ -9732,6 +9733,9 @@ pub(super) fn sys_open_at_fast_on_cpu(
     const RDONLY_ALLOWED: u32 = 0o2000000 | 0o4000 | 0o400000 | 0o1000000 | 0o100000;
     const CREAT_ALLOWED: u32 =
         0o3 | O_CREAT | 0o200 | 0o1000 | 0o2000 | 0o4000 | 0o400000 | 0o2000000 | 0o100000;
+    if rlim_nofile_cur == u32::MAX {
+        return None;
+    }
     let is_creat = (open_flags & O_CREAT) != 0;
     if is_creat {
         if dirfd != AT_FDCWD || (open_flags & !CREAT_ALLOWED) != 0 {
@@ -9813,14 +9817,13 @@ pub(super) fn sys_open_at_fast_on_cpu(
         cap::CapRights::READ,
         cap::CapFlags::empty(),
     );
-    let euid_egid = ((egid as u64) << 32) | (euid as u64);
     let mut fd_slot = Some(fd_obj);
     let res = super::event_fd::install_cap_fd_fast_on_cpu(
         pid,
         files_ptr,
         cap_ptr,
         rlim_nofile_cur,
-        euid_egid,
+        audit_uid_gid,
         cloexec,
         cap_entry,
         |cap_id| {
@@ -9849,6 +9852,7 @@ pub(super) fn sys_open_abs_fast_on_cpu(
     open_flags: u32,
     mode: u32,
     umask: u16,
+    audit_uid_gid: u64,
     euid: u32,
     egid: u32,
     event_seq: u64,
@@ -9865,6 +9869,7 @@ pub(super) fn sys_open_abs_fast_on_cpu(
         open_flags,
         mode,
         umask,
+        audit_uid_gid,
         euid,
         egid,
         event_seq,
@@ -10160,6 +10165,7 @@ pub(super) fn sys_openat2_rdonly_at_fast_on_cpu(
     path: *const u8,
     how: *const OpenHow,
     size: usize,
+    audit_uid_gid: u64,
     euid: u32,
     egid: u32,
     event_seq: u64,
@@ -10192,6 +10198,7 @@ pub(super) fn sys_openat2_rdonly_at_fast_on_cpu(
         flags as u32,
         0,
         0,
+        audit_uid_gid,
         euid,
         egid,
         event_seq,
