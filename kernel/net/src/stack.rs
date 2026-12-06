@@ -45,8 +45,8 @@ use crate::arp::{process_arp, ArpCache, ArpError, ArpResult, ArpStats};
 use crate::buffer::{BufPool, NetBuf};
 use crate::device::{RxError, TxError};
 use crate::ethernet::{
-    build_ethernet_frame_from_parts, parse_ethernet, try_build_ethernet_frame_from_parts, EthAddr,
-    EthHeader, ETHERTYPE_ARP, ETHERTYPE_IPV4, ETHERTYPE_IPV6,
+    build_ethernet_frame_from_parts, try_build_ethernet_frame_from_parts, EthAddr, EthHeader,
+    ETHERTYPE_ARP, ETHERTYPE_IPV4, ETHERTYPE_IPV6,
 };
 use crate::firewall::{try_firewall_table_for_ns, FirewallAction, FirewallPacket, FirewallVerdict};
 use crate::fragment::{
@@ -532,20 +532,43 @@ pub fn process_frame(
 ) -> ProcessResult {
     stats.inc_rx_packets();
 
-    // Parse Ethernet header
-    let (eth_hdr, eth_payload) = match parse_ethernet(frame) {
+    // Parse Ethernet header (including optional IEEE 802.1Q VLAN tag).
+    let (eth_hdr, vlan_tag, eth_payload) = match crate::ethernet::parse_ethernet_vlan(frame) {
         Ok(result) => result,
         Err(_) => {
             stats.inc_rx_errors();
             return ProcessResult::Dropped(DropReason::EthParseError);
         }
     };
+    let rx_ifindex = if let Some(tag) = vlan_tag {
+        let Some(vlan_idx) = crate::vlan::lookup_vlan_by_parent_and_vid(
+            net_ns_id.0,
+            crate::route::IFINDEX_ETH0,
+            tag.vid,
+        ) else {
+            return ProcessResult::Handled;
+        };
+        crate::vlan::record_vlan_rx(net_ns_id.0, vlan_idx, frame.len());
+        vlan_idx
+    } else {
+        crate::route::IFINDEX_ETH0
+    };
 
-    // MAC filtering: accept frames addressed to us, broadcast, or IPv6 Ethernet
-    // multicast (33:33:xx:xx:xx:xx, RFC 2464 §7) for NDP / solicited-node traffic.
+    // MAC filtering: accept frames addressed to us, broadcast, IPv6 Ethernet
+    // multicast (33:33:xx:xx:xx:xx, RFC 2464 §7), or IPv4 Ethernet multicast
+    // (01:00:5e:00:00:00..01:00:5e:7f:ff:ff, RFC 1112 §6.4).
     let is_ipv6_mcast_mac =
         eth_hdr.ethertype == ETHERTYPE_IPV6 && eth_hdr.dst.0[0] == 0x33 && eth_hdr.dst.0[1] == 0x33;
-    if eth_hdr.dst != our_mac && !eth_hdr.dst.is_broadcast() && !is_ipv6_mcast_mac {
+    let is_ipv4_mcast_mac = eth_hdr.ethertype == ETHERTYPE_IPV4
+        && eth_hdr.dst.0[0] == 0x01
+        && eth_hdr.dst.0[1] == 0x00
+        && eth_hdr.dst.0[2] == 0x5e
+        && (eth_hdr.dst.0[3] & 0x80) == 0;
+    if eth_hdr.dst != our_mac
+        && !eth_hdr.dst.is_broadcast()
+        && !is_ipv6_mcast_mac
+        && !is_ipv4_mcast_mac
+    {
         // Not for us - silently drop without incrementing error counter
         return ProcessResult::Handled;
     }
@@ -559,7 +582,7 @@ pub fn process_frame(
     };
     crate::packet_sock::tap_packet_frame(
         net_ns_id.0,
-        crate::route::IFINDEX_ETH0,
+        rx_ifindex,
         crate::packet_sock::ARPHRD_ETHER,
         pkttype,
         frame,
@@ -589,9 +612,16 @@ pub fn process_frame(
                 }
                 let pending_dnat = prerouting.pending_binding();
                 if let Ok((ip_hdr, _, _)) = parse_ipv4(ip_pkt.as_slice()) {
-                    let is_local = ip_hdr.dst == our_ip
-                        || ip_hdr.dst.is_broadcast()
-                        || is_local_virtual_ip(net_ns_id.0, ip_hdr.dst);
+                    let is_local = if crate::vlan::is_vlan_ifindex(rx_ifindex) {
+                        crate::vlan::vlan_has_ip(net_ns_id.0, rx_ifindex, ip_hdr.dst)
+                            || ip_hdr.dst.is_broadcast()
+                            || ip_hdr.dst.is_multicast()
+                    } else {
+                        ip_hdr.dst == our_ip
+                            || ip_hdr.dst.is_broadcast()
+                            || ip_hdr.dst.is_multicast()
+                            || is_local_non_vlan_virtual_ip(net_ns_id.0, ip_hdr.dst)
+                    };
                     if !is_local && crate::nat::is_ip_forward_enabled(net_ns_id.0) {
                         forward_ipv4_packet(
                             net_ns_id.0,
@@ -599,7 +629,7 @@ pub fn process_frame(
                             now_ms,
                             prerouting.is_reverse_reply(),
                             pending_dnat,
-                            crate::route::IFINDEX_ETH0,
+                            rx_ifindex,
                         );
                         return ProcessResult::Handled;
                     }
@@ -612,6 +642,7 @@ pub fn process_frame(
                     stats,
                     net_ns_id,
                     now_ms,
+                    rx_ifindex,
                 );
                 if let Some(binding) = pending_dnat {
                     let accepted_by_firewall = match &local_res {
@@ -626,7 +657,7 @@ pub fn process_frame(
                 // Fall through to egress-firewall check and `PreparedReply::authorize()` below.
                 local_res
             } else {
-                // Pass network namespace to IPv4 handler
+                // Pass network namespace and ingress ifindex to IPv4 handler
                 process_ipv4(
                     eth_payload,
                     &eth_hdr,
@@ -635,11 +666,16 @@ pub fn process_frame(
                     stats,
                     net_ns_id,
                     now_ms,
+                    rx_ifindex,
                 )
             }
         }
         ETHERTYPE_IPV6 => process_ipv6(eth_payload, &eth_hdr, our_mac, stats, net_ns_id, now_ms),
         ETHERTYPE_ARP => {
+            // Do not process VLAN-tagged ARP against untagged eth0 ARP cache or emit untagged ARP replies.
+            if vlan_tag.is_some() {
+                return ProcessResult::Handled;
+            }
             // Resolve the RECEIVING namespace's ARP cache
             // through the kernel_core hook. Fail-closed: an ARP frame may only
             // be learned into (and answered from) the cache of a LIVE, resolved
@@ -684,6 +720,20 @@ pub fn process_frame(
             ProcessResult::Dropped(DropReason::UnsupportedEtherType)
         }
     };
+
+    // If ingress arrived on an 802.1Q VLAN over eth0, re-tag any generated reply
+    // with the ingress VLAN tag before egress firewall evaluation so VLAN replies
+    // never leak untagged onto the native LAN.
+    if let (Some(tag), ProcessResult::Reply(ref mut reply_frame)) = (vlan_tag, &mut result) {
+        match crate::ethernet::try_retag_ethernet_frame(&reply_frame.frame, tag) {
+            Ok(tagged) => {
+                reply_frame.frame = tagged;
+            }
+            Err(_) => {
+                return ProcessResult::Handled;
+            }
+        }
+    }
 
     // All ingress reply frames (ICMP echo replies, TCP RSTs, firewall REJECT
     // responses, ARP replies) were previously returned directly to the caller, bypassing the
@@ -781,7 +831,7 @@ fn egress_ct_decision(
         Ipv4Proto::Tcp => 6u8,
         Ipv4Proto::Udp => 17u8,
         Ipv4Proto::Icmp => 1u8,
-        _ => 0u8,
+        Ipv4Proto::Igmp => 2u8,
     };
     let (key, packet_dir) = FlowKey::from_packet(
         net_ns_id,
@@ -829,8 +879,9 @@ fn egress_firewall_allows_prepared(
     egress_class: PreparedEgressClass,
     is_loopback: bool,
 ) -> EgressFirewallDecision {
-    // Parse Ethernet header; non-IPv4 frames (ARP, etc.) are passed through.
-    let (eth_hdr, ip_payload) = match parse_ethernet(frame) {
+    // Parse Ethernet header (including optional 802.1Q VLAN tag); non-IPv4 frames
+    // (ARP, etc.) are passed through. Nested QinQ tags fail closed as Malformed.
+    let (eth_hdr, _vlan_tag, ip_payload) = match crate::ethernet::parse_ethernet_vlan(frame) {
         Ok(r) => r,
         Err(_) => return EgressFirewallDecision::Malformed,
     };
@@ -930,7 +981,7 @@ fn egress_firewall_allows_prepared(
     _egress_class: PreparedEgressClass,
     is_loopback: bool,
 ) -> EgressFirewallDecision {
-    let (eth_hdr, ip_payload) = match parse_ethernet(frame) {
+    let (eth_hdr, _vlan_tag, ip_payload) = match crate::ethernet::parse_ethernet_vlan(frame) {
         Ok(r) => r,
         Err(_) => return EgressFirewallDecision::Malformed,
     };
@@ -1245,6 +1296,7 @@ fn process_ipv6(
 /// # R90-2 FIX
 ///
 /// Network namespace ID is threaded to UDP/TCP handlers for proper socket delivery.
+#[allow(clippy::too_many_arguments)]
 fn process_ipv4(
     packet: &[u8],
     eth_hdr: &EthHeader,
@@ -1253,9 +1305,10 @@ fn process_ipv4(
     stats: &NetStats,
     net_ns_id: NamespaceId,
     now_ms: u64,
+    rx_ifindex: u32,
 ) -> ProcessResult {
     process_ipv4_inner(
-        packet, eth_hdr, our_mac, our_ip, stats, net_ns_id, now_ms, false,
+        packet, eth_hdr, our_mac, our_ip, stats, net_ns_id, now_ms, false, rx_ifindex,
     )
 }
 
@@ -1280,9 +1333,11 @@ fn process_ipv4_loopback(
         net_ns_id,
         now_ms,
         true,
+        crate::route::IFINDEX_LO,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_ipv4_inner(
     packet: &[u8],
     eth_hdr: &EthHeader,
@@ -1292,6 +1347,7 @@ fn process_ipv4_inner(
     net_ns_id: NamespaceId,
     now_ms: u64,
     is_loopback: bool,
+    rx_ifindex: u32,
 ) -> ProcessResult {
     stats.inc_ipv4_rx();
 
@@ -1326,15 +1382,32 @@ fn process_ipv4_inner(
             return ProcessResult::Handled;
         }
         ip_hdr.dst
+    } else if crate::vlan::is_vlan_ifindex(rx_ifindex) {
+        // Strict 802.1Q VLAN tenant isolation: frames arriving on a VLAN interface
+        // may only match IPs assigned to THAT exact VLAN interface (or broadcast/multicast).
+        let is_accepted_mcast = ip_hdr.dst.is_multicast()
+            && (ip_hdr.proto() == Some(Ipv4Proto::Igmp)
+                || crate::igmp::is_member(net_ns_id.0, ip_hdr.dst));
+        let vlan_unicast_match = crate::vlan::vlan_has_ip(net_ns_id.0, rx_ifindex, ip_hdr.dst);
+        if !vlan_unicast_match && !is_broadcast_dst && !is_accepted_mcast {
+            return ProcessResult::Handled;
+        }
+        if vlan_unicast_match {
+            ip_hdr.dst
+        } else {
+            crate::vlan::vlan_primary_ip(net_ns_id.0, rx_ifindex).unwrap_or(our_ip)
+        }
     } else {
-        if ip_hdr.dst != our_ip
-            && !is_broadcast_dst
-            && !is_local_virtual_ip(net_ns_id.0, ip_hdr.dst)
-        {
+        // Untagged ingress: never deliver to VLAN-only IPs (prevents untagged-to-VLAN bypass).
+        let is_accepted_mcast = ip_hdr.dst.is_multicast()
+            && (ip_hdr.proto() == Some(Ipv4Proto::Igmp)
+                || crate::igmp::is_member(net_ns_id.0, ip_hdr.dst));
+        let non_vlan_virt = is_local_non_vlan_virtual_ip(net_ns_id.0, ip_hdr.dst);
+        if ip_hdr.dst != our_ip && !is_broadcast_dst && !is_accepted_mcast && !non_vlan_virt {
             // Not for us, silently drop (no error)
             return ProcessResult::Handled;
         }
-        if is_local_virtual_ip(net_ns_id.0, ip_hdr.dst) {
+        if non_vlan_virt {
             ip_hdr.dst
         } else {
             our_ip
@@ -1387,6 +1460,15 @@ fn process_ipv4_inner(
                 is_loopback,
             )
         }
+        Some(Ipv4Proto::Igmp) => process_igmp(
+            final_payload,
+            &ip_hdr,
+            our_mac,
+            effective_our_ip,
+            net_ns_id,
+            now_ms,
+            is_loopback,
+        ),
         Some(Ipv4Proto::Udp) => {
             // Process UDP packet
             process_udp(
@@ -1479,6 +1561,7 @@ fn egress_firewall_allows_raw_ipv4(
             ),
             Ipv4Proto::Udp => (None, None, true),
             Ipv4Proto::Icmp => (None, None, payload.len() < 8),
+            Ipv4Proto::Igmp => (None, None, payload.len() < crate::igmp::IGMP_V2_LEN),
         }
     };
     let ct_state = if invalid_l4 {
@@ -1535,9 +1618,10 @@ fn process_udp(
 ) -> ProcessResult {
     stats.udp_stats.inc_rx_packets();
 
-    // Security: Reject UDP to broadcast/multicast destinations
-    // This prevents amplification attacks
-    if is_broadcast_dst || ip_hdr.dst.is_multicast() {
+    // Security: Reject UDP to broadcast or unjoined multicast destinations
+    // to prevent amplification attacks. Joined multicast groups fan out below.
+    let is_multicast_dst = ip_hdr.dst.is_multicast();
+    if is_broadcast_dst || (is_multicast_dst && !crate::igmp::is_member(net_ns_id.0, ip_hdr.dst)) {
         stats.udp_stats.inc_rx_errors();
         return ProcessResult::Dropped(DropReason::UdpError(UdpError::BroadcastDest));
     }
@@ -1628,16 +1712,29 @@ fn process_udp(
     tap_accepted_raw_ipv4(net_ns_id.0, ip_hdr, Ipv4Proto::Udp, payload);
 
     // Deliver to socket layer
-    // Use namespace ID from receiving device instead of hardcoded root
-    if socket_table().deliver_udp_for_dst(
-        net_ns_id,
-        ip_hdr.dst,
-        header.dst_port,
-        ip_hdr.src,
-        header.src_port,
-        data,
-        now_ms,
-    ) {
+    // Multicast datagrams fan out to all joined sockets; unicast selects one.
+    let delivered = if is_multicast_dst {
+        socket_table().deliver_udp_multicast(
+            net_ns_id,
+            ip_hdr.dst,
+            header.dst_port,
+            ip_hdr.src,
+            header.src_port,
+            data,
+            now_ms,
+        )
+    } else {
+        socket_table().deliver_udp_for_dst(
+            net_ns_id,
+            ip_hdr.dst,
+            header.dst_port,
+            ip_hdr.src,
+            header.src_port,
+            data,
+            now_ms,
+        )
+    };
+    if delivered {
         return ProcessResult::Handled;
     }
 
@@ -1648,6 +1745,162 @@ fn process_udp(
     // For now, silent drop is the safer default
     stats.udp_stats.inc_no_listener();
     ProcessResult::Handled
+}
+
+/// Lock-free rate limiter for inbound IGMP Membership Query responses (max 4/sec).
+static IGMP_QUERY_RL_WINDOW_MS: AtomicU64 = AtomicU64::new(0);
+static IGMP_QUERY_RL_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+const IGMP_QUERY_RL_MAX_PER_SEC: u32 = 4;
+
+fn allow_igmp_query_response(now_ms: u64) -> bool {
+    let window = now_ms / 1_000;
+    let prev = IGMP_QUERY_RL_WINDOW_MS.load(Ordering::Relaxed);
+    if prev != window {
+        if IGMP_QUERY_RL_WINDOW_MS
+            .compare_exchange(prev, window, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            IGMP_QUERY_RL_COUNT.store(1, Ordering::Relaxed);
+            return true;
+        }
+    }
+    let count = IGMP_QUERY_RL_COUNT.fetch_add(1, Ordering::Relaxed);
+    count < IGMP_QUERY_RL_MAX_PER_SEC
+}
+
+/// Process an inbound IGMPv2/v3 packet (RFC 2236 / RFC 3376).
+///
+/// Enforces per-namespace firewall policy before accepting, rate-limits query
+/// responses, excludes `224.0.0.1` per RFC 2236 §6 / RFC 3376 §5.2, and reports
+/// all joined groups (chunking IGMPv3 / emitting per-group IGMPv2 reports).
+fn process_igmp(
+    payload: &[u8],
+    ip_hdr: &Ipv4Header,
+    our_mac: EthAddr,
+    our_ip: Ipv4Addr,
+    net_ns_id: NamespaceId,
+    now_ms: u64,
+    is_loopback: bool,
+) -> ProcessResult {
+    // Enforce per-namespace firewall policy (fail closed on missing table or Drop/Reject).
+    let fw_pkt = FirewallPacket {
+        net_ns_id: net_ns_id.0,
+        src_ip: ip_hdr.src,
+        dst_ip: ip_hdr.dst,
+        proto: Ipv4Proto::Igmp,
+        src_port: None,
+        dst_port: None,
+        ct_state: None,
+        is_loopback,
+    };
+    let Some(fw_table) = try_firewall_table_for_ns(net_ns_id.0) else {
+        return ProcessResult::Dropped(DropReason::Firewall {
+            rule_id: None,
+            rejected: false,
+        });
+    };
+    let fw_verdict = fw_table.evaluate(&fw_pkt);
+    crate::firewall::log_match(&fw_verdict, &fw_pkt, now_ms);
+    if !matches!(fw_verdict.action, FirewallAction::Accept) {
+        return ProcessResult::Dropped(DropReason::Firewall {
+            rule_id: fw_verdict.rule_id,
+            rejected: matches!(fw_verdict.action, FirewallAction::Reject { .. }),
+        });
+    }
+
+    let Ok(msg) = crate::igmp::parse_igmp(payload) else {
+        return ProcessResult::Handled;
+    };
+    let crate::igmp::IgmpMessage::MembershipQuery { group, is_v3, .. } = msg else {
+        return ProcessResult::Handled;
+    };
+
+    // Never emit IGMP reports for 224.0.0.1 (All-Hosts) per RFC 2236 §6 / RFC 3376 §5.2.
+    let mut groups = [Ipv4Addr::UNSPECIFIED; 64];
+    let count = if group.is_unspecified() {
+        crate::igmp::joined_groups_for_ns(net_ns_id.0, &mut groups)
+    } else if group.is_multicast() && crate::igmp::is_explicit_member(net_ns_id.0, group) {
+        groups[0] = group;
+        1
+    } else {
+        0
+    };
+    if count == 0 {
+        return ProcessResult::Handled;
+    }
+    if !allow_igmp_query_response(now_ms) {
+        return ProcessResult::Handled;
+    }
+
+    if is_v3 {
+        let Ok(report) = crate::igmp::build_igmp_v3_report(
+            &groups[..count],
+            crate::igmp::IGMPV3_MODE_IS_EXCLUDE,
+        ) else {
+            return ProcessResult::Handled;
+        };
+        let dst_ip = Ipv4Addr::IGMPV3_ROUTERS_MULTICAST;
+        if let Some(frame) = build_multicast_eth_ipv4_frame(
+            our_mac,
+            our_ip,
+            dst_ip,
+            Ipv4Proto::Igmp,
+            report.as_slice(),
+            crate::igmp::DEFAULT_IP_MULTICAST_TTL,
+        ) {
+            return ProcessResult::Reply(PreparedReply::new(frame));
+        }
+        return ProcessResult::Handled;
+    }
+
+    // IGMPv2 General Query: send additional reports for groups[1..count] and
+    // return groups[0] as the immediate Reply.
+    for &extra_group in &groups[1..count] {
+        transmit_igmp_v2(net_ns_id.0, extra_group, false);
+    }
+    let report = crate::igmp::build_igmp_v2_report(groups[0]);
+    if let Some(frame) = build_multicast_eth_ipv4_frame(
+        our_mac,
+        our_ip,
+        groups[0],
+        Ipv4Proto::Igmp,
+        &report,
+        crate::igmp::DEFAULT_IP_MULTICAST_TTL,
+    ) {
+        return ProcessResult::Reply(PreparedReply::new(frame));
+    }
+    ProcessResult::Handled
+}
+
+/// Build an admitted Ethernet + IPv4 frame targeting a multicast IPv4 destination
+/// using its RFC 1112 Ethernet MAC (`01:00:5e:xx:xx:xx`).
+fn build_multicast_eth_ipv4_frame(
+    src_mac: EthAddr,
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    proto: Ipv4Proto,
+    payload: &[u8],
+    ttl: u8,
+) -> Option<WirePacket> {
+    let payload_len = u16::try_from(payload.len()).ok()?;
+    let ip_hdr = crate::ipv4::try_build_ipv4_header(src_ip, dst_ip, proto, payload_len, ttl)?;
+    let eth_hdr = EthHeader {
+        dst: dst_ip.multicast_mac(),
+        src: src_mac,
+        ethertype: ETHERTYPE_IPV4,
+    };
+    let eth_len = crate::ethernet::ETH_HEADER_LEN;
+    let total_len = eth_len
+        .checked_add(ip_hdr.len())?
+        .checked_add(payload.len())?;
+    let mut frame = WirePacket::try_zeroed(total_len).ok()?;
+    let buf = frame.as_mut_slice();
+    buf[0..6].copy_from_slice(&eth_hdr.dst.0);
+    buf[6..12].copy_from_slice(&eth_hdr.src.0);
+    buf[12..14].copy_from_slice(&eth_hdr.ethertype.to_be_bytes());
+    buf[eth_len..eth_len + ip_hdr.len()].copy_from_slice(&ip_hdr);
+    buf[eth_len + ip_hdr.len()..].copy_from_slice(payload);
+    Some(frame)
 }
 
 /// Process an ICMP packet.
@@ -2830,9 +3083,17 @@ fn route_lookup_v4_for_ns(
 }
 
 /// Returns `true` iff `ip` is assigned to any virtual interface (`veth`,
-/// `bridge`, or `tuntap`) inside `ns_id`.
+/// `bridge`, `tuntap`, or `vlan`) inside `ns_id`.
 #[inline]
 pub fn is_local_virtual_ip(ns_id: u64, ip: Ipv4Addr) -> bool {
+    is_local_non_vlan_virtual_ip(ns_id, ip) || crate::vlan::is_local_vlan_ip(ns_id, ip)
+}
+
+/// Returns `true` iff `ip` is assigned to a non-VLAN virtual interface (`veth`,
+/// `bridge`, or `tuntap`) inside `ns_id`. Used on untagged RX so untagged frames
+/// can never bypass 802.1Q segmentation to reach VLAN-only IPs.
+#[inline]
+fn is_local_non_vlan_virtual_ip(ns_id: u64, ip: Ipv4Addr) -> bool {
     crate::veth::is_local_veth_ip(ns_id, ip)
         || crate::bridge::is_local_bridge_ip(ns_id, ip)
         || crate::tuntap::is_local_tuntap_ip(ns_id, ip)
@@ -2847,6 +3108,8 @@ fn virtual_ifindex_primary_ip(ns_id: u64, ifindex: u32) -> Option<Ipv4Addr> {
         crate::bridge::bridge_primary_ip(ns_id, ifindex)
     } else if crate::tuntap::is_tuntap_ifindex(ifindex) {
         crate::tuntap::tuntap_primary_ip(ns_id, ifindex)
+    } else if crate::vlan::is_vlan_ifindex(ifindex) {
+        crate::vlan::vlan_primary_ip(ns_id, ifindex)
     } else {
         None
     }
@@ -2869,6 +3132,9 @@ fn resolve_virtual_egress_meta(
     } else if crate::tuntap::is_tuntap_ifindex(ifindex) {
         let (_, mtu, mac, ip) = crate::tuntap::resolve_tuntap_tx(ns_id, ifindex)?;
         Some((mtu, ip, mac))
+    } else if crate::vlan::is_vlan_ifindex(ifindex) {
+        let v = crate::vlan::resolve_vlan_tx(ns_id, ifindex)?;
+        Some((v.mtu, v.src_ip, v.mac))
     } else {
         None
     }
@@ -2944,6 +3210,167 @@ fn dispatch_ipv4_out_virtual(
     now_ms: u64,
     out_hops: &mut VirtualHopQueue,
 ) -> bool {
+    if crate::vlan::is_vlan_ifindex(out_ifindex) {
+        let Some(target) = crate::vlan::resolve_vlan_tx(ns_id, out_ifindex) else {
+            return false;
+        };
+        if ip_pkt.len() > target.mtu as usize {
+            return false;
+        }
+        if crate::nat::has_nat_or_forward(ns_id)
+            && crate::nat::apply_postrouting_nat(
+                ns_id,
+                out_ifindex,
+                target.src_ip,
+                ip_pkt.as_mut_slice(),
+                now_ms,
+            ) == crate::nat::NatPostroutingOutcome::Drop
+        {
+            return false;
+        }
+        let parent = target.parent_ifindex;
+        if crate::veth::is_veth_ifindex(parent) {
+            let Some(peer) = crate::veth::resolve_veth_tx_peer(ns_id, parent) else {
+                return false;
+            };
+            if ip_pkt.len() > peer.mtu as usize {
+                return false;
+            }
+            if crate::packet_sock::has_active_packet_sockets() {
+                if let Ok(tap_frame) = crate::ethernet::try_build_vlan_ethernet_frame_from_parts(
+                    peer.peer_mac,
+                    target.mac,
+                    crate::ethernet::VlanTag::new(target.vlan_id),
+                    ETHERTYPE_IPV4,
+                    &[ip_pkt.as_slice()],
+                ) {
+                    crate::packet_sock::tap_packet_frame(
+                        ns_id,
+                        out_ifindex,
+                        crate::packet_sock::ARPHRD_ETHER,
+                        crate::packet_sock::PACKET_OUTGOING,
+                        tap_frame.as_slice(),
+                    );
+                }
+            }
+            crate::vlan::record_vlan_tx(
+                ns_id,
+                out_ifindex,
+                ETH_HEADER_SIZE + crate::ethernet::ETH_VLAN_TAG_LEN + ip_pkt.len(),
+            );
+            crate::veth::record_veth_transfer(
+                peer.src_ifindex,
+                peer.peer_ifindex,
+                ETH_HEADER_SIZE + crate::ethernet::ETH_VLAN_TAG_LEN + ip_pkt.len(),
+            );
+            out_hops.push(VethHop {
+                dst_ns_id: peer.peer_ns_id,
+                in_ifindex: peer.peer_ifindex,
+                src_mac: target.mac,
+                dst_mac: peer.peer_mac,
+                vlan_id: Some(target.vlan_id),
+                ip_pkt,
+            });
+            return true;
+        }
+        if crate::tuntap::is_tuntap_ifindex(parent) {
+            let Some((mode, parent_mtu, _, _)) = crate::tuntap::resolve_tuntap_tx(ns_id, parent)
+            else {
+                return false;
+            };
+            if mode != crate::tuntap::TunTapMode::Tap || ip_pkt.len() > parent_mtu as usize {
+                return false;
+            }
+            let Ok(frame) = crate::ethernet::try_build_vlan_ethernet_frame_from_parts(
+                EthAddr::BROADCAST,
+                target.mac,
+                crate::ethernet::VlanTag::new(target.vlan_id),
+                ETHERTYPE_IPV4,
+                &[ip_pkt.as_slice()],
+            ) else {
+                return false;
+            };
+            if crate::tuntap::enqueue_kernel_to_tuntap(
+                ns_id,
+                parent,
+                frame.as_slice(),
+                crate::ethernet::ETHERTYPE_VLAN,
+            )
+            .is_err()
+            {
+                return false;
+            }
+            crate::packet_sock::tap_packet_frame(
+                ns_id,
+                out_ifindex,
+                crate::packet_sock::ARPHRD_ETHER,
+                crate::packet_sock::PACKET_OUTGOING,
+                frame.as_slice(),
+            );
+            crate::vlan::record_vlan_tx(ns_id, out_ifindex, frame.len());
+            return true;
+        }
+        if parent == crate::route::IFINDEX_ETH0 {
+            if !crate::socket::netns_eth0_is_up(ns_id) {
+                return false;
+            }
+            let eth0_mtu = if ns_id == 0 {
+                root_eth0_mtu()
+            } else {
+                DEFAULT_ETH_MTU
+            };
+            if ip_pkt.len() > eth0_mtu as usize {
+                return false;
+            }
+            let Ok(cfg) = tx_net_config(ns_id) else {
+                return false;
+            };
+            if cfg.our_mac.0 == [0u8; 6] {
+                return false;
+            }
+            let dst_mac = parse_ipv4(ip_pkt.as_slice())
+                .ok()
+                .map(|(hdr, _, _)| {
+                    if hdr.dst.is_multicast() {
+                        hdr.dst.multicast_mac()
+                    } else {
+                        resolve_dst_mac(hdr.dst, &cfg, ns_id).unwrap_or(EthAddr::BROADCAST)
+                    }
+                })
+                .unwrap_or(EthAddr::BROADCAST);
+            let Ok(frame) = crate::ethernet::try_build_vlan_ethernet_frame_from_parts(
+                dst_mac,
+                target.mac,
+                crate::ethernet::VlanTag::new(target.vlan_id),
+                ETHERTYPE_IPV4,
+                &[ip_pkt.as_slice()],
+            ) else {
+                return false;
+            };
+            let frame_len = frame.len();
+            let tap_bytes = crate::packet_sock::has_active_packet_sockets()
+                .then(|| WirePacket::try_copy_from_slice(frame.as_slice()).ok())
+                .flatten();
+            let mut reply = PreparedReply::new(frame).with_deferred_outbound();
+            reply.authorize(ns_id, 0);
+            if transmit_prepared_reply(reply, now_ms, rx_ingress_net_stats()).is_ok() {
+                crate::vlan::record_vlan_tx(ns_id, out_ifindex, frame_len);
+                if let Some(tap) = tap_bytes {
+                    crate::packet_sock::tap_packet_frame(
+                        ns_id,
+                        out_ifindex,
+                        crate::packet_sock::ARPHRD_ETHER,
+                        crate::packet_sock::PACKET_OUTGOING,
+                        tap.as_slice(),
+                    );
+                }
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+
     if crate::veth::is_veth_ifindex(out_ifindex) {
         let Some(peer) = crate::veth::resolve_veth_tx_peer(ns_id, out_ifindex) else {
             return false;
@@ -2981,6 +3408,7 @@ fn dispatch_ipv4_out_virtual(
             in_ifindex: peer.peer_ifindex,
             src_mac: peer.src_mac,
             dst_mac: peer.peer_mac,
+            vlan_id: None,
             ip_pkt,
         });
         return true;
@@ -3062,6 +3490,7 @@ fn dispatch_ipv4_out_virtual(
                                 in_ifindex: peer.peer_ifindex,
                                 src_mac: br_mac,
                                 dst_mac: hop_dst_mac,
+                                vlan_id: None,
                                 ip_pkt: cloned,
                             });
                         }
@@ -3138,6 +3567,8 @@ struct VethHop {
     in_ifindex: u32,
     src_mac: EthAddr,
     dst_mac: EthAddr,
+    /// Optional IEEE 802.1Q VLAN ID carried across virtual L2 links (`veth`/`TAP`).
+    vlan_id: Option<u16>,
     ip_pkt: WirePacket,
 }
 
@@ -3244,6 +3675,7 @@ fn route_forwarded_ipv4_step(
             ),
             Ipv4Proto::Udp => (None, None, true),
             Ipv4Proto::Icmp => (None, None, payload.len() < 8),
+            Ipv4Proto::Igmp => (None, None, payload.len() < crate::igmp::IGMP_V2_LEN),
         };
         let ct_state = if invalid_l4 {
             Some(crate::conntrack::CtDecision::Invalid)
@@ -3351,6 +3783,24 @@ fn deliver_veth_chain_queue(queue: &mut VirtualHopQueue, now_ms: u64) {
 
         stats.inc_rx_packets();
         let ns_id = hop.dst_ns_id;
+
+        // 802.1Q VLAN ingress demux on virtual links (`veth` / `TAP`):
+        // Tagged frames MUST match an UP VLAN sub-interface on `hop.in_ifindex`;
+        // unmatched VLAN IDs are strictly dropped for L2 tenant isolation.
+        if let Some(vid) = hop.vlan_id.take() {
+            let Some(vlan_idx) =
+                crate::vlan::lookup_vlan_by_parent_and_vid(ns_id, hop.in_ifindex, vid)
+            else {
+                continue;
+            };
+            crate::vlan::record_vlan_rx(
+                ns_id,
+                vlan_idx,
+                ETH_HEADER_SIZE + crate::ethernet::ETH_VLAN_TAG_LEN + hop.ip_pkt.len(),
+            );
+            hop.in_ifindex = vlan_idx;
+        }
+
         let is_lo_in = hop.in_ifindex == crate::route::IFINDEX_LO;
 
         // Validate incoming IPv4 header BEFORE PREROUTING NAT / bridge L2 switch.
@@ -3473,6 +3923,7 @@ fn deliver_veth_chain_queue(queue: &mut VirtualHopQueue, now_ms: u64) {
                                             in_ifindex: peer.peer_ifindex,
                                             src_mac: hop.src_mac,
                                             dst_mac: effective_dst_mac,
+                                            vlan_id: None,
                                             ip_pkt: cloned,
                                         });
                                     }
@@ -3533,10 +3984,17 @@ fn deliver_veth_chain_queue(queue: &mut VirtualHopQueue, now_ms: u64) {
         }
 
         let eth0_ip = tx_net_config(ns_id).ok().map(|c| c.our_ip);
-        let is_local = is_local_virtual_ip(ns_id, ip_hdr.dst)
-            || eth0_ip == Some(ip_hdr.dst)
-            || (is_lo_in && ip_hdr.dst.is_loopback())
-            || ip_hdr.dst.is_broadcast();
+        let is_local = if crate::vlan::is_vlan_ifindex(hop.in_ifindex) {
+            crate::vlan::vlan_has_ip(ns_id, hop.in_ifindex, ip_hdr.dst)
+                || ip_hdr.dst.is_broadcast()
+                || ip_hdr.dst.is_multicast()
+        } else {
+            is_local_non_vlan_virtual_ip(ns_id, ip_hdr.dst)
+                || eth0_ip == Some(ip_hdr.dst)
+                || (is_lo_in && ip_hdr.dst.is_loopback())
+                || ip_hdr.dst.is_broadcast()
+                || ip_hdr.dst.is_multicast()
+        };
 
         if !is_local {
             if !is_lo_in && crate::nat::is_ip_forward_enabled(ns_id) {
@@ -3570,6 +4028,7 @@ fn deliver_veth_chain_queue(queue: &mut VirtualHopQueue, now_ms: u64) {
             NamespaceId::new(ns_id),
             now_ms,
             is_lo_hop,
+            hop.in_ifindex,
         );
         if let Some(binding) = pending_dnat {
             let accepted_by_firewall = match &result {
@@ -3622,6 +4081,7 @@ fn deliver_veth_chain_queue(queue: &mut VirtualHopQueue, now_ms: u64) {
                         in_ifindex: crate::route::IFINDEX_LO,
                         src_mac: EthAddr::ZERO,
                         dst_mac: EthAddr::ZERO,
+                        vlan_id: None,
                         ip_pkt: reply_ip_pkt,
                     });
                 }
@@ -4042,6 +4502,15 @@ fn process_ipv4_loopback_direct(
             &synth_eth,
             stats,
             dst_ip.is_broadcast(),
+            net_ns_id,
+            now_ms,
+            true,
+        ),
+        Ipv4Proto::Igmp => process_igmp(
+            payload,
+            &ip_hdr,
+            EthAddr::ZERO,
+            dst_ip,
             net_ns_id,
             now_ms,
             true,
@@ -5347,7 +5816,7 @@ fn complete_prepared_reply_transaction<F>(
 where
     F: FnOnce() -> Result<(), TxError>,
 {
-    let (eth, ip_bytes) = match parse_ethernet(&reply) {
+    let (eth, _vlan_tag, ip_bytes) = match crate::ethernet::parse_ethernet_vlan(&reply) {
         Ok(parsed) => parsed,
         Err(_) => {
             return Err(PreparedReplyTxError::Retryable(
@@ -5763,6 +6232,210 @@ pub fn transmit_udp_datagram_opts(
     )
 }
 
+/// Transmit a serialized UDP datagram to an IPv4 multicast group (`224.0.0.0/4`).
+///
+/// Honors `IP_MULTICAST_LOOP` (fanning out locally to every socket in `net_ns_id`
+/// that joined `dst_ip`) and `IP_MULTICAST_TTL` (emitting on-wire via RFC 1112
+/// multicast MAC `01:00:5e:xx:xx:xx` when `ttl > 0` and an interface is up).
+pub fn transmit_udp_multicast_opts(
+    src_ip: Option<Ipv4Addr>,
+    dst_ip: Ipv4Addr,
+    datagram: &[u8],
+    net_ns_id: u64,
+    ttl: u8,
+    mcast_loop: bool,
+) -> Result<(), TxError> {
+    if !dst_ip.is_multicast() {
+        return Err(TxError::Unreachable);
+    }
+    let (udp_hdr, udp_payload) = parse_udp_header(datagram)
+        .map(|h| (h, &datagram[UDP_HEADER_LEN..]))
+        .map_err(|_| TxError::InvalidBuffer)?;
+    if udp_hdr.length as usize != datagram.len() {
+        return Err(TxError::InvalidBuffer);
+    }
+    let explicit_loopback_if = src_ip.is_some_and(|ip| ip.is_loopback());
+    // Re-validate caller-supplied source IP against live local interface IPs in
+    // `net_ns_id` to prevent unprivileged IPv4 source spoofing (and TOCTOU across
+    // interface reconfiguration).
+    if let Some(ip) = src_ip.filter(|ip| !ip.is_unspecified()) {
+        let valid_local = ip.is_loopback()
+            || tx_net_config(net_ns_id).is_ok_and(|cfg| cfg.our_ip == ip)
+            || is_local_virtual_ip(net_ns_id, ip);
+        if !valid_local {
+            return Err(TxError::Unreachable);
+        }
+    }
+    let resolved_src = src_ip.filter(|ip| !ip.is_unspecified()).unwrap_or_else(|| {
+        let s = select_source_ip(None, dst_ip, net_ns_id);
+        if s.is_unspecified() {
+            Ipv4Addr::LOCALHOST
+        } else {
+            s
+        }
+    });
+
+    let Some(fw_table) = try_firewall_table_for_ns(net_ns_id) else {
+        return Err(TxError::FirewallDenied);
+    };
+    let now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(0);
+
+    // Split firewall evaluation: loopback delivery evaluates with `is_loopback: true`,
+    // while wire egress (`eth0`) evaluates with `is_loopback: false` and uses
+    // `DeferredOutbound` + `DeferredCt::Udp` so multicast TX never bypasses
+    // default-DROP firewall policy or conntrack onto the physical wire.
+    let mut loopback_allowed = false;
+    let mut lo_denied = false;
+    if mcast_loop {
+        let lo_fw_pkt = FirewallPacket {
+            net_ns_id,
+            src_ip: resolved_src,
+            dst_ip,
+            proto: Ipv4Proto::Udp,
+            src_port: Some(udp_hdr.src_port),
+            dst_port: Some(udp_hdr.dst_port),
+            ct_state: None,
+            is_loopback: true,
+        };
+        let verdict = fw_table.evaluate(&lo_fw_pkt);
+        crate::firewall::log_match(&verdict, &lo_fw_pkt, now_ms);
+        if matches!(verdict.action, FirewallAction::Accept) {
+            loopback_allowed = true;
+            let _ = socket_table().deliver_udp_multicast(
+                NamespaceId(net_ns_id),
+                dst_ip,
+                udp_hdr.dst_port,
+                resolved_src,
+                udp_hdr.src_port,
+                udp_payload,
+                now_ms,
+            );
+        } else {
+            lo_denied = true;
+            if ttl == 0 || explicit_loopback_if {
+                return Err(TxError::FirewallDenied);
+            }
+        }
+    }
+
+    let mut wire_allowed = false;
+    let mut wire_denied = false;
+    let mut wire_mtu_exceeded = false;
+    if ttl > 0 && !explicit_loopback_if && crate::socket::netns_eth0_is_up(net_ns_id) {
+        let eth0_mtu = if net_ns_id == 0 {
+            root_eth0_mtu()
+        } else {
+            DEFAULT_ETH_MTU
+        };
+        if datagram.len().saturating_add(IPV4_HEADER_MIN_LEN) > eth0_mtu as usize {
+            wire_mtu_exceeded = true;
+        } else if let Ok(cfg) = tx_net_config(net_ns_id) {
+            if cfg.our_mac.0 != [0u8; 6] {
+                let wire_src = if !resolved_src.is_loopback() && !resolved_src.is_unspecified() {
+                    resolved_src
+                } else {
+                    cfg.our_ip
+                };
+                let wire_fw_pkt = FirewallPacket {
+                    net_ns_id,
+                    src_ip: wire_src,
+                    dst_ip,
+                    proto: Ipv4Proto::Udp,
+                    src_port: Some(udp_hdr.src_port),
+                    dst_port: Some(udp_hdr.dst_port),
+                    ct_state: None,
+                    is_loopback: false,
+                };
+                let verdict = fw_table.evaluate(&wire_fw_pkt);
+                crate::firewall::log_match(&verdict, &wire_fw_pkt, now_ms);
+                if matches!(verdict.action, FirewallAction::Accept) {
+                    wire_allowed = true;
+                    // Recompute UDP checksum if wire_src differs from resolved_src.
+                    let rebuilt_udp;
+                    let wire_dgram: &[u8] = if wire_src != resolved_src {
+                        match crate::udp::build_udp_datagram(
+                            wire_src,
+                            dst_ip,
+                            udp_hdr.src_port,
+                            udp_hdr.dst_port,
+                            udp_payload,
+                        ) {
+                            Ok(pkt) => {
+                                rebuilt_udp = pkt;
+                                rebuilt_udp.as_slice()
+                            }
+                            Err(_) => return Err(TxError::NoMemory),
+                        }
+                    } else {
+                        datagram
+                    };
+                    if let Some(frame) = build_multicast_eth_ipv4_frame(
+                        cfg.our_mac,
+                        wire_src,
+                        dst_ip,
+                        Ipv4Proto::Udp,
+                        wire_dgram,
+                        ttl,
+                    ) {
+                        let mut reply = PreparedReply::new(frame)
+                            .with_deferred_outbound()
+                            .with_deferred_udp_ct();
+                        reply.authorize(net_ns_id, 0);
+                        let _ = transmit_prepared_reply(reply, now_ms, rx_ingress_net_stats());
+                    }
+                } else {
+                    wire_denied = true;
+                }
+            }
+        }
+    }
+
+    if !loopback_allowed && !wire_allowed {
+        if lo_denied || wire_denied {
+            return Err(TxError::FirewallDenied);
+        }
+        if wire_mtu_exceeded {
+            return Err(TxError::InvalidBuffer);
+        }
+    }
+
+    Ok(())
+}
+
+/// Best-effort transmit of an unsolicited IGMPv2 Membership Report or Leave Group.
+pub fn transmit_igmp_v2(net_ns_id: u64, group: Ipv4Addr, is_leave: bool) {
+    if !group.is_multicast() || !crate::socket::netns_eth0_is_up(net_ns_id) {
+        return;
+    }
+    let Ok(cfg) = tx_net_config(net_ns_id) else {
+        return;
+    };
+    if cfg.our_mac.0 == [0u8; 6] {
+        return;
+    }
+    let (igmp_bytes, dst_ip) = if is_leave {
+        (
+            crate::igmp::build_igmp_v2_leave(group),
+            Ipv4Addr::ALL_ROUTERS_MULTICAST,
+        )
+    } else {
+        (crate::igmp::build_igmp_v2_report(group), group)
+    };
+    if let Some(frame) = build_multicast_eth_ipv4_frame(
+        cfg.our_mac,
+        cfg.our_ip,
+        dst_ip,
+        Ipv4Proto::Igmp,
+        &igmp_bytes,
+        crate::igmp::DEFAULT_IP_MULTICAST_TTL,
+    ) {
+        let now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(0);
+        let mut reply = PreparedReply::new(frame).with_deferred_outbound();
+        reply.authorize(net_ns_id, 0);
+        let _ = transmit_prepared_reply(reply, now_ms, rx_ingress_net_stats());
+    }
+}
+
 /// Inject a Layer-3 IPv4 packet written by userspace to a TUN device into `ns_id`.
 pub fn inject_tuntap_ipv4(ns_id: u64, in_ifindex: u32, ip_bytes: &[u8]) -> Result<(), TxError> {
     if parse_ipv4(ip_bytes).is_err() {
@@ -5776,6 +6449,7 @@ pub fn inject_tuntap_ipv4(ns_id: u64, in_ifindex: u32, ip_bytes: &[u8]) -> Resul
             in_ifindex,
             src_mac: EthAddr::ZERO,
             dst_mac: EthAddr::ZERO,
+            vlan_id: None,
             ip_pkt,
         },
         now_ms,
@@ -5788,7 +6462,8 @@ pub fn inject_tuntap_ipv4(ns_id: u64, in_ifindex: u32, ip_bytes: &[u8]) -> Resul
 /// If the TAP device is enslaved to a Layer-2 bridge, non-IPv4 frames are also
 /// forwarded/flooded across bridge peer ports and tapped by `AF_PACKET` sockets.
 pub fn inject_tuntap_ethernet(ns_id: u64, in_ifindex: u32, frame: &[u8]) -> Result<(), TxError> {
-    let (eth_hdr, eth_payload) = parse_ethernet(frame).map_err(|_| TxError::InvalidBuffer)?;
+    let (eth_hdr, vlan_tag, eth_payload) =
+        crate::ethernet::parse_ethernet_vlan(frame).map_err(|_| TxError::InvalidBuffer)?;
     let now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(0);
 
     if eth_hdr.ethertype == ETHERTYPE_IPV4 {
@@ -5802,6 +6477,7 @@ pub fn inject_tuntap_ethernet(ns_id: u64, in_ifindex: u32, frame: &[u8]) -> Resu
                 in_ifindex,
                 src_mac: eth_hdr.src,
                 dst_mac: eth_hdr.dst,
+                vlan_id: vlan_tag.map(|t| t.vid),
                 ip_pkt,
             },
             now_ms,
@@ -5809,7 +6485,18 @@ pub fn inject_tuntap_ethernet(ns_id: u64, in_ifindex: u32, frame: &[u8]) -> Resu
         return Ok(());
     }
 
-    // Non-IPv4 L2 frame on TAP: tap AF_PACKET and run L2 bridge switching if enslaved.
+    // Non-IPv4 L2 frame on TAP: tap AF_PACKET (enforcing VLAN VID demux when not
+    // bridge-enslaved) and run L2 bridge switching if enslaved, preserving outer EtherType.
+    let vlan_overhead = if vlan_tag.is_some() {
+        crate::ethernet::ETH_VLAN_TAG_LEN
+    } else {
+        0
+    };
+    let outer_ethertype = if vlan_tag.is_some() {
+        crate::ethernet::ETHERTYPE_VLAN
+    } else {
+        eth_hdr.ethertype
+    };
     let pkttype = if eth_hdr.dst.is_broadcast() {
         crate::packet_sock::PACKET_BROADCAST
     } else if eth_hdr.dst.is_multicast() {
@@ -5817,14 +6504,29 @@ pub fn inject_tuntap_ethernet(ns_id: u64, in_ifindex: u32, frame: &[u8]) -> Resu
     } else {
         crate::packet_sock::PACKET_HOST
     };
+    let br_master = crate::bridge::bridge_master_of(ns_id, in_ifindex);
+    let tap_ifindex = if let Some(tag) = vlan_tag {
+        if let Some(vlan_idx) =
+            crate::vlan::lookup_vlan_by_parent_and_vid(ns_id, in_ifindex, tag.vid)
+        {
+            crate::vlan::record_vlan_rx(ns_id, vlan_idx, frame.len());
+            vlan_idx
+        } else if br_master.is_some() {
+            in_ifindex
+        } else {
+            return Ok(());
+        }
+    } else {
+        in_ifindex
+    };
     crate::packet_sock::tap_packet_frame(
         ns_id,
-        in_ifindex,
+        tap_ifindex,
         crate::packet_sock::ARPHRD_ETHER,
         pkttype,
         frame,
     );
-    if let Some(br_ifindex) = crate::bridge::bridge_master_of(ns_id, in_ifindex) {
+    if let Some(br_ifindex) = br_master {
         if let Some(plan) = crate::bridge::bridge_forward_decision(
             ns_id,
             br_ifindex,
@@ -5834,9 +6536,11 @@ pub fn inject_tuntap_ethernet(ns_id: u64, in_ifindex: u32, frame: &[u8]) -> Resu
             frame.len(),
             now_ms,
         ) {
-            if plan.bridge_up && frame.len() <= ETH_HEADER_SIZE + plan.bridge_mtu as usize {
+            if plan.bridge_up
+                && frame.len() <= ETH_HEADER_SIZE + vlan_overhead + plan.bridge_mtu as usize
+            {
                 for &port in plan.egress_slice() {
-                    deliver_raw_l2_out_port(ns_id, port, frame, eth_hdr.ethertype);
+                    deliver_raw_l2_out_port(ns_id, port, frame, outer_ethertype);
                 }
             }
         }
@@ -5846,9 +6550,17 @@ pub fn inject_tuntap_ethernet(ns_id: u64, in_ifindex: u32, frame: &[u8]) -> Resu
 
 /// Forward a raw L2 Ethernet frame (any EtherType) out one virtual port (`veth` or `TAP`).
 fn deliver_raw_l2_out_port(ns_id: u64, port_ifindex: u32, frame: &[u8], ethertype: u16) {
+    let vlan_overhead = if ethertype == crate::ethernet::ETHERTYPE_VLAN
+        || (frame.len() >= ETH_HEADER_SIZE
+            && u16::from_be_bytes([frame[12], frame[13]]) == crate::ethernet::ETHERTYPE_VLAN)
+    {
+        crate::ethernet::ETH_VLAN_TAG_LEN
+    } else {
+        0
+    };
     if crate::veth::is_veth_ifindex(port_ifindex) {
         if let Some(peer) = crate::veth::resolve_veth_tx_peer(ns_id, port_ifindex) {
-            if frame.len() <= ETH_HEADER_SIZE + peer.mtu as usize {
+            if frame.len() <= ETH_HEADER_SIZE + vlan_overhead + peer.mtu as usize {
                 crate::packet_sock::tap_packet_frame(
                     ns_id,
                     port_ifindex,
@@ -5923,11 +6635,22 @@ pub fn transmit_packet_frame(ns_id: u64, ifindex: u32, frame: &[u8]) -> Result<(
                 return Ok(());
             }
             crate::tuntap::TunTapMode::Tap => {
-                let (eth_hdr, _) = parse_ethernet(frame).map_err(|_| TxError::InvalidBuffer)?;
-                if frame.len() > ETH_HEADER_SIZE + mtu as usize {
+                let (eth_hdr, vlan_tag, _) = crate::ethernet::parse_ethernet_vlan(frame)
+                    .map_err(|_| TxError::InvalidBuffer)?;
+                let vlan_overhead = if vlan_tag.is_some() {
+                    crate::ethernet::ETH_VLAN_TAG_LEN
+                } else {
+                    0
+                };
+                if frame.len() > ETH_HEADER_SIZE + vlan_overhead + mtu as usize {
                     return Err(TxError::InvalidBuffer);
                 }
-                crate::tuntap::enqueue_kernel_to_tuntap(ns_id, ifindex, frame, eth_hdr.ethertype)
+                let outer_et = if vlan_tag.is_some() {
+                    crate::ethernet::ETHERTYPE_VLAN
+                } else {
+                    eth_hdr.ethertype
+                };
+                crate::tuntap::enqueue_kernel_to_tuntap(ns_id, ifindex, frame, outer_et)
                     .map_err(|_| TxError::NoBuffers)?;
                 crate::packet_sock::tap_packet_frame(
                     ns_id,
@@ -5941,7 +6664,18 @@ pub fn transmit_packet_frame(ns_id: u64, ifindex: u32, frame: &[u8]) -> Result<(
         }
     }
 
-    let (eth_hdr, eth_payload) = parse_ethernet(frame).map_err(|_| TxError::InvalidBuffer)?;
+    let (eth_hdr, vlan_tag, eth_payload) =
+        crate::ethernet::parse_ethernet_vlan(frame).map_err(|_| TxError::InvalidBuffer)?;
+    let vlan_overhead = if vlan_tag.is_some() {
+        crate::ethernet::ETH_VLAN_TAG_LEN
+    } else {
+        0
+    };
+    let outer_ethertype = if vlan_tag.is_some() {
+        crate::ethernet::ETHERTYPE_VLAN
+    } else {
+        eth_hdr.ethertype
+    };
 
     if ifindex == crate::route::IFINDEX_LO {
         if !netns_has_live_loopback(ns_id) {
@@ -5963,6 +6697,7 @@ pub fn transmit_packet_frame(ns_id: u64, ifindex: u32, frame: &[u8]) -> Result<(
                     in_ifindex: crate::route::IFINDEX_LO,
                     src_mac: eth_hdr.src,
                     dst_mac: eth_hdr.dst,
+                    vlan_id: None,
                     ip_pkt,
                 },
                 now_ms,
@@ -5981,7 +6716,7 @@ pub fn transmit_packet_frame(ns_id: u64, ifindex: u32, frame: &[u8]) -> Result<(
 
     if crate::veth::is_veth_ifindex(ifindex) {
         let peer = crate::veth::resolve_veth_tx_peer(ns_id, ifindex).ok_or(TxError::LinkDown)?;
-        if frame.len() > ETH_HEADER_SIZE + peer.mtu as usize {
+        if frame.len() > ETH_HEADER_SIZE + vlan_overhead + peer.mtu as usize {
             return Err(TxError::InvalidBuffer);
         }
         crate::packet_sock::tap_packet_frame(
@@ -6001,6 +6736,7 @@ pub fn transmit_packet_frame(ns_id: u64, ifindex: u32, frame: &[u8]) -> Result<(
                     in_ifindex: peer.peer_ifindex,
                     src_mac: eth_hdr.src,
                     dst_mac: eth_hdr.dst,
+                    vlan_id: vlan_tag.map(|t| t.vid),
                     ip_pkt,
                 },
                 now_ms,
@@ -6031,14 +6767,11 @@ pub fn transmit_packet_frame(ns_id: u64, ifindex: u32, frame: &[u8]) -> Result<(
                     frame.len(),
                     now_ms,
                 ) {
-                    if plan.bridge_up && frame.len() <= ETH_HEADER_SIZE + plan.bridge_mtu as usize {
+                    if plan.bridge_up
+                        && frame.len() <= ETH_HEADER_SIZE + vlan_overhead + plan.bridge_mtu as usize
+                    {
                         for &port in plan.egress_slice() {
-                            deliver_raw_l2_out_port(
-                                peer.peer_ns_id,
-                                port,
-                                frame,
-                                eth_hdr.ethertype,
-                            );
+                            deliver_raw_l2_out_port(peer.peer_ns_id, port, frame, outer_ethertype);
                         }
                     }
                 }
@@ -6061,7 +6794,7 @@ pub fn transmit_packet_frame(ns_id: u64, ifindex: u32, frame: &[u8]) -> Result<(
         if !plan.bridge_up {
             return Err(TxError::LinkDown);
         }
-        if frame.len() > ETH_HEADER_SIZE + plan.bridge_mtu as usize {
+        if frame.len() > ETH_HEADER_SIZE + vlan_overhead + plan.bridge_mtu as usize {
             return Err(TxError::InvalidBuffer);
         }
         crate::bridge::record_bridge_tx(ns_id, ifindex, frame.len());
@@ -6096,13 +6829,14 @@ pub fn transmit_packet_frame(ns_id: u64, ifindex: u32, frame: &[u8]) -> Result<(
                                 in_ifindex: peer.peer_ifindex,
                                 src_mac: eth_hdr.src,
                                 dst_mac: eth_hdr.dst,
+                                vlan_id: vlan_tag.map(|t| t.vid),
                                 ip_pkt,
                             });
                         }
                     }
                 }
             } else {
-                deliver_raw_l2_out_port(ns_id, port, frame, eth_hdr.ethertype);
+                deliver_raw_l2_out_port(ns_id, port, frame, outer_ethertype);
             }
         }
         if !queue.is_empty() {
@@ -6172,6 +6906,7 @@ pub fn transmit_raw_ipv4(ns_id: u64, ip_bytes: &[u8]) -> Result<(), TxError> {
                 in_ifindex: crate::route::IFINDEX_LO,
                 src_mac: EthAddr::ZERO,
                 dst_mac: EthAddr::ZERO,
+                vlan_id: None,
                 ip_pkt,
             },
             now_ms,
@@ -7172,6 +7907,7 @@ pub fn handle_timer_tick(now_ms: u64) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ethernet::parse_ethernet;
 
     #[test]
     fn test_stats_atomic() {
@@ -8134,5 +8870,141 @@ mod tests {
         table.close(child.id);
         table.close(t_cli.id);
         table.close(t_srv.id);
+    }
+
+    #[test]
+    fn vlan_8021q_tagging_demux_and_isolation() {
+        mm::publish_heap_budgets();
+        // 1. 802.1Q wire build & parse roundtrip.
+        let src = EthAddr([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        let dst = EthAddr([0x02, 0x66, 0x77, 0x88, 0x99, 0xaa]);
+        let tag = crate::ethernet::VlanTag {
+            vid: 200,
+            pcp: 3,
+            dei: true,
+        };
+        let frame = crate::ethernet::try_build_vlan_ethernet_frame_from_parts(
+            dst,
+            src,
+            tag,
+            ETHERTYPE_IPV4,
+            &[b"payload"],
+        )
+        .expect("build 802.1Q frame");
+        let (parsed_hdr, parsed_tag, inner) =
+            crate::ethernet::parse_ethernet_vlan(frame.as_slice()).expect("parse 802.1Q frame");
+        assert_eq!(parsed_hdr.ethertype, ETHERTYPE_IPV4);
+        assert_eq!(parsed_tag, Some(tag));
+        assert_eq!(inner, b"payload");
+
+        // 2. Live veth + VLAN tagged TX/RX delivery and VID isolation.
+        let ns_a = 79_101u64;
+        let ns_b = 79_102u64;
+        let (va, vb) = crate::veth::create_veth_pair(ns_a, "vt0", ns_b, "vt1").expect("veth pair");
+        crate::veth::set_veth_flags(ns_a, va, crate::route::IFF_UP, crate::route::IFF_UP)
+            .expect("va up");
+        crate::veth::set_veth_flags(ns_b, vb, crate::route::IFF_UP, crate::route::IFF_UP)
+            .expect("vb up");
+        let va_snap = crate::veth::lookup_veth_by_index(ns_a, va).expect("va snap");
+        let vb_snap = crate::veth::lookup_veth_by_index(ns_b, vb).expect("vb snap");
+
+        let vlan_a = crate::vlan::create_vlan(ns_a, "vt0.100", va, 100, va_snap.mac, va_snap.mtu)
+            .expect("vlan_a");
+        let vlan_b = crate::vlan::create_vlan(ns_b, "vt1.100", vb, 100, vb_snap.mac, vb_snap.mtu)
+            .expect("vlan_b");
+        let vlan_wrong =
+            crate::vlan::create_vlan(ns_a, "vt0.200", va, 200, va_snap.mac, va_snap.mtu)
+                .expect("vlan_wrong");
+
+        crate::vlan::set_vlan_flags(ns_a, vlan_a, crate::route::IFF_UP, crate::route::IFF_UP)
+            .expect("vlan_a up");
+        crate::vlan::set_vlan_flags(ns_b, vlan_b, crate::route::IFF_UP, crate::route::IFF_UP)
+            .expect("vlan_b up");
+        crate::vlan::set_vlan_flags(ns_a, vlan_wrong, crate::route::IFF_UP, crate::route::IFF_UP)
+            .expect("vlan_wrong up");
+
+        let ip_a = Ipv4Addr::new(10, 100, 0, 1);
+        let ip_b = Ipv4Addr::new(10, 100, 0, 2);
+        crate::vlan::add_vlan_addr(ns_a, vlan_a, ip_a, 24).expect("addr a");
+        crate::vlan::add_vlan_addr(ns_b, vlan_b, ip_b, 24).expect("addr b");
+        crate::vlan::add_vlan_addr(ns_a, vlan_wrong, Ipv4Addr::new(10, 200, 0, 1), 24)
+            .expect("addr wrong");
+        crate::firewall::firewall_table_for_ns(ns_b)
+            .apply_control_command("allow udp dport 5555")
+            .expect("fw allow udp 5555");
+
+        let table = socket_table();
+        let root = lsm::ProcessCtx::new(1, 1, 0, 0, 0, 0);
+        let srv = table
+            .create_udp_socket(
+                crate::SocketLabel {
+                    creator: root,
+                    secmark: 0,
+                },
+                NamespaceId(ns_b),
+            )
+            .expect("srv");
+        table
+            .bind_udp(
+                &srv,
+                &root,
+                cap::CapId::INVALID,
+                ip_b,
+                Some(5555),
+                false,
+                crate::BindCharge::Explicit,
+            )
+            .expect("bind srv");
+
+        // Build UDP packet on VLAN 100 from ns_a -> ns_b and dispatch via virtual egress.
+        let udp = crate::udp::build_udp_datagram(ip_a, ip_b, 4444, 5555, b"vlan100-ok")
+            .expect("build udp");
+        let ip_hdr =
+            crate::ipv4::build_ipv4_header(ip_a, ip_b, Ipv4Proto::Udp, udp.len() as u16, 64);
+        let ip_pkt = WirePacket::try_from_slices(&[&ip_hdr, udp.as_slice()]).expect("build ip pkt");
+        let mut q = VirtualHopQueue::new();
+        assert!(dispatch_ipv4_out_virtual(ns_a, vlan_a, ip_pkt, 100, &mut q));
+        deliver_veth_chain_queue(&mut q, 100);
+        assert_eq!(
+            srv.stats().rx_queue_len,
+            1,
+            "matching VLAN 100 frame must be delivered"
+        );
+
+        // Dispatch on VLAN 200 (no matching VLAN 200 on ns_b): MUST be strictly dropped.
+        let udp_bad = crate::udp::build_udp_datagram(
+            Ipv4Addr::new(10, 200, 0, 1),
+            ip_b,
+            4445,
+            5555,
+            b"vlan200-drop",
+        )
+        .expect("build bad udp");
+        let ip_hdr_bad = crate::ipv4::build_ipv4_header(
+            Ipv4Addr::new(10, 200, 0, 1),
+            ip_b,
+            Ipv4Proto::Udp,
+            udp_bad.len() as u16,
+            64,
+        );
+        let ip_pkt_bad = WirePacket::try_from_slices(&[&ip_hdr_bad, udp_bad.as_slice()])
+            .expect("build bad ip pkt");
+        let mut q2 = VirtualHopQueue::new();
+        assert!(dispatch_ipv4_out_virtual(
+            ns_a, vlan_wrong, ip_pkt_bad, 101, &mut q2
+        ));
+        deliver_veth_chain_queue(&mut q2, 101);
+        assert_eq!(
+            srv.stats().rx_queue_len,
+            1,
+            "unmatched VLAN 200 frame must be dropped"
+        );
+
+        table.close(srv.id);
+        let _ = crate::veth::delete_veth_link(ns_a, va);
+        crate::vlan::vlan_drain_ns(ns_a);
+        crate::vlan::vlan_drain_ns(ns_b);
+        crate::firewall::firewall_remove_ns(ns_a);
+        crate::firewall::firewall_remove_ns(ns_b);
     }
 }

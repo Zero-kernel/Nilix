@@ -858,6 +858,11 @@ impl<K: Ord, V> AdmittedMap<K, V> {
     }
 
     #[inline]
+    pub(crate) fn iter_mut(&mut self) -> impl DoubleEndedIterator<Item = (&K, &mut V)> {
+        self.map.iter_mut()
+    }
+
+    #[inline]
     pub(crate) fn values(&self) -> impl DoubleEndedIterator<Item = &V> {
         self.map.values()
     }

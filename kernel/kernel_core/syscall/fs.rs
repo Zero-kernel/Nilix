@@ -1872,12 +1872,12 @@ pub(super) fn sys_writev(fd: i32, iov: *const Iovec, iovcnt: usize) -> SyscallRe
                 off += iov.iov_len;
             }
             let caller_pid = netlink_sock::caller_ns_tgid();
-            let is_admin = netlink_sock::caller_has_net_admin();
-            return crate::netlink::handle_netlink_send(
+            let caps = crate::netlink::NetlinkCallerCaps::from_current_process();
+            return crate::netlink::handle_netlink_send_with_caps(
                 &sock,
                 kbuf.as_slice(),
                 caller_pid,
-                is_admin,
+                caps,
             );
         }
         RwFdLookup::Socket(ResolvedSocketFd::Packet {

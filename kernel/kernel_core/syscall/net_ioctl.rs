@@ -7,7 +7,8 @@
 use super::abi::{
     IfConf, IfReq, RtEntry, SockAddrIn, AF_INET, ARPHRD_ETHER, ARPHRD_LOOPBACK, SIOCADDRT,
     SIOCDELRT, SIOCGIFADDR, SIOCGIFBRDADDR, SIOCGIFCONF, SIOCGIFFLAGS, SIOCGIFHWADDR, SIOCGIFINDEX,
-    SIOCGIFMTU, SIOCGIFNAME, SIOCGIFNETMASK, SIOCSIFADDR, SIOCSIFFLAGS, SIOCSIFMTU, SIOCSIFNETMASK,
+    SIOCGIFMTU, SIOCGIFNAME, SIOCGIFNETMASK, SIOCGIFVLAN, SIOCSIFADDR, SIOCSIFFLAGS, SIOCSIFMTU,
+    SIOCSIFNETMASK, SIOCSIFVLAN,
 };
 use super::socket::{resolve_socket, socket_handle_from_fd};
 use super::{SyscallError, SyscallResult};
@@ -43,6 +44,8 @@ fn is_socket_net_ioctl(cmd: u64) -> bool {
             | SIOCSIFMTU
             | SIOCGIFHWADDR
             | SIOCGIFINDEX
+            | SIOCGIFVLAN
+            | SIOCSIFVLAN
             | SIOCADDRT
             | SIOCDELRT
     )
@@ -50,7 +53,7 @@ fn is_socket_net_ioctl(cmd: u64) -> bool {
 
 #[inline]
 fn require_net_admin() -> Result<(), SyscallError> {
-    if crate::current_is_host_root() || current_has_cap_rights(cap::CapRights::ADMIN) {
+    if crate::net_namespace::current_has_net_admin() {
         Ok(())
     } else {
         Err(SyscallError::EPERM)
@@ -277,9 +280,24 @@ fn parse_rtentry_to_route(
                 break;
             }
         }
-        match resolve_iface_by_name(ns, &dev_buf)? {
-            NetIface::Lo => IFINDEX_LO,
-            NetIface::Eth0 => IFINDEX_ETH0,
+        match resolve_iface_by_name(ns, &dev_buf) {
+            Ok(NetIface::Lo) => IFINDEX_LO,
+            Ok(NetIface::Eth0) => IFINDEX_ETH0,
+            Err(_) => {
+                let name = parse_ifname(&dev_buf).ok_or(SyscallError::ENODEV)?;
+                let ns_id = ns.id().0;
+                if let Ok(v) = net::veth::lookup_veth_by_name(ns_id, name) {
+                    v.ifindex
+                } else if let Ok(b) = net::bridge::lookup_bridge_by_name(ns_id, name) {
+                    b.ifindex
+                } else if let Ok(t) = net::tuntap::lookup_tuntap_by_name(ns_id, name) {
+                    t.ifindex
+                } else if let Ok(v) = net::vlan::lookup_vlan_by_name(ns_id, name) {
+                    v.ifindex
+                } else {
+                    return Err(SyscallError::ENODEV);
+                }
+            }
         }
     } else if dst.is_loopback() {
         IFINDEX_LO
@@ -359,7 +377,7 @@ fn handle_net_ioctl(cmd: u64, arg: u64) -> SyscallResult {
             if ifc.ifc_len < 0 {
                 return Err(SyscallError::EINVAL);
             }
-            let mut entries = [IfReq::default(), IfReq::default()];
+            let mut entries = [IfReq::default(); 16];
             let mut total_ifaces = 0usize;
 
             // 1. lo (127.0.0.1)
@@ -375,6 +393,23 @@ fn handle_net_ioctl(cmd: u64, arg: u64) -> SyscallResult {
                     entries[total_ifaces].ifr_data[0..16]
                         .copy_from_slice(&encode_sockaddr_in_bytes(cfg.our_ip.octets(), 0));
                     total_ifaces += 1;
+                }
+            }
+
+            // 3. UP VLAN interfaces with assigned IPv4 addresses
+            if let Ok(vlans) = net::vlan::list_vlans_in_ns(ns.id().0) {
+                for v in vlans.iter() {
+                    if total_ifaces >= entries.len() {
+                        break;
+                    }
+                    if (v.flags & IFF_UP) != 0 {
+                        if let Some(ip) = v.primary_ip() {
+                            write_ifname(&mut entries[total_ifaces].ifr_name, v.name_str());
+                            entries[total_ifaces].ifr_data[0..16]
+                                .copy_from_slice(&encode_sockaddr_in_bytes(ip.octets(), 0));
+                            total_ifaces += 1;
+                        }
+                    }
                 }
             }
 
@@ -419,6 +454,8 @@ fn handle_net_ioctl(cmd: u64, arg: u64) -> SyscallResult {
                     write_ifname(&mut ifr.ifr_name, b.name.as_str());
                 } else if let Ok(t) = net::tuntap::lookup_tuntap_by_index(ns_id, u_idx) {
                     write_ifname(&mut ifr.ifr_name, t.name.as_str());
+                } else if let Ok(v) = net::vlan::lookup_vlan_by_index(ns_id, u_idx) {
+                    write_ifname(&mut ifr.ifr_name, v.name_str());
                 } else {
                     return Err(SyscallError::ENODEV);
                 }
@@ -444,6 +481,8 @@ fn handle_net_ioctl(cmd: u64, arg: u64) -> SyscallResult {
                     b.ifindex as i32
                 } else if let Ok(t) = net::tuntap::lookup_tuntap_by_name(ns_id, name) {
                     t.ifindex as i32
+                } else if let Ok(v) = net::vlan::lookup_vlan_by_name(ns_id, name) {
+                    v.ifindex as i32
                 } else {
                     return Err(SyscallError::ENODEV);
                 }
@@ -468,6 +507,8 @@ fn handle_net_ioctl(cmd: u64, arg: u64) -> SyscallResult {
                     b.flags
                 } else if let Ok(t) = net::tuntap::lookup_tuntap_by_name(ns_id, name) {
                     t.flags
+                } else if let Ok(v) = net::vlan::lookup_vlan_by_name(ns_id, name) {
+                    v.flags
                 } else {
                     return Err(SyscallError::ENODEV);
                 }
@@ -480,17 +521,35 @@ fn handle_net_ioctl(cmd: u64, arg: u64) -> SyscallResult {
             require_net_admin()?;
             let ifr = read_ifreq(arg)?;
             let req_flags = u16::from_ne_bytes([ifr.ifr_data[0], ifr.ifr_data[1]]);
-            match resolve_iface_by_name(&ns, &ifr.ifr_name)? {
-                NetIface::Lo => {
+            match resolve_iface_by_name(&ns, &ifr.ifr_name) {
+                Ok(NetIface::Lo) => {
                     // Loopback stays UP in Nilix namespaces; accept no-op UP or reject down.
                     if (req_flags & IFF_UP) == 0 {
                         return Err(SyscallError::EINVAL);
                     }
                     Ok(0)
                 }
-                NetIface::Eth0 => {
+                Ok(NetIface::Eth0) => {
                     let _ = ns.set_eth0_flags(req_flags);
                     Ok(0)
+                }
+                Err(_) => {
+                    let name = parse_ifname(&ifr.ifr_name).ok_or(SyscallError::ENODEV)?;
+                    let ns_id = ns.id().0;
+                    if let Ok(v) = net::vlan::lookup_vlan_by_name(ns_id, name) {
+                        net::vlan::set_vlan_flags(ns_id, v.ifindex, req_flags, IFF_UP).map_err(
+                            |e| match e {
+                                net::vlan::VlanError::NotFound => SyscallError::ENODEV,
+                                _ => SyscallError::EINVAL,
+                            },
+                        )?;
+                        if let Ok(snap) = net::vlan::lookup_vlan_by_index(ns_id, v.ifindex) {
+                            crate::netlink::broadcast_vlan_link_event(ns_id, 16, &snap);
+                        }
+                        Ok(0)
+                    } else {
+                        Err(SyscallError::ENODEV)
+                    }
                 }
             }
         }
@@ -523,6 +582,10 @@ fn handle_net_ioctl(cmd: u64, arg: u64) -> SyscallResult {
                             .ok_or(SyscallError::EADDRNOTAVAIL)?
                             .addr
                             .octets()
+                    } else if let Ok(snap) = net::vlan::lookup_vlan_by_name(ns_id, name) {
+                        snap.primary_ip()
+                            .ok_or(SyscallError::EADDRNOTAVAIL)?
+                            .octets()
                     } else {
                         return Err(SyscallError::ENODEV);
                     }
@@ -538,24 +601,68 @@ fn handle_net_ioctl(cmd: u64, arg: u64) -> SyscallResult {
             let mut sa = [0u8; 16];
             sa.copy_from_slice(&ifr.ifr_data[0..16]);
             let ip = decode_sockaddr_in_bytes(&sa).ok_or(SyscallError::EINVAL)?;
-            match resolve_iface_by_name(&ns, &ifr.ifr_name)? {
-                NetIface::Lo => {
+            match resolve_iface_by_name(&ns, &ifr.ifr_name) {
+                Ok(NetIface::Lo) => {
                     if ip == Ipv4Addr::LOCALHOST {
                         Ok(0)
                     } else {
                         Err(SyscallError::EINVAL)
                     }
                 }
-                NetIface::Eth0 => ns.set_eth0_ipv4(ip).map(|_| 0).map_err(map_route_err),
+                Ok(NetIface::Eth0) => ns.set_eth0_ipv4(ip).map(|_| 0).map_err(map_route_err),
+                Err(_) => {
+                    if ip.is_unspecified()
+                        || ip.is_loopback()
+                        || ip.is_multicast()
+                        || ip.is_broadcast()
+                    {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    let name = parse_ifname(&ifr.ifr_name).ok_or(SyscallError::ENODEV)?;
+                    let ns_id = ns.id().0;
+                    let v = net::vlan::lookup_vlan_by_name(ns_id, name)
+                        .map_err(|_| SyscallError::ENODEV)?;
+                    let prefix_len = v.addrs[0].map(|a| a.prefix_len).unwrap_or(24);
+                    let old_primary = v.addrs[0];
+                    if let Some(old) = old_primary {
+                        let _ =
+                            net::vlan::del_vlan_addr(ns_id, v.ifindex, old.addr, old.prefix_len);
+                    }
+                    if let Err(e) = net::vlan::add_vlan_addr(ns_id, v.ifindex, ip, prefix_len) {
+                        if let Some(old) = old_primary {
+                            let _ = net::vlan::add_vlan_addr(
+                                ns_id,
+                                v.ifindex,
+                                old.addr,
+                                old.prefix_len,
+                            );
+                        }
+                        return Err(match e {
+                            net::vlan::VlanError::NotFound => SyscallError::ENODEV,
+                            net::vlan::VlanError::NoMemory => SyscallError::ENOMEM,
+                            net::vlan::VlanError::AlreadyExists => SyscallError::EEXIST,
+                            _ => SyscallError::EINVAL,
+                        });
+                    }
+                    Ok(0)
+                }
             }
         }
         SIOCGIFNETMASK => {
             let mut ifr = read_ifreq(arg)?;
-            let mask = match resolve_iface_by_name(&ns, &ifr.ifr_name)? {
-                NetIface::Lo => netmask_from_prefix_len(8),
-                NetIface::Eth0 => {
+            let mask = match resolve_iface_by_name(&ns, &ifr.ifr_name) {
+                Ok(NetIface::Lo) => netmask_from_prefix_len(8),
+                Ok(NetIface::Eth0) => {
                     let cfg = ns_eth0_config(&ns).ok_or(SyscallError::EADDRNOTAVAIL)?;
                     netmask_from_prefix_len(cfg.subnet_prefix_len)
+                }
+                Err(_) => {
+                    let name = parse_ifname(&ifr.ifr_name).ok_or(SyscallError::ENODEV)?;
+                    let ns_id = ns.id().0;
+                    let v = net::vlan::lookup_vlan_by_name(ns_id, name)
+                        .map_err(|_| SyscallError::ENODEV)?;
+                    let a = v.addrs[0].ok_or(SyscallError::EADDRNOTAVAIL)?;
+                    netmask_from_prefix_len(a.prefix_len)
                 }
             };
             ifr.ifr_data[0..16].copy_from_slice(&encode_sockaddr_in_bytes(mask.octets(), 0));
@@ -569,27 +676,57 @@ fn handle_net_ioctl(cmd: u64, arg: u64) -> SyscallResult {
             sa.copy_from_slice(&ifr.ifr_data[0..16]);
             let mask = decode_sockaddr_in_bytes(&sa).ok_or(SyscallError::EINVAL)?;
             let prefix_len = prefix_len_from_netmask(mask).ok_or(SyscallError::EINVAL)?;
-            match resolve_iface_by_name(&ns, &ifr.ifr_name)? {
-                NetIface::Lo => {
+            match resolve_iface_by_name(&ns, &ifr.ifr_name) {
+                Ok(NetIface::Lo) => {
                     if prefix_len == 8 {
                         Ok(0)
                     } else {
                         Err(SyscallError::EINVAL)
                     }
                 }
-                NetIface::Eth0 => ns
+                Ok(NetIface::Eth0) => ns
                     .set_eth0_prefix_len(prefix_len)
                     .map(|_| 0)
                     .map_err(map_route_err),
+                Err(_) => {
+                    if prefix_len == 0 || prefix_len > 32 {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    let name = parse_ifname(&ifr.ifr_name).ok_or(SyscallError::ENODEV)?;
+                    let ns_id = ns.id().0;
+                    let v = net::vlan::lookup_vlan_by_name(ns_id, name)
+                        .map_err(|_| SyscallError::ENODEV)?;
+                    let old = v.addrs[0].ok_or(SyscallError::EADDRNOTAVAIL)?;
+                    let _ = net::vlan::del_vlan_addr(ns_id, v.ifindex, old.addr, old.prefix_len);
+                    if let Err(e) = net::vlan::add_vlan_addr(ns_id, v.ifindex, old.addr, prefix_len)
+                    {
+                        let _ =
+                            net::vlan::add_vlan_addr(ns_id, v.ifindex, old.addr, old.prefix_len);
+                        return Err(match e {
+                            net::vlan::VlanError::NotFound => SyscallError::ENODEV,
+                            net::vlan::VlanError::NoMemory => SyscallError::ENOMEM,
+                            _ => SyscallError::EINVAL,
+                        });
+                    }
+                    Ok(0)
+                }
             }
         }
         SIOCGIFBRDADDR => {
             let mut ifr = read_ifreq(arg)?;
-            let brd = match resolve_iface_by_name(&ns, &ifr.ifr_name)? {
-                NetIface::Lo => Ipv4Addr([0, 0, 0, 0]),
-                NetIface::Eth0 => {
+            let brd = match resolve_iface_by_name(&ns, &ifr.ifr_name) {
+                Ok(NetIface::Lo) => Ipv4Addr([0, 0, 0, 0]),
+                Ok(NetIface::Eth0) => {
                     let cfg = ns_eth0_config(&ns).ok_or(SyscallError::EADDRNOTAVAIL)?;
                     compute_broadcast_v4(cfg.our_ip, cfg.subnet_prefix_len)
+                }
+                Err(_) => {
+                    let name = parse_ifname(&ifr.ifr_name).ok_or(SyscallError::ENODEV)?;
+                    let ns_id = ns.id().0;
+                    let v = net::vlan::lookup_vlan_by_name(ns_id, name)
+                        .map_err(|_| SyscallError::ENODEV)?;
+                    let a = v.addrs[0].ok_or(SyscallError::EADDRNOTAVAIL)?;
+                    compute_broadcast_v4(a.addr, a.prefix_len)
                 }
             };
             ifr.ifr_data[0..16].copy_from_slice(&encode_sockaddr_in_bytes(brd.octets(), 0));
@@ -609,6 +746,8 @@ fn handle_net_ioctl(cmd: u64, arg: u64) -> SyscallResult {
                     } else if let Ok(snap) = net::bridge::lookup_bridge_by_name(ns_id, name) {
                         snap.mtu as i32
                     } else if let Ok(snap) = net::tuntap::lookup_tuntap_by_name(ns_id, name) {
+                        snap.mtu as i32
+                    } else if let Ok(snap) = net::vlan::lookup_vlan_by_name(ns_id, name) {
                         snap.mtu as i32
                     } else {
                         return Err(SyscallError::ENODEV);
@@ -631,12 +770,30 @@ fn handle_net_ioctl(cmd: u64, arg: u64) -> SyscallResult {
             if mtu <= 0 {
                 return Err(SyscallError::EINVAL);
             }
-            match resolve_iface_by_name(&ns, &ifr.ifr_name)? {
-                NetIface::Lo => ns.set_lo_mtu(mtu as u32).map(|_| 0).map_err(map_route_err),
-                NetIface::Eth0 => ns
+            match resolve_iface_by_name(&ns, &ifr.ifr_name) {
+                Ok(NetIface::Lo) => ns.set_lo_mtu(mtu as u32).map(|_| 0).map_err(map_route_err),
+                Ok(NetIface::Eth0) => ns
                     .set_eth0_mtu(mtu as u32)
                     .map(|_| 0)
                     .map_err(map_route_err),
+                Err(_) => {
+                    let name = parse_ifname(&ifr.ifr_name).ok_or(SyscallError::ENODEV)?;
+                    let ns_id = ns.id().0;
+                    if let Ok(v) = net::vlan::lookup_vlan_by_name(ns_id, name) {
+                        net::vlan::set_vlan_mtu(ns_id, v.ifindex, mtu as u32).map_err(
+                            |e| match e {
+                                net::vlan::VlanError::NotFound => SyscallError::ENODEV,
+                                _ => SyscallError::EINVAL,
+                            },
+                        )?;
+                        if let Ok(snap) = net::vlan::lookup_vlan_by_index(ns_id, v.ifindex) {
+                            crate::netlink::broadcast_vlan_link_event(ns_id, 16, &snap);
+                        }
+                        Ok(0)
+                    } else {
+                        Err(SyscallError::ENODEV)
+                    }
+                }
             }
         }
         SIOCGIFHWADDR => {
@@ -661,6 +818,8 @@ fn handle_net_ioctl(cmd: u64, arg: u64) -> SyscallResult {
                                 (net::packet_sock::ARPHRD_NONE, [0u8; 6])
                             }
                         }
+                    } else if let Ok(snap) = net::vlan::lookup_vlan_by_name(ns_id, name) {
+                        (ARPHRD_ETHER, snap.mac.0)
                     } else {
                         return Err(SyscallError::ENODEV);
                     }
@@ -671,6 +830,166 @@ fn handle_net_ioctl(cmd: u64, arg: u64) -> SyscallResult {
             ifr.ifr_data[2..8].copy_from_slice(&mac);
             write_ifreq(arg, &ifr)?;
             Ok(0)
+        }
+        SIOCGIFVLAN | SIOCSIFVLAN => {
+            // Linux `struct vlan_ioctl_args`: cmd (4B @ 0), device1 (24B @ 4),
+            // union { device2 (24B) | VID (4B) } @ 28, ... total >= 52B.
+            const VLAN_IOCTL_ARGS_LEN: usize = 52;
+            const ADD_VLAN_CMD: i32 = 0;
+            const DEL_VLAN_CMD: i32 = 1;
+            const GET_VLAN_REALDEV_NAME_CMD: i32 = 8;
+            const GET_VLAN_VID_CMD: i32 = 9;
+
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            super::validate_user_ptr(arg as *const u8, VLAN_IOCTL_ARGS_LEN)?;
+            let mut raw = [0u8; VLAN_IOCTL_ARGS_LEN];
+            super::copy_from_user(&mut raw, arg as *const u8)?;
+            let vcmd = i32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            let dev1_end = raw[4..28].iter().position(|&b| b == 0).unwrap_or(24);
+            let dev1 =
+                core::str::from_utf8(&raw[4..4 + dev1_end]).map_err(|_| SyscallError::EINVAL)?;
+            let ns_id = ns.id().0;
+
+            match (cmd, vcmd) {
+                (SIOCSIFVLAN, ADD_VLAN_CMD) => {
+                    require_net_admin()?;
+                    let vid = u32::from_ne_bytes([raw[28], raw[29], raw[30], raw[31]]);
+                    if vid > u16::MAX as u32 {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    let (parent_idx, parent_mac, parent_mtu) = if dev1 == "eth0" {
+                        let cfg = ns_eth0_config(&ns).ok_or(SyscallError::ENODEV)?;
+                        (IFINDEX_ETH0, cfg.our_mac, ns.eth0_mtu())
+                    } else if let Ok(v) = net::veth::lookup_veth_by_name(ns_id, dev1) {
+                        (v.ifindex, v.mac, v.mtu)
+                    } else if let Ok(t) = net::tuntap::lookup_tuntap_by_name(ns_id, dev1) {
+                        if t.mode != net::tuntap::TunTapMode::Tap {
+                            return Err(SyscallError::EINVAL);
+                        }
+                        (t.ifindex, t.mac, t.mtu)
+                    } else if net::bridge::bridge_name_exists_in_ns(ns_id, dev1) {
+                        return Err(SyscallError::EINVAL);
+                    } else {
+                        return Err(SyscallError::ENODEV);
+                    };
+                    let mut digits = [0u8; 5];
+                    let mut dlen = 0usize;
+                    let mut n = vid;
+                    if n == 0 {
+                        digits[0] = b'0';
+                        dlen = 1;
+                    } else {
+                        while n > 0 && dlen < digits.len() {
+                            digits[dlen] = b'0' + (n % 10) as u8;
+                            n /= 10;
+                            dlen += 1;
+                        }
+                        digits[..dlen].reverse();
+                    }
+                    // Format `<dev1>.<vid>` without silent truncation; reject names > 15 bytes.
+                    let total_name_len = dev1.len().saturating_add(1).saturating_add(dlen);
+                    if total_name_len > 15 {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    let mut name_buf = [0u8; 16];
+                    let mut pos = 0usize;
+                    name_buf[..dev1.len()].copy_from_slice(dev1.as_bytes());
+                    pos += dev1.len();
+                    name_buf[pos] = b'.';
+                    pos += 1;
+                    name_buf[pos..pos + dlen].copy_from_slice(&digits[..dlen]);
+                    pos += dlen;
+                    let vlan_name =
+                        core::str::from_utf8(&name_buf[..pos]).map_err(|_| SyscallError::EINVAL)?;
+                    let created_idx = net::vlan::create_vlan(
+                        ns_id, vlan_name, parent_idx, vid as u16, parent_mac, parent_mtu,
+                    )
+                    .map_err(|e| match e {
+                        net::vlan::VlanError::InvalidArg | net::vlan::VlanError::InvalidVlanId => {
+                            SyscallError::EINVAL
+                        }
+                        net::vlan::VlanError::AlreadyExists => SyscallError::EEXIST,
+                        net::vlan::VlanError::NotFound => SyscallError::ENODEV,
+                        net::vlan::VlanError::NoMemory => SyscallError::ENOMEM,
+                    })?;
+                    if let Ok(snap) = net::vlan::lookup_vlan_by_index(ns_id, created_idx) {
+                        crate::netlink::broadcast_vlan_link_event(ns_id, 16, &snap);
+                    }
+                    crate::netlink::emit_netdev_uevent(ns_id, "add", vlan_name, created_idx);
+                    Ok(0)
+                }
+                (SIOCSIFVLAN, DEL_VLAN_CMD) => {
+                    require_net_admin()?;
+                    let snap = net::vlan::lookup_vlan_by_name(ns_id, dev1)
+                        .map_err(|_| SyscallError::ENODEV)?;
+                    net::vlan::delete_vlan(ns_id, snap.ifindex)
+                        .map_err(|_| SyscallError::ENODEV)?;
+                    ns.remove_routes_for_ifindex(snap.ifindex);
+                    crate::netlink::broadcast_vlan_link_event(ns_id, 17, &snap);
+                    crate::netlink::emit_netdev_uevent(
+                        ns_id,
+                        "remove",
+                        snap.name_str(),
+                        snap.ifindex,
+                    );
+                    Ok(0)
+                }
+                (SIOCGIFVLAN, GET_VLAN_VID_CMD) => {
+                    let snap = net::vlan::lookup_vlan_by_name(ns_id, dev1)
+                        .map_err(|_| SyscallError::ENODEV)?;
+                    raw[28..32].copy_from_slice(&(snap.vlan_id as u32).to_ne_bytes());
+                    super::validate_user_ptr_mut(arg as *mut u8, VLAN_IOCTL_ARGS_LEN)?;
+                    super::copy_to_user(arg as *mut u8, &raw)?;
+                    Ok(0)
+                }
+                (SIOCGIFVLAN, GET_VLAN_REALDEV_NAME_CMD) => {
+                    let snap = net::vlan::lookup_vlan_by_name(ns_id, dev1)
+                        .map_err(|_| SyscallError::ENODEV)?;
+                    raw[28..52].fill(0);
+                    let parent_name_buf: [u8; 16];
+                    let parent_name: &str = if snap.parent_ifindex == IFINDEX_ETH0 {
+                        "eth0"
+                    } else if let Ok(v) =
+                        net::veth::lookup_veth_by_index(ns_id, snap.parent_ifindex)
+                    {
+                        let mut b = [0u8; 16];
+                        let s = v.name.as_bytes();
+                        let n = s.len().min(15);
+                        b[..n].copy_from_slice(&s[..n]);
+                        parent_name_buf = b;
+                        core::str::from_utf8(&parent_name_buf[..n]).unwrap_or("")
+                    } else if let Ok(br) =
+                        net::bridge::lookup_bridge_by_index(ns_id, snap.parent_ifindex)
+                    {
+                        let mut b = [0u8; 16];
+                        let s = br.name.as_bytes();
+                        let n = s.len().min(15);
+                        b[..n].copy_from_slice(&s[..n]);
+                        parent_name_buf = b;
+                        core::str::from_utf8(&parent_name_buf[..n]).unwrap_or("")
+                    } else if let Ok(t) =
+                        net::tuntap::lookup_tuntap_by_index(ns_id, snap.parent_ifindex)
+                    {
+                        let mut b = [0u8; 16];
+                        let s = t.name.as_bytes();
+                        let n = s.len().min(15);
+                        b[..n].copy_from_slice(&s[..n]);
+                        parent_name_buf = b;
+                        core::str::from_utf8(&parent_name_buf[..n]).unwrap_or("")
+                    } else {
+                        return Err(SyscallError::ENODEV);
+                    };
+                    let pbytes = parent_name.as_bytes();
+                    let n = pbytes.len().min(23);
+                    raw[28..28 + n].copy_from_slice(&pbytes[..n]);
+                    super::validate_user_ptr_mut(arg as *mut u8, VLAN_IOCTL_ARGS_LEN)?;
+                    super::copy_to_user(arg as *mut u8, &raw)?;
+                    Ok(0)
+                }
+                _ => Err(SyscallError::EINVAL),
+            }
         }
         SIOCADDRT => {
             require_net_admin()?;

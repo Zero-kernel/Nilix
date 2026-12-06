@@ -3907,6 +3907,29 @@ pub(super) fn send_udp_payload(
             return Ok(sent);
         }
     }
+    if dst_ip.is_multicast() {
+        let mcast_if = socket.multicast_if();
+        let mcast_src = if !mcast_if.is_unspecified() {
+            mcast_if
+        } else {
+            src_ip
+        };
+        let datagram = net::socket_table()
+            .send_to_udp(socket, ctx, cap_id, mcast_src, dst_ip, dst_port, data)
+            .map_err(socket_error_to_syscall)?;
+        net::transmit_udp_multicast_opts(
+            (!mcast_src.is_unspecified()).then_some(mcast_src),
+            dst_ip,
+            &datagram,
+            socket.net_ns_id.0,
+            socket.multicast_ttl(),
+            socket.multicast_loop(),
+        )
+        .map_err(tx_error_to_syscall)?;
+        net::socket_table().commit_udp_send(socket, data.len());
+        return Ok(data.len());
+    }
+
     let datagram = net::socket_table()
         .send_to_udp(socket, ctx, cap_id, src_ip, dst_ip, dst_port, data)
         .map_err(socket_error_to_syscall)?;
@@ -4172,7 +4195,7 @@ pub(super) fn recv_socket_into_iovecs(
             msg_hdr_user,
         );
     }
-    if let Some((cap_id, netlink_id, _nonblock)) = try_netlink_handle_from_fd(fd)? {
+    if let Some((cap_id, netlink_id, nonblock)) = try_netlink_handle_from_fd(fd)? {
         let (entry, sock) = resolve_netlink_socket(cap_id, netlink_id)?;
         if !entry.rights.allows(cap::CapRights::READ) {
             return Err(SyscallError::EACCES);
@@ -4185,23 +4208,29 @@ pub(super) fn recv_socket_into_iovecs(
         lsm::hook_net_recv(&ctx, &lsm_ctx, total_cap).map_err(lsm_error_to_syscall)?;
         let peek = (flag_bits & MSG_PEEK) != 0;
         let trunc_ret = (flag_bits & MSG_TRUNC) != 0;
-        return sock.recv_with_commit(peek, |data| {
-            let full_len = data.len();
-            let mut copied = 0usize;
-            for iov in iovs.iter() {
-                if copied >= full_len {
-                    break;
+        let dontwait = nonblock || (flag_bits & MSG_DONTWAIT) != 0;
+        return netlink_sock::netlink_recv_with_commit_blocking(
+            &sock,
+            peek,
+            dontwait,
+            |data, _| {
+                let full_len = data.len();
+                let mut copied = 0usize;
+                for iov in iovs.iter() {
+                    if copied >= full_len {
+                        break;
+                    }
+                    if iov.iov_len == 0 {
+                        continue;
+                    }
+                    let n = core::cmp::min(iov.iov_len, full_len - copied);
+                    validate_user_ptr_mut(iov.iov_base as *mut u8, n)?;
+                    copy_to_user(iov.iov_base as *mut u8, &data[copied..copied + n])?;
+                    copied += n;
                 }
-                if iov.iov_len == 0 {
-                    continue;
-                }
-                let n = core::cmp::min(iov.iov_len, full_len - copied);
-                validate_user_ptr_mut(iov.iov_base as *mut u8, n)?;
-                copy_to_user(iov.iov_base as *mut u8, &data[copied..copied + n])?;
-                copied += n;
-            }
-            Ok(if trunc_ret { full_len } else { copied })
-        });
+                Ok(if trunc_ret { full_len } else { copied })
+            },
+        );
     }
     if let Some((cap_id, packet_id, nonblock)) = try_packet_handle_from_fd(fd)? {
         let (entry, sock) = resolve_packet_socket(cap_id, packet_id)?;
@@ -5612,6 +5641,11 @@ pub(super) fn sys_setsockopt(
             socket.set_reuseaddr(val != 0);
             Ok(0)
         }
+        (SOL_SOCKET, SO_REUSEPORT) => {
+            let val = read_i32_opt()?;
+            socket.set_reuseport(val != 0);
+            Ok(0)
+        }
         (SOL_SOCKET, SO_KEEPALIVE) => {
             let val = read_i32_opt()?;
             socket.set_keepalive(val != 0);
@@ -5647,6 +5681,26 @@ pub(super) fn sys_setsockopt(
             socket.set_nodelay(val != 0);
             Ok(0)
         }
+        (IPPROTO_TCP, TCP_CONGESTION) => {
+            if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            if optlen == 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            let copy_len = core::cmp::min(optlen as usize, net::TCP_CA_NAME_MAX);
+            validate_user_ptr(optval, copy_len)?;
+            let mut raw = [0u8; net::TCP_CA_NAME_MAX];
+            copy_from_user(&mut raw[..copy_len], optval)?;
+            let nul_pos = raw[..copy_len]
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(copy_len);
+            let name = core::str::from_utf8(&raw[..nul_pos]).map_err(|_| SyscallError::ENOENT)?;
+            let algo = net::TcpCongestionAlgorithm::from_name(name).ok_or(SyscallError::ENOENT)?;
+            socket.set_tcp_congestion(algo);
+            Ok(0)
+        }
         (IPPROTO_IP, IP_TTL) => {
             let val = read_i32_opt()?;
             if val == -1 {
@@ -5655,6 +5709,144 @@ pub(super) fn sys_setsockopt(
                 socket.set_ip_ttl(val as u8);
             } else {
                 return Err(SyscallError::EINVAL);
+            }
+            Ok(0)
+        }
+        (IPPROTO_IP, IP_MULTICAST_IF) => {
+            let ns_id = socket.net_ns_id.0;
+            if optlen == 0 {
+                socket.set_multicast_if(net::Ipv4Addr::UNSPECIFIED);
+                return Ok(0);
+            }
+            let target_ip = if optlen >= 12 {
+                // struct ip_mreqn { imr_multiaddr(4), imr_address(4), imr_ifindex(4) }
+                validate_user_ptr(optval, 12)?;
+                let mut mreqn = [0u8; 12];
+                copy_from_user(&mut mreqn, optval)?;
+                let raw_idx = i32::from_ne_bytes([mreqn[8], mreqn[9], mreqn[10], mreqn[11]]);
+                if raw_idx < 0 {
+                    return Err(SyscallError::EINVAL);
+                }
+                if raw_idx > 0 {
+                    resolve_ifindex_primary_ip_in_ns(ns_id, raw_idx as u32)?
+                } else {
+                    let ip = net::Ipv4Addr([mreqn[4], mreqn[5], mreqn[6], mreqn[7]]);
+                    if !ip.is_unspecified() && resolve_local_ip_ifindex_in_ns(ns_id, ip).is_none() {
+                        return Err(SyscallError::EADDRNOTAVAIL);
+                    }
+                    ip
+                }
+            } else if optlen >= 8 {
+                // struct ip_mreq { imr_multiaddr(4), imr_interface(4) }
+                validate_user_ptr(optval, 8)?;
+                let mut mreq = [0u8; 8];
+                copy_from_user(&mut mreq, optval)?;
+                let ip = net::Ipv4Addr([mreq[4], mreq[5], mreq[6], mreq[7]]);
+                if !ip.is_unspecified() && resolve_local_ip_ifindex_in_ns(ns_id, ip).is_none() {
+                    return Err(SyscallError::EADDRNOTAVAIL);
+                }
+                ip
+            } else if optlen >= 4 {
+                // struct in_addr (4 bytes)
+                validate_user_ptr(optval, 4)?;
+                let mut ip_bytes = [0u8; 4];
+                copy_from_user(&mut ip_bytes, optval)?;
+                let ip = net::Ipv4Addr(ip_bytes);
+                if !ip.is_unspecified() && resolve_local_ip_ifindex_in_ns(ns_id, ip).is_none() {
+                    return Err(SyscallError::EADDRNOTAVAIL);
+                }
+                ip
+            } else {
+                return Err(SyscallError::EINVAL);
+            };
+            socket.set_multicast_if(target_ip);
+            Ok(0)
+        }
+        (IPPROTO_IP, IP_MULTICAST_TTL) => {
+            let val = if optlen == 1 {
+                validate_user_ptr(optval, 1)?;
+                let mut b = [0u8; 1];
+                copy_from_user(&mut b, optval)?;
+                b[0] as i32
+            } else {
+                read_i32_opt()?
+            };
+            if val == -1 {
+                socket.set_multicast_ttl(net::DEFAULT_IP_MULTICAST_TTL);
+            } else if (0..=255).contains(&val) {
+                socket.set_multicast_ttl(val as u8);
+            } else {
+                return Err(SyscallError::EINVAL);
+            }
+            Ok(0)
+        }
+        (IPPROTO_IP, IP_MULTICAST_LOOP) => {
+            let val = if optlen == 1 {
+                validate_user_ptr(optval, 1)?;
+                let mut b = [0u8; 1];
+                copy_from_user(&mut b, optval)?;
+                b[0] as i32
+            } else {
+                read_i32_opt()?
+            };
+            socket.set_multicast_loop(val != 0);
+            Ok(0)
+        }
+        (IPPROTO_IP, IP_ADD_MEMBERSHIP | IP_DROP_MEMBERSHIP) => {
+            // struct ip_mreq (8 bytes) or struct ip_mreqn (12 bytes)
+            if optlen < 8 {
+                return Err(SyscallError::EINVAL);
+            }
+            let read_len = if optlen >= 12 { 12usize } else { 8usize };
+            validate_user_ptr(optval, read_len)?;
+            let mut raw = [0u8; 12];
+            copy_from_user(&mut raw[..read_len], optval)?;
+            let group = net::Ipv4Addr([raw[0], raw[1], raw[2], raw[3]]);
+            let imr_if_ip = net::Ipv4Addr([raw[4], raw[5], raw[6], raw[7]]);
+            let ns_id = socket.net_ns_id.0;
+            let raw_ifindex = if read_len >= 12 {
+                let raw_idx = i32::from_ne_bytes([raw[8], raw[9], raw[10], raw[11]]);
+                if raw_idx < 0 {
+                    return Err(SyscallError::EINVAL);
+                }
+                raw_idx as u32
+            } else {
+                0
+            };
+            // Canonicalize to a live existing interface in `ns_id` so bogus ifindexes
+            // cannot exhaust the namespace multicast table and `ip_mreq`/`ip_mreqn`
+            // share the same canonical refcount key.
+            let ifindex = if raw_ifindex > 0 {
+                let _ = resolve_ifindex_primary_ip_in_ns(ns_id, raw_ifindex)?;
+                raw_ifindex
+            } else {
+                resolve_local_ip_ifindex_in_ns(ns_id, imr_if_ip).ok_or(SyscallError::ENODEV)?
+            };
+            if optname == IP_ADD_MEMBERSHIP {
+                let first_join =
+                    socket
+                        .join_multicast_group(group, ifindex)
+                        .map_err(|e| match e {
+                            net::SocketError::InvalidState => SyscallError::EINVAL,
+                            net::SocketError::PortInUse => SyscallError::EADDRINUSE,
+                            net::SocketError::NoMemory => SyscallError::ENOBUFS,
+                            other => socket_error_to_syscall(other),
+                        })?;
+                if first_join {
+                    net::transmit_igmp_v2(ns_id, group, false);
+                }
+            } else {
+                let last_leave =
+                    socket
+                        .leave_multicast_group(group, ifindex)
+                        .map_err(|e| match e {
+                            net::SocketError::InvalidState => SyscallError::EINVAL,
+                            net::SocketError::NotFound => SyscallError::EADDRNOTAVAIL,
+                            other => socket_error_to_syscall(other),
+                        })?;
+                if last_leave {
+                    net::transmit_igmp_v2(ns_id, group, true);
+                }
             }
             Ok(0)
         }
@@ -5762,6 +5954,7 @@ pub(super) fn sys_getsockopt(
 
     match (level, optname) {
         (SOL_SOCKET, SO_REUSEADDR) => write_i32(i32::from(socket.reuseaddr())),
+        (SOL_SOCKET, SO_REUSEPORT) => write_i32(i32::from(socket.reuseport())),
         (SOL_SOCKET, SO_KEEPALIVE) => write_i32(i32::from(socket.keepalive())),
         (SOL_SOCKET, SO_RCVBUF) => write_i32(socket.rcvbuf() as i32),
         (SOL_SOCKET, SO_SNDBUF) => write_i32(socket.sndbuf() as i32),
@@ -5792,7 +5985,21 @@ pub(super) fn sys_getsockopt(
             }
             write_i32(i32::from(socket.nodelay()))
         }
+        (IPPROTO_TCP, TCP_CONGESTION) => {
+            if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            let name = socket.tcp_congestion().as_name().as_bytes();
+            let mut buf = [0u8; net::TCP_CA_NAME_MAX];
+            let n = core::cmp::min(name.len(), buf.len() - 1);
+            buf[..n].copy_from_slice(&name[..n]);
+            buf[n] = 0;
+            write_bytes(&buf[..=n])
+        }
         (IPPROTO_IP, IP_TTL) => write_i32(socket.ip_ttl() as i32),
+        (IPPROTO_IP, IP_MULTICAST_IF) => write_bytes(&socket.multicast_if().0),
+        (IPPROTO_IP, IP_MULTICAST_TTL) => write_i32(socket.multicast_ttl() as i32),
+        (IPPROTO_IP, IP_MULTICAST_LOOP) => write_i32(i32::from(socket.multicast_loop())),
         (IPPROTO_IPV6, IPV6_V6ONLY) => {
             if socket.domain != net::SocketDomain::Inet6 {
                 return Err(SyscallError::ENOPROTOOPT);
@@ -6308,8 +6515,8 @@ impl ResolvedSocketFd {
                 let lsm_ctx = sock.lsm_ctx(Some(*cap_id));
                 lsm::hook_net_send(ctx, &lsm_ctx, data.len()).map_err(lsm_error_to_syscall)?;
                 let caller_pid = netlink_sock::caller_ns_tgid();
-                let is_admin = netlink_sock::caller_has_net_admin();
-                crate::netlink::handle_netlink_send(sock, data, caller_pid, is_admin)
+                let caps = crate::netlink::NetlinkCallerCaps::from_current_process();
+                crate::netlink::handle_netlink_send_with_caps(sock, data, caller_pid, caps)
             }
             ResolvedSocketFd::Packet {
                 cap_id,
@@ -6439,15 +6646,16 @@ impl ResolvedSocketFd {
                 cap_id,
                 entry,
                 sock,
+                nonblock,
                 ctx,
-                ..
             } => {
                 if !entry.rights.allows(cap::CapRights::READ) {
                     return Err(SyscallError::EACCES);
                 }
                 let lsm_ctx = sock.lsm_ctx(Some(*cap_id));
                 lsm::hook_net_recv(ctx, &lsm_ctx, buf.len()).map_err(lsm_error_to_syscall)?;
-                sock.recv_with_commit(false, |msg| {
+                let dontwait = *nonblock || nonblock_override;
+                netlink_sock::netlink_recv_with_commit_blocking(sock, false, dontwait, |msg, _| {
                     let n = core::cmp::min(buf.len(), msg.len());
                     buf[..n].copy_from_slice(&msg[..n]);
                     on_data(&buf[..n])
@@ -6476,4 +6684,113 @@ impl ResolvedSocketFd {
             }
         }
     }
+}
+
+/// Resolve an interface index inside `ns_id` to its primary IPv4 address (or
+/// `0.0.0.0` if up/existing without an assigned IPv4 address). Returns `ENODEV`
+/// if `ifindex` does not exist in `ns_id`.
+fn resolve_ifindex_primary_ip_in_ns(
+    ns_id: u64,
+    ifindex: u32,
+) -> Result<net::Ipv4Addr, SyscallError> {
+    if ifindex == net::IFINDEX_LO {
+        return Ok(net::Ipv4Addr::LOCALHOST);
+    }
+    if ifindex == net::IFINDEX_ETH0 {
+        let cfg = if ns_id == 0 {
+            Some(net::network_config())
+        } else {
+            crate::net_namespace::lookup_net_ns(ns_id).and_then(|ns| ns.net_config())
+        };
+        return cfg.map(|c| c.our_ip).ok_or(SyscallError::ENODEV);
+    }
+    if net::veth::is_veth_ifindex(ifindex) {
+        let v =
+            net::veth::lookup_veth_by_index(ns_id, ifindex).map_err(|_| SyscallError::ENODEV)?;
+        return Ok(v
+            .addrs
+            .first()
+            .map(|a| a.addr)
+            .unwrap_or(net::Ipv4Addr::UNSPECIFIED));
+    }
+    if net::bridge::is_bridge_ifindex(ifindex) {
+        let b = net::bridge::lookup_bridge_by_index(ns_id, ifindex)
+            .map_err(|_| SyscallError::ENODEV)?;
+        return Ok(b
+            .addrs
+            .first()
+            .map(|a| a.addr)
+            .unwrap_or(net::Ipv4Addr::UNSPECIFIED));
+    }
+    if net::tuntap::is_tuntap_ifindex(ifindex) {
+        let t = net::tuntap::lookup_tuntap_by_index(ns_id, ifindex)
+            .map_err(|_| SyscallError::ENODEV)?;
+        return Ok(t
+            .addrs
+            .first()
+            .map(|a| a.addr)
+            .unwrap_or(net::Ipv4Addr::UNSPECIFIED));
+    }
+    if net::vlan::is_vlan_ifindex(ifindex) {
+        let v =
+            net::vlan::lookup_vlan_by_index(ns_id, ifindex).map_err(|_| SyscallError::ENODEV)?;
+        return Ok(v.primary_ip().unwrap_or(net::Ipv4Addr::UNSPECIFIED));
+    }
+    Err(SyscallError::ENODEV)
+}
+
+/// Resolve an IPv4 address (`0.0.0.0` = default interface, or a local interface
+/// IP in `ns_id`) to its canonical interface index within `ns_id`.
+fn resolve_local_ip_ifindex_in_ns(ns_id: u64, ip: net::Ipv4Addr) -> Option<u32> {
+    let eth0_cfg = if ns_id == 0 {
+        Some(net::network_config())
+    } else {
+        crate::net_namespace::lookup_net_ns(ns_id).and_then(|ns| ns.net_config())
+    };
+    if ip.is_unspecified() {
+        return Some(if eth0_cfg.is_some() {
+            net::IFINDEX_ETH0
+        } else {
+            net::IFINDEX_LO
+        });
+    }
+    if ip.is_loopback() {
+        return Some(net::IFINDEX_LO);
+    }
+    if eth0_cfg.is_some_and(|c| c.our_ip == ip) {
+        return Some(net::IFINDEX_ETH0);
+    }
+    if let Ok(veths) = net::veth::list_veth_links(ns_id) {
+        for v in veths.iter() {
+            if v.addrs.iter().any(|a| a.addr == ip) {
+                return Some(v.ifindex);
+            }
+        }
+    }
+    if let Ok(bridges) = net::bridge::list_bridges(ns_id) {
+        for b in bridges.iter() {
+            if b.addrs.iter().any(|a| a.addr == ip) {
+                return Some(b.ifindex);
+            }
+        }
+    }
+    if let Ok(tuntaps) = net::tuntap::list_tuntap_links(ns_id) {
+        for t in tuntaps.iter() {
+            if t.addrs.iter().any(|a| a.addr == ip) {
+                return Some(t.ifindex);
+            }
+        }
+    }
+    if let Ok(vlans) = net::vlan::list_vlans_in_ns(ns_id) {
+        for v in vlans.iter() {
+            if v.addrs[..v.addr_count]
+                .iter()
+                .flatten()
+                .any(|a| a.addr == ip)
+            {
+                return Some(v.ifindex);
+            }
+        }
+    }
+    None
 }

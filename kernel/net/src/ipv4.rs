@@ -28,6 +28,8 @@ pub const IPV4_HEADER_MAX_LEN: usize = 60;
 pub enum Ipv4Proto {
     /// ICMP (Internet Control Message Protocol)
     Icmp = 1,
+    /// IGMP (Internet Group Management Protocol, RFC 2236 / RFC 3376)
+    Igmp = 2,
     /// TCP (Transmission Control Protocol)
     Tcp = 6,
     /// UDP (User Datagram Protocol)
@@ -39,6 +41,7 @@ impl Ipv4Proto {
     pub fn from_raw(v: u8) -> Option<Self> {
         match v {
             1 => Some(Ipv4Proto::Icmp),
+            2 => Some(Ipv4Proto::Igmp),
             6 => Some(Ipv4Proto::Tcp),
             17 => Some(Ipv4Proto::Udp),
             _ => None,
@@ -73,6 +76,21 @@ impl Ipv4Addr {
 
     /// Broadcast (255.255.255.255)
     pub const BROADCAST: Ipv4Addr = Ipv4Addr::new(255, 255, 255, 255);
+
+    /// All-Hosts IPv4 multicast group (224.0.0.1, RFC 1112)
+    pub const ALL_HOSTS_MULTICAST: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 1);
+
+    /// All-Routers IPv4 multicast group (224.0.0.2, RFC 2236)
+    pub const ALL_ROUTERS_MULTICAST: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 2);
+
+    /// IGMPv3 Multicast Routers group (224.0.0.22, RFC 3376)
+    pub const IGMPV3_ROUTERS_MULTICAST: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 22);
+
+    /// Map an IPv4 multicast address to its RFC 1112 §6.4 Ethernet MAC (`01:00:5e:xx:xx:xx`).
+    #[inline]
+    pub const fn multicast_mac(&self) -> crate::ethernet::EthAddr {
+        crate::ethernet::EthAddr([0x01, 0x00, 0x5e, self.0[1] & 0x7f, self.0[2], self.0[3]])
+    }
 
     /// Check if this is a multicast address (224.0.0.0/4)
     #[inline]

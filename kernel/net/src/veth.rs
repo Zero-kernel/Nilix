@@ -103,6 +103,20 @@ pub struct DeletedVethPair {
     pub local_ifindex: u32,
     pub peer_ns_id: u64,
     pub peer_ifindex: u32,
+    pub peer_name: [u8; 16],
+    pub peer_name_len: usize,
+    pub peer_mac: EthAddr,
+    pub peer_mtu: u32,
+    pub peer_flags: u16,
+    pub local_vlans: crate::vlan::DrainedVlans,
+    pub peer_vlans: crate::vlan::DrainedVlans,
+}
+
+impl DeletedVethPair {
+    #[inline]
+    pub fn peer_name_str(&self) -> &str {
+        core::str::from_utf8(&self.peer_name[..self.peer_name_len]).unwrap_or("")
+    }
 }
 
 /// Internal per-endpoint state stored inside `VETH_REGISTRY`.
@@ -209,6 +223,15 @@ pub fn veth_name_exists_in_ns(ns_id: u64, name: &str) -> bool {
     VETH_REGISTRY.read().has_name_in_ns(ns_id, name)
 }
 
+/// Returns `true` iff `ifindex` is an existing `veth` endpoint in `ns_id`.
+pub fn veth_exists_in_ns(ns_id: u64, ifindex: u32) -> bool {
+    VETH_REGISTRY
+        .read()
+        .endpoints
+        .get(&ifindex)
+        .is_some_and(|ep| ep.net_ns_id == ns_id)
+}
+
 /// Derive a deterministic locally-administered unicast MAC address (`02:00:5e:..`)
 /// from an endpoint's interface index.
 #[inline]
@@ -260,8 +283,10 @@ pub fn create_veth_pair(
     let _admin = crate::VIRTUAL_IFACE_ADMIN_LOCK.lock();
     if crate::bridge::bridge_name_exists_in_ns(ns_a, name_a)
         || crate::tuntap::tuntap_name_exists_in_ns(ns_a, name_a)
+        || crate::vlan::vlan_name_exists_in_ns(ns_a, name_a)
         || crate::bridge::bridge_name_exists_in_ns(ns_b, name_b)
         || crate::tuntap::tuntap_name_exists_in_ns(ns_b, name_b)
+        || crate::vlan::vlan_name_exists_in_ns(ns_b, name_b)
     {
         return Err(VethError::NameExists);
     }
@@ -340,28 +365,53 @@ pub fn delete_veth_link(ns_id: u64, ifindex: u32) -> Result<DeletedVethPair, Vet
                     local_ip_len += 1;
                 }
             }
-            let peer_ns_id = if let Some(peer) = reg.endpoints.remove(&peer_ifindex) {
-                for a in peer.addrs.as_slice() {
-                    if peer_ip_len < peer_ips.len() {
-                        peer_ips[peer_ip_len] = a.addr;
-                        peer_ip_len += 1;
+            let (peer_ns_id, peer_name, peer_name_len, peer_mac, peer_mtu, peer_flags) =
+                if let Some(peer) = reg.endpoints.remove(&peer_ifindex) {
+                    for a in peer.addrs.as_slice() {
+                        if peer_ip_len < peer_ips.len() {
+                            peer_ips[peer_ip_len] = a.addr;
+                            peer_ip_len += 1;
+                        }
                     }
-                }
-                peer.net_ns_id
-            } else {
-                ns_id
-            };
+                    let mut pbuf = [0u8; 16];
+                    let pb = peer.name.as_str().as_bytes();
+                    let plen = pb.len().min(15);
+                    pbuf[..plen].copy_from_slice(&pb[..plen]);
+                    (
+                        peer.net_ns_id,
+                        pbuf,
+                        plen,
+                        peer.mac,
+                        peer.mtu,
+                        peer.admin_flags,
+                    )
+                } else {
+                    (ns_id, [0u8; 16], 0, EthAddr::ZERO, DEFAULT_ETH_MTU, 0)
+                };
             DeletedVethPair {
                 local_ns_id: local.net_ns_id,
                 local_ifindex: ifindex,
                 peer_ns_id,
                 peer_ifindex,
+                peer_name,
+                peer_name_len,
+                peer_mac,
+                peer_mtu,
+                peer_flags,
+                local_vlans: crate::vlan::DrainedVlans::EMPTY,
+                peer_vlans: crate::vlan::DrainedVlans::EMPTY,
             }
         };
-        // Detach deleted veth endpoints from any master bridge under VIRTUAL_IFACE_ADMIN_LOCK
+        // Detach deleted veth endpoints from any master bridge and cascade-delete
+        // any VLAN sub-interfaces under VIRTUAL_IFACE_ADMIN_LOCK
         // (after releasing VETH_REGISTRY, preserving strict admin -> leaf lock ordering).
         crate::bridge::detach_bridge_port(deleted.local_ifindex);
         crate::bridge::detach_bridge_port(deleted.peer_ifindex);
+        let mut deleted = deleted;
+        deleted.local_vlans =
+            crate::vlan::delete_vlans_for_parent(deleted.local_ns_id, deleted.local_ifindex);
+        deleted.peer_vlans =
+            crate::vlan::delete_vlans_for_parent(deleted.peer_ns_id, deleted.peer_ifindex);
         deleted
     };
     crate::nat::nat_purge_ifindex(deleted.local_ns_id, deleted.local_ifindex);
@@ -380,10 +430,14 @@ pub fn delete_veth_link(ns_id: u64, ifindex: u32) -> Result<DeletedVethPair, Vet
 /// Mirrors Linux `dev_change_net_namespace`: rejects name collision in
 /// `target_ns_id`, clears IPv4 addresses assigned in the old namespace, and
 /// transitions `net_ns_id` atomically while preserving the peer linkage.
-pub fn move_veth_to_ns(cur_ns_id: u64, ifindex: u32, target_ns_id: u64) -> Result<(), VethError> {
+pub fn move_veth_to_ns(
+    cur_ns_id: u64,
+    ifindex: u32,
+    target_ns_id: u64,
+) -> Result<crate::vlan::DrainedVlans, VethError> {
     let mut old_ips = [Ipv4Addr::UNSPECIFIED; MAX_VETH_ADDRS_PER_LINK];
     let mut old_ip_len = 0usize;
-    {
+    let cascade_vlans = {
         let _admin = crate::VIRTUAL_IFACE_ADMIN_LOCK.lock();
         // Read the endpoint name first so we can check bridge/tuntap collisions without nesting locks.
         let mut name_buf = [0u8; MAX_IFNAME_LEN];
@@ -392,7 +446,7 @@ pub fn move_veth_to_ns(cur_ns_id: u64, ifindex: u32, target_ns_id: u64) -> Resul
             match reg.endpoints.get(&ifindex) {
                 Some(ep) if ep.net_ns_id == cur_ns_id => {
                     if cur_ns_id == target_ns_id {
-                        return Ok(());
+                        return Ok(crate::vlan::DrainedVlans::EMPTY);
                     }
                     let bytes = ep.name.as_str().as_bytes();
                     let n = bytes.len().min(MAX_IFNAME_LEN);
@@ -405,6 +459,7 @@ pub fn move_veth_to_ns(cur_ns_id: u64, ifindex: u32, target_ns_id: u64) -> Resul
         let name_str = core::str::from_utf8(&name_buf[..name_len]).unwrap_or("");
         if crate::bridge::bridge_name_exists_in_ns(target_ns_id, name_str)
             || crate::tuntap::tuntap_name_exists_in_ns(target_ns_id, name_str)
+            || crate::vlan::vlan_name_exists_in_ns(target_ns_id, name_str)
         {
             return Err(VethError::NameExists);
         }
@@ -429,16 +484,15 @@ pub fn move_veth_to_ns(cur_ns_id: u64, ifindex: u32, target_ns_id: u64) -> Resul
                 return Err(VethError::NotFound);
             }
         }
-        // Detach from any bridge in the old namespace while still holding
-        // VIRTUAL_IFACE_ADMIN_LOCK (and after releasing VETH_REGISTRY) so a concurrent
-        // `add_bridge_port` in `target_ns_id` cannot race with detachment.
+        // Detach from any bridge and cascade-delete VLAN sub-interfaces in `cur_ns_id`.
         crate::bridge::detach_bridge_port_in_ns(cur_ns_id, ifindex);
-    }
+        crate::vlan::delete_vlans_for_parent(cur_ns_id, ifindex)
+    };
     crate::nat::nat_purge_ifindex(cur_ns_id, ifindex);
     for &ip in &old_ips[..old_ip_len] {
         crate::nat::nat_purge_ip(cur_ns_id, ip);
     }
-    Ok(())
+    Ok(cascade_vlans)
 }
 
 /// Update administrative flags (currently `IFF_UP`) on a `veth` endpoint.
@@ -706,9 +760,19 @@ pub fn veth_drain_ns(ns_id: u64) -> DrainedVethPeers {
         }
         // Detach peer ports from any surviving bridges under VIRTUAL_IFACE_ADMIN_LOCK
         // so a concurrent `add_bridge_port` in a surviving peer namespace cannot enslave
-        // a deleted peer ifindex.
-        for &(peer_ns_id, peer_ifindex) in &peers[..peer_len] {
+        // a deleted peer ifindex. Also cascade-delete any VLANs attached to those peers
+        // and append them to `peers` so the caller purges their routes in surviving namespaces.
+        let initial_peer_len = peer_len;
+        for i in 0..initial_peer_len {
+            let (peer_ns_id, peer_ifindex) = peers[i];
             crate::bridge::detach_bridge_port_in_ns(peer_ns_id, peer_ifindex);
+            let drained_vlans = crate::vlan::delete_vlans_for_parent(peer_ns_id, peer_ifindex);
+            for &vidx in drained_vlans.as_slice() {
+                if peer_len < peers.len() {
+                    peers[peer_len] = (peer_ns_id, vidx);
+                    peer_len += 1;
+                }
+            }
         }
     }
 

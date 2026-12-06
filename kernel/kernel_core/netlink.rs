@@ -44,7 +44,59 @@ use cap::NamespaceId;
 /// Netlink address family and protocol constants.
 pub const AF_NETLINK: u32 = 16;
 pub const NETLINK_ROUTE: u32 = 0;
+pub const NETLINK_AUDIT: u32 = 9;
+pub const NETLINK_KOBJECT_UEVENT: u32 = 15;
+pub const NETLINK_GENERIC: u32 = 16;
 pub const SOL_NETLINK: i32 = 270;
+
+/// `SOL_NETLINK` socket options (`<linux/netlink.h>`).
+pub const NETLINK_ADD_MEMBERSHIP: i32 = 1;
+pub const NETLINK_DROP_MEMBERSHIP: i32 = 2;
+
+/// `NETLINK_ROUTE` multicast group numbers (1-based; bitmask = `1 << (grp - 1)`).
+pub const RTNLGRP_LINK: u32 = 1;
+pub const RTNLGRP_IPV4_IFADDR: u32 = 5;
+pub const RTNLGRP_IPV4_ROUTE: u32 = 7;
+
+/// `NETLINK_KOBJECT_UEVENT` multicast group bitmask (`KOBJECT_UEVENT_KERNEL = 1`).
+pub const UEVENT_MCAST_GROUP_BIT: u32 = 1 << 0;
+
+/// `NETLINK_GENERIC` (`<linux/genetlink.h>`) constants.
+pub const GENL_ID_CTRL: u16 = 0x10;
+pub const GENL_HDRLEN: usize = 4;
+pub const CTRL_CMD_NEWFAMILY: u8 = 1;
+pub const CTRL_CMD_GETFAMILY: u8 = 3;
+pub const CTRL_ATTR_FAMILY_ID: u16 = 1;
+pub const CTRL_ATTR_FAMILY_NAME: u16 = 2;
+pub const CTRL_ATTR_VERSION: u16 = 3;
+pub const CTRL_ATTR_HDRSIZE: u16 = 4;
+pub const CTRL_ATTR_MAXATTR: u16 = 5;
+pub const CTRL_ATTR_MCAST_GROUPS: u16 = 7;
+pub const CTRL_ATTR_MCAST_GRP_NAME: u16 = 1;
+pub const CTRL_ATTR_MCAST_GRP_ID: u16 = 2;
+
+/// `NETLINK_AUDIT` (`<linux/audit.h>`) constants.
+pub const AUDIT_GET: u16 = 1000;
+pub const AUDIT_SET: u16 = 1001;
+pub const AUDIT_USER: u16 = 1005;
+pub const AUDIT_LIST_RULES: u16 = 1013;
+pub const AUDIT_FIRST_USER_MSG: u16 = 1100;
+pub const AUDIT_LAST_USER_MSG: u16 = 1199;
+pub const AUDIT_STATUS_ENABLED: u32 = 0x0001;
+pub const AUDIT_STATUS_FAILURE: u32 = 0x0002;
+pub const AUDIT_STATUS_PID: u32 = 0x0004;
+pub const AUDIT_STATUS_RATE_LIMIT: u32 = 0x0008;
+pub const AUDIT_STATUS_BACKLOG_LIMIT: u32 = 0x0010;
+pub const AUDIT_STATUS_LEN: usize = 44;
+
+/// Returns `true` iff `protocol` is a supported `AF_NETLINK` protocol family.
+#[inline]
+pub const fn is_supported_netlink_protocol(protocol: u32) -> bool {
+    matches!(
+        protocol,
+        NETLINK_ROUTE | NETLINK_AUDIT | NETLINK_KOBJECT_UEVENT | NETLINK_GENERIC
+    )
+}
 
 /// Standard Netlink message types (`<linux/netlink.h>`).
 pub const NLMSG_NOOP: u16 = 1;
@@ -90,6 +142,9 @@ pub const IFLA_INFO_DATA: u16 = 2;
 
 /// Nested `veth` info attribute (`VETH_INFO_PEER`).
 pub const VETH_INFO_PEER: u16 = 1;
+
+/// Nested `vlan` info attribute (`IFLA_VLAN_ID`).
+pub const IFLA_VLAN_ID: u16 = 1;
 
 /// Interface address attribute types (`IFA_*`).
 pub const IFA_ADDRESS: u16 = 1;
@@ -163,8 +218,13 @@ pub const fn nla_align(len: usize) -> usize {
 // Netlink Socket State & Registry
 // ============================================================================
 
+struct NetlinkRxMsg {
+    data: AdmittedVec<u8>,
+    src_groups: u32,
+}
+
 struct NetlinkRxQueue {
-    msgs: AdmittedDeque<AdmittedVec<u8>>,
+    msgs: AdmittedDeque<NetlinkRxMsg>,
     total_bytes: usize,
 }
 
@@ -176,28 +236,28 @@ impl NetlinkRxQueue {
         }
     }
 
-    fn push(&mut self, msg: AdmittedVec<u8>) -> Result<(), SyscallError> {
-        let len = msg.len();
+    fn push(&mut self, data: AdmittedVec<u8>, src_groups: u32) -> Result<(), SyscallError> {
+        let len = data.len();
         if self.msgs.len() >= MAX_NETLINK_RX_MSGS
             || self.total_bytes.saturating_add(len) > MAX_NETLINK_RX_BYTES
         {
             return Err(SyscallError::ENOBUFS);
         }
         self.msgs
-            .try_push_back(msg)
+            .try_push_back(NetlinkRxMsg { data, src_groups })
             .map_err(|_| SyscallError::ENOMEM)?;
         self.total_bytes = self.total_bytes.saturating_add(len);
         Ok(())
     }
 
-    fn pop(&mut self) -> Option<AdmittedVec<u8>> {
+    fn pop(&mut self) -> Option<NetlinkRxMsg> {
         let msg = self.msgs.pop_front_retaining_capacity()?;
-        self.total_bytes = self.total_bytes.saturating_sub(msg.len());
+        self.total_bytes = self.total_bytes.saturating_sub(msg.data.len());
         Some(msg)
     }
 
-    fn push_front_restore(&mut self, msg: AdmittedVec<u8>) {
-        let len = msg.len();
+    fn push_front_restore(&mut self, msg: NetlinkRxMsg) {
+        let len = msg.data.len();
         match self.msgs.push_front_reserved(msg) {
             Ok(()) => {
                 self.total_bytes = self.total_bytes.saturating_add(len);
@@ -211,7 +271,7 @@ impl NetlinkRxQueue {
     }
 
     fn peek_len(&self) -> Option<usize> {
-        self.msgs.front().map(|m| m.len())
+        self.msgs.front().map(|m| m.data.len())
     }
 
     fn is_empty(&self) -> bool {
@@ -228,6 +288,7 @@ pub struct NetlinkSocketState {
     pub port_id: AtomicU32,
     pub groups: AtomicU32,
     pub bound: AtomicBool,
+    bind_lock: Mutex<()>,
     pub file_status_flags: Arc<AtomicU32>,
     refcount: AtomicU32,
     rx_queue: Mutex<NetlinkRxQueue>,
@@ -310,10 +371,10 @@ impl NetlinkSocketState {
     /// returns an error (`EFAULT`, `EINVAL`, etc.). Zero unadmitted allocations.
     pub fn recv_with_commit<T, F>(&self, peek: bool, on_msg: F) -> Result<T, SyscallError>
     where
-        F: FnOnce(&[u8]) -> Result<T, SyscallError>,
+        F: FnOnce(&[u8], u32) -> Result<T, SyscallError>,
     {
         let msg = self.rx_queue.lock().pop().ok_or(SyscallError::EAGAIN)?;
-        let res = on_msg(msg.as_slice());
+        let res = on_msg(msg.data.as_slice(), msg.src_groups);
         if peek || res.is_err() {
             self.rx_queue.lock().push_front_restore(msg);
         }
@@ -324,9 +385,38 @@ impl NetlinkSocketState {
         self.rx_queue.lock().peek_len()
     }
 
+    /// Subscribe to a 1-based Netlink multicast group (`NETLINK_ADD_MEMBERSHIP`).
+    pub fn add_membership(&self, group_num: i32) -> Result<(), SyscallError> {
+        if !(1..=32).contains(&group_num) {
+            return Err(SyscallError::EINVAL);
+        }
+        let bit = 1u32 << ((group_num - 1) as u32);
+        self.groups.fetch_or(bit, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// Unsubscribe from a 1-based Netlink multicast group (`NETLINK_DROP_MEMBERSHIP`).
+    pub fn drop_membership(&self, group_num: i32) -> Result<(), SyscallError> {
+        if !(1..=32).contains(&group_num) {
+            return Err(SyscallError::EINVAL);
+        }
+        let bit = 1u32 << ((group_num - 1) as u32);
+        self.groups.fetch_and(!bit, Ordering::AcqRel);
+        Ok(())
+    }
+
     /// Enqueue a response message and wake any `poll`/`epoll` waiters.
     fn enqueue_response(&self, msg: AdmittedVec<u8>) -> Result<(), SyscallError> {
-        self.rx_queue.lock().push(msg)?;
+        self.enqueue_with_group(msg, 0)
+    }
+
+    /// Enqueue a message with optional multicast group bitmask and wake waiters.
+    fn enqueue_with_group(
+        &self,
+        msg: AdmittedVec<u8>,
+        src_groups: u32,
+    ) -> Result<(), SyscallError> {
+        self.rx_queue.lock().push(msg, src_groups)?;
         crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::NetlinkSocket(self.id));
         Ok(())
     }
@@ -350,6 +440,7 @@ impl NetlinkSocketState {
 
     /// Bind this Netlink socket to `(nl_pid, nl_groups)`.
     pub fn bind(&self, req_pid: u32, groups: u32, fallback_pid: u32) -> Result<(), SyscallError> {
+        let _bind_guard = self.bind_lock.lock();
         if self.bound.load(Ordering::Acquire) {
             let cur_pid = self.port_id.load(Ordering::Acquire);
             if req_pid != 0 && req_pid != cur_pid {
@@ -395,6 +486,149 @@ fn alloc_auto_veth_seq() -> Result<u64, SyscallError> {
         .map_err(|_| SyscallError::ENOMEM)
 }
 
+static NEXT_UEVENT_SEQNUM: AtomicU64 = AtomicU64::new(1);
+
+fn alloc_uevent_seqnum() -> u64 {
+    NEXT_UEVENT_SEQNUM
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            cur.checked_add(1)
+        })
+        .unwrap_or(u64::MAX)
+}
+
+/// Broadcast a Netlink notification to every socket matching `(protocol, net_ns_id)`
+/// that has subscribed to `group_bit`. Best-effort per subscriber: full queues drop
+/// only for that subscriber without disturbing the triggering control-plane call.
+///
+/// Preserves `NETLINK_TABLE`'s leaf-lock invariant by collecting matching socket
+/// `Arc`s into fixed-capacity stack batches under `NETLINK_TABLE.read()` and
+/// performing heap copies, `rx_queue` pushes, and `wait_key` wakeups strictly
+/// after dropping the read guard.
+pub fn broadcast_netlink_group(protocol: u32, net_ns_id: u64, group_bit: u32, payload: &[u8]) {
+    if group_bit == 0 || payload.is_empty() {
+        return;
+    }
+    const BATCH_CAP: usize = 32;
+    let mut after_id: u64 = 0;
+    loop {
+        let mut batch: [Option<Arc<NetlinkSocketState>>; BATCH_CAP] = [const { None }; BATCH_CAP];
+        let mut count = 0usize;
+        let mut max_seen_id = after_id;
+        {
+            let table = NETLINK_TABLE.read();
+            for (&id, sock) in table.iter() {
+                if id <= after_id {
+                    continue;
+                }
+                if sock.protocol != protocol || sock.net_ns.id().0 != net_ns_id {
+                    continue;
+                }
+                if (sock.groups.load(Ordering::Acquire) & group_bit) == 0 {
+                    continue;
+                }
+                batch[count] = Some(Arc::clone(sock));
+                count += 1;
+                if id > max_seen_id {
+                    max_seen_id = id;
+                }
+                if count == BATCH_CAP {
+                    break;
+                }
+            }
+        }
+        for slot in batch.iter_mut().take(count) {
+            if let Some(sock) = slot.take() {
+                if let Ok(copy) =
+                    AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, payload)
+                {
+                    let _ = sock.enqueue_with_group(copy, group_bit);
+                }
+            }
+        }
+        if count < BATCH_CAP {
+            break;
+        }
+        after_id = max_seen_id;
+    }
+}
+
+/// Emit a Linux `NETLINK_KOBJECT_UEVENT` notification for a network device event
+/// (`ACTION=add` or `ACTION=remove`) scoped to `net_ns_id`.
+pub fn emit_netdev_uevent(net_ns_id: u64, action: &str, ifname: &str, ifindex: u32) {
+    let seq = alloc_uevent_seqnum();
+    let mut msg = AdmittedString::new(HeapClass::SocketPayload);
+    if msg.try_reserve(256).is_err() {
+        return;
+    }
+    if write!(
+        &mut msg,
+        "{action}@/devices/virtual/net/{ifname}\0ACTION={action}\0DEVPATH=/devices/virtual/net/{ifname}\0SUBSYSTEM=net\0INTERFACE={ifname}\0IFINDEX={ifindex}\0SEQNUM={seq}\0"
+    )
+    .is_err()
+    {
+        return;
+    }
+    broadcast_netlink_group(
+        NETLINK_KOBJECT_UEVENT,
+        net_ns_id,
+        UEVENT_MCAST_GROUP_BIT,
+        msg.as_str().as_bytes(),
+    );
+}
+
+/// Broadcast an `RTNLGRP_LINK` (`RTM_NEWLINK` / `RTM_DELLINK`) notification for a VLAN.
+pub fn broadcast_vlan_link_event(ns_id: u64, msg_type: u16, snap: &net::vlan::VlanSnapshot) {
+    let mut b = NlMsgBuilder::new();
+    if append_vlan_ifinfomsg(&mut b, msg_type, 0, 0, 0, snap).is_ok() {
+        let msg = b.into_vec();
+        broadcast_netlink_group(
+            NETLINK_ROUTE,
+            ns_id,
+            1u32 << (RTNLGRP_LINK - 1),
+            msg.as_slice(),
+        );
+    }
+}
+
+/// Broadcast `RTM_DELLINK` (`RTNLGRP_LINK`) and `ACTION=remove` uevents for every
+/// cascade-deleted VLAN ifindex in `drained`.
+fn broadcast_drained_vlans(ns_id: u64, drained: &net::vlan::DrainedVlans) {
+    for &vidx in drained.as_slice() {
+        broadcast_rtnl_link(
+            ns_id,
+            RTM_DELLINK,
+            vidx,
+            0,
+            "",
+            net::DEFAULT_ETH_MTU,
+            [0u8; 6],
+            Some("vlan"),
+        );
+        emit_netdev_uevent(ns_id, "remove", "", vidx);
+    }
+}
+
+/// Global `NETLINK_AUDIT` subsystem status state.
+struct AuditNetlinkState {
+    enabled: u32,
+    failure: u32,
+    pid: u32,
+    rate_limit: u32,
+    backlog_limit: u32,
+    lost: u32,
+    user_events_logged: u64,
+}
+
+static AUDIT_NETLINK_STATE: Mutex<AuditNetlinkState> = Mutex::new(AuditNetlinkState {
+    enabled: 1,
+    failure: 1, // AUDIT_FAIL_PRINTK
+    pid: 0,
+    rate_limit: 0,
+    backlog_limit: 64,
+    lost: 0,
+    user_events_logged: 0,
+});
+
 /// Create and register a new `AF_NETLINK` socket bound to `net_ns`.
 pub fn create_netlink_socket(
     net_ns: Arc<NetNamespace>,
@@ -402,7 +636,7 @@ pub fn create_netlink_socket(
     protocol: u32,
     status_flags: u32,
 ) -> Result<Arc<NetlinkSocketState>, SyscallError> {
-    if protocol != NETLINK_ROUTE {
+    if !is_supported_netlink_protocol(protocol) {
         return Err(SyscallError::EPROTONOSUPPORT);
     }
     let id = alloc_netlink_id()?;
@@ -423,6 +657,7 @@ pub fn create_netlink_socket(
         port_id: AtomicU32::new(0),
         groups: AtomicU32::new(0),
         bound: AtomicBool::new(false),
+        bind_lock: Mutex::new(()),
         file_status_flags: status_arc,
         refcount: AtomicU32::new(1),
         rx_queue: Mutex::new(NetlinkRxQueue::new()),
@@ -757,6 +992,17 @@ fn map_tuntap_err(err: net::tuntap::TunTapError) -> SyscallError {
     }
 }
 
+fn map_vlan_err(err: net::vlan::VlanError) -> SyscallError {
+    match err {
+        net::vlan::VlanError::InvalidArg | net::vlan::VlanError::InvalidVlanId => {
+            SyscallError::EINVAL
+        }
+        net::vlan::VlanError::AlreadyExists => SyscallError::EEXIST,
+        net::vlan::VlanError::NotFound => SyscallError::ENODEV,
+        net::vlan::VlanError::NoMemory => SyscallError::ENOMEM,
+    }
+}
+
 fn lookup_virtual_ifindex_by_name(ns_id: u64, name: &str) -> Result<u32, SyscallError> {
     if let Ok(v) = net::veth::lookup_veth_by_name(ns_id, name) {
         return Ok(v.ifindex);
@@ -766,6 +1012,9 @@ fn lookup_virtual_ifindex_by_name(ns_id: u64, name: &str) -> Result<u32, Syscall
     }
     if let Ok(t) = net::tuntap::lookup_tuntap_by_name(ns_id, name) {
         return Ok(t.ifindex);
+    }
+    if let Ok(v) = net::vlan::lookup_vlan_by_name(ns_id, name) {
+        return Ok(v.ifindex);
     }
     Err(SyscallError::ENODEV)
 }
@@ -810,6 +1059,150 @@ fn append_ifinfomsg(
         b.finish_nested(li_start)?;
     }
     b.finish_msg(start)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_vlan_ifinfomsg(
+    b: &mut NlMsgBuilder,
+    msg_type: u16,
+    flags: u16,
+    seq: u32,
+    port_id: u32,
+    snap: &net::vlan::VlanSnapshot,
+) -> Result<(), SyscallError> {
+    let start = b.begin_msg(msg_type, flags, seq, port_id)?;
+    b.push_bytes(&[RT_AF_UNSPEC, 0])?;
+    b.push_bytes(&ARPHRD_ETHER.to_ne_bytes())?;
+    b.push_bytes(&(snap.ifindex as i32).to_ne_bytes())?;
+    b.push_bytes(&(snap.flags as u32).to_ne_bytes())?;
+    b.push_bytes(&0u32.to_ne_bytes())?;
+    b.put_attr_strz(IFLA_IFNAME, snap.name_str())?;
+    b.put_attr_u32(IFLA_MTU, snap.mtu)?;
+    b.put_attr(IFLA_ADDRESS, &snap.mac.0)?;
+    b.put_attr(IFLA_BROADCAST, &[0xff; 6])?;
+    b.put_attr_u32(IFLA_LINK, snap.parent_ifindex)?;
+    let li_start = b.begin_nested(IFLA_LINKINFO)?;
+    b.put_attr_strz(IFLA_INFO_KIND, "vlan")?;
+    let data_start = b.begin_nested(IFLA_INFO_DATA)?;
+    b.put_attr(IFLA_VLAN_ID, &snap.vlan_id.to_ne_bytes())?;
+    b.finish_nested(data_start)?;
+    b.finish_nested(li_start)?;
+    b.finish_msg(start)
+}
+
+fn broadcast_rtnl_link(
+    net_ns_id: u64,
+    msg_type: u16,
+    ifindex: u32,
+    flags: u32,
+    name: &str,
+    mtu: u32,
+    mac: [u8; 6],
+    link_kind: Option<&str>,
+) {
+    let mut b = NlMsgBuilder::new();
+    let Ok(start) = b.begin_msg(msg_type, 0, 0, 0) else {
+        return;
+    };
+    let ok = b.push_bytes(&[RT_AF_UNSPEC, 0]).is_ok()
+        && b.push_bytes(&ARPHRD_ETHER.to_ne_bytes()).is_ok()
+        && b.push_bytes(&(ifindex as i32).to_ne_bytes()).is_ok()
+        && b.push_bytes(&flags.to_ne_bytes()).is_ok()
+        && b.push_bytes(&0u32.to_ne_bytes()).is_ok()
+        && b.put_attr_strz(IFLA_IFNAME, name).is_ok()
+        && b.put_attr_u32(IFLA_MTU, mtu).is_ok()
+        && b.put_attr(IFLA_ADDRESS, &mac).is_ok()
+        && b.put_attr(IFLA_BROADCAST, &[0xff; 6]).is_ok()
+        && match link_kind {
+            Some(kind) => b
+                .begin_nested(IFLA_LINKINFO)
+                .and_then(|li| {
+                    b.put_attr_strz(IFLA_INFO_KIND, kind)?;
+                    b.finish_nested(li)
+                })
+                .is_ok(),
+            None => true,
+        }
+        && b.finish_msg(start).is_ok();
+    if ok {
+        let msg = b.into_vec();
+        broadcast_netlink_group(
+            NETLINK_ROUTE,
+            net_ns_id,
+            1u32 << (RTNLGRP_LINK - 1),
+            msg.as_slice(),
+        );
+    }
+}
+
+fn broadcast_rtnl_addr(
+    net_ns_id: u64,
+    msg_type: u16,
+    ifindex: u32,
+    addr: net::Ipv4Addr,
+    prefix_len: u8,
+) {
+    let mut b = NlMsgBuilder::new();
+    let Ok(start) = b.begin_msg(msg_type, 0, 0, 0) else {
+        return;
+    };
+    let ok = b
+        .push_bytes(&[RT_AF_INET, prefix_len, 0x80, RT_SCOPE_UNIVERSE])
+        .is_ok()
+        && b.push_bytes(&ifindex.to_ne_bytes()).is_ok()
+        && b.put_attr(IFA_ADDRESS, &addr.0).is_ok()
+        && b.put_attr(IFA_LOCAL, &addr.0).is_ok()
+        && b.finish_msg(start).is_ok();
+    if ok {
+        let msg = b.into_vec();
+        broadcast_netlink_group(
+            NETLINK_ROUTE,
+            net_ns_id,
+            1u32 << (RTNLGRP_IPV4_IFADDR - 1),
+            msg.as_slice(),
+        );
+    }
+}
+
+fn broadcast_rtnl_route(net_ns_id: u64, msg_type: u16, entry: &net::Ipv4RouteEntry) {
+    let mut b = NlMsgBuilder::new();
+    let Ok(start) = b.begin_msg(msg_type, 0, 0, 0) else {
+        return;
+    };
+    let scope = if entry.gateway.is_some() {
+        RT_SCOPE_UNIVERSE
+    } else {
+        RT_SCOPE_LINK
+    };
+    let ok = b
+        .push_bytes(&[
+            RT_AF_INET,
+            entry.prefix_len,
+            0,
+            0,
+            RT_TABLE_MAIN,
+            RTPROT_STATIC,
+            scope,
+            RTN_UNICAST,
+        ])
+        .is_ok()
+        && b.push_bytes(&0u32.to_ne_bytes()).is_ok()
+        && (entry.prefix_len == 0 || b.put_attr(RTA_DST, &entry.dst.0).is_ok())
+        && match entry.gateway {
+            Some(gw) => b.put_attr(RTA_GATEWAY, &gw.0).is_ok(),
+            None => true,
+        }
+        && b.put_attr_u32(RTA_OIF, entry.ifindex).is_ok()
+        && b.finish_msg(start).is_ok();
+    if ok {
+        let msg = b.into_vec();
+        broadcast_netlink_group(
+            NETLINK_ROUTE,
+            net_ns_id,
+            1u32 << (RTNLGRP_IPV4_ROUTE - 1),
+            msg.as_slice(),
+        );
+    }
 }
 
 fn append_ifaddrmsg(
@@ -1011,6 +1404,35 @@ fn require_net_admin(is_admin: bool) -> Result<(), SyscallError> {
 // Request Dispatch (`NETLINK_ROUTE`)
 // ============================================================================
 
+/// Per-capability authorization snapshot for Netlink control-plane requests.
+#[derive(Debug, Clone, Copy)]
+pub struct NetlinkCallerCaps {
+    pub net_admin: bool,
+    pub audit_control: bool,
+    pub audit_write: bool,
+}
+
+impl NetlinkCallerCaps {
+    /// Snapshot the current process's root-userns capabilities for Netlink dispatch.
+    pub fn from_current_process() -> Self {
+        Self {
+            net_admin: crate::net_namespace::current_has_net_admin(),
+            audit_control: crate::net_namespace::current_has_audit_control(),
+            audit_write: crate::net_namespace::current_has_audit_write(),
+        }
+    }
+
+    /// Convenience constructor for unit tests granting or revoking all capabilities.
+    #[cfg(test)]
+    pub const fn all(allowed: bool) -> Self {
+        Self {
+            net_admin: allowed,
+            audit_control: allowed,
+            audit_write: allowed,
+        }
+    }
+}
+
 /// Process one or more Netlink messages sent on `sock`, enqueueing all replies
 /// (dumps, `NLMSG_DONE`, and `NLMSG_ERROR` ACK/errors) into `sock`'s RX queue.
 pub fn handle_netlink_send(
@@ -1019,11 +1441,34 @@ pub fn handle_netlink_send(
     caller_pid: u32,
     is_admin: bool,
 ) -> Result<usize, SyscallError> {
+    handle_netlink_send_with_caps(
+        sock,
+        data,
+        caller_pid,
+        NetlinkCallerCaps {
+            net_admin: is_admin,
+            audit_control: is_admin,
+            audit_write: is_admin,
+        },
+    )
+}
+
+/// Process one or more Netlink messages sent on `sock` with explicit per-family capabilities.
+pub fn handle_netlink_send_with_caps(
+    sock: &NetlinkSocketState,
+    data: &[u8],
+    caller_pid: u32,
+    caps: NetlinkCallerCaps,
+) -> Result<usize, SyscallError> {
     if data.is_empty() {
         return Err(SyscallError::EINVAL);
     }
     if data.len() > MAX_NETLINK_REQ_BYTES {
         return Err(SyscallError::EMSGSIZE);
+    }
+    if sock.protocol == NETLINK_KOBJECT_UEVENT {
+        // Kernel uevent socket is read-only from userspace (matches Linux kobject_uevent).
+        return Err(SyscallError::EOPNOTSUPP);
     }
     let port_id = sock.ensure_port_id(caller_pid);
     let mut offset = 0usize;
@@ -1052,22 +1497,27 @@ pub fn handle_netlink_send(
             continue;
         }
 
-        let res = match hdr.nlmsg_type {
-            RTM_GETLINK => handle_rtm_getlink(sock, &hdr, body, port_id),
-            RTM_NEWLINK | RTM_SETLINK => require_net_admin(is_admin)
-                .and_then(|()| handle_rtm_newlink(sock, &hdr, body, port_id)),
-            RTM_DELLINK => require_net_admin(is_admin)
-                .and_then(|()| handle_rtm_dellink(sock, &hdr, body, port_id)),
-            RTM_GETADDR => handle_rtm_getaddr(sock, &hdr, body, port_id),
-            RTM_NEWADDR => require_net_admin(is_admin)
-                .and_then(|()| handle_rtm_newaddr(sock, &hdr, body, port_id)),
-            RTM_DELADDR => require_net_admin(is_admin)
-                .and_then(|()| handle_rtm_deladdr(sock, &hdr, body, port_id)),
-            RTM_GETROUTE => handle_rtm_getroute(sock, &hdr, body, port_id),
-            RTM_NEWROUTE => require_net_admin(is_admin)
-                .and_then(|()| handle_rtm_newroute(sock, &hdr, body, port_id)),
-            RTM_DELROUTE => require_net_admin(is_admin)
-                .and_then(|()| handle_rtm_delroute(sock, &hdr, body, port_id)),
+        let res = match sock.protocol {
+            NETLINK_GENERIC => handle_genl_request(sock, &hdr, body, port_id),
+            NETLINK_AUDIT => handle_audit_request(sock, &hdr, body, port_id, caps),
+            NETLINK_ROUTE => match hdr.nlmsg_type {
+                RTM_GETLINK => handle_rtm_getlink(sock, &hdr, body, port_id),
+                RTM_NEWLINK | RTM_SETLINK => require_net_admin(caps.net_admin)
+                    .and_then(|()| handle_rtm_newlink(sock, &hdr, body, port_id)),
+                RTM_DELLINK => require_net_admin(caps.net_admin)
+                    .and_then(|()| handle_rtm_dellink(sock, &hdr, body, port_id)),
+                RTM_GETADDR => handle_rtm_getaddr(sock, &hdr, body, port_id),
+                RTM_NEWADDR => require_net_admin(caps.net_admin)
+                    .and_then(|()| handle_rtm_newaddr(sock, &hdr, body, port_id)),
+                RTM_DELADDR => require_net_admin(caps.net_admin)
+                    .and_then(|()| handle_rtm_deladdr(sock, &hdr, body, port_id)),
+                RTM_GETROUTE => handle_rtm_getroute(sock, &hdr, body, port_id),
+                RTM_NEWROUTE => require_net_admin(caps.net_admin)
+                    .and_then(|()| handle_rtm_newroute(sock, &hdr, body, port_id)),
+                RTM_DELROUTE => require_net_admin(caps.net_admin)
+                    .and_then(|()| handle_rtm_delroute(sock, &hdr, body, port_id)),
+                _ => Err(SyscallError::EOPNOTSUPP),
+            },
             _ => Err(SyscallError::EOPNOTSUPP),
         };
 
@@ -1079,6 +1529,255 @@ pub fn handle_netlink_send(
     }
 
     Ok(data.len())
+}
+
+// ============================================================================
+// NETLINK_GENERIC (`nlctrl`) Request Dispatch
+// ============================================================================
+
+struct GenlFamilySpec {
+    id: u16,
+    name: &'static str,
+    version: u32,
+    hdrsize: u32,
+    maxattr: u32,
+    mcast_group_name: Option<&'static str>,
+    mcast_group_id: u32,
+}
+
+const GENL_FAMILIES: [GenlFamilySpec; 2] = [
+    GenlFamilySpec {
+        id: GENL_ID_CTRL,
+        name: "nlctrl",
+        version: 2,
+        hdrsize: 0,
+        maxattr: 10,
+        mcast_group_name: Some("notify"),
+        mcast_group_id: 1,
+    },
+    GenlFamilySpec {
+        id: 17,
+        name: "TASKSTATS",
+        version: 1,
+        hdrsize: 0,
+        maxattr: 6,
+        mcast_group_name: None,
+        mcast_group_id: 0,
+    },
+];
+
+fn append_genl_family(
+    b: &mut NlMsgBuilder,
+    flags: u16,
+    seq: u32,
+    port_id: u32,
+    fam: &GenlFamilySpec,
+) -> Result<(), SyscallError> {
+    let start = b.begin_msg(GENL_ID_CTRL, flags, seq, port_id)?;
+    // struct genlmsghdr { u8 cmd, u8 version, u16 reserved }
+    b.push_bytes(&[CTRL_CMD_NEWFAMILY, 2, 0, 0])?;
+    b.put_attr_strz(CTRL_ATTR_FAMILY_NAME, fam.name)?;
+    b.put_attr(CTRL_ATTR_FAMILY_ID, &fam.id.to_ne_bytes())?;
+    b.put_attr_u32(CTRL_ATTR_VERSION, fam.version)?;
+    b.put_attr_u32(CTRL_ATTR_HDRSIZE, fam.hdrsize)?;
+    b.put_attr_u32(CTRL_ATTR_MAXATTR, fam.maxattr)?;
+    if let Some(grp_name) = fam.mcast_group_name {
+        let groups_start = b.begin_nested(CTRL_ATTR_MCAST_GROUPS)?;
+        let item_start = b.begin_nested(1)?;
+        b.put_attr_strz(CTRL_ATTR_MCAST_GRP_NAME, grp_name)?;
+        b.put_attr_u32(CTRL_ATTR_MCAST_GRP_ID, fam.mcast_group_id)?;
+        b.finish_nested(item_start)?;
+        b.finish_nested(groups_start)?;
+    }
+    b.finish_msg(start)
+}
+
+fn handle_genl_request(
+    sock: &NetlinkSocketState,
+    hdr: &ParsedNlHdr,
+    body: &[u8],
+    port_id: u32,
+) -> Result<(), SyscallError> {
+    if hdr.nlmsg_type != GENL_ID_CTRL {
+        return Err(SyscallError::ENOENT);
+    }
+    if body.len() < GENL_HDRLEN {
+        return Err(SyscallError::EINVAL);
+    }
+    let cmd = body[0];
+    if cmd != CTRL_CMD_GETFAMILY {
+        return Err(SyscallError::EOPNOTSUPP);
+    }
+
+    let is_dump = (hdr.nlmsg_flags & NLM_F_DUMP) == NLM_F_DUMP;
+    let mut req_id: Option<u16> = None;
+    let mut req_name: Option<&str> = None;
+    for attr in NlaIter::new(&body[GENL_HDRLEN..]) {
+        let (ty, val) = attr?;
+        match ty {
+            CTRL_ATTR_FAMILY_ID => {
+                if val.len() != 2 {
+                    return Err(SyscallError::EINVAL);
+                }
+                req_id = Some(u16::from_ne_bytes([val[0], val[1]]));
+            }
+            CTRL_ATTR_FAMILY_NAME => {
+                req_name = Some(parse_nla_str(val)?);
+            }
+            _ => {}
+        }
+    }
+
+    let mut b = NlMsgBuilder::new();
+    if is_dump {
+        for fam in &GENL_FAMILIES {
+            append_genl_family(&mut b, NLM_F_MULTI, hdr.nlmsg_seq, port_id, fam)?;
+        }
+        append_nlmsg_done(&mut b, hdr.nlmsg_seq, port_id)?;
+        sock.enqueue_response(b.into_vec())?;
+        return Ok(());
+    }
+
+    if req_id.is_none() && req_name.is_none() {
+        return Err(SyscallError::EINVAL);
+    }
+    let matched = GENL_FAMILIES.iter().find(|fam| {
+        if let Some(id) = req_id {
+            fam.id == id
+        } else if let Some(name) = req_name {
+            fam.name == name
+        } else {
+            false
+        }
+    });
+    let Some(fam) = matched else {
+        return Err(SyscallError::ENOENT);
+    };
+    append_genl_family(&mut b, 0, hdr.nlmsg_seq, port_id, fam)?;
+    sock.enqueue_response(b.into_vec())?;
+    if (hdr.nlmsg_flags & NLM_F_ACK) != 0 {
+        let ack = build_nlmsg_error(hdr, 0, port_id)?;
+        sock.enqueue_response(ack)?;
+    }
+    Ok(())
+}
+
+// ============================================================================
+// NETLINK_AUDIT Request Dispatch
+// ============================================================================
+
+fn handle_audit_request(
+    sock: &NetlinkSocketState,
+    hdr: &ParsedNlHdr,
+    body: &[u8],
+    port_id: u32,
+    caps: NetlinkCallerCaps,
+) -> Result<(), SyscallError> {
+    match hdr.nlmsg_type {
+        AUDIT_GET => {
+            if !caps.audit_control {
+                return Err(SyscallError::EPERM);
+            }
+            let st = AUDIT_NETLINK_STATE.lock();
+            let mut b = NlMsgBuilder::new();
+            let start = b.begin_msg(AUDIT_GET, 0, hdr.nlmsg_seq, port_id)?;
+            let mut status = [0u8; AUDIT_STATUS_LEN];
+            status[0..4].copy_from_slice(&0u32.to_ne_bytes()); // mask
+            status[4..8].copy_from_slice(&st.enabled.to_ne_bytes());
+            status[8..12].copy_from_slice(&st.failure.to_ne_bytes());
+            status[12..16].copy_from_slice(&st.pid.to_ne_bytes());
+            status[16..20].copy_from_slice(&st.rate_limit.to_ne_bytes());
+            status[20..24].copy_from_slice(&st.backlog_limit.to_ne_bytes());
+            status[24..28].copy_from_slice(&st.lost.to_ne_bytes());
+            status[28..32].copy_from_slice(&0u32.to_ne_bytes()); // backlog
+            status[32..36].copy_from_slice(&0u32.to_ne_bytes()); // feature_bitmap
+            status[36..40].copy_from_slice(&0u32.to_ne_bytes()); // backlog_wait_time
+            status[40..44].copy_from_slice(&0u32.to_ne_bytes()); // backlog_wait_time_actual
+            b.push_bytes(&status)?;
+            b.finish_msg(start)?;
+            drop(st);
+            sock.enqueue_response(b.into_vec())?;
+            Ok(())
+        }
+        AUDIT_SET => {
+            if !caps.audit_control {
+                return Err(SyscallError::EPERM);
+            }
+            // Accept both legacy 32-byte and modern 44-byte `struct audit_status`.
+            if body.len() < 32 {
+                return Err(SyscallError::EINVAL);
+            }
+            let mask = u32::from_ne_bytes([body[0], body[1], body[2], body[3]]);
+            let enabled = u32::from_ne_bytes([body[4], body[5], body[6], body[7]]);
+            let failure = u32::from_ne_bytes([body[8], body[9], body[10], body[11]]);
+            let pid = u32::from_ne_bytes([body[12], body[13], body[14], body[15]]);
+            let rate_limit = u32::from_ne_bytes([body[16], body[17], body[18], body[19]]);
+            let backlog_limit = u32::from_ne_bytes([body[20], body[21], body[22], body[23]]);
+
+            let mut st = AUDIT_NETLINK_STATE.lock();
+            const LOCKED_MUTATION_MASK: u32 = AUDIT_STATUS_ENABLED
+                | AUDIT_STATUS_FAILURE
+                | AUDIT_STATUS_PID
+                | AUDIT_STATUS_RATE_LIMIT
+                | AUDIT_STATUS_BACKLOG_LIMIT;
+            if st.enabled == 2 && (mask & LOCKED_MUTATION_MASK) != 0 {
+                // Immutable locked mode forbids ANY audit configuration mutation until reboot.
+                return Err(SyscallError::EPERM);
+            }
+            // Validate all requested fields BEFORE mutating any state so a failed
+            // `AUDIT_SET` is completely atomic (e.g. cannot lock `enabled = 2` on EINVAL).
+            if (mask & AUDIT_STATUS_ENABLED) != 0 && enabled > 2 {
+                return Err(SyscallError::EINVAL);
+            }
+            if (mask & AUDIT_STATUS_FAILURE) != 0 && failure > 2 {
+                return Err(SyscallError::EINVAL);
+            }
+            if (mask & AUDIT_STATUS_ENABLED) != 0 {
+                st.enabled = enabled;
+            }
+            if (mask & AUDIT_STATUS_FAILURE) != 0 {
+                st.failure = failure;
+            }
+            if (mask & AUDIT_STATUS_PID) != 0 {
+                st.pid = pid;
+            }
+            if (mask & AUDIT_STATUS_RATE_LIMIT) != 0 {
+                st.rate_limit = rate_limit;
+            }
+            if (mask & AUDIT_STATUS_BACKLOG_LIMIT) != 0 {
+                st.backlog_limit = backlog_limit;
+            }
+            drop(st);
+            if (hdr.nlmsg_flags & NLM_F_ACK) != 0 {
+                let ack = build_nlmsg_error(hdr, 0, port_id)?;
+                sock.enqueue_response(ack)?;
+            }
+            Ok(())
+        }
+        AUDIT_LIST_RULES => {
+            if !caps.audit_control {
+                return Err(SyscallError::EPERM);
+            }
+            let mut b = NlMsgBuilder::new();
+            append_nlmsg_done(&mut b, hdr.nlmsg_seq, port_id)?;
+            sock.enqueue_response(b.into_vec())?;
+            Ok(())
+        }
+        t if t == AUDIT_USER || (AUDIT_FIRST_USER_MSG..=AUDIT_LAST_USER_MSG).contains(&t) => {
+            if !caps.audit_write {
+                return Err(SyscallError::EPERM);
+            }
+            let mut st = AUDIT_NETLINK_STATE.lock();
+            st.user_events_logged = st.user_events_logged.saturating_add(1);
+            drop(st);
+            if (hdr.nlmsg_flags & NLM_F_ACK) != 0 {
+                let ack = build_nlmsg_error(hdr, 0, port_id)?;
+                sock.enqueue_response(ack)?;
+            }
+            Ok(())
+        }
+        _ => Err(SyscallError::EOPNOTSUPP),
+    }
 }
 
 fn handle_rtm_getlink(
@@ -1242,6 +1941,15 @@ fn handle_rtm_getlink(
         }
     }
 
+    // 6. All 802.1Q `vlan` interfaces owned by this namespace
+    let vlans = net::vlan::list_vlans_in_ns(ns_id).map_err(map_vlan_err)?;
+    for v in vlans.iter() {
+        if is_dump || matches_single(v.ifindex, v.name_str()) {
+            append_vlan_ifinfomsg(&mut b, RTM_NEWLINK, msg_flags, hdr.nlmsg_seq, port_id, v)?;
+            matched_any = true;
+        }
+    }
+
     if is_dump {
         append_nlmsg_done(&mut b, hdr.nlmsg_seq, port_id)?;
         sock.enqueue_response(b.into_vec())?;
@@ -1269,17 +1977,19 @@ fn handle_rtm_newlink(
 
     let mut ifname: Option<&str> = None;
     let mut mtu: Option<u32> = None;
+    let mut link_ifindex: Option<u32> = None;
     let mut master_ifindex: Option<u32> = None;
     let mut ns_fd: Option<i32> = None;
     let mut ns_pid: Option<u32> = None;
     let mut info_kind: Option<&str> = None;
-    let mut peer_raw: Option<&[u8]> = None;
+    let mut info_data_raw: Option<&[u8]> = None;
 
     for attr in NlaIter::new(&body[IFINFOMSG_LEN..]) {
         let (ty, val) = attr?;
         match ty {
             IFLA_IFNAME => ifname = Some(parse_nla_str(val)?),
             IFLA_MTU => mtu = Some(parse_nla_u32(val)?),
+            IFLA_LINK => link_ifindex = Some(parse_nla_u32(val)?),
             IFLA_MASTER => master_ifindex = Some(parse_nla_u32(val)?),
             IFLA_NET_NS_FD => ns_fd = Some(parse_nla_i32(val)?),
             IFLA_NET_NS_PID => ns_pid = Some(parse_nla_u32(val)?),
@@ -1288,19 +1998,28 @@ fn handle_rtm_newlink(
                     let (sub_ty, sub_val) = sub_attr?;
                     match sub_ty {
                         IFLA_INFO_KIND => info_kind = Some(parse_nla_str(sub_val)?),
-                        IFLA_INFO_DATA => {
-                            for d_attr in NlaIter::new(sub_val) {
-                                let (d_ty, d_val) = d_attr?;
-                                if d_ty == VETH_INFO_PEER {
-                                    peer_raw = Some(d_val);
-                                }
-                            }
-                        }
+                        IFLA_INFO_DATA => info_data_raw = Some(sub_val),
                         _ => {}
                     }
                 }
             }
             _ => {}
+        }
+    }
+
+    let mut peer_raw: Option<&[u8]> = None;
+    let mut vlan_id_opt: Option<u16> = None;
+    if let Some(d_slice) = info_data_raw {
+        for d_attr in NlaIter::new(d_slice) {
+            let (d_ty, d_val) = d_attr?;
+            if info_kind == Some("vlan") && d_ty == IFLA_VLAN_ID {
+                if d_val.len() != 2 {
+                    return Err(SyscallError::EINVAL);
+                }
+                vlan_id_opt = Some(u16::from_ne_bytes([d_val[0], d_val[1]]));
+            } else if info_kind == Some("veth") && d_ty == VETH_INFO_PEER {
+                peer_raw = Some(d_val);
+            }
         }
     }
 
@@ -1340,6 +2059,100 @@ fn handle_rtm_newlink(
             if let Err(err) = apply_res {
                 let _ = net::bridge::delete_bridge(target_ns.id().0, br_idx);
                 return Err(err);
+            }
+            if let Ok(br_snap) = net::bridge::lookup_bridge_by_index(target_ns.id().0, br_idx) {
+                broadcast_rtnl_link(
+                    target_ns.id().0,
+                    RTM_NEWLINK,
+                    br_snap.ifindex,
+                    br_snap.flags as u32,
+                    br_snap.name.as_str(),
+                    br_snap.mtu,
+                    br_snap.mac.0,
+                    Some("bridge"),
+                );
+                emit_netdev_uevent(
+                    target_ns.id().0,
+                    "add",
+                    br_snap.name.as_str(),
+                    br_snap.ifindex,
+                );
+            }
+            if (hdr.nlmsg_flags & NLM_F_ACK) != 0 {
+                let ack = build_nlmsg_error(hdr, 0, port_id)?;
+                sock.enqueue_response(ack)?;
+            }
+            return Ok(());
+        }
+        if info_kind == Some("vlan") {
+            if let Some(m) = mtu {
+                if !(net::MIN_ETH_MTU..=net::MAX_ETH_MTU).contains(&m) {
+                    return Err(SyscallError::EINVAL);
+                }
+            }
+            let parent_idx = link_ifindex.ok_or(SyscallError::EINVAL)?;
+            let vid = vlan_id_opt.ok_or(SyscallError::EINVAL)?;
+            let target_ns = resolve_target_net_ns(ns_fd, ns_pid)?.unwrap_or_else(|| Arc::clone(ns));
+            check_lsm_device_move(0, ns_id, target_ns.id().0)?;
+            let tns_id = target_ns.id().0;
+
+            let (parent_mac, parent_mtu) = if parent_idx == net::IFINDEX_ETH0 {
+                let cfg = effective_net_config(&target_ns).ok_or(SyscallError::ENODEV)?;
+                (cfg.our_mac, target_ns.eth0_mtu())
+            } else if net::veth::is_veth_ifindex(parent_idx) {
+                let v =
+                    net::veth::lookup_veth_by_index(tns_id, parent_idx).map_err(map_veth_err)?;
+                (v.mac, v.mtu)
+            } else if net::tuntap::is_tuntap_ifindex(parent_idx) {
+                let t = net::tuntap::lookup_tuntap_by_index(tns_id, parent_idx)
+                    .map_err(map_tuntap_err)?;
+                if t.mode != net::tuntap::TunTapMode::Tap {
+                    return Err(SyscallError::EINVAL);
+                }
+                (t.mac, t.mtu)
+            } else if net::bridge::is_bridge_ifindex(parent_idx) {
+                return Err(SyscallError::EINVAL);
+            } else {
+                return Err(SyscallError::ENODEV);
+            };
+
+            let auto_vlan = if ifname.is_none() {
+                let mut s = AdmittedString::new(HeapClass::SocketPayload);
+                s.try_reserve(16).map_err(|_| SyscallError::ENOMEM)?;
+                write!(&mut s, "vlan{}", vid).map_err(|_| SyscallError::ENOMEM)?;
+                Some(s)
+            } else {
+                None
+            };
+            let vname = ifname.unwrap_or_else(|| auto_vlan.as_ref().map_or("vlan", |s| s.as_str()));
+
+            let vlan_idx =
+                net::vlan::create_vlan(tns_id, vname, parent_idx, vid, parent_mac, parent_mtu)
+                    .map_err(map_vlan_err)?;
+            let apply_res: Result<(), SyscallError> = (|| {
+                if let Some(m) = mtu {
+                    net::vlan::set_vlan_mtu(tns_id, vlan_idx, m).map_err(map_vlan_err)?;
+                }
+                if (ifi_change & (net::IFF_UP as u32)) != 0
+                    || (ifi_flags & (net::IFF_UP as u32)) != 0
+                {
+                    net::vlan::set_vlan_flags(
+                        tns_id,
+                        vlan_idx,
+                        ifi_flags as u16,
+                        (ifi_change | ifi_flags) as u16,
+                    )
+                    .map_err(map_vlan_err)?;
+                }
+                Ok(())
+            })();
+            if let Err(err) = apply_res {
+                let _ = net::vlan::delete_vlan(tns_id, vlan_idx);
+                return Err(err);
+            }
+            if let Ok(snap) = net::vlan::lookup_vlan_by_index(tns_id, vlan_idx) {
+                broadcast_vlan_link_event(tns_id, RTM_NEWLINK, &snap);
+                emit_netdev_uevent(tns_id, "add", snap.name_str(), snap.ifindex);
             }
             if (hdr.nlmsg_flags & NLM_F_ACK) != 0 {
                 let ack = build_nlmsg_error(hdr, 0, port_id)?;
@@ -1458,6 +2271,33 @@ fn handle_rtm_newlink(
             return Err(err);
         }
 
+        if let Ok(snap_a) = net::veth::lookup_veth_by_index(ns_a_arc.id().0, idx_a) {
+            broadcast_rtnl_link(
+                ns_a_arc.id().0,
+                RTM_NEWLINK,
+                snap_a.ifindex,
+                snap_a.flags as u32,
+                snap_a.name.as_str(),
+                snap_a.mtu,
+                snap_a.mac.0,
+                Some("veth"),
+            );
+            emit_netdev_uevent(ns_a_arc.id().0, "add", snap_a.name.as_str(), snap_a.ifindex);
+        }
+        if let Ok(snap_b) = net::veth::lookup_veth_by_index(ns_b_arc.id().0, idx_b) {
+            broadcast_rtnl_link(
+                ns_b_arc.id().0,
+                RTM_NEWLINK,
+                snap_b.ifindex,
+                snap_b.flags as u32,
+                snap_b.name.as_str(),
+                snap_b.mtu,
+                snap_b.mac.0,
+                Some("veth"),
+            );
+            emit_netdev_uevent(ns_b_arc.id().0, "add", snap_b.name.as_str(), snap_b.ifindex);
+        }
+
         if (hdr.nlmsg_flags & NLM_F_ACK) != 0 {
             let ack = build_nlmsg_error(hdr, 0, port_id)?;
             sock.enqueue_response(ack)?;
@@ -1488,14 +2328,41 @@ fn handle_rtm_newlink(
             }
         }
         let mut active_ns = Arc::clone(ns);
+        let mut moved_to_new_ns = false;
         // Move to target network namespace if `IFLA_NET_NS_FD` or `IFLA_NET_NS_PID` was provided.
         if let Some(target_ns) = resolve_target_net_ns(ns_fd, ns_pid)? {
             if target_ns.id() != active_ns.id() {
                 check_lsm_device_move(target_ifindex, active_ns.id().0, target_ns.id().0)?;
-                net::veth::move_veth_to_ns(active_ns.id().0, target_ifindex, target_ns.id().0)
-                    .map_err(map_veth_err)?;
+                let pre_move_snap =
+                    net::veth::lookup_veth_by_index(active_ns.id().0, target_ifindex).ok();
+                let cascade_vlans =
+                    net::veth::move_veth_to_ns(active_ns.id().0, target_ifindex, target_ns.id().0)
+                        .map_err(map_veth_err)?;
                 active_ns.remove_routes_for_ifindex(target_ifindex);
+                for &vidx in cascade_vlans.as_slice() {
+                    active_ns.remove_routes_for_ifindex(vidx);
+                }
+                broadcast_drained_vlans(active_ns.id().0, &cascade_vlans);
+                if let Some(old_snap) = pre_move_snap {
+                    broadcast_rtnl_link(
+                        active_ns.id().0,
+                        RTM_DELLINK,
+                        old_snap.ifindex,
+                        old_snap.flags as u32,
+                        old_snap.name.as_str(),
+                        old_snap.mtu,
+                        old_snap.mac.0,
+                        Some("veth"),
+                    );
+                    emit_netdev_uevent(
+                        active_ns.id().0,
+                        "remove",
+                        old_snap.name.as_str(),
+                        old_snap.ifindex,
+                    );
+                }
                 active_ns = target_ns;
+                moved_to_new_ns = true;
             }
         }
         // Verify ownership in `active_ns` BEFORE applying master/MTU/flag mutations.
@@ -1520,10 +2387,31 @@ fn handle_rtm_newlink(
             )
             .map_err(map_veth_err)?;
         }
+        if let Ok(v_snap) = net::veth::lookup_veth_by_index(active_ns.id().0, target_ifindex) {
+            broadcast_rtnl_link(
+                active_ns.id().0,
+                RTM_NEWLINK,
+                v_snap.ifindex,
+                v_snap.flags as u32,
+                v_snap.name.as_str(),
+                v_snap.mtu,
+                v_snap.mac.0,
+                Some("veth"),
+            );
+            if moved_to_new_ns {
+                emit_netdev_uevent(
+                    active_ns.id().0,
+                    "add",
+                    v_snap.name.as_str(),
+                    v_snap.ifindex,
+                );
+            }
+        }
     } else if net::bridge::is_bridge_ifindex(target_ifindex) {
         if ns_fd.is_some() || ns_pid.is_some() || master_ifindex.is_some() {
             return Err(SyscallError::EOPNOTSUPP);
         }
+        net::bridge::lookup_bridge_by_index(ns_id, target_ifindex).map_err(map_bridge_err)?;
         if let Some(m) = mtu {
             net::bridge::set_bridge_mtu(ns_id, target_ifindex, m).map_err(map_bridge_err)?;
         }
@@ -1535,6 +2423,18 @@ fn handle_rtm_newlink(
                 ifi_change as u16,
             )
             .map_err(map_bridge_err)?;
+        }
+        if let Ok(br_snap) = net::bridge::lookup_bridge_by_index(ns_id, target_ifindex) {
+            broadcast_rtnl_link(
+                ns_id,
+                RTM_NEWLINK,
+                br_snap.ifindex,
+                br_snap.flags as u32,
+                br_snap.name.as_str(),
+                br_snap.mtu,
+                br_snap.mac.0,
+                Some("bridge"),
+            );
         }
     } else if net::tuntap::is_tuntap_ifindex(target_ifindex) {
         if ns_fd.is_some() || ns_pid.is_some() {
@@ -1562,10 +2462,35 @@ fn handle_rtm_newlink(
             )
             .map_err(map_tuntap_err)?;
         }
-    } else if target_ifindex == net::IFINDEX_ETH0 {
-        if effective_net_config(ns).is_none() {
-            return Err(SyscallError::ENODEV);
+        if let Ok(t_snap) = net::tuntap::lookup_tuntap_by_index(ns_id, target_ifindex) {
+            broadcast_rtnl_link(
+                ns_id,
+                RTM_NEWLINK,
+                t_snap.ifindex,
+                t_snap.flags as u32,
+                t_snap.name.as_str(),
+                t_snap.mtu,
+                t_snap.mac.0,
+                Some("tun"),
+            );
         }
+    } else if net::vlan::is_vlan_ifindex(target_ifindex) {
+        if ns_fd.is_some() || ns_pid.is_some() || master_ifindex.is_some() {
+            return Err(SyscallError::EOPNOTSUPP);
+        }
+        net::vlan::lookup_vlan_by_index(ns_id, target_ifindex).map_err(map_vlan_err)?;
+        if let Some(m) = mtu {
+            net::vlan::set_vlan_mtu(ns_id, target_ifindex, m).map_err(map_vlan_err)?;
+        }
+        if ifi_change != 0 {
+            net::vlan::set_vlan_flags(ns_id, target_ifindex, ifi_flags as u16, ifi_change as u16)
+                .map_err(map_vlan_err)?;
+        }
+        if let Ok(snap) = net::vlan::lookup_vlan_by_index(ns_id, target_ifindex) {
+            broadcast_vlan_link_event(ns_id, RTM_NEWLINK, &snap);
+        }
+    } else if target_ifindex == net::IFINDEX_ETH0 {
+        let cfg = effective_net_config(ns).ok_or(SyscallError::ENODEV)?;
         if ns_fd.is_some() || ns_pid.is_some() {
             return Err(SyscallError::EOPNOTSUPP);
         }
@@ -1581,6 +2506,16 @@ fn handle_rtm_newlink(
             }
             ns.set_eth0_flags(cur);
         }
+        broadcast_rtnl_link(
+            ns_id,
+            RTM_NEWLINK,
+            net::IFINDEX_ETH0,
+            ns.eth0_flags() as u32,
+            "eth0",
+            ns.eth0_mtu(),
+            cfg.our_mac.0,
+            None,
+        );
     } else if target_ifindex == net::IFINDEX_LO {
         if ns_fd.is_some() || ns_pid.is_some() {
             return Err(SyscallError::EINVAL);
@@ -1626,16 +2561,84 @@ fn handle_rtm_dellink(
     };
 
     if net::veth::is_veth_ifindex(target_ifindex) {
+        let local_snap = net::veth::lookup_veth_by_index(ns_id, target_ifindex).ok();
         let deleted = net::veth::delete_veth_link(ns_id, target_ifindex).map_err(map_veth_err)?;
         sock.net_ns.remove_routes_for_ifindex(deleted.local_ifindex);
+        for &vidx in deleted.local_vlans.as_slice() {
+            sock.net_ns.remove_routes_for_ifindex(vidx);
+        }
         if deleted.peer_ns_id == ns_id {
             sock.net_ns.remove_routes_for_ifindex(deleted.peer_ifindex);
+            for &vidx in deleted.peer_vlans.as_slice() {
+                sock.net_ns.remove_routes_for_ifindex(vidx);
+            }
         } else if let Some(peer_ns) = lookup_net_ns(deleted.peer_ns_id) {
             peer_ns.remove_routes_for_ifindex(deleted.peer_ifindex);
+            for &vidx in deleted.peer_vlans.as_slice() {
+                peer_ns.remove_routes_for_ifindex(vidx);
+            }
+        }
+        broadcast_drained_vlans(deleted.local_ns_id, &deleted.local_vlans);
+        broadcast_drained_vlans(deleted.peer_ns_id, &deleted.peer_vlans);
+        if let Some(snap) = local_snap {
+            broadcast_rtnl_link(
+                ns_id,
+                RTM_DELLINK,
+                snap.ifindex,
+                snap.flags as u32,
+                snap.name.as_str(),
+                snap.mtu,
+                snap.mac.0,
+                Some("veth"),
+            );
+            emit_netdev_uevent(ns_id, "remove", snap.name.as_str(), snap.ifindex);
+        }
+        if deleted.peer_name_len > 0 {
+            broadcast_rtnl_link(
+                deleted.peer_ns_id,
+                RTM_DELLINK,
+                deleted.peer_ifindex,
+                deleted.peer_flags as u32,
+                deleted.peer_name_str(),
+                deleted.peer_mtu,
+                deleted.peer_mac.0,
+                Some("veth"),
+            );
+            emit_netdev_uevent(
+                deleted.peer_ns_id,
+                "remove",
+                deleted.peer_name_str(),
+                deleted.peer_ifindex,
+            );
         }
     } else if net::bridge::is_bridge_ifindex(target_ifindex) {
-        net::bridge::delete_bridge(ns_id, target_ifindex).map_err(map_bridge_err)?;
+        let br_snap = net::bridge::lookup_bridge_by_index(ns_id, target_ifindex).ok();
+        let cascade_vlans =
+            net::bridge::delete_bridge(ns_id, target_ifindex).map_err(map_bridge_err)?;
+        for &vidx in cascade_vlans.as_slice() {
+            sock.net_ns.remove_routes_for_ifindex(vidx);
+        }
+        broadcast_drained_vlans(ns_id, &cascade_vlans);
         sock.net_ns.remove_routes_for_ifindex(target_ifindex);
+        if let Some(snap) = br_snap {
+            broadcast_rtnl_link(
+                ns_id,
+                RTM_DELLINK,
+                snap.ifindex,
+                snap.flags as u32,
+                snap.name.as_str(),
+                snap.mtu,
+                snap.mac.0,
+                Some("bridge"),
+            );
+            emit_netdev_uevent(ns_id, "remove", snap.name.as_str(), snap.ifindex);
+        }
+    } else if net::vlan::is_vlan_ifindex(target_ifindex) {
+        let snap = net::vlan::lookup_vlan_by_index(ns_id, target_ifindex).map_err(map_vlan_err)?;
+        net::vlan::delete_vlan(ns_id, target_ifindex).map_err(map_vlan_err)?;
+        sock.net_ns.remove_routes_for_ifindex(target_ifindex);
+        broadcast_vlan_link_event(ns_id, RTM_DELLINK, &snap);
+        emit_netdev_uevent(ns_id, "remove", snap.name_str(), snap.ifindex);
     } else {
         return Err(SyscallError::EOPNOTSUPP);
     }
@@ -1749,6 +2752,25 @@ fn handle_rtm_getaddr(
                 )?;
             }
         }
+        let vlans = net::vlan::list_vlans_in_ns(ns_id).map_err(map_vlan_err)?;
+        for v in vlans.iter() {
+            if filter_index != 0 && filter_index != v.ifindex {
+                continue;
+            }
+            for a in v.addrs[..v.addr_count].iter().flatten() {
+                append_ifaddrmsg(
+                    &mut b,
+                    NLM_F_MULTI,
+                    hdr.nlmsg_seq,
+                    port_id,
+                    v.ifindex,
+                    a.addr,
+                    a.prefix_len,
+                    RT_SCOPE_UNIVERSE,
+                    v.name_str(),
+                )?;
+            }
+        }
     }
     append_nlmsg_done(&mut b, hdr.nlmsg_seq, port_id)?;
     sock.enqueue_response(b.into_vec())?;
@@ -1788,6 +2810,8 @@ fn handle_rtm_newaddr(
             net::veth::add_veth_ipv4(ns_id, ifindex, ip, prefix_len).map_err(map_veth_err)?;
         } else if net::bridge::is_bridge_ifindex(ifindex) {
             net::bridge::add_bridge_ipv4(ns_id, ifindex, ip, prefix_len).map_err(map_bridge_err)?;
+        } else if net::vlan::is_vlan_ifindex(ifindex) {
+            net::vlan::add_vlan_addr(ns_id, ifindex, ip, prefix_len).map_err(map_vlan_err)?;
         } else {
             net::tuntap::add_tuntap_ipv4(ns_id, ifindex, ip, prefix_len).map_err(map_tuntap_err)?;
         }
@@ -1807,12 +2831,15 @@ fn handle_rtm_newaddr(
                     let _ = net::veth::del_veth_ipv4(ns_id, ifindex, ip, prefix_len);
                 } else if net::bridge::is_bridge_ifindex(ifindex) {
                     let _ = net::bridge::del_bridge_ipv4(ns_id, ifindex, ip, prefix_len);
+                } else if net::vlan::is_vlan_ifindex(ifindex) {
+                    let _ = net::vlan::del_vlan_addr(ns_id, ifindex, ip, prefix_len);
                 } else {
                     let _ = net::tuntap::del_tuntap_ipv4(ns_id, ifindex, ip, prefix_len);
                 }
                 return Err(map_route_err(e));
             }
         }
+        broadcast_rtnl_addr(ns_id, RTM_NEWADDR, ifindex, ip, prefix_len);
     } else {
         return Err(SyscallError::EOPNOTSUPP);
     }
@@ -1874,6 +2901,16 @@ fn handle_rtm_deladdr(
                     })
                 })
                 .unwrap_or(false)
+        } else if net::vlan::is_vlan_ifindex(ifindex) {
+            net::vlan::del_vlan_addr(ns_id, ifindex, ip, prefix_len).map_err(map_vlan_err)?;
+            net::vlan::lookup_vlan_by_index(ns_id, ifindex)
+                .map(|v| {
+                    v.addrs[..v.addr_count].iter().flatten().any(|a| {
+                        a.prefix_len == prefix_len
+                            && net::mask_v4_prefix(a.addr, prefix_len) == subnet
+                    })
+                })
+                .unwrap_or(false)
         } else {
             net::tuntap::del_tuntap_ipv4(ns_id, ifindex, ip, prefix_len).map_err(map_tuntap_err)?;
             net::tuntap::lookup_tuntap_by_index(ns_id, ifindex)
@@ -1890,6 +2927,7 @@ fn handle_rtm_deladdr(
                 .net_ns
                 .del_v4_route_scoped(subnet, prefix_len, None, Some(ifindex));
         }
+        broadcast_rtnl_addr(ns_id, RTM_DELADDR, ifindex, ip, prefix_len);
     } else {
         return Err(SyscallError::EOPNOTSUPP);
     }
@@ -1979,6 +3017,8 @@ fn handle_rtm_newroute(
         net::bridge::lookup_bridge_by_index(ns_id, oif).map_err(map_bridge_err)?;
     } else if net::tuntap::is_tuntap_ifindex(oif) {
         net::tuntap::lookup_tuntap_by_index(ns_id, oif).map_err(map_tuntap_err)?;
+    } else if net::vlan::is_vlan_ifindex(oif) {
+        net::vlan::lookup_vlan_by_index(ns_id, oif).map_err(map_vlan_err)?;
     } else if oif != net::IFINDEX_LO {
         return Err(SyscallError::ENODEV);
     }
@@ -1997,6 +3037,7 @@ fn handle_rtm_newroute(
             },
     };
     ns.add_v4_route(entry).map_err(map_route_err)?;
+    broadcast_rtnl_route(ns_id, RTM_NEWROUTE, &entry);
 
     if (hdr.nlmsg_flags & NLM_F_ACK) != 0 {
         let ack = build_nlmsg_error(hdr, 0, port_id)?;
@@ -2037,6 +3078,15 @@ fn handle_rtm_delroute(
     sock.net_ns
         .del_v4_route_scoped(dst, dst_len, gateway, oif)
         .map_err(map_route_err)?;
+    let deleted_entry = net::Ipv4RouteEntry {
+        dst: net::mask_v4_prefix(dst, dst_len),
+        prefix_len: dst_len,
+        gateway,
+        ifindex: oif.unwrap_or(0),
+        metric: 0,
+        flags: net::RTF_UP,
+    };
+    broadcast_rtnl_route(sock.net_ns.id().0, RTM_DELROUTE, &deleted_entry);
 
     if (hdr.nlmsg_flags & NLM_F_ACK) != 0 {
         let ack = build_nlmsg_error(hdr, 0, port_id)?;
@@ -2060,7 +3110,7 @@ mod tests {
 
         // Helper to pop a response message transactionally in tests.
         let pop_msg = |sock: &NetlinkSocketState| -> Vec<u8> {
-            sock.recv_with_commit(false, |b| Ok(b.to_vec()))
+            sock.recv_with_commit(false, |b, _| Ok(b.to_vec()))
                 .expect("expected netlink response")
         };
 
@@ -2465,5 +3515,130 @@ mod tests {
         drop(ns_client);
         drop(ns_router);
         drop(ns_server);
+    }
+
+    #[test]
+    fn netlink_generic_audit_uevent_and_vlan_rtnetlink() {
+        mm::publish_heap_budgets();
+        let ns = NetNamespace::new_child(Arc::clone(&crate::net_namespace::ROOT_NET_NAMESPACE))
+            .expect("child netns");
+
+        // 1. NETLINK_GENERIC: query `nlctrl` via CTRL_CMD_GETFAMILY.
+        let genl_sock =
+            create_netlink_socket(Arc::clone(&ns), 2, NETLINK_GENERIC, 0).expect("genl sock");
+        let mut req = NlMsgBuilder::new();
+        let s = req.begin_msg(GENL_ID_CTRL, NLM_F_REQUEST, 10, 0).unwrap();
+        req.push_bytes(&[CTRL_CMD_GETFAMILY, 2, 0, 0]).unwrap();
+        req.put_attr_strz(CTRL_ATTR_FAMILY_NAME, "nlctrl").unwrap();
+        req.finish_msg(s).unwrap();
+        handle_netlink_send(&genl_sock, req.into_vec().as_slice(), 100, false).expect("genl send");
+        let reply = genl_sock
+            .recv_with_commit(false, |b, grp| Ok((b.to_vec(), grp)))
+            .expect("genl reply");
+        assert_eq!(reply.1, 0);
+        let rhdr = parse_nl_hdr(&reply.0).expect("genl hdr");
+        assert_eq!(rhdr.nlmsg_type, GENL_ID_CTRL);
+        assert_eq!(reply.0[NLMSG_HDRLEN], CTRL_CMD_NEWFAMILY);
+
+        // Unknown genetlink family returns NLMSG_ERROR(-ENOENT).
+        let mut bad_req = NlMsgBuilder::new();
+        let s = bad_req
+            .begin_msg(GENL_ID_CTRL, NLM_F_REQUEST, 11, 0)
+            .unwrap();
+        bad_req.push_bytes(&[CTRL_CMD_GETFAMILY, 2, 0, 0]).unwrap();
+        bad_req
+            .put_attr_strz(CTRL_ATTR_FAMILY_NAME, "no_such_fam")
+            .unwrap();
+        bad_req.finish_msg(s).unwrap();
+        handle_netlink_send(&genl_sock, bad_req.into_vec().as_slice(), 100, false)
+            .expect("bad genl send");
+        let err_reply = genl_sock
+            .recv_with_commit(false, |b, _| Ok(b.to_vec()))
+            .expect("err reply");
+        let ehdr = parse_nl_hdr(&err_reply).expect("err hdr");
+        assert_eq!(ehdr.nlmsg_type, NLMSG_ERROR);
+        let errno = i32::from_ne_bytes([
+            err_reply[NLMSG_HDRLEN],
+            err_reply[NLMSG_HDRLEN + 1],
+            err_reply[NLMSG_HDRLEN + 2],
+            err_reply[NLMSG_HDRLEN + 3],
+        ]);
+        assert_eq!(errno, SyscallError::ENOENT as i32);
+
+        // 2. NETLINK_AUDIT: unprivileged rejected with EPERM; admin AUDIT_GET / AUDIT_SET works.
+        let audit_sock =
+            create_netlink_socket(Arc::clone(&ns), 3, NETLINK_AUDIT, 0).expect("audit sock");
+        let mut areq = NlMsgBuilder::new();
+        let s = areq.begin_msg(AUDIT_GET, NLM_F_REQUEST, 20, 0).unwrap();
+        areq.finish_msg(s).unwrap();
+        let areq_bytes = areq.into_vec();
+        handle_netlink_send(&audit_sock, areq_bytes.as_slice(), 100, false).expect("audit unpriv");
+        let unpriv_rep = audit_sock
+            .recv_with_commit(false, |b, _| Ok(b.to_vec()))
+            .expect("unpriv err");
+        assert_eq!(parse_nl_hdr(&unpriv_rep).unwrap().nlmsg_type, NLMSG_ERROR);
+
+        handle_netlink_send(&audit_sock, areq_bytes.as_slice(), 100, true).expect("audit admin");
+        let get_rep = audit_sock
+            .recv_with_commit(false, |b, _| Ok(b.to_vec()))
+            .expect("audit get rep");
+        assert_eq!(parse_nl_hdr(&get_rep).unwrap().nlmsg_type, AUDIT_GET);
+        assert!(get_rep.len() >= NLMSG_HDRLEN + AUDIT_STATUS_LEN);
+
+        // 3. NETLINK_KOBJECT_UEVENT + RTNLGRP_LINK multicast subscription on VLAN create/delete.
+        let uevent_sock = create_netlink_socket(Arc::clone(&ns), 2, NETLINK_KOBJECT_UEVENT, 0)
+            .expect("uevent sock");
+        uevent_sock.add_membership(1).expect("subscribe uevent");
+
+        let mon_sock =
+            create_netlink_socket(Arc::clone(&ns), 3, NETLINK_ROUTE, 0).expect("mon sock");
+        mon_sock
+            .add_membership(RTNLGRP_LINK as i32)
+            .expect("subscribe RTNLGRP_LINK");
+
+        let ctl_sock =
+            create_netlink_socket(Arc::clone(&ns), 3, NETLINK_ROUTE, 0).expect("ctl sock");
+        let (va, _vb) = net::veth::create_veth_pair(ns.id().0, "parent0", ns.id().0, "peer0")
+            .expect("veth pair");
+
+        // Create VLAN `parent0.50` via RTM_NEWLINK.
+        let mut vreq = NlMsgBuilder::new();
+        let s = vreq
+            .begin_msg(RTM_NEWLINK, NLM_F_REQUEST | NLM_F_CREATE | NLM_F_ACK, 30, 0)
+            .unwrap();
+        vreq.push_bytes(&[0u8; IFINFOMSG_LEN]).unwrap();
+        vreq.put_attr_strz(IFLA_IFNAME, "parent0.50").unwrap();
+        vreq.put_attr_u32(IFLA_LINK, va).unwrap();
+        let li = vreq.begin_nested(IFLA_LINKINFO).unwrap();
+        vreq.put_attr_strz(IFLA_INFO_KIND, "vlan").unwrap();
+        let ld = vreq.begin_nested(IFLA_INFO_DATA).unwrap();
+        vreq.put_attr(IFLA_VLAN_ID, &50u16.to_ne_bytes()).unwrap();
+        vreq.finish_nested(ld).unwrap();
+        vreq.finish_nested(li).unwrap();
+        vreq.finish_msg(s).unwrap();
+        handle_netlink_send(&ctl_sock, vreq.into_vec().as_slice(), 100, true).expect("vlan create");
+
+        // Monitor socket received RTNLGRP_LINK multicast with non-zero src_groups.
+        let (mcast_bytes, mcast_grp) = mon_sock
+            .recv_with_commit(false, |b, g| Ok((b.to_vec(), g)))
+            .expect("rtnl link mcast");
+        assert_eq!(mcast_grp, 1u32 << (RTNLGRP_LINK - 1));
+        assert_eq!(parse_nl_hdr(&mcast_bytes).unwrap().nlmsg_type, RTM_NEWLINK);
+
+        // Uevent socket received `ACTION=add` + `INTERFACE=parent0.50`.
+        let (uev_bytes, uev_grp) = uevent_sock
+            .recv_with_commit(false, |b, g| Ok((b.to_vec(), g)))
+            .expect("uevent add");
+        assert_eq!(uev_grp, UEVENT_MCAST_GROUP_BIT);
+        let uev_str = core::str::from_utf8(&uev_bytes).expect("utf8 uevent");
+        assert!(uev_str.contains("ACTION=add"));
+        assert!(uev_str.contains("INTERFACE=parent0.50"));
+
+        close_netlink_socket(genl_sock.id);
+        close_netlink_socket(audit_sock.id);
+        close_netlink_socket(uevent_sock.id);
+        close_netlink_socket(mon_sock.id);
+        close_netlink_socket(ctl_sock.id);
+        let _ = net::veth::delete_veth_link(ns.id().0, va);
     }
 }

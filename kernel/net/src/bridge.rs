@@ -268,6 +268,7 @@ pub fn create_bridge(ns_id: u64, name: &str) -> Result<u32, BridgeError> {
     let _admin = crate::VIRTUAL_IFACE_ADMIN_LOCK.lock();
     if crate::veth::veth_name_exists_in_ns(ns_id, name)
         || crate::tuntap::tuntap_name_exists_in_ns(ns_id, name)
+        || crate::vlan::vlan_name_exists_in_ns(ns_id, name)
     {
         return Err(BridgeError::NameExists);
     }
@@ -308,34 +309,37 @@ pub fn create_bridge(ns_id: u64, name: &str) -> Result<u32, BridgeError> {
 
 /// Delete a bridge in `ns_id`, detaching all enslaved ports and clearing its
 /// IPv4 addresses from the NAT local-IP cache.
-pub fn delete_bridge(ns_id: u64, ifindex: u32) -> Result<(), BridgeError> {
+pub fn delete_bridge(ns_id: u64, ifindex: u32) -> Result<crate::vlan::DrainedVlans, BridgeError> {
     let mut local_ips = [Ipv4Addr::UNSPECIFIED; MAX_BRIDGE_ADDRS];
     let mut local_ip_len = 0usize;
 
-    {
+    let cascade_vlans = {
         let _admin = crate::VIRTUAL_IFACE_ADMIN_LOCK.lock();
-        let mut reg = BRIDGE_REGISTRY.write();
-        match reg.bridges.get(&ifindex) {
-            Some(br) if br.net_ns_id == ns_id => {}
-            _ => return Err(BridgeError::NotFound),
-        }
-        let br = reg.bridges.remove(&ifindex).ok_or(BridgeError::NotFound)?;
-        for &port_ifindex in br.ports.as_slice() {
-            reg.port_master.remove(&port_ifindex);
-        }
-        for a in br.addrs.as_slice() {
-            if local_ip_len < local_ips.len() {
-                local_ips[local_ip_len] = a.addr;
-                local_ip_len += 1;
+        {
+            let mut reg = BRIDGE_REGISTRY.write();
+            match reg.bridges.get(&ifindex) {
+                Some(br) if br.net_ns_id == ns_id => {}
+                _ => return Err(BridgeError::NotFound),
+            }
+            let br = reg.bridges.remove(&ifindex).ok_or(BridgeError::NotFound)?;
+            for &port_ifindex in br.ports.as_slice() {
+                reg.port_master.remove(&port_ifindex);
+            }
+            for a in br.addrs.as_slice() {
+                if local_ip_len < local_ips.len() {
+                    local_ips[local_ip_len] = a.addr;
+                    local_ip_len += 1;
+                }
             }
         }
-    }
+        crate::vlan::delete_vlans_for_parent(ns_id, ifindex)
+    };
 
     crate::nat::nat_purge_ifindex(ns_id, ifindex);
     for &ip in &local_ips[..local_ip_len] {
         crate::nat::nat_purge_ip(ns_id, ip);
     }
-    Ok(())
+    Ok(cascade_vlans)
 }
 
 /// Enslave a member port (`veth` or `TAP`) to `bridge_ifindex` within `ns_id`.
@@ -776,7 +780,9 @@ pub fn bridge_forward_decision(
         });
     }
 
-    let max_frame_bytes = crate::ethernet::ETH_HEADER_LEN + br.mtu as usize;
+    // Allow +4B 802.1Q VLAN tag overhead over Ethernet header + bridge MTU (1518B for 1500B MTU).
+    let max_frame_bytes =
+        crate::ethernet::ETH_HEADER_LEN + crate::ethernet::ETH_VLAN_TAG_LEN + br.mtu as usize;
     if frame_bytes > max_frame_bytes {
         return Some(BridgeForwardPlan {
             bridge_ifindex,

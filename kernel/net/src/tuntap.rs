@@ -384,6 +384,7 @@ pub fn attach_or_create_tuntap(
             if validate_ifname(cand).is_ok()
                 && !crate::veth::veth_name_exists_in_ns(ns_id, cand)
                 && !crate::bridge::bridge_name_exists_in_ns(ns_id, cand)
+                && !crate::vlan::vlan_name_exists_in_ns(ns_id, cand)
                 && !TUNTAP_REGISTRY.read().has_name_in_ns(ns_id, cand)
             {
                 name_len = total_len;
@@ -416,6 +417,7 @@ pub fn attach_or_create_tuntap(
     // Check name collisions with veth/bridge first.
     if crate::veth::veth_name_exists_in_ns(ns_id, &resolved_name)
         || crate::bridge::bridge_name_exists_in_ns(ns_id, &resolved_name)
+        || crate::vlan::vlan_name_exists_in_ns(ns_id, &resolved_name)
     {
         return Err(TunTapError::NameExists);
     }
@@ -513,12 +515,13 @@ pub fn set_tuntap_persist(ns_id: u64, ifindex: u32, persist: bool) -> Result<(),
 }
 
 /// Detach the owning `/dev/net/tun` FD. If non-persistent, deletes the device
-/// and returns `(true, dev_id)` so callers can purge routes and bridge ports.
-pub fn detach_tuntap(ns_id: u64, ifindex: u32) -> (bool, Option<u64>) {
+/// and returns `(true, dev_id, cascade_vlans)` so callers can purge routes and bridge ports.
+pub fn detach_tuntap(ns_id: u64, ifindex: u32) -> (bool, Option<u64>, crate::vlan::DrainedVlans) {
     let mut local_ips = [Ipv4Addr::UNSPECIFIED; MAX_TUNTAP_ADDRS];
     let mut local_ip_len = 0usize;
     let mut deleted = false;
     let mut dev_id = None;
+    let mut cascade_vlans = crate::vlan::DrainedVlans::EMPTY;
 
     {
         let _admin = crate::VIRTUAL_IFACE_ADMIN_LOCK.lock();
@@ -552,6 +555,7 @@ pub fn detach_tuntap(ns_id: u64, ifindex: u32) -> (bool, Option<u64>) {
         }
         if deleted {
             crate::bridge::detach_bridge_port_in_ns(ns_id, ifindex);
+            cascade_vlans = crate::vlan::delete_vlans_for_parent(ns_id, ifindex);
         }
     }
 
@@ -564,7 +568,7 @@ pub fn detach_tuntap(ns_id: u64, ifindex: u32) -> (bool, Option<u64>) {
     if let Some(id) = dev_id {
         wake_tuntap_waiters(id);
     }
-    (deleted, dev_id)
+    (deleted, dev_id, cascade_vlans)
 }
 
 /// Enqueue a packet from the kernel network stack into a TUN/TAP device's RX
@@ -592,9 +596,19 @@ pub fn enqueue_kernel_to_tuntap(
         if (dev.admin_flags & IFF_UP) == 0 || !dev.attached {
             return Err(TunTapError::LinkDown);
         }
+        let vlan_overhead = if dev.mode == TunTapMode::Tap
+            && (ethertype == crate::ethernet::ETHERTYPE_VLAN
+                || (payload.len() >= crate::ethernet::ETH_HEADER_LEN
+                    && u16::from_be_bytes([payload[12], payload[13]])
+                        == crate::ethernet::ETHERTYPE_VLAN))
+        {
+            crate::ethernet::ETH_VLAN_TAG_LEN
+        } else {
+            0
+        };
         let max_payload = match dev.mode {
             TunTapMode::Tun => dev.mtu as usize,
-            TunTapMode::Tap => crate::ethernet::ETH_HEADER_LEN + dev.mtu as usize,
+            TunTapMode::Tap => crate::ethernet::ETH_HEADER_LEN + vlan_overhead + dev.mtu as usize,
         };
         if payload.len() > max_payload {
             return Err(TunTapError::InvalidPacket);
@@ -736,8 +750,9 @@ pub fn tuntap_has_rx(ns_id: u64, ifindex: u32) -> bool {
 pub fn prepare_tuntap_user_write(
     ns_id: u64,
     ifindex: u32,
-    raw_len: usize,
+    raw: &[u8],
 ) -> Result<(TunTapMode, bool, u32, EthAddr), TunTapError> {
+    let raw_len = raw.len();
     let reg = TUNTAP_REGISTRY.read();
     let dev = reg
         .devices
@@ -751,10 +766,19 @@ pub fn prepare_tuntap_user_write(
     if raw_len <= pi_len || raw_len > MAX_TUNTAP_PACKET_BYTES {
         return Err(TunTapError::InvalidPacket);
     }
-    let payload_len = raw_len - pi_len;
+    let payload = &raw[pi_len..];
+    let payload_len = payload.len();
+    let vlan_overhead = if dev.mode == TunTapMode::Tap
+        && payload_len >= crate::ethernet::ETH_HEADER_LEN
+        && u16::from_be_bytes([payload[12], payload[13]]) == crate::ethernet::ETHERTYPE_VLAN
+    {
+        crate::ethernet::ETH_VLAN_TAG_LEN
+    } else {
+        0
+    };
     let max_payload = match dev.mode {
         TunTapMode::Tun => dev.mtu as usize,
-        TunTapMode::Tap => crate::ethernet::ETH_HEADER_LEN + dev.mtu as usize,
+        TunTapMode::Tap => crate::ethernet::ETH_HEADER_LEN + vlan_overhead + dev.mtu as usize,
     };
     if payload_len > max_payload {
         return Err(TunTapError::InvalidPacket);
@@ -1028,7 +1052,7 @@ mod tests {
         assert!(!tuntap_has_rx(ns, info.ifindex));
 
         // Non-persistent detach deletes the interface.
-        let (deleted, _) = detach_tuntap(ns, info.ifindex);
+        let (deleted, _, _) = detach_tuntap(ns, info.ifindex);
         assert!(deleted);
         assert!(lookup_tuntap_by_index(ns, info.ifindex).is_err());
     }
