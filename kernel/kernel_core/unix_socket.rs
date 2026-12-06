@@ -2369,8 +2369,39 @@ pub fn send_unix_message(
 pub fn send_unix_stream_direct<F>(
     sender: &Arc<UnixSocketState>,
     len: usize,
+    sender_cred: UnixPeerCred,
+    timeout_ns: Option<u64>,
+    copy_in_fn: F,
+) -> Result<Option<usize>, SyscallError>
+where
+    F: FnMut(usize, &mut [u8]) -> Result<(), SyscallError>,
+{
+    send_unix_stream_direct_inner(sender, len, sender_cred, timeout_ns, true, copy_in_fn)
+}
+
+/// Non-yielding variant of [`send_unix_stream_direct`] for Tier-1 on-CPU callers
+/// that capture `cpu` before usercopy: falls back (`Ok(None)`) immediately on
+/// `tx_busy` contention instead of calling `cond_resched()`.
+#[inline(never)]
+pub fn send_unix_stream_direct_non_yielding<F>(
+    sender: &Arc<UnixSocketState>,
+    len: usize,
+    sender_cred: UnixPeerCred,
+    copy_in_fn: F,
+) -> Result<Option<usize>, SyscallError>
+where
+    F: FnMut(usize, &mut [u8]) -> Result<(), SyscallError>,
+{
+    send_unix_stream_direct_inner(sender, len, sender_cred, Some(0), false, copy_in_fn)
+}
+
+#[inline(never)]
+fn send_unix_stream_direct_inner<F>(
+    sender: &Arc<UnixSocketState>,
+    len: usize,
     _sender_cred: UnixPeerCred,
     timeout_ns: Option<u64>,
+    allow_yield: bool,
     mut copy_in_fn: F,
 ) -> Result<Option<usize>, SyscallError>
 where
@@ -2461,10 +2492,12 @@ where
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
             .is_err()
         {
-            // Non-blocking / Tier-1 on-CPU callers (`timeout_ns == Some(0)`)
-            // must fall back before yielding so they never migrate CPUs before
-            // an entry-CPU `copy_from_user_safe_on_cpu`.
-            if timeout_ns == Some(0) {
+            // Tier-1 on-CPU callers (`allow_yield == false`) must fall back
+            // before yielding so they never migrate CPUs before an entry-CPU
+            // `copy_from_user_safe_on_cpu`. Ordinary full-path callers keep
+            // retrying `tx_busy` so nonblocking sends still write available
+            // prefixes rather than failing via `send_unix_message`.
+            if !allow_yield {
                 return Ok(None);
             }
             if let Some(pid) = crate::process::current_pid() {
@@ -4075,11 +4108,11 @@ mod tests {
             Ok(9)
         );
         assert_eq!(sa.fionread_bytes(), Ok(9));
-        // Non-blocking `send_unix_stream_direct` (`timeout_ns == Some(0)`) must
-        // immediately return `Ok(None)` on `tx_busy` contention without yielding.
+        // Tier-1 `send_unix_stream_direct_non_yielding` must immediately return
+        // `Ok(None)` on `tx_busy` contention without yielding.
         let (fsa, fsb) =
             create_unix_socketpair(UnixSockType::Stream, ns, test_ctx(206), cred).expect("fast");
-        let init_sent = send_unix_stream_direct(&fsb, 4, cred, Some(0), |off, dst| {
+        let init_sent = send_unix_stream_direct_non_yielding(&fsb, 4, cred, |off, dst| {
             dst.copy_from_slice(&b"ping"[off..off + dst.len()]);
             Ok(())
         })
@@ -4087,7 +4120,7 @@ mod tests {
         assert_eq!(init_sent, Some(4));
         let stream_ring = fsa.ring.get().expect("stream ring allocated");
         stream_ring.tx.tx_busy.store(true, Ordering::SeqCst);
-        let busy_res = send_unix_stream_direct(&fsb, 4, cred, Some(0), |off, dst| {
+        let busy_res = send_unix_stream_direct_non_yielding(&fsb, 4, cred, |off, dst| {
             dst.copy_from_slice(&b"pong"[off..off + dst.len()]);
             Ok(())
         });

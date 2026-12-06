@@ -1500,11 +1500,10 @@ pub(super) fn sys_sendto_unix_fast_on_cpu(
     }
     let nonblock = (sock.file_status_flags() & 0o4000) != 0 || (flags & MSG_DONTWAIT) != 0;
     let res = match sock.ty {
-        UnixSockType::Stream => unix_socket::send_unix_stream_direct(
+        UnixSockType::Stream => unix_socket::send_unix_stream_direct_non_yielding(
             &sock,
             len,
             UnixPeerCred::default(),
-            Some(0),
             |off, dst| {
                 let src = unsafe { buf.add(off) };
                 crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, dst, src)
