@@ -155,6 +155,113 @@ pub const fn as_pt_lock_shard(root_phys: u64) -> usize {
     ((folded >> (32 - AS_PT_LOCK_SHARD_BITS)) as usize) & (AS_PT_LOCK_SHARDS - 1)
 }
 
+/// OS-available PTE bit marking a present `userfaultfd` write-protected page.
+/// Uses bit 52 (distinct from `BIT_9` CoW and `BIT_10` CoW-RO).
+pub const PTE_UFFD_WP: PageTableFlags = PageTableFlags::BIT_52;
+
+/// Non-present Swap PTE signature bit (bit 11, with `PRESENT=0` and `USER=0`).
+///
+/// Layout of a 64-bit Swap PTE:
+/// - Bit 0 (`PRESENT`): `0`
+/// - Bit 2 (`USER_ACCESSIBLE`): `0` (distinguishes from non-present `PROT_NONE` frames)
+/// - Bit 11 (`PTE_SWAP_SIGNATURE`): `1`
+/// - Bits `[15:12]`: `swap_type` (`0..16`)
+/// - Bits `[47:16]`: `swap_slot` (`1..u32::MAX`)
+/// - Bit 48: saved `PROT_WRITE`
+/// - Bit 49: saved `PROT_EXEC`
+/// - Bit 50: saved `PROT_READ`
+pub const PTE_SWAP_SIGNATURE: u64 = 1 << 11;
+pub const PTE_SWAP_PROT_WRITE: u64 = 1 << 48;
+pub const PTE_SWAP_PROT_EXEC: u64 = 1 << 49;
+pub const PTE_SWAP_PROT_READ: u64 = 1 << 50;
+const PTE_SWAP_PRESENT_BIT: u64 = 1 << 0;
+const PTE_SWAP_USER_BIT: u64 = 1 << 2;
+
+/// Returns `true` if a raw 64-bit leaf PTE encodes a swapped-out page entry.
+#[inline]
+pub const fn is_swap_pte(raw: u64) -> bool {
+    (raw & (PTE_SWAP_PRESENT_BIT | PTE_SWAP_USER_BIT | PTE_SWAP_SIGNATURE)) == PTE_SWAP_SIGNATURE
+}
+
+/// Encode `(swap_type, swap_slot, prot_r, prot_w, prot_x)` into a raw Swap PTE.
+///
+/// `swap_type` must be `< 16` and `swap_slot` must be `>= 1`.
+#[inline]
+pub const fn encode_swap_pte(
+    swap_type: u8,
+    swap_slot: u32,
+    prot_r: bool,
+    prot_w: bool,
+    prot_x: bool,
+) -> u64 {
+    let mut raw =
+        PTE_SWAP_SIGNATURE | (((swap_type as u64) & 0xf) << 12) | ((swap_slot as u64) << 16);
+    if prot_w {
+        raw |= PTE_SWAP_PROT_WRITE;
+    }
+    if prot_x {
+        raw |= PTE_SWAP_PROT_EXEC;
+    }
+    if prot_r {
+        raw |= PTE_SWAP_PROT_READ;
+    }
+    raw
+}
+
+/// Decode a raw Swap PTE into `(swap_type, swap_slot, prot_r, prot_w, prot_x)`.
+#[inline]
+pub const fn decode_swap_pte(raw: u64) -> Option<(u8, u32, bool, bool, bool)> {
+    if !is_swap_pte(raw) {
+        return None;
+    }
+    let swap_type = ((raw >> 12) & 0xf) as u8;
+    let swap_slot = ((raw >> 16) & 0xffff_ffff) as u32;
+    if swap_slot == 0 {
+        return None;
+    }
+    let prot_w = (raw & PTE_SWAP_PROT_WRITE) != 0;
+    let prot_x = (raw & PTE_SWAP_PROT_EXEC) != 0;
+    let prot_r = (raw & PTE_SWAP_PROT_READ) != 0;
+    Some((swap_type, swap_slot, prot_r, prot_w, prot_x))
+}
+
+/// Update the saved protection bits on an existing raw Swap PTE.
+#[inline]
+pub const fn update_swap_pte_prot(raw: u64, prot_r: bool, prot_w: bool, prot_x: bool) -> u64 {
+    let mut cleared = raw & !(PTE_SWAP_PROT_READ | PTE_SWAP_PROT_WRITE | PTE_SWAP_PROT_EXEC);
+    if prot_r {
+        cleared |= PTE_SWAP_PROT_READ;
+    }
+    if prot_w {
+        cleared |= PTE_SWAP_PROT_WRITE;
+    }
+    if prot_x {
+        cleared |= PTE_SWAP_PROT_EXEC;
+    }
+    cleared
+}
+
+static SWAP_PTE_DROP_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Register the kernel-core hook invoked whenever a Swap PTE is cleared during
+/// `munmap`, `madvise(MADV_DONTNEED)`, or `mprotect(PROT_NONE)`.
+///
+/// The registered callback MUST be a leaf operation (never acquiring page-table,
+/// process, or VFS locks and never allocating).
+pub fn register_swap_pte_drop_hook(hook: fn(u64)) {
+    SWAP_PTE_DROP_HOOK.store(hook as usize, Ordering::Release);
+}
+
+/// Notify the swap subsystem that a Swap PTE was cleared from a leaf page table.
+#[inline]
+pub fn notify_swap_pte_freed(raw: u64) {
+    let fp = SWAP_PTE_DROP_HOOK.load(Ordering::Acquire);
+    if fp != 0 {
+        let hook: fn(u64) = unsafe { core::mem::transmute(fp) };
+        hook(raw);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PtLockKind {
     UserAs,
@@ -2791,14 +2898,21 @@ impl PageTableManager {
                                 ));
                                 on_frame(page, frame);
                             } else {
-                                let phys = pte.addr();
-                                if phys.as_u64() != 0 {
-                                    let frame = PhysFrame::containing_address(phys);
+                                let raw_pte =
+                                    unsafe { *(pte as *const PageTableEntry as *const u64) };
+                                if is_swap_pte(raw_pte) {
                                     pte.set_unused();
-                                    let page = Page::containing_address(VirtAddr::new(
-                                        cur_v + (offset as u64) * 4096,
-                                    ));
-                                    on_frame(page, frame);
+                                    notify_swap_pte_freed(raw_pte);
+                                } else {
+                                    let phys = pte.addr();
+                                    if phys.as_u64() != 0 {
+                                        let frame = PhysFrame::containing_address(phys);
+                                        pte.set_unused();
+                                        let page = Page::containing_address(VirtAddr::new(
+                                            cur_v + (offset as u64) * 4096,
+                                        ));
+                                        on_frame(page, frame);
+                                    }
                                 }
                             }
                         }
@@ -2807,6 +2921,264 @@ impl PageTableManager {
             }
 
             cur_v = pt_end;
+        }
+    }
+
+    /// Read the raw 64-bit leaf PTE for a user-half virtual address, including
+    /// non-present entries such as Swap PTEs. Returns `None` if an intermediate
+    /// table is absent or maps a 2 MiB / 1 GiB huge page.
+    pub fn read_raw_user_pte(&self, addr: VirtAddr) -> Option<u64> {
+        let addr_u = addr.as_u64();
+        if addr_u >= USER_HALF_END {
+            return None;
+        }
+        let phys_offset = self.mapper.phys_offset().as_u64();
+        let pml4 = self.mapper.level_4_table();
+        let pml4e = &pml4[addr.p4_index()];
+        if !pml4e
+            .flags()
+            .contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+            || !page_table_frame_address_valid(pml4e.addr().as_u64())
+        {
+            return None;
+        }
+        let pdpt =
+            unsafe { &*(phys_offset.wrapping_add(pml4e.addr().as_u64()) as *const PageTable) };
+        let pdpte = &pdpt[addr.p3_index()];
+        let f3 = pdpte.flags();
+        if !f3.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+            || f3.contains(PageTableFlags::HUGE_PAGE)
+            || !page_table_frame_address_valid(pdpte.addr().as_u64())
+        {
+            return None;
+        }
+        let pd = unsafe { &*(phys_offset.wrapping_add(pdpte.addr().as_u64()) as *const PageTable) };
+        let pde = &pd[addr.p2_index()];
+        let f2 = pde.flags();
+        if !f2.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+            || f2.contains(PageTableFlags::HUGE_PAGE)
+            || !page_table_frame_address_valid(pde.addr().as_u64())
+        {
+            return None;
+        }
+        let pt = unsafe { &*(phys_offset.wrapping_add(pde.addr().as_u64()) as *const PageTable) };
+        let pte = &pt[addr.p1_index()];
+        Some(unsafe { *(pte as *const PageTableEntry as *const u64) })
+    }
+
+    /// Overwrite an existing user-half 4 KiB leaf PTE with a raw 64-bit value
+    /// (for example installing or updating a Swap PTE). Does not allocate tables
+    /// or flush TLBs.
+    pub unsafe fn write_raw_user_pte_no_flush(
+        &mut self,
+        addr: VirtAddr,
+        raw: u64,
+    ) -> Result<(), MapError> {
+        let addr_u = addr.as_u64();
+        if (addr_u & 0xfff) != 0 || addr_u >= USER_HALF_END {
+            return Err(MapError::KernelOwned);
+        }
+        let page = Page::<Size4KiB>::containing_address(addr);
+        self.assert_domain_allows_mutation(page);
+        if self.lower_half_kernel_owned(page) {
+            return Err(MapError::KernelOwned);
+        }
+        let phys_offset = self.mapper.phys_offset().as_u64();
+        let pml4 = self.mapper.level_4_table_mut();
+        let pml4e = &pml4[addr.p4_index()];
+        if !pml4e
+            .flags()
+            .contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+            || !page_table_frame_address_valid(pml4e.addr().as_u64())
+        {
+            return Err(MapError::FrameAllocationFailed);
+        }
+        let pdpt = &*(phys_offset.wrapping_add(pml4e.addr().as_u64()) as *const PageTable);
+        let pdpte = &pdpt[addr.p3_index()];
+        let f3 = pdpte.flags();
+        if !f3.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+            || f3.contains(PageTableFlags::HUGE_PAGE)
+            || !page_table_frame_address_valid(pdpte.addr().as_u64())
+        {
+            return Err(MapError::FrameAllocationFailed);
+        }
+        let pd = &*(phys_offset.wrapping_add(pdpte.addr().as_u64()) as *const PageTable);
+        let pde = &pd[addr.p2_index()];
+        let f2 = pde.flags();
+        if !f2.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+            || f2.contains(PageTableFlags::HUGE_PAGE)
+            || !page_table_frame_address_valid(pde.addr().as_u64())
+        {
+            return Err(MapError::FrameAllocationFailed);
+        }
+        let pt = &mut *(phys_offset.wrapping_add(pde.addr().as_u64()) as *mut PageTable);
+        let pte_slot = (&mut pt[addr.p1_index()] as *mut PageTableEntry).cast::<u64>();
+        core::ptr::write_volatile(pte_slot, raw);
+        Ok(())
+    }
+
+    /// Write a raw 64-bit non-present leaf PTE (such as a relocated Swap PTE
+    /// during `mremap`), allocating missing intermediate user page-table levels
+    /// from `frame_allocator` as needed.
+    pub unsafe fn write_raw_user_pte_alloc_no_flush<A>(
+        &mut self,
+        addr: VirtAddr,
+        raw: u64,
+        frame_allocator: &mut A,
+    ) -> Result<(), MapError>
+    where
+        A: FrameAllocator<Size4KiB>,
+    {
+        let addr_u = addr.as_u64();
+        if (addr_u & 0xfff) != 0 || addr_u >= USER_HALF_END {
+            return Err(MapError::KernelOwned);
+        }
+        let page = Page::<Size4KiB>::containing_address(addr);
+        self.assert_domain_allows_mutation(page);
+        if self.lower_half_kernel_owned(page) {
+            return Err(MapError::KernelOwned);
+        }
+        let phys_offset = self.mapper.phys_offset().as_u64();
+        let parent_flags =
+            PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE;
+
+        let p4_idx = addr.p4_index();
+        let p3_idx = addr.p3_index();
+        let p2_idx = addr.p2_index();
+        let p1_idx = addr.p1_index();
+
+        let pml4 = self.mapper.level_4_table_mut();
+        if pml4[p4_idx].is_unused() {
+            let f = frame_allocator
+                .allocate_frame()
+                .ok_or(MapError::FrameAllocationFailed)?;
+            if !page_table_frame_address_valid(f.start_address().as_u64()) {
+                return Err(MapError::FrameAllocationFailed);
+            }
+            core::ptr::write_bytes(
+                phys_offset.wrapping_add(f.start_address().as_u64()) as *mut u8,
+                0,
+                4096,
+            );
+            core::sync::atomic::compiler_fence(Ordering::Release);
+            pml4[p4_idx].set_frame(f, parent_flags);
+        } else if !pml4[p4_idx]
+            .flags()
+            .contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+            || !page_table_frame_address_valid(pml4[p4_idx].addr().as_u64())
+        {
+            return Err(MapError::KernelOwned);
+        }
+        let pdpt = &mut *(phys_offset.wrapping_add(pml4[p4_idx].addr().as_u64()) as *mut PageTable);
+        if pdpt[p3_idx].is_unused() {
+            let f = frame_allocator
+                .allocate_frame()
+                .ok_or(MapError::FrameAllocationFailed)?;
+            if !page_table_frame_address_valid(f.start_address().as_u64()) {
+                return Err(MapError::FrameAllocationFailed);
+            }
+            core::ptr::write_bytes(
+                phys_offset.wrapping_add(f.start_address().as_u64()) as *mut u8,
+                0,
+                4096,
+            );
+            core::sync::atomic::compiler_fence(Ordering::Release);
+            pdpt[p3_idx].set_frame(f, parent_flags);
+        } else if pdpt[p3_idx].flags().contains(PageTableFlags::HUGE_PAGE)
+            || !pdpt[p3_idx]
+                .flags()
+                .contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+            || !page_table_frame_address_valid(pdpt[p3_idx].addr().as_u64())
+        {
+            return Err(MapError::ParentEntryHugePage);
+        }
+        let pd = &mut *(phys_offset.wrapping_add(pdpt[p3_idx].addr().as_u64()) as *mut PageTable);
+        if pd[p2_idx].is_unused() {
+            let f = frame_allocator
+                .allocate_frame()
+                .ok_or(MapError::FrameAllocationFailed)?;
+            if !page_table_frame_address_valid(f.start_address().as_u64()) {
+                return Err(MapError::FrameAllocationFailed);
+            }
+            core::ptr::write_bytes(
+                phys_offset.wrapping_add(f.start_address().as_u64()) as *mut u8,
+                0,
+                4096,
+            );
+            core::sync::atomic::compiler_fence(Ordering::Release);
+            pd[p2_idx].set_frame(f, parent_flags);
+        } else if pd[p2_idx].flags().contains(PageTableFlags::HUGE_PAGE)
+            || !pd[p2_idx]
+                .flags()
+                .contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+            || !page_table_frame_address_valid(pd[p2_idx].addr().as_u64())
+        {
+            return Err(MapError::ParentEntryHugePage);
+        }
+        let pt = &mut *(phys_offset.wrapping_add(pd[p2_idx].addr().as_u64()) as *mut PageTable);
+        let pte_slot = (&mut pt[p1_idx] as *mut PageTableEntry).cast::<u64>();
+        core::ptr::write_volatile(pte_slot, raw);
+        Ok(())
+    }
+
+    /// Scan user-half page tables for Swap PTEs belonging to `swap_type`,
+    /// invoking `visitor(va, raw_pte)` until `visitor` returns `false` or the
+    /// scan completes.
+    pub fn scan_user_swap_ptes<F>(&self, swap_type: u8, mut visitor: F)
+    where
+        F: FnMut(usize, u64) -> bool,
+    {
+        #[inline]
+        fn user_parent(flags: PageTableFlags) -> bool {
+            flags.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+        }
+        let phys_offset = self.mapper.phys_offset().as_u64();
+        let pml4 = self.mapper.level_4_table();
+        for p4 in 0..256usize {
+            let pml4e = &pml4[p4];
+            if !user_parent(pml4e.flags()) || !page_table_frame_address_valid(pml4e.addr().as_u64())
+            {
+                continue;
+            }
+            let pdpt =
+                unsafe { &*(phys_offset.wrapping_add(pml4e.addr().as_u64()) as *const PageTable) };
+            for p3 in 0..512usize {
+                let pdpte = &pdpt[p3];
+                let f3 = pdpte.flags();
+                if !user_parent(f3)
+                    || f3.contains(PageTableFlags::HUGE_PAGE)
+                    || !page_table_frame_address_valid(pdpte.addr().as_u64())
+                {
+                    continue;
+                }
+                let pd = unsafe {
+                    &*(phys_offset.wrapping_add(pdpte.addr().as_u64()) as *const PageTable)
+                };
+                for p2 in 0..512usize {
+                    let pde = &pd[p2];
+                    let f2 = pde.flags();
+                    if !user_parent(f2)
+                        || f2.contains(PageTableFlags::HUGE_PAGE)
+                        || !page_table_frame_address_valid(pde.addr().as_u64())
+                    {
+                        continue;
+                    }
+                    let pt = unsafe {
+                        &*(phys_offset.wrapping_add(pde.addr().as_u64()) as *const PageTable)
+                    };
+                    let raw_pt = unsafe { &*(pt as *const PageTable).cast::<[u64; 512]>() };
+                    let base_va = (p4 << 39) | (p3 << 30) | (p2 << 21);
+                    for (p1, &raw) in raw_pt.iter().enumerate() {
+                        if is_swap_pte(raw) {
+                            if let Some((st, _, _, _, _)) = decode_swap_pte(raw) {
+                                if st == swap_type && !visitor(base_va | (p1 << 12), raw) {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -3271,14 +3643,21 @@ impl PageTableManager {
                                 ));
                                 on_frame(page, frame);
                             } else {
-                                let phys = pte.addr();
-                                if phys.as_u64() != 0 {
-                                    let frame = PhysFrame::containing_address(phys);
+                                let raw_pte =
+                                    unsafe { *(pte as *const PageTableEntry as *const u64) };
+                                if is_swap_pte(raw_pte) {
                                     pte.set_unused();
-                                    let page = Page::containing_address(VirtAddr::new(
-                                        cur_v + (offset as u64) * 4096,
-                                    ));
-                                    on_frame(page, frame);
+                                    notify_swap_pte_freed(raw_pte);
+                                } else {
+                                    let phys = pte.addr();
+                                    if phys.as_u64() != 0 {
+                                        let frame = PhysFrame::containing_address(phys);
+                                        pte.set_unused();
+                                        let page = Page::containing_address(VirtAddr::new(
+                                            cur_v + (offset as u64) * 4096,
+                                        ));
+                                        on_frame(page, frame);
+                                    }
                                 }
                             }
                         }
@@ -3419,8 +3798,17 @@ impl PageTableManager {
         // Read leaf PTE
         let pte = &mut pt[pt_idx];
 
-        // Only interested in non-present entries with a non-zero physical address.
+        // Only interested in non-present entries.
         if pte.flags().contains(PageTableFlags::PRESENT) {
+            return None;
+        }
+
+        let raw = unsafe { *(pte as *const PageTableEntry as *const u64) };
+        if is_swap_pte(raw) {
+            // Never return encoded Swap PTE bits as a physical frame; clear and
+            // release the swap slot through the registered drop hook.
+            pte.set_unused();
+            notify_swap_pte_freed(raw);
             return None;
         }
 
@@ -3730,13 +4118,20 @@ impl PageTableManager {
                 Some(frame)
             }
         } else {
-            let phys = pte.addr();
-            if phys.as_u64() != 0 {
-                let frame = PhysFrame::containing_address(phys);
+            let raw_pte = *(pte as *const PageTableEntry as *const u64);
+            if is_swap_pte(raw_pte) {
                 pte.set_unused();
-                Some(frame)
-            } else {
+                notify_swap_pte_freed(raw_pte);
                 None
+            } else {
+                let phys = pte.addr();
+                if phys.as_u64() != 0 {
+                    let frame = PhysFrame::containing_address(phys);
+                    pte.set_unused();
+                    Some(frame)
+                } else {
+                    None
+                }
             }
         };
 
@@ -3822,13 +4217,20 @@ impl PageTableManager {
                 Some(frame)
             }
         } else {
-            let phys = pte.addr();
-            if phys.as_u64() != 0 {
-                let frame = PhysFrame::containing_address(phys);
+            let raw_pte = *(pte as *const PageTableEntry as *const u64);
+            if is_swap_pte(raw_pte) {
                 pte.set_unused();
-                Some(frame)
-            } else {
+                notify_swap_pte_freed(raw_pte);
                 None
+            } else {
+                let phys = pte.addr();
+                if phys.as_u64() != 0 {
+                    let frame = PhysFrame::containing_address(phys);
+                    pte.set_unused();
+                    Some(frame)
+                } else {
+                    None
+                }
             }
         }
     }
@@ -6074,6 +6476,35 @@ impl KernelJitExecRegion {
 }
 
 #[cfg(target_os = "none")]
+unsafe fn split_1g_entry(
+    pdpte: &mut PageTableEntry,
+    frame_allocator: &mut impl FrameAllocator<Size4KiB>,
+) -> Result<(), MapError> {
+    let old_flags = pdpte.flags();
+    if !old_flags.contains(PageTableFlags::PRESENT | PageTableFlags::HUGE_PAGE) {
+        return Ok(());
+    }
+    let base_phys = pdpte.addr().as_u64() & !0x3fff_ffffu64;
+    let pd_frame = frame_allocator
+        .allocate_frame()
+        .ok_or(MapError::FrameAllocationFailed)?;
+    let pd_virt = get_phys_offset() + pd_frame.start_address().as_u64();
+    let pd = &mut *pd_virt.as_mut_ptr::<PageTable>();
+    pd.zero();
+
+    let pde_flags = (old_flags & !(PageTableFlags::DIRTY | PageTableFlags::ACCESSED))
+        | PageTableFlags::HUGE_PAGE;
+    for i in 0..512u64 {
+        pd[i as usize].set_addr(PhysAddr::new(base_phys + i * 0x20_0000), pde_flags);
+    }
+    core::sync::atomic::compiler_fence(Ordering::Release);
+
+    let parent_flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE;
+    pdpte.set_addr(pd_frame.start_address(), parent_flags);
+    Ok(())
+}
+
+#[cfg(target_os = "none")]
 unsafe fn ensure_pte_level_on_root(
     root_phys: u64,
     page: Page<Size4KiB>,
@@ -6090,7 +6521,8 @@ unsafe fn ensure_pte_level_on_root(
     let pdpt = &mut *(phys_offset + pml4e.addr().as_u64()).as_mut_ptr::<PageTable>();
     let pdpte = &mut pdpt[page.p3_index()];
     if pdpte.flags().contains(PageTableFlags::HUGE_PAGE) {
-        return Err(MapError::ParentEntryHugePage);
+        split_1g_entry(pdpte, frame_allocator)?;
+        crate::tlb_shootdown::flush_all_address_spaces();
     }
     if pdpte.is_unused() {
         let pd_frame = frame_allocator
@@ -6194,6 +6626,208 @@ unsafe fn is_va_mapped_writable_on_root(root_phys: u64, va: VirtAddr) -> bool {
     let pte = &pt[va.p1_index()];
     pte.flags()
         .contains(PageTableFlags::PRESENT | PageTableFlags::WRITABLE)
+}
+
+#[cfg(target_os = "none")]
+unsafe fn is_va_mapped_present_on_root(root_phys: u64, va: VirtAddr) -> bool {
+    let phys_offset = get_phys_offset();
+    let pml4 = table_at(root_phys);
+    let pml4e = &pml4[va.p4_index()];
+    if !pml4e.flags().contains(PageTableFlags::PRESENT) {
+        return false;
+    }
+    let pdpt = &*(phys_offset + pml4e.addr().as_u64()).as_ptr::<PageTable>();
+    let pdpte = &pdpt[va.p3_index()];
+    if !pdpte.flags().contains(PageTableFlags::PRESENT) {
+        return false;
+    }
+    if pdpte.flags().contains(PageTableFlags::HUGE_PAGE) {
+        return true;
+    }
+    let pd = &*(phys_offset + pdpte.addr().as_u64()).as_ptr::<PageTable>();
+    let pde = &pd[va.p2_index()];
+    if !pde.flags().contains(PageTableFlags::PRESENT) {
+        return false;
+    }
+    if pde.flags().contains(PageTableFlags::HUGE_PAGE) {
+        return true;
+    }
+    let pt = &*(phys_offset + pde.addr().as_u64()).as_ptr::<PageTable>();
+    let pte = &pt[va.p1_index()];
+    pte.flags().contains(PageTableFlags::PRESENT)
+}
+
+/// Alias bitmask returned by [`unmap_direct_map_page`] for symmetric teardown in
+/// [`remap_direct_map_page`].
+pub const SECRET_ALIAS_LOW: u8 = 1 << 0;
+pub const SECRET_ALIAS_BOOT_ID: u8 = 1 << 1;
+
+/// Unmap a single 4 KiB physical page from the kernel direct map, the `< 1 GiB`
+/// `KERNEL_VIRT_BASE` linear alias if present, and the `< 4 GiB` `boot_pml4[0]`
+/// read-only identity map if present, splitting any 1 GiB / 2 MiB huge pages as
+/// needed and broadcasting a global TLB shootdown.
+///
+/// Used by `memfd_secret(447)` so secret user pages cannot be accessed via any
+/// kernel linear alias. Returns `Ok(alias_mask)` for symmetric remap on teardown.
+pub fn unmap_direct_map_page(phys: PhysAddr) -> Result<u8, MapError> {
+    let phys_u64 = phys.as_u64();
+    if (phys_u64 & 0xfff) != 0 {
+        return Err(MapError::InvalidRange);
+    }
+
+    #[cfg(not(target_os = "none"))]
+    {
+        Ok(0)
+    }
+
+    #[cfg(target_os = "none")]
+    {
+        const BOOT_ID_LIMIT: u64 = 4 * 1024 * 1024 * 1024;
+        let dm_limit = direct_map_limit();
+        if phys_u64 >= dm_limit {
+            return Err(MapError::InvalidRange);
+        }
+        let alias_mask = unsafe {
+            let mut mask = 0u8;
+            {
+                let _pt_guard = lock_kernel_pt();
+                let root_phys = edit_root(kpti_root_pair());
+                let mut frame_alloc = crate::memory::FrameAllocator::new();
+
+                let direct_va = phys_to_virt(phys);
+                ensure_pte_level_on_root(
+                    root_phys,
+                    Page::<Size4KiB>::containing_address(direct_va),
+                    &mut frame_alloc,
+                )?;
+
+                let mut unmapped_low = false;
+                if phys_u64 < DEFAULT_DIRECT_MAP_LIMIT {
+                    let low_alias_va = VirtAddr::new(KERNEL_VIRT_BASE + phys_u64);
+                    if is_va_mapped_present_on_root(root_phys, low_alias_va) {
+                        ensure_pte_level_on_root(
+                            root_phys,
+                            Page::<Size4KiB>::containing_address(low_alias_va),
+                            &mut frame_alloc,
+                        )?;
+                        unmapped_low = true;
+                    }
+                }
+
+                let boot_root = BOOT_ROOT_PHYS.load(Ordering::Acquire);
+                let mut unmapped_boot_id = false;
+                if boot_root != 0 && phys_u64 < BOOT_ID_LIMIT {
+                    let id_va = VirtAddr::new(phys_u64);
+                    if is_va_mapped_present_on_root(boot_root, id_va) {
+                        ensure_pte_level_on_root(
+                            boot_root,
+                            Page::<Size4KiB>::containing_address(id_va),
+                            &mut frame_alloc,
+                        )?;
+                        unmapped_boot_id = true;
+                    }
+                }
+
+                let rw_nx =
+                    PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
+                let direct_pte = pte_entry_mut_4k_on_root(root_phys, direct_va)?;
+                direct_pte.set_unused();
+                if unmapped_low {
+                    let low_alias_va = VirtAddr::new(KERNEL_VIRT_BASE + phys_u64);
+                    match pte_entry_mut_4k_on_root(root_phys, low_alias_va) {
+                        Ok(low_pte) => {
+                            low_pte.set_unused();
+                            mask |= SECRET_ALIAS_LOW;
+                        }
+                        Err(e) => {
+                            if let Ok(pte) = pte_entry_mut_4k_on_root(root_phys, direct_va) {
+                                pte.set_addr(phys, rw_nx);
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+                if unmapped_boot_id {
+                    let id_va = VirtAddr::new(phys_u64);
+                    if let Ok(id_pte) = pte_entry_mut_4k_on_root(boot_root, id_va) {
+                        id_pte.set_unused();
+                        mask |= SECRET_ALIAS_BOOT_ID;
+                    }
+                }
+            }
+            // Drop KERNEL_PT_LOCK before broadcasting the global TLB shootdown.
+            crate::tlb_shootdown::flush_all_address_spaces();
+            mask
+        };
+        Ok(alias_mask)
+    }
+}
+
+/// Restore a previously direct-map-unmapped 4 KiB physical page (`memfd_secret`
+/// teardown) back to `PRESENT | WRITABLE | NO_EXECUTE` on the direct map (plus
+/// any aliases recorded in `alias_mask`) and flush TLBs across all CPUs.
+pub fn remap_direct_map_page(phys: PhysAddr, alias_mask: u8) -> Result<(), MapError> {
+    let phys_u64 = phys.as_u64();
+    if (phys_u64 & 0xfff) != 0 {
+        return Err(MapError::InvalidRange);
+    }
+
+    #[cfg(not(target_os = "none"))]
+    {
+        let _ = alias_mask;
+        Ok(())
+    }
+
+    #[cfg(target_os = "none")]
+    {
+        unsafe {
+            {
+                let _pt_guard = lock_kernel_pt();
+                let root_phys = edit_root(kpti_root_pair());
+                let rw_nx =
+                    PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
+                let direct_va = phys_to_virt(phys);
+                let direct_pte = pte_entry_mut_4k_on_root(root_phys, direct_va)?;
+                direct_pte.set_addr(phys, rw_nx);
+                if (alias_mask & SECRET_ALIAS_LOW) != 0 {
+                    let low_alias_va = VirtAddr::new(KERNEL_VIRT_BASE + phys_u64);
+                    let low_pte = pte_entry_mut_4k_on_root(root_phys, low_alias_va)?;
+                    low_pte.set_addr(phys, rw_nx);
+                }
+                if (alias_mask & SECRET_ALIAS_BOOT_ID) != 0 {
+                    let boot_root = BOOT_ROOT_PHYS.load(Ordering::Acquire);
+                    if boot_root != 0 {
+                        let ro_nx = PageTableFlags::PRESENT | PageTableFlags::NO_EXECUTE;
+                        if let Ok(id_pte) =
+                            pte_entry_mut_4k_on_root(boot_root, VirtAddr::new(phys_u64))
+                        {
+                            id_pte.set_addr(phys, ro_nx);
+                        }
+                    }
+                }
+            }
+            crate::tlb_shootdown::flush_all_address_spaces();
+        }
+        Ok(())
+    }
+}
+
+/// Check whether `phys` is currently mapped `PRESENT` in the kernel direct map.
+pub fn is_direct_map_page_present(phys: PhysAddr) -> bool {
+    #[cfg(not(target_os = "none"))]
+    {
+        let _ = phys;
+        true
+    }
+
+    #[cfg(target_os = "none")]
+    {
+        unsafe {
+            let _pt_guard = lock_kernel_pt();
+            let root_phys = edit_root(kpti_root_pair());
+            is_va_mapped_present_on_root(root_phys, phys_to_virt(phys))
+        }
+    }
 }
 
 /// Allocate W^X-sealed executable kernel pages in `BPF_JIT_REGION`, copy `code`

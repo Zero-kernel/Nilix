@@ -2705,6 +2705,19 @@ pub struct MmState {
     /// Shared across `CLONE_VM` threads, NOT inherited across `fork()`, torn down on `execve()`/exit.
     pub aio_contexts: mm::AdmittedVec<(u64, Arc<crate::syscall::AioContext>)>,
 
+    /// Registered `userfaultfd(323)` address ranges `[start, end)`.
+    /// Shared across `CLONE_VM` threads, NOT inherited across `fork()`, cleared on `execve()`/`exit()`/`munmap()`.
+    pub uffd_ranges: mm::AdmittedVec<crate::userfaultfd::MmUffdRange>,
+
+    /// Monotonic generation incremented on every in-place `execve()` so descriptors
+    /// bound to the pre-`execve` image (e.g. `userfaultfd(323)`) cannot access the
+    /// post-`execve` address space (including setuid binaries).
+    pub mm_exec_gen: u64,
+
+    /// Serializes `MADV_PAGEOUT` (`swap_out_user_range`) on this address space so
+    /// concurrent swap-out callers cannot clear the hardware `DIRTY` bit mid-flight.
+    pub swap_out_in_progress: bool,
+
     /// Immutable page-aligned `[start, end)` spans of loaded ELF `PT_LOAD`
     /// segments (main executable + optional `PT_INTERP` dynamic linker), shared
     /// via `Arc` across `fork()` so RELRO `mprotect` visibility requires zero
@@ -2968,6 +2981,109 @@ pub const HUGE_POLICY_THP: u8 = 2;
 pub const HUGE_POLICY_NOHUGE: u8 = 3;
 
 impl MmState {
+    /// Return `true` if `page_base` belongs to a direct-map-unmapped
+    /// `memfd_secret(447)` region (must never be read/written via `phys_to_virt`
+    /// by `ptrace`, `process_vm_readv`/`writev`, or coredump).
+    #[inline]
+    pub fn is_secret_page(&self, page_base: usize) -> bool {
+        if self.shared_regions.is_empty() {
+            return false;
+        }
+        self.shared_regions
+            .range(..=page_base)
+            .next_back()
+            .is_some_and(|(&base, region)| {
+                region.is_secret()
+                    && page_base < base.saturating_add(region.page_count.saturating_mul(0x1000))
+            })
+    }
+
+    /// Look up the registered `UserfaultfdState` handling `page_base` for `mode_bit`
+    /// (`UFFDIO_REGISTER_MODE_MISSING` or `UFFDIO_REGISTER_MODE_WP`).
+    #[inline]
+    pub fn lookup_uffd_for_fault(
+        &self,
+        page_base: usize,
+        mode_bit: u64,
+    ) -> Option<Arc<crate::userfaultfd::UserfaultfdState>> {
+        if self.uffd_ranges.is_empty() {
+            return None;
+        }
+        for r in self.uffd_ranges.as_slice() {
+            if page_base >= r.start
+                && page_base < r.end
+                && (r.mode & mode_bit) != 0
+                && !r.uffd.is_closed()
+            {
+                return Some(Arc::clone(&r.uffd));
+            }
+        }
+        None
+    }
+
+    /// Split/trim any `userfaultfd` registrations overlapping `[start, end)`
+    /// (optionally restricted to `uffd_id`), returning affected
+    /// `(Arc<UserfaultfdState>, overlap_start, overlap_end)` tuples so the caller
+    /// can wake blocked faulting threads AFTER dropping `Process`/`MmState` locks.
+    pub fn remove_uffd_range_collect(
+        &mut self,
+        start: usize,
+        end: usize,
+        uffd_id: Option<u64>,
+    ) -> mm::AdmittedVec<(Arc<crate::userfaultfd::UserfaultfdState>, usize, usize)> {
+        let mut woken = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        if self.uffd_ranges.is_empty() || start >= end {
+            return woken;
+        }
+        let old = core::mem::replace(
+            &mut self.uffd_ranges,
+            mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+        );
+        for r in old.as_slice() {
+            let id_matches = uffd_id.map_or(true, |id| r.uffd.id == id);
+            if !id_matches || r.end <= start || r.start >= end {
+                let _ = self.uffd_ranges.try_push(r.clone());
+                continue;
+            }
+            let ov_start = r.start.max(start);
+            let ov_end = r.end.min(end);
+            let _ = woken.try_push((Arc::clone(&r.uffd), ov_start, ov_end));
+            // Preserve untouched left remainder `[r.start, start)`
+            if r.start < start {
+                let _ = self.uffd_ranges.try_push(crate::userfaultfd::MmUffdRange {
+                    start: r.start,
+                    end: start,
+                    mode: r.mode,
+                    uffd: Arc::clone(&r.uffd),
+                });
+            }
+            // Preserve untouched right remainder `[end, r.end)`
+            if r.end > end {
+                let _ = self.uffd_ranges.try_push(crate::userfaultfd::MmUffdRange {
+                    start: end,
+                    end: r.end,
+                    mode: r.mode,
+                    uffd: Arc::clone(&r.uffd),
+                });
+            }
+        }
+        woken
+    }
+
+    /// Split/trim any `userfaultfd` registrations overlapping `[start, end)`
+    /// (optionally restricted to a specific `uffd_id`).
+    pub fn remove_uffd_range(&mut self, start: usize, end: usize, uffd_id: Option<u64>) {
+        let _ = self.remove_uffd_range_collect(start, end, uffd_id);
+    }
+
+    /// Remove all `userfaultfd` registrations owned by `uffd_id`.
+    pub fn remove_uffd_by_id(&mut self, uffd_id: u64) {
+        if self.uffd_ranges.is_empty() {
+            return;
+        }
+        self.uffd_ranges.retain(|r| r.uffd.id != uffd_id);
+    }
+
     /// Query whether `[va_2m, va_2m + 2 MiB)` is completely covered by a uniform
     /// huge-page policy (`HUGE_POLICY_HUGETLB` or `HUGE_POLICY_THP`).
     #[inline]
@@ -3198,6 +3314,9 @@ impl MmState {
             huge_ranges: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             mbind_policies: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
             aio_contexts: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            uffd_ranges: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            mm_exec_gen: 0,
+            swap_out_in_progress: false,
             elf_segments: None,
             saved_auxv: None,
             brk_start: 0,
@@ -24453,6 +24572,7 @@ fn free_process_resources(proc: &mut Process, keep_address_space: bool) -> Defer
             &mut mm.file_regions,
             mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
         ));
+        mm.uffd_ranges.clear();
         let mut total_uncharge: u64 = 0;
         for (_base, len_with_flags) in mm.mmap_regions.iter() {
             // Annotate value type (opaque iter() + Borrow-generic map).
@@ -24963,6 +25083,10 @@ unsafe fn free_leaf_pt(
                 continue;
             }
             raw[base_idx + off] = 0;
+            if mm::page_table::is_swap_pte(raw_val) {
+                crate::swap::free_swap_slot(raw_val);
+                continue;
+            }
             if (raw_val & PTE_USER_BIT) == 0 {
                 continue;
             }

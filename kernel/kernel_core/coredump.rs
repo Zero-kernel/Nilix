@@ -673,6 +673,11 @@ pub fn maybe_write_coredump(pid: ProcessId, exit_code: i32) -> bool {
             if entry.has_transient() || entry.is_prot_none() {
                 continue;
             }
+            // Exclude `memfd_secret(447)` mappings (`VM_DONTDUMP`); their frames
+            // are unmapped from the kernel direct map.
+            if mm.shared_regions.get(&base).is_some_and(|r| r.is_secret()) {
+                continue;
+            }
             let len = entry.len();
             if len == 0 {
                 continue;

@@ -1115,6 +1115,8 @@ pub(super) const MADV_DONTNEED: i32 = 4;
 pub(super) const MADV_FREE: i32 = 8;
 pub(super) const MADV_HUGEPAGE: i32 = 14;
 pub(super) const MADV_NOHUGEPAGE: i32 = 15;
+pub(super) const MADV_COLD: i32 = 20;
+pub(super) const MADV_PAGEOUT: i32 = 21;
 
 /// Linux x86-64 `mlockall(2)` flag bits.
 pub(super) const MCL_CURRENT: i32 = 1;
@@ -1215,7 +1217,7 @@ fn admit_lazy_anon_overcommit(requested_pages: usize) -> bool {
 pub(super) fn validate_madvise_advice(advice: i32) -> Result<(), SyscallError> {
     match advice {
         MADV_NORMAL | MADV_RANDOM | MADV_SEQUENTIAL | MADV_WILLNEED | MADV_DONTNEED | MADV_FREE
-        | MADV_HUGEPAGE | MADV_NOHUGEPAGE => Ok(()),
+        | MADV_HUGEPAGE | MADV_NOHUGEPAGE | MADV_COLD | MADV_PAGEOUT => Ok(()),
         _ => Err(SyscallError::EINVAL),
     }
 }
@@ -4612,7 +4614,7 @@ pub fn run_stack_window_exclusion_self_test() {
     );
 }
 
-/// Attach a SysV shared-memory backing (`SharedAnonPages`) into the
+/// Attach a shared-memory backing (`SharedAnonPages`) into the
 /// current process's virtual address space, reusing Nilix's demand-paged
 /// `SharedAnonRegion` machinery.
 pub(crate) fn mmap_attach_shared_backing(
@@ -4624,8 +4626,36 @@ pub(crate) fn mmap_attach_shared_backing(
     backing: Arc<crate::fork::SharedAnonPages>,
     attach_token: Option<crate::ipc_sysv::ShmAttachToken>,
 ) -> Result<usize, SyscallError> {
+    mmap_attach_shared_backing_slice(
+        addr_hint,
+        length_aligned,
+        prot,
+        fixed,
+        remap,
+        backing,
+        0,
+        attach_token,
+    )
+}
+
+/// Attach a page-aligned sub-slice of a `SharedAnonPages` backing into the
+/// current process's virtual address space.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mmap_attach_shared_backing_slice(
+    addr_hint: usize,
+    length_aligned: usize,
+    prot: i32,
+    fixed: bool,
+    remap: bool,
+    backing: Arc<crate::fork::SharedAnonPages>,
+    page_offset: usize,
+    attach_token: Option<crate::ipc_sysv::ShmAttachToken>,
+) -> Result<usize, SyscallError> {
     if (prot & PROT_WRITE) != 0 && (prot & PROT_EXEC) != 0 {
         return Err(SyscallError::EACCES);
+    }
+    if backing.is_secret() && (prot & (PROT_READ | PROT_WRITE | PROT_EXEC)) == 0 {
+        return Err(SyscallError::EINVAL);
     }
     if length_aligned == 0 || (length_aligned & 0xfff) != 0 {
         return Err(SyscallError::EINVAL);
@@ -4692,8 +4722,16 @@ pub(crate) fn mmap_attach_shared_backing(
         Some(tok) => Some(tok.shm_id().ok_or(SyscallError::EINVAL)?),
         None => None,
     };
-    let region = crate::fork::SharedAnonRegion::try_new_from_backing(base, prot, backing, shm_id)
-        .map_err(|_| SyscallError::ENOMEM)?;
+    let page_count = length_aligned / 0x1000;
+    let region = crate::fork::SharedAnonRegion::try_new_from_backing_slice(
+        base,
+        page_offset,
+        page_count,
+        prot,
+        backing,
+        shm_id,
+    )
+    .map_err(|_| SyscallError::ENOMEM)?;
     // Transfer single nattch ownership from `attach_token` to `region`: any
     // subsequent failure drops `region` and calls `shm_on_detach` exactly once.
     if let Some(tok) = attach_token {
@@ -4837,6 +4875,9 @@ pub(super) fn sys_munmap_4k_fast_on_cpu(
             let mut mm = proc.mm.lock();
             if mm.fork_in_progress {
                 return Some(Err(SyscallError::EAGAIN));
+            }
+            if !mm.uffd_ranges.is_empty() {
+                return None;
             }
             if let Some(end) = addr.checked_add(LENGTH) {
                 if mm.is_range_sealed(addr, end) {
@@ -5093,6 +5134,33 @@ pub(super) fn sys_mmap(
                 shape.fixed || shape.exact,
                 shape.fixed && !shape.exact,
                 backing,
+                None,
+            );
+        }
+        // Check `memfd_secret(447)` backing outside PCB/MmState locks.
+        let secretmem_extract = {
+            let proc = held_proc.as_ref().expect("held_proc initialized");
+            super::uring_security::extract_secretmem_for_mmap(proc, fd)
+        };
+        if let Some((secret_state, owner_cgroup)) = secretmem_extract {
+            drop(held_proc);
+            let (backing, page_offset) = super::uring_security::init_secretmem_mmap_backing(
+                &secret_state,
+                owner_cgroup,
+                offset as u64,
+                length_aligned,
+                is_shared,
+                prot,
+            )?;
+            drop(secret_state);
+            return mmap_attach_shared_backing_slice(
+                addr,
+                length_aligned,
+                prot,
+                shape.fixed || shape.exact,
+                shape.fixed && !shape.exact,
+                backing,
+                page_offset,
                 None,
             );
         }
@@ -5972,18 +6040,26 @@ pub(super) fn sys_munmap(
             && (committed_flags & (MMAP_REGION_FLAG_PROT_NONE | MMAP_REGION_FLAG_SHARED)) == 0
         {
             let was_present = mm.mmap_regions.remove(&addr).is_some();
-            if was_present {
+            let uffd_removed = if was_present {
                 mm.clear_huge_policy_range(addr, addr.saturating_add(recorded_length));
+                let removed =
+                    mm.remove_uffd_range_collect(addr, addr.saturating_add(recorded_length), None);
                 mm.note_lazy_anon_removed(addr, recorded_length);
                 mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_sub(recorded_length as u64);
                 if (committed_flags & MMAP_REGION_FLAG_MLOCKED) != 0 {
                     mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_sub(recorded_length as u64);
                 }
                 cgroup::uncharge_memory(proc.cgroup_id, length_aligned as u64);
-            }
+                removed
+            } else {
+                mm::AdmittedVec::new(mm::HeapClass::CoreProcess)
+            };
             mm.reclaim_empty_shared_fault_pt_capacity();
             drop(mm);
             drop(proc);
+            for (uffd, ustart, uend) in uffd_removed.as_slice() {
+                uffd.wake_range(*ustart, uend.saturating_sub(*ustart));
+            }
             return Ok(0);
         }
 
@@ -6086,15 +6162,18 @@ pub(super) fn sys_munmap(
             };
             let removed_leaf_count = usize::from(removed_leaf.is_some());
 
-            let (shared_region_to_drop, file_region_to_drop) = {
+            let (shared_region_to_drop, file_region_to_drop, uffd_removed) = {
                 let proc = process.lock();
                 let mut mm = mm_arc.lock();
                 let cgroup_id = proc.cgroup_id;
 
                 let was_present = mm.mmap_regions.remove(&addr).is_some();
-                if was_present {
+                let uffd_removed = if was_present {
                     mm.clear_huge_policy_range(addr, addr.saturating_add(recorded_length));
-                }
+                    mm.remove_uffd_range_collect(addr, addr.saturating_add(recorded_length), None)
+                } else {
+                    mm::AdmittedVec::new(mm::HeapClass::CoreProcess)
+                };
                 if was_present
                     && (committed_flags & MMAP_REGION_FLAG_LAZY_ANON) != 0
                     && (committed_flags & (MMAP_REGION_FLAG_PROT_NONE | MMAP_REGION_FLAG_SHARED))
@@ -6151,8 +6230,11 @@ pub(super) fn sys_munmap(
                 if total_uncharge > 0 {
                     cgroup::uncharge_memory(cgroup_id, total_uncharge);
                 }
-                (shared_region, file_region)
+                (shared_region, file_region, uffd_removed)
             };
+            for (uffd, ustart, uend) in uffd_removed.as_slice() {
+                uffd.wake_range(*ustart, uend.saturating_sub(*ustart));
+            }
 
             if reclaim.len > 0 {
                 let mut buf = [PhysFrame::containing_address(x86_64::PhysAddr::new(0)); 2];
@@ -6429,7 +6511,7 @@ pub(super) fn sys_munmap(
         frames: table_frames,
         drained: false,
     };
-    let (shared_region_to_drop, file_region_to_drop) = {
+    let (shared_region_to_drop, file_region_to_drop, uffd_removed) = {
         // Folded Phase 3 —
         // ONE Process→MmState critical section (canonical order, matching sys_mmap
         // Phase 3) so the region removal, the DATA uncharge, AND the per-AS PT-ledger
@@ -6446,9 +6528,12 @@ pub(super) fn sys_munmap(
         // Under shared MmState the first remover wins; a racing CLONE_VM sibling
         // sees the entry gone (the shared Mutex serializes; no double-remove).
         let was_present = mm.mmap_regions.remove(&addr).is_some();
-        if was_present {
+        let uffd_removed = if was_present {
             mm.clear_huge_policy_range(addr, addr.saturating_add(recorded_length));
-        }
+            mm.remove_uffd_range_collect(addr, addr.saturating_add(recorded_length), None)
+        } else {
+            mm::AdmittedVec::new(mm::HeapClass::CoreProcess)
+        };
         if was_present
             && (committed_flags & MMAP_REGION_FLAG_LAZY_ANON) != 0
             && (committed_flags & (MMAP_REGION_FLAG_PROT_NONE | MMAP_REGION_FLAG_SHARED)) == 0
@@ -6504,8 +6589,11 @@ pub(super) fn sys_munmap(
         if total_uncharge > 0 {
             cgroup::uncharge_memory(cgroup_id, total_uncharge);
         }
-        (shared_region, file_region)
+        (shared_region, file_region, uffd_removed)
     };
+    for (uffd, ustart, uend) in uffd_removed.as_slice() {
+        uffd.wake_range(*ustart, uend.saturating_sub(*ustart));
+    }
 
     // NOW publish the reclaimed table frames to the
     // buddy — STRICTLY AFTER the ledger removal above. In the window a frame becomes
@@ -6559,18 +6647,23 @@ pub(super) fn reconcile_cow_mprotect_flags(
     current: PageTableFlags,
     mut requested: PageTableFlags,
 ) -> PageTableFlags {
+    let has_uffd_wp = current.contains(mm::page_table::PTE_UFFD_WP);
     let tracked = current.contains(cow_flag()) || current.contains(cow_readonly_flag());
-    if !tracked {
-        return requested;
+    if tracked {
+        if requested.contains(PageTableFlags::WRITABLE) {
+            requested.remove(PageTableFlags::WRITABLE);
+            requested.remove(cow_readonly_flag());
+            requested.insert(cow_flag());
+        } else {
+            requested.remove(cow_flag());
+            requested.insert(cow_readonly_flag());
+        }
     }
-
-    if requested.contains(PageTableFlags::WRITABLE) {
+    // Preserve software userfaultfd write-protection across mprotect transitions
+    // so `mprotect(PROT_READ|PROT_WRITE)` can never bypass `PTE_UFFD_WP`.
+    if has_uffd_wp {
         requested.remove(PageTableFlags::WRITABLE);
-        requested.remove(cow_readonly_flag());
-        requested.insert(cow_flag());
-    } else {
-        requested.remove(cow_flag());
-        requested.insert(cow_readonly_flag());
+        requested.insert(mm::page_table::PTE_UFFD_WP);
     }
     requested
 }
@@ -6682,6 +6775,11 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
         }
     }
 
+    // Reject unknown protection bits (matching Linux `mprotect(2)` EINVAL).
+    if (prot & !(PROT_READ | PROT_WRITE | PROT_EXEC)) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+
     // W^X 安全检查：禁止同时可写可执行
     if (prot & PROT_WRITE != 0) && (prot & PROT_EXEC != 0) {
         return Err(SyscallError::EPERM);
@@ -6747,7 +6845,8 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                                 | PageTableFlags::USER_ACCESSIBLE
                                 | PageTableFlags::NO_EXECUTE
                                 | cow_flag()
-                                | cow_readonly_flag();
+                                | cow_readonly_flag()
+                                | mm::page_table::PTE_UFFD_WP;
                             match manager.update_user_page_flags_no_flush(page, |current_flags| {
                                 let reconciled =
                                     reconcile_cow_mprotect_flags(current_flags, pte_flags);
@@ -6761,10 +6860,29 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                                     needs_flush = changed;
                                     Ok(())
                                 }
-                                Err(mm::page_table::UpdateFlagsError::PageNotMapped)
-                                    if slot.is_lazy_anon() =>
-                                {
-                                    Ok(())
+                                Err(mm::page_table::UpdateFlagsError::PageNotMapped) => {
+                                    if let Some(raw) = manager.read_raw_user_pte(vaddr) {
+                                        if mm::page_table::is_swap_pte(raw) {
+                                            let updated = mm::page_table::update_swap_pte_prot(
+                                                raw,
+                                                (prot & PROT_READ) != 0,
+                                                (prot & PROT_WRITE) != 0,
+                                                (prot & PROT_EXEC) != 0,
+                                            );
+                                            manager
+                                                .write_raw_user_pte_no_flush(vaddr, updated)
+                                                .map_err(|_| SyscallError::EFAULT)?;
+                                            Ok(())
+                                        } else if slot.is_lazy_anon() {
+                                            Ok(())
+                                        } else {
+                                            Err(SyscallError::EFAULT)
+                                        }
+                                    } else if slot.is_lazy_anon() {
+                                        Ok(())
+                                    } else {
+                                        Err(SyscallError::EFAULT)
+                                    }
                                 }
                                 Err(_) => Err(SyscallError::EFAULT),
                             }
@@ -7752,6 +7870,12 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
     previous_huge_flags
         .try_reserve_exact(max_huge_count)
         .map_err(|_| SyscallError::ENOMEM)?;
+    let mut previous_swap_ptes: vec::Vec<(VirtAddr, u64)> = vec::Vec::new();
+    if crate::swap::has_active_swap() {
+        previous_swap_ptes
+            .try_reserve_exact(len_aligned / 0x1000)
+            .map_err(|_| SyscallError::ENOMEM)?;
+    }
 
     // Bound each PT_LOCK (IF=0) hold in mprotect Path C to 2 MiB (512 pages)
     // and cond_resched() between chunks while `MprotectPteReservation` pins the VMA.
@@ -7783,6 +7907,9 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                         {
                             let new_flags = reconcile_cow_mprotect_flags(current_flags, flags);
                             if previous_huge_flags.len() >= previous_huge_flags.capacity() {
+                                for &(rb_va, rb_raw) in previous_swap_ptes.iter().rev() {
+                                    let _ = manager.write_raw_user_pte_no_flush(rb_va, rb_raw);
+                                }
                                 for &(rb_va, rb_flags) in previous_huge_flags.iter().rev() {
                                     let _ = manager
                                         .update_user_huge_2m_flags_no_flush(rb_va, |_| {
@@ -7802,6 +7929,9 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                                 .update_user_huge_2m_flags_no_flush(vaddr, |_| Some(new_flags))
                                 .is_err()
                             {
+                                for &(rb_va, rb_raw) in previous_swap_ptes.iter().rev() {
+                                    let _ = manager.write_raw_user_pte_no_flush(rb_va, rb_raw);
+                                }
                                 for &(rb_va, rb_flags) in previous_huge_flags.iter().rev() {
                                     let _ = manager
                                         .update_user_huge_2m_flags_no_flush(rb_va, |_| {
@@ -7823,6 +7953,9 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                         } else {
                             // Defensive fallback: boundary pre-split should have
                             // already split any partial 2 MiB huge page.
+                            for &(rb_va, rb_raw) in previous_swap_ptes.iter().rev() {
+                                let _ = manager.write_raw_user_pte_no_flush(rb_va, rb_raw);
+                            }
                             for &(rb_va, rb_flags) in previous_huge_flags.iter().rev() {
                                 let _ = manager
                                     .update_user_huge_2m_flags_no_flush(rb_va, |_| Some(rb_flags));
@@ -7839,12 +7972,48 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
 
                     let page = Page::containing_address(vaddr);
                     let Some((_phys, current_flags)) = manager.translate_with_flags(vaddr) else {
+                        if let Some(raw) = manager.read_raw_user_pte(vaddr) {
+                            if mm::page_table::is_swap_pte(raw) {
+                                if previous_swap_ptes.len() >= previous_swap_ptes.capacity() {
+                                    for &(rb_va, rb_raw) in previous_swap_ptes.iter().rev() {
+                                        let _ = manager.write_raw_user_pte_no_flush(rb_va, rb_raw);
+                                    }
+                                    for &(rb_va, rb_flags) in previous_huge_flags.iter().rev() {
+                                        let _ = manager
+                                            .update_user_huge_2m_flags_no_flush(rb_va, |_| {
+                                                Some(rb_flags)
+                                            });
+                                    }
+                                    for &(rollback_page, rollback_flags) in
+                                        previous_pte_flags.as_slice().iter().rev()
+                                    {
+                                        let _ = manager.update_flags(rollback_page, rollback_flags);
+                                    }
+                                    mm::flush_current_as_range(
+                                        VirtAddr::new(addr as u64),
+                                        chunk_end,
+                                    );
+                                    return Err(SyscallError::ENOMEM);
+                                }
+                                let updated = mm::page_table::update_swap_pte_prot(
+                                    raw,
+                                    (prot & PROT_READ) != 0,
+                                    (prot & PROT_WRITE) != 0,
+                                    (prot & PROT_EXEC) != 0,
+                                );
+                                previous_swap_ptes.push((vaddr, raw));
+                                let _ = manager.write_raw_user_pte_no_flush(vaddr, updated);
+                            }
+                        }
                         offset += 0x1000;
                         continue;
                     };
                     previous_pte_flags.push((page, current_flags));
                     let new_flags = reconcile_cow_mprotect_flags(current_flags, flags);
                     if manager.update_flags(page, new_flags).is_err() {
+                        for &(rb_va, rb_raw) in previous_swap_ptes.iter().rev() {
+                            let _ = manager.write_raw_user_pte_no_flush(rb_va, rb_raw);
+                        }
                         for &(rb_va, rb_flags) in previous_huge_flags.iter().rev() {
                             let _ = manager
                                 .update_user_huge_2m_flags_no_flush(rb_va, |_| Some(rb_flags));
@@ -8013,7 +8182,12 @@ pub(super) unsafe fn mremap_rollback_install(
     for index in 0..installed {
         let page =
             Page::<Size4KiB>::containing_address(VirtAddr::new((base + index * 0x1000) as u64));
-        removed_leaf |= manager.unmap_page(page).is_ok();
+        if manager.unmap_page(page).is_ok() {
+            removed_leaf = true;
+        } else {
+            // Also clear any relocated non-present Swap PTE and release its duplicated slot ref.
+            let _ = manager.take_nonpresent_leaf_frame(page);
+        }
     }
     if removed_leaf {
         mm::flush_current_as_range(VirtAddr::new(base as u64), len);
@@ -8666,6 +8840,43 @@ pub(super) fn sys_mremap(
                                     let Some((phys, leaf_flags)) =
                                         manager.translate_with_flags(src_page.start_address())
                                     else {
+                                        if let Some(raw) =
+                                            manager.read_raw_user_pte(src_page.start_address())
+                                        {
+                                            if mm::page_table::is_swap_pte(raw) {
+                                                if !crate::swap::dup_swap_slot(raw) {
+                                                    mremap_rollback_install(
+                                                        manager,
+                                                        tx.new_base,
+                                                        offset / 0x1000,
+                                                        tx.old_len,
+                                                        carried,
+                                                    );
+                                                    return Err(SyscallError::ENOMEM);
+                                                }
+                                                if manager
+                                                    .write_raw_user_pte_alloc_no_flush(
+                                                        dst_page.start_address(),
+                                                        raw,
+                                                        &mut tables,
+                                                    )
+                                                    .is_err()
+                                                {
+                                                    crate::swap::free_swap_slot(raw);
+                                                    mremap_rollback_install(
+                                                        manager,
+                                                        tx.new_base,
+                                                        offset / 0x1000,
+                                                        tx.old_len,
+                                                        carried,
+                                                    );
+                                                    return Err(SyscallError::ENOMEM);
+                                                }
+                                                let _ = &mut installed;
+                                                installed += 1;
+                                                continue;
+                                            }
+                                        }
                                         if is_lazy_anon {
                                             // Unfaulted lazy page: remains unfaulted at dst_page.
                                             continue;
@@ -8682,9 +8893,21 @@ pub(super) fn sys_mremap(
                                         return Err(SyscallError::EFAULT);
                                     };
                                     let frame = PhysFrame::containing_address(phys);
+                                    let mut dst_flags = leaf_flags;
+                                    // Relocated VMA is unregistered from userfaultfd; strip `PTE_UFFD_WP`
+                                    // and restore hardware WRITABLE when the VMA allows writes and is not COW.
+                                    if dst_flags.contains(mm::page_table::PTE_UFFD_WP) {
+                                        dst_flags.remove(mm::page_table::PTE_UFFD_WP);
+                                        if (tx.committed_flags & MMAP_REGION_FLAG_PROT_WRITE) != 0
+                                            && !dst_flags.contains(cow_flag())
+                                            && !dst_flags.contains(cow_readonly_flag())
+                                        {
+                                            dst_flags.insert(PageTableFlags::WRITABLE);
+                                        }
+                                    }
 
                                     if manager
-                                        .map_page(dst_page, frame, leaf_flags, &mut tables)
+                                        .map_page(dst_page, frame, dst_flags, &mut tables)
                                         .is_err()
                                     {
                                         mremap_rollback_install(
@@ -9001,6 +9224,7 @@ pub(super) fn sys_mremap(
         // cannot allocate and cannot fail.  ST-K3 Phase D style: the tag exists
         // to FALSIFY that annotation — if it ever fires, the VMA is left in its
         // transient state with no rollback, exactly like sys_mmap's E8 site.
+        let mut mremap_uffd_removed = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
         if tx.moved {
             // The destination key is already present (Phase-1 reservation).
             mm.mmap_regions
@@ -9012,6 +9236,11 @@ pub(super) fn sys_mremap(
                 })?;
             mm.mmap_regions.remove(&tx.old_base);
             mm.clear_huge_policy_range(tx.old_base, tx.old_base.saturating_add(tx.old_len));
+            mremap_uffd_removed = mm.remove_uffd_range_collect(
+                tx.old_base,
+                tx.old_base.saturating_add(tx.old_len),
+                None,
+            );
         } else {
             mm.mmap_regions
                 .try_insert(tx.old_base, committed)
@@ -9027,6 +9256,11 @@ pub(super) fn sys_mremap(
                 mm.clear_huge_policy_range(
                     tx.old_base.saturating_add(tx.new_len),
                     tx.old_base.saturating_add(tx.old_len),
+                );
+                mremap_uffd_removed = mm.remove_uffd_range_collect(
+                    tx.old_base.saturating_add(tx.new_len),
+                    tx.old_base.saturating_add(tx.old_len),
+                    None,
                 );
             }
         }
@@ -9110,6 +9344,11 @@ pub(super) fn sys_mremap(
                 }
                 mm.pt_inherited_bytes = mm.pt_inherited_bytes.saturating_add(pt_bytes);
             }
+        }
+        drop(mm);
+        drop(proc);
+        for (uffd, ustart, uend) in mremap_uffd_removed.as_slice() {
+            uffd.wake_range(*ustart, uend.saturating_sub(*ustart));
         }
     }
 
@@ -9877,7 +10116,7 @@ fn evict_map_fixed_overlaps(
         return Err(SyscallError::ENOMEM);
     }
 
-    let (mm_arc, live_unmap, fast_removed_files) = {
+    let (mm_arc, live_unmap, fast_removed_files, fast_removed_shared, fast_uffd_removed) = {
         let proc = process.lock();
         let mm_arc = Arc::clone(&proc.mm);
         let mut mm = mm_arc.lock();
@@ -9970,9 +10209,21 @@ fn evict_map_fixed_overlaps(
 
         let cgroup_id = proc.cgroup_id;
         let mut fast_removed_files: vec::Vec<crate::process::FileMmapRegion> = vec::Vec::new();
+        let mut fast_removed_shared: vec::Vec<Arc<crate::fork::SharedAnonRegion>> = vec::Vec::new();
+        let mut fast_uffd_removed = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
         for &(rb, rlen, rflags) in &fast_remove {
             if mm.mmap_regions.remove(&rb).is_some() {
                 mm.clear_huge_policy_range(rb, rb.saturating_add(rlen));
+                let woken = mm.remove_uffd_range_collect(rb, rb.saturating_add(rlen), None);
+                for item in woken.as_slice() {
+                    let _ = fast_uffd_removed.try_push((Arc::clone(&item.0), item.1, item.2));
+                }
+                if (rflags & MMAP_REGION_FLAG_SHARED) != 0 {
+                    if let Some(sr) = mm.shared_regions.remove(&rb) {
+                        let _ = fast_removed_shared.try_reserve(1);
+                        fast_removed_shared.push(sr);
+                    }
+                }
                 if (rflags & MMAP_REGION_FLAG_FILE) != 0 {
                     if let Some(fr) = mm.file_regions.remove(&rb) {
                         let _ = fast_removed_files.try_reserve(1);
@@ -10003,9 +10254,19 @@ fn evict_map_fixed_overlaps(
         }
 
         drop(mm);
-        (mm_arc, live_unmap, fast_removed_files)
+        (
+            mm_arc,
+            live_unmap,
+            fast_removed_files,
+            fast_removed_shared,
+            fast_uffd_removed,
+        )
     };
     drop(fast_removed_files);
+    drop(fast_removed_shared);
+    for (uffd, ustart, uend) in fast_uffd_removed.as_slice() {
+        uffd.wake_range(*ustart, uend.saturating_sub(*ustart));
+    }
 
     for idx in 0..live_unmap.len() {
         let (vma_base, vma_len, vma_flags) = live_unmap[idx];
@@ -10024,14 +10285,17 @@ fn evict_map_fixed_overlaps(
                     return Err(e);
                 }
             };
-        let (shared_region, file_region) = {
+        let (shared_region, file_region, uffd_removed) = {
             let proc = process.lock();
             let mut mm = mm_arc.lock();
             let cgroup_id = proc.cgroup_id;
             let was_present = mm.mmap_regions.remove(&vma_base).is_some();
-            if was_present {
+            let uffd_removed = if was_present {
                 mm.clear_huge_policy_range(vma_base, vma_base.saturating_add(vma_len));
-            }
+                mm.remove_uffd_range_collect(vma_base, vma_base.saturating_add(vma_len), None)
+            } else {
+                mm::AdmittedVec::new(mm::HeapClass::CoreProcess)
+            };
             let shared_region = if (vma_flags & MMAP_REGION_FLAG_SHARED) != 0 {
                 mm.shared_regions.remove(&vma_base)
             } else {
@@ -10068,7 +10332,7 @@ fn evict_map_fixed_overlaps(
                 mm.invalidate_lazy_anon_cache();
             }
             mm.reclaim_empty_shared_fault_pt_capacity();
-            (shared_region, file_region)
+            (shared_region, file_region, uffd_removed)
         };
         {
             let mut fa = mm::memory::FrameAllocator::new();
@@ -10078,6 +10342,9 @@ fn evict_map_fixed_overlaps(
         }
         drop(shared_region);
         drop(file_region);
+        for (uffd, ustart, uend) in uffd_removed.as_slice() {
+            uffd.wake_range(*ustart, uend.saturating_sub(*ustart));
+        }
     }
 
     Ok(())
@@ -10109,9 +10376,11 @@ fn populate_absent_pages_in_range(
             with_current_manager(VirtAddr::new(0), |manager| {
                 for i in 0..batch {
                     let va = base + (cursor + i) * 0x1000;
-                    if manager
-                        .translate_with_flags(VirtAddr::new(va as u64))
-                        .is_none()
+                    let virt = VirtAddr::new(va as u64);
+                    if manager.translate_with_flags(virt).is_none()
+                        && !manager
+                            .read_raw_user_pte(virt)
+                            .is_some_and(mm::page_table::is_swap_pte)
                     {
                         absent_offsets[absent_len] = va;
                         absent_len += 1;
@@ -10146,7 +10415,11 @@ fn populate_absent_pages_in_range(
                     let mut next_frame = 0usize;
                     for &va in absent_offsets.iter().take(absent_len) {
                         let virt = VirtAddr::new(va as u64);
-                        if manager.translate_with_flags(virt).is_some() {
+                        if manager.translate_with_flags(virt).is_some()
+                            || manager
+                                .read_raw_user_pte(virt)
+                                .is_some_and(mm::page_table::is_swap_pte)
+                        {
                             continue;
                         }
                         let frame = staged[next_frame];
@@ -10374,6 +10647,12 @@ pub(super) fn sys_madvise_on_cpu(
             split_huge_pages_in_range(&process, &mm_arc, addr, len_aligned)?;
             let mut mm = mm_arc.lock();
             mm.set_huge_policy(addr, end, crate::process::HUGE_POLICY_NOHUGE)?;
+            return Ok(0);
+        }
+        if advice == MADV_PAGEOUT {
+            drop(mm);
+            drop(proc);
+            let _ = crate::swap::swap_out_user_range(&process, addr, len_aligned)?;
             return Ok(0);
         }
         if advice != MADV_DONTNEED {
@@ -10661,7 +10940,8 @@ fn sys_mlock_inner(addr: usize, len: usize, onfault: bool) -> SyscallResult {
             }
         }
 
-        if lazy_targets.is_empty() {
+        let need_swap_in = !onfault && crate::swap::has_active_swap();
+        if lazy_targets.is_empty() && !need_swap_in {
             for (_, slot) in mm.mmap_regions.range_mut(start..end) {
                 if !slot.is_mlocked() {
                     *slot = slot.with_mlocked();
@@ -10671,7 +10951,7 @@ fn sys_mlock_inner(addr: usize, len: usize, onfault: bool) -> SyscallResult {
             return Ok(0);
         }
 
-        // Claim covered VMAs while we fault in absent lazy pages outside locks.
+        // Claim covered VMAs while we swap in and fault absent lazy pages outside locks.
         for (_, slot) in mm.mmap_regions.range_mut(start..end) {
             slot.set_pending_mprotect();
         }
@@ -10683,24 +10963,32 @@ fn sys_mlock_inner(addr: usize, len: usize, onfault: bool) -> SyscallResult {
     let mut pt_frames_total: vec::Vec<x86_64::structures::paging::PhysFrame> = vec::Vec::new();
     let mut pop_err: Option<SyscallError> = None;
 
-    for &(vma_base, vma_len, vma_flags) in &lazy_to_populate {
-        let mut pflags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
-        if (vma_flags & MMAP_REGION_FLAG_PROT_WRITE) != 0 {
-            pflags |= PageTableFlags::WRITABLE;
+    if !onfault && crate::swap::has_active_swap() {
+        if let Err(e) = crate::swap::swap_in_user_range(&process, start, end - start) {
+            pop_err = Some(e);
         }
-        if (vma_flags & MMAP_REGION_FLAG_PROT_EXEC) == 0 {
-            pflags |= PageTableFlags::NO_EXECUTE;
-        }
-        match populate_absent_pages_in_range(vma_base, vma_len, pflags) {
-            Ok((mapped, pt_frames)) => {
-                populated_pages = populated_pages.saturating_add(mapped);
-                if pt_frames_total.try_reserve(pt_frames.len()).is_ok() {
-                    pt_frames_total.extend(pt_frames);
-                }
+    }
+
+    if pop_err.is_none() {
+        for &(vma_base, vma_len, vma_flags) in &lazy_to_populate {
+            let mut pflags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+            if (vma_flags & MMAP_REGION_FLAG_PROT_WRITE) != 0 {
+                pflags |= PageTableFlags::WRITABLE;
             }
-            Err(e) => {
-                pop_err = Some(e);
-                break;
+            if (vma_flags & MMAP_REGION_FLAG_PROT_EXEC) == 0 {
+                pflags |= PageTableFlags::NO_EXECUTE;
+            }
+            match populate_absent_pages_in_range(vma_base, vma_len, pflags) {
+                Ok((mapped, pt_frames)) => {
+                    populated_pages = populated_pages.saturating_add(mapped);
+                    if pt_frames_total.try_reserve(pt_frames.len()).is_ok() {
+                        pt_frames_total.extend(pt_frames);
+                    }
+                }
+                Err(e) => {
+                    pop_err = Some(e);
+                    break;
+                }
             }
         }
     }
@@ -11058,7 +11346,7 @@ pub(super) fn sys_mlockall(flags: i32) -> SyscallResult {
     let lock_current = (flags & MCL_CURRENT) != 0;
     let lock_onfault = (flags & MCL_ONFAULT) != 0;
 
-    let (mm_arc, lazy_to_populate) = {
+    let (mm_arc, swap_targets, lazy_to_populate) = {
         let proc = process.lock();
         let mm_arc = Arc::clone(&proc.mm);
         let mut mm = mm_arc.lock();
@@ -11082,19 +11370,29 @@ pub(super) fn sys_mlockall(flags: i32) -> SyscallResult {
         }
         check_mlock_limit(&proc, &mm, delta_bytes)?;
 
+        let need_swap_in = !lock_onfault && crate::swap::has_active_swap();
+        let mut swap_targets: vec::Vec<(usize, usize)> = vec::Vec::new();
         let mut lazy_targets: vec::Vec<(usize, usize, usize)> = vec::Vec::new();
         if !lock_onfault {
             for (&rb, &re) in mm.mmap_regions.iter() {
-                if !re.is_prot_none() && re.is_lazy_anon() && !re.is_shared() {
-                    lazy_targets
-                        .try_reserve(1)
-                        .map_err(|_| SyscallError::ENOMEM)?;
-                    lazy_targets.push((rb, re.len(), re.flags()));
+                if !re.is_prot_none() && !re.is_shared() && !re.is_file() {
+                    if need_swap_in {
+                        swap_targets
+                            .try_reserve(1)
+                            .map_err(|_| SyscallError::ENOMEM)?;
+                        swap_targets.push((rb, re.len()));
+                    }
+                    if re.is_lazy_anon() {
+                        lazy_targets
+                            .try_reserve(1)
+                            .map_err(|_| SyscallError::ENOMEM)?;
+                        lazy_targets.push((rb, re.len(), re.flags()));
+                    }
                 }
             }
         }
 
-        if lazy_targets.is_empty() {
+        if lazy_targets.is_empty() && swap_targets.is_empty() {
             for (_, slot) in mm.mmap_regions.iter_mut() {
                 if !slot.is_prot_none() && !slot.is_mlocked() {
                     *slot = slot.with_mlocked();
@@ -11105,37 +11403,51 @@ pub(super) fn sys_mlockall(flags: i32) -> SyscallResult {
             return Ok(0);
         }
 
+        for &(rb, _) in &swap_targets {
+            if let Some(slot) = mm.mmap_regions.get_mut(&rb) {
+                slot.set_pending_mprotect();
+            }
+        }
         for &(rb, _, _) in &lazy_targets {
             if let Some(slot) = mm.mmap_regions.get_mut(&rb) {
                 slot.set_pending_mprotect();
             }
         }
         drop(mm);
-        (mm_arc, lazy_targets)
+        (mm_arc, swap_targets, lazy_targets)
     };
 
     let mut populated_pages = 0usize;
     let mut pt_frames_total: vec::Vec<x86_64::structures::paging::PhysFrame> = vec::Vec::new();
     let mut pop_err: Option<SyscallError> = None;
 
-    for &(vma_base, vma_len, vma_flags) in &lazy_to_populate {
-        let mut pflags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
-        if (vma_flags & MMAP_REGION_FLAG_PROT_WRITE) != 0 {
-            pflags |= PageTableFlags::WRITABLE;
+    for &(vma_base, vma_len) in &swap_targets {
+        if let Err(e) = crate::swap::swap_in_user_range(&process, vma_base, vma_len) {
+            pop_err = Some(e);
+            break;
         }
-        if (vma_flags & MMAP_REGION_FLAG_PROT_EXEC) == 0 {
-            pflags |= PageTableFlags::NO_EXECUTE;
-        }
-        match populate_absent_pages_in_range(vma_base, vma_len, pflags) {
-            Ok((mapped, pt_frames)) => {
-                populated_pages = populated_pages.saturating_add(mapped);
-                if pt_frames_total.try_reserve(pt_frames.len()).is_ok() {
-                    pt_frames_total.extend(pt_frames);
-                }
+    }
+
+    if pop_err.is_none() {
+        for &(vma_base, vma_len, vma_flags) in &lazy_to_populate {
+            let mut pflags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+            if (vma_flags & MMAP_REGION_FLAG_PROT_WRITE) != 0 {
+                pflags |= PageTableFlags::WRITABLE;
             }
-            Err(e) => {
-                pop_err = Some(e);
-                break;
+            if (vma_flags & MMAP_REGION_FLAG_PROT_EXEC) == 0 {
+                pflags |= PageTableFlags::NO_EXECUTE;
+            }
+            match populate_absent_pages_in_range(vma_base, vma_len, pflags) {
+                Ok((mapped, pt_frames)) => {
+                    populated_pages = populated_pages.saturating_add(mapped);
+                    if pt_frames_total.try_reserve(pt_frames.len()).is_ok() {
+                        pt_frames_total.extend(pt_frames);
+                    }
+                }
+                Err(e) => {
+                    pop_err = Some(e);
+                    break;
+                }
             }
         }
     }
@@ -11153,6 +11465,11 @@ pub(super) fn sys_mlockall(flags: i32) -> SyscallResult {
         mm.record_pt_charge(&pt_frames_total);
     }
 
+    for &(rb, _) in &swap_targets {
+        if let Some(slot) = mm.mmap_regions.get_mut(&rb) {
+            slot.clear_pending_mprotect();
+        }
+    }
     for &(rb, _, _) in &lazy_to_populate {
         if let Some(slot) = mm.mmap_regions.get_mut(&rb) {
             slot.clear_pending_mprotect();

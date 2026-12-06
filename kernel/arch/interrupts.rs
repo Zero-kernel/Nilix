@@ -2072,6 +2072,40 @@ extern "C" fn page_fault_handler(stack_frame: &mut InterruptStackFrameValue, raw
     if error_code.contains(PageFaultErrorCode::CAUSED_BY_WRITE)
         && error_code.contains(PageFaultErrorCode::PROTECTION_VIOLATION)
     {
+        if error_code.contains(PageFaultErrorCode::USER_MODE)
+            && stack_frame
+                .cpu_flags
+                .contains(x86_64::registers::rflags::RFlags::INTERRUPT_FLAG)
+        {
+            if let Some(pid) = kernel_core::process::current_pid_on_cpu(cpu) {
+                match unsafe { kernel_core::userfaultfd::probe_uffd_wp_fault(pid, fault_addr) } {
+                    kernel_core::userfaultfd::UffdWpProbe::Matched(uffd) => {
+                        x86_64::instructions::interrupts::enable();
+                        let res = kernel_core::userfaultfd::handle_userfault_block(
+                            pid,
+                            uffd,
+                            fault_addr & !0xfff,
+                            true,
+                            true,
+                        );
+                        x86_64::instructions::interrupts::disable();
+                        if res.is_ok() {
+                            return;
+                        }
+                    }
+                    kernel_core::userfaultfd::UffdWpProbe::Busy => {
+                        mm::tlb_shootdown::drain_from_fault();
+                        return;
+                    }
+                    kernel_core::userfaultfd::UffdWpProbe::Reentry => {
+                        panic!(
+                            "MM: UFFD_WP page fault reentered while holding PT lock on same CPU"
+                        );
+                    }
+                    kernel_core::userfaultfd::UffdWpProbe::NotWp => {}
+                }
+            }
+        }
         // (review D4): COW resolution works on the active page table and
         // global frame refcounts; the pid only names the task in logs. The
         // deferred IRQ-kill drain writes a dying task's clear-tid word under
@@ -2152,6 +2186,51 @@ extern "C" fn page_fault_handler(stack_frame: &mut InterruptStackFrameValue, raw
                 )
             } {
                 kernel_core::fork::SharedFaultResult::Handled => return,
+                kernel_core::fork::SharedFaultResult::NeedsSwapIn(swap_pte) => {
+                    if error_code.contains(PageFaultErrorCode::USER_MODE)
+                        && stack_frame
+                            .cpu_flags
+                            .contains(x86_64::registers::rflags::RFlags::INTERRUPT_FLAG)
+                    {
+                        // All spinlocks have been released and we trapped directly from Ring-3
+                        // on the task's normal 16 KiB kernel stack with IF=1.
+                        x86_64::instructions::interrupts::enable();
+                        let res =
+                            kernel_core::swap::handle_swap_in_fault(pid, fault_addr, swap_pte);
+                        x86_64::instructions::interrupts::disable();
+                        match res {
+                            Ok(()) | Err(kernel_core::swap::SwapInError::Retry) => return,
+                            Err(kernel_core::swap::SwapInError::Fatal) => {
+                                klog_force!(
+                                    "MM: swap-in fault failed at {:#x} (pid {})",
+                                    fault_addr,
+                                    pid
+                                );
+                            }
+                        }
+                    }
+                }
+                kernel_core::fork::SharedFaultResult::NeedsUserfault {
+                    uffd,
+                    page_va,
+                    is_write,
+                    is_wp,
+                } => {
+                    if error_code.contains(PageFaultErrorCode::USER_MODE)
+                        && stack_frame
+                            .cpu_flags
+                            .contains(x86_64::registers::rflags::RFlags::INTERRUPT_FLAG)
+                    {
+                        x86_64::instructions::interrupts::enable();
+                        let res = kernel_core::userfaultfd::handle_userfault_block(
+                            pid, uffd, page_va, is_write, is_wp,
+                        );
+                        x86_64::instructions::interrupts::disable();
+                        if res.is_ok() {
+                            return;
+                        }
+                    }
+                }
                 kernel_core::fork::SharedFaultResult::Busy => {
                     assert_ne!(
                         mm::pt_lock_owner_cpu(),

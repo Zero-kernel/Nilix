@@ -670,6 +670,18 @@ pub trait Inode: Send + Sync {
 ///
 /// This wraps an inode with open state (offset, flags) and provides
 /// the standard file operations.
+/// Return `true` when `inode` is currently active as a swap area (`S_SWAPFILE`),
+/// which must reject userspace writes/truncates/writable shared mappings with `EBUSY`.
+#[inline]
+pub(crate) fn inode_is_active_swap(inode: &dyn Inode) -> bool {
+    if !kernel_core::swap::has_active_swap() {
+        return false;
+    }
+    inode
+        .stat()
+        .is_ok_and(|st| kernel_core::swap::is_active_swap_inode(st.dev, st.ino))
+}
+
 const MAX_SHARED_OFFSET_REFS: usize = isize::MAX as usize;
 
 struct SharedFileOffsetInner {
@@ -2253,6 +2265,13 @@ impl FileHandle {
         Ok(n)
     }
 
+    /// Return `true` when this handle's backing inode is currently active as a
+    /// swap area (`S_SWAPFILE`), which must reject userspace mutations (`EBUSY`).
+    #[inline]
+    pub(crate) fn is_active_swap_inode(&self) -> bool {
+        inode_is_active_swap(self.inode.as_ref())
+    }
+
     /// Write to current offset (or end if append mode)
     pub fn write(&self, data: &[u8]) -> Result<usize, FsError> {
         let flags = self.flags();
@@ -2261,6 +2280,9 @@ impl FileHandle {
         }
         if !self.is_special_cached() && self.pinned_mount().is_some_and(|m| m.is_readonly()) {
             return Err(FsError::ReadOnly);
+        }
+        if self.is_active_swap_inode() {
+            return Err(FsError::Busy);
         }
         if let Some(fifo) = self.offset.fifo_end() {
             return fifo.write(data, flags.is_nonblock());
@@ -2375,6 +2397,9 @@ impl FileHandle {
         }
         if !self.seekable {
             return Err(FsError::Seek);
+        }
+        if self.is_active_swap_inode() {
+            return Err(FsError::Busy);
         }
         let sync = flags.is_sync();
         let res = if flags.is_append() {
@@ -2647,6 +2672,9 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                 }
             }
         }
+        if inode_is_active_swap(self.inode.as_ref()) {
+            return Err(SyscallError::EBUSY);
+        }
         let sync = cur_flags.is_sync();
         // match `FileHandle::write` — use inode-level
         // atomic `append_write*` for O_APPEND and `write_buffered_at` for
@@ -2758,6 +2786,9 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         }
         if !self.seekable {
             return Err(SyscallError::ESPIPE);
+        }
+        if inode_is_active_swap(self.inode.as_ref()) {
+            return Err(SyscallError::EBUSY);
         }
         let sync = cur_flags.is_sync() || (rwf_flags & (RWF_DSYNC | RWF_SYNC) != 0);
         // Linux 6.9+ RWF_NOAPPEND overrides O_APPEND for this positioned write.
@@ -3166,6 +3197,9 @@ impl FileOps for FileHandle {
         {
             return Some(Err(SyscallError::ESPIPE));
         }
+        if self.is_active_swap_inode() {
+            return Some(Err(SyscallError::EBUSY));
+        }
         Some(
             self.inode
                 .fallocate(mode, offset, len)
@@ -3382,6 +3416,9 @@ impl FileOps for FileHandle {
         if !self.seekable {
             return Some(Err(SyscallError::ESPIPE));
         }
+        if self.is_active_swap_inode() {
+            return Some(Err(SyscallError::EBUSY));
+        }
         let res = if cur_flags.is_append() && !noappend {
             self.inode.append_write(data).map(|(c, _)| c)
         } else {
@@ -3433,6 +3470,9 @@ impl FileOps for FileHandle {
                     return Some(Err(SyscallError::EROFS));
                 }
             }
+        }
+        if self.is_active_swap_inode() {
+            return Some(Err(SyscallError::EBUSY));
         }
         let res = self.inode.truncate(len);
         if res.is_ok() {
@@ -3642,6 +3682,9 @@ impl FileOps for FileHandle {
                     return Some(Err(SyscallError::EROFS));
                 }
             }
+        }
+        if self.is_active_swap_inode() {
+            return Some(Err(SyscallError::EBUSY));
         }
         self.offset.with_offset_mut(|offset| {
             if cur_flags.is_append() {
@@ -3866,6 +3909,9 @@ impl kernel_core::process::MmapFileBacking for VfsMmapBacking {
     }
 
     fn try_on_shared_mmap_attach(&self, writable: bool) -> Result<(), SyscallError> {
+        if writable && inode_is_active_swap(self.inode.as_ref()) {
+            return Err(SyscallError::EBUSY);
+        }
         let reserved = if writable {
             self.reserve_mount_writer()?
         } else {
@@ -3888,6 +3934,9 @@ impl kernel_core::process::MmapFileBacking for VfsMmapBacking {
     }
 
     fn try_on_shared_mmap_upgrade_writable(&self) -> Result<(), SyscallError> {
+        if inode_is_active_swap(self.inode.as_ref()) {
+            return Err(SyscallError::EBUSY);
+        }
         let reserved = self.reserve_mount_writer()?;
         if let Err(err) = self
             .inode

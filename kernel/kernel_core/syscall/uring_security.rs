@@ -2930,16 +2930,269 @@ pub(super) fn sys_lsm_set_self_attr(
 // 4. memfd_secret(447) & map_shadow_stack(453)
 // ============================================================================
 
-/// memfd_secret(447) - create a direct-map-unmapped secret memory file descriptor.
+/// Maximum total size for a single `memfd_secret(447)` mapping (64 MiB).
+const SECRETMEM_MAX_SIZE: u64 = 64 * 1024 * 1024;
+
+struct SecretMemInner {
+    size: u64,
+    creating: bool,
+    backing: Option<Arc<crate::fork::SharedAnonPages>>,
+}
+
+/// Kernel state for a `memfd_secret(447)` file descriptor.
 ///
-/// Validates flags and fails closed with `EOPNOTSUPP` until kernel direct-map
-/// page unmapping for secretmem backing is implemented (never downgrading to an
-/// ordinary RAM-filesystem memfd).
+/// Pages are backed by `SharedAnonPages::try_new_secret` and eagerly unmapped
+/// from the kernel direct map on first `mmap(MAP_SHARED)`. Direct `read`/`write`
+/// syscalls are rejected with `EINVAL`, `ptrace`/`process_vm_rw` and core dumps
+/// cannot access them, and `SharedAnonPages::drop` remaps, zero-scrubs, and
+/// frees every physical frame once all mappings and descriptors are released.
+pub struct SecretMemState {
+    pub id: u64,
+    inner: spin::Mutex<SecretMemInner>,
+}
+
+impl SecretMemState {
+    fn try_new() -> Result<Arc<Self>, SyscallError> {
+        Arc::try_new(Self {
+            id: next_security_obj_id()?,
+            inner: spin::Mutex::new(SecretMemInner {
+                size: 0,
+                creating: false,
+                backing: None,
+            }),
+        })
+        .map_err(|_| SyscallError::ENOMEM)
+    }
+
+    pub(crate) fn ftruncate(&self, length: u64) -> Result<(), SyscallError> {
+        if length > SECRETMEM_MAX_SIZE {
+            return Err(SyscallError::EINVAL);
+        }
+        let mut guard = self.inner.lock();
+        if guard.backing.is_some() || guard.creating {
+            if guard.backing.is_some() && guard.size == length {
+                return Ok(());
+            }
+            return Err(SyscallError::EBUSY);
+        }
+        guard.size = length;
+        Ok(())
+    }
+
+    pub(crate) fn size(&self) -> u64 {
+        self.inner.lock().size
+    }
+}
+
+pub struct SecretMemFile {
+    pub state: Arc<SecretMemState>,
+}
+
+impl crate::process::FileOps for SecretMemFile {
+    fn clone_box(&self) -> Result<FileDescriptor, ()> {
+        let prepared = FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)?;
+        Ok(prepared.finalize(Self {
+            state: Arc::clone(&self.state),
+        }))
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+        self
+    }
+
+    fn type_name(&self) -> &'static str {
+        "secretmem"
+    }
+
+    fn try_ftruncate_fast(&self, len: u64) -> Option<Result<(), SyscallError>> {
+        Some(self.state.ftruncate(len))
+    }
+
+    fn stat(&self) -> Result<VfsStat, SyscallError> {
+        let mut st = default_anon_stat(self.state.id, 0o100600);
+        let sz = self.state.size();
+        st.size = sz as i64;
+        st.blocks = sz.saturating_add(511).div_euclid(512) as i64;
+        Ok(st)
+    }
+
+    fn direct_rw_arm(&self) -> Option<crate::poll::OwnedDirectRw> {
+        unsafe fn read_commit(
+            _ptr: *const (),
+            _is_write: bool,
+            _buf: &mut [u8],
+            _commit: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
+        ) -> Result<usize, SyscallError> {
+            Err(SyscallError::EINVAL)
+        }
+        unsafe fn write_fn(
+            _ptr: *const (),
+            _is_write: bool,
+            _buf: &[u8],
+        ) -> Result<usize, SyscallError> {
+            Err(SyscallError::EINVAL)
+        }
+        unsafe fn try_read_nb(
+            _ptr: *const (),
+            _is_write: bool,
+            _buf: &mut [core::mem::MaybeUninit<u8>],
+            _commit: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
+        ) -> Option<Result<usize, SyscallError>> {
+            Some(Err(SyscallError::EINVAL))
+        }
+        unsafe fn try_write_nb(
+            _ptr: *const (),
+            _is_write: bool,
+            _buf: &[u8],
+        ) -> Option<Result<usize, SyscallError>> {
+            Some(Err(SyscallError::EINVAL))
+        }
+        unsafe fn drop_owner(ptr: *const (), _is_write: bool) {
+            drop(Arc::from_raw(ptr as *const SecretMemState));
+        }
+        let raw = Arc::into_raw(Arc::clone(&self.state)) as *const ();
+        Some(unsafe {
+            crate::poll::OwnedDirectRw::from_raw_owned(
+                raw,
+                false,
+                read_commit,
+                write_fn,
+                try_read_nb,
+                try_write_nb,
+                drop_owner,
+            )
+        })
+    }
+}
+
+/// memfd_secret(447) - create a direct-map-unmapped secret memory file descriptor.
 pub(super) fn sys_memfd_secret(flags: u32) -> SyscallResult {
     if (flags & !O_CLOEXEC_U32) != 0 {
         return Err(SyscallError::EINVAL);
     }
-    Err(SyscallError::EOPNOTSUPP)
+    let state = SecretMemState::try_new()?;
+    install_anon_security_fd(SecretMemFile { state }, (flags & O_CLOEXEC_U32) != 0)
+}
+
+/// Handle `ftruncate(2)` on a `memfd_secret(447)` file descriptor.
+/// Returns `None` if `fd` is not a `SecretMemFile`.
+pub(super) fn try_secretmem_ftruncate(fd: i32, length: u64) -> Option<Result<(), SyscallError>> {
+    let pid = current_pid()?;
+    let process = get_process(pid)?;
+    let state = {
+        let proc = process.lock();
+        let desc = proc.get_fd(fd)?;
+        let sm = desc.as_any().downcast_ref::<SecretMemFile>()?;
+        Arc::clone(&sm.state)
+    };
+    Some(state.ftruncate(length))
+}
+
+/// Extract a cloned `Arc<SecretMemState>` and `owner_cgroup` under PCB lock if
+/// `fd` refers to a `memfd_secret(447)` descriptor.
+pub(super) fn extract_secretmem_for_mmap(
+    proc: &crate::process::Process,
+    fd: i32,
+) -> Option<(Arc<SecretMemState>, crate::cgroup::CgroupId)> {
+    let desc = proc.get_fd(fd)?;
+    let sm = desc.as_any().downcast_ref::<SecretMemFile>()?;
+    Some((Arc::clone(&sm.state), proc.cgroup_id))
+}
+
+/// Validate `mmap()` parameters for a `memfd_secret(447)` descriptor and eagerly
+/// allocate + unmap its backing physical pages from the kernel direct map.
+///
+/// Called outside `Process`/`MmState` locks because direct-map page unmapping
+/// acquires the kernel page-table lock and broadcasts a global TLB shootdown.
+pub(super) fn init_secretmem_mmap_backing(
+    state: &Arc<SecretMemState>,
+    owner_cgroup: crate::cgroup::CgroupId,
+    offset: u64,
+    length_aligned: usize,
+    is_shared: bool,
+    prot: i32,
+) -> Result<(Arc<crate::fork::SharedAnonPages>, usize), SyscallError> {
+    if !is_shared {
+        return Err(SyscallError::EINVAL);
+    }
+    if (offset & 0xfff) != 0 || length_aligned == 0 || (length_aligned & 0xfff) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    // Reject unknown prot bits or PROT_NONE (secretmem must be mapped with real perms).
+    if (prot & !0x7) != 0 || (prot & 0x7) == 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    // Enforce W^X; secretmem is intended for private key/credential storage.
+    if (prot & 0x4) != 0 {
+        return Err(SyscallError::EPERM);
+    }
+
+    let (existing_or_size, page_offset) = {
+        let mut guard = state.inner.lock();
+        if guard.size == 0 {
+            return Err(SyscallError::EINVAL);
+        }
+        let end = offset
+            .checked_add(length_aligned as u64)
+            .ok_or(SyscallError::EINVAL)?;
+        let size_aligned = guard
+            .size
+            .checked_add(0xfff)
+            .map(|v| v & !0xfff)
+            .ok_or(SyscallError::EINVAL)?;
+        if end > size_aligned {
+            return Err(SyscallError::EINVAL);
+        }
+        if let Some(existing) = guard.backing.as_ref() {
+            (Ok(Arc::clone(existing)), (offset / 0x1000) as usize)
+        } else if guard.creating {
+            return Err(SyscallError::EAGAIN);
+        } else {
+            guard.creating = true;
+            (Err(size_aligned as usize), (offset / 0x1000) as usize)
+        }
+    };
+
+    let backing = match existing_or_size {
+        Ok(existing) => existing,
+        Err(size_aligned) => {
+            struct CreatingGuard<'a> {
+                state: &'a SecretMemState,
+                committed: bool,
+            }
+            impl Drop for CreatingGuard<'_> {
+                fn drop(&mut self) {
+                    if !self.committed {
+                        self.state.inner.lock().creating = false;
+                    }
+                }
+            }
+            let mut creating_guard = CreatingGuard {
+                state,
+                committed: false,
+            };
+
+            // Materialize and direct-map-unmap every page BEFORE publishing `backing`,
+            // so OOM drops `created` cleanly without wedging `ftruncate` or leaving a
+            // half-unmapped backing published.
+            let created = crate::fork::SharedAnonPages::try_new_secret(size_aligned)
+                .map_err(|()| SyscallError::ENOMEM)?;
+            created
+                .ensure_all_secret_pages_allocated(owner_cgroup)
+                .map_err(|()| SyscallError::ENOMEM)?;
+
+            let mut guard = state.inner.lock();
+            guard.backing = Some(Arc::clone(&created));
+            guard.creating = false;
+            creating_guard.committed = true;
+            created
+        }
+    };
+    Ok((backing, page_offset))
 }
 
 /// map_shadow_stack(453) - map an Intel CET hardware shadow stack.
@@ -2971,173 +3224,16 @@ pub(super) fn sys_map_shadow_stack(addr: usize, size: usize, flags: u32) -> Sysc
 }
 
 // ============================================================================
-// 5. userfaultfd(323)
+// 5. userfaultfd(323) — full implementation in `crate::userfaultfd`
 // ============================================================================
 
-const UFFD_USER_MODE_ONLY: u32 = 1;
-const UFFD_API_VERSION: u64 = 0xAA;
-const UFFDIO_API: u64 = 0xc018_aa3f;
-const UFFDIO_REGISTER: u64 = 0xc020_aa00;
-const UFFDIO_UNREGISTER: u64 = 0x8010_aa01;
-const UFFDIO_WAKE: u64 = 0x8010_aa02;
-const UFFDIO_COPY: u64 = 0xc028_aa03;
-const UFFDIO_ZEROPAGE: u64 = 0xc020_aa04;
-const UFFDIO_REGISTER_MODE_MISSING: u64 = 1 << 0;
-const UFFDIO_REGISTER_MODE_WP: u64 = 1 << 1;
+pub use crate::userfaultfd::{
+    handle_uffd_ioctl, UffdioApi, UffdioCopy, UffdioRange, UffdioRegister, UffdioWriteprotect,
+    UffdioZeropage, UserfaultfdFile, UserfaultfdState, UFFD_USER_MODE_ONLY,
+};
 
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub(crate) struct UffdioApi {
-    pub api: u64,
-    pub features: u64,
-    pub ioctls: u64,
-}
-const _: () = assert!(core::mem::size_of::<UffdioApi>() == 24);
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub(crate) struct UffdioRange {
-    pub start: u64,
-    pub len: u64,
-}
-const _: () = assert!(core::mem::size_of::<UffdioRange>() == 16);
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub(crate) struct UffdioRegister {
-    pub range: UffdioRange,
-    pub mode: u64,
-    pub ioctls: u64,
-}
-const _: () = assert!(core::mem::size_of::<UffdioRegister>() == 32);
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub(crate) struct UffdioCopy {
-    pub dst: u64,
-    pub src: u64,
-    pub len: u64,
-    pub mode: u64,
-    pub copy: i64,
-}
-const _: () = assert!(core::mem::size_of::<UffdioCopy>() == 40);
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub(crate) struct UffdioZeropage {
-    pub range: UffdioRange,
-    pub mode: u64,
-    pub zeropage: i64,
-}
-const _: () = assert!(core::mem::size_of::<UffdioZeropage>() == 32);
-
-pub struct UserfaultfdState {
-    pub id: u64,
-    pub nonblock: AtomicBool,
-    pub api_initialized: AtomicBool,
-    pub ranges: spin::Mutex<mm::AdmittedVec<(u64, u64, u64)>>,
-}
-
-pub struct UserfaultfdFile {
-    pub state: Arc<UserfaultfdState>,
-}
-
-impl crate::process::FileOps for UserfaultfdFile {
-    fn clone_box(&self) -> Result<FileDescriptor, ()> {
-        let prepared = FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)?;
-        Ok(prepared.finalize(Self {
-            state: Arc::clone(&self.state),
-        }))
-    }
-
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
-        self
-    }
-
-    fn type_name(&self) -> &'static str {
-        "userfaultfd"
-    }
-
-    fn status_flags(&self) -> Result<u32, SyscallError> {
-        Ok(if self.state.nonblock.load(Ordering::Acquire) {
-            O_NONBLOCK_U32
-        } else {
-            0
-        })
-    }
-
-    fn set_status_flags(&self, flags: u32) -> Result<(), SyscallError> {
-        self.state
-            .nonblock
-            .store((flags & O_NONBLOCK_U32) != 0, Ordering::Release);
-        Ok(())
-    }
-
-    fn stat(&self) -> Result<VfsStat, SyscallError> {
-        Ok(default_anon_stat(self.state.id, 0o100600))
-    }
-
-    fn direct_rw_arm(&self) -> Option<crate::poll::OwnedDirectRw> {
-        unsafe fn read_commit(
-            ptr: *const (),
-            _is_write: bool,
-            buf: &mut [u8],
-            _commit: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
-        ) -> Result<usize, SyscallError> {
-            let st = &*(ptr as *const UserfaultfdState);
-            if buf.len() < 32 {
-                return Err(SyscallError::EINVAL);
-            }
-            if !st.api_initialized.load(Ordering::Acquire) {
-                return Err(SyscallError::EINVAL);
-            }
-            Err(SyscallError::EAGAIN)
-        }
-        unsafe fn write_fn(
-            _ptr: *const (),
-            _is_write: bool,
-            _buf: &[u8],
-        ) -> Result<usize, SyscallError> {
-            Err(SyscallError::EINVAL)
-        }
-        unsafe fn try_read_nb(
-            _ptr: *const (),
-            _is_write: bool,
-            _buf: &mut [core::mem::MaybeUninit<u8>],
-            _commit: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
-        ) -> Option<Result<usize, SyscallError>> {
-            None
-        }
-        unsafe fn try_write_nb(
-            _ptr: *const (),
-            _is_write: bool,
-            _buf: &[u8],
-        ) -> Option<Result<usize, SyscallError>> {
-            Some(Err(SyscallError::EINVAL))
-        }
-        unsafe fn drop_owner(ptr: *const (), _is_write: bool) {
-            drop(Arc::from_raw(ptr as *const UserfaultfdState));
-        }
-        let raw = Arc::into_raw(Arc::clone(&self.state)) as *const ();
-        Some(unsafe {
-            crate::poll::OwnedDirectRw::from_raw_owned(
-                raw,
-                false,
-                read_commit,
-                write_fn,
-                try_read_nb,
-                try_write_nb,
-                drop_owner,
-            )
-        })
-    }
-}
-
-/// userfaultfd(323) - create a user-space page fault handling descriptor.
+/// userfaultfd(323) - create a user-space page fault handling descriptor bound
+/// to the calling process's address space (`MmState`).
 pub(super) fn sys_userfaultfd(flags: u32) -> SyscallResult {
     const VALID_UFFD_FLAGS: u32 = O_CLOEXEC_U32 | O_NONBLOCK_U32 | UFFD_USER_MODE_ONLY;
     if (flags & !VALID_UFFD_FLAGS) != 0 {
@@ -3149,131 +3245,21 @@ pub(super) fn sys_userfaultfd(flags: u32) -> SyscallResult {
     {
         return Err(SyscallError::EPERM);
     }
-    let state = Arc::try_new(UserfaultfdState {
-        id: next_security_obj_id()?,
-        nonblock: AtomicBool::new((flags & O_NONBLOCK_U32) != 0),
-        api_initialized: AtomicBool::new(false),
-        ranges: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let (owner_tgid, owner_mm, owner_mm_gen) = crate::process::with_process_ref(pid, |process| {
+        let proc = process.lock();
+        let gen = proc.mm.lock().mm_exec_gen;
+        (proc.tgid, Arc::downgrade(&proc.mm), gen)
     })
-    .map_err(|_| SyscallError::ENOMEM)?;
+    .ok_or(SyscallError::ESRCH)?;
+    let state = UserfaultfdState::try_new(
+        next_security_obj_id()?,
+        owner_tgid,
+        owner_mm,
+        owner_mm_gen,
+        (flags & O_NONBLOCK_U32) != 0,
+    )?;
     install_anon_security_fd(UserfaultfdFile { state }, (flags & O_CLOEXEC_U32) != 0)
-}
-
-fn handle_uffd_ioctl(st: &UserfaultfdState, cmd: u64, arg: u64) -> SyscallResult {
-    match cmd {
-        UFFDIO_API => {
-            let mut api: UffdioApi = copy_struct_in(arg as *const u8)?;
-            if api.api != UFFD_API_VERSION {
-                return Err(SyscallError::EINVAL);
-            }
-            if st.api_initialized.swap(true, Ordering::AcqRel) {
-                return Err(SyscallError::EINVAL);
-            }
-            api.features = 0;
-            // Advertise only UFFDIO_API (bit 0x3f); missing/wp fault delivery is not yet wired.
-            api.ioctls = 1u64 << 0x3f;
-            copy_struct_out(arg as *mut u8, &api)?;
-            Ok(0)
-        }
-        UFFDIO_REGISTER => {
-            if !st.api_initialized.load(Ordering::Acquire) {
-                return Err(SyscallError::EINVAL);
-            }
-            let reg: UffdioRegister = copy_struct_in(arg as *const u8)?;
-            if reg.range.len == 0
-                || (reg.range.start & 0xfff) != 0
-                || (reg.range.len & 0xfff) != 0
-                || reg.mode == 0
-                || (reg.mode & !(UFFDIO_REGISTER_MODE_MISSING | UFFDIO_REGISTER_MODE_WP)) != 0
-            {
-                return Err(SyscallError::EINVAL);
-            }
-            // Fail closed until page-fault delivery into userfaultfd queues is wired.
-            Err(SyscallError::EOPNOTSUPP)
-        }
-        UFFDIO_UNREGISTER => {
-            if !st.api_initialized.load(Ordering::Acquire) {
-                return Err(SyscallError::EINVAL);
-            }
-            let range: UffdioRange = copy_struct_in(arg as *const u8)?;
-            if range.len == 0 || (range.start & 0xfff) != 0 || (range.len & 0xfff) != 0 {
-                return Err(SyscallError::EINVAL);
-            }
-            let mut ranges = st.ranges.lock();
-            let mut idx = 0usize;
-            while idx < ranges.len() {
-                let (s, l, _) = ranges.as_slice()[idx];
-                if s == range.start && l == range.len {
-                    let _ = ranges.remove(idx);
-                } else {
-                    idx += 1;
-                }
-            }
-            Ok(0)
-        }
-        UFFDIO_WAKE => {
-            if !st.api_initialized.load(Ordering::Acquire) {
-                return Err(SyscallError::EINVAL);
-            }
-            let range: UffdioRange = copy_struct_in(arg as *const u8)?;
-            if range.len == 0 || (range.start & 0xfff) != 0 || (range.len & 0xfff) != 0 {
-                return Err(SyscallError::EINVAL);
-            }
-            Ok(0)
-        }
-        UFFDIO_COPY => {
-            if !st.api_initialized.load(Ordering::Acquire) {
-                return Err(SyscallError::EINVAL);
-            }
-            let mut cp: UffdioCopy = copy_struct_in(arg as *const u8)?;
-            if cp.len == 0 || (cp.dst & 0xfff) != 0 || (cp.len & 0xfff) != 0 || cp.len > 1024 * 1024
-            {
-                return Err(SyscallError::EINVAL);
-            }
-            let mut page_buf = [0u8; 4096];
-            let mut done = 0usize;
-            while done < cp.len as usize {
-                let s = (cp.src as usize)
-                    .checked_add(done)
-                    .ok_or(SyscallError::EFAULT)? as *const u8;
-                let d = (cp.dst as usize)
-                    .checked_add(done)
-                    .ok_or(SyscallError::EFAULT)? as *mut u8;
-                copy_from_user(&mut page_buf, s)?;
-                copy_to_user(d, &page_buf)?;
-                done += 4096;
-            }
-            cp.copy = done as i64;
-            copy_struct_out(arg as *mut u8, &cp)?;
-            Ok(0)
-        }
-        UFFDIO_ZEROPAGE => {
-            if !st.api_initialized.load(Ordering::Acquire) {
-                return Err(SyscallError::EINVAL);
-            }
-            let mut zp: UffdioZeropage = copy_struct_in(arg as *const u8)?;
-            if zp.range.len == 0
-                || (zp.range.start & 0xfff) != 0
-                || (zp.range.len & 0xfff) != 0
-                || zp.range.len > 1024 * 1024
-            {
-                return Err(SyscallError::EINVAL);
-            }
-            let zeros = [0u8; 4096];
-            let mut done = 0usize;
-            while done < zp.range.len as usize {
-                let d = (zp.range.start as usize)
-                    .checked_add(done)
-                    .ok_or(SyscallError::EFAULT)? as *mut u8;
-                copy_to_user(d, &zeros)?;
-                done += 4096;
-            }
-            zp.zeropage = done as i64;
-            copy_struct_out(arg as *mut u8, &zp)?;
-            Ok(0)
-        }
-        _ => Err(SyscallError::ENOTTY),
-    }
 }
 
 // ============================================================================
@@ -4341,6 +4327,7 @@ pub(super) fn try_security_fd_ioctl(fd: i32, cmd: u64, arg: u64) -> Option<Sysca
     })
     .flatten()?;
 
+    let cmd = cmd & 0xffff_ffff;
     Some(match kind {
         Kind::Uffd(st) => handle_uffd_ioctl(&st, cmd, arg),
         Kind::Perf(st) => match cmd {

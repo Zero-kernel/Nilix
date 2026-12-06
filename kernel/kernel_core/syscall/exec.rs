@@ -1220,6 +1220,7 @@ pub(super) fn exec_from_bytes(
         cloexec_closed,
         old_shared_regions,
         old_file_regions,
+        old_uffd_ranges,
         exec_tgid,
         displaced_exe_path,
         displaced_lsm_attrs,
@@ -1230,6 +1231,7 @@ pub(super) fn exec_from_bytes(
         debug_assert_eq!(proc.user_memory_space, new_user_memory_space);
         let old_shared_regions;
         let old_file_regions;
+        let old_uffd_ranges;
 
         // M0 #1: store the actual entry stack pointer (matches the CLONE-with-stack
         // convention at sys_clone, and what procfs reports), not the loader's top.
@@ -1330,9 +1332,15 @@ pub(super) fn exec_from_bytes(
                     &mut old_mm.file_regions,
                     mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
                 );
+                old_uffd_ranges = core::mem::replace(
+                    &mut old_mm.uffd_ranges,
+                    mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                );
+                old_mm.mm_exec_gen = old_mm.mm_exec_gen.wrapping_add(1);
             } else {
                 old_shared_regions = mm::AdmittedMap::new(mm::HeapClass::CoreProcess);
                 old_file_regions = mm::AdmittedMap::new(mm::HeapClass::CoreProcess);
+                old_uffd_ranges = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
             }
         } else {
             let cgroup_id = proc.cgroup_id;
@@ -1412,6 +1420,11 @@ pub(super) fn exec_from_bytes(
                 &mut mm.file_regions,
                 mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             );
+            old_uffd_ranges = core::mem::replace(
+                &mut mm.uffd_ranges,
+                mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            );
+            mm.mm_exec_gen = mm.mm_exec_gen.wrapping_add(1);
             mm.mmap_regions.clear();
             mm.reset_lazy_anon_cache_empty();
             mm.next_mmap_addr = security::randomized_mmap_base(crate::process::DEFAULT_MMAP_BASE);
@@ -1611,6 +1624,7 @@ pub(super) fn exec_from_bytes(
             cloexec_closed,
             old_shared_regions,
             old_file_regions,
+            old_uffd_ranges,
             exec_tgid,
             displaced_exe_path,
             displaced_lsm_attrs,
@@ -1722,6 +1736,10 @@ pub(super) fn exec_from_bytes(
     // walk and are released only after every leaf has been detached.
     drop(old_shared_regions);
     drop(old_file_regions);
+    for r in old_uffd_ranges.as_slice() {
+        r.uffd.wake_range(r.start, r.end.saturating_sub(r.start));
+    }
+    drop(old_uffd_ranges);
     drop(owned_old_mm);
 
     // N4: Wake a parent suspended in `sys_clone(CLONE_VFORK)` now that this

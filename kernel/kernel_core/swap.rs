@@ -1,0 +1,1519 @@
+//! Linux-compatible Swap Subsystem (`swapon(167)`, `swapoff(168)`, `MADV_PAGEOUT`,
+//! `#PF` synchronous swap-in, `/proc/swaps`, and `/proc/meminfo` Swap accounting).
+//!
+//! # Lock Ordering
+//!
+//! `SWAP_AREAS` is a **strict leaf spinlock**:
+//! - It is NEVER held across VFS I/O, heap allocation, frame allocation, or
+//!   acquiring `PROCESS_TABLE`, `Process`, `MmState`, or `AS_PT_LOCK`.
+//! - Any path needing VFS I/O clones `Arc<SwapArea>` under `SWAP_AREAS`, drops
+//!   the lock, and executes `read_at`/`write_at` completely outside all locks.
+//! - `#PF` demand-fault detection only inspects raw PTE bits (`is_swap_pte`) and
+//!   returns `NeedsSwapIn(raw)` after releasing all spinlocks; `page_fault_handler`
+//!   then re-enables interrupts (`sti`) and calls [`handle_swap_in_fault`].
+
+use alloc::sync::Arc;
+use core::fmt::Write as _;
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicUsize, Ordering};
+use spin::Mutex;
+use x86_64::structures::paging::{
+    FrameAllocator as _, FrameDeallocator as _, Page, PageTableFlags, PhysFrame, Size4KiB,
+};
+use x86_64::{PhysAddr, VirtAddr};
+
+use crate::fork::PAGE_REF_COUNT;
+use crate::process::{
+    current_pid, get_process, FileDescriptor, ProcessArc, ProcessId, ProcessState, PROCESS_TABLE,
+};
+use crate::syscall::SyscallError;
+use mm::memory::FrameAllocator;
+use mm::page_table::{
+    decode_swap_pte, encode_swap_pte, is_swap_pte, register_swap_pte_drop_hook,
+    with_user_root_manager_sync,
+};
+
+/// Maximum simultaneously active swap areas (4-bit `swap_type` supports up to 16;
+/// 8 keeps the static registry compact).
+pub const MAX_SWAP_AREAS: usize = 8;
+
+/// Maximum usable swap pages per swap area (262,144 pages = 1 GiB -> 512 KiB slot table).
+const MAX_SWAP_PAGES_PER_AREA: u32 = 262_144;
+
+/// Maximum bad page entries in a Linux v1 `SWAPSPACE2` header (`1024 + 12 + 637*4 <= 4086`).
+const MAX_SWAP_BADPAGES: u32 = 637;
+
+/// Linux `SWAP_FLAG_*` bits for `swapon(2)`.
+pub const SWAP_FLAG_PREFER: i32 = 0x8000;
+pub const SWAP_FLAG_PRIO_MASK: i32 = 0x7fff;
+pub const SWAP_FLAG_DISCARD: i32 = 0x10000;
+pub const SWAP_FLAG_DISCARD_ONCE: i32 = 0x20000;
+pub const SWAP_FLAG_DISCARD_PAGES: i32 = 0x40000;
+pub const SWAP_VALID_FLAGS: i32 = SWAP_FLAG_PREFER
+    | SWAP_FLAG_PRIO_MASK
+    | SWAP_FLAG_DISCARD
+    | SWAP_FLAG_DISCARD_ONCE
+    | SWAP_FLAG_DISCARD_PAGES;
+
+/// Reserved slot refcount sentinel (header page 0 or listed badpage).
+const SLOT_RESERVED: u16 = u16::MAX;
+/// Maximum active reference count on a single swap slot before refusing `dup`.
+const SLOT_MAX_REFCOUNT: u16 = u16::MAX - 2;
+
+/// VFS callbacks registered by the `vfs` crate for opening and performing
+/// positional 4 KiB I/O on swap backing files without touching process FD tables.
+#[derive(Clone, Copy)]
+pub struct VfsSwapCallbacks {
+    /// Open `path` read-write as a regular file or block device, returning
+    /// `(FileDescriptor, dev, ino, byte_size)`.
+    pub open: fn(&str) -> Result<(FileDescriptor, u64, u64, u64), SyscallError>,
+    /// Positional read directly against the backing inode.
+    pub read_at: fn(&FileDescriptor, u64, &mut [u8]) -> Result<usize, SyscallError>,
+    /// Positional write directly against the backing inode.
+    pub write_at: fn(&FileDescriptor, u64, &[u8]) -> Result<usize, SyscallError>,
+}
+
+static VFS_SWAP_CALLBACKS: spin::Once<VfsSwapCallbacks> = spin::Once::new();
+
+/// Register VFS swap file I/O callbacks and wire the `mm` Swap PTE drop hook.
+pub fn register_vfs_swap_callbacks(callbacks: VfsSwapCallbacks) {
+    register_swap_pte_drop_hook(free_swap_slot);
+    VFS_SWAP_CALLBACKS.call_once(|| callbacks);
+}
+
+#[inline]
+fn swap_callbacks() -> Result<&'static VfsSwapCallbacks, SyscallError> {
+    VFS_SWAP_CALLBACKS.get().ok_or(SyscallError::EOPNOTSUPP)
+}
+
+/// Validated metadata parsed from page 0 of a Linux `SWAPSPACE2` v1 swap header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwapHeaderInfo {
+    pub version: u32,
+    pub last_page: u32,
+    pub nr_badpages: u32,
+}
+
+/// Validate a 4 KiB Linux `SWAPSPACE2` v1 header against `file_size`.
+pub fn validate_swap_header(
+    page0: &[u8; 4096],
+    file_size: u64,
+) -> Result<SwapHeaderInfo, SyscallError> {
+    if &page0[4086..4096] != b"SWAPSPACE2" {
+        return Err(SyscallError::EINVAL);
+    }
+    let version = u32::from_le_bytes([page0[1024], page0[1025], page0[1026], page0[1027]]);
+    let last_page = u32::from_le_bytes([page0[1028], page0[1029], page0[1030], page0[1031]]);
+    let nr_badpages = u32::from_le_bytes([page0[1032], page0[1033], page0[1034], page0[1035]]);
+
+    if version != 1 || last_page == 0 || nr_badpages > MAX_SWAP_BADPAGES {
+        return Err(SyscallError::EINVAL);
+    }
+    let required_bytes = (last_page as u64)
+        .checked_add(1)
+        .and_then(|p| p.checked_mul(4096))
+        .ok_or(SyscallError::EINVAL)?;
+    if file_size < required_bytes {
+        return Err(SyscallError::EINVAL);
+    }
+    if last_page > MAX_SWAP_PAGES_PER_AREA {
+        return Err(SyscallError::EINVAL);
+    }
+    Ok(SwapHeaderInfo {
+        version,
+        last_page,
+        nr_badpages,
+    })
+}
+
+struct SwapArea {
+    swap_type: u8,
+    path: mm::AdmittedString,
+    dev: u64,
+    ino: u64,
+    priority: i16,
+    last_page: u32,
+    total_slots: u32,
+    file: FileDescriptor,
+    /// Per-slot reference counts (`len == last_page + 1`).
+    /// Index 0 is the swap header (`SLOT_RESERVED`).
+    slots: mm::AdmittedVec<AtomicU16>,
+    used_slots: AtomicU32,
+    next_hint: AtomicU32,
+    swapoff_in_progress: AtomicBool,
+}
+
+enum SwapSlot {
+    Empty,
+    Activating { dev: u64, ino: u64 },
+    Active(Arc<SwapArea>),
+}
+
+impl SwapSlot {
+    #[inline]
+    fn as_active(&self) -> Option<&Arc<SwapArea>> {
+        match self {
+            SwapSlot::Active(area) => Some(area),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn matches_inode(&self, dev: u64, ino: u64) -> bool {
+        match self {
+            SwapSlot::Empty => false,
+            SwapSlot::Activating { dev: d, ino: i } => *d == dev && *i == ino,
+            SwapSlot::Active(area) => area.dev == dev && area.ino == ino,
+        }
+    }
+}
+
+static SWAP_AREAS: Mutex<[SwapSlot; MAX_SWAP_AREAS]> =
+    Mutex::new([const { SwapSlot::Empty }; MAX_SWAP_AREAS]);
+static ACTIVE_SWAP_COUNT: AtomicUsize = AtomicUsize::new(0);
+static NEXT_AUTO_PRIO: AtomicU32 = AtomicU32::new(2);
+
+/// Fast lock-free check used on the `#PF`, usercopy, and VFS hot paths to skip
+/// swap inspection when no swap areas are active.
+#[inline]
+pub fn has_active_swap() -> bool {
+    ACTIVE_SWAP_COUNT.load(Ordering::Acquire) != 0
+}
+
+/// Return `true` if `(dev, ino)` is currently backing an active or activating
+/// swap area (Linux `IS_SWAPFILE` write/truncate protection).
+pub fn is_active_swap_inode(dev: u64, ino: u64) -> bool {
+    if !has_active_swap() {
+        return false;
+    }
+    let guard = SWAP_AREAS.lock();
+    guard.iter().any(|slot| slot.matches_inode(dev, ino))
+}
+
+/// Return aggregate `(total_kb, used_kb)` across all active swap areas.
+pub fn swap_stats_kb() -> (usize, usize) {
+    if !has_active_swap() {
+        return (0, 0);
+    }
+    let guard = SWAP_AREAS.lock();
+    let mut total_pages: usize = 0;
+    let mut used_pages: usize = 0;
+    for area in guard.iter().filter_map(SwapSlot::as_active) {
+        total_pages = total_pages.saturating_add(area.total_slots as usize);
+        used_pages = used_pages.saturating_add(area.used_slots.load(Ordering::Relaxed) as usize);
+    }
+    (total_pages.saturating_mul(4), used_pages.saturating_mul(4))
+}
+
+/// Format `/proc/swaps` output using fallible `HeapClass::Procfs` allocation.
+pub fn format_proc_swaps() -> Result<mm::AdmittedString, SyscallError> {
+    let mut out = mm::AdmittedString::new(mm::HeapClass::Procfs);
+    out.try_push_str("Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n")
+        .map_err(|_| SyscallError::ENOMEM)?;
+
+    // Snapshot active areas outside formatting so we never allocate while holding SWAP_AREAS.
+    let mut snapshot: [Option<Arc<SwapArea>>; MAX_SWAP_AREAS] = [const { None }; MAX_SWAP_AREAS];
+    {
+        let guard = SWAP_AREAS.lock();
+        for (dst, src) in snapshot.iter_mut().zip(guard.iter()) {
+            *dst = src.as_active().map(Arc::clone);
+        }
+    }
+
+    for area in snapshot.iter().flatten() {
+        let size_kb = (area.total_slots as u64).saturating_mul(4);
+        let used_kb = (area.used_slots.load(Ordering::Relaxed) as u64).saturating_mul(4);
+        out.try_push_str(area.path.as_str())
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let mut line_buf = [0u8; 96];
+        let mut w = FixedBufWriter::new(&mut line_buf);
+        let _ = write!(
+            w,
+            "\t\t\t\tfile\t\t{}\t\t{}\t\t{}\n",
+            size_kb, used_kb, area.priority
+        );
+        out.try_push_str(w.as_str())
+            .map_err(|_| SyscallError::ENOMEM)?;
+    }
+    Ok(out)
+}
+
+struct FixedBufWriter<'a> {
+    buf: &'a mut [u8],
+    len: usize,
+}
+
+impl<'a> FixedBufWriter<'a> {
+    fn new(buf: &'a mut [u8]) -> Self {
+        Self { buf, len: 0 }
+    }
+
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl core::fmt::Write for FixedBufWriter<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let bytes = s.as_bytes();
+        let avail = self.buf.len().saturating_sub(self.len);
+        let n = bytes.len().min(avail);
+        self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
+        self.len += n;
+        Ok(())
+    }
+}
+
+fn alloc_zeroed_page_buf() -> Result<mm::AdmittedVec<u8>, SyscallError> {
+    let mut buf = mm::AdmittedVec::<u8>::new(mm::HeapClass::CoreProcess);
+    buf.try_reserve_exact(4096)
+        .map_err(|_| SyscallError::ENOMEM)?;
+    let zeros = [0u8; 256];
+    for _ in 0..16 {
+        buf.try_extend_from_slice(&zeros)
+            .map_err(|_| SyscallError::ENOMEM)?;
+    }
+    Ok(buf)
+}
+
+/// Enable swapping on `path` (`swapon(167)`).
+pub fn swapon_path(path: &str, swapflags: i32) -> Result<(), SyscallError> {
+    if (swapflags & !SWAP_VALID_FLAGS) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    register_swap_pte_drop_hook(free_swap_slot);
+    let cb = swap_callbacks()?;
+
+    let (file, dev, ino, file_size) = (cb.open)(path)?;
+    if file_size < 8192 {
+        return Err(SyscallError::EINVAL);
+    }
+
+    // Heap-allocate the 4 KiB header scratch buffer to keep kernel stack usage small.
+    let mut header_buf = alloc_zeroed_page_buf()?;
+    let n = (cb.read_at)(&file, 0, header_buf.as_mut_slice())?;
+    if n < 4096 {
+        return Err(SyscallError::EINVAL);
+    }
+    let page0: &[u8; 4096] = header_buf
+        .as_slice()
+        .try_into()
+        .map_err(|_| SyscallError::EINVAL)?;
+    let info = validate_swap_header(page0, file_size)?;
+
+    let slot_count = (info.last_page as usize)
+        .checked_add(1)
+        .ok_or(SyscallError::EINVAL)?;
+    let mut slots = mm::AdmittedVec::<AtomicU16>::new(mm::HeapClass::CoreProcess);
+    slots
+        .try_reserve_exact(slot_count)
+        .map_err(|_| SyscallError::ENOMEM)?;
+    for idx in 0..slot_count {
+        let init = if idx == 0 { SLOT_RESERVED } else { 0 };
+        slots
+            .try_push(AtomicU16::new(init))
+            .map_err(|_| SyscallError::ENOMEM)?;
+    }
+
+    // Mark any bad pages listed at offset 1536 (Linux `union swap_header.info.badpages`).
+    let mut bad_marked = 0u32;
+    for i in 0..info.nr_badpages as usize {
+        let off = 1536 + i * 4;
+        if off + 4 > 4086 {
+            return Err(SyscallError::EINVAL);
+        }
+        let bad_pg =
+            u32::from_le_bytes([page0[off], page0[off + 1], page0[off + 2], page0[off + 3]]);
+        if bad_pg == 0 || bad_pg > info.last_page {
+            return Err(SyscallError::EINVAL);
+        }
+        if slots[bad_pg as usize].swap(SLOT_RESERVED, Ordering::Relaxed) == 0 {
+            bad_marked = bad_marked.saturating_add(1);
+        }
+    }
+    let total_slots = info.last_page.saturating_sub(bad_marked);
+    if total_slots == 0 {
+        return Err(SyscallError::EINVAL);
+    }
+
+    let priority: i16 = if (swapflags & SWAP_FLAG_PREFER) != 0 {
+        (swapflags & SWAP_FLAG_PRIO_MASK) as i16
+    } else {
+        // lint-fetch-add: allow
+        let seq = NEXT_AUTO_PRIO.fetch_add(1, Ordering::Relaxed);
+        -((seq.min(32767)) as i16)
+    };
+
+    let path_str = mm::AdmittedString::try_from_str(mm::HeapClass::CoreProcess, path)
+        .map_err(|_| SyscallError::ENOMEM)?;
+
+    // Reserve a free swap slot under the leaf lock, rejecting duplicate `(dev, ino)`,
+    // then release `SWAP_AREAS` BEFORE allocating `Arc<SwapArea>` or dropping any
+    // owned descriptor/vector on error.
+    let free_idx = {
+        let mut guard = SWAP_AREAS.lock();
+        if guard.iter().any(|s| s.matches_inode(dev, ino)) {
+            drop(guard);
+            return Err(SyscallError::EBUSY);
+        }
+        let Some(idx) = guard.iter().position(|s| matches!(s, SwapSlot::Empty)) else {
+            drop(guard);
+            return Err(SyscallError::EPERM);
+        };
+        guard[idx] = SwapSlot::Activating { dev, ino };
+        idx
+    };
+
+    struct ActivatingRollback {
+        idx: usize,
+        committed: bool,
+    }
+    impl Drop for ActivatingRollback {
+        fn drop(&mut self) {
+            if !self.committed {
+                let mut guard = SWAP_AREAS.lock();
+                guard[self.idx] = SwapSlot::Empty;
+            }
+        }
+    }
+    let mut rollback = ActivatingRollback {
+        idx: free_idx,
+        committed: false,
+    };
+
+    let area = Arc::try_new(SwapArea {
+        swap_type: free_idx as u8,
+        path: path_str,
+        dev,
+        ino,
+        priority,
+        last_page: info.last_page,
+        total_slots,
+        file,
+        slots,
+        used_slots: AtomicU32::new(0),
+        next_hint: AtomicU32::new(1),
+        swapoff_in_progress: AtomicBool::new(false),
+    })
+    .map_err(|_| SyscallError::ENOMEM)?;
+
+    {
+        let mut guard = SWAP_AREAS.lock();
+        guard[free_idx] = SwapSlot::Active(area);
+        // Bounded by MAX_SWAP_AREAS (8).
+        // lint-fetch-add: allow
+        ACTIVE_SWAP_COUNT.fetch_add(1, Ordering::Release);
+        rollback.committed = true;
+    }
+    Ok(())
+}
+
+/// Allocate one free swap slot (`refcount = 1`) from the highest-priority active
+/// swap area that is not undergoing `swapoff`.
+fn alloc_swap_slot() -> Option<(Arc<SwapArea>, u8, u32)> {
+    // Snapshot candidate Arcs under `SWAP_AREAS` and immediately drop the lock
+    // so scanning `area.slots` (up to 262,144 entries) runs completely lock-free.
+    let mut cands: [Option<Arc<SwapArea>>; MAX_SWAP_AREAS] = [const { None }; MAX_SWAP_AREAS];
+    let mut count = 0usize;
+    {
+        let guard = SWAP_AREAS.lock();
+        for area in guard.iter().filter_map(SwapSlot::as_active) {
+            if !area.swapoff_in_progress.load(Ordering::Acquire)
+                && area.used_slots.load(Ordering::Relaxed) < area.total_slots
+            {
+                cands[count] = Some(Arc::clone(area));
+                count += 1;
+            }
+        }
+    }
+
+    // Simple insertion sort descending by priority (N <= 8).
+    for i in 1..count {
+        let mut j = i;
+        while j > 0 {
+            let cur_prio = cands[j].as_ref().unwrap().priority;
+            let prev_prio = cands[j - 1].as_ref().unwrap().priority;
+            if prev_prio >= cur_prio {
+                break;
+            }
+            cands.swap(j, j - 1);
+            j -= 1;
+        }
+    }
+
+    for area in cands[..count].iter().flatten() {
+        if area.swapoff_in_progress.load(Ordering::Acquire) {
+            continue;
+        }
+        let last = area.last_page;
+        let start = area.next_hint.load(Ordering::Relaxed).clamp(1, last);
+        for offset in 0..last {
+            let candidate = if start + offset <= last {
+                start + offset
+            } else {
+                start + offset - last
+            };
+            if area.slots[candidate as usize]
+                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                // Bounded by total_slots <= MAX_SWAP_PAGES_PER_AREA (262,144).
+                // lint-fetch-add: allow
+                area.used_slots.fetch_add(1, Ordering::AcqRel);
+                if area.swapoff_in_progress.load(Ordering::Acquire) {
+                    // Race with concurrent swapoff: roll back our claim and skip this area.
+                    area.slots[candidate as usize].store(0, Ordering::Release);
+                    area.used_slots.fetch_sub(1, Ordering::AcqRel);
+                    break;
+                }
+                let next = if candidate < last { candidate + 1 } else { 1 };
+                area.next_hint.store(next, Ordering::Relaxed);
+                return Some((Arc::clone(area), area.swap_type, candidate));
+            }
+        }
+    }
+    None
+}
+
+/// Increment the reference count of a Swap PTE (used during `fork` and `mremap`).
+///
+/// Strict leaf operation: acquires only `SWAP_AREAS` briefly, never allocates.
+pub fn dup_swap_slot(raw_pte: u64) -> bool {
+    let Some((swap_type, swap_slot, _, _, _)) = decode_swap_pte(raw_pte) else {
+        return false;
+    };
+    let guard = SWAP_AREAS.lock();
+    let Some(area) = guard.get(swap_type as usize).and_then(SwapSlot::as_active) else {
+        return false;
+    };
+    let Some(rc) = area.slots.get(swap_slot as usize) else {
+        return false;
+    };
+    let mut cur = rc.load(Ordering::Acquire);
+    loop {
+        if cur == 0 || cur >= SLOT_MAX_REFCOUNT {
+            return false;
+        }
+        match rc.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+enum SwapPin {
+    Pinned(Arc<SwapArea>, u32),
+    AlreadyFreed,
+    Saturated,
+}
+
+/// Pin a swap slot (+1 refcount) and return `(Arc<SwapArea>, swap_slot)` so
+/// concurrent swap-in readers cannot race with slot reallocation.
+fn pin_swap_slot_for_read(raw_pte: u64) -> SwapPin {
+    let Some((swap_type, swap_slot, _, _, _)) = decode_swap_pte(raw_pte) else {
+        return SwapPin::AlreadyFreed;
+    };
+    let guard = SWAP_AREAS.lock();
+    let Some(area) = guard.get(swap_type as usize).and_then(SwapSlot::as_active) else {
+        return SwapPin::AlreadyFreed;
+    };
+    let Some(rc) = area.slots.get(swap_slot as usize) else {
+        return SwapPin::AlreadyFreed;
+    };
+    let mut cur = rc.load(Ordering::Acquire);
+    loop {
+        if cur == 0 || cur == SLOT_RESERVED {
+            return SwapPin::AlreadyFreed;
+        }
+        if cur >= SLOT_MAX_REFCOUNT {
+            return SwapPin::Saturated;
+        }
+        match rc.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return SwapPin::Pinned(Arc::clone(area), swap_slot),
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// Decrement the reference count of a Swap PTE and return the slot to the free
+/// pool when the count reaches 0.
+///
+/// Strict leaf operation: safe to call from `free_leaf_pt`, `unmap_*`, and
+/// `handle_swap_in_fault` without violating lock order.
+pub fn free_swap_slot(raw_pte: u64) {
+    let Some((swap_type, swap_slot, _, _, _)) = decode_swap_pte(raw_pte) else {
+        return;
+    };
+    let guard = SWAP_AREAS.lock();
+    let Some(area) = guard.get(swap_type as usize).and_then(SwapSlot::as_active) else {
+        return;
+    };
+    let Some(rc) = area.slots.get(swap_slot as usize) else {
+        return;
+    };
+    let mut cur = rc.load(Ordering::Acquire);
+    loop {
+        if cur == 0 || cur == SLOT_RESERVED {
+            return;
+        }
+        match rc.compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                if cur == 1 {
+                    area.used_slots.fetch_sub(1, Ordering::AcqRel);
+                }
+                return;
+            }
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// Error returned by [`handle_swap_in_fault`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwapInError {
+    /// Transient contention or already resolved by a sibling thread; retry instruction.
+    Retry,
+    /// Permanent I/O or OOM error; deliver fatal signal.
+    Fatal,
+}
+
+/// Synchronously swap in a page for `pid` at `fault_addr` matching `expected_swap_pte`.
+///
+/// # Safety / Caller Contract
+///
+/// MUST be called with **no kernel spinlocks held** and interrupts enabled (`IF=1`),
+/// because this function allocates physical frames and performs blocking VFS `read_at`.
+pub fn handle_swap_in_fault(
+    pid: ProcessId,
+    fault_addr: usize,
+    expected_swap_pte: u64,
+) -> Result<(), SwapInError> {
+    let process = get_process(pid).ok_or(SwapInError::Fatal)?;
+    swap_in_page_for_process(
+        &process,
+        fault_addr & !0xfff,
+        expected_swap_pte,
+        false,
+        false,
+    )
+    .map(|_| ())
+}
+
+#[inline]
+fn is_current_address_space(memory_space: usize, user_memory_space: usize) -> bool {
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    {
+        let active = x86_64::registers::control::Cr3::read()
+            .0
+            .start_address()
+            .as_u64() as usize;
+        active == memory_space || (user_memory_space != 0 && active == user_memory_space)
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    {
+        let _ = (memory_space, user_memory_space);
+        false
+    }
+}
+
+/// Core swap-in implementation shared by `#PF` (`handle_swap_in_fault`), `mlock`,
+/// `usercopy`, and `swapoff`.
+///
+/// Returns `Ok(true)` if the Swap PTE was replaced or cleared, `Ok(false)` if the
+/// slot/PTE was already resolved or the process exited, or `Err(SwapInError)`.
+fn swap_in_page_for_process(
+    process: &ProcessArc,
+    page_base: usize,
+    expected_swap_pte: u64,
+    for_swapoff: bool,
+    allow_transient: bool,
+) -> Result<bool, SwapInError> {
+    let (_, _, prot_r, prot_w, prot_x) =
+        decode_swap_pte(expected_swap_pte).ok_or(SwapInError::Fatal)?;
+    let cb = swap_callbacks().map_err(|_| SwapInError::Fatal)?;
+
+    // Pin the swap slot (+1 refcount) before VFS read so a racing sibling
+    // swapping in the same page cannot free and reallocate the slot under us.
+    let (area, swap_slot) = match pin_swap_slot_for_read(expected_swap_pte) {
+        SwapPin::Pinned(area, slot) => (area, slot),
+        SwapPin::AlreadyFreed => return Ok(false),
+        SwapPin::Saturated => return Err(SwapInError::Retry),
+    };
+
+    // Guard to guarantee our in-flight reader pin is always released on any exit path.
+    struct SwapPinGuard(u64);
+    impl Drop for SwapPinGuard {
+        fn drop(&mut self) {
+            free_swap_slot(self.0);
+        }
+    }
+    let _pin_guard = SwapPinGuard(expected_swap_pte);
+
+    // Allocate staging buffer on heap (keeps 16 KiB kernel stack tiny during #PF).
+    let mut page_buf = alloc_zeroed_page_buf().map_err(|_| SwapInError::Fatal)?;
+
+    let offset = (swap_slot as u64)
+        .checked_mul(4096)
+        .ok_or(SwapInError::Fatal)?;
+    let read_bytes = (cb.read_at)(&area.file, offset, page_buf.as_mut_slice())
+        .map_err(|_| SwapInError::Fatal)?;
+    if read_bytes < 4096 {
+        return Err(SwapInError::Fatal);
+    }
+
+    // Allocate the destination 4 KiB physical frame and copy the swapped-in data.
+    let mut frame_alloc = FrameAllocator::new();
+    let new_frame = frame_alloc.allocate_frame().ok_or(SwapInError::Fatal)?;
+    let new_phys = new_frame.start_address().as_u64() as usize;
+    let Some(dst_virt) = mm::try_phys_to_virt(new_frame.start_address(), 4096) else {
+        frame_alloc.deallocate_frame(new_frame);
+        return Err(SwapInError::Fatal);
+    };
+    unsafe {
+        core::ptr::copy_nonoverlapping(page_buf.as_ptr(), dst_virt.as_mut_ptr::<u8>(), 4096);
+    }
+    core::sync::atomic::compiler_fence(Ordering::Release);
+
+    // Acquire Process -> MmState -> AS_PT_LOCK and install the present PTE ONLY
+    // if the leaf PTE still equals `expected_swap_pte`.
+    // Freshly allocated private frames start untracked (refcount slot == 0).
+    let mut replaced_pte = false;
+    let mut installed_frame = false;
+    let is_current_as;
+    {
+        let proc = process.lock();
+        // Allow `ProcessState::Zombie` while `memory_space != 0` so `swapoff`
+        // can drain Swap PTEs owned by unreaped zombies.
+        if proc.state == ProcessState::Terminated || proc.memory_space == 0 {
+            drop(proc);
+            if PAGE_REF_COUNT.release(new_phys).should_free_unmapped() {
+                frame_alloc.deallocate_frame(new_frame);
+            }
+            return Ok(false);
+        }
+        let root_phys = proc.memory_space as u64;
+        let user_root_phys = proc.user_memory_space as u64;
+        is_current_as = is_current_address_space(proc.memory_space, proc.user_memory_space);
+        let mut mm_guard = proc.mm.lock();
+        if mm_guard.fork_in_progress {
+            drop(mm_guard);
+            drop(proc);
+            if PAGE_REF_COUNT.release(new_phys).should_free_unmapped() {
+                frame_alloc.deallocate_frame(new_frame);
+            }
+            return Err(SwapInError::Retry);
+        }
+
+        // Look up live VMA metadata so transient operations (`mprotect`/`mremap`)
+        // force a clean retry and saved swap prot bits never exceed live VMA perms.
+        let vma_entry = mm_guard
+            .mmap_regions
+            .range(..=page_base)
+            .next_back()
+            .and_then(|(&base, &entry)| {
+                (page_base < base.saturating_add(entry.len())).then_some(entry)
+            });
+        if !allow_transient && vma_entry.is_some_and(|e| e.has_transient()) {
+            drop(mm_guard);
+            drop(proc);
+            if PAGE_REF_COUNT.release(new_phys).should_free_unmapped() {
+                frame_alloc.deallocate_frame(new_frame);
+            }
+            return Err(SwapInError::Retry);
+        }
+
+        let (eff_r, eff_w, eff_x) = match vma_entry {
+            Some(entry) => (
+                prot_r && entry.prot_read(),
+                prot_w && entry.prot_write(),
+                prot_x && entry.prot_exec(),
+            ),
+            None => (prot_r, prot_w, prot_x),
+        };
+        let can_install = eff_r || eff_w || eff_x;
+        let virt = VirtAddr::new(page_base as u64);
+
+        if can_install {
+            let mut pte_flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+            if eff_w {
+                pte_flags |= PageTableFlags::WRITABLE;
+            }
+            if !eff_x {
+                pte_flags |= PageTableFlags::NO_EXECUTE;
+            }
+            let raw_new_pte = (new_phys as u64) | pte_flags.bits();
+            let outcome = unsafe {
+                with_user_root_manager_sync(root_phys, user_root_phys, |mgr| -> (bool, bool) {
+                    if mgr.read_raw_user_pte(virt) != Some(expected_swap_pte) {
+                        return (false, false);
+                    }
+                    if mgr.write_raw_user_pte_no_flush(virt, raw_new_pte).is_err() {
+                        return (false, false);
+                    }
+                    (true, false)
+                })
+            };
+            if outcome == Some(true) {
+                replaced_pte = true;
+                installed_frame = true;
+                if vma_entry.is_some_and(|e| e.is_lazy_anon()) {
+                    mm_guard.lazy_anon_resident_bytes =
+                        mm_guard.lazy_anon_resident_bytes.saturating_add(0x1000);
+                }
+            }
+        } else if for_swapoff {
+            // `PROT_NONE` Swap PTE encountered during `swapoff`: restore as a
+            // non-present `PROT_NONE` leaf (`USER_ACCESSIBLE | NO_EXECUTE`) so
+            // the swap slot drains cleanly without losing `PROT_NONE` page data.
+            let prot_none_flags = PageTableFlags::USER_ACCESSIBLE | PageTableFlags::NO_EXECUTE;
+            let raw_prot_none_pte = (new_phys as u64) | prot_none_flags.bits();
+            let outcome = unsafe {
+                with_user_root_manager_sync(root_phys, user_root_phys, |mgr| -> (bool, bool) {
+                    if mgr.read_raw_user_pte(virt) != Some(expected_swap_pte) {
+                        return (false, false);
+                    }
+                    if mgr
+                        .write_raw_user_pte_no_flush(virt, raw_prot_none_pte)
+                        .is_err()
+                    {
+                        return (false, false);
+                    }
+                    (true, false)
+                })
+            };
+            if outcome == Some(true) {
+                replaced_pte = true;
+                installed_frame = true;
+                if vma_entry.is_some_and(|e| e.is_lazy_anon()) {
+                    mm_guard.lazy_anon_resident_bytes =
+                        mm_guard.lazy_anon_resident_bytes.saturating_add(0x1000);
+                }
+            }
+        } else {
+            // Fault on a `PROT_NONE` Swap PTE: cannot install a present mapping;
+            // fail closed so the caller delivers SIGSEGV instead of livelocking.
+            drop(mm_guard);
+            drop(proc);
+            if PAGE_REF_COUNT.release(new_phys).should_free_unmapped() {
+                frame_alloc.deallocate_frame(new_frame);
+            }
+            return Err(SwapInError::Fatal);
+        }
+    }
+
+    if replaced_pte {
+        if is_current_as {
+            mm::tlb_shootdown::flush_page_local(VirtAddr::new(page_base as u64));
+        }
+        // Release the PTE's own reference to the swap slot (`_pin_guard` releases our reader pin).
+        free_swap_slot(expected_swap_pte);
+    }
+    if !installed_frame && PAGE_REF_COUNT.release(new_phys).should_free_unmapped() {
+        frame_alloc.deallocate_frame(new_frame);
+    }
+    Ok(replaced_pte)
+}
+
+/// Swap in all Swap PTEs within `[start, start + len)` for `process` (used by `mlock`).
+pub fn swap_in_user_range(
+    process: &ProcessArc,
+    start: usize,
+    len: usize,
+) -> Result<usize, SyscallError> {
+    if !has_active_swap() || len == 0 {
+        return Ok(0);
+    }
+    let Some(end) = start.checked_add(len) else {
+        return Err(SyscallError::EINVAL);
+    };
+    if end > crate::usercopy::USER_SPACE_TOP {
+        return Err(SyscallError::EINVAL);
+    }
+
+    let mut swapped_in = 0usize;
+    let mut cur = start & !0xfff;
+    while cur < end {
+        let mut batch = [(0usize, 0u64); 32];
+        let mut batch_len = 0usize;
+        let scan_end = end.min(cur.saturating_add(32 * 4096));
+        {
+            let proc = process.lock();
+            if proc.state == ProcessState::Terminated || proc.memory_space == 0 {
+                return Ok(swapped_in);
+            }
+            let root_phys = proc.memory_space as u64;
+            let user_root_phys = proc.user_memory_space as u64;
+            let _mm_guard = proc.mm.lock();
+            unsafe {
+                with_user_root_manager_sync(root_phys, user_root_phys, |mgr| {
+                    let mut va = cur;
+                    while va < scan_end && batch_len < batch.len() {
+                        if let Some(raw) = mgr.read_raw_user_pte(VirtAddr::new(va as u64)) {
+                            if is_swap_pte(raw) {
+                                batch[batch_len] = (va, raw);
+                                batch_len += 1;
+                            }
+                        }
+                        va += 4096;
+                    }
+                    ((), false)
+                });
+            }
+        }
+
+        for &(va, raw) in &batch[..batch_len] {
+            let mut retries = 0usize;
+            loop {
+                match swap_in_page_for_process(process, va, raw, false, true) {
+                    Ok(true) => {
+                        swapped_in += 1;
+                        break;
+                    }
+                    Ok(false) => break,
+                    Err(SwapInError::Retry) if retries < 8 => {
+                        retries += 1;
+                        crate::scheduler_hook::force_reschedule();
+                    }
+                    Err(SwapInError::Retry) => return Err(SyscallError::EAGAIN),
+                    Err(SwapInError::Fatal) => return Err(SyscallError::ENOMEM),
+                }
+            }
+        }
+        cur = scan_end;
+    }
+    Ok(swapped_in)
+}
+
+/// Best-effort swap-in for a Ring-0 usercopy range `[base, base + len)` on `pid`.
+///
+/// Called strictly outside `UserAccessGuard` / `UserCopyScope` with interrupts
+/// enabled (`IF=1`) after a usercopy helper faults with `Err(())`. Returns the
+/// number of Swap PTEs successfully brought back into RAM (up to 64 per call).
+pub fn try_swap_in_user_range_for_pid(pid: ProcessId, base: usize, len: usize) -> usize {
+    if !has_active_swap() || pid == 0 || len == 0 {
+        return 0;
+    }
+    let Some(end) = base.checked_add(len) else {
+        return 0;
+    };
+    if end > crate::usercopy::USER_SPACE_TOP {
+        return 0;
+    }
+    let Some(process) = get_process(pid) else {
+        return 0;
+    };
+
+    let page_start = base & !0xfff;
+    let page_end = (end + 0xfff) & !0xfff;
+    let mut batch = [(0usize, 0u64); 64];
+    let mut batch_len = 0usize;
+    {
+        let proc = process.lock();
+        if proc.state == ProcessState::Terminated || proc.memory_space == 0 {
+            return 0;
+        }
+        let root_phys = proc.memory_space as u64;
+        let user_root_phys = proc.user_memory_space as u64;
+        let _mm_guard = proc.mm.lock();
+        unsafe {
+            with_user_root_manager_sync(root_phys, user_root_phys, |mgr| {
+                let mut va = page_start;
+                while va < page_end && batch_len < batch.len() {
+                    if let Some(raw) = mgr.read_raw_user_pte(VirtAddr::new(va as u64)) {
+                        if is_swap_pte(raw) {
+                            batch[batch_len] = (va, raw);
+                            batch_len += 1;
+                        }
+                    }
+                    va += 4096;
+                }
+                ((), false)
+            });
+        }
+    }
+
+    let mut swapped_in = 0usize;
+    for &(va, raw) in &batch[..batch_len] {
+        if matches!(
+            swap_in_page_for_process(&process, va, raw, false, false),
+            Ok(true)
+        ) {
+            swapped_in += 1;
+        }
+    }
+    swapped_in
+}
+
+/// Swap out eligible private anonymous pages in `[addr, addr + len)` for `process`
+/// (implements `madvise(MADV_PAGEOUT)` and `process_madvise(MADV_PAGEOUT)`).
+///
+/// Uses the x86_64 hardware `DIRTY` bit protocol so concurrent sibling writes
+/// during VFS I/O are never lost and never incur spurious `SIGSEGV`:
+/// 1. Under `Process -> MmState -> AS_PT_LOCK`: verify sole-owner private anon
+///    page (`PAGE_REF_COUNT == 1`), clear hardware `DIRTY` bit, release locks,
+///    shoot down TLB, and copy 4 KiB into a heap staging buffer.
+/// 2. Allocate swap slot and perform blocking VFS `write_at` outside ALL locks.
+/// 3. Under `Process -> MmState -> AS_PT_LOCK`: re-verify live VMA & PTE still
+///    map the exact same `phys` with `PAGE_REF_COUNT == 1` and `DIRTY == 0`,
+///    build the Swap PTE from live permissions, install it, release locks, flush
+///    TLB, and free the physical frame.
+pub fn swap_out_user_range(
+    process: &ProcessArc,
+    start: usize,
+    len: usize,
+) -> Result<usize, SyscallError> {
+    if !has_active_swap() || len == 0 {
+        return Ok(0);
+    }
+    let Ok(cb) = swap_callbacks() else {
+        return Ok(0);
+    };
+    let Some(end) = start.checked_add(len) else {
+        return Err(SyscallError::EINVAL);
+    };
+    if end > crate::usercopy::USER_SPACE_TOP {
+        return Err(SyscallError::EINVAL);
+    }
+
+    // Serialize concurrent `swap_out_user_range` calls on the same `MmState` so
+    // two workers cannot clear hardware `DIRTY` bits beneath each other.
+    // Capture the exact `Arc<OwnerCpuMutex<MmState>>` so `SwapOutGuard` always
+    // releases the same `MmState` even if a `vfork` child detaches via `execve`.
+    let pinned_mm = {
+        let proc = process.lock();
+        if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+            || proc.memory_space == 0
+        {
+            return Ok(0);
+        }
+        let mm_arc = Arc::clone(&proc.mm);
+        let mut mm_guard = mm_arc.lock();
+        if mm_guard.swap_out_in_progress || mm_guard.fork_in_progress {
+            return Ok(0);
+        }
+        mm_guard.swap_out_in_progress = true;
+        drop(mm_guard);
+        mm_arc
+    };
+    struct SwapOutGuard(Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>);
+    impl Drop for SwapOutGuard {
+        fn drop(&mut self) {
+            self.0.lock().swap_out_in_progress = false;
+        }
+    }
+    let _swap_out_guard = SwapOutGuard(pinned_mm);
+
+    let mut stage_buf = alloc_zeroed_page_buf()?;
+
+    let mut swapped_out = 0usize;
+    let mut pages_visited = 0usize;
+    let mut cur = start & !0xfff;
+    while cur < end {
+        if pages_visited > 0 && (pages_visited & 15) == 0 {
+            if let Some(pid) = current_pid() {
+                if crate::signal::pending_fatal_signal(pid).is_some() {
+                    break;
+                }
+            }
+            crate::scheduler_hook::force_reschedule();
+        }
+        pages_visited += 1;
+
+        let virt = VirtAddr::new(cur as u64);
+
+        // Step 1a: Validate VMA + PTE and clear hardware DIRTY bit.
+        struct Candidate {
+            phys: usize,
+            is_current_as: bool,
+        }
+        let cand_opt: Option<Candidate> = {
+            let proc = process.lock();
+            if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+                || proc.memory_space == 0
+            {
+                return Ok(swapped_out);
+            }
+            let root_phys = proc.memory_space as u64;
+            let user_root_phys = proc.user_memory_space as u64;
+            let is_current_as = is_current_address_space(proc.memory_space, proc.user_memory_space);
+            let mm_guard = proc.mm.lock();
+            if mm_guard.fork_in_progress {
+                return Ok(swapped_out);
+            }
+            if (mm_guard.vvar_va != 0 && cur == mm_guard.vvar_va)
+                || (mm_guard.vdso_va != 0 && cur == mm_guard.vdso_va)
+                || mm_guard.is_secret_page(cur)
+                || mm_guard.is_range_sealed(cur, cur + 4096)
+            {
+                None
+            } else {
+                let vma_ok = mm_guard.mmap_regions.range(..=cur).next_back().is_some_and(
+                    |(&base, &entry)| {
+                        cur < base.saturating_add(entry.len())
+                            && !entry.is_shared()
+                            && !entry.is_file()
+                            && !entry.is_prot_none()
+                            && !entry.is_mlocked()
+                            && !entry.has_transient()
+                    },
+                );
+                if vma_ok {
+                    let page = Page::<Size4KiB>::containing_address(virt);
+                    let pt_res = unsafe {
+                        with_user_root_manager_sync(
+                            root_phys,
+                            user_root_phys,
+                            |mgr| -> (Option<usize>, bool) {
+                                // Skip 2 MiB huge pages; only swap 4 KiB private anonymous leaves.
+                                let Some(mm::page_table::UserLeafEntry::Leaf4K { frame, flags }) =
+                                    mgr.inspect_user_leaf(virt)
+                                else {
+                                    return (None, false);
+                                };
+                                if !flags.contains(
+                                    PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE,
+                                ) || flags.contains(mm::page_table::PTE_UFFD_WP)
+                                    || crate::vdso::is_shared_frame(frame)
+                                {
+                                    return (None, false);
+                                }
+                                let phys = frame.start_address().as_u64() as usize;
+                                if !PAGE_REF_COUNT.is_sole_owner(phys) {
+                                    return (None, false);
+                                }
+                                // Clear hardware DIRTY bit so any write after the TLB flush
+                                // below will set DIRTY=1 and abort the swap-out cleanly.
+                                let clean_flags = flags & !PageTableFlags::DIRTY;
+                                if clean_flags != flags
+                                    && mgr.update_flags(page, clean_flags).is_err()
+                                {
+                                    return (None, false);
+                                }
+                                (Some(phys), false)
+                            },
+                        )
+                    };
+                    pt_res.flatten().map(|phys| Candidate {
+                        phys,
+                        is_current_as,
+                    })
+                } else {
+                    None
+                }
+            }
+        };
+
+        let Some(cand) = cand_opt else {
+            cur += 4096;
+            continue;
+        };
+
+        // Flush TLB after clearing DIRTY so any CPU with a cached dirty TLB entry
+        // must re-walk and set DIRTY=1 on any subsequent write.
+        if cand.is_current_as {
+            mm::tlb_shootdown::flush_current_as_page(virt);
+        } else {
+            mm::tlb_shootdown::flush_all_address_spaces();
+        }
+
+        // Step 1b: Re-check PTE still maps `cand.phys` with refcount 1 and copy
+        // its 4 KiB contents into our heap staging buffer while `mm_guard` +
+        // `AS_PT_LOCK` keep `cand.phys` alive.
+        let copied = {
+            let proc = process.lock();
+            if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+                || proc.memory_space == 0
+            {
+                false
+            } else {
+                let root_phys = proc.memory_space as u64;
+                let user_root_phys = proc.user_memory_space as u64;
+                let mm_guard = proc.mm.lock();
+                if mm_guard.fork_in_progress {
+                    false
+                } else {
+                    unsafe {
+                        with_user_root_manager_sync(
+                            root_phys,
+                            user_root_phys,
+                            |mgr| -> (bool, bool) {
+                                let Some(mm::page_table::UserLeafEntry::Leaf4K { frame, flags }) =
+                                    mgr.inspect_user_leaf(virt)
+                                else {
+                                    return (false, false);
+                                };
+                                if frame.start_address().as_u64() as usize != cand.phys
+                                    || flags.contains(PageTableFlags::DIRTY)
+                                    || !PAGE_REF_COUNT.is_sole_owner(cand.phys)
+                                {
+                                    return (false, false);
+                                }
+                                let Some(src_virt) =
+                                    mm::try_phys_to_virt(frame.start_address(), 4096)
+                                else {
+                                    return (false, false);
+                                };
+                                core::ptr::copy_nonoverlapping(
+                                    src_virt.as_ptr::<u8>(),
+                                    stage_buf.as_mut_ptr(),
+                                    4096,
+                                );
+                                (true, false)
+                            },
+                        )
+                    }
+                    .unwrap_or(false)
+                }
+            }
+        };
+        if !copied {
+            cur += 4096;
+            continue;
+        }
+
+        // Step 2: Allocate swap slot and write the 4 KiB page to swap outside ALL locks.
+        let Some((area, swap_type, swap_slot)) = alloc_swap_slot() else {
+            // All swap areas full.
+            break;
+        };
+        let slot_token = encode_swap_pte(swap_type, swap_slot, true, false, false);
+        let file_off = (swap_slot as u64) * 4096;
+        let write_ok = matches!(
+            (cb.write_at)(&area.file, file_off, stage_buf.as_slice()),
+            Ok(n) if n == 4096
+        );
+        if !write_ok || area.swapoff_in_progress.load(Ordering::Acquire) {
+            free_swap_slot(slot_token);
+            cur += 4096;
+            continue;
+        }
+
+        // Step 3: Re-validate live VMA and PTE under Process -> MmState -> AS_PT_LOCK,
+        // compute Swap PTE protection bits from the LIVE state, and atomically install.
+        let frame_to_free: Option<(PhysFrame<Size4KiB>, bool)> = {
+            let proc = process.lock();
+            if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+                || proc.memory_space == 0
+                || area.swapoff_in_progress.load(Ordering::Acquire)
+            {
+                None
+            } else {
+                let root_phys = proc.memory_space as u64;
+                let user_root_phys = proc.user_memory_space as u64;
+                let is_current_as =
+                    is_current_address_space(proc.memory_space, proc.user_memory_space);
+                let mut mm_guard = proc.mm.lock();
+                let live_vma =
+                    if mm_guard.fork_in_progress
+                        || (mm_guard.vvar_va != 0 && cur == mm_guard.vvar_va)
+                        || (mm_guard.vdso_va != 0 && cur == mm_guard.vdso_va)
+                        || mm_guard.is_secret_page(cur)
+                        || mm_guard.is_range_sealed(cur, cur + 4096)
+                    {
+                        None
+                    } else {
+                        mm_guard.mmap_regions.range(..=cur).next_back().and_then(
+                            |(&base, &entry)| {
+                                if cur >= base.saturating_add(entry.len())
+                                    || entry.is_shared()
+                                    || entry.is_file()
+                                    || entry.is_prot_none()
+                                    || entry.is_mlocked()
+                                    || entry.has_transient()
+                                {
+                                    None
+                                } else {
+                                    Some(entry)
+                                }
+                            },
+                        )
+                    };
+                if let Some(entry) = live_vma {
+                    let committed = unsafe {
+                        with_user_root_manager_sync(
+                            root_phys,
+                            user_root_phys,
+                            |mgr| -> (Option<PhysFrame<Size4KiB>>, bool) {
+                                let Some(mm::page_table::UserLeafEntry::Leaf4K { frame, flags }) =
+                                    mgr.inspect_user_leaf(virt)
+                                else {
+                                    return (None, false);
+                                };
+                                if frame.start_address().as_u64() as usize != cand.phys
+                                    || !flags.contains(
+                                        PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE,
+                                    )
+                                    || flags.contains(PageTableFlags::DIRTY)
+                                    || flags.contains(mm::page_table::PTE_UFFD_WP)
+                                    || !PAGE_REF_COUNT.is_sole_owner(cand.phys)
+                                {
+                                    return (None, false);
+                                }
+                                let live_prot_r = entry.prot_read();
+                                let live_prot_w = (flags.contains(PageTableFlags::WRITABLE)
+                                    || flags.contains(crate::fork::cow_flag()))
+                                    && entry.prot_write();
+                                let live_prot_x = !flags.contains(PageTableFlags::NO_EXECUTE)
+                                    && entry.prot_exec();
+                                if !live_prot_r && !live_prot_w && !live_prot_x {
+                                    return (None, false);
+                                }
+                                let live_swap_pte = encode_swap_pte(
+                                    swap_type,
+                                    swap_slot,
+                                    live_prot_r,
+                                    live_prot_w,
+                                    live_prot_x,
+                                );
+                                if mgr
+                                    .write_raw_user_pte_no_flush(virt, live_swap_pte)
+                                    .is_err()
+                                {
+                                    return (None, false);
+                                }
+                                (Some(frame), false)
+                            },
+                        )
+                    }
+                    .flatten();
+                    if let Some(frame) = committed {
+                        if entry.is_lazy_anon() {
+                            mm_guard.lazy_anon_resident_bytes =
+                                mm_guard.lazy_anon_resident_bytes.saturating_sub(0x1000);
+                        }
+                        Some((frame, is_current_as))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        };
+
+        if let Some((frame, is_current_as)) = frame_to_free {
+            // Mandatory ordering: flush TLB across all CPUs BEFORE releasing refcount/frame!
+            if is_current_as {
+                mm::tlb_shootdown::flush_current_as_page(virt);
+            } else {
+                mm::tlb_shootdown::flush_all_address_spaces();
+            }
+            if PAGE_REF_COUNT.release(cand.phys).should_free_unmapped() {
+                FrameAllocator::new().deallocate_frame(frame);
+            }
+            swapped_out += 1;
+        } else {
+            free_swap_slot(slot_token);
+        }
+
+        cur += 4096;
+    }
+
+    Ok(swapped_out)
+}
+
+/// Snapshot all currently live PIDs into an admitted vector outside `Process` locks.
+fn snapshot_live_pids() -> Result<mm::AdmittedVec<ProcessId>, SyscallError> {
+    let mut pids = mm::AdmittedVec::<ProcessId>::new(mm::HeapClass::CoreProcess);
+    let table = PROCESS_TABLE.read();
+    for (pid, slot) in table.iter().enumerate() {
+        if slot.is_some() {
+            pids.try_push(pid).map_err(|_| SyscallError::ENOMEM)?;
+        }
+    }
+    Ok(pids)
+}
+
+/// Disable swapping on `path` (`swapoff(168)`), synchronously swapping back in
+/// every page backed by that area before releasing it.
+pub fn swapoff_path(path: &str) -> Result<(), SyscallError> {
+    let cb = swap_callbacks()?;
+    let (probe_fd, dev, ino, _) = (cb.open)(path)?;
+    drop(probe_fd);
+
+    // Find matching swap area and mark `swapoff_in_progress = true` atomically.
+    let (swap_type, area) = {
+        let guard = SWAP_AREAS.lock();
+        let mut found = None;
+        for (idx, slot) in guard.iter().enumerate() {
+            if let Some(a) = slot.as_active() {
+                if a.dev == dev && a.ino == ino {
+                    if a.swapoff_in_progress.swap(true, Ordering::AcqRel) {
+                        return Err(SyscallError::EBUSY);
+                    }
+                    found = Some((idx as u8, Arc::clone(a)));
+                    break;
+                }
+            }
+        }
+        found.ok_or(SyscallError::EINVAL)?
+    };
+
+    // Guard to clear `swapoff_in_progress` if we abort with an error before removing the area.
+    struct SwapoffRollback<'a> {
+        area: &'a SwapArea,
+        committed: bool,
+    }
+    impl Drop for SwapoffRollback<'_> {
+        fn drop(&mut self) {
+            if !self.committed {
+                self.area
+                    .swapoff_in_progress
+                    .store(false, Ordering::Release);
+            }
+        }
+    }
+    let mut rollback = SwapoffRollback {
+        area: &area,
+        committed: false,
+    };
+
+    // Repeatedly scan all live (including unreaped zombie) processes and swap
+    // back in every entry referencing `swap_type`.
+    for round in 0..64 {
+        if area.used_slots.load(Ordering::Acquire) == 0 {
+            break;
+        }
+        if round > 0 {
+            if let Some(pid) = current_pid() {
+                if crate::signal::pending_fatal_signal(pid).is_some() {
+                    return Err(SyscallError::EINTR);
+                }
+            }
+            crate::scheduler_hook::force_reschedule();
+        }
+        let pids = snapshot_live_pids()?;
+        for &pid in pids.as_slice() {
+            let Some(proc_arc) = get_process(pid) else {
+                continue;
+            };
+            // Collect up to 32 Swap PTEs onto the stack under Process -> MmState -> AS_PT_LOCK
+            // (zero heap allocation while holding locks), then release locks to perform VFS I/O.
+            loop {
+                let mut batch = [(0usize, 0u64); 32];
+                let mut batch_len = 0usize;
+                {
+                    let proc = proc_arc.lock();
+                    if proc.state == ProcessState::Terminated || proc.memory_space == 0 {
+                        break;
+                    }
+                    let root_phys = proc.memory_space as u64;
+                    let user_root_phys = proc.user_memory_space as u64;
+                    let _mm_guard = proc.mm.lock();
+                    unsafe {
+                        with_user_root_manager_sync(root_phys, user_root_phys, |mgr| {
+                            mgr.scan_user_swap_ptes(swap_type, |va, raw| {
+                                if batch_len >= batch.len() {
+                                    return false;
+                                }
+                                batch[batch_len] = (va, raw);
+                                batch_len += 1;
+                                true
+                            });
+                            ((), false)
+                        });
+                    }
+                }
+                if batch_len == 0 {
+                    break;
+                }
+                let mut made_progress = false;
+                for &(va, raw) in &batch[..batch_len] {
+                    match swap_in_page_for_process(&proc_arc, va, raw, true, false) {
+                        Ok(true) => made_progress = true,
+                        Ok(false) | Err(SwapInError::Retry) => {}
+                        Err(SwapInError::Fatal) => return Err(SyscallError::ENOMEM),
+                    }
+                }
+                if !made_progress {
+                    break;
+                }
+            }
+        }
+    }
+
+    // Remove the swap area only once every slot reference has drained to 0.
+    let mut guard = SWAP_AREAS.lock();
+    if area.used_slots.load(Ordering::Acquire) != 0 {
+        return Err(SyscallError::EBUSY);
+    }
+    if let Some(slot) = guard.get_mut(swap_type as usize) {
+        if slot.as_active().is_some_and(|a| Arc::ptr_eq(a, &area)) {
+            let removed = core::mem::replace(slot, SwapSlot::Empty);
+            ACTIVE_SWAP_COUNT.fetch_sub(1, Ordering::Release);
+            rollback.committed = true;
+            drop(guard);
+            drop(removed);
+            return Ok(());
+        }
+    }
+    Err(SyscallError::EINVAL)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mm::page_table::{decode_swap_pte, encode_swap_pte, is_swap_pte, update_swap_pte_prot};
+
+    #[test]
+    fn swap_pte_roundtrip_and_disjoint_from_present_and_prot_none() {
+        let raw = encode_swap_pte(5, 0x1234_5678, true, true, false);
+        assert!(is_swap_pte(raw));
+        assert_eq!(raw & 1, 0, "PRESENT bit must be 0");
+        assert_eq!(raw & (1 << 2), 0, "USER bit must be 0");
+        assert_eq!(
+            decode_swap_pte(raw),
+            Some((5, 0x1234_5678, true, true, false))
+        );
+
+        let updated = update_swap_pte_prot(raw, true, false, true);
+        assert!(is_swap_pte(updated));
+        assert_eq!(
+            decode_swap_pte(updated),
+            Some((5, 0x1234_5678, true, false, true))
+        );
+
+        // Present PTE and PROT_NONE (USER=1, PRESENT=0) PTE must NOT look like Swap PTEs.
+        assert!(!is_swap_pte(0));
+        assert!(!is_swap_pte(0x1000 | 1 | (1 << 2)));
+        assert!(!is_swap_pte(0x1000 | (1 << 2)));
+        assert!(!is_swap_pte(0x1000 | (1 << 2) | (1 << 11)));
+        assert_eq!(
+            decode_swap_pte(encode_swap_pte(0, 0, true, false, false)),
+            None
+        );
+    }
+
+    #[test]
+    fn swap_header_validation_accepts_valid_and_rejects_corrupt() {
+        let mut page0 = [0u8; 4096];
+        page0[1024..1028].copy_from_slice(&1u32.to_le_bytes());
+        page0[1028..1032].copy_from_slice(&255u32.to_le_bytes());
+        page0[1032..1036].copy_from_slice(&0u32.to_le_bytes());
+        page0[4086..4096].copy_from_slice(b"SWAPSPACE2");
+
+        let info = validate_swap_header(&page0, 256 * 4096).expect("valid swap header");
+        assert_eq!(info.version, 1);
+        assert_eq!(info.last_page, 255);
+        assert_eq!(info.nr_badpages, 0);
+
+        // File too short for last_page.
+        assert_eq!(
+            validate_swap_header(&page0, 255 * 4096),
+            Err(SyscallError::EINVAL)
+        );
+        // Bad magic.
+        let mut bad_magic = page0;
+        bad_magic[4095] = b'1';
+        assert_eq!(
+            validate_swap_header(&bad_magic, 256 * 4096),
+            Err(SyscallError::EINVAL)
+        );
+        // Unsupported version.
+        let mut bad_ver = page0;
+        bad_ver[1024..1028].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(
+            validate_swap_header(&bad_ver, 256 * 4096),
+            Err(SyscallError::EINVAL)
+        );
+    }
+}
