@@ -738,6 +738,13 @@ pub trait FileOps: Send + Sync {
         None
     }
 
+    /// Lock-free `ioctl(FIONREAD)` readable byte count (for descriptors such as
+    /// pipes whose unread length is maintained atomically). Safe to call while
+    /// holding `FilesTable.lock()` because it acquires no secondary locks.
+    fn fionread_bytes_lockfree(&self) -> Option<usize> {
+        None
+    }
+
     /// Returns a cloned `/dev/net/tun` endpoint handle if this descriptor refers
     /// to an open `/dev/net/tun` file (caller MUST drop the returned handle
     /// strictly outside the `Process` lock).
@@ -15763,11 +15770,20 @@ pub fn syscall_entry_prepare(
         && !proc.pending_kill.load(Ordering::SeqCst)
         && (no_pending_signals || !crate::signal::has_deliverable_signal_locked(&proc));
 
+    // Custom signal handlers are safe to cache in `FastLeafSlot`:
+    // 1. Any deliverable signal (or `sigaction`/`sigprocmask` change) bumps
+    //    `SYSCALL_SLOW_EVENT_SEQ`, forcing the slow signal-delivery return tail.
+    // 2. Scheduler switch-in maintains `frame_owner_pid = next_pid` (with
+    //    `frame_ptr = 0`), `prepare_switch` snapshots `(frame_ptr, owner)` into
+    //    `saved_frame_ptr` if a cached syscall blocks/preempts, and
+    //    `maybe_deliver_signal` snapshots the live binding if it did not switch.
+    // 3. `all_sigactions_dfl` and `sigactions_non_dfl_mask` stay exact in the
+    //    slot for fast paths that depend on default dispositions (e.g. kill-self),
+    //    and `!proc.in_signal_handler` keeps active handler execution uncached.
     let can_cache = entry_clean
         && no_pending_signals
         && Arc::strong_count(&proc.files) == 1
         && !proc.has_seccomp_or_pledge.load(Ordering::Acquire)
-        && !has_custom_handler
         && !proc.in_signal_handler;
 
     let cache_base = if can_cache {

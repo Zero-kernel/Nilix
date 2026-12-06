@@ -1474,6 +1474,12 @@ impl Pipe {
         }
     }
 
+    /// Snapshot of currently buffered unread bytes in the pipe ring buffer.
+    #[inline]
+    pub fn available_read_bytes(&self) -> usize {
+        self.readable_len.load(Ordering::Acquire)
+    }
+
     /// Snapshot of currently available free bytes in the pipe ring buffer.
     #[inline]
     pub fn available_write_space(&self) -> usize {
@@ -2658,6 +2664,10 @@ impl FileOps for PipeHandle {
         Some(self.end_type == PipeEndType::Read)
     }
 
+    fn fionread_bytes_lockfree(&self) -> Option<usize> {
+        Some(self.pipe.available_read_bytes())
+    }
+
     fn pipe_read_opt_nonblock(
         &self,
         dst: &mut [u8],
@@ -3391,6 +3401,37 @@ mod tests {
         assert_eq!(Arc::strong_count(&owner_b), 1);
         assert_eq!(PIPE_STORAGE_POOL_TOTAL.load(Ordering::Acquire), 0);
         assert_eq!(mm::heap_class_snapshot(HeapClass::Pipe), before);
+    }
+
+    #[test]
+    fn pipe_fionread_tracks_buffered_bytes_on_both_ends() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        publish_heap_admission();
+        let (read_end, write_end) = create_pipe(PipeFlags {
+            nonblock: true,
+            cloexec: false,
+        })
+        .expect("create nonblock pipe");
+        assert_eq!(read_end.fionread_bytes_lockfree(), Some(0));
+        assert_eq!(write_end.fionread_bytes_lockfree(), Some(0));
+
+        let written = write_end.write(b"hello-fionread").expect("write");
+        assert_eq!(written, 14);
+        assert_eq!(read_end.fionread_bytes_lockfree(), Some(14));
+        assert_eq!(write_end.fionread_bytes_lockfree(), Some(14));
+
+        let mut buf = [0u8; 5];
+        let n = read_end.read(&mut buf).expect("partial read");
+        assert_eq!(n, 5);
+        assert_eq!(read_end.fionread_bytes_lockfree(), Some(9));
+
+        let mut rest = [0u8; 16];
+        let n2 = read_end.read(&mut rest).expect("drain read");
+        assert_eq!(n2, 9);
+        assert_eq!(read_end.fionread_bytes_lockfree(), Some(0));
+        drop(read_end);
+        drop(write_end);
+        let _ = drain_all_recycled_pipe_storage();
     }
 
     // 基本管道测试（在内核环境中运行）

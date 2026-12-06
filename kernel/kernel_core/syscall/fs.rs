@@ -223,6 +223,188 @@ pub(super) fn sys_ioctl_cloexec_fast_on_cpu(
     })
 }
 
+enum FionreadTarget {
+    Immediate(usize),
+    InetSocket {
+        socket_id: u64,
+        caller_ns_id: cap::NamespaceId,
+    },
+    UnixSocket {
+        unix_id: u64,
+        cached_sock: Option<Arc<crate::unix_socket::UnixSocketState>>,
+        caller_ns_id: cap::NamespaceId,
+    },
+    PacketSocket {
+        packet_id: u64,
+        cached_sock: Option<Arc<crate::packet_sock::PacketSocketState>>,
+        caller_ns_id: cap::NamespaceId,
+    },
+}
+
+#[inline]
+fn resolve_fionread_target_checked<F>(
+    desc: &crate::process::FileDescriptor,
+    caller_ns_id: cap::NamespaceId,
+    mut check_cap: F,
+) -> Result<Option<FionreadTarget>, SyscallError>
+where
+    F: FnMut(
+        cap::CapId,
+        &dyn Fn(&cap::CapEntry) -> Result<(), SyscallError>,
+    ) -> Result<(), SyscallError>,
+{
+    if let Some(bytes) = desc.fionread_bytes_lockfree() {
+        return Ok(Some(FionreadTarget::Immediate(bytes)));
+    }
+    let any = desc.as_any();
+    if let Some(sf) = any.downcast_ref::<SocketFile>() {
+        let cap_id = sf.cap_id_val();
+        let socket_id = sf.socket_id;
+        check_cap(cap_id, &|entry| match &entry.object {
+            cap::CapObject::Socket(ref h) if h.socket_id == socket_id => Ok(()),
+            _ => Err(SyscallError::ENOTSOCK),
+        })?;
+        return Ok(Some(FionreadTarget::InetSocket {
+            socket_id,
+            caller_ns_id,
+        }));
+    }
+    if let Some(usf) = any.downcast_ref::<UnixSocketFile>() {
+        let cap_id = usf.cap_id_val();
+        let unix_id = usf.unix_id;
+        check_cap(cap_id, &|entry| match &entry.object {
+            cap::CapObject::UnixSocket(ref h) if h.socket_id == unix_id => Ok(()),
+            _ => Err(SyscallError::ENOTSOCK),
+        })?;
+        return Ok(Some(FionreadTarget::UnixSocket {
+            unix_id,
+            cached_sock: usf.cached_sock_upgrade(),
+            caller_ns_id,
+        }));
+    }
+    if let Some(pkt) = any.downcast_ref::<PacketSocketFile>() {
+        let cap_id = pkt.cap_id_val();
+        let packet_id = pkt.packet_id;
+        check_cap(cap_id, &|entry| match &entry.object {
+            cap::CapObject::PacketSocket(ref h) if h.socket_id == packet_id => Ok(()),
+            _ => Err(SyscallError::ENOTSOCK),
+        })?;
+        return Ok(Some(FionreadTarget::PacketSocket {
+            packet_id,
+            cached_sock: pkt.cached_sock_upgrade(),
+            caller_ns_id,
+        }));
+    }
+    Ok(None)
+}
+
+#[inline]
+fn eval_fionread_target(target: FionreadTarget) -> Result<i32, SyscallError> {
+    let bytes = match target {
+        FionreadTarget::Immediate(n) => n,
+        FionreadTarget::InetSocket {
+            socket_id,
+            caller_ns_id,
+        } => {
+            let sock = net::socket_table()
+                .get(socket_id)
+                .ok_or(SyscallError::EBADF)?;
+            if sock.net_ns_id != caller_ns_id {
+                return Err(SyscallError::EACCES);
+            }
+            sock.fionread_bytes().map_err(|_| SyscallError::EINVAL)?
+        }
+        FionreadTarget::UnixSocket {
+            unix_id,
+            cached_sock,
+            caller_ns_id,
+        } => {
+            let sock = match cached_sock {
+                Some(s) => s,
+                None => crate::unix_socket::get_unix_socket(unix_id).ok_or(SyscallError::EBADF)?,
+            };
+            if sock.net_ns_id != caller_ns_id {
+                return Err(SyscallError::EACCES);
+            }
+            sock.fionread_bytes()?
+        }
+        FionreadTarget::PacketSocket {
+            packet_id,
+            cached_sock,
+            caller_ns_id,
+        } => {
+            let sock = match cached_sock {
+                Some(s) => s,
+                None => {
+                    crate::packet_sock::get_packet_socket(packet_id).ok_or(SyscallError::EBADF)?
+                }
+            };
+            if sock.net_ns_id() != caller_ns_id {
+                return Err(SyscallError::EACCES);
+            }
+            match net::packet_sock::inet_raw_fionread_bytes(packet_id) {
+                Ok(Some(n)) => n,
+                Ok(None) => return Err(SyscallError::ENOTTY),
+                Err(()) => return Err(SyscallError::EBADF),
+            }
+        }
+    };
+    Ok(bytes.min(i32::MAX as usize) as i32)
+}
+
+/// Fast-leaf `ioctl(fd, FIONREAD, arg)` for pipes, AF_UNIX, INET, and IPv4 raw sockets.
+///
+/// Validates socket capability objects and captures the caller's network namespace
+/// under `(files_ptr, cap_ptr)`, dropping both locks BEFORE acquiring any socket
+/// sub-lock or performing usercopy.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_ioctl_fionread_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    files_ptr: usize,
+    cap_ptr: usize,
+    caller_ns_id: cap::NamespaceId,
+    fd: i32,
+    arg: u64,
+) -> Option<SyscallResult> {
+    if files_ptr == 0 || cap_ptr == 0 {
+        return None;
+    }
+    if fd < 0 {
+        return Some(Err(SyscallError::EBADF));
+    }
+    let target = unsafe {
+        crate::process::with_files_and_cap_ptrs_locked(files_ptr, cap_ptr, |files, cap_table| {
+            let Some(desc) = files.get_fd_direct(fd) else {
+                return Err(SyscallError::EBADF);
+            };
+            resolve_fionread_target_checked(&desc, caller_ns_id, |cap_id, check| {
+                cap_table
+                    .with_entry(cap_id, check)
+                    .map_err(cap_error_to_syscall)?
+            })
+        })
+    };
+    let target = match target {
+        Ok(Some(t)) => t,
+        Ok(None) => return None,
+        Err(e) => return Some(Err(e)),
+    };
+    let bytes_i32 = match eval_fionread_target(target) {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+    if arg == 0 {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    let raw = bytes_i32.to_ne_bytes();
+    if crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, arg as *mut u8, &raw).is_err() {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    Some(Ok(0))
+}
+
 pub(super) fn sys_fcntl(
     fd: i32,
     cmd: i32,
@@ -3260,6 +3442,33 @@ pub(super) fn sys_ioctl(fd: i32, cmd: u64, arg: u64) -> SyscallResult {
     // Dispatch PTY master/slave ioctls (`TIOCGPTN`, `TIOCSPTLCK`, `TC*`, `TIOC*`).
     if let Some(res) = super::pty_ioctl::try_pty_ioctl(fd, cmd, arg) {
         return res;
+    }
+    // Dispatch `FIONREAD` (`0x541B` / `SIOCINQ`) for pipes, AF_UNIX, INET, and IPv4 raw sockets.
+    // Console/TTY descriptors return `None` here and fall through to `lookup_tty_ioctl_target`.
+    if cmd == 0x541B {
+        let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+        let target = crate::process::with_process_ref(pid, |process_arc| {
+            let proc = process_arc.lock();
+            let desc = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+            let caller_ns_id = proc.net_ns.id();
+            resolve_fionread_target_checked(&desc, caller_ns_id, |cap_id, check| {
+                let entry = proc
+                    .capability_lookup(cap_id)
+                    .map_err(cap_error_to_syscall)?;
+                check(&entry)
+            })
+        })
+        .ok_or(SyscallError::ESRCH)??;
+        if let Some(target) = target {
+            let bytes_i32 = eval_fionread_target(target)?;
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let raw = bytes_i32.to_ne_bytes();
+            crate::usercopy::copy_to_user_safe(arg as *mut u8, &raw)
+                .map_err(|_| SyscallError::EFAULT)?;
+            return Ok(0);
+        }
     }
     // Dispatch `/dev/net/tun` ioctls (`TUNSETIFF`, `TUNGETIFF`, `TUNSETPERSIST`, `TUNGETFEATURES`).
     if let Some(res) = super::packet_sock::try_tuntap_ioctl(fd, cmd, arg) {
@@ -9852,5 +10061,74 @@ mod vfs_abi_tests {
         assert_eq!(validate_splice_flags(SPLICE_F_NONBLOCK), Ok(true));
         assert_eq!(validate_splice_flags(SPLICE_F_ALL), Ok(true));
         assert_eq!(validate_splice_flags(0x10), Err(SyscallError::EINVAL));
+    }
+
+    #[test]
+    fn fionread_enforces_cap_and_netns_isolation() {
+        let ns_a = cap::NamespaceId(9911);
+        let ns_b = cap::NamespaceId(9912);
+        let cred = crate::unix_socket::UnixPeerCred::default();
+        let ctx = lsm::ProcessCtx {
+            pid: 1,
+            tgid: 1,
+            uid: 1000,
+            gid: 1000,
+            euid: 1000,
+            egid: 1000,
+            cap: None,
+        };
+        let (sa, sb) = crate::unix_socket::create_unix_socketpair(
+            crate::unix_socket::UnixSockType::Stream,
+            ns_a,
+            ctx,
+            cred,
+        )
+        .expect("unix socketpair");
+        let sent =
+            crate::unix_socket::send_unix_stream_direct(&sb, 5, cred, Some(0), |off, dst| {
+                dst.copy_from_slice(&b"hello"[off..off + dst.len()]);
+                Ok(())
+            })
+            .expect("send");
+        assert_eq!(sent, Some(5));
+
+        // Same netns succeeds; cross-netns fails with EACCES.
+        assert_eq!(
+            eval_fionread_target(FionreadTarget::UnixSocket {
+                unix_id: sa.id,
+                cached_sock: Some(Arc::clone(&sa)),
+                caller_ns_id: ns_a,
+            }),
+            Ok(5)
+        );
+        assert_eq!(
+            eval_fionread_target(FionreadTarget::UnixSocket {
+                unix_id: sa.id,
+                cached_sock: Some(Arc::clone(&sa)),
+                caller_ns_id: ns_b,
+            }),
+            Err(SyscallError::EACCES)
+        );
+
+        // Capability mismatch / revocation on UnixSocketFile descriptor is rejected.
+        let desc = crate::process::FileDescriptor::try_new(
+            UnixSocketFile::new_with_sock(cap::CapId::from_parts(42, 1), &sa),
+            mm::HeapClass::SocketObject,
+        )
+        .expect("descriptor");
+        let denied = resolve_fionread_target_checked(&desc, ns_a, |_, _| Err(SyscallError::EBADF));
+        assert!(matches!(denied, Err(SyscallError::EBADF)));
+
+        let wrong_obj = resolve_fionread_target_checked(&desc, ns_a, |_, check| {
+            let entry = cap::CapEntry::new(
+                cap::CapObject::Socket(cap::Socket::new(sa.id, ns_a.raw())),
+                cap::CapRights::READ,
+            );
+            check(&entry)
+        });
+        assert!(matches!(wrong_obj, Err(SyscallError::ENOTSOCK)));
+
+        crate::unix_socket::close_unix_socket(sa.id);
+        crate::unix_socket::close_unix_socket(sb.id);
     }
 }
