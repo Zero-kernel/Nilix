@@ -219,6 +219,7 @@ pub const DRM_DUMB_MMAP_STRIDE: u64 = 16 * 1024 * 1024;
 pub const DRM_MAX_DUMB_BYTES: u64 = 16 * 1024 * 1024;
 
 struct DrmDumbSlot {
+    owner_id: u64,
     meta: DrmDumbBuffer,
     pixels: Vec<u8>,
 }
@@ -226,6 +227,7 @@ struct DrmDumbSlot {
 /// DRM framebuffer object created via `DRM_IOCTL_MODE_ADDFB`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DrmFramebufferObj {
+    pub owner_id: u64,
     pub fb_id: u32,
     pub handle: u32,
     pub width: u32,
@@ -285,6 +287,16 @@ impl DrmKmsDevice {
     }
 
     pub fn create_dumb(&mut self, width: u32, height: u32, bpp: u32) -> Result<DrmDumbBuffer, ()> {
+        self.create_dumb_owned(0, width, height, bpp)
+    }
+
+    pub fn create_dumb_owned(
+        &mut self,
+        owner_id: u64,
+        width: u32,
+        height: u32,
+        bpp: u32,
+    ) -> Result<DrmDumbBuffer, ()> {
         if width == 0
             || height == 0
             || width > Self::MAX_DIM
@@ -308,7 +320,7 @@ impl DrmKmsDevice {
         pixels.resize(size as usize, 0);
 
         let handle = self.next_handle;
-        self.next_handle = self.next_handle.saturating_add(1);
+        self.next_handle = self.next_handle.checked_add(1).ok_or(())?;
         let buf = DrmDumbBuffer {
             handle,
             resource_id: handle,
@@ -318,13 +330,25 @@ impl DrmKmsDevice {
             pitch,
             size,
         };
-        self.buffers.push(DrmDumbSlot { meta: buf, pixels });
+        self.buffers.push(DrmDumbSlot {
+            owner_id,
+            meta: buf,
+            pixels,
+        });
         Ok(buf)
     }
 
     /// Return the deterministic page-aligned fake mmap offset for `handle` (`DRM_IOCTL_MODE_MAP_DUMB`).
     pub fn map_dumb_offset(&self, handle: u32) -> Result<u64, ()> {
-        if !self.buffers.iter().any(|s| s.meta.handle == handle) {
+        self.map_dumb_offset_owned(0, handle)
+    }
+
+    pub fn map_dumb_offset_owned(&self, owner_id: u64, handle: u32) -> Result<u64, ()> {
+        if !self
+            .buffers
+            .iter()
+            .any(|s| s.meta.handle == handle && s.owner_id == owner_id)
+        {
             return Err(());
         }
         (handle as u64).checked_mul(DRM_DUMB_MMAP_STRIDE).ok_or(())
@@ -339,10 +363,22 @@ impl DrmKmsDevice {
         pitch: u32,
         bpp: u32,
     ) -> Result<u32, ()> {
+        self.add_fb_owned(0, handle, width, height, pitch, bpp)
+    }
+
+    pub fn add_fb_owned(
+        &mut self,
+        owner_id: u64,
+        handle: u32,
+        width: u32,
+        height: u32,
+        pitch: u32,
+        bpp: u32,
+    ) -> Result<u32, ()> {
         let slot = self
             .buffers
             .iter()
-            .find(|s| s.meta.handle == handle)
+            .find(|s| s.meta.handle == handle && s.owner_id == owner_id)
             .ok_or(())?;
         if width == 0
             || height == 0
@@ -351,8 +387,9 @@ impl DrmKmsDevice {
             return Err(());
         }
         let fb_id = self.next_fb_id;
-        self.next_fb_id = self.next_fb_id.saturating_add(1);
+        self.next_fb_id = self.next_fb_id.checked_add(1).ok_or(())?;
         self.framebuffers.push(DrmFramebufferObj {
+            owner_id,
             fb_id,
             handle,
             width,
@@ -364,10 +401,14 @@ impl DrmKmsDevice {
     }
 
     pub fn rm_fb(&mut self, fb_id: u32) -> Result<(), ()> {
+        self.rm_fb_owned(0, fb_id)
+    }
+
+    pub fn rm_fb_owned(&mut self, owner_id: u64, fb_id: u32) -> Result<(), ()> {
         let pos = self
             .framebuffers
             .iter()
-            .position(|f| f.fb_id == fb_id)
+            .position(|f| f.fb_id == fb_id && f.owner_id == owner_id)
             .ok_or(())?;
         self.framebuffers.remove(pos);
         if self.active_fb_id == fb_id {
@@ -376,14 +417,34 @@ impl DrmKmsDevice {
         Ok(())
     }
 
+    /// Return `true` iff `offset` falls inside a live dumb buffer owned by `owner_id`.
+    pub fn owns_mmap_offset(&self, owner_id: u64, offset: u64) -> bool {
+        let Ok(handle) = u32::try_from(offset / DRM_DUMB_MMAP_STRIDE) else {
+            return false;
+        };
+        let rel = offset % DRM_DUMB_MMAP_STRIDE;
+        self.buffers
+            .iter()
+            .any(|s| s.meta.handle == handle && s.owner_id == owner_id && rel < s.meta.size)
+    }
+
     /// Read bytes from a dumb buffer mapped at `offset = handle * DRM_DUMB_MMAP_STRIDE + rel`.
     pub fn read_dumb_at(&self, offset: u64, dst: &mut [u8]) -> Result<usize, ()> {
+        self.read_dumb_at_owned(0, offset, dst)
+    }
+
+    pub fn read_dumb_at_owned(
+        &self,
+        owner_id: u64,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> Result<usize, ()> {
         let handle = u32::try_from(offset / DRM_DUMB_MMAP_STRIDE).map_err(|_| ())?;
         let rel = (offset % DRM_DUMB_MMAP_STRIDE) as usize;
         let slot = self
             .buffers
             .iter()
-            .find(|s| s.meta.handle == handle)
+            .find(|s| s.meta.handle == handle && s.owner_id == owner_id)
             .ok_or(())?;
         if rel >= slot.pixels.len() {
             return Ok(0);
@@ -395,12 +456,21 @@ impl DrmKmsDevice {
 
     /// Write bytes into a dumb buffer mapped at `offset = handle * DRM_DUMB_MMAP_STRIDE + rel`.
     pub fn write_dumb_at(&mut self, offset: u64, src: &[u8]) -> Result<usize, ()> {
+        self.write_dumb_at_owned(0, offset, src)
+    }
+
+    pub fn write_dumb_at_owned(
+        &mut self,
+        owner_id: u64,
+        offset: u64,
+        src: &[u8],
+    ) -> Result<usize, ()> {
         let handle = u32::try_from(offset / DRM_DUMB_MMAP_STRIDE).map_err(|_| ())?;
         let rel = (offset % DRM_DUMB_MMAP_STRIDE) as usize;
         let slot = self
             .buffers
             .iter_mut()
-            .find(|s| s.meta.handle == handle)
+            .find(|s| s.meta.handle == handle && s.owner_id == owner_id)
             .ok_or(())?;
         if rel >= slot.pixels.len() {
             return Ok(0);
@@ -411,13 +481,18 @@ impl DrmKmsDevice {
     }
 
     pub fn destroy_dumb(&mut self, handle: u32) -> Result<(), ()> {
+        self.destroy_dumb_owned(0, handle)
+    }
+
+    pub fn destroy_dumb_owned(&mut self, owner_id: u64, handle: u32) -> Result<(), ()> {
         let pos = self
             .buffers
             .iter()
-            .position(|b| b.meta.handle == handle)
+            .position(|b| b.meta.handle == handle && b.owner_id == owner_id)
             .ok_or(())?;
         self.buffers.remove(pos);
-        self.framebuffers.retain(|f| f.handle != handle);
+        self.framebuffers
+            .retain(|f| !(f.handle == handle && f.owner_id == owner_id));
         if self.active_fb_handle == Some(handle) {
             self.active_fb_handle = None;
             self.active_fb_id = 0;
@@ -425,20 +500,67 @@ impl DrmKmsDevice {
         Ok(())
     }
 
+    /// Reclaim every dumb buffer and framebuffer owned by `owner_id` when a DRM client FD closes.
+    /// Returns the `(mmap_offset, byte_size)` ranges of destroyed dumb buffers for page-cache invalidation.
+    pub fn destroy_all_for_owner(&mut self, owner_id: u64) -> Vec<(u64, u64)> {
+        let mut ranges = Vec::new();
+        let mut active_cleared = false;
+        self.buffers.retain(|b| {
+            if b.owner_id == owner_id {
+                ranges.push((
+                    (b.meta.handle as u64).saturating_mul(DRM_DUMB_MMAP_STRIDE),
+                    b.meta.size,
+                ));
+                if self.active_fb_handle == Some(b.meta.handle) {
+                    active_cleared = true;
+                }
+                false
+            } else {
+                true
+            }
+        });
+        self.framebuffers.retain(|f| {
+            if f.owner_id == owner_id {
+                if self.active_fb_id == f.fb_id {
+                    active_cleared = true;
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if active_cleared {
+            self.active_fb_handle = None;
+            self.active_fb_id = 0;
+        }
+        ranges
+    }
+
     /// Perform an atomic CRTC page flip to `fb_or_handle` (accepts either a registered
     /// `fb_id` from `add_fb` or a raw dumb `handle`) and return the encoded VirtIO-GPU
     /// `SET_SCANOUT` and `RESOURCE_FLUSH` commands. Also blits to GOP framebuffer if active.
     pub fn page_flip(&mut self, fb_or_handle: u32) -> Result<([u8; 48], [u8; 48]), ()> {
-        let (handle, fb_id) =
-            if let Some(fb) = self.framebuffers.iter().find(|f| f.fb_id == fb_or_handle) {
-                (fb.handle, fb.fb_id)
-            } else {
-                (fb_or_handle, 0)
-            };
+        self.page_flip_owned(0, fb_or_handle)
+    }
+
+    pub fn page_flip_owned(
+        &mut self,
+        owner_id: u64,
+        fb_or_handle: u32,
+    ) -> Result<([u8; 48], [u8; 48]), ()> {
+        let (handle, fb_id) = if let Some(fb) = self
+            .framebuffers
+            .iter()
+            .find(|f| f.fb_id == fb_or_handle && f.owner_id == owner_id)
+        {
+            (fb.handle, fb.fb_id)
+        } else {
+            (fb_or_handle, 0)
+        };
         let slot = self
             .buffers
             .iter()
-            .find(|b| b.meta.handle == handle)
+            .find(|b| b.meta.handle == handle && b.owner_id == owner_id)
             .ok_or(())?;
         let buf = slot.meta;
         if buf.bpp == 32 {
@@ -468,6 +590,19 @@ impl DrmKmsDevice {
 
     pub fn active_fb_id(&self) -> u32 {
         self.active_fb_id
+    }
+
+    pub fn active_fb_id_for_owner(&self, owner_id: u64) -> u32 {
+        if self.active_fb_id != 0
+            && self
+                .framebuffers
+                .iter()
+                .any(|f| f.fb_id == self.active_fb_id && f.owner_id == owner_id)
+        {
+            self.active_fb_id
+        } else {
+            0
+        }
     }
 
     pub fn modes(&self) -> &[DrmModeInfo] {
@@ -500,13 +635,20 @@ impl DrmKmsDevice {
     /// Return the `(mmap_offset, byte_size)` range of the dumb buffer backing `fb_or_handle`
     /// (accepts either a registered `fb_id` or raw dumb `handle`).
     pub fn dumb_mmap_range(&self, fb_or_handle: u32) -> Option<(u64, u64)> {
+        self.dumb_mmap_range_owned(0, fb_or_handle)
+    }
+
+    pub fn dumb_mmap_range_owned(&self, owner_id: u64, fb_or_handle: u32) -> Option<(u64, u64)> {
         let handle = self
             .framebuffers
             .iter()
-            .find(|f| f.fb_id == fb_or_handle)
+            .find(|f| f.fb_id == fb_or_handle && f.owner_id == owner_id)
             .map(|f| f.handle)
             .unwrap_or(fb_or_handle);
-        let slot = self.buffers.iter().find(|b| b.meta.handle == handle)?;
+        let slot = self
+            .buffers
+            .iter()
+            .find(|b| b.meta.handle == handle && b.owner_id == owner_id)?;
         Some((
             (slot.meta.handle as u64).saturating_mul(DRM_DUMB_MMAP_STRIDE),
             slot.meta.size,
@@ -653,5 +795,20 @@ mod tests {
         );
         assert_eq!(drm.flip_count(), 1);
         drm.destroy_dumb(fb.handle).unwrap();
+
+        // Verify per-FD ownership isolation and close-time reclamation.
+        let c1 = drm.create_dumb_owned(10, 320, 200, 32).unwrap();
+        let c2 = drm.create_dumb_owned(20, 320, 200, 32).unwrap();
+        let off1 = drm.map_dumb_offset_owned(10, c1.handle).unwrap();
+        assert!(drm.map_dumb_offset_owned(20, c1.handle).is_err());
+        assert!(drm.owns_mmap_offset(10, off1));
+        assert!(!drm.owns_mmap_offset(20, off1));
+        assert!(drm.destroy_dumb_owned(20, c1.handle).is_err());
+        assert!(drm.write_dumb_at_owned(20, off1, &[1, 2, 3, 4]).is_err());
+        let reclaimed = drm.destroy_all_for_owner(10);
+        assert_eq!(reclaimed.len(), 1);
+        assert_eq!(reclaimed[0].0, off1);
+        assert!(!drm.owns_mmap_offset(10, off1));
+        drm.destroy_dumb_owned(20, c2.handle).unwrap();
     }
 }

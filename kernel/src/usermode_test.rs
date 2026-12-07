@@ -480,6 +480,63 @@ pub fn prepare_usermode_from_vfs(init_path: &str, init_args: &[&str]) -> Option<
         return None;
     }
 
+    // Resolve optional `PT_INTERP` dynamic linker so dynamically linked `/sbin/init`
+    // binaries boot through their interpreter with AT_BASE/AT_ENTRY/AT_PHDR set.
+    let mut main_img = kernel_core::elf_loader::ExecImage::new();
+    let _ = main_img.try_append(&elf_bytes, elf_bytes.len().max(1));
+    let interp_bytes = match kernel_core::parse_elf_interp(&main_img) {
+        Ok(None) => None,
+        Ok(Some(interp_path)) => {
+            let interp_inode = match vfs::VFS.lookup_path(&interp_path) {
+                Ok(inode) => inode,
+                Err(e) => {
+                    klog_always!(
+                        "      ✗ Init '{}' PT_INTERP '{}' not found: {:?}",
+                        init_path,
+                        interp_path,
+                        e
+                    );
+                    return None;
+                }
+            };
+            let interp_size = interp_inode.stat().map(|s| s.size as usize).unwrap_or(0);
+            if interp_size == 0 || interp_size > 16 * 1024 * 1024 {
+                klog_always!(
+                    "      ✗ Init '{}' PT_INTERP '{}' invalid size {}",
+                    init_path,
+                    interp_path,
+                    interp_size
+                );
+                return None;
+            }
+            let mut ibuf = alloc::vec::Vec::new();
+            if ibuf.try_reserve_exact(interp_size).is_err() {
+                return None;
+            }
+            let mut off = 0u64;
+            let mut chunk = [0u8; 4096];
+            while (off as usize) < interp_size {
+                let to_read = (interp_size - off as usize).min(chunk.len());
+                match interp_inode.read_at(off, &mut chunk[..to_read]) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        ibuf.extend_from_slice(&chunk[..n]);
+                        off += n as u64;
+                    }
+                    Err(e) => {
+                        klog_always!("      ✗ Error reading PT_INTERP '{}': {:?}", interp_path, e);
+                        return None;
+                    }
+                }
+            }
+            Some(ibuf)
+        }
+        Err(_) => {
+            klog_always!("      ✗ Invalid PT_INTERP header in '{}'", init_path);
+            return None;
+        }
+    };
+
     let proc_name = init_path.rsplit('/').next().unwrap_or("init");
     let mut argv_refs: alloc::vec::Vec<&str> = alloc::vec::Vec::new();
     argv_refs.push(init_path);
@@ -497,12 +554,30 @@ pub fn prepare_usermode_from_vfs(init_path: &str, init_args: &[&str]) -> Option<
     } else {
         "/"
     };
-    prepare_usermode_elf(proc_name, &elf_bytes, &argv_refs, &envp, cwd)
+    prepare_usermode_elf_with_interp(
+        proc_name,
+        &elf_bytes,
+        interp_bytes.as_deref(),
+        &argv_refs,
+        &envp,
+        cwd,
+    )
 }
 
 fn prepare_usermode_elf(
     proc_name: &str,
     elf_data: &[u8],
+    argv_strs: &[&str],
+    envp_strs: &[&str],
+    initial_cwd: &str,
+) -> Option<ProcessArc> {
+    prepare_usermode_elf_with_interp(proc_name, elf_data, None, argv_strs, envp_strs, initial_cwd)
+}
+
+fn prepare_usermode_elf_with_interp(
+    proc_name: &str,
+    elf_data: &[u8],
+    interp_data: Option<&[u8]>,
     argv_strs: &[&str],
     envp_strs: &[&str],
     initial_cwd: &str,
@@ -582,7 +657,23 @@ fn prepare_usermode_elf(
     // user_memory_space is not yet available (created after ELF load), so pass None.
     kernel_core::process::activate_memory_space(memory_space, None);
 
-    let mut load_result = match load_elf(elf_data, 0) {
+    let mut load_result = match if let Some(interp_bytes) = interp_data {
+        let mut main_img = kernel_core::elf_loader::ExecImage::new();
+        let mut interp_img = kernel_core::elf_loader::ExecImage::new();
+        if main_img
+            .try_append(elf_data, elf_data.len().max(1))
+            .is_err()
+            || interp_img
+                .try_append(interp_bytes, interp_bytes.len().max(1))
+                .is_err()
+        {
+            klog!(Error, "      ✗ Failed to stage ELF/interpreter images");
+            return None;
+        }
+        kernel_core::load_elf_image_with_interp(&main_img, Some(&interp_img), 0)
+    } else {
+        load_elf(elf_data, 0)
+    } {
         Ok(result) => {
             klog!(Info, "      ✓ ELF loaded at entry 0x{:x}", result.entry);
             klog!(

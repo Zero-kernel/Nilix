@@ -380,6 +380,17 @@ pub type XhciHidMouseForwarder = fn(dx: i8, dy: i8, wheel: i8, buttons: u8);
 static XHCI_HID_KEY_FWD: Mutex<Option<XhciHidKeyForwarder>> = Mutex::new(None);
 static XHCI_HID_MOUSE_FWD: Mutex<Option<XhciHidMouseForwarder>> = Mutex::new(None);
 
+#[derive(Clone, Copy)]
+struct HidKeyboardState {
+    prev_modifiers: u8,
+    prev_keycodes: [u8; 6],
+}
+
+static HID_KEYBOARD_STATE: Mutex<HidKeyboardState> = Mutex::new(HidKeyboardState {
+    prev_modifiers: 0,
+    prev_keycodes: [0; 6],
+});
+
 /// Register callbacks to forward USB HID reports into Linux `evdev`.
 pub fn register_hid_evdev_forwarders(
     key_fwd: XhciHidKeyForwarder,
@@ -389,16 +400,50 @@ pub fn register_hid_evdev_forwarders(
     *XHCI_HID_MOUSE_FWD.lock() = Some(mouse_fwd);
 }
 
-/// Translate a USB HID Boot Keyboard usage code + modifier mask to ASCII and
-/// push into the unified console keyboard ring and any registered `evdev` forwarder.
+/// Diff a USB HID Boot Keyboard report against the previous pressed-key state and
+/// emit true press/release transitions into `evdev` plus ASCII on new key-downs.
 pub fn dispatch_hid_keyboard_report(report: &[u8]) -> Option<HidKeyboardReport> {
     let parsed = decode_hid_boot_keyboard(report)?;
     if parsed.rollover_error {
         return Some(parsed);
     }
+    let prev = {
+        let mut state = HID_KEYBOARD_STATE.lock();
+        let prev = *state;
+        state.prev_modifiers = parsed.modifiers;
+        state.prev_keycodes = parsed.keycodes;
+        prev
+    };
     let key_fwd = *XHCI_HID_KEY_FWD.lock();
+
+    // Emit modifier press/release transitions (USB HID Usage IDs 0xE0..=0xE7).
+    if let Some(fwd) = key_fwd {
+        let changed_mods = prev.prev_modifiers ^ parsed.modifiers;
+        if changed_mods != 0 {
+            for bit in 0u8..8 {
+                let mask = 1u8 << bit;
+                if (changed_mods & mask) != 0 {
+                    fwd(0xE0 + bit, (parsed.modifiers & mask) != 0);
+                }
+            }
+        }
+    }
+
+    // Emit key-up transitions for usages present in the previous report but absent now.
+    if let Some(fwd) = key_fwd {
+        for &old_usage in &prev.prev_keycodes {
+            if old_usage != 0 && !parsed.keycodes.contains(&old_usage) {
+                fwd(old_usage, false);
+            }
+        }
+    }
+
+    // Emit key-down transitions (and console ASCII) only for newly pressed usages.
     let shift = (parsed.modifiers & 0x22) != 0;
     for &usage in &parsed.keycodes {
+        if usage == 0 || prev.prev_keycodes.contains(&usage) {
+            continue;
+        }
         let ch = match usage {
             0x04..=0x1D => {
                 let base = if shift { b'A' } else { b'a' };
@@ -416,11 +461,8 @@ pub fn dispatch_hid_keyboard_report(report: &[u8]) -> Option<HidKeyboardReport> 
         if let Some(c) = ch {
             let _ = crate::keyboard::push_char(c);
         }
-        if usage != 0 {
-            if let Some(fwd) = key_fwd {
-                fwd(usage, true);
-                fwd(usage, false);
-            }
+        if let Some(fwd) = key_fwd {
+            fwd(usage, true);
         }
     }
     Some(parsed)

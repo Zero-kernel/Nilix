@@ -593,6 +593,23 @@ pub fn set_evm_key(key: [u8; 32]) {
     state.evm_key_set = true;
 }
 
+/// Compute a deterministic, content-independent 64-bit FNV-1a identity key for
+/// a canonical VFS path so IMA reference digests stay bound to file identity even
+/// when file bytes are modified.
+pub fn hash_ima_path(path: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in path.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Return the number of registered IMA reference digests.
+pub fn ima_reference_count() -> usize {
+    IMA_STATE.lock().refs.len()
+}
+
 /// Register or update a reference SHA-256 hash for `path_hash`.
 pub fn register_reference_hash(path_hash: u64, expected_digest: [u8; 32]) -> LsmResult {
     let mut state = IMA_STATE.lock();
@@ -642,10 +659,18 @@ pub fn ima_measure_and_appraise_digest(
     state.pcr10 = new_pcr;
 
     let mut ok = true;
-    if let Some(reference) = state.refs.iter().find(|r| r.path_hash == path_hash) {
-        if !ct_eq_32(&reference.expected_digest, &digest) {
+    match state.refs.iter().find(|r| r.path_hash == path_hash) {
+        Some(reference) => {
+            if !ct_eq_32(&reference.expected_digest, &digest) {
+                ok = false;
+            }
+        }
+        None if mode == ImaMode::Enforce => {
+            // Enforce mode fails closed when no reference digest is provisioned for
+            // this stable VFS identity (prevents empty-table or unknown-path bypass).
             ok = false;
         }
+        None => {}
     }
     if let Some((meta, supplied_tag)) = evm_check {
         if !state.evm_key_set {

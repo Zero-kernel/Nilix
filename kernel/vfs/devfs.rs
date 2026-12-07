@@ -1333,7 +1333,53 @@ pub(crate) fn is_tty0_dev_inode(inode: &dyn Inode) -> bool {
 /// (Ext2 uses `1..`, RamFS uses `(1 << 63) | 1..`, DRM uses `(1 << 62) | 1`).
 const DRM_CARD_PAGE_CACHE_ID: u64 = (1u64 << 62) | 1;
 
-/// `/dev/dri/card0` (226:0) Linux DRM/KMS & VirtIO-GPU display device.
+static NEXT_DRM_OWNER_ID: AtomicU64 = AtomicU64::new(1);
+
+fn alloc_drm_owner_id() -> Result<u64, FsError> {
+    NEXT_DRM_OWNER_ID
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            cur.checked_add(1)
+        })
+        .map_err(|_| FsError::NoSpace)
+}
+
+/// Mirror bytes written via `pwrite`/`write` into any resident `PAGE_CACHE` pages covering
+/// `[offset, offset + data.len())` so `MAP_SHARED` mappings and `flush_drm_dumb_pages` stay
+/// coherent with direct file writes.
+fn publish_drm_write_to_page_cache(offset: u64, data: &[u8]) {
+    if data.is_empty() {
+        return;
+    }
+    let mut cursor = offset;
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let page_index = cursor / mm::PAGE_SIZE as u64;
+        let page_off = (cursor % mm::PAGE_SIZE as u64) as usize;
+        let chunk = (data.len() - pos).min(mm::PAGE_SIZE - page_off);
+        if let Some(page) = mm::PAGE_CACHE.find_get_page(DRM_CARD_PAGE_CACHE_ID, page_index) {
+            if page.is_uptodate() {
+                #[cfg(not(any(test, feature = "host_harness")))]
+                {
+                    let virt = (page.physical_address() + mm::page_table::PHYSICAL_MEMORY_OFFSET)
+                        as *mut u8;
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            data[pos..].as_ptr(),
+                            virt.add(page_off),
+                            chunk,
+                        );
+                    }
+                }
+            }
+            page.put();
+        }
+        pos += chunk;
+        cursor = cursor.saturating_add(chunk as u64);
+    }
+}
+
+/// `/dev/dri/card0` (226:0) Linux DRM/KMS & VirtIO-GPU display device directory entry.
+/// Opening this node creates a per-FD [`DrmClientInode`] with an isolated `owner_id`.
 struct DrmCardInode {
     fs_id: u64,
     ino: u64,
@@ -1355,7 +1401,97 @@ impl Inode for DrmCardInode {
     fn is_mmap_capable(&self) -> bool {
         true
     }
+    fn stat(&self) -> Result<Stat, FsError> {
+        let aperture = drivers::drm_virtio_gpu::with_drm_device(|drm| drm.mmap_aperture_bytes());
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::char_device(0o660),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: make_dev(226, 0),
+            size: aperture,
+            blksize: 4096,
+            blocks: aperture.div_ceil(512),
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_path() {
+            let inode: Arc<dyn Inode> = self;
+            return Ok(prepared.finalize(inode, flags, false));
+        }
+        let owner_id = alloc_drm_owner_id()?;
+        let client = Arc::try_new(DrmClientInode {
+            fs_id: self.fs_id,
+            ino: self.ino,
+            owner_id,
+        })
+        .map_err(|_| FsError::NoMem)?;
+        let inode: Arc<dyn Inode> = client;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Err(FsError::PermDenied)
+    }
+    fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::PermDenied)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// Per-open DRM client file handle instance scoping dumb buffers, framebuffers, and
+/// `mmap`/read/write access to a single open file description (`owner_id`).
+struct DrmClientInode {
+    fs_id: u64,
+    ino: u64,
+    owner_id: u64,
+}
+
+impl Drop for DrmClientInode {
+    fn drop(&mut self) {
+        let ranges = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+            drm.destroy_all_for_owner(self.owner_id)
+        });
+        for (off, size) in ranges {
+            invalidate_drm_dumb_pages(off, size);
+        }
+    }
+}
+
+impl Inode for DrmClientInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+    fn is_mmap_capable(&self) -> bool {
+        true
+    }
     fn mmap_get_page(&self, page_index: u64) -> Result<Arc<mm::PageCacheEntry>, FsError> {
+        let off = page_index
+            .checked_mul(mm::PAGE_SIZE as u64)
+            .ok_or(FsError::Invalid)?;
+        let owned = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+            drm.owns_mmap_offset(self.owner_id, off)
+        });
+        if !owned {
+            return Err(FsError::PermDenied);
+        }
+        let owner_id = self.owner_id;
         let page_cache_owner = kernel_core::process::current_cgroup_id().unwrap_or(0);
         let alloc_pfn = || -> Option<u64> {
             let frame = mm::buddy_allocator::alloc_physical_pages(1)?;
@@ -1372,9 +1508,8 @@ impl Inode for DrmCardInode {
                 #[cfg(not(any(test, feature = "host_harness")))]
                 {
                     let mut tmp = [0u8; mm::PAGE_SIZE];
-                    let off = page_index.saturating_mul(mm::PAGE_SIZE as u64);
                     let _ = drivers::drm_virtio_gpu::with_drm_device(|drm| {
-                        drm.read_dumb_at(off, &mut tmp)
+                        drm.read_dumb_at_owned(owner_id, off, &mut tmp)
                     });
                     let virt = (page_entry.physical_address()
                         + mm::page_table::PHYSICAL_MEMORY_OFFSET)
@@ -1385,7 +1520,7 @@ impl Inode for DrmCardInode {
                 }
                 #[cfg(any(test, feature = "host_harness"))]
                 {
-                    let _ = page_entry;
+                    let _ = (page_entry, owner_id);
                 }
                 Ok(())
             },
@@ -1413,8 +1548,12 @@ impl Inode for DrmCardInode {
         {
             let _ = page;
         }
-        let off = page_index.saturating_mul(mm::PAGE_SIZE as u64);
-        let _ = drivers::drm_virtio_gpu::with_drm_device(|drm| drm.write_dumb_at(off, &tmp));
+        let off = page_index
+            .checked_mul(mm::PAGE_SIZE as u64)
+            .ok_or(FsError::Invalid)?;
+        let _ = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+            drm.write_dumb_at_owned(self.owner_id, off, &tmp)
+        });
         Ok(())
     }
     fn stat(&self) -> Result<Stat, FsError> {
@@ -1444,12 +1583,20 @@ impl Inode for DrmCardInode {
         Ok(prepared.finalize(inode, flags, true))
     }
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
-        drivers::drm_virtio_gpu::with_drm_device(|drm| drm.read_dumb_at(offset, buf))
-            .map_err(|_| FsError::Invalid)
+        drivers::drm_virtio_gpu::with_drm_device(|drm| {
+            drm.read_dumb_at_owned(self.owner_id, offset, buf)
+        })
+        .map_err(|_| FsError::PermDenied)
     }
     fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
-        drivers::drm_virtio_gpu::with_drm_device(|drm| drm.write_dumb_at(offset, data))
-            .map_err(|_| FsError::Invalid)
+        let written = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+            drm.write_dumb_at_owned(self.owner_id, offset, data)
+        })
+        .map_err(|_| FsError::PermDenied)?;
+        if written > 0 {
+            publish_drm_write_to_page_cache(offset, &data[..written]);
+        }
+        Ok(written)
     }
     fn as_any(&self) -> &dyn Any {
         self
@@ -1460,8 +1607,8 @@ impl Inode for DrmCardInode {
 }
 
 /// Synchronize any resident `MAP_SHARED` page-cache pages covering `[offset, offset + size)`
-/// back into the DRM dumb-buffer backing store before scanout (`PAGE_FLIP` / `SETCRTC`).
-pub(crate) fn flush_drm_dumb_pages(offset: u64, size: u64) {
+/// back into the owner's DRM dumb-buffer backing store before scanout (`PAGE_FLIP` / `SETCRTC`).
+pub(crate) fn flush_drm_dumb_pages(owner_id: u64, offset: u64, size: u64) {
     if size == 0 {
         return;
     }
@@ -1479,7 +1626,13 @@ pub(crate) fn flush_drm_dumb_pages(offset: u64, size: u64) {
                 core::ptr::copy_nonoverlapping(virt, tmp.as_mut_ptr(), mm::PAGE_SIZE);
             }
             let off = page_index.saturating_mul(mm::PAGE_SIZE as u64);
-            let _ = drivers::drm_virtio_gpu::with_drm_device(|drm| drm.write_dumb_at(off, &tmp));
+            let _ = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+                drm.write_dumb_at_owned(owner_id, off, &tmp)
+            });
+        }
+        #[cfg(any(test, feature = "host_harness"))]
+        {
+            let _ = owner_id;
         }
         mm::PAGE_CACHE.clear_dirty(&page);
         page.put();
@@ -1509,8 +1662,15 @@ pub(crate) fn invalidate_drm_dumb_pages(offset: u64, size: u64) {
     }
 }
 
+pub(crate) fn drm_card_owner_id(inode: &dyn Inode) -> Option<u64> {
+    inode
+        .as_any()
+        .downcast_ref::<DrmClientInode>()
+        .map(|client| client.owner_id)
+}
+
 pub(crate) fn is_drm_card_inode(inode: &dyn Inode) -> bool {
-    inode.as_any().is::<DrmCardInode>()
+    inode.as_any().is::<DrmClientInode>() || inode.as_any().is::<DrmCardInode>()
 }
 
 /// `/dev/input/event1` (13:65) Linux `evdev` mouse/pointer input device.

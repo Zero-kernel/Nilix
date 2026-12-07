@@ -9552,6 +9552,11 @@ pub struct PreparedExePath {
 }
 
 impl PreparedExePath {
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        self.entry.as_str()
+    }
+
     pub fn try_new(
         raw: &str,
         file: Option<Arc<dyn crate::fs_context::FsExecFileHandle>>,
@@ -13413,6 +13418,7 @@ pub fn request_exit_group_atomic(
 /// stored only in L's PCB, taken only by L.
 pub struct ExecHandoff {
     pub(crate) elf_data: crate::elf_loader::ExecImage,
+    pub(crate) interp_data: Option<crate::elf_loader::ExecImage>,
     pub(crate) argv: Vec<Vec<u8>>,
     pub(crate) envp: Vec<Vec<u8>>,
     pub(crate) execfn: Vec<u8>,
@@ -13505,6 +13511,7 @@ impl ExecHandoff {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_new(
         elf_data: crate::elf_loader::ExecImage,
+        interp_data: Option<crate::elf_loader::ExecImage>,
         argv: Vec<Vec<u8>>,
         envp: Vec<Vec<u8>>,
         execfn: Vec<u8>,
@@ -13515,6 +13522,7 @@ impl ExecHandoff {
     ) -> Result<Box<Self>, AllocError> {
         Box::try_new(Self {
             elf_data,
+            interp_data,
             argv,
             envp,
             execfn,
@@ -13805,6 +13813,7 @@ pub fn poll_exec_handoff(leader: &ProcessArc) -> HandoffPoll {
 /// has been installed.
 pub struct TakenExecHandoff {
     pub elf_data: crate::elf_loader::ExecImage,
+    pub interp_data: Option<crate::elf_loader::ExecImage>,
     pub argv: Vec<Vec<u8>>,
     pub envp: Vec<Vec<u8>>,
     pub execfn: Vec<u8>,
@@ -13841,6 +13850,7 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
         let handoff = take_handoff_locked(&mut proc)?;
         let ExecHandoff {
             elf_data,
+            interp_data,
             argv,
             envp,
             execfn,
@@ -13901,6 +13911,7 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
         (
             TakenExecHandoff {
                 elf_data,
+                interp_data,
                 argv,
                 envp,
                 execfn,
@@ -20083,6 +20094,7 @@ mod thread_group_tests {
             l.exec_handoff = Some(
                 ExecHandoff::try_new(
                     crate::elf_loader::ExecImage::new(),
+                    None,
                     Vec::new(),
                     Vec::new(),
                     b"/usr/bin/script".to_vec(),
@@ -20178,6 +20190,7 @@ mod thread_group_tests {
             l.exec_handoff = Some(
                 ExecHandoff::try_new(
                     crate::elf_loader::ExecImage::new(),
+                    None,
                     Vec::new(),
                     Vec::new(),
                     b"/exec".to_vec(),

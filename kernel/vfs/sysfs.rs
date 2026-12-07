@@ -243,6 +243,7 @@ enum NodeAttr {
 #[derive(Clone, Copy)]
 enum ImaAttr {
     Policy,
+    Reference,
     RuntimeMeasurementsCount,
     Violations,
     AsciiRuntimeMeasurements,
@@ -356,7 +357,7 @@ impl SysFsInode {
                     attr: CpuSubAttr::Online | CpuSubAttr::ScalingGovernor,
                     ..
                 }
-                | SysFsKind::ImaAttrFile(ImaAttr::Policy)
+                | SysFsKind::ImaAttrFile(ImaAttr::Policy | ImaAttr::Reference)
         )
     }
 
@@ -594,6 +595,9 @@ impl SysFsInode {
                             lsm::ImaMode::Enforce => "enforce",
                         };
                         let _ = writeln!(out, "{}", name);
+                    }
+                    ImaAttr::Reference => {
+                        let _ = writeln!(out, "{}", lsm::ima_reference_count());
                     }
                     ImaAttr::RuntimeMeasurementsCount => {
                         let _ = writeln!(out, "{}", count);
@@ -1214,6 +1218,7 @@ impl FileSystem for SysFs {
             SysFsKind::KernelSecurityImaDir => {
                 let attr = match name {
                     "policy" => ImaAttr::Policy,
+                    "reference" => ImaAttr::Reference,
                     "runtime_measurements_count" => ImaAttr::RuntimeMeasurementsCount,
                     "violations" => ImaAttr::Violations,
                     "ascii_runtime_measurements" => ImaAttr::AsciiRuntimeMeasurements,
@@ -1359,8 +1364,11 @@ impl Inode for SysFsInode {
                 dev_name,
                 attr: BlockAttr::Scheduler,
             } => {
-                block::set_device_scheduler(dev_name.as_str(), text)
-                    .map_err(|_| FsError::Invalid)?;
+                block::set_device_scheduler(dev_name.as_str(), text).map_err(|e| match e {
+                    block::BlockError::NotSupported => FsError::NotSupported,
+                    block::BlockError::NotFound => FsError::NotFound,
+                    _ => FsError::Invalid,
+                })?;
                 Ok(data.len())
             }
             SysFsKind::PowerAttrFile(PowerAttr::State) => Err(FsError::NotSupported),
@@ -1370,8 +1378,8 @@ impl Inode for SysFsInode {
             } => {
                 let hooks = kernel_core::platform_sysfs_hooks().ok_or(FsError::NotSupported)?;
                 match text.trim() {
-                    "1" => (hooks.cpu_up)(*cpu_id).map_err(|_| FsError::Invalid)?,
-                    "0" => (hooks.cpu_down)(*cpu_id).map_err(|_| FsError::Invalid)?,
+                    "1" => (hooks.cpu_up)(*cpu_id).map_err(|_| FsError::NotSupported)?,
+                    "0" => (hooks.cpu_down)(*cpu_id).map_err(|_| FsError::NotSupported)?,
                     _ => return Err(FsError::Invalid),
                 }
                 Ok(data.len())
@@ -1392,6 +1400,36 @@ impl Inode for SysFsInode {
                     _ => return Err(FsError::Invalid),
                 };
                 lsm::set_ima_mode(mode);
+                Ok(data.len())
+            }
+            SysFsKind::ImaAttrFile(ImaAttr::Reference) => {
+                // Provision a reference SHA-256 digest bound to a stable VFS path:
+                // format: "<abs_path> <64-hex-sha256>"
+                let mut parts = text.split_whitespace();
+                let path = parts.next().ok_or(FsError::Invalid)?;
+                let hex = parts.next().ok_or(FsError::Invalid)?;
+                if !path.starts_with('/') || hex.len() != 64 || parts.next().is_some() {
+                    return Err(FsError::Invalid);
+                }
+                let bytes = hex.as_bytes();
+                let mut digest = [0u8; 32];
+                for (i, slot) in digest.iter_mut().enumerate() {
+                    let hi = match bytes[i * 2] {
+                        b'0'..=b'9' => bytes[i * 2] - b'0',
+                        b'a'..=b'f' => bytes[i * 2] - b'a' + 10,
+                        b'A'..=b'F' => bytes[i * 2] - b'A' + 10,
+                        _ => return Err(FsError::Invalid),
+                    };
+                    let lo = match bytes[i * 2 + 1] {
+                        b'0'..=b'9' => bytes[i * 2 + 1] - b'0',
+                        b'a'..=b'f' => bytes[i * 2 + 1] - b'a' + 10,
+                        b'A'..=b'F' => bytes[i * 2 + 1] - b'A' + 10,
+                        _ => return Err(FsError::Invalid),
+                    };
+                    *slot = (hi << 4) | lo;
+                }
+                lsm::register_reference_hash(lsm::hash_ima_path(path), digest)
+                    .map_err(|_| FsError::NoSpace)?;
                 Ok(data.len())
             }
             _ => Err(FsError::ReadOnly),
@@ -1732,6 +1770,7 @@ impl Inode for SysFsInode {
                 const ENTRIES: &[&str] = &[
                     "ascii_runtime_measurements",
                     "policy",
+                    "reference",
                     "runtime_measurements_count",
                     "violations",
                 ];

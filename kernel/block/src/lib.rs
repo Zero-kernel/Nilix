@@ -530,9 +530,14 @@ pub trait BlockDevice: Send + Sync {
         BLOCK_DEV_MAJOR
     }
 
-    /// Optional explicit minor number (e.g. `N` for `/dev/loopN`). When `None`,
+    /// Optional explicit minor number (e.g. `N` for `/dev/loopN` or `/dev/dm-N`). When `None`,
     /// consumers use the registry-assigned minor.
     fn dev_minor_override(&self) -> Option<u32> {
+        None
+    }
+
+    /// Downcast helper for device-mapper cycle detection across stacked `DmDevice` targets.
+    fn as_dm_device(&self) -> Option<&crate::dm::DmDevice> {
         None
     }
 
@@ -987,15 +992,15 @@ pub enum BlockSchedulerKind {
 impl BlockSchedulerKind {
     pub const fn as_sysfs_str(self) -> &'static str {
         match self {
+            Self::None => "[none]\n",
             Self::MqDeadline => "[mq-deadline] none\n",
-            Self::None => "mq-deadline [none]\n",
         }
     }
 
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim() {
-            "mq-deadline" => Some(Self::MqDeadline),
             "none" => Some(Self::None),
+            "mq-deadline" => Some(Self::MqDeadline),
             _ => None,
         }
     }
@@ -1011,21 +1016,27 @@ struct DeviceQueuePolicy {
 static BLOCK_QUEUE_POLICIES: Mutex<Vec<DeviceQueuePolicy>> = Mutex::new(Vec::new());
 
 /// Query the active `/sys/block/<dev>/queue/scheduler` string for `name`.
+/// Block drivers currently execute direct synchronous submission (`none`).
 pub fn get_device_scheduler_sysfs(name: &str) -> &'static str {
     let policies = BLOCK_QUEUE_POLICIES.lock();
     policies
         .iter()
         .find(|p| p.name == name)
         .map(|p| p.scheduler.as_sysfs_str())
-        .unwrap_or(BlockSchedulerKind::MqDeadline.as_sysfs_str())
+        .unwrap_or(BlockSchedulerKind::None.as_sysfs_str())
 }
 
-/// Select the block I/O scheduler (`"mq-deadline"` or `"none"`) for `name`.
+/// Validate `/sys/block/<dev>/queue/scheduler` selection for `name`.
+/// Only `"none"` is supported on direct-submission queues; requesting an unwired
+/// elevator fails honestly with `BlockError::NotSupported`.
 pub fn set_device_scheduler(name: &str, sched_str: &str) -> Result<BlockSchedulerKind, BlockError> {
     if get_device(name).is_none() {
         return Err(BlockError::NotFound);
     }
     let kind = BlockSchedulerKind::parse(sched_str).ok_or(BlockError::Invalid)?;
+    if kind != BlockSchedulerKind::None {
+        return Err(BlockError::NotSupported);
+    }
     let mut policies = BLOCK_QUEUE_POLICIES.lock();
     if let Some(p) = policies.iter_mut().find(|p| p.name == name) {
         p.scheduler = kind;

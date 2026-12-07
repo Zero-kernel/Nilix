@@ -535,8 +535,9 @@ impl HwWatchdog {
     }
 }
 
-/// Software-set RTC override (used by `RTC_SET_TIME` and hosted tests).
-static RTC_OVERRIDE: Mutex<Option<RtcDateTime>> = Mutex::new(None);
+/// Signed second offset applied to live CMOS RTC reads after `RTC_SET_TIME` so the
+/// software-adjusted calendar clock keeps advancing smoothly alongside hardware ticks.
+static RTC_OFFSET_SECS: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(0);
 /// Software RTC alarm setting (`RTC_ALM_SET` / `RTC_ALM_READ`).
 static RTC_ALARM: Mutex<RtcDateTime> = Mutex::new(RtcDateTime {
     year: 2026,
@@ -547,11 +548,58 @@ static RTC_ALARM: Mutex<RtcDateTime> = Mutex::new(RtcDateTime {
     second: 0,
 });
 
-/// Read live calendar date/time from hardware MC146818 CMOS RTC (or software override).
-pub fn read_live_cmos_rtc() -> Option<RtcDateTime> {
-    if let Some(override_dt) = *RTC_OVERRIDE.lock() {
-        return Some(override_dt);
+/// Howard Hinnant's Gregorian calendar -> days since 1970-01-01 conversion.
+fn days_from_civil(year: i64, month: u8, day: u8) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+/// Howard Hinnant's days since 1970-01-01 -> Gregorian `(year, month, day)`.
+fn civil_from_days(z: i64) -> (i64, u8, u8) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year, m as u8, d as u8)
+}
+
+fn rtc_to_unix_secs(dt: RtcDateTime) -> i64 {
+    let days = days_from_civil(dt.year as i64, dt.month, dt.day);
+    days.saturating_mul(86_400)
+        .saturating_add((dt.hour as i64) * 3600)
+        .saturating_add((dt.minute as i64) * 60)
+        .saturating_add(dt.second as i64)
+}
+
+fn unix_secs_to_rtc(secs: i64) -> Option<RtcDateTime> {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    if !(1970..=9999).contains(&year) {
+        return None;
     }
+    Some(RtcDateTime {
+        year: year as u16,
+        month,
+        day,
+        hour: (rem / 3600) as u8,
+        minute: ((rem % 3600) / 60) as u8,
+        second: (rem % 60) as u8,
+    })
+}
+
+fn read_raw_cmos_rtc() -> Option<RtcDateTime> {
     #[cfg(target_os = "none")]
     {
         use x86_64::instructions::port::Port;
@@ -593,7 +641,19 @@ pub fn read_live_cmos_rtc() -> Option<RtcDateTime> {
     }
 }
 
-/// Set software RTC date/time (`RTC_SET_TIME`).
+/// Read live calendar date/time from hardware MC146818 CMOS RTC adjusted by any
+/// `RTC_SET_TIME` offset so the clock advances continuously rather than freezing.
+pub fn read_live_cmos_rtc() -> Option<RtcDateTime> {
+    let base = read_raw_cmos_rtc()?;
+    let offset = RTC_OFFSET_SECS.load(core::sync::atomic::Ordering::Acquire);
+    if offset == 0 {
+        return Some(base);
+    }
+    let adjusted = rtc_to_unix_secs(base).saturating_add(offset);
+    unix_secs_to_rtc(adjusted).or(Some(base))
+}
+
+/// Set software RTC date/time (`RTC_SET_TIME`) as a signed delta against live CMOS time.
 pub fn set_rtc_time(dt: RtcDateTime) -> Result<(), ()> {
     if dt.second > 59
         || dt.minute > 59
@@ -604,7 +664,9 @@ pub fn set_rtc_time(dt: RtcDateTime) -> Result<(), ()> {
     {
         return Err(());
     }
-    *RTC_OVERRIDE.lock() = Some(dt);
+    let base = read_raw_cmos_rtc().ok_or(())?;
+    let delta = rtc_to_unix_secs(dt).saturating_sub(rtc_to_unix_secs(base));
+    RTC_OFFSET_SECS.store(delta, core::sync::atomic::Ordering::Release);
     Ok(())
 }
 

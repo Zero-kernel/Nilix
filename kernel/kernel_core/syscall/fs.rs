@@ -1409,6 +1409,10 @@ pub(super) fn sys_read(
                 core::ptr::null_mut(),
             );
         }
+        RwFdLookup::Vsock(resolved) => {
+            let nonblock = resolved.nonblock;
+            return super::vsock_sock::sys_vsock_recvfrom(&resolved, buf, count, nonblock);
+        }
         RwFdLookup::Direct(direct) => (None, Some(direct)),
         RwFdLookup::EventFd { id, rights, cached } => {
             if !rights.contains(cap::CapRights::READ) {
@@ -1673,6 +1677,9 @@ pub(super) fn sys_write(
         RwFdLookup::Socket(resolved) => {
             // POSIX: write() on a socket fd is equivalent to send(fd, buf, count, 0).
             return sys_sendto_resolved(resolved, buf, count, 0, core::ptr::null(), 0);
+        }
+        RwFdLookup::Vsock(resolved) => {
+            return super::vsock_sock::sys_vsock_sendto(&resolved, buf, count);
         }
         RwFdLookup::Direct(direct) => (None, Some(direct)),
         RwFdLookup::EventFd { id, rights, cached } => {
@@ -2173,6 +2180,7 @@ pub(super) fn sys_writev(fd: i32, iov: *const Iovec, iovcnt: usize) -> SyscallRe
             }
         }
         RwFdLookup::Socket(_)
+        | RwFdLookup::Vsock(_)
         | RwFdLookup::EventFd { .. }
         | RwFdLookup::TimerFd { .. }
         | RwFdLookup::SignalFd { .. }
@@ -2315,6 +2323,7 @@ pub(super) fn fd_is_socket(fd: i32, entry_proc: Option<&ProcessArc>) -> bool {
                 || obj.as_any().is::<UnixSocketFile>()
                 || obj.as_any().is::<NetlinkSocketFile>()
                 || obj.as_any().is::<PacketSocketFile>()
+                || obj.as_any().is::<super::vsock_sock::VsockSocketFile>()
         })
         .unwrap_or(false)
 }
@@ -2509,6 +2518,32 @@ pub(super) fn sys_readv(fd: i32, iov: *const Iovec, iovcnt: usize) -> SyscallRes
         RwFdLookup::Socket(_) => {
             // Socket descriptors scatter via the shared transactional socket recv path.
             return recv_socket_into_iovecs(fd, &iov_array, read_cap, 0, None, None);
+        }
+        RwFdLookup::Vsock(resolved) => {
+            let mut total = 0usize;
+            for iov in iov_array.iter() {
+                if iov.iov_len == 0 {
+                    continue;
+                }
+                let n = super::vsock_sock::sys_vsock_recvfrom(
+                    &resolved,
+                    iov.iov_base as *mut u8,
+                    iov.iov_len,
+                    resolved.nonblock || total > 0,
+                );
+                match n {
+                    Ok(0) => break,
+                    Ok(k) => {
+                        total += k;
+                        if k < iov.iov_len {
+                            break;
+                        }
+                    }
+                    Err(SyscallError::EAGAIN) if total > 0 => break,
+                    Err(e) => return Err(e),
+                }
+            }
+            return Ok(total);
         }
         RwFdLookup::Direct(direct) => Some(direct),
         RwFdLookup::EventFd { .. }
@@ -5919,6 +5954,7 @@ pub(super) fn sys_fadvise64_fast_on_cpu(
                 || fd_obj.as_any().is::<UnixSocketFile>()
                 || fd_obj.as_any().is::<NetlinkSocketFile>()
                 || fd_obj.as_any().is::<PacketSocketFile>()
+                || fd_obj.as_any().is::<super::vsock_sock::VsockSocketFile>()
             {
                 return Some(Err(SyscallError::ESPIPE));
             }
@@ -5980,6 +6016,7 @@ pub(super) fn sys_readahead_fast_on_cpu(
                 || fd_obj.as_any().is::<UnixSocketFile>()
                 || fd_obj.as_any().is::<NetlinkSocketFile>()
                 || fd_obj.as_any().is::<PacketSocketFile>()
+                || fd_obj.as_any().is::<super::vsock_sock::VsockSocketFile>()
                 || fd_obj.as_any().is::<crate::process::ConsoleFile>()
             {
                 return Some(Err(SyscallError::EINVAL));
@@ -6582,6 +6619,7 @@ pub(super) fn sys_fadvise64(fd: i32, _offset: i64, len: i64, advice: i32) -> Sys
                 || fd_obj.as_any().is::<UnixSocketFile>()
                 || fd_obj.as_any().is::<NetlinkSocketFile>()
                 || fd_obj.as_any().is::<PacketSocketFile>()
+                || fd_obj.as_any().is::<super::vsock_sock::VsockSocketFile>()
             {
                 return Err(SyscallError::ESPIPE);
             }
@@ -6636,6 +6674,7 @@ pub(super) fn sys_readahead(fd: i32, offset: i64, _count: usize) -> SyscallResul
                 || fd_obj.as_any().is::<UnixSocketFile>()
                 || fd_obj.as_any().is::<NetlinkSocketFile>()
                 || fd_obj.as_any().is::<PacketSocketFile>()
+                || fd_obj.as_any().is::<super::vsock_sock::VsockSocketFile>()
                 || fd_obj.as_any().is::<crate::process::ConsoleFile>()
             {
                 return Err(SyscallError::EINVAL);

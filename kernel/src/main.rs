@@ -1321,9 +1321,11 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         set_pstate_governor: arch::power::set_pstate_governor_name,
         current_freq_khz: arch::power::current_freq_khz,
         s3_supported: || arch::power::s3_sleep_types().is_some(),
-        cpu_is_online: arch::hotplug::is_cpu_online,
-        cpu_up: |cpu| arch::hotplug::cpu_up(cpu).map_err(|_| ()),
-        cpu_down: |cpu| arch::hotplug::cpu_down(cpu).map_err(|_| ()),
+        cpu_is_online: |cpu| cpu == 0 || arch::is_cpu_online(cpu),
+        // Runtime CPU hot-add/offline requires live scheduler runqueue and IRQ migration
+        // callbacks; fail closed with EOPNOTSUPP instead of flipping disconnected state.
+        cpu_up: |_cpu| Err(()),
+        cpu_down: |_cpu| Err(()),
         cet_summary: || {
             let c = arch::cet::probe_cet_capabilities();
             (c.shadow_stack, c.ibt, c.cr4_cet_enabled)
@@ -1626,13 +1628,18 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     }
 
     // Initialize VirtIO-vsock (`AF_VSOCK` / `/dev/vsock`) and VirtIO-FS (`mount -t virtiofs`).
-    let (vsock_pci, vsock_cid) = drivers::virtio_vsock::init_vsock_subsystem();
+    let (vsock_pci, mut vsock_cid) = drivers::virtio_vsock::init_vsock_subsystem();
+    if let Some(hw_cid) = pci_hw::init_virtio_vsock_hw() {
+        vsock_cid = hw_cid;
+    }
     let vfs_pci_cnt = drivers::virtio_fs::init_virtio_fs_subsystem();
+    let vfs_live_cnt = pci_hw::init_virtio_fs_hw(iommu_required);
     klog_always!(
-        "      ✓ VirtIO-vsock (cid={}, pci={}) & VirtIO-FS ({} PCI device(s)) ready",
+        "      ✓ VirtIO-vsock (cid={}, pci={}) & VirtIO-FS ({} PCI, {} live transport(s)) ready",
         vsock_cid,
         vsock_pci,
-        vfs_pci_cnt
+        vfs_pci_cnt,
+        vfs_live_cnt
     );
 
     klog_always!("[7.6/8] Initializing audit subsystem...");

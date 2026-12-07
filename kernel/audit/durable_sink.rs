@@ -318,6 +318,7 @@ pub fn enable_default_durable_sink() {
         *guard = Some(AuditSinkPipeline::new(backend, cfg));
     }
     DURABLE_SINK_ENABLED.store(true, Ordering::Release);
+    crate::request_durable_export_drain();
 }
 
 /// Return whether the global durable audit sink pipeline has been enabled.

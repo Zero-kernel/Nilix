@@ -257,6 +257,7 @@ pub(super) enum ExecEntry {
     Caller(mm::TransientPeakGuard),
     /// The group leader running an exec a non-leader handed it.
     Handoff {
+        interp_data: Option<crate::elf_loader::ExecImage>,
         former_tid: ProcessId,
         former_tid_in_tracer_ns: Option<ProcessId>,
     },
@@ -274,6 +275,7 @@ pub(super) fn begin_exec_handoff(
     process: &crate::process::ProcessArc,
     pid: ProcessId,
     elf_data: crate::elf_loader::ExecImage,
+    interp_data: Option<crate::elf_loader::ExecImage>,
     argv_vec: Vec<Vec<u8>>,
     envp_vec: Vec<Vec<u8>>,
     execfn: Vec<u8>,
@@ -421,6 +423,7 @@ pub(super) fn begin_exec_handoff(
     let rollback_transfer = thread.ptrace_transfer;
     let handoff = match ExecHandoff::try_new(
         elf_data,
+        interp_data,
         argv_vec,
         envp_vec,
         execfn,
@@ -515,6 +518,7 @@ pub(super) fn run_exec_handoff() -> SyscallResult {
         taken.execfn,
         taken.exe_path,
         ExecEntry::Handoff {
+            interp_data: taken.interp_data,
             former_tid: taken.exec_former_tid,
             former_tid_in_tracer_ns: taken.exec_former_tid_in_tracer_ns,
         },
@@ -646,7 +650,9 @@ pub(super) fn exec_from_bytes(
             return Err(lsm_error_to_syscall(err));
         }
         // IMA/EVM measurement & appraisal hook (fast-path zero-overhead when Disabled).
-        // Streams the complete executable image through SHA-256 and fails closed on I/O error.
+        // Streams the complete executable image through SHA-256, binds appraisal to the
+        // stable VFS path identity (never content-derived prefix hash), and fails closed
+        // on I/O error or missing/mismatched reference in Enforce mode.
         if lsm::ima_mode() != lsm::ImaMode::Disabled {
             let mut hasher = audit::crypto::StreamingSha256::new();
             let mut chunk = [0u8; 4096];
@@ -661,7 +667,12 @@ pub(super) fn exec_from_bytes(
                 off += n;
             }
             let full_digest = hasher.finalize();
-            if lsm::ima_measure_and_appraise_digest(bin_hash, full_digest, None).is_err() {
+            let ima_path = prepared_exe_path
+                .as_ref()
+                .map(|p| p.as_str())
+                .unwrap_or_else(|| core::str::from_utf8(&execfn).unwrap_or(""));
+            let ima_id = lsm::hash_ima_path(ima_path);
+            if lsm::ima_measure_and_appraise_digest(ima_id, full_digest, None).is_err() {
                 return Err(SyscallError::EACCES);
             }
         }
@@ -687,62 +698,82 @@ pub(super) fn exec_from_bytes(
     // Resolve optional `PT_INTERP` dynamic linker BEFORE draining threads
     // or mutating the address space so missing/unreadable/invalid interpreters
     // return ENOENT/EACCES/ENOEXEC with the caller's image intact.
-    let interp_data = match crate::elf_loader::parse_elf_interp(&elf_data) {
-        Ok(None) => None,
-        Ok(Some(interp_path)) => {
-            let interp_img = exec_read_file(&interp_path)?.image;
-            if !via_handoff {
-                let interp_hash = interp_img.cached_prefix_hash().unwrap_or_else(|| {
-                    audit::hash_binary_prefix(
-                        interp_img.prefix_slice(EXEC_HASH_WINDOW),
-                        EXEC_HASH_WINDOW,
-                    )
-                });
-                let exec_ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
-                if let Err(err) = lsm::hook_task_exec(&exec_ctx, interp_hash) {
-                    return Err(lsm_error_to_syscall(err));
-                }
-                if lsm::ima_mode() != lsm::ImaMode::Disabled {
-                    let mut hasher = audit::crypto::StreamingSha256::new();
-                    let mut chunk = [0u8; 4096];
-                    let total_len = interp_img.len();
-                    let mut off = 0usize;
-                    while off < total_len {
-                        let n = (total_len - off).min(chunk.len());
-                        interp_img
-                            .read_at(off, &mut chunk[..n])
-                            .map_err(|_| SyscallError::EIO)?;
-                        hasher.update(&chunk[..n]);
-                        off += n;
+    // On handoff, reuse the exact pre-measured interpreter image carried from
+    // the exec'ing thread so the leader cannot load different bytes (zero TOCTOU).
+    let (interp_data, entry_rest) = match entry {
+        ExecEntry::Handoff {
+            interp_data: carried_interp,
+            former_tid,
+            former_tid_in_tracer_ns,
+        } => (
+            carried_interp,
+            ExecEntry::Handoff {
+                interp_data: None,
+                former_tid,
+                former_tid_in_tracer_ns,
+            },
+        ),
+        caller_entry => {
+            let resolved_interp = match crate::elf_loader::parse_elf_interp(&elf_data) {
+                Ok(None) => None,
+                Ok(Some(interp_path)) => {
+                    let interp_img = exec_read_file(&interp_path)?.image;
+                    let interp_hash = interp_img.cached_prefix_hash().unwrap_or_else(|| {
+                        audit::hash_binary_prefix(
+                            interp_img.prefix_slice(EXEC_HASH_WINDOW),
+                            EXEC_HASH_WINDOW,
+                        )
+                    });
+                    let exec_ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
+                    if let Err(err) = lsm::hook_task_exec(&exec_ctx, interp_hash) {
+                        return Err(lsm_error_to_syscall(err));
                     }
-                    let full_digest = hasher.finalize();
-                    if lsm::ima_measure_and_appraise_digest(interp_hash, full_digest, None).is_err()
-                    {
-                        return Err(SyscallError::EACCES);
+                    if lsm::ima_mode() != lsm::ImaMode::Disabled {
+                        let mut hasher = audit::crypto::StreamingSha256::new();
+                        let mut chunk = [0u8; 4096];
+                        let total_len = interp_img.len();
+                        let mut off = 0usize;
+                        while off < total_len {
+                            let n = (total_len - off).min(chunk.len());
+                            interp_img
+                                .read_at(off, &mut chunk[..n])
+                                .map_err(|_| SyscallError::EIO)?;
+                            hasher.update(&chunk[..n]);
+                            off += n;
+                        }
+                        let full_digest = hasher.finalize();
+                        let interp_ima_id = lsm::hash_ima_path(&interp_path);
+                        if lsm::ima_measure_and_appraise_digest(interp_ima_id, full_digest, None)
+                            .is_err()
+                        {
+                            return Err(SyscallError::EACCES);
+                        }
                     }
+                    crate::elf_loader::validate_exec_image(&interp_img)
+                        .map_err(|_| SyscallError::ENOEXEC)?;
+                    // Reject nested PT_INTERP inside the interpreter itself (Linux fs/binfmt_elf.c).
+                    match crate::elf_loader::parse_elf_interp(&interp_img) {
+                        Ok(None) => {}
+                        Ok(Some(_)) | Err(_) => return Err(SyscallError::ENOEXEC),
+                    }
+                    Some(interp_img)
                 }
-            }
-            crate::elf_loader::validate_exec_image(&interp_img)
-                .map_err(|_| SyscallError::ENOEXEC)?;
-            // Reject nested PT_INTERP inside the interpreter itself (Linux fs/binfmt_elf.c).
-            match crate::elf_loader::parse_elf_interp(&interp_img) {
-                Ok(None) => {}
-                Ok(Some(_)) | Err(_) => return Err(SyscallError::ENOEXEC),
-            }
-            Some(interp_img)
+                Err(_) => return Err(SyscallError::ENOEXEC),
+            };
+            (resolved_interp, caller_entry)
         }
-        Err(_) => return Err(SyscallError::ENOEXEC),
     };
 
     // exec step 2: a non-leader hands the exec to its group leader, which
     // runs it under the group's PID (`ExecEntry::Handoff`).
-    let (_peak, handoff_former_tid) = match entry {
+    let (_peak, handoff_former_tid) = match entry_rest {
         ExecEntry::Caller(peak) if process.lock().tgid != process_pid => {
             drop(comm_name);
             return begin_exec_handoff(
                 &process,
                 process_pid,
                 elf_data,
+                interp_data,
                 argv_vec,
                 envp_vec,
                 execfn,
@@ -754,6 +785,7 @@ pub(super) fn exec_from_bytes(
         ExecEntry::Handoff {
             former_tid,
             former_tid_in_tracer_ns,
+            ..
         } => (None, Some((former_tid, former_tid_in_tracer_ns))),
     };
 

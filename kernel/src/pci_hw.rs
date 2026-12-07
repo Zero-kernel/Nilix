@@ -6,6 +6,8 @@
 //! `iommu` isolation policy checks, and `kernel_core::evdev` without introducing
 //! circular crate dependencies.
 
+use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ptr;
 use core::sync::atomic::{fence, AtomicU32, Ordering};
@@ -16,13 +18,23 @@ use x86_64::{PhysAddr, VirtAddr};
 // Dedicated non-overlapping PDPT[509] high-half MMIO windows between
 // `iommu::device_probe` (0x6200_0000) and `FRAMEBUFFER_VIRT_BASE` (0x6400_0000).
 const VIRTIO_GPU_MMIO_VIRT_BASE: u64 = 0xFFFF_FFFF_6300_0000;
-const VIRTIO_GPU_MMIO_VIRT_SIZE: usize = 0x0080_0000; // 8 MiB
+const VIRTIO_GPU_MMIO_VIRT_SIZE: usize = 0x0010_0000; // 1 MiB
+const VIRTIO_FS_MMIO_VIRT_BASE: u64 = 0xFFFF_FFFF_6310_0000;
+const VIRTIO_FS_MMIO_STRIDE: u64 = 0x0010_0000; // 1 MiB per VirtIO-FS PCI device (up to 4)
+const VIRTIO_FS_MAX_DEVICES: usize = 4;
+const VIRTIO_VSOCK_MMIO_VIRT_BASE: u64 = 0xFFFF_FFFF_6360_0000;
 const XHCI_MMIO_VIRT_BASE: u64 = 0xFFFF_FFFF_6380_0000;
 const XHCI_MMIO_VIRT_SIZE: usize = 0x0080_0000; // 8 MiB
 
 const _: () = assert!(VIRTIO_GPU_MMIO_VIRT_BASE >= mm::KSTACK_REGION_END);
-const _: () =
-    assert!(VIRTIO_GPU_MMIO_VIRT_BASE + VIRTIO_GPU_MMIO_VIRT_SIZE as u64 <= XHCI_MMIO_VIRT_BASE);
+const _: () = assert!(
+    VIRTIO_GPU_MMIO_VIRT_BASE + VIRTIO_GPU_MMIO_VIRT_SIZE as u64 <= VIRTIO_FS_MMIO_VIRT_BASE
+);
+const _: () = assert!(
+    VIRTIO_FS_MMIO_VIRT_BASE + (VIRTIO_FS_MAX_DEVICES as u64) * VIRTIO_FS_MMIO_STRIDE
+        <= VIRTIO_VSOCK_MMIO_VIRT_BASE
+);
+const _: () = assert!(VIRTIO_VSOCK_MMIO_VIRT_BASE + 0x0010_0000 <= XHCI_MMIO_VIRT_BASE);
 const _: () = assert!(XHCI_MMIO_VIRT_BASE + XHCI_MMIO_VIRT_SIZE as u64 <= 0xFFFF_FFFF_6400_0000);
 
 /// Return `true` only when raw guest-physical PCI bus-master DMA is permitted by
@@ -135,6 +147,7 @@ fn read_pci_mmio_bar(bus: u8, dev: u8, func: u8, bar_idx: u8) -> Option<u64> {
 const VIRTIO_PCI_CAP_COMMON_CFG: u8 = 1;
 const VIRTIO_PCI_CAP_NOTIFY_CFG: u8 = 2;
 const VIRTIO_PCI_CAP_ISR_CFG: u8 = 3;
+const VIRTIO_PCI_CAP_DEVICE_CFG: u8 = 4;
 
 const VGPU_QUEUE_SIZE: u16 = 16;
 
@@ -204,11 +217,14 @@ struct VirtioCapLoc {
     extra: u32,
 }
 
-fn scan_virtio_gpu_pci_caps(
-    bus: u8,
-    dev: u8,
-    func: u8,
-) -> Option<(VirtioCapLoc, VirtioCapLoc, Option<VirtioCapLoc>)> {
+struct VirtioPciCaps {
+    common: VirtioCapLoc,
+    notify: VirtioCapLoc,
+    _isr: Option<VirtioCapLoc>,
+    device: Option<VirtioCapLoc>,
+}
+
+fn scan_virtio_pci_caps(bus: u8, dev: u8, func: u8) -> Option<VirtioPciCaps> {
     let status = (drivers::bus::pci_config_read32(bus, dev, func, 0x04) >> 16) as u16;
     if (status & 0x0010) == 0 {
         return None;
@@ -217,6 +233,7 @@ fn scan_virtio_gpu_pci_caps(
     let mut common = None;
     let mut notify = None;
     let mut isr = None;
+    let mut device = None;
     let mut guard = 0usize;
     while cap_ptr != 0 && guard < 48 {
         guard += 1;
@@ -244,12 +261,18 @@ fn scan_virtio_gpu_pci_caps(
                 VIRTIO_PCI_CAP_COMMON_CFG => common = Some(loc),
                 VIRTIO_PCI_CAP_NOTIFY_CFG => notify = Some(loc),
                 VIRTIO_PCI_CAP_ISR_CFG => isr = Some(loc),
+                VIRTIO_PCI_CAP_DEVICE_CFG => device = Some(loc),
                 _ => {}
             }
         }
         cap_ptr = next;
     }
-    Some((common?, notify?, isr))
+    Some(VirtioPciCaps {
+        common: common?,
+        notify: notify?,
+        _isr: isr,
+        device,
+    })
 }
 
 impl VirtioGpuHw {
@@ -328,9 +351,17 @@ impl VirtioGpuHw {
             }
         }
         fence(Ordering::SeqCst);
+        let used_slot = (self.last_used_idx as usize) % (VGPU_QUEUE_SIZE as usize);
+        let used_elem = ptr::read_volatile(&(*used).ring[used_slot]);
         self.last_used_idx = ptr::read_volatile(&(*used).idx);
+        if used_elem.id != 0 || (used_elem.len as usize) < 24 || resp.len() < 24 {
+            return false;
+        }
         ptr::copy_nonoverlapping(resp_va, resp.as_mut_ptr(), resp.len());
-        true
+        let resp_type = u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]);
+        // VirtIO-GPU 1.1 Spec §5.7.6.7: success responses occupy 0x1100..0x1200;
+        // error responses occupy 0x1200.. (e.g. VIRTIO_GPU_RESP_ERR_UNSPEC = 0x1200).
+        (0x1100..0x1200).contains(&resp_type)
     }
 
     fn ensure_fb_dma(&mut self, needed: usize) -> bool {
@@ -471,7 +502,12 @@ pub fn init_virtio_gpu_hw(bdf: (u8, u8, u8), iommu_required: bool) -> Option<(u3
         return None;
     }
     let (bus, dev, func) = bdf;
-    let (common_cap, notify_cap, _isr_cap) = scan_virtio_gpu_pci_caps(bus, dev, func)?;
+    let caps = scan_virtio_pci_caps(bus, dev, func)?;
+    let common_cap = caps.common;
+    let notify_cap = caps.notify;
+    if common_cap.length < 0x38 || notify_cap.length < 2 {
+        return None;
+    }
     let common_bar = read_pci_mmio_bar(bus, dev, func, common_cap.bar)?;
     let notify_bar = read_pci_mmio_bar(bus, dev, func, notify_cap.bar)?;
 
@@ -498,9 +534,10 @@ pub fn init_virtio_gpu_hw(bdf: (u8, u8, u8), iommu_required: bool) -> Option<(u3
         )
         .ok()?;
     }
-    let notify_map_va =
+    let (notify_map_va, notify_mapped_len) =
         if notify_page >= common_page && notify_page + 0x1000 <= common_page + 0x4000 {
-            common_map_va + (notify_page - common_page)
+            let rel_page = notify_page - common_page;
+            (common_map_va + rel_page, 0x4000u64 - rel_page)
         } else {
             let va = VIRTIO_GPU_MMIO_VIRT_BASE + 0x1_0000;
             unsafe {
@@ -512,7 +549,7 @@ pub fn init_virtio_gpu_hw(bdf: (u8, u8, u8), iommu_required: bool) -> Option<(u3
                 )
                 .ok()?;
             }
-            va
+            (va, 0x4000u64)
         };
 
     let common_va = common_map_va + common_in_page;
@@ -557,9 +594,11 @@ pub fn init_virtio_gpu_hw(bdf: (u8, u8, u8), iommu_required: bool) -> Option<(u3
         ptr::write_volatile((common_va + 0x18) as *mut u16, VGPU_QUEUE_SIZE);
         let q_notify_off = ptr::read_volatile((common_va + 0x1E) as *const u16);
         let notify_mul = notify_cap.extra.max(2) as u64;
-        let doorbell_off =
-            notify_in_page.checked_add((q_notify_off as u64).checked_mul(notify_mul)?)?;
-        if doorbell_off.checked_add(2)? > 0x4000 {
+        let notify_rel = (q_notify_off as u64).checked_mul(notify_mul)?;
+        let doorbell_off = notify_in_page.checked_add(notify_rel)?;
+        if notify_rel.checked_add(2)? > notify_cap.length as u64
+            || doorbell_off.checked_add(2)? > notify_mapped_len
+        {
             ptr::write_volatile((common_va + 0x14) as *mut u8, 0u8);
             return None;
         }
@@ -903,6 +942,20 @@ fn ac97_dma_callback(
     }
 }
 
+fn ac97_free_bytes_callback() -> usize {
+    let mut guard = AC97_DMA_ENGINE.lock();
+    if let Some(eng) = guard.as_mut() {
+        unsafe {
+            eng.reclaim_completed_slots();
+        }
+        AC97_MAX_IN_FLIGHT
+            .saturating_sub(eng.in_flight_slots)
+            .saturating_mul(AC97_SLOT_BYTES)
+    } else {
+        0
+    }
+}
+
 /// Initialize the Intel AC97 Bus Master BDL DMA playback engine if AC97 was discovered
 /// and raw guest-physical DMA is permitted by the active IOMMU policy.
 pub fn init_ac97_dma_hw(iommu_required: bool) -> bool {
@@ -991,6 +1044,7 @@ pub fn init_ac97_dma_hw(iommu_required: bool) -> bool {
         running: false,
     });
     drivers::audio::register_audio_dma_hook(ac97_dma_callback);
+    drivers::audio::register_audio_free_bytes_hook(ac97_free_bytes_callback);
     true
 }
 
@@ -1015,15 +1069,85 @@ pub struct XhciRuntimeSummary {
     pub hid_endpoints_configured: u8,
 }
 
-/// Active Interrupt-IN HID transfer endpoint (EP1 IN, DCI = 3) for one USB device slot.
+/// Active Interrupt-IN HID transfer endpoint discovered from USB Configuration Descriptors.
 struct XhciHidEndpoint {
     slot_id: u8,
     dci: u8,
+    iface_protocol: u8,
     ring: drivers::usb_xhci::XhciRing,
     ring_va: *mut drivers::usb_xhci::XhciTrb,
     report_phys: u64,
     report_va: *const u8,
     report_len: u32,
+}
+
+#[derive(Clone, Copy)]
+struct HidEndpointSpec {
+    config_val: u8,
+    dci: u8,
+    max_packet_size: u16,
+    b_interval: u8,
+    iface_protocol: u8,
+}
+
+/// Parse a USB Configuration Descriptor tree (`bDescriptorType = 2/4/5`) and extract
+/// the first HID (`bInterfaceClass == 3`) Interrupt-IN endpoint.
+fn parse_hid_interrupt_in_endpoint(desc: &[u8]) -> Option<HidEndpointSpec> {
+    let mut off = 0usize;
+    let mut config_val = 1u8;
+    let mut in_hid_iface = false;
+    let mut iface_protocol = 0u8;
+    while off + 2 <= desc.len() {
+        let len = desc[off] as usize;
+        let dtype = desc[off + 1];
+        if len < 2 || off + len > desc.len() {
+            break;
+        }
+        match dtype {
+            2 if len >= 9 => {
+                // USB Configuration Descriptor: bConfigurationValue at offset 5
+                config_val = desc[off + 5].max(1);
+            }
+            4 if len >= 9 => {
+                // USB Interface Descriptor: bInterfaceClass at +5, bInterfaceProtocol at +7
+                in_hid_iface = desc[off + 5] == 3;
+                iface_protocol = desc[off + 7];
+            }
+            5 if len >= 7 && in_hid_iface => {
+                // USB Endpoint Descriptor: bEndpointAddress (+2), bmAttributes (+3),
+                // wMaxPacketSize (+4..6), bInterval (+6)
+                let ep_addr = desc[off + 2];
+                let bm_attr = desc[off + 3];
+                let ep_num = ep_addr & 0x0F;
+                if (ep_addr & 0x80) != 0 && (bm_attr & 0x03) == 3 && (1..=15).contains(&ep_num) {
+                    let mps =
+                        (u16::from_le_bytes([desc[off + 4], desc[off + 5]]) & 0x07FF).clamp(1, 64);
+                    let b_interval = desc[off + 6];
+                    return Some(HidEndpointSpec {
+                        config_val,
+                        dci: ep_num * 2 + 1,
+                        max_packet_size: mps,
+                        b_interval,
+                        iface_protocol,
+                    });
+                }
+            }
+            _ => {}
+        }
+        off += len;
+    }
+    None
+}
+
+fn usb_interval_to_xhci(port_speed: u32, b_interval: u8) -> u32 {
+    if port_speed >= 3 {
+        // High-Speed / SuperSpeed: bInterval is 1..=16 representing 2^(bInterval-1) * 125us
+        b_interval.saturating_sub(1).clamp(0, 15) as u32
+    } else {
+        // Low-Speed / Full-Speed: bInterval is in ms (1..=255) -> convert to 125us exponent
+        let microframes = (b_interval.max(1) as u32).saturating_mul(8);
+        (31u32.saturating_sub(microframes.leading_zeros())).clamp(3, 10)
+    }
 }
 
 struct XhciRuntime {
@@ -1083,6 +1207,10 @@ fn hid_usage_to_ps2_make(usage: u8) -> Option<u8> {
         0x2A => 0x0E,                       // Backspace
         0x2B => 0x0F,                       // Tab
         0x2C => 0x39,                       // Space
+        0xE0 => 0x1D,                       // Left Ctrl
+        0xE1 => 0x2A,                       // Left Shift
+        0xE2 => 0x38,                       // Left Alt
+        0xE5 => 0x36,                       // Right Shift
         _ => return None,
     };
     Some(make)
@@ -1140,9 +1268,34 @@ impl XhciRuntime {
     unsafe fn wait_cmd_completion(&mut self) -> Option<(u8, u8)> {
         for _ in 0..80_000 {
             let evs = self.drain_event_ring();
-            for ev in evs {
-                if ev.trb_type() == drivers::usb_xhci::TRB_TYPE_CMD_COMPLETION_EVENT {
-                    return Some((ev.completion_code(), ev.slot_id()));
+            if !evs.is_empty() {
+                // Forward any Interrupt-IN Transfer Events for already-armed HID endpoints
+                // so multi-slot enumeration never drops active keyboard/mouse completions.
+                self.process_transfer_events(&evs);
+                for ev in evs {
+                    if ev.trb_type() == drivers::usb_xhci::TRB_TYPE_CMD_COMPLETION_EVENT {
+                        return Some((ev.completion_code(), ev.slot_id()));
+                    }
+                }
+            }
+            core::hint::spin_loop();
+        }
+        None
+    }
+
+    unsafe fn wait_ep0_transfer(&mut self, slot_id: u8) -> Option<u8> {
+        for _ in 0..80_000 {
+            let evs = self.drain_event_ring();
+            if !evs.is_empty() {
+                self.process_transfer_events(&evs);
+                for ev in evs {
+                    let ep_id = ((ev.control >> 16) & 0x1F) as u8;
+                    if ev.trb_type() == drivers::usb_xhci::TRB_TYPE_TRANSFER_EVENT
+                        && ev.slot_id() == slot_id
+                        && ep_id == 1
+                    {
+                        return Some(ev.completion_code());
+                    }
                 }
             }
             core::hint::spin_loop();
@@ -1251,12 +1404,91 @@ impl XhciRuntime {
             return false;
         }
 
-        // Send USB SET_CONFIGURATION(1) over EP0:
-        // Setup Stage TRB: bmRequestType=0x00, bRequest=0x09 (SET_CONFIGURATION), wValue=1, wIndex=0, wLength=0
-        let setup_pkt: u64 = 0x0000_0000_0001_0900u64;
+        // Query USB Configuration Descriptor via EP0 GET_DESCRIPTOR(CONFIGURATION=2, idx=0)
+        // so we only configure real HID Interrupt-IN endpoints with their declared DCI/MPS/interval.
         let ep0_ring_va = ep0_ring_va_u8 as *mut drivers::usb_xhci::XhciTrb;
+        let desc_phys = ep0_ring_phys + 2048;
+        let desc_va = ep0_ring_va_u8.add(2048);
+
+        let fetch_cfg_desc = |rt: &mut XhciRuntime,
+                              ep0_ring: &mut drivers::usb_xhci::XhciRing,
+                              req_len: u16|
+         -> bool {
+            ptr::write_bytes(desc_va, 0, req_len as usize);
+            let setup_bytes = [
+                0x80u8,
+                0x06,
+                0x00,
+                0x02,
+                0x00,
+                0x00,
+                (req_len & 0xFF) as u8,
+                (req_len >> 8) as u8,
+            ];
+            let setup_pkt = u64::from_le_bytes(setup_bytes);
+            // Setup Stage: IDT (bit 6) | TRT=3 IN Data Stage (bits 17:16)
+            let (s0, _) = ep0_ring.enqueue(
+                setup_pkt,
+                8,
+                drivers::usb_xhci::TRB_TYPE_SETUP_STAGE,
+                (1 << 6) | (3 << 16),
+            );
+            ptr::write_volatile(ep0_ring_va.add(s0), ep0_ring.entries()[s0]);
+            // Data Stage: DIR=IN (bit 16) | ISP (bit 2)
+            let (s1, _) = ep0_ring.enqueue(
+                desc_phys,
+                req_len as u32,
+                drivers::usb_xhci::TRB_TYPE_DATA_STAGE,
+                (1 << 16) | (1 << 2),
+            );
+            ptr::write_volatile(ep0_ring_va.add(s1), ep0_ring.entries()[s1]);
+            // Status Stage: DIR=OUT (0) | IOC (bit 5)
+            let (s2, _) = ep0_ring.enqueue(0, 0, drivers::usb_xhci::TRB_TYPE_STATUS_STAGE, 1 << 5);
+            ptr::write_volatile(ep0_ring_va.add(s2), ep0_ring.entries()[s2]);
+            fence(Ordering::SeqCst);
+            ptr::write_volatile((rt.db_va + (slot_id as u64) * 4) as *mut u32, 1u32);
+            matches!(rt.wait_ep0_transfer(slot_id), Some(1 | 13))
+        };
+
+        if !fetch_cfg_desc(self, &mut ep0_ring, 9) {
+            return false;
+        }
+        let cfg_len = ptr::read_volatile(desc_va) as usize;
+        let cfg_type = ptr::read_volatile(desc_va.add(1));
+        if cfg_len < 9 || cfg_type != 2 {
+            return false;
+        }
+        let total_len = u16::from_le_bytes([
+            ptr::read_volatile(desc_va.add(2)),
+            ptr::read_volatile(desc_va.add(3)),
+        ])
+        .clamp(9, 256);
+        if total_len > 9 && !fetch_cfg_desc(self, &mut ep0_ring, total_len) {
+            return false;
+        }
+        let mut desc_buf = [0u8; 256];
+        for i in 0..(total_len as usize) {
+            desc_buf[i] = ptr::read_volatile(desc_va.add(i));
+        }
+        let Some(hid_spec) = parse_hid_interrupt_in_endpoint(&desc_buf[..total_len as usize])
+        else {
+            // Connected device has no HID Interrupt-IN endpoint (e.g. hub or mass storage).
+            return false;
+        };
+
+        // Send USB SET_CONFIGURATION(hid_spec.config_val) over EP0.
+        let set_cfg_pkt = u64::from_le_bytes([
+            0x00,
+            0x09,
+            hid_spec.config_val,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+        ]);
         let (i0, _) = ep0_ring.enqueue(
-            setup_pkt,
+            set_cfg_pkt,
             8,
             drivers::usb_xhci::TRB_TYPE_SETUP_STAGE,
             1 << 6, // IDT = Immediate Data
@@ -1273,46 +1505,35 @@ impl XhciRuntime {
         fence(Ordering::SeqCst);
         ptr::write_volatile((self.db_va + (slot_id as u64) * 4) as *mut u32, 1u32);
 
-        // Wait briefly for SET_CONFIGURATION Transfer Event.
-        let mut set_cfg_ok = false;
-        for _ in 0..80_000 {
-            let evs = self.drain_event_ring();
-            for ev in evs {
-                if ev.trb_type() == drivers::usb_xhci::TRB_TYPE_TRANSFER_EVENT
-                    && ev.slot_id() == slot_id
-                {
-                    set_cfg_ok = ev.completion_code() == 1;
-                    break;
-                }
-            }
-            if set_cfg_ok {
-                break;
-            }
-            core::hint::spin_loop();
-        }
-        if !set_cfg_ok {
+        if self.wait_ep0_transfer(slot_id) != Some(1) {
             return false;
         }
 
-        // Build Input Context for Configure Endpoint (Slot + EP1 IN / DCI = 3):
+        // Build Input Context for Configure Endpoint using the descriptor-declared DCI/MPS/interval.
+        let dci = hid_spec.dci;
+        let mps = hid_spec.max_packet_size as u32;
+        let xhci_interval = usb_interval_to_xhci(port_speed, hid_spec.b_interval);
         ptr::write_bytes(in_ctx_va, 0, 4096);
-        // Add Context Flags: bit 0 (Slot) | bit 3 (EP1 IN, DCI=3) = 0x09
-        ptr::write_volatile(icc.add(1), 0x0000_0009u32);
-        // Slot Context: Context Entries = 3, Speed, Root Hub Port
-        ptr::write_volatile(slot_ctx.add(0), (3u32 << 27) | ((port_speed & 0xF) << 20));
+        // Add Context Flags: bit 0 (Slot) | bit `dci`
+        ptr::write_volatile(icc.add(1), 1u32 | (1u32 << dci));
+        // Slot Context: Context Entries = dci, Speed, Root Hub Port
+        ptr::write_volatile(
+            slot_ctx.add(0),
+            ((dci as u32) << 27) | ((port_speed & 0xF) << 20),
+        );
         ptr::write_volatile(slot_ctx.add(1), (port_1based as u32) << 16);
 
-        // EP1 IN Context lives at Input Context index (1 + DCI) = index 4.
-        let ep1_ctx = in_ctx_va.add(ctx_size * 4) as *mut u32;
-        // DW0: Interval = 6 (bits 23:16 -> 2^6 * 125us = 8 ms)
-        ptr::write_volatile(ep1_ctx.add(0), 6u32 << 16);
-        // DW1: CErr=3 (bits 2:1), EP Type=7 Interrupt IN (bits 5:3), Max Packet Size=8 (bits 31:16)
-        ptr::write_volatile(ep1_ctx.add(1), (3u32 << 1) | (7u32 << 3) | (8u32 << 16));
+        // Endpoint Context lives at Input Context index (1 + DCI).
+        let ep_ctx = in_ctx_va.add(ctx_size * (1 + dci as usize)) as *mut u32;
+        // DW0: Interval (bits 23:16)
+        ptr::write_volatile(ep_ctx.add(0), xhci_interval << 16);
+        // DW1: CErr=3 (bits 2:1), EP Type=7 Interrupt IN (bits 5:3), Max Packet Size (bits 31:16)
+        ptr::write_volatile(ep_ctx.add(1), (3u32 << 1) | (7u32 << 3) | (mps << 16));
         // DW2..3: TR Dequeue Pointer | DCS=1
-        ptr::write_volatile(ep1_ctx.add(2), (ep1_ring_phys as u32) | 1u32);
-        ptr::write_volatile(ep1_ctx.add(3), (ep1_ring_phys >> 32) as u32);
-        // DW4: Average TRB Length = 8 (bits 15:0) | Max ESIT Payload Lo = 8 (bits 31:16)
-        ptr::write_volatile(ep1_ctx.add(4), 8u32 | (8u32 << 16));
+        ptr::write_volatile(ep_ctx.add(2), (ep1_ring_phys as u32) | 1u32);
+        ptr::write_volatile(ep_ctx.add(3), (ep1_ring_phys >> 32) as u32);
+        // DW4: Average TRB Length (bits 15:0) | Max ESIT Payload Lo (bits 31:16)
+        ptr::write_volatile(ep_ctx.add(4), mps | (mps << 16));
 
         fence(Ordering::SeqCst);
         self.enqueue_cmd_and_ring(
@@ -1328,15 +1549,16 @@ impl XhciRuntime {
             return false;
         }
 
-        // Use upper half of EP1 ring DMA page (+2048) for the 8-byte HID report DMA buffer.
+        // Use upper half of EP ring DMA page (+2048) for the HID report DMA buffer.
         let mut hid_ep = XhciHidEndpoint {
             slot_id,
-            dci: 3,
+            dci,
+            iface_protocol: hid_spec.iface_protocol,
             ring: ep1_ring,
             ring_va: ep1_ring_va_u8 as *mut drivers::usb_xhci::XhciTrb,
             report_phys: ep1_ring_phys + 2048,
             report_va: ep1_ring_va_u8.add(2048),
-            report_len: 8,
+            report_len: mps,
         };
         hid_ep.arm_interrupt_in(self.db_va);
         self.hid_endpoints.push(hid_ep);
@@ -1359,14 +1581,16 @@ impl XhciRuntime {
                 .find(|e| e.slot_id == slot_id && e.dci == ep_id)
             {
                 if cc == 1 || cc == 13 {
-                    let mut report = [0u8; 8];
-                    for (i, b) in report.iter_mut().enumerate() {
+                    let mut report = [0u8; 64];
+                    let transferred =
+                        (ep.report_len.saturating_sub(residue) as usize).min(report.len());
+                    for (i, b) in report.iter_mut().take(transferred).enumerate() {
                         *b = ptr::read_volatile(ep.report_va.add(i));
                     }
-                    let transferred = ep.report_len.saturating_sub(residue) as usize;
-                    if transferred >= 8 {
-                        let _ = drivers::usb_xhci::dispatch_hid_keyboard_report(&report);
-                    } else if (3..=4).contains(&transferred) {
+                    if ep.iface_protocol == 1 || (ep.iface_protocol != 2 && transferred >= 8) {
+                        let _ =
+                            drivers::usb_xhci::dispatch_hid_keyboard_report(&report[..transferred]);
+                    } else if ep.iface_protocol == 2 || (3..=4).contains(&transferred) {
                         let _ =
                             drivers::usb_xhci::dispatch_hid_mouse_report(&report[..transferred]);
                     }
@@ -1589,5 +1813,396 @@ pub fn poll_xhci_events_tick() {
         if !evs.is_empty() {
             rt.process_transfer_events(&evs);
         }
+    }
+}
+
+// ============================================================================
+// 4. VirtIO-FS PCI `requestq0` Hardware DMA Transport & VirtIO-vsock Config
+// ============================================================================
+
+const VFS_QUEUE_SIZE: u16 = 16;
+const VFS_DMA_BUF_PAGES: usize = 16; // 64 KiB request/response bounce buffers
+const VFS_DMA_BUF_BYTES: usize = VFS_DMA_BUF_PAGES * 4096;
+
+struct VirtioFsPciInner {
+    bdf: (u8, u8, u8),
+    common_va: u64,
+    notify_va: u64,
+    notify_off_mul: u32,
+    queue_notify_off: u16,
+    ring_va: *mut u8,
+    req_phys: u64,
+    req_va: *mut u8,
+    resp_phys: u64,
+    resp_va: *mut u8,
+    avail_idx: u16,
+    last_used_idx: u16,
+    poisoned: bool,
+}
+
+// SAFETY: Access is serialized by `VirtioFsPciTransport::inner` spinlock.
+unsafe impl Send for VirtioFsPciInner {}
+
+impl VirtioFsPciInner {
+    unsafe fn quiesce_and_poison(&mut self) {
+        self.poisoned = true;
+        ptr::write_volatile((self.common_va + 0x16) as *mut u16, 1u16);
+        ptr::write_volatile((self.common_va + 0x1C) as *mut u16, 0u16);
+        ptr::write_volatile((self.common_va + 0x14) as *mut u8, 0u8);
+        let _ = ptr::read_volatile((self.common_va + 0x14) as *const u8);
+        fence(Ordering::SeqCst);
+        let (bus, dev, func) = self.bdf;
+        pci_disable_bus_master(bus, dev, func);
+    }
+
+    unsafe fn submit_fuse(&mut self, req_frame: &[u8]) -> Result<Vec<u8>, ()> {
+        if self.poisoned || req_frame.len() < 40 || req_frame.len() > VFS_DMA_BUF_BYTES {
+            return Err(());
+        }
+        ptr::copy_nonoverlapping(req_frame.as_ptr(), self.req_va, req_frame.len());
+        ptr::write_bytes(self.resp_va, 0, 16);
+
+        let descs = self.ring_va as *mut VringDesc;
+        let avail = self.ring_va.add(512) as *mut VringAvail;
+        let used = self.ring_va.add(2048) as *mut VringUsed;
+
+        // Descriptor 0: device-readable FUSE request, chained to descriptor 1.
+        ptr::write_volatile(
+            descs.add(0),
+            VringDesc {
+                addr: self.req_phys,
+                len: req_frame.len() as u32,
+                flags: 1, // VRING_DESC_F_NEXT
+                next: 1,
+            },
+        );
+        // Descriptor 1: device-writable FUSE response.
+        ptr::write_volatile(
+            descs.add(1),
+            VringDesc {
+                addr: self.resp_phys,
+                len: VFS_DMA_BUF_BYTES as u32,
+                flags: 2, // VRING_DESC_F_WRITE
+                next: 0,
+            },
+        );
+
+        let slot = (self.avail_idx as usize) % (VFS_QUEUE_SIZE as usize);
+        ptr::write_volatile(&mut (*avail).ring[slot], 0u16);
+        fence(Ordering::SeqCst);
+        self.avail_idx = self.avail_idx.wrapping_add(1);
+        ptr::write_volatile(&mut (*avail).idx, self.avail_idx);
+        fence(Ordering::SeqCst);
+
+        // Ring queue 1 (`requestq0`) doorbell.
+        let doorbell = (self.notify_va
+            + (self.queue_notify_off as u64) * (self.notify_off_mul as u64))
+            as *mut u16;
+        ptr::write_volatile(doorbell, 1u16);
+
+        let mut spins = 0u32;
+        while ptr::read_volatile(&(*used).idx) == self.last_used_idx {
+            core::hint::spin_loop();
+            spins = spins.wrapping_add(1);
+            if spins > 4_000_000 {
+                self.quiesce_and_poison();
+                return Err(());
+            }
+        }
+        fence(Ordering::SeqCst);
+        let used_slot = (self.last_used_idx as usize) % (VFS_QUEUE_SIZE as usize);
+        let used_elem = ptr::read_volatile(&(*used).ring[used_slot]);
+        self.last_used_idx = ptr::read_volatile(&(*used).idx);
+        let used_len = used_elem.len as usize;
+        if used_elem.id != 0 || used_len < 16 || used_len > VFS_DMA_BUF_BYTES {
+            return Err(());
+        }
+
+        let mut hdr_raw = [0u8; 16];
+        ptr::copy_nonoverlapping(self.resp_va, hdr_raw.as_mut_ptr(), 16);
+        let out_hdr = drivers::virtio_fs::FuseOutHeader::decode(&hdr_raw).ok_or(())?;
+        let frame_len = out_hdr.len as usize;
+        if frame_len < 16 || frame_len > used_len {
+            return Err(());
+        }
+        let mut resp = Vec::new();
+        resp.try_reserve_exact(frame_len).map_err(|_| ())?;
+        resp.resize(frame_len, 0);
+        ptr::copy_nonoverlapping(self.resp_va, resp.as_mut_ptr(), frame_len);
+        Ok(resp)
+    }
+}
+
+struct VirtioFsPciTransport {
+    tag: String,
+    num_request_queues: u32,
+    inner: Mutex<VirtioFsPciInner>,
+}
+
+impl drivers::virtio_fs::VirtioFsTransport for VirtioFsPciTransport {
+    fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    fn num_request_queues(&self) -> u32 {
+        self.num_request_queues
+    }
+
+    fn submit_fuse_request(&self, req_frame: &[u8]) -> Result<Vec<u8>, ()> {
+        let mut inner = self.inner.lock();
+        unsafe { inner.submit_fuse(req_frame) }
+    }
+}
+
+fn alloc_contiguous_dma_pages(pages: usize) -> Option<(u64, *mut u8)> {
+    let frame = mm::buddy_allocator::alloc_physical_pages(pages)?;
+    let phys = frame.start_address().as_u64();
+    let virt = mm::phys_to_virt(frame.start_address()).as_mut_ptr::<u8>();
+    unsafe {
+        ptr::write_bytes(virt, 0, pages * 4096);
+    }
+    Some((phys, virt))
+}
+
+/// Probe and initialize live VirtIO-FS PCI (`0x1AF4:0x105A`) devices, reading each
+/// device's real configured mount tag from `DEVICE_CFG` and registering its
+/// `requestq0` DMA transport with `drivers::virtio_fs::register_virtio_fs_transport`.
+pub fn init_virtio_fs_hw(iommu_required: bool) -> usize {
+    if !raw_pci_dma_permitted(iommu_required) {
+        return 0;
+    }
+    let found = drivers::bus::pci_scan_matching(|d| {
+        d.vendor_id == drivers::virtio_fs::VIRTIO_FS_PCI_VENDOR
+            && d.device_id == drivers::virtio_fs::VIRTIO_FS_PCI_DEVICE
+    });
+    let mut registered = 0usize;
+    let mut fa = mm::FrameAllocator::new();
+
+    for (idx, dev) in found.iter().take(VIRTIO_FS_MAX_DEVICES).enumerate() {
+        let Some(caps) = scan_virtio_pci_caps(dev.bus, dev.device, dev.function) else {
+            continue;
+        };
+        let Some(dev_cap) = caps.device else {
+            continue;
+        };
+        if caps.common.length < 0x38 || caps.notify.length < 2 || dev_cap.length < 40 {
+            continue;
+        }
+        let Some(common_bar) =
+            read_pci_mmio_bar(dev.bus, dev.device, dev.function, caps.common.bar)
+        else {
+            continue;
+        };
+        let Some(notify_bar) =
+            read_pci_mmio_bar(dev.bus, dev.device, dev.function, caps.notify.bar)
+        else {
+            continue;
+        };
+        let Some(dev_bar) = read_pci_mmio_bar(dev.bus, dev.device, dev.function, dev_cap.bar)
+        else {
+            continue;
+        };
+        let (Some(common_phys), Some(notify_phys), Some(dev_phys)) = (
+            common_bar.checked_add(caps.common.offset as u64),
+            notify_bar.checked_add(caps.notify.offset as u64),
+            dev_bar.checked_add(dev_cap.offset as u64),
+        ) else {
+            continue;
+        };
+        let common_page = common_phys & !0xFFF;
+        let common_in_page = common_phys & 0xFFF;
+        let notify_page = notify_phys & !0xFFF;
+        let notify_in_page = notify_phys & 0xFFF;
+        let dev_page = dev_phys & !0xFFF;
+        let dev_in_page = dev_phys & 0xFFF;
+        if common_in_page + 0x38 > 0x4000
+            || notify_in_page + 2 > 0x4000
+            || dev_in_page + 40 > 0x4000
+        {
+            continue;
+        }
+
+        let base_va = VIRTIO_FS_MMIO_VIRT_BASE + (idx as u64) * VIRTIO_FS_MMIO_STRIDE;
+        let common_map_va = base_va;
+        let notify_map_va = base_va + 0x1_0000;
+        let dev_map_va = base_va + 0x2_0000;
+        let map_ok = unsafe {
+            mm::map_mmio(
+                VirtAddr::new(common_map_va),
+                PhysAddr::new(common_page),
+                0x4000,
+                &mut fa,
+            )
+            .is_ok()
+                && mm::map_mmio(
+                    VirtAddr::new(notify_map_va),
+                    PhysAddr::new(notify_page),
+                    0x4000,
+                    &mut fa,
+                )
+                .is_ok()
+                && mm::map_mmio(
+                    VirtAddr::new(dev_map_va),
+                    PhysAddr::new(dev_page),
+                    0x4000,
+                    &mut fa,
+                )
+                .is_ok()
+        };
+        if !map_ok {
+            continue;
+        }
+
+        let common_va = common_map_va + common_in_page;
+        let notify_va = notify_map_va + notify_in_page;
+        let dev_va = dev_map_va + dev_in_page;
+
+        // Read 40-byte VirtIO-FS device config (`tag[36] + num_request_queues`).
+        let mut raw_cfg = [0u8; 40];
+        unsafe {
+            for (i, byte) in raw_cfg.iter_mut().enumerate() {
+                *byte = ptr::read_volatile((dev_va + i as u64) as *const u8);
+            }
+        }
+        let Some(cfg) = drivers::virtio_fs::VirtioFsConfig::decode(&raw_cfg) else {
+            continue;
+        };
+
+        let Some((ring_phys, ring_va)) = alloc_zeroed_dma_page() else {
+            continue;
+        };
+        let Some((req_phys, req_va)) = alloc_contiguous_dma_pages(VFS_DMA_BUF_PAGES) else {
+            continue;
+        };
+        let Some((resp_phys, resp_va)) = alloc_contiguous_dma_pages(VFS_DMA_BUF_PAGES) else {
+            continue;
+        };
+
+        pci_enable_command_bits(dev.bus, dev.device, dev.function, 0x0006);
+        let mut bm_guard = BusMasterRollbackGuard::new(dev.bus, dev.device, dev.function);
+
+        let notify_mul = caps.notify.extra.max(2) as u64;
+        let queue_notify_off = unsafe {
+            ptr::write_volatile((common_va + 0x14) as *mut u8, 0u8);
+            ptr::write_volatile((common_va + 0x14) as *mut u8, 3u8);
+            ptr::write_volatile((common_va + 0x00) as *mut u32, 0u32);
+            let _f0 = ptr::read_volatile((common_va + 0x04) as *const u32);
+            ptr::write_volatile((common_va + 0x00) as *mut u32, 1u32);
+            let f1 = ptr::read_volatile((common_va + 0x04) as *const u32);
+            ptr::write_volatile((common_va + 0x08) as *mut u32, 0u32);
+            ptr::write_volatile((common_va + 0x0C) as *mut u32, 0u32);
+            ptr::write_volatile((common_va + 0x08) as *mut u32, 1u32);
+            ptr::write_volatile((common_va + 0x0C) as *mut u32, f1 & 1u32);
+            ptr::write_volatile((common_va + 0x14) as *mut u8, 11u8);
+            if (ptr::read_volatile((common_va + 0x14) as *const u8) & 8) == 0 {
+                ptr::write_volatile((common_va + 0x14) as *mut u8, 0u8);
+                continue;
+            }
+
+            // Configure queue 1 (`requestq0`; queue 0 is hiprio per VirtIO Spec §5.11.2).
+            ptr::write_volatile((common_va + 0x16) as *mut u16, 1u16);
+            let max_q = ptr::read_volatile((common_va + 0x18) as *const u16);
+            if max_q < VFS_QUEUE_SIZE {
+                ptr::write_volatile((common_va + 0x14) as *mut u8, 0u8);
+                continue;
+            }
+            ptr::write_volatile((common_va + 0x18) as *mut u16, VFS_QUEUE_SIZE);
+            let q_notify_off = ptr::read_volatile((common_va + 0x1E) as *const u16);
+            let Some(notify_rel) = (q_notify_off as u64).checked_mul(notify_mul) else {
+                ptr::write_volatile((common_va + 0x14) as *mut u8, 0u8);
+                continue;
+            };
+            let Some(doorbell_off) = notify_in_page.checked_add(notify_rel) else {
+                ptr::write_volatile((common_va + 0x14) as *mut u8, 0u8);
+                continue;
+            };
+            if notify_rel.saturating_add(2) > caps.notify.length as u64
+                || doorbell_off.saturating_add(2) > 0x4000
+            {
+                ptr::write_volatile((common_va + 0x14) as *mut u8, 0u8);
+                continue;
+            }
+
+            let desc_phys = ring_phys;
+            let avail_phys = ring_phys + 512;
+            let used_phys = ring_phys + 2048;
+            ptr::write_volatile((common_va + 0x20) as *mut u32, desc_phys as u32);
+            ptr::write_volatile((common_va + 0x24) as *mut u32, (desc_phys >> 32) as u32);
+            ptr::write_volatile((common_va + 0x28) as *mut u32, avail_phys as u32);
+            ptr::write_volatile((common_va + 0x2C) as *mut u32, (avail_phys >> 32) as u32);
+            ptr::write_volatile((common_va + 0x30) as *mut u32, used_phys as u32);
+            ptr::write_volatile((common_va + 0x34) as *mut u32, (used_phys >> 32) as u32);
+            ptr::write_volatile((common_va + 0x1C) as *mut u16, 1u16);
+            ptr::write_volatile((common_va + 0x14) as *mut u8, 15u8); // DRIVER_OK
+            q_notify_off
+        };
+
+        bm_guard.disarm();
+        let transport = Arc::new(VirtioFsPciTransport {
+            tag: cfg.tag,
+            num_request_queues: cfg.num_request_queues,
+            inner: Mutex::new(VirtioFsPciInner {
+                bdf: (dev.bus, dev.device, dev.function),
+                common_va,
+                notify_va,
+                notify_off_mul: caps.notify.extra.max(2),
+                queue_notify_off,
+                ring_va,
+                req_phys,
+                req_va,
+                resp_phys,
+                resp_va,
+                avail_idx: 0,
+                last_used_idx: 0,
+                poisoned: false,
+            }),
+        });
+        drivers::virtio_fs::register_virtio_fs_transport(transport);
+        registered += 1;
+    }
+
+    registered
+}
+
+/// Read the real hypervisor-assigned `guest_cid` from a VirtIO-vsock PCI device's
+/// `DEVICE_CFG` register space (VirtIO Spec §5.10.4) without enabling DMA bus mastering.
+pub fn init_virtio_vsock_hw() -> Option<u64> {
+    let found = drivers::bus::pci_scan_matching(|d| {
+        d.vendor_id == drivers::virtio_vsock::VIRTIO_VSOCK_PCI_VENDOR
+            && d.device_id == drivers::virtio_vsock::VIRTIO_VSOCK_PCI_DEVICE
+    });
+    let dev = found.first()?;
+    let caps = scan_virtio_pci_caps(dev.bus, dev.device, dev.function)?;
+    let dev_cap = caps.device?;
+    if dev_cap.length < 8 {
+        return None;
+    }
+    let dev_bar = read_pci_mmio_bar(dev.bus, dev.device, dev.function, dev_cap.bar)?;
+    let dev_phys = dev_bar.checked_add(dev_cap.offset as u64)?;
+    let dev_page = dev_phys & !0xFFF;
+    let dev_in_page = dev_phys & 0xFFF;
+    if dev_in_page + 8 > 0x4000 {
+        return None;
+    }
+    let mut fa = mm::FrameAllocator::new();
+    unsafe {
+        mm::map_mmio(
+            VirtAddr::new(VIRTIO_VSOCK_MMIO_VIRT_BASE),
+            PhysAddr::new(dev_page),
+            0x4000,
+            &mut fa,
+        )
+        .ok()?;
+    }
+    pci_enable_command_bits(dev.bus, dev.device, dev.function, 0x0002); // Memory Space only
+    let dev_va = VIRTIO_VSOCK_MMIO_VIRT_BASE + dev_in_page;
+    let lo = unsafe { ptr::read_volatile(dev_va as *const u32) } as u64;
+    let hi = unsafe { ptr::read_volatile((dev_va + 4) as *const u32) } as u64;
+    let cid = lo | (hi << 32);
+    if cid >= 3 {
+        drivers::virtio_vsock::set_local_cid(cid);
+        Some(cid)
+    } else {
+        None
     }
 }

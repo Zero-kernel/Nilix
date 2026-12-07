@@ -4533,13 +4533,14 @@ impl PhysicalPageRefCount {
                 }
                 leaves[index].ref_delta = staged_delta;
             } else {
+                if shared && mmio {
+                    // Verified device MMIO mapping from parent_mm.file_regions (e.g.
+                    // /dev/fb0 GOP VRAM, whether outside RAM or inside a reserved RAM
+                    // zone): shared across fork without buddy refcounts.
+                    leaves[index].ref_delta = 0;
+                    continue;
+                }
                 let Some(slot) = Self::slot_with_zone0(phys_addr, zone0) else {
-                    if shared && mmio {
-                        // Verified device MMIO mapping from parent_mm.file_regions (e.g.
-                        // /dev/fb0 GOP VRAM): shared across fork without buddy refcounts.
-                        leaves[index].ref_delta = 0;
-                        continue;
-                    }
                     self.rollback_clone_refs(&mut leaves[..index]);
                     return Err(ForkError::PageTableCopyFailed);
                 };
