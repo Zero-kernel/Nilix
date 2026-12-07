@@ -92,6 +92,7 @@ pub mod ext2;
 pub mod fat32;
 pub mod flock;
 pub mod fuse;
+pub mod hugetlbfs;
 mod identity;
 pub mod initramfs;
 pub mod lease;
@@ -118,6 +119,7 @@ pub use devpts::DevPtsFs;
 pub use ext2::{Ext2Fs, Ext2Inode};
 pub use fat32::{Fat32Fs, Fat32Inode, Fat32MountOptions};
 pub use fuse::{FuseFs, FuseInode, FuseMountOptions};
+pub use hugetlbfs::HugeTlbFs;
 pub use initramfs::Initramfs;
 pub use loopdev::LoopBlockDevice;
 pub use manager::{

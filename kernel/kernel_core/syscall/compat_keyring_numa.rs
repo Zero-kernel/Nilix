@@ -1028,11 +1028,12 @@ fn validate_single_node_mask(nodemask: *const u64, maxnode: usize) -> Result<boo
             .ok_or(SyscallError::EFAULT)? as *const u8;
         copy_from_user(&mut raw, ptr)?;
         let word = u64::from_ne_bytes(raw);
+        let online_nodes = mm::numa::online_nodes_mask();
         if i == 0 {
-            if (word & !1u64) != 0 {
+            if (word & !online_nodes) != 0 {
                 return Err(SyscallError::EINVAL);
             }
-            has_node0 = (word & 1) != 0;
+            has_node0 = (word & online_nodes) != 0;
         } else if word != 0 {
             return Err(SyscallError::EINVAL);
         }
