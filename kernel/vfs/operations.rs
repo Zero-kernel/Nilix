@@ -4430,27 +4430,55 @@ impl Vfs {
     where
         P: FnOnce() -> Result<PreparedFileHandle, FsError>,
     {
-        if resolve.is_empty() {
-            if let Some(fd_num) = Self::parse_dev_fd_number(name) {
-                if let Some(pinned) =
-                    kernel_core::process::lookup_current_appraised_script_fd(fd_num)
+        if let Some(fd_num) = Self::parse_dev_fd_number(name) {
+            if let Some(pinned) = kernel_core::process::lookup_current_appraised_script_fd(fd_num)
+                .map_err(|()| FsError::NoMem)?
+            {
+                if resolve.no_magiclinks()
+                    || resolve.beneath()
+                    || resolve.in_root()
+                    || resolve.no_xdev()
                 {
-                    if flags.is_directory() {
-                        return Err(FsError::NotDir);
-                    }
-                    if flags.is_writable() || flags.is_truncate() {
-                        return Err(FsError::PermDenied);
-                    }
-                    let src_fh = pinned
-                        .as_any()
-                        .downcast_ref::<FileHandle>()
-                        .ok_or(FsError::BadFd)?;
-                    let prepared = prepare()?
-                        .with_landlock_allow_truncate(false)
-                        .rebind_from_handle(src_fh, flags)?;
-                    let desc = Arc::clone(&src_fh.inode).open(flags, prepared)?;
-                    return Ok((desc, None));
+                    return Err(FsError::CrossDev);
                 }
+                if flags.is_create() && flags.is_exclusive() {
+                    return Err(FsError::Exists);
+                }
+                if flags.is_directory() {
+                    return Err(FsError::NotDir);
+                }
+                if flags.is_writable() || flags.is_truncate() {
+                    return Err(FsError::PermDenied);
+                }
+                let stat = Self::pinned_appraised_script_stat(&pinned, &context)?;
+                // Enforce the caller's LSM and Landlock open policies against the pinned
+                // script before publishing a fresh descriptor.
+                lsm::hook_file_open(
+                    &context.subject,
+                    stat.ino,
+                    LsmOpenFlags(flags.0),
+                    &LsmFileCtx::new(stat.ino, stat.mode.to_raw(), hash_path(name)),
+                )
+                .map_err(|_| FsError::PermDenied)?;
+                if !flags.is_path() {
+                    if let Some(ref domain) = context.landlock_domain {
+                        if domain.has_fs_restrictions() {
+                            let required = Self::landlock_open_access(flags, false);
+                            if !domain.fs_evaluator().permits(required) {
+                                return Err(FsError::PermDenied);
+                            }
+                        }
+                    }
+                }
+                let src_fh = pinned
+                    .as_any()
+                    .downcast_ref::<FileHandle>()
+                    .ok_or(FsError::BadFd)?;
+                let prepared = prepare()?
+                    .with_landlock_allow_truncate(false)
+                    .rebind_from_handle(src_fh, flags)?;
+                let desc = Arc::clone(&src_fh.inode).open(flags, prepared)?;
+                return Ok((desc, None));
             }
         }
         let base_handle = Self::dirfd_base_handle(
@@ -5169,7 +5197,18 @@ impl Vfs {
             .with_writer_guard(writer_guard)
             .with_landlock_allow_truncate(landlock_allow_truncate)
             .with_parent_dir(open_parent_dir);
-        let fd = if flags.is_truncate() && flags.is_writable() {
+        let need_open_context = (flags.is_truncate() && flags.is_writable())
+            || (flags.is_writable()
+                && !flags.is_path()
+                && resolved
+                    .inode
+                    .as_any()
+                    .is::<crate::devfs::DevFdEntryInode>()
+                && context
+                    .landlock_domain
+                    .as_ref()
+                    .is_some_and(|d| d.has_fs_restrictions()));
+        let fd = if need_open_context {
             let prepared = prepared.try_bind_path(&resolved, context)?;
             resolved.inode.open(flags, prepared)?
         } else {
@@ -5228,7 +5267,9 @@ impl Vfs {
         context: OperationContext,
     ) -> Result<Stat, FsError> {
         if let Some(fd_num) = Self::parse_dev_fd_number(name) {
-            if let Some(pinned) = kernel_core::process::lookup_current_appraised_script_fd(fd_num) {
+            if let Some(pinned) = kernel_core::process::lookup_current_appraised_script_fd(fd_num)
+                .map_err(|()| FsError::NoMem)?
+            {
                 let stat = Self::pinned_appraised_script_stat(&pinned, &context)?;
                 lsm::hook_file_permission(&context.subject, stat.ino, 0)
                     .map_err(|_| FsError::PermDenied)?;
@@ -7111,10 +7152,11 @@ impl Vfs {
         empty_path: bool,
     ) -> Result<(Stat, u64), FsError> {
         let context = OperationContext::current_for_path(name)?;
-        if !empty_path {
+        if !(empty_path && name.is_empty()) {
             if let Some(fd_num) = Self::parse_dev_fd_number(name) {
                 if let Some(pinned) =
                     kernel_core::process::lookup_current_appraised_script_fd(fd_num)
+                        .map_err(|()| FsError::NoMem)?
                 {
                     let stat = Self::pinned_appraised_script_stat(&pinned, &context)?;
                     if !lsm::is_permissive_noop() {
@@ -8785,7 +8827,9 @@ impl Vfs {
         }
         let context = OperationContext::current_for_path(name)?;
         if let Some(fd_num) = Self::parse_dev_fd_number(name) {
-            if let Some(pinned) = kernel_core::process::lookup_current_appraised_script_fd(fd_num) {
+            if let Some(pinned) = kernel_core::process::lookup_current_appraised_script_fd(fd_num)
+                .map_err(|()| FsError::NoMem)?
+            {
                 let stat = Self::pinned_appraised_script_stat(&pinned, &context)?;
                 if (mode & 2) != 0 || (mode & 1) != 0 {
                     return Err(FsError::PermDenied);

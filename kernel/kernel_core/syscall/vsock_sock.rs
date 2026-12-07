@@ -205,28 +205,53 @@ pub fn has_pending_host_connects() -> bool {
     VSOCK_CONNECTING_COUNT.load(Ordering::Acquire) > 0
 }
 
+/// Atomic result of checking or forcing expiry on a pending remote host `connect()`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExpireOutcome {
+    Expired,
+    AlreadyConnected,
+    AlreadyClosed(i32),
+    StillPending,
+}
+
 /// Retire a pending remote host `connect()` on `endpoint` if its deadline has elapsed
-/// (or unconditionally when `force_now` is true). Clears `VSOCK_HOST_CONNS`, sends a
-/// host `RST`, sets `SO_ERROR = ETIMEDOUT` (unless `clear_so_error`), and wakes waiters.
+/// (or unconditionally when `force_now` is true). Decides the winning outcome atomically
+/// under `endpoint.state.lock()` so a concurrent host `RESPONSE` and timeout can never
+/// both succeed or overwrite each other.
 fn expire_endpoint_if_overdue(
     endpoint: &VsockEndpoint,
     force_now: bool,
     clear_so_error: bool,
-) -> bool {
+) -> ExpireOutcome {
     let rst_tuple = {
         let mut st = endpoint.state.lock();
-        let is_connecting = st
-            .conn
-            .as_ref()
-            .is_some_and(|c| c.state == VsockConnState::Connecting);
-        if !is_connecting {
-            return false;
+        let Some(conn) = st.conn.as_ref() else {
+            let err = if clear_so_error {
+                core::mem::take(&mut st.so_error)
+            } else {
+                st.so_error
+            };
+            return ExpireOutcome::AlreadyClosed(err);
+        };
+        if conn.state == VsockConnState::Connected {
+            if clear_so_error {
+                st.so_error = 0;
+            }
+            return ExpireOutcome::AlreadyConnected;
+        }
+        if conn.state == VsockConnState::Closed || st.peer_closed {
+            let err = if clear_so_error {
+                core::mem::take(&mut st.so_error)
+            } else {
+                st.so_error
+            };
+            return ExpireOutcome::AlreadyClosed(err);
         }
         let Some(deadline) = st.connect_deadline_ns else {
-            return false;
+            return ExpireOutcome::StillPending;
         };
         if !force_now && crate::time::monotonic_ns() < deadline {
-            return false;
+            return ExpireOutcome::StillPending;
         }
         st.connect_deadline_ns = None;
         st.peer_shut_rd = true;
@@ -257,25 +282,40 @@ fn expire_endpoint_if_overdue(
     });
     send_host_rst(rst_tuple.0, rst_tuple.1, rst_tuple.2, rst_tuple.3);
     endpoint.notify_waiters();
-    true
+    ExpireOutcome::Expired
 }
 
-/// Sweep all pending remote host `connect()` handshakes and expire any whose deadline
-/// has elapsed (called from deferred timer soft-progress so sleeping pollers wake).
+/// Sweep all pending remote host `connect()` handshakes in zero-allocation fixed stack
+/// batches and expire any whose deadline has elapsed (safe under memory pressure).
 pub fn expire_overdue_host_connects() {
     if VSOCK_CONNECTING_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
-    let candidates: Vec<Arc<VsockEndpoint>> = {
-        let mut conns = VSOCK_HOST_CONNS.lock();
-        conns.retain(|(_, _, _, w)| w.strong_count() > 0);
-        conns
-            .iter()
-            .filter_map(|(_, _, _, w)| w.upgrade())
-            .collect()
-    };
-    for ep in candidates {
-        let _ = expire_endpoint_if_overdue(&ep, false, false);
+    const BATCH_CAP: usize = 16;
+    let mut cursor = 0usize;
+    loop {
+        let mut batch: [Option<Arc<VsockEndpoint>>; BATCH_CAP] = [const { None }; BATCH_CAP];
+        let mut batch_len = 0usize;
+        let done = {
+            let mut conns = VSOCK_HOST_CONNS.lock();
+            conns.retain(|(_, _, _, w)| w.strong_count() > 0);
+            while cursor < conns.len() && batch_len < BATCH_CAP {
+                if let Some(ep) = conns[cursor].3.upgrade() {
+                    batch[batch_len] = Some(ep);
+                    batch_len += 1;
+                }
+                cursor += 1;
+            }
+            cursor >= conns.len()
+        };
+        for slot in batch.iter_mut().take(batch_len) {
+            if let Some(ep) = slot.take() {
+                let _ = expire_endpoint_if_overdue(&ep, false, false);
+            }
+        }
+        if done || VSOCK_CONNECTING_COUNT.load(Ordering::Acquire) == 0 {
+            break;
+        }
     }
 }
 
@@ -527,6 +567,7 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
         return;
     };
     let mut cleared_connecting = false;
+    let mut reject_late_response = false;
     {
         let mut st = ep.state.lock();
         let flags = { hdr.flags };
@@ -561,16 +602,25 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
                     conn.state = VsockConnState::Closed;
                 }
             }
-        } else {
-            if let Some(conn) = st.conn.as_mut() {
-                let _ = conn.on_rx_packet(hdr, payload);
-            }
-            if op == VIRTIO_VSOCK_OP_RESPONSE {
+        } else if op == VIRTIO_VSOCK_OP_RESPONSE {
+            // Accept RESPONSE strictly while the handshake is still pending; if expiry
+            // already won, leave the expired state and SO_ERROR intact and RST the peer.
+            if was_connecting {
+                if let Some(conn) = st.conn.as_mut() {
+                    let _ = conn.on_rx_packet(hdr, payload);
+                }
                 st.so_error = 0;
                 if st.connect_deadline_ns.take().is_some() {
                     cleared_connecting = true;
                 }
-            } else if op == VIRTIO_VSOCK_OP_RST {
+            } else {
+                reject_late_response = true;
+            }
+        } else {
+            if let Some(conn) = st.conn.as_mut() {
+                let _ = conn.on_rx_packet(hdr, payload);
+            }
+            if op == VIRTIO_VSOCK_OP_RST {
                 st.peer_shut_rd = true;
                 st.peer_shut_wr = true;
                 st.peer_closed = true;
@@ -589,6 +639,10 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
     }
     if cleared_connecting {
         dec_vsock_connecting_count();
+    }
+    if reject_late_response {
+        send_host_rst(dst_cid, src_cid as u64, dst_port, src_port);
+        return;
     }
     ep.notify_waiters();
 }
@@ -834,8 +888,22 @@ impl crate::process::FileOps for VsockSocketFile {
     }
 
     fn try_poll_ready_fast(&self, events: u16) -> Option<u16> {
-        let _ = expire_endpoint_if_overdue(&self.endpoint, false, false);
-        let status = self.endpoint.state.lock().poll_status();
+        let status = {
+            let st = self.endpoint.state.lock();
+            // Never perform synchronous PCI RST or waiter notification while the
+            // caller holds `FilesTable.lock()`; fall back to `poll_arm` on expiry.
+            if st
+                .conn
+                .as_ref()
+                .is_some_and(|c| c.state == VsockConnState::Connecting)
+                && st
+                    .connect_deadline_ns
+                    .is_some_and(|d| crate::time::monotonic_ns() >= d)
+            {
+                return None;
+            }
+            st.poll_status()
+        };
         let mut ready = 0u16;
         if status.readable {
             ready |= (crate::poll::POLLIN | crate::poll::POLLRDNORM) as u16;
@@ -1300,8 +1368,17 @@ pub(super) fn sys_vsock_connect(
             }
             let now = crate::time::monotonic_ns();
             if now >= deadline_ns {
-                let _ = expire_endpoint_if_overdue(&resolved.endpoint, true, true);
-                return Err(SyscallError::ETIMEDOUT);
+                return match expire_endpoint_if_overdue(&resolved.endpoint, true, true) {
+                    ExpireOutcome::AlreadyConnected => Ok(0),
+                    ExpireOutcome::AlreadyClosed(err) => Err(if err == LINUX_ETIMEDOUT {
+                        SyscallError::ETIMEDOUT
+                    } else {
+                        SyscallError::ECONNREFUSED
+                    }),
+                    ExpireOutcome::Expired | ExpireOutcome::StillPending => {
+                        Err(SyscallError::ETIMEDOUT)
+                    }
+                };
             }
             if let Some(pid) = current_pid() {
                 if super::should_interrupt_blocking_wait(pid) {
@@ -1317,8 +1394,17 @@ pub(super) fn sys_vsock_connect(
                     epoch = resolved.endpoint.wait_q.wake_epoch();
                 }
                 net::WaitOutcome::TimedOut => {
-                    let _ = expire_endpoint_if_overdue(&resolved.endpoint, true, true);
-                    return Err(SyscallError::ETIMEDOUT);
+                    return match expire_endpoint_if_overdue(&resolved.endpoint, true, true) {
+                        ExpireOutcome::AlreadyConnected => Ok(0),
+                        ExpireOutcome::AlreadyClosed(err) => Err(if err == LINUX_ETIMEDOUT {
+                            SyscallError::ETIMEDOUT
+                        } else {
+                            SyscallError::ECONNREFUSED
+                        }),
+                        ExpireOutcome::Expired | ExpireOutcome::StillPending => {
+                            Err(SyscallError::ETIMEDOUT)
+                        }
+                    };
                 }
                 net::WaitOutcome::Interrupted => return Err(SyscallError::EINTR),
                 net::WaitOutcome::Closed => return Err(SyscallError::ECONNREFUSED),

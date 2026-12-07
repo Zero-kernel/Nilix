@@ -253,6 +253,7 @@ pub struct DrmKmsDevice {
     active_mode: DrmModeInfo,
     active_fb_handle: Option<u32>,
     active_fb_id: u32,
+    crtc_enabled: bool,
     buffers: Vec<DrmDumbSlot>,
     framebuffers: Vec<DrmFramebufferObj>,
     flips: u64,
@@ -279,6 +280,7 @@ impl DrmKmsDevice {
             active_mode: mode,
             active_fb_handle: None,
             active_fb_id: 0,
+            crtc_enabled: true,
             buffers: Vec::new(),
             framebuffers: Vec::new(),
             flips: 0,
@@ -606,6 +608,7 @@ impl DrmKmsDevice {
         if fb_id != 0 {
             self.active_fb_id = fb_id;
         }
+        self.crtc_enabled = true;
         self.active_mode = DrmModeInfo {
             width,
             height,
@@ -619,6 +622,30 @@ impl DrmKmsDevice {
 
     pub fn active_mode(&self) -> DrmModeInfo {
         self.active_mode
+    }
+
+    pub fn is_crtc_enabled(&self) -> bool {
+        self.crtc_enabled
+    }
+
+    /// Disable the active CRTC scanout (`DRM_IOCTL_MODE_SETCRTC` with `fb_id == 0`,
+    /// `mode_valid == 0`), detaching the active framebuffer and blanking/disabling
+    /// the live hardware scanout backend.
+    pub fn disable_crtc(&mut self) -> Result<(), ()> {
+        if let Some(hook) = *VIRTIO_GPU_DISABLE_SCANOUT_HOOK.lock() {
+            if !hook() {
+                return Err(());
+            }
+        } else if VIRTIO_GPU_SCANOUT_HOOK.lock().is_some() {
+            return Err(());
+        }
+        if crate::framebuffer::is_initialized() {
+            crate::framebuffer::clear_black();
+        }
+        self.active_fb_handle = None;
+        self.active_fb_id = 0;
+        self.crtc_enabled = false;
+        Ok(())
     }
 
     pub fn active_fb_id(&self) -> u32 {
@@ -696,12 +723,21 @@ impl DrmKmsDevice {
 
 /// Optional hardware VirtIO-GPU 2D controlq scanout callback registered by the kernel.
 pub type VirtioGpuScanoutHook = fn(width: u32, height: u32, pitch: u32, pixels: &[u8]) -> bool;
+/// Optional hardware VirtIO-GPU 2D controlq scanout-disable callback (`SET_SCANOUT` resource_id=0).
+pub type VirtioGpuDisableScanoutHook = fn() -> bool;
 
 static VIRTIO_GPU_SCANOUT_HOOK: Mutex<Option<VirtioGpuScanoutHook>> = Mutex::new(None);
+static VIRTIO_GPU_DISABLE_SCANOUT_HOOK: Mutex<Option<VirtioGpuDisableScanoutHook>> =
+    Mutex::new(None);
 
 /// Register the hardware VirtIO-GPU 2D controlq submission callback.
 pub fn register_virtio_gpu_scanout_hook(hook: VirtioGpuScanoutHook) {
     *VIRTIO_GPU_SCANOUT_HOOK.lock() = Some(hook);
+}
+
+/// Register the hardware VirtIO-GPU 2D scanout-disable callback.
+pub fn register_virtio_gpu_disable_scanout_hook(hook: VirtioGpuDisableScanoutHook) {
+    *VIRTIO_GPU_DISABLE_SCANOUT_HOOK.lock() = Some(hook);
 }
 
 /// Global DRM/KMS device backing `/dev/dri/card0`.

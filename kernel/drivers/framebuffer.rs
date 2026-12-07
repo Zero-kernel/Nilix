@@ -946,6 +946,17 @@ pub fn write_fb_bytes(offset: usize, data: &[u8]) -> usize {
 }
 
 /// Blit a 32-bit BGRA/XRGB dumb-buffer scanout onto the active GOP framebuffer.
+/// Clear the linear framebuffer to solid black (used when disabling DRM CRTC scanout).
+pub fn clear_black() {
+    if !is_initialized() {
+        return;
+    }
+    let mut writer = WRITER.lock();
+    if writer.initialized && writer.fb_base != 0 && writer.stride != 0 {
+        writer.clear_screen();
+    }
+}
+
 pub fn blit_bgra32(width: u32, height: u32, src_pitch: u32, src: &[u8]) -> bool {
     if !is_initialized() || width == 0 || height == 0 || src_pitch == 0 {
         return false;

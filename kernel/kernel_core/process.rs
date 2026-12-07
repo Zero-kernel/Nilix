@@ -8109,7 +8109,11 @@ impl Process {
                 return Err((SyscallError::EMFILE, cloned_fds, None));
             }
             while let Some((fd, desc)) = cloned_fds.pop() {
+                let was_appraised = old_state.is_appraised_script_fd(fd);
                 let _ = new_state.fd_table.insert_unique_reserved(fd, desc);
+                if was_appraised {
+                    new_state.set_appraised_script_fd(fd, true);
+                }
             }
             for fd in old_state.cloexec_fds.iter() {
                 if keep_fd(fd) {
@@ -18134,19 +18138,23 @@ pub fn current_host_euid_egid() -> Option<(u32, u32)> {
 /// installed by `execve`/`execveat` in the current task's `FilesTable`, return a
 /// detached handle to that pinned file object directly (bypassing mount-namespace
 /// races and devfs-less chroots).
-pub fn lookup_current_appraised_script_fd(fd: i32) -> Option<FileDescriptor> {
-    let pid = current_pid()?;
+///
+/// Returns `Ok(None)` ONLY when `fd` is unmarked; returns `Err(())` when `fd` IS
+/// marked as an appraised script binding but cloning its handle fails (e.g. OOM),
+/// so callers fail closed instead of falling back to namespace lookup.
+pub fn lookup_current_appraised_script_fd(fd: i32) -> Result<Option<FileDescriptor>, ()> {
+    let Some(pid) = current_pid() else {
+        return Ok(None);
+    };
     with_current_process_locked(pid, |proc| {
         let files = proc.files.lock();
         if !files.is_appraised_script_fd(fd) {
-            return None;
+            return Ok(None);
         }
-        files
-            .fd_table
-            .get(&fd)
-            .and_then(|d| d.try_clone_detached_for_transfer().ok())
+        let desc = files.fd_table.get(&fd).ok_or(())?;
+        desc.try_clone_detached_for_transfer().map(Some)
     })
-    .flatten()
+    .unwrap_or(Ok(None))
 }
 
 pub fn current_host_fsuid_fsgid() -> Option<(u32, u32)> {

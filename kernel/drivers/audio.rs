@@ -198,12 +198,17 @@ impl AudioDeviceState {
     }
 
     /// Drain/clear buffered samples (`SNDCTL_DSP_RESET` / `SNDRV_PCM_IOCTL_DROP`).
-    pub fn reset(&mut self) {
+    /// Returns `Err(())` if the underlying hardware audio controller failed to confirm reset.
+    pub fn reset(&mut self) -> Result<(), ()> {
+        if let Some(hook) = *AUDIO_RESET_HOOK.lock() {
+            if !hook() {
+                self.prepared = false;
+                return Err(());
+            }
+        }
         self.ring.clear();
         self.prepared = true;
-        if let Some(hook) = *AUDIO_RESET_HOOK.lock() {
-            hook();
-        }
+        Ok(())
     }
 
     /// Available space in bytes for OSS `SNDCTL_DSP_GETOSPACE`.
@@ -248,7 +253,8 @@ pub type AudioFreeBytesHook = fn(channels: u16, format: PcmFormat) -> usize;
 /// Optional hardware DMA drain hook invoked by OSS `SNDCTL_DSP_SYNC` and ALSA `SNDRV_PCM_IOCTL_DRAIN`.
 pub type AudioDrainHook = fn() -> AudioDrainResult;
 /// Optional hardware DMA reset/drop hook invoked by OSS `SNDCTL_DSP_RESET` and ALSA `DROP`/`RESET`.
-pub type AudioResetHook = fn();
+/// Returns `true` only once the hardware controller confirms reset completion.
+pub type AudioResetHook = fn() -> bool;
 
 static AUDIO_DMA_HOOK: Mutex<Option<AudioDmaHook>> = Mutex::new(None);
 static AUDIO_FREE_BYTES_HOOK: Mutex<Option<AudioFreeBytesHook>> = Mutex::new(None);
@@ -417,7 +423,7 @@ mod tests {
         assert_eq!(dev.buffered_bytes(), 4096);
         assert_eq!(dev.free_bytes(), AudioDeviceState::MAX_RING_BYTES);
 
-        dev.reset();
+        dev.reset().expect("software audio reset");
         assert_eq!(dev.buffered_bytes(), 0);
     }
 }

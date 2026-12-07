@@ -491,6 +491,20 @@ impl VirtioGpuHw {
     }
 }
 
+fn virtio_gpu_disable_scanout_callback() -> bool {
+    let mut guard = VIRTIO_GPU_HW.lock();
+    let Some(hw) = guard.as_mut() else {
+        return false;
+    };
+    if hw.poisoned {
+        return false;
+    }
+    // VirtIO-GPU §5.7.6.8: SET_SCANOUT with resource_id = 0 disables scanout 0.
+    let cmd = drivers::drm_virtio_gpu::encode_gpu_set_scanout(0, 0, 0, 0);
+    let mut resp = [0u8; 24];
+    unsafe { hw.submit_cmd(&cmd, &mut resp) }
+}
+
 fn virtio_gpu_scanout_callback(width: u32, height: u32, pitch: u32, pixels: &[u8]) -> bool {
     let mut guard = VIRTIO_GPU_HW.lock();
     if let Some(hw) = guard.as_mut() {
@@ -661,6 +675,9 @@ pub fn init_virtio_gpu_hw(bdf: (u8, u8, u8), iommu_required: bool) -> Option<(u3
     bm_guard.disarm();
     *VIRTIO_GPU_HW.lock() = Some(hw);
     drivers::drm_virtio_gpu::register_virtio_gpu_scanout_hook(virtio_gpu_scanout_callback);
+    drivers::drm_virtio_gpu::register_virtio_gpu_disable_scanout_hook(
+        virtio_gpu_disable_scanout_callback,
+    );
     Some(dims.unwrap_or((1280, 720)))
 }
 
@@ -695,6 +712,9 @@ struct Ac97DmaEngine {
     in_flight_slots: usize,
     current_rate: u32,
     running: bool,
+    /// True if a hardware reset timed out without clearing the RR bit; blocks new DMA
+    /// submissions until a subsequent reset confirms controller readiness.
+    reset_faulted: bool,
 }
 
 // SAFETY: Access is serialized by `AC97_DMA_ENGINE` spinlock.
@@ -792,6 +812,9 @@ impl Ac97DmaEngine {
         channels: u16,
         format: drivers::audio::PcmFormat,
     ) -> usize {
+        if self.reset_faulted {
+            return 0;
+        }
         unsafe {
             self.configure_rate(sample_rate);
             self.reclaim_completed_slots();
@@ -962,7 +985,9 @@ impl Ac97DmaEngine {
 
     /// Halt the AC97 PCM Out bus-master channel and discard all queued descriptors
     /// and partial slot bytes (`SNDCTL_DSP_RESET`, `SNDRV_PCM_IOCTL_DROP`/`RESET`).
-    fn reset_and_discard(&mut self) {
+    /// Returns `false` if the hardware reset bit fails to clear, keeping the engine
+    /// faulted so no new writes are accepted while the controller is still resetting.
+    fn reset_and_discard(&mut self) -> bool {
         #[cfg(target_os = "none")]
         unsafe {
             use x86_64::instructions::port::Port;
@@ -970,11 +995,18 @@ impl Ac97DmaEngine {
             // Clear Run Bus Master (bit 0), then assert Reset Registers (bit 1).
             po_cr.write(0x00);
             po_cr.write(0x02);
+            let mut cleared = false;
             for _ in 0..10_000 {
                 if (po_cr.read() & 0x02) == 0 {
+                    cleared = true;
                     break;
                 }
                 core::hint::spin_loop();
+            }
+            if !cleared {
+                self.reset_faulted = true;
+                self.running = false;
+                return false;
             }
             // Reprogram BDL base address and clear latched status bits.
             Port::<u32>::new(self.nabm_iobase.wrapping_add(0x10)).write(self.bdl_phys);
@@ -985,6 +1017,8 @@ impl Ac97DmaEngine {
         self.tail_slot = 0;
         self.in_flight_slots = 0;
         self.running = false;
+        self.reset_faulted = false;
+        true
     }
 }
 
@@ -1005,6 +1039,9 @@ fn ac97_dma_callback(
 fn ac97_free_bytes_callback(channels: u16, format: drivers::audio::PcmFormat) -> usize {
     let mut guard = AC97_DMA_ENGINE.lock();
     if let Some(eng) = guard.as_mut() {
+        if eng.reset_faulted {
+            return 0;
+        }
         unsafe {
             eng.reclaim_completed_slots();
         }
@@ -1034,6 +1071,9 @@ fn ac97_drain_callback() -> drivers::audio::AudioDrainResult {
             let Some(eng) = guard.as_mut() else {
                 return drivers::audio::AudioDrainResult::Drained;
             };
+            if eng.reset_faulted {
+                return drivers::audio::AudioDrainResult::TimedOut;
+            }
             unsafe {
                 eng.reclaim_completed_slots();
             }
@@ -1057,10 +1097,12 @@ fn ac97_drain_callback() -> drivers::audio::AudioDrainResult {
     }
 }
 
-fn ac97_reset_callback() {
+fn ac97_reset_callback() -> bool {
     let mut guard = AC97_DMA_ENGINE.lock();
     if let Some(eng) = guard.as_mut() {
-        eng.reset_and_discard();
+        eng.reset_and_discard()
+    } else {
+        true
     }
 }
 
@@ -1150,6 +1192,7 @@ pub fn init_ac97_dma_hw(iommu_required: bool) -> bool {
         in_flight_slots: 0,
         current_rate: 48_000,
         running: false,
+        reset_faulted: false,
     });
     drivers::audio::register_audio_dma_hook(ac97_dma_callback);
     drivers::audio::register_audio_free_bytes_hook(ac97_free_bytes_callback);
@@ -2516,31 +2559,40 @@ impl VirtioVsockPciState {
             fence(Ordering::SeqCst);
             let used_slot = (self.rx_last_used_idx as usize) % (VSOCK_QUEUE_SIZE as usize);
             let elem = ptr::read_volatile(&(*used).ring[used_slot]);
-            self.rx_last_used_idx = self.rx_last_used_idx.wrapping_add(1);
-            count += 1;
 
             let desc_idx = elem.id as usize;
             let rx_len = (elem.len as usize).min(VSOCK_PKT_BUF_BYTES);
-            if desc_idx < VSOCK_RX_SLOTS {
-                if rx_len >= 44 {
-                    let mut hdr_raw = [0u8; 44];
-                    ptr::copy_nonoverlapping(self.rx_buf_va[desc_idx], hdr_raw.as_mut_ptr(), 44);
-                    if let Some(hdr) = drivers::virtio_vsock::VirtioVsockHdr::decode(&hdr_raw) {
-                        let plen = (hdr.len as usize).min(rx_len - 44);
-                        let mut payload = Vec::new();
-                        if payload.try_reserve_exact(plen).is_ok() {
-                            payload.resize(plen, 0);
-                            if plen > 0 {
-                                ptr::copy_nonoverlapping(
-                                    self.rx_buf_va[desc_idx].add(44),
-                                    payload.as_mut_ptr(),
-                                    plen,
-                                );
-                            }
-                            out.push((hdr, payload));
-                        }
+            if desc_idx < VSOCK_RX_SLOTS && rx_len >= 44 {
+                let mut hdr_raw = [0u8; 44];
+                ptr::copy_nonoverlapping(self.rx_buf_va[desc_idx], hdr_raw.as_mut_ptr(), 44);
+                if let Some(hdr) = drivers::virtio_vsock::VirtioVsockHdr::decode(&hdr_raw) {
+                    let plen = (hdr.len as usize).min(rx_len - 44);
+                    // Reserve BOTH the staging payload and output slot BEFORE advancing
+                    // `rx_last_used_idx` or reposting the descriptor so transient OOM
+                    // retains the completed entry for retry without losing stream bytes.
+                    let mut payload = Vec::new();
+                    if payload.try_reserve_exact(plen).is_err() || out.try_reserve(1).is_err() {
+                        VSOCK_RX_POLL_PENDING.store(true, Ordering::Release);
+                        break;
                     }
+                    payload.resize(plen, 0);
+                    if plen > 0 {
+                        ptr::copy_nonoverlapping(
+                            self.rx_buf_va[desc_idx].add(44),
+                            payload.as_mut_ptr(),
+                            plen,
+                        );
+                    }
+                    self.rx_last_used_idx = self.rx_last_used_idx.wrapping_add(1);
+                    count += 1;
+                    out.push((hdr, payload));
+                    self.post_rx_slot(desc_idx);
+                    continue;
                 }
+            }
+            self.rx_last_used_idx = self.rx_last_used_idx.wrapping_add(1);
+            count += 1;
+            if desc_idx < VSOCK_RX_SLOTS {
                 self.post_rx_slot(desc_idx);
             }
         }

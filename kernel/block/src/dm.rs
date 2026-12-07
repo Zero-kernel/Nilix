@@ -273,7 +273,10 @@ impl DmTable {
     }
 
     /// Snapshot target specs in Linux 512-byte sector units for `DM_TABLE_STATUS`.
-    fn specs_512(&self) -> Vec<DmTargetSpecInfo> {
+    /// When `want_table` is true (`DM_STATUS_TABLE_FLAG`), emits table configuration
+    /// parameters; when false, emits runtime status (`STATUSTYPE_INFO`, empty for
+    /// linear/crypt/zero/error per Linux device-mapper).
+    fn specs_512(&self, want_table: bool) -> Vec<DmTargetSpecInfo> {
         let factor = (self.sector_size / DEFAULT_SECTOR_SIZE) as u64;
         let mut out = Vec::with_capacity(self.entries.len());
         for entry in &self.entries {
@@ -283,11 +286,15 @@ impl DmTable {
                     start_sector,
                 } => (
                     "linear",
-                    format!(
-                        "/dev/{} {}",
-                        target.name(),
-                        start_sector.saturating_mul(factor)
-                    ),
+                    if want_table {
+                        format!(
+                            "/dev/{} {}",
+                            target.name(),
+                            start_sector.saturating_mul(factor)
+                        )
+                    } else {
+                        String::new()
+                    },
                 ),
                 DmTargetKind::Crypt {
                     target,
@@ -296,12 +303,16 @@ impl DmTable {
                     ..
                 } => (
                     "crypt",
-                    format!(
-                        "nilix-chacha20-plain 0000000000000000000000000000000000000000000000000000000000000000 {} /dev/{} {}",
-                        iv_offset,
-                        target.name(),
-                        start_sector.saturating_mul(factor)
-                    ),
+                    if want_table {
+                        format!(
+                            "nilix-chacha20-plain 0000000000000000000000000000000000000000000000000000000000000000 {} /dev/{} {}",
+                            iv_offset,
+                            target.name(),
+                            start_sector.saturating_mul(factor)
+                        )
+                    } else {
+                        String::new()
+                    },
                 ),
                 DmTargetKind::Zero => ("zero", String::new()),
                 DmTargetKind::Error => ("error", String::new()),
@@ -639,21 +650,21 @@ impl DmDevice {
     }
 
     /// Snapshot active target specifications in 512-byte sector units for `DM_TABLE_STATUS`.
-    pub fn active_table_specs(&self) -> Vec<DmTargetSpecInfo> {
+    pub fn active_table_specs(&self, want_table: bool) -> Vec<DmTargetSpecInfo> {
         let st = self.state.read();
         st.active
             .as_ref()
-            .map(DmTable::specs_512)
+            .map(|t| t.specs_512(want_table))
             .unwrap_or_default()
     }
 
     /// Snapshot staged inactive target specifications in 512-byte sector units for
     /// `DM_TABLE_STATUS` with `DM_QUERY_INACTIVE_TABLE_FLAG`.
-    pub fn inactive_table_specs(&self) -> Vec<DmTargetSpecInfo> {
+    pub fn inactive_table_specs(&self, want_table: bool) -> Vec<DmTargetSpecInfo> {
         let st = self.state.read();
         st.inactive
             .as_ref()
-            .map(DmTable::specs_512)
+            .map(|t| t.specs_512(want_table))
             .unwrap_or_default()
     }
 
@@ -1193,6 +1204,7 @@ impl DmControlRegistry {
         &self,
         name: &str,
         query_inactive: bool,
+        want_table: bool,
     ) -> Result<(DmSlotInfo, Vec<DmTargetSpecInfo>), BlockError> {
         let slot = self
             .slots
@@ -1200,9 +1212,9 @@ impl DmControlRegistry {
             .find(|s| s.name == name)
             .ok_or(BlockError::NotFound)?;
         let specs = if query_inactive {
-            slot.device.inactive_table_specs()
+            slot.device.inactive_table_specs(want_table)
         } else {
-            slot.device.active_table_specs()
+            slot.device.active_table_specs(want_table)
         };
         Ok((slot.info(), specs))
     }

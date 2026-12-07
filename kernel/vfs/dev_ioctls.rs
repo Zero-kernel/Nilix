@@ -455,22 +455,35 @@ pub fn dispatch_drm_ioctl(cmd: u32, arg: u64, owner_id: u64) -> SyscallResult {
         DRM_IOCTL_MODE_GETCRTC => {
             let mut raw = [0u8; 104];
             copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
-            let (mode, fb_id) = drivers::drm_virtio_gpu::with_drm_device(|drm| {
-                (drm.active_mode(), drm.active_fb_id_for_owner(owner_id))
+            let (mode, fb_id, enabled) = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+                (
+                    drm.active_mode(),
+                    drm.active_fb_id_for_owner(owner_id),
+                    drm.is_crtc_enabled(),
+                )
             });
             put_u32(&mut raw, 12, drivers::drm_virtio_gpu::DrmKmsDevice::CRTC_ID);
-            put_u32(&mut raw, 16, fb_id);
-            put_u32(&mut raw, 32, 1); // mode_valid
-                                      // struct drm_mode_modeinfo (68 bytes) embedded at offset 36..104
-            let modeinfo = encode_drm_modeinfo(mode);
-            raw[36..104].copy_from_slice(&modeinfo);
+            put_u32(&mut raw, 16, if enabled { fb_id } else { 0 });
+            put_u32(&mut raw, 32, u32::from(enabled)); // mode_valid
+                                                       // struct drm_mode_modeinfo (68 bytes) embedded at offset 36..104
+            if enabled {
+                let modeinfo = encode_drm_modeinfo(mode);
+                raw[36..104].copy_from_slice(&modeinfo);
+            } else {
+                raw[36..104].fill(0);
+            }
             copy_to_user_safe(arg as *mut u8, &raw).map_err(|_| SyscallError::EFAULT)?;
             Ok(0)
         }
         DRM_IOCTL_MODE_SETCRTC => {
             let mut raw = [0u8; 104];
             copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
+            let crtc_id = get_u32(&raw, 12);
+            if crtc_id != drivers::drm_virtio_gpu::DrmKmsDevice::CRTC_ID {
+                return Err(SyscallError::ENOENT);
+            }
             let fb_id = get_u32(&raw, 16);
+            let mode_valid = get_u32(&raw, 32);
             if fb_id != 0 {
                 let (off, size) = drivers::drm_virtio_gpu::with_drm_device(|drm| {
                     drm.dumb_mmap_range_owned(owner_id, fb_id)
@@ -481,6 +494,11 @@ pub fn dispatch_drm_ioctl(cmd: u32, arg: u64, owner_id: u64) -> SyscallResult {
                     drm.page_flip_owned(owner_id, fb_id)
                 })
                 .map_err(|_| SyscallError::EINVAL)?;
+            } else if mode_valid != 0 {
+                return Err(SyscallError::EINVAL);
+            } else {
+                drivers::drm_virtio_gpu::with_drm_device(|drm| drm.disable_crtc())
+                    .map_err(|_| SyscallError::EOPNOTSUPP)?;
             }
             Ok(0)
         }
@@ -662,7 +680,10 @@ pub const SNDRV_PCM_IOCTL_WRITEI_FRAMES: u32 = 0x4018_4150;
 fn dispatch_oss_dsp_ioctl(cmd: u32, arg: u64) -> SyscallResult {
     match cmd {
         SNDCTL_DSP_RESET => {
-            drivers::audio::GLOBAL_AUDIO.lock().reset();
+            drivers::audio::GLOBAL_AUDIO
+                .lock()
+                .reset()
+                .map_err(|_| SyscallError::EIO)?;
             Ok(0)
         }
         SNDCTL_DSP_SYNC => match drivers::audio::drain_audio_hardware() {
@@ -815,7 +836,10 @@ fn dispatch_alsa_pcm_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             Ok(0)
         }
         SNDRV_PCM_IOCTL_RESET | SNDRV_PCM_IOCTL_DROP => {
-            drivers::audio::GLOBAL_AUDIO.lock().reset();
+            drivers::audio::GLOBAL_AUDIO
+                .lock()
+                .reset()
+                .map_err(|_| SyscallError::EIO)?;
             Ok(0)
         }
         SNDRV_PCM_IOCTL_WRITEI_FRAMES => {
@@ -1114,10 +1138,12 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
         }
         DM_TABLE_STATUS => {
             let name = dm_cstr(&hdr[48..176]);
-            let query_inactive = (get_u32(&hdr, DM_OFF_FLAGS) & DM_QUERY_INACTIVE_TABLE_FLAG) != 0;
+            let hdr_flags = get_u32(&hdr, DM_OFF_FLAGS);
+            let query_inactive = (hdr_flags & DM_QUERY_INACTIVE_TABLE_FLAG) != 0;
+            let want_table = (hdr_flags & DM_STATUS_TABLE_FLAG) != 0;
             let (info, specs) = block::dm::GLOBAL_DM_REGISTRY
                 .lock()
-                .table_status(name, query_inactive)
+                .table_status(name, query_inactive, want_table)
                 .map_err(|_| SyscallError::ENOENT)?;
             let data_size = get_u32(&hdr, DM_OFF_DATA_SIZE) as usize;
             let data_start = (get_u32(&hdr, DM_OFF_DATA_START) as usize).max(DM_IOCTL_HDR_SIZE);
