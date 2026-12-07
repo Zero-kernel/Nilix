@@ -800,6 +800,7 @@ impl NttyDiscipline {
 
 struct PtyState {
     locked: bool,
+    hungup: bool,
     master_open_count: usize,
     slave_open_count: usize,
     slave_ever_opened: bool,
@@ -890,7 +891,7 @@ impl PtyPair {
                 rdhup: false,
             }
         } else {
-            let master_hup = st.master_open_count == 0;
+            let master_hup = st.master_open_count == 0 || st.hungup;
             PollStatus {
                 readable: st.discipline.slave_has_readable() || master_hup,
                 writable: !master_hup && st.discipline.slave_can_write(),
@@ -990,7 +991,7 @@ impl PtyPair {
         is_privileged: bool,
     ) -> Result<Option<ProcessId>, SyscallError> {
         let mut st = self.inner.lock();
-        if st.master_open_count == 0 {
+        if st.master_open_count == 0 || st.hungup {
             return Err(SyscallError::EIO);
         }
         match st.session_sid {
@@ -1016,7 +1017,7 @@ impl PtyPair {
     /// session leader with no controlling terminal and the PTY has no session.
     pub fn try_auto_attach_session(&self, sid: ProcessId, pgid: ProcessId) -> bool {
         let mut st = self.inner.lock();
-        if st.master_open_count == 0 {
+        if st.master_open_count == 0 || st.hungup {
             return false;
         }
         if st.session_sid.is_none() {
@@ -1173,7 +1174,7 @@ impl PtyPair {
                 let is_canon = st.discipline.is_canon();
                 let vmin = st.discipline.termios.c_cc[VMIN] as usize;
                 let vtime = st.discipline.termios.c_cc[VTIME] as u64;
-                let master_closed = st.master_open_count == 0;
+                let master_closed = st.master_open_count == 0 || st.hungup;
 
                 if is_canon {
                     if let Some((n, consumed_chunk)) = st.discipline.claim_slave_read(buf) {
@@ -1392,7 +1393,7 @@ impl PtyPair {
             let seq = self.slave_tx_seq.load(Ordering::SeqCst);
             let (consumed, master_closed) = {
                 let mut st = self.inner.lock();
-                if st.master_open_count == 0 {
+                if st.master_open_count == 0 || st.hungup {
                     (0, true)
                 } else {
                     (st.discipline.process_slave_output(data), false)
@@ -1600,6 +1601,7 @@ pub fn allocate_pty(owner_uid: u32, owner_gid: u32) -> Result<PtyEndpoint, Sysca
 
     let state = PtyState {
         locked: true,
+        hungup: false,
         master_open_count: 1,
         slave_open_count: 0,
         slave_ever_opened: false,
@@ -1657,7 +1659,7 @@ pub fn open_slave(index: u32, expected_generation: u64) -> Result<PtyEndpoint, S
 
     {
         let mut st = pair.inner.lock();
-        if st.master_open_count == 0 || st.locked {
+        if st.master_open_count == 0 || st.locked || st.hungup {
             return Err(SyscallError::EIO);
         }
         st.slave_open_count = st
@@ -1686,7 +1688,7 @@ pub fn open_slave_by_generation(
         if st.session_sid != Some(caller_sid) {
             return Err(SyscallError::ENXIO);
         }
-        if st.master_open_count == 0 {
+        if st.master_open_count == 0 || st.hungup {
             return Err(SyscallError::EIO);
         }
         st.slave_open_count = st
@@ -1849,6 +1851,63 @@ pub fn release_session_ctty(sid: ProcessId) {
             }
         }
     }
+}
+
+/// Simulate a hangup (`vhangup(2)`) on any PTY controlling terminal owned by `sid`.
+/// Marks the PTY slave hungup (subsequent slave reads return EOF, slave writes return
+/// `EIO`, and `poll`/`epoll` report `POLLHUP`), flushes queues, wakes waiters,
+/// detaches the controlling session, and sends `SIGHUP` + `SIGCONT` to the former
+/// foreground process group strictly outside PTY locks.
+pub fn vhangup_session_ctty(sid: ProcessId) -> bool {
+    if ACTIVE_PTY_SESSIONS.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let mut pairs: [Option<Arc<PtyPair>>; MAX_PTYS] = [NONE_PTY; MAX_PTYS];
+    let mut count = 0usize;
+    {
+        let reg = PTY_REGISTRY.lock();
+        for slot in reg.iter().flatten() {
+            if count < pairs.len() {
+                pairs[count] = Some(Arc::clone(slot));
+                count += 1;
+            }
+        }
+    }
+    let mut hung_any = false;
+    for slot in &mut pairs[..count] {
+        if let Some(pair) = slot.take() {
+            let gen = pair.generation;
+            let (was_owner, old_fg) = {
+                let mut st = pair.inner.lock();
+                if st.session_sid == Some(sid) {
+                    let fg = st.fg_pgid;
+                    st.hungup = true;
+                    st.session_sid = None;
+                    st.fg_pgid = 0;
+                    st.discipline.flush_input();
+                    st.discipline.flush_output();
+                    let _ = ACTIVE_PTY_SESSIONS.fetch_update(
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                        |v| Some(v.saturating_sub(1)),
+                    );
+                    (true, fg)
+                } else {
+                    (false, 0)
+                }
+            };
+            if was_owner {
+                hung_any = true;
+                pair.wake_all_endpoints();
+                crate::process::clear_session_ctty(sid, gen);
+                if old_fg != 0 {
+                    crate::tty::deliver_signal_to_pgid(old_fg, Signal::SIGHUP);
+                    crate::tty::deliver_signal_to_pgid(old_fg, Signal::SIGCONT);
+                }
+            }
+        }
+    }
+    hung_any
 }
 
 // ============================================================================
@@ -2135,5 +2194,49 @@ mod tests {
             ws_ypixel: 640,
         };
         assert_eq!(WinSize::from_bytes(&ws.to_bytes()), ws);
+    }
+
+    #[test]
+    fn pty_vhangup_revokes_slave_io_and_detaches_session() {
+        let master = allocate_pty(0, 0).expect("allocate pty");
+        let gen = master.generation();
+        let pair = get_pty_by_generation(gen).expect("pair");
+        pair.set_locked(false);
+        let slave = open_slave(master.index(), gen).expect("open slave");
+        assert_eq!(pair.attach_session(4242, 4242, false, false), Ok(None));
+
+        // Before vhangup, slave is writable and not hungup.
+        let st_before = pair.poll_status(false);
+        assert!(st_before.writable);
+        assert!(!st_before.hup);
+
+        // vhangup revokes the controlling PTY for session 4242.
+        assert!(vhangup_session_ctty(4242));
+        assert_eq!(pair.session_sid(), None);
+
+        // Slave now reports POLLHUP, read returns EOF (0), write returns EIO, and re-open fails EIO.
+        let st_after = pair.poll_status(false);
+        assert!(st_after.hup);
+        assert!(!st_after.writable);
+
+        let mut buf = [0u8; 16];
+        let mut committed = false;
+        assert_eq!(
+            slave.read_with_commit(&mut buf, true, &mut |_| {
+                committed = true;
+                Ok(())
+            }),
+            Ok(0)
+        );
+        assert!(!committed);
+        assert_eq!(slave.write(b"hi", true), Err(SyscallError::EIO));
+        assert_eq!(
+            open_slave(master.index(), gen).err(),
+            Some(SyscallError::EIO)
+        );
+
+        drop(slave);
+        drop(master);
+        drop(pair);
     }
 }

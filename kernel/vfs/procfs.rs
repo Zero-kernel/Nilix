@@ -313,6 +313,28 @@ impl FileSystem for ProcFs {
                 attached: true,
             }));
         }
+        if inode.as_any().is::<ProcSysFsDirInode>() {
+            let parent: Arc<dyn Inode> = try_new_procfs_arc(|charge| ProcSysDirInode {
+                fs_id: self.fs_id,
+                _heap_charge: Some(charge),
+            })?;
+            return Ok(Some(crate::traits::DirectoryParent {
+                inode: parent,
+                name: crate::types::try_dirent_name("fs")?,
+                attached: true,
+            }));
+        }
+        if inode.as_any().is::<ProcBinfmtMiscDirInode>() {
+            let parent: Arc<dyn Inode> = try_new_procfs_arc(|charge| ProcSysFsDirInode {
+                fs_id: self.fs_id,
+                _heap_charge: Some(charge),
+            })?;
+            return Ok(Some(crate::traits::DirectoryParent {
+                inode: parent,
+                name: crate::types::try_dirent_name("binfmt_misc")?,
+                attached: true,
+            }));
+        }
         Err(FsError::NotDir)
     }
     fn fs_id(&self) -> u64 {
@@ -381,12 +403,18 @@ impl FileSystem for ProcFs {
             return net_dir.lookup_child(name);
         }
 
-        // Resolve entries under /proc/sys and /proc/sys/kernel
+        // Resolve entries under /proc/sys, /proc/sys/kernel, /proc/sys/fs, /proc/sys/fs/binfmt_misc
         if let Some(sys_dir) = parent.as_any().downcast_ref::<ProcSysDirInode>() {
             return sys_dir.lookup_child(name);
         }
         if let Some(kernel_dir) = parent.as_any().downcast_ref::<ProcSysKernelDirInode>() {
             return kernel_dir.lookup_child(name);
+        }
+        if let Some(fs_dir) = parent.as_any().downcast_ref::<ProcSysFsDirInode>() {
+            return fs_dir.lookup_child(name);
+        }
+        if let Some(binfmt_dir) = parent.as_any().downcast_ref::<ProcBinfmtMiscDirInode>() {
+            return binfmt_dir.lookup_child(name);
         }
 
         Err(FsError::NotFound)
@@ -3765,6 +3793,10 @@ impl ProcSysDirInode {
                 fs_id: self.fs_id,
                 _heap_charge: Some(charge),
             })?),
+            "fs" => Ok(try_new_procfs_arc(|charge| ProcSysFsDirInode {
+                fs_id: self.fs_id,
+                _heap_charge: Some(charge),
+            })?),
             _ => Err(FsError::NotFound),
         }
     }
@@ -3814,17 +3846,25 @@ impl Inode for ProcSysDirInode {
     }
 
     fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
-        if offset == 0 {
-            return Ok(Some((
+        match offset {
+            0 => Ok(Some((
                 1,
                 DirEntry {
                     name: crate::types::try_dirent_name("kernel")?,
                     ino: 14,
                     file_type: FileType::Directory,
                 },
-            )));
+            ))),
+            1 => Ok(Some((
+                2,
+                DirEntry {
+                    name: crate::types::try_dirent_name("fs")?,
+                    ino: 16,
+                    file_type: FileType::Directory,
+                },
+            ))),
+            _ => Ok(None),
         }
-        Ok(None)
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -3847,6 +3887,16 @@ impl ProcSysKernelDirInode {
         match name {
             "core_pattern" => Ok(try_new_procfs_arc(|charge| ProcCorePatternInode {
                 fs_id: self.fs_id,
+                _heap_charge: Some(charge),
+            })?),
+            "kexec_loaded" => Ok(try_new_procfs_arc(|charge| ProcKexecLoadedInode {
+                fs_id: self.fs_id,
+                on_crash: false,
+                _heap_charge: Some(charge),
+            })?),
+            "kexec_crash_loaded" => Ok(try_new_procfs_arc(|charge| ProcKexecLoadedInode {
+                fs_id: self.fs_id,
+                on_crash: true,
                 _heap_charge: Some(charge),
             })?),
             _ => Err(FsError::NotFound),
@@ -3898,17 +3948,33 @@ impl Inode for ProcSysKernelDirInode {
     }
 
     fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
-        if offset == 0 {
-            return Ok(Some((
+        match offset {
+            0 => Ok(Some((
                 1,
                 DirEntry {
                     name: crate::types::try_dirent_name("core_pattern")?,
                     ino: 15,
                     file_type: FileType::Regular,
                 },
-            )));
+            ))),
+            1 => Ok(Some((
+                2,
+                DirEntry {
+                    name: crate::types::try_dirent_name("kexec_loaded")?,
+                    ino: 20,
+                    file_type: FileType::Regular,
+                },
+            ))),
+            2 => Ok(Some((
+                3,
+                DirEntry {
+                    name: crate::types::try_dirent_name("kexec_crash_loaded")?,
+                    ino: 21,
+                    file_type: FileType::Regular,
+                },
+            ))),
+            _ => Ok(None),
         }
-        Ok(None)
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -3994,6 +4060,540 @@ impl Inode for ProcCorePatternInode {
 
     fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
         kernel_core::coredump::write_core_pattern(data).map_err(|_| FsError::Invalid)?;
+        Ok(data.len())
+    }
+
+    fn truncate(&self, _length: u64) -> Result<(), FsError> {
+        Ok(())
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+fn current_is_root_sysctl_writer() -> bool {
+    kernel_core::process::current_pid()
+        .and_then(|pid| {
+            kernel_core::process::with_process_ref(pid, |p| {
+                let proc = p.lock();
+                proc.user_ns.is_root()
+                    && proc
+                        .try_credentials_read()
+                        .map(|c| c.euid == 0)
+                        .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn map_binfmt_err(err: kernel_core::syscall::SyscallError) -> FsError {
+    use kernel_core::syscall::SyscallError;
+    match err {
+        SyscallError::ENOENT => FsError::NotFound,
+        SyscallError::EEXIST => FsError::Exists,
+        SyscallError::ENOMEM => FsError::NoMem,
+        SyscallError::ENOSPC => FsError::NoSpace,
+        SyscallError::EPERM | SyscallError::EACCES => FsError::PermDenied,
+        _ => FsError::Invalid,
+    }
+}
+
+fn binfmt_entry_ino(name: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in name.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    0x0003_0000_0000_0000 | (h & 0x0000_ffff_ffff_ffff)
+}
+
+/// `/proc/sys/kernel/kexec_loaded` (ino 20) and `kexec_crash_loaded` (ino 21).
+struct ProcKexecLoadedInode {
+    fs_id: u64,
+    on_crash: bool,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl Inode for ProcKexecLoadedInode {
+    fn ino(&self) -> u64 {
+        if self.on_crash {
+            21
+        } else {
+            20
+        }
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino(),
+            mode: FileMode::regular(0o444),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 2,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() {
+            return Err(FsError::PermDenied);
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let content: &[u8] = if kernel_core::kexec::has_loaded_image(self.on_crash) {
+            b"1\n"
+        } else {
+            b"0\n"
+        };
+        let off = offset as usize;
+        if off >= content.len() {
+            return Ok(0);
+        }
+        let avail = &content[off..];
+        let n = avail.len().min(buf.len());
+        buf[..n].copy_from_slice(&avail[..n]);
+        Ok(n)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// `/proc/sys/fs` directory inode (inode 16).
+struct ProcSysFsDirInode {
+    fs_id: u64,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl ProcSysFsDirInode {
+    fn lookup_child(&self, name: &str) -> Result<Arc<dyn Inode>, FsError> {
+        match name {
+            "binfmt_misc" => Ok(try_new_procfs_arc(|charge| ProcBinfmtMiscDirInode {
+                fs_id: self.fs_id,
+                _heap_charge: Some(charge),
+            })?),
+            _ => Err(FsError::NotFound),
+        }
+    }
+}
+
+impl Inode for ProcSysFsDirInode {
+    fn ino(&self) -> u64 {
+        16
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: 16,
+            mode: FileMode::directory(0o555),
+            nlink: 2,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() {
+            return Err(FsError::IsDir);
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+
+    fn is_dir(&self) -> bool {
+        true
+    }
+
+    fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
+        if offset == 0 {
+            return Ok(Some((
+                1,
+                DirEntry {
+                    name: crate::types::try_dirent_name("binfmt_misc")?,
+                    ino: 17,
+                    file_type: FileType::Directory,
+                },
+            )));
+        }
+        Ok(None)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// `/proc/sys/fs/binfmt_misc` directory inode (inode 17).
+struct ProcBinfmtMiscDirInode {
+    fs_id: u64,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl ProcBinfmtMiscDirInode {
+    fn lookup_child(&self, name: &str) -> Result<Arc<dyn Inode>, FsError> {
+        match name {
+            "register" => Ok(try_new_procfs_arc(|charge| ProcBinfmtRegisterInode {
+                fs_id: self.fs_id,
+                _heap_charge: Some(charge),
+            })?),
+            "status" => Ok(try_new_procfs_arc(|charge| ProcBinfmtStatusInode {
+                fs_id: self.fs_id,
+                _heap_charge: Some(charge),
+            })?),
+            other => {
+                if !kernel_core::binfmt_misc::entry_exists(other) {
+                    return Err(FsError::NotFound);
+                }
+                let entry_name = crate::types::try_dirent_name(other)?;
+                Ok(try_new_procfs_arc(|charge| ProcBinfmtEntryInode {
+                    fs_id: self.fs_id,
+                    name: entry_name,
+                    _heap_charge: Some(charge),
+                })?)
+            }
+        }
+    }
+}
+
+impl Inode for ProcBinfmtMiscDirInode {
+    fn ino(&self) -> u64 {
+        17
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: 17,
+            mode: FileMode::directory(0o555),
+            nlink: 2,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() {
+            return Err(FsError::IsDir);
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+
+    fn is_dir(&self) -> bool {
+        true
+    }
+
+    fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
+        match offset {
+            0 => Ok(Some((
+                1,
+                DirEntry {
+                    name: crate::types::try_dirent_name("register")?,
+                    ino: 18,
+                    file_type: FileType::Regular,
+                },
+            ))),
+            1 => Ok(Some((
+                2,
+                DirEntry {
+                    name: crate::types::try_dirent_name("status")?,
+                    ino: 19,
+                    file_type: FileType::Regular,
+                },
+            ))),
+            idx => {
+                let names = kernel_core::binfmt_misc::list_entry_names().map_err(map_binfmt_err)?;
+                let entry_idx = idx - 2;
+                let Some(entry_name) = names.get(entry_idx) else {
+                    return Ok(None);
+                };
+                Ok(Some((
+                    idx + 1,
+                    DirEntry {
+                        name: crate::types::try_dirent_name(entry_name)?,
+                        ino: binfmt_entry_ino(entry_name),
+                        file_type: FileType::Regular,
+                    },
+                )))
+            }
+        }
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// `/proc/sys/fs/binfmt_misc/register` (inode 18, write-only).
+struct ProcBinfmtRegisterInode {
+    fs_id: u64,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl Inode for ProcBinfmtRegisterInode {
+    fn ino(&self) -> u64 {
+        18
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: 18,
+            mode: FileMode::regular(0o200),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_readable() || (flags.is_writable() && !current_is_root_sysctl_writer()) {
+            return Err(FsError::PermDenied);
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+
+    fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        kernel_core::binfmt_misc::register_entry(data).map_err(map_binfmt_err)?;
+        Ok(data.len())
+    }
+
+    fn truncate(&self, _length: u64) -> Result<(), FsError> {
+        Ok(())
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// `/proc/sys/fs/binfmt_misc/status` (inode 19).
+struct ProcBinfmtStatusInode {
+    fs_id: u64,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl Inode for ProcBinfmtStatusInode {
+    fn ino(&self) -> u64 {
+        19
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: 19,
+            mode: FileMode::regular(0o644),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() && !current_is_root_sysctl_writer() {
+            return Err(FsError::PermDenied);
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let content = kernel_core::binfmt_misc::status_text().as_bytes();
+        let off = offset as usize;
+        if off >= content.len() {
+            return Ok(0);
+        }
+        let avail = &content[off..];
+        let n = avail.len().min(buf.len());
+        buf[..n].copy_from_slice(&avail[..n]);
+        Ok(n)
+    }
+
+    fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        kernel_core::binfmt_misc::write_global_status(data).map_err(map_binfmt_err)?;
+        Ok(data.len())
+    }
+
+    fn truncate(&self, _length: u64) -> Result<(), FsError> {
+        Ok(())
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// `/proc/sys/fs/binfmt_misc/<name>` per-entry status & removal inode.
+struct ProcBinfmtEntryInode {
+    fs_id: u64,
+    name: String,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl Inode for ProcBinfmtEntryInode {
+    fn ino(&self) -> u64 {
+        binfmt_entry_ino(&self.name)
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino(),
+            mode: FileMode::regular(0o644),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() && !current_is_root_sysctl_writer() {
+            return Err(FsError::PermDenied);
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let Some(text) =
+            kernel_core::binfmt_misc::format_entry(&self.name).map_err(map_binfmt_err)?
+        else {
+            return Err(FsError::NotFound);
+        };
+        let bytes = text.as_bytes();
+        let off = offset as usize;
+        if off >= bytes.len() {
+            return Ok(0);
+        }
+        let avail = &bytes[off..];
+        let n = avail.len().min(buf.len());
+        buf[..n].copy_from_slice(&avail[..n]);
+        Ok(n)
+    }
+
+    fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        kernel_core::binfmt_misc::write_entry_status(&self.name, data).map_err(map_binfmt_err)?;
         Ok(data.len())
     }
 
@@ -6709,5 +7309,73 @@ mod thread_listing_tests {
             assert_eq!(fd_st.ino, expected_ino);
             assert_eq!(fd_st.mode, 0o100444);
         }
+    }
+
+    #[test]
+    fn proc_sys_binfmt_misc_and_kexec_loaded_roundtrip() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let proc_fs: Arc<dyn FileSystem> = ProcFs::try_new().expect("procfs fixture");
+        let root = proc_fs.root_inode();
+
+        // /proc/sys/kernel/kexec_loaded and kexec_crash_loaded reflect staged kexec state.
+        let sys_dir = proc_fs.lookup(&root, "sys").expect("lookup /proc/sys");
+        let kernel_dir = proc_fs
+            .lookup(&sys_dir, "kernel")
+            .expect("lookup /proc/sys/kernel");
+        let kexec_loaded = proc_fs
+            .lookup(&kernel_dir, "kexec_loaded")
+            .expect("lookup kexec_loaded");
+        let kexec_crash = proc_fs
+            .lookup(&kernel_dir, "kexec_crash_loaded")
+            .expect("lookup kexec_crash_loaded");
+
+        kernel_core::kexec::unload_image(false);
+        kernel_core::kexec::unload_image(true);
+        let mut buf = [0u8; 64];
+        let n = kexec_loaded
+            .read_at(0, &mut buf)
+            .expect("read kexec_loaded");
+        assert_eq!(&buf[..n], b"0\n");
+        let n = kexec_crash
+            .read_at(0, &mut buf)
+            .expect("read kexec_crash_loaded");
+        assert_eq!(&buf[..n], b"0\n");
+
+        // /proc/sys/fs/binfmt_misc/{register,status,<name>}
+        let fs_dir = proc_fs.lookup(&sys_dir, "fs").expect("lookup /proc/sys/fs");
+        let binfmt_dir = proc_fs
+            .lookup(&fs_dir, "binfmt_misc")
+            .expect("lookup /proc/sys/fs/binfmt_misc");
+        let status = proc_fs
+            .lookup(&binfmt_dir, "status")
+            .expect("lookup status");
+        let register = proc_fs
+            .lookup(&binfmt_dir, "register")
+            .expect("lookup register");
+
+        // Flush any prior entries, register a magic handler, verify lookup + read + remove.
+        status.write_at(0, b"-1\n").expect("flush binfmt_misc");
+        status.write_at(0, b"1\n").expect("enable binfmt_misc");
+        let n = status.read_at(0, &mut buf).expect("read status");
+        assert_eq!(&buf[..n], b"enabled\n");
+
+        let spec = b":procfs_demo:M:0:\\x7fDEMO::/usr/bin/demo:P\n";
+        register.write_at(0, spec).expect("register handler");
+        let entry = proc_fs
+            .lookup(&binfmt_dir, "procfs_demo")
+            .expect("lookup registered entry");
+        let mut out = [0u8; 256];
+        let n = entry.read_at(0, &mut out).expect("read entry");
+        let text = core::str::from_utf8(&out[..n]).expect("utf8");
+        assert!(text.contains("enabled\n"));
+        assert!(text.contains("interpreter /usr/bin/demo\n"));
+        assert!(text.contains("flags: P\n"));
+
+        // Remove entry and verify NotFound.
+        entry.write_at(0, b"-1\n").expect("remove entry");
+        assert!(matches!(
+            proc_fs.lookup(&binfmt_dir, "procfs_demo"),
+            Err(FsError::NotFound)
+        ));
     }
 }
