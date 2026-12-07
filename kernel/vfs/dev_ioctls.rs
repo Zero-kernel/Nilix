@@ -124,24 +124,24 @@ fn encode_fb_var_screeninfo(fb: &drivers::framebuffer::FramebufferSnapshot) -> [
     put_u32(&mut out, 12, fb.height);
     // bits_per_pixel at offset 24
     put_u32(&mut out, 24, fb.bpp);
-    // red (offset 36), green (48), blue (60), transp (72): each { offset, length, msb_right }
+    // red (offset 32), green (44), blue (56), transp (68): each { offset, length, msb_right }
     let (r_off, g_off, b_off) = match fb.pixel_format {
         drivers::framebuffer::PixelFormat::Rgb => (0u32, 8u32, 16u32),
         _ => (16u32, 8u32, 0u32),
     };
-    put_u32(&mut out, 36, r_off);
-    put_u32(&mut out, 40, 8);
-    put_u32(&mut out, 48, g_off);
-    put_u32(&mut out, 52, 8);
-    put_u32(&mut out, 60, b_off);
-    put_u32(&mut out, 64, 8);
-    put_u32(&mut out, 72, 24);
-    put_u32(&mut out, 76, 8);
+    put_u32(&mut out, 32, r_off);
+    put_u32(&mut out, 36, 8);
+    put_u32(&mut out, 44, g_off);
+    put_u32(&mut out, 48, 8);
+    put_u32(&mut out, 56, b_off);
+    put_u32(&mut out, 60, 8);
+    put_u32(&mut out, 68, 24);
+    put_u32(&mut out, 72, 8);
     out
 }
 
-fn encode_fb_fix_screeninfo(fb: &drivers::framebuffer::FramebufferSnapshot) -> [u8; 68] {
-    let mut out = [0u8; 68];
+fn encode_fb_fix_screeninfo(fb: &drivers::framebuffer::FramebufferSnapshot) -> [u8; 80] {
+    let mut out = [0u8; 80];
     // id[16] = "nilix-gopfb"
     let id = b"nilix-gopfb";
     out[0..id.len()].copy_from_slice(id);

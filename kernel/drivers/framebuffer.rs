@@ -894,9 +894,32 @@ pub fn write_fb_bytes(offset: usize, data: &[u8]) -> usize {
     }
     let n = data.len().min(writer.fb_size - offset);
     let base = writer.fb_base as *mut u8;
-    for (i, &b) in data.iter().take(n).enumerate() {
+    let mut i = 0usize;
+    // Fast path: 8-byte volatile stores once destination pointer is 8-byte aligned.
+    while i < n && ((base as usize + offset + i) & 7) != 0 {
         // SAFETY: `offset + i < writer.fb_size` is bounds-checked against validated GOP aperture.
-        unsafe { ptr::write_volatile(base.add(offset + i), b) };
+        unsafe { ptr::write_volatile(base.add(offset + i), data[i]) };
+        i += 1;
+    }
+    while i + 8 <= n {
+        let word = u64::from_ne_bytes([
+            data[i],
+            data[i + 1],
+            data[i + 2],
+            data[i + 3],
+            data[i + 4],
+            data[i + 5],
+            data[i + 6],
+            data[i + 7],
+        ]);
+        // SAFETY: `base.add(offset + i)` is 8-byte aligned and `offset + i + 8 <= writer.fb_size`.
+        unsafe { ptr::write_volatile(base.add(offset + i) as *mut u64, word) };
+        i += 8;
+    }
+    while i < n {
+        // SAFETY: `offset + i < writer.fb_size` is bounds-checked against validated GOP aperture.
+        unsafe { ptr::write_volatile(base.add(offset + i), data[i]) };
+        i += 1;
     }
     n
 }
