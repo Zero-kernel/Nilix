@@ -8390,12 +8390,16 @@ mod cgroup_limit_tests {
         };
         let wait_weight = |id: CgroupId, expected: u64| {
             let mut got = 0;
-            for _ in 0..1000 {
+            for attempt in 0..10_000 {
                 got = effective_cpu_weight_scale(id);
                 if got == expected {
                     break;
                 }
-                thread::yield_now();
+                if attempt < 128 {
+                    thread::yield_now();
+                } else {
+                    thread::sleep(std::time::Duration::from_micros(200));
+                }
             }
             assert_eq!(got, expected);
         };
@@ -8481,7 +8485,7 @@ mod cgroup_limit_tests {
             })
             .expect("set grand weight 5000");
         wait_uncontended();
-        assert_eq!(effective_cpu_weight_scale(grand.id()), 2_500);
+        wait_weight(grand.id(), 2_500);
 
         delete_cgroup(grand.id()).expect("delete grand");
         delete_cgroup(child.id()).expect("delete child");

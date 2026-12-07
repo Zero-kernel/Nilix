@@ -1155,51 +1155,202 @@ pub(super) fn sys_delete_module(name_user: *const u8, flags: u32) -> SyscallResu
     })
 }
 
-/// kexec_load(246) - load a new kernel for kexec reboot.
+/// kexec_load(246) - load or unload a new kernel for kexec reboot.
 pub(super) fn sys_kexec_load(
-    _entry: usize,
+    entry: usize,
     nr_segments: usize,
     segments: *const u8,
-    _flags: usize,
+    flags: usize,
 ) -> SyscallResult {
-    const KEXEC_SEGMENT_MAX: usize = 16;
+    use crate::kexec::{self, KexecSegment, StagedKexecImage, StagedSegment, KEXEC_SEGMENT_MAX};
+
     if !current_has_root_cap(CAP_SYS_BOOT)? {
         return Err(SyscallError::EPERM);
     }
+    let (on_crash, preserve_context) = kexec::validate_kexec_load_flags(flags)?;
     if nr_segments > KEXEC_SEGMENT_MAX {
         return Err(SyscallError::EINVAL);
     }
-    if nr_segments > 0 && segments.is_null() {
+    if nr_segments == 0 {
+        kexec::unload_image(on_crash);
+        return Ok(0);
+    }
+    if segments.is_null() {
         return Err(SyscallError::EFAULT);
     }
-    Err(SyscallError::EOPNOTSUPP)
+
+    let desc_bytes = nr_segments
+        .checked_mul(core::mem::size_of::<KexecSegment>())
+        .ok_or(SyscallError::EINVAL)?;
+    let mut raw_descs = Vec::new();
+    raw_descs
+        .try_reserve_exact(desc_bytes)
+        .map_err(|_| SyscallError::ENOMEM)?;
+    raw_descs.resize(desc_bytes, 0);
+    copy_from_user(&mut raw_descs, segments)?;
+
+    let mut seg_descs = Vec::new();
+    seg_descs
+        .try_reserve_exact(nr_segments)
+        .map_err(|_| SyscallError::ENOMEM)?;
+    for chunk in raw_descs.chunks_exact(core::mem::size_of::<KexecSegment>()) {
+        let buf = usize::from_ne_bytes(chunk[0..8].try_into().unwrap());
+        let bufsz = usize::from_ne_bytes(chunk[8..16].try_into().unwrap());
+        let mem = usize::from_ne_bytes(chunk[16..24].try_into().unwrap());
+        let memsz = usize::from_ne_bytes(chunk[24..32].try_into().unwrap());
+        seg_descs.push(KexecSegment {
+            buf,
+            bufsz,
+            mem,
+            memsz,
+        });
+    }
+    kexec::validate_segments(&seg_descs)?;
+
+    let mut staged = Vec::new();
+    staged
+        .try_reserve_exact(nr_segments)
+        .map_err(|_| SyscallError::ENOMEM)?;
+    for desc in seg_descs {
+        let mut data = Vec::new();
+        if desc.bufsz > 0 {
+            data.try_reserve_exact(desc.bufsz)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            data.resize(desc.bufsz, 0);
+            copy_from_user(&mut data, desc.buf as *const u8)?;
+        }
+        staged.push(StagedSegment {
+            mem: desc.mem,
+            memsz: desc.memsz,
+            data,
+        });
+    }
+
+    kexec::install_image(StagedKexecImage {
+        entry,
+        on_crash,
+        preserve_context,
+        segments: staged,
+        cmdline: alloc::string::String::new(),
+        initrd_bytes: 0,
+    });
+    Ok(0)
 }
 
-/// kexec_file_load(320) - load a new kernel image by file descriptor.
+/// kexec_file_load(320) - load or unload a new kernel image by file descriptor.
 pub(super) fn sys_kexec_file_load(
     kernel_fd: i32,
-    _initrd_fd: i32,
+    initrd_fd: i32,
     cmdline_len: usize,
     cmdline: *const u8,
     flags: usize,
 ) -> SyscallResult {
-    const KEXEC_FILE_VALID: usize = 0x1 | 0x2 | 0x4;
+    use crate::kexec::{
+        self, StagedKexecImage, StagedSegment, KEXEC_FILE_NO_INITRAMFS, KEXEC_FILE_ON_CRASH,
+        KEXEC_FILE_UNLOAD, KEXEC_FILE_VALID_FLAGS, KEXEC_MAX_CMDLINE_LEN, KEXEC_MAX_IMAGE_BYTES,
+    };
+
     if !current_has_root_cap(CAP_SYS_BOOT)? {
         return Err(SyscallError::EPERM);
     }
-    if (flags & !KEXEC_FILE_VALID) != 0 {
+    if (flags & !KEXEC_FILE_VALID_FLAGS) != 0 {
         return Err(SyscallError::EINVAL);
     }
+    let on_crash = (flags & KEXEC_FILE_ON_CRASH) != 0;
+    if (flags & KEXEC_FILE_UNLOAD) != 0 {
+        kexec::unload_image(on_crash);
+        return Ok(0);
+    }
+
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let fd_exists = crate::process::with_process_ref(pid, |p| p.lock().get_fd(kernel_fd).is_some())
-        .ok_or(SyscallError::ESRCH)?;
-    if !fd_exists {
+    let has_initrd = (flags & KEXEC_FILE_NO_INITRAMFS) == 0 && initrd_fd >= 0;
+    let (kfd_ok, ifd_ok) = crate::process::with_process_ref(pid, |p| {
+        let proc = p.lock();
+        let res = (
+            proc.get_fd(kernel_fd).is_some(),
+            !has_initrd || proc.get_fd(initrd_fd).is_some(),
+        );
+        res
+    })
+    .ok_or(SyscallError::ESRCH)?;
+    if !kfd_ok || !ifd_ok {
         return Err(SyscallError::EBADF);
     }
-    if cmdline_len > 0 && cmdline.is_null() {
-        return Err(SyscallError::EFAULT);
+    if cmdline_len > KEXEC_MAX_CMDLINE_LEN {
+        return Err(SyscallError::EINVAL);
     }
-    Err(SyscallError::EOPNOTSUPP)
+    let cmdline_str = if cmdline_len > 0 {
+        if cmdline.is_null() {
+            return Err(SyscallError::EFAULT);
+        }
+        let mut raw = Vec::new();
+        raw.try_reserve_exact(cmdline_len)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        raw.resize(cmdline_len, 0);
+        copy_from_user(&mut raw, cmdline)?;
+        if raw.last() != Some(&0) {
+            return Err(SyscallError::EINVAL);
+        }
+        let trimmed = &raw[..raw.len().saturating_sub(1)];
+        let s = core::str::from_utf8(trimmed).map_err(|_| SyscallError::EINVAL)?;
+        let mut out = alloc::string::String::new();
+        out.try_reserve(s.len()).map_err(|_| SyscallError::ENOMEM)?;
+        out.push_str(s);
+        out
+    } else {
+        alloc::string::String::new()
+    };
+
+    let pread_fn = super::get_vfs_pread_callback().ok_or(SyscallError::ENOSYS)?;
+    let read_fd_bounded = |fd: i32, max_bytes: usize| -> Result<Vec<u8>, SyscallError> {
+        let mut out = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut offset = 0u64;
+        loop {
+            let n = pread_fn(fd, &mut chunk, offset)?;
+            if n == 0 {
+                break;
+            }
+            let new_len = out.len().checked_add(n).ok_or(SyscallError::ENOMEM)?;
+            if new_len > max_bytes {
+                return Err(SyscallError::ENOMEM);
+            }
+            out.try_reserve(n).map_err(|_| SyscallError::ENOMEM)?;
+            out.extend_from_slice(&chunk[..n]);
+            offset = offset.saturating_add(n as u64);
+        }
+        Ok(out)
+    };
+
+    let kernel_bytes = read_fd_bounded(kernel_fd, KEXEC_MAX_IMAGE_BYTES)?;
+    let entry = kexec::validate_elf64_kernel_header(&kernel_bytes)?;
+    let initrd_bytes = if has_initrd {
+        let remaining = KEXEC_MAX_IMAGE_BYTES.saturating_sub(kernel_bytes.len());
+        read_fd_bounded(initrd_fd, remaining)?.len()
+    } else {
+        0
+    };
+
+    let memsz = (kernel_bytes.len().saturating_add(0xfff)) & !0xfff;
+    let mut staged = Vec::new();
+    staged
+        .try_reserve_exact(1)
+        .map_err(|_| SyscallError::ENOMEM)?;
+    staged.push(StagedSegment {
+        mem: entry & !0xfff,
+        memsz: memsz.max(0x1000),
+        data: kernel_bytes,
+    });
+
+    kexec::install_image(StagedKexecImage {
+        entry,
+        on_crash,
+        preserve_context: false,
+        segments: staged,
+        cmdline: cmdline_str,
+        initrd_bytes,
+    });
+    Ok(0)
 }
 
 /// quotactl(179) - manipulate disk quotas (`ENOSYS` when `CONFIG_QUOTA` is disabled).

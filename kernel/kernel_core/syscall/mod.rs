@@ -586,7 +586,6 @@ const TIER0_TAG: [u8; TIER0_TABLE_LEN] = {
     t[154] = 21; // modify_ldt(0|2)
                  // Tag 22..41: pure-argument validation rejects (non-EPERM/EACCES)
     t[151] = 22;
-    t[153] = 49; // vhangup (root + CAP_SYS_TTY_CONFIG -> EOPNOTSUPP)
     t[172] = 23;
     t[173] = 24;
     t[179] = 25;
@@ -813,13 +812,11 @@ pub fn try_dispatch_tier0_leaf(
         48 if (arg3 as u32) != 0 => SyscallError::EINVAL.as_i64(),
         48 if !(100..=105).contains(&(arg0 as u32)) => SyscallError::EOPNOTSUPP.as_i64(),
         48 if (arg2 as usize) < 32 => SyscallError::EINVAL.as_i64(),
-        49 if slot.is_root_user_ns() && (slot.caps().0 & (1u64 << 26)) != 0 => {
-            SyscallError::EOPNOTSUPP.as_i64()
-        }
         50 if slot.is_root_user_ns() && (slot.caps().0 & (1u64 << 22)) != 0 => {
             if ((arg4 as usize) & !0x7) != 0 {
                 SyscallError::EINVAL.as_i64()
-            } else if (arg0 as i32) < 0 {
+            } else if ((arg4 as usize) & crate::kexec::KEXEC_FILE_UNLOAD) == 0 && (arg0 as i32) < 0
+            {
                 SyscallError::EBADF.as_i64()
             } else {
                 return None;
@@ -5557,7 +5554,8 @@ fn try_dispatch_tier1_leaf(
                 Err(SyscallError::EPERM)
             } else if ((arg4 as usize) & !0x7) != 0 {
                 Err(SyscallError::EINVAL)
-            } else if (arg0 as i32) < 0 {
+            } else if ((arg4 as usize) & crate::kexec::KEXEC_FILE_UNLOAD) == 0 && (arg0 as i32) < 0
+            {
                 Err(SyscallError::EBADF)
             } else {
                 sys_kexec_file_load(

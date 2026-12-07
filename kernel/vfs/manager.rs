@@ -1035,6 +1035,31 @@ pub fn register_syscall_callbacks() {
         },
         cgroup_id_from_fd: |fd| VFS.cgroup_id_from_fd(fd).map_err(fs_error_to_syscall),
     });
+    kernel_core::acct::register_vfs_acct_callbacks(kernel_core::acct::VfsAcctCallbacks {
+        open_existing_regular: |path| {
+            let flags = OpenFlags(OpenFlags::O_WRONLY | OpenFlags::O_APPEND);
+            let fd = VFS.open(path, flags, 0).map_err(fs_error_to_syscall)?;
+            let handle = fd
+                .as_any()
+                .downcast_ref::<crate::traits::FileHandle>()
+                .ok_or(SyscallError::EACCES)?;
+            let st = handle.inode().stat().map_err(fs_error_to_syscall)?;
+            if st.mode.is_dir() {
+                return Err(SyscallError::EISDIR);
+            }
+            if !st.mode.is_file() {
+                return Err(SyscallError::EACCES);
+            }
+            Ok(fd)
+        },
+        append: |fd, buf| {
+            let handle = fd
+                .as_any()
+                .downcast_ref::<crate::traits::FileHandle>()
+                .ok_or(SyscallError::EBADF)?;
+            handle.write(buf).map_err(fs_error_to_syscall)
+        },
+    });
     kernel_core::swap::register_vfs_swap_callbacks(kernel_core::swap::VfsSwapCallbacks {
         open: |path| {
             let flags = OpenFlags(OpenFlags::O_RDWR);

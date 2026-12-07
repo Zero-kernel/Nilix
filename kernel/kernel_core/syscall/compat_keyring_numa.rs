@@ -288,12 +288,22 @@ pub(super) fn sys_sysfs(option: i32, arg1: usize, arg2: usize) -> SyscallResult 
     }
 }
 
-/// vhangup(153) - simulate hangup on controlling terminal (fail closed until TTY revoke wired).
+/// vhangup(153) - simulate hangup on the caller's controlling terminal.
 pub(super) fn sys_vhangup() -> SyscallResult {
     if !current_has_root_cap(CAP_SYS_TTY_CONFIG)? {
         return Err(SyscallError::EPERM);
     }
-    Err(SyscallError::EOPNOTSUPP)
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let sid = crate::process::with_process_ref(pid, |p| p.lock().thread_group.sid())
+        .ok_or(SyscallError::ESRCH)?;
+    let _ = crate::pty::vhangup_session_ctty(sid);
+    if let Some(old_fg) = crate::process::console_tty_release_session(sid) {
+        if old_fg != 0 {
+            crate::tty::deliver_signal_to_pgid(old_fg, crate::signal::Signal::SIGHUP);
+            crate::tty::deliver_signal_to_pgid(old_fg, crate::signal::Signal::SIGCONT);
+        }
+    }
+    Ok(0)
 }
 
 /// adjtimex(159) - read or tune kernel clock parameters (`struct timex`, 208B).
@@ -348,9 +358,13 @@ pub(super) fn sys_acct(filename: *const u8) -> SyscallResult {
         return Err(SyscallError::EPERM);
     }
     if filename.is_null() {
+        crate::acct::disable_acct();
         return Ok(0);
     }
-    with_user_path_str(filename, |_| Err(SyscallError::EOPNOTSUPP))
+    with_user_path_str(filename, |p| {
+        crate::acct::enable_acct(p)?;
+        Ok(0)
+    })
 }
 
 /// swapon(167) - start swapping to file/device.

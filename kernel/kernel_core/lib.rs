@@ -64,6 +64,8 @@ pub use drivers::vga_buffer;
 #[macro_use]
 pub mod syscall_macros;
 
+pub mod acct;
+pub mod binfmt_misc;
 pub mod cgroup;
 pub mod cgroup_namespace;
 pub mod coredump;
@@ -85,6 +87,7 @@ pub mod fs_notify;
 pub mod fuse_channel;
 pub mod ipc_namespace;
 pub mod ipc_sysv;
+pub mod kexec;
 pub mod kstack_flush;
 #[cfg(feature = "mitigation_probe")]
 mod mitigation_probe;

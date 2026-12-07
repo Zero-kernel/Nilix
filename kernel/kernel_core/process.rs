@@ -21319,6 +21319,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         let mut handoff_fds = AdmittedMap::new(HeapClass::CoreProcess);
         let exit_fds: ExtractedExitFds;
         let vfork_parent: Option<ProcessId>;
+        let acct_exit_info: Option<crate::acct::AcctExitInfo>;
         let detached_tracer: Option<(
             ProcessId,
             u64,
@@ -21475,6 +21476,41 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                     proc.core_dumped = grp_dumped;
                 }
             }
+            acct_exit_info = if crate::acct::is_active() {
+                let mut comm = [0u8; 16];
+                let name_bytes = proc.name.as_bytes();
+                let copy_len = name_bytes.len().min(15);
+                comm[..copy_len].copy_from_slice(&name_bytes[..copy_len]);
+                let mut ac_flag = 0u8;
+                if lsm_euid == 0 {
+                    ac_flag |= crate::acct::ASU;
+                }
+                if proc.core_dumped {
+                    ac_flag |= crate::acct::ACORE;
+                }
+                if proc.term_sig != 0 {
+                    ac_flag |= crate::acct::AXSIG;
+                }
+                let wait_status = if proc.term_sig != 0 {
+                    (proc.term_sig as i32) | if proc.core_dumped { 0x80 } else { 0 }
+                } else {
+                    (exit_code & 0xff) << 8
+                };
+                Some(crate::acct::AcctExitInfo {
+                    pid: proc.tgid,
+                    ppid: proc.ppid,
+                    uid: lsm_uid,
+                    gid: lsm_gid,
+                    exit_code: wait_status,
+                    flags: ac_flag,
+                    start_time_ns: proc.created_at.saturating_mul(1_000_000),
+                    user_time_ns: proc.cpu_time.saturating_mul(1_000_000),
+                    sys_time_ns: 0,
+                    comm,
+                })
+            } else {
+                None
+            };
             detached_tracer = tracer_handoff_meta.map(|(tpid, tgen)| {
                 (
                     tpid,
@@ -21703,6 +21739,9 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             if tgid == own_group.sid() {
                 console_tty_release_session(tgid);
                 crate::pty::release_session_ctty(tgid);
+            }
+            if let Some(info) = acct_exit_info.as_ref() {
+                crate::acct::record_process_exit(info);
             }
             if tgid == pid {
                 handle_namespace_init_death(pid, &pid_ns_chain);

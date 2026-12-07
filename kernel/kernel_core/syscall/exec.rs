@@ -1945,6 +1945,16 @@ pub(super) fn reconstruct_argv(
     script_path: &[u8],
     orig: &[Vec<u8>],
 ) -> Result<Vec<Vec<u8>>, SyscallError> {
+    reconstruct_argv_with_preserve(interp, optarg, script_path, orig, false)
+}
+
+pub(super) fn reconstruct_argv_with_preserve(
+    interp: &[u8],
+    optarg: Option<&[u8]>,
+    script_path: &[u8],
+    orig: &[Vec<u8>],
+    preserve_argv0: bool,
+) -> Result<Vec<Vec<u8>>, SyscallError> {
     fn push_entry(out: &mut Vec<Vec<u8>>, total: &mut usize, e: &[u8]) -> Result<(), SyscallError> {
         if e.len() > MAX_ARG_STRLEN {
             return Err(SyscallError::E2BIG); // Codex Fix B: per-string cap
@@ -1973,7 +1983,8 @@ pub(super) fn reconstruct_argv(
         push_entry(&mut out, &mut total, a)?;
     }
     push_entry(&mut out, &mut total, script_path)?;
-    for e in orig.iter().skip(1) {
+    let skip_count = if preserve_argv0 { 0 } else { 1 };
+    for e in orig.iter().skip(skip_count) {
         push_entry(&mut out, &mut total, e)?;
     }
     Ok(out)
@@ -2280,8 +2291,55 @@ pub(super) fn sys_execveat(
         file_handle: first_file_handle,
     } = exec_read_file_at(dirfd, &orig_path, follow, empty_path)?;
     let (elf_bytes, cur_argv, leaf_canonical_path, leaf_file_handle) = {
+        let binfmt_path = if orig_path.is_empty() {
+            first_canonical.as_deref().unwrap_or("")
+        } else {
+            orig_path.as_str()
+        };
+        let binfmt_hit = if crate::binfmt_misc::has_active_entries() {
+            crate::binfmt_misc::match_binary(
+                binfmt_path,
+                first_image.prefix_slice(crate::binfmt_misc::BINFMT_MISC_PREFIX_WINDOW),
+            )
+        } else {
+            None
+        };
         let first_prefix = first_image.prefix_slice(MAX_SHEBANG_LINE);
-        if first_prefix.starts_with(b"\x7FELF") || !first_prefix.starts_with(b"#!") {
+        if let Some(matched) = binfmt_hit {
+            if orig_path.is_empty() && dirfd_cloexec {
+                return Err(SyscallError::ENOENT);
+            }
+            if matched.interpreter.is_empty() || matched.interpreter.len() > MAX_EXEC_PATH_LEN {
+                return Err(SyscallError::EINVAL);
+            }
+            let script_arg_bytes: Vec<u8> = if orig_path.is_empty() {
+                let mut s = alloc::string::String::new();
+                s.try_reserve(24).map_err(|_| SyscallError::ENOMEM)?;
+                let _ = core::fmt::write(&mut s, format_args!("/dev/fd/{}", dirfd));
+                s.into_bytes()
+            } else if is_dirfd_relative {
+                let canon = first_canonical
+                    .filter(|p| !p.is_empty())
+                    .ok_or(SyscallError::ENOENT)?;
+                canon.into_bytes()
+            } else {
+                let mut v = Vec::new();
+                v.try_reserve(orig_path.len())
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                v.extend_from_slice(orig_path.as_bytes());
+                v
+            };
+            drop(first_image);
+            drop(first_file_handle);
+            let next_argv = reconstruct_argv_with_preserve(
+                matched.interpreter.as_bytes(),
+                None,
+                &script_arg_bytes,
+                &argv_vec,
+                matched.preserve_argv0,
+            )?;
+            resolve_exec_chain_at_depth(matched.interpreter, next_argv, 1, exec_read_file)?
+        } else if first_prefix.starts_with(b"\x7FELF") || !first_prefix.starts_with(b"#!") {
             (first_image, argv_vec, first_canonical, first_file_handle)
         } else {
             // Linux execveat(2): executing a `#!` script via AT_EMPTY_PATH on an
@@ -2387,6 +2445,30 @@ fn resolve_exec_chain_at_depth<F: FnMut(&str) -> Result<ExecReadResult, SyscallE
             canonical_path,
             file_handle,
         } = read(&cur_path)?;
+        if crate::binfmt_misc::has_active_entries() {
+            let match_path = canonical_path.as_deref().unwrap_or(cur_path.as_str());
+            if let Some(matched) = crate::binfmt_misc::match_binary(
+                match_path,
+                bytes.prefix_slice(crate::binfmt_misc::BINFMT_MISC_PREFIX_WINDOW),
+            ) {
+                depth += 1;
+                if depth > MAX_SHEBANG_DEPTH {
+                    return Err(SyscallError::ELOOP);
+                }
+                if matched.interpreter.is_empty() || matched.interpreter.len() > MAX_EXEC_PATH_LEN {
+                    return Err(SyscallError::EINVAL);
+                }
+                cur_argv = reconstruct_argv_with_preserve(
+                    matched.interpreter.as_bytes(),
+                    None,
+                    cur_path.as_bytes(),
+                    &cur_argv,
+                    matched.preserve_argv0,
+                )?;
+                cur_path = matched.interpreter;
+                continue;
+            }
+        }
         let prefix = bytes.prefix_slice(MAX_SHEBANG_LINE);
         if prefix.starts_with(b"\x7FELF") {
             break (bytes, canonical_path, file_handle); // ELF leaf
