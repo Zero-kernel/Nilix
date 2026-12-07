@@ -1298,6 +1298,9 @@ pub struct TcpControlBlock {
     /// True if this passive-open TFO child was already published to the listener's
     /// accept queue upon SYN-ACK commit so the final 3WHS ACK will not double-enqueue it.
     pub(crate) tfo_accepted_early: bool,
+    /// True once userspace has dequeued this early-accepted TFO child via `accept()`
+    /// and transferred handshake ownership away from the listener's `syn_queue`.
+    pub(crate) tfo_detached_from_listener: bool,
 
     // === Buffers ===
     /// Send buffer (unacknowledged segments)
@@ -1505,6 +1508,7 @@ impl TcpControlBlock {
             tfo_syn_data_len: 0,
             tfo_child: false,
             tfo_accepted_early: false,
+            tfo_detached_from_listener: false,
             send_buffer: AdmittedVec::new(HeapClass::SocketPayload),
             send_buffer_bytes: 0,
             ns_charged_send_bytes: 0,

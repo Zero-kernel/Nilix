@@ -5262,8 +5262,12 @@ where
                     frame[ETH_HEADER_SIZE + 18],
                     frame[ETH_HEADER_SIZE + 19],
                 ]);
+                // Include the aggregate TCP length (header + payload) in the pseudo-header
+                // seed per VirtIO 1.2 / Linux tcp_v4_gso_segment so host software TSO
+                // adjusts it accurately by (aggregate_len - segment_len).
+                let l4_len = (frame.len() - tcp_off) as u16;
                 let partial =
-                    compute_ipv4_partial_pseudo_csum(src_ip, dst_ip, crate::tcp::TCP_PROTO, 0);
+                    compute_ipv4_partial_pseudo_csum(src_ip, dst_ip, crate::tcp::TCP_PROTO, l4_len);
                 frame[tcp_off + 16..tcp_off + 18].copy_from_slice(&partial.to_be_bytes());
                 return emit(
                     frame,
@@ -5554,10 +5558,11 @@ fn build_frame_and_transmit_with_gso(
         );
     }
 
-    // External Ethernet MTU limit (relaxed up to single-page GSO super-frame when TSO4/GSO active).
+    // External Ethernet MTU limit (relaxed up to single-page GSO super-frame leaving
+    // DEFAULT_HEADROOM bytes so `NetBuf::new(dma, frame.len(), DEFAULT_HEADROOM, 0)` fits).
     let max_eth_l4 = if gso_mss.is_some() {
         DMA_PAGE_SIZE
-            .saturating_sub(crate::VIRTIO_NET_HDR_SIZE + ETH_HEADER_SIZE + IPV4_HEADER_MIN_LEN)
+            .saturating_sub(crate::DEFAULT_HEADROOM + ETH_HEADER_SIZE + IPV4_HEADER_MIN_LEN)
     } else {
         DEFAULT_MTU
     };
@@ -5659,9 +5664,14 @@ fn build_frame_and_transmit_with_gso(
     )
     .map_err(|_| TxError::NoMemory)?;
 
-    // Allocate NetBuf via DMA buffer (IOMMU-mapped)
+    // Allocate NetBuf via DMA buffer (IOMMU-mapped); size explicitly for coalesced GSO frames
+    // because `NetBuf::with_defaults` caps `push_tail` at 1,564 bytes.
     let dma = alloc_dma_buffer(DMA_PAGE_SIZE).map_err(|_| TxError::NoBuffers)?;
-    let mut buf = NetBuf::with_defaults(dma).ok_or(TxError::NoBuffers)?;
+    let mut buf = if gso_mss.is_some() && frame.len() > DEFAULT_MTU + ETH_HEADER_SIZE {
+        NetBuf::new(dma, frame.len(), crate::DEFAULT_HEADROOM, 0).ok_or(TxError::InvalidBuffer)?
+    } else {
+        NetBuf::with_defaults(dma).ok_or(TxError::NoBuffers)?
+    };
 
     let data = match buf.push_tail(frame.len()) {
         Some(d) => d,
@@ -6665,7 +6675,7 @@ pub fn transmit_tcp_batch_opts(
     }
 
     let max_gso_l4 = DMA_PAGE_SIZE
-        .saturating_sub(crate::VIRTIO_NET_HDR_SIZE + ETH_HEADER_SIZE + IPV4_HEADER_MIN_LEN);
+        .saturating_sub(crate::DEFAULT_HEADROOM + ETH_HEADER_SIZE + IPV4_HEADER_MIN_LEN);
     let mut idx = 0usize;
     while idx < segments.len() {
         let first = segments[idx].as_slice();
@@ -6745,7 +6755,7 @@ pub fn transmit_tcp_batch_opts(
                 off += p.len();
             }
         }
-        let _ = build_frame_and_transmit_with_gso(
+        if let Err(TxError::InvalidBuffer) = build_frame_and_transmit_with_gso(
             Ipv4Proto::Tcp,
             src_ip,
             dst_ip,
@@ -6754,7 +6764,13 @@ pub fn transmit_tcp_batch_opts(
             None,
             ttl,
             Some(mss),
-        );
+        ) {
+            // Fall back to transmitting the individual MSS segments if the coalesced
+            // frame cannot fit in the outgoing buffer or link MTU.
+            for seg in &segments[idx..end] {
+                let _ = transmit_tcp_segment_opts(src_ip, dst_ip, seg, net_ns_id, ttl);
+            }
+        }
         idx = end;
     }
     Ok(())
@@ -10142,6 +10158,17 @@ mod tests {
         .expect("hw TSO4");
         assert_eq!(hw_entries.len(), 1);
         assert_eq!(hw_entries[0].0, 354);
+        let expected_seed = compute_ipv4_partial_pseudo_csum(
+            src_ip,
+            dst_ip,
+            crate::tcp::TCP_PROTO,
+            (f1.len() - 34) as u16,
+        );
+        assert_eq!(
+            u16::from_be_bytes([f1[34 + 16], f1[34 + 17]]),
+            expected_seed,
+            "VirtIO TSO4 checksum seed must include aggregate TCP length"
+        );
         assert_eq!(
             hw_entries[0].1,
             crate::TxOffload::Tso4 {

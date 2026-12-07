@@ -2380,16 +2380,14 @@ fn sys_connect_inet_resolved(
 
     // Source IP: resolve consistently with the IPv4 TX path (loopback -> 127.0.0.1,
     // external -> namespace our_ip) when unbound or bound to INADDR_ANY.
-    if is_tcp && socket.tcp_fastopen_connect() && socket.tcp_state().is_none() {
-        if socket.has_deferred_tfo_connect() {
-            return Err(SyscallError::EISCONN);
-        }
-        // Linux TCP_FASTOPEN_CONNECT: when a TFO cookie is already cached for the
-        // target peer, defer emitting the SYN until the first write/send supplies
-        // initial payload data so that data goes inside the SYN segment.
-        let peer_key = net::tcp::tfo_peer_key_v4(dst_ip);
-        if net::tcp::tfo_cache_lookup(socket.net_ns_id.0, peer_key).is_some() {
-            socket.set_deferred_tfo_connect(dst_ip, dst_port);
+    if is_tcp && socket.tcp_fastopen_connect() {
+        // Linux TCP_FASTOPEN_CONNECT: atomically claim deferred destination under
+        // the socket operation lock when a TFO cookie is cached so concurrent
+        // connect/first-write calls cannot overwrite each other's peer.
+        if net::socket_table()
+            .try_defer_fastopen_connect(socket, dst_ip, dst_port)
+            .map_err(socket_error_to_syscall)?
+        {
             return Ok(0);
         }
     }
@@ -2440,11 +2438,11 @@ fn complete_tcp_v4_connect(
         return Err(tx_error_to_syscall(e));
     }
 
-    // RFC 7413: when TFO SYN+data succeeded on a cookie cache hit, the initial
-    // bytes are already in flight inside the SYN; return immediately if all data
-    // fit in the SYN or if the call is nonblocking (never returning EINPROGRESS
-    // when bytes were transmitted).
-    if tfo_sent > 0 && (nonblock || tfo_sent == initial_data.len()) {
+    // RFC 7413: for nonblocking calls where TFO SYN+data succeeded on a cookie
+    // cache hit, the initial bytes are already in flight inside the SYN so return
+    // `Ok(tfo_sent)` immediately instead of `EINPROGRESS`. Blocking calls still
+    // wait for handshake completion below so connection refusal/timeout propagates.
+    if tfo_sent > 0 && nonblock {
         return Ok(tfo_sent);
     }
 
@@ -3978,6 +3976,21 @@ pub(super) fn sys_sendto_resolved(
             None
         };
         let slice: &[u8] = data.as_deref().map_or(&[], |v| v.as_slice());
+        // Authorize application data against cgroup egress policy before putting it
+        // in the TFO SYN (LSM `hook_net_send` runs inside `connect_with_fastopen_data`
+        // once endpoints are resolved).
+        if let Some(hooks) = net::bpf_net_hooks() {
+            if hooks.has_active_cgroup_inet() {
+                let family = if socket.domain == net::SocketDomain::Inet6 {
+                    10
+                } else {
+                    2
+                };
+                if !hooks.run_cgroup_inet_egress(socket.cgroup_id, slice, family, 6) {
+                    return Err(SyscallError::EPERM);
+                }
+            }
+        }
         // Honor per-call MSG_DONTWAIT during the implicit TFO connect.
         let eff_nonblock = nonblock || (flag_bits & MSG_DONTWAIT) != 0;
         socket.set_tcp_fastopen_connect(true);
@@ -3986,15 +3999,20 @@ pub(super) fn sys_sendto_resolved(
         if tfo_sent >= slice.len() || (tfo_sent > 0 && eff_nonblock) {
             return Ok(tfo_sent);
         }
-        let rem = send_tcp_payload(
+        return match send_tcp_payload(
             &socket,
             &ctx,
             cap_id,
             &slice[tfo_sent..],
             eff_nonblock,
             flag_bits & !MSG_FASTOPEN,
-        )?;
-        return Ok(tfo_sent + rem);
+        ) {
+            Ok(rem) => Ok(tfo_sent + rem),
+            // Preserve the already-transmitted/acknowledged Fast Open prefix rather
+            // than failing the entire call and causing duplicate retries.
+            Err(_) if tfo_sent > 0 => Ok(tfo_sent),
+            Err(e) => Err(e),
+        };
     }
 
     // Non-TCP with dest_addr: must be UDP
@@ -4128,8 +4146,10 @@ pub(super) fn send_tcp_payload(
             .map_err(socket_error_to_syscall);
     }
     // Linux TCP_FASTOPEN_CONNECT: if `connect()` deferred the SYN on a cached TFO
-    // cookie hit, emit the SYN+data now on the first write/send.
-    if let Some((tfo_dst_ip, tfo_dst_port)) = socket.take_deferred_tfo_connect() {
+    // cookie hit, atomically claim and emit the SYN+data now on the first write/send.
+    if let Some((tfo_dst_ip, tfo_dst_port)) =
+        net::socket_table().take_deferred_tfo_connect_serialized(socket)
+    {
         let eff_nonblock = nonblock || (flags & MSG_DONTWAIT) != 0;
         let tfo_sent = complete_tcp_v4_connect(
             socket,
@@ -4143,8 +4163,11 @@ pub(super) fn send_tcp_payload(
         if tfo_sent >= data.len() || (tfo_sent > 0 && eff_nonblock) {
             return Ok(tfo_sent);
         }
-        let rem = send_tcp_payload(socket, ctx, cap_id, &data[tfo_sent..], eff_nonblock, flags)?;
-        return Ok(tfo_sent + rem);
+        return match send_tcp_payload(socket, ctx, cap_id, &data[tfo_sent..], eff_nonblock, flags) {
+            Ok(rem) => Ok(tfo_sent + rem),
+            Err(_) if tfo_sent > 0 => Ok(tfo_sent),
+            Err(e) => Err(e),
+        };
     }
     let remote_ip = socket
         .remote_ip()
