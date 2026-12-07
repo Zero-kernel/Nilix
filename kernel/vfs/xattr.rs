@@ -204,6 +204,9 @@ pub fn store_setxattr(
     if value.len() > XATTR_SIZE_MAX {
         return Err(SyscallError::E2BIG);
     }
+    if crate::posix_acl::is_posix_acl_xattr(name) {
+        crate::posix_acl::validate_posix_acl_xattr(value)?;
+    }
 
     // Fast path: update an existing key in place without allocating a new key
     // or value buffer when the existing allocation already has enough capacity.

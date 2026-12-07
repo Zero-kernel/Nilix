@@ -103,6 +103,7 @@ pub mod poll;
 pub mod populate;
 pub mod process;
 pub mod pty;
+pub mod quota;
 pub mod rcu;
 pub mod sched_domain;
 pub mod sched_policy;

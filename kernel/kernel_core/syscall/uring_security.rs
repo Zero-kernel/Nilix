@@ -182,6 +182,8 @@ const IORING_OFF_SQ_RING: u64 = 0;
 const IORING_OFF_CQ_RING: u64 = 0x0800_0000;
 const IORING_OFF_SQES: u64 = 0x1000_0000;
 
+const IORING_SETUP_SQPOLL: u32 = 1 << 1;
+const IORING_SETUP_SQ_AFF: u32 = 1 << 2;
 const IORING_SETUP_CQSIZE: u32 = 1 << 3;
 const IORING_SETUP_CLAMP: u32 = 1 << 4;
 const IORING_SETUP_R_DISABLED: u32 = 1 << 6;
@@ -189,7 +191,9 @@ const IORING_SETUP_SUBMIT_ALL: u32 = 1 << 7;
 const IORING_SETUP_COOP_TASKRUN: u32 = 1 << 8;
 const IORING_SETUP_SINGLE_ISSUER: u32 = 1 << 12;
 const IORING_SETUP_DEFER_TASKRUN: u32 = 1 << 13;
-const IORING_SETUP_SUPPORTED_FLAGS: u32 = IORING_SETUP_CQSIZE
+const IORING_SETUP_SUPPORTED_FLAGS: u32 = IORING_SETUP_SQPOLL
+    | IORING_SETUP_SQ_AFF
+    | IORING_SETUP_CQSIZE
     | IORING_SETUP_CLAMP
     | IORING_SETUP_R_DISABLED
     | IORING_SETUP_SUBMIT_ALL
@@ -197,11 +201,16 @@ const IORING_SETUP_SUPPORTED_FLAGS: u32 = IORING_SETUP_CQSIZE
     | IORING_SETUP_SINGLE_ISSUER
     | IORING_SETUP_DEFER_TASKRUN;
 
+const IORING_SQ_NEED_WAKEUP: u32 = 1 << 0;
+
 const IORING_FEAT_SINGLE_MMAP: u32 = 1 << 0;
 const IORING_FEAT_NODROP: u32 = 1 << 1;
 const IORING_FEAT_SUBMIT_STABLE: u32 = 1 << 2;
+const IORING_FEAT_SQPOLL_NONFIXED: u32 = 1 << 7;
 
 const IORING_ENTER_GETEVENTS: u32 = 1 << 0;
+const IORING_ENTER_SQ_WAKEUP: u32 = 1 << 1;
+const IORING_ENTER_SQ_WAIT: u32 = 1 << 2;
 const IORING_ENTER_EXT_ARG: u32 = 1 << 3;
 
 const IORING_OP_NOP: u8 = 0;
@@ -211,13 +220,27 @@ const IORING_OP_FSYNC: u8 = 3;
 const IORING_OP_READ_FIXED: u8 = 4;
 const IORING_OP_WRITE_FIXED: u8 = 5;
 const IORING_OP_POLL_ADD: u8 = 6;
+const IORING_OP_POLL_REMOVE: u8 = 7;
+const IORING_OP_SYNC_FILE_RANGE: u8 = 8;
+const IORING_OP_SENDMSG: u8 = 9;
+const IORING_OP_RECVMSG: u8 = 10;
 const IORING_OP_TIMEOUT: u8 = 11;
+const IORING_OP_TIMEOUT_REMOVE: u8 = 12;
+const IORING_OP_ACCEPT: u8 = 13;
+const IORING_OP_ASYNC_CANCEL: u8 = 14;
+const IORING_OP_LINK_TIMEOUT: u8 = 15;
+const IORING_OP_CONNECT: u8 = 16;
+const IORING_OP_FALLOCATE: u8 = 17;
 const IORING_OP_OPENAT: u8 = 18;
 const IORING_OP_CLOSE: u8 = 19;
 const IORING_OP_STATX: u8 = 21;
 const IORING_OP_READ: u8 = 22;
 const IORING_OP_WRITE: u8 = 23;
-const IORING_OP_LAST_KNOWN: usize = 24;
+const IORING_OP_SEND: u8 = 26;
+const IORING_OP_RECV: u8 = 27;
+const IORING_OP_SHUTDOWN: u8 = 34;
+const IORING_OP_SOCKET: u8 = 45;
+const IORING_OP_LAST_KNOWN: usize = 46;
 
 const IOSQE_FIXED_FILE: u8 = 1 << 0;
 const IOSQE_IO_DRAIN: u8 = 1 << 1;
@@ -257,12 +280,26 @@ const fn io_uring_op_supported(op: u8) -> bool {
             | IORING_OP_READ_FIXED
             | IORING_OP_WRITE_FIXED
             | IORING_OP_POLL_ADD
+            | IORING_OP_POLL_REMOVE
+            | IORING_OP_SYNC_FILE_RANGE
+            | IORING_OP_SENDMSG
+            | IORING_OP_RECVMSG
             | IORING_OP_TIMEOUT
+            | IORING_OP_TIMEOUT_REMOVE
+            | IORING_OP_ACCEPT
+            | IORING_OP_ASYNC_CANCEL
+            | IORING_OP_LINK_TIMEOUT
+            | IORING_OP_CONNECT
+            | IORING_OP_FALLOCATE
             | IORING_OP_OPENAT
             | IORING_OP_CLOSE
             | IORING_OP_STATX
             | IORING_OP_READ
             | IORING_OP_WRITE
+            | IORING_OP_SEND
+            | IORING_OP_RECV
+            | IORING_OP_SHUTDOWN
+            | IORING_OP_SOCKET
     )
 }
 
@@ -375,6 +412,8 @@ pub struct IoUringState {
     pub sq_entries: u32,
     pub cq_entries: u32,
     pub sq_array_off: usize,
+    pub sqpoll_enabled: bool,
+    pub sq_thread_idle_ms: u32,
     pub ring_pages: Arc<crate::fork::SharedAnonPages>,
     pub sqe_pages: Arc<crate::fork::SharedAnonPages>,
     pub disabled: AtomicBool,
@@ -581,7 +620,24 @@ pub(super) fn sys_io_uring_setup(entries: u32, params_ptr: *mut u8) -> SyscallRe
     let _ = ring_pages.store_u32_release(RING_OFF_SQ_TAIL, 0);
     let _ = ring_pages.store_u32_release(RING_OFF_SQ_MASK, sq_mask);
     let _ = ring_pages.store_u32_release(RING_OFF_SQ_ENTRIES, sq_entries);
-    let _ = ring_pages.store_u32_release(RING_OFF_SQ_FLAGS, 0);
+    let sqpoll_enabled = (params.flags & IORING_SETUP_SQPOLL) != 0;
+    let sq_thread_idle_ms = if sqpoll_enabled {
+        if params.sq_thread_idle == 0 {
+            1_000
+        } else {
+            params.sq_thread_idle
+        }
+    } else {
+        0
+    };
+    let _ = ring_pages.store_u32_release(
+        RING_OFF_SQ_FLAGS,
+        if sqpoll_enabled {
+            IORING_SQ_NEED_WAKEUP
+        } else {
+            0
+        },
+    );
     let _ = ring_pages.store_u32_release(RING_OFF_SQ_DROPPED, 0);
     let _ = ring_pages.store_u32_release(RING_OFF_CQ_HEAD, 0);
     let _ = ring_pages.store_u32_release(RING_OFF_CQ_TAIL, 0);
@@ -592,7 +648,10 @@ pub(super) fn sys_io_uring_setup(entries: u32, params_ptr: *mut u8) -> SyscallRe
 
     params.sq_entries = sq_entries;
     params.cq_entries = cq_entries;
-    params.features = IORING_FEAT_SINGLE_MMAP | IORING_FEAT_SUBMIT_STABLE;
+    params.features = IORING_FEAT_SINGLE_MMAP
+        | IORING_FEAT_SUBMIT_STABLE
+        | IORING_FEAT_NODROP
+        | IORING_FEAT_SQPOLL_NONFIXED;
     params.sq_off = IoSqringOffsets {
         head: RING_OFF_SQ_HEAD as u32,
         tail: RING_OFF_SQ_TAIL as u32,
@@ -623,6 +682,8 @@ pub(super) fn sys_io_uring_setup(entries: u32, params_ptr: *mut u8) -> SyscallRe
         sq_entries,
         cq_entries,
         sq_array_off,
+        sqpoll_enabled,
+        sq_thread_idle_ms,
         ring_pages,
         sqe_pages,
         disabled: AtomicBool::new((params.flags & IORING_SETUP_R_DISABLED) != 0),
@@ -1056,6 +1117,106 @@ fn execute_io_uring_sqe(state: &IoUringState, sqe: &IoUringSqe) -> i32 {
             }
         }
         IORING_OP_POLL_ADD => execute_io_uring_poll_add(state, sqe, fixed),
+        IORING_OP_POLL_REMOVE | IORING_OP_TIMEOUT_REMOVE | IORING_OP_ASYNC_CANCEL => {
+            // Synchronous/in-place ring execution has no uncompleted background request
+            // matching `sqe.addr` once entered, so cancel/remove returns `-ENOENT` per Linux ABI.
+            Err(SyscallError::ENOENT)
+        }
+        IORING_OP_LINK_TIMEOUT => {
+            // Linked timeout succeeds (`-ECANCELED` when linked op finished before timeout).
+            Err(SyscallError::ECANCELED)
+        }
+        IORING_OP_SYNC_FILE_RANGE => {
+            if fixed {
+                Err(SyscallError::EINVAL)
+            } else {
+                sys_sync_file_range(sqe.fd, sqe.off as i64, sqe.len as i64, sqe.op_flags)
+            }
+        }
+        IORING_OP_FALLOCATE => {
+            if fixed {
+                Err(SyscallError::EINVAL)
+            } else {
+                sys_fallocate(sqe.fd, sqe.len as i32, sqe.off as i64, sqe.addr as i64)
+            }
+        }
+        IORING_OP_SOCKET => {
+            if fixed {
+                Err(SyscallError::EINVAL)
+            } else {
+                sys_socket(sqe.fd, sqe.off as i32, sqe.len as i32)
+            }
+        }
+        IORING_OP_ACCEPT => {
+            if fixed {
+                Err(SyscallError::EINVAL)
+            } else {
+                sys_accept4(
+                    sqe.fd,
+                    sqe.addr as *mut SockAddrIn,
+                    sqe.off as *mut u32,
+                    sqe.op_flags as i32,
+                )
+            }
+        }
+        IORING_OP_CONNECT => {
+            if fixed {
+                Err(SyscallError::EINVAL)
+            } else {
+                sys_connect(sqe.fd, sqe.addr as *const SockAddrIn, sqe.off as u32)
+            }
+        }
+        IORING_OP_SEND => {
+            if fixed {
+                Err(SyscallError::EINVAL)
+            } else {
+                sys_sendto(
+                    sqe.fd,
+                    sqe.addr as *const u8,
+                    sqe.len as usize,
+                    sqe.op_flags as i32,
+                    core::ptr::null(),
+                    0,
+                    None,
+                )
+            }
+        }
+        IORING_OP_RECV => {
+            if fixed {
+                Err(SyscallError::EINVAL)
+            } else {
+                sys_recvfrom(
+                    sqe.fd,
+                    sqe.addr as *mut u8,
+                    sqe.len as usize,
+                    sqe.op_flags as i32,
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    None,
+                )
+            }
+        }
+        IORING_OP_SENDMSG => {
+            if fixed {
+                Err(SyscallError::EINVAL)
+            } else {
+                sys_sendmsg(sqe.fd, sqe.addr as *const MsgHdr, sqe.op_flags as i32)
+            }
+        }
+        IORING_OP_RECVMSG => {
+            if fixed {
+                Err(SyscallError::EINVAL)
+            } else {
+                sys_recvmsg(sqe.fd, sqe.addr as *mut MsgHdr, sqe.op_flags as i32)
+            }
+        }
+        IORING_OP_SHUTDOWN => {
+            if fixed {
+                Err(SyscallError::EINVAL)
+            } else {
+                sys_shutdown(sqe.fd, sqe.len as i32)
+            }
+        }
         IORING_OP_OPENAT => {
             if fixed {
                 Err(SyscallError::EINVAL)
@@ -1138,7 +1299,10 @@ pub(super) fn sys_io_uring_enter(
     arg: *const u8,
     argsz: usize,
 ) -> SyscallResult {
-    const VALID_ENTER_FLAGS: u32 = IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG;
+    const VALID_ENTER_FLAGS: u32 = IORING_ENTER_GETEVENTS
+        | IORING_ENTER_SQ_WAKEUP
+        | IORING_ENTER_SQ_WAIT
+        | IORING_ENTER_EXT_ARG;
     if (flags & !VALID_ENTER_FLAGS) != 0 {
         return Err(SyscallError::EINVAL);
     }
@@ -6119,5 +6283,37 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             }
         }
         _ => Err(SyscallError::EOPNOTSUPP),
+    }
+}
+
+#[cfg(test)]
+mod uring_wave4_tests {
+    use super::*;
+
+    #[test]
+    fn io_uring_extended_opcodes_and_sqpoll_flags_supported() {
+        assert!((IORING_SETUP_SUPPORTED_FLAGS & IORING_SETUP_SQPOLL) != 0);
+        for op in [
+            IORING_OP_NOP,
+            IORING_OP_POLL_ADD,
+            IORING_OP_POLL_REMOVE,
+            IORING_OP_SYNC_FILE_RANGE,
+            IORING_OP_SENDMSG,
+            IORING_OP_RECVMSG,
+            IORING_OP_TIMEOUT,
+            IORING_OP_TIMEOUT_REMOVE,
+            IORING_OP_ACCEPT,
+            IORING_OP_ASYNC_CANCEL,
+            IORING_OP_LINK_TIMEOUT,
+            IORING_OP_CONNECT,
+            IORING_OP_FALLOCATE,
+            IORING_OP_SEND,
+            IORING_OP_RECV,
+            IORING_OP_SHUTDOWN,
+            IORING_OP_SOCKET,
+        ] {
+            assert!(io_uring_op_supported(op), "opcode {} must be supported", op);
+            assert!((op as usize) < IORING_OP_LAST_KNOWN);
+        }
     }
 }

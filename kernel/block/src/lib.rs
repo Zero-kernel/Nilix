@@ -64,6 +64,8 @@ pub const LOOP_DEV_MAJOR: u32 = 7;
 pub const BLOCK_EXT_MAJOR: u32 = 259;
 
 pub mod ahci;
+pub mod dm;
+pub mod mq_deadline;
 pub mod nvme;
 pub mod partition;
 pub mod pci;

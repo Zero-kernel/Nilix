@@ -7082,6 +7082,72 @@ impl Vfs {
             .map_err(crate::manager::fs_error_to_syscall)
     }
 
+    /// Export an opaque `(fs_id, ino, mnt_id)` file handle for `name_to_handle_at(303)`
+    /// and cache its `(inode, mount)` in the bounded VFS handle table.
+    pub fn export_file_handle(
+        &self,
+        dirfd: i32,
+        path: Option<&str>,
+        follow: bool,
+        empty_path: bool,
+    ) -> Result<(u64, u64, i32), kernel_core::syscall::SyscallError> {
+        let (resolved, stat, context) = self
+            .resolve_xattr_or_watch_target(dirfd, path, follow, empty_path)
+            .map_err(crate::manager::fs_error_to_syscall)?;
+        if !lsm::is_permissive_noop() {
+            lsm::hook_file_permission(&context.subject, stat.ino, 4)
+                .map_err(|_| kernel_core::syscall::SyscallError::EACCES)?;
+        }
+        let fs_id = resolved.inode.fs_id();
+        let ino = stat.ino;
+        let mnt_id = resolved.mount.id as i32;
+        crate::manager::register_exported_file_handle(
+            fs_id,
+            ino,
+            Arc::clone(&resolved.inode),
+            Arc::clone(&resolved.mount),
+        )?;
+        Ok((fs_id, ino, mnt_id))
+    }
+
+    /// Reopen a previously exported `(fs_id, ino)` handle for `open_by_handle_at(304)`.
+    pub fn open_exported_file_handle(
+        &self,
+        mount_fd: i32,
+        fs_id: u64,
+        ino: u64,
+        raw_flags: u32,
+    ) -> Result<FileDescriptor, kernel_core::syscall::SyscallError> {
+        // If caller supplied a real mount_fd (not AT_FDCWD), verify it belongs to `fs_id`.
+        if mount_fd >= 0 {
+            let pid =
+                kernel_core::current_pid().ok_or(kernel_core::syscall::SyscallError::ESRCH)?;
+            let mount_fs_id = kernel_core::process::with_process_ref(pid, |process| {
+                let proc = process.lock();
+                let desc = proc.get_fd(mount_fd)?;
+                desc.as_any()
+                    .downcast_ref::<FileHandle>()
+                    .map(|fh| fh.inode().fs_id())
+            })
+            .ok_or(kernel_core::syscall::SyscallError::ESRCH)?
+            .ok_or(kernel_core::syscall::SyscallError::EBADF)?;
+            if mount_fs_id != fs_id {
+                return Err(kernel_core::syscall::SyscallError::ESTALE);
+            }
+        }
+
+        let Some((inode, mount)) = crate::manager::lookup_exported_file_handle(fs_id, ino) else {
+            return Err(kernel_core::syscall::SyscallError::ESTALE);
+        };
+        let open_flags = OpenFlags::new(raw_flags);
+        let prepared = PreparedFileHandle::try_new()
+            .map_err(crate::manager::fs_error_to_syscall)?
+            .bind_mount_only_owned(mount);
+        inode
+            .open(open_flags, prepared)
+            .map_err(crate::manager::fs_error_to_syscall)
+    }
+
     /// Fast xattr target metadata resolved without `OperationContext` or heap
     /// allocations when LSM is permissive no-op and the caller runs in the root
     /// user namespace with empty supplementary groups.

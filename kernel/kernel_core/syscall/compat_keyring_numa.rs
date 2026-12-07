@@ -872,6 +872,9 @@ pub(super) fn sys_name_to_handle_at(
     const AT_EMPTY_PATH_I32: i32 = 0x1000;
     const AT_SYMLINK_FOLLOW_I32: i32 = 0x400;
     const VALID_FLAGS: i32 = AT_EMPTY_PATH_I32 | AT_SYMLINK_FOLLOW_I32;
+    const HANDLE_TYPE_FS_INO: i32 = 1;
+    const HANDLE_PAYLOAD_BYTES: u32 = 16;
+
     if (flags & !VALID_FLAGS) != 0 {
         return Err(SyscallError::EINVAL);
     }
@@ -884,28 +887,43 @@ pub(super) fn sys_name_to_handle_at(
 
     let follow = (flags & AT_SYMLINK_FOLLOW_I32) != 0;
     let empty_path = (flags & AT_EMPTY_PATH_I32) != 0;
-    let cb = get_vfs_xattr_notify_callbacks()?;
-    let _ = if name.is_null() {
+    let cb = get_vfs_lease_handle_callbacks()?;
+    let (fs_id, ino, mnt_id) = if name.is_null() {
         if !empty_path {
             return Err(SyscallError::EFAULT);
         }
-        (cb.resolve_watch_target)(dfd, None, follow, true)?
+        (cb.name_to_handle)(dfd, None, follow, true)?
     } else {
         with_user_path_str(name, |p| {
-            (cb.resolve_watch_target)(dfd, Some(p), follow, empty_path && p.is_empty())
+            (cb.name_to_handle)(dfd, Some(p), follow, empty_path && p.is_empty())
         })?
     };
-    let _ = user_bytes;
-    // Current Nilix filesystems do not provide `export_operations` for handle reopen.
-    Err(SyscallError::EOPNOTSUPP)
+
+    if user_bytes < HANDLE_PAYLOAD_BYTES {
+        // Linux name_to_handle_at(2): report required handle_bytes back and return EOVERFLOW.
+        copy_to_user(handle_ptr, &HANDLE_PAYLOAD_BYTES.to_ne_bytes())?;
+        return Err(SyscallError::EOVERFLOW);
+    }
+
+    let mut out = [0u8; 24];
+    out[0..4].copy_from_slice(&HANDLE_PAYLOAD_BYTES.to_ne_bytes());
+    out[4..8].copy_from_slice(&HANDLE_TYPE_FS_INO.to_ne_bytes());
+    out[8..16].copy_from_slice(&fs_id.to_ne_bytes());
+    out[16..24].copy_from_slice(&ino.to_ne_bytes());
+    copy_to_user(handle_ptr, &out)?;
+    copy_to_user(mnt_id_ptr as *mut u8, &mnt_id.to_ne_bytes())?;
+    Ok(0)
 }
 
 /// open_by_handle_at(304) - open a file by opaque handle (requires CAP_DAC_READ_SEARCH).
 pub(super) fn sys_open_by_handle_at(
     mount_fd: i32,
     handle_ptr: *const u8,
-    _flags: i32,
+    flags: i32,
 ) -> SyscallResult {
+    const HANDLE_TYPE_FS_INO: i32 = 1;
+    const HANDLE_PAYLOAD_BYTES: u32 = 16;
+
     if !current_has_root_cap(CAP_DAC_READ_SEARCH)? {
         return Err(SyscallError::EPERM);
     }
@@ -918,10 +936,30 @@ pub(super) fn sys_open_by_handle_at(
     let mut hdr = [0u8; 8];
     copy_from_user(&mut hdr, handle_ptr)?;
     let handle_bytes = u32::from_ne_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    let handle_type = i32::from_ne_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
     if handle_bytes == 0 || handle_bytes > 128 {
         return Err(SyscallError::EINVAL);
     }
-    Err(SyscallError::EOPNOTSUPP)
+    if handle_type != HANDLE_TYPE_FS_INO || handle_bytes != HANDLE_PAYLOAD_BYTES {
+        return Err(SyscallError::ESTALE);
+    }
+    let mut payload = [0u8; 16];
+    copy_from_user(&mut payload, unsafe { handle_ptr.add(8) })?;
+    let fs_id = u64::from_ne_bytes(payload[0..8].try_into().unwrap());
+    let ino = u64::from_ne_bytes(payload[8..16].try_into().unwrap());
+
+    let cb = get_vfs_lease_handle_callbacks()?;
+    let desc = (cb.open_by_handle)(mount_fd, fs_id, ino, flags as u32)?;
+    const O_CLOEXEC_U32: u32 = 0o2000000;
+    let cloexec = (flags as u32 & O_CLOEXEC_U32) != 0;
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let new_fd = crate::process::with_process_ref(pid, |p| {
+        p.lock()
+            .allocate_fd_with_cloexec(desc, cloexec)
+            .map_err(|_| SyscallError::EMFILE)
+    })
+    .ok_or(SyscallError::ESRCH)??;
+    Ok(new_fd as usize)
 }
 
 /// remap_file_pages(216) - deprecated nonlinear file mapping syscall.

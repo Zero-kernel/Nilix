@@ -171,7 +171,8 @@ pub use helpers::{
     register_vfs_bpf_callbacks, register_vfs_coredump_callbacks, register_vfs_create_callback,
     register_vfs_device_ioctl_callback, register_vfs_durability_callbacks,
     register_vfs_extended_callbacks, register_vfs_fallocate_callback,
-    register_vfs_fast_abs_callbacks, register_vfs_flock_callback, register_vfs_lseek_callback,
+    register_vfs_fast_abs_callbacks, register_vfs_flock_callback,
+    register_vfs_lease_handle_callbacks, register_vfs_lseek_callback,
     register_vfs_modern_mount_callbacks, register_vfs_open_callback,
     register_vfs_open_with_resolve_callback, register_vfs_posix_lock_callbacks,
     register_vfs_pread_callback, register_vfs_pwrite_callback, register_vfs_read_file_at_callback,
@@ -192,12 +193,12 @@ pub use helpers::{
     PipeCreateCallback, PowerControlHooks, PreparedVfsOpen, SetFrameBindingCallback,
     SetFrameOwnerCallback, StagePendingTlsBasesCallback, SyscallFrame, VfsBpfCallbacks,
     VfsCoredumpCallbacks, VfsCreateCallback, VfsDirCopyout, VfsExtendedCallbacks,
-    VfsFastAbsCallbacks, VfsFileAttr, VfsLseekCallback, VfsModernMountCallbacks, VfsOpenCallback,
-    VfsOpenProcessSnapshot, VfsOpenWithResolveCallback, VfsPosixLockCallbacks, VfsPreadCallback,
-    VfsPwriteCallback, VfsReadFileAtCallback, VfsReadFileCallback, VfsReaddirCallback,
-    VfsReadlinkCallback, VfsRenameCallback, VfsStat, VfsStatCallback, VfsStatFs,
-    VfsStatNofollowCallback, VfsSymlinkCallback, VfsTruncateCallback, VfsUnlinkCallback,
-    VfsUtimeSpec, VfsXattrNotifyCallbacks,
+    VfsFastAbsCallbacks, VfsFileAttr, VfsLeaseHandleCallbacks, VfsLseekCallback,
+    VfsModernMountCallbacks, VfsOpenCallback, VfsOpenProcessSnapshot, VfsOpenWithResolveCallback,
+    VfsPosixLockCallbacks, VfsPreadCallback, VfsPwriteCallback, VfsReadFileAtCallback,
+    VfsReadFileCallback, VfsReaddirCallback, VfsReadlinkCallback, VfsRenameCallback, VfsStat,
+    VfsStatCallback, VfsStatFs, VfsStatNofollowCallback, VfsSymlinkCallback, VfsTruncateCallback,
+    VfsUnlinkCallback, VfsUtimeSpec, VfsXattrNotifyCallbacks,
 };
 pub use helpers::{
     current_syscall_frame_binding, is_valid_frame_binding, publish_syscall_frame_binding,
@@ -407,6 +408,8 @@ pub enum SyscallError {
     ENOKEY = -126,      // 所需密钥不可用
     EKEYEXPIRED = -127, // 密钥已过期
     EKEYREVOKED = -128, // 密钥已被撤销
+    ESTALE = -116,      // Stale file handle
+    ECANCELED = -125,   // Operation canceled
 }
 
 impl SyscallError {
@@ -588,7 +591,6 @@ const TIER0_TAG: [u8; TIER0_TABLE_LEN] = {
     t[151] = 22;
     t[172] = 23;
     t[173] = 24;
-    t[179] = 25;
     t[210] = 26;
     t[216] = 27;
     t[227] = 28;
@@ -748,14 +750,6 @@ pub fn try_dispatch_tier0_leaf(
             SyscallError::EINVAL.as_i64()
         }
         24 if (arg2 as i32) == 0 => 0,
-        25 if arg1 == 0
-            && !matches!(
-                (arg0 as u32) >> 8,
-                0x800002 | 0x800003 | 0x800006 | 0x800008
-            ) =>
-        {
-            SyscallError::ENOSYS.as_i64()
-        }
         26 if arg0 == 0 => SyscallError::EINVAL.as_i64(),
         27 => {
             if arg2 != 0 || (arg0 & 0xfff) != 0 || (arg1 & 0xfff) != 0 {

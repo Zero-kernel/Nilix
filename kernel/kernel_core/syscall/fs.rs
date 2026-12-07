@@ -594,6 +594,15 @@ pub(super) fn sys_fcntl(
             Ok(0)
         }
 
+        1024 | 1025 => {
+            // F_SETLEASE (1024) / F_GETLEASE (1025)
+            if fd < 0 {
+                return Err(SyscallError::EBADF);
+            }
+            let cb = get_vfs_lease_handle_callbacks()?;
+            (cb.fcntl_lease)(fd, cmd, arg as i32)
+        }
+
         F_SETOWN => {
             let pid = current_pid().ok_or(SyscallError::ESRCH)?;
             let process_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;

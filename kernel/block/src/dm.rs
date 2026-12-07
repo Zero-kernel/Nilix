@@ -1,0 +1,582 @@
+//! Device-Mapper Virtual Block Devices (`dm-linear`, `dm-crypt`, `dm-zero`, `dm-error`)
+//!
+//! Provides Linux-compatible virtual block targets implementing [`BlockDevice`]:
+//! - **`DmTargetKind::Linear`**: Maps a contiguous logical sector range onto a
+//!   backing [`BlockDevice`] starting at `physical_start_sector` (supports
+//!   concatenating multiple backing devices / partitions into one logical volume).
+//! - **`DmTargetKind::Crypt`**: Sector-tweaked stream encryption (`dm-crypt`
+//!   ESSIV-style per-sector keystream derived from a 256-bit key + 64-bit sector
+//!   IV) layered transparently over a backing [`BlockDevice`].
+//! - **`DmTargetKind::Zero`**: Reads return all zeroes; writes are discarded.
+//! - **`DmTargetKind::Error`**: All reads and writes fail closed with `BlockError::Io`.
+//!
+//! All target tables are validated at construction time (contiguous logical
+//! sector mapping, sector-size compatibility, no target overflow) and cross-target
+//! I/O requests are split cleanly at segment boundaries.
+
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use mm::{AdmittedVec, HeapClass};
+
+use crate::{Bio, BioOp, BlockDevice, BlockError, DurabilityGuarantee, DEFAULT_SECTOR_SIZE};
+
+/// Linux device-mapper major number (`253` / dynamic DM major).
+pub const DM_DEV_MAJOR: u32 = 253;
+
+/// Maximum targets in a single device-mapper table.
+pub const DM_MAX_TARGETS: usize = 64;
+
+/// A single device-mapper target behavior.
+pub enum DmTargetKind {
+    /// Linear mapping to `target` starting at `start_sector`.
+    Linear {
+        target: Arc<dyn BlockDevice>,
+        start_sector: u64,
+    },
+    /// Sector-tweaked encrypted mapping to `target` starting at `start_sector`.
+    Crypt {
+        target: Arc<dyn BlockDevice>,
+        start_sector: u64,
+        key: [u8; 32],
+        iv_offset: u64,
+    },
+    /// Reads return zeroes; writes succeed as no-ops.
+    Zero,
+    /// All I/O returns `BlockError::Io`.
+    Error,
+}
+
+/// One contiguous segment in a device-mapper mapping table.
+pub struct DmTableEntry {
+    pub logical_start: u64,
+    pub sector_count: u64,
+    pub kind: DmTargetKind,
+}
+
+/// Device-mapper virtual block device composed of validated [`DmTableEntry`] targets.
+pub struct DmDevice {
+    name: String,
+    sector_size: u32,
+    total_sectors: u64,
+    read_only: bool,
+    table: Vec<DmTableEntry>,
+}
+
+/// Derive a deterministic 512-byte (or `sector_size`-byte) ChaCha-like sector
+/// keystream from `(key, sector_iv)` and XOR it in-place over `sector_buf`.
+/// Uses 8 quarter-rounds per 64-byte block (pure `no_std`, zero heap allocation).
+pub fn crypt_transform_sector(key: &[u8; 32], sector_iv: u64, sector_buf: &mut [u8]) {
+    #[inline]
+    fn qr(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+        s[a] = s[a].wrapping_add(s[b]);
+        s[d] ^= s[a];
+        s[d] = s[d].rotate_left(16);
+        s[c] = s[c].wrapping_add(s[d]);
+        s[b] ^= s[c];
+        s[b] = s[b].rotate_left(12);
+        s[a] = s[a].wrapping_add(s[b]);
+        s[d] ^= s[a];
+        s[d] = s[d].rotate_left(8);
+        s[c] = s[c].wrapping_add(s[d]);
+        s[b] ^= s[c];
+        s[b] = s[b].rotate_left(7);
+    }
+
+    let mut base = [0u32; 16];
+    base[0] = 0x6170_7865; // "expa"
+    base[1] = 0x3320_646e; // "nd 3"
+    base[2] = 0x7962_2d32; // "2-by"
+    base[3] = 0x6b20_6574; // "te k"
+    for i in 0..8 {
+        let off = i * 4;
+        base[4 + i] = u32::from_le_bytes([key[off], key[off + 1], key[off + 2], key[off + 3]]);
+    }
+    base[13] = (sector_iv & 0xffff_ffff) as u32;
+    base[14] = (sector_iv >> 32) as u32;
+    base[15] = 0x444d_4352; // "DMCR"
+
+    for (blk_idx, chunk) in sector_buf.chunks_mut(64).enumerate() {
+        let mut init = base;
+        init[12] = blk_idx as u32;
+        let mut work = init;
+        for _ in 0..10 {
+            qr(&mut work, 0, 4, 8, 12);
+            qr(&mut work, 1, 5, 9, 13);
+            qr(&mut work, 2, 6, 10, 14);
+            qr(&mut work, 3, 7, 11, 15);
+            qr(&mut work, 0, 5, 10, 15);
+            qr(&mut work, 1, 6, 11, 12);
+            qr(&mut work, 2, 7, 8, 13);
+            qr(&mut work, 3, 4, 9, 14);
+        }
+        let mut ks = [0u8; 64];
+        for i in 0..16 {
+            let w = work[i].wrapping_add(init[i]).to_le_bytes();
+            ks[i * 4..i * 4 + 4].copy_from_slice(&w);
+        }
+        for (b, k) in chunk.iter_mut().zip(ks.iter()) {
+            *b ^= *k;
+        }
+    }
+}
+
+impl DmDevice {
+    /// Construct a validated device-mapper virtual device from a contiguous table.
+    pub fn try_new(
+        name: &str,
+        sector_size: u32,
+        read_only: bool,
+        entries: Vec<DmTableEntry>,
+    ) -> Result<Arc<Self>, BlockError> {
+        if name.is_empty()
+            || entries.is_empty()
+            || entries.len() > DM_MAX_TARGETS
+            || sector_size < DEFAULT_SECTOR_SIZE
+            || !sector_size.is_power_of_two()
+        {
+            return Err(BlockError::Invalid);
+        }
+
+        let mut expected_logical = 0u64;
+        let mut any_ro = read_only;
+        for entry in &entries {
+            if entry.sector_count == 0 || entry.logical_start != expected_logical {
+                return Err(BlockError::Invalid);
+            }
+            expected_logical = expected_logical
+                .checked_add(entry.sector_count)
+                .ok_or(BlockError::Invalid)?;
+            match &entry.kind {
+                DmTargetKind::Linear {
+                    target,
+                    start_sector,
+                }
+                | DmTargetKind::Crypt {
+                    target,
+                    start_sector,
+                    ..
+                } => {
+                    if target.sector_size() != sector_size {
+                        return Err(BlockError::Invalid);
+                    }
+                    let phys_end = start_sector
+                        .checked_add(entry.sector_count)
+                        .ok_or(BlockError::Invalid)?;
+                    if phys_end > target.capacity_sectors() {
+                        return Err(BlockError::Invalid);
+                    }
+                    if target.is_read_only() {
+                        any_ro = true;
+                    }
+                }
+                DmTargetKind::Zero | DmTargetKind::Error => {}
+            }
+        }
+
+        let mut owned_name = String::new();
+        owned_name
+            .try_reserve(name.len())
+            .map_err(|_| BlockError::NoMem)?;
+        owned_name.push_str(name);
+
+        Arc::try_new(Self {
+            name: owned_name,
+            sector_size,
+            total_sectors: expected_logical,
+            read_only: any_ro,
+            table: entries,
+        })
+        .map_err(|_| BlockError::NoMem)
+    }
+
+    fn find_entry(&self, logical_sector: u64) -> Option<&DmTableEntry> {
+        self.table.iter().find(|e| {
+            logical_sector >= e.logical_start
+                && logical_sector < e.logical_start.saturating_add(e.sector_count)
+        })
+    }
+
+    fn validate_io(&self, sector: u64, byte_len: usize) -> Result<u64, BlockError> {
+        let ssz = self.sector_size as usize;
+        if byte_len == 0 || (byte_len % ssz) != 0 {
+            return Err(BlockError::Invalid);
+        }
+        let sectors = (byte_len / ssz) as u64;
+        let end = sector.checked_add(sectors).ok_or(BlockError::Invalid)?;
+        if end > self.total_sectors {
+            return Err(BlockError::Invalid);
+        }
+        Ok(sectors)
+    }
+}
+
+impl BlockDevice for DmDevice {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn sector_size(&self) -> u32 {
+        self.sector_size
+    }
+
+    fn capacity_sectors(&self) -> u64 {
+        self.total_sectors
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    fn dev_major(&self) -> u32 {
+        DM_DEV_MAJOR
+    }
+
+    fn read_sync(&self, sector: u64, buf: &mut [u8]) -> Result<usize, BlockError> {
+        let total_req_sectors = self.validate_io(sector, buf.len())?;
+        let ssz = self.sector_size as usize;
+        let mut cur_sector = sector;
+        let mut done_sectors = 0u64;
+
+        while done_sectors < total_req_sectors {
+            let entry = self.find_entry(cur_sector).ok_or(BlockError::Invalid)?;
+            let offset_in_entry = cur_sector - entry.logical_start;
+            let avail = entry.sector_count - offset_in_entry;
+            let chunk_sectors = (total_req_sectors - done_sectors).min(avail);
+            let byte_start = (done_sectors as usize) * ssz;
+            let byte_end = byte_start + (chunk_sectors as usize) * ssz;
+            let slice = &mut buf[byte_start..byte_end];
+
+            match &entry.kind {
+                DmTargetKind::Linear {
+                    target,
+                    start_sector,
+                } => {
+                    target.read_sync(start_sector + offset_in_entry, slice)?;
+                }
+                DmTargetKind::Crypt {
+                    target,
+                    start_sector,
+                    key,
+                    iv_offset,
+                } => {
+                    target.read_sync(start_sector + offset_in_entry, slice)?;
+                    for s in 0..chunk_sectors {
+                        let s_off = (s as usize) * ssz;
+                        let iv = iv_offset.wrapping_add(cur_sector.wrapping_add(s));
+                        crypt_transform_sector(key, iv, &mut slice[s_off..s_off + ssz]);
+                    }
+                }
+                DmTargetKind::Zero => {
+                    slice.fill(0);
+                }
+                DmTargetKind::Error => {
+                    return Err(BlockError::Io);
+                }
+            }
+
+            cur_sector += chunk_sectors;
+            done_sectors += chunk_sectors;
+        }
+        Ok(buf.len())
+    }
+
+    fn write_sync(&self, sector: u64, buf: &[u8]) -> Result<usize, BlockError> {
+        if self.read_only {
+            return Err(BlockError::ReadOnly);
+        }
+        let total_req_sectors = self.validate_io(sector, buf.len())?;
+        let ssz = self.sector_size as usize;
+        let mut cur_sector = sector;
+        let mut done_sectors = 0u64;
+
+        while done_sectors < total_req_sectors {
+            let entry = self.find_entry(cur_sector).ok_or(BlockError::Invalid)?;
+            let offset_in_entry = cur_sector - entry.logical_start;
+            let avail = entry.sector_count - offset_in_entry;
+            let chunk_sectors = (total_req_sectors - done_sectors).min(avail);
+            let byte_start = (done_sectors as usize) * ssz;
+            let byte_end = byte_start + (chunk_sectors as usize) * ssz;
+            let slice = &buf[byte_start..byte_end];
+
+            match &entry.kind {
+                DmTargetKind::Linear {
+                    target,
+                    start_sector,
+                } => {
+                    target.write_sync(start_sector + offset_in_entry, slice)?;
+                }
+                DmTargetKind::Crypt {
+                    target,
+                    start_sector,
+                    key,
+                    iv_offset,
+                } => {
+                    let mut enc = AdmittedVec::try_copy_from_slice(HeapClass::BlockingIo, slice)
+                        .map_err(|_| BlockError::NoMem)?;
+                    for s in 0..chunk_sectors {
+                        let s_off = (s as usize) * ssz;
+                        let iv = iv_offset.wrapping_add(cur_sector.wrapping_add(s));
+                        crypt_transform_sector(
+                            key,
+                            iv,
+                            &mut enc.as_mut_slice()[s_off..s_off + ssz],
+                        );
+                    }
+                    target.write_sync(start_sector + offset_in_entry, enc.as_slice())?;
+                }
+                DmTargetKind::Zero => {}
+                DmTargetKind::Error => {
+                    return Err(BlockError::Io);
+                }
+            }
+
+            cur_sector += chunk_sectors;
+            done_sectors += chunk_sectors;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&self) -> Result<(), BlockError> {
+        for entry in &self.table {
+            match &entry.kind {
+                DmTargetKind::Linear { target, .. } | DmTargetKind::Crypt { target, .. } => {
+                    target.flush()?;
+                }
+                DmTargetKind::Zero => {}
+                DmTargetKind::Error => return Err(BlockError::Io),
+            }
+        }
+        Ok(())
+    }
+
+    fn durability(&self) -> DurabilityGuarantee {
+        let mut strongest = DurabilityGuarantee::WriteThrough;
+        for entry in &self.table {
+            if let DmTargetKind::Linear { target, .. } | DmTargetKind::Crypt { target, .. } =
+                &entry.kind
+            {
+                match target.durability() {
+                    DurabilityGuarantee::Unsupported => return DurabilityGuarantee::Unsupported,
+                    DurabilityGuarantee::FlushBarrier => {
+                        strongest = DurabilityGuarantee::FlushBarrier;
+                    }
+                    DurabilityGuarantee::WriteThrough => {}
+                }
+            }
+        }
+        strongest
+    }
+
+    fn submit_bio(&self, mut bio: Bio) -> Result<(), BlockError> {
+        let result = match bio.op {
+            BioOp::Flush => self.flush().map(|()| 0),
+            BioOp::Read => {
+                let mut cur_sector = bio.sector;
+                let mut total = 0usize;
+                let mut err = None;
+                for vec in bio.vecs.as_mut_slice().iter_mut() {
+                    let ssz = self.sector_size as usize;
+                    let len = vec.len();
+                    if len == 0 || (len % ssz) != 0 {
+                        err = Some(BlockError::Invalid);
+                        break;
+                    }
+                    match self.read_sync(cur_sector, vec.as_mut_slice()) {
+                        Ok(n) => {
+                            total += n;
+                            cur_sector += (len / ssz) as u64;
+                        }
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                match err {
+                    Some(e) => Err(e),
+                    None => Ok(total),
+                }
+            }
+            BioOp::Write => {
+                let mut cur_sector = bio.sector;
+                let mut total = 0usize;
+                let mut err = None;
+                for vec in bio.vecs.as_slice().iter() {
+                    let ssz = self.sector_size as usize;
+                    let len = vec.len();
+                    if len == 0 || (len % ssz) != 0 {
+                        err = Some(BlockError::Invalid);
+                        break;
+                    }
+                    match self.write_sync(cur_sector, vec.as_slice()) {
+                        Ok(n) => {
+                            total += n;
+                            cur_sector += (len / ssz) as u64;
+                        }
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                match err {
+                    Some(e) => Err(e),
+                    None => Ok(total),
+                }
+            }
+            BioOp::Discard => Err(BlockError::NotSupported),
+        };
+        bio.complete(result);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spin::Mutex;
+
+    struct MemBlockDev {
+        name: String,
+        sectors: u64,
+        data: Mutex<Vec<u8>>,
+    }
+
+    impl MemBlockDev {
+        fn new(name: &str, sectors: u64) -> Arc<Self> {
+            Arc::new(Self {
+                name: String::from(name),
+                sectors,
+                data: Mutex::new(alloc::vec![0u8; (sectors as usize) * 512]),
+            })
+        }
+    }
+
+    impl BlockDevice for MemBlockDev {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn capacity_sectors(&self) -> u64 {
+            self.sectors
+        }
+        fn submit_bio(&self, bio: Bio) -> Result<(), BlockError> {
+            bio.complete(Ok(0));
+            Ok(())
+        }
+        fn read_sync(&self, sector: u64, buf: &mut [u8]) -> Result<usize, BlockError> {
+            let off = (sector as usize) * 512;
+            let g = self.data.lock();
+            if off + buf.len() > g.len() {
+                return Err(BlockError::Invalid);
+            }
+            buf.copy_from_slice(&g[off..off + buf.len()]);
+            Ok(buf.len())
+        }
+        fn write_sync(&self, sector: u64, buf: &[u8]) -> Result<usize, BlockError> {
+            let off = (sector as usize) * 512;
+            let mut g = self.data.lock();
+            if off + buf.len() > g.len() {
+                return Err(BlockError::Invalid);
+            }
+            g[off..off + buf.len()].copy_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&self) -> Result<(), BlockError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn dm_linear_spans_multiple_backing_devices_and_splits_boundary_io() {
+        let dev_a = MemBlockDev::new("vda", 8);
+        let dev_b = MemBlockDev::new("vdb", 8);
+
+        let mut table = Vec::new();
+        table.push(DmTableEntry {
+            logical_start: 0,
+            sector_count: 4,
+            kind: DmTargetKind::Linear {
+                target: dev_a.clone(),
+                start_sector: 2,
+            },
+        });
+        table.push(DmTableEntry {
+            logical_start: 4,
+            sector_count: 4,
+            kind: DmTargetKind::Linear {
+                target: dev_b.clone(),
+                start_sector: 1,
+            },
+        });
+        let dm = DmDevice::try_new("dm-0", 512, false, table).expect("create dm-linear");
+        assert_eq!(dm.capacity_sectors(), 8);
+        assert_eq!(dm.dev_major(), DM_DEV_MAJOR);
+
+        // Write 2 sectors spanning the boundary between segment 0 (sector 3 -> dev_a sector 5)
+        // and segment 1 (sector 4 -> dev_b sector 1).
+        let mut payload = [0u8; 1024];
+        payload[..512].fill(0xAA);
+        payload[512..].fill(0x55);
+        dm.write_sync(3, &payload).expect("cross-boundary write");
+
+        let mut verify_a = [0u8; 512];
+        let mut verify_b = [0u8; 512];
+        dev_a.read_sync(5, &mut verify_a).expect("read dev_a");
+        dev_b.read_sync(1, &mut verify_b).expect("read dev_b");
+        assert!(verify_a.iter().all(|&b| b == 0xAA));
+        assert!(verify_b.iter().all(|&b| b == 0x55));
+
+        let mut back = [0u8; 1024];
+        dm.read_sync(3, &mut back).expect("cross-boundary read");
+        assert_eq!(back, payload);
+    }
+
+    #[test]
+    fn dm_crypt_zero_and_error_targets() {
+        let backing = MemBlockDev::new("vdc", 8);
+        let key = [0x42u8; 32];
+        let mut table = Vec::new();
+        table.push(DmTableEntry {
+            logical_start: 0,
+            sector_count: 4,
+            kind: DmTargetKind::Crypt {
+                target: backing.clone(),
+                start_sector: 0,
+                key,
+                iv_offset: 100,
+            },
+        });
+        table.push(DmTableEntry {
+            logical_start: 4,
+            sector_count: 2,
+            kind: DmTargetKind::Zero,
+        });
+        table.push(DmTableEntry {
+            logical_start: 6,
+            sector_count: 2,
+            kind: DmTargetKind::Error,
+        });
+        let dm = DmDevice::try_new("dm-crypt0", 512, false, table).expect("create dm-crypt");
+
+        let plain = [0x7Eu8; 512];
+        dm.write_sync(1, &plain).expect("crypt write");
+        // Backing ciphertext must differ from plaintext!
+        let mut raw_cipher = [0u8; 512];
+        backing.read_sync(1, &mut raw_cipher).expect("raw read");
+        assert_ne!(raw_cipher, plain);
+        // Decrypting read returns exact plaintext!
+        let mut dec = [0u8; 512];
+        dm.read_sync(1, &mut dec).expect("crypt read");
+        assert_eq!(dec, plain);
+
+        // Zero target always reads zeroes.
+        let mut z = [0xffu8; 512];
+        dm.read_sync(4, &mut z).expect("zero read");
+        assert!(z.iter().all(|&b| b == 0));
+
+        // Error target fails closed with Io.
+        assert_eq!(dm.read_sync(6, &mut z), Err(BlockError::Io));
+        assert_eq!(dm.write_sync(6, &plain), Err(BlockError::Io));
+    }
+}

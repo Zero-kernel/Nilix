@@ -2119,6 +2119,33 @@ pub struct VfsPosixLockCallbacks {
 }
 
 static VFS_POSIX_LOCK_CALLBACKS: spin::Once<VfsPosixLockCallbacks> = spin::Once::new();
+
+/// VFS callbacks for file leases (`F_SETLEASE` / `F_GETLEASE`) and opaque
+/// file handles (`name_to_handle_at(303)` / `open_by_handle_at(304)`).
+#[derive(Clone, Copy)]
+pub struct VfsLeaseHandleCallbacks {
+    /// Handle `F_SETLEASE` (1024) or `F_GETLEASE` (1025) on `(fd, cmd, arg)`.
+    pub fcntl_lease: fn(i32, i32, i32) -> Result<usize, SyscallError>,
+    /// Export `(fs_id, ino, mnt_id)` for `(dfd, path, follow, empty_path)`.
+    pub name_to_handle: fn(i32, Option<&str>, bool, bool) -> Result<(u64, u64, i32), SyscallError>,
+    /// Reopen an exported `(fs_id, ino)` handle relative to `mount_fd` with `open_flags`.
+    pub open_by_handle:
+        fn(i32, u64, u64, u32) -> Result<crate::process::FileDescriptor, SyscallError>,
+}
+
+static VFS_LEASE_HANDLE_CALLBACKS: spin::Once<VfsLeaseHandleCallbacks> = spin::Once::new();
+
+pub fn register_vfs_lease_handle_callbacks(callbacks: VfsLeaseHandleCallbacks) {
+    VFS_LEASE_HANDLE_CALLBACKS.call_once(|| callbacks);
+}
+
+#[inline]
+pub(super) fn get_vfs_lease_handle_callbacks(
+) -> Result<&'static VfsLeaseHandleCallbacks, SyscallError> {
+    VFS_LEASE_HANDLE_CALLBACKS
+        .get()
+        .ok_or(SyscallError::EOPNOTSUPP)
+}
 /// VFS callbacks for creating and writing ELF64 core dump files in the dying process's
 /// VFS context without touching its FD table.
 #[derive(Clone, Copy)]
