@@ -91,6 +91,10 @@ fn translate_credentials_for_user_ns(
         cap_effective: creds.cap_effective,
         cap_permitted: creds.cap_permitted,
         cap_inheritable: creds.cap_inheritable,
+        cap_bounding: creds.cap_bounding,
+        cap_ambient: creds.cap_ambient,
+        keepcaps: creds.keepcaps,
+        setgroups_denied: creds.setgroups_denied,
         supplementary_groups: groups,
     })
 }

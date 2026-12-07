@@ -1648,11 +1648,16 @@ pub(super) fn exec_from_bytes(
             creds.egid = transition.new_egid;
             creds.sgid = transition.new_egid;
             creds.fsgid = transition.new_egid;
+            creds.keepcaps = false;
             if transition.new_euid == 0 {
-                creds.cap_permitted = crate::process::CAP_VALID_MASK;
-                creds.cap_effective = crate::process::CAP_VALID_MASK;
+                creds.cap_permitted = creds.cap_bounding & crate::process::CAP_VALID_MASK;
+                creds.cap_effective = creds.cap_permitted;
+                creds.cap_ambient = 0;
             } else {
                 creds.apply_uid_cap_transition(old_uid, old_euid, old_suid);
+                let amb = creds.cap_ambient & creds.cap_bounding & creds.cap_inheritable;
+                creds.cap_permitted |= amb;
+                creds.cap_effective |= amb;
             }
             Ok(crate::process::CredentialMutation::Changed(()))
         });

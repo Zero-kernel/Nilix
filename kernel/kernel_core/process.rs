@@ -513,8 +513,8 @@ pub type CpusetTaskLeftCallback = fn(u32);
 /// skip pattern in syscall_entry_stub to bypass the CR3 switch entirely).
 pub type KptiCr3UpdateCallback = fn(u64, u64);
 
-/// 最大文件描述符数量（每进程，提升至 Linux 默认软上限 / FD_SETSIZE = 1024）
-pub const MAX_FD: i32 = 1024;
+/// 最大文件描述符数量（每进程，提升至 4096 以支持 Go/Python/runc 等并发工作负载）
+pub const MAX_FD: i32 = 4096;
 const FD_RESERVATION_WORDS: usize = (MAX_FD as usize + 63) / 64;
 
 /// Linux mutable open-file-description status bits supported by this kernel.
@@ -3859,7 +3859,7 @@ impl TaskKcovState {
     }
 }
 
-/// Zero-heap inline fixed bitmap tracking `FD_CLOEXEC` across `0..MAX_FD` (128 bytes).
+/// Zero-heap inline fixed bitmap tracking `FD_CLOEXEC` across `0..MAX_FD`.
 ///
 /// Replaces `AdmittedSet<i32>` inside `FdState` so `dup3(O_CLOEXEC)` / `open(O_CLOEXEC)` /
 /// `pipe2(O_CLOEXEC)` + `close()` perform zero heap allocations and zero admission churn.
@@ -6476,6 +6476,15 @@ pub struct Process {
     /// 正值增加被杀概率，负值降低被杀概率
     pub oom_score_adj: i32,
 
+    /// Parent-death signal (`PR_SET_PDEATHSIG`; 0 = disabled, 1..=64 = signal).
+    pub pdeathsig: u8,
+
+    /// True if this process is a child subreaper (`PR_SET_CHILD_SUBREAPER`).
+    pub is_child_subreaper: bool,
+
+    /// Inherited hint indicating an ancestor in the same PID namespace is a subreaper.
+    pub has_child_subreaper: bool,
+
     // ========== 堆管理 (brk) — moved to MmState ==========
 
     // ========== TLS 支持 ==========
@@ -7429,6 +7438,9 @@ impl Process {
                 dl: _,
                 sleep_until_tick: _,
                 oom_score_adj: _,
+                pdeathsig: _,
+                is_child_subreaper: _,
+                has_child_subreaper: _,
                 fs_base: _,
                 gs_base: _,
                 clear_child_tid: _,
@@ -7630,6 +7642,9 @@ impl Process {
         addr_of_mut!((*dst).dl).write(crate::sched_policy::DeadlineEntity::default());
         addr_of_mut!((*dst).sleep_until_tick).write(AtomicU64::new(0));
         addr_of_mut!((*dst).oom_score_adj).write(0);
+        addr_of_mut!((*dst).pdeathsig).write(0);
+        addr_of_mut!((*dst).is_child_subreaper).write(false);
+        addr_of_mut!((*dst).has_child_subreaper).write(false);
         // TLS 支持
         addr_of_mut!((*dst).fs_base).write(0);
         addr_of_mut!((*dst).gs_base).write(0);
@@ -10879,6 +10894,9 @@ fn try_pop_recycled_pcb_for_fork(
                 dl: _,
                 sleep_until_tick: _,
                 oom_score_adj: _,
+                pdeathsig: _,
+                is_child_subreaper: _,
+                has_child_subreaper: _,
                 fs_base: _,
                 gs_base: _,
                 clear_child_tid: _,
@@ -11054,6 +11072,9 @@ fn try_pop_recycled_pcb_for_fork(
         proc.dl.release_bandwidth();
         proc.sleep_until_tick.store(0, Ordering::Release);
         proc.oom_score_adj = 0;
+        proc.pdeathsig = 0;
+        proc.is_child_subreaper = false;
+        proc.has_child_subreaper = false;
         proc.fs_base = 0;
         proc.gs_base = 0;
         proc.clear_child_tid = 0;
@@ -16918,6 +16939,14 @@ pub struct Credentials {
     pub cap_effective: u64,
     pub cap_permitted: u64,
     pub cap_inheritable: u64,
+    /// Linux capability bounding set (`PR_CAPBSET_READ` / `PR_CAPBSET_DROP`).
+    pub cap_bounding: u64,
+    /// Linux ambient capability set (`PR_CAP_AMBIENT`).
+    pub cap_ambient: u64,
+    /// Retain `cap_permitted` across root -> non-root UID transitions (`PR_SET_KEEPCAPS`).
+    pub keepcaps: bool,
+    /// Sticky `/proc/<pid>/setgroups` = "deny" flag (required for unprivileged userns `gid_map`).
+    pub setgroups_denied: bool,
     pub supplementary_groups: AdmittedVec<u32>,
 }
 
@@ -16938,6 +16967,10 @@ impl Credentials {
             cap_effective: caps,
             cap_permitted: caps,
             cap_inheritable: 0,
+            cap_bounding: CAP_VALID_MASK,
+            cap_ambient: 0,
+            keepcaps: false,
+            setgroups_denied: false,
             supplementary_groups: AdmittedVec::new(HeapClass::CoreProcess),
         }
     }
@@ -16959,6 +16992,10 @@ impl Credentials {
             cap_effective: src.cap_effective,
             cap_permitted: src.cap_permitted,
             cap_inheritable: src.cap_inheritable,
+            cap_bounding: src.cap_bounding,
+            cap_ambient: src.cap_ambient,
+            keepcaps: src.keepcaps,
+            setgroups_denied: src.setgroups_denied,
             supplementary_groups,
         })
     }
@@ -16975,10 +17012,17 @@ impl Credentials {
         let had_root = old_uid == 0 || old_euid == 0 || old_suid == 0;
         let has_root = self.uid == 0 || self.euid == 0 || self.suid == 0;
         if had_root && !has_root {
-            self.cap_permitted = 0;
-            self.cap_effective = 0;
+            if !self.keepcaps {
+                self.cap_permitted = 0;
+                self.cap_effective = 0;
+                self.cap_ambient = 0;
+            } else {
+                self.cap_effective = 0;
+                self.cap_ambient = 0;
+            }
         } else if old_euid == 0 && self.euid != 0 {
             self.cap_effective = 0;
+            self.cap_ambient = 0;
         } else if old_euid != 0 && self.euid == 0 {
             self.cap_effective = self.cap_permitted;
         }
@@ -16999,6 +17043,10 @@ pub struct FullCredentialsSnapshot {
     pub cap_effective: u64,
     pub cap_permitted: u64,
     pub cap_inheritable: u64,
+    pub cap_bounding: u64,
+    pub cap_ambient: u64,
+    pub keepcaps: bool,
+    pub setgroups_denied: bool,
 }
 
 impl FullCredentialsSnapshot {
@@ -17015,6 +17063,10 @@ impl FullCredentialsSnapshot {
             cap_effective: c.cap_effective,
             cap_permitted: c.cap_permitted,
             cap_inheritable: c.cap_inheritable,
+            cap_bounding: c.cap_bounding,
+            cap_ambient: c.cap_ambient,
+            keepcaps: c.keepcaps,
+            setgroups_denied: c.setgroups_denied,
         }
     }
 }
@@ -18439,6 +18491,23 @@ pub const NGROUPS_MAX: usize = 256;
 ///
 /// # Returns
 /// 成功返回 Some(())，没有当前进程或权限不足返回 None
+/// Mark `/proc/<pid>/setgroups` as `"deny"` (sticky, Linux user_namespaces(7)).
+pub fn set_process_setgroups_denied(pid: ProcessId) -> Result<(), CredentialsError> {
+    let process = get_process(pid).ok_or(CredentialsError::NoCurrentProcess)?;
+    let credentials = {
+        let proc = process.lock();
+        Arc::clone(&proc.credentials)
+    };
+    credentials.mutate(|creds| {
+        if creds.setgroups_denied {
+            Ok(CredentialMutation::Unchanged(()))
+        } else {
+            creds.setgroups_denied = true;
+            Ok(CredentialMutation::Changed(()))
+        }
+    })
+}
+
 pub fn set_current_supplementary_groups(groups: &[u32]) -> Result<(), CredentialsError> {
     if groups.len() > NGROUPS_MAX {
         return Err(CredentialsError::TooManyGroups);
@@ -18450,7 +18519,7 @@ pub fn set_current_supplementary_groups(groups: &[u32]) -> Result<(), Credential
         Arc::clone(&proc.credentials)
     };
     let old = credentials.mutate(|creds| {
-        if !creds.has_cap(CAP_SETGID) {
+        if creds.setgroups_denied || !creds.has_cap(CAP_SETGID) {
             return Err(CredentialsError::PermissionDenied);
         }
 
@@ -23528,9 +23597,12 @@ fn resolve_reaper_locked(table: &[Option<ProcessArc>], cand: ProcessId) -> Optio
 
 fn reparent_orphans(orphans: &[ProcessId], dying_pid: ProcessId, dying_group: &Arc<ThreadGroup>) {
     const ROOT_INIT_PID: ProcessId = 1;
-    // Bound on namespace nesting (root + MAX_PID_NS_LEVEL levels) ⇒ heap-free
-    // candidate buffer, so this teardown-path function never allocates.
-    const MAX_REAPER_CANDS: usize = crate::pid_namespace::MAX_PID_NS_LEVEL as usize + 1;
+    // Bound on namespace nesting (root + MAX_PID_NS_LEVEL levels + optional subreaper)
+    // ⇒ heap-free candidate buffer, so this teardown-path function never allocates.
+    const MAX_REAPER_CANDS: usize = crate::pid_namespace::MAX_PID_NS_LEVEL as usize + 2;
+    const MAX_PDEATHSIG_BATCH: usize = 64;
+    let mut pdeath_signals: [(ProcessId, u8); MAX_PDEATHSIG_BATCH] = [(0, 0); MAX_PDEATHSIG_BATCH];
+    let mut pdeath_count: usize = 0;
 
     // Single PROCESS_TABLE lock acquisition for the entire
     // reparenting batch. The previous 3-lock-per-orphan pattern had a race:
@@ -23582,8 +23654,9 @@ fn reparent_orphans(orphans: &[ProcessId], dying_pid: ProcessId, dying_group: &A
         // before any adopter is resolved.
         let mut cands: [Option<ProcessId>; MAX_REAPER_CANDS] = [None; MAX_REAPER_CANDS];
         let mut n = 0usize;
-        {
+        let (child_pdeathsig, child_has_subreaper, child_leaf_ns_id) = {
             let child = child_arc.lock();
+            let leaf_ns = child.pid_ns_chain.last().map(|m| m.ns.id());
             for m in child.pid_ns_chain.iter().rev() {
                 if n >= cands.len() {
                     break;
@@ -23596,7 +23669,68 @@ fn reparent_orphans(orphans: &[ProcessId], dying_pid: ProcessId, dying_group: &A
                     n += 1;
                 }
             }
-        } // child PCB lock dropped here
+            (child.pdeathsig, child.has_child_subreaper, leaf_ns)
+        }; // child PCB lock dropped here
+
+        if child_pdeathsig != 0 && pdeath_count < MAX_PDEATHSIG_BATCH {
+            pdeath_signals[pdeath_count] = (child_pid, child_pdeathsig);
+            pdeath_count += 1;
+        }
+
+        // PR_SET_CHILD_SUBREAPER: if an ancestor in the same PID namespace is a
+        // live subreaper, insert it at the front of `cands` ahead of namespace init.
+        if child_has_subreaper && n < cands.len() {
+            let leaf_init = cands[0];
+            let mut cur_anc = table
+                .get(dying_pid)
+                .and_then(|s| s.as_ref())
+                .map(|a| a.lock().ppid)
+                .unwrap_or(0);
+            let mut found_subreaper: Option<ProcessId> = None;
+            for _ in 0..64 {
+                if cur_anc == 0 || cur_anc == child_pid || cur_anc == dying_pid {
+                    break;
+                }
+                if Some(cur_anc) == leaf_init {
+                    break;
+                }
+                let Some(anc_arc) = table.get(cur_anc).and_then(|s| s.clone()) else {
+                    break;
+                };
+                let (anc_is_subreaper, anc_next_ppid, anc_same_ns, anc_alive) = {
+                    let anc = anc_arc.lock();
+                    let anc_ns = anc.pid_ns_chain.last().map(|m| m.ns.id());
+                    let alive = !matches!(anc.state, ProcessState::Zombie | ProcessState::Terminated);
+                    (
+                        anc.is_child_subreaper,
+                        anc.ppid,
+                        anc_ns == child_leaf_ns_id,
+                        alive,
+                    )
+                };
+                if !anc_same_ns {
+                    break;
+                }
+                if anc_is_subreaper && anc_alive {
+                    found_subreaper = Some(cur_anc);
+                    break;
+                }
+                if anc_next_ppid == cur_anc {
+                    break;
+                }
+                cur_anc = anc_next_ppid;
+            }
+            if let Some(sr) = found_subreaper {
+                // Shift existing candidates right by 1 and place subreaper first.
+                let mut i = n;
+                while i > 0 {
+                    cands[i] = cands[i - 1];
+                    i -= 1;
+                }
+                cands[0] = Some(sr);
+                n += 1;
+            }
+        }
 
         // STEP 2: commit to the first LIVE candidate that is neither the orphan
         // itself nor the dying parent.
@@ -23659,6 +23793,12 @@ fn reparent_orphans(orphans: &[ProcessId], dying_pid: ProcessId, dying_group: &A
     }
 
     drop(table);
+
+    for &(target_pid, sig_num) in &pdeath_signals[..pdeath_count] {
+        if let Ok(sig) = crate::signal::Signal::from_raw(sig_num as i32) {
+            let _ = crate::signal::send_signal_kernel(target_pid, sig);
+        }
+    }
 
     if woke_adopter {
         let _ = crate::signal::kernel_kick_published();
@@ -26553,30 +26693,30 @@ mod process_hotpath_tests {
     }
 
     #[test]
-    fn fd_ceiling_1024_rlimit_and_reservation_bitmap() {
-        assert_eq!(MAX_FD, 1024);
-        assert_eq!(FD_RESERVATION_WORDS, 16);
+    fn fd_ceiling_4096_rlimit_and_reservation_bitmap() {
+        assert_eq!(MAX_FD, 4096);
+        assert_eq!(FD_RESERVATION_WORDS, 64);
 
         let limits = default_rlimits();
-        assert_eq!(limits[RLIMIT_NOFILE].rlim_cur, 1024);
-        assert_eq!(limits[RLIMIT_NOFILE].rlim_max, 1024);
+        assert_eq!(limits[RLIMIT_NOFILE].rlim_cur, 4096);
+        assert_eq!(limits[RLIMIT_NOFILE].rlim_max, 4096);
 
         let mut fds = FdState::new();
         assert!(!fds.fd_is_reserved(512));
-        assert!(!fds.fd_is_reserved(1023));
+        assert!(!fds.fd_is_reserved(4095));
         assert!(!fds.set_fd_reserved(512, true));
         assert!(fds.fd_is_reserved(512));
-        assert!(!fds.set_fd_reserved(1023, true));
-        assert!(fds.fd_is_reserved(1023));
+        assert!(!fds.set_fd_reserved(4095, true));
+        assert!(fds.fd_is_reserved(4095));
         // Out-of-range fds fail closed without panicking.
-        assert!(!fds.set_fd_reserved(1024, true));
-        assert!(!fds.fd_is_reserved(1024));
+        assert!(!fds.set_fd_reserved(4096, true));
+        assert!(!fds.fd_is_reserved(4096));
         assert!(!fds.set_fd_reserved(-1, true));
         assert!(!fds.fd_is_reserved(-1));
         assert!(fds.set_fd_reserved(512, false));
         assert!(!fds.fd_is_reserved(512));
-        assert!(fds.set_fd_reserved(1023, false));
-        assert!(!fds.fd_is_reserved(1023));
+        assert!(fds.set_fd_reserved(4095, false));
+        assert!(!fds.fd_is_reserved(4095));
     }
 
     #[test]

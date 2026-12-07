@@ -17,16 +17,31 @@ pub(super) const SECCOMP_MODE_STRICT: usize = 1;
 pub(super) const SECCOMP_MODE_FILTER: usize = 2;
 
 /// prctl option codes (Linux x86_64 ABI)
+pub(super) const PR_SET_PDEATHSIG: i32 = 1;
+pub(super) const PR_GET_PDEATHSIG: i32 = 2;
 pub(super) const PR_GET_DUMPABLE: i32 = 3;
 pub(super) const PR_SET_DUMPABLE: i32 = 4;
+pub(super) const PR_GET_KEEPCAPS: i32 = 7;
+pub(super) const PR_SET_KEEPCAPS: i32 = 8;
 pub(super) const PR_SET_NAME: i32 = 15;
 pub(super) const PR_GET_NAME: i32 = 16;
 pub(super) const PR_GET_SECCOMP: i32 = 21;
 pub(super) const PR_SET_SECCOMP: i32 = 22;
+pub(super) const PR_CAPBSET_READ: i32 = 23;
+pub(super) const PR_CAPBSET_DROP: i32 = 24;
+pub(super) const PR_SET_CHILD_SUBREAPER: i32 = 36;
+pub(super) const PR_GET_CHILD_SUBREAPER: i32 = 37;
 pub(super) const PR_SET_NO_NEW_PRIVS: i32 = 38;
 pub(super) const PR_GET_NO_NEW_PRIVS: i32 = 39;
+pub(super) const PR_CAP_AMBIENT: i32 = 47;
+pub(super) const PR_CAP_AMBIENT_IS_SET: u64 = 1;
+pub(super) const PR_CAP_AMBIENT_RAISE: u64 = 2;
+pub(super) const PR_CAP_AMBIENT_LOWER: u64 = 3;
+pub(super) const PR_CAP_AMBIENT_CLEAR_ALL: u64 = 4;
 pub(super) const PR_GET_SPECULATION_CTRL: i32 = 52;
 pub(super) const PR_SET_SPECULATION_CTRL: i32 = 53;
+pub(super) const PR_SET_VMA: i32 = 0x5356_4d41;
+pub(super) const PR_SET_VMA_ANON_NAME: u64 = 0;
 
 /// Linux prctl(PR_GET/SET_SPECULATION_CTRL) sub-operations and flags (uapi/linux/prctl.h)
 pub(super) const PR_SPEC_STORE_BYPASS: u64 = 0;

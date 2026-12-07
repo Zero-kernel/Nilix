@@ -42,6 +42,28 @@ const MAX_CGROUP_NAMES: usize = 256;
 static CGROUP_NAMES: Mutex<AdmittedVec<(CgroupId, CgroupId, AdmittedString)>> =
     Mutex::new(AdmittedVec::new(HeapClass::Cgroup));
 
+/// Bounded set of cgroup IDs currently marked frozen via `cgroup.freeze`.
+static CGROUP_FROZEN: Mutex<AdmittedVec<CgroupId>> = Mutex::new(AdmittedVec::new(HeapClass::Cgroup));
+
+fn is_cgroup_frozen(cgroup_id: CgroupId) -> bool {
+    CGROUP_FROZEN.lock().as_slice().contains(&cgroup_id)
+}
+
+fn set_cgroup_frozen(cgroup_id: CgroupId, frozen: bool) -> Result<(), FsError> {
+    let mut list = CGROUP_FROZEN.lock();
+    if frozen {
+        if !list.as_slice().contains(&cgroup_id) {
+            if list.len() >= MAX_CGROUP_NAMES {
+                return Err(FsError::NoSpace);
+            }
+            list.try_push(cgroup_id).map_err(|_| FsError::NoMem)?;
+        }
+    } else if let Some(pos) = list.as_slice().iter().position(|&id| id == cgroup_id) {
+        list.remove(pos);
+    }
+    Ok(())
+}
+
 fn register_cgroup_name(
     parent_id: CgroupId,
     child_id: CgroupId,
@@ -182,6 +204,18 @@ enum CtrlKind {
     VfsDirCurrent,
     /// cpu.stat - Hierarchical CPU usage and quota throttle statistics (read-only)
     CpuStat,
+    /// cgroup.threads - List/migrate threads
+    Threads,
+    /// cgroup.events - Populated / frozen state (read-only)
+    Events,
+    /// cgroup.freeze - Freeze / thaw cgroup (0 or 1)
+    Freeze,
+    /// cgroup.type - Cgroup domain type (read-only)
+    Type,
+    /// memory.events - Memory controller event counters (read-only)
+    MemoryEvents,
+    /// pids.events - PIDs controller event counters (read-only)
+    PidsEvents,
 }
 
 impl CtrlKind {
@@ -207,6 +241,12 @@ impl CtrlKind {
             CtrlKind::VfsDirMax => "vfs_dir.max",
             CtrlKind::VfsDirCurrent => "vfs_dir.current",
             CtrlKind::CpuStat => "cpu.stat",
+            CtrlKind::Threads => "cgroup.threads",
+            CtrlKind::Events => "cgroup.events",
+            CtrlKind::Freeze => "cgroup.freeze",
+            CtrlKind::Type => "cgroup.type",
+            CtrlKind::MemoryEvents => "memory.events",
+            CtrlKind::PidsEvents => "pids.events",
         }
     }
 
@@ -223,6 +263,10 @@ impl CtrlKind {
                 | CtrlKind::PortsCurrent
                 | CtrlKind::VfsDirCurrent
                 | CtrlKind::CpuStat
+                | CtrlKind::Events
+                | CtrlKind::Type
+                | CtrlKind::MemoryEvents
+                | CtrlKind::PidsEvents
         )
     }
 
@@ -232,10 +276,13 @@ impl CtrlKind {
             CtrlKind::CpuWeight | CtrlKind::CpuMax | CtrlKind::CpuStat => {
                 Some(CgroupControllers::CPU)
             }
-            CtrlKind::MemoryMax | CtrlKind::MemoryHigh | CtrlKind::MemoryCurrent => {
-                Some(CgroupControllers::MEMORY)
+            CtrlKind::MemoryMax
+            | CtrlKind::MemoryHigh
+            | CtrlKind::MemoryCurrent
+            | CtrlKind::MemoryEvents => Some(CgroupControllers::MEMORY),
+            CtrlKind::PidsMax | CtrlKind::PidsCurrent | CtrlKind::PidsEvents => {
+                Some(CgroupControllers::PIDS)
             }
-            CtrlKind::PidsMax | CtrlKind::PidsCurrent => Some(CgroupControllers::PIDS),
             CtrlKind::IoMax | CtrlKind::IoStat => Some(CgroupControllers::IO),
             CtrlKind::FilesMax | CtrlKind::FilesCurrent => Some(CgroupControllers::FILES),
             CtrlKind::PortsMax | CtrlKind::PortsCurrent => Some(CgroupControllers::NET),
@@ -267,6 +314,13 @@ impl CtrlKind {
             CtrlKind::VfsDirMax,
             CtrlKind::VfsDirCurrent,
             CtrlKind::CpuStat,
+            // OCI / runc cgroup v2 standard files — appended last for inode stability.
+            CtrlKind::Threads,
+            CtrlKind::Events,
+            CtrlKind::Freeze,
+            CtrlKind::Type,
+            CtrlKind::MemoryEvents,
+            CtrlKind::PidsEvents,
         ]
     }
 
@@ -297,6 +351,12 @@ impl CtrlKind {
             "vfs_dir.max" => Some(CtrlKind::VfsDirMax),
             "vfs_dir.current" => Some(CtrlKind::VfsDirCurrent),
             "cpu.stat" => Some(CtrlKind::CpuStat),
+            "cgroup.threads" => Some(CtrlKind::Threads),
+            "cgroup.events" => Some(CtrlKind::Events),
+            "cgroup.freeze" => Some(CtrlKind::Freeze),
+            "cgroup.type" => Some(CtrlKind::Type),
+            "memory.events" => Some(CtrlKind::MemoryEvents),
+            "pids.events" => Some(CtrlKind::PidsEvents),
             _ => None,
         }
     }
@@ -843,7 +903,7 @@ impl CgroupCtrlInode {
         let stats = cgroup.get_stats();
 
         match self.kind {
-            CtrlKind::Procs => {
+            CtrlKind::Procs | CtrlKind::Threads => {
                 // List attached task PIDs
                 let mut pids = String::new();
                 // Note: We don't have direct access to process list here
@@ -962,6 +1022,23 @@ impl CgroupCtrlInode {
                 }
                 s
             }
+            CtrlKind::Events => {
+                let populated = usize::from(stats.pids_current > 0);
+                let frozen = usize::from(is_cgroup_frozen(self.cgroup_id));
+                format!("populated {}\nfrozen {}\n", populated, frozen)
+            }
+            CtrlKind::Freeze => {
+                if is_cgroup_frozen(self.cgroup_id) {
+                    String::from("1\n")
+                } else {
+                    String::from("0\n")
+                }
+            }
+            CtrlKind::Type => String::from("domain\n"),
+            CtrlKind::MemoryEvents => {
+                String::from("low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n")
+            }
+            CtrlKind::PidsEvents => String::from("max 0\n"),
         }
     }
 
@@ -992,7 +1069,7 @@ impl CgroupCtrlInode {
         let data = data.trim();
 
         match self.kind {
-            CtrlKind::Procs => {
+            CtrlKind::Procs | CtrlKind::Threads => {
                 // CF-1 FIX: Parse PID and properly migrate task between cgroups
                 let pid_num: u64 = data.parse().map_err(|_| FsError::Invalid)?;
                 let pid = usize::try_from(pid_num).map_err(|_| FsError::Invalid)?;
@@ -1380,6 +1457,16 @@ impl CgroupCtrlInode {
                 };
                 apply_limit(&cgroup, &limits, is_delegate)?;
                 Ok(())
+            }
+            CtrlKind::Freeze => {
+                if self.cgroup_id == 0 {
+                    return Err(FsError::Invalid);
+                }
+                match data {
+                    "0" => set_cgroup_frozen(self.cgroup_id, false),
+                    "1" => set_cgroup_frozen(self.cgroup_id, true),
+                    _ => Err(FsError::Invalid),
+                }
             }
             _ => Err(FsError::NotSupported),
         }

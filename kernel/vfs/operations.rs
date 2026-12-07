@@ -927,9 +927,42 @@ impl Vfs {
         source: Option<Arc<crate::path::MountSource>>,
         retirement: &Arc<Retirement<Mount>>,
     ) -> Result<(), FsError> {
+        self.insert_mount_with_root_and_fs_state(
+            owner_table,
+            view,
+            covered,
+            fs,
+            None,
+            flags,
+            propagation,
+            shared_fs_state,
+            source,
+            retirement,
+        )
+        .map(|_| ())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_mount_with_root_and_fs_state(
+        &self,
+        owner_table: &Arc<NamespaceMountTable>,
+        view: &mut MountView,
+        covered: Option<&ResolvedPath>,
+        fs: Arc<dyn FileSystem>,
+        root_override: Option<Arc<dyn Inode>>,
+        flags: u64,
+        propagation: u32,
+        shared_fs_state: Option<Arc<crate::path::FsWriteState>>,
+        source: Option<Arc<crate::path::MountSource>>,
+        retirement: &Arc<Retirement<Mount>>,
+    ) -> Result<Arc<Mount>, FsError> {
         if view.mounts.len() >= crate::mount_namespace::MAX_MOUNTS_PER_NS {
             return Err(FsError::NoMem);
         }
+        let mount_root = match root_override {
+            Some(ref r) => r.clone(),
+            None => fs.root_inode(),
+        };
         if let Some(covered) = covered {
             if !view
                 .mounts
@@ -938,11 +971,15 @@ impl Vfs {
             {
                 return Err(FsError::NotFound);
             }
-            if !covered.inode.is_dir() {
+            if root_override.is_some() {
+                if mount_root.is_dir() != covered.inode.is_dir() {
+                    return Err(FsError::NotDir);
+                }
+            } else if !covered.inode.is_dir() {
                 return Err(FsError::NotDir);
             }
             if Some(covered.mount.id) == view.root
-                && covered.inode.ino() == covered.mount.fs.root_inode().ino()
+                && covered.inode.ino() == covered.mount.root_inode().ino()
             {
                 return Err(FsError::Busy);
             }
@@ -954,10 +991,15 @@ impl Vfs {
             }) {
                 return Err(FsError::Busy);
             }
-        } else if view.root.is_some() {
-            return Err(FsError::Exists);
+        } else {
+            if view.root.is_some() {
+                return Err(FsError::Exists);
+            }
+            if !mount_root.is_dir() {
+                return Err(FsError::NotDir);
+            }
         }
-        if !fs.root_inode().is_dir() {
+        if root_override.is_none() && !mount_root.is_dir() {
             return Err(FsError::NotDir);
         }
         let fs_state = match shared_fs_state {
@@ -966,8 +1008,9 @@ impl Vfs {
                 crate::path::FsWriteState::try_new((flags & crate::path::MOUNT_FLAG_RDONLY) != 0)?
             }
         };
-        let mount = Mount::try_new_with_fs_state(
+        let mount = Mount::try_new_with_root_and_fs_state(
             fs,
+            mount_root,
             covered,
             flags,
             propagation,
@@ -977,6 +1020,7 @@ impl Vfs {
         )?;
         mount.bind_owner_table(view.ns_id, owner_table);
         let id = mount.id;
+        let ret = mount.clone();
         view.mounts
             .try_insert(id, mount)
             .map_err(|_| FsError::NoMem)?;
@@ -984,7 +1028,7 @@ impl Vfs {
             view.root = Some(id);
         }
         view.recompute_covered_bloom();
-        Ok(())
+        Ok(ret)
     }
 
     pub fn mount(&self, name: &str, fs: Arc<dyn FileSystem>) -> Result<(), FsError> {
@@ -1059,7 +1103,7 @@ impl Vfs {
                     }
                 }
                 if Some(target.mount.id) == view.root
-                    || target.inode.ino() != target.mount.fs.root_inode().ino()
+                    || target.inode.ino() != target.mount.root_inode().ino()
                 {
                     return Err(FsError::Busy);
                 }
@@ -1224,7 +1268,8 @@ impl Vfs {
         let (covered, covered_blocking) = self
             .lookup_using_tracked(target, ResolveFlags::empty(), FinalLink::Follow, &context)
             .map_err(crate::manager::fs_error_to_syscall)?;
-        if !covered.inode.is_dir() {
+        let allow_non_dir_target = (flags & (MS_BIND | MS_REMOUNT | MS_MOVE | MS_PROPAGATION_MASK)) != 0;
+        if !allow_non_dir_target && !covered.inode.is_dir() {
             return Err(SyscallError::ENOTDIR);
         }
 
@@ -1308,7 +1353,7 @@ impl Vfs {
             {
                 return Err(SyscallError::EINVAL);
             }
-            if current.inode.ino() != current.mount.fs.root_inode().ino() {
+            if current.inode.ino() != current.mount.root_inode().ino() {
                 return Err(SyscallError::EINVAL);
             }
             if (remount_flags & MS_RDONLY) == 0 && current.mount.fs.is_inherently_readonly() {
@@ -1329,14 +1374,11 @@ impl Vfs {
             return Ok(());
         }
 
-        // Mode 2: MS_BIND (mount-root bind mount; refuses MS_UNBINDABLE sources).
+        // Mode 2: MS_BIND (mount-root, subdirectory, single-file, and MS_BIND | MS_REC
+        // recursive bind mounts; refuses MS_UNBINDABLE sources).
         // Linux `mount(2)` ignores the `data` option string on initial `MS_BIND`.
         if (flags & MS_BIND) != 0 {
-            if (flags & MS_REC) != 0 {
-                // Recursive bind-mount subtree cloning is not yet implemented;
-                // fail closed instead of silently publishing only the root mount.
-                return Err(SyscallError::EOPNOTSUPP);
-            }
+            let recursive = (flags & MS_REC) != 0;
             let src_path = match source {
                 Some(s) if !s.is_empty() => s,
                 _ => return Err(SyscallError::ENOENT),
@@ -1344,7 +1386,7 @@ impl Vfs {
             let (src_resolved, src_blocking) = self
                 .lookup_using_tracked(src_path, ResolveFlags::empty(), FinalLink::Follow, &context)
                 .map_err(crate::manager::fs_error_to_syscall)?;
-            if !src_resolved.inode.is_dir() {
+            if src_resolved.inode.is_dir() != covered.inode.is_dir() {
                 return Err(SyscallError::ENOTDIR);
             }
             let topology = topology::write();
@@ -1401,8 +1443,8 @@ impl Vfs {
             {
                 return Err(SyscallError::EINVAL);
             }
-            if current_src.inode.ino() != current_src.mount.fs.root_inode().ino() {
-                return Err(SyscallError::EOPNOTSUPP);
+            if current_src.inode.is_dir() != current_dst.inode.is_dir() {
+                return Err(SyscallError::ENOTDIR);
             }
             if current_src.mount.is_unbindable() {
                 return Err(SyscallError::EINVAL);
@@ -1411,23 +1453,110 @@ impl Vfs {
             // the initial `MS_BIND`, inheriting the source mount's flags verbatim;
             // per-mount flags are updated separately via `MS_REMOUNT | MS_BIND`.
             let bind_flags = current_src.mount.flags();
-            return self
-                .insert_mount_with_optional_fs_state(
+            let src_is_mount_root =
+                current_src.inode.ino() == current_src.mount.root_inode().ino();
+            let root_bind = self
+                .insert_mount_with_root_and_fs_state(
                     &table,
                     &mut view,
                     Some(&current_dst),
                     current_src.mount.fs.clone(),
+                    Some(current_src.inode.clone()),
                     bind_flags,
                     crate::path::MOUNT_PROP_PRIVATE,
                     Some(Arc::clone(&current_src.mount.state.fs_state)),
                     current_src.mount.state.source.clone(),
                     &retirement,
                 )
-                .map_err(crate::manager::fs_error_to_syscall);
+                .map_err(crate::manager::fs_error_to_syscall)?;
+
+            // Recursive `MS_BIND | MS_REC`: clone non-unbindable descendant mounts
+            // under the source mount root onto the newly bound subtree.
+            if recursive && src_is_mount_root {
+                let mut inserted_ids: mm::AdmittedVec<u64> =
+                    mm::AdmittedVec::new(mm::HeapClass::Vfs);
+                if inserted_ids.try_push(root_bind.id).is_err() {
+                    let _ = view.mounts.remove(&root_bind.id);
+                    view.recompute_covered_bloom();
+                    return Err(SyscallError::ENOMEM);
+                }
+                let mut queue: mm::AdmittedVec<(u64, Arc<Mount>)> =
+                    mm::AdmittedVec::new(mm::HeapClass::Vfs);
+                if queue.try_push((current_src.mount.id, root_bind)).is_err() {
+                    let _ = view.mounts.remove(&inserted_ids[0]);
+                    view.recompute_covered_bloom();
+                    return Err(SyscallError::ENOMEM);
+                }
+                let mut q_idx = 0usize;
+                let mut clone_err: Option<FsError> = None;
+                'bfs: while q_idx < queue.len() {
+                    let (src_parent_id, dst_parent_mount) = queue[q_idx].clone();
+                    q_idx += 1;
+                    let mut children: mm::AdmittedVec<Arc<Mount>> =
+                        mm::AdmittedVec::new(mm::HeapClass::Vfs);
+                    for m in view.mounts.values() {
+                        if m.parent_id == src_parent_id
+                            && m.covered.is_some()
+                            && !m.is_unbindable()
+                            && !inserted_ids.as_slice().contains(&m.id)
+                        {
+                            if children.try_push(m.clone()).is_err() {
+                                clone_err = Some(FsError::NoMem);
+                                break 'bfs;
+                            }
+                        }
+                    }
+                    for child in children.iter() {
+                        let Some(cov_inode) = child.covered.as_ref() else {
+                            continue;
+                        };
+                        let dst_cov = ResolvedPath {
+                            mount: dst_parent_mount.clone(),
+                            inode: cov_inode.clone(),
+                            epoch: view.epoch,
+                        };
+                        match self.insert_mount_with_root_and_fs_state(
+                            &table,
+                            &mut view,
+                            Some(&dst_cov),
+                            child.fs.clone(),
+                            Some(child.root_inode()),
+                            child.flags(),
+                            crate::path::MOUNT_PROP_PRIVATE,
+                            Some(Arc::clone(&child.state.fs_state)),
+                            child.state.source.clone(),
+                            &retirement,
+                        ) {
+                            Ok(cloned_child) => {
+                                let cid = cloned_child.id;
+                                if inserted_ids.try_push(cid).is_err()
+                                    || queue.try_push((child.id, cloned_child)).is_err()
+                                {
+                                    let _ = view.mounts.remove(&cid);
+                                    clone_err = Some(FsError::NoMem);
+                                    break 'bfs;
+                                }
+                            }
+                            Err(e) => {
+                                clone_err = Some(e);
+                                break 'bfs;
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = clone_err {
+                    for &mid in inserted_ids.as_slice().iter().rev() {
+                        let _ = view.mounts.remove(&mid);
+                    }
+                    view.recompute_covered_bloom();
+                    return Err(crate::manager::fs_error_to_syscall(err));
+                }
+            }
+            return Ok(());
         }
 
-        // Mode 3: Propagation-only change (persists MS_PRIVATE / MS_UNBINDABLE with
-        // optional MS_REC; returns EOPNOTSUPP for unmodeled MS_SHARED / MS_SLAVE).
+        // Mode 3: Propagation-only change (persists MS_PRIVATE / MS_UNBINDABLE /
+        // MS_SLAVE / MS_SHARED with optional MS_REC).
         if prop_bits != 0 && (flags & MS_MOVE) == 0 {
             // Linux `do_change_type` rejects any flag outside the selected
             // propagation mode, `MS_REC`, and `MS_SILENT`, and ignores `data`.
@@ -1437,7 +1566,8 @@ impl Vfs {
             let new_prop = match prop_bits {
                 MS_PRIVATE => crate::path::MOUNT_PROP_PRIVATE,
                 MS_UNBINDABLE => crate::path::MOUNT_PROP_UNBINDABLE,
-                MS_SHARED | MS_SLAVE => return Err(SyscallError::EOPNOTSUPP),
+                MS_SLAVE => crate::path::MOUNT_PROP_SLAVE,
+                MS_SHARED => crate::path::MOUNT_PROP_SHARED,
                 _ => return Err(SyscallError::EINVAL),
             };
             let _topology = topology::write();
@@ -1471,7 +1601,7 @@ impl Vfs {
             {
                 return Err(SyscallError::EINVAL);
             }
-            if current.inode.ino() != current.mount.fs.root_inode().ino() {
+            if current.inode.ino() != current.mount.root_inode().ino() {
                 return Err(SyscallError::EINVAL);
             }
             if (flags & MS_REC) != 0 {
@@ -1560,7 +1690,7 @@ impl Vfs {
                     return Err(SyscallError::EINVAL);
                 }
                 if Some(current_src.mount.id) == view.root
-                    || current_src.inode.ino() != current_src.mount.fs.root_inode().ino()
+                    || current_src.inode.ino() != current_src.mount.root_inode().ino()
                 {
                     return Err(SyscallError::EINVAL);
                 }
@@ -1584,7 +1714,7 @@ impl Vfs {
                 // already covered by another mount (stacking onto the top mount
                 // root of a non-root mount point is allowed).
                 if (Some(current_dst.mount.id) == view.root
-                    && current_dst.inode.ino() == current_dst.mount.fs.root_inode().ino())
+                    && current_dst.inode.ino() == current_dst.mount.root_inode().ino())
                     || view.mounts.values().any(|m| {
                         m.parent_id == current_dst.mount.id
                             && m.covered_fs_id == current_dst.inode.fs_id()
@@ -1593,9 +1723,10 @@ impl Vfs {
                 {
                     return Err(SyscallError::EBUSY);
                 }
-                let replacement = Mount::try_represent_with_state(
+                let replacement = Mount::try_represent_with_root_and_state(
                     current_src.mount.id,
                     current_src.mount.fs.clone(),
+                    current_src.mount.root.clone(),
                     Some(&current_dst),
                     Arc::clone(&current_src.mount.state),
                     &retirement,
@@ -2457,7 +2588,7 @@ impl Vfs {
                     return Err(SyscallError::EAGAIN);
                 }
             }
-            if target.inode.ino() != target.mount.fs.root_inode().ino() {
+            if target.inode.ino() != target.mount.root_inode().ino() {
                 return Err(SyscallError::EINVAL);
             }
             let target_mount_id = target.mount.id;
@@ -8978,7 +9109,9 @@ impl Vfs {
         }
         let new_prop = match propagation {
             0 => None,
-            MS_PRIVATE | MS_SLAVE | MS_SHARED => Some(crate::path::MOUNT_PROP_PRIVATE),
+            MS_PRIVATE => Some(crate::path::MOUNT_PROP_PRIVATE),
+            MS_SLAVE => Some(crate::path::MOUNT_PROP_SLAVE),
+            MS_SHARED => Some(crate::path::MOUNT_PROP_SHARED),
             MS_UNBINDABLE => Some(crate::path::MOUNT_PROP_UNBINDABLE),
             _ => return Err(FsError::Invalid),
         };
@@ -9696,7 +9829,7 @@ impl Vfs {
             {
                 return Err(FsError::Invalid);
             }
-            if resolved.inode.ino() != resolved.mount.fs.root_inode().ino() {
+            if resolved.inode.ino() != resolved.mount.root_inode().ino() {
                 return Err(FsError::NotSupported);
             }
             if resolved.mount.is_unbindable() {
@@ -9860,7 +9993,7 @@ impl Vfs {
             return Err(SyscallError::ENOTDIR);
         }
         if Some(target.mount.id) == view.root
-            && target.inode.ino() == target.mount.fs.root_inode().ino()
+            && target.inode.ino() == target.mount.root_inode().ino()
         {
             return Err(SyscallError::EBUSY);
         }
@@ -10059,7 +10192,7 @@ impl Vfs {
                 return Err(SyscallError::EINVAL);
             }
             if Some(current_src.mount.id) == view.root
-                || current_src.inode.ino() != current_src.mount.fs.root_inode().ino()
+                || current_src.inode.ino() != current_src.mount.root_inode().ino()
             {
                 return Err(SyscallError::EINVAL);
             }
@@ -10075,7 +10208,7 @@ impl Vfs {
                 cursor = m.parent.as_ref().map(|e| Arc::clone(e));
             }
             if (Some(current_dst.mount.id) == view.root
-                && current_dst.inode.ino() == current_dst.mount.fs.root_inode().ino())
+                && current_dst.inode.ino() == current_dst.mount.root_inode().ino())
                 || view.mounts.values().any(|m| {
                     m.parent_id == current_dst.mount.id
                         && m.covered_fs_id == current_dst.inode.fs_id()
@@ -10115,9 +10248,10 @@ impl Vfs {
                         epoch: view.epoch,
                     }
                 };
-                let replacement = Mount::try_represent_with_state(
+                let replacement = Mount::try_represent_with_root_and_state(
                     old_m.id,
                     old_m.fs.clone(),
+                    old_m.root.clone(),
                     Some(&covered_rp),
                     Arc::clone(&old_m.state),
                     &retirement,
@@ -10889,7 +11023,7 @@ impl Vfs {
         let view = locks.view();
         if new_root.mount.id == root.mount.id
             || !view.mounts.contains_key(&new_root.mount.id)
-            || new_root.inode.ino() != new_root.mount.fs.root_inode().ino()
+            || new_root.inode.ino() != new_root.mount.root_inode().ino()
             || new_root.mount.parent.is_none()
             || put_old.mount.id != new_root.mount.id
             || put_old.same(&new_root)
@@ -10986,7 +11120,7 @@ impl Vfs {
                 }
                 if cn.mount.id == root.mount.id
                     || !view.mounts.contains_key(&cn.mount.id)
-                    || cn.inode.ino() != cn.mount.fs.root_inode().ino()
+                    || cn.inode.ino() != cn.mount.root_inode().ino()
                     || cn.mount.parent.is_none()
                     || co.mount.id != cn.mount.id
                     || co.same(&cn)
@@ -14122,12 +14256,13 @@ mod tests {
         assert!(setid.setuid.is_none() && setid.setgid.is_none());
         drop(exec_handle);
 
-        // 5. Propagation: MS_SHARED returns EOPNOTSUPP; MS_UNBINDABLE blocks MS_BIND;
-        // MS_PRIVATE restores bindability.
-        assert_eq!(
-            vfs.mount_syscall_with_context(None, "/m1", None, MS_SHARED, None, true, opt_ctx()),
-            Err(SyscallError::EOPNOTSUPP)
-        );
+        // 5. Propagation: MS_SHARED and MS_SLAVE persist peer-group state;
+        // MS_UNBINDABLE blocks MS_BIND; MS_PRIVATE restores bindability.
+        vfs.mount_syscall_with_context(None, "/m1", None, MS_SHARED, None, true, opt_ctx())
+            .expect("set MS_SHARED");
+        const MS_SLAVE: u64 = 1 << 19;
+        vfs.mount_syscall_with_context(None, "/m1", None, MS_SLAVE, None, true, opt_ctx())
+            .expect("set MS_SLAVE");
         vfs.mount_syscall_with_context(None, "/m1", None, MS_UNBINDABLE, None, true, opt_ctx())
             .expect("set MS_UNBINDABLE");
         assert_eq!(
@@ -14345,10 +14480,11 @@ mod tests {
         vfs.umount2_syscall_with_context("/m2", 0, true, opt_ctx())
             .expect("unmount /m2 after closing last descriptor");
 
-        // 10. Regression checks: MS_BIND|MS_REC and MS_SYNCHRONOUS return EOPNOTSUPP,
-        // stat_using clears MNT_EXPIRE, MS_NOEXEC disables mmap_backing allows_exec(),
-        // writable MAP_SHARED keeps active_writers > 0 after FD close, and inherited
-        // parent DirectoryHandles in a child mount namespace resolve to child's Mount.
+        // 10. Regression checks: MS_SYNCHRONOUS returns EOPNOTSUPP, MS_BIND|MS_REC
+        // clones the mount subtree cleanly, stat_using clears MNT_EXPIRE, MS_NOEXEC
+        // disables mmap_backing allows_exec(), writable MAP_SHARED keeps
+        // active_writers > 0 after FD close, and inherited parent DirectoryHandles
+        // in a child mount namespace resolve to child's Mount.
         const MS_SYNCHRONOUS: u64 = 16;
         const MS_REC: u64 = 16384;
         assert_eq!(
@@ -14373,18 +14509,18 @@ mod tests {
             opt_ctx(),
         )
         .expect("mount /m1 with MS_NOEXEC");
-        assert_eq!(
-            vfs.mount_syscall_with_context(
-                Some("/m1"),
-                "/m2",
-                None,
-                MS_BIND | MS_REC,
-                None,
-                true,
-                opt_ctx(),
-            ),
-            Err(SyscallError::EOPNOTSUPP)
-        );
+        vfs.mount_syscall_with_context(
+            Some("/m1"),
+            "/m2",
+            None,
+            MS_BIND | MS_REC,
+            None,
+            true,
+            opt_ctx(),
+        )
+        .expect("recursive MS_BIND | MS_REC succeeds");
+        vfs.umount2_syscall_with_context("/m2", 0, true, opt_ctx())
+            .expect("unmount /m2 after MS_BIND | MS_REC");
 
         let f_mm = vfs
             .create_trusted("/m1/map.bin", FileMode::regular(0o644))
@@ -15072,5 +15208,241 @@ mod tests {
         );
         vfs.umount2_syscall_with_context("/merged", 0, true, Some(root_ctx()))
             .expect("umount lower-only /merged");
+    }
+
+    #[test]
+    fn test_bind_mount_subdir_file_recursive_and_propagation() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let vfs = crate::manager::Vfs::new();
+        let root_ram = crate::ramfs::RamFs::try_new().expect("root ramfs");
+        vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/", root_ram)
+            .expect("mount root");
+
+        let root_ctx = || context_at(&vfs, "/", "/", 0);
+
+        const MS_BIND: u64 = 4096;
+        const MS_REC: u64 = 16384;
+        const MS_PRIVATE: u64 = 1 << 18;
+        const MS_SLAVE: u64 = 1 << 19;
+        const MS_SHARED: u64 = 1 << 20;
+
+        for dir in [
+            "/src",
+            "/src/sub",
+            "/dst_sub",
+            "/rec_src",
+            "/rec_src/child",
+            "/rec_dst",
+        ] {
+            let _ = vfs
+                .create_trusted(dir, FileMode::directory(0o755))
+                .expect("mkdir");
+        }
+        // Populate subdirectory file and standalone single-file bind source/target.
+        let sub_f = vfs
+            .create_trusted("/src/sub/hello.txt", FileMode::regular(0o644))
+            .expect("create sub file");
+        sub_f.write_at(0, b"SUBDIR-BIND-OK").expect("write sub file");
+        drop(sub_f);
+
+        let src_file = vfs
+            .create_trusted("/src/resolv.conf", FileMode::regular(0o644))
+            .expect("create src file");
+        src_file
+            .write_at(0, b"nameserver 10.0.2.3\n")
+            .expect("write src file");
+        drop(src_file);
+
+        let dst_file = vfs
+            .create_trusted("/dst_resolv.conf", FileMode::regular(0o644))
+            .expect("create dst file");
+        dst_file.write_at(0, b"old").expect("write dst file");
+        drop(dst_file);
+
+        // 1. Subdirectory bind mount: /src/sub -> /dst_sub
+        vfs.mount_syscall_with_context(
+            Some("/src/sub"),
+            "/dst_sub",
+            None,
+            MS_BIND,
+            None,
+            true,
+            Some(root_ctx()),
+        )
+        .expect("subdirectory MS_BIND succeeds");
+        let bound_sub = vfs
+            .lookup_using(
+                "/dst_sub/hello.txt",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx(),
+            )
+            .expect("lookup through subdir bind mount");
+        let mut buf = [0u8; 32];
+        let n = bound_sub
+            .inode
+            .read_at(0, &mut buf)
+            .expect("read bound sub file");
+        assert_eq!(&buf[..n], b"SUBDIR-BIND-OK");
+
+        // 2. Single-file bind mount: /src/resolv.conf -> /dst_resolv.conf
+        vfs.mount_syscall_with_context(
+            Some("/src/resolv.conf"),
+            "/dst_resolv.conf",
+            None,
+            MS_BIND,
+            None,
+            true,
+            Some(root_ctx()),
+        )
+        .expect("single-file MS_BIND succeeds");
+        let bound_file = vfs
+            .lookup_using(
+                "/dst_resolv.conf",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx(),
+            )
+            .expect("lookup bound file");
+        let n2 = bound_file
+            .inode
+            .read_at(0, &mut buf)
+            .expect("read bound file");
+        assert_eq!(&buf[..n2], b"nameserver 10.0.2.3\n");
+
+        // Mismatched dir -> file bind must fail with ENOTDIR.
+        assert_eq!(
+            vfs.mount_syscall_with_context(
+                Some("/src/sub"),
+                "/dst_resolv.conf",
+                None,
+                MS_BIND,
+                None,
+                true,
+                Some(root_ctx()),
+            ),
+            Err(SyscallError::ENOTDIR)
+        );
+
+        // 3. Recursive MS_BIND | MS_REC clones nested child mount.
+        vfs.mount_syscall_with_context(
+            None,
+            "/rec_src",
+            Some("tmpfs"),
+            0,
+            None,
+            true,
+            Some(root_ctx()),
+        )
+        .expect("mount /rec_src tmpfs");
+        let _ = vfs
+            .create_trusted("/rec_src/nested", FileMode::directory(0o755))
+            .expect("mkdir /rec_src/nested");
+        vfs.mount_syscall_with_context(
+            None,
+            "/rec_src/nested",
+            Some("tmpfs"),
+            0,
+            None,
+            true,
+            Some(root_ctx()),
+        )
+        .expect("mount nested tmpfs");
+        let nf = vfs
+            .create_trusted("/rec_src/nested/token", FileMode::regular(0o644))
+            .expect("create nested token");
+        nf.write_at(0, b"RBIND-NESTED").expect("write nested token");
+        drop(nf);
+
+        vfs.mount_syscall_with_context(
+            Some("/rec_src"),
+            "/rec_dst",
+            None,
+            MS_BIND | MS_REC,
+            None,
+            true,
+            Some(root_ctx()),
+        )
+        .expect("MS_BIND | MS_REC succeeds");
+        let cloned_nf = vfs
+            .lookup_using(
+                "/rec_dst/nested/token",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx(),
+            )
+            .expect("lookup nested token through MS_BIND | MS_REC");
+        let n3 = cloned_nf
+            .inode
+            .read_at(0, &mut buf)
+            .expect("read nested token");
+        assert_eq!(&buf[..n3], b"RBIND-NESTED");
+
+        // 4. MS_SHARED and MS_SLAVE | MS_REC succeed and emit mountinfo tags.
+        vfs.mount_syscall_with_context(
+            None,
+            "/rec_dst",
+            None,
+            MS_SHARED | MS_REC,
+            None,
+            true,
+            Some(root_ctx()),
+        )
+        .expect("MS_SHARED | MS_REC");
+        let mi_shared = vfs
+            .render_mountinfo_for_process(&ROOT_MNT_NAMESPACE, &root_ctx().fs.root)
+            .expect("render mountinfo shared");
+        assert!(
+            mi_shared.as_str().contains(" shared:"),
+            "expected shared:<id> in mountinfo: {}",
+            mi_shared.as_str()
+        );
+        vfs.mount_syscall_with_context(
+            None,
+            "/rec_dst",
+            None,
+            MS_SLAVE | MS_REC,
+            None,
+            true,
+            Some(root_ctx()),
+        )
+        .expect("MS_SLAVE | MS_REC");
+        let mi_slave = vfs
+            .render_mountinfo_for_process(&ROOT_MNT_NAMESPACE, &root_ctx().fs.root)
+            .expect("render mountinfo slave");
+        assert!(
+            mi_slave.as_str().contains(" master:"),
+            "expected master:<id> in mountinfo: {}",
+            mi_slave.as_str()
+        );
+        vfs.mount_syscall_with_context(
+            None,
+            "/rec_dst",
+            None,
+            MS_PRIVATE | MS_REC,
+            None,
+            true,
+            Some(root_ctx()),
+        )
+        .expect("MS_PRIVATE | MS_REC");
+
+        // Clean unmounts including single-file bind mount.
+        drop(bound_sub);
+        drop(bound_file);
+        drop(cloned_nf);
+        vfs.umount2_syscall_with_context("/dst_resolv.conf", 0, true, Some(root_ctx()))
+            .expect("umount single-file bind mount");
+        vfs.umount2_syscall_with_context("/dst_sub", 0, true, Some(root_ctx()))
+            .expect("umount subdir bind mount");
+        vfs.umount2_syscall_with_context("/rec_dst/nested", 0, true, Some(root_ctx()))
+            .expect("umount cloned nested mount");
+        vfs.umount2_syscall_with_context("/rec_dst", 0, true, Some(root_ctx()))
+            .expect("umount /rec_dst");
+        vfs.umount2_syscall_with_context("/rec_src/nested", 0, true, Some(root_ctx()))
+            .expect("umount /rec_src/nested");
+        vfs.umount2_syscall_with_context("/rec_src", 0, true, Some(root_ctx()))
+            .expect("umount /rec_src");
     }
 }

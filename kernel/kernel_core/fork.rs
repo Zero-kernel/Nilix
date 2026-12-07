@@ -931,6 +931,10 @@ fn fork_prepare_child_state(
     // RT/deadline params (honoring SCHED_RESET_ON_FORK), and base priority.
     // pi_boosts and waiting_on_futex remain empty for the child.
     child.inherit_sched_from(parent);
+    child.oom_score_adj = parent.oom_score_adj;
+    child.pdeathsig = 0;
+    child.is_child_subreaper = false;
+    child.has_child_subreaper = parent.has_child_subreaper || parent.is_child_subreaper;
 
     // 继承父进程的凭证（fork 创建独立副本）
     //

@@ -5645,17 +5645,25 @@ pub(super) fn apply_capset_locked(
         return Err(SyscallError::EPERM);
     }
     // 3. new inheritable cannot add bits outside (old_inh | old_perm) unless
-    //    CAP_SETPCAP is currently effective.
+    //    CAP_SETPCAP is currently effective, and with CAP_SETPCAP cannot exceed
+    //    (old_inh | cap_bounding).
     let has_setpcap = creds.has_cap(crate::process::CAP_SETPCAP);
     if !has_setpcap && (inh & !(creds.cap_inheritable | creds.cap_permitted)) != 0 {
         return Err(SyscallError::EPERM);
     }
+    if has_setpcap && (inh & !(creds.cap_inheritable | creds.cap_permitted | creds.cap_bounding)) != 0 {
+        return Err(SyscallError::EPERM);
+    }
 
-    let changed =
-        creds.cap_effective != eff || creds.cap_permitted != perm || creds.cap_inheritable != inh;
+    let new_amb = creds.cap_ambient & perm & inh;
+    let changed = creds.cap_effective != eff
+        || creds.cap_permitted != perm
+        || creds.cap_inheritable != inh
+        || creds.cap_ambient != new_amb;
     creds.cap_effective = eff;
     creds.cap_permitted = perm;
     creds.cap_inheritable = inh;
+    creds.cap_ambient = new_amb;
     Ok(changed)
 }
 
@@ -6106,7 +6114,10 @@ pub(super) fn sys_setgroups(size: usize, list: *const u32) -> SyscallResult {
                 let proc = proc_arc.lock();
                 if let Some(c) = proc.try_credentials_read() {
                     let has_cap_setgid = (c.cap_effective & (1u64 << 6)) != 0;
-                    if (c.euid == 0 || has_cap_setgid) && c.supplementary_groups.is_empty() {
+                    if !c.setgroups_denied
+                        && (c.euid == 0 || has_cap_setgid)
+                        && c.supplementary_groups.is_empty()
+                    {
                         return Some(Ok(0));
                     }
                 }

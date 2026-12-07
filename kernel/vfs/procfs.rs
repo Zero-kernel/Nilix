@@ -527,6 +527,22 @@ impl ProcRootInode {
                 fs_id: self.fs_id,
                 _heap_charge: Some(charge),
             })?),
+            "filesystems" => Ok(try_new_procfs_arc(|charge| ProcFilesystemsInode {
+                fs_id: self.fs_id,
+                _heap_charge: Some(charge),
+            })?),
+            "cgroups" => Ok(try_new_procfs_arc(|charge| ProcCgroupsInode {
+                fs_id: self.fs_id,
+                _heap_charge: Some(charge),
+            })?),
+            "stat" => Ok(try_new_procfs_arc(|charge| ProcStatInode {
+                fs_id: self.fs_id,
+                _heap_charge: Some(charge),
+            })?),
+            "loadavg" => Ok(try_new_procfs_arc(|charge| ProcLoadavgInode {
+                fs_id: self.fs_id,
+                _heap_charge: Some(charge),
+            })?),
             _ => {
                 // Try to parse as PID
                 if let Ok(ns_pid) = name.parse::<u32>() {
@@ -603,6 +619,10 @@ impl Inode for ProcRootInode {
             "net",
             "sys",
             "swaps",
+            "filesystems",
+            "cgroups",
+            "stat",
+            "loadavg",
         ];
 
         if offset < static_entries.len() {
@@ -614,10 +634,13 @@ impl Inode for ProcRootInode {
             } else {
                 FileType::Regular
             };
-            let ino = if name == "swaps" {
-                20
-            } else {
-                (offset + 2) as u64
+            let ino = match name {
+                "swaps" => 20,
+                "filesystems" => 21,
+                "cgroups" => 22,
+                "stat" => 23,
+                "loadavg" => 24,
+                _ => (offset + 2) as u64,
             };
             return Ok(Some((
                 offset + 1,
@@ -877,7 +900,7 @@ impl Inode for ProcThreadSelfSymlink {
 
 /// Entries of /proc/[pid]/. New entries are appended so older entries keep
 /// their offsets.
-const PID_DIR_ENTRIES: [&str; 16] = [
+const PID_DIR_ENTRIES: [&str; 19] = [
     "status",
     "cmdline",
     "stat",
@@ -894,11 +917,14 @@ const PID_DIR_ENTRIES: [&str; 16] = [
     "mountinfo",
     "cgroup",
     "limits",
+    "comm",
+    "setgroups",
+    "oom_score_adj",
 ];
 
 /// Entries of /proc/[pid]/task/[tid]/: the per-pid entries without `task`,
 /// as on Linux.
-const TASK_TID_DIR_ENTRIES: [&str; 15] = [
+const TASK_TID_DIR_ENTRIES: [&str; 18] = [
     "status",
     "cmdline",
     "stat",
@@ -914,6 +940,9 @@ const TASK_TID_DIR_ENTRIES: [&str; 15] = [
     "mountinfo",
     "cgroup",
     "limits",
+    "comm",
+    "setgroups",
+    "oom_score_adj",
 ];
 
 /// One fixed entry of a per-pid or per-task directory.
@@ -955,7 +984,7 @@ impl ProcPidDirInode {
         // creator cannot pass the normal host-UID /proc DAC check.  Permit the
         // two map files through the narrowly-scoped map validator; every
         // other child still uses the ordinary process-information check.
-        let id_map = matches!(name, "uid_map" | "gid_map");
+        let id_map = matches!(name, "uid_map" | "gid_map" | "setgroups");
         if id_map {
             if validate_proc_identity_for_id_map(&self.identity).is_none() {
                 return Err(FsError::PermDenied);
@@ -1043,6 +1072,21 @@ impl ProcPidDirInode {
                 _heap_charge: Some(charge),
             })?),
             "limits" => Ok(try_new_procfs_arc(|charge| ProcPidLimitsInode {
+                fs_id: self.fs_id,
+                identity: self.identity.clone(),
+                _heap_charge: Some(charge),
+            })?),
+            "comm" => Ok(try_new_procfs_arc(|charge| ProcPidCommInode {
+                fs_id: self.fs_id,
+                identity: self.identity.clone(),
+                _heap_charge: Some(charge),
+            })?),
+            "setgroups" => Ok(try_new_procfs_arc(|charge| ProcPidSetgroupsInode {
+                fs_id: self.fs_id,
+                identity: self.identity.clone(),
+                _heap_charge: Some(charge),
+            })?),
+            "oom_score_adj" => Ok(try_new_procfs_arc(|charge| ProcPidOomScoreAdjInode {
                 fs_id: self.fs_id,
                 identity: self.identity.clone(),
                 _heap_charge: Some(charge),
@@ -3357,6 +3401,540 @@ impl Inode for ProcSwapsInode {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         let content = kernel_core::swap::format_proc_swaps().map_err(|_| FsError::NoMem)?;
         read_from_content(&content, offset, buf)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+// ============================================================================
+// /proc/filesystems, /proc/cgroups, /proc/stat, /proc/loadavg
+// ============================================================================
+
+struct ProcFilesystemsInode {
+    fs_id: u64,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl Inode for ProcFilesystemsInode {
+    fn ino(&self) -> u64 {
+        21
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: 21,
+            mode: FileMode::regular(0o444),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        const CONTENT: &str = "\
+nodev\tramfs\n\
+nodev\ttmpfs\n\
+nodev\tproc\n\
+nodev\tsysfs\n\
+nodev\tdevfs\n\
+nodev\tdevtmpfs\n\
+nodev\tdevpts\n\
+nodev\tcgroup2\n\
+nodev\toverlay\n\
+nodev\ttracefs\n\
+nodev\tbpf\n\
+nodev\thugetlbfs\n\
+nodev\tfuse\n\
+\text2\n\
+\text3\n\
+\text4\n\
+\tvfat\n";
+        read_from_content(CONTENT, offset, buf)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+struct ProcCgroupsInode {
+    fs_id: u64,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl Inode for ProcCgroupsInode {
+    fn ino(&self) -> u64 {
+        22
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: 22,
+            mode: FileMode::regular(0o444),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        const CONTENT: &str = "\
+#subsys_name\thierarchy\tnum_cgroups\tenabled\n\
+cpu\t0\t1\t1\n\
+memory\t0\t1\t1\n\
+pids\t0\t1\t1\n\
+io\t0\t1\t1\n";
+        read_from_content(CONTENT, offset, buf)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+struct ProcStatInode {
+    fs_id: u64,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl Inode for ProcStatInode {
+    fn ino(&self) -> u64 {
+        23
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: 23,
+            mode: FileMode::regular(0o444),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let ticks = time::get_ticks();
+        let mut out = AdmittedString::new(HeapClass::Procfs);
+        write!(
+            &mut out,
+            "cpu  0 0 {} 0 0 0 0 0 0 0\n\
+             cpu0 0 0 {} 0 0 0 0 0 0 0\n\
+             intr 0\nctxt 0\nbtime 0\nprocesses 1\nprocs_running 1\nprocs_blocked 0\n",
+            ticks, ticks
+        )
+        .map_err(|_| FsError::NoMem)?;
+        read_from_content(out.as_str(), offset, buf)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+struct ProcLoadavgInode {
+    fs_id: u64,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl Inode for ProcLoadavgInode {
+    fn ino(&self) -> u64 {
+        24
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: 24,
+            mode: FileMode::regular(0o444),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let pid = get_current_pid();
+        let mut out = AdmittedString::new(HeapClass::Procfs);
+        write!(&mut out, "0.00 0.00 0.00 1/1 {}\n", pid).map_err(|_| FsError::NoMem)?;
+        read_from_content(out.as_str(), offset, buf)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+// ============================================================================
+// /proc/[pid]/comm, /proc/[pid]/setgroups, /proc/[pid]/oom_score_adj
+// ============================================================================
+
+struct ProcPidCommInode {
+    fs_id: u64,
+    identity: ProcIdentity,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl Inode for ProcPidCommInode {
+    fn ino(&self) -> u64 {
+        150000 + self.identity.display_pid as u64
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
+        let (uid, gid) = get_process_owner(&process)?;
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino(),
+            mode: FileMode::regular(0o644),
+            nlink: 1,
+            uid,
+            gid,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if validate_proc_identity(&self.identity).is_none() {
+            return Err(FsError::PermDenied);
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
+        let mut out = AdmittedString::new(HeapClass::Procfs);
+        {
+            let proc = process.lock();
+            out.try_push_str(proc.name.as_str())
+                .map_err(|_| FsError::NoMem)?;
+        }
+        out.try_push_str("\n").map_err(|_| FsError::NoMem)?;
+        read_from_content(out.as_str(), offset, buf)
+    }
+
+    fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
+        let caller = get_current_pid();
+        if caller != self.identity.pid && !kernel_core::current_is_host_root() {
+            return Err(FsError::PermDenied);
+        }
+        let trimmed = match data.iter().position(|&b| b == b'\n' || b == 0) {
+            Some(pos) => &data[..pos],
+            None => data,
+        };
+        let capped = &trimmed[..trimmed.len().min(15)];
+        let text = core::str::from_utf8(capped).map_err(|_| FsError::Invalid)?;
+        let mut s = alloc::string::String::new();
+        s.try_reserve(text.len()).map_err(|_| FsError::NoMem)?;
+        s.push_str(text);
+        process.lock().name = s;
+        Ok(data.len())
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+struct ProcPidSetgroupsInode {
+    fs_id: u64,
+    identity: ProcIdentity,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl Inode for ProcPidSetgroupsInode {
+    fn ino(&self) -> u64 {
+        160000 + self.identity.display_pid as u64
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        let process =
+            validate_proc_identity_for_id_map(&self.identity).ok_or(FsError::PermDenied)?;
+        let (uid, gid) = get_process_owner(&process)?;
+        let creator_write = id_map_parent_still_authorized(&self.identity, &process);
+        let mode = if creator_write || kernel_core::current_is_host_root() {
+            0o666
+        } else {
+            0o644
+        };
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino(),
+            mode: FileMode::regular(mode),
+            nlink: 1,
+            uid,
+            gid,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if validate_proc_identity_for_id_map(&self.identity).is_none() {
+            return Err(FsError::PermDenied);
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let process =
+            validate_proc_identity_for_id_map(&self.identity).ok_or(FsError::PermDenied)?;
+        let denied = {
+            let p = process.lock();
+            p.try_credentials_read()
+                .map(|c| c.setgroups_denied)
+                .unwrap_or(false)
+        };
+        let content = if denied { "deny\n" } else { "allow\n" };
+        read_from_content(content, offset, buf)
+    }
+
+    fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        if offset != 0 {
+            return Err(FsError::Invalid);
+        }
+        let process =
+            validate_proc_identity_for_id_map(&self.identity).ok_or(FsError::PermDenied)?;
+        let text = core::str::from_utf8(data).map_err(|_| FsError::Invalid)?.trim();
+        let creds = process.lock().shared_credentials();
+        match text {
+            "deny" => {
+                kernel_core::process::set_process_setgroups_denied(self.identity.pid as usize)
+                    .map_err(|_| FsError::PermDenied)?;
+                Ok(data.len())
+            }
+            "allow" => {
+                let denied = creds
+                    .try_read()
+                    .ok_or(FsError::Busy)?
+                    .setgroups_denied;
+                if denied {
+                    // Sticky once denied, matching Linux user_namespaces(7).
+                    return Err(FsError::PermDenied);
+                }
+                Ok(data.len())
+            }
+            _ => Err(FsError::Invalid),
+        }
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+struct ProcPidOomScoreAdjInode {
+    fs_id: u64,
+    identity: ProcIdentity,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl Inode for ProcPidOomScoreAdjInode {
+    fn ino(&self) -> u64 {
+        170000 + self.identity.display_pid as u64
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
+        let (uid, gid) = get_process_owner(&process)?;
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino(),
+            mode: FileMode::regular(0o644),
+            nlink: 1,
+            uid,
+            gid,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if validate_proc_identity(&self.identity).is_none() {
+            return Err(FsError::PermDenied);
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
+        let adj = process.lock().oom_score_adj;
+        let mut out = AdmittedString::new(HeapClass::Procfs);
+        write!(&mut out, "{}\n", adj).map_err(|_| FsError::NoMem)?;
+        read_from_content(out.as_str(), offset, buf)
+    }
+
+    fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
+        let text = core::str::from_utf8(data).map_err(|_| FsError::Invalid)?.trim();
+        let val: i32 = text.parse().map_err(|_| FsError::Invalid)?;
+        if !(-1000..=1000).contains(&val) {
+            return Err(FsError::Invalid);
+        }
+        let is_priv = kernel_core::current_is_host_root()
+            || kernel_core::current_has_cap_rights(kernel_core::CapRights::ADMIN);
+        let mut proc = process.lock();
+        if val < proc.oom_score_adj && !is_priv {
+            return Err(FsError::PermDenied);
+        }
+        proc.oom_score_adj = val;
+        Ok(data.len())
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -6273,6 +6851,13 @@ fn generate_status(
         euid: u32,
         gid: u32,
         egid: u32,
+        cap_inh: u64,
+        cap_prm: u64,
+        cap_eff: u64,
+        cap_bnd: u64,
+        cap_amb: u64,
+        no_new_privs: u8,
+        seccomp_mode: u8,
     }
 
     let snap = {
@@ -6290,6 +6875,11 @@ fn generate_status(
             }
         };
         let creds = process.try_credentials_read().ok_or(FsError::Busy)?;
+        let seccomp_mode = if process.seccomp_state.has_filters() {
+            2
+        } else {
+            0
+        };
         StatusSnap {
             name: AdmittedString::try_from_str(HeapClass::Procfs, process.name.as_str())
                 .map_err(|_| FsError::NoMem)?,
@@ -6300,6 +6890,13 @@ fn generate_status(
             euid: creds.euid,
             gid: creds.gid,
             egid: creds.egid,
+            cap_inh: creds.cap_inheritable,
+            cap_prm: creds.cap_permitted,
+            cap_eff: creds.cap_effective,
+            cap_bnd: creds.cap_bounding,
+            cap_amb: creds.cap_ambient,
+            no_new_privs: u8::from(process.seccomp_state.no_new_privs),
+            seccomp_mode,
         }
     };
     // G8: Tgid, PPid and Threads describe the task's thread group.
@@ -6318,7 +6915,14 @@ fn generate_status(
                  PPid:\t{}\n\
                  Uid:\t{}\t{}\t{}\t{}\n\
                  Gid:\t{}\t{}\t{}\t{}\n\
-                 Threads:\t{}\n",
+                 Threads:\t{}\n\
+                 CapInh:\t{:016x}\n\
+                 CapPrm:\t{:016x}\n\
+                 CapEff:\t{:016x}\n\
+                 CapBnd:\t{:016x}\n\
+                 CapAmb:\t{:016x}\n\
+                 NoNewPrivs:\t{}\n\
+                 Seccomp:\t{}\n",
             s.name,
             s.umask,
             s.state_char,
@@ -6335,6 +6939,13 @@ fn generate_status(
             s.gid,
             s.gid,
             group.threads,
+            s.cap_inh,
+            s.cap_prm,
+            s.cap_eff,
+            s.cap_bnd,
+            s.cap_amb,
+            s.no_new_privs,
+            s.seccomp_mode,
         )
         .map_err(|_| FsError::NoMem)?;
         Ok(output)
