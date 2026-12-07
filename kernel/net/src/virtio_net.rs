@@ -14,8 +14,8 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::ptr::write_bytes;
 
+use crate::buffer::{RxOffload, TxOffload};
 use crate::{
     BufPool, DeviceCaps, LinkStatus, MacAddress, NetBuf, NetDevice, NetError, OperatingMode,
     RxError, TxError, VIRTIO_NET_HDR_SIZE,
@@ -31,16 +31,36 @@ use virtio::{
 };
 
 // ============================================================================
-// VirtIO Network Feature Bits
+// VirtIO Network Feature Bits (VirtIO 1.2 §5.1.3)
 // ============================================================================
 
+/// Device handles packets with partial checksum (TX checksum offload).
+pub const VIRTIO_NET_F_CSUM: u64 = 1 << 0;
+/// Driver handles packets with partial checksum (RX checksum offload).
+pub const VIRTIO_NET_F_GUEST_CSUM: u64 = 1 << 1;
 /// Device has a MAC address in config space.
-const VIRTIO_NET_F_MAC: u64 = 1 << 5;
+pub const VIRTIO_NET_F_MAC: u64 = 1 << 5;
+/// Device can receive TSOv4 (TX TCPv4 segmentation offload; requires `VIRTIO_NET_F_CSUM`).
+pub const VIRTIO_NET_F_HOST_TSO4: u64 = 1 << 11;
+/// Device can receive TSOv6 (TX TCPv6 segmentation offload; requires `VIRTIO_NET_F_CSUM`).
+pub const VIRTIO_NET_F_HOST_TSO6: u64 = 1 << 12;
 /// Device status field is available.
-const VIRTIO_NET_F_STATUS: u64 = 1 << 16;
+pub const VIRTIO_NET_F_STATUS: u64 = 1 << 16;
 /// Control channel is available.
 #[allow(dead_code)]
 const VIRTIO_NET_F_CTRL_VQ: u64 = 1 << 17;
+
+/// VirtIO net header flag: packet needs partial checksum completion.
+pub const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 1;
+/// VirtIO net header flag: device already verified transport checksum.
+pub const VIRTIO_NET_HDR_F_DATA_VALID: u8 = 2;
+
+/// VirtIO net header GSO type: no segmentation offload.
+pub const VIRTIO_NET_HDR_GSO_NONE: u8 = 0;
+/// VirtIO net header GSO type: IPv4 TCP segmentation offload.
+pub const VIRTIO_NET_HDR_GSO_TCPV4: u8 = 1;
+/// VirtIO net header GSO type: IPv6 TCP segmentation offload.
+pub const VIRTIO_NET_HDR_GSO_TCPV6: u8 = 4;
 
 // ============================================================================
 // Queue Indices
@@ -57,23 +77,333 @@ const MAX_RX_READY_QUEUE: usize = DEFAULT_QUEUE_SIZE as usize;
 // VirtIO Network Header
 // ============================================================================
 
-/// VirtIO network header prepended to each packet.
+/// VirtIO network header prepended to each packet (VirtIO 1.2 §5.1.6).
 ///
-/// This header is used for checksum offload and segmentation offload.
-/// For our MVP, we zero it out (no offloads).
+/// Carries checksum offload (`NEEDS_CSUM`/`DATA_VALID`) and segmentation
+/// offload (`GSO_TCPV4`/`GSO_TCPV6`, `hdr_len`, `gso_size`) metadata.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-struct VirtioNetHdr {
-    flags: u8,
-    gso_type: u8,
-    hdr_len: u16,
-    gso_size: u16,
-    csum_start: u16,
-    csum_offset: u16,
-    num_buffers: u16,
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VirtioNetHdr {
+    pub flags: u8,
+    pub gso_type: u8,
+    pub hdr_len: u16,
+    pub gso_size: u16,
+    pub csum_start: u16,
+    pub csum_offset: u16,
+    pub num_buffers: u16,
 }
 
 const _: () = assert!(core::mem::size_of::<VirtioNetHdr>() == VIRTIO_NET_HDR_SIZE);
+
+/// Negotiate VirtIO 1.2 network feature bits and derive advertised [`DeviceCaps`].
+///
+/// Enforces VirtIO 1.2 §5.1.3.1 feature dependencies (`HOST_TSO4`/`HOST_TSO6`
+/// require `CSUM`). `GUEST_TSO4`/`GUEST_TSO6` are intentionally NOT negotiated
+/// without `MRG_RXBUF` because single-page 4 KiB RX buffers cannot hold 64 KiB
+/// device-coalesced GRO frames (VirtIO 1.2 §5.1.6.3).
+pub fn negotiate_virtio_net_features(device_features: u64) -> (u64, DeviceCaps) {
+    let mut driver_features = 0u64;
+    if device_features & VIRTIO_F_VERSION_1 != 0 {
+        driver_features |= VIRTIO_F_VERSION_1;
+    }
+    if device_features & VIRTIO_NET_F_MAC != 0 {
+        driver_features |= VIRTIO_NET_F_MAC;
+    }
+    if device_features & VIRTIO_NET_F_STATUS != 0 {
+        driver_features |= VIRTIO_NET_F_STATUS;
+    }
+    if device_features & VIRTIO_NET_F_CSUM != 0 {
+        driver_features |= VIRTIO_NET_F_CSUM;
+        if device_features & VIRTIO_NET_F_HOST_TSO4 != 0 {
+            driver_features |= VIRTIO_NET_F_HOST_TSO4;
+        }
+        if device_features & VIRTIO_NET_F_HOST_TSO6 != 0 {
+            driver_features |= VIRTIO_NET_F_HOST_TSO6;
+        }
+    }
+    if device_features & VIRTIO_NET_F_GUEST_CSUM != 0 {
+        driver_features |= VIRTIO_NET_F_GUEST_CSUM;
+    }
+
+    let tx_csum = (driver_features & VIRTIO_NET_F_CSUM) != 0;
+    let rx_csum = (driver_features & VIRTIO_NET_F_GUEST_CSUM) != 0;
+    let tso = (driver_features & (VIRTIO_NET_F_HOST_TSO4 | VIRTIO_NET_F_HOST_TSO6)) != 0;
+    let caps = DeviceCaps {
+        tx_checksum: tx_csum,
+        rx_checksum: rx_csum,
+        tso,
+        gso: tso,
+        mtu: 1500,
+        ..DeviceCaps::minimal()
+    };
+    (driver_features, caps)
+}
+
+/// Complete a VirtIO `NEEDS_CSUM` partial one's-complement transport checksum in-place.
+///
+/// Per VirtIO 1.2 §5.1.6.2, the checksum field at `frame[csum_start + csum_offset..+2]`
+/// already holds the uncomplemented pseudo-header sum. Summing all 16-bit big-endian
+/// words from `frame[csum_start..]` and complementing produces the final RFC 1071
+/// transport checksum. Returns `false` if offsets are out of bounds.
+pub fn complete_partial_checksum(frame: &mut [u8], csum_start: usize, csum_offset: usize) -> bool {
+    let Some(csum_pos) = csum_start.checked_add(csum_offset) else {
+        return false;
+    };
+    let Some(csum_end) = csum_pos.checked_add(2) else {
+        return false;
+    };
+    if csum_end > frame.len() {
+        return false;
+    }
+    let slice = &frame[csum_start..];
+    let mut sum: u32 = 0;
+    let mut i = 0usize;
+    while i + 1 < slice.len() {
+        let word = u16::from_be_bytes([slice[i], slice[i + 1]]);
+        sum = sum.wrapping_add(u32::from(word));
+        i += 2;
+    }
+    if i < slice.len() {
+        let word = u16::from_be_bytes([slice[i], 0]);
+        sum = sum.wrapping_add(u32::from(word));
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    let mut csum = !(sum as u16);
+    // UDP (checksum offset 6): RFC 768 / RFC 8200 represent computed 0x0000 as 0xffff.
+    if csum == 0 && csum_offset == 6 {
+        csum = 0xffff;
+    }
+    frame[csum_pos..csum_end].copy_from_slice(&csum.to_be_bytes());
+    true
+}
+
+/// Encode a transmit [`VirtioNetHdr`] from `offload`, validating offsets against `frame_len`
+/// and checking negotiated VirtIO feature bits.
+pub fn encode_tx_virtio_hdr(
+    offload: TxOffload,
+    frame_len: usize,
+    features: u64,
+) -> Result<VirtioNetHdr, TxError> {
+    let check_csum_bounds = |start: u16, offset: u16| -> Result<(), TxError> {
+        let pos = usize::from(start)
+            .checked_add(usize::from(offset))
+            .and_then(|v| v.checked_add(2))
+            .ok_or(TxError::InvalidBuffer)?;
+        if pos > frame_len {
+            return Err(TxError::InvalidBuffer);
+        }
+        Ok(())
+    };
+    match offload {
+        TxOffload::None => Ok(VirtioNetHdr::default()),
+        TxOffload::Csum {
+            csum_start,
+            csum_offset,
+        } => {
+            check_csum_bounds(csum_start, csum_offset)?;
+            if (features & VIRTIO_NET_F_CSUM) == 0 {
+                return Err(TxError::InvalidBuffer);
+            }
+            Ok(VirtioNetHdr {
+                flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+                gso_type: VIRTIO_NET_HDR_GSO_NONE,
+                hdr_len: 0,
+                gso_size: 0,
+                csum_start,
+                csum_offset,
+                num_buffers: 0,
+            })
+        }
+        TxOffload::Tso4 {
+            hdr_len,
+            gso_size,
+            csum_start,
+            csum_offset,
+        } => {
+            check_csum_bounds(csum_start, csum_offset)?;
+            if gso_size == 0
+                || usize::from(hdr_len) > frame_len
+                || (features & VIRTIO_NET_F_HOST_TSO4) == 0
+                || (features & VIRTIO_NET_F_CSUM) == 0
+            {
+                return Err(TxError::InvalidBuffer);
+            }
+            Ok(VirtioNetHdr {
+                flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+                gso_type: VIRTIO_NET_HDR_GSO_TCPV4,
+                hdr_len,
+                gso_size,
+                csum_start,
+                csum_offset,
+                num_buffers: 0,
+            })
+        }
+        TxOffload::Tso6 {
+            hdr_len,
+            gso_size,
+            csum_start,
+            csum_offset,
+        } => {
+            check_csum_bounds(csum_start, csum_offset)?;
+            if gso_size == 0
+                || usize::from(hdr_len) > frame_len
+                || (features & VIRTIO_NET_F_HOST_TSO6) == 0
+                || (features & VIRTIO_NET_F_CSUM) == 0
+            {
+                return Err(TxError::InvalidBuffer);
+            }
+            Ok(VirtioNetHdr {
+                flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+                gso_type: VIRTIO_NET_HDR_GSO_TCPV6,
+                hdr_len,
+                gso_size,
+                csum_start,
+                csum_offset,
+                num_buffers: 0,
+            })
+        }
+    }
+}
+
+/// Validate and apply a device-supplied receive [`VirtioNetHdr`] to `payload`.
+///
+/// When `VIRTIO_NET_HDR_F_NEEDS_CSUM` is set by a peer/hypervisor under
+/// `VIRTIO_NET_F_GUEST_CSUM`, completes the partial checksum in-place so upper
+/// layers verify valid RFC 1071 checksums. Rejects out-of-bounds device headers
+/// fail-closed with [`RxError::InvalidPacket`].
+pub fn decode_rx_virtio_hdr(
+    hdr: &VirtioNetHdr,
+    payload: &mut [u8],
+    features: u64,
+) -> Result<RxOffload, RxError> {
+    if (hdr.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM) != 0 {
+        if (features & VIRTIO_NET_F_GUEST_CSUM) == 0 {
+            return Err(RxError::InvalidPacket);
+        }
+        if !complete_partial_checksum(
+            payload,
+            usize::from(hdr.csum_start),
+            usize::from(hdr.csum_offset),
+        ) {
+            return Err(RxError::InvalidPacket);
+        }
+        return Ok(RxOffload::ChecksumVerified);
+    }
+    if (hdr.flags & VIRTIO_NET_HDR_F_DATA_VALID) != 0 && (features & VIRTIO_NET_F_GUEST_CSUM) != 0 {
+        return Ok(RxOffload::ChecksumVerified);
+    }
+    Ok(RxOffload::None)
+}
+
+/// Software IPv4 TCP Generic Segmentation Offload (GSO) fallback.
+///
+/// Splits a single Ethernet + IPv4 + TCP super-frame into MSS-sized wire frames
+/// (each <= `eth + ip + tcp + gso_size`), recomputing IPv4 total length, IPv4
+/// identification, IPv4 header checksum, TCP sequence numbers, PSH/FIN flags
+/// (preserved only on the final segment per RFC 793 / Linux GSO), and TCP
+/// pseudo-header checksum. Returns the number of emitted segments.
+pub fn segment_tcp_v4_gso(
+    frame: &[u8],
+    gso_size: u16,
+    emit: &mut dyn FnMut(&[u8]),
+) -> Result<usize, TxError> {
+    const ETH_LEN: usize = 14;
+    if gso_size == 0 || frame.len() < ETH_LEN + 20 + 20 {
+        return Err(TxError::InvalidBuffer);
+    }
+    if u16::from_be_bytes([frame[12], frame[13]]) != crate::ethernet::ETHERTYPE_IPV4 {
+        return Err(TxError::InvalidBuffer);
+    }
+    let ip_ihl = usize::from(frame[ETH_LEN] & 0x0f) * 4;
+    if ip_ihl < 20 || frame.len() < ETH_LEN + ip_ihl + 20 {
+        return Err(TxError::InvalidBuffer);
+    }
+    if frame[ETH_LEN + 9] != crate::tcp::TCP_PROTO {
+        return Err(TxError::InvalidBuffer);
+    }
+    let tcp_off = ETH_LEN + ip_ihl;
+    let tcp_hdr_len = usize::from((frame[tcp_off + 12] >> 4) & 0x0f) * 4;
+    let hdr_len = tcp_off + tcp_hdr_len;
+    if tcp_hdr_len < 20 || hdr_len > frame.len() {
+        return Err(TxError::InvalidBuffer);
+    }
+    let payload = &frame[hdr_len..];
+    let mss = usize::from(gso_size);
+    if payload.len() <= mss {
+        emit(frame);
+        return Ok(1);
+    }
+    if hdr_len + mss > 4096 {
+        return Err(TxError::InvalidBuffer);
+    }
+
+    let base_ip_id = u16::from_be_bytes([frame[ETH_LEN + 4], frame[ETH_LEN + 5]]);
+    let src_ip = crate::ipv4::Ipv4Addr([
+        frame[ETH_LEN + 12],
+        frame[ETH_LEN + 13],
+        frame[ETH_LEN + 14],
+        frame[ETH_LEN + 15],
+    ]);
+    let dst_ip = crate::ipv4::Ipv4Addr([
+        frame[ETH_LEN + 16],
+        frame[ETH_LEN + 17],
+        frame[ETH_LEN + 18],
+        frame[ETH_LEN + 19],
+    ]);
+    let base_seq = u32::from_be_bytes([
+        frame[tcp_off + 4],
+        frame[tcp_off + 5],
+        frame[tcp_off + 6],
+        frame[tcp_off + 7],
+    ]);
+    let orig_flags = frame[tcp_off + 13];
+
+    let mut seg_buf = [0u8; 4096];
+    let mut offset = 0usize;
+    let mut seg_idx = 0usize;
+    while offset < payload.len() {
+        let chunk_len = (payload.len() - offset).min(mss);
+        let is_last = offset + chunk_len == payload.len();
+        let total_frame_len = hdr_len + chunk_len;
+        let ip_total_len = (ip_ihl + tcp_hdr_len + chunk_len) as u16;
+
+        seg_buf[..hdr_len].copy_from_slice(&frame[..hdr_len]);
+        seg_buf[hdr_len..total_frame_len].copy_from_slice(&payload[offset..offset + chunk_len]);
+
+        // Update IPv4 total length, identification, and header checksum.
+        seg_buf[ETH_LEN + 2..ETH_LEN + 4].copy_from_slice(&ip_total_len.to_be_bytes());
+        let seg_ip_id = base_ip_id.wrapping_add(seg_idx as u16);
+        seg_buf[ETH_LEN + 4..ETH_LEN + 6].copy_from_slice(&seg_ip_id.to_be_bytes());
+        seg_buf[ETH_LEN + 10..ETH_LEN + 12].fill(0);
+        let ip_csum = crate::ipv4::compute_checksum(&seg_buf[ETH_LEN..tcp_off], ip_ihl);
+        seg_buf[ETH_LEN + 10..ETH_LEN + 12].copy_from_slice(&ip_csum.to_be_bytes());
+
+        // Update TCP sequence number, clear FIN/PSH on non-final segments, and recompute TCP checksum.
+        let seg_seq = base_seq.wrapping_add(offset as u32);
+        seg_buf[tcp_off + 4..tcp_off + 8].copy_from_slice(&seg_seq.to_be_bytes());
+        let seg_flags = if is_last {
+            orig_flags
+        } else {
+            orig_flags & !(crate::tcp::TCP_FLAG_FIN | crate::tcp::TCP_FLAG_PSH)
+        };
+        seg_buf[tcp_off + 13] = seg_flags;
+        seg_buf[tcp_off + 16..tcp_off + 18].fill(0);
+        let tcp_csum = crate::tcp::try_compute_tcp_checksum(
+            src_ip,
+            dst_ip,
+            &seg_buf[tcp_off..total_frame_len],
+        )
+        .map_err(|_| TxError::InvalidBuffer)?;
+        seg_buf[tcp_off + 16..tcp_off + 18].copy_from_slice(&tcp_csum.to_be_bytes());
+
+        emit(&seg_buf[..total_frame_len]);
+        offset += chunk_len;
+        seg_idx += 1;
+    }
+    Ok(seg_idx)
+}
 
 // ============================================================================
 // VirtIO Network Device
@@ -241,22 +571,9 @@ impl VirtioNetDevice {
         transport.set_status(VIRTIO_STATUS_ACKNOWLEDGE);
         transport.set_status(transport.status() | VIRTIO_STATUS_DRIVER);
 
-        // Feature negotiation
+        // Feature negotiation (VirtIO 1.2 §5.1.3: MAC, STATUS, CSUM, GUEST_CSUM, HOST_TSO4/6)
         let device_features = transport.device_features();
-        let mut driver_features = 0u64;
-
-        // Always try to negotiate VERSION_1 if available
-        if device_features & VIRTIO_F_VERSION_1 != 0 {
-            driver_features |= VIRTIO_F_VERSION_1;
-        }
-        // Request MAC address feature
-        if device_features & VIRTIO_NET_F_MAC != 0 {
-            driver_features |= VIRTIO_NET_F_MAC;
-        }
-        // Request status feature
-        if device_features & VIRTIO_NET_F_STATUS != 0 {
-            driver_features |= VIRTIO_NET_F_STATUS;
-        }
+        let (driver_features, caps) = negotiate_virtio_net_features(device_features);
 
         transport.write_driver_features(driver_features);
         transport.set_status(transport.status() | VIRTIO_STATUS_FEATURES_OK);
@@ -339,10 +656,7 @@ impl VirtioNetDevice {
             tx_queue_dma,
             mac,
             features: driver_features,
-            caps: DeviceCaps {
-                mtu: 1500,
-                ..DeviceCaps::minimal()
-            },
+            caps,
             link: LinkStatus::UP_UNKNOWN,
             operating_mode: OperatingMode::Polling,
             tx_inflight,
@@ -594,6 +908,27 @@ impl VirtioNetDevice {
             return Err(RxError::InvalidPacket);
         }
 
+        // Inspect device-written VirtIO header for RX checksum offload metadata
+        // (`NEEDS_CSUM` partial completion / `DATA_VALID`).
+        let rx_hdr = unsafe {
+            let hdr_virt =
+                (buf.buffer_phys_addr().as_u64() + PHYSICAL_MEMORY_OFFSET) as *const VirtioNetHdr;
+            core::ptr::read_unaligned(hdr_virt)
+        };
+        let rx_offload = match decode_rx_virtio_hdr(&rx_hdr, buf.data_mut(), self.features) {
+            Ok(off) => off,
+            Err(err) => {
+                self.stats.rx_errors += 1;
+                self.recycle_rx_buffer(pool, buf);
+                if let Some(next) = data_idx {
+                    self.rx_queue.free_desc(next);
+                }
+                self.rx_queue.free_desc(head);
+                return Err(err);
+            }
+        };
+        buf.set_rx_offload(rx_offload);
+
         // Free descriptors using driver-owned metadata
         if let Some(next) = data_idx {
             self.rx_queue.free_desc(next);
@@ -802,7 +1137,7 @@ impl NetDevice for VirtioNetDevice {
         Ok(())
     }
 
-    fn transmit(&mut self, buf: NetBuf) -> Result<(), (TxError, NetBuf)> {
+    fn transmit(&mut self, mut buf: NetBuf) -> Result<(), (TxError, NetBuf)> {
         if self.teardown_complete || self.tx_queue.is_fatal() {
             return Err((TxError::LinkDown, buf));
         }
@@ -813,6 +1148,31 @@ impl NetDevice for VirtioNetDevice {
         if buf.len() == 0 || buf.len() > u16::MAX as usize {
             return Err((TxError::InvalidBuffer, buf));
         }
+
+        // Prepare VirtIO header from TX offload metadata, falling back to software
+        // checksum completion if TX checksum offload was not negotiated.
+        let mut offload = buf.tx_offload();
+        if let TxOffload::Csum {
+            csum_start,
+            csum_offset,
+        } = offload
+        {
+            if (self.features & VIRTIO_NET_F_CSUM) == 0 {
+                if !complete_partial_checksum(
+                    buf.data_mut(),
+                    usize::from(csum_start),
+                    usize::from(csum_offset),
+                ) {
+                    return Err((TxError::InvalidBuffer, buf));
+                }
+                offload = TxOffload::None;
+                buf.set_tx_offload(TxOffload::None);
+            }
+        }
+        let tx_hdr = match encode_tx_virtio_hdr(offload, buf.len(), self.features) {
+            Ok(h) => h,
+            Err(err) => return Err((err, buf)),
+        };
 
         // Check queue space (we need 2 descriptors: header + data)
         if self.tx_queue.available_descs() < 2 {
@@ -836,7 +1196,7 @@ impl NetDevice for VirtioNetDevice {
             // Write virtio-net header at buffer base (in headroom)
             let hdr_virt =
                 (buf.buffer_phys_addr().as_u64() + PHYSICAL_MEMORY_OFFSET) as *mut VirtioNetHdr;
-            write_bytes(hdr_virt, 0, 1);
+            core::ptr::write_unaligned(hdr_virt, tx_hdr);
 
             // Setup header descriptor (device reads)
             let desc0 = self.tx_queue.desc_mut(header_idx);
@@ -1132,7 +1492,7 @@ impl NetDevice for VirtioNetDevice {
 
 #[cfg(test)]
 mod completion_tests {
-    use super::take_completed_chain;
+    use super::*;
 
     #[test]
     fn forged_payload_and_duplicate_ids_cannot_release_live_chains() {
@@ -1157,5 +1517,171 @@ mod completion_tests {
         links[0] = Some(1);
         assert_eq!(take_completed_chain(0, &mut links, &mut buffers), None);
         assert_eq!(links[0], Some(1));
+    }
+
+    #[test]
+    fn virtio_net_offload_negotiation_csum_and_tso4_gso() {
+        mm::publish_heap_budgets();
+
+        // VirtIO 1.2 §5.1.3.1: HOST_TSO4/6 must NOT be negotiated without CSUM.
+        let (feats_no_csum, caps_no_csum) =
+            negotiate_virtio_net_features(VIRTIO_F_VERSION_1 | VIRTIO_NET_F_HOST_TSO4);
+        assert_eq!(feats_no_csum & VIRTIO_NET_F_HOST_TSO4, 0);
+        assert!(!caps_no_csum.tx_checksum);
+        assert!(!caps_no_csum.tso);
+
+        // Full offload set negotiates CSUM, GUEST_CSUM, HOST_TSO4, HOST_TSO6.
+        let full_dev = VIRTIO_F_VERSION_1
+            | VIRTIO_NET_F_MAC
+            | VIRTIO_NET_F_STATUS
+            | VIRTIO_NET_F_CSUM
+            | VIRTIO_NET_F_GUEST_CSUM
+            | VIRTIO_NET_F_HOST_TSO4
+            | VIRTIO_NET_F_HOST_TSO6;
+        let (feats, caps) = negotiate_virtio_net_features(full_dev);
+        assert!(caps.tx_checksum && caps.rx_checksum && caps.tso && caps.gso);
+
+        // TX header encoding validates bounds and feature bits.
+        let tso_hdr = encode_tx_virtio_hdr(
+            TxOffload::Tso4 {
+                hdr_len: 54,
+                gso_size: 1460,
+                csum_start: 34,
+                csum_offset: 16,
+            },
+            3000,
+            feats,
+        )
+        .expect("valid TSO4 header");
+        assert_eq!(tso_hdr.flags, VIRTIO_NET_HDR_F_NEEDS_CSUM);
+        assert_eq!(tso_hdr.gso_type, VIRTIO_NET_HDR_GSO_TCPV4);
+        assert_eq!(tso_hdr.hdr_len, 54);
+        assert_eq!(tso_hdr.gso_size, 1460);
+        assert!(encode_tx_virtio_hdr(
+            TxOffload::Csum {
+                csum_start: 50,
+                csum_offset: 16,
+            },
+            60,
+            feats,
+        )
+        .is_err());
+
+        // RX NEEDS_CSUM partial checksum completion matches RFC 1071 TCP checksum.
+        let src_ip = crate::ipv4::Ipv4Addr::new(10, 0, 2, 15);
+        let dst_ip = crate::ipv4::Ipv4Addr::new(10, 0, 2, 2);
+        let payload = [0x5Au8; 64];
+        let mut frame = alloc::vec![0u8; 14 + 20 + 20 + payload.len()];
+        frame[12..14].copy_from_slice(&crate::ethernet::ETHERTYPE_IPV4.to_be_bytes());
+        let ip_hdr = crate::ipv4::build_ipv4_header(
+            src_ip,
+            dst_ip,
+            crate::ipv4::Ipv4Proto::Tcp,
+            (20 + payload.len()) as u16,
+            64,
+        );
+        frame[14..34].copy_from_slice(&ip_hdr);
+        let mut tcp_hdr = crate::tcp::TcpHeader::new(
+            12345,
+            80,
+            1000,
+            2000,
+            crate::tcp::TCP_FLAG_ACK | crate::tcp::TCP_FLAG_PSH,
+            65535,
+        );
+        // Pre-seed pseudo-header sum (uncomplemented) per VirtIO 1.2 §5.1.6.2.
+        let tcp_len = (20 + payload.len()) as u16;
+        let mut psum: u32 = 0;
+        for b in [
+            u16::from_be_bytes([src_ip.0[0], src_ip.0[1]]),
+            u16::from_be_bytes([src_ip.0[2], src_ip.0[3]]),
+            u16::from_be_bytes([dst_ip.0[0], dst_ip.0[1]]),
+            u16::from_be_bytes([dst_ip.0[2], dst_ip.0[3]]),
+            crate::tcp::TCP_PROTO as u16,
+            tcp_len,
+        ] {
+            psum += u32::from(b);
+        }
+        while (psum >> 16) != 0 {
+            psum = (psum & 0xffff) + (psum >> 16);
+        }
+        tcp_hdr.checksum = psum as u16;
+        frame[34..54].copy_from_slice(&tcp_hdr.to_bytes());
+        frame[54..].copy_from_slice(&payload);
+
+        let rx_hdr = VirtioNetHdr {
+            flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+            csum_start: 34,
+            csum_offset: 16,
+            ..Default::default()
+        };
+        assert_eq!(
+            decode_rx_virtio_hdr(&rx_hdr, &mut frame, feats),
+            Ok(RxOffload::ChecksumVerified)
+        );
+        assert!(crate::tcp::verify_tcp_checksum(
+            src_ip,
+            dst_ip,
+            &frame[34..]
+        ));
+
+        // Malicious OOB RX csum_start/csum_offset must be rejected fail-closed.
+        let bad_rx_hdr = VirtioNetHdr {
+            flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+            csum_start: 1000,
+            csum_offset: 16,
+            ..Default::default()
+        };
+        assert_eq!(
+            decode_rx_virtio_hdr(&bad_rx_hdr, &mut frame, feats),
+            Err(RxError::InvalidPacket)
+        );
+
+        // Software TSOv4 GSO splits a 300-byte TCP payload into 3x100-byte valid wire frames,
+        // preserving PSH only on the final segment.
+        let mut big = alloc::vec![0u8; 14 + 20 + 20 + 300];
+        big[12..14].copy_from_slice(&crate::ethernet::ETHERTYPE_IPV4.to_be_bytes());
+        let big_ip = crate::ipv4::build_ipv4_header(
+            src_ip,
+            dst_ip,
+            crate::ipv4::Ipv4Proto::Tcp,
+            (20 + 300) as u16,
+            64,
+        );
+        big[14..34].copy_from_slice(&big_ip);
+        let big_tcp = crate::tcp::TcpHeader::new(
+            12345,
+            80,
+            5000,
+            1,
+            crate::tcp::TCP_FLAG_ACK | crate::tcp::TCP_FLAG_PSH | crate::tcp::TCP_FLAG_FIN,
+            65535,
+        );
+        big[34..54].copy_from_slice(&big_tcp.to_bytes());
+        for (i, b) in big[54..].iter_mut().enumerate() {
+            *b = (i & 0xff) as u8;
+        }
+        let mut segs: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
+        let n = segment_tcp_v4_gso(&big, 100, &mut |s| segs.push(s.to_vec()))
+            .expect("software TSOv4 segmentation");
+        assert_eq!(n, 3);
+        for (idx, seg) in segs.iter().enumerate() {
+            assert_eq!(seg.len(), 14 + 20 + 20 + 100);
+            let (ih, _opts, ip_pay) =
+                crate::ipv4::parse_ipv4(&seg[14..]).expect("valid segmented IPv4");
+            assert_eq!(ih.total_len as usize, 20 + 20 + 100);
+            assert!(crate::tcp::verify_tcp_checksum(src_ip, dst_ip, ip_pay));
+            let th = crate::tcp::parse_tcp_header(ip_pay).expect("valid segmented TCP");
+            assert_eq!(th.seq_num, 5000 + (idx as u32) * 100);
+            if idx < 2 {
+                assert_eq!(
+                    th.flags & (crate::tcp::TCP_FLAG_PSH | crate::tcp::TCP_FLAG_FIN),
+                    0
+                );
+            } else {
+                assert_ne!(th.flags & crate::tcp::TCP_FLAG_PSH, 0);
+                assert_ne!(th.flags & crate::tcp::TCP_FLAG_FIN, 0);
+            }
+        }
     }
 }

@@ -2043,6 +2043,10 @@ pub struct SocketState {
     opt_ipv6_tclass: AtomicU8,
     /// IPPROTO_TCP / TCP_CONGESTION algorithm selector
     opt_tcp_cc: AtomicU8,
+    /// IPPROTO_TCP / TCP_FASTOPEN server pending-TFO queue limit (0 = disabled)
+    opt_tcp_fastopen_qlen: AtomicU32,
+    /// IPPROTO_TCP / TCP_FASTOPEN_CONNECT client TFO toggle
+    opt_tcp_fastopen_connect: AtomicBool,
     /// IPPROTO_IP / IP_MULTICAST_TTL (default 1 per RFC 1112)
     opt_multicast_ttl: AtomicU8,
     /// IPPROTO_IP / IP_MULTICAST_LOOP (default true per Linux)
@@ -2052,6 +2056,15 @@ pub struct SocketState {
     /// Joined IPv4 multicast groups `(group, ifindex)` owned by this socket.
     /// Allocates 0 heap bytes unless `IP_ADD_MEMBERSHIP` is invoked.
     multicast_groups: Mutex<AdmittedVec<(Ipv4Addr, u32)>>,
+    /// IPPROTO_IPV6 / IPV6_MULTICAST_HOPS (default 1 per RFC 3493)
+    opt_ipv6_multicast_hops: AtomicU8,
+    /// IPPROTO_IPV6 / IPV6_MULTICAST_LOOP (default true per Linux)
+    opt_ipv6_multicast_loop: AtomicBool,
+    /// IPPROTO_IPV6 / IPV6_MULTICAST_IF (interface index, 0 = default)
+    opt_ipv6_multicast_if: AtomicU32,
+    /// Joined IPv6 multicast groups `(group, ifindex)` owned by this socket.
+    /// Allocates 0 heap bytes unless `IPV6_ADD_MEMBERSHIP` is invoked.
+    ipv6_multicast_groups: Mutex<AdmittedVec<(crate::ipv6::Ipv6Addr, u32)>>,
     /// Creator's cgroup ID captured at socket creation (used by `BPF_CGROUP_INET_*`
     /// hooks without acquiring Level-5 `CGROUP_REGISTRY` inside Level-8 net paths).
     pub cgroup_id: u64,
@@ -2127,10 +2140,16 @@ impl SocketState {
             opt_ipv6_unicast_hops: AtomicU8::new(crate::ipv6::DEFAULT_IPV6_HOP_LIMIT),
             opt_ipv6_tclass: AtomicU8::new(0),
             opt_tcp_cc: AtomicU8::new(crate::tcp::default_congestion_algorithm().as_u8()),
+            opt_tcp_fastopen_qlen: AtomicU32::new(0),
+            opt_tcp_fastopen_connect: AtomicBool::new(false),
             opt_multicast_ttl: AtomicU8::new(crate::igmp::DEFAULT_IP_MULTICAST_TTL),
             opt_multicast_loop: AtomicBool::new(true),
             opt_multicast_if: AtomicU32::new(0),
             multicast_groups: Mutex::new(AdmittedVec::new(HeapClass::SocketObject)),
+            opt_ipv6_multicast_hops: AtomicU8::new(crate::mld::DEFAULT_IPV6_MULTICAST_HOPS),
+            opt_ipv6_multicast_loop: AtomicBool::new(true),
+            opt_ipv6_multicast_if: AtomicU32::new(0),
+            ipv6_multicast_groups: Mutex::new(AdmittedVec::new(HeapClass::SocketObject)),
             cgroup_id: creator_cgroup_id,
             has_bpf_filter: AtomicBool::new(false),
             bpf_filter: Mutex::new(None),
@@ -2388,6 +2407,154 @@ impl SocketState {
         while let Some((group, ifindex)) = groups.pop() {
             if crate::igmp::leave_group(self.net_ns_id.0, group, ifindex)
                 && count < crate::igmp::IP_MAX_MEMBERSHIPS
+            {
+                last_leaves[count] = group;
+                count += 1;
+            }
+        }
+        (last_leaves, count)
+    }
+
+    /// `TCP_FASTOPEN` server pending-TFO queue length (0 = disabled).
+    #[inline]
+    pub fn tcp_fastopen_qlen(&self) -> u32 {
+        self.opt_tcp_fastopen_qlen.load(Ordering::Relaxed)
+    }
+
+    /// Set `TCP_FASTOPEN` queue length (clamped to `TCP_FASTOPEN_QLEN_MAX`).
+    #[inline]
+    pub fn set_tcp_fastopen_qlen(&self, qlen: u32) {
+        self.opt_tcp_fastopen_qlen.store(
+            qlen.min(crate::tcp::TCP_FASTOPEN_QLEN_MAX),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// `TCP_FASTOPEN_CONNECT` client toggle.
+    #[inline]
+    pub fn tcp_fastopen_connect(&self) -> bool {
+        self.opt_tcp_fastopen_connect.load(Ordering::Relaxed)
+    }
+
+    /// Set `TCP_FASTOPEN_CONNECT` client toggle.
+    #[inline]
+    pub fn set_tcp_fastopen_connect(&self, enabled: bool) {
+        self.opt_tcp_fastopen_connect
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    /// `IPV6_MULTICAST_HOPS` option (0..=255, default 1).
+    #[inline]
+    pub fn ipv6_multicast_hops(&self) -> u8 {
+        self.opt_ipv6_multicast_hops.load(Ordering::Relaxed)
+    }
+
+    /// Set `IPV6_MULTICAST_HOPS` option.
+    #[inline]
+    pub fn set_ipv6_multicast_hops(&self, hops: u8) {
+        self.opt_ipv6_multicast_hops.store(hops, Ordering::Relaxed);
+    }
+
+    /// `IPV6_MULTICAST_LOOP` option (default true).
+    #[inline]
+    pub fn ipv6_multicast_loop(&self) -> bool {
+        self.opt_ipv6_multicast_loop.load(Ordering::Relaxed)
+    }
+
+    /// Set `IPV6_MULTICAST_LOOP` option.
+    #[inline]
+    pub fn set_ipv6_multicast_loop(&self, enabled: bool) {
+        self.opt_ipv6_multicast_loop
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    /// `IPV6_MULTICAST_IF` option (interface index, 0 = default).
+    #[inline]
+    pub fn ipv6_multicast_if(&self) -> u32 {
+        self.opt_ipv6_multicast_if.load(Ordering::Relaxed)
+    }
+
+    /// Set `IPV6_MULTICAST_IF` option.
+    #[inline]
+    pub fn set_ipv6_multicast_if(&self, ifindex: u32) {
+        self.opt_ipv6_multicast_if.store(ifindex, Ordering::Relaxed);
+    }
+
+    /// Join an IPv6 multicast group on this socket (`IPV6_ADD_MEMBERSHIP`).
+    ///
+    /// Returns `Ok(true)` if this is the first host membership in the namespace
+    /// (caller should emit an unsolicited MLDv1 Report).
+    pub fn join_ipv6_multicast_group(
+        &self,
+        group: crate::ipv6::Ipv6Addr,
+        ifindex: u32,
+    ) -> Result<bool, SocketError> {
+        if !group.is_multicast() {
+            return Err(SocketError::InvalidState);
+        }
+        let mut groups = self.ipv6_multicast_groups.lock();
+        if groups.iter().any(|&(g, idx)| g == group && idx == ifindex) {
+            return Err(SocketError::PortInUse);
+        }
+        if groups.len() >= crate::mld::IPV6_MAX_MEMBERSHIPS {
+            return Err(SocketError::NoMemory);
+        }
+        groups
+            .ensure_capacity_for(1)
+            .map_err(|_| SocketError::NoMemory)?;
+        let first_join =
+            crate::mld::join_group_v6(self.net_ns_id.0, group, ifindex).map_err(|e| match e {
+                crate::mld::MldMulticastError::InvalidGroup => SocketError::InvalidState,
+                crate::mld::MldMulticastError::NoMemory => SocketError::NoMemory,
+            })?;
+        let _ = groups.push_reserved((group, ifindex));
+        Ok(first_join)
+    }
+
+    /// Leave an IPv6 multicast group on this socket (`IPV6_DROP_MEMBERSHIP`).
+    ///
+    /// Returns `Ok(true)` if the last host membership in the namespace was removed.
+    pub fn leave_ipv6_multicast_group(
+        &self,
+        group: crate::ipv6::Ipv6Addr,
+        ifindex: u32,
+    ) -> Result<bool, SocketError> {
+        if !group.is_multicast() {
+            return Err(SocketError::InvalidState);
+        }
+        let mut groups = self.ipv6_multicast_groups.lock();
+        let pos = groups
+            .iter()
+            .position(|&(g, idx)| g == group && (ifindex == 0 || idx == ifindex))
+            .ok_or(SocketError::NotFound)?;
+        let (removed_group, removed_idx) = match groups.remove(pos) {
+            Some(entry) => entry,
+            None => return Err(SocketError::NotFound),
+        };
+        let last_leave = crate::mld::leave_group_v6(self.net_ns_id.0, removed_group, removed_idx);
+        Ok(last_leave)
+    }
+
+    /// Check whether this socket has joined IPv6 multicast `group`.
+    pub fn is_joined_ipv6_multicast(&self, group: crate::ipv6::Ipv6Addr) -> bool {
+        let groups = self.ipv6_multicast_groups.lock();
+        groups.iter().any(|&(g, _)| g == group)
+    }
+
+    /// Leave all IPv6 multicast groups held by this socket (idempotent).
+    pub fn leave_all_ipv6_multicast_groups(
+        &self,
+    ) -> (
+        [crate::ipv6::Ipv6Addr; crate::mld::IPV6_MAX_MEMBERSHIPS],
+        usize,
+    ) {
+        let mut last_leaves =
+            [crate::ipv6::Ipv6Addr::UNSPECIFIED; crate::mld::IPV6_MAX_MEMBERSHIPS];
+        let mut count = 0usize;
+        let mut groups = self.ipv6_multicast_groups.lock();
+        while let Some((group, ifindex)) = groups.pop() {
+            if crate::mld::leave_group_v6(self.net_ns_id.0, group, ifindex)
+                && count < crate::mld::IPV6_MAX_MEMBERSHIPS
             {
                 last_leaves[count] = group;
                 count += 1;
@@ -3111,6 +3278,7 @@ impl SocketState {
 impl Drop for SocketState {
     fn drop(&mut self) {
         self.leave_all_multicast_groups();
+        self.leave_all_ipv6_multicast_groups();
         let queued_bytes: usize = self
             .rx_queue
             .get_mut()
@@ -8008,16 +8176,35 @@ impl SocketTable {
         prepared_tcb.ts_requested = true;
         let syn_now_ms = self.time_wait_now();
         let syn_wnd = Self::encode_adv_window(&prepared_tcb, prepared_tcb.rcv_wnd);
-        let syn_options = [
-            TcpOptionKind::WindowScale(prepared_tcb.rcv_wscale),
-            TcpOptionKind::SackPermitted,
-            TcpOptionKind::Nop,
-            TcpOptionKind::Nop,
-            TcpOptionKind::Timestamps {
-                ts_val: prepared_tcb.current_ts_val(syn_now_ms),
-                ts_ecr: 0,
-            },
-        ];
+        let mut syn_options = [const { TcpOptionKind::Nop }; 6];
+        syn_options[0] = TcpOptionKind::WindowScale(prepared_tcb.rcv_wscale);
+        syn_options[1] = TcpOptionKind::SackPermitted;
+        syn_options[2] = TcpOptionKind::Nop;
+        syn_options[3] = TcpOptionKind::Nop;
+        syn_options[4] = TcpOptionKind::Timestamps {
+            ts_val: prepared_tcb.current_ts_val(syn_now_ms),
+            ts_ecr: 0,
+        };
+        let mut syn_opt_count = 5usize;
+        if sock.tcp_fastopen_connect() {
+            let peer_key = crate::tcp::tfo_peer_key_v4(dst_ip);
+            let tfo_opt = match crate::tcp::tfo_cache_lookup(sock.net_ns_id.0, peer_key) {
+                Some(c8) => {
+                    let mut c16 = [0u8; 16];
+                    c16[..8].copy_from_slice(&c8);
+                    TcpOptionKind::FastOpen {
+                        cookie: c16,
+                        len: 8,
+                    }
+                }
+                None => TcpOptionKind::FastOpen {
+                    cookie: [0u8; 16],
+                    len: 0,
+                },
+            };
+            syn_options[syn_opt_count] = tfo_opt;
+            syn_opt_count += 1;
+        }
         let segment = try_build_tcp_segment_with_options(
             local_ip,
             dst_ip,
@@ -8027,7 +8214,7 @@ impl SocketTable {
             0,
             TCP_FLAG_SYN,
             syn_wnd,
-            &syn_options,
+            &syn_options[..syn_opt_count],
             &[],
         )
         .map_err(|_| SocketError::NoMemory)?;
@@ -9873,6 +10060,10 @@ impl SocketTable {
         for &group in last_leaves.iter().take(leave_count) {
             crate::stack::transmit_igmp_v2(sock.net_ns_id.0, group, true);
         }
+        let (last_v6_leaves, v6_leave_count) = sock.leave_all_ipv6_multicast_groups();
+        for &group in last_v6_leaves.iter().take(v6_leave_count) {
+            crate::stack::transmit_mld_v1(sock.net_ns_id.0, group, true);
+        }
         let socket_id = sock.id;
 
         // A drained RX queue is no longer useful after the last user closes.
@@ -11128,7 +11319,68 @@ impl SocketTable {
                                     None
                                 };
 
+                                // RFC 7413 TCP Fast Open (server side):
+                                // - If listener has `TCP_FASTOPEN` enabled (`qlen > 0`) and SYN carries
+                                //   kind=34:
+                                //   * Valid 8-byte cookie + payload -> enqueue SYN payload directly
+                                //     into `tcb.recv_buffer` and acknowledge `seq + 1 + payload.len()`.
+                                //   * Cookie request (`len == 0`) or invalid cookie -> ignore any SYN
+                                //     payload and issue a fresh 8-byte cookie in the SYN-ACK.
+                                let mut syn_ack_ack_num = header.seq_num.wrapping_add(1);
+                                let mut syn_ack_tfo_opt: Option<TcpOptionKind> = None;
+                                if listener.tcp_fastopen_qlen() > 0 {
+                                    if let Some((req_cookie, req_len)) = options.fastopen {
+                                        let peer_key = crate::tcp::tfo_peer_key_v4(src_ip);
+                                        let valid_cookie = usize::from(req_len)
+                                            == crate::tcp::TCP_FASTOPEN_COOKIE_LEN
+                                            && crate::tcp::validate_tfo_cookie(
+                                                listener.net_ns_id.0,
+                                                peer_key,
+                                                &req_cookie[..crate::tcp::TCP_FASTOPEN_COOKIE_LEN],
+                                            );
+                                        if valid_cookie {
+                                            if !payload.is_empty()
+                                                && payload.len() <= usize::from(cookie_mss)
+                                                && payload.len() <= tcb.rcv_wnd as usize
+                                                && self
+                                                    .try_charge_ns_recv_gate(
+                                                        listener.net_ns_id,
+                                                        &tcb,
+                                                        payload.len(),
+                                                    )
+                                                    .is_ok()
+                                                && tcb
+                                                    .recv_buffer
+                                                    .try_extend_from_slice(payload)
+                                                    .is_ok()
+                                            {
+                                                self.reconcile_ns_recv(
+                                                    listener.net_ns_id,
+                                                    &mut tcb,
+                                                );
+                                                tcb.rcv_nxt =
+                                                    tcb.rcv_nxt.wrapping_add(payload.len() as u32);
+                                                syn_ack_ack_num = tcb.rcv_nxt;
+                                            }
+                                        } else {
+                                            let fresh = crate::tcp::generate_tfo_cookie(
+                                                listener.net_ns_id.0,
+                                                peer_key,
+                                            );
+                                            let mut c16 = [0u8; 16];
+                                            c16[..crate::tcp::TCP_FASTOPEN_COOKIE_LEN]
+                                                .copy_from_slice(&fresh);
+                                            syn_ack_tfo_opt = Some(TcpOptionKind::FastOpen {
+                                                cookie: c16,
+                                                len: crate::tcp::TCP_FASTOPEN_COOKIE_LEN as u8,
+                                            });
+                                        }
+                                    }
+                                }
+
+                                let tfo_charged = tcb.ns_charged_recv_bytes;
                                 if child.attach_tcp(tcb).is_err() {
+                                    self.uncharge_ns_recv_residual(listener.net_ns_id, tfo_charged);
                                     return None;
                                 }
 
@@ -11139,19 +11391,25 @@ impl SocketTable {
                                 let syn_ack_wnd = {
                                     let guard = child.tcp.lock();
                                     if let Some(ts) = guard.as_ref() {
-                                        encode_window(ts.control.rcv_wnd, 0, true)
+                                        encode_window(
+                                        ts.control
+                                            .rcv_wnd
+                                            .saturating_sub(ts.control.recv_buffer.len() as u32),
+                                        0,
+                                        true,
+                                    )
                                     } else {
                                         TCP_DEFAULT_WINDOW
                                     }
                                 };
 
                                 // Build SYN-ACK segment with MSS, SACK-Permitted, optional WSopt,
-                                // and optional RFC 7323 Timestamps.
-                                // RFC 793: SYN consumes 1 sequence number
+                                // optional RFC 7323 Timestamps, and optional RFC 7413 TFO cookie.
+                                // RFC 793: SYN consumes 1 sequence number (+ any accepted TFO payload).
                                 if self.passive_syn_ack_build_faulted() {
                                     return None;
                                 }
-                                let mut syn_ack_opts = [const { TcpOptionKind::Nop }; 6];
+                                let mut syn_ack_opts = [const { TcpOptionKind::Nop }; 7];
                                 let mut opt_count = 0usize;
                                 syn_ack_opts[opt_count] = TcpOptionKind::Mss(cookie_mss);
                                 opt_count += 1;
@@ -11173,13 +11431,17 @@ impl SocketTable {
                                     syn_ack_opts[opt_count] = ts_opt;
                                     opt_count += 1;
                                 }
+                                if let Some(tfo_opt) = syn_ack_tfo_opt {
+                                    syn_ack_opts[opt_count] = tfo_opt;
+                                    opt_count += 1;
+                                }
                                 let syn_ack = try_build_tcp_segment_with_options(
                                     dst_ip,
                                     src_ip,
                                     header.dst_port,
                                     header.src_port,
                                     iss,
-                                    header.seq_num.wrapping_add(1), // ACK = IRS + 1
+                                    syn_ack_ack_num,
                                     TCP_FLAG_SYN | TCP_FLAG_ACK,
                                     syn_ack_wnd,
                                     &syn_ack_opts[..opt_count],
@@ -11873,6 +12135,19 @@ impl SocketTable {
                 // Wake is deferred until transmit_prepared_reply commits.
                 *reply_binding = Some(self.bind_tcp_reply(&sock, token));
                 drop(guard);
+                // RFC 7413: cache any 8-byte TFO cookie issued by the server in SYN-ACK
+                // strictly outside the `sock.tcp` lock.
+                if let Some((cookie, clen)) = options.fastopen {
+                    if usize::from(clen) == crate::tcp::TCP_FASTOPEN_COOKIE_LEN {
+                        let mut c8 = [0u8; crate::tcp::TCP_FASTOPEN_COOKIE_LEN];
+                        c8.copy_from_slice(&cookie[..crate::tcp::TCP_FASTOPEN_COOKIE_LEN]);
+                        crate::tcp::tfo_cache_store(
+                            sock.net_ns_id.0,
+                            crate::tcp::tfo_peer_key_v4(src_ip),
+                            c8,
+                        );
+                    }
+                }
 
                 Some(ack_segment)
             }
@@ -16560,6 +16835,7 @@ impl SocketTable {
                 0
             }
         };
+        let is_multicast = dst_ip6.is_multicast();
         let mut matched: [Option<SocketArc>; MAX_REUSEPORT_SLOTS] =
             [const { None }; MAX_REUSEPORT_SLOTS];
         let mut match_count = 0usize;
@@ -16574,6 +16850,12 @@ impl SocketTable {
                     continue;
                 }
             }
+            if is_multicast
+                && dst_ip6 != crate::ipv6::Ipv6Addr::ALL_NODES_LINK_LOCAL
+                && !sock.is_joined_ipv6_multicast(dst_ip6)
+            {
+                continue;
+            }
             if let (Some(rem_ip6), Some(rem_port)) = (meta.remote_ip6, meta.remote_port) {
                 if rem_ip6 != src_ip6.0 || rem_port != src_port {
                     continue;
@@ -16585,6 +16867,43 @@ impl SocketTable {
         if match_count == 0 {
             return false;
         }
+        let deliver_to_one = |sock: SocketArc| -> bool {
+            if let Some(hooks) = bpf_net_hooks() {
+                if hooks.has_active_cgroup_inet()
+                    && !hooks.run_cgroup_inet_ingress(sock.cgroup_id, payload, 10, 17)
+                {
+                    sock.rx_dropped.fetch_add(1, Ordering::Relaxed);
+                    return true;
+                }
+            }
+            let mut delivered = payload;
+            if let Some(keep) = sock.eval_bpf_filter(
+                delivered,
+                &BpfPktMeta {
+                    pkt_type: 0,
+                    protocol: crate::ethernet::ETHERTYPE_IPV6 as u32,
+                    ifindex: 0,
+                },
+            ) {
+                if keep == 0 {
+                    sock.rx_dropped.fetch_add(1, Ordering::Relaxed);
+                    return true;
+                }
+                delivered = &delivered[..keep.min(delivered.len())];
+            }
+            sock.enqueue_datagram_v6(src_ip6, src_port, delivered, now_ticks)
+        };
+        if is_multicast {
+            let mut any = false;
+            for slot in matched.iter_mut().take(match_count) {
+                if let Some(sock) = slot.take() {
+                    if deliver_to_one(sock) {
+                        any = true;
+                    }
+                }
+            }
+            return any;
+        }
         let idx = if match_count == 1 {
             0
         } else {
@@ -16593,34 +16912,11 @@ impl SocketTable {
         let Some(sock) = matched[idx].take() else {
             return false;
         };
-        if let Some(hooks) = bpf_net_hooks() {
-            if hooks.has_active_cgroup_inet()
-                && !hooks.run_cgroup_inet_ingress(sock.cgroup_id, payload, 10, 17)
-            {
-                sock.rx_dropped.fetch_add(1, Ordering::Relaxed);
-                return true;
-            }
-        }
-        let mut delivered = payload;
-        if let Some(keep) = sock.eval_bpf_filter(
-            delivered,
-            &BpfPktMeta {
-                pkt_type: 0,
-                protocol: crate::ethernet::ETHERTYPE_IPV6 as u32,
-                ifindex: 0,
-            },
-        ) {
-            if keep == 0 {
-                sock.rx_dropped.fetch_add(1, Ordering::Relaxed);
-                return true;
-            }
-            delivered = &delivered[..keep.min(delivered.len())];
-        }
-        sock.enqueue_datagram_v6(src_ip6, src_port, delivered, now_ticks)
+        deliver_to_one(sock)
     }
 
-    /// Send a UDP datagram over IPv6 loopback (`::1` / local IPv6) with
-    /// genuine RFC 8200 IPv6 + UDP checksum framing.
+    /// Send a UDP datagram over IPv6 loopback (`::1` / local IPv6 / IPv6 multicast)
+    /// with genuine RFC 8200 IPv6 + UDP checksum framing.
     pub fn send_udp_v6_loopback(
         &self,
         sock: &SocketArc,
@@ -16633,7 +16929,11 @@ impl SocketTable {
         if sock.domain != SocketDomain::Inet6 || sock.proto != SocketProtocol::Udp {
             return Err(SocketError::InvalidState);
         }
-        if !dst_ip6.is_loopback() && !self.is_bindable_ipv6(sock.net_ns_id, dst_ip6) {
+        let is_multicast = dst_ip6.is_multicast();
+        if !is_multicast
+            && !dst_ip6.is_loopback()
+            && !self.is_bindable_ipv6(sock.net_ns_id, dst_ip6)
+        {
             return Err(SocketError::InvalidState);
         }
         let mut ctx = NetCtx::new(sock.id, UDP_PROTO as u16);
@@ -16647,15 +16947,23 @@ impl SocketTable {
                 return Err(SocketError::PermissionDenied);
             }
         }
+        if is_multicast && !sock.ipv6_multicast_loop() {
+            return Ok(payload.len());
+        }
 
         let (src_ip6, src_port) = {
             let meta = sock.meta_snapshot();
             if let Some(port) = meta.local_port {
+                let fallback_src = if is_multicast {
+                    crate::ipv6::Ipv6Addr::LOOPBACK
+                } else {
+                    dst_ip6
+                };
                 let lip = meta
                     .local_ip6
                     .map(crate::ipv6::Ipv6Addr)
-                    .filter(|a| !a.is_unspecified())
-                    .unwrap_or(dst_ip6);
+                    .filter(|a| !a.is_unspecified() && !a.is_multicast())
+                    .unwrap_or(fallback_src);
                 (lip, port)
             } else {
                 let port = self.bind_udp_v6(
@@ -16674,12 +16982,17 @@ impl SocketTable {
         let udp_pkt =
             crate::udp::build_udp_datagram_v6(src_ip6, dst_ip6, src_port, dst_port, payload)
                 .map_err(|_| SocketError::InvalidState)?;
+        let hop_limit = if is_multicast {
+            sock.ipv6_multicast_hops()
+        } else {
+            sock.ipv6_unicast_hops()
+        };
         let _ = crate::stack::deliver_loopback_v6_chain(
             sock.net_ns_id.0,
             src_ip6,
             dst_ip6,
             crate::ipv6::IPV6_NEXT_UDP,
-            sock.ipv6_unicast_hops(),
+            hop_limit,
             sock.ipv6_tclass(),
             udp_pkt.as_slice(),
         );
@@ -20821,5 +21134,211 @@ mod tests {
             .expect("listen tcp");
         assert_eq!(tcp.fionread_bytes(), Err(SocketError::InvalidState));
         table.close(tcp.id);
+    }
+
+    #[test]
+    fn tcp_fastopen_server_cookie_and_syn_data_handshake() {
+        let _counter_guard = lock_test_tcp_counters();
+        test_reset_counters();
+        mm::publish_heap_budgets();
+        let table = SocketTable::new();
+        let ns = NamespaceId(66_401);
+        let ctx = ProcessCtx::new(22, 22, 0, 0, 0, 0);
+        let lbl = SocketLabel {
+            creator: ctx,
+            secmark: 0,
+        };
+        let srv_ip = Ipv4Addr::new(127, 0, 0, 1);
+        let cli_ip = Ipv4Addr::new(127, 0, 0, 2);
+
+        let listener = table.create_tcp_socket(lbl, ns).expect("create listener");
+        listener.set_tcp_fastopen_qlen(16);
+        let srv_port = table
+            .bind_tcp(
+                &listener,
+                &ctx,
+                CapId::INVALID,
+                srv_ip,
+                None,
+                false,
+                BindCharge::Ephemeral,
+            )
+            .expect("bind listener");
+        table
+            .listen(&listener, &ctx, CapId::INVALID, 16, false)
+            .expect("listen");
+
+        // 1. Client sends SYN with empty TFO cookie request -> server issues 8-byte cookie.
+        let syn_req = try_build_tcp_segment_with_options(
+            cli_ip,
+            srv_ip,
+            51001,
+            srv_port,
+            10_000,
+            0,
+            TCP_FLAG_SYN,
+            TCP_DEFAULT_WINDOW,
+            &[
+                TcpOptionKind::Mss(TCP_ETHERNET_MSS),
+                TcpOptionKind::FastOpen {
+                    cookie: [0u8; 16],
+                    len: 0,
+                },
+            ],
+            &[],
+        )
+        .expect("build SYN req");
+        let h1 = crate::tcp::parse_tcp_header(syn_req.as_slice()).unwrap();
+        let o1 = crate::tcp::parse_tcp_options(syn_req.as_slice(), &h1);
+        let mut rb1 = None;
+        let mut hs1 = false;
+        let mut cl1 = None;
+        let sa1 = table
+            .process_tcp_segment(
+                ns,
+                cli_ip,
+                srv_ip,
+                &h1,
+                &[],
+                &o1,
+                &mut rb1,
+                &mut hs1,
+                &mut cl1,
+            )
+            .expect("SYN-ACK 1 with TFO cookie");
+        let sa1_hdr = crate::tcp::parse_tcp_header(sa1.as_slice()).unwrap();
+        let sa1_opts = crate::tcp::parse_tcp_options(sa1.as_slice(), &sa1_hdr);
+        let (cookie16, clen) = sa1_opts.fastopen.expect("server must return TFO cookie");
+        assert_eq!(clen, 8);
+        assert_eq!(sa1_hdr.ack_num, 10_001);
+
+        // 2. Client reconnects with valid TFO cookie + SYN payload "GET /" -> server ACKs seq+1+5
+        //    and enqueues "GET /" directly into child's receive buffer.
+        let syn_data = try_build_tcp_segment_with_options(
+            cli_ip,
+            srv_ip,
+            51002,
+            srv_port,
+            20_000,
+            0,
+            TCP_FLAG_SYN,
+            TCP_DEFAULT_WINDOW,
+            &[
+                TcpOptionKind::Mss(TCP_ETHERNET_MSS),
+                TcpOptionKind::FastOpen {
+                    cookie: cookie16,
+                    len: 8,
+                },
+            ],
+            b"GET /",
+        )
+        .expect("build TFO SYN+data");
+        let h2 = crate::tcp::parse_tcp_header(syn_data.as_slice()).unwrap();
+        let o2 = crate::tcp::parse_tcp_options(syn_data.as_slice(), &h2);
+        let mut rb2 = None;
+        let mut hs2 = false;
+        let mut cl2 = None;
+        let sa2 = table
+            .process_tcp_segment(
+                ns, cli_ip, srv_ip, &h2, b"GET /", &o2, &mut rb2, &mut hs2, &mut cl2,
+            )
+            .expect("SYN-ACK 2 acknowledging SYN payload");
+        let sa2_hdr = crate::tcp::parse_tcp_header(sa2.as_slice()).unwrap();
+        assert_eq!(
+            sa2_hdr.ack_num, 20_006,
+            "SYN-ACK must acknowledge SYN + 5-byte TFO payload"
+        );
+        // Confirm SYN-ACK egress so the passive child accepts the final 3WHS ACK.
+        let rb2 = rb2.expect("TFO SYN-ACK reply binding");
+        assert!(table
+            .lock_tcp_reply_operation(&rb2, &sa2_hdr)
+            .expect("lock TFO SYN-ACK reply op")
+            .commit(&sa2_hdr, 100));
+        // Complete 3WHS ACK so child moves to accept queue and verify TFO payload is readable.
+        let ack2 = try_build_tcp_segment_with_options(
+            cli_ip,
+            srv_ip,
+            51002,
+            srv_port,
+            20_006,
+            sa2_hdr.seq_num.wrapping_add(1),
+            TCP_FLAG_ACK,
+            TCP_DEFAULT_WINDOW,
+            &[],
+            &[],
+        )
+        .expect("build TFO final ACK");
+        let h2_ack = crate::tcp::parse_tcp_header(ack2.as_slice()).unwrap();
+        let o2_ack = crate::tcp::parse_tcp_options(ack2.as_slice(), &h2_ack);
+        let mut rb2_ack = None;
+        let mut hs2_ack = false;
+        let mut cl2_ack = None;
+        let _ = table.process_tcp_segment(
+            ns,
+            cli_ip,
+            srv_ip,
+            &h2_ack,
+            &[],
+            &o2_ack,
+            &mut rb2_ack,
+            &mut hs2_ack,
+            &mut cl2_ack,
+        );
+        let accepted = listener.pop_accept_ready().expect("accepted TFO child");
+        let buffered = {
+            let guard = accepted.tcp.lock();
+            guard
+                .as_ref()
+                .expect("child TCB")
+                .control
+                .recv_buffer
+                .as_slice()
+                .to_vec()
+        };
+        assert_eq!(buffered.as_slice(), b"GET /");
+        table.close(accepted.id);
+
+        // 3. Forged TFO cookie + payload -> server ignores payload (ACK = seq + 1) and sends fresh cookie.
+        let mut bad_cookie = cookie16;
+        bad_cookie[0] ^= 0xff;
+        let syn_bad = try_build_tcp_segment_with_options(
+            cli_ip,
+            srv_ip,
+            51003,
+            srv_port,
+            30_000,
+            0,
+            TCP_FLAG_SYN,
+            TCP_DEFAULT_WINDOW,
+            &[
+                TcpOptionKind::Mss(TCP_ETHERNET_MSS),
+                TcpOptionKind::FastOpen {
+                    cookie: bad_cookie,
+                    len: 8,
+                },
+            ],
+            b"EVIL!",
+        )
+        .expect("build forged TFO SYN");
+        let h3 = crate::tcp::parse_tcp_header(syn_bad.as_slice()).unwrap();
+        let o3 = crate::tcp::parse_tcp_options(syn_bad.as_slice(), &h3);
+        let mut rb3 = None;
+        let mut hs3 = false;
+        let mut cl3 = None;
+        let sa3 = table
+            .process_tcp_segment(
+                ns, cli_ip, srv_ip, &h3, b"EVIL!", &o3, &mut rb3, &mut hs3, &mut cl3,
+            )
+            .expect("SYN-ACK 3 rejecting forged cookie");
+        let sa3_hdr = crate::tcp::parse_tcp_header(sa3.as_slice()).unwrap();
+        let sa3_opts = crate::tcp::parse_tcp_options(sa3.as_slice(), &sa3_hdr);
+        assert_eq!(
+            sa3_hdr.ack_num, 30_001,
+            "forged TFO cookie must ignore SYN payload"
+        );
+        assert_eq!(sa3_opts.fastopen, Some((cookie16, 8)));
+
+        table.close(listener.id);
+        test_reset_counters();
     }
 }

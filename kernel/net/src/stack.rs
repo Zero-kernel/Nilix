@@ -1085,15 +1085,25 @@ fn process_ipv6(
     let dst_for_us = our_ll6 == Some(ip6_hdr.dst)
         || ip6_hdr.dst == Ipv6Addr::LOOPBACK
         || ip6_hdr.dst == Ipv6Addr::ALL_NODES_LINK_LOCAL
-        || our_sn_mcast == Some(ip6_hdr.dst);
+        || our_sn_mcast == Some(ip6_hdr.dst)
+        || (ip6_hdr.dst.is_multicast() && crate::mld::is_member_v6(net_ns_id.0, ip6_hdr.dst));
     if !dst_for_us {
         return ProcessResult::Handled;
     }
 
-    match ip6_hdr.next_header {
+    let (upper_next, upper_payload) =
+        match crate::ipv6::strip_hop_by_hop_header(ip6_hdr.next_header, payload) {
+            Ok(v) => v,
+            Err(e) => {
+                stats.inc_rx_errors();
+                return ProcessResult::Dropped(DropReason::Ipv6Error(e));
+            }
+        };
+
+    match upper_next {
         IPV6_NEXT_ICMPV6 => {
             stats.inc_icmpv6_rx();
-            let (icmp6, icmp6_body) = match parse_icmpv6(ip6_hdr.src, ip6_hdr.dst, payload) {
+            let (icmp6, icmp6_body) = match parse_icmpv6(ip6_hdr.src, ip6_hdr.dst, upper_payload) {
                 Ok(parsed) => parsed,
                 Err(e) => {
                     stats.inc_rx_errors();
@@ -1205,6 +1215,73 @@ fn process_ipv6(
                     stats.inc_icmpv6_tx();
                     ProcessResult::Reply(PreparedReply::new(frame))
                 }
+                crate::mld::ICMPV6_TYPE_MLD_QUERY => {
+                    // RFC 2710 §3 / RFC 3810 §5: MLD messages MUST carry Hop Limit 1
+                    // and a link-local (or unspecified) IPv6 source address.
+                    if ip6_hdr.hop_limit != 1
+                        || (!ip6_hdr.src.is_link_local() && !ip6_hdr.src.is_unspecified())
+                    {
+                        stats.inc_rx_errors();
+                        return ProcessResult::Dropped(DropReason::Ipv6Error(
+                            Ipv6Error::UnsupportedMessage,
+                        ));
+                    }
+                    let Ok(crate::mld::MldMessage::Query { group, is_v2, .. }) =
+                        crate::mld::parse_mld(ip6_hdr.src, ip6_hdr.dst, upper_payload)
+                    else {
+                        stats.inc_rx_errors();
+                        return ProcessResult::Dropped(DropReason::Ipv6Error(
+                            Ipv6Error::UnsupportedMessage,
+                        ));
+                    };
+                    let Some(ll6) = our_ll6 else {
+                        return ProcessResult::Handled;
+                    };
+                    let mut groups = [Ipv6Addr::UNSPECIFIED; 32];
+                    let count = if group.is_unspecified() {
+                        crate::mld::joined_groups_v6_for_ns(net_ns_id.0, &mut groups)
+                    } else if crate::mld::is_explicit_member_v6(net_ns_id.0, group) {
+                        groups[0] = group;
+                        1
+                    } else {
+                        0
+                    };
+                    if count == 0 {
+                        return ProcessResult::Handled;
+                    }
+                    if !allow_mld_query_reply(now_ms) {
+                        stats.inc_rate_limited();
+                        return ProcessResult::Dropped(DropReason::RateLimited);
+                    }
+                    if is_v2 {
+                        let Ok(v2_report) = crate::mld::build_mld_v2_report(
+                            ll6,
+                            &groups[..count],
+                            crate::mld::MLDV2_MODE_IS_EXCLUDE,
+                        ) else {
+                            return ProcessResult::Handled;
+                        };
+                        let Some(frame) = build_mld_eth_ipv6_frame(
+                            our_mac,
+                            ll6,
+                            crate::mld::IPV6_ALL_MLD_V2_ROUTERS,
+                            v2_report.as_slice(),
+                        ) else {
+                            return ProcessResult::Handled;
+                        };
+                        stats.inc_icmpv6_tx();
+                        ProcessResult::Reply(PreparedReply::new(frame))
+                    } else {
+                        let report0 = crate::mld::build_mld_v1_report(ll6, groups[0]);
+                        let Some(frame) =
+                            build_mld_eth_ipv6_frame(our_mac, ll6, groups[0], &report0)
+                        else {
+                            return ProcessResult::Handled;
+                        };
+                        stats.inc_icmpv6_tx();
+                        ProcessResult::Reply(PreparedReply::new(frame))
+                    }
+                }
                 _ => ProcessResult::Handled,
             }
         }
@@ -1215,22 +1292,24 @@ fn process_ipv6(
                     Ipv6Error::UnsupportedMessage,
                 ));
             }
-            let udp_hdr = match parse_udp_header(payload) {
+            let udp_hdr = match parse_udp_header(upper_payload) {
                 Ok(h) => h,
                 Err(e) => {
                     stats.inc_rx_errors();
                     return ProcessResult::Dropped(DropReason::UdpError(e));
                 }
             };
-            if udp_hdr.length as usize != payload.len() || payload.len() < UDP_HEADER_LEN {
+            if udp_hdr.length as usize != upper_payload.len()
+                || upper_payload.len() < UDP_HEADER_LEN
+            {
                 stats.inc_rx_errors();
                 return ProcessResult::Dropped(DropReason::UdpError(UdpError::LengthMismatch));
             }
-            if !verify_udp_checksum_v6(ip6_hdr.src, ip6_hdr.dst, payload) {
+            if !verify_udp_checksum_v6(ip6_hdr.src, ip6_hdr.dst, upper_payload) {
                 stats.inc_rx_errors();
                 return ProcessResult::Dropped(DropReason::UdpError(UdpError::ChecksumInvalid));
             }
-            let udp_data = &payload[UDP_HEADER_LEN..];
+            let udp_data = &upper_payload[UDP_HEADER_LEN..];
             let _ = socket_table().deliver_udp_v6(
                 net_ns_id,
                 ip6_hdr.src,
@@ -1249,22 +1328,22 @@ fn process_ipv6(
                     Ipv6Error::UnsupportedMessage,
                 ));
             }
-            let tcp_hdr = match parse_tcp_header(payload) {
+            let tcp_hdr = match parse_tcp_header(upper_payload) {
                 Ok(h) => h,
                 Err(e) => {
                     stats.inc_rx_errors();
                     return ProcessResult::Dropped(DropReason::TcpError(e));
                 }
             };
-            if tcp_hdr.header_len() > payload.len() {
+            if tcp_hdr.header_len() > upper_payload.len() {
                 stats.inc_rx_errors();
                 return ProcessResult::Dropped(DropReason::TcpError(TcpError::Truncated));
             }
-            if !verify_tcp_checksum_v6(ip6_hdr.src, ip6_hdr.dst, payload) {
+            if !verify_tcp_checksum_v6(ip6_hdr.src, ip6_hdr.dst, upper_payload) {
                 stats.inc_rx_errors();
                 return ProcessResult::Dropped(DropReason::TcpError(TcpError::BadChecksum));
             }
-            let tcp_data = &payload[tcp_hdr.header_len()..];
+            let tcp_data = &upper_payload[tcp_hdr.header_len()..];
             if let Some((r_src, r_dst, r_tcp)) = socket_table().handle_tcp_v6_segment(
                 net_ns_id,
                 ip6_hdr.src,
@@ -6421,6 +6500,88 @@ pub fn transmit_udp_multicast_opts(
     Ok(())
 }
 
+/// Lock-free rate limiter for inbound MLD Query responses (max 4/sec).
+static MLD_QUERY_RL_WINDOW_MS: AtomicU64 = AtomicU64::new(0);
+static MLD_QUERY_RL_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+const MLD_QUERY_RL_MAX_PER_SEC: u32 = 4;
+
+fn allow_mld_query_reply(now_ms: u64) -> bool {
+    let prev = MLD_QUERY_RL_WINDOW_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(prev) >= 1000 {
+        if MLD_QUERY_RL_WINDOW_MS
+            .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            MLD_QUERY_RL_COUNT.store(1, Ordering::Relaxed);
+            return true;
+        }
+    }
+    let count = MLD_QUERY_RL_COUNT.fetch_add(1, Ordering::Relaxed);
+    count < MLD_QUERY_RL_MAX_PER_SEC
+}
+
+/// Build an Ethernet + IPv6 (Hop-by-Hop Router Alert + Hop Limit 1) + MLD frame.
+fn build_mld_eth_ipv6_frame(
+    src_mac: EthAddr,
+    src_ip6: Ipv6Addr,
+    dst_ip6: Ipv6Addr,
+    icmpv6_payload: &[u8],
+) -> Option<WirePacket> {
+    let hbh = crate::mld::build_ipv6_hbh_router_alert_mld(IPV6_NEXT_ICMPV6);
+    let total_payload = hbh.len().checked_add(icmpv6_payload.len())?;
+    if total_payload > u16::MAX as usize {
+        return None;
+    }
+    let ip6_hdr = build_ipv6_header(
+        src_ip6,
+        dst_ip6,
+        crate::ipv6::IPV6_NEXT_HOP_BY_HOP,
+        total_payload as u16,
+        1, // RFC 2710 §3: Hop Limit MUST be 1
+        0,
+        0,
+    );
+    let dst_mac = crate::mld::ipv6_multicast_mac(dst_ip6);
+    try_build_ethernet_frame_from_parts(
+        dst_mac,
+        src_mac,
+        ETHERTYPE_IPV6,
+        &[&ip6_hdr, &hbh, icmpv6_payload],
+    )
+    .ok()
+}
+
+/// Best-effort transmit of an unsolicited MLDv1 Multicast Listener Report or Done.
+pub fn transmit_mld_v1(net_ns_id: u64, group: Ipv6Addr, is_done: bool) {
+    if !group.is_multicast()
+        || group == Ipv6Addr::ALL_NODES_LINK_LOCAL
+        || (group.0[1] & 0x0f) <= 1
+        || !crate::socket::netns_eth0_is_up(net_ns_id)
+    {
+        return;
+    }
+    let Ok(cfg) = tx_net_config(net_ns_id) else {
+        return;
+    };
+    let Some(src_ll6) = Ipv6Addr::from_eui64(cfg.our_mac) else {
+        return;
+    };
+    let (mld_bytes, dst_ip6) = if is_done {
+        (
+            crate::mld::build_mld_v1_done(src_ll6, group),
+            Ipv6Addr::ALL_ROUTERS_LINK_LOCAL,
+        )
+    } else {
+        (crate::mld::build_mld_v1_report(src_ll6, group), group)
+    };
+    if let Some(frame) = build_mld_eth_ipv6_frame(cfg.our_mac, src_ll6, dst_ip6, &mld_bytes) {
+        let now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(0);
+        let mut reply = PreparedReply::new(frame).with_deferred_outbound();
+        reply.authorize(net_ns_id, 0);
+        let _ = transmit_prepared_reply(reply, now_ms, rx_ingress_net_stats());
+    }
+}
+
 /// Best-effort transmit of an unsolicited IGMPv2 Membership Report or Leave Group.
 pub fn transmit_igmp_v2(net_ns_id: u64, group: Ipv4Addr, is_leave: bool) {
     if !group.is_multicast() || !crate::socket::netns_eth0_is_up(net_ns_id) {
@@ -9026,5 +9187,124 @@ mod tests {
         crate::vlan::vlan_drain_ns(ns_b);
         crate::firewall::firewall_remove_ns(ns_a);
         crate::firewall::firewall_remove_ns(ns_b);
+    }
+
+    #[test]
+    fn mld_query_reply_and_ipv6_multicast_udp_delivery() {
+        mm::publish_heap_budgets();
+        let ns_id = 77_301;
+        let ns = NamespaceId(ns_id);
+        let group = Ipv6Addr([0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x42, 0x01]);
+        let our_mac = EthAddr([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        let router_mac = EthAddr([0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc]);
+        let router_ll6 = Ipv6Addr::from_eui64(router_mac).unwrap();
+        let our_ll6 = Ipv6Addr::from_eui64(our_mac).unwrap();
+
+        let table = socket_table();
+        let ctx = lsm::ProcessCtx::new(23, 23, 0, 0, 0, 0);
+        let lbl = crate::SocketLabel {
+            creator: ctx,
+            secmark: 0,
+        };
+        let s1 = table
+            .create_udp_socket_in_domain(crate::SocketDomain::Inet6, lbl, ns)
+            .expect("create v6 udp 1");
+        let s2 = table
+            .create_udp_socket_in_domain(crate::SocketDomain::Inet6, lbl, ns)
+            .expect("create v6 udp 2");
+        s1.set_reuseport(true);
+        s2.set_reuseport(true);
+        let port = table
+            .bind_udp_v6(
+                &s1,
+                &ctx,
+                cap::CapId::INVALID,
+                Ipv6Addr::UNSPECIFIED,
+                None,
+                false,
+            )
+            .expect("bind s1");
+        let _ = table
+            .bind_udp_v6(
+                &s2,
+                &ctx,
+                cap::CapId::INVALID,
+                Ipv6Addr::UNSPECIFIED,
+                Some(port),
+                false,
+            )
+            .expect("bind s2");
+
+        assert_eq!(s1.join_ipv6_multicast_group(group, 1), Ok(true));
+        assert_eq!(s2.join_ipv6_multicast_group(group, 1), Ok(false));
+
+        // 1. Send an MLDv2 General Query wrapped in Hop-by-Hop Router Alert with Hop Limit 1.
+        let mut query = [0u8; 28];
+        query[0] = crate::mld::ICMPV6_TYPE_MLD_QUERY;
+        let q_csum = crate::compute_ipv6_upper_checksum(
+            router_ll6,
+            Ipv6Addr::ALL_NODES_LINK_LOCAL,
+            IPV6_NEXT_ICMPV6,
+            &query,
+        );
+        query[2..4].copy_from_slice(&q_csum.to_be_bytes());
+        let hbh = crate::mld::build_ipv6_hbh_router_alert_mld(IPV6_NEXT_ICMPV6);
+        let ip6 = build_ipv6_header(
+            router_ll6,
+            Ipv6Addr::ALL_NODES_LINK_LOCAL,
+            crate::ipv6::IPV6_NEXT_HOP_BY_HOP,
+            (hbh.len() + query.len()) as u16,
+            1,
+            0,
+            0,
+        );
+        let q_pkt = WirePacket::try_from_slices(&[&ip6, &hbh, &query]).expect("query pkt");
+        let eth_hdr = EthHeader {
+            dst: crate::mld::ipv6_multicast_mac(Ipv6Addr::ALL_NODES_LINK_LOCAL),
+            src: router_mac,
+            ethertype: ETHERTYPE_IPV6,
+        };
+        let stats = NetStats::new();
+        let res = process_ipv6(q_pkt.as_slice(), &eth_hdr, our_mac, &stats, ns, 50_000);
+        let reply_frame = match res {
+            ProcessResult::Reply(r) => r.frame,
+            other => panic!("expected MLDv2 Report reply, got {:?}", other),
+        };
+        let (_, rep_ip6_bytes) = parse_ethernet(reply_frame.as_slice()).expect("reply eth");
+        let (rep_hdr, rep_pay) = parse_ipv6(rep_ip6_bytes).expect("reply ip6");
+        assert_eq!(rep_hdr.src, our_ll6);
+        assert_eq!(rep_hdr.dst, crate::mld::IPV6_ALL_MLD_V2_ROUTERS);
+        assert_eq!(rep_hdr.hop_limit, 1);
+        let (upper_next, upper_pay) =
+            crate::ipv6::strip_hop_by_hop_header(rep_hdr.next_header, rep_pay).expect("hbh");
+        assert_eq!(upper_next, IPV6_NEXT_ICMPV6);
+        assert_eq!(
+            crate::mld::parse_mld(rep_hdr.src, rep_hdr.dst, upper_pay),
+            Ok(crate::mld::MldMessage::V2Report {
+                num_records: 1,
+                first_group: Some(group),
+            })
+        );
+
+        // 2. UDPv6 multicast packet fans out to BOTH joined sockets.
+        let udp_pkt = crate::udp::build_udp_datagram_v6(router_ll6, group, 44444, port, b"mcast6")
+            .expect("udp6");
+        let ip6_udp = build_ipv6_header(
+            router_ll6,
+            group,
+            IPV6_NEXT_UDP,
+            udp_pkt.len() as u16,
+            1,
+            0,
+            0,
+        );
+        let m_pkt = WirePacket::try_from_slices(&[&ip6_udp, udp_pkt.as_slice()]).expect("m_pkt");
+        let _ = process_ipv6(m_pkt.as_slice(), &eth_hdr, our_mac, &stats, ns, 50_010);
+        assert_eq!(s1.stats().rx_queue_len, 1);
+        assert_eq!(s2.stats().rx_queue_len, 1);
+
+        table.close(s1.id);
+        table.close(s2.id);
+        assert!(!crate::mld::is_member_v6(ns_id, group));
     }
 }

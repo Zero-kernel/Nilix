@@ -299,6 +299,7 @@ pub(super) const MSG_DONTWAIT: u32 = 0x40;
 pub(super) const MSG_EOR: u32 = 0x80;
 pub(super) const MSG_NOSIGNAL: u32 = 0x4000;
 pub(super) const MSG_WAITFORONE: u32 = 0x1_0000;
+pub(super) const MSG_FASTOPEN: u32 = 0x2000_0000;
 pub(super) const MSG_CMSG_CLOEXEC: u32 = 0x4000_0000;
 
 /// Control message types (`SOL_SOCKET` ancillary data, Linux x86_64 ABI)
@@ -331,6 +332,8 @@ pub(super) const SO_ACCEPTCONN: i32 = 30;
 /// IPPROTO_TCP option names (Linux x86_64 ABI)
 pub(super) const TCP_NODELAY: i32 = 1;
 pub(super) const TCP_CONGESTION: i32 = 13;
+pub(super) const TCP_FASTOPEN: i32 = 23;
+pub(super) const TCP_FASTOPEN_CONNECT: i32 = 30;
 
 /// IPPROTO_IP option names (Linux x86_64 ABI)
 pub(super) const IP_TTL: i32 = 2;
@@ -342,6 +345,11 @@ pub(super) const IP_DROP_MEMBERSHIP: i32 = 36;
 
 /// IPPROTO_IPV6 option names (Linux x86_64 ABI, N4.5)
 pub(super) const IPV6_UNICAST_HOPS: i32 = 16;
+pub(super) const IPV6_MULTICAST_IF: i32 = 17;
+pub(super) const IPV6_MULTICAST_HOPS: i32 = 18;
+pub(super) const IPV6_MULTICAST_LOOP: i32 = 19;
+pub(super) const IPV6_ADD_MEMBERSHIP: i32 = 20;
+pub(super) const IPV6_DROP_MEMBERSHIP: i32 = 21;
 pub(super) const IPV6_V6ONLY: i32 = 26;
 pub(super) const IPV6_RECVPKTINFO: i32 = 49;
 pub(super) const IPV6_TCLASS: i32 = 67;

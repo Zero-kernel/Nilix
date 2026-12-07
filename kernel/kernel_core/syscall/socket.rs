@@ -2281,7 +2281,17 @@ pub(super) fn sys_connect(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> Sys
     }
     let (cap_id, socket_id, nonblock) = socket_handle_from_fd(fd)?;
     let (entry, socket) = resolve_socket(cap_id, socket_id)?;
+    sys_connect_inet_resolved(cap_id, &entry, &socket, nonblock, addr, addrlen)
+}
 
+fn sys_connect_inet_resolved(
+    cap_id: cap::CapId,
+    entry: &cap::CapEntry,
+    socket: &net::SocketArc,
+    nonblock: bool,
+    addr: *const SockAddrIn,
+    addrlen: u32,
+) -> SyscallResult {
     let is_tcp = socket.ty == net::SocketType::Stream && socket.proto == net::SocketProtocol::Tcp;
     let is_udp = socket.ty == net::SocketType::Dgram && socket.proto == net::SocketProtocol::Udp;
     // Allow AF_INET6 UDP connect() in addition to TCP connect().
@@ -3757,7 +3767,15 @@ pub(super) fn sys_sendto_resolved(
             ctx,
         } => (cap_id, entry, socket, nonblock, ctx),
     };
-    if flag_bits & !(MSG_DONTWAIT | MSG_NOSIGNAL) != 0 {
+    // Determine socket type
+    let is_tcp = socket.ty == net::SocketType::Stream && socket.proto == net::SocketProtocol::Tcp;
+    let is_udp = socket.ty == net::SocketType::Dgram && socket.proto == net::SocketProtocol::Udp;
+    let allowed_flags = if is_tcp {
+        MSG_DONTWAIT | MSG_NOSIGNAL | MSG_FASTOPEN
+    } else {
+        MSG_DONTWAIT | MSG_NOSIGNAL
+    };
+    if flag_bits & !allowed_flags != 0 {
         return Err(SyscallError::EINVAL);
     }
 
@@ -3766,9 +3784,6 @@ pub(super) fn sys_sendto_resolved(
         return Err(SyscallError::EACCES);
     }
 
-    // Determine socket type
-    let is_tcp = socket.ty == net::SocketType::Stream && socket.proto == net::SocketProtocol::Tcp;
-    let is_udp = socket.ty == net::SocketType::Dgram && socket.proto == net::SocketProtocol::Udp;
     if !is_tcp && !is_udp {
         return Err(SyscallError::EOPNOTSUPP);
     }
@@ -3856,6 +3871,37 @@ pub(super) fn sys_sendto_resolved(
         copy_from_user(&mut data, buf)?;
 
         return send_tcp_payload(&socket, &ctx, cap_id, &data, nonblock, flag_bits);
+    }
+
+    // TCP with MSG_FASTOPEN + dest_addr: initiate TFO connect then send payload.
+    if is_tcp && (flag_bits & MSG_FASTOPEN) != 0 {
+        if !entry.rights.allows(cap::CapRights::CONNECT) {
+            return Err(SyscallError::EACCES);
+        }
+        if len > net::TCP_MAX_SEND_SIZE {
+            return Err(SyscallError::EMSGSIZE);
+        }
+        let mut data = if len > 0 {
+            validate_user_ptr(buf, len)?;
+            let mut d = try_admitted_zeroed_buffer(mm::HeapClass::SocketPayload, len)?;
+            copy_from_user(&mut d, buf)?;
+            Some(d)
+        } else {
+            None
+        };
+        if socket.tcp_state().is_none() {
+            socket.set_tcp_fastopen_connect(true);
+            sys_connect_inet_resolved(cap_id, &entry, &socket, nonblock, dest_addr, addrlen)?;
+        }
+        let slice: &[u8] = data.as_deref().map_or(&[], |v| v.as_slice());
+        return send_tcp_payload(
+            &socket,
+            &ctx,
+            cap_id,
+            slice,
+            nonblock,
+            flag_bits & !MSG_FASTOPEN,
+        );
     }
 
     // Non-TCP with dest_addr: must be UDP
@@ -6153,6 +6199,25 @@ pub(super) fn sys_setsockopt(
             socket.set_tcp_congestion(algo);
             Ok(0)
         }
+        (IPPROTO_TCP, TCP_FASTOPEN) => {
+            if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            let val = read_i32_opt()?;
+            if val < 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            socket.set_tcp_fastopen_qlen(val as u32);
+            Ok(0)
+        }
+        (IPPROTO_TCP, TCP_FASTOPEN_CONNECT) => {
+            if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            let val = read_i32_opt()?;
+            socket.set_tcp_fastopen_connect(val != 0);
+            Ok(0)
+        }
         (IPPROTO_IP, IP_TTL) => {
             let val = read_i32_opt()?;
             if val == -1 {
@@ -6351,6 +6416,92 @@ pub(super) fn sys_setsockopt(
             let _val = read_i32_opt()?;
             Ok(0)
         }
+        (IPPROTO_IPV6, IPV6_MULTICAST_IF) => {
+            if socket.domain != net::SocketDomain::Inet6 {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            let val = read_i32_opt()?;
+            if val < 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            if val > 0 {
+                let _ = resolve_ifindex_primary_ip_in_ns(socket.net_ns_id.0, val as u32)?;
+            }
+            socket.set_ipv6_multicast_if(val as u32);
+            Ok(0)
+        }
+        (IPPROTO_IPV6, IPV6_MULTICAST_HOPS) => {
+            if socket.domain != net::SocketDomain::Inet6 {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            let val = read_i32_opt()?;
+            if val == -1 {
+                socket.set_ipv6_multicast_hops(net::DEFAULT_IPV6_MULTICAST_HOPS);
+            } else if (0..=255).contains(&val) {
+                socket.set_ipv6_multicast_hops(val as u8);
+            } else {
+                return Err(SyscallError::EINVAL);
+            }
+            Ok(0)
+        }
+        (IPPROTO_IPV6, IPV6_MULTICAST_LOOP) => {
+            if socket.domain != net::SocketDomain::Inet6 {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            let val = read_i32_opt()?;
+            socket.set_ipv6_multicast_loop(val != 0);
+            Ok(0)
+        }
+        (IPPROTO_IPV6, IPV6_ADD_MEMBERSHIP | IPV6_DROP_MEMBERSHIP) => {
+            if socket.domain != net::SocketDomain::Inet6 {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            // struct ipv6_mreq { struct in6_addr ipv6mr_multiaddr (16); unsigned int ipv6mr_interface (4); }
+            if optlen < 20 {
+                return Err(SyscallError::EINVAL);
+            }
+            validate_user_ptr(optval, 20)?;
+            let mut raw = [0u8; 20];
+            copy_from_user(&mut raw, optval)?;
+            let mut g_bytes = [0u8; 16];
+            g_bytes.copy_from_slice(&raw[0..16]);
+            let group = net::Ipv6Addr(g_bytes);
+            let raw_ifindex = u32::from_ne_bytes([raw[16], raw[17], raw[18], raw[19]]);
+            let ns_id = socket.net_ns_id.0;
+            let ifindex = if raw_ifindex > 0 {
+                let _ = resolve_ifindex_primary_ip_in_ns(ns_id, raw_ifindex)?;
+                raw_ifindex
+            } else {
+                // Default to loopback/eth0 interface index 1 if unspecified.
+                1
+            };
+            if optname == IPV6_ADD_MEMBERSHIP {
+                let first_join = socket
+                    .join_ipv6_multicast_group(group, ifindex)
+                    .map_err(|e| match e {
+                        net::SocketError::InvalidState => SyscallError::EINVAL,
+                        net::SocketError::PortInUse => SyscallError::EADDRINUSE,
+                        net::SocketError::NoMemory => SyscallError::ENOBUFS,
+                        other => socket_error_to_syscall(other),
+                    })?;
+                if first_join {
+                    net::transmit_mld_v1(ns_id, group, false);
+                }
+            } else {
+                let last_leave =
+                    socket
+                        .leave_ipv6_multicast_group(group, ifindex)
+                        .map_err(|e| match e {
+                            net::SocketError::InvalidState => SyscallError::EINVAL,
+                            net::SocketError::NotFound => SyscallError::EADDRNOTAVAIL,
+                            other => socket_error_to_syscall(other),
+                        })?;
+                if last_leave {
+                    net::transmit_mld_v1(ns_id, group, true);
+                }
+            }
+            Ok(0)
+        }
         _ => Err(SyscallError::ENOPROTOOPT),
     }
 }
@@ -6448,6 +6599,18 @@ pub(super) fn sys_getsockopt(
             buf[n] = 0;
             write_bytes(&buf[..=n])
         }
+        (IPPROTO_TCP, TCP_FASTOPEN) => {
+            if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            write_i32(socket.tcp_fastopen_qlen() as i32)
+        }
+        (IPPROTO_TCP, TCP_FASTOPEN_CONNECT) => {
+            if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            write_i32(i32::from(socket.tcp_fastopen_connect()))
+        }
         (IPPROTO_IP, IP_TTL) => write_i32(socket.ip_ttl() as i32),
         (IPPROTO_IP, IP_MULTICAST_IF) => write_bytes(&socket.multicast_if().0),
         (IPPROTO_IP, IP_MULTICAST_TTL) => write_i32(socket.multicast_ttl() as i32),
@@ -6475,6 +6638,24 @@ pub(super) fn sys_getsockopt(
                 return Err(SyscallError::ENOPROTOOPT);
             }
             write_i32(0)
+        }
+        (IPPROTO_IPV6, IPV6_MULTICAST_IF) => {
+            if socket.domain != net::SocketDomain::Inet6 {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            write_i32(socket.ipv6_multicast_if() as i32)
+        }
+        (IPPROTO_IPV6, IPV6_MULTICAST_HOPS) => {
+            if socket.domain != net::SocketDomain::Inet6 {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            write_i32(socket.ipv6_multicast_hops() as i32)
+        }
+        (IPPROTO_IPV6, IPV6_MULTICAST_LOOP) => {
+            if socket.domain != net::SocketDomain::Inet6 {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            write_i32(i32::from(socket.ipv6_multicast_loop()))
         }
         _ => Err(SyscallError::ENOPROTOOPT),
     }

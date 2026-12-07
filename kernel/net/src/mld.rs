@@ -1,0 +1,477 @@
+//! MLDv1/v2 (RFC 2710 / RFC 3810) and IPv6 Multicast Group Management
+//!
+//! Provides:
+//! - MLDv1 (ICMPv6 types 130/131/132) and MLDv2 (type 143) wire parsing & serialization
+//! - RFC 2710 Hop-by-Hop Router Alert option header (8 bytes)
+//! - RFC 2464 IPv6 multicast Ethernet MAC mapping (`33:33:xx:xx:xx:xx`)
+//! - Per-namespace admitted IPv6 multicast membership table with reference counts
+
+use spin::Mutex;
+
+use crate::admitted::{AdmittedMap, WirePacket};
+use crate::ethernet::EthAddr;
+use crate::ipv6::{compute_ipv6_upper_checksum, Ipv6Addr, IPV6_NEXT_ICMPV6};
+use mm::HeapClass;
+
+// ============================================================================
+// MLD Wire Constants (RFC 2710 / RFC 3810)
+// ============================================================================
+
+/// ICMPv6 type: Multicast Listener Query (MLDv1 and MLDv2).
+pub const ICMPV6_TYPE_MLD_QUERY: u8 = 130;
+
+/// ICMPv6 type: Version 1 Multicast Listener Report (RFC 2710).
+pub const ICMPV6_TYPE_MLD_V1_REPORT: u8 = 131;
+
+/// ICMPv6 type: Version 1 Multicast Listener Done (RFC 2710).
+pub const ICMPV6_TYPE_MLD_V1_DONE: u8 = 132;
+
+/// ICMPv6 type: Version 2 Multicast Listener Report (RFC 3810).
+pub const ICMPV6_TYPE_MLD_V2_REPORT: u8 = 143;
+
+/// MLDv2 Multicast Address Record Type: MODE_IS_INCLUDE.
+pub const MLDV2_MODE_IS_INCLUDE: u8 = 1;
+
+/// MLDv2 Multicast Address Record Type: MODE_IS_EXCLUDE (joined all sources).
+pub const MLDV2_MODE_IS_EXCLUDE: u8 = 2;
+
+/// MLDv2 Multicast Address Record Type: CHANGE_TO_INCLUDE_MODE (leave group).
+pub const MLDV2_CHANGE_TO_INCLUDE: u8 = 3;
+
+/// MLDv2 Multicast Address Record Type: CHANGE_TO_EXCLUDE_MODE (join group).
+pub const MLDV2_CHANGE_TO_EXCLUDE: u8 = 4;
+
+/// Fixed length of an MLDv1 message (Query / Report / Done) in bytes.
+pub const MLD_V1_LEN: usize = 24;
+
+/// Minimum length of an MLDv2 Multicast Listener Query in bytes.
+pub const MLD_V2_QUERY_MIN_LEN: usize = 28;
+
+/// Length of an MLDv2 Multicast Listener Report header in bytes.
+pub const MLD_V2_REPORT_HEADER_LEN: usize = 8;
+
+/// Fixed length of an MLDv2 Multicast Address Record with 0 sources & 0 aux words.
+pub const MLD_V2_RECORD_BASE_LEN: usize = 20;
+
+/// IPv6 All-MLDv2-Capable Routers link-local multicast address (`ff02::16`).
+pub const IPV6_ALL_MLD_V2_ROUTERS: Ipv6Addr =
+    Ipv6Addr([0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x16]);
+
+/// Maximum distinct `(group, ifindex)` IPv6 multicast memberships per namespace.
+pub const MAX_IPV6_MULTICAST_GROUPS_PER_NS: usize = 256;
+
+/// Maximum IPv6 multicast groups a single socket may join (`IPV6_MAX_MEMBERSHIPS`).
+pub const IPV6_MAX_MEMBERSHIPS: usize = 20;
+
+/// Default IPv6 multicast hop limit (RFC 3493 §5.2: link-local scope = 1).
+pub const DEFAULT_IPV6_MULTICAST_HOPS: u8 = 1;
+
+/// Length of an IPv6 Hop-by-Hop Options header carrying the 4-byte Router Alert
+/// option (MLD value 0) plus 2-byte PadN padding (RFC 2710 §3 / RFC 2711).
+pub const IPV6_HBH_ROUTER_ALERT_LEN: usize = 8;
+
+// ============================================================================
+// Errors & Parsed Message Types
+// ============================================================================
+
+/// MLD wire parsing or serialization error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MldError {
+    /// Packet shorter than minimum MLD header size.
+    Truncated,
+    /// Invalid ICMPv6 pseudo-header checksum.
+    BadChecksum,
+    /// Unsupported ICMPv6 MLD message type.
+    UnsupportedType(u8),
+    /// Allocation or admission failure.
+    NoMemory,
+}
+
+/// IPv6 multicast membership management error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MldMulticastError {
+    /// Address is not in the IPv6 multicast range (`ff00::/8`).
+    InvalidGroup,
+    /// Namespace multicast group table is full or heap admission failed.
+    NoMemory,
+}
+
+/// Parsed MLDv1/v2 message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MldMessage {
+    /// Multicast Listener Query (`::` = General Query, non-zero = Group-Specific).
+    Query {
+        max_resp_code: u16,
+        group: Ipv6Addr,
+        is_v2: bool,
+    },
+    /// MLDv1 Multicast Listener Report for a single group.
+    V1Report { group: Ipv6Addr },
+    /// MLDv1 Multicast Listener Done for a single group.
+    V1Done { group: Ipv6Addr },
+    /// MLDv2 Multicast Listener Report containing one or more address records.
+    V2Report {
+        num_records: u16,
+        first_group: Option<Ipv6Addr>,
+    },
+}
+
+// ============================================================================
+// Helpers, Wire Parser & Serializers
+// ============================================================================
+
+/// Map an IPv6 multicast address to its RFC 2464 §7 Ethernet MAC (`33:33:xx:xx:xx:xx`).
+#[inline]
+pub const fn ipv6_multicast_mac(group: Ipv6Addr) -> EthAddr {
+    EthAddr([
+        0x33,
+        0x33,
+        group.0[12],
+        group.0[13],
+        group.0[14],
+        group.0[15],
+    ])
+}
+
+/// Build an 8-byte IPv6 Hop-by-Hop Options header with Router Alert (MLD = 0)
+/// and PadN(0) padding (RFC 2710 §3 / RFC 2711).
+#[inline]
+pub const fn build_ipv6_hbh_router_alert_mld(next_header: u8) -> [u8; IPV6_HBH_ROUTER_ALERT_LEN] {
+    [
+        next_header, // Next Header (58 = ICMPv6)
+        0,           // Hdr Ext Len = 0 (8 bytes total)
+        5,           // Option Type = Router Alert (0x05)
+        2,           // Opt Data Len = 2
+        0,
+        0, // Value = 0 (Multicast Listener Discovery)
+        1, // Option Type = PadN
+        0, // Opt Data Len = 0 (2 bytes total)
+    ]
+}
+
+/// Parse and checksum-verify an incoming MLDv1/v2 ICMPv6 payload.
+pub fn parse_mld(src: Ipv6Addr, dst: Ipv6Addr, data: &[u8]) -> Result<MldMessage, MldError> {
+    if data.len() < MLD_V2_REPORT_HEADER_LEN {
+        return Err(MldError::Truncated);
+    }
+    if compute_ipv6_upper_checksum(src, dst, IPV6_NEXT_ICMPV6, data) != 0 {
+        return Err(MldError::BadChecksum);
+    }
+
+    let msg_type = data[0];
+    match msg_type {
+        ICMPV6_TYPE_MLD_QUERY => {
+            if data.len() < MLD_V1_LEN {
+                return Err(MldError::Truncated);
+            }
+            let max_resp_code = u16::from_be_bytes([data[4], data[5]]);
+            let mut g = [0u8; 16];
+            g.copy_from_slice(&data[8..24]);
+            let is_v2 = data.len() >= MLD_V2_QUERY_MIN_LEN;
+            Ok(MldMessage::Query {
+                max_resp_code,
+                group: Ipv6Addr(g),
+                is_v2,
+            })
+        }
+        ICMPV6_TYPE_MLD_V1_REPORT => {
+            if data.len() < MLD_V1_LEN {
+                return Err(MldError::Truncated);
+            }
+            let mut g = [0u8; 16];
+            g.copy_from_slice(&data[8..24]);
+            Ok(MldMessage::V1Report { group: Ipv6Addr(g) })
+        }
+        ICMPV6_TYPE_MLD_V1_DONE => {
+            if data.len() < MLD_V1_LEN {
+                return Err(MldError::Truncated);
+            }
+            let mut g = [0u8; 16];
+            g.copy_from_slice(&data[8..24]);
+            Ok(MldMessage::V1Done { group: Ipv6Addr(g) })
+        }
+        ICMPV6_TYPE_MLD_V2_REPORT => {
+            let num_records = u16::from_be_bytes([data[6], data[7]]);
+            let first_group = if num_records > 0
+                && data.len() >= MLD_V2_REPORT_HEADER_LEN + MLD_V2_RECORD_BASE_LEN
+            {
+                let mut g = [0u8; 16];
+                g.copy_from_slice(&data[12..28]);
+                Some(Ipv6Addr(g))
+            } else {
+                None
+            };
+            Ok(MldMessage::V2Report {
+                num_records,
+                first_group,
+            })
+        }
+        other => Err(MldError::UnsupportedType(other)),
+    }
+}
+
+/// Serialize a 24-byte MLDv1 Multicast Listener Report (type 131, sent to `group`).
+pub fn build_mld_v1_report(src: Ipv6Addr, group: Ipv6Addr) -> [u8; MLD_V1_LEN] {
+    let mut buf = [0u8; MLD_V1_LEN];
+    buf[0] = ICMPV6_TYPE_MLD_V1_REPORT;
+    buf[8..24].copy_from_slice(&group.0);
+    let csum = compute_ipv6_upper_checksum(src, group, IPV6_NEXT_ICMPV6, &buf);
+    buf[2..4].copy_from_slice(&csum.to_be_bytes());
+    buf
+}
+
+/// Serialize a 24-byte MLDv1 Multicast Listener Done (type 132, sent to `ff02::2`).
+pub fn build_mld_v1_done(src: Ipv6Addr, group: Ipv6Addr) -> [u8; MLD_V1_LEN] {
+    let mut buf = [0u8; MLD_V1_LEN];
+    buf[0] = ICMPV6_TYPE_MLD_V1_DONE;
+    buf[8..24].copy_from_slice(&group.0);
+    let csum = compute_ipv6_upper_checksum(
+        src,
+        Ipv6Addr::ALL_ROUTERS_LINK_LOCAL,
+        IPV6_NEXT_ICMPV6,
+        &buf,
+    );
+    buf[2..4].copy_from_slice(&csum.to_be_bytes());
+    buf
+}
+
+/// Serialize an MLDv2 Multicast Listener Report (type 143, sent to `ff02::16`)
+/// into an admitted `WirePacket`.
+pub fn build_mld_v2_report(
+    src: Ipv6Addr,
+    groups: &[Ipv6Addr],
+    record_type: u8,
+) -> Result<WirePacket, MldError> {
+    let count = groups.len().min(u16::MAX as usize);
+    let total_len = MLD_V2_REPORT_HEADER_LEN
+        .checked_add(count.saturating_mul(MLD_V2_RECORD_BASE_LEN))
+        .ok_or(MldError::NoMemory)?;
+    let mut pkt = WirePacket::try_zeroed(total_len).map_err(|_| MldError::NoMemory)?;
+    let buf = pkt.as_mut_slice();
+    buf[0] = ICMPV6_TYPE_MLD_V2_REPORT;
+    buf[6..8].copy_from_slice(&(count as u16).to_be_bytes());
+    for (idx, group) in groups.iter().take(count).enumerate() {
+        let off = MLD_V2_REPORT_HEADER_LEN + idx * MLD_V2_RECORD_BASE_LEN;
+        buf[off] = record_type;
+        buf[off + 1] = 0; // Aux Data Len
+        buf[off + 2] = 0; // Num Sources hi
+        buf[off + 3] = 0; // Num Sources lo
+        buf[off + 4..off + 20].copy_from_slice(&group.0);
+    }
+    let csum = compute_ipv6_upper_checksum(src, IPV6_ALL_MLD_V2_ROUTERS, IPV6_NEXT_ICMPV6, buf);
+    buf[2..4].copy_from_slice(&csum.to_be_bytes());
+    Ok(pkt)
+}
+
+// ============================================================================
+// Per-Namespace IPv6 Multicast Group Membership Table
+// ============================================================================
+
+/// Keyed by `(net_ns_id, group_u128_be, ifindex)`.
+type MldGroupKey = (u64, u128, u32);
+
+struct MldMulticastTable {
+    entries: AdmittedMap<MldGroupKey, u32>,
+}
+
+impl MldMulticastTable {
+    const fn new() -> Self {
+        Self {
+            entries: AdmittedMap::new(HeapClass::SocketObject),
+        }
+    }
+}
+
+static MLD_MULTICAST_TABLE: Mutex<MldMulticastTable> = Mutex::new(MldMulticastTable::new());
+
+/// Join an IPv6 multicast group in `net_ns_id` on `ifindex`.
+///
+/// Returns `Ok(true)` when this is the first host membership for
+/// `(net_ns_id, group, ifindex)` (caller should emit an unsolicited MLD Report),
+/// or `Ok(false)` when incrementing an existing membership refcount.
+pub fn join_group_v6(
+    net_ns_id: u64,
+    group: Ipv6Addr,
+    ifindex: u32,
+) -> Result<bool, MldMulticastError> {
+    if !group.is_multicast() {
+        return Err(MldMulticastError::InvalidGroup);
+    }
+    let key = (net_ns_id, group.to_u128(), ifindex);
+    let mut tbl = MLD_MULTICAST_TABLE.lock();
+    if let Some(refcnt) = tbl.entries.get_mut(&key) {
+        *refcnt = refcnt.saturating_add(1);
+        return Ok(false);
+    }
+    let ns_count = tbl.entries.iter().filter(|(k, _)| k.0 == net_ns_id).count();
+    if ns_count >= MAX_IPV6_MULTICAST_GROUPS_PER_NS {
+        return Err(MldMulticastError::NoMemory);
+    }
+    tbl.entries
+        .ensure_capacity_for(1)
+        .map_err(|_| MldMulticastError::NoMemory)?;
+    let _ = tbl.entries.insert_unique_reserved(key, 1);
+    Ok(true)
+}
+
+/// Leave an IPv6 multicast group in `net_ns_id` on `ifindex`.
+///
+/// Returns `true` when the last host membership for `(net_ns_id, group, ifindex)`
+/// was removed (caller should emit an MLDv1 Done message).
+pub fn leave_group_v6(net_ns_id: u64, group: Ipv6Addr, ifindex: u32) -> bool {
+    let key = (net_ns_id, group.to_u128(), ifindex);
+    let mut tbl = MLD_MULTICAST_TABLE.lock();
+    let should_remove = match tbl.entries.get_mut(&key) {
+        Some(refcnt) => {
+            if *refcnt > 1 {
+                *refcnt -= 1;
+                false
+            } else {
+                true
+            }
+        }
+        None => return false,
+    };
+    if should_remove {
+        let _ = tbl.entries.remove(&key);
+        true
+    } else {
+        false
+    }
+}
+
+/// Check if `net_ns_id` has an active membership for `group` (or `ff02::1` All-Nodes).
+pub fn is_member_v6(net_ns_id: u64, group: Ipv6Addr) -> bool {
+    if !group.is_multicast() {
+        return false;
+    }
+    if group == Ipv6Addr::ALL_NODES_LINK_LOCAL {
+        return true;
+    }
+    let g_u128 = group.to_u128();
+    let tbl = MLD_MULTICAST_TABLE.lock();
+    let found = tbl
+        .entries
+        .iter()
+        .any(|(k, _)| k.0 == net_ns_id && k.1 == g_u128);
+    found
+}
+
+/// Check if `net_ns_id` has an explicit reportable membership for `group`
+/// (excludes `ff02::1` All-Nodes and interface-local `ff01::/16` per RFC 2710 §5 / RFC 3810 §6).
+pub fn is_explicit_member_v6(net_ns_id: u64, group: Ipv6Addr) -> bool {
+    if !group.is_multicast() || group == Ipv6Addr::ALL_NODES_LINK_LOCAL || (group.0[1] & 0x0f) <= 1
+    {
+        return false;
+    }
+    let g_u128 = group.to_u128();
+    let tbl = MLD_MULTICAST_TABLE.lock();
+    let found = tbl
+        .entries
+        .iter()
+        .any(|(k, _)| k.0 == net_ns_id && k.1 == g_u128);
+    found
+}
+
+/// Snapshot distinct reportable IPv6 multicast groups for `net_ns_id` into `out`
+/// without allocating (excludes `ff02::1` and interface-local `ff01::/16`).
+pub fn joined_groups_v6_for_ns(net_ns_id: u64, out: &mut [Ipv6Addr]) -> usize {
+    let tbl = MLD_MULTICAST_TABLE.lock();
+    let mut count = 0usize;
+    for (k, _) in tbl.entries.iter() {
+        if k.0 != net_ns_id {
+            continue;
+        }
+        let addr = Ipv6Addr::from_u128(k.1);
+        if addr == Ipv6Addr::ALL_NODES_LINK_LOCAL || (addr.0[1] & 0x0f) <= 1 {
+            continue;
+        }
+        if !out[..count].contains(&addr) {
+            if count >= out.len() {
+                break;
+            }
+            out[count] = addr;
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Remove all IPv6 multicast memberships owned by `net_ns_id` during namespace teardown.
+pub fn cleanup_namespace_v6(net_ns_id: u64) {
+    let mut tbl = MLD_MULTICAST_TABLE.lock();
+    tbl.entries.retain(|k, _| k.0 != net_ns_id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mld_v1_and_v2_wire_roundtrip() {
+        mm::publish_heap_budgets();
+        let src = Ipv6Addr([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let group = Ipv6Addr([0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x12, 0x34]);
+
+        let mac = ipv6_multicast_mac(group);
+        assert_eq!(mac, EthAddr([0x33, 0x33, 0x00, 0x00, 0x12, 0x34]));
+
+        let rep = build_mld_v1_report(src, group);
+        assert_eq!(
+            parse_mld(src, group, &rep),
+            Ok(MldMessage::V1Report { group })
+        );
+
+        let done = build_mld_v1_done(src, group);
+        assert_eq!(
+            parse_mld(src, Ipv6Addr::ALL_ROUTERS_LINK_LOCAL, &done),
+            Ok(MldMessage::V1Done { group })
+        );
+
+        let mut bad = rep;
+        bad[23] ^= 0xff;
+        assert_eq!(parse_mld(src, group, &bad), Err(MldError::BadChecksum));
+
+        let g2 = Ipv6Addr([0xff, 0x05, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x56, 0x78]);
+        let v2 = build_mld_v2_report(src, &[group, g2], MLDV2_MODE_IS_EXCLUDE)
+            .expect("admitted MLDv2 report");
+        assert_eq!(
+            parse_mld(src, IPV6_ALL_MLD_V2_ROUTERS, v2.as_slice()),
+            Ok(MldMessage::V2Report {
+                num_records: 2,
+                first_group: Some(group),
+            })
+        );
+    }
+
+    #[test]
+    fn mld_membership_refcount_and_ns_cleanup() {
+        mm::publish_heap_budgets();
+        let ns = 88_202;
+        let group = Ipv6Addr([0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xaa, 0xbb]);
+
+        assert!(!is_member_v6(ns, group));
+        assert!(is_member_v6(ns, Ipv6Addr::ALL_NODES_LINK_LOCAL));
+        assert!(!is_explicit_member_v6(ns, Ipv6Addr::ALL_NODES_LINK_LOCAL));
+        assert_eq!(
+            join_group_v6(ns, Ipv6Addr::LOOPBACK, 0),
+            Err(MldMulticastError::InvalidGroup)
+        );
+
+        assert_eq!(join_group_v6(ns, group, 1), Ok(true));
+        assert!(is_member_v6(ns, group));
+        assert!(is_explicit_member_v6(ns, group));
+        assert_eq!(join_group_v6(ns, group, 1), Ok(false));
+        assert!(!leave_group_v6(ns, group, 1));
+        assert!(is_member_v6(ns, group));
+        assert!(leave_group_v6(ns, group, 1));
+        assert!(!is_member_v6(ns, group));
+
+        assert_eq!(join_group_v6(ns, group, 2), Ok(true));
+        let mut snap = [Ipv6Addr::UNSPECIFIED; 4];
+        assert_eq!(joined_groups_v6_for_ns(ns, &mut snap), 1);
+        assert_eq!(snap[0], group);
+        cleanup_namespace_v6(ns);
+        assert!(!is_member_v6(ns, group));
+    }
+}

@@ -96,6 +96,7 @@ pub mod icmp;
 pub mod igmp;
 pub mod ipv4;
 pub mod ipv6;
+pub mod mld;
 pub mod nat;
 pub mod packet_sock;
 mod pci;
@@ -133,7 +134,7 @@ pub use arp::{
     ArpStats, PendingFrameCounters, ARP_RX_RATE_LIMITER, ARP_TX_RATE_LIMITER, PENDING_FRAME_SLOTS,
     PENDING_FRAME_TTL_MS,
 };
-pub use buffer::{BufPool, NetBuf};
+pub use buffer::{BufPool, NetBuf, RxOffload, TxOffload};
 pub use device::{
     DeviceCaps, LinkStatus, MacAddress, NetDevice, NetError, OperatingMode, RxError, TxError,
 };
@@ -181,6 +182,16 @@ pub use ipv6::{
     ICMPV6_TYPE_NEIGHBOR_SOLICITATION, IPV6_HEADER_LEN, IPV6_NEXT_ICMPV6, IPV6_NEXT_TCP,
     IPV6_NEXT_UDP,
 };
+pub use mld::{
+    build_ipv6_hbh_router_alert_mld, build_mld_v1_done, build_mld_v1_report, build_mld_v2_report,
+    cleanup_namespace_v6 as mld_cleanup_namespace_v6, ipv6_multicast_mac,
+    is_member_v6 as mld_is_member_v6, join_group_v6 as mld_join_group_v6,
+    joined_groups_v6_for_ns as mld_joined_groups_v6_for_ns, leave_group_v6 as mld_leave_group_v6,
+    parse_mld, MldError, MldMessage, MldMulticastError, DEFAULT_IPV6_MULTICAST_HOPS,
+    ICMPV6_TYPE_MLD_QUERY, ICMPV6_TYPE_MLD_V1_DONE, ICMPV6_TYPE_MLD_V1_REPORT,
+    ICMPV6_TYPE_MLD_V2_REPORT, IPV6_ALL_MLD_V2_ROUTERS, IPV6_MAX_MEMBERSHIPS,
+    MLDV2_CHANGE_TO_EXCLUDE, MLDV2_CHANGE_TO_INCLUDE, MLDV2_MODE_IS_EXCLUDE, MLDV2_MODE_IS_INCLUDE,
+};
 pub use route::{
     mask_v4_prefix, netmask_from_prefix_len, prefix_len_from_netmask, Ipv4RouteEntry,
     Ipv6RouteEntry, RouteError, RouteLookupV4, RouteLookupV6, RouteTable, DEFAULT_ETH_MTU,
@@ -210,11 +221,12 @@ pub use stack::{
     rx_ingress_counters, rx_ingress_net_stats, rx_ingress_poll, rx_ingress_poll_filtered,
     rx_ingress_poll_throttled, rx_ingress_pool_stats, select_source_ip, set_root_eth0_flags,
     set_root_eth0_mtu, set_root_ipv4, set_root_lo_mtu, set_root_prefix_len, transmit_igmp_v2,
-    transmit_prepared_reply, transmit_tcp_connect, transmit_tcp_connect_opts, transmit_tcp_segment,
-    transmit_tcp_segment_opts, transmit_udp_datagram, transmit_udp_datagram_opts,
-    transmit_udp_multicast_opts, tx_net_config, DropReason, NetConfigSnapshot, NetStats, NextHop,
-    PreparedReply, PreparedReplyTxError, ProcessResult, RxIngressCounters, RxIngressQuiesceGuard,
-    RxPoolStats, RX_BUF_POOL_SIZE, RX_DEVICE_OUTSTANDING_CAP, RX_INGRESS_POLL_BUDGET,
+    transmit_mld_v1, transmit_prepared_reply, transmit_tcp_connect, transmit_tcp_connect_opts,
+    transmit_tcp_segment, transmit_tcp_segment_opts, transmit_udp_datagram,
+    transmit_udp_datagram_opts, transmit_udp_multicast_opts, tx_net_config, DropReason,
+    NetConfigSnapshot, NetStats, NextHop, PreparedReply, PreparedReplyTxError, ProcessResult,
+    RxIngressCounters, RxIngressQuiesceGuard, RxPoolStats, RX_BUF_POOL_SIZE,
+    RX_DEVICE_OUTSTANDING_CAP, RX_INGRESS_POLL_BUDGET,
 };
 pub use tcp::{
     build_tcp_segment, build_tcp_segment_with_options, calc_wscale, compute_tcp_checksum,

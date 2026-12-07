@@ -18,6 +18,7 @@ pub const IPV6_HEADER_LEN: usize = 40;
 pub const DEFAULT_IPV6_HOP_LIMIT: u8 = 64;
 
 /// IPv6 Next Header values.
+pub const IPV6_NEXT_HOP_BY_HOP: u8 = 0;
 pub const IPV6_NEXT_TCP: u8 = 6;
 pub const IPV6_NEXT_UDP: u8 = 17;
 pub const IPV6_NEXT_ICMPV6: u8 = 58;
@@ -257,6 +258,24 @@ pub fn parse_ipv6(data: &[u8]) -> Result<(Ipv6Header, &[u8]), Ipv6Error> {
         dst,
     };
     Ok((hdr, &data[IPV6_HEADER_LEN..total_len]))
+}
+
+/// Unwrap an IPv6 Hop-by-Hop Options extension header (`next_header == 0`,
+/// RFC 8200 §4.3) immediately following the 40-byte base IPv6 header (used by
+/// MLDv1/v2 Router Alert frames). Returns `(upper_next_header, upper_payload)`.
+pub fn strip_hop_by_hop_header(next_header: u8, payload: &[u8]) -> Result<(u8, &[u8]), Ipv6Error> {
+    if next_header != IPV6_NEXT_HOP_BY_HOP {
+        return Ok((next_header, payload));
+    }
+    if payload.len() < 8 {
+        return Err(Ipv6Error::Truncated);
+    }
+    let upper_next = payload[0];
+    let ext_len = (usize::from(payload[1]) + 1) * 8;
+    if ext_len > payload.len() {
+        return Err(Ipv6Error::InvalidPayloadLength);
+    }
+    Ok((upper_next, &payload[ext_len..]))
 }
 
 /// Serialize a 40-byte IPv6 header.

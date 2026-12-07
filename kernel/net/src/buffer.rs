@@ -37,6 +37,53 @@ use mm::dma::{alloc_dma_buffer, DmaBuffer, DmaError, DMA_PAGE_SIZE};
 ///
 /// The buffer owns the physical memory and provides safe access through
 /// slice references. Raw pointer access is only used internally.
+/// Transmit hardware offload request attached to a `NetBuf`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TxOffload {
+    /// No hardware offload; checksums and segmentation already completed in software.
+    #[default]
+    None,
+    /// Partial transport checksum offload (`VIRTIO_NET_HDR_F_NEEDS_CSUM`).
+    Csum {
+        /// Byte offset from start of Ethernet frame where checksumming starts (L4 header).
+        csum_start: u16,
+        /// Byte offset from `csum_start` to the 16-bit checksum field (TCP=16, UDP=6).
+        csum_offset: u16,
+    },
+    /// IPv4 TCP Segmentation Offload (`VIRTIO_NET_HDR_GSO_TCPV4` + `NEEDS_CSUM`).
+    Tso4 {
+        /// Combined Ethernet + IPv4 + TCP header length in bytes.
+        hdr_len: u16,
+        /// Maximum TCP payload size per segmented wire packet (MSS).
+        gso_size: u16,
+        /// Byte offset to start of TCP header.
+        csum_start: u16,
+        /// Byte offset within TCP header to checksum field (16).
+        csum_offset: u16,
+    },
+    /// IPv6 TCP Segmentation Offload (`VIRTIO_NET_HDR_GSO_TCPV6` + `NEEDS_CSUM`).
+    Tso6 {
+        /// Combined Ethernet + IPv6 + TCP header length in bytes.
+        hdr_len: u16,
+        /// Maximum TCP payload size per segmented wire packet (MSS).
+        gso_size: u16,
+        /// Byte offset to start of TCP header.
+        csum_start: u16,
+        /// Byte offset within TCP header to checksum field (16).
+        csum_offset: u16,
+    },
+}
+
+/// Receive hardware offload metadata recorded on a `NetBuf`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RxOffload {
+    /// No hardware checksum offload claimed.
+    #[default]
+    None,
+    /// NIC/hypervisor verified transport checksum (`VIRTIO_NET_HDR_F_DATA_VALID`).
+    ChecksumVerified,
+}
+
 #[derive(Debug)]
 pub struct NetBuf {
     /// DMA buffer backing this packet buffer (IOMMU-mapped).
@@ -51,6 +98,10 @@ pub struct NetBuf {
     data_offset: usize,
     /// Current data length.
     data_len: usize,
+    /// Transmit hardware checksum/TSO offload request.
+    tx_offload: TxOffload,
+    /// Receive hardware checksum verification status.
+    rx_offload: RxOffload,
 }
 
 // SAFETY: NetBuf owns its memory exclusively and provides synchronized access.
@@ -99,7 +150,33 @@ impl NetBuf {
             reserved_tailroom: tailroom,
             data_offset: headroom,
             data_len: 0,
+            tx_offload: TxOffload::None,
+            rx_offload: RxOffload::None,
         })
+    }
+
+    /// Returns the transmit offload request for this packet buffer.
+    #[inline]
+    pub fn tx_offload(&self) -> TxOffload {
+        self.tx_offload
+    }
+
+    /// Attach a transmit checksum or TSO offload request to this packet buffer.
+    #[inline]
+    pub fn set_tx_offload(&mut self, offload: TxOffload) {
+        self.tx_offload = offload;
+    }
+
+    /// Returns the receive checksum offload status for this packet buffer.
+    #[inline]
+    pub fn rx_offload(&self) -> RxOffload {
+        self.rx_offload
+    }
+
+    /// Record receive checksum offload metadata on this packet buffer.
+    #[inline]
+    pub fn set_rx_offload(&mut self, offload: RxOffload) {
+        self.rx_offload = offload;
     }
 
     /// Create a buffer with default layout (MTU=1500, headroom=64, tailroom=64).
@@ -305,6 +382,8 @@ impl NetBuf {
 
         self.data_offset = self.headroom;
         self.data_len = 0;
+        self.tx_offload = TxOffload::None;
+        self.rx_offload = RxOffload::None;
     }
 
     /// Set the data length directly (for receive operations).
