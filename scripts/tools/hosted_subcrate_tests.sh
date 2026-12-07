@@ -147,7 +147,7 @@ run_suite audit 25 0 \
 # C3 (#90): which display backend console output is mirrored to, and that
 # none is touched when the firmware's framebuffer was rejected, by the
 # memory-map check or by the driver for its geometry.
-run_suite drivers 35 0 \
+run_suite drivers 40 0 \
     --manifest-path kernel/drivers/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features cpu_local/host_harness \
@@ -257,7 +257,7 @@ run_suite kernel-core 379 0 \
     --lib --locked
 
 # Includes SMP AP trampoline GDT/CR4/CR3/page-separation invariants, x2APIC helpers, syscall frame layout, and CMOS RTC tests.
-run_suite arch 17 0 \
+run_suite arch 20 0 \
     --manifest-path kernel/arch/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness \

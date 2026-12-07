@@ -2,9 +2,14 @@
 #![feature(abi_x86_interrupt)]
 extern crate alloc;
 
+pub mod bus;
+pub mod drm_virtio_gpu;
 pub mod framebuffer;
 pub mod keyboard;
+pub mod usb_xhci;
 pub mod vga_buffer;
+pub mod virtio_fs;
+pub mod virtio_vsock;
 
 // 宏已经通过 #[macro_export] 在 crate 根部导出了，无需重新导出
 

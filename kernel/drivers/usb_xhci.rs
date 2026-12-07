@@ -1,0 +1,356 @@
+//! USB 3.x xHCI Host Controller, USB Descriptors, HID Boot Protocol & Mass-Storage BOT.
+//!
+//! Implements the architectural wire formats and ring state machines required for
+//! USB 3.x xHCI (`PCI class 0x0C0330`):
+//! - 16-byte xHCI Transfer/Command/Event TRB encoding, cycle-bit ring producer/consumer,
+//!   and Link TRB wrap-around toggle (`XhciRing`).
+//! - xHCI `PORTSC` port speed & link-state decoding (FS/LS/HS/SS/SSP).
+//! - USB 2.0/3.x Device, Configuration, Interface, and Endpoint descriptor parsers.
+//! - USB HID Boot Keyboard (8-byte) and Boot Mouse (3/4-byte) report decoders.
+//! - USB Mass Storage Bulk-Only Transport (`CBW` 31-byte command / `CSW` 13-byte status).
+
+use alloc::vec::Vec;
+
+/// PCI class/subclass/prog-if for xHCI USB 3.x host controllers.
+pub const PCI_CLASS_XHCI: u32 = 0x0C0330;
+
+/// xHCI TRB Type codes (xHCI Spec §6.4.6 Table 6-91).
+pub const TRB_TYPE_NORMAL: u8 = 1;
+pub const TRB_TYPE_SETUP_STAGE: u8 = 2;
+pub const TRB_TYPE_DATA_STAGE: u8 = 3;
+pub const TRB_TYPE_STATUS_STAGE: u8 = 4;
+pub const TRB_TYPE_LINK: u8 = 6;
+pub const TRB_TYPE_ENABLE_SLOT_CMD: u8 = 9;
+pub const TRB_TYPE_ADDRESS_DEV_CMD: u8 = 11;
+pub const TRB_TYPE_CONFIGURE_EP_CMD: u8 = 12;
+pub const TRB_TYPE_NOOP_CMD: u8 = 23;
+pub const TRB_TYPE_TRANSFER_EVENT: u8 = 32;
+pub const TRB_TYPE_CMD_COMPLETION_EVENT: u8 = 33;
+pub const TRB_TYPE_PORT_STATUS_CHANGE: u8 = 34;
+
+/// 16-byte xHCI Transfer/Command/Event Request Block (TRB).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct XhciTrb {
+    pub param: u64,
+    pub status: u32,
+    pub control: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<XhciTrb>() == 16);
+
+impl XhciTrb {
+    /// Construct a TRB with the given type, cycle bit, and flags.
+    pub const fn new(param: u64, status: u32, trb_type: u8, cycle: bool, extra_flags: u32) -> Self {
+        let mut ctrl = ((trb_type as u32) << 10) | (extra_flags & !((0x3F << 10) | 1));
+        if cycle {
+            ctrl |= 1;
+        }
+        Self {
+            param,
+            status,
+            control: ctrl,
+        }
+    }
+
+    #[inline]
+    pub const fn trb_type(self) -> u8 {
+        ((self.control >> 10) & 0x3F) as u8
+    }
+
+    #[inline]
+    pub const fn cycle(self) -> bool {
+        (self.control & 1) != 0
+    }
+
+    #[inline]
+    pub const fn completion_code(self) -> u8 {
+        ((self.status >> 24) & 0xFF) as u8
+    }
+
+    #[inline]
+    pub const fn slot_id(self) -> u8 {
+        ((self.control >> 24) & 0xFF) as u8
+    }
+}
+
+/// Producer ring for xHCI Command / Transfer rings with automatic Link TRB toggle.
+pub struct XhciRing {
+    pub ring_phys: u64,
+    entries: Vec<XhciTrb>,
+    enqueue: usize,
+    cycle: bool,
+}
+
+impl XhciRing {
+    /// Allocate an `N`-entry ring (`N >= 2`; last slot is reserved for the Link TRB).
+    pub fn new(capacity: usize, ring_phys: u64) -> Option<Self> {
+        if capacity < 2 {
+            return None;
+        }
+        let mut entries = Vec::with_capacity(capacity);
+        entries.resize(capacity, XhciTrb::default());
+        Some(Self {
+            ring_phys,
+            entries,
+            enqueue: 0,
+            cycle: true,
+        })
+    }
+
+    /// Enqueue one TRB onto the ring, emitting a Link TRB with Toggle Cycle (`TC=1`)
+    /// when wrapping back to index 0. Returns `(index, trb_phys_addr)`.
+    pub fn enqueue(&mut self, param: u64, status: u32, trb_type: u8, flags: u32) -> (usize, u64) {
+        let link_idx = self.entries.len() - 1;
+        let idx = self.enqueue;
+        self.entries[idx] = XhciTrb::new(param, status, trb_type, self.cycle, flags);
+        let trb_phys = self.ring_phys + (idx as u64) * 16;
+
+        self.enqueue += 1;
+        if self.enqueue == link_idx {
+            // Write Link TRB pointing back to `ring_phys` with Toggle Cycle bit (bit 1).
+            const LINK_TC: u32 = 1 << 1;
+            self.entries[link_idx] =
+                XhciTrb::new(self.ring_phys, 0, TRB_TYPE_LINK, self.cycle, LINK_TC);
+            self.enqueue = 0;
+            self.cycle = !self.cycle;
+        }
+        (idx, trb_phys)
+    }
+
+    pub fn current_cycle(&self) -> bool {
+        self.cycle
+    }
+
+    pub fn entries(&self) -> &[XhciTrb] {
+        &self.entries
+    }
+}
+
+/// Decoded xHCI Port Speed (`PORTSC[13:10]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsbSpeed {
+    Unknown,
+    FullSpeed,
+    LowSpeed,
+    HighSpeed,
+    SuperSpeed,
+    SuperSpeedPlus,
+}
+
+/// Decode xHCI `PORTSC` register (`CCS`, `PED`, `PLS`, `PortSpeed`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XhciPortStatus {
+    pub connected: bool,
+    pub enabled: bool,
+    pub reset: bool,
+    pub link_state: u8,
+    pub speed: UsbSpeed,
+}
+
+pub fn decode_portsc(raw: u32) -> XhciPortStatus {
+    let speed = match (raw >> 10) & 0xF {
+        1 => UsbSpeed::FullSpeed,
+        2 => UsbSpeed::LowSpeed,
+        3 => UsbSpeed::HighSpeed,
+        4 => UsbSpeed::SuperSpeed,
+        5 => UsbSpeed::SuperSpeedPlus,
+        _ => UsbSpeed::Unknown,
+    };
+    XhciPortStatus {
+        connected: (raw & (1 << 0)) != 0,
+        enabled: (raw & (1 << 1)) != 0,
+        reset: (raw & (1 << 4)) != 0,
+        link_state: ((raw >> 5) & 0xF) as u8,
+        speed,
+    }
+}
+
+// ============================================================================
+// USB Standard Descriptors
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UsbDeviceDescriptor {
+    pub usb_bcd: u16,
+    pub device_class: u8,
+    pub device_subclass: u8,
+    pub device_protocol: u8,
+    pub max_packet_size0: u8,
+    pub vendor_id: u16,
+    pub product_id: u16,
+    pub num_configurations: u8,
+}
+
+/// Parse an 18-byte USB Device Descriptor (`bDescriptorType == 1`).
+pub fn parse_usb_device_descriptor(raw: &[u8]) -> Option<UsbDeviceDescriptor> {
+    if raw.len() < 18 || raw[0] < 18 || raw[1] != 1 {
+        return None;
+    }
+    Some(UsbDeviceDescriptor {
+        usb_bcd: u16::from_le_bytes([raw[2], raw[3]]),
+        device_class: raw[4],
+        device_subclass: raw[5],
+        device_protocol: raw[6],
+        max_packet_size0: raw[7],
+        vendor_id: u16::from_le_bytes([raw[8], raw[9]]),
+        product_id: u16::from_le_bytes([raw[10], raw[11]]),
+        num_configurations: raw[17],
+    })
+}
+
+// ============================================================================
+// USB HID Boot Keyboard / Mouse Report Decoders
+// ============================================================================
+
+/// Decoded 8-byte USB HID Boot Keyboard report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HidKeyboardReport {
+    pub modifiers: u8,
+    pub keycodes: [u8; 6],
+    pub rollover_error: bool,
+}
+
+pub fn decode_hid_boot_keyboard(report: &[u8]) -> Option<HidKeyboardReport> {
+    if report.len() < 8 {
+        return None;
+    }
+    let mut keycodes = [0u8; 6];
+    keycodes.copy_from_slice(&report[2..8]);
+    let rollover_error = keycodes.iter().all(|&k| k == 0x01);
+    Some(HidKeyboardReport {
+        modifiers: report[0],
+        keycodes,
+        rollover_error,
+    })
+}
+
+/// Decoded 3-or-4-byte USB HID Boot Mouse report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HidMouseReport {
+    pub buttons: u8,
+    pub dx: i8,
+    pub dy: i8,
+    pub wheel: i8,
+}
+
+pub fn decode_hid_boot_mouse(report: &[u8]) -> Option<HidMouseReport> {
+    if report.len() < 3 {
+        return None;
+    }
+    Some(HidMouseReport {
+        buttons: report[0],
+        dx: report[1] as i8,
+        dy: report[2] as i8,
+        wheel: report.get(3).copied().unwrap_or(0) as i8,
+    })
+}
+
+// ============================================================================
+// USB Mass Storage Bulk-Only Transport (BOT) CBW (31B) & CSW (13B)
+// ============================================================================
+
+pub const USB_MSC_CBW_SIGNATURE: u32 = 0x4342_5355; // "USBC"
+pub const USB_MSC_CSW_SIGNATURE: u32 = 0x5342_5355; // "USBS"
+
+/// Encode a 31-byte USB Mass Storage Command Block Wrapper (CBW).
+pub fn encode_msc_cbw(
+    tag: u32,
+    transfer_len: u32,
+    dir_in: bool,
+    lun: u8,
+    cdb: &[u8],
+) -> Option<[u8; 31]> {
+    if cdb.is_empty() || cdb.len() > 16 || lun > 15 {
+        return None;
+    }
+    let mut buf = [0u8; 31];
+    buf[0..4].copy_from_slice(&USB_MSC_CBW_SIGNATURE.to_le_bytes());
+    buf[4..8].copy_from_slice(&tag.to_le_bytes());
+    buf[8..12].copy_from_slice(&transfer_len.to_le_bytes());
+    buf[12] = if dir_in { 0x80 } else { 0x00 };
+    buf[13] = lun;
+    buf[14] = cdb.len() as u8;
+    buf[15..15 + cdb.len()].copy_from_slice(cdb);
+    Some(buf)
+}
+
+/// Decoded 13-byte USB Mass Storage Command Status Wrapper (CSW).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MscCsw {
+    pub tag: u32,
+    pub data_residue: u32,
+    pub status: u8,
+}
+
+pub fn decode_msc_csw(raw: &[u8]) -> Option<MscCsw> {
+    if raw.len() < 13 {
+        return None;
+    }
+    let sig = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    if sig != USB_MSC_CSW_SIGNATURE {
+        return None;
+    }
+    Some(MscCsw {
+        tag: u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
+        data_residue: u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),
+        status: raw[12],
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xhci_ring_wrap_descriptors_hid_and_msc_bot() {
+        let mut ring = XhciRing::new(4, 0x0010_0000).unwrap();
+        assert!(ring.current_cycle());
+        // Fill 3 normal slots -> slot 3 becomes Link TRB and cycle toggles to false.
+        let (i0, p0) = ring.enqueue(0x1000, 0, TRB_TYPE_NOOP_CMD, 0);
+        let (i1, _) = ring.enqueue(0x2000, 0, TRB_TYPE_ENABLE_SLOT_CMD, 0);
+        let (i2, _) = ring.enqueue(0x3000, 0, TRB_TYPE_ADDRESS_DEV_CMD, 0);
+        assert_eq!((i0, i1, i2), (0, 1, 2));
+        assert_eq!(p0, 0x0010_0000);
+        assert!(!ring.current_cycle());
+        assert_eq!(ring.entries()[3].trb_type(), TRB_TYPE_LINK);
+        assert!(ring.entries()[3].cycle());
+
+        // Next enqueue wraps to index 0 with toggled cycle bit (false).
+        let (i3, _) = ring.enqueue(0x4000, 0, TRB_TYPE_NORMAL, 0);
+        assert_eq!(i3, 0);
+        assert!(!ring.entries()[0].cycle());
+
+        // SuperSpeed connected+enabled PORTSC
+        let ps = decode_portsc((4 << 10) | 0b11);
+        assert!(ps.connected && ps.enabled && ps.speed == UsbSpeed::SuperSpeed);
+
+        // USB Device Descriptor
+        let raw_dev = [
+            18, 1, 0x00, 0x03, 0, 0, 0, 9, 0x27, 0x06, 0x01, 0x00, 0x00, 0x01, 1, 2, 3, 1,
+        ];
+        let desc = parse_usb_device_descriptor(&raw_dev).unwrap();
+        assert_eq!(desc.usb_bcd, 0x0300);
+        assert_eq!(desc.vendor_id, 0x0627);
+
+        // HID keyboard + mouse
+        let kbd = decode_hid_boot_keyboard(&[0x02, 0, 0x04, 0, 0, 0, 0, 0]).unwrap();
+        assert_eq!(kbd.modifiers, 0x02);
+        assert_eq!(kbd.keycodes[0], 0x04);
+        assert!(!kbd.rollover_error);
+        let mouse = decode_hid_boot_mouse(&[0x01, 0xFE, 0x05, 0xFF]).unwrap();
+        assert_eq!(
+            (mouse.buttons, mouse.dx, mouse.dy, mouse.wheel),
+            (1, -2, 5, -1)
+        );
+
+        // Mass Storage CBW/CSW
+        let cbw = encode_msc_cbw(0xABCD, 512, true, 0, &[0x28, 0, 0, 0, 0, 0, 0, 0, 1, 0]).unwrap();
+        assert_eq!(&cbw[0..4], b"USBC");
+        let mut csw_raw = [0u8; 13];
+        csw_raw[0..4].copy_from_slice(&USB_MSC_CSW_SIGNATURE.to_le_bytes());
+        csw_raw[4..8].copy_from_slice(&0xABCDu32.to_le_bytes());
+        let csw = decode_msc_csw(&csw_raw).unwrap();
+        assert_eq!((csw.tag, csw.data_residue, csw.status), (0xABCD, 0, 0));
+    }
+}

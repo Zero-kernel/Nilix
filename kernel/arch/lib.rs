@@ -26,15 +26,18 @@ extern crate klog;
 
 pub mod acpi;
 pub mod apic;
+pub mod cet;
 pub mod context_switch;
 pub mod cpu_protection;
 pub mod gdt;
+pub mod hotplug;
 pub mod hpet;
 pub mod interrupts;
 pub mod invpcid;
 pub mod ipi;
 pub mod msi;
 pub mod pmu;
+pub mod power;
 pub mod smp;
 pub mod syscall;
 
