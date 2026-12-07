@@ -18,7 +18,8 @@
 //!   fair tasks, ordered by EEVDF among idle peers.
 
 use core::cmp::Ordering;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering as AtomicOrdering};
+use spin::Mutex;
 
 /// Linux `SCHED_NORMAL` / `SCHED_OTHER`.
 pub const SCHED_OTHER: u32 = 0;
@@ -73,6 +74,250 @@ pub const DL_MAX_BW_DEN: u64 = 1_000_000;
 
 /// Global sum of admitted `SCHED_DEADLINE` task bandwidths in `DL_BW_SCALE` units.
 static DL_TOTAL_BW_UNITS: AtomicU64 = AtomicU64::new(0);
+
+// ============================================================================
+// Global Utilization Clamping (`util_clamp`: sched_util_clamp_{min,max})
+// ============================================================================
+
+/// Upper bound of Linux `util_clamp` scale (`SCHED_CAPACITY_SCALE = 1024`).
+pub const UCLAMP_SCALE: u32 = 1024;
+
+static SYSCTL_UCLAMP_MIN: AtomicU32 = AtomicU32::new(0);
+static SYSCTL_UCLAMP_MAX: AtomicU32 = AtomicU32::new(UCLAMP_SCALE);
+
+#[inline]
+pub fn get_sysctl_uclamp_min() -> u32 {
+    SYSCTL_UCLAMP_MIN.load(AtomicOrdering::Acquire)
+}
+
+#[inline]
+pub fn get_sysctl_uclamp_max() -> u32 {
+    SYSCTL_UCLAMP_MAX.load(AtomicOrdering::Acquire)
+}
+
+pub fn set_sysctl_uclamp_min(val: u32) -> Result<(), ()> {
+    if val > UCLAMP_SCALE || val > get_sysctl_uclamp_max() {
+        return Err(());
+    }
+    SYSCTL_UCLAMP_MIN.store(val, AtomicOrdering::Release);
+    Ok(())
+}
+
+pub fn set_sysctl_uclamp_max(val: u32) -> Result<(), ()> {
+    if val > UCLAMP_SCALE || val < get_sysctl_uclamp_min() {
+        return Err(());
+    }
+    SYSCTL_UCLAMP_MAX.store(val, AtomicOrdering::Release);
+    Ok(())
+}
+
+#[cfg(test)]
+pub fn reset_uclamp_sysctl_for_test() {
+    SYSCTL_UCLAMP_MIN.store(0, AtomicOrdering::Release);
+    SYSCTL_UCLAMP_MAX.store(UCLAMP_SCALE, AtomicOrdering::Release);
+}
+
+/// Compute effective `(uclamp_min, uclamp_max)` for a task bounded by global
+/// `/proc/sys/kernel/sched_util_clamp_{min,max}` limits.
+#[inline]
+pub fn effective_uclamp(task_min: u32, task_max: u32) -> (u32, u32) {
+    let sys_min = get_sysctl_uclamp_min().min(UCLAMP_SCALE);
+    let sys_max = get_sysctl_uclamp_max().min(UCLAMP_SCALE).max(sys_min);
+    let raw_max = if task_max == 0 {
+        UCLAMP_SCALE
+    } else {
+        task_max.min(UCLAMP_SCALE)
+    };
+    let eff_min = task_min.min(UCLAMP_SCALE).max(sys_min).min(sys_max);
+    let eff_max = raw_max.min(sys_max).max(eff_min);
+    (eff_min, eff_max)
+}
+
+/// Adjust an EEVDF fair request slice according to effective `util_clamp`:
+/// high `uclamp_min` (>= 512) tightens slice down toward `MIN_SLICE_NS` for
+/// latency-sensitive responsiveness; low `uclamp_max` (<= 256) relaxes slice
+/// for batch efficiency.
+#[inline]
+pub fn uclamp_adjusted_slice_ns(base_slice_ns: u64, task_min: u32, task_max: u32) -> u64 {
+    let (eff_min, eff_max) = effective_uclamp(task_min, task_max);
+    let base = base_slice_ns.clamp(MIN_SLICE_NS, MAX_SLICE_NS);
+    if eff_min >= 512 {
+        // Scale down linearly from 100% at 512 to 50% at 1024 (clamped >= MIN_SLICE_NS).
+        let boost = (eff_min - 512) as u64; // 0..=512
+        let scaled = base.saturating_mul(1024 - boost) / 1024;
+        scaled.clamp(MIN_SLICE_NS, MAX_SLICE_NS)
+    } else if eff_max <= 256 {
+        // Batch/background tasks receive up to 2x longer fair slices.
+        base.saturating_mul(2).clamp(MIN_SLICE_NS, MAX_SLICE_NS)
+    } else {
+        base
+    }
+}
+
+// ============================================================================
+// Real-Time Bandwidth Throttling (`sched_rt_period_us` / `sched_rt_runtime_us`)
+// ============================================================================
+
+/// Default Linux `sched_rt_period_us` (1 second = 1,000,000 us).
+pub const DEFAULT_RT_PERIOD_US: u64 = 1_000_000;
+/// Default Linux `sched_rt_runtime_us` (950 ms = 950,000 us, reserving 5% for Fair).
+pub const DEFAULT_RT_RUNTIME_US: i64 = 950_000;
+/// Maximum configurable RT period (10 seconds).
+pub const MAX_RT_PERIOD_US: u64 = 10_000_000;
+
+static SYSCTL_RT_PERIOD_US: AtomicU64 = AtomicU64::new(DEFAULT_RT_PERIOD_US);
+static SYSCTL_RT_RUNTIME_US: AtomicI64 = AtomicI64::new(DEFAULT_RT_RUNTIME_US);
+static RT_BW_THROTTLED: AtomicBool = AtomicBool::new(false);
+static RT_BW_PERIOD_END_NS: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Copy)]
+struct RtBandwidthWindow {
+    period_start_ns: u64,
+    consumed_ns: u64,
+    throttled: bool,
+}
+
+static RT_BW_WINDOW: Mutex<RtBandwidthWindow> = Mutex::new(RtBandwidthWindow {
+    period_start_ns: 0,
+    consumed_ns: 0,
+    throttled: false,
+});
+
+#[inline]
+pub fn get_rt_period_us() -> u64 {
+    SYSCTL_RT_PERIOD_US.load(AtomicOrdering::Acquire)
+}
+
+#[inline]
+pub fn get_rt_runtime_us() -> i64 {
+    SYSCTL_RT_RUNTIME_US.load(AtomicOrdering::Acquire)
+}
+
+pub fn set_rt_period_us(period_us: u64) -> Result<(), ()> {
+    if period_us == 0 || period_us > MAX_RT_PERIOD_US {
+        return Err(());
+    }
+    let runtime = get_rt_runtime_us();
+    if runtime >= 0 && (runtime as u64) > period_us {
+        return Err(());
+    }
+    SYSCTL_RT_PERIOD_US.store(period_us, AtomicOrdering::Release);
+    Ok(())
+}
+
+pub fn set_rt_runtime_us(runtime_us: i64) -> Result<(), ()> {
+    let period_us = get_rt_period_us();
+    if runtime_us < -1 || (runtime_us >= 0 && (runtime_us as u64) > period_us) {
+        return Err(());
+    }
+    SYSCTL_RT_RUNTIME_US.store(runtime_us, AtomicOrdering::Release);
+    if runtime_us < 0 {
+        RT_BW_THROTTLED.store(false, AtomicOrdering::Release);
+        RT_BW_PERIOD_END_NS.store(0, AtomicOrdering::Release);
+        let mut w = RT_BW_WINDOW.lock();
+        w.throttled = false;
+        w.consumed_ns = 0;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub fn reset_rt_bandwidth_for_test() {
+    SYSCTL_RT_PERIOD_US.store(DEFAULT_RT_PERIOD_US, AtomicOrdering::Release);
+    SYSCTL_RT_RUNTIME_US.store(DEFAULT_RT_RUNTIME_US, AtomicOrdering::Release);
+    RT_BW_THROTTLED.store(false, AtomicOrdering::Release);
+    RT_BW_PERIOD_END_NS.store(0, AtomicOrdering::Release);
+    let mut w = RT_BW_WINDOW.lock();
+    w.period_start_ns = 0;
+    w.consumed_ns = 0;
+    w.throttled = false;
+}
+
+/// Fast lock-free check whether global `SCHED_FIFO`/`SCHED_RR` execution is
+/// currently throttled at `now_ns`. Automatically clears stale throttling once
+/// the current period expires.
+#[inline]
+pub fn rt_bandwidth_is_throttled(now_ns: u64) -> bool {
+    if !RT_BW_THROTTLED.load(AtomicOrdering::Acquire) {
+        return false;
+    }
+    let runtime_us = get_rt_runtime_us();
+    if runtime_us < 0 {
+        RT_BW_THROTTLED.store(false, AtomicOrdering::Release);
+        return false;
+    }
+    let end_ns = RT_BW_PERIOD_END_NS.load(AtomicOrdering::Acquire);
+    if end_ns != 0 && now_ns >= end_ns {
+        return false;
+    }
+    true
+}
+
+/// Charge `delta_ns` of `SCHED_FIFO`/`SCHED_RR` execution at `now_ns` scaled by
+/// `online_cpus`. Returns `true` if RT execution is now throttled until the
+/// end of the current period.
+pub fn rt_bandwidth_account(delta_ns: u64, now_ns: u64, online_cpus: usize) -> bool {
+    let runtime_us = get_rt_runtime_us();
+    if runtime_us < 0 {
+        RT_BW_THROTTLED.store(false, AtomicOrdering::Release);
+        return false;
+    }
+    let period_ns = get_rt_period_us().max(1).saturating_mul(1_000);
+    let cpus = (online_cpus.max(1)) as u64;
+    let budget_ns = (runtime_us as u64)
+        .saturating_mul(1_000)
+        .saturating_mul(cpus);
+
+    let Some(mut w) = RT_BW_WINDOW.try_lock() else {
+        return RT_BW_THROTTLED.load(AtomicOrdering::Acquire);
+    };
+    if w.period_start_ns == 0 || now_ns.saturating_sub(w.period_start_ns) >= period_ns {
+        w.period_start_ns = now_ns;
+        w.consumed_ns = 0;
+        w.throttled = false;
+        RT_BW_THROTTLED.store(false, AtomicOrdering::Release);
+        RT_BW_PERIOD_END_NS.store(now_ns.saturating_add(period_ns), AtomicOrdering::Release);
+    }
+    w.consumed_ns = w.consumed_ns.saturating_add(delta_ns);
+    if w.consumed_ns >= budget_ns {
+        w.throttled = true;
+        RT_BW_PERIOD_END_NS.store(
+            w.period_start_ns.saturating_add(period_ns),
+            AtomicOrdering::Release,
+        );
+        RT_BW_THROTTLED.store(true, AtomicOrdering::Release);
+        true
+    } else {
+        false
+    }
+}
+
+/// Poll on timer tick whether a throttled RT bandwidth period has expired and
+/// replenished. Returns `true` when transitioning from throttled -> unthrottled.
+#[inline]
+pub fn rt_bandwidth_poll_replenish(now_ns: u64) -> bool {
+    if !RT_BW_THROTTLED.load(AtomicOrdering::Acquire) {
+        return false;
+    }
+    let end_ns = RT_BW_PERIOD_END_NS.load(AtomicOrdering::Acquire);
+    if end_ns == 0 || now_ns < end_ns {
+        return false;
+    }
+    let Some(mut w) = RT_BW_WINDOW.try_lock() else {
+        return false;
+    };
+    if !w.throttled {
+        RT_BW_THROTTLED.store(false, AtomicOrdering::Release);
+        return false;
+    }
+    let period_ns = get_rt_period_us().max(1).saturating_mul(1_000);
+    w.period_start_ns = now_ns;
+    w.consumed_ns = 0;
+    w.throttled = false;
+    RT_BW_PERIOD_END_NS.store(now_ns.saturating_add(period_ns), AtomicOrdering::Release);
+    RT_BW_THROTTLED.store(false, AtomicOrdering::Release);
+    true
+}
 
 /// Compute the ceiling fixed-point CBS bandwidth units (`runtime / period * DL_BW_SCALE`)
 /// for a `SCHED_DEADLINE` task (`runtime > 0`, `period >= runtime`).
@@ -1295,5 +1540,44 @@ mod tests {
         tracker.finish_full_scan(epoch);
         assert!(!tracker.poll(199));
         assert!(tracker.poll(200));
+    }
+
+    #[test]
+    fn uclamp_and_rt_bandwidth_throttling_lifecycle() {
+        reset_uclamp_sysctl_for_test();
+        reset_rt_bandwidth_for_test();
+
+        // Global uclamp bounds clamp task requests cleanly.
+        assert_eq!(effective_uclamp(0, 1024), (0, 1024));
+        assert!(set_sysctl_uclamp_min(200).is_ok());
+        assert!(set_sysctl_uclamp_max(800).is_ok());
+        assert!(set_sysctl_uclamp_min(900).is_err()); // min > max rejected
+        assert_eq!(effective_uclamp(100, 1024), (200, 800));
+        assert_eq!(effective_uclamp(900, 1024), (800, 800));
+
+        // Slice adjustment boosts high uclamp_min and relaxes low uclamp_max.
+        reset_uclamp_sysctl_for_test();
+        let boosted = uclamp_adjusted_slice_ns(DEFAULT_SLICE_NS, 1024, 1024);
+        assert!(boosted < DEFAULT_SLICE_NS);
+        let batch = uclamp_adjusted_slice_ns(DEFAULT_SLICE_NS, 0, 128);
+        assert!(batch > DEFAULT_SLICE_NS);
+
+        // RT bandwidth throttling: default 950 ms / 1000 ms on 1 CPU.
+        assert!(!rt_bandwidth_is_throttled(0));
+        assert!(!rt_bandwidth_account(500_000_000, 500_000_000, 1));
+        assert!(rt_bandwidth_account(450_000_000, 950_000_000, 1));
+        assert!(rt_bandwidth_is_throttled(960_000_000));
+        assert!(!rt_bandwidth_poll_replenish(999_000_000));
+        // Period expires at 1_500_000_000 (period started at 500ms + 1000ms).
+        assert!(rt_bandwidth_poll_replenish(1_500_000_000));
+        assert!(!rt_bandwidth_is_throttled(1_500_000_000));
+
+        // `-1` disables RT bandwidth throttling completely.
+        assert!(set_rt_runtime_us(-1).is_ok());
+        assert!(!rt_bandwidth_account(2_000_000_000, 2_000_000_000, 1));
+        assert!(!rt_bandwidth_is_throttled(2_000_000_000));
+
+        reset_uclamp_sysctl_for_test();
+        reset_rt_bandwidth_for_test();
     }
 }

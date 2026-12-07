@@ -187,6 +187,10 @@ pub const SCHED_FLAG_AFFINITY_MIGRATE: u8 = 1 << 1;
 pub const SCHED_FLAG_TICK_DEBT: u8 = 1 << 2;
 pub const SCHED_FLAG_PENDING_PREV: u8 = 1 << 3;
 pub const SCHED_FLAG_WAKE_KICK: u8 = 1 << 4;
+/// Linux 6.12-style `PREEMPT_LAZY`: fair task yielded/exceeded virtual deadline
+/// mid-slice; consumed promptly by voluntary `cond_resched()` safepoints and
+/// syscall returns without triggering spurious eager IRQ preemption.
+pub const SCHED_FLAG_LAZY_RESCHED: u8 = 1 << 5;
 
 /// LAPIC ID to CPU index mapping table.
 ///
@@ -1017,6 +1021,30 @@ impl PerCpuData {
     #[inline]
     pub fn clear_need_resched(&self) -> bool {
         self.need_resched.swap(false, Ordering::AcqRel)
+    }
+
+    /// Arm lazy preemption (`PREEMPT_LAZY`) on this CPU without asserting eager
+    /// IRQ preemption; consumed at voluntary `cond_resched()` safepoints and
+    /// syscall returns.
+    #[inline]
+    pub fn set_need_resched_lazy(&self) {
+        self.set_sched_pending_flag(SCHED_FLAG_LAZY_RESCHED);
+    }
+
+    /// Check whether lazy preemption (`PREEMPT_LAZY`) is pending on this CPU.
+    #[inline]
+    pub fn need_resched_lazy(&self) -> bool {
+        (self.sched_pending_flags.load(Ordering::Relaxed) & SCHED_FLAG_LAZY_RESCHED) != 0
+    }
+
+    /// Clear and return whether lazy preemption (`PREEMPT_LAZY`) was pending.
+    #[inline]
+    pub fn clear_need_resched_lazy(&self) -> bool {
+        (self
+            .sched_pending_flags
+            .fetch_and(!SCHED_FLAG_LAZY_RESCHED, Ordering::AcqRel)
+            & SCHED_FLAG_LAZY_RESCHED)
+            != 0
     }
 
     /// Mark one coalesced per-CPU pending reschedule/housekeeping bit.

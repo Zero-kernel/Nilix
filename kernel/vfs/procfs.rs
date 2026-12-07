@@ -3899,6 +3899,26 @@ impl ProcSysKernelDirInode {
                 on_crash: true,
                 _heap_charge: Some(charge),
             })?),
+            "sched_rt_period_us" => Ok(try_new_procfs_arc(|charge| ProcSchedSysctlInode {
+                fs_id: self.fs_id,
+                kind: ProcSchedSysctlKind::RtPeriodUs,
+                _heap_charge: Some(charge),
+            })?),
+            "sched_rt_runtime_us" => Ok(try_new_procfs_arc(|charge| ProcSchedSysctlInode {
+                fs_id: self.fs_id,
+                kind: ProcSchedSysctlKind::RtRuntimeUs,
+                _heap_charge: Some(charge),
+            })?),
+            "sched_util_clamp_min" => Ok(try_new_procfs_arc(|charge| ProcSchedSysctlInode {
+                fs_id: self.fs_id,
+                kind: ProcSchedSysctlKind::UclampMin,
+                _heap_charge: Some(charge),
+            })?),
+            "sched_util_clamp_max" => Ok(try_new_procfs_arc(|charge| ProcSchedSysctlInode {
+                fs_id: self.fs_id,
+                kind: ProcSchedSysctlKind::UclampMax,
+                _heap_charge: Some(charge),
+            })?),
             _ => Err(FsError::NotFound),
         }
     }
@@ -3970,6 +3990,38 @@ impl Inode for ProcSysKernelDirInode {
                 DirEntry {
                     name: crate::types::try_dirent_name("kexec_crash_loaded")?,
                     ino: 21,
+                    file_type: FileType::Regular,
+                },
+            ))),
+            3 => Ok(Some((
+                4,
+                DirEntry {
+                    name: crate::types::try_dirent_name("sched_rt_period_us")?,
+                    ino: 22,
+                    file_type: FileType::Regular,
+                },
+            ))),
+            4 => Ok(Some((
+                5,
+                DirEntry {
+                    name: crate::types::try_dirent_name("sched_rt_runtime_us")?,
+                    ino: 23,
+                    file_type: FileType::Regular,
+                },
+            ))),
+            5 => Ok(Some((
+                6,
+                DirEntry {
+                    name: crate::types::try_dirent_name("sched_util_clamp_min")?,
+                    ino: 24,
+                    file_type: FileType::Regular,
+                },
+            ))),
+            6 => Ok(Some((
+                7,
+                DirEntry {
+                    name: crate::types::try_dirent_name("sched_util_clamp_max")?,
+                    ino: 25,
                     file_type: FileType::Regular,
                 },
             ))),
@@ -4594,6 +4646,145 @@ impl Inode for ProcBinfmtEntryInode {
 
     fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
         kernel_core::binfmt_misc::write_entry_status(&self.name, data).map_err(map_binfmt_err)?;
+        Ok(data.len())
+    }
+
+    fn truncate(&self, _length: u64) -> Result<(), FsError> {
+        Ok(())
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ProcSchedSysctlKind {
+    RtPeriodUs,
+    RtRuntimeUs,
+    UclampMin,
+    UclampMax,
+}
+
+/// `/proc/sys/kernel/sched_{rt_period_us,rt_runtime_us,util_clamp_min,util_clamp_max}`.
+struct ProcSchedSysctlInode {
+    fs_id: u64,
+    kind: ProcSchedSysctlKind,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl Inode for ProcSchedSysctlInode {
+    fn ino(&self) -> u64 {
+        match self.kind {
+            ProcSchedSysctlKind::RtPeriodUs => 22,
+            ProcSchedSysctlKind::RtRuntimeUs => 23,
+            ProcSchedSysctlKind::UclampMin => 24,
+            ProcSchedSysctlKind::UclampMax => 25,
+        }
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino(),
+            mode: FileMode::regular(0o644),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() && !current_is_root_sysctl_writer() {
+            return Err(FsError::PermDenied);
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let mut text = String::new();
+        text.try_reserve(32).map_err(|_| FsError::NoMem)?;
+        match self.kind {
+            ProcSchedSysctlKind::RtPeriodUs => {
+                let _ = core::fmt::write(
+                    &mut text,
+                    format_args!("{}\n", kernel_core::sched_policy::get_rt_period_us()),
+                );
+            }
+            ProcSchedSysctlKind::RtRuntimeUs => {
+                let _ = core::fmt::write(
+                    &mut text,
+                    format_args!("{}\n", kernel_core::sched_policy::get_rt_runtime_us()),
+                );
+            }
+            ProcSchedSysctlKind::UclampMin => {
+                let _ = core::fmt::write(
+                    &mut text,
+                    format_args!("{}\n", kernel_core::sched_policy::get_sysctl_uclamp_min()),
+                );
+            }
+            ProcSchedSysctlKind::UclampMax => {
+                let _ = core::fmt::write(
+                    &mut text,
+                    format_args!("{}\n", kernel_core::sched_policy::get_sysctl_uclamp_max()),
+                );
+            }
+        }
+        let bytes = text.as_bytes();
+        let off = offset as usize;
+        if off >= bytes.len() {
+            return Ok(0);
+        }
+        let avail = &bytes[off..];
+        let n = avail.len().min(buf.len());
+        buf[..n].copy_from_slice(&avail[..n]);
+        Ok(n)
+    }
+
+    fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        let s = core::str::from_utf8(data)
+            .map_err(|_| FsError::Invalid)?
+            .trim();
+        match self.kind {
+            ProcSchedSysctlKind::RtPeriodUs => {
+                let v: u64 = s.parse().map_err(|_| FsError::Invalid)?;
+                kernel_core::sched_policy::set_rt_period_us(v).map_err(|_| FsError::Invalid)?;
+            }
+            ProcSchedSysctlKind::RtRuntimeUs => {
+                let v: i64 = s.parse().map_err(|_| FsError::Invalid)?;
+                kernel_core::sched_policy::set_rt_runtime_us(v).map_err(|_| FsError::Invalid)?;
+            }
+            ProcSchedSysctlKind::UclampMin => {
+                let v: u32 = s.parse().map_err(|_| FsError::Invalid)?;
+                kernel_core::sched_policy::set_sysctl_uclamp_min(v)
+                    .map_err(|_| FsError::Invalid)?;
+            }
+            ProcSchedSysctlKind::UclampMax => {
+                let v: u32 = s.parse().map_err(|_| FsError::Invalid)?;
+                kernel_core::sched_policy::set_sysctl_uclamp_max(v)
+                    .map_err(|_| FsError::Invalid)?;
+            }
+        }
         Ok(data.len())
     }
 
@@ -7377,5 +7568,46 @@ mod thread_listing_tests {
             proc_fs.lookup(&binfmt_dir, "procfs_demo"),
             Err(FsError::NotFound)
         ));
+    }
+
+    #[test]
+    fn proc_sys_kernel_sched_sysctls_roundtrip() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let proc_fs: Arc<dyn FileSystem> = ProcFs::try_new().expect("procfs fixture");
+        let root = proc_fs.root_inode();
+        let sys_dir = proc_fs.lookup(&root, "sys").expect("lookup /proc/sys");
+        let kernel_dir = proc_fs
+            .lookup(&sys_dir, "kernel")
+            .expect("lookup /proc/sys/kernel");
+
+        let rt_period = proc_fs
+            .lookup(&kernel_dir, "sched_rt_period_us")
+            .expect("lookup sched_rt_period_us");
+        let rt_runtime = proc_fs
+            .lookup(&kernel_dir, "sched_rt_runtime_us")
+            .expect("lookup sched_rt_runtime_us");
+        let uclamp_min = proc_fs
+            .lookup(&kernel_dir, "sched_util_clamp_min")
+            .expect("lookup sched_util_clamp_min");
+        let uclamp_max = proc_fs
+            .lookup(&kernel_dir, "sched_util_clamp_max")
+            .expect("lookup sched_util_clamp_max");
+
+        let mut buf = [0u8; 64];
+        let n = rt_period.read_at(0, &mut buf).expect("read rt_period");
+        assert_eq!(&buf[..n], b"1000000\n");
+        let n = rt_runtime.read_at(0, &mut buf).expect("read rt_runtime");
+        assert_eq!(&buf[..n], b"950000\n");
+
+        uclamp_min.write_at(0, b"128\n").expect("set uclamp_min");
+        uclamp_max.write_at(0, b"768\n").expect("set uclamp_max");
+        let n = uclamp_min.read_at(0, &mut buf).expect("read uclamp_min");
+        assert_eq!(&buf[..n], b"128\n");
+        let n = uclamp_max.read_at(0, &mut buf).expect("read uclamp_max");
+        assert_eq!(&buf[..n], b"768\n");
+
+        // Restore defaults cleanly.
+        uclamp_max.write_at(0, b"1024\n").expect("reset uclamp_max");
+        uclamp_min.write_at(0, b"0\n").expect("reset uclamp_min");
     }
 }

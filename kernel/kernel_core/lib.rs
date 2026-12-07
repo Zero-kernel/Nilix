@@ -104,6 +104,7 @@ pub mod populate;
 pub mod process;
 pub mod pty;
 pub mod rcu;
+pub mod sched_domain;
 pub mod sched_policy;
 pub mod scheduler_hook;
 #[cfg(feature = "shared_fault_reentry_probe")]

@@ -1858,6 +1858,11 @@ impl Scheduler {
                         }
                     }
                     proc.refresh_eevdf_weight();
+                    if proc.sched_class() == SchedClass::RealTime
+                        && sched_policy::rt_bandwidth_is_throttled(now_ns)
+                    {
+                        return Err(SelectReject::Throttled);
+                    }
                     if !probe_only
                         && proc.sched_class() == SchedClass::RealTime
                         && proc.eevdf.rt_enqueue_seq == 0
@@ -2518,13 +2523,20 @@ impl Scheduler {
     /// # Arguments
     /// * `preferred_cpu` - Default CPU (usually current CPU)
     /// * `allowed_cpus` - Affinity mask (bit N = CPU N allowed). If 0, all CPUs are considered.
-    fn target_cpu_for_new_work(preferred_cpu: usize, allowed_cpus: u64) -> Option<usize> {
+    fn target_cpu_for_new_work(
+        preferred_cpu: usize,
+        allowed_cpus: u64,
+        uclamp_min: u32,
+        uclamp_max: u32,
+    ) -> Option<usize> {
         let online_mask = Self::ready_online_cpu_mask();
-        kernel_core::wait_kick::select_target_cpu_for_new_work_polling_aware(
+        kernel_core::sched_domain::select_topology_target_cpu(
             online_mask,
             preferred_cpu,
             allowed_cpus,
             LOAD_IMBALANCE_THRESHOLD,
+            uclamp_min,
+            uclamp_max,
             Self::cpu_is_idle,
             Self::cpu_is_halted_hint,
             Self::cpu_is_polling_hint,
@@ -2712,7 +2724,7 @@ impl Scheduler {
             Some(Some(pcb)) => pcb,
             _ => return,
         };
-        let allowed_cpus = {
+        let (allowed_cpus, uclamp_min, uclamp_max) = {
             let Some(proc) = pcb.try_lock() else {
                 return;
             };
@@ -2728,7 +2740,7 @@ impl Scheduler {
             let Some(allowed_cpus) = Self::try_effective_allowed_cpus(&proc) else {
                 return;
             };
-            allowed_cpus
+            (allowed_cpus, proc.sched_util_min, proc.sched_util_max)
         };
         drop(pcb);
 
@@ -2741,10 +2753,12 @@ impl Scheduler {
         }
 
         let online_mask = Self::ready_online_cpu_mask();
-        let Some(target_cpu) = kernel_core::wait_kick::select_wake_affine_cpu(
+        let Some(target_cpu) = kernel_core::sched_domain::select_topology_wake_affine_cpu(
             online_mask,
             home_cpu,
             allowed_cpus,
+            uclamp_min,
+            uclamp_max,
             Self::cpu_is_idle,
             Self::cpu_is_halted_hint,
             Self::published_queue_len,
@@ -3607,34 +3621,19 @@ impl Scheduler {
         !need_resched.swap(true, Ordering::SeqCst)
     }
 
-    /// Migrate a ready task from the busiest CPU to the idlest CPU
+    /// Migrate a ready task using bottom-up topology-aware `sched_domain` balancing.
     fn balance_queues() {
-        if cpu_local::online_cpu_mask().count_ones() < 2 {
+        let online_mask = Self::ready_online_cpu_mask();
+        if online_mask.count_ones() < 2 {
             return;
         }
 
-        let mut busiest = None;
-        let mut busiest_len = 0usize;
-        let mut idlest = None;
-        let mut idlest_len = usize::MAX;
-        for cpu_id in Self::online_cpu_ids() {
-            // C3 (#90): the published lengths; no queue lock is taken to
-            // decide whether there is anything to balance.
-            let len = Self::published_queue_len(cpu_id);
-            if len > busiest_len {
-                busiest_len = len;
-                busiest = Some(cpu_id);
-            }
-            if len < idlest_len {
-                idlest_len = len;
-                idlest = Some(cpu_id);
-            }
-        }
-
-        if let (Some(src), Some(dst)) = (busiest, idlest) {
-            if src != dst && busiest_len > idlest_len + LOAD_IMBALANCE_THRESHOLD {
-                Self::migrate_one_ready(src, dst);
-            }
+        if let Some((src, dst)) = kernel_core::sched_domain::pick_domain_balance_pair(
+            online_mask,
+            LOAD_IMBALANCE_THRESHOLD,
+            Self::published_queue_len,
+        ) {
+            Self::migrate_one_ready(src, dst);
         }
     }
 
@@ -3738,7 +3737,7 @@ impl Scheduler {
             return Err(process::SchedulerAddError::Unavailable);
         }
 
-        let (pid, generation, priority, allowed_cpus) = {
+        let (pid, generation, priority, allowed_cpus, uclamp_min, uclamp_max) = {
             let mut proc = pcb.lock();
             if proc.state != ProcessState::Ready || proc.is_sched_stopped() {
                 return Err(process::SchedulerAddError::InvalidState);
@@ -3751,12 +3750,15 @@ impl Scheduler {
                 proc.generation,
                 proc.sched_queue_bucket(),
                 allowed_cpus,
+                proc.sched_util_min,
+                proc.sched_util_max,
             )
         };
         // Target selection takes only ready-queue locks and performs no heap
         // work. Detached queue backing is prepared afterward, with no lock held.
-        let target_cpu = Self::target_cpu_for_new_work(current_cpu_id(), allowed_cpus)
-            .ok_or(process::SchedulerAddError::NoEligibleCpu)?;
+        let target_cpu =
+            Self::target_cpu_for_new_work(current_cpu_id(), allowed_cpus, uclamp_min, uclamp_max)
+                .ok_or(process::SchedulerAddError::NoEligibleCpu)?;
         sched_debug!(
             "[SCHED] add_process: pid={}, priority={}, target_cpu={}",
             pid,
@@ -4007,7 +4009,9 @@ impl Scheduler {
             // throttled/sleeping tasks promptly when their deadline elapses.
             let now_tick = kernel_core::get_ticks();
             let now_ns = now_tick.saturating_mul(TICK_NS);
-            if cgroup::poll_throttle_replenishment(now_ns) {
+            if cgroup::poll_throttle_replenishment(now_ns)
+                || sched_policy::rt_bandwidth_poll_replenish(now_ns)
+            {
                 if cpu_id < max_cpus() {
                     LOCAL_NO_PEER_SEEN_SEQ[cpu_id].0.store(0, Ordering::Release);
                 }
@@ -4153,16 +4157,33 @@ impl Scheduler {
                 } else if !preempted_by_quota {
                     match proc.sched_policy {
                         sched_policy::SCHED_FIFO => {
-                            // Strict SCHED_FIFO: never expires a fair quantum or degrades priority.
+                            // Strict SCHED_FIFO: never expires a fair quantum, but
+                            // honors global RT bandwidth throttling (`sched_rt_runtime_us`).
+                            let online_cpus =
+                                (cpu_local::online_cpu_mask().count_ones() as usize).max(1);
+                            if sched_policy::rt_bandwidth_account(accounted_ns, now_ns, online_cpus)
+                            {
+                                proc.enter_ready_at(now_tick);
+                                current_cpu().set_need_resched();
+                            }
                         }
                         sched_policy::SCHED_RR => {
+                            let online_cpus =
+                                (cpu_local::online_cpu_mask().count_ones() as usize).max(1);
+                            let rt_throttled = sched_policy::rt_bandwidth_account(
+                                accounted_ns,
+                                now_ns,
+                                online_cpus,
+                            );
                             proc.time_slice = proc
                                 .time_slice
                                 .saturating_sub(accounted_ticks.min(u32::MAX as u64) as u32);
-                            if proc.time_slice == 0 {
+                            if rt_throttled || proc.time_slice == 0 {
                                 proc.enter_ready_at(now_tick);
-                                proc.time_slice = sched_policy::RR_TIMESLICE_TICKS;
-                                proc.eevdf.rt_enqueue_seq = 0;
+                                if proc.time_slice == 0 {
+                                    proc.time_slice = sched_policy::RR_TIMESLICE_TICKS;
+                                    proc.eevdf.rt_enqueue_seq = 0;
+                                }
                                 current_cpu().set_need_resched();
                             }
                         }
@@ -4184,6 +4205,13 @@ impl Scheduler {
                             if slice_expired {
                                 proc.enter_ready_at(now_tick);
                                 current_cpu().set_need_resched();
+                            } else if proc.sched_class() == SchedClass::Fair
+                                && Self::published_queue_len(cpu_id) > 1
+                                && proc.eevdf.slice_remaining_ns <= proc.eevdf.slice_ns / 2
+                            {
+                                // PREEMPT_LAZY: arm voluntary preemption for long Ring-0
+                                // `cond_resched()` loops when peers are waiting on this CPU.
+                                current_cpu().set_need_resched_lazy();
                             }
                         }
                     }
@@ -6720,6 +6748,10 @@ pub fn init() {
     // (force-init): pre-allocate the scheduler per-CPU statics BEFORE
     // register_timer_callback (below) wires on_clock_tick into the timer ISR.
     force_init_sched_locals();
+    kernel_core::sched_domain::detect_and_register_current_cpu_topology(
+        current_cpu_id(),
+        current_cpu_id() as u32,
+    );
 
     // 注册进程清理回调，确保进程终止时调度器同步更新
     process::register_cleanup_notifier(Scheduler::remove_process);
