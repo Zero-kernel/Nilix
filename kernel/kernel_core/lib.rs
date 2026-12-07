@@ -575,3 +575,38 @@ pub fn init() {
 
     klog_always!("Kernel core module initialized");
 }
+
+// ============================================================================
+// Platform Sysfs Callback Registry (arch::power, arch::hotplug, arch::cet)
+// ============================================================================
+
+/// Cross-crate platform callbacks registered at boot by the top-level `kernel` crate
+/// so `vfs::sysfs` can query/control `arch::power` and `arch::hotplug` without cyclic deps.
+#[derive(Clone, Copy)]
+pub struct PlatformSysfsHooks {
+    pub get_pstate_governor: fn() -> &'static str,
+    pub set_pstate_governor: fn(&str) -> Result<(), ()>,
+    pub current_freq_khz: fn() -> u32,
+    pub s3_supported: fn() -> bool,
+    pub cpu_is_online: fn(usize) -> bool,
+    pub cpu_up: fn(usize) -> Result<(), ()>,
+    pub cpu_down: fn(usize) -> Result<(), ()>,
+    pub cet_summary: fn() -> (bool, bool, bool),
+}
+
+static PLATFORM_SYSFS_HOOKS: spin::RwLock<Option<PlatformSysfsHooks>> = spin::RwLock::new(None);
+
+/// Register arch-backed power/hotplug/CET hooks for `sysfs` & `procfs`.
+pub fn register_platform_sysfs_hooks(hooks: PlatformSysfsHooks) {
+    *PLATFORM_SYSFS_HOOKS.write() = Some(hooks);
+}
+
+/// Snapshot registered platform sysfs hooks (or `None` in early boot / standalone tests).
+pub fn platform_sysfs_hooks() -> Option<PlatformSysfsHooks> {
+    *PLATFORM_SYSFS_HOOKS.read()
+}
+
+/// Snapshot global durable audit sink telemetry for `sysfs` (`/sys/kernel/audit_sink`).
+pub fn durable_audit_sink_stats() -> Option<audit::durable_sink::AuditSinkStats> {
+    audit::durable_sink::global_durable_sink_stats()
+}

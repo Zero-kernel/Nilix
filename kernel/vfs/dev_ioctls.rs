@@ -1,0 +1,1074 @@
+//! Linux Device `ioctl(2)` Dispatch for Graphics (`/dev/fb0`, `/dev/dri/card0`),
+//! Audio (`/dev/dsp`, `/dev/snd/*`), VirtIO-vsock (`/dev/vsock`),
+//! Device Mapper (`/dev/mapper/control`), RTC (`/dev/rtc0`), and Watchdog (`/dev/watchdog`).
+//!
+//! All userspace memory transfers use `kernel_core::usercopy::{copy_from_user_safe,
+//! copy_to_user_safe}` and explicit little-endian byte serialization (satisfying
+//! `lint-smap` and `lint-repr-c-copy`).
+
+use kernel_core::syscall::{SyscallError, SyscallResult};
+use kernel_core::usercopy::{copy_from_user_safe, copy_to_user_safe};
+
+use crate::traits::FileHandle;
+
+// ============================================================================
+// Linux fbdev (`/dev/fb0`) ioctl constants
+// ============================================================================
+
+pub const FBIOGET_VSCREENINFO: u32 = 0x4600;
+pub const FBIOPUT_VSCREENINFO: u32 = 0x4601;
+pub const FBIOGET_FSCREENINFO: u32 = 0x4602;
+pub const FBIOPAN_DISPLAY: u32 = 0x4606;
+pub const FBIOBLANK: u32 = 0x4611;
+
+// ============================================================================
+// Linux DRM/KMS (`/dev/dri/card0`) ioctl constants (x86-64)
+// ============================================================================
+
+pub const DRM_IOCTL_VERSION: u32 = 0xC040_6400;
+pub const DRM_IOCTL_GET_CAP: u32 = 0xC010_640C;
+pub const DRM_IOCTL_MODE_GETRESOURCES: u32 = 0xC040_64A0;
+pub const DRM_IOCTL_MODE_GETCRTC: u32 = 0xC068_64A1;
+pub const DRM_IOCTL_MODE_SETCRTC: u32 = 0xC068_64A2;
+pub const DRM_IOCTL_MODE_GETCONNECTOR: u32 = 0xC050_64A7;
+pub const DRM_IOCTL_MODE_ADDFB: u32 = 0xC01C_64AE;
+pub const DRM_IOCTL_MODE_RMFB: u32 = 0xC004_64AF;
+pub const DRM_IOCTL_MODE_PAGE_FLIP: u32 = 0xC018_64B0;
+pub const DRM_IOCTL_MODE_CREATE_DUMB: u32 = 0xC020_64B2;
+pub const DRM_IOCTL_MODE_MAP_DUMB: u32 = 0xC010_64B3;
+pub const DRM_IOCTL_MODE_DESTROY_DUMB: u32 = 0xC004_64B4;
+
+/// Top-level dispatcher called from `loopdev::handle_vfs_device_ioctl`.
+pub fn try_handle_dev_ioctl(handle: &FileHandle, cmd: u32, arg: u64) -> Option<SyscallResult> {
+    let inode = handle.inode().as_ref();
+    if crate::devfs::is_fb_dev_inode(inode) {
+        return Some(dispatch_fb_ioctl(cmd, arg));
+    }
+    if crate::devfs::is_drm_card_inode(inode) {
+        return Some(dispatch_drm_ioctl(cmd, arg));
+    }
+    if crate::devfs::is_mouse_evdev_inode(inode) {
+        return Some(kernel_core::evdev::handle_mouse_evdev_ioctl(cmd as u64, arg));
+    }
+    if crate::devfs::is_audio_dsp_inode(inode) {
+        return Some(dispatch_oss_dsp_ioctl(cmd, arg));
+    }
+    if crate::devfs::is_alsa_control_inode(inode) {
+        return Some(dispatch_alsa_control_ioctl(cmd, arg));
+    }
+    if crate::devfs::is_alsa_pcm_inode(inode) {
+        return Some(dispatch_alsa_pcm_ioctl(cmd, arg));
+    }
+    if crate::devfs::is_vsock_dev_inode(inode) {
+        return Some(dispatch_vsock_dev_ioctl(cmd, arg));
+    }
+    if crate::devfs::is_dm_control_inode(inode) {
+        return Some(dispatch_dm_control_ioctl(cmd, arg));
+    }
+    if crate::devfs::is_rtc_dev_inode(inode) {
+        return Some(dispatch_rtc_ioctl(cmd, arg));
+    }
+    if crate::devfs::is_watchdog_dev_inode(inode) {
+        return Some(dispatch_watchdog_ioctl(cmd, arg));
+    }
+    None
+}
+
+// ============================================================================
+// `/dev/fb0` fbdev ioctl implementation
+// ============================================================================
+
+fn put_u32(buf: &mut [u8], off: usize, v: u32) {
+    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+fn put_u64(buf: &mut [u8], off: usize, v: u64) {
+    buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+fn get_u32(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+fn get_u64(buf: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        buf[off],
+        buf[off + 1],
+        buf[off + 2],
+        buf[off + 3],
+        buf[off + 4],
+        buf[off + 5],
+        buf[off + 6],
+        buf[off + 7],
+    ])
+}
+
+fn active_fb_geometry() -> drivers::framebuffer::FramebufferSnapshot {
+    drivers::framebuffer::fb_info_snapshot().unwrap_or(drivers::framebuffer::FramebufferSnapshot {
+        width: 800,
+        height: 600,
+        stride_bytes: 800 * 4,
+        bpp: 32,
+        size: 800 * 600 * 4,
+        phys_base: 0,
+        pixel_format: drivers::framebuffer::PixelFormat::Bgr,
+    })
+}
+
+fn encode_fb_var_screeninfo(fb: &drivers::framebuffer::FramebufferSnapshot) -> [u8; 160] {
+    let mut out = [0u8; 160];
+    // xres, yres, xres_virtual, yres_virtual
+    put_u32(&mut out, 0, fb.width);
+    put_u32(&mut out, 4, fb.height);
+    put_u32(&mut out, 8, fb.stride_bytes / 4);
+    put_u32(&mut out, 12, fb.height);
+    // bits_per_pixel at offset 24
+    put_u32(&mut out, 24, fb.bpp);
+    // red (offset 36), green (48), blue (60), transp (72): each { offset, length, msb_right }
+    let (r_off, g_off, b_off) = match fb.pixel_format {
+        drivers::framebuffer::PixelFormat::Rgb => (0u32, 8u32, 16u32),
+        _ => (16u32, 8u32, 0u32),
+    };
+    put_u32(&mut out, 36, r_off);
+    put_u32(&mut out, 40, 8);
+    put_u32(&mut out, 48, g_off);
+    put_u32(&mut out, 52, 8);
+    put_u32(&mut out, 60, b_off);
+    put_u32(&mut out, 64, 8);
+    put_u32(&mut out, 72, 24);
+    put_u32(&mut out, 76, 8);
+    out
+}
+
+fn encode_fb_fix_screeninfo(fb: &drivers::framebuffer::FramebufferSnapshot) -> [u8; 68] {
+    let mut out = [0u8; 68];
+    // id[16] = "nilix-gopfb"
+    let id = b"nilix-gopfb";
+    out[0..id.len()].copy_from_slice(id);
+    // smem_start (u64 at offset 16 on x86_64)
+    put_u64(&mut out, 16, fb.phys_base);
+    // smem_len (u32 at offset 24)
+    put_u32(&mut out, 24, fb.size.min(u32::MAX as usize) as u32);
+    // type = FB_TYPE_PACKED_PIXELS (0) at offset 28
+    // visual = FB_VISUAL_TRUECOLOR (2) at offset 36
+    put_u32(&mut out, 36, 2);
+    // line_length (u32 at offset 48)
+    put_u32(&mut out, 48, fb.stride_bytes);
+    out
+}
+
+pub fn dispatch_fb_ioctl(cmd: u32, arg: u64) -> SyscallResult {
+    match cmd {
+        FBIOGET_VSCREENINFO => {
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let fb = active_fb_geometry();
+            let raw = encode_fb_var_screeninfo(&fb);
+            copy_to_user_safe(arg as *mut u8, &raw).map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        FBIOPUT_VSCREENINFO => {
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let mut req = [0u8; 160];
+            copy_from_user_safe(&mut req, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
+            // Return active GOP geometry back to caller (mode is fixed to firmware GOP).
+            let fb = active_fb_geometry();
+            let raw = encode_fb_var_screeninfo(&fb);
+            copy_to_user_safe(arg as *mut u8, &raw).map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        FBIOGET_FSCREENINFO => {
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let fb = active_fb_geometry();
+            let raw = encode_fb_fix_screeninfo(&fb);
+            copy_to_user_safe(arg as *mut u8, &raw).map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        FBIOPAN_DISPLAY => {
+            drivers::framebuffer::flush_now();
+            Ok(0)
+        }
+        FBIOBLANK => Ok(0),
+        _ => Err(SyscallError::ENOTTY),
+    }
+}
+
+// ============================================================================
+// `/dev/dri/card0` DRM/KMS ioctl implementation
+// ============================================================================
+
+fn copy_drm_string_out(ptr: u64, max_len: u64, value: &str) -> Result<u64, SyscallError> {
+    let bytes = value.as_bytes();
+    if ptr != 0 && max_len > 0 {
+        let n = bytes.len().min(max_len as usize);
+        copy_to_user_safe(ptr as *mut u8, &bytes[..n]).map_err(|_| SyscallError::EFAULT)?;
+    }
+    Ok(bytes.len() as u64)
+}
+
+pub fn dispatch_drm_ioctl(cmd: u32, arg: u64) -> SyscallResult {
+    if arg == 0 {
+        return Err(SyscallError::EFAULT);
+    }
+    match cmd {
+        DRM_IOCTL_VERSION => {
+            // struct drm_version (64 bytes on x86_64)
+            let mut raw = [0u8; 64];
+            copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
+            put_u32(&mut raw, 0, 1); // version_major
+            put_u32(&mut raw, 4, 0); // version_minor
+            put_u32(&mut raw, 8, 0); // version_patchlevel
+            let name_len = copy_drm_string_out(get_u64(&raw, 24), get_u64(&raw, 16), "virtio_gpu")?;
+            let date_len = copy_drm_string_out(get_u64(&raw, 40), get_u64(&raw, 32), "20261207")?;
+            let desc_len = copy_drm_string_out(
+                get_u64(&raw, 56),
+                get_u64(&raw, 48),
+                "Nilix VirtIO-GPU/GOP DRM/KMS",
+            )?;
+            put_u64(&mut raw, 16, name_len);
+            put_u64(&mut raw, 32, date_len);
+            put_u64(&mut raw, 48, desc_len);
+            copy_to_user_safe(arg as *mut u8, &raw).map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        DRM_IOCTL_GET_CAP => {
+            // struct drm_get_cap { u64 capability; u64 value; }
+            let mut raw = [0u8; 16];
+            copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
+            let cap = get_u64(&raw, 0);
+            let value = match cap {
+                1 => 1,    // DRM_CAP_DUMB_BUFFER
+                4 => 1,    // DRM_CAP_TIMESTAMP_MONOTONIC
+                6 => 64,   // DRM_CAP_CURSOR_WIDTH
+                7 => 64,   // DRM_CAP_CURSOR_HEIGHT
+                8 => 1,    // DRM_CAP_DUMB_PREFERRED_DEPTH (32-bit -> 24/32)
+                _ => 0,
+            };
+            put_u64(&mut raw, 8, value);
+            copy_to_user_safe(arg as *mut u8, &raw).map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        DRM_IOCTL_MODE_GETRESOURCES => {
+            // struct drm_mode_card_res (64 bytes)
+            let mut raw = [0u8; 64];
+            copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
+            let crtc_ptr = get_u64(&raw, 8);
+            let conn_ptr = get_u64(&raw, 16);
+            let enc_ptr = get_u64(&raw, 24);
+            let count_crtcs = get_u32(&raw, 36);
+            let count_conns = get_u32(&raw, 40);
+            let count_encs = get_u32(&raw, 44);
+            if crtc_ptr != 0 && count_crtcs >= 1 {
+                let id = drivers::drm_virtio_gpu::DrmKmsDevice::CRTC_ID.to_le_bytes();
+                copy_to_user_safe(crtc_ptr as *mut u8, &id).map_err(|_| SyscallError::EFAULT)?;
+            }
+            if conn_ptr != 0 && count_conns >= 1 {
+                let id = drivers::drm_virtio_gpu::DrmKmsDevice::CONNECTOR_ID.to_le_bytes();
+                copy_to_user_safe(conn_ptr as *mut u8, &id).map_err(|_| SyscallError::EFAULT)?;
+            }
+            if enc_ptr != 0 && count_encs >= 1 {
+                let id = drivers::drm_virtio_gpu::DrmKmsDevice::ENCODER_ID.to_le_bytes();
+                copy_to_user_safe(enc_ptr as *mut u8, &id).map_err(|_| SyscallError::EFAULT)?;
+            }
+            put_u32(&mut raw, 32, 0); // count_fbs
+            put_u32(&mut raw, 36, 1); // count_crtcs
+            put_u32(&mut raw, 40, 1); // count_connectors
+            put_u32(&mut raw, 44, 1); // count_encoders
+            put_u32(&mut raw, 48, 320); // min_width
+            put_u32(&mut raw, 52, drivers::drm_virtio_gpu::DrmKmsDevice::MAX_DIM);
+            put_u32(&mut raw, 56, 200); // min_height
+            put_u32(&mut raw, 60, drivers::drm_virtio_gpu::DrmKmsDevice::MAX_DIM);
+            copy_to_user_safe(arg as *mut u8, &raw).map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        DRM_IOCTL_MODE_GETCRTC => {
+            let mut raw = [0u8; 104];
+            copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
+            let (mode, fb_id) = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+                (drm.active_mode(), drm.active_fb_id())
+            });
+            put_u32(&mut raw, 12, drivers::drm_virtio_gpu::DrmKmsDevice::CRTC_ID);
+            put_u32(&mut raw, 16, fb_id);
+            put_u32(&mut raw, 32, 1); // mode_valid
+            // drm_mode_modeinfo starts at offset 36: clock(0), hdisplay(4), ..., vdisplay(12), ..., vrefresh(32)
+            put_u32(&mut raw, 36, 65_000);
+            raw[40..42].copy_from_slice(&(mode.width as u16).to_le_bytes());
+            raw[48..50].copy_from_slice(&(mode.height as u16).to_le_bytes());
+            put_u32(&mut raw, 68, mode.refresh_hz);
+            copy_to_user_safe(arg as *mut u8, &raw).map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        DRM_IOCTL_MODE_SETCRTC => {
+            let mut raw = [0u8; 104];
+            copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
+            let fb_id = get_u32(&raw, 16);
+            if fb_id != 0 {
+                drivers::drm_virtio_gpu::with_drm_device(|drm| drm.page_flip(fb_id))
+                    .map_err(|_| SyscallError::EINVAL)?;
+            }
+            Ok(0)
+        }
+        DRM_IOCTL_MODE_GETCONNECTOR => {
+            // struct drm_mode_get_connector (80 bytes)
+            let mut raw = [0u8; 80];
+            copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
+            let modes_ptr = get_u64(&raw, 8);
+            let count_modes = get_u32(&raw, 40);
+            let mode = drivers::drm_virtio_gpu::with_drm_device(|drm| drm.active_mode());
+            if modes_ptr != 0 && count_modes >= 1 {
+                // struct drm_mode_modeinfo (68 bytes)
+                let mut m = [0u8; 68];
+                put_u32(&mut m, 0, 65_000);
+                m[4..6].copy_from_slice(&(mode.width as u16).to_le_bytes());
+                m[12..14].copy_from_slice(&(mode.height as u16).to_le_bytes());
+                put_u32(&mut m, 32, mode.refresh_hz);
+                copy_to_user_safe(modes_ptr as *mut u8, &m).map_err(|_| SyscallError::EFAULT)?;
+            }
+            put_u32(&mut raw, 32, drivers::drm_virtio_gpu::DrmKmsDevice::ENCODER_ID);
+            put_u32(&mut raw, 36, drivers::drm_virtio_gpu::DrmKmsDevice::CONNECTOR_ID);
+            put_u32(&mut raw, 40, 1); // count_modes
+            put_u32(&mut raw, 44, 0); // count_props
+            put_u32(&mut raw, 48, 1); // count_encoders
+            put_u32(&mut raw, 56, 15); // DRM_MODE_CONNECTOR_VIRTUAL
+            put_u32(&mut raw, 60, 1); // connection = DRM_MODE_CONNECTED
+            copy_to_user_safe(arg as *mut u8, &raw).map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        DRM_IOCTL_MODE_CREATE_DUMB => {
+            // struct drm_mode_create_dumb (32 bytes): height, width, bpp, flags, handle, pitch, size
+            let mut raw = [0u8; 32];
+            copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
+            let height = get_u32(&raw, 0);
+            let width = get_u32(&raw, 4);
+            let bpp = get_u32(&raw, 8);
+            let buf = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+                drm.create_dumb(width, height, bpp)
+            })
+            .map_err(|_| SyscallError::EINVAL)?;
+            put_u32(&mut raw, 16, buf.handle);
+            put_u32(&mut raw, 20, buf.pitch);
+            put_u64(&mut raw, 24, buf.size);
+            copy_to_user_safe(arg as *mut u8, &raw).map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        DRM_IOCTL_MODE_MAP_DUMB => {
+            // struct drm_mode_map_dumb (16 bytes): handle, pad, offset
+            let mut raw = [0u8; 16];
+            copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
+            let handle = get_u32(&raw, 0);
+            let offset = drivers::drm_virtio_gpu::with_drm_device(|drm| drm.map_dumb_offset(handle))
+                .map_err(|_| SyscallError::ENOENT)?;
+            put_u64(&mut raw, 8, offset);
+            copy_to_user_safe(arg as *mut u8, &raw).map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        DRM_IOCTL_MODE_DESTROY_DUMB => {
+            let mut raw = [0u8; 4];
+            copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
+            let handle = get_u32(&raw, 0);
+            drivers::drm_virtio_gpu::with_drm_device(|drm| drm.destroy_dumb(handle))
+                .map_err(|_| SyscallError::ENOENT)?;
+            Ok(0)
+        }
+        DRM_IOCTL_MODE_ADDFB => {
+            // struct drm_mode_fb_cmd (28 bytes): fb_id, width, height, pitch, bpp, depth, handle
+            let mut raw = [0u8; 28];
+            copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
+            let width = get_u32(&raw, 4);
+            let height = get_u32(&raw, 8);
+            let pitch = get_u32(&raw, 12);
+            let bpp = get_u32(&raw, 16);
+            let handle = get_u32(&raw, 24);
+            let fb_id = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+                drm.add_fb(handle, width, height, pitch, bpp)
+            })
+            .map_err(|_| SyscallError::EINVAL)?;
+            put_u32(&mut raw, 0, fb_id);
+            copy_to_user_safe(arg as *mut u8, &raw).map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        DRM_IOCTL_MODE_RMFB => {
+            let mut raw = [0u8; 4];
+            copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
+            let fb_id = get_u32(&raw, 0);
+            drivers::drm_virtio_gpu::with_drm_device(|drm| drm.rm_fb(fb_id))
+                .map_err(|_| SyscallError::ENOENT)?;
+            Ok(0)
+        }
+        DRM_IOCTL_MODE_PAGE_FLIP => {
+            // struct drm_mode_crtc_page_flip (24 bytes): crtc_id, fb_id, flags, reserved, user_data
+            let mut raw = [0u8; 24];
+            copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
+            let fb_id = get_u32(&raw, 4);
+            drivers::drm_virtio_gpu::with_drm_device(|drm| drm.page_flip(fb_id))
+                .map_err(|_| SyscallError::EINVAL)?;
+            Ok(0)
+        }
+        _ => Err(SyscallError::ENOTTY),
+    }
+}
+
+// ============================================================================
+// OSS (`/dev/dsp`) & ALSA (`/dev/snd/{controlC0,pcmC0D0p}`) Audio ioctls
+// ============================================================================
+
+pub const SNDCTL_DSP_RESET: u32 = 0x0000_5000;
+pub const SNDCTL_DSP_SYNC: u32 = 0x0000_5001;
+pub const SNDCTL_DSP_SPEED: u32 = 0xC004_5002;
+pub const SNDCTL_DSP_STEREO: u32 = 0xC004_5003;
+pub const SNDCTL_DSP_SETFMT: u32 = 0xC004_5005;
+pub const SNDCTL_DSP_CHANNELS: u32 = 0xC004_5006;
+pub const SNDCTL_DSP_GETOSPACE: u32 = 0x8010_500C;
+
+pub const SNDRV_CTL_IOCTL_PVERSION: u32 = 0x8004_5500;
+pub const SNDRV_CTL_IOCTL_CARD_INFO: u32 = 0x8178_5501;
+pub const SNDRV_PCM_IOCTL_PVERSION: u32 = 0x8004_4100;
+pub const SNDRV_PCM_IOCTL_PREPARE: u32 = 0x0000_4140;
+pub const SNDRV_PCM_IOCTL_RESET: u32 = 0x0000_4141;
+pub const SNDRV_PCM_IOCTL_START: u32 = 0x0000_4142;
+pub const SNDRV_PCM_IOCTL_DROP: u32 = 0x0000_4143;
+pub const SNDRV_PCM_IOCTL_DRAIN: u32 = 0x0000_4144;
+pub const SNDRV_PCM_IOCTL_WRITEI_FRAMES: u32 = 0x4018_4150;
+
+fn dispatch_oss_dsp_ioctl(cmd: u32, arg: u64) -> SyscallResult {
+    match cmd {
+        SNDCTL_DSP_RESET => {
+            drivers::audio::GLOBAL_AUDIO.lock().reset();
+            Ok(0)
+        }
+        SNDCTL_DSP_SYNC => Ok(0),
+        SNDCTL_DSP_SPEED => {
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let mut raw = [0u8; 4];
+            copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
+            let req = u32::from_le_bytes(raw);
+            let actual = {
+                let mut audio = drivers::audio::GLOBAL_AUDIO.lock();
+                if req == 0 {
+                    audio.sample_rate
+                } else {
+                    audio.set_rate(req).unwrap_or(audio.sample_rate)
+                }
+            };
+            copy_to_user_safe(arg as *mut u8, &actual.to_le_bytes())
+                .map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        SNDCTL_DSP_STEREO => {
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let mut raw = [0u8; 4];
+            copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
+            let stereo = i32::from_le_bytes(raw) != 0;
+            let ch = if stereo { 2 } else { 1 };
+            let _ = drivers::audio::GLOBAL_AUDIO.lock().set_channels(ch);
+            let out: i32 = if stereo { 1 } else { 0 };
+            copy_to_user_safe(arg as *mut u8, &out.to_le_bytes())
+                .map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        SNDCTL_DSP_CHANNELS => {
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let mut raw = [0u8; 4];
+            copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
+            let req = u32::from_le_bytes(raw);
+            let actual = {
+                let mut audio = drivers::audio::GLOBAL_AUDIO.lock();
+                if req == 0 {
+                    audio.channels
+                } else {
+                    audio.set_channels(req).unwrap_or(audio.channels)
+                }
+            };
+            copy_to_user_safe(arg as *mut u8, &actual.to_le_bytes())
+                .map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        SNDCTL_DSP_SETFMT => {
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let mut raw = [0u8; 4];
+            copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
+            let req = i32::from_le_bytes(raw);
+            let actual = {
+                let mut audio = drivers::audio::GLOBAL_AUDIO.lock();
+                if let Some(fmt) = drivers::audio::PcmFormat::from_oss_fmt(req) {
+                    audio.set_format(fmt);
+                }
+                audio.format.oss_fmt()
+            };
+            copy_to_user_safe(arg as *mut u8, &actual.to_le_bytes())
+                .map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        SNDCTL_DSP_GETOSPACE => {
+            // struct audio_buf_info { int fragments, fragstotal, fragsize, bytes; }
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let free = drivers::audio::GLOBAL_AUDIO.lock().free_bytes();
+            let fragsize = drivers::audio::AudioDeviceState::FRAG_SIZE;
+            let fragstotal = drivers::audio::AudioDeviceState::MAX_RING_BYTES / fragsize;
+            let fragments = free / fragsize;
+            let mut out = [0u8; 16];
+            put_u32(&mut out, 0, fragments as u32);
+            put_u32(&mut out, 4, fragstotal as u32);
+            put_u32(&mut out, 8, fragsize as u32);
+            put_u32(&mut out, 12, free as u32);
+            copy_to_user_safe(arg as *mut u8, &out).map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        _ => Err(SyscallError::ENOTTY),
+    }
+}
+
+fn dispatch_alsa_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
+    if arg == 0 {
+        return Err(SyscallError::EFAULT);
+    }
+    match cmd {
+        SNDRV_CTL_IOCTL_PVERSION => {
+            // ALSA control protocol 2.0.9 (0x0002_0009)
+            let ver: i32 = 0x0002_0009;
+            copy_to_user_safe(arg as *mut u8, &ver.to_le_bytes())
+                .map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        SNDRV_CTL_IOCTL_CARD_INFO => {
+            // struct snd_ctl_card_info (376 bytes)
+            let mut out = [0u8; 376];
+            let drv = drivers::audio::GLOBAL_AUDIO.lock().backend.driver_name();
+            let id = b"NilixAudio";
+            let name = b"Nilix PCM Sound Card 0";
+            out[8..8 + id.len()].copy_from_slice(id);
+            let drv_b = drv.as_bytes();
+            out[24..24 + drv_b.len().min(15)].copy_from_slice(&drv_b[..drv_b.len().min(15)]);
+            out[40..40 + name.len()].copy_from_slice(name);
+            copy_to_user_safe(arg as *mut u8, &out).map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        _ => Err(SyscallError::ENOTTY),
+    }
+}
+
+fn dispatch_alsa_pcm_ioctl(cmd: u32, arg: u64) -> SyscallResult {
+    match cmd {
+        SNDRV_PCM_IOCTL_PVERSION => {
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let ver: i32 = 0x0002_000F;
+            copy_to_user_safe(arg as *mut u8, &ver.to_le_bytes())
+                .map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        SNDRV_PCM_IOCTL_PREPARE | SNDRV_PCM_IOCTL_START | SNDRV_PCM_IOCTL_DRAIN => {
+            drivers::audio::GLOBAL_AUDIO.lock().prepared = true;
+            Ok(0)
+        }
+        SNDRV_PCM_IOCTL_RESET | SNDRV_PCM_IOCTL_DROP => {
+            drivers::audio::GLOBAL_AUDIO.lock().reset();
+            Ok(0)
+        }
+        SNDRV_PCM_IOCTL_WRITEI_FRAMES => {
+            // struct snd_xferi (24 bytes): s64 result, u64 buf, u64 frames
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let mut raw = [0u8; 24];
+            copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
+            let buf_ptr = get_u64(&raw, 8);
+            let frames = get_u64(&raw, 16);
+            let frame_bytes = drivers::audio::GLOBAL_AUDIO.lock().frame_bytes().max(1);
+            let total_bytes = (frames as usize).saturating_mul(frame_bytes).min(64 * 1024);
+            if total_bytes > 0 && buf_ptr == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let mut tmp = [0u8; 4096];
+            let mut done = 0usize;
+            while done < total_bytes {
+                let chunk = (total_bytes - done).min(tmp.len());
+                copy_from_user_safe(&mut tmp[..chunk], (buf_ptr as usize + done) as *const u8)
+                    .map_err(|_| SyscallError::EFAULT)?;
+                let _ = drivers::audio::GLOBAL_AUDIO.lock().write_pcm(&tmp[..chunk]);
+                done += chunk;
+            }
+            let written_frames = (done / frame_bytes) as i64;
+            raw[0..8].copy_from_slice(&written_frames.to_le_bytes());
+            copy_to_user_safe(arg as *mut u8, &raw).map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        _ => Err(SyscallError::ENOTTY),
+    }
+}
+
+// ============================================================================
+// `/dev/vsock` (`IOCTL_VM_SOCKETS_GET_LOCAL_CID`)
+// ============================================================================
+
+pub const IOCTL_VM_SOCKETS_GET_LOCAL_CID: u32 = 0x0000_07B9;
+
+fn dispatch_vsock_dev_ioctl(cmd: u32, arg: u64) -> SyscallResult {
+    match cmd {
+        IOCTL_VM_SOCKETS_GET_LOCAL_CID => {
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let cid = drivers::virtio_vsock::local_cid() as u32;
+            copy_to_user_safe(arg as *mut u8, &cid.to_le_bytes())
+                .map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        _ => Err(SyscallError::ENOTTY),
+    }
+}
+
+// ============================================================================
+// `/dev/mapper/control` Linux Device-Mapper ioctls
+// ============================================================================
+
+pub const DM_VERSION: u32 = 0xC138_FD00;
+pub const DM_REMOVE_ALL: u32 = 0xC138_FD01;
+pub const DM_LIST_DEVICES: u32 = 0xC138_FD02;
+pub const DM_DEV_CREATE: u32 = 0xC138_FD03;
+pub const DM_DEV_REMOVE: u32 = 0xC138_FD04;
+pub const DM_DEV_SUSPEND: u32 = 0xC138_FD06;
+pub const DM_DEV_STATUS: u32 = 0xC138_FD07;
+pub const DM_TABLE_LOAD: u32 = 0xC138_FD09;
+pub const DM_TABLE_STATUS: u32 = 0xC138_FD0C;
+
+const DM_IOCTL_HDR_SIZE: usize = 312;
+const DM_SUSPEND_FLAG: u32 = 1 << 1;
+const DM_READONLY_FLAG: u32 = 1 << 0;
+const DM_ACTIVE_PRESENT_FLAG: u32 = 1 << 5;
+
+fn dm_cstr(slice: &[u8]) -> &str {
+    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    core::str::from_utf8(&slice[..end]).unwrap_or("")
+}
+
+fn fill_dm_hdr_status(hdr: &mut [u8; DM_IOCTL_HDR_SIZE], info: &block::dm::DmSlotInfo) {
+    // version = 4.48.0
+    put_u32(hdr, 0, 4);
+    put_u32(hdr, 4, 48);
+    put_u32(hdr, 8, 0);
+    // dev (u64 at offset 24): makedev(253, minor)
+    let rdev = ((block::dm::DM_DEV_MAJOR as u64) << 8) | (info.minor as u64);
+    put_u64(hdr, 24, rdev);
+    // target_count at offset 36
+    put_u32(hdr, 36, info.active_targets);
+    // flags at offset 44
+    let mut flags = 0u32;
+    if info.read_only {
+        flags |= DM_READONLY_FLAG;
+    }
+    if info.suspended {
+        flags |= DM_SUSPEND_FLAG;
+    }
+    if info.active_targets > 0 {
+        flags |= DM_ACTIVE_PRESENT_FLAG;
+    }
+    put_u32(hdr, 44, flags);
+}
+
+// lint-fallible-fn: BOUNDED(Linux DM ioctl header <= 312B, targets <= DM_MAX_TARGETS)
+fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
+    if arg == 0 {
+        return Err(SyscallError::EFAULT);
+    }
+    let mut hdr = [0u8; DM_IOCTL_HDR_SIZE];
+    copy_from_user_safe(&mut hdr, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
+    // Version is always reported back as 4.48.0.
+    put_u32(&mut hdr, 0, 4);
+    put_u32(&mut hdr, 4, 48);
+    put_u32(&mut hdr, 8, 0);
+
+    match cmd {
+        DM_VERSION => {
+            copy_to_user_safe(arg as *mut u8, &hdr).map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        DM_DEV_CREATE => {
+            let name = dm_cstr(&hdr[48..176]);
+            let info = block::dm::GLOBAL_DM_REGISTRY
+                .lock()
+                .create(name)
+                .map_err(|_| SyscallError::EINVAL)?;
+            fill_dm_hdr_status(&mut hdr, &info);
+            copy_to_user_safe(arg as *mut u8, &hdr).map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        DM_DEV_REMOVE => {
+            let name = dm_cstr(&hdr[48..176]);
+            let dev_name = block::dm::GLOBAL_DM_REGISTRY
+                .lock()
+                .remove(name)
+                .map_err(|_| SyscallError::ENOENT)?;
+            let _ = crate::unregister_block_device(&dev_name);
+            let _ = block::unregister_device(&dev_name);
+            copy_to_user_safe(arg as *mut u8, &hdr).map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        DM_REMOVE_ALL => {
+            let removed = block::dm::GLOBAL_DM_REGISTRY.lock().remove_all();
+            for dev_name in removed {
+                let _ = crate::unregister_block_device(&dev_name);
+                let _ = block::unregister_device(&dev_name);
+            }
+            copy_to_user_safe(arg as *mut u8, &hdr).map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        DM_DEV_SUSPEND => {
+            let name = dm_cstr(&hdr[48..176]);
+            let suspend = (get_u32(&hdr, 44) & DM_SUSPEND_FLAG) != 0;
+            let info = block::dm::GLOBAL_DM_REGISTRY
+                .lock()
+                .set_suspended(name, suspend)
+                .map_err(|_| SyscallError::ENOENT)?;
+            fill_dm_hdr_status(&mut hdr, &info);
+            copy_to_user_safe(arg as *mut u8, &hdr).map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        DM_DEV_STATUS | DM_TABLE_STATUS => {
+            let name = dm_cstr(&hdr[48..176]);
+            let info = block::dm::GLOBAL_DM_REGISTRY
+                .lock()
+                .status(name)
+                .map_err(|_| SyscallError::ENOENT)?;
+            fill_dm_hdr_status(&mut hdr, &info);
+            copy_to_user_safe(arg as *mut u8, &hdr).map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        DM_LIST_DEVICES => {
+            let list = block::dm::GLOBAL_DM_REGISTRY.lock().list();
+            let data_size = get_u32(&hdr, 12) as usize;
+            let data_start = (get_u32(&hdr, 16) as usize).max(DM_IOCTL_HDR_SIZE);
+            if !list.is_empty() && data_size > data_start {
+                let mut cursor = data_start;
+                for (i, item) in list.iter().enumerate() {
+                    let name_bytes = item.name.as_bytes();
+                    let entry_len = (12 + name_bytes.len() + 1 + 7) & !7;
+                    if cursor + entry_len > data_size {
+                        break;
+                    }
+                    let mut entry = [0u8; 160];
+                    let rdev = ((block::dm::DM_DEV_MAJOR as u64) << 8) | (item.minor as u64);
+                    put_u64(&mut entry, 0, rdev);
+                    let next_off = if i + 1 < list.len() {
+                        entry_len as u32
+                    } else {
+                        0
+                    };
+                    put_u32(&mut entry, 8, next_off);
+                    let copy_n = name_bytes.len().min(127);
+                    entry[12..12 + copy_n].copy_from_slice(&name_bytes[..copy_n]);
+                    copy_to_user_safe(
+                        (arg as usize + cursor) as *mut u8,
+                        &entry[..entry_len.min(entry.len())],
+                    )
+                    .map_err(|_| SyscallError::EFAULT)?;
+                    cursor += entry_len;
+                }
+            }
+            copy_to_user_safe(arg as *mut u8, &hdr).map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        DM_TABLE_LOAD => {
+            let name = dm_cstr(&hdr[48..176]);
+            let data_size = (get_u32(&hdr, 12) as usize).min(64 * 1024);
+            let data_start = get_u32(&hdr, 16) as usize;
+            let target_count = (get_u32(&hdr, 36) as usize).min(block::dm::DM_MAX_TARGETS);
+            let read_only = (get_u32(&hdr, 44) & DM_READONLY_FLAG) != 0;
+            if data_start < DM_IOCTL_HDR_SIZE || data_size < data_start || target_count == 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            let mut entries = alloc::vec::Vec::new();
+            entries
+                .try_reserve_exact(target_count)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            let mut off = data_start;
+            let mut sector_size = block::DEFAULT_SECTOR_SIZE;
+            for _ in 0..target_count {
+                // struct dm_target_spec (40 bytes): sector_start(8), length(8), status(4), next(4), target_type[16]
+                if off + 40 > data_size {
+                    return Err(SyscallError::EINVAL);
+                }
+                let mut spec = [0u8; 40];
+                copy_from_user_safe(&mut spec, (arg as usize + off) as *const u8)
+                    .map_err(|_| SyscallError::EFAULT)?;
+                let logical_start = get_u64(&spec, 0);
+                let sector_count = get_u64(&spec, 8);
+                let next_rel = get_u32(&spec, 20) as usize;
+                let ttype = dm_cstr(&spec[24..40]);
+
+                let params_len = if next_rel > 40 {
+                    (next_rel - 40).min(256)
+                } else {
+                    (data_size - (off + 40)).min(256)
+                };
+                let mut params_buf = [0u8; 256];
+                if params_len > 0 {
+                    copy_from_user_safe(
+                        &mut params_buf[..params_len],
+                        (arg as usize + off + 40) as *const u8,
+                    )
+                    .map_err(|_| SyscallError::EFAULT)?;
+                }
+                let params = dm_cstr(&params_buf[..params_len]);
+
+                let kind = match ttype {
+                    "zero" => block::dm::DmTargetKind::Zero,
+                    "error" => block::dm::DmTargetKind::Error,
+                    "linear" => {
+                        let mut parts = params.split_whitespace();
+                        let dev_tok = parts.next().ok_or(SyscallError::EINVAL)?;
+                        let start_sec: u64 = parts
+                            .next()
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0);
+                        let dev_short = dev_tok.strip_prefix("/dev/").unwrap_or(dev_tok);
+                        let target =
+                            block::get_device(dev_short).ok_or(SyscallError::ENOENT)?;
+                        sector_size = target.sector_size();
+                        block::dm::DmTargetKind::Linear {
+                            target,
+                            start_sector: start_sec,
+                        }
+                    }
+                    "crypt" => {
+                        // params: "<cipher> <hex_key_or_pass> <iv_offset> <dev> <start_sector>"
+                        let mut parts = params.split_whitespace();
+                        let _cipher = parts.next().ok_or(SyscallError::EINVAL)?;
+                        let key_str = parts.next().ok_or(SyscallError::EINVAL)?;
+                        let iv_offset: u64 = parts
+                            .next()
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0);
+                        let dev_tok = parts.next().ok_or(SyscallError::EINVAL)?;
+                        let start_sec: u64 = parts
+                            .next()
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0);
+                        let dev_short = dev_tok.strip_prefix("/dev/").unwrap_or(dev_tok);
+                        let target =
+                            block::get_device(dev_short).ok_or(SyscallError::ENOENT)?;
+                        sector_size = target.sector_size();
+                        let mut key = [0u8; 32];
+                        let kb = key_str.as_bytes();
+                        for (i, slot) in key.iter_mut().enumerate() {
+                            if i < kb.len() {
+                                *slot = kb[i];
+                            }
+                        }
+                        block::dm::DmTargetKind::Crypt {
+                            target,
+                            start_sector: start_sec,
+                            key,
+                            iv_offset,
+                        }
+                    }
+                    _ => return Err(SyscallError::EINVAL),
+                };
+                entries.push(block::dm::DmTableEntry {
+                    logical_start,
+                    sector_count,
+                    kind,
+                });
+                if next_rel == 0 {
+                    break;
+                }
+                off = off.saturating_add(next_rel);
+            }
+
+            let (info, dm_dev) = block::dm::GLOBAL_DM_REGISTRY
+                .lock()
+                .load_table(name, sector_size, read_only, entries)
+                .map_err(|_| SyscallError::EINVAL)?;
+            let blk_arc: alloc::sync::Arc<dyn block::BlockDevice> = dm_dev;
+            let _ = block::unregister_device(&info.dev_name);
+            let _ = crate::unregister_block_device(&info.dev_name);
+            let _ = block::register_device(alloc::sync::Arc::clone(&blk_arc));
+            let _ = crate::register_block_device(&info.dev_name, blk_arc);
+
+            fill_dm_hdr_status(&mut hdr, &info);
+            copy_to_user_safe(arg as *mut u8, &hdr).map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        _ => Err(SyscallError::ENOTTY),
+    }
+}
+
+// ============================================================================
+// `/dev/rtc0` Linux RTC ioctls & `/dev/watchdog` WDIOC ioctls
+// ============================================================================
+
+pub const RTC_ALM_SET: u32 = 0x4024_7007;
+pub const RTC_ALM_READ: u32 = 0x8024_7008;
+pub const RTC_RD_TIME: u32 = 0x8024_7009;
+pub const RTC_SET_TIME: u32 = 0x4024_700A;
+
+pub const WDIOC_GETSUPPORT: u32 = 0x8028_5700;
+pub const WDIOC_SETOPTIONS: u32 = 0x8004_5704;
+pub const WDIOC_KEEPALIVE: u32 = 0x8004_5705;
+pub const WDIOC_SETTIMEOUT: u32 = 0xC004_5706;
+pub const WDIOC_GETTIMEOUT: u32 = 0x8004_5707;
+
+fn encode_rtc_time(dt: drivers::bus::RtcDateTime) -> [u8; 36] {
+    // struct rtc_time { int tm_sec, tm_min, tm_hour, tm_mday, tm_mon(0..11), tm_year(year-1900), tm_wday, tm_yday, tm_isdst; }
+    let mut out = [0u8; 36];
+    put_u32(&mut out, 0, dt.second as u32);
+    put_u32(&mut out, 4, dt.minute as u32);
+    put_u32(&mut out, 8, dt.hour as u32);
+    put_u32(&mut out, 12, dt.day as u32);
+    put_u32(&mut out, 16, dt.month.saturating_sub(1) as u32);
+    put_u32(&mut out, 20, dt.year.saturating_sub(1900) as u32);
+    out
+}
+
+fn decode_rtc_time(raw: &[u8; 36]) -> drivers::bus::RtcDateTime {
+    drivers::bus::RtcDateTime {
+        second: get_u32(raw, 0) as u8,
+        minute: get_u32(raw, 4) as u8,
+        hour: get_u32(raw, 8) as u8,
+        day: get_u32(raw, 12) as u8,
+        month: (get_u32(raw, 16) as u8).saturating_add(1),
+        year: (get_u32(raw, 20) as u16).saturating_add(1900),
+    }
+}
+
+fn dispatch_rtc_ioctl(cmd: u32, arg: u64) -> SyscallResult {
+    if arg == 0 {
+        return Err(SyscallError::EFAULT);
+    }
+    match cmd {
+        RTC_RD_TIME => {
+            let dt = drivers::bus::read_live_cmos_rtc().ok_or(SyscallError::EIO)?;
+            let raw = encode_rtc_time(dt);
+            copy_to_user_safe(arg as *mut u8, &raw).map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        RTC_SET_TIME => {
+            let mut raw = [0u8; 36];
+            copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
+            drivers::bus::set_rtc_time(decode_rtc_time(&raw)).map_err(|_| SyscallError::EINVAL)?;
+            Ok(0)
+        }
+        RTC_ALM_READ => {
+            let raw = encode_rtc_time(drivers::bus::read_rtc_alarm());
+            copy_to_user_safe(arg as *mut u8, &raw).map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        RTC_ALM_SET => {
+            let mut raw = [0u8; 36];
+            copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
+            drivers::bus::set_rtc_alarm(decode_rtc_time(&raw))
+                .map_err(|_| SyscallError::EINVAL)?;
+            Ok(0)
+        }
+        _ => Err(SyscallError::ENOTTY),
+    }
+}
+
+fn dispatch_watchdog_ioctl(cmd: u32, arg: u64) -> SyscallResult {
+    match cmd {
+        WDIOC_GETSUPPORT => {
+            // struct watchdog_info { u32 options, u32 firmware_version, u8 identity[32] } = 40 bytes
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let mut out = [0u8; 40];
+            // WDIOF_SETTIMEOUT (0x0080) | WDIOF_MAGICCLOSE (0x0100) | WDIOF_KEEPALIVEPING (0x8000)
+            put_u32(&mut out, 0, 0x8180);
+            put_u32(&mut out, 4, 1);
+            let ident = b"Nilix Hardware Watchdog";
+            out[8..8 + ident.len()].copy_from_slice(ident);
+            copy_to_user_safe(arg as *mut u8, &out).map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        WDIOC_KEEPALIVE => {
+            drivers::bus::GLOBAL_HW_WATCHDOG.lock().ping();
+            Ok(0)
+        }
+        WDIOC_SETTIMEOUT => {
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let mut raw = [0u8; 4];
+            copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
+            let secs = u32::from_le_bytes(raw);
+            let ms = secs.saturating_mul(1_000);
+            drivers::bus::GLOBAL_HW_WATCHDOG
+                .lock()
+                .set_timeout_ms(ms)
+                .map_err(|_| SyscallError::EINVAL)?;
+            copy_to_user_safe(arg as *mut u8, &secs.to_le_bytes())
+                .map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        WDIOC_GETTIMEOUT => {
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let secs = drivers::bus::GLOBAL_HW_WATCHDOG.lock().timeout_ms / 1_000;
+            copy_to_user_safe(arg as *mut u8, &secs.to_le_bytes())
+                .map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        WDIOC_SETOPTIONS => {
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let mut raw = [0u8; 4];
+            copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
+            let opts = u32::from_le_bytes(raw);
+            let mut wdt = drivers::bus::GLOBAL_HW_WATCHDOG.lock();
+            if (opts & 0x0001) != 0 {
+                // WDIOS_DISABLECARD
+                wdt.disable().map_err(|_| SyscallError::EBUSY)?;
+            }
+            if (opts & 0x0002) != 0 {
+                // WDIOS_ENABLECARD
+                wdt.enable();
+            }
+            Ok(0)
+        }
+        _ => Err(SyscallError::ENOTTY),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fb_var_and_fix_screeninfo_encoding() {
+        let fb = drivers::framebuffer::FramebufferSnapshot {
+            width: 1024,
+            height: 768,
+            stride_bytes: 1024 * 4,
+            bpp: 32,
+            size: 1024 * 768 * 4,
+            phys_base: 0x8000_0000,
+            pixel_format: drivers::framebuffer::PixelFormat::Bgr,
+        };
+        let var = encode_fb_var_screeninfo(&fb);
+        assert_eq!(get_u32(&var, 0), 1024);
+        assert_eq!(get_u32(&var, 4), 768);
+        assert_eq!(get_u32(&var, 24), 32);
+        let fix = encode_fb_fix_screeninfo(&fb);
+        assert_eq!(&fix[0..11], b"nilix-gopfb");
+        assert_eq!(get_u64(&fix, 16), 0x8000_0000);
+        assert_eq!(get_u32(&fix, 48), 1024 * 4);
+    }
+}

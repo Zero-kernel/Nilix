@@ -7,7 +7,9 @@
 //!   `RESOURCE_CREATE_2D`, `RESOURCE_ATTACH_BACKING`, `SET_SCANOUT`,
 //!   `TRANSFER_TO_HOST_2D`, `RESOURCE_FLUSH`, `RESOURCE_UNREF`).
 
+use alloc::format;
 use alloc::vec::Vec;
+use spin::Mutex;
 
 /// VirtIO-GPU PCI vendor/device ID (modern transitional/1.0).
 pub const VIRTIO_GPU_PCI_VENDOR: u16 = 0x1AF4;
@@ -146,33 +148,74 @@ pub struct DrmDumbBuffer {
     pub size: u64,
 }
 
+/// Fixed per-handle fake mmap offset stride (16 MiB per dumb buffer slot).
+pub const DRM_DUMB_MMAP_STRIDE: u64 = 16 * 1024 * 1024;
+/// Maximum pixel bytes per single dumb buffer (16 MiB).
+pub const DRM_MAX_DUMB_BYTES: u64 = 16 * 1024 * 1024;
+
+struct DrmDumbSlot {
+    meta: DrmDumbBuffer,
+    pixels: Vec<u8>,
+}
+
+/// DRM framebuffer object created via `DRM_IOCTL_MODE_ADDFB`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrmFramebufferObj {
+    pub fb_id: u32,
+    pub handle: u32,
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub bpp: u32,
+}
+
+/// Summary of DRM/VirtIO-GPU initialization at boot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrmInitReport {
+    pub virtio_gpu_pci_found: bool,
+    pub pci_bdf: Option<(u8, u8, u8)>,
+    pub width: u32,
+    pub height: u32,
+}
+
 /// DRM/KMS device state (`/dev/dri/card0`) backed by VirtIO-GPU or UEFI GOP.
 pub struct DrmKmsDevice {
     next_handle: u32,
+    next_fb_id: u32,
     modes: Vec<DrmModeInfo>,
     active_mode: DrmModeInfo,
     active_fb_handle: Option<u32>,
-    buffers: Vec<DrmDumbBuffer>,
+    active_fb_id: u32,
+    buffers: Vec<DrmDumbSlot>,
+    framebuffers: Vec<DrmFramebufferObj>,
     flips: u64,
+    virtio_gpu_pci_bdf: Option<(u8, u8, u8)>,
 }
 
 impl DrmKmsDevice {
     pub const MAX_BUFFERS: usize = 32;
     pub const MAX_DIM: u32 = 7680;
+    pub const CONNECTOR_ID: u32 = 1;
+    pub const CRTC_ID: u32 = 1;
+    pub const ENCODER_ID: u32 = 1;
 
     pub fn new(default_width: u32, default_height: u32) -> Self {
         let mode = DrmModeInfo {
-            width: default_width,
-            height: default_height,
+            width: default_width.max(320),
+            height: default_height.max(200),
             refresh_hz: 60,
         };
         Self {
             next_handle: 1,
+            next_fb_id: 100,
             modes: alloc::vec![mode],
             active_mode: mode,
             active_fb_handle: None,
+            active_fb_id: 0,
             buffers: Vec::new(),
+            framebuffers: Vec::new(),
             flips: 0,
+            virtio_gpu_pci_bdf: None,
         }
     }
 
@@ -192,6 +235,13 @@ impl DrmKmsDevice {
             .map(|p| p & !63)
             .ok_or(())?;
         let size = (pitch as u64).checked_mul(height as u64).ok_or(())?;
+        if size == 0 || size > DRM_MAX_DUMB_BYTES {
+            return Err(());
+        }
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(size as usize).map_err(|_| ())?;
+        pixels.resize(size as usize, 0);
+
         let handle = self.next_handle;
         self.next_handle = self.next_handle.saturating_add(1);
         let buf = DrmDumbBuffer {
@@ -203,32 +253,139 @@ impl DrmKmsDevice {
             pitch,
             size,
         };
-        self.buffers.push(buf);
+        self.buffers.push(DrmDumbSlot { meta: buf, pixels });
         Ok(buf)
+    }
+
+    /// Return the deterministic page-aligned fake mmap offset for `handle` (`DRM_IOCTL_MODE_MAP_DUMB`).
+    pub fn map_dumb_offset(&self, handle: u32) -> Result<u64, ()> {
+        if !self.buffers.iter().any(|s| s.meta.handle == handle) {
+            return Err(());
+        }
+        (handle as u64).checked_mul(DRM_DUMB_MMAP_STRIDE).ok_or(())
+    }
+
+    /// Register a DRM framebuffer ID referencing dumb `handle` (`DRM_IOCTL_MODE_ADDFB`).
+    pub fn add_fb(
+        &mut self,
+        handle: u32,
+        width: u32,
+        height: u32,
+        pitch: u32,
+        bpp: u32,
+    ) -> Result<u32, ()> {
+        let slot = self
+            .buffers
+            .iter()
+            .find(|s| s.meta.handle == handle)
+            .ok_or(())?;
+        if width == 0
+            || height == 0
+            || (pitch as u64).saturating_mul(height as u64) > slot.meta.size
+        {
+            return Err(());
+        }
+        let fb_id = self.next_fb_id;
+        self.next_fb_id = self.next_fb_id.saturating_add(1);
+        self.framebuffers.push(DrmFramebufferObj {
+            fb_id,
+            handle,
+            width,
+            height,
+            pitch,
+            bpp,
+        });
+        Ok(fb_id)
+    }
+
+    pub fn rm_fb(&mut self, fb_id: u32) -> Result<(), ()> {
+        let pos = self
+            .framebuffers
+            .iter()
+            .position(|f| f.fb_id == fb_id)
+            .ok_or(())?;
+        self.framebuffers.remove(pos);
+        if self.active_fb_id == fb_id {
+            self.active_fb_id = 0;
+        }
+        Ok(())
+    }
+
+    /// Read bytes from a dumb buffer mapped at `offset = handle * DRM_DUMB_MMAP_STRIDE + rel`.
+    pub fn read_dumb_at(&self, offset: u64, dst: &mut [u8]) -> Result<usize, ()> {
+        let handle = u32::try_from(offset / DRM_DUMB_MMAP_STRIDE).map_err(|_| ())?;
+        let rel = (offset % DRM_DUMB_MMAP_STRIDE) as usize;
+        let slot = self
+            .buffers
+            .iter()
+            .find(|s| s.meta.handle == handle)
+            .ok_or(())?;
+        if rel >= slot.pixels.len() {
+            return Ok(0);
+        }
+        let n = dst.len().min(slot.pixels.len() - rel);
+        dst[..n].copy_from_slice(&slot.pixels[rel..rel + n]);
+        Ok(n)
+    }
+
+    /// Write bytes into a dumb buffer mapped at `offset = handle * DRM_DUMB_MMAP_STRIDE + rel`.
+    pub fn write_dumb_at(&mut self, offset: u64, src: &[u8]) -> Result<usize, ()> {
+        let handle = u32::try_from(offset / DRM_DUMB_MMAP_STRIDE).map_err(|_| ())?;
+        let rel = (offset % DRM_DUMB_MMAP_STRIDE) as usize;
+        let slot = self
+            .buffers
+            .iter_mut()
+            .find(|s| s.meta.handle == handle)
+            .ok_or(())?;
+        if rel >= slot.pixels.len() {
+            return Ok(0);
+        }
+        let n = src.len().min(slot.pixels.len() - rel);
+        slot.pixels[rel..rel + n].copy_from_slice(&src[..n]);
+        Ok(n)
     }
 
     pub fn destroy_dumb(&mut self, handle: u32) -> Result<(), ()> {
         let pos = self
             .buffers
             .iter()
-            .position(|b| b.handle == handle)
+            .position(|b| b.meta.handle == handle)
             .ok_or(())?;
         self.buffers.remove(pos);
+        self.framebuffers.retain(|f| f.handle != handle);
         if self.active_fb_handle == Some(handle) {
             self.active_fb_handle = None;
+            self.active_fb_id = 0;
         }
         Ok(())
     }
 
-    /// Perform an atomic CRTC page flip to `fb_handle` and return the encoded
-    /// VirtIO-GPU `SET_SCANOUT` and `RESOURCE_FLUSH` commands.
-    pub fn page_flip(&mut self, fb_handle: u32) -> Result<([u8; 48], [u8; 48]), ()> {
-        let buf = *self
+    /// Perform an atomic CRTC page flip to `fb_or_handle` (accepts either a registered
+    /// `fb_id` from `add_fb` or a raw dumb `handle`) and return the encoded VirtIO-GPU
+    /// `SET_SCANOUT` and `RESOURCE_FLUSH` commands. Also blits to GOP framebuffer if active.
+    pub fn page_flip(&mut self, fb_or_handle: u32) -> Result<([u8; 48], [u8; 48]), ()> {
+        let (handle, fb_id) = if let Some(fb) = self
+            .framebuffers
+            .iter()
+            .find(|f| f.fb_id == fb_or_handle)
+        {
+            (fb.handle, fb.fb_id)
+        } else {
+            (fb_or_handle, 0)
+        };
+        let slot = self
             .buffers
             .iter()
-            .find(|b| b.handle == fb_handle)
+            .find(|b| b.meta.handle == handle)
             .ok_or(())?;
-        self.active_fb_handle = Some(fb_handle);
+        let buf = slot.meta;
+        if buf.bpp == 32 {
+            let _ = crate::framebuffer::blit_bgra32(buf.width, buf.height, buf.pitch, &slot.pixels);
+        }
+        self.active_fb_handle = Some(handle);
+        if fb_id != 0 {
+            self.active_fb_id = fb_id;
+        }
         self.active_mode = DrmModeInfo {
             width: buf.width,
             height: buf.height,
@@ -244,6 +401,10 @@ impl DrmKmsDevice {
         self.active_mode
     }
 
+    pub fn active_fb_id(&self) -> u32 {
+        self.active_fb_id
+    }
+
     pub fn modes(&self) -> &[DrmModeInfo] {
         &self.modes
     }
@@ -251,6 +412,85 @@ impl DrmKmsDevice {
     pub fn flip_count(&self) -> u64 {
         self.flips
     }
+
+    pub fn virtio_gpu_pci_bdf(&self) -> Option<(u8, u8, u8)> {
+        self.virtio_gpu_pci_bdf
+    }
+
+    /// Total virtual mmap aperture size exposed by `/dev/dri/card0`.
+    pub fn mmap_aperture_bytes(&self) -> u64 {
+        (self.next_handle.max(2) as u64).saturating_mul(DRM_DUMB_MMAP_STRIDE)
+    }
+}
+
+/// Global DRM/KMS device backing `/dev/dri/card0`.
+pub static GLOBAL_DRM_DEVICE: Mutex<Option<DrmKmsDevice>> = Mutex::new(None);
+
+static VIRTIO_GPU_DRIVER_IDS: [crate::bus::DriverIdTable; 1] = [crate::bus::DriverIdTable {
+    bus: crate::bus::BusType::Pci,
+    vendor_id: VIRTIO_GPU_PCI_VENDOR,
+    product_id: VIRTIO_GPU_PCI_DEVICE,
+    class_code: 0,
+}];
+
+/// Probe PCI for VirtIO-GPU (`0x1AF4:0x1050`), initialize `GLOBAL_DRM_DEVICE`
+/// (with GOP scanout resolution fallback), and register in `GLOBAL_BUS_REGISTRY`.
+pub fn init_drm_subsystem() -> DrmInitReport {
+    let found = crate::bus::pci_scan_matching(|d| {
+        d.vendor_id == VIRTIO_GPU_PCI_VENDOR && d.device_id == VIRTIO_GPU_PCI_DEVICE
+    });
+    let pci_bdf = found.first().map(|d| (d.bus, d.device, d.function));
+
+    let (width, height) = crate::framebuffer::fb_info_snapshot()
+        .map(|fb| (fb.width, fb.height))
+        .unwrap_or((1280, 720));
+
+    let mut drm = DrmKmsDevice::new(width, height);
+    drm.virtio_gpu_pci_bdf = pci_bdf;
+    *GLOBAL_DRM_DEVICE.lock() = Some(drm);
+
+    let mut bus = crate::bus::GLOBAL_BUS_REGISTRY.lock();
+    bus.register_driver(crate::bus::DriverDescriptor {
+        name: "virtio-gpu",
+        id_table: &VIRTIO_GPU_DRIVER_IDS,
+    });
+    if let Some((b, d, f)) = pci_bdf {
+        let devpath = format!("/devices/pci0000:{:02x}/{:02x}:{:02x}.{}", b, b, d, f);
+        bus.register_device(
+            crate::bus::BusType::Pci,
+            VIRTIO_GPU_PCI_VENDOR,
+            VIRTIO_GPU_PCI_DEVICE,
+            0x038000,
+            &devpath,
+        );
+    } else if crate::framebuffer::is_initialized() {
+        bus.register_device(
+            crate::bus::BusType::Platform,
+            0x0001,
+            0x0010,
+            0x030000,
+            "/devices/platform/simple-framebuffer.0",
+        );
+    }
+
+    DrmInitReport {
+        virtio_gpu_pci_found: pci_bdf.is_some(),
+        pci_bdf,
+        width,
+        height,
+    }
+}
+
+/// Ensure `GLOBAL_DRM_DEVICE` is initialized (lazy fallback for hosted tests / direct calls).
+pub fn with_drm_device<R, F: FnOnce(&mut DrmKmsDevice) -> R>(f: F) -> R {
+    let mut guard = GLOBAL_DRM_DEVICE.lock();
+    if guard.is_none() {
+        let (w, h) = crate::framebuffer::fb_info_snapshot()
+            .map(|fb| (fb.width, fb.height))
+            .unwrap_or((1280, 720));
+        *guard = Some(DrmKmsDevice::new(w, h));
+    }
+    f(guard.as_mut().expect("drm initialized"))
 }
 
 #[cfg(test)]

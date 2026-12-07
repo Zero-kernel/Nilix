@@ -1,0 +1,327 @@
+//! Kernel Audio Subsystem: Intel AC97 / Intel HDA / VirtIO-sound PCI Probe & PCM Core.
+//!
+//! Exposes a bounded PCM playback ring, format/rate/channel negotiation, mixer
+//! volume state, and PCI hardware discovery for:
+//! - Intel 82801AA AC97 (`0x8086:0x2415`, QEMU `-device AC97`)
+//! - Intel HD Audio (`class 0x040300`, QEMU `-device intel-hda`)
+//! - VirtIO-sound (`0x1AF4:0x1059`, QEMU `-device virtio-sound-pci`)
+//!
+//! Exposed to userspace via `/dev/dsp` (OSS) and `/dev/snd/{controlC0,pcmC0D0p}` (ALSA).
+
+use alloc::collections::VecDeque;
+use alloc::format;
+use spin::Mutex;
+
+/// Intel 82801AA AC97 Audio Controller PCI vendor/device IDs.
+pub const AC97_PCI_VENDOR: u16 = 0x8086;
+pub const AC97_PCI_DEVICE: u16 = 0x2415;
+/// VirtIO-sound 1.2 PCI vendor/device IDs (`VIRTIO_ID_SOUND = 25`).
+pub const VIRTIO_SND_PCI_VENDOR: u16 = 0x1AF4;
+pub const VIRTIO_SND_PCI_DEVICE: u16 = 0x1059;
+/// Intel High Definition Audio PCI class (`class=0x04, subclass=0x03, prog_if=0x00`).
+pub const PCI_CLASS_HDA: u32 = 0x040300;
+
+/// Supported PCM sample formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PcmFormat {
+    U8,
+    S16Le,
+    S32Le,
+}
+
+impl PcmFormat {
+    pub const fn bytes_per_sample(self) -> usize {
+        match self {
+            Self::U8 => 1,
+            Self::S16Le => 2,
+            Self::S32Le => 4,
+        }
+    }
+
+    /// OSS `AFMT_*` encoding.
+    pub const fn oss_fmt(self) -> i32 {
+        match self {
+            Self::U8 => 0x0000_0008,    // AFMT_U8
+            Self::S16Le => 0x0000_0010, // AFMT_S16_LE
+            Self::S32Le => 0x0000_1000, // AFMT_S32_LE
+        }
+    }
+
+    pub const fn from_oss_fmt(v: i32) -> Option<Self> {
+        match v {
+            0x0000_0008 => Some(Self::U8),
+            0x0000_0010 => Some(Self::S16Le),
+            0x0000_1000 => Some(Self::S32Le),
+            _ => None,
+        }
+    }
+}
+
+/// Detected audio hardware backend type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioBackendKind {
+    SoftwareNull,
+    IntelAc97 {
+        bus: u8,
+        device: u8,
+        function: u8,
+        nam_iobase: u16,
+        nabm_iobase: u16,
+    },
+    IntelHda {
+        bus: u8,
+        device: u8,
+        function: u8,
+    },
+    VirtioSound {
+        bus: u8,
+        device: u8,
+        function: u8,
+    },
+}
+
+impl AudioBackendKind {
+    pub const fn driver_name(self) -> &'static str {
+        match self {
+            Self::SoftwareNull => "nilix-snd-dummy",
+            Self::IntelAc97 { .. } => "snd_intel8x0",
+            Self::IntelHda { .. } => "snd_hda_intel",
+            Self::VirtioSound { .. } => "virtio_snd",
+        }
+    }
+}
+
+/// Bounded PCM audio playback engine.
+pub struct AudioDeviceState {
+    pub backend: AudioBackendKind,
+    pub sample_rate: u32,
+    pub channels: u32,
+    pub format: PcmFormat,
+    pub volume_pct: u8,
+    pub prepared: bool,
+    pub frames_written: u64,
+    pub bytes_written: u64,
+    ring: VecDeque<u8>,
+}
+
+impl AudioDeviceState {
+    /// Maximum buffered PCM bytes (64 KiB, ~370 ms at 44.1 kHz S16_LE stereo).
+    pub const MAX_RING_BYTES: usize = 64 * 1024;
+    pub const FRAG_SIZE: usize = 4096;
+
+    pub const fn new() -> Self {
+        Self {
+            backend: AudioBackendKind::SoftwareNull,
+            sample_rate: 44_100,
+            channels: 2,
+            format: PcmFormat::S16Le,
+            volume_pct: 80,
+            prepared: true,
+            frames_written: 0,
+            bytes_written: 0,
+            ring: VecDeque::new(),
+        }
+    }
+
+    pub const fn frame_bytes(&self) -> usize {
+        self.format.bytes_per_sample() * (self.channels as usize)
+    }
+
+    pub fn set_rate(&mut self, rate: u32) -> Result<u32, ()> {
+        if !(8_000..=192_000).contains(&rate) {
+            return Err(());
+        }
+        self.sample_rate = rate;
+        Ok(rate)
+    }
+
+    pub fn set_channels(&mut self, channels: u32) -> Result<u32, ()> {
+        if !(1..=2).contains(&channels) {
+            return Err(());
+        }
+        self.channels = channels;
+        Ok(channels)
+    }
+
+    pub fn set_format(&mut self, fmt: PcmFormat) {
+        self.format = fmt;
+    }
+
+    /// Write raw PCM audio bytes into the playback ring (evicting oldest samples if full
+    /// so non-blocking writers make forward progress cleanly when no hardware IRQ drains).
+    pub fn write_pcm(&mut self, data: &[u8]) -> usize {
+        if data.is_empty() {
+            return 0;
+        }
+        let max_cap = Self::MAX_RING_BYTES;
+        let to_store = if data.len() > max_cap {
+            &data[data.len() - max_cap..]
+        } else {
+            data
+        };
+        let overflow = self.ring.len().saturating_add(to_store.len()).saturating_sub(max_cap);
+        for _ in 0..overflow {
+            let _ = self.ring.pop_front();
+        }
+        if self.ring.try_reserve(to_store.len()).is_ok() {
+            self.ring.extend(to_store.iter().copied());
+        }
+        self.bytes_written = self.bytes_written.saturating_add(data.len() as u64);
+        let fb = self.frame_bytes().max(1);
+        self.frames_written = self.frames_written.saturating_add((data.len() / fb) as u64);
+        data.len()
+    }
+
+    /// Drain/clear buffered samples (`SNDCTL_DSP_RESET` / `SNDRV_PCM_IOCTL_DROP`).
+    pub fn reset(&mut self) {
+        self.ring.clear();
+        self.prepared = true;
+    }
+
+    /// Available space in bytes for OSS `SNDCTL_DSP_GETOSPACE`.
+    pub fn free_bytes(&self) -> usize {
+        Self::MAX_RING_BYTES.saturating_sub(self.ring.len())
+    }
+
+    /// Currently buffered PCM bytes (useful for diagnostics & tests).
+    pub fn buffered_bytes(&self) -> usize {
+        self.ring.len()
+    }
+}
+
+impl Default for AudioDeviceState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Global audio device state backing `/dev/dsp` and `/dev/snd/*`.
+pub static GLOBAL_AUDIO: Mutex<AudioDeviceState> = Mutex::new(AudioDeviceState::new());
+
+static AUDIO_DRIVER_IDS: [crate::bus::DriverIdTable; 3] = [
+    crate::bus::DriverIdTable {
+        bus: crate::bus::BusType::Pci,
+        vendor_id: VIRTIO_SND_PCI_VENDOR,
+        product_id: VIRTIO_SND_PCI_DEVICE,
+        class_code: 0,
+    },
+    crate::bus::DriverIdTable {
+        bus: crate::bus::BusType::Pci,
+        vendor_id: AC97_PCI_VENDOR,
+        product_id: AC97_PCI_DEVICE,
+        class_code: 0,
+    },
+    crate::bus::DriverIdTable {
+        bus: crate::bus::BusType::Pci,
+        vendor_id: crate::bus::DriverIdTable::ANY_ID,
+        product_id: crate::bus::DriverIdTable::ANY_ID,
+        class_code: PCI_CLASS_HDA,
+    },
+];
+
+/// Perform basic AC97 cold-reset & master/PCM unmute when I/O BARs are active.
+#[cfg(target_os = "none")]
+unsafe fn init_ac97_hardware(nam_iobase: u16, nabm_iobase: u16) {
+    use x86_64::instructions::port::Port;
+    if nam_iobase == 0 || nabm_iobase == 0 {
+        return;
+    }
+    // Global Control register (NABM + 0x2C): bit 1 = Cold Reset (deassert reset).
+    let mut glob_cnt = Port::<u32>::new(nabm_iobase.wrapping_add(0x2C));
+    let cur = glob_cnt.read();
+    glob_cnt.write(cur | 0x02);
+    // NAM Reset register (NAM + 0x00)
+    Port::<u16>::new(nam_iobase).write(0x0001);
+    // Unmute Master Volume (NAM + 0x02) and PCM Out Volume (NAM + 0x18): 0 dB attenuation.
+    Port::<u16>::new(nam_iobase.wrapping_add(0x02)).write(0x0000);
+    Port::<u16>::new(nam_iobase.wrapping_add(0x18)).write(0x0808);
+}
+
+/// Probe PCI for VirtIO-sound, Intel AC97, or Intel HDA controllers and initialize `GLOBAL_AUDIO`.
+pub fn init_audio_subsystem() -> AudioBackendKind {
+    let found = crate::bus::pci_scan_matching(|d| {
+        (d.vendor_id == VIRTIO_SND_PCI_VENDOR && d.device_id == VIRTIO_SND_PCI_DEVICE)
+            || (d.vendor_id == AC97_PCI_VENDOR && d.device_id == AC97_PCI_DEVICE)
+            || d.class_code == PCI_CLASS_HDA
+    });
+
+    let backend = if let Some(dev) = found.first() {
+        if dev.vendor_id == VIRTIO_SND_PCI_VENDOR && dev.device_id == VIRTIO_SND_PCI_DEVICE {
+            AudioBackendKind::VirtioSound {
+                bus: dev.bus,
+                device: dev.device,
+                function: dev.function,
+            }
+        } else if dev.vendor_id == AC97_PCI_VENDOR && dev.device_id == AC97_PCI_DEVICE {
+            let nam = (dev.bar0 & !0x3) as u16;
+            let nabm = (dev.bar1 & !0x3) as u16;
+            #[cfg(target_os = "none")]
+            unsafe {
+                init_ac97_hardware(nam, nabm);
+            }
+            AudioBackendKind::IntelAc97 {
+                bus: dev.bus,
+                device: dev.device,
+                function: dev.function,
+                nam_iobase: nam,
+                nabm_iobase: nabm,
+            }
+        } else {
+            AudioBackendKind::IntelHda {
+                bus: dev.bus,
+                device: dev.device,
+                function: dev.function,
+            }
+        }
+    } else {
+        AudioBackendKind::SoftwareNull
+    };
+
+    GLOBAL_AUDIO.lock().backend = backend;
+
+    let mut bus = crate::bus::GLOBAL_BUS_REGISTRY.lock();
+    bus.register_driver(crate::bus::DriverDescriptor {
+        name: backend.driver_name(),
+        id_table: &AUDIO_DRIVER_IDS,
+    });
+    if let Some(dev) = found.first() {
+        let devpath = format!(
+            "/devices/pci0000:{:02x}/{:02x}:{:02x}.{}",
+            dev.bus, dev.bus, dev.device, dev.function
+        );
+        bus.register_device(
+            crate::bus::BusType::Pci,
+            dev.vendor_id,
+            dev.device_id,
+            dev.class_code,
+            &devpath,
+        );
+    }
+
+    backend
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_pcm_ring_format_negotiation_and_reset() {
+        let mut dev = AudioDeviceState::new();
+        assert_eq!(dev.set_rate(48_000), Ok(48_000));
+        assert!(dev.set_rate(100).is_err());
+        assert_eq!(dev.set_channels(2), Ok(2));
+        assert!(dev.set_channels(9).is_err());
+        dev.set_format(PcmFormat::S16Le);
+        assert_eq!(dev.frame_bytes(), 4);
+
+        let samples = [0x12u8; 4096];
+        assert_eq!(dev.write_pcm(&samples), 4096);
+        assert_eq!(dev.frames_written, 1024);
+        assert_eq!(dev.buffered_bytes(), 4096);
+        assert_eq!(dev.free_bytes(), AudioDeviceState::MAX_RING_BYTES - 4096);
+
+        dev.reset();
+        assert_eq!(dev.buffered_bytes(), 0);
+    }
+}

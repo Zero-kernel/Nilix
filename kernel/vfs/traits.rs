@@ -356,6 +356,12 @@ pub trait Inode: Send + Sync {
         false
     }
 
+    /// Returns `true` iff this non-regular inode (e.g. `/dev/fb0`, `/dev/dri/card0`)
+    /// supports page-backed `mmap(2)` through `read_at`/`write_at`.
+    fn is_mmap_capable(&self) -> bool {
+        false
+    }
+
     /// Lightweight DAC metadata (`perm`, `uid`, `gid`) for path traversal.
     #[inline]
     fn dac_meta(&self) -> Result<DacMeta, FsError> {
@@ -3742,7 +3748,9 @@ impl FileOps for FileHandle {
             return Err(SyscallError::ENODEV);
         }
         let inode_stat = self.inode.stat().map_err(SyscallError::from)?;
-        if inode_stat.mode.file_type != crate::types::FileType::Regular {
+        if inode_stat.mode.file_type != crate::types::FileType::Regular
+            && !self.inode.is_mmap_capable()
+        {
             return Err(SyscallError::ENODEV);
         }
         let flags = self.flags();

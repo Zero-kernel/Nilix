@@ -780,6 +780,10 @@ impl Vfs {
         self.mount_in_namespace(&ns, "/dev/pts", devpts.clone())
             .expect("boot: devpts mount failed");
         *self.devpts.write() = Some(devpts);
+        let shm_fs = RamFs::try_new_with_root_attrs(0o1777, 0, 0)
+            .expect("boot: /dev/shm tmpfs allocation failed");
+        self.mount_in_namespace(&ns, "/dev/shm", shm_fs)
+            .expect("boot: /dev/shm mount failed");
         self.mount_in_namespace(
             &ns,
             "/proc",
@@ -1752,6 +1756,12 @@ impl Vfs {
                 let page_size = crate::hugetlbfs::parse_hugetlbfs_pagesize(non_empty_data)
                     .map_err(crate::manager::fs_error_to_syscall)?;
                 crate::hugetlbfs::HugeTlbFs::try_new(page_size)
+                    .map_err(crate::manager::fs_error_to_syscall)?
+            }
+            "virtiofs" => {
+                let tag = source.unwrap_or("virtiofs0");
+                let tag = if tag.is_empty() { "virtiofs0" } else { tag };
+                crate::virtiofs::VirtioFs::try_new(tag)
                     .map_err(crate::manager::fs_error_to_syscall)?
             }
             "sysfs" => {
@@ -9296,7 +9306,7 @@ impl Vfs {
                                         "hugetlbfs" => 0x9584_58f6,
                                         "ext2" | "ext4" => 0xef53,
                                         "vfat" | "fat32" | "msdos" => 0x4d44,
-                                        "fuse" | "fuseblk" => 0x6573_5546,
+                                        "fuse" | "fuseblk" | "virtiofs" => 0x6573_5546,
                                         "proc" | "procfs" => 0x9fa0,
                                         "overlay" => 0x794c_7630,
                                         "sysfs" => 0x6265_6572,

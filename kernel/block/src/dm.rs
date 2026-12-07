@@ -14,10 +14,12 @@
 //! sector mapping, sector-size compatibility, no target overflow) and cross-target
 //! I/O requests are split cleanly at segment boundaries.
 
+use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use mm::{AdmittedVec, HeapClass};
+use spin::Mutex;
 
 use crate::{Bio, BioOp, BlockDevice, BlockError, DurabilityGuarantee, DEFAULT_SECTOR_SIZE};
 
@@ -431,6 +433,175 @@ impl BlockDevice for DmDevice {
         Ok(())
     }
 }
+
+/// Metadata snapshot for one device-mapper slot in [`GLOBAL_DM_REGISTRY`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DmSlotInfo {
+    pub name: String,
+    pub dev_name: String,
+    pub minor: u32,
+    pub active_targets: u32,
+    pub suspended: bool,
+    pub read_only: bool,
+}
+
+struct DmSlot {
+    name: String,
+    dev_name: String,
+    minor: u32,
+    device: Option<Arc<DmDevice>>,
+    suspended: bool,
+}
+
+/// Global `/dev/mapper/control` registry managing up to 32 virtual DM devices.
+pub struct DmControlRegistry {
+    next_minor: u32,
+    slots: Vec<DmSlot>,
+}
+
+impl DmControlRegistry {
+    pub const MAX_DEVICES: usize = 32;
+
+    pub const fn new() -> Self {
+        Self {
+            next_minor: 0,
+            slots: Vec::new(),
+        }
+    }
+
+    pub fn create(&mut self, name: &str) -> Result<DmSlotInfo, BlockError> {
+        if name.is_empty() || name.len() > 127 || self.slots.len() >= Self::MAX_DEVICES {
+            return Err(BlockError::Invalid);
+        }
+        if self.slots.iter().any(|s| s.name == name) {
+            return Err(BlockError::Busy);
+        }
+        let minor = self.next_minor;
+        self.next_minor = self.next_minor.saturating_add(1);
+        let dev_name = format!("dm-{}", minor);
+        let mut owned_name = String::new();
+        owned_name
+            .try_reserve_exact(name.len())
+            .map_err(|_| BlockError::NoMem)?;
+        owned_name.push_str(name);
+        let info = DmSlotInfo {
+            name: owned_name.clone(),
+            dev_name: dev_name.clone(),
+            minor,
+            active_targets: 0,
+            suspended: false,
+            read_only: false,
+        };
+        self.slots.push(DmSlot {
+            name: owned_name,
+            dev_name,
+            minor,
+            device: None,
+            suspended: false,
+        });
+        Ok(info)
+    }
+
+    pub fn load_table(
+        &mut self,
+        name: &str,
+        sector_size: u32,
+        read_only: bool,
+        entries: Vec<DmTableEntry>,
+    ) -> Result<(DmSlotInfo, Arc<DmDevice>), BlockError> {
+        let slot = self
+            .slots
+            .iter_mut()
+            .find(|s| s.name == name)
+            .ok_or(BlockError::NotFound)?;
+        let target_count = entries.len() as u32;
+        let dev = DmDevice::try_new(&slot.dev_name, sector_size, read_only, entries)?;
+        slot.device = Some(Arc::clone(&dev));
+        let info = DmSlotInfo {
+            name: slot.name.clone(),
+            dev_name: slot.dev_name.clone(),
+            minor: slot.minor,
+            active_targets: target_count,
+            suspended: slot.suspended,
+            read_only: dev.is_read_only(),
+        };
+        Ok((info, dev))
+    }
+
+    pub fn set_suspended(&mut self, name: &str, suspended: bool) -> Result<DmSlotInfo, BlockError> {
+        let slot = self
+            .slots
+            .iter_mut()
+            .find(|s| s.name == name)
+            .ok_or(BlockError::NotFound)?;
+        slot.suspended = suspended;
+        Ok(DmSlotInfo {
+            name: slot.name.clone(),
+            dev_name: slot.dev_name.clone(),
+            minor: slot.minor,
+            active_targets: slot.device.as_ref().map(|d| d.table.len() as u32).unwrap_or(0),
+            suspended: slot.suspended,
+            read_only: slot.device.as_ref().is_some_and(|d| d.is_read_only()),
+        })
+    }
+
+    pub fn status(&self, name: &str) -> Result<DmSlotInfo, BlockError> {
+        let slot = self
+            .slots
+            .iter()
+            .find(|s| s.name == name)
+            .ok_or(BlockError::NotFound)?;
+        Ok(DmSlotInfo {
+            name: slot.name.clone(),
+            dev_name: slot.dev_name.clone(),
+            minor: slot.minor,
+            active_targets: slot.device.as_ref().map(|d| d.table.len() as u32).unwrap_or(0),
+            suspended: slot.suspended,
+            read_only: slot.device.as_ref().is_some_and(|d| d.is_read_only()),
+        })
+    }
+
+    pub fn remove(&mut self, name: &str) -> Result<String, BlockError> {
+        let pos = self
+            .slots
+            .iter()
+            .position(|s| s.name == name)
+            .ok_or(BlockError::NotFound)?;
+        let slot = self.slots.remove(pos);
+        Ok(slot.dev_name)
+    }
+
+    pub fn remove_all(&mut self) -> Vec<String> {
+        let mut removed = Vec::new();
+        for slot in self.slots.drain(..) {
+            removed.push(slot.dev_name);
+        }
+        removed
+    }
+
+    pub fn list(&self) -> Vec<DmSlotInfo> {
+        self.slots
+            .iter()
+            .map(|slot| DmSlotInfo {
+                name: slot.name.clone(),
+                dev_name: slot.dev_name.clone(),
+                minor: slot.minor,
+                active_targets: slot.device.as_ref().map(|d| d.table.len() as u32).unwrap_or(0),
+                suspended: slot.suspended,
+                read_only: slot.device.as_ref().is_some_and(|d| d.is_read_only()),
+            })
+            .collect()
+    }
+}
+
+impl Default for DmControlRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Global device-mapper control registry backing `/dev/mapper/control`.
+pub static GLOBAL_DM_REGISTRY: Mutex<DmControlRegistry> = Mutex::new(DmControlRegistry::new());
 
 #[cfg(test)]
 mod tests {

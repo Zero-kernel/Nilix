@@ -7,8 +7,10 @@
 //!   `FUSE_READ`, `FUSE_WRITE`, `FUSE_RELEASE`, `FUSE_INIT`, `FUSE_READDIR`).
 //! - `VirtioFsSession` request-ID multiplexer tracking in-flight FUSE requests.
 
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use spin::Mutex;
 
 /// VirtIO-FS PCI vendor/device IDs.
 pub const VIRTIO_FS_PCI_VENDOR: u16 = 0x1AF4;
@@ -211,6 +213,70 @@ impl VirtioFsSession {
     pub fn in_flight_count(&self) -> usize {
         self.in_flight.len()
     }
+}
+
+// ============================================================================
+// PCI Discovery & Global VirtIO-FS Device Registry
+// ============================================================================
+
+/// Discovered VirtIO-FS PCI device summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VirtioFsDeviceInfo {
+    pub bus: u8,
+    pub device: u8,
+    pub function: u8,
+    pub tag: String,
+    pub num_request_queues: u32,
+}
+
+static VIRTIO_FS_DEVICES: Mutex<Vec<VirtioFsDeviceInfo>> = Mutex::new(Vec::new());
+
+static VIRTIO_FS_DRIVER_IDS: [crate::bus::DriverIdTable; 1] = [crate::bus::DriverIdTable {
+    bus: crate::bus::BusType::Pci,
+    vendor_id: VIRTIO_FS_PCI_VENDOR,
+    product_id: VIRTIO_FS_PCI_DEVICE,
+    class_code: 0,
+}];
+
+/// Probe PCI for VirtIO-FS (`0x1AF4:0x105A`) devices and register them in `GLOBAL_BUS_REGISTRY`.
+pub fn init_virtio_fs_subsystem() -> usize {
+    let found = crate::bus::pci_scan_matching(|d| {
+        d.vendor_id == VIRTIO_FS_PCI_VENDOR && d.device_id == VIRTIO_FS_PCI_DEVICE
+    });
+    let mut bus = crate::bus::GLOBAL_BUS_REGISTRY.lock();
+    bus.register_driver(crate::bus::DriverDescriptor {
+        name: "virtiofs",
+        id_table: &VIRTIO_FS_DRIVER_IDS,
+    });
+    let mut list = VIRTIO_FS_DEVICES.lock();
+    list.clear();
+    for (idx, dev) in found.iter().enumerate() {
+        let tag = format!("virtiofs{}", idx);
+        list.push(VirtioFsDeviceInfo {
+            bus: dev.bus,
+            device: dev.device,
+            function: dev.function,
+            tag,
+            num_request_queues: 1,
+        });
+        let devpath = format!(
+            "/devices/pci0000:{:02x}/{:02x}:{:02x}.{}",
+            dev.bus, dev.bus, dev.device, dev.function
+        );
+        bus.register_device(
+            crate::bus::BusType::Pci,
+            dev.vendor_id,
+            dev.device_id,
+            dev.class_code,
+            &devpath,
+        );
+    }
+    list.len()
+}
+
+/// Snapshot discovered VirtIO-FS PCI devices.
+pub fn virtio_fs_devices() -> Vec<VirtioFsDeviceInfo> {
+    VIRTIO_FS_DEVICES.lock().clone()
 }
 
 #[cfg(test)]

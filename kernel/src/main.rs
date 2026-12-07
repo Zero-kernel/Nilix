@@ -792,6 +792,19 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
             klog_always!("      ! Partial CPU protection (some features unavailable)");
         }
 
+        // Probe Intel CET (Shadow Stack + IBT) and activate CR4.CET when supported.
+        #[cfg(target_os = "none")]
+        {
+            let cet_caps = arch::cet::enable_cet_if_supported();
+            klog_always!(
+                "        - CET/Retpoline: ss={}, ibt={}, cr4_cet={}, retpoline={}",
+                cet_caps.shadow_stack,
+                cet_caps.ibt,
+                cet_caps.cr4_cet_enabled,
+                cet_caps.retpoline_active
+            );
+        }
+
         // V-4 fix: No longer need to update SMAP status cache.
         // clac_if_smap() now reads CR4 directly for SMP safety.
     }
@@ -1228,9 +1241,44 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
             }
         }
     }
-    // Parse ACPI FADT + DSDT \_S5 AFTER HPET/MADT/DMAR/MCFG so critical boot
+    // Parse ACPI FADT + DSDT \_S5/_S3 AFTER HPET/MADT/DMAR/MCFG so critical boot
     // tables always get first claim on the firmware arena, then wire sys_reboot(2).
     let _ = arch::acpi::init();
+    // Parse ACPI SRAT/SLIT NUMA topology if present and install into mm::numa.
+    if let Some(srat_bytes) = arch::smp::find_acpi_table(b"SRAT") {
+        if let Ok(mut numa_topo) = mm::numa::parse_acpi_srat(srat_bytes) {
+            if let Some(slit_bytes) = arch::smp::find_acpi_table(b"SLIT") {
+                let _ = mm::numa::parse_acpi_slit_into(slit_bytes, &mut numa_topo);
+            }
+            mm::numa::install_numa_topology(numa_topo);
+            let node_count = mm::numa::online_node_count();
+            klog_always!(
+                "      ✓ NUMA topology installed from ACPI SRAT/SLIT ({} node(s))",
+                node_count
+            );
+        }
+    }
+    // Wire unified bus uevent forwarder -> NETLINK_KOBJECT_UEVENT and built-in platform devices.
+    drivers::bus::register_uevent_forwarder(kernel_core::netlink::broadcast_raw_uevent);
+    drivers::bus::register_platform_devices();
+    // Wire arch::power / arch::hotplug / arch::cet hooks into kernel_core for sysfs.
+    kernel_core::register_platform_sysfs_hooks(kernel_core::PlatformSysfsHooks {
+        get_pstate_governor: arch::power::pstate_governor_name,
+        set_pstate_governor: arch::power::set_pstate_governor_name,
+        current_freq_khz: arch::power::current_freq_khz,
+        s3_supported: || arch::power::s3_sleep_types().is_some(),
+        cpu_is_online: arch::hotplug::is_cpu_online,
+        cpu_up: |cpu| arch::hotplug::cpu_up(cpu).map_err(|_| ()),
+        cpu_down: |cpu| arch::hotplug::cpu_down(cpu).map_err(|_| ()),
+        cet_summary: || {
+            let c = arch::cet::probe_cet_capabilities();
+            (c.shadow_stack, c.ibt, c.cr4_cet_enabled)
+        },
+    });
+    // Wire hardware watchdog timer tick (1 ms per 1 kHz tick).
+    let _ = kernel_core::register_timer_callback(|| {
+        let _ = drivers::bus::watchdog_timer_tick_ms(1);
+    });
     kernel_core::syscall::register_power_control_hooks(kernel_core::syscall::PowerControlHooks {
         reboot: arch::reboot,
         power_off: arch::shutdown,
@@ -1395,6 +1443,50 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     if let Some(probed) = block::probe_ahci_devices(iommu_required) {
         publish_block_device(probed, &mut mnt_mounted);
     }
+
+    // Initialize graphics DRM/KMS & VirtIO-GPU subsystem (`/dev/fb0`, `/dev/dri/card0`).
+    let drm_report = drivers::drm_virtio_gpu::init_drm_subsystem();
+    if let Some((b, d, f)) = drm_report.pci_bdf {
+        klog_always!(
+            "      ✓ DRM/VirtIO-GPU probed @ {:02x}:{:02x}.{} ({}x{}, /dev/dri/card0)",
+            b,
+            d,
+            f,
+            drm_report.width,
+            drm_report.height
+        );
+    } else {
+        klog_always!(
+            "      ✓ DRM/KMS ready via GOP scanout ({}x{}, /dev/fb0 & /dev/dri/card0)",
+            drm_report.width,
+            drm_report.height
+        );
+    }
+
+    // Initialize PS/2 mouse (IRQ12 -> /dev/input/event1 & /dev/input/mice) and USB xHCI.
+    drivers::keyboard::init_ps2_mouse();
+    let xhci_count = drivers::usb_xhci::init_xhci_subsystem();
+    klog_always!(
+        "      ✓ Input/USB ready: PS/2 mouse (/dev/input/event1, /dev/input/mice), {} xHCI controller(s)",
+        xhci_count
+    );
+
+    // Initialize kernel audio subsystem (VirtIO-sound / Intel AC97 / HDA -> /dev/dsp & /dev/snd/*).
+    let audio_backend = drivers::audio::init_audio_subsystem();
+    klog_always!(
+        "      ✓ Audio ready: {} (/dev/dsp, /dev/snd/controlC0, /dev/snd/pcmC0D0p)",
+        audio_backend.driver_name()
+    );
+
+    // Initialize VirtIO-vsock (`AF_VSOCK` / `/dev/vsock`) and VirtIO-FS (`mount -t virtiofs`).
+    let (vsock_pci, vsock_cid) = drivers::virtio_vsock::init_vsock_subsystem();
+    let vfs_pci_cnt = drivers::virtio_fs::init_virtio_fs_subsystem();
+    klog_always!(
+        "      ✓ VirtIO-vsock (cid={}, pci={}) & VirtIO-FS ({} PCI device(s)) ready",
+        vsock_cid,
+        vsock_pci,
+        vfs_pci_cnt
+    );
 
     klog_always!("[7.6/8] Initializing audit subsystem...");
     // G.fin.1: Audit ring capacity is derived from the boot-time PolicySurface.
@@ -1589,6 +1681,8 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                 },
             );
             klog_always!("      ✓ Livepatch audit callback registered (P1-4)");
+            audit::durable_sink::enable_default_durable_sink();
+            klog_always!("      ✓ Durable audit sink pipeline enabled (256 KiB rotating ring)");
         }
         Err(e) => {
             // D-1: Secure requires audit; Balanced/Performance degrade explicitly.

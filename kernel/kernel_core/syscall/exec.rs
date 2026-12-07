@@ -645,6 +645,16 @@ pub(super) fn exec_from_bytes(
         if let Err(err) = lsm::hook_task_exec(&exec_ctx, bin_hash) {
             return Err(lsm_error_to_syscall(err));
         }
+        // IMA/EVM measurement & appraisal hook (fast-path zero-overhead when Disabled).
+        if lsm::ima_mode() != lsm::ImaMode::Disabled {
+            let mut sample = [0u8; 4096];
+            let sample_len = elf_data.len().min(sample.len());
+            if elf_data.read_at(0, &mut sample[..sample_len]).is_ok()
+                && lsm::ima_measure_and_appraise(bin_hash, &sample[..sample_len], None).is_err()
+            {
+                return Err(SyscallError::EACCES);
+            }
+        }
     }
 
     // (gap g1, Codex Fix): build the comm-style process name HERE — BEFORE

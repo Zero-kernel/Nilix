@@ -9,7 +9,9 @@
 //! - USB HID Boot Keyboard (8-byte) and Boot Mouse (3/4-byte) report decoders.
 //! - USB Mass Storage Bulk-Only Transport (`CBW` 31-byte command / `CSW` 13-byte status).
 
+use alloc::format;
 use alloc::vec::Vec;
+use spin::Mutex;
 
 /// PCI class/subclass/prog-if for xHCI USB 3.x host controllers.
 pub const PCI_CLASS_XHCI: u32 = 0x0C0330;
@@ -296,6 +298,121 @@ pub fn decode_msc_csw(raw: &[u8]) -> Option<MscCsw> {
         data_residue: u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),
         status: raw[12],
     })
+}
+
+// ============================================================================
+// PCI xHCI Discovery, Controller Registry & HID Input Bridge
+// ============================================================================
+
+/// Discovered USB 3.x xHCI PCI host controller metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XhciControllerInfo {
+    pub bus: u8,
+    pub device: u8,
+    pub function: u8,
+    pub vendor_id: u16,
+    pub device_id: u16,
+    pub mmio_base: u64,
+    pub irq_line: u8,
+}
+
+static XHCI_CONTROLLERS: Mutex<Vec<XhciControllerInfo>> = Mutex::new(Vec::new());
+
+static XHCI_DRIVER_IDS: [crate::bus::DriverIdTable; 1] = [crate::bus::DriverIdTable {
+    bus: crate::bus::BusType::Pci,
+    vendor_id: crate::bus::DriverIdTable::ANY_ID,
+    product_id: crate::bus::DriverIdTable::ANY_ID,
+    class_code: PCI_CLASS_XHCI,
+}];
+
+/// Probe PCI for xHCI USB 3.x controllers (`class 0x0C0330`), record them in
+/// `XHCI_CONTROLLERS`, and register them with `drivers::bus::GLOBAL_BUS_REGISTRY`.
+pub fn init_xhci_subsystem() -> usize {
+    let found = crate::bus::pci_scan_matching(|d| d.class_code == PCI_CLASS_XHCI);
+    let mut bus = crate::bus::GLOBAL_BUS_REGISTRY.lock();
+    bus.register_driver(crate::bus::DriverDescriptor {
+        name: "xhci_hcd",
+        id_table: &XHCI_DRIVER_IDS,
+    });
+    let mut list = XHCI_CONTROLLERS.lock();
+    list.clear();
+    for dev in &found {
+        let bar_lo = (dev.bar0 & !0xFu32) as u64;
+        let is_64 = (dev.bar0 & 0x06) == 0x04;
+        let mmio_base = if is_64 {
+            bar_lo | ((dev.bar1 as u64) << 32)
+        } else {
+            bar_lo
+        };
+        list.push(XhciControllerInfo {
+            bus: dev.bus,
+            device: dev.device,
+            function: dev.function,
+            vendor_id: dev.vendor_id,
+            device_id: dev.device_id,
+            mmio_base,
+            irq_line: dev.irq_line,
+        });
+        let devpath = format!(
+            "/devices/pci0000:{:02x}/{:02x}:{:02x}.{}",
+            dev.bus, dev.bus, dev.device, dev.function
+        );
+        bus.register_device(
+            crate::bus::BusType::Pci,
+            dev.vendor_id,
+            dev.device_id,
+            dev.class_code,
+            &devpath,
+        );
+    }
+    list.len()
+}
+
+/// Snapshot discovered xHCI host controllers.
+pub fn xhci_controllers() -> Vec<XhciControllerInfo> {
+    XHCI_CONTROLLERS.lock().clone()
+}
+
+/// Translate a USB HID Boot Keyboard usage code + modifier mask to ASCII and
+/// push into the unified console keyboard ring.
+pub fn dispatch_hid_keyboard_report(report: &[u8]) -> Option<HidKeyboardReport> {
+    let parsed = decode_hid_boot_keyboard(report)?;
+    if parsed.rollover_error {
+        return Some(parsed);
+    }
+    let shift = (parsed.modifiers & 0x22) != 0;
+    for &usage in &parsed.keycodes {
+        let ch = match usage {
+            0x04..=0x1D => {
+                let base = if shift { b'A' } else { b'a' };
+                Some(base + (usage - 0x04))
+            }
+            0x1E..=0x26 => Some(b'1' + (usage - 0x1E)),
+            0x27 => Some(b'0'),
+            0x28 => Some(b'\n'),
+            0x29 => Some(0x1B),
+            0x2A => Some(0x08),
+            0x2B => Some(b'\t'),
+            0x2C => Some(b' '),
+            _ => None,
+        };
+        if let Some(c) = ch {
+            let _ = crate::keyboard::push_char(c);
+        }
+    }
+    Some(parsed)
+}
+
+/// Decode a USB HID Boot Mouse report and forward into the unified pointer ring.
+pub fn dispatch_hid_mouse_report(report: &[u8]) -> Option<HidMouseReport> {
+    let parsed = decode_hid_boot_mouse(report)?;
+    crate::keyboard::push_mouse_packet(crate::keyboard::MousePacket {
+        buttons: parsed.buttons & 0x07,
+        dx: parsed.dx,
+        dy: parsed.dy,
+        wheel: parsed.wheel,
+    });
+    Some(parsed)
 }
 
 #[cfg(test)]

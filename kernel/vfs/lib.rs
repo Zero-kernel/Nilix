@@ -86,6 +86,7 @@ mod allocation_probe;
 pub mod bpffs;
 pub mod cgroupfs;
 mod context;
+pub mod dev_ioctls;
 pub mod devfs;
 pub mod devpts;
 pub mod ext2;
@@ -110,6 +111,7 @@ mod topology;
 pub mod tracefs;
 pub mod traits;
 pub mod types;
+pub mod virtiofs;
 pub mod xattr;
 
 // Re-exports for convenience

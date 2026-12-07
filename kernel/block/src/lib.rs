@@ -973,6 +973,96 @@ pub fn get_device(name: &str) -> Option<Arc<dyn BlockDevice>> {
     BLOCK_REGISTRY.get_by_name(name)
 }
 
+// ============================================================================
+// Per-Device Block I/O Scheduler Selection (`mq-deadline` / `none`)
+// ============================================================================
+
+/// Active block I/O scheduler algorithm for a registered block device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockSchedulerKind {
+    MqDeadline,
+    None,
+}
+
+impl BlockSchedulerKind {
+    pub const fn as_sysfs_str(self) -> &'static str {
+        match self {
+            Self::MqDeadline => "[mq-deadline] none\n",
+            Self::None => "mq-deadline [none]\n",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "mq-deadline" => Some(Self::MqDeadline),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
+}
+
+struct DeviceQueuePolicy {
+    name: String,
+    scheduler: BlockSchedulerKind,
+    config: mq_deadline::MqDeadlineConfig,
+    nr_requests: u32,
+}
+
+static BLOCK_QUEUE_POLICIES: Mutex<Vec<DeviceQueuePolicy>> = Mutex::new(Vec::new());
+
+/// Query the active `/sys/block/<dev>/queue/scheduler` string for `name`.
+pub fn get_device_scheduler_sysfs(name: &str) -> &'static str {
+    let policies = BLOCK_QUEUE_POLICIES.lock();
+    policies
+        .iter()
+        .find(|p| p.name == name)
+        .map(|p| p.scheduler.as_sysfs_str())
+        .unwrap_or(BlockSchedulerKind::MqDeadline.as_sysfs_str())
+}
+
+/// Select the block I/O scheduler (`"mq-deadline"` or `"none"`) for `name`.
+pub fn set_device_scheduler(name: &str, sched_str: &str) -> Result<BlockSchedulerKind, BlockError> {
+    if get_device(name).is_none() {
+        return Err(BlockError::NotFound);
+    }
+    let kind = BlockSchedulerKind::parse(sched_str).ok_or(BlockError::Invalid)?;
+    let mut policies = BLOCK_QUEUE_POLICIES.lock();
+    if let Some(p) = policies.iter_mut().find(|p| p.name == name) {
+        p.scheduler = kind;
+        return Ok(kind);
+    }
+    let mut owned = String::new();
+    owned.try_reserve_exact(name.len()).map_err(|_| BlockError::NoMem)?;
+    owned.push_str(name);
+    policies.push(DeviceQueuePolicy {
+        name: owned,
+        scheduler: kind,
+        config: mq_deadline::MqDeadlineConfig::default(),
+        nr_requests: 128,
+    });
+    Ok(kind)
+}
+
+/// Query `/sys/block/<dev>/queue/nr_requests` for `name`.
+pub fn get_device_nr_requests(name: &str) -> u32 {
+    let policies = BLOCK_QUEUE_POLICIES.lock();
+    policies
+        .iter()
+        .find(|p| p.name == name)
+        .map(|p| p.nr_requests)
+        .unwrap_or(128)
+}
+
+/// Query active `mq-deadline` configuration for `name`.
+pub fn get_device_mq_deadline_config(name: &str) -> mq_deadline::MqDeadlineConfig {
+    let policies = BLOCK_QUEUE_POLICIES.lock();
+    policies
+        .iter()
+        .find(|p| p.name == name)
+        .map(|p| p.config)
+        .unwrap_or_default()
+}
+
 /// Get a block device by minor number.
 pub fn get_device_by_minor(minor: u32) -> Option<Arc<dyn BlockDevice>> {
     BLOCK_REGISTRY.get_by_minor(minor)

@@ -2,6 +2,7 @@
 #![feature(abi_x86_interrupt)]
 extern crate alloc;
 
+pub mod audio;
 pub mod bus;
 pub mod drm_virtio_gpu;
 pub mod framebuffer;

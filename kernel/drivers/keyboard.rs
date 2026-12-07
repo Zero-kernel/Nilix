@@ -531,6 +531,199 @@ pub fn try_pop_char() -> Option<u8> {
     read_char()
 }
 
+// ============================================================================
+// PS/2 Auxiliary Mouse Driver (i8042 IRQ12) & Unified Pointer Ring
+// ============================================================================
+
+/// Decoded relative mouse motion/button packet shared by PS/2 and USB HID mice.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MousePacket {
+    /// Bit 0 = left, bit 1 = right, bit 2 = middle.
+    pub buttons: u8,
+    pub dx: i8,
+    pub dy: i8,
+    pub wheel: i8,
+}
+
+const MOUSE_RING_SIZE: usize = 256;
+
+struct MouseRing {
+    buf: [MousePacket; MOUSE_RING_SIZE],
+    read_pos: usize,
+    write_pos: usize,
+    count: usize,
+    // 3-byte PS/2 packet assembly state
+    phase: u8,
+    raw: [u8; 3],
+}
+
+impl MouseRing {
+    const fn new() -> Self {
+        Self {
+            buf: [MousePacket {
+                buttons: 0,
+                dx: 0,
+                dy: 0,
+                wheel: 0,
+            }; MOUSE_RING_SIZE],
+            read_pos: 0,
+            write_pos: 0,
+            count: 0,
+            phase: 0,
+            raw: [0; 3],
+        }
+    }
+
+    fn push(&mut self, pkt: MousePacket) {
+        if self.count >= MOUSE_RING_SIZE {
+            // Drop oldest to keep pointer responsive.
+            self.read_pos = (self.read_pos + 1) % MOUSE_RING_SIZE;
+            self.count -= 1;
+        }
+        self.buf[self.write_pos] = pkt;
+        self.write_pos = (self.write_pos + 1) % MOUSE_RING_SIZE;
+        self.count += 1;
+    }
+
+    fn pop(&mut self) -> Option<MousePacket> {
+        if self.count == 0 {
+            return None;
+        }
+        let pkt = self.buf[self.read_pos];
+        self.read_pos = (self.read_pos + 1) % MOUSE_RING_SIZE;
+        self.count -= 1;
+        Some(pkt)
+    }
+}
+
+static MOUSE_RING: Mutex<MouseRing> = Mutex::new(MouseRing::new());
+
+/// Push a complete mouse packet (from USB HID or injected input) into the pointer ring.
+pub fn push_mouse_packet(pkt: MousePacket) {
+    if let Some(mut ring) = MOUSE_RING.try_lock() {
+        ring.push(pkt);
+    }
+}
+
+/// Feed one raw PS/2 auxiliary byte from IRQ12; returns `Some(MousePacket)` when a 3-byte
+/// packet completes.
+pub fn push_ps2_mouse_byte(byte: u8) -> Option<MousePacket> {
+    let mut ring = MOUSE_RING.try_lock()?;
+    match ring.phase {
+        0 => {
+            // Byte 0 of a valid PS/2 mouse packet always has bit 3 == 1.
+            if (byte & 0x08) == 0 {
+                return None;
+            }
+            ring.raw[0] = byte;
+            ring.phase = 1;
+            None
+        }
+        1 => {
+            ring.raw[1] = byte;
+            ring.phase = 2;
+            None
+        }
+        _ => {
+            ring.raw[2] = byte;
+            ring.phase = 0;
+            let flags = ring.raw[0];
+            // Discard packets with X/Y overflow bits set.
+            if (flags & 0xC0) != 0 {
+                return None;
+            }
+            let buttons = flags & 0x07;
+            let dx = ring.raw[1] as i8;
+            // PS/2 Y-axis is positive-up; invert to standard screen/evdev positive-down.
+            let dy = (ring.raw[2] as i8).saturating_neg();
+            let pkt = MousePacket {
+                buttons,
+                dx,
+                dy,
+                wheel: 0,
+            };
+            ring.push(pkt);
+            Some(pkt)
+        }
+    }
+}
+
+/// Pop one mouse packet (non-blocking).
+pub fn pop_mouse_packet() -> Option<MousePacket> {
+    MOUSE_RING.lock().pop()
+}
+
+/// Returns `true` if at least one mouse packet is queued.
+pub fn has_mouse_input() -> bool {
+    MOUSE_RING.lock().count > 0
+}
+
+/// Initialize the i8042 PS/2 auxiliary mouse port and enable IRQ12 streaming.
+pub fn init_ps2_mouse() {
+    #[cfg(target_os = "none")]
+    {
+        use x86_64::instructions::port::Port;
+        let wait_input_clear = || {
+            for _ in 0..10_000 {
+                let status = unsafe { Port::<u8>::new(0x64).read() };
+                if (status & 0x02) == 0 {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+        };
+        let wait_output_full = || {
+            for _ in 0..10_000 {
+                let status = unsafe { Port::<u8>::new(0x64).read() };
+                if (status & 0x01) != 0 {
+                    return true;
+                }
+                core::hint::spin_loop();
+            }
+            false
+        };
+        let send_aux = |cmd: u8| {
+            wait_input_clear();
+            unsafe {
+                Port::<u8>::new(0x64).write(0xD4);
+            }
+            wait_input_clear();
+            unsafe {
+                Port::<u8>::new(0x60).write(cmd);
+            }
+            if wait_output_full() {
+                let _ = unsafe { Port::<u8>::new(0x60).read() }; // consume ACK (0xFA)
+            }
+        };
+        // 1. Enable auxiliary (PS/2 mouse) device
+        wait_input_clear();
+        unsafe {
+            Port::<u8>::new(0x64).write(0xA8);
+        }
+        // 2. Read Compaq status byte, enable IRQ12 (bit 1) & clear mouse clock disable (bit 5)
+        wait_input_clear();
+        unsafe {
+            Port::<u8>::new(0x64).write(0x20);
+        }
+        if wait_output_full() {
+            let mut status = unsafe { Port::<u8>::new(0x60).read() };
+            status |= 0x02;
+            status &= !0x20;
+            wait_input_clear();
+            unsafe {
+                Port::<u8>::new(0x64).write(0x60);
+            }
+            wait_input_clear();
+            unsafe {
+                Port::<u8>::new(0x60).write(status);
+            }
+        }
+        // 3. Set defaults (0xF6) and enable data reporting (0xF4)
+        send_aux(0xF6);
+        send_aux(0xF4);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -10,6 +10,7 @@ extern crate alloc;
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Mutex;
 
 use crate::AuditEvent;
@@ -293,6 +294,54 @@ impl AuditDurableBackend for MemorySegmentSink {
         *cnt = cnt.saturating_add(1);
         Ok(())
     }
+}
+
+// ============================================================================
+// Global Kernel Durable Audit Sink Pipeline
+// ============================================================================
+
+static DURABLE_SINK_ENABLED: AtomicBool = AtomicBool::new(false);
+static GLOBAL_DURABLE_SINK: Mutex<Option<AuditSinkPipeline<MemorySegmentSink>>> = Mutex::new(None);
+
+/// Enable the global durable audit sink pipeline backed by a bounded 256 KiB
+/// rotating `MemorySegmentSink` (with `DropOldest` backpressure so audit producers
+/// never block).
+pub fn enable_default_durable_sink() {
+    let mut guard = GLOBAL_DURABLE_SINK.lock();
+    if guard.is_none() {
+        let backend = MemorySegmentSink::new(256 * 1024);
+        let cfg = AuditRotationConfig {
+            max_segment_bytes: 64 * 1024,
+            max_retained_segments: 4,
+            backpressure: BackpressurePolicy::DropOldest,
+        };
+        *guard = Some(AuditSinkPipeline::new(backend, cfg));
+    }
+    DURABLE_SINK_ENABLED.store(true, Ordering::Release);
+}
+
+/// Opportunistically export one finalized `AuditEvent` into the global durable sink.
+#[inline]
+pub fn export_event_if_enabled(event: &AuditEvent) {
+    if !DURABLE_SINK_ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Some(guard) = GLOBAL_DURABLE_SINK.try_lock() {
+        if let Some(ref pipeline) = *guard {
+            let _ = pipeline.export_event(event);
+        }
+    }
+}
+
+/// Snapshot global durable audit sink statistics (if enabled).
+pub fn global_durable_sink_stats() -> Option<AuditSinkStats> {
+    if !DURABLE_SINK_ENABLED.load(Ordering::Acquire) {
+        return None;
+    }
+    GLOBAL_DURABLE_SINK
+        .lock()
+        .as_ref()
+        .map(|p| p.stats())
 }
 
 #[cfg(test)]

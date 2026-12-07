@@ -343,6 +343,9 @@ pub fn init() -> Option<AcpiPowerInfo> {
             if !crate::smp::validate_checksum(&dsdt_buf) {
                 return None;
             }
+            if let Some((s3_a, s3_b)) = crate::power::parse_dsdt_s3_sleep_types(&dsdt_buf) {
+                crate::power::set_s3_sleep_types(s3_a, s3_b);
+            }
             parse_dsdt_s5(&dsdt_buf)
         })
     } else {

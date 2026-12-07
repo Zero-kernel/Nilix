@@ -43,7 +43,7 @@ impl DevFs {
         // reach DRIVER_OK. Later publication uses insert_unique_reserved and is
         // therefore allocator-independent.
         devices
-            .try_reserve_exact(12 + block::MAX_BLOCK_DEVICES)
+            .try_reserve_exact(32 + block::MAX_BLOCK_DEVICES)
             .expect("devfs: boot block-node slot reservation OOM");
 
         let null_inode = Arc::new(NullDevInode::new(fs_id));
@@ -86,6 +86,11 @@ impl DevFs {
             .try_insert("pts".into(), pts_dir_inode)
             .expect("devfs: boot device registration OOM");
 
+        let shm_dir_inode = Arc::new(DevMountDirInode::new(fs_id, 30));
+        devices
+            .try_insert("shm".into(), shm_dir_inode)
+            .expect("devfs: boot /dev/shm registration OOM");
+
         let mut net_entries: FallibleOrderedMap<String, Arc<dyn Inode>> = FallibleOrderedMap::new();
         net_entries
             .try_reserve_exact(1)
@@ -116,12 +121,20 @@ impl DevFs {
         let mut input_entries: FallibleOrderedMap<String, Arc<dyn Inode>> =
             FallibleOrderedMap::new();
         input_entries
-            .try_reserve_exact(1)
+            .try_reserve_exact(3)
             .expect("devfs: boot /dev/input slot reservation OOM");
         let evdev_inode = Arc::new(EvdevDevInode::new(fs_id));
         input_entries
             .try_insert("event0".into(), evdev_inode)
             .expect("devfs: boot /dev/input/event0 registration OOM");
+        let mouse_evdev_inode = Arc::new(MouseEvdevDevInode::new(fs_id));
+        input_entries
+            .try_insert("event1".into(), mouse_evdev_inode)
+            .expect("devfs: boot /dev/input/event1 registration OOM");
+        let mice_inode = Arc::new(InputMiceDevInode::new(fs_id));
+        input_entries
+            .try_insert("mice".into(), mice_inode)
+            .expect("devfs: boot /dev/input/mice registration OOM");
         let input_dir_inode = Arc::new(DevDirInode {
             fs_id,
             ino: 14,
@@ -130,6 +143,94 @@ impl DevFs {
         devices
             .try_insert("input".into(), input_dir_inode)
             .expect("devfs: boot /dev/input registration OOM");
+
+        // `/dev/fb0` (29:0) UEFI GOP linear framebuffer device
+        devices
+            .try_insert("fb0".into(), Arc::new(FbDevInode::new(fs_id)))
+            .expect("devfs: boot /dev/fb0 registration OOM");
+
+        // `/dev/dri/card0` (226:0) DRM/KMS & VirtIO-GPU display device
+        let mut dri_entries: FallibleOrderedMap<String, Arc<dyn Inode>> =
+            FallibleOrderedMap::new();
+        dri_entries
+            .try_reserve_exact(1)
+            .expect("devfs: boot /dev/dri slot reservation OOM");
+        dri_entries
+            .try_insert("card0".into(), Arc::new(DrmCardInode::new(fs_id)))
+            .expect("devfs: boot /dev/dri/card0 registration OOM");
+        devices
+            .try_insert(
+                "dri".into(),
+                Arc::new(DevDirInode {
+                    fs_id,
+                    ino: 17,
+                    entries: RwLock::new(dri_entries),
+                }),
+            )
+            .expect("devfs: boot /dev/dri registration OOM");
+
+        // `/dev/dsp` (14:3) OSS PCM playback device
+        devices
+            .try_insert("dsp".into(), Arc::new(AudioDspDevInode::new(fs_id)))
+            .expect("devfs: boot /dev/dsp registration OOM");
+
+        // `/dev/snd/{controlC0,pcmC0D0p}` (116:0, 116:16) ALSA sound devices
+        let mut snd_entries: FallibleOrderedMap<String, Arc<dyn Inode>> =
+            FallibleOrderedMap::new();
+        snd_entries
+            .try_reserve_exact(2)
+            .expect("devfs: boot /dev/snd slot reservation OOM");
+        snd_entries
+            .try_insert("controlC0".into(), Arc::new(AlsaControlDevInode::new(fs_id)))
+            .expect("devfs: boot /dev/snd/controlC0 registration OOM");
+        snd_entries
+            .try_insert("pcmC0D0p".into(), Arc::new(AlsaPcmDevInode::new(fs_id)))
+            .expect("devfs: boot /dev/snd/pcmC0D0p registration OOM");
+        devices
+            .try_insert(
+                "snd".into(),
+                Arc::new(DevDirInode {
+                    fs_id,
+                    ino: 21,
+                    entries: RwLock::new(snd_entries),
+                }),
+            )
+            .expect("devfs: boot /dev/snd registration OOM");
+
+        // `/dev/vsock` (10:241) VirtIO-vsock local CID query device
+        devices
+            .try_insert("vsock".into(), Arc::new(VsockDevInode::new(fs_id)))
+            .expect("devfs: boot /dev/vsock registration OOM");
+
+        // `/dev/mapper/control` (10:236) Linux Device-Mapper control device
+        let mut mapper_entries: FallibleOrderedMap<String, Arc<dyn Inode>> =
+            FallibleOrderedMap::new();
+        mapper_entries
+            .try_reserve_exact(1)
+            .expect("devfs: boot /dev/mapper slot reservation OOM");
+        mapper_entries
+            .try_insert("control".into(), Arc::new(DmControlDevInode::new(fs_id)))
+            .expect("devfs: boot /dev/mapper/control registration OOM");
+        devices
+            .try_insert(
+                "mapper".into(),
+                Arc::new(DevDirInode {
+                    fs_id,
+                    ino: 26,
+                    entries: RwLock::new(mapper_entries),
+                }),
+            )
+            .expect("devfs: boot /dev/mapper registration OOM");
+
+        // `/dev/rtc0` (254:0) Hardware MC146818 CMOS RTC
+        devices
+            .try_insert("rtc0".into(), Arc::new(RtcDevInode::new(fs_id)))
+            .expect("devfs: boot /dev/rtc0 registration OOM");
+
+        // `/dev/watchdog` (10:130) Hardware Watchdog Timer
+        devices
+            .try_insert("watchdog".into(), Arc::new(WatchdogDevInode::new(fs_id)))
+            .expect("devfs: boot /dev/watchdog registration OOM");
 
         let root = Arc::new(DevDirInode {
             fs_id,
@@ -1081,6 +1182,717 @@ pub(crate) fn is_fuse_dev_inode(inode: &dyn Inode) -> bool {
     inode.as_any().is::<FuseDevInode>()
 }
 
+/// `/dev/fb0` (29:0) Linux linear framebuffer device backed by UEFI GOP.
+struct FbDevInode {
+    fs_id: u64,
+    ino: u64,
+}
+
+impl FbDevInode {
+    fn new(fs_id: u64) -> Self {
+        Self { fs_id, ino: 16 }
+    }
+}
+
+impl Inode for FbDevInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+    fn is_mmap_capable(&self) -> bool {
+        true
+    }
+    fn stat(&self) -> Result<Stat, FsError> {
+        let size = drivers::framebuffer::fb_info_snapshot()
+            .map(|fb| fb.size as u64)
+            .unwrap_or(800 * 600 * 4);
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::char_device(0o660),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: make_dev(29, 0),
+            size,
+            blksize: 4096,
+            blocks: size.div_ceil(512),
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let off = usize::try_from(offset).map_err(|_| FsError::Invalid)?;
+        Ok(drivers::framebuffer::read_fb_bytes(off, buf))
+    }
+    fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        let off = usize::try_from(offset).map_err(|_| FsError::Invalid)?;
+        let written = drivers::framebuffer::write_fb_bytes(off, data);
+        if written == 0 && !data.is_empty() && !drivers::framebuffer::is_initialized() {
+            return Ok(data.len());
+        }
+        Ok(written)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+pub(crate) fn is_fb_dev_inode(inode: &dyn Inode) -> bool {
+    inode.as_any().is::<FbDevInode>()
+}
+
+/// `/dev/dri/card0` (226:0) Linux DRM/KMS & VirtIO-GPU display device.
+struct DrmCardInode {
+    fs_id: u64,
+    ino: u64,
+}
+
+impl DrmCardInode {
+    fn new(fs_id: u64) -> Self {
+        Self { fs_id, ino: 18 }
+    }
+}
+
+impl Inode for DrmCardInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+    fn is_mmap_capable(&self) -> bool {
+        true
+    }
+    fn stat(&self) -> Result<Stat, FsError> {
+        let aperture = drivers::drm_virtio_gpu::with_drm_device(|drm| drm.mmap_aperture_bytes());
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::char_device(0o660),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: make_dev(226, 0),
+            size: aperture,
+            blksize: 4096,
+            blocks: aperture.div_ceil(512),
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        drivers::drm_virtio_gpu::with_drm_device(|drm| drm.read_dumb_at(offset, buf))
+            .map_err(|_| FsError::Invalid)
+    }
+    fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        drivers::drm_virtio_gpu::with_drm_device(|drm| drm.write_dumb_at(offset, data))
+            .map_err(|_| FsError::Invalid)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+pub(crate) fn is_drm_card_inode(inode: &dyn Inode) -> bool {
+    inode.as_any().is::<DrmCardInode>()
+}
+
+/// `/dev/input/event1` (13:65) Linux `evdev` mouse/pointer input device.
+struct MouseEvdevDevInode {
+    fs_id: u64,
+    ino: u64,
+}
+
+impl MouseEvdevDevInode {
+    fn new(fs_id: u64) -> Self {
+        Self { fs_id, ino: 19 }
+    }
+}
+
+impl Inode for MouseEvdevDevInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::char_device(0o660),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: make_dev(
+                kernel_core::evdev::INPUT_DEV_MAJOR,
+                kernel_core::evdev::EVDEV_MOUSE_MINOR,
+            ),
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+    fn read_at(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        kernel_core::evdev::read_mouse_evdev(buf).map_err(crate::devpts::syscall_to_fs_error)
+    }
+    fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        kernel_core::evdev::write_mouse_evdev(data).map_err(crate::devpts::syscall_to_fs_error)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+pub(crate) fn is_mouse_evdev_inode(inode: &dyn Inode) -> bool {
+    inode.as_any().is::<MouseEvdevDevInode>()
+}
+
+/// `/dev/input/mice` (13:63) multiplexed legacy PS/2 3-byte mouse stream.
+struct InputMiceDevInode {
+    fs_id: u64,
+    ino: u64,
+}
+
+impl InputMiceDevInode {
+    fn new(fs_id: u64) -> Self {
+        Self { fs_id, ino: 20 }
+    }
+}
+
+impl Inode for InputMiceDevInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::char_device(0o660),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: make_dev(
+                kernel_core::evdev::INPUT_DEV_MAJOR,
+                kernel_core::evdev::INPUT_MICE_MINOR,
+            ),
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+    fn read_at(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        kernel_core::evdev::read_input_mice(buf).map_err(crate::devpts::syscall_to_fs_error)
+    }
+    fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        Ok(data.len())
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// `/dev/dsp` (14:3) OSS PCM audio playback device.
+struct AudioDspDevInode {
+    fs_id: u64,
+    ino: u64,
+}
+
+impl AudioDspDevInode {
+    fn new(fs_id: u64) -> Self {
+        Self { fs_id, ino: 22 }
+    }
+}
+
+impl Inode for AudioDspDevInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::char_device(0o660),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: make_dev(14, 3),
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Ok(0)
+    }
+    fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        Ok(drivers::audio::GLOBAL_AUDIO.lock().write_pcm(data))
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+pub(crate) fn is_audio_dsp_inode(inode: &dyn Inode) -> bool {
+    inode.as_any().is::<AudioDspDevInode>()
+}
+
+/// `/dev/snd/controlC0` (116:0) ALSA mixer/card control device.
+struct AlsaControlDevInode {
+    fs_id: u64,
+    ino: u64,
+}
+
+impl AlsaControlDevInode {
+    fn new(fs_id: u64) -> Self {
+        Self { fs_id, ino: 23 }
+    }
+}
+
+impl Inode for AlsaControlDevInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::char_device(0o660),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: make_dev(116, 0),
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Ok(0)
+    }
+    fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::Invalid)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+pub(crate) fn is_alsa_control_inode(inode: &dyn Inode) -> bool {
+    inode.as_any().is::<AlsaControlDevInode>()
+}
+
+/// `/dev/snd/pcmC0D0p` (116:16) ALSA PCM playback device.
+struct AlsaPcmDevInode {
+    fs_id: u64,
+    ino: u64,
+}
+
+impl AlsaPcmDevInode {
+    fn new(fs_id: u64) -> Self {
+        Self { fs_id, ino: 24 }
+    }
+}
+
+impl Inode for AlsaPcmDevInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::char_device(0o660),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: make_dev(116, 16),
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Ok(0)
+    }
+    fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        Ok(drivers::audio::GLOBAL_AUDIO.lock().write_pcm(data))
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+pub(crate) fn is_alsa_pcm_inode(inode: &dyn Inode) -> bool {
+    inode.as_any().is::<AlsaPcmDevInode>()
+}
+
+/// `/dev/vsock` (10:241) Linux VirtIO-vsock misc device (`IOCTL_VM_SOCKETS_GET_LOCAL_CID`).
+struct VsockDevInode {
+    fs_id: u64,
+    ino: u64,
+}
+
+impl VsockDevInode {
+    fn new(fs_id: u64) -> Self {
+        Self { fs_id, ino: 25 }
+    }
+}
+
+impl Inode for VsockDevInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::char_device(0o666),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: make_dev(10, 241),
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Err(FsError::Invalid)
+    }
+    fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::Invalid)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+pub(crate) fn is_vsock_dev_inode(inode: &dyn Inode) -> bool {
+    inode.as_any().is::<VsockDevInode>()
+}
+
+/// `/dev/mapper/control` (10:236) Linux Device-Mapper control misc device.
+struct DmControlDevInode {
+    fs_id: u64,
+    ino: u64,
+}
+
+impl DmControlDevInode {
+    fn new(fs_id: u64) -> Self {
+        Self { fs_id, ino: 27 }
+    }
+}
+
+impl Inode for DmControlDevInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::char_device(0o600),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: make_dev(10, 236),
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Err(FsError::Invalid)
+    }
+    fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::Invalid)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+pub(crate) fn is_dm_control_inode(inode: &dyn Inode) -> bool {
+    inode.as_any().is::<DmControlDevInode>()
+}
+
+/// `/dev/rtc0` (254:0) Linux MC146818 CMOS Real-Time Clock character device.
+struct RtcDevInode {
+    fs_id: u64,
+    ino: u64,
+}
+
+impl RtcDevInode {
+    fn new(fs_id: u64) -> Self {
+        Self { fs_id, ino: 28 }
+    }
+}
+
+impl Inode for RtcDevInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::char_device(0o644),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: make_dev(254, 0),
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Ok(0)
+    }
+    fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::Invalid)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+pub(crate) fn is_rtc_dev_inode(inode: &dyn Inode) -> bool {
+    inode.as_any().is::<RtcDevInode>()
+}
+
+/// `/dev/watchdog` (10:130) Linux hardware watchdog timer character device.
+struct WatchdogDevInode {
+    fs_id: u64,
+    ino: u64,
+}
+
+impl WatchdogDevInode {
+    fn new(fs_id: u64) -> Self {
+        Self { fs_id, ino: 29 }
+    }
+}
+
+impl Inode for WatchdogDevInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::char_device(0o600),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: make_dev(10, 130),
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if !flags.is_path() {
+            drivers::bus::GLOBAL_HW_WATCHDOG.lock().enable();
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Err(FsError::Invalid)
+    }
+    fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        let mut wdt = drivers::bus::GLOBAL_HW_WATCHDOG.lock();
+        if data.contains(&b'V') {
+            let _ = wdt.disable();
+        } else {
+            wdt.ping();
+        }
+        Ok(data.len())
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+pub(crate) fn is_watchdog_dev_inode(inode: &dyn Inode) -> bool {
+    inode.as_any().is::<WatchdogDevInode>()
+}
+
 /// `/dev/input/event0` (13:64) Linux `evdev` keyboard input character device inode.
 struct EvdevDevInode {
     fs_id: u64,
@@ -1810,5 +2622,72 @@ pub(crate) mod block_geometry_tests {
         assert!(tty
             .open(OpenFlags::new(OpenFlags::O_PATH), prepared_path)
             .is_ok());
+    }
+
+    #[test]
+    fn devfs_exposes_graphics_input_audio_vsock_dm_rtc_watchdog_and_shm() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let devfs = DevFs::new();
+        let root = devfs.root_inode();
+
+        // /dev/fb0 (29:0) & /dev/dri/card0 (226:0)
+        let fb0 = devfs.lookup(&root, "fb0").expect("/dev/fb0");
+        assert!(fb0.stat().unwrap().mode.is_char_device());
+        assert_eq!(fb0.stat().unwrap().rdev, make_dev(29, 0));
+        assert!(fb0.is_mmap_capable());
+
+        let dri = devfs.lookup(&root, "dri").expect("/dev/dri");
+        let card0 = devfs.lookup(&dri, "card0").expect("/dev/dri/card0");
+        assert_eq!(card0.stat().unwrap().rdev, make_dev(226, 0));
+        assert!(card0.is_mmap_capable());
+
+        // /dev/input/{event0,event1,mice}
+        let input = devfs.lookup(&root, "input").expect("/dev/input");
+        assert_eq!(
+            devfs.lookup(&input, "event1").unwrap().stat().unwrap().rdev,
+            make_dev(13, 65)
+        );
+        assert_eq!(
+            devfs.lookup(&input, "mice").unwrap().stat().unwrap().rdev,
+            make_dev(13, 63)
+        );
+
+        // /dev/dsp (14:3) & /dev/snd/{controlC0,pcmC0D0p}
+        assert_eq!(
+            devfs.lookup(&root, "dsp").unwrap().stat().unwrap().rdev,
+            make_dev(14, 3)
+        );
+        let snd = devfs.lookup(&root, "snd").expect("/dev/snd");
+        assert_eq!(
+            devfs.lookup(&snd, "controlC0").unwrap().stat().unwrap().rdev,
+            make_dev(116, 0)
+        );
+        assert_eq!(
+            devfs.lookup(&snd, "pcmC0D0p").unwrap().stat().unwrap().rdev,
+            make_dev(116, 16)
+        );
+
+        // /dev/vsock (10:241), /dev/mapper/control (10:236), /dev/rtc0 (254:0), /dev/watchdog (10:130)
+        assert_eq!(
+            devfs.lookup(&root, "vsock").unwrap().stat().unwrap().rdev,
+            make_dev(10, 241)
+        );
+        let mapper = devfs.lookup(&root, "mapper").expect("/dev/mapper");
+        assert_eq!(
+            devfs.lookup(&mapper, "control").unwrap().stat().unwrap().rdev,
+            make_dev(10, 236)
+        );
+        assert_eq!(
+            devfs.lookup(&root, "rtc0").unwrap().stat().unwrap().rdev,
+            make_dev(254, 0)
+        );
+        assert_eq!(
+            devfs.lookup(&root, "watchdog").unwrap().stat().unwrap().rdev,
+            make_dev(10, 130)
+        );
+
+        // /dev/shm mountpoint directory
+        let shm = devfs.lookup(&root, "shm").expect("/dev/shm");
+        assert!(shm.stat().unwrap().mode.is_dir());
     }
 }

@@ -9,7 +9,9 @@
 //!   bounded `VsockTransport` connection table.
 
 use alloc::collections::VecDeque;
+use alloc::format;
 use alloc::vec::Vec;
+use spin::Mutex;
 
 /// Linux `AF_VSOCK` address family constant.
 pub const AF_VSOCK: u16 = 40;
@@ -231,6 +233,94 @@ impl VsockConnection {
         self.rx_fwd_cnt = self.rx_fwd_cnt.wrapping_add(n as u32);
         n
     }
+
+    pub fn rx_available(&self) -> usize {
+        self.rx_queue.len()
+    }
+}
+
+// ============================================================================
+// PCI Discovery & Global VirtIO-vsock Transport State
+// ============================================================================
+
+/// Default guest CID when no hypervisor VirtIO-vsock PCI config overrides it.
+pub const DEFAULT_GUEST_CID: u64 = 3;
+
+/// Global VirtIO-vsock transport metadata (local CID & discovered PCI device).
+pub struct VsockGlobalState {
+    pub local_cid: u64,
+    pub pci_bdf: Option<(u8, u8, u8)>,
+    next_ephemeral_port: u32,
+}
+
+impl VsockGlobalState {
+    pub const fn new() -> Self {
+        Self {
+            local_cid: DEFAULT_GUEST_CID,
+            pci_bdf: None,
+            next_ephemeral_port: 49_152,
+        }
+    }
+
+    pub fn alloc_ephemeral_port(&mut self) -> u32 {
+        let port = self.next_ephemeral_port;
+        self.next_ephemeral_port = if port >= 65_530 { 49_152 } else { port + 1 };
+        port
+    }
+}
+
+impl Default for VsockGlobalState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub static GLOBAL_VSOCK_STATE: Mutex<VsockGlobalState> = Mutex::new(VsockGlobalState::new());
+
+static VIRTIO_VSOCK_DRIVER_IDS: [crate::bus::DriverIdTable; 1] = [crate::bus::DriverIdTable {
+    bus: crate::bus::BusType::Pci,
+    vendor_id: VIRTIO_VSOCK_PCI_VENDOR,
+    product_id: VIRTIO_VSOCK_PCI_DEVICE,
+    class_code: 0,
+}];
+
+/// Probe PCI for VirtIO-vsock (`0x1AF4:0x1053`), register in `GLOBAL_BUS_REGISTRY`,
+/// and return `(pci_found, local_cid)`.
+pub fn init_vsock_subsystem() -> (bool, u64) {
+    let found = crate::bus::pci_scan_matching(|d| {
+        d.vendor_id == VIRTIO_VSOCK_PCI_VENDOR && d.device_id == VIRTIO_VSOCK_PCI_DEVICE
+    });
+    let mut bus = crate::bus::GLOBAL_BUS_REGISTRY.lock();
+    bus.register_driver(crate::bus::DriverDescriptor {
+        name: "vmw_vsock_virtio_transport",
+        id_table: &VIRTIO_VSOCK_DRIVER_IDS,
+    });
+    let mut st = GLOBAL_VSOCK_STATE.lock();
+    if let Some(dev) = found.first() {
+        st.pci_bdf = Some((dev.bus, dev.device, dev.function));
+        let devpath = format!(
+            "/devices/pci0000:{:02x}/{:02x}:{:02x}.{}",
+            dev.bus, dev.bus, dev.device, dev.function
+        );
+        bus.register_device(
+            crate::bus::BusType::Pci,
+            dev.vendor_id,
+            dev.device_id,
+            dev.class_code,
+            &devpath,
+        );
+    }
+    (st.pci_bdf.is_some(), st.local_cid)
+}
+
+/// Return the local VM Context ID (`IOCTL_VM_SOCKETS_GET_LOCAL_CID`).
+pub fn local_cid() -> u64 {
+    GLOBAL_VSOCK_STATE.lock().local_cid
+}
+
+/// Allocate an ephemeral `AF_VSOCK` client port (`49152..=65530`).
+pub fn alloc_ephemeral_port() -> u32 {
+    GLOBAL_VSOCK_STATE.lock().alloc_ephemeral_port()
 }
 
 #[cfg(test)]

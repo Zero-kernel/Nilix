@@ -85,6 +85,47 @@ pub struct FramebufferInfo {
     pub pixel_format: PixelFormat,
 }
 
+/// Snapshot of the active framebuffer geometry for `/dev/fb0` and DRM/KMS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FramebufferSnapshot {
+    pub width: u32,
+    pub height: u32,
+    /// Bytes per scanline.
+    pub stride_bytes: u32,
+    pub bpp: u32,
+    pub size: usize,
+    pub phys_base: u64,
+    pub pixel_format: PixelFormat,
+}
+
+/// Minimal zero-allocation ANSI/VT100 CSI parser state for `FramebufferWriter`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnsiState {
+    Normal,
+    Esc,
+    Csi,
+}
+
+/// Standard 16-color ANSI palette (0..7 normal, 8..15 bright) in 0x00RRGGBB.
+const ANSI_PALETTE: [u32; 16] = [
+    0x0000_0000, // 0: Black
+    0x00AA_0000, // 1: Red
+    0x0000_AA00, // 2: Green
+    0x00AA_5500, // 3: Yellow/Brown
+    0x0000_00AA, // 4: Blue
+    0x00AA_00AA, // 5: Magenta
+    0x0000_AAAA, // 6: Cyan
+    0x00AA_AAAA, // 7: Light Gray
+    0x0055_5555, // 8: Dark Gray
+    0x00FF_5555, // 9: Bright Red
+    0x0055_FF55, // 10: Bright Green
+    0x00FF_FF55, // 11: Bright Yellow
+    0x0055_55FF, // 12: Bright Blue
+    0x00FF_55FF, // 13: Bright Magenta
+    0x0055_FFFF, // 14: Bright Cyan
+    0x00FF_FFFF, // 15: White
+];
+
 /// Framebuffer console writer
 pub struct FramebufferWriter {
     /// Framebuffer base virtual address
@@ -128,6 +169,18 @@ pub struct FramebufferWriter {
     scroll_pending: bool,
     /// TSC timestamp of the last full VRAM sync
     last_flush_tsc: u64,
+    /// ANSI/VT100 CSI parser state
+    ansi_state: AnsiState,
+    /// Accumulated CSI numeric parameters (up to 8)
+    ansi_params: [u16; 8],
+    /// Number of CSI parameters parsed so far
+    ansi_param_count: usize,
+    /// Whether current parameter has received at least one digit
+    ansi_has_digit: bool,
+    /// True if CSI sequence started with `?` (DEC private mode)
+    ansi_private: bool,
+    /// Bold/bright SGR attribute
+    ansi_bold: bool,
 }
 
 impl Default for FramebufferWriter {
@@ -160,6 +213,12 @@ impl FramebufferWriter {
             top_row: 0,
             scroll_pending: false,
             last_flush_tsc: 0,
+            ansi_state: AnsiState::Normal,
+            ansi_params: [0; 8],
+            ansi_param_count: 0,
+            ansi_has_digit: false,
+            ansi_private: false,
+            ansi_bold: false,
         }
     }
 
@@ -439,10 +498,189 @@ impl FramebufferWriter {
         }
     }
 
-    /// Write a single byte
+    fn reset_ansi_parser(&mut self) {
+        self.ansi_state = AnsiState::Normal;
+        self.ansi_params = [0; 8];
+        self.ansi_param_count = 0;
+        self.ansi_has_digit = false;
+        self.ansi_private = false;
+    }
+
+    fn apply_ansi_sgr(&mut self) {
+        let count = if self.ansi_param_count == 0 {
+            1
+        } else {
+            self.ansi_param_count
+        };
+        for i in 0..count {
+            let code = self.ansi_params[i];
+            match code {
+                0 => {
+                    self.fg_color = FG_COLOR;
+                    self.bg_color = BG_COLOR;
+                    self.ansi_bold = false;
+                }
+                1 => {
+                    self.ansi_bold = true;
+                }
+                22 => {
+                    self.ansi_bold = false;
+                }
+                30..=37 => {
+                    let idx = (code - 30) as usize + if self.ansi_bold { 8 } else { 0 };
+                    self.fg_color = ANSI_PALETTE[idx];
+                }
+                39 => self.fg_color = FG_COLOR,
+                40..=47 => {
+                    self.bg_color = ANSI_PALETTE[(code - 40) as usize];
+                }
+                49 => self.bg_color = BG_COLOR,
+                90..=97 => {
+                    self.fg_color = ANSI_PALETTE[(code - 90 + 8) as usize];
+                }
+                100..=107 => {
+                    self.bg_color = ANSI_PALETTE[(code - 100 + 8) as usize];
+                }
+                _ => {}
+            }
+        }
+        self.fg_pixel = encode_pixel(self.fg_color, self.pixel_format);
+        self.bg_pixel = encode_pixel(self.bg_color, self.pixel_format);
+    }
+
+    fn execute_ansi_csi(&mut self, final_byte: u8) {
+        if self.ansi_has_digit && self.ansi_param_count < self.ansi_params.len() {
+            self.ansi_param_count += 1;
+        }
+        if self.ansi_private {
+            // Silently ignore DEC private modes (?25h/?25l cursor visibility, ?1049h alt screen)
+            self.reset_ansi_parser();
+            return;
+        }
+        let p0 = self.ansi_params[0] as usize;
+        let p1 = self.ansi_params[1] as usize;
+        match final_byte {
+            b'm' => self.apply_ansi_sgr(),
+            b'H' | b'f' => {
+                let target_row = p0.saturating_sub(1).min(self.max_row.saturating_sub(1));
+                let target_col = p1.saturating_sub(1).min(self.max_col.saturating_sub(1));
+                self.row = target_row;
+                self.col = target_col;
+            }
+            b'A' => {
+                let n = p0.max(1);
+                self.row = self.row.saturating_sub(n);
+            }
+            b'B' => {
+                let n = p0.max(1);
+                self.row = (self.row + n).min(self.max_row.saturating_sub(1));
+            }
+            b'C' => {
+                let n = p0.max(1);
+                self.col = (self.col + n).min(self.max_col.saturating_sub(1));
+            }
+            b'D' => {
+                let n = p0.max(1);
+                self.col = self.col.saturating_sub(n);
+            }
+            b'J' => {
+                if p0 == 2 || p0 == 3 {
+                    self.clear_screen();
+                } else if p0 == 0 {
+                    for c in self.col..self.max_col {
+                        self.write_cell(b' ', c, self.row);
+                    }
+                    for r in (self.row + 1)..self.max_row {
+                        for c in 0..self.max_col {
+                            self.write_cell(b' ', c, r);
+                        }
+                    }
+                }
+            }
+            b'K' => match p0 {
+                0 => {
+                    for c in self.col..self.max_col {
+                        self.write_cell(b' ', c, self.row);
+                    }
+                }
+                1 => {
+                    for c in 0..=self.col.min(self.max_col.saturating_sub(1)) {
+                        self.write_cell(b' ', c, self.row);
+                    }
+                }
+                2 => {
+                    for c in 0..self.max_col {
+                        self.write_cell(b' ', c, self.row);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        self.reset_ansi_parser();
+    }
+
+    /// Write a single byte (with ANSI/VT100 CSI escape sequence support)
     pub fn write_byte(&mut self, byte: u8) {
         if !self.initialized || self.max_row == 0 || self.max_col == 0 {
             return;
+        }
+
+        match self.ansi_state {
+            AnsiState::Esc => {
+                if byte == b'[' {
+                    self.ansi_state = AnsiState::Csi;
+                    self.ansi_params = [0; 8];
+                    self.ansi_param_count = 0;
+                    self.ansi_has_digit = false;
+                    self.ansi_private = false;
+                    return;
+                }
+                self.reset_ansi_parser();
+                // Non-CSI escape sequences (e.g. ESC c reset) are consumed cleanly.
+                if byte == b'c' {
+                    self.fg_color = FG_COLOR;
+                    self.bg_color = BG_COLOR;
+                    self.fg_pixel = encode_pixel(self.fg_color, self.pixel_format);
+                    self.bg_pixel = encode_pixel(self.bg_color, self.pixel_format);
+                    self.ansi_bold = false;
+                    self.clear_screen();
+                }
+                return;
+            }
+            AnsiState::Csi => {
+                match byte {
+                    b'?' if !self.ansi_has_digit && self.ansi_param_count == 0 => {
+                        self.ansi_private = true;
+                    }
+                    b'0'..=b'9' => {
+                        let idx = self.ansi_param_count.min(self.ansi_params.len() - 1);
+                        self.ansi_params[idx] = self.ansi_params[idx]
+                            .saturating_mul(10)
+                            .saturating_add((byte - b'0') as u16);
+                        self.ansi_has_digit = true;
+                    }
+                    b';' => {
+                        if self.ansi_param_count + 1 < self.ansi_params.len() {
+                            self.ansi_param_count += 1;
+                        }
+                        self.ansi_has_digit = false;
+                    }
+                    0x40..=0x7E => {
+                        self.execute_ansi_csi(byte);
+                    }
+                    _ => {
+                        self.reset_ansi_parser();
+                    }
+                }
+                return;
+            }
+            AnsiState::Normal => {
+                if byte == 0x1B {
+                    self.ansi_state = AnsiState::Esc;
+                    return;
+                }
+            }
         }
 
         match byte {
@@ -604,6 +842,101 @@ pub fn init(info: &FramebufferInfo) {
 /// Check if framebuffer is initialized
 pub fn is_initialized() -> bool {
     FB_INITIALIZED.load(Ordering::Acquire)
+}
+
+/// Snapshot of active framebuffer geometry for `/dev/fb0` and DRM/KMS.
+pub fn fb_info_snapshot() -> Option<FramebufferSnapshot> {
+    if !is_initialized() {
+        return None;
+    }
+    let writer = WRITER.lock();
+    if !writer.initialized || writer.fb_size == 0 {
+        return None;
+    }
+    let phys_base = unsafe { FRAMEBUFFER_PHYS_BASE };
+    Some(FramebufferSnapshot {
+        width: writer.width,
+        height: writer.height,
+        stride_bytes: writer.stride,
+        bpp: 32,
+        size: writer.fb_size,
+        phys_base,
+        pixel_format: writer.pixel_format,
+    })
+}
+
+/// Read raw bytes from the active GOP framebuffer starting at `offset` (used by `/dev/fb0`).
+pub fn read_fb_bytes(offset: usize, buf: &mut [u8]) -> usize {
+    if !is_initialized() || buf.is_empty() {
+        return 0;
+    }
+    let writer = WRITER.lock();
+    if !writer.initialized || writer.fb_base == 0 || offset >= writer.fb_size {
+        return 0;
+    }
+    let n = buf.len().min(writer.fb_size - offset);
+    let base = writer.fb_base as *const u8;
+    for (i, dst) in buf.iter_mut().take(n).enumerate() {
+        // SAFETY: `offset + i < writer.fb_size` is bounds-checked against validated GOP aperture.
+        *dst = unsafe { ptr::read_volatile(base.add(offset + i)) };
+    }
+    n
+}
+
+/// Write raw bytes directly into the active GOP framebuffer starting at `offset` (used by `/dev/fb0`).
+pub fn write_fb_bytes(offset: usize, data: &[u8]) -> usize {
+    if !is_initialized() || data.is_empty() {
+        return 0;
+    }
+    let writer = WRITER.lock();
+    if !writer.initialized || writer.fb_base == 0 || offset >= writer.fb_size {
+        return 0;
+    }
+    let n = data.len().min(writer.fb_size - offset);
+    let base = writer.fb_base as *mut u8;
+    for (i, &b) in data.iter().take(n).enumerate() {
+        // SAFETY: `offset + i < writer.fb_size` is bounds-checked against validated GOP aperture.
+        unsafe { ptr::write_volatile(base.add(offset + i), b) };
+    }
+    n
+}
+
+/// Blit a 32-bit BGRA/XRGB dumb-buffer scanout onto the active GOP framebuffer.
+pub fn blit_bgra32(width: u32, height: u32, src_pitch: u32, src: &[u8]) -> bool {
+    if !is_initialized() || width == 0 || height == 0 || src_pitch == 0 {
+        return false;
+    }
+    let writer = WRITER.lock();
+    if !writer.initialized || writer.fb_base == 0 || writer.stride == 0 {
+        return false;
+    }
+    let copy_w = (width.min(writer.width) as usize).saturating_mul(4);
+    let copy_h = height.min(writer.height) as usize;
+    let src_stride = src_pitch as usize;
+    let dst_stride = writer.stride as usize;
+    let base = writer.fb_base as *mut u8;
+    for y in 0..copy_h {
+        let src_off = y.saturating_mul(src_stride);
+        let dst_off = y.saturating_mul(dst_stride);
+        let Some(src_end) = src_off.checked_add(copy_w) else {
+            break;
+        };
+        let Some(dst_end) = dst_off.checked_add(copy_w) else {
+            break;
+        };
+        if src_end > src.len() || dst_end > writer.fb_size {
+            break;
+        }
+        let row = &src[src_off..src_end];
+        for (x, chunk) in row.chunks_exact(4).enumerate() {
+            let px = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            // SAFETY: `dst_off + x * 4 + 4 <= dst_end <= writer.fb_size`.
+            unsafe {
+                ptr::write_volatile(base.add(dst_off + x * 4) as *mut u32, px);
+            }
+        }
+    }
+    true
 }
 
 /// Render formatted text. The caller holds the display (`with_display`).

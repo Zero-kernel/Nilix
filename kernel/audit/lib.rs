@@ -3276,6 +3276,49 @@ pub fn try_background_drain() {
     if used_sha_ni_any {
         kernel_crypto::sha256::ShaNiScratch::scrub(&mut sha_scratch);
     }
+    flush_new_events_to_durable_sink();
+}
+
+static LAST_DURABLE_EXPORTED_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Copy up to 16 newly finalized audit events out of `AUDIT_RING` without holding
+/// the ring lock across durable-sink writes or heap allocations.
+fn flush_new_events_to_durable_sink() {
+    if durable_sink::global_durable_sink_stats().is_none() {
+        return;
+    }
+    let last_id = LAST_DURABLE_EXPORTED_ID.load(Ordering::Acquire);
+    let mut batch: [Option<AuditEvent>; 16] = [None; 16];
+    let mut count = 0usize;
+    let mut max_id = last_id;
+    if let Some(guard) = AUDIT_RING.0.try_lock() {
+        if let Some(ref ring) = *guard {
+            let cap = ring.buf.len();
+            if cap > 0 {
+                for i in 0..ring.len {
+                    let idx = (ring.head + i) % cap;
+                    if let Some(ref ev) = ring.buf[idx] {
+                        if ev.id > last_id {
+                            batch[count] = Some(*ev);
+                            if ev.id > max_id {
+                                max_id = ev.id;
+                            }
+                            count += 1;
+                            if count == batch.len() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if count > 0 {
+        for ev in batch.iter().take(count).flatten() {
+            durable_sink::export_event_if_enabled(ev);
+        }
+        LAST_DURABLE_EXPORTED_ID.store(max_id, Ordering::Release);
+    }
 }
 
 static PENDING_CPU_MASK: CacheAlignedAtomicU64 = CacheAlignedAtomicU64::new(0);
