@@ -66,6 +66,8 @@ enum TraceFileKind {
     SetEvent,
     Trace,
     TraceMarker,
+    KprobeEvents,
+    UprobeEvents,
 }
 
 impl TraceFileKind {
@@ -73,10 +75,12 @@ impl TraceFileKind {
         ("available_events", 2, Self::AvailableEvents),
         ("available_tracers", 3, Self::AvailableTracers),
         ("current_tracer", 4, Self::CurrentTracer),
+        ("kprobe_events", 9, Self::KprobeEvents),
         ("set_event", 5, Self::SetEvent),
         ("trace", 6, Self::Trace),
         ("trace_marker", 7, Self::TraceMarker),
         ("tracing_on", 8, Self::TracingOn),
+        ("uprobe_events", 10, Self::UprobeEvents),
     ];
 
     fn from_name(name: &str) -> Option<(u64, Self)> {
@@ -91,7 +95,11 @@ impl TraceFileKind {
             Self::AvailableEvents | Self::AvailableTracers => 0o444,
             Self::TraceMarker => 0o200,
             Self::Trace => 0o600,
-            Self::TracingOn | Self::CurrentTracer | Self::SetEvent => 0o644,
+            Self::TracingOn
+            | Self::CurrentTracer
+            | Self::SetEvent
+            | Self::KprobeEvents
+            | Self::UprobeEvents => 0o644,
         }
     }
 }
@@ -140,7 +148,7 @@ impl TraceFsFileInode {
                 out.try_push_str("\n").map_err(|_| FsError::NoMem)?;
             }
             TraceFileKind::AvailableTracers => {
-                out.try_push_str("nop function kprobe\n")
+                out.try_push_str("nop function function_graph kprobe uprobe\n")
                     .map_err(|_| FsError::NoMem)?;
             }
             TraceFileKind::AvailableEvents => {
@@ -213,6 +221,14 @@ impl TraceFsFileInode {
                         .map_err(|_| FsError::NoMem)?;
                     }
                 }
+            }
+            TraceFileKind::KprobeEvents => {
+                let listing = trace::probes::format_kprobe_events();
+                out.try_push_str(&listing).map_err(|_| FsError::NoMem)?;
+            }
+            TraceFileKind::UprobeEvents => {
+                let listing = trace::probes::format_uprobe_events();
+                out.try_push_str(&listing).map_err(|_| FsError::NoMem)?;
             }
             TraceFileKind::TraceMarker => return Err(FsError::PermDenied),
         }
@@ -482,6 +498,30 @@ impl Inode for TraceFsFileInode {
                 trace::ring::write_trace_marker(pid, ts, data);
                 Ok(data.len())
             }
+            TraceFileKind::KprobeEvents => {
+                let text = core::str::from_utf8(data).map_err(|_| FsError::Invalid)?;
+                for line in text.lines() {
+                    trace::probes::apply_kprobe_event_line(line).map_err(|e| match e {
+                        trace::probes::ProbeError::NotFound => FsError::NotFound,
+                        trace::probes::ProbeError::AlreadyExists => FsError::Exists,
+                        trace::probes::ProbeError::TableFull => FsError::NoSpace,
+                        trace::probes::ProbeError::InvalidSpec => FsError::Invalid,
+                    })?;
+                }
+                Ok(data.len())
+            }
+            TraceFileKind::UprobeEvents => {
+                let text = core::str::from_utf8(data).map_err(|_| FsError::Invalid)?;
+                for line in text.lines() {
+                    trace::probes::apply_uprobe_event_line(line).map_err(|e| match e {
+                        trace::probes::ProbeError::NotFound => FsError::NotFound,
+                        trace::probes::ProbeError::AlreadyExists => FsError::Exists,
+                        trace::probes::ProbeError::TableFull => FsError::NoSpace,
+                        trace::probes::ProbeError::InvalidSpec => FsError::Invalid,
+                    })?;
+                }
+                Ok(data.len())
+            }
             TraceFileKind::AvailableEvents | TraceFileKind::AvailableTracers => {
                 Err(FsError::PermDenied)
             }
@@ -495,6 +535,14 @@ impl Inode for TraceFsFileInode {
         match self.kind {
             TraceFileKind::Trace => {
                 trace::ring::clear_trace_ring();
+                Ok(())
+            }
+            TraceFileKind::KprobeEvents => {
+                trace::probes::clear_kprobes();
+                Ok(())
+            }
+            TraceFileKind::UprobeEvents => {
+                trace::probes::clear_uprobes();
                 Ok(())
             }
             TraceFileKind::SetEvent => self.apply_set_event(""),
@@ -625,5 +673,92 @@ impl FileSystem for TraceFs {
 
     fn sync(&self) -> Result<(), FsError> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tracefs_probes_funcgraph_and_kdump_vmcore_elf64() {
+        // 1. Dynamic kprobe/kretprobe + uprobe/uretprobe registration, dispatch, and formatting.
+        trace::probes::clear_kprobes();
+        trace::probes::clear_uprobes();
+        trace::ring::clear_trace_ring();
+        trace::ring::set_tracing_on(true);
+        trace::ring::set_current_tracer(trace::ring::TracerKind::FunctionGraph);
+
+        trace::probes::apply_kprobe_event_line("p:sys_open do_sys_open+0x4").unwrap();
+        trace::probes::apply_kprobe_event_line("r:sys_open_ret do_sys_open").unwrap();
+        trace::probes::apply_uprobe_event_line("p:main_entry /bin/busybox:0x1040").unwrap();
+        assert!(trace::probes::has_active_kprobes());
+        assert!(trace::probes::has_active_uprobes());
+        assert!(trace::probes::format_kprobe_events().contains("p:sys_open do_sys_open+0x4"));
+        assert!(trace::probes::format_uprobe_events().contains("p:main_entry /bin/busybox:0x1040"));
+
+        assert_eq!(
+            trace::probes::dispatch_kprobe("do_sys_open", trace::probes::ProbeKind::Entry, 7, 1, 2),
+            1
+        );
+        assert_eq!(
+            trace::probes::dispatch_uprobe(
+                "/bin/busybox",
+                0x1040,
+                trace::probes::ProbeKind::Entry,
+                7,
+                0x401040
+            ),
+            1
+        );
+        trace::ring::record_funcgraph_entry(7, 1000, "vfs_open", 1);
+        trace::ring::record_funcgraph_exit(7, 1450, "vfs_open", 1, 450);
+
+        let mut ring_buf = [trace::ring::TraceRingEntry::empty(); 16];
+        let count = trace::ring::snapshot_trace_ring(&mut ring_buf);
+        assert!(count >= 4);
+
+        trace::probes::apply_kprobe_event_line("-:sys_open").unwrap();
+        trace::probes::apply_kprobe_event_line("-:sys_open_ret").unwrap();
+        trace::probes::apply_uprobe_event_line("-:main_entry").unwrap();
+        assert!(!trace::probes::has_active_kprobes());
+        assert!(!trace::probes::has_active_uprobes());
+        trace::ring::set_tracing_on(false);
+        trace::ring::set_current_tracer(trace::ring::TracerKind::Nop);
+
+        // 2. Crashkernel ELF64 vmcore builder + kptr redaction check.
+        let payload = [0xABu8; 64];
+        let seg = trace::kdump::VmcoreSegment {
+            paddr: 0x0010_0000,
+            vaddr: 0xffff_ffff_8010_0000,
+            data: &payload,
+        };
+        let regs = trace::kdump::VmcoreRegs {
+            rip: 0xffff_ffff_8012_3456,
+            rsp: 0xffff_8880_0001_f000,
+            rbp: 0xffff_8880_0001_f080,
+            cr2: 0xdead_beef,
+            cr3: 0x0020_0000,
+            rflags: 0x246,
+        };
+        let vmcore_redacted = trace::kdump::build_vmcore_elf64(regs, 12345, &[seg], true);
+        assert_eq!(&vmcore_redacted[0..4], b"\x7fELF");
+        assert_eq!(
+            u16::from_le_bytes([vmcore_redacted[16], vmcore_redacted[17]]),
+            4
+        ); // ET_CORE
+        assert_eq!(
+            u16::from_le_bytes([vmcore_redacted[18], vmcore_redacted[19]]),
+            62
+        ); // EM_X86_64
+           // Verify redacted build does NOT leak raw kernel RIP bytes.
+        let rip_le = regs.rip.to_le_bytes();
+        assert!(
+            !vmcore_redacted.windows(8).any(|w| w == rip_le),
+            "redacted vmcore must not leak raw kernel RIP"
+        );
+        let vmcore_full = trace::kdump::build_vmcore_elf64(regs, 12345, &[seg], false);
+        assert!(vmcore_full.windows(8).any(|w| w == rip_le));
+        assert!(vmcore_full.windows(10).any(|w| w == b"VMCOREINFO"));
     }
 }

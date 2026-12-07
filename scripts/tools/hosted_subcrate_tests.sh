@@ -135,7 +135,7 @@ run_standalone_rust_suite() {
     echo "OK: ${name} matched its ${expected_passed}-test fail-closed oracle."
 }
 
-run_suite audit 25 0 \
+run_suite audit 26 0 \
     --manifest-path kernel/audit/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --lib --locked
@@ -154,7 +154,7 @@ run_suite drivers 35 0 \
     --lib --locked
 
 # The syscall_test-only guest-oracle policy and missing-subject probe.
-run_suite lsm-syscall-test 5 0 \
+run_suite lsm-syscall-test 7 0 \
     --manifest-path kernel/lsm/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features lsm,syscall_test \
@@ -235,7 +235,7 @@ run_suite crypto 3 0 \
     --manifest-path kernel/crypto/Cargo.toml \
     --target x86_64-unknown-linux-gnu --lib --locked -- --nocapture
 
-run_suite vfs 162 0 \
+run_suite vfs 163 0 \
     --manifest-path kernel/vfs/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features host_harness \
@@ -250,7 +250,7 @@ run_suite cgroup-access 1 0 \
 
 # Includes the C3 aligned TID store and concurrent word tests, the C3
 # work-stealing hint with its model, and P2 wake-affine / placement / voluntary-yield policy tests.
-run_suite kernel-core 379 0 \
+run_suite kernel-core 380 0 \
     --manifest-path kernel/kernel_core/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features host_harness \
@@ -296,7 +296,7 @@ run_suite security-wxorx 6 16 \
     --features mm/host_harness,cpu_local/host_harness \
     --lib --locked -- wxorx::tests
 
-run_suite mitigation-mappings 5 379 \
+run_suite mitigation-mappings 5 380 \
     --manifest-path kernel/kernel_core/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features host_harness,mitigation_probe \

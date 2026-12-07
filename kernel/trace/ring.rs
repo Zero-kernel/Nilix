@@ -65,7 +65,9 @@ fn without_local_irqs<R>(f: impl FnOnce() -> R) -> R {
 pub enum TracerKind {
     Nop = 0,
     Function = 1,
-    Kprobe = 2,
+    FunctionGraph = 2,
+    Kprobe = 3,
+    Uprobe = 4,
 }
 
 impl TracerKind {
@@ -73,7 +75,9 @@ impl TracerKind {
         match self {
             Self::Nop => "nop",
             Self::Function => "function",
+            Self::FunctionGraph => "function_graph",
             Self::Kprobe => "kprobe",
+            Self::Uprobe => "uprobe",
         }
     }
 
@@ -81,7 +85,9 @@ impl TracerKind {
         match name.trim() {
             "nop" => Some(Self::Nop),
             "function" => Some(Self::Function),
+            "function_graph" => Some(Self::FunctionGraph),
             "kprobe" => Some(Self::Kprobe),
+            "uprobe" => Some(Self::Uprobe),
             _ => None,
         }
     }
@@ -89,7 +95,9 @@ impl TracerKind {
     fn from_u8(v: u8) -> Self {
         match v {
             1 => Self::Function,
-            2 => Self::Kprobe,
+            2 => Self::FunctionGraph,
+            3 => Self::Kprobe,
+            4 => Self::Uprobe,
             _ => Self::Nop,
         }
     }
@@ -376,6 +384,55 @@ pub fn record_tracepoint(name: &str, record: &TraceRecord) {
     let argc = (record.arg_count as usize).min(4);
     entry.args[..argc].copy_from_slice(&record.args[..argc]);
     entry.arg_count = argc as u8;
+    push_entry(entry);
+}
+
+/// Record a `function_graph` entry event if `tracing_on == 1` and `current_tracer == FunctionGraph`.
+pub fn record_funcgraph_entry(pid: u64, timestamp_ns: u64, func_name: &str, depth: u32) {
+    if !is_tracing_on() || current_tracer() != TracerKind::FunctionGraph {
+        return;
+    }
+    let mut entry = TraceRingEntry::empty();
+    entry.timestamp_ns = timestamp_ns;
+    entry.cpu = cpu_local::current_cpu_id() as u32;
+    entry.pid = pid;
+    entry.category = TraceCategory::Custom;
+    entry.is_marker = false;
+    let bytes = func_name.as_bytes();
+    let nlen = bytes.len().min(TRACE_EVENT_NAME_MAX);
+    entry.name[..nlen].copy_from_slice(&bytes[..nlen]);
+    entry.name_len = nlen as u8;
+    entry.args[0] = depth as u64;
+    entry.args[1] = 0; // 0 = entry
+    entry.arg_count = 2;
+    push_entry(entry);
+}
+
+/// Record a `function_graph` exit event with elapsed `duration_ns`.
+pub fn record_funcgraph_exit(
+    pid: u64,
+    timestamp_ns: u64,
+    func_name: &str,
+    depth: u32,
+    duration_ns: u64,
+) {
+    if !is_tracing_on() || current_tracer() != TracerKind::FunctionGraph {
+        return;
+    }
+    let mut entry = TraceRingEntry::empty();
+    entry.timestamp_ns = timestamp_ns;
+    entry.cpu = cpu_local::current_cpu_id() as u32;
+    entry.pid = pid;
+    entry.category = TraceCategory::Custom;
+    entry.is_marker = false;
+    let bytes = func_name.as_bytes();
+    let nlen = bytes.len().min(TRACE_EVENT_NAME_MAX);
+    entry.name[..nlen].copy_from_slice(&bytes[..nlen]);
+    entry.name_len = nlen as u8;
+    entry.args[0] = depth as u64;
+    entry.args[1] = 1; // 1 = exit
+    entry.args[2] = duration_ns;
+    entry.arg_count = 3;
     push_entry(entry);
 }
 

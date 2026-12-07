@@ -4574,23 +4574,40 @@ const BPF_PROG_ATTACH: i32 = 8;
 const BPF_PROG_DETACH: i32 = 9;
 const BPF_PROG_TEST_RUN: i32 = 10;
 const BPF_OBJ_GET_INFO_BY_FD: i32 = 15;
+const BPF_BTF_LOAD: i32 = 18;
+const BPF_BTF_GET_FD_BY_ID: i32 = 19;
+const BPF_BTF_GET_NEXT_ID: i32 = 23;
 const BPF_LINK_CREATE: i32 = 28;
 const BPF_LINK_UPDATE: i32 = 29;
 const BPF_LINK_DETACH: i32 = 34;
 
 const BPF_PROG_TYPE_SOCKET_FILTER: u32 = 1;
 const BPF_PROG_TYPE_KPROBE: u32 = 2;
+const BPF_PROG_TYPE_SCHED_CLS: u32 = 3;
 const BPF_PROG_TYPE_TRACEPOINT: u32 = 5;
 const BPF_PROG_TYPE_XDP: u32 = 6;
 const BPF_PROG_TYPE_PERF_EVENT: u32 = 7;
 const BPF_PROG_TYPE_CGROUP_SKB: u32 = 8;
+const BPF_PROG_TYPE_LSM: u32 = 29;
 
 const BPF_CGROUP_INET_INGRESS: u32 = 0;
 const BPF_CGROUP_INET_EGRESS: u32 = 1;
+const BPF_TRACE_FENTRY: u32 = 24;
+const BPF_TRACE_FEXIT: u32 = 25;
+const BPF_LSM_MAC: u32 = 27;
 const BPF_XDP: u32 = 37;
+const BPF_TCX_INGRESS: u32 = 49;
+const BPF_TCX_EGRESS: u32 = 50;
 
+const BPF_LINK_TYPE_TRACING: u32 = 2;
 const BPF_LINK_TYPE_CGROUP: u32 = 3;
 const BPF_LINK_TYPE_XDP: u32 = 6;
+
+const BTF_MAGIC: u16 = 0xeb9f;
+const BTF_VERSION: u8 = 1;
+const BTF_HEADER_MIN_LEN: usize = 24;
+const BPF_MAX_BTF_SIZE: usize = 256 * 1024;
+const BPF_MAX_BTF_OBJECTS: usize = 64;
 
 const BPF_F_ALLOW_OVERRIDE: u32 = 1 << 0;
 const BPF_F_ALLOW_MULTI: u32 = 1 << 1;
@@ -4650,6 +4667,142 @@ impl BpfAttrBuf {
             self.raw[off + 7],
         ])
     }
+}
+
+pub struct BpfBtfState {
+    pub id: u32,
+    pub hdr_len: u32,
+    pub type_off: u32,
+    pub type_len: u32,
+    pub str_off: u32,
+    pub str_len: u32,
+    pub raw: mm::AdmittedVec<u8>,
+}
+
+pub struct BpfBtfFile {
+    pub state: Arc<BpfBtfState>,
+}
+
+impl crate::process::FileOps for BpfBtfFile {
+    fn clone_box(&self) -> Result<FileDescriptor, ()> {
+        let prepared = FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)?;
+        Ok(prepared.finalize(Self {
+            state: Arc::clone(&self.state),
+        }))
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+        self
+    }
+
+    fn type_name(&self) -> &'static str {
+        "bpf_btf"
+    }
+
+    fn stat(&self) -> Result<VfsStat, SyscallError> {
+        Ok(default_anon_stat(self.state.id as u64, 0o100600))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BtfHeaderInfo {
+    hdr_len: u32,
+    type_off: u32,
+    type_len: u32,
+    str_off: u32,
+    str_len: u32,
+}
+
+fn validate_btf_blob(blob: &[u8]) -> Result<BtfHeaderInfo, SyscallError> {
+    if blob.len() < BTF_HEADER_MIN_LEN || blob.len() > BPF_MAX_BTF_SIZE {
+        return Err(SyscallError::EINVAL);
+    }
+    let magic = u16::from_le_bytes([blob[0], blob[1]]);
+    let version = blob[2];
+    let flags = blob[3];
+    let hdr_len = u32::from_le_bytes([blob[4], blob[5], blob[6], blob[7]]);
+    let type_off = u32::from_le_bytes([blob[8], blob[9], blob[10], blob[11]]);
+    let type_len = u32::from_le_bytes([blob[12], blob[13], blob[14], blob[15]]);
+    let str_off = u32::from_le_bytes([blob[16], blob[17], blob[18], blob[19]]);
+    let str_len = u32::from_le_bytes([blob[20], blob[21], blob[22], blob[23]]);
+
+    if magic != BTF_MAGIC || version != BTF_VERSION || flags != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if (hdr_len as usize) < BTF_HEADER_MIN_LEN || (hdr_len as usize) > blob.len() {
+        return Err(SyscallError::EINVAL);
+    }
+    if (type_off & 3) != 0 || (type_len & 3) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    let type_start = (hdr_len as usize)
+        .checked_add(type_off as usize)
+        .ok_or(SyscallError::EINVAL)?;
+    let type_end = type_start
+        .checked_add(type_len as usize)
+        .ok_or(SyscallError::EINVAL)?;
+    let str_start = (hdr_len as usize)
+        .checked_add(str_off as usize)
+        .ok_or(SyscallError::EINVAL)?;
+    let str_end = str_start
+        .checked_add(str_len as usize)
+        .ok_or(SyscallError::EINVAL)?;
+    if type_end > blob.len() || str_end > blob.len() || str_start < type_end {
+        return Err(SyscallError::EINVAL);
+    }
+    if str_len > 0 && (blob[str_start] != 0 || blob[str_end - 1] != 0) {
+        return Err(SyscallError::EINVAL);
+    }
+    Ok(BtfHeaderInfo {
+        hdr_len,
+        type_off,
+        type_len,
+        str_off,
+        str_len,
+    })
+}
+
+static BPF_BTF_REGISTRY: spin::Mutex<mm::AdmittedVec<Arc<BpfBtfState>>> =
+    spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess));
+
+fn register_bpf_btf_blob(raw: mm::AdmittedVec<u8>) -> Result<Arc<BpfBtfState>, SyscallError> {
+    let info = validate_btf_blob(raw.as_slice())?;
+    let id = next_bpf_id()?;
+    let state = Arc::try_new(BpfBtfState {
+        id,
+        hdr_len: info.hdr_len,
+        type_off: info.type_off,
+        type_len: info.type_len,
+        str_off: info.str_off,
+        str_len: info.str_len,
+        raw,
+    })
+    .map_err(|_| SyscallError::ENOMEM)?;
+    let mut reg = BPF_BTF_REGISTRY.lock();
+    if reg.len() >= BPF_MAX_BTF_OBJECTS {
+        return Err(SyscallError::ENOSPC);
+    }
+    reg.try_push(Arc::clone(&state))
+        .map_err(|_| SyscallError::ENOMEM)?;
+    Ok(state)
+}
+
+fn lookup_bpf_btf_by_id(id: u32) -> Option<Arc<BpfBtfState>> {
+    let reg = BPF_BTF_REGISTRY.lock();
+    reg.as_slice().iter().find(|b| b.id == id).map(Arc::clone)
+}
+
+fn next_bpf_btf_id(start_id: u32) -> Option<u32> {
+    let reg = BPF_BTF_REGISTRY.lock();
+    reg.as_slice()
+        .iter()
+        .filter(|b| b.id > start_id)
+        .map(|b| b.id)
+        .min()
 }
 
 pub struct BpfMapState {
@@ -6282,6 +6435,43 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                 }
             }
         }
+        BPF_BTF_LOAD => {
+            if !current_has_root_cap(CAP_SYS_ADMIN)? {
+                return Err(SyscallError::EPERM);
+            }
+            let btf_ptr = attr.u64_at(0) as *const u8;
+            let btf_size = attr.u32_at(16) as usize;
+            if btf_ptr.is_null() || btf_size < BTF_HEADER_MIN_LEN || btf_size > BPF_MAX_BTF_SIZE {
+                return Err(SyscallError::EINVAL);
+            }
+            let mut blob = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, btf_size)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            copy_from_user(blob.as_mut_slice(), btf_ptr)?;
+            let state = register_bpf_btf_blob(blob)?;
+            install_anon_security_fd(BpfBtfFile { state }, true)
+        }
+        BPF_BTF_GET_FD_BY_ID => {
+            if !current_has_root_cap(CAP_SYS_ADMIN)? {
+                return Err(SyscallError::EPERM);
+            }
+            let btf_id = attr.u32_at(0);
+            let state = lookup_bpf_btf_by_id(btf_id).ok_or(SyscallError::ENOENT)?;
+            install_anon_security_fd(BpfBtfFile { state }, true)
+        }
+        BPF_BTF_GET_NEXT_ID => {
+            if !current_has_root_cap(CAP_SYS_ADMIN)? {
+                return Err(SyscallError::EPERM);
+            }
+            let start_id = attr.u32_at(0);
+            let next_id = next_bpf_btf_id(start_id).ok_or(SyscallError::ENOENT)?;
+            if size >= 8 {
+                let out_ptr = (attr_ptr as usize)
+                    .checked_add(4)
+                    .ok_or(SyscallError::EFAULT)? as *mut u8;
+                copy_to_user(out_ptr, &next_id.to_ne_bytes())?;
+            }
+            Ok(0)
+        }
         _ => Err(SyscallError::EOPNOTSUPP),
     }
 }
@@ -6315,5 +6505,39 @@ mod uring_wave4_tests {
             assert!(io_uring_op_supported(op), "opcode {} must be supported", op);
             assert!((op as usize) < IORING_OP_LAST_KNOWN);
         }
+    }
+
+    #[test]
+    fn bpf_btf_validation_and_registry() {
+        let mut raw = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        let mut blob = [0u8; 32];
+        blob[0..2].copy_from_slice(&BTF_MAGIC.to_le_bytes());
+        blob[2] = BTF_VERSION;
+        blob[3] = 0;
+        blob[4..8].copy_from_slice(&24u32.to_le_bytes());
+        blob[8..12].copy_from_slice(&0u32.to_le_bytes());
+        blob[12..16].copy_from_slice(&0u32.to_le_bytes());
+        blob[16..20].copy_from_slice(&0u32.to_le_bytes());
+        blob[20..24].copy_from_slice(&8u32.to_le_bytes());
+        blob[24..32].copy_from_slice(b"\0nilix\0\0");
+        assert!(validate_btf_blob(&blob).is_ok());
+
+        let mut bad = blob;
+        bad[0] = 0;
+        assert_eq!(validate_btf_blob(&bad), Err(SyscallError::EINVAL));
+
+        let mut bad_str = blob;
+        bad_str[31] = b'x';
+        assert_eq!(validate_btf_blob(&bad_str), Err(SyscallError::EINVAL));
+
+        raw.try_reserve_exact(blob.len()).unwrap();
+        for b in blob {
+            raw.try_push(b).unwrap();
+        }
+        let state = register_bpf_btf_blob(raw).expect("valid BTF registers");
+        let found = lookup_bpf_btf_by_id(state.id).expect("lookup by id");
+        assert_eq!(found.id, state.id);
+        assert_eq!(found.str_len, 8);
+        assert!(next_bpf_btf_id(state.id - 1).is_some());
     }
 }

@@ -66,6 +66,14 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use spin::Mutex;
 use x86_64::instructions::interrupts;
 
+pub mod durable_sink;
+
+pub use durable_sink::{
+    decode_audit_frame_chain, encode_audit_event_frame, AuditDurableBackend, AuditRotationConfig,
+    AuditSinkError, AuditSinkPipeline, AuditSinkStats, BackpressurePolicy, MemorySegmentSink,
+    AUDIT_FRAME_MAGIC, AUDIT_FRAME_SIZE, AUDIT_FRAME_VERSION,
+};
+
 /// Record the executing CPU's SHA-NI support into the kernel's SMP feature
 /// intersection before [`finalize_boot_sha_ni`] publishes acceleration.
 pub fn record_cpu_sha_ni_support() -> bool {

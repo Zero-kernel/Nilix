@@ -1,0 +1,443 @@
+//! Dynamic Kernel & Userspace Probe Registry (`kprobes`/`kretprobes`, `uprobes`/`uretprobes`).
+//!
+//! Backends `/sys/kernel/tracing/kprobe_events` and `/sys/kernel/tracing/uprobe_events`
+//! using bounded fixed-capacity probe tables and lock-free atomic active counters so
+//! hot paths incur a single `AtomicUsize::load(Ordering::Relaxed)` when no probes are
+//! armed. Probe hits emit structured records into [`crate::ring`] while preserving
+//! `kptr` redaction (raw kernel addresses are never exposed in unprivileged listings).
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt::Write as _;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use spin::Mutex;
+
+use crate::ring::{is_tracing_on, record_tracepoint};
+use crate::{TraceCategory, TraceId, TraceRecord};
+
+/// Maximum concurrently registered kprobes/kretprobes.
+pub const MAX_KPROBES: usize = 64;
+/// Maximum concurrently registered uprobes/uretprobes.
+pub const MAX_UPROBES: usize = 64;
+
+/// Probe trigger point kind (entry vs return).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeKind {
+    /// Entry probe (`p:`).
+    Entry,
+    /// Return probe (`r:`).
+    Return,
+}
+
+impl ProbeKind {
+    pub const fn prefix(self) -> char {
+        match self {
+            Self::Entry => 'p',
+            Self::Return => 'r',
+        }
+    }
+}
+
+/// Probe registration error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeError {
+    /// Malformed probe specification string.
+    InvalidSpec,
+    /// Probe with the same name already exists.
+    AlreadyExists,
+    /// Probe not found.
+    NotFound,
+    /// Probe table is full.
+    TableFull,
+}
+
+/// Registered kernel probe (`kprobe` / `kretprobe`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KprobeEntry {
+    pub name: String,
+    pub symbol: String,
+    pub offset: u64,
+    pub kind: ProbeKind,
+    pub enabled: bool,
+    pub hits: u64,
+}
+
+/// Registered userspace probe (`uprobe` / `uretprobe`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UprobeEntry {
+    pub name: String,
+    pub binary_path: String,
+    pub offset: u64,
+    pub kind: ProbeKind,
+    pub enabled: bool,
+    pub hits: u64,
+}
+
+static ACTIVE_KPROBES: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_UPROBES: AtomicUsize = AtomicUsize::new(0);
+static TOTAL_KPROBE_HITS: AtomicU64 = AtomicU64::new(0);
+static TOTAL_UPROBE_HITS: AtomicU64 = AtomicU64::new(0);
+
+static KPROBE_TABLE: Mutex<Vec<KprobeEntry>> = Mutex::new(Vec::new());
+static UPROBE_TABLE: Mutex<Vec<UprobeEntry>> = Mutex::new(Vec::new());
+
+#[inline]
+fn is_valid_probe_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'/')
+}
+
+fn parse_u64_auto(s: &str) -> Option<u64> {
+    let trimmed = s.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u64::from_str_radix(hex, 16).ok()
+    } else {
+        trimmed.parse::<u64>().ok()
+    }
+}
+
+/// Fast-path check: returns `true` only when at least one kprobe is active.
+#[inline]
+pub fn has_active_kprobes() -> bool {
+    ACTIVE_KPROBES.load(Ordering::Relaxed) != 0
+}
+
+/// Fast-path check: returns `true` only when at least one uprobe is active.
+#[inline]
+pub fn has_active_uprobes() -> bool {
+    ACTIVE_UPROBES.load(Ordering::Relaxed) != 0
+}
+
+/// Register a `kprobe` or `kretprobe`.
+pub fn register_kprobe(
+    name: &str,
+    symbol: &str,
+    offset: u64,
+    kind: ProbeKind,
+) -> Result<(), ProbeError> {
+    if !is_valid_probe_name(name) || symbol.is_empty() || symbol.len() > 64 {
+        return Err(ProbeError::InvalidSpec);
+    }
+    let mut table = KPROBE_TABLE.lock();
+    if table.iter().any(|p| p.name == name) {
+        return Err(ProbeError::AlreadyExists);
+    }
+    if table.len() >= MAX_KPROBES {
+        return Err(ProbeError::TableFull);
+    }
+    table.push(KprobeEntry {
+        name: String::from(name),
+        symbol: String::from(symbol),
+        offset,
+        kind,
+        enabled: true,
+        hits: 0,
+    });
+    ACTIVE_KPROBES.store(
+        table.iter().filter(|p| p.enabled).count(),
+        Ordering::Release,
+    );
+    Ok(())
+}
+
+/// Unregister a kprobe by name.
+pub fn unregister_kprobe(name: &str) -> Result<(), ProbeError> {
+    let mut table = KPROBE_TABLE.lock();
+    let Some(pos) = table.iter().position(|p| p.name == name) else {
+        return Err(ProbeError::NotFound);
+    };
+    table.remove(pos);
+    ACTIVE_KPROBES.store(
+        table.iter().filter(|p| p.enabled).count(),
+        Ordering::Release,
+    );
+    Ok(())
+}
+
+/// Clear all registered kprobes (e.g., `O_TRUNC` on `kprobe_events`).
+pub fn clear_kprobes() {
+    let mut table = KPROBE_TABLE.lock();
+    table.clear();
+    ACTIVE_KPROBES.store(0, Ordering::Release);
+}
+
+/// Parse and apply a Linux `kprobe_events` control line:
+/// - `p[:NAME] SYMBOL[+OFFSET]`
+/// - `r[:NAME] SYMBOL`
+/// - `-:NAME`
+pub fn apply_kprobe_event_line(line: &str) -> Result<(), ProbeError> {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return Ok(());
+    }
+    if let Some(rest) = line.strip_prefix("-:") {
+        let name = rest
+            .split_whitespace()
+            .next()
+            .ok_or(ProbeError::InvalidSpec)?;
+        return unregister_kprobe(name);
+    }
+    let mut parts = line.split_whitespace();
+    let head = parts.next().ok_or(ProbeError::InvalidSpec)?;
+    let target = parts.next().ok_or(ProbeError::InvalidSpec)?;
+
+    let (kind, explicit_name) = if let Some(rest) = head.strip_prefix("p:") {
+        (ProbeKind::Entry, Some(rest))
+    } else if head == "p" {
+        (ProbeKind::Entry, None)
+    } else if let Some(rest) = head.strip_prefix("r:") {
+        (ProbeKind::Return, Some(rest))
+    } else if head == "r" {
+        (ProbeKind::Return, None)
+    } else {
+        return Err(ProbeError::InvalidSpec);
+    };
+
+    let (symbol, offset) = if let Some((sym, off_str)) = target.split_once('+') {
+        let off = parse_u64_auto(off_str).ok_or(ProbeError::InvalidSpec)?;
+        (sym, off)
+    } else {
+        (target, 0)
+    };
+    let name = explicit_name.filter(|n| !n.is_empty()).unwrap_or(symbol);
+    register_kprobe(name, symbol, offset, kind)
+}
+
+/// Dispatch a kernel probe site if any matching kprobe is armed.
+///
+/// Zero-lock fast path when no kprobes are registered.
+#[inline]
+pub fn dispatch_kprobe(symbol: &str, kind: ProbeKind, pid: u64, arg0: u64, arg1: u64) -> usize {
+    if !has_active_kprobes() {
+        return 0;
+    }
+    dispatch_kprobe_slow(symbol, kind, pid, arg0, arg1)
+}
+
+#[cold]
+fn dispatch_kprobe_slow(symbol: &str, kind: ProbeKind, pid: u64, arg0: u64, arg1: u64) -> usize {
+    let mut matched = 0usize;
+    let mut table = KPROBE_TABLE.lock();
+    for entry in table.iter_mut() {
+        if entry.enabled && entry.kind == kind && entry.symbol == symbol {
+            entry.hits = entry.hits.saturating_add(1);
+            TOTAL_KPROBE_HITS.fetch_add(1, Ordering::Relaxed);
+            matched += 1;
+            if is_tracing_on() {
+                let rec = TraceRecord {
+                    id: TraceId::new(0x2100),
+                    category: TraceCategory::Custom,
+                    name: "kprobe",
+                    timestamp: 0,
+                    cpu: 0,
+                    args: [pid, entry.offset, arg0, arg1, entry.hits, 0],
+                    arg_count: 5,
+                    fields: &["pid", "offset", "arg0", "arg1", "hits"],
+                };
+                record_tracepoint(&entry.name, &rec);
+            }
+        }
+    }
+    matched
+}
+
+/// Format all registered kprobes in Linux `/sys/kernel/tracing/kprobe_events` syntax.
+pub fn format_kprobe_events() -> String {
+    let table = KPROBE_TABLE.lock();
+    let mut out = String::new();
+    for p in table.iter() {
+        if p.offset > 0 {
+            let _ = writeln!(
+                out,
+                "{}:{} {}+{:#x}",
+                p.kind.prefix(),
+                p.name,
+                p.symbol,
+                p.offset
+            );
+        } else {
+            let _ = writeln!(out, "{}:{} {}", p.kind.prefix(), p.name, p.symbol);
+        }
+    }
+    out
+}
+
+/// Register a `uprobe` or `uretprobe` attached to `(binary_path, offset)`.
+pub fn register_uprobe(
+    name: &str,
+    binary_path: &str,
+    offset: u64,
+    kind: ProbeKind,
+) -> Result<(), ProbeError> {
+    if !is_valid_probe_name(name)
+        || binary_path.is_empty()
+        || !binary_path.starts_with('/')
+        || binary_path.len() > 128
+    {
+        return Err(ProbeError::InvalidSpec);
+    }
+    let mut table = UPROBE_TABLE.lock();
+    if table.iter().any(|p| p.name == name) {
+        return Err(ProbeError::AlreadyExists);
+    }
+    if table.len() >= MAX_UPROBES {
+        return Err(ProbeError::TableFull);
+    }
+    table.push(UprobeEntry {
+        name: String::from(name),
+        binary_path: String::from(binary_path),
+        offset,
+        kind,
+        enabled: true,
+        hits: 0,
+    });
+    ACTIVE_UPROBES.store(
+        table.iter().filter(|p| p.enabled).count(),
+        Ordering::Release,
+    );
+    Ok(())
+}
+
+/// Unregister a uprobe by name.
+pub fn unregister_uprobe(name: &str) -> Result<(), ProbeError> {
+    let mut table = UPROBE_TABLE.lock();
+    let Some(pos) = table.iter().position(|p| p.name == name) else {
+        return Err(ProbeError::NotFound);
+    };
+    table.remove(pos);
+    ACTIVE_UPROBES.store(
+        table.iter().filter(|p| p.enabled).count(),
+        Ordering::Release,
+    );
+    Ok(())
+}
+
+/// Clear all registered uprobes.
+pub fn clear_uprobes() {
+    let mut table = UPROBE_TABLE.lock();
+    table.clear();
+    ACTIVE_UPROBES.store(0, Ordering::Release);
+}
+
+/// Parse and apply a Linux `uprobe_events` control line:
+/// - `p[:NAME] /path/to/bin:0xOFFSET`
+/// - `r[:NAME] /path/to/bin:0xOFFSET`
+/// - `-:NAME`
+pub fn apply_uprobe_event_line(line: &str) -> Result<(), ProbeError> {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return Ok(());
+    }
+    if let Some(rest) = line.strip_prefix("-:") {
+        let name = rest
+            .split_whitespace()
+            .next()
+            .ok_or(ProbeError::InvalidSpec)?;
+        return unregister_uprobe(name);
+    }
+    let mut parts = line.split_whitespace();
+    let head = parts.next().ok_or(ProbeError::InvalidSpec)?;
+    let target = parts.next().ok_or(ProbeError::InvalidSpec)?;
+
+    let (kind, explicit_name) = if let Some(rest) = head.strip_prefix("p:") {
+        (ProbeKind::Entry, Some(rest))
+    } else if head == "p" {
+        (ProbeKind::Entry, None)
+    } else if let Some(rest) = head.strip_prefix("r:") {
+        (ProbeKind::Return, Some(rest))
+    } else if head == "r" {
+        (ProbeKind::Return, None)
+    } else {
+        return Err(ProbeError::InvalidSpec);
+    };
+
+    let (path, off_str) = target.rsplit_once(':').ok_or(ProbeError::InvalidSpec)?;
+    let offset = parse_u64_auto(off_str).ok_or(ProbeError::InvalidSpec)?;
+    let name = explicit_name
+        .filter(|n| !n.is_empty())
+        .unwrap_or("uprobe_event");
+    register_uprobe(name, path, offset, kind)
+}
+
+/// Dispatch a userspace probe hit at `(binary_path, offset)`.
+#[inline]
+pub fn dispatch_uprobe(
+    binary_path: &str,
+    offset: u64,
+    kind: ProbeKind,
+    pid: u64,
+    ip: u64,
+) -> usize {
+    if !has_active_uprobes() {
+        return 0;
+    }
+    dispatch_uprobe_slow(binary_path, offset, kind, pid, ip)
+}
+
+#[cold]
+fn dispatch_uprobe_slow(
+    binary_path: &str,
+    offset: u64,
+    kind: ProbeKind,
+    pid: u64,
+    ip: u64,
+) -> usize {
+    let mut matched = 0usize;
+    let mut table = UPROBE_TABLE.lock();
+    for entry in table.iter_mut() {
+        if entry.enabled
+            && entry.kind == kind
+            && entry.binary_path == binary_path
+            && entry.offset == offset
+        {
+            entry.hits = entry.hits.saturating_add(1);
+            TOTAL_UPROBE_HITS.fetch_add(1, Ordering::Relaxed);
+            matched += 1;
+            if is_tracing_on() {
+                let rec = TraceRecord {
+                    id: TraceId::new(0x2101),
+                    category: TraceCategory::Custom,
+                    name: "uprobe",
+                    timestamp: 0,
+                    cpu: 0,
+                    args: [pid, offset, ip, entry.hits, 0, 0],
+                    arg_count: 4,
+                    fields: &["pid", "offset", "ip", "hits"],
+                };
+                record_tracepoint(&entry.name, &rec);
+            }
+        }
+    }
+    matched
+}
+
+/// Format all registered uprobes in Linux `/sys/kernel/tracing/uprobe_events` syntax.
+pub fn format_uprobe_events() -> String {
+    let table = UPROBE_TABLE.lock();
+    let mut out = String::new();
+    for p in table.iter() {
+        let _ = writeln!(
+            out,
+            "{}:{} {}:{:#x}",
+            p.kind.prefix(),
+            p.name,
+            p.binary_path,
+            p.offset
+        );
+    }
+    out
+}
+
+/// Snapshot total kprobe and uprobe hit counters.
+pub fn probe_hit_totals() -> (u64, u64) {
+    (
+        TOTAL_KPROBE_HITS.load(Ordering::Relaxed),
+        TOTAL_UPROBE_HITS.load(Ordering::Relaxed),
+    )
+}
