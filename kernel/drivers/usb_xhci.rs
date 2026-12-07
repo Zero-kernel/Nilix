@@ -381,15 +381,13 @@ static XHCI_HID_KEY_FWD: Mutex<Option<XhciHidKeyForwarder>> = Mutex::new(None);
 static XHCI_HID_MOUSE_FWD: Mutex<Option<XhciHidMouseForwarder>> = Mutex::new(None);
 
 #[derive(Clone, Copy)]
-struct HidKeyboardState {
-    prev_modifiers: u8,
-    prev_keycodes: [u8; 6],
+struct HidEndpointKbdState {
+    endpoint_key: u16,
+    modifiers: u8,
+    keycodes: [u8; 6],
 }
 
-static HID_KEYBOARD_STATE: Mutex<HidKeyboardState> = Mutex::new(HidKeyboardState {
-    prev_modifiers: 0,
-    prev_keycodes: [0; 6],
-});
+static HID_KEYBOARD_STATES: Mutex<Vec<HidEndpointKbdState>> = Mutex::new(Vec::new());
 
 /// Register callbacks to forward USB HID reports into Linux `evdev`.
 pub fn register_hid_evdev_forwarders(
@@ -400,48 +398,91 @@ pub fn register_hid_evdev_forwarders(
     *XHCI_HID_MOUSE_FWD.lock() = Some(mouse_fwd);
 }
 
-/// Diff a USB HID Boot Keyboard report against the previous pressed-key state and
-/// emit true press/release transitions into `evdev` plus ASCII on new key-downs.
-pub fn dispatch_hid_keyboard_report(report: &[u8]) -> Option<HidKeyboardReport> {
+fn aggregate_keyboard_state(states: &[HidEndpointKbdState]) -> (u8, [u8; 32], usize) {
+    let mut mods = 0u8;
+    let mut keys = [0u8; 32];
+    let mut len = 0usize;
+    for st in states {
+        mods |= st.modifiers;
+        for &k in &st.keycodes {
+            if k != 0 && !keys[..len].contains(&k) && len < keys.len() {
+                keys[len] = k;
+                len += 1;
+            }
+        }
+    }
+    (mods, keys, len)
+}
+
+/// Diff a USB HID Boot Keyboard report for a specific `(slot_id, dci)` endpoint
+/// against its previous state while preserving aggregate pressed keys across
+/// multiple concurrently attached USB keyboards.
+pub fn dispatch_hid_keyboard_report_for(
+    endpoint_key: u16,
+    report: &[u8],
+) -> Option<HidKeyboardReport> {
     let parsed = decode_hid_boot_keyboard(report)?;
     if parsed.rollover_error {
         return Some(parsed);
     }
-    let prev = {
-        let mut state = HID_KEYBOARD_STATE.lock();
-        let prev = *state;
-        state.prev_modifiers = parsed.modifiers;
-        state.prev_keycodes = parsed.keycodes;
-        prev
+    let (
+        prev_agg_mods,
+        prev_agg_keys,
+        prev_agg_len,
+        prev_ep_keys,
+        new_agg_mods,
+        new_agg_keys,
+        new_agg_len,
+    ) = {
+        let mut states = HID_KEYBOARD_STATES.lock();
+        let (pm, pk, pl) = aggregate_keyboard_state(&states);
+        let prev_ep_keys =
+            if let Some(entry) = states.iter_mut().find(|s| s.endpoint_key == endpoint_key) {
+                let old = entry.keycodes;
+                entry.modifiers = parsed.modifiers;
+                entry.keycodes = parsed.keycodes;
+                old
+            } else {
+                if states.len() < 32 {
+                    states.push(HidEndpointKbdState {
+                        endpoint_key,
+                        modifiers: parsed.modifiers,
+                        keycodes: parsed.keycodes,
+                    });
+                }
+                [0u8; 6]
+            };
+        let (nm, nk, nl) = aggregate_keyboard_state(&states);
+        (pm, pk, pl, prev_ep_keys, nm, nk, nl)
     };
     let key_fwd = *XHCI_HID_KEY_FWD.lock();
 
-    // Emit modifier press/release transitions (USB HID Usage IDs 0xE0..=0xE7).
+    // Emit modifier press/release transitions using aggregate modifier state (0xE0..=0xE7).
     if let Some(fwd) = key_fwd {
-        let changed_mods = prev.prev_modifiers ^ parsed.modifiers;
+        let changed_mods = prev_agg_mods ^ new_agg_mods;
         if changed_mods != 0 {
             for bit in 0u8..8 {
                 let mask = 1u8 << bit;
                 if (changed_mods & mask) != 0 {
-                    fwd(0xE0 + bit, (parsed.modifiers & mask) != 0);
+                    fwd(0xE0 + bit, (new_agg_mods & mask) != 0);
                 }
             }
         }
     }
 
-    // Emit key-up transitions for usages present in the previous report but absent now.
+    // Emit key-up only for usages no longer pressed on ANY attached keyboard.
     if let Some(fwd) = key_fwd {
-        for &old_usage in &prev.prev_keycodes {
-            if old_usage != 0 && !parsed.keycodes.contains(&old_usage) {
+        for &old_usage in &prev_agg_keys[..prev_agg_len] {
+            if old_usage != 0 && !new_agg_keys[..new_agg_len].contains(&old_usage) {
                 fwd(old_usage, false);
             }
         }
     }
 
-    // Emit key-down transitions (and console ASCII) only for newly pressed usages.
-    let shift = (parsed.modifiers & 0x22) != 0;
+    // Emit key-down (and console ASCII) for newly pressed usages on this endpoint.
+    let shift = (new_agg_mods & 0x22) != 0;
     for &usage in &parsed.keycodes {
-        if usage == 0 || prev.prev_keycodes.contains(&usage) {
+        if usage == 0 || prev_ep_keys.contains(&usage) {
             continue;
         }
         let ch = match usage {
@@ -461,11 +502,18 @@ pub fn dispatch_hid_keyboard_report(report: &[u8]) -> Option<HidKeyboardReport> 
         if let Some(c) = ch {
             let _ = crate::keyboard::push_char(c);
         }
-        if let Some(fwd) = key_fwd {
-            fwd(usage, true);
+        if !prev_agg_keys[..prev_agg_len].contains(&usage) {
+            if let Some(fwd) = key_fwd {
+                fwd(usage, true);
+            }
         }
     }
     Some(parsed)
+}
+
+/// Convenience wrapper for single-keyboard / default endpoint `0`.
+pub fn dispatch_hid_keyboard_report(report: &[u8]) -> Option<HidKeyboardReport> {
+    dispatch_hid_keyboard_report_for(0, report)
 }
 
 /// Decode a USB HID Boot Mouse report and forward into the unified pointer ring

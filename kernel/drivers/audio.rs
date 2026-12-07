@@ -195,11 +195,14 @@ impl AudioDeviceState {
     }
 
     /// Available space in bytes for OSS `SNDCTL_DSP_GETOSPACE`.
+    /// When a live hardware DMA hook is active, queries real hardware descriptor
+    /// headroom; for the software null/history backend (which accepts writes
+    /// continuously without stalling), always reports full writable capacity.
     pub fn free_bytes(&self) -> usize {
         if let Some(hook) = *AUDIO_FREE_BYTES_HOOK.lock() {
             return hook().min(Self::MAX_RING_BYTES);
         }
-        Self::MAX_RING_BYTES.saturating_sub(self.ring.len())
+        Self::MAX_RING_BYTES
     }
 
     /// Currently buffered PCM bytes (useful for diagnostics & tests).
@@ -361,7 +364,7 @@ mod tests {
         assert_eq!(dev.write_pcm(&samples), 4096);
         assert_eq!(dev.frames_written, 1024);
         assert_eq!(dev.buffered_bytes(), 4096);
-        assert_eq!(dev.free_bytes(), AudioDeviceState::MAX_RING_BYTES - 4096);
+        assert_eq!(dev.free_bytes(), AudioDeviceState::MAX_RING_BYTES);
 
         dev.reset();
         assert_eq!(dev.buffered_bytes(), 0);

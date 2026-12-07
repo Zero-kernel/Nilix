@@ -3298,6 +3298,8 @@ pub fn try_background_drain() {
 
 static NEXT_UNEXPORTED_AUDIT_ID: AtomicU64 = AtomicU64::new(0);
 static LATEST_FINALIZED_AUDIT_ID: AtomicU64 = AtomicU64::new(0);
+static DURABLE_FLUSH_CONTEND_RETRIES: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
 static DURABLE_FLUSH_LOCK: Mutex<()> = Mutex::new(());
 
 /// Copy up to 16 newly finalized audit events out of `AUDIT_RING` without holding
@@ -3305,14 +3307,22 @@ static DURABLE_FLUSH_LOCK: Mutex<()> = Mutex::new(());
 /// Advances `NEXT_UNEXPORTED_AUDIT_ID` only after each event's durable write succeeds,
 /// stopping at the first error or lock contention so no frame is skipped.
 /// Re-arms `BACKGROUND_DRAIN_REQUESTED` whenever additional unexported events remain
-/// after forward progress (or on ring lock contention) so bounded batches drain to
-/// completion even after syscall producers go quiet.
+/// after forward progress or on bounded transient lock contention so trailing events
+/// drain to completion even after syscall producers go quiet.
 fn flush_new_events_to_durable_sink() {
+    const MAX_CONTEND_RETRIES: usize = 16;
     if !durable_sink::is_durable_sink_enabled() {
         return;
     }
     let Some(_flush_guard) = DURABLE_FLUSH_LOCK.try_lock() else {
-        BACKGROUND_DRAIN_REQUESTED.store(true, Ordering::Release);
+        if DURABLE_FLUSH_CONTEND_RETRIES.load(Ordering::Acquire) < MAX_CONTEND_RETRIES {
+            let _ = DURABLE_FLUSH_CONTEND_RETRIES.fetch_update(
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+                |n| n.checked_add(1),
+            );
+            BACKGROUND_DRAIN_REQUESTED.store(true, Ordering::Release);
+        }
         return;
     };
     let next_id = NEXT_UNEXPORTED_AUDIT_ID.load(Ordering::Acquire);
@@ -3344,22 +3354,42 @@ fn flush_new_events_to_durable_sink() {
         ring_contended = true;
     }
     let mut all_ok = true;
+    let mut sink_contended = false;
     let mut committed_next_id = next_id;
     if count > 0 {
         for ev in batch.iter().take(count).flatten() {
-            if durable_sink::export_event_if_enabled(ev) {
-                committed_next_id = ev.id.saturating_add(1);
-            } else {
-                all_ok = false;
-                break;
+            match durable_sink::export_event_if_enabled(ev) {
+                durable_sink::DurableExportOutcome::Exported => {
+                    committed_next_id = ev.id.saturating_add(1);
+                }
+                durable_sink::DurableExportOutcome::Contended => {
+                    sink_contended = true;
+                    all_ok = false;
+                    break;
+                }
+                durable_sink::DurableExportOutcome::Failed => {
+                    all_ok = false;
+                    break;
+                }
             }
         }
         if committed_next_id > next_id {
             NEXT_UNEXPORTED_AUDIT_ID.store(committed_next_id, Ordering::Release);
+            DURABLE_FLUSH_CONTEND_RETRIES.store(0, Ordering::Release);
         }
     }
     let latest_id = LATEST_FINALIZED_AUDIT_ID.load(Ordering::Acquire);
-    if ring_contended || (all_ok && (has_more || committed_next_id < latest_id)) {
+    if ring_contended || sink_contended {
+        if DURABLE_FLUSH_CONTEND_RETRIES.load(Ordering::Acquire) < MAX_CONTEND_RETRIES {
+            let _ = DURABLE_FLUSH_CONTEND_RETRIES.fetch_update(
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+                |n| n.checked_add(1),
+            );
+            BACKGROUND_DRAIN_REQUESTED.store(true, Ordering::Release);
+        }
+    } else if count > 0 && all_ok && (has_more || committed_next_id < latest_id) {
+        DURABLE_FLUSH_CONTEND_RETRIES.store(0, Ordering::Release);
         BACKGROUND_DRAIN_REQUESTED.store(true, Ordering::Release);
     }
 }

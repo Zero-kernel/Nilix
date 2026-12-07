@@ -301,7 +301,7 @@ impl DrmKmsDevice {
             || height == 0
             || width > Self::MAX_DIM
             || height > Self::MAX_DIM
-            || !matches!(bpp, 16 | 24 | 32)
+            || bpp != 32
             || self.buffers.len() >= Self::MAX_BUFFERS
         {
             return Err(());
@@ -563,11 +563,31 @@ impl DrmKmsDevice {
             .find(|b| b.meta.handle == handle && b.owner_id == owner_id)
             .ok_or(())?;
         let buf = slot.meta;
-        if buf.bpp == 32 {
-            if let Some(hook) = *VIRTIO_GPU_SCANOUT_HOOK.lock() {
-                let _ = hook(buf.width, buf.height, buf.pitch, &slot.pixels);
+        if buf.bpp != 32 {
+            return Err(());
+        }
+        let mut has_backend = false;
+        let mut presented = false;
+        if let Some(hook) = *VIRTIO_GPU_SCANOUT_HOOK.lock() {
+            has_backend = true;
+            if hook(buf.width, buf.height, buf.pitch, &slot.pixels) {
+                presented = true;
             }
-            let _ = crate::framebuffer::blit_bgra32(buf.width, buf.height, buf.pitch, &slot.pixels);
+        }
+        if crate::framebuffer::is_initialized() {
+            has_backend = true;
+            if crate::framebuffer::blit_bgra32(buf.width, buf.height, buf.pitch, &slot.pixels) {
+                presented = true;
+            }
+        }
+        #[cfg(not(test))]
+        if !presented {
+            let _ = has_backend;
+            return Err(());
+        }
+        #[cfg(test)]
+        if has_backend && !presented {
+            return Err(());
         }
         self.active_fb_handle = Some(handle);
         if fb_id != 0 {

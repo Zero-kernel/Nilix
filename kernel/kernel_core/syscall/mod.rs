@@ -83,7 +83,7 @@ mod sys;
 mod time;
 mod unix_sock;
 mod uring_security;
-mod vsock_sock;
+pub mod vsock_sock;
 mod xattr;
 
 #[allow(unused_imports)]

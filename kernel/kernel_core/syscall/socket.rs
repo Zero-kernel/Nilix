@@ -3798,7 +3798,7 @@ pub(super) fn sys_sendto(
     entry_proc: Option<&ProcessArc>,
 ) -> SyscallResult {
     if let Some(vsock) = super::vsock_sock::try_vsock_from_fd(fd)? {
-        return super::vsock_sock::sys_vsock_sendto(&vsock, buf, len);
+        return super::vsock_sock::sys_vsock_sendto(&vsock, buf, len, flags as u32);
     }
     let resolved = match resolve_socket_fd_unified(fd, entry_proc, true)? {
         SocketFdLookup::NotFound => return Err(SyscallError::EBADF),
@@ -4412,8 +4412,7 @@ pub(super) fn sys_recvfrom(
     entry_proc: Option<&ProcessArc>,
 ) -> SyscallResult {
     if let Some(vsock) = super::vsock_sock::try_vsock_from_fd(fd)? {
-        let eff_nonblock = vsock.nonblock || ((flags as u32) & MSG_DONTWAIT) != 0;
-        return super::vsock_sock::sys_vsock_recvfrom(&vsock, buf, len, eff_nonblock);
+        return super::vsock_sock::sys_vsock_recvfrom(&vsock, buf, len, flags as u32);
     }
     let resolved = match resolve_socket_fd_unified(fd, entry_proc, false)? {
         SocketFdLookup::NotFound => return Err(SyscallError::EBADF),

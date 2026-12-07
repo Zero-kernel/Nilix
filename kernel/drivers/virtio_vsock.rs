@@ -221,6 +221,15 @@ impl VsockConnection {
         }
     }
 
+    /// Copy up to `out.len()` received bytes without removing them or advancing credit (`MSG_PEEK`).
+    pub fn peek_rx(&self, out: &mut [u8]) -> usize {
+        let n = out.len().min(self.rx_queue.len());
+        for (dst, &src) in out.iter_mut().take(n).zip(self.rx_queue.iter()) {
+            *dst = src;
+        }
+        n
+    }
+
     /// Drain received bytes and advance `rx_fwd_cnt` credit counter.
     pub fn read_rx(&mut self, out: &mut [u8]) -> usize {
         let mut n = 0usize;

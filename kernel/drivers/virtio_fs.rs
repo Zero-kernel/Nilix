@@ -25,10 +25,13 @@ pub const FUSE_OPEN: u32 = 14;
 pub const FUSE_READ: u32 = 15;
 pub const FUSE_WRITE: u32 = 16;
 pub const FUSE_RELEASE: u32 = 18;
+pub const FUSE_FSYNC: u32 = 20;
 pub const FUSE_INIT: u32 = 26;
 pub const FUSE_OPENDIR: u32 = 27;
 pub const FUSE_READDIR: u32 = 28;
 pub const FUSE_RELEASEDIR: u32 = 29;
+pub const FUSE_FSYNCDIR: u32 = 30;
+pub const FUSE_SYNCFS: u32 = 50;
 
 /// Parsed VirtIO-FS device configuration space (`struct virtio_fs_config`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,10 +146,12 @@ pub struct VirtioFsSession {
     in_flight: Vec<u64>,
     pub negotiated_major: u32,
     pub negotiated_minor: u32,
+    pub negotiated_max_write: u32,
 }
 
 impl VirtioFsSession {
     pub const MAX_IN_FLIGHT: usize = 64;
+    pub const DEFAULT_MAX_WRITE: u32 = 65_456; // 65536 - 40 (FuseInHeader) - 40 (fuse_write_in)
 
     pub fn new(config: VirtioFsConfig) -> Self {
         Self {
@@ -155,6 +160,7 @@ impl VirtioFsSession {
             in_flight: Vec::new(),
             negotiated_major: 0,
             negotiated_minor: 0,
+            negotiated_max_write: Self::DEFAULT_MAX_WRITE,
         }
     }
 
@@ -191,6 +197,41 @@ impl VirtioFsSession {
         frame.extend_from_slice(body);
         self.in_flight.push(unique);
         Ok((unique, frame))
+    }
+
+    /// Release an in-flight request slot when transport submission or framing fails.
+    pub fn cancel_request(&mut self, unique: u64) {
+        if let Some(pos) = self.in_flight.iter().position(|&u| u == unique) {
+            self.in_flight.remove(pos);
+        }
+    }
+
+    /// Match and complete an incoming FUSE response frame, requiring its `unique`
+    /// ID to match `expected_unique`. Always releases `expected_unique` from the
+    /// in-flight table on terminal failure so slots never leak.
+    pub fn complete_response_for<'a>(
+        &mut self,
+        expected_unique: u64,
+        raw: &'a [u8],
+    ) -> Result<(FuseOutHeader, &'a [u8]), ()> {
+        let Some(hdr) = FuseOutHeader::decode(raw) else {
+            self.cancel_request(expected_unique);
+            return Err(());
+        };
+        if (hdr.len as usize) < 16
+            || (hdr.len as usize) > raw.len()
+            || hdr.unique != expected_unique
+        {
+            self.cancel_request(expected_unique);
+            return Err(());
+        }
+        let pos = self
+            .in_flight
+            .iter()
+            .position(|&u| u == expected_unique)
+            .ok_or(())?;
+        self.in_flight.remove(pos);
+        Ok((hdr, &raw[16..hdr.len as usize]))
     }
 
     /// Match and complete an incoming FUSE response frame.

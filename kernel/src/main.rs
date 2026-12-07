@@ -1375,6 +1375,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
             arch::reboot();
         }
         pci_hw::poll_xhci_events_tick();
+        pci_hw::poll_virtio_vsock_rx_tick();
     })
     .expect("Failed to register watchdog and xHCI timer callback");
     kernel_core::syscall::register_power_control_hooks(kernel_core::syscall::PowerControlHooks {
@@ -1629,7 +1630,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
 
     // Initialize VirtIO-vsock (`AF_VSOCK` / `/dev/vsock`) and VirtIO-FS (`mount -t virtiofs`).
     let (vsock_pci, mut vsock_cid) = drivers::virtio_vsock::init_vsock_subsystem();
-    if let Some(hw_cid) = pci_hw::init_virtio_vsock_hw() {
+    if let Some(hw_cid) = pci_hw::init_virtio_vsock_hw(iommu_required) {
         vsock_cid = hw_cid;
     }
     let vfs_pci_cnt = drivers::virtio_fs::init_virtio_fs_subsystem();

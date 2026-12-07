@@ -162,6 +162,9 @@ impl DmTable {
                     target,
                     start_sector,
                 } => {
+                    if target.sector_size() != self.sector_size {
+                        return Err(BlockError::Invalid);
+                    }
                     target.read_sync(start_sector + offset_in_entry, slice)?;
                 }
                 DmTargetKind::Crypt {
@@ -170,6 +173,9 @@ impl DmTable {
                     key,
                     iv_offset,
                 } => {
+                    if target.sector_size() != self.sector_size {
+                        return Err(BlockError::Invalid);
+                    }
                     target.read_sync(start_sector + offset_in_entry, slice)?;
                     for s in 0..chunk_sectors {
                         let s_off = (s as usize) * ssz;
@@ -214,6 +220,9 @@ impl DmTable {
                     target,
                     start_sector,
                 } => {
+                    if target.sector_size() != self.sector_size {
+                        return Err(BlockError::Invalid);
+                    }
                     target.write_sync(start_sector + offset_in_entry, slice)?;
                 }
                 DmTargetKind::Crypt {
@@ -222,6 +231,9 @@ impl DmTable {
                     key,
                     iv_offset,
                 } => {
+                    if target.sector_size() != self.sector_size {
+                        return Err(BlockError::Invalid);
+                    }
                     let mut enc = AdmittedVec::try_copy_from_slice(HeapClass::BlockingIo, slice)
                         .map_err(|_| BlockError::NoMem)?;
                     for s in 0..chunk_sectors {
@@ -537,6 +549,11 @@ impl DmDevice {
             .unwrap_or_default()
     }
 
+    /// Return the logical sector size of any staged `inactive` table.
+    pub fn inactive_sector_size(&self) -> Option<u32> {
+        self.state.read().inactive.as_ref().map(|t| t.sector_size)
+    }
+
     /// Suspend (`suspend = true`) or resume (`suspend = false`, atomically activating
     /// any staged `inactive` table after draining in-flight I/O via the write lock).
     pub fn set_suspended(&self, suspend: bool) {
@@ -813,8 +830,16 @@ impl DmControlRegistry {
         Ok((info, device))
     }
 
+    /// Return `true` iff any other DM slot's active or staged table depends on `dev_name`.
+    fn has_dependent(&self, dev_name: &str) -> bool {
+        self.slots
+            .iter()
+            .any(|s| s.dev_name != dev_name && s.device.depends_on(dev_name, 0))
+    }
+
     /// Stage an inactive table onto the existing persistent `Arc<DmDevice>` (`DM_TABLE_LOAD`).
     /// The staged table takes effect atomically when `DM_DEV_SUSPEND` resumes the device.
+    /// Rejects incompatible sector-size changes while another mapped device is stacked on top.
     pub fn load_table(
         &mut self,
         name: &str,
@@ -822,6 +847,17 @@ impl DmControlRegistry {
         read_only: bool,
         entries: Vec<DmTableEntry>,
     ) -> Result<DmSlotInfo, BlockError> {
+        let (dev_name, cur_ssz) = {
+            let slot = self
+                .slots
+                .iter()
+                .find(|s| s.name == name)
+                .ok_or(BlockError::NotFound)?;
+            (slot.dev_name.clone(), slot.device.sector_size())
+        };
+        if sector_size != cur_ssz && self.has_dependent(&dev_name) {
+            return Err(BlockError::Invalid);
+        }
         let slot = self
             .slots
             .iter()
@@ -835,6 +871,25 @@ impl DmControlRegistry {
     /// Suspend (`suspended = true`) or resume (`suspended = false`, atomically promoting
     /// any staged inactive table to active on the SAME `Arc<DmDevice>`).
     pub fn set_suspended(&mut self, name: &str, suspended: bool) -> Result<DmSlotInfo, BlockError> {
+        let (dev_name, cur_ssz, next_ssz) = {
+            let slot = self
+                .slots
+                .iter()
+                .find(|s| s.name == name)
+                .ok_or(BlockError::NotFound)?;
+            (
+                slot.dev_name.clone(),
+                slot.device.sector_size(),
+                slot.device.inactive_sector_size(),
+            )
+        };
+        if !suspended {
+            if let Some(new_ssz) = next_ssz {
+                if new_ssz != cur_ssz && self.has_dependent(&dev_name) {
+                    return Err(BlockError::Invalid);
+                }
+            }
+        }
         let slot = self
             .slots
             .iter()
@@ -842,6 +897,14 @@ impl DmControlRegistry {
             .ok_or(BlockError::NotFound)?;
         slot.device.set_suspended(suspended);
         Ok(slot.info())
+    }
+
+    /// Resolve a device-mapper logical name (e.g. from `/dev/mapper/<name>`) to its `dm-N` dev name.
+    pub fn dev_name_for(&self, name: &str) -> Option<String> {
+        self.slots
+            .iter()
+            .find(|s| s.name == name)
+            .map(|s| s.dev_name.clone())
     }
 
     pub fn status(&self, name: &str) -> Result<DmSlotInfo, BlockError> {

@@ -593,6 +593,37 @@ pub(super) fn yield_and_halt() {
 /// never add a divergent second exec-deny seam. If a dedicated discriminator is ever
 /// required, the correct shape is an EXPLICIT default-ALLOW anon-exec policy seam, NOT a
 /// fail-open VFS file-gate.
+/// Stream the complete executable image through SHA-256 and appraise it against
+/// the IMA/EVM reference registry keyed by its canonical VFS path identity.
+/// Zero-overhead no-op when `ImaMode::Disabled`; fails closed on I/O error or
+/// missing/mismatched digest in `ImaMode::Enforce`.
+fn appraise_exec_image_ima(
+    image: &crate::elf_loader::ExecImage,
+    canonical_path: &str,
+) -> Result<(), SyscallError> {
+    if lsm::ima_mode() == lsm::ImaMode::Disabled {
+        return Ok(());
+    }
+    let mut hasher = audit::crypto::StreamingSha256::new();
+    let mut chunk = [0u8; 4096];
+    let total_len = image.len();
+    let mut off = 0usize;
+    while off < total_len {
+        let n = (total_len - off).min(chunk.len());
+        image
+            .read_at(off, &mut chunk[..n])
+            .map_err(|_| SyscallError::EIO)?;
+        hasher.update(&chunk[..n]);
+        off += n;
+    }
+    let full_digest = hasher.finalize();
+    let ima_id = lsm::hash_ima_path(canonical_path);
+    if lsm::ima_measure_and_appraise_digest(ima_id, full_digest, None).is_err() {
+        return Err(SyscallError::EACCES);
+    }
+    Ok(())
+}
+
 pub(super) fn exec_from_bytes(
     process: crate::process::ProcessArc,
     elf_data: crate::elf_loader::ExecImage,
@@ -650,32 +681,11 @@ pub(super) fn exec_from_bytes(
             return Err(lsm_error_to_syscall(err));
         }
         // IMA/EVM measurement & appraisal hook (fast-path zero-overhead when Disabled).
-        // Streams the complete executable image through SHA-256, binds appraisal to the
-        // stable VFS path identity (never content-derived prefix hash), and fails closed
-        // on I/O error or missing/mismatched reference in Enforce mode.
-        if lsm::ima_mode() != lsm::ImaMode::Disabled {
-            let mut hasher = audit::crypto::StreamingSha256::new();
-            let mut chunk = [0u8; 4096];
-            let total_len = elf_data.len();
-            let mut off = 0usize;
-            while off < total_len {
-                let n = (total_len - off).min(chunk.len());
-                elf_data
-                    .read_at(off, &mut chunk[..n])
-                    .map_err(|_| SyscallError::EIO)?;
-                hasher.update(&chunk[..n]);
-                off += n;
-            }
-            let full_digest = hasher.finalize();
-            let ima_path = prepared_exe_path
-                .as_ref()
-                .map(|p| p.as_str())
-                .unwrap_or_else(|| core::str::from_utf8(&execfn).unwrap_or(""));
-            let ima_id = lsm::hash_ima_path(ima_path);
-            if lsm::ima_measure_and_appraise_digest(ima_id, full_digest, None).is_err() {
-                return Err(SyscallError::EACCES);
-            }
-        }
+        let ima_path = prepared_exe_path
+            .as_ref()
+            .map(|p| p.as_str())
+            .unwrap_or_else(|| core::str::from_utf8(&execfn).unwrap_or(""));
+        appraise_exec_image_ima(&elf_data, ima_path)?;
     }
 
     // (gap g1, Codex Fix): build the comm-style process name HERE — BEFORE
@@ -717,7 +727,11 @@ pub(super) fn exec_from_bytes(
             let resolved_interp = match crate::elf_loader::parse_elf_interp(&elf_data) {
                 Ok(None) => None,
                 Ok(Some(interp_path)) => {
-                    let interp_img = exec_read_file(&interp_path)?.image;
+                    let ExecReadResult {
+                        image: interp_img,
+                        canonical_path: interp_canonical,
+                        ..
+                    } = exec_read_file(&interp_path)?;
                     let interp_hash = interp_img.cached_prefix_hash().unwrap_or_else(|| {
                         audit::hash_binary_prefix(
                             interp_img.prefix_slice(EXEC_HASH_WINDOW),
@@ -728,27 +742,11 @@ pub(super) fn exec_from_bytes(
                     if let Err(err) = lsm::hook_task_exec(&exec_ctx, interp_hash) {
                         return Err(lsm_error_to_syscall(err));
                     }
-                    if lsm::ima_mode() != lsm::ImaMode::Disabled {
-                        let mut hasher = audit::crypto::StreamingSha256::new();
-                        let mut chunk = [0u8; 4096];
-                        let total_len = interp_img.len();
-                        let mut off = 0usize;
-                        while off < total_len {
-                            let n = (total_len - off).min(chunk.len());
-                            interp_img
-                                .read_at(off, &mut chunk[..n])
-                                .map_err(|_| SyscallError::EIO)?;
-                            hasher.update(&chunk[..n]);
-                            off += n;
-                        }
-                        let full_digest = hasher.finalize();
-                        let interp_ima_id = lsm::hash_ima_path(&interp_path);
-                        if lsm::ima_measure_and_appraise_digest(interp_ima_id, full_digest, None)
-                            .is_err()
-                        {
-                            return Err(SyscallError::EACCES);
-                        }
-                    }
+                    let interp_ima_path = interp_canonical
+                        .as_deref()
+                        .filter(|p| !p.is_empty())
+                        .unwrap_or(interp_path.as_str());
+                    appraise_exec_image_ima(&interp_img, interp_ima_path)?;
                     crate::elf_loader::validate_exec_image(&interp_img)
                         .map_err(|_| SyscallError::ENOEXEC)?;
                     // Reject nested PT_INTERP inside the interpreter itself (Linux fs/binfmt_elf.c).
@@ -2383,6 +2381,12 @@ pub(super) fn sys_execveat(
             if matched.interpreter.is_empty() || matched.interpreter.len() > MAX_EXEC_PATH_LEN {
                 return Err(SyscallError::EINVAL);
             }
+            // Appraise the initial binfmt_misc target image before discarding it for its interpreter.
+            let first_ima_path = first_canonical
+                .as_deref()
+                .filter(|p| !p.is_empty())
+                .unwrap_or(orig_path.as_str());
+            appraise_exec_image_ima(&first_image, first_ima_path)?;
             let script_arg_bytes: Vec<u8> = if orig_path.is_empty() {
                 let mut s = alloc::string::String::new();
                 s.try_reserve(24).map_err(|_| SyscallError::ENOMEM)?;
@@ -2423,6 +2427,12 @@ pub(super) fn sys_execveat(
             if interp_path.is_empty() || interp_path.len() > MAX_EXEC_PATH_LEN {
                 return Err(SyscallError::EINVAL);
             }
+            // Appraise the initial shebang script image before discarding it for its interpreter.
+            let first_ima_path = first_canonical
+                .as_deref()
+                .filter(|p| !p.is_empty())
+                .unwrap_or(orig_path.as_str());
+            appraise_exec_image_ima(&first_image, first_ima_path)?;
             let script_arg_bytes: Vec<u8> = if orig_path.is_empty() {
                 let mut s = alloc::string::String::new();
                 s.try_reserve(24).map_err(|_| SyscallError::ENOMEM)?;
@@ -2529,6 +2539,8 @@ fn resolve_exec_chain_at_depth<F: FnMut(&str) -> Result<ExecReadResult, SyscallE
                 if matched.interpreter.is_empty() || matched.interpreter.len() > MAX_EXEC_PATH_LEN {
                     return Err(SyscallError::EINVAL);
                 }
+                // Appraise each binfmt_misc target image before hopping to its interpreter.
+                appraise_exec_image_ima(&bytes, match_path)?;
                 cur_argv = reconstruct_argv_with_preserve(
                     matched.interpreter.as_bytes(),
                     None,
@@ -2558,6 +2570,12 @@ fn resolve_exec_chain_at_depth<F: FnMut(&str) -> Result<ExecReadResult, SyscallE
         if interp_path.is_empty() || interp_path.len() > MAX_EXEC_PATH_LEN {
             return Err(SyscallError::EINVAL);
         }
+        // Appraise each shebang script image before discarding it for its interpreter.
+        let script_ima_path = canonical_path
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .unwrap_or(cur_path.as_str());
+        appraise_exec_image_ima(&bytes, script_ima_path)?;
         // argv = [interp, optarg?, cur_path] ++ cur_argv[1..]; drop cur_argv[0].
         cur_argv = reconstruct_argv(&interp, optarg.as_deref(), cur_path.as_bytes(), &cur_argv)?;
         cur_path = interp_path; // next hop reads the interpreter file

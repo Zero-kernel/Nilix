@@ -592,6 +592,13 @@ pub fn dispatch_drm_ioctl(cmd: u32, arg: u64, owner_id: u64) -> SyscallResult {
             let mut raw = [0u8; 24];
             copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
             let fb_id = get_u32(&raw, 4);
+            let flags = get_u32(&raw, 8);
+            // Reject unsupported page-flip flags (including DRM_MODE_PAGE_FLIP_EVENT = 0x1,
+            // since async vblank event delivery over `/dev/dri/card0` is not implemented)
+            // BEFORE performing the flip so clients do not block waiting on an undelivered event.
+            if flags != 0 {
+                return Err(SyscallError::EINVAL);
+            }
             let (off, size) = drivers::drm_virtio_gpu::with_drm_device(|drm| {
                 drm.dumb_mmap_range_owned(owner_id, fb_id)
             })
@@ -849,9 +856,9 @@ pub const DM_TABLE_STATUS: u32 = 0xC138_FD0C;
 const DM_IOCTL_HDR_SIZE: usize = 312;
 const DM_READONLY_FLAG: u32 = 1 << 0;
 const DM_SUSPEND_FLAG: u32 = 1 << 1;
-const DM_BUFFER_FULL_FLAG: u32 = 1 << 3;
 const DM_ACTIVE_PRESENT_FLAG: u32 = 1 << 5;
 const DM_INACTIVE_PRESENT_FLAG: u32 = 1 << 6;
+const DM_BUFFER_FULL_FLAG: u32 = 1 << 8;
 
 // Linux x86-64 `struct dm_ioctl` exact field offsets (verified against <linux/dm-ioctl.h>):
 //   0: version[3] (12 bytes)
@@ -898,6 +905,27 @@ fn decode_hex_key_32(hex: &str) -> Result<[u8; 32], SyscallError> {
     Ok(key)
 }
 
+fn resolve_dm_backing_device(
+    dev_tok: &str,
+) -> Result<alloc::sync::Arc<dyn block::BlockDevice>, SyscallError> {
+    if !dev_tok.contains('/') {
+        if let Some((maj_s, min_s)) = dev_tok.split_once(':') {
+            let maj: u32 = maj_s.parse().map_err(|_| SyscallError::EINVAL)?;
+            let min: u32 = min_s.parse().map_err(|_| SyscallError::EINVAL)?;
+            return block::get_device_by_major_minor(maj, min).ok_or(SyscallError::ENOENT);
+        }
+    }
+    if let Some(dm_name) = dev_tok.strip_prefix("/dev/mapper/") {
+        let dev_name = block::dm::GLOBAL_DM_REGISTRY
+            .lock()
+            .dev_name_for(dm_name)
+            .ok_or(SyscallError::ENOENT)?;
+        return block::get_device(&dev_name).ok_or(SyscallError::ENOENT);
+    }
+    let dev_short = dev_tok.strip_prefix("/dev/").unwrap_or(dev_tok);
+    block::get_device(dev_short).ok_or(SyscallError::ENOENT)
+}
+
 fn fill_dm_hdr_status(hdr: &mut [u8; DM_IOCTL_HDR_SIZE], info: &block::dm::DmSlotInfo) {
     // version = 4.48.0
     put_u32(hdr, 0, 4);
@@ -920,8 +948,8 @@ fn fill_dm_hdr_status(hdr: &mut [u8; DM_IOCTL_HDR_SIZE], info: &block::dm::DmSlo
         flags |= DM_INACTIVE_PRESENT_FLAG;
     }
     put_u32(hdr, DM_OFF_FLAGS, flags);
-    // dev (u64 at offset 40): makedev(253, minor)
-    let rdev = ((block::dm::DM_DEV_MAJOR as u64) << 8) | (info.minor as u64);
+    // dev (u64 at offset 40): Linux new_encode_dev(253, minor), matching devfs stat.rdev.
+    let rdev = crate::devfs::make_dev(block::dm::DM_DEV_MAJOR, info.minor) as u64;
     put_u64(hdr, DM_OFF_DEV, rdev);
 }
 
@@ -991,7 +1019,10 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             let info = block::dm::GLOBAL_DM_REGISTRY
                 .lock()
                 .set_suspended(name, suspend)
-                .map_err(|_| SyscallError::ENOENT)?;
+                .map_err(|e| match e {
+                    block::BlockError::NotFound => SyscallError::ENOENT,
+                    _ => SyscallError::EINVAL,
+                })?;
             fill_dm_hdr_status(&mut hdr, &info);
             copy_to_user_safe(arg as *mut u8, &hdr).map_err(|_| SyscallError::EFAULT)?;
             Ok(0)
@@ -1033,8 +1064,10 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                     put_u64(&mut rec, 0, sp.sector_start_512);
                     put_u64(&mut rec, 8, sp.length_512);
                     put_u32(&mut rec, 16, 0);
+                    // Linux dm_target_spec.next is the cumulative offset from `data_start`
+                    // (the start of the first record) to the next record, or 0 for the final record.
                     let next_off = if i + 1 < specs.len() {
-                        rec_len as u32
+                        (cursor - data_start + rec_len) as u32
                     } else {
                         0
                     };
@@ -1059,32 +1092,40 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             let list = block::dm::GLOBAL_DM_REGISTRY.lock().list();
             let data_size = get_u32(&hdr, DM_OFF_DATA_SIZE) as usize;
             let data_start = (get_u32(&hdr, DM_OFF_DATA_START) as usize).max(DM_IOCTL_HDR_SIZE);
-            if !list.is_empty() && data_size > data_start {
-                let mut cursor = data_start;
-                for (i, item) in list.iter().enumerate() {
-                    let name_bytes = item.name.as_bytes();
-                    let entry_len = (12 + name_bytes.len() + 1 + 7) & !7;
-                    if cursor + entry_len > data_size {
-                        break;
+            let mut buffer_full = false;
+            if !list.is_empty() {
+                if data_size <= data_start {
+                    buffer_full = true;
+                } else {
+                    let mut cursor = data_start;
+                    for (i, item) in list.iter().enumerate() {
+                        let name_bytes = item.name.as_bytes();
+                        let entry_len = (12 + name_bytes.len() + 1 + 7) & !7;
+                        let mut entry = [0u8; 160];
+                        if entry_len > entry.len() || cursor.saturating_add(entry_len) > data_size {
+                            buffer_full = true;
+                            break;
+                        }
+                        let rdev =
+                            crate::devfs::make_dev(block::dm::DM_DEV_MAJOR, item.minor) as u64;
+                        put_u64(&mut entry, 0, rdev);
+                        let next_off = if i + 1 < list.len() {
+                            entry_len as u32
+                        } else {
+                            0
+                        };
+                        put_u32(&mut entry, 8, next_off);
+                        let copy_n = name_bytes.len().min(127);
+                        entry[12..12 + copy_n].copy_from_slice(&name_bytes[..copy_n]);
+                        copy_to_user_safe((arg as usize + cursor) as *mut u8, &entry[..entry_len])
+                            .map_err(|_| SyscallError::EFAULT)?;
+                        cursor += entry_len;
                     }
-                    let mut entry = [0u8; 160];
-                    let rdev = ((block::dm::DM_DEV_MAJOR as u64) << 8) | (item.minor as u64);
-                    put_u64(&mut entry, 0, rdev);
-                    let next_off = if i + 1 < list.len() {
-                        entry_len as u32
-                    } else {
-                        0
-                    };
-                    put_u32(&mut entry, 8, next_off);
-                    let copy_n = name_bytes.len().min(127);
-                    entry[12..12 + copy_n].copy_from_slice(&name_bytes[..copy_n]);
-                    copy_to_user_safe(
-                        (arg as usize + cursor) as *mut u8,
-                        &entry[..entry_len.min(entry.len())],
-                    )
-                    .map_err(|_| SyscallError::EFAULT)?;
-                    cursor += entry_len;
                 }
+            }
+            if buffer_full {
+                let cur_flags = get_u32(&hdr, DM_OFF_FLAGS);
+                put_u32(&mut hdr, DM_OFF_FLAGS, cur_flags | DM_BUFFER_FULL_FLAG);
             }
             copy_to_user_safe(arg as *mut u8, &hdr).map_err(|_| SyscallError::EFAULT)?;
             Ok(0)
@@ -1092,14 +1133,19 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
         DM_TABLE_LOAD => {
             require_dev_admin()?;
             let name = dm_cstr(&hdr[48..176]);
-            let data_size = (get_u32(&hdr, DM_OFF_DATA_SIZE) as usize).min(64 * 1024);
+            let raw_data_size = get_u32(&hdr, DM_OFF_DATA_SIZE) as usize;
             let data_start = get_u32(&hdr, DM_OFF_DATA_START) as usize;
-            let target_count =
-                (get_u32(&hdr, DM_OFF_TARGET_COUNT) as usize).min(block::dm::DM_MAX_TARGETS);
+            let target_count = get_u32(&hdr, DM_OFF_TARGET_COUNT) as usize;
             let read_only = (get_u32(&hdr, DM_OFF_FLAGS) & DM_READONLY_FLAG) != 0;
-            if data_start < DM_IOCTL_HDR_SIZE || data_size < data_start || target_count == 0 {
+            if data_start < DM_IOCTL_HDR_SIZE
+                || raw_data_size < data_start
+                || raw_data_size > 64 * 1024
+                || target_count == 0
+                || target_count > block::dm::DM_MAX_TARGETS
+            {
                 return Err(SyscallError::EINVAL);
             }
+            let data_size = raw_data_size;
             // Linux dm_target_spec always expresses sector_start, length, and backing
             // start_sector in 512-byte sectors. Validate strict u64 parsing and convert
             // cleanly when backing devices use >512-byte logical sectors (e.g. 4 KiB NVMe).
@@ -1118,7 +1164,7 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                 .map_err(|_| SyscallError::ENOMEM)?;
             let mut off = data_start;
             let mut common_sector_size: Option<u32> = None;
-            for _ in 0..target_count {
+            for target_idx in 0..target_count {
                 // struct dm_target_spec (40 bytes): sector_start(8), length(8), status(4), next(4), target_type[16]
                 if off + 40 > data_size {
                     return Err(SyscallError::EINVAL);
@@ -1128,14 +1174,31 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                     .map_err(|_| SyscallError::EFAULT)?;
                 let logical_start_512 = get_u64(&spec, 0);
                 let sector_count_512 = get_u64(&spec, 8);
-                let next_rel = get_u32(&spec, 20) as usize;
+                let next_field = get_u32(&spec, 20) as usize;
                 let ttype = dm_cstr(&spec[24..40]);
 
-                let params_len = if next_rel > 40 {
-                    (next_rel - 40).min(256)
+                let is_last = target_idx + 1 == target_count;
+                let next_abs = if is_last {
+                    data_size
                 } else {
-                    (data_size - (off + 40)).min(256)
+                    if next_field == 0 {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    // Linux dm_target_spec.next is offset from data_start (for target 0 this
+                    // equals relative offset; reject any non-advancing or out-of-bounds offset).
+                    let abs = data_start
+                        .checked_add(next_field)
+                        .ok_or(SyscallError::EINVAL)?;
+                    if abs <= off + 40 || abs > data_size {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    abs
                 };
+                let params_avail = next_abs - (off + 40);
+                if params_avail > 256 {
+                    return Err(SyscallError::EINVAL);
+                }
+                let params_len = params_avail;
                 let mut params_buf = [0u8; 256];
                 if params_len > 0 {
                     copy_from_user_safe(
@@ -1176,8 +1239,7 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                         if parts.next().is_some() {
                             return Err(SyscallError::EINVAL);
                         }
-                        let dev_short = dev_tok.strip_prefix("/dev/").unwrap_or(dev_tok);
-                        let target = block::get_device(dev_short).ok_or(SyscallError::ENOENT)?;
+                        let target = resolve_dm_backing_device(dev_tok)?;
                         let tssz = target.sector_size();
                         if tssz < block::DEFAULT_SECTOR_SIZE || !tssz.is_power_of_two() {
                             return Err(SyscallError::EINVAL);
@@ -1222,8 +1284,7 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                         if parts.next().is_some() {
                             return Err(SyscallError::EINVAL);
                         }
-                        let dev_short = dev_tok.strip_prefix("/dev/").unwrap_or(dev_tok);
-                        let target = block::get_device(dev_short).ok_or(SyscallError::ENOENT)?;
+                        let target = resolve_dm_backing_device(dev_tok)?;
                         let tssz = target.sector_size();
                         if tssz < block::DEFAULT_SECTOR_SIZE || !tssz.is_power_of_two() {
                             return Err(SyscallError::EINVAL);
@@ -1248,10 +1309,10 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                     _ => return Err(SyscallError::EINVAL),
                 };
                 parsed.push(item);
-                if next_rel == 0 {
-                    break;
-                }
-                off = off.saturating_add(next_rel);
+                off = next_abs;
+            }
+            if parsed.len() != target_count {
+                return Err(SyscallError::EINVAL);
             }
 
             let sector_size = common_sector_size.unwrap_or(block::DEFAULT_SECTOR_SIZE);

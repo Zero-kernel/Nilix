@@ -909,6 +909,23 @@ impl BlockDeviceRegistry {
             .map(|registered| Arc::clone(&registered.device))
     }
 
+    /// Look up a device by `(major, minor)` pair, honoring `dev_minor_override()`.
+    pub fn get_by_major_minor(&self, major: u32, minor: u32) -> Option<Arc<dyn BlockDevice>> {
+        let devices = self.devices.read();
+        devices
+            .iter()
+            .flatten()
+            .find(|registered| {
+                registered.device.dev_major() == major
+                    && registered
+                        .device
+                        .dev_minor_override()
+                        .unwrap_or(registered.minor)
+                        == minor
+            })
+            .map(|registered| Arc::clone(&registered.device))
+    }
+
     /// Get list of all registered device names.
     pub fn list_devices(&self) -> Result<Vec<String>, BlockError> {
         let devices = self.devices.read();
@@ -1079,6 +1096,11 @@ pub fn get_device_mq_deadline_config(name: &str) -> mq_deadline::MqDeadlineConfi
 /// Get a block device by minor number.
 pub fn get_device_by_minor(minor: u32) -> Option<Arc<dyn BlockDevice>> {
     BLOCK_REGISTRY.get_by_minor(minor)
+}
+
+/// Get a block device by `(major, minor)` device numbers (matching devfs `rdev`).
+pub fn get_device_by_major_minor(major: u32, minor: u32) -> Option<Arc<dyn BlockDevice>> {
+    BLOCK_REGISTRY.get_by_major_minor(major, minor)
 }
 
 /// Get the minor number for a registered block device by name.

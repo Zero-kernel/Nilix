@@ -890,14 +890,23 @@ pub fn push_mouse_packet_irq(buttons: u8, dx: i8, dy: i8, wheel: i8) {
     }
 }
 
-/// Non-blocking read of 24-byte `struct input_event` records from `/dev/input/event1`.
-pub fn read_mouse_evdev(buf: &mut [u8]) -> Result<usize, SyscallError> {
+/// Current write head of `/dev/input/event1` used to initialize each new open FD's read cursor.
+pub fn mouse_evdev_current_head() -> u64 {
+    MOUSE_EVDEV_HEAD.load(Ordering::Acquire)
+}
+
+/// Non-blocking read of 24-byte `struct input_event` records from `/dev/input/event1`
+/// using a caller-owned per-open-FD cursor so concurrent readers never steal each other's events.
+pub fn read_mouse_evdev_with_cursor(
+    cursor_ref: &mut u64,
+    buf: &mut [u8],
+) -> Result<usize, SyscallError> {
     if buf.len() < INPUT_EVENT_SIZE {
         return Err(SyscallError::EINVAL);
     }
     let max_events = buf.len() / INPUT_EVENT_SIZE;
     let mut written = 0usize;
-    let mut cursor = MOUSE_EVDEV_TAIL.load(Ordering::Acquire);
+    let mut cursor = *cursor_ref;
     let head = MOUSE_EVDEV_HEAD.load(Ordering::Acquire);
     let oldest = head.saturating_sub(EVDEV_RING_CAPACITY as u64);
     if cursor < oldest {
@@ -919,12 +928,20 @@ pub fn read_mouse_evdev(buf: &mut [u8]) -> Result<usize, SyscallError> {
             SlotReadResult::NotYetPublished => break,
         }
     }
-    MOUSE_EVDEV_TAIL.store(cursor, Ordering::Release);
+    *cursor_ref = cursor;
     if written == 0 {
         Err(SyscallError::EAGAIN)
     } else {
         Ok(written * INPUT_EVENT_SIZE)
     }
+}
+
+/// Non-blocking read of 24-byte `struct input_event` records using the legacy shared tail cursor.
+pub fn read_mouse_evdev(buf: &mut [u8]) -> Result<usize, SyscallError> {
+    let mut cursor = MOUSE_EVDEV_TAIL.load(Ordering::Acquire);
+    let res = read_mouse_evdev_with_cursor(&mut cursor, buf);
+    MOUSE_EVDEV_TAIL.store(cursor, Ordering::Release);
+    res
 }
 
 /// Inject 24-byte `struct input_event` records into `/dev/input/event1`.

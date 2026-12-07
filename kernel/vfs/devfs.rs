@@ -1343,6 +1343,40 @@ fn alloc_drm_owner_id() -> Result<u64, FsError> {
         .map_err(|_| FsError::NoSpace)
 }
 
+/// Overlay bytes from any resident uptodate `PAGE_CACHE` pages covering
+/// `[offset, offset + dst.len())` so `pread`/`read` sees live `MAP_SHARED` writes.
+fn overlay_drm_read_from_page_cache(offset: u64, dst: &mut [u8]) {
+    if dst.is_empty() {
+        return;
+    }
+    let mut cursor = offset;
+    let mut pos = 0usize;
+    while pos < dst.len() {
+        let page_index = cursor / mm::PAGE_SIZE as u64;
+        let page_off = (cursor % mm::PAGE_SIZE as u64) as usize;
+        let chunk = (dst.len() - pos).min(mm::PAGE_SIZE - page_off);
+        if let Some(page) = mm::PAGE_CACHE.find_get_page(DRM_CARD_PAGE_CACHE_ID, page_index) {
+            if page.is_uptodate() {
+                #[cfg(not(any(test, feature = "host_harness")))]
+                {
+                    let virt = (page.physical_address() + mm::page_table::PHYSICAL_MEMORY_OFFSET)
+                        as *const u8;
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            virt.add(page_off),
+                            dst[pos..].as_mut_ptr(),
+                            chunk,
+                        );
+                    }
+                }
+            }
+            page.put();
+        }
+        pos += chunk;
+        cursor = cursor.saturating_add(chunk as u64);
+    }
+}
+
 /// Mirror bytes written via `pwrite`/`write` into any resident `PAGE_CACHE` pages covering
 /// `[offset, offset + data.len())` so `MAP_SHARED` mappings and `flush_drm_dumb_pages` stay
 /// coherent with direct file writes.
@@ -1583,10 +1617,14 @@ impl Inode for DrmClientInode {
         Ok(prepared.finalize(inode, flags, true))
     }
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
-        drivers::drm_virtio_gpu::with_drm_device(|drm| {
+        let n = drivers::drm_virtio_gpu::with_drm_device(|drm| {
             drm.read_dumb_at_owned(self.owner_id, offset, buf)
         })
-        .map_err(|_| FsError::PermDenied)
+        .map_err(|_| FsError::PermDenied)?;
+        if n > 0 {
+            overlay_drm_read_from_page_cache(offset, &mut buf[..n]);
+        }
+        Ok(n)
     }
     fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
         let written = drivers::drm_virtio_gpu::with_drm_device(|drm| {
@@ -1717,7 +1755,17 @@ impl Inode for MouseEvdevDevInode {
         flags: OpenFlags,
         prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
-        let inode: Arc<dyn Inode> = self;
+        if flags.is_path() {
+            let inode: Arc<dyn Inode> = self;
+            return Ok(prepared.finalize(inode, flags, false));
+        }
+        let opened = Arc::try_new(MouseEvdevOpenInode {
+            fs_id: self.fs_id,
+            ino: self.ino,
+            cursor: Mutex::new(kernel_core::evdev::mouse_evdev_current_head()),
+        })
+        .map_err(|_| FsError::NoMem)?;
+        let inode: Arc<dyn Inode> = opened;
         Ok(prepared.finalize(inode, flags, false))
     }
     fn read_at(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
@@ -1734,8 +1782,66 @@ impl Inode for MouseEvdevDevInode {
     }
 }
 
+/// Per-open `/dev/input/event1` file handle carrying an independent ring cursor.
+struct MouseEvdevOpenInode {
+    fs_id: u64,
+    ino: u64,
+    cursor: Mutex<u64>,
+}
+
+impl Inode for MouseEvdevOpenInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::char_device(0o660),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: make_dev(
+                kernel_core::evdev::INPUT_DEV_MAJOR,
+                kernel_core::evdev::EVDEV_MOUSE_MINOR,
+            ),
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+    fn read_at(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let mut cursor = self.cursor.lock();
+        kernel_core::evdev::read_mouse_evdev_with_cursor(&mut cursor, buf)
+            .map_err(crate::devpts::syscall_to_fs_error)
+    }
+    fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        kernel_core::evdev::write_mouse_evdev(data).map_err(crate::devpts::syscall_to_fs_error)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
 pub(crate) fn is_mouse_evdev_inode(inode: &dyn Inode) -> bool {
-    inode.as_any().is::<MouseEvdevDevInode>()
+    inode.as_any().is::<MouseEvdevOpenInode>() || inode.as_any().is::<MouseEvdevDevInode>()
 }
 
 /// `/dev/input/mice` (13:63) multiplexed legacy PS/2 3-byte mouse stream.
@@ -2412,7 +2518,7 @@ impl Inode for DevMountDirInode {
 
 /// Create device number from major and minor
 #[inline]
-fn make_dev(major: u32, minor: u32) -> u32 {
+pub(crate) fn make_dev(major: u32, minor: u32) -> u32 {
     ((major & 0xFFF) << 8) | (minor & 0xFF) | ((minor & 0xFFF00) << 12)
 }
 

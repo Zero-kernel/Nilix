@@ -1292,6 +1292,10 @@ pub(super) fn sys_read(
         coverage::trace_pc(1000); // sys_read entry
     }
 
+    // Clamp oversized read counts BEFORE descriptor classification so sockets
+    // retain short-I/O classification instead of falling through to `Other`.
+    let count = count.min(MAX_RW_SIZE);
+
     // Single-lock compact classification: pipes, regular files, and
     // event/timer/signal FDs stay on the 40-byte `FastRwLookup` fast path;
     // sockets, consoles, and other descriptors populate `slow_slot` under
@@ -1410,8 +1414,7 @@ pub(super) fn sys_read(
             );
         }
         RwFdLookup::Vsock(resolved) => {
-            let nonblock = resolved.nonblock;
-            return super::vsock_sock::sys_vsock_recvfrom(&resolved, buf, count, nonblock);
+            return super::vsock_sock::sys_vsock_recvfrom(&resolved, buf, count, 0);
         }
         RwFdLookup::Direct(direct) => (None, Some(direct)),
         RwFdLookup::EventFd { id, rights, cached } => {
@@ -1593,6 +1596,10 @@ pub(super) fn sys_write(
         coverage::trace_pc(1010); // sys_write entry
     }
 
+    // Clamp oversized write counts BEFORE descriptor classification so sockets
+    // retain short-I/O classification instead of falling through to `Other`.
+    let count = count.min(MAX_RW_SIZE);
+
     // Single-lock compact classification: pipes, regular files, and eventfd
     // stay on the 40-byte `FastRwLookup` fast path; sockets, consoles, and
     // other descriptors populate `slow_slot` under the same `Process` lock.
@@ -1679,7 +1686,7 @@ pub(super) fn sys_write(
             return sys_sendto_resolved(resolved, buf, count, 0, core::ptr::null(), 0);
         }
         RwFdLookup::Vsock(resolved) => {
-            return super::vsock_sock::sys_vsock_sendto(&resolved, buf, count);
+            return super::vsock_sock::sys_vsock_sendto(&resolved, buf, count, 0);
         }
         RwFdLookup::Direct(direct) => (None, Some(direct)),
         RwFdLookup::EventFd { id, rights, cached } => {
@@ -2525,11 +2532,12 @@ pub(super) fn sys_readv(fd: i32, iov: *const Iovec, iovcnt: usize) -> SyscallRes
                 if iov.iov_len == 0 {
                     continue;
                 }
+                let flags = if total > 0 { 0x0040u32 } else { 0u32 };
                 let n = super::vsock_sock::sys_vsock_recvfrom(
                     &resolved,
                     iov.iov_base as *mut u8,
                     iov.iov_len,
-                    resolved.nonblock || total > 0,
+                    flags,
                 );
                 match n {
                     Ok(0) => break,

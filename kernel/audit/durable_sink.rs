@@ -327,19 +327,33 @@ pub fn is_durable_sink_enabled() -> bool {
     DURABLE_SINK_ENABLED.load(Ordering::Acquire)
 }
 
-/// Export one finalized `AuditEvent` into the global durable sink.
-/// Returns `true` only when the sink actually accepted and wrote the event.
+/// Outcome of attempting to export one finalized audit event to the global durable sink.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DurableExportOutcome {
+    /// Event was durably written into the sink.
+    Exported,
+    /// Sink lock was transiently contended; caller should retry later without advancing cursor.
+    Contended,
+    /// Durable sink is disabled or returned a backend write error.
+    Failed,
+}
+
+/// Export one finalized `AuditEvent` into the global durable sink, distinguishing
+/// transient lock contention from permanent backend failure.
 #[inline]
-pub fn export_event_if_enabled(event: &AuditEvent) -> bool {
+pub fn export_event_if_enabled(event: &AuditEvent) -> DurableExportOutcome {
     if !DURABLE_SINK_ENABLED.load(Ordering::Acquire) {
-        return false;
+        return DurableExportOutcome::Failed;
     }
-    if let Some(guard) = GLOBAL_DURABLE_SINK.try_lock() {
-        if let Some(ref pipeline) = *guard {
-            return pipeline.export_event(event).is_ok();
+    let Some(guard) = GLOBAL_DURABLE_SINK.try_lock() else {
+        return DurableExportOutcome::Contended;
+    };
+    if let Some(ref pipeline) = *guard {
+        if pipeline.export_event(event).is_ok() {
+            return DurableExportOutcome::Exported;
         }
     }
-    false
+    DurableExportOutcome::Failed
 }
 
 /// Snapshot global durable audit sink statistics (if enabled).
