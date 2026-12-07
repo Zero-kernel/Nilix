@@ -1872,6 +1872,19 @@ pub(crate) struct TcpReplyBinding {
     operation_token: u64,
 }
 
+impl TcpReplyBinding {
+    /// Returns `true` iff this binding represents an initial active-open SYN
+    /// (socket still in `Closed` with `active_open_pending == true`), where
+    /// ARP parking publishes `SynSent` immediately.
+    pub(crate) fn is_active_open_initial(&self) -> bool {
+        self.sock
+            .tcp
+            .lock()
+            .as_ref()
+            .is_some_and(|ts| ts.control.active_open_pending)
+    }
+}
+
 impl core::fmt::Debug for TcpReplyBinding {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("TcpReplyBinding")
@@ -1942,6 +1955,7 @@ struct DataRetransmitWork {
     net_ns_id: u64,
     seq: u32,
     ack_generation: u64,
+    is_zero_window_probe: bool,
 }
 
 struct FinRetransmitWork {
@@ -4127,6 +4141,7 @@ impl TcpReplyOperation<'_> {
             && tcp_state.control.pending_handshake.is_none()
             && response.flags == TCP_FLAG_SYN
             && response.seq_num == tcp_state.control.iss
+            && response.ack_num == 0
             && tcp_state.control.tfo_syn_data_len > 0
             && !tcp_state.control.tfo_syn_fallback_sent
         {
@@ -4194,12 +4209,31 @@ impl TcpReplyOperation<'_> {
                             }
                         }
                     } else if let Some(front) = tcp_state.control.send_buffer.get_mut(0) {
-                        let unacked_len = front
-                            .seq
-                            .wrapping_add(front.data.len() as u32)
-                            .wrapping_sub(ack_num)
-                            as usize;
-                        if usize::from(pending.tfo_retransmitted_len) < unacked_len {
+                        // Allocation-free OOM fallback: trim any partially acknowledged
+                        // prefix in place so retries never re-send already-ACKed bytes.
+                        let acked_prefix = if seq_gt(ack_num, front.seq) {
+                            (ack_num.wrapping_sub(front.seq) as usize).min(front.data.len())
+                        } else {
+                            0
+                        };
+                        if acked_prefix > 0 {
+                            front.data.drain_prefix(acked_prefix);
+                            front.seq = ack_num;
+                            tcp_state.control.send_buffer_bytes = tcp_state
+                                .control
+                                .send_buffer_bytes
+                                .saturating_sub(acked_prefix);
+                            self.guard
+                                .table
+                                .uncharge_ns_send_residual(sock.net_ns_id, acked_prefix);
+                            tcp_state.control.ns_charged_send_bytes = tcp_state
+                                .control
+                                .ns_charged_send_bytes
+                                .saturating_sub(acked_prefix);
+                        }
+                        if pending.snd_wnd > 0
+                            && usize::from(pending.tfo_retransmitted_len) < front.data.len()
+                        {
                             front.retransmit_pending = true;
                         }
                     }
@@ -5739,7 +5773,10 @@ impl SocketTable {
         let charged = tcb.ns_charged_recv_bytes;
         if live == charged {
             if live == 0 {
-                self.per_ns_recv_bytes.lock().remove(&ns_id);
+                let mut counts = self.per_ns_recv_bytes.lock();
+                if counts.get(&ns_id).copied() == Some(0) {
+                    counts.remove(&ns_id);
+                }
             }
             return;
         }
@@ -11447,6 +11484,13 @@ impl SocketTable {
                 && response.flags == pending.response_flags
                 && response.seq_num == pending.response_seq
                 && response.ack_num == pending.response_ack
+        } else if tcp_state.control.state == TcpState::SynSent
+            && tcp_state.control.tfo_syn_data_len > 0
+            && !tcp_state.control.tfo_syn_fallback_sent
+        {
+            response.flags == TCP_FLAG_SYN
+                && response.seq_num == tcp_state.control.iss
+                && response.ack_num == 0
         } else {
             tcp_state.control.state == TcpState::SynReceived
                 && response.flags & (TCP_FLAG_SYN | TCP_FLAG_ACK) == (TCP_FLAG_SYN | TCP_FLAG_ACK)
@@ -12831,21 +12875,27 @@ impl SocketTable {
                     rctx.remote_port = header.src_port;
                     if hook_net_recv(&sock.label.creator, &rctx, payload.len()).is_ok()
                         && payload.len() <= available as usize
-                        && tcp_state
-                            .control
-                            .recv_buffer
-                            .ensure_capacity_for(payload.len())
-                            .is_ok()
                     {
                         if let Ok(reserved) =
                             self.try_reserve_ns_recv_staged(sock.net_ns_id, payload.len())
                         {
-                            if let Ok(copy) =
-                                AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, payload)
+                            if tcp_state
+                                .control
+                                .recv_buffer
+                                .ensure_capacity_for(payload.len())
+                                .is_ok()
                             {
-                                accepted_synack_len = payload.len();
-                                available = available.saturating_sub(accepted_synack_len as u32);
-                                staged_synack_payload = Some((copy, reserved));
+                                if let Ok(copy) = AdmittedVec::try_copy_from_slice(
+                                    HeapClass::SocketPayload,
+                                    payload,
+                                ) {
+                                    accepted_synack_len = payload.len();
+                                    available =
+                                        available.saturating_sub(accepted_synack_len as u32);
+                                    staged_synack_payload = Some((copy, reserved));
+                                } else {
+                                    self.uncharge_ns_recv_residual(sock.net_ns_id, reserved);
+                                }
                             } else {
                                 self.uncharge_ns_recv_residual(sock.net_ns_id, reserved);
                             }
@@ -12905,31 +12955,34 @@ impl SocketTable {
                     tcp_state.control.snd_nxt
                 };
                 let ack_observed_at = self.time_wait_now();
-                let tfo_unacked_slice: &[u8] = if tcp_state.control.tfo_syn_data_len > 0
-                    && header.ack_num != tcp_state.control.snd_nxt
-                {
-                    if let Some(front) = tcp_state.control.send_buffer.get(0) {
-                        let off = header.ack_num.wrapping_sub(front.seq) as usize;
-                        if off < front.data.len() {
-                            &front.data.as_slice()[off..]
+                let (tfo_unacked_slice, tfo_partial_ack): (&[u8], bool) =
+                    if tcp_state.control.tfo_syn_data_len > 0
+                        && header.ack_num != tcp_state.control.snd_nxt
+                    {
+                        if let Some(front) = tcp_state.control.send_buffer.get(0) {
+                            let off = header.ack_num.wrapping_sub(front.seq) as usize;
+                            if off < front.data.len() {
+                                (&front.data.as_slice()[off..], off > 0)
+                            } else {
+                                (&[], false)
+                            }
                         } else {
-                            &[]
+                            (&[], false)
                         }
                     } else {
-                        &[]
-                    }
-                } else {
-                    &[]
-                };
+                        (&[], false)
+                    };
                 let max_inline_resend = (peer_snd_wnd as usize).min(effective_wire_seg);
                 let tfo_inline_resend =
                     &tfo_unacked_slice[..tfo_unacked_slice.len().min(max_inline_resend)];
 
-                // Pre-build MSS-sized replacement segments when the unacked TFO SYN
-                // payload exceeds what was replayed inline or exceeds `effective_wire_seg`.
+                // Pre-build MSS-sized replacement segments whenever the peer partially
+                // acknowledged TFO SYN bytes, when unacked bytes remain past the 3rd-ACK
+                // inline replay, or when the unacked slice exceeds `effective_wire_seg`.
                 let mut staged_tfo_segments: Option<AdmittedVec<crate::tcp::TcpSegment>> = None;
                 if !tfo_unacked_slice.is_empty()
-                    && (tfo_inline_resend.len() < tfo_unacked_slice.len()
+                    && (tfo_partial_ack
+                        || tfo_inline_resend.len() < tfo_unacked_slice.len()
                         || tfo_unacked_slice.len() > effective_wire_seg.max(1))
                 {
                     let chunk_lim = effective_wire_seg.max(1);
@@ -12978,7 +13031,10 @@ impl SocketTable {
                                     retrans_count: 0,
                                     sacked: false,
                                     lost: false,
-                                    retransmit_pending: true,
+                                    // RFC 9293 §3.8.6.1: keep TFO tail behind a zero window
+                                    // out of active loss recovery until a window update opens
+                                    // `snd_wnd` or a persist probe runs.
+                                    retransmit_pending: peer_snd_wnd > 0,
                                     retransmit_in_flight: false,
                                     retransmit_requires_rto: false,
                                     tx_reject_count: 0,
@@ -13231,14 +13287,12 @@ impl SocketTable {
                         decode_window(header.window, tcp_state.control.effective_snd_wscale());
 
                     // Use seq_gt/seq_ge for wraparound-safe window update (RFC 793)
-                    if seq_gt(header.seq_num, tcp_state.control.snd_wl1)
-                        || (header.seq_num == tcp_state.control.snd_wl1
-                            && seq_ge(header.ack_num, tcp_state.control.snd_wl2))
-                    {
-                        tcp_state.control.snd_wnd = peer_adv_wnd;
-                        tcp_state.control.snd_wl1 = header.seq_num;
-                        tcp_state.control.snd_wl2 = header.ack_num;
-                    }
+                    Self::apply_peer_window_update(
+                        &mut tcp_state.control,
+                        peer_adv_wnd,
+                        header.seq_num,
+                        header.ack_num,
+                    );
 
                     // Defer sender/EPOLLOUT wakeup until after drop(guard)
                     // (calling wake_tcp_waiters under sock.tcp would re-lock sock.tcp)
@@ -13660,16 +13714,14 @@ impl SocketTable {
                         self.time_wait_now(),
                     );
 
-                    if seq_gt(header.seq_num, tcp_state.control.snd_wl1)
-                        || (header.seq_num == tcp_state.control.snd_wl1
-                            && seq_ge(header.ack_num, tcp_state.control.snd_wl2))
-                    {
-                        // Apply window scaling when updating send window
-                        tcp_state.control.snd_wnd =
-                            decode_window(header.window, tcp_state.control.effective_snd_wscale());
-                        tcp_state.control.snd_wl1 = header.seq_num;
-                        tcp_state.control.snd_wl2 = header.ack_num;
-                    }
+                    let peer_adv_wnd =
+                        decode_window(header.window, tcp_state.control.effective_snd_wscale());
+                    Self::apply_peer_window_update(
+                        &mut tcp_state.control,
+                        peer_adv_wnd,
+                        header.seq_num,
+                        header.ack_num,
+                    );
                 } else {
                     let dup_ack = self.build_tcb_ack(
                         &mut tcp_state.control,
@@ -14065,16 +14117,14 @@ impl SocketTable {
                         self.time_wait_now(),
                     );
 
-                    if seq_gt(header.seq_num, tcp_state.control.snd_wl1)
-                        || (header.seq_num == tcp_state.control.snd_wl1
-                            && seq_ge(header.ack_num, tcp_state.control.snd_wl2))
-                    {
-                        // Apply window scaling when updating send window
-                        tcp_state.control.snd_wnd =
-                            decode_window(header.window, tcp_state.control.effective_snd_wscale());
-                        tcp_state.control.snd_wl1 = header.seq_num;
-                        tcp_state.control.snd_wl2 = header.ack_num;
-                    }
+                    let peer_adv_wnd =
+                        decode_window(header.window, tcp_state.control.effective_snd_wscale());
+                    Self::apply_peer_window_update(
+                        &mut tcp_state.control,
+                        peer_adv_wnd,
+                        header.seq_num,
+                        header.ack_num,
+                    );
                 } else {
                     let dup_ack = self.build_tcb_ack(
                         &mut tcp_state.control,
@@ -14434,16 +14484,14 @@ impl SocketTable {
                         self.time_wait_now(),
                     );
 
-                    if seq_gt(header.seq_num, tcp_state.control.snd_wl1)
-                        || (header.seq_num == tcp_state.control.snd_wl1
-                            && seq_ge(header.ack_num, tcp_state.control.snd_wl2))
-                    {
-                        // Apply window scaling when updating send window
-                        tcp_state.control.snd_wnd =
-                            decode_window(header.window, tcp_state.control.effective_snd_wscale());
-                        tcp_state.control.snd_wl1 = header.seq_num;
-                        tcp_state.control.snd_wl2 = header.ack_num;
-                    }
+                    let peer_adv_wnd =
+                        decode_window(header.window, tcp_state.control.effective_snd_wscale());
+                    Self::apply_peer_window_update(
+                        &mut tcp_state.control,
+                        peer_adv_wnd,
+                        header.seq_num,
+                        header.ack_num,
+                    );
                 } else {
                     let dup_ack = self.build_tcb_ack(
                         &mut tcp_state.control,
@@ -14527,16 +14575,14 @@ impl SocketTable {
                         self.time_wait_now(),
                     );
 
-                    if seq_gt(header.seq_num, tcp_state.control.snd_wl1)
-                        || (header.seq_num == tcp_state.control.snd_wl1
-                            && seq_ge(header.ack_num, tcp_state.control.snd_wl2))
-                    {
-                        // Apply window scaling when updating send window
-                        tcp_state.control.snd_wnd =
-                            decode_window(header.window, tcp_state.control.effective_snd_wscale());
-                        tcp_state.control.snd_wl1 = header.seq_num;
-                        tcp_state.control.snd_wl2 = header.ack_num;
-                    }
+                    let peer_adv_wnd =
+                        decode_window(header.window, tcp_state.control.effective_snd_wscale());
+                    Self::apply_peer_window_update(
+                        &mut tcp_state.control,
+                        peer_adv_wnd,
+                        header.seq_num,
+                        header.ack_num,
+                    );
                 } else {
                     let dup_ack = self.build_tcb_ack(
                         &mut tcp_state.control,
@@ -14632,16 +14678,14 @@ impl SocketTable {
                         self.time_wait_now(),
                     );
 
-                    if seq_gt(header.seq_num, tcp_state.control.snd_wl1)
-                        || (header.seq_num == tcp_state.control.snd_wl1
-                            && seq_ge(header.ack_num, tcp_state.control.snd_wl2))
-                    {
-                        // Apply window scaling when updating send window
-                        tcp_state.control.snd_wnd =
-                            decode_window(header.window, tcp_state.control.effective_snd_wscale());
-                        tcp_state.control.snd_wl1 = header.seq_num;
-                        tcp_state.control.snd_wl2 = header.ack_num;
-                    }
+                    let peer_adv_wnd =
+                        decode_window(header.window, tcp_state.control.effective_snd_wscale());
+                    Self::apply_peer_window_update(
+                        &mut tcp_state.control,
+                        peer_adv_wnd,
+                        header.seq_num,
+                        header.ack_num,
+                    );
                 } else {
                     let dup_ack = self.build_tcb_ack(
                         &mut tcp_state.control,
@@ -15744,11 +15788,15 @@ impl SocketTable {
         } else {
             None
         };
-        let retransmit_idx = action_idx.or_else(|| {
-            tcb.send_buffer.iter().position(|seg| {
-                seg.retransmit_pending && !seg.retransmit_in_flight && seg.retry_due(now_ms)
+        let retransmit_idx = if tcb.snd_wnd == 0 {
+            None
+        } else {
+            action_idx.or_else(|| {
+                tcb.send_buffer.iter().position(|seg| {
+                    seg.retransmit_pending && !seg.retransmit_in_flight && seg.retry_due(now_ms)
+                })
             })
-        });
+        };
 
         if let Some(idx) = retransmit_idx {
             let rcv_nxt = tcb.rcv_nxt;
@@ -15898,6 +15946,44 @@ impl SocketTable {
         }
     }
 
+    /// Update `tcb.snd_wnd` per RFC 793 §3.9 window-update rules; when the peer
+    /// reopens a previously zero receive window, mark buffered unacknowledged
+    /// segments within the newly advertised window (at least the front segment)
+    /// for prompt transmission and reset a backed-off persist timer.
+    fn apply_peer_window_update(
+        tcb: &mut TcpControlBlock,
+        peer_adv_wnd: u32,
+        seg_seq: u32,
+        seg_ack: u32,
+    ) {
+        if seq_gt(seg_seq, tcb.snd_wl1) || (seg_seq == tcb.snd_wl1 && seq_ge(seg_ack, tcb.snd_wl2))
+        {
+            let was_zero = tcb.snd_wnd == 0;
+            tcb.snd_wnd = peer_adv_wnd;
+            tcb.snd_wl1 = seg_seq;
+            tcb.snd_wl2 = seg_ack;
+            if was_zero && peer_adv_wnd > 0 {
+                let win_end = tcb.snd_una.wrapping_add(peer_adv_wnd);
+                let mut marked = 0usize;
+                for seg in tcb.send_buffer.iter_mut() {
+                    if seg.retransmit_in_flight {
+                        continue;
+                    }
+                    let seg_end = seg.seq.wrapping_add(seg.data.len() as u32);
+                    if marked == 0 || seq_ge(win_end, seg_end) {
+                        seg.retransmit_pending = true;
+                        marked += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if tcb.rto_ms > crate::tcp::TCP_INITIAL_RTO_MS {
+                    tcb.rto_ms = crate::tcp::TCP_INITIAL_RTO_MS;
+                }
+            }
+        }
+    }
+
     /// Queue one data retransmission, then publish its retry/RTO metadata under
     /// the TCB lock. Queue rejection clears only the in-flight reservation; the
     /// pending work and original timestamps remain retryable.
@@ -15942,6 +16028,30 @@ impl SocketTable {
             // A concurrent ACK legitimately retired the original segment.
             return queued;
         };
+
+        if work.is_zero_window_probe {
+            // RFC 9293 §3.8.6.1: persist probes do not enter loss recovery or consume
+            // `TCP_MAX_RETRIES`, so a live zero-window peer is never disconnected.
+            let segment = tcp_state
+                .control
+                .send_buffer
+                .get_mut(idx)
+                .expect("RF180-41 zero-window probe index vanished");
+            segment.retransmit_in_flight = false;
+            if !queued {
+                segment.record_tx_rejection(now_ms);
+                return false;
+            }
+            segment.clear_tx_rejection();
+            segment.sent_at = now_ms;
+            tcp_state.control.rto_ms = tcp_state
+                .control
+                .rto_ms
+                .saturating_mul(2)
+                .min(TCP_MAX_RTO_MS);
+            tcp_state.control.last_activity = now_ms;
+            return true;
+        }
 
         let ack_generation_unchanged = tcp_state.control.peer_ack_generation == work.ack_generation;
         let requires_rto = {
@@ -16297,11 +16407,16 @@ impl SocketTable {
                         // 1. Check timeout with immutable borrow
                         // 2. Enter loss recovery
                         // 3. Build retransmit segment with mutable borrow
-                        let pending_idx = tcp_state.control.send_buffer.iter().position(|seg| {
-                            seg.retransmit_pending
-                                && !seg.retransmit_in_flight
-                                && seg.retry_due(current_time_ms)
-                        });
+                        let zero_window = tcp_state.control.snd_wnd == 0;
+                        let pending_idx = if zero_window {
+                            None
+                        } else {
+                            tcp_state.control.send_buffer.iter().position(|seg| {
+                                seg.retransmit_pending
+                                    && !seg.retransmit_in_flight
+                                    && seg.retry_due(current_time_ms)
+                            })
+                        };
                         let rto_idx = tcp_state
                             .control
                             .send_buffer
@@ -16309,6 +16424,7 @@ impl SocketTable {
                             .filter(|seg| {
                                 !seg.retransmit_in_flight
                                     && seg.retry_due(current_time_ms)
+                                    && (!zero_window || !seg.data.is_empty())
                                     && current_time_ms.saturating_sub(seg.sent_at) >= rto
                             })
                             .map(|_| 0);
@@ -16336,8 +16452,13 @@ impl SocketTable {
                                     .send_buffer
                                     .get_mut(retransmit_idx)
                                     .and_then(|segment| {
+                                        let payload_slice: &[u8] = if zero_window {
+                                            &segment.data.as_slice()[..1]
+                                        } else {
+                                            segment.data.as_slice()
+                                        };
                                         let flags = TCP_FLAG_ACK
-                                            | if !segment.data.is_empty() {
+                                            | if !zero_window && !payload_slice.is_empty() {
                                                 TCP_FLAG_PSH
                                             } else {
                                                 0
@@ -16356,7 +16477,7 @@ impl SocketTable {
                                                     flags,
                                                     advertised_wnd,
                                                     &opts,
-                                                    &segment.data,
+                                                    payload_slice,
                                                 )
                                                 .ok()
                                             }
@@ -16369,7 +16490,7 @@ impl SocketTable {
                                                 ack,
                                                 flags,
                                                 advertised_wnd,
-                                                &segment.data,
+                                                payload_slice,
                                             )
                                             .ok(),
                                         }
@@ -16395,13 +16516,16 @@ impl SocketTable {
                                         net_ns_id: sock.net_ns_id.0,
                                         seq: segment_seq,
                                         ack_generation: tcp_state.control.peer_ack_generation,
+                                        is_zero_window_probe: zero_window,
                                     },
                                 );
                                 if let Some(segment) =
                                     tcp_state.control.send_buffer.get_mut(retransmit_idx)
                                 {
-                                    segment.retransmit_pending = true;
-                                    segment.retransmit_requires_rto |= !is_pending;
+                                    if !zero_window {
+                                        segment.retransmit_pending = true;
+                                        segment.retransmit_requires_rto |= !is_pending;
+                                    }
                                     segment.retransmit_in_flight = true;
                                 }
                             } else {
@@ -16825,12 +16949,16 @@ impl SocketTable {
                             let ack = tcp_state.control.rcv_nxt;
                             let advertised_wnd = Self::current_adv_window(&tcp_state.control);
 
-                            let pending_idx =
+                            let zero_window = tcp_state.control.snd_wnd == 0;
+                            let pending_idx = if zero_window {
+                                None
+                            } else {
                                 tcp_state.control.send_buffer.iter().position(|seg| {
                                     seg.retransmit_pending
                                         && !seg.retransmit_in_flight
                                         && seg.retry_due(current_time_ms)
-                                });
+                                })
+                            };
                             let rto_idx = tcp_state
                                 .control
                                 .send_buffer
@@ -16838,6 +16966,7 @@ impl SocketTable {
                                 .filter(|seg| {
                                     !seg.retransmit_in_flight
                                         && seg.retry_due(current_time_ms)
+                                        && (!zero_window || !seg.data.is_empty())
                                         && current_time_ms.saturating_sub(seg.sent_at) >= rto
                                 })
                                 .map(|_| 0);
@@ -16859,8 +16988,13 @@ impl SocketTable {
                                         .send_buffer
                                         .get_mut(retransmit_idx)
                                         .and_then(|segment| {
+                                            let payload_slice: &[u8] = if zero_window {
+                                                &segment.data.as_slice()[..1]
+                                            } else {
+                                                segment.data.as_slice()
+                                            };
                                             let flags = TCP_FLAG_ACK
-                                                | if !segment.data.is_empty() {
+                                                | if !zero_window && !payload_slice.is_empty() {
                                                     TCP_FLAG_PSH
                                                 } else {
                                                     0
@@ -16882,7 +17016,7 @@ impl SocketTable {
                                                         flags,
                                                         advertised_wnd,
                                                         &opts,
-                                                        &segment.data,
+                                                        payload_slice,
                                                     )
                                                     .ok()
                                                 }
@@ -16895,7 +17029,7 @@ impl SocketTable {
                                                     ack,
                                                     flags,
                                                     advertised_wnd,
-                                                    &segment.data,
+                                                    payload_slice,
                                                 )
                                                 .ok(),
                                             }
@@ -16921,13 +17055,16 @@ impl SocketTable {
                                             net_ns_id: sock.net_ns_id.0,
                                             seq: segment_seq,
                                             ack_generation: tcp_state.control.peer_ack_generation,
+                                            is_zero_window_probe: zero_window,
                                         },
                                     );
                                     if let Some(segment) =
                                         tcp_state.control.send_buffer.get_mut(retransmit_idx)
                                     {
-                                        segment.retransmit_pending = true;
-                                        segment.retransmit_requires_rto |= !is_pending;
+                                        if !zero_window {
+                                            segment.retransmit_pending = true;
+                                            segment.retransmit_requires_rto |= !is_pending;
+                                        }
                                         segment.retransmit_in_flight = true;
                                     }
                                 } else {
@@ -20725,6 +20862,7 @@ mod tests {
                 net_ns_id: 0,
                 seq: 100,
                 ack_generation: 7,
+                is_zero_window_probe: false,
             },
             20,
             |_, _, _| false,
@@ -20842,6 +20980,7 @@ mod tests {
                 net_ns_id: 0,
                 seq: 200,
                 ack_generation: 1,
+                is_zero_window_probe: false,
             },
             30,
             |_, _, _| true,
