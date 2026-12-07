@@ -1936,6 +1936,12 @@ impl Inode for WatchdogDevInode {
         prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
         if !flags.is_path() {
+            if let Some(euid) = kernel_core::current_host_euid() {
+                if euid != 0 && !kernel_core::current_has_cap_rights(kernel_core::CapRights::ADMIN)
+                {
+                    return Err(FsError::PermDenied);
+                }
+            }
             drivers::bus::GLOBAL_HW_WATCHDOG.lock().enable();
         }
         let inode: Arc<dyn Inode> = self;
@@ -1945,6 +1951,11 @@ impl Inode for WatchdogDevInode {
         Err(FsError::Invalid)
     }
     fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        if let Some(euid) = kernel_core::current_host_euid() {
+            if euid != 0 && !kernel_core::current_has_cap_rights(kernel_core::CapRights::ADMIN) {
+                return Err(FsError::PermDenied);
+            }
+        }
         let mut wdt = drivers::bus::GLOBAL_HW_WATCHDOG.lock();
         if data.contains(&b'V') {
             let _ = wdt.disable();

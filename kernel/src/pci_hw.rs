@@ -270,6 +270,14 @@ impl VirtioGpuHw {
         let Some(frame) = mm::buddy_allocator::alloc_physical_pages(pages) else {
             return false;
         };
+        if self.fb_phys != 0 && self.fb_bytes >= 4096 {
+            mm::buddy_allocator::free_physical_pages(
+                x86_64::structures::paging::PhysFrame::containing_address(PhysAddr::new(
+                    self.fb_phys,
+                )),
+                self.fb_bytes / 4096,
+            );
+        }
         let phys = frame.start_address().as_u64();
         let total = pages * 4096;
         let virt = mm::phys_to_virt(frame.start_address()).as_mut_ptr::<u8>();
@@ -412,6 +420,10 @@ pub fn init_virtio_gpu_hw(bdf: (u8, u8, u8)) -> Option<(u32, u32)> {
 
     let common_va = common_map_va + common_in_page;
     let notify_va = notify_map_va + notify_in_page;
+    // Bounds-check common_cfg registers (0x00..0x38) inside the mapped 0x4000 MMIO window.
+    if common_in_page + 0x38 > 0x4000 || notify_in_page + 2 > 0x4000 {
+        return None;
+    }
 
     let (ring_phys, ring_va) = alloc_zeroed_dma_page()?;
     let (cmd_phys, cmd_va) = alloc_zeroed_dma_page()?;
@@ -445,6 +457,11 @@ pub fn init_virtio_gpu_hw(bdf: (u8, u8, u8)) -> Option<(u32, u32)> {
         }
         ptr::write_volatile((common_va + 0x18) as *mut u16, VGPU_QUEUE_SIZE);
         let q_notify_off = ptr::read_volatile((common_va + 0x1E) as *const u16);
+        let notify_mul = notify_cap.extra.max(2) as u64;
+        let doorbell_off = notify_in_page.checked_add((q_notify_off as u64).checked_mul(notify_mul)?)?;
+        if doorbell_off.checked_add(2)? > 0x4000 {
+            return None;
+        }
 
         let desc_phys = ring_phys;
         let avail_phys = ring_phys + 512;
@@ -972,6 +989,9 @@ pub fn init_xhci_hw() -> Option<XhciRuntimeSummary> {
 
     unsafe {
         // Read CAPLENGTH (bits 0..7) and HCIVERSION (bits 16..31) via 32-bit aligned MMIO read.
+        if bar_off + 0x20 > 0x1_0000 {
+            return None;
+        }
         let cap0 = ptr::read_volatile(cap_va as *const u32);
         let cap_len = (cap0 & 0xFF) as u64;
         let hci_version = ((cap0 >> 16) & 0xFFFF) as u16;
@@ -980,6 +1000,16 @@ pub fn init_xhci_hw() -> Option<XhciRuntimeSummary> {
         let max_ports = ((hcsparams1 >> 24) & 0xFF) as u8;
         let dboff = (ptr::read_volatile((cap_va + 0x14) as *const u32) & !0x3) as u64;
         let rtsoff = (ptr::read_volatile((cap_va + 0x18) as *const u32) & !0x1F) as u64;
+
+        // Validate all derived MMIO register offsets stay strictly within our 64 KiB map_mmio window.
+        let ports_checked = (max_ports.min(32) as u64) * 0x10;
+        if cap_len < 0x20
+            || bar_off.checked_add(cap_len)?.checked_add(0x400)?.checked_add(ports_checked)? > 0x1_0000
+            || bar_off.checked_add(rtsoff)?.checked_add(0x40)? > 0x1_0000
+            || bar_off.checked_add(dboff)?.checked_add(4)? > 0x1_0000
+        {
+            return None;
+        }
 
         let op_va = cap_va + cap_len;
         let rt_va = cap_va + rtsoff;

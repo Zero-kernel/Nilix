@@ -3890,7 +3890,8 @@ impl kernel_core::process::MmapFileBacking for VfsMmapBacking {
     }
 
     fn allows_exec(&self) -> bool {
-        self.allow_exec
+        // Hardware MMIO device mappings (e.g. /dev/fb0) must never be executable.
+        self.allow_exec && self.inode.mmap_mmio_phys_range().is_none()
     }
 
     fn mmio_phys_range(&self) -> Option<(u64, u64)> {

@@ -1301,7 +1301,8 @@ impl Inode for SysFsInode {
                 Err(FsError::NoMem) => return Err(FsError::NoMem),
                 Err(_) => 0,
             };
-            (FileMode::regular(0o444), sz, 1u32)
+            let perm = if self.is_writable_attr() { 0o644 } else { 0o444 };
+            (FileMode::regular(perm), sz, 1u32)
         };
         let now = TimeSpec::now();
         Ok(Stat {
@@ -1338,6 +1339,13 @@ impl Inode for SysFsInode {
     }
 
     fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        // Privileged kernel control attributes require host root / CAP_SYS_ADMIN
+        // (allow credential-less hosted unit tests where current_host_euid() is None).
+        if let Some(euid) = kernel_core::current_host_euid() {
+            if euid != 0 && !kernel_core::current_has_cap_rights(kernel_core::CapRights::ADMIN) {
+                return Err(FsError::PermDenied);
+            }
+        }
         let text = core::str::from_utf8(data).map_err(|_| FsError::Invalid)?;
         match &self.kind {
             SysFsKind::BlockAttrFile {
@@ -1745,12 +1753,20 @@ impl Inode for SysFsInode {
         flags: OpenFlags,
         prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
-        if flags.is_writable() && !self.is_writable_attr() {
-            return Err(if self.is_dir_kind() {
-                FsError::IsDir
-            } else {
-                FsError::ReadOnly
-            });
+        if flags.is_writable() {
+            if !self.is_writable_attr() {
+                return Err(if self.is_dir_kind() {
+                    FsError::IsDir
+                } else {
+                    FsError::ReadOnly
+                });
+            }
+            if let Some(euid) = kernel_core::current_host_euid() {
+                if euid != 0 && !kernel_core::current_has_cap_rights(kernel_core::CapRights::ADMIN)
+                {
+                    return Err(FsError::PermDenied);
+                }
+            }
         }
         let inode: Arc<dyn Inode> = self;
         Ok(prepared.finalize(inode, flags, false))

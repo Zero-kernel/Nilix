@@ -11,6 +11,18 @@ use kernel_core::usercopy::{copy_from_user_safe, copy_to_user_safe};
 
 use crate::traits::FileHandle;
 
+/// Require host root (`euid == 0`) or `CAP_SYS_ADMIN` for privileged device-control
+/// ioctls (`DM_*` mutations, `RTC_SET_TIME`/`RTC_ALM_SET`, `WDIOC_*`, `KDSETMODE`).
+/// Permits credential-less hosted unit tests where `current_host_euid()` is `None`.
+fn require_dev_admin() -> Result<(), SyscallError> {
+    if let Some(euid) = kernel_core::current_host_euid() {
+        if euid != 0 && !kernel_core::current_has_cap_rights(kernel_core::CapRights::ADMIN) {
+            return Err(SyscallError::EPERM);
+        }
+    }
+    Ok(())
+}
+
 // ============================================================================
 // Linux fbdev (`/dev/fb0`) ioctl constants
 // ============================================================================
@@ -230,6 +242,7 @@ pub fn dispatch_vt_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             Ok(0)
         }
         KDSETMODE => {
+            require_dev_admin()?;
             let mode = arg as i32;
             match mode {
                 KD_TEXT => {
@@ -253,7 +266,12 @@ pub fn dispatch_vt_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                 .map_err(|_| SyscallError::EFAULT)?;
             Ok(0)
         }
-        KDSKBMODE | VT_ACTIVATE | VT_WAITACTIVE => Ok(0),
+        KDSKBMODE | VT_ACTIVATE | VT_WAITACTIVE => {
+            if cmd != VT_WAITACTIVE {
+                require_dev_admin()?;
+            }
+            Ok(0)
+        }
         VT_GETSTATE => {
             if arg == 0 {
                 return Err(SyscallError::EFAULT);
@@ -772,6 +790,7 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             Ok(0)
         }
         DM_DEV_CREATE => {
+            require_dev_admin()?;
             let name = dm_cstr(&hdr[48..176]);
             let info = block::dm::GLOBAL_DM_REGISTRY
                 .lock()
@@ -782,6 +801,7 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             Ok(0)
         }
         DM_DEV_REMOVE => {
+            require_dev_admin()?;
             let name = dm_cstr(&hdr[48..176]);
             let dev_name = block::dm::GLOBAL_DM_REGISTRY
                 .lock()
@@ -793,6 +813,7 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             Ok(0)
         }
         DM_REMOVE_ALL => {
+            require_dev_admin()?;
             let removed = block::dm::GLOBAL_DM_REGISTRY.lock().remove_all();
             for dev_name in removed {
                 let _ = crate::unregister_block_device(&dev_name);
@@ -802,6 +823,7 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             Ok(0)
         }
         DM_DEV_SUSPEND => {
+            require_dev_admin()?;
             let name = dm_cstr(&hdr[48..176]);
             let suspend = (get_u32(&hdr, 44) & DM_SUSPEND_FLAG) != 0;
             let info = block::dm::GLOBAL_DM_REGISTRY
@@ -857,6 +879,7 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             Ok(0)
         }
         DM_TABLE_LOAD => {
+            require_dev_admin()?;
             let name = dm_cstr(&hdr[48..176]);
             let data_size = (get_u32(&hdr, 12) as usize).min(64 * 1024);
             let data_start = get_u32(&hdr, 16) as usize;
@@ -1031,6 +1054,7 @@ fn dispatch_rtc_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             Ok(0)
         }
         RTC_SET_TIME => {
+            require_dev_admin()?;
             let mut raw = [0u8; 36];
             copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
             drivers::bus::set_rtc_time(decode_rtc_time(&raw)).map_err(|_| SyscallError::EINVAL)?;
@@ -1042,6 +1066,7 @@ fn dispatch_rtc_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             Ok(0)
         }
         RTC_ALM_SET => {
+            require_dev_admin()?;
             let mut raw = [0u8; 36];
             copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
             drivers::bus::set_rtc_alarm(decode_rtc_time(&raw))
@@ -1069,10 +1094,12 @@ fn dispatch_watchdog_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             Ok(0)
         }
         WDIOC_KEEPALIVE => {
+            require_dev_admin()?;
             drivers::bus::GLOBAL_HW_WATCHDOG.lock().ping();
             Ok(0)
         }
         WDIOC_SETTIMEOUT => {
+            require_dev_admin()?;
             if arg == 0 {
                 return Err(SyscallError::EFAULT);
             }
@@ -1098,6 +1125,7 @@ fn dispatch_watchdog_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             Ok(0)
         }
         WDIOC_SETOPTIONS => {
+            require_dev_admin()?;
             if arg == 0 {
                 return Err(SyscallError::EFAULT);
             }
