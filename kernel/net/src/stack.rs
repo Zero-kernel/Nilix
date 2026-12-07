@@ -1133,7 +1133,18 @@ fn process_ipv6_on_if(
                 send_on_multicast,
             }) => {
                 stats.inc_rx_errors();
-                if (send_on_multicast || !ip6_hdr.dst.is_multicast())
+                // RFC 4443 §2.4(e): never send an ICMPv6 error message in response to
+                // an ICMPv6 error message (type < 128) or an ICMPv6 Redirect (type 137),
+                // even for Hop-by-Hop unrecognized option action `10`.
+                let invoking_is_icmpv6_error_or_redirect =
+                    payload.len() >= 8 && payload[0] == IPV6_NEXT_ICMPV6 && {
+                        let ext_len = (usize::from(payload[1]) + 1) * 8;
+                        payload
+                            .get(ext_len)
+                            .is_none_or(|&icmp_type| icmp_type < 128 || icmp_type == 137)
+                    };
+                if !invoking_is_icmpv6_error_or_redirect
+                    && (send_on_multicast || !ip6_hdr.dst.is_multicast())
                     && !ip6_hdr.src.is_unspecified()
                     && !ip6_hdr.src.is_multicast()
                     && ICMP_RATE_LIMITER.allow(now_ms)
@@ -1164,7 +1175,7 @@ fn process_ipv6_on_if(
                                 eth_hdr.src,
                                 our_mac,
                                 ETHERTYPE_IPV6,
-                                &[&reply_ip6, &icmp_err],
+                                &[&reply_ip6, icmp_err.as_slice()],
                             ) {
                                 stats.inc_icmpv6_tx();
                                 return ProcessResult::Reply(PreparedReply::new(frame));
@@ -1358,34 +1369,108 @@ fn process_ipv6_on_if(
                     } else {
                         crate::admitted::AdmittedVec::new(mm::HeapClass::SocketPayload)
                     };
-                    if !crate::mld::allow_mld_query_reply(net_ns_id.0, ingress_ifindex, now_ms) {
-                        // RFC 3810 §6.2: account for the 200ms timer sweep phase when
-                        // scheduling delayed replies so `due_ms + 200 <= now_ms + mrd_ms`;
-                        // when the advertised window is too short (`< 250ms`), answer
-                        // immediately so the deadline is never missed.
-                        const MLD_TIMER_PHASE_MS: u64 = 200;
-                        let mrd_ms = crate::mld::decode_mld_max_resp_delay_ms(max_resp_code, is_v2);
-                        if mrd_ms >= MLD_TIMER_PHASE_MS + 50 {
-                            let delay_ms = (mrd_ms - MLD_TIMER_PHASE_MS).min(mrd_ms / 2);
-                            if crate::mld::schedule_mld_query_reply(
-                                net_ns_id.0,
-                                ingress_ifindex,
-                                group,
-                                now_ms.saturating_add(delay_ms),
-                                is_v2,
-                                query_sources.as_slice(),
-                            ) {
-                                return ProcessResult::Handled;
-                            }
-                            stats.inc_rate_limited();
-                            return ProcessResult::Dropped(DropReason::RateLimited);
-                        }
-                    }
                     // RFC 3810 §8.2.1: while the Older Version Querier Present timer is
                     // active on this interface, respond using MLDv1 Reports even to an
                     // MLDv2 Query until the compatibility timer expires.
                     let use_v2_report = is_v2
                         && !crate::mld::is_mld_v1_compat(net_ns_id.0, ingress_ifindex, now_ms);
+                    // RFC 3810 §6.2 / RFC 2710 §5: when the querier advertises a response
+                    // window wide enough to absorb the 200 ms timer sweep phase (`>= 250 ms`),
+                    // ALWAYS schedule a randomized delay in `[0, mrd_ms - 200]` so listeners
+                    // on the same link do not synchronize report bursts.
+                    const MLD_TIMER_PHASE_MS: u64 = 200;
+                    let mrd_ms = crate::mld::decode_mld_max_resp_delay_ms(max_resp_code, is_v2);
+                    if mrd_ms >= MLD_TIMER_PHASE_MS + 50 {
+                        let max_delay_ms = mrd_ms - MLD_TIMER_PHASE_MS;
+                        let rand_delay = |salt: u64| -> u64 {
+                            let mut bytes = [0u8; 8];
+                            let raw = if security::fill_random(&mut bytes).is_ok() {
+                                u64::from_ne_bytes(bytes)
+                            } else {
+                                // SplitMix64 mix of link identity & timestamp for hosted tests
+                                // when global CSPRNG was not initialized.
+                                let mac_u64 = u64::from_be_bytes([
+                                    0,
+                                    0,
+                                    our_mac.0[0],
+                                    our_mac.0[1],
+                                    our_mac.0[2],
+                                    our_mac.0[3],
+                                    our_mac.0[4],
+                                    our_mac.0[5],
+                                ]);
+                                let mut z = mac_u64
+                                    ^ now_ms.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                                    ^ (u64::from(ingress_ifindex) << 32)
+                                    ^ salt;
+                                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                                z ^ (z >> 31)
+                            };
+                            raw % (max_delay_ms + 1)
+                        };
+                        if !use_v2_report && group.is_unspecified() {
+                            // RFC 2710 §5: in MLDv1 mode, schedule per-group timers so a valid
+                            // MLDv1 Report heard for one group suppresses only that group.
+                            let mut scheduled_any = false;
+                            let mut offset = 0usize;
+                            loop {
+                                for (idx, &g) in groups[..count].iter().enumerate() {
+                                    let delay_ms =
+                                        rand_delay((offset + idx) as u64 ^ (g.to_u128() as u64));
+                                    if crate::mld::schedule_mld_query_reply(
+                                        net_ns_id.0,
+                                        ingress_ifindex,
+                                        g,
+                                        now_ms.saturating_add(delay_ms),
+                                        false,
+                                        &[],
+                                    ) {
+                                        scheduled_any = true;
+                                    }
+                                }
+                                offset += count;
+                                if !has_more
+                                    || offset >= crate::mld::MAX_IPV6_MULTICAST_GROUPS_PER_NS
+                                {
+                                    break;
+                                }
+                                let (next_n, next_more) = crate::mld::joined_groups_v6_for_ns_if(
+                                    net_ns_id.0,
+                                    ingress_ifindex,
+                                    offset,
+                                    &mut groups,
+                                );
+                                count = next_n;
+                                has_more = next_more;
+                                if count == 0 {
+                                    break;
+                                }
+                            }
+                            if scheduled_any {
+                                return ProcessResult::Handled;
+                            }
+                            stats.inc_rate_limited();
+                            return ProcessResult::Dropped(DropReason::RateLimited);
+                        }
+                        let delay_ms = rand_delay(group.to_u128() as u64);
+                        if crate::mld::schedule_mld_query_reply(
+                            net_ns_id.0,
+                            ingress_ifindex,
+                            group,
+                            now_ms.saturating_add(delay_ms),
+                            use_v2_report,
+                            query_sources.as_slice(),
+                        ) {
+                            return ProcessResult::Handled;
+                        }
+                        stats.inc_rate_limited();
+                        return ProcessResult::Dropped(DropReason::RateLimited);
+                    }
+                    if !crate::mld::allow_mld_query_reply(net_ns_id.0, ingress_ifindex, now_ms) {
+                        stats.inc_rate_limited();
+                        return ProcessResult::Dropped(DropReason::RateLimited);
+                    }
                     if use_v2_report {
                         if !group.is_unspecified() && !query_sources.is_empty() {
                             // RFC 3810 §6.3: for an any-source (`EXCLUDE{}`) membership
@@ -1511,6 +1596,31 @@ fn process_ipv6_on_if(
                         }
                         ProcessResult::Reply(PreparedReply::new(first_frame))
                     }
+                }
+                crate::mld::ICMPV6_TYPE_MLD_V1_REPORT => {
+                    // RFC 2710 §5: hearing a valid MLDv1 Report on the same link cancels
+                    // any pending MLDv1 delayed report for that group on this interface.
+                    if ip6_hdr.hop_limit == 1 && has_mld_router_alert {
+                        if let Ok(crate::mld::MldMessage::V1Report { group }) =
+                            crate::mld::parse_mld(ip6_hdr.src, ip6_hdr.dst, upper_payload)
+                        {
+                            if group.is_multicast()
+                                && group == ip6_hdr.dst
+                                && crate::mld::is_mld_v1_compat(
+                                    net_ns_id.0,
+                                    ingress_ifindex,
+                                    now_ms,
+                                )
+                            {
+                                crate::mld::cancel_pending_mld_v1_report(
+                                    net_ns_id.0,
+                                    ingress_ifindex,
+                                    group,
+                                );
+                            }
+                        }
+                    }
+                    ProcessResult::Handled
                 }
                 _ => ProcessResult::Handled,
             }
@@ -7493,13 +7603,15 @@ fn forward_ipv6_via_bridge_step(
                 now_ms,
             );
             if let ProcessResult::Reply(reply) = res {
+                // Locally generated reply begins a fresh forwarding depth while
+                // remaining bounded by the shared `MAX_IPV6_HOP_BUDGET`.
                 out_hops.push(Ipv6VirtualHop {
                     ns_id,
                     ifindex: br_ifindex,
                     egress: true,
                     vlan_id: None,
                     rx_mac: EthAddr::ZERO,
-                    depth: depth.saturating_add(1),
+                    depth: 0,
                     frame: reply.frame,
                 });
             }
@@ -7644,13 +7756,15 @@ fn drain_ipv6_virtual_hops(queue: &mut Ipv6VirtualHopQueue, now_ms: u64) {
                 now_ms,
             );
             if let ProcessResult::Reply(reply) = res {
+                // Locally generated reply begins a fresh forwarding depth while
+                // remaining bounded by the shared `MAX_IPV6_HOP_BUDGET`.
                 queue.push(Ipv6VirtualHop {
                     ns_id: hop.ns_id,
                     ifindex: peer_vlan_idx,
                     egress: true,
                     vlan_id: None,
                     rx_mac: EthAddr::ZERO,
-                    depth: hop.depth.saturating_add(1),
+                    depth: 0,
                     frame: reply.frame,
                 });
             }
@@ -7671,7 +7785,7 @@ fn drain_ipv6_virtual_hops(queue: &mut Ipv6VirtualHopQueue, now_ms: u64) {
                     egress: true,
                     vlan_id: None,
                     rx_mac: EthAddr::ZERO,
-                    depth: hop.depth.saturating_add(1),
+                    depth: 0,
                     frame: reply.frame,
                 });
             }

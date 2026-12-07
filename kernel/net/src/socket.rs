@@ -4157,7 +4157,7 @@ impl TcpReplyOperation<'_> {
             && response.flags == TCP_FLAG_SYN
             && response.seq_num == tcp_state.control.iss
             && response.ack_num == 0
-            && tcp_state.control.tfo_syn_data_len > 0
+            && tcp_state.control.tfo_option_sent
             && !tcp_state.control.tfo_syn_fallback_sent
         {
             tcp_state.control.tfo_syn_fallback_sent = true;
@@ -4292,6 +4292,7 @@ impl TcpReplyOperation<'_> {
             control.ts_recent_age_ms = pending.ts_recent_age_ms;
             control.last_ack_sent = pending.last_ack_sent;
             control.snd_mss = pending.snd_mss;
+            control.wire_snd_mss = pending.wire_snd_mss;
             control.cwnd = pending.cwnd;
             control.snd_wnd = pending.snd_wnd;
             control.snd_wl1 = pending.snd_wl1;
@@ -8946,6 +8947,7 @@ impl SocketTable {
             };
             syn_options[syn_opt_count] = tfo_opt;
             syn_opt_count += 1;
+            prepared_tcb.tfo_option_sent = true;
         }
         let syn_data_slice = if tfo_syn_len > 0 {
             &initial_data[..tfo_syn_len]
@@ -11512,7 +11514,7 @@ impl SocketTable {
                 && response.seq_num == pending.response_seq
                 && response.ack_num == pending.response_ack
         } else if tcp_state.control.state == TcpState::SynSent
-            && tcp_state.control.tfo_syn_data_len > 0
+            && tcp_state.control.tfo_option_sent
             && !tcp_state.control.tfo_syn_fallback_sent
         {
             response.flags == TCP_FLAG_SYN
@@ -11760,8 +11762,12 @@ impl SocketTable {
                             // Never send challenge ACK — RFC 5961 challenge ACKs are for
                             // synchronized states only. Bare RST (no ACK) is silently dropped.
                             let has_ack = header.flags & TCP_FLAG_ACK != 0;
+                            let matches_fallback = tcp_state.control.tfo_syn_fallback_sent
+                                && header.ack_num == tcp_state.control.iss.wrapping_add(1);
                             (
-                                has_ack && header.ack_num == tcp_state.control.snd_nxt,
+                                has_ack
+                                    && (header.ack_num == tcp_state.control.snd_nxt
+                                        || matches_fallback),
                                 false,
                             )
                         }
@@ -12841,6 +12847,7 @@ impl SocketTable {
                             ts_recent_age_ms: if sim_ts_peer.is_some() { sim_now_ms } else { 0 },
                             last_ack_sent: peer_rcv_nxt,
                             snd_mss: peer_snd_mss,
+                            wire_snd_mss: 0,
                             cwnd: peer_cwnd,
                             snd_wnd: peer_snd_wnd,
                             snd_wl1: peer_irs,
@@ -13186,6 +13193,7 @@ impl SocketTable {
                     },
                     last_ack_sent: peer_rcv_nxt,
                     snd_mss: peer_snd_mss,
+                    wire_snd_mss: wire_mss,
                     cwnd: peer_cwnd,
                     snd_wnd: peer_snd_wnd,
                     snd_wl1: header.seq_num,
@@ -15541,13 +15549,7 @@ impl SocketTable {
         }
         let ack_valid = seq_ge(header.ack_num, child.control.iss.wrapping_add(1))
             && seq_le(header.ack_num, child.control.snd_nxt);
-        let recv_wnd = child.control.rcv_wnd.max(1);
-        let sequence_valid = if payload.is_empty() && header.flags & TCP_FLAG_FIN == 0 {
-            seq_in_window(header.seq_num, child.control.rcv_nxt, recv_wnd)
-        } else {
-            header.seq_num == child.control.rcv_nxt
-        };
-        if !ack_valid || !sequence_valid {
+        if !ack_valid {
             child.control.state = TcpState::Closed;
             child.control.pending_reply_token = None;
             drop(child_guard);
@@ -15556,6 +15558,34 @@ impl SocketTable {
             return self.build_tcp_rst(dst_ip, src_ip, header, payload);
         }
         let now_ms = self.time_wait_now();
+        let recv_wnd = child.control.rcv_wnd.max(1);
+        let sequence_valid = if payload.is_empty() && header.flags & TCP_FLAG_FIN == 0 {
+            seq_in_window(header.seq_num, child.control.rcv_nxt, recv_wnd)
+        } else {
+            header.seq_num == child.control.rcv_nxt
+        };
+        if !sequence_valid {
+            // Keep an already-accepted TFO child alive on out-of-order data/FIN
+            // arriving before the final handshake ACK: acknowledge `rcv_nxt` so
+            // the peer retransmits the missing gap without resetting the socket.
+            let adv_wnd = Self::current_adv_window(&child.control);
+            let ack_seq = child.control.snd_nxt;
+            let rcv_nxt = child.control.rcv_nxt;
+            return Self::try_build_tcb_segment(
+                &mut child.control,
+                dst_ip,
+                src_ip,
+                header.dst_port,
+                header.src_port,
+                ack_seq,
+                rcv_nxt,
+                TCP_FLAG_ACK,
+                adv_wnd,
+                &[],
+                now_ms,
+            )
+            .ok();
+        }
         if child.control.timestamps_enabled() {
             let Some((seg_ts_val, seg_ts_ecr)) = options.timestamps else {
                 return None;
@@ -15568,19 +15598,20 @@ impl SocketTable {
                 .update_ts_recent(seg_ts_val, header.seq_num, now_ms);
             child.control.update_rtt_from_timestamp(seg_ts_ecr, now_ms);
         }
-        if self
-            .try_charge_ns_recv_gate(sock.net_ns_id, &child.control, payload.len())
-            .is_err()
-        {
-            return None;
-        }
+        // Reserve namespace receive quota up front before growing `recv_buffer`
+        // so another socket's concurrent read/FIN cannot evict a zero counter slot
+        // before append completes.
+        let reserved_recv = match self.try_reserve_ns_recv_staged(sock.net_ns_id, payload.len()) {
+            Ok(reserved) => reserved,
+            Err(_) => return None,
+        };
         if child
             .control
             .recv_buffer
             .ensure_capacity_for(payload.len())
             .is_err()
         {
-            self.reconcile_ns_recv(sock.net_ns_id, &mut child.control);
+            self.uncharge_ns_recv_residual(sock.net_ns_id, reserved_recv);
             return None;
         }
         let fin = header.flags & TCP_FLAG_FIN != 0;
@@ -15623,7 +15654,7 @@ impl SocketTable {
                     Some(packet)
                 }
                 Err(_) => {
-                    self.reconcile_ns_recv(sock.net_ns_id, &mut child.control);
+                    self.uncharge_ns_recv_residual(sock.net_ns_id, reserved_recv);
                     return None;
                 }
             }
@@ -15635,10 +15666,13 @@ impl SocketTable {
                 .try_extend_from_slice(payload)
                 .is_err()
             {
-                self.reconcile_ns_recv(sock.net_ns_id, &mut child.control);
+                self.uncharge_ns_recv_residual(sock.net_ns_id, reserved_recv);
                 return None;
             }
-            self.reconcile_ns_recv(sock.net_ns_id, &mut child.control);
+            child.control.ns_charged_recv_bytes = child
+                .control
+                .ns_charged_recv_bytes
+                .saturating_add(reserved_recv);
         }
         self.handle_ack_reconciled(sock, &mut child.control, header.ack_num, now_ms);
         child.control.snd_wnd = decode_window(header.window, child.control.effective_snd_wscale());
@@ -15835,7 +15869,7 @@ impl SocketTable {
 
         if let Some(idx) = retransmit_idx {
             let rcv_nxt = tcb.rcv_nxt;
-            let max_seg_len = tcb.effective_data_mss(tcb.snd_mss as usize);
+            let max_seg_len = tcb.effective_wire_data_mss();
             let ts_opt = tcb.ts_enabled.then(|| TcpOptionKind::Timestamps {
                 ts_val: tcb.current_ts_val(now_ms),
                 ts_ecr: tcb.ts_recent,
@@ -16362,7 +16396,7 @@ impl SocketTable {
                     } else if current_time_ms.saturating_sub(started) >= TCP_SYN_TIMEOUT_MS {
                         should_cleanup = true;
                     } else if tcp_state.control.state == TcpState::SynSent
-                        && tcp_state.control.tfo_syn_data_len > 0
+                        && tcp_state.control.tfo_option_sent
                         && !tcp_state.control.tfo_syn_fallback_sent
                         && !tcp_state.control.tfo_syn_fallback_in_flight
                         && current_time_ms.saturating_sub(started) >= 1_000
@@ -16488,9 +16522,7 @@ impl SocketTable {
                                         ts_val: tcp_state.control.current_ts_val(current_time_ms),
                                         ts_ecr: tcp_state.control.ts_recent,
                                     });
-                            let max_seg_len = tcp_state
-                                .control
-                                .effective_data_mss(tcp_state.control.snd_mss as usize);
+                            let max_seg_len = tcp_state.control.effective_wire_data_mss();
                             let prepared = if data_retransmit.ensure_capacity_for(1).is_err() {
                                 None
                             } else {
@@ -16889,7 +16921,7 @@ impl SocketTable {
                         should_cleanup = true;
                         mark_timeout_close = true;
                     } else if tcp_state.control.state == TcpState::SynSent
-                        && tcp_state.control.tfo_syn_data_len > 0
+                        && tcp_state.control.tfo_option_sent
                         && !tcp_state.control.tfo_syn_fallback_sent
                         && !tcp_state.control.tfo_syn_fallback_in_flight
                         && current_time_ms.saturating_sub(started) >= 1_000
@@ -17031,9 +17063,7 @@ impl SocketTable {
                                         ts_ecr: tcp_state.control.ts_recent,
                                     }
                                 });
-                                let max_seg_len = tcp_state
-                                    .control
-                                    .effective_data_mss(tcp_state.control.snd_mss as usize);
+                                let max_seg_len = tcp_state.control.effective_wire_data_mss();
                                 let prepared = if data_retransmit.ensure_capacity_for(1).is_err() {
                                     None
                                 } else {
@@ -17390,7 +17420,7 @@ impl SocketTable {
                     Some(ts)
                         if ts.control.state == TcpState::SynSent
                             && ts.control.pending_handshake.is_none()
-                            && ts.control.tfo_syn_data_len > 0
+                            && ts.control.tfo_option_sent
                             && !ts.control.tfo_syn_fallback_sent
                             && !ts.control.tfo_syn_fallback_in_flight =>
                     {

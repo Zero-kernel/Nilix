@@ -453,29 +453,29 @@ pub fn parse_icmpv6(
 }
 
 /// Build an ICMPv6 Parameter Problem (Type 4, Code 2) error message (RFC 4443 §3.4)
-/// carrying as much of the invoking IPv6 packet as fits within the 1280-byte IPv6
-/// minimum MTU (RFC 4443 §2.4).
+/// into an aggregate-admitted `WirePacket` (`HeapClass::SocketPayload`), carrying
+/// as much of the invoking IPv6 packet as fits within the 1280-byte IPv6 minimum
+/// MTU (RFC 4443 §2.4).
 pub fn build_icmpv6_param_problem(
     src: Ipv6Addr,
     dst: Ipv6Addr,
     code: u8,
     pointer: u32,
     invoking_packet: &[u8],
-) -> Result<Vec<u8>, Ipv6Error> {
+) -> Result<crate::admitted::WirePacket, Ipv6Error> {
     // Max ICMPv6 body = 1280 (min IPv6 MTU) - 40 (IPv6 hdr) - 8 (ICMPv6 Param Problem hdr) = 1232.
     let copy_len = invoking_packet.len().min(1232);
     let total_len = 8 + copy_len;
-    let mut out = Vec::new();
-    out.try_reserve_exact(total_len)
+    let mut pkt = crate::admitted::WirePacket::try_zeroed(total_len)
         .map_err(|_| Ipv6Error::InvalidPayloadLength)?;
-    out.resize(total_len, 0);
+    let out = pkt.as_mut_slice();
     out[0] = ICMPV6_TYPE_PARAM_PROBLEM;
     out[1] = code;
     out[4..8].copy_from_slice(&pointer.to_be_bytes());
     out[8..8 + copy_len].copy_from_slice(&invoking_packet[..copy_len]);
-    let csum = compute_ipv6_upper_checksum(src, dst, IPV6_NEXT_ICMPV6, &out);
+    let csum = compute_ipv6_upper_checksum(src, dst, IPV6_NEXT_ICMPV6, out);
     out[2..4].copy_from_slice(&csum.to_be_bytes());
-    Ok(out)
+    Ok(pkt)
 }
 
 /// Build an ICMPv6 Echo Reply payload (RFC 4443 §4.2) for an incoming Echo Request.

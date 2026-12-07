@@ -1160,6 +1160,9 @@ pub(crate) struct PendingHandshakeCommit {
     pub ts_recent_age_ms: u64,
     pub last_ack_sent: u32,
     pub snd_mss: u16,
+    /// Unclamped wire MSS advertised by the peer in SYN-ACK (RFC 6691 §2),
+    /// preserved so retransmits of unsplit TFO data never exceed raw peer MSS.
+    pub wire_snd_mss: u16,
     pub cwnd: u32,
     pub snd_wnd: u32,
     pub snd_wl1: u32,
@@ -1297,7 +1300,14 @@ pub struct TcpControlBlock {
     pub(crate) passive_egress_confirmed: bool,
     /// Number of initial payload bytes transmitted inside an active-open TFO SYN.
     /// Retained in `send_buffer` until acknowledged by the peer's SYN-ACK (RFC 7413 §4.1).
+    /// True if the initial active-open SYN carried a TCP Fast Open option (kind=34,
+    /// either cookie request or cookie+data) and is eligible for plain-SYN fallback
+    /// if a middlebox drops the TFO option (RFC 7413 §4.2.1 / §4.2.2).
+    pub(crate) tfo_option_sent: bool,
+    /// Number of early-data bytes carried in the initial TFO SYN (RFC 7413).
     pub(crate) tfo_syn_data_len: u16,
+    /// Unclamped peer wire MSS advertised in SYN-ACK (0 = fall back to `snd_mss`).
+    pub(crate) wire_snd_mss: u16,
     /// True if this passive-open child accepted RFC 7413 Fast Open SYN payload data.
     pub(crate) tfo_child: bool,
     /// True if this passive-open TFO child was already published to the listener's
@@ -1521,7 +1531,9 @@ impl TcpControlBlock {
             active_open_pending: false,
             passive_open: false,
             passive_egress_confirmed: true,
+            tfo_option_sent: false,
             tfo_syn_data_len: 0,
+            wire_snd_mss: 0,
             tfo_child: false,
             tfo_accepted_early: false,
             tfo_detached_from_listener: false,
@@ -1659,6 +1671,23 @@ impl TcpControlBlock {
                 .max(64)
         } else {
             base_mss.max(64)
+        }
+    }
+
+    /// Compute the wire payload cap honoring the unclamped peer `wire_snd_mss`
+    /// (if smaller than `snd_mss`, e.g. peer advertised MSS < 536) minus any
+    /// negotiated timestamp option bytes.
+    #[inline]
+    pub fn effective_wire_data_mss(&self) -> usize {
+        let base = if self.wire_snd_mss > 0 {
+            usize::from(self.wire_snd_mss).min(usize::from(self.snd_mss))
+        } else {
+            usize::from(self.snd_mss)
+        };
+        if self.ts_enabled {
+            base.saturating_sub(TCP_TIMESTAMP_OPT_ALIGNED_LEN).max(1)
+        } else {
+            base.max(1)
         }
     }
 

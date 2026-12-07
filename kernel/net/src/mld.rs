@@ -564,6 +564,20 @@ pub fn schedule_mld_query_reply(
     true
 }
 
+/// Cancel any pending delayed MLDv1 report for `(net_ns_id, ifindex, group)` when
+/// another listener's valid MLDv1 Report for `group` is heard on the same link
+/// (RFC 2710 §5 duplicate report suppression).
+pub fn cancel_pending_mld_v1_report(net_ns_id: u64, ifindex: u32, group: Ipv6Addr) {
+    let mut tbl = MLD_MULTICAST_TABLE.lock();
+    let key = (net_ns_id, ifindex, group.to_u128());
+    let should_remove = tbl.pending_reports.get(&key).is_some_and(|state| {
+        !state.is_v2 || tbl.v1_compat_until.contains_key(&(net_ns_id, ifindex))
+    });
+    if should_remove {
+        let _ = tbl.pending_reports.remove(&key);
+    }
+}
+
 /// Drain the next due delayed MLD Query reply whose `due_ms <= now_ms`.
 /// Returning one entry at a time keeps kernel stack usage O(1) while letting
 /// callers drain every due reply within a single timer sweep.
