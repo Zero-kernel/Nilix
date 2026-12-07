@@ -8,7 +8,7 @@
 
 use spin::Mutex;
 
-use crate::admitted::{AdmittedMap, WirePacket};
+use crate::admitted::{AdmittedMap, AdmittedVec, WirePacket};
 use crate::ethernet::EthAddr;
 use crate::ipv6::{compute_ipv6_upper_checksum, Ipv6Addr, IPV6_NEXT_ICMPV6};
 use mm::HeapClass;
@@ -96,14 +96,19 @@ pub enum MldMulticastError {
     NoMemory,
 }
 
+/// Maximum distinct source addresses retained per MLDv2 Address-and-Source-Specific Query.
+pub const MLD_V2_MAX_QUERY_SOURCES: usize = 64;
+
 /// Parsed MLDv1/v2 message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MldMessage {
-    /// Multicast Listener Query (`::` = General Query, non-zero = Group-Specific).
+    /// Multicast Listener Query (`::` = General Query, non-zero = Group-Specific,
+    /// `num_sources > 0` = Address-and-Source-Specific Query).
     Query {
         max_resp_code: u16,
         group: Ipv6Addr,
         is_v2: bool,
+        num_sources: u16,
     },
     /// MLDv1 Multicast Listener Report for a single group.
     V1Report { group: Ipv6Addr },
@@ -164,15 +169,16 @@ pub fn parse_mld(src: Ipv6Addr, dst: Ipv6Addr, data: &[u8]) -> Result<MldMessage
             // RFC 2710 §3 / RFC 3810 §5.1 / §8.1: MLDv1 Query is strictly 24 octets;
             // MLDv2 Query is at least 28 octets plus `num_sources * 16` octets.
             // Lengths 25..=27 are malformed and MUST be dropped.
-            let is_v2 = if data.len() == MLD_V1_LEN {
-                false
+            let (is_v2, num_sources) = if data.len() == MLD_V1_LEN {
+                (false, 0u16)
             } else if data.len() >= MLD_V2_QUERY_MIN_LEN {
-                let num_sources = usize::from(u16::from_be_bytes([data[26], data[27]]));
-                let required = MLD_V2_QUERY_MIN_LEN.saturating_add(num_sources.saturating_mul(16));
+                let raw_sources = u16::from_be_bytes([data[26], data[27]]);
+                let required = MLD_V2_QUERY_MIN_LEN
+                    .saturating_add(usize::from(raw_sources).saturating_mul(16));
                 if data.len() < required {
                     return Err(MldError::Truncated);
                 }
-                true
+                (true, raw_sources)
             } else {
                 return Err(MldError::Truncated);
             };
@@ -183,6 +189,7 @@ pub fn parse_mld(src: Ipv6Addr, dst: Ipv6Addr, data: &[u8]) -> Result<MldMessage
                 max_resp_code,
                 group: Ipv6Addr(g),
                 is_v2,
+                num_sources,
             })
         }
         ICMPV6_TYPE_MLD_V1_REPORT => {
@@ -246,6 +253,58 @@ pub fn build_mld_v1_done(src: Ipv6Addr, group: Ipv6Addr) -> [u8; MLD_V1_LEN] {
     buf
 }
 
+/// Extract deduplicated source addresses from a validated MLDv2 Address-and-Source-Specific
+/// Query payload (`data[28..]`) into an admitted vector (bounded by `MLD_V2_MAX_QUERY_SOURCES`).
+pub fn extract_mld_v2_query_sources(data: &[u8], num_sources: u16) -> AdmittedVec<Ipv6Addr> {
+    let mut out = AdmittedVec::new(HeapClass::SocketPayload);
+    let count = usize::from(num_sources).min(MLD_V2_MAX_QUERY_SOURCES);
+    for idx in 0..count {
+        let off = MLD_V2_QUERY_MIN_LEN + idx * 16;
+        if off + 16 > data.len() {
+            break;
+        }
+        let mut raw = [0u8; 16];
+        raw.copy_from_slice(&data[off..off + 16]);
+        let addr = Ipv6Addr(raw);
+        if !out.iter().any(|&existing| existing == addr) && out.try_push(addr).is_err() {
+            break;
+        }
+    }
+    out
+}
+
+/// Serialize an MLDv2 Multicast Listener Report (type 143, sent to `ff02::16`)
+/// for a single group carrying an explicit source list (e.g., `MODE_IS_INCLUDE`
+/// in response to an MLDv2 Address-and-Source-Specific Query per RFC 3810 §6.3).
+pub fn build_mld_v2_source_report(
+    src: Ipv6Addr,
+    group: Ipv6Addr,
+    sources: &[Ipv6Addr],
+    record_type: u8,
+) -> Result<WirePacket, MldError> {
+    let count = sources.len().min(u16::MAX as usize);
+    let total_len = MLD_V2_REPORT_HEADER_LEN
+        .checked_add(MLD_V2_RECORD_BASE_LEN)
+        .and_then(|n| n.checked_add(count.saturating_mul(16)))
+        .ok_or(MldError::NoMemory)?;
+    let mut pkt = WirePacket::try_zeroed(total_len).map_err(|_| MldError::NoMemory)?;
+    let buf = pkt.as_mut_slice();
+    buf[0] = ICMPV6_TYPE_MLD_V2_REPORT;
+    buf[6..8].copy_from_slice(&1u16.to_be_bytes());
+    let off = MLD_V2_REPORT_HEADER_LEN;
+    buf[off] = record_type;
+    buf[off + 1] = 0; // Aux Data Len
+    buf[off + 2..off + 4].copy_from_slice(&(count as u16).to_be_bytes());
+    buf[off + 4..off + 20].copy_from_slice(&group.0);
+    for (idx, source) in sources.iter().take(count).enumerate() {
+        let soff = off + MLD_V2_RECORD_BASE_LEN + idx * 16;
+        buf[soff..soff + 16].copy_from_slice(&source.0);
+    }
+    let csum = compute_ipv6_upper_checksum(src, IPV6_ALL_MLD_V2_ROUTERS, IPV6_NEXT_ICMPV6, buf);
+    buf[2..4].copy_from_slice(&csum.to_be_bytes());
+    Ok(pkt)
+}
+
 /// Serialize an MLDv2 Multicast Listener Report (type 143, sent to `ff02::16`)
 /// into an admitted `WirePacket`.
 pub fn build_mld_v2_report(
@@ -291,7 +350,7 @@ type MldGroupKey = (u64, u128, u32);
 const MLD_QUERY_RL_MAX_PER_SEC: u32 = 4;
 
 /// Maximum coalesced pending delayed MLD Query replies across all interfaces/namespaces.
-const MAX_PENDING_MLD_REPORTS: usize = 256;
+pub const MAX_PENDING_MLD_REPORTS: usize = 256;
 
 /// Decode RFC 3810 §5.1.3 Maximum Response Code into milliseconds.
 ///
@@ -315,14 +374,25 @@ pub const MLD_ROBUSTNESS_VARIABLE: u8 = 2;
 /// Default MLDv2 Unsolicited Report Interval in milliseconds (RFC 3810 §9.11: 1s).
 pub const MLD_UNSOLICITED_REPORT_INTERVAL_MS: u64 = 1_000;
 
-/// A due pending delayed MLD query reply drained by `drain_due_mld_reports`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A due pending delayed MLD query reply drained by `drain_next_due_mld_report`.
 pub struct PendingMldReport {
     pub net_ns_id: u64,
     pub ifindex: u32,
     /// `Ipv6Addr::UNSPECIFIED` means General Query (report all joined groups on `ifindex`).
     pub group: Ipv6Addr,
     pub is_v2: bool,
+    /// Queried source list for MLDv2 Address-and-Source-Specific queries (RFC 3810 §6.3).
+    /// Empty when replying for the whole group (`MODE_IS_EXCLUDE`).
+    pub sources: AdmittedVec<Ipv6Addr>,
+}
+
+struct PendingMldReportState {
+    due_ms: u64,
+    is_v2: bool,
+    /// True once a general or group-specific query requires a whole-group report
+    /// (subsuming pending source-specific queries for the same group per RFC 3810 §6.2).
+    report_whole_group: bool,
+    sources: AdmittedVec<Ipv6Addr>,
 }
 
 /// A due pending unsolicited MLD state-change retransmission (RFC 3810 §6.1).
@@ -342,8 +412,8 @@ struct MldMulticastTable {
     /// Per-`(net_ns_id, ifindex)` MLD query reply rate limiter `(window_start_ms, count)`.
     query_rl: AdmittedMap<(u64, u32), (u64, u32)>,
     /// Coalesced delayed MLD query replies keyed by `(net_ns_id, ifindex, group_u128)`
-    /// mapping to `(due_ms, is_v2)` (RFC 3810 §6.2).
-    pending_reports: AdmittedMap<(u64, u32, u128), (u64, bool)>,
+    /// (RFC 3810 §6.2 / §6.3).
+    pending_reports: AdmittedMap<(u64, u32, u128), PendingMldReportState>,
     /// Pending unsolicited MLD state-change retransmissions keyed by
     /// `(net_ns_id, ifindex, group_u128)` mapping to `(due_ms, is_leave, remaining)`.
     unsolicited_reports: AdmittedMap<(u64, u32, u128), (u64, bool, u8)>,
@@ -436,21 +506,36 @@ pub fn drain_due_mld_state_changes(now_ms: u64, out: &mut [PendingMldStateChange
 
 /// Schedule (or coalesce to the earlier deadline) a delayed MLD Query reply for
 /// `(net_ns_id, ifindex, group)` within its advertised Maximum Response Delay
-/// (RFC 3810 §6.2) so burst queries are answered rather than discarded.
+/// (RFC 3810 §6.2 / §6.3) so burst queries are answered rather than discarded.
 pub fn schedule_mld_query_reply(
     net_ns_id: u64,
     ifindex: u32,
     group: Ipv6Addr,
     due_ms: u64,
     is_v2: bool,
+    sources: &[Ipv6Addr],
 ) -> bool {
     let mut tbl = MLD_MULTICAST_TABLE.lock();
     let key = (net_ns_id, ifindex, group.to_u128());
-    if let Some((cur_due, cur_v2)) = tbl.pending_reports.get_mut(&key) {
-        if due_ms < *cur_due {
-            *cur_due = due_ms;
+    let whole_group = group.is_unspecified() || sources.is_empty() || !is_v2;
+    if let Some(entry) = tbl.pending_reports.get_mut(&key) {
+        if due_ms < entry.due_ms {
+            entry.due_ms = due_ms;
         }
-        *cur_v2 &= is_v2;
+        entry.is_v2 &= is_v2;
+        if whole_group || !entry.is_v2 {
+            entry.report_whole_group = true;
+            entry.sources.clear();
+        } else if !entry.report_whole_group {
+            for &src in sources {
+                if entry.sources.len() >= MLD_V2_MAX_QUERY_SOURCES {
+                    break;
+                }
+                if !entry.sources.iter().any(|&s| s == src) {
+                    let _ = entry.sources.try_push(src);
+                }
+            }
+        }
         return true;
     }
     if tbl.pending_reports.len() >= MAX_PENDING_MLD_REPORTS {
@@ -459,40 +544,48 @@ pub fn schedule_mld_query_reply(
     if tbl.pending_reports.ensure_capacity_for(1).is_err() {
         return false;
     }
-    let _ = tbl
-        .pending_reports
-        .insert_unique_reserved(key, (due_ms, is_v2));
-    true
-}
-
-/// Drain up to `out.len()` due delayed MLD Query replies whose `due_ms <= now_ms`.
-pub fn drain_due_mld_reports(now_ms: u64, out: &mut [PendingMldReport]) -> usize {
-    let mut tbl = MLD_MULTICAST_TABLE.lock();
-    if tbl.pending_reports.is_empty() || out.is_empty() {
-        return 0;
-    }
-    let mut count = 0usize;
-    let mut keys_to_remove = [(0u64, 0u32, 0u128); 16];
-    let cap = out.len().min(keys_to_remove.len());
-    for (&k, &(due_ms, is_v2)) in tbl.pending_reports.iter() {
-        if due_ms <= now_ms {
-            out[count] = PendingMldReport {
-                net_ns_id: k.0,
-                ifindex: k.1,
-                group: Ipv6Addr::from_u128(k.2),
-                is_v2,
-            };
-            keys_to_remove[count] = k;
-            count += 1;
-            if count >= cap {
+    let mut stored_sources = AdmittedVec::new(HeapClass::SocketPayload);
+    if !whole_group {
+        for &src in sources.iter().take(MLD_V2_MAX_QUERY_SOURCES) {
+            if !stored_sources.iter().any(|&s| s == src) && stored_sources.try_push(src).is_err() {
                 break;
             }
         }
     }
-    for key in keys_to_remove.iter().take(count) {
-        let _ = tbl.pending_reports.remove(key);
-    }
-    count
+    let _ = tbl.pending_reports.insert_unique_reserved(
+        key,
+        PendingMldReportState {
+            due_ms,
+            is_v2,
+            report_whole_group: whole_group,
+            sources: stored_sources,
+        },
+    );
+    true
+}
+
+/// Drain the next due delayed MLD Query reply whose `due_ms <= now_ms`.
+/// Returning one entry at a time keeps kernel stack usage O(1) while letting
+/// callers drain every due reply within a single timer sweep.
+pub fn drain_next_due_mld_report(now_ms: u64) -> Option<PendingMldReport> {
+    let mut tbl = MLD_MULTICAST_TABLE.lock();
+    let due_key = tbl
+        .pending_reports
+        .iter()
+        .find(|(_, state)| state.due_ms <= now_ms)
+        .map(|(&k, _)| k)?;
+    let state = tbl.pending_reports.remove(&due_key)?;
+    Some(PendingMldReport {
+        net_ns_id: due_key.0,
+        ifindex: due_key.1,
+        group: Ipv6Addr::from_u128(due_key.2),
+        is_v2: state.is_v2,
+        sources: if state.report_whole_group {
+            AdmittedVec::new(HeapClass::SocketPayload)
+        } else {
+            state.sources
+        },
+    })
 }
 
 /// Per-`(net_ns_id, ifindex)` rate limiter for inbound MLD Query responses (max 4/sec).

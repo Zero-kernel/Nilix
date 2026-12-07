@@ -1870,6 +1870,21 @@ pub(crate) struct TcpReplyBinding {
     socket_id: u64,
     socket_generation: u64,
     operation_token: u64,
+    is_tfo_fallback: bool,
+}
+
+impl Drop for TcpReplyBinding {
+    fn drop(&mut self) {
+        if self.is_tfo_fallback {
+            let mut guard = self.sock.tcp.lock();
+            if let Some(ts) = guard.as_mut() {
+                if ts.control.pending_reply_token == Some(self.operation_token) {
+                    ts.control.pending_reply_token = None;
+                }
+                ts.control.tfo_syn_fallback_in_flight = false;
+            }
+        }
+    }
 }
 
 impl TcpReplyBinding {
@@ -4146,6 +4161,7 @@ impl TcpReplyOperation<'_> {
             && !tcp_state.control.tfo_syn_fallback_sent
         {
             tcp_state.control.tfo_syn_fallback_sent = true;
+            tcp_state.control.tfo_syn_fallback_in_flight = false;
             tcp_state.control.pending_reply_token = None;
             let remote_ip = tcp_state.control.key.remote_ip;
             let ns_id = sock.net_ns_id.0;
@@ -11446,6 +11462,17 @@ impl SocketTable {
             socket_id: sock.id,
             socket_generation: sock.owner_generation,
             operation_token,
+            is_tfo_fallback: false,
+        }
+    }
+
+    fn bind_tfo_fallback_reply(&self, sock: &SocketArc, operation_token: u64) -> TcpReplyBinding {
+        TcpReplyBinding {
+            sock: sock.clone(),
+            socket_id: sock.id,
+            socket_generation: sock.owner_generation,
+            operation_token,
+            is_tfo_fallback: true,
         }
     }
 
@@ -12198,26 +12225,34 @@ impl SocketTable {
                                                 && !payload.is_empty()
                                                 && payload.len() <= usize::from(cookie_mss)
                                                 && payload.len() <= tcb.rcv_wnd as usize
-                                                && self
-                                                    .try_charge_ns_recv_gate(
+                                            {
+                                                if let Ok(reserved) = self
+                                                    .try_reserve_ns_recv_staged(
                                                         listener.net_ns_id,
-                                                        &tcb,
                                                         payload.len(),
                                                     )
-                                                    .is_ok()
-                                                && tcb
-                                                    .recv_buffer
-                                                    .try_extend_from_slice(payload)
-                                                    .is_ok()
-                                            {
-                                                self.reconcile_ns_recv(
-                                                    listener.net_ns_id,
-                                                    &mut tcb,
-                                                );
-                                                tcb.tfo_child = true;
-                                                tcb.rcv_nxt =
-                                                    tcb.rcv_nxt.wrapping_add(payload.len() as u32);
-                                                syn_ack_ack_num = tcb.rcv_nxt;
+                                                {
+                                                    if tcb
+                                                        .recv_buffer
+                                                        .try_extend_from_slice(payload)
+                                                        .is_ok()
+                                                    {
+                                                        // Transfer the staged namespace recv quota
+                                                        // directly into the child's mirror so no
+                                                        // concurrent socket can evict a zero slot.
+                                                        tcb.ns_charged_recv_bytes = reserved;
+                                                        tcb.tfo_child = true;
+                                                        tcb.rcv_nxt = tcb
+                                                            .rcv_nxt
+                                                            .wrapping_add(payload.len() as u32);
+                                                        syn_ack_ack_num = tcb.rcv_nxt;
+                                                    } else {
+                                                        self.uncharge_ns_recv_residual(
+                                                            listener.net_ns_id,
+                                                            reserved,
+                                                        );
+                                                    }
+                                                }
                                             }
                                         } else if let Some(fresh) = crate::tcp::generate_tfo_cookie(
                                             listener.net_ns_id.0,
@@ -15800,13 +15835,15 @@ impl SocketTable {
 
         if let Some(idx) = retransmit_idx {
             let rcv_nxt = tcb.rcv_nxt;
+            let max_seg_len = tcb.effective_data_mss(tcb.snd_mss as usize);
             let ts_opt = tcb.ts_enabled.then(|| TcpOptionKind::Timestamps {
                 ts_val: tcb.current_ts_val(now_ms),
                 ts_ecr: tcb.ts_recent,
             });
             if let Some(seg) = tcb.send_buffer.get_mut(idx) {
+                let wire_payload = &seg.data.as_slice()[..seg.data.len().min(max_seg_len)];
                 let flags = TCP_FLAG_ACK
-                    | if !seg.data.is_empty() {
+                    | if !wire_payload.is_empty() {
                         TCP_FLAG_PSH
                     } else {
                         0
@@ -15828,7 +15865,7 @@ impl SocketTable {
                             flags,
                             advertised_wnd,
                             &opts,
-                            &seg.data,
+                            wire_payload,
                         )
                     }
                     None => try_build_tcp_segment_admitted(
@@ -15840,7 +15877,7 @@ impl SocketTable {
                         rcv_nxt,
                         flags,
                         advertised_wnd,
-                        &seg.data,
+                        wire_payload,
                     ),
                 };
                 let packet = match packet {
@@ -16030,8 +16067,11 @@ impl SocketTable {
         };
 
         if work.is_zero_window_probe {
-            // RFC 9293 §3.8.6.1: persist probes do not enter loss recovery or consume
-            // `TCP_MAX_RETRIES`, so a live zero-window peer is never disconnected.
+            // RFC 9293 §3.8.6.1: persist probes do not enter congestion loss recovery
+            // or consume `control.retries`, so a live zero-window peer that answers
+            // probes (resetting `zwp_unanswered_probes` in `handle_ack`) is never
+            // disconnected, while an unresponsive dead peer still times out after
+            // `TCP_MAX_RETRIES` unanswered probes.
             let segment = tcp_state
                 .control
                 .send_buffer
@@ -16044,12 +16084,13 @@ impl SocketTable {
             }
             segment.clear_tx_rejection();
             segment.sent_at = now_ms;
+            tcp_state.control.zwp_unanswered_probes =
+                tcp_state.control.zwp_unanswered_probes.saturating_add(1);
             tcp_state.control.rto_ms = tcp_state
                 .control
                 .rto_ms
                 .saturating_mul(2)
                 .min(TCP_MAX_RTO_MS);
-            tcp_state.control.last_activity = now_ms;
             return true;
         }
 
@@ -16323,6 +16364,7 @@ impl SocketTable {
                     } else if tcp_state.control.state == TcpState::SynSent
                         && tcp_state.control.tfo_syn_data_len > 0
                         && !tcp_state.control.tfo_syn_fallback_sent
+                        && !tcp_state.control.tfo_syn_fallback_in_flight
                         && current_time_ms.saturating_sub(started) >= 1_000
                     {
                         // Defer to process-context blocking timer to emit the plain-SYN
@@ -16378,7 +16420,9 @@ impl SocketTable {
 
                 // Data retransmission: check send_buffer for segments past RTO
                 // This handles reliable delivery for established connections
-                if tcp_state.control.retries >= TCP_MAX_RETRIES {
+                if tcp_state.control.retries >= TCP_MAX_RETRIES
+                    || tcp_state.control.zwp_unanswered_probes >= TCP_MAX_RETRIES
+                {
                     should_cleanup = true;
                 }
                 if let Some((local_ip, local_port, remote_ip, remote_port)) = key_parts {
@@ -16444,6 +16488,9 @@ impl SocketTable {
                                         ts_val: tcp_state.control.current_ts_val(current_time_ms),
                                         ts_ecr: tcp_state.control.ts_recent,
                                     });
+                            let max_seg_len = tcp_state
+                                .control
+                                .effective_data_mss(tcp_state.control.snd_mss as usize);
                             let prepared = if data_retransmit.ensure_capacity_for(1).is_err() {
                                 None
                             } else {
@@ -16455,7 +16502,8 @@ impl SocketTable {
                                         let payload_slice: &[u8] = if zero_window {
                                             &segment.data.as_slice()[..1]
                                         } else {
-                                            segment.data.as_slice()
+                                            let lim = segment.data.len().min(max_seg_len);
+                                            &segment.data.as_slice()[..lim]
                                         };
                                         let flags = TCP_FLAG_ACK
                                             | if !zero_window && !payload_slice.is_empty() {
@@ -16843,6 +16891,7 @@ impl SocketTable {
                     } else if tcp_state.control.state == TcpState::SynSent
                         && tcp_state.control.tfo_syn_data_len > 0
                         && !tcp_state.control.tfo_syn_fallback_sent
+                        && !tcp_state.control.tfo_syn_fallback_in_flight
                         && current_time_ms.saturating_sub(started) >= 1_000
                     {
                         // RFC 7413 §4.2.2: retransmit a plain SYN (no TFO option, no SYN
@@ -16926,7 +16975,9 @@ impl SocketTable {
                     }
                 }
 
-                if tcp_state.control.retries >= TCP_MAX_RETRIES {
+                if tcp_state.control.retries >= TCP_MAX_RETRIES
+                    || tcp_state.control.zwp_unanswered_probes >= TCP_MAX_RETRIES
+                {
                     should_cleanup = true;
                     mark_timeout_close = true;
                 }
@@ -16980,6 +17031,9 @@ impl SocketTable {
                                         ts_ecr: tcp_state.control.ts_recent,
                                     }
                                 });
+                                let max_seg_len = tcp_state
+                                    .control
+                                    .effective_data_mss(tcp_state.control.snd_mss as usize);
                                 let prepared = if data_retransmit.ensure_capacity_for(1).is_err() {
                                     None
                                 } else {
@@ -16991,7 +17045,8 @@ impl SocketTable {
                                             let payload_slice: &[u8] = if zero_window {
                                                 &segment.data.as_slice()[..1]
                                             } else {
-                                                segment.data.as_slice()
+                                                let lim = segment.data.len().min(max_seg_len);
+                                                &segment.data.as_slice()[..lim]
                                             };
                                             let flags = TCP_FLAG_ACK
                                                 | if !zero_window && !payload_slice.is_empty() {
@@ -17336,12 +17391,14 @@ impl SocketTable {
                         if ts.control.state == TcpState::SynSent
                             && ts.control.pending_handshake.is_none()
                             && ts.control.tfo_syn_data_len > 0
-                            && !ts.control.tfo_syn_fallback_sent =>
+                            && !ts.control.tfo_syn_fallback_sent
+                            && !ts.control.tfo_syn_fallback_in_flight =>
                     {
                         match next_nonzero_generation(&NEXT_TCP_EGRESS_TOKEN) {
                             Ok(token) => {
                                 ts.control.pending_reply_token = Some(token);
-                                Some(self.bind_tcp_reply(&sock, token))
+                                ts.control.tfo_syn_fallback_in_flight = true;
+                                Some(self.bind_tfo_fallback_reply(&sock, token))
                             }
                             Err(_) => None,
                         }

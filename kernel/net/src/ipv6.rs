@@ -188,6 +188,12 @@ impl Ipv6Addr {
     }
 }
 
+/// ICMPv6 Type: Parameter Problem (RFC 4443 §3.4).
+pub const ICMPV6_TYPE_PARAM_PROBLEM: u8 = 4;
+
+/// ICMPv6 Parameter Problem Code 2: Unrecognized IPv6 option encountered.
+pub const ICMPV6_PARAM_UNRECOGNIZED_OPTION: u8 = 2;
+
 /// Errors encountered while parsing an IPv6 packet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ipv6Error {
@@ -197,6 +203,14 @@ pub enum Ipv6Error {
     MulticastSource,
     InvalidChecksum,
     UnsupportedMessage,
+    /// RFC 8200 §4.2 option action `01`: discard silently.
+    UnrecognizedOptionDiscard,
+    /// RFC 8200 §4.2 option actions `10` / `11`: discard and optionally send
+    /// ICMPv6 Parameter Problem Code 2 pointing at `offset` in the IPv6 packet.
+    UnrecognizedOptionParamProblem {
+        offset: u32,
+        send_on_multicast: bool,
+    },
 }
 
 /// Parsed 40-byte IPv6 header (RFC 8200 §3).
@@ -297,8 +311,40 @@ pub fn strip_hop_by_hop_header_with_ra(
         if opt_end > opts.len() {
             return Err(Ipv6Error::InvalidPayloadLength);
         }
-        if opt_type == 0x05 && opt_len == 2 && opts[i + 2] == 0x00 && opts[i + 3] == 0x00 {
-            has_mld_ra = true;
+        if opt_type == 0x01 {
+            // PadN (RFC 8200 §4.2): skip padding option.
+        } else if opt_type == 0x05 {
+            // RFC 2711 Router Alert option (must carry 2-byte value).
+            if opt_len == 2 && opts[i + 2] == 0x00 && opts[i + 3] == 0x00 {
+                has_mld_ra = true;
+            }
+        } else {
+            // RFC 8200 §4.2: unrecognized option action is encoded in the two
+            // highest-order bits of the Option Type.
+            let offset = (IPV6_HEADER_LEN + 2 + i) as u32;
+            match opt_type >> 6 {
+                0b00 => {
+                    // 00: skip over this option and continue processing.
+                }
+                0b01 => {
+                    // 01: discard the packet.
+                    return Err(Ipv6Error::UnrecognizedOptionDiscard);
+                }
+                0b10 => {
+                    // 10: discard and send ICMPv6 Parameter Problem Code 2 even for multicast.
+                    return Err(Ipv6Error::UnrecognizedOptionParamProblem {
+                        offset,
+                        send_on_multicast: true,
+                    });
+                }
+                _ => {
+                    // 11: discard and send ICMPv6 Parameter Problem Code 2 unless multicast.
+                    return Err(Ipv6Error::UnrecognizedOptionParamProblem {
+                        offset,
+                        send_on_multicast: false,
+                    });
+                }
+            }
         }
         i = opt_end;
     }
@@ -404,6 +450,32 @@ pub fn parse_icmpv6(
         checksum: u16::from_be_bytes([payload[2], payload[3]]),
     };
     Ok((hdr, &payload[4..]))
+}
+
+/// Build an ICMPv6 Parameter Problem (Type 4, Code 2) error message (RFC 4443 §3.4)
+/// carrying as much of the invoking IPv6 packet as fits within the 1280-byte IPv6
+/// minimum MTU (RFC 4443 §2.4).
+pub fn build_icmpv6_param_problem(
+    src: Ipv6Addr,
+    dst: Ipv6Addr,
+    code: u8,
+    pointer: u32,
+    invoking_packet: &[u8],
+) -> Result<Vec<u8>, Ipv6Error> {
+    // Max ICMPv6 body = 1280 (min IPv6 MTU) - 40 (IPv6 hdr) - 8 (ICMPv6 Param Problem hdr) = 1232.
+    let copy_len = invoking_packet.len().min(1232);
+    let total_len = 8 + copy_len;
+    let mut out = Vec::new();
+    out.try_reserve_exact(total_len)
+        .map_err(|_| Ipv6Error::InvalidPayloadLength)?;
+    out.resize(total_len, 0);
+    out[0] = ICMPV6_TYPE_PARAM_PROBLEM;
+    out[1] = code;
+    out[4..8].copy_from_slice(&pointer.to_be_bytes());
+    out[8..8 + copy_len].copy_from_slice(&invoking_packet[..copy_len]);
+    let csum = compute_ipv6_upper_checksum(src, dst, IPV6_NEXT_ICMPV6, &out);
+    out[2..4].copy_from_slice(&csum.to_be_bytes());
+    Ok(out)
 }
 
 /// Build an ICMPv6 Echo Reply payload (RFC 4443 §4.2) for an incoming Echo Request.

@@ -1309,6 +1309,13 @@ pub struct TcpControlBlock {
     /// True once an active-open TFO SYN+DATA has triggered its timer-driven plain-SYN
     /// fallback retransmission on the same 4-tuple and ISN (RFC 7413 §4.2.2).
     pub(crate) tfo_syn_fallback_sent: bool,
+    /// True while a single bound plain-SYN fallback frame is in flight (including
+    /// parked in the ARP queue) so subsequent timer sweeps do not enqueue duplicates.
+    pub(crate) tfo_syn_fallback_in_flight: bool,
+    /// Consecutive locally queued zero-window persist probes that have not yet
+    /// received any peer ACK; reset to 0 on every acceptable peer ACK so a live
+    /// zero-window peer stays open while a dead peer still reaches connection timeout.
+    pub(crate) zwp_unanswered_probes: u8,
 
     // === Buffers ===
     /// Send buffer (unacknowledged segments)
@@ -1519,6 +1526,8 @@ impl TcpControlBlock {
             tfo_accepted_early: false,
             tfo_detached_from_listener: false,
             tfo_syn_fallback_sent: false,
+            tfo_syn_fallback_in_flight: false,
+            zwp_unanswered_probes: 0,
             send_buffer: AdmittedVec::new(HeapClass::SocketPayload),
             send_buffer_bytes: 0,
             ns_charged_send_bytes: 0,
@@ -2427,10 +2436,11 @@ pub fn handle_ack(tcb: &mut TcpControlBlock, ack_num: u32, now_ms: u64) -> AckUp
         return update;
     }
 
-    // Any ACK from the peer (including duplicate ACKs from keepalive
-    // responses) proves the connection is alive — reset the keepalive probe count
-    // and update last_activity so the idle timer restarts.
+    // Any ACK from the peer (including duplicate ACKs from keepalive or
+    // zero-window probe responses) proves the connection is alive — reset the
+    // keepalive and unanswered zero-window probe counters and refresh activity.
     tcb.keepalive_probes_sent = 0;
+    tcb.zwp_unanswered_probes = 0;
     tcb.last_activity = now_ms;
 
     if seq_gt(ack_num, tcb.snd_una) {
@@ -2467,6 +2477,28 @@ pub fn handle_ack(tcb: &mut TcpControlBlock, ack_num: u32, now_ms: u64) -> AckUp
                 let rtt_us = rtt_ms.saturating_mul(1000);
                 update_rtt(tcb, rtt_us);
                 rtt_sampled = true;
+            }
+        }
+
+        // If `ack_num` partially acknowledges the new front segment (e.g., an
+        // oversized TFO SYN segment whose replacement split failed under OOM or
+        // whose wire send was capped to the negotiated MSS), trim the acknowledged
+        // prefix in place without allocating so retries never resend acknowledged
+        // bytes and forward progress continues.
+        if let Some(front) = tcb.send_buffer.get_mut(0) {
+            if seq_gt(ack_num, front.seq) {
+                let acked_prefix = (ack_num.wrapping_sub(front.seq) as usize).min(front.data.len());
+                if acked_prefix > 0 {
+                    front.data.drain_prefix(acked_prefix);
+                    front.seq = ack_num;
+                    front.retransmit_in_flight = false;
+                    front.retransmit_requires_rto = false;
+                    front.clear_tx_rejection();
+                    if tcb.snd_wnd > 0 && tcb.pending_handshake.is_none() {
+                        front.retransmit_pending = true;
+                    }
+                    tcb.send_buffer_bytes = tcb.send_buffer_bytes.saturating_sub(acked_prefix);
+                }
             }
         }
 

@@ -1128,6 +1128,57 @@ fn process_ipv6_on_if(
     let (upper_next, upper_payload, has_mld_router_alert) =
         match crate::ipv6::strip_hop_by_hop_header_with_ra(ip6_hdr.next_header, payload) {
             Ok(v) => v,
+            Err(crate::ipv6::Ipv6Error::UnrecognizedOptionParamProblem {
+                offset,
+                send_on_multicast,
+            }) => {
+                stats.inc_rx_errors();
+                if (send_on_multicast || !ip6_hdr.dst.is_multicast())
+                    && !ip6_hdr.src.is_unspecified()
+                    && !ip6_hdr.src.is_multicast()
+                    && ICMP_RATE_LIMITER.allow(now_ms)
+                {
+                    let reply_src = if ip6_hdr.dst.is_multicast() {
+                        our_ll6
+                    } else {
+                        Some(ip6_hdr.dst)
+                    };
+                    if let Some(reply_src) = reply_src {
+                        if let Ok(icmp_err) = crate::ipv6::build_icmpv6_param_problem(
+                            reply_src,
+                            ip6_hdr.src,
+                            crate::ipv6::ICMPV6_PARAM_UNRECOGNIZED_OPTION,
+                            offset,
+                            packet,
+                        ) {
+                            let reply_ip6 = build_ipv6_header(
+                                reply_src,
+                                ip6_hdr.src,
+                                IPV6_NEXT_ICMPV6,
+                                icmp_err.len() as u16,
+                                64,
+                                0,
+                                0,
+                            );
+                            if let Ok(frame) = try_build_ethernet_frame_from_parts(
+                                eth_hdr.src,
+                                our_mac,
+                                ETHERTYPE_IPV6,
+                                &[&reply_ip6, &icmp_err],
+                            ) {
+                                stats.inc_icmpv6_tx();
+                                return ProcessResult::Reply(PreparedReply::new(frame));
+                            }
+                        }
+                    }
+                }
+                return ProcessResult::Dropped(DropReason::Ipv6Error(
+                    crate::ipv6::Ipv6Error::UnrecognizedOptionParamProblem {
+                        offset,
+                        send_on_multicast,
+                    },
+                ));
+            }
             Err(e) => {
                 stats.inc_rx_errors();
                 return ProcessResult::Dropped(DropReason::Ipv6Error(e));
@@ -1266,6 +1317,7 @@ fn process_ipv6_on_if(
                         max_resp_code,
                         group,
                         is_v2,
+                        num_sources,
                     }) = crate::mld::parse_mld(ip6_hdr.src, ip6_hdr.dst, upper_payload)
                     else {
                         stats.inc_rx_errors();
@@ -1299,6 +1351,13 @@ fn process_ipv6_on_if(
                     if count == 0 {
                         return ProcessResult::Handled;
                     }
+                    // RFC 3810 §6.3: preserve the queried source list for MLDv2
+                    // Address-and-Source-Specific Queries (`group != ::` and `num_sources > 0`).
+                    let query_sources = if is_v2 && !group.is_unspecified() && num_sources > 0 {
+                        crate::mld::extract_mld_v2_query_sources(upper_payload, num_sources)
+                    } else {
+                        crate::admitted::AdmittedVec::new(mm::HeapClass::SocketPayload)
+                    };
                     if !crate::mld::allow_mld_query_reply(net_ns_id.0, ingress_ifindex, now_ms) {
                         // RFC 3810 §6.2: account for the 200ms timer sweep phase when
                         // scheduling delayed replies so `due_ms + 200 <= now_ms + mrd_ms`;
@@ -1314,6 +1373,7 @@ fn process_ipv6_on_if(
                                 group,
                                 now_ms.saturating_add(delay_ms),
                                 is_v2,
+                                query_sources.as_slice(),
                             ) {
                                 return ProcessResult::Handled;
                             }
@@ -1327,6 +1387,30 @@ fn process_ipv6_on_if(
                     let use_v2_report = is_v2
                         && !crate::mld::is_mld_v1_compat(net_ns_id.0, ingress_ifindex, now_ms);
                     if use_v2_report {
+                        if !group.is_unspecified() && !query_sources.is_empty() {
+                            // RFC 3810 §6.3: for an any-source (`EXCLUDE{}`) membership
+                            // queried about specific sources, reply `MODE_IS_INCLUDE`
+                            // with the queried source list rather than refreshing the
+                            // whole group.
+                            let Ok(v2_report) = crate::mld::build_mld_v2_source_report(
+                                ll6,
+                                group,
+                                query_sources.as_slice(),
+                                crate::mld::MLDV2_MODE_IS_INCLUDE,
+                            ) else {
+                                return ProcessResult::Handled;
+                            };
+                            let Some(first_frame) = build_mld_eth_ipv6_frame(
+                                our_mac,
+                                ll6,
+                                crate::mld::IPV6_ALL_MLD_V2_ROUTERS,
+                                v2_report.as_slice(),
+                            ) else {
+                                return ProcessResult::Handled;
+                            };
+                            stats.inc_icmpv6_tx();
+                            return ProcessResult::Reply(PreparedReply::new(first_frame));
+                        }
                         let Ok(v2_report) = crate::mld::build_mld_v2_report(
                             ll6,
                             &groups[..count],
@@ -7232,6 +7316,29 @@ fn resolve_ipv6_link_identity(net_ns_id: u64, ifindex: u32) -> Option<(EthAddr, 
     None
 }
 
+/// Maximum per-path forwarding depth for IPv6 virtual-interface hops (prevents
+/// bridge-to-bridge cycles while allowing full 32-port multicast fan-out per hop).
+const MAX_IPV6_FORWARD_DEPTH: u8 = 8;
+
+/// Maximum queued IPv6 virtual-interface hops and total drain steps per call
+/// (sized above 32-port bridge fan-out across chained bridges).
+const MAX_IPV6_HOP_BUDGET: usize = 128;
+
+/// Classify `AF_PACKET` `sll_pkttype` from Ethernet destination MAC and receiving
+/// interface MAC.
+#[inline]
+fn classify_eth_rx_pkttype(dst: EthAddr, local_mac: EthAddr) -> u8 {
+    if dst.is_broadcast() {
+        crate::packet_sock::PACKET_BROADCAST
+    } else if dst.is_multicast() {
+        crate::packet_sock::PACKET_MULTICAST
+    } else if dst == local_mac {
+        crate::packet_sock::PACKET_HOST
+    } else {
+        crate::packet_sock::PACKET_OTHERHOST
+    }
+}
+
 /// One queued IPv6 virtual-interface hop for bounded iterative forwarding across
 /// veth pairs, VLAN sub-interfaces, and chained bridges (mirrors IPv4 `VirtualHopQueue`).
 struct Ipv6VirtualHop {
@@ -7242,6 +7349,7 @@ struct Ipv6VirtualHop {
     egress: bool,
     vlan_id: Option<u16>,
     rx_mac: EthAddr,
+    depth: u8,
     frame: WirePacket,
 }
 
@@ -7257,7 +7365,7 @@ impl Ipv6VirtualHopQueue {
     }
 
     fn push(&mut self, hop: Ipv6VirtualHop) {
-        if self.hops.len() < MAX_LOOPBACK_CHAIN {
+        if hop.depth <= MAX_IPV6_FORWARD_DEPTH && self.hops.len() < MAX_IPV6_HOP_BUDGET {
             let _ = self.hops.try_push_back(hop);
         }
     }
@@ -7276,6 +7384,7 @@ fn enqueue_ipv6_bridge_ports(
     ip6_len: usize,
     frame_bytes: &[u8],
     vlan_id: Option<u16>,
+    next_depth: u8,
     out_hops: &mut Ipv6VirtualHopQueue,
 ) {
     let outer_ethertype = if vlan_id.is_some() {
@@ -7306,6 +7415,7 @@ fn enqueue_ipv6_bridge_ports(
                             egress: false,
                             vlan_id,
                             rx_mac: peer.peer_mac,
+                            depth: next_depth,
                             frame: copy,
                         });
                     }
@@ -7342,6 +7452,7 @@ fn forward_ipv6_via_bridge_step(
     frame_bytes: &[u8],
     vlan_id: Option<u16>,
     now_ms: u64,
+    depth: u8,
     out_hops: &mut Ipv6VirtualHopQueue,
 ) -> bool {
     let Some(br_ifindex) = crate::bridge::bridge_master_of(ns_id, in_port) else {
@@ -7367,6 +7478,7 @@ fn forward_ipv6_via_bridge_step(
         ip6_bytes.len(),
         frame_bytes,
         vlan_id,
+        depth.saturating_add(1),
         out_hops,
     );
     if plan.deliver_local && vlan_id.is_none() {
@@ -7387,6 +7499,7 @@ fn forward_ipv6_via_bridge_step(
                     egress: true,
                     vlan_id: None,
                     rx_mac: EthAddr::ZERO,
+                    depth: depth.saturating_add(1),
                     frame: reply.frame,
                 });
             }
@@ -7415,6 +7528,7 @@ fn forward_ipv6_via_bridge(
         frame_bytes,
         vlan_id,
         now_ms,
+        0,
         &mut queue,
     );
     drain_ipv6_virtual_hops(&mut queue, now_ms);
@@ -7423,17 +7537,25 @@ fn forward_ipv6_via_bridge(
 
 /// Iteratively drain queued IPv6 virtual-interface hops (veth ingress, multi-bridge
 /// chaining, VLAN sub-interface demux, and generated protocol replies) with O(1)
-/// stack depth and bounded hop count (`MAX_LOOPBACK_CHAIN`).
+/// stack depth, per-path cycle depth guard (`MAX_IPV6_FORWARD_DEPTH`), and full
+/// 32-port bridge fan-out capacity (`MAX_IPV6_HOP_BUDGET`).
 #[inline(never)]
 fn drain_ipv6_virtual_hops(queue: &mut Ipv6VirtualHopQueue, now_ms: u64) {
     let mut steps = 0usize;
-    while steps < MAX_LOOPBACK_CHAIN {
+    while steps < MAX_IPV6_HOP_BUDGET {
         let Some(hop) = queue.pop() else {
             break;
         };
         steps += 1;
         if hop.egress {
-            let _ = transmit_ipv6_eth_frame_step(hop.ns_id, hop.ifindex, hop.frame, now_ms, queue);
+            let _ = transmit_ipv6_eth_frame_step(
+                hop.ns_id,
+                hop.ifindex,
+                hop.frame,
+                now_ms,
+                hop.depth,
+                queue,
+            );
             continue;
         }
 
@@ -7473,11 +7595,12 @@ fn drain_ipv6_virtual_hops(queue: &mut Ipv6VirtualHopQueue, now_ms: u64) {
         }
 
         if vid_opt.is_none() {
+            let pkttype = classify_eth_rx_pkttype(eth_hdr.dst, hop.rx_mac);
             crate::packet_sock::tap_packet_frame(
                 hop.ns_id,
                 hop.ifindex,
                 crate::packet_sock::ARPHRD_ETHER,
-                crate::packet_sock::PACKET_MULTICAST,
+                pkttype,
                 hop.frame.as_slice(),
             );
         }
@@ -7493,22 +7616,24 @@ fn drain_ipv6_virtual_hops(queue: &mut Ipv6VirtualHopQueue, now_ms: u64) {
             hop.frame.as_slice(),
             vid_opt,
             now_ms,
+            hop.depth,
             queue,
         );
 
         if let Some(peer_vlan_idx) = peer_vlan_idx_opt {
+            let peer_mac = crate::vlan::resolve_vlan_tx(hop.ns_id, peer_vlan_idx)
+                .map(|v| v.mac)
+                .filter(|m| *m != EthAddr::ZERO)
+                .unwrap_or(hop.rx_mac);
+            let vlan_pkttype = classify_eth_rx_pkttype(eth_hdr.dst, peer_mac);
             crate::vlan::record_vlan_rx(hop.ns_id, peer_vlan_idx, hop.frame.len());
             crate::packet_sock::tap_packet_frame(
                 hop.ns_id,
                 peer_vlan_idx,
                 crate::packet_sock::ARPHRD_ETHER,
-                crate::packet_sock::PACKET_MULTICAST,
+                vlan_pkttype,
                 hop.frame.as_slice(),
             );
-            let peer_mac = crate::vlan::resolve_vlan_tx(hop.ns_id, peer_vlan_idx)
-                .map(|v| v.mac)
-                .filter(|m| *m != EthAddr::ZERO)
-                .unwrap_or(hop.rx_mac);
             let res = process_ipv6_on_if(
                 ip6_bytes,
                 &eth_hdr,
@@ -7525,6 +7650,7 @@ fn drain_ipv6_virtual_hops(queue: &mut Ipv6VirtualHopQueue, now_ms: u64) {
                     egress: true,
                     vlan_id: None,
                     rx_mac: EthAddr::ZERO,
+                    depth: hop.depth.saturating_add(1),
                     frame: reply.frame,
                 });
             }
@@ -7545,6 +7671,7 @@ fn drain_ipv6_virtual_hops(queue: &mut Ipv6VirtualHopQueue, now_ms: u64) {
                     egress: true,
                     vlan_id: None,
                     rx_mac: EthAddr::ZERO,
+                    depth: hop.depth.saturating_add(1),
                     frame: reply.frame,
                 });
             }
@@ -7559,6 +7686,7 @@ fn transmit_ipv6_eth_frame_step(
     ifindex: u32,
     frame: WirePacket,
     now_ms: u64,
+    depth: u8,
     out_hops: &mut Ipv6VirtualHopQueue,
 ) -> Result<(), TxError> {
     if ifindex == crate::route::IFINDEX_ETH0 {
@@ -7628,6 +7756,7 @@ fn transmit_ipv6_eth_frame_step(
             egress: false,
             vlan_id: None,
             rx_mac: peer.peer_mac,
+            depth: depth.saturating_add(1),
             frame,
         });
         return Ok(());
@@ -7665,6 +7794,7 @@ fn transmit_ipv6_eth_frame_step(
             ip6_bytes.len(),
             frame.as_slice(),
             None,
+            depth.saturating_add(1),
             out_hops,
         );
         return Ok(());
@@ -7698,6 +7828,7 @@ fn transmit_ipv6_eth_frame_step(
                 crate::route::IFINDEX_ETH0,
                 tagged,
                 now_ms,
+                depth,
                 out_hops,
             );
         }
@@ -7744,6 +7875,7 @@ fn transmit_ipv6_eth_frame_step(
                 egress: false,
                 vlan_id: Some(target.vlan_id),
                 rx_mac: peer.peer_mac,
+                depth: depth.saturating_add(1),
                 frame: tagged,
             });
             return Ok(());
@@ -7761,13 +7893,14 @@ fn transmit_ipv6_eth_frame_on_if(
     now_ms: u64,
 ) -> Result<(), TxError> {
     let mut queue = Ipv6VirtualHopQueue::new();
-    let res = transmit_ipv6_eth_frame_step(net_ns_id, ifindex, frame, now_ms, &mut queue);
+    let res = transmit_ipv6_eth_frame_step(net_ns_id, ifindex, frame, now_ms, 0, &mut queue);
     drain_ipv6_virtual_hops(&mut queue, now_ms);
     res
 }
 
-/// Drain and emit any due coalesced delayed MLD Query replies (RFC 3810 §6.2)
-/// and unsolicited MLD state-change retransmissions (RFC 3810 §6.1).
+/// Drain and emit ALL due coalesced delayed MLD Query replies (RFC 3810 §6.2/§6.3)
+/// and unsolicited MLD state-change retransmissions (RFC 3810 §6.1) in bounded batches
+/// so bursts larger than 16 never miss their advertised response deadlines.
 pub fn poll_mld_timers(now_ms: u64) {
     let mut due_sc = [crate::mld::PendingMldStateChange {
         net_ns_id: 0,
@@ -7775,19 +7908,23 @@ pub fn poll_mld_timers(now_ms: u64) {
         group: Ipv6Addr::UNSPECIFIED,
         is_leave: false,
     }; 16];
-    let n_sc = crate::mld::drain_due_mld_state_changes(now_ms, &mut due_sc);
-    for sc in due_sc.iter().take(n_sc) {
-        emit_single_mld_state_change(sc.net_ns_id, sc.ifindex, sc.group, sc.is_leave, now_ms);
+    for _ in 0..=16 {
+        let n_sc = crate::mld::drain_due_mld_state_changes(now_ms, &mut due_sc);
+        if n_sc == 0 {
+            break;
+        }
+        for sc in due_sc.iter().take(n_sc) {
+            emit_single_mld_state_change(sc.net_ns_id, sc.ifindex, sc.group, sc.is_leave, now_ms);
+        }
+        if n_sc < due_sc.len() {
+            break;
+        }
     }
 
-    let mut due = [crate::mld::PendingMldReport {
-        net_ns_id: 0,
-        ifindex: 0,
-        group: Ipv6Addr::UNSPECIFIED,
-        is_v2: true,
-    }; 16];
-    let n = crate::mld::drain_due_mld_reports(now_ms, &mut due);
-    for item in due.iter().take(n) {
+    for _ in 0..=crate::mld::MAX_PENDING_MLD_REPORTS {
+        let Some(item) = crate::mld::drain_next_due_mld_report(now_ms) else {
+            break;
+        };
         let Some((our_mac, ll6)) = resolve_ipv6_link_identity(item.net_ns_id, item.ifindex) else {
             continue;
         };
@@ -7805,6 +7942,25 @@ pub fn poll_mld_timers(now_ms: u64) {
         }
         let use_v2 =
             item.is_v2 && !crate::mld::is_mld_v1_compat(item.net_ns_id, item.ifindex, now_ms);
+        if use_v2 && !item.group.is_unspecified() && !item.sources.is_empty() {
+            // RFC 3810 §6.3: reply `MODE_IS_INCLUDE` with the queried source list.
+            if let Ok(rep) = crate::mld::build_mld_v2_source_report(
+                ll6,
+                item.group,
+                item.sources.as_slice(),
+                crate::mld::MLDV2_MODE_IS_INCLUDE,
+            ) {
+                if let Some(frame) = build_mld_eth_ipv6_frame(
+                    our_mac,
+                    ll6,
+                    crate::mld::IPV6_ALL_MLD_V2_ROUTERS,
+                    rep.as_slice(),
+                ) {
+                    transmit_mld_frame_on_if(item.net_ns_id, item.ifindex, frame, now_ms);
+                }
+            }
+            continue;
+        }
         let mut offset = 0usize;
         loop {
             if use_v2 {
