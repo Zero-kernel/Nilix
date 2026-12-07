@@ -1103,9 +1103,12 @@ fn process_ipv6_on_if(
         }
     };
 
-    // RFC 8200 / anti-spoofing: never accept multicast source addresses.
-    // Unspecified (::) source is only valid for DAD Neighbor Solicitation.
-    if ip6_hdr.src.is_multicast() {
+    // RFC 8200 / RFC 4291 §2.5.3: never accept multicast source addresses, and
+    // never accept loopback (`::1`) source or destination on external ingress.
+    if ip6_hdr.src.is_multicast()
+        || (ingress_ifindex != crate::route::IFINDEX_LO
+            && (ip6_hdr.src.is_loopback() || ip6_hdr.dst.is_loopback()))
+    {
         stats.inc_rx_errors();
         return ProcessResult::Dropped(DropReason::Ipv6Error(Ipv6Error::MulticastSource));
     }
@@ -1113,7 +1116,7 @@ fn process_ipv6_on_if(
     let our_ll6 = Ipv6Addr::from_eui64(our_mac);
     let our_sn_mcast = our_ll6.map(|a| a.solicited_node_multicast());
     let dst_for_us = our_ll6 == Some(ip6_hdr.dst)
-        || ip6_hdr.dst == Ipv6Addr::LOOPBACK
+        || (ingress_ifindex == crate::route::IFINDEX_LO && ip6_hdr.dst == Ipv6Addr::LOOPBACK)
         || ip6_hdr.dst == Ipv6Addr::ALL_NODES_LINK_LOCAL
         || our_sn_mcast == Some(ip6_hdr.dst)
         || (ip6_hdr.dst.is_multicast()
@@ -1297,13 +1300,14 @@ fn process_ipv6_on_if(
                         return ProcessResult::Handled;
                     }
                     if !crate::mld::allow_mld_query_reply(net_ns_id.0, ingress_ifindex, now_ms) {
-                        // RFC 3810 §6.2: when the immediate per-interface burst budget is
-                        // saturated, coalesce and defer the reply within `0..=mrd_ms` when
-                        // the 200ms timer cadence can meet the deadline; otherwise answer
-                        // immediately so short deadlines (0..199ms) never miss or panic.
+                        // RFC 3810 §6.2: account for the 200ms timer sweep phase when
+                        // scheduling delayed replies so `due_ms + 200 <= now_ms + mrd_ms`;
+                        // when the advertised window is too short (`< 250ms`), answer
+                        // immediately so the deadline is never missed.
+                        const MLD_TIMER_PHASE_MS: u64 = 200;
                         let mrd_ms = crate::mld::decode_mld_max_resp_delay_ms(max_resp_code, is_v2);
-                        if mrd_ms >= 200 {
-                            let delay_ms = (mrd_ms / 2).min(mrd_ms);
+                        if mrd_ms >= MLD_TIMER_PHASE_MS + 50 {
+                            let delay_ms = (mrd_ms - MLD_TIMER_PHASE_MS).min(mrd_ms / 2);
                             if crate::mld::schedule_mld_query_reply(
                                 net_ns_id.0,
                                 ingress_ifindex,
@@ -6909,6 +6913,28 @@ pub fn transmit_tcp_connect_opts(
     )
 }
 
+/// Transmit a serialized TCP segment bound to a `TcpReplyBinding` so its commit
+/// callback fires strictly when the frame reaches the device queue (including
+/// after ARP resolution) and auto-cancels if the socket closes or changes state.
+pub(crate) fn transmit_tcp_segment_bound(
+    src_ip: Option<Ipv4Addr>,
+    dst_ip: Ipv4Addr,
+    segment: &[u8],
+    net_ns_id: u64,
+    binding: TcpReplyBinding,
+    ttl: u8,
+) -> Result<(), TxError> {
+    build_frame_and_transmit_opts(
+        Ipv4Proto::Tcp,
+        src_ip,
+        dst_ip,
+        segment,
+        net_ns_id,
+        Some(binding),
+        ttl,
+    )
+}
+
 /// Transmit a serialized UDP datagram (without IP/Ethernet headers).
 ///
 /// The datagram should be a complete UDP header + payload as built by
@@ -7235,10 +7261,25 @@ fn forward_ipv6_out_bridge_ports(
                             let mut dropped = false;
                             if let Some(hooks) = crate::socket::bpf_net_hooks() {
                                 if hooks.has_active_xdp() {
-                                    let action =
-                                        hooks.run_xdp(peer.peer_ns_id, peer_vlan_idx, frame_bytes);
-                                    dropped = action == crate::socket::XDP_DROP
-                                        || action == crate::socket::XDP_ABORTED;
+                                    // Enforce parent veth XDP before VLAN XDP on bridged tagged traffic.
+                                    let parent_action = hooks.run_xdp(
+                                        peer.peer_ns_id,
+                                        peer.peer_ifindex,
+                                        frame_bytes,
+                                    );
+                                    if parent_action == crate::socket::XDP_DROP
+                                        || parent_action == crate::socket::XDP_ABORTED
+                                    {
+                                        dropped = true;
+                                    } else {
+                                        let action = hooks.run_xdp(
+                                            peer.peer_ns_id,
+                                            peer_vlan_idx,
+                                            frame_bytes,
+                                        );
+                                        dropped = action == crate::socket::XDP_DROP
+                                            || action == crate::socket::XDP_ABORTED;
+                                    }
                                 }
                             }
                             if !dropped {
@@ -7359,7 +7400,7 @@ fn forward_ipv6_via_bridge(
     );
     if plan.deliver_local && vlan_id.is_none() {
         if let Some(br_mac) = crate::bridge::bridge_mac(ns_id, br_ifindex) {
-            let _ = process_ipv6_on_if(
+            let res = process_ipv6_on_if(
                 ip6_bytes,
                 eth_hdr,
                 br_mac,
@@ -7368,6 +7409,9 @@ fn forward_ipv6_via_bridge(
                 br_ifindex,
                 now_ms,
             );
+            if let ProcessResult::Reply(reply) = res {
+                let _ = transmit_ipv6_eth_frame_on_if(ns_id, br_ifindex, reply.frame, now_ms);
+            }
         }
     }
     true
@@ -7655,8 +7699,20 @@ fn transmit_ipv6_eth_frame_on_if(
     Err(TxError::LinkDown)
 }
 
-/// Drain and emit any due coalesced delayed MLD Query replies (RFC 3810 §6.2).
+/// Drain and emit any due coalesced delayed MLD Query replies (RFC 3810 §6.2)
+/// and unsolicited MLD state-change retransmissions (RFC 3810 §6.1).
 pub fn poll_mld_timers(now_ms: u64) {
+    let mut due_sc = [crate::mld::PendingMldStateChange {
+        net_ns_id: 0,
+        ifindex: 0,
+        group: Ipv6Addr::UNSPECIFIED,
+        is_leave: false,
+    }; 16];
+    let n_sc = crate::mld::drain_due_mld_state_changes(now_ms, &mut due_sc);
+    for sc in due_sc.iter().take(n_sc) {
+        emit_single_mld_state_change(sc.net_ns_id, sc.ifindex, sc.group, sc.is_leave, now_ms);
+    }
+
     let mut due = [crate::mld::PendingMldReport {
         net_ns_id: 0,
         ifindex: 0,
@@ -7773,12 +7829,14 @@ pub fn transmit_ipv6_multicast_udp(
     transmit_ipv6_eth_frame_on_if(net_ns_id, ifindex, frame, now_ms)
 }
 
-/// Best-effort transmit of an unsolicited MLD state-change report on `(net_ns_id, ifindex)`.
-///
-/// Per RFC 3810 §8, emits MLDv2 state-change records (`CHANGE_TO_EXCLUDE` on first join,
-/// `CHANGE_TO_INCLUDE` on last leave, addressed to `ff02::16`) by default, and switches
-/// to MLDv1 Report/Done while an MLDv1 querier compatibility timer is active on that link.
-pub fn transmit_mld_report(net_ns_id: u64, ifindex: u32, group: Ipv6Addr, is_leave: bool) {
+/// Emit a single unsolicited MLDv2/MLDv1 state-change frame on `(net_ns_id, ifindex)`.
+fn emit_single_mld_state_change(
+    net_ns_id: u64,
+    ifindex: u32,
+    group: Ipv6Addr,
+    is_leave: bool,
+    now_ms: u64,
+) {
     if ifindex == crate::route::IFINDEX_LO
         || !group.is_multicast()
         || group == Ipv6Addr::ALL_NODES_LINK_LOCAL
@@ -7789,7 +7847,6 @@ pub fn transmit_mld_report(net_ns_id: u64, ifindex: u32, group: Ipv6Addr, is_lea
     let Some((our_mac, src_ll6)) = resolve_ipv6_link_identity(net_ns_id, ifindex) else {
         return;
     };
-    let now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(0);
     let frame = if crate::mld::is_mld_v1_compat(net_ns_id, ifindex, now_ms) {
         let (mld_bytes, dst_ip6) = if is_leave {
             (
@@ -7819,6 +7876,21 @@ pub fn transmit_mld_report(net_ns_id: u64, ifindex: u32, group: Ipv6Addr, is_lea
     if let Some(frame) = frame {
         transmit_mld_frame_on_if(net_ns_id, ifindex, frame, now_ms);
     }
+}
+
+/// Best-effort transmit of an unsolicited MLD state-change report on `(net_ns_id, ifindex)`
+/// plus scheduling the remaining RFC 3810 §6.1 Robustness Variable retransmissions.
+pub fn transmit_mld_report(net_ns_id: u64, ifindex: u32, group: Ipv6Addr, is_leave: bool) {
+    if ifindex == crate::route::IFINDEX_LO
+        || !group.is_multicast()
+        || group == Ipv6Addr::ALL_NODES_LINK_LOCAL
+        || (group.0[1] & 0x0f) <= 1
+    {
+        return;
+    }
+    let now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(0);
+    emit_single_mld_state_change(net_ns_id, ifindex, group, is_leave, now_ms);
+    crate::mld::schedule_mld_state_change_retransmit(net_ns_id, ifindex, group, is_leave, now_ms);
 }
 
 /// Compatibility wrapper forwarding to [`transmit_mld_report`] on `eth0`.
@@ -7910,22 +7982,26 @@ pub fn inject_tuntap_ethernet(ns_id: u64, in_ifindex: u32, frame: &[u8]) -> Resu
     }
 
     if eth_hdr.ethertype == ETHERTYPE_IPV6 {
-        if parse_ipv6(eth_payload).is_err() {
+        let Ok((ip6_hdr, _)) = parse_ipv6(eth_payload) else {
             return Err(TxError::InvalidBuffer);
+        };
+        // RFC 4291 §2.5.3: reject IPv6 loopback (`::1`) source or destination on external TAP ingress.
+        if ip6_hdr.src.is_loopback() || ip6_hdr.dst.is_loopback() {
+            return Ok(());
         }
         let br_master = crate::bridge::bridge_master_of(ns_id, in_ifindex);
-        let rx_ifindex = if let Some(tag) = vlan_tag {
+        let (rx_ifindex, matched_vlan) = if let Some(tag) = vlan_tag {
             if let Some(vlan_idx) =
                 crate::vlan::lookup_vlan_by_parent_and_vid(ns_id, in_ifindex, tag.vid)
             {
-                vlan_idx
+                (vlan_idx, true)
             } else if br_master.is_some() {
-                in_ifindex
+                (in_ifindex, false)
             } else {
                 return Ok(());
             }
         } else {
-            in_ifindex
+            (in_ifindex, false)
         };
         if let Some(hooks) = crate::socket::bpf_net_hooks() {
             if hooks.has_active_xdp() {
@@ -7933,7 +8009,7 @@ pub fn inject_tuntap_ethernet(ns_id: u64, in_ifindex: u32, frame: &[u8]) -> Resu
                 if action == crate::socket::XDP_DROP || action == crate::socket::XDP_ABORTED {
                     return Ok(());
                 }
-                if rx_ifindex != in_ifindex {
+                if matched_vlan {
                     let v_action = hooks.run_xdp(ns_id, rx_ifindex, frame);
                     if v_action == crate::socket::XDP_DROP || v_action == crate::socket::XDP_ABORTED
                     {
@@ -7942,7 +8018,7 @@ pub fn inject_tuntap_ethernet(ns_id: u64, in_ifindex: u32, frame: &[u8]) -> Resu
                 }
             }
         }
-        if rx_ifindex != in_ifindex {
+        if matched_vlan {
             crate::vlan::record_vlan_rx(ns_id, rx_ifindex, frame.len());
         }
         let pkttype = if eth_hdr.dst.is_broadcast() {
@@ -7968,9 +8044,15 @@ pub fn inject_tuntap_ethernet(ns_id: u64, in_ifindex: u32, frame: &[u8]) -> Resu
             vlan_tag.map(|t| t.vid),
             now_ms,
         );
-        // Deliver locally on the TAP (or its matching VLAN) unless an untagged frame
-        // was already handled locally on the bridge master.
-        if !bridged || vlan_tag.is_some() {
+        // Deliver locally on the TAP only for untagged non-bridged frames, or for
+        // tagged frames that explicitly matched a local VLAN sub-interface (never
+        // deliver unmatched tagged transit traffic onto the untagged TAP).
+        let deliver_local = if vlan_tag.is_some() {
+            matched_vlan
+        } else {
+            !bridged
+        };
+        if deliver_local {
             if let Some((our_mac, _)) = resolve_ipv6_link_identity(ns_id, rx_ifindex) {
                 let res = process_ipv6_on_if(
                     eth_payload,

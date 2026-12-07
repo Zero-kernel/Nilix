@@ -1558,8 +1558,13 @@ struct TcpSocketState {
     owning_listener_id: Option<u64>,
     /// Transferred passive TFO handshake state after early `accept()`.
     detached_tfo_syn: Option<DetachedTfoSyn>,
-    /// Staged RFC 7413 §4.2.2 SYN-ACK response payload committed on 3rd-ACK queue accept.
-    pending_synack_payload: Option<AdmittedVec<u8>>,
+    /// Staged RFC 7413 §4.2.2 SYN-ACK response payload plus its live reserved per-ns
+    /// recv quota charge, transferred into `control.ns_charged_recv_bytes` on commit
+    /// or released on replacement/teardown.
+    pending_synack_payload: Option<(AdmittedVec<u8>, usize)>,
+    /// Pre-segmented MSS-sized replacement segments for an oversized TFO SYN payload
+    /// that was not fully acknowledged by SYN-ACK (RFC 7413 §4.2.2).
+    pending_tfo_segments: Option<AdmittedVec<crate::tcp::TcpSegment>>,
 }
 
 struct PreparedTcpWaiters {
@@ -1591,6 +1596,7 @@ impl TcpSocketState {
             owning_listener_id: None,
             detached_tfo_syn: None,
             pending_synack_payload: None,
+            pending_tfo_segments: None,
         }
     }
 }
@@ -3468,6 +3474,9 @@ impl Drop for SocketState {
                     socket_table().uncharge_ns_recv_residual(self.net_ns_id, rcharged);
                     ts.control.ns_charged_recv_bytes = 0;
                 }
+                if let Some((_, staged_charged)) = ts.pending_synack_payload.take() {
+                    socket_table().uncharge_ns_recv_residual(self.net_ns_id, staged_charged);
+                }
             }
         }
     }
@@ -4110,6 +4119,30 @@ impl TcpReplyOperation<'_> {
             return true;
         }
 
+        // Bound plain-SYN fallback retransmission for an active-open TFO SYN+DATA
+        // connection: commit `tfo_syn_fallback_sent` and record the temporary peer
+        // blackhole strictly upon device queue acceptance (including after ARP drain),
+        // auto-cancelling if the socket left `SynSent` or closed first.
+        if tcp_state.control.state == TcpState::SynSent
+            && tcp_state.control.pending_handshake.is_none()
+            && response.flags == TCP_FLAG_SYN
+            && response.seq_num == tcp_state.control.iss
+            && tcp_state.control.tfo_syn_data_len > 0
+            && !tcp_state.control.tfo_syn_fallback_sent
+        {
+            tcp_state.control.tfo_syn_fallback_sent = true;
+            tcp_state.control.pending_reply_token = None;
+            let remote_ip = tcp_state.control.key.remote_ip;
+            let ns_id = sock.net_ns_id.0;
+            drop(tcp_guard);
+            crate::tcp::tfo_cache_record_timeout(
+                ns_id,
+                crate::tcp::tfo_peer_key_v4(remote_ip),
+                queued_at_ms,
+            );
+            return true;
+        }
+
         if let Some(pending) = tcp_state.control.pending_handshake {
             if tcp_state.control.state != TcpState::SynSent
                 || response.flags != pending.response_flags
@@ -4127,11 +4160,40 @@ impl TcpReplyOperation<'_> {
                     observed_at_ms,
                 );
                 // RFC 7413 §4.2.2: if TFO SYN data was not (or only partially) acknowledged
-                // by the peer's SYN-ACK, keep any remaining un-retransmitted bytes queued
-                // for retransmission once Established.
+                // by the peer's SYN-ACK, swap in the pre-segmented MSS-sized segments
+                // (retaining the exact send_buffer_bytes & ns_charged_send_bytes totals)
+                // so any remaining tail past the 3rd-ACK inline replay retransmits in
+                // current-MSS chunks cleanly.
                 if tcp_state.control.tfo_syn_data_len > 0 {
                     tcp_state.control.tfo_syn_data_len = 0;
-                    if let Some(front) = tcp_state.control.send_buffer.get_mut(0) {
+                    if let Some(mut split_segs) = tcp_state.pending_tfo_segments.take() {
+                        if !tcp_state.control.send_buffer.is_empty() && !split_segs.is_empty() {
+                            let old_front = tcp_state.control.send_buffer.remove(0);
+                            let old_bytes = old_front.map_or(0, |s| s.data.len());
+                            let mut new_bytes = 0usize;
+                            let mut idx = 0usize;
+                            while let Some(seg) = split_segs.pop_front() {
+                                new_bytes = new_bytes.saturating_add(seg.data.len());
+                                let _ = tcp_state.control.send_buffer.insert_reserved(idx, seg);
+                                idx += 1;
+                            }
+                            tcp_state.control.send_buffer_bytes = tcp_state
+                                .control
+                                .send_buffer_bytes
+                                .saturating_sub(old_bytes)
+                                .saturating_add(new_bytes);
+                            if old_bytes > new_bytes {
+                                let delta = old_bytes - new_bytes;
+                                self.guard
+                                    .table
+                                    .uncharge_ns_send_residual(sock.net_ns_id, delta);
+                                tcp_state.control.ns_charged_send_bytes = tcp_state
+                                    .control
+                                    .ns_charged_send_bytes
+                                    .saturating_sub(delta);
+                            }
+                        }
+                    } else if let Some(front) = tcp_state.control.send_buffer.get_mut(0) {
                         let unacked_len = front
                             .seq
                             .wrapping_add(front.data.len() as u32)
@@ -4145,7 +4207,7 @@ impl TcpReplyOperation<'_> {
             }
             let synack_payload = tcp_state.pending_synack_payload.take();
             let mut wake_data = false;
-            if let Some(ref data) = synack_payload {
+            if let Some((data, reserved_charge)) = synack_payload {
                 if !data.is_empty()
                     && tcp_state
                         .control
@@ -4153,10 +4215,20 @@ impl TcpReplyOperation<'_> {
                         .try_extend_from_slice(data.as_slice())
                         .is_ok()
                 {
+                    // Transfer the already-charged staged quota directly into the TCB mirror
+                    // so `per_ns_recv_bytes` and `ns_charged_recv_bytes` stay in exact lockstep.
+                    tcp_state.control.ns_charged_recv_bytes = tcp_state
+                        .control
+                        .ns_charged_recv_bytes
+                        .saturating_add(reserved_charge);
                     self.guard
                         .table
                         .reconcile_ns_recv(sock.net_ns_id, &mut tcp_state.control);
                     wake_data = true;
+                } else {
+                    self.guard
+                        .table
+                        .uncharge_ns_recv_residual(sock.net_ns_id, reserved_charge);
                 }
             }
             let control = &mut tcp_state.control;
@@ -5566,8 +5638,46 @@ impl SocketTable {
                 self.uncharge_ns_recv_residual(sock.net_ns_id, rcharged);
                 ts.control.ns_charged_recv_bytes = 0;
             }
+            if let Some((_, staged_charged)) = ts.pending_synack_payload.take() {
+                self.uncharge_ns_recv_residual(sock.net_ns_id, staged_charged);
+            }
+            ts.pending_tfo_segments = None;
         }
         *g = None;
+    }
+
+    /// Reserve and immediately charge `len` bytes against `per_ns_recv_bytes` for a
+    /// staged RFC 7413 SYN-ACK payload so concurrent handshakes cannot over-commit
+    /// the remaining namespace recv quota and the counter slot cannot disappear before
+    /// `commit()` transfers the reservation into `tcb.ns_charged_recv_bytes`.
+    fn try_reserve_ns_recv_staged(
+        &self,
+        ns_id: NamespaceId,
+        len: usize,
+    ) -> Result<usize, SocketError> {
+        if len == 0 {
+            return Ok(0);
+        }
+        if ns_id == NamespaceId(0) {
+            return Ok(len);
+        }
+        let mut counts = self.per_ns_recv_bytes.lock();
+        let live = counts.get(&ns_id).copied().unwrap_or(0);
+        let projected = live.checked_add(len).ok_or(SocketError::WouldBlock)?;
+        if projected > Self::MAX_RECV_BYTES_PER_NS {
+            return Err(SocketError::WouldBlock);
+        }
+        if let Some(slot) = counts.get_mut(&ns_id) {
+            *slot = projected;
+        } else {
+            counts
+                .ensure_capacity_for(1)
+                .map_err(|_| SocketError::NoMemory)?;
+            counts
+                .insert_unique_reserved(ns_id, projected)
+                .map_err(|_| SocketError::NoMemory)?;
+        }
+        Ok(len)
     }
 
     /// per-namespace RECV-memory budget PRE-GATE. It takes no byte charge
@@ -12710,9 +12820,10 @@ impl SocketTable {
                 let mut available = prospective_rcv_wnd.saturating_sub(consumed);
 
                 // RFC 7413 §4.2.2: a Fast Open server may carry response bytes directly
-                // inside its SYN-ACK. Stage valid in-window payload bytes until the 3rd
-                // handshake ACK commits so the client acknowledges them immediately.
-                let mut staged_synack_payload: Option<AdmittedVec<u8>> = None;
+                // inside its SYN-ACK. Immediately reserve the namespace recv quota for
+                // the staged bytes so concurrent handshakes cannot double-claim it and
+                // `commit()` transfers the live charge without panicking.
+                let mut staged_synack_payload: Option<(AdmittedVec<u8>, usize)> = None;
                 let mut accepted_synack_len = 0usize;
                 if !payload.is_empty() && tcp_state.control.tfo_syn_data_len > 0 {
                     let mut rctx = self.ctx_from_socket(&sock);
@@ -12720,25 +12831,24 @@ impl SocketTable {
                     rctx.remote_port = header.src_port;
                     if hook_net_recv(&sock.label.creator, &rctx, payload.len()).is_ok()
                         && payload.len() <= available as usize
-                        && self
-                            .try_charge_ns_recv_gate(
-                                sock.net_ns_id,
-                                &tcp_state.control,
-                                payload.len(),
-                            )
-                            .is_ok()
                         && tcp_state
                             .control
                             .recv_buffer
                             .ensure_capacity_for(payload.len())
                             .is_ok()
                     {
-                        if let Ok(copy) =
-                            AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, payload)
+                        if let Ok(reserved) =
+                            self.try_reserve_ns_recv_staged(sock.net_ns_id, payload.len())
                         {
-                            accepted_synack_len = payload.len();
-                            available = available.saturating_sub(accepted_synack_len as u32);
-                            staged_synack_payload = Some(copy);
+                            if let Ok(copy) =
+                                AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, payload)
+                            {
+                                accepted_synack_len = payload.len();
+                                available = available.saturating_sub(accepted_synack_len as u32);
+                                staged_synack_payload = Some((copy, reserved));
+                            } else {
+                                self.uncharge_ns_recv_residual(sock.net_ns_id, reserved);
+                            }
                         }
                     }
                 }
@@ -12766,11 +12876,27 @@ impl SocketTable {
                     header.window,
                     0, // RFC 7323: SYN/SYN-ACK window is unscaled
                 );
+                let negotiated_ts = if tcp_state.control.ts_requested {
+                    options.timestamps
+                } else {
+                    None
+                };
+                let ts_opt_len: usize = if negotiated_ts.is_some() { 12 } else { 0 };
+                // RFC 6691 §2: size the 3rd-ACK inline replay and any split remaining TFO
+                // segments using the wire `raw_mss` advertised in this SYN-ACK minus
+                // active timestamp option bytes.
+                let wire_mss = options
+                    .raw_mss
+                    .unwrap_or(peer_snd_mss)
+                    .min(TCP_ETHERNET_MSS);
+                let effective_wire_seg = usize::from(wire_mss).saturating_sub(ts_opt_len);
 
                 // RFC 7413 §4.2.2: if the server did not acknowledge all TFO SYN data,
                 // start the 3rd handshake ACK at `header.ack_num` (first unacknowledged
                 // byte, never past the peer's receive window) and retransmit as much of
-                // the unacknowledged prefix inline as the peer's advertised window permits.
+                // the unacknowledged prefix inline as `min(peer_snd_wnd, wire_mss - ts)`
+                // permits, pre-segmenting any remaining tail into `<= effective_wire_seg`
+                // chunks for timer retransmission.
                 let ack_seq = if tcp_state.control.tfo_syn_data_len > 0
                     && header.ack_num != tcp_state.control.snd_nxt
                 {
@@ -12778,15 +12904,14 @@ impl SocketTable {
                 } else {
                     tcp_state.control.snd_nxt
                 };
-                let tfo_inline_resend: &[u8] = if tcp_state.control.tfo_syn_data_len > 0
+                let ack_observed_at = self.time_wait_now();
+                let tfo_unacked_slice: &[u8] = if tcp_state.control.tfo_syn_data_len > 0
                     && header.ack_num != tcp_state.control.snd_nxt
                 {
                     if let Some(front) = tcp_state.control.send_buffer.get(0) {
                         let off = header.ack_num.wrapping_sub(front.seq) as usize;
                         if off < front.data.len() {
-                            let rem = &front.data.as_slice()[off..];
-                            let max_send = (peer_snd_wnd as usize).min(usize::from(peer_snd_mss));
-                            &rem[..rem.len().min(max_send)]
+                            &front.data.as_slice()[off..]
                         } else {
                             &[]
                         }
@@ -12796,6 +12921,81 @@ impl SocketTable {
                 } else {
                     &[]
                 };
+                let max_inline_resend = (peer_snd_wnd as usize).min(effective_wire_seg);
+                let tfo_inline_resend =
+                    &tfo_unacked_slice[..tfo_unacked_slice.len().min(max_inline_resend)];
+
+                // Pre-build MSS-sized replacement segments when the unacked TFO SYN
+                // payload exceeds what was replayed inline or exceeds `effective_wire_seg`.
+                let mut staged_tfo_segments: Option<AdmittedVec<crate::tcp::TcpSegment>> = None;
+                if !tfo_unacked_slice.is_empty()
+                    && (tfo_inline_resend.len() < tfo_unacked_slice.len()
+                        || tfo_unacked_slice.len() > effective_wire_seg.max(1))
+                {
+                    let chunk_lim = effective_wire_seg.max(1);
+                    let mut segs: AdmittedVec<crate::tcp::TcpSegment> =
+                        AdmittedVec::new(HeapClass::SocketPayload);
+                    let mut pos = 0usize;
+                    let mut build_ok = true;
+                    if !tfo_inline_resend.is_empty() {
+                        match AdmittedVec::try_copy_from_slice(
+                            HeapClass::SocketPayload,
+                            tfo_inline_resend,
+                        ) {
+                            Ok(buf) => {
+                                let seg = crate::tcp::TcpSegment {
+                                    seq: header.ack_num,
+                                    data: buf,
+                                    sent_at: ack_observed_at,
+                                    retrans_count: 0,
+                                    sacked: false,
+                                    lost: false,
+                                    retransmit_pending: false,
+                                    retransmit_in_flight: false,
+                                    retransmit_requires_rto: false,
+                                    tx_reject_count: 0,
+                                    retry_not_before_ms: 0,
+                                };
+                                if segs.try_push(seg).is_err() {
+                                    build_ok = false;
+                                }
+                                pos = tfo_inline_resend.len();
+                            }
+                            Err(_) => build_ok = false,
+                        }
+                    }
+                    while build_ok && pos < tfo_unacked_slice.len() {
+                        let end = (pos + chunk_lim).min(tfo_unacked_slice.len());
+                        match AdmittedVec::try_copy_from_slice(
+                            HeapClass::SocketPayload,
+                            &tfo_unacked_slice[pos..end],
+                        ) {
+                            Ok(buf) => {
+                                let seg = crate::tcp::TcpSegment {
+                                    seq: header.ack_num.wrapping_add(pos as u32),
+                                    data: buf,
+                                    sent_at: ack_observed_at,
+                                    retrans_count: 0,
+                                    sacked: false,
+                                    lost: false,
+                                    retransmit_pending: true,
+                                    retransmit_in_flight: false,
+                                    retransmit_requires_rto: false,
+                                    tx_reject_count: 0,
+                                    retry_not_before_ms: 0,
+                                };
+                                if segs.try_push(seg).is_err() {
+                                    build_ok = false;
+                                }
+                                pos = end;
+                            }
+                            Err(_) => build_ok = false,
+                        }
+                    }
+                    if build_ok {
+                        staged_tfo_segments = Some(segs);
+                    }
+                }
 
                 let rcv_scale = if wscale_will_be_enabled {
                     tcp_state.control.rcv_wscale
@@ -12803,12 +13003,6 @@ impl SocketTable {
                     0
                 };
                 let handshake_adv_wnd = encode_window(available, rcv_scale, true);
-                let ack_observed_at = self.time_wait_now();
-                let negotiated_ts = if tcp_state.control.ts_requested {
-                    options.timestamps
-                } else {
-                    None
-                };
                 let ack_segment = match negotiated_ts {
                     Some((peer_tsval, _)) => {
                         let ack_opts = [
@@ -12844,18 +13038,42 @@ impl SocketTable {
                         tfo_inline_resend,
                     ),
                 };
+                let tfo_retransmitted_len = tfo_inline_resend.len() as u16;
                 let ack_segment = match ack_segment {
                     Ok(segment) => segment,
-                    Err(_) => return None,
+                    Err(_) => {
+                        if let Some((_, reserved)) = staged_synack_payload {
+                            self.uncharge_ns_recv_residual(sock.net_ns_id, reserved);
+                        }
+                        return None;
+                    }
                 };
+                if let Some(ref segs) = staged_tfo_segments {
+                    if tcp_state
+                        .control
+                        .send_buffer
+                        .ensure_capacity_for(segs.len())
+                        .is_err()
+                    {
+                        staged_tfo_segments = None;
+                    }
+                }
 
                 let token = match next_nonzero_generation(&NEXT_TCP_EGRESS_TOKEN) {
                     Ok(token) => token,
-                    Err(_) => return None,
+                    Err(_) => {
+                        if let Some((_, reserved)) = staged_synack_payload {
+                            self.uncharge_ns_recv_residual(sock.net_ns_id, reserved);
+                        }
+                        return None;
+                    }
                 };
 
-                let tfo_retransmitted_len = tfo_inline_resend.len() as u16;
+                if let Some((_, old_reserved)) = tcp_state.pending_synack_payload.take() {
+                    self.uncharge_ns_recv_residual(sock.net_ns_id, old_reserved);
+                }
                 tcp_state.pending_synack_payload = staged_synack_payload;
+                tcp_state.pending_tfo_segments = staged_tfo_segments;
                 tcp_state.control.pending_reply_token = Some(token);
                 tcp_state.control.pending_handshake = Some(PendingHandshakeCommit {
                     response_flags: TCP_FLAG_ACK,
@@ -16969,38 +17187,44 @@ impl SocketTable {
         }
 
         while let Some((sock, local_ip, remote_ip, plain_syn, ns_id)) = tfo_syn_fallbacks.pop() {
-            // Revalidate under `sock.tcp` before TX so a connection that already left
-            // `SynSent` does not emit a stale plain SYN, and commit
-            // `tfo_syn_fallback_sent` + blackhole entry ONLY when transmission succeeds
-            // so a transient QueueFull/NoBuffers keeps the retry pending.
-            let still_eligible = sock.tcp.lock().as_ref().is_some_and(|ts| {
-                ts.control.state == TcpState::SynSent
-                    && ts.control.tfo_syn_data_len > 0
-                    && !ts.control.tfo_syn_fallback_sent
-            });
-            if !still_eligible {
+            // Bind the fallback plain SYN to a fresh `pending_reply_token` so
+            // `TcpReplyOperation::commit` sets `tfo_syn_fallback_sent` and records the
+            // peer blackhole strictly when the frame reaches the device queue (including
+            // after ARP park/drain) and auto-cancels if the socket closes or leaves
+            // `SynSent` first.
+            let binding = {
+                let mut g = sock.tcp.lock();
+                match g.as_mut() {
+                    Some(ts)
+                        if ts.control.state == TcpState::SynSent
+                            && ts.control.pending_handshake.is_none()
+                            && ts.control.tfo_syn_data_len > 0
+                            && !ts.control.tfo_syn_fallback_sent =>
+                    {
+                        match next_nonzero_generation(&NEXT_TCP_EGRESS_TOKEN) {
+                            Ok(token) => {
+                                ts.control.pending_reply_token = Some(token);
+                                Some(self.bind_tcp_reply(&sock, token))
+                            }
+                            Err(_) => None,
+                        }
+                    }
+                    _ => None,
+                }
+            };
+            let Some(binding) = binding else {
                 continue;
-            }
-            if crate::stack::transmit_tcp_segment_opts(
+            };
+            if crate::stack::transmit_tcp_segment_bound(
                 Some(local_ip),
                 remote_ip,
                 plain_syn.as_slice(),
                 ns_id,
+                binding,
                 sock.ip_ttl(),
             )
-            .is_ok()
+            .is_err()
             {
-                if let Some(ts) = sock.tcp.lock().as_mut() {
-                    if ts.control.state == TcpState::SynSent {
-                        ts.control.tfo_syn_fallback_sent = true;
-                    }
-                }
-                crate::tcp::tfo_cache_record_timeout(
-                    ns_id,
-                    crate::tcp::tfo_peer_key_v4(remote_ip),
-                    current_time_ms,
-                );
-            } else {
                 collection_complete = false;
             }
         }
@@ -17208,6 +17432,10 @@ impl SocketTable {
                 self.uncharge_ns_recv_residual(sock.net_ns_id, rcharged);
                 tcp_state.control.ns_charged_recv_bytes = 0;
             }
+            if let Some((_, staged_charged)) = tcp_state.pending_synack_payload.take() {
+                self.uncharge_ns_recv_residual(sock.net_ns_id, staged_charged);
+            }
+            tcp_state.pending_tfo_segments = None;
         }
         *tcp_guard = None;
         drop(tcp_guard);

@@ -308,6 +308,13 @@ pub fn decode_mld_max_resp_delay_ms(max_resp_code: u16, is_v2: bool) -> u64 {
     }
 }
 
+/// Default MLDv2 Robustness Variable per RFC 3810 §9.1 (number of unsolicited
+/// state-change transmissions on first join / last leave).
+pub const MLD_ROBUSTNESS_VARIABLE: u8 = 2;
+
+/// Default MLDv2 Unsolicited Report Interval in milliseconds (RFC 3810 §9.11: 1s).
+pub const MLD_UNSOLICITED_REPORT_INTERVAL_MS: u64 = 1_000;
+
 /// A due pending delayed MLD query reply drained by `drain_due_mld_reports`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PendingMldReport {
@@ -316,6 +323,15 @@ pub struct PendingMldReport {
     /// `Ipv6Addr::UNSPECIFIED` means General Query (report all joined groups on `ifindex`).
     pub group: Ipv6Addr,
     pub is_v2: bool,
+}
+
+/// A due pending unsolicited MLD state-change retransmission (RFC 3810 §6.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingMldStateChange {
+    pub net_ns_id: u64,
+    pub ifindex: u32,
+    pub group: Ipv6Addr,
+    pub is_leave: bool,
 }
 
 struct MldMulticastTable {
@@ -328,6 +344,9 @@ struct MldMulticastTable {
     /// Coalesced delayed MLD query replies keyed by `(net_ns_id, ifindex, group_u128)`
     /// mapping to `(due_ms, is_v2)` (RFC 3810 §6.2).
     pending_reports: AdmittedMap<(u64, u32, u128), (u64, bool)>,
+    /// Pending unsolicited MLD state-change retransmissions keyed by
+    /// `(net_ns_id, ifindex, group_u128)` mapping to `(due_ms, is_leave, remaining)`.
+    unsolicited_reports: AdmittedMap<(u64, u32, u128), (u64, bool, u8)>,
 }
 
 impl MldMulticastTable {
@@ -337,11 +356,83 @@ impl MldMulticastTable {
             v1_compat_until: AdmittedMap::new(HeapClass::SocketObject),
             query_rl: AdmittedMap::new(HeapClass::SocketObject),
             pending_reports: AdmittedMap::new(HeapClass::SocketObject),
+            unsolicited_reports: AdmittedMap::new(HeapClass::SocketObject),
         }
     }
 }
 
 static MLD_MULTICAST_TABLE: Mutex<MldMulticastTable> = Mutex::new(MldMulticastTable::new());
+
+/// Schedule the remaining `(ROBUSTNESS - 1)` unsolicited MLD state-change
+/// retransmissions for `(net_ns_id, ifindex, group)` per RFC 3810 §6.1.
+pub fn schedule_mld_state_change_retransmit(
+    net_ns_id: u64,
+    ifindex: u32,
+    group: Ipv6Addr,
+    is_leave: bool,
+    now_ms: u64,
+) {
+    let remaining = MLD_ROBUSTNESS_VARIABLE.saturating_sub(1);
+    if remaining == 0 {
+        return;
+    }
+    let due_ms = now_ms.saturating_add(MLD_UNSOLICITED_REPORT_INTERVAL_MS);
+    let mut tbl = MLD_MULTICAST_TABLE.lock();
+    let key = (net_ns_id, ifindex, group.to_u128());
+    if let Some(slot) = tbl.unsolicited_reports.get_mut(&key) {
+        *slot = (due_ms, is_leave, remaining);
+        return;
+    }
+    if tbl.unsolicited_reports.len() >= MAX_PENDING_MLD_REPORTS {
+        return;
+    }
+    if tbl.unsolicited_reports.ensure_capacity_for(1).is_ok() {
+        let _ = tbl
+            .unsolicited_reports
+            .insert_unique_reserved(key, (due_ms, is_leave, remaining));
+    }
+}
+
+/// Drain up to `out.len()` due unsolicited MLD state-change retransmissions,
+/// rescheduling any entry whose remaining count is greater than 1.
+pub fn drain_due_mld_state_changes(now_ms: u64, out: &mut [PendingMldStateChange]) -> usize {
+    let mut tbl = MLD_MULTICAST_TABLE.lock();
+    if tbl.unsolicited_reports.is_empty() || out.is_empty() {
+        return 0;
+    }
+    let mut count = 0usize;
+    let mut due_keys = [((0u64, 0u32, 0u128), false, 0u8); 16];
+    let cap = out.len().min(due_keys.len());
+    for (&k, &(due_ms, is_leave, remaining)) in tbl.unsolicited_reports.iter() {
+        if due_ms <= now_ms {
+            out[count] = PendingMldStateChange {
+                net_ns_id: k.0,
+                ifindex: k.1,
+                group: Ipv6Addr::from_u128(k.2),
+                is_leave,
+            };
+            due_keys[count] = (k, is_leave, remaining);
+            count += 1;
+            if count >= cap {
+                break;
+            }
+        }
+    }
+    for &(key, is_leave, remaining) in due_keys.iter().take(count) {
+        if remaining > 1 {
+            if let Some(slot) = tbl.unsolicited_reports.get_mut(&key) {
+                *slot = (
+                    now_ms.saturating_add(MLD_UNSOLICITED_REPORT_INTERVAL_MS),
+                    is_leave,
+                    remaining - 1,
+                );
+            }
+        } else {
+            let _ = tbl.unsolicited_reports.remove(&key);
+        }
+    }
+    count
+}
 
 /// Schedule (or coalesce to the earlier deadline) a delayed MLD Query reply for
 /// `(net_ns_id, ifindex, group)` within its advertised Maximum Response Delay
@@ -598,6 +689,7 @@ pub fn cleanup_namespace_v6(net_ns_id: u64) {
     tbl.v1_compat_until.retain(|k, _| k.0 != net_ns_id);
     tbl.query_rl.retain(|k, _| k.0 != net_ns_id);
     tbl.pending_reports.retain(|k, _| k.0 != net_ns_id);
+    tbl.unsolicited_reports.retain(|k, _| k.0 != net_ns_id);
 }
 
 #[cfg(test)]
