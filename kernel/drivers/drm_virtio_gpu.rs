@@ -254,6 +254,8 @@ pub struct DrmKmsDevice {
     active_fb_handle: Option<u32>,
     active_fb_id: u32,
     crtc_enabled: bool,
+    /// Open client `owner_id` currently holding DRM master modesetting authority.
+    master_owner_id: Option<u64>,
     buffers: Vec<DrmDumbSlot>,
     framebuffers: Vec<DrmFramebufferObj>,
     flips: u64,
@@ -281,6 +283,7 @@ impl DrmKmsDevice {
             active_fb_handle: None,
             active_fb_id: 0,
             crtc_enabled: true,
+            master_owner_id: None,
             buffers: Vec::new(),
             framebuffers: Vec::new(),
             flips: 0,
@@ -504,7 +507,30 @@ impl DrmKmsDevice {
 
     /// Reclaim every dumb buffer and framebuffer owned by `owner_id` when a DRM client FD closes.
     /// Returns the `(mmap_offset, byte_size)` ranges of destroyed dumb buffers for page-cache invalidation.
+    /// Claim DRM master modesetting authority if no active master exists.
+    pub fn claim_master_if_none(&mut self, owner_id: u64) -> bool {
+        if self.master_owner_id.is_none() {
+            self.master_owner_id = Some(owner_id);
+            true
+        } else {
+            self.master_owner_id == Some(owner_id)
+        }
+    }
+
+    /// Return `true` iff `owner_id` holds DRM master modesetting authority.
+    pub fn is_master(&self, owner_id: u64) -> bool {
+        self.master_owner_id == Some(owner_id)
+    }
+
+    /// Release DRM master authority if held by `owner_id`.
+    pub fn release_master(&mut self, owner_id: u64) {
+        if self.master_owner_id == Some(owner_id) {
+            self.master_owner_id = None;
+        }
+    }
+
     pub fn destroy_all_for_owner(&mut self, owner_id: u64) -> Vec<(u64, u64)> {
+        self.release_master(owner_id);
         let mut ranges = Vec::new();
         let mut active_cleared = false;
         self.buffers.retain(|b| {

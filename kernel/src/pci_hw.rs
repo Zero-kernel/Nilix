@@ -198,6 +198,7 @@ struct VirtioGpuHw {
     active_resource_id: u32,
     active_w: u32,
     active_h: u32,
+    scanout_bound: bool,
     next_resource_id: u32,
     /// Set permanently when a command times out and the device/queue has been
     /// reset and quiesced so DMA buffers are never reused while in-flight.
@@ -411,8 +412,10 @@ impl VirtioGpuHw {
         }
         let mut resp = [0u8; 24];
         unsafe {
-            // Re-create 2D resource & scanout binding when dimensions change.
+            // Re-create 2D resource & scanout binding when dimensions change, or rebind
+            // scanout 0 after a prior disable when reusing the same active resource.
             if self.active_resource_id == 0 || self.active_w != width || self.active_h != height {
+                self.scanout_bound = false;
                 if self.active_resource_id != 0 {
                     let unref =
                         drivers::drm_virtio_gpu::encode_gpu_resource_unref(self.active_resource_id);
@@ -456,6 +459,18 @@ impl VirtioGpuHw {
                 }
                 self.active_w = width;
                 self.active_h = height;
+                self.scanout_bound = true;
+            } else if !self.scanout_bound {
+                let scanout = drivers::drm_virtio_gpu::encode_gpu_set_scanout(
+                    0,
+                    self.active_resource_id,
+                    width,
+                    height,
+                );
+                if !self.submit_cmd(&scanout, &mut resp) {
+                    return false;
+                }
+                self.scanout_bound = true;
             }
 
             // Copy pixel rows (repacking pitch -> width*4) into DMA backing.
@@ -502,7 +517,11 @@ fn virtio_gpu_disable_scanout_callback() -> bool {
     // VirtIO-GPU §5.7.6.8: SET_SCANOUT with resource_id = 0 disables scanout 0.
     let cmd = drivers::drm_virtio_gpu::encode_gpu_set_scanout(0, 0, 0, 0);
     let mut resp = [0u8; 24];
-    unsafe { hw.submit_cmd(&cmd, &mut resp) }
+    let ok = unsafe { hw.submit_cmd(&cmd, &mut resp) };
+    if ok {
+        hw.scanout_bound = false;
+    }
+    ok
 }
 
 fn virtio_gpu_scanout_callback(width: u32, height: u32, pitch: u32, pixels: &[u8]) -> bool {
@@ -655,6 +674,7 @@ pub fn init_virtio_gpu_hw(bdf: (u8, u8, u8), iommu_required: bool) -> Option<(u3
         active_resource_id: 0,
         active_w: 0,
         active_h: 0,
+        scanout_bound: false,
         next_resource_id: 1,
         poisoned: false,
     };
@@ -1237,6 +1257,7 @@ struct XhciHidEndpoint {
 #[derive(Clone, Copy)]
 struct HidEndpointSpec {
     config_val: u8,
+    iface_num: u8,
     dci: u8,
     max_packet_size: u16,
     b_interval: u8,
@@ -1244,11 +1265,13 @@ struct HidEndpointSpec {
 }
 
 /// Parse a USB Configuration Descriptor tree (`bDescriptorType = 2/4/5`) and extract
-/// the first HID (`bInterfaceClass == 3`) Interrupt-IN endpoint.
+/// the first HID Boot Interface Subclass (`bInterfaceClass == 3`, `bInterfaceSubClass == 1`,
+/// `bInterfaceProtocol` in `{1=Keyboard, 2=Mouse}`) Interrupt-IN endpoint.
 fn parse_hid_interrupt_in_endpoint(desc: &[u8]) -> Option<HidEndpointSpec> {
     let mut off = 0usize;
     let mut config_val = 1u8;
-    let mut in_hid_iface = false;
+    let mut in_boot_hid_iface = false;
+    let mut iface_num = 0u8;
     let mut iface_protocol = 0u8;
     while off + 2 <= desc.len() {
         let len = desc[off] as usize;
@@ -1262,11 +1285,16 @@ fn parse_hid_interrupt_in_endpoint(desc: &[u8]) -> Option<HidEndpointSpec> {
                 config_val = desc[off + 5].max(1);
             }
             4 if len >= 9 => {
-                // USB Interface Descriptor: bInterfaceClass at +5, bInterfaceProtocol at +7
-                in_hid_iface = desc[off + 5] == 3;
-                iface_protocol = desc[off + 7];
+                // USB Interface Descriptor: bInterfaceNumber (+2), bInterfaceClass (+5),
+                // bInterfaceSubClass (+6), bInterfaceProtocol (+7).
+                let class = desc[off + 5];
+                let subclass = desc[off + 6];
+                let proto = desc[off + 7];
+                in_boot_hid_iface = class == 3 && subclass == 1 && (proto == 1 || proto == 2);
+                iface_num = desc[off + 2];
+                iface_protocol = proto;
             }
-            5 if len >= 7 && in_hid_iface => {
+            5 if len >= 7 && in_boot_hid_iface => {
                 // USB Endpoint Descriptor: bEndpointAddress (+2), bmAttributes (+3),
                 // wMaxPacketSize (+4..6), bInterval (+6)
                 let ep_addr = desc[off + 2];
@@ -1278,6 +1306,7 @@ fn parse_hid_interrupt_in_endpoint(desc: &[u8]) -> Option<HidEndpointSpec> {
                     let b_interval = desc[off + 6];
                     return Some(HidEndpointSpec {
                         config_val,
+                        iface_num,
                         dci: ep_num * 2 + 1,
                         max_packet_size: mps,
                         b_interval,
@@ -1377,7 +1406,7 @@ fn xhci_hid_key_to_evdev(usage: u8, pressed: bool) {
 }
 
 fn xhci_hid_mouse_to_evdev(dx: i8, dy: i8, wheel: i8, buttons: u8) {
-    kernel_core::evdev::push_mouse_packet_irq(buttons, dx, dy, wheel);
+    kernel_core::evdev::push_mouse_packet_irq(buttons, i16::from(dx), i16::from(dy), wheel);
 }
 
 impl XhciHidEndpoint {
@@ -1420,12 +1449,12 @@ impl XhciRuntime {
 
     unsafe fn wait_cmd_completion(&mut self) -> Option<(u8, u8)> {
         for _ in 0..80_000 {
-            let evs = self.drain_event_ring();
-            if !evs.is_empty() {
+            let (evs, count) = self.drain_event_ring();
+            if count > 0 {
                 // Forward any Interrupt-IN Transfer Events for already-armed HID endpoints
                 // so multi-slot enumeration never drops active keyboard/mouse completions.
-                self.process_transfer_events(&evs);
-                for ev in evs {
+                self.process_transfer_events(&evs[..count]);
+                for ev in &evs[..count] {
                     if ev.trb_type() == drivers::usb_xhci::TRB_TYPE_CMD_COMPLETION_EVENT {
                         return Some((ev.completion_code(), ev.slot_id()));
                     }
@@ -1438,10 +1467,10 @@ impl XhciRuntime {
 
     unsafe fn wait_ep0_transfer(&mut self, slot_id: u8) -> Option<u8> {
         for _ in 0..80_000 {
-            let evs = self.drain_event_ring();
-            if !evs.is_empty() {
-                self.process_transfer_events(&evs);
-                for ev in evs {
+            let (evs, count) = self.drain_event_ring();
+            if count > 0 {
+                self.process_transfer_events(&evs[..count]);
+                for ev in &evs[..count] {
                     let ep_id = ((ev.control >> 16) & 0x1F) as u8;
                     if ev.trb_type() == drivers::usb_xhci::TRB_TYPE_TRANSFER_EVENT
                         && ev.slot_id() == slot_id
@@ -1456,15 +1485,19 @@ impl XhciRuntime {
         None
     }
 
-    unsafe fn drain_event_ring(&mut self) -> Vec<drivers::usb_xhci::XhciTrb> {
-        let mut out = Vec::new();
-        for _ in 0..32 {
+    /// Drain up to 32 completed Event Ring TRBs into fixed stack storage with zero
+    /// heap allocation (safe to call from timer interrupt context).
+    unsafe fn drain_event_ring(&mut self) -> ([drivers::usb_xhci::XhciTrb; 32], usize) {
+        let mut out = [drivers::usb_xhci::XhciTrb::default(); 32];
+        let mut count = 0usize;
+        while count < out.len() {
             let trb = ptr::read_volatile(self.evt_ring_va.add(self.evt_dequeue));
             let trb_cycle = (trb.control & 1) != 0;
             if trb_cycle != self.evt_cycle {
                 break;
             }
-            out.push(trb);
+            out[count] = trb;
+            count += 1;
             self.events_drained = self.events_drained.saturating_add(1);
             self.evt_dequeue += 1;
             if self.evt_dequeue >= 64 {
@@ -1472,12 +1505,12 @@ impl XhciRuntime {
                 self.evt_cycle = !self.evt_cycle;
             }
         }
-        if !out.is_empty() {
+        if count > 0 {
             // Update Interrupter 0 ERDP (rt_va + 0x20 + 0x18), clearing EHB (bit 3).
             let erdp = self.evt_ring_phys + (self.evt_dequeue as u64) * 16;
             ptr::write_volatile((self.rt_va + 0x38) as *mut u64, erdp | 0x08);
         }
-        out
+        (out, count)
     }
 
     /// Address a connected USB device, issue `SET_CONFIGURATION(1)` on EP0,
@@ -1662,6 +1695,40 @@ impl XhciRuntime {
             return false;
         }
 
+        // USB HID 1.11 §7.2.6: explicitly select Boot Protocol (`wValue = 0`) on
+        // `hid_spec.iface_num` before arming the boot keyboard/mouse decoder so
+        // report-ID layouts are never misinterpreted as boot reports.
+        let set_boot_proto_pkt = u64::from_le_bytes([
+            0x21, // bmRequestType: Host-to-Device | Class | Interface
+            0x0B, // bRequest: SET_PROTOCOL
+            0x00, // wValue Lo: 0 = Boot Protocol
+            0x00, // wValue Hi
+            hid_spec.iface_num,
+            0x00, // wIndex Hi
+            0x00, // wLength Lo
+            0x00, // wLength Hi
+        ]);
+        let (p0, _) = ep0_ring.enqueue(
+            set_boot_proto_pkt,
+            8,
+            drivers::usb_xhci::TRB_TYPE_SETUP_STAGE,
+            1 << 6, // IDT = Immediate Data
+        );
+        ptr::write_volatile(ep0_ring_va.add(p0), ep0_ring.entries()[p0]);
+        let (p1, _) = ep0_ring.enqueue(
+            0,
+            0,
+            drivers::usb_xhci::TRB_TYPE_STATUS_STAGE,
+            (1 << 16) | (1 << 5),
+        );
+        ptr::write_volatile(ep0_ring_va.add(p1), ep0_ring.entries()[p1]);
+        fence(Ordering::SeqCst);
+        ptr::write_volatile((self.db_va + (slot_id as u64) * 4) as *mut u32, 1u32);
+
+        if self.wait_ep0_transfer(slot_id) != Some(1) {
+            return false;
+        }
+
         // Build Input Context for Configure Endpoint using the descriptor-declared DCI/MPS/interval.
         let dci = hid_spec.dci;
         let mps = hid_spec.max_packet_size as u32;
@@ -1740,13 +1807,13 @@ impl XhciRuntime {
                     for (i, b) in report.iter_mut().take(transferred).enumerate() {
                         *b = ptr::read_volatile(ep.report_va.add(i));
                     }
-                    if ep.iface_protocol == 1 || (ep.iface_protocol != 2 && transferred >= 8) {
+                    if ep.iface_protocol == 1 {
                         let ep_key = ((ep.slot_id as u16) << 8) | (ep.dci as u16);
                         let _ = drivers::usb_xhci::dispatch_hid_keyboard_report_for(
                             ep_key,
                             &report[..transferred],
                         );
-                    } else if ep.iface_protocol == 2 || (3..=4).contains(&transferred) {
+                    } else if ep.iface_protocol == 2 {
                         let _ =
                             drivers::usb_xhci::dispatch_hid_mouse_report(&report[..transferred]);
                     }
@@ -1935,8 +2002,10 @@ pub fn init_xhci_hw(iommu_required: bool) -> Option<XhciRuntimeSummary> {
         }
 
         // Drain any initial Port Status Change events and process any early HID reports.
-        let init_evs = rt.drain_event_ring();
-        rt.process_transfer_events(&init_evs);
+        let (init_evs, init_count) = rt.drain_event_ring();
+        if init_count > 0 {
+            rt.process_transfer_events(&init_evs[..init_count]);
+        }
         bm_guard.disarm();
         *XHCI_RUNTIME.lock() = Some(rt);
 
@@ -1965,9 +2034,9 @@ pub fn poll_xhci_events_tick() {
         return;
     };
     unsafe {
-        let evs = rt.drain_event_ring();
-        if !evs.is_empty() {
-            rt.process_transfer_events(&evs);
+        let (evs, count) = rt.drain_event_ring();
+        if count > 0 {
+            rt.process_transfer_events(&evs[..count]);
         }
     }
 }
@@ -2068,6 +2137,11 @@ impl VirtioFsPciInner {
         if self.poisoned || req_frame.len() < 40 || req_frame.len() > VFS_DMA_BUF_BYTES {
             return Err(());
         }
+        // Pre-allocate the full reply buffer BEFORE submitting the FUSE request to
+        // the device so a state-changing request (e.g. FUSE_OPEN / FUSE_LOOKUP) can
+        // never complete remotely and then lose its handle/nodeid to post-reply OOM.
+        let mut resp = Vec::new();
+        resp.try_reserve_exact(VFS_DMA_BUF_BYTES).map_err(|_| ())?;
         ptr::copy_nonoverlapping(req_frame.as_ptr(), self.req_va, req_frame.len());
         ptr::write_bytes(self.resp_va, 0, 16);
 
@@ -2134,8 +2208,8 @@ impl VirtioFsPciInner {
         if frame_len < 16 || frame_len > used_len {
             return Err(());
         }
-        let mut resp = Vec::new();
-        resp.try_reserve_exact(frame_len).map_err(|_| ())?;
+        // Capacity was pre-reserved to `VFS_DMA_BUF_BYTES >= frame_len`, so this
+        // resize performs zero heap allocation.
         resp.resize(frame_len, 0);
         ptr::copy_nonoverlapping(self.resp_va, resp.as_mut_ptr(), frame_len);
         Ok(resp)
@@ -2639,14 +2713,13 @@ pub fn signal_virtio_vsock_rx_irq_tick() {
 /// Drain completed VirtIO-vsock PCI RX packets strictly in safe process context
 /// (invoked from `register_soft_progress_callback` or blocking vsock syscalls).
 pub fn poll_virtio_vsock_rx_deferred() {
-    kernel_core::syscall::vsock_sock::expire_overdue_host_connects();
-    if !VSOCK_HW_ACTIVE.load(Ordering::Acquire) {
-        return;
-    }
     if !VSOCK_RX_POLL_PENDING.swap(false, Ordering::AcqRel) {
         return;
     }
-    drain_virtio_vsock_rx_process_context();
+    if VSOCK_HW_ACTIVE.load(Ordering::Acquire) {
+        drain_virtio_vsock_rx_process_context();
+    }
+    kernel_core::syscall::vsock_sock::expire_overdue_host_connects();
 }
 
 fn drain_virtio_vsock_rx_process_context() {

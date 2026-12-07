@@ -109,26 +109,29 @@ impl VirtioFsCore {
             sess.build_request(opcode, nodeid, uid, gid, pid, body)
                 .map_err(|_| FsError::Busy)?
         };
-        let resp_frame = match self.transport.submit_fuse_request(&req_frame) {
+        let mut resp_frame = match self.transport.submit_fuse_request(&req_frame) {
             Ok(frame) => frame,
             Err(()) => {
                 self.session.lock().cancel_request(unique);
                 return Err(FsError::Io);
             }
         };
-        let mut sess = self.session.lock();
-        let (out_hdr, out_body) = sess
-            .complete_response_for(unique, &resp_frame)
-            .map_err(|_| FsError::Io)?;
-        if out_hdr.error != 0 {
-            return Err(fuse_errno_to_fs_error(out_hdr.error));
-        }
-        let mut payload = Vec::new();
-        payload
-            .try_reserve_exact(out_body.len())
-            .map_err(|_| FsError::NoMem)?;
-        payload.extend_from_slice(out_body);
-        Ok(payload)
+        let body_len = {
+            let mut sess = self.session.lock();
+            let (out_hdr, out_body) = sess
+                .complete_response_for(unique, &resp_frame)
+                .map_err(|_| FsError::Io)?;
+            if out_hdr.error != 0 {
+                return Err(fuse_errno_to_fs_error(out_hdr.error));
+            }
+            out_body.len()
+        };
+        // Strip the 16-byte `fuse_out_header` in-place inside the owned transport
+        // buffer with ZERO post-reply allocation so state-changing ops (`FUSE_OPEN`,
+        // `FUSE_LOOKUP`) can never OOM after the daemon already succeeded.
+        resp_frame.drain(..16);
+        resp_frame.truncate(body_len);
+        Ok(resp_frame)
     }
 
     fn send_forget(&self, nodeid: u64, nlookup: u64) {
@@ -304,10 +307,12 @@ impl VirtioFsCore {
         }
         let name_str = core::str::from_utf8(&resp[24..24 + namelen]).map_err(|_| FsError::Io)?;
         let name = try_dirent_name(name_str)?;
-        let next_off = usize::try_from(next_off_u64)
-            .ok()
-            .filter(|&n| n > offset)
-            .unwrap_or_else(|| offset.saturating_add(1));
+        // Linux FUSE readdir cookies are opaque and may decrease between entries;
+        // preserve any valid nonzero cookie verbatim and reject 0 or non-progressing replies.
+        let next_off = usize::try_from(next_off_u64).map_err(|_| FsError::Io)?;
+        if next_off == 0 || next_off == offset {
+            return Err(FsError::Io);
+        }
         Ok(Some((
             next_off,
             DirEntry {
@@ -1400,9 +1405,26 @@ mod tests {
                         out.extend_from_slice(&resp.encode());
                         let mut de = [0u8; 40];
                         de[0..8].copy_from_slice(&42u64.to_le_bytes());
-                        de[8..16].copy_from_slice(&1u64.to_le_bytes());
+                        de[8..16].copy_from_slice(&40u64.to_le_bytes());
                         de[16..20].copy_from_slice(&(name.len() as u32).to_le_bytes());
                         de[20..24].copy_from_slice(&8u32.to_le_bytes()); // DT_REG
+                        de[24..24 + name.len()].copy_from_slice(name);
+                        out.extend_from_slice(&de[..padded]);
+                    } else if off == 40 {
+                        // Exercise an opaque decreasing FUSE directory cookie (40 -> 13).
+                        let name = b"subdir";
+                        let padded = (24 + name.len() + 7) & !7;
+                        let resp = FuseOutHeader {
+                            len: (16 + padded) as u32,
+                            error: 0,
+                            unique: hdr.unique,
+                        };
+                        out.extend_from_slice(&resp.encode());
+                        let mut de = [0u8; 40];
+                        de[0..8].copy_from_slice(&43u64.to_le_bytes());
+                        de[8..16].copy_from_slice(&13u64.to_le_bytes());
+                        de[16..20].copy_from_slice(&(name.len() as u32).to_le_bytes());
+                        de[20..24].copy_from_slice(&4u32.to_le_bytes()); // DT_DIR
                         de[24..24 + name.len()].copy_from_slice(name);
                         out.extend_from_slice(&de[..padded]);
                     } else {
@@ -1571,12 +1593,17 @@ mod tests {
         assert_eq!(sub_st.mode.perm, 0o755);
         assert_eq!((sub_st.uid, sub_st.gid), (500, 501));
 
-        // Verify directory reading via FUSE_OPENDIR / FUSE_READDIR / FUSE_RELEASEDIR.
+        // Verify directory reading via FUSE_OPENDIR / FUSE_READDIR / FUSE_RELEASEDIR,
+        // including opaque decreasing directory cookies (0 -> 40 -> 13 -> EOF).
         let (next_off, de) = root.readdir(0).expect("readdir").expect("entry");
-        assert_eq!(next_off, 1);
+        assert_eq!(next_off, 40);
         assert_eq!(de.name.as_str(), "hello.txt");
         assert_eq!(de.ino, 42);
-        assert!(root.readdir(next_off).expect("readdir eof").is_none());
+        let (next_off2, de2) = root.readdir(next_off).expect("readdir 2").expect("entry 2");
+        assert_eq!(next_off2, 13);
+        assert_eq!(de2.name.as_str(), "subdir");
+        assert_eq!(de2.ino, 43);
+        assert!(root.readdir(next_off2).expect("readdir eof").is_none());
         assert!(mock.released_fhs.lock().contains(&88));
 
         let mut buf = [0u8; 32];

@@ -769,6 +769,7 @@ impl BlockDevice for DmDevice {
     }
 
     fn write_sync(&self, sector: u64, buf: &[u8]) -> Result<usize, BlockError> {
+        let _rmw = self.rmw_lock.lock();
         let st = self.state.read();
         if st.suspended {
             return Err(BlockError::Busy);
@@ -936,8 +937,11 @@ impl BlockDevice for DmDevice {
     }
 
     fn submit_bio(&self, mut bio: Bio) -> Result<(), BlockError> {
-        // Hold ONE table read lock across the entire multi-vector bio so suspend/resume
-        // drains every bio atomically and a write never spans two table generations.
+        // Hold `rmw_lock` on Write BIOs (same lock order as `write_bytes_at`:
+        // `rmw_lock` -> `state.read()`) so full-sector BIO writes serialize with
+        // partial-sector read-modify-write updates; hold ONE table read lock
+        // across the entire multi-vector bio so suspend/resume drains atomically.
+        let _rmw = matches!(bio.op, BioOp::Write).then(|| self.rmw_lock.lock());
         let result = {
             let st = self.state.read();
             if st.suspended {

@@ -110,6 +110,23 @@ pub enum VsockConnState {
     Closed,
 }
 
+/// Fallible error returned by [`VsockConnection::build_send_packet`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VsockSendError {
+    NotConnected,
+    NoCredit,
+    NoMem,
+}
+
+/// Fallible error returned by [`VsockConnection::on_rx_packet`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VsockRxError {
+    InvalidState,
+    Overflow,
+    NoMem,
+    Unsupported,
+}
+
 /// Credit-tracked VirtIO-vsock stream connection.
 pub struct VsockConnection {
     pub local_cid: u64,
@@ -167,15 +184,24 @@ impl VsockConnection {
     }
 
     /// Build a `VIRTIO_VSOCK_OP_RW` packet for up to available peer credit.
-    pub fn build_send_packet(&mut self, payload: &[u8]) -> Result<(VirtioVsockHdr, Vec<u8>), ()> {
+    /// Fallibly reserves the payload buffer before charging `tx_cnt` so OOM never
+    /// panics or corrupts flow-control accounting.
+    pub fn build_send_packet(
+        &mut self,
+        payload: &[u8],
+    ) -> Result<(VirtioVsockHdr, Vec<u8>), VsockSendError> {
         if self.state != VsockConnState::Connected {
-            return Err(());
+            return Err(VsockSendError::NotConnected);
         }
         let credit = self.peer_free_credit() as usize;
         if credit == 0 || payload.is_empty() {
-            return Err(());
+            return Err(VsockSendError::NoCredit);
         }
         let n = payload.len().min(credit);
+        let mut out = Vec::new();
+        out.try_reserve_exact(n)
+            .map_err(|_| VsockSendError::NoMem)?;
+        out.extend_from_slice(&payload[..n]);
         self.tx_cnt = self.tx_cnt.wrapping_add(n as u32);
         let hdr = VirtioVsockHdr {
             src_cid: self.local_cid,
@@ -189,7 +215,7 @@ impl VsockConnection {
             buf_alloc: self.rx_buf_alloc,
             fwd_cnt: self.rx_fwd_cnt,
         };
-        Ok((hdr, payload[..n].to_vec()))
+        Ok((hdr, out))
     }
 
     /// Roll back `tx_cnt` accounting when a transport transmission fails after
@@ -205,8 +231,12 @@ impl VsockConnection {
         self.peer_fwd_cnt = hdr.fwd_cnt;
     }
 
-    /// Process an incoming packet from the peer.
-    pub fn on_rx_packet(&mut self, hdr: &VirtioVsockHdr, payload: &[u8]) -> Result<(), ()> {
+    /// Process an incoming packet from the peer with fallible RX queue reservation.
+    pub fn on_rx_packet(
+        &mut self,
+        hdr: &VirtioVsockHdr,
+        payload: &[u8],
+    ) -> Result<(), VsockRxError> {
         self.peer_buf_alloc = hdr.buf_alloc;
         self.peer_fwd_cnt = hdr.fwd_cnt;
         match hdr.op {
@@ -216,21 +246,24 @@ impl VsockConnection {
             }
             VIRTIO_VSOCK_OP_RW => {
                 if self.state != VsockConnState::Connected {
-                    return Err(());
+                    return Err(VsockRxError::InvalidState);
                 }
                 let max_free = (self.rx_buf_alloc as usize).saturating_sub(self.rx_queue.len());
                 if payload.len() > max_free {
-                    return Err(());
+                    return Err(VsockRxError::Overflow);
                 }
+                self.rx_queue
+                    .try_reserve(payload.len())
+                    .map_err(|_| VsockRxError::NoMem)?;
                 self.rx_queue.extend(payload.iter().copied());
                 Ok(())
             }
-            VIRTIO_VSOCK_OP_CREDIT_UPDATE => Ok(()),
+            VIRTIO_VSOCK_OP_CREDIT_UPDATE | VIRTIO_VSOCK_OP_CREDIT_REQUEST => Ok(()),
             VIRTIO_VSOCK_OP_RST | VIRTIO_VSOCK_OP_SHUTDOWN => {
                 self.state = VsockConnState::Closed;
                 Ok(())
             }
-            _ => Err(()),
+            _ => Err(VsockRxError::Unsupported),
         }
     }
 
@@ -434,7 +467,20 @@ mod tests {
         assert_eq!({ hdr.len }, 16);
         assert_eq!(data.len(), 16);
         assert_eq!(client.peer_free_credit(), 0);
-        assert!(client.build_send_packet(b"blocked").is_err());
+        assert_eq!(
+            client.build_send_packet(b"blocked"),
+            Err(VsockSendError::NoCredit)
+        );
+
+        // Credit request is accepted and refreshes peer credit accounting.
+        let credit_req = VirtioVsockHdr {
+            op: VIRTIO_VSOCK_OP_CREDIT_REQUEST,
+            len: 0,
+            buf_alloc: 16,
+            fwd_cnt: 0,
+            ..resp
+        };
+        client.on_rx_packet(&credit_req, &[]).unwrap();
 
         // Peer sends data + credit update.
         let rx_hdr = VirtioVsockHdr {

@@ -1581,9 +1581,9 @@ impl PreparedFileHandle {
     }
 
     /// Rebind a `PreparedFileHandle` from `/dev/fd/<N>` onto the target `FileHandle`'s
-    /// owning filesystem/mount while preserving the caller's authorization `OperationContext`,
-    /// re-evaluating Landlock's truncate restriction against the pinned target, and acquiring
-    /// a writable-mount guard on the target mount when needed.
+    /// owning filesystem/mount while authorizing the fresh open (current DAC, Landlock
+    /// open + truncate policy, and LSM open hook) against the pinned target inode and
+    /// acquiring a writable-mount guard on the target mount when needed.
     pub(crate) fn rebind_from_handle(
         mut self,
         src: &FileHandle,
@@ -1591,32 +1591,84 @@ impl PreparedFileHandle {
     ) -> Result<Self, FsError> {
         let owner = src.offset.owner().clone();
         // Preserve any Landlock truncate restriction already on `src`, AND re-check
-        // the current task's Landlock domain against the pinned target hierarchy
-        // (not the `/dev/fd` alias) for both `O_TRUNC` and subsequent `ftruncate`.
+        // the current task's DAC, Landlock (open + truncate), and LSM policies against
+        // the pinned target inode/hierarchy (not the synthetic `/dev/fd` alias).
         let mut allow_truncate = self.landlock_allow_truncate && src.landlock_allows_truncate();
-        if allow_truncate {
-            if let Some(ref ctx) = self.context {
-                if let Some(ref domain) = ctx.landlock_domain {
-                    if domain.has_fs_restrictions() {
-                        allow_truncate = match &owner {
+        if let Some(ref ctx) = self.context {
+            let target_stat = src.inode.stat()?;
+            if flags.is_directory() && !target_stat.mode.is_dir() {
+                return Err(FsError::NotDir);
+            }
+            if target_stat.mode.is_dir() && flags.is_writable() {
+                return Err(FsError::IsDir);
+            }
+            if !flags.is_path()
+                && !ctx.permits(
+                    &target_stat,
+                    flags.is_readable(),
+                    flags.is_writable(),
+                    false,
+                )
+            {
+                return Err(FsError::PermDenied);
+            }
+            if let Some(ref domain) = ctx.landlock_domain {
+                if domain.has_fs_restrictions() {
+                    let open_access =
+                        crate::manager::Vfs::landlock_open_access(flags, target_stat.mode.is_dir());
+                    if open_access != 0 {
+                        let open_allowed = match &owner {
                             FileLifetime::Mount(mount) => crate::manager::VFS
-                                .landlock_allows_target_truncate(
+                                .landlock_allows_target_access(
                                     ctx,
                                     mount,
                                     &src.inode,
                                     src.offset.parent_dir(),
+                                    open_access,
                                 ),
-                            FileLifetime::Filesystem(_) => domain
-                                .fs_evaluator()
-                                .permits(kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE),
+                            FileLifetime::Filesystem(_) => {
+                                let mut eval = domain.fs_evaluator();
+                                eval.visit_ancestor(src.inode.fs_id(), src.inode.ino());
+                                eval.permits(open_access)
+                            }
+                        };
+                        if !open_allowed {
+                            return Err(FsError::PermDenied);
+                        }
+                    }
+                    if allow_truncate {
+                        allow_truncate = match &owner {
+                            FileLifetime::Mount(mount) => crate::manager::VFS
+                                .landlock_allows_target_access(
+                                    ctx,
+                                    mount,
+                                    &src.inode,
+                                    src.offset.parent_dir(),
+                                    kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE,
+                                ),
+                            FileLifetime::Filesystem(_) => {
+                                let mut eval = domain.fs_evaluator();
+                                eval.visit_ancestor(src.inode.fs_id(), src.inode.ino());
+                                eval.permits(kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE)
+                            }
                         };
                     }
                 }
             }
+            lsm::hook_file_open(
+                &ctx.subject,
+                target_stat.ino,
+                lsm::OpenFlags(flags.0),
+                &lsm::FileCtx::new(target_stat.ino, target_stat.mode.to_raw(), 0),
+            )
+            .map_err(|_| FsError::PermDenied)?;
         }
         self.landlock_allow_truncate = allow_truncate;
         if flags.is_truncate() && flags.is_writable() && !allow_truncate {
             return Err(FsError::PermDenied);
+        }
+        if !(flags.is_truncate() && flags.is_writable()) {
+            self.context = None;
         }
         self.writer_guard = None;
         if flags.is_writable() && !flags.is_path() && !src.is_special_cached() {

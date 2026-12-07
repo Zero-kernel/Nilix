@@ -2676,7 +2676,7 @@ impl Vfs {
     }
 
     #[inline]
-    fn landlock_open_access(flags: OpenFlags, is_dir: bool) -> u64 {
+    pub(crate) fn landlock_open_access(flags: OpenFlags, is_dir: bool) -> u64 {
         if flags.is_path() {
             return 0;
         }
@@ -2744,15 +2744,19 @@ impl Vfs {
         }
     }
 
-    /// Evaluate whether `context`'s Landlock domain allows `LANDLOCK_ACCESS_FS_TRUNCATE`
+    /// Evaluate whether `context`'s Landlock domain allows `required_access`
     /// on a pinned `(mount, inode, parent_dir)` target (used when reopening via `/dev/fd/<N>`).
-    pub(crate) fn landlock_allows_target_truncate(
+    pub(crate) fn landlock_allows_target_access(
         &self,
         context: &OperationContext,
         mount: &Arc<crate::path::Mount>,
         inode: &Arc<dyn Inode>,
         parent_dir: Option<&Arc<dyn Inode>>,
+        required_access: u64,
     ) -> bool {
+        if required_access == 0 {
+            return true;
+        }
         let Some(ref domain) = context.landlock_domain else {
             return true;
         };
@@ -2776,7 +2780,7 @@ impl Vfs {
                 view,
                 &target,
                 parent_rp.as_ref(),
-                kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE,
+                required_access,
             )
             .is_ok())
         })
@@ -4434,11 +4438,12 @@ impl Vfs {
             if let Some(pinned) = kernel_core::process::lookup_current_appraised_script_fd(fd_num)
                 .map_err(|()| FsError::NoMem)?
             {
-                if resolve.no_magiclinks()
-                    || resolve.beneath()
-                    || resolve.in_root()
-                    || resolve.no_xdev()
-                {
+                // Linux openat2(2): `/dev/fd/<N>` is a magic-link traversal, so both
+                // `RESOLVE_NO_MAGICLINKS` and the stronger `RESOLVE_NO_SYMLINKS` fail with ELOOP.
+                if resolve.no_magiclinks() || resolve.no_symlinks() {
+                    return Err(FsError::SymlinkLoop);
+                }
+                if resolve.beneath() || resolve.in_root() || resolve.no_xdev() {
                     return Err(FsError::CrossDev);
                 }
                 if flags.is_create() && flags.is_exclusive() {
@@ -4450,9 +4455,14 @@ impl Vfs {
                 if flags.is_writable() || flags.is_truncate() {
                     return Err(FsError::PermDenied);
                 }
+                let src_fh = pinned
+                    .as_any()
+                    .downcast_ref::<FileHandle>()
+                    .ok_or(FsError::BadFd)?;
                 let stat = Self::pinned_appraised_script_stat(&pinned, &context)?;
                 // Enforce the caller's LSM and Landlock open policies against the pinned
-                // script before publishing a fresh descriptor.
+                // script (visiting its `(fs_id, ino)` so explicit Landlock grants on the
+                // inherited script fd are honored) before publishing a fresh descriptor.
                 lsm::hook_file_open(
                     &context.subject,
                     stat.ino,
@@ -4464,16 +4474,14 @@ impl Vfs {
                     if let Some(ref domain) = context.landlock_domain {
                         if domain.has_fs_restrictions() {
                             let required = Self::landlock_open_access(flags, false);
-                            if !domain.fs_evaluator().permits(required) {
+                            let mut eval = domain.fs_evaluator();
+                            eval.visit_ancestor(src_fh.inode.fs_id(), src_fh.inode.ino());
+                            if !eval.permits(required) {
                                 return Err(FsError::PermDenied);
                             }
                         }
                     }
                 }
-                let src_fh = pinned
-                    .as_any()
-                    .downcast_ref::<FileHandle>()
-                    .ok_or(FsError::BadFd)?;
                 let prepared = prepare()?
                     .with_landlock_allow_truncate(false)
                     .rebind_from_handle(src_fh, flags)?;
@@ -5198,16 +5206,11 @@ impl Vfs {
             .with_landlock_allow_truncate(landlock_allow_truncate)
             .with_parent_dir(open_parent_dir);
         let need_open_context = (flags.is_truncate() && flags.is_writable())
-            || (flags.is_writable()
-                && !flags.is_path()
+            || (!flags.is_path()
                 && resolved
                     .inode
                     .as_any()
-                    .is::<crate::devfs::DevFdEntryInode>()
-                && context
-                    .landlock_domain
-                    .as_ref()
-                    .is_some_and(|d| d.has_fs_restrictions()));
+                    .is::<crate::devfs::DevFdEntryInode>());
         let fd = if need_open_context {
             let prepared = prepared.try_bind_path(&resolved, context)?;
             resolved.inode.open(flags, prepared)?

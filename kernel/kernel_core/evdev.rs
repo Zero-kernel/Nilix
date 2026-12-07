@@ -896,7 +896,7 @@ fn publish_mouse_event_locked(ev: InputEvent) {
 }
 
 /// IRQ-safe entry point called by PS/2 IRQ12 or USB HID mouse driver.
-pub fn push_mouse_packet_irq(buttons: u8, dx: i8, dy: i8, wheel: i8) {
+pub fn push_mouse_packet_irq(buttons: u8, dx: i16, dy: i16, wheel: i8) {
     let Some(_guard) = MOUSE_EVDEV_LOCK.try_lock() else {
         return;
     };

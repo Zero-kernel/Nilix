@@ -1471,12 +1471,20 @@ impl Inode for DrmCardInode {
             return Ok(prepared.finalize(inode, flags, false));
         }
         let owner_id = alloc_drm_owner_id()?;
+        if flags.is_writable() {
+            drivers::drm_virtio_gpu::with_drm_device(|drm| {
+                let _ = drm.claim_master_if_none(owner_id);
+            });
+        }
         let client = Arc::try_new(DrmClientInode {
             fs_id: self.fs_id,
             ino: self.ino,
             owner_id,
         })
-        .map_err(|_| FsError::NoMem)?;
+        .map_err(|_| {
+            drivers::drm_virtio_gpu::with_drm_device(|drm| drm.release_master(owner_id));
+            FsError::NoMem
+        })?;
         let inode: Arc<dyn Inode> = client;
         Ok(prepared.finalize(inode, flags, true))
     }

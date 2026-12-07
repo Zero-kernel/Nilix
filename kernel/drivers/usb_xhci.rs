@@ -387,7 +387,10 @@ struct HidEndpointKbdState {
     keycodes: [u8; 6],
 }
 
-static HID_KEYBOARD_STATES: Mutex<Vec<HidEndpointKbdState>> = Mutex::new(Vec::new());
+const MAX_HID_KEYBOARD_ENDPOINTS: usize = 32;
+
+static HID_KEYBOARD_STATES: Mutex<[Option<HidEndpointKbdState>; MAX_HID_KEYBOARD_ENDPOINTS]> =
+    Mutex::new([None; MAX_HID_KEYBOARD_ENDPOINTS]);
 
 /// Register callbacks to forward USB HID reports into Linux `evdev`.
 pub fn register_hid_evdev_forwarders(
@@ -398,11 +401,13 @@ pub fn register_hid_evdev_forwarders(
     *XHCI_HID_MOUSE_FWD.lock() = Some(mouse_fwd);
 }
 
-fn aggregate_keyboard_state(states: &[HidEndpointKbdState]) -> (u8, [u8; 32], usize) {
+fn aggregate_keyboard_state(
+    states: &[Option<HidEndpointKbdState>; MAX_HID_KEYBOARD_ENDPOINTS],
+) -> (u8, [u8; 32], usize) {
     let mut mods = 0u8;
     let mut keys = [0u8; 32];
     let mut len = 0usize;
-    for st in states {
+    for st in states.iter().flatten() {
         mods |= st.modifiers;
         for &k in &st.keycodes {
             if k != 0 && !keys[..len].contains(&k) && len < keys.len() {
@@ -416,7 +421,8 @@ fn aggregate_keyboard_state(states: &[HidEndpointKbdState]) -> (u8, [u8; 32], us
 
 /// Diff a USB HID Boot Keyboard report for a specific `(slot_id, dci)` endpoint
 /// against its previous state while preserving aggregate pressed keys across
-/// multiple concurrently attached USB keyboards.
+/// multiple concurrently attached USB keyboards. Runs with zero heap allocation
+/// so it is safe to invoke from timer-interrupt context.
 pub fn dispatch_hid_keyboard_report_for(
     endpoint_key: u16,
     report: &[u8],
@@ -436,22 +442,25 @@ pub fn dispatch_hid_keyboard_report_for(
     ) = {
         let mut states = HID_KEYBOARD_STATES.lock();
         let (pm, pk, pl) = aggregate_keyboard_state(&states);
-        let prev_ep_keys =
-            if let Some(entry) = states.iter_mut().find(|s| s.endpoint_key == endpoint_key) {
-                let old = entry.keycodes;
-                entry.modifiers = parsed.modifiers;
-                entry.keycodes = parsed.keycodes;
-                old
-            } else {
-                if states.len() < 32 {
-                    states.push(HidEndpointKbdState {
-                        endpoint_key,
-                        modifiers: parsed.modifiers,
-                        keycodes: parsed.keycodes,
-                    });
-                }
-                [0u8; 6]
-            };
+        let prev_ep_keys = if let Some(entry) = states
+            .iter_mut()
+            .flatten()
+            .find(|s| s.endpoint_key == endpoint_key)
+        {
+            let old = entry.keycodes;
+            entry.modifiers = parsed.modifiers;
+            entry.keycodes = parsed.keycodes;
+            old
+        } else {
+            if let Some(slot) = states.iter_mut().find(|s| s.is_none()) {
+                *slot = Some(HidEndpointKbdState {
+                    endpoint_key,
+                    modifiers: parsed.modifiers,
+                    keycodes: parsed.keycodes,
+                });
+            }
+            [0u8; 6]
+        };
         let (nm, nk, nl) = aggregate_keyboard_state(&states);
         (pm, pk, pl, prev_ep_keys, nm, nk, nl)
     };
@@ -522,8 +531,8 @@ pub fn dispatch_hid_mouse_report(report: &[u8]) -> Option<HidMouseReport> {
     let parsed = decode_hid_boot_mouse(report)?;
     crate::keyboard::push_mouse_packet(crate::keyboard::MousePacket {
         buttons: parsed.buttons & 0x07,
-        dx: parsed.dx,
-        dy: parsed.dy,
+        dx: i16::from(parsed.dx),
+        dy: i16::from(parsed.dy),
         wheel: parsed.wheel,
     });
     if let Some(fwd) = *XHCI_HID_MOUSE_FWD.lock() {

@@ -536,12 +536,13 @@ pub fn try_pop_char() -> Option<u8> {
 // ============================================================================
 
 /// Decoded relative mouse motion/button packet shared by PS/2 and USB HID mice.
+/// Carries full signed 9-bit PS/2 deltas (`-256..=255`) without 8-bit truncation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MousePacket {
     /// Bit 0 = left, bit 1 = right, bit 2 = middle.
     pub buttons: u8,
-    pub dx: i8,
-    pub dy: i8,
+    pub dx: i16,
+    pub dy: i16,
     pub wheel: i8,
 }
 
@@ -633,9 +634,11 @@ pub fn push_ps2_mouse_byte(byte: u8) -> Option<MousePacket> {
                 return None;
             }
             let buttons = flags & 0x07;
-            let dx = ring.raw[1] as i8;
+            // PS/2 9-bit signed motion: byte 0 bit 4 is X sign, bit 5 is Y sign.
+            let dx = i16::from(ring.raw[1]) - if (flags & 0x10) != 0 { 256 } else { 0 };
+            let raw_y = i16::from(ring.raw[2]) - if (flags & 0x20) != 0 { 256 } else { 0 };
             // PS/2 Y-axis is positive-up; invert to standard screen/evdev positive-down.
-            let dy = (ring.raw[2] as i8).saturating_neg();
+            let dy = -raw_y;
             let pkt = MousePacket {
                 buttons,
                 dx,

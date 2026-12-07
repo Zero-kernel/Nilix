@@ -84,7 +84,12 @@ pub fn try_handle_dev_ioctl(handle: &FileHandle, cmd: u32, arg: u64) -> Option<S
         return Some(dispatch_vt_ioctl(cmd, arg));
     }
     if let Some(owner_id) = crate::devfs::drm_card_owner_id(inode) {
-        return Some(dispatch_drm_ioctl(cmd, arg, owner_id));
+        return Some(dispatch_drm_ioctl(
+            cmd,
+            arg,
+            owner_id,
+            handle.flags().is_writable(),
+        ));
     }
     if crate::devfs::is_drm_card_inode(inode) {
         return Some(Err(SyscallError::EBADF));
@@ -353,7 +358,7 @@ fn encode_drm_modeinfo(mode: drivers::drm_virtio_gpu::DrmModeInfo) -> [u8; 68] {
     m
 }
 
-pub fn dispatch_drm_ioctl(cmd: u32, arg: u64, owner_id: u64) -> SyscallResult {
+pub fn dispatch_drm_ioctl(cmd: u32, arg: u64, owner_id: u64, writable: bool) -> SyscallResult {
     if arg == 0 {
         return Err(SyscallError::EFAULT);
     }
@@ -476,6 +481,11 @@ pub fn dispatch_drm_ioctl(cmd: u32, arg: u64, owner_id: u64) -> SyscallResult {
             Ok(0)
         }
         DRM_IOCTL_MODE_SETCRTC => {
+            // Modesetting requires a writable card descriptor AND active DRM master authority.
+            if !writable || !drivers::drm_virtio_gpu::with_drm_device(|drm| drm.is_master(owner_id))
+            {
+                return Err(SyscallError::EACCES);
+            }
             let mut raw = [0u8; 104];
             copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
             let crtc_id = get_u32(&raw, 12);
@@ -631,6 +641,11 @@ pub fn dispatch_drm_ioctl(cmd: u32, arg: u64, owner_id: u64) -> SyscallResult {
             Ok(0)
         }
         DRM_IOCTL_MODE_PAGE_FLIP => {
+            // Modesetting page flips require a writable card descriptor AND DRM master authority.
+            if !writable || !drivers::drm_virtio_gpu::with_drm_device(|drm| drm.is_master(owner_id))
+            {
+                return Err(SyscallError::EACCES);
+            }
             // struct drm_mode_crtc_page_flip (24 bytes): crtc_id, fb_id, flags, reserved, user_data
             let mut raw = [0u8; 24];
             copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
