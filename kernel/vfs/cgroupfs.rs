@@ -33,7 +33,71 @@ use kernel_core::cgroup::{
 };
 use kernel_core::process::ProcessState;
 use kernel_core::{process, FileDescriptor};
-use mm::{arc_charge_bytes, try_reserve_heap, HeapCharge, HeapClass};
+use mm::{arc_charge_bytes, try_reserve_heap, AdmittedString, AdmittedVec, HeapCharge, HeapClass};
+use spin::Mutex;
+
+/// Maximum tracked named cgroup directory mappings (`parent_id -> (child_id, name)`).
+const MAX_CGROUP_NAMES: usize = 256;
+
+static CGROUP_NAMES: Mutex<AdmittedVec<(CgroupId, CgroupId, AdmittedString)>> =
+    Mutex::new(AdmittedVec::new(HeapClass::Cgroup));
+
+fn register_cgroup_name(
+    parent_id: CgroupId,
+    child_id: CgroupId,
+    name: &str,
+) -> Result<(), FsError> {
+    let mut owned = AdmittedString::new(HeapClass::Cgroup);
+    owned.try_push_str(name).map_err(|_| FsError::NoMem)?;
+    let mut map = CGROUP_NAMES.lock();
+    // Prune stale entries whose cgroup no longer exists.
+    let mut i = 0;
+    while i < map.len() {
+        let cid = map.as_slice()[i].1;
+        if cgroup::lookup_cgroup(cid).is_none() {
+            map.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    if map.len() >= MAX_CGROUP_NAMES {
+        return Err(FsError::NoSpace);
+    }
+    map.try_push((parent_id, child_id, owned))
+        .map_err(|_| FsError::NoMem)?;
+    Ok(())
+}
+
+fn unregister_cgroup_name(child_id: CgroupId) {
+    let mut map = CGROUP_NAMES.lock();
+    if let Some(pos) = map
+        .as_slice()
+        .iter()
+        .position(|(_, cid, _)| *cid == child_id)
+    {
+        map.remove(pos);
+    }
+}
+
+fn find_named_child(parent_id: CgroupId, name: &str) -> Option<CgroupId> {
+    let map = CGROUP_NAMES.lock();
+    map.as_slice()
+        .iter()
+        .find(|(pid, _, n)| *pid == parent_id && n.as_str() == name)
+        .map(|(_, cid, _)| *cid)
+}
+
+/// Look up the registered directory name for `cgroup_id` (if created with a name via `cgroupfs`).
+pub(crate) fn lookup_cgroup_name(cgroup_id: CgroupId) -> Result<Option<AdmittedString>, FsError> {
+    let map = CGROUP_NAMES.lock();
+    let Some((_, _, name)) = map.as_slice().iter().find(|(_, cid, _)| *cid == cgroup_id) else {
+        return Ok(None);
+    };
+    let mut copy = AdmittedString::new(HeapClass::Procfs);
+    copy.try_push_str(name.as_str())
+        .map_err(|_| FsError::NoMem)?;
+    Ok(Some(copy))
+}
 
 /// Runtime cgroupfs inode construction must participate in the fallible heap
 /// admission contract. The charge is embedded in each inode payload so it
@@ -367,6 +431,15 @@ impl FileSystem for CgroupFs {
             return Err(FsError::PermDenied);
         }
 
+        // Reject duplicate directory name or collision with control-file names.
+        if CtrlKind::from_filename(name).is_some()
+            || find_named_child(dir.cgroup_id, name)
+                .and_then(cgroup::lookup_cgroup)
+                .is_some()
+        {
+            return Err(FsError::Exists);
+        }
+
         // Get parent cgroup to inherit controllers
         let parent_cgroup = cgroup::lookup_cgroup(dir.cgroup_id).ok_or(FsError::NotFound)?;
         let controllers = parent_cgroup.controllers();
@@ -374,6 +447,10 @@ impl FileSystem for CgroupFs {
         // Create child cgroup
         match cgroup::create_cgroup(dir.cgroup_id, controllers) {
             Ok(child) => {
+                if let Err(err) = register_cgroup_name(dir.cgroup_id, child.id(), name) {
+                    let _ = cgroup::delete_cgroup(child.id());
+                    return Err(err);
+                }
                 // Deterministic inode from cgroup_id
                 let ino = cgroup_dir_ino(child.id());
                 // lint-fallible: BOUNDED(one inode per mkdir; live cgroup count is pids-controller bounded)
@@ -385,6 +462,7 @@ impl FileSystem for CgroupFs {
                 }) {
                     Ok(inode) => Ok(inode as Arc<dyn Inode>),
                     Err(error) => {
+                        unregister_cgroup_name(child.id());
                         // The cgroup is published before its directory inode
                         // can be admitted.  Roll it back on inode OOM so a
                         // failed mkdir cannot strand an empty cgroup/count
@@ -442,16 +520,22 @@ impl FileSystem for CgroupFs {
         // Find child cgroup by name
         let parent_cgroup = cgroup::lookup_cgroup(dir.cgroup_id).ok_or(FsError::NotFound)?;
 
-        // CF-2 FIX: Find child cgroup by matching name against the pseudo-name (ID string)
-        let child_id = parent_cgroup
-            .children()
-            .map_err(|_| FsError::NoMem)?
-            .iter()
-            .copied()
-            .find(|child_id| {
-                format!("{}", child_id) == name && cgroup::lookup_cgroup(*child_id).is_some()
-            })
-            .ok_or(FsError::NotFound)?;
+        // Find child cgroup by registered name first, falling back to numeric ID pseudo-name.
+        let child_id = if let Some(named_id) = find_named_child(dir.cgroup_id, name)
+            .filter(|cid| cgroup::lookup_cgroup(*cid).is_some())
+        {
+            named_id
+        } else {
+            parent_cgroup
+                .children()
+                .map_err(|_| FsError::NoMem)?
+                .iter()
+                .copied()
+                .find(|child_id| {
+                    format!("{}", child_id) == name && cgroup::lookup_cgroup(*child_id).is_some()
+                })
+                .ok_or(FsError::NotFound)?
+        };
 
         // bind the delete to the exact inode the manager revalidated (the
         // cgroup dir's deterministic ino) and honor the POSIX type gate. A cgroup is ALWAYS a
@@ -466,7 +550,10 @@ impl FileSystem for CgroupFs {
 
         // Delete the cgroup
         match cgroup::delete_cgroup(child_id) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                unregister_cgroup_name(child_id);
+                Ok(())
+            }
             // Cgroup rmdir of a non-empty cgroup is EBUSY in Linux (NOT
             // ENOTEMPTY). Map via FsError::Busy so the global FsError::NotEmpty=>ENOTEMPTY
             // errno-fidelity fix (for real-fs rmdir/rename) does not mis-report cgroup rmdir.
@@ -520,9 +607,20 @@ impl CgroupDirInode {
             .map(|inode| inode as Arc<dyn Inode>);
         }
 
-        // Otherwise, look for a child cgroup directory
-        // In a full implementation, we'd maintain a name->id mapping
-        // For now, we check if the name matches any child cgroup ID
+        // Otherwise, look for a child cgroup directory (by registered name or numeric ID).
+        if let Some(child_id) = find_named_child(self.cgroup_id, name) {
+            if cgroup::lookup_cgroup(child_id).is_some() {
+                let ino = cgroup_dir_ino(child_id);
+                // lint-fallible: BOUNDED(one inode per child-dir lookup)
+                return try_new_cgroupfs_arc(|charge| CgroupDirInode {
+                    fs_id,
+                    ino,
+                    cgroup_id: child_id,
+                    _heap_charge: Some(charge),
+                })
+                .map(|inode| inode as Arc<dyn Inode>);
+            }
+        }
         let parent = cgroup::lookup_cgroup(self.cgroup_id).ok_or(FsError::NotFound)?;
         let children = parent.children().map_err(|_| FsError::NoMem)?;
         for child_id in children.iter().copied() {
@@ -642,13 +740,14 @@ impl Inode for CgroupDirInode {
 
         if child_offset < children.len() {
             let child_id = children[child_offset];
+            let entry_name = match lookup_cgroup_name(child_id)? {
+                Some(named) => crate::types::try_dirent_name(named.as_str())?,
+                None => crate::types::try_dirent_name_from_u64(child_id as u64)?,
+            };
             return Ok(Some((
                 offset + 1,
                 DirEntry {
-                    // `format!` allocates infallibly and cannot be made
-                    // fallible in place; render into a stack buffer, then reserve
-                    // the exact length.
-                    name: crate::types::try_dirent_name_from_u64(child_id as u64)?,
+                    name: entry_name,
                     // Deterministic inode
                     ino: cgroup_dir_ino(child_id),
                     file_type: FileType::Directory,

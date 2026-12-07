@@ -347,12 +347,14 @@ bitflags! {
     /// Seccomp filter flags.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct SeccompFlags: u32 {
-        /// Log violations but don't enforce.
-        const LOG = 1 << 0;
-        /// Synchronize with all threads in thread group.
-        const TSYNC = 1 << 1;
-        /// Apply filter only to new threads.
-        const NEW_THREADS = 1 << 2;
+        /// Synchronize filter across all threads in thread group (Linux `SECCOMP_FILTER_FLAG_TSYNC`).
+        const TSYNC = 1 << 0;
+        /// Log non-allow actions (Linux `SECCOMP_FILTER_FLAG_LOG`).
+        const LOG = 1 << 1;
+        /// Disable Speculative Store Bypass mitigation (Linux `SECCOMP_FILTER_FLAG_SPEC_ALLOW`).
+        const SPEC_ALLOW = 1 << 2;
+        /// Legacy internal flag (rejected unless implemented).
+        const NEW_THREADS = 1 << 3;
     }
 }
 
@@ -865,6 +867,44 @@ impl SeccompState {
             // user-controlled filter chain.
             drop(filter);
             return Err(());
+        }
+        Ok(())
+    }
+
+    /// Returns `true` iff `self`'s filter stack is a prefix (ancestor) of `target`'s stack,
+    /// matching Linux `is_ancestor()` so `SECCOMP_FILTER_FLAG_TSYNC` never weakens a sibling.
+    pub fn is_ancestor_of(&self, target: &Self) -> bool {
+        if self.filters.len() > target.filters.len() {
+            return false;
+        }
+        self.filters
+            .iter()
+            .zip(target.filters.iter())
+            .all(|(a, b)| a.id == b.id)
+    }
+
+    /// Synchronize `self` to match `source`'s filter chain (for `SECCOMP_FILTER_FLAG_TSYNC`).
+    ///
+    /// Caller must verify `self.is_ancestor_of(source)` before invoking.
+    pub fn sync_from(&mut self, source: &Self) -> Result<(), ()> {
+        if !self.is_ancestor_of(source) {
+            return Err(());
+        }
+        let delta = source.filters.len().saturating_sub(self.filters.len());
+        if delta > 0 {
+            let prepared = self.filters.prepare_capacity_for(delta).map_err(|_| ())?;
+            if let Some(prepared) = prepared {
+                self.filters.install_prepared(prepared).map_err(|_| ())?;
+            }
+            for f in &source.filters.as_slice()[self.filters.len()..] {
+                if self.filters.push_reserved(Arc::clone(f)).is_err() {
+                    return Err(());
+                }
+            }
+        }
+        self.no_new_privs = true;
+        if source.log_violations {
+            self.log_violations = true;
         }
         Ok(())
     }
