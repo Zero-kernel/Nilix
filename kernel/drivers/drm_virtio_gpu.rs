@@ -8,6 +8,7 @@
 //!   `TRANSFER_TO_HOST_2D`, `RESOURCE_FLUSH`, `RESOURCE_UNREF`).
 
 use alloc::format;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use spin::Mutex;
 
@@ -218,14 +219,19 @@ pub const DRM_DUMB_MMAP_STRIDE: u64 = 16 * 1024 * 1024;
 /// Maximum pixel bytes per single dumb buffer (16 MiB).
 pub const DRM_MAX_DUMB_BYTES: u64 = 16 * 1024 * 1024;
 
+struct DrmDumbBacking {
+    meta: DrmDumbBuffer,
+    pixels: Mutex<Vec<u8>>,
+}
+
 struct DrmDumbSlot {
     owner_id: u64,
-    meta: DrmDumbBuffer,
-    pixels: Vec<u8>,
+    backing: Arc<DrmDumbBacking>,
 }
 
 /// DRM framebuffer object created via `DRM_IOCTL_MODE_ADDFB`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Retains an `Arc` reference to its backing pixel store so `DESTROY_DUMB`
+/// can close the dumb handle without invalidating a live registered framebuffer.
 pub struct DrmFramebufferObj {
     pub owner_id: u64,
     pub fb_id: u32,
@@ -234,6 +240,23 @@ pub struct DrmFramebufferObj {
     pub height: u32,
     pub pitch: u32,
     pub bpp: u32,
+    backing: Arc<DrmDumbBacking>,
+}
+
+/// Error returned by `DRM_IOCTL_SET_MASTER`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrmMasterError {
+    Busy,
+    PermDenied,
+}
+
+/// Error returned by master-gated CRTC scanout mutations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrmScanoutError {
+    AccessDenied,
+    NotFound,
+    Invalid,
+    Unsupported,
 }
 
 /// Summary of DRM/VirtIO-GPU initialization at boot.
@@ -258,6 +281,9 @@ pub struct DrmKmsDevice {
     crtc_enabled: bool,
     /// Open client `owner_id` currently holding DRM master modesetting authority.
     master_owner_id: Option<u64>,
+    /// Previous DRM master `(owner_id, tgid)` permitted to reacquire master after
+    /// dropping privileges and temporarily calling `DROP_MASTER` (e.g. VT switch).
+    prev_master_owner: Option<(u64, u64)>,
     buffers: Vec<DrmDumbSlot>,
     framebuffers: Vec<DrmFramebufferObj>,
     flips: u64,
@@ -289,6 +315,7 @@ impl DrmKmsDevice {
             active_y: 0,
             crtc_enabled: true,
             master_owner_id: None,
+            prev_master_owner: None,
             buffers: Vec::new(),
             framebuffers: Vec::new(),
             flips: 0,
@@ -331,7 +358,7 @@ impl DrmKmsDevice {
         self.buffers.try_reserve(1).map_err(|_| ())?;
 
         let handle = self.next_handle;
-        self.next_handle = self.next_handle.checked_add(1).ok_or(())?;
+        let next_handle = self.next_handle.checked_add(1).ok_or(())?;
         let buf = DrmDumbBuffer {
             handle,
             resource_id: handle,
@@ -341,11 +368,13 @@ impl DrmKmsDevice {
             pitch,
             size,
         };
-        self.buffers.push(DrmDumbSlot {
-            owner_id,
+        let backing = Arc::try_new(DrmDumbBacking {
             meta: buf,
-            pixels,
-        });
+            pixels: Mutex::new(pixels),
+        })
+        .map_err(|_| ())?;
+        self.next_handle = next_handle;
+        self.buffers.push(DrmDumbSlot { owner_id, backing });
         Ok(buf)
     }
 
@@ -358,7 +387,7 @@ impl DrmKmsDevice {
         if !self
             .buffers
             .iter()
-            .any(|s| s.meta.handle == handle && s.owner_id == owner_id)
+            .any(|s| s.backing.meta.handle == handle && s.owner_id == owner_id)
         {
             return Err(());
         }
@@ -392,14 +421,19 @@ impl DrmKmsDevice {
         let slot = self
             .buffers
             .iter()
-            .find(|s| s.meta.handle == handle && s.owner_id == owner_id)
+            .find(|s| s.backing.meta.handle == handle && s.owner_id == owner_id)
             .ok_or(())?;
         let min_pitch = width.checked_mul(4).ok_or(())?;
         let fb_bytes = (pitch as u64).checked_mul(height as u64).ok_or(())?;
-        if width == 0 || height == 0 || bpp != 32 || pitch < min_pitch || fb_bytes > slot.meta.size
+        if width == 0
+            || height == 0
+            || bpp != 32
+            || pitch < min_pitch
+            || fb_bytes > slot.backing.meta.size
         {
             return Err(());
         }
+        let backing = Arc::clone(&slot.backing);
         self.framebuffers.try_reserve(1).map_err(|_| ())?;
         let fb_id = self.next_fb_id;
         self.next_fb_id = self.next_fb_id.checked_add(1).ok_or(())?;
@@ -411,6 +445,7 @@ impl DrmKmsDevice {
             height,
             pitch,
             bpp,
+            backing,
         });
         Ok(fb_id)
     }
@@ -425,10 +460,15 @@ impl DrmKmsDevice {
             .iter()
             .position(|f| f.fb_id == fb_id && f.owner_id == owner_id)
             .ok_or(())?;
-        self.framebuffers.remove(pos);
         if self.active_fb_id == fb_id {
-            self.active_fb_id = 0;
+            if self.crtc_enabled {
+                let _ = self.disable_crtc();
+            } else {
+                self.active_fb_id = 0;
+                self.active_fb_handle = None;
+            }
         }
+        self.framebuffers.remove(pos);
         Ok(())
     }
 
@@ -438,9 +478,9 @@ impl DrmKmsDevice {
             return false;
         };
         let rel = offset % DRM_DUMB_MMAP_STRIDE;
-        self.buffers
-            .iter()
-            .any(|s| s.meta.handle == handle && s.owner_id == owner_id && rel < s.meta.size)
+        self.buffers.iter().any(|s| {
+            s.backing.meta.handle == handle && s.owner_id == owner_id && rel < s.backing.meta.size
+        })
     }
 
     /// Read bytes from a dumb buffer mapped at `offset = handle * DRM_DUMB_MMAP_STRIDE + rel`.
@@ -459,13 +499,14 @@ impl DrmKmsDevice {
         let slot = self
             .buffers
             .iter()
-            .find(|s| s.meta.handle == handle && s.owner_id == owner_id)
+            .find(|s| s.backing.meta.handle == handle && s.owner_id == owner_id)
             .ok_or(())?;
-        if rel >= slot.pixels.len() {
+        let pixels = slot.backing.pixels.lock();
+        if rel >= pixels.len() {
             return Ok(0);
         }
-        let n = dst.len().min(slot.pixels.len() - rel);
-        dst[..n].copy_from_slice(&slot.pixels[rel..rel + n]);
+        let n = dst.len().min(pixels.len() - rel);
+        dst[..n].copy_from_slice(&pixels[rel..rel + n]);
         Ok(n)
     }
 
@@ -484,43 +525,48 @@ impl DrmKmsDevice {
         let rel = (offset % DRM_DUMB_MMAP_STRIDE) as usize;
         let slot = self
             .buffers
-            .iter_mut()
-            .find(|s| s.meta.handle == handle && s.owner_id == owner_id)
+            .iter()
+            .find(|s| s.backing.meta.handle == handle && s.owner_id == owner_id)
             .ok_or(())?;
-        if rel >= slot.pixels.len() {
+        let mut pixels = slot.backing.pixels.lock();
+        if rel >= pixels.len() {
             return Ok(0);
         }
-        let n = src.len().min(slot.pixels.len() - rel);
-        slot.pixels[rel..rel + n].copy_from_slice(&src[..n]);
+        let n = src.len().min(pixels.len() - rel);
+        pixels[rel..rel + n].copy_from_slice(&src[..n]);
         Ok(n)
     }
 
     pub fn destroy_dumb(&mut self, handle: u32) -> Result<(), ()> {
-        self.destroy_dumb_owned(0, handle)
+        self.destroy_dumb_owned(0, handle).map(|_| ())
     }
 
-    pub fn destroy_dumb_owned(&mut self, owner_id: u64, handle: u32) -> Result<(), ()> {
+    /// Close dumb `handle` for `owner_id`, returning its `(mmap_offset, byte_size)`
+    /// range for page-cache invalidation while keeping any registered `DrmFramebufferObj`
+    /// alive via its shared `Arc<DrmDumbBacking>` reference.
+    pub fn destroy_dumb_owned(&mut self, owner_id: u64, handle: u32) -> Result<(u64, u64), ()> {
         let pos = self
             .buffers
             .iter()
-            .position(|b| b.meta.handle == handle && b.owner_id == owner_id)
+            .position(|b| b.backing.meta.handle == handle && b.owner_id == owner_id)
             .ok_or(())?;
-        self.buffers.remove(pos);
-        self.framebuffers
-            .retain(|f| !(f.handle == handle && f.owner_id == owner_id));
-        if self.active_fb_handle == Some(handle) {
+        let removed = self.buffers.remove(pos);
+        let range = (
+            (removed.backing.meta.handle as u64).saturating_mul(DRM_DUMB_MMAP_STRIDE),
+            removed.backing.meta.size,
+        );
+        // Only clear active_fb_handle when no registered framebuffer is actively scanning out.
+        if self.active_fb_id == 0 && self.active_fb_handle == Some(handle) {
             self.active_fb_handle = None;
-            self.active_fb_id = 0;
         }
-        Ok(())
+        Ok(range)
     }
 
-    /// Reclaim every dumb buffer and framebuffer owned by `owner_id` when a DRM client FD closes.
-    /// Returns the `(mmap_offset, byte_size)` ranges of destroyed dumb buffers for page-cache invalidation.
     /// Claim DRM master modesetting authority if no active master exists.
-    pub fn claim_master_if_none(&mut self, owner_id: u64) -> bool {
+    pub fn claim_master_if_none(&mut self, owner_id: u64, tgid: u64) -> bool {
         if self.master_owner_id.is_none() {
             self.master_owner_id = Some(owner_id);
+            self.prev_master_owner = Some((owner_id, tgid));
             true
         } else {
             self.master_owner_id == Some(owner_id)
@@ -532,44 +578,73 @@ impl DrmKmsDevice {
         self.master_owner_id == Some(owner_id)
     }
 
-    /// Acquire DRM master authority for `owner_id` if no other client holds it (`DRM_IOCTL_SET_MASTER`).
-    pub fn set_master(&mut self, owner_id: u64) -> Result<(), ()> {
-        if self.master_owner_id.is_none() || self.master_owner_id == Some(owner_id) {
-            self.master_owner_id = Some(owner_id);
-            Ok(())
-        } else {
-            Err(())
+    /// Acquire DRM master authority for `owner_id` (`DRM_IOCTL_SET_MASTER`).
+    /// Permitted for privileged callers (`is_admin`) OR when the same open client
+    /// & process (`(owner_id, tgid)`) previously held and dropped master.
+    pub fn set_master_authorized(
+        &mut self,
+        owner_id: u64,
+        tgid: u64,
+        is_admin: bool,
+    ) -> Result<(), DrmMasterError> {
+        if self.master_owner_id == Some(owner_id) {
+            self.prev_master_owner = Some((owner_id, tgid));
+            return Ok(());
         }
+        if self.master_owner_id.is_some() {
+            return Err(DrmMasterError::Busy);
+        }
+        if !is_admin && self.prev_master_owner != Some((owner_id, tgid)) {
+            return Err(DrmMasterError::PermDenied);
+        }
+        self.master_owner_id = Some(owner_id);
+        self.prev_master_owner = Some((owner_id, tgid));
+        Ok(())
     }
 
-    /// Release DRM master authority if held by `owner_id` (`DRM_IOCTL_DROP_MASTER`).
-    pub fn drop_master(&mut self, owner_id: u64) -> Result<(), ()> {
+    /// Release DRM master authority if held by `owner_id` (`DRM_IOCTL_DROP_MASTER`),
+    /// remembering `(owner_id, tgid)` so the same client can reacquire after VT switch.
+    pub fn drop_master(&mut self, owner_id: u64, tgid: u64) -> Result<(), ()> {
         if self.master_owner_id == Some(owner_id) {
             self.master_owner_id = None;
+            self.prev_master_owner = Some((owner_id, tgid));
             Ok(())
         } else {
             Err(())
         }
     }
 
-    /// Release DRM master authority if held by `owner_id`.
+    /// Release DRM master authority if held by `owner_id` (close/rollback cleanup).
     pub fn release_master(&mut self, owner_id: u64) {
         if self.master_owner_id == Some(owner_id) {
             self.master_owner_id = None;
         }
+        if self.prev_master_owner.is_some_and(|(o, _)| o == owner_id) {
+            self.prev_master_owner = None;
+        }
     }
 
-    pub fn destroy_all_for_owner(&mut self, owner_id: u64) -> Vec<(u64, u64)> {
+    /// Reclaim every dumb buffer and framebuffer owned by `owner_id` when a DRM client FD closes.
+    /// Returns a fixed stack array `(ranges, count)` with zero heap allocation so close-time
+    /// cleanup can never trigger an OOM panic.
+    pub fn destroy_all_for_owner(
+        &mut self,
+        owner_id: u64,
+    ) -> ([(u64, u64); Self::MAX_BUFFERS], usize) {
         self.release_master(owner_id);
-        let mut ranges = Vec::new();
+        let mut ranges = [(0u64, 0u64); Self::MAX_BUFFERS];
+        let mut count = 0usize;
         let mut active_cleared = false;
         self.buffers.retain(|b| {
             if b.owner_id == owner_id {
-                ranges.push((
-                    (b.meta.handle as u64).saturating_mul(DRM_DUMB_MMAP_STRIDE),
-                    b.meta.size,
-                ));
-                if self.active_fb_handle == Some(b.meta.handle) {
+                if count < ranges.len() {
+                    ranges[count] = (
+                        (b.backing.meta.handle as u64).saturating_mul(DRM_DUMB_MMAP_STRIDE),
+                        b.backing.meta.size,
+                    );
+                    count += 1;
+                }
+                if self.active_fb_handle == Some(b.backing.meta.handle) {
                     active_cleared = true;
                 }
                 false
@@ -588,10 +663,14 @@ impl DrmKmsDevice {
             }
         });
         if active_cleared {
-            self.active_fb_handle = None;
-            self.active_fb_id = 0;
+            if self.crtc_enabled {
+                let _ = self.disable_crtc();
+            } else {
+                self.active_fb_handle = None;
+                self.active_fb_id = 0;
+            }
         }
-        ranges
+        (ranges, count)
     }
 
     /// Perform an atomic CRTC page flip to `fb_or_handle` (accepts either a registered
@@ -601,38 +680,130 @@ impl DrmKmsDevice {
         self.page_flip_owned(0, fb_or_handle)
     }
 
+    /// Resolve `(backing, fb_id, fb_width, fb_height, pitch, bpp)` from either a
+    /// live registered `DrmFramebufferObj` (which survives `DESTROY_DUMB`) or a
+    /// live dumb buffer handle.
+    fn resolve_scanout_source(
+        &self,
+        owner_id: u64,
+        fb_or_handle: u32,
+    ) -> Option<(Arc<DrmDumbBacking>, u32, u32, u32, u32, u32)> {
+        if let Some(fb) = self
+            .framebuffers
+            .iter()
+            .find(|f| f.fb_id == fb_or_handle && f.owner_id == owner_id)
+        {
+            return Some((
+                Arc::clone(&fb.backing),
+                fb.fb_id,
+                fb.width,
+                fb.height,
+                fb.pitch,
+                fb.bpp,
+            ));
+        }
+        let slot = self
+            .buffers
+            .iter()
+            .find(|b| b.backing.meta.handle == fb_or_handle && b.owner_id == owner_id)?;
+        let m = slot.backing.meta;
+        Some((
+            Arc::clone(&slot.backing),
+            0,
+            m.width,
+            m.height,
+            m.pitch,
+            m.bpp,
+        ))
+    }
+
+    /// Return `true` iff `fb_or_handle` refers to a live framebuffer or dumb buffer owned by `owner_id`.
+    pub fn has_scanout_object_owned(&self, owner_id: u64, fb_or_handle: u32) -> bool {
+        self.resolve_scanout_source(owner_id, fb_or_handle)
+            .is_some()
+    }
+
     /// Configure CRTC 0 with an explicit viewport `(x, y)` and optional requested
-    /// mode `(width, height, refresh_hz)` (`DRM_IOCTL_MODE_SETCRTC`). Rejects
-    /// out-of-bounds viewports or invalid dimensions before modifying scanout state.
-    pub fn set_crtc_owned(
+    /// mode `(width, height, refresh_hz)` (`DRM_IOCTL_MODE_SETCRTC`), rechecking
+    /// DRM master authority atomically under the device lock.
+    pub fn set_crtc_master_owned(
         &mut self,
         owner_id: u64,
         fb_or_handle: u32,
         x: u32,
         y: u32,
         requested_mode: Option<(u32, u32, u32)>,
-    ) -> Result<([u8; 48], [u8; 48]), ()> {
-        let (handle, fb_id, fb_geom) = if let Some(fb) = self
-            .framebuffers
-            .iter()
-            .find(|f| f.fb_id == fb_or_handle && f.owner_id == owner_id)
-        {
-            (
-                fb.handle,
-                fb.fb_id,
-                Some((fb.width, fb.height, fb.pitch, fb.bpp)),
-            )
-        } else {
-            (fb_or_handle, 0, None)
+    ) -> Result<([u8; 48], [u8; 48]), DrmScanoutError> {
+        if !self.is_master(owner_id) {
+            return Err(DrmScanoutError::AccessDenied);
+        }
+        let Some((backing, fb_id, fb_width, fb_height, pitch, bpp)) =
+            self.resolve_scanout_source(owner_id, fb_or_handle)
+        else {
+            return Err(DrmScanoutError::NotFound);
         };
-        let slot = self
-            .buffers
-            .iter()
-            .find(|b| b.meta.handle == handle && b.owner_id == owner_id)
-            .ok_or(())?;
-        let buf = slot.meta;
-        let (fb_width, fb_height, pitch, bpp) =
-            fb_geom.unwrap_or((buf.width, buf.height, buf.pitch, buf.bpp));
+        self.present_viewport(
+            backing,
+            fb_id,
+            fb_width,
+            fb_height,
+            pitch,
+            bpp,
+            x,
+            y,
+            requested_mode,
+        )
+        .map_err(|()| DrmScanoutError::Invalid)
+    }
+
+    /// Atomically verify DRM master authority and disable CRTC 0 scanout.
+    pub fn disable_crtc_master_owned(&mut self, owner_id: u64) -> Result<(), DrmScanoutError> {
+        if !self.is_master(owner_id) {
+            return Err(DrmScanoutError::AccessDenied);
+        }
+        self.disable_crtc()
+            .map_err(|()| DrmScanoutError::Unsupported)
+    }
+
+    /// Perform an atomic CRTC page flip on an already-enabled CRTC, rechecking
+    /// DRM master authority and active CRTC state under the device lock.
+    pub fn page_flip_master_owned(
+        &mut self,
+        owner_id: u64,
+        fb_or_handle: u32,
+    ) -> Result<([u8; 48], [u8; 48]), DrmScanoutError> {
+        if !self.is_master(owner_id) {
+            return Err(DrmScanoutError::AccessDenied);
+        }
+        if !self.crtc_enabled {
+            return Err(DrmScanoutError::Invalid);
+        }
+        let Some((backing, fb_id, fb_width, fb_height, pitch, bpp)) =
+            self.resolve_scanout_source(owner_id, fb_or_handle)
+        else {
+            return Err(DrmScanoutError::NotFound);
+        };
+        let (ax, ay) = (self.active_x, self.active_y);
+        self.present_viewport(
+            backing, fb_id, fb_width, fb_height, pitch, bpp, ax, ay, None,
+        )
+        .map_err(|()| DrmScanoutError::Invalid)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn present_viewport(
+        &mut self,
+        backing: Arc<DrmDumbBacking>,
+        fb_id: u32,
+        fb_width: u32,
+        fb_height: u32,
+        pitch: u32,
+        bpp: u32,
+        x: u32,
+        y: u32,
+        requested_mode: Option<(u32, u32, u32)>,
+    ) -> Result<([u8; 48], [u8; 48]), ()> {
+        let buf = backing.meta;
         let (mode_w, mode_h, refresh_hz) = match requested_mode {
             Some((w, h, hz)) => (w, h, hz.max(60)),
             None => (
@@ -665,10 +836,11 @@ impl DrmKmsDevice {
             .and_then(|o| o.checked_add(row_bytes))
             .ok_or(())?;
         let end_off = start_off.checked_add(last_row_off).ok_or(())?;
-        if pitch < min_pitch || end_off > slot.pixels.len() {
+        let pixels = backing.pixels.lock();
+        if pitch < min_pitch || end_off > pixels.len() {
             return Err(());
         }
-        let viewport_pixels = &slot.pixels[start_off..];
+        let viewport_pixels = &pixels[start_off..];
         let mut has_backend = false;
         let mut presented = false;
         if let Some(hook) = *VIRTIO_GPU_SCANOUT_HOOK.lock() {
@@ -683,6 +855,7 @@ impl DrmKmsDevice {
                 presented = true;
             }
         }
+        drop(pixels);
         #[cfg(not(test))]
         if !presented {
             let _ = has_backend;
@@ -692,7 +865,7 @@ impl DrmKmsDevice {
         if has_backend && !presented {
             return Err(());
         }
-        self.active_fb_handle = Some(handle);
+        self.active_fb_handle = Some(buf.handle);
         if fb_id != 0 {
             self.active_fb_id = fb_id;
         }
@@ -710,19 +883,6 @@ impl DrmKmsDevice {
         Ok((scanout, flush))
     }
 
-    /// Perform an atomic CRTC page flip on an already-enabled CRTC, preserving
-    /// its active mode dimensions and viewport origin and rejecting disabled CRTCs.
-    pub fn page_flip_active_crtc_owned(
-        &mut self,
-        owner_id: u64,
-        fb_or_handle: u32,
-    ) -> Result<([u8; 48], [u8; 48]), ()> {
-        if !self.crtc_enabled {
-            return Err(());
-        }
-        self.set_crtc_owned(owner_id, fb_or_handle, self.active_x, self.active_y, None)
-    }
-
     pub fn active_viewport_origin(&self) -> (u32, u32) {
         (self.active_x, self.active_y)
     }
@@ -732,74 +892,20 @@ impl DrmKmsDevice {
         owner_id: u64,
         fb_or_handle: u32,
     ) -> Result<([u8; 48], [u8; 48]), ()> {
-        let (handle, fb_id, fb_geom) = if let Some(fb) = self
-            .framebuffers
-            .iter()
-            .find(|f| f.fb_id == fb_or_handle && f.owner_id == owner_id)
-        {
-            (
-                fb.handle,
-                fb.fb_id,
-                Some((fb.width, fb.height, fb.pitch, fb.bpp)),
-            )
-        } else {
-            (fb_or_handle, 0, None)
-        };
-        let slot = self
-            .buffers
-            .iter()
-            .find(|b| b.meta.handle == handle && b.owner_id == owner_id)
+        let (backing, fb_id, fb_width, fb_height, pitch, bpp) = self
+            .resolve_scanout_source(owner_id, fb_or_handle)
             .ok_or(())?;
-        let buf = slot.meta;
-        let (width, height, pitch, bpp) =
-            fb_geom.unwrap_or((buf.width, buf.height, buf.pitch, buf.bpp));
-        let min_pitch = width.checked_mul(4).ok_or(())?;
-        let fb_bytes = (pitch as u64).checked_mul(height as u64).ok_or(())?;
-        if bpp != 32
-            || width == 0
-            || height == 0
-            || pitch < min_pitch
-            || fb_bytes > slot.pixels.len() as u64
-        {
-            return Err(());
-        }
-        let mut has_backend = false;
-        let mut presented = false;
-        if let Some(hook) = *VIRTIO_GPU_SCANOUT_HOOK.lock() {
-            has_backend = true;
-            if hook(width, height, pitch, &slot.pixels) {
-                presented = true;
-            }
-        }
-        if crate::framebuffer::is_initialized() {
-            has_backend = true;
-            if crate::framebuffer::blit_bgra32(width, height, pitch, &slot.pixels) {
-                presented = true;
-            }
-        }
-        #[cfg(not(test))]
-        if !presented {
-            let _ = has_backend;
-            return Err(());
-        }
-        #[cfg(test)]
-        if has_backend && !presented {
-            return Err(());
-        }
-        self.active_fb_handle = Some(handle);
-        if fb_id != 0 {
-            self.active_fb_id = fb_id;
-        }
-        self.crtc_enabled = true;
-        self.active_mode = DrmModeInfo {
-            width,
-            height,
-            refresh_hz: 60,
-        };
-        self.flips = self.flips.saturating_add(1);
-        let scanout = encode_gpu_set_scanout(0, buf.resource_id, width, height);
-        let flush = encode_gpu_resource_flush(buf.resource_id, width, height);
-        Ok((scanout, flush))
+        self.present_viewport(
+            backing,
+            fb_id,
+            fb_width,
+            fb_height,
+            pitch,
+            bpp,
+            0,
+            0,
+            Some((fb_width, fb_height, 60)),
+        )
     }
 
     pub fn active_mode(&self) -> DrmModeInfo {
@@ -880,6 +986,23 @@ impl DrmKmsDevice {
         self.dumb_mmap_range_owned(0, fb_or_handle)
     }
 
+    /// Return the live dumb-buffer `(mmap_offset, byte_size)` range strictly by
+    /// dumb `handle` (never confusing a framebuffer ID with a dumb handle).
+    pub fn dumb_mmap_range_by_handle_owned(
+        &self,
+        owner_id: u64,
+        handle: u32,
+    ) -> Option<(u64, u64)> {
+        let slot = self
+            .buffers
+            .iter()
+            .find(|b| b.backing.meta.handle == handle && b.owner_id == owner_id)?;
+        Some((
+            (slot.backing.meta.handle as u64).saturating_mul(DRM_DUMB_MMAP_STRIDE),
+            slot.backing.meta.size,
+        ))
+    }
+
     pub fn dumb_mmap_range_owned(&self, owner_id: u64, fb_or_handle: u32) -> Option<(u64, u64)> {
         let handle = self
             .framebuffers
@@ -887,14 +1010,7 @@ impl DrmKmsDevice {
             .find(|f| f.fb_id == fb_or_handle && f.owner_id == owner_id)
             .map(|f| f.handle)
             .unwrap_or(fb_or_handle);
-        let slot = self
-            .buffers
-            .iter()
-            .find(|b| b.meta.handle == handle && b.owner_id == owner_id)?;
-        Some((
-            (slot.meta.handle as u64).saturating_mul(DRM_DUMB_MMAP_STRIDE),
-            slot.meta.size,
-        ))
+        self.dumb_mmap_range_by_handle_owned(owner_id, handle)
     }
 
     /// Total virtual mmap aperture size exposed by `/dev/dri/card0`.
@@ -1056,10 +1172,17 @@ mod tests {
         assert!(!drm.owns_mmap_offset(20, off1));
         assert!(drm.destroy_dumb_owned(20, c1.handle).is_err());
         assert!(drm.write_dumb_at_owned(20, off1, &[1, 2, 3, 4]).is_err());
-        let reclaimed = drm.destroy_all_for_owner(10);
-        assert_eq!(reclaimed.len(), 1);
+        let (reclaimed, count) = drm.destroy_all_for_owner(10);
+        assert_eq!(count, 1);
         assert_eq!(reclaimed[0].0, off1);
         assert!(!drm.owns_mmap_offset(10, off1));
-        drm.destroy_dumb_owned(20, c2.handle).unwrap();
+        // Registered framebuffer survives DESTROY_DUMB via shared backing until RMFB.
+        let fb2 = drm
+            .add_fb_owned(20, c2.handle, c2.width, c2.height, c2.pitch, 32)
+            .unwrap();
+        let (destroyed_off, _) = drm.destroy_dumb_owned(20, c2.handle).unwrap();
+        assert_eq!(destroyed_off, (c2.handle as u64) * DRM_DUMB_MMAP_STRIDE);
+        assert!(drm.has_scanout_object_owned(20, fb2));
+        drm.rm_fb_owned(20, fb2).unwrap();
     }
 }

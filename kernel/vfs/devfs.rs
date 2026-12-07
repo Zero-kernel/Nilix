@@ -1471,9 +1471,10 @@ impl Inode for DrmCardInode {
             return Ok(prepared.finalize(inode, flags, false));
         }
         let owner_id = alloc_drm_owner_id()?;
+        let tgid = kernel_core::current_pid().unwrap_or(0) as u64;
         if flags.is_writable() {
             drivers::drm_virtio_gpu::with_drm_device(|drm| {
-                let _ = drm.claim_master_if_none(owner_id);
+                let _ = drm.claim_master_if_none(owner_id, tgid);
             });
         }
         let client = Arc::try_new(DrmClientInode {
@@ -1512,10 +1513,10 @@ struct DrmClientInode {
 
 impl Drop for DrmClientInode {
     fn drop(&mut self) {
-        let ranges = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+        let (ranges, count) = drivers::drm_virtio_gpu::with_drm_device(|drm| {
             drm.destroy_all_for_owner(self.owner_id)
         });
-        for (off, size) in ranges {
+        for &(off, size) in &ranges[..count] {
             invalidate_drm_dumb_pages(off, size);
         }
     }
@@ -1885,6 +1886,12 @@ struct AudioDspClientInode {
 
 impl Drop for AudioDspClientInode {
     fn drop(&mut self) {
+        if drivers::audio::GLOBAL_AUDIO
+            .lock()
+            .is_playback_owner(self.owner_id)
+        {
+            let _ = drivers::audio::drain_audio_hardware();
+        }
         drivers::audio::GLOBAL_AUDIO
             .lock()
             .release_playback_owner(self.owner_id);
@@ -2107,6 +2114,12 @@ struct AlsaPcmClientInode {
 
 impl Drop for AlsaPcmClientInode {
     fn drop(&mut self) {
+        if drivers::audio::GLOBAL_AUDIO
+            .lock()
+            .is_playback_owner(self.owner_id)
+        {
+            let _ = drivers::audio::drain_audio_hardware();
+        }
         drivers::audio::GLOBAL_AUDIO
             .lock()
             .release_playback_owner(self.owner_id);
@@ -2707,7 +2720,7 @@ impl Inode for DevFdEntryInode {
         let pid = kernel_core::current_pid().ok_or(FsError::NotFound)?;
         let cloned = kernel_core::process::with_current_process_locked(pid, |proc| {
             proc.get_fd(self.fd_num)
-                .and_then(|d| d.try_clone_detached_for_transfer().ok())
+                .and_then(|d| d.try_clone_box().ok())
         })
         .flatten()
         .ok_or(FsError::NotFound)?;
@@ -2722,11 +2735,24 @@ impl Inode for DevFdEntryInode {
         } else {
             0o400
         };
-        let size = cloned.stat().map(|s| s.size.max(0) as u64).unwrap_or(0);
+        let (file_type, size) =
+            if let Some(src_fh) = cloned.as_any().downcast_ref::<crate::traits::FileHandle>() {
+                match src_fh.inode.stat() {
+                    Ok(st) => (st.mode.file_type, st.size),
+                    Err(_) => (crate::FileType::Regular, 0),
+                }
+            } else if cloned.pipe_id().is_some() {
+                (crate::FileType::Fifo, 0)
+            } else {
+                (
+                    crate::FileType::Regular,
+                    cloned.stat().map(|s| s.size.max(0) as u64).unwrap_or(0),
+                )
+            };
         Ok(Stat {
             dev: self.fs_id,
             ino: self.ino,
-            mode: FileMode::regular(perm),
+            mode: FileMode::new(file_type, perm),
             nlink: 1,
             uid,
             gid,
@@ -2752,7 +2778,7 @@ impl Inode for DevFdEntryInode {
         let pid = kernel_core::current_pid().ok_or(FsError::NotFound)?;
         let cloned = kernel_core::process::with_current_process_locked(pid, |proc| {
             proc.get_fd(self.fd_num)
-                .and_then(|d| d.try_clone_detached_for_transfer().ok())
+                .and_then(|d| d.try_clone_box().ok())
         })
         .flatten()
         .ok_or(FsError::NotFound)?;

@@ -141,9 +141,16 @@ impl AudioDeviceState {
         self.playback_owner == Some(owner_id)
     }
 
-    /// Release exclusive playback stream ownership when `owner_id`'s open description closes.
+    /// Release exclusive playback stream ownership when `owner_id`'s open description closes,
+    /// resetting hardware/ring stream state and default format so the next opener never plays
+    /// leftover partial DMA samples from the previous client at a mismatched rate.
     pub fn release_playback_owner(&mut self, owner_id: u64) {
         if self.playback_owner == Some(owner_id) {
+            let _ = self.reset();
+            self.sample_rate = 44_100;
+            self.channels = 2;
+            self.format = PcmFormat::S16Le;
+            self.prepared = true;
             self.playback_owner = None;
         }
     }

@@ -1213,8 +1213,8 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
 
     kernel_core::register_soft_progress_callback(kernel_core::tty::drain_pending_tty_signals)
         .expect("Console TTY deferred signal callback slots exhausted");
-    kernel_core::register_soft_progress_callback(pci_hw::poll_virtio_vsock_rx_deferred)
-        .expect("VirtIO-vsock deferred RX callback slots exhausted");
+    kernel_core::register_soft_progress_callback(pci_hw::poll_pci_hw_deferred)
+        .expect("PCI HW deferred progress callback slots exhausted");
 
     match iommu::init(rsdp_phys) {
         Ok(units) => {

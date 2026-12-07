@@ -2972,7 +2972,19 @@ where
             {
                 return Err(SyscallError::EAGAIN);
             }
-            let grant = if mode & S_IFMT == 0o100000 && !descriptor.is_namespace_fd() {
+            let existing_pipe_cap = if descriptor.pipe_id().is_some() {
+                descriptor.cap_id()
+            } else {
+                None
+            };
+            if let Some(cid) = existing_pipe_cap {
+                proc.capability_lookup(cid)
+                    .map_err(|_| SyscallError::EBADF)?;
+            }
+            let grant = if mode & S_IFMT == 0o100000
+                && !descriptor.is_namespace_fd()
+                && descriptor.pipe_id().is_none()
+            {
                 let mut rights = cap::CapRights::empty();
                 let access_mode = open_flags & 0x3;
                 if access_mode == 0 || access_mode == 2 {
@@ -2998,6 +3010,9 @@ where
             };
             let pty_ep = descriptor.pty_endpoint();
             let fd = commit_fd(&mut proc, descriptor);
+            if let Some(cid) = existing_pipe_cap {
+                proc.capability_increment_refcount(cid);
+            }
             (fd, grant, pty_ep)
         };
         if let Some(grant) = grant {
@@ -3034,7 +3049,10 @@ where
             }
             return Err(SyscallError::EAGAIN);
         }
-        if mode & S_IFMT == 0o100000 && !descriptor.is_namespace_fd() {
+        if mode & S_IFMT == 0o100000
+            && !descriptor.is_namespace_fd()
+            && descriptor.pipe_id().is_none()
+        {
             let mut rights = cap::CapRights::empty();
             let access_mode = open_flags & 0x3;
             if access_mode == 0 || access_mode == 2 {
@@ -3067,8 +3085,22 @@ where
     })?;
     let (fd, grant, pty_ep) = {
         let mut proc = process.lock();
+        let existing_pipe_cap = if descriptor.pipe_id().is_some() {
+            descriptor.cap_id()
+        } else {
+            None
+        };
+        if let Some(cid) = existing_pipe_cap {
+            if proc.capability_lookup(cid).is_err() {
+                drop(prepared_cap);
+                return Err(SyscallError::EBADF);
+            }
+        }
         let pty_ep = descriptor.pty_endpoint();
         let fd = commit_fd(&mut proc, descriptor);
+        if let Some(cid) = existing_pipe_cap {
+            proc.capability_increment_refcount(cid);
+        }
         let grant = prepared_cap.map(|(reservation, entry)| reservation.install(entry));
         (fd, grant, pty_ep)
     };

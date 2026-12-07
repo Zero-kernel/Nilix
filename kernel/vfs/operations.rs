@@ -2681,8 +2681,14 @@ impl Vfs {
         flags: OpenFlags,
         resolve: ResolveFlags,
     ) -> Result<(), FsError> {
-        if !flags.is_nofollow() && inode.as_any().is::<crate::devfs::DevFdEntryInode>() {
-            if resolve.no_magiclinks() || resolve.no_symlinks() {
+        if inode.as_any().is::<crate::devfs::DevFdEntryInode>() {
+            // Only `O_PATH | O_NOFOLLOW` opens the fd alias inode itself without
+            // traversing to the target; ordinary `O_NOFOLLOW` or restricted
+            // `openat2` resolution flags must fail closed.
+            if flags.is_path() && flags.is_nofollow() {
+                return Ok(());
+            }
+            if flags.is_nofollow() || resolve.no_magiclinks() || resolve.no_symlinks() {
                 return Err(FsError::SymlinkLoop);
             }
             if resolve.beneath() || resolve.in_root() || resolve.no_xdev() {

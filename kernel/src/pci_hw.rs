@@ -1353,6 +1353,9 @@ struct XhciRuntime {
     op_va: u64,
     rt_va: u64,
     db_va: u64,
+    dcbaa_va: *mut u64,
+    ctx_size: usize,
+    enabled_slots: u8,
     max_ports: u8,
     cmd_ring: drivers::usb_xhci::XhciRing,
     cmd_ring_va: *mut drivers::usb_xhci::XhciTrb,
@@ -1369,6 +1372,9 @@ unsafe impl Send for XhciRuntime {}
 
 static XHCI_RUNTIME: Mutex<Option<XhciRuntime>> = Mutex::new(None);
 static XHCI_POLL_DIVIDER: AtomicU32 = AtomicU32::new(0);
+/// Bitmask of root-hub ports (`bit p => port p + 1`) that experienced a runtime
+/// hotplug status change and need process-context teardown/re-enumeration.
+static XHCI_PORT_CHANGE_MASK: AtomicU32 = AtomicU32::new(0);
 
 /// Translate USB HID Usage Page 0x07 keyboard usage code into PS/2 Set 1 make code
 /// so USB HID keyboards seamlessly feed `/dev/input/event0`.
@@ -1798,9 +1804,52 @@ impl XhciRuntime {
             report_va: ep1_ring_va_u8.add(2048),
             report_len: mps,
         };
+        if self.hid_endpoints.try_reserve(1).is_err() {
+            return false;
+        }
         hid_ep.arm_interrupt_in(self.db_va);
         self.hid_endpoints.push(hid_ep);
         true
+    }
+
+    /// Reset a connected root-hub port (`port_1based`), allocate an xHCI device
+    /// slot, and configure its HID Interrupt-IN endpoint if it is a boot HID device.
+    unsafe fn enumerate_connected_port(&mut self, port_1based: u8) -> (bool, bool) {
+        let port = (port_1based - 1) as u64;
+        let portsc_ptr = (self.op_va + 0x400 + port * 0x10) as *mut u32;
+        let portsc = ptr::read_volatile(portsc_ptr);
+        if (portsc & 0x01) == 0 {
+            return (false, false);
+        }
+        // Reset connected port (PR = bit 4) while preserving PP (bit 9).
+        ptr::write_volatile(portsc_ptr, (portsc & 0x0000_0200) | (1 << 4));
+        for _ in 0..50_000 {
+            if (ptr::read_volatile(portsc_ptr) & (1 << 4)) == 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        let post_portsc = ptr::read_volatile(portsc_ptr);
+        // Clear W1C port-reset/connect change bits while preserving PP (bit 9).
+        if (post_portsc & 0x00FE_0000) != 0 {
+            ptr::write_volatile(
+                portsc_ptr,
+                (post_portsc & 0x0000_0200) | (post_portsc & 0x00FE_0000),
+            );
+        }
+        if (post_portsc & 0x01) == 0 {
+            return (false, false);
+        }
+        let speed = (post_portsc >> 10) & 0xF;
+        self.enqueue_cmd_and_ring(0, 0, drivers::usb_xhci::TRB_TYPE_ENABLE_SLOT_CMD, 0);
+        if let Some((cc, slot_id)) = self.wait_cmd_completion() {
+            if cc == 1 && slot_id > 0 && slot_id <= self.enabled_slots {
+                let configured =
+                    self.setup_hid_slot(self.dcbaa_va, slot_id, port_1based, speed, self.ctx_size);
+                return (true, configured);
+            }
+        }
+        (false, false)
     }
 
     /// Retire all active HID endpoints on disconnected root-hub `port_1based` and
@@ -1844,6 +1893,17 @@ impl XhciRuntime {
                     }
                     if (portsc & 0x01) == 0 {
                         self.retire_disconnected_port(port_1based);
+                    } else if (portsc & (1 << 17)) != 0
+                        || !self
+                            .hid_endpoints
+                            .iter()
+                            .any(|e| e.port_1based == port_1based)
+                    {
+                        // Schedule process-context hotplug teardown & re-enumeration for
+                        // newly connected/reconnected devices without allocating in IRQ.
+                        XHCI_PORT_CHANGE_MASK
+                            .fetch_or(1u32 << (port_1based - 1), Ordering::Release);
+                        kernel_core::request_soft_progress_from_irq();
                     }
                 }
                 continue;
@@ -2029,11 +2089,15 @@ pub fn init_xhci_hw(iommu_required: bool) -> Option<XhciRuntimeSummary> {
             core::hint::spin_loop();
         }
 
+        let dcbaa_va = dcbaa_va_u8 as *mut u64;
         let cmd_ring = drivers::usb_xhci::XhciRing::new(64, cmd_phys)?;
         let mut rt = XhciRuntime {
             op_va,
             rt_va,
             db_va,
+            dcbaa_va,
+            ctx_size,
+            enabled_slots,
             max_ports,
             cmd_ring,
             cmd_ring_va: cmd_va_u8 as *mut drivers::usb_xhci::XhciTrb,
@@ -2049,32 +2113,18 @@ pub fn init_xhci_hw(iommu_required: bool) -> Option<XhciRuntimeSummary> {
         let mut connected_ports = 0u8;
         let mut slots_enabled = 0u8;
         let mut hid_endpoints_configured = 0u8;
-        let dcbaa_va = dcbaa_va_u8 as *mut u64;
         for port in 0..(max_ports.min(32) as u64) {
             let portsc_ptr = (op_va + 0x400 + port * 0x10) as *mut u32;
             let portsc = ptr::read_volatile(portsc_ptr);
             if (portsc & 0x01) != 0 {
                 // CCS (Current Connect Status) == 1
                 connected_ports = connected_ports.saturating_add(1);
-                // Reset connected port (PR = bit 4) while preserving PP (bit 9)
-                ptr::write_volatile(portsc_ptr, (portsc & 0x0000_0200) | (1 << 4));
-                for _ in 0..50_000 {
-                    if (ptr::read_volatile(portsc_ptr) & (1 << 4)) == 0 {
-                        break;
-                    }
-                    core::hint::spin_loop();
+                let (slot_ok, hid_ok) = rt.enumerate_connected_port((port + 1) as u8);
+                if slot_ok {
+                    slots_enabled = slots_enabled.saturating_add(1);
                 }
-                let post_portsc = ptr::read_volatile(portsc_ptr);
-                let speed = (post_portsc >> 10) & 0xF;
-                // Issue Enable Slot Command on Command Ring
-                rt.enqueue_cmd_and_ring(0, 0, drivers::usb_xhci::TRB_TYPE_ENABLE_SLOT_CMD, 0);
-                if let Some((cc, slot_id)) = rt.wait_cmd_completion() {
-                    if cc == 1 && slot_id > 0 && slot_id <= enabled_slots {
-                        slots_enabled = slots_enabled.saturating_add(1);
-                        if rt.setup_hid_slot(dcbaa_va, slot_id, (port + 1) as u8, speed, ctx_size) {
-                            hid_endpoints_configured = hid_endpoints_configured.saturating_add(1);
-                        }
-                    }
+                if hid_ok {
+                    hid_endpoints_configured = hid_endpoints_configured.saturating_add(1);
                 }
             }
         }
@@ -2084,6 +2134,8 @@ pub fn init_xhci_hw(iommu_required: bool) -> Option<XhciRuntimeSummary> {
         if init_count > 0 {
             rt.process_transfer_events(&init_evs[..init_count]);
         }
+        // Clear boot-time PSC bits already handled by the synchronous boot scan.
+        XHCI_PORT_CHANGE_MASK.store(0, Ordering::Release);
         bm_guard.disarm();
         *XHCI_RUNTIME.lock() = Some(rt);
 
@@ -2095,6 +2147,34 @@ pub fn init_xhci_hw(iommu_required: bool) -> Option<XhciRuntimeSummary> {
             slots_enabled,
             hid_endpoints_configured,
         })
+    }
+}
+
+/// Process-context xHCI root-hub hotplug handler: retires stale endpoints and
+/// re-enumerates reconnected USB HID devices safely outside IRQ context.
+pub fn poll_xhci_hotplug_deferred() {
+    let mask = XHCI_PORT_CHANGE_MASK.swap(0, Ordering::AcqRel);
+    if mask == 0 {
+        return;
+    }
+    let Some(mut guard) = XHCI_RUNTIME.try_lock() else {
+        XHCI_PORT_CHANGE_MASK.fetch_or(mask, Ordering::Release);
+        kernel_core::request_soft_progress_from_irq();
+        return;
+    };
+    let Some(rt) = guard.as_mut() else {
+        return;
+    };
+    let max_p = rt.max_ports.min(32);
+    for port in 0..max_p {
+        if (mask & (1u32 << port)) == 0 {
+            continue;
+        }
+        let port_1based = port + 1;
+        rt.retire_disconnected_port(port_1based);
+        unsafe {
+            let _ = rt.enumerate_connected_port(port_1based);
+        }
     }
 }
 
@@ -2879,6 +2959,14 @@ pub fn signal_virtio_vsock_rx_irq_tick() {
         kernel_core::request_soft_progress_from_irq();
         kernel_core::request_resched_from_irq();
     }
+}
+
+/// Combined process-context deferred hardware callback (registered in a single
+/// soft-progress slot): services xHCI USB hotplug re-enumeration AND VirtIO-vsock
+/// event/RX queues + connect timeouts.
+pub fn poll_pci_hw_deferred() {
+    poll_xhci_hotplug_deferred();
+    poll_virtio_vsock_rx_deferred();
 }
 
 /// Drain completed VirtIO-vsock PCI RX packets strictly in safe process context
