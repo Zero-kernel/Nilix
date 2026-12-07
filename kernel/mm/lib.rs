@@ -33,10 +33,13 @@ pub mod firmware;
 pub mod heap_admission;
 /// Single registry of kernel-heap hard floors / transient peaks / headroom.
 pub mod heap_budget;
+pub mod hugetlb;
 pub mod memory;
+pub mod numa;
 pub mod oom_killer;
 pub mod page_cache;
 pub mod page_table;
+pub mod reclaim;
 /// buddy-backed slab + large-page kernel heap allocator.
 pub mod slab;
 pub mod tlb_shootdown;

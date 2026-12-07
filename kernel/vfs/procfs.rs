@@ -335,6 +335,17 @@ impl FileSystem for ProcFs {
                 attached: true,
             }));
         }
+        if inode.as_any().is::<ProcSysVmDirInode>() {
+            let parent: Arc<dyn Inode> = try_new_procfs_arc(|charge| ProcSysDirInode {
+                fs_id: self.fs_id,
+                _heap_charge: Some(charge),
+            })?;
+            return Ok(Some(crate::traits::DirectoryParent {
+                inode: parent,
+                name: crate::types::try_dirent_name("vm")?,
+                attached: true,
+            }));
+        }
         Err(FsError::NotDir)
     }
     fn fs_id(&self) -> u64 {
@@ -416,6 +427,9 @@ impl FileSystem for ProcFs {
         if let Some(binfmt_dir) = parent.as_any().downcast_ref::<ProcBinfmtMiscDirInode>() {
             return binfmt_dir.lookup_child(name);
         }
+        if let Some(vm_dir) = parent.as_any().downcast_ref::<ProcSysVmDirInode>() {
+            return vm_dir.lookup_child(name);
+        }
 
         Err(FsError::NotFound)
     }
@@ -470,6 +484,10 @@ impl ProcRootInode {
                 })?)
             }
             "meminfo" => Ok(try_new_procfs_arc(|charge| ProcMeminfoInode {
+                fs_id: self.fs_id,
+                _heap_charge: Some(charge),
+            })?),
+            "vmstat" => Ok(try_new_procfs_arc(|charge| ProcVmstatInode {
                 fs_id: self.fs_id,
                 _heap_charge: Some(charge),
             })?),
@@ -3797,6 +3815,10 @@ impl ProcSysDirInode {
                 fs_id: self.fs_id,
                 _heap_charge: Some(charge),
             })?),
+            "vm" => Ok(try_new_procfs_arc(|charge| ProcSysVmDirInode {
+                fs_id: self.fs_id,
+                _heap_charge: Some(charge),
+            })?),
             _ => Err(FsError::NotFound),
         }
     }
@@ -3860,6 +3882,14 @@ impl Inode for ProcSysDirInode {
                 DirEntry {
                     name: crate::types::try_dirent_name("fs")?,
                     ino: 16,
+                    file_type: FileType::Directory,
+                },
+            ))),
+            2 => Ok(Some((
+                3,
+                DirEntry {
+                    name: crate::types::try_dirent_name("vm")?,
+                    ino: 27,
                     file_type: FileType::Directory,
                 },
             ))),
@@ -4784,6 +4814,296 @@ impl Inode for ProcSchedSysctlInode {
                 kernel_core::sched_policy::set_sysctl_uclamp_max(v)
                     .map_err(|_| FsError::Invalid)?;
             }
+        }
+        Ok(data.len())
+    }
+
+    fn truncate(&self, _length: u64) -> Result<(), FsError> {
+        Ok(())
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// `/proc/vmstat` inode (inode 26): Active/Inactive LRU, kswapd reclaim & compaction counters.
+struct ProcVmstatInode {
+    fs_id: u64,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl Inode for ProcVmstatInode {
+    fn ino(&self) -> u64 {
+        26
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: 26,
+            mode: FileMode::regular(0o444),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() {
+            return Err(FsError::PermDenied);
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let vm = mm::reclaim::vmstat_snapshot();
+        let content = try_format_content(format_args!(
+            "nr_active_anon {}\n\
+             nr_inactive_anon {}\n\
+             nr_active_file {}\n\
+             nr_inactive_file {}\n\
+             pgscan_kswapd {}\n\
+             pgsteal_kswapd {}\n\
+             pgscan_direct {}\n\
+             pgsteal_direct {}\n\
+             compact_success {}\n\
+             compact_fail {}\n\
+             compact_migrate_scanned {}\n\
+             compact_free_scanned {}\n",
+            vm.nr_active_anon,
+            vm.nr_inactive_anon,
+            vm.nr_active_file,
+            vm.nr_inactive_file,
+            vm.pgscan_kswapd,
+            vm.pgsteal_kswapd,
+            vm.pgscan_direct,
+            vm.pgsteal_direct,
+            vm.compact_success,
+            vm.compact_fail,
+            vm.compact_migrate_scanned,
+            vm.compact_free_scanned,
+        ))?;
+        let bytes = content.as_bytes();
+        let off = offset as usize;
+        if off >= bytes.len() {
+            return Ok(0);
+        }
+        let avail = &bytes[off..];
+        let n = avail.len().min(buf.len());
+        buf[..n].copy_from_slice(&avail[..n]);
+        Ok(n)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// `/proc/sys/vm` directory inode (inode 27).
+struct ProcSysVmDirInode {
+    fs_id: u64,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl ProcSysVmDirInode {
+    fn lookup_child(&self, name: &str) -> Result<Arc<dyn Inode>, FsError> {
+        match name {
+            "nr_hugepages" => Ok(try_new_procfs_arc(|charge| ProcVmHugepagesInode {
+                fs_id: self.fs_id,
+                overcommit: false,
+                _heap_charge: Some(charge),
+            })?),
+            "nr_overcommit_hugepages" => Ok(try_new_procfs_arc(|charge| ProcVmHugepagesInode {
+                fs_id: self.fs_id,
+                overcommit: true,
+                _heap_charge: Some(charge),
+            })?),
+            _ => Err(FsError::NotFound),
+        }
+    }
+}
+
+impl Inode for ProcSysVmDirInode {
+    fn ino(&self) -> u64 {
+        27
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: 27,
+            mode: FileMode::directory(0o555),
+            nlink: 2,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() {
+            return Err(FsError::IsDir);
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+
+    fn is_dir(&self) -> bool {
+        true
+    }
+
+    fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
+        match offset {
+            0 => Ok(Some((
+                1,
+                DirEntry {
+                    name: crate::types::try_dirent_name("nr_hugepages")?,
+                    ino: 28,
+                    file_type: FileType::Regular,
+                },
+            ))),
+            1 => Ok(Some((
+                2,
+                DirEntry {
+                    name: crate::types::try_dirent_name("nr_overcommit_hugepages")?,
+                    ino: 29,
+                    file_type: FileType::Regular,
+                },
+            ))),
+            _ => Ok(None),
+        }
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// `/proc/sys/vm/nr_hugepages` (ino 28) & `nr_overcommit_hugepages` (ino 29).
+struct ProcVmHugepagesInode {
+    fs_id: u64,
+    overcommit: bool,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl Inode for ProcVmHugepagesInode {
+    fn ino(&self) -> u64 {
+        if self.overcommit {
+            29
+        } else {
+            28
+        }
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino(),
+            mode: FileMode::regular(0o644),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() && !current_is_root_sysctl_writer() {
+            return Err(FsError::PermDenied);
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let stats = mm::hugetlb::pool_stats(mm::hugetlb::HugePageSize::Size2M);
+        let val = if self.overcommit {
+            stats.max_overcommit
+        } else {
+            stats.total
+        };
+        let mut text = String::new();
+        text.try_reserve(24).map_err(|_| FsError::NoMem)?;
+        let _ = core::fmt::write(&mut text, format_args!("{}\n", val));
+        let bytes = text.as_bytes();
+        let off = offset as usize;
+        if off >= bytes.len() {
+            return Ok(0);
+        }
+        let avail = &bytes[off..];
+        let n = avail.len().min(buf.len());
+        buf[..n].copy_from_slice(&avail[..n]);
+        Ok(n)
+    }
+
+    fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        let s = core::str::from_utf8(data)
+            .map_err(|_| FsError::Invalid)?
+            .trim();
+        let val: usize = s.parse().map_err(|_| FsError::Invalid)?;
+        if self.overcommit {
+            mm::hugetlb::set_overcommit_hugepages(mm::hugetlb::HugePageSize::Size2M, val)
+                .map_err(|_| FsError::Invalid)?;
+        } else {
+            let _ = mm::hugetlb::set_nr_hugepages(mm::hugetlb::HugePageSize::Size2M, val)
+                .map_err(|_| FsError::Invalid)?;
         }
         Ok(data.len())
     }
@@ -6695,6 +7015,7 @@ fn generate_meminfo() -> Result<AdmittedString, FsError> {
     let available_kb = free_kb + cached_kb;
     let (swap_total_kb, swap_used_kb) = kernel_core::swap::swap_stats_kb();
     let swap_free_kb = swap_total_kb.saturating_sub(swap_used_kb);
+    let hp = mm::hugetlb::pool_stats(mm::hugetlb::HugePageSize::Size2M);
 
     try_format_content(format_args!(
         "MemTotal:       {:8} kB\n\
@@ -6707,7 +7028,12 @@ fn generate_meminfo() -> Result<AdmittedString, FsError> {
          Active:         {:8} kB\n\
          Inactive:       {:8} kB\n\
          Dirty:          {:8} kB\n\
-         KernelHeap:     {:8} kB\n",
+         KernelHeap:     {:8} kB\n\
+         HugePages_Total: {:7}\n\
+         HugePages_Free:  {:7}\n\
+         HugePages_Rsvd:  {:7}\n\
+         HugePages_Surp:  {:7}\n\
+         Hugepagesize:       2048 kB\n",
         total_kb,
         free_kb,
         available_kb,
@@ -6719,6 +7045,10 @@ fn generate_meminfo() -> Result<AdmittedString, FsError> {
         cached_kb,  // Inactive = cached pages
         buffers_kb, // Dirty = dirty pages in cache
         mem_stats.heap_used_bytes / 1024,
+        hp.total,
+        hp.free,
+        hp.reserved,
+        hp.surplus,
     ))
 }
 

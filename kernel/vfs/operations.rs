@@ -1748,6 +1748,12 @@ impl Vfs {
                         .map_err(crate::manager::fs_error_to_syscall)?
                 }
             }
+            "hugetlbfs" => {
+                let page_size = crate::hugetlbfs::parse_hugetlbfs_pagesize(non_empty_data)
+                    .map_err(crate::manager::fs_error_to_syscall)?;
+                crate::hugetlbfs::HugeTlbFs::try_new(page_size)
+                    .map_err(crate::manager::fs_error_to_syscall)?
+            }
             "sysfs" => {
                 if let Some(opts) = non_empty_data {
                     for tok in opts.split(',').filter(|t| !t.is_empty()) {
@@ -9287,6 +9293,7 @@ impl Vfs {
                                     let magic: u64 = match fs_type {
                                         "ramfs" => 0x8584_58f6,
                                         "tmpfs" => 0x0102_1994,
+                                        "hugetlbfs" => 0x9584_58f6,
                                         "ext2" | "ext4" => 0xef53,
                                         "vfat" | "fat32" | "msdos" => 0x4d44,
                                         "fuse" | "fuseblk" => 0x6573_5546,
@@ -9480,6 +9487,7 @@ impl Vfs {
             let magic: u64 = match fs_type {
                 "ramfs" => 0x8584_58f6,
                 "tmpfs" => 0x0102_1994,
+                "hugetlbfs" => 0x9584_58f6,
                 "ext2" | "ext4" => 0xef53,
                 "vfat" | "fat32" | "msdos" => 0x4d44,
                 "fuse" | "fuseblk" => 0x6573_5546,
