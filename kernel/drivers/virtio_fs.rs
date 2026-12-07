@@ -9,6 +9,7 @@
 
 use alloc::format;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use spin::Mutex;
 
@@ -229,7 +230,42 @@ pub struct VirtioFsDeviceInfo {
     pub num_request_queues: u32,
 }
 
+/// Live VirtIO-FS hardware or host-bridge transport executing FUSE request frames.
+pub trait VirtioFsTransport: Send + Sync {
+    /// Mount tag advertised by this VirtIO-FS device (up to 36 UTF-8 bytes).
+    fn tag(&self) -> &str;
+    /// Number of configured FUSE request virtqueues.
+    fn num_request_queues(&self) -> u32 {
+        1
+    }
+    /// Submit one serialized FUSE request (`FuseInHeader || body`) and return the
+    /// complete serialized FUSE response (`FuseOutHeader || body`).
+    fn submit_fuse_request(&self, req_frame: &[u8]) -> Result<Vec<u8>, ()>;
+}
+
 static VIRTIO_FS_DEVICES: Mutex<Vec<VirtioFsDeviceInfo>> = Mutex::new(Vec::new());
+static VIRTIO_FS_TRANSPORTS: Mutex<Vec<Arc<dyn VirtioFsTransport>>> = Mutex::new(Vec::new());
+
+/// Register a live VirtIO-FS transport keyed by its mount `tag()`.
+pub fn register_virtio_fs_transport(transport: Arc<dyn VirtioFsTransport>) {
+    let mut guard = VIRTIO_FS_TRANSPORTS.lock();
+    guard.retain(|existing| existing.tag() != transport.tag());
+    guard.push(transport);
+}
+
+/// Unregister a previously registered VirtIO-FS transport by `tag`.
+pub fn unregister_virtio_fs_transport(tag: &str) {
+    VIRTIO_FS_TRANSPORTS.lock().retain(|t| t.tag() != tag);
+}
+
+/// Resolve a live VirtIO-FS transport for `tag`, or `None` if no device backs that tag.
+pub fn lookup_virtio_fs_transport(tag: &str) -> Option<Arc<dyn VirtioFsTransport>> {
+    VIRTIO_FS_TRANSPORTS
+        .lock()
+        .iter()
+        .find(|t| t.tag() == tag)
+        .cloned()
+}
 
 static VIRTIO_FS_DRIVER_IDS: [crate::bus::DriverIdTable; 1] = [crate::bus::DriverIdTable {
     bus: crate::bus::BusType::Pci,

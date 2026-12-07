@@ -429,15 +429,12 @@ impl DrmKmsDevice {
     /// `fb_id` from `add_fb` or a raw dumb `handle`) and return the encoded VirtIO-GPU
     /// `SET_SCANOUT` and `RESOURCE_FLUSH` commands. Also blits to GOP framebuffer if active.
     pub fn page_flip(&mut self, fb_or_handle: u32) -> Result<([u8; 48], [u8; 48]), ()> {
-        let (handle, fb_id) = if let Some(fb) = self
-            .framebuffers
-            .iter()
-            .find(|f| f.fb_id == fb_or_handle)
-        {
-            (fb.handle, fb.fb_id)
-        } else {
-            (fb_or_handle, 0)
-        };
+        let (handle, fb_id) =
+            if let Some(fb) = self.framebuffers.iter().find(|f| f.fb_id == fb_or_handle) {
+                (fb.handle, fb.fb_id)
+            } else {
+                (fb_or_handle, 0)
+            };
         let slot = self
             .buffers
             .iter()
@@ -498,6 +495,22 @@ impl DrmKmsDevice {
             self.modes.insert(0, mode);
         }
         self.active_mode = mode;
+    }
+
+    /// Return the `(mmap_offset, byte_size)` range of the dumb buffer backing `fb_or_handle`
+    /// (accepts either a registered `fb_id` or raw dumb `handle`).
+    pub fn dumb_mmap_range(&self, fb_or_handle: u32) -> Option<(u64, u64)> {
+        let handle = self
+            .framebuffers
+            .iter()
+            .find(|f| f.fb_id == fb_or_handle)
+            .map(|f| f.handle)
+            .unwrap_or(fb_or_handle);
+        let slot = self.buffers.iter().find(|b| b.meta.handle == handle)?;
+        Some((
+            (slot.meta.handle as u64).saturating_mul(DRM_DUMB_MMAP_STRIDE),
+            slot.meta.size,
+        ))
     }
 
     /// Total virtual mmap aperture size exposed by `/dev/dri/card0`.

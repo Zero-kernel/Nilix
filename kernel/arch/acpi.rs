@@ -379,7 +379,10 @@ pub fn init() -> Option<AcpiPowerInfo> {
     // Enable ACPI Power Button event latch (PM1a_EN bit 8 = PWRBTN_EN) when PM1a_EVT is available.
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     if let Some(evt) = stored.pm1a_evt {
-        if evt.space_id == GAS_SPACE_SYSTEM_IO && evt.address != 0 && evt.address <= (u16::MAX as u64) - 2 {
+        if evt.space_id == GAS_SPACE_SYSTEM_IO
+            && evt.address != 0
+            && evt.address <= (u16::MAX as u64) - 2
+        {
             use x86_64::instructions::port::Port;
             unsafe {
                 // Clear any stale PWRBTN_STS and enable PWRBTN_EN in PM1a_EN (evt + 2).

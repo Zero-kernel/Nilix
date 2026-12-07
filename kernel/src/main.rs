@@ -1329,11 +1329,52 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
             (c.shadow_stack, c.ibt, c.cr4_cet_enabled)
         },
     });
-    // Wire hardware watchdog timer tick (1 ms per 1 kHz tick) and xHCI event poll.
-    let _ = kernel_core::register_timer_callback(|| {
-        let _ = drivers::bus::watchdog_timer_tick_ms(1);
+    // Wire hardware watchdog timer tick (driven by real wall-clock elapsed ms,
+    // triggering hardware reset on expiry) and xHCI event polling.
+    static WATCHDOG_LAST_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    static WATCHDOG_REBOOTING: core::sync::atomic::AtomicBool =
+        core::sync::atomic::AtomicBool::new(false);
+    kernel_core::register_timer_callback(|| {
+        let now_ms = kernel_core::time::current_timestamp_ms();
+        let mut prev_ms = WATCHDOG_LAST_MS.load(core::sync::atomic::Ordering::Relaxed);
+        let delta_ms = loop {
+            if prev_ms == 0 {
+                match WATCHDOG_LAST_MS.compare_exchange_weak(
+                    0,
+                    now_ms,
+                    core::sync::atomic::Ordering::AcqRel,
+                    core::sync::atomic::Ordering::Relaxed,
+                ) {
+                    Ok(_) => break 0u32,
+                    Err(actual) => {
+                        prev_ms = actual;
+                        continue;
+                    }
+                }
+            }
+            if now_ms <= prev_ms {
+                break 0u32;
+            }
+            match WATCHDOG_LAST_MS.compare_exchange_weak(
+                prev_ms,
+                now_ms,
+                core::sync::atomic::Ordering::AcqRel,
+                core::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => break (now_ms - prev_ms).min(u32::MAX as u64) as u32,
+                Err(actual) => prev_ms = actual,
+            }
+        };
+        if delta_ms > 0
+            && drivers::bus::watchdog_timer_tick_ms(delta_ms)
+            && !WATCHDOG_REBOOTING.swap(true, core::sync::atomic::Ordering::AcqRel)
+        {
+            klog_force!("Watchdog timer expired; resetting system");
+            arch::reboot();
+        }
         pci_hw::poll_xhci_events_tick();
-    });
+    })
+    .expect("Failed to register watchdog and xHCI timer callback");
     kernel_core::syscall::register_power_control_hooks(kernel_core::syscall::PowerControlHooks {
         reboot: arch::reboot,
         power_off: arch::shutdown,
@@ -1343,6 +1384,9 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     unsafe {
         block::run_mmio_access_self_test();
     }
+    let boot_opts = parse_boot_cmdline_options(boot_info);
+    let preferred_root = boot_opts.root_dev.as_deref();
+
     // Probe virtio-blk and NVMe sequentially so each device commits or rolls
     // back its MMIO VA reservation before the next probe acquires HIGH_MMIO_OFFSET.
     let mut mnt_mounted = false;
@@ -1424,11 +1468,16 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                     }
                 }
 
-                // Phase C: Try to mount the first ext2-formatted partition (if partitioned)
-                // or raw whole block device on /mnt.
+                // Phase C: Mount the requested `root=<dev>` (if specified on cmdline)
+                // or otherwise the first ext2-formatted partition / whole block device on /mnt.
                 if !*mnt_mounted {
                     let mut mounted_part = false;
                     for (part_name, part_dev) in &discovered_parts {
+                        if let Some(target_root) = preferred_root {
+                            if part_name.as_str() != target_root {
+                                continue;
+                            }
+                        }
                         if let Ok(fs) = vfs::Ext2Fs::mount(part_dev.clone()) {
                             if vfs::VFS
                                 .mount_in_namespace(&kernel_core::ROOT_MNT_NAMESPACE, "/mnt", fs)
@@ -1441,7 +1490,11 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                             }
                         }
                     }
-                    if !mounted_part && discovered_parts.is_empty() {
+                    let whole_allowed = match preferred_root {
+                        Some(target_root) => name == target_root,
+                        None => discovered_parts.is_empty(),
+                    };
+                    if !mounted_part && whole_allowed {
                         match vfs::Ext2Fs::mount(device) {
                             Ok(fs) => match vfs::VFS.mount_in_namespace(
                                 &kernel_core::ROOT_MNT_NAMESPACE,
@@ -1499,13 +1552,10 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         publish_block_device(probed, &mut mnt_mounted);
     }
 
-    let boot_opts = parse_boot_cmdline_options(boot_info);
-    let preferred_root = boot_opts.root_dev.as_deref();
-
     // Initialize graphics DRM/KMS & VirtIO-GPU subsystem (`/dev/fb0`, `/dev/dri/card0`).
     let drm_report = drivers::drm_virtio_gpu::init_drm_subsystem();
     if let Some((b, d, f)) = drm_report.pci_bdf {
-        if let Some((hw_w, hw_h)) = pci_hw::init_virtio_gpu_hw((b, d, f)) {
+        if let Some((hw_w, hw_h)) = pci_hw::init_virtio_gpu_hw((b, d, f), iommu_required) {
             klog_always!(
                 "      ✓ DRM/VirtIO-GPU 2D controlq DMA active @ {:02x}:{:02x}.{} ({}x{}, /dev/dri/card0)",
                 b,
@@ -1535,13 +1585,14 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     // Initialize PS/2 mouse (IRQ12 -> /dev/input/event1 & /dev/input/mice) and USB xHCI.
     drivers::keyboard::init_ps2_mouse();
     let xhci_count = drivers::usb_xhci::init_xhci_subsystem();
-    if let Some(xs) = pci_hw::init_xhci_hw() {
+    if let Some(xs) = pci_hw::init_xhci_hw(iommu_required) {
         klog_always!(
-            "      ✓ Input/USB ready: PS/2 mouse + xHCI v{:#x} ({} ports, {} connected, {} slot(s))",
+            "      ✓ Input/USB ready: PS/2 mouse + xHCI v{:#x} ({} ports, {} connected, {} slot(s), {} HID ep(s))",
             xs.hci_version,
             xs.max_ports,
             xs.connected_ports,
-            xs.slots_enabled
+            xs.slots_enabled,
+            xs.hid_endpoints_configured
         );
     } else {
         klog_always!(
@@ -1552,7 +1603,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
 
     // Initialize kernel audio subsystem (VirtIO-sound / Intel AC97 / HDA -> /dev/dsp & /dev/snd/*).
     let audio_backend = drivers::audio::init_audio_subsystem();
-    let ac97_dma_active = pci_hw::init_ac97_dma_hw();
+    let ac97_dma_active = pci_hw::init_ac97_dma_hw(iommu_required);
     klog_always!(
         "      ✓ Audio ready: {} (dma={}, /dev/dsp, /dev/snd/controlC0, /dev/snd/pcmC0D0p)",
         audio_backend.driver_name(),

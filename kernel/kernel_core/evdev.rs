@@ -831,7 +831,11 @@ pub fn push_mouse_packet_irq(buttons: u8, dx: i8, dy: i8, wheel: i8) {
     let tv_usec = ((now_ns % 1_000_000_000) / 1_000) as i64;
     let prev = MOUSE_PREV_BUTTONS.swap(buttons as u32, Ordering::AcqRel) as u8;
     let mut emitted = false;
-    for (bit, code) in [(0x01u8, BTN_LEFT), (0x02u8, BTN_RIGHT), (0x04u8, BTN_MIDDLE)] {
+    for (bit, code) in [
+        (0x01u8, BTN_LEFT),
+        (0x02u8, BTN_RIGHT),
+        (0x04u8, BTN_MIDDLE),
+    ] {
         let was = (prev & bit) != 0;
         let now = (buttons & bit) != 0;
         if was != now {
@@ -983,8 +987,11 @@ pub fn handle_mouse_evdev_ioctl(cmd: u64, arg: u64) -> Result<usize, SyscallErro
     }
     match (dir, nr) {
         (2, 0x01) if size == 4 => {
-            crate::usercopy::copy_to_user_safe(arg as *mut u8, &EVDEV_PROTOCOL_VERSION.to_le_bytes())
-                .map_err(|_| SyscallError::EFAULT)?;
+            crate::usercopy::copy_to_user_safe(
+                arg as *mut u8,
+                &EVDEV_PROTOCOL_VERSION.to_le_bytes(),
+            )
+            .map_err(|_| SyscallError::EFAULT)?;
             Ok(0)
         }
         (2, 0x02) if size == 8 => {

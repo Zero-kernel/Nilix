@@ -398,10 +398,15 @@ impl SysFsInode {
                         let _ = writeln!(out, "{}", kb);
                     }
                     BlockAttr::Scheduler => {
-                        let _ = write!(out, "{}", block::get_device_scheduler_sysfs(dev_name.as_str()));
+                        let _ = write!(
+                            out,
+                            "{}",
+                            block::get_device_scheduler_sysfs(dev_name.as_str())
+                        );
                     }
                     BlockAttr::NrRequests => {
-                        let _ = writeln!(out, "{}", block::get_device_nr_requests(dev_name.as_str()));
+                        let _ =
+                            writeln!(out, "{}", block::get_device_nr_requests(dev_name.as_str()));
                     }
                 }
                 Ok(())
@@ -515,13 +520,10 @@ impl SysFsInode {
                 Ok(())
             }
             SysFsKind::PowerAttrFile(PowerAttr::State) => {
-                let s3 = kernel_core::platform_sysfs_hooks()
-                    .is_some_and(|h| (h.s3_supported)());
-                if s3 {
-                    let _ = writeln!(out, "freeze mem");
-                } else {
-                    let _ = writeln!(out, "freeze");
-                }
+                // System sleep/suspend transitions (task freezing, device suspend,
+                // and ACPI S3 resume) are not yet implemented; report no supported
+                // sleep states instead of advertising fake targets.
+                let _ = writeln!(out);
                 Ok(())
             }
             SysFsKind::CpuSubAttrFile { cpu_id, attr } => {
@@ -766,7 +768,11 @@ impl FileSystem for SysFs {
                 "security",
             ),
             SysFsKind::KernelSecurityImaDir => (
-                alloc_sysfs_inode(self.fs_id, INO_KERNEL_SECURITY, SysFsKind::KernelSecurityDir)?,
+                alloc_sysfs_inode(
+                    self.fs_id,
+                    INO_KERNEL_SECURITY,
+                    SysFsKind::KernelSecurityDir,
+                )?,
                 "ima",
             ),
             SysFsKind::BlockAttrFile { .. }
@@ -1301,7 +1307,11 @@ impl Inode for SysFsInode {
                 Err(FsError::NoMem) => return Err(FsError::NoMem),
                 Err(_) => 0,
             };
-            let perm = if self.is_writable_attr() { 0o644 } else { 0o444 };
+            let perm = if self.is_writable_attr() {
+                0o644
+            } else {
+                0o444
+            };
             (FileMode::regular(perm), sz, 1u32)
         };
         let now = TimeSpec::now();
@@ -1339,12 +1349,9 @@ impl Inode for SysFsInode {
     }
 
     fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
-        // Privileged kernel control attributes require host root / CAP_SYS_ADMIN
-        // (allow credential-less hosted unit tests where current_host_euid() is None).
-        if let Some(euid) = kernel_core::current_host_euid() {
-            if euid != 0 && !kernel_core::current_has_cap_rights(kernel_core::CapRights::ADMIN) {
-                return Err(FsError::PermDenied);
-            }
+        // Privileged kernel control attributes require positive host root / CAP_SYS_ADMIN.
+        if !crate::dev_ioctls::caller_is_dev_admin() {
+            return Err(FsError::PermDenied);
         }
         let text = core::str::from_utf8(data).map_err(|_| FsError::Invalid)?;
         match &self.kind {
@@ -1356,19 +1363,7 @@ impl Inode for SysFsInode {
                     .map_err(|_| FsError::Invalid)?;
                 Ok(data.len())
             }
-            SysFsKind::PowerAttrFile(PowerAttr::State) => match text.trim() {
-                "freeze" => Ok(data.len()),
-                "mem" => {
-                    let s3 =
-                        kernel_core::platform_sysfs_hooks().is_some_and(|h| (h.s3_supported)());
-                    if s3 {
-                        Ok(data.len())
-                    } else {
-                        Err(FsError::NotSupported)
-                    }
-                }
-                _ => Err(FsError::Invalid),
-            },
+            SysFsKind::PowerAttrFile(PowerAttr::State) => Err(FsError::NotSupported),
             SysFsKind::CpuSubAttrFile {
                 cpu_id,
                 attr: CpuSubAttr::Online,
@@ -1467,7 +1462,11 @@ impl Inode for SysFsInode {
                 if offset == 0 {
                     Ok(Some((
                         1,
-                        dir_entry("state", dynamic_ino(14, "power", "state"), FileType::Regular)?,
+                        dir_entry(
+                            "state",
+                            dynamic_ino(14, "power", "state"),
+                            FileType::Regular,
+                        )?,
                     )))
                 } else {
                     Ok(None)
@@ -1845,10 +1844,12 @@ mod tests {
             let _ = read_to_string(&devs);
         }
 
-        // /sys/power/state
+        // /sys/power/state (honestly reports no sleep transitions supported yet)
         let power_dir = fs.lookup(&root, "power").expect("power dir");
         let state = fs.lookup(&power_dir, "state").expect("power state");
-        assert!(read_to_string(&state).contains("freeze"));
+        assert_eq!(read_to_string(&state), "\n");
+        assert_eq!(state.write_at(0, b"freeze\n"), Err(FsError::NotSupported));
+        assert_eq!(state.write_at(0, b"mem\n"), Err(FsError::NotSupported));
 
         // /sys/devices/system/node/{online,possible,node0/{cpulist,distance,meminfo}}
         let dev_dir = fs.lookup(&root, "devices").expect("devices");
@@ -1862,10 +1863,14 @@ mod tests {
 
         // /sys/kernel/{audit_sink,cet_status,security/ima/*}
         let kernel_dir = fs.lookup(&root, "kernel").expect("kernel");
-        assert!(read_to_string(&fs.lookup(&kernel_dir, "audit_sink").expect("audit_sink"))
-            .contains("enabled="));
-        assert!(read_to_string(&fs.lookup(&kernel_dir, "cet_status").expect("cet_status"))
-            .contains("retpoline="));
+        assert!(
+            read_to_string(&fs.lookup(&kernel_dir, "audit_sink").expect("audit_sink"))
+                .contains("enabled=")
+        );
+        assert!(
+            read_to_string(&fs.lookup(&kernel_dir, "cet_status").expect("cet_status"))
+                .contains("retpoline=")
+        );
         let sec_dir = fs.lookup(&kernel_dir, "security").expect("security");
         let ima_dir = fs.lookup(&sec_dir, "ima").expect("ima");
         let ima_policy = fs.lookup(&ima_dir, "policy").expect("ima policy");

@@ -1032,7 +1032,9 @@ pub fn set_device_scheduler(name: &str, sched_str: &str) -> Result<BlockSchedule
         return Ok(kind);
     }
     let mut owned = String::new();
-    owned.try_reserve_exact(name.len()).map_err(|_| BlockError::NoMem)?;
+    owned
+        .try_reserve_exact(name.len())
+        .map_err(|_| BlockError::NoMem)?;
     owned.push_str(name);
     policies.push(DeviceQueuePolicy {
         name: owned,

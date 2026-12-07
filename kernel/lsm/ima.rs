@@ -617,8 +617,18 @@ pub fn ima_measure_and_appraise(
     data: &[u8],
     evm_check: Option<(EvmMetadata, [u8; 32])>,
 ) -> Result<[u8; 32], LsmError> {
-    let mode = ima_mode();
     let digest = sha256_digest(data);
+    ima_measure_and_appraise_digest(path_hash, digest, evm_check)
+}
+
+/// Extend PCR-10 and appraise a precomputed full-file SHA-256 `digest` against any
+/// registered reference digest and optional EVM metadata HMAC tag.
+pub fn ima_measure_and_appraise_digest(
+    path_hash: u64,
+    digest: [u8; 32],
+    evm_check: Option<(EvmMetadata, [u8; 32])>,
+) -> Result<[u8; 32], LsmError> {
+    let mode = ima_mode();
     if mode == ImaMode::Disabled {
         return Ok(digest);
     }

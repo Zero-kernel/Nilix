@@ -6677,6 +6677,10 @@ pub(super) fn reconcile_cow_mprotect_flags(
         requested.remove(PageTableFlags::WRITABLE);
         requested.insert(mm::page_table::PTE_UFFD_WP);
     }
+    // Preserve hardware device-memory cache attributes (e.g. /dev/fb0 MMIO VRAM)
+    // across mprotect permission changes so MMIO PTEs never become write-back RAM.
+    let mmio_cache_attrs = current & (PageTableFlags::WRITE_THROUGH | PageTableFlags::NO_CACHE);
+    requested.insert(mmio_cache_attrs);
     requested
 }
 

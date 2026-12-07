@@ -312,14 +312,7 @@ pub unsafe fn pci_config_write32(bus: u8, device: u8, function: u8, offset: u8, 
 }
 
 #[cfg(not(target_os = "none"))]
-pub unsafe fn pci_config_write32(
-    _bus: u8,
-    _device: u8,
-    _function: u8,
-    _offset: u8,
-    _value: u32,
-) {
-}
+pub unsafe fn pci_config_write32(_bus: u8, _device: u8, _function: u8, _offset: u8, _value: u32) {}
 
 /// Scan PCI bus 0..=7 for devices matching `predicate` (bounded to avoid slow probes).
 pub fn pci_scan_matching<F>(mut predicate: F) -> Vec<PciDeviceSummary>
@@ -632,11 +625,26 @@ pub fn set_rtc_alarm(dt: RtcDateTime) -> Result<(), ()> {
 /// Global hardware watchdog instance exposed via `/dev/watchdog`.
 pub static GLOBAL_HW_WATCHDOG: Mutex<HwWatchdog> = Mutex::new(HwWatchdog::new(60_000, false));
 
-/// Advance global watchdog countdown from the 1 kHz timer tick (non-blocking).
+static DEFERRED_WATCHDOG_MS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Advance global watchdog countdown by elapsed wall-clock milliseconds (non-blocking).
+/// Accumulates missed delta when the watchdog lock is momentarily contended so expiry
+/// is never silently lost.
 pub fn watchdog_timer_tick_ms(delta_ms: u32) -> bool {
     if let Some(mut wdt) = GLOBAL_HW_WATCHDOG.try_lock() {
-        wdt.tick(delta_ms)
+        let pending = DEFERRED_WATCHDOG_MS.swap(0, core::sync::atomic::Ordering::AcqRel);
+        let total = delta_ms.saturating_add(pending);
+        if total == 0 {
+            false
+        } else {
+            wdt.tick(total)
+        }
     } else {
+        let _ = DEFERRED_WATCHDOG_MS.fetch_update(
+            core::sync::atomic::Ordering::AcqRel,
+            core::sync::atomic::Ordering::Relaxed,
+            |cur| Some(cur.saturating_add(delta_ms)),
+        );
         false
     }
 }
@@ -644,7 +652,11 @@ pub fn watchdog_timer_tick_ms(delta_ms: u32) -> bool {
 /// Register built-in platform devices (RTC, watchdog, framebuffer) into `GLOBAL_BUS_REGISTRY`.
 pub fn register_platform_devices() {
     let mut reg = GLOBAL_BUS_REGISTRY.lock();
-    if reg.devices().iter().any(|d| d.devpath == "/devices/platform/rtc_cmos") {
+    if reg
+        .devices()
+        .iter()
+        .any(|d| d.devpath == "/devices/platform/rtc_cmos")
+    {
         return;
     }
     static RTC_IDS: [DriverIdTable; 1] = [DriverIdTable {

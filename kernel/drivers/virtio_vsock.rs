@@ -10,6 +10,7 @@
 
 use alloc::collections::VecDeque;
 use alloc::format;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use spin::Mutex;
 
@@ -311,6 +312,39 @@ pub fn init_vsock_subsystem() -> (bool, u64) {
         );
     }
     (st.pci_bdf.is_some(), st.local_cid)
+}
+
+/// Live VirtIO-vsock host transport hook (implemented when VirtIO-vsock PCI
+/// virtqueues are initialized and connected to the hypervisor/host).
+pub trait VsockHostTransport: Send + Sync {
+    /// Deliver an outgoing VirtIO-vsock control or data packet (`hdr || payload`)
+    /// to the host transport.
+    fn send_packet(&self, hdr: &VirtioVsockHdr, payload: &[u8]) -> Result<(), ()>;
+}
+
+static VSOCK_HOST_TRANSPORT: Mutex<Option<Arc<dyn VsockHostTransport>>> = Mutex::new(None);
+
+/// Register a live VirtIO-vsock host transport.
+pub fn register_host_transport(transport: Arc<dyn VsockHostTransport>) {
+    *VSOCK_HOST_TRANSPORT.lock() = Some(transport);
+}
+
+/// Return whether a live VirtIO-vsock host transport is active.
+pub fn has_live_host_transport() -> bool {
+    VSOCK_HOST_TRANSPORT.lock().is_some()
+}
+
+/// Snapshot the registered host transport, if any.
+pub fn host_transport() -> Option<Arc<dyn VsockHostTransport>> {
+    VSOCK_HOST_TRANSPORT.lock().clone()
+}
+
+/// Update the local VM Context ID (e.g. after reading `guest_cid` from VirtIO-vsock
+/// PCI device-specific configuration space).
+pub fn set_local_cid(cid: u64) {
+    if cid >= 3 {
+        GLOBAL_VSOCK_STATE.lock().local_cid = cid;
+    }
 }
 
 /// Return the local VM Context ID (`IOCTL_VM_SOCKETS_GET_LOCAL_CID`).

@@ -780,7 +780,7 @@ impl Vfs {
         self.mount_in_namespace(&ns, "/dev/pts", devpts.clone())
             .expect("boot: devpts mount failed");
         *self.devpts.write() = Some(devpts);
-        let shm_fs = RamFs::try_new_with_root_attrs(0o1777, 0, 0)
+        let shm_fs = RamFs::try_new_tmpfs_with_root_attrs(0o1777, 0, 0)
             .expect("boot: /dev/shm tmpfs allocation failed");
         self.mount_in_namespace(&ns, "/dev/shm", shm_fs)
             .expect("boot: /dev/shm mount failed");

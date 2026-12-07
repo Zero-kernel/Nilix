@@ -726,8 +726,7 @@ fn read_uefi_cmdline(handle: Handle, system_table: &SystemTable<Boot>) -> (usize
             if let Ok(mut root) = fs.open_volume() {
                 let mut name_buf = [0u16; 16];
                 if let Ok(path) = CStr16::from_str_with_buf("cmdline.txt", &mut name_buf) {
-                    if let Ok(file_handle) =
-                        root.open(path, FileMode::Read, FileAttribute::empty())
+                    if let Ok(file_handle) = root.open(path, FileMode::Read, FileAttribute::empty())
                     {
                         if let Ok(uefi::proto::media::file::FileType::Regular(mut reg)) =
                             file_handle.into_type()

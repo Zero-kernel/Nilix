@@ -1873,9 +1873,10 @@ pub(super) fn sys_accept_common(
             accept_flags,
         );
     }
-    if let Some((vsock_state, _nonblock)) = super::vsock_sock::try_vsock_from_fd(fd)? {
+    if let Some((vsock_state, listener_nonblock)) = super::vsock_sock::try_vsock_from_fd(fd)? {
         return super::vsock_sock::sys_vsock_accept(
             &vsock_state,
+            listener_nonblock,
             addr as *mut u8,
             addrlen,
             accept_flags,
@@ -4393,7 +4394,8 @@ pub(super) fn sys_recvfrom(
     entry_proc: Option<&ProcessArc>,
 ) -> SyscallResult {
     if let Some((vsock_state, nonblock)) = super::vsock_sock::try_vsock_from_fd(fd)? {
-        return super::vsock_sock::sys_vsock_recvfrom(&vsock_state, buf, len, nonblock);
+        let eff_nonblock = nonblock || ((flags as u32) & MSG_DONTWAIT) != 0;
+        return super::vsock_sock::sys_vsock_recvfrom(&vsock_state, buf, len, eff_nonblock);
     }
     let resolved = match resolve_socket_fd_unified(fd, entry_proc, false)? {
         SocketFdLookup::NotFound => return Err(SyscallError::EBADF),

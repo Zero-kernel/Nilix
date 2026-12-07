@@ -646,12 +646,22 @@ pub(super) fn exec_from_bytes(
             return Err(lsm_error_to_syscall(err));
         }
         // IMA/EVM measurement & appraisal hook (fast-path zero-overhead when Disabled).
+        // Streams the complete executable image through SHA-256 and fails closed on I/O error.
         if lsm::ima_mode() != lsm::ImaMode::Disabled {
-            let mut sample = [0u8; 4096];
-            let sample_len = elf_data.len().min(sample.len());
-            if elf_data.read_at(0, &mut sample[..sample_len]).is_ok()
-                && lsm::ima_measure_and_appraise(bin_hash, &sample[..sample_len], None).is_err()
-            {
+            let mut hasher = audit::crypto::StreamingSha256::new();
+            let mut chunk = [0u8; 4096];
+            let total_len = elf_data.len();
+            let mut off = 0usize;
+            while off < total_len {
+                let n = (total_len - off).min(chunk.len());
+                elf_data
+                    .read_at(off, &mut chunk[..n])
+                    .map_err(|_| SyscallError::EIO)?;
+                hasher.update(&chunk[..n]);
+                off += n;
+            }
+            let full_digest = hasher.finalize();
+            if lsm::ima_measure_and_appraise_digest(bin_hash, full_digest, None).is_err() {
                 return Err(SyscallError::EACCES);
             }
         }
@@ -691,6 +701,25 @@ pub(super) fn exec_from_bytes(
                 let exec_ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
                 if let Err(err) = lsm::hook_task_exec(&exec_ctx, interp_hash) {
                     return Err(lsm_error_to_syscall(err));
+                }
+                if lsm::ima_mode() != lsm::ImaMode::Disabled {
+                    let mut hasher = audit::crypto::StreamingSha256::new();
+                    let mut chunk = [0u8; 4096];
+                    let total_len = interp_img.len();
+                    let mut off = 0usize;
+                    while off < total_len {
+                        let n = (total_len - off).min(chunk.len());
+                        interp_img
+                            .read_at(off, &mut chunk[..n])
+                            .map_err(|_| SyscallError::EIO)?;
+                        hasher.update(&chunk[..n]);
+                        off += n;
+                    }
+                    let full_digest = hasher.finalize();
+                    if lsm::ima_measure_and_appraise_digest(interp_hash, full_digest, None).is_err()
+                    {
+                        return Err(SyscallError::EACCES);
+                    }
                 }
             }
             crate::elf_loader::validate_exec_image(&interp_img)

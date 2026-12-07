@@ -156,26 +156,36 @@ impl AudioDeviceState {
         let sample_rate = self.sample_rate;
         let channels = self.channels;
         let fmt = self.format;
-        if let Some(hook) = *AUDIO_DMA_HOOK.lock() {
-            let _ = hook(data, sample_rate, channels as u16, fmt);
-        }
-        let max_cap = Self::MAX_RING_BYTES;
-        let to_store = if data.len() > max_cap {
-            &data[data.len() - max_cap..]
+        let accepted = if let Some(hook) = *AUDIO_DMA_HOOK.lock() {
+            hook(data, sample_rate, channels as u16, fmt).min(data.len())
         } else {
-            data
+            data.len()
         };
-        let overflow = self.ring.len().saturating_add(to_store.len()).saturating_sub(max_cap);
+        if accepted == 0 {
+            return 0;
+        }
+        let written = &data[..accepted];
+        let max_cap = Self::MAX_RING_BYTES;
+        let to_store = if written.len() > max_cap {
+            &written[written.len() - max_cap..]
+        } else {
+            written
+        };
+        let overflow = self
+            .ring
+            .len()
+            .saturating_add(to_store.len())
+            .saturating_sub(max_cap);
         for _ in 0..overflow {
             let _ = self.ring.pop_front();
         }
         if self.ring.try_reserve(to_store.len()).is_ok() {
             self.ring.extend(to_store.iter().copied());
         }
-        self.bytes_written = self.bytes_written.saturating_add(data.len() as u64);
+        self.bytes_written = self.bytes_written.saturating_add(accepted as u64);
         let fb = self.frame_bytes().max(1);
-        self.frames_written = self.frames_written.saturating_add((data.len() / fb) as u64);
-        data.len()
+        self.frames_written = self.frames_written.saturating_add((accepted / fb) as u64);
+        accepted
     }
 
     /// Drain/clear buffered samples (`SNDCTL_DSP_RESET` / `SNDRV_PCM_IOCTL_DROP`).

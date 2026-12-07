@@ -2,8 +2,9 @@
 //! Intel AC97 Bus Master BDL DMA Playback, and USB xHCI Operational Runtime).
 //!
 //! Lives in the top-level `kernel` crate so it can combine `mm::map_mmio` /
-//! `mm::FrameAllocator` / `mm::phys_to_virt` with `drivers::*` protocol codecs
-//! and `kernel_core::evdev` without introducing circular crate dependencies.
+//! `mm::FrameAllocator` / `mm::phys_to_virt` with `drivers::*` protocol codecs,
+//! `iommu` isolation policy checks, and `kernel_core::evdev` without introducing
+//! circular crate dependencies.
 
 use alloc::vec::Vec;
 use core::ptr;
@@ -20,10 +21,19 @@ const XHCI_MMIO_VIRT_BASE: u64 = 0xFFFF_FFFF_6380_0000;
 const XHCI_MMIO_VIRT_SIZE: usize = 0x0080_0000; // 8 MiB
 
 const _: () = assert!(VIRTIO_GPU_MMIO_VIRT_BASE >= mm::KSTACK_REGION_END);
-const _: () = assert!(
-    VIRTIO_GPU_MMIO_VIRT_BASE + VIRTIO_GPU_MMIO_VIRT_SIZE as u64 <= XHCI_MMIO_VIRT_BASE
-);
+const _: () =
+    assert!(VIRTIO_GPU_MMIO_VIRT_BASE + VIRTIO_GPU_MMIO_VIRT_SIZE as u64 <= XHCI_MMIO_VIRT_BASE);
 const _: () = assert!(XHCI_MMIO_VIRT_BASE + XHCI_MMIO_VIRT_SIZE as u64 <= 0xFFFF_FFFF_6400_0000);
+
+/// Return `true` only when raw guest-physical PCI bus-master DMA is permitted by
+/// the active DMA-isolation policy. When `iommu_required` is set or VT-d DMA
+/// translation is active (`iommu::is_enabled()`), PCI drivers that do not yet
+/// attach a per-device IOMMU domain / IOVA mapping must fail closed rather than
+/// enabling bus mastering or programming raw physical DMA addresses.
+#[inline]
+fn raw_pci_dma_permitted(iommu_required: bool) -> bool {
+    !iommu_required && !iommu::is_enabled()
+}
 
 /// Allocate one zeroed 4 KiB DMA-accessible physical frame and return `(phys, virt)`.
 fn alloc_zeroed_dma_page() -> Option<(u64, *mut u8)> {
@@ -46,6 +56,49 @@ fn pci_enable_command_bits(bus: u8, dev: u8, func: u8, bits: u16) {
         // SAFETY: PCI config space command register update on a probed device.
         unsafe {
             drivers::bus::pci_config_write32(bus, dev, func, 0x04, new_val);
+        }
+    }
+}
+
+/// Clear PCI Command Bus Master bit (`0x0004`) to quiesce rogue DMA on error or timeout.
+fn pci_disable_bus_master(bus: u8, dev: u8, func: u8) {
+    let cur = drivers::bus::pci_config_read32(bus, dev, func, 0x04);
+    let new_val = cur & !0x0004u32;
+    if new_val != cur {
+        // SAFETY: PCI config space command register update to halt bus-master DMA.
+        unsafe {
+            drivers::bus::pci_config_write32(bus, dev, func, 0x04, new_val);
+        }
+    }
+}
+
+/// RAII rollback guard that clears PCI Bus Master if driver initialization aborts early.
+struct BusMasterRollbackGuard {
+    bus: u8,
+    dev: u8,
+    func: u8,
+    armed: bool,
+}
+
+impl BusMasterRollbackGuard {
+    fn new(bus: u8, dev: u8, func: u8) -> Self {
+        Self {
+            bus,
+            dev,
+            func,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for BusMasterRollbackGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            pci_disable_bus_master(self.bus, self.dev, self.func);
         }
     }
 }
@@ -116,6 +169,7 @@ struct VringUsed {
 }
 
 struct VirtioGpuHw {
+    bdf: (u8, u8, u8),
     common_va: u64,
     notify_va: u64,
     notify_off_mul: u32,
@@ -132,6 +186,9 @@ struct VirtioGpuHw {
     active_w: u32,
     active_h: u32,
     next_resource_id: u32,
+    /// Set permanently when a command times out and the device/queue has been
+    /// reset and quiesced so DMA buffers are never reused while in-flight.
+    poisoned: bool,
 }
 
 // SAFETY: Access is serialized by `VIRTIO_GPU_HW` spinlock.
@@ -196,8 +253,21 @@ fn scan_virtio_gpu_pci_caps(
 }
 
 impl VirtioGpuHw {
+    /// Reset the VirtIO-GPU device, disable queue 0, clear PCI Bus Master, and mark
+    /// the transport poisoned so timed-out DMA buffers are never overwritten or freed.
+    unsafe fn quiesce_and_poison(&mut self) {
+        self.poisoned = true;
+        ptr::write_volatile((self.common_va + 0x16) as *mut u16, 0u16);
+        ptr::write_volatile((self.common_va + 0x1C) as *mut u16, 0u16);
+        ptr::write_volatile((self.common_va + 0x14) as *mut u8, 0u8);
+        let _ = ptr::read_volatile((self.common_va + 0x14) as *const u8);
+        fence(Ordering::SeqCst);
+        let (bus, dev, func) = self.bdf;
+        pci_disable_bus_master(bus, dev, func);
+    }
+
     unsafe fn submit_cmd(&mut self, req: &[u8], resp: &mut [u8]) -> bool {
-        if req.len() > 2048 || resp.len() > 2048 {
+        if self.poisoned || req.len() > 2048 || resp.len() > 2048 {
             return false;
         }
         let req_va = self.cmd_va;
@@ -241,9 +311,9 @@ impl VirtioGpuHw {
         fence(Ordering::SeqCst);
 
         // Ring queue 0 doorbell.
-        let doorbell =
-            (self.notify_va + (self.queue_notify_off as u64) * (self.notify_off_mul as u64))
-                as *mut u16;
+        let doorbell = (self.notify_va
+            + (self.queue_notify_off as u64) * (self.notify_off_mul as u64))
+            as *mut u16;
         ptr::write_volatile(doorbell, 0u16);
 
         // Bounded spin-poll for completion.
@@ -252,6 +322,8 @@ impl VirtioGpuHw {
             core::hint::spin_loop();
             spins = spins.wrapping_add(1);
             if spins > 2_000_000 {
+                // Quiesce & retire the queue before returning so buffers are never reused.
+                self.quiesce_and_poison();
                 return false;
             }
         }
@@ -262,10 +334,16 @@ impl VirtioGpuHw {
     }
 
     fn ensure_fb_dma(&mut self, needed: usize) -> bool {
+        if self.poisoned {
+            return false;
+        }
         if self.fb_phys != 0 && self.fb_bytes >= needed {
             return true;
         }
-        // Allocate a physically contiguous DMA run via buddy allocator (`alloc_physical_pages`).
+        // Only free the previous backing buffer once no device resource references it.
+        if self.active_resource_id != 0 {
+            return false;
+        }
         let pages = needed.div_ceil(4096).next_power_of_two();
         let Some(frame) = mm::buddy_allocator::alloc_physical_pages(pages) else {
             return false;
@@ -292,12 +370,12 @@ impl VirtioGpuHw {
     }
 
     fn present_2d(&mut self, width: u32, height: u32, pitch: u32, pixels: &[u8]) -> bool {
+        if self.poisoned {
+            return false;
+        }
         let row_bytes = (width as usize).saturating_mul(4);
         let needed = row_bytes.saturating_mul(height as usize);
         if width == 0 || height == 0 || needed == 0 || needed > 16 * 1024 * 1024 {
-            return false;
-        }
-        if !self.ensure_fb_dma(needed) {
             return false;
         }
         let mut resp = [0u8; 24];
@@ -307,7 +385,13 @@ impl VirtioGpuHw {
                 if self.active_resource_id != 0 {
                     let unref =
                         drivers::drm_virtio_gpu::encode_gpu_resource_unref(self.active_resource_id);
-                    let _ = self.submit_cmd(&unref, &mut resp);
+                    if !self.submit_cmd(&unref, &mut resp) {
+                        return false;
+                    }
+                    self.active_resource_id = 0;
+                }
+                if !self.ensure_fb_dma(needed) {
+                    return false;
                 }
                 let res_id = self.next_resource_id;
                 self.next_resource_id = self.next_resource_id.saturating_add(1);
@@ -380,21 +464,28 @@ fn virtio_gpu_scanout_callback(width: u32, height: u32, pitch: u32, pixels: &[u8
     }
 }
 
-/// Initialize the live VirtIO-GPU 2D `controlq` DMA engine if a VirtIO-GPU PCI device exists.
-pub fn init_virtio_gpu_hw(bdf: (u8, u8, u8)) -> Option<(u32, u32)> {
+/// Initialize the live VirtIO-GPU 2D `controlq` DMA engine if a VirtIO-GPU PCI device exists
+/// and raw guest-physical DMA is permitted by the active IOMMU policy.
+pub fn init_virtio_gpu_hw(bdf: (u8, u8, u8), iommu_required: bool) -> Option<(u32, u32)> {
+    if !raw_pci_dma_permitted(iommu_required) {
+        return None;
+    }
     let (bus, dev, func) = bdf;
     let (common_cap, notify_cap, _isr_cap) = scan_virtio_gpu_pci_caps(bus, dev, func)?;
     let common_bar = read_pci_mmio_bar(bus, dev, func, common_cap.bar)?;
     let notify_bar = read_pci_mmio_bar(bus, dev, func, notify_cap.bar)?;
-    pci_enable_command_bits(bus, dev, func, 0x0006); // Memory Space + Bus Master
 
-    // Map common_cfg and notify_cfg pages into VIRTIO_GPU_MMIO_VIRT_BASE.
+    // Map common_cfg and notify_cfg pages into VIRTIO_GPU_MMIO_VIRT_BASE before enabling bus master.
     let common_phys = common_bar.checked_add(common_cap.offset as u64)?;
     let common_page = common_phys & !0xFFF;
     let common_in_page = common_phys & 0xFFF;
     let notify_phys = notify_bar.checked_add(notify_cap.offset as u64)?;
     let notify_page = notify_phys & !0xFFF;
     let notify_in_page = notify_phys & 0xFFF;
+
+    if common_in_page + 0x38 > 0x4000 || notify_in_page + 2 > 0x4000 {
+        return None;
+    }
 
     let mut fa = mm::FrameAllocator::new();
     let common_map_va = VIRTIO_GPU_MMIO_VIRT_BASE;
@@ -407,26 +498,32 @@ pub fn init_virtio_gpu_hw(bdf: (u8, u8, u8)) -> Option<(u32, u32)> {
         )
         .ok()?;
     }
-    let notify_map_va = if notify_page >= common_page && notify_page + 0x1000 <= common_page + 0x4000
-    {
-        common_map_va + (notify_page - common_page)
-    } else {
-        let va = VIRTIO_GPU_MMIO_VIRT_BASE + 0x1_0000;
-        unsafe {
-            mm::map_mmio(VirtAddr::new(va), PhysAddr::new(notify_page), 0x4000, &mut fa).ok()?;
-        }
-        va
-    };
+    let notify_map_va =
+        if notify_page >= common_page && notify_page + 0x1000 <= common_page + 0x4000 {
+            common_map_va + (notify_page - common_page)
+        } else {
+            let va = VIRTIO_GPU_MMIO_VIRT_BASE + 0x1_0000;
+            unsafe {
+                mm::map_mmio(
+                    VirtAddr::new(va),
+                    PhysAddr::new(notify_page),
+                    0x4000,
+                    &mut fa,
+                )
+                .ok()?;
+            }
+            va
+        };
 
     let common_va = common_map_va + common_in_page;
     let notify_va = notify_map_va + notify_in_page;
-    // Bounds-check common_cfg registers (0x00..0x38) inside the mapped 0x4000 MMIO window.
-    if common_in_page + 0x38 > 0x4000 || notify_in_page + 2 > 0x4000 {
-        return None;
-    }
 
     let (ring_phys, ring_va) = alloc_zeroed_dma_page()?;
     let (cmd_phys, cmd_va) = alloc_zeroed_dma_page()?;
+
+    // Enable Memory Space + Bus Master under an RAII rollback guard.
+    pci_enable_command_bits(bus, dev, func, 0x0006);
+    let mut bm_guard = BusMasterRollbackGuard::new(bus, dev, func);
 
     let queue_notify_off = unsafe {
         // Reset device
@@ -446,6 +543,7 @@ pub fn init_virtio_gpu_hw(bdf: (u8, u8, u8)) -> Option<(u32, u32)> {
         ptr::write_volatile((common_va + 0x14) as *mut u8, 11u8);
         let st = ptr::read_volatile((common_va + 0x14) as *const u8);
         if (st & 8) == 0 {
+            ptr::write_volatile((common_va + 0x14) as *mut u8, 0u8);
             return None;
         }
 
@@ -453,13 +551,16 @@ pub fn init_virtio_gpu_hw(bdf: (u8, u8, u8)) -> Option<(u32, u32)> {
         ptr::write_volatile((common_va + 0x16) as *mut u16, 0u16);
         let max_q = ptr::read_volatile((common_va + 0x18) as *const u16);
         if max_q < VGPU_QUEUE_SIZE {
+            ptr::write_volatile((common_va + 0x14) as *mut u8, 0u8);
             return None;
         }
         ptr::write_volatile((common_va + 0x18) as *mut u16, VGPU_QUEUE_SIZE);
         let q_notify_off = ptr::read_volatile((common_va + 0x1E) as *const u16);
         let notify_mul = notify_cap.extra.max(2) as u64;
-        let doorbell_off = notify_in_page.checked_add((q_notify_off as u64).checked_mul(notify_mul)?)?;
+        let doorbell_off =
+            notify_in_page.checked_add((q_notify_off as u64).checked_mul(notify_mul)?)?;
         if doorbell_off.checked_add(2)? > 0x4000 {
+            ptr::write_volatile((common_va + 0x14) as *mut u8, 0u8);
             return None;
         }
 
@@ -480,6 +581,7 @@ pub fn init_virtio_gpu_hw(bdf: (u8, u8, u8)) -> Option<(u32, u32)> {
     };
 
     let mut hw = VirtioGpuHw {
+        bdf,
         common_va,
         notify_va,
         notify_off_mul: notify_cap.extra.max(2),
@@ -496,22 +598,23 @@ pub fn init_virtio_gpu_hw(bdf: (u8, u8, u8)) -> Option<(u32, u32)> {
         active_w: 0,
         active_h: 0,
         next_resource_id: 1,
+        poisoned: false,
     };
 
     let get_disp = drivers::drm_virtio_gpu::encode_gpu_get_display_info();
     let mut disp_resp = [0u8; 408];
-    let dims = unsafe {
-        if hw.submit_cmd(&get_disp, &mut disp_resp) {
-            drivers::drm_virtio_gpu::decode_gpu_display_info(&disp_resp)
-        } else {
-            None
-        }
-    };
-
+    let cmd_ok = unsafe { hw.submit_cmd(&get_disp, &mut disp_resp) };
+    if !cmd_ok {
+        // Initial GET_DISPLAY_INFO timed out; hw.quiesce_and_poison() already reset
+        // the device and cleared PCI Bus Master. Do not register scanout callback.
+        return None;
+    }
+    let dims = drivers::drm_virtio_gpu::decode_gpu_display_info(&disp_resp);
     if let Some((w, h)) = dims {
         drivers::drm_virtio_gpu::with_drm_device(|drm| drm.set_preferred_mode(w, h));
     }
 
+    bm_guard.disarm();
     *VIRTIO_GPU_HW.lock() = Some(hw);
     drivers::drm_virtio_gpu::register_virtio_gpu_scanout_hook(virtio_gpu_scanout_callback);
     Some(dims.unwrap_or((1280, 720)))
@@ -522,6 +625,7 @@ pub fn init_virtio_gpu_hw(bdf: (u8, u8, u8)) -> Option<(u32, u32)> {
 // ============================================================================
 
 const AC97_BDL_ENTRIES: usize = 32;
+const AC97_MAX_IN_FLIGHT: usize = AC97_BDL_ENTRIES - 1;
 const AC97_SLOT_BYTES: usize = 4096; // 2048 16-bit samples = 1024 stereo frames (~21.3 ms @ 48 kHz)
 
 #[repr(C)]
@@ -541,6 +645,10 @@ struct Ac97DmaEngine {
     slot_phys: [u32; AC97_BDL_ENTRIES],
     write_slot: usize,
     write_off: usize,
+    /// Oldest BDL index still owned by the AC97 controller.
+    tail_slot: usize,
+    /// Number of BDL slots currently queued for DMA playback (<= AC97_MAX_IN_FLIGHT).
+    in_flight_slots: usize,
     current_rate: u32,
     running: bool,
 }
@@ -570,6 +678,41 @@ impl Ac97DmaEngine {
     #[cfg(not(target_os = "none"))]
     unsafe fn configure_rate(&mut self, rate: u32) {
         self.current_rate = rate.clamp(8000, 48000);
+    }
+
+    /// Reclaim completed BDL descriptors by reading hardware `PO_CIV` (`+0x14`)
+    /// and `PO_SR` (`+0x16` bit 0 = DCH halted) so we never overwrite an active slot.
+    #[cfg(target_os = "none")]
+    unsafe fn reclaim_completed_slots(&mut self) {
+        use x86_64::instructions::port::Port;
+        if self.in_flight_slots == 0 {
+            return;
+        }
+        let sr = Port::<u16>::new(self.nabm_iobase.wrapping_add(0x16)).read();
+        if !self.running || (sr & 0x0001) != 0 {
+            // DCH (DMA Controller Halted) == 1: all previously submitted descriptors finished.
+            self.in_flight_slots = 0;
+            self.tail_slot = self.write_slot;
+            self.running = false;
+            return;
+        }
+        let civ = (Port::<u8>::new(self.nabm_iobase.wrapping_add(0x14)).read() as usize)
+            % AC97_BDL_ENTRIES;
+        let completed = ((civ + AC97_BDL_ENTRIES) - self.tail_slot) % AC97_BDL_ENTRIES;
+        let reclaimed = completed.min(self.in_flight_slots);
+        self.tail_slot = (self.tail_slot + reclaimed) % AC97_BDL_ENTRIES;
+        self.in_flight_slots -= reclaimed;
+    }
+
+    #[cfg(not(target_os = "none"))]
+    unsafe fn reclaim_completed_slots(&mut self) {
+        self.in_flight_slots = 0;
+        self.tail_slot = self.write_slot;
+    }
+
+    #[inline]
+    fn has_free_slot(&self) -> bool {
+        self.in_flight_slots < AC97_MAX_IN_FLIGHT
     }
 
     #[cfg(target_os = "none")]
@@ -607,13 +750,22 @@ impl Ac97DmaEngine {
     ) -> usize {
         unsafe {
             self.configure_rate(sample_rate);
+            self.reclaim_completed_slots();
         }
-        // Convert/copy incoming samples into 16-bit stereo LE DMA slots.
+        if !self.has_free_slot() {
+            return 0;
+        }
+
+        // Convert/copy incoming samples into 16-bit stereo LE DMA slots without
+        // ever overwriting a slot still owned by the AC97 controller.
         let mut consumed = 0usize;
         let mut committed_any = false;
         let mut last_committed = self.write_slot;
 
-        let mut push_s16_stereo = |l: i16, r: i16, engine: &mut Ac97DmaEngine| {
+        let mut push_s16_stereo = |l: i16, r: i16, engine: &mut Ac97DmaEngine| -> bool {
+            if !engine.has_free_slot() {
+                return false;
+            }
             let dst = engine.slot_va[engine.write_slot];
             let lb = l.to_le_bytes();
             let rb = r.to_le_bytes();
@@ -639,7 +791,9 @@ impl Ac97DmaEngine {
                 committed_any = true;
                 engine.write_slot = (engine.write_slot + 1) % AC97_BDL_ENTRIES;
                 engine.write_off = 0;
+                engine.in_flight_slots += 1;
             }
+            true
         };
 
         match (format, channels) {
@@ -647,14 +801,18 @@ impl Ac97DmaEngine {
                 for frame in pcm.chunks_exact(4) {
                     let l = i16::from_le_bytes([frame[0], frame[1]]);
                     let r = i16::from_le_bytes([frame[2], frame[3]]);
-                    push_s16_stereo(l, r, self);
+                    if !push_s16_stereo(l, r, self) {
+                        break;
+                    }
                     consumed += 4;
                 }
             }
             (drivers::audio::PcmFormat::S16Le, _) => {
                 for sample in pcm.chunks_exact(2) {
                     let s = i16::from_le_bytes([sample[0], sample[1]]);
-                    push_s16_stereo(s, s, self);
+                    if !push_s16_stereo(s, s, self) {
+                        break;
+                    }
                     consumed += 2;
                 }
             }
@@ -662,39 +820,47 @@ impl Ac97DmaEngine {
                 for frame in pcm.chunks_exact(2) {
                     let l = ((frame[0] as i16) - 128) << 8;
                     let r = ((frame[1] as i16) - 128) << 8;
-                    push_s16_stereo(l, r, self);
+                    if !push_s16_stereo(l, r, self) {
+                        break;
+                    }
                     consumed += 2;
                 }
             }
             (drivers::audio::PcmFormat::U8, _) => {
                 for &b in pcm {
                     let s = ((b as i16) - 128) << 8;
-                    push_s16_stereo(s, s, self);
+                    if !push_s16_stereo(s, s, self) {
+                        break;
+                    }
                     consumed += 1;
                 }
             }
             (drivers::audio::PcmFormat::S32Le, 2) => {
                 for frame in pcm.chunks_exact(8) {
-                    let l = (i32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]) >> 16)
-                        as i16;
-                    let r = (i32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]) >> 16)
-                        as i16;
-                    push_s16_stereo(l, r, self);
+                    let l =
+                        (i32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]) >> 16) as i16;
+                    let r =
+                        (i32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]) >> 16) as i16;
+                    if !push_s16_stereo(l, r, self) {
+                        break;
+                    }
                     consumed += 8;
                 }
             }
             (drivers::audio::PcmFormat::S32Le, _) => {
                 for sample in pcm.chunks_exact(4) {
-                    let s = (i32::from_le_bytes([sample[0], sample[1], sample[2], sample[3]])
-                        >> 16) as i16;
-                    push_s16_stereo(s, s, self);
+                    let s = (i32::from_le_bytes([sample[0], sample[1], sample[2], sample[3]]) >> 16)
+                        as i16;
+                    if !push_s16_stereo(s, s, self) {
+                        break;
+                    }
                     consumed += 4;
                 }
             }
         }
 
         // Flush partial slot if caller submitted a smaller audio period (e.g. DOOM 512-sample mix).
-        if self.write_off >= 64 {
+        if self.write_off >= 64 && self.has_free_slot() {
             let valid_samples = (self.write_off / 2) as u16;
             unsafe {
                 ptr::write_volatile(
@@ -710,6 +876,7 @@ impl Ac97DmaEngine {
             committed_any = true;
             self.write_slot = (self.write_slot + 1) % AC97_BDL_ENTRIES;
             self.write_off = 0;
+            self.in_flight_slots += 1;
         }
 
         if committed_any {
@@ -736,8 +903,12 @@ fn ac97_dma_callback(
     }
 }
 
-/// Initialize the Intel AC97 Bus Master BDL DMA playback engine if AC97 was discovered.
-pub fn init_ac97_dma_hw() -> bool {
+/// Initialize the Intel AC97 Bus Master BDL DMA playback engine if AC97 was discovered
+/// and raw guest-physical DMA is permitted by the active IOMMU policy.
+pub fn init_ac97_dma_hw(iommu_required: bool) -> bool {
+    if !raw_pci_dma_permitted(iommu_required) {
+        return false;
+    }
     let drivers::audio::AudioBackendKind::IntelAc97 {
         bus,
         device,
@@ -751,8 +922,6 @@ pub fn init_ac97_dma_hw() -> bool {
     if nam_iobase == 0 || nabm_iobase == 0 {
         return false;
     }
-    // Enable PCI I/O Space (bit 0) + Bus Master (bit 2) so AC97 DMA can read BDL & PCM RAM.
-    pci_enable_command_bits(bus, device, function, 0x0005);
 
     let Some((bdl_phys64, bdl_va_u8)) = alloc_zeroed_dma_page() else {
         return false;
@@ -785,6 +954,9 @@ pub fn init_ac97_dma_hw() -> bool {
         }
     }
 
+    // Enable PCI I/O Space (bit 0) + Bus Master (bit 2) only after all DMA pages exist.
+    pci_enable_command_bits(bus, device, function, 0x0005);
+
     #[cfg(target_os = "none")]
     unsafe {
         use x86_64::instructions::port::Port;
@@ -813,6 +985,8 @@ pub fn init_ac97_dma_hw() -> bool {
         slot_phys,
         write_slot: 0,
         write_off: 0,
+        tail_slot: 0,
+        in_flight_slots: 0,
         current_rate: 48_000,
         running: false,
     });
@@ -821,7 +995,7 @@ pub fn init_ac97_dma_hw() -> bool {
 }
 
 // ============================================================================
-// 3. USB xHCI MMIO Operational Init, Port Enumeration & Event Ring Polling
+// 3. USB xHCI MMIO Operational Init, HID Endpoint Setup & Event Ring Polling
 // ============================================================================
 
 #[repr(C)]
@@ -838,6 +1012,18 @@ pub struct XhciRuntimeSummary {
     pub max_ports: u8,
     pub connected_ports: u8,
     pub slots_enabled: u8,
+    pub hid_endpoints_configured: u8,
+}
+
+/// Active Interrupt-IN HID transfer endpoint (EP1 IN, DCI = 3) for one USB device slot.
+struct XhciHidEndpoint {
+    slot_id: u8,
+    dci: u8,
+    ring: drivers::usb_xhci::XhciRing,
+    ring_va: *mut drivers::usb_xhci::XhciTrb,
+    report_phys: u64,
+    report_va: *const u8,
+    report_len: u32,
 }
 
 struct XhciRuntime {
@@ -852,6 +1038,7 @@ struct XhciRuntime {
     evt_dequeue: usize,
     evt_cycle: bool,
     events_drained: u64,
+    hid_endpoints: Vec<XhciHidEndpoint>,
 }
 
 // SAFETY: Access is serialized by `XHCI_RUNTIME` spinlock.
@@ -864,38 +1051,38 @@ static XHCI_POLL_DIVIDER: AtomicU32 = AtomicU32::new(0);
 /// so USB HID keyboards seamlessly feed `/dev/input/event0`.
 fn hid_usage_to_ps2_make(usage: u8) -> Option<u8> {
     let make = match usage {
-        0x04 => 0x1E, // A
-        0x05 => 0x30, // B
-        0x06 => 0x2E, // C
-        0x07 => 0x20, // D
-        0x08 => 0x12, // E
-        0x09 => 0x21, // F
-        0x0A => 0x22, // G
-        0x0B => 0x23, // H
-        0x0C => 0x17, // I
-        0x0D => 0x24, // J
-        0x0E => 0x25, // K
-        0x0F => 0x26, // L
-        0x10 => 0x32, // M
-        0x11 => 0x31, // N
-        0x12 => 0x18, // O
-        0x13 => 0x19, // P
-        0x14 => 0x10, // Q
-        0x15 => 0x13, // R
-        0x16 => 0x1F, // S
-        0x17 => 0x14, // T
-        0x18 => 0x16, // U
-        0x19 => 0x2F, // V
-        0x1A => 0x11, // W
-        0x1B => 0x2D, // X
-        0x1C => 0x15, // Y
-        0x1D => 0x2C, // Z
+        0x04 => 0x1E,                       // A
+        0x05 => 0x30,                       // B
+        0x06 => 0x2E,                       // C
+        0x07 => 0x20,                       // D
+        0x08 => 0x12,                       // E
+        0x09 => 0x21,                       // F
+        0x0A => 0x22,                       // G
+        0x0B => 0x23,                       // H
+        0x0C => 0x17,                       // I
+        0x0D => 0x24,                       // J
+        0x0E => 0x25,                       // K
+        0x0F => 0x26,                       // L
+        0x10 => 0x32,                       // M
+        0x11 => 0x31,                       // N
+        0x12 => 0x18,                       // O
+        0x13 => 0x19,                       // P
+        0x14 => 0x10,                       // Q
+        0x15 => 0x13,                       // R
+        0x16 => 0x1F,                       // S
+        0x17 => 0x14,                       // T
+        0x18 => 0x16,                       // U
+        0x19 => 0x2F,                       // V
+        0x1A => 0x11,                       // W
+        0x1B => 0x2D,                       // X
+        0x1C => 0x15,                       // Y
+        0x1D => 0x2C,                       // Z
         0x1E..=0x27 => usage - 0x1E + 0x02, // 1..0
-        0x28 => 0x1C, // Enter
-        0x29 => 0x01, // Esc
-        0x2A => 0x0E, // Backspace
-        0x2B => 0x0F, // Tab
-        0x2C => 0x39, // Space
+        0x28 => 0x1C,                       // Enter
+        0x29 => 0x01,                       // Esc
+        0x2A => 0x0E,                       // Backspace
+        0x2B => 0x0F,                       // Tab
+        0x2C => 0x39,                       // Space
         _ => return None,
     };
     Some(make)
@@ -912,9 +1099,31 @@ fn xhci_hid_mouse_to_evdev(dx: i8, dy: i8, wheel: i8, buttons: u8) {
     kernel_core::evdev::push_mouse_packet_irq(buttons, dx, dy, wheel);
 }
 
+impl XhciHidEndpoint {
+    unsafe fn arm_interrupt_in(&mut self, db_va: u64) {
+        // Normal TRB (type 1) with IOC (bit 5) | ISP (bit 2) = 0x24.
+        let (idx, _) = self.ring.enqueue(
+            self.report_phys,
+            self.report_len,
+            drivers::usb_xhci::TRB_TYPE_NORMAL,
+            (1 << 5) | (1 << 2),
+        );
+        if let Some(trb) = self.ring.entries().get(idx) {
+            ptr::write_volatile(self.ring_va.add(idx), *trb);
+        }
+        let tail = self.ring.entries().len().saturating_sub(1);
+        if let Some(link) = self.ring.entries().get(tail) {
+            ptr::write_volatile(self.ring_va.add(tail), *link);
+        }
+        fence(Ordering::SeqCst);
+        let db_slot = (db_va + (self.slot_id as u64) * 4) as *mut u32;
+        ptr::write_volatile(db_slot, self.dci as u32);
+    }
+}
+
 impl XhciRuntime {
-    unsafe fn enqueue_cmd_and_ring(&mut self, param: u64, status: u32, trb_type: u8) {
-        let (idx, _) = self.cmd_ring.enqueue(param, status, trb_type, 0);
+    unsafe fn enqueue_cmd_and_ring(&mut self, param: u64, status: u32, trb_type: u8, flags: u32) {
+        let (idx, _) = self.cmd_ring.enqueue(param, status, trb_type, flags);
         if let Some(trb) = self.cmd_ring.entries().get(idx) {
             ptr::write_volatile(self.cmd_ring_va.add(idx), *trb);
         }
@@ -926,6 +1135,19 @@ impl XhciRuntime {
         fence(Ordering::SeqCst);
         // Doorbell 0 = Host Controller Command Doorbell
         ptr::write_volatile(self.db_va as *mut u32, 0u32);
+    }
+
+    unsafe fn wait_cmd_completion(&mut self) -> Option<(u8, u8)> {
+        for _ in 0..80_000 {
+            let evs = self.drain_event_ring();
+            for ev in evs {
+                if ev.trb_type() == drivers::usb_xhci::TRB_TYPE_CMD_COMPLETION_EVENT {
+                    return Some((ev.completion_code(), ev.slot_id()));
+                }
+            }
+            core::hint::spin_loop();
+        }
+        None
     }
 
     unsafe fn drain_event_ring(&mut self) -> Vec<drivers::usb_xhci::XhciTrb> {
@@ -951,25 +1173,233 @@ impl XhciRuntime {
         }
         out
     }
+
+    /// Address a connected USB device, issue `SET_CONFIGURATION(1)` on EP0,
+    /// configure its EP1 IN (DCI=3) Interrupt endpoint, and arm an 8-byte HID
+    /// Interrupt-IN transfer TRB so keyboard/mouse reports stream into evdev.
+    unsafe fn setup_hid_slot(
+        &mut self,
+        dcbaa_va: *mut u64,
+        slot_id: u8,
+        port_1based: u8,
+        port_speed: u32,
+        ctx_size: usize,
+    ) -> bool {
+        let Some((dev_ctx_phys, _dev_ctx_va)) = alloc_zeroed_dma_page() else {
+            return false;
+        };
+        let Some((in_ctx_phys, in_ctx_va)) = alloc_zeroed_dma_page() else {
+            return false;
+        };
+        let Some((ep0_ring_phys, ep0_ring_va_u8)) = alloc_zeroed_dma_page() else {
+            return false;
+        };
+        let Some((ep1_ring_phys, ep1_ring_va_u8)) = alloc_zeroed_dma_page() else {
+            return false;
+        };
+        let Some(mut ep0_ring) = drivers::usb_xhci::XhciRing::new(64, ep0_ring_phys) else {
+            return false;
+        };
+        let Some(ep1_ring) = drivers::usb_xhci::XhciRing::new(64, ep1_ring_phys) else {
+            return false;
+        };
+
+        // Install Device Context pointer in DCBAA[slot_id].
+        ptr::write_volatile(dcbaa_va.add(slot_id as usize), dev_ctx_phys);
+
+        let ep0_mps: u32 = match port_speed {
+            2 => 8,   // Low-Speed
+            1 => 8,   // Full-Speed (conservative default EP0 MPS)
+            3 => 64,  // High-Speed
+            4 => 512, // SuperSpeed
+            _ => 8,
+        };
+
+        // Build Input Context for Address Device:
+        // Index 0: Input Control Context (Add Context Flags = bit 0 Slot | bit 1 EP0 = 0x03)
+        // Index 1: Slot Context
+        // Index 2: EP0 Context (DCI = 1)
+        let icc = in_ctx_va as *mut u32;
+        ptr::write_volatile(icc.add(1), 0x0000_0003u32);
+
+        let slot_ctx = in_ctx_va.add(ctx_size) as *mut u32;
+        // DW0: Context Entries = 1 (bits 31:27), Speed (bits 23:20)
+        ptr::write_volatile(slot_ctx.add(0), (1u32 << 27) | ((port_speed & 0xF) << 20));
+        // DW1: Root Hub Port Number (bits 23:16)
+        ptr::write_volatile(slot_ctx.add(1), (port_1based as u32) << 16);
+
+        let ep0_ctx = in_ctx_va.add(ctx_size * 2) as *mut u32;
+        // DW1: CErr=3 (bits 2:1), EP Type=4 Control (bits 5:3), Max Packet Size (bits 31:16)
+        ptr::write_volatile(ep0_ctx.add(1), (3u32 << 1) | (4u32 << 3) | (ep0_mps << 16));
+        // DW2..3: TR Dequeue Pointer | DCS=1
+        ptr::write_volatile(ep0_ctx.add(2), (ep0_ring_phys as u32) | 1u32);
+        ptr::write_volatile(ep0_ctx.add(3), (ep0_ring_phys >> 32) as u32);
+        // DW4: Average TRB Length = 8
+        ptr::write_volatile(ep0_ctx.add(4), 8u32);
+
+        fence(Ordering::SeqCst);
+        self.enqueue_cmd_and_ring(
+            in_ctx_phys,
+            0,
+            drivers::usb_xhci::TRB_TYPE_ADDRESS_DEV_CMD,
+            (slot_id as u32) << 24,
+        );
+        let Some((cc, _)) = self.wait_cmd_completion() else {
+            return false;
+        };
+        if cc != 1 {
+            return false;
+        }
+
+        // Send USB SET_CONFIGURATION(1) over EP0:
+        // Setup Stage TRB: bmRequestType=0x00, bRequest=0x09 (SET_CONFIGURATION), wValue=1, wIndex=0, wLength=0
+        let setup_pkt: u64 = 0x0000_0000_0001_0900u64;
+        let ep0_ring_va = ep0_ring_va_u8 as *mut drivers::usb_xhci::XhciTrb;
+        let (i0, _) = ep0_ring.enqueue(
+            setup_pkt,
+            8,
+            drivers::usb_xhci::TRB_TYPE_SETUP_STAGE,
+            1 << 6, // IDT = Immediate Data
+        );
+        ptr::write_volatile(ep0_ring_va.add(i0), ep0_ring.entries()[i0]);
+        // Status Stage TRB (IN direction = bit 16, IOC = bit 5)
+        let (i1, _) = ep0_ring.enqueue(
+            0,
+            0,
+            drivers::usb_xhci::TRB_TYPE_STATUS_STAGE,
+            (1 << 16) | (1 << 5),
+        );
+        ptr::write_volatile(ep0_ring_va.add(i1), ep0_ring.entries()[i1]);
+        fence(Ordering::SeqCst);
+        ptr::write_volatile((self.db_va + (slot_id as u64) * 4) as *mut u32, 1u32);
+
+        // Wait briefly for SET_CONFIGURATION Transfer Event.
+        let mut set_cfg_ok = false;
+        for _ in 0..80_000 {
+            let evs = self.drain_event_ring();
+            for ev in evs {
+                if ev.trb_type() == drivers::usb_xhci::TRB_TYPE_TRANSFER_EVENT
+                    && ev.slot_id() == slot_id
+                {
+                    set_cfg_ok = ev.completion_code() == 1;
+                    break;
+                }
+            }
+            if set_cfg_ok {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        if !set_cfg_ok {
+            return false;
+        }
+
+        // Build Input Context for Configure Endpoint (Slot + EP1 IN / DCI = 3):
+        ptr::write_bytes(in_ctx_va, 0, 4096);
+        // Add Context Flags: bit 0 (Slot) | bit 3 (EP1 IN, DCI=3) = 0x09
+        ptr::write_volatile(icc.add(1), 0x0000_0009u32);
+        // Slot Context: Context Entries = 3, Speed, Root Hub Port
+        ptr::write_volatile(slot_ctx.add(0), (3u32 << 27) | ((port_speed & 0xF) << 20));
+        ptr::write_volatile(slot_ctx.add(1), (port_1based as u32) << 16);
+
+        // EP1 IN Context lives at Input Context index (1 + DCI) = index 4.
+        let ep1_ctx = in_ctx_va.add(ctx_size * 4) as *mut u32;
+        // DW0: Interval = 6 (bits 23:16 -> 2^6 * 125us = 8 ms)
+        ptr::write_volatile(ep1_ctx.add(0), 6u32 << 16);
+        // DW1: CErr=3 (bits 2:1), EP Type=7 Interrupt IN (bits 5:3), Max Packet Size=8 (bits 31:16)
+        ptr::write_volatile(ep1_ctx.add(1), (3u32 << 1) | (7u32 << 3) | (8u32 << 16));
+        // DW2..3: TR Dequeue Pointer | DCS=1
+        ptr::write_volatile(ep1_ctx.add(2), (ep1_ring_phys as u32) | 1u32);
+        ptr::write_volatile(ep1_ctx.add(3), (ep1_ring_phys >> 32) as u32);
+        // DW4: Average TRB Length = 8 (bits 15:0) | Max ESIT Payload Lo = 8 (bits 31:16)
+        ptr::write_volatile(ep1_ctx.add(4), 8u32 | (8u32 << 16));
+
+        fence(Ordering::SeqCst);
+        self.enqueue_cmd_and_ring(
+            in_ctx_phys,
+            0,
+            drivers::usb_xhci::TRB_TYPE_CONFIGURE_EP_CMD,
+            (slot_id as u32) << 24,
+        );
+        let Some((cc2, _)) = self.wait_cmd_completion() else {
+            return false;
+        };
+        if cc2 != 1 {
+            return false;
+        }
+
+        // Use upper half of EP1 ring DMA page (+2048) for the 8-byte HID report DMA buffer.
+        let mut hid_ep = XhciHidEndpoint {
+            slot_id,
+            dci: 3,
+            ring: ep1_ring,
+            ring_va: ep1_ring_va_u8 as *mut drivers::usb_xhci::XhciTrb,
+            report_phys: ep1_ring_phys + 2048,
+            report_va: ep1_ring_va_u8.add(2048),
+            report_len: 8,
+        };
+        hid_ep.arm_interrupt_in(self.db_va);
+        self.hid_endpoints.push(hid_ep);
+        true
+    }
+
+    unsafe fn process_transfer_events(&mut self, evs: &[drivers::usb_xhci::XhciTrb]) {
+        for ev in evs {
+            if ev.trb_type() != drivers::usb_xhci::TRB_TYPE_TRANSFER_EVENT {
+                continue;
+            }
+            let slot_id = ev.slot_id();
+            let ep_id = ((ev.control >> 16) & 0x1F) as u8;
+            let cc = ev.completion_code();
+            let residue = ev.status & 0x00FF_FFFF;
+            let db_va = self.db_va;
+            if let Some(ep) = self
+                .hid_endpoints
+                .iter_mut()
+                .find(|e| e.slot_id == slot_id && e.dci == ep_id)
+            {
+                if cc == 1 || cc == 13 {
+                    let mut report = [0u8; 8];
+                    for (i, b) in report.iter_mut().enumerate() {
+                        *b = ptr::read_volatile(ep.report_va.add(i));
+                    }
+                    let transferred = ep.report_len.saturating_sub(residue) as usize;
+                    if transferred >= 8 {
+                        let _ = drivers::usb_xhci::dispatch_hid_keyboard_report(&report);
+                    } else if (3..=4).contains(&transferred) {
+                        let _ =
+                            drivers::usb_xhci::dispatch_hid_mouse_report(&report[..transferred]);
+                    }
+                }
+                // Re-arm the Interrupt-IN TRB so the next HID key/mouse packet is delivered.
+                ep.arm_interrupt_in(db_va);
+            }
+        }
+    }
 }
 
 /// Initialize the first discovered xHCI USB 3.x host controller in MMIO operational mode,
-/// scan root-hub ports, reset connected devices, and wire HID-to-evdev forwarding.
-pub fn init_xhci_hw() -> Option<XhciRuntimeSummary> {
+/// scan root-hub ports, reset connected devices, configure HID Interrupt-IN endpoints,
+/// and wire HID-to-evdev forwarding. Refuses bus mastering when IOMMU isolation requires it.
+pub fn init_xhci_hw(iommu_required: bool) -> Option<XhciRuntimeSummary> {
     drivers::usb_xhci::register_hid_evdev_forwarders(
         xhci_hid_key_to_evdev,
         xhci_hid_mouse_to_evdev,
     );
+    if !raw_pci_dma_permitted(iommu_required) {
+        return None;
+    }
     let controllers = drivers::usb_xhci::xhci_controllers();
     let ctrl = controllers.first().copied()?;
     if ctrl.mmio_base == 0 {
         return None;
     }
 
-    pci_enable_command_bits(ctrl.bus, ctrl.device, ctrl.function, 0x0006);
-
     let bar_page = ctrl.mmio_base & !0xFFF;
     let bar_off = ctrl.mmio_base & 0xFFF;
+    if bar_off + 0x20 > 0x1_0000 {
+        return None;
+    }
     let mut fa = mm::FrameAllocator::new();
     unsafe {
         mm::map_mmio(
@@ -982,20 +1412,22 @@ pub fn init_xhci_hw() -> Option<XhciRuntimeSummary> {
     }
     let cap_va = XHCI_MMIO_VIRT_BASE + bar_off;
 
-    let (dcbaa_phys, _dcbaa_va) = alloc_zeroed_dma_page()?;
+    let (dcbaa_phys, dcbaa_va_u8) = alloc_zeroed_dma_page()?;
     let (cmd_phys, cmd_va_u8) = alloc_zeroed_dma_page()?;
     let (evt_phys, evt_va_u8) = alloc_zeroed_dma_page()?;
     let (erst_phys, erst_va_u8) = alloc_zeroed_dma_page()?;
 
+    pci_enable_command_bits(ctrl.bus, ctrl.device, ctrl.function, 0x0006);
+    let mut bm_guard = BusMasterRollbackGuard::new(ctrl.bus, ctrl.device, ctrl.function);
+
     unsafe {
         // Read CAPLENGTH (bits 0..7) and HCIVERSION (bits 16..31) via 32-bit aligned MMIO read.
-        if bar_off + 0x20 > 0x1_0000 {
-            return None;
-        }
         let cap0 = ptr::read_volatile(cap_va as *const u32);
         let cap_len = (cap0 & 0xFF) as u64;
         let hci_version = ((cap0 >> 16) & 0xFFFF) as u16;
         let hcsparams1 = ptr::read_volatile((cap_va + 0x04) as *const u32);
+        let hccparams1 = ptr::read_volatile((cap_va + 0x10) as *const u32);
+        let ctx_size: usize = if (hccparams1 & (1 << 2)) != 0 { 64 } else { 32 };
         let max_slots = (hcsparams1 & 0xFF) as u8;
         let max_ports = ((hcsparams1 >> 24) & 0xFF) as u8;
         let dboff = (ptr::read_volatile((cap_va + 0x14) as *const u32) & !0x3) as u64;
@@ -1003,10 +1435,15 @@ pub fn init_xhci_hw() -> Option<XhciRuntimeSummary> {
 
         // Validate all derived MMIO register offsets stay strictly within our 64 KiB map_mmio window.
         let ports_checked = (max_ports.min(32) as u64) * 0x10;
+        let doorbells_checked = ((max_slots.min(32) as u64) + 1) * 4;
         if cap_len < 0x20
-            || bar_off.checked_add(cap_len)?.checked_add(0x400)?.checked_add(ports_checked)? > 0x1_0000
+            || bar_off
+                .checked_add(cap_len)?
+                .checked_add(0x400)?
+                .checked_add(ports_checked)?
+                > 0x1_0000
             || bar_off.checked_add(rtsoff)?.checked_add(0x40)? > 0x1_0000
-            || bar_off.checked_add(dboff)?.checked_add(4)? > 0x1_0000
+            || bar_off.checked_add(dboff)?.checked_add(doorbells_checked)? > 0x1_0000
         {
             return None;
         }
@@ -1080,11 +1517,14 @@ pub fn init_xhci_hw() -> Option<XhciRuntimeSummary> {
             evt_dequeue: 0,
             evt_cycle: true,
             events_drained: 0,
+            hid_endpoints: Vec::new(),
         };
 
         // 5. Scan root-hub PORTSC registers (op_va + 0x400 + port * 0x10)
         let mut connected_ports = 0u8;
         let mut slots_enabled = 0u8;
+        let mut hid_endpoints_configured = 0u8;
+        let dcbaa_va = dcbaa_va_u8 as *mut u64;
         for port in 0..(max_ports.min(32) as u64) {
             let portsc_ptr = (op_va + 0x400 + port * 0x10) as *mut u32;
             let portsc = ptr::read_volatile(portsc_ptr);
@@ -1099,29 +1539,25 @@ pub fn init_xhci_hw() -> Option<XhciRuntimeSummary> {
                     }
                     core::hint::spin_loop();
                 }
+                let post_portsc = ptr::read_volatile(portsc_ptr);
+                let speed = (post_portsc >> 10) & 0xF;
                 // Issue Enable Slot Command on Command Ring
-                rt.enqueue_cmd_and_ring(0, 0, drivers::usb_xhci::TRB_TYPE_ENABLE_SLOT_CMD);
-                for _ in 0..50_000 {
-                    let evs = rt.drain_event_ring();
-                    for ev in evs {
-                        let ev_type = (ev.control >> 10) & 0x3F;
-                        if ev_type == drivers::usb_xhci::TRB_TYPE_CMD_COMPLETION_EVENT as u32 {
-                            let cc = (ev.status >> 24) & 0xFF;
-                            if cc == 1 {
-                                slots_enabled = slots_enabled.saturating_add(1);
-                            }
+                rt.enqueue_cmd_and_ring(0, 0, drivers::usb_xhci::TRB_TYPE_ENABLE_SLOT_CMD, 0);
+                if let Some((cc, slot_id)) = rt.wait_cmd_completion() {
+                    if cc == 1 && slot_id > 0 && slot_id <= enabled_slots {
+                        slots_enabled = slots_enabled.saturating_add(1);
+                        if rt.setup_hid_slot(dcbaa_va, slot_id, (port + 1) as u8, speed, ctx_size) {
+                            hid_endpoints_configured = hid_endpoints_configured.saturating_add(1);
                         }
                     }
-                    if slots_enabled >= connected_ports {
-                        break;
-                    }
-                    core::hint::spin_loop();
                 }
             }
         }
 
-        // Drain any initial Port Status Change events
-        let _ = rt.drain_event_ring();
+        // Drain any initial Port Status Change events and process any early HID reports.
+        let init_evs = rt.drain_event_ring();
+        rt.process_transfer_events(&init_evs);
+        bm_guard.disarm();
         *XHCI_RUNTIME.lock() = Some(rt);
 
         Some(XhciRuntimeSummary {
@@ -1130,11 +1566,13 @@ pub fn init_xhci_hw() -> Option<XhciRuntimeSummary> {
             max_ports,
             connected_ports,
             slots_enabled,
+            hid_endpoints_configured,
         })
     }
 }
 
-/// Non-blocking timer-tick poll draining xHCI Event Ring completions (safe from timer hook).
+/// Non-blocking timer-tick poll draining xHCI Event Ring completions and dispatching
+/// completed USB HID Interrupt-IN reports into `/dev/input/event0` & `/dev/input/event1`.
 pub fn poll_xhci_events_tick() {
     // Poll every 10 ms (~100 Hz) to keep timer overhead negligible.
     if (XHCI_POLL_DIVIDER.fetch_add(1, Ordering::Relaxed) % 10) != 0 {
@@ -1147,6 +1585,9 @@ pub fn poll_xhci_events_tick() {
         return;
     };
     unsafe {
-        let _ = rt.drain_event_ring();
+        let evs = rt.drain_event_ring();
+        if !evs.is_empty() {
+            rt.process_transfer_events(&evs);
+        }
     }
 }

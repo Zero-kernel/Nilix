@@ -3279,18 +3279,23 @@ pub fn try_background_drain() {
     flush_new_events_to_durable_sink();
 }
 
-static LAST_DURABLE_EXPORTED_ID: AtomicU64 = AtomicU64::new(0);
+static NEXT_UNEXPORTED_AUDIT_ID: AtomicU64 = AtomicU64::new(0);
+static DURABLE_FLUSH_LOCK: Mutex<()> = Mutex::new(());
 
 /// Copy up to 16 newly finalized audit events out of `AUDIT_RING` without holding
 /// the ring lock across durable-sink writes or heap allocations.
+/// Advances `NEXT_UNEXPORTED_AUDIT_ID` only after each event's durable write succeeds,
+/// stopping at the first error or lock contention so no frame is skipped.
 fn flush_new_events_to_durable_sink() {
-    if durable_sink::global_durable_sink_stats().is_none() {
+    if !durable_sink::is_durable_sink_enabled() {
         return;
     }
-    let last_id = LAST_DURABLE_EXPORTED_ID.load(Ordering::Acquire);
+    let Some(_flush_guard) = DURABLE_FLUSH_LOCK.try_lock() else {
+        return;
+    };
+    let next_id = NEXT_UNEXPORTED_AUDIT_ID.load(Ordering::Acquire);
     let mut batch: [Option<AuditEvent>; 16] = [None; 16];
     let mut count = 0usize;
-    let mut max_id = last_id;
     if let Some(guard) = AUDIT_RING.0.try_lock() {
         if let Some(ref ring) = *guard {
             let cap = ring.buf.len();
@@ -3298,11 +3303,8 @@ fn flush_new_events_to_durable_sink() {
                 for i in 0..ring.len {
                     let idx = (ring.head + i) % cap;
                     if let Some(ref ev) = ring.buf[idx] {
-                        if ev.id > last_id {
+                        if ev.id >= next_id {
                             batch[count] = Some(*ev);
-                            if ev.id > max_id {
-                                max_id = ev.id;
-                            }
                             count += 1;
                             if count == batch.len() {
                                 break;
@@ -3314,10 +3316,17 @@ fn flush_new_events_to_durable_sink() {
         }
     }
     if count > 0 {
+        let mut committed_next_id = next_id;
         for ev in batch.iter().take(count).flatten() {
-            durable_sink::export_event_if_enabled(ev);
+            if durable_sink::export_event_if_enabled(ev) {
+                committed_next_id = ev.id.saturating_add(1);
+            } else {
+                break;
+            }
         }
-        LAST_DURABLE_EXPORTED_ID.store(max_id, Ordering::Release);
+        if committed_next_id > next_id {
+            NEXT_UNEXPORTED_AUDIT_ID.store(committed_next_id, Ordering::Release);
+        }
     }
 }
 

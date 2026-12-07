@@ -19,7 +19,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use mm::{AdmittedVec, HeapClass};
-use spin::Mutex;
+use spin::{Mutex, RwLock};
 
 use crate::{Bio, BioOp, BlockDevice, BlockError, DurabilityGuarantee, DEFAULT_SECTOR_SIZE};
 
@@ -56,13 +56,103 @@ pub struct DmTableEntry {
     pub kind: DmTargetKind,
 }
 
-/// Device-mapper virtual block device composed of validated [`DmTableEntry`] targets.
-pub struct DmDevice {
-    name: String,
+/// Validated device-mapper mapping table snapshot.
+struct DmTable {
     sector_size: u32,
     total_sectors: u64,
     read_only: bool,
-    table: Vec<DmTableEntry>,
+    entries: Vec<DmTableEntry>,
+}
+
+impl DmTable {
+    fn try_new(
+        sector_size: u32,
+        read_only: bool,
+        entries: Vec<DmTableEntry>,
+    ) -> Result<Self, BlockError> {
+        if entries.is_empty()
+            || entries.len() > DM_MAX_TARGETS
+            || sector_size < DEFAULT_SECTOR_SIZE
+            || !sector_size.is_power_of_two()
+        {
+            return Err(BlockError::Invalid);
+        }
+
+        let mut expected_logical = 0u64;
+        let mut any_ro = read_only;
+        for entry in &entries {
+            if entry.sector_count == 0 || entry.logical_start != expected_logical {
+                return Err(BlockError::Invalid);
+            }
+            expected_logical = expected_logical
+                .checked_add(entry.sector_count)
+                .ok_or(BlockError::Invalid)?;
+            match &entry.kind {
+                DmTargetKind::Linear {
+                    target,
+                    start_sector,
+                }
+                | DmTargetKind::Crypt {
+                    target,
+                    start_sector,
+                    ..
+                } => {
+                    if target.sector_size() != sector_size {
+                        return Err(BlockError::Invalid);
+                    }
+                    let phys_end = start_sector
+                        .checked_add(entry.sector_count)
+                        .ok_or(BlockError::Invalid)?;
+                    if phys_end > target.capacity_sectors() {
+                        return Err(BlockError::Invalid);
+                    }
+                    if target.is_read_only() {
+                        any_ro = true;
+                    }
+                }
+                DmTargetKind::Zero | DmTargetKind::Error => {}
+            }
+        }
+
+        Ok(Self {
+            sector_size,
+            total_sectors: expected_logical,
+            read_only: any_ro,
+            entries,
+        })
+    }
+
+    fn find_entry(&self, logical_sector: u64) -> Option<&DmTableEntry> {
+        self.entries.iter().find(|e| {
+            logical_sector >= e.logical_start
+                && logical_sector < e.logical_start.saturating_add(e.sector_count)
+        })
+    }
+
+    fn validate_io(&self, sector: u64, byte_len: usize) -> Result<u64, BlockError> {
+        let ssz = self.sector_size as usize;
+        if byte_len == 0 || (byte_len % ssz) != 0 {
+            return Err(BlockError::Invalid);
+        }
+        let sectors = (byte_len / ssz) as u64;
+        let end = sector.checked_add(sectors).ok_or(BlockError::Invalid)?;
+        if end > self.total_sectors {
+            return Err(BlockError::Invalid);
+        }
+        Ok(sectors)
+    }
+}
+
+struct DmTableState {
+    active: Option<DmTable>,
+    inactive: Option<DmTable>,
+    suspended: bool,
+}
+
+/// Device-mapper virtual block device with atomic live table reload (`active`/`inactive`).
+pub struct DmDevice {
+    name: String,
+    state: RwLock<DmTableState>,
 }
 
 /// Derive a deterministic 512-byte (or `sector_size`-byte) ChaCha-like sector
@@ -124,58 +214,13 @@ pub fn crypt_transform_sector(key: &[u8; 32], sector_iv: u64, sector_buf: &mut [
 }
 
 impl DmDevice {
-    /// Construct a validated device-mapper virtual device from a contiguous table.
-    pub fn try_new(
-        name: &str,
-        sector_size: u32,
-        read_only: bool,
-        entries: Vec<DmTableEntry>,
-    ) -> Result<Arc<Self>, BlockError> {
-        if name.is_empty()
-            || entries.is_empty()
-            || entries.len() > DM_MAX_TARGETS
-            || sector_size < DEFAULT_SECTOR_SIZE
-            || !sector_size.is_power_of_two()
-        {
+    /// Construct an empty device-mapper block device (used by `DM_DEV_CREATE` so
+    /// one persistent `Arc<DmDevice>` survives all subsequent `DM_TABLE_LOAD` +
+    /// `DM_DEV_SUSPEND` resume swaps).
+    pub fn try_new_empty(name: &str) -> Result<Arc<Self>, BlockError> {
+        if name.is_empty() {
             return Err(BlockError::Invalid);
         }
-
-        let mut expected_logical = 0u64;
-        let mut any_ro = read_only;
-        for entry in &entries {
-            if entry.sector_count == 0 || entry.logical_start != expected_logical {
-                return Err(BlockError::Invalid);
-            }
-            expected_logical = expected_logical
-                .checked_add(entry.sector_count)
-                .ok_or(BlockError::Invalid)?;
-            match &entry.kind {
-                DmTargetKind::Linear {
-                    target,
-                    start_sector,
-                }
-                | DmTargetKind::Crypt {
-                    target,
-                    start_sector,
-                    ..
-                } => {
-                    if target.sector_size() != sector_size {
-                        return Err(BlockError::Invalid);
-                    }
-                    let phys_end = start_sector
-                        .checked_add(entry.sector_count)
-                        .ok_or(BlockError::Invalid)?;
-                    if phys_end > target.capacity_sectors() {
-                        return Err(BlockError::Invalid);
-                    }
-                    if target.is_read_only() {
-                        any_ro = true;
-                    }
-                }
-                DmTargetKind::Zero | DmTargetKind::Error => {}
-            }
-        }
-
         let mut owned_name = String::new();
         owned_name
             .try_reserve(name.len())
@@ -184,32 +229,85 @@ impl DmDevice {
 
         Arc::try_new(Self {
             name: owned_name,
-            sector_size,
-            total_sectors: expected_logical,
-            read_only: any_ro,
-            table: entries,
+            state: RwLock::new(DmTableState {
+                active: None,
+                inactive: None,
+                suspended: false,
+            }),
         })
         .map_err(|_| BlockError::NoMem)
     }
 
-    fn find_entry(&self, logical_sector: u64) -> Option<&DmTableEntry> {
-        self.table.iter().find(|e| {
-            logical_sector >= e.logical_start
-                && logical_sector < e.logical_start.saturating_add(e.sector_count)
+    /// Construct a validated device-mapper virtual device with an immediately active table.
+    pub fn try_new(
+        name: &str,
+        sector_size: u32,
+        read_only: bool,
+        entries: Vec<DmTableEntry>,
+    ) -> Result<Arc<Self>, BlockError> {
+        if name.is_empty() {
+            return Err(BlockError::Invalid);
+        }
+        let table = DmTable::try_new(sector_size, read_only, entries)?;
+        let mut owned_name = String::new();
+        owned_name
+            .try_reserve(name.len())
+            .map_err(|_| BlockError::NoMem)?;
+        owned_name.push_str(name);
+
+        Arc::try_new(Self {
+            name: owned_name,
+            state: RwLock::new(DmTableState {
+                active: Some(table),
+                inactive: None,
+                suspended: false,
+            }),
         })
+        .map_err(|_| BlockError::NoMem)
     }
 
-    fn validate_io(&self, sector: u64, byte_len: usize) -> Result<u64, BlockError> {
-        let ssz = self.sector_size as usize;
-        if byte_len == 0 || (byte_len % ssz) != 0 {
-            return Err(BlockError::Invalid);
+    /// Stage a new validated table into the `inactive` slot (`DM_TABLE_LOAD`).
+    /// Does not disturb live I/O on the `active` table until resume swaps it in.
+    pub fn stage_inactive_table(
+        &self,
+        sector_size: u32,
+        read_only: bool,
+        entries: Vec<DmTableEntry>,
+    ) -> Result<(), BlockError> {
+        let table = DmTable::try_new(sector_size, read_only, entries)?;
+        let mut st = self.state.write();
+        st.inactive = Some(table);
+        Ok(())
+    }
+
+    /// Suspend (`suspend = true`) or resume (`suspend = false`, atomically activating
+    /// any staged `inactive` table after draining in-flight I/O via the write lock).
+    pub fn set_suspended(&self, suspend: bool) {
+        let mut st = self.state.write();
+        if suspend {
+            st.suspended = true;
+        } else {
+            if let Some(next_table) = st.inactive.take() {
+                st.active = Some(next_table);
+            }
+            st.suspended = false;
         }
-        let sectors = (byte_len / ssz) as u64;
-        let end = sector.checked_add(sectors).ok_or(BlockError::Invalid)?;
-        if end > self.total_sectors {
-            return Err(BlockError::Invalid);
-        }
-        Ok(sectors)
+    }
+
+    fn snapshot_counts(&self) -> (u32, u32, bool, bool) {
+        let st = self.state.read();
+        let active_targets = st
+            .active
+            .as_ref()
+            .map(|t| t.entries.len() as u32)
+            .unwrap_or(0);
+        let inactive_targets = st
+            .inactive
+            .as_ref()
+            .map(|t| t.entries.len() as u32)
+            .unwrap_or(0);
+        let read_only = st.active.as_ref().is_some_and(|t| t.read_only);
+        (active_targets, inactive_targets, st.suspended, read_only)
     }
 }
 
@@ -219,15 +317,29 @@ impl BlockDevice for DmDevice {
     }
 
     fn sector_size(&self) -> u32 {
-        self.sector_size
+        self.state
+            .read()
+            .active
+            .as_ref()
+            .map(|t| t.sector_size)
+            .unwrap_or(DEFAULT_SECTOR_SIZE)
     }
 
     fn capacity_sectors(&self) -> u64 {
-        self.total_sectors
+        self.state
+            .read()
+            .active
+            .as_ref()
+            .map(|t| t.total_sectors)
+            .unwrap_or(0)
     }
 
     fn is_read_only(&self) -> bool {
-        self.read_only
+        self.state
+            .read()
+            .active
+            .as_ref()
+            .is_some_and(|t| t.read_only)
     }
 
     fn dev_major(&self) -> u32 {
@@ -235,13 +347,18 @@ impl BlockDevice for DmDevice {
     }
 
     fn read_sync(&self, sector: u64, buf: &mut [u8]) -> Result<usize, BlockError> {
-        let total_req_sectors = self.validate_io(sector, buf.len())?;
-        let ssz = self.sector_size as usize;
+        let st = self.state.read();
+        if st.suspended {
+            return Err(BlockError::Busy);
+        }
+        let table = st.active.as_ref().ok_or(BlockError::Offline)?;
+        let total_req_sectors = table.validate_io(sector, buf.len())?;
+        let ssz = table.sector_size as usize;
         let mut cur_sector = sector;
         let mut done_sectors = 0u64;
 
         while done_sectors < total_req_sectors {
-            let entry = self.find_entry(cur_sector).ok_or(BlockError::Invalid)?;
+            let entry = table.find_entry(cur_sector).ok_or(BlockError::Invalid)?;
             let offset_in_entry = cur_sector - entry.logical_start;
             let avail = entry.sector_count - offset_in_entry;
             let chunk_sectors = (total_req_sectors - done_sectors).min(avail);
@@ -266,7 +383,7 @@ impl BlockDevice for DmDevice {
                     for s in 0..chunk_sectors {
                         let s_off = (s as usize) * ssz;
                         let iv = iv_offset.wrapping_add(cur_sector.wrapping_add(s));
-                        crypt_transform_sector(key, iv, &mut slice[s_off..s_off + ssz]);
+                        crypt_transform_sector(&key, iv, &mut slice[s_off..s_off + ssz]);
                     }
                 }
                 DmTargetKind::Zero => {
@@ -284,16 +401,21 @@ impl BlockDevice for DmDevice {
     }
 
     fn write_sync(&self, sector: u64, buf: &[u8]) -> Result<usize, BlockError> {
-        if self.read_only {
+        let st = self.state.read();
+        if st.suspended {
+            return Err(BlockError::Busy);
+        }
+        let table = st.active.as_ref().ok_or(BlockError::Offline)?;
+        if table.read_only {
             return Err(BlockError::ReadOnly);
         }
-        let total_req_sectors = self.validate_io(sector, buf.len())?;
-        let ssz = self.sector_size as usize;
+        let total_req_sectors = table.validate_io(sector, buf.len())?;
+        let ssz = table.sector_size as usize;
         let mut cur_sector = sector;
         let mut done_sectors = 0u64;
 
         while done_sectors < total_req_sectors {
-            let entry = self.find_entry(cur_sector).ok_or(BlockError::Invalid)?;
+            let entry = table.find_entry(cur_sector).ok_or(BlockError::Invalid)?;
             let offset_in_entry = cur_sector - entry.logical_start;
             let avail = entry.sector_count - offset_in_entry;
             let chunk_sectors = (total_req_sectors - done_sectors).min(avail);
@@ -320,7 +442,7 @@ impl BlockDevice for DmDevice {
                         let s_off = (s as usize) * ssz;
                         let iv = iv_offset.wrapping_add(cur_sector.wrapping_add(s));
                         crypt_transform_sector(
-                            key,
+                            &key,
                             iv,
                             &mut enc.as_mut_slice()[s_off..s_off + ssz],
                         );
@@ -340,7 +462,12 @@ impl BlockDevice for DmDevice {
     }
 
     fn flush(&self) -> Result<(), BlockError> {
-        for entry in &self.table {
+        let st = self.state.read();
+        if st.suspended {
+            return Err(BlockError::Busy);
+        }
+        let table = st.active.as_ref().ok_or(BlockError::Offline)?;
+        for entry in &table.entries {
             match &entry.kind {
                 DmTargetKind::Linear { target, .. } | DmTargetKind::Crypt { target, .. } => {
                     target.flush()?;
@@ -353,8 +480,12 @@ impl BlockDevice for DmDevice {
     }
 
     fn durability(&self) -> DurabilityGuarantee {
+        let st = self.state.read();
+        let Some(table) = st.active.as_ref() else {
+            return DurabilityGuarantee::Unsupported;
+        };
         let mut strongest = DurabilityGuarantee::WriteThrough;
-        for entry in &self.table {
+        for entry in &table.entries {
             if let DmTargetKind::Linear { target, .. } | DmTargetKind::Crypt { target, .. } =
                 &entry.kind
             {
@@ -371,6 +502,7 @@ impl BlockDevice for DmDevice {
     }
 
     fn submit_bio(&self, mut bio: Bio) -> Result<(), BlockError> {
+        let ssz = self.sector_size() as usize;
         let result = match bio.op {
             BioOp::Flush => self.flush().map(|()| 0),
             BioOp::Read => {
@@ -378,7 +510,6 @@ impl BlockDevice for DmDevice {
                 let mut total = 0usize;
                 let mut err = None;
                 for vec in bio.vecs.as_mut_slice().iter_mut() {
-                    let ssz = self.sector_size as usize;
                     let len = vec.len();
                     if len == 0 || (len % ssz) != 0 {
                         err = Some(BlockError::Invalid);
@@ -405,7 +536,6 @@ impl BlockDevice for DmDevice {
                 let mut total = 0usize;
                 let mut err = None;
                 for vec in bio.vecs.as_slice().iter() {
-                    let ssz = self.sector_size as usize;
                     let len = vec.len();
                     if len == 0 || (len % ssz) != 0 {
                         err = Some(BlockError::Invalid);
@@ -441,6 +571,7 @@ pub struct DmSlotInfo {
     pub dev_name: String,
     pub minor: u32,
     pub active_targets: u32,
+    pub inactive_targets: u32,
     pub suspended: bool,
     pub read_only: bool,
 }
@@ -449,8 +580,23 @@ struct DmSlot {
     name: String,
     dev_name: String,
     minor: u32,
-    device: Option<Arc<DmDevice>>,
-    suspended: bool,
+    device: Arc<DmDevice>,
+}
+
+impl DmSlot {
+    fn info(&self) -> DmSlotInfo {
+        let (active_targets, inactive_targets, suspended, read_only) =
+            self.device.snapshot_counts();
+        DmSlotInfo {
+            name: self.name.clone(),
+            dev_name: self.dev_name.clone(),
+            minor: self.minor,
+            active_targets,
+            inactive_targets,
+            suspended,
+            read_only,
+        }
+    }
 }
 
 /// Global `/dev/mapper/control` registry managing up to 32 virtual DM devices.
@@ -469,7 +615,8 @@ impl DmControlRegistry {
         }
     }
 
-    pub fn create(&mut self, name: &str) -> Result<DmSlotInfo, BlockError> {
+    /// Create a device-mapper slot and its single persistent `Arc<DmDevice>`.
+    pub fn create(&mut self, name: &str) -> Result<(DmSlotInfo, Arc<DmDevice>), BlockError> {
         if name.is_empty() || name.len() > 127 || self.slots.len() >= Self::MAX_DEVICES {
             return Err(BlockError::Invalid);
         }
@@ -477,72 +624,54 @@ impl DmControlRegistry {
             return Err(BlockError::Busy);
         }
         let minor = self.next_minor;
-        self.next_minor = self.next_minor.saturating_add(1);
         let dev_name = format!("dm-{}", minor);
         let mut owned_name = String::new();
         owned_name
             .try_reserve_exact(name.len())
             .map_err(|_| BlockError::NoMem)?;
         owned_name.push_str(name);
-        let info = DmSlotInfo {
-            name: owned_name.clone(),
-            dev_name: dev_name.clone(),
-            minor,
-            active_targets: 0,
-            suspended: false,
-            read_only: false,
-        };
-        self.slots.push(DmSlot {
+        let device = DmDevice::try_new_empty(&dev_name)?;
+        self.next_minor = self.next_minor.saturating_add(1);
+        let slot = DmSlot {
             name: owned_name,
             dev_name,
             minor,
-            device: None,
-            suspended: false,
-        });
-        Ok(info)
+            device: Arc::clone(&device),
+        };
+        let info = slot.info();
+        self.slots.push(slot);
+        Ok((info, device))
     }
 
+    /// Stage an inactive table onto the existing persistent `Arc<DmDevice>` (`DM_TABLE_LOAD`).
+    /// The staged table takes effect atomically when `DM_DEV_SUSPEND` resumes the device.
     pub fn load_table(
         &mut self,
         name: &str,
         sector_size: u32,
         read_only: bool,
         entries: Vec<DmTableEntry>,
-    ) -> Result<(DmSlotInfo, Arc<DmDevice>), BlockError> {
+    ) -> Result<DmSlotInfo, BlockError> {
         let slot = self
             .slots
-            .iter_mut()
+            .iter()
             .find(|s| s.name == name)
             .ok_or(BlockError::NotFound)?;
-        let target_count = entries.len() as u32;
-        let dev = DmDevice::try_new(&slot.dev_name, sector_size, read_only, entries)?;
-        slot.device = Some(Arc::clone(&dev));
-        let info = DmSlotInfo {
-            name: slot.name.clone(),
-            dev_name: slot.dev_name.clone(),
-            minor: slot.minor,
-            active_targets: target_count,
-            suspended: slot.suspended,
-            read_only: dev.is_read_only(),
-        };
-        Ok((info, dev))
+        slot.device
+            .stage_inactive_table(sector_size, read_only, entries)?;
+        Ok(slot.info())
     }
 
+    /// Suspend (`suspended = true`) or resume (`suspended = false`, atomically promoting
+    /// any staged inactive table to active on the SAME `Arc<DmDevice>`).
     pub fn set_suspended(&mut self, name: &str, suspended: bool) -> Result<DmSlotInfo, BlockError> {
         let slot = self
             .slots
-            .iter_mut()
+            .iter()
             .find(|s| s.name == name)
             .ok_or(BlockError::NotFound)?;
-        slot.suspended = suspended;
-        Ok(DmSlotInfo {
-            name: slot.name.clone(),
-            dev_name: slot.dev_name.clone(),
-            minor: slot.minor,
-            active_targets: slot.device.as_ref().map(|d| d.table.len() as u32).unwrap_or(0),
-            suspended: slot.suspended,
-            read_only: slot.device.as_ref().is_some_and(|d| d.is_read_only()),
-        })
+        slot.device.set_suspended(suspended);
+        Ok(slot.info())
     }
 
     pub fn status(&self, name: &str) -> Result<DmSlotInfo, BlockError> {
@@ -551,14 +680,7 @@ impl DmControlRegistry {
             .iter()
             .find(|s| s.name == name)
             .ok_or(BlockError::NotFound)?;
-        Ok(DmSlotInfo {
-            name: slot.name.clone(),
-            dev_name: slot.dev_name.clone(),
-            minor: slot.minor,
-            active_targets: slot.device.as_ref().map(|d| d.table.len() as u32).unwrap_or(0),
-            suspended: slot.suspended,
-            read_only: slot.device.as_ref().is_some_and(|d| d.is_read_only()),
-        })
+        Ok(slot.info())
     }
 
     pub fn remove(&mut self, name: &str) -> Result<String, BlockError> {
@@ -580,17 +702,7 @@ impl DmControlRegistry {
     }
 
     pub fn list(&self) -> Vec<DmSlotInfo> {
-        self.slots
-            .iter()
-            .map(|slot| DmSlotInfo {
-                name: slot.name.clone(),
-                dev_name: slot.dev_name.clone(),
-                minor: slot.minor,
-                active_targets: slot.device.as_ref().map(|d| d.table.len() as u32).unwrap_or(0),
-                suspended: slot.suspended,
-                read_only: slot.device.as_ref().is_some_and(|d| d.is_read_only()),
-            })
-            .collect()
+        self.slots.iter().map(DmSlot::info).collect()
     }
 }
 
@@ -749,5 +861,27 @@ mod tests {
         // Error target fails closed with Io.
         assert_eq!(dm.read_sync(6, &mut z), Err(BlockError::Io));
         assert_eq!(dm.write_sync(6, &plain), Err(BlockError::Io));
+
+        // Atomic live table reload on the SAME Arc<DmDevice>: stage inactive -> suspend -> resume.
+        let mut reload_tbl = Vec::new();
+        reload_tbl.push(DmTableEntry {
+            logical_start: 0,
+            sector_count: 8,
+            kind: DmTargetKind::Zero,
+        });
+        dm.stage_inactive_table(512, false, reload_tbl)
+            .expect("stage inactive table");
+        // Active table still serves crypt data before resume.
+        let mut still_active = [0u8; 512];
+        dm.read_sync(1, &mut still_active)
+            .expect("active before resume");
+        assert_eq!(still_active, plain);
+        dm.set_suspended(true);
+        assert_eq!(dm.read_sync(1, &mut still_active), Err(BlockError::Busy));
+        dm.set_suspended(false);
+        // Same Arc<DmDevice> now serves the atomically swapped Zero table.
+        dm.read_sync(1, &mut still_active)
+            .expect("new table after resume");
+        assert!(still_active.iter().all(|&b| b == 0));
     }
 }

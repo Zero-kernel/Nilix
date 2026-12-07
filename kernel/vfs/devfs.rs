@@ -155,8 +155,7 @@ impl DevFs {
             .expect("devfs: boot /dev/fb0 registration OOM");
 
         // `/dev/dri/card0` (226:0) DRM/KMS & VirtIO-GPU display device
-        let mut dri_entries: FallibleOrderedMap<String, Arc<dyn Inode>> =
-            FallibleOrderedMap::new();
+        let mut dri_entries: FallibleOrderedMap<String, Arc<dyn Inode>> = FallibleOrderedMap::new();
         dri_entries
             .try_reserve_exact(1)
             .expect("devfs: boot /dev/dri slot reservation OOM");
@@ -180,13 +179,15 @@ impl DevFs {
             .expect("devfs: boot /dev/dsp registration OOM");
 
         // `/dev/snd/{controlC0,pcmC0D0p}` (116:0, 116:16) ALSA sound devices
-        let mut snd_entries: FallibleOrderedMap<String, Arc<dyn Inode>> =
-            FallibleOrderedMap::new();
+        let mut snd_entries: FallibleOrderedMap<String, Arc<dyn Inode>> = FallibleOrderedMap::new();
         snd_entries
             .try_reserve_exact(2)
             .expect("devfs: boot /dev/snd slot reservation OOM");
         snd_entries
-            .try_insert("controlC0".into(), Arc::new(AlsaControlDevInode::new(fs_id)))
+            .try_insert(
+                "controlC0".into(),
+                Arc::new(AlsaControlDevInode::new(fs_id)),
+            )
             .expect("devfs: boot /dev/snd/controlC0 registration OOM");
         snd_entries
             .try_insert("pcmC0D0p".into(), Arc::new(AlsaPcmDevInode::new(fs_id)))
@@ -1328,6 +1329,10 @@ pub(crate) fn is_tty0_dev_inode(inode: &dyn Inode) -> bool {
     inode.as_any().is::<Tty0DevInode>()
 }
 
+/// Disjoint page-cache inode ID reserved for `/dev/dri/card0` dumb-buffer mappings
+/// (Ext2 uses `1..`, RamFS uses `(1 << 63) | 1..`, DRM uses `(1 << 62) | 1`).
+const DRM_CARD_PAGE_CACHE_ID: u64 = (1u64 << 62) | 1;
+
 /// `/dev/dri/card0` (226:0) Linux DRM/KMS & VirtIO-GPU display device.
 struct DrmCardInode {
     fs_id: u64,
@@ -1349,6 +1354,68 @@ impl Inode for DrmCardInode {
     }
     fn is_mmap_capable(&self) -> bool {
         true
+    }
+    fn mmap_get_page(&self, page_index: u64) -> Result<Arc<mm::PageCacheEntry>, FsError> {
+        let page_cache_owner = kernel_core::process::current_cgroup_id().unwrap_or(0);
+        let alloc_pfn = || -> Option<u64> {
+            let frame = mm::buddy_allocator::alloc_physical_pages(1)?;
+            Some(frame.start_address().as_u64() / mm::PAGE_SIZE as u64)
+        };
+        let page = mm::page_cache::read_page(
+            DRM_CARD_PAGE_CACHE_ID,
+            page_index,
+            page_cache_owner,
+            |cgroup_id, bytes| kernel_core::cgroup::try_charge_memory(cgroup_id, bytes).is_ok(),
+            kernel_core::cgroup::uncharge_memory,
+            alloc_pfn,
+            |page_entry: &mm::PageCacheEntry| {
+                #[cfg(not(any(test, feature = "host_harness")))]
+                {
+                    let mut tmp = [0u8; mm::PAGE_SIZE];
+                    let off = page_index.saturating_mul(mm::PAGE_SIZE as u64);
+                    let _ = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+                        drm.read_dumb_at(off, &mut tmp)
+                    });
+                    let virt = (page_entry.physical_address()
+                        + mm::page_table::PHYSICAL_MEMORY_OFFSET)
+                        as *mut u8;
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(tmp.as_ptr(), virt, mm::PAGE_SIZE);
+                    }
+                }
+                #[cfg(any(test, feature = "host_harness"))]
+                {
+                    let _ = page_entry;
+                }
+                Ok(())
+            },
+        )
+        .ok_or(FsError::NoMem)?;
+        page.put();
+        Ok(page)
+    }
+    fn mmap_sync_page(
+        &self,
+        page_index: u64,
+        page: &mm::PageCacheEntry,
+        _sync_to_disk: bool,
+    ) -> Result<(), FsError> {
+        let mut tmp = [0u8; mm::PAGE_SIZE];
+        #[cfg(not(any(test, feature = "host_harness")))]
+        {
+            let virt =
+                (page.physical_address() + mm::page_table::PHYSICAL_MEMORY_OFFSET) as *const u8;
+            unsafe {
+                core::ptr::copy_nonoverlapping(virt, tmp.as_mut_ptr(), mm::PAGE_SIZE);
+            }
+        }
+        #[cfg(any(test, feature = "host_harness"))]
+        {
+            let _ = page;
+        }
+        let off = page_index.saturating_mul(mm::PAGE_SIZE as u64);
+        let _ = drivers::drm_virtio_gpu::with_drm_device(|drm| drm.write_dumb_at(off, &tmp));
+        Ok(())
     }
     fn stat(&self) -> Result<Stat, FsError> {
         let aperture = drivers::drm_virtio_gpu::with_drm_device(|drm| drm.mmap_aperture_bytes());
@@ -1389,6 +1456,56 @@ impl Inode for DrmCardInode {
     }
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+}
+
+/// Synchronize any resident `MAP_SHARED` page-cache pages covering `[offset, offset + size)`
+/// back into the DRM dumb-buffer backing store before scanout (`PAGE_FLIP` / `SETCRTC`).
+pub(crate) fn flush_drm_dumb_pages(offset: u64, size: u64) {
+    if size == 0 {
+        return;
+    }
+    let first_page = offset / mm::PAGE_SIZE as u64;
+    let last_page = offset.saturating_add(size).saturating_sub(1) / mm::PAGE_SIZE as u64;
+    let mut next = first_page;
+    while let Some(page) = mm::PAGE_CACHE.next_inode_page(DRM_CARD_PAGE_CACHE_ID, next, last_page) {
+        let page_index = page.index;
+        #[cfg(not(any(test, feature = "host_harness")))]
+        {
+            let mut tmp = [0u8; mm::PAGE_SIZE];
+            let virt =
+                (page.physical_address() + mm::page_table::PHYSICAL_MEMORY_OFFSET) as *const u8;
+            unsafe {
+                core::ptr::copy_nonoverlapping(virt, tmp.as_mut_ptr(), mm::PAGE_SIZE);
+            }
+            let off = page_index.saturating_mul(mm::PAGE_SIZE as u64);
+            let _ = drivers::drm_virtio_gpu::with_drm_device(|drm| drm.write_dumb_at(off, &tmp));
+        }
+        mm::PAGE_CACHE.clear_dirty(&page);
+        page.put();
+        match page_index.checked_add(1) {
+            Some(n) if n <= last_page => next = n,
+            _ => break,
+        }
+    }
+}
+
+/// Drop cached pages covering a destroyed DRM dumb buffer so reused handles start clean.
+pub(crate) fn invalidate_drm_dumb_pages(offset: u64, size: u64) {
+    if size == 0 {
+        return;
+    }
+    let first_page = offset / mm::PAGE_SIZE as u64;
+    let last_page = offset.saturating_add(size).saturating_sub(1) / mm::PAGE_SIZE as u64;
+    let mut next = first_page;
+    while let Some(page) = mm::PAGE_CACHE.next_inode_page(DRM_CARD_PAGE_CACHE_ID, next, last_page) {
+        let page_index = page.index;
+        page.put();
+        let _ = mm::PAGE_CACHE.remove_from_cache(DRM_CARD_PAGE_CACHE_ID, page_index);
+        match page_index.checked_add(1) {
+            Some(n) if n <= last_page => next = n,
+            _ => break,
+        }
     }
 }
 
@@ -1570,7 +1687,15 @@ impl Inode for AudioDspDevInode {
         Ok(0)
     }
     fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
-        Ok(drivers::audio::GLOBAL_AUDIO.lock().write_pcm(data))
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let n = drivers::audio::GLOBAL_AUDIO.lock().write_pcm(data);
+        if n == 0 {
+            Err(FsError::Again)
+        } else {
+            Ok(n)
+        }
     }
     fn as_any(&self) -> &dyn Any {
         self
@@ -1694,7 +1819,15 @@ impl Inode for AlsaPcmDevInode {
         Ok(0)
     }
     fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
-        Ok(drivers::audio::GLOBAL_AUDIO.lock().write_pcm(data))
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let n = drivers::audio::GLOBAL_AUDIO.lock().write_pcm(data);
+        if n == 0 {
+            Err(FsError::Again)
+        } else {
+            Ok(n)
+        }
     }
     fn as_any(&self) -> &dyn Any {
         self
@@ -1936,11 +2069,8 @@ impl Inode for WatchdogDevInode {
         prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
         if !flags.is_path() {
-            if let Some(euid) = kernel_core::current_host_euid() {
-                if euid != 0 && !kernel_core::current_has_cap_rights(kernel_core::CapRights::ADMIN)
-                {
-                    return Err(FsError::PermDenied);
-                }
+            if !crate::dev_ioctls::caller_is_dev_admin() {
+                return Err(FsError::PermDenied);
             }
             drivers::bus::GLOBAL_HW_WATCHDOG.lock().enable();
         }
@@ -1951,10 +2081,8 @@ impl Inode for WatchdogDevInode {
         Err(FsError::Invalid)
     }
     fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
-        if let Some(euid) = kernel_core::current_host_euid() {
-            if euid != 0 && !kernel_core::current_has_cap_rights(kernel_core::CapRights::ADMIN) {
-                return Err(FsError::PermDenied);
-            }
+        if !crate::dev_ioctls::caller_is_dev_admin() {
+            return Err(FsError::PermDenied);
         }
         let mut wdt = drivers::bus::GLOBAL_HW_WATCHDOG.lock();
         if data.contains(&b'V') {
@@ -2742,7 +2870,12 @@ pub(crate) mod block_geometry_tests {
         );
         let snd = devfs.lookup(&root, "snd").expect("/dev/snd");
         assert_eq!(
-            devfs.lookup(&snd, "controlC0").unwrap().stat().unwrap().rdev,
+            devfs
+                .lookup(&snd, "controlC0")
+                .unwrap()
+                .stat()
+                .unwrap()
+                .rdev,
             make_dev(116, 0)
         );
         assert_eq!(
@@ -2757,7 +2890,12 @@ pub(crate) mod block_geometry_tests {
         );
         let mapper = devfs.lookup(&root, "mapper").expect("/dev/mapper");
         assert_eq!(
-            devfs.lookup(&mapper, "control").unwrap().stat().unwrap().rdev,
+            devfs
+                .lookup(&mapper, "control")
+                .unwrap()
+                .stat()
+                .unwrap()
+                .rdev,
             make_dev(10, 236)
         );
         assert_eq!(
@@ -2765,7 +2903,12 @@ pub(crate) mod block_geometry_tests {
             make_dev(254, 0)
         );
         assert_eq!(
-            devfs.lookup(&root, "watchdog").unwrap().stat().unwrap().rdev,
+            devfs
+                .lookup(&root, "watchdog")
+                .unwrap()
+                .stat()
+                .unwrap()
+                .rdev,
             make_dev(10, 130)
         );
 
