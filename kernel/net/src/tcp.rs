@@ -1451,7 +1451,8 @@ impl TcpControlBlock {
     #[inline]
     pub(crate) fn active_open_needs_timeout(&self) -> bool {
         self.state == TcpState::SynSent
-            || (self.state == TcpState::SynReceived && !self.passive_open)
+            || (self.state == TcpState::SynReceived
+                && (!self.passive_open || self.tfo_detached_from_listener))
     }
 
     /// Create a new TCB for an outgoing connection (client)
@@ -3720,27 +3721,31 @@ pub const TCP_FASTOPEN_QLEN_MAX: u32 = 1024;
 /// Maximum cached client TFO cookies per network namespace.
 const TFO_COOKIE_CACHE_MAX_PER_NS: usize = 256;
 
-/// Boot-seeded 128-bit TFO secret key (upgraded from CSPRNG when ready).
-static TFO_SECRET: Mutex<([u64; 2], bool)> = Mutex::new(([0, 0], false));
+/// Default peer MSS for TFO SYN data when the peer did not advertise one (RFC 7413 §4.1.3).
+pub const TFO_DEFAULT_PEER_MSS: u16 = 536;
 
-fn tfo_secret_keys() -> [u64; 2] {
+/// Temporary TFO blackhole suppression window after a data-bearing SYN timeout (RFC 7413 §4.1.3.1).
+pub const TFO_BLACKHOLE_MS: u64 = 60_000;
+
+/// CSPRNG-seeded 128-bit TFO secret key. Remains `None` (disabling TFO cookie
+/// issuance/validation and falling back to ordinary 3WHS) until `security::fill_random`
+/// succeeds, so predictable timestamps are never used as cookie keys.
+static TFO_SECRET: Mutex<Option<[u64; 2]>> = Mutex::new(None);
+
+fn tfo_secret_keys() -> Option<[u64; 2]> {
     let mut guard = TFO_SECRET.lock();
-    if !guard.1 {
-        let mut buf = [0u8; 16];
-        if security::fill_random(&mut buf).is_ok() {
-            let k0 = u64::from_le_bytes(buf[0..8].try_into().unwrap());
-            let k1 = u64::from_le_bytes(buf[8..16].try_into().unwrap());
-            guard.0 = [k0 ^ 0x736f_6d65_7073_6575, k1 ^ 0x646f_7261_6e64_6f6d];
-            guard.1 = true;
-        } else if guard.0 == [0, 0] {
-            let tsc = unsafe { core::arch::x86_64::_rdtsc() };
-            guard.0 = [
-                tsc ^ 0x736f_6d65_7073_6575,
-                tsc.rotate_left(29) ^ 0x646f_7261_6e64_6f6d,
-            ];
-        }
+    if let Some(keys) = *guard {
+        return Some(keys);
     }
-    guard.0
+    let mut buf = [0u8; 16];
+    if security::fill_random(&mut buf).is_ok() {
+        let k0 = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+        let k1 = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+        let keys = [k0 ^ 0x736f_6d65_7073_6575, k1 ^ 0x646f_7261_6e64_6f6d];
+        *guard = Some(keys);
+        return Some(keys);
+    }
+    None
 }
 
 #[inline]
@@ -3759,10 +3764,13 @@ fn sipround(v0: &mut u64, v1: &mut u64, v2: &mut u64, v3: &mut u64) {
 
 /// Generate a keyed SipHash-2-4 64-bit TCP Fast Open cookie for `(net_ns_id, peer_ip)`.
 ///
-/// IPv4 addresses are passed in IPv4-mapped form (`[0..10=0, 0xff, 0xff, a, b, c, d]`)
-/// or raw 16-byte canonical key so IPv4 and IPv6 namespaces never collide.
-pub fn generate_tfo_cookie(net_ns_id: u64, peer_ip: [u8; 16]) -> [u8; TCP_FASTOPEN_COOKIE_LEN] {
-    let [k0, k1] = tfo_secret_keys();
+/// Returns `None` if the CSPRNG has not yet produced strong key material (caller
+/// must fall back to ordinary 3WHS rather than issuing a predictable cookie).
+pub fn generate_tfo_cookie(
+    net_ns_id: u64,
+    peer_ip: [u8; 16],
+) -> Option<[u8; TCP_FASTOPEN_COOKIE_LEN]> {
+    let [k0, k1] = tfo_secret_keys()?;
     let mut v0 = k0 ^ 0x736f_6d65_7073_6575;
     let mut v1 = k1 ^ 0x646f_7261_6e64_6f6d;
     let mut v2 = k0 ^ 0x6c79_6765_6e65_7261;
@@ -3784,7 +3792,7 @@ pub fn generate_tfo_cookie(net_ns_id: u64, peer_ip: [u8; 16]) -> [u8; TCP_FASTOP
     for _ in 0..4 {
         sipround(&mut v0, &mut v1, &mut v2, &mut v3);
     }
-    (v0 ^ v1 ^ v2 ^ v3).to_be_bytes()
+    Some((v0 ^ v1 ^ v2 ^ v3).to_be_bytes())
 }
 
 /// Constant-time validation of a client-presented TCP Fast Open cookie.
@@ -3792,7 +3800,9 @@ pub fn validate_tfo_cookie(net_ns_id: u64, peer_ip: [u8; 16], cookie: &[u8]) -> 
     if cookie.len() != TCP_FASTOPEN_COOKIE_LEN {
         return false;
     }
-    let expected = generate_tfo_cookie(net_ns_id, peer_ip);
+    let Some(expected) = generate_tfo_cookie(net_ns_id, peer_ip) else {
+        return false;
+    };
     let mut diff = 0u8;
     for (a, b) in expected.iter().zip(cookie.iter()) {
         diff |= a ^ b;
@@ -3808,20 +3818,87 @@ pub const fn tfo_peer_key_v4(ip: Ipv4Addr) -> [u8; 16] {
     ]
 }
 
+/// Cached client-side TFO peer entry (RFC 7413 §4.1.3 & §4.1.3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TfoCacheEntry {
+    cookie: [u8; TCP_FASTOPEN_COOKIE_MAX],
+    len: u8,
+    peer_mss: u16,
+    blackhole_until_ms: u64,
+}
+
 /// Client-side per-namespace TFO cookie cache keyed by `(net_ns_id, peer_ip)`,
-/// preserving the peer's exact cookie bytes and length (RFC 7413 §4.1: even, 4..=16).
-static TFO_COOKIE_CACHE: Mutex<crate::admitted::AdmittedMap<(u64, [u8; 16]), ([u8; 16], u8)>> =
+/// preserving the peer's exact cookie bytes/length, advertised MSS, and negative
+/// blackhole backoff window.
+static TFO_COOKIE_CACHE: Mutex<crate::admitted::AdmittedMap<(u64, [u8; 16]), TfoCacheEntry>> =
     Mutex::new(crate::admitted::AdmittedMap::new(HeapClass::SocketObject));
 
-/// Look up a cached client TFO cookie `(cookie_bytes, len)` for `(net_ns_id, peer_ip)`.
-pub fn tfo_cache_lookup(net_ns_id: u64, peer_ip: [u8; 16]) -> Option<([u8; 16], u8)> {
+/// Look up an active (non-blackholed) cached client TFO cookie `(cookie_bytes, len, peer_mss)`.
+pub fn tfo_cache_lookup(
+    net_ns_id: u64,
+    peer_ip: [u8; 16],
+    now_ms: u64,
+) -> Option<([u8; 16], u8, u16)> {
     let cache = TFO_COOKIE_CACHE.lock();
-    cache.get(&(net_ns_id, peer_ip)).copied()
+    let entry = cache.get(&(net_ns_id, peer_ip))?;
+    if entry.len == 0 || (entry.blackhole_until_ms != 0 && now_ms < entry.blackhole_until_ms) {
+        return None;
+    }
+    Some((entry.cookie, entry.len, entry.peer_mss))
+}
+
+/// Returns `true` if TFO is currently suppressed for `(net_ns_id, peer_ip)` due to
+/// a recent data-bearing SYN timeout (RFC 7413 §4.1.3.1).
+pub fn tfo_is_blackholed(net_ns_id: u64, peer_ip: [u8; 16], now_ms: u64) -> bool {
+    let cache = TFO_COOKIE_CACHE.lock();
+    cache
+        .get(&(net_ns_id, peer_ip))
+        .is_some_and(|e| e.blackhole_until_ms != 0 && now_ms < e.blackhole_until_ms)
+}
+
+/// Record a data-bearing SYN timeout for `(net_ns_id, peer_ip)`, temporarily suppressing
+/// TFO for that peer so retries fall back to ordinary plain SYNs (RFC 7413 §4.1.3.1).
+pub fn tfo_cache_record_timeout(net_ns_id: u64, peer_ip: [u8; 16], now_ms: u64) {
+    let until = now_ms.saturating_add(TFO_BLACKHOLE_MS);
+    let mut cache = TFO_COOKIE_CACHE.lock();
+    let key = (net_ns_id, peer_ip);
+    if let Some(existing) = cache.get_mut(&key) {
+        existing.blackhole_until_ms = until;
+        return;
+    }
+    let ns_count = cache.iter().filter(|(k, _)| k.0 == net_ns_id).count();
+    if ns_count >= TFO_COOKIE_CACHE_MAX_PER_NS {
+        let evict_key = cache
+            .iter()
+            .find(|(k, _)| k.0 == net_ns_id)
+            .map(|(k, _)| *k);
+        if let Some(ek) = evict_key {
+            let _ = cache.remove(&ek);
+        }
+    }
+    if cache.ensure_capacity_for(1).is_ok() {
+        let _ = cache.insert_unique_reserved(
+            key,
+            TfoCacheEntry {
+                cookie: [0u8; 16],
+                len: 0,
+                peer_mss: TFO_DEFAULT_PEER_MSS,
+                blackhole_until_ms: until,
+            },
+        );
+    }
 }
 
 /// Store (or update) a client TFO cookie for `(net_ns_id, peer_ip)`, preserving
-/// RFC 7413 §4.1 cookie length (`4..=16`, even). Invalid lengths are ignored.
-pub fn tfo_cache_store(net_ns_id: u64, peer_ip: [u8; 16], cookie: [u8; 16], len: u8) {
+/// RFC 7413 §4.1 cookie length (`4..=16`, even) and the peer's advertised MSS
+/// (defaulting to IPv4 minimum 536 per RFC 7413 §4.1.3 when absent).
+pub fn tfo_cache_store(
+    net_ns_id: u64,
+    peer_ip: [u8; 16],
+    cookie: [u8; 16],
+    len: u8,
+    peer_mss: Option<u16>,
+) {
     let len_usize = usize::from(len);
     if len_usize < TCP_FASTOPEN_COOKIE_MIN
         || len_usize > TCP_FASTOPEN_COOKIE_MAX
@@ -3831,7 +3908,15 @@ pub fn tfo_cache_store(net_ns_id: u64, peer_ip: [u8; 16], cookie: [u8; 16], len:
     }
     let mut normalized = [0u8; 16];
     normalized[..len_usize].copy_from_slice(&cookie[..len_usize]);
-    let entry = (normalized, len);
+    let effective_mss = peer_mss
+        .unwrap_or(TFO_DEFAULT_PEER_MSS)
+        .clamp(TFO_DEFAULT_PEER_MSS, TCP_ETHERNET_MSS);
+    let entry = TfoCacheEntry {
+        cookie: normalized,
+        len,
+        peer_mss: effective_mss,
+        blackhole_until_ms: 0,
+    };
     let mut cache = TFO_COOKIE_CACHE.lock();
     let key = (net_ns_id, peer_ip);
     if let Some(existing) = cache.get_mut(&key) {
@@ -3840,7 +3925,6 @@ pub fn tfo_cache_store(net_ns_id: u64, peer_ip: [u8; 16], cookie: [u8; 16], len:
     }
     let ns_count = cache.iter().filter(|(k, _)| k.0 == net_ns_id).count();
     if ns_count >= TFO_COOKIE_CACHE_MAX_PER_NS {
-        // Evict one entry in this namespace to keep cache bounded.
         let evict_key = cache
             .iter()
             .find(|(k, _)| k.0 == net_ns_id)
@@ -5056,9 +5140,10 @@ mod tests {
         let opts = parse_tcp_options(req_seg.as_slice(), &hdr);
         assert_eq!(opts.fastopen, Some(([0u8; 16], 0)));
 
-        // Cookie generation, constant-time validation, namespace isolation, and wire roundtrip.
+        // Cookie generation requires CSPRNG entropy (never predictable timestamps).
+        let _ = security::rng::init_global();
         let key = tfo_peer_key_v4(src);
-        let cookie = generate_tfo_cookie(77, key);
+        let cookie = generate_tfo_cookie(77, key).expect("CSPRNG-backed TFO cookie");
         assert!(validate_tfo_cookie(77, key, &cookie));
         assert!(!validate_tfo_cookie(78, key, &cookie));
         let mut forged = cookie;
@@ -5092,19 +5177,31 @@ mod tests {
         assert_eq!(opts2.fastopen, Some((c16, 8)));
         assert_eq!(&cookie_seg.as_slice()[hdr2.header_len()..], b"GET /");
 
-        // Client cache store/lookup/cleanup preserving 8-byte AND 16-byte peer cookies.
-        tfo_cache_store(77, key, c16, 8);
-        assert_eq!(tfo_cache_lookup(77, key), Some((c16, 8)));
+        // Client cache store/lookup/cleanup preserving 8B/16B cookies, peer MSS, and blackhole backoff.
+        tfo_cache_store(77, key, c16, 8, None);
+        assert_eq!(
+            tfo_cache_lookup(77, key, 100),
+            Some((c16, 8, TFO_DEFAULT_PEER_MSS))
+        );
         let c16_full = [
             0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
             0xff, 0x01,
         ];
-        tfo_cache_store(77, key, c16_full, 16);
-        assert_eq!(tfo_cache_lookup(77, key), Some((c16_full, 16)));
+        tfo_cache_store(77, key, c16_full, 16, Some(1200));
+        assert_eq!(tfo_cache_lookup(77, key, 100), Some((c16_full, 16, 1200)));
         // Invalid odd length must be ignored without corrupting the cached entry.
-        tfo_cache_store(77, key, [0u8; 16], 7);
-        assert_eq!(tfo_cache_lookup(77, key), Some((c16_full, 16)));
+        tfo_cache_store(77, key, [0u8; 16], 7, Some(1460));
+        assert_eq!(tfo_cache_lookup(77, key, 100), Some((c16_full, 16, 1200)));
+        // Recording a data-bearing SYN timeout suppresses TFO until the backoff window expires.
+        tfo_cache_record_timeout(77, key, 100);
+        assert!(tfo_is_blackholed(77, key, 100 + TFO_BLACKHOLE_MS - 1));
+        assert_eq!(tfo_cache_lookup(77, key, 100 + TFO_BLACKHOLE_MS - 1), None);
+        assert!(!tfo_is_blackholed(77, key, 100 + TFO_BLACKHOLE_MS));
+        assert_eq!(
+            tfo_cache_lookup(77, key, 100 + TFO_BLACKHOLE_MS),
+            Some((c16_full, 16, 1200))
+        );
         tfo_cache_cleanup_namespace(77);
-        assert_eq!(tfo_cache_lookup(77, key), None);
+        assert_eq!(tfo_cache_lookup(77, key, 100), None);
     }
 }

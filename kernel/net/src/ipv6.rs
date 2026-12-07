@@ -262,10 +262,13 @@ pub fn parse_ipv6(data: &[u8]) -> Result<(Ipv6Header, &[u8]), Ipv6Error> {
 
 /// Unwrap an IPv6 Hop-by-Hop Options extension header (`next_header == 0`,
 /// RFC 8200 §4.3) immediately following the 40-byte base IPv6 header (used by
-/// MLDv1/v2 Router Alert frames). Returns `(upper_next_header, upper_payload)`.
-pub fn strip_hop_by_hop_header(next_header: u8, payload: &[u8]) -> Result<(u8, &[u8]), Ipv6Error> {
+/// MLDv1/v2 Router Alert frames). Returns `(upper_next_header, upper_payload, has_mld_router_alert)`.
+pub fn strip_hop_by_hop_header_with_ra(
+    next_header: u8,
+    payload: &[u8],
+) -> Result<(u8, &[u8], bool), Ipv6Error> {
     if next_header != IPV6_NEXT_HOP_BY_HOP {
-        return Ok((next_header, payload));
+        return Ok((next_header, payload, false));
     }
     if payload.len() < 8 {
         return Err(Ipv6Error::Truncated);
@@ -275,7 +278,38 @@ pub fn strip_hop_by_hop_header(next_header: u8, payload: &[u8]) -> Result<(u8, &
     if ext_len > payload.len() {
         return Err(Ipv6Error::InvalidPayloadLength);
     }
-    Ok((upper_next, &payload[ext_len..]))
+    // Parse RFC 8200 §4.2 TLV options to verify RFC 2711 Router Alert (type 5, len 2, val 0 = MLD).
+    let opts = &payload[2..ext_len];
+    let mut i = 0usize;
+    let mut has_mld_ra = false;
+    while i < opts.len() {
+        let opt_type = opts[i];
+        if opt_type == 0 {
+            // Pad1
+            i += 1;
+            continue;
+        }
+        if i + 2 > opts.len() {
+            return Err(Ipv6Error::Truncated);
+        }
+        let opt_len = usize::from(opts[i + 1]);
+        let opt_end = i + 2 + opt_len;
+        if opt_end > opts.len() {
+            return Err(Ipv6Error::InvalidPayloadLength);
+        }
+        if opt_type == 0x05 && opt_len == 2 && opts[i + 2] == 0x00 && opts[i + 3] == 0x00 {
+            has_mld_ra = true;
+        }
+        i = opt_end;
+    }
+    Ok((upper_next, &payload[ext_len..], has_mld_ra))
+}
+
+/// Unwrap an IPv6 Hop-by-Hop Options extension header (`next_header == 0`,
+/// RFC 8200 §4.3) immediately following the 40-byte base IPv6 header.
+pub fn strip_hop_by_hop_header(next_header: u8, payload: &[u8]) -> Result<(u8, &[u8]), Ipv6Error> {
+    let (upper_next, upper_payload, _) = strip_hop_by_hop_header_with_ra(next_header, payload)?;
+    Ok((upper_next, upper_payload))
 }
 
 /// Serialize a 40-byte IPv6 header.

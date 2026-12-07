@@ -2333,8 +2333,18 @@ fn sys_connect_inet_resolved(
                     return Err(SyscallError::ENETUNREACH);
                 }
             }
+            if dest6.sin6_scope_id != 0 {
+                let _ = resolve_ifindex_primary_ip_in_ns(socket.net_ns_id.0, dest6.sin6_scope_id)?;
+            }
             net::socket_table()
-                .connect_udp_v6(&socket, &ctx, cap_id, dst_ip6, dst_port)
+                .connect_udp_v6_scoped(
+                    &socket,
+                    &ctx,
+                    cap_id,
+                    dst_ip6,
+                    dst_port,
+                    dest6.sin6_scope_id,
+                )
                 .map_err(socket_error_to_syscall)?;
             return Ok(0);
         }
@@ -2381,22 +2391,34 @@ fn sys_connect_inet_resolved(
     // Source IP: resolve consistently with the IPv4 TX path (loopback -> 127.0.0.1,
     // external -> namespace our_ip) when unbound or bound to INADDR_ANY.
     if is_tcp && socket.tcp_fastopen_connect() {
-        // Linux TCP_FASTOPEN_CONNECT: atomically claim deferred destination under
-        // the socket operation lock when a TFO cookie is cached so concurrent
-        // connect/first-write calls cannot overwrite each other's peer.
+        // Linux TCP_FASTOPEN_CONNECT: authorize `hook_net_connect` under this
+        // connecting process and atomically claim the deferred destination under
+        // the socket operation lock when a TFO cookie is cached.
+        let src_ip = net::select_source_ip(socket.local_ip(), dst_ip, socket.net_ns_id.0);
         if net::socket_table()
-            .try_defer_fastopen_connect(socket, dst_ip, dst_port)
+            .try_defer_fastopen_connect(socket, &ctx, cap_id, src_ip, dst_ip, dst_port)
             .map_err(socket_error_to_syscall)?
         {
             return Ok(0);
         }
     }
-    complete_tcp_v4_connect(socket, &ctx, cap_id, dst_ip, dst_port, nonblock, &[]).map(|_| 0)
+    complete_tcp_v4_connect(
+        socket,
+        &ctx,
+        cap_id,
+        dst_ip,
+        dst_port,
+        nonblock,
+        &[],
+        socket.tcp_fastopen_connect(),
+    )
+    .map(|_| 0)
 }
 
 /// Complete a TCPv4 active open (optionally embedding `initial_data` inside the
 /// TFO SYN on a cached cookie hit). Returns the number of `initial_data` bytes
 /// already embedded in the SYN segment (`0` on ordinary connect or cache miss).
+#[allow(clippy::too_many_arguments)]
 fn complete_tcp_v4_connect(
     socket: &net::SocketArc,
     ctx: &lsm::ProcessCtx,
@@ -2405,26 +2427,54 @@ fn complete_tcp_v4_connect(
     dst_port: u16,
     nonblock: bool,
     initial_data: &[u8],
+    use_fastopen: bool,
 ) -> SyscallResult {
     let src_ip = net::select_source_ip(socket.local_ip(), dst_ip, socket.net_ns_id.0);
 
-    // Non-blocking connect uses zero timeout to get EINPROGRESS
-    // Blocking connect uses a reasonable timeout to avoid indefinite blocks
-    const TCP_CONNECT_TIMEOUT_NS: u64 = 5_000_000_000; // 5 seconds (for testing)
-
     // Phase 1: Build SYN (or TFO SYN+data) segment and install TCB (non-blocking)
     let (syn_result, tfo_sent) = net::socket_table()
-        .connect_with_fastopen_data(
+        .connect_with_fastopen_opts(
             socket,
             ctx,
             cap_id,
             src_ip,
             dst_ip,
             dst_port,
-            Some(0),
             initial_data,
+            use_fastopen,
         )
         .map_err(socket_error_to_syscall)?;
+
+    finish_tcp_v4_connect_tx_and_wait(
+        socket,
+        ctx,
+        cap_id,
+        dst_ip,
+        dst_port,
+        nonblock,
+        syn_result,
+        tfo_sent,
+        use_fastopen,
+    )
+}
+
+/// Transmit an already-built active-open SYN (or TFO SYN+DATA) and wait for
+/// handshake completion (or fall back to an ordinary plain SYN on a data-bearing
+/// SYN timeout per RFC 7413 §4.1.3.1).
+#[allow(clippy::too_many_arguments)]
+fn finish_tcp_v4_connect_tx_and_wait(
+    socket: &net::SocketArc,
+    ctx: &lsm::ProcessCtx,
+    cap_id: cap::CapId,
+    dst_ip: net::Ipv4Addr,
+    dst_port: u16,
+    nonblock: bool,
+    syn_result: net::TcpConnectResult,
+    tfo_sent: usize,
+    allow_plain_syn_fallback: bool,
+) -> SyscallResult {
+    // Blocking connect uses a reasonable timeout to avoid indefinite blocks
+    const TCP_CONNECT_TIMEOUT_NS: u64 = 5_000_000_000; // 5 seconds (for testing)
 
     // REVIEW FIX: the generic transmit path reserves and publishes
     // conntrack together with device queue acceptance. Pre-seeding here would
@@ -2484,6 +2534,26 @@ fn complete_tcp_v4_connect(
             // Clean up TCB, port binding, and 4-tuple on timeout
             // This prevents resource exhaustion from abandoned connection attempts
             net::socket_table().abort_tcp_connect(socket);
+            if tfo_sent > 0 && allow_plain_syn_fallback {
+                // RFC 7413 §4.1.3.1: record a temporary negative blackhole entry for
+                // this peer and retry once with an ordinary plain SYN (0 data bytes
+                // embedded) so middleboxes dropping data-bearing SYNs do not stall TCP.
+                net::tcp::tfo_cache_record_timeout(
+                    socket.net_ns_id.0,
+                    net::tcp::tfo_peer_key_v4(dst_ip),
+                    crate::time::get_ticks(),
+                );
+                return complete_tcp_v4_connect(
+                    socket,
+                    ctx,
+                    cap_id,
+                    dst_ip,
+                    dst_port,
+                    nonblock,
+                    &[],
+                    false,
+                );
+            }
             return Err(SyscallError::ETIMEDOUT);
         }
 
@@ -3991,11 +4061,19 @@ pub(super) fn sys_sendto_resolved(
                 }
             }
         }
-        // Honor per-call MSG_DONTWAIT during the implicit TFO connect.
+        // Honor per-call MSG_DONTWAIT during the implicit TFO connect without
+        // mutating the persistent `TCP_FASTOPEN_CONNECT` socket option.
         let eff_nonblock = nonblock || (flag_bits & MSG_DONTWAIT) != 0;
-        socket.set_tcp_fastopen_connect(true);
-        let tfo_sent =
-            complete_tcp_v4_connect(&socket, &ctx, cap_id, dst_ip, dst_port, eff_nonblock, slice)?;
+        let tfo_sent = complete_tcp_v4_connect(
+            &socket,
+            &ctx,
+            cap_id,
+            dst_ip,
+            dst_port,
+            eff_nonblock,
+            slice,
+            true,
+        )?;
         if tfo_sent >= slice.len() || (tfo_sent > 0 && eff_nonblock) {
             return Ok(tfo_sent);
         }
@@ -4055,16 +4133,35 @@ pub(super) fn sys_sendto_resolved(
             copy_from_user(&mut data, buf)?;
             return send_udp_payload(&socket, &ctx, cap_id, v4, dst_port, &data);
         }
+        if dest6.sin6_scope_id != 0 {
+            let _ = resolve_ifindex_primary_ip_in_ns(socket.net_ns_id.0, dest6.sin6_scope_id)?;
+        }
         if len == 0 {
             return net::socket_table()
-                .send_udp_v6_loopback(&socket, &ctx, cap_id, dst_ip6, dst_port, &[])
+                .send_udp_v6_loopback_scoped(
+                    &socket,
+                    &ctx,
+                    cap_id,
+                    dst_ip6,
+                    dst_port,
+                    dest6.sin6_scope_id,
+                    &[],
+                )
                 .map_err(socket_error_to_syscall);
         }
         validate_user_ptr(buf, len)?;
         let mut data = try_admitted_zeroed_buffer(mm::HeapClass::SocketPayload, len)?;
         copy_from_user(&mut data, buf)?;
         return net::socket_table()
-            .send_udp_v6_loopback(&socket, &ctx, cap_id, dst_ip6, dst_port, &data)
+            .send_udp_v6_loopback_scoped(
+                &socket,
+                &ctx,
+                cap_id,
+                dst_ip6,
+                dst_port,
+                dest6.sin6_scope_id,
+                &data,
+            )
             .map_err(socket_error_to_syscall);
     }
 
@@ -4146,19 +4243,29 @@ pub(super) fn send_tcp_payload(
             .map_err(socket_error_to_syscall);
     }
     // Linux TCP_FASTOPEN_CONNECT: if `connect()` deferred the SYN on a cached TFO
-    // cookie hit, atomically claim and emit the SYN+data now on the first write/send.
-    if let Some((tfo_dst_ip, tfo_dst_port)) =
-        net::socket_table().take_deferred_tfo_connect_serialized(socket)
+    // cookie hit, atomically transition the reservation into an active open under
+    // one socket-operation guard (preserving it on preparation failure).
+    if let Some((tfo_dst_ip, tfo_dst_port, syn_result, tfo_sent)) = net::socket_table()
+        .connect_from_deferred_fastopen(
+            socket,
+            ctx,
+            cap_id,
+            |dst_ip| net::select_source_ip(socket.local_ip(), dst_ip, socket.net_ns_id.0),
+            data,
+        )
+        .map_err(socket_error_to_syscall)?
     {
         let eff_nonblock = nonblock || (flags & MSG_DONTWAIT) != 0;
-        let tfo_sent = complete_tcp_v4_connect(
+        let tfo_sent = finish_tcp_v4_connect_tx_and_wait(
             socket,
             ctx,
             cap_id,
             tfo_dst_ip,
             tfo_dst_port,
             eff_nonblock,
-            data,
+            syn_result,
+            tfo_sent,
+            true,
         )?;
         if tfo_sent >= data.len() || (tfo_sent > 0 && eff_nonblock) {
             return Ok(tfo_sent);
@@ -4922,8 +5029,19 @@ pub(super) fn sys_sendmsg(fd: i32, msg: *const MsgHdr, flags: i32) -> SyscallRes
             }
             return send_udp_payload(&socket, &ctx, cap_id, v4, dst_port, &data);
         }
+        if dest6.sin6_scope_id != 0 {
+            let _ = resolve_ifindex_primary_ip_in_ns(socket.net_ns_id.0, dest6.sin6_scope_id)?;
+        }
         return net::socket_table()
-            .send_udp_v6_loopback(&socket, &ctx, cap_id, dst_ip6, dst_port, &data)
+            .send_udp_v6_loopback_scoped(
+                &socket,
+                &ctx,
+                cap_id,
+                dst_ip6,
+                dst_port,
+                dest6.sin6_scope_id,
+                &data,
+            )
             .map_err(socket_error_to_syscall);
     }
 

@@ -161,13 +161,24 @@ pub fn parse_mld(src: Ipv6Addr, dst: Ipv6Addr, data: &[u8]) -> Result<MldMessage
     let msg_type = data[0];
     match msg_type {
         ICMPV6_TYPE_MLD_QUERY => {
-            if data.len() < MLD_V1_LEN {
+            // RFC 2710 §3 / RFC 3810 §5.1 / §8.1: MLDv1 Query is strictly 24 octets;
+            // MLDv2 Query is at least 28 octets plus `num_sources * 16` octets.
+            // Lengths 25..=27 are malformed and MUST be dropped.
+            let is_v2 = if data.len() == MLD_V1_LEN {
+                false
+            } else if data.len() >= MLD_V2_QUERY_MIN_LEN {
+                let num_sources = usize::from(u16::from_be_bytes([data[26], data[27]]));
+                let required = MLD_V2_QUERY_MIN_LEN.saturating_add(num_sources.saturating_mul(16));
+                if data.len() < required {
+                    return Err(MldError::Truncated);
+                }
+                true
+            } else {
                 return Err(MldError::Truncated);
-            }
+            };
             let max_resp_code = u16::from_be_bytes([data[4], data[5]]);
             let mut g = [0u8; 16];
             g.copy_from_slice(&data[8..24]);
-            let is_v2 = data.len() >= MLD_V2_QUERY_MIN_LEN;
             Ok(MldMessage::Query {
                 max_resp_code,
                 group: Ipv6Addr(g),
@@ -276,11 +287,16 @@ const MAX_MLD_COMPAT_ENTRIES: usize = 256;
 /// Keyed by `(net_ns_id, group_u128_be, ifindex)`.
 type MldGroupKey = (u64, u128, u32);
 
+/// Maximum inbound MLD Query replies per second per `(net_ns_id, ifindex)`.
+const MLD_QUERY_RL_MAX_PER_SEC: u32 = 4;
+
 struct MldMulticastTable {
     entries: AdmittedMap<MldGroupKey, u32>,
     /// Per-`(net_ns_id, ifindex)` MLDv1 querier compatibility expiry timestamp in ms.
     /// Absent or expired means the interface operates in MLDv2 mode (RFC 3810 §8).
     v1_compat_until: AdmittedMap<(u64, u32), u64>,
+    /// Per-`(net_ns_id, ifindex)` MLD query reply rate limiter `(window_start_ms, count)`.
+    query_rl: AdmittedMap<(u64, u32), (u64, u32)>,
 }
 
 impl MldMulticastTable {
@@ -288,11 +304,42 @@ impl MldMulticastTable {
         Self {
             entries: AdmittedMap::new(HeapClass::SocketObject),
             v1_compat_until: AdmittedMap::new(HeapClass::SocketObject),
+            query_rl: AdmittedMap::new(HeapClass::SocketObject),
         }
     }
 }
 
 static MLD_MULTICAST_TABLE: Mutex<MldMulticastTable> = Mutex::new(MldMulticastTable::new());
+
+/// Per-`(net_ns_id, ifindex)` rate limiter for inbound MLD Query responses (max 4/sec).
+pub fn allow_mld_query_reply(net_ns_id: u64, ifindex: u32, now_ms: u64) -> bool {
+    let mut tbl = MLD_MULTICAST_TABLE.lock();
+    let key = (net_ns_id, ifindex);
+    if let Some((win_start, count)) = tbl.query_rl.get_mut(&key) {
+        if now_ms.saturating_sub(*win_start) >= 1000 {
+            *win_start = now_ms;
+            *count = 1;
+            return true;
+        }
+        if *count < MLD_QUERY_RL_MAX_PER_SEC {
+            *count += 1;
+            return true;
+        }
+        return false;
+    }
+    if tbl.query_rl.len() >= MAX_MLD_COMPAT_ENTRIES {
+        tbl.query_rl
+            .retain(|_, (win_start, _)| now_ms.saturating_sub(*win_start) < 1000);
+    }
+    if tbl.query_rl.len() >= MAX_MLD_COMPAT_ENTRIES {
+        return false;
+    }
+    if tbl.query_rl.ensure_capacity_for(1).is_err() {
+        return false;
+    }
+    let _ = tbl.query_rl.insert_unique_reserved(key, (now_ms, 1));
+    true
+}
 
 /// Record observation of an MLDv1 Query on `(net_ns_id, ifindex)` at `now_ms`,
 /// activating RFC 3810 §8.2.1 MLDv1 compatibility mode for that interface.
@@ -456,6 +503,7 @@ pub fn cleanup_namespace_v6(net_ns_id: u64) {
     let mut tbl = MLD_MULTICAST_TABLE.lock();
     tbl.entries.retain(|k, _| k.0 != net_ns_id);
     tbl.v1_compat_until.retain(|k, _| k.0 != net_ns_id);
+    tbl.query_rl.retain(|k, _| k.0 != net_ns_id);
 }
 
 #[cfg(test)]

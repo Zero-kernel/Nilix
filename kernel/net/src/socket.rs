@@ -1525,6 +1525,19 @@ impl PendingDatagram {
 // TCP Socket State
 // ============================================================================
 
+/// Passive RFC 7413 TFO handshake state transferred from the listener's `syn_queue`
+/// to an early-accepted child so the child keeps its cached SYN-ACK (for SYN
+/// retransmissions), original SYN deadline, and listener/namespace half-open charges
+/// until the final 3WHS ACK completes or the child aborts/expires.
+struct DetachedTfoSyn {
+    /// Cached SYN-ACK segment for retransmission if a peer retransmits SYN.
+    syn_ack: WirePacket,
+    /// Shared listener `tfo_pending` counter decremented once on completion or teardown.
+    listener_tfo_pending: Arc<AtomicU32>,
+    /// Namespace charged for global + per-ns half-open SYN accounting.
+    ns_id: NamespaceId,
+}
+
 /// TCP socket-specific state for stream sockets.
 ///
 /// This structure holds the TCP control block and dedicated wait queues for
@@ -1539,6 +1552,8 @@ struct TcpSocketState {
     /// Owning listener ID for passive-open IPv6 child sockets so `SO_REUSEPORT`
     /// sibling open/close mid-handshake does not misroute completion.
     owning_listener_id: Option<u64>,
+    /// Transferred passive TFO handshake state after early `accept()`.
+    detached_tfo_syn: Option<DetachedTfoSyn>,
 }
 
 struct PreparedTcpWaiters {
@@ -1568,6 +1583,7 @@ impl TcpSocketState {
             state_waiters: waiters.state_waiters,
             data_waiters: waiters.data_waiters,
             owning_listener_id: None,
+            detached_tfo_syn: None,
         }
     }
 }
@@ -1609,8 +1625,10 @@ struct TcpListenState {
     syn_backlog: usize,
     /// Maximum pending accept connections (accept queue size)
     accept_backlog: usize,
-    /// Active pending TCP Fast Open (RFC 7413) children awaiting final ACK
-    tfo_pending: u32,
+    /// Active pending TCP Fast Open (RFC 7413) children awaiting final ACK (shared
+    /// with early-accepted detached children so `TCP_FASTOPEN` qlen remains enforced
+    /// until each handshake completes or aborts).
+    tfo_pending: Arc<AtomicU32>,
     /// Half-open connections indexed by 4-tuple
     syn_queue: AdmittedMap<TcpLookupKey, PendingSyn>,
     /// Fully established connections awaiting accept()
@@ -1627,7 +1645,7 @@ impl TcpListenState {
         Ok(TcpListenState {
             syn_backlog: TCP_MAX_SYN_BACKLOG.min(effective),
             accept_backlog: effective,
-            tfo_pending: 0,
+            tfo_pending: Arc::new(AtomicU32::new(0)),
             syn_queue: AdmittedMap::new(HeapClass::SocketObject),
             accept_queue: AdmittedVec::new(HeapClass::SocketObject),
             accept_waiters: WaitQueue::try_new_arc()?,
@@ -1696,7 +1714,7 @@ impl TcpListenState {
             return false;
         }
         if is_tfo {
-            self.tfo_pending = self.tfo_pending.saturating_add(1);
+            self.tfo_pending.fetch_add(1, Ordering::AcqRel);
         }
         true
     }
@@ -1710,6 +1728,14 @@ impl TcpListenState {
         self.publish_syn_reserved(entry, table)
     }
 
+    /// Remove a pending TFO SYN entry from `syn_queue` when transferring ownership to
+    /// an early-accepted child, WITHOUT releasing `tfo_pending` or global/per-ns
+    /// half-open charges (the child owns them until final ACK or teardown).
+    fn detach_syn_for_tfo(&mut self, key: &TcpLookupKey) -> Option<(PendingSyn, Arc<AtomicU32>)> {
+        let removed = self.syn_queue.remove(key)?;
+        Some((removed, self.tfo_pending.clone()))
+    }
+
     /// Remove and return a half-open connection by key.
     ///
     /// `table` is threaded in so the per-namespace half-open uncharge stays
@@ -1720,7 +1746,11 @@ impl TcpListenState {
         // Decrement global half-open counter when removing
         if let Some(ref removed) = result {
             if removed.tfo_pending {
-                self.tfo_pending = self.tfo_pending.saturating_sub(1);
+                let _ = self
+                    .tfo_pending
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                        Some(v.saturating_sub(1))
+                    });
             }
             dec_half_open();
             // Uncharge the per-namespace half-open slot in the same funnel.
@@ -1932,6 +1962,8 @@ struct SocketMeta {
     local_ip6: Option<[u8; 16]>,
     /// Remote IPv6 address (for `SocketDomain::Inet6`)
     remote_ip6: Option<[u8; 16]>,
+    /// Remote IPv6 `sin6_scope_id` (interface index for link-local connected peers)
+    remote_scope_id: u32,
     /// True when a dual-stack `AF_INET6` socket also registered in IPv4 binding table
     ipv6_bound_v4: bool,
 }
@@ -2832,9 +2864,15 @@ impl SocketState {
 
     /// Set a pure IPv6 remote endpoint.
     fn set_remote_v6(&self, ip6: crate::ipv6::Ipv6Addr, port: u16) {
+        self.set_remote_v6_scoped(ip6, port, 0);
+    }
+
+    /// Set a pure IPv6 remote endpoint with optional `sin6_scope_id`.
+    fn set_remote_v6_scoped(&self, ip6: crate::ipv6::Ipv6Addr, port: u16, scope_id: u32) {
         let mut meta = self.meta.lock();
         meta.remote_ip6 = Some(ip6.0);
         meta.remote_port = Some(port);
+        meta.remote_scope_id = scope_id;
         meta.remote_ip = ip6.to_ipv4_mapped().map(|v4| v4.0);
     }
 
@@ -8103,54 +8141,97 @@ impl SocketTable {
         if !listener.is_listening() {
             return Err(SocketError::InvalidState);
         }
-        let (child, retired_syn) = {
-            let mut listen_guard = listener.listen.lock();
-            let Some(listen_state) = listen_guard.as_mut() else {
-                return Err(SocketError::InvalidState);
+        let mut listen_guard = listener.listen.lock();
+        let Some(listen_state) = listen_guard.as_mut() else {
+            return Err(SocketError::InvalidState);
+        };
+        let child = loop {
+            let Some(candidate) = listen_state.pop_accept() else {
+                break None;
             };
-            let child = listen_state.pop_accept();
-            let mut retired_syn = None;
-            if let Some(ref accepted) = child {
-                // RFC 7413: when userspace accepts an early-published TFO child while
-                // still in SYN-RECEIVED, transfer handshake ownership out of the
-                // listener's `syn_queue` so closing the listener preserves the accepted
-                // connection and its final 3WHS ACK can still complete standalone.
-                let detach_key = {
-                    let mut tcp_guard = accepted.tcp.lock();
-                    tcp_guard.as_mut().and_then(|ts| {
-                        if ts.control.tfo_accepted_early && !ts.control.tfo_detached_from_listener {
-                            ts.control.tfo_detached_from_listener = true;
-                            Some(tcp_map_key_from_parts(
-                                accepted.net_ns_id,
-                                ts.control.key.local_ip,
-                                ts.control.key.local_port,
-                                ts.control.key.remote_ip,
-                                ts.control.key.remote_port,
-                            ))
-                        } else {
-                            None
+            // Skip any early-published TFO child that expired/aborted before userspace
+            // called `accept()` so we never publish a descriptor for a retired socket ID.
+            if candidate.is_closed() {
+                continue;
+            }
+            // RFC 7413 §4.2.2: when userspace accepts an early-published TFO child while
+            // still in SYN-RECEIVED, transfer its cached SYN-ACK, original SYN deadline,
+            // and listener/namespace half-open charges out of `syn_queue` onto the child
+            // so closing the listener preserves it while keeping `TCP_FASTOPEN` qlen,
+            // SYN retransmissions, and SYN timeout intact until final ACK or abort.
+            let syn_key = {
+                let tcp_guard = candidate.tcp.lock();
+                tcp_guard.as_ref().and_then(|ts| {
+                    if ts.control.tfo_accepted_early && !ts.control.tfo_detached_from_listener {
+                        Some(tcp_map_key_from_parts(
+                            candidate.net_ns_id,
+                            ts.control.key.local_ip,
+                            ts.control.key.local_port,
+                            ts.control.key.remote_ip,
+                            ts.control.key.remote_port,
+                        ))
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some(key) = syn_key {
+                if let Some((pending, listener_tfo_pending)) = listen_state.detach_syn_for_tfo(&key)
+                {
+                    let mut tcp_guard = candidate.tcp.lock();
+                    if let Some(ts) = tcp_guard.as_mut() {
+                        ts.control.tfo_detached_from_listener = true;
+                        ts.control.last_activity = pending.syn_sent_at;
+                        ts.detached_tfo_syn = Some(DetachedTfoSyn {
+                            syn_ack: pending.syn_ack,
+                            listener_tfo_pending,
+                            ns_id: pending.key.0,
+                        });
+                    } else {
+                        drop(tcp_guard);
+                        if pending.tfo_pending {
+                            let _ = listener_tfo_pending.fetch_update(
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                                |v| Some(v.saturating_sub(1)),
+                            );
                         }
-                    })
-                };
-                if let Some(syn_key) = detach_key {
-                    retired_syn = listen_state.take_syn(&syn_key, self);
+                        dec_half_open();
+                        self.dec_ns_syn(pending.key.0);
+                    }
                 }
             }
-            (child, retired_syn)
+            break Some(candidate);
         };
-        drop(retired_syn);
         Ok(child)
     }
 
-    /// Atomically claim a deferred `TCP_FASTOPEN_CONNECT` destination on `sock` under
-    /// the socket's operation lock (preventing concurrent connect/write races).
+    /// Release half-open & listener `TCP_FASTOPEN` charges owned by a detached TFO child.
+    fn release_detached_tfo_syn(&self, detached: DetachedTfoSyn) {
+        let _ =
+            detached
+                .listener_tfo_pending
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                    Some(v.saturating_sub(1))
+                });
+        dec_half_open();
+        self.dec_ns_syn(detached.ns_id);
+    }
+
+    /// Atomically authorize and claim a deferred `TCP_FASTOPEN_CONNECT` destination on
+    /// `sock` under the socket's operation lock (evaluating `hook_net_connect` under the
+    /// initiating caller's identity before returning success).
     ///
     /// Returns `Ok(true)` if a TFO cookie is cached and the destination was claimed,
     /// `Ok(false)` if no cookie is cached (caller should proceed with normal connect),
-    /// or `Err(SocketError::AlreadyConnected)` if already connected/connecting/deferred.
+    /// or `Err(...)` if unauthorized or already connected/connecting/deferred.
+    #[allow(clippy::too_many_arguments)]
     pub fn try_defer_fastopen_connect(
         &self,
         sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        src_ip: Ipv4Addr,
         dst_ip: Ipv4Addr,
         dst_port: u16,
     ) -> Result<bool, SocketError> {
@@ -8171,27 +8252,63 @@ impl SocketTable {
         {
             return Err(SocketError::AlreadyConnected);
         }
-        let mut deferred = sock.deferred_tfo_connect.lock();
-        if deferred.is_some() {
+        if sock.has_deferred_tfo_connect() {
             return Err(SocketError::AlreadyConnected);
         }
+        let now_ms = self.time_wait_now();
         let peer_key = crate::tcp::tfo_peer_key_v4(dst_ip);
-        if crate::tcp::tfo_cache_lookup(sock.net_ns_id.0, peer_key).is_some() {
-            *deferred = Some((dst_ip, dst_port));
-            Ok(true)
-        } else {
-            Ok(false)
+        if crate::tcp::tfo_cache_lookup(sock.net_ns_id.0, peer_key, now_ms).is_none() {
+            return Ok(false);
         }
+        let local_ip = sock
+            .local_ip()
+            .map(Ipv4Addr)
+            .filter(|ip| !ip.is_unspecified())
+            .unwrap_or(src_ip);
+        let mut ctx = self.ctx_from_socket(sock);
+        ctx.local = ipv4_to_u64(local_ip.0);
+        ctx.local_port = sock.local_port().unwrap_or(0);
+        ctx.remote = ipv4_to_u64(dst_ip.0);
+        ctx.remote_port = dst_port;
+        ctx.cap = Some(cap_id);
+        hook_net_connect(current, &ctx)?;
+        *sock.deferred_tfo_connect.lock() = Some((dst_ip, dst_port));
+        Ok(true)
     }
 
-    /// Atomically take any pending deferred `TCP_FASTOPEN_CONNECT` target under
-    /// `sock`'s operation lock so concurrent first-write and connect calls serialize.
-    pub fn take_deferred_tfo_connect_serialized(
+    /// Atomically convert a deferred `TCP_FASTOPEN_CONNECT` reservation into an active
+    /// TCP open under a single socket-operation guard, preserving the reservation if
+    /// preparation fails (preventing concurrent `connect()` races).
+    ///
+    /// Returns `Ok(None)` if no deferred destination is armed on `sock`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_from_deferred_fastopen(
         &self,
         sock: &SocketArc,
-    ) -> Option<(Ipv4Addr, u16)> {
-        let _operation = self.lock_socket_operation(sock);
-        sock.deferred_tfo_connect.lock().take()
+        current: &ProcessCtx,
+        cap_id: CapId,
+        select_src_ip: impl FnOnce(Ipv4Addr) -> Ipv4Addr,
+        initial_data: &[u8],
+    ) -> Result<Option<(Ipv4Addr, u16, TcpConnectResult, usize)>, SocketError> {
+        let operation = self.lock_socket_operation(sock);
+        let Some((dst_ip, dst_port)) = *sock.deferred_tfo_connect.lock() else {
+            return Ok(None);
+        };
+        let src_ip = select_src_ip(dst_ip);
+        let (res, tfo_sent) = self.connect_active_open_locked(
+            operation,
+            sock,
+            current,
+            cap_id,
+            src_ip,
+            dst_ip,
+            dst_port,
+            Some(0),
+            initial_data,
+            true,
+            true,
+        )?;
+        Ok(Some((dst_ip, dst_port, res, tfo_sent)))
     }
 
     /// Build a UDP datagram for transmission.
@@ -8368,13 +8485,69 @@ impl SocketTable {
         timeout_ns: Option<u64>,
         initial_data: &[u8],
     ) -> Result<(TcpConnectResult, usize), SocketError> {
-        // The active-open transaction is serialized per socket
-        // from validation through quota charge, both registry publications,
-        // metadata/TCB commit, and segment construction.  This prevents two
-        // shared-handle connect callers from publishing different 4-tuples and
-        // then overwriting one another's metadata/TCB.
+        let use_fastopen = sock.tcp_fastopen_connect();
         let operation = self.lock_socket_operation(sock);
+        self.connect_active_open_locked(
+            operation,
+            sock,
+            current,
+            cap_id,
+            src_ip,
+            dst_ip,
+            dst_port,
+            timeout_ns,
+            initial_data,
+            use_fastopen,
+            false,
+        )
+    }
 
+    /// Initiate an active TCP open with explicit per-call `use_fastopen` control
+    /// (allowing `MSG_FASTOPEN` without mutating the persistent `TCP_FASTOPEN_CONNECT`
+    /// socket option and allowing plain-SYN fallback after a data-bearing SYN timeout).
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_with_fastopen_opts(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        dst_port: u16,
+        initial_data: &[u8],
+        use_fastopen: bool,
+    ) -> Result<(TcpConnectResult, usize), SocketError> {
+        let operation = self.lock_socket_operation(sock);
+        self.connect_active_open_locked(
+            operation,
+            sock,
+            current,
+            cap_id,
+            src_ip,
+            dst_ip,
+            dst_port,
+            Some(0),
+            initial_data,
+            use_fastopen,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn connect_active_open_locked<'a>(
+        &self,
+        operation: SocketOperationGuard<'a>,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        dst_port: u16,
+        timeout_ns: Option<u64>,
+        initial_data: &[u8],
+        use_fastopen: bool,
+        from_deferred: bool,
+    ) -> Result<(TcpConnectResult, usize), SocketError> {
         // Validate socket type
         if sock.ty != SocketType::Stream || sock.proto != SocketProtocol::Tcp {
             return Err(SocketError::InvalidType);
@@ -8387,7 +8560,7 @@ impl SocketTable {
         }
 
         // Check if already connected, connecting, or has a deferred TFO connect
-        if sock.remote_port().is_some() || sock.has_deferred_tfo_connect() {
+        if sock.remote_port().is_some() || (!from_deferred && sock.has_deferred_tfo_connect()) {
             return Err(SocketError::AlreadyConnected);
         }
         if let Some(state) = sock.tcp_state() {
@@ -8423,15 +8596,18 @@ impl SocketTable {
             }
         }
 
-        // LSM policy check BEFORE registering connection
-        // Use hook_net_connect for active open (per LSM API)
+        // LSM policy check BEFORE registering connection.
+        // Deferred `TCP_FASTOPEN_CONNECT` already evaluated `hook_net_connect` under
+        // the initiating `connect()` caller; keep `hook_net_send` under the writer.
         let mut ctx = self.ctx_from_socket(sock);
         ctx.local = ipv4_to_u64(local_ip.0);
         ctx.local_port = local_port;
         ctx.remote = ipv4_to_u64(dst_ip.0);
         ctx.remote_port = dst_port;
         ctx.cap = Some(cap_id);
-        hook_net_connect(current, &ctx)?;
+        if !from_deferred {
+            hook_net_connect(current, &ctx)?;
+        }
         // Authorize any initial TFO SYN payload bytes via LSM send policy using
         // the resolved local/remote endpoints before queueing them in the SYN.
         if !initial_data.is_empty() {
@@ -8470,18 +8646,18 @@ impl SocketTable {
         let mut syn_opt_count = 5usize;
         let mut tfo_syn_len = 0usize;
         let mut tfo_payload_buf: Option<AdmittedVec<u8>> = None;
-        if sock.tcp_fastopen_connect() {
-            let peer_key = crate::tcp::tfo_peer_key_v4(dst_ip);
-            let tfo_opt = match crate::tcp::tfo_cache_lookup(sock.net_ns_id.0, peer_key) {
-                Some((c16, clen)) => {
-                    // RFC 7413 §4.1: on a cached cookie hit with initial write data,
-                    // embed up to one MSS (accounting for 40-byte max TCP options)
-                    // directly inside the SYN segment and retain in send_buffer until ACKed.
-                    const MAX_TFO_SYN_DATA: usize = (TCP_ETHERNET_MSS as usize) - 40;
-                    if !initial_data.is_empty() {
+        let peer_key = crate::tcp::tfo_peer_key_v4(dst_ip);
+        if use_fastopen && !crate::tcp::tfo_is_blackholed(sock.net_ns_id.0, peer_key, syn_now_ms) {
+            let tfo_opt = match crate::tcp::tfo_cache_lookup(sock.net_ns_id.0, peer_key, syn_now_ms)
+            {
+                Some((c16, clen, peer_mss)) => {
+                    // RFC 7413 §4.1.3: bound SYN payload by the peer's cached MSS
+                    // (defaulting to IPv4 minimum 536 when absent) minus max TCP options.
+                    let max_tfo_syn_data = usize::from(peer_mss).saturating_sub(40);
+                    if !initial_data.is_empty() && max_tfo_syn_data > 0 {
                         let candidate = initial_data
                             .len()
-                            .min(MAX_TFO_SYN_DATA)
+                            .min(max_tfo_syn_data)
                             .min(TCP_MAX_SEND_BUFFER_BYTES);
                         if candidate > 0 {
                             if let Ok(buf) = AdmittedVec::try_copy_from_slice(
@@ -8800,6 +8976,11 @@ impl SocketTable {
             prepared_tcb,
             prepared_waiters,
         ));
+        if from_deferred {
+            // Clear the deferred destination strictly after publishing the active open
+            // under the same operation guard so preparation failures preserve it.
+            *sock.deferred_tfo_connect.lock() = None;
+        }
 
         let result = TcpConnectResult {
             segment,
@@ -11764,7 +11945,8 @@ impl SocketTable {
                                             );
                                         if valid_cookie {
                                             if tfo_payload_policy_ok
-                                                && listen_state.tfo_pending < tfo_qlen
+                                                && listen_state.tfo_pending.load(Ordering::Acquire)
+                                                    < tfo_qlen
                                                 && listen_state.accept_queue.len()
                                                     < listen_state.accept_backlog
                                                 && !payload.is_empty()
@@ -11791,11 +11973,10 @@ impl SocketTable {
                                                     tcb.rcv_nxt.wrapping_add(payload.len() as u32);
                                                 syn_ack_ack_num = tcb.rcv_nxt;
                                             }
-                                        } else {
-                                            let fresh = crate::tcp::generate_tfo_cookie(
-                                                listener.net_ns_id.0,
-                                                peer_key,
-                                            );
+                                        } else if let Some(fresh) = crate::tcp::generate_tfo_cookie(
+                                            listener.net_ns_id.0,
+                                            peer_key,
+                                        ) {
                                             let mut c16 = [0u8; 16];
                                             c16[..crate::tcp::TCP_FASTOPEN_COOKIE_LEN]
                                                 .copy_from_slice(&fresh);
@@ -12586,6 +12767,7 @@ impl SocketTable {
                             crate::tcp::tfo_peer_key_v4(src_ip),
                             cookie,
                             clen,
+                            options.mss,
                         );
                     }
                 }
@@ -14231,7 +14413,7 @@ impl SocketTable {
                             ingress_handshake_committed,
                         );
                     }
-                    return self.process_passive_final_ack(
+                    let res = self.process_passive_final_ack(
                         &sock,
                         net_ns_id,
                         src_ip,
@@ -14243,6 +14425,29 @@ impl SocketTable {
                         reply_binding,
                         ingress_handshake_committed,
                     );
+                    if res.is_some() || *ingress_handshake_committed {
+                        return res;
+                    }
+                    // Handle race where `accept()` detached this early TFO child from
+                    // the listener's `syn_queue` right after we dropped `guard`: follow
+                    // ownership to the detached handler so the valid ACK or retransmitted
+                    // SYN is never dropped.
+                    let now_detached = sock.tcp.lock().as_ref().is_some_and(|ts| {
+                        ts.control.state == TcpState::SynReceived
+                            && ts.control.tfo_detached_from_listener
+                    });
+                    if now_detached {
+                        return self.process_detached_tfo_final_ack(
+                            &sock,
+                            src_ip,
+                            dst_ip,
+                            header,
+                            payload,
+                            options,
+                            ingress_handshake_committed,
+                        );
+                    }
+                    return None;
                 }
 
                 // Handle retransmitted SYN: resend cached SYN-ACK
@@ -14851,7 +15056,23 @@ impl SocketTable {
         options: &TcpOptions,
         ingress_handshake_committed: &mut bool,
     ) -> Option<WirePacket> {
+        let is_syn = header.flags & TCP_FLAG_SYN != 0;
         let is_ack = header.flags & TCP_FLAG_ACK != 0;
+        // RFC 7413 §4.2.2: if the initial SYN-ACK was lost after early `accept()`,
+        // retransmit the cached SYN-ACK owned by the detached child on repeated SYN.
+        if is_syn && !is_ack {
+            let child_guard = sock.tcp.lock();
+            if let Some(child) = child_guard.as_ref() {
+                if child.control.state == TcpState::SynReceived
+                    && child.control.tfo_detached_from_listener
+                {
+                    if let Some(ref detached) = child.detached_tfo_syn {
+                        return Self::try_clone_wire_segment(detached.syn_ack.as_slice());
+                    }
+                }
+            }
+            return None;
+        }
         if !is_ack {
             return None;
         }
@@ -14986,8 +15207,12 @@ impl SocketTable {
         } else {
             TcpState::Established
         };
+        let completed_tfo_syn = child.detached_tfo_syn.take();
         let wake_data = !payload.is_empty() || fin;
         drop(child_guard);
+        if let Some(detached) = completed_tfo_syn {
+            self.release_detached_tfo_syn(detached);
+        }
         *ingress_handshake_committed = true;
         if wake_data {
             sock.wake_tcp_data_waiters();
@@ -16466,6 +16691,15 @@ impl SocketTable {
                             break;
                         }
                         if let Some(pending) = listen_state.take_syn(&key, self) {
+                            // Remove any early-published TFO child from `accept_queue` so
+                            // `accept()` never dequeues an expired/retired socket ID.
+                            if let Some(pos) = listen_state
+                                .accept_queue
+                                .iter()
+                                .position(|c| c.id == pending.sock.id)
+                            {
+                                let _ = listen_state.accept_queue.remove(pos);
+                            }
                             let rst_seg = {
                                 let mut tcb_guard = pending.sock.tcp.lock();
                                 if let Some(tcb) = tcb_guard.as_mut() {
@@ -16686,7 +16920,9 @@ impl SocketTable {
 
         // Close and wake TCP waiters before dropping the TCB
         let mut tcp_guard = sock.tcp.lock();
+        let mut detached_tfo_to_release = None;
         if let Some(tcp_state) = tcp_guard.as_mut() {
+            detached_tfo_to_release = tcp_state.detached_tfo_syn.take();
             tcp_state.state_waiters.close();
             tcp_state.state_waiters.wake_all();
             tcp_state.data_waiters.close();
@@ -16714,6 +16950,9 @@ impl SocketTable {
         }
         *tcp_guard = None;
         drop(tcp_guard);
+        if let Some(detached) = detached_tfo_to_release {
+            self.release_detached_tfo_syn(detached);
+        }
 
         // If socket was marked closed by close() (graceful shutdown path),
         // remove it from the sockets map to complete cleanup and prevent leak.
@@ -17554,6 +17793,23 @@ impl SocketTable {
         deliver_to_one(sock)
     }
 
+    /// Return `true` if `ifindex` names a live interface usable for IPv6 multicast in `net_ns_id`.
+    fn is_known_ipv6_ifindex(net_ns_id: u64, ifindex: u32) -> bool {
+        if ifindex == crate::route::IFINDEX_LO {
+            return true;
+        }
+        if ifindex == crate::route::IFINDEX_ETH0 {
+            return netns_eth0_is_up(net_ns_id);
+        }
+        if crate::veth::is_veth_ifindex(ifindex) {
+            return crate::veth::resolve_veth_tx_peer(net_ns_id, ifindex).is_some();
+        }
+        if crate::vlan::is_vlan_ifindex(ifindex) {
+            return crate::vlan::resolve_vlan_tx(net_ns_id, ifindex).is_some();
+        }
+        false
+    }
+
     /// Send a UDP datagram over IPv6 loopback (`::1` / local IPv6 / IPv6 multicast)
     /// with genuine RFC 8200 IPv6 + UDP checksum framing.
     pub fn send_udp_v6_loopback(
@@ -17563,6 +17819,22 @@ impl SocketTable {
         cap_id: CapId,
         dst_ip6: crate::ipv6::Ipv6Addr,
         dst_port: u16,
+        payload: &[u8],
+    ) -> Result<usize, SocketError> {
+        self.send_udp_v6_loopback_scoped(sock, current, cap_id, dst_ip6, dst_port, 0, payload)
+    }
+
+    /// Send a UDP datagram over IPv6 with an optional `sin6_scope_id` interface index
+    /// for link-local / interface-local multicast destinations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_udp_v6_loopback_scoped(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        dst_ip6: crate::ipv6::Ipv6Addr,
+        dst_port: u16,
+        scope_id: u32,
         payload: &[u8],
     ) -> Result<usize, SocketError> {
         if sock.domain != SocketDomain::Inet6 || sock.proto != SocketProtocol::Udp {
@@ -17591,6 +17863,12 @@ impl SocketTable {
             .local_ip6
             .map(crate::ipv6::Ipv6Addr)
             .is_some_and(|a| a.is_loopback());
+        let mcast_scope = dst_ip6.0[1] & 0x0f;
+        let eff_scope = if scope_id != 0 {
+            scope_id
+        } else {
+            meta.remote_scope_id
+        };
         let out_ifindex = if is_multicast {
             if explicit_loopback_bind {
                 // RFC 4291 §2.5.3: a socket explicitly bound to `::1` must never
@@ -17598,7 +17876,15 @@ impl SocketTable {
                 crate::route::IFINDEX_LO
             } else {
                 let opt_if = sock.ipv6_multicast_if();
-                if opt_if != 0 {
+                if eff_scope != 0 && mcast_scope <= 2 {
+                    if !Self::is_known_ipv6_ifindex(sock.net_ns_id.0, eff_scope) {
+                        return Err(SocketError::InvalidProtocol);
+                    }
+                    if opt_if != 0 && opt_if != eff_scope {
+                        return Err(SocketError::InvalidProtocol);
+                    }
+                    eff_scope
+                } else if opt_if != 0 {
                     opt_if
                 } else {
                     resolve_default_ipv6_mcast_if(sock.net_ns_id.0)
@@ -17650,7 +17936,6 @@ impl SocketTable {
         // RFC 4291 §2.7 / Linux ip6_output: interface-local multicast (`ff01::/16`),
         // `IPV6_MULTICAST_HOPS == 0`, and explicit `::1`-bound senders stay on the
         // sending node and never emit onto an external wire link.
-        let mcast_scope = dst_ip6.0[1] & 0x0f;
         let send_on_wire = is_multicast
             && out_ifindex != crate::route::IFINDEX_LO
             && !explicit_loopback_bind
@@ -17673,6 +17958,7 @@ impl SocketTable {
             .map_err(|e| match e {
                 crate::TxError::NoBuffers | crate::TxError::QueueFull => SocketError::WouldBlock,
                 crate::TxError::NoMemory => SocketError::NoMemory,
+                crate::TxError::InvalidBuffer => SocketError::MessageTooLarge,
                 _ => SocketError::InvalidState,
             })?;
             if sock.ipv6_multicast_loop() {
@@ -17714,8 +18000,27 @@ impl SocketTable {
         dst_ip6: crate::ipv6::Ipv6Addr,
         dst_port: u16,
     ) -> Result<(), SocketError> {
+        self.connect_udp_v6_scoped(sock, current, cap_id, dst_ip6, dst_port, 0)
+    }
+
+    /// Set remote IPv6 peer (with optional `sin6_scope_id`) on a connected UDP `AF_INET6` socket.
+    pub fn connect_udp_v6_scoped(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        dst_ip6: crate::ipv6::Ipv6Addr,
+        dst_port: u16,
+        scope_id: u32,
+    ) -> Result<(), SocketError> {
         if sock.domain != SocketDomain::Inet6 || sock.proto != SocketProtocol::Udp {
             return Err(SocketError::InvalidState);
+        }
+        if scope_id != 0
+            && (dst_ip6.is_link_local() || (dst_ip6.is_multicast() && (dst_ip6.0[1] & 0x0f) <= 2))
+            && !Self::is_known_ipv6_ifindex(sock.net_ns_id.0, scope_id)
+        {
+            return Err(SocketError::InvalidProtocol);
         }
         let mut ctx = NetCtx::new(sock.id, UDP_PROTO as u16);
         ctx.remote_port = dst_port;
@@ -17729,7 +18034,7 @@ impl SocketTable {
             };
             let _ = self.bind_udp_v6(sock, current, cap_id, bind_ip6, None, false)?;
         }
-        sock.set_remote_v6(dst_ip6, dst_port);
+        sock.set_remote_v6_scoped(dst_ip6, dst_port, scope_id);
         Ok(())
     }
 
@@ -21843,6 +22148,7 @@ mod tests {
         let _counter_guard = lock_test_tcp_counters();
         test_reset_counters();
         mm::publish_heap_budgets();
+        let _ = security::rng::init_global();
         let table = SocketTable::new();
         let ns = NamespaceId(66_401);
         let ctx = ProcessCtx::new(22, 22, 0, 0, 0, 0);
@@ -22060,9 +22366,31 @@ mod tests {
         );
         assert_eq!(sa3_opts.fastopen, Some((cookie16, 8)));
 
-        // 3b. Close the listener BEFORE the final 3WHS ACK arrives -> the already-accepted
-        //     TFO child MUST remain alive and complete its handshake when the client's ACK
-        //     acknowledges our SYN (even with early server response bytes in flight).
+        // 3b. Retransmitted SYN to an already-accepted detached TFO child MUST resend
+        //     the cached SYN-ACK; listener close preserves the child; final 3WHS ACK
+        //     completes the handshake and releases the detached half-open charges.
+        let mut rb_resyn = None;
+        let mut hs_resyn = false;
+        let mut cl_resyn = None;
+        let resyn_reply = table
+            .process_tcp_segment(
+                ns,
+                cli_ip,
+                srv_ip,
+                &h2,
+                b"EARLY",
+                &o2,
+                &mut rb_resyn,
+                &mut hs_resyn,
+                &mut cl_resyn,
+            )
+            .expect("detached early-accepted TFO child must retransmit cached SYN-ACK");
+        let resyn_hdr = crate::tcp::parse_tcp_header(resyn_reply.as_slice()).unwrap();
+        assert_eq!(
+            resyn_hdr.flags & (TCP_FLAG_SYN | TCP_FLAG_ACK),
+            TCP_FLAG_SYN | TCP_FLAG_ACK
+        );
+
         table.close(listener.id);
         assert!(!accepted.is_closed());
         assert_eq!(accepted.tcp_state(), Some(TcpState::SynReceived));
@@ -22098,18 +22426,25 @@ mod tests {
         assert_eq!(accepted.tcp_state(), Some(TcpState::Established));
         table.close(accepted.id);
 
-        // 4. Client active open with cached 16-byte cookie embeds initial write directly in SYN
-        //    and atomic deferred-connect reservation rejects a second competing connect.
+        // 4. Client active open with cached 16-byte cookie & 536B peer MSS bounds SYN data,
+        //    and atomic deferred-connect reservation transitions cleanly under one guard.
         let peer_key = crate::tcp::tfo_peer_key_v4(srv_ip);
         let cookie_16 = [
             0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xb0, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5,
             0xb6, 0xb7,
         ];
-        crate::tcp::tfo_cache_store(ns.0, peer_key, cookie_16, 16);
+        crate::tcp::tfo_cache_store(ns.0, peer_key, cookie_16, 16, Some(536));
         let defer_sock = table.create_tcp_socket(lbl, ns).expect("create defer sock");
         defer_sock.set_tcp_fastopen_connect(true);
         assert_eq!(
-            table.try_defer_fastopen_connect(&defer_sock, srv_ip, srv_port),
+            table.try_defer_fastopen_connect(
+                &defer_sock,
+                &ctx,
+                CapId::INVALID,
+                cli_ip,
+                srv_ip,
+                srv_port
+            ),
             Ok(true)
         );
         let defer_ready = defer_sock.poll_readiness();
@@ -22119,36 +22454,50 @@ mod tests {
             defer_ready
         );
         assert_eq!(
-            table.try_defer_fastopen_connect(&defer_sock, Ipv4Addr::new(127, 0, 0, 9), 9999),
+            table.try_defer_fastopen_connect(
+                &defer_sock,
+                &ctx,
+                CapId::INVALID,
+                cli_ip,
+                Ipv4Addr::new(127, 0, 0, 9),
+                9999
+            ),
             Err(SocketError::AlreadyConnected)
         );
-        assert_eq!(
-            table.take_deferred_tfo_connect_serialized(&defer_sock),
-            Some((srv_ip, srv_port))
-        );
+        let (d_ip, d_port, _d_res, d_sent) = table
+            .connect_from_deferred_fastopen(&defer_sock, &ctx, CapId::INVALID, |_| cli_ip, b"DEF")
+            .expect("atomic deferred transition")
+            .expect("deferred peer present");
+        assert_eq!((d_ip, d_port, d_sent), (srv_ip, srv_port, 3));
+        assert!(!defer_sock.has_deferred_tfo_connect());
         table.close(defer_sock.id);
 
+        // Verify RFC 7413 §4.1.3 peer MSS cap (536 - 40 = 496 bytes max in SYN)
+        let big_payload = [0x5au8; 800];
         let cli_sock = table.create_tcp_socket(lbl, ns).expect("create tfo client");
-        cli_sock.set_tcp_fastopen_connect(true);
         let (conn_res, tfo_sent) = table
-            .connect_with_fastopen_data(
+            .connect_with_fastopen_opts(
                 &cli_sock,
                 &ctx,
                 CapId::INVALID,
                 cli_ip,
                 srv_ip,
                 srv_port,
-                Some(0),
-                b"HELLO-TFO",
+                &big_payload,
+                true,
             )
             .expect("client TFO connect with SYN data");
-        assert_eq!(tfo_sent, 9);
+        assert_eq!(tfo_sent, 536 - 40);
+        assert!(
+            !cli_sock.tcp_fastopen_connect(),
+            "per-call MSG_FASTOPEN must not mutate persistent TCP_FASTOPEN_CONNECT"
+        );
         let syn_hdr = crate::tcp::parse_tcp_header(conn_res.segment.as_slice()).unwrap();
         let syn_opts = crate::tcp::parse_tcp_options(conn_res.segment.as_slice(), &syn_hdr);
         assert_eq!(syn_opts.fastopen, Some((cookie_16, 16)));
         assert_eq!(
-            &conn_res.segment.as_slice()[syn_hdr.header_len()..],
-            b"HELLO-TFO"
+            conn_res.segment.as_slice()[syn_hdr.header_len()..].len(),
+            536 - 40
         );
         table.close(cli_sock.id);
         crate::tcp::tfo_cache_cleanup_namespace(ns.0);
