@@ -546,6 +546,11 @@ impl DmDevice {
         self.holder_gate.lock().mount_holders > 0
     }
 
+    /// Return `true` iff device removal has already started for this DM device.
+    pub fn is_removing(&self) -> bool {
+        self.holder_gate.lock().removing
+    }
+
     /// Atomically close holder admission and mark this device as removing when
     /// zero open and mount holders exist.
     pub fn try_begin_removal(&self) -> Result<(), BlockError> {
@@ -1091,6 +1096,23 @@ impl DmControlRegistry {
         read_only: bool,
         entries: Vec<DmTableEntry>,
     ) -> Result<DmSlotInfo, BlockError> {
+        // Revalidate every DM backing device under the registry lock so a concurrent
+        // `DM_DEV_REMOVE` between path resolution and `load_table` cannot leave an
+        // upper table routing I/O through a retired lower DM device.
+        for entry in &entries {
+            if let DmTargetKind::Linear { target, .. } | DmTargetKind::Crypt { target, .. } =
+                &entry.kind
+            {
+                if let Some(backing_dm) = target.as_dm_device() {
+                    let registered = self.slots.iter().any(|s| {
+                        core::ptr::eq(Arc::as_ptr(&s.device), backing_dm as *const DmDevice)
+                    });
+                    if !registered || backing_dm.is_removing() {
+                        return Err(BlockError::NotFound);
+                    }
+                }
+            }
+        }
         let (dev_name, cur_ssz) = {
             let slot = self
                 .slots

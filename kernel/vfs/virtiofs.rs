@@ -545,20 +545,14 @@ impl Inode for VirtioFsInode {
                     .core
                     .fuse_open_with_opcode(FUSE_OPENDIR, self.node.nodeid, wire_flags)?;
             let seekable = (resp_open_flags & FOPEN_NONSEEKABLE) == 0;
+            // On OOM, `Arc::try_new` drops `VirtioFsOpenDirInode`, whose `Drop`
+            // emits the single matching `FUSE_RELEASEDIR`.
             let opened = Arc::try_new(VirtioFsOpenDirInode {
                 node: self.node.clone(),
                 fh,
                 open_flags: wire_flags,
             })
-            .map_err(|_| {
-                self.node.core.fuse_release_with_opcode(
-                    FUSE_RELEASEDIR,
-                    self.node.nodeid,
-                    fh,
-                    wire_flags,
-                );
-                FsError::NoMem
-            })?;
+            .map_err(|_| FsError::NoMem)?;
             let inode: Arc<dyn Inode> = opened;
             return Ok(prepared.finalize(inode, flags, seekable));
         }
@@ -568,17 +562,14 @@ impl Inode for VirtioFsInode {
                 .core
                 .fuse_open_with_opcode(FUSE_OPEN, self.node.nodeid, wire_flags)?;
         let seekable = (resp_open_flags & FOPEN_NONSEEKABLE) == 0;
+        // On OOM, `Arc::try_new` drops `VirtioFsOpenInode`, whose `Drop`
+        // emits the single matching `FUSE_RELEASE`.
         let opened = Arc::try_new(VirtioFsOpenInode {
             node: self.node.clone(),
             fh,
             open_flags: wire_flags,
         })
-        .map_err(|_| {
-            self.node
-                .core
-                .fuse_release_with_opcode(FUSE_RELEASE, self.node.nodeid, fh, wire_flags);
-            FsError::NoMem
-        })?;
+        .map_err(|_| FsError::NoMem)?;
         let inode: Arc<dyn Inode> = opened;
         Ok(prepared.finalize(inode, flags, seekable))
     }
@@ -930,7 +921,9 @@ impl VirtioFs {
             ctime_nsec: AtomicI64::new(0),
             nlookup: AtomicU64::new(1),
             in_cache: AtomicBool::new(false),
-            attr_valid_until_ns: AtomicU64::new(u64::MAX),
+            // Start expired so the first `stat` fetches the real exported root
+            // directory mode, owner, and timestamps via `FUSE_GETATTR`.
+            attr_valid_until_ns: AtomicU64::new(0),
         })
         .map_err(|_| FsError::NoMem)?;
 
@@ -1064,6 +1057,11 @@ impl FileSystem for VirtioFs {
             return Err(FsError::Io);
         }
         let nodeid = u64::from_le_bytes(body[0..8].try_into().map_err(|_| FsError::Io)?);
+        // Linux FUSE ABI: a successful LOOKUP reply with `nodeid == 0` encodes a
+        // negative entry (missing name) and must not be cached or forgotten.
+        if nodeid == 0 {
+            return Err(FsError::NotFound);
+        }
         let attr_valid = u64::from_le_bytes(body[24..32].try_into().map_err(|_| FsError::Io)?);
         let attr_valid_nsec = u32::from_le_bytes(body[36..40].try_into().map_err(|_| FsError::Io)?);
         let attr = decode_fuse_attr_slice(&body[40..128], attr_valid, attr_valid_nsec)?;
@@ -1223,6 +1221,15 @@ mod tests {
                         entry[48..56].copy_from_slice(&9u64.to_le_bytes());
                         entry[100..104].copy_from_slice(&0o120777u32.to_le_bytes()); // symlink
                         out.extend_from_slice(&entry);
+                    } else if req_body == b"negative\0" {
+                        // FUSE negative entry: error == 0 with nodeid == 0.
+                        let resp = FuseOutHeader {
+                            len: 144,
+                            error: 0,
+                            unique: hdr.unique,
+                        };
+                        out.extend_from_slice(&resp.encode());
+                        out.extend_from_slice(&[0u8; 128]);
                     } else {
                         let resp = FuseOutHeader {
                             len: 16,
@@ -1265,7 +1272,16 @@ mod tests {
                             attr_out[76..80].copy_from_slice(&0o120777u32.to_le_bytes());
                         }
                         _ => {
-                            attr_out[76..80].copy_from_slice(&0o040755u32.to_le_bytes());
+                            // Exported root directory attributes (FUSE_ROOT_ID = 1).
+                            attr_out[40..48].copy_from_slice(&1_700_000_010u64.to_le_bytes());
+                            attr_out[48..56].copy_from_slice(&1_700_000_020u64.to_le_bytes());
+                            attr_out[56..64].copy_from_slice(&1_700_000_030u64.to_le_bytes());
+                            attr_out[64..68].copy_from_slice(&444u32.to_le_bytes());
+                            attr_out[68..72].copy_from_slice(&555u32.to_le_bytes());
+                            attr_out[72..76].copy_from_slice(&666u32.to_le_bytes());
+                            attr_out[76..80].copy_from_slice(&0o040700u32.to_le_bytes());
+                            attr_out[84..88].copy_from_slice(&2000u32.to_le_bytes());
+                            attr_out[88..92].copy_from_slice(&2001u32.to_le_bytes());
                         }
                     }
                     out.extend_from_slice(&attr_out);
@@ -1449,6 +1465,27 @@ mod tests {
         assert!(matches!(fs.sync(), Err(FsError::NotSupported)));
 
         let root = fs.root_inode();
+        let root_st = root.stat().expect("FUSE_GETATTR root");
+        assert!(root_st.mode.is_dir());
+        assert_eq!(root_st.mode.perm, 0o700);
+        assert_eq!((root_st.uid, root_st.gid), (2000, 2001));
+        assert_eq!(
+            (root_st.atime.sec, root_st.atime.nsec),
+            (1_700_000_010, 444)
+        );
+        assert_eq!(
+            (root_st.mtime.sec, root_st.mtime.nsec),
+            (1_700_000_020, 555)
+        );
+        assert_eq!(
+            (root_st.ctime.sec, root_st.ctime.nsec),
+            (1_700_000_030, 666)
+        );
+        assert!(matches!(
+            fs.lookup(&root, "negative"),
+            Err(FsError::NotFound)
+        ));
+        assert!(!mock.forgets.lock().iter().any(|(ino, _)| *ino == 0));
         // Verify failed round-trip releases its in-flight slot cleanly.
         mock.fail_next.store(true, Ordering::Release);
         assert!(matches!(fs.lookup(&root, "hello.txt"), Err(FsError::Io)));

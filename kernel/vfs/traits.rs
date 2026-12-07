@@ -1174,6 +1174,22 @@ impl SharedFileOffset {
     }
 
     #[inline]
+    fn has_loop_open(&self) -> bool {
+        unsafe { self.ptr.as_ref().loop_open.is_some() }
+    }
+
+    #[inline]
+    pub(crate) fn has_special_endpoint(&self) -> bool {
+        self.fifo_end().is_some()
+            || self.pty_end().is_some()
+            || self.tuntap_end().is_some()
+            || self.fuse_end().is_some()
+            || self.evdev_end().is_some()
+            || self.fuse_open().is_some()
+            || self.has_loop_open()
+    }
+
+    #[inline]
     pub(crate) fn parent_dir(&self) -> Option<&Arc<dyn Inode>> {
         unsafe { self.ptr.as_ref().parent_dir.as_ref() }
     }
@@ -1560,6 +1576,26 @@ impl PreparedFileHandle {
         self.owner = Some(FileLifetime::Mount(mount));
         self.context = None;
         self
+    }
+
+    /// Rebind a `PreparedFileHandle` from `/dev/fd/<N>` onto the target `FileHandle`'s
+    /// owning filesystem/mount while preserving the caller's authorization `OperationContext`
+    /// and acquiring a writable-mount guard on the target mount when needed.
+    pub(crate) fn rebind_from_handle(
+        mut self,
+        src: &FileHandle,
+        flags: OpenFlags,
+    ) -> Result<Self, FsError> {
+        let owner = src.offset.owner().clone();
+        self.writer_guard = None;
+        if flags.is_writable() && !flags.is_path() && !src.is_special_cached() {
+            if let FileLifetime::Mount(ref mount) = owner {
+                self.writer_guard = Some(crate::path::MountWriterGuard::try_acquire(mount)?);
+            }
+        }
+        self.owner = Some(owner);
+        self.parent_dir = src.offset.parent_dir().cloned();
+        Ok(self)
     }
 
     pub fn finalize(
@@ -1967,6 +2003,11 @@ impl FileHandle {
     #[inline(always)]
     fn is_leaf_safe_cached(&self) -> bool {
         (self.cached_bits & FILE_HANDLE_BIT_LEAF_SAFE) != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_special_endpoint(&self) -> bool {
+        self.offset.has_special_endpoint()
     }
 
     /// Access/creation semantics are immutable; mutable bits are shared by all

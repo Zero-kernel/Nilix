@@ -3348,6 +3348,15 @@ impl Vfs {
         if resolved.inode.is_symlink() {
             return Err(FsError::SymlinkLoop);
         }
+        // Always route `/dev/fd/<N>` opens through the full credential-aware open path
+        // so `DevFdEntryInode` receives an `OperationContext` and runs `finish_open`.
+        if resolved
+            .inode
+            .as_any()
+            .is::<crate::devfs::DevFdEntryInode>()
+        {
+            return Ok(None);
+        }
         let stat = resolved.inode.stat()?;
         if stat.mode.file_type != FileType::Regular {
             return Ok(None);
@@ -5154,6 +5163,40 @@ impl Vfs {
     }
     pub fn stat_trusted(&self, name: &str) -> Result<Stat, FsError> {
         self.stat_using(name, true, self.trusted_context(&ROOT_MNT_NAMESPACE)?)
+    }
+
+    /// Verify that `/dev/fd/<fd>` resolves inside the current task's mount namespace
+    /// and root to the authentic kernel `DevFdEntryInode` for `fd` (preventing
+    /// post-exec failures in devfs-less chroots or spoofed `/dev/fd` redirection).
+    pub fn verify_dev_fd_binding(&self, fd: i32) -> Result<(), FsError> {
+        if fd < 0 {
+            return Err(FsError::BadFd);
+        }
+        let mut path_buf = alloc::string::String::new();
+        path_buf.try_reserve(24).map_err(|_| FsError::NoMem)?;
+        let _ = core::fmt::write(&mut path_buf, format_args!("/dev/fd/{}", fd));
+        let context = OperationContext::current_for_path(&path_buf)?;
+        let resolved = self.lookup_using(
+            &path_buf,
+            ResolveFlags::empty(),
+            FinalLink::Follow,
+            &context,
+        )?;
+        let Some(entry) = resolved
+            .inode
+            .as_any()
+            .downcast_ref::<crate::devfs::DevFdEntryInode>()
+        else {
+            return Err(FsError::PermDenied);
+        };
+        if entry.fd_num() != fd {
+            return Err(FsError::PermDenied);
+        }
+        let stat = resolved.inode.stat()?;
+        if !context.permits(&stat, true, false, false) {
+            return Err(FsError::PermDenied);
+        }
+        Ok(())
     }
 
     /// Pin an eBPF object under `path` inside a mounted `bpffs` directory.

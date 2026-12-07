@@ -931,6 +931,34 @@ impl Ac97DmaEngine {
         }
         consumed
     }
+
+    /// Submit any sub-64-byte partial PCM slot buffered in `write_off` so
+    /// `SNDCTL_DSP_SYNC` and `SNDRV_PCM_IOCTL_DRAIN` never strand trailing frames.
+    fn flush_partial_slot(&mut self) -> bool {
+        if self.write_off == 0 || !self.has_free_slot() {
+            return false;
+        }
+        let valid_samples = (self.write_off / 2) as u16;
+        let committed_slot = self.write_slot;
+        unsafe {
+            ptr::write_volatile(
+                self.bdl_va.add(committed_slot),
+                Ac97BdlEntry {
+                    phys_addr: self.slot_phys[committed_slot],
+                    samples: valid_samples,
+                    flags: 0,
+                },
+            );
+        }
+        self.write_slot = (self.write_slot + 1) % AC97_BDL_ENTRIES;
+        self.write_off = 0;
+        self.in_flight_slots += 1;
+        fence(Ordering::SeqCst);
+        unsafe {
+            self.start_or_kick(committed_slot as u8);
+        }
+        true
+    }
 }
 
 fn ac97_dma_callback(
@@ -966,6 +994,39 @@ fn ac97_free_bytes_callback(channels: u16, format: drivers::audio::PcmFormat) ->
         free_dma_frames.saturating_mul(caller_frame_bytes)
     } else {
         0
+    }
+}
+
+fn ac97_drain_callback() -> drivers::audio::AudioDrainResult {
+    // Upper bound (~5 s) covers 32 BDL slots at the lowest 8 kHz AC97 rate even
+    // if a caller queued a full ring immediately before calling SYNC/DRAIN.
+    let deadline_ns = kernel_core::time::monotonic_ns().saturating_add(5_000_000_000);
+    loop {
+        let drained = {
+            let mut guard = AC97_DMA_ENGINE.lock();
+            let Some(eng) = guard.as_mut() else {
+                return drivers::audio::AudioDrainResult::Drained;
+            };
+            unsafe {
+                eng.reclaim_completed_slots();
+            }
+            if eng.write_off > 0 && eng.has_free_slot() {
+                eng.flush_partial_slot();
+            }
+            eng.write_off == 0 && eng.in_flight_slots == 0
+        };
+        if drained {
+            return drivers::audio::AudioDrainResult::Drained;
+        }
+        if let Some(pid) = kernel_core::current_pid() {
+            if kernel_core::signal::has_pending_signals(pid) {
+                return drivers::audio::AudioDrainResult::Interrupted;
+            }
+        }
+        if kernel_core::time::monotonic_ns() >= deadline_ns {
+            return drivers::audio::AudioDrainResult::Drained;
+        }
+        kernel_core::scheduler_hook::force_reschedule();
     }
 }
 
@@ -1058,6 +1119,7 @@ pub fn init_ac97_dma_hw(iommu_required: bool) -> bool {
     });
     drivers::audio::register_audio_dma_hook(ac97_dma_callback);
     drivers::audio::register_audio_free_bytes_hook(ac97_free_bytes_callback);
+    drivers::audio::register_audio_drain_hook(ac97_drain_callback);
     true
 }
 

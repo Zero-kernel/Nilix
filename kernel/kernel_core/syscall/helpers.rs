@@ -1888,6 +1888,9 @@ pub struct VfsExtendedCallbacks {
         &crate::elf_loader::ExecImage,
         &crate::process::CredentialAuthorization,
     ) -> Result<PreparedVfsOpen, SyscallError>,
+    /// Verify that `/dev/fd/<fd>` resolves inside the current task's mount namespace
+    /// and root to the authentic kernel `DevFdEntryInode` for `fd`.
+    pub verify_dev_fd_binding: fn(i32) -> Result<(), SyscallError>,
     /// Linux `mount(2)` callback.
     pub mount:
         fn(Option<&str>, &str, Option<&str>, u64, Option<&str>, bool) -> Result<(), SyscallError>,

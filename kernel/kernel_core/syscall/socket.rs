@@ -4597,6 +4597,36 @@ pub(super) fn sys_recvfrom_resolved(
 ///
 /// Returns `(bytes_copied, msg_flags)` where `msg_flags` sets `MSG_TRUNC` when
 /// a UDP datagram was larger than the total iovec capacity.
+fn recv_vsock_into_iovecs(
+    vsock: &super::vsock_sock::ResolvedVsockFd,
+    iovs: &[Iovec],
+    total_cap: usize,
+    flag_bits: u32,
+    msg_name_out: Option<(*mut u8, u32)>,
+    msg_hdr_user: Option<*mut MsgHdr>,
+) -> SyscallResult {
+    let out_namelen = msg_name_out.map(|_| 0u32);
+    let mut header_written = false;
+    let mut commit = |slice: &[u8]| -> Result<(), SyscallError> {
+        if !slice.is_empty() {
+            copy_slice_to_iovecs(iovs, slice)?;
+        }
+        if let Some(hdr_ptr) = msg_hdr_user {
+            write_msghdr_out_fields(hdr_ptr, out_namelen, 0)?;
+            header_written = true;
+        }
+        Ok(())
+    };
+    let n =
+        super::vsock_sock::sys_vsock_recv_with_commit(vsock, total_cap, flag_bits, &mut commit)?;
+    if !header_written {
+        if let Some(hdr_ptr) = msg_hdr_user {
+            write_msghdr_out_fields(hdr_ptr, out_namelen, 0)?;
+        }
+    }
+    Ok(n)
+}
+
 pub(super) fn recv_socket_into_iovecs(
     fd: i32,
     iovs: &[Iovec],
@@ -4615,6 +4645,16 @@ pub(super) fn recv_socket_into_iovecs(
             flag_bits,
             msg_name_out,
             None,
+            msg_hdr_user,
+        );
+    }
+    if let Some(vsock) = super::vsock_sock::try_vsock_from_fd(fd)? {
+        return recv_vsock_into_iovecs(
+            &vsock,
+            iovs,
+            total_cap,
+            flag_bits,
+            msg_name_out,
             msg_hdr_user,
         );
     }
@@ -4968,6 +5008,26 @@ pub(super) fn sys_sendmsg(fd: i32, msg: *const MsgHdr, flags: i32) -> SyscallRes
     if let Some((cap_id, packet_id, _nonblock)) = try_packet_handle_from_fd(fd)? {
         return sys_packet_sendmsg(cap_id, packet_id, msg, flag_bits);
     }
+    if let Some(vsock) = super::vsock_sock::try_vsock_from_fd(fd)? {
+        if flag_bits & !(MSG_DONTWAIT | MSG_NOSIGNAL) != 0 {
+            return Err(SyscallError::EINVAL);
+        }
+        if !vsock.rights.allows(cap::CapRights::WRITE) {
+            return Err(SyscallError::EACCES);
+        }
+        let hdr = read_msghdr_from_user(msg)?;
+        if hdr.msg_controllen != 0 {
+            return Err(SyscallError::EOPNOTSUPP);
+        }
+        let iov_array = copy_iovec_array_from_user(hdr.msg_iov, hdr.msg_iovlen)?;
+        let data = gather_iovecs_from_user(
+            &iov_array,
+            mm::HeapClass::SocketPayload,
+            MAX_RW_SIZE,
+            SyscallError::EMSGSIZE,
+        )?;
+        return super::vsock_sock::sys_vsock_send_slice(&vsock, &data, flag_bits);
+    }
     if flag_bits & !(MSG_DONTWAIT | MSG_NOSIGNAL | MSG_FASTOPEN) != 0 {
         return Err(SyscallError::EINVAL);
     }
@@ -5125,6 +5185,36 @@ pub(super) fn sys_recvmsg(fd: i32, msg: *mut MsgHdr, flags: i32) -> SyscallResul
     if let Some((cap_id, packet_id, nonblock)) = try_packet_handle_from_fd(fd)? {
         return sys_packet_recvmsg(cap_id, packet_id, nonblock, msg, flag_bits);
     }
+    if let Some(vsock) = super::vsock_sock::try_vsock_from_fd(fd)? {
+        if flag_bits & !(MSG_DONTWAIT | MSG_PEEK) != 0 {
+            return Err(SyscallError::EINVAL);
+        }
+        let hdr = read_msghdr_from_user(msg as *const MsgHdr)?;
+        if hdr.msg_controllen != 0 {
+            return Err(SyscallError::EOPNOTSUPP);
+        }
+        if (hdr.msg_namelen as i32) < 0 {
+            return Err(SyscallError::EINVAL);
+        }
+        let iov_array = copy_iovec_array_from_user(hdr.msg_iov, hdr.msg_iovlen)?;
+        let total_cap = iovec_total_len(&iov_array)?;
+        if total_cap > MAX_RW_SIZE {
+            return Err(SyscallError::EINVAL);
+        }
+        let name_out = if hdr.msg_name.is_null() {
+            None
+        } else {
+            Some((hdr.msg_name, hdr.msg_namelen))
+        };
+        return recv_vsock_into_iovecs(
+            &vsock,
+            &iov_array,
+            total_cap,
+            flag_bits,
+            name_out,
+            Some(msg),
+        );
+    }
     if let Some((cap_id, unix_id, nonblock)) = try_unix_handle_from_fd(fd)? {
         let hdr = read_msghdr_from_user(msg as *const MsgHdr)?;
         if (hdr.msg_namelen as i32) < 0 {
@@ -5198,6 +5288,9 @@ const MMSG_MAX_VLEN: usize = 1024;
 fn validate_socket_fd_for_mmsg(fd: i32) -> Result<bool, SyscallError> {
     if let Some((_cap_id, _unix_id, nonblock)) = try_unix_handle_from_fd(fd)? {
         return Ok(nonblock);
+    }
+    if let Some(vsock) = super::vsock_sock::try_vsock_from_fd(fd)? {
+        return Ok(vsock.nonblock);
     }
     let (_cap_id, _socket_id, nonblock) = socket_handle_from_fd(fd)?;
     Ok(nonblock)
@@ -6826,6 +6919,9 @@ pub(super) fn sys_getsockopt(
     if let Some((cap_id, packet_id, _)) = try_packet_handle_from_fd(fd)? {
         let (_entry, sock) = resolve_packet_socket(cap_id, packet_id)?;
         return sys_packet_getsockopt(sock, level, optname, optval, optlen);
+    }
+    if let Some(vsock) = super::vsock_sock::try_vsock_from_fd(fd)? {
+        return super::vsock_sock::sys_vsock_getsockopt(&vsock, level, optname, optval, optlen);
     }
     let socket = match resolve_socket_meta_fd(fd, entry_proc, false)? {
         ResolvedSocketMeta::Unix { socket, .. } => {

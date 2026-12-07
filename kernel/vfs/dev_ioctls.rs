@@ -642,7 +642,10 @@ fn dispatch_oss_dsp_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             drivers::audio::GLOBAL_AUDIO.lock().reset();
             Ok(0)
         }
-        SNDCTL_DSP_SYNC => Ok(0),
+        SNDCTL_DSP_SYNC => match drivers::audio::drain_audio_hardware() {
+            drivers::audio::AudioDrainResult::Drained => Ok(0),
+            drivers::audio::AudioDrainResult::Interrupted => Err(SyscallError::EINTR),
+        },
         SNDCTL_DSP_SPEED => {
             if arg == 0 {
                 return Err(SyscallError::EFAULT);
@@ -774,7 +777,16 @@ fn dispatch_alsa_pcm_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                 .map_err(|_| SyscallError::EFAULT)?;
             Ok(0)
         }
-        SNDRV_PCM_IOCTL_PREPARE | SNDRV_PCM_IOCTL_START | SNDRV_PCM_IOCTL_DRAIN => {
+        SNDRV_PCM_IOCTL_PREPARE | SNDRV_PCM_IOCTL_START => {
+            drivers::audio::GLOBAL_AUDIO.lock().prepared = true;
+            Ok(0)
+        }
+        SNDRV_PCM_IOCTL_DRAIN => {
+            if drivers::audio::drain_audio_hardware()
+                == drivers::audio::AudioDrainResult::Interrupted
+            {
+                return Err(SyscallError::EINTR);
+            }
             drivers::audio::GLOBAL_AUDIO.lock().prepared = true;
             Ok(0)
         }
@@ -1394,7 +1406,12 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             let info = block::dm::GLOBAL_DM_REGISTRY
                 .lock()
                 .load_table(name, sector_size, read_only, entries)
-                .map_err(|_| SyscallError::EINVAL)?;
+                .map_err(|e| match e {
+                    block::BlockError::NotFound => SyscallError::ENOENT,
+                    block::BlockError::Busy => SyscallError::EBUSY,
+                    block::BlockError::NoMem => SyscallError::ENOMEM,
+                    _ => SyscallError::EINVAL,
+                })?;
 
             fill_dm_hdr_status(&mut hdr, &info, false);
             copy_to_user_safe(arg as *mut u8, &hdr).map_err(|_| SyscallError::EFAULT)?;

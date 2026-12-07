@@ -13415,7 +13415,7 @@ pub fn request_exit_group_atomic(
 /// Kernel-held, pre-populated, write-sealed read-only script memfd waiting to be
 /// published into the exec'ing task's private FD table once sibling access ends.
 pub struct PendingAppraisedScript {
-    pub(crate) placeholder: Vec<u8>,
+    pub(crate) argv_index: Option<usize>,
     pub(crate) prepared: crate::syscall::PreparedVfsOpen,
 }
 

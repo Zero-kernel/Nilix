@@ -226,14 +226,26 @@ impl Default for AudioDeviceState {
     }
 }
 
+/// Outcome of draining queued audio samples through the hardware DMA engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioDrainResult {
+    /// All buffered samples (including any partial slot) have been played by hardware.
+    Drained,
+    /// Waiting for hardware drain was interrupted by a pending signal (`EINTR`).
+    Interrupted,
+}
+
 /// Optional hardware DMA playback hook (e.g. Intel AC97 BDL DMA) registered by the kernel.
 pub type AudioDmaHook = fn(pcm: &[u8], sample_rate: u32, channels: u16, format: PcmFormat) -> usize;
 /// Optional hardware DMA free-space query hook (e.g. Intel AC97 free BDL bytes
 /// converted into the caller's configured PCM format/channels) for `SNDCTL_DSP_GETOSPACE`.
 pub type AudioFreeBytesHook = fn(channels: u16, format: PcmFormat) -> usize;
+/// Optional hardware DMA drain hook invoked by OSS `SNDCTL_DSP_SYNC` and ALSA `SNDRV_PCM_IOCTL_DRAIN`.
+pub type AudioDrainHook = fn() -> AudioDrainResult;
 
 static AUDIO_DMA_HOOK: Mutex<Option<AudioDmaHook>> = Mutex::new(None);
 static AUDIO_FREE_BYTES_HOOK: Mutex<Option<AudioFreeBytesHook>> = Mutex::new(None);
+static AUDIO_DRAIN_HOOK: Mutex<Option<AudioDrainHook>> = Mutex::new(None);
 
 /// Register the hardware audio DMA playback hook.
 pub fn register_audio_dma_hook(hook: AudioDmaHook) {
@@ -243,6 +255,22 @@ pub fn register_audio_dma_hook(hook: AudioDmaHook) {
 /// Register the hardware audio DMA free-space callback queried by `AudioDeviceState::free_bytes()`.
 pub fn register_audio_free_bytes_hook(hook: AudioFreeBytesHook) {
     *AUDIO_FREE_BYTES_HOOK.lock() = Some(hook);
+}
+
+/// Register the hardware audio DMA drain callback for `SNDCTL_DSP_SYNC` and `SNDRV_PCM_IOCTL_DRAIN`.
+pub fn register_audio_drain_hook(hook: AudioDrainHook) {
+    *AUDIO_DRAIN_HOOK.lock() = Some(hook);
+}
+
+/// Flush any buffered partial DMA slot and wait until the audio hardware finishes playback.
+/// Runs without holding `GLOBAL_AUDIO` so concurrent queries cannot deadlock.
+pub fn drain_audio_hardware() -> AudioDrainResult {
+    let hook = *AUDIO_DRAIN_HOOK.lock();
+    if let Some(f) = hook {
+        f()
+    } else {
+        AudioDrainResult::Drained
+    }
 }
 
 /// Return the currently discovered audio backend kind.

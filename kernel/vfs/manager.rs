@@ -1295,6 +1295,7 @@ pub fn register_syscall_callbacks() {
             },
             create_memfd: prepare_syscall_memfd,
             create_sealed_script_memfd: prepare_sealed_script_memfd,
+            verify_dev_fd_binding: |fd| VFS.verify_dev_fd_binding(fd).map_err(fs_error_to_syscall),
             mount: |source, target, fstype, flags, data, has_cap_admin| {
                 VFS.mount_syscall(source, target, fstype, flags, data, has_cap_admin)
             },

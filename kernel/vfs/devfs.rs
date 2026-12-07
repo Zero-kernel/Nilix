@@ -2483,11 +2483,18 @@ impl Inode for DevFdDirInode {
     }
 }
 
-/// `/dev/fd/<N>` entry opening a detached clone of the current process's FD `N`.
-struct DevFdEntryInode {
+/// `/dev/fd/<N>` entry opening a fresh handle on the current process's FD `N`.
+pub(crate) struct DevFdEntryInode {
     fs_id: u64,
     ino: u64,
     fd_num: i32,
+}
+
+impl DevFdEntryInode {
+    #[inline]
+    pub(crate) fn fd_num(&self) -> i32 {
+        self.fd_num
+    }
 }
 
 impl Inode for DevFdEntryInode {
@@ -2507,7 +2514,10 @@ impl Inode for DevFdEntryInode {
         })
         .flatten()
         .ok_or(FsError::NotFound)?;
-        let (uid, gid) = crate::context::active_operation_creds(pid).unwrap_or((0, 0));
+        let (uid, gid) = match crate::context::active_operation_creds(pid) {
+            Some(creds) => creds,
+            None => kernel_core::process::current_host_fsuid_fsgid().unwrap_or((0, 0)),
+        };
         let acc = cloned.status_flags().unwrap_or(0) & 3;
         let write_sealed = (cloned.fcntl_get_seals().unwrap_or(0) & 0x08) != 0;
         let perm = if acc != 0 && !write_sealed {
@@ -2553,6 +2563,18 @@ impl Inode for DevFdEntryInode {
         let write_sealed = (cloned.fcntl_get_seals().unwrap_or(0) & 0x08) != 0;
         if flags.is_writable() && (acc == 0 || write_sealed) {
             return Err(FsError::PermDenied);
+        }
+        if flags.is_readable() && acc == 1 {
+            return Err(FsError::PermDenied);
+        }
+        if let Some(src_fh) = cloned.as_any().downcast_ref::<crate::traits::FileHandle>() {
+            if src_fh.flags().is_path() {
+                return Err(FsError::BadFd);
+            }
+            if !src_fh.has_special_endpoint() {
+                let prepared = prepared.rebind_from_handle(src_fh, flags)?;
+                return Arc::clone(&src_fh.inode).open(flags, prepared);
+            }
         }
         drop(prepared);
         Ok(cloned)
@@ -2802,15 +2824,12 @@ impl Inode for BlockDevInode {
         if !flags.is_path() {
             if let Some(dm) = self.device.as_dm_device() {
                 dm.inc_open_holders().map_err(|_| FsError::Busy)?;
-                let opened = match Arc::try_new(DmOpenBlockDevInode {
+                // On OOM, `Arc::try_new` drops `DmOpenBlockDevInode`, whose `Drop`
+                // releases the single acquired open-holder reference.
+                let opened = Arc::try_new(DmOpenBlockDevInode {
                     inner: Arc::clone(&self),
-                }) {
-                    Ok(opened) => opened,
-                    Err(_) => {
-                        dm.dec_open_holders();
-                        return Err(FsError::NoMem);
-                    }
-                };
+                })
+                .map_err(|_| FsError::NoMem)?;
                 let inode: Arc<dyn Inode> = opened;
                 return Ok(prepared.finalize(inode, flags, true));
             }

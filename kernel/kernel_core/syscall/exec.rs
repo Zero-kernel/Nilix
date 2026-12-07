@@ -694,30 +694,54 @@ fn stage_appraised_script_memfd(
     placeholder_str
         .try_reserve(24)
         .map_err(|_| SyscallError::ENOMEM)?;
-    // 20-byte token guarantees `required_initial_stack_bytes` >= any `/dev/fd/<i32>`.
+    // 20-byte placeholder guarantees `required_initial_stack_bytes` >= any `/dev/fd/<i32>`.
+    // Only the exact synthetic argv slot tracked by `argv_index` is rewritten in
+    // `exec_from_bytes`; caller-supplied literal arguments survive verbatim.
     let _ = core::fmt::write(
         &mut placeholder_str,
         format_args!("/dev/fd/__ima_{:04}__", idx),
     );
-    let placeholder = placeholder_str.into_bytes();
-    let mut ret_arg = Vec::new();
-    ret_arg
-        .try_reserve_exact(placeholder.len())
-        .map_err(|_| SyscallError::ENOMEM)?;
-    ret_arg.extend_from_slice(&placeholder);
+    let ret_arg = placeholder_str.into_bytes();
     pending_scripts
         .try_reserve(1)
         .map_err(|_| SyscallError::ENOMEM)?;
     pending_scripts.push(crate::process::PendingAppraisedScript {
-        placeholder,
+        argv_index: None,
         prepared,
     });
     Ok(ret_arg)
 }
 
+/// Update tracked synthetic argv slot indices across one shebang or `binfmt_misc`
+/// interpreter expansion (`reconstruct_argv_with_preserve`).
+fn update_pending_script_indices(
+    pending: &mut [crate::process::PendingAppraisedScript],
+    staged_new: bool,
+    has_optarg: bool,
+    preserve_argv0: bool,
+) {
+    let new_script_slot = if has_optarg { 2 } else { 1 };
+    let skip_count = if preserve_argv0 { 0 } else { 1 };
+    let prev_len = if staged_new {
+        pending.len().saturating_sub(1)
+    } else {
+        pending.len()
+    };
+    for item in &mut pending[..prev_len] {
+        item.argv_index = item.argv_index.and_then(|old| {
+            (old >= skip_count).then_some(new_script_slot + 1 + (old - skip_count))
+        });
+    }
+    if staged_new {
+        if let Some(last) = pending.last_mut() {
+            last.argv_index = Some(new_script_slot);
+        }
+    }
+}
+
 /// Appraise a script or `binfmt_misc` image with IMA and, when IMA is active,
 /// stage a private sealed memfd so `exec_from_bytes` publishes it strictly after
-/// sibling access to the descriptor table has ended.
+/// sibling access to the descriptor table has ended. Returns `(arg_bytes, staged_new)`.
 fn appraise_and_bind_script_arg(
     image: &crate::elf_loader::ExecImage,
     ima_path: &str,
@@ -726,18 +750,19 @@ fn appraise_and_bind_script_arg(
         &crate::process::ProcessArc,
         &mut Vec<crate::process::PendingAppraisedScript>,
     )>,
-) -> Result<Vec<u8>, SyscallError> {
+) -> Result<(Vec<u8>, bool), SyscallError> {
     appraise_exec_image_ima(image, ima_path)?;
     let mode = lsm::ima_mode();
     if mode == lsm::ImaMode::Disabled {
-        return Ok(default_script_arg);
+        return Ok((default_script_arg, false));
     }
     if let Some((process, pending_scripts)) = stage_ctx {
-        stage_appraised_script_memfd(process, image, pending_scripts)
+        let arg = stage_appraised_script_memfd(process, image, pending_scripts)?;
+        Ok((arg, true))
     } else if mode == lsm::ImaMode::Enforce {
         Err(SyscallError::EACCES)
     } else {
-        Ok(default_script_arg)
+        Ok((default_script_arg, false))
     }
 }
 
@@ -971,10 +996,21 @@ pub(super) fn exec_from_bytes(
 
     // Publish any IMA-appraised, permanently write-sealed read-only script memfds
     // ONLY NOW, after `_exec_drain` has ended all siblings and `files_owners == 1`
-    // has proven exclusive ownership of this process's FD table.
+    // has proven exclusive ownership of this process's FD table. Also verify BEFORE
+    // exec commits that `/dev/fd/<fd>` resolves in this task's mount namespace &
+    // root to the authentic kernel `DevFdEntryInode` for `fd`.
     let mut installed_scripts = AppraisedScriptFdGuard::new(process.clone());
     if !pending_scripts.is_empty() {
+        let verify_dev_fd = super::helpers::get_vfs_extended_callbacks()
+            .map_err(|_| SyscallError::EACCES)?
+            .verify_dev_fd_binding;
         for item in pending_scripts {
+            let Some(slot_idx) = item.argv_index else {
+                continue;
+            };
+            if slot_idx >= argv_vec.len() {
+                return Err(SyscallError::EINVAL);
+            }
             let credentials = process.lock().shared_credentials();
             let credential_authorization = credentials.begin_authorization();
             let cred_gen_before = credentials.generation();
@@ -998,17 +1034,15 @@ pub(super) fn exec_from_bytes(
                 }
                 return Err(e);
             }
+            // Reject exec before committing if `/dev/fd/<fd>` is missing (e.g. devfs-less
+            // chroot) or redirected to any inode other than the authentic `DevFdEntryInode`.
+            (verify_dev_fd)(fd)?;
             let mut real_path = alloc::string::String::new();
             real_path
                 .try_reserve(24)
                 .map_err(|_| SyscallError::ENOMEM)?;
             let _ = core::fmt::write(&mut real_path, format_args!("/dev/fd/{}", fd));
-            let real_bytes = real_path.into_bytes();
-            for arg in argv_vec.iter_mut() {
-                if *arg == item.placeholder {
-                    *arg = try_clone_bytes(&real_bytes)?;
-                }
-            }
+            argv_vec[slot_idx] = real_path.into_bytes();
         }
     }
 
@@ -2582,7 +2616,7 @@ pub(super) fn sys_execveat(
                 v.extend_from_slice(orig_path.as_bytes());
                 v
             };
-            let script_arg_bytes = appraise_and_bind_script_arg(
+            let (script_arg_bytes, staged_new) = appraise_and_bind_script_arg(
                 &first_image,
                 first_ima_path,
                 default_arg_bytes,
@@ -2597,6 +2631,12 @@ pub(super) fn sys_execveat(
                 &argv_vec,
                 matched.preserve_argv0,
             )?;
+            update_pending_script_indices(
+                &mut pending_scripts,
+                staged_new,
+                false,
+                matched.preserve_argv0,
+            );
             resolve_exec_chain_at_depth(
                 matched.interpreter,
                 next_argv,
@@ -2646,7 +2686,7 @@ pub(super) fn sys_execveat(
                 v.extend_from_slice(orig_path.as_bytes());
                 v
             };
-            let script_arg_bytes = appraise_and_bind_script_arg(
+            let (script_arg_bytes, staged_new) = appraise_and_bind_script_arg(
                 &first_image,
                 first_ima_path,
                 default_arg_bytes,
@@ -2656,6 +2696,12 @@ pub(super) fn sys_execveat(
             drop(first_file_handle);
             let next_argv =
                 reconstruct_argv(&interp, optarg.as_deref(), &script_arg_bytes, &argv_vec)?;
+            update_pending_script_indices(
+                &mut pending_scripts,
+                staged_new,
+                optarg.is_some(),
+                false,
+            );
             // Remaining shebang hops (starting at depth 1) resolve via standard `exec_read_file`.
             resolve_exec_chain_at_depth(
                 interp_path,
@@ -2757,7 +2803,7 @@ fn resolve_exec_chain_at_depth<F: FnMut(&str) -> Result<ExecReadResult, SyscallE
                     .try_reserve(cur_path.len())
                     .map_err(|_| SyscallError::ENOMEM)?;
                 default_arg.extend_from_slice(cur_path.as_bytes());
-                let bound_arg = appraise_and_bind_script_arg(
+                let (bound_arg, staged_new) = appraise_and_bind_script_arg(
                     &bytes,
                     match_path,
                     default_arg,
@@ -2770,6 +2816,14 @@ fn resolve_exec_chain_at_depth<F: FnMut(&str) -> Result<ExecReadResult, SyscallE
                     &cur_argv,
                     matched.preserve_argv0,
                 )?;
+                if let Some((_, ref mut pending)) = stage_ctx {
+                    update_pending_script_indices(
+                        pending,
+                        staged_new,
+                        false,
+                        matched.preserve_argv0,
+                    );
+                }
                 cur_path = matched.interpreter;
                 continue;
             }
@@ -2802,7 +2856,7 @@ fn resolve_exec_chain_at_depth<F: FnMut(&str) -> Result<ExecReadResult, SyscallE
             .try_reserve(cur_path.len())
             .map_err(|_| SyscallError::ENOMEM)?;
         default_arg.extend_from_slice(cur_path.as_bytes());
-        let bound_arg = appraise_and_bind_script_arg(
+        let (bound_arg, staged_new) = appraise_and_bind_script_arg(
             &bytes,
             script_ima_path,
             default_arg,
@@ -2810,6 +2864,9 @@ fn resolve_exec_chain_at_depth<F: FnMut(&str) -> Result<ExecReadResult, SyscallE
         )?;
         // argv = [interp, optarg?, bound_arg] ++ cur_argv[1..]; drop cur_argv[0].
         cur_argv = reconstruct_argv(&interp, optarg.as_deref(), &bound_arg, &cur_argv)?;
+        if let Some((_, ref mut pending)) = stage_ctx {
+            update_pending_script_indices(pending, staged_new, optarg.is_some(), false);
+        }
         cur_path = interp_path; // next hop reads the interpreter file
                                 // `bytes` drops here => at most one MAX_EXEC_IMAGE_SIZE buffer is live.
     };

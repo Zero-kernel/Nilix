@@ -115,6 +115,9 @@ pub struct VsockSocketState {
     pub peer_closed: bool,
     pub shut_rd: bool,
     pub shut_wr: bool,
+    /// Pending asynchronous socket error (positive Linux errno, e.g. `ECONNREFUSED`),
+    /// reported via `poll(POLLERR)` and retrieved/cleared by `getsockopt(SOL_SOCKET, SO_ERROR)`.
+    pub so_error: i32,
 }
 
 impl VsockSocketState {
@@ -138,6 +141,7 @@ impl VsockSocketState {
             peer_closed: false,
             shut_rd: false,
             shut_wr: false,
+            so_error: 0,
         }
     }
 
@@ -169,24 +173,27 @@ impl VsockSocketState {
     }
 }
 
-/// Shared `AF_VSOCK` endpoint pairing locked state with a blocking [`net::WaitQueue`].
+/// Shared `AF_VSOCK` endpoint pairing locked state with blocking [`net::WaitQueue`]s.
 pub struct VsockEndpoint {
     pub id: u64,
     pub net_ns_id: cap::NamespaceId,
     pub state: Mutex<VsockSocketState>,
     pub wait_q: net::WaitQueue,
+    /// Wait queue for competing readers contending on `recv_in_flight` during usercopy.
+    pub recv_lock_q: net::WaitQueue,
     pub open_handles: AtomicUsize,
     /// Shared open-file-description `O_NONBLOCK` flag visible across `dup`/`fork`.
     pub nonblock: AtomicBool,
-    /// Serializes concurrent transactional `recvfrom` calls on dup'd FDs so two
-    /// readers never peek and copy the same bytes simultaneously.
+    /// Serializes concurrent transactional `recvfrom`/`recvmsg` calls on dup'd FDs so two
+    /// readers never peek and copy the same bytes simultaneously (never held across data waits).
     pub recv_in_flight: AtomicBool,
 }
 
-struct RecvInFlightGuard<'a>(&'a AtomicBool);
+struct RecvInFlightGuard<'a>(&'a VsockEndpoint);
 impl Drop for RecvInFlightGuard<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.0.recv_in_flight.store(false, Ordering::Release);
+        self.0.recv_lock_q.wake_all();
     }
 }
 
@@ -201,6 +208,7 @@ impl VsockEndpoint {
             net_ns_id,
             state: Mutex::new(state),
             wait_q: net::WaitQueue::new(mm::HeapClass::SocketObject),
+            recv_lock_q: net::WaitQueue::new(mm::HeapClass::SocketObject),
             open_handles: AtomicUsize::new(0),
             nonblock: AtomicBool::new(false),
             recv_in_flight: AtomicBool::new(false),
@@ -322,6 +330,7 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
                 peer_closed: false,
                 shut_rd: false,
                 shut_wr: false,
+                so_error: 0,
             },
         ) else {
             send_host_rst(dst_cid, src_cid as u64, dst_port, src_port);
@@ -411,8 +420,14 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
         return;
     };
     {
+        const LINUX_ECONNRESET: i32 = 104;
+        const LINUX_ECONNREFUSED: i32 = 111;
         let mut st = ep.state.lock();
         let flags = { hdr.flags };
+        let was_connecting = st
+            .conn
+            .as_ref()
+            .is_some_and(|c| c.state == VsockConnState::Connecting);
         if op == VIRTIO_VSOCK_OP_SHUTDOWN {
             if let Some(conn) = st.conn.as_mut() {
                 conn.update_peer_credit(hdr);
@@ -430,6 +445,9 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
                 st.peer_shut_rd = true;
                 st.peer_shut_wr = true;
                 st.peer_closed = true;
+                if was_connecting && st.so_error == 0 {
+                    st.so_error = LINUX_ECONNREFUSED;
+                }
                 if let Some(conn) = st.conn.as_mut() {
                     conn.state = VsockConnState::Closed;
                 }
@@ -438,10 +456,19 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
             if let Some(conn) = st.conn.as_mut() {
                 let _ = conn.on_rx_packet(hdr, payload);
             }
-            if op == VIRTIO_VSOCK_OP_RST {
+            if op == VIRTIO_VSOCK_OP_RESPONSE {
+                st.so_error = 0;
+            } else if op == VIRTIO_VSOCK_OP_RST {
                 st.peer_shut_rd = true;
                 st.peer_shut_wr = true;
                 st.peer_closed = true;
+                if st.so_error == 0 {
+                    st.so_error = if was_connecting {
+                        LINUX_ECONNREFUSED
+                    } else {
+                        LINUX_ECONNRESET
+                    };
+                }
             }
         }
     }
@@ -661,9 +688,9 @@ impl crate::process::FileOps for VsockSocketFile {
             let st = ep.state.lock();
             crate::poll::PollStatus {
                 readable: st.readable(),
-                writable: st.writable(),
+                writable: st.writable() || (!st.listening && st.so_error != 0),
                 hup: st.peer_closed,
-                err: false,
+                err: st.so_error != 0,
                 rdhup: st.peer_shut_wr || st.peer_closed,
             }
         }
@@ -1121,15 +1148,18 @@ pub(super) fn sys_vsock_connect(
         loop {
             transport.poll_rx();
             {
-                let st = resolved.endpoint.state.lock();
+                let mut st = resolved.endpoint.state.lock();
                 if let Some(conn) = st.conn.as_ref() {
                     if conn.state == VsockConnState::Connected {
+                        st.so_error = 0;
                         return Ok(0);
                     }
                     if conn.state == VsockConnState::Closed || st.peer_closed {
+                        st.so_error = 0;
                         return Err(SyscallError::ECONNREFUSED);
                     }
                 } else {
+                    st.so_error = 0;
                     return Err(SyscallError::ECONNREFUSED);
                 }
             }
@@ -1294,6 +1324,7 @@ pub(super) fn sys_vsock_connect(
             peer_closed: false,
             shut_rd: false,
             shut_wr: false,
+            so_error: 0,
         },
     ) {
         Ok(ep) => ep,
@@ -1577,27 +1608,42 @@ fn vsock_recv_inner_with_commit(
     if buf.is_empty() {
         return Ok(0);
     }
-    // Serialize concurrent readers on dup'd FDs without holding `state` across usercopy.
-    let _recv_guard = loop {
-        if endpoint
-            .recv_in_flight
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-        {
-            break RecvInFlightGuard(&endpoint.recv_in_flight);
-        }
-        if nonblock {
-            return Err(SyscallError::EAGAIN);
-        }
-        if let Some(pid) = current_pid() {
-            if super::should_interrupt_blocking_wait(pid) {
-                return Err(SyscallError::EINTR);
-            }
-        }
-        crate::scheduler_hook::force_reschedule();
-    };
-
     loop {
+        // Acquire `recv_in_flight` ONLY while inspecting and copying available data;
+        // never hold it across an indefinite data wait, and park competing readers
+        // on `recv_lock_q` rather than busy-rescheduling.
+        let recv_guard = loop {
+            if endpoint
+                .recv_in_flight
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                break RecvInFlightGuard(endpoint);
+            }
+            if nonblock {
+                return Err(SyscallError::EAGAIN);
+            }
+            let lock_epoch = endpoint.recv_lock_q.wake_epoch();
+            if endpoint
+                .recv_in_flight
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                break RecvInFlightGuard(endpoint);
+            }
+            if let Some(pid) = current_pid() {
+                if super::should_interrupt_blocking_wait(pid) {
+                    return Err(SyscallError::EINTR);
+                }
+            }
+            match endpoint.recv_lock_q.wait_since(lock_epoch, None) {
+                net::WaitOutcome::Woken | net::WaitOutcome::TimedOut => continue,
+                net::WaitOutcome::Interrupted => return Err(SyscallError::EINTR),
+                net::WaitOutcome::Closed => return Ok(0),
+                net::WaitOutcome::NoProcess => return Err(SyscallError::EAGAIN),
+            }
+        };
+
         if let Some(transport) = virtio_vsock::host_transport() {
             transport.poll_rx();
         }
@@ -1669,6 +1715,9 @@ fn vsock_recv_inner_with_commit(
             }
             return Ok(consumed);
         }
+        // Drop `recv_guard` BEFORE sleeping so other readers/pollers never contend
+        // on `recv_in_flight` while this reader blocks waiting for incoming data.
+        drop(recv_guard);
         if nonblock {
             return Err(SyscallError::EAGAIN);
         }
@@ -1752,6 +1801,130 @@ pub(super) fn sys_vsock_recvfrom(
         peek,
         &mut commit,
     )
+}
+
+/// Send a pre-gathered byte slice on a connected `AF_VSOCK` stream (`sendmsg`).
+pub(super) fn sys_vsock_send_slice(
+    resolved: &ResolvedVsockFd,
+    data: &[u8],
+    flags: u32,
+) -> SyscallResult {
+    if (flags & !(VSOCK_MSG_DONTWAIT | VSOCK_MSG_NOSIGNAL)) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if !resolved.rights.allows(cap::CapRights::WRITE) {
+        return Err(SyscallError::EACCES);
+    }
+    let lsm_ctx = resolved.endpoint.lsm_ctx(Some(resolved.cap_id));
+    lsm::hook_net_send(&resolved.ctx, &lsm_ctx, data.len()).map_err(lsm_error_to_syscall)?;
+
+    if data.is_empty() {
+        let st = resolved.endpoint.state.lock();
+        if st.shut_wr || st.peer_shut_rd || st.peer_closed {
+            return Err(SyscallError::EPIPE);
+        }
+        if !st.is_connected() {
+            return Err(SyscallError::ENOTCONN);
+        }
+        return Ok(0);
+    }
+    let eff_nonblock = resolved.nonblock || (flags & VSOCK_MSG_DONTWAIT) != 0;
+    vsock_send_inner(&resolved.endpoint, data, eff_nonblock)
+}
+
+/// Transactionally receive bytes from a connected `AF_VSOCK` stream into a custom
+/// scatter/commit closure (`recvmsg` / `recv_socket_into_iovecs`).
+pub(super) fn sys_vsock_recv_with_commit<F>(
+    resolved: &ResolvedVsockFd,
+    max_len: usize,
+    flags: u32,
+    commit: &mut F,
+) -> SyscallResult
+where
+    F: FnMut(&[u8]) -> Result<(), SyscallError>,
+{
+    if (flags & !(VSOCK_MSG_PEEK | VSOCK_MSG_DONTWAIT)) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if !resolved.rights.allows(cap::CapRights::READ) {
+        return Err(SyscallError::EACCES);
+    }
+    let lsm_ctx = resolved.endpoint.lsm_ctx(Some(resolved.cap_id));
+    lsm::hook_net_recv(&resolved.ctx, &lsm_ctx, max_len).map_err(lsm_error_to_syscall)?;
+
+    if max_len == 0 {
+        {
+            let st = resolved.endpoint.state.lock();
+            if st.conn.is_none() {
+                return Err(SyscallError::ENOTCONN);
+            }
+        }
+        commit(&[])?;
+        return Ok(0);
+    }
+    let clamped = max_len.min(64 * 1024);
+    let mut kbuf = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, clamped)
+        .map_err(|_| SyscallError::ENOMEM)?;
+    let eff_nonblock = resolved.nonblock || (flags & VSOCK_MSG_DONTWAIT) != 0;
+    let peek = (flags & VSOCK_MSG_PEEK) != 0;
+    vsock_recv_inner_with_commit(
+        &resolved.endpoint,
+        kbuf.as_mut_slice(),
+        eff_nonblock,
+        peek,
+        commit,
+    )
+}
+
+/// `getsockopt(2)` handler for `AF_VSOCK` sockets (`SO_ERROR`, `SO_TYPE`, `SO_DOMAIN`, `SO_ACCEPTCONN`).
+pub(super) fn sys_vsock_getsockopt(
+    resolved: &ResolvedVsockFd,
+    level: i32,
+    optname: i32,
+    optval: *mut u8,
+    optlen: *mut u32,
+) -> SyscallResult {
+    const SOL_SOCKET: i32 = 1;
+    const SO_TYPE: i32 = 3;
+    const SO_ERROR: i32 = 4;
+    const SO_ACCEPTCONN: i32 = 30;
+    const SO_DOMAIN: i32 = 39;
+
+    if optval.is_null() || optlen.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    let mut len_raw = [0u8; 4];
+    crate::usercopy::copy_from_user_safe(&mut len_raw, optlen as *const u8)
+        .map_err(|_| SyscallError::EFAULT)?;
+    let provided_len = u32::from_ne_bytes(len_raw);
+    if (provided_len as i32) < 0 {
+        return Err(SyscallError::EINVAL);
+    }
+
+    let val: i32 = match (level, optname) {
+        (SOL_SOCKET, SO_ERROR) => {
+            if let Some(transport) = virtio_vsock::host_transport() {
+                transport.poll_rx();
+            }
+            let mut st = resolved.endpoint.state.lock();
+            core::mem::take(&mut st.so_error)
+        }
+        (SOL_SOCKET, SO_TYPE) => 1, // SOCK_STREAM
+        (SOL_SOCKET, SO_DOMAIN) => AF_VSOCK as i32,
+        (SOL_SOCKET, SO_ACCEPTCONN) => i32::from(resolved.endpoint.state.lock().listening),
+        _ => return Err(SyscallError::ENOPROTOOPT),
+    };
+
+    let bytes = val.to_ne_bytes();
+    let write_len = (provided_len as usize).min(bytes.len());
+    if write_len > 0 {
+        crate::usercopy::copy_to_user_safe(optval, &bytes[..write_len])
+            .map_err(|_| SyscallError::EFAULT)?;
+    }
+    let out_len = (write_len as u32).to_ne_bytes();
+    crate::usercopy::copy_to_user_safe(optlen as *mut u8, &out_len)
+        .map_err(|_| SyscallError::EFAULT)?;
+    Ok(0)
 }
 
 pub(super) fn sys_vsock_getsockname(
@@ -1866,9 +2039,9 @@ pub(super) fn sys_vsock_shutdown(resolved: &ResolvedVsockFd, how: i32) -> Syscal
         };
         (st.peer.as_ref().and_then(|w| w.upgrade()), remote_hdr)
     };
-    if how == 0 || how == 2 {
-        resolved.endpoint.notify_waiters();
-    }
+    // Wake local readers AND local writers (e.g. a writer blocked on exhausted peer
+    // credit when another thread calls `shutdown(SHUT_WR)` must wake and return EPIPE).
+    resolved.endpoint.notify_waiters();
     if let Some(hdr) = remote_shut_hdr {
         if let Some(transport) = virtio_vsock::host_transport() {
             let _ = transport.send_packet(&hdr, &[]);
