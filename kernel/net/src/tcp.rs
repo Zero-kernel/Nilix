@@ -1290,6 +1290,14 @@ pub struct TcpControlBlock {
     /// A passive-open child is staged but cannot accept the third ACK until its
     /// SYN-ACK has actually entered the egress queue.
     pub(crate) passive_egress_confirmed: bool,
+    /// Number of initial payload bytes transmitted inside an active-open TFO SYN.
+    /// Retained in `send_buffer` until acknowledged by the peer's SYN-ACK (RFC 7413 §4.1).
+    pub(crate) tfo_syn_data_len: u16,
+    /// True if this passive-open child accepted RFC 7413 Fast Open SYN payload data.
+    pub(crate) tfo_child: bool,
+    /// True if this passive-open TFO child was already published to the listener's
+    /// accept queue upon SYN-ACK commit so the final 3WHS ACK will not double-enqueue it.
+    pub(crate) tfo_accepted_early: bool,
 
     // === Buffers ===
     /// Send buffer (unacknowledged segments)
@@ -1494,6 +1502,9 @@ impl TcpControlBlock {
             active_open_pending: false,
             passive_open: false,
             passive_egress_confirmed: true,
+            tfo_syn_data_len: 0,
+            tfo_child: false,
+            tfo_accepted_early: false,
             send_buffer: AdmittedVec::new(HeapClass::SocketPayload),
             send_buffer_bytes: 0,
             ns_charged_send_bytes: 0,
@@ -3793,22 +3804,34 @@ pub const fn tfo_peer_key_v4(ip: Ipv4Addr) -> [u8; 16] {
     ]
 }
 
-/// Client-side per-namespace TFO cookie cache keyed by `(net_ns_id, peer_ip)`.
-static TFO_COOKIE_CACHE: Mutex<crate::admitted::AdmittedMap<(u64, [u8; 16]), [u8; 8]>> =
+/// Client-side per-namespace TFO cookie cache keyed by `(net_ns_id, peer_ip)`,
+/// preserving the peer's exact cookie bytes and length (RFC 7413 §4.1: even, 4..=16).
+static TFO_COOKIE_CACHE: Mutex<crate::admitted::AdmittedMap<(u64, [u8; 16]), ([u8; 16], u8)>> =
     Mutex::new(crate::admitted::AdmittedMap::new(HeapClass::SocketObject));
 
-/// Look up a cached client TFO cookie for `(net_ns_id, peer_ip)`.
-pub fn tfo_cache_lookup(net_ns_id: u64, peer_ip: [u8; 16]) -> Option<[u8; 8]> {
+/// Look up a cached client TFO cookie `(cookie_bytes, len)` for `(net_ns_id, peer_ip)`.
+pub fn tfo_cache_lookup(net_ns_id: u64, peer_ip: [u8; 16]) -> Option<([u8; 16], u8)> {
     let cache = TFO_COOKIE_CACHE.lock();
     cache.get(&(net_ns_id, peer_ip)).copied()
 }
 
-/// Store (or update) a client TFO cookie for `(net_ns_id, peer_ip)`.
-pub fn tfo_cache_store(net_ns_id: u64, peer_ip: [u8; 16], cookie: [u8; 8]) {
+/// Store (or update) a client TFO cookie for `(net_ns_id, peer_ip)`, preserving
+/// RFC 7413 §4.1 cookie length (`4..=16`, even). Invalid lengths are ignored.
+pub fn tfo_cache_store(net_ns_id: u64, peer_ip: [u8; 16], cookie: [u8; 16], len: u8) {
+    let len_usize = usize::from(len);
+    if len_usize < TCP_FASTOPEN_COOKIE_MIN
+        || len_usize > TCP_FASTOPEN_COOKIE_MAX
+        || (len_usize & 1) != 0
+    {
+        return;
+    }
+    let mut normalized = [0u8; 16];
+    normalized[..len_usize].copy_from_slice(&cookie[..len_usize]);
+    let entry = (normalized, len);
     let mut cache = TFO_COOKIE_CACHE.lock();
     let key = (net_ns_id, peer_ip);
     if let Some(existing) = cache.get_mut(&key) {
-        *existing = cookie;
+        *existing = entry;
         return;
     }
     let ns_count = cache.iter().filter(|(k, _)| k.0 == net_ns_id).count();
@@ -3823,7 +3846,7 @@ pub fn tfo_cache_store(net_ns_id: u64, peer_ip: [u8; 16], cookie: [u8; 8]) {
         }
     }
     if cache.ensure_capacity_for(1).is_ok() {
-        let _ = cache.insert_unique_reserved(key, cookie);
+        let _ = cache.insert_unique_reserved(key, entry);
     }
 }
 
@@ -5065,9 +5088,18 @@ mod tests {
         assert_eq!(opts2.fastopen, Some((c16, 8)));
         assert_eq!(&cookie_seg.as_slice()[hdr2.header_len()..], b"GET /");
 
-        // Client cache store/lookup/cleanup.
-        tfo_cache_store(77, key, cookie);
-        assert_eq!(tfo_cache_lookup(77, key), Some(cookie));
+        // Client cache store/lookup/cleanup preserving 8-byte AND 16-byte peer cookies.
+        tfo_cache_store(77, key, c16, 8);
+        assert_eq!(tfo_cache_lookup(77, key), Some((c16, 8)));
+        let c16_full = [
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
+            0xff, 0x01,
+        ];
+        tfo_cache_store(77, key, c16_full, 16);
+        assert_eq!(tfo_cache_lookup(77, key), Some((c16_full, 16)));
+        // Invalid odd length must be ignored without corrupting the cached entry.
+        tfo_cache_store(77, key, [0u8; 16], 7);
+        assert_eq!(tfo_cache_lookup(77, key), Some((c16_full, 16)));
         tfo_cache_cleanup_namespace(77);
         assert_eq!(tfo_cache_lookup(77, key), None);
     }

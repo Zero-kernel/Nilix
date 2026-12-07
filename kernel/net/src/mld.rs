@@ -267,22 +267,62 @@ pub fn build_mld_v2_report(
 // Per-Namespace IPv6 Multicast Group Membership Table
 // ============================================================================
 
+/// MLDv1 compatibility mode duration per RFC 3810 §9.12 (Older Version Querier Present Timeout: 260s).
+pub const MLD_V1_COMPAT_TIMEOUT_MS: u64 = 260_000;
+
+/// Maximum per-interface MLDv1 compatibility state entries across all namespaces.
+const MAX_MLD_COMPAT_ENTRIES: usize = 256;
+
 /// Keyed by `(net_ns_id, group_u128_be, ifindex)`.
 type MldGroupKey = (u64, u128, u32);
 
 struct MldMulticastTable {
     entries: AdmittedMap<MldGroupKey, u32>,
+    /// Per-`(net_ns_id, ifindex)` MLDv1 querier compatibility expiry timestamp in ms.
+    /// Absent or expired means the interface operates in MLDv2 mode (RFC 3810 §8).
+    v1_compat_until: AdmittedMap<(u64, u32), u64>,
 }
 
 impl MldMulticastTable {
     const fn new() -> Self {
         Self {
             entries: AdmittedMap::new(HeapClass::SocketObject),
+            v1_compat_until: AdmittedMap::new(HeapClass::SocketObject),
         }
     }
 }
 
 static MLD_MULTICAST_TABLE: Mutex<MldMulticastTable> = Mutex::new(MldMulticastTable::new());
+
+/// Record observation of an MLDv1 Query on `(net_ns_id, ifindex)` at `now_ms`,
+/// activating RFC 3810 §8.2.1 MLDv1 compatibility mode for that interface.
+pub fn note_mld_v1_querier(net_ns_id: u64, ifindex: u32, now_ms: u64) {
+    let expiry = now_ms.saturating_add(MLD_V1_COMPAT_TIMEOUT_MS);
+    let mut tbl = MLD_MULTICAST_TABLE.lock();
+    let key = (net_ns_id, ifindex);
+    if let Some(cur) = tbl.v1_compat_until.get_mut(&key) {
+        *cur = (*cur).max(expiry);
+        return;
+    }
+    if tbl.v1_compat_until.len() >= MAX_MLD_COMPAT_ENTRIES {
+        tbl.v1_compat_until.retain(|_, until| *until > now_ms);
+    }
+    if tbl.v1_compat_until.len() < MAX_MLD_COMPAT_ENTRIES
+        && tbl.v1_compat_until.ensure_capacity_for(1).is_ok()
+    {
+        let _ = tbl.v1_compat_until.insert_unique_reserved(key, expiry);
+    }
+}
+
+/// Returns `true` if `(net_ns_id, ifindex)` is currently in RFC 3810 §8 MLDv1 compatibility mode.
+pub fn is_mld_v1_compat(net_ns_id: u64, ifindex: u32, now_ms: u64) -> bool {
+    let tbl = MLD_MULTICAST_TABLE.lock();
+    let active = tbl
+        .v1_compat_until
+        .get(&(net_ns_id, ifindex))
+        .is_some_and(|&until| now_ms < until);
+    active
+}
 
 /// Join an IPv6 multicast group in `net_ns_id` on `ifindex`.
 ///
@@ -340,8 +380,8 @@ pub fn leave_group_v6(net_ns_id: u64, group: Ipv6Addr, ifindex: u32) -> bool {
     }
 }
 
-/// Check if `net_ns_id` has an active membership for `group` (or `ff02::1` All-Nodes).
-pub fn is_member_v6(net_ns_id: u64, group: Ipv6Addr) -> bool {
+/// Check if `(net_ns_id, ifindex)` has an active membership for `group` (or `ff02::1` All-Nodes).
+pub fn is_member_v6(net_ns_id: u64, ifindex: u32, group: Ipv6Addr) -> bool {
     if !group.is_multicast() {
         return false;
     }
@@ -353,13 +393,13 @@ pub fn is_member_v6(net_ns_id: u64, group: Ipv6Addr) -> bool {
     let found = tbl
         .entries
         .iter()
-        .any(|(k, _)| k.0 == net_ns_id && k.1 == g_u128);
+        .any(|(k, _)| k.0 == net_ns_id && k.1 == g_u128 && k.2 == ifindex);
     found
 }
 
-/// Check if `net_ns_id` has an explicit reportable membership for `group`
+/// Check if `(net_ns_id, ifindex)` has an explicit reportable membership for `group`
 /// (excludes `ff02::1` All-Nodes and interface-local `ff01::/16` per RFC 2710 §5 / RFC 3810 §6).
-pub fn is_explicit_member_v6(net_ns_id: u64, group: Ipv6Addr) -> bool {
+pub fn is_explicit_member_v6(net_ns_id: u64, ifindex: u32, group: Ipv6Addr) -> bool {
     if !group.is_multicast() || group == Ipv6Addr::ALL_NODES_LINK_LOCAL || (group.0[1] & 0x0f) <= 1
     {
         return false;
@@ -369,38 +409,53 @@ pub fn is_explicit_member_v6(net_ns_id: u64, group: Ipv6Addr) -> bool {
     let found = tbl
         .entries
         .iter()
-        .any(|(k, _)| k.0 == net_ns_id && k.1 == g_u128);
+        .any(|(k, _)| k.0 == net_ns_id && k.1 == g_u128 && k.2 == ifindex);
     found
 }
 
-/// Snapshot distinct reportable IPv6 multicast groups for `net_ns_id` into `out`
-/// without allocating (excludes `ff02::1` and interface-local `ff01::/16`).
-pub fn joined_groups_v6_for_ns(net_ns_id: u64, out: &mut [Ipv6Addr]) -> usize {
+/// Snapshot a page of reportable IPv6 multicast groups for `(net_ns_id, ifindex)` starting at
+/// `skip` into `out` without allocating (excludes `ff02::1` and interface-local `ff01::/16`).
+///
+/// Returns `(written, has_more)` so callers can report all up to `MAX_IPV6_MULTICAST_GROUPS_PER_NS`
+/// groups across multiple MLDv2 or MLDv1 packets without truncation.
+pub fn joined_groups_v6_for_ns_if(
+    net_ns_id: u64,
+    ifindex: u32,
+    skip: usize,
+    out: &mut [Ipv6Addr],
+) -> (usize, bool) {
     let tbl = MLD_MULTICAST_TABLE.lock();
+    let mut seen = 0usize;
     let mut count = 0usize;
+    let mut has_more = false;
     for (k, _) in tbl.entries.iter() {
-        if k.0 != net_ns_id {
+        if k.0 != net_ns_id || k.2 != ifindex {
             continue;
         }
         let addr = Ipv6Addr::from_u128(k.1);
         if addr == Ipv6Addr::ALL_NODES_LINK_LOCAL || (addr.0[1] & 0x0f) <= 1 {
             continue;
         }
-        if !out[..count].contains(&addr) {
-            if count >= out.len() {
-                break;
-            }
-            out[count] = addr;
-            count += 1;
+        if seen < skip {
+            seen += 1;
+            continue;
         }
+        if count >= out.len() {
+            has_more = true;
+            break;
+        }
+        out[count] = addr;
+        count += 1;
+        seen += 1;
     }
-    count
+    (count, has_more)
 }
 
-/// Remove all IPv6 multicast memberships owned by `net_ns_id` during namespace teardown.
+/// Remove all IPv6 multicast memberships and MLD compatibility timers owned by `net_ns_id`.
 pub fn cleanup_namespace_v6(net_ns_id: u64) {
     let mut tbl = MLD_MULTICAST_TABLE.lock();
     tbl.entries.retain(|k, _| k.0 != net_ns_id);
+    tbl.v1_compat_until.retain(|k, _| k.0 != net_ns_id);
 }
 
 #[cfg(test)]
@@ -449,29 +504,50 @@ mod tests {
         mm::publish_heap_budgets();
         let ns = 88_202;
         let group = Ipv6Addr([0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xaa, 0xbb]);
+        let group2 = Ipv6Addr([0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xaa, 0xbc]);
 
-        assert!(!is_member_v6(ns, group));
-        assert!(is_member_v6(ns, Ipv6Addr::ALL_NODES_LINK_LOCAL));
-        assert!(!is_explicit_member_v6(ns, Ipv6Addr::ALL_NODES_LINK_LOCAL));
+        assert!(!is_member_v6(ns, 1, group));
+        assert!(is_member_v6(ns, 1, Ipv6Addr::ALL_NODES_LINK_LOCAL));
+        assert!(!is_explicit_member_v6(
+            ns,
+            1,
+            Ipv6Addr::ALL_NODES_LINK_LOCAL
+        ));
         assert_eq!(
-            join_group_v6(ns, Ipv6Addr::LOOPBACK, 0),
+            join_group_v6(ns, Ipv6Addr::LOOPBACK, 1),
             Err(MldMulticastError::InvalidGroup)
         );
 
+        // Interface-scoped membership isolation: joined on ifindex 1 != joined on ifindex 2.
         assert_eq!(join_group_v6(ns, group, 1), Ok(true));
-        assert!(is_member_v6(ns, group));
-        assert!(is_explicit_member_v6(ns, group));
+        assert!(is_member_v6(ns, 1, group));
+        assert!(is_explicit_member_v6(ns, 1, group));
+        assert!(!is_member_v6(ns, 2, group));
+        assert!(!is_explicit_member_v6(ns, 2, group));
         assert_eq!(join_group_v6(ns, group, 1), Ok(false));
         assert!(!leave_group_v6(ns, group, 1));
-        assert!(is_member_v6(ns, group));
+        assert!(is_member_v6(ns, 1, group));
         assert!(leave_group_v6(ns, group, 1));
-        assert!(!is_member_v6(ns, group));
+        assert!(!is_member_v6(ns, 1, group));
 
+        // Pagination across multiple groups on ifindex 2.
         assert_eq!(join_group_v6(ns, group, 2), Ok(true));
-        let mut snap = [Ipv6Addr::UNSPECIFIED; 4];
-        assert_eq!(joined_groups_v6_for_ns(ns, &mut snap), 1);
-        assert_eq!(snap[0], group);
+        assert_eq!(join_group_v6(ns, group2, 2), Ok(true));
+        let mut page1 = [Ipv6Addr::UNSPECIFIED; 1];
+        assert_eq!(joined_groups_v6_for_ns_if(ns, 2, 0, &mut page1), (1, true));
+        let mut page2 = [Ipv6Addr::UNSPECIFIED; 1];
+        assert_eq!(joined_groups_v6_for_ns_if(ns, 2, 1, &mut page2), (1, false));
+        assert_ne!(page1[0], page2[0]);
+
+        // MLDv1 compatibility mode is interface-scoped and expires cleanly.
+        assert!(!is_mld_v1_compat(ns, 2, 1_000));
+        note_mld_v1_querier(ns, 2, 1_000);
+        assert!(is_mld_v1_compat(ns, 2, 50_000));
+        assert!(!is_mld_v1_compat(ns, 1, 50_000));
+        assert!(!is_mld_v1_compat(ns, 2, 1_000 + MLD_V1_COMPAT_TIMEOUT_MS));
+
         cleanup_namespace_v6(ns);
-        assert!(!is_member_v6(ns, group));
+        assert!(!is_member_v6(ns, 2, group));
+        assert!(!is_mld_v1_compat(ns, 2, 50_000));
     }
 }
