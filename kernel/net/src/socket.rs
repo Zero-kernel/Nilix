@@ -8391,28 +8391,40 @@ impl SocketTable {
             // and listener/namespace half-open charges out of `syn_queue` onto the child
             // so closing the listener preserves it while keeping `TCP_FASTOPEN` qlen,
             // SYN retransmissions, and SYN timeout intact until final ACK or abort.
-            let syn_key = {
-                let tcp_guard = candidate.tcp.lock();
-                tcp_guard.as_ref().and_then(|ts| {
-                    if ts.control.tfo_accepted_early && !ts.control.tfo_detached_from_listener {
-                        Some(tcp_map_key_from_parts(
-                            candidate.net_ns_id,
-                            ts.control.key.local_ip,
-                            ts.control.key.local_port,
-                            ts.control.key.remote_ip,
-                            ts.control.key.remote_port,
-                        ))
-                    } else {
-                        None
+            let (syn_key, was_reset) = {
+                let mut tcp_guard = candidate.tcp.lock();
+                match tcp_guard.as_mut() {
+                    Some(ts) if ts.control.state == TcpState::Closed => (None, true),
+                    Some(ts)
+                        if ts.control.tfo_accepted_early
+                            && !ts.control.tfo_detached_from_listener =>
+                    {
+                        // Claim ownership atomically under `candidate.tcp` so a racing
+                        // RST in `SynReceived` cannot concurrently retire the child.
+                        ts.control.tfo_detached_from_listener = true;
+                        (
+                            Some(tcp_map_key_from_parts(
+                                candidate.net_ns_id,
+                                ts.control.key.local_ip,
+                                ts.control.key.local_port,
+                                ts.control.key.remote_ip,
+                                ts.control.key.remote_port,
+                            )),
+                            false,
+                        )
                     }
-                })
+                    None => (None, true),
+                    _ => (None, false),
+                }
             };
+            if was_reset || candidate.is_closed() {
+                continue;
+            }
             if let Some(key) = syn_key {
                 if let Some((pending, listener_tfo_pending)) = listen_state.detach_syn_for_tfo(&key)
                 {
                     let mut tcp_guard = candidate.tcp.lock();
                     if let Some(ts) = tcp_guard.as_mut() {
-                        ts.control.tfo_detached_from_listener = true;
                         ts.control.last_activity = pending.syn_sent_at;
                         ts.detached_tfo_syn = Some(DetachedTfoSyn {
                             syn_ack: pending.syn_ack,
@@ -9497,7 +9509,8 @@ impl SocketTable {
         // Must be in a send-capable state (ESTABLISHED, CLOSE_WAIT, or an
         // early-accepted RFC 7413 TFO passive child in SYN-RECEIVED).
         let tfo_early = tcp_state.control.state == TcpState::SynReceived
-            && tcp_state.control.tfo_accepted_early;
+            && tcp_state.control.tfo_accepted_early
+            && !tcp_state.control.tfo_close_pending;
         if !tcp_state.control.state.can_send() && !tfo_early {
             return Err(SocketError::InvalidState);
         }
@@ -9947,16 +9960,26 @@ impl SocketTable {
         let mut guard = sock.tcp.lock();
         let tcp_state = guard.as_mut().ok_or(SocketError::InvalidState)?;
 
-        // Check if FIN already sent
-        if tcp_state.control.fin_sent {
+        // Check if FIN already sent or deferred pending TFO handshake completion
+        if tcp_state.control.fin_sent || tcp_state.control.tfo_close_pending {
             return Ok(None);
         }
 
-        // Can only send FIN from states that allow sending (plus early-accepted
-        // RFC 7413 TFO server children in SYN-RECEIVED per RFC 9293 §3.10.4).
-        let tfo_early_syn_rcvd = tcp_state.control.state == TcpState::SynReceived
-            && tcp_state.control.tfo_accepted_early;
-        if !tcp_state.control.state.can_send() && !tfo_early_syn_rcvd {
+        // RFC 9293 §3.10.4 / RFC 7413 §4.2.2: when userspace shuts down write on
+        // an early-accepted TFO child while still in `SynReceived`, keep the
+        // handshake state intact so retransmitted SYNs still resend the cached
+        // SYN-ACK, and emit FIN automatically when the 3WHS ACK completes.
+        if tcp_state.control.state == TcpState::SynReceived && tcp_state.control.tfo_accepted_early
+        {
+            tcp_state.control.tfo_close_pending = true;
+            drop(guard);
+            drop(operation);
+            sock.wake_tcp_waiters();
+            return Ok(None);
+        }
+
+        // Can only send FIN from states that allow sending
+        if !tcp_state.control.state.can_send() {
             return Err(SocketError::InvalidState);
         }
 
@@ -11046,41 +11069,12 @@ impl SocketTable {
                         TcpState::SynReceived if tcp_state.control.tfo_accepted_early => {
                             // RFC 9293 §3.10.4 / RFC 7413 §4.2.2: preserve an early-accepted
                             // Fast Open server child when the application closes before the
-                            // client's final ACK arrives, queuing FIN behind any early reply
-                            // and keeping the retransmission queue registered until FIN/ACK.
+                            // client's final ACK arrives. Keep `SynReceived` so a lost
+                            // SYN-ACK can still be retransmitted on repeated SYN, while
+                            // retaining the send/retransmit queue and emitting `FIN|ACK`
+                            // automatically as soon as the 3WHS ACK completes.
                             keep_registered = true;
-                            if !tcp_state.control.fin_sent {
-                                let seq = tcp_state.control.snd_nxt;
-                                let ack = tcp_state.control.rcv_nxt;
-                                let advertised_wnd = Self::current_adv_window(&tcp_state.control);
-                                let now_ms = self.time_wait_now();
-                                let fin_segment = Self::try_build_tcb_segment(
-                                    &mut tcp_state.control,
-                                    local_ip,
-                                    remote_ip,
-                                    local_port,
-                                    remote_port,
-                                    seq,
-                                    ack,
-                                    TCP_FLAG_FIN | TCP_FLAG_ACK,
-                                    advertised_wnd,
-                                    &[],
-                                    now_ms,
-                                );
-                                if let Ok(fin_segment) = fin_segment {
-                                    tcp_state.control.snd_nxt =
-                                        tcp_state.control.snd_nxt.wrapping_add(1);
-                                    tcp_state.control.fin_sent = true;
-                                    tcp_state.control.fin_sent_time = now_ms;
-                                    tcp_state.control.fin_retries = 0;
-                                    tcp_state.control.state = TcpState::FinWait1;
-                                    let src_opt = (!local_ip.is_unspecified()).then_some(local_ip);
-                                    fin_to_send =
-                                        Some((src_opt, remote_ip, fin_segment, sock.net_ns_id.0));
-                                } else {
-                                    keep_registered = false;
-                                }
-                            }
+                            tcp_state.control.tfo_close_pending = true;
                         }
                         TcpState::FinWait1
                         | TcpState::FinWait2
@@ -15571,11 +15565,13 @@ impl SocketTable {
             .len()
             .saturating_add(payload.len());
         let prospective_window = committed_rcv_wnd.saturating_sub(prospective_used as u32);
-        let response = if payload.is_empty() && !fin {
+        let send_pending_fin = child.control.tfo_close_pending && !child.control.fin_sent;
+        let response = if payload.is_empty() && !fin && !send_pending_fin {
             None
         } else {
             let ack_seq = child.control.snd_nxt;
             let adv_wnd = Self::encode_adv_window(&child.control, prospective_window);
+            let resp_flags = TCP_FLAG_ACK | if send_pending_fin { TCP_FLAG_FIN } else { 0 };
             match Self::try_build_tcb_segment(
                 &mut child.control,
                 dst_ip,
@@ -15584,7 +15580,7 @@ impl SocketTable {
                 header.src_port,
                 ack_seq,
                 prospective_rcv_nxt,
-                TCP_FLAG_ACK,
+                resp_flags,
                 adv_wnd,
                 &[],
                 now_ms,
@@ -15640,12 +15636,26 @@ impl SocketTable {
         child.control.rcv_nxt = prospective_rcv_nxt;
         child.control.established_at = self.time_wait_now();
         child.control.last_activity = child.control.established_at;
-        child.control.state = if fin {
-            child.control.fin_received = true;
-            TcpState::CloseWait
+        if send_pending_fin {
+            child.control.snd_nxt = child.control.snd_nxt.wrapping_add(1);
+            child.control.fin_sent = true;
+            child.control.fin_sent_time = now_ms;
+            child.control.fin_retries = 0;
+            child.control.tfo_close_pending = false;
+            child.control.state = if fin {
+                child.control.fin_received = true;
+                TcpState::LastAck
+            } else {
+                TcpState::FinWait1
+            };
         } else {
-            TcpState::Established
-        };
+            child.control.state = if fin {
+                child.control.fin_received = true;
+                TcpState::CloseWait
+            } else {
+                TcpState::Established
+            };
+        }
 
         let Some(pending) = listen_state.take_syn(&syn_key, self) else {
             // A malformed/stale final ACK must never turn an
@@ -15886,11 +15896,13 @@ impl SocketTable {
             .len()
             .saturating_add(payload.len());
         let prospective_window = committed_rcv_wnd.saturating_sub(prospective_used as u32);
-        let response = if payload.is_empty() && !fin {
+        let send_pending_fin = child.control.tfo_close_pending && !child.control.fin_sent;
+        let response = if payload.is_empty() && !fin && !send_pending_fin {
             None
         } else {
             let ack_seq = child.control.snd_nxt;
             let adv_wnd = Self::encode_adv_window(&child.control, prospective_window);
+            let resp_flags = TCP_FLAG_ACK | if send_pending_fin { TCP_FLAG_FIN } else { 0 };
             match Self::try_build_tcb_segment(
                 &mut child.control,
                 dst_ip,
@@ -15899,7 +15911,7 @@ impl SocketTable {
                 header.src_port,
                 ack_seq,
                 prospective_rcv_nxt,
-                TCP_FLAG_ACK,
+                resp_flags,
                 adv_wnd,
                 &[],
                 now_ms,
@@ -15937,12 +15949,26 @@ impl SocketTable {
         child.control.rcv_nxt = prospective_rcv_nxt;
         child.control.established_at = now_ms;
         child.control.last_activity = now_ms;
-        child.control.state = if fin {
-            child.control.fin_received = true;
-            TcpState::CloseWait
+        if send_pending_fin {
+            child.control.snd_nxt = child.control.snd_nxt.wrapping_add(1);
+            child.control.fin_sent = true;
+            child.control.fin_sent_time = now_ms;
+            child.control.fin_retries = 0;
+            child.control.tfo_close_pending = false;
+            child.control.state = if fin {
+                child.control.fin_received = true;
+                TcpState::LastAck
+            } else {
+                TcpState::FinWait1
+            };
         } else {
-            TcpState::Established
-        };
+            child.control.state = if fin {
+                child.control.fin_received = true;
+                TcpState::CloseWait
+            } else {
+                TcpState::Established
+            };
+        }
         let completed_tfo_syn = child.detached_tfo_syn.take();
         let wake_data = !payload.is_empty() || fin;
         drop(child_guard);

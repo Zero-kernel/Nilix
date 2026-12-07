@@ -1316,6 +1316,10 @@ pub struct TcpControlBlock {
     /// True once userspace has dequeued this early-accepted TFO child via `accept()`
     /// and transferred handshake ownership away from the listener's `syn_queue`.
     pub(crate) tfo_detached_from_listener: bool,
+    /// True if userspace called `close()` or `shutdown(SHUT_WR)` on an early-accepted
+    /// TFO child while still in `SynReceived`; retains `SynReceived` so retransmitted
+    /// SYNs still resend the cached SYN-ACK, then emits `FIN|ACK` on 3WHS completion.
+    pub(crate) tfo_close_pending: bool,
     /// True once an active-open TFO SYN+DATA has triggered its timer-driven plain-SYN
     /// fallback retransmission on the same 4-tuple and ISN (RFC 7413 §4.2.2).
     pub(crate) tfo_syn_fallback_sent: bool,
@@ -1537,6 +1541,7 @@ impl TcpControlBlock {
             tfo_child: false,
             tfo_accepted_early: false,
             tfo_detached_from_listener: false,
+            tfo_close_pending: false,
             tfo_syn_fallback_sent: false,
             tfo_syn_fallback_in_flight: false,
             zwp_unanswered_probes: 0,
