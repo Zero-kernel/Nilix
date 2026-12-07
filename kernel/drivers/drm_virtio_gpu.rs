@@ -281,9 +281,6 @@ pub struct DrmKmsDevice {
     crtc_enabled: bool,
     /// Open client `owner_id` currently holding DRM master modesetting authority.
     master_owner_id: Option<u64>,
-    /// Previous DRM master `(owner_id, tgid)` permitted to reacquire master after
-    /// dropping privileges and temporarily calling `DROP_MASTER` (e.g. VT switch).
-    prev_master_owner: Option<(u64, u64)>,
     buffers: Vec<DrmDumbSlot>,
     framebuffers: Vec<DrmFramebufferObj>,
     flips: u64,
@@ -315,7 +312,6 @@ impl DrmKmsDevice {
             active_y: 0,
             crtc_enabled: true,
             master_owner_id: None,
-            prev_master_owner: None,
             buffers: Vec::new(),
             framebuffers: Vec::new(),
             flips: 0,
@@ -451,10 +447,15 @@ impl DrmKmsDevice {
     }
 
     pub fn rm_fb(&mut self, fb_id: u32) -> Result<(), ()> {
-        self.rm_fb_owned(0, fb_id)
+        self.rm_fb_owned(0, fb_id).map(|_| ())
     }
 
-    pub fn rm_fb_owned(&mut self, owner_id: u64, fb_id: u32) -> Result<(), ()> {
+    /// Remove registered framebuffer `fb_id` for `owner_id`. If `fb_id` is currently
+    /// scanning out on CRTC 0, disables hardware scanout first and propagates any
+    /// hardware error without removing the framebuffer. Returns `Some((offset, size))`
+    /// if the removed FB was the last reference to a previously closed dumb handle
+    /// whose cached pages should now be invalidated.
+    pub fn rm_fb_owned(&mut self, owner_id: u64, fb_id: u32) -> Result<Option<(u64, u64)>, ()> {
         let pos = self
             .framebuffers
             .iter()
@@ -462,17 +463,51 @@ impl DrmKmsDevice {
             .ok_or(())?;
         if self.active_fb_id == fb_id {
             if self.crtc_enabled {
-                let _ = self.disable_crtc();
+                self.disable_crtc()?;
             } else {
                 self.active_fb_id = 0;
                 self.active_fb_handle = None;
             }
         }
-        self.framebuffers.remove(pos);
-        Ok(())
+        let removed = self.framebuffers.remove(pos);
+        let handle = removed.handle;
+        let still_live_handle = self
+            .buffers
+            .iter()
+            .any(|b| b.backing.meta.handle == handle && b.owner_id == owner_id);
+        let still_live_fb = self
+            .framebuffers
+            .iter()
+            .any(|f| f.handle == handle && f.owner_id == owner_id);
+        if !still_live_handle && !still_live_fb {
+            Ok(Some((
+                (handle as u64).saturating_mul(DRM_DUMB_MMAP_STRIDE),
+                removed.backing.meta.size,
+            )))
+        } else {
+            Ok(None)
+        }
     }
 
-    /// Return `true` iff `offset` falls inside a live dumb buffer owned by `owner_id`.
+    fn find_backing_by_handle_owned(
+        &self,
+        owner_id: u64,
+        handle: u32,
+    ) -> Option<Arc<DrmDumbBacking>> {
+        if let Some(slot) = self
+            .buffers
+            .iter()
+            .find(|s| s.backing.meta.handle == handle && s.owner_id == owner_id)
+        {
+            return Some(Arc::clone(&slot.backing));
+        }
+        self.framebuffers
+            .iter()
+            .find(|f| f.handle == handle && f.owner_id == owner_id)
+            .map(|f| Arc::clone(&f.backing))
+    }
+
+    /// Return `true` iff `offset` falls inside a live open dumb buffer owned by `owner_id`.
     pub fn owns_mmap_offset(&self, owner_id: u64, offset: u64) -> bool {
         let Ok(handle) = u32::try_from(offset / DRM_DUMB_MMAP_STRIDE) else {
             return false;
@@ -483,7 +518,8 @@ impl DrmKmsDevice {
         })
     }
 
-    /// Read bytes from a dumb buffer mapped at `offset = handle * DRM_DUMB_MMAP_STRIDE + rel`.
+    /// Read bytes from a dumb buffer (or surviving FB backing) mapped at
+    /// `offset = handle * DRM_DUMB_MMAP_STRIDE + rel`.
     pub fn read_dumb_at(&self, offset: u64, dst: &mut [u8]) -> Result<usize, ()> {
         self.read_dumb_at_owned(0, offset, dst)
     }
@@ -496,12 +532,10 @@ impl DrmKmsDevice {
     ) -> Result<usize, ()> {
         let handle = u32::try_from(offset / DRM_DUMB_MMAP_STRIDE).map_err(|_| ())?;
         let rel = (offset % DRM_DUMB_MMAP_STRIDE) as usize;
-        let slot = self
-            .buffers
-            .iter()
-            .find(|s| s.backing.meta.handle == handle && s.owner_id == owner_id)
+        let backing = self
+            .find_backing_by_handle_owned(owner_id, handle)
             .ok_or(())?;
-        let pixels = slot.backing.pixels.lock();
+        let pixels = backing.pixels.lock();
         if rel >= pixels.len() {
             return Ok(0);
         }
@@ -510,7 +544,8 @@ impl DrmKmsDevice {
         Ok(n)
     }
 
-    /// Write bytes into a dumb buffer mapped at `offset = handle * DRM_DUMB_MMAP_STRIDE + rel`.
+    /// Write bytes into a dumb buffer (or surviving FB backing) mapped at
+    /// `offset = handle * DRM_DUMB_MMAP_STRIDE + rel`.
     pub fn write_dumb_at(&mut self, offset: u64, src: &[u8]) -> Result<usize, ()> {
         self.write_dumb_at_owned(0, offset, src)
     }
@@ -523,12 +558,10 @@ impl DrmKmsDevice {
     ) -> Result<usize, ()> {
         let handle = u32::try_from(offset / DRM_DUMB_MMAP_STRIDE).map_err(|_| ())?;
         let rel = (offset % DRM_DUMB_MMAP_STRIDE) as usize;
-        let slot = self
-            .buffers
-            .iter()
-            .find(|s| s.backing.meta.handle == handle && s.owner_id == owner_id)
+        let backing = self
+            .find_backing_by_handle_owned(owner_id, handle)
             .ok_or(())?;
-        let mut pixels = slot.backing.pixels.lock();
+        let mut pixels = backing.pixels.lock();
         if rel >= pixels.len() {
             return Ok(0);
         }
@@ -541,10 +574,15 @@ impl DrmKmsDevice {
         self.destroy_dumb_owned(0, handle).map(|_| ())
     }
 
-    /// Close dumb `handle` for `owner_id`, returning its `(mmap_offset, byte_size)`
-    /// range for page-cache invalidation while keeping any registered `DrmFramebufferObj`
-    /// alive via its shared `Arc<DrmDumbBacking>` reference.
-    pub fn destroy_dumb_owned(&mut self, owner_id: u64, handle: u32) -> Result<(u64, u64), ()> {
+    /// Close dumb `handle` for `owner_id`. Returns `Ok(Some((mmap_offset, size)))`
+    /// when no registered framebuffer references `handle` (so its cached pages can
+    /// be invalidated immediately), or `Ok(None)` when at least one framebuffer
+    /// keeps the backing alive (preserving existing `MAP_SHARED` writeback until `RMFB`).
+    pub fn destroy_dumb_owned(
+        &mut self,
+        owner_id: u64,
+        handle: u32,
+    ) -> Result<Option<(u64, u64)>, ()> {
         let pos = self
             .buffers
             .iter()
@@ -555,18 +593,24 @@ impl DrmKmsDevice {
             (removed.backing.meta.handle as u64).saturating_mul(DRM_DUMB_MMAP_STRIDE),
             removed.backing.meta.size,
         );
-        // Only clear active_fb_handle when no registered framebuffer is actively scanning out.
         if self.active_fb_id == 0 && self.active_fb_handle == Some(handle) {
             self.active_fb_handle = None;
         }
-        Ok(range)
+        let still_referenced_by_fb = self
+            .framebuffers
+            .iter()
+            .any(|f| f.handle == handle && f.owner_id == owner_id);
+        if still_referenced_by_fb {
+            Ok(None)
+        } else {
+            Ok(Some(range))
+        }
     }
 
     /// Claim DRM master modesetting authority if no active master exists.
-    pub fn claim_master_if_none(&mut self, owner_id: u64, tgid: u64) -> bool {
+    pub fn claim_master_if_none(&mut self, owner_id: u64) -> bool {
         if self.master_owner_id.is_none() {
             self.master_owner_id = Some(owner_id);
-            self.prev_master_owner = Some((owner_id, tgid));
             true
         } else {
             self.master_owner_id == Some(owner_id)
@@ -578,36 +622,31 @@ impl DrmKmsDevice {
         self.master_owner_id == Some(owner_id)
     }
 
-    /// Acquire DRM master authority for `owner_id` (`DRM_IOCTL_SET_MASTER`).
-    /// Permitted for privileged callers (`is_admin`) OR when the same open client
-    /// & process (`(owner_id, tgid)`) previously held and dropped master.
+    /// Acquire DRM master authority for `owner_id` (`DRM_IOCTL_SET_MASTER`) when
+    /// `permitted` (caller is admin OR this open DRM client previously held master
+    /// in the same thread group).
     pub fn set_master_authorized(
         &mut self,
         owner_id: u64,
-        tgid: u64,
-        is_admin: bool,
+        permitted: bool,
     ) -> Result<(), DrmMasterError> {
         if self.master_owner_id == Some(owner_id) {
-            self.prev_master_owner = Some((owner_id, tgid));
             return Ok(());
         }
         if self.master_owner_id.is_some() {
             return Err(DrmMasterError::Busy);
         }
-        if !is_admin && self.prev_master_owner != Some((owner_id, tgid)) {
+        if !permitted {
             return Err(DrmMasterError::PermDenied);
         }
         self.master_owner_id = Some(owner_id);
-        self.prev_master_owner = Some((owner_id, tgid));
         Ok(())
     }
 
-    /// Release DRM master authority if held by `owner_id` (`DRM_IOCTL_DROP_MASTER`),
-    /// remembering `(owner_id, tgid)` so the same client can reacquire after VT switch.
-    pub fn drop_master(&mut self, owner_id: u64, tgid: u64) -> Result<(), ()> {
+    /// Release DRM master authority if held by `owner_id` (`DRM_IOCTL_DROP_MASTER`).
+    pub fn drop_master(&mut self, owner_id: u64) -> Result<(), ()> {
         if self.master_owner_id == Some(owner_id) {
             self.master_owner_id = None;
-            self.prev_master_owner = Some((owner_id, tgid));
             Ok(())
         } else {
             Err(())
@@ -619,29 +658,29 @@ impl DrmKmsDevice {
         if self.master_owner_id == Some(owner_id) {
             self.master_owner_id = None;
         }
-        if self.prev_master_owner.is_some_and(|(o, _)| o == owner_id) {
-            self.prev_master_owner = None;
-        }
     }
 
+    pub const MAX_CLOSE_RANGES: usize = Self::MAX_BUFFERS + Self::MAX_FRAMEBUFFERS;
+
     /// Reclaim every dumb buffer and framebuffer owned by `owner_id` when a DRM client FD closes.
-    /// Returns a fixed stack array `(ranges, count)` with zero heap allocation so close-time
-    /// cleanup can never trigger an OOM panic.
+    /// Returns a fixed stack array `(ranges, count)` with zero heap allocation covering both
+    /// live dumb handles and handle-closed-but-FB-alive backings so close never panics on OOM.
     pub fn destroy_all_for_owner(
         &mut self,
         owner_id: u64,
-    ) -> ([(u64, u64); Self::MAX_BUFFERS], usize) {
+    ) -> ([(u64, u64); Self::MAX_CLOSE_RANGES], usize) {
         self.release_master(owner_id);
-        let mut ranges = [(0u64, 0u64); Self::MAX_BUFFERS];
+        let mut ranges = [(0u64, 0u64); Self::MAX_CLOSE_RANGES];
         let mut count = 0usize;
         let mut active_cleared = false;
         self.buffers.retain(|b| {
             if b.owner_id == owner_id {
-                if count < ranges.len() {
-                    ranges[count] = (
-                        (b.backing.meta.handle as u64).saturating_mul(DRM_DUMB_MMAP_STRIDE),
-                        b.backing.meta.size,
-                    );
+                let r = (
+                    (b.backing.meta.handle as u64).saturating_mul(DRM_DUMB_MMAP_STRIDE),
+                    b.backing.meta.size,
+                );
+                if count < ranges.len() && !ranges[..count].contains(&r) {
+                    ranges[count] = r;
                     count += 1;
                 }
                 if self.active_fb_handle == Some(b.backing.meta.handle) {
@@ -654,6 +693,14 @@ impl DrmKmsDevice {
         });
         self.framebuffers.retain(|f| {
             if f.owner_id == owner_id {
+                let r = (
+                    (f.handle as u64).saturating_mul(DRM_DUMB_MMAP_STRIDE),
+                    f.backing.meta.size,
+                );
+                if count < ranges.len() && !ranges[..count].contains(&r) {
+                    ranges[count] = r;
+                    count += 1;
+                }
                 if self.active_fb_id == f.fb_id {
                     active_cleared = true;
                 }
@@ -680,27 +727,37 @@ impl DrmKmsDevice {
         self.page_flip_owned(0, fb_or_handle)
     }
 
+    /// Resolve `(backing, fb_id, fb_width, fb_height, pitch, bpp)` strictly from
+    /// registered `DrmFramebufferObj`s (used by public KMS `SETCRTC`/`PAGE_FLIP`
+    /// ioctls so a raw dumb handle can never masquerade as a framebuffer ID).
+    fn resolve_framebuffer_only(
+        &self,
+        owner_id: u64,
+        fb_id: u32,
+    ) -> Option<(Arc<DrmDumbBacking>, u32, u32, u32, u32, u32)> {
+        let fb = self
+            .framebuffers
+            .iter()
+            .find(|f| f.fb_id == fb_id && f.owner_id == owner_id)?;
+        Some((
+            Arc::clone(&fb.backing),
+            fb.fb_id,
+            fb.width,
+            fb.height,
+            fb.pitch,
+            fb.bpp,
+        ))
+    }
+
     /// Resolve `(backing, fb_id, fb_width, fb_height, pitch, bpp)` from either a
-    /// live registered `DrmFramebufferObj` (which survives `DESTROY_DUMB`) or a
-    /// live dumb buffer handle.
+    /// live registered `DrmFramebufferObj` or a live dumb buffer handle (internal tests).
     fn resolve_scanout_source(
         &self,
         owner_id: u64,
         fb_or_handle: u32,
     ) -> Option<(Arc<DrmDumbBacking>, u32, u32, u32, u32, u32)> {
-        if let Some(fb) = self
-            .framebuffers
-            .iter()
-            .find(|f| f.fb_id == fb_or_handle && f.owner_id == owner_id)
-        {
-            return Some((
-                Arc::clone(&fb.backing),
-                fb.fb_id,
-                fb.width,
-                fb.height,
-                fb.pitch,
-                fb.bpp,
-            ));
+        if let Some(res) = self.resolve_framebuffer_only(owner_id, fb_or_handle) {
+            return Some(res);
         }
         let slot = self
             .buffers
@@ -717,19 +774,27 @@ impl DrmKmsDevice {
         ))
     }
 
-    /// Return `true` iff `fb_or_handle` refers to a live framebuffer or dumb buffer owned by `owner_id`.
-    pub fn has_scanout_object_owned(&self, owner_id: u64, fb_or_handle: u32) -> bool {
-        self.resolve_scanout_source(owner_id, fb_or_handle)
-            .is_some()
+    /// Return the backing `(mmap_offset, byte_size)` range strictly for a registered
+    /// framebuffer `fb_id` owned by `owner_id` (even after `DESTROY_DUMB` closed the
+    /// handle so active `MAP_SHARED` mappings still flush before scanout).
+    pub fn fb_mmap_range_owned(&self, owner_id: u64, fb_id: u32) -> Option<(u64, u64)> {
+        let fb = self
+            .framebuffers
+            .iter()
+            .find(|f| f.fb_id == fb_id && f.owner_id == owner_id)?;
+        Some((
+            (fb.handle as u64).saturating_mul(DRM_DUMB_MMAP_STRIDE),
+            fb.backing.meta.size,
+        ))
     }
 
     /// Configure CRTC 0 with an explicit viewport `(x, y)` and optional requested
-    /// mode `(width, height, refresh_hz)` (`DRM_IOCTL_MODE_SETCRTC`), rechecking
-    /// DRM master authority atomically under the device lock.
+    /// mode `(width, height, refresh_hz)` (`DRM_IOCTL_MODE_SETCRTC`), requiring a
+    /// registered framebuffer ID and rechecking DRM master authority under lock.
     pub fn set_crtc_master_owned(
         &mut self,
         owner_id: u64,
-        fb_or_handle: u32,
+        fb_id: u32,
         x: u32,
         y: u32,
         requested_mode: Option<(u32, u32, u32)>,
@@ -738,7 +803,7 @@ impl DrmKmsDevice {
             return Err(DrmScanoutError::AccessDenied);
         }
         let Some((backing, fb_id, fb_width, fb_height, pitch, bpp)) =
-            self.resolve_scanout_source(owner_id, fb_or_handle)
+            self.resolve_framebuffer_only(owner_id, fb_id)
         else {
             return Err(DrmScanoutError::NotFound);
         };
@@ -765,12 +830,12 @@ impl DrmKmsDevice {
             .map_err(|()| DrmScanoutError::Unsupported)
     }
 
-    /// Perform an atomic CRTC page flip on an already-enabled CRTC, rechecking
-    /// DRM master authority and active CRTC state under the device lock.
+    /// Perform an atomic CRTC page flip on an already-enabled CRTC, requiring a
+    /// registered framebuffer ID and rechecking DRM master authority under lock.
     pub fn page_flip_master_owned(
         &mut self,
         owner_id: u64,
-        fb_or_handle: u32,
+        fb_id: u32,
     ) -> Result<([u8; 48], [u8; 48]), DrmScanoutError> {
         if !self.is_master(owner_id) {
             return Err(DrmScanoutError::AccessDenied);
@@ -779,7 +844,7 @@ impl DrmKmsDevice {
             return Err(DrmScanoutError::Invalid);
         }
         let Some((backing, fb_id, fb_width, fb_height, pitch, bpp)) =
-            self.resolve_scanout_source(owner_id, fb_or_handle)
+            self.resolve_framebuffer_only(owner_id, fb_id)
         else {
             return Err(DrmScanoutError::NotFound);
         };
@@ -1180,9 +1245,13 @@ mod tests {
         let fb2 = drm
             .add_fb_owned(20, c2.handle, c2.width, c2.height, c2.pitch, 32)
             .unwrap();
-        let (destroyed_off, _) = drm.destroy_dumb_owned(20, c2.handle).unwrap();
-        assert_eq!(destroyed_off, (c2.handle as u64) * DRM_DUMB_MMAP_STRIDE);
-        assert!(drm.has_scanout_object_owned(20, fb2));
-        drm.rm_fb_owned(20, fb2).unwrap();
+        // Handle closed while FB still holds backing -> no immediate cache invalidation yet.
+        assert_eq!(drm.destroy_dumb_owned(20, c2.handle).unwrap(), None);
+        assert!(drm.fb_mmap_range_owned(20, fb2).is_some());
+        let rm_range = drm
+            .rm_fb_owned(20, fb2)
+            .unwrap()
+            .expect("last ref invalidated");
+        assert_eq!(rm_range.0, (c2.handle as u64) * DRM_DUMB_MMAP_STRIDE);
     }
 }

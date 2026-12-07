@@ -4458,58 +4458,64 @@ impl Vfs {
         P: FnOnce() -> Result<PreparedFileHandle, FsError>,
     {
         if let Some(fd_num) = Self::parse_dev_fd_number(name) {
-            if let Some(pinned) = kernel_core::process::lookup_current_appraised_script_fd(fd_num)
-                .map_err(|()| FsError::NoMem)?
-            {
-                // Linux openat2(2): `/dev/fd/<N>` is a magic-link traversal, so both
-                // `RESOLVE_NO_MAGICLINKS` and the stronger `RESOLVE_NO_SYMLINKS` fail with ELOOP.
-                if resolve.no_magiclinks() || resolve.no_symlinks() {
-                    return Err(FsError::SymlinkLoop);
-                }
-                if resolve.beneath() || resolve.in_root() || resolve.no_xdev() {
-                    return Err(FsError::CrossDev);
-                }
-                if flags.is_create() && flags.is_exclusive() {
-                    return Err(FsError::Exists);
-                }
-                if flags.is_directory() {
-                    return Err(FsError::NotDir);
-                }
-                if flags.is_writable() || flags.is_truncate() {
-                    return Err(FsError::PermDenied);
-                }
-                let src_fh = pinned
-                    .as_any()
-                    .downcast_ref::<FileHandle>()
-                    .ok_or(FsError::BadFd)?;
-                let stat = Self::pinned_appraised_script_stat(&pinned, &context)?;
-                // Enforce the caller's LSM and Landlock open policies against the pinned
-                // script (visiting its `(fs_id, ino)` so explicit Landlock grants on the
-                // inherited script fd are honored) before publishing a fresh descriptor.
-                lsm::hook_file_open(
-                    &context.subject,
-                    stat.ino,
-                    LsmOpenFlags(flags.0),
-                    &LsmFileCtx::new(stat.ino, stat.mode.to_raw(), hash_path(name)),
-                )
-                .map_err(|_| FsError::PermDenied)?;
-                if !flags.is_path() {
-                    if let Some(ref domain) = context.landlock_domain {
-                        if domain.has_fs_restrictions() {
-                            let required = Self::landlock_open_access(flags, false);
-                            let mut eval = domain.fs_evaluator();
-                            eval.visit_ancestor(src_fh.inode.fs_id(), src_fh.inode.ino());
-                            if !eval.permits(required) {
-                                return Err(FsError::PermDenied);
+            // `O_PATH | O_NOFOLLOW` opens the `/dev/fd/<N>` alias inode itself without
+            // following the pinned appraised script (even under `RESOLVE_NO_MAGICLINKS`);
+            // route it through normal devfs resolution instead of this shortcut.
+            if !(flags.is_path() && flags.is_nofollow()) {
+                if let Some(pinned) =
+                    kernel_core::process::lookup_current_appraised_script_fd(fd_num)
+                        .map_err(|()| FsError::NoMem)?
+                {
+                    // Linux openat2(2): `/dev/fd/<N>` is a magic-link traversal, so ordinary
+                    // `O_NOFOLLOW`, `RESOLVE_NO_MAGICLINKS`, and `RESOLVE_NO_SYMLINKS` fail with ELOOP.
+                    if flags.is_nofollow() || resolve.no_magiclinks() || resolve.no_symlinks() {
+                        return Err(FsError::SymlinkLoop);
+                    }
+                    if resolve.beneath() || resolve.in_root() || resolve.no_xdev() {
+                        return Err(FsError::CrossDev);
+                    }
+                    if flags.is_create() && flags.is_exclusive() {
+                        return Err(FsError::Exists);
+                    }
+                    if flags.is_directory() {
+                        return Err(FsError::NotDir);
+                    }
+                    if flags.is_writable() || flags.is_truncate() {
+                        return Err(FsError::PermDenied);
+                    }
+                    let src_fh = pinned
+                        .as_any()
+                        .downcast_ref::<FileHandle>()
+                        .ok_or(FsError::BadFd)?;
+                    let stat = Self::pinned_appraised_script_stat(&pinned, &context)?;
+                    // Enforce the caller's LSM and Landlock open policies against the pinned
+                    // script (visiting its `(fs_id, ino)` so explicit Landlock grants on the
+                    // inherited script fd are honored) before publishing a fresh descriptor.
+                    lsm::hook_file_open(
+                        &context.subject,
+                        stat.ino,
+                        LsmOpenFlags(flags.0),
+                        &LsmFileCtx::new(stat.ino, stat.mode.to_raw(), hash_path(name)),
+                    )
+                    .map_err(|_| FsError::PermDenied)?;
+                    if !flags.is_path() {
+                        if let Some(ref domain) = context.landlock_domain {
+                            if domain.has_fs_restrictions() {
+                                let required = Self::landlock_open_access(flags, false);
+                                let mut eval = domain.fs_evaluator();
+                                eval.visit_ancestor(src_fh.inode.fs_id(), src_fh.inode.ino());
+                                if !eval.permits(required) {
+                                    return Err(FsError::PermDenied);
+                                }
                             }
                         }
                     }
+                    let prepared = prepare()?
+                        .with_landlock_allow_truncate(false)
+                        .rebind_from_handle(src_fh, flags)?;
+                    let desc = Arc::clone(&src_fh.inode).open(flags, prepared)?;
+                    return Ok((desc, None));
                 }
-                let prepared = prepare()?
-                    .with_landlock_allow_truncate(false)
-                    .rebind_from_handle(src_fh, flags)?;
-                let desc = Arc::clone(&src_fh.inode).open(flags, prepared)?;
-                return Ok((desc, None));
             }
         }
         let base_handle = Self::dirfd_base_handle(

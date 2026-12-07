@@ -1471,16 +1471,18 @@ impl Inode for DrmCardInode {
             return Ok(prepared.finalize(inode, flags, false));
         }
         let owner_id = alloc_drm_owner_id()?;
-        let tgid = kernel_core::current_pid().unwrap_or(0) as u64;
-        if flags.is_writable() {
-            drivers::drm_virtio_gpu::with_drm_device(|drm| {
-                let _ = drm.claim_master_if_none(owner_id, tgid);
-            });
-        }
+        let opener_tgid = kernel_core::process::current_tgid().unwrap_or(0) as u64;
+        let claimed_master = if flags.is_writable() {
+            drivers::drm_virtio_gpu::with_drm_device(|drm| drm.claim_master_if_none(owner_id))
+        } else {
+            false
+        };
         let client = Arc::try_new(DrmClientInode {
             fs_id: self.fs_id,
             ino: self.ino,
             owner_id,
+            opener_tgid,
+            was_master: core::sync::atomic::AtomicBool::new(claimed_master),
         })
         .map_err(|_| {
             drivers::drm_virtio_gpu::with_drm_device(|drm| drm.release_master(owner_id));
@@ -1503,12 +1505,14 @@ impl Inode for DrmCardInode {
     }
 }
 
-/// Per-open DRM client file handle instance scoping dumb buffers, framebuffers, and
-/// `mmap`/read/write access to a single open file description (`owner_id`).
+/// Per-open DRM client file handle instance scoping dumb buffers, framebuffers,
+/// former-master reacquisition state, and `mmap`/read/write access to one open description.
 struct DrmClientInode {
     fs_id: u64,
     ino: u64,
     owner_id: u64,
+    opener_tgid: u64,
+    was_master: core::sync::atomic::AtomicBool,
 }
 
 impl Drop for DrmClientInode {
@@ -1726,11 +1730,23 @@ pub(crate) fn invalidate_drm_dumb_pages(offset: u64, size: u64) {
     }
 }
 
-pub(crate) fn drm_card_owner_id(inode: &dyn Inode) -> Option<u64> {
+pub(crate) fn drm_card_client_info(inode: &dyn Inode) -> Option<(u64, u64, bool)> {
     inode
         .as_any()
         .downcast_ref::<DrmClientInode>()
-        .map(|client| client.owner_id)
+        .map(|client| {
+            (
+                client.owner_id,
+                client.opener_tgid,
+                client.was_master.load(Ordering::Acquire),
+            )
+        })
+}
+
+pub(crate) fn drm_card_mark_was_master(inode: &dyn Inode) {
+    if let Some(client) = inode.as_any().downcast_ref::<DrmClientInode>() {
+        client.was_master.store(true, Ordering::Release);
+    }
 }
 
 pub(crate) fn is_drm_card_inode(inode: &dyn Inode) -> bool {
@@ -2687,8 +2703,43 @@ impl Inode for DevFdDirInode {
         true
     }
 
-    fn readdir(&self, _offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
-        Ok(None)
+    fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
+        let Some(pid) = kernel_core::current_pid() else {
+            return Ok(None);
+        };
+        let min_fd = i32::try_from(offset).unwrap_or(i32::MAX);
+        let next_fd = kernel_core::process::with_current_process_locked(pid, |proc| {
+            proc.next_open_fd_from(min_fd)
+        })
+        .flatten();
+        let Some(fd_num) = next_fd else {
+            return Ok(None);
+        };
+        let next_offset = (fd_num as usize).saturating_add(1);
+        let mut digits = [0u8; 10];
+        let mut n = fd_num as u32;
+        let mut pos = digits.len();
+        loop {
+            pos -= 1;
+            digits[pos] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        let s = core::str::from_utf8(&digits[pos..]).unwrap_or("0");
+        let mut name = String::new();
+        name.try_reserve(s.len()).map_err(|_| FsError::NoMem)?;
+        // lint-fallible: PREALLOCATED(try_reserve(s.len()) directly above)
+        name.push_str(s);
+        Ok(Some((
+            next_offset,
+            DirEntry {
+                name,
+                ino: 0x0001_0000_0000u64 | (fd_num as u64),
+                file_type: crate::FileType::Symlink,
+            },
+        )))
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -2737,9 +2788,15 @@ impl Inode for DevFdEntryInode {
         };
         let (file_type, size) =
             if let Some(src_fh) = cloned.as_any().downcast_ref::<crate::traits::FileHandle>() {
-                match src_fh.inode.stat() {
-                    Ok(st) => (st.mode.file_type, st.size),
-                    Err(_) => (crate::FileType::Regular, 0),
+                // Break potential cycles when an `O_PATH | O_NOFOLLOW` descriptor points
+                // at a `DevFdEntryInode` (which could re-enter `DevFdEntryInode::stat`).
+                if src_fh.inode.as_any().is::<DevFdEntryInode>() {
+                    (crate::FileType::Regular, 0)
+                } else {
+                    match src_fh.inode.stat() {
+                        Ok(st) => (st.mode.file_type, st.size),
+                        Err(_) => (crate::FileType::Regular, 0),
+                    }
                 }
             } else if cloned.pipe_id().is_some() {
                 (crate::FileType::Fifo, 0)
@@ -2771,7 +2828,10 @@ impl Inode for DevFdEntryInode {
         flags: OpenFlags,
         prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
-        if flags.is_path() {
+        // Only `O_PATH | O_NOFOLLOW` opens the `/dev/fd/<N>` alias inode itself without
+        // following the target descriptor; a following `O_PATH` open (e.g. `O_PATH | O_DIRECTORY`)
+        // pins the underlying target inode and mount so relative `openat` works on it.
+        if flags.is_path() && flags.is_nofollow() {
             let inode: Arc<dyn Inode> = self;
             return Ok(prepared.finalize(inode, flags, false));
         }
@@ -2782,16 +2842,21 @@ impl Inode for DevFdEntryInode {
         })
         .flatten()
         .ok_or(FsError::NotFound)?;
-        let acc = cloned.status_flags().unwrap_or(0) & 3;
-        let write_sealed = (cloned.fcntl_get_seals().unwrap_or(0) & 0x08) != 0;
-        if flags.is_writable() && (acc == 0 || write_sealed) {
-            return Err(FsError::PermDenied);
-        }
-        if flags.is_readable() && acc == 1 {
-            return Err(FsError::PermDenied);
+        if !flags.is_path() {
+            let acc = cloned.status_flags().unwrap_or(0) & 3;
+            let write_sealed = (cloned.fcntl_get_seals().unwrap_or(0) & 0x08) != 0;
+            if flags.is_writable() && (acc == 0 || write_sealed) {
+                return Err(FsError::PermDenied);
+            }
+            if flags.is_readable() && acc == 1 {
+                return Err(FsError::PermDenied);
+            }
         }
         if let Some(src_fh) = cloned.as_any().downcast_ref::<crate::traits::FileHandle>() {
-            if src_fh.flags().is_path() {
+            if src_fh.inode.as_any().is::<DevFdEntryInode>() {
+                return Err(FsError::SymlinkLoop);
+            }
+            if !flags.is_path() && src_fh.flags().is_path() {
                 return Err(FsError::BadFd);
             }
             if !src_fh.has_special_endpoint() {

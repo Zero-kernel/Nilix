@@ -23,6 +23,7 @@ pub const TRB_TYPE_DATA_STAGE: u8 = 3;
 pub const TRB_TYPE_STATUS_STAGE: u8 = 4;
 pub const TRB_TYPE_LINK: u8 = 6;
 pub const TRB_TYPE_ENABLE_SLOT_CMD: u8 = 9;
+pub const TRB_TYPE_DISABLE_SLOT_CMD: u8 = 10;
 pub const TRB_TYPE_ADDRESS_DEV_CMD: u8 = 11;
 pub const TRB_TYPE_CONFIGURE_EP_CMD: u8 = 12;
 pub const TRB_TYPE_NOOP_CMD: u8 = 23;
@@ -375,7 +376,7 @@ pub fn xhci_controllers() -> Vec<XhciControllerInfo> {
 
 /// Optional HID keyboard/mouse forwarder callbacks to bridge USB HID reports into `evdev`.
 pub type XhciHidKeyForwarder = fn(usage_id: u8, pressed: bool);
-pub type XhciHidMouseForwarder = fn(dx: i8, dy: i8, wheel: i8, buttons: u8);
+pub type XhciHidMouseForwarder = fn(endpoint_key: u16, dx: i8, dy: i8, wheel: i8, buttons: u8);
 
 static XHCI_HID_KEY_FWD: Mutex<Option<XhciHidKeyForwarder>> = Mutex::new(None);
 static XHCI_HID_MOUSE_FWD: Mutex<Option<XhciHidMouseForwarder>> = Mutex::new(None);
@@ -565,9 +566,9 @@ pub fn disconnect_hid_keyboard_slot(slot_id: u8) {
     }
 }
 
-/// Decode a USB HID Boot Mouse report and forward into the unified pointer ring
-/// and any registered `evdev` forwarder.
-pub fn dispatch_hid_mouse_report(report: &[u8]) -> Option<HidMouseReport> {
+/// Decode a USB HID Boot Mouse report for a specific `(slot_id, dci)` endpoint
+/// and forward into the unified pointer ring and any registered `evdev` forwarder.
+pub fn dispatch_hid_mouse_report_for(endpoint_key: u16, report: &[u8]) -> Option<HidMouseReport> {
     let parsed = decode_hid_boot_mouse(report)?;
     crate::keyboard::push_mouse_packet(crate::keyboard::MousePacket {
         buttons: parsed.buttons & 0x07,
@@ -576,9 +577,20 @@ pub fn dispatch_hid_mouse_report(report: &[u8]) -> Option<HidMouseReport> {
         wheel: parsed.wheel,
     });
     if let Some(fwd) = *XHCI_HID_MOUSE_FWD.lock() {
-        fwd(parsed.dx, parsed.dy, parsed.wheel, parsed.buttons & 0x07);
+        fwd(
+            endpoint_key,
+            parsed.dx,
+            parsed.dy,
+            parsed.wheel,
+            parsed.buttons & 0x07,
+        );
     }
     Some(parsed)
+}
+
+/// Convenience wrapper for single-mouse / default endpoint `0x0100`.
+pub fn dispatch_hid_mouse_report(report: &[u8]) -> Option<HidMouseReport> {
+    dispatch_hid_mouse_report_for(0x0100, report)
 }
 
 #[cfg(test)]

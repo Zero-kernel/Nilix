@@ -1180,11 +1180,11 @@ impl SharedFileOffset {
 
     #[inline]
     pub(crate) fn has_special_endpoint(&self) -> bool {
-        // Regular `/dev/fuse` files carry `fuse_open` state and MUST reopen via
-        // `FuseInode::open(flags, prepared)` so requested open flags (e.g. `O_TRUNC`)
-        // take effect; only stateful device/FIFO/loop endpoints bypass inode reopen.
-        self.fifo_end().is_some()
-            || self.pty_end().is_some()
+        // Regular files, `/dev/fuse` files, and named FIFOs MUST reopen via
+        // `inode.open(flags, prepared)` so requested open flags (`O_RDONLY`/`O_WRONLY`/
+        // `O_TRUNC`) and independent status flags take effect; only stateful device/
+        // PTY/tuntap/evdev/loop endpoints bypass inode reopen.
+        self.pty_end().is_some()
             || self.tuntap_end().is_some()
             || self.fuse_end().is_some()
             || self.evdev_end().is_some()

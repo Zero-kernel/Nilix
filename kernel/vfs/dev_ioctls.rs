@@ -85,13 +85,19 @@ pub fn try_handle_dev_ioctl(handle: &FileHandle, cmd: u32, arg: u64) -> Option<S
     if crate::devfs::is_tty0_dev_inode(inode) {
         return Some(dispatch_vt_ioctl(cmd, arg));
     }
-    if let Some(owner_id) = crate::devfs::drm_card_owner_id(inode) {
-        return Some(dispatch_drm_ioctl(
+    if let Some((owner_id, opener_tgid, was_master)) = crate::devfs::drm_card_client_info(inode) {
+        let res = dispatch_drm_ioctl(
             cmd,
             arg,
             owner_id,
+            opener_tgid,
+            was_master,
             handle.flags().is_writable(),
-        ));
+        );
+        if cmd == DRM_IOCTL_SET_MASTER && res.is_ok() {
+            crate::devfs::drm_card_mark_was_master(inode);
+        }
+        return Some(res);
     }
     if crate::devfs::is_drm_card_inode(inode) {
         return Some(Err(SyscallError::EBADF));
@@ -366,17 +372,24 @@ fn encode_drm_modeinfo(mode: drivers::drm_virtio_gpu::DrmModeInfo) -> [u8; 68] {
     m
 }
 
-pub fn dispatch_drm_ioctl(cmd: u32, arg: u64, owner_id: u64, writable: bool) -> SyscallResult {
+pub fn dispatch_drm_ioctl(
+    cmd: u32,
+    arg: u64,
+    owner_id: u64,
+    opener_tgid: u64,
+    was_master: bool,
+    writable: bool,
+) -> SyscallResult {
     // Handle no-argument master arbitration ioctls BEFORE the `arg == 0` check.
-    let caller_tgid = kernel_core::current_pid().unwrap_or(0) as u64;
+    let caller_tgid = kernel_core::process::current_tgid().unwrap_or(0) as u64;
     match cmd {
         DRM_IOCTL_SET_MASTER => {
             if !writable {
                 return Err(SyscallError::EACCES);
             }
-            let is_admin = caller_is_dev_admin();
+            let permitted = caller_is_dev_admin() || (was_master && caller_tgid == opener_tgid);
             return drivers::drm_virtio_gpu::with_drm_device(|drm| {
-                drm.set_master_authorized(owner_id, caller_tgid, is_admin)
+                drm.set_master_authorized(owner_id, permitted)
             })
             .map_err(|e| match e {
                 drivers::drm_virtio_gpu::DrmMasterError::Busy => SyscallError::EBUSY,
@@ -393,11 +406,9 @@ pub fn dispatch_drm_ioctl(cmd: u32, arg: u64, owner_id: u64, writable: bool) -> 
             if !is_cur_master {
                 require_dev_admin()?;
             }
-            return drivers::drm_virtio_gpu::with_drm_device(|drm| {
-                drm.drop_master(owner_id, caller_tgid)
-            })
-            .map_err(|_| SyscallError::EINVAL)
-            .map(|()| 0);
+            return drivers::drm_virtio_gpu::with_drm_device(|drm| drm.drop_master(owner_id))
+                .map_err(|_| SyscallError::EINVAL)
+                .map(|()| 0);
         }
         _ => {}
     }
@@ -551,18 +562,11 @@ pub fn dispatch_drm_ioctl(cmd: u32, arg: u64, owner_id: u64, writable: bool) -> 
                 } else {
                     None
                 };
-                let (exists, mmap_range) = drivers::drm_virtio_gpu::with_drm_device(|drm| {
-                    (
-                        drm.has_scanout_object_owned(owner_id, fb_id),
-                        drm.dumb_mmap_range_owned(owner_id, fb_id),
-                    )
-                });
-                if !exists {
-                    return Err(SyscallError::ENOENT);
-                }
-                if let Some((off, size)) = mmap_range {
-                    crate::devfs::flush_drm_dumb_pages(owner_id, off, size);
-                }
+                let (off, size) = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+                    drm.fb_mmap_range_owned(owner_id, fb_id)
+                })
+                .ok_or(SyscallError::ENOENT)?;
+                crate::devfs::flush_drm_dumb_pages(owner_id, off, size);
                 drivers::drm_virtio_gpu::with_drm_device(|drm| {
                     drm.set_crtc_master_owned(owner_id, fb_id, x, y, requested_mode)
                 })
@@ -694,11 +698,16 @@ pub fn dispatch_drm_ioctl(cmd: u32, arg: u64, owner_id: u64, writable: bool) -> 
             }) {
                 crate::devfs::flush_drm_dumb_pages(owner_id, off, size);
             }
-            let (off, size) = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+            // Only invalidate cached pages when no registered framebuffer still keeps
+            // the backing alive (otherwise existing MAP_SHARED mappings stay attached
+            // and flush into the shared backing until RMFB / close).
+            let evict_range = drivers::drm_virtio_gpu::with_drm_device(|drm| {
                 drm.destroy_dumb_owned(owner_id, handle)
             })
             .map_err(|_| SyscallError::ENOENT)?;
-            crate::devfs::invalidate_drm_dumb_pages(off, size);
+            if let Some((off, size)) = evict_range {
+                crate::devfs::invalidate_drm_dumb_pages(off, size);
+            }
             Ok(0)
         }
         DRM_IOCTL_MODE_ADDFB => {
@@ -727,8 +736,12 @@ pub fn dispatch_drm_ioctl(cmd: u32, arg: u64, owner_id: u64, writable: bool) -> 
             let mut raw = [0u8; 4];
             copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
             let fb_id = get_u32(&raw, 0);
-            drivers::drm_virtio_gpu::with_drm_device(|drm| drm.rm_fb_owned(owner_id, fb_id))
-                .map_err(|_| SyscallError::ENOENT)?;
+            let evict_range =
+                drivers::drm_virtio_gpu::with_drm_device(|drm| drm.rm_fb_owned(owner_id, fb_id))
+                    .map_err(|_| SyscallError::ENOENT)?;
+            if let Some((off, size)) = evict_range {
+                crate::devfs::invalidate_drm_dumb_pages(off, size);
+            }
             Ok(0)
         }
         DRM_IOCTL_MODE_PAGE_FLIP => {
@@ -752,18 +765,11 @@ pub fn dispatch_drm_ioctl(cmd: u32, arg: u64, owner_id: u64, writable: bool) -> 
             if flags != 0 {
                 return Err(SyscallError::EINVAL);
             }
-            let (exists, mmap_range) = drivers::drm_virtio_gpu::with_drm_device(|drm| {
-                (
-                    drm.has_scanout_object_owned(owner_id, fb_id),
-                    drm.dumb_mmap_range_owned(owner_id, fb_id),
-                )
-            });
-            if !exists {
-                return Err(SyscallError::ENOENT);
-            }
-            if let Some((off, size)) = mmap_range {
-                crate::devfs::flush_drm_dumb_pages(owner_id, off, size);
-            }
+            let (off, size) = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+                drm.fb_mmap_range_owned(owner_id, fb_id)
+            })
+            .ok_or(SyscallError::ENOENT)?;
+            crate::devfs::flush_drm_dumb_pages(owner_id, off, size);
             drivers::drm_virtio_gpu::with_drm_device(|drm| {
                 drm.page_flip_master_owned(owner_id, fb_id)
             })

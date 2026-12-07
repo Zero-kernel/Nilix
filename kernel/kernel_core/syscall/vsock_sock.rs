@@ -215,45 +215,50 @@ static VSOCK_TRANSPORT_GEN: AtomicU64 = AtomicU64::new(1);
 /// preserving existing listeners, refreshing their lookup CIDs, and leaving
 /// post-reset connections untouched.
 pub fn notify_host_transport_reset(new_cid: Option<u64>) {
-    if let Some(cid) = new_cid {
-        if cid >= 3 {
-            let old_cid = virtio_vsock::local_cid() as u32;
-            let new_cid_u32 = cid as u32;
-            virtio_vsock::set_local_cid(cid);
-            // Update both `VSOCK_BOUND_PORTS` and `VSOCK_LISTENERS` keys alongside
-            // endpoint state, preserving wildcard (`VMADDR_CID_ANY`) and local-only
-            // (`VMADDR_CID_LOCAL`) scopes.
-            {
-                let mut bound_ports = VSOCK_BOUND_PORTS.lock();
+    // Atomically update the guest CID, bound/listener registries, AND transport
+    // generation under the canonical lock order (`VSOCK_BOUND_PORTS` ->
+    // `VSOCK_HOST_CONNS` -> `VSOCK_PENDING_CONNECTS`) so outgoing connects
+    // sampling `(local_cid, transport_gen)` under those locks can never pair an
+    // obsolete CID with the post-reset generation.
+    let reset_gen = {
+        let mut bound_ports = VSOCK_BOUND_PORTS.lock();
+        let mut listeners = VSOCK_LISTENERS.lock();
+        let _conns = VSOCK_HOST_CONNS.lock();
+        let _pending = VSOCK_PENDING_CONNECTS.lock();
+        if let Some(cid) = new_cid {
+            if cid >= 3 {
+                let old_cid = virtio_vsock::local_cid() as u32;
+                let new_cid_u32 = cid as u32;
+                virtio_vsock::set_local_cid(cid);
                 bound_ports.retain(|(_, _, _, w)| w.strong_count() > 0);
-                for (_, bound_cid, _, _) in bound_ports.iter_mut() {
+                for (_, bound_cid, _, weak_ep) in bound_ports.iter_mut() {
                     if *bound_cid == old_cid {
                         *bound_cid = new_cid_u32;
+                        if let Some(ep) = weak_ep.upgrade() {
+                            let mut st = ep.state.lock();
+                            if st.local_cid == old_cid {
+                                st.local_cid = new_cid_u32;
+                            }
+                            if st.bind_scope_cid == old_cid {
+                                st.bind_scope_cid = new_cid_u32;
+                            }
+                        }
                     }
                 }
-            }
-            let mut listeners = VSOCK_LISTENERS.lock();
-            for (_, scope_cid, _, ep) in listeners.iter_mut() {
-                if *scope_cid != VMADDR_CID_LOCAL as u32 {
-                    if *scope_cid == old_cid {
-                        *scope_cid = new_cid_u32;
-                    }
-                    let mut st = ep.state.lock();
-                    st.local_cid = new_cid_u32;
-                    if st.bind_scope_cid == old_cid {
-                        st.bind_scope_cid = new_cid_u32;
+                for (_, scope_cid, _, ep) in listeners.iter_mut() {
+                    if *scope_cid != VMADDR_CID_LOCAL as u32 {
+                        if *scope_cid == old_cid {
+                            *scope_cid = new_cid_u32;
+                        }
+                        let mut st = ep.state.lock();
+                        st.local_cid = new_cid_u32;
+                        if st.bind_scope_cid == old_cid {
+                            st.bind_scope_cid = new_cid_u32;
+                        }
                     }
                 }
             }
         }
-    }
-    // Atomically advance the transport generation under the same registry lock
-    // order used by `sys_vsock_connect` (`VSOCK_HOST_CONNS` -> `VSOCK_PENDING_CONNECTS`)
-    // so every pre-reset connection has `transport_gen <= reset_gen` and every
-    // post-reset connection gets `transport_gen > reset_gen`.
-    let reset_gen = {
-        let _conns = VSOCK_HOST_CONNS.lock();
-        let _pending = VSOCK_PENDING_CONNECTS.lock();
         VSOCK_TRANSPORT_GEN
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |g| {
                 Some(g.saturating_add(1))
@@ -741,6 +746,7 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
     let mut cleared_connecting = false;
     let mut reject_late_response = false;
     let mut reset_on_rx_error = false;
+    let mut detach_host_conn = false;
     let mut should_notify = true;
     let mut credit_reply: Option<VirtioVsockHdr> = None;
     {
@@ -820,7 +826,11 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
         } else {
             let mut clear_credit_req = false;
             let mut zero_credit_update = false;
-            let rx_res = if let Some(conn) = st.conn.as_mut() {
+            let declared_len = { hdr.len } as usize;
+            let rx_res = if op == VIRTIO_VSOCK_OP_RW && payload.len() != declared_len {
+                // Reject truncated RW descriptors without delivering any partial prefix.
+                Err(VsockRxError::Overflow)
+            } else if let Some(conn) = st.conn.as_mut() {
                 let r = conn.on_rx_packet(hdr, payload);
                 if r.is_ok() {
                     if conn.peer_free_credit() > 0 {
@@ -842,8 +852,9 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
                 should_notify = false;
             }
             if op == VIRTIO_VSOCK_OP_RW && rx_res.is_err() {
-                // Never leave a silent data gap in a stream after RX OOM or credit overflow:
-                // tear down the flow, detach from transport, set ECONNRESET, and send RST.
+                // Never leave a silent data gap in a stream after RX OOM, truncation, or
+                // credit overflow: tear down the flow, detach from transport, set ECONNRESET,
+                // and send RST.
                 st.remote_transport = false;
                 st.peer_shut_rd = true;
                 st.peer_shut_wr = true;
@@ -859,6 +870,10 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
                 }
                 reset_on_rx_error = true;
             } else if op == VIRTIO_VSOCK_OP_RST {
+                // Detach the reset tuple immediately so the host can reconnect on the
+                // same ports even while the old application fd remains open, while
+                // keeping the saved `so_error` readable on the old fd.
+                st.remote_transport = false;
                 st.peer_shut_rd = true;
                 st.peer_shut_wr = true;
                 st.peer_closed = true;
@@ -872,12 +887,18 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
                         LINUX_ECONNRESET
                     };
                 }
+                detach_host_conn = true;
             }
         }
     }
     if cleared_connecting {
         dec_vsock_connecting_count();
         unregister_pending_connect(ep.id);
+    }
+    if detach_host_conn {
+        VSOCK_HOST_CONNS
+            .lock()
+            .retain(|(_, _, _, w)| w.upgrade().is_some_and(|e| !Arc::ptr_eq(&e, &ep)));
     }
     if reset_on_rx_error {
         VSOCK_HOST_CONNS
@@ -1403,6 +1424,9 @@ pub(super) fn sys_vsock_bind(
     if st.bound {
         return Err(SyscallError::EINVAL);
     }
+    bound_ports
+        .try_reserve(1)
+        .map_err(|_| SyscallError::ENOMEM)?;
     bound_ports.push((
         ns_id,
         bind_cid,
@@ -1457,6 +1481,7 @@ pub(super) fn sys_vsock_listen(resolved: &ResolvedVsockFd, backlog: i32) -> Sysc
         .iter()
         .any(|(_, _, _, s)| Arc::ptr_eq(s, &resolved.endpoint))
     {
+        listeners.try_reserve(1).map_err(|_| SyscallError::ENOMEM)?;
         listeners.push((ns_id, scope_cid, port, Arc::clone(&resolved.endpoint)));
     }
     st.listening = true;
@@ -1503,6 +1528,14 @@ pub(super) fn sys_vsock_connect(
             conns.retain(|(_, _, _, w)| w.strong_count() > 0);
             let mut pending_connects = VSOCK_PENDING_CONNECTS.lock();
             pending_connects.retain(|(_, w)| w.strong_count() > 0);
+            // Sample `local_cid` and `VSOCK_TRANSPORT_GEN` together under the
+            // same registration locks held by `notify_host_transport_reset` so
+            // an outgoing REQUEST can never pair an old CID with a new generation.
+            let local_cid = virtio_vsock::local_cid() as u32;
+            let cur_gen = VSOCK_TRANSPORT_GEN.load(Ordering::Acquire);
+            if svm.cid == local_cid {
+                return Err(SyscallError::EAGAIN);
+            }
             let mut st = resolved.endpoint.state.lock();
             if st.listening {
                 return Err(SyscallError::EINVAL);
@@ -1576,7 +1609,6 @@ pub(super) fn sys_vsock_connect(
             st.connect_deadline_ns = Some(deadline_ns);
             // lint-fetch-add: allow (bounded by active connecting VSOCK sockets)
             VSOCK_CONNECTING_COUNT.fetch_add(1, Ordering::AcqRel);
-            let cur_gen = VSOCK_TRANSPORT_GEN.load(Ordering::Acquire);
             resolved
                 .endpoint
                 .transport_gen
@@ -1729,6 +1761,9 @@ pub(super) fn sys_vsock_connect(
             return Err(SyscallError::EISCONN);
         }
         let auto_bound = if !st.bound {
+            bound_ports
+                .try_reserve(1)
+                .map_err(|_| SyscallError::ENOMEM)?;
             let mut picked = None;
             for _ in 0..16_384 {
                 let cand = virtio_vsock::alloc_ephemeral_port();

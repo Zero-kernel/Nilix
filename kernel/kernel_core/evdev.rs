@@ -889,21 +889,27 @@ static MOUSE_EVDEV_HEAD: AtomicU64 = AtomicU64::new(0);
 static MOUSE_EVDEV_TAIL: AtomicU64 = AtomicU64::new(0);
 static MOUSE_PREV_BUTTONS: AtomicU32 = AtomicU32::new(0);
 
+const MAX_MOUSE_SOURCES: usize = 32;
+/// Fixed zero-allocation per-pointer held button masks (`source_key = 0` for PS/2,
+/// `(slot_id << 8) | dci` for USB HID mice) guarded by `MOUSE_EVDEV_LOCK`.
+static MOUSE_SOURCE_BUTTONS: Mutex<[Option<(u16, u8)>; MAX_MOUSE_SOURCES]> =
+    Mutex::new([None; MAX_MOUSE_SOURCES]);
+
 fn publish_mouse_event_locked(ev: InputEvent) {
     let ticket = MOUSE_EVDEV_HEAD.load(Ordering::Relaxed);
     MOUSE_EVDEV_RING[(ticket as usize) & EVDEV_RING_MASK].write(ticket, ev);
     MOUSE_EVDEV_HEAD.store(ticket.wrapping_add(1), Ordering::Release);
 }
 
-/// IRQ-safe entry point called by PS/2 IRQ12 or USB HID mouse driver.
-pub fn push_mouse_packet_irq(buttons: u8, dx: i16, dy: i16, wheel: i8) {
-    let Some(_guard) = MOUSE_EVDEV_LOCK.try_lock() else {
-        return;
-    };
-    let now_ns = crate::time::realtime_ns();
-    let tv_sec = (now_ns / 1_000_000_000) as i64;
-    let tv_usec = ((now_ns % 1_000_000_000) / 1_000) as i64;
-    let prev = MOUSE_PREV_BUTTONS.swap(buttons as u32, Ordering::AcqRel) as u8;
+fn aggregate_mouse_buttons(table: &[Option<(u16, u8)>; MAX_MOUSE_SOURCES]) -> u8 {
+    let mut agg = 0u8;
+    for &(_, mask) in table.iter().flatten() {
+        agg |= mask;
+    }
+    agg
+}
+
+fn emit_mouse_button_diff_locked(tv_sec: i64, tv_usec: i64, prev: u8, agg: u8) -> bool {
     let mut emitted = false;
     for (bit, code) in [
         (0x01u8, BTN_LEFT),
@@ -911,7 +917,7 @@ pub fn push_mouse_packet_irq(buttons: u8, dx: i16, dy: i16, wheel: i8) {
         (0x04u8, BTN_MIDDLE),
     ] {
         let was = (prev & bit) != 0;
-        let now = (buttons & bit) != 0;
+        let now = (agg & bit) != 0;
         if was != now {
             publish_mouse_event_locked(InputEvent {
                 tv_sec,
@@ -923,6 +929,33 @@ pub fn push_mouse_packet_irq(buttons: u8, dx: i16, dy: i16, wheel: i8) {
             emitted = true;
         }
     }
+    emitted
+}
+
+/// IRQ-safe entry point called by PS/2 IRQ12 (`source_key = 0`) or a specific
+/// USB HID mouse endpoint (`source_key = (slot_id << 8) | dci`). Tracks held
+/// button masks per source so movement from an idle mouse never cancels a drag
+/// held on another pointer device.
+pub fn push_mouse_packet_for_source_irq(source_key: u16, buttons: u8, dx: i16, dy: i16, wheel: i8) {
+    let Some(_guard) = MOUSE_EVDEV_LOCK.try_lock() else {
+        return;
+    };
+    let now_ns = crate::time::realtime_ns();
+    let tv_sec = (now_ns / 1_000_000_000) as i64;
+    let tv_usec = ((now_ns % 1_000_000_000) / 1_000) as i64;
+    let agg_buttons = {
+        let Some(mut table) = MOUSE_SOURCE_BUTTONS.try_lock() else {
+            return;
+        };
+        if let Some(entry) = table.iter_mut().flatten().find(|(k, _)| *k == source_key) {
+            entry.1 = buttons;
+        } else if let Some(slot) = table.iter_mut().find(|s| s.is_none()) {
+            *slot = Some((source_key, buttons));
+        }
+        aggregate_mouse_buttons(&table)
+    };
+    let prev = MOUSE_PREV_BUTTONS.swap(agg_buttons as u32, Ordering::AcqRel) as u8;
+    let mut emitted = emit_mouse_button_diff_locked(tv_sec, tv_usec, prev, agg_buttons);
     if dx != 0 {
         publish_mouse_event_locked(InputEvent {
             tv_sec,
@@ -954,6 +987,56 @@ pub fn push_mouse_packet_irq(buttons: u8, dx: i16, dy: i16, wheel: i8) {
         emitted = true;
     }
     if emitted {
+        publish_mouse_event_locked(InputEvent {
+            tv_sec,
+            tv_usec,
+            type_: EV_SYN,
+            code: SYN_REPORT,
+            value: 0,
+        });
+        wait_key::bump_wait_key_epoch_irq(WaitKey::Evdev(0));
+        EVDEV_WAKE_PENDING.store(true, Ordering::Release);
+        crate::scheduler_hook::notify_deferred_work(
+            crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES,
+        );
+    }
+}
+
+/// IRQ-safe PS/2 mouse entry point (uses dedicated source key `0`).
+pub fn push_mouse_packet_irq(buttons: u8, dx: i16, dy: i16, wheel: i8) {
+    push_mouse_packet_for_source_irq(0, buttons, dx, dy, wheel);
+}
+
+/// Remove every tracked USB HID mouse source belonging to disconnected xHCI
+/// `slot_id` and emit button-up transitions for any buttons no longer held by
+/// another attached pointer device.
+pub fn disconnect_mouse_slot_irq(slot_id: u8) {
+    let Some(_guard) = MOUSE_EVDEV_LOCK.try_lock() else {
+        return;
+    };
+    let agg_buttons = {
+        let Some(mut table) = MOUSE_SOURCE_BUTTONS.try_lock() else {
+            return;
+        };
+        let mut removed = false;
+        for slot in table.iter_mut() {
+            if let Some((key, _)) = *slot {
+                if key != 0 && ((key >> 8) as u8) == slot_id {
+                    *slot = None;
+                    removed = true;
+                }
+            }
+        }
+        if !removed {
+            return;
+        }
+        aggregate_mouse_buttons(&table)
+    };
+    let now_ns = crate::time::realtime_ns();
+    let tv_sec = (now_ns / 1_000_000_000) as i64;
+    let tv_usec = ((now_ns % 1_000_000_000) / 1_000) as i64;
+    let prev = MOUSE_PREV_BUTTONS.swap(agg_buttons as u32, Ordering::AcqRel) as u8;
+    if emit_mouse_button_diff_locked(tv_sec, tv_usec, prev, agg_buttons) {
         publish_mouse_event_locked(InputEvent {
             tv_sec,
             tv_usec,

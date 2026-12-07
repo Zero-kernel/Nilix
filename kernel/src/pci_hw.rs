@@ -60,6 +60,16 @@ fn alloc_zeroed_dma_page() -> Option<(u64, *mut u8)> {
     Some((phys, virt))
 }
 
+/// Reclaim a single 4 KiB physical DMA frame once the hardware has stopped accessing it.
+fn free_dma_page(phys: u64) {
+    if phys != 0 {
+        mm::buddy_allocator::free_physical_pages(
+            x86_64::structures::paging::PhysFrame::containing_address(PhysAddr::new(phys)),
+            1,
+        );
+    }
+}
+
 /// Enable PCI Command register bits (e.g. `0x05` = IO + BusMaster, `0x06` = Mem + BusMaster).
 fn pci_enable_command_bits(bus: u8, dev: u8, func: u8, bits: u16) {
     let cur = drivers::bus::pci_config_read32(bus, dev, func, 0x04);
@@ -1349,6 +1359,16 @@ fn usb_interval_to_xhci(port_speed: u32, b_interval: u8) -> u32 {
     }
 }
 
+/// Per-port active xHCI slot & DMA page ownership record so disconnect/failure
+/// issues `Disable Slot` and reclaims every DMA frame cleanly.
+#[derive(Clone, Copy)]
+struct XhciPortSlot {
+    slot_id: u8,
+    dev_ctx_phys: u64,
+    ep0_ring_phys: u64,
+    ep1_ring_phys: u64,
+}
+
 struct XhciRuntime {
     op_va: u64,
     rt_va: u64,
@@ -1365,6 +1385,11 @@ struct XhciRuntime {
     evt_cycle: bool,
     events_drained: u64,
     hid_endpoints: Vec<XhciHidEndpoint>,
+    /// Active xHCI slot and DMA backing pages indexed by `port_1based - 1`.
+    port_slots: [Option<XhciPortSlot>; 32],
+    /// Bitmask of ports currently executing `enumerate_connected_port` so reset
+    /// completion PSC events never re-queue enumeration of the same port.
+    enumerating_ports: u32,
 }
 
 // SAFETY: Access is serialized by `XHCI_RUNTIME` spinlock.
@@ -1428,8 +1453,14 @@ fn xhci_hid_key_to_evdev(usage: u8, pressed: bool) {
     }
 }
 
-fn xhci_hid_mouse_to_evdev(dx: i8, dy: i8, wheel: i8, buttons: u8) {
-    kernel_core::evdev::push_mouse_packet_irq(buttons, i16::from(dx), i16::from(dy), wheel);
+fn xhci_hid_mouse_to_evdev(endpoint_key: u16, dx: i8, dy: i8, wheel: i8, buttons: u8) {
+    kernel_core::evdev::push_mouse_packet_for_source_irq(
+        endpoint_key,
+        buttons,
+        i16::from(dx),
+        i16::from(dy),
+        wheel,
+    );
 }
 
 impl XhciHidEndpoint {
@@ -1536,9 +1567,34 @@ impl XhciRuntime {
         (out, count)
     }
 
-    /// Address a connected USB device, issue `SET_CONFIGURATION(1)` on EP0,
-    /// configure its EP1 IN (DCI=3) Interrupt endpoint, and arm an 8-byte HID
-    /// Interrupt-IN transfer TRB so keyboard/mouse reports stream into evdev.
+    /// Issue `Disable Slot` for `slot_id`, wait for completion, clear `DCBAA[slot_id]`,
+    /// and reclaim its DMA pages once the host controller has stopped accessing them.
+    unsafe fn disable_slot_and_free(
+        &mut self,
+        slot_id: u8,
+        dev_ctx_phys: u64,
+        ep0_ring_phys: u64,
+        ep1_ring_phys: u64,
+    ) {
+        self.enqueue_cmd_and_ring(
+            0,
+            0,
+            drivers::usb_xhci::TRB_TYPE_DISABLE_SLOT_CMD,
+            (slot_id as u32) << 24,
+        );
+        let disabled = matches!(self.wait_cmd_completion(), Some((1, _)));
+        if disabled {
+            ptr::write_volatile(self.dcbaa_va.add(slot_id as usize), 0u64);
+            fence(Ordering::SeqCst);
+            free_dma_page(dev_ctx_phys);
+            free_dma_page(ep0_ring_phys);
+            free_dma_page(ep1_ring_phys);
+        }
+    }
+
+    /// Address a connected USB device, issue `SET_CONFIGURATION` + `SET_PROTOCOL(Boot)`
+    /// on EP0, configure its HID Interrupt-IN endpoint, and arm transfer TRBs. Unwinds
+    /// `Disable Slot` and frees all DMA pages cleanly on any failure path.
     unsafe fn setup_hid_slot(
         &mut self,
         dcbaa_va: *mut u64,
@@ -1548,21 +1604,29 @@ impl XhciRuntime {
         ctx_size: usize,
     ) -> bool {
         let Some((dev_ctx_phys, _dev_ctx_va)) = alloc_zeroed_dma_page() else {
+            self.disable_slot_and_free(slot_id, 0, 0, 0);
             return false;
         };
         let Some((in_ctx_phys, in_ctx_va)) = alloc_zeroed_dma_page() else {
+            self.disable_slot_and_free(slot_id, dev_ctx_phys, 0, 0);
             return false;
         };
         let Some((ep0_ring_phys, ep0_ring_va_u8)) = alloc_zeroed_dma_page() else {
+            free_dma_page(in_ctx_phys);
+            self.disable_slot_and_free(slot_id, dev_ctx_phys, 0, 0);
             return false;
         };
         let Some((ep1_ring_phys, ep1_ring_va_u8)) = alloc_zeroed_dma_page() else {
+            free_dma_page(in_ctx_phys);
+            self.disable_slot_and_free(slot_id, dev_ctx_phys, ep0_ring_phys, 0);
             return false;
         };
-        let Some(mut ep0_ring) = drivers::usb_xhci::XhciRing::new(64, ep0_ring_phys) else {
-            return false;
-        };
-        let Some(ep1_ring) = drivers::usb_xhci::XhciRing::new(64, ep1_ring_phys) else {
+        let (Some(mut ep0_ring), Some(ep1_ring)) = (
+            drivers::usb_xhci::XhciRing::new(64, ep0_ring_phys),
+            drivers::usb_xhci::XhciRing::new(64, ep1_ring_phys),
+        ) else {
+            free_dma_page(in_ctx_phys);
+            self.disable_slot_and_free(slot_id, dev_ctx_phys, ep0_ring_phys, ep1_ring_phys);
             return false;
         };
 
@@ -1606,10 +1670,10 @@ impl XhciRuntime {
             drivers::usb_xhci::TRB_TYPE_ADDRESS_DEV_CMD,
             (slot_id as u32) << 24,
         );
-        let Some((cc, _)) = self.wait_cmd_completion() else {
-            return false;
-        };
-        if cc != 1 {
+        let addr_ok = matches!(self.wait_cmd_completion(), Some((1, _)));
+        if !addr_ok {
+            self.disable_slot_and_free(slot_id, dev_ctx_phys, ep0_ring_phys, ep1_ring_phys);
+            free_dma_page(in_ctx_phys);
             return false;
         }
 
@@ -1659,166 +1723,164 @@ impl XhciRuntime {
             matches!(rt.wait_ep0_transfer(slot_id), Some(1 | 13))
         };
 
-        if !fetch_cfg_desc(self, &mut ep0_ring, 9) {
-            return false;
-        }
-        let cfg_len = ptr::read_volatile(desc_va) as usize;
-        let cfg_type = ptr::read_volatile(desc_va.add(1));
-        if cfg_len < 9 || cfg_type != 2 {
-            return false;
-        }
-        let total_len = u16::from_le_bytes([
-            ptr::read_volatile(desc_va.add(2)),
-            ptr::read_volatile(desc_va.add(3)),
-        ])
-        .clamp(9, 256);
-        if total_len > 9 && !fetch_cfg_desc(self, &mut ep0_ring, total_len) {
-            return false;
-        }
-        let mut desc_buf = [0u8; 256];
-        for i in 0..(total_len as usize) {
-            desc_buf[i] = ptr::read_volatile(desc_va.add(i));
-        }
-        let Some(hid_spec) = parse_hid_interrupt_in_endpoint(&desc_buf[..total_len as usize])
-        else {
-            // Connected device has no HID Interrupt-IN endpoint (e.g. hub or mass storage).
-            return false;
-        };
+        let mut setup_ok = false;
+        'setup: {
+            if !fetch_cfg_desc(self, &mut ep0_ring, 9) {
+                break 'setup;
+            }
+            let cfg_len = ptr::read_volatile(desc_va) as usize;
+            let cfg_type = ptr::read_volatile(desc_va.add(1));
+            if cfg_len < 9 || cfg_type != 2 {
+                break 'setup;
+            }
+            let total_len = u16::from_le_bytes([
+                ptr::read_volatile(desc_va.add(2)),
+                ptr::read_volatile(desc_va.add(3)),
+            ])
+            .clamp(9, 256);
+            if total_len > 9 && !fetch_cfg_desc(self, &mut ep0_ring, total_len) {
+                break 'setup;
+            }
+            let mut desc_buf = [0u8; 256];
+            for i in 0..(total_len as usize) {
+                desc_buf[i] = ptr::read_volatile(desc_va.add(i));
+            }
+            let Some(hid_spec) = parse_hid_interrupt_in_endpoint(&desc_buf[..total_len as usize])
+            else {
+                break 'setup;
+            };
 
-        // Send USB SET_CONFIGURATION(hid_spec.config_val) over EP0.
-        let set_cfg_pkt = u64::from_le_bytes([
-            0x00,
-            0x09,
-            hid_spec.config_val,
-            0x00,
-            0x00,
-            0x00,
-            0x00,
-            0x00,
-        ]);
-        let (i0, _) = ep0_ring.enqueue(
-            set_cfg_pkt,
-            8,
-            drivers::usb_xhci::TRB_TYPE_SETUP_STAGE,
-            1 << 6, // IDT = Immediate Data
-        );
-        ptr::write_volatile(ep0_ring_va.add(i0), ep0_ring.entries()[i0]);
-        // Status Stage TRB (IN direction = bit 16, IOC = bit 5)
-        let (i1, _) = ep0_ring.enqueue(
-            0,
-            0,
-            drivers::usb_xhci::TRB_TYPE_STATUS_STAGE,
-            (1 << 16) | (1 << 5),
-        );
-        ptr::write_volatile(ep0_ring_va.add(i1), ep0_ring.entries()[i1]);
-        fence(Ordering::SeqCst);
-        ptr::write_volatile((self.db_va + (slot_id as u64) * 4) as *mut u32, 1u32);
+            // Send USB SET_CONFIGURATION(hid_spec.config_val) over EP0.
+            let set_cfg_pkt = u64::from_le_bytes([
+                0x00,
+                0x09,
+                hid_spec.config_val,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+            ]);
+            let (i0, _) = ep0_ring.enqueue(
+                set_cfg_pkt,
+                8,
+                drivers::usb_xhci::TRB_TYPE_SETUP_STAGE,
+                1 << 6, // IDT = Immediate Data
+            );
+            ptr::write_volatile(ep0_ring_va.add(i0), ep0_ring.entries()[i0]);
+            let (i1, _) = ep0_ring.enqueue(
+                0,
+                0,
+                drivers::usb_xhci::TRB_TYPE_STATUS_STAGE,
+                (1 << 16) | (1 << 5),
+            );
+            ptr::write_volatile(ep0_ring_va.add(i1), ep0_ring.entries()[i1]);
+            fence(Ordering::SeqCst);
+            ptr::write_volatile((self.db_va + (slot_id as u64) * 4) as *mut u32, 1u32);
+            if self.wait_ep0_transfer(slot_id) != Some(1) {
+                break 'setup;
+            }
 
-        if self.wait_ep0_transfer(slot_id) != Some(1) {
-            return false;
+            // USB HID 1.11 §7.2.6: explicitly select Boot Protocol (`wValue = 0`) on
+            // `hid_spec.iface_num` before arming the boot keyboard/mouse decoder.
+            let set_boot_proto_pkt =
+                u64::from_le_bytes([0x21, 0x0B, 0x00, 0x00, hid_spec.iface_num, 0x00, 0x00, 0x00]);
+            let (p0, _) = ep0_ring.enqueue(
+                set_boot_proto_pkt,
+                8,
+                drivers::usb_xhci::TRB_TYPE_SETUP_STAGE,
+                1 << 6,
+            );
+            ptr::write_volatile(ep0_ring_va.add(p0), ep0_ring.entries()[p0]);
+            let (p1, _) = ep0_ring.enqueue(
+                0,
+                0,
+                drivers::usb_xhci::TRB_TYPE_STATUS_STAGE,
+                (1 << 16) | (1 << 5),
+            );
+            ptr::write_volatile(ep0_ring_va.add(p1), ep0_ring.entries()[p1]);
+            fence(Ordering::SeqCst);
+            ptr::write_volatile((self.db_va + (slot_id as u64) * 4) as *mut u32, 1u32);
+            if self.wait_ep0_transfer(slot_id) != Some(1) {
+                break 'setup;
+            }
+
+            // Build Input Context for Configure Endpoint using the descriptor-declared DCI/MPS/interval.
+            let dci = hid_spec.dci;
+            let mps = hid_spec.max_packet_size as u32;
+            let xhci_interval = usb_interval_to_xhci(port_speed, hid_spec.b_interval);
+            ptr::write_bytes(in_ctx_va, 0, 4096);
+            ptr::write_volatile(icc.add(1), 1u32 | (1u32 << dci));
+            ptr::write_volatile(
+                slot_ctx.add(0),
+                ((dci as u32) << 27) | ((port_speed & 0xF) << 20),
+            );
+            ptr::write_volatile(slot_ctx.add(1), (port_1based as u32) << 16);
+
+            let ep_ctx = in_ctx_va.add(ctx_size * (1 + dci as usize)) as *mut u32;
+            ptr::write_volatile(ep_ctx.add(0), xhci_interval << 16);
+            ptr::write_volatile(ep_ctx.add(1), (3u32 << 1) | (7u32 << 3) | (mps << 16));
+            ptr::write_volatile(ep_ctx.add(2), (ep1_ring_phys as u32) | 1u32);
+            ptr::write_volatile(ep_ctx.add(3), (ep1_ring_phys >> 32) as u32);
+            ptr::write_volatile(ep_ctx.add(4), mps | (mps << 16));
+
+            fence(Ordering::SeqCst);
+            self.enqueue_cmd_and_ring(
+                in_ctx_phys,
+                0,
+                drivers::usb_xhci::TRB_TYPE_CONFIGURE_EP_CMD,
+                (slot_id as u32) << 24,
+            );
+            if !matches!(self.wait_cmd_completion(), Some((1, _))) {
+                break 'setup;
+            }
+
+            if self.hid_endpoints.try_reserve(1).is_err() {
+                break 'setup;
+            }
+            let mut hid_ep = XhciHidEndpoint {
+                slot_id,
+                port_1based,
+                dci,
+                iface_protocol: hid_spec.iface_protocol,
+                ring: ep1_ring,
+                ring_va: ep1_ring_va_u8 as *mut drivers::usb_xhci::XhciTrb,
+                report_phys: ep1_ring_phys + 2048,
+                report_va: ep1_ring_va_u8.add(2048),
+                report_len: mps,
+            };
+            hid_ep.arm_interrupt_in(self.db_va);
+            self.hid_endpoints.push(hid_ep);
+            let port_idx = (port_1based as usize).saturating_sub(1);
+            if port_idx < self.port_slots.len() {
+                self.port_slots[port_idx] = Some(XhciPortSlot {
+                    slot_id,
+                    dev_ctx_phys,
+                    ep0_ring_phys,
+                    ep1_ring_phys,
+                });
+            }
+            setup_ok = true;
         }
 
-        // USB HID 1.11 §7.2.6: explicitly select Boot Protocol (`wValue = 0`) on
-        // `hid_spec.iface_num` before arming the boot keyboard/mouse decoder so
-        // report-ID layouts are never misinterpreted as boot reports.
-        let set_boot_proto_pkt = u64::from_le_bytes([
-            0x21, // bmRequestType: Host-to-Device | Class | Interface
-            0x0B, // bRequest: SET_PROTOCOL
-            0x00, // wValue Lo: 0 = Boot Protocol
-            0x00, // wValue Hi
-            hid_spec.iface_num,
-            0x00, // wIndex Hi
-            0x00, // wLength Lo
-            0x00, // wLength Hi
-        ]);
-        let (p0, _) = ep0_ring.enqueue(
-            set_boot_proto_pkt,
-            8,
-            drivers::usb_xhci::TRB_TYPE_SETUP_STAGE,
-            1 << 6, // IDT = Immediate Data
-        );
-        ptr::write_volatile(ep0_ring_va.add(p0), ep0_ring.entries()[p0]);
-        let (p1, _) = ep0_ring.enqueue(
-            0,
-            0,
-            drivers::usb_xhci::TRB_TYPE_STATUS_STAGE,
-            (1 << 16) | (1 << 5),
-        );
-        ptr::write_volatile(ep0_ring_va.add(p1), ep0_ring.entries()[p1]);
-        fence(Ordering::SeqCst);
-        ptr::write_volatile((self.db_va + (slot_id as u64) * 4) as *mut u32, 1u32);
-
-        if self.wait_ep0_transfer(slot_id) != Some(1) {
-            return false;
+        // Input Context is only read by Address/Configure Endpoint commands; reclaim it now.
+        free_dma_page(in_ctx_phys);
+        if !setup_ok {
+            self.disable_slot_and_free(slot_id, dev_ctx_phys, ep0_ring_phys, ep1_ring_phys);
         }
-
-        // Build Input Context for Configure Endpoint using the descriptor-declared DCI/MPS/interval.
-        let dci = hid_spec.dci;
-        let mps = hid_spec.max_packet_size as u32;
-        let xhci_interval = usb_interval_to_xhci(port_speed, hid_spec.b_interval);
-        ptr::write_bytes(in_ctx_va, 0, 4096);
-        // Add Context Flags: bit 0 (Slot) | bit `dci`
-        ptr::write_volatile(icc.add(1), 1u32 | (1u32 << dci));
-        // Slot Context: Context Entries = dci, Speed, Root Hub Port
-        ptr::write_volatile(
-            slot_ctx.add(0),
-            ((dci as u32) << 27) | ((port_speed & 0xF) << 20),
-        );
-        ptr::write_volatile(slot_ctx.add(1), (port_1based as u32) << 16);
-
-        // Endpoint Context lives at Input Context index (1 + DCI).
-        let ep_ctx = in_ctx_va.add(ctx_size * (1 + dci as usize)) as *mut u32;
-        // DW0: Interval (bits 23:16)
-        ptr::write_volatile(ep_ctx.add(0), xhci_interval << 16);
-        // DW1: CErr=3 (bits 2:1), EP Type=7 Interrupt IN (bits 5:3), Max Packet Size (bits 31:16)
-        ptr::write_volatile(ep_ctx.add(1), (3u32 << 1) | (7u32 << 3) | (mps << 16));
-        // DW2..3: TR Dequeue Pointer | DCS=1
-        ptr::write_volatile(ep_ctx.add(2), (ep1_ring_phys as u32) | 1u32);
-        ptr::write_volatile(ep_ctx.add(3), (ep1_ring_phys >> 32) as u32);
-        // DW4: Average TRB Length (bits 15:0) | Max ESIT Payload Lo (bits 31:16)
-        ptr::write_volatile(ep_ctx.add(4), mps | (mps << 16));
-
-        fence(Ordering::SeqCst);
-        self.enqueue_cmd_and_ring(
-            in_ctx_phys,
-            0,
-            drivers::usb_xhci::TRB_TYPE_CONFIGURE_EP_CMD,
-            (slot_id as u32) << 24,
-        );
-        let Some((cc2, _)) = self.wait_cmd_completion() else {
-            return false;
-        };
-        if cc2 != 1 {
-            return false;
-        }
-
-        // Use upper half of EP ring DMA page (+2048) for the HID report DMA buffer.
-        let mut hid_ep = XhciHidEndpoint {
-            slot_id,
-            port_1based,
-            dci,
-            iface_protocol: hid_spec.iface_protocol,
-            ring: ep1_ring,
-            ring_va: ep1_ring_va_u8 as *mut drivers::usb_xhci::XhciTrb,
-            report_phys: ep1_ring_phys + 2048,
-            report_va: ep1_ring_va_u8.add(2048),
-            report_len: mps,
-        };
-        if self.hid_endpoints.try_reserve(1).is_err() {
-            return false;
-        }
-        hid_ep.arm_interrupt_in(self.db_va);
-        self.hid_endpoints.push(hid_ep);
-        true
+        setup_ok
     }
 
     /// Reset a connected root-hub port (`port_1based`), allocate an xHCI device
     /// slot, and configure its HID Interrupt-IN endpoint if it is a boot HID device.
     unsafe fn enumerate_connected_port(&mut self, port_1based: u8) -> (bool, bool) {
+        let port_bit = 1u32 << (port_1based.saturating_sub(1) as u32);
+        self.enumerating_ports |= port_bit;
         let port = (port_1based - 1) as u64;
         let portsc_ptr = (self.op_va + 0x400 + port * 0x10) as *mut u32;
         let portsc = ptr::read_volatile(portsc_ptr);
         if (portsc & 0x01) == 0 {
+            self.enumerating_ports &= !port_bit;
             return (false, false);
         }
         // Reset connected port (PR = bit 4) while preserving PP (bit 9).
@@ -1838,22 +1900,28 @@ impl XhciRuntime {
             );
         }
         if (post_portsc & 0x01) == 0 {
+            self.enumerating_ports &= !port_bit;
             return (false, false);
         }
         let speed = (post_portsc >> 10) & 0xF;
         self.enqueue_cmd_and_ring(0, 0, drivers::usb_xhci::TRB_TYPE_ENABLE_SLOT_CMD, 0);
-        if let Some((cc, slot_id)) = self.wait_cmd_completion() {
+        let result = if let Some((cc, slot_id)) = self.wait_cmd_completion() {
             if cc == 1 && slot_id > 0 && slot_id <= self.enabled_slots {
                 let configured =
                     self.setup_hid_slot(self.dcbaa_va, slot_id, port_1based, speed, self.ctx_size);
-                return (true, configured);
+                (configured, configured)
+            } else {
+                (false, false)
             }
-        }
-        (false, false)
+        } else {
+            (false, false)
+        };
+        self.enumerating_ports &= !port_bit;
+        result
     }
 
     /// Retire all active HID endpoints on disconnected root-hub `port_1based` and
-    /// release any keyboard modifiers/keys that were held on those slots.
+    /// release any keyboard modifiers/keys and mouse buttons held on those slots.
     fn retire_disconnected_port(&mut self, port_1based: u8) {
         let mut retired_slots = [0u8; 16];
         let mut retired_len = 0usize;
@@ -1872,6 +1940,7 @@ impl XhciRuntime {
         });
         for &slot_id in &retired_slots[..retired_len] {
             drivers::usb_xhci::disconnect_hid_keyboard_slot(slot_id);
+            kernel_core::evdev::disconnect_mouse_slot_irq(slot_id);
         }
     }
 
@@ -1891,18 +1960,21 @@ impl XhciRuntime {
                     if (portsc & 0x00FE_0000) != 0 {
                         ptr::write_volatile(portsc_ptr, ack);
                     }
+                    let port_bit = 1u32 << (port_1based - 1);
                     if (portsc & 0x01) == 0 {
+                        // Immediately stop polling and release held keys/buttons; also
+                        // schedule deferred Disable Slot + DMA reclamation in process context.
                         self.retire_disconnected_port(port_1based);
-                    } else if (portsc & (1 << 17)) != 0
-                        || !self
-                            .hid_endpoints
-                            .iter()
-                            .any(|e| e.port_1based == port_1based)
+                        if self.port_slots[(port_1based - 1) as usize].is_some() {
+                            XHCI_PORT_CHANGE_MASK.fetch_or(port_bit, Ordering::Release);
+                            kernel_core::request_soft_progress_from_irq();
+                        }
+                    } else if (portsc & (1 << 17)) != 0 && (self.enumerating_ports & port_bit) == 0
                     {
-                        // Schedule process-context hotplug teardown & re-enumeration for
-                        // newly connected/reconnected devices without allocating in IRQ.
-                        XHCI_PORT_CHANGE_MASK
-                            .fetch_or(1u32 << (port_1based - 1), Ordering::Release);
+                        // Schedule process-context hotplug enumeration strictly on an actual
+                        // Connect Status Change (CSC) outside active port enumeration so
+                        // port-reset completion events never loop enumeration.
+                        XHCI_PORT_CHANGE_MASK.fetch_or(port_bit, Ordering::Release);
                         kernel_core::request_soft_progress_from_irq();
                     }
                 }
@@ -1929,15 +2001,17 @@ impl XhciRuntime {
                     for (i, b) in report.iter_mut().take(transferred).enumerate() {
                         *b = ptr::read_volatile(ep.report_va.add(i));
                     }
+                    let ep_key = ((ep.slot_id as u16) << 8) | (ep.dci as u16);
                     if ep.iface_protocol == 1 {
-                        let ep_key = ((ep.slot_id as u16) << 8) | (ep.dci as u16);
                         let _ = drivers::usb_xhci::dispatch_hid_keyboard_report_for(
                             ep_key,
                             &report[..transferred],
                         );
                     } else if ep.iface_protocol == 2 {
-                        let _ =
-                            drivers::usb_xhci::dispatch_hid_mouse_report(&report[..transferred]);
+                        let _ = drivers::usb_xhci::dispatch_hid_mouse_report_for(
+                            ep_key,
+                            &report[..transferred],
+                        );
                     }
                     // Re-arm the Interrupt-IN TRB so the next HID key/mouse packet is delivered.
                     ep.arm_interrupt_in(db_va);
@@ -1958,6 +2032,10 @@ impl XhciRuntime {
             }
             if let Some(port_1based) = disconnected_port {
                 self.retire_disconnected_port(port_1based);
+                if self.port_slots[(port_1based - 1) as usize].is_some() {
+                    XHCI_PORT_CHANGE_MASK.fetch_or(1u32 << (port_1based - 1), Ordering::Release);
+                    kernel_core::request_soft_progress_from_irq();
+                }
             }
         }
     }
@@ -2107,6 +2185,8 @@ pub fn init_xhci_hw(iommu_required: bool) -> Option<XhciRuntimeSummary> {
             evt_cycle: true,
             events_drained: 0,
             hid_endpoints: Vec::new(),
+            port_slots: [None; 32],
+            enumerating_ports: 0,
         };
 
         // 5. Scan root-hub PORTSC registers (op_va + 0x400 + port * 0x10)
@@ -2172,6 +2252,16 @@ pub fn poll_xhci_hotplug_deferred() {
         }
         let port_1based = port + 1;
         rt.retire_disconnected_port(port_1based);
+        if let Some(old_slot) = rt.port_slots[port as usize].take() {
+            unsafe {
+                rt.disable_slot_and_free(
+                    old_slot.slot_id,
+                    old_slot.dev_ctx_phys,
+                    old_slot.ep0_ring_phys,
+                    old_slot.ep1_ring_phys,
+                );
+            }
+        }
         unsafe {
             let _ = rt.enumerate_connected_port(port_1based);
         }
@@ -2876,7 +2966,23 @@ impl VirtioVsockPciState {
                 let mut hdr_raw = [0u8; 44];
                 ptr::copy_nonoverlapping(self.rx_buf_va[desc_idx], hdr_raw.as_mut_ptr(), 44);
                 if let Some(hdr) = drivers::virtio_vsock::VirtioVsockHdr::decode(&hdr_raw) {
-                    let plen = (hdr.len as usize).min(rx_len - 44);
+                    let declared_len = hdr.len as usize;
+                    let avail_payload = rx_len - 44;
+                    if declared_len > avail_payload {
+                        // Truncated RX packet: never deliver a partial prefix. Forward
+                        // `(hdr, empty)` so `deliver_host_vsock_packet` detects the length
+                        // mismatch and resets the stream cleanly with ECONNRESET + RST.
+                        if out.try_reserve(1).is_err() {
+                            VSOCK_RX_POLL_PENDING.store(true, Ordering::Release);
+                            break;
+                        }
+                        self.rx_last_used_idx = self.rx_last_used_idx.wrapping_add(1);
+                        count += 1;
+                        out.push((hdr, Vec::new()));
+                        self.post_rx_slot(desc_idx);
+                        continue;
+                    }
+                    let plen = declared_len;
                     // Reserve BOTH the staging payload and output slot BEFORE advancing
                     // `rx_last_used_idx` or reposting the descriptor so transient OOM
                     // retains the completed entry for retry without losing stream bytes.

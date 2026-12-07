@@ -7919,6 +7919,19 @@ impl Process {
         Some(FdRef { _files: files, ptr })
     }
 
+    /// Return the lowest published open file descriptor `>= min_fd` for resumable
+    /// `/dev/fd` directory enumeration without allocating.
+    pub fn next_open_fd_from(&self, min_fd: i32) -> Option<i32> {
+        let start = min_fd.max(0);
+        let files = self.files.lock();
+        let next = files
+            .fd_table
+            .range(start..)
+            .find(|(&fd, _)| !files.fd_is_reserved(fd))
+            .map(|(&fd, _)| fd);
+        next
+    }
+
     /// 移除并返回指定 fd 的描述符
     ///
     /// 关闭文件描述符时使用，描述符的 Drop 会自动处理资源清理
