@@ -131,6 +131,8 @@ pub const fn hw_event_encoding(hw_config: u64) -> Option<(u8, u8, u8)> {
     match hw_config {
         0 => Some((0x3C, 0x00, 0)), // PERF_COUNT_HW_CPU_CYCLES (Unhalted Core Cycles)
         1 => Some((0xC0, 0x00, 1)), // PERF_COUNT_HW_INSTRUCTIONS (Instruction Retired)
+        2 => Some((0x2E, 0x4F, 3)), // PERF_COUNT_HW_CACHE_REFERENCES (LLC Reference)
+        3 => Some((0x2E, 0x41, 4)), // PERF_COUNT_HW_CACHE_MISSES (LLC Miss)
         4 => Some((0xC4, 0x00, 5)), // PERF_COUNT_HW_BRANCH_INSTRUCTIONS
         5 => Some((0xC5, 0x00, 6)), // PERF_COUNT_HW_BRANCH_MISSES
         _ => None,
@@ -255,6 +257,8 @@ mod tests {
     fn pmu_event_encodings_and_masks() {
         assert_eq!(hw_event_encoding(0), Some((0x3C, 0x00, 0)));
         assert_eq!(hw_event_encoding(1), Some((0xC0, 0x00, 1)));
+        assert_eq!(hw_event_encoding(2), Some((0x2E, 0x4F, 3)));
+        assert_eq!(hw_event_encoding(3), Some((0x2E, 0x41, 4)));
         assert_eq!(hw_event_encoding(4), Some((0xC4, 0x00, 5)));
         assert_eq!(hw_event_encoding(5), Some((0xC5, 0x00, 6)));
         assert_eq!(hw_event_encoding(99), None);

@@ -1064,3 +1064,158 @@ fn scrub_kdump_storage_if_captured() {
         core::sync::atomic::compiler_fence(Ordering::SeqCst);
     }
 }
+
+// ============================================================================
+// Crashkernel ELF64 `vmcore` Image Builder
+// ============================================================================
+
+/// ELF64 `PT_LOAD` physical memory segment descriptor for `vmcore` generation.
+#[derive(Debug, Clone, Copy)]
+pub struct VmcoreSegment<'a> {
+    pub paddr: u64,
+    pub vaddr: u64,
+    pub data: &'a [u8],
+}
+
+/// Crash register snapshot embedded in the `vmcore` `NT_PRSTATUS` note.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VmcoreRegs {
+    pub rip: u64,
+    pub rsp: u64,
+    pub rbp: u64,
+    pub cr2: u64,
+    pub cr3: u64,
+    pub rflags: u64,
+}
+
+fn append_elf64_note(out: &mut alloc::vec::Vec<u8>, name: &[u8], note_type: u32, desc: &[u8]) {
+    let namesz = name.len() as u32;
+    let descsz = desc.len() as u32;
+    out.extend_from_slice(&namesz.to_le_bytes());
+    out.extend_from_slice(&descsz.to_le_bytes());
+    out.extend_from_slice(&note_type.to_le_bytes());
+    out.extend_from_slice(name);
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
+    out.extend_from_slice(desc);
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
+}
+
+/// Build a standards-compliant ELF64 `ET_CORE` (`vmcore`) crash dump image containing:
+/// - `Elf64_Ehdr` (`ET_CORE`, `EM_X86_64`)
+/// - `PT_NOTE` with `CORE` (`NT_PRSTATUS`) and `VMCOREINFO` (`OSRELEASE`, `PAGESIZE`, `CRASHTIME`)
+/// - One `PT_LOAD` program header per physical memory segment
+///
+/// When `redact_kptrs` is `true`, kernel virtual addresses and register pointers are zeroed
+/// so unprivileged/restricted exports cannot leak KASLR layout.
+pub fn build_vmcore_elf64(
+    regs: VmcoreRegs,
+    crashtime_secs: u64,
+    segments: &[VmcoreSegment<'_>],
+    redact_kptrs: bool,
+) -> alloc::vec::Vec<u8> {
+    const EHDR_SIZE: usize = 64;
+    const PHDR_SIZE: usize = 56;
+    const PT_LOAD: u32 = 1;
+    const PT_NOTE: u32 = 4;
+    const PF_R: u32 = 4;
+    const PF_W: u32 = 2;
+    const PF_X: u32 = 1;
+    const NT_PRSTATUS: u32 = 1;
+    const NT_VMCOREINFO: u32 = 0;
+
+    // 1. Build PT_NOTE payload.
+    let mut notes = alloc::vec::Vec::new();
+    let eff_regs = if redact_kptrs {
+        VmcoreRegs::default()
+    } else {
+        regs
+    };
+    let mut prstatus = [0u8; 48];
+    prstatus[0..8].copy_from_slice(&eff_regs.rip.to_le_bytes());
+    prstatus[8..16].copy_from_slice(&eff_regs.rsp.to_le_bytes());
+    prstatus[16..24].copy_from_slice(&eff_regs.rbp.to_le_bytes());
+    prstatus[24..32].copy_from_slice(&eff_regs.cr2.to_le_bytes());
+    prstatus[32..40].copy_from_slice(&eff_regs.cr3.to_le_bytes());
+    prstatus[40..48].copy_from_slice(&eff_regs.rflags.to_le_bytes());
+    append_elf64_note(&mut notes, b"CORE\0", NT_PRSTATUS, &prstatus);
+
+    let vmcoreinfo = alloc::format!(
+        "OSRELEASE=nilix-0.1.0\nPAGESIZE=4096\nCRASHTIME={}\nREDACTED={}\n",
+        crashtime_secs,
+        if redact_kptrs { 1 } else { 0 }
+    );
+    append_elf64_note(
+        &mut notes,
+        b"VMCOREINFO\0",
+        NT_VMCOREINFO,
+        vmcoreinfo.as_bytes(),
+    );
+
+    // 2. Compute layout: Ehdr + (1 + segments.len()) Phdrs + notes + segment data.
+    let phnum = 1 + segments.len();
+    let notes_offset = EHDR_SIZE + phnum * PHDR_SIZE;
+    let mut cur_off = notes_offset + notes.len();
+    let mut seg_offsets = alloc::vec::Vec::with_capacity(segments.len());
+    for seg in segments {
+        seg_offsets.push(cur_off);
+        cur_off += seg.data.len();
+    }
+
+    let mut out = alloc::vec::Vec::with_capacity(cur_off);
+    // ELF64 header (64 bytes)
+    out.extend_from_slice(&[
+        0x7f, b'E', b'L', b'F', // e_ident[0..4]
+        2,    // ELFCLASS64
+        1,    // ELFDATA2LSB
+        1,    // EV_CURRENT
+        0,    // ELFOSABI_NONE
+        0, 0, 0, 0, 0, 0, 0, 0,
+    ]);
+    out.extend_from_slice(&4u16.to_le_bytes()); // e_type = ET_CORE
+    out.extend_from_slice(&62u16.to_le_bytes()); // e_machine = EM_X86_64
+    out.extend_from_slice(&1u32.to_le_bytes()); // e_version
+    out.extend_from_slice(&0u64.to_le_bytes()); // e_entry
+    out.extend_from_slice(&(EHDR_SIZE as u64).to_le_bytes()); // e_phoff
+    out.extend_from_slice(&0u64.to_le_bytes()); // e_shoff
+    out.extend_from_slice(&0u32.to_le_bytes()); // e_flags
+    out.extend_from_slice(&(EHDR_SIZE as u16).to_le_bytes()); // e_ehsize
+    out.extend_from_slice(&(PHDR_SIZE as u16).to_le_bytes()); // e_phentsize
+    out.extend_from_slice(&(phnum as u16).to_le_bytes()); // e_phnum
+    out.extend_from_slice(&0u16.to_le_bytes()); // e_shentsize
+    out.extend_from_slice(&0u16.to_le_bytes()); // e_shnum
+    out.extend_from_slice(&0u16.to_le_bytes()); // e_shstrndx
+
+    // PT_NOTE program header (56 bytes)
+    out.extend_from_slice(&PT_NOTE.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // p_flags
+    out.extend_from_slice(&(notes_offset as u64).to_le_bytes()); // p_offset
+    out.extend_from_slice(&0u64.to_le_bytes()); // p_vaddr
+    out.extend_from_slice(&0u64.to_le_bytes()); // p_paddr
+    out.extend_from_slice(&(notes.len() as u64).to_le_bytes()); // p_filesz
+    out.extend_from_slice(&0u64.to_le_bytes()); // p_memsz
+    out.extend_from_slice(&4u64.to_le_bytes()); // p_align
+
+    // PT_LOAD program headers
+    for (seg, &off) in segments.iter().zip(seg_offsets.iter()) {
+        let vaddr = if redact_kptrs { 0 } else { seg.vaddr };
+        let paddr = if redact_kptrs { 0 } else { seg.paddr };
+        out.extend_from_slice(&PT_LOAD.to_le_bytes());
+        out.extend_from_slice(&(PF_R | PF_W | PF_X).to_le_bytes());
+        out.extend_from_slice(&(off as u64).to_le_bytes());
+        out.extend_from_slice(&vaddr.to_le_bytes());
+        out.extend_from_slice(&paddr.to_le_bytes());
+        out.extend_from_slice(&(seg.data.len() as u64).to_le_bytes());
+        out.extend_from_slice(&(seg.data.len() as u64).to_le_bytes());
+        out.extend_from_slice(&4096u64.to_le_bytes());
+    }
+
+    out.extend_from_slice(&notes);
+    for seg in segments {
+        out.extend_from_slice(seg.data);
+    }
+    out
+}

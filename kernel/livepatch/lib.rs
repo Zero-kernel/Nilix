@@ -1,5 +1,18 @@
 //! Zero-OS G.2 Live Patching (no_std)
 //!
+//! # Architectural Decision: Monolithic + Signed Livepatch (No `.ko` LKMs)
+//!
+//! Nilix intentionally remains a monolithic kernel without runtime `.ko`
+//! Loadable Kernel Modules (tracking issues #228 and #70/N6):
+//! - `init_module(175)`, `finit_module(313)`, and `delete_module(176)` stay
+//!   fail-closed (`CAP_SYS_MODULE` / `EOPNOTSUPP`), preserving strict W^X,
+//!   KASLR, SMEP/SMAP, CFI/IBT, and the `R35-AUDIT-1` verification surface.
+//! - Runtime kernel extensibility is delivered exclusively through statically
+//!   verified W^X eBPF (`kernel_core::ebpf` + `mm::BPF_JIT_REGION`) and
+//!   ECDSA P-256 + SHA-256 signed livepatches (`kernel/livepatch/`).
+//! - Drivers are compiled in-tree with IOMMU DMA isolation (`kernel/mm/dma.rs`,
+//!   `kernel/iommu/`) or exposed via userspace interfaces (`FUSE`, `TUN/TAP`).
+//!
 //! This crate implements a minimal livepatch mechanism:
 //! - Patch authenticity check: **ECDSA P-256 + SHA-256** (KAT-gated verification)
 //! - Detour: overwrite first byte of a target function with **INT3 (0xCC)**

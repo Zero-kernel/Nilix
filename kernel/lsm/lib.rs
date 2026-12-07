@@ -63,8 +63,14 @@ use spin::Mutex;
 #[cfg(feature = "lsm")]
 use audit::{emit_lsm_denial, AuditLsmReason, AuditObject, AuditSubject};
 
+pub mod ima;
 pub mod policy;
 
+pub use ima::{
+    compute_evm_tag, hmac_sha256, ima_measure_and_appraise, ima_measurement_log, ima_mode,
+    ima_status, register_reference_hash, set_evm_key, set_ima_mode, EvmMetadata, ImaMeasurement,
+    ImaMode, ImaPolicy, StackedLsmPolicy, IMA_POLICY, MAX_STACKED_LSMS,
+};
 pub use policy::{
     run_secure_baseline_self_test, DenyAllPolicy, LsmError, LsmPolicy, LsmResult, PermissivePolicy,
     SecureBaselinePolicy, LSM_ATTR_CURRENT, LSM_ATTR_EXEC, LSM_ATTR_FSCREATE, LSM_ATTR_KEYCREATE,

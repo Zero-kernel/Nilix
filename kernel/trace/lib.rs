@@ -85,6 +85,7 @@ use spin::Mutex;
 
 pub mod counters;
 pub mod kdump;
+pub mod probes;
 pub mod profiler;
 pub mod ring;
 pub mod watchdog;
