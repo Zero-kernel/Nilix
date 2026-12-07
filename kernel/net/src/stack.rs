@@ -1083,6 +1083,69 @@ fn process_ipv6(
     )
 }
 
+/// Walk IPv6 extension headers starting at a Hop-by-Hop Options payload to check
+/// RFC 4443 §2.4(e) ICMPv6 error suppression rules: return `true` (suppress reply)
+/// when the invoking packet is an ICMPv6 error (`type < 128`), an ICMPv6 Redirect
+/// (`type == 137`), a non-initial fragment, or when extension headers prevent
+/// establishing the upper-layer protocol cleanly.
+fn invoking_hbh_suppresses_icmpv6_error(hbh_payload: &[u8]) -> bool {
+    if hbh_payload.len() < 8 {
+        return true;
+    }
+    let mut cur_next = hbh_payload[0];
+    let mut off = (usize::from(hbh_payload[1]) + 1) * 8;
+    for _ in 0..8 {
+        if off > hbh_payload.len() {
+            return true;
+        }
+        match cur_next {
+            // Hop-by-Hop (0), Routing (43), Destination Options (60)
+            0 | 43 | 60 => {
+                if off + 2 > hbh_payload.len() {
+                    return true;
+                }
+                let next = hbh_payload[off];
+                let hdr_len = (usize::from(hbh_payload[off + 1]) + 1) * 8;
+                cur_next = next;
+                off = off.saturating_add(hdr_len);
+            }
+            // Fragment (44): RFC 4443 §2.4(e) suppresses errors for non-initial fragments
+            44 => {
+                if off + 8 > hbh_payload.len() {
+                    return true;
+                }
+                let frag_off =
+                    u16::from_be_bytes([hbh_payload[off + 2], hbh_payload[off + 3]]) >> 3;
+                if frag_off != 0 {
+                    return true;
+                }
+                cur_next = hbh_payload[off];
+                off = off.saturating_add(8);
+            }
+            // Authentication Header (51)
+            51 => {
+                if off + 2 > hbh_payload.len() {
+                    return true;
+                }
+                let next = hbh_payload[off];
+                let hdr_len = (usize::from(hbh_payload[off + 1]) + 2) * 4;
+                cur_next = next;
+                off = off.saturating_add(hdr_len);
+            }
+            IPV6_NEXT_ICMPV6 => {
+                return hbh_payload
+                    .get(off)
+                    .is_none_or(|&icmp_type| icmp_type < 128 || icmp_type == 137);
+            }
+            // Confirmed non-ICMPv6 upper layers (TCP=6, UDP=17, No Next Header=59)
+            6 | 17 | 59 => return false,
+            // Unknown extension/upper header: fail closed (suppress error reply)
+            _ => return true,
+        }
+    }
+    true
+}
+
 /// Process an incoming wire IPv6 packet arriving on `ingress_ifindex`.
 fn process_ipv6_on_if(
     packet: &[u8],
@@ -1133,16 +1196,11 @@ fn process_ipv6_on_if(
                 send_on_multicast,
             }) => {
                 stats.inc_rx_errors();
-                // RFC 4443 §2.4(e): never send an ICMPv6 error message in response to
-                // an ICMPv6 error message (type < 128) or an ICMPv6 Redirect (type 137),
-                // even for Hop-by-Hop unrecognized option action `10`.
+                // RFC 4443 §2.4(e): walk any remaining IPv6 extension headers and
+                // suppress ICMPv6 error replies for ICMPv6 errors (type < 128),
+                // Redirects (type 137), non-initial fragments, or unestablished types.
                 let invoking_is_icmpv6_error_or_redirect =
-                    payload.len() >= 8 && payload[0] == IPV6_NEXT_ICMPV6 && {
-                        let ext_len = (usize::from(payload[1]) + 1) * 8;
-                        payload
-                            .get(ext_len)
-                            .is_none_or(|&icmp_type| icmp_type < 128 || icmp_type == 137)
-                    };
+                    invoking_hbh_suppresses_icmpv6_error(payload);
                 if !invoking_is_icmpv6_error_or_redirect
                     && (send_on_multicast || !ip6_hdr.dst.is_multicast())
                     && !ip6_hdr.src.is_unspecified()
@@ -1450,24 +1508,25 @@ fn process_ipv6_on_if(
                             if scheduled_any {
                                 return ProcessResult::Handled;
                             }
-                            stats.inc_rate_limited();
-                            return ProcessResult::Dropped(DropReason::RateLimited);
-                        }
-                        let delay_ms = rand_delay(group.to_u128() as u64);
-                        if crate::mld::schedule_mld_query_reply(
+                            // Table/admission pressure: fall through to bounded immediate reply
+                            // rather than silently dropping valid memberships.
+                        } else if crate::mld::schedule_mld_query_reply(
                             net_ns_id.0,
                             ingress_ifindex,
                             group,
-                            now_ms.saturating_add(delay_ms),
+                            now_ms.saturating_add(rand_delay(group.to_u128() as u64)),
                             use_v2_report,
                             query_sources.as_slice(),
                         ) {
                             return ProcessResult::Handled;
                         }
-                        stats.inc_rate_limited();
-                        return ProcessResult::Dropped(DropReason::RateLimited);
                     }
-                    if !crate::mld::allow_mld_query_reply(net_ns_id.0, ingress_ifindex, now_ms) {
+                    if !crate::mld::allow_mld_query_reply(
+                        net_ns_id.0,
+                        ingress_ifindex,
+                        group,
+                        now_ms,
+                    ) {
                         stats.inc_rate_limited();
                         return ProcessResult::Dropped(DropReason::RateLimited);
                     }
@@ -1598,9 +1657,11 @@ fn process_ipv6_on_if(
                     }
                 }
                 crate::mld::ICMPV6_TYPE_MLD_V1_REPORT => {
-                    // RFC 2710 §5: hearing a valid MLDv1 Report on the same link cancels
-                    // any pending MLDv1 delayed report for that group on this interface.
-                    if ip6_hdr.hop_limit == 1 && has_mld_router_alert {
+                    // RFC 2710 §3 & §6: only a valid link-local MLDv1 Report (Hop Limit 1,
+                    // Router Alert, link-local source, valid checksum, group == dst) is
+                    // accepted by routers and may suppress our pending local group timer.
+                    if ip6_hdr.hop_limit == 1 && has_mld_router_alert && ip6_hdr.src.is_link_local()
+                    {
                         if let Ok(crate::mld::MldMessage::V1Report { group }) =
                             crate::mld::parse_mld(ip6_hdr.src, ip6_hdr.dst, upper_payload)
                         {
@@ -8226,8 +8287,15 @@ pub fn transmit_mld_report(net_ns_id: u64, ifindex: u32, group: Ipv6Addr, is_lea
         return;
     }
     let now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(0);
-    emit_single_mld_state_change(net_ns_id, ifindex, group, is_leave, now_ms);
-    crate::mld::schedule_mld_state_change_retransmit(net_ns_id, ifindex, group, is_leave, now_ms);
+    // Atomically verify this state-change announcement has not been superseded
+    // by a newer join/leave transition and arm its RFC 3810 §6.1 retransmission
+    // under the membership lock before transmitting.
+    if !crate::mld::begin_mld_state_change_announce(net_ns_id, ifindex, group, is_leave, now_ms) {
+        return;
+    }
+    if crate::mld::mld_state_change_still_current(net_ns_id, ifindex, group, is_leave) {
+        emit_single_mld_state_change(net_ns_id, ifindex, group, is_leave, now_ms);
+    }
 }
 
 /// Compatibility wrapper forwarding to [`transmit_mld_report`] on `eth0`.

@@ -11458,6 +11458,66 @@ impl SocketTable {
         }
     }
 
+    /// Build a SYN-ACK retransmission for a duplicate incoming SYN.
+    ///
+    /// When `strip_tfo` is `true` (RFC 7413 §4.2: the client retried with a plain
+    /// SYN without option 34 because a middlebox dropped the cookie-bearing
+    /// SYN-ACK), rebuild the SYN-ACK without `TcpOptionKind::FastOpen` while
+    /// preserving the original sequence number, acknowledgment number, window,
+    /// and all other negotiated options.
+    fn build_syn_ack_retry(
+        cached_syn_ack: &[u8],
+        dst_ip: Ipv4Addr,
+        src_ip: Ipv4Addr,
+        strip_tfo: bool,
+    ) -> Option<WirePacket> {
+        if !strip_tfo {
+            return Self::try_clone_wire_segment(cached_syn_ack);
+        }
+        let Ok(hdr) = crate::tcp::parse_tcp_header(cached_syn_ack) else {
+            return Self::try_clone_wire_segment(cached_syn_ack);
+        };
+        let parsed_opts = crate::tcp::parse_tcp_options(cached_syn_ack, &hdr);
+        if parsed_opts.fastopen.is_none() {
+            return Self::try_clone_wire_segment(cached_syn_ack);
+        }
+        let mut opts = [const { TcpOptionKind::Nop }; 6];
+        let mut opt_count = 0usize;
+        if let Some(mss) = parsed_opts.raw_mss.or(parsed_opts.mss) {
+            opts[opt_count] = TcpOptionKind::Mss(mss);
+            opt_count += 1;
+        }
+        if let Some(wscale) = parsed_opts.window_scale {
+            opts[opt_count] = TcpOptionKind::WindowScale(wscale);
+            opt_count += 1;
+        }
+        if parsed_opts.sack_permitted {
+            opts[opt_count] = TcpOptionKind::SackPermitted;
+            opt_count += 1;
+        }
+        if let Some((ts_val, ts_ecr)) = parsed_opts.timestamps {
+            opts[opt_count] = TcpOptionKind::Nop;
+            opt_count += 1;
+            opts[opt_count] = TcpOptionKind::Nop;
+            opt_count += 1;
+            opts[opt_count] = TcpOptionKind::Timestamps { ts_val, ts_ecr };
+            opt_count += 1;
+        }
+        try_build_tcp_segment_with_options(
+            dst_ip,
+            src_ip,
+            hdr.src_port,
+            hdr.dst_port,
+            hdr.seq_num,
+            hdr.ack_num,
+            hdr.flags,
+            hdr.window,
+            &opts[..opt_count],
+            &[],
+        )
+        .ok()
+    }
+
     fn bind_tcp_reply(&self, sock: &SocketArc, operation_token: u64) -> TcpReplyBinding {
         TcpReplyBinding {
             sock: sock.clone(),
@@ -14915,7 +14975,12 @@ impl SocketTable {
                         if let Some(listen_state) = listen_guard.as_ref() {
                             if let Some(pending) = listen_state.get_syn(&syn_key) {
                                 drop(guard);
-                                return Self::try_clone_wire_segment(pending.syn_ack.as_slice());
+                                return Self::build_syn_ack_retry(
+                                    pending.syn_ack.as_slice(),
+                                    dst_ip,
+                                    src_ip,
+                                    options.fastopen.is_none(),
+                                );
                             }
                         }
                     }
@@ -15230,7 +15295,12 @@ impl SocketTable {
         if is_syn && !is_ack {
             let retry = {
                 let pending = listen_state.get_syn(&syn_key)?;
-                Self::try_clone_wire_segment(pending.syn_ack.as_slice())?
+                Self::build_syn_ack_retry(
+                    pending.syn_ack.as_slice(),
+                    dst_ip,
+                    src_ip,
+                    options.fastopen.is_none(),
+                )?
             };
             let token = next_nonzero_generation(&NEXT_TCP_EGRESS_TOKEN).ok()?;
             let mut child_guard = sock.tcp.lock();
@@ -15257,22 +15327,76 @@ impl SocketTable {
             return None;
         }
 
-        // Validate ACK acknowledges our SYN (ISS + 1); for an early-accepted TFO
-        // child with early server response bytes already in flight, any cumulative
-        // ACK in `[iss + 1, snd_nxt]` is valid (RFC 7413 §4.2).
+        // RFC 7323 §5.2 PAWS & §4.3 TS.Recent / §4.1 RTTM on completing 3rd ACK.
+        let now_ms = self.time_wait_now();
+        // Validate receive sequence BEFORE ACK for early-accepted TFO children
+        // (RFC 9293 §3.10.7.4): an old duplicate segment from a prior connection
+        // or reordered data/FIN must never close/reset an already-accepted socket;
+        // acknowledge `rcv_nxt` so the peer can retransmit cleanly.
+        let recv_wnd = child.control.rcv_wnd.max(1);
+        let in_window = seq_in_window(header.seq_num, child.control.rcv_nxt, recv_wnd);
         let ack_valid = if child.control.tfo_accepted_early {
             seq_ge(header.ack_num, child.control.iss.wrapping_add(1))
                 && seq_le(header.ack_num, child.control.snd_nxt)
         } else {
             header.ack_num == child.control.snd_nxt
         };
-        let recv_wnd = child.control.rcv_wnd.max(1);
         let sequence_valid = if payload.is_empty() && header.flags & TCP_FLAG_FIN == 0 {
-            seq_in_window(header.seq_num, child.control.rcv_nxt, recv_wnd)
+            in_window
         } else {
             header.seq_num == child.control.rcv_nxt
         };
-        if !ack_valid || !sequence_valid {
+        if child.control.tfo_accepted_early {
+            if !in_window {
+                let adv_wnd = Self::current_adv_window(&child.control);
+                let ack_seq = child.control.snd_nxt;
+                let rcv_nxt = child.control.rcv_nxt;
+                return Self::try_build_tcb_segment(
+                    &mut child.control,
+                    dst_ip,
+                    src_ip,
+                    header.dst_port,
+                    header.src_port,
+                    ack_seq,
+                    rcv_nxt,
+                    TCP_FLAG_ACK,
+                    adv_wnd,
+                    &[],
+                    now_ms,
+                )
+                .ok();
+            }
+            if !ack_valid {
+                child.control.state = TcpState::Closed;
+                child.control.pending_reply_token = None;
+                let retired = listen_state.take_syn(&syn_key, self);
+                drop(child_guard);
+                drop(listen_guard);
+                drop(retired);
+                sock.mark_closed();
+                self.cleanup_tcp_connection(sock);
+                return self.build_tcp_rst(dst_ip, src_ip, header, payload);
+            }
+            if !sequence_valid {
+                let adv_wnd = Self::current_adv_window(&child.control);
+                let ack_seq = child.control.snd_nxt;
+                let rcv_nxt = child.control.rcv_nxt;
+                return Self::try_build_tcb_segment(
+                    &mut child.control,
+                    dst_ip,
+                    src_ip,
+                    header.dst_port,
+                    header.src_port,
+                    ack_seq,
+                    rcv_nxt,
+                    TCP_FLAG_ACK,
+                    adv_wnd,
+                    &[],
+                    now_ms,
+                )
+                .ok();
+            }
+        } else if !ack_valid || !sequence_valid {
             child.control.state = TcpState::Closed;
             child.control.pending_reply_token = None;
             let retired = listen_state.take_syn(&syn_key, self);
@@ -15284,8 +15408,6 @@ impl SocketTable {
             return self.build_tcp_rst(dst_ip, src_ip, header, payload);
         }
 
-        // RFC 7323 §5.2 PAWS & §4.3 TS.Recent / §4.1 RTTM on completing 3rd ACK.
-        let now_ms = self.time_wait_now();
         if child.control.timestamps_enabled() {
             let Some((seg_ts_val, seg_ts_ecr)) = options.timestamps else {
                 return None;
@@ -15304,22 +15426,22 @@ impl SocketTable {
             return None;
         }
 
-        if self
-            .try_charge_ns_recv_gate(sock.net_ns_id, &child.control, payload.len())
-            .is_err()
-        {
-            if !already_accepted {
-                listen_state.cancel_accept_slot();
+        let reserved_recv = match self.try_reserve_ns_recv_staged(sock.net_ns_id, payload.len()) {
+            Ok(reserved) => reserved,
+            Err(_) => {
+                if !already_accepted {
+                    listen_state.cancel_accept_slot();
+                }
+                return None;
             }
-            return None;
-        }
+        };
         if child
             .control
             .recv_buffer
             .ensure_capacity_for(payload.len())
             .is_err()
         {
-            self.reconcile_ns_recv(sock.net_ns_id, &mut child.control);
+            self.uncharge_ns_recv_residual(sock.net_ns_id, reserved_recv);
             if !already_accepted {
                 listen_state.cancel_accept_slot();
             }
@@ -15366,7 +15488,7 @@ impl SocketTable {
                     Some(packet)
                 }
                 Err(_) => {
-                    self.reconcile_ns_recv(sock.net_ns_id, &mut child.control);
+                    self.uncharge_ns_recv_residual(sock.net_ns_id, reserved_recv);
                     if !already_accepted {
                         listen_state.cancel_accept_slot();
                     }
@@ -15382,11 +15504,7 @@ impl SocketTable {
                 .try_extend_from_slice(payload)
                 .is_err()
             {
-                // The capacity reservation above is a proof obligation, not a
-                // reason to trust an infallible API.  If the allocator or a
-                // future buffer implementation disagrees, roll back the
-                // namespace charge and the accept reservation and fail closed.
-                self.reconcile_ns_recv(sock.net_ns_id, &mut child.control);
+                self.uncharge_ns_recv_residual(sock.net_ns_id, reserved_recv);
                 if !already_accepted {
                     listen_state.cancel_accept_slot();
                 }
@@ -15398,7 +15516,10 @@ impl SocketTable {
                 self.cleanup_tcp_connection(sock);
                 return None;
             }
-            self.reconcile_ns_recv(sock.net_ns_id, &mut child.control);
+            child.control.ns_charged_recv_bytes = child
+                .control
+                .ns_charged_recv_bytes
+                .saturating_add(reserved_recv);
         }
         self.handle_ack_reconciled(
             sock,
@@ -15518,7 +15639,12 @@ impl SocketTable {
                     && child.control.tfo_detached_from_listener
                 {
                     if let Some(ref detached) = child.detached_tfo_syn {
-                        let pkt = Self::try_clone_wire_segment(detached.syn_ack.as_slice())?;
+                        let pkt = Self::build_syn_ack_retry(
+                            detached.syn_ack.as_slice(),
+                            dst_ip,
+                            src_ip,
+                            options.fastopen.is_none(),
+                        )?;
                         let token = next_nonzero_generation(&NEXT_TCP_EGRESS_TOKEN).ok()?;
                         child.control.pending_reply_token = Some(token);
                         *reply_binding = Some(self.bind_tcp_reply(sock, token));
@@ -15547,6 +15673,31 @@ impl SocketTable {
         {
             return None;
         }
+        let now_ms = self.time_wait_now();
+        let recv_wnd = child.control.rcv_wnd.max(1);
+        let in_window = seq_in_window(header.seq_num, child.control.rcv_nxt, recv_wnd);
+        // RFC 9293 §3.10.7.4: validate receive sequence BEFORE ACK so a delayed
+        // segment from a prior connection on the same 4-tuple cannot close an
+        // already-accepted Fast Open child; reply with a duplicate ACK instead.
+        if !in_window {
+            let adv_wnd = Self::current_adv_window(&child.control);
+            let ack_seq = child.control.snd_nxt;
+            let rcv_nxt = child.control.rcv_nxt;
+            return Self::try_build_tcb_segment(
+                &mut child.control,
+                dst_ip,
+                src_ip,
+                header.dst_port,
+                header.src_port,
+                ack_seq,
+                rcv_nxt,
+                TCP_FLAG_ACK,
+                adv_wnd,
+                &[],
+                now_ms,
+            )
+            .ok();
+        }
         let ack_valid = seq_ge(header.ack_num, child.control.iss.wrapping_add(1))
             && seq_le(header.ack_num, child.control.snd_nxt);
         if !ack_valid {
@@ -15557,10 +15708,8 @@ impl SocketTable {
             self.cleanup_tcp_connection(sock);
             return self.build_tcp_rst(dst_ip, src_ip, header, payload);
         }
-        let now_ms = self.time_wait_now();
-        let recv_wnd = child.control.rcv_wnd.max(1);
         let sequence_valid = if payload.is_empty() && header.flags & TCP_FLAG_FIN == 0 {
-            seq_in_window(header.seq_num, child.control.rcv_nxt, recv_wnd)
+            true
         } else {
             header.seq_num == child.control.rcv_nxt
         };
