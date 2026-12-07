@@ -2948,6 +2948,16 @@ impl SocketState {
                 // (3) Connection TCB (single `tcp` lock).
                 let tg = self.tcp.lock();
                 match tg.as_ref() {
+                    // Deferred `TCP_FASTOPEN_CONNECT` peer waiting for the first
+                    // write/send to transmit SYN+DATA: advertise writable readiness
+                    // without error/hangup so epoll/poll clients can issue the write.
+                    None if self.has_deferred_tfo_connect() => SockPollReadiness {
+                        readable: false,
+                        writable: true,
+                        hup: false,
+                        err: false,
+                        rdhup: false,
+                    },
                     // Not-yet-connected or post-RST stream: report all-ready so a
                     // read/write/recv/send fails fast (never blocks). Documented
                     // approximation of Linux tcp_poll on TCP_CLOSE.
@@ -17576,19 +17586,29 @@ impl SocketTable {
                 return Err(SocketError::PermissionDenied);
             }
         }
+        let meta = sock.meta_snapshot();
+        let explicit_loopback_bind = meta
+            .local_ip6
+            .map(crate::ipv6::Ipv6Addr)
+            .is_some_and(|a| a.is_loopback());
         let out_ifindex = if is_multicast {
-            let opt_if = sock.ipv6_multicast_if();
-            if opt_if != 0 {
-                opt_if
+            if explicit_loopback_bind {
+                // RFC 4291 §2.5.3: a socket explicitly bound to `::1` must never
+                // transmit an Ethernet frame with `::1` as its source address.
+                crate::route::IFINDEX_LO
             } else {
-                resolve_default_ipv6_mcast_if(sock.net_ns_id.0)
+                let opt_if = sock.ipv6_multicast_if();
+                if opt_if != 0 {
+                    opt_if
+                } else {
+                    resolve_default_ipv6_mcast_if(sock.net_ns_id.0)
+                }
             }
         } else {
             crate::route::IFINDEX_LO
         };
 
         let (src_ip6, src_port) = {
-            let meta = sock.meta_snapshot();
             let fallback_src = if is_multicast && out_ifindex != crate::route::IFINDEX_LO {
                 crate::stack::resolve_ipv6_link_local_for_if(sock.net_ns_id.0, out_ifindex)
                     .unwrap_or(crate::ipv6::Ipv6Addr::LOOPBACK)
@@ -17627,8 +17647,17 @@ impl SocketTable {
             sock.ipv6_unicast_hops()
         };
         let tclass = sock.ipv6_tclass();
+        // RFC 4291 §2.7 / Linux ip6_output: interface-local multicast (`ff01::/16`),
+        // `IPV6_MULTICAST_HOPS == 0`, and explicit `::1`-bound senders stay on the
+        // sending node and never emit onto an external wire link.
+        let mcast_scope = dst_ip6.0[1] & 0x0f;
+        let send_on_wire = is_multicast
+            && out_ifindex != crate::route::IFINDEX_LO
+            && !explicit_loopback_bind
+            && mcast_scope > 1
+            && hop_limit > 0;
 
-        if is_multicast && out_ifindex != crate::route::IFINDEX_LO {
+        if send_on_wire {
             // RFC 3493 §5.2: Transmit IPv6 multicast on the selected outgoing interface
             // first, failing closed if the selected link cannot transmit, and then
             // deliver an additional local copy iff `IPV6_MULTICAST_LOOP` is enabled.
@@ -17693,14 +17722,12 @@ impl SocketTable {
         ctx.cap = Some(cap_id);
         hook_net_connect(current, &ctx).map_err(|_| SocketError::PermissionDenied)?;
         if sock.local_port().is_none() {
-            let _ = self.bind_udp_v6(
-                sock,
-                current,
-                cap_id,
-                crate::ipv6::Ipv6Addr::LOOPBACK,
-                None,
-                false,
-            )?;
+            let bind_ip6 = if dst_ip6.is_multicast() {
+                crate::ipv6::Ipv6Addr::UNSPECIFIED
+            } else {
+                crate::ipv6::Ipv6Addr::LOOPBACK
+            };
+            let _ = self.bind_udp_v6(sock, current, cap_id, bind_ip6, None, false)?;
         }
         sock.set_remote_v6(dst_ip6, dst_port);
         Ok(())
@@ -22084,6 +22111,12 @@ mod tests {
         assert_eq!(
             table.try_defer_fastopen_connect(&defer_sock, srv_ip, srv_port),
             Ok(true)
+        );
+        let defer_ready = defer_sock.poll_readiness();
+        assert!(
+            defer_ready.writable && !defer_ready.readable && !defer_ready.err && !defer_ready.hup,
+            "deferred TCP_FASTOPEN_CONNECT socket must report writable without err/hup: {:?}",
+            defer_ready
         );
         assert_eq!(
             table.try_defer_fastopen_connect(&defer_sock, Ipv4Addr::new(127, 0, 0, 9), 9999),

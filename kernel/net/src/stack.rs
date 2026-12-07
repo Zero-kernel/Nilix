@@ -680,7 +680,15 @@ pub fn process_frame(
                 )
             }
         }
-        ETHERTYPE_IPV6 => process_ipv6(eth_payload, &eth_hdr, our_mac, stats, net_ns_id, now_ms),
+        ETHERTYPE_IPV6 => process_ipv6_on_if(
+            eth_payload,
+            &eth_hdr,
+            our_mac,
+            stats,
+            net_ns_id,
+            rx_ifindex,
+            now_ms,
+        ),
         ETHERTYPE_ARP => {
             // Do not process VLAN-tagged ARP against untagged eth0 ARP cache or emit untagged ARP replies.
             if vlan_tag.is_some() {
@@ -1055,6 +1063,7 @@ fn egress_firewall_allows_prepared(
 }
 
 /// Process an incoming wire IPv6 packet on `eth0` (RFC 8200 / ICMPv6 / NDP / MLD / UDP / TCP).
+#[cfg(test)]
 fn process_ipv6(
     packet: &[u8],
     eth_hdr: &EthHeader,
@@ -5243,7 +5252,7 @@ where
     F: FnMut(&[u8], crate::TxOffload) -> Result<(), TxError>,
 {
     if let Some(mss) = gso_mss {
-        if caps.tso
+        if caps.tso4
             && caps.tx_checksum
             && frame.len() >= ETH_HEADER_SIZE + IPV4_HEADER_MIN_LEN + TCP_HEADER_MIN_LEN
         {
@@ -5388,7 +5397,7 @@ fn transmit_eth0_with_offload(
     let caps = dev.capabilities();
     // Single-buffer fast path: reuse `buf` in place without an extra DMA allocation
     // for non-GSO frames and for hardware-TSO4 frames.
-    if gso_mss.is_none() || (caps.tso && caps.tx_checksum) {
+    if gso_mss.is_none() || (caps.tso4 && caps.tx_checksum) {
         let mut selected_offload = crate::TxOffload::None;
         dispatch_eth0_tx_offload(caps, buf.data_mut(), proto, gso_mss, |_bytes, offload| {
             selected_offload = offload;
@@ -5541,8 +5550,13 @@ fn build_frame_and_transmit_with_gso(
     let cfg_pre = tx_net_config(net_ns_id)?;
 
     // Self-addressed traffic (`dst_ip == cfg_pre.our_ip`) also routes via
-    // this namespace's loopback interface (`NextHop::Local`).
+    // this namespace's loopback interface (`NextHop::Local`). Never hand a
+    // checksum-zeroed coalesced GSO super-segment to loopback; fall back to
+    // individual checksummed MSS segments instead.
     if next_hop(dst_ip, &cfg_pre) == NextHop::Local {
+        if gso_mss.is_some() {
+            return Err(TxError::InvalidBuffer);
+        }
         let effective_src = src_ip_hint
             .filter(|ip| !ip.is_unspecified() && ip.is_valid_loopback_source())
             .unwrap_or(cfg_pre.our_ip);
@@ -5640,6 +5654,14 @@ fn build_frame_and_transmit_with_gso(
     let dst_mac = match resolve_dst_mac_inner(dst_ip, &cfg, net_ns_id)? {
         ResolvedDst::Mac(mac) => mac,
         ResolvedDst::OnLinkMiss => {
+            if gso_mss.is_some() {
+                // Never park a checksum-zeroed coalesced GSO super-segment across
+                // ARP resolution because `transmit_prepared_reply` transmits parked
+                // frames without GSO/checksum offload metadata. Returning
+                // `InvalidBuffer` lets `transmit_tcp_batch_opts` fall back to
+                // parking the original checksummed MSS segments individually.
+                return Err(TxError::InvalidBuffer);
+            }
             return park_on_link_miss(
                 proto,
                 dst_ip,
@@ -7193,7 +7215,13 @@ pub fn transmit_ipv6_multicast_udp(
     traffic_class: u8,
     udp_pkt: &[u8],
 ) -> Result<(), TxError> {
-    if !dst_ip6.is_multicast() || udp_pkt.is_empty() || udp_pkt.len() > u16::MAX as usize {
+    if !dst_ip6.is_multicast()
+        || (dst_ip6.0[1] & 0x0f) <= 1
+        || hop_limit == 0
+        || src_ip6.is_loopback()
+        || udp_pkt.is_empty()
+        || udp_pkt.len() > u16::MAX as usize
+    {
         return Err(TxError::InvalidBuffer);
     }
     let (src_mac, _) = resolve_ipv6_link_identity(net_ns_id, ifindex).ok_or(TxError::LinkDown)?;
@@ -7203,7 +7231,7 @@ pub fn transmit_ipv6_multicast_udp(
         dst_ip6,
         IPV6_NEXT_UDP,
         udp_pkt.len() as u16,
-        hop_limit.max(1),
+        hop_limit,
         traffic_class,
         0,
     );
@@ -10149,6 +10177,7 @@ mod tests {
         let mut hw_caps = crate::DeviceCaps::default();
         hw_caps.tx_checksum = true;
         hw_caps.tso = true;
+        hw_caps.tso4 = true;
         let mut f1 = make_super_frame();
         let mut hw_entries: alloc::vec::Vec<(usize, crate::TxOffload)> = alloc::vec::Vec::new();
         dispatch_eth0_tx_offload(hw_caps, &mut f1, Ipv4Proto::Tcp, Some(100), |bytes, off| {
@@ -10198,6 +10227,80 @@ mod tests {
             assert_eq!(len, 154);
             assert_eq!(offload, crate::TxOffload::None);
         }
+
+        // 2b. Device with CSUM + TSO6 only (no TSO4) must NOT select TxOffload::Tso4 for IPv4;
+        //     it must software-split into 3 MSS frames with TxOffload::Csum.
+        let mut tso6_only_caps = crate::DeviceCaps::default();
+        tso6_only_caps.tx_checksum = true;
+        tso6_only_caps.tso = true;
+        tso6_only_caps.tso6 = true;
+        let mut f2b = make_super_frame();
+        let mut tso6_entries: alloc::vec::Vec<(usize, crate::TxOffload)> = alloc::vec::Vec::new();
+        dispatch_eth0_tx_offload(
+            tso6_only_caps,
+            &mut f2b,
+            Ipv4Proto::Tcp,
+            Some(100),
+            |bytes, off| {
+                tso6_entries.push((bytes.len(), off));
+                Ok(())
+            },
+        )
+        .expect("tso6-only falls back to sw GSO + CSUM");
+        assert_eq!(tso6_entries.len(), 3);
+        for &(len, offload) in &tso6_entries {
+            assert_eq!(len, 154);
+            assert_eq!(
+                offload,
+                crate::TxOffload::Csum {
+                    csum_start: 34,
+                    csum_offset: 16,
+                }
+            );
+        }
+
+        // 2c. Defense-in-depth: interface-local multicast, hop_limit=0, and ::1 source
+        //     must be rejected by external wire transmit_ipv6_multicast_udp.
+        let dummy_udp = [0u8; 8];
+        let ll_src = Ipv6Addr([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let iface_local = Ipv6Addr([0xff, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let link_local_grp = Ipv6Addr([0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x55]);
+        assert_eq!(
+            transmit_ipv6_multicast_udp(
+                1,
+                crate::route::IFINDEX_ETH0,
+                ll_src,
+                iface_local,
+                1,
+                0,
+                &dummy_udp
+            ),
+            Err(TxError::InvalidBuffer)
+        );
+        assert_eq!(
+            transmit_ipv6_multicast_udp(
+                1,
+                crate::route::IFINDEX_ETH0,
+                ll_src,
+                link_local_grp,
+                0,
+                0,
+                &dummy_udp
+            ),
+            Err(TxError::InvalidBuffer)
+        );
+        assert_eq!(
+            transmit_ipv6_multicast_udp(
+                1,
+                crate::route::IFINDEX_ETH0,
+                Ipv6Addr::LOOPBACK,
+                link_local_grp,
+                1,
+                0,
+                &dummy_udp
+            ),
+            Err(TxError::InvalidBuffer)
+        );
 
         // 3. Single-segment frame on tx_checksum-capable NIC receives TxOffload::Csum.
         let mut csum_only_caps = crate::DeviceCaps::default();

@@ -127,11 +127,15 @@ pub fn negotiate_virtio_net_features(device_features: u64) -> (u64, DeviceCaps) 
 
     let tx_csum = (driver_features & VIRTIO_NET_F_CSUM) != 0;
     let rx_csum = (driver_features & VIRTIO_NET_F_GUEST_CSUM) != 0;
-    let tso = (driver_features & (VIRTIO_NET_F_HOST_TSO4 | VIRTIO_NET_F_HOST_TSO6)) != 0;
+    let tso4 = (driver_features & VIRTIO_NET_F_HOST_TSO4) != 0;
+    let tso6 = (driver_features & VIRTIO_NET_F_HOST_TSO6) != 0;
+    let tso = tso4 || tso6;
     let caps = DeviceCaps {
         tx_checksum: tx_csum,
         rx_checksum: rx_csum,
         tso,
+        tso4,
+        tso6,
         gso: tso,
         mtu: 1500,
         ..DeviceCaps::minimal()
@@ -1539,7 +1543,18 @@ mod completion_tests {
             | VIRTIO_NET_F_HOST_TSO4
             | VIRTIO_NET_F_HOST_TSO6;
         let (feats, caps) = negotiate_virtio_net_features(full_dev);
-        assert!(caps.tx_checksum && caps.rx_checksum && caps.tso && caps.gso);
+        assert!(
+            caps.tx_checksum && caps.rx_checksum && caps.tso && caps.tso4 && caps.tso6 && caps.gso
+        );
+
+        // CSUM + HOST_TSO6 without HOST_TSO4 must NOT advertise IPv4 TSO (`tso4`).
+        let (tso6_only_feat, tso6_only_caps) = negotiate_virtio_net_features(
+            VIRTIO_F_VERSION_1 | VIRTIO_NET_F_CSUM | VIRTIO_NET_F_HOST_TSO6,
+        );
+        assert_ne!(tso6_only_feat & VIRTIO_NET_F_HOST_TSO6, 0);
+        assert_eq!(tso6_only_feat & VIRTIO_NET_F_HOST_TSO4, 0);
+        assert!(tso6_only_caps.tx_checksum);
+        assert!(tso6_only_caps.tso && tso6_only_caps.tso6 && !tso6_only_caps.tso4);
 
         // TX header encoding validates bounds and feature bits.
         let tso_hdr = encode_tx_virtio_hdr(
