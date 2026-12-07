@@ -881,8 +881,9 @@ pub fn start_aps() -> usize {
         return TOTAL_CPUS.load(Ordering::Acquire);
     }
 
-    // Get BSP's LAPIC ID
+    // Get BSP's LAPIC ID and register BSP CPUID topology for sched_domain.
     let bsp_lapic = unsafe { apic::lapic_id() };
+    kernel_core::sched_domain::detect_and_register_current_cpu_topology(0, bsp_lapic);
 
     // Enumerate all CPU LAPIC IDs
     let all_lapic_ids = enumerate_cpus();
@@ -1297,8 +1298,9 @@ pub extern "C" fn ap_rust_entry(
         crate::gdt::init_for_ap(cpu_idx, stack_top);
     }
 
-    // Register CPU in LAPIC ID map
+    // Register CPU in LAPIC ID map and discover CPUID SMT/Core/LLC topology.
     cpu_local::register_cpu_id(cpu_idx, lapic);
+    kernel_core::sched_domain::detect_and_register_current_cpu_topology(cpu_idx, lapic);
 
     // Load the IDT (shared with BSP)
     unsafe {

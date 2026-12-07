@@ -8259,6 +8259,11 @@ impl Process {
             cg_scale,
         );
         self.eevdf.update_weight(weight);
+        self.eevdf.slice_ns = crate::sched_policy::uclamp_adjusted_slice_ns(
+            crate::sched_policy::DEFAULT_SLICE_NS,
+            self.sched_util_min,
+            self.sched_util_max,
+        );
     }
 
     /// Classify this task into strict RealTime, Fair (EEVDF), or Idle class.

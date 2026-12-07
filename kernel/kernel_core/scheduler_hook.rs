@@ -173,6 +173,8 @@ fn irq_resched_pending_slot() -> &'static AtomicBool {
 
 /// Total voluntary kernel-loop preemption points that triggered a reschedule.
 static COND_RESCHED_SWITCHES: AtomicU64 = AtomicU64::new(0);
+/// Total `PREEMPT_LAZY` voluntary switches consumed by `cond_resched()` or syscall return.
+static PREEMPT_LAZY_SWITCHES: AtomicU64 = AtomicU64::new(0);
 
 /// RAII guard that disables voluntary kernel preemption (`cond_resched()`)
 /// for the guard's lexical scope by incrementing/decrementing `preempt_count`.
@@ -636,6 +638,12 @@ fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<Re
     current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_IRQ_RESCHED);
     let slot = irq_resched_pending_slot();
     let irq_pending = slot.load(Ordering::Acquire) && slot.swap(false, Ordering::SeqCst);
+    let lazy_pending = current_cpu().clear_need_resched_lazy();
+    if lazy_pending {
+        current_cpu().set_need_resched();
+        // lint-fetch-add: allow
+        PREEMPT_LAZY_SWITCHES.fetch_add(1, Ordering::Relaxed);
+    }
 
     // This is the exact completion boundary for one full deferred
     // drain. Run the AP acknowledgement before a scheduler callback can switch
@@ -744,6 +752,20 @@ pub(crate) const fn should_cond_resched(
 ///   leaving `need_resched` armed for the next safe boundary.
 /// - **Slow path** (reschedule pending and safe): drains process-context deferred
 ///   work and invokes the scheduler via [`reschedule_if_needed`].
+/// Arm `PREEMPT_LAZY` on the current CPU (consumed by [`cond_resched`] and
+/// syscall returns, matching Linux 6.12 `TIF_NEED_RESCHED_LAZY`).
+#[inline]
+pub fn set_need_resched_lazy() {
+    current_cpu().set_need_resched_lazy();
+}
+
+/// Total count of `PREEMPT_LAZY` voluntary switches consumed by [`cond_resched`]
+/// or syscall return.
+#[inline]
+pub fn preempt_lazy_switches() -> u64 {
+    PREEMPT_LAZY_SWITCHES.load(Ordering::Relaxed)
+}
+
 #[inline]
 pub fn cond_resched() -> bool {
     if !process_deferred_work_ready() {
@@ -751,8 +773,9 @@ pub fn cond_resched() -> bool {
     }
     let cpu = current_cpu();
     let need = cpu.need_resched.load(Ordering::Relaxed);
-    let irq_pending = !need && irq_resched_pending_slot().load(Ordering::Relaxed);
-    if !need && !irq_pending {
+    let lazy = !need && cpu.need_resched_lazy();
+    let irq_pending = !need && !lazy && irq_resched_pending_slot().load(Ordering::Relaxed);
+    if !need && !lazy && !irq_pending {
         return false;
     }
     cond_resched_slow()
@@ -763,6 +786,7 @@ pub fn cond_resched() -> bool {
 fn cond_resched_slow() -> bool {
     let cpu = current_cpu();
     let need = cpu.need_resched.load(Ordering::Acquire);
+    let lazy = cpu.need_resched_lazy();
     let irq_pending = irq_resched_pending_slot().load(Ordering::Acquire);
     let interrupts_enabled = {
         #[cfg(target_os = "none")]
@@ -775,7 +799,7 @@ fn cond_resched_slow() -> bool {
         }
     };
     if !should_cond_resched(
-        need,
+        need || lazy,
         irq_pending,
         interrupts_enabled,
         cpu.in_irq(),
@@ -931,6 +955,16 @@ mod tests {
         assert!(cpu.preemptible());
         // Flag must remain armed after fail-closed refusal.
         assert!(cpu.clear_need_resched());
+
+        // PREEMPT_LAZY flag is also refused under PreemptDisableGuard and preserved.
+        set_need_resched_lazy();
+        assert!(cpu.need_resched_lazy());
+        {
+            let _g = PreemptDisableGuard::new();
+            assert!(!cond_resched());
+        }
+        assert!(cpu.clear_need_resched_lazy());
+        assert!(!cpu.need_resched_lazy());
         PROCESS_DEFERRED_WORK_READY.store(false, Ordering::Release);
     }
 }

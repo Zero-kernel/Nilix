@@ -5001,7 +5001,7 @@ pub(super) fn sys_sendfile(
         since_yield += written_chunk;
         if since_yield >= 65536 {
             since_yield = 0;
-            crate::reschedule_if_needed();
+            crate::scheduler_hook::cond_resched();
         }
     }
 
@@ -5156,7 +5156,7 @@ pub(super) fn sys_copy_file_range(
         since_yield += written_chunk;
         if since_yield >= 65536 {
             since_yield = 0;
-            crate::reschedule_if_needed();
+            crate::scheduler_hook::cond_resched();
         }
     }
 
