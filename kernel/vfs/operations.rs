@@ -2744,6 +2744,69 @@ impl Vfs {
         }
     }
 
+    /// Evaluate whether `context`'s Landlock domain allows `LANDLOCK_ACCESS_FS_TRUNCATE`
+    /// on a pinned `(mount, inode, parent_dir)` target (used when reopening via `/dev/fd/<N>`).
+    pub(crate) fn landlock_allows_target_truncate(
+        &self,
+        context: &OperationContext,
+        mount: &Arc<crate::path::Mount>,
+        inode: &Arc<dyn Inode>,
+        parent_dir: Option<&Arc<dyn Inode>>,
+    ) -> bool {
+        let Some(ref domain) = context.landlock_domain else {
+            return true;
+        };
+        if !domain.has_fs_restrictions() {
+            return true;
+        }
+        self.observe_locks(context, |locks| {
+            let view = locks.view();
+            let target = ResolvedPath {
+                mount: Arc::clone(mount),
+                inode: Arc::clone(inode),
+                epoch: view.epoch,
+            };
+            let parent_rp = parent_dir.map(|p| ResolvedPath {
+                mount: Arc::clone(mount),
+                inode: Arc::clone(p),
+                epoch: view.epoch,
+            });
+            Ok(Self::landlock_check_path(
+                context,
+                view,
+                &target,
+                parent_rp.as_ref(),
+                kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE,
+            )
+            .is_ok())
+        })
+        .unwrap_or(false)
+    }
+
+    fn parse_dev_fd_number(path: &str) -> Option<i32> {
+        let rest = path.strip_prefix("/dev/fd/")?;
+        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let n: i32 = rest.parse().ok()?;
+        (n >= 0).then_some(n)
+    }
+
+    fn pinned_appraised_script_stat(
+        pinned: &FileDescriptor,
+        context: &OperationContext,
+    ) -> Result<Stat, FsError> {
+        let src_fh = pinned
+            .as_any()
+            .downcast_ref::<FileHandle>()
+            .ok_or(FsError::BadFd)?;
+        let mut st = src_fh.inode.stat()?;
+        st.mode = FileMode::regular(0o400);
+        st.uid = context.fsuid;
+        st.gid = context.fsgid;
+        Ok(st)
+    }
+
     #[inline(never)]
     fn landlock_check_reparent(
         context: &OperationContext,
@@ -3068,7 +3131,7 @@ impl Vfs {
         egid: u32,
         event_seq: u64,
     ) -> Result<Option<(Stat, u64)>, FsError> {
-        if !lsm::is_permissive_noop() {
+        if !lsm::is_permissive_noop() || Self::parse_dev_fd_number(name).is_some() {
             return Ok(None);
         }
         let Some(table) = self.root_mount_table.get() else {
@@ -3126,7 +3189,7 @@ impl Vfs {
         if mode & !7 != 0 {
             return Err(FsError::Invalid);
         }
-        if !lsm::is_permissive_noop() {
+        if !lsm::is_permissive_noop() || Self::parse_dev_fd_number(name).is_some() {
             return Ok(None);
         }
         let Some(table) = self.root_mount_table.get() else {
@@ -3310,6 +3373,7 @@ impl Vfs {
         event_seq: u64,
     ) -> Result<Option<(FileDescriptor, u64, u64)>, FsError> {
         if !lsm::is_permissive_noop()
+            || Self::parse_dev_fd_number(name).is_some()
             || kernel_core::fs_notify::has_active_watches()
             || kernel_core::syscall::has_active_landlock_fs_domains()
         {
@@ -4366,6 +4430,29 @@ impl Vfs {
     where
         P: FnOnce() -> Result<PreparedFileHandle, FsError>,
     {
+        if resolve.is_empty() {
+            if let Some(fd_num) = Self::parse_dev_fd_number(name) {
+                if let Some(pinned) =
+                    kernel_core::process::lookup_current_appraised_script_fd(fd_num)
+                {
+                    if flags.is_directory() {
+                        return Err(FsError::NotDir);
+                    }
+                    if flags.is_writable() || flags.is_truncate() {
+                        return Err(FsError::PermDenied);
+                    }
+                    let src_fh = pinned
+                        .as_any()
+                        .downcast_ref::<FileHandle>()
+                        .ok_or(FsError::BadFd)?;
+                    let prepared = prepare()?
+                        .with_landlock_allow_truncate(false)
+                        .rebind_from_handle(src_fh, flags)?;
+                    let desc = Arc::clone(&src_fh.inode).open(flags, prepared)?;
+                    return Ok((desc, None));
+                }
+            }
+        }
         let base_handle = Self::dirfd_base_handle(
             &context,
             dirfd,
@@ -5140,6 +5227,14 @@ impl Vfs {
         follow: bool,
         context: OperationContext,
     ) -> Result<Stat, FsError> {
+        if let Some(fd_num) = Self::parse_dev_fd_number(name) {
+            if let Some(pinned) = kernel_core::process::lookup_current_appraised_script_fd(fd_num) {
+                let stat = Self::pinned_appraised_script_stat(&pinned, &context)?;
+                lsm::hook_file_permission(&context.subject, stat.ino, 0)
+                    .map_err(|_| FsError::PermDenied)?;
+                return Ok(stat);
+            }
+        }
         let path = self.lookup_using(
             name,
             ResolveFlags::empty(),
@@ -5163,40 +5258,6 @@ impl Vfs {
     }
     pub fn stat_trusted(&self, name: &str) -> Result<Stat, FsError> {
         self.stat_using(name, true, self.trusted_context(&ROOT_MNT_NAMESPACE)?)
-    }
-
-    /// Verify that `/dev/fd/<fd>` resolves inside the current task's mount namespace
-    /// and root to the authentic kernel `DevFdEntryInode` for `fd` (preventing
-    /// post-exec failures in devfs-less chroots or spoofed `/dev/fd` redirection).
-    pub fn verify_dev_fd_binding(&self, fd: i32) -> Result<(), FsError> {
-        if fd < 0 {
-            return Err(FsError::BadFd);
-        }
-        let mut path_buf = alloc::string::String::new();
-        path_buf.try_reserve(24).map_err(|_| FsError::NoMem)?;
-        let _ = core::fmt::write(&mut path_buf, format_args!("/dev/fd/{}", fd));
-        let context = OperationContext::current_for_path(&path_buf)?;
-        let resolved = self.lookup_using(
-            &path_buf,
-            ResolveFlags::empty(),
-            FinalLink::Follow,
-            &context,
-        )?;
-        let Some(entry) = resolved
-            .inode
-            .as_any()
-            .downcast_ref::<crate::devfs::DevFdEntryInode>()
-        else {
-            return Err(FsError::PermDenied);
-        };
-        if entry.fd_num() != fd {
-            return Err(FsError::PermDenied);
-        }
-        let stat = resolved.inode.stat()?;
-        if !context.permits(&stat, true, false, false) {
-            return Err(FsError::PermDenied);
-        }
-        Ok(())
     }
 
     /// Pin an eBPF object under `path` inside a mounted `bpffs` directory.
@@ -7050,6 +7111,20 @@ impl Vfs {
         empty_path: bool,
     ) -> Result<(Stat, u64), FsError> {
         let context = OperationContext::current_for_path(name)?;
+        if !empty_path {
+            if let Some(fd_num) = Self::parse_dev_fd_number(name) {
+                if let Some(pinned) =
+                    kernel_core::process::lookup_current_appraised_script_fd(fd_num)
+                {
+                    let stat = Self::pinned_appraised_script_stat(&pinned, &context)?;
+                    if !lsm::is_permissive_noop() {
+                        lsm::hook_file_permission(&context.subject, stat.ino, 0)
+                            .map_err(|_| FsError::PermDenied)?;
+                    }
+                    return Ok((stat, 0));
+                }
+            }
+        }
         let base_handle = Self::target_base_handle(&context, dirfd, name, empty_path)?;
         let final_link = if follow {
             FinalLink::Follow
@@ -8709,6 +8784,19 @@ impl Vfs {
             return Err(FsError::Invalid);
         }
         let context = OperationContext::current_for_path(name)?;
+        if let Some(fd_num) = Self::parse_dev_fd_number(name) {
+            if let Some(pinned) = kernel_core::process::lookup_current_appraised_script_fd(fd_num) {
+                let stat = Self::pinned_appraised_script_stat(&pinned, &context)?;
+                if (mode & 2) != 0 || (mode & 1) != 0 {
+                    return Err(FsError::PermDenied);
+                }
+                if !lsm::is_permissive_noop() {
+                    lsm::hook_file_permission(&context.subject, stat.ino, 0)
+                        .map_err(|_| FsError::PermDenied)?;
+                }
+                return Ok(());
+            }
+        }
         let base_handle = Self::dirfd_base_handle(&context, dirfd, name, false)?;
         let final_link = if flags & AT_SYMLINK_NOFOLLOW != 0 {
             FinalLink::Return

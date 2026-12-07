@@ -844,6 +844,7 @@ fn fork_prepare_child_state(
                 panic!("fork CLOEXEC snapshot exceeded prepared capacity");
             }
         }
+        child_files.appraised_script_fds = parent_files.appraised_script_fds;
     }
 
     // Inherit POSIX resource limits across fork (POSIX: child inherits

@@ -322,7 +322,9 @@ impl VirtioFsCore {
 #[derive(Clone, Copy)]
 struct FuseAttrDecoded {
     size: u64,
+    blocks: u64,
     raw_mode: u32,
+    nlink: u32,
     uid: u32,
     gid: u32,
     atime_sec: i64,
@@ -345,6 +347,7 @@ fn decode_fuse_attr_slice(
         return Err(FsError::Io);
     }
     let size = u64::from_le_bytes(attr_slice[8..16].try_into().map_err(|_| FsError::Io)?);
+    let blocks = u64::from_le_bytes(attr_slice[16..24].try_into().map_err(|_| FsError::Io)?);
     let atime_sec =
         u64::from_le_bytes(attr_slice[24..32].try_into().map_err(|_| FsError::Io)?) as i64;
     let mtime_sec =
@@ -358,11 +361,14 @@ fn decode_fuse_attr_slice(
     let ctime_nsec =
         u32::from_le_bytes(attr_slice[56..60].try_into().map_err(|_| FsError::Io)?) as i64;
     let raw_mode = u32::from_le_bytes(attr_slice[60..64].try_into().map_err(|_| FsError::Io)?);
+    let nlink = u32::from_le_bytes(attr_slice[64..68].try_into().map_err(|_| FsError::Io)?);
     let uid = u32::from_le_bytes(attr_slice[68..72].try_into().map_err(|_| FsError::Io)?);
     let gid = u32::from_le_bytes(attr_slice[72..76].try_into().map_err(|_| FsError::Io)?);
     Ok(FuseAttrDecoded {
         size,
+        blocks,
         raw_mode,
+        nlink,
         uid,
         gid,
         atime_sec,
@@ -396,7 +402,9 @@ struct VirtioFsNodeState {
     uid: AtomicU32,
     gid: AtomicU32,
     mode_raw: AtomicU32,
+    nlink: AtomicU32,
     size: AtomicU64,
+    blocks: AtomicU64,
     atime_sec: AtomicI64,
     atime_nsec: AtomicI64,
     mtime_sec: AtomicI64,
@@ -416,7 +424,9 @@ impl VirtioFsNodeState {
 
     fn apply_attrs(&self, attr: FuseAttrDecoded) {
         self.size.store(attr.size, Ordering::Release);
+        self.blocks.store(attr.blocks, Ordering::Release);
         self.mode_raw.store(attr.raw_mode, Ordering::Release);
+        self.nlink.store(attr.nlink, Ordering::Release);
         self.uid.store(attr.uid, Ordering::Release);
         self.gid.store(attr.gid, Ordering::Release);
         self.atime_sec.store(attr.atime_sec, Ordering::Release);
@@ -454,13 +464,13 @@ impl VirtioFsNodeState {
             dev: self.fs_id,
             ino: self.nodeid,
             mode,
-            nlink: if mode.is_dir() { 2 } else { 1 },
+            nlink: self.nlink.load(Ordering::Acquire),
             uid: self.uid.load(Ordering::Acquire),
             gid: self.gid.load(Ordering::Acquire),
             rdev: 0,
             size,
             blksize: 4096,
-            blocks: size.div_ceil(512),
+            blocks: self.blocks.load(Ordering::Acquire),
             atime,
             mtime,
             ctime,
@@ -912,7 +922,9 @@ impl VirtioFs {
             uid: AtomicU32::new(0),
             gid: AtomicU32::new(0),
             mode_raw: AtomicU32::new(0o040755),
+            nlink: AtomicU32::new(2),
             size: AtomicU64::new(0),
+            blocks: AtomicU64::new(0),
             atime_sec: AtomicI64::new(0),
             atime_nsec: AtomicI64::new(0),
             mtime_sec: AtomicI64::new(0),
@@ -980,7 +992,9 @@ impl VirtioFs {
             uid: AtomicU32::new(attr.uid),
             gid: AtomicU32::new(attr.gid),
             mode_raw: AtomicU32::new(attr.raw_mode),
+            nlink: AtomicU32::new(attr.nlink),
             size: AtomicU64::new(attr.size),
+            blocks: AtomicU64::new(attr.blocks),
             atime_sec: AtomicI64::new(attr.atime_sec),
             atime_nsec: AtomicI64::new(attr.atime_nsec),
             mtime_sec: AtomicI64::new(attr.mtime_sec),
@@ -1061,6 +1075,11 @@ impl FileSystem for VirtioFs {
         // negative entry (missing name) and must not be cached or forgotten.
         if nodeid == 0 {
             return Err(FsError::NotFound);
+        }
+        // Reject the reserved root node ID in child LOOKUP replies so a malformed
+        // FUSE daemon cannot overwrite the mount root's cached attributes.
+        if nodeid == FUSE_ROOT_ID {
+            return Err(FsError::Io);
         }
         let attr_valid = u64::from_le_bytes(body[24..32].try_into().map_err(|_| FsError::Io)?);
         let attr_valid_nsec = u32::from_le_bytes(body[36..40].try_into().map_err(|_| FsError::Io)?);
@@ -1230,6 +1249,18 @@ mod tests {
                         };
                         out.extend_from_slice(&resp.encode());
                         out.extend_from_slice(&[0u8; 128]);
+                    } else if req_body == b"badroot\0" {
+                        // Malformed server reply attempting to return FUSE_ROOT_ID for a child.
+                        let resp = FuseOutHeader {
+                            len: 144,
+                            error: 0,
+                            unique: hdr.unique,
+                        };
+                        out.extend_from_slice(&resp.encode());
+                        let mut entry = [0u8; 128];
+                        entry[0..8].copy_from_slice(&FUSE_ROOT_ID.to_le_bytes());
+                        entry[100..104].copy_from_slice(&0o100777u32.to_le_bytes());
+                        out.extend_from_slice(&entry);
                     } else {
                         let resp = FuseOutHeader {
                             len: 16,
@@ -1252,6 +1283,7 @@ mod tests {
                             attr_out[24..32].copy_from_slice(
                                 &(self.file_data.lock().len() as u64).to_le_bytes(),
                             );
+                            attr_out[32..40].copy_from_slice(&8u64.to_le_bytes()); // blocks
                             attr_out[40..48].copy_from_slice(&1_700_000_001u64.to_le_bytes()); // atime
                             attr_out[48..56].copy_from_slice(&1_700_000_002u64.to_le_bytes()); // mtime
                             attr_out[56..64].copy_from_slice(&1_700_000_003u64.to_le_bytes()); // ctime
@@ -1259,6 +1291,7 @@ mod tests {
                             attr_out[68..72].copy_from_slice(&222u32.to_le_bytes()); // mtimensec
                             attr_out[72..76].copy_from_slice(&333u32.to_le_bytes()); // ctimensec
                             attr_out[76..80].copy_from_slice(&0o104644u32.to_le_bytes());
+                            attr_out[80..84].copy_from_slice(&3u32.to_le_bytes()); // nlink
                             attr_out[84..88].copy_from_slice(&1000u32.to_le_bytes());
                             attr_out[88..92].copy_from_slice(&1001u32.to_le_bytes());
                         }
@@ -1485,6 +1518,8 @@ mod tests {
             fs.lookup(&root, "negative"),
             Err(FsError::NotFound)
         ));
+        assert!(matches!(fs.lookup(&root, "badroot"), Err(FsError::Io)));
+        assert_eq!(root.stat().unwrap().mode.perm, 0o700);
         assert!(!mock.forgets.lock().iter().any(|(ino, _)| *ino == 0));
         // Verify failed round-trip releases its in-flight slot cleanly.
         mock.fail_next.store(true, Ordering::Release);
@@ -1495,6 +1530,8 @@ mod tests {
         assert_eq!(file.ino(), 42);
         let st = file.stat().unwrap();
         assert_eq!(st.size, 15);
+        assert_eq!(st.blocks, 8);
+        assert_eq!(st.nlink, 3);
         assert!(st.mode.is_file());
         assert_eq!(st.mode.perm, 0o4644);
         assert_eq!((st.uid, st.gid), (1000, 1001));

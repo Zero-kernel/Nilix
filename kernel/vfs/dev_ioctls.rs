@@ -65,6 +65,7 @@ pub const DRM_IOCTL_GET_CAP: u32 = 0xC010_640C;
 pub const DRM_IOCTL_MODE_GETRESOURCES: u32 = 0xC040_64A0;
 pub const DRM_IOCTL_MODE_GETCRTC: u32 = 0xC068_64A1;
 pub const DRM_IOCTL_MODE_SETCRTC: u32 = 0xC068_64A2;
+pub const DRM_IOCTL_MODE_GETENCODER: u32 = 0xC014_64A6;
 pub const DRM_IOCTL_MODE_GETCONNECTOR: u32 = 0xC050_64A7;
 pub const DRM_IOCTL_MODE_ADDFB: u32 = 0xC01C_64AE;
 pub const DRM_IOCTL_MODE_RMFB: u32 = 0xC004_64AF;
@@ -429,6 +430,28 @@ pub fn dispatch_drm_ioctl(cmd: u32, arg: u64, owner_id: u64) -> SyscallResult {
             copy_to_user_safe(arg as *mut u8, &raw).map_err(|_| SyscallError::EFAULT)?;
             Ok(0)
         }
+        DRM_IOCTL_MODE_GETENCODER => {
+            // struct drm_mode_get_encoder (20 bytes):
+            //   0: encoder_id (u32), 4: encoder_type (u32), 8: crtc_id (u32),
+            //  12: possible_crtcs (u32), 16: possible_clones (u32)
+            let mut raw = [0u8; 20];
+            copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
+            let req_id = get_u32(&raw, 0);
+            if req_id != drivers::drm_virtio_gpu::DrmKmsDevice::ENCODER_ID {
+                return Err(SyscallError::ENOENT);
+            }
+            put_u32(
+                &mut raw,
+                0,
+                drivers::drm_virtio_gpu::DrmKmsDevice::ENCODER_ID,
+            );
+            put_u32(&mut raw, 4, 5); // DRM_MODE_ENCODER_VIRTUAL
+            put_u32(&mut raw, 8, drivers::drm_virtio_gpu::DrmKmsDevice::CRTC_ID);
+            put_u32(&mut raw, 12, 1); // bit 0 -> CRTC_ID
+            put_u32(&mut raw, 16, 0); // possible_clones
+            copy_to_user_safe(arg as *mut u8, &raw).map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
         DRM_IOCTL_MODE_GETCRTC => {
             let mut raw = [0u8; 104];
             copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
@@ -645,6 +668,7 @@ fn dispatch_oss_dsp_ioctl(cmd: u32, arg: u64) -> SyscallResult {
         SNDCTL_DSP_SYNC => match drivers::audio::drain_audio_hardware() {
             drivers::audio::AudioDrainResult::Drained => Ok(0),
             drivers::audio::AudioDrainResult::Interrupted => Err(SyscallError::EINTR),
+            drivers::audio::AudioDrainResult::TimedOut => Err(SyscallError::EIO),
         },
         SNDCTL_DSP_SPEED => {
             if arg == 0 {
@@ -782,10 +806,10 @@ fn dispatch_alsa_pcm_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             Ok(0)
         }
         SNDRV_PCM_IOCTL_DRAIN => {
-            if drivers::audio::drain_audio_hardware()
-                == drivers::audio::AudioDrainResult::Interrupted
-            {
-                return Err(SyscallError::EINTR);
+            match drivers::audio::drain_audio_hardware() {
+                drivers::audio::AudioDrainResult::Drained => {}
+                drivers::audio::AudioDrainResult::Interrupted => return Err(SyscallError::EINTR),
+                drivers::audio::AudioDrainResult::TimedOut => return Err(SyscallError::EIO),
             }
             drivers::audio::GLOBAL_AUDIO.lock().prepared = true;
             Ok(0)

@@ -2527,31 +2527,11 @@ pub(super) fn sys_readv(fd: i32, iov: *const Iovec, iovcnt: usize) -> SyscallRes
             return recv_socket_into_iovecs(fd, &iov_array, read_cap, 0, None, None);
         }
         RwFdLookup::Vsock(resolved) => {
-            let mut total = 0usize;
-            for iov in iov_array.iter() {
-                if iov.iov_len == 0 {
-                    continue;
-                }
-                let flags = if total > 0 { 0x0040u32 } else { 0u32 };
-                let n = super::vsock_sock::sys_vsock_recvfrom(
-                    &resolved,
-                    iov.iov_base as *mut u8,
-                    iov.iov_len,
-                    flags,
-                );
-                match n {
-                    Ok(0) => break,
-                    Ok(k) => {
-                        total += k;
-                        if k < iov.iov_len {
-                            break;
-                        }
-                    }
-                    Err(SyscallError::EAGAIN) if total > 0 => break,
-                    Err(e) => return Err(e),
-                }
-            }
-            return Ok(total);
+            // Single transactional scatter receive across the entire iovec array
+            // so allocation/EFAULT failures never lose already-consumed bytes.
+            return super::socket::recv_vsock_into_iovecs(
+                &resolved, &iov_array, read_cap, 0, None, None,
+            );
         }
         RwFdLookup::Direct(direct) => Some(direct),
         RwFdLookup::EventFd { .. }

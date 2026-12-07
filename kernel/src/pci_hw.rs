@@ -959,6 +959,33 @@ impl Ac97DmaEngine {
         }
         true
     }
+
+    /// Halt the AC97 PCM Out bus-master channel and discard all queued descriptors
+    /// and partial slot bytes (`SNDCTL_DSP_RESET`, `SNDRV_PCM_IOCTL_DROP`/`RESET`).
+    fn reset_and_discard(&mut self) {
+        #[cfg(target_os = "none")]
+        unsafe {
+            use x86_64::instructions::port::Port;
+            let mut po_cr = Port::<u8>::new(self.nabm_iobase.wrapping_add(0x1B));
+            // Clear Run Bus Master (bit 0), then assert Reset Registers (bit 1).
+            po_cr.write(0x00);
+            po_cr.write(0x02);
+            for _ in 0..10_000 {
+                if (po_cr.read() & 0x02) == 0 {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            // Reprogram BDL base address and clear latched status bits.
+            Port::<u32>::new(self.nabm_iobase.wrapping_add(0x10)).write(self.bdl_phys);
+            Port::<u16>::new(self.nabm_iobase.wrapping_add(0x16)).write(0x001C);
+        }
+        self.write_slot = 0;
+        self.write_off = 0;
+        self.tail_slot = 0;
+        self.in_flight_slots = 0;
+        self.running = false;
+    }
 }
 
 fn ac97_dma_callback(
@@ -1019,14 +1046,21 @@ fn ac97_drain_callback() -> drivers::audio::AudioDrainResult {
             return drivers::audio::AudioDrainResult::Drained;
         }
         if let Some(pid) = kernel_core::current_pid() {
-            if kernel_core::signal::has_pending_signals(pid) {
+            if kernel_core::syscall::should_interrupt_blocking_wait(pid) {
                 return drivers::audio::AudioDrainResult::Interrupted;
             }
         }
         if kernel_core::time::monotonic_ns() >= deadline_ns {
-            return drivers::audio::AudioDrainResult::Drained;
+            return drivers::audio::AudioDrainResult::TimedOut;
         }
         kernel_core::scheduler_hook::force_reschedule();
+    }
+}
+
+fn ac97_reset_callback() {
+    let mut guard = AC97_DMA_ENGINE.lock();
+    if let Some(eng) = guard.as_mut() {
+        eng.reset_and_discard();
     }
 }
 
@@ -1120,6 +1154,7 @@ pub fn init_ac97_dma_hw(iommu_required: bool) -> bool {
     drivers::audio::register_audio_dma_hook(ac97_dma_callback);
     drivers::audio::register_audio_free_bytes_hook(ac97_free_bytes_callback);
     drivers::audio::register_audio_drain_hook(ac97_drain_callback);
+    drivers::audio::register_audio_reset_hook(ac97_reset_callback);
     true
 }
 
@@ -2538,7 +2573,8 @@ impl drivers::virtio_vsock::VsockHostTransport for VirtioVsockPciTransport {
 /// IRQ-safe timer tick hint: schedules deferred process-context VirtIO-vsock RX
 /// draining without acquiring spinlocks or allocating inside interrupt context.
 pub fn signal_virtio_vsock_rx_irq_tick() {
-    if !VSOCK_HW_ACTIVE.load(Ordering::Acquire) {
+    let hw_active = VSOCK_HW_ACTIVE.load(Ordering::Acquire);
+    if !hw_active && !kernel_core::syscall::vsock_sock::has_pending_host_connects() {
         return;
     }
     if (VSOCK_POLL_DIVIDER.fetch_add(1, Ordering::Relaxed) % 5) == 0 {
@@ -2551,6 +2587,7 @@ pub fn signal_virtio_vsock_rx_irq_tick() {
 /// Drain completed VirtIO-vsock PCI RX packets strictly in safe process context
 /// (invoked from `register_soft_progress_callback` or blocking vsock syscalls).
 pub fn poll_virtio_vsock_rx_deferred() {
+    kernel_core::syscall::vsock_sock::expire_overdue_host_connects();
     if !VSOCK_HW_ACTIVE.load(Ordering::Acquire) {
         return;
     }

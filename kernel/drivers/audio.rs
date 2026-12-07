@@ -201,6 +201,9 @@ impl AudioDeviceState {
     pub fn reset(&mut self) {
         self.ring.clear();
         self.prepared = true;
+        if let Some(hook) = *AUDIO_RESET_HOOK.lock() {
+            hook();
+        }
     }
 
     /// Available space in bytes for OSS `SNDCTL_DSP_GETOSPACE`.
@@ -231,8 +234,10 @@ impl Default for AudioDeviceState {
 pub enum AudioDrainResult {
     /// All buffered samples (including any partial slot) have been played by hardware.
     Drained,
-    /// Waiting for hardware drain was interrupted by a pending signal (`EINTR`).
+    /// Waiting for hardware drain was interrupted by a deliverable signal (`EINTR`).
     Interrupted,
+    /// Hardware DMA engine failed to drain queued samples within the safety timeout (`EIO`).
+    TimedOut,
 }
 
 /// Optional hardware DMA playback hook (e.g. Intel AC97 BDL DMA) registered by the kernel.
@@ -242,10 +247,13 @@ pub type AudioDmaHook = fn(pcm: &[u8], sample_rate: u32, channels: u16, format: 
 pub type AudioFreeBytesHook = fn(channels: u16, format: PcmFormat) -> usize;
 /// Optional hardware DMA drain hook invoked by OSS `SNDCTL_DSP_SYNC` and ALSA `SNDRV_PCM_IOCTL_DRAIN`.
 pub type AudioDrainHook = fn() -> AudioDrainResult;
+/// Optional hardware DMA reset/drop hook invoked by OSS `SNDCTL_DSP_RESET` and ALSA `DROP`/`RESET`.
+pub type AudioResetHook = fn();
 
 static AUDIO_DMA_HOOK: Mutex<Option<AudioDmaHook>> = Mutex::new(None);
 static AUDIO_FREE_BYTES_HOOK: Mutex<Option<AudioFreeBytesHook>> = Mutex::new(None);
 static AUDIO_DRAIN_HOOK: Mutex<Option<AudioDrainHook>> = Mutex::new(None);
+static AUDIO_RESET_HOOK: Mutex<Option<AudioResetHook>> = Mutex::new(None);
 
 /// Register the hardware audio DMA playback hook.
 pub fn register_audio_dma_hook(hook: AudioDmaHook) {
@@ -260,6 +268,11 @@ pub fn register_audio_free_bytes_hook(hook: AudioFreeBytesHook) {
 /// Register the hardware audio DMA drain callback for `SNDCTL_DSP_SYNC` and `SNDRV_PCM_IOCTL_DRAIN`.
 pub fn register_audio_drain_hook(hook: AudioDrainHook) {
     *AUDIO_DRAIN_HOOK.lock() = Some(hook);
+}
+
+/// Register the hardware audio DMA reset/drop callback for `SNDCTL_DSP_RESET` and ALSA `DROP`/`RESET`.
+pub fn register_audio_reset_hook(hook: AudioResetHook) {
+    *AUDIO_RESET_HOOK.lock() = Some(hook);
 }
 
 /// Flush any buffered partial DMA slot and wait until the audio hardware finishes playback.

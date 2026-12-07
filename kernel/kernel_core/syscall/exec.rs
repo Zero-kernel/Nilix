@@ -996,14 +996,11 @@ pub(super) fn exec_from_bytes(
 
     // Publish any IMA-appraised, permanently write-sealed read-only script memfds
     // ONLY NOW, after `_exec_drain` has ended all siblings and `files_owners == 1`
-    // has proven exclusive ownership of this process's FD table. Also verify BEFORE
-    // exec commits that `/dev/fd/<fd>` resolves in this task's mount namespace &
-    // root to the authentic kernel `DevFdEntryInode` for `fd`.
+    // has proven exclusive ownership of this process's FD table. Pin each descriptor
+    // in `FilesTable::appraised_script_fds` so `/dev/fd/<fd>` resolves directly to
+    // the sealed kernel file object across mount-namespace changes and devfs-less chroots.
     let mut installed_scripts = AppraisedScriptFdGuard::new(process.clone());
     if !pending_scripts.is_empty() {
-        let verify_dev_fd = super::helpers::get_vfs_extended_callbacks()
-            .map_err(|_| SyscallError::EACCES)?
-            .verify_dev_fd_binding;
         for item in pending_scripts {
             let Some(slot_idx) = item.argv_index else {
                 continue;
@@ -1034,9 +1031,10 @@ pub(super) fn exec_from_bytes(
                 }
                 return Err(e);
             }
-            // Reject exec before committing if `/dev/fd/<fd>` is missing (e.g. devfs-less
-            // chroot) or redirected to any inode other than the authentic `DevFdEntryInode`.
-            (verify_dev_fd)(fd)?;
+            {
+                let proc_guard = process.lock();
+                proc_guard.files.lock().set_appraised_script_fd(fd, true);
+            }
             let mut real_path = alloc::string::String::new();
             real_path
                 .try_reserve(24)

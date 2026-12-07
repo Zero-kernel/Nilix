@@ -118,6 +118,8 @@ pub struct VsockSocketState {
     /// Pending asynchronous socket error (positive Linux errno, e.g. `ECONNREFUSED`),
     /// reported via `poll(POLLERR)` and retrieved/cleared by `getsockopt(SOL_SOCKET, SO_ERROR)`.
     pub so_error: i32,
+    /// Monotonic deadline (`ns`) for an in-flight remote host `connect()` handshake.
+    pub connect_deadline_ns: Option<u64>,
 }
 
 impl VsockSocketState {
@@ -142,6 +144,7 @@ impl VsockSocketState {
             shut_rd: false,
             shut_wr: false,
             so_error: 0,
+            connect_deadline_ns: None,
         }
     }
 
@@ -170,6 +173,109 @@ impl VsockSocketState {
         self.conn
             .as_ref()
             .is_some_and(|c| c.state == VsockConnState::Connected && c.peer_free_credit() > 0)
+    }
+
+    fn poll_status(&self) -> crate::poll::PollStatus {
+        crate::poll::PollStatus {
+            readable: self.readable(),
+            writable: self.writable() || (!self.listening && self.so_error != 0),
+            hup: self.peer_closed,
+            err: self.so_error != 0,
+            rdhup: self.peer_shut_wr || self.peer_closed,
+        }
+    }
+}
+
+const LINUX_ECONNRESET: i32 = 104;
+const LINUX_ETIMEDOUT: i32 = 110;
+const LINUX_ECONNREFUSED: i32 = 111;
+const VSOCK_CONNECT_TIMEOUT_NS: u64 = 5_000_000_000;
+
+static VSOCK_CONNECTING_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn dec_vsock_connecting_count() {
+    let _ = VSOCK_CONNECTING_COUNT.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+        Some(v.saturating_sub(1))
+    });
+}
+
+/// Return `true` iff at least one remote host `connect()` handshake is awaiting a response.
+pub fn has_pending_host_connects() -> bool {
+    VSOCK_CONNECTING_COUNT.load(Ordering::Acquire) > 0
+}
+
+/// Retire a pending remote host `connect()` on `endpoint` if its deadline has elapsed
+/// (or unconditionally when `force_now` is true). Clears `VSOCK_HOST_CONNS`, sends a
+/// host `RST`, sets `SO_ERROR = ETIMEDOUT` (unless `clear_so_error`), and wakes waiters.
+fn expire_endpoint_if_overdue(
+    endpoint: &VsockEndpoint,
+    force_now: bool,
+    clear_so_error: bool,
+) -> bool {
+    let rst_tuple = {
+        let mut st = endpoint.state.lock();
+        let is_connecting = st
+            .conn
+            .as_ref()
+            .is_some_and(|c| c.state == VsockConnState::Connecting);
+        if !is_connecting {
+            return false;
+        }
+        let Some(deadline) = st.connect_deadline_ns else {
+            return false;
+        };
+        if !force_now && crate::time::monotonic_ns() < deadline {
+            return false;
+        }
+        st.connect_deadline_ns = None;
+        st.peer_shut_rd = true;
+        st.peer_shut_wr = true;
+        st.peer_closed = true;
+        st.so_error = if clear_so_error {
+            0
+        } else if st.so_error == 0 {
+            LINUX_ETIMEDOUT
+        } else {
+            st.so_error
+        };
+        if let Some(conn) = st.conn.as_mut() {
+            conn.state = VsockConnState::Closed;
+        }
+        (
+            st.local_cid as u64,
+            st.peer_cid as u64,
+            st.local_port,
+            st.peer_port,
+        )
+    };
+    dec_vsock_connecting_count();
+    let ep_ptr = endpoint as *const VsockEndpoint;
+    VSOCK_HOST_CONNS.lock().retain(|(_, _, _, w)| {
+        w.upgrade()
+            .is_some_and(|e| !core::ptr::eq(Arc::as_ptr(&e), ep_ptr))
+    });
+    send_host_rst(rst_tuple.0, rst_tuple.1, rst_tuple.2, rst_tuple.3);
+    endpoint.notify_waiters();
+    true
+}
+
+/// Sweep all pending remote host `connect()` handshakes and expire any whose deadline
+/// has elapsed (called from deferred timer soft-progress so sleeping pollers wake).
+pub fn expire_overdue_host_connects() {
+    if VSOCK_CONNECTING_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let candidates: Vec<Arc<VsockEndpoint>> = {
+        let mut conns = VSOCK_HOST_CONNS.lock();
+        conns.retain(|(_, _, _, w)| w.strong_count() > 0);
+        conns
+            .iter()
+            .filter_map(|(_, _, _, w)| w.upgrade())
+            .collect()
+    };
+    for ep in candidates {
+        let _ = expire_endpoint_if_overdue(&ep, false, false);
     }
 }
 
@@ -331,6 +437,7 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
                 shut_rd: false,
                 shut_wr: false,
                 so_error: 0,
+                connect_deadline_ns: None,
             },
         ) else {
             send_host_rst(dst_cid, src_cid as u64, dst_port, src_port);
@@ -419,9 +526,8 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
     let Some(ep) = target else {
         return;
     };
+    let mut cleared_connecting = false;
     {
-        const LINUX_ECONNRESET: i32 = 104;
-        const LINUX_ECONNREFUSED: i32 = 111;
         let mut st = ep.state.lock();
         let flags = { hdr.flags };
         let was_connecting = st
@@ -448,6 +554,9 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
                 if was_connecting && st.so_error == 0 {
                     st.so_error = LINUX_ECONNREFUSED;
                 }
+                if st.connect_deadline_ns.take().is_some() {
+                    cleared_connecting = true;
+                }
                 if let Some(conn) = st.conn.as_mut() {
                     conn.state = VsockConnState::Closed;
                 }
@@ -458,10 +567,16 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
             }
             if op == VIRTIO_VSOCK_OP_RESPONSE {
                 st.so_error = 0;
+                if st.connect_deadline_ns.take().is_some() {
+                    cleared_connecting = true;
+                }
             } else if op == VIRTIO_VSOCK_OP_RST {
                 st.peer_shut_rd = true;
                 st.peer_shut_wr = true;
                 st.peer_closed = true;
+                if st.connect_deadline_ns.take().is_some() {
+                    cleared_connecting = true;
+                }
                 if st.so_error == 0 {
                     st.so_error = if was_connecting {
                         LINUX_ECONNREFUSED
@@ -471,6 +586,9 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
                 }
             }
         }
+    }
+    if cleared_connecting {
+        dec_vsock_connecting_count();
     }
     ep.notify_waiters();
 }
@@ -535,6 +653,9 @@ impl Drop for VsockSocketFile {
             } else {
                 None
             };
+            if st.connect_deadline_ns.take().is_some() {
+                dec_vsock_connecting_count();
+            }
             if let Some(conn) = st.conn.as_mut() {
                 conn.state = VsockConnState::Closed;
             }
@@ -685,14 +806,8 @@ impl crate::process::FileOps for VsockSocketFile {
     fn poll_arm(&self) -> crate::poll::PollArm {
         unsafe fn probe_vsock(ptr: *const ()) -> crate::poll::PollStatus {
             let ep = &*(ptr as *const VsockEndpoint);
-            let st = ep.state.lock();
-            crate::poll::PollStatus {
-                readable: st.readable(),
-                writable: st.writable() || (!st.listening && st.so_error != 0),
-                hup: st.peer_closed,
-                err: st.so_error != 0,
-                rdhup: st.peer_shut_wr || st.peer_closed,
-            }
+            let _ = expire_endpoint_if_overdue(ep, false, false);
+            ep.state.lock().poll_status()
         }
         unsafe fn clone_vsock(ptr: *const ()) -> *const () {
             Arc::increment_strong_count(ptr as *const VsockEndpoint);
@@ -719,21 +834,27 @@ impl crate::process::FileOps for VsockSocketFile {
     }
 
     fn try_poll_ready_fast(&self, events: u16) -> Option<u16> {
-        let st = self.endpoint.state.lock();
+        let _ = expire_endpoint_if_overdue(&self.endpoint, false, false);
+        let status = self.endpoint.state.lock().poll_status();
         let mut ready = 0u16;
-        if st.readable() {
+        if status.readable {
             ready |= (crate::poll::POLLIN | crate::poll::POLLRDNORM) as u16;
         }
-        if st.peer_shut_wr || st.peer_closed {
+        if status.rdhup {
             ready |= crate::poll::POLLRDHUP as u16;
         }
-        if st.peer_closed {
-            ready |= crate::poll::POLLHUP as u16;
-        }
-        if st.writable() {
+        if status.writable {
             ready |= (crate::poll::POLLOUT | crate::poll::POLLWRNORM) as u16;
         }
-        Some(ready & events)
+        ready &= events;
+        // POSIX/Linux poll(2): POLLERR and POLLHUP are always reported unconditionally.
+        if status.err {
+            ready |= crate::poll::POLLERR as u16;
+        }
+        if status.hup {
+            ready |= crate::poll::POLLHUP as u16;
+        }
+        Some(ready)
     }
 }
 
@@ -891,6 +1012,7 @@ pub(super) fn sys_vsock_bind(
     let mut raw = [0u8; SOCKADDR_VM_LEN];
     crate::usercopy::copy_from_user_safe(&mut raw, addr).map_err(|_| SyscallError::EFAULT)?;
     let svm = SockAddrVm::decode(&raw)?;
+    let _ = expire_endpoint_if_overdue(&resolved.endpoint, false, false);
     let local_cid = virtio_vsock::local_cid() as u32;
     if svm.cid != VMADDR_CID_ANY && svm.cid != VMADDR_CID_LOCAL as u32 && svm.cid != local_cid {
         return Err(SyscallError::EADDRNOTAVAIL);
@@ -1036,6 +1158,7 @@ pub(super) fn sys_vsock_connect(
     lsm_ctx.remote_port = svm.port as u16;
     lsm::hook_net_connect(&resolved.ctx, &lsm_ctx).map_err(lsm_error_to_syscall)?;
 
+    let _ = expire_endpoint_if_overdue(&resolved.endpoint, false, false);
     let local_cid = virtio_vsock::local_cid() as u32;
     let ns_id = resolved.endpoint.net_ns_id;
     let is_local = svm.cid == VMADDR_CID_LOCAL as u32 || svm.cid == local_cid;
@@ -1047,7 +1170,7 @@ pub(super) fn sys_vsock_connect(
         // Atomically reserve an unused ephemeral port (when unbound) in `VSOCK_BOUND_PORTS`
         // and verify global `(local_port, peer_cid, peer_port)` uniqueness in `VSOCK_HOST_CONNS`
         // across all namespaces before registering the remote connection.
-        let (req_hdr, auto_bound_port) = {
+        let (req_hdr, auto_bound_port, deadline_ns) = {
             let mut bound_ports = VSOCK_BOUND_PORTS.lock();
             bound_ports.retain(|(_, _, _, w)| w.strong_count() > 0);
             let mut conns = VSOCK_HOST_CONNS.lock();
@@ -1103,6 +1226,7 @@ pub(super) fn sys_vsock_connect(
             let client_conn =
                 VsockConnection::new(local_cid as u64, client_port, svm.cid as u64, svm.port);
             let req_hdr = client_conn.build_connect_request();
+            let deadline_ns = crate::time::monotonic_ns().saturating_add(VSOCK_CONNECT_TIMEOUT_NS);
             st.peer_cid = svm.cid;
             st.peer_port = svm.port;
             st.conn = Some(client_conn);
@@ -1110,13 +1234,17 @@ pub(super) fn sys_vsock_connect(
             st.peer_shut_wr = false;
             st.peer_shut_rd = false;
             st.peer_closed = false;
+            st.so_error = 0;
+            st.connect_deadline_ns = Some(deadline_ns);
+            // lint-fetch-add: allow (bounded by active connecting VSOCK sockets)
+            VSOCK_CONNECTING_COUNT.fetch_add(1, Ordering::AcqRel);
             conns.push((
                 client_port,
                 svm.cid,
                 svm.port,
                 Arc::downgrade(&resolved.endpoint),
             ));
-            (req_hdr, auto_bound)
+            (req_hdr, auto_bound, deadline_ns)
         };
         let epoch_before_send = resolved.endpoint.wait_q.wake_epoch();
         if transport.send_packet(&req_hdr, &[]).is_err() {
@@ -1131,6 +1259,9 @@ pub(super) fn sys_vsock_connect(
                     .is_some_and(|e| !Arc::ptr_eq(&e, &resolved.endpoint))
             });
             let mut st = resolved.endpoint.state.lock();
+            if st.connect_deadline_ns.take().is_some() {
+                dec_vsock_connecting_count();
+            }
             st.conn = None;
             st.remote_transport = false;
             if auto_bound_port {
@@ -1144,7 +1275,6 @@ pub(super) fn sys_vsock_connect(
         }
         // Wait for host RESPONSE or RST via `deliver_host_vsock_packet`.
         let mut epoch = epoch_before_send;
-        let deadline_ns = crate::time::monotonic_ns().saturating_add(5_000_000_000);
         loop {
             transport.poll_rx();
             {
@@ -1155,8 +1285,13 @@ pub(super) fn sys_vsock_connect(
                         return Ok(0);
                     }
                     if conn.state == VsockConnState::Closed || st.peer_closed {
+                        let err = if st.so_error == LINUX_ETIMEDOUT {
+                            SyscallError::ETIMEDOUT
+                        } else {
+                            SyscallError::ECONNREFUSED
+                        };
                         st.so_error = 0;
-                        return Err(SyscallError::ECONNREFUSED);
+                        return Err(err);
                     }
                 } else {
                     st.so_error = 0;
@@ -1165,6 +1300,7 @@ pub(super) fn sys_vsock_connect(
             }
             let now = crate::time::monotonic_ns();
             if now >= deadline_ns {
+                let _ = expire_endpoint_if_overdue(&resolved.endpoint, true, true);
                 return Err(SyscallError::ETIMEDOUT);
             }
             if let Some(pid) = current_pid() {
@@ -1180,7 +1316,10 @@ pub(super) fn sys_vsock_connect(
                 net::WaitOutcome::Woken => {
                     epoch = resolved.endpoint.wait_q.wake_epoch();
                 }
-                net::WaitOutcome::TimedOut => return Err(SyscallError::ETIMEDOUT),
+                net::WaitOutcome::TimedOut => {
+                    let _ = expire_endpoint_if_overdue(&resolved.endpoint, true, true);
+                    return Err(SyscallError::ETIMEDOUT);
+                }
                 net::WaitOutcome::Interrupted => return Err(SyscallError::EINTR),
                 net::WaitOutcome::Closed => return Err(SyscallError::ECONNREFUSED),
                 net::WaitOutcome::NoProcess => return Err(SyscallError::EINPROGRESS),
@@ -1325,6 +1464,7 @@ pub(super) fn sys_vsock_connect(
             shut_rd: false,
             shut_wr: false,
             so_error: 0,
+            connect_deadline_ns: None,
         },
     ) {
         Ok(ep) => ep,
@@ -1906,6 +2046,7 @@ pub(super) fn sys_vsock_getsockopt(
             if let Some(transport) = virtio_vsock::host_transport() {
                 transport.poll_rx();
             }
+            let _ = expire_endpoint_if_overdue(&resolved.endpoint, false, false);
             let mut st = resolved.endpoint.state.lock();
             core::mem::take(&mut st.so_error)
         }
@@ -2005,6 +2146,9 @@ pub(super) fn sys_vsock_shutdown(resolved: &ResolvedVsockFd, how: i32) -> Syscal
 
     let (peer, remote_shut_hdr) = {
         let mut st = resolved.endpoint.state.lock();
+        if !st.is_connected() {
+            return Err(SyscallError::ENOTCONN);
+        }
         if how == 0 || how == 2 {
             st.shut_rd = true;
         }

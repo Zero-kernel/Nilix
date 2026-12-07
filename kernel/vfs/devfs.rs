@@ -2490,13 +2490,6 @@ pub(crate) struct DevFdEntryInode {
     fd_num: i32,
 }
 
-impl DevFdEntryInode {
-    #[inline]
-    pub(crate) fn fd_num(&self) -> i32 {
-        self.fd_num
-    }
-}
-
 impl Inode for DevFdEntryInode {
     fn ino(&self) -> u64 {
         self.ino

@@ -1180,12 +1180,14 @@ impl SharedFileOffset {
 
     #[inline]
     pub(crate) fn has_special_endpoint(&self) -> bool {
+        // Regular `/dev/fuse` files carry `fuse_open` state and MUST reopen via
+        // `FuseInode::open(flags, prepared)` so requested open flags (e.g. `O_TRUNC`)
+        // take effect; only stateful device/FIFO/loop endpoints bypass inode reopen.
         self.fifo_end().is_some()
             || self.pty_end().is_some()
             || self.tuntap_end().is_some()
             || self.fuse_end().is_some()
             || self.evdev_end().is_some()
-            || self.fuse_open().is_some()
             || self.has_loop_open()
     }
 
@@ -1579,14 +1581,43 @@ impl PreparedFileHandle {
     }
 
     /// Rebind a `PreparedFileHandle` from `/dev/fd/<N>` onto the target `FileHandle`'s
-    /// owning filesystem/mount while preserving the caller's authorization `OperationContext`
-    /// and acquiring a writable-mount guard on the target mount when needed.
+    /// owning filesystem/mount while preserving the caller's authorization `OperationContext`,
+    /// re-evaluating Landlock's truncate restriction against the pinned target, and acquiring
+    /// a writable-mount guard on the target mount when needed.
     pub(crate) fn rebind_from_handle(
         mut self,
         src: &FileHandle,
         flags: OpenFlags,
     ) -> Result<Self, FsError> {
         let owner = src.offset.owner().clone();
+        // Preserve any Landlock truncate restriction already on `src`, AND re-check
+        // the current task's Landlock domain against the pinned target hierarchy
+        // (not the `/dev/fd` alias) for both `O_TRUNC` and subsequent `ftruncate`.
+        let mut allow_truncate = self.landlock_allow_truncate && src.landlock_allows_truncate();
+        if allow_truncate {
+            if let Some(ref ctx) = self.context {
+                if let Some(ref domain) = ctx.landlock_domain {
+                    if domain.has_fs_restrictions() {
+                        allow_truncate = match &owner {
+                            FileLifetime::Mount(mount) => crate::manager::VFS
+                                .landlock_allows_target_truncate(
+                                    ctx,
+                                    mount,
+                                    &src.inode,
+                                    src.offset.parent_dir(),
+                                ),
+                            FileLifetime::Filesystem(_) => domain
+                                .fs_evaluator()
+                                .permits(kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE),
+                        };
+                    }
+                }
+            }
+        }
+        self.landlock_allow_truncate = allow_truncate;
+        if flags.is_truncate() && flags.is_writable() && !allow_truncate {
+            return Err(FsError::PermDenied);
+        }
         self.writer_guard = None;
         if flags.is_writable() && !flags.is_path() && !src.is_special_cached() {
             if let FileLifetime::Mount(ref mount) = owner {

@@ -4597,7 +4597,7 @@ pub(super) fn sys_recvfrom_resolved(
 ///
 /// Returns `(bytes_copied, msg_flags)` where `msg_flags` sets `MSG_TRUNC` when
 /// a UDP datagram was larger than the total iovec capacity.
-fn recv_vsock_into_iovecs(
+pub(super) fn recv_vsock_into_iovecs(
     vsock: &super::vsock_sock::ResolvedVsockFd,
     iovs: &[Iovec],
     total_cap: usize,
@@ -5190,9 +5190,6 @@ pub(super) fn sys_recvmsg(fd: i32, msg: *mut MsgHdr, flags: i32) -> SyscallResul
             return Err(SyscallError::EINVAL);
         }
         let hdr = read_msghdr_from_user(msg as *const MsgHdr)?;
-        if hdr.msg_controllen != 0 {
-            return Err(SyscallError::EOPNOTSUPP);
-        }
         if (hdr.msg_namelen as i32) < 0 {
             return Err(SyscallError::EINVAL);
         }

@@ -666,6 +666,9 @@ fn finish_open_using(
         return Err(FsError::Busy);
     }
     let context = context.ok_or(FsError::PermDenied)?;
+    if !file.landlock_allows_truncate() {
+        return Err(FsError::PermDenied);
+    }
     if !context.permits(&stat, file.flags().is_readable(), true, false) {
         return Err(FsError::PermDenied);
     }
@@ -1295,7 +1298,6 @@ pub fn register_syscall_callbacks() {
             },
             create_memfd: prepare_syscall_memfd,
             create_sealed_script_memfd: prepare_sealed_script_memfd,
-            verify_dev_fd_binding: |fd| VFS.verify_dev_fd_binding(fd).map_err(fs_error_to_syscall),
             mount: |source, target, fstype, flags, data, has_cap_admin| {
                 VFS.mount_syscall(source, target, fstype, flags, data, has_cap_admin)
             },
