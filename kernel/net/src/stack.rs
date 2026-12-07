@@ -1137,8 +1137,10 @@ fn invoking_hbh_suppresses_icmpv6_error(hbh_payload: &[u8]) -> bool {
                     .get(off)
                     .is_none_or(|&icmp_type| icmp_type < 128 || icmp_type == 137);
             }
-            // Confirmed non-ICMPv6 upper layers (TCP=6, UDP=17, No Next Header=59)
-            6 | 17 | 59 => return false,
+            // Confirmed non-ICMPv6 upper/terminal protocols:
+            // TCP(6), UDP(17), DCCP(33), GRE(47), ESP(50), No Next Header(59),
+            // SCTP(132), UDP-Lite(136)
+            6 | 17 | 33 | 47 | 50 | 59 | 132 | 136 => return false,
             // Unknown extension/upper header: fail closed (suppress error reply)
             _ => return true,
         }
@@ -1470,21 +1472,44 @@ fn process_ipv6_on_if(
                         if !use_v2_report && group.is_unspecified() {
                             // RFC 2710 §5: in MLDv1 mode, schedule per-group timers so a valid
                             // MLDv1 Report heard for one group suppresses only that group.
-                            let mut scheduled_any = false;
+                            // If any group cannot be scheduled (table/admission pressure),
+                            // answer that group immediately (bounded per-group) instead of
+                            // dropping it or falling through on a stale page slice.
+                            let mut immediate_reply: Option<WirePacket> = None;
                             let mut offset = 0usize;
                             loop {
                                 for (idx, &g) in groups[..count].iter().enumerate() {
                                     let delay_ms =
                                         rand_delay((offset + idx) as u64 ^ (g.to_u128() as u64));
-                                    if crate::mld::schedule_mld_query_reply(
+                                    if !crate::mld::schedule_mld_query_reply(
                                         net_ns_id.0,
                                         ingress_ifindex,
                                         g,
                                         now_ms.saturating_add(delay_ms),
                                         false,
                                         &[],
+                                    ) && crate::mld::allow_mld_query_reply(
+                                        net_ns_id.0,
+                                        ingress_ifindex,
+                                        g,
+                                        now_ms,
                                     ) {
-                                        scheduled_any = true;
+                                        let rep = crate::mld::build_mld_v1_report(ll6, g);
+                                        if let Some(frame) =
+                                            build_mld_eth_ipv6_frame(our_mac, ll6, g, &rep)
+                                        {
+                                            stats.inc_icmpv6_tx();
+                                            if immediate_reply.is_none() {
+                                                immediate_reply = Some(frame);
+                                            } else {
+                                                transmit_mld_frame_on_if(
+                                                    net_ns_id.0,
+                                                    ingress_ifindex,
+                                                    frame,
+                                                    now_ms,
+                                                );
+                                            }
+                                        }
                                     }
                                 }
                                 offset += count;
@@ -1505,11 +1530,10 @@ fn process_ipv6_on_if(
                                     break;
                                 }
                             }
-                            if scheduled_any {
-                                return ProcessResult::Handled;
+                            if let Some(frame) = immediate_reply {
+                                return ProcessResult::Reply(PreparedReply::new(frame));
                             }
-                            // Table/admission pressure: fall through to bounded immediate reply
-                            // rather than silently dropping valid memberships.
+                            return ProcessResult::Handled;
                         } else if crate::mld::schedule_mld_query_reply(
                             net_ns_id.0,
                             ingress_ifindex,
@@ -1610,6 +1634,9 @@ fn process_ipv6_on_if(
                         }
                         ProcessResult::Reply(PreparedReply::new(first_frame))
                     } else {
+                        if count == 0 {
+                            return ProcessResult::Handled;
+                        }
                         let report0 = crate::mld::build_mld_v1_report(ll6, groups[0]);
                         let Some(first_frame) =
                             build_mld_eth_ipv6_frame(our_mac, ll6, groups[0], &report0)
@@ -8073,6 +8100,25 @@ fn transmit_ipv6_eth_frame_on_if(
     res
 }
 
+/// Serializes unsolicited MLD state-change transmission with a live-membership
+/// re-check so a drained/preempted leave cannot overtake a newer join on another CPU.
+static MLD_STATE_CHANGE_EMIT_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
+/// Emit one MLD state-change report only if `(is_leave)` still matches current
+/// authoritative membership state under `MLD_STATE_CHANGE_EMIT_LOCK`.
+fn emit_current_mld_state_change(
+    net_ns_id: u64,
+    ifindex: u32,
+    group: Ipv6Addr,
+    is_leave: bool,
+    now_ms: u64,
+) {
+    let _emit_guard = MLD_STATE_CHANGE_EMIT_LOCK.lock();
+    if crate::mld::mld_state_change_still_current(net_ns_id, ifindex, group, is_leave) {
+        emit_single_mld_state_change(net_ns_id, ifindex, group, is_leave, now_ms);
+    }
+}
+
 /// Drain and emit ALL due coalesced delayed MLD Query replies (RFC 3810 §6.2/§6.3)
 /// and unsolicited MLD state-change retransmissions (RFC 3810 §6.1) in bounded batches
 /// so bursts larger than 16 never miss their advertised response deadlines.
@@ -8089,7 +8135,7 @@ pub fn poll_mld_timers(now_ms: u64) {
             break;
         }
         for sc in due_sc.iter().take(n_sc) {
-            emit_single_mld_state_change(sc.net_ns_id, sc.ifindex, sc.group, sc.is_leave, now_ms);
+            emit_current_mld_state_change(sc.net_ns_id, sc.ifindex, sc.group, sc.is_leave, now_ms);
         }
         if n_sc < due_sc.len() {
             break;
@@ -8293,9 +8339,7 @@ pub fn transmit_mld_report(net_ns_id: u64, ifindex: u32, group: Ipv6Addr, is_lea
     if !crate::mld::begin_mld_state_change_announce(net_ns_id, ifindex, group, is_leave, now_ms) {
         return;
     }
-    if crate::mld::mld_state_change_still_current(net_ns_id, ifindex, group, is_leave) {
-        emit_single_mld_state_change(net_ns_id, ifindex, group, is_leave, now_ms);
-    }
+    emit_current_mld_state_change(net_ns_id, ifindex, group, is_leave, now_ms);
 }
 
 /// Compatibility wrapper forwarding to [`transmit_mld_report`] on `eth0`.

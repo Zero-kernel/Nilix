@@ -9235,8 +9235,10 @@ impl SocketTable {
         ));
         if from_deferred {
             // Clear the deferred destination strictly after publishing the active open
-            // under the same operation guard so preparation failures preserve it.
+            // under the same operation guard so preparation failures preserve it, and
+            // wake any blocked `recv()` thread waiting on `sock.waiters`.
             *sock.deferred_tfo_connect.lock() = None;
+            sock.waiters.wake_all();
         }
 
         let result = TcpConnectResult {
@@ -9950,8 +9952,11 @@ impl SocketTable {
             return Ok(None);
         }
 
-        // Can only send FIN from states that allow sending
-        if !tcp_state.control.state.can_send() {
+        // Can only send FIN from states that allow sending (plus early-accepted
+        // RFC 7413 TFO server children in SYN-RECEIVED per RFC 9293 §3.10.4).
+        let tfo_early_syn_rcvd = tcp_state.control.state == TcpState::SynReceived
+            && tcp_state.control.tfo_accepted_early;
+        if !tcp_state.control.state.can_send() && !tfo_early_syn_rcvd {
             return Err(SocketError::InvalidState);
         }
 
@@ -9980,7 +9985,7 @@ impl SocketTable {
         .map_err(|_| SocketError::NoMemory)?;
 
         let next_state = match tcp_state.control.state {
-            TcpState::Established => TcpState::FinWait1,
+            TcpState::Established | TcpState::SynReceived => TcpState::FinWait1,
             TcpState::CloseWait => TcpState::LastAck,
             other => other, // Should not happen due to can_send() check
         };
@@ -10066,9 +10071,33 @@ impl SocketTable {
         }
 
         loop {
-            let waiters = sock
-                .tcp_data_waiters()
-                .ok_or(RecvTransactionError::Socket(SocketError::Closed))?;
+            let Some(waiters) = sock.tcp_data_waiters() else {
+                // Linux tcp(7): a deferred `TCP_FASTOPEN_CONNECT` socket has not
+                // yet created its TCB until the first write/send transmits SYN+DATA.
+                // Nonblocking `recv` returns `WouldBlock` (`EAGAIN`); blocking `recv`
+                // waits on `sock.waiters` for another thread's write or socket close.
+                if sock.has_deferred_tfo_connect() {
+                    if timeout_ns == Some(0) {
+                        return Err(RecvTransactionError::Socket(SocketError::WouldBlock));
+                    }
+                    match sock.waiters.wait_with_timeout(timeout_ns) {
+                        WaitOutcome::Woken => continue,
+                        WaitOutcome::TimedOut => {
+                            return Err(RecvTransactionError::Socket(SocketError::Timeout))
+                        }
+                        WaitOutcome::Closed => {
+                            return Err(RecvTransactionError::Socket(SocketError::Closed))
+                        }
+                        WaitOutcome::NoProcess => {
+                            return Err(RecvTransactionError::Socket(SocketError::NoProcess))
+                        }
+                        WaitOutcome::Interrupted => {
+                            return Err(RecvTransactionError::Socket(SocketError::Interrupted))
+                        }
+                    }
+                }
+                return Err(RecvTransactionError::Socket(SocketError::Closed));
+            };
 
             {
                 // Serialize syscall consumers across the LSM gap. RX/ACK paths
@@ -10302,9 +10331,33 @@ impl SocketTable {
         }
 
         loop {
-            let waiters = sock
-                .tcp_data_waiters()
-                .ok_or(RecvTransactionError::Socket(SocketError::Closed))?;
+            let Some(waiters) = sock.tcp_data_waiters() else {
+                // Linux tcp(7): a deferred `TCP_FASTOPEN_CONNECT` socket has not
+                // yet created its TCB until the first write/send transmits SYN+DATA.
+                // Nonblocking `recv` returns `WouldBlock` (`EAGAIN`); blocking `recv`
+                // waits on `sock.waiters` for another thread's write or socket close.
+                if sock.has_deferred_tfo_connect() {
+                    if timeout_ns == Some(0) {
+                        return Err(RecvTransactionError::Socket(SocketError::WouldBlock));
+                    }
+                    match sock.waiters.wait_with_timeout(timeout_ns) {
+                        WaitOutcome::Woken => continue,
+                        WaitOutcome::TimedOut => {
+                            return Err(RecvTransactionError::Socket(SocketError::Timeout))
+                        }
+                        WaitOutcome::Closed => {
+                            return Err(RecvTransactionError::Socket(SocketError::Closed))
+                        }
+                        WaitOutcome::NoProcess => {
+                            return Err(RecvTransactionError::Socket(SocketError::NoProcess))
+                        }
+                        WaitOutcome::Interrupted => {
+                            return Err(RecvTransactionError::Socket(SocketError::Interrupted))
+                        }
+                    }
+                }
+                return Err(RecvTransactionError::Socket(SocketError::Closed));
+            };
 
             {
                 let _operation = self.lock_socket_operation(sock);
@@ -10982,6 +11035,45 @@ impl SocketTable {
                                     tcp_state.control.fin_sent_time = now_ms;
                                     tcp_state.control.fin_retries = 0;
                                     tcp_state.control.state = TcpState::LastAck;
+                                    let src_opt = (!local_ip.is_unspecified()).then_some(local_ip);
+                                    fin_to_send =
+                                        Some((src_opt, remote_ip, fin_segment, sock.net_ns_id.0));
+                                } else {
+                                    keep_registered = false;
+                                }
+                            }
+                        }
+                        TcpState::SynReceived if tcp_state.control.tfo_accepted_early => {
+                            // RFC 9293 §3.10.4 / RFC 7413 §4.2.2: preserve an early-accepted
+                            // Fast Open server child when the application closes before the
+                            // client's final ACK arrives, queuing FIN behind any early reply
+                            // and keeping the retransmission queue registered until FIN/ACK.
+                            keep_registered = true;
+                            if !tcp_state.control.fin_sent {
+                                let seq = tcp_state.control.snd_nxt;
+                                let ack = tcp_state.control.rcv_nxt;
+                                let advertised_wnd = Self::current_adv_window(&tcp_state.control);
+                                let now_ms = self.time_wait_now();
+                                let fin_segment = Self::try_build_tcb_segment(
+                                    &mut tcp_state.control,
+                                    local_ip,
+                                    remote_ip,
+                                    local_port,
+                                    remote_port,
+                                    seq,
+                                    ack,
+                                    TCP_FLAG_FIN | TCP_FLAG_ACK,
+                                    advertised_wnd,
+                                    &[],
+                                    now_ms,
+                                );
+                                if let Ok(fin_segment) = fin_segment {
+                                    tcp_state.control.snd_nxt =
+                                        tcp_state.control.snd_nxt.wrapping_add(1);
+                                    tcp_state.control.fin_sent = true;
+                                    tcp_state.control.fin_sent_time = now_ms;
+                                    tcp_state.control.fin_retries = 0;
+                                    tcp_state.control.state = TcpState::FinWait1;
                                     let src_opt = (!local_ip.is_unspecified()).then_some(local_ip);
                                     fin_to_send =
                                         Some((src_opt, remote_ip, fin_segment, sock.net_ns_id.0));
@@ -11913,14 +12005,28 @@ impl SocketTable {
                             | TcpState::Closing
                             | TcpState::LastAck
                     ) {
+                        let was_early_tfo = tcp_state.control.tfo_accepted_early;
+                        let was_detached_tfo = tcp_state.control.tfo_detached_from_listener;
                         tcp_state.control.state = TcpState::Closed;
                         drop(guard);
 
                         // Record pending async error for getsockopt(SO_ERROR).
                         if old_state == TcpState::SynSent {
                             sock.set_pending_error(111); // ECONNREFUSED
-                        } else if old_state == TcpState::Established {
+                        } else if old_state == TcpState::Established
+                            || (old_state == TcpState::SynReceived
+                                && was_early_tfo
+                                && was_detached_tfo)
+                        {
                             sock.set_pending_error(104); // ECONNRESET
+                        }
+
+                        // When RST aborts an unaccepted early-published TFO child still
+                        // queued in `accept_queue`, mark it closed so `poll_accept_ready`
+                        // retires it instead of handing out a TCB-less descriptor.
+                        if old_state == TcpState::SynReceived && was_early_tfo && !was_detached_tfo
+                        {
+                            sock.mark_closed();
                         }
 
                         // When RST aborts a SynReceived connection,
