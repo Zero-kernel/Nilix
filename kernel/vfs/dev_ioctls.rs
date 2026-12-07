@@ -859,9 +859,11 @@ const DM_IOCTL_HDR_SIZE: usize = 312;
 const DM_READONLY_FLAG: u32 = 1 << 0;
 const DM_SUSPEND_FLAG: u32 = 1 << 1;
 const DM_ACTIVE_PRESENT_FLAG: u32 = 1 << 5;
-const DM_QUERY_INACTIVE_TABLE_FLAG: u32 = 1 << 4;
+const DM_STATUS_TABLE_FLAG: u32 = 1 << 4;
 const DM_INACTIVE_PRESENT_FLAG: u32 = 1 << 6;
 const DM_BUFFER_FULL_FLAG: u32 = 1 << 8;
+/// Linux `<linux/dm-ioctl.h>`: `DM_QUERY_INACTIVE_TABLE_FLAG = (1 << 12)`.
+const DM_QUERY_INACTIVE_TABLE_FLAG: u32 = 1 << 12;
 
 /// Serializes DM device creation/publication against concurrent removal across
 /// `GLOBAL_DM_REGISTRY`, `block`, and `devfs`.
@@ -1056,6 +1058,7 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                 .set_suspended(name, suspend)
                 .map_err(|e| match e {
                     block::BlockError::NotFound => SyscallError::ENOENT,
+                    block::BlockError::Busy => SyscallError::EBUSY,
                     _ => SyscallError::EINVAL,
                 })?;
             fill_dm_hdr_status(&mut hdr, &info, false);
@@ -1614,12 +1617,14 @@ mod tests {
             ((block::dm::DM_DEV_MAJOR as u64) << 8) | 3
         );
         fill_dm_hdr_status(&mut dm_hdr, &info, true);
+        assert_eq!(DM_STATUS_TABLE_FLAG, 1 << 4);
+        assert_eq!(DM_QUERY_INACTIVE_TABLE_FLAG, 1 << 12);
         assert_eq!(get_u32(&dm_hdr, 20), 1);
         assert_eq!(
             get_u32(&dm_hdr, 28),
             DM_READONLY_FLAG
                 | DM_SUSPEND_FLAG
-                | DM_QUERY_INACTIVE_TABLE_FLAG
+                | (1 << 12)
                 | DM_ACTIVE_PRESENT_FLAG
                 | DM_INACTIVE_PRESENT_FLAG
         );

@@ -13412,6 +13412,13 @@ pub fn request_exit_group_atomic(
     marked
 }
 
+/// Kernel-held, pre-populated, write-sealed read-only script memfd waiting to be
+/// published into the exec'ing task's private FD table once sibling access ends.
+pub struct PendingAppraisedScript {
+    pub(crate) placeholder: Vec<u8>,
+    pub(crate) prepared: crate::syscall::PreparedVfsOpen,
+}
+
 /// exec step 2: an exec that a non-leader T hands its group leader L,
 /// which runs it under the group's PID (the PID fixes the kernel stack and
 /// every PID-keyed registration, so T cannot take it over). Built by T,
@@ -13425,6 +13432,8 @@ pub struct ExecHandoff {
     /// N4: Pre-admitted VFS-resolved canonical `/proc/[pid]/exe` path for the
     /// final ELF leaf (`None` for anonymous `sys_spawn_image`).
     pub(crate) exe_path: Option<PreparedExePath>,
+    /// Unpublished, sealed IMA-appraised script descriptors transferred to the leader.
+    pub(crate) pending_scripts: Vec<PendingAppraisedScript>,
     pub(crate) thread: HandoffThreadState,
     /// The exec front-end's staging admission; held until L's exec returns.
     pub(crate) peak: Option<mm::TransientPeakGuard>,
@@ -13516,6 +13525,7 @@ impl ExecHandoff {
         envp: Vec<Vec<u8>>,
         execfn: Vec<u8>,
         exe_path: Option<PreparedExePath>,
+        pending_scripts: Vec<PendingAppraisedScript>,
         thread: HandoffThreadState,
         peak: Option<mm::TransientPeakGuard>,
         stub_va: u64,
@@ -13527,6 +13537,7 @@ impl ExecHandoff {
             envp,
             execfn,
             exe_path,
+            pending_scripts,
             thread,
             peak,
             stub_va,
@@ -13820,6 +13831,8 @@ pub struct TakenExecHandoff {
     /// N4: Pre-admitted VFS-resolved canonical `/proc/[pid]/exe` path
     /// (`None` for anonymous `sys_spawn_image`).
     pub exe_path: Option<PreparedExePath>,
+    /// Unpublished, sealed IMA-appraised script descriptors transferred to the leader.
+    pub pending_scripts: Vec<PendingAppraisedScript>,
     /// The exec'ing thread's staging admission; drop after the exec.
     pub peak: Option<mm::TransientPeakGuard>,
     /// Former global TID of the exec'ing non-leader thread (for `PTRACE_EVENT_EXEC`).
@@ -13855,6 +13868,7 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
             envp,
             execfn,
             exe_path,
+            pending_scripts,
             thread,
             peak,
             ..
@@ -13916,6 +13930,7 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
                 envp,
                 execfn,
                 exe_path,
+                pending_scripts,
                 peak,
                 exec_former_tid: thread.exec_former_tid,
                 exec_former_tid_in_tracer_ns: thread.exec_former_tid_in_tracer_ns,
@@ -20117,6 +20132,7 @@ mod thread_group_tests {
                     Some(
                         PreparedExePath::try_new("/mnt/test/bin/busybox", None).expect("exe_path"),
                     ),
+                    Vec::new(),
                     state,
                     None,
                     0x7FFF_FFFF_E000,
@@ -20211,6 +20227,7 @@ mod thread_group_tests {
                     Vec::new(),
                     b"/exec".to_vec(),
                     None,
+                    Vec::new(),
                     state,
                     None,
                     0x7FFF_FFFF_E000,

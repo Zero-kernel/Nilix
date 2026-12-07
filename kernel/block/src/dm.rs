@@ -18,7 +18,6 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
 use mm::{AdmittedVec, HeapClass};
 use spin::{Mutex, RwLock};
 
@@ -333,6 +332,12 @@ struct DmTableState {
     suspended: bool,
 }
 
+struct DmHolderGate {
+    open_holders: u32,
+    mount_holders: u32,
+    removing: bool,
+}
+
 /// Device-mapper virtual block device with atomic live table reload (`active`/`inactive`).
 pub struct DmDevice {
     name: String,
@@ -340,8 +345,9 @@ pub struct DmDevice {
     state: RwLock<DmTableState>,
     /// Serializes partial-sector byte RMW writes while pinning one table generation.
     rmw_lock: Mutex<()>,
-    /// Active open file descriptor holder count preventing live device removal.
-    open_holders: AtomicU32,
+    /// Atomic holder admission and removal gate preventing concurrent open/mount
+    /// claims once device removal begins and blocking sector-size changes while mounted.
+    holder_gate: Mutex<DmHolderGate>,
 }
 
 /// Derive a deterministic 512-byte (or `sector_size`-byte) ChaCha-like sector
@@ -425,7 +431,11 @@ impl DmDevice {
                 suspended: false,
             }),
             rmw_lock: Mutex::new(()),
-            open_holders: AtomicU32::new(0),
+            holder_gate: Mutex::new(DmHolderGate {
+                open_holders: 0,
+                mount_holders: 0,
+                removing: false,
+            }),
         })
         .map_err(|_| BlockError::NoMem)
     }
@@ -450,7 +460,11 @@ impl DmDevice {
                 suspended: false,
             }),
             rmw_lock: Mutex::new(()),
-            open_holders: AtomicU32::new(0),
+            holder_gate: Mutex::new(DmHolderGate {
+                open_holders: 0,
+                mount_holders: 0,
+                removing: false,
+            }),
         })
         .map_err(|_| BlockError::NoMem)
     }
@@ -484,29 +498,69 @@ impl DmDevice {
                 suspended: false,
             }),
             rmw_lock: Mutex::new(()),
-            open_holders: AtomicU32::new(0),
+            holder_gate: Mutex::new(DmHolderGate {
+                open_holders: 0,
+                mount_holders: 0,
+                removing: false,
+            }),
         })
         .map_err(|_| BlockError::NoMem)
     }
 
-    /// Increment open file descriptor holder count (`DM_DEV_REMOVE` returns `EBUSY` while > 0).
+    /// Atomically claim an open file descriptor holder, failing closed once
+    /// device removal has started.
     pub fn inc_open_holders(&self) -> Result<(), BlockError> {
-        self.open_holders
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
-            .map(|_| ())
-            .map_err(|_| BlockError::Busy)
+        let mut g = self.holder_gate.lock();
+        if g.removing {
+            return Err(BlockError::Offline);
+        }
+        g.open_holders = g.open_holders.checked_add(1).ok_or(BlockError::Busy)?;
+        Ok(())
     }
 
-    /// Decrement open file descriptor holder count when an open block handle drops.
+    /// Release an open file descriptor holder when an open block handle drops.
     pub fn dec_open_holders(&self) {
-        let _ = self
-            .open_holders
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+        let mut g = self.holder_gate.lock();
+        g.open_holders = g.open_holders.saturating_sub(1);
     }
 
-    /// Current open file descriptor holder count.
+    /// Atomically claim a filesystem mount holder (ext2/FAT32), failing closed
+    /// once device removal has started and pinning the active logical sector size.
+    pub fn try_acquire_mount_holder(&self) -> Result<(), BlockError> {
+        let mut g = self.holder_gate.lock();
+        if g.removing {
+            return Err(BlockError::Busy);
+        }
+        g.mount_holders = g.mount_holders.checked_add(1).ok_or(BlockError::Busy)?;
+        Ok(())
+    }
+
+    /// Release a filesystem mount holder on unmount / mount failure.
+    pub fn release_mount_holder(&self) {
+        let mut g = self.holder_gate.lock();
+        g.mount_holders = g.mount_holders.saturating_sub(1);
+    }
+
+    /// Return `true` iff at least one mounted filesystem currently leases this DM device.
+    pub fn has_mount_holders(&self) -> bool {
+        self.holder_gate.lock().mount_holders > 0
+    }
+
+    /// Atomically close holder admission and mark this device as removing when
+    /// zero open and mount holders exist.
+    pub fn try_begin_removal(&self) -> Result<(), BlockError> {
+        let mut g = self.holder_gate.lock();
+        if g.removing || g.open_holders > 0 || g.mount_holders > 0 {
+            return Err(BlockError::Busy);
+        }
+        g.removing = true;
+        Ok(())
+    }
+
+    /// Total active holder count (open file descriptors + mounted filesystems).
     pub fn open_holders(&self) -> u32 {
-        self.open_holders.load(Ordering::Acquire)
+        let g = self.holder_gate.lock();
+        g.open_holders.saturating_add(g.mount_holders)
     }
 
     /// Return `true` if `entries` reference `forbidden_name` directly or transitively
@@ -567,6 +621,14 @@ impl DmDevice {
         }
         let table = DmTable::try_new(sector_size, read_only, entries)?;
         let mut st = self.state.write();
+        let cur_ssz = st
+            .active
+            .as_ref()
+            .map(|t| t.sector_size)
+            .unwrap_or(DEFAULT_SECTOR_SIZE);
+        if sector_size != cur_ssz && self.holder_gate.lock().mount_holders > 0 {
+            return Err(BlockError::Busy);
+        }
         st.inactive = Some(table);
         Ok(())
     }
@@ -597,16 +659,28 @@ impl DmDevice {
 
     /// Suspend (`suspend = true`) or resume (`suspend = false`, atomically activating
     /// any staged `inactive` table after draining in-flight I/O via the write lock).
-    pub fn set_suspended(&self, suspend: bool) {
+    /// Rejects incompatible sector-size promotion while a mounted filesystem holds the device.
+    pub fn set_suspended(&self, suspend: bool) -> Result<(), BlockError> {
         let mut st = self.state.write();
         if suspend {
             st.suspended = true;
-        } else {
-            if let Some(next_table) = st.inactive.take() {
-                st.active = Some(next_table);
-            }
-            st.suspended = false;
+            return Ok(());
         }
+        if let Some(ref next_table) = st.inactive {
+            let cur_ssz = st
+                .active
+                .as_ref()
+                .map(|t| t.sector_size)
+                .unwrap_or(DEFAULT_SECTOR_SIZE);
+            if next_table.sector_size != cur_ssz && self.holder_gate.lock().mount_holders > 0 {
+                return Err(BlockError::Busy);
+            }
+        }
+        if let Some(next_table) = st.inactive.take() {
+            st.active = Some(next_table);
+        }
+        st.suspended = false;
+        Ok(())
     }
 
     fn snapshot_counts(&self) -> (u32, u32, bool, bool) {
@@ -1025,8 +1099,15 @@ impl DmControlRegistry {
                 .ok_or(BlockError::NotFound)?;
             (slot.dev_name.clone(), slot.device.sector_size())
         };
-        if sector_size != cur_ssz && self.has_dependent(&dev_name) {
-            return Err(BlockError::Invalid);
+        if sector_size != cur_ssz
+            && (self.has_dependent(&dev_name)
+                || self
+                    .slots
+                    .iter()
+                    .find(|s| s.name == name)
+                    .is_some_and(|s| s.device.has_mount_holders()))
+        {
+            return Err(BlockError::Busy);
         }
         let slot = self
             .slots
@@ -1056,7 +1137,7 @@ impl DmControlRegistry {
         if !suspended {
             if let Some(new_ssz) = next_ssz {
                 if new_ssz != cur_ssz && self.has_dependent(&dev_name) {
-                    return Err(BlockError::Invalid);
+                    return Err(BlockError::Busy);
                 }
             }
         }
@@ -1065,7 +1146,7 @@ impl DmControlRegistry {
             .iter()
             .find(|s| s.name == name)
             .ok_or(BlockError::NotFound)?;
-        slot.device.set_suspended(suspended);
+        slot.device.set_suspended(suspended)?;
         Ok(slot.info())
     }
 
@@ -1110,11 +1191,11 @@ impl DmControlRegistry {
             .iter()
             .position(|s| s.name == name)
             .ok_or(BlockError::NotFound)?;
-        if self.has_dependent(&self.slots[pos].dev_name)
-            || self.slots[pos].device.open_holders() > 0
-        {
+        if self.has_dependent(&self.slots[pos].dev_name) {
             return Err(BlockError::Busy);
         }
+        // Atomically close new open/mount holder admission and confirm zero live holders.
+        self.slots[pos].device.try_begin_removal()?;
         let slot = self.slots.remove(pos);
         Ok(slot.dev_name)
     }
@@ -1128,11 +1209,14 @@ impl DmControlRegistry {
     pub fn remove_all(&mut self) -> Vec<String> {
         let mut removed = Vec::new();
         loop {
-            let removable = self
-                .slots
-                .iter()
-                .position(|s| s.device.open_holders() == 0 && !self.has_dependent(&s.dev_name));
-            let Some(pos) = removable else {
+            let mut next_pos = None;
+            for (idx, s) in self.slots.iter().enumerate() {
+                if !self.has_dependent(&s.dev_name) && s.device.try_begin_removal().is_ok() {
+                    next_pos = Some(idx);
+                    break;
+                }
+            }
+            let Some(pos) = next_pos else {
                 break;
             };
             let slot = self.slots.remove(pos);

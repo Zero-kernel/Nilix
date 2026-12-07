@@ -1,13 +1,12 @@
 //! One stable authorization and filesystem snapshot for a pathname operation.
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use kernel_core::fs_context::FsContextState;
 use kernel_core::process::{CredentialAuthorization, ProcessArc};
 use kernel_core::{current_pid, get_process, MountNamespace, UserNamespace};
 use mm::{AdmittedVec, HeapClass};
 
 use crate::types::{FileMode, FsError, Stat};
-
-const MAX_ACTIVE_OP_CREDS: usize = 128;
 
 #[derive(Clone, Copy)]
 struct ActiveOpCredEntry {
@@ -16,58 +15,7 @@ struct ActiveOpCredEntry {
     fsgid: u32,
 }
 
-struct ActiveOpCredsTable {
-    entries: [ActiveOpCredEntry; MAX_ACTIVE_OP_CREDS],
-    len: usize,
-}
-
-impl ActiveOpCredsTable {
-    const fn new() -> Self {
-        Self {
-            entries: [ActiveOpCredEntry {
-                pid: 0,
-                fsuid: 0,
-                fsgid: 0,
-            }; MAX_ACTIVE_OP_CREDS],
-            len: 0,
-        }
-    }
-
-    fn insert_entry(&mut self, pid: kernel_core::ProcessId, fsuid: u32, fsgid: u32) -> bool {
-        if self.len >= MAX_ACTIVE_OP_CREDS {
-            return false;
-        }
-        self.entries[self.len] = ActiveOpCredEntry { pid, fsuid, fsgid };
-        self.len += 1;
-        true
-    }
-
-    fn pop_matching(&mut self, pid: kernel_core::ProcessId, fsuid: u32, fsgid: u32) {
-        for idx in (0..self.len).rev() {
-            let e = self.entries[idx];
-            if e.pid == pid && e.fsuid == fsuid && e.fsgid == fsgid {
-                self.len -= 1;
-                if idx < self.len {
-                    self.entries.copy_within(idx + 1..=self.len, idx);
-                }
-                return;
-            }
-        }
-    }
-
-    fn lookup(&self, pid: kernel_core::ProcessId) -> Option<(u32, u32)> {
-        for idx in (0..self.len).rev() {
-            let e = self.entries[idx];
-            if e.pid == pid {
-                return Some((e.fsuid, e.fsgid));
-            }
-        }
-        None
-    }
-}
-
-static ACTIVE_OP_CREDS: spin::Mutex<ActiveOpCredsTable> =
-    spin::Mutex::new(ActiveOpCredsTable::new());
+static ACTIVE_OP_CREDS: spin::Mutex<Vec<ActiveOpCredEntry>> = spin::Mutex::new(Vec::new());
 
 /// Look up the host-mapped `(fsuid, fsgid)` from the innermost active
 /// `OperationContext` for `pid`, avoiding re-entering credential reader locks
@@ -76,7 +24,13 @@ pub(crate) fn active_operation_creds(pid: kernel_core::ProcessId) -> Option<(u32
     if pid == 0 {
         return None;
     }
-    ACTIVE_OP_CREDS.lock().lookup(pid)
+    let table = ACTIVE_OP_CREDS.lock();
+    for entry in table.iter().rev() {
+        if entry.pid == pid {
+            return Some((entry.fsuid, entry.fsgid));
+        }
+    }
+    None
 }
 
 pub(crate) struct ActiveOpCredsGuard {
@@ -87,18 +41,20 @@ pub(crate) struct ActiveOpCredsGuard {
 }
 
 impl ActiveOpCredsGuard {
-    fn register(pid: kernel_core::ProcessId, fsuid: u32, fsgid: u32) -> Self {
-        let registered = if pid != 0 {
-            ACTIVE_OP_CREDS.lock().insert_entry(pid, fsuid, fsgid)
-        } else {
-            false
-        };
-        Self {
+    fn register(pid: kernel_core::ProcessId, fsuid: u32, fsgid: u32) -> Result<Self, FsError> {
+        if pid == 0 {
+            return Ok(Self::none());
+        }
+        let mut table = ACTIVE_OP_CREDS.lock();
+        table.try_reserve(1).map_err(|_| FsError::NoMem)?;
+        // lint-fallible: PREALLOCATED(try_reserve(1) above)
+        table.push(ActiveOpCredEntry { pid, fsuid, fsgid });
+        Ok(Self {
             pid,
             fsuid,
             fsgid,
-            registered,
-        }
+            registered: true,
+        })
     }
 
     fn none() -> Self {
@@ -114,9 +70,13 @@ impl ActiveOpCredsGuard {
 impl Drop for ActiveOpCredsGuard {
     fn drop(&mut self) {
         if self.registered {
-            ACTIVE_OP_CREDS
-                .lock()
-                .pop_matching(self.pid, self.fsuid, self.fsgid);
+            let mut table = ACTIVE_OP_CREDS.lock();
+            if let Some(pos) = table
+                .iter()
+                .rposition(|e| e.pid == self.pid && e.fsuid == self.fsuid && e.fsgid == self.fsgid)
+            {
+                table.remove(pos);
+            }
         }
     }
 }
@@ -429,7 +389,7 @@ impl OperationContext {
             subject,
             snapshot_seq,
             cwd_omitted,
-            _active_creds_guard: ActiveOpCredsGuard::register(pid, fsuid, fsgid),
+            _active_creds_guard: ActiveOpCredsGuard::register(pid, fsuid, fsgid)?,
         })
     }
 

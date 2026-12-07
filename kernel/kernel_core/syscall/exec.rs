@@ -280,6 +280,7 @@ pub(super) fn begin_exec_handoff(
     envp_vec: Vec<Vec<u8>>,
     execfn: Vec<u8>,
     exe_path: Option<crate::process::PreparedExePath>,
+    pending_scripts: Vec<crate::process::PendingAppraisedScript>,
     peak: mm::TransientPeakGuard,
 ) -> SyscallResult {
     use crate::process::{
@@ -428,6 +429,7 @@ pub(super) fn begin_exec_handoff(
         envp_vec,
         execfn,
         exe_path,
+        pending_scripts,
         thread,
         Some(peak),
         EXEC_STUB_VA,
@@ -517,6 +519,7 @@ pub(super) fn run_exec_handoff() -> SyscallResult {
         taken.envp,
         taken.execfn,
         taken.exe_path,
+        taken.pending_scripts,
         ExecEntry::Handoff {
             interp_data: taken.interp_data,
             former_tid: taken.exec_former_tid,
@@ -671,112 +674,66 @@ impl Drop for AppraisedScriptFdGuard {
     }
 }
 
-/// Materialize an immutable, write-sealed anonymous memfd containing the exact
-/// `image` bytes that IMA appraised, returning `b"/dev/fd/<N>"` so the
-/// interpreter cannot observe a TOCTOU path swap or concurrent file write.
-fn materialize_appraised_script_fd(
+/// Prepare a private, pre-populated, permanently write-sealed read-only anonymous
+/// memfd holding the exact IMA-appraised `image` bytes without touching any FD
+/// table yet. Returns a fixed-width placeholder argv token that `exec_from_bytes`
+/// replaces with `/dev/fd/<N>` once sibling access to the FD table has ended.
+fn stage_appraised_script_memfd(
+    process: &crate::process::ProcessArc,
     image: &crate::elf_loader::ExecImage,
-    guard: &mut AppraisedScriptFdGuard,
+    pending_scripts: &mut Vec<crate::process::PendingAppraisedScript>,
 ) -> Result<Vec<u8>, SyscallError> {
-    const F_SEAL_SEAL: u32 = 0x0001;
-    const F_SEAL_SHRINK: u32 = 0x0002;
-    const F_SEAL_GROW: u32 = 0x0004;
-    const F_SEAL_WRITE: u32 = 0x0008;
-    const ALL_IMMUTABLE_SEALS: u32 = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE;
-    const O_RDWR_NON_CLOEXEC: u32 = 2;
-
     let vfs_cb = super::helpers::get_vfs_extended_callbacks()?;
-    let write_cb = super::helpers::FD_WRITE_CALLBACK
-        .get()
-        .copied()
-        .ok_or(SyscallError::ENOSYS)?;
-    let lseek_cb = super::helpers::VFS_LSEEK_CALLBACK
-        .get()
-        .copied()
-        .ok_or(SyscallError::ENOSYS)?;
-
-    let credentials = guard.process.lock().shared_credentials();
+    let credentials = process.lock().shared_credentials();
     let credential_authorization = credentials.begin_authorization();
-    let cred_gen_before = credentials.generation();
+    let prepared = (vfs_cb.create_sealed_script_memfd)(image, &credential_authorization)?;
+    drop(credential_authorization);
 
-    let fd_reservation =
-        super::fs::FdPublicationReservation::try_new(guard.process.clone(), false)?;
-    let prepared = (vfs_cb.create_memfd)(true, false, &credential_authorization)?;
-    let fd_usize = super::fs::publish_prepared_open(
-        &guard.process,
-        O_RDWR_NON_CLOEXEC,
+    let idx = pending_scripts.len();
+    let mut placeholder_str = alloc::string::String::new();
+    placeholder_str
+        .try_reserve(24)
+        .map_err(|_| SyscallError::ENOMEM)?;
+    // 20-byte token guarantees `required_initial_stack_bytes` >= any `/dev/fd/<i32>`.
+    let _ = core::fmt::write(
+        &mut placeholder_str,
+        format_args!("/dev/fd/__ima_{:04}__", idx),
+    );
+    let placeholder = placeholder_str.into_bytes();
+    let mut ret_arg = Vec::new();
+    ret_arg
+        .try_reserve_exact(placeholder.len())
+        .map_err(|_| SyscallError::ENOMEM)?;
+    ret_arg.extend_from_slice(&placeholder);
+    pending_scripts
+        .try_reserve(1)
+        .map_err(|_| SyscallError::ENOMEM)?;
+    pending_scripts.push(crate::process::PendingAppraisedScript {
+        placeholder,
         prepared,
-        fd_reservation,
-        credential_authorization,
-        cred_gen_before,
-    )?;
-    let fd = fd_usize as i32;
-    if let Err(e) = guard.record(fd) {
-        if let Some(&close_cb) = super::helpers::FD_CLOSE_CALLBACK.get() {
-            let _ = close_cb(fd, Some(&guard.process));
-        } else {
-            let removed = guard.process.lock().remove_fd(fd);
-            drop(removed);
-        }
-        return Err(e);
-    }
-
-    let mut chunk = [0u8; 4096];
-    let total_len = image.len();
-    let mut off = 0usize;
-    while off < total_len {
-        let n = (total_len - off).min(chunk.len());
-        image
-            .read_at(off, &mut chunk[..n])
-            .map_err(|_| SyscallError::EIO)?;
-        let mut written = 0usize;
-        while written < n {
-            let w = write_cb(fd, &chunk[written..n], Some(&guard.process))?;
-            if w == 0 {
-                return Err(SyscallError::EIO);
-            }
-            written += w;
-        }
-        off += n;
-    }
-
-    let descriptor = {
-        let proc = guard.process.lock();
-        let d = proc
-            .get_fd(fd)
-            .ok_or(SyscallError::EBADF)?
-            .try_clone_box()
-            .map_err(|_| SyscallError::ENOMEM)?;
-        d
-    };
-    descriptor.fcntl_add_seals(ALL_IMMUTABLE_SEALS)?;
-    lseek_cb(descriptor.as_any(), 0, 0)?; // SEEK_SET = 0
-
-    let mut path_str = alloc::string::String::new();
-    path_str.try_reserve(24).map_err(|_| SyscallError::ENOMEM)?;
-    let _ = core::fmt::write(&mut path_str, format_args!("/dev/fd/{}", fd));
-    Ok(path_str.into_bytes())
+    });
+    Ok(ret_arg)
 }
 
 /// Appraise a script or `binfmt_misc` image with IMA and, when IMA is active,
-/// bind the interpreter's script argument to a write-sealed immutable memfd
-/// (`/dev/fd/<N>`) so the interpreter reads the exact appraised bytes.
+/// stage a private sealed memfd so `exec_from_bytes` publishes it strictly after
+/// sibling access to the descriptor table has ended.
 fn appraise_and_bind_script_arg(
     image: &crate::elf_loader::ExecImage,
     ima_path: &str,
     default_script_arg: Vec<u8>,
-    guard: Option<&mut AppraisedScriptFdGuard>,
+    stage_ctx: Option<(
+        &crate::process::ProcessArc,
+        &mut Vec<crate::process::PendingAppraisedScript>,
+    )>,
 ) -> Result<Vec<u8>, SyscallError> {
     appraise_exec_image_ima(image, ima_path)?;
     let mode = lsm::ima_mode();
     if mode == lsm::ImaMode::Disabled {
         return Ok(default_script_arg);
     }
-    if let Some(fd_guard) = guard {
-        match materialize_appraised_script_fd(image, fd_guard) {
-            Ok(fd_path) => Ok(fd_path),
-            Err(err) => Err(err),
-        }
+    if let Some((process, pending_scripts)) = stage_ctx {
+        stage_appraised_script_memfd(process, image, pending_scripts)
     } else if mode == lsm::ImaMode::Enforce {
         Err(SyscallError::EACCES)
     } else {
@@ -784,13 +741,15 @@ fn appraise_and_bind_script_arg(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn exec_from_bytes(
     process: crate::process::ProcessArc,
     elf_data: crate::elf_loader::ExecImage,
-    argv_vec: Vec<Vec<u8>>,
+    mut argv_vec: Vec<Vec<u8>>,
     envp_vec: Vec<Vec<u8>>,
     execfn: Vec<u8>,
     prepared_exe_path: Option<crate::process::PreparedExePath>,
+    pending_scripts: Vec<crate::process::PendingAppraisedScript>,
     entry: ExecEntry,
 ) -> SyscallResult {
     use crate::elf_loader::load_elf_image_with_interp_and_stack_bytes;
@@ -936,6 +895,7 @@ pub(super) fn exec_from_bytes(
                 envp_vec,
                 execfn,
                 prepared_exe_path,
+                pending_scripts,
                 peak,
             );
         }
@@ -1007,6 +967,49 @@ pub(super) fn exec_from_bytes(
             thread_count
         );
         return Err(SyscallError::EBUSY);
+    }
+
+    // Publish any IMA-appraised, permanently write-sealed read-only script memfds
+    // ONLY NOW, after `_exec_drain` has ended all siblings and `files_owners == 1`
+    // has proven exclusive ownership of this process's FD table.
+    let mut installed_scripts = AppraisedScriptFdGuard::new(process.clone());
+    if !pending_scripts.is_empty() {
+        for item in pending_scripts {
+            let credentials = process.lock().shared_credentials();
+            let credential_authorization = credentials.begin_authorization();
+            let cred_gen_before = credentials.generation();
+            let fd_reservation =
+                super::fs::FdPublicationReservation::try_new(process.clone(), false)?;
+            let fd_usize = super::fs::publish_prepared_open(
+                &process,
+                0, // O_RDONLY, non-CLOEXEC
+                item.prepared,
+                fd_reservation,
+                credential_authorization,
+                cred_gen_before,
+            )?;
+            let fd = fd_usize as i32;
+            if let Err(e) = installed_scripts.record(fd) {
+                if let Some(&close_cb) = super::helpers::FD_CLOSE_CALLBACK.get() {
+                    let _ = close_cb(fd, Some(&process));
+                } else {
+                    let removed = process.lock().remove_fd(fd);
+                    drop(removed);
+                }
+                return Err(e);
+            }
+            let mut real_path = alloc::string::String::new();
+            real_path
+                .try_reserve(24)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            let _ = core::fmt::write(&mut real_path, format_args!("/dev/fd/{}", fd));
+            let real_bytes = real_path.into_bytes();
+            for arg in argv_vec.iter_mut() {
+                if *arg == item.placeholder {
+                    *arg = try_clone_bytes(&real_bytes)?;
+                }
+            }
+        }
     }
 
     // N4: A single-threaded `CLONE_VFORK | CLONE_VM` child (used by glibc
@@ -1928,6 +1931,7 @@ pub(super) fn exec_from_bytes(
     // Commit the exec - prevent guard from rolling back
     // This must be called after all error-prone operations are complete.
     space_guard.commit();
+    installed_scripts.commit();
 
     // Update per-CPU KPTI CR3 pair now that the user PML4 exists.
     //
@@ -2360,6 +2364,7 @@ pub(super) fn sys_spawn_image(
         envp_vec,
         execfn,
         None,
+        Vec::new(),
         ExecEntry::Caller(peak),
     )
 }
@@ -2418,13 +2423,13 @@ pub(super) fn sys_execve(
     // Resolve the shebang chain via the extracted, boot-testable helper. The
     // point of no return (exec_from_bytes) stays the caller's job here, reached EXACTLY ONCE
     // at the leaf — so the PONR-once-at-leaf discipline is unchanged.
-    let mut appraised_fds = AppraisedScriptFdGuard::new(process.clone());
+    let mut pending_scripts = Vec::new();
     let (elf_bytes, cur_argv, leaf_canonical_path, leaf_file_handle) = resolve_exec_chain_at_depth(
         orig_path,
         argv_vec,
         0,
         exec_read_file,
-        Some(&mut appraised_fds),
+        Some((&process, &mut pending_scripts)),
     )?;
     check_combined_arg_env_budget(&cur_argv, &envp_vec)?;
     let prepared_exe_path = match (leaf_canonical_path.as_deref(), leaf_file_handle) {
@@ -2440,19 +2445,16 @@ pub(super) fn sys_execve(
     };
     drop(leaf_canonical_path);
 
-    let res = exec_from_bytes(
+    exec_from_bytes(
         process,
         elf_bytes,
         cur_argv,
         envp_vec,
         execfn,
         prepared_exe_path,
+        pending_scripts,
         ExecEntry::Caller(peak),
-    );
-    if res.is_ok() {
-        appraised_fds.commit();
-    }
-    res
+    )
 }
 
 /// `execveat(dirfd, pathname, argv, envp, flags)` (Linux x86_64 syscall 322).
@@ -2524,7 +2526,7 @@ pub(super) fn sys_execveat(
         false
     };
 
-    let mut appraised_fds = AppraisedScriptFdGuard::new(process.clone());
+    let mut pending_scripts = Vec::new();
     let ExecReadResult {
         image: first_image,
         canonical_path: first_canonical,
@@ -2552,8 +2554,8 @@ pub(super) fn sys_execveat(
             if matched.interpreter.is_empty() || matched.interpreter.len() > MAX_EXEC_PATH_LEN {
                 return Err(SyscallError::EINVAL);
             }
-            // Appraise the initial binfmt_misc target image and bind it to an immutable
-            // sealed memfd (`/dev/fd/<N>`) when IMA is active to eliminate path/write TOCTOU.
+            // Appraise the initial binfmt_misc target image and stage a private
+            // sealed memfd published only after exec owns the FD table exclusively.
             let first_ima_path = first_canonical
                 .as_deref()
                 .filter(|p| !p.is_empty())
@@ -2584,7 +2586,7 @@ pub(super) fn sys_execveat(
                 &first_image,
                 first_ima_path,
                 default_arg_bytes,
-                Some(&mut appraised_fds),
+                Some((&process, &mut pending_scripts)),
             )?;
             drop(first_image);
             drop(first_file_handle);
@@ -2600,7 +2602,7 @@ pub(super) fn sys_execveat(
                 next_argv,
                 1,
                 exec_read_file,
-                Some(&mut appraised_fds),
+                Some((&process, &mut pending_scripts)),
             )?
         } else if first_prefix.starts_with(b"\x7FELF") || !first_prefix.starts_with(b"#!") {
             (first_image, argv_vec, first_canonical, first_file_handle)
@@ -2615,8 +2617,8 @@ pub(super) fn sys_execveat(
             if interp_path.is_empty() || interp_path.len() > MAX_EXEC_PATH_LEN {
                 return Err(SyscallError::EINVAL);
             }
-            // Appraise the initial shebang script image and bind it to an immutable
-            // sealed memfd (`/dev/fd/<N>`) when IMA is active to eliminate path/write TOCTOU.
+            // Appraise the initial shebang script image and stage a private
+            // sealed memfd published only after exec owns the FD table exclusively.
             let first_ima_path = first_canonical
                 .as_deref()
                 .filter(|p| !p.is_empty())
@@ -2648,7 +2650,7 @@ pub(super) fn sys_execveat(
                 &first_image,
                 first_ima_path,
                 default_arg_bytes,
-                Some(&mut appraised_fds),
+                Some((&process, &mut pending_scripts)),
             )?;
             drop(first_image);
             drop(first_file_handle);
@@ -2660,7 +2662,7 @@ pub(super) fn sys_execveat(
                 next_argv,
                 1,
                 exec_read_file,
-                Some(&mut appraised_fds),
+                Some((&process, &mut pending_scripts)),
             )?
         }
     };
@@ -2679,19 +2681,16 @@ pub(super) fn sys_execveat(
     };
     drop(leaf_canonical_path);
 
-    let res = exec_from_bytes(
+    exec_from_bytes(
         process,
         elf_bytes,
         cur_argv,
         envp_vec,
         execfn,
         prepared_exe_path,
+        pending_scripts,
         ExecEntry::Caller(peak),
-    );
-    if res.is_ok() {
-        appraised_fds.commit();
-    }
-    res
+    )
 }
 
 #[allow(clippy::type_complexity)]
@@ -2717,7 +2716,10 @@ fn resolve_exec_chain_at_depth<F: FnMut(&str) -> Result<ExecReadResult, SyscallE
     orig_argv: Vec<Vec<u8>>,
     initial_depth: usize,
     mut read: F,
-    mut appraised_fds: Option<&mut AppraisedScriptFdGuard>,
+    mut stage_ctx: Option<(
+        &crate::process::ProcessArc,
+        &mut Vec<crate::process::PendingAppraisedScript>,
+    )>,
 ) -> Result<
     (
         crate::elf_loader::ExecImage,
@@ -2749,8 +2751,7 @@ fn resolve_exec_chain_at_depth<F: FnMut(&str) -> Result<ExecReadResult, SyscallE
                 if matched.interpreter.is_empty() || matched.interpreter.len() > MAX_EXEC_PATH_LEN {
                     return Err(SyscallError::EINVAL);
                 }
-                // Appraise each binfmt_misc target image and bind it to an immutable
-                // sealed memfd (`/dev/fd/<N>`) when IMA is active.
+                // Appraise each binfmt_misc target image and stage a private sealed memfd.
                 let mut default_arg = Vec::new();
                 default_arg
                     .try_reserve(cur_path.len())
@@ -2760,7 +2761,7 @@ fn resolve_exec_chain_at_depth<F: FnMut(&str) -> Result<ExecReadResult, SyscallE
                     &bytes,
                     match_path,
                     default_arg,
-                    appraised_fds.as_deref_mut(),
+                    stage_ctx.as_mut().map(|(p, v)| (*p, &mut **v)),
                 )?;
                 cur_argv = reconstruct_argv_with_preserve(
                     matched.interpreter.as_bytes(),
@@ -2791,9 +2792,7 @@ fn resolve_exec_chain_at_depth<F: FnMut(&str) -> Result<ExecReadResult, SyscallE
         if interp_path.is_empty() || interp_path.len() > MAX_EXEC_PATH_LEN {
             return Err(SyscallError::EINVAL);
         }
-        // Appraise each shebang script image and bind it to an immutable sealed
-        // memfd (`/dev/fd/<N>`) when IMA is active so the interpreter cannot
-        // read a replaced file.
+        // Appraise each shebang script image and stage a private sealed memfd.
         let script_ima_path = canonical_path
             .as_deref()
             .filter(|p| !p.is_empty())
@@ -2807,7 +2806,7 @@ fn resolve_exec_chain_at_depth<F: FnMut(&str) -> Result<ExecReadResult, SyscallE
             &bytes,
             script_ima_path,
             default_arg,
-            appraised_fds.as_deref_mut(),
+            stage_ctx.as_mut().map(|(p, v)| (*p, &mut **v)),
         )?;
         // argv = [interp, optarg?, bound_arg] ++ cur_argv[1..]; drop cur_argv[0].
         cur_argv = reconstruct_argv(&interp, optarg.as_deref(), &bound_arg, &cur_argv)?;

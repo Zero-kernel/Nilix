@@ -54,6 +54,23 @@ impl block::BlockDevice for ReadOnlyBlockDevice {
     fn dev_minor_override(&self) -> Option<u32> {
         self.inner.dev_minor_override()
     }
+    fn as_dm_device(&self) -> Option<&block::dm::DmDevice> {
+        self.inner.as_dm_device()
+    }
+    fn read_bytes_at(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Option<Result<usize, block::BlockError>> {
+        self.inner.read_bytes_at(offset, buf)
+    }
+    fn write_bytes_at(
+        &self,
+        _offset: u64,
+        _data: &[u8],
+    ) -> Option<Result<usize, block::BlockError>> {
+        Some(Err(block::BlockError::ReadOnly))
+    }
     fn parent_name(&self) -> Option<&str> {
         self.inner.parent_name()
     }

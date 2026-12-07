@@ -131,8 +131,17 @@ impl AudioDeviceState {
         if !(8_000..=192_000).contains(&rate) {
             return Err(());
         }
-        self.sample_rate = rate;
-        Ok(rate)
+        // Intel AC97 hardware DAC caps playback at 48 kHz; return the actual
+        // negotiated rate so OSS/ALSA callers (`SNDCTL_DSP_SPEED`) never
+        // assume a higher sample rate than the hardware plays.
+        let negotiated = match self.backend {
+            AudioBackendKind::IntelAc97 { .. } => rate.min(48_000),
+            AudioBackendKind::SoftwareNull
+            | AudioBackendKind::IntelHda { .. }
+            | AudioBackendKind::VirtioSound { .. } => rate,
+        };
+        self.sample_rate = negotiated;
+        Ok(negotiated)
     }
 
     pub fn set_channels(&mut self, channels: u32) -> Result<u32, ()> {

@@ -9,7 +9,7 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use spin::Mutex;
 
 use drivers::virtio_fs::{
@@ -34,7 +34,8 @@ const FUSE_ROOT_ID: u64 = 1;
 const FOPEN_NONSEEKABLE: u32 = 1 << 2;
 const FUSE_GETATTR_FH: u32 = 1 << 0;
 const FATTR_SIZE: u32 = 1 << 3;
-const FATTR_FH: u32 = 1 << 7;
+/// Linux `<linux/fuse.h>`: `FATTR_FH = (1 << 6)` (bit 7 is `FATTR_ATIME_NOW`).
+const FATTR_FH: u32 = 1 << 6;
 /// Maximum serialized FUSE frame size supported by the VirtIO-FS PCI bounce buffers (64 KiB).
 const VIRTIOFS_MAX_FRAME_BYTES: usize = 65_536;
 /// Max FUSE_READ payload leaving room for the 16-byte `FuseOutHeader`.
@@ -324,8 +325,55 @@ struct FuseAttrDecoded {
     raw_mode: u32,
     uid: u32,
     gid: u32,
+    atime_sec: i64,
+    atime_nsec: i64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
     attr_valid: u64,
     attr_valid_nsec: u32,
+}
+
+/// Decode Linux `struct fuse_attr` (88 bytes) starting at `attr_slice`.
+fn decode_fuse_attr_slice(
+    attr_slice: &[u8],
+    attr_valid: u64,
+    attr_valid_nsec: u32,
+) -> Result<FuseAttrDecoded, FsError> {
+    if attr_slice.len() < 88 {
+        return Err(FsError::Io);
+    }
+    let size = u64::from_le_bytes(attr_slice[8..16].try_into().map_err(|_| FsError::Io)?);
+    let atime_sec =
+        u64::from_le_bytes(attr_slice[24..32].try_into().map_err(|_| FsError::Io)?) as i64;
+    let mtime_sec =
+        u64::from_le_bytes(attr_slice[32..40].try_into().map_err(|_| FsError::Io)?) as i64;
+    let ctime_sec =
+        u64::from_le_bytes(attr_slice[40..48].try_into().map_err(|_| FsError::Io)?) as i64;
+    let atime_nsec =
+        u32::from_le_bytes(attr_slice[48..52].try_into().map_err(|_| FsError::Io)?) as i64;
+    let mtime_nsec =
+        u32::from_le_bytes(attr_slice[52..56].try_into().map_err(|_| FsError::Io)?) as i64;
+    let ctime_nsec =
+        u32::from_le_bytes(attr_slice[56..60].try_into().map_err(|_| FsError::Io)?) as i64;
+    let raw_mode = u32::from_le_bytes(attr_slice[60..64].try_into().map_err(|_| FsError::Io)?);
+    let uid = u32::from_le_bytes(attr_slice[68..72].try_into().map_err(|_| FsError::Io)?);
+    let gid = u32::from_le_bytes(attr_slice[72..76].try_into().map_err(|_| FsError::Io)?);
+    Ok(FuseAttrDecoded {
+        size,
+        raw_mode,
+        uid,
+        gid,
+        atime_sec,
+        atime_nsec,
+        mtime_sec,
+        mtime_nsec,
+        ctime_sec,
+        ctime_nsec,
+        attr_valid,
+        attr_valid_nsec,
+    })
 }
 
 fn decode_fuse_attr_out(resp: &[u8]) -> Result<FuseAttrDecoded, FsError> {
@@ -334,23 +382,7 @@ fn decode_fuse_attr_out(resp: &[u8]) -> Result<FuseAttrDecoded, FsError> {
     }
     let attr_valid = u64::from_le_bytes(resp[0..8].try_into().map_err(|_| FsError::Io)?);
     let attr_valid_nsec = u32::from_le_bytes(resp[8..12].try_into().map_err(|_| FsError::Io)?);
-    // struct fuse_attr starts at offset 16:
-    //   +8  (24..32): size (u64)
-    //   +60 (76..80): mode (u32)
-    //   +68 (84..88): uid  (u32)
-    //   +72 (88..92): gid  (u32)
-    let size = u64::from_le_bytes(resp[24..32].try_into().map_err(|_| FsError::Io)?);
-    let raw_mode = u32::from_le_bytes(resp[76..80].try_into().map_err(|_| FsError::Io)?);
-    let uid = u32::from_le_bytes(resp[84..88].try_into().map_err(|_| FsError::Io)?);
-    let gid = u32::from_le_bytes(resp[88..92].try_into().map_err(|_| FsError::Io)?);
-    Ok(FuseAttrDecoded {
-        size,
-        raw_mode,
-        uid,
-        gid,
-        attr_valid,
-        attr_valid_nsec,
-    })
+    decode_fuse_attr_slice(&resp[16..104], attr_valid, attr_valid_nsec)
 }
 
 /// Shared per-node state across lookup inodes and all open handles for a FUSE `nodeid`.
@@ -365,7 +397,14 @@ struct VirtioFsNodeState {
     gid: AtomicU32,
     mode_raw: AtomicU32,
     size: AtomicU64,
+    atime_sec: AtomicI64,
+    atime_nsec: AtomicI64,
+    mtime_sec: AtomicI64,
+    mtime_nsec: AtomicI64,
+    ctime_sec: AtomicI64,
+    ctime_nsec: AtomicI64,
     nlookup: AtomicU64,
+    in_cache: AtomicBool,
     attr_valid_until_ns: AtomicU64,
 }
 
@@ -380,6 +419,12 @@ impl VirtioFsNodeState {
         self.mode_raw.store(attr.raw_mode, Ordering::Release);
         self.uid.store(attr.uid, Ordering::Release);
         self.gid.store(attr.gid, Ordering::Release);
+        self.atime_sec.store(attr.atime_sec, Ordering::Release);
+        self.atime_nsec.store(attr.atime_nsec, Ordering::Release);
+        self.mtime_sec.store(attr.mtime_sec, Ordering::Release);
+        self.mtime_nsec.store(attr.mtime_nsec, Ordering::Release);
+        self.ctime_sec.store(attr.ctime_sec, Ordering::Release);
+        self.ctime_nsec.store(attr.ctime_nsec, Ordering::Release);
         let valid_until = compute_valid_until_ns(attr.attr_valid, attr.attr_valid_nsec);
         self.attr_valid_until_ns
             .store(valid_until, Ordering::Release);
@@ -391,9 +436,20 @@ impl VirtioFsNodeState {
             let refreshed = self.core.fuse_getattr(self.nodeid, fh)?;
             self.apply_attrs(refreshed);
         }
-        let now = TimeSpec::now();
         let mode = self.file_mode();
         let size = self.size.load(Ordering::Acquire);
+        let atime = TimeSpec::new(
+            self.atime_sec.load(Ordering::Acquire),
+            self.atime_nsec.load(Ordering::Acquire),
+        );
+        let mtime = TimeSpec::new(
+            self.mtime_sec.load(Ordering::Acquire),
+            self.mtime_nsec.load(Ordering::Acquire),
+        );
+        let ctime = TimeSpec::new(
+            self.ctime_sec.load(Ordering::Acquire),
+            self.ctime_nsec.load(Ordering::Acquire),
+        );
         Ok(Stat {
             dev: self.fs_id,
             ino: self.nodeid,
@@ -405,9 +461,9 @@ impl VirtioFsNodeState {
             size,
             blksize: 4096,
             blocks: size.div_ceil(512),
-            atime: now,
-            mtime: now,
-            ctime: now,
+            atime,
+            mtime,
+            ctime,
         })
     }
 
@@ -431,7 +487,7 @@ impl Drop for VirtioFsNodeState {
         if self.nodeid == FUSE_ROOT_ID {
             return;
         }
-        {
+        if self.in_cache.load(Ordering::Acquire) {
             let mut nodes = self.core.nodes.lock();
             nodes.retain(|(id, weak)| *id != self.nodeid || weak.strong_count() > 0);
         }
@@ -866,7 +922,14 @@ impl VirtioFs {
             gid: AtomicU32::new(0),
             mode_raw: AtomicU32::new(0o040755),
             size: AtomicU64::new(0),
+            atime_sec: AtomicI64::new(0),
+            atime_nsec: AtomicI64::new(0),
+            mtime_sec: AtomicI64::new(0),
+            mtime_nsec: AtomicI64::new(0),
+            ctime_sec: AtomicI64::new(0),
+            ctime_nsec: AtomicI64::new(0),
             nlookup: AtomicU64::new(1),
+            in_cache: AtomicBool::new(false),
             attr_valid_until_ns: AtomicU64::new(u64::MAX),
         })
         .map_err(|_| FsError::NoMem)?;
@@ -899,6 +962,47 @@ impl VirtioFs {
             self.root.node.apply_attrs(attr);
             return Ok(self.root.node.clone());
         }
+        // Fast path: reuse an already-cached live node.
+        {
+            let mut nodes = self.core.nodes.lock();
+            nodes.retain(|(_, w)| w.strong_count() > 0);
+            if let Some((_, existing)) = nodes.iter().find(|(id, _)| *id == nodeid) {
+                if let Some(node) = existing.upgrade() {
+                    node.apply_attrs(attr);
+                    let _ = node
+                        .nlookup
+                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1));
+                    return Ok(node);
+                }
+            }
+        }
+        // Allocate the candidate node OUTSIDE `self.core.nodes` lock with
+        // `in_cache = false` and `nlookup = 0` so an OOM inside `Arc::try_new`
+        // cannot re-enter `nodes.lock()` or double-emit `FUSE_FORGET`.
+        let valid_until = compute_valid_until_ns(attr.attr_valid, attr.attr_valid_nsec);
+        let candidate = Arc::try_new(VirtioFsNodeState {
+            core: self.core.clone(),
+            fs_id: self.fs_id,
+            nodeid,
+            uid: AtomicU32::new(attr.uid),
+            gid: AtomicU32::new(attr.gid),
+            mode_raw: AtomicU32::new(attr.raw_mode),
+            size: AtomicU64::new(attr.size),
+            atime_sec: AtomicI64::new(attr.atime_sec),
+            atime_nsec: AtomicI64::new(attr.atime_nsec),
+            mtime_sec: AtomicI64::new(attr.mtime_sec),
+            mtime_nsec: AtomicI64::new(attr.mtime_nsec),
+            ctime_sec: AtomicI64::new(attr.ctime_sec),
+            ctime_nsec: AtomicI64::new(attr.ctime_nsec),
+            nlookup: AtomicU64::new(0),
+            in_cache: AtomicBool::new(false),
+            attr_valid_until_ns: AtomicU64::new(valid_until),
+        })
+        .map_err(|_| {
+            self.core.send_forget(nodeid, 1);
+            FsError::NoMem
+        })?;
+
         let mut nodes = self.core.nodes.lock();
         nodes.retain(|(_, w)| w.strong_count() > 0);
         if let Some((_, existing)) = nodes.iter().find(|(id, _)| *id == nodeid) {
@@ -907,33 +1011,22 @@ impl VirtioFs {
                 let _ = node
                     .nlookup
                     .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1));
+                drop(nodes);
+                drop(candidate); // in_cache == false && nlookup == 0 -> clean no-op drop
                 return Ok(node);
             }
         }
-        let valid_until = compute_valid_until_ns(attr.attr_valid, attr.attr_valid_nsec);
-        let node = Arc::try_new(VirtioFsNodeState {
-            core: self.core.clone(),
-            fs_id: self.fs_id,
-            nodeid,
-            uid: AtomicU32::new(attr.uid),
-            gid: AtomicU32::new(attr.gid),
-            mode_raw: AtomicU32::new(attr.raw_mode),
-            size: AtomicU64::new(attr.size),
-            nlookup: AtomicU64::new(1),
-            attr_valid_until_ns: AtomicU64::new(valid_until),
-        })
-        .map_err(|_| {
-            self.core.send_forget(nodeid, 1);
-            FsError::NoMem
-        })?;
         if nodes.try_reserve(1).is_err() {
-            // Node will still send FUSE_FORGET when dropped if not cached; fail OOM cleanly.
             drop(nodes);
-            drop(node);
+            drop(candidate); // in_cache == false && nlookup == 0 -> no-op drop
+            self.core.send_forget(nodeid, 1);
             return Err(FsError::NoMem);
         }
-        nodes.push((nodeid, Arc::downgrade(&node)));
-        Ok(node)
+        candidate.nlookup.store(1, Ordering::Release);
+        candidate.in_cache.store(true, Ordering::Release);
+        // lint-fallible: PREALLOCATED(try_reserve(1) above)
+        nodes.push((nodeid, Arc::downgrade(&candidate)));
+        Ok(candidate)
     }
 }
 
@@ -973,21 +1066,8 @@ impl FileSystem for VirtioFs {
         let nodeid = u64::from_le_bytes(body[0..8].try_into().map_err(|_| FsError::Io)?);
         let attr_valid = u64::from_le_bytes(body[24..32].try_into().map_err(|_| FsError::Io)?);
         let attr_valid_nsec = u32::from_le_bytes(body[36..40].try_into().map_err(|_| FsError::Io)?);
-        let size = u64::from_le_bytes(body[48..56].try_into().map_err(|_| FsError::Io)?);
-        let raw_mode = u32::from_le_bytes(body[100..104].try_into().map_err(|_| FsError::Io)?);
-        let uid = u32::from_le_bytes(body[108..112].try_into().map_err(|_| FsError::Io)?);
-        let gid = u32::from_le_bytes(body[112..116].try_into().map_err(|_| FsError::Io)?);
-        let node = self.get_or_insert_node(
-            nodeid,
-            FuseAttrDecoded {
-                size,
-                raw_mode,
-                uid,
-                gid,
-                attr_valid,
-                attr_valid_nsec,
-            },
-        )?;
+        let attr = decode_fuse_attr_slice(&body[40..128], attr_valid, attr_valid_nsec)?;
+        let node = self.get_or_insert_node(nodeid, attr)?;
         let inode = Arc::try_new(VirtioFsInode { node }).map_err(|_| FsError::NoMem)?;
         Ok(inode)
     }
@@ -1056,6 +1136,7 @@ mod tests {
         released_fhs: Mutex<Vec<u64>>,
         fsync_fhs: Mutex<Vec<u64>>,
         open_flags_seen: Mutex<Vec<u32>>,
+        setattr_seen: Mutex<Vec<(u32, u64)>>,
         forgets: Mutex<Vec<(u64, u64)>>,
         fail_next: AtomicBool,
     }
@@ -1164,6 +1245,12 @@ mod tests {
                             attr_out[24..32].copy_from_slice(
                                 &(self.file_data.lock().len() as u64).to_le_bytes(),
                             );
+                            attr_out[40..48].copy_from_slice(&1_700_000_001u64.to_le_bytes()); // atime
+                            attr_out[48..56].copy_from_slice(&1_700_000_002u64.to_le_bytes()); // mtime
+                            attr_out[56..64].copy_from_slice(&1_700_000_003u64.to_le_bytes()); // ctime
+                            attr_out[64..68].copy_from_slice(&111u32.to_le_bytes()); // atimensec
+                            attr_out[68..72].copy_from_slice(&222u32.to_le_bytes()); // mtimensec
+                            attr_out[72..76].copy_from_slice(&333u32.to_le_bytes()); // ctimensec
                             attr_out[76..80].copy_from_slice(&0o104644u32.to_le_bytes());
                             attr_out[84..88].copy_from_slice(&1000u32.to_le_bytes());
                             attr_out[88..92].copy_from_slice(&1001u32.to_le_bytes());
@@ -1185,6 +1272,8 @@ mod tests {
                 }
                 FUSE_SETATTR => {
                     let valid = u32::from_le_bytes(req_body[0..4].try_into().unwrap());
+                    let fh = u64::from_le_bytes(req_body[8..16].try_into().unwrap());
+                    self.setattr_seen.lock().push((valid, fh));
                     if (valid & FATTR_SIZE) != 0 {
                         let new_size =
                             u64::from_le_bytes(req_body[16..24].try_into().unwrap()) as usize;
@@ -1344,6 +1433,7 @@ mod tests {
             released_fhs: Mutex::new(Vec::new()),
             fsync_fhs: Mutex::new(Vec::new()),
             open_flags_seen: Mutex::new(Vec::new()),
+            setattr_seen: Mutex::new(Vec::new()),
             forgets: Mutex::new(Vec::new()),
             fail_next: AtomicBool::new(false),
         });
@@ -1371,6 +1461,22 @@ mod tests {
         assert!(st.mode.is_file());
         assert_eq!(st.mode.perm, 0o4644);
         assert_eq!((st.uid, st.gid), (1000, 1001));
+        assert_eq!((st.atime.sec, st.atime.nsec), (1_700_000_001, 111));
+        assert_eq!((st.mtime.sec, st.mtime.nsec), (1_700_000_002, 222));
+        assert_eq!((st.ctime.sec, st.ctime.nsec), (1_700_000_003, 333));
+        // Verify Linux FUSE wire bit for FATTR_FH is bit 6 (0x40), not bit 7 (FATTR_ATIME_NOW),
+        // including on a handle-backed FUSE_SETATTR wire request.
+        assert_eq!(FATTR_FH, 1 << 6);
+        fs.core
+            .fuse_setattr_size(42, Some(77), 12)
+            .expect("handle-backed FUSE_SETATTR");
+        assert!(mock
+            .setattr_seen
+            .lock()
+            .contains(&(FATTR_SIZE | (1 << 6), 77)));
+        fs.core
+            .fuse_setattr_size(42, None, 15)
+            .expect("restore size");
 
         // Second lookup shares node state and increments nlookup.
         let file2 = fs.lookup(&root, "hello.txt").expect("second FUSE_LOOKUP");

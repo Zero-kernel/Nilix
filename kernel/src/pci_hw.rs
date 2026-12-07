@@ -2311,6 +2311,9 @@ struct VirtioVsockPciState {
 unsafe impl Send for VirtioVsockPciState {}
 
 static VIRTIO_VSOCK_HW: Mutex<Option<VirtioVsockPciState>> = Mutex::new(None);
+/// Serializes RX batch draining and callback delivery in strict virtqueue order
+/// while keeping `VIRTIO_VSOCK_HW` unlocked during `deliver_host_vsock_packet`.
+static VSOCK_RX_DELIVER_LOCK: Mutex<()> = Mutex::new(());
 static VSOCK_HW_ACTIVE: AtomicBool = AtomicBool::new(false);
 static VSOCK_RX_POLL_PENDING: AtomicBool = AtomicBool::new(false);
 static VSOCK_POLL_DIVIDER: AtomicU32 = AtomicU32::new(0);
@@ -2478,6 +2481,7 @@ pub fn signal_virtio_vsock_rx_irq_tick() {
     }
     if (VSOCK_POLL_DIVIDER.fetch_add(1, Ordering::Relaxed) % 5) == 0 {
         VSOCK_RX_POLL_PENDING.store(true, Ordering::Release);
+        kernel_core::request_soft_progress_from_irq();
         kernel_core::request_resched_from_irq();
     }
 }
@@ -2495,9 +2499,15 @@ pub fn poll_virtio_vsock_rx_deferred() {
 }
 
 fn drain_virtio_vsock_rx_process_context() {
+    let Some(_deliver_guard) = VSOCK_RX_DELIVER_LOCK.try_lock() else {
+        VSOCK_RX_POLL_PENDING.store(true, Ordering::Release);
+        kernel_core::request_soft_progress_from_irq();
+        return;
+    };
     let packets = {
         let Some(mut guard) = VIRTIO_VSOCK_HW.try_lock() else {
             VSOCK_RX_POLL_PENDING.store(true, Ordering::Release);
+            kernel_core::request_soft_progress_from_irq();
             return;
         };
         let Some(hw) = guard.as_mut() else {
