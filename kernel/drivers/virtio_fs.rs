@@ -1,0 +1,252 @@
+//! VirtIO-FS (FUSE-over-VirtIO) Host Directory Sharing Driver.
+//!
+//! Implements VirtIO Spec §5.11 (`VIRTIO_ID_FS = 26`, PCI device `0x105A`):
+//! - VirtIO-FS configuration space decoding (`tag[36]` UTF-8 mount tag + `num_request_queues`).
+//! - Linux FUSE 7.x wire framing (`FuseInHeader` 40 bytes, `FuseOutHeader` 16 bytes)
+//!   over VirtIO request virtqueues (`FUSE_LOOKUP`, `FUSE_GETATTR`, `FUSE_OPEN`,
+//!   `FUSE_READ`, `FUSE_WRITE`, `FUSE_RELEASE`, `FUSE_INIT`, `FUSE_READDIR`).
+//! - `VirtioFsSession` request-ID multiplexer tracking in-flight FUSE requests.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+/// VirtIO-FS PCI vendor/device IDs.
+pub const VIRTIO_FS_PCI_VENDOR: u16 = 0x1AF4;
+pub const VIRTIO_FS_PCI_DEVICE: u16 = 0x105A;
+
+/// Linux FUSE opcodes transmitted over VirtIO-FS request queues.
+pub const FUSE_LOOKUP: u32 = 1;
+pub const FUSE_FORGET: u32 = 2;
+pub const FUSE_GETATTR: u32 = 3;
+pub const FUSE_OPEN: u32 = 14;
+pub const FUSE_READ: u32 = 15;
+pub const FUSE_WRITE: u32 = 16;
+pub const FUSE_RELEASE: u32 = 18;
+pub const FUSE_INIT: u32 = 26;
+pub const FUSE_OPENDIR: u32 = 27;
+pub const FUSE_READDIR: u32 = 28;
+pub const FUSE_RELEASEDIR: u32 = 29;
+
+/// Parsed VirtIO-FS device configuration space (`struct virtio_fs_config`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VirtioFsConfig {
+    pub tag: String,
+    pub num_request_queues: u32,
+}
+
+impl VirtioFsConfig {
+    /// Decode 40-byte VirtIO-FS PCI device config (`tag[36] + num_request_queues[4]`).
+    pub fn decode(raw: &[u8]) -> Option<Self> {
+        if raw.len() < 40 {
+            return None;
+        }
+        let tag_bytes = &raw[0..36];
+        let tag_len = tag_bytes.iter().position(|&b| b == 0).unwrap_or(36);
+        let tag = core::str::from_utf8(&tag_bytes[..tag_len]).ok()?;
+        let num_request_queues = u32::from_le_bytes(raw[36..40].try_into().ok()?);
+        if tag.is_empty() || num_request_queues == 0 {
+            return None;
+        }
+        Some(Self {
+            tag: String::from(tag),
+            num_request_queues,
+        })
+    }
+}
+
+/// 40-byte FUSE request header (`struct fuse_in_header`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FuseInHeader {
+    pub len: u32,
+    pub opcode: u32,
+    pub unique: u64,
+    pub nodeid: u64,
+    pub uid: u32,
+    pub gid: u32,
+    pub pid: u32,
+    pub padding: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<FuseInHeader>() == 40);
+
+impl FuseInHeader {
+    pub fn encode(&self) -> [u8; 40] {
+        let mut out = [0u8; 40];
+        out[0..4].copy_from_slice(&self.len.to_le_bytes());
+        out[4..8].copy_from_slice(&self.opcode.to_le_bytes());
+        out[8..16].copy_from_slice(&self.unique.to_le_bytes());
+        out[16..24].copy_from_slice(&self.nodeid.to_le_bytes());
+        out[24..28].copy_from_slice(&self.uid.to_le_bytes());
+        out[28..32].copy_from_slice(&self.gid.to_le_bytes());
+        out[32..36].copy_from_slice(&self.pid.to_le_bytes());
+        out[36..40].copy_from_slice(&self.padding.to_le_bytes());
+        out
+    }
+
+    pub fn decode(raw: &[u8]) -> Option<Self> {
+        if raw.len() < 40 {
+            return None;
+        }
+        Some(Self {
+            len: u32::from_le_bytes(raw[0..4].try_into().ok()?),
+            opcode: u32::from_le_bytes(raw[4..8].try_into().ok()?),
+            unique: u64::from_le_bytes(raw[8..16].try_into().ok()?),
+            nodeid: u64::from_le_bytes(raw[16..24].try_into().ok()?),
+            uid: u32::from_le_bytes(raw[24..28].try_into().ok()?),
+            gid: u32::from_le_bytes(raw[28..32].try_into().ok()?),
+            pid: u32::from_le_bytes(raw[32..36].try_into().ok()?),
+            padding: u32::from_le_bytes(raw[36..40].try_into().ok()?),
+        })
+    }
+}
+
+/// 16-byte FUSE response header (`struct fuse_out_header`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FuseOutHeader {
+    pub len: u32,
+    pub error: i32,
+    pub unique: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<FuseOutHeader>() == 16);
+
+impl FuseOutHeader {
+    pub fn encode(&self) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        out[0..4].copy_from_slice(&self.len.to_le_bytes());
+        out[4..8].copy_from_slice(&self.error.to_le_bytes());
+        out[8..16].copy_from_slice(&self.unique.to_le_bytes());
+        out
+    }
+
+    pub fn decode(raw: &[u8]) -> Option<Self> {
+        if raw.len() < 16 {
+            return None;
+        }
+        Some(Self {
+            len: u32::from_le_bytes(raw[0..4].try_into().ok()?),
+            error: i32::from_le_bytes(raw[4..8].try_into().ok()?),
+            unique: u64::from_le_bytes(raw[8..16].try_into().ok()?),
+        })
+    }
+}
+
+/// VirtIO-FS session request multiplexer.
+pub struct VirtioFsSession {
+    pub config: VirtioFsConfig,
+    next_unique: u64,
+    in_flight: Vec<u64>,
+    pub negotiated_major: u32,
+    pub negotiated_minor: u32,
+}
+
+impl VirtioFsSession {
+    pub const MAX_IN_FLIGHT: usize = 64;
+
+    pub fn new(config: VirtioFsConfig) -> Self {
+        Self {
+            config,
+            next_unique: 1,
+            in_flight: Vec::new(),
+            negotiated_major: 0,
+            negotiated_minor: 0,
+        }
+    }
+
+    /// Build a FUSE request frame (`FuseInHeader || body`) and register its unique ID in-flight.
+    pub fn build_request(
+        &mut self,
+        opcode: u32,
+        nodeid: u64,
+        uid: u32,
+        gid: u32,
+        pid: u32,
+        body: &[u8],
+    ) -> Result<(u64, Vec<u8>), ()> {
+        if self.in_flight.len() >= Self::MAX_IN_FLIGHT {
+            return Err(());
+        }
+        let total_len = 40u32
+            .checked_add(u32::try_from(body.len()).map_err(|_| ())?)
+            .ok_or(())?;
+        let unique = self.next_unique;
+        self.next_unique = self.next_unique.saturating_add(1);
+        let hdr = FuseInHeader {
+            len: total_len,
+            opcode,
+            unique,
+            nodeid,
+            uid,
+            gid,
+            pid,
+            padding: 0,
+        };
+        let mut frame = Vec::with_capacity(total_len as usize);
+        frame.extend_from_slice(&hdr.encode());
+        frame.extend_from_slice(body);
+        self.in_flight.push(unique);
+        Ok((unique, frame))
+    }
+
+    /// Match and complete an incoming FUSE response frame.
+    pub fn complete_response<'a>(
+        &mut self,
+        raw: &'a [u8],
+    ) -> Result<(FuseOutHeader, &'a [u8]), ()> {
+        let hdr = FuseOutHeader::decode(raw).ok_or(())?;
+        if (hdr.len as usize) < 16 || (hdr.len as usize) > raw.len() {
+            return Err(());
+        }
+        let pos = self
+            .in_flight
+            .iter()
+            .position(|&u| u == hdr.unique)
+            .ok_or(())?;
+        self.in_flight.remove(pos);
+        Ok((hdr, &raw[16..hdr.len as usize]))
+    }
+
+    pub fn in_flight_count(&self) -> usize {
+        self.in_flight.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn virtio_fs_config_fuse_framing_and_multiplexer() {
+        let mut cfg_raw = [0u8; 40];
+        cfg_raw[0..8].copy_from_slice(b"hostroot");
+        cfg_raw[36..40].copy_from_slice(&2u32.to_le_bytes());
+        let cfg = VirtioFsConfig::decode(&cfg_raw).unwrap();
+        assert_eq!(cfg.tag, "hostroot");
+        assert_eq!(cfg.num_request_queues, 2);
+
+        let mut sess = VirtioFsSession::new(cfg);
+        let (uniq, req) = sess
+            .build_request(FUSE_LOOKUP, 1, 0, 0, 42, b"etc\0")
+            .unwrap();
+        assert_eq!(sess.in_flight_count(), 1);
+        let in_hdr = FuseInHeader::decode(&req).unwrap();
+        assert_eq!(in_hdr.opcode, FUSE_LOOKUP);
+        assert_eq!(in_hdr.unique, uniq);
+        assert_eq!(in_hdr.len, 44);
+
+        let out_hdr = FuseOutHeader {
+            len: 20,
+            error: 0,
+            unique: uniq,
+        };
+        let mut resp = Vec::new();
+        resp.extend_from_slice(&out_hdr.encode());
+        resp.extend_from_slice(&[1, 2, 3, 4]);
+        let (done_hdr, body) = sess.complete_response(&resp).unwrap();
+        assert_eq!(done_hdr.unique, uniq);
+        assert_eq!(body, &[1, 2, 3, 4]);
+        assert_eq!(sess.in_flight_count(), 0);
+    }
+}

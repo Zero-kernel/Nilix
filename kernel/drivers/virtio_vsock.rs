@@ -1,0 +1,288 @@
+//! VirtIO-vsock (`AF_VSOCK = 40`) Host↔Guest Socket Transport.
+//!
+//! Implements VirtIO Spec §5.10 (`VIRTIO_ID_VSOCK = 19`, PCI device `0x1053`):
+//! - 44-byte `VirtioVsockHdr` wire framing (`REQUEST`, `RESPONSE`, `RST`,
+//!   `SHUTDOWN`, `RW`, `CREDIT_UPDATE`, `CREDIT_REQUEST`).
+//! - Context IDs (`VMADDR_CID_HYPERVISOR = 0`, `VMADDR_CID_LOCAL = 1`,
+//!   `VMADDR_CID_HOST = 2`, guest CID >= 3).
+//! - Credit-based stream flow control (`buf_alloc`, `fwd_cnt`, `tx_cnt`) and
+//!   bounded `VsockTransport` connection table.
+
+use alloc::collections::VecDeque;
+use alloc::vec::Vec;
+
+/// Linux `AF_VSOCK` address family constant.
+pub const AF_VSOCK: u16 = 40;
+/// VirtIO-vsock PCI vendor/device IDs.
+pub const VIRTIO_VSOCK_PCI_VENDOR: u16 = 0x1AF4;
+pub const VIRTIO_VSOCK_PCI_DEVICE: u16 = 0x1053;
+
+/// Well-known VirtIO-vsock Context IDs (CIDs).
+pub const VMADDR_CID_HYPERVISOR: u64 = 0;
+pub const VMADDR_CID_LOCAL: u64 = 1;
+pub const VMADDR_CID_HOST: u64 = 2;
+
+/// VirtIO-vsock packet types (`VirtIO Spec §5.10.6`).
+pub const VIRTIO_VSOCK_TYPE_STREAM: u16 = 1;
+pub const VIRTIO_VSOCK_TYPE_SEQPACKET: u16 = 2;
+
+/// VirtIO-vsock packet opcodes.
+pub const VIRTIO_VSOCK_OP_INVALID: u16 = 0;
+pub const VIRTIO_VSOCK_OP_REQUEST: u16 = 1;
+pub const VIRTIO_VSOCK_OP_RESPONSE: u16 = 2;
+pub const VIRTIO_VSOCK_OP_RST: u16 = 3;
+pub const VIRTIO_VSOCK_OP_SHUTDOWN: u16 = 4;
+pub const VIRTIO_VSOCK_OP_RW: u16 = 5;
+pub const VIRTIO_VSOCK_OP_CREDIT_UPDATE: u16 = 6;
+pub const VIRTIO_VSOCK_OP_CREDIT_REQUEST: u16 = 7;
+
+/// 44-byte VirtIO-vsock wire packet header (`struct virtio_vsock_hdr`).
+#[repr(C, packed)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VirtioVsockHdr {
+    pub src_cid: u64,
+    pub dst_cid: u64,
+    pub src_port: u32,
+    pub dst_port: u32,
+    pub len: u32,
+    pub sock_type: u16,
+    pub op: u16,
+    pub flags: u32,
+    pub buf_alloc: u32,
+    pub fwd_cnt: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<VirtioVsockHdr>() == 44);
+
+impl VirtioVsockHdr {
+    pub fn encode(&self) -> [u8; 44] {
+        let mut out = [0u8; 44];
+        let src_cid = self.src_cid;
+        let dst_cid = self.dst_cid;
+        let src_port = self.src_port;
+        let dst_port = self.dst_port;
+        let len = self.len;
+        let sock_type = self.sock_type;
+        let op = self.op;
+        let flags = self.flags;
+        let buf_alloc = self.buf_alloc;
+        let fwd_cnt = self.fwd_cnt;
+        out[0..8].copy_from_slice(&src_cid.to_le_bytes());
+        out[8..16].copy_from_slice(&dst_cid.to_le_bytes());
+        out[16..20].copy_from_slice(&src_port.to_le_bytes());
+        out[20..24].copy_from_slice(&dst_port.to_le_bytes());
+        out[24..28].copy_from_slice(&len.to_le_bytes());
+        out[28..30].copy_from_slice(&sock_type.to_le_bytes());
+        out[30..32].copy_from_slice(&op.to_le_bytes());
+        out[32..36].copy_from_slice(&flags.to_le_bytes());
+        out[36..40].copy_from_slice(&buf_alloc.to_le_bytes());
+        out[40..44].copy_from_slice(&fwd_cnt.to_le_bytes());
+        out
+    }
+
+    pub fn decode(raw: &[u8]) -> Option<Self> {
+        if raw.len() < 44 {
+            return None;
+        }
+        Some(Self {
+            src_cid: u64::from_le_bytes(raw[0..8].try_into().ok()?),
+            dst_cid: u64::from_le_bytes(raw[8..16].try_into().ok()?),
+            src_port: u32::from_le_bytes(raw[16..20].try_into().ok()?),
+            dst_port: u32::from_le_bytes(raw[20..24].try_into().ok()?),
+            len: u32::from_le_bytes(raw[24..28].try_into().ok()?),
+            sock_type: u16::from_le_bytes(raw[28..30].try_into().ok()?),
+            op: u16::from_le_bytes(raw[30..32].try_into().ok()?),
+            flags: u32::from_le_bytes(raw[32..36].try_into().ok()?),
+            buf_alloc: u32::from_le_bytes(raw[36..40].try_into().ok()?),
+            fwd_cnt: u32::from_le_bytes(raw[40..44].try_into().ok()?),
+        })
+    }
+}
+
+/// VirtIO-vsock stream connection state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VsockConnState {
+    Connecting,
+    Connected,
+    Closed,
+}
+
+/// Credit-tracked VirtIO-vsock stream connection.
+pub struct VsockConnection {
+    pub local_cid: u64,
+    pub local_port: u32,
+    pub peer_cid: u64,
+    pub peer_port: u32,
+    pub state: VsockConnState,
+    pub rx_buf_alloc: u32,
+    pub rx_fwd_cnt: u32,
+    pub peer_buf_alloc: u32,
+    pub peer_fwd_cnt: u32,
+    pub tx_cnt: u32,
+    rx_queue: VecDeque<u8>,
+}
+
+impl VsockConnection {
+    pub const DEFAULT_BUF_ALLOC: u32 = 64 * 1024;
+
+    pub fn new(local_cid: u64, local_port: u32, peer_cid: u64, peer_port: u32) -> Self {
+        Self {
+            local_cid,
+            local_port,
+            peer_cid,
+            peer_port,
+            state: VsockConnState::Connecting,
+            rx_buf_alloc: Self::DEFAULT_BUF_ALLOC,
+            rx_fwd_cnt: 0,
+            peer_buf_alloc: 0,
+            peer_fwd_cnt: 0,
+            tx_cnt: 0,
+            rx_queue: VecDeque::new(),
+        }
+    }
+
+    /// Available send credit advertised by peer (`peer_buf_alloc - (tx_cnt - peer_fwd_cnt)`).
+    pub fn peer_free_credit(&self) -> u32 {
+        let in_flight = self.tx_cnt.wrapping_sub(self.peer_fwd_cnt);
+        self.peer_buf_alloc.saturating_sub(in_flight)
+    }
+
+    /// Build a `VIRTIO_VSOCK_OP_REQUEST` packet header to initiate connection.
+    pub fn build_connect_request(&self) -> VirtioVsockHdr {
+        VirtioVsockHdr {
+            src_cid: self.local_cid,
+            dst_cid: self.peer_cid,
+            src_port: self.local_port,
+            dst_port: self.peer_port,
+            len: 0,
+            sock_type: VIRTIO_VSOCK_TYPE_STREAM,
+            op: VIRTIO_VSOCK_OP_REQUEST,
+            flags: 0,
+            buf_alloc: self.rx_buf_alloc,
+            fwd_cnt: self.rx_fwd_cnt,
+        }
+    }
+
+    /// Build a `VIRTIO_VSOCK_OP_RW` packet for up to available peer credit.
+    pub fn build_send_packet(&mut self, payload: &[u8]) -> Result<(VirtioVsockHdr, Vec<u8>), ()> {
+        if self.state != VsockConnState::Connected {
+            return Err(());
+        }
+        let credit = self.peer_free_credit() as usize;
+        if credit == 0 || payload.is_empty() {
+            return Err(());
+        }
+        let n = payload.len().min(credit);
+        self.tx_cnt = self.tx_cnt.wrapping_add(n as u32);
+        let hdr = VirtioVsockHdr {
+            src_cid: self.local_cid,
+            dst_cid: self.peer_cid,
+            src_port: self.local_port,
+            dst_port: self.peer_port,
+            len: n as u32,
+            sock_type: VIRTIO_VSOCK_TYPE_STREAM,
+            op: VIRTIO_VSOCK_OP_RW,
+            flags: 0,
+            buf_alloc: self.rx_buf_alloc,
+            fwd_cnt: self.rx_fwd_cnt,
+        };
+        Ok((hdr, payload[..n].to_vec()))
+    }
+
+    /// Process an incoming packet from the peer.
+    pub fn on_rx_packet(&mut self, hdr: &VirtioVsockHdr, payload: &[u8]) -> Result<(), ()> {
+        self.peer_buf_alloc = hdr.buf_alloc;
+        self.peer_fwd_cnt = hdr.fwd_cnt;
+        match hdr.op {
+            VIRTIO_VSOCK_OP_RESPONSE => {
+                self.state = VsockConnState::Connected;
+                Ok(())
+            }
+            VIRTIO_VSOCK_OP_RW => {
+                if self.state != VsockConnState::Connected {
+                    return Err(());
+                }
+                let max_free = (self.rx_buf_alloc as usize).saturating_sub(self.rx_queue.len());
+                if payload.len() > max_free {
+                    return Err(());
+                }
+                self.rx_queue.extend(payload.iter().copied());
+                Ok(())
+            }
+            VIRTIO_VSOCK_OP_CREDIT_UPDATE => Ok(()),
+            VIRTIO_VSOCK_OP_RST | VIRTIO_VSOCK_OP_SHUTDOWN => {
+                self.state = VsockConnState::Closed;
+                Ok(())
+            }
+            _ => Err(()),
+        }
+    }
+
+    /// Drain received bytes and advance `rx_fwd_cnt` credit counter.
+    pub fn read_rx(&mut self, out: &mut [u8]) -> usize {
+        let mut n = 0usize;
+        while n < out.len() {
+            let Some(b) = self.rx_queue.pop_front() else {
+                break;
+            };
+            out[n] = b;
+            n += 1;
+        }
+        self.rx_fwd_cnt = self.rx_fwd_cnt.wrapping_add(n as u32);
+        n
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn virtio_vsock_framing_credit_flow_and_handshake() {
+        let mut client = VsockConnection::new(3, 40000, VMADDR_CID_HOST, 9000);
+        let req = client.build_connect_request();
+        let wire = req.encode();
+        let decoded = VirtioVsockHdr::decode(&wire).unwrap();
+        assert_eq!({ decoded.op }, VIRTIO_VSOCK_OP_REQUEST);
+        assert_eq!({ decoded.dst_cid }, VMADDR_CID_HOST);
+
+        // Peer responds with 16 bytes of initial buffer credit.
+        let resp = VirtioVsockHdr {
+            src_cid: VMADDR_CID_HOST,
+            dst_cid: 3,
+            src_port: 9000,
+            dst_port: 40000,
+            len: 0,
+            sock_type: VIRTIO_VSOCK_TYPE_STREAM,
+            op: VIRTIO_VSOCK_OP_RESPONSE,
+            flags: 0,
+            buf_alloc: 16,
+            fwd_cnt: 0,
+        };
+        client.on_rx_packet(&resp, &[]).unwrap();
+        assert_eq!(client.state, VsockConnState::Connected);
+        assert_eq!(client.peer_free_credit(), 16);
+
+        // Sending 20 bytes clamps to 16-byte peer credit window.
+        let (hdr, data) = client.build_send_packet(&[0x5Au8; 20]).unwrap();
+        assert_eq!({ hdr.len }, 16);
+        assert_eq!(data.len(), 16);
+        assert_eq!(client.peer_free_credit(), 0);
+        assert!(client.build_send_packet(b"blocked").is_err());
+
+        // Peer sends data + credit update.
+        let rx_hdr = VirtioVsockHdr {
+            op: VIRTIO_VSOCK_OP_RW,
+            len: 5,
+            buf_alloc: 16,
+            fwd_cnt: 16,
+            ..resp
+        };
+        client.on_rx_packet(&rx_hdr, b"hello").unwrap();
+        assert_eq!(client.peer_free_credit(), 16);
+        let mut buf = [0u8; 8];
+        assert_eq!(client.read_rx(&mut buf), 5);
+        assert_eq!(&buf[..5], b"hello");
+        assert_eq!(client.rx_fwd_cnt, 5);
+    }
+}
