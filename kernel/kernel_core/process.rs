@@ -18074,6 +18074,22 @@ pub fn current_host_euid_egid() -> Option<(u32, u32)> {
     Some((uid, gid))
 }
 
+/// Map the current process's filesystem UID and GID (`fsuid`/`fsgid`) through its
+/// user namespace into host IDs using `SharedCredentials::begin_authorization()`.
+pub fn current_host_fsuid_fsgid() -> Option<(u32, u32)> {
+    let pid = current_pid()?;
+    let proc_arc = get_process(pid)?;
+    let (creds_arc, user_ns) = {
+        let proc = proc_arc.lock();
+        (proc.shared_credentials(), proc.user_ns.clone())
+    };
+    let auth = creds_arc.begin_authorization();
+    let creds = auth.read();
+    let uid = user_ns.map_uid_from_ns(creds.fsuid).unwrap_or(65534);
+    let gid = user_ns.map_gid_from_ns(creds.fsgid).unwrap_or(65534);
+    Some((uid, gid))
+}
+
 /// Clear `ThreadGroup::ctty` on every live process in session `sid` whose
 /// controlling terminal still matches `expected_ctty`.
 ///

@@ -3142,6 +3142,7 @@ where
 }
 
 static BACKGROUND_DRAIN_REQUESTED: AtomicBool = AtomicBool::new(false);
+static DURABLE_EXPORT_DEFERRED: AtomicBool = AtomicBool::new(false);
 static BG_DRAIN_ACTIVE: AtomicBool = AtomicBool::new(false);
 static BACKGROUND_DRAIN_KICK_CB: spin::Once<fn(usize) -> bool> = spin::Once::new();
 
@@ -3153,12 +3154,36 @@ pub fn register_background_drain_kick(cb: fn(usize) -> bool) {
 
 #[inline(always)]
 pub fn has_background_drain_requested() -> bool {
-    BACKGROUND_DRAIN_REQUESTED.load(Ordering::Acquire)
+    if BACKGROUND_DRAIN_REQUESTED.load(Ordering::Acquire) {
+        return true;
+    }
+    if DURABLE_EXPORT_DEFERRED.load(Ordering::Acquire)
+        && !AUDIT_RING.0.is_locked()
+        && !durable_sink::is_global_sink_locked()
+        && DURABLE_EXPORT_DEFERRED.swap(false, Ordering::AcqRel)
+    {
+        DURABLE_FLUSH_CONTEND_RETRIES.store(0, Ordering::Release);
+        BACKGROUND_DRAIN_REQUESTED.store(true, Ordering::Release);
+        return true;
+    }
+    false
 }
 
 #[inline]
 pub(crate) fn request_durable_export_drain() {
+    DURABLE_EXPORT_DEFERRED.store(false, Ordering::Release);
     BACKGROUND_DRAIN_REQUESTED.store(true, Ordering::Release);
+}
+
+#[inline]
+pub(crate) fn wake_deferred_durable_export() {
+    if DURABLE_EXPORT_DEFERRED.swap(false, Ordering::AcqRel) {
+        DURABLE_FLUSH_CONTEND_RETRIES.store(0, Ordering::Release);
+        BACKGROUND_DRAIN_REQUESTED.store(true, Ordering::Release);
+        if let Some(&kick) = BACKGROUND_DRAIN_KICK_CB.get() {
+            let _ = kick(current_audit_cpu());
+        }
+    }
 }
 
 #[inline]
@@ -3387,10 +3412,19 @@ fn flush_new_events_to_durable_sink() {
                 |n| n.checked_add(1),
             );
             BACKGROUND_DRAIN_REQUESTED.store(true, Ordering::Release);
+        } else {
+            // Stop immediate spinning under sustained contention, but remember that
+            // unexported events remain so the next lock release or idle readiness
+            // check re-arms the background drain even on a quiet system.
+            DURABLE_FLUSH_CONTEND_RETRIES.store(0, Ordering::Release);
+            DURABLE_EXPORT_DEFERRED.store(true, Ordering::Release);
         }
     } else if count > 0 && all_ok && (has_more || committed_next_id < latest_id) {
         DURABLE_FLUSH_CONTEND_RETRIES.store(0, Ordering::Release);
+        DURABLE_EXPORT_DEFERRED.store(false, Ordering::Release);
         BACKGROUND_DRAIN_REQUESTED.store(true, Ordering::Release);
+    } else if committed_next_id >= latest_id {
+        DURABLE_EXPORT_DEFERRED.store(false, Ordering::Release);
     }
 }
 

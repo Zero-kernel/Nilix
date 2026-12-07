@@ -21,6 +21,8 @@ pub const VIRTIO_FS_PCI_DEVICE: u16 = 0x105A;
 pub const FUSE_LOOKUP: u32 = 1;
 pub const FUSE_FORGET: u32 = 2;
 pub const FUSE_GETATTR: u32 = 3;
+pub const FUSE_SETATTR: u32 = 4;
+pub const FUSE_READLINK: u32 = 5;
 pub const FUSE_OPEN: u32 = 14;
 pub const FUSE_READ: u32 = 15;
 pub const FUSE_WRITE: u32 = 16;
@@ -199,6 +201,35 @@ impl VirtioFsSession {
         Ok((unique, frame))
     }
 
+    /// Build a one-way `FUSE_FORGET` request (`FuseInHeader || fuse_forget_in`)
+    /// without allocating an in-flight response slot (FUSE_FORGET has no reply).
+    pub fn build_forget_request(
+        &mut self,
+        nodeid: u64,
+        uid: u32,
+        gid: u32,
+        pid: u32,
+        nlookup: u64,
+    ) -> Result<Vec<u8>, ()> {
+        let unique = self.next_unique;
+        self.next_unique = self.next_unique.saturating_add(1);
+        let hdr = FuseInHeader {
+            len: 48,
+            opcode: FUSE_FORGET,
+            unique,
+            nodeid,
+            uid,
+            gid,
+            pid,
+            padding: 0,
+        };
+        let mut frame = Vec::new();
+        frame.try_reserve_exact(48).map_err(|_| ())?;
+        frame.extend_from_slice(&hdr.encode());
+        frame.extend_from_slice(&nlookup.to_le_bytes());
+        Ok(frame)
+    }
+
     /// Release an in-flight request slot when transport submission or framing fails.
     pub fn cancel_request(&mut self, unique: u64) {
         if let Some(pos) = self.in_flight.iter().position(|&u| u == unique) {
@@ -282,6 +313,11 @@ pub trait VirtioFsTransport: Send + Sync {
     /// Submit one serialized FUSE request (`FuseInHeader || body`) and return the
     /// complete serialized FUSE response (`FuseOutHeader || body`).
     fn submit_fuse_request(&self, req_frame: &[u8]) -> Result<Vec<u8>, ()>;
+    /// Submit a one-way `FUSE_FORGET` frame (no reply expected, transmitted on the
+    /// VirtIO-FS hiprio queue per VirtIO Spec §5.11.6).
+    fn submit_fuse_forget(&self, _req_frame: &[u8]) -> Result<(), ()> {
+        Ok(())
+    }
 }
 
 static VIRTIO_FS_DEVICES: Mutex<Vec<VirtioFsDeviceInfo>> = Mutex::new(Vec::new());

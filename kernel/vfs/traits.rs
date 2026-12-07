@@ -2002,6 +2002,9 @@ impl FileHandle {
                 // Flush any inode-local buffered writes (including open
                 // unlinked descriptors no longer in the fs dirty registry)
                 // before issuing the filesystem-wide durability barrier.
+                if let Some(res) = crate::virtiofs::virtiofs_inode_fsync(self.inode.as_ref()) {
+                    return res;
+                }
                 if let Some(fh) = self.fuse_open_fh() {
                     if let Some(res) = crate::fuse::fuse_inode_fsync_fh(self.inode.as_ref(), fh) {
                         res?;

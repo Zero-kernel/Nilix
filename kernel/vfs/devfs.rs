@@ -238,6 +238,11 @@ impl DevFs {
             .try_insert("watchdog".into(), Arc::new(WatchdogDevInode::new(fs_id)))
             .expect("devfs: boot /dev/watchdog registration OOM");
 
+        // `/dev/fd` per-process open file descriptor directory
+        devices
+            .try_insert("fd".into(), Arc::new(DevFdDirInode::new(fs_id)))
+            .expect("devfs: boot /dev/fd registration OOM");
+
         let root = Arc::new(DevDirInode {
             fs_id,
             ino: 1,
@@ -342,6 +347,9 @@ impl FileSystem for DevFs {
     }
 
     fn lookup(&self, parent: &Arc<dyn Inode>, name: &str) -> Result<Arc<dyn Inode>, FsError> {
+        if let Some(fd_dir) = parent.as_any().downcast_ref::<DevFdDirInode>() {
+            return fd_dir.lookup_fd(name);
+        }
         let dir = parent
             .as_any()
             .downcast_ref::<DevDirInode>()
@@ -1759,14 +1767,10 @@ impl Inode for MouseEvdevDevInode {
             let inode: Arc<dyn Inode> = self;
             return Ok(prepared.finalize(inode, flags, false));
         }
-        let opened = Arc::try_new(MouseEvdevOpenInode {
-            fs_id: self.fs_id,
-            ino: self.ino,
-            cursor: Mutex::new(kernel_core::evdev::mouse_evdev_current_head()),
-        })
-        .map_err(|_| FsError::NoMem)?;
-        let inode: Arc<dyn Inode> = opened;
-        Ok(prepared.finalize(inode, flags, false))
+        let endpoint = kernel_core::evdev::EvdevEndpoint::open_new_mouse()
+            .map_err(crate::devpts::syscall_to_fs_error)?;
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize_evdev(inode, flags, endpoint))
     }
     fn read_at(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         kernel_core::evdev::read_mouse_evdev(buf).map_err(crate::devpts::syscall_to_fs_error)
@@ -1782,66 +1786,8 @@ impl Inode for MouseEvdevDevInode {
     }
 }
 
-/// Per-open `/dev/input/event1` file handle carrying an independent ring cursor.
-struct MouseEvdevOpenInode {
-    fs_id: u64,
-    ino: u64,
-    cursor: Mutex<u64>,
-}
-
-impl Inode for MouseEvdevOpenInode {
-    fn ino(&self) -> u64 {
-        self.ino
-    }
-    fn fs_id(&self) -> u64 {
-        self.fs_id
-    }
-    fn stat(&self) -> Result<Stat, FsError> {
-        Ok(Stat {
-            dev: self.fs_id,
-            ino: self.ino,
-            mode: FileMode::char_device(0o660),
-            nlink: 1,
-            uid: 0,
-            gid: 0,
-            rdev: make_dev(
-                kernel_core::evdev::INPUT_DEV_MAJOR,
-                kernel_core::evdev::EVDEV_MOUSE_MINOR,
-            ),
-            size: 0,
-            blksize: 4096,
-            blocks: 0,
-            atime: TimeSpec::now(),
-            mtime: TimeSpec::now(),
-            ctime: TimeSpec::now(),
-        })
-    }
-    fn open(
-        self: Arc<Self>,
-        flags: OpenFlags,
-        prepared: PreparedFileHandle,
-    ) -> Result<FileDescriptor, FsError> {
-        let inode: Arc<dyn Inode> = self;
-        Ok(prepared.finalize(inode, flags, false))
-    }
-    fn read_at(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
-        let mut cursor = self.cursor.lock();
-        kernel_core::evdev::read_mouse_evdev_with_cursor(&mut cursor, buf)
-            .map_err(crate::devpts::syscall_to_fs_error)
-    }
-    fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
-        kernel_core::evdev::write_mouse_evdev(data).map_err(crate::devpts::syscall_to_fs_error)
-    }
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-}
-
 pub(crate) fn is_mouse_evdev_inode(inode: &dyn Inode) -> bool {
-    inode.as_any().is::<MouseEvdevOpenInode>() || inode.as_any().is::<MouseEvdevDevInode>()
+    inode.as_any().is::<MouseEvdevDevInode>()
 }
 
 /// `/dev/input/mice` (13:63) multiplexed legacy PS/2 3-byte mouse stream.
@@ -2444,6 +2390,191 @@ impl Inode for EvdevDevInode {
     }
 }
 
+/// `/dev/fd` directory exposing the current process's open file descriptors.
+struct DevFdDirInode {
+    fs_id: u64,
+    ino: u64,
+}
+
+impl DevFdDirInode {
+    fn new(fs_id: u64) -> Self {
+        Self { fs_id, ino: 31 }
+    }
+
+    fn lookup_fd(&self, name: &str) -> Result<Arc<dyn Inode>, FsError> {
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(FsError::NotFound);
+        }
+        let fd_num: i32 = name.parse().map_err(|_| FsError::NotFound)?;
+        if fd_num < 0 {
+            return Err(FsError::NotFound);
+        }
+        let pid = kernel_core::current_pid().ok_or(FsError::NotFound)?;
+        let exists = kernel_core::process::with_current_process_locked(pid, |proc| {
+            proc.get_fd(fd_num).is_some()
+        })
+        .unwrap_or(false);
+        if !exists {
+            return Err(FsError::NotFound);
+        }
+        let entry = Arc::try_new(DevFdEntryInode {
+            fs_id: self.fs_id,
+            ino: 0x0001_0000_0000u64 | (fd_num as u64),
+            fd_num,
+        })
+        .map_err(|_| FsError::NoMem)?;
+        Ok(entry)
+    }
+}
+
+impl Inode for DevFdDirInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::directory(0o555),
+            nlink: 2,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() {
+            return Err(FsError::IsDir);
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+
+    fn is_dir(&self) -> bool {
+        true
+    }
+
+    fn readdir(&self, _offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
+        Ok(None)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// `/dev/fd/<N>` entry opening a detached clone of the current process's FD `N`.
+struct DevFdEntryInode {
+    fs_id: u64,
+    ino: u64,
+    fd_num: i32,
+}
+
+impl Inode for DevFdEntryInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        let pid = kernel_core::current_pid().ok_or(FsError::NotFound)?;
+        let cloned = kernel_core::process::with_current_process_locked(pid, |proc| {
+            proc.get_fd(self.fd_num)
+                .and_then(|d| d.try_clone_detached_for_transfer().ok())
+        })
+        .flatten()
+        .ok_or(FsError::NotFound)?;
+        let (uid, gid) = crate::context::active_operation_creds(pid).unwrap_or((0, 0));
+        let acc = cloned.status_flags().unwrap_or(0) & 3;
+        let write_sealed = (cloned.fcntl_get_seals().unwrap_or(0) & 0x08) != 0;
+        let perm = if acc != 0 && !write_sealed {
+            0o600
+        } else {
+            0o400
+        };
+        let size = cloned.stat().map(|s| s.size.max(0) as u64).unwrap_or(0);
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::regular(perm),
+            nlink: 1,
+            uid,
+            gid,
+            rdev: 0,
+            size,
+            blksize: 4096,
+            blocks: size.div_ceil(512),
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_path() {
+            let inode: Arc<dyn Inode> = self;
+            return Ok(prepared.finalize(inode, flags, false));
+        }
+        let pid = kernel_core::current_pid().ok_or(FsError::NotFound)?;
+        let cloned = kernel_core::process::with_current_process_locked(pid, |proc| {
+            proc.get_fd(self.fd_num)
+                .and_then(|d| d.try_clone_detached_for_transfer().ok())
+        })
+        .flatten()
+        .ok_or(FsError::NotFound)?;
+        let acc = cloned.status_flags().unwrap_or(0) & 3;
+        let write_sealed = (cloned.fcntl_get_seals().unwrap_or(0) & 0x08) != 0;
+        if flags.is_writable() && (acc == 0 || write_sealed) {
+            return Err(FsError::PermDenied);
+        }
+        drop(prepared);
+        Ok(cloned)
+    }
+
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Err(FsError::Invalid)
+    }
+
+    fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::Invalid)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
 /// Empty mountpoint directory inode inside `devfs` (e.g. `/dev/pts`).
 struct DevMountDirInode {
     fs_id: u64,
@@ -2528,10 +2659,65 @@ pub(crate) fn make_dev(major: u32, minor: u32) -> u32 {
 
 /// Extract the backing [`BlockDevice`] handle from a `devfs` block-device inode.
 pub(crate) fn block_device_from_inode(inode: &dyn Inode) -> Option<Arc<dyn BlockDevice>> {
-    inode
-        .as_any()
-        .downcast_ref::<BlockDevInode>()
-        .map(|bdev| bdev.device.clone())
+    if let Some(bdev) = inode.as_any().downcast_ref::<BlockDevInode>() {
+        return Some(bdev.device.clone());
+    }
+    if let Some(dm_open) = inode.as_any().downcast_ref::<DmOpenBlockDevInode>() {
+        return Some(dm_open.inner.device.clone());
+    }
+    None
+}
+
+/// Per-open device-mapper block handle tracking active open holders until `Drop`.
+struct DmOpenBlockDevInode {
+    inner: Arc<BlockDevInode>,
+}
+
+impl Drop for DmOpenBlockDevInode {
+    fn drop(&mut self) {
+        if let Some(dm) = self.inner.device.as_dm_device() {
+            dm.dec_open_holders();
+        }
+    }
+}
+
+impl Inode for DmOpenBlockDevInode {
+    fn ino(&self) -> u64 {
+        self.inner.ino()
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.inner.fs_id()
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        self.inner.stat()
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        self.inner.read_at(offset, buf)
+    }
+
+    fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        self.inner.write_at(offset, data)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
 }
 
 /// Block device inode (/dev/vdX, /dev/sdX, etc.)
@@ -2609,15 +2795,39 @@ impl Inode for BlockDevInode {
         } else {
             None
         };
-        let inode: Arc<dyn Inode> = self;
         if let Some(guard) = loop_guard {
-            Ok(prepared.finalize_loop_dev(inode, flags, guard))
-        } else {
-            Ok(prepared.finalize(inode, flags, true))
+            let inode: Arc<dyn Inode> = self;
+            return Ok(prepared.finalize_loop_dev(inode, flags, guard));
         }
+        if !flags.is_path() {
+            if let Some(dm) = self.device.as_dm_device() {
+                dm.inc_open_holders().map_err(|_| FsError::Busy)?;
+                let opened = match Arc::try_new(DmOpenBlockDevInode {
+                    inner: Arc::clone(&self),
+                }) {
+                    Ok(opened) => opened,
+                    Err(_) => {
+                        dm.dec_open_holders();
+                        return Err(FsError::NoMem);
+                    }
+                };
+                let inode: Arc<dyn Inode> = opened;
+                return Ok(prepared.finalize(inode, flags, true));
+            }
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        if let Some(res) = self.device.read_bytes_at(offset, buf) {
+            return res.map_err(|e| match e {
+                block::BlockError::NoMem => FsError::NoMem,
+                block::BlockError::Invalid => FsError::Invalid,
+                block::BlockError::Busy => FsError::Busy,
+                _ => FsError::Io,
+            });
+        }
         let geometry = self.device.geometry().map_err(|_| FsError::Invalid)?;
         let sector_size = u64::from(geometry.sector_size());
         let capacity_bytes = geometry.capacity_bytes();
@@ -2678,6 +2888,16 @@ impl Inode for BlockDevInode {
     }
 
     fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        if let Some(res) = self.device.write_bytes_at(offset, data) {
+            return res.map_err(|e| match e {
+                block::BlockError::TooLarge => FsError::NoSpace,
+                block::BlockError::ReadOnly => FsError::ReadOnly,
+                block::BlockError::NoMem => FsError::NoMem,
+                block::BlockError::Invalid => FsError::Invalid,
+                block::BlockError::Busy => FsError::Busy,
+                _ => FsError::Io,
+            });
+        }
         let geometry = self.device.geometry().map_err(|_| FsError::Invalid)?;
         let sector_size = u64::from(geometry.sector_size());
         let capacity_bytes = geometry.capacity_bytes();

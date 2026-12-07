@@ -380,9 +380,9 @@ impl DrmKmsDevice {
             .iter()
             .find(|s| s.meta.handle == handle && s.owner_id == owner_id)
             .ok_or(())?;
-        if width == 0
-            || height == 0
-            || (pitch as u64).saturating_mul(height as u64) > slot.meta.size
+        let min_pitch = width.checked_mul(4).ok_or(())?;
+        let fb_bytes = (pitch as u64).checked_mul(height as u64).ok_or(())?;
+        if width == 0 || height == 0 || bpp != 32 || pitch < min_pitch || fb_bytes > slot.meta.size
         {
             return Err(());
         }
@@ -548,14 +548,18 @@ impl DrmKmsDevice {
         owner_id: u64,
         fb_or_handle: u32,
     ) -> Result<([u8; 48], [u8; 48]), ()> {
-        let (handle, fb_id) = if let Some(fb) = self
+        let (handle, fb_id, fb_geom) = if let Some(fb) = self
             .framebuffers
             .iter()
             .find(|f| f.fb_id == fb_or_handle && f.owner_id == owner_id)
         {
-            (fb.handle, fb.fb_id)
+            (
+                fb.handle,
+                fb.fb_id,
+                Some((fb.width, fb.height, fb.pitch, fb.bpp)),
+            )
         } else {
-            (fb_or_handle, 0)
+            (fb_or_handle, 0, None)
         };
         let slot = self
             .buffers
@@ -563,20 +567,29 @@ impl DrmKmsDevice {
             .find(|b| b.meta.handle == handle && b.owner_id == owner_id)
             .ok_or(())?;
         let buf = slot.meta;
-        if buf.bpp != 32 {
+        let (width, height, pitch, bpp) =
+            fb_geom.unwrap_or((buf.width, buf.height, buf.pitch, buf.bpp));
+        let min_pitch = width.checked_mul(4).ok_or(())?;
+        let fb_bytes = (pitch as u64).checked_mul(height as u64).ok_or(())?;
+        if bpp != 32
+            || width == 0
+            || height == 0
+            || pitch < min_pitch
+            || fb_bytes > slot.pixels.len() as u64
+        {
             return Err(());
         }
         let mut has_backend = false;
         let mut presented = false;
         if let Some(hook) = *VIRTIO_GPU_SCANOUT_HOOK.lock() {
             has_backend = true;
-            if hook(buf.width, buf.height, buf.pitch, &slot.pixels) {
+            if hook(width, height, pitch, &slot.pixels) {
                 presented = true;
             }
         }
         if crate::framebuffer::is_initialized() {
             has_backend = true;
-            if crate::framebuffer::blit_bgra32(buf.width, buf.height, buf.pitch, &slot.pixels) {
+            if crate::framebuffer::blit_bgra32(width, height, pitch, &slot.pixels) {
                 presented = true;
             }
         }
@@ -594,13 +607,13 @@ impl DrmKmsDevice {
             self.active_fb_id = fb_id;
         }
         self.active_mode = DrmModeInfo {
-            width: buf.width,
-            height: buf.height,
+            width,
+            height,
             refresh_hz: 60,
         };
         self.flips = self.flips.saturating_add(1);
-        let scanout = encode_gpu_set_scanout(0, buf.resource_id, buf.width, buf.height);
-        let flush = encode_gpu_resource_flush(buf.resource_id, buf.width, buf.height);
+        let scanout = encode_gpu_set_scanout(0, buf.resource_id, width, height);
+        let flush = encode_gpu_resource_flush(buf.resource_id, width, height);
         Ok((scanout, flush))
     }
 

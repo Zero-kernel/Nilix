@@ -383,11 +383,13 @@ pub fn dispatch_drm_ioctl(cmd: u32, arg: u64, owner_id: u64) -> SyscallResult {
             copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
             let cap = get_u64(&raw, 0);
             let value = match cap {
-                1 => 1,  // DRM_CAP_DUMB_BUFFER
-                4 => 1,  // DRM_CAP_TIMESTAMP_MONOTONIC
-                6 => 64, // DRM_CAP_CURSOR_WIDTH
-                7 => 64, // DRM_CAP_CURSOR_HEIGHT
-                8 => 1,  // DRM_CAP_DUMB_PREFERRED_DEPTH (32-bit -> 24/32)
+                0x1 => 1,  // DRM_CAP_DUMB_BUFFER
+                0x3 => 24, // DRM_CAP_DUMB_PREFERRED_DEPTH
+                0x4 => 0,  // DRM_CAP_DUMB_PREFER_SHADOW
+                0x6 => 1,  // DRM_CAP_TIMESTAMP_MONOTONIC
+                0x7 => 0,  // DRM_CAP_ASYNC_PAGE_FLIP
+                0x8 => 64, // DRM_CAP_CURSOR_WIDTH
+                0x9 => 64, // DRM_CAP_CURSOR_HEIGHT
                 _ => 0,
             };
             put_u64(&mut raw, 8, value);
@@ -857,8 +859,13 @@ const DM_IOCTL_HDR_SIZE: usize = 312;
 const DM_READONLY_FLAG: u32 = 1 << 0;
 const DM_SUSPEND_FLAG: u32 = 1 << 1;
 const DM_ACTIVE_PRESENT_FLAG: u32 = 1 << 5;
+const DM_QUERY_INACTIVE_TABLE_FLAG: u32 = 1 << 4;
 const DM_INACTIVE_PRESENT_FLAG: u32 = 1 << 6;
 const DM_BUFFER_FULL_FLAG: u32 = 1 << 8;
+
+/// Serializes DM device creation/publication against concurrent removal across
+/// `GLOBAL_DM_REGISTRY`, `block`, and `devfs`.
+static DM_LIFECYCLE_LOCK: spin::Mutex<()> = spin::Mutex::new(());
 
 // Linux x86-64 `struct dm_ioctl` exact field offsets (verified against <linux/dm-ioctl.h>):
 //   0: version[3] (12 bytes)
@@ -875,6 +882,7 @@ const DM_BUFFER_FULL_FLAG: u32 = 1 << 8;
 const DM_OFF_DATA_SIZE: usize = 12;
 const DM_OFF_DATA_START: usize = 16;
 const DM_OFF_TARGET_COUNT: usize = 20;
+const DM_OFF_OPEN_COUNT: usize = 24;
 const DM_OFF_FLAGS: usize = 28;
 const DM_OFF_DEV: usize = 40;
 
@@ -926,13 +934,24 @@ fn resolve_dm_backing_device(
     block::get_device(dev_short).ok_or(SyscallError::ENOENT)
 }
 
-fn fill_dm_hdr_status(hdr: &mut [u8; DM_IOCTL_HDR_SIZE], info: &block::dm::DmSlotInfo) {
+fn fill_dm_hdr_status(
+    hdr: &mut [u8; DM_IOCTL_HDR_SIZE],
+    info: &block::dm::DmSlotInfo,
+    query_inactive: bool,
+) {
     // version = 4.48.0
     put_u32(hdr, 0, 4);
     put_u32(hdr, 4, 48);
     put_u32(hdr, 8, 0);
-    // target_count at offset 20
-    put_u32(hdr, DM_OFF_TARGET_COUNT, info.active_targets);
+    // target_count at offset 20 (matches requested active vs inactive table)
+    let target_count = if query_inactive {
+        info.inactive_targets
+    } else {
+        info.active_targets
+    };
+    put_u32(hdr, DM_OFF_TARGET_COUNT, target_count);
+    // open_count at offset 24
+    put_u32(hdr, DM_OFF_OPEN_COUNT, info.open_count);
     // flags at offset 28
     let mut flags = 0u32;
     if info.read_only {
@@ -940,6 +959,9 @@ fn fill_dm_hdr_status(hdr: &mut [u8; DM_IOCTL_HDR_SIZE], info: &block::dm::DmSlo
     }
     if info.suspended {
         flags |= DM_SUSPEND_FLAG;
+    }
+    if query_inactive {
+        flags |= DM_QUERY_INACTIVE_TABLE_FLAG;
     }
     if info.active_targets > 0 {
         flags |= DM_ACTIVE_PRESENT_FLAG;
@@ -972,31 +994,43 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
         }
         DM_DEV_CREATE => {
             require_dev_admin()?;
+            let _lifecycle = DM_LIFECYCLE_LOCK.lock();
             let name = dm_cstr(&hdr[48..176]);
-            let (info, dm_dev) = block::dm::GLOBAL_DM_REGISTRY
-                .lock()
-                .create(name)
-                .map_err(|_| SyscallError::EINVAL)?;
+            let (info, dm_dev) =
+                block::dm::GLOBAL_DM_REGISTRY
+                    .lock()
+                    .create(name)
+                    .map_err(|e| match e {
+                        block::BlockError::Busy => SyscallError::EBUSY,
+                        block::BlockError::NoMem => SyscallError::ENOMEM,
+                        _ => SyscallError::EINVAL,
+                    })?;
             let blk_arc: alloc::sync::Arc<dyn block::BlockDevice> = dm_dev;
-            if block::register_device(alloc::sync::Arc::clone(&blk_arc)).is_err()
-                || crate::register_block_device(&info.dev_name, blk_arc).is_err()
-            {
-                let _ = crate::unregister_block_device(&info.dev_name);
-                let _ = block::unregister_device(&info.dev_name);
-                let _ = block::dm::GLOBAL_DM_REGISTRY.lock().remove(name);
+            if block::register_device(alloc::sync::Arc::clone(&blk_arc)).is_err() {
+                let _ = block::dm::GLOBAL_DM_REGISTRY.lock().rollback_created(name);
                 return Err(SyscallError::ENOMEM);
             }
-            fill_dm_hdr_status(&mut hdr, &info);
+            if crate::register_block_device(&info.dev_name, blk_arc).is_err() {
+                let _ = block::unregister_device(&info.dev_name);
+                let _ = block::dm::GLOBAL_DM_REGISTRY.lock().rollback_created(name);
+                return Err(SyscallError::ENOMEM);
+            }
+            fill_dm_hdr_status(&mut hdr, &info, false);
             copy_to_user_safe(arg as *mut u8, &hdr).map_err(|_| SyscallError::EFAULT)?;
             Ok(0)
         }
         DM_DEV_REMOVE => {
             require_dev_admin()?;
+            let _lifecycle = DM_LIFECYCLE_LOCK.lock();
             let name = dm_cstr(&hdr[48..176]);
-            let dev_name = block::dm::GLOBAL_DM_REGISTRY
-                .lock()
-                .remove(name)
-                .map_err(|_| SyscallError::ENOENT)?;
+            let dev_name =
+                block::dm::GLOBAL_DM_REGISTRY
+                    .lock()
+                    .remove(name)
+                    .map_err(|e| match e {
+                        block::BlockError::Busy => SyscallError::EBUSY,
+                        _ => SyscallError::ENOENT,
+                    })?;
             let _ = crate::unregister_block_device(&dev_name);
             let _ = block::unregister_device(&dev_name);
             copy_to_user_safe(arg as *mut u8, &hdr).map_err(|_| SyscallError::EFAULT)?;
@@ -1004,6 +1038,7 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
         }
         DM_REMOVE_ALL => {
             require_dev_admin()?;
+            let _lifecycle = DM_LIFECYCLE_LOCK.lock();
             let removed = block::dm::GLOBAL_DM_REGISTRY.lock().remove_all();
             for dev_name in removed {
                 let _ = crate::unregister_block_device(&dev_name);
@@ -1023,29 +1058,31 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                     block::BlockError::NotFound => SyscallError::ENOENT,
                     _ => SyscallError::EINVAL,
                 })?;
-            fill_dm_hdr_status(&mut hdr, &info);
+            fill_dm_hdr_status(&mut hdr, &info, false);
             copy_to_user_safe(arg as *mut u8, &hdr).map_err(|_| SyscallError::EFAULT)?;
             Ok(0)
         }
         DM_DEV_STATUS => {
             let name = dm_cstr(&hdr[48..176]);
+            let query_inactive = (get_u32(&hdr, DM_OFF_FLAGS) & DM_QUERY_INACTIVE_TABLE_FLAG) != 0;
             let info = block::dm::GLOBAL_DM_REGISTRY
                 .lock()
                 .status(name)
                 .map_err(|_| SyscallError::ENOENT)?;
-            fill_dm_hdr_status(&mut hdr, &info);
+            fill_dm_hdr_status(&mut hdr, &info, query_inactive);
             copy_to_user_safe(arg as *mut u8, &hdr).map_err(|_| SyscallError::EFAULT)?;
             Ok(0)
         }
         DM_TABLE_STATUS => {
             let name = dm_cstr(&hdr[48..176]);
+            let query_inactive = (get_u32(&hdr, DM_OFF_FLAGS) & DM_QUERY_INACTIVE_TABLE_FLAG) != 0;
             let (info, specs) = block::dm::GLOBAL_DM_REGISTRY
                 .lock()
-                .table_status(name)
+                .table_status(name, query_inactive)
                 .map_err(|_| SyscallError::ENOENT)?;
             let data_size = get_u32(&hdr, DM_OFF_DATA_SIZE) as usize;
             let data_start = (get_u32(&hdr, DM_OFF_DATA_START) as usize).max(DM_IOCTL_HDR_SIZE);
-            fill_dm_hdr_status(&mut hdr, &info);
+            fill_dm_hdr_status(&mut hdr, &info, query_inactive);
             let mut buffer_full = false;
             if !specs.is_empty() {
                 let mut cursor = data_start;
@@ -1184,30 +1221,30 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                     if next_field == 0 {
                         return Err(SyscallError::EINVAL);
                     }
-                    // Linux dm_target_spec.next is offset from data_start (for target 0 this
-                    // equals relative offset; reject any non-advancing or out-of-bounds offset).
-                    let abs = data_start
-                        .checked_add(next_field)
-                        .ok_or(SyscallError::EINVAL)?;
+                    // Linux DM_TABLE_LOAD ABI defines dm_target_spec.next relative to
+                    // the start of the current target record (`off`).
+                    let abs = off.checked_add(next_field).ok_or(SyscallError::EINVAL)?;
                     if abs <= off + 40 || abs > data_size {
                         return Err(SyscallError::EINVAL);
                     }
                     abs
                 };
                 let params_avail = next_abs - (off + 40);
-                if params_avail > 256 {
-                    return Err(SyscallError::EINVAL);
-                }
-                let params_len = params_avail;
+                let copy_len = params_avail.min(256);
                 let mut params_buf = [0u8; 256];
-                if params_len > 0 {
+                if copy_len > 0 {
                     copy_from_user_safe(
-                        &mut params_buf[..params_len],
+                        &mut params_buf[..copy_len],
                         (arg as usize + off + 40) as *const u8,
                     )
                     .map_err(|_| SyscallError::EFAULT)?;
                 }
-                let params = dm_cstr(&params_buf[..params_len]);
+                // Allow trailing unused buffer space/padding as long as the parameter
+                // string itself is NUL-terminated within the 256-byte limit.
+                if params_avail > 256 && !params_buf[..copy_len].contains(&0) {
+                    return Err(SyscallError::EINVAL);
+                }
+                let params = dm_cstr(&params_buf[..copy_len]);
 
                 let item = match ttype {
                     "zero" => ParsedTarget {
@@ -1356,7 +1393,7 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                 .load_table(name, sector_size, read_only, entries)
                 .map_err(|_| SyscallError::EINVAL)?;
 
-            fill_dm_hdr_status(&mut hdr, &info);
+            fill_dm_hdr_status(&mut hdr, &info, false);
             copy_to_user_safe(arg as *mut u8, &hdr).map_err(|_| SyscallError::EFAULT)?;
             Ok(0)
         }
@@ -1553,7 +1590,7 @@ mod tests {
         assert_eq!(u16::from_le_bytes([mode[14], mode[15]]), 720);
         assert_eq!(get_u32(&mode, 24), 60);
 
-        // Exact Linux x86-64 struct dm_ioctl offsets: target_count=20, flags=28, dev=40
+        // Exact Linux x86-64 struct dm_ioctl offsets: target_count=20, open_count=24, flags=28, dev=40
         let mut dm_hdr = [0u8; DM_IOCTL_HDR_SIZE];
         let info = block::dm::DmSlotInfo {
             name: alloc::string::String::from("crypt0"),
@@ -1561,11 +1598,13 @@ mod tests {
             minor: 3,
             active_targets: 2,
             inactive_targets: 1,
+            open_count: 4,
             suspended: true,
             read_only: true,
         };
-        fill_dm_hdr_status(&mut dm_hdr, &info);
+        fill_dm_hdr_status(&mut dm_hdr, &info, false);
         assert_eq!(get_u32(&dm_hdr, 20), 2);
+        assert_eq!(get_u32(&dm_hdr, 24), 4);
         assert_eq!(
             get_u32(&dm_hdr, 28),
             DM_READONLY_FLAG | DM_SUSPEND_FLAG | DM_ACTIVE_PRESENT_FLAG | DM_INACTIVE_PRESENT_FLAG
@@ -1573,6 +1612,16 @@ mod tests {
         assert_eq!(
             get_u64(&dm_hdr, 40),
             ((block::dm::DM_DEV_MAJOR as u64) << 8) | 3
+        );
+        fill_dm_hdr_status(&mut dm_hdr, &info, true);
+        assert_eq!(get_u32(&dm_hdr, 20), 1);
+        assert_eq!(
+            get_u32(&dm_hdr, 28),
+            DM_READONLY_FLAG
+                | DM_SUSPEND_FLAG
+                | DM_QUERY_INACTIVE_TABLE_FLAG
+                | DM_ACTIVE_PRESENT_FLAG
+                | DM_INACTIVE_PRESENT_FLAG
         );
 
         // Strict 64-hex-char (32-byte) dm-crypt key decoding

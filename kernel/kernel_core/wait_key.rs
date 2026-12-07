@@ -93,6 +93,8 @@ pub enum WaitKey {
     Userfaultfd(u64),
     /// Linux `userfaultfd(323)` blocked `#PF` faulting-thread wait key.
     UserfaultPage(u64),
+    /// Linux `AF_VSOCK (40)` socket endpoint readiness (`poll`/`select`/`epoll`).
+    Vsock(u64),
     /// Physical console / stdin input readiness.
     ConsoleStdin,
     /// Physical console / stdout-stderr output identity (always writable).
@@ -129,6 +131,7 @@ impl WaitKey {
             Self::Evdev(id) => (25, id),
             Self::Userfaultfd(id) => (26, id),
             Self::UserfaultPage(id) => (27, id),
+            Self::Vsock(id) => (28, id),
             Self::ConsoleStdin => (5, 0),
             Self::ConsoleOut => (6, 0),
         };

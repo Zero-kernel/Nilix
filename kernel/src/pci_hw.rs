@@ -10,7 +10,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ptr;
-use core::sync::atomic::{fence, AtomicU32, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicU32, Ordering};
 use spin::Mutex;
 use x86_64::structures::paging::FrameAllocator as _;
 use x86_64::{PhysAddr, VirtAddr};
@@ -947,15 +947,23 @@ fn ac97_dma_callback(
     }
 }
 
-fn ac97_free_bytes_callback() -> usize {
+fn ac97_free_bytes_callback(channels: u16, format: drivers::audio::PcmFormat) -> usize {
     let mut guard = AC97_DMA_ENGINE.lock();
     if let Some(eng) = guard.as_mut() {
         unsafe {
             eng.reclaim_completed_slots();
         }
-        AC97_MAX_IN_FLIGHT
-            .saturating_sub(eng.in_flight_slots)
+        let free_slots = AC97_MAX_IN_FLIGHT.saturating_sub(eng.in_flight_slots);
+        let free_dma_bytes = free_slots
             .saturating_mul(AC97_SLOT_BYTES)
+            .saturating_sub(eng.write_off);
+        // AC97 DMA always consumes stereo 16-bit PCM (4 bytes/frame); scale free
+        // hardware frames into the caller's configured PCM byte representation.
+        let free_dma_frames = free_dma_bytes / 4;
+        let caller_frame_bytes = format
+            .bytes_per_sample()
+            .saturating_mul(channels.max(1) as usize);
+        free_dma_frames.saturating_mul(caller_frame_bytes)
     } else {
         0
     }
@@ -1837,6 +1845,10 @@ struct VirtioFsPciInner {
     common_va: u64,
     notify_va: u64,
     notify_off_mul: u32,
+    hiprio_queue_notify_off: u16,
+    hiprio_ring_va: *mut u8,
+    hiprio_avail_idx: u16,
+    hiprio_last_used_idx: u16,
     queue_notify_off: u16,
     ring_va: *mut u8,
     req_phys: u64,
@@ -1854,6 +1866,8 @@ unsafe impl Send for VirtioFsPciInner {}
 impl VirtioFsPciInner {
     unsafe fn quiesce_and_poison(&mut self) {
         self.poisoned = true;
+        ptr::write_volatile((self.common_va + 0x16) as *mut u16, 0u16);
+        ptr::write_volatile((self.common_va + 0x1C) as *mut u16, 0u16);
         ptr::write_volatile((self.common_va + 0x16) as *mut u16, 1u16);
         ptr::write_volatile((self.common_va + 0x1C) as *mut u16, 0u16);
         ptr::write_volatile((self.common_va + 0x14) as *mut u8, 0u8);
@@ -1861,6 +1875,53 @@ impl VirtioFsPciInner {
         fence(Ordering::SeqCst);
         let (bus, dev, func) = self.bdf;
         pci_disable_bus_master(bus, dev, func);
+    }
+
+    unsafe fn submit_forget(&mut self, req_frame: &[u8]) -> Result<(), ()> {
+        if self.poisoned || req_frame.len() < 48 || req_frame.len() > VFS_DMA_BUF_BYTES {
+            return Err(());
+        }
+        ptr::copy_nonoverlapping(req_frame.as_ptr(), self.req_va, req_frame.len());
+
+        let descs = self.hiprio_ring_va as *mut VringDesc;
+        let avail = self.hiprio_ring_va.add(512) as *mut VringAvail;
+        let used = self.hiprio_ring_va.add(2048) as *mut VringUsed;
+
+        // Single device-readable descriptor (FUSE_FORGET produces no reply).
+        ptr::write_volatile(
+            descs.add(0),
+            VringDesc {
+                addr: self.req_phys,
+                len: req_frame.len() as u32,
+                flags: 0,
+                next: 0,
+            },
+        );
+
+        let slot = (self.hiprio_avail_idx as usize) % (VFS_QUEUE_SIZE as usize);
+        ptr::write_volatile(&mut (*avail).ring[slot], 0u16);
+        fence(Ordering::SeqCst);
+        self.hiprio_avail_idx = self.hiprio_avail_idx.wrapping_add(1);
+        ptr::write_volatile(&mut (*avail).idx, self.hiprio_avail_idx);
+        fence(Ordering::SeqCst);
+
+        let doorbell = (self.notify_va
+            + (self.hiprio_queue_notify_off as u64) * (self.notify_off_mul as u64))
+            as *mut u16;
+        ptr::write_volatile(doorbell, 0u16);
+
+        let mut spins = 0u32;
+        while ptr::read_volatile(&(*used).idx) == self.hiprio_last_used_idx {
+            core::hint::spin_loop();
+            spins = spins.wrapping_add(1);
+            if spins > 4_000_000 {
+                self.quiesce_and_poison();
+                return Err(());
+            }
+        }
+        fence(Ordering::SeqCst);
+        self.hiprio_last_used_idx = ptr::read_volatile(&(*used).idx);
+        Ok(())
     }
 
     unsafe fn submit_fuse(&mut self, req_frame: &[u8]) -> Result<Vec<u8>, ()> {
@@ -1959,6 +2020,11 @@ impl drivers::virtio_fs::VirtioFsTransport for VirtioFsPciTransport {
     fn submit_fuse_request(&self, req_frame: &[u8]) -> Result<Vec<u8>, ()> {
         let mut inner = self.inner.lock();
         unsafe { inner.submit_fuse(req_frame) }
+    }
+
+    fn submit_fuse_forget(&self, req_frame: &[u8]) -> Result<(), ()> {
+        let mut inner = self.inner.lock();
+        unsafe { inner.submit_forget(req_frame) }
     }
 }
 
@@ -2080,6 +2146,9 @@ pub fn init_virtio_fs_hw(iommu_required: bool) -> usize {
             continue;
         };
 
+        let Some((hiprio_ring_phys, hiprio_ring_va)) = alloc_zeroed_dma_page() else {
+            continue;
+        };
         let Some((ring_phys, ring_va)) = alloc_zeroed_dma_page() else {
             continue;
         };
@@ -2094,7 +2163,7 @@ pub fn init_virtio_fs_hw(iommu_required: bool) -> usize {
         let mut bm_guard = BusMasterRollbackGuard::new(dev.bus, dev.device, dev.function);
 
         let notify_mul = caps.notify.extra.max(2) as u64;
-        let queue_notify_off = unsafe {
+        let (hiprio_queue_notify_off, queue_notify_off) = unsafe {
             ptr::write_volatile((common_va + 0x14) as *mut u8, 0u8);
             ptr::write_volatile((common_va + 0x14) as *mut u8, 3u8);
             ptr::write_volatile((common_va + 0x00) as *mut u32, 0u32);
@@ -2111,7 +2180,41 @@ pub fn init_virtio_fs_hw(iommu_required: bool) -> usize {
                 continue;
             }
 
-            // Configure queue 1 (`requestq0`; queue 0 is hiprio per VirtIO Spec §5.11.2).
+            // Configure queue 0 (`hiprio`, required for FUSE_FORGET per VirtIO Spec §5.11.6).
+            ptr::write_volatile((common_va + 0x16) as *mut u16, 0u16);
+            let max_q0 = ptr::read_volatile((common_va + 0x18) as *const u16);
+            if max_q0 < VFS_QUEUE_SIZE {
+                ptr::write_volatile((common_va + 0x14) as *mut u8, 0u8);
+                continue;
+            }
+            ptr::write_volatile((common_va + 0x18) as *mut u16, VFS_QUEUE_SIZE);
+            let q0_notify_off = ptr::read_volatile((common_va + 0x1E) as *const u16);
+            let Some(q0_notify_rel) = (q0_notify_off as u64).checked_mul(notify_mul) else {
+                ptr::write_volatile((common_va + 0x14) as *mut u8, 0u8);
+                continue;
+            };
+            let Some(q0_doorbell_off) = notify_in_page.checked_add(q0_notify_rel) else {
+                ptr::write_volatile((common_va + 0x14) as *mut u8, 0u8);
+                continue;
+            };
+            if q0_notify_rel.saturating_add(2) > caps.notify.length as u64
+                || q0_doorbell_off.saturating_add(2) > 0x4000
+            {
+                ptr::write_volatile((common_va + 0x14) as *mut u8, 0u8);
+                continue;
+            }
+            let h_desc_phys = hiprio_ring_phys;
+            let h_avail_phys = hiprio_ring_phys + 512;
+            let h_used_phys = hiprio_ring_phys + 2048;
+            ptr::write_volatile((common_va + 0x20) as *mut u32, h_desc_phys as u32);
+            ptr::write_volatile((common_va + 0x24) as *mut u32, (h_desc_phys >> 32) as u32);
+            ptr::write_volatile((common_va + 0x28) as *mut u32, h_avail_phys as u32);
+            ptr::write_volatile((common_va + 0x2C) as *mut u32, (h_avail_phys >> 32) as u32);
+            ptr::write_volatile((common_va + 0x30) as *mut u32, h_used_phys as u32);
+            ptr::write_volatile((common_va + 0x34) as *mut u32, (h_used_phys >> 32) as u32);
+            ptr::write_volatile((common_va + 0x1C) as *mut u16, 1u16);
+
+            // Configure queue 1 (`requestq0`).
             ptr::write_volatile((common_va + 0x16) as *mut u16, 1u16);
             let max_q = ptr::read_volatile((common_va + 0x18) as *const u16);
             if max_q < VFS_QUEUE_SIZE {
@@ -2146,7 +2249,7 @@ pub fn init_virtio_fs_hw(iommu_required: bool) -> usize {
             ptr::write_volatile((common_va + 0x34) as *mut u32, (used_phys >> 32) as u32);
             ptr::write_volatile((common_va + 0x1C) as *mut u16, 1u16);
             ptr::write_volatile((common_va + 0x14) as *mut u8, 15u8); // DRIVER_OK
-            q_notify_off
+            (q0_notify_off, q_notify_off)
         };
 
         bm_guard.disarm();
@@ -2158,6 +2261,10 @@ pub fn init_virtio_fs_hw(iommu_required: bool) -> usize {
                 common_va,
                 notify_va,
                 notify_off_mul: caps.notify.extra.max(2),
+                hiprio_queue_notify_off,
+                hiprio_ring_va,
+                hiprio_avail_idx: 0,
+                hiprio_last_used_idx: 0,
                 queue_notify_off,
                 ring_va,
                 req_phys,
@@ -2204,6 +2311,8 @@ struct VirtioVsockPciState {
 unsafe impl Send for VirtioVsockPciState {}
 
 static VIRTIO_VSOCK_HW: Mutex<Option<VirtioVsockPciState>> = Mutex::new(None);
+static VSOCK_HW_ACTIVE: AtomicBool = AtomicBool::new(false);
+static VSOCK_RX_POLL_PENDING: AtomicBool = AtomicBool::new(false);
 static VSOCK_POLL_DIVIDER: AtomicU32 = AtomicU32::new(0);
 
 impl VirtioVsockPciState {
@@ -2342,6 +2451,10 @@ impl VirtioVsockPciState {
 struct VirtioVsockPciTransport;
 
 impl drivers::virtio_vsock::VsockHostTransport for VirtioVsockPciTransport {
+    fn max_payload_bytes(&self) -> usize {
+        VSOCK_PKT_BUF_BYTES - 44
+    }
+
     fn send_packet(
         &self,
         hdr: &drivers::virtio_vsock::VirtioVsockHdr,
@@ -2351,16 +2464,40 @@ impl drivers::virtio_vsock::VsockHostTransport for VirtioVsockPciTransport {
         let hw = guard.as_mut().ok_or(())?;
         unsafe { hw.send_tx_packet(hdr, payload) }
     }
+
+    fn poll_rx(&self) {
+        drain_virtio_vsock_rx_process_context();
+    }
 }
 
-/// Poll completed VirtIO-vsock PCI RX packets on timer ticks and route them into
-/// `kernel_core::syscall::vsock_sock::deliver_host_vsock_packet`.
-pub fn poll_virtio_vsock_rx_tick() {
-    if (VSOCK_POLL_DIVIDER.fetch_add(1, Ordering::Relaxed) % 5) != 0 {
+/// IRQ-safe timer tick hint: schedules deferred process-context VirtIO-vsock RX
+/// draining without acquiring spinlocks or allocating inside interrupt context.
+pub fn signal_virtio_vsock_rx_irq_tick() {
+    if !VSOCK_HW_ACTIVE.load(Ordering::Acquire) {
         return;
     }
+    if (VSOCK_POLL_DIVIDER.fetch_add(1, Ordering::Relaxed) % 5) == 0 {
+        VSOCK_RX_POLL_PENDING.store(true, Ordering::Release);
+        kernel_core::request_resched_from_irq();
+    }
+}
+
+/// Drain completed VirtIO-vsock PCI RX packets strictly in safe process context
+/// (invoked from `register_soft_progress_callback` or blocking vsock syscalls).
+pub fn poll_virtio_vsock_rx_deferred() {
+    if !VSOCK_HW_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    if !VSOCK_RX_POLL_PENDING.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    drain_virtio_vsock_rx_process_context();
+}
+
+fn drain_virtio_vsock_rx_process_context() {
     let packets = {
         let Some(mut guard) = VIRTIO_VSOCK_HW.try_lock() else {
+            VSOCK_RX_POLL_PENDING.store(true, Ordering::Release);
             return;
         };
         let Some(hw) = guard.as_mut() else {
@@ -2589,6 +2726,7 @@ pub fn init_virtio_vsock_hw(iommu_required: bool) -> Option<u64> {
                                 }
                                 bm_guard.disarm();
                                 *VIRTIO_VSOCK_HW.lock() = Some(state);
+                                VSOCK_HW_ACTIVE.store(true, Ordering::Release);
                                 drivers::virtio_vsock::register_host_transport(Arc::new(
                                     VirtioVsockPciTransport,
                                 ));

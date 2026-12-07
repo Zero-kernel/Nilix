@@ -327,6 +327,12 @@ pub fn is_durable_sink_enabled() -> bool {
     DURABLE_SINK_ENABLED.load(Ordering::Acquire)
 }
 
+/// Lock-free check whether `GLOBAL_DURABLE_SINK` is currently held.
+#[inline]
+pub(crate) fn is_global_sink_locked() -> bool {
+    GLOBAL_DURABLE_SINK.is_locked()
+}
+
 /// Outcome of attempting to export one finalized audit event to the global durable sink.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DurableExportOutcome {
@@ -361,7 +367,9 @@ pub fn global_durable_sink_stats() -> Option<AuditSinkStats> {
     if !DURABLE_SINK_ENABLED.load(Ordering::Acquire) {
         return None;
     }
-    GLOBAL_DURABLE_SINK.lock().as_ref().map(|p| p.stats())
+    let stats = GLOBAL_DURABLE_SINK.lock().as_ref().map(|p| p.stats());
+    crate::wake_deferred_durable_export();
+    stats
 }
 
 #[cfg(test)]

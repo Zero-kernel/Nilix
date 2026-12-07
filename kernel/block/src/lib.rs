@@ -581,6 +581,18 @@ pub trait BlockDevice: Send + Sync {
         Err(BlockError::NotSupported)
     }
 
+    /// Optional atomic byte-addressed read for devices whose geometry or table
+    /// mapping can change dynamically (e.g., device-mapper).
+    fn read_bytes_at(&self, _offset: u64, _buf: &mut [u8]) -> Option<Result<usize, BlockError>> {
+        None
+    }
+
+    /// Optional atomic byte-addressed write (including partial-sector RMW) for
+    /// devices whose geometry or table mapping can change dynamically.
+    fn write_bytes_at(&self, _offset: u64, _data: &[u8]) -> Option<Result<usize, BlockError>> {
+        None
+    }
+
     /// Synchronously submit multiple independent write requests that may
     /// complete in any order before a subsequent flush barrier.
     ///

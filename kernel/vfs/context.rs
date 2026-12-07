@@ -7,6 +7,120 @@ use mm::{AdmittedVec, HeapClass};
 
 use crate::types::{FileMode, FsError, Stat};
 
+const MAX_ACTIVE_OP_CREDS: usize = 128;
+
+#[derive(Clone, Copy)]
+struct ActiveOpCredEntry {
+    pid: kernel_core::ProcessId,
+    fsuid: u32,
+    fsgid: u32,
+}
+
+struct ActiveOpCredsTable {
+    entries: [ActiveOpCredEntry; MAX_ACTIVE_OP_CREDS],
+    len: usize,
+}
+
+impl ActiveOpCredsTable {
+    const fn new() -> Self {
+        Self {
+            entries: [ActiveOpCredEntry {
+                pid: 0,
+                fsuid: 0,
+                fsgid: 0,
+            }; MAX_ACTIVE_OP_CREDS],
+            len: 0,
+        }
+    }
+
+    fn insert_entry(&mut self, pid: kernel_core::ProcessId, fsuid: u32, fsgid: u32) -> bool {
+        if self.len >= MAX_ACTIVE_OP_CREDS {
+            return false;
+        }
+        self.entries[self.len] = ActiveOpCredEntry { pid, fsuid, fsgid };
+        self.len += 1;
+        true
+    }
+
+    fn pop_matching(&mut self, pid: kernel_core::ProcessId, fsuid: u32, fsgid: u32) {
+        for idx in (0..self.len).rev() {
+            let e = self.entries[idx];
+            if e.pid == pid && e.fsuid == fsuid && e.fsgid == fsgid {
+                self.len -= 1;
+                if idx < self.len {
+                    self.entries.copy_within(idx + 1..=self.len, idx);
+                }
+                return;
+            }
+        }
+    }
+
+    fn lookup(&self, pid: kernel_core::ProcessId) -> Option<(u32, u32)> {
+        for idx in (0..self.len).rev() {
+            let e = self.entries[idx];
+            if e.pid == pid {
+                return Some((e.fsuid, e.fsgid));
+            }
+        }
+        None
+    }
+}
+
+static ACTIVE_OP_CREDS: spin::Mutex<ActiveOpCredsTable> =
+    spin::Mutex::new(ActiveOpCredsTable::new());
+
+/// Look up the host-mapped `(fsuid, fsgid)` from the innermost active
+/// `OperationContext` for `pid`, avoiding re-entering credential reader locks
+/// during VFS callbacks (e.g. VirtIO-FS / FUSE).
+pub(crate) fn active_operation_creds(pid: kernel_core::ProcessId) -> Option<(u32, u32)> {
+    if pid == 0 {
+        return None;
+    }
+    ACTIVE_OP_CREDS.lock().lookup(pid)
+}
+
+pub(crate) struct ActiveOpCredsGuard {
+    pid: kernel_core::ProcessId,
+    fsuid: u32,
+    fsgid: u32,
+    registered: bool,
+}
+
+impl ActiveOpCredsGuard {
+    fn register(pid: kernel_core::ProcessId, fsuid: u32, fsgid: u32) -> Self {
+        let registered = if pid != 0 {
+            ACTIVE_OP_CREDS.lock().insert_entry(pid, fsuid, fsgid)
+        } else {
+            false
+        };
+        Self {
+            pid,
+            fsuid,
+            fsgid,
+            registered,
+        }
+    }
+
+    fn none() -> Self {
+        Self {
+            pid: 0,
+            fsuid: 0,
+            fsgid: 0,
+            registered: false,
+        }
+    }
+}
+
+impl Drop for ActiveOpCredsGuard {
+    fn drop(&mut self) {
+        if self.registered {
+            ACTIVE_OP_CREDS
+                .lock()
+                .pop_matching(self.pid, self.fsuid, self.fsgid);
+        }
+    }
+}
+
 pub(crate) struct OperationContext {
     pub process: Option<ProcessArc>,
     /// PID captured alongside an omitted `process` snapshot (`AT_FDCWD` opens)
@@ -40,6 +154,8 @@ pub(crate) struct OperationContext {
     /// True when `fs.cwd` was intentionally omitted for an absolute-path open
     /// after verifying `cwd.is_some()` under the snapshot lock.
     cwd_omitted: bool,
+    /// RAII registration of `(pid, fsuid, fsgid)` while this context is active.
+    _active_creds_guard: ActiveOpCredsGuard,
 }
 
 impl OperationContext {
@@ -313,6 +429,7 @@ impl OperationContext {
             subject,
             snapshot_seq,
             cwd_omitted,
+            _active_creds_guard: ActiveOpCredsGuard::register(pid, fsuid, fsgid),
         })
     }
 
@@ -460,6 +577,7 @@ impl OperationContext {
             subject: lsm::ProcessCtx::new(0, 0, 0, 0, 0, 0),
             snapshot_seq: 0,
             cwd_omitted: false,
+            _active_creds_guard: ActiveOpCredsGuard::none(),
         }
     }
 

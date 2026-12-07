@@ -192,6 +192,19 @@ impl VsockConnection {
         Ok((hdr, payload[..n].to_vec()))
     }
 
+    /// Roll back `tx_cnt` accounting when a transport transmission fails after
+    /// `build_send_packet` reserved credit.
+    pub fn rollback_tx_cnt(&mut self, bytes: usize) {
+        self.tx_cnt = self.tx_cnt.wrapping_sub(bytes as u32);
+    }
+
+    /// Update peer credit accounting from an incoming header without changing
+    /// connection state (used for directional `VIRTIO_VSOCK_OP_SHUTDOWN`).
+    pub fn update_peer_credit(&mut self, hdr: &VirtioVsockHdr) {
+        self.peer_buf_alloc = hdr.buf_alloc;
+        self.peer_fwd_cnt = hdr.fwd_cnt;
+    }
+
     /// Process an incoming packet from the peer.
     pub fn on_rx_packet(&mut self, hdr: &VirtioVsockHdr, payload: &[u8]) -> Result<(), ()> {
         self.peer_buf_alloc = hdr.buf_alloc;
@@ -239,6 +252,17 @@ impl VsockConnection {
             };
             out[n] = b;
             n += 1;
+        }
+        self.rx_fwd_cnt = self.rx_fwd_cnt.wrapping_add(n as u32);
+        n
+    }
+
+    /// Discard up to `count` already-copied bytes from the front of the RX queue
+    /// and advance `rx_fwd_cnt` credit counter (used for transactional copyout).
+    pub fn consume_rx(&mut self, count: usize) -> usize {
+        let n = count.min(self.rx_queue.len());
+        for _ in 0..n {
+            let _ = self.rx_queue.pop_front();
         }
         self.rx_fwd_cnt = self.rx_fwd_cnt.wrapping_add(n as u32);
         n
@@ -326,9 +350,18 @@ pub fn init_vsock_subsystem() -> (bool, u64) {
 /// Live VirtIO-vsock host transport hook (implemented when VirtIO-vsock PCI
 /// virtqueues are initialized and connected to the hypervisor/host).
 pub trait VsockHostTransport: Send + Sync {
+    /// Maximum payload bytes per single `VIRTIO_VSOCK_OP_RW` packet supported by
+    /// this transport (defaults to one 4 KiB DMA buffer minus the 44-byte header).
+    fn max_payload_bytes(&self) -> usize {
+        4096 - 44
+    }
+
     /// Deliver an outgoing VirtIO-vsock control or data packet (`hdr || payload`)
     /// to the host transport.
     fn send_packet(&self, hdr: &VirtioVsockHdr, payload: &[u8]) -> Result<(), ()>;
+
+    /// Optionally drain pending completed RX packets in safe process context.
+    fn poll_rx(&self) {}
 }
 
 static VSOCK_HOST_TRANSPORT: Mutex<Option<Arc<dyn VsockHostTransport>>> = Mutex::new(None);

@@ -1213,6 +1213,8 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
 
     kernel_core::register_soft_progress_callback(kernel_core::tty::drain_pending_tty_signals)
         .expect("Console TTY deferred signal callback slots exhausted");
+    kernel_core::register_soft_progress_callback(pci_hw::poll_virtio_vsock_rx_deferred)
+        .expect("VirtIO-vsock deferred RX callback slots exhausted");
 
     match iommu::init(rsdp_phys) {
         Ok(units) => {
@@ -1375,7 +1377,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
             arch::reboot();
         }
         pci_hw::poll_xhci_events_tick();
-        pci_hw::poll_virtio_vsock_rx_tick();
+        pci_hw::signal_virtio_vsock_rx_irq_tick();
     })
     .expect("Failed to register watchdog and xHCI timer callback");
     kernel_core::syscall::register_power_control_hooks(kernel_core::syscall::PowerControlHooks {

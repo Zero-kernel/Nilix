@@ -190,8 +190,11 @@ static EVDEV_RING: [EvdevRingSlot; EVDEV_RING_CAPACITY] =
 /// Monotonic published event count (only advanced AFTER slot payload + even seq are written).
 static EVDEV_HEAD: AtomicU64 = AtomicU64::new(0);
 
-/// Client ID holding exclusive `EVIOCGRAB`, or `0` when ungrabbed.
+/// Client ID holding exclusive `EVIOCGRAB` on `/dev/input/event0`, or `0` when ungrabbed.
 static EVDEV_GRABBED_BY: AtomicU64 = AtomicU64::new(0);
+
+/// Client ID holding exclusive `EVIOCGRAB` on `/dev/input/event1` (mouse), or `0` when ungrabbed.
+static MOUSE_EVDEV_GRABBED_BY: AtomicU64 = AtomicU64::new(0);
 
 /// Deferred wakeup flag set in IRQ context and drained in process context.
 static EVDEV_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
@@ -210,9 +213,10 @@ static NEXT_EVDEV_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 static EVDEV_CLIENTS: RwLock<[Option<(u64, Weak<EvdevClientInner>)>; MAX_EVDEV_CLIENTS]> =
     RwLock::new([const { None }; MAX_EVDEV_CLIENTS]);
 
-/// Shared state for one open `/dev/input/event0` file description.
+/// Shared state for one open `/dev/input/event0` or `/dev/input/event1` file description.
 struct EvdevClientInner {
     client_id: u64,
+    is_mouse: bool,
     cursor: AtomicU64,
     /// Serializes concurrent `read()` calls sharing the same open file
     /// description (`dup`/`fork`) without holding a spinlock across usercopy.
@@ -229,7 +233,12 @@ impl Drop for ReadInFlightGuard<'_> {
 
 impl Drop for EvdevClientInner {
     fn drop(&mut self) {
-        let released_grab = EVDEV_GRABBED_BY
+        let grab_atom = if self.is_mouse {
+            &MOUSE_EVDEV_GRABBED_BY
+        } else {
+            &EVDEV_GRABBED_BY
+        };
+        let released_grab = grab_atom
             .compare_exchange(self.client_id, 0, Ordering::AcqRel, Ordering::Acquire)
             .is_ok();
         {
@@ -260,16 +269,30 @@ pub struct EvdevEndpoint {
 }
 
 impl EvdevEndpoint {
-    /// Open a new independent `/dev/input/event0` client positioned at the current ring head.
+    /// Open a new independent `/dev/input/event0` (keyboard) client positioned at the current ring head.
     pub fn open_new() -> Result<Self, SyscallError> {
+        Self::open_with_kind(false)
+    }
+
+    /// Open a new independent `/dev/input/event1` (mouse) client positioned at the current ring head.
+    pub fn open_new_mouse() -> Result<Self, SyscallError> {
+        Self::open_with_kind(true)
+    }
+
+    fn open_with_kind(is_mouse: bool) -> Result<Self, SyscallError> {
         let client_id = NEXT_EVDEV_CLIENT_ID
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
                 cur.checked_add(1)
             })
             .map_err(|_| SyscallError::ENOMEM)?;
-        let head = EVDEV_HEAD.load(Ordering::Acquire);
+        let head = if is_mouse {
+            MOUSE_EVDEV_HEAD.load(Ordering::Acquire)
+        } else {
+            EVDEV_HEAD.load(Ordering::Acquire)
+        };
         let inner = Arc::try_new(EvdevClientInner {
             client_id,
+            is_mouse,
             cursor: AtomicU64::new(head),
             read_in_flight: AtomicBool::new(false),
         })
@@ -345,12 +368,21 @@ impl EvdevEndpoint {
         };
 
         let max_events = buf.len() / INPUT_EVENT_SIZE;
+        let (head_atom, ring, grab_atom) = if self.inner.is_mouse {
+            (
+                &MOUSE_EVDEV_HEAD,
+                &MOUSE_EVDEV_RING,
+                &MOUSE_EVDEV_GRABBED_BY,
+            )
+        } else {
+            (&EVDEV_HEAD, &EVDEV_RING, &EVDEV_GRABBED_BY)
+        };
 
         loop {
-            let grabbed_by = EVDEV_GRABBED_BY.load(Ordering::Acquire);
+            let grabbed_by = grab_atom.load(Ordering::Acquire);
             let blocked_by_grab = grabbed_by != 0 && grabbed_by != self.inner.client_id;
 
-            let head = EVDEV_HEAD.load(Ordering::Acquire);
+            let head = head_atom.load(Ordering::Acquire);
             let start_cur = self.inner.cursor.load(Ordering::Acquire);
             let oldest = head.saturating_sub(EVDEV_RING_CAPACITY as u64);
             let mut cur = start_cur.max(oldest);
@@ -358,7 +390,7 @@ impl EvdevEndpoint {
 
             if !blocked_by_grab {
                 while written < max_events && cur < head {
-                    let slot = &EVDEV_RING[(cur as usize) & EVDEV_RING_MASK];
+                    let slot = &ring[(cur as usize) & EVDEV_RING_MASK];
                     match slot.read(cur) {
                         SlotReadResult::Ready(ev) => {
                             let off = written * INPUT_EVENT_SIZE;
@@ -367,8 +399,7 @@ impl EvdevEndpoint {
                             cur = cur.saturating_add(1);
                         }
                         SlotReadResult::NotYetPublished => {
-                            // Defensive: `EVDEV_HEAD` is published strictly after
-                            // slot completion, so this should not persist; stop batch.
+                            // Defensive: head is published strictly after slot completion.
                             break;
                         }
                         SlotReadResult::Overwritten => {
@@ -392,16 +423,16 @@ impl EvdevEndpoint {
                 return Err(SyscallError::EAGAIN);
             }
 
-            // Block until an event arrives on `/dev/input/event0` (or grab releases) or a signal interrupts.
+            // Block until an event arrives (or grab releases) or a signal interrupts.
             if has_sig() {
                 return Err(SyscallError::EINTR);
             }
             if let Some(wait_guard) = PollWaitGuard::try_acquire(&[WaitKey::Evdev(0)]) {
                 wait_guard.prepare_scan();
-                let cur_grab = EVDEV_GRABBED_BY.load(Ordering::Acquire);
+                let cur_grab = grab_atom.load(Ordering::Acquire);
                 let can_read_now = (cur_grab == 0 || cur_grab == self.inner.client_id)
                     && self.inner.cursor.load(Ordering::Acquire)
-                        < EVDEV_HEAD.load(Ordering::Acquire);
+                        < head_atom.load(Ordering::Acquire);
                 if can_read_now {
                     continue;
                 }
@@ -425,6 +456,9 @@ impl EvdevEndpoint {
 
     /// Inject one or more 24-byte `struct input_event` records (matches Linux `evdev_write`).
     pub fn write(&self, data: &[u8]) -> Result<usize, SyscallError> {
+        if self.inner.is_mouse {
+            return write_mouse_evdev(data);
+        }
         if data.len() < INPUT_EVENT_SIZE || (data.len() % INPUT_EVENT_SIZE) != 0 {
             return Err(SyscallError::EINVAL);
         }
@@ -472,10 +506,15 @@ pub fn poll_evdev_client(client_id: u64) -> PollStatus {
             rdhup: false,
         };
     };
-    let grabbed_by = EVDEV_GRABBED_BY.load(Ordering::Acquire);
+    let (grab_atom, head_atom) = if client.is_mouse {
+        (&MOUSE_EVDEV_GRABBED_BY, &MOUSE_EVDEV_HEAD)
+    } else {
+        (&EVDEV_GRABBED_BY, &EVDEV_HEAD)
+    };
+    let grabbed_by = grab_atom.load(Ordering::Acquire);
     let allowed = grabbed_by == 0 || grabbed_by == client_id;
     let readable =
-        allowed && client.cursor.load(Ordering::Acquire) < EVDEV_HEAD.load(Ordering::Acquire);
+        allowed && client.cursor.load(Ordering::Acquire) < head_atom.load(Ordering::Acquire);
     drop(client);
     PollStatus {
         readable,
@@ -687,9 +726,19 @@ fn fill_supported_key_bits(out: &mut [u8]) {
     }
 }
 
-/// Handle Linux `EVIOC*` ioctls on `/dev/input/event0`.
+/// Handle Linux `EVIOC*` ioctls on `/dev/input/event0` or `/dev/input/event1`.
 pub fn handle_evdev_ioctl(client_id: u64, cmd: u64, arg: u64) -> Result<usize, SyscallError> {
     use crate::syscall::copy_to_user;
+
+    let is_mouse = {
+        let table = EVDEV_CLIENTS.read();
+        table
+            .iter()
+            .flatten()
+            .find(|(id, _)| *id == client_id)
+            .and_then(|(_, w)| w.upgrade())
+            .is_some_and(|c| c.is_mouse)
+    };
 
     let cmd32 = cmd as u32;
     let dir = (cmd32 >> 30) & 0x3;
@@ -699,6 +748,31 @@ pub fn handle_evdev_ioctl(client_id: u64, cmd: u64, arg: u64) -> Result<usize, S
 
     if ioc_type != b'E' {
         return Err(SyscallError::ENOTTY);
+    }
+
+    if is_mouse {
+        if dir == 1 && nr == 0x90 {
+            // EVIOCGRAB on `/dev/input/event1`
+            if arg != 0 {
+                MOUSE_EVDEV_GRABBED_BY
+                    .compare_exchange(0, client_id, Ordering::AcqRel, Ordering::Acquire)
+                    .map_err(|cur| {
+                        if cur == client_id {
+                            SyscallError::EBUSY
+                        } else {
+                            SyscallError::EBUSY
+                        }
+                    })?;
+                return Ok(0);
+            } else {
+                MOUSE_EVDEV_GRABBED_BY
+                    .compare_exchange(client_id, 0, Ordering::AcqRel, Ordering::Acquire)
+                    .map_err(|_| SyscallError::EINVAL)?;
+                notify_evdev_waiters_process_context();
+                return Ok(0);
+            }
+        }
+        return handle_mouse_evdev_ioctl(cmd, arg);
     }
 
     const IOC_WRITE: u32 = 1;
@@ -887,6 +961,11 @@ pub fn push_mouse_packet_irq(buttons: u8, dx: i8, dy: i8, wheel: i8) {
             code: SYN_REPORT,
             value: 0,
         });
+        wait_key::bump_wait_key_epoch_irq(WaitKey::Evdev(0));
+        EVDEV_WAKE_PENDING.store(true, Ordering::Release);
+        crate::scheduler_hook::notify_deferred_work(
+            crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES,
+        );
     }
 }
 
@@ -950,12 +1029,15 @@ pub fn write_mouse_evdev(data: &[u8]) -> Result<usize, SyscallError> {
         return Err(SyscallError::EINVAL);
     }
     let count = (data.len() / INPUT_EVENT_SIZE).min(MAX_WRITE_EVENTS);
-    let _guard = MOUSE_EVDEV_LOCK.lock();
-    for i in 0..count {
-        let mut raw = [0u8; INPUT_EVENT_SIZE];
-        raw.copy_from_slice(&data[i * INPUT_EVENT_SIZE..(i + 1) * INPUT_EVENT_SIZE]);
-        publish_mouse_event_locked(InputEvent::from_le_bytes(&raw));
+    {
+        let _guard = MOUSE_EVDEV_LOCK.lock();
+        for i in 0..count {
+            let mut raw = [0u8; INPUT_EVENT_SIZE];
+            raw.copy_from_slice(&data[i * INPUT_EVENT_SIZE..(i + 1) * INPUT_EVENT_SIZE]);
+            publish_mouse_event_locked(InputEvent::from_le_bytes(&raw));
+        }
     }
+    notify_evdev_waiters_process_context();
     Ok(count * INPUT_EVENT_SIZE)
 }
 

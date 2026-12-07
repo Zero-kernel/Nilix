@@ -18,6 +18,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
 use mm::{AdmittedVec, HeapClass};
 use spin::{Mutex, RwLock};
 
@@ -337,6 +338,10 @@ pub struct DmDevice {
     name: String,
     minor: Option<u32>,
     state: RwLock<DmTableState>,
+    /// Serializes partial-sector byte RMW writes while pinning one table generation.
+    rmw_lock: Mutex<()>,
+    /// Active open file descriptor holder count preventing live device removal.
+    open_holders: AtomicU32,
 }
 
 /// Derive a deterministic 512-byte (or `sector_size`-byte) ChaCha-like sector
@@ -419,6 +424,8 @@ impl DmDevice {
                 inactive: None,
                 suspended: false,
             }),
+            rmw_lock: Mutex::new(()),
+            open_holders: AtomicU32::new(0),
         })
         .map_err(|_| BlockError::NoMem)
     }
@@ -442,6 +449,8 @@ impl DmDevice {
                 inactive: None,
                 suspended: false,
             }),
+            rmw_lock: Mutex::new(()),
+            open_holders: AtomicU32::new(0),
         })
         .map_err(|_| BlockError::NoMem)
     }
@@ -474,8 +483,30 @@ impl DmDevice {
                 inactive: None,
                 suspended: false,
             }),
+            rmw_lock: Mutex::new(()),
+            open_holders: AtomicU32::new(0),
         })
         .map_err(|_| BlockError::NoMem)
+    }
+
+    /// Increment open file descriptor holder count (`DM_DEV_REMOVE` returns `EBUSY` while > 0).
+    pub fn inc_open_holders(&self) -> Result<(), BlockError> {
+        self.open_holders
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+            .map(|_| ())
+            .map_err(|_| BlockError::Busy)
+    }
+
+    /// Decrement open file descriptor holder count when an open block handle drops.
+    pub fn dec_open_holders(&self) {
+        let _ = self
+            .open_holders
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+    }
+
+    /// Current open file descriptor holder count.
+    pub fn open_holders(&self) -> u32 {
+        self.open_holders.load(Ordering::Acquire)
     }
 
     /// Return `true` if `entries` reference `forbidden_name` directly or transitively
@@ -544,6 +575,16 @@ impl DmDevice {
     pub fn active_table_specs(&self) -> Vec<DmTargetSpecInfo> {
         let st = self.state.read();
         st.active
+            .as_ref()
+            .map(DmTable::specs_512)
+            .unwrap_or_default()
+    }
+
+    /// Snapshot staged inactive target specifications in 512-byte sector units for
+    /// `DM_TABLE_STATUS` with `DM_QUERY_INACTIVE_TABLE_FLAG`.
+    pub fn inactive_table_specs(&self) -> Vec<DmTargetSpecInfo> {
+        let st = self.state.read();
+        st.inactive
             .as_ref()
             .map(DmTable::specs_512)
             .unwrap_or_default()
@@ -644,6 +685,133 @@ impl BlockDevice for DmDevice {
         }
         let table = st.active.as_ref().ok_or(BlockError::Offline)?;
         table.write_sync(sector, buf)
+    }
+
+    fn read_bytes_at(&self, offset: u64, buf: &mut [u8]) -> Option<Result<usize, BlockError>> {
+        let res = (|| -> Result<usize, BlockError> {
+            let st = self.state.read();
+            if st.suspended {
+                return Err(BlockError::Busy);
+            }
+            let table = st.active.as_ref().ok_or(BlockError::Offline)?;
+            let sector_size = u64::from(table.sector_size);
+            let capacity_bytes = table
+                .total_sectors
+                .checked_mul(sector_size)
+                .ok_or(BlockError::Invalid)?;
+            if offset >= capacity_bytes || buf.is_empty() {
+                return Ok(0);
+            }
+            let mut sector_buf = Vec::new();
+            sector_buf
+                .try_reserve_exact(sector_size as usize)
+                .map_err(|_| BlockError::NoMem)?;
+            sector_buf.resize(sector_size as usize, 0);
+
+            let limit = usize::try_from(capacity_bytes - offset).unwrap_or(usize::MAX);
+            let to_read = buf.len().min(limit);
+            let mut file_offset = offset;
+            let mut buf_pos = 0usize;
+
+            while buf_pos < to_read && file_offset < capacity_bytes {
+                let sector_idx = file_offset / sector_size;
+                let sector_off = (file_offset % sector_size) as usize;
+                let bytes_until_eof =
+                    usize::try_from(capacity_bytes - file_offset).unwrap_or(usize::MAX);
+                let available = (sector_size as usize - sector_off)
+                    .min(to_read - buf_pos)
+                    .min(bytes_until_eof);
+
+                if sector_off == 0
+                    && available == sector_size as usize
+                    && (to_read - buf_pos) >= sector_size as usize
+                {
+                    let max_full = (to_read - buf_pos).min(bytes_until_eof);
+                    let full_len = max_full - (max_full % sector_size as usize);
+                    if full_len > 0 {
+                        table.read_sync(sector_idx, &mut buf[buf_pos..buf_pos + full_len])?;
+                        buf_pos += full_len;
+                        file_offset += full_len as u64;
+                        continue;
+                    }
+                }
+
+                table.read_sync(sector_idx, &mut sector_buf)?;
+                buf[buf_pos..buf_pos + available]
+                    .copy_from_slice(&sector_buf[sector_off..sector_off + available]);
+                buf_pos += available;
+                file_offset += available as u64;
+            }
+            Ok(buf_pos)
+        })();
+        Some(res)
+    }
+
+    fn write_bytes_at(&self, offset: u64, data: &[u8]) -> Option<Result<usize, BlockError>> {
+        let res = (|| -> Result<usize, BlockError> {
+            let _rmw = self.rmw_lock.lock();
+            let st = self.state.read();
+            if st.suspended {
+                return Err(BlockError::Busy);
+            }
+            let table = st.active.as_ref().ok_or(BlockError::Offline)?;
+            if table.read_only {
+                return Err(BlockError::ReadOnly);
+            }
+            let sector_size = u64::from(table.sector_size);
+            let capacity_bytes = table
+                .total_sectors
+                .checked_mul(sector_size)
+                .ok_or(BlockError::Invalid)?;
+            if offset >= capacity_bytes {
+                return Err(BlockError::TooLarge);
+            }
+            let limit = usize::try_from(capacity_bytes - offset).unwrap_or(usize::MAX);
+            let to_write = data.len().min(limit);
+            if to_write == 0 {
+                return Ok(0);
+            }
+            let mut sector_buf = Vec::new();
+            sector_buf
+                .try_reserve_exact(sector_size as usize)
+                .map_err(|_| BlockError::NoMem)?;
+            sector_buf.resize(sector_size as usize, 0);
+
+            let mut file_offset = offset;
+            let mut data_pos = 0usize;
+            while data_pos < to_write && file_offset < capacity_bytes {
+                let sector_idx = file_offset / sector_size;
+                let sector_off = (file_offset % sector_size) as usize;
+                let bytes_until_eof =
+                    usize::try_from(capacity_bytes - file_offset).unwrap_or(usize::MAX);
+                let available = (sector_size as usize - sector_off)
+                    .min(to_write - data_pos)
+                    .min(bytes_until_eof);
+
+                if sector_off == 0
+                    && available == sector_size as usize
+                    && (to_write - data_pos) >= sector_size as usize
+                {
+                    let max_full = (to_write - data_pos).min(bytes_until_eof);
+                    let full_len = max_full - (max_full % sector_size as usize);
+                    if full_len > 0 {
+                        table.write_sync(sector_idx, &data[data_pos..data_pos + full_len])?;
+                        data_pos += full_len;
+                        file_offset += full_len as u64;
+                        continue;
+                    }
+                }
+
+                table.read_sync(sector_idx, &mut sector_buf)?;
+                sector_buf[sector_off..sector_off + available]
+                    .copy_from_slice(&data[data_pos..data_pos + available]);
+                table.write_sync(sector_idx, &sector_buf)?;
+                data_pos += available;
+                file_offset += available as u64;
+            }
+            Ok(data_pos)
+        })();
+        Some(res)
     }
 
     fn flush(&self) -> Result<(), BlockError> {
@@ -759,6 +927,7 @@ pub struct DmSlotInfo {
     pub minor: u32,
     pub active_targets: u32,
     pub inactive_targets: u32,
+    pub open_count: u32,
     pub suspended: bool,
     pub read_only: bool,
 }
@@ -780,6 +949,7 @@ impl DmSlot {
             minor: self.minor,
             active_targets,
             inactive_targets,
+            open_count: self.device.open_holders(),
             suspended,
             read_only,
         }
@@ -919,13 +1089,19 @@ impl DmControlRegistry {
     pub fn table_status(
         &self,
         name: &str,
+        query_inactive: bool,
     ) -> Result<(DmSlotInfo, Vec<DmTargetSpecInfo>), BlockError> {
         let slot = self
             .slots
             .iter()
             .find(|s| s.name == name)
             .ok_or(BlockError::NotFound)?;
-        Ok((slot.info(), slot.device.active_table_specs()))
+        let specs = if query_inactive {
+            slot.device.inactive_table_specs()
+        } else {
+            slot.device.active_table_specs()
+        };
+        Ok((slot.info(), specs))
     }
 
     pub fn remove(&mut self, name: &str) -> Result<String, BlockError> {
@@ -934,13 +1110,32 @@ impl DmControlRegistry {
             .iter()
             .position(|s| s.name == name)
             .ok_or(BlockError::NotFound)?;
+        if self.has_dependent(&self.slots[pos].dev_name)
+            || self.slots[pos].device.open_holders() > 0
+        {
+            return Err(BlockError::Busy);
+        }
         let slot = self.slots.remove(pos);
         Ok(slot.dev_name)
     }
 
+    /// Force-remove a freshly created slot during creation rollback only.
+    pub fn rollback_created(&mut self, name: &str) -> Option<String> {
+        let pos = self.slots.iter().position(|s| s.name == name)?;
+        Some(self.slots.remove(pos).dev_name)
+    }
+
     pub fn remove_all(&mut self) -> Vec<String> {
         let mut removed = Vec::new();
-        for slot in self.slots.drain(..) {
+        loop {
+            let removable = self
+                .slots
+                .iter()
+                .position(|s| s.device.open_holders() == 0 && !self.has_dependent(&s.dev_name));
+            let Some(pos) = removable else {
+                break;
+            };
+            let slot = self.slots.remove(pos);
             removed.push(slot.dev_name);
         }
         removed

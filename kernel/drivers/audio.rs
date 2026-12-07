@@ -200,7 +200,7 @@ impl AudioDeviceState {
     /// continuously without stalling), always reports full writable capacity.
     pub fn free_bytes(&self) -> usize {
         if let Some(hook) = *AUDIO_FREE_BYTES_HOOK.lock() {
-            return hook().min(Self::MAX_RING_BYTES);
+            return hook(self.channels as u16, self.format).min(Self::MAX_RING_BYTES);
         }
         Self::MAX_RING_BYTES
     }
@@ -219,8 +219,9 @@ impl Default for AudioDeviceState {
 
 /// Optional hardware DMA playback hook (e.g. Intel AC97 BDL DMA) registered by the kernel.
 pub type AudioDmaHook = fn(pcm: &[u8], sample_rate: u32, channels: u16, format: PcmFormat) -> usize;
-/// Optional hardware DMA free-space query hook (e.g. Intel AC97 free BDL bytes) for `SNDCTL_DSP_GETOSPACE`.
-pub type AudioFreeBytesHook = fn() -> usize;
+/// Optional hardware DMA free-space query hook (e.g. Intel AC97 free BDL bytes
+/// converted into the caller's configured PCM format/channels) for `SNDCTL_DSP_GETOSPACE`.
+pub type AudioFreeBytesHook = fn(channels: u16, format: PcmFormat) -> usize;
 
 static AUDIO_DMA_HOOK: Mutex<Option<AudioDmaHook>> = Mutex::new(None);
 static AUDIO_FREE_BYTES_HOOK: Mutex<Option<AudioFreeBytesHook>> = Mutex::new(None);
