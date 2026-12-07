@@ -12773,6 +12773,32 @@ pub fn thread_group_size(tgid: ProcessId) -> usize {
         .count()
 }
 
+/// Collect live sibling threads in `tgid` (excluding `exclude_pid`) for `SECCOMP_FILTER_FLAG_TSYNC`.
+///
+/// Drops `PROCESS_TABLE` before returning so callers never nest `PROCESS_TABLE` under a PCB lock.
+pub fn collect_thread_group_siblings(
+    tgid: ProcessId,
+    exclude_pid: ProcessId,
+) -> Result<mm::AdmittedVec<ProcessArc>, ()> {
+    let table = PROCESS_TABLE.lock();
+    let mut siblings = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+    for slot in table.iter() {
+        if let Some(p_arc) = slot {
+            let matches = {
+                let p = p_arc.lock();
+                p.pid != exclude_pid
+                    && p.tgid == tgid
+                    && p.state != ProcessState::Zombie
+                    && p.state != ProcessState::Terminated
+            };
+            if matches {
+                siblings.try_push(Arc::clone(p_arc)).map_err(|_| ())?;
+            }
+        }
+    }
+    Ok(siblings)
+}
+
 /// Count tasks sharing the same address space (CLONE_VM siblings).
 ///
 /// Returns 0 if no valid memory_space is set.

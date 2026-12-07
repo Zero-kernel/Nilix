@@ -6890,7 +6890,13 @@ fn generate_cgroup(bound: &BoundProcess) -> Result<AdmittedString, FsError> {
         }
     } else {
         for &id in components.iter().rev() {
-            write!(&mut out, "/{}", id).map_err(|_| FsError::NoMem)?;
+            if let Some(named) = crate::cgroupfs::lookup_cgroup_name(id)? {
+                out.try_push_str("/").map_err(|_| FsError::NoMem)?;
+                out.try_push_str(named.as_str())
+                    .map_err(|_| FsError::NoMem)?;
+            } else {
+                write!(&mut out, "/{}", id).map_err(|_| FsError::NoMem)?;
+            }
         }
     }
     out.try_push_str("\n").map_err(|_| FsError::NoMem)?;

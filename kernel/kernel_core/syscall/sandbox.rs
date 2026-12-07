@@ -123,20 +123,123 @@ pub(super) fn translate_user_insn(
     }
 }
 
-/// Load and validate a seccomp filter from userspace
+/// Linux x86_64 cBPF `struct sock_filter` (8 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct LinuxSockFilter {
+    code: u16,
+    jt: u8,
+    jf: u8,
+    k: u32,
+}
+
+fn decode_linux_seccomp_ret(k: u32) -> Result<seccomp::SeccompAction, SyscallError> {
+    const SECCOMP_RET_ACTION_FULL: u32 = 0xffff_0000;
+    const SECCOMP_RET_DATA: u32 = 0x0000_ffff;
+    const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
+    const SECCOMP_RET_KILL_THREAD: u32 = 0x0000_0000;
+    const SECCOMP_RET_TRAP: u32 = 0x0003_0000;
+    const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+    const SECCOMP_RET_LOG: u32 = 0x7ffc_0000;
+    const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+    match k & SECCOMP_RET_ACTION_FULL {
+        SECCOMP_RET_ALLOW => Ok(seccomp::SeccompAction::Allow),
+        SECCOMP_RET_LOG => Ok(seccomp::SeccompAction::Log),
+        SECCOMP_RET_ERRNO => Ok(seccomp::SeccompAction::Errno((k & SECCOMP_RET_DATA) as i32)),
+        SECCOMP_RET_TRAP => Ok(seccomp::SeccompAction::Trap),
+        SECCOMP_RET_KILL_THREAD | SECCOMP_RET_KILL_PROCESS => Ok(seccomp::SeccompAction::Kill),
+        _ => Err(SyscallError::EINVAL),
+    }
+}
+
+fn translate_linux_cbpf_insn(f: &LinuxSockFilter) -> Result<seccomp::SeccompInsn, SyscallError> {
+    // Linux cBPF instruction classes & opcodes (`<linux/bpf_common.h>`).
+    const BPF_LD_W_ABS: u16 = 0x20;
+    const BPF_LD_IMM: u16 = 0x00;
+    const BPF_ALU_AND_K: u16 = 0x54;
+    const BPF_ALU_OR_K: u16 = 0x44;
+    const BPF_ALU_RSH_K: u16 = 0x74;
+    const BPF_JMP_JA: u16 = 0x05;
+    const BPF_JMP_JEQ_K: u16 = 0x15;
+    const BPF_JMP_JGT_K: u16 = 0x25;
+    const BPF_JMP_JGE_K: u16 = 0x35;
+    const BPF_RET_K: u16 = 0x06;
+    const AUDIT_ARCH_X86_64: u64 = 0xc000_003e;
+
+    match f.code {
+        BPF_LD_W_ABS => match f.k {
+            0 => Ok(seccomp::SeccompInsn::LdSyscallNr),
+            4 => Ok(seccomp::SeccompInsn::LdConst(AUDIT_ARCH_X86_64)),
+            16 | 24 | 32 | 40 | 48 | 56 => {
+                let idx = ((f.k - 16) / 8) as u8;
+                Ok(seccomp::SeccompInsn::LdArg(idx))
+            }
+            _ => Err(SyscallError::EINVAL),
+        },
+        BPF_LD_IMM => Ok(seccomp::SeccompInsn::LdConst(f.k as u64)),
+        BPF_ALU_AND_K => Ok(seccomp::SeccompInsn::And(f.k as u64)),
+        BPF_ALU_OR_K => Ok(seccomp::SeccompInsn::Or(f.k as u64)),
+        BPF_ALU_RSH_K => Ok(seccomp::SeccompInsn::Shr(to_shift_amount_checked(
+            f.k as u64,
+        )?)),
+        BPF_JMP_JA => Ok(seccomp::SeccompInsn::Jmp(to_u8_checked(f.k as u64)?)),
+        BPF_JMP_JEQ_K => Ok(seccomp::SeccompInsn::JmpEq(f.k as u64, f.jt, f.jf)),
+        BPF_JMP_JGT_K => Ok(seccomp::SeccompInsn::JmpGt(f.k as u64, f.jt, f.jf)),
+        BPF_JMP_JGE_K => Ok(seccomp::SeccompInsn::JmpGe(f.k as u64, f.jt, f.jf)),
+        BPF_RET_K => Ok(seccomp::SeccompInsn::Ret(decode_linux_seccomp_ret(f.k)?)),
+        _ => Err(SyscallError::EINVAL),
+    }
+}
+
+fn try_load_linux_cbpf_filter(
+    raw_hdr: &[u8; 16],
+    filter_flags: seccomp::SeccompFlags,
+) -> Result<seccomp::SeccompFilter, SyscallError> {
+    let len = u16::from_ne_bytes([raw_hdr[0], raw_hdr[1]]) as usize;
+    let insn_ptr = u64::from_ne_bytes([
+        raw_hdr[8],
+        raw_hdr[9],
+        raw_hdr[10],
+        raw_hdr[11],
+        raw_hdr[12],
+        raw_hdr[13],
+        raw_hdr[14],
+        raw_hdr[15],
+    ]) as *const LinuxSockFilter;
+    if len == 0 || len > seccomp::MAX_INSNS {
+        return Err(SyscallError::EINVAL);
+    }
+    if insn_ptr.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    let total = mem::size_of::<LinuxSockFilter>()
+        .checked_mul(len)
+        .ok_or(SyscallError::EFAULT)?;
+    validate_user_ptr(insn_ptr as *const u8, total)?;
+    let mut raw_insns = [LinuxSockFilter::default(); seccomp::MAX_INSNS];
+    let raw_bytes =
+        unsafe { core::slice::from_raw_parts_mut(raw_insns.as_mut_ptr() as *mut u8, total) };
+    copy_from_user(raw_bytes, insn_ptr as *const u8)?;
+
+    let mut program = [seccomp::SeccompInsn::Ret(seccomp::SeccompAction::Kill); seccomp::MAX_INSNS];
+    for (slot, insn) in program[..len].iter_mut().zip(raw_insns[..len].iter()) {
+        *slot = translate_linux_cbpf_insn(insn)?;
+    }
+    seccomp::SeccompFilter::new_from_slice(
+        &program[..len],
+        seccomp::SeccompAction::Kill,
+        filter_flags,
+    )
+    .map_err(seccomp_error_to_syscall)
+}
+
+/// Load and validate a seccomp filter from userspace (supports both Nilix `UserSeccompProg`
+/// and standard Linux `struct sock_fprog` cBPF bytecode).
 pub(super) fn load_user_seccomp_filter(
     flags: u32,
     args: u64,
 ) -> Result<seccomp::SeccompFilter, SyscallError> {
-    // Validate flags - reject TSYNC since we don't implement thread synchronization
-    // Silently accepting TSYNC would leave sibling threads unsandboxed (security gap)
-    if flags & seccomp::SeccompFlags::TSYNC.bits() != 0 {
-        kprintln!("[sys_seccomp] TSYNC not implemented, rejecting");
-        return Err(SyscallError::EINVAL);
-    }
-
-    // Reject NEW_THREADS flag since we don't implement per-new-thread filtering
-    // Accepting this flag would make callers believe new threads are sandboxed when they're not.
+    // Reject NEW_THREADS flag since we don't implement per-new-thread filtering.
     if flags & seccomp::SeccompFlags::NEW_THREADS.bits() != 0 {
         kprintln!("[sys_seccomp] NEW_THREADS not implemented, rejecting");
         return Err(SyscallError::EINVAL);
@@ -144,7 +247,10 @@ pub(super) fn load_user_seccomp_filter(
 
     let filter_flags = seccomp::SeccompFlags::from_bits(flags).ok_or(SyscallError::EINVAL)?;
 
-    // Read program header from userspace
+    // Read 16-byte program header from userspace (shared size by UserSeccompProg & Linux sock_fprog).
+    let mut raw_hdr = [0u8; 16];
+    copy_from_user(&mut raw_hdr, args as *const u8)?;
+
     let mut prog = UserSeccompProg::default();
     // lint-repr-c-copy: allow (no-padding: UserSeccompProg {u32,u32,u64} = 16 bytes; user→kernel)
     let prog_bytes = unsafe {
@@ -153,7 +259,15 @@ pub(super) fn load_user_seccomp_filter(
             mem::size_of::<UserSeccompProg>(),
         )
     };
-    copy_from_user(prog_bytes, args as *const u8)?;
+    prog_bytes.copy_from_slice(&raw_hdr);
+
+    // If the header looks like a Linux `struct sock_fprog` (u16 len + zeroed default_action/pad),
+    // try Linux cBPF translation first; if not valid cBPF, fall through to Nilix UserSeccompProg.
+    if prog.len <= u16::MAX as u32 && prog.default_action == 0 {
+        if let Ok(filter) = try_load_linux_cbpf_filter(&raw_hdr, filter_flags) {
+            return Ok(filter);
+        }
+    }
 
     // Validate program length
     let len = prog.len as usize;
@@ -173,8 +287,6 @@ pub(super) fn load_user_seccomp_filter(
     validate_user_ptr(insn_ptr as *const u8, total)?;
 
     // Fallible allocation — user-controlled len can exhaust kernel heap.
-    // Bounded stack staging leaves retained allocation to the
-    // admitted SeccompFilter constructor.
     let mut raw_insns = [UserSeccompInsn::default(); seccomp::MAX_INSNS];
     let raw_bytes =
         unsafe { core::slice::from_raw_parts_mut(raw_insns.as_mut_ptr() as *mut u8, total) };
@@ -387,6 +499,40 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
                 return Err(SyscallError::EBUSY);
             }
 
+            // Collect live sibling thread arcs BEFORE acquiring caller PCB lock
+            // (preserving PROCESS_TABLE -> Process lock order, never nesting two PCB locks).
+            let tsync_siblings = if tsync_requested {
+                Some(
+                    crate::process::collect_thread_group_siblings(tgid, pid)
+                        .map_err(|_| SyscallError::ENOMEM)?,
+                )
+            } else {
+                None
+            };
+
+            // If TSYNC is requested, snapshot caller's current filter chain and pre-check
+            // every sibling individually (zero nested PCB locks).
+            if let Some(ref siblings) = tsync_siblings {
+                let caller_pre = {
+                    let proc = proc_arc.lock();
+                    if proc.seccomp_installing {
+                        return Err(SyscallError::EBUSY);
+                    }
+                    proc.seccomp_state
+                        .try_clone()
+                        .map_err(|_| SyscallError::ENOMEM)?
+                };
+                for sib_arc in siblings.as_slice() {
+                    let sib = sib_arc.lock();
+                    if sib.seccomp_installing {
+                        return Err(SyscallError::EBUSY);
+                    }
+                    if !sib.seccomp_state.is_ancestor_of(&caller_pre) {
+                        return Ok(sib.pid);
+                    }
+                }
+            }
+
             let mut proc = proc_arc.lock();
 
             // Re-check after reacquiring lock
@@ -452,6 +598,19 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
             // filter is installed and BEFORE releasing the PCB lock.
             proc.sync_seccomp_or_pledge_flag();
 
+            // Snapshot post-install seccomp chain for TSYNC before releasing caller PCB lock.
+            let tsync_post = if tsync_siblings.is_some() {
+                match proc.seccomp_state.try_clone() {
+                    Ok(snap) => Some(snap),
+                    Err(_) => {
+                        proc.seccomp_installing = false;
+                        return Err(SyscallError::ENOMEM);
+                    }
+                }
+            } else {
+                None
+            };
+
             // Publish the new committed filter revision before the
             // installing flag is cleared.
             proc.seccomp_generation += 1;
@@ -459,11 +618,30 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
             // Mark installation complete
             proc.seccomp_installing = false;
 
+            let total_filters = proc.seccomp_state.filter_count();
+            drop(proc);
+
+            // Synchronize sibling threads outside caller PCB lock (zero nested PCB locks).
+            if let (Some(siblings), Some(ref post_state)) = (tsync_siblings, tsync_post) {
+                for sib_arc in siblings.as_slice() {
+                    let mut sib = sib_arc.lock();
+                    if sib.state != crate::process::ProcessState::Zombie
+                        && sib.state != crate::process::ProcessState::Terminated
+                    {
+                        if sib.seccomp_state.sync_from(post_state).is_err() {
+                            return Err(SyscallError::ENOMEM);
+                        }
+                        sib.sync_seccomp_or_pledge_flag();
+                        sib.seccomp_generation = sib.seccomp_generation.saturating_add(1);
+                    }
+                }
+            }
+
             klog!(
                 Info,
                 "[sys_seccomp] PID={} installed FILTER mode (total filters: {})",
                 pid,
-                proc.seccomp_state.filter_count()
+                total_filters
             );
             Ok(0)
         }
