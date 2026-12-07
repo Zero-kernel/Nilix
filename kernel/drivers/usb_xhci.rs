@@ -525,6 +525,46 @@ pub fn dispatch_hid_keyboard_report(report: &[u8]) -> Option<HidKeyboardReport> 
     dispatch_hid_keyboard_report_for(0, report)
 }
 
+/// Retire every tracked HID keyboard endpoint belonging to disconnected xHCI
+/// `slot_id` and emit key-up transitions for any modifier or keycode no longer
+/// held on any remaining connected keyboard. Runs with zero heap allocation.
+pub fn disconnect_hid_keyboard_slot(slot_id: u8) {
+    let (prev_agg_mods, prev_agg_keys, prev_agg_len, new_agg_mods, new_agg_keys, new_agg_len) = {
+        let mut states = HID_KEYBOARD_STATES.lock();
+        let (pm, pk, pl) = aggregate_keyboard_state(&states);
+        let mut removed = false;
+        for slot in states.iter_mut() {
+            if let Some(entry) = *slot {
+                if ((entry.endpoint_key >> 8) as u8) == slot_id {
+                    *slot = None;
+                    removed = true;
+                }
+            }
+        }
+        if !removed {
+            return;
+        }
+        let (nm, nk, nl) = aggregate_keyboard_state(&states);
+        (pm, pk, pl, nm, nk, nl)
+    };
+    let Some(fwd) = *XHCI_HID_KEY_FWD.lock() else {
+        return;
+    };
+    let released_mods = prev_agg_mods & !new_agg_mods;
+    if released_mods != 0 {
+        for bit in 0u8..8 {
+            if (released_mods & (1u8 << bit)) != 0 {
+                fwd(0xE0 + bit, false);
+            }
+        }
+    }
+    for &old_usage in &prev_agg_keys[..prev_agg_len] {
+        if old_usage != 0 && !new_agg_keys[..new_agg_len].contains(&old_usage) {
+            fwd(old_usage, false);
+        }
+    }
+}
+
 /// Decode a USB HID Boot Mouse report and forward into the unified pointer ring
 /// and any registered `evdev` forwarder.
 pub fn dispatch_hid_mouse_report(report: &[u8]) -> Option<HidMouseReport> {

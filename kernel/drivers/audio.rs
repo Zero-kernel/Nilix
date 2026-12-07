@@ -101,6 +101,7 @@ pub struct AudioDeviceState {
     pub prepared: bool,
     pub frames_written: u64,
     pub bytes_written: u64,
+    playback_owner: Option<u64>,
     ring: VecDeque<u8>,
 }
 
@@ -119,7 +120,31 @@ impl AudioDeviceState {
             prepared: true,
             frames_written: 0,
             bytes_written: 0,
+            playback_owner: None,
             ring: VecDeque::new(),
+        }
+    }
+
+    /// Acquire exclusive ownership of the single hardware playback stream for `owner_id`.
+    /// Returns `false` (`EBUSY`) if another open audio handle currently owns the stream.
+    pub fn try_acquire_playback_owner(&mut self, owner_id: u64) -> bool {
+        if self.playback_owner.is_none() || self.playback_owner == Some(owner_id) {
+            self.playback_owner = Some(owner_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Return `true` iff `owner_id` holds exclusive playback stream ownership.
+    pub fn is_playback_owner(&self, owner_id: u64) -> bool {
+        self.playback_owner == Some(owner_id)
+    }
+
+    /// Release exclusive playback stream ownership when `owner_id`'s open description closes.
+    pub fn release_playback_owner(&mut self, owner_id: u64) {
+        if self.playback_owner == Some(owner_id) {
+            self.playback_owner = None;
         }
     }
 

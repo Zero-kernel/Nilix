@@ -2676,6 +2676,23 @@ impl Vfs {
     }
 
     #[inline]
+    fn enforce_devfd_resolve_flags(
+        inode: &Arc<dyn Inode>,
+        flags: OpenFlags,
+        resolve: ResolveFlags,
+    ) -> Result<(), FsError> {
+        if !flags.is_nofollow() && inode.as_any().is::<crate::devfs::DevFdEntryInode>() {
+            if resolve.no_magiclinks() || resolve.no_symlinks() {
+                return Err(FsError::SymlinkLoop);
+            }
+            if resolve.beneath() || resolve.in_root() || resolve.no_xdev() {
+                return Err(FsError::CrossDev);
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
     pub(crate) fn landlock_open_access(flags: OpenFlags, is_dir: bool) -> u64 {
         if flags.is_path() {
             return 0;
@@ -4692,7 +4709,13 @@ impl Vfs {
                                 )?;
                                 let resolved_path = plan.found()?;
                                 let (st, g) = check_file(&resolved_path)?;
-                                if static_no_symlink && st.file_type == FileType::Regular {
+                                if static_no_symlink
+                                    && st.file_type == FileType::Regular
+                                    && !resolved_path
+                                        .inode
+                                        .as_any()
+                                        .is::<crate::devfs::DevFdEntryInode>()
+                                {
                                     insert_open_path_cache(
                                         seq,
                                         view.epoch,
@@ -4730,6 +4753,7 @@ impl Vfs {
                 }
             };
             if let Some((resolved, stat_summary, writer_guard)) = fast_resolved {
+                Self::enforce_devfd_resolve_flags(&resolved.inode, flags, resolve)?;
                 let notify_info =
                     if kernel_core::fs_notify::has_active_watches() && !flags.is_path() {
                         Some((
@@ -4743,7 +4767,13 @@ impl Vfs {
                         None
                     };
                 let prepared = prepared.with_writer_guard(writer_guard);
-                let prepared = if flags.is_truncate() && flags.is_writable() {
+                let need_open_context = (flags.is_truncate() && flags.is_writable())
+                    || (!flags.is_path()
+                        && resolved
+                            .inode
+                            .as_any()
+                            .is::<crate::devfs::DevFdEntryInode>());
+                let prepared = if need_open_context {
                     prepared.try_bind_path(&resolved, context)?
                 } else {
                     prepared.bind_mount_only_owned(resolved.mount)
@@ -5201,6 +5231,7 @@ impl Vfs {
         } else {
             None
         };
+        Self::enforce_devfd_resolve_flags(&resolved.inode, flags, resolve)?;
         let prepared = prepared
             .with_writer_guard(writer_guard)
             .with_landlock_allow_truncate(landlock_allow_truncate)

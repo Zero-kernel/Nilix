@@ -550,43 +550,7 @@ impl Inode for VirtioFsInode {
             let inode: Arc<dyn Inode> = self;
             return Ok(prepared.finalize(inode, flags, false));
         }
-        let mode = self.node.file_mode();
-        // Strip O_TRUNC on FUSE_OPEN so VFS controls truncation via explicit
-        // FUSE_SETATTR(FATTR_SIZE) only after all permission/lease checks pass.
-        let wire_flags = flags.0 & !OpenFlags::O_TRUNC;
-        if mode.is_dir() {
-            let (fh, resp_open_flags) =
-                self.node
-                    .core
-                    .fuse_open_with_opcode(FUSE_OPENDIR, self.node.nodeid, wire_flags)?;
-            let seekable = (resp_open_flags & FOPEN_NONSEEKABLE) == 0;
-            // On OOM, `Arc::try_new` drops `VirtioFsOpenDirInode`, whose `Drop`
-            // emits the single matching `FUSE_RELEASEDIR`.
-            let opened = Arc::try_new(VirtioFsOpenDirInode {
-                node: self.node.clone(),
-                fh,
-                open_flags: wire_flags,
-            })
-            .map_err(|_| FsError::NoMem)?;
-            let inode: Arc<dyn Inode> = opened;
-            return Ok(prepared.finalize(inode, flags, seekable));
-        }
-
-        let (fh, resp_open_flags) =
-            self.node
-                .core
-                .fuse_open_with_opcode(FUSE_OPEN, self.node.nodeid, wire_flags)?;
-        let seekable = (resp_open_flags & FOPEN_NONSEEKABLE) == 0;
-        // On OOM, `Arc::try_new` drops `VirtioFsOpenInode`, whose `Drop`
-        // emits the single matching `FUSE_RELEASE`.
-        let opened = Arc::try_new(VirtioFsOpenInode {
-            node: self.node.clone(),
-            fh,
-            open_flags: wire_flags,
-        })
-        .map_err(|_| FsError::NoMem)?;
-        let inode: Arc<dyn Inode> = opened;
-        Ok(prepared.finalize(inode, flags, seekable))
+        open_virtiofs_node(&self.node, flags, prepared)
     }
 
     fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
@@ -669,6 +633,51 @@ impl Inode for VirtioFsInode {
     }
 }
 
+/// Issue a fresh `FUSE_OPEN` / `FUSE_OPENDIR` for `node` and honor the server's
+/// `FOPEN_NONSEEKABLE` flag. Used both for initial opens and `/dev/fd/<N>` reopens
+/// so reopened descriptions get an independent FUSE handle and accurate seekability.
+fn open_virtiofs_node(
+    node: &Arc<VirtioFsNodeState>,
+    flags: OpenFlags,
+    prepared: PreparedFileHandle,
+) -> Result<FileDescriptor, FsError> {
+    let mode = node.file_mode();
+    // Strip O_TRUNC on FUSE_OPEN so VFS controls truncation via explicit
+    // FUSE_SETATTR(FATTR_SIZE) only after all permission/lease checks pass.
+    let wire_flags = flags.0 & !OpenFlags::O_TRUNC;
+    if mode.is_dir() {
+        let (fh, resp_open_flags) =
+            node.core
+                .fuse_open_with_opcode(FUSE_OPENDIR, node.nodeid, wire_flags)?;
+        let seekable = (resp_open_flags & FOPEN_NONSEEKABLE) == 0;
+        // On OOM, `Arc::try_new` drops `VirtioFsOpenDirInode`, whose `Drop`
+        // emits the single matching `FUSE_RELEASEDIR`.
+        let opened = Arc::try_new(VirtioFsOpenDirInode {
+            node: Arc::clone(node),
+            fh,
+            open_flags: wire_flags,
+        })
+        .map_err(|_| FsError::NoMem)?;
+        let inode: Arc<dyn Inode> = opened;
+        return Ok(prepared.finalize(inode, flags, seekable));
+    }
+
+    let (fh, resp_open_flags) =
+        node.core
+            .fuse_open_with_opcode(FUSE_OPEN, node.nodeid, wire_flags)?;
+    let seekable = (resp_open_flags & FOPEN_NONSEEKABLE) == 0;
+    // On OOM, `Arc::try_new` drops `VirtioFsOpenInode`, whose `Drop`
+    // emits the single matching `FUSE_RELEASE`.
+    let opened = Arc::try_new(VirtioFsOpenInode {
+        node: Arc::clone(node),
+        fh,
+        open_flags: wire_flags,
+    })
+    .map_err(|_| FsError::NoMem)?;
+    let inode: Arc<dyn Inode> = opened;
+    Ok(prepared.finalize(inode, flags, seekable))
+}
+
 /// Per-open VirtIO-FS regular file handle holding a live FUSE `fh` released on `Drop`.
 struct VirtioFsOpenInode {
     node: Arc<VirtioFsNodeState>,
@@ -709,8 +718,11 @@ impl Inode for VirtioFsOpenInode {
         flags: OpenFlags,
         prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
-        let inode: Arc<dyn Inode> = self;
-        Ok(prepared.finalize(inode, flags, true))
+        if flags.is_path() {
+            let inode: Arc<dyn Inode> = self;
+            return Ok(prepared.finalize(inode, flags, false));
+        }
+        open_virtiofs_node(&self.node, flags, prepared)
     }
 
     fn flush_buffered(&self) -> Result<(), FsError> {
@@ -780,8 +792,11 @@ impl Inode for VirtioFsOpenDirInode {
         flags: OpenFlags,
         prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
-        let inode: Arc<dyn Inode> = self;
-        Ok(prepared.finalize(inode, flags, true))
+        if flags.is_path() {
+            let inode: Arc<dyn Inode> = self;
+            return Ok(prepared.finalize(inode, flags, false));
+        }
+        open_virtiofs_node(&self.node, flags, prepared)
     }
 
     fn flush_buffered(&self) -> Result<(), FsError> {

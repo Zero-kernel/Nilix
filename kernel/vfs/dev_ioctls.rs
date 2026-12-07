@@ -62,6 +62,8 @@ pub const KD_GRAPHICS: i32 = 1;
 
 pub const DRM_IOCTL_VERSION: u32 = 0xC040_6400;
 pub const DRM_IOCTL_GET_CAP: u32 = 0xC010_640C;
+pub const DRM_IOCTL_SET_MASTER: u32 = 0x0000_641E;
+pub const DRM_IOCTL_DROP_MASTER: u32 = 0x0000_641F;
 pub const DRM_IOCTL_MODE_GETRESOURCES: u32 = 0xC040_64A0;
 pub const DRM_IOCTL_MODE_GETCRTC: u32 = 0xC068_64A1;
 pub const DRM_IOCTL_MODE_SETCRTC: u32 = 0xC068_64A2;
@@ -99,14 +101,20 @@ pub fn try_handle_dev_ioctl(handle: &FileHandle, cmd: u32, arg: u64) -> Option<S
             cmd as u64, arg,
         ));
     }
+    if let Some(owner_id) = crate::devfs::audio_dsp_owner_id(inode) {
+        return Some(dispatch_oss_dsp_ioctl(cmd, arg, owner_id));
+    }
     if crate::devfs::is_audio_dsp_inode(inode) {
-        return Some(dispatch_oss_dsp_ioctl(cmd, arg));
+        return Some(Err(SyscallError::EBADF));
     }
     if crate::devfs::is_alsa_control_inode(inode) {
         return Some(dispatch_alsa_control_ioctl(cmd, arg));
     }
+    if let Some(owner_id) = crate::devfs::alsa_pcm_owner_id(inode) {
+        return Some(dispatch_alsa_pcm_ioctl(cmd, arg, owner_id));
+    }
     if crate::devfs::is_alsa_pcm_inode(inode) {
-        return Some(dispatch_alsa_pcm_ioctl(cmd, arg));
+        return Some(Err(SyscallError::EBADF));
     }
     if crate::devfs::is_vsock_dev_inode(inode) {
         return Some(dispatch_vsock_dev_ioctl(cmd, arg));
@@ -359,6 +367,32 @@ fn encode_drm_modeinfo(mode: drivers::drm_virtio_gpu::DrmModeInfo) -> [u8; 68] {
 }
 
 pub fn dispatch_drm_ioctl(cmd: u32, arg: u64, owner_id: u64, writable: bool) -> SyscallResult {
+    // Handle no-argument master arbitration ioctls BEFORE the `arg == 0` check.
+    match cmd {
+        DRM_IOCTL_SET_MASTER => {
+            if !writable {
+                return Err(SyscallError::EACCES);
+            }
+            require_dev_admin()?;
+            return drivers::drm_virtio_gpu::with_drm_device(|drm| drm.set_master(owner_id))
+                .map_err(|_| SyscallError::EBUSY)
+                .map(|()| 0);
+        }
+        DRM_IOCTL_DROP_MASTER => {
+            if !writable {
+                return Err(SyscallError::EACCES);
+            }
+            let is_cur_master =
+                drivers::drm_virtio_gpu::with_drm_device(|drm| drm.is_master(owner_id));
+            if !is_cur_master {
+                require_dev_admin()?;
+            }
+            return drivers::drm_virtio_gpu::with_drm_device(|drm| drm.drop_master(owner_id))
+                .map_err(|_| SyscallError::EINVAL)
+                .map(|()| 0);
+        }
+        _ => {}
+    }
     if arg == 0 {
         return Err(SyscallError::EFAULT);
     }
@@ -460,15 +494,18 @@ pub fn dispatch_drm_ioctl(cmd: u32, arg: u64, owner_id: u64, writable: bool) -> 
         DRM_IOCTL_MODE_GETCRTC => {
             let mut raw = [0u8; 104];
             copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
-            let (mode, fb_id, enabled) = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+            let (mode, fb_id, (x, y), enabled) = drivers::drm_virtio_gpu::with_drm_device(|drm| {
                 (
                     drm.active_mode(),
                     drm.active_fb_id_for_owner(owner_id),
+                    drm.active_viewport_origin(),
                     drm.is_crtc_enabled(),
                 )
             });
             put_u32(&mut raw, 12, drivers::drm_virtio_gpu::DrmKmsDevice::CRTC_ID);
             put_u32(&mut raw, 16, if enabled { fb_id } else { 0 });
+            put_u32(&mut raw, 20, if enabled { x } else { 0 });
+            put_u32(&mut raw, 24, if enabled { y } else { 0 });
             put_u32(&mut raw, 32, u32::from(enabled)); // mode_valid
                                                        // struct drm_mode_modeinfo (68 bytes) embedded at offset 36..104
             if enabled {
@@ -493,15 +530,26 @@ pub fn dispatch_drm_ioctl(cmd: u32, arg: u64, owner_id: u64, writable: bool) -> 
                 return Err(SyscallError::ENOENT);
             }
             let fb_id = get_u32(&raw, 16);
+            let x = get_u32(&raw, 20);
+            let y = get_u32(&raw, 24);
             let mode_valid = get_u32(&raw, 32);
             if fb_id != 0 {
+                let requested_mode = if mode_valid != 0 {
+                    // struct drm_mode_modeinfo at offset 36: hdisplay (+4 = 40), vdisplay (+14 = 50), vrefresh (+24 = 60).
+                    let hdisplay = u16::from_le_bytes([raw[40], raw[41]]) as u32;
+                    let vdisplay = u16::from_le_bytes([raw[50], raw[51]]) as u32;
+                    let vrefresh = get_u32(&raw, 60);
+                    Some((hdisplay, vdisplay, vrefresh))
+                } else {
+                    None
+                };
                 let (off, size) = drivers::drm_virtio_gpu::with_drm_device(|drm| {
                     drm.dumb_mmap_range_owned(owner_id, fb_id)
                 })
                 .ok_or(SyscallError::ENOENT)?;
                 crate::devfs::flush_drm_dumb_pages(owner_id, off, size);
                 drivers::drm_virtio_gpu::with_drm_device(|drm| {
-                    drm.page_flip_owned(owner_id, fb_id)
+                    drm.set_crtc_owned(owner_id, fb_id, x, y, requested_mode)
                 })
                 .map_err(|_| SyscallError::EINVAL)?;
             } else if mode_valid != 0 {
@@ -649,6 +697,13 @@ pub fn dispatch_drm_ioctl(cmd: u32, arg: u64, owner_id: u64, writable: bool) -> 
             // struct drm_mode_crtc_page_flip (24 bytes): crtc_id, fb_id, flags, reserved, user_data
             let mut raw = [0u8; 24];
             copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
+            let crtc_id = get_u32(&raw, 0);
+            if crtc_id != drivers::drm_virtio_gpu::DrmKmsDevice::CRTC_ID {
+                return Err(SyscallError::ENOENT);
+            }
+            if !drivers::drm_virtio_gpu::with_drm_device(|drm| drm.is_crtc_enabled()) {
+                return Err(SyscallError::EINVAL);
+            }
             let fb_id = get_u32(&raw, 4);
             let flags = get_u32(&raw, 8);
             // Reject unsupported page-flip flags (including DRM_MODE_PAGE_FLIP_EVENT = 0x1,
@@ -662,8 +717,10 @@ pub fn dispatch_drm_ioctl(cmd: u32, arg: u64, owner_id: u64, writable: bool) -> 
             })
             .ok_or(SyscallError::ENOENT)?;
             crate::devfs::flush_drm_dumb_pages(owner_id, off, size);
-            drivers::drm_virtio_gpu::with_drm_device(|drm| drm.page_flip_owned(owner_id, fb_id))
-                .map_err(|_| SyscallError::EINVAL)?;
+            drivers::drm_virtio_gpu::with_drm_device(|drm| {
+                drm.page_flip_active_crtc_owned(owner_id, fb_id)
+            })
+            .map_err(|_| SyscallError::EINVAL)?;
             Ok(0)
         }
         _ => Err(SyscallError::ENOTTY),
@@ -692,13 +749,20 @@ pub const SNDRV_PCM_IOCTL_DROP: u32 = 0x0000_4143;
 pub const SNDRV_PCM_IOCTL_DRAIN: u32 = 0x0000_4144;
 pub const SNDRV_PCM_IOCTL_WRITEI_FRAMES: u32 = 0x4018_4150;
 
-fn dispatch_oss_dsp_ioctl(cmd: u32, arg: u64) -> SyscallResult {
+fn dispatch_oss_dsp_ioctl(cmd: u32, arg: u64, owner_id: u64) -> SyscallResult {
+    if !drivers::audio::GLOBAL_AUDIO
+        .lock()
+        .is_playback_owner(owner_id)
+    {
+        return Err(SyscallError::EBUSY);
+    }
     match cmd {
         SNDCTL_DSP_RESET => {
-            drivers::audio::GLOBAL_AUDIO
-                .lock()
-                .reset()
-                .map_err(|_| SyscallError::EIO)?;
+            let mut audio = drivers::audio::GLOBAL_AUDIO.lock();
+            if !audio.is_playback_owner(owner_id) {
+                return Err(SyscallError::EBUSY);
+            }
+            audio.reset().map_err(|_| SyscallError::EIO)?;
             Ok(0)
         }
         SNDCTL_DSP_SYNC => match drivers::audio::drain_audio_hardware() {
@@ -826,7 +890,7 @@ fn dispatch_alsa_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
     }
 }
 
-fn dispatch_alsa_pcm_ioctl(cmd: u32, arg: u64) -> SyscallResult {
+fn dispatch_alsa_pcm_ioctl(cmd: u32, arg: u64, owner_id: u64) -> SyscallResult {
     match cmd {
         SNDRV_PCM_IOCTL_PVERSION => {
             if arg == 0 {
@@ -838,23 +902,37 @@ fn dispatch_alsa_pcm_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             Ok(0)
         }
         SNDRV_PCM_IOCTL_PREPARE | SNDRV_PCM_IOCTL_START => {
-            drivers::audio::GLOBAL_AUDIO.lock().prepared = true;
+            let mut audio = drivers::audio::GLOBAL_AUDIO.lock();
+            if !audio.is_playback_owner(owner_id) {
+                return Err(SyscallError::EBUSY);
+            }
+            audio.prepared = true;
             Ok(0)
         }
         SNDRV_PCM_IOCTL_DRAIN => {
+            if !drivers::audio::GLOBAL_AUDIO
+                .lock()
+                .is_playback_owner(owner_id)
+            {
+                return Err(SyscallError::EBUSY);
+            }
             match drivers::audio::drain_audio_hardware() {
                 drivers::audio::AudioDrainResult::Drained => {}
                 drivers::audio::AudioDrainResult::Interrupted => return Err(SyscallError::EINTR),
                 drivers::audio::AudioDrainResult::TimedOut => return Err(SyscallError::EIO),
             }
-            drivers::audio::GLOBAL_AUDIO.lock().prepared = true;
+            let mut audio = drivers::audio::GLOBAL_AUDIO.lock();
+            if audio.is_playback_owner(owner_id) {
+                audio.prepared = true;
+            }
             Ok(0)
         }
         SNDRV_PCM_IOCTL_RESET | SNDRV_PCM_IOCTL_DROP => {
-            drivers::audio::GLOBAL_AUDIO
-                .lock()
-                .reset()
-                .map_err(|_| SyscallError::EIO)?;
+            let mut audio = drivers::audio::GLOBAL_AUDIO.lock();
+            if !audio.is_playback_owner(owner_id) {
+                return Err(SyscallError::EBUSY);
+            }
+            audio.reset().map_err(|_| SyscallError::EIO)?;
             Ok(0)
         }
         SNDRV_PCM_IOCTL_WRITEI_FRAMES => {
@@ -866,7 +944,13 @@ fn dispatch_alsa_pcm_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
             let buf_ptr = get_u64(&raw, 8);
             let frames = get_u64(&raw, 16);
-            let frame_bytes = drivers::audio::GLOBAL_AUDIO.lock().frame_bytes().max(1);
+            let frame_bytes = {
+                let audio = drivers::audio::GLOBAL_AUDIO.lock();
+                if !audio.is_playback_owner(owner_id) {
+                    return Err(SyscallError::EBUSY);
+                }
+                audio.frame_bytes().max(1)
+            };
             let total_bytes = (frames as usize).saturating_mul(frame_bytes).min(64 * 1024);
             if total_bytes > 0 && buf_ptr == 0 {
                 return Err(SyscallError::EFAULT);
@@ -877,7 +961,13 @@ fn dispatch_alsa_pcm_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                 let chunk = (total_bytes - done).min(tmp.len());
                 copy_from_user_safe(&mut tmp[..chunk], (buf_ptr as usize + done) as *const u8)
                     .map_err(|_| SyscallError::EFAULT)?;
-                let accepted = drivers::audio::GLOBAL_AUDIO.lock().write_pcm(&tmp[..chunk]);
+                let accepted = {
+                    let mut audio = drivers::audio::GLOBAL_AUDIO.lock();
+                    if !audio.is_playback_owner(owner_id) {
+                        return Err(SyscallError::EBUSY);
+                    }
+                    audio.write_pcm(&tmp[..chunk])
+                };
                 done += accepted;
                 if accepted < chunk {
                     break;

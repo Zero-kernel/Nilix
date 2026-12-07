@@ -1688,8 +1688,11 @@ pub(crate) fn flush_drm_dumb_pages(owner_id: u64, offset: u64, size: u64) {
         {
             let _ = owner_id;
         }
-        mm::PAGE_CACHE.clear_dirty(&page);
-        page.put();
+        {
+            let _io = page.lock_io();
+            mm::PAGE_CACHE.clear_dirty(&page);
+        }
+        drop(page);
         match page_index.checked_add(1) {
             Some(n) if n <= last_page => next = n,
             _ => break,
@@ -1698,6 +1701,8 @@ pub(crate) fn flush_drm_dumb_pages(owner_id: u64, offset: u64, size: u64) {
 }
 
 /// Drop cached pages covering a destroyed DRM dumb buffer so reused handles start clean.
+/// Mirrors `PageCache::retire_inode`: clears obsolete dirty state under the page I/O lock
+/// and drops our cloned `Arc` BEFORE `remove_from_cache` so the strong refcount reaches 2.
 pub(crate) fn invalidate_drm_dumb_pages(offset: u64, size: u64) {
     if size == 0 {
         return;
@@ -1707,7 +1712,11 @@ pub(crate) fn invalidate_drm_dumb_pages(offset: u64, size: u64) {
     let mut next = first_page;
     while let Some(page) = mm::PAGE_CACHE.next_inode_page(DRM_CARD_PAGE_CACHE_ID, next, last_page) {
         let page_index = page.index;
-        page.put();
+        {
+            let _io = page.lock_io();
+            mm::PAGE_CACHE.clear_dirty(&page);
+        }
+        drop(page);
         let _ = mm::PAGE_CACHE.remove_from_cache(DRM_CARD_PAGE_CACHE_ID, page_index);
         match page_index.checked_add(1) {
             Some(n) if n <= last_page => next = n,
@@ -1859,6 +1868,87 @@ impl Inode for InputMiceDevInode {
     }
 }
 
+static NEXT_AUDIO_OWNER_ID: AtomicU64 = AtomicU64::new(1);
+
+fn alloc_audio_owner_id() -> Result<u64, FsError> {
+    NEXT_AUDIO_OWNER_ID
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .map_err(|_| FsError::NoMem)
+}
+
+/// Per-open exclusive OSS `/dev/dsp` playback handle; releases stream ownership on `Drop`.
+struct AudioDspClientInode {
+    fs_id: u64,
+    ino: u64,
+    owner_id: u64,
+}
+
+impl Drop for AudioDspClientInode {
+    fn drop(&mut self) {
+        drivers::audio::GLOBAL_AUDIO
+            .lock()
+            .release_playback_owner(self.owner_id);
+    }
+}
+
+impl Inode for AudioDspClientInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::char_device(0o660),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: make_dev(14, 3),
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Ok(0)
+    }
+    fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let mut audio = drivers::audio::GLOBAL_AUDIO.lock();
+        if !audio.is_playback_owner(self.owner_id) {
+            return Err(FsError::Busy);
+        }
+        let n = audio.write_pcm(data);
+        if n == 0 {
+            Err(FsError::Again)
+        } else {
+            Ok(n)
+        }
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
 /// `/dev/dsp` (14:3) OSS PCM audio playback device.
 struct AudioDspDevInode {
     fs_id: u64,
@@ -1900,22 +1990,32 @@ impl Inode for AudioDspDevInode {
         flags: OpenFlags,
         prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
-        let inode: Arc<dyn Inode> = self;
+        if flags.is_path() {
+            let inode: Arc<dyn Inode> = self;
+            return Ok(prepared.finalize(inode, flags, false));
+        }
+        let owner_id = alloc_audio_owner_id()?;
+        if !drivers::audio::GLOBAL_AUDIO
+            .lock()
+            .try_acquire_playback_owner(owner_id)
+        {
+            return Err(FsError::Busy);
+        }
+        // On OOM, `Arc::try_new` drops `AudioDspClientInode`, whose `Drop` releases ownership.
+        let client = Arc::try_new(AudioDspClientInode {
+            fs_id: self.fs_id,
+            ino: self.ino,
+            owner_id,
+        })
+        .map_err(|_| FsError::NoMem)?;
+        let inode: Arc<dyn Inode> = client;
         Ok(prepared.finalize(inode, flags, false))
     }
     fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
-        Ok(0)
+        Err(FsError::BadFd)
     }
-    fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
-        if data.is_empty() {
-            return Ok(0);
-        }
-        let n = drivers::audio::GLOBAL_AUDIO.lock().write_pcm(data);
-        if n == 0 {
-            Err(FsError::Again)
-        } else {
-            Ok(n)
-        }
+    fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::BadFd)
     }
     fn as_any(&self) -> &dyn Any {
         self
@@ -1925,8 +2025,15 @@ impl Inode for AudioDspDevInode {
     }
 }
 
+pub(crate) fn audio_dsp_owner_id(inode: &dyn Inode) -> Option<u64> {
+    inode
+        .as_any()
+        .downcast_ref::<AudioDspClientInode>()
+        .map(|c| c.owner_id)
+}
+
 pub(crate) fn is_audio_dsp_inode(inode: &dyn Inode) -> bool {
-    inode.as_any().is::<AudioDspDevInode>()
+    inode.as_any().is::<AudioDspClientInode>() || inode.as_any().is::<AudioDspDevInode>()
 }
 
 /// `/dev/snd/controlC0` (116:0) ALSA mixer/card control device.
@@ -1991,6 +2098,79 @@ pub(crate) fn is_alsa_control_inode(inode: &dyn Inode) -> bool {
     inode.as_any().is::<AlsaControlDevInode>()
 }
 
+/// Per-open exclusive ALSA `/dev/snd/pcmC0D0p` playback handle; releases stream ownership on `Drop`.
+struct AlsaPcmClientInode {
+    fs_id: u64,
+    ino: u64,
+    owner_id: u64,
+}
+
+impl Drop for AlsaPcmClientInode {
+    fn drop(&mut self) {
+        drivers::audio::GLOBAL_AUDIO
+            .lock()
+            .release_playback_owner(self.owner_id);
+    }
+}
+
+impl Inode for AlsaPcmClientInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::char_device(0o660),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: make_dev(116, 16),
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Ok(0)
+    }
+    fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let mut audio = drivers::audio::GLOBAL_AUDIO.lock();
+        if !audio.is_playback_owner(self.owner_id) {
+            return Err(FsError::Busy);
+        }
+        let n = audio.write_pcm(data);
+        if n == 0 {
+            Err(FsError::Again)
+        } else {
+            Ok(n)
+        }
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
 /// `/dev/snd/pcmC0D0p` (116:16) ALSA PCM playback device.
 struct AlsaPcmDevInode {
     fs_id: u64,
@@ -2032,22 +2212,31 @@ impl Inode for AlsaPcmDevInode {
         flags: OpenFlags,
         prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
-        let inode: Arc<dyn Inode> = self;
+        if flags.is_path() {
+            let inode: Arc<dyn Inode> = self;
+            return Ok(prepared.finalize(inode, flags, false));
+        }
+        let owner_id = alloc_audio_owner_id()?;
+        if !drivers::audio::GLOBAL_AUDIO
+            .lock()
+            .try_acquire_playback_owner(owner_id)
+        {
+            return Err(FsError::Busy);
+        }
+        let client = Arc::try_new(AlsaPcmClientInode {
+            fs_id: self.fs_id,
+            ino: self.ino,
+            owner_id,
+        })
+        .map_err(|_| FsError::NoMem)?;
+        let inode: Arc<dyn Inode> = client;
         Ok(prepared.finalize(inode, flags, false))
     }
     fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
-        Ok(0)
+        Err(FsError::BadFd)
     }
-    fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
-        if data.is_empty() {
-            return Ok(0);
-        }
-        let n = drivers::audio::GLOBAL_AUDIO.lock().write_pcm(data);
-        if n == 0 {
-            Err(FsError::Again)
-        } else {
-            Ok(n)
-        }
+    fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::BadFd)
     }
     fn as_any(&self) -> &dyn Any {
         self
@@ -2057,8 +2246,15 @@ impl Inode for AlsaPcmDevInode {
     }
 }
 
+pub(crate) fn alsa_pcm_owner_id(inode: &dyn Inode) -> Option<u64> {
+    inode
+        .as_any()
+        .downcast_ref::<AlsaPcmClientInode>()
+        .map(|c| c.owner_id)
+}
+
 pub(crate) fn is_alsa_pcm_inode(inode: &dyn Inode) -> bool {
-    inode.as_any().is::<AlsaPcmDevInode>()
+    inode.as_any().is::<AlsaPcmClientInode>() || inode.as_any().is::<AlsaPcmDevInode>()
 }
 
 /// `/dev/vsock` (10:241) Linux VirtIO-vsock misc device (`IOCTL_VM_SOCKETS_GET_LOCAL_CID`).

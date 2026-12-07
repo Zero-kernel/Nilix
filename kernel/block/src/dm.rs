@@ -941,8 +941,10 @@ impl BlockDevice for DmDevice {
         // `rmw_lock` -> `state.read()`) so full-sector BIO writes serialize with
         // partial-sector read-modify-write updates; hold ONE table read lock
         // across the entire multi-vector bio so suspend/resume drains atomically.
-        let _rmw = matches!(bio.op, BioOp::Write).then(|| self.rmw_lock.lock());
+        // Both guards live strictly inside `result` so all driver locks are
+        // released BEFORE invoking `bio.complete(result)`.
         let result = {
+            let _rmw = matches!(bio.op, BioOp::Write).then(|| self.rmw_lock.lock());
             let st = self.state.read();
             if st.suspended {
                 Err(BlockError::Busy)

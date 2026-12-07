@@ -253,6 +253,8 @@ pub struct DrmKmsDevice {
     active_mode: DrmModeInfo,
     active_fb_handle: Option<u32>,
     active_fb_id: u32,
+    active_x: u32,
+    active_y: u32,
     crtc_enabled: bool,
     /// Open client `owner_id` currently holding DRM master modesetting authority.
     master_owner_id: Option<u64>,
@@ -264,6 +266,7 @@ pub struct DrmKmsDevice {
 
 impl DrmKmsDevice {
     pub const MAX_BUFFERS: usize = 32;
+    pub const MAX_FRAMEBUFFERS: usize = 64;
     pub const MAX_DIM: u32 = 7680;
     pub const CONNECTOR_ID: u32 = 1;
     pub const CRTC_ID: u32 = 1;
@@ -282,6 +285,8 @@ impl DrmKmsDevice {
             active_mode: mode,
             active_fb_handle: None,
             active_fb_id: 0,
+            active_x: 0,
+            active_y: 0,
             crtc_enabled: true,
             master_owner_id: None,
             buffers: Vec::new(),
@@ -323,6 +328,7 @@ impl DrmKmsDevice {
         let mut pixels = Vec::new();
         pixels.try_reserve_exact(size as usize).map_err(|_| ())?;
         pixels.resize(size as usize, 0);
+        self.buffers.try_reserve(1).map_err(|_| ())?;
 
         let handle = self.next_handle;
         self.next_handle = self.next_handle.checked_add(1).ok_or(())?;
@@ -380,6 +386,9 @@ impl DrmKmsDevice {
         pitch: u32,
         bpp: u32,
     ) -> Result<u32, ()> {
+        if self.framebuffers.len() >= Self::MAX_FRAMEBUFFERS {
+            return Err(());
+        }
         let slot = self
             .buffers
             .iter()
@@ -391,6 +400,7 @@ impl DrmKmsDevice {
         {
             return Err(());
         }
+        self.framebuffers.try_reserve(1).map_err(|_| ())?;
         let fb_id = self.next_fb_id;
         self.next_fb_id = self.next_fb_id.checked_add(1).ok_or(())?;
         self.framebuffers.push(DrmFramebufferObj {
@@ -522,6 +532,26 @@ impl DrmKmsDevice {
         self.master_owner_id == Some(owner_id)
     }
 
+    /// Acquire DRM master authority for `owner_id` if no other client holds it (`DRM_IOCTL_SET_MASTER`).
+    pub fn set_master(&mut self, owner_id: u64) -> Result<(), ()> {
+        if self.master_owner_id.is_none() || self.master_owner_id == Some(owner_id) {
+            self.master_owner_id = Some(owner_id);
+            Ok(())
+        } else {
+            Err(())
+        }
+    }
+
+    /// Release DRM master authority if held by `owner_id` (`DRM_IOCTL_DROP_MASTER`).
+    pub fn drop_master(&mut self, owner_id: u64) -> Result<(), ()> {
+        if self.master_owner_id == Some(owner_id) {
+            self.master_owner_id = None;
+            Ok(())
+        } else {
+            Err(())
+        }
+    }
+
     /// Release DRM master authority if held by `owner_id`.
     pub fn release_master(&mut self, owner_id: u64) {
         if self.master_owner_id == Some(owner_id) {
@@ -569,6 +599,132 @@ impl DrmKmsDevice {
     /// `SET_SCANOUT` and `RESOURCE_FLUSH` commands. Also blits to GOP framebuffer if active.
     pub fn page_flip(&mut self, fb_or_handle: u32) -> Result<([u8; 48], [u8; 48]), ()> {
         self.page_flip_owned(0, fb_or_handle)
+    }
+
+    /// Configure CRTC 0 with an explicit viewport `(x, y)` and optional requested
+    /// mode `(width, height, refresh_hz)` (`DRM_IOCTL_MODE_SETCRTC`). Rejects
+    /// out-of-bounds viewports or invalid dimensions before modifying scanout state.
+    pub fn set_crtc_owned(
+        &mut self,
+        owner_id: u64,
+        fb_or_handle: u32,
+        x: u32,
+        y: u32,
+        requested_mode: Option<(u32, u32, u32)>,
+    ) -> Result<([u8; 48], [u8; 48]), ()> {
+        let (handle, fb_id, fb_geom) = if let Some(fb) = self
+            .framebuffers
+            .iter()
+            .find(|f| f.fb_id == fb_or_handle && f.owner_id == owner_id)
+        {
+            (
+                fb.handle,
+                fb.fb_id,
+                Some((fb.width, fb.height, fb.pitch, fb.bpp)),
+            )
+        } else {
+            (fb_or_handle, 0, None)
+        };
+        let slot = self
+            .buffers
+            .iter()
+            .find(|b| b.meta.handle == handle && b.owner_id == owner_id)
+            .ok_or(())?;
+        let buf = slot.meta;
+        let (fb_width, fb_height, pitch, bpp) =
+            fb_geom.unwrap_or((buf.width, buf.height, buf.pitch, buf.bpp));
+        let (mode_w, mode_h, refresh_hz) = match requested_mode {
+            Some((w, h, hz)) => (w, h, hz.max(60)),
+            None => (
+                self.active_mode.width,
+                self.active_mode.height,
+                self.active_mode.refresh_hz.max(60),
+            ),
+        };
+        if bpp != 32
+            || mode_w == 0
+            || mode_h == 0
+            || mode_w > Self::MAX_DIM
+            || mode_h > Self::MAX_DIM
+        {
+            return Err(());
+        }
+        let end_x = x.checked_add(mode_w).ok_or(())?;
+        let end_y = y.checked_add(mode_h).ok_or(())?;
+        if end_x > fb_width || end_y > fb_height {
+            return Err(());
+        }
+        let min_pitch = fb_width.checked_mul(4).ok_or(())?;
+        let row_bytes = (mode_w as usize).checked_mul(4).ok_or(())?;
+        let start_off = (y as usize)
+            .checked_mul(pitch as usize)
+            .and_then(|o| o.checked_add((x as usize).checked_mul(4)?))
+            .ok_or(())?;
+        let last_row_off = ((mode_h - 1) as usize)
+            .checked_mul(pitch as usize)
+            .and_then(|o| o.checked_add(row_bytes))
+            .ok_or(())?;
+        let end_off = start_off.checked_add(last_row_off).ok_or(())?;
+        if pitch < min_pitch || end_off > slot.pixels.len() {
+            return Err(());
+        }
+        let viewport_pixels = &slot.pixels[start_off..];
+        let mut has_backend = false;
+        let mut presented = false;
+        if let Some(hook) = *VIRTIO_GPU_SCANOUT_HOOK.lock() {
+            has_backend = true;
+            if hook(mode_w, mode_h, pitch, viewport_pixels) {
+                presented = true;
+            }
+        }
+        if crate::framebuffer::is_initialized() {
+            has_backend = true;
+            if crate::framebuffer::blit_bgra32(mode_w, mode_h, pitch, viewport_pixels) {
+                presented = true;
+            }
+        }
+        #[cfg(not(test))]
+        if !presented {
+            let _ = has_backend;
+            return Err(());
+        }
+        #[cfg(test)]
+        if has_backend && !presented {
+            return Err(());
+        }
+        self.active_fb_handle = Some(handle);
+        if fb_id != 0 {
+            self.active_fb_id = fb_id;
+        }
+        self.active_x = x;
+        self.active_y = y;
+        self.crtc_enabled = true;
+        self.active_mode = DrmModeInfo {
+            width: mode_w,
+            height: mode_h,
+            refresh_hz,
+        };
+        self.flips = self.flips.saturating_add(1);
+        let scanout = encode_gpu_set_scanout(0, buf.resource_id, mode_w, mode_h);
+        let flush = encode_gpu_resource_flush(buf.resource_id, mode_w, mode_h);
+        Ok((scanout, flush))
+    }
+
+    /// Perform an atomic CRTC page flip on an already-enabled CRTC, preserving
+    /// its active mode dimensions and viewport origin and rejecting disabled CRTCs.
+    pub fn page_flip_active_crtc_owned(
+        &mut self,
+        owner_id: u64,
+        fb_or_handle: u32,
+    ) -> Result<([u8; 48], [u8; 48]), ()> {
+        if !self.crtc_enabled {
+            return Err(());
+        }
+        self.set_crtc_owned(owner_id, fb_or_handle, self.active_x, self.active_y, None)
+    }
+
+    pub fn active_viewport_origin(&self) -> (u32, u32) {
+        (self.active_x, self.active_y)
     }
 
     pub fn page_flip_owned(
