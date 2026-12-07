@@ -1558,6 +1558,8 @@ struct TcpSocketState {
     owning_listener_id: Option<u64>,
     /// Transferred passive TFO handshake state after early `accept()`.
     detached_tfo_syn: Option<DetachedTfoSyn>,
+    /// Staged RFC 7413 §4.2.2 SYN-ACK response payload committed on 3rd-ACK queue accept.
+    pending_synack_payload: Option<AdmittedVec<u8>>,
 }
 
 struct PreparedTcpWaiters {
@@ -1588,6 +1590,7 @@ impl TcpSocketState {
             data_waiters: waiters.data_waiters,
             owning_listener_id: None,
             detached_tfo_syn: None,
+            pending_synack_payload: None,
         }
     }
 }
@@ -4123,14 +4126,37 @@ impl TcpReplyOperation<'_> {
                     ack_num,
                     observed_at_ms,
                 );
-                // RFC 7413 §4.1: if TFO SYN data was not (or only partially) acknowledged
-                // by the peer's SYN-ACK, schedule immediate retransmission of the retained
-                // send_buffer segment once Established.
+                // RFC 7413 §4.2.2: if TFO SYN data was not (or only partially) acknowledged
+                // by the peer's SYN-ACK, keep any remaining un-retransmitted bytes queued
+                // for retransmission once Established.
                 if tcp_state.control.tfo_syn_data_len > 0 {
                     tcp_state.control.tfo_syn_data_len = 0;
                     if let Some(front) = tcp_state.control.send_buffer.get_mut(0) {
-                        front.retransmit_pending = true;
+                        let unacked_len = front
+                            .seq
+                            .wrapping_add(front.data.len() as u32)
+                            .wrapping_sub(ack_num)
+                            as usize;
+                        if usize::from(pending.tfo_retransmitted_len) < unacked_len {
+                            front.retransmit_pending = true;
+                        }
                     }
+                }
+            }
+            let synack_payload = tcp_state.pending_synack_payload.take();
+            let mut wake_data = false;
+            if let Some(ref data) = synack_payload {
+                if !data.is_empty()
+                    && tcp_state
+                        .control
+                        .recv_buffer
+                        .try_extend_from_slice(data.as_slice())
+                        .is_ok()
+                {
+                    self.guard
+                        .table
+                        .reconcile_ns_recv(sock.net_ns_id, &mut tcp_state.control);
+                    wake_data = true;
                 }
             }
             let control = &mut tcp_state.control;
@@ -4157,6 +4183,9 @@ impl TcpReplyOperation<'_> {
             control.pending_reply_token = None;
             let wake_connect = pending.wake_connect;
             drop(tcp_guard);
+            if wake_data {
+                sock.wake_tcp_data_waiters();
+            }
             if wake_connect {
                 sock.wake_tcp_waiters();
             }
@@ -12629,6 +12658,7 @@ impl SocketTable {
                             snd_wl2: None,
                             rcv_wnd: control.rcv_wnd,
                             wake_connect: false,
+                            tfo_retransmitted_len: 0,
                         });
 
                         *reply_binding = Some(self.bind_tcp_reply(&sock, token));
@@ -12668,7 +12698,6 @@ impl SocketTable {
                 // before mutating negotiation, ACK, or connection state. If
                 // aggregate admission is exhausted, leave the complete SYN-SENT
                 // transaction retryable for the peer's retransmitted SYN-ACK.
-                let peer_rcv_nxt = header.seq_num.wrapping_add(1);
                 let wscale_will_be_enabled =
                     tcp_state.control.wscale_requested && options.window_scale.is_some();
                 let prospective_rcv_wnd = if wscale_will_be_enabled {
@@ -12678,7 +12707,96 @@ impl SocketTable {
                 };
                 let consumed = (tcp_state.control.recv_buffer.len() as u32)
                     .saturating_add(tcp_state.control.ooo_bytes);
-                let available = prospective_rcv_wnd.saturating_sub(consumed);
+                let mut available = prospective_rcv_wnd.saturating_sub(consumed);
+
+                // RFC 7413 §4.2.2: a Fast Open server may carry response bytes directly
+                // inside its SYN-ACK. Stage valid in-window payload bytes until the 3rd
+                // handshake ACK commits so the client acknowledges them immediately.
+                let mut staged_synack_payload: Option<AdmittedVec<u8>> = None;
+                let mut accepted_synack_len = 0usize;
+                if !payload.is_empty() && tcp_state.control.tfo_syn_data_len > 0 {
+                    let mut rctx = self.ctx_from_socket(&sock);
+                    rctx.remote = ipv4_to_u64(src_ip.0);
+                    rctx.remote_port = header.src_port;
+                    if hook_net_recv(&sock.label.creator, &rctx, payload.len()).is_ok()
+                        && payload.len() <= available as usize
+                        && self
+                            .try_charge_ns_recv_gate(
+                                sock.net_ns_id,
+                                &tcp_state.control,
+                                payload.len(),
+                            )
+                            .is_ok()
+                        && tcp_state
+                            .control
+                            .recv_buffer
+                            .ensure_capacity_for(payload.len())
+                            .is_ok()
+                    {
+                        if let Ok(copy) =
+                            AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, payload)
+                        {
+                            accepted_synack_len = payload.len();
+                            available = available.saturating_sub(accepted_synack_len as u32);
+                            staged_synack_payload = Some(copy);
+                        }
+                    }
+                }
+                let peer_rcv_nxt = header
+                    .seq_num
+                    .wrapping_add(1)
+                    .wrapping_add(accepted_synack_len as u32);
+
+                let peer_snd_wscale = if tcp_state.control.wscale_requested {
+                    options
+                        .window_scale
+                        .map(|scale| scale.min(TCP_MAX_WINDOW_SCALE))
+                } else {
+                    None
+                };
+                let peer_sack_received = tcp_state.control.sack_requested && options.sack_permitted;
+                let (peer_snd_mss, peer_cwnd) = match options.mss {
+                    Some(mss) => {
+                        let clamped = mss.max(64).min(TCP_ETHERNET_MSS);
+                        (clamped, initial_cwnd(clamped))
+                    }
+                    None => (tcp_state.control.snd_mss, tcp_state.control.cwnd),
+                };
+                let peer_snd_wnd = decode_window(
+                    header.window,
+                    0, // RFC 7323: SYN/SYN-ACK window is unscaled
+                );
+
+                // RFC 7413 §4.2.2: if the server did not acknowledge all TFO SYN data,
+                // start the 3rd handshake ACK at `header.ack_num` (first unacknowledged
+                // byte, never past the peer's receive window) and retransmit as much of
+                // the unacknowledged prefix inline as the peer's advertised window permits.
+                let ack_seq = if tcp_state.control.tfo_syn_data_len > 0
+                    && header.ack_num != tcp_state.control.snd_nxt
+                {
+                    header.ack_num
+                } else {
+                    tcp_state.control.snd_nxt
+                };
+                let tfo_inline_resend: &[u8] = if tcp_state.control.tfo_syn_data_len > 0
+                    && header.ack_num != tcp_state.control.snd_nxt
+                {
+                    if let Some(front) = tcp_state.control.send_buffer.get(0) {
+                        let off = header.ack_num.wrapping_sub(front.seq) as usize;
+                        if off < front.data.len() {
+                            let rem = &front.data.as_slice()[off..];
+                            let max_send = (peer_snd_wnd as usize).min(usize::from(peer_snd_mss));
+                            &rem[..rem.len().min(max_send)]
+                        } else {
+                            &[]
+                        }
+                    } else {
+                        &[]
+                    }
+                } else {
+                    &[]
+                };
+
                 let rcv_scale = if wscale_will_be_enabled {
                     tcp_state.control.rcv_wscale
                 } else {
@@ -12706,12 +12824,12 @@ impl SocketTable {
                             src_ip,
                             header.dst_port,
                             header.src_port,
-                            tcp_state.control.snd_nxt,
+                            ack_seq,
                             peer_rcv_nxt,
                             TCP_FLAG_ACK,
                             handshake_adv_wnd,
                             &ack_opts,
-                            &[],
+                            tfo_inline_resend,
                         )
                     }
                     None => try_build_tcp_segment_admitted(
@@ -12719,11 +12837,11 @@ impl SocketTable {
                         src_ip,
                         header.dst_port,
                         header.src_port,
-                        tcp_state.control.snd_nxt,
+                        ack_seq,
                         peer_rcv_nxt,
                         TCP_FLAG_ACK,
                         handshake_adv_wnd,
-                        &[],
+                        tfo_inline_resend,
                     ),
                 };
                 let ack_segment = match ack_segment {
@@ -12731,63 +12849,17 @@ impl SocketTable {
                     Err(_) => return None,
                 };
 
-                let peer_snd_wscale = if tcp_state.control.wscale_requested {
-                    options
-                        .window_scale
-                        .map(|scale| scale.min(TCP_MAX_WINDOW_SCALE))
-                } else {
-                    None
-                };
-                let peer_sack_received = tcp_state.control.sack_requested && options.sack_permitted;
-                let (peer_snd_mss, peer_cwnd) = match options.mss {
-                    Some(mss) => {
-                        let clamped = mss.max(64).min(TCP_ETHERNET_MSS);
-                        (clamped, initial_cwnd(clamped))
-                    }
-                    None => (tcp_state.control.snd_mss, tcp_state.control.cwnd),
-                };
-
-                // Accept the remote's ISN and transition to ESTABLISHED
-                // Ignore SYN-ACK payload (not buffered, breaks integrity)
-                // RFC 793: SYN consumes 1 sequence number only.
-                // TCP Fast Open (RFC 7413) would require explicit negotiation and
-                // buffering of early data before ACKing, which we don't support.
-
-                // RFC 7323 Window Scaling - process WSopt from SYN-ACK
-                // Window scaling is ONLY negotiated if we sent WSopt in our SYN
-                // AND the peer includes WSopt in their SYN-ACK.
-                // Negotiation is staged below and becomes visible at queue commit.
-
-                // RFC 2018: SACK negotiation — record peer's SACK capability.
-                // SACK is active only when both sides exchanged SACK-Permitted
-                // during the SYN/SYN-ACK handshake.
-                // SACK negotiation is likewise provisional until queue commit.
-                // Process peer MSS from SYN-ACK. Without this,
-                // snd_mss stays at TCP_DEFAULT_MSS (536) for ALL connect()-initiated
-                // connections → initial_cwnd = 536 × 10 = 5360 bytes instead of
-                // 1460 × 10 = 14600 bytes, throttling throughput ~60% in slow-start.
-                // MSS/cwnd negotiation is staged in the pending snapshot.
-
-                // Initialize send window from SYN-ACK (window field is never scaled on SYNs)
-                // RFC 7323 Section 2.2: Scaling takes effect only after SYN exchange completes
-                let peer_snd_wnd = decode_window(
-                    header.window,
-                    0, // RFC 7323: SYN/SYN-ACK window is unscaled
-                );
-
                 let token = match next_nonzero_generation(&NEXT_TCP_EGRESS_TOKEN) {
                     Ok(token) => token,
                     Err(_) => return None,
                 };
 
-                // RFC 793 semantics - if window scaling was not negotiated,
-                // cap receive window to 16 bits to avoid accepting more data than
-                // we can advertise without scaling. This ensures sequence/window
-                // checks remain consistent with advertised window.
+                let tfo_retransmitted_len = tfo_inline_resend.len() as u16;
+                tcp_state.pending_synack_payload = staged_synack_payload;
                 tcp_state.control.pending_reply_token = Some(token);
                 tcp_state.control.pending_handshake = Some(PendingHandshakeCommit {
                     response_flags: TCP_FLAG_ACK,
-                    response_seq: tcp_state.control.snd_nxt,
+                    response_seq: ack_seq,
                     response_ack: peer_rcv_nxt,
                     target_state: TcpState::Established,
                     irs: header.seq_num,
@@ -12811,6 +12883,7 @@ impl SocketTable {
                     snd_wl2: Some(header.ack_num),
                     rcv_wnd: prospective_rcv_wnd,
                     wake_connect: true,
+                    tfo_retransmitted_len,
                 });
 
                 // Wake is deferred until transmit_prepared_reply commits.
@@ -12818,7 +12891,8 @@ impl SocketTable {
                 drop(guard);
                 // RFC 7413 §4.1.3: cache any valid peer TFO cookie (4..=16 bytes, even)
                 // issued by the server in SYN-ACK strictly outside the `sock.tcp` lock,
-                // and independently refresh the cached peer MSS whenever advertised.
+                // using the unclamped wire `raw_mss` so peers advertising < 536 bytes are
+                // respected verbatim.
                 let peer_key = crate::tcp::tfo_peer_key_v4(src_ip);
                 if let Some((cookie, clen)) = options.fastopen {
                     let clen_usize = usize::from(clen);
@@ -12831,12 +12905,12 @@ impl SocketTable {
                             peer_key,
                             cookie,
                             clen,
-                            options.mss,
+                            options.raw_mss,
                         );
-                    } else if let Some(mss) = options.mss {
+                    } else if let Some(mss) = options.raw_mss {
                         crate::tcp::tfo_cache_update_mss(sock.net_ns_id.0, peer_key, mss);
                     }
-                } else if let Some(mss) = options.mss {
+                } else if let Some(mss) = options.raw_mss {
                     crate::tcp::tfo_cache_update_mss(sock.net_ns_id.0, peer_key, mss);
                 }
 
@@ -16462,7 +16536,6 @@ impl SocketTable {
                                 &syn_opts,
                                 &[],
                             ) {
-                                tcp_state.control.tfo_syn_fallback_sent = true;
                                 let _ = tfo_syn_fallbacks.push_reserved((
                                     sock.clone(),
                                     local_ip,
@@ -16896,18 +16969,40 @@ impl SocketTable {
         }
 
         while let Some((sock, local_ip, remote_ip, plain_syn, ns_id)) = tfo_syn_fallbacks.pop() {
-            crate::tcp::tfo_cache_record_timeout(
-                ns_id,
-                crate::tcp::tfo_peer_key_v4(remote_ip),
-                current_time_ms,
-            );
-            let _ = crate::stack::transmit_tcp_segment_opts(
+            // Revalidate under `sock.tcp` before TX so a connection that already left
+            // `SynSent` does not emit a stale plain SYN, and commit
+            // `tfo_syn_fallback_sent` + blackhole entry ONLY when transmission succeeds
+            // so a transient QueueFull/NoBuffers keeps the retry pending.
+            let still_eligible = sock.tcp.lock().as_ref().is_some_and(|ts| {
+                ts.control.state == TcpState::SynSent
+                    && ts.control.tfo_syn_data_len > 0
+                    && !ts.control.tfo_syn_fallback_sent
+            });
+            if !still_eligible {
+                continue;
+            }
+            if crate::stack::transmit_tcp_segment_opts(
                 Some(local_ip),
                 remote_ip,
                 plain_syn.as_slice(),
                 ns_id,
                 sock.ip_ttl(),
-            );
+            )
+            .is_ok()
+            {
+                if let Some(ts) = sock.tcp.lock().as_mut() {
+                    if ts.control.state == TcpState::SynSent {
+                        ts.control.tfo_syn_fallback_sent = true;
+                    }
+                }
+                crate::tcp::tfo_cache_record_timeout(
+                    ns_id,
+                    crate::tcp::tfo_peer_key_v4(remote_ip),
+                    current_time_ms,
+                );
+            } else {
+                collection_complete = false;
+            }
         }
 
         while let Some((child, dst_ip, rst_seg)) = syn_timeouts.pop() {
@@ -17904,6 +17999,13 @@ impl SocketTable {
                 if rem_ip6 != src_ip6.0 || rem_port != src_port {
                     continue;
                 }
+                if meta.remote_scope_id != 0
+                    && (src_ip6.is_link_local()
+                        || (dst_ip6.is_multicast() && (dst_ip6.0[1] & 0x0f) <= 2))
+                    && meta.remote_scope_id != ingress_ifindex
+                {
+                    continue;
+                }
             }
             matched[match_count] = Some(sock);
             match_count += 1;
@@ -17924,9 +18026,13 @@ impl SocketTable {
             if let Some(keep) = sock.eval_bpf_filter(
                 delivered,
                 &BpfPktMeta {
-                    pkt_type: 0,
+                    pkt_type: if is_multicast {
+                        crate::packet_sock::PACKET_MULTICAST as u32
+                    } else {
+                        crate::packet_sock::PACKET_HOST as u32
+                    },
                     protocol: crate::ethernet::ETHERTYPE_IPV6 as u32,
-                    ifindex: 0,
+                    ifindex: ingress_ifindex,
                 },
             ) {
                 if keep == 0 {
@@ -18239,7 +18345,7 @@ impl SocketTable {
         if sock.is_closed() {
             return Err(SocketError::Closed);
         }
-        if sock.is_listening() || sock.tcp_state().is_some() {
+        if sock.is_listening() || sock.tcp_state().is_some() || sock.has_deferred_tfo_connect() {
             return Err(SocketError::AlreadyConnected);
         }
 

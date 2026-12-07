@@ -930,8 +930,10 @@ pub enum TcpOptionKind {
 /// Parsed TCP options
 #[derive(Debug, Clone, Default)]
 pub struct TcpOptions {
-    /// Maximum Segment Size
+    /// Maximum Segment Size (clamped to RFC 879 floor of 536 bytes for stream pacing)
     pub mss: Option<u16>,
+    /// Unclamped wire MSS value advertised by the peer (used by RFC 7413 §4.1.3 TFO cache)
+    pub raw_mss: Option<u16>,
     /// Window Scale factor
     pub window_scale: Option<u8>,
     /// SACK permitted (kind=4, SYN/SYN-ACK only)
@@ -1164,6 +1166,9 @@ pub(crate) struct PendingHandshakeCommit {
     pub snd_wl2: Option<u32>,
     pub rcv_wnd: u32,
     pub wake_connect: bool,
+    /// Number of unacknowledged TFO SYN payload bytes already retransmitted inline
+    /// in the 3rd handshake ACK (RFC 7413 §4.2.2).
+    pub tfo_retransmitted_len: u16,
 }
 
 /// TCP Control Block - per-connection state
@@ -3208,6 +3213,7 @@ pub fn parse_tcp_options(data: &[u8], header: &TcpHeader) -> TcpOptions {
                 // MSS
                 if i + 4 <= opts_data.len() && opts_data[i + 1] == 4 {
                     let raw_mss = u16::from_be_bytes([opts_data[i + 2], opts_data[i + 3]]);
+                    options.raw_mss = Some(raw_mss);
                     // Clamp to RFC 879 minimum of 536 bytes to prevent
                     // tiny-MSS DoS attacks (CPU/memory amplification via micro-segments)
                     options.mss = Some(raw_mss.max(TCP_DEFAULT_MSS));
