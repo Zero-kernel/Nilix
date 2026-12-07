@@ -2281,7 +2281,17 @@ pub(super) fn sys_connect(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> Sys
     }
     let (cap_id, socket_id, nonblock) = socket_handle_from_fd(fd)?;
     let (entry, socket) = resolve_socket(cap_id, socket_id)?;
+    sys_connect_inet_resolved(cap_id, &entry, &socket, nonblock, addr, addrlen)
+}
 
+fn sys_connect_inet_resolved(
+    cap_id: cap::CapId,
+    entry: &cap::CapEntry,
+    socket: &net::SocketArc,
+    nonblock: bool,
+    addr: *const SockAddrIn,
+    addrlen: u32,
+) -> SyscallResult {
     let is_tcp = socket.ty == net::SocketType::Stream && socket.proto == net::SocketProtocol::Tcp;
     let is_udp = socket.ty == net::SocketType::Dgram && socket.proto == net::SocketProtocol::Udp;
     // Allow AF_INET6 UDP connect() in addition to TCP connect().
@@ -2323,8 +2333,18 @@ pub(super) fn sys_connect(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> Sys
                     return Err(SyscallError::ENETUNREACH);
                 }
             }
+            if dest6.sin6_scope_id != 0 {
+                let _ = resolve_ifindex_primary_ip_in_ns(socket.net_ns_id.0, dest6.sin6_scope_id)?;
+            }
             net::socket_table()
-                .connect_udp_v6(&socket, &ctx, cap_id, dst_ip6, dst_port)
+                .connect_udp_v6_scoped(
+                    &socket,
+                    &ctx,
+                    cap_id,
+                    dst_ip6,
+                    dst_port,
+                    dest6.sin6_scope_id,
+                )
                 .map_err(socket_error_to_syscall)?;
             return Ok(0);
         }
@@ -2370,17 +2390,76 @@ pub(super) fn sys_connect(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> Sys
 
     // Source IP: resolve consistently with the IPv4 TX path (loopback -> 127.0.0.1,
     // external -> namespace our_ip) when unbound or bound to INADDR_ANY.
+    if is_tcp && socket.tcp_fastopen_connect() {
+        // Linux TCP_FASTOPEN_CONNECT: authorize `hook_net_connect` under this
+        // connecting process and atomically claim the deferred destination under
+        // the socket operation lock when a TFO cookie is cached.
+        let src_ip = net::select_source_ip(socket.local_ip(), dst_ip, socket.net_ns_id.0);
+        if net::socket_table()
+            .try_defer_fastopen_connect(socket, &ctx, cap_id, src_ip, dst_ip, dst_port)
+            .map_err(socket_error_to_syscall)?
+        {
+            return Ok(0);
+        }
+    }
+    complete_tcp_v4_connect(
+        socket,
+        &ctx,
+        cap_id,
+        dst_ip,
+        dst_port,
+        nonblock,
+        &[],
+        socket.tcp_fastopen_connect(),
+    )
+    .map(|_| 0)
+}
+
+/// Complete a TCPv4 active open (optionally embedding `initial_data` inside the
+/// TFO SYN on a cached cookie hit). Returns the number of `initial_data` bytes
+/// already embedded in the SYN segment (`0` on ordinary connect or cache miss).
+#[allow(clippy::too_many_arguments)]
+fn complete_tcp_v4_connect(
+    socket: &net::SocketArc,
+    ctx: &lsm::ProcessCtx,
+    cap_id: cap::CapId,
+    dst_ip: net::Ipv4Addr,
+    dst_port: u16,
+    nonblock: bool,
+    initial_data: &[u8],
+    use_fastopen: bool,
+) -> SyscallResult {
     let src_ip = net::select_source_ip(socket.local_ip(), dst_ip, socket.net_ns_id.0);
 
-    // Non-blocking connect uses zero timeout to get EINPROGRESS
+    // Phase 1: Build SYN (or TFO SYN+data) segment and install TCB (non-blocking)
+    let (syn_result, tfo_sent) = net::socket_table()
+        .connect_with_fastopen_opts(
+            socket,
+            ctx,
+            cap_id,
+            src_ip,
+            dst_ip,
+            dst_port,
+            initial_data,
+            use_fastopen,
+        )
+        .map_err(socket_error_to_syscall)?;
+
+    finish_tcp_v4_connect_tx_and_wait(socket, nonblock, syn_result, tfo_sent)
+}
+
+/// Transmit an already-built active-open SYN (or TFO SYN+DATA) and wait for
+/// handshake completion. Plain-SYN fallback retransmission on a TFO SYN+DATA
+/// timeout is driven from the TCP timer on the same 4-tuple and ISN (RFC 7413 §4.2.2)
+/// so buffered early data is never duplicated and nonblocking sockets also recover.
+fn finish_tcp_v4_connect_tx_and_wait(
+    socket: &net::SocketArc,
+    nonblock: bool,
+    syn_result: net::TcpConnectResult,
+    tfo_sent: usize,
+) -> SyscallResult {
     // Blocking connect uses a reasonable timeout to avoid indefinite blocks
     const TCP_CONNECT_TIMEOUT_NS: u64 = 5_000_000_000; // 5 seconds (for testing)
-
-    // Phase 1: Build SYN segment and install TCB (always non-blocking first)
-    // We use timeout=Some(0) to just build the segment without waiting
-    let syn_result = net::socket_table()
-        .connect(&socket, &ctx, cap_id, src_ip, dst_ip, dst_port, Some(0))
-        .map_err(socket_error_to_syscall)?;
 
     // REVIEW FIX: the generic transmit path reserves and publishes
     // conntrack together with device queue acceptance. Pre-seeding here would
@@ -2390,16 +2469,24 @@ pub(super) fn sys_connect(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> Sys
     // Abort connection if TX fails to prevent TCB/binding leak
     if let Err(e) = net::transmit_tcp_connect_opts(syn_result, socket.net_ns_id.0, socket.ip_ttl())
     {
-        net::socket_table().abort_tcp_connect(&socket);
+        net::socket_table().abort_tcp_connect(socket);
         return Err(tx_error_to_syscall(e));
     }
 
-    // Non-blocking connect: if loopback already completed the 3-way handshake
-    // synchronously, POSIX permits returning 0 immediately; otherwise return
-    // EINPROGRESS (with any synchronous loopback RST recorded in SO_ERROR).
+    // RFC 7413: for nonblocking calls where TFO SYN+data succeeded on a cookie
+    // cache hit, the initial bytes are already in flight inside the SYN so return
+    // `Ok(tfo_sent)` immediately instead of `EINPROGRESS`. Blocking calls still
+    // wait for handshake completion below so connection refusal/timeout propagates.
+    if tfo_sent > 0 && nonblock {
+        return Ok(tfo_sent);
+    }
+
+    // Non-blocking connect without TFO SYN data: if loopback already completed
+    // the 3-way handshake synchronously, POSIX permits returning 0 immediately;
+    // otherwise return EINPROGRESS.
     if nonblock {
         if matches!(socket.tcp_state(), Some(net::TcpState::Established)) {
-            return Ok(0);
+            return Ok(tfo_sent);
         }
         return Err(SyscallError::EINPROGRESS);
     }
@@ -2412,10 +2499,10 @@ pub(super) fn sys_connect(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> Sys
     loop {
         // Check if connection established or failed
         match socket.tcp_state() {
-            Some(net::TcpState::Established) => return Ok(0),
+            Some(net::TcpState::Established) => return Ok(tfo_sent),
             Some(net::TcpState::Closed) => {
                 // Clean up resources on connection refused
-                net::socket_table().abort_tcp_connect(&socket);
+                net::socket_table().abort_tcp_connect(socket);
                 return Err(SyscallError::ECONNREFUSED);
             }
             None => {
@@ -2431,7 +2518,7 @@ pub(super) fn sys_connect(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> Sys
         if elapsed > timeout_ticks {
             // Clean up TCB, port binding, and 4-tuple on timeout
             // This prevents resource exhaustion from abandoned connection attempts
-            net::socket_table().abort_tcp_connect(&socket);
+            net::socket_table().abort_tcp_connect(socket);
             return Err(SyscallError::ETIMEDOUT);
         }
 
@@ -2442,7 +2529,7 @@ pub(super) fn sys_connect(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> Sys
         // connect attempt and return EINTR so the task unwinds to its safe point.
         if let Some(pid) = current_pid() {
             if super::should_interrupt_blocking_wait(pid) {
-                net::socket_table().abort_tcp_connect(&socket);
+                net::socket_table().abort_tcp_connect(socket);
                 return Err(SyscallError::EINTR);
             }
         }
@@ -3757,7 +3844,15 @@ pub(super) fn sys_sendto_resolved(
             ctx,
         } => (cap_id, entry, socket, nonblock, ctx),
     };
-    if flag_bits & !(MSG_DONTWAIT | MSG_NOSIGNAL) != 0 {
+    // Determine socket type
+    let is_tcp = socket.ty == net::SocketType::Stream && socket.proto == net::SocketProtocol::Tcp;
+    let is_udp = socket.ty == net::SocketType::Dgram && socket.proto == net::SocketProtocol::Udp;
+    let allowed_flags = if is_tcp {
+        MSG_DONTWAIT | MSG_NOSIGNAL | MSG_FASTOPEN
+    } else {
+        MSG_DONTWAIT | MSG_NOSIGNAL
+    };
+    if flag_bits & !allowed_flags != 0 {
         return Err(SyscallError::EINVAL);
     }
 
@@ -3766,15 +3861,15 @@ pub(super) fn sys_sendto_resolved(
         return Err(SyscallError::EACCES);
     }
 
-    // Determine socket type
-    let is_tcp = socket.ty == net::SocketType::Stream && socket.proto == net::SocketProtocol::Tcp;
-    let is_udp = socket.ty == net::SocketType::Dgram && socket.proto == net::SocketProtocol::Udp;
     if !is_tcp && !is_udp {
         return Err(SyscallError::EOPNOTSUPP);
     }
 
     // TCP (or connected AF_INET6 UDP): send() semantics when dest_addr is NULL
     if dest_addr.is_null() {
+        if (flag_bits & MSG_FASTOPEN) != 0 {
+            return Err(SyscallError::EDESTADDRREQ);
+        }
         if is_udp && socket.domain == net::SocketDomain::Inet6 {
             let (Some(rip6), Some(rport)) = (socket.remote_ip6(), socket.remote_port()) else {
                 return Err(SyscallError::EDESTADDRREQ);
@@ -3858,6 +3953,34 @@ pub(super) fn sys_sendto_resolved(
         return send_tcp_payload(&socket, &ctx, cap_id, &data, nonblock, flag_bits);
     }
 
+    // TCP with MSG_FASTOPEN + dest_addr: initiate TFO connect with initial SYN data
+    // on cookie cache hit (RFC 7413), rejecting already-connected/connecting sockets.
+    if is_tcp && (flag_bits & MSG_FASTOPEN) != 0 {
+        let data = if len > 0 {
+            if len > net::TCP_MAX_SEND_SIZE {
+                return Err(SyscallError::EMSGSIZE);
+            }
+            validate_user_ptr(buf, len)?;
+            let mut d = try_admitted_zeroed_buffer(mm::HeapClass::SocketPayload, len)?;
+            copy_from_user(&mut d, buf)?;
+            Some(d)
+        } else {
+            None
+        };
+        let slice: &[u8] = data.as_deref().map_or(&[], |v| v.as_slice());
+        return send_tcp_fastopen_to_addr(
+            &entry,
+            &socket,
+            &ctx,
+            cap_id,
+            dest_addr as *const u8,
+            addrlen,
+            slice,
+            nonblock,
+            flag_bits,
+        );
+    }
+
     // Non-TCP with dest_addr: must be UDP
     if !is_udp {
         return Err(SyscallError::EOPNOTSUPP);
@@ -3898,16 +4021,35 @@ pub(super) fn sys_sendto_resolved(
             copy_from_user(&mut data, buf)?;
             return send_udp_payload(&socket, &ctx, cap_id, v4, dst_port, &data);
         }
+        if dest6.sin6_scope_id != 0 {
+            let _ = resolve_ifindex_primary_ip_in_ns(socket.net_ns_id.0, dest6.sin6_scope_id)?;
+        }
         if len == 0 {
             return net::socket_table()
-                .send_udp_v6_loopback(&socket, &ctx, cap_id, dst_ip6, dst_port, &[])
+                .send_udp_v6_loopback_scoped(
+                    &socket,
+                    &ctx,
+                    cap_id,
+                    dst_ip6,
+                    dst_port,
+                    Some(dest6.sin6_scope_id),
+                    &[],
+                )
                 .map_err(socket_error_to_syscall);
         }
         validate_user_ptr(buf, len)?;
         let mut data = try_admitted_zeroed_buffer(mm::HeapClass::SocketPayload, len)?;
         copy_from_user(&mut data, buf)?;
         return net::socket_table()
-            .send_udp_v6_loopback(&socket, &ctx, cap_id, dst_ip6, dst_port, &data)
+            .send_udp_v6_loopback_scoped(
+                &socket,
+                &ctx,
+                cap_id,
+                dst_ip6,
+                dst_port,
+                Some(dest6.sin6_scope_id),
+                &data,
+            )
             .map_err(socket_error_to_syscall);
     }
 
@@ -3988,6 +4130,31 @@ pub(super) fn send_tcp_payload(
             .tcp_v6_send_loopback(socket, ctx, cap_id, data)
             .map_err(socket_error_to_syscall);
     }
+    // Linux TCP_FASTOPEN_CONNECT: if `connect()` deferred the SYN on a cached TFO
+    // cookie hit, atomically transition the reservation into an active open under
+    // one socket-operation guard (preserving it on preparation failure).
+    if let Some((_tfo_dst_ip, _tfo_dst_port, syn_result, tfo_sent)) = net::socket_table()
+        .connect_from_deferred_fastopen(
+            socket,
+            ctx,
+            cap_id,
+            |dst_ip| net::select_source_ip(socket.local_ip(), dst_ip, socket.net_ns_id.0),
+            data,
+        )
+        .map_err(socket_error_to_syscall)?
+    {
+        let eff_nonblock = nonblock || (flags & MSG_DONTWAIT) != 0;
+        let tfo_sent =
+            finish_tcp_v4_connect_tx_and_wait(socket, eff_nonblock, syn_result, tfo_sent)?;
+        if tfo_sent >= data.len() || (tfo_sent > 0 && eff_nonblock) {
+            return Ok(tfo_sent);
+        }
+        return match send_tcp_payload(socket, ctx, cap_id, &data[tfo_sent..], eff_nonblock, flags) {
+            Ok(rem) => Ok(tfo_sent + rem),
+            Err(_) if tfo_sent > 0 => Ok(tfo_sent),
+            Err(e) => Err(e),
+        };
+    }
     let remote_ip = socket
         .remote_ip()
         .map(net::Ipv4Addr)
@@ -4043,15 +4210,14 @@ pub(super) fn send_tcp_payload(
                 // Ignore transmit failures — data is already committed
                 // to the TCP send buffer with snd_nxt advanced. The retransmission
                 // timer will re-send on failure.
-                for segment in segments {
-                    let _ = net::transmit_tcp_segment_opts(
-                        local_ip,
-                        remote_ip,
-                        &segment,
-                        socket.net_ns_id.0,
-                        ttl,
-                    );
-                }
+                let _ = net::transmit_tcp_batch_opts(
+                    local_ip,
+                    remote_ip,
+                    &segments,
+                    net::TCP_ETHERNET_MSS,
+                    socket.net_ns_id.0,
+                    ttl,
+                );
                 return Ok(bytes_sent);
             }
             Err(net::SocketError::WouldBlock) => {
@@ -4363,7 +4529,7 @@ pub(super) fn sys_recvfrom_resolved(
                     let src6 = pkt
                         .src_ip6
                         .unwrap_or_else(|| net::Ipv6Addr::from_ipv4_mapped(pkt.src_ip).0);
-                    let sockaddr6 = SockAddrIn6::from_addr(src6, pkt.src_port, 0);
+                    let sockaddr6 = SockAddrIn6::from_addr(src6, pkt.src_port, pkt.src_scope_id);
                     write_sockaddr_in6(&sockaddr6, src_addr as *mut u8, addrlen)?;
                 } else {
                     let sockaddr = SockAddrIn::from_addr(pkt.src_ip.0, pkt.src_port);
@@ -4542,7 +4708,8 @@ pub(super) fn recv_socket_into_iovecs(
                         let src6 = pkt
                             .src_ip6
                             .unwrap_or_else(|| net::Ipv6Addr::from_ipv4_mapped(pkt.src_ip).0);
-                        let sockaddr6 = SockAddrIn6::from_addr(src6, pkt.src_port, 0);
+                        let sockaddr6 =
+                            SockAddrIn6::from_addr(src6, pkt.src_port, pkt.src_scope_id);
                         let addr_bytes = encode_sockaddr_in6_bytes(&sockaddr6);
                         let write_len = core::cmp::min(name_cap as usize, addr_bytes.len());
                         if write_len > 0 {
@@ -4643,6 +4810,103 @@ pub(super) fn write_msghdr_out_fields(
     Ok(())
 }
 
+/// Shared `MSG_FASTOPEN` implicit-connect send helper for `sendto(2)` and `sendmsg(2)`.
+#[allow(clippy::too_many_arguments)]
+fn send_tcp_fastopen_to_addr(
+    entry: &cap::CapEntry,
+    socket: &net::SocketArc,
+    ctx: &lsm::ProcessCtx,
+    cap_id: cap::CapId,
+    dest_addr: *const u8,
+    addrlen: u32,
+    slice: &[u8],
+    nonblock: bool,
+    flag_bits: u32,
+) -> SyscallResult {
+    if !entry.rights.allows(cap::CapRights::CONNECT) {
+        return Err(SyscallError::EACCES);
+    }
+    if socket.local_port().is_none() && !entry.rights.allows(cap::CapRights::BIND) {
+        return Err(SyscallError::EACCES);
+    }
+    match socket.tcp_state() {
+        Some(net::TcpState::SynSent | net::TcpState::SynReceived) => {
+            return Err(SyscallError::EALREADY);
+        }
+        Some(_) => return Err(SyscallError::EISCONN),
+        None if socket.has_deferred_tfo_connect() => return Err(SyscallError::EISCONN),
+        None => {}
+    }
+    let (dst_ip, dst_port) = if socket.domain == net::SocketDomain::Inet6 {
+        let dest6 = read_sockaddr_in6(dest_addr, addrlen)?;
+        if dest6.sin6_family != AF_INET6 as u16 {
+            return Err(SyscallError::EAFNOSUPPORT);
+        }
+        let port = dest6.port();
+        if port == 0 {
+            return Err(SyscallError::EINVAL);
+        }
+        let dst_ip6 = net::Ipv6Addr(dest6.sin6_addr);
+        if let Some(v4) = dst_ip6.to_ipv4_mapped() {
+            if socket.ipv6_v6only() {
+                return Err(SyscallError::ENETUNREACH);
+            }
+            (v4, port)
+        } else {
+            return Err(SyscallError::ENETUNREACH);
+        }
+    } else {
+        let dest = read_sockaddr_in(dest_addr as *const SockAddrIn, addrlen)?;
+        if dest.sin_family != AF_INET as u16 {
+            return Err(SyscallError::EAFNOSUPPORT);
+        }
+        let port = dest.port();
+        if port == 0 {
+            return Err(SyscallError::EINVAL);
+        }
+        (net::Ipv4Addr(dest.ip_bytes()), port)
+    };
+    super::uring_security::landlock_check_tcp(dst_port, 2)?;
+    if let Some(hooks) = net::bpf_net_hooks() {
+        if hooks.has_active_cgroup_inet() {
+            let family = if socket.domain == net::SocketDomain::Inet6 {
+                10
+            } else {
+                2
+            };
+            if !hooks.run_cgroup_inet_egress(socket.cgroup_id, slice, family, 6) {
+                return Err(SyscallError::EPERM);
+            }
+        }
+    }
+    let eff_nonblock = nonblock || (flag_bits & MSG_DONTWAIT) != 0;
+    let tfo_sent = complete_tcp_v4_connect(
+        socket,
+        ctx,
+        cap_id,
+        dst_ip,
+        dst_port,
+        eff_nonblock,
+        slice,
+        true,
+    )?;
+    if tfo_sent >= slice.len() || (tfo_sent > 0 && eff_nonblock) {
+        return Ok(tfo_sent);
+    }
+    match send_tcp_payload(
+        socket,
+        ctx,
+        cap_id,
+        &slice[tfo_sent..],
+        eff_nonblock,
+        flag_bits & !MSG_FASTOPEN,
+    ) {
+        Ok(rem) => Ok(tfo_sent + rem),
+        Err(_) if tfo_sent > 0 => Ok(tfo_sent),
+        Err(e) => Err(e),
+    }
+}
+
 /// sys_sendmsg - Send message on a socket using scatter-gather `msghdr` (syscall 46).
 ///
 /// Supports `msg_iov` gather for both TCP and UDP. Returns `EOPNOTSUPP` when
@@ -4658,7 +4922,7 @@ pub(super) fn sys_sendmsg(fd: i32, msg: *const MsgHdr, flags: i32) -> SyscallRes
     if let Some((cap_id, packet_id, _nonblock)) = try_packet_handle_from_fd(fd)? {
         return sys_packet_sendmsg(cap_id, packet_id, msg, flag_bits);
     }
-    if flag_bits & !(MSG_DONTWAIT | MSG_NOSIGNAL) != 0 {
+    if flag_bits & !(MSG_DONTWAIT | MSG_NOSIGNAL | MSG_FASTOPEN) != 0 {
         return Err(SyscallError::EINVAL);
     }
 
@@ -4674,6 +4938,9 @@ pub(super) fn sys_sendmsg(fd: i32, msg: *const MsgHdr, flags: i32) -> SyscallRes
     if !is_tcp && !is_udp {
         return Err(SyscallError::EOPNOTSUPP);
     }
+    if (flag_bits & MSG_FASTOPEN) != 0 && !is_tcp {
+        return Err(SyscallError::EINVAL);
+    }
 
     let hdr = read_msghdr_from_user(msg)?;
 
@@ -4688,6 +4955,9 @@ pub(super) fn sys_sendmsg(fd: i32, msg: *const MsgHdr, flags: i32) -> SyscallRes
     let has_name = !hdr.msg_name.is_null() && hdr.msg_namelen != 0;
     if !has_name {
         if !is_tcp {
+            return Err(SyscallError::EDESTADDRREQ);
+        }
+        if (flag_bits & MSG_FASTOPEN) != 0 {
             return Err(SyscallError::EDESTADDRREQ);
         }
         let data = gather_iovecs_from_user(
@@ -4710,6 +4980,26 @@ pub(super) fn sys_sendmsg(fd: i32, msg: *const MsgHdr, flags: i32) -> SyscallRes
             return Ok(0);
         }
         return send_tcp_payload(&socket, &ctx, cap_id, &data, nonblock, flag_bits);
+    }
+
+    if is_tcp && (flag_bits & MSG_FASTOPEN) != 0 {
+        let data = gather_iovecs_from_user(
+            &iov_array,
+            mm::HeapClass::SocketPayload,
+            net::tcp::TCP_MAX_SEND_SIZE,
+            SyscallError::EMSGSIZE,
+        )?;
+        return send_tcp_fastopen_to_addr(
+            &entry,
+            &socket,
+            &ctx,
+            cap_id,
+            hdr.msg_name as *const u8,
+            hdr.msg_namelen,
+            &data,
+            nonblock,
+            flag_bits,
+        );
     }
 
     if !is_udp {
@@ -4742,8 +5032,19 @@ pub(super) fn sys_sendmsg(fd: i32, msg: *const MsgHdr, flags: i32) -> SyscallRes
             }
             return send_udp_payload(&socket, &ctx, cap_id, v4, dst_port, &data);
         }
+        if dest6.sin6_scope_id != 0 {
+            let _ = resolve_ifindex_primary_ip_in_ns(socket.net_ns_id.0, dest6.sin6_scope_id)?;
+        }
         return net::socket_table()
-            .send_udp_v6_loopback(&socket, &ctx, cap_id, dst_ip6, dst_port, &data)
+            .send_udp_v6_loopback_scoped(
+                &socket,
+                &ctx,
+                cap_id,
+                dst_ip6,
+                dst_port,
+                Some(dest6.sin6_scope_id),
+                &data,
+            )
             .map_err(socket_error_to_syscall);
     }
 
@@ -5956,11 +6257,10 @@ pub(super) fn sys_getpeername(
     }
 
     if socket.domain == net::SocketDomain::Inet6 {
-        let (rip6, rport) = match (socket.remote_ip6(), socket.remote_port()) {
-            (Some(ip6), Some(port)) if port != 0 => (ip6, port),
-            _ => return Err(SyscallError::ENOTCONN),
-        };
-        let out = SockAddrIn6::from_addr(rip6, rport, 0);
+        let (rip6, rport, rscope) = socket
+            .remote_v6_with_scope()
+            .ok_or(SyscallError::ENOTCONN)?;
+        let out = SockAddrIn6::from_addr(rip6, rport, rscope);
         write_sockaddr_in6(&out, addr as *mut u8, addrlen)?;
         return Ok(0);
     }
@@ -6151,6 +6451,25 @@ pub(super) fn sys_setsockopt(
             let name = core::str::from_utf8(&raw[..nul_pos]).map_err(|_| SyscallError::ENOENT)?;
             let algo = net::TcpCongestionAlgorithm::from_name(name).ok_or(SyscallError::ENOENT)?;
             socket.set_tcp_congestion(algo);
+            Ok(0)
+        }
+        (IPPROTO_TCP, TCP_FASTOPEN) => {
+            if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            let val = read_i32_opt()?;
+            if val < 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            socket.set_tcp_fastopen_qlen(val as u32);
+            Ok(0)
+        }
+        (IPPROTO_TCP, TCP_FASTOPEN_CONNECT) => {
+            if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            let val = read_i32_opt()?;
+            socket.set_tcp_fastopen_connect(val != 0);
             Ok(0)
         }
         (IPPROTO_IP, IP_TTL) => {
@@ -6351,6 +6670,90 @@ pub(super) fn sys_setsockopt(
             let _val = read_i32_opt()?;
             Ok(0)
         }
+        (IPPROTO_IPV6, IPV6_MULTICAST_IF) => {
+            if socket.domain != net::SocketDomain::Inet6 {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            let val = read_i32_opt()?;
+            if val < 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            if val > 0 {
+                let _ = resolve_ifindex_primary_ip_in_ns(socket.net_ns_id.0, val as u32)?;
+            }
+            socket.set_ipv6_multicast_if(val as u32);
+            Ok(0)
+        }
+        (IPPROTO_IPV6, IPV6_MULTICAST_HOPS) => {
+            if socket.domain != net::SocketDomain::Inet6 {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            let val = read_i32_opt()?;
+            if val == -1 {
+                socket.set_ipv6_multicast_hops(net::DEFAULT_IPV6_MULTICAST_HOPS);
+            } else if (0..=255).contains(&val) {
+                socket.set_ipv6_multicast_hops(val as u8);
+            } else {
+                return Err(SyscallError::EINVAL);
+            }
+            Ok(0)
+        }
+        (IPPROTO_IPV6, IPV6_MULTICAST_LOOP) => {
+            if socket.domain != net::SocketDomain::Inet6 {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            let val = read_i32_opt()?;
+            socket.set_ipv6_multicast_loop(val != 0);
+            Ok(0)
+        }
+        (IPPROTO_IPV6, IPV6_ADD_MEMBERSHIP | IPV6_DROP_MEMBERSHIP) => {
+            if socket.domain != net::SocketDomain::Inet6 {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            // struct ipv6_mreq { struct in6_addr ipv6mr_multiaddr (16); unsigned int ipv6mr_interface (4); }
+            if optlen < 20 {
+                return Err(SyscallError::EINVAL);
+            }
+            validate_user_ptr(optval, 20)?;
+            let mut raw = [0u8; 20];
+            copy_from_user(&mut raw, optval)?;
+            let mut g_bytes = [0u8; 16];
+            g_bytes.copy_from_slice(&raw[0..16]);
+            let group = net::Ipv6Addr(g_bytes);
+            let raw_ifindex = u32::from_ne_bytes([raw[16], raw[17], raw[18], raw[19]]);
+            let ns_id = socket.net_ns_id.0;
+            let ifindex = if raw_ifindex > 0 {
+                let _ = resolve_ifindex_primary_ip_in_ns(ns_id, raw_ifindex)?;
+                raw_ifindex
+            } else {
+                0
+            };
+            if optname == IPV6_ADD_MEMBERSHIP {
+                let (first_join, eff_if) = socket
+                    .join_ipv6_multicast_group(group, ifindex)
+                    .map_err(|e| match e {
+                        net::SocketError::InvalidState => SyscallError::EINVAL,
+                        net::SocketError::PortInUse => SyscallError::EADDRINUSE,
+                        net::SocketError::NoMemory => SyscallError::ENOBUFS,
+                        other => socket_error_to_syscall(other),
+                    })?;
+                if first_join {
+                    net::transmit_mld_report(ns_id, eff_if, group, false);
+                }
+            } else {
+                let (last_leave, eff_if) = socket
+                    .leave_ipv6_multicast_group(group, ifindex)
+                    .map_err(|e| match e {
+                        net::SocketError::InvalidState => SyscallError::EINVAL,
+                        net::SocketError::NotFound => SyscallError::EADDRNOTAVAIL,
+                        other => socket_error_to_syscall(other),
+                    })?;
+                if last_leave {
+                    net::transmit_mld_report(ns_id, eff_if, group, true);
+                }
+            }
+            Ok(0)
+        }
         _ => Err(SyscallError::ENOPROTOOPT),
     }
 }
@@ -6448,6 +6851,18 @@ pub(super) fn sys_getsockopt(
             buf[n] = 0;
             write_bytes(&buf[..=n])
         }
+        (IPPROTO_TCP, TCP_FASTOPEN) => {
+            if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            write_i32(socket.tcp_fastopen_qlen() as i32)
+        }
+        (IPPROTO_TCP, TCP_FASTOPEN_CONNECT) => {
+            if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            write_i32(i32::from(socket.tcp_fastopen_connect()))
+        }
         (IPPROTO_IP, IP_TTL) => write_i32(socket.ip_ttl() as i32),
         (IPPROTO_IP, IP_MULTICAST_IF) => write_bytes(&socket.multicast_if().0),
         (IPPROTO_IP, IP_MULTICAST_TTL) => write_i32(socket.multicast_ttl() as i32),
@@ -6475,6 +6890,24 @@ pub(super) fn sys_getsockopt(
                 return Err(SyscallError::ENOPROTOOPT);
             }
             write_i32(0)
+        }
+        (IPPROTO_IPV6, IPV6_MULTICAST_IF) => {
+            if socket.domain != net::SocketDomain::Inet6 {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            write_i32(socket.ipv6_multicast_if() as i32)
+        }
+        (IPPROTO_IPV6, IPV6_MULTICAST_HOPS) => {
+            if socket.domain != net::SocketDomain::Inet6 {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            write_i32(socket.ipv6_multicast_hops() as i32)
+        }
+        (IPPROTO_IPV6, IPV6_MULTICAST_LOOP) => {
+            if socket.domain != net::SocketDomain::Inet6 {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            write_i32(i32::from(socket.ipv6_multicast_loop()))
         }
         _ => Err(SyscallError::ENOPROTOOPT),
     }

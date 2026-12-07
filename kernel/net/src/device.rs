@@ -41,8 +41,12 @@ pub struct DeviceCaps {
     pub tx_checksum: bool,
     /// Hardware checksum verification on receive.
     pub rx_checksum: bool,
-    /// TCP Segmentation Offload (TSO) - large send offload.
+    /// TCP Segmentation Offload (TSO) - large send offload (IPv4 or IPv6).
     pub tso: bool,
+    /// Hardware IPv4 TCP Segmentation Offload (`VIRTIO_NET_F_HOST_TSO4`).
+    pub tso4: bool,
+    /// Hardware IPv6 TCP Segmentation Offload (`VIRTIO_NET_F_HOST_TSO6`).
+    pub tso6: bool,
     /// UDP Fragmentation Offload (UFO).
     pub ufo: bool,
     /// Generic Segmentation Offload (GSO).
@@ -66,6 +70,8 @@ impl DeviceCaps {
             tx_checksum: false,
             rx_checksum: false,
             tso: false,
+            tso4: false,
+            tso6: false,
             ufo: false,
             gso: false,
             rss: false,

@@ -18,6 +18,7 @@ pub const IPV6_HEADER_LEN: usize = 40;
 pub const DEFAULT_IPV6_HOP_LIMIT: u8 = 64;
 
 /// IPv6 Next Header values.
+pub const IPV6_NEXT_HOP_BY_HOP: u8 = 0;
 pub const IPV6_NEXT_TCP: u8 = 6;
 pub const IPV6_NEXT_UDP: u8 = 17;
 pub const IPV6_NEXT_ICMPV6: u8 = 58;
@@ -187,6 +188,12 @@ impl Ipv6Addr {
     }
 }
 
+/// ICMPv6 Type: Parameter Problem (RFC 4443 §3.4).
+pub const ICMPV6_TYPE_PARAM_PROBLEM: u8 = 4;
+
+/// ICMPv6 Parameter Problem Code 2: Unrecognized IPv6 option encountered.
+pub const ICMPV6_PARAM_UNRECOGNIZED_OPTION: u8 = 2;
+
 /// Errors encountered while parsing an IPv6 packet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ipv6Error {
@@ -196,6 +203,14 @@ pub enum Ipv6Error {
     MulticastSource,
     InvalidChecksum,
     UnsupportedMessage,
+    /// RFC 8200 §4.2 option action `01`: discard silently.
+    UnrecognizedOptionDiscard,
+    /// RFC 8200 §4.2 option actions `10` / `11`: discard and optionally send
+    /// ICMPv6 Parameter Problem Code 2 pointing at `offset` in the IPv6 packet.
+    UnrecognizedOptionParamProblem {
+        offset: u32,
+        send_on_multicast: bool,
+    },
 }
 
 /// Parsed 40-byte IPv6 header (RFC 8200 §3).
@@ -257,6 +272,90 @@ pub fn parse_ipv6(data: &[u8]) -> Result<(Ipv6Header, &[u8]), Ipv6Error> {
         dst,
     };
     Ok((hdr, &data[IPV6_HEADER_LEN..total_len]))
+}
+
+/// Unwrap an IPv6 Hop-by-Hop Options extension header (`next_header == 0`,
+/// RFC 8200 §4.3) immediately following the 40-byte base IPv6 header (used by
+/// MLDv1/v2 Router Alert frames). Returns `(upper_next_header, upper_payload, has_mld_router_alert)`.
+pub fn strip_hop_by_hop_header_with_ra(
+    next_header: u8,
+    payload: &[u8],
+) -> Result<(u8, &[u8], bool), Ipv6Error> {
+    if next_header != IPV6_NEXT_HOP_BY_HOP {
+        return Ok((next_header, payload, false));
+    }
+    if payload.len() < 8 {
+        return Err(Ipv6Error::Truncated);
+    }
+    let upper_next = payload[0];
+    let ext_len = (usize::from(payload[1]) + 1) * 8;
+    if ext_len > payload.len() {
+        return Err(Ipv6Error::InvalidPayloadLength);
+    }
+    // Parse RFC 8200 §4.2 TLV options to verify RFC 2711 Router Alert (type 5, len 2, val 0 = MLD).
+    let opts = &payload[2..ext_len];
+    let mut i = 0usize;
+    let mut has_mld_ra = false;
+    while i < opts.len() {
+        let opt_type = opts[i];
+        if opt_type == 0 {
+            // Pad1
+            i += 1;
+            continue;
+        }
+        if i + 2 > opts.len() {
+            return Err(Ipv6Error::Truncated);
+        }
+        let opt_len = usize::from(opts[i + 1]);
+        let opt_end = i + 2 + opt_len;
+        if opt_end > opts.len() {
+            return Err(Ipv6Error::InvalidPayloadLength);
+        }
+        if opt_type == 0x01 {
+            // PadN (RFC 8200 §4.2): skip padding option.
+        } else if opt_type == 0x05 {
+            // RFC 2711 Router Alert option (must carry 2-byte value).
+            if opt_len == 2 && opts[i + 2] == 0x00 && opts[i + 3] == 0x00 {
+                has_mld_ra = true;
+            }
+        } else {
+            // RFC 8200 §4.2: unrecognized option action is encoded in the two
+            // highest-order bits of the Option Type.
+            let offset = (IPV6_HEADER_LEN + 2 + i) as u32;
+            match opt_type >> 6 {
+                0b00 => {
+                    // 00: skip over this option and continue processing.
+                }
+                0b01 => {
+                    // 01: discard the packet.
+                    return Err(Ipv6Error::UnrecognizedOptionDiscard);
+                }
+                0b10 => {
+                    // 10: discard and send ICMPv6 Parameter Problem Code 2 even for multicast.
+                    return Err(Ipv6Error::UnrecognizedOptionParamProblem {
+                        offset,
+                        send_on_multicast: true,
+                    });
+                }
+                _ => {
+                    // 11: discard and send ICMPv6 Parameter Problem Code 2 unless multicast.
+                    return Err(Ipv6Error::UnrecognizedOptionParamProblem {
+                        offset,
+                        send_on_multicast: false,
+                    });
+                }
+            }
+        }
+        i = opt_end;
+    }
+    Ok((upper_next, &payload[ext_len..], has_mld_ra))
+}
+
+/// Unwrap an IPv6 Hop-by-Hop Options extension header (`next_header == 0`,
+/// RFC 8200 §4.3) immediately following the 40-byte base IPv6 header.
+pub fn strip_hop_by_hop_header(next_header: u8, payload: &[u8]) -> Result<(u8, &[u8]), Ipv6Error> {
+    let (upper_next, upper_payload, _) = strip_hop_by_hop_header_with_ra(next_header, payload)?;
+    Ok((upper_next, upper_payload))
 }
 
 /// Serialize a 40-byte IPv6 header.
@@ -351,6 +450,32 @@ pub fn parse_icmpv6(
         checksum: u16::from_be_bytes([payload[2], payload[3]]),
     };
     Ok((hdr, &payload[4..]))
+}
+
+/// Build an ICMPv6 Parameter Problem (Type 4, Code 2) error message (RFC 4443 §3.4)
+/// into an aggregate-admitted `WirePacket` (`HeapClass::SocketPayload`), carrying
+/// as much of the invoking IPv6 packet as fits within the 1280-byte IPv6 minimum
+/// MTU (RFC 4443 §2.4).
+pub fn build_icmpv6_param_problem(
+    src: Ipv6Addr,
+    dst: Ipv6Addr,
+    code: u8,
+    pointer: u32,
+    invoking_packet: &[u8],
+) -> Result<crate::admitted::WirePacket, Ipv6Error> {
+    // Max ICMPv6 body = 1280 (min IPv6 MTU) - 40 (IPv6 hdr) - 8 (ICMPv6 Param Problem hdr) = 1232.
+    let copy_len = invoking_packet.len().min(1232);
+    let total_len = 8 + copy_len;
+    let mut pkt = crate::admitted::WirePacket::try_zeroed(total_len)
+        .map_err(|_| Ipv6Error::InvalidPayloadLength)?;
+    let out = pkt.as_mut_slice();
+    out[0] = ICMPV6_TYPE_PARAM_PROBLEM;
+    out[1] = code;
+    out[4..8].copy_from_slice(&pointer.to_be_bytes());
+    out[8..8 + copy_len].copy_from_slice(&invoking_packet[..copy_len]);
+    let csum = compute_ipv6_upper_checksum(src, dst, IPV6_NEXT_ICMPV6, out);
+    out[2..4].copy_from_slice(&csum.to_be_bytes());
+    Ok(pkt)
 }
 
 /// Build an ICMPv6 Echo Reply payload (RFC 4443 §4.2) for an incoming Echo Request.

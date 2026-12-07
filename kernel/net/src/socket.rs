@@ -626,6 +626,17 @@ pub fn netns_eth0_is_up(ns_id: u64) -> bool {
     }
 }
 
+/// Resolve the default IPv6 multicast interface index for `net_ns_id` when
+/// the application passes `ifindex == 0` (`eth0` if up, otherwise `lo`).
+#[inline]
+pub fn resolve_default_ipv6_mcast_if(net_ns_id: u64) -> u32 {
+    if netns_eth0_is_up(net_ns_id) {
+        crate::route::IFINDEX_ETH0
+    } else {
+        crate::route::IFINDEX_LO
+    }
+}
+
 /// Resolve namespace `ns_id`'s ARP cache through the
 /// registered hook (used by stack.rs for RX ARP processing and TX MAC
 /// resolution).
@@ -1494,6 +1505,8 @@ pub struct PendingDatagram {
     pub src_ip: Ipv4Addr,
     /// Source IPv6 address for `AF_INET6` datagrams (`None` for IPv4-originated datagrams)
     pub src_ip6: Option<[u8; 16]>,
+    /// Ingress interface index (`sin6_scope_id`) for scoped IPv6 source addresses (0 otherwise)
+    pub src_scope_id: u32,
     /// Source port
     pub src_port: u16,
     /// Datagram payload (UDP data only, no headers)
@@ -1514,6 +1527,21 @@ impl PendingDatagram {
 // TCP Socket State
 // ============================================================================
 
+/// Passive RFC 7413 TFO handshake state transferred from the listener's `syn_queue`
+/// to an early-accepted child so the child keeps its cached SYN-ACK (for SYN
+/// retransmissions), original SYN deadline, and listener/namespace half-open charges
+/// until the final 3WHS ACK completes or the child aborts/expires.
+struct DetachedTfoSyn {
+    /// Cached SYN-ACK segment for retransmission if a peer retransmits SYN.
+    syn_ack: WirePacket,
+    /// Immutable timestamp when the initial SYN-ACK was sent (RFC 7413 handshake deadline).
+    syn_sent_at: u64,
+    /// Shared listener `tfo_pending` counter decremented once on completion or teardown.
+    listener_tfo_pending: Arc<AtomicU32, SocketArcAllocator>,
+    /// Namespace charged for global + per-ns half-open SYN accounting.
+    ns_id: NamespaceId,
+}
+
 /// TCP socket-specific state for stream sockets.
 ///
 /// This structure holds the TCP control block and dedicated wait queues for
@@ -1528,6 +1556,15 @@ struct TcpSocketState {
     /// Owning listener ID for passive-open IPv6 child sockets so `SO_REUSEPORT`
     /// sibling open/close mid-handshake does not misroute completion.
     owning_listener_id: Option<u64>,
+    /// Transferred passive TFO handshake state after early `accept()`.
+    detached_tfo_syn: Option<DetachedTfoSyn>,
+    /// Staged RFC 7413 §4.2.2 SYN-ACK response payload plus its live reserved per-ns
+    /// recv quota charge, transferred into `control.ns_charged_recv_bytes` on commit
+    /// or released on replacement/teardown.
+    pending_synack_payload: Option<(AdmittedVec<u8>, usize)>,
+    /// Pre-segmented MSS-sized replacement segments for an oversized TFO SYN payload
+    /// that was not fully acknowledged by SYN-ACK (RFC 7413 §4.2.2).
+    pending_tfo_segments: Option<AdmittedVec<crate::tcp::TcpSegment>>,
 }
 
 struct PreparedTcpWaiters {
@@ -1557,6 +1594,9 @@ impl TcpSocketState {
             state_waiters: waiters.state_waiters,
             data_waiters: waiters.data_waiters,
             owning_listener_id: None,
+            detached_tfo_syn: None,
+            pending_synack_payload: None,
+            pending_tfo_segments: None,
         }
     }
 }
@@ -1582,6 +1622,8 @@ struct PendingSyn {
     syn_ack: WirePacket,
     /// Timestamp when SYN-ACK was sent (for SYN timeout)
     syn_sent_at: u64,
+    /// True if this half-open child consumed a listener `TCP_FASTOPEN` pending slot.
+    tfo_pending: bool,
 }
 
 /// Passive-open bookkeeping for a listening TCP socket.
@@ -1596,6 +1638,10 @@ struct TcpListenState {
     syn_backlog: usize,
     /// Maximum pending accept connections (accept queue size)
     accept_backlog: usize,
+    /// Active pending TCP Fast Open (RFC 7413) children awaiting final ACK (shared
+    /// with early-accepted detached children so `TCP_FASTOPEN` qlen remains enforced
+    /// until each handshake completes or aborts).
+    tfo_pending: Arc<AtomicU32, SocketArcAllocator>,
     /// Half-open connections indexed by 4-tuple
     syn_queue: AdmittedMap<TcpLookupKey, PendingSyn>,
     /// Fully established connections awaiting accept()
@@ -1612,6 +1658,7 @@ impl TcpListenState {
         Ok(TcpListenState {
             syn_backlog: TCP_MAX_SYN_BACKLOG.min(effective),
             accept_backlog: effective,
+            tfo_pending: try_new_socket_arc(AtomicU32::new(0))?,
             syn_queue: AdmittedMap::new(HeapClass::SocketObject),
             accept_queue: AdmittedVec::new(HeapClass::SocketObject),
             accept_waiters: WaitQueue::try_new_arc()?,
@@ -1670,6 +1717,7 @@ impl TcpListenState {
     /// Publish a half-open child after `try_reserve_syn_slot` succeeded.
     fn publish_syn_reserved(&mut self, entry: PendingSyn, table: &SocketTable) -> bool {
         let entry_ns = entry.key.0;
+        let is_tfo = entry.tfo_pending;
         if self
             .syn_queue
             .insert_unique_reserved(entry.key, entry)
@@ -1677,6 +1725,9 @@ impl TcpListenState {
         {
             self.cancel_syn_slot(entry_ns, table);
             return false;
+        }
+        if is_tfo {
+            self.tfo_pending.fetch_add(1, Ordering::AcqRel);
         }
         true
     }
@@ -1690,6 +1741,17 @@ impl TcpListenState {
         self.publish_syn_reserved(entry, table)
     }
 
+    /// Remove a pending TFO SYN entry from `syn_queue` when transferring ownership to
+    /// an early-accepted child, WITHOUT releasing `tfo_pending` or global/per-ns
+    /// half-open charges (the child owns them until final ACK or teardown).
+    fn detach_syn_for_tfo(
+        &mut self,
+        key: &TcpLookupKey,
+    ) -> Option<(PendingSyn, Arc<AtomicU32, SocketArcAllocator>)> {
+        let removed = self.syn_queue.remove(key)?;
+        Some((removed, self.tfo_pending.clone()))
+    }
+
     /// Remove and return a half-open connection by key.
     ///
     /// `table` is threaded in so the per-namespace half-open uncharge stays
@@ -1698,7 +1760,14 @@ impl TcpListenState {
         let result = self.syn_queue.remove(key);
 
         // Decrement global half-open counter when removing
-        if result.is_some() {
+        if let Some(ref removed) = result {
+            if removed.tfo_pending {
+                let _ = self
+                    .tfo_pending
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                        Some(v.saturating_sub(1))
+                    });
+            }
             dec_half_open();
             // Uncharge the per-namespace half-open slot in the same funnel.
             table.dec_ns_syn(key.0);
@@ -1801,6 +1870,34 @@ pub(crate) struct TcpReplyBinding {
     socket_id: u64,
     socket_generation: u64,
     operation_token: u64,
+    is_tfo_fallback: bool,
+}
+
+impl Drop for TcpReplyBinding {
+    fn drop(&mut self) {
+        if self.is_tfo_fallback {
+            let mut guard = self.sock.tcp.lock();
+            if let Some(ts) = guard.as_mut() {
+                if ts.control.pending_reply_token == Some(self.operation_token) {
+                    ts.control.pending_reply_token = None;
+                }
+                ts.control.tfo_syn_fallback_in_flight = false;
+            }
+        }
+    }
+}
+
+impl TcpReplyBinding {
+    /// Returns `true` iff this binding represents an initial active-open SYN
+    /// (socket still in `Closed` with `active_open_pending == true`), where
+    /// ARP parking publishes `SynSent` immediately.
+    pub(crate) fn is_active_open_initial(&self) -> bool {
+        self.sock
+            .tcp
+            .lock()
+            .as_ref()
+            .is_some_and(|ts| ts.control.active_open_pending)
+    }
 }
 
 impl core::fmt::Debug for TcpReplyBinding {
@@ -1873,6 +1970,7 @@ struct DataRetransmitWork {
     net_ns_id: u64,
     seq: u32,
     ack_generation: u64,
+    is_zero_window_probe: bool,
 }
 
 struct FinRetransmitWork {
@@ -1909,6 +2007,8 @@ struct SocketMeta {
     local_ip6: Option<[u8; 16]>,
     /// Remote IPv6 address (for `SocketDomain::Inet6`)
     remote_ip6: Option<[u8; 16]>,
+    /// Remote IPv6 `sin6_scope_id` (interface index for link-local connected peers)
+    remote_scope_id: u32,
     /// True when a dual-stack `AF_INET6` socket also registered in IPv4 binding table
     ipv6_bound_v4: bool,
 }
@@ -2043,6 +2143,13 @@ pub struct SocketState {
     opt_ipv6_tclass: AtomicU8,
     /// IPPROTO_TCP / TCP_CONGESTION algorithm selector
     opt_tcp_cc: AtomicU8,
+    /// IPPROTO_TCP / TCP_FASTOPEN server pending-TFO queue limit (0 = disabled)
+    opt_tcp_fastopen_qlen: AtomicU32,
+    /// IPPROTO_TCP / TCP_FASTOPEN_CONNECT client TFO toggle
+    opt_tcp_fastopen_connect: AtomicBool,
+    /// Deferred `TCP_FASTOPEN_CONNECT` destination `(dst_ip, dst_port)` awaiting the first write
+    /// when a valid client TFO cookie is already cached (Linux `TCP_FASTOPEN_CONNECT` semantics).
+    deferred_tfo_connect: Mutex<Option<(Ipv4Addr, u16)>>,
     /// IPPROTO_IP / IP_MULTICAST_TTL (default 1 per RFC 1112)
     opt_multicast_ttl: AtomicU8,
     /// IPPROTO_IP / IP_MULTICAST_LOOP (default true per Linux)
@@ -2052,6 +2159,15 @@ pub struct SocketState {
     /// Joined IPv4 multicast groups `(group, ifindex)` owned by this socket.
     /// Allocates 0 heap bytes unless `IP_ADD_MEMBERSHIP` is invoked.
     multicast_groups: Mutex<AdmittedVec<(Ipv4Addr, u32)>>,
+    /// IPPROTO_IPV6 / IPV6_MULTICAST_HOPS (default 1 per RFC 3493)
+    opt_ipv6_multicast_hops: AtomicU8,
+    /// IPPROTO_IPV6 / IPV6_MULTICAST_LOOP (default true per Linux)
+    opt_ipv6_multicast_loop: AtomicBool,
+    /// IPPROTO_IPV6 / IPV6_MULTICAST_IF (interface index, 0 = default)
+    opt_ipv6_multicast_if: AtomicU32,
+    /// Joined IPv6 multicast groups `(group, ifindex)` owned by this socket.
+    /// Allocates 0 heap bytes unless `IPV6_ADD_MEMBERSHIP` is invoked.
+    ipv6_multicast_groups: Mutex<AdmittedVec<(crate::ipv6::Ipv6Addr, u32)>>,
     /// Creator's cgroup ID captured at socket creation (used by `BPF_CGROUP_INET_*`
     /// hooks without acquiring Level-5 `CGROUP_REGISTRY` inside Level-8 net paths).
     pub cgroup_id: u64,
@@ -2127,10 +2243,17 @@ impl SocketState {
             opt_ipv6_unicast_hops: AtomicU8::new(crate::ipv6::DEFAULT_IPV6_HOP_LIMIT),
             opt_ipv6_tclass: AtomicU8::new(0),
             opt_tcp_cc: AtomicU8::new(crate::tcp::default_congestion_algorithm().as_u8()),
+            opt_tcp_fastopen_qlen: AtomicU32::new(0),
+            opt_tcp_fastopen_connect: AtomicBool::new(false),
+            deferred_tfo_connect: Mutex::new(None),
             opt_multicast_ttl: AtomicU8::new(crate::igmp::DEFAULT_IP_MULTICAST_TTL),
             opt_multicast_loop: AtomicBool::new(true),
             opt_multicast_if: AtomicU32::new(0),
             multicast_groups: Mutex::new(AdmittedVec::new(HeapClass::SocketObject)),
+            opt_ipv6_multicast_hops: AtomicU8::new(crate::mld::DEFAULT_IPV6_MULTICAST_HOPS),
+            opt_ipv6_multicast_loop: AtomicBool::new(true),
+            opt_ipv6_multicast_if: AtomicU32::new(0),
+            ipv6_multicast_groups: Mutex::new(AdmittedVec::new(HeapClass::SocketObject)),
             cgroup_id: creator_cgroup_id,
             has_bpf_filter: AtomicBool::new(false),
             bpf_filter: Mutex::new(None),
@@ -2396,6 +2519,180 @@ impl SocketState {
         (last_leaves, count)
     }
 
+    /// `TCP_FASTOPEN` server pending-TFO queue length (0 = disabled).
+    #[inline]
+    pub fn tcp_fastopen_qlen(&self) -> u32 {
+        self.opt_tcp_fastopen_qlen.load(Ordering::Relaxed)
+    }
+
+    /// Set `TCP_FASTOPEN` queue length (clamped to `TCP_FASTOPEN_QLEN_MAX`).
+    #[inline]
+    pub fn set_tcp_fastopen_qlen(&self, qlen: u32) {
+        self.opt_tcp_fastopen_qlen.store(
+            qlen.min(crate::tcp::TCP_FASTOPEN_QLEN_MAX),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// `TCP_FASTOPEN_CONNECT` client toggle.
+    #[inline]
+    pub fn tcp_fastopen_connect(&self) -> bool {
+        self.opt_tcp_fastopen_connect.load(Ordering::Relaxed)
+    }
+
+    /// Set `TCP_FASTOPEN_CONNECT` client toggle.
+    #[inline]
+    pub fn set_tcp_fastopen_connect(&self, enabled: bool) {
+        self.opt_tcp_fastopen_connect
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    /// Record a deferred `TCP_FASTOPEN_CONNECT` target until the first `write`/`send` supplies data.
+    #[inline]
+    pub fn set_deferred_tfo_connect(&self, dst_ip: Ipv4Addr, dst_port: u16) {
+        *self.deferred_tfo_connect.lock() = Some((dst_ip, dst_port));
+    }
+
+    /// Take and clear any pending deferred `TCP_FASTOPEN_CONNECT` target.
+    #[inline]
+    pub fn take_deferred_tfo_connect(&self) -> Option<(Ipv4Addr, u16)> {
+        self.deferred_tfo_connect.lock().take()
+    }
+
+    /// Check whether this socket has a pending deferred `TCP_FASTOPEN_CONNECT`.
+    #[inline]
+    pub fn has_deferred_tfo_connect(&self) -> bool {
+        self.deferred_tfo_connect.lock().is_some()
+    }
+
+    /// `IPV6_MULTICAST_HOPS` option (0..=255, default 1).
+    #[inline]
+    pub fn ipv6_multicast_hops(&self) -> u8 {
+        self.opt_ipv6_multicast_hops.load(Ordering::Relaxed)
+    }
+
+    /// Set `IPV6_MULTICAST_HOPS` option.
+    #[inline]
+    pub fn set_ipv6_multicast_hops(&self, hops: u8) {
+        self.opt_ipv6_multicast_hops.store(hops, Ordering::Relaxed);
+    }
+
+    /// `IPV6_MULTICAST_LOOP` option (default true).
+    #[inline]
+    pub fn ipv6_multicast_loop(&self) -> bool {
+        self.opt_ipv6_multicast_loop.load(Ordering::Relaxed)
+    }
+
+    /// Set `IPV6_MULTICAST_LOOP` option.
+    #[inline]
+    pub fn set_ipv6_multicast_loop(&self, enabled: bool) {
+        self.opt_ipv6_multicast_loop
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    /// `IPV6_MULTICAST_IF` option (interface index, 0 = default).
+    #[inline]
+    pub fn ipv6_multicast_if(&self) -> u32 {
+        self.opt_ipv6_multicast_if.load(Ordering::Relaxed)
+    }
+
+    /// Set `IPV6_MULTICAST_IF` option.
+    #[inline]
+    pub fn set_ipv6_multicast_if(&self, ifindex: u32) {
+        self.opt_ipv6_multicast_if.store(ifindex, Ordering::Relaxed);
+    }
+
+    /// Join an IPv6 multicast group on this socket (`IPV6_ADD_MEMBERSHIP`).
+    /// `ifindex == 0` resolves to the namespace's default multicast link (`eth0` if up, else `lo`).
+    ///
+    /// Returns `Ok((first_join, effective_ifindex))`.
+    pub fn join_ipv6_multicast_group(
+        &self,
+        group: crate::ipv6::Ipv6Addr,
+        ifindex: u32,
+    ) -> Result<(bool, u32), SocketError> {
+        if !group.is_multicast() {
+            return Err(SocketError::InvalidState);
+        }
+        let eff_if = if ifindex == 0 {
+            resolve_default_ipv6_mcast_if(self.net_ns_id.0)
+        } else {
+            ifindex
+        };
+        let mut groups = self.ipv6_multicast_groups.lock();
+        if groups.iter().any(|&(g, idx)| g == group && idx == eff_if) {
+            return Err(SocketError::PortInUse);
+        }
+        if groups.len() >= crate::mld::IPV6_MAX_MEMBERSHIPS {
+            return Err(SocketError::NoMemory);
+        }
+        groups
+            .ensure_capacity_for(1)
+            .map_err(|_| SocketError::NoMemory)?;
+        let first_join =
+            crate::mld::join_group_v6(self.net_ns_id.0, group, eff_if).map_err(|e| match e {
+                crate::mld::MldMulticastError::InvalidGroup => SocketError::InvalidState,
+                crate::mld::MldMulticastError::NoMemory => SocketError::NoMemory,
+            })?;
+        let _ = groups.push_reserved((group, eff_if));
+        Ok((first_join, eff_if))
+    }
+
+    /// Leave an IPv6 multicast group on this socket (`IPV6_DROP_MEMBERSHIP`).
+    ///
+    /// Returns `Ok((last_leave, effective_ifindex))`.
+    pub fn leave_ipv6_multicast_group(
+        &self,
+        group: crate::ipv6::Ipv6Addr,
+        ifindex: u32,
+    ) -> Result<(bool, u32), SocketError> {
+        if !group.is_multicast() {
+            return Err(SocketError::InvalidState);
+        }
+        let mut groups = self.ipv6_multicast_groups.lock();
+        let pos = groups
+            .iter()
+            .position(|&(g, idx)| g == group && (ifindex == 0 || idx == ifindex))
+            .ok_or(SocketError::NotFound)?;
+        let (removed_group, removed_idx) = match groups.remove(pos) {
+            Some(entry) => entry,
+            None => return Err(SocketError::NotFound),
+        };
+        let last_leave = crate::mld::leave_group_v6(self.net_ns_id.0, removed_group, removed_idx);
+        Ok((last_leave, removed_idx))
+    }
+
+    /// Check whether this socket has joined IPv6 multicast `group` on `ifindex`.
+    pub fn is_joined_ipv6_multicast(&self, group: crate::ipv6::Ipv6Addr, ifindex: u32) -> bool {
+        let groups = self.ipv6_multicast_groups.lock();
+        let found = groups.iter().any(|&(g, idx)| g == group && idx == ifindex);
+        found
+    }
+
+    /// Leave all IPv6 multicast groups held by this socket (idempotent).
+    /// Returns `([(group, ifindex); IPV6_MAX_MEMBERSHIPS], count)` for groups whose
+    /// last host membership on that interface was removed.
+    pub fn leave_all_ipv6_multicast_groups(
+        &self,
+    ) -> (
+        [(crate::ipv6::Ipv6Addr, u32); crate::mld::IPV6_MAX_MEMBERSHIPS],
+        usize,
+    ) {
+        let mut last_leaves =
+            [(crate::ipv6::Ipv6Addr::UNSPECIFIED, 0u32); crate::mld::IPV6_MAX_MEMBERSHIPS];
+        let mut count = 0usize;
+        let mut groups = self.ipv6_multicast_groups.lock();
+        while let Some((group, ifindex)) = groups.pop() {
+            if crate::mld::leave_group_v6(self.net_ns_id.0, group, ifindex)
+                && count < crate::mld::IPV6_MAX_MEMBERSHIPS
+            {
+                last_leaves[count] = (group, ifindex);
+                count += 1;
+            }
+        }
+        (last_leaves, count)
+    }
+
     /// SO_RCVBUF option (effective bounded receive buffer size in bytes).
     #[inline]
     pub fn rcvbuf(&self) -> u32 {
@@ -2612,9 +2909,15 @@ impl SocketState {
 
     /// Set a pure IPv6 remote endpoint.
     fn set_remote_v6(&self, ip6: crate::ipv6::Ipv6Addr, port: u16) {
+        self.set_remote_v6_scoped(ip6, port, 0);
+    }
+
+    /// Set a pure IPv6 remote endpoint with optional `sin6_scope_id`.
+    fn set_remote_v6_scoped(&self, ip6: crate::ipv6::Ipv6Addr, port: u16, scope_id: u32) {
         let mut meta = self.meta.lock();
         meta.remote_ip6 = Some(ip6.0);
         meta.remote_port = Some(port);
+        meta.remote_scope_id = scope_id;
         meta.remote_ip = ip6.to_ipv4_mapped().map(|v4| v4.0);
     }
 
@@ -2626,6 +2929,25 @@ impl SocketState {
         }
         meta.remote_ip
             .map(|v4| crate::ipv6::Ipv6Addr::from_ipv4_mapped(Ipv4Addr(v4)).0)
+    }
+
+    /// Atomically snapshot `(remote_ip6, remote_port, remote_scope_id)` for `getpeername()`.
+    pub fn remote_v6_with_scope(&self) -> Option<([u8; 16], u16, u32)> {
+        let meta = self.meta.lock();
+        let port = meta.remote_port?;
+        if port == 0 {
+            return None;
+        }
+        if let Some(ip6) = meta.remote_ip6 {
+            return Some((ip6, port, meta.remote_scope_id));
+        }
+        meta.remote_ip.map(|v4| {
+            (
+                crate::ipv6::Ipv6Addr::from_ipv4_mapped(Ipv4Addr(v4)).0,
+                port,
+                0,
+            )
+        })
     }
 
     /// True when this `AF_INET6` socket is connected to a native IPv6 peer
@@ -2728,6 +3050,16 @@ impl SocketState {
                 // (3) Connection TCB (single `tcp` lock).
                 let tg = self.tcp.lock();
                 match tg.as_ref() {
+                    // Deferred `TCP_FASTOPEN_CONNECT` peer waiting for the first
+                    // write/send to transmit SYN+DATA: advertise writable readiness
+                    // without error/hangup so epoll/poll clients can issue the write.
+                    None if self.has_deferred_tfo_connect() => SockPollReadiness {
+                        readable: false,
+                        writable: true,
+                        hup: false,
+                        err: false,
+                        rdhup: false,
+                    },
                     // Not-yet-connected or post-RST stream: report all-ready so a
                     // read/write/recv/send fails fast (never blocks). Documented
                     // approximation of Linux tcp_poll on TCP_CLOSE.
@@ -2740,16 +3072,21 @@ impl SocketState {
                     },
                     Some(tcp) => {
                         let state = tcp.control.state;
-                        // Handshake in progress: neither readable nor writable yet.
-                        if matches!(state, TcpState::SynSent | TcpState::SynReceived) {
+                        let early_tfo =
+                            state == TcpState::SynReceived && tcp.control.tfo_accepted_early;
+                        // Handshake in progress: neither readable nor writable yet
+                        // (except early-accepted RFC 7413 TFO server children).
+                        if state == TcpState::SynSent
+                            || (state == TcpState::SynReceived && !early_tfo)
+                        {
                             return SockPollReadiness::default();
                         }
                         let cb = &tcp.control;
                         let readable = !cb.recv_buffer.is_empty()
                             || cb.fin_received
                             || state.is_closed()
-                            || !state.can_receive();
-                        let writable = if !state.can_send() {
+                            || (!early_tfo && !state.can_receive());
+                        let writable = if !early_tfo && !state.can_send() {
                             true
                         } else {
                             cb.send_window_available() > 0
@@ -2967,6 +3304,7 @@ impl SocketState {
         let pkt = PendingDatagram {
             src_ip,
             src_ip6: None,
+            src_scope_id: 0,
             src_port,
             data: data_copy,
             received_at,
@@ -2992,6 +3330,7 @@ impl SocketState {
         &self,
         src_ip6: crate::ipv6::Ipv6Addr,
         src_port: u16,
+        src_scope_id: u32,
         data: &[u8],
         received_at: u64,
     ) -> bool {
@@ -3040,6 +3379,11 @@ impl SocketState {
         let pkt = PendingDatagram {
             src_ip: src_ip6.to_ipv4_mapped().unwrap_or(Ipv4Addr::UNSPECIFIED),
             src_ip6: Some(src_ip6.0),
+            src_scope_id: if src_ip6.is_link_local() {
+                src_scope_id
+            } else {
+                0
+            },
             src_port,
             data: data_copy,
             received_at,
@@ -3111,6 +3455,7 @@ impl SocketState {
 impl Drop for SocketState {
     fn drop(&mut self) {
         self.leave_all_multicast_groups();
+        self.leave_all_ipv6_multicast_groups();
         let queued_bytes: usize = self
             .rx_queue
             .get_mut()
@@ -3157,6 +3502,9 @@ impl Drop for SocketState {
                 if rcharged > 0 {
                     socket_table().uncharge_ns_recv_residual(self.net_ns_id, rcharged);
                     ts.control.ns_charged_recv_bytes = 0;
+                }
+                if let Some((_, staged_charged)) = ts.pending_synack_payload.take() {
+                    socket_table().uncharge_ns_recv_residual(self.net_ns_id, staged_charged);
                 }
             }
         }
@@ -3800,6 +4148,32 @@ impl TcpReplyOperation<'_> {
             return true;
         }
 
+        // Bound plain-SYN fallback retransmission for an active-open TFO SYN+DATA
+        // connection: commit `tfo_syn_fallback_sent` and record the temporary peer
+        // blackhole strictly upon device queue acceptance (including after ARP drain),
+        // auto-cancelling if the socket left `SynSent` or closed first.
+        if tcp_state.control.state == TcpState::SynSent
+            && tcp_state.control.pending_handshake.is_none()
+            && response.flags == TCP_FLAG_SYN
+            && response.seq_num == tcp_state.control.iss
+            && response.ack_num == 0
+            && tcp_state.control.tfo_option_sent
+            && !tcp_state.control.tfo_syn_fallback_sent
+        {
+            tcp_state.control.tfo_syn_fallback_sent = true;
+            tcp_state.control.tfo_syn_fallback_in_flight = false;
+            tcp_state.control.pending_reply_token = None;
+            let remote_ip = tcp_state.control.key.remote_ip;
+            let ns_id = sock.net_ns_id.0;
+            drop(tcp_guard);
+            crate::tcp::tfo_cache_record_timeout(
+                ns_id,
+                crate::tcp::tfo_peer_key_v4(remote_ip),
+                queued_at_ms,
+            );
+            return true;
+        }
+
         if let Some(pending) = tcp_state.control.pending_handshake {
             if tcp_state.control.state != TcpState::SynSent
                 || response.flags != pending.response_flags
@@ -3816,6 +4190,96 @@ impl TcpReplyOperation<'_> {
                     ack_num,
                     observed_at_ms,
                 );
+                // RFC 7413 §4.2.2: if TFO SYN data was not (or only partially) acknowledged
+                // by the peer's SYN-ACK, swap in the pre-segmented MSS-sized segments
+                // (retaining the exact send_buffer_bytes & ns_charged_send_bytes totals)
+                // so any remaining tail past the 3rd-ACK inline replay retransmits in
+                // current-MSS chunks cleanly.
+                if tcp_state.control.tfo_syn_data_len > 0 {
+                    tcp_state.control.tfo_syn_data_len = 0;
+                    if let Some(mut split_segs) = tcp_state.pending_tfo_segments.take() {
+                        if !tcp_state.control.send_buffer.is_empty() && !split_segs.is_empty() {
+                            let old_front = tcp_state.control.send_buffer.remove(0);
+                            let old_bytes = old_front.map_or(0, |s| s.data.len());
+                            let mut new_bytes = 0usize;
+                            let mut idx = 0usize;
+                            while let Some(seg) = split_segs.pop_front() {
+                                new_bytes = new_bytes.saturating_add(seg.data.len());
+                                let _ = tcp_state.control.send_buffer.insert_reserved(idx, seg);
+                                idx += 1;
+                            }
+                            tcp_state.control.send_buffer_bytes = tcp_state
+                                .control
+                                .send_buffer_bytes
+                                .saturating_sub(old_bytes)
+                                .saturating_add(new_bytes);
+                            if old_bytes > new_bytes {
+                                let delta = old_bytes - new_bytes;
+                                self.guard
+                                    .table
+                                    .uncharge_ns_send_residual(sock.net_ns_id, delta);
+                                tcp_state.control.ns_charged_send_bytes = tcp_state
+                                    .control
+                                    .ns_charged_send_bytes
+                                    .saturating_sub(delta);
+                            }
+                        }
+                    } else if let Some(front) = tcp_state.control.send_buffer.get_mut(0) {
+                        // Allocation-free OOM fallback: trim any partially acknowledged
+                        // prefix in place so retries never re-send already-ACKed bytes.
+                        let acked_prefix = if seq_gt(ack_num, front.seq) {
+                            (ack_num.wrapping_sub(front.seq) as usize).min(front.data.len())
+                        } else {
+                            0
+                        };
+                        if acked_prefix > 0 {
+                            front.data.drain_prefix(acked_prefix);
+                            front.seq = ack_num;
+                            tcp_state.control.send_buffer_bytes = tcp_state
+                                .control
+                                .send_buffer_bytes
+                                .saturating_sub(acked_prefix);
+                            self.guard
+                                .table
+                                .uncharge_ns_send_residual(sock.net_ns_id, acked_prefix);
+                            tcp_state.control.ns_charged_send_bytes = tcp_state
+                                .control
+                                .ns_charged_send_bytes
+                                .saturating_sub(acked_prefix);
+                        }
+                        if pending.snd_wnd > 0
+                            && usize::from(pending.tfo_retransmitted_len) < front.data.len()
+                        {
+                            front.retransmit_pending = true;
+                        }
+                    }
+                }
+            }
+            let synack_payload = tcp_state.pending_synack_payload.take();
+            let mut wake_data = false;
+            if let Some((data, reserved_charge)) = synack_payload {
+                if !data.is_empty()
+                    && tcp_state
+                        .control
+                        .recv_buffer
+                        .try_extend_from_slice(data.as_slice())
+                        .is_ok()
+                {
+                    // Transfer the already-charged staged quota directly into the TCB mirror
+                    // so `per_ns_recv_bytes` and `ns_charged_recv_bytes` stay in exact lockstep.
+                    tcp_state.control.ns_charged_recv_bytes = tcp_state
+                        .control
+                        .ns_charged_recv_bytes
+                        .saturating_add(reserved_charge);
+                    self.guard
+                        .table
+                        .reconcile_ns_recv(sock.net_ns_id, &mut tcp_state.control);
+                    wake_data = true;
+                } else {
+                    self.guard
+                        .table
+                        .uncharge_ns_recv_residual(sock.net_ns_id, reserved_charge);
+                }
             }
             let control = &mut tcp_state.control;
             control.irs = pending.irs;
@@ -3828,6 +4292,7 @@ impl TcpReplyOperation<'_> {
             control.ts_recent_age_ms = pending.ts_recent_age_ms;
             control.last_ack_sent = pending.last_ack_sent;
             control.snd_mss = pending.snd_mss;
+            control.wire_snd_mss = pending.wire_snd_mss;
             control.cwnd = pending.cwnd;
             control.snd_wnd = pending.snd_wnd;
             control.snd_wl1 = pending.snd_wl1;
@@ -3841,6 +4306,9 @@ impl TcpReplyOperation<'_> {
             control.pending_reply_token = None;
             let wake_connect = pending.wake_connect;
             drop(tcp_guard);
+            if wake_data {
+                sock.wake_tcp_data_waiters();
+            }
             if wake_connect {
                 sock.wake_tcp_waiters();
             }
@@ -3854,6 +4322,80 @@ impl TcpReplyOperation<'_> {
         {
             tcp_state.control.passive_egress_confirmed = true;
             tcp_state.control.pending_reply_token = None;
+            let tfo_publish =
+                if tcp_state.control.tfo_child && !tcp_state.control.tfo_accepted_early {
+                    let key = tcp_map_key_from_parts(
+                        sock.net_ns_id,
+                        tcp_state.control.key.local_ip,
+                        tcp_state.control.key.local_port,
+                        tcp_state.control.key.remote_ip,
+                        tcp_state.control.key.remote_port,
+                    );
+                    Some((
+                        sock.net_ns_id,
+                        tcp_state.control.key.remote_ip,
+                        tcp_state.control.key.remote_port,
+                        tcp_state.control.key.local_ip,
+                        tcp_state.control.key.local_port,
+                        key,
+                    ))
+                } else {
+                    None
+                };
+            drop(tcp_guard);
+
+            // RFC 7413 §4.2: Once the SYN-ACK acknowledging TFO SYN data is queued,
+            // expose the child immediately on the listener's accept queue so `accept()`
+            // and `read()`/`write()` do not wait for the final 3WHS ACK.
+            if let Some((ns_id, peer_ip, peer_port, our_ip, our_port, syn_key)) = tfo_publish {
+                if let Some(listener) = self.guard.table.lookup_tcp_listener_owning_syn(
+                    ns_id,
+                    peer_ip,
+                    peer_port,
+                    our_ip,
+                    our_port,
+                    &syn_key,
+                    Some(sock),
+                ) {
+                    let mut wake_accept = None;
+                    {
+                        let mut listen_guard = listener.listen.lock();
+                        if let Some(listen_state) = listen_guard.as_mut() {
+                            if listen_state
+                                .get_syn(&syn_key)
+                                .is_some_and(|p| Arc::ptr_eq(&p.sock, sock))
+                                && listen_state.try_reserve_accept_slot()
+                            {
+                                let mut child_tcp = sock.tcp.lock();
+                                let can_publish = child_tcp.as_mut().is_some_and(|ts| {
+                                    if ts.control.state == TcpState::SynReceived
+                                        && ts.control.tfo_child
+                                        && !ts.control.tfo_accepted_early
+                                    {
+                                        ts.control.tfo_accepted_early = true;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                });
+                                drop(child_tcp);
+                                if can_publish {
+                                    if listen_state.publish_accept_reserved(sock.clone()) {
+                                        wake_accept = Some(listen_state.waiters().clone());
+                                    } else if let Some(ts) = sock.tcp.lock().as_mut() {
+                                        ts.control.tfo_accepted_early = false;
+                                    }
+                                } else {
+                                    listen_state.cancel_accept_slot();
+                                }
+                            }
+                        }
+                    }
+                    if let Some(waiters) = wake_accept {
+                        waiters.wake_one();
+                    }
+                }
+            }
             return true;
         }
 
@@ -5147,8 +5689,46 @@ impl SocketTable {
                 self.uncharge_ns_recv_residual(sock.net_ns_id, rcharged);
                 ts.control.ns_charged_recv_bytes = 0;
             }
+            if let Some((_, staged_charged)) = ts.pending_synack_payload.take() {
+                self.uncharge_ns_recv_residual(sock.net_ns_id, staged_charged);
+            }
+            ts.pending_tfo_segments = None;
         }
         *g = None;
+    }
+
+    /// Reserve and immediately charge `len` bytes against `per_ns_recv_bytes` for a
+    /// staged RFC 7413 SYN-ACK payload so concurrent handshakes cannot over-commit
+    /// the remaining namespace recv quota and the counter slot cannot disappear before
+    /// `commit()` transfers the reservation into `tcb.ns_charged_recv_bytes`.
+    fn try_reserve_ns_recv_staged(
+        &self,
+        ns_id: NamespaceId,
+        len: usize,
+    ) -> Result<usize, SocketError> {
+        if len == 0 {
+            return Ok(0);
+        }
+        if ns_id == NamespaceId(0) {
+            return Ok(len);
+        }
+        let mut counts = self.per_ns_recv_bytes.lock();
+        let live = counts.get(&ns_id).copied().unwrap_or(0);
+        let projected = live.checked_add(len).ok_or(SocketError::WouldBlock)?;
+        if projected > Self::MAX_RECV_BYTES_PER_NS {
+            return Err(SocketError::WouldBlock);
+        }
+        if let Some(slot) = counts.get_mut(&ns_id) {
+            *slot = projected;
+        } else {
+            counts
+                .ensure_capacity_for(1)
+                .map_err(|_| SocketError::NoMemory)?;
+            counts
+                .insert_unique_reserved(ns_id, projected)
+                .map_err(|_| SocketError::NoMemory)?;
+        }
+        Ok(len)
     }
 
     /// per-namespace RECV-memory budget PRE-GATE. It takes no byte charge
@@ -5210,7 +5790,10 @@ impl SocketTable {
         let charged = tcb.ns_charged_recv_bytes;
         if live == charged {
             if live == 0 {
-                self.per_ns_recv_bytes.lock().remove(&ns_id);
+                let mut counts = self.per_ns_recv_bytes.lock();
+                if counts.get(&ns_id).copied() == Some(0) {
+                    counts.remove(&ns_id);
+                }
             }
             return;
         }
@@ -6806,11 +7389,17 @@ impl SocketTable {
         };
         unique_child.assign_published_id(id);
 
+        let is_tfo_pending = child
+            .tcp
+            .lock()
+            .as_ref()
+            .is_some_and(|ts| ts.control.tfo_child);
         let pending = PendingSyn {
             key,
             sock: child.clone(),
             syn_ack,
             syn_sent_at,
+            tfo_pending: is_tfo_pending,
         };
         if !listen_state.publish_syn_reserved(pending, self) {
             self.rollback_unpublished_socket_id(id);
@@ -7097,9 +7686,12 @@ impl SocketTable {
             return Err(SocketError::Closed);
         }
 
-        // Check if already bound
+        // Check if already bound or has a deferred TFO connection
         if sock.local_port().is_some() {
             return Err(SocketError::PortInUse);
+        }
+        if sock.has_deferred_tfo_connect() {
+            return Err(SocketError::AlreadyConnected);
         }
 
         // The charge policy must match the port-argument shape.
@@ -7327,9 +7919,12 @@ impl SocketTable {
             return Err(SocketError::Closed);
         }
 
-        // Check if already bound
+        // Check if already bound or has a deferred TFO connection
         if sock.local_port().is_some() {
             return Err(SocketError::PortInUse);
+        }
+        if sock.has_deferred_tfo_connect() {
+            return Err(SocketError::AlreadyConnected);
         }
 
         // The charge policy must match the port-argument shape.
@@ -7528,8 +8123,8 @@ impl SocketTable {
             return Err(SocketError::Closed);
         }
 
-        // Cannot listen on connected socket
-        if sock.remote_port().is_some() {
+        // Cannot listen on connected or deferred-TFO-connect socket
+        if sock.remote_port().is_some() || sock.has_deferred_tfo_connect() {
             return Err(SocketError::AlreadyConnected);
         }
 
@@ -7778,7 +8373,210 @@ impl SocketTable {
         if !listener.is_listening() {
             return Err(SocketError::InvalidState);
         }
-        Ok(listener.pop_accept_ready())
+        let mut listen_guard = listener.listen.lock();
+        let Some(listen_state) = listen_guard.as_mut() else {
+            return Err(SocketError::InvalidState);
+        };
+        let child = loop {
+            let Some(candidate) = listen_state.pop_accept() else {
+                break None;
+            };
+            // Skip any early-published TFO child that expired/aborted before userspace
+            // called `accept()` so we never publish a descriptor for a retired socket ID.
+            if candidate.is_closed() {
+                continue;
+            }
+            // RFC 7413 §4.2.2: when userspace accepts an early-published TFO child while
+            // still in SYN-RECEIVED, transfer its cached SYN-ACK, original SYN deadline,
+            // and listener/namespace half-open charges out of `syn_queue` onto the child
+            // so closing the listener preserves it while keeping `TCP_FASTOPEN` qlen,
+            // SYN retransmissions, and SYN timeout intact until final ACK or abort.
+            let (syn_key, was_reset) = {
+                let mut tcp_guard = candidate.tcp.lock();
+                match tcp_guard.as_mut() {
+                    Some(ts) if ts.control.state == TcpState::Closed => (None, true),
+                    Some(ts)
+                        if ts.control.tfo_accepted_early
+                            && !ts.control.tfo_detached_from_listener =>
+                    {
+                        // Claim ownership atomically under `candidate.tcp` so a racing
+                        // RST in `SynReceived` cannot concurrently retire the child.
+                        ts.control.tfo_detached_from_listener = true;
+                        (
+                            Some(tcp_map_key_from_parts(
+                                candidate.net_ns_id,
+                                ts.control.key.local_ip,
+                                ts.control.key.local_port,
+                                ts.control.key.remote_ip,
+                                ts.control.key.remote_port,
+                            )),
+                            false,
+                        )
+                    }
+                    None => (None, true),
+                    _ => (None, false),
+                }
+            };
+            if was_reset || candidate.is_closed() {
+                continue;
+            }
+            if let Some(key) = syn_key {
+                if let Some((pending, listener_tfo_pending)) = listen_state.detach_syn_for_tfo(&key)
+                {
+                    let mut tcp_guard = candidate.tcp.lock();
+                    if let Some(ts) = tcp_guard.as_mut() {
+                        ts.control.last_activity = pending.syn_sent_at;
+                        ts.detached_tfo_syn = Some(DetachedTfoSyn {
+                            syn_ack: pending.syn_ack,
+                            syn_sent_at: pending.syn_sent_at,
+                            listener_tfo_pending,
+                            ns_id: pending.key.0,
+                        });
+                    } else {
+                        drop(tcp_guard);
+                        if pending.tfo_pending {
+                            let _ = listener_tfo_pending.fetch_update(
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                                |v| Some(v.saturating_sub(1)),
+                            );
+                        }
+                        dec_half_open();
+                        self.dec_ns_syn(pending.key.0);
+                    }
+                }
+            }
+            break Some(candidate);
+        };
+        Ok(child)
+    }
+
+    /// Release half-open & listener `TCP_FASTOPEN` charges owned by a detached TFO child.
+    fn release_detached_tfo_syn(&self, detached: DetachedTfoSyn) {
+        let _ =
+            detached
+                .listener_tfo_pending
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                    Some(v.saturating_sub(1))
+                });
+        dec_half_open();
+        self.dec_ns_syn(detached.ns_id);
+    }
+
+    /// Atomically authorize and claim a deferred `TCP_FASTOPEN_CONNECT` destination on
+    /// `sock` under the socket's operation lock (evaluating `hook_net_connect` under the
+    /// initiating caller's identity before returning success).
+    ///
+    /// Returns `Ok(true)` if a TFO cookie is cached and the destination was claimed,
+    /// `Ok(false)` if no cookie is cached (caller should proceed with normal connect),
+    /// or `Err(...)` if unauthorized or already connected/connecting/deferred.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_defer_fastopen_connect(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        dst_port: u16,
+    ) -> Result<bool, SocketError> {
+        let _operation = self.lock_socket_operation(sock);
+        if sock.ty != SocketType::Stream || sock.proto != SocketProtocol::Tcp {
+            return Err(SocketError::InvalidType);
+        }
+        if sock.is_closed() {
+            return Err(SocketError::Closed);
+        }
+        if dst_port == 0 {
+            return Err(SocketError::InvalidProtocol);
+        }
+        if sock.remote_port().is_some()
+            || sock
+                .tcp_state()
+                .is_some_and(|state| state != TcpState::Closed)
+        {
+            return Err(SocketError::AlreadyConnected);
+        }
+        if sock.has_deferred_tfo_connect() {
+            return Err(SocketError::AlreadyConnected);
+        }
+        let now_ms = self.time_wait_now();
+        let peer_key = crate::tcp::tfo_peer_key_v4(dst_ip);
+        if crate::tcp::tfo_cache_lookup(sock.net_ns_id.0, peer_key, now_ms).is_none() {
+            return Ok(false);
+        }
+        let local_ip = sock
+            .local_ip()
+            .map(Ipv4Addr)
+            .filter(|ip| !ip.is_unspecified())
+            .unwrap_or(src_ip);
+        // Reserve the local ephemeral port now under the operation lock so
+        // `hook_net_connect` authorizes the concrete local endpoint and subsequent
+        // `bind()`/`listen()` calls cannot mutate the source or repurpose the socket.
+        let (local_port, auto_bound_port) = match sock.local_port() {
+            Some(port) => (port, None),
+            None => {
+                let port = self.bind_tcp_locked(
+                    sock,
+                    current,
+                    cap_id,
+                    local_ip,
+                    None,
+                    false,
+                    BindCharge::Ephemeral,
+                )?;
+                (port, Some(port))
+            }
+        };
+        let mut ctx = self.ctx_from_socket(sock);
+        ctx.local = ipv4_to_u64(local_ip.0);
+        ctx.local_port = local_port;
+        ctx.remote = ipv4_to_u64(dst_ip.0);
+        ctx.remote_port = dst_port;
+        ctx.cap = Some(cap_id);
+        if let Err(err) = hook_net_connect(current, &ctx) {
+            if let Some(port) = auto_bound_port {
+                self.rollback_listen_auto_bind_locked(sock, port);
+            }
+            return Err(err.into());
+        }
+        *sock.deferred_tfo_connect.lock() = Some((dst_ip, dst_port));
+        Ok(true)
+    }
+
+    /// Atomically convert a deferred `TCP_FASTOPEN_CONNECT` reservation into an active
+    /// TCP open under a single socket-operation guard, preserving the reservation if
+    /// preparation fails (preventing concurrent `connect()` races).
+    ///
+    /// Returns `Ok(None)` if no deferred destination is armed on `sock`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_from_deferred_fastopen(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        select_src_ip: impl FnOnce(Ipv4Addr) -> Ipv4Addr,
+        initial_data: &[u8],
+    ) -> Result<Option<(Ipv4Addr, u16, TcpConnectResult, usize)>, SocketError> {
+        let operation = self.lock_socket_operation(sock);
+        let Some((dst_ip, dst_port)) = *sock.deferred_tfo_connect.lock() else {
+            return Ok(None);
+        };
+        let src_ip = select_src_ip(dst_ip);
+        let (res, tfo_sent) = self.connect_active_open_locked(
+            operation,
+            sock,
+            current,
+            cap_id,
+            src_ip,
+            dst_ip,
+            dst_port,
+            Some(0),
+            initial_data,
+            true,
+            true,
+        )?;
+        Ok(Some((dst_ip, dst_port, res, tfo_sent)))
     }
 
     /// Build a UDP datagram for transmission.
@@ -7923,13 +8721,101 @@ impl SocketTable {
         dst_port: u16,
         timeout_ns: Option<u64>,
     ) -> Result<TcpConnectResult, SocketError> {
-        // The active-open transaction is serialized per socket
-        // from validation through quota charge, both registry publications,
-        // metadata/TCB commit, and segment construction.  This prevents two
-        // shared-handle connect callers from publishing different 4-tuples and
-        // then overwriting one another's metadata/TCB.
-        let operation = self.lock_socket_operation(sock);
+        let (res, _) = self.connect_with_fastopen_data(
+            sock,
+            current,
+            cap_id,
+            src_ip,
+            dst_ip,
+            dst_port,
+            timeout_ns,
+            &[],
+        )?;
+        Ok(res)
+    }
 
+    /// Initiate an active TCP open, optionally embedding initial RFC 7413 Fast Open
+    /// payload bytes inside the SYN segment when a client TFO cookie is cached for
+    /// `(net_ns_id, dst_ip)`.
+    ///
+    /// Returns `(TcpConnectResult, tfo_data_bytes_included_in_syn)`. Any embedded
+    /// bytes are retained in `tcb.send_buffer` until acknowledged by the peer's
+    /// SYN-ACK (and scheduled for immediate retransmission if the peer ignores them).
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_with_fastopen_data(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        dst_port: u16,
+        timeout_ns: Option<u64>,
+        initial_data: &[u8],
+    ) -> Result<(TcpConnectResult, usize), SocketError> {
+        let use_fastopen = sock.tcp_fastopen_connect();
+        let operation = self.lock_socket_operation(sock);
+        self.connect_active_open_locked(
+            operation,
+            sock,
+            current,
+            cap_id,
+            src_ip,
+            dst_ip,
+            dst_port,
+            timeout_ns,
+            initial_data,
+            use_fastopen,
+            false,
+        )
+    }
+
+    /// Initiate an active TCP open with explicit per-call `use_fastopen` control
+    /// (allowing `MSG_FASTOPEN` without mutating the persistent `TCP_FASTOPEN_CONNECT`
+    /// socket option and allowing plain-SYN fallback after a data-bearing SYN timeout).
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_with_fastopen_opts(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        dst_port: u16,
+        initial_data: &[u8],
+        use_fastopen: bool,
+    ) -> Result<(TcpConnectResult, usize), SocketError> {
+        let operation = self.lock_socket_operation(sock);
+        self.connect_active_open_locked(
+            operation,
+            sock,
+            current,
+            cap_id,
+            src_ip,
+            dst_ip,
+            dst_port,
+            Some(0),
+            initial_data,
+            use_fastopen,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn connect_active_open_locked<'a>(
+        &self,
+        operation: SocketOperationGuard<'a>,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        dst_port: u16,
+        timeout_ns: Option<u64>,
+        initial_data: &[u8],
+        use_fastopen: bool,
+        from_deferred: bool,
+    ) -> Result<(TcpConnectResult, usize), SocketError> {
         // Validate socket type
         if sock.ty != SocketType::Stream || sock.proto != SocketProtocol::Tcp {
             return Err(SocketError::InvalidType);
@@ -7941,8 +8827,8 @@ impl SocketTable {
             return Err(SocketError::InvalidProtocol);
         }
 
-        // Check if already connected or connecting
-        if sock.remote_port().is_some() {
+        // Check if already connected, connecting, or has a deferred TFO connect
+        if sock.remote_port().is_some() || (!from_deferred && sock.has_deferred_tfo_connect()) {
             return Err(SocketError::AlreadyConnected);
         }
         if let Some(state) = sock.tcp_state() {
@@ -7978,15 +8864,23 @@ impl SocketTable {
             }
         }
 
-        // LSM policy check BEFORE registering connection
-        // Use hook_net_connect for active open (per LSM API)
+        // LSM policy check BEFORE registering connection.
+        // Deferred `TCP_FASTOPEN_CONNECT` already evaluated `hook_net_connect` under
+        // the initiating `connect()` caller; keep `hook_net_send` under the writer.
         let mut ctx = self.ctx_from_socket(sock);
         ctx.local = ipv4_to_u64(local_ip.0);
         ctx.local_port = local_port;
         ctx.remote = ipv4_to_u64(dst_ip.0);
         ctx.remote_port = dst_port;
         ctx.cap = Some(cap_id);
-        hook_net_connect(current, &ctx)?;
+        if !from_deferred {
+            hook_net_connect(current, &ctx)?;
+        }
+        // Authorize any initial TFO SYN payload bytes via LSM send policy using
+        // the resolved local/remote endpoints before queueing them in the SYN.
+        if !initial_data.is_empty() {
+            hook_net_send(current, &ctx, initial_data.len())?;
+        }
 
         // Prepare all active-open allocations before quota or map
         // publication: waiter Arcs, SYN bytes, and registry backing.
@@ -8008,17 +8902,71 @@ impl SocketTable {
         prepared_tcb.ts_requested = true;
         let syn_now_ms = self.time_wait_now();
         let syn_wnd = Self::encode_adv_window(&prepared_tcb, prepared_tcb.rcv_wnd);
-        let syn_options = [
-            TcpOptionKind::WindowScale(prepared_tcb.rcv_wscale),
-            TcpOptionKind::SackPermitted,
-            TcpOptionKind::Nop,
-            TcpOptionKind::Nop,
-            TcpOptionKind::Timestamps {
-                ts_val: prepared_tcb.current_ts_val(syn_now_ms),
-                ts_ecr: 0,
-            },
-        ];
-        let segment = try_build_tcp_segment_with_options(
+        let mut syn_options = [const { TcpOptionKind::Nop }; 6];
+        syn_options[0] = TcpOptionKind::WindowScale(prepared_tcb.rcv_wscale);
+        syn_options[1] = TcpOptionKind::SackPermitted;
+        syn_options[2] = TcpOptionKind::Nop;
+        syn_options[3] = TcpOptionKind::Nop;
+        syn_options[4] = TcpOptionKind::Timestamps {
+            ts_val: prepared_tcb.current_ts_val(syn_now_ms),
+            ts_ecr: 0,
+        };
+        let mut syn_opt_count = 5usize;
+        let mut tfo_syn_len = 0usize;
+        let mut tfo_payload_buf: Option<AdmittedVec<u8>> = None;
+        let peer_key = crate::tcp::tfo_peer_key_v4(dst_ip);
+        if use_fastopen && !crate::tcp::tfo_is_blackholed(sock.net_ns_id.0, peer_key, syn_now_ms) {
+            let tfo_opt = match crate::tcp::tfo_cache_lookup(sock.net_ns_id.0, peer_key, syn_now_ms)
+            {
+                Some((c16, clen, peer_mss)) => {
+                    // RFC 7413 §4.1.3: bound SYN payload by the peer's cached MSS
+                    // (defaulting to IPv4 minimum 536 when absent) minus max TCP options.
+                    let max_tfo_syn_data = usize::from(peer_mss).saturating_sub(40);
+                    if !initial_data.is_empty() && max_tfo_syn_data > 0 {
+                        let candidate = initial_data
+                            .len()
+                            .min(max_tfo_syn_data)
+                            .min(TCP_MAX_SEND_BUFFER_BYTES);
+                        if candidate > 0 {
+                            if let Ok(buf) = AdmittedVec::try_copy_from_slice(
+                                HeapClass::SocketPayload,
+                                &initial_data[..candidate],
+                            ) {
+                                if prepared_tcb.send_buffer.ensure_capacity_for(1).is_ok()
+                                    && self
+                                        .try_charge_ns_send(
+                                            sock.net_ns_id,
+                                            &mut prepared_tcb,
+                                            candidate,
+                                        )
+                                        .is_ok()
+                                {
+                                    tfo_syn_len = candidate;
+                                    tfo_payload_buf = Some(buf);
+                                }
+                            }
+                        }
+                    }
+                    TcpOptionKind::FastOpen {
+                        cookie: c16,
+                        len: clen,
+                    }
+                }
+                None => TcpOptionKind::FastOpen {
+                    cookie: [0u8; 16],
+                    len: 0,
+                },
+            };
+            syn_options[syn_opt_count] = tfo_opt;
+            syn_opt_count += 1;
+            prepared_tcb.tfo_option_sent = true;
+        }
+        let syn_data_slice = if tfo_syn_len > 0 {
+            &initial_data[..tfo_syn_len]
+        } else {
+            &[]
+        };
+        let segment = match try_build_tcp_segment_with_options(
             local_ip,
             dst_ip,
             local_port,
@@ -8027,24 +8975,67 @@ impl SocketTable {
             0,
             TCP_FLAG_SYN,
             syn_wnd,
-            &syn_options,
-            &[],
-        )
-        .map_err(|_| SocketError::NoMemory)?;
+            &syn_options[..syn_opt_count],
+            syn_data_slice,
+        ) {
+            Ok(seg) => seg,
+            Err(_) => {
+                if prepared_tcb.ns_charged_send_bytes > 0 {
+                    self.uncharge_ns_send_residual(
+                        sock.net_ns_id,
+                        prepared_tcb.ns_charged_send_bytes,
+                    );
+                    prepared_tcb.ns_charged_send_bytes = 0;
+                }
+                return Err(SocketError::NoMemory);
+            }
+        };
+        if let Some(buf) = tfo_payload_buf {
+            let _ = prepared_tcb.send_buffer.push_reserved(TcpSegment {
+                seq: iss.wrapping_add(1),
+                data: buf,
+                sent_at: syn_now_ms,
+                retrans_count: 0,
+                sacked: false,
+                lost: false,
+                retransmit_pending: false,
+                retransmit_in_flight: false,
+                retransmit_requires_rto: false,
+                tx_reject_count: 0,
+                retry_not_before_ms: 0,
+            });
+            prepared_tcb.send_buffer_bytes = tfo_syn_len;
+            prepared_tcb.tfo_syn_data_len = tfo_syn_len as u16;
+            prepared_tcb.snd_nxt = iss.wrapping_add(1).wrapping_add(tfo_syn_len as u32);
+        }
         {
             let mut bindings = self.tcp_bindings.lock();
             if !bindings.contains_key(&(sock.net_ns_id, local_port)) {
-                bindings
-                    .ensure_capacity_for(1)
-                    .map_err(|_| SocketError::NoMemory)?;
+                if bindings.ensure_capacity_for(1).is_err() {
+                    if prepared_tcb.ns_charged_send_bytes > 0 {
+                        self.uncharge_ns_send_residual(
+                            sock.net_ns_id,
+                            prepared_tcb.ns_charged_send_bytes,
+                        );
+                        prepared_tcb.ns_charged_send_bytes = 0;
+                    }
+                    return Err(SocketError::NoMemory);
+                }
             }
         }
         {
             let mut conns = self.tcp_conns.lock();
             if !conns.contains_key(&conn_key) {
-                conns
-                    .ensure_capacity_for(1)
-                    .map_err(|_| SocketError::NoMemory)?;
+                if conns.ensure_capacity_for(1).is_err() {
+                    if prepared_tcb.ns_charged_send_bytes > 0 {
+                        self.uncharge_ns_send_residual(
+                            sock.net_ns_id,
+                            prepared_tcb.ns_charged_send_bytes,
+                        );
+                        prepared_tcb.ns_charged_send_bytes = 0;
+                    }
+                    return Err(SocketError::NoMemory);
+                }
             }
         }
 
@@ -8058,7 +9049,16 @@ impl SocketTable {
             // dead bindings) so a wedged tenant is unwedged before the gate.
             self.drain_deferred_port_uncharges();
             let cgid = resolve_port_cgroup();
-            try_charge_port_cgroup(cgid)?;
+            if let Err(e) = try_charge_port_cgroup(cgid) {
+                if prepared_tcb.ns_charged_send_bytes > 0 {
+                    self.uncharge_ns_send_residual(
+                        sock.net_ns_id,
+                        prepared_tcb.ns_charged_send_bytes,
+                    );
+                    prepared_tcb.ns_charged_send_bytes = 0;
+                }
+                return Err(e);
+            }
             cgid
         } else {
             0
@@ -8225,6 +9225,10 @@ impl SocketTable {
                 // foreign binding) — refund the orphaned speculative charge.
                 uncharge_port_cgroup(charged_cgroup, 1);
             }
+            if prepared_tcb.ns_charged_send_bytes > 0 {
+                self.uncharge_ns_send_residual(sock.net_ns_id, prepared_tcb.ns_charged_send_bytes);
+                prepared_tcb.ns_charged_send_bytes = 0;
+            }
             return Err(e);
         }
 
@@ -8241,6 +9245,13 @@ impl SocketTable {
             prepared_tcb,
             prepared_waiters,
         ));
+        if from_deferred {
+            // Clear the deferred destination strictly after publishing the active open
+            // under the same operation guard so preparation failures preserve it, and
+            // wake any blocked `recv()` thread waiting on `sock.waiters`.
+            *sock.deferred_tfo_connect.lock() = None;
+            sock.waiters.wake_all();
+        }
 
         let result = TcpConnectResult {
             segment,
@@ -8260,7 +9271,7 @@ impl SocketTable {
             if sock.is_closed() {
                 return Err(SocketError::Closed);
             }
-            return Ok(result);
+            return Ok((result, tfo_syn_len));
         }
 
         // A spin mutex must never be held across a scheduler wait.  Socket
@@ -8279,7 +9290,7 @@ impl SocketTable {
             match waiters.wait_with_timeout(timeout_ns) {
                 WaitOutcome::Woken => {
                     if matches!(sock.tcp_state(), Some(TcpState::Established)) {
-                        return Ok(result);
+                        return Ok((result, tfo_syn_len));
                     }
                     if !matches!(sock.tcp_state(), Some(TcpState::Closed) | None) {
                         // A wake may be unrelated/spurious. Preserve the live
@@ -8291,7 +9302,7 @@ impl SocketTable {
                     // SYN-ACK that committed while we waited wins this re-check.
                     let _operation = self.lock_socket_operation(sock);
                     if matches!(sock.tcp_state(), Some(TcpState::Established)) {
-                        return Ok(result);
+                        return Ok((result, tfo_syn_len));
                     }
                     self.abort_tcp_connect_locked(sock);
                     return Err(SocketError::Closed);
@@ -8300,7 +9311,7 @@ impl SocketTable {
                     let _operation = self.lock_socket_operation(sock);
                     // Establishment racing the deadline wins once committed.
                     if matches!(sock.tcp_state(), Some(TcpState::Established)) {
-                        return Ok(result);
+                        return Ok((result, tfo_syn_len));
                     }
                     self.abort_tcp_connect_locked(sock);
                     return Err(SocketError::Timeout);
@@ -8328,7 +9339,7 @@ impl SocketTable {
 
         // No waiters registered (early boot) - return result for async processing
         // The SYN segment is ready to be transmitted by the caller
-        Ok(result)
+        Ok((result, tfo_syn_len))
     }
 
     /// Receive a UDP datagram (blocking with optional timeout).
@@ -8495,8 +9506,12 @@ impl SocketTable {
         let mut guard = sock.tcp.lock();
         let tcp_state = guard.as_mut().ok_or(SocketError::InvalidState)?;
 
-        // Must be in a send-capable state (ESTABLISHED or CLOSE_WAIT)
-        if !tcp_state.control.state.can_send() {
+        // Must be in a send-capable state (ESTABLISHED, CLOSE_WAIT, or an
+        // early-accepted RFC 7413 TFO passive child in SYN-RECEIVED).
+        let tfo_early = tcp_state.control.state == TcpState::SynReceived
+            && tcp_state.control.tfo_accepted_early
+            && !tcp_state.control.tfo_close_pending;
+        if !tcp_state.control.state.can_send() && !tfo_early {
             return Err(SocketError::InvalidState);
         }
 
@@ -8945,8 +9960,21 @@ impl SocketTable {
         let mut guard = sock.tcp.lock();
         let tcp_state = guard.as_mut().ok_or(SocketError::InvalidState)?;
 
-        // Check if FIN already sent
-        if tcp_state.control.fin_sent {
+        // Check if FIN already sent or deferred pending TFO handshake completion
+        if tcp_state.control.fin_sent || tcp_state.control.tfo_close_pending {
+            return Ok(None);
+        }
+
+        // RFC 9293 §3.10.4 / RFC 7413 §4.2.2: when userspace shuts down write on
+        // an early-accepted TFO child while still in `SynReceived`, keep the
+        // handshake state intact so retransmitted SYNs still resend the cached
+        // SYN-ACK, and emit FIN automatically when the 3WHS ACK completes.
+        if tcp_state.control.state == TcpState::SynReceived && tcp_state.control.tfo_accepted_early
+        {
+            tcp_state.control.tfo_close_pending = true;
+            drop(guard);
+            drop(operation);
+            sock.wake_tcp_waiters();
             return Ok(None);
         }
 
@@ -8980,7 +10008,7 @@ impl SocketTable {
         .map_err(|_| SocketError::NoMemory)?;
 
         let next_state = match tcp_state.control.state {
-            TcpState::Established => TcpState::FinWait1,
+            TcpState::Established | TcpState::SynReceived => TcpState::FinWait1,
             TcpState::CloseWait => TcpState::LastAck,
             other => other, // Should not happen due to can_send() check
         };
@@ -9066,9 +10094,33 @@ impl SocketTable {
         }
 
         loop {
-            let waiters = sock
-                .tcp_data_waiters()
-                .ok_or(RecvTransactionError::Socket(SocketError::Closed))?;
+            let Some(waiters) = sock.tcp_data_waiters() else {
+                // Linux tcp(7): a deferred `TCP_FASTOPEN_CONNECT` socket has not
+                // yet created its TCB until the first write/send transmits SYN+DATA.
+                // Nonblocking `recv` returns `WouldBlock` (`EAGAIN`); blocking `recv`
+                // waits on `sock.waiters` for another thread's write or socket close.
+                if sock.has_deferred_tfo_connect() {
+                    if timeout_ns == Some(0) {
+                        return Err(RecvTransactionError::Socket(SocketError::WouldBlock));
+                    }
+                    match sock.waiters.wait_with_timeout(timeout_ns) {
+                        WaitOutcome::Woken => continue,
+                        WaitOutcome::TimedOut => {
+                            return Err(RecvTransactionError::Socket(SocketError::Timeout))
+                        }
+                        WaitOutcome::Closed => {
+                            return Err(RecvTransactionError::Socket(SocketError::Closed))
+                        }
+                        WaitOutcome::NoProcess => {
+                            return Err(RecvTransactionError::Socket(SocketError::NoProcess))
+                        }
+                        WaitOutcome::Interrupted => {
+                            return Err(RecvTransactionError::Socket(SocketError::Interrupted))
+                        }
+                    }
+                }
+                return Err(RecvTransactionError::Socket(SocketError::Closed));
+            };
 
             {
                 // Serialize syscall consumers across the LSM gap. RX/ACK paths
@@ -9084,7 +10136,9 @@ impl SocketTable {
                 if tcp_state.control.state.is_closed() {
                     return Err(RecvTransactionError::Socket(SocketError::Closed));
                 }
-                if !tcp_state.control.state.can_receive() {
+                let tfo_early = tcp_state.control.state == TcpState::SynReceived
+                    && tcp_state.control.tfo_accepted_early;
+                if !tcp_state.control.state.can_receive() && !tfo_early {
                     return Err(RecvTransactionError::Socket(SocketError::InvalidState));
                 }
 
@@ -9300,9 +10354,33 @@ impl SocketTable {
         }
 
         loop {
-            let waiters = sock
-                .tcp_data_waiters()
-                .ok_or(RecvTransactionError::Socket(SocketError::Closed))?;
+            let Some(waiters) = sock.tcp_data_waiters() else {
+                // Linux tcp(7): a deferred `TCP_FASTOPEN_CONNECT` socket has not
+                // yet created its TCB until the first write/send transmits SYN+DATA.
+                // Nonblocking `recv` returns `WouldBlock` (`EAGAIN`); blocking `recv`
+                // waits on `sock.waiters` for another thread's write or socket close.
+                if sock.has_deferred_tfo_connect() {
+                    if timeout_ns == Some(0) {
+                        return Err(RecvTransactionError::Socket(SocketError::WouldBlock));
+                    }
+                    match sock.waiters.wait_with_timeout(timeout_ns) {
+                        WaitOutcome::Woken => continue,
+                        WaitOutcome::TimedOut => {
+                            return Err(RecvTransactionError::Socket(SocketError::Timeout))
+                        }
+                        WaitOutcome::Closed => {
+                            return Err(RecvTransactionError::Socket(SocketError::Closed))
+                        }
+                        WaitOutcome::NoProcess => {
+                            return Err(RecvTransactionError::Socket(SocketError::NoProcess))
+                        }
+                        WaitOutcome::Interrupted => {
+                            return Err(RecvTransactionError::Socket(SocketError::Interrupted))
+                        }
+                    }
+                }
+                return Err(RecvTransactionError::Socket(SocketError::Closed));
+            };
 
             {
                 let _operation = self.lock_socket_operation(sock);
@@ -9316,7 +10394,9 @@ impl SocketTable {
                 if tcp_state.control.state.is_closed() {
                     return Err(RecvTransactionError::Socket(SocketError::Closed));
                 }
-                if !tcp_state.control.state.can_receive() {
+                let tfo_early = tcp_state.control.state == TcpState::SynReceived
+                    && tcp_state.control.tfo_accepted_early;
+                if !tcp_state.control.state.can_receive() && !tfo_early {
                     return Err(RecvTransactionError::Socket(SocketError::InvalidState));
                 }
 
@@ -9873,6 +10953,10 @@ impl SocketTable {
         for &group in last_leaves.iter().take(leave_count) {
             crate::stack::transmit_igmp_v2(sock.net_ns_id.0, group, true);
         }
+        let (last_v6_leaves, v6_leave_count) = sock.leave_all_ipv6_multicast_groups();
+        for &(group, ifindex) in last_v6_leaves.iter().take(v6_leave_count) {
+            crate::stack::transmit_mld_report(sock.net_ns_id.0, ifindex, group, true);
+        }
         let socket_id = sock.id;
 
         // A drained RX queue is no longer useful after the last user closes.
@@ -9981,6 +11065,16 @@ impl SocketTable {
                                     keep_registered = false;
                                 }
                             }
+                        }
+                        TcpState::SynReceived if tcp_state.control.tfo_accepted_early => {
+                            // RFC 9293 §3.10.4 / RFC 7413 §4.2.2: preserve an early-accepted
+                            // Fast Open server child when the application closes before the
+                            // client's final ACK arrives. Keep `SynReceived` so a lost
+                            // SYN-ACK can still be retransmitted on repeated SYN, while
+                            // retaining the send/retransmit queue and emitting `FIN|ACK`
+                            // automatically as soon as the 3WHS ACK completes.
+                            keep_registered = true;
+                            tcp_state.control.tfo_close_pending = true;
                         }
                         TcpState::FinWait1
                         | TcpState::FinWait2
@@ -10450,12 +11544,83 @@ impl SocketTable {
         }
     }
 
+    /// Build a SYN-ACK retransmission for a duplicate incoming SYN.
+    ///
+    /// When `strip_tfo` is `true` (RFC 7413 §4.2: the client retried with a plain
+    /// SYN without option 34 because a middlebox dropped the cookie-bearing
+    /// SYN-ACK), rebuild the SYN-ACK without `TcpOptionKind::FastOpen` while
+    /// preserving the original sequence number, acknowledgment number, window,
+    /// and all other negotiated options.
+    fn build_syn_ack_retry(
+        cached_syn_ack: &[u8],
+        dst_ip: Ipv4Addr,
+        src_ip: Ipv4Addr,
+        strip_tfo: bool,
+    ) -> Option<WirePacket> {
+        if !strip_tfo {
+            return Self::try_clone_wire_segment(cached_syn_ack);
+        }
+        let Ok(hdr) = crate::tcp::parse_tcp_header(cached_syn_ack) else {
+            return Self::try_clone_wire_segment(cached_syn_ack);
+        };
+        let parsed_opts = crate::tcp::parse_tcp_options(cached_syn_ack, &hdr);
+        if parsed_opts.fastopen.is_none() {
+            return Self::try_clone_wire_segment(cached_syn_ack);
+        }
+        let mut opts = [const { TcpOptionKind::Nop }; 6];
+        let mut opt_count = 0usize;
+        if let Some(mss) = parsed_opts.raw_mss.or(parsed_opts.mss) {
+            opts[opt_count] = TcpOptionKind::Mss(mss);
+            opt_count += 1;
+        }
+        if let Some(wscale) = parsed_opts.window_scale {
+            opts[opt_count] = TcpOptionKind::WindowScale(wscale);
+            opt_count += 1;
+        }
+        if parsed_opts.sack_permitted {
+            opts[opt_count] = TcpOptionKind::SackPermitted;
+            opt_count += 1;
+        }
+        if let Some((ts_val, ts_ecr)) = parsed_opts.timestamps {
+            opts[opt_count] = TcpOptionKind::Nop;
+            opt_count += 1;
+            opts[opt_count] = TcpOptionKind::Nop;
+            opt_count += 1;
+            opts[opt_count] = TcpOptionKind::Timestamps { ts_val, ts_ecr };
+            opt_count += 1;
+        }
+        try_build_tcp_segment_with_options(
+            dst_ip,
+            src_ip,
+            hdr.src_port,
+            hdr.dst_port,
+            hdr.seq_num,
+            hdr.ack_num,
+            hdr.flags,
+            hdr.window,
+            &opts[..opt_count],
+            &[],
+        )
+        .ok()
+    }
+
     fn bind_tcp_reply(&self, sock: &SocketArc, operation_token: u64) -> TcpReplyBinding {
         TcpReplyBinding {
             sock: sock.clone(),
             socket_id: sock.id,
             socket_generation: sock.owner_generation,
             operation_token,
+            is_tfo_fallback: false,
+        }
+    }
+
+    fn bind_tfo_fallback_reply(&self, sock: &SocketArc, operation_token: u64) -> TcpReplyBinding {
+        TcpReplyBinding {
+            sock: sock.clone(),
+            socket_id: sock.id,
+            socket_generation: sock.owner_generation,
+            operation_token,
+            is_tfo_fallback: true,
         }
     }
 
@@ -10494,6 +11659,13 @@ impl SocketTable {
                 && response.flags == pending.response_flags
                 && response.seq_num == pending.response_seq
                 && response.ack_num == pending.response_ack
+        } else if tcp_state.control.state == TcpState::SynSent
+            && tcp_state.control.tfo_option_sent
+            && !tcp_state.control.tfo_syn_fallback_sent
+        {
+            response.flags == TCP_FLAG_SYN
+                && response.seq_num == tcp_state.control.iss
+                && response.ack_num == 0
         } else {
             tcp_state.control.state == TcpState::SynReceived
                 && response.flags & (TCP_FLAG_SYN | TCP_FLAG_ACK) == (TCP_FLAG_SYN | TCP_FLAG_ACK)
@@ -10736,8 +11908,12 @@ impl SocketTable {
                             // Never send challenge ACK — RFC 5961 challenge ACKs are for
                             // synchronized states only. Bare RST (no ACK) is silently dropped.
                             let has_ack = header.flags & TCP_FLAG_ACK != 0;
+                            let matches_fallback = tcp_state.control.tfo_syn_fallback_sent
+                                && header.ack_num == tcp_state.control.iss.wrapping_add(1);
                             (
-                                has_ack && header.ack_num == tcp_state.control.snd_nxt,
+                                has_ack
+                                    && (header.ack_num == tcp_state.control.snd_nxt
+                                        || matches_fallback),
                                 false,
                             )
                         }
@@ -10823,14 +11999,28 @@ impl SocketTable {
                             | TcpState::Closing
                             | TcpState::LastAck
                     ) {
+                        let was_early_tfo = tcp_state.control.tfo_accepted_early;
+                        let was_detached_tfo = tcp_state.control.tfo_detached_from_listener;
                         tcp_state.control.state = TcpState::Closed;
                         drop(guard);
 
                         // Record pending async error for getsockopt(SO_ERROR).
                         if old_state == TcpState::SynSent {
                             sock.set_pending_error(111); // ECONNREFUSED
-                        } else if old_state == TcpState::Established {
+                        } else if old_state == TcpState::Established
+                            || (old_state == TcpState::SynReceived
+                                && was_early_tfo
+                                && was_detached_tfo)
+                        {
                             sock.set_pending_error(104); // ECONNRESET
+                        }
+
+                        // When RST aborts an unaccepted early-published TFO child still
+                        // queued in `accept_queue`, mark it closed so `poll_accept_ready`
+                        // retires it instead of handing out a TCB-less descriptor.
+                        if old_state == TcpState::SynReceived && was_early_tfo && !was_detached_tfo
+                        {
+                            sock.mark_closed();
                         }
 
                         // When RST aborts a SynReceived connection,
@@ -10938,6 +12128,43 @@ impl SocketTable {
                             dst_ip,
                             header.dst_port,
                         ) {
+                            // Evaluate receive policy (cgroup ingress, socket BPF filter, LSM
+                            // hook_net_recv) BEFORE acquiring `listener.listen` so TFO SYN data
+                            // cannot bypass receive filters or violate lock ordering.
+                            let tfo_payload_policy_ok = if !payload.is_empty()
+                                && listener.tcp_fastopen_qlen() > 0
+                                && options.fastopen.is_some()
+                            {
+                                let cgroup_ok = bpf_net_hooks().map_or(true, |hooks| {
+                                    !hooks.has_active_cgroup_inet()
+                                        || hooks.run_cgroup_inet_ingress(
+                                            listener.cgroup_id,
+                                            payload,
+                                            2,
+                                            6,
+                                        )
+                                });
+                                let bpf_ok = listener.eval_bpf_filter(
+                                    payload,
+                                    &BpfPktMeta {
+                                        pkt_type: 0,
+                                        protocol: crate::ethernet::ETHERTYPE_IPV4 as u32,
+                                        ifindex: 0,
+                                    },
+                                ) != Some(0);
+                                let lsm_ok = if cgroup_ok && bpf_ok {
+                                    let mut recv_ctx = self.ctx_from_socket(&listener);
+                                    recv_ctx.remote = ipv4_to_u64(src_ip.0);
+                                    recv_ctx.remote_port = header.src_port;
+                                    hook_net_recv(&listener.label.creator, &recv_ctx, payload.len())
+                                        .is_ok()
+                                } else {
+                                    false
+                                };
+                                cgroup_ok && bpf_ok && lsm_ok
+                            } else {
+                                false
+                            };
                             let mut listen_guard = listener.listen.lock();
                             if let Some(listen_state) = listen_guard.as_mut() {
                                 let syn_key = tcp_map_key_from_parts(
@@ -11092,6 +12319,11 @@ impl SocketTable {
                                 tcb.snd_mss = cookie_mss;
                                 tcb.rcv_mss = cookie_mss;
                                 tcb.cwnd = initial_cwnd(cookie_mss);
+                                // RFC 7323 §2.2 / RFC 7413 §4.2: initialize peer's unscaled
+                                // send window from the SYN so an early-accepted TFO child can
+                                // immediately write response bytes before the final 3WHS ACK.
+                                tcb.snd_wnd = decode_window(header.window, 0);
+                                tcb.snd_wl1 = header.seq_num;
 
                                 // RFC 7323 Window Scaling - process WSopt from incoming SYN
                                 // If client sent WSopt, we should respond with our own WSopt
@@ -11128,7 +12360,84 @@ impl SocketTable {
                                     None
                                 };
 
+                                // RFC 7413 TCP Fast Open (server side):
+                                // - If listener has `TCP_FASTOPEN` enabled (`qlen > 0`) and SYN carries
+                                //   kind=34:
+                                //   * Valid 8-byte cookie + payload + receive policy ok + pending TFO
+                                //     below `qlen` and accept backlog -> enqueue SYN payload directly
+                                //     into `tcb.recv_buffer`, mark `tcb.tfo_child = true`, and
+                                //     acknowledge `seq + 1 + payload.len()`.
+                                //   * Cookie request (`len == 0`) or invalid cookie -> ignore any SYN
+                                //     payload and issue a fresh 8-byte cookie in the SYN-ACK.
+                                let mut syn_ack_ack_num = header.seq_num.wrapping_add(1);
+                                let mut syn_ack_tfo_opt: Option<TcpOptionKind> = None;
+                                let tfo_qlen = listener.tcp_fastopen_qlen();
+                                if tfo_qlen > 0 {
+                                    if let Some((req_cookie, req_len)) = options.fastopen {
+                                        let peer_key = crate::tcp::tfo_peer_key_v4(src_ip);
+                                        let valid_cookie = usize::from(req_len)
+                                            == crate::tcp::TCP_FASTOPEN_COOKIE_LEN
+                                            && crate::tcp::validate_tfo_cookie(
+                                                listener.net_ns_id.0,
+                                                peer_key,
+                                                &req_cookie[..crate::tcp::TCP_FASTOPEN_COOKIE_LEN],
+                                            );
+                                        if valid_cookie {
+                                            if tfo_payload_policy_ok
+                                                && listen_state.tfo_pending.load(Ordering::Acquire)
+                                                    < tfo_qlen
+                                                && listen_state.accept_queue.len()
+                                                    < listen_state.accept_backlog
+                                                && !payload.is_empty()
+                                                && payload.len() <= usize::from(cookie_mss)
+                                                && payload.len() <= tcb.rcv_wnd as usize
+                                            {
+                                                if let Ok(reserved) = self
+                                                    .try_reserve_ns_recv_staged(
+                                                        listener.net_ns_id,
+                                                        payload.len(),
+                                                    )
+                                                {
+                                                    if tcb
+                                                        .recv_buffer
+                                                        .try_extend_from_slice(payload)
+                                                        .is_ok()
+                                                    {
+                                                        // Transfer the staged namespace recv quota
+                                                        // directly into the child's mirror so no
+                                                        // concurrent socket can evict a zero slot.
+                                                        tcb.ns_charged_recv_bytes = reserved;
+                                                        tcb.tfo_child = true;
+                                                        tcb.rcv_nxt = tcb
+                                                            .rcv_nxt
+                                                            .wrapping_add(payload.len() as u32);
+                                                        syn_ack_ack_num = tcb.rcv_nxt;
+                                                    } else {
+                                                        self.uncharge_ns_recv_residual(
+                                                            listener.net_ns_id,
+                                                            reserved,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        } else if let Some(fresh) = crate::tcp::generate_tfo_cookie(
+                                            listener.net_ns_id.0,
+                                            peer_key,
+                                        ) {
+                                            let mut c16 = [0u8; 16];
+                                            c16[..crate::tcp::TCP_FASTOPEN_COOKIE_LEN]
+                                                .copy_from_slice(&fresh);
+                                            syn_ack_tfo_opt = Some(TcpOptionKind::FastOpen {
+                                                cookie: c16,
+                                                len: crate::tcp::TCP_FASTOPEN_COOKIE_LEN as u8,
+                                            });
+                                        }
+                                    }
+                                }
+
+                                let tfo_charged = tcb.ns_charged_recv_bytes;
                                 if child.attach_tcp(tcb).is_err() {
+                                    self.uncharge_ns_recv_residual(listener.net_ns_id, tfo_charged);
                                     return None;
                                 }
 
@@ -11139,19 +12448,25 @@ impl SocketTable {
                                 let syn_ack_wnd = {
                                     let guard = child.tcp.lock();
                                     if let Some(ts) = guard.as_ref() {
-                                        encode_window(ts.control.rcv_wnd, 0, true)
+                                        encode_window(
+                                        ts.control
+                                            .rcv_wnd
+                                            .saturating_sub(ts.control.recv_buffer.len() as u32),
+                                        0,
+                                        true,
+                                    )
                                     } else {
                                         TCP_DEFAULT_WINDOW
                                     }
                                 };
 
                                 // Build SYN-ACK segment with MSS, SACK-Permitted, optional WSopt,
-                                // and optional RFC 7323 Timestamps.
-                                // RFC 793: SYN consumes 1 sequence number
+                                // optional RFC 7323 Timestamps, and optional RFC 7413 TFO cookie.
+                                // RFC 793: SYN consumes 1 sequence number (+ any accepted TFO payload).
                                 if self.passive_syn_ack_build_faulted() {
                                     return None;
                                 }
-                                let mut syn_ack_opts = [const { TcpOptionKind::Nop }; 6];
+                                let mut syn_ack_opts = [const { TcpOptionKind::Nop }; 7];
                                 let mut opt_count = 0usize;
                                 syn_ack_opts[opt_count] = TcpOptionKind::Mss(cookie_mss);
                                 opt_count += 1;
@@ -11173,13 +12488,17 @@ impl SocketTable {
                                     syn_ack_opts[opt_count] = ts_opt;
                                     opt_count += 1;
                                 }
+                                if let Some(tfo_opt) = syn_ack_tfo_opt {
+                                    syn_ack_opts[opt_count] = tfo_opt;
+                                    opt_count += 1;
+                                }
                                 let syn_ack = try_build_tcp_segment_with_options(
                                     dst_ip,
                                     src_ip,
                                     header.dst_port,
                                     header.src_port,
                                     iss,
-                                    header.seq_num.wrapping_add(1), // ACK = IRS + 1
+                                    syn_ack_ack_num,
                                     TCP_FLAG_SYN | TCP_FLAG_ACK,
                                     syn_ack_wnd,
                                     &syn_ack_opts[..opt_count],
@@ -11688,12 +13007,14 @@ impl SocketTable {
                             ts_recent_age_ms: if sim_ts_peer.is_some() { sim_now_ms } else { 0 },
                             last_ack_sent: peer_rcv_nxt,
                             snd_mss: peer_snd_mss,
+                            wire_snd_mss: 0,
                             cwnd: peer_cwnd,
                             snd_wnd: peer_snd_wnd,
                             snd_wl1: peer_irs,
                             snd_wl2: None,
                             rcv_wnd: control.rcv_wnd,
                             wake_connect: false,
+                            tfo_retransmitted_len: 0,
                         });
 
                         *reply_binding = Some(self.bind_tcp_reply(&sock, token));
@@ -11712,8 +13033,16 @@ impl SocketTable {
                 // without SYN is dropped (RST segments returned above).
                 // Aborting here let a blind peer that guessed the 4-tuple
                 // kill an outbound connect.
-                let expected_ack = tcp_state.control.snd_nxt;
-                if header.ack_num != expected_ack {
+                let syn_ack_min = tcp_state.control.iss.wrapping_add(1);
+                let syn_ack_max = tcp_state.control.snd_nxt;
+                let ack_acceptable = if tcp_state.control.tfo_syn_data_len > 0 {
+                    // RFC 7413 §4.1: peer may ACK only our SYN (`iss + 1`) if it ignored
+                    // SYN data, or any prefix up to `iss + 1 + tfo_syn_data_len` (`snd_nxt`).
+                    seq_ge(header.ack_num, syn_ack_min) && seq_le(header.ack_num, syn_ack_max)
+                } else {
+                    header.ack_num == syn_ack_max
+                };
+                if !ack_acceptable {
                     drop(guard);
                     return self.build_tcp_rst(dst_ip, src_ip, header, payload);
                 }
@@ -11725,7 +13054,6 @@ impl SocketTable {
                 // before mutating negotiation, ACK, or connection state. If
                 // aggregate admission is exhausted, leave the complete SYN-SENT
                 // transaction retryable for the peer's retransmitted SYN-ACK.
-                let peer_rcv_nxt = header.seq_num.wrapping_add(1);
                 let wscale_will_be_enabled =
                     tcp_state.control.wscale_requested && options.window_scale.is_some();
                 let prospective_rcv_wnd = if wscale_will_be_enabled {
@@ -11735,58 +13063,51 @@ impl SocketTable {
                 };
                 let consumed = (tcp_state.control.recv_buffer.len() as u32)
                     .saturating_add(tcp_state.control.ooo_bytes);
-                let available = prospective_rcv_wnd.saturating_sub(consumed);
-                let rcv_scale = if wscale_will_be_enabled {
-                    tcp_state.control.rcv_wscale
-                } else {
-                    0
-                };
-                let handshake_adv_wnd = encode_window(available, rcv_scale, true);
-                let ack_observed_at = self.time_wait_now();
-                let negotiated_ts = if tcp_state.control.ts_requested {
-                    options.timestamps
-                } else {
-                    None
-                };
-                let ack_segment = match negotiated_ts {
-                    Some((peer_tsval, _)) => {
-                        let ack_opts = [
-                            TcpOptionKind::Nop,
-                            TcpOptionKind::Nop,
-                            TcpOptionKind::Timestamps {
-                                ts_val: tcp_state.control.current_ts_val(ack_observed_at),
-                                ts_ecr: peer_tsval,
-                            },
-                        ];
-                        try_build_tcp_segment_with_options(
-                            dst_ip,
-                            src_ip,
-                            header.dst_port,
-                            header.src_port,
-                            tcp_state.control.snd_nxt,
-                            peer_rcv_nxt,
-                            TCP_FLAG_ACK,
-                            handshake_adv_wnd,
-                            &ack_opts,
-                            &[],
-                        )
+                let mut available = prospective_rcv_wnd.saturating_sub(consumed);
+
+                // RFC 7413 §4.2.2: a Fast Open server may carry response bytes directly
+                // inside its SYN-ACK. Immediately reserve the namespace recv quota for
+                // the staged bytes so concurrent handshakes cannot double-claim it and
+                // `commit()` transfers the live charge without panicking.
+                let mut staged_synack_payload: Option<(AdmittedVec<u8>, usize)> = None;
+                let mut accepted_synack_len = 0usize;
+                if !payload.is_empty() && tcp_state.control.tfo_syn_data_len > 0 {
+                    let mut rctx = self.ctx_from_socket(&sock);
+                    rctx.remote = ipv4_to_u64(src_ip.0);
+                    rctx.remote_port = header.src_port;
+                    if hook_net_recv(&sock.label.creator, &rctx, payload.len()).is_ok()
+                        && payload.len() <= available as usize
+                    {
+                        if let Ok(reserved) =
+                            self.try_reserve_ns_recv_staged(sock.net_ns_id, payload.len())
+                        {
+                            if tcp_state
+                                .control
+                                .recv_buffer
+                                .ensure_capacity_for(payload.len())
+                                .is_ok()
+                            {
+                                if let Ok(copy) = AdmittedVec::try_copy_from_slice(
+                                    HeapClass::SocketPayload,
+                                    payload,
+                                ) {
+                                    accepted_synack_len = payload.len();
+                                    available =
+                                        available.saturating_sub(accepted_synack_len as u32);
+                                    staged_synack_payload = Some((copy, reserved));
+                                } else {
+                                    self.uncharge_ns_recv_residual(sock.net_ns_id, reserved);
+                                }
+                            } else {
+                                self.uncharge_ns_recv_residual(sock.net_ns_id, reserved);
+                            }
+                        }
                     }
-                    None => try_build_tcp_segment_admitted(
-                        dst_ip,
-                        src_ip,
-                        header.dst_port,
-                        header.src_port,
-                        tcp_state.control.snd_nxt,
-                        peer_rcv_nxt,
-                        TCP_FLAG_ACK,
-                        handshake_adv_wnd,
-                        &[],
-                    ),
-                };
-                let ack_segment = match ack_segment {
-                    Ok(segment) => segment,
-                    Err(_) => return None,
-                };
+                }
+                let peer_rcv_nxt = header
+                    .seq_num
+                    .wrapping_add(1)
+                    .wrapping_add(accepted_synack_len as u32);
 
                 let peer_snd_wscale = if tcp_state.control.wscale_requested {
                     options
@@ -11803,48 +13124,218 @@ impl SocketTable {
                     }
                     None => (tcp_state.control.snd_mss, tcp_state.control.cwnd),
                 };
-
-                // Accept the remote's ISN and transition to ESTABLISHED
-                // Ignore SYN-ACK payload (not buffered, breaks integrity)
-                // RFC 793: SYN consumes 1 sequence number only.
-                // TCP Fast Open (RFC 7413) would require explicit negotiation and
-                // buffering of early data before ACKing, which we don't support.
-
-                // RFC 7323 Window Scaling - process WSopt from SYN-ACK
-                // Window scaling is ONLY negotiated if we sent WSopt in our SYN
-                // AND the peer includes WSopt in their SYN-ACK.
-                // Negotiation is staged below and becomes visible at queue commit.
-
-                // RFC 2018: SACK negotiation — record peer's SACK capability.
-                // SACK is active only when both sides exchanged SACK-Permitted
-                // during the SYN/SYN-ACK handshake.
-                // SACK negotiation is likewise provisional until queue commit.
-                // Process peer MSS from SYN-ACK. Without this,
-                // snd_mss stays at TCP_DEFAULT_MSS (536) for ALL connect()-initiated
-                // connections → initial_cwnd = 536 × 10 = 5360 bytes instead of
-                // 1460 × 10 = 14600 bytes, throttling throughput ~60% in slow-start.
-                // MSS/cwnd negotiation is staged in the pending snapshot.
-
-                // Initialize send window from SYN-ACK (window field is never scaled on SYNs)
-                // RFC 7323 Section 2.2: Scaling takes effect only after SYN exchange completes
                 let peer_snd_wnd = decode_window(
                     header.window,
                     0, // RFC 7323: SYN/SYN-ACK window is unscaled
                 );
+                let negotiated_ts = if tcp_state.control.ts_requested {
+                    options.timestamps
+                } else {
+                    None
+                };
+                let ts_opt_len: usize = if negotiated_ts.is_some() { 12 } else { 0 };
+                // RFC 6691 §2: size the 3rd-ACK inline replay and any split remaining TFO
+                // segments using the wire `raw_mss` advertised in this SYN-ACK minus
+                // active timestamp option bytes.
+                let wire_mss = options
+                    .raw_mss
+                    .unwrap_or(peer_snd_mss)
+                    .min(TCP_ETHERNET_MSS);
+                let effective_wire_seg = usize::from(wire_mss).saturating_sub(ts_opt_len);
+
+                // RFC 7413 §4.2.2: if the server did not acknowledge all TFO SYN data,
+                // start the 3rd handshake ACK at `header.ack_num` (first unacknowledged
+                // byte, never past the peer's receive window) and retransmit as much of
+                // the unacknowledged prefix inline as `min(peer_snd_wnd, wire_mss - ts)`
+                // permits, pre-segmenting any remaining tail into `<= effective_wire_seg`
+                // chunks for timer retransmission.
+                let ack_seq = if tcp_state.control.tfo_syn_data_len > 0
+                    && header.ack_num != tcp_state.control.snd_nxt
+                {
+                    header.ack_num
+                } else {
+                    tcp_state.control.snd_nxt
+                };
+                let ack_observed_at = self.time_wait_now();
+                let (tfo_unacked_slice, tfo_partial_ack): (&[u8], bool) =
+                    if tcp_state.control.tfo_syn_data_len > 0
+                        && header.ack_num != tcp_state.control.snd_nxt
+                    {
+                        if let Some(front) = tcp_state.control.send_buffer.get(0) {
+                            let off = header.ack_num.wrapping_sub(front.seq) as usize;
+                            if off < front.data.len() {
+                                (&front.data.as_slice()[off..], off > 0)
+                            } else {
+                                (&[], false)
+                            }
+                        } else {
+                            (&[], false)
+                        }
+                    } else {
+                        (&[], false)
+                    };
+                let max_inline_resend = (peer_snd_wnd as usize).min(effective_wire_seg);
+                let tfo_inline_resend =
+                    &tfo_unacked_slice[..tfo_unacked_slice.len().min(max_inline_resend)];
+
+                // Pre-build MSS-sized replacement segments whenever the peer partially
+                // acknowledged TFO SYN bytes, when unacked bytes remain past the 3rd-ACK
+                // inline replay, or when the unacked slice exceeds `effective_wire_seg`.
+                let mut staged_tfo_segments: Option<AdmittedVec<crate::tcp::TcpSegment>> = None;
+                if !tfo_unacked_slice.is_empty()
+                    && (tfo_partial_ack
+                        || tfo_inline_resend.len() < tfo_unacked_slice.len()
+                        || tfo_unacked_slice.len() > effective_wire_seg.max(1))
+                {
+                    let chunk_lim = effective_wire_seg.max(1);
+                    let mut segs: AdmittedVec<crate::tcp::TcpSegment> =
+                        AdmittedVec::new(HeapClass::SocketPayload);
+                    let mut pos = 0usize;
+                    let mut build_ok = true;
+                    if !tfo_inline_resend.is_empty() {
+                        match AdmittedVec::try_copy_from_slice(
+                            HeapClass::SocketPayload,
+                            tfo_inline_resend,
+                        ) {
+                            Ok(buf) => {
+                                let seg = crate::tcp::TcpSegment {
+                                    seq: header.ack_num,
+                                    data: buf,
+                                    sent_at: ack_observed_at,
+                                    retrans_count: 0,
+                                    sacked: false,
+                                    lost: false,
+                                    retransmit_pending: false,
+                                    retransmit_in_flight: false,
+                                    retransmit_requires_rto: false,
+                                    tx_reject_count: 0,
+                                    retry_not_before_ms: 0,
+                                };
+                                if segs.try_push(seg).is_err() {
+                                    build_ok = false;
+                                }
+                                pos = tfo_inline_resend.len();
+                            }
+                            Err(_) => build_ok = false,
+                        }
+                    }
+                    while build_ok && pos < tfo_unacked_slice.len() {
+                        let end = (pos + chunk_lim).min(tfo_unacked_slice.len());
+                        match AdmittedVec::try_copy_from_slice(
+                            HeapClass::SocketPayload,
+                            &tfo_unacked_slice[pos..end],
+                        ) {
+                            Ok(buf) => {
+                                let seg = crate::tcp::TcpSegment {
+                                    seq: header.ack_num.wrapping_add(pos as u32),
+                                    data: buf,
+                                    sent_at: ack_observed_at,
+                                    retrans_count: 0,
+                                    sacked: false,
+                                    lost: false,
+                                    // RFC 9293 §3.8.6.1: keep TFO tail behind a zero window
+                                    // out of active loss recovery until a window update opens
+                                    // `snd_wnd` or a persist probe runs.
+                                    retransmit_pending: peer_snd_wnd > 0,
+                                    retransmit_in_flight: false,
+                                    retransmit_requires_rto: false,
+                                    tx_reject_count: 0,
+                                    retry_not_before_ms: 0,
+                                };
+                                if segs.try_push(seg).is_err() {
+                                    build_ok = false;
+                                }
+                                pos = end;
+                            }
+                            Err(_) => build_ok = false,
+                        }
+                    }
+                    if build_ok {
+                        staged_tfo_segments = Some(segs);
+                    }
+                }
+
+                let rcv_scale = if wscale_will_be_enabled {
+                    tcp_state.control.rcv_wscale
+                } else {
+                    0
+                };
+                let handshake_adv_wnd = encode_window(available, rcv_scale, true);
+                let ack_segment = match negotiated_ts {
+                    Some((peer_tsval, _)) => {
+                        let ack_opts = [
+                            TcpOptionKind::Nop,
+                            TcpOptionKind::Nop,
+                            TcpOptionKind::Timestamps {
+                                ts_val: tcp_state.control.current_ts_val(ack_observed_at),
+                                ts_ecr: peer_tsval,
+                            },
+                        ];
+                        try_build_tcp_segment_with_options(
+                            dst_ip,
+                            src_ip,
+                            header.dst_port,
+                            header.src_port,
+                            ack_seq,
+                            peer_rcv_nxt,
+                            TCP_FLAG_ACK,
+                            handshake_adv_wnd,
+                            &ack_opts,
+                            tfo_inline_resend,
+                        )
+                    }
+                    None => try_build_tcp_segment_admitted(
+                        dst_ip,
+                        src_ip,
+                        header.dst_port,
+                        header.src_port,
+                        ack_seq,
+                        peer_rcv_nxt,
+                        TCP_FLAG_ACK,
+                        handshake_adv_wnd,
+                        tfo_inline_resend,
+                    ),
+                };
+                let tfo_retransmitted_len = tfo_inline_resend.len() as u16;
+                let ack_segment = match ack_segment {
+                    Ok(segment) => segment,
+                    Err(_) => {
+                        if let Some((_, reserved)) = staged_synack_payload {
+                            self.uncharge_ns_recv_residual(sock.net_ns_id, reserved);
+                        }
+                        return None;
+                    }
+                };
+                if let Some(ref segs) = staged_tfo_segments {
+                    if tcp_state
+                        .control
+                        .send_buffer
+                        .ensure_capacity_for(segs.len())
+                        .is_err()
+                    {
+                        staged_tfo_segments = None;
+                    }
+                }
 
                 let token = match next_nonzero_generation(&NEXT_TCP_EGRESS_TOKEN) {
                     Ok(token) => token,
-                    Err(_) => return None,
+                    Err(_) => {
+                        if let Some((_, reserved)) = staged_synack_payload {
+                            self.uncharge_ns_recv_residual(sock.net_ns_id, reserved);
+                        }
+                        return None;
+                    }
                 };
 
-                // RFC 793 semantics - if window scaling was not negotiated,
-                // cap receive window to 16 bits to avoid accepting more data than
-                // we can advertise without scaling. This ensures sequence/window
-                // checks remain consistent with advertised window.
+                if let Some((_, old_reserved)) = tcp_state.pending_synack_payload.take() {
+                    self.uncharge_ns_recv_residual(sock.net_ns_id, old_reserved);
+                }
+                tcp_state.pending_synack_payload = staged_synack_payload;
+                tcp_state.pending_tfo_segments = staged_tfo_segments;
                 tcp_state.control.pending_reply_token = Some(token);
                 tcp_state.control.pending_handshake = Some(PendingHandshakeCommit {
                     response_flags: TCP_FLAG_ACK,
-                    response_seq: tcp_state.control.snd_nxt,
+                    response_seq: ack_seq,
                     response_ack: peer_rcv_nxt,
                     target_state: TcpState::Established,
                     irs: header.seq_num,
@@ -11862,17 +13353,43 @@ impl SocketTable {
                     },
                     last_ack_sent: peer_rcv_nxt,
                     snd_mss: peer_snd_mss,
+                    wire_snd_mss: wire_mss,
                     cwnd: peer_cwnd,
                     snd_wnd: peer_snd_wnd,
                     snd_wl1: header.seq_num,
                     snd_wl2: Some(header.ack_num),
                     rcv_wnd: prospective_rcv_wnd,
                     wake_connect: true,
+                    tfo_retransmitted_len,
                 });
 
                 // Wake is deferred until transmit_prepared_reply commits.
                 *reply_binding = Some(self.bind_tcp_reply(&sock, token));
                 drop(guard);
+                // RFC 7413 §4.1.3: cache any valid peer TFO cookie (4..=16 bytes, even)
+                // issued by the server in SYN-ACK strictly outside the `sock.tcp` lock,
+                // using the unclamped wire `raw_mss` so peers advertising < 536 bytes are
+                // respected verbatim.
+                let peer_key = crate::tcp::tfo_peer_key_v4(src_ip);
+                if let Some((cookie, clen)) = options.fastopen {
+                    let clen_usize = usize::from(clen);
+                    if clen_usize >= crate::tcp::TCP_FASTOPEN_COOKIE_MIN
+                        && clen_usize <= crate::tcp::TCP_FASTOPEN_COOKIE_MAX
+                        && (clen_usize & 1) == 0
+                    {
+                        crate::tcp::tfo_cache_store(
+                            sock.net_ns_id.0,
+                            peer_key,
+                            cookie,
+                            clen,
+                            options.raw_mss,
+                        );
+                    } else if let Some(mss) = options.raw_mss {
+                        crate::tcp::tfo_cache_update_mss(sock.net_ns_id.0, peer_key, mss);
+                    }
+                } else if let Some(mss) = options.raw_mss {
+                    crate::tcp::tfo_cache_update_mss(sock.net_ns_id.0, peer_key, mss);
+                }
 
                 Some(ack_segment)
             }
@@ -11973,14 +13490,12 @@ impl SocketTable {
                         decode_window(header.window, tcp_state.control.effective_snd_wscale());
 
                     // Use seq_gt/seq_ge for wraparound-safe window update (RFC 793)
-                    if seq_gt(header.seq_num, tcp_state.control.snd_wl1)
-                        || (header.seq_num == tcp_state.control.snd_wl1
-                            && seq_ge(header.ack_num, tcp_state.control.snd_wl2))
-                    {
-                        tcp_state.control.snd_wnd = peer_adv_wnd;
-                        tcp_state.control.snd_wl1 = header.seq_num;
-                        tcp_state.control.snd_wl2 = header.ack_num;
-                    }
+                    Self::apply_peer_window_update(
+                        &mut tcp_state.control,
+                        peer_adv_wnd,
+                        header.seq_num,
+                        header.ack_num,
+                    );
 
                     // Defer sender/EPOLLOUT wakeup until after drop(guard)
                     // (calling wake_tcp_waiters under sock.tcp would re-lock sock.tcp)
@@ -12402,16 +13917,14 @@ impl SocketTable {
                         self.time_wait_now(),
                     );
 
-                    if seq_gt(header.seq_num, tcp_state.control.snd_wl1)
-                        || (header.seq_num == tcp_state.control.snd_wl1
-                            && seq_ge(header.ack_num, tcp_state.control.snd_wl2))
-                    {
-                        // Apply window scaling when updating send window
-                        tcp_state.control.snd_wnd =
-                            decode_window(header.window, tcp_state.control.effective_snd_wscale());
-                        tcp_state.control.snd_wl1 = header.seq_num;
-                        tcp_state.control.snd_wl2 = header.ack_num;
-                    }
+                    let peer_adv_wnd =
+                        decode_window(header.window, tcp_state.control.effective_snd_wscale());
+                    Self::apply_peer_window_update(
+                        &mut tcp_state.control,
+                        peer_adv_wnd,
+                        header.seq_num,
+                        header.ack_num,
+                    );
                 } else {
                     let dup_ack = self.build_tcb_ack(
                         &mut tcp_state.control,
@@ -12807,16 +14320,14 @@ impl SocketTable {
                         self.time_wait_now(),
                     );
 
-                    if seq_gt(header.seq_num, tcp_state.control.snd_wl1)
-                        || (header.seq_num == tcp_state.control.snd_wl1
-                            && seq_ge(header.ack_num, tcp_state.control.snd_wl2))
-                    {
-                        // Apply window scaling when updating send window
-                        tcp_state.control.snd_wnd =
-                            decode_window(header.window, tcp_state.control.effective_snd_wscale());
-                        tcp_state.control.snd_wl1 = header.seq_num;
-                        tcp_state.control.snd_wl2 = header.ack_num;
-                    }
+                    let peer_adv_wnd =
+                        decode_window(header.window, tcp_state.control.effective_snd_wscale());
+                    Self::apply_peer_window_update(
+                        &mut tcp_state.control,
+                        peer_adv_wnd,
+                        header.seq_num,
+                        header.ack_num,
+                    );
                 } else {
                     let dup_ack = self.build_tcb_ack(
                         &mut tcp_state.control,
@@ -13176,16 +14687,14 @@ impl SocketTable {
                         self.time_wait_now(),
                     );
 
-                    if seq_gt(header.seq_num, tcp_state.control.snd_wl1)
-                        || (header.seq_num == tcp_state.control.snd_wl1
-                            && seq_ge(header.ack_num, tcp_state.control.snd_wl2))
-                    {
-                        // Apply window scaling when updating send window
-                        tcp_state.control.snd_wnd =
-                            decode_window(header.window, tcp_state.control.effective_snd_wscale());
-                        tcp_state.control.snd_wl1 = header.seq_num;
-                        tcp_state.control.snd_wl2 = header.ack_num;
-                    }
+                    let peer_adv_wnd =
+                        decode_window(header.window, tcp_state.control.effective_snd_wscale());
+                    Self::apply_peer_window_update(
+                        &mut tcp_state.control,
+                        peer_adv_wnd,
+                        header.seq_num,
+                        header.ack_num,
+                    );
                 } else {
                     let dup_ack = self.build_tcb_ack(
                         &mut tcp_state.control,
@@ -13269,16 +14778,14 @@ impl SocketTable {
                         self.time_wait_now(),
                     );
 
-                    if seq_gt(header.seq_num, tcp_state.control.snd_wl1)
-                        || (header.seq_num == tcp_state.control.snd_wl1
-                            && seq_ge(header.ack_num, tcp_state.control.snd_wl2))
-                    {
-                        // Apply window scaling when updating send window
-                        tcp_state.control.snd_wnd =
-                            decode_window(header.window, tcp_state.control.effective_snd_wscale());
-                        tcp_state.control.snd_wl1 = header.seq_num;
-                        tcp_state.control.snd_wl2 = header.ack_num;
-                    }
+                    let peer_adv_wnd =
+                        decode_window(header.window, tcp_state.control.effective_snd_wscale());
+                    Self::apply_peer_window_update(
+                        &mut tcp_state.control,
+                        peer_adv_wnd,
+                        header.seq_num,
+                        header.ack_num,
+                    );
                 } else {
                     let dup_ack = self.build_tcb_ack(
                         &mut tcp_state.control,
@@ -13374,16 +14881,14 @@ impl SocketTable {
                         self.time_wait_now(),
                     );
 
-                    if seq_gt(header.seq_num, tcp_state.control.snd_wl1)
-                        || (header.seq_num == tcp_state.control.snd_wl1
-                            && seq_ge(header.ack_num, tcp_state.control.snd_wl2))
-                    {
-                        // Apply window scaling when updating send window
-                        tcp_state.control.snd_wnd =
-                            decode_window(header.window, tcp_state.control.effective_snd_wscale());
-                        tcp_state.control.snd_wl1 = header.seq_num;
-                        tcp_state.control.snd_wl2 = header.ack_num;
-                    }
+                    let peer_adv_wnd =
+                        decode_window(header.window, tcp_state.control.effective_snd_wscale());
+                    Self::apply_peer_window_update(
+                        &mut tcp_state.control,
+                        peer_adv_wnd,
+                        header.seq_num,
+                        header.ack_num,
+                    );
                 } else {
                     let dup_ack = self.build_tcb_ack(
                         &mut tcp_state.control,
@@ -13502,8 +15007,21 @@ impl SocketTable {
                 );
 
                 if tcp_state.control.passive_open {
+                    let detached_tfo = tcp_state.control.tfo_detached_from_listener;
                     drop(guard);
-                    return self.process_passive_final_ack(
+                    if detached_tfo {
+                        return self.process_detached_tfo_final_ack(
+                            &sock,
+                            src_ip,
+                            dst_ip,
+                            header,
+                            payload,
+                            options,
+                            reply_binding,
+                            ingress_handshake_committed,
+                        );
+                    }
+                    let res = self.process_passive_final_ack(
                         &sock,
                         net_ns_id,
                         src_ip,
@@ -13515,6 +15033,30 @@ impl SocketTable {
                         reply_binding,
                         ingress_handshake_committed,
                     );
+                    if res.is_some() || *ingress_handshake_committed {
+                        return res;
+                    }
+                    // Handle race where `accept()` detached this early TFO child from
+                    // the listener's `syn_queue` right after we dropped `guard`: follow
+                    // ownership to the detached handler so the valid ACK or retransmitted
+                    // SYN is never dropped.
+                    let now_detached = sock.tcp.lock().as_ref().is_some_and(|ts| {
+                        ts.control.state == TcpState::SynReceived
+                            && ts.control.tfo_detached_from_listener
+                    });
+                    if now_detached {
+                        return self.process_detached_tfo_final_ack(
+                            &sock,
+                            src_ip,
+                            dst_ip,
+                            header,
+                            payload,
+                            options,
+                            reply_binding,
+                            ingress_handshake_committed,
+                        );
+                    }
+                    return None;
                 }
 
                 // Handle retransmitted SYN: resend cached SYN-ACK
@@ -13533,7 +15075,12 @@ impl SocketTable {
                         if let Some(listen_state) = listen_guard.as_ref() {
                             if let Some(pending) = listen_state.get_syn(&syn_key) {
                                 drop(guard);
-                                return Self::try_clone_wire_segment(pending.syn_ack.as_slice());
+                                return Self::build_syn_ack_retry(
+                                    pending.syn_ack.as_slice(),
+                                    dst_ip,
+                                    src_ip,
+                                    options.fastopen.is_none(),
+                                );
                             }
                         }
                     }
@@ -13848,7 +15395,12 @@ impl SocketTable {
         if is_syn && !is_ack {
             let retry = {
                 let pending = listen_state.get_syn(&syn_key)?;
-                Self::try_clone_wire_segment(pending.syn_ack.as_slice())?
+                Self::build_syn_ack_retry(
+                    pending.syn_ack.as_slice(),
+                    dst_ip,
+                    src_ip,
+                    options.fastopen.is_none(),
+                )?
             };
             let token = next_nonzero_generation(&NEXT_TCP_EGRESS_TOKEN).ok()?;
             let mut child_guard = sock.tcp.lock();
@@ -13875,14 +15427,76 @@ impl SocketTable {
             return None;
         }
 
-        let ack_valid = header.ack_num == child.control.snd_nxt;
+        // RFC 7323 §5.2 PAWS & §4.3 TS.Recent / §4.1 RTTM on completing 3rd ACK.
+        let now_ms = self.time_wait_now();
+        // Validate receive sequence BEFORE ACK for early-accepted TFO children
+        // (RFC 9293 §3.10.7.4): an old duplicate segment from a prior connection
+        // or reordered data/FIN must never close/reset an already-accepted socket;
+        // acknowledge `rcv_nxt` so the peer can retransmit cleanly.
         let recv_wnd = child.control.rcv_wnd.max(1);
+        let in_window = seq_in_window(header.seq_num, child.control.rcv_nxt, recv_wnd);
+        let ack_valid = if child.control.tfo_accepted_early {
+            seq_ge(header.ack_num, child.control.iss.wrapping_add(1))
+                && seq_le(header.ack_num, child.control.snd_nxt)
+        } else {
+            header.ack_num == child.control.snd_nxt
+        };
         let sequence_valid = if payload.is_empty() && header.flags & TCP_FLAG_FIN == 0 {
-            seq_in_window(header.seq_num, child.control.rcv_nxt, recv_wnd)
+            in_window
         } else {
             header.seq_num == child.control.rcv_nxt
         };
-        if !ack_valid || !sequence_valid {
+        if child.control.tfo_accepted_early {
+            if !in_window {
+                let adv_wnd = Self::current_adv_window(&child.control);
+                let ack_seq = child.control.snd_nxt;
+                let rcv_nxt = child.control.rcv_nxt;
+                return Self::try_build_tcb_segment(
+                    &mut child.control,
+                    dst_ip,
+                    src_ip,
+                    header.dst_port,
+                    header.src_port,
+                    ack_seq,
+                    rcv_nxt,
+                    TCP_FLAG_ACK,
+                    adv_wnd,
+                    &[],
+                    now_ms,
+                )
+                .ok();
+            }
+            if !ack_valid {
+                child.control.state = TcpState::Closed;
+                child.control.pending_reply_token = None;
+                let retired = listen_state.take_syn(&syn_key, self);
+                drop(child_guard);
+                drop(listen_guard);
+                drop(retired);
+                sock.mark_closed();
+                self.cleanup_tcp_connection(sock);
+                return self.build_tcp_rst(dst_ip, src_ip, header, payload);
+            }
+            if !sequence_valid {
+                let adv_wnd = Self::current_adv_window(&child.control);
+                let ack_seq = child.control.snd_nxt;
+                let rcv_nxt = child.control.rcv_nxt;
+                return Self::try_build_tcb_segment(
+                    &mut child.control,
+                    dst_ip,
+                    src_ip,
+                    header.dst_port,
+                    header.src_port,
+                    ack_seq,
+                    rcv_nxt,
+                    TCP_FLAG_ACK,
+                    adv_wnd,
+                    &[],
+                    now_ms,
+                )
+                .ok();
+            }
+        } else if !ack_valid || !sequence_valid {
             child.control.state = TcpState::Closed;
             child.control.pending_reply_token = None;
             let retired = listen_state.take_syn(&syn_key, self);
@@ -13894,8 +15508,6 @@ impl SocketTable {
             return self.build_tcp_rst(dst_ip, src_ip, header, payload);
         }
 
-        // RFC 7323 §5.2 PAWS & §4.3 TS.Recent / §4.1 RTTM on completing 3rd ACK.
-        let now_ms = self.time_wait_now();
         if child.control.timestamps_enabled() {
             let Some((seg_ts_val, seg_ts_ecr)) = options.timestamps else {
                 return None;
@@ -13909,25 +15521,30 @@ impl SocketTable {
             child.control.update_rtt_from_timestamp(seg_ts_ecr, now_ms);
         }
 
-        if !listen_state.try_reserve_accept_slot() {
+        let already_accepted = child.control.tfo_accepted_early;
+        if !already_accepted && !listen_state.try_reserve_accept_slot() {
             return None;
         }
 
-        if self
-            .try_charge_ns_recv_gate(sock.net_ns_id, &child.control, payload.len())
-            .is_err()
-        {
-            listen_state.cancel_accept_slot();
-            return None;
-        }
+        let reserved_recv = match self.try_reserve_ns_recv_staged(sock.net_ns_id, payload.len()) {
+            Ok(reserved) => reserved,
+            Err(_) => {
+                if !already_accepted {
+                    listen_state.cancel_accept_slot();
+                }
+                return None;
+            }
+        };
         if child
             .control
             .recv_buffer
             .ensure_capacity_for(payload.len())
             .is_err()
         {
-            self.reconcile_ns_recv(sock.net_ns_id, &mut child.control);
-            listen_state.cancel_accept_slot();
+            self.uncharge_ns_recv_residual(sock.net_ns_id, reserved_recv);
+            if !already_accepted {
+                listen_state.cancel_accept_slot();
+            }
             return None;
         }
 
@@ -13948,11 +15565,13 @@ impl SocketTable {
             .len()
             .saturating_add(payload.len());
         let prospective_window = committed_rcv_wnd.saturating_sub(prospective_used as u32);
-        let response = if payload.is_empty() && !fin {
+        let send_pending_fin = child.control.tfo_close_pending && !child.control.fin_sent;
+        let response = if payload.is_empty() && !fin && !send_pending_fin {
             None
         } else {
             let ack_seq = child.control.snd_nxt;
             let adv_wnd = Self::encode_adv_window(&child.control, prospective_window);
+            let resp_flags = TCP_FLAG_ACK | if send_pending_fin { TCP_FLAG_FIN } else { 0 };
             match Self::try_build_tcb_segment(
                 &mut child.control,
                 dst_ip,
@@ -13961,7 +15580,7 @@ impl SocketTable {
                 header.src_port,
                 ack_seq,
                 prospective_rcv_nxt,
-                TCP_FLAG_ACK,
+                resp_flags,
                 adv_wnd,
                 &[],
                 now_ms,
@@ -13971,8 +15590,10 @@ impl SocketTable {
                     Some(packet)
                 }
                 Err(_) => {
-                    self.reconcile_ns_recv(sock.net_ns_id, &mut child.control);
-                    listen_state.cancel_accept_slot();
+                    self.uncharge_ns_recv_residual(sock.net_ns_id, reserved_recv);
+                    if !already_accepted {
+                        listen_state.cancel_accept_slot();
+                    }
                     return None;
                 }
             }
@@ -13985,12 +15606,10 @@ impl SocketTable {
                 .try_extend_from_slice(payload)
                 .is_err()
             {
-                // The capacity reservation above is a proof obligation, not a
-                // reason to trust an infallible API.  If the allocator or a
-                // future buffer implementation disagrees, roll back the
-                // namespace charge and the accept reservation and fail closed.
-                self.reconcile_ns_recv(sock.net_ns_id, &mut child.control);
-                listen_state.cancel_accept_slot();
+                self.uncharge_ns_recv_residual(sock.net_ns_id, reserved_recv);
+                if !already_accepted {
+                    listen_state.cancel_accept_slot();
+                }
                 child.control.state = TcpState::Closed;
                 child.control.pending_reply_token = None;
                 drop(child_guard);
@@ -13999,7 +15618,10 @@ impl SocketTable {
                 self.cleanup_tcp_connection(sock);
                 return None;
             }
-            self.reconcile_ns_recv(sock.net_ns_id, &mut child.control);
+            child.control.ns_charged_recv_bytes = child
+                .control
+                .ns_charged_recv_bytes
+                .saturating_add(reserved_recv);
         }
         self.handle_ack_reconciled(
             sock,
@@ -14014,19 +15636,35 @@ impl SocketTable {
         child.control.rcv_nxt = prospective_rcv_nxt;
         child.control.established_at = self.time_wait_now();
         child.control.last_activity = child.control.established_at;
-        child.control.state = if fin {
-            child.control.fin_received = true;
-            TcpState::CloseWait
+        if send_pending_fin {
+            child.control.snd_nxt = child.control.snd_nxt.wrapping_add(1);
+            child.control.fin_sent = true;
+            child.control.fin_sent_time = now_ms;
+            child.control.fin_retries = 0;
+            child.control.tfo_close_pending = false;
+            child.control.state = if fin {
+                child.control.fin_received = true;
+                TcpState::LastAck
+            } else {
+                TcpState::FinWait1
+            };
         } else {
-            TcpState::Established
-        };
+            child.control.state = if fin {
+                child.control.fin_received = true;
+                TcpState::CloseWait
+            } else {
+                TcpState::Established
+            };
+        }
 
         let Some(pending) = listen_state.take_syn(&syn_key, self) else {
             // A malformed/stale final ACK must never turn an
             // attacker-reachable state mismatch into a kernel panic.  The
             // accept slot and receive charge are rolled back before teardown.
             self.reconcile_ns_recv(sock.net_ns_id, &mut child.control);
-            listen_state.cancel_accept_slot();
+            if !already_accepted {
+                listen_state.cancel_accept_slot();
+            }
             child.control.state = TcpState::Closed;
             child.control.pending_reply_token = None;
             drop(child_guard);
@@ -14040,7 +15678,9 @@ impl SocketTable {
             // but retaining a checked rollback protects the invariant if a
             // future lookup path changes its ownership semantics.
             self.reconcile_ns_recv(sock.net_ns_id, &mut child.control);
-            listen_state.cancel_accept_slot();
+            if !already_accepted {
+                listen_state.cancel_accept_slot();
+            }
             child.control.state = TcpState::Closed;
             child.control.pending_reply_token = None;
             drop(child_guard);
@@ -14055,27 +15695,286 @@ impl SocketTable {
             syn_ack: retired_syn_ack,
             ..
         } = pending;
-        if !listen_state.publish_accept_reserved(accept_sock) {
-            // Publication failure is a normal resource error,
-            // not an invariant worth panicking over.  `publish_accept_reserved`
-            // has already returned the active-connection reservation on this
-            // branch; the SYN reservation was returned by `take_syn` above.
-            self.reconcile_ns_recv(sock.net_ns_id, &mut child.control);
-            child.control.state = TcpState::Closed;
-            child.control.pending_reply_token = None;
-            drop(child_guard);
-            drop(listen_guard);
-            drop(retired_syn_ack);
-            sock.mark_closed();
-            self.cleanup_tcp_connection(sock);
-            return None;
+        if !already_accepted {
+            if !listen_state.publish_accept_reserved(accept_sock) {
+                // Publication failure is a normal resource error,
+                // not an invariant worth panicking over.  `publish_accept_reserved`
+                // has already returned the active-connection reservation on this
+                // branch; the SYN reservation was returned by `take_syn` above.
+                self.reconcile_ns_recv(sock.net_ns_id, &mut child.control);
+                child.control.state = TcpState::Closed;
+                child.control.pending_reply_token = None;
+                drop(child_guard);
+                drop(listen_guard);
+                drop(retired_syn_ack);
+                sock.mark_closed();
+                self.cleanup_tcp_connection(sock);
+                return None;
+            }
+            listen_state.waiters().wake_one();
+        } else {
+            drop(accept_sock);
         }
-        listen_state.waiters().wake_one();
 
         let wake_data = !payload.is_empty() || fin;
         drop(child_guard);
         drop(listen_guard);
         drop(retired_syn_ack);
+        *ingress_handshake_committed = true;
+        if wake_data {
+            sock.wake_tcp_data_waiters();
+        }
+        sock.wake_tcp_waiters();
+        response
+    }
+
+    /// Complete the final 3WHS ACK for an early-accepted RFC 7413 TFO child whose
+    /// ownership has already been transferred from the listener's `syn_queue` to
+    /// the accepting application (so it completes even after the listener closes).
+    #[allow(clippy::too_many_arguments)]
+    fn process_detached_tfo_final_ack(
+        &self,
+        sock: &SocketArc,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        header: &TcpHeader,
+        payload: &[u8],
+        options: &TcpOptions,
+        reply_binding: &mut Option<TcpReplyBinding>,
+        ingress_handshake_committed: &mut bool,
+    ) -> Option<WirePacket> {
+        let is_syn = header.flags & TCP_FLAG_SYN != 0;
+        let is_ack = header.flags & TCP_FLAG_ACK != 0;
+        // RFC 7413 §4.2.2: if the initial SYN-ACK was lost after early `accept()`,
+        // retransmit the cached SYN-ACK owned by the detached child on repeated SYN,
+        // binding the reply to a fresh egress token so closing the child aborts TX.
+        if is_syn && !is_ack {
+            let mut child_guard = sock.tcp.lock();
+            if let Some(child) = child_guard.as_mut() {
+                if child.control.state == TcpState::SynReceived
+                    && child.control.tfo_detached_from_listener
+                {
+                    if let Some(ref detached) = child.detached_tfo_syn {
+                        let pkt = Self::build_syn_ack_retry(
+                            detached.syn_ack.as_slice(),
+                            dst_ip,
+                            src_ip,
+                            options.fastopen.is_none(),
+                        )?;
+                        let token = next_nonzero_generation(&NEXT_TCP_EGRESS_TOKEN).ok()?;
+                        child.control.pending_reply_token = Some(token);
+                        *reply_binding = Some(self.bind_tcp_reply(sock, token));
+                        return Some(pkt);
+                    }
+                }
+            }
+            return None;
+        }
+        if !is_ack {
+            return None;
+        }
+        if !payload.is_empty() {
+            let mut ctx = self.ctx_from_socket(sock);
+            ctx.remote = ipv4_to_u64(src_ip.0);
+            ctx.remote_port = header.src_port;
+            if hook_net_recv(&sock.label.creator, &ctx, payload.len()).is_err() {
+                return None;
+            }
+        }
+        let mut child_guard = sock.tcp.lock();
+        let child = child_guard.as_mut()?;
+        if child.control.state != TcpState::SynReceived
+            || !child.control.tfo_detached_from_listener
+            || !child.control.passive_egress_confirmed
+        {
+            return None;
+        }
+        let now_ms = self.time_wait_now();
+        let recv_wnd = child.control.rcv_wnd.max(1);
+        let in_window = seq_in_window(header.seq_num, child.control.rcv_nxt, recv_wnd);
+        // RFC 9293 §3.10.7.4: validate receive sequence BEFORE ACK so a delayed
+        // segment from a prior connection on the same 4-tuple cannot close an
+        // already-accepted Fast Open child; reply with a duplicate ACK instead.
+        if !in_window {
+            let adv_wnd = Self::current_adv_window(&child.control);
+            let ack_seq = child.control.snd_nxt;
+            let rcv_nxt = child.control.rcv_nxt;
+            return Self::try_build_tcb_segment(
+                &mut child.control,
+                dst_ip,
+                src_ip,
+                header.dst_port,
+                header.src_port,
+                ack_seq,
+                rcv_nxt,
+                TCP_FLAG_ACK,
+                adv_wnd,
+                &[],
+                now_ms,
+            )
+            .ok();
+        }
+        let ack_valid = seq_ge(header.ack_num, child.control.iss.wrapping_add(1))
+            && seq_le(header.ack_num, child.control.snd_nxt);
+        if !ack_valid {
+            child.control.state = TcpState::Closed;
+            child.control.pending_reply_token = None;
+            drop(child_guard);
+            sock.mark_closed();
+            self.cleanup_tcp_connection(sock);
+            return self.build_tcp_rst(dst_ip, src_ip, header, payload);
+        }
+        let sequence_valid = if payload.is_empty() && header.flags & TCP_FLAG_FIN == 0 {
+            true
+        } else {
+            header.seq_num == child.control.rcv_nxt
+        };
+        if !sequence_valid {
+            // Keep an already-accepted TFO child alive on out-of-order data/FIN
+            // arriving before the final handshake ACK: acknowledge `rcv_nxt` so
+            // the peer retransmits the missing gap without resetting the socket.
+            let adv_wnd = Self::current_adv_window(&child.control);
+            let ack_seq = child.control.snd_nxt;
+            let rcv_nxt = child.control.rcv_nxt;
+            return Self::try_build_tcb_segment(
+                &mut child.control,
+                dst_ip,
+                src_ip,
+                header.dst_port,
+                header.src_port,
+                ack_seq,
+                rcv_nxt,
+                TCP_FLAG_ACK,
+                adv_wnd,
+                &[],
+                now_ms,
+            )
+            .ok();
+        }
+        if child.control.timestamps_enabled() {
+            let Some((seg_ts_val, seg_ts_ecr)) = options.timestamps else {
+                return None;
+            };
+            if !child.control.check_paws(seg_ts_val, now_ms) {
+                return None;
+            }
+            child
+                .control
+                .update_ts_recent(seg_ts_val, header.seq_num, now_ms);
+            child.control.update_rtt_from_timestamp(seg_ts_ecr, now_ms);
+        }
+        // Reserve namespace receive quota up front before growing `recv_buffer`
+        // so another socket's concurrent read/FIN cannot evict a zero counter slot
+        // before append completes.
+        let reserved_recv = match self.try_reserve_ns_recv_staged(sock.net_ns_id, payload.len()) {
+            Ok(reserved) => reserved,
+            Err(_) => return None,
+        };
+        if child
+            .control
+            .recv_buffer
+            .ensure_capacity_for(payload.len())
+            .is_err()
+        {
+            self.uncharge_ns_recv_residual(sock.net_ns_id, reserved_recv);
+            return None;
+        }
+        let fin = header.flags & TCP_FLAG_FIN != 0;
+        let prospective_rcv_nxt = child
+            .control
+            .rcv_nxt
+            .wrapping_add(payload.len() as u32)
+            .wrapping_add(u32::from(fin));
+        let committed_rcv_wnd = if child.control.wscale_enabled() {
+            child.control.rcv_wnd
+        } else {
+            child.control.rcv_wnd.min(u16::MAX as u32)
+        };
+        let prospective_used = child
+            .control
+            .recv_buffer
+            .len()
+            .saturating_add(payload.len());
+        let prospective_window = committed_rcv_wnd.saturating_sub(prospective_used as u32);
+        let send_pending_fin = child.control.tfo_close_pending && !child.control.fin_sent;
+        let response = if payload.is_empty() && !fin && !send_pending_fin {
+            None
+        } else {
+            let ack_seq = child.control.snd_nxt;
+            let adv_wnd = Self::encode_adv_window(&child.control, prospective_window);
+            let resp_flags = TCP_FLAG_ACK | if send_pending_fin { TCP_FLAG_FIN } else { 0 };
+            match Self::try_build_tcb_segment(
+                &mut child.control,
+                dst_ip,
+                src_ip,
+                header.dst_port,
+                header.src_port,
+                ack_seq,
+                prospective_rcv_nxt,
+                resp_flags,
+                adv_wnd,
+                &[],
+                now_ms,
+            ) {
+                Ok(packet) => {
+                    child.control.last_ack_sent = prospective_rcv_nxt;
+                    Some(packet)
+                }
+                Err(_) => {
+                    self.uncharge_ns_recv_residual(sock.net_ns_id, reserved_recv);
+                    return None;
+                }
+            }
+        };
+        if !payload.is_empty() {
+            if child
+                .control
+                .recv_buffer
+                .try_extend_from_slice(payload)
+                .is_err()
+            {
+                self.uncharge_ns_recv_residual(sock.net_ns_id, reserved_recv);
+                return None;
+            }
+            child.control.ns_charged_recv_bytes = child
+                .control
+                .ns_charged_recv_bytes
+                .saturating_add(reserved_recv);
+        }
+        self.handle_ack_reconciled(sock, &mut child.control, header.ack_num, now_ms);
+        child.control.snd_wnd = decode_window(header.window, child.control.effective_snd_wscale());
+        child.control.snd_wl1 = header.seq_num;
+        child.control.snd_wl2 = header.ack_num;
+        child.control.rcv_wnd = committed_rcv_wnd;
+        child.control.rcv_nxt = prospective_rcv_nxt;
+        child.control.established_at = now_ms;
+        child.control.last_activity = now_ms;
+        if send_pending_fin {
+            child.control.snd_nxt = child.control.snd_nxt.wrapping_add(1);
+            child.control.fin_sent = true;
+            child.control.fin_sent_time = now_ms;
+            child.control.fin_retries = 0;
+            child.control.tfo_close_pending = false;
+            child.control.state = if fin {
+                child.control.fin_received = true;
+                TcpState::LastAck
+            } else {
+                TcpState::FinWait1
+            };
+        } else {
+            child.control.state = if fin {
+                child.control.fin_received = true;
+                TcpState::CloseWait
+            } else {
+                TcpState::Established
+            };
+        }
+        let completed_tfo_syn = child.detached_tfo_syn.take();
+        let wake_data = !payload.is_empty() || fin;
+        drop(child_guard);
+        if let Some(detached) = completed_tfo_syn {
+            self.release_detached_tfo_syn(detached);
+        }
         *ingress_handshake_committed = true;
         if wake_data {
             sock.wake_tcp_data_waiters();
@@ -14239,21 +16138,27 @@ impl SocketTable {
         } else {
             None
         };
-        let retransmit_idx = action_idx.or_else(|| {
-            tcb.send_buffer.iter().position(|seg| {
-                seg.retransmit_pending && !seg.retransmit_in_flight && seg.retry_due(now_ms)
+        let retransmit_idx = if tcb.snd_wnd == 0 {
+            None
+        } else {
+            action_idx.or_else(|| {
+                tcb.send_buffer.iter().position(|seg| {
+                    seg.retransmit_pending && !seg.retransmit_in_flight && seg.retry_due(now_ms)
+                })
             })
-        });
+        };
 
         if let Some(idx) = retransmit_idx {
             let rcv_nxt = tcb.rcv_nxt;
+            let max_seg_len = tcb.effective_wire_data_mss();
             let ts_opt = tcb.ts_enabled.then(|| TcpOptionKind::Timestamps {
                 ts_val: tcb.current_ts_val(now_ms),
                 ts_ecr: tcb.ts_recent,
             });
             if let Some(seg) = tcb.send_buffer.get_mut(idx) {
+                let wire_payload = &seg.data.as_slice()[..seg.data.len().min(max_seg_len)];
                 let flags = TCP_FLAG_ACK
-                    | if !seg.data.is_empty() {
+                    | if !wire_payload.is_empty() {
                         TCP_FLAG_PSH
                     } else {
                         0
@@ -14275,7 +16180,7 @@ impl SocketTable {
                             flags,
                             advertised_wnd,
                             &opts,
-                            &seg.data,
+                            wire_payload,
                         )
                     }
                     None => try_build_tcp_segment_admitted(
@@ -14287,7 +16192,7 @@ impl SocketTable {
                         rcv_nxt,
                         flags,
                         advertised_wnd,
-                        &seg.data,
+                        wire_payload,
                     ),
                 };
                 let packet = match packet {
@@ -14393,6 +16298,44 @@ impl SocketTable {
         }
     }
 
+    /// Update `tcb.snd_wnd` per RFC 793 §3.9 window-update rules; when the peer
+    /// reopens a previously zero receive window, mark buffered unacknowledged
+    /// segments within the newly advertised window (at least the front segment)
+    /// for prompt transmission and reset a backed-off persist timer.
+    fn apply_peer_window_update(
+        tcb: &mut TcpControlBlock,
+        peer_adv_wnd: u32,
+        seg_seq: u32,
+        seg_ack: u32,
+    ) {
+        if seq_gt(seg_seq, tcb.snd_wl1) || (seg_seq == tcb.snd_wl1 && seq_ge(seg_ack, tcb.snd_wl2))
+        {
+            let was_zero = tcb.snd_wnd == 0;
+            tcb.snd_wnd = peer_adv_wnd;
+            tcb.snd_wl1 = seg_seq;
+            tcb.snd_wl2 = seg_ack;
+            if was_zero && peer_adv_wnd > 0 {
+                let win_end = tcb.snd_una.wrapping_add(peer_adv_wnd);
+                let mut marked = 0usize;
+                for seg in tcb.send_buffer.iter_mut() {
+                    if seg.retransmit_in_flight {
+                        continue;
+                    }
+                    let seg_end = seg.seq.wrapping_add(seg.data.len() as u32);
+                    if marked == 0 || seq_ge(win_end, seg_end) {
+                        seg.retransmit_pending = true;
+                        marked += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if tcb.rto_ms > crate::tcp::TCP_INITIAL_RTO_MS {
+                    tcb.rto_ms = crate::tcp::TCP_INITIAL_RTO_MS;
+                }
+            }
+        }
+    }
+
     /// Queue one data retransmission, then publish its retry/RTO metadata under
     /// the TCB lock. Queue rejection clears only the in-flight reservation; the
     /// pending work and original timestamps remain retryable.
@@ -14437,6 +16380,34 @@ impl SocketTable {
             // A concurrent ACK legitimately retired the original segment.
             return queued;
         };
+
+        if work.is_zero_window_probe {
+            // RFC 9293 §3.8.6.1: persist probes do not enter congestion loss recovery
+            // or consume `control.retries`, so a live zero-window peer that answers
+            // probes (resetting `zwp_unanswered_probes` in `handle_ack`) is never
+            // disconnected, while an unresponsive dead peer still times out after
+            // `TCP_MAX_RETRIES` unanswered probes.
+            let segment = tcp_state
+                .control
+                .send_buffer
+                .get_mut(idx)
+                .expect("RF180-41 zero-window probe index vanished");
+            segment.retransmit_in_flight = false;
+            if !queued {
+                segment.record_tx_rejection(now_ms);
+                return false;
+            }
+            segment.clear_tx_rejection();
+            segment.sent_at = now_ms;
+            tcp_state.control.zwp_unanswered_probes =
+                tcp_state.control.zwp_unanswered_probes.saturating_add(1);
+            tcp_state.control.rto_ms = tcp_state
+                .control
+                .rto_ms
+                .saturating_mul(2)
+                .min(TCP_MAX_RTO_MS);
+            return true;
+        }
 
         let ack_generation_unchanged = tcp_state.control.peer_ack_generation == work.ack_generation;
         let requires_rto = {
@@ -14694,11 +16665,26 @@ impl SocketTable {
                 // SYN-RECEIVED by a bare simultaneous-open SYN. Passive listener
                 // children are owned exclusively by the listener SYN-queue timer.
                 if tcp_state.control.active_open_needs_timeout() {
-                    let started = tcp_state.control.last_activity;
+                    let started = if let Some(ref detached) = tcp_state.detached_tfo_syn {
+                        // Early-accepted TFO children keep their immutable initial SYN
+                        // timestamp so early application writes cannot extend the deadline.
+                        detached.syn_sent_at
+                    } else {
+                        tcp_state.control.last_activity
+                    };
                     if started == 0 {
                         tcp_state.control.last_activity = current_time_ms;
                     } else if current_time_ms.saturating_sub(started) >= TCP_SYN_TIMEOUT_MS {
                         should_cleanup = true;
+                    } else if tcp_state.control.state == TcpState::SynSent
+                        && tcp_state.control.tfo_option_sent
+                        && !tcp_state.control.tfo_syn_fallback_sent
+                        && !tcp_state.control.tfo_syn_fallback_in_flight
+                        && current_time_ms.saturating_sub(started) >= 1_000
+                    {
+                        // Defer to process-context blocking timer to emit the plain-SYN
+                        // fallback on the original 4-tuple/ISN (RFC 7413 §4.2.2).
+                        needs_cleanup = true;
                     }
                 }
 
@@ -14749,7 +16735,9 @@ impl SocketTable {
 
                 // Data retransmission: check send_buffer for segments past RTO
                 // This handles reliable delivery for established connections
-                if tcp_state.control.retries >= TCP_MAX_RETRIES {
+                if tcp_state.control.retries >= TCP_MAX_RETRIES
+                    || tcp_state.control.zwp_unanswered_probes >= TCP_MAX_RETRIES
+                {
                     should_cleanup = true;
                 }
                 if let Some((local_ip, local_port, remote_ip, remote_port)) = key_parts {
@@ -14778,11 +16766,16 @@ impl SocketTable {
                         // 1. Check timeout with immutable borrow
                         // 2. Enter loss recovery
                         // 3. Build retransmit segment with mutable borrow
-                        let pending_idx = tcp_state.control.send_buffer.iter().position(|seg| {
-                            seg.retransmit_pending
-                                && !seg.retransmit_in_flight
-                                && seg.retry_due(current_time_ms)
-                        });
+                        let zero_window = tcp_state.control.snd_wnd == 0;
+                        let pending_idx = if zero_window {
+                            None
+                        } else {
+                            tcp_state.control.send_buffer.iter().position(|seg| {
+                                seg.retransmit_pending
+                                    && !seg.retransmit_in_flight
+                                    && seg.retry_due(current_time_ms)
+                            })
+                        };
                         let rto_idx = tcp_state
                             .control
                             .send_buffer
@@ -14790,6 +16783,7 @@ impl SocketTable {
                             .filter(|seg| {
                                 !seg.retransmit_in_flight
                                     && seg.retry_due(current_time_ms)
+                                    && (!zero_window || !seg.data.is_empty())
                                     && current_time_ms.saturating_sub(seg.sent_at) >= rto
                             })
                             .map(|_| 0);
@@ -14809,6 +16803,7 @@ impl SocketTable {
                                         ts_val: tcp_state.control.current_ts_val(current_time_ms),
                                         ts_ecr: tcp_state.control.ts_recent,
                                     });
+                            let max_seg_len = tcp_state.control.effective_wire_data_mss();
                             let prepared = if data_retransmit.ensure_capacity_for(1).is_err() {
                                 None
                             } else {
@@ -14817,8 +16812,14 @@ impl SocketTable {
                                     .send_buffer
                                     .get_mut(retransmit_idx)
                                     .and_then(|segment| {
+                                        let payload_slice: &[u8] = if zero_window {
+                                            &segment.data.as_slice()[..1]
+                                        } else {
+                                            let lim = segment.data.len().min(max_seg_len);
+                                            &segment.data.as_slice()[..lim]
+                                        };
                                         let flags = TCP_FLAG_ACK
-                                            | if !segment.data.is_empty() {
+                                            | if !zero_window && !payload_slice.is_empty() {
                                                 TCP_FLAG_PSH
                                             } else {
                                                 0
@@ -14837,7 +16838,7 @@ impl SocketTable {
                                                     flags,
                                                     advertised_wnd,
                                                     &opts,
-                                                    &segment.data,
+                                                    payload_slice,
                                                 )
                                                 .ok()
                                             }
@@ -14850,7 +16851,7 @@ impl SocketTable {
                                                 ack,
                                                 flags,
                                                 advertised_wnd,
-                                                &segment.data,
+                                                payload_slice,
                                             )
                                             .ok(),
                                         }
@@ -14876,13 +16877,16 @@ impl SocketTable {
                                         net_ns_id: sock.net_ns_id.0,
                                         seq: segment_seq,
                                         ack_generation: tcp_state.control.peer_ack_generation,
+                                        is_zero_window_probe: zero_window,
                                     },
                                 );
                                 if let Some(segment) =
                                     tcp_state.control.send_buffer.get_mut(retransmit_idx)
                                 {
-                                    segment.retransmit_pending = true;
-                                    segment.retransmit_requires_rto |= !is_pending;
+                                    if !zero_window {
+                                        segment.retransmit_pending = true;
+                                        segment.retransmit_requires_rto |= !is_pending;
+                                    }
                                     segment.retransmit_in_flight = true;
                                 }
                             } else {
@@ -15094,6 +17098,8 @@ impl SocketTable {
             AdmittedVec::new(HeapClass::SocketObject);
         let mut syn_timeouts: AdmittedVec<(SocketArc, Ipv4Addr, Option<WirePacket>)> =
             AdmittedVec::new(HeapClass::SocketObject);
+        let mut tfo_syn_fallbacks: AdmittedVec<(SocketArc, Ipv4Addr, Ipv4Addr, WirePacket, u64)> =
+            AdmittedVec::new(HeapClass::SocketObject);
         // Collect keepalive probes to send after releasing locks.
         // Extended tuple includes conntrack seeding metadata.
         let mut keepalive_probes: AdmittedVec<KeepaliveWork> =
@@ -15183,12 +17189,68 @@ impl SocketTable {
                 // timed-out, which releases every charge and makes the failure
                 // observable to poll/select instead of hanging silently.
                 if tcp_state.control.active_open_needs_timeout() {
-                    let started = tcp_state.control.last_activity;
+                    let started = if let Some(ref detached) = tcp_state.detached_tfo_syn {
+                        // Early-accepted TFO children keep their immutable initial SYN
+                        // timestamp so early application writes cannot extend the deadline.
+                        detached.syn_sent_at
+                    } else {
+                        tcp_state.control.last_activity
+                    };
                     if started == 0 {
                         tcp_state.control.last_activity = current_time_ms;
                     } else if current_time_ms.saturating_sub(started) >= TCP_SYN_TIMEOUT_MS {
                         should_cleanup = true;
                         mark_timeout_close = true;
+                    } else if tcp_state.control.state == TcpState::SynSent
+                        && tcp_state.control.tfo_option_sent
+                        && !tcp_state.control.tfo_syn_fallback_sent
+                        && !tcp_state.control.tfo_syn_fallback_in_flight
+                        && current_time_ms.saturating_sub(started) >= 1_000
+                    {
+                        // RFC 7413 §4.2.2: retransmit a plain SYN (no TFO option, no SYN
+                        // payload) on the ORIGINAL 4-tuple and ISN while retaining
+                        // `send_buffer` intact so the peer's SYN-ACK ACK number decides
+                        // whether the early data was already received (preventing
+                        // duplicate delivery) and covering both blocking & nonblocking
+                        // sockets.
+                        if tfo_syn_fallbacks.ensure_capacity_for(1).is_ok() {
+                            let cb = &tcp_state.control;
+                            let syn_wnd = Self::encode_adv_window(cb, cb.rcv_wnd);
+                            let syn_opts = [
+                                TcpOptionKind::WindowScale(cb.rcv_wscale),
+                                TcpOptionKind::SackPermitted,
+                                TcpOptionKind::Nop,
+                                TcpOptionKind::Nop,
+                                TcpOptionKind::Timestamps {
+                                    ts_val: cb.current_ts_val(current_time_ms),
+                                    ts_ecr: 0,
+                                },
+                            ];
+                            let local_ip = cb.key.local_ip;
+                            let remote_ip = cb.key.remote_ip;
+                            if let Ok(plain_syn) = try_build_tcp_segment_with_options(
+                                local_ip,
+                                remote_ip,
+                                cb.key.local_port,
+                                cb.key.remote_port,
+                                cb.iss,
+                                0,
+                                TCP_FLAG_SYN,
+                                syn_wnd,
+                                &syn_opts,
+                                &[],
+                            ) {
+                                let _ = tfo_syn_fallbacks.push_reserved((
+                                    sock.clone(),
+                                    local_ip,
+                                    remote_ip,
+                                    plain_syn,
+                                    sock.net_ns_id.0,
+                                ));
+                            }
+                        } else {
+                            collection_complete = false;
+                        }
                     }
                 }
 
@@ -15226,7 +17288,9 @@ impl SocketTable {
                     }
                 }
 
-                if tcp_state.control.retries >= TCP_MAX_RETRIES {
+                if tcp_state.control.retries >= TCP_MAX_RETRIES
+                    || tcp_state.control.zwp_unanswered_probes >= TCP_MAX_RETRIES
+                {
                     should_cleanup = true;
                     mark_timeout_close = true;
                 }
@@ -15249,12 +17313,16 @@ impl SocketTable {
                             let ack = tcp_state.control.rcv_nxt;
                             let advertised_wnd = Self::current_adv_window(&tcp_state.control);
 
-                            let pending_idx =
+                            let zero_window = tcp_state.control.snd_wnd == 0;
+                            let pending_idx = if zero_window {
+                                None
+                            } else {
                                 tcp_state.control.send_buffer.iter().position(|seg| {
                                     seg.retransmit_pending
                                         && !seg.retransmit_in_flight
                                         && seg.retry_due(current_time_ms)
-                                });
+                                })
+                            };
                             let rto_idx = tcp_state
                                 .control
                                 .send_buffer
@@ -15262,6 +17330,7 @@ impl SocketTable {
                                 .filter(|seg| {
                                     !seg.retransmit_in_flight
                                         && seg.retry_due(current_time_ms)
+                                        && (!zero_window || !seg.data.is_empty())
                                         && current_time_ms.saturating_sub(seg.sent_at) >= rto
                                 })
                                 .map(|_| 0);
@@ -15275,6 +17344,7 @@ impl SocketTable {
                                         ts_ecr: tcp_state.control.ts_recent,
                                     }
                                 });
+                                let max_seg_len = tcp_state.control.effective_wire_data_mss();
                                 let prepared = if data_retransmit.ensure_capacity_for(1).is_err() {
                                     None
                                 } else {
@@ -15283,8 +17353,14 @@ impl SocketTable {
                                         .send_buffer
                                         .get_mut(retransmit_idx)
                                         .and_then(|segment| {
+                                            let payload_slice: &[u8] = if zero_window {
+                                                &segment.data.as_slice()[..1]
+                                            } else {
+                                                let lim = segment.data.len().min(max_seg_len);
+                                                &segment.data.as_slice()[..lim]
+                                            };
                                             let flags = TCP_FLAG_ACK
-                                                | if !segment.data.is_empty() {
+                                                | if !zero_window && !payload_slice.is_empty() {
                                                     TCP_FLAG_PSH
                                                 } else {
                                                     0
@@ -15306,7 +17382,7 @@ impl SocketTable {
                                                         flags,
                                                         advertised_wnd,
                                                         &opts,
-                                                        &segment.data,
+                                                        payload_slice,
                                                     )
                                                     .ok()
                                                 }
@@ -15319,7 +17395,7 @@ impl SocketTable {
                                                     ack,
                                                     flags,
                                                     advertised_wnd,
-                                                    &segment.data,
+                                                    payload_slice,
                                                 )
                                                 .ok(),
                                             }
@@ -15345,13 +17421,16 @@ impl SocketTable {
                                             net_ns_id: sock.net_ns_id.0,
                                             seq: segment_seq,
                                             ack_generation: tcp_state.control.peer_ack_generation,
+                                            is_zero_window_probe: zero_window,
                                         },
                                     );
                                     if let Some(segment) =
                                         tcp_state.control.send_buffer.get_mut(retransmit_idx)
                                     {
-                                        segment.retransmit_pending = true;
-                                        segment.retransmit_requires_rto |= !is_pending;
+                                        if !zero_window {
+                                            segment.retransmit_pending = true;
+                                            segment.retransmit_requires_rto |= !is_pending;
+                                        }
                                         segment.retransmit_in_flight = true;
                                     }
                                 } else {
@@ -15554,6 +17633,15 @@ impl SocketTable {
                             break;
                         }
                         if let Some(pending) = listen_state.take_syn(&key, self) {
+                            // Remove any early-published TFO child from `accept_queue` so
+                            // `accept()` never dequeues an expired/retired socket ID.
+                            if let Some(pos) = listen_state
+                                .accept_queue
+                                .iter()
+                                .position(|c| c.id == pending.sock.id)
+                            {
+                                let _ = listen_state.accept_queue.remove(pos);
+                            }
                             let rst_seg = {
                                 let mut tcb_guard = pending.sock.tcp.lock();
                                 if let Some(tcb) = tcb_guard.as_mut() {
@@ -15601,6 +17689,51 @@ impl SocketTable {
             }
         }
 
+        while let Some((sock, local_ip, remote_ip, plain_syn, ns_id)) = tfo_syn_fallbacks.pop() {
+            // Bind the fallback plain SYN to a fresh `pending_reply_token` so
+            // `TcpReplyOperation::commit` sets `tfo_syn_fallback_sent` and records the
+            // peer blackhole strictly when the frame reaches the device queue (including
+            // after ARP park/drain) and auto-cancels if the socket closes or leaves
+            // `SynSent` first.
+            let binding = {
+                let mut g = sock.tcp.lock();
+                match g.as_mut() {
+                    Some(ts)
+                        if ts.control.state == TcpState::SynSent
+                            && ts.control.pending_handshake.is_none()
+                            && ts.control.tfo_option_sent
+                            && !ts.control.tfo_syn_fallback_sent
+                            && !ts.control.tfo_syn_fallback_in_flight =>
+                    {
+                        match next_nonzero_generation(&NEXT_TCP_EGRESS_TOKEN) {
+                            Ok(token) => {
+                                ts.control.pending_reply_token = Some(token);
+                                ts.control.tfo_syn_fallback_in_flight = true;
+                                Some(self.bind_tfo_fallback_reply(&sock, token))
+                            }
+                            Err(_) => None,
+                        }
+                    }
+                    _ => None,
+                }
+            };
+            let Some(binding) = binding else {
+                continue;
+            };
+            if crate::stack::transmit_tcp_segment_bound(
+                Some(local_ip),
+                remote_ip,
+                plain_syn.as_slice(),
+                ns_id,
+                binding,
+                sock.ip_ttl(),
+            )
+            .is_err()
+            {
+                collection_complete = false;
+            }
+        }
+
         while let Some((child, dst_ip, rst_seg)) = syn_timeouts.pop() {
             let child_ns = child.net_ns_id.0;
             child.mark_closed();
@@ -15624,6 +17757,9 @@ impl SocketTable {
                 collection_complete = false;
             }
         }
+
+        // Drain any due coalesced delayed MLD Query replies (RFC 3810 §6.2).
+        crate::stack::poll_mld_timers(current_time_ms);
 
         // Generic egress refreshes conntrack transactionally; no pre-seed is
         // allowed before the queue operation.
@@ -15774,7 +17910,9 @@ impl SocketTable {
 
         // Close and wake TCP waiters before dropping the TCB
         let mut tcp_guard = sock.tcp.lock();
+        let mut detached_tfo_to_release = None;
         if let Some(tcp_state) = tcp_guard.as_mut() {
+            detached_tfo_to_release = tcp_state.detached_tfo_syn.take();
             tcp_state.state_waiters.close();
             tcp_state.state_waiters.wake_all();
             tcp_state.data_waiters.close();
@@ -15799,9 +17937,16 @@ impl SocketTable {
                 self.uncharge_ns_recv_residual(sock.net_ns_id, rcharged);
                 tcp_state.control.ns_charged_recv_bytes = 0;
             }
+            if let Some((_, staged_charged)) = tcp_state.pending_synack_payload.take() {
+                self.uncharge_ns_recv_residual(sock.net_ns_id, staged_charged);
+            }
+            tcp_state.pending_tfo_segments = None;
         }
         *tcp_guard = None;
         drop(tcp_guard);
+        if let Some(detached) = detached_tfo_to_release {
+            self.release_detached_tfo_syn(detached);
+        }
 
         // If socket was marked closed by close() (graceful shutdown path),
         // remove it from the sockets map to complete cleanup and prevent leak.
@@ -16533,10 +18678,12 @@ impl SocketTable {
     }
 
     /// Deliver an incoming IPv6 UDP datagram (loopback or wire) into the
-    /// matching bound `AF_INET6` socket in namespace `net_ns_id`.
+    /// matching bound `AF_INET6` socket in namespace `net_ns_id` arriving on `ingress_ifindex`.
+    #[allow(clippy::too_many_arguments)]
     pub fn deliver_udp_v6(
         &self,
         net_ns_id: NamespaceId,
+        ingress_ifindex: u32,
         src_ip6: crate::ipv6::Ipv6Addr,
         src_port: u16,
         dst_ip6: crate::ipv6::Ipv6Addr,
@@ -16560,6 +18707,7 @@ impl SocketTable {
                 0
             }
         };
+        let is_multicast = dst_ip6.is_multicast();
         let mut matched: [Option<SocketArc>; MAX_REUSEPORT_SLOTS] =
             [const { None }; MAX_REUSEPORT_SLOTS];
         let mut match_count = 0usize;
@@ -16574,8 +18722,21 @@ impl SocketTable {
                     continue;
                 }
             }
+            if is_multicast
+                && dst_ip6 != crate::ipv6::Ipv6Addr::ALL_NODES_LINK_LOCAL
+                && !sock.is_joined_ipv6_multicast(dst_ip6, ingress_ifindex)
+            {
+                continue;
+            }
             if let (Some(rem_ip6), Some(rem_port)) = (meta.remote_ip6, meta.remote_port) {
                 if rem_ip6 != src_ip6.0 || rem_port != src_port {
+                    continue;
+                }
+                if meta.remote_scope_id != 0
+                    && (src_ip6.is_link_local()
+                        || (dst_ip6.is_multicast() && (dst_ip6.0[1] & 0x0f) <= 2))
+                    && meta.remote_scope_id != ingress_ifindex
+                {
                     continue;
                 }
             }
@@ -16585,6 +18746,47 @@ impl SocketTable {
         if match_count == 0 {
             return false;
         }
+        let deliver_to_one = |sock: SocketArc| -> bool {
+            if let Some(hooks) = bpf_net_hooks() {
+                if hooks.has_active_cgroup_inet()
+                    && !hooks.run_cgroup_inet_ingress(sock.cgroup_id, payload, 10, 17)
+                {
+                    sock.rx_dropped.fetch_add(1, Ordering::Relaxed);
+                    return true;
+                }
+            }
+            let mut delivered = payload;
+            if let Some(keep) = sock.eval_bpf_filter(
+                delivered,
+                &BpfPktMeta {
+                    pkt_type: if is_multicast {
+                        crate::packet_sock::PACKET_MULTICAST as u32
+                    } else {
+                        crate::packet_sock::PACKET_HOST as u32
+                    },
+                    protocol: crate::ethernet::ETHERTYPE_IPV6 as u32,
+                    ifindex: ingress_ifindex,
+                },
+            ) {
+                if keep == 0 {
+                    sock.rx_dropped.fetch_add(1, Ordering::Relaxed);
+                    return true;
+                }
+                delivered = &delivered[..keep.min(delivered.len())];
+            }
+            sock.enqueue_datagram_v6(src_ip6, src_port, ingress_ifindex, delivered, now_ticks)
+        };
+        if is_multicast {
+            let mut any = false;
+            for slot in matched.iter_mut().take(match_count) {
+                if let Some(sock) = slot.take() {
+                    if deliver_to_one(sock) {
+                        any = true;
+                    }
+                }
+            }
+            return any;
+        }
         let idx = if match_count == 1 {
             0
         } else {
@@ -16593,34 +18795,36 @@ impl SocketTable {
         let Some(sock) = matched[idx].take() else {
             return false;
         };
-        if let Some(hooks) = bpf_net_hooks() {
-            if hooks.has_active_cgroup_inet()
-                && !hooks.run_cgroup_inet_ingress(sock.cgroup_id, payload, 10, 17)
-            {
-                sock.rx_dropped.fetch_add(1, Ordering::Relaxed);
-                return true;
-            }
-        }
-        let mut delivered = payload;
-        if let Some(keep) = sock.eval_bpf_filter(
-            delivered,
-            &BpfPktMeta {
-                pkt_type: 0,
-                protocol: crate::ethernet::ETHERTYPE_IPV6 as u32,
-                ifindex: 0,
-            },
-        ) {
-            if keep == 0 {
-                sock.rx_dropped.fetch_add(1, Ordering::Relaxed);
-                return true;
-            }
-            delivered = &delivered[..keep.min(delivered.len())];
-        }
-        sock.enqueue_datagram_v6(src_ip6, src_port, delivered, now_ticks)
+        deliver_to_one(sock)
     }
 
-    /// Send a UDP datagram over IPv6 loopback (`::1` / local IPv6) with
-    /// genuine RFC 8200 IPv6 + UDP checksum framing.
+    /// Return `true` if `ifindex` names a live interface usable for IPv6 multicast in `net_ns_id`.
+    fn is_known_ipv6_ifindex(net_ns_id: u64, ifindex: u32) -> bool {
+        if ifindex == crate::route::IFINDEX_LO {
+            return true;
+        }
+        if ifindex == crate::route::IFINDEX_ETH0 {
+            return netns_eth0_is_up(net_ns_id);
+        }
+        if crate::veth::is_veth_ifindex(ifindex) {
+            return crate::veth::resolve_veth_tx_peer(net_ns_id, ifindex).is_some();
+        }
+        if crate::tuntap::is_tuntap_ifindex(ifindex) {
+            return crate::tuntap::resolve_tuntap_tx(net_ns_id, ifindex)
+                .is_some_and(|(mode, _, _, _)| mode == crate::tuntap::TunTapMode::Tap);
+        }
+        if crate::bridge::is_bridge_ifindex(ifindex) {
+            return crate::bridge::bridge_mac(net_ns_id, ifindex).is_some();
+        }
+        if crate::vlan::is_vlan_ifindex(ifindex) {
+            return crate::vlan::resolve_vlan_tx(net_ns_id, ifindex).is_some();
+        }
+        false
+    }
+
+    /// Send a UDP datagram over IPv6 loopback (`::1` / local IPv6 / IPv6 multicast)
+    /// to the connected peer (inheriting `meta.remote_scope_id` when connected)
+    /// with genuine RFC 8200 IPv6 + UDP checksum framing.
     pub fn send_udp_v6_loopback(
         &self,
         sock: &SocketArc,
@@ -16630,10 +18834,34 @@ impl SocketTable {
         dst_port: u16,
         payload: &[u8],
     ) -> Result<usize, SocketError> {
+        self.send_udp_v6_loopback_scoped(sock, current, cap_id, dst_ip6, dst_port, None, payload)
+    }
+
+    /// Send a UDP datagram over IPv6 with an optional named destination `sin6_scope_id`.
+    ///
+    /// - `scope_id == Some(s)`: explicit named destination (`sendto`/`sendmsg`); uses `s`
+    ///   (never inheriting an unrelated connected peer's scope) and gives non-zero `s`
+    ///   precedence over `IPV6_MULTICAST_IF` per Linux `udpv6_sendmsg`.
+    /// - `scope_id == None`: connected send (`send`/`write`); consults `meta.remote_scope_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_udp_v6_loopback_scoped(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        dst_ip6: crate::ipv6::Ipv6Addr,
+        dst_port: u16,
+        scope_id: Option<u32>,
+        payload: &[u8],
+    ) -> Result<usize, SocketError> {
         if sock.domain != SocketDomain::Inet6 || sock.proto != SocketProtocol::Udp {
             return Err(SocketError::InvalidState);
         }
-        if !dst_ip6.is_loopback() && !self.is_bindable_ipv6(sock.net_ns_id, dst_ip6) {
+        let is_multicast = dst_ip6.is_multicast();
+        if !is_multicast
+            && !dst_ip6.is_loopback()
+            && !self.is_bindable_ipv6(sock.net_ns_id, dst_ip6)
+        {
             return Err(SocketError::InvalidState);
         }
         let mut ctx = NetCtx::new(sock.id, UDP_PROTO as u16);
@@ -16647,42 +18875,131 @@ impl SocketTable {
                 return Err(SocketError::PermissionDenied);
             }
         }
+        let meta = sock.meta_snapshot();
+        let explicit_loopback_bind = meta
+            .local_ip6
+            .map(crate::ipv6::Ipv6Addr)
+            .is_some_and(|a| a.is_loopback());
+        let mcast_scope = dst_ip6.0[1] & 0x0f;
+        let eff_scope = match scope_id {
+            Some(explicit_scope) => explicit_scope,
+            None => meta.remote_scope_id,
+        };
+        let out_ifindex = if is_multicast {
+            if explicit_loopback_bind {
+                // RFC 4291 §2.5.3: a socket explicitly bound to `::1` must never
+                // transmit an Ethernet frame with `::1` as its source address.
+                crate::route::IFINDEX_LO
+            } else if eff_scope != 0 && mcast_scope <= 2 {
+                // Linux UDPv6: explicit destination `sin6_scope_id` (or saved peer
+                // scope on a connected send) takes precedence over `IPV6_MULTICAST_IF`.
+                if !Self::is_known_ipv6_ifindex(sock.net_ns_id.0, eff_scope) {
+                    return Err(SocketError::InvalidProtocol);
+                }
+                eff_scope
+            } else {
+                let opt_if = sock.ipv6_multicast_if();
+                if opt_if != 0 {
+                    opt_if
+                } else {
+                    resolve_default_ipv6_mcast_if(sock.net_ns_id.0)
+                }
+            }
+        } else {
+            crate::route::IFINDEX_LO
+        };
 
         let (src_ip6, src_port) = {
-            let meta = sock.meta_snapshot();
+            let fallback_src = if is_multicast && out_ifindex != crate::route::IFINDEX_LO {
+                crate::stack::resolve_ipv6_link_local_for_if(sock.net_ns_id.0, out_ifindex)
+                    .unwrap_or(crate::ipv6::Ipv6Addr::LOOPBACK)
+            } else if is_multicast {
+                crate::ipv6::Ipv6Addr::LOOPBACK
+            } else {
+                dst_ip6
+            };
             if let Some(port) = meta.local_port {
                 let lip = meta
                     .local_ip6
                     .map(crate::ipv6::Ipv6Addr)
-                    .filter(|a| !a.is_unspecified())
-                    .unwrap_or(dst_ip6);
+                    .filter(|a| !a.is_unspecified() && !a.is_multicast())
+                    .unwrap_or(fallback_src);
                 (lip, port)
             } else {
                 let port = self.bind_udp_v6(
                     sock,
                     current,
                     cap_id,
-                    crate::ipv6::Ipv6Addr::LOOPBACK,
+                    crate::ipv6::Ipv6Addr::UNSPECIFIED,
                     None,
                     false,
                 )?;
-                (crate::ipv6::Ipv6Addr::LOOPBACK, port)
+                (fallback_src, port)
             }
         };
 
-        // Construct and verify a real RFC 8200 IPv6 UDP datagram and route via IPv6 loopback.
+        // Construct and verify a real RFC 8200 IPv6 UDP datagram.
         let udp_pkt =
             crate::udp::build_udp_datagram_v6(src_ip6, dst_ip6, src_port, dst_port, payload)
                 .map_err(|_| SocketError::InvalidState)?;
-        let _ = crate::stack::deliver_loopback_v6_chain(
-            sock.net_ns_id.0,
-            src_ip6,
-            dst_ip6,
-            crate::ipv6::IPV6_NEXT_UDP,
-            sock.ipv6_unicast_hops(),
-            sock.ipv6_tclass(),
-            udp_pkt.as_slice(),
-        );
+        let hop_limit = if is_multicast {
+            sock.ipv6_multicast_hops()
+        } else {
+            sock.ipv6_unicast_hops()
+        };
+        let tclass = sock.ipv6_tclass();
+        // RFC 4291 §2.7 / Linux ip6_output: interface-local multicast (`ff01::/16`),
+        // `IPV6_MULTICAST_HOPS == 0`, and explicit `::1`-bound senders stay on the
+        // sending node and never emit onto an external wire link.
+        let send_on_wire = is_multicast
+            && out_ifindex != crate::route::IFINDEX_LO
+            && !explicit_loopback_bind
+            && mcast_scope > 1
+            && hop_limit > 0;
+
+        if send_on_wire {
+            // RFC 3493 §5.2: Transmit IPv6 multicast on the selected outgoing interface
+            // first, failing closed if the selected link cannot transmit, and then
+            // deliver an additional local copy iff `IPV6_MULTICAST_LOOP` is enabled.
+            crate::stack::transmit_ipv6_multicast_udp(
+                sock.net_ns_id.0,
+                out_ifindex,
+                src_ip6,
+                dst_ip6,
+                hop_limit,
+                tclass,
+                udp_pkt.as_slice(),
+            )
+            .map_err(|e| match e {
+                crate::TxError::NoBuffers | crate::TxError::QueueFull => SocketError::WouldBlock,
+                crate::TxError::NoMemory => SocketError::NoMemory,
+                crate::TxError::InvalidBuffer => SocketError::MessageTooLarge,
+                _ => SocketError::InvalidState,
+            })?;
+            if sock.ipv6_multicast_loop() {
+                let _ = crate::stack::deliver_loopback_v6_chain_on_if(
+                    sock.net_ns_id.0,
+                    out_ifindex,
+                    src_ip6,
+                    dst_ip6,
+                    crate::ipv6::IPV6_NEXT_UDP,
+                    hop_limit,
+                    tclass,
+                    udp_pkt.as_slice(),
+                );
+            }
+        } else if !is_multicast || sock.ipv6_multicast_loop() {
+            let _ = crate::stack::deliver_loopback_v6_chain_on_if(
+                sock.net_ns_id.0,
+                out_ifindex,
+                src_ip6,
+                dst_ip6,
+                crate::ipv6::IPV6_NEXT_UDP,
+                hop_limit,
+                tclass,
+                udp_pkt.as_slice(),
+            );
+        }
         sock.tx_bytes
             .fetch_add(payload.len() as u64, Ordering::Relaxed);
         sock.tx_datagrams.fetch_add(1, Ordering::Relaxed);
@@ -16698,24 +19015,41 @@ impl SocketTable {
         dst_ip6: crate::ipv6::Ipv6Addr,
         dst_port: u16,
     ) -> Result<(), SocketError> {
+        self.connect_udp_v6_scoped(sock, current, cap_id, dst_ip6, dst_port, 0)
+    }
+
+    /// Set remote IPv6 peer (with optional `sin6_scope_id`) on a connected UDP `AF_INET6` socket.
+    pub fn connect_udp_v6_scoped(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        dst_ip6: crate::ipv6::Ipv6Addr,
+        dst_port: u16,
+        scope_id: u32,
+    ) -> Result<(), SocketError> {
         if sock.domain != SocketDomain::Inet6 || sock.proto != SocketProtocol::Udp {
             return Err(SocketError::InvalidState);
+        }
+        if scope_id != 0
+            && (dst_ip6.is_link_local() || (dst_ip6.is_multicast() && (dst_ip6.0[1] & 0x0f) <= 2))
+            && !Self::is_known_ipv6_ifindex(sock.net_ns_id.0, scope_id)
+        {
+            return Err(SocketError::InvalidProtocol);
         }
         let mut ctx = NetCtx::new(sock.id, UDP_PROTO as u16);
         ctx.remote_port = dst_port;
         ctx.cap = Some(cap_id);
         hook_net_connect(current, &ctx).map_err(|_| SocketError::PermissionDenied)?;
         if sock.local_port().is_none() {
-            let _ = self.bind_udp_v6(
-                sock,
-                current,
-                cap_id,
-                crate::ipv6::Ipv6Addr::LOOPBACK,
-                None,
-                false,
-            )?;
+            let bind_ip6 = if dst_ip6.is_multicast() {
+                crate::ipv6::Ipv6Addr::UNSPECIFIED
+            } else {
+                crate::ipv6::Ipv6Addr::LOOPBACK
+            };
+            let _ = self.bind_udp_v6(sock, current, cap_id, bind_ip6, None, false)?;
         }
-        sock.set_remote_v6(dst_ip6, dst_port);
+        sock.set_remote_v6_scoped(dst_ip6, dst_port, scope_id);
         Ok(())
     }
 
@@ -16744,7 +19078,7 @@ impl SocketTable {
         if sock.is_closed() {
             return Err(SocketError::Closed);
         }
-        if sock.is_listening() || sock.tcp_state().is_some() {
+        if sock.is_listening() || sock.tcp_state().is_some() || sock.has_deferred_tfo_connect() {
             return Err(SocketError::AlreadyConnected);
         }
 
@@ -17963,6 +20297,7 @@ mod tests {
             syn_ack: WirePacket::try_copy_from_slice(&[1, 2, 3, 4])
                 .expect("cached SYN-ACK admission"),
             syn_sent_at: 0,
+            tfo_pending: false,
         };
         assert!(!listen.queue_syn(pending, &table));
         assert!(listen.syn_queue.is_empty());
@@ -18895,6 +21230,7 @@ mod tests {
                 net_ns_id: 0,
                 seq: 100,
                 ack_generation: 7,
+                is_zero_window_probe: false,
             },
             20,
             |_, _, _| false,
@@ -19012,6 +21348,7 @@ mod tests {
                 net_ns_id: 0,
                 seq: 200,
                 ack_generation: 1,
+                is_zero_window_probe: false,
             },
             30,
             |_, _, _| true,
@@ -20821,5 +23158,367 @@ mod tests {
             .expect("listen tcp");
         assert_eq!(tcp.fionread_bytes(), Err(SocketError::InvalidState));
         table.close(tcp.id);
+    }
+
+    #[test]
+    fn tcp_fastopen_server_cookie_and_syn_data_handshake() {
+        let _counter_guard = lock_test_tcp_counters();
+        test_reset_counters();
+        mm::publish_heap_budgets();
+        let _ = security::rng::init_global();
+        let table = SocketTable::new();
+        let ns = NamespaceId(66_401);
+        let ctx = ProcessCtx::new(22, 22, 0, 0, 0, 0);
+        let lbl = SocketLabel {
+            creator: ctx,
+            secmark: 0,
+        };
+        let srv_ip = Ipv4Addr::new(127, 0, 0, 1);
+        let cli_ip = Ipv4Addr::new(127, 0, 0, 2);
+
+        let listener = table.create_tcp_socket(lbl, ns).expect("create listener");
+        listener.set_tcp_fastopen_qlen(1);
+        let srv_port = table
+            .bind_tcp(
+                &listener,
+                &ctx,
+                CapId::INVALID,
+                srv_ip,
+                None,
+                false,
+                BindCharge::Ephemeral,
+            )
+            .expect("bind listener");
+        table
+            .listen(&listener, &ctx, CapId::INVALID, 16, false)
+            .expect("listen");
+
+        // 1. Client sends SYN with empty TFO cookie request -> server issues 8-byte cookie.
+        let syn_req = try_build_tcp_segment_with_options(
+            cli_ip,
+            srv_ip,
+            51001,
+            srv_port,
+            10_000,
+            0,
+            TCP_FLAG_SYN,
+            TCP_DEFAULT_WINDOW,
+            &[
+                TcpOptionKind::Mss(TCP_ETHERNET_MSS),
+                TcpOptionKind::FastOpen {
+                    cookie: [0u8; 16],
+                    len: 0,
+                },
+            ],
+            &[],
+        )
+        .expect("build SYN req");
+        let h1 = crate::tcp::parse_tcp_header(syn_req.as_slice()).unwrap();
+        let o1 = crate::tcp::parse_tcp_options(syn_req.as_slice(), &h1);
+        let mut rb1 = None;
+        let mut hs1 = false;
+        let mut cl1 = None;
+        let sa1 = table
+            .process_tcp_segment(
+                ns,
+                cli_ip,
+                srv_ip,
+                &h1,
+                &[],
+                &o1,
+                &mut rb1,
+                &mut hs1,
+                &mut cl1,
+            )
+            .expect("SYN-ACK 1 with TFO cookie");
+        let sa1_hdr = crate::tcp::parse_tcp_header(sa1.as_slice()).unwrap();
+        let sa1_opts = crate::tcp::parse_tcp_options(sa1.as_slice(), &sa1_hdr);
+        let (cookie16, clen) = sa1_opts.fastopen.expect("server must return TFO cookie");
+        assert_eq!(clen, 8);
+        assert_eq!(sa1_hdr.ack_num, 10_001);
+
+        // 2. Client reconnects with valid TFO cookie + SYN payload "GET /" -> server ACKs seq+1+5
+        //    and enqueues "GET /" directly into child's receive buffer.
+        let syn_data = try_build_tcp_segment_with_options(
+            cli_ip,
+            srv_ip,
+            51002,
+            srv_port,
+            20_000,
+            0,
+            TCP_FLAG_SYN,
+            TCP_DEFAULT_WINDOW,
+            &[
+                TcpOptionKind::Mss(TCP_ETHERNET_MSS),
+                TcpOptionKind::FastOpen {
+                    cookie: cookie16,
+                    len: 8,
+                },
+            ],
+            b"GET /",
+        )
+        .expect("build TFO SYN+data");
+        let h2 = crate::tcp::parse_tcp_header(syn_data.as_slice()).unwrap();
+        let o2 = crate::tcp::parse_tcp_options(syn_data.as_slice(), &h2);
+        let mut rb2 = None;
+        let mut hs2 = false;
+        let mut cl2 = None;
+        let sa2 = table
+            .process_tcp_segment(
+                ns, cli_ip, srv_ip, &h2, b"GET /", &o2, &mut rb2, &mut hs2, &mut cl2,
+            )
+            .expect("SYN-ACK 2 acknowledging SYN payload");
+        let sa2_hdr = crate::tcp::parse_tcp_header(sa2.as_slice()).unwrap();
+        assert_eq!(
+            sa2_hdr.ack_num, 20_006,
+            "SYN-ACK must acknowledge SYN + 5-byte TFO payload"
+        );
+        // Confirm SYN-ACK egress -> child is immediately published to accept_queue (early accept!).
+        let rb2 = rb2.expect("TFO SYN-ACK reply binding");
+        assert!(table
+            .lock_tcp_reply_operation(&rb2, &sa2_hdr)
+            .expect("lock TFO SYN-ACK reply op")
+            .commit(&sa2_hdr, 100));
+
+        // 2b. While the 1st TFO child is still pending in `syn_queue` (qlen = 1), a 2nd TFO
+        //     SYN+data MUST fall back to normal 3WHS (ack_num = seq + 1, ignoring SYN data).
+        let syn_over = try_build_tcp_segment_with_options(
+            cli_ip,
+            srv_ip,
+            51004,
+            srv_port,
+            25_000,
+            0,
+            TCP_FLAG_SYN,
+            TCP_DEFAULT_WINDOW,
+            &[
+                TcpOptionKind::Mss(TCP_ETHERNET_MSS),
+                TcpOptionKind::FastOpen {
+                    cookie: cookie16,
+                    len: 8,
+                },
+            ],
+            b"OVERQ",
+        )
+        .expect("build over-qlen TFO SYN");
+        let h2b = crate::tcp::parse_tcp_header(syn_over.as_slice()).unwrap();
+        let o2b = crate::tcp::parse_tcp_options(syn_over.as_slice(), &h2b);
+        let mut rb2b = None;
+        let mut hs2b = false;
+        let mut cl2b = None;
+        let sa2b = table
+            .process_tcp_segment(
+                ns, cli_ip, srv_ip, &h2b, b"OVERQ", &o2b, &mut rb2b, &mut hs2b, &mut cl2b,
+            )
+            .expect("SYN-ACK 2b falling back when TFO qlen reached");
+        let sa2b_hdr = crate::tcp::parse_tcp_header(sa2b.as_slice()).unwrap();
+        assert_eq!(
+            sa2b_hdr.ack_num, 25_001,
+            "TFO qlen limit must prevent buffering SYN payload when full"
+        );
+
+        // 2c. Accept the early TFO child BEFORE the final 3WHS ACK:
+        //     - `poll_accept_ready` transfers handshake ownership off the listener.
+        //     - Early `tcp_recv` reads SYN payload "GET /" in SynReceived.
+        //     - Early `tcp_send` succeeds immediately (peer snd_wnd initialized from SYN).
+        let accepted = table
+            .poll_accept_ready(&listener)
+            .expect("poll accept")
+            .expect("TFO child must be acceptable before final 3WHS ACK");
+        assert_eq!(accepted.tcp_state(), Some(TcpState::SynReceived));
+        assert!(accepted.poll_readiness().readable);
+        assert!(accepted.poll_readiness().writable);
+        let mut early_buf = alloc::vec::Vec::new();
+        let early_n = table
+            .tcp_recv_with_commit(&accepted, &ctx, CapId::INVALID, 16, Some(0), |data| {
+                early_buf.extend_from_slice(data);
+                Ok::<(), ()>(())
+            })
+            .expect("early TFO recv");
+        assert_eq!(early_n, 5);
+        assert_eq!(early_buf.as_slice(), b"GET /");
+        let (early_tx_n, early_tx_segs) = table
+            .tcp_send(&accepted, &ctx, CapId::INVALID, b"OK")
+            .expect("early TFO server reply before final ACK");
+        assert_eq!(early_tx_n, 2);
+        assert_eq!(early_tx_segs.len(), 1);
+
+        // 3. Forged TFO cookie + payload -> server ignores payload (ACK = seq + 1) and sends fresh cookie.
+        let mut bad_cookie = cookie16;
+        bad_cookie[0] ^= 0xff;
+        let syn_bad = try_build_tcp_segment_with_options(
+            cli_ip,
+            srv_ip,
+            51003,
+            srv_port,
+            30_000,
+            0,
+            TCP_FLAG_SYN,
+            TCP_DEFAULT_WINDOW,
+            &[
+                TcpOptionKind::Mss(TCP_ETHERNET_MSS),
+                TcpOptionKind::FastOpen {
+                    cookie: bad_cookie,
+                    len: 8,
+                },
+            ],
+            b"EVIL!",
+        )
+        .expect("build forged TFO SYN");
+        let h3 = crate::tcp::parse_tcp_header(syn_bad.as_slice()).unwrap();
+        let o3 = crate::tcp::parse_tcp_options(syn_bad.as_slice(), &h3);
+        let mut rb3 = None;
+        let mut hs3 = false;
+        let mut cl3 = None;
+        let sa3 = table
+            .process_tcp_segment(
+                ns, cli_ip, srv_ip, &h3, b"EVIL!", &o3, &mut rb3, &mut hs3, &mut cl3,
+            )
+            .expect("SYN-ACK 3 rejecting forged cookie");
+        let sa3_hdr = crate::tcp::parse_tcp_header(sa3.as_slice()).unwrap();
+        let sa3_opts = crate::tcp::parse_tcp_options(sa3.as_slice(), &sa3_hdr);
+        assert_eq!(
+            sa3_hdr.ack_num, 30_001,
+            "forged TFO cookie must ignore SYN payload"
+        );
+        assert_eq!(sa3_opts.fastopen, Some((cookie16, 8)));
+
+        // 3b. Retransmitted SYN to an already-accepted detached TFO child MUST resend
+        //     the cached SYN-ACK; listener close preserves the child; final 3WHS ACK
+        //     completes the handshake and releases the detached half-open charges.
+        let mut rb_resyn = None;
+        let mut hs_resyn = false;
+        let mut cl_resyn = None;
+        let resyn_reply = table
+            .process_tcp_segment(
+                ns,
+                cli_ip,
+                srv_ip,
+                &h2,
+                b"EARLY",
+                &o2,
+                &mut rb_resyn,
+                &mut hs_resyn,
+                &mut cl_resyn,
+            )
+            .expect("detached early-accepted TFO child must retransmit cached SYN-ACK");
+        let resyn_hdr = crate::tcp::parse_tcp_header(resyn_reply.as_slice()).unwrap();
+        assert_eq!(
+            resyn_hdr.flags & (TCP_FLAG_SYN | TCP_FLAG_ACK),
+            TCP_FLAG_SYN | TCP_FLAG_ACK
+        );
+
+        table.close(listener.id);
+        assert!(!accepted.is_closed());
+        assert_eq!(accepted.tcp_state(), Some(TcpState::SynReceived));
+        let ack2 = try_build_tcp_segment_with_options(
+            cli_ip,
+            srv_ip,
+            51002,
+            srv_port,
+            20_006,
+            sa2_hdr.seq_num.wrapping_add(1),
+            TCP_FLAG_ACK,
+            TCP_DEFAULT_WINDOW,
+            &[],
+            &[],
+        )
+        .expect("build TFO final ACK");
+        let h2_ack = crate::tcp::parse_tcp_header(ack2.as_slice()).unwrap();
+        let o2_ack = crate::tcp::parse_tcp_options(ack2.as_slice(), &h2_ack);
+        let mut rb2_ack = None;
+        let mut hs2_ack = false;
+        let mut cl2_ack = None;
+        let _ = table.process_tcp_segment(
+            ns,
+            cli_ip,
+            srv_ip,
+            &h2_ack,
+            &[],
+            &o2_ack,
+            &mut rb2_ack,
+            &mut hs2_ack,
+            &mut cl2_ack,
+        );
+        assert_eq!(accepted.tcp_state(), Some(TcpState::Established));
+        table.close(accepted.id);
+
+        // 4. Client active open with cached 16-byte cookie & 536B peer MSS bounds SYN data,
+        //    and atomic deferred-connect reservation transitions cleanly under one guard.
+        let peer_key = crate::tcp::tfo_peer_key_v4(srv_ip);
+        let cookie_16 = [
+            0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xb0, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5,
+            0xb6, 0xb7,
+        ];
+        crate::tcp::tfo_cache_store(ns.0, peer_key, cookie_16, 16, Some(536));
+        let defer_sock = table.create_tcp_socket(lbl, ns).expect("create defer sock");
+        defer_sock.set_tcp_fastopen_connect(true);
+        assert_eq!(
+            table.try_defer_fastopen_connect(
+                &defer_sock,
+                &ctx,
+                CapId::INVALID,
+                cli_ip,
+                srv_ip,
+                srv_port
+            ),
+            Ok(true)
+        );
+        let defer_ready = defer_sock.poll_readiness();
+        assert!(
+            defer_ready.writable && !defer_ready.readable && !defer_ready.err && !defer_ready.hup,
+            "deferred TCP_FASTOPEN_CONNECT socket must report writable without err/hup: {:?}",
+            defer_ready
+        );
+        assert_eq!(
+            table.try_defer_fastopen_connect(
+                &defer_sock,
+                &ctx,
+                CapId::INVALID,
+                cli_ip,
+                Ipv4Addr::new(127, 0, 0, 9),
+                9999
+            ),
+            Err(SocketError::AlreadyConnected)
+        );
+        let (d_ip, d_port, _d_res, d_sent) = table
+            .connect_from_deferred_fastopen(&defer_sock, &ctx, CapId::INVALID, |_| cli_ip, b"DEF")
+            .expect("atomic deferred transition")
+            .expect("deferred peer present");
+        assert_eq!((d_ip, d_port, d_sent), (srv_ip, srv_port, 3));
+        assert!(!defer_sock.has_deferred_tfo_connect());
+        table.close(defer_sock.id);
+
+        // Verify RFC 7413 §4.1.3 peer MSS cap (536 - 40 = 496 bytes max in SYN)
+        let big_payload = [0x5au8; 800];
+        let cli_sock = table.create_tcp_socket(lbl, ns).expect("create tfo client");
+        let (conn_res, tfo_sent) = table
+            .connect_with_fastopen_opts(
+                &cli_sock,
+                &ctx,
+                CapId::INVALID,
+                cli_ip,
+                srv_ip,
+                srv_port,
+                &big_payload,
+                true,
+            )
+            .expect("client TFO connect with SYN data");
+        assert_eq!(tfo_sent, 536 - 40);
+        assert!(
+            !cli_sock.tcp_fastopen_connect(),
+            "per-call MSG_FASTOPEN must not mutate persistent TCP_FASTOPEN_CONNECT"
+        );
+        let syn_hdr = crate::tcp::parse_tcp_header(conn_res.segment.as_slice()).unwrap();
+        let syn_opts = crate::tcp::parse_tcp_options(conn_res.segment.as_slice(), &syn_hdr);
+        assert_eq!(syn_opts.fastopen, Some((cookie_16, 16)));
+        assert_eq!(
+            conn_res.segment.as_slice()[syn_hdr.header_len()..].len(),
+            536 - 40
+        );
+        table.close(cli_sock.id);
+        crate::tcp::tfo_cache_cleanup_namespace(ns.0);
+
+        test_reset_counters();
     }
 }

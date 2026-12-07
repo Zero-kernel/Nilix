@@ -96,6 +96,7 @@ pub mod icmp;
 pub mod igmp;
 pub mod ipv4;
 pub mod ipv6;
+pub mod mld;
 pub mod nat;
 pub mod packet_sock;
 mod pci;
@@ -133,7 +134,7 @@ pub use arp::{
     ArpStats, PendingFrameCounters, ARP_RX_RATE_LIMITER, ARP_TX_RATE_LIMITER, PENDING_FRAME_SLOTS,
     PENDING_FRAME_TTL_MS,
 };
-pub use buffer::{BufPool, NetBuf};
+pub use buffer::{BufPool, NetBuf, RxOffload, TxOffload};
 pub use device::{
     DeviceCaps, LinkStatus, MacAddress, NetDevice, NetError, OperatingMode, RxError, TxError,
 };
@@ -181,6 +182,17 @@ pub use ipv6::{
     ICMPV6_TYPE_NEIGHBOR_SOLICITATION, IPV6_HEADER_LEN, IPV6_NEXT_ICMPV6, IPV6_NEXT_TCP,
     IPV6_NEXT_UDP,
 };
+pub use mld::{
+    build_ipv6_hbh_router_alert_mld, build_mld_v1_done, build_mld_v1_report, build_mld_v2_report,
+    cleanup_namespace_v6 as mld_cleanup_namespace_v6, ipv6_multicast_mac,
+    is_member_v6 as mld_is_member_v6, is_mld_v1_compat, join_group_v6 as mld_join_group_v6,
+    joined_groups_v6_for_ns_if as mld_joined_groups_v6_for_ns_if,
+    leave_group_v6 as mld_leave_group_v6, note_mld_v1_querier, parse_mld, MldError, MldMessage,
+    MldMulticastError, DEFAULT_IPV6_MULTICAST_HOPS, ICMPV6_TYPE_MLD_QUERY, ICMPV6_TYPE_MLD_V1_DONE,
+    ICMPV6_TYPE_MLD_V1_REPORT, ICMPV6_TYPE_MLD_V2_REPORT, IPV6_ALL_MLD_V2_ROUTERS,
+    IPV6_MAX_MEMBERSHIPS, MLDV2_CHANGE_TO_EXCLUDE, MLDV2_CHANGE_TO_INCLUDE, MLDV2_MODE_IS_EXCLUDE,
+    MLDV2_MODE_IS_INCLUDE,
+};
 pub use route::{
     mask_v4_prefix, netmask_from_prefix_len, prefix_len_from_netmask, Ipv4RouteEntry,
     Ipv6RouteEntry, RouteError, RouteLookupV4, RouteLookupV6, RouteTable, DEFAULT_ETH_MTU,
@@ -194,23 +206,25 @@ pub use socket::{
 };
 pub use socket::{
     has_pending_port_uncharges_fast, register_cgroup_port_hooks, register_netns_device_hooks,
-    register_socket_wait_hooks, socket_table, BindCharge, CgroupPortHooks, LoopbackUdpFastError,
-    NetNsDeviceHooks, PendingDatagram, RecvTransactionError, SerializedTcpPacket,
-    SockPollReadiness, SocketArc, SocketArcAllocator, SocketDomain, SocketError, SocketLabel,
-    SocketProtocol, SocketState, SocketStats, SocketTable, SocketType, SocketWaitHooks, TableStats,
-    TcpConnectResult, WaitOutcome, WaitQueue, WaitQueueArc, DEFAULT_IP_TTL, SOCK_BUF_DEFAULT,
-    SOCK_BUF_MAX, SOCK_BUF_MIN,
+    register_socket_wait_hooks, resolve_default_ipv6_mcast_if, socket_table, BindCharge,
+    CgroupPortHooks, LoopbackUdpFastError, NetNsDeviceHooks, PendingDatagram, RecvTransactionError,
+    SerializedTcpPacket, SockPollReadiness, SocketArc, SocketArcAllocator, SocketDomain,
+    SocketError, SocketLabel, SocketProtocol, SocketState, SocketStats, SocketTable, SocketType,
+    SocketWaitHooks, TableStats, TcpConnectResult, WaitOutcome, WaitQueue, WaitQueueArc,
+    DEFAULT_IP_TTL, SOCK_BUF_DEFAULT, SOCK_BUF_MAX, SOCK_BUF_MIN,
 };
 pub use stack::{
-    deliver_loopback_v6_chain, drain_parked_ready, handle_timer_tick, network_config, next_hop,
-    prepare_arp_probe, process_frame, quiesce_rx_ingress_background, resolve_dst_mac,
+    deliver_loopback_v6_chain, deliver_loopback_v6_chain_on_if, drain_parked_ready,
+    handle_timer_tick, network_config, next_hop, prepare_arp_probe, process_frame,
+    quiesce_rx_ingress_background, resolve_dst_mac, resolve_ipv6_link_local_for_if,
     root_add_v4_route, root_add_v6_route, root_del_v4_route, root_del_v4_route_scoped,
     root_del_v6_route, root_eth0_flags, root_eth0_mtu, root_list_v4_routes, root_list_v6_routes,
     root_lo_mtu, root_lookup_v4_route, root_lookup_v6_route, root_remove_routes_for_ifindex,
     rx_ingress_counters, rx_ingress_net_stats, rx_ingress_poll, rx_ingress_poll_filtered,
     rx_ingress_poll_throttled, rx_ingress_pool_stats, select_source_ip, set_root_eth0_flags,
     set_root_eth0_mtu, set_root_ipv4, set_root_lo_mtu, set_root_prefix_len, transmit_igmp_v2,
-    transmit_prepared_reply, transmit_tcp_connect, transmit_tcp_connect_opts, transmit_tcp_segment,
+    transmit_ipv6_multicast_udp, transmit_mld_report, transmit_mld_v1, transmit_prepared_reply,
+    transmit_tcp_batch_opts, transmit_tcp_connect, transmit_tcp_connect_opts, transmit_tcp_segment,
     transmit_tcp_segment_opts, transmit_udp_datagram, transmit_udp_datagram_opts,
     transmit_udp_multicast_opts, tx_net_config, DropReason, NetConfigSnapshot, NetStats, NextHop,
     PreparedReply, PreparedReplyTxError, ProcessResult, RxIngressCounters, RxIngressQuiesceGuard,

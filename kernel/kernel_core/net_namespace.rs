@@ -1188,6 +1188,8 @@ impl Drop for NetNamespace {
             // Clean up per-namespace NAT/forwarding state, bridges, TUN/TAP, packet sockets, IGMP groups, and veth pairs.
             net::nat::nat_drain_ns(self.id.0);
             net::igmp::cleanup_namespace(self.id.0);
+            net::mld::cleanup_namespace_v6(self.id.0);
+            net::tcp::tfo_cache_cleanup_namespace(self.id.0);
             let _ = net::bridge::bridge_drain_ns(self.id.0);
             net::tuntap::tuntap_drain_ns(self.id.0);
             net::vlan::vlan_drain_ns(self.id.0);

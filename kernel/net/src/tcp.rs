@@ -920,6 +920,9 @@ pub enum TcpOptionKind {
     Sack(SackBlocks),
     /// Timestamps (RFC 7323)
     Timestamps { ts_val: u32, ts_ecr: u32 },
+    /// TCP Fast Open (RFC 7413, kind=34). `len == 0` is a cookie request (2 bytes);
+    /// `len in 4..=16` (even) carries a cookie (`2 + len` bytes on the wire).
+    FastOpen { cookie: [u8; 16], len: u8 },
     /// Unknown option
     Unknown { kind: u8, len: u8 },
 }
@@ -927,8 +930,10 @@ pub enum TcpOptionKind {
 /// Parsed TCP options
 #[derive(Debug, Clone, Default)]
 pub struct TcpOptions {
-    /// Maximum Segment Size
+    /// Maximum Segment Size (clamped to RFC 879 floor of 536 bytes for stream pacing)
     pub mss: Option<u16>,
+    /// Unclamped wire MSS value advertised by the peer (used by RFC 7413 §4.1.3 TFO cache)
+    pub raw_mss: Option<u16>,
     /// Window Scale factor
     pub window_scale: Option<u8>,
     /// SACK permitted (kind=4, SYN/SYN-ACK only)
@@ -937,6 +942,9 @@ pub struct TcpOptions {
     pub sack_blocks: SackBlocks,
     /// Timestamps
     pub timestamps: Option<(u32, u32)>,
+    /// TCP Fast Open option (kind=34): `Some((cookie_bytes, cookie_len))` where
+    /// `cookie_len == 0` indicates a TFO cookie request and `4..=16` (even) is a cookie.
+    pub fastopen: Option<([u8; 16], u8)>,
 }
 
 // ============================================================================
@@ -957,6 +965,10 @@ fn tcp_option_wire_len(option: &TcpOptionKind) -> usize {
         TcpOptionKind::SackPermitted => 2,
         TcpOptionKind::Sack(blocks) => 2 + 8 * blocks.len().min(TCP_SACK_MAX_BLOCKS),
         TcpOptionKind::Timestamps { .. } => 10,
+        TcpOptionKind::FastOpen { len, .. } => {
+            let clen = usize::from((*len).min(16));
+            2 + clen
+        }
         TcpOptionKind::Unknown { len, .. } => usize::from((*len).max(2)),
     }
 }
@@ -987,6 +999,14 @@ fn write_tcp_option(option: &TcpOptionKind, output: &mut [u8]) -> usize {
             output[0..2].copy_from_slice(&[8, 10]);
             output[2..6].copy_from_slice(&ts_val.to_be_bytes());
             output[6..10].copy_from_slice(&ts_ecr.to_be_bytes());
+        }
+        TcpOptionKind::FastOpen { cookie, len: clen } => {
+            let n = usize::from((*clen).min(16));
+            output[0] = TCP_OPT_FASTOPEN;
+            output[1] = (2 + n) as u8;
+            if n > 0 {
+                output[2..2 + n].copy_from_slice(&cookie[..n]);
+            }
         }
         TcpOptionKind::Unknown { kind, .. } => {
             output[..len].fill(0);
@@ -1140,12 +1160,18 @@ pub(crate) struct PendingHandshakeCommit {
     pub ts_recent_age_ms: u64,
     pub last_ack_sent: u32,
     pub snd_mss: u16,
+    /// Unclamped wire MSS advertised by the peer in SYN-ACK (RFC 6691 §2),
+    /// preserved so retransmits of unsplit TFO data never exceed raw peer MSS.
+    pub wire_snd_mss: u16,
     pub cwnd: u32,
     pub snd_wnd: u32,
     pub snd_wl1: u32,
     pub snd_wl2: Option<u32>,
     pub rcv_wnd: u32,
     pub wake_connect: bool,
+    /// Number of unacknowledged TFO SYN payload bytes already retransmitted inline
+    /// in the 3rd handshake ACK (RFC 7413 §4.2.2).
+    pub tfo_retransmitted_len: u16,
 }
 
 /// TCP Control Block - per-connection state
@@ -1272,6 +1298,38 @@ pub struct TcpControlBlock {
     /// A passive-open child is staged but cannot accept the third ACK until its
     /// SYN-ACK has actually entered the egress queue.
     pub(crate) passive_egress_confirmed: bool,
+    /// Number of initial payload bytes transmitted inside an active-open TFO SYN.
+    /// Retained in `send_buffer` until acknowledged by the peer's SYN-ACK (RFC 7413 §4.1).
+    /// True if the initial active-open SYN carried a TCP Fast Open option (kind=34,
+    /// either cookie request or cookie+data) and is eligible for plain-SYN fallback
+    /// if a middlebox drops the TFO option (RFC 7413 §4.2.1 / §4.2.2).
+    pub(crate) tfo_option_sent: bool,
+    /// Number of early-data bytes carried in the initial TFO SYN (RFC 7413).
+    pub(crate) tfo_syn_data_len: u16,
+    /// Unclamped peer wire MSS advertised in SYN-ACK (0 = fall back to `snd_mss`).
+    pub(crate) wire_snd_mss: u16,
+    /// True if this passive-open child accepted RFC 7413 Fast Open SYN payload data.
+    pub(crate) tfo_child: bool,
+    /// True if this passive-open TFO child was already published to the listener's
+    /// accept queue upon SYN-ACK commit so the final 3WHS ACK will not double-enqueue it.
+    pub(crate) tfo_accepted_early: bool,
+    /// True once userspace has dequeued this early-accepted TFO child via `accept()`
+    /// and transferred handshake ownership away from the listener's `syn_queue`.
+    pub(crate) tfo_detached_from_listener: bool,
+    /// True if userspace called `close()` or `shutdown(SHUT_WR)` on an early-accepted
+    /// TFO child while still in `SynReceived`; retains `SynReceived` so retransmitted
+    /// SYNs still resend the cached SYN-ACK, then emits `FIN|ACK` on 3WHS completion.
+    pub(crate) tfo_close_pending: bool,
+    /// True once an active-open TFO SYN+DATA has triggered its timer-driven plain-SYN
+    /// fallback retransmission on the same 4-tuple and ISN (RFC 7413 §4.2.2).
+    pub(crate) tfo_syn_fallback_sent: bool,
+    /// True while a single bound plain-SYN fallback frame is in flight (including
+    /// parked in the ARP queue) so subsequent timer sweeps do not enqueue duplicates.
+    pub(crate) tfo_syn_fallback_in_flight: bool,
+    /// Consecutive locally queued zero-window persist probes that have not yet
+    /// received any peer ACK; reset to 0 on every acceptable peer ACK so a live
+    /// zero-window peer stays open while a dead peer still reaches connection timeout.
+    pub(crate) zwp_unanswered_probes: u8,
 
     // === Buffers ===
     /// Send buffer (unacknowledged segments)
@@ -1422,7 +1480,8 @@ impl TcpControlBlock {
     #[inline]
     pub(crate) fn active_open_needs_timeout(&self) -> bool {
         self.state == TcpState::SynSent
-            || (self.state == TcpState::SynReceived && !self.passive_open)
+            || (self.state == TcpState::SynReceived
+                && (!self.passive_open || self.tfo_detached_from_listener))
     }
 
     /// Create a new TCB for an outgoing connection (client)
@@ -1476,6 +1535,16 @@ impl TcpControlBlock {
             active_open_pending: false,
             passive_open: false,
             passive_egress_confirmed: true,
+            tfo_option_sent: false,
+            tfo_syn_data_len: 0,
+            wire_snd_mss: 0,
+            tfo_child: false,
+            tfo_accepted_early: false,
+            tfo_detached_from_listener: false,
+            tfo_close_pending: false,
+            tfo_syn_fallback_sent: false,
+            tfo_syn_fallback_in_flight: false,
+            zwp_unanswered_probes: 0,
             send_buffer: AdmittedVec::new(HeapClass::SocketPayload),
             send_buffer_bytes: 0,
             ns_charged_send_bytes: 0,
@@ -1607,6 +1676,23 @@ impl TcpControlBlock {
                 .max(64)
         } else {
             base_mss.max(64)
+        }
+    }
+
+    /// Compute the wire payload cap honoring the unclamped peer `wire_snd_mss`
+    /// (if smaller than `snd_mss`, e.g. peer advertised MSS < 536) minus any
+    /// negotiated timestamp option bytes.
+    #[inline]
+    pub fn effective_wire_data_mss(&self) -> usize {
+        let base = if self.wire_snd_mss > 0 {
+            usize::from(self.wire_snd_mss).min(usize::from(self.snd_mss))
+        } else {
+            usize::from(self.snd_mss)
+        };
+        if self.ts_enabled {
+            base.saturating_sub(TCP_TIMESTAMP_OPT_ALIGNED_LEN).max(1)
+        } else {
+            base.max(1)
         }
     }
 
@@ -2384,10 +2470,11 @@ pub fn handle_ack(tcb: &mut TcpControlBlock, ack_num: u32, now_ms: u64) -> AckUp
         return update;
     }
 
-    // Any ACK from the peer (including duplicate ACKs from keepalive
-    // responses) proves the connection is alive — reset the keepalive probe count
-    // and update last_activity so the idle timer restarts.
+    // Any ACK from the peer (including duplicate ACKs from keepalive or
+    // zero-window probe responses) proves the connection is alive — reset the
+    // keepalive and unanswered zero-window probe counters and refresh activity.
     tcb.keepalive_probes_sent = 0;
+    tcb.zwp_unanswered_probes = 0;
     tcb.last_activity = now_ms;
 
     if seq_gt(ack_num, tcb.snd_una) {
@@ -2424,6 +2511,28 @@ pub fn handle_ack(tcb: &mut TcpControlBlock, ack_num: u32, now_ms: u64) -> AckUp
                 let rtt_us = rtt_ms.saturating_mul(1000);
                 update_rtt(tcb, rtt_us);
                 rtt_sampled = true;
+            }
+        }
+
+        // If `ack_num` partially acknowledges the new front segment (e.g., an
+        // oversized TFO SYN segment whose replacement split failed under OOM or
+        // whose wire send was capped to the negotiated MSS), trim the acknowledged
+        // prefix in place without allocating so retries never resend acknowledged
+        // bytes and forward progress continues.
+        if let Some(front) = tcb.send_buffer.get_mut(0) {
+            if seq_gt(ack_num, front.seq) {
+                let acked_prefix = (ack_num.wrapping_sub(front.seq) as usize).min(front.data.len());
+                if acked_prefix > 0 {
+                    front.data.drain_prefix(acked_prefix);
+                    front.seq = ack_num;
+                    front.retransmit_in_flight = false;
+                    front.retransmit_requires_rto = false;
+                    front.clear_tx_rejection();
+                    if tcb.snd_wnd > 0 && tcb.pending_handshake.is_none() {
+                        front.retransmit_pending = true;
+                    }
+                    tcb.send_buffer_bytes = tcb.send_buffer_bytes.saturating_sub(acked_prefix);
+                }
             }
         }
 
@@ -3170,6 +3279,7 @@ pub fn parse_tcp_options(data: &[u8], header: &TcpHeader) -> TcpOptions {
                 // MSS
                 if i + 4 <= opts_data.len() && opts_data[i + 1] == 4 {
                     let raw_mss = u16::from_be_bytes([opts_data[i + 2], opts_data[i + 3]]);
+                    options.raw_mss = Some(raw_mss);
                     // Clamp to RFC 879 minimum of 536 bytes to prevent
                     // tiny-MSS DoS attacks (CPU/memory amplification via micro-segments)
                     options.mss = Some(raw_mss.max(TCP_DEFAULT_MSS));
@@ -3271,6 +3381,29 @@ pub fn parse_tcp_options(data: &[u8], header: &TcpHeader) -> TcpOptions {
                 } else {
                     break;
                 }
+            }
+            34 => {
+                // TCP Fast Open (RFC 7413, kind=34)
+                // Len 2 = cookie request; even len in 6..=18 = cookie of (len - 2) bytes.
+                if i + 2 > opts_data.len() {
+                    break;
+                }
+                let opt_len = opts_data[i + 1] as usize;
+                if opt_len < 2 || i + opt_len > opts_data.len() {
+                    break;
+                }
+                let cookie_len = opt_len - 2;
+                if cookie_len == 0
+                    || ((TCP_FASTOPEN_COOKIE_MIN..=TCP_FASTOPEN_COOKIE_MAX).contains(&cookie_len)
+                        && (cookie_len & 1) == 0)
+                {
+                    let mut cookie = [0u8; TCP_FASTOPEN_COOKIE_MAX];
+                    if cookie_len > 0 {
+                        cookie[..cookie_len].copy_from_slice(&opts_data[i + 2..i + opt_len]);
+                    }
+                    options.fastopen = Some((cookie, cookie_len as u8));
+                }
+                i += opt_len;
             }
             _ => {
                 // Unknown option - skip based on length field with overflow-safe math
@@ -3641,6 +3774,261 @@ pub fn try_build_tcp_segment_with_options(
 
 /// Global ISN generator state
 static ISN_COUNTER: AtomicU32 = AtomicU32::new(0);
+
+// ============================================================================
+// TCP Fast Open (RFC 7413) Cookie Generator & Client Cache
+// ============================================================================
+
+/// TCP option kind for TCP Fast Open (RFC 7413 §4.1).
+pub const TCP_OPT_FASTOPEN: u8 = 34;
+
+/// Minimum valid TFO cookie length in bytes (RFC 7413 §4.1.2).
+pub const TCP_FASTOPEN_COOKIE_MIN: usize = 4;
+
+/// Standard TFO cookie length generated by Nilix (8 bytes = 64 bits).
+pub const TCP_FASTOPEN_COOKIE_LEN: usize = 8;
+
+/// Maximum valid TFO cookie length in bytes (RFC 7413 §4.1.2).
+pub const TCP_FASTOPEN_COOKIE_MAX: usize = 16;
+
+/// Maximum server `TCP_FASTOPEN` pending-TFO queue length.
+pub const TCP_FASTOPEN_QLEN_MAX: u32 = 1024;
+
+/// Maximum cached client TFO cookies per network namespace.
+const TFO_COOKIE_CACHE_MAX_PER_NS: usize = 256;
+
+/// Default peer MSS for TFO SYN data when the peer did not advertise one (RFC 7413 §4.1.3).
+pub const TFO_DEFAULT_PEER_MSS: u16 = 536;
+
+/// Temporary TFO blackhole suppression window after a data-bearing SYN timeout (RFC 7413 §4.1.3.1).
+pub const TFO_BLACKHOLE_MS: u64 = 60_000;
+
+/// CSPRNG-seeded 128-bit TFO secret key. Remains `None` (disabling TFO cookie
+/// issuance/validation and falling back to ordinary 3WHS) until `security::fill_random`
+/// succeeds, so predictable timestamps are never used as cookie keys.
+static TFO_SECRET: Mutex<Option<[u64; 2]>> = Mutex::new(None);
+
+fn tfo_secret_keys() -> Option<[u64; 2]> {
+    let mut guard = TFO_SECRET.lock();
+    if let Some(keys) = *guard {
+        return Some(keys);
+    }
+    let mut buf = [0u8; 16];
+    if security::fill_random(&mut buf).is_ok() {
+        let k0 = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+        let k1 = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+        let keys = [k0 ^ 0x736f_6d65_7073_6575, k1 ^ 0x646f_7261_6e64_6f6d];
+        *guard = Some(keys);
+        return Some(keys);
+    }
+    None
+}
+
+#[inline]
+fn sipround(v0: &mut u64, v1: &mut u64, v2: &mut u64, v3: &mut u64) {
+    *v0 = v0.wrapping_add(*v1);
+    *v1 = v1.rotate_left(13) ^ *v0;
+    *v0 = v0.rotate_left(32);
+    *v2 = v2.wrapping_add(*v3);
+    *v3 = v3.rotate_left(16) ^ *v2;
+    *v0 = v0.wrapping_add(*v3);
+    *v3 = v3.rotate_left(21) ^ *v0;
+    *v2 = v2.wrapping_add(*v1);
+    *v1 = v1.rotate_left(17) ^ *v2;
+    *v2 = v2.rotate_left(32);
+}
+
+/// Generate a keyed SipHash-2-4 64-bit TCP Fast Open cookie for `(net_ns_id, peer_ip)`.
+///
+/// Returns `None` if the CSPRNG has not yet produced strong key material (caller
+/// must fall back to ordinary 3WHS rather than issuing a predictable cookie).
+pub fn generate_tfo_cookie(
+    net_ns_id: u64,
+    peer_ip: [u8; 16],
+) -> Option<[u8; TCP_FASTOPEN_COOKIE_LEN]> {
+    let [k0, k1] = tfo_secret_keys()?;
+    let mut v0 = k0 ^ 0x736f_6d65_7073_6575;
+    let mut v1 = k1 ^ 0x646f_7261_6e64_6f6d;
+    let mut v2 = k0 ^ 0x6c79_6765_6e65_7261;
+    let mut v3 = k1 ^ 0x7465_6462_7974_6573;
+
+    let words = [
+        net_ns_id,
+        u64::from_le_bytes(peer_ip[0..8].try_into().unwrap()),
+        u64::from_le_bytes(peer_ip[8..16].try_into().unwrap()),
+        (24u64) << 56,
+    ];
+    for m in words {
+        v3 ^= m;
+        sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+        sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+        v0 ^= m;
+    }
+    v2 ^= 0xff;
+    for _ in 0..4 {
+        sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+    }
+    Some((v0 ^ v1 ^ v2 ^ v3).to_be_bytes())
+}
+
+/// Constant-time validation of a client-presented TCP Fast Open cookie.
+pub fn validate_tfo_cookie(net_ns_id: u64, peer_ip: [u8; 16], cookie: &[u8]) -> bool {
+    if cookie.len() != TCP_FASTOPEN_COOKIE_LEN {
+        return false;
+    }
+    let Some(expected) = generate_tfo_cookie(net_ns_id, peer_ip) else {
+        return false;
+    };
+    let mut diff = 0u8;
+    for (a, b) in expected.iter().zip(cookie.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+/// Canonical 16-byte TFO peer key for an IPv4 address.
+#[inline]
+pub const fn tfo_peer_key_v4(ip: Ipv4Addr) -> [u8; 16] {
+    [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, ip.0[0], ip.0[1], ip.0[2], ip.0[3],
+    ]
+}
+
+/// Cached client-side TFO peer entry (RFC 7413 §4.1.3 & §4.1.3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TfoCacheEntry {
+    cookie: [u8; TCP_FASTOPEN_COOKIE_MAX],
+    len: u8,
+    peer_mss: u16,
+    blackhole_until_ms: u64,
+}
+
+/// Client-side per-namespace TFO cookie cache keyed by `(net_ns_id, peer_ip)`,
+/// preserving the peer's exact cookie bytes/length, advertised MSS, and negative
+/// blackhole backoff window.
+static TFO_COOKIE_CACHE: Mutex<crate::admitted::AdmittedMap<(u64, [u8; 16]), TfoCacheEntry>> =
+    Mutex::new(crate::admitted::AdmittedMap::new(HeapClass::SocketObject));
+
+/// Look up an active (non-blackholed) cached client TFO cookie `(cookie_bytes, len, peer_mss)`.
+pub fn tfo_cache_lookup(
+    net_ns_id: u64,
+    peer_ip: [u8; 16],
+    now_ms: u64,
+) -> Option<([u8; 16], u8, u16)> {
+    let cache = TFO_COOKIE_CACHE.lock();
+    let entry = cache.get(&(net_ns_id, peer_ip))?;
+    if entry.len == 0 || (entry.blackhole_until_ms != 0 && now_ms < entry.blackhole_until_ms) {
+        return None;
+    }
+    Some((entry.cookie, entry.len, entry.peer_mss))
+}
+
+/// Returns `true` if TFO is currently suppressed for `(net_ns_id, peer_ip)` due to
+/// a recent data-bearing SYN timeout (RFC 7413 §4.1.3.1).
+pub fn tfo_is_blackholed(net_ns_id: u64, peer_ip: [u8; 16], now_ms: u64) -> bool {
+    let cache = TFO_COOKIE_CACHE.lock();
+    cache
+        .get(&(net_ns_id, peer_ip))
+        .is_some_and(|e| e.blackhole_until_ms != 0 && now_ms < e.blackhole_until_ms)
+}
+
+/// Record a data-bearing SYN timeout for `(net_ns_id, peer_ip)`, temporarily suppressing
+/// TFO for that peer so retries fall back to ordinary plain SYNs (RFC 7413 §4.1.3.1).
+pub fn tfo_cache_record_timeout(net_ns_id: u64, peer_ip: [u8; 16], now_ms: u64) {
+    let until = now_ms.saturating_add(TFO_BLACKHOLE_MS);
+    let mut cache = TFO_COOKIE_CACHE.lock();
+    let key = (net_ns_id, peer_ip);
+    if let Some(existing) = cache.get_mut(&key) {
+        existing.blackhole_until_ms = until;
+        return;
+    }
+    let ns_count = cache.iter().filter(|(k, _)| k.0 == net_ns_id).count();
+    if ns_count >= TFO_COOKIE_CACHE_MAX_PER_NS {
+        let evict_key = cache
+            .iter()
+            .find(|(k, _)| k.0 == net_ns_id)
+            .map(|(k, _)| *k);
+        if let Some(ek) = evict_key {
+            let _ = cache.remove(&ek);
+        }
+    }
+    if cache.ensure_capacity_for(1).is_ok() {
+        let _ = cache.insert_unique_reserved(
+            key,
+            TfoCacheEntry {
+                cookie: [0u8; 16],
+                len: 0,
+                peer_mss: TFO_DEFAULT_PEER_MSS,
+                blackhole_until_ms: until,
+            },
+        );
+    }
+}
+
+/// Store (or update) a client TFO cookie for `(net_ns_id, peer_ip)`, preserving
+/// RFC 7413 §4.1 cookie length (`4..=16`, even) and the peer's advertised MSS
+/// (defaulting to IPv4 minimum 536 per RFC 7413 §4.1.3 when absent, and preserving
+/// lower peer-advertised MSS values verbatim without inflating them to 536).
+pub fn tfo_cache_store(
+    net_ns_id: u64,
+    peer_ip: [u8; 16],
+    cookie: [u8; 16],
+    len: u8,
+    peer_mss: Option<u16>,
+) {
+    let len_usize = usize::from(len);
+    if len_usize < TCP_FASTOPEN_COOKIE_MIN
+        || len_usize > TCP_FASTOPEN_COOKIE_MAX
+        || (len_usize & 1) != 0
+    {
+        return;
+    }
+    let mut normalized = [0u8; 16];
+    normalized[..len_usize].copy_from_slice(&cookie[..len_usize]);
+    let effective_mss = peer_mss
+        .unwrap_or(TFO_DEFAULT_PEER_MSS)
+        .min(TCP_ETHERNET_MSS);
+    let entry = TfoCacheEntry {
+        cookie: normalized,
+        len,
+        peer_mss: effective_mss,
+        blackhole_until_ms: 0,
+    };
+    let mut cache = TFO_COOKIE_CACHE.lock();
+    let key = (net_ns_id, peer_ip);
+    if let Some(existing) = cache.get_mut(&key) {
+        *existing = entry;
+        return;
+    }
+    let ns_count = cache.iter().filter(|(k, _)| k.0 == net_ns_id).count();
+    if ns_count >= TFO_COOKIE_CACHE_MAX_PER_NS {
+        let evict_key = cache
+            .iter()
+            .find(|(k, _)| k.0 == net_ns_id)
+            .map(|(k, _)| *k);
+        if let Some(ek) = evict_key {
+            let _ = cache.remove(&ek);
+        }
+    }
+    if cache.ensure_capacity_for(1).is_ok() {
+        let _ = cache.insert_unique_reserved(key, entry);
+    }
+}
+
+/// Refresh a peer's cached MSS independently of cookie replacement (RFC 7413 §4.1.3),
+/// preserving peer-advertised values below 536 verbatim.
+pub fn tfo_cache_update_mss(net_ns_id: u64, peer_ip: [u8; 16], peer_mss: u16) {
+    let mut cache = TFO_COOKIE_CACHE.lock();
+    if let Some(existing) = cache.get_mut(&(net_ns_id, peer_ip)) {
+        existing.peer_mss = peer_mss.min(TCP_ETHERNET_MSS);
+    }
+}
+
+/// Remove all cached TFO cookies owned by `net_ns_id` during namespace teardown.
+pub fn tfo_cache_cleanup_namespace(net_ns_id: u64) {
+    let mut cache = TFO_COOKIE_CACHE.lock();
+    cache.retain(|k, _| k.0 != net_ns_id);
+}
 
 /// ISN secret key with auto-upgrade capability.
 ///
@@ -4806,5 +5194,100 @@ mod tests {
         let sent_ts = tcb.current_ts_val(2_000);
         assert!(tcb.update_rtt_from_timestamp(sent_ts, 2_050));
         assert_eq!(tcb.srtt_us, 50_000);
+    }
+
+    #[test]
+    fn tfo_option_wire_roundtrip_and_cookie_validation() {
+        mm::publish_heap_budgets();
+        let src = Ipv4Addr::new(10, 0, 0, 1);
+        let dst = Ipv4Addr::new(10, 0, 0, 2);
+
+        // Cookie request (kind=34, len=2)
+        let req_seg = try_build_tcp_segment_with_options(
+            src,
+            dst,
+            40000,
+            80,
+            1000,
+            0,
+            TCP_FLAG_SYN,
+            TCP_DEFAULT_WINDOW,
+            &[
+                TcpOptionKind::Mss(TCP_ETHERNET_MSS),
+                TcpOptionKind::FastOpen {
+                    cookie: [0u8; 16],
+                    len: 0,
+                },
+            ],
+            &[],
+        )
+        .expect("build TFO cookie request SYN");
+        let hdr = parse_tcp_header(req_seg.as_slice()).expect("parse req hdr");
+        let opts = parse_tcp_options(req_seg.as_slice(), &hdr);
+        assert_eq!(opts.fastopen, Some(([0u8; 16], 0)));
+
+        // Cookie generation requires CSPRNG entropy (never predictable timestamps).
+        let _ = security::rng::init_global();
+        let key = tfo_peer_key_v4(src);
+        let cookie = generate_tfo_cookie(77, key).expect("CSPRNG-backed TFO cookie");
+        assert!(validate_tfo_cookie(77, key, &cookie));
+        assert!(!validate_tfo_cookie(78, key, &cookie));
+        let mut forged = cookie;
+        forged[0] ^= 0x01;
+        assert!(!validate_tfo_cookie(77, key, &forged));
+        assert!(!validate_tfo_cookie(77, key, &cookie[..4]));
+
+        let mut c16 = [0u8; 16];
+        c16[..8].copy_from_slice(&cookie);
+        let cookie_seg = try_build_tcp_segment_with_options(
+            src,
+            dst,
+            40001,
+            80,
+            2000,
+            0,
+            TCP_FLAG_SYN,
+            TCP_DEFAULT_WINDOW,
+            &[
+                TcpOptionKind::Mss(TCP_ETHERNET_MSS),
+                TcpOptionKind::FastOpen {
+                    cookie: c16,
+                    len: 8,
+                },
+            ],
+            b"GET /",
+        )
+        .expect("build TFO SYN+data");
+        let hdr2 = parse_tcp_header(cookie_seg.as_slice()).expect("parse cookie hdr");
+        let opts2 = parse_tcp_options(cookie_seg.as_slice(), &hdr2);
+        assert_eq!(opts2.fastopen, Some((c16, 8)));
+        assert_eq!(&cookie_seg.as_slice()[hdr2.header_len()..], b"GET /");
+
+        // Client cache store/lookup/cleanup preserving 8B/16B cookies, peer MSS, and blackhole backoff.
+        tfo_cache_store(77, key, c16, 8, None);
+        assert_eq!(
+            tfo_cache_lookup(77, key, 100),
+            Some((c16, 8, TFO_DEFAULT_PEER_MSS))
+        );
+        let c16_full = [
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
+            0xff, 0x01,
+        ];
+        tfo_cache_store(77, key, c16_full, 16, Some(1200));
+        assert_eq!(tfo_cache_lookup(77, key, 100), Some((c16_full, 16, 1200)));
+        // Invalid odd length must be ignored without corrupting the cached entry.
+        tfo_cache_store(77, key, [0u8; 16], 7, Some(1460));
+        assert_eq!(tfo_cache_lookup(77, key, 100), Some((c16_full, 16, 1200)));
+        // Recording a data-bearing SYN timeout suppresses TFO until the backoff window expires.
+        tfo_cache_record_timeout(77, key, 100);
+        assert!(tfo_is_blackholed(77, key, 100 + TFO_BLACKHOLE_MS - 1));
+        assert_eq!(tfo_cache_lookup(77, key, 100 + TFO_BLACKHOLE_MS - 1), None);
+        assert!(!tfo_is_blackholed(77, key, 100 + TFO_BLACKHOLE_MS));
+        assert_eq!(
+            tfo_cache_lookup(77, key, 100 + TFO_BLACKHOLE_MS),
+            Some((c16_full, 16, 1200))
+        );
+        tfo_cache_cleanup_namespace(77);
+        assert_eq!(tfo_cache_lookup(77, key, 100), None);
     }
 }
