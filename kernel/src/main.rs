@@ -103,6 +103,7 @@ fn audit_weak_isn_observation(count: u32) {
 mod demo;
 mod integration_test;
 mod interrupt_demo;
+mod pci_hw;
 mod runtime_tests;
 mod shell;
 mod stack_guard;
@@ -131,6 +132,59 @@ unsafe fn serial_write_str(s: &str) {
     for byte in s.bytes() {
         serial_write_byte(byte);
     }
+}
+
+/// Parsed Linux-style boot command line options (`selftest=0`, `init=<path>`,
+/// `init_arg=<arg>`, `root=<dev>`).
+struct BootCmdlineOptions {
+    selftest: bool,
+    init_path: Option<alloc::string::String>,
+    init_args: alloc::vec::Vec<alloc::string::String>,
+    root_dev: Option<alloc::string::String>,
+}
+
+fn parse_boot_cmdline_options(boot_info: Option<&BootInfo>) -> BootCmdlineOptions {
+    let mut opts = BootCmdlineOptions {
+        selftest: true,
+        init_path: None,
+        init_args: alloc::vec::Vec::new(),
+        root_dev: None,
+    };
+    let Some(info) = boot_info else {
+        return opts;
+    };
+    let Some(raw) = info.cmdline.get(..info.cmdline_len) else {
+        return opts;
+    };
+    let raw = raw.split(|&b| b == 0).next().unwrap_or(&[]);
+    let Ok(text) = core::str::from_utf8(raw) else {
+        return opts;
+    };
+    for tok in text.split_ascii_whitespace() {
+        if tok.eq_ignore_ascii_case("selftest=0")
+            || tok.eq_ignore_ascii_case("selftest=off")
+            || tok.eq_ignore_ascii_case("noselftest")
+        {
+            opts.selftest = false;
+        } else if tok.eq_ignore_ascii_case("selftest=1") || tok.eq_ignore_ascii_case("selftest=on")
+        {
+            opts.selftest = true;
+        } else if let Some(val) = tok.strip_prefix("init=") {
+            if !val.is_empty() {
+                opts.init_path = Some(alloc::string::String::from(val));
+            }
+        } else if let Some(val) = tok.strip_prefix("init_arg=") {
+            if !val.is_empty() {
+                opts.init_args.push(alloc::string::String::from(val));
+            }
+        } else if let Some(val) = tok.strip_prefix("root=") {
+            let trimmed = val.strip_prefix("/dev/").unwrap_or(val);
+            if !trimmed.is_empty() {
+                opts.root_dev = Some(alloc::string::String::from(trimmed));
+            }
+        }
+    }
+    opts
 }
 
 /// Parse the hardening profile from the UEFI boot command line.
@@ -1275,9 +1329,10 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
             (c.shadow_stack, c.ibt, c.cr4_cet_enabled)
         },
     });
-    // Wire hardware watchdog timer tick (1 ms per 1 kHz tick).
+    // Wire hardware watchdog timer tick (1 ms per 1 kHz tick) and xHCI event poll.
     let _ = kernel_core::register_timer_callback(|| {
         let _ = drivers::bus::watchdog_timer_tick_ms(1);
+        pci_hw::poll_xhci_events_tick();
     });
     kernel_core::syscall::register_power_control_hooks(kernel_core::syscall::PowerControlHooks {
         reboot: arch::reboot,
@@ -1444,17 +1499,31 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         publish_block_device(probed, &mut mnt_mounted);
     }
 
+    let boot_opts = parse_boot_cmdline_options(boot_info);
+    let preferred_root = boot_opts.root_dev.as_deref();
+
     // Initialize graphics DRM/KMS & VirtIO-GPU subsystem (`/dev/fb0`, `/dev/dri/card0`).
     let drm_report = drivers::drm_virtio_gpu::init_drm_subsystem();
     if let Some((b, d, f)) = drm_report.pci_bdf {
-        klog_always!(
-            "      ✓ DRM/VirtIO-GPU probed @ {:02x}:{:02x}.{} ({}x{}, /dev/dri/card0)",
-            b,
-            d,
-            f,
-            drm_report.width,
-            drm_report.height
-        );
+        if let Some((hw_w, hw_h)) = pci_hw::init_virtio_gpu_hw((b, d, f)) {
+            klog_always!(
+                "      ✓ DRM/VirtIO-GPU 2D controlq DMA active @ {:02x}:{:02x}.{} ({}x{}, /dev/dri/card0)",
+                b,
+                d,
+                f,
+                hw_w,
+                hw_h
+            );
+        } else {
+            klog_always!(
+                "      ✓ DRM/VirtIO-GPU probed @ {:02x}:{:02x}.{} ({}x{}, /dev/dri/card0)",
+                b,
+                d,
+                f,
+                drm_report.width,
+                drm_report.height
+            );
+        }
     } else {
         klog_always!(
             "      ✓ DRM/KMS ready via GOP scanout ({}x{}, /dev/fb0 & /dev/dri/card0)",
@@ -1466,17 +1535,44 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     // Initialize PS/2 mouse (IRQ12 -> /dev/input/event1 & /dev/input/mice) and USB xHCI.
     drivers::keyboard::init_ps2_mouse();
     let xhci_count = drivers::usb_xhci::init_xhci_subsystem();
-    klog_always!(
-        "      ✓ Input/USB ready: PS/2 mouse (/dev/input/event1, /dev/input/mice), {} xHCI controller(s)",
-        xhci_count
-    );
+    if let Some(xs) = pci_hw::init_xhci_hw() {
+        klog_always!(
+            "      ✓ Input/USB ready: PS/2 mouse + xHCI v{:#x} ({} ports, {} connected, {} slot(s))",
+            xs.hci_version,
+            xs.max_ports,
+            xs.connected_ports,
+            xs.slots_enabled
+        );
+    } else {
+        klog_always!(
+            "      ✓ Input/USB ready: PS/2 mouse (/dev/input/event1, /dev/input/mice), {} xHCI controller(s)",
+            xhci_count
+        );
+    }
 
     // Initialize kernel audio subsystem (VirtIO-sound / Intel AC97 / HDA -> /dev/dsp & /dev/snd/*).
     let audio_backend = drivers::audio::init_audio_subsystem();
+    let ac97_dma_active = pci_hw::init_ac97_dma_hw();
     klog_always!(
-        "      ✓ Audio ready: {} (/dev/dsp, /dev/snd/controlC0, /dev/snd/pcmC0D0p)",
-        audio_backend.driver_name()
+        "      ✓ Audio ready: {} (dma={}, /dev/dsp, /dev/snd/controlC0, /dev/snd/pcmC0D0p)",
+        audio_backend.driver_name(),
+        ac97_dma_active
     );
+    if let Some(root_name) = preferred_root {
+        if !mnt_mounted {
+            if let Some(dev) = block::get_device(root_name) {
+                if let Ok(fs) = vfs::Ext2Fs::mount(dev) {
+                    if vfs::VFS
+                        .mount_in_namespace(&kernel_core::ROOT_MNT_NAMESPACE, "/mnt", fs)
+                        .is_ok()
+                    {
+                        mnt_mounted = true;
+                        klog_always!("      ✓ Mounted cmdline root=/dev/{} on /mnt", root_name);
+                    }
+                }
+            }
+        }
+    }
 
     // Initialize VirtIO-vsock (`AF_VSOCK` / `/dev/vsock`) and VirtIO-FS (`mount -t virtiofs`).
     let (vsock_pci, vsock_cid) = drivers::virtio_vsock::init_vsock_subsystem();
@@ -1743,26 +1839,40 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     // runtime, and Ring 3 usermode tests to reduce the attack surface and
     // eliminate test-only code paths in production deployments.
     let pending_usermode_process = if compliance::policy().debug_interfaces_enabled {
-        // 运行集成测试
-        integration_test::run_all_tests();
+        if boot_opts.selftest {
+            // 运行集成测试
+            integration_test::run_all_tests();
 
-        // 运行运行时功能测试
-        let test_report = runtime_tests::run_all_runtime_tests();
-        if test_report.failed > 0 {
-            klog!(
-                Warn,
-                "WARNING: {} runtime tests failed!",
-                test_report.failed
-            );
+            // 运行运行时功能测试
+            let test_report = runtime_tests::run_all_runtime_tests();
+            if test_report.failed > 0 {
+                klog!(
+                    Warn,
+                    "WARNING: {} runtime tests failed!",
+                    test_report.failed
+                );
+            }
+        } else {
+            klog_always!("[8.5/9] Boot selftests skipped (cmdline selftest=0)");
         }
 
-        // 运行 Ring 3 用户态测试
-        klog_always!("[9/9] Running Ring 3 user mode test...");
-        let pending = usermode_test::prepare_usermode_test();
-        if pending.is_some() {
-            klog_always!("      ✓ Ring 3 test process prepared successfully");
+        // 运行 Ring 3 用户态进程（支持 cmdline `init=<path>` 从 VFS 直接启动，或回退到内嵌 ELF）
+        klog_always!("[9/9] Preparing Ring 3 user process...");
+        let pending = if let Some(ref init_path) = boot_opts.init_path {
+            let arg_refs: alloc::vec::Vec<&str> =
+                boot_opts.init_args.iter().map(|s| s.as_str()).collect();
+            let proc_opt = usermode_test::prepare_usermode_from_vfs(init_path.as_str(), &arg_refs);
+            if proc_opt.is_some() {
+                shell::RING3_INIT_ACTIVE.store(true, core::sync::atomic::Ordering::Release);
+            }
+            proc_opt
         } else {
-            klog!(Error, "      ! Ring 3 test setup failed");
+            usermode_test::prepare_usermode_test()
+        };
+        if pending.is_some() {
+            klog_always!("      ✓ Ring 3 user process prepared successfully");
+        } else {
+            klog!(Error, "      ! Ring 3 user process setup failed");
         }
         pending
     } else {

@@ -767,10 +767,10 @@ pub(super) fn sys_pread64(fd: i32, buf: *mut u8, count: usize, offset: i64) -> S
         return Err(SyscallError::EINVAL);
     }
 
-    // Bound count (same MAX_RW_SIZE limit as sys_read)
+    // Linux/POSIX short-read semantics: clamp count to MAX_RW_SIZE instead of E2BIG.
     let count = match count {
         0 => return Ok(0),
-        c if c > MAX_RW_SIZE => return Err(SyscallError::E2BIG),
+        c if c > MAX_RW_SIZE => MAX_RW_SIZE,
         c => c,
     };
 
@@ -822,10 +822,10 @@ pub(super) fn sys_pwrite64(fd: i32, buf: *const u8, count: usize, offset: i64) -
         return Err(SyscallError::EINVAL);
     }
 
-    // Bound count (same MAX_RW_SIZE limit as sys_write)
+    // Linux/POSIX short-write semantics: clamp count to MAX_RW_SIZE instead of E2BIG.
     let count = match count {
         0 => return Ok(0),
-        c if c > MAX_RW_SIZE => return Err(SyscallError::E2BIG),
+        c if c > MAX_RW_SIZE => MAX_RW_SIZE,
         c => c,
     };
 
@@ -1389,7 +1389,7 @@ pub(super) fn sys_read(
                 _ => return Ok(0),
             }
         }
-        c if c > MAX_RW_SIZE => return Err(SyscallError::E2BIG),
+        c if c > MAX_RW_SIZE => MAX_RW_SIZE,
         c => c,
     };
 
@@ -1661,7 +1661,7 @@ pub(super) fn sys_write(
                 _ => return Ok(0),
             }
         }
-        c if c > MAX_RW_SIZE => return Err(SyscallError::E2BIG),
+        c if c > MAX_RW_SIZE => MAX_RW_SIZE,
         c => c,
     };
 

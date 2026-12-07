@@ -66,6 +66,11 @@ impl DevFs {
             .try_insert("tty".into(), tty_inode)
             .expect("devfs: boot device registration OOM");
 
+        let tty0_inode = Arc::new(Tty0DevInode::new(fs_id));
+        devices
+            .try_insert("tty0".into(), tty0_inode)
+            .expect("devfs: boot /dev/tty0 registration OOM");
+
         let urandom_inode = Arc::new(UrandomDevInode::new_urandom(fs_id));
         devices
             .try_insert("urandom".into(), urandom_inode)
@@ -1204,6 +1209,11 @@ impl Inode for FbDevInode {
     fn is_mmap_capable(&self) -> bool {
         true
     }
+    fn mmap_mmio_phys_range(&self) -> Option<(u64, u64)> {
+        drivers::framebuffer::fb_info_snapshot()
+            .filter(|fb| fb.phys_base != 0 && fb.size != 0)
+            .map(|fb| (fb.phys_base, fb.size as u64))
+    }
     fn stat(&self) -> Result<Stat, FsError> {
         let size = drivers::framebuffer::fb_info_snapshot()
             .map(|fb| fb.size as u64)
@@ -1254,6 +1264,68 @@ impl Inode for FbDevInode {
 
 pub(crate) fn is_fb_dev_inode(inode: &dyn Inode) -> bool {
     inode.as_any().is::<FbDevInode>()
+}
+
+/// `/dev/tty0` (4:0) Linux active virtual terminal device (`KDGETMODE`/`KDSETMODE`/`VT_*`).
+struct Tty0DevInode {
+    fs_id: u64,
+    ino: u64,
+}
+
+impl Tty0DevInode {
+    fn new(fs_id: u64) -> Self {
+        Self { fs_id, ino: 31 }
+    }
+}
+
+impl Inode for Tty0DevInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::char_device(0o620),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: make_dev(4, 0),
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Ok(0)
+    }
+    fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        Ok(data.len())
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+pub(crate) fn is_tty0_dev_inode(inode: &dyn Inode) -> bool {
+    inode.as_any().is::<Tty0DevInode>()
 }
 
 /// `/dev/dri/card0` (226:0) Linux DRM/KMS & VirtIO-GPU display device.
@@ -2686,8 +2758,10 @@ pub(crate) mod block_geometry_tests {
             make_dev(10, 130)
         );
 
-        // /dev/shm mountpoint directory
+        // /dev/shm mountpoint directory and /dev/tty0 (4:0)
         let shm = devfs.lookup(&root, "shm").expect("/dev/shm");
         assert!(shm.stat().unwrap().mode.is_dir());
+        let tty0 = devfs.lookup(&root, "tty0").expect("/dev/tty0");
+        assert_eq!(tty0.stat().unwrap().rdev, make_dev(4, 0));
     }
 }

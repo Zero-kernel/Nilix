@@ -428,6 +428,85 @@ pub fn prepare_usermode_test() -> Option<ProcessArc> {
         }
     }
 
+    let argv0 = [PROCESS_NAME];
+    prepare_usermode_elf(PROCESS_NAME, user_elf(), &argv0, &[], "/")
+}
+
+/// Load and prepare an arbitrary Ring-3 ELF executable directly from VFS
+/// (driven by kernel boot cmdline `init=<path>` and `init_arg=<arg>`).
+pub fn prepare_usermode_from_vfs(init_path: &str, init_args: &[&str]) -> Option<ProcessArc> {
+    klog_always!("      ✓ Loading Ring-3 init from VFS: {}", init_path);
+
+    let flags = vfs::OpenFlags::new(vfs::OpenFlags::O_RDONLY);
+    let descriptor = match vfs::VFS.open_trusted(init_path, flags, 0) {
+        Ok(d) => d,
+        Err(e) => {
+            klog_always!("      ✗ Failed to open init '{}': {:?}", init_path, e);
+            return None;
+        }
+    };
+    let file = match descriptor.as_any().downcast_ref::<vfs::FileHandle>() {
+        Some(f) => f,
+        None => {
+            klog_always!("      ✗ Init '{}' is not a regular VFS file", init_path);
+            return None;
+        }
+    };
+    let mut elf_bytes: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    let mut chunk = alloc::vec![0u8; 65536];
+    const MAX_INIT_ELF_BYTES: usize = 32 * 1024 * 1024;
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if elf_bytes.len().saturating_add(n) > MAX_INIT_ELF_BYTES {
+                    klog_always!("      ✗ Init '{}' exceeds 32 MiB limit", init_path);
+                    return None;
+                }
+                if elf_bytes.try_reserve(n).is_err() {
+                    klog_always!("      ✗ OOM reading init '{}'", init_path);
+                    return None;
+                }
+                elf_bytes.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) => {
+                klog_always!("      ✗ Error reading init '{}': {:?}", init_path, e);
+                return None;
+            }
+        }
+    }
+    if elf_bytes.is_empty() {
+        klog_always!("      ✗ Init '{}' is empty", init_path);
+        return None;
+    }
+
+    let proc_name = init_path.rsplit('/').next().unwrap_or("init");
+    let mut argv_refs: alloc::vec::Vec<&str> = alloc::vec::Vec::new();
+    argv_refs.push(init_path);
+    for &arg in init_args {
+        argv_refs.push(arg);
+    }
+    let envp = [
+        "PATH=/bin:/mnt:/mnt/bin",
+        "HOME=/tmp",
+        "TMPDIR=/tmp",
+        "TERM=vt100",
+    ];
+    let cwd = if init_path.starts_with("/mnt/") {
+        "/mnt"
+    } else {
+        "/"
+    };
+    prepare_usermode_elf(proc_name, &elf_bytes, &argv_refs, &envp, cwd)
+}
+
+fn prepare_usermode_elf(
+    proc_name: &str,
+    elf_data: &[u8],
+    argv_strs: &[&str],
+    envp_strs: &[&str],
+    initial_cwd: &str,
+) -> Option<ProcessArc> {
     // Save current CR3 so we can restore it after loading the ELF
     let (saved_cr3_frame, _) = Cr3::read();
     let saved_cr3 = saved_cr3_frame.start_address().as_u64() as usize;
@@ -436,7 +515,7 @@ pub fn prepare_usermode_test() -> Option<ProcessArc> {
     klog!(Info, "[1/4] Creating user process...");
     // create_process(name: String, ppid: ProcessId, priority: Priority) -> Result<ProcessId, ProcessCreateError>
     // ppid = 0 means init process is parent, priority = 50 (default)
-    let pid = match create_process(PROCESS_NAME.to_string(), 0, 50) {
+    let pid = match create_process(proc_name.to_string(), 0, 50) {
         Ok(pid) => pid,
         Err(e) => {
             klog!(Error, "      ✗ Failed to create process: {:?}", e);
@@ -498,9 +577,6 @@ pub fn prepare_usermode_test() -> Option<ProcessArc> {
 
     // Step 3: Switch to new address space and load ELF
     klog!(Info, "[3/5] Loading ELF binary...");
-
-    // Get reference to aligned ELF data
-    let elf_data = user_elf();
 
     // Switch to user address space for ELF loading.
     // user_memory_space is not yet available (created after ELF load), so pass None.
@@ -569,11 +645,21 @@ pub fn prepare_usermode_test() -> Option<ProcessArc> {
         Info,
         "[3.6/5] Building initial user stack (argc/argv/auxv)..."
     );
-    let argv0 = PROCESS_NAME.as_bytes().to_vec();
+    let mut argv_vecs: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
+    for &s in argv_strs {
+        argv_vecs.push(s.as_bytes().to_vec());
+    }
+    if argv_vecs.is_empty() {
+        argv_vecs.push(proc_name.as_bytes().to_vec());
+    }
+    let mut envp_vecs: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
+    for &s in envp_strs {
+        envp_vecs.push(s.as_bytes().to_vec());
+    }
     let stack_layout = match kernel_core::build_initial_user_stack(
         &load_result,
-        core::slice::from_ref(&argv0),
-        &[],
+        &argv_vecs,
+        &envp_vecs,
         &kernel_core::StackCreds {
             uid: 0,
             euid: 0,
@@ -581,7 +667,7 @@ pub fn prepare_usermode_test() -> Option<ProcessArc> {
             egid: 0,
             at_secure: false,
         },
-        PROCESS_NAME.as_bytes(),
+        proc_name.as_bytes(),
     ) {
         Ok(layout) => {
             klog!(
@@ -662,7 +748,8 @@ pub fn prepare_usermode_test() -> Option<ProcessArc> {
         // This is critical - FXRSTOR with FCW=0 causes #UD
         proc.context.fx = FxSaveArea::default();
 
-        // Mark as ready to run
+        // Mark as ready to run (PID 1 starts with cwd = "/").
+        let _ = initial_cwd;
         proc.enter_ready_at(kernel_core::get_ticks());
 
         klog!(Info, "      ✓ Process context configured");

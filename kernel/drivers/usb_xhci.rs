@@ -373,13 +373,30 @@ pub fn xhci_controllers() -> Vec<XhciControllerInfo> {
     XHCI_CONTROLLERS.lock().clone()
 }
 
+/// Optional HID keyboard/mouse forwarder callbacks to bridge USB HID reports into `evdev`.
+pub type XhciHidKeyForwarder = fn(usage_id: u8, pressed: bool);
+pub type XhciHidMouseForwarder = fn(dx: i8, dy: i8, wheel: i8, buttons: u8);
+
+static XHCI_HID_KEY_FWD: Mutex<Option<XhciHidKeyForwarder>> = Mutex::new(None);
+static XHCI_HID_MOUSE_FWD: Mutex<Option<XhciHidMouseForwarder>> = Mutex::new(None);
+
+/// Register callbacks to forward USB HID reports into Linux `evdev`.
+pub fn register_hid_evdev_forwarders(
+    key_fwd: XhciHidKeyForwarder,
+    mouse_fwd: XhciHidMouseForwarder,
+) {
+    *XHCI_HID_KEY_FWD.lock() = Some(key_fwd);
+    *XHCI_HID_MOUSE_FWD.lock() = Some(mouse_fwd);
+}
+
 /// Translate a USB HID Boot Keyboard usage code + modifier mask to ASCII and
-/// push into the unified console keyboard ring.
+/// push into the unified console keyboard ring and any registered `evdev` forwarder.
 pub fn dispatch_hid_keyboard_report(report: &[u8]) -> Option<HidKeyboardReport> {
     let parsed = decode_hid_boot_keyboard(report)?;
     if parsed.rollover_error {
         return Some(parsed);
     }
+    let key_fwd = *XHCI_HID_KEY_FWD.lock();
     let shift = (parsed.modifiers & 0x22) != 0;
     for &usage in &parsed.keycodes {
         let ch = match usage {
@@ -399,11 +416,18 @@ pub fn dispatch_hid_keyboard_report(report: &[u8]) -> Option<HidKeyboardReport> 
         if let Some(c) = ch {
             let _ = crate::keyboard::push_char(c);
         }
+        if usage != 0 {
+            if let Some(fwd) = key_fwd {
+                fwd(usage, true);
+                fwd(usage, false);
+            }
+        }
     }
     Some(parsed)
 }
 
-/// Decode a USB HID Boot Mouse report and forward into the unified pointer ring.
+/// Decode a USB HID Boot Mouse report and forward into the unified pointer ring
+/// and any registered `evdev` forwarder.
 pub fn dispatch_hid_mouse_report(report: &[u8]) -> Option<HidMouseReport> {
     let parsed = decode_hid_boot_mouse(report)?;
     crate::keyboard::push_mouse_packet(crate::keyboard::MousePacket {
@@ -412,6 +436,9 @@ pub fn dispatch_hid_mouse_report(report: &[u8]) -> Option<HidMouseReport> {
         dy: parsed.dy,
         wheel: parsed.wheel,
     });
+    if let Some(fwd) = *XHCI_HID_MOUSE_FWD.lock() {
+        fwd(parsed.dx, parsed.dy, parsed.wheel, parsed.buttons & 0x07);
+    }
     Some(parsed)
 }
 

@@ -420,6 +420,12 @@ pub trait Inode: Send + Sync {
         self.stat().map(|s| s.mode.is_file()).unwrap_or(false)
     }
 
+    /// Optional physical MMIO aperture `(phys_base, size_bytes)` for zero-copy
+    /// device `mmap(MAP_SHARED)` (e.g. `/dev/fb0` GOP framebuffer).
+    fn mmap_mmio_phys_range(&self) -> Option<(u64, u64)> {
+        None
+    }
+
     /// Check if this inode is a symbolic link
     fn is_symlink(&self) -> bool {
         self.stat().map(|s| s.mode.is_symlink()).unwrap_or(false)
@@ -3885,6 +3891,10 @@ impl kernel_core::process::MmapFileBacking for VfsMmapBacking {
 
     fn allows_exec(&self) -> bool {
         self.allow_exec
+    }
+
+    fn mmio_phys_range(&self) -> Option<(u64, u64)> {
+        self.inode.mmap_mmio_phys_range()
     }
 
     fn get_or_load_page(&self, page_index: u64) -> Result<Arc<mm::PageCacheEntry>, SyscallError> {

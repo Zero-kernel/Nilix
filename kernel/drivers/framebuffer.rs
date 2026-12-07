@@ -844,6 +844,27 @@ pub fn is_initialized() -> bool {
     FB_INITIALIZED.load(Ordering::Acquire)
 }
 
+/// Whether the console VT is in `KD_GRAPHICS` mode (silences fbcon text drawing
+/// while preserving serial output and `/dev/fb0` direct pixel writes).
+static GRAPHICS_MODE: AtomicBool = AtomicBool::new(false);
+
+/// Query whether the framebuffer console is currently in `KD_GRAPHICS` mode.
+#[inline]
+pub fn is_graphics_mode() -> bool {
+    GRAPHICS_MODE.load(Ordering::Acquire)
+}
+
+/// Switch framebuffer console between `KD_TEXT` (`false`) and `KD_GRAPHICS` (`true`).
+pub fn set_graphics_mode(enabled: bool) {
+    let prev = GRAPHICS_MODE.swap(enabled, Ordering::AcqRel);
+    if prev && !enabled && is_initialized() {
+        let _ = crate::vga_buffer::with_display(|| {
+            let mut writer = WRITER.lock();
+            writer.clear_screen();
+        });
+    }
+}
+
 /// Snapshot of active framebuffer geometry for `/dev/fb0` and DRM/KMS.
 pub fn fb_info_snapshot() -> Option<FramebufferSnapshot> {
     if !is_initialized() {
@@ -964,6 +985,9 @@ pub fn blit_bgra32(width: u32, height: u32, src_pitch: u32, src: &[u8]) -> bool 
 
 /// Render formatted text. The caller holds the display (`with_display`).
 pub(crate) fn write_args(args: fmt::Arguments) {
+    if GRAPHICS_MODE.load(Ordering::Acquire) {
+        return;
+    }
     use core::fmt::Write;
     let mut writer = WRITER.lock();
     // A formatting error must not panic while the display is held.
@@ -980,7 +1004,10 @@ pub(crate) fn write_args(args: fmt::Arguments) {
 /// context tail hooks: one Relaxed load when clean, never spins on contention).
 #[inline]
 pub fn flush_if_due() {
-    if !FB_DIRTY.load(Ordering::Relaxed) || !FB_INITIALIZED.load(Ordering::Relaxed) {
+    if GRAPHICS_MODE.load(Ordering::Relaxed)
+        || !FB_DIRTY.load(Ordering::Relaxed)
+        || !FB_INITIALIZED.load(Ordering::Relaxed)
+    {
         return;
     }
     let now = read_tsc();
@@ -999,7 +1026,10 @@ pub fn flush_if_due() {
 /// Synchronously flush any pending framebuffer scroll updates (used on clean
 /// shutdown / PID 1 exit).
 pub fn flush_now() {
-    if !FB_DIRTY.load(Ordering::Acquire) || !FB_INITIALIZED.load(Ordering::Acquire) {
+    if GRAPHICS_MODE.load(Ordering::Acquire)
+        || !FB_DIRTY.load(Ordering::Acquire)
+        || !FB_INITIALIZED.load(Ordering::Acquire)
+    {
         return;
     }
     let _ = crate::vga_buffer::with_display(|| {

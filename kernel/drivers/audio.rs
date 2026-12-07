@@ -153,6 +153,12 @@ impl AudioDeviceState {
         if data.is_empty() {
             return 0;
         }
+        let sample_rate = self.sample_rate;
+        let channels = self.channels;
+        let fmt = self.format;
+        if let Some(hook) = *AUDIO_DMA_HOOK.lock() {
+            let _ = hook(data, sample_rate, channels as u16, fmt);
+        }
         let max_cap = Self::MAX_RING_BYTES;
         let to_store = if data.len() > max_cap {
             &data[data.len() - max_cap..]
@@ -193,6 +199,21 @@ impl Default for AudioDeviceState {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Optional hardware DMA playback hook (e.g. Intel AC97 BDL DMA) registered by the kernel.
+pub type AudioDmaHook = fn(pcm: &[u8], sample_rate: u32, channels: u16, format: PcmFormat) -> usize;
+
+static AUDIO_DMA_HOOK: Mutex<Option<AudioDmaHook>> = Mutex::new(None);
+
+/// Register the hardware audio DMA playback hook.
+pub fn register_audio_dma_hook(hook: AudioDmaHook) {
+    *AUDIO_DMA_HOOK.lock() = Some(hook);
+}
+
+/// Return the currently discovered audio backend kind.
+pub fn audio_backend() -> AudioBackendKind {
+    GLOBAL_AUDIO.lock().backend
 }
 
 /// Global audio device state backing `/dev/dsp` and `/dev/snd/*`.

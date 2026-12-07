@@ -114,6 +114,71 @@ pub fn encode_gpu_set_scanout(
     out
 }
 
+/// Encode `VIRTIO_GPU_CMD_GET_DISPLAY_INFO` (24 bytes).
+pub fn encode_gpu_get_display_info() -> [u8; 24] {
+    VirtioGpuCtrlHdr::new(VIRTIO_GPU_CMD_GET_DISPLAY_INFO, 0).encode()
+}
+
+/// Decode scanout 0 `(width, height)` from a `VIRTIO_GPU_RESP_OK_DISPLAY_INFO` response.
+pub fn decode_gpu_display_info(resp: &[u8]) -> Option<(u32, u32)> {
+    let hdr = VirtioGpuCtrlHdr::decode(resp)?;
+    if hdr.cmd_type != VIRTIO_GPU_RESP_OK_DISPLAY_INFO || resp.len() < 48 {
+        return None;
+    }
+    // pmodes[0]: rect { x(24..28), y(28..32), width(32..36), height(36..40) }, enabled(40..44)
+    let w = u32::from_le_bytes(resp[32..36].try_into().ok()?);
+    let h = u32::from_le_bytes(resp[36..40].try_into().ok()?);
+    let enabled = u32::from_le_bytes(resp[40..44].try_into().ok()?);
+    if enabled != 0 && w >= 320 && h >= 200 {
+        Some((w, h))
+    } else {
+        None
+    }
+}
+
+/// Encode `VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING` with 1 contiguous DMA mem entry (48 bytes).
+pub fn encode_gpu_resource_attach_backing(
+    resource_id: u32,
+    phys_addr: u64,
+    byte_len: u32,
+) -> [u8; 48] {
+    let mut out = [0u8; 48];
+    out[0..24].copy_from_slice(
+        &VirtioGpuCtrlHdr::new(VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING, 0).encode(),
+    );
+    out[24..28].copy_from_slice(&resource_id.to_le_bytes());
+    out[28..32].copy_from_slice(&1u32.to_le_bytes()); // nr_entries = 1
+    out[32..40].copy_from_slice(&phys_addr.to_le_bytes());
+    out[40..44].copy_from_slice(&byte_len.to_le_bytes());
+    out
+}
+
+/// Encode `VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D` (56 bytes).
+pub fn encode_gpu_transfer_to_host_2d(
+    resource_id: u32,
+    width: u32,
+    height: u32,
+    offset: u64,
+) -> [u8; 56] {
+    let mut out = [0u8; 56];
+    out[0..24]
+        .copy_from_slice(&VirtioGpuCtrlHdr::new(VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D, 0).encode());
+    // rect: x=0, y=0, width, height
+    out[32..36].copy_from_slice(&width.to_le_bytes());
+    out[36..40].copy_from_slice(&height.to_le_bytes());
+    out[40..48].copy_from_slice(&offset.to_le_bytes());
+    out[48..52].copy_from_slice(&resource_id.to_le_bytes());
+    out
+}
+
+/// Encode `VIRTIO_GPU_CMD_RESOURCE_UNREF` (32 bytes).
+pub fn encode_gpu_resource_unref(resource_id: u32) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out[0..24].copy_from_slice(&VirtioGpuCtrlHdr::new(VIRTIO_GPU_CMD_RESOURCE_UNREF, 0).encode());
+    out[24..28].copy_from_slice(&resource_id.to_le_bytes());
+    out
+}
+
 /// Encode `VIRTIO_GPU_CMD_RESOURCE_FLUSH` (48 bytes).
 pub fn encode_gpu_resource_flush(resource_id: u32, width: u32, height: u32) -> [u8; 48] {
     let mut out = [0u8; 48];
@@ -380,6 +445,9 @@ impl DrmKmsDevice {
             .ok_or(())?;
         let buf = slot.meta;
         if buf.bpp == 32 {
+            if let Some(hook) = *VIRTIO_GPU_SCANOUT_HOOK.lock() {
+                let _ = hook(buf.width, buf.height, buf.pitch, &slot.pixels);
+            }
             let _ = crate::framebuffer::blit_bgra32(buf.width, buf.height, buf.pitch, &slot.pixels);
         }
         self.active_fb_handle = Some(handle);
@@ -417,10 +485,35 @@ impl DrmKmsDevice {
         self.virtio_gpu_pci_bdf
     }
 
+    pub fn set_preferred_mode(&mut self, width: u32, height: u32) {
+        if width < 320 || height < 200 || width > Self::MAX_DIM || height > Self::MAX_DIM {
+            return;
+        }
+        let mode = DrmModeInfo {
+            width,
+            height,
+            refresh_hz: 60,
+        };
+        if !self.modes.contains(&mode) {
+            self.modes.insert(0, mode);
+        }
+        self.active_mode = mode;
+    }
+
     /// Total virtual mmap aperture size exposed by `/dev/dri/card0`.
     pub fn mmap_aperture_bytes(&self) -> u64 {
         (self.next_handle.max(2) as u64).saturating_mul(DRM_DUMB_MMAP_STRIDE)
     }
+}
+
+/// Optional hardware VirtIO-GPU 2D controlq scanout callback registered by the kernel.
+pub type VirtioGpuScanoutHook = fn(width: u32, height: u32, pitch: u32, pixels: &[u8]) -> bool;
+
+static VIRTIO_GPU_SCANOUT_HOOK: Mutex<Option<VirtioGpuScanoutHook>> = Mutex::new(None);
+
+/// Register the hardware VirtIO-GPU 2D controlq submission callback.
+pub fn register_virtio_gpu_scanout_hook(hook: VirtioGpuScanoutHook) {
+    *VIRTIO_GPU_SCANOUT_HOOK.lock() = Some(hook);
 }
 
 /// Global DRM/KMS device backing `/dev/dri/card0`.
@@ -512,6 +605,29 @@ mod tests {
         );
         let hdr = VirtioGpuCtrlHdr::decode(&create_cmd).unwrap();
         assert_eq!(hdr.cmd_type, VIRTIO_GPU_CMD_RESOURCE_CREATE_2D);
+
+        let attach_cmd = encode_gpu_resource_attach_backing(fb.resource_id, 0x1000_0000, 4096);
+        assert_eq!(
+            VirtioGpuCtrlHdr::decode(&attach_cmd).unwrap().cmd_type,
+            VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING
+        );
+        let xfer_cmd = encode_gpu_transfer_to_host_2d(fb.resource_id, fb.width, fb.height, 0);
+        assert_eq!(
+            VirtioGpuCtrlHdr::decode(&xfer_cmd).unwrap().cmd_type,
+            VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D
+        );
+        let unref_cmd = encode_gpu_resource_unref(fb.resource_id);
+        assert_eq!(
+            VirtioGpuCtrlHdr::decode(&unref_cmd).unwrap().cmd_type,
+            VIRTIO_GPU_CMD_RESOURCE_UNREF
+        );
+        let mut disp_resp = [0u8; 48];
+        disp_resp[0..24]
+            .copy_from_slice(&VirtioGpuCtrlHdr::new(VIRTIO_GPU_RESP_OK_DISPLAY_INFO, 0).encode());
+        disp_resp[32..36].copy_from_slice(&1280u32.to_le_bytes());
+        disp_resp[36..40].copy_from_slice(&800u32.to_le_bytes());
+        disp_resp[40..44].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(decode_gpu_display_info(&disp_resp), Some((1280, 800)));
 
         let (scanout, flush) = drm.page_flip(fb.handle).unwrap();
         assert_eq!(

@@ -1231,6 +1231,12 @@ pub trait MmapFileBacking: Send + Sync {
         Ok(())
     }
 
+    /// Optional physical MMIO aperture `(phys_base, size_bytes)` for zero-copy
+    /// device `mmap(MAP_SHARED)` (e.g. `/dev/fb0` GOP framebuffer).
+    fn mmio_phys_range(&self) -> Option<(u64, u64)> {
+        None
+    }
+
     /// Notify backing inode when a `MAP_SHARED` mapping attaches/detaches.
     fn on_shared_mmap_attach(&self) {}
     fn on_shared_mmap_detach(&self) {}

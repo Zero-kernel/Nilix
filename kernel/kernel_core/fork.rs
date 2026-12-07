@@ -4515,6 +4515,12 @@ impl PhysicalPageRefCount {
                 leaves[index].ref_delta = staged_delta;
             } else {
                 let Some(slot) = Self::slot_with_zone0(phys_addr, zone0) else {
+                    if shared && flags.contains(PageTableFlags::WRITE_THROUGH) {
+                        // Device MMIO mapping (e.g. /dev/fb0 GOP VRAM): shared across
+                        // fork without buddy refcounts; release() treats it as Invalid.
+                        leaves[index].ref_delta = 0;
+                        continue;
+                    }
                     self.rollback_clone_refs(&mut leaves[..index]);
                     return Err(ForkError::PageTableCopyFailed);
                 };

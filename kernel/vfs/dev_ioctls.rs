@@ -20,6 +20,18 @@ pub const FBIOPUT_VSCREENINFO: u32 = 0x4601;
 pub const FBIOGET_FSCREENINFO: u32 = 0x4602;
 pub const FBIOPAN_DISPLAY: u32 = 0x4606;
 pub const FBIOBLANK: u32 = 0x4611;
+pub const FBIO_WAITFORVSYNC: u32 = 0x4004_4620;
+
+// Linux Virtual Terminal (`/dev/tty0`) ioctl constants
+pub const KDSETMODE: u32 = 0x4B3A;
+pub const KDGETMODE: u32 = 0x4B3B;
+pub const KDGKBMODE: u32 = 0x4B44;
+pub const KDSKBMODE: u32 = 0x4B45;
+pub const VT_GETSTATE: u32 = 0x5603;
+pub const VT_ACTIVATE: u32 = 0x5606;
+pub const VT_WAITACTIVE: u32 = 0x5607;
+pub const KD_TEXT: i32 = 0;
+pub const KD_GRAPHICS: i32 = 1;
 
 // ============================================================================
 // Linux DRM/KMS (`/dev/dri/card0`) ioctl constants (x86-64)
@@ -43,6 +55,9 @@ pub fn try_handle_dev_ioctl(handle: &FileHandle, cmd: u32, arg: u64) -> Option<S
     let inode = handle.inode().as_ref();
     if crate::devfs::is_fb_dev_inode(inode) {
         return Some(dispatch_fb_ioctl(cmd, arg));
+    }
+    if crate::devfs::is_tty0_dev_inode(inode) {
+        return Some(dispatch_vt_ioctl(cmd, arg));
     }
     if crate::devfs::is_drm_card_inode(inode) {
         return Some(dispatch_drm_ioctl(cmd, arg));
@@ -194,6 +209,63 @@ pub fn dispatch_fb_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             Ok(0)
         }
         FBIOBLANK => Ok(0),
+        FBIO_WAITFORVSYNC => Ok(0),
+        _ => Err(SyscallError::ENOTTY),
+    }
+}
+
+pub fn dispatch_vt_ioctl(cmd: u32, arg: u64) -> SyscallResult {
+    match cmd {
+        KDGETMODE => {
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let mode: i32 = if drivers::framebuffer::is_graphics_mode() {
+                KD_GRAPHICS
+            } else {
+                KD_TEXT
+            };
+            copy_to_user_safe(arg as *mut u8, &mode.to_le_bytes())
+                .map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        KDSETMODE => {
+            let mode = arg as i32;
+            match mode {
+                KD_TEXT => {
+                    drivers::framebuffer::set_graphics_mode(false);
+                    Ok(0)
+                }
+                KD_GRAPHICS => {
+                    drivers::framebuffer::set_graphics_mode(true);
+                    Ok(0)
+                }
+                _ => Err(SyscallError::EINVAL),
+            }
+        }
+        KDGKBMODE => {
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            // K_XLATE = 1
+            let mode: i32 = 1;
+            copy_to_user_safe(arg as *mut u8, &mode.to_le_bytes())
+                .map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        KDSKBMODE | VT_ACTIVATE | VT_WAITACTIVE => Ok(0),
+        VT_GETSTATE => {
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            // struct vt_stat { u16 v_active, v_signal, v_state }
+            let mut raw = [0u8; 6];
+            raw[0..2].copy_from_slice(&1u16.to_le_bytes());
+            raw[2..4].copy_from_slice(&0u16.to_le_bytes());
+            raw[4..6].copy_from_slice(&2u16.to_le_bytes());
+            copy_to_user_safe(arg as *mut u8, &raw).map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
         _ => Err(SyscallError::ENOTTY),
     }
 }
@@ -1066,9 +1138,22 @@ mod tests {
         assert_eq!(get_u32(&var, 0), 1024);
         assert_eq!(get_u32(&var, 4), 768);
         assert_eq!(get_u32(&var, 24), 32);
+        // Exact Linux x86_64 offsets: red=32, green=44, blue=56, transp=68 (BGR: r=16, g=8, b=0)
+        assert_eq!(get_u32(&var, 32), 16);
+        assert_eq!(get_u32(&var, 44), 8);
+        assert_eq!(get_u32(&var, 56), 0);
+        assert_eq!(get_u32(&var, 68), 24);
         let fix = encode_fb_fix_screeninfo(&fb);
+        assert_eq!(fix.len(), 80);
         assert_eq!(&fix[0..11], b"nilix-gopfb");
         assert_eq!(get_u64(&fix, 16), 0x8000_0000);
         assert_eq!(get_u32(&fix, 48), 1024 * 4);
+
+        // VT KD_GRAPHICS / KD_TEXT mode arbitration
+        assert_eq!(dispatch_vt_ioctl(KDSETMODE, KD_GRAPHICS as u64), Ok(0));
+        assert!(drivers::framebuffer::is_graphics_mode());
+        assert_eq!(dispatch_vt_ioctl(KDSETMODE, KD_TEXT as u64), Ok(0));
+        assert!(!drivers::framebuffer::is_graphics_mode());
+        assert_eq!(dispatch_vt_ioctl(KDSETMODE, 99), Err(SyscallError::EINVAL));
     }
 }

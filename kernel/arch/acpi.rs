@@ -70,6 +70,7 @@ pub struct ParsedFadt {
     pub dsdt_phys: u64,
     pub smi_cmd: u32,
     pub acpi_enable: u8,
+    pub pm1a_evt: Option<GenericAddress>,
     pub pm1a_cnt: Option<GenericAddress>,
     pub pm1b_cnt: Option<GenericAddress>,
     pub reset_reg: Option<GenericAddress>,
@@ -83,6 +84,7 @@ pub struct AcpiPowerInfo {
     pub fadt_revision: u8,
     pub smi_cmd: u32,
     pub acpi_enable: u8,
+    pub pm1a_evt: Option<GenericAddress>,
     pub pm1a_cnt: Option<GenericAddress>,
     pub pm1b_cnt: Option<GenericAddress>,
     pub slp_typa: Option<u8>,
@@ -127,6 +129,7 @@ pub fn parse_fadt(bytes: &[u8]) -> Option<ParsedFadt> {
     let dsdt32 = read_le_u32(fadt, 40)? as u64;
     let smi_cmd = read_le_u32(fadt, 48)?;
     let acpi_enable = fadt[52];
+    let pm1a_evt32 = read_le_u32(fadt, 56)?;
     let pm1a_cnt32 = read_le_u32(fadt, 64)?;
     let pm1b_cnt32 = read_le_u32(fadt, 68)?;
     let flags = read_le_u32(fadt, 112)?;
@@ -151,6 +154,12 @@ pub fn parse_fadt(bytes: &[u8]) -> Option<ParsedFadt> {
 
     let is_usable_io_gas = |g: &GenericAddress| {
         g.space_id == GAS_SPACE_SYSTEM_IO && g.address != 0 && g.address <= u16::MAX as u64
+    };
+
+    let pm1a_evt = if pm1a_evt32 != 0 && pm1a_evt32 <= u16::MAX as u32 {
+        Some(GenericAddress::system_io(pm1a_evt32, 16))
+    } else {
+        None
     };
 
     let x_pm1a = if fadt.len() >= 184 {
@@ -184,6 +193,7 @@ pub fn parse_fadt(bytes: &[u8]) -> Option<ParsedFadt> {
         dsdt_phys,
         smi_cmd,
         acpi_enable,
+        pm1a_evt,
         pm1a_cnt,
         pm1b_cnt,
         reset_reg,
@@ -356,6 +366,7 @@ pub fn init() -> Option<AcpiPowerInfo> {
         fadt_revision: parsed.revision,
         smi_cmd: parsed.smi_cmd,
         acpi_enable: parsed.acpi_enable,
+        pm1a_evt: parsed.pm1a_evt,
         pm1a_cnt: parsed.pm1a_cnt,
         pm1b_cnt: parsed.pm1b_cnt,
         slp_typa: s5.map(|(a, _)| a),
@@ -365,6 +376,20 @@ pub fn init() -> Option<AcpiPowerInfo> {
     };
 
     let stored = *ACPI_POWER_INFO.call_once(|| info);
+    // Enable ACPI Power Button event latch (PM1a_EN bit 8 = PWRBTN_EN) when PM1a_EVT is available.
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    if let Some(evt) = stored.pm1a_evt {
+        if evt.space_id == GAS_SPACE_SYSTEM_IO && evt.address != 0 && evt.address <= (u16::MAX as u64) - 2 {
+            use x86_64::instructions::port::Port;
+            unsafe {
+                // Clear any stale PWRBTN_STS and enable PWRBTN_EN in PM1a_EN (evt + 2).
+                Port::<u16>::new(evt.address as u16).write(1 << 8);
+                let mut en = Port::<u16>::new((evt.address as u16).wrapping_add(2));
+                let cur = en.read();
+                en.write(cur | (1 << 8));
+            }
+        }
+    }
     klog_always!(
         "[ACPI] FADT rev={} PM1a_CNT={:?} S5=({:?},{:?}) RESET_REG={:?} val={:#x}",
         stored.fadt_revision,
@@ -381,6 +406,36 @@ pub fn init() -> Option<AcpiPowerInfo> {
 #[inline]
 pub fn power_info() -> Option<AcpiPowerInfo> {
     ACPI_POWER_INFO.get().copied()
+}
+
+/// Non-blocking poll of ACPI `PM1a_STS.PWRBTN_STS` (bit 8).
+///
+/// Returns `true` (and writes 1-to-clear `PWRBTN_STS`) when the user presses
+/// the hardware / QEMU ACPI power button (`system_powerdown`).
+pub fn poll_acpi_power_button() -> bool {
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    {
+        use x86_64::instructions::port::Port;
+        let Some(info) = ACPI_POWER_INFO.get() else {
+            return false;
+        };
+        let Some(evt) = info.pm1a_evt else {
+            return false;
+        };
+        if evt.space_id != GAS_SPACE_SYSTEM_IO || evt.address == 0 || evt.address > u16::MAX as u64
+        {
+            return false;
+        }
+        unsafe {
+            let mut sts = Port::<u16>::new(evt.address as u16);
+            let val = sts.read();
+            if (val & (1 << 8)) != 0 {
+                sts.write(1 << 8);
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Attempt hardware poweroff via ACPI FADT `PM1a_CNT_BLK` / `PM1b_CNT_BLK` and `\_S5`.
