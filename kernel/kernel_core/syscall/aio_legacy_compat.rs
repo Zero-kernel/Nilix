@@ -1353,52 +1353,120 @@ pub(super) fn sys_kexec_file_load(
     Ok(0)
 }
 
-/// quotactl(179) - manipulate disk quotas (`ENOSYS` when `CONFIG_QUOTA` is disabled).
-pub(super) fn sys_quotactl(
-    cmd: u32,
-    special: *const u8,
-    _id: u32,
-    _addr: *mut u8,
-) -> SyscallResult {
+fn dispatch_quotactl(fs_key: u64, cmd: u32, id: u32, addr: *mut u8) -> SyscallResult {
+    use crate::quota::{
+        self, IfDqblk, IfDqinfo, Q_GETFMT, Q_GETINFO, Q_GETNEXTQUOTA, Q_GETQUOTA, Q_QUOTAOFF,
+        Q_QUOTAON, Q_SETINFO, Q_SETQUOTA, Q_SYNC,
+    };
+
     let subcmd = cmd >> 8;
-    const Q_QUOTAON: u32 = 0x800002;
-    const Q_QUOTAOFF: u32 = 0x800003;
-    const Q_SETINFO: u32 = 0x800006;
-    const Q_SETQUOTA: u32 = 0x800008;
+    let qtype = cmd & 0xff;
+    quota::validate_qtype(qtype)?;
+
     if matches!(subcmd, Q_QUOTAON | Q_QUOTAOFF | Q_SETINFO | Q_SETQUOTA)
         && !current_has_root_cap(CAP_SYS_ADMIN)?
     {
         return Err(SyscallError::EPERM);
     }
-    if !special.is_null() {
-        let _ = with_user_path_str(special, |_| Ok(()))?;
+
+    match subcmd {
+        Q_SYNC => {
+            super::invoke_vfs_shutdown_sync();
+            Ok(0)
+        }
+        Q_QUOTAON => {
+            if !addr.is_null() {
+                let _ = with_user_path_str(addr as *const u8, |_| Ok(()))?;
+            }
+            quota::quota_on(fs_key, qtype, id)?;
+            Ok(0)
+        }
+        Q_QUOTAOFF => {
+            quota::quota_off(fs_key, qtype)?;
+            Ok(0)
+        }
+        Q_GETFMT => {
+            if addr.is_null() {
+                return Err(SyscallError::EFAULT);
+            }
+            let fmt = quota::quota_getfmt(fs_key, qtype)?;
+            copy_to_user(addr, &fmt.to_ne_bytes())?;
+            Ok(0)
+        }
+        Q_GETINFO => {
+            if addr.is_null() {
+                return Err(SyscallError::EFAULT);
+            }
+            let info = quota::quota_getinfo(fs_key, qtype)?;
+            copy_to_user(addr, &info.to_bytes())?;
+            Ok(0)
+        }
+        Q_SETINFO => {
+            if addr.is_null() {
+                return Err(SyscallError::EFAULT);
+            }
+            let mut raw = [0u8; 24];
+            copy_from_user(&mut raw, addr as *const u8)?;
+            quota::quota_setinfo(fs_key, qtype, IfDqinfo::from_bytes(&raw))?;
+            Ok(0)
+        }
+        Q_GETQUOTA => {
+            if addr.is_null() {
+                return Err(SyscallError::EFAULT);
+            }
+            let blk = quota::quota_get(fs_key, qtype, id)?;
+            copy_to_user(addr, &blk.to_bytes())?;
+            Ok(0)
+        }
+        Q_SETQUOTA => {
+            if addr.is_null() {
+                return Err(SyscallError::EFAULT);
+            }
+            let mut raw = [0u8; 72];
+            copy_from_user(&mut raw, addr as *const u8)?;
+            quota::quota_set(fs_key, qtype, id, IfDqblk::from_bytes(&raw))?;
+            Ok(0)
+        }
+        Q_GETNEXTQUOTA => {
+            if addr.is_null() {
+                return Err(SyscallError::EFAULT);
+            }
+            let (next_id, blk) = quota::quota_get_next(fs_key, qtype, id)?;
+            let mut out = [0u8; 76];
+            out[0..72].copy_from_slice(&blk.to_bytes());
+            out[72..76].copy_from_slice(&next_id.to_ne_bytes());
+            copy_to_user(addr, &out)?;
+            Ok(0)
+        }
+        _ => Err(SyscallError::EINVAL),
     }
-    Err(SyscallError::ENOSYS)
+}
+
+/// quotactl(179) - manipulate disk quotas.
+pub(super) fn sys_quotactl(cmd: u32, special: *const u8, id: u32, addr: *mut u8) -> SyscallResult {
+    let fs_key = if special.is_null() {
+        0u64
+    } else {
+        with_user_path_str(special, |p| Ok(crate::quota::fs_key_from_path(p)))?
+    };
+    dispatch_quotactl(fs_key, cmd, id, addr)
 }
 
 /// quotactl_fd(443) - manipulate disk quotas via filesystem file descriptor.
-pub(super) fn sys_quotactl_fd(fd: u32, cmd: u32, _id: u32, _addr: *mut u8) -> SyscallResult {
+pub(super) fn sys_quotactl_fd(fd: u32, cmd: u32, id: u32, addr: *mut u8) -> SyscallResult {
     let fd_i32 = fd as i32;
     if fd_i32 < 0 {
         return Err(SyscallError::EBADF);
     }
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let fd_exists = crate::process::with_process_ref(pid, |p| p.lock().get_fd(fd_i32).is_some())
-        .ok_or(SyscallError::ESRCH)?;
-    if !fd_exists {
-        return Err(SyscallError::EBADF);
-    }
-    let subcmd = cmd >> 8;
-    const Q_QUOTAON: u32 = 0x800002;
-    const Q_QUOTAOFF: u32 = 0x800003;
-    const Q_SETINFO: u32 = 0x800006;
-    const Q_SETQUOTA: u32 = 0x800008;
-    if matches!(subcmd, Q_QUOTAON | Q_QUOTAOFF | Q_SETINFO | Q_SETQUOTA)
-        && !current_has_root_cap(CAP_SYS_ADMIN)?
-    {
-        return Err(SyscallError::EPERM);
-    }
-    Err(SyscallError::ENOSYS)
+    let fs_key = crate::process::with_process_ref(pid, |p| {
+        let proc = p.lock();
+        let desc = proc.get_fd(fd_i32)?;
+        Some(desc.stat().map(|st| st.dev).unwrap_or(fd as u64))
+    })
+    .ok_or(SyscallError::ESRCH)?
+    .ok_or(SyscallError::EBADF)?;
+    dispatch_quotactl(fs_key, cmd, id, addr)
 }
 
 /// uretprobe(335) / uprobe(336) - internal kernel uprobe trampoline syscalls (not user-callable).

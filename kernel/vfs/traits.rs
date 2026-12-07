@@ -1350,6 +1350,7 @@ impl Drop for SharedFileOffset {
             if owner_id != 0 {
                 crate::flock::release_owner(owner_id);
                 crate::posix_lock::release_ofd_owner(owner_id);
+                crate::lease::release_leases_for_owner(owner_id);
             }
         }
         // SAFETY: `strong` just transitioned 1 -> 0 with Release/Acquire

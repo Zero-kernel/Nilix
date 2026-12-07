@@ -991,6 +991,17 @@ pub fn register_syscall_callbacks() {
             release_process_all: crate::posix_lock::release_process_all,
         },
     );
+    kernel_core::syscall::register_vfs_lease_handle_callbacks(
+        kernel_core::syscall::VfsLeaseHandleCallbacks {
+            fcntl_lease: vfs_fcntl_lease_callback,
+            name_to_handle: |dfd, path, follow, empty_path| {
+                VFS.export_file_handle(dfd, path, follow, empty_path)
+            },
+            open_by_handle: |mount_fd, fs_id, ino, flags| {
+                VFS.open_exported_file_handle(mount_fd, fs_id, ino, flags)
+            },
+        },
+    );
     kernel_core::syscall::register_vfs_fallocate_callback(vfs_fallocate_callback);
     kernel_core::syscall::register_vfs_coredump_callbacks(
         kernel_core::syscall::VfsCoredumpCallbacks {
@@ -2354,6 +2365,102 @@ fn vfs_flock_callback(fd: i32, operation: i32) -> Result<(), SyscallError> {
 ///
 /// Returns `Ok(true)` when `raw` was updated and must be copied back to userspace
 /// (`F_GETLK` / `F_OFD_GETLK`), or `Ok(false)` for lock-mutation commands.
+const MAX_EXPORTED_FILE_HANDLES: usize = 512;
+
+static EXPORTED_FILE_HANDLES: spin::Mutex<
+    mm::AdmittedMap<(u64, u64), (Arc<dyn Inode>, Arc<crate::path::Mount>)>,
+> = spin::Mutex::new(mm::AdmittedMap::new(mm::HeapClass::Vfs));
+
+pub(crate) fn register_exported_file_handle(
+    fs_id: u64,
+    ino: u64,
+    inode: Arc<dyn Inode>,
+    mount: Arc<crate::path::Mount>,
+) -> Result<(), SyscallError> {
+    let mut tbl = EXPORTED_FILE_HANDLES.lock();
+    let key = (fs_id, ino);
+    if tbl.contains_key(&key) {
+        let _ = tbl.remove(&key);
+    } else if tbl.len() >= MAX_EXPORTED_FILE_HANDLES {
+        // Evict the oldest key to keep handle table memory strictly bounded.
+        let evict_key = tbl.iter().next().map(|(&k, _)| k);
+        if let Some(k) = evict_key {
+            let _ = tbl.remove(&k);
+        }
+    }
+    tbl.try_insert(key, (inode, mount))
+        .map_err(|_| SyscallError::ENOMEM)?;
+    Ok(())
+}
+
+pub(crate) fn lookup_exported_file_handle(
+    fs_id: u64,
+    ino: u64,
+) -> Option<(Arc<dyn Inode>, Arc<crate::path::Mount>)> {
+    let tbl = EXPORTED_FILE_HANDLES.lock();
+    tbl.get(&(fs_id, ino))
+        .map(|(inode, mount)| (Arc::clone(inode), Arc::clone(mount)))
+}
+
+fn vfs_fcntl_lease_callback(fd: i32, cmd: i32, arg: i32) -> Result<usize, SyscallError> {
+    if fd < 0 {
+        return Err(SyscallError::EBADF);
+    }
+    let pid = kernel_core::current_pid().ok_or(SyscallError::ESRCH)?;
+    let maybe_file =
+        kernel_core::process::with_process_ref(pid, |process| -> Result<_, SyscallError> {
+            let proc = process.lock();
+            let handle = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+            Ok(handle.as_any().downcast_ref::<FileHandle>().cloned())
+        })
+        .ok_or(SyscallError::ESRCH)??;
+
+    let Some(file) = maybe_file else {
+        return Err(SyscallError::EINVAL);
+    };
+    if file.flags().is_path() {
+        return Err(SyscallError::EBADF);
+    }
+    let fs_id = file.inode.fs_id();
+    let ino = file.inode.ino();
+    match cmd {
+        crate::lease::F_GETLEASE => {
+            let ofd_id = file.offset.flock_owner_id();
+            if ofd_id == 0 {
+                Ok(crate::lease::F_UNLCK as usize)
+            } else {
+                Ok(crate::lease::get_lease(fs_id, ino, ofd_id) as usize)
+            }
+        }
+        crate::lease::F_SETLEASE => {
+            let ofd_id = if arg == crate::lease::F_UNLCK {
+                let id = file.offset.flock_owner_id();
+                if id == 0 {
+                    return Ok(0);
+                }
+                id
+            } else {
+                file.offset.get_or_init_flock_owner_id()?
+            };
+            // `file` holds a local Arc clone + the process FD table holds 1 clone +
+            // filesystem inode cache may hold 1 clone; `strong_count > 3` indicates
+            // additional external open descriptions referencing the same inode.
+            let other_openers = Arc::strong_count(&file.inode) > 3;
+            crate::lease::set_lease(
+                fs_id,
+                ino,
+                ofd_id,
+                pid,
+                arg,
+                file.flags().is_writable(),
+                other_openers,
+            )?;
+            Ok(0)
+        }
+        _ => Err(SyscallError::EINVAL),
+    }
+}
+
 fn vfs_fcntl_lock_callback(fd: i32, cmd: i32, raw: &mut [u8; 32]) -> Result<bool, SyscallError> {
     if fd < 0 {
         return Err(SyscallError::EBADF);
