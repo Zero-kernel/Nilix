@@ -1301,6 +1301,9 @@ pub struct TcpControlBlock {
     /// True once userspace has dequeued this early-accepted TFO child via `accept()`
     /// and transferred handshake ownership away from the listener's `syn_queue`.
     pub(crate) tfo_detached_from_listener: bool,
+    /// True once an active-open TFO SYN+DATA has triggered its timer-driven plain-SYN
+    /// fallback retransmission on the same 4-tuple and ISN (RFC 7413 §4.2.2).
+    pub(crate) tfo_syn_fallback_sent: bool,
 
     // === Buffers ===
     /// Send buffer (unacknowledged segments)
@@ -1510,6 +1513,7 @@ impl TcpControlBlock {
             tfo_child: false,
             tfo_accepted_early: false,
             tfo_detached_from_listener: false,
+            tfo_syn_fallback_sent: false,
             send_buffer: AdmittedVec::new(HeapClass::SocketPayload),
             send_buffer_bytes: 0,
             ns_charged_send_bytes: 0,
@@ -3891,7 +3895,8 @@ pub fn tfo_cache_record_timeout(net_ns_id: u64, peer_ip: [u8; 16], now_ms: u64) 
 
 /// Store (or update) a client TFO cookie for `(net_ns_id, peer_ip)`, preserving
 /// RFC 7413 §4.1 cookie length (`4..=16`, even) and the peer's advertised MSS
-/// (defaulting to IPv4 minimum 536 per RFC 7413 §4.1.3 when absent).
+/// (defaulting to IPv4 minimum 536 per RFC 7413 §4.1.3 when absent, and preserving
+/// lower peer-advertised MSS values verbatim without inflating them to 536).
 pub fn tfo_cache_store(
     net_ns_id: u64,
     peer_ip: [u8; 16],
@@ -3910,7 +3915,7 @@ pub fn tfo_cache_store(
     normalized[..len_usize].copy_from_slice(&cookie[..len_usize]);
     let effective_mss = peer_mss
         .unwrap_or(TFO_DEFAULT_PEER_MSS)
-        .clamp(TFO_DEFAULT_PEER_MSS, TCP_ETHERNET_MSS);
+        .min(TCP_ETHERNET_MSS);
     let entry = TfoCacheEntry {
         cookie: normalized,
         len,
@@ -3935,6 +3940,15 @@ pub fn tfo_cache_store(
     }
     if cache.ensure_capacity_for(1).is_ok() {
         let _ = cache.insert_unique_reserved(key, entry);
+    }
+}
+
+/// Refresh a peer's cached MSS independently of cookie replacement (RFC 7413 §4.1.3),
+/// preserving peer-advertised values below 536 verbatim.
+pub fn tfo_cache_update_mss(net_ns_id: u64, peer_ip: [u8; 16], peer_mss: u16) {
+    let mut cache = TFO_COOKIE_CACHE.lock();
+    if let Some(existing) = cache.get_mut(&(net_ns_id, peer_ip)) {
+        existing.peer_mss = peer_mss.min(TCP_ETHERNET_MSS);
     }
 }
 

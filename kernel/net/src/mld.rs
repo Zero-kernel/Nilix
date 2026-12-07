@@ -287,8 +287,36 @@ const MAX_MLD_COMPAT_ENTRIES: usize = 256;
 /// Keyed by `(net_ns_id, group_u128_be, ifindex)`.
 type MldGroupKey = (u64, u128, u32);
 
-/// Maximum inbound MLD Query replies per second per `(net_ns_id, ifindex)`.
+/// Maximum inbound MLD Query immediate replies per second per `(net_ns_id, ifindex)`.
 const MLD_QUERY_RL_MAX_PER_SEC: u32 = 4;
+
+/// Maximum coalesced pending delayed MLD Query replies across all interfaces/namespaces.
+const MAX_PENDING_MLD_REPORTS: usize = 256;
+
+/// Decode RFC 3810 §5.1.3 Maximum Response Code into milliseconds.
+///
+/// For MLDv1 (`is_v2 == false`) or `code < 32768`, value is directly in milliseconds.
+/// For MLDv2 with `code >= 32768`, floating-point `(mant | 0x1000) << (exp + 3)` ms.
+#[inline]
+pub fn decode_mld_max_resp_delay_ms(max_resp_code: u16, is_v2: bool) -> u64 {
+    if !is_v2 || max_resp_code < 32_768 {
+        u64::from(max_resp_code)
+    } else {
+        let exp = u32::from((max_resp_code >> 12) & 0x07);
+        let mant = u64::from(max_resp_code & 0x0fff);
+        (mant | 0x1000) << (exp + 3)
+    }
+}
+
+/// A due pending delayed MLD query reply drained by `drain_due_mld_reports`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingMldReport {
+    pub net_ns_id: u64,
+    pub ifindex: u32,
+    /// `Ipv6Addr::UNSPECIFIED` means General Query (report all joined groups on `ifindex`).
+    pub group: Ipv6Addr,
+    pub is_v2: bool,
+}
 
 struct MldMulticastTable {
     entries: AdmittedMap<MldGroupKey, u32>,
@@ -297,6 +325,9 @@ struct MldMulticastTable {
     v1_compat_until: AdmittedMap<(u64, u32), u64>,
     /// Per-`(net_ns_id, ifindex)` MLD query reply rate limiter `(window_start_ms, count)`.
     query_rl: AdmittedMap<(u64, u32), (u64, u32)>,
+    /// Coalesced delayed MLD query replies keyed by `(net_ns_id, ifindex, group_u128)`
+    /// mapping to `(due_ms, is_v2)` (RFC 3810 §6.2).
+    pending_reports: AdmittedMap<(u64, u32, u128), (u64, bool)>,
 }
 
 impl MldMulticastTable {
@@ -305,11 +336,73 @@ impl MldMulticastTable {
             entries: AdmittedMap::new(HeapClass::SocketObject),
             v1_compat_until: AdmittedMap::new(HeapClass::SocketObject),
             query_rl: AdmittedMap::new(HeapClass::SocketObject),
+            pending_reports: AdmittedMap::new(HeapClass::SocketObject),
         }
     }
 }
 
 static MLD_MULTICAST_TABLE: Mutex<MldMulticastTable> = Mutex::new(MldMulticastTable::new());
+
+/// Schedule (or coalesce to the earlier deadline) a delayed MLD Query reply for
+/// `(net_ns_id, ifindex, group)` within its advertised Maximum Response Delay
+/// (RFC 3810 §6.2) so burst queries are answered rather than discarded.
+pub fn schedule_mld_query_reply(
+    net_ns_id: u64,
+    ifindex: u32,
+    group: Ipv6Addr,
+    due_ms: u64,
+    is_v2: bool,
+) -> bool {
+    let mut tbl = MLD_MULTICAST_TABLE.lock();
+    let key = (net_ns_id, ifindex, group.to_u128());
+    if let Some((cur_due, cur_v2)) = tbl.pending_reports.get_mut(&key) {
+        if due_ms < *cur_due {
+            *cur_due = due_ms;
+        }
+        *cur_v2 &= is_v2;
+        return true;
+    }
+    if tbl.pending_reports.len() >= MAX_PENDING_MLD_REPORTS {
+        return false;
+    }
+    if tbl.pending_reports.ensure_capacity_for(1).is_err() {
+        return false;
+    }
+    let _ = tbl
+        .pending_reports
+        .insert_unique_reserved(key, (due_ms, is_v2));
+    true
+}
+
+/// Drain up to `out.len()` due delayed MLD Query replies whose `due_ms <= now_ms`.
+pub fn drain_due_mld_reports(now_ms: u64, out: &mut [PendingMldReport]) -> usize {
+    let mut tbl = MLD_MULTICAST_TABLE.lock();
+    if tbl.pending_reports.is_empty() || out.is_empty() {
+        return 0;
+    }
+    let mut count = 0usize;
+    let mut keys_to_remove = [(0u64, 0u32, 0u128); 16];
+    let cap = out.len().min(keys_to_remove.len());
+    for (&k, &(due_ms, is_v2)) in tbl.pending_reports.iter() {
+        if due_ms <= now_ms {
+            out[count] = PendingMldReport {
+                net_ns_id: k.0,
+                ifindex: k.1,
+                group: Ipv6Addr::from_u128(k.2),
+                is_v2,
+            };
+            keys_to_remove[count] = k;
+            count += 1;
+            if count >= cap {
+                break;
+            }
+        }
+    }
+    for key in keys_to_remove.iter().take(count) {
+        let _ = tbl.pending_reports.remove(key);
+    }
+    count
+}
 
 /// Per-`(net_ns_id, ifindex)` rate limiter for inbound MLD Query responses (max 4/sec).
 pub fn allow_mld_query_reply(net_ns_id: u64, ifindex: u32, now_ms: u64) -> bool {
@@ -504,6 +597,7 @@ pub fn cleanup_namespace_v6(net_ns_id: u64) {
     tbl.entries.retain(|k, _| k.0 != net_ns_id);
     tbl.v1_compat_until.retain(|k, _| k.0 != net_ns_id);
     tbl.query_rl.retain(|k, _| k.0 != net_ns_id);
+    tbl.pending_reports.retain(|k, _| k.0 != net_ns_id);
 }
 
 #[cfg(test)]

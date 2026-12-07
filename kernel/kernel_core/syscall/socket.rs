@@ -2445,33 +2445,18 @@ fn complete_tcp_v4_connect(
         )
         .map_err(socket_error_to_syscall)?;
 
-    finish_tcp_v4_connect_tx_and_wait(
-        socket,
-        ctx,
-        cap_id,
-        dst_ip,
-        dst_port,
-        nonblock,
-        syn_result,
-        tfo_sent,
-        use_fastopen,
-    )
+    finish_tcp_v4_connect_tx_and_wait(socket, nonblock, syn_result, tfo_sent)
 }
 
 /// Transmit an already-built active-open SYN (or TFO SYN+DATA) and wait for
-/// handshake completion (or fall back to an ordinary plain SYN on a data-bearing
-/// SYN timeout per RFC 7413 §4.1.3.1).
-#[allow(clippy::too_many_arguments)]
+/// handshake completion. Plain-SYN fallback retransmission on a TFO SYN+DATA
+/// timeout is driven from the TCP timer on the same 4-tuple and ISN (RFC 7413 §4.2.2)
+/// so buffered early data is never duplicated and nonblocking sockets also recover.
 fn finish_tcp_v4_connect_tx_and_wait(
     socket: &net::SocketArc,
-    ctx: &lsm::ProcessCtx,
-    cap_id: cap::CapId,
-    dst_ip: net::Ipv4Addr,
-    dst_port: u16,
     nonblock: bool,
     syn_result: net::TcpConnectResult,
     tfo_sent: usize,
-    allow_plain_syn_fallback: bool,
 ) -> SyscallResult {
     // Blocking connect uses a reasonable timeout to avoid indefinite blocks
     const TCP_CONNECT_TIMEOUT_NS: u64 = 5_000_000_000; // 5 seconds (for testing)
@@ -2534,26 +2519,6 @@ fn finish_tcp_v4_connect_tx_and_wait(
             // Clean up TCB, port binding, and 4-tuple on timeout
             // This prevents resource exhaustion from abandoned connection attempts
             net::socket_table().abort_tcp_connect(socket);
-            if tfo_sent > 0 && allow_plain_syn_fallback {
-                // RFC 7413 §4.1.3.1: record a temporary negative blackhole entry for
-                // this peer and retry once with an ordinary plain SYN (0 data bytes
-                // embedded) so middleboxes dropping data-bearing SYNs do not stall TCP.
-                net::tcp::tfo_cache_record_timeout(
-                    socket.net_ns_id.0,
-                    net::tcp::tfo_peer_key_v4(dst_ip),
-                    crate::time::get_ticks(),
-                );
-                return complete_tcp_v4_connect(
-                    socket,
-                    ctx,
-                    cap_id,
-                    dst_ip,
-                    dst_port,
-                    nonblock,
-                    &[],
-                    false,
-                );
-            }
             return Err(SyscallError::ETIMEDOUT);
         }
 
@@ -4144,7 +4109,7 @@ pub(super) fn sys_sendto_resolved(
                     cap_id,
                     dst_ip6,
                     dst_port,
-                    dest6.sin6_scope_id,
+                    Some(dest6.sin6_scope_id),
                     &[],
                 )
                 .map_err(socket_error_to_syscall);
@@ -4159,7 +4124,7 @@ pub(super) fn sys_sendto_resolved(
                 cap_id,
                 dst_ip6,
                 dst_port,
-                dest6.sin6_scope_id,
+                Some(dest6.sin6_scope_id),
                 &data,
             )
             .map_err(socket_error_to_syscall);
@@ -4245,7 +4210,7 @@ pub(super) fn send_tcp_payload(
     // Linux TCP_FASTOPEN_CONNECT: if `connect()` deferred the SYN on a cached TFO
     // cookie hit, atomically transition the reservation into an active open under
     // one socket-operation guard (preserving it on preparation failure).
-    if let Some((tfo_dst_ip, tfo_dst_port, syn_result, tfo_sent)) = net::socket_table()
+    if let Some((_tfo_dst_ip, _tfo_dst_port, syn_result, tfo_sent)) = net::socket_table()
         .connect_from_deferred_fastopen(
             socket,
             ctx,
@@ -4256,17 +4221,8 @@ pub(super) fn send_tcp_payload(
         .map_err(socket_error_to_syscall)?
     {
         let eff_nonblock = nonblock || (flags & MSG_DONTWAIT) != 0;
-        let tfo_sent = finish_tcp_v4_connect_tx_and_wait(
-            socket,
-            ctx,
-            cap_id,
-            tfo_dst_ip,
-            tfo_dst_port,
-            eff_nonblock,
-            syn_result,
-            tfo_sent,
-            true,
-        )?;
+        let tfo_sent =
+            finish_tcp_v4_connect_tx_and_wait(socket, eff_nonblock, syn_result, tfo_sent)?;
         if tfo_sent >= data.len() || (tfo_sent > 0 && eff_nonblock) {
             return Ok(tfo_sent);
         }
@@ -4650,7 +4606,7 @@ pub(super) fn sys_recvfrom_resolved(
                     let src6 = pkt
                         .src_ip6
                         .unwrap_or_else(|| net::Ipv6Addr::from_ipv4_mapped(pkt.src_ip).0);
-                    let sockaddr6 = SockAddrIn6::from_addr(src6, pkt.src_port, 0);
+                    let sockaddr6 = SockAddrIn6::from_addr(src6, pkt.src_port, pkt.src_scope_id);
                     write_sockaddr_in6(&sockaddr6, src_addr as *mut u8, addrlen)?;
                 } else {
                     let sockaddr = SockAddrIn::from_addr(pkt.src_ip.0, pkt.src_port);
@@ -4829,7 +4785,8 @@ pub(super) fn recv_socket_into_iovecs(
                         let src6 = pkt
                             .src_ip6
                             .unwrap_or_else(|| net::Ipv6Addr::from_ipv4_mapped(pkt.src_ip).0);
-                        let sockaddr6 = SockAddrIn6::from_addr(src6, pkt.src_port, 0);
+                        let sockaddr6 =
+                            SockAddrIn6::from_addr(src6, pkt.src_port, pkt.src_scope_id);
                         let addr_bytes = encode_sockaddr_in6_bytes(&sockaddr6);
                         let write_len = core::cmp::min(name_cap as usize, addr_bytes.len());
                         if write_len > 0 {
@@ -5039,7 +4996,7 @@ pub(super) fn sys_sendmsg(fd: i32, msg: *const MsgHdr, flags: i32) -> SyscallRes
                 cap_id,
                 dst_ip6,
                 dst_port,
-                dest6.sin6_scope_id,
+                Some(dest6.sin6_scope_id),
                 &data,
             )
             .map_err(socket_error_to_syscall);
@@ -6254,11 +6211,10 @@ pub(super) fn sys_getpeername(
     }
 
     if socket.domain == net::SocketDomain::Inet6 {
-        let (rip6, rport) = match (socket.remote_ip6(), socket.remote_port()) {
-            (Some(ip6), Some(port)) if port != 0 => (ip6, port),
-            _ => return Err(SyscallError::ENOTCONN),
-        };
-        let out = SockAddrIn6::from_addr(rip6, rport, 0);
+        let (rip6, rport, rscope) = socket
+            .remote_v6_with_scope()
+            .ok_or(SyscallError::ENOTCONN)?;
+        let out = SockAddrIn6::from_addr(rip6, rport, rscope);
         write_sockaddr_in6(&out, addr as *mut u8, addrlen)?;
         return Ok(0);
     }
