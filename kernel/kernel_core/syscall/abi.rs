@@ -349,16 +349,30 @@ pub(super) const SO_PASSCRED: i32 = 16;
 pub(super) const SO_PEERCRED: i32 = 17;
 pub(super) const SO_RCVTIMEO: i32 = 20;
 pub(super) const SO_SNDTIMEO: i32 = 21;
+pub(super) const SO_BINDTODEVICE: i32 = 25;
 pub(super) const SO_ACCEPTCONN: i32 = 30;
+pub(super) const SO_PROTOCOL: i32 = 38;
+pub(super) const SO_DOMAIN: i32 = 39;
 
 /// IPPROTO_TCP option names (Linux x86_64 ABI)
 pub(super) const TCP_NODELAY: i32 = 1;
+pub(super) const TCP_CORK: i32 = 3;
+pub(super) const TCP_SYNCNT: i32 = 7;
+pub(super) const TCP_LINGER2: i32 = 8;
+pub(super) const TCP_DEFER_ACCEPT: i32 = 9;
+pub(super) const TCP_WINDOW_CLAMP: i32 = 10;
+pub(super) const TCP_INFO: i32 = 11;
+pub(super) const TCP_QUICKACK: i32 = 12;
 pub(super) const TCP_CONGESTION: i32 = 13;
+pub(super) const TCP_USER_TIMEOUT: i32 = 18;
 pub(super) const TCP_FASTOPEN: i32 = 23;
 pub(super) const TCP_FASTOPEN_CONNECT: i32 = 30;
 
 /// IPPROTO_IP option names (Linux x86_64 ABI)
+pub(super) const IP_TOS: i32 = 1;
 pub(super) const IP_TTL: i32 = 2;
+pub(super) const IP_PKTINFO: i32 = 8;
+pub(super) const IP_RECVERR: i32 = 11;
 pub(super) const IP_MULTICAST_IF: i32 = 32;
 pub(super) const IP_MULTICAST_TTL: i32 = 33;
 pub(super) const IP_MULTICAST_LOOP: i32 = 34;
@@ -380,6 +394,7 @@ pub(super) const IPV6_MULTICAST_HOPS: i32 = 18;
 pub(super) const IPV6_MULTICAST_LOOP: i32 = 19;
 pub(super) const IPV6_ADD_MEMBERSHIP: i32 = 20;
 pub(super) const IPV6_DROP_MEMBERSHIP: i32 = 21;
+pub(super) const IPV6_RECVERR: i32 = 25;
 pub(super) const IPV6_V6ONLY: i32 = 26;
 pub(super) const IPV6_RECVPKTINFO: i32 = 49;
 pub(super) const IPV6_TCLASS: i32 = 67;
@@ -400,6 +415,8 @@ pub(super) const SIOCGIFMTU: u64 = 0x8921;
 pub(super) const SIOCSIFMTU: u64 = 0x8922;
 pub(super) const SIOCGIFHWADDR: u64 = 0x8927;
 pub(super) const SIOCGIFINDEX: u64 = 0x8933;
+pub(super) const SIOCGIFTXQLEN: u64 = 0x8942;
+pub(super) const SIOCSIFTXQLEN: u64 = 0x8943;
 pub(super) const SIOCGIFVLAN: u64 = 0x8982;
 pub(super) const SIOCSIFVLAN: u64 = 0x8983;
 pub(super) const ARPHRD_ETHER: u16 = 1;

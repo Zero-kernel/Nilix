@@ -32,6 +32,9 @@
 
 extern crate alloc;
 
+/// Default Linux interface transmit queue length (`SIOCGIFTXQLEN` / `IFLA_TXQLEN`).
+pub const DEFAULT_TX_QUEUE_LEN: u32 = 1000;
+
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
@@ -362,6 +365,12 @@ pub struct NetNamespace {
     /// Per-namespace `lo` MTU for child namespaces.
     lo_mtu: AtomicU32,
 
+    /// Per-namespace `eth0` txqueuelen (`SIOCGIFTXQLEN`/`SIOCSIFTXQLEN`, default 1000).
+    eth0_txqlen: AtomicU32,
+
+    /// Per-namespace `lo` txqueuelen (`SIOCGIFTXQLEN`/`SIOCSIFTXQLEN`, default 1000).
+    lo_txqlen: AtomicU32,
+
     /// exact-lifetime charge for this namespace's Arc allocation.
     /// Root is constructed before runtime admission is published and stores
     /// `None`; every user-reachable child stores `Some`.
@@ -418,6 +427,8 @@ impl NetNamespace {
             ),
             eth0_mtu: AtomicU32::new(net::DEFAULT_ETH_MTU),
             lo_mtu: AtomicU32::new(net::DEFAULT_LO_MTU),
+            eth0_txqlen: AtomicU32::new(DEFAULT_TX_QUEUE_LEN),
+            lo_txqlen: AtomicU32::new(DEFAULT_TX_QUEUE_LEN),
             _arc_heap_charge: None,
         }
     }
@@ -507,6 +518,8 @@ impl NetNamespace {
             ),
             eth0_mtu: AtomicU32::new(net::DEFAULT_ETH_MTU),
             lo_mtu: AtomicU32::new(net::DEFAULT_LO_MTU),
+            eth0_txqlen: AtomicU32::new(DEFAULT_TX_QUEUE_LEN),
+            lo_txqlen: AtomicU32::new(DEFAULT_TX_QUEUE_LEN),
             _arc_heap_charge: Some(namespace_charge),
         };
 
@@ -855,6 +868,26 @@ impl NetNamespace {
             self.lo_mtu.store(mtu, Ordering::Release);
             Ok(())
         }
+    }
+
+    /// Get `eth0` txqueuelen (`SIOCGIFTXQLEN` / `IFLA_TXQLEN`).
+    pub fn eth0_txqlen(&self) -> u32 {
+        self.eth0_txqlen.load(Ordering::Acquire)
+    }
+
+    /// Set `eth0` txqueuelen (`SIOCSIFTXQLEN`).
+    pub fn set_eth0_txqlen(&self, qlen: u32) {
+        self.eth0_txqlen.store(qlen, Ordering::Release);
+    }
+
+    /// Get `lo` txqueuelen (`SIOCGIFTXQLEN` / `IFLA_TXQLEN`).
+    pub fn lo_txqlen(&self) -> u32 {
+        self.lo_txqlen.load(Ordering::Acquire)
+    }
+
+    /// Set `lo` txqueuelen (`SIOCSIFTXQLEN`).
+    pub fn set_lo_txqlen(&self, qlen: u32) {
+        self.lo_txqlen.store(qlen, Ordering::Release);
     }
 
     /// Update `eth0` IPv4 address (`SIOCSIFADDR`) in this namespace.

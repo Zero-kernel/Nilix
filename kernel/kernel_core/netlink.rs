@@ -44,11 +44,31 @@ use cap::NamespaceId;
 /// Netlink address family and protocol constants.
 pub const AF_NETLINK: u32 = 16;
 pub const NETLINK_ROUTE: u32 = 0;
+pub const NETLINK_SOCK_DIAG: u32 = 4;
 pub const NETLINK_AUDIT: u32 = 9;
 pub const NETLINK_NETFILTER: u32 = 12;
 pub const NETLINK_KOBJECT_UEVENT: u32 = 15;
 pub const NETLINK_GENERIC: u32 = 16;
 pub const SOL_NETLINK: i32 = 270;
+
+/// `NETLINK_SOCK_DIAG` (`<linux/sock_diag.h>`, `<linux/inet_diag.h>`, `<linux/unix_diag.h>`).
+pub const TCPDIAG_GETSOCK: u16 = 18;
+pub const SOCK_DIAG_BY_FAMILY: u16 = 20;
+const INET_DIAG_REQ_V1_LEN: usize = 60;
+const INET_DIAG_REQ_V2_LEN: usize = 56;
+const INET_DIAG_MSG_LEN: usize = 72;
+const UNIX_DIAG_REQ_LEN: usize = 24;
+const UNIX_DIAG_MSG_LEN: usize = 16;
+const NETLINK_DIAG_REQ_LEN: usize = 24;
+const INET_DIAG_INFO: u16 = 2;
+const UDIAG_SHOW_NAME: u32 = 0x0000_0001;
+const UDIAG_SHOW_PEER: u32 = 0x0000_0004;
+const UDIAG_SHOW_RQLEN: u32 = 0x0000_0010;
+const UDIAG_SHOW_SHUTDOWN: u32 = 0x0000_0040;
+const UNIX_DIAG_NAME: u16 = 0;
+const UNIX_DIAG_PEER: u16 = 2;
+const UNIX_DIAG_RQLEN: u16 = 4;
+const UNIX_DIAG_SHUTDOWN: u16 = 6;
 
 /// `SOL_NETLINK` socket options (`<linux/netlink.h>`).
 pub const NETLINK_ADD_MEMBERSHIP: i32 = 1;
@@ -83,6 +103,8 @@ pub const AUDIT_USER: u16 = 1005;
 pub const AUDIT_LIST_RULES: u16 = 1013;
 pub const AUDIT_FIRST_USER_MSG: u16 = 1100;
 pub const AUDIT_LAST_USER_MSG: u16 = 1199;
+pub const AUDIT_FIRST_USER_MSG2: u16 = 2100;
+pub const AUDIT_LAST_USER_MSG2: u16 = 2999;
 pub const AUDIT_STATUS_ENABLED: u32 = 0x0001;
 pub const AUDIT_STATUS_FAILURE: u32 = 0x0002;
 pub const AUDIT_STATUS_PID: u32 = 0x0004;
@@ -137,6 +159,7 @@ pub const fn is_supported_netlink_protocol(protocol: u32) -> bool {
     matches!(
         protocol,
         NETLINK_ROUTE
+            | NETLINK_SOCK_DIAG
             | NETLINK_AUDIT
             | NETLINK_NETFILTER
             | NETLINK_KOBJECT_UEVENT
@@ -178,6 +201,7 @@ pub const IFLA_IFNAME: u16 = 3;
 pub const IFLA_MTU: u16 = 4;
 pub const IFLA_LINK: u16 = 5;
 pub const IFLA_MASTER: u16 = 10;
+pub const IFLA_TXQLEN: u16 = 13;
 pub const IFLA_LINKINFO: u16 = 18;
 pub const IFLA_NET_NS_PID: u16 = 19;
 pub const IFLA_NET_NS_FD: u16 = 28;
@@ -1082,6 +1106,7 @@ fn append_ifinfomsg(
     ifi_flags: u32,
     name: &str,
     mtu: u32,
+    txqlen: u32,
     mac: [u8; 6],
     broadcast: [u8; 6],
     veth_peer_ifindex: Option<u32>,
@@ -1096,6 +1121,7 @@ fn append_ifinfomsg(
     b.push_bytes(&ifi_flags.to_ne_bytes())?;
     b.push_bytes(&0u32.to_ne_bytes())?; // ifi_change
     b.put_attr_strz(IFLA_IFNAME, name)?;
+    b.put_attr_u32(IFLA_TXQLEN, txqlen)?;
     b.put_attr_u32(IFLA_MTU, mtu)?;
     b.put_attr(IFLA_ADDRESS, &mac)?;
     b.put_attr(IFLA_BROADCAST, &broadcast)?;
@@ -1129,6 +1155,7 @@ fn append_vlan_ifinfomsg(
     b.push_bytes(&(snap.flags as u32).to_ne_bytes())?;
     b.push_bytes(&0u32.to_ne_bytes())?;
     b.put_attr_strz(IFLA_IFNAME, snap.name_str())?;
+    b.put_attr_u32(IFLA_TXQLEN, crate::net_namespace::DEFAULT_TX_QUEUE_LEN)?;
     b.put_attr_u32(IFLA_MTU, snap.mtu)?;
     b.put_attr(IFLA_ADDRESS, &snap.mac.0)?;
     b.put_attr(IFLA_BROADCAST, &[0xff; 6])?;
@@ -1162,6 +1189,8 @@ fn broadcast_rtnl_link(
         && b.push_bytes(&flags.to_ne_bytes()).is_ok()
         && b.push_bytes(&0u32.to_ne_bytes()).is_ok()
         && b.put_attr_strz(IFLA_IFNAME, name).is_ok()
+        && b.put_attr_u32(IFLA_TXQLEN, crate::net_namespace::DEFAULT_TX_QUEUE_LEN)
+            .is_ok()
         && b.put_attr_u32(IFLA_MTU, mtu).is_ok()
         && b.put_attr(IFLA_ADDRESS, &mac).is_ok()
         && b.put_attr(IFLA_BROADCAST, &[0xff; 6]).is_ok()
@@ -1551,6 +1580,7 @@ pub fn handle_netlink_send_with_caps(
 
         let res = match sock.protocol {
             NETLINK_GENERIC => handle_genl_request(sock, &hdr, body, port_id),
+            NETLINK_SOCK_DIAG => handle_sock_diag_request(sock, &hdr, body, port_id),
             NETLINK_AUDIT => handle_audit_request(sock, &hdr, body, port_id, caps),
             NETLINK_NETFILTER => handle_nfnetlink_request(sock, &hdr, body, port_id, caps),
             NETLINK_ROUTE => match hdr.nlmsg_type {
@@ -2769,7 +2799,10 @@ fn handle_audit_request(
             sock.enqueue_response(b.into_vec())?;
             Ok(())
         }
-        t if t == AUDIT_USER || (AUDIT_FIRST_USER_MSG..=AUDIT_LAST_USER_MSG).contains(&t) => {
+        t if t == AUDIT_USER
+            || (AUDIT_FIRST_USER_MSG..=AUDIT_LAST_USER_MSG).contains(&t)
+            || (AUDIT_FIRST_USER_MSG2..=AUDIT_LAST_USER_MSG2).contains(&t) =>
+        {
             if !caps.audit_write {
                 return Err(SyscallError::EPERM);
             }
@@ -2781,6 +2814,303 @@ fn handle_audit_request(
                 sock.enqueue_response(ack)?;
             }
             Ok(())
+        }
+        _ => Err(SyscallError::EOPNOTSUPP),
+    }
+}
+
+// ============================================================================
+// NETLINK_SOCK_DIAG (`SOCK_DIAG_BY_FAMILY` / `TCPDIAG_GETSOCK`) Dispatch
+// ============================================================================
+
+const SOCK_DIAG_FLUSH_THRESHOLD: usize = 12 * 1024;
+
+fn append_inet_diag_msg(
+    b: &mut NlMsgBuilder,
+    msg_type: u16,
+    flags: u16,
+    seq: u32,
+    port_id: u32,
+    entry: &net::InetDiagEntry,
+    idiag_ext: u8,
+) -> Result<(), SyscallError> {
+    let start = b.begin_msg(msg_type, flags, seq, port_id)?;
+    let mut raw = [0u8; INET_DIAG_MSG_LEN];
+    raw[0] = entry.family;
+    raw[1] = entry.state;
+    // raw[2] = idiag_timer (0), raw[3] = idiag_retrans (0)
+    // struct inet_diag_sockid at offsets 4..52
+    raw[4..6].copy_from_slice(&entry.sport.to_be_bytes());
+    raw[6..8].copy_from_slice(&entry.dport.to_be_bytes());
+    raw[8..24].copy_from_slice(&entry.src_ip);
+    raw[24..40].copy_from_slice(&entry.dst_ip);
+    raw[40..44].copy_from_slice(&entry.iface.to_ne_bytes());
+    raw[44..48].copy_from_slice(&(entry.cookie as u32).to_ne_bytes());
+    raw[48..52].copy_from_slice(&((entry.cookie >> 32) as u32).to_ne_bytes());
+    // idiag_expires (52..56) = 0
+    raw[56..60].copy_from_slice(&entry.rqueue.to_ne_bytes());
+    raw[60..64].copy_from_slice(&entry.wqueue.to_ne_bytes());
+    raw[64..68].copy_from_slice(&entry.uid.to_ne_bytes());
+    raw[68..72].copy_from_slice(&entry.inode.to_ne_bytes());
+    b.push_bytes(&raw)?;
+    if (idiag_ext & (1u8 << (INET_DIAG_INFO - 1))) != 0 {
+        if let Some(ref info) = entry.tcp_info {
+            let info_bytes = info.to_linux_bytes();
+            b.put_attr(INET_DIAG_INFO, &info_bytes)?;
+        }
+    }
+    b.finish_msg(start)
+}
+
+fn append_unix_diag_msg(
+    b: &mut NlMsgBuilder,
+    flags: u16,
+    seq: u32,
+    port_id: u32,
+    entry: &crate::unix_socket::UnixDiagEntry,
+    udiag_show: u32,
+) -> Result<(), SyscallError> {
+    let start = b.begin_msg(SOCK_DIAG_BY_FAMILY, flags, seq, port_id)?;
+    let mut raw = [0u8; UNIX_DIAG_MSG_LEN];
+    raw[0] = 1; // AF_UNIX
+    raw[1] = entry.sock_type;
+    raw[2] = entry.linux_state;
+    // raw[3] = pad
+    let ino = (entry.id as u32).max(1);
+    raw[4..8].copy_from_slice(&ino.to_ne_bytes());
+    raw[8..12].copy_from_slice(&(entry.id as u32).to_ne_bytes());
+    raw[12..16].copy_from_slice(&((entry.id >> 32) as u32).to_ne_bytes());
+    b.push_bytes(&raw)?;
+
+    if (udiag_show & UDIAG_SHOW_NAME) != 0 {
+        match entry.bound {
+            crate::unix_socket::UnixBoundAddr::Pathname { path, .. } => {
+                b.put_attr(UNIX_DIAG_NAME, path.as_bytes())?;
+            }
+            crate::unix_socket::UnixBoundAddr::Abstract(name) => {
+                let mut abs = [0u8; crate::unix_socket::UNIX_PATH_MAX];
+                let bytes = name.as_bytes();
+                abs[0] = 0;
+                abs[1..1 + bytes.len()].copy_from_slice(bytes);
+                b.put_attr(UNIX_DIAG_NAME, &abs[..1 + bytes.len()])?;
+            }
+            crate::unix_socket::UnixBoundAddr::Unbound => {}
+        }
+    }
+    if (udiag_show & UDIAG_SHOW_PEER) != 0 {
+        if let Some(peer_id) = entry.peer_id {
+            b.put_attr_u32(UNIX_DIAG_PEER, (peer_id as u32).max(1))?;
+        }
+    }
+    if (udiag_show & UDIAG_SHOW_RQLEN) != 0 {
+        let mut rq = [0u8; 8];
+        rq[0..4].copy_from_slice(&entry.rqueue.to_ne_bytes());
+        rq[4..8].copy_from_slice(&entry.wqueue.to_ne_bytes());
+        b.put_attr(UNIX_DIAG_RQLEN, &rq)?;
+    }
+    if (udiag_show & UDIAG_SHOW_SHUTDOWN) != 0 {
+        b.put_attr(UNIX_DIAG_SHUTDOWN, &[entry.shutdown_mask])?;
+    }
+    b.finish_msg(start)
+}
+
+fn handle_inet_diag_common(
+    sock: &NetlinkSocketState,
+    hdr: &ParsedNlHdr,
+    port_id: u32,
+    msg_type: u16,
+    family: u8,
+    protocol: u8,
+    idiag_ext: u8,
+    idiag_states: u32,
+    req_id: &[u8],
+) -> Result<(), SyscallError> {
+    if protocol != 6 && protocol != 17 {
+        return Err(SyscallError::ENOENT);
+    }
+    let is_dump =
+        (hdr.nlmsg_flags & NLM_F_DUMP) == NLM_F_DUMP || (hdr.nlmsg_flags & NLM_F_ROOT) != 0;
+    let ns_id = sock.net_ns.id();
+    let entries = net::socket_table()
+        .snapshot_inet_diag(ns_id, family, protocol, idiag_states)
+        .map_err(|_| SyscallError::ENOMEM)?;
+
+    if is_dump {
+        let mut b = NlMsgBuilder::new();
+        for entry in entries.as_slice() {
+            append_inet_diag_msg(
+                &mut b,
+                msg_type,
+                NLM_F_MULTI,
+                hdr.nlmsg_seq,
+                port_id,
+                entry,
+                idiag_ext,
+            )?;
+            if b.buf.len() >= SOCK_DIAG_FLUSH_THRESHOLD {
+                sock.enqueue_response(b.into_vec())?;
+                b = NlMsgBuilder::new();
+            }
+        }
+        append_nlmsg_done(&mut b, hdr.nlmsg_seq, port_id)?;
+        sock.enqueue_response(b.into_vec())?;
+        return Ok(());
+    }
+
+    // Exact single-socket lookup (4-tuple match from `struct inet_diag_sockid`).
+    let req_sport = u16::from_be_bytes([req_id[0], req_id[1]]);
+    let req_dport = u16::from_be_bytes([req_id[2], req_id[3]]);
+    let req_src = &req_id[4..20];
+    let req_dst = &req_id[20..36];
+    let ip_cmp_len = if family == 2 { 4 } else { 16 };
+    let matched = entries.as_slice().iter().find(|e| {
+        e.sport == req_sport
+            && e.dport == req_dport
+            && e.src_ip[..ip_cmp_len] == req_src[..ip_cmp_len]
+            && e.dst_ip[..ip_cmp_len] == req_dst[..ip_cmp_len]
+    });
+    let Some(entry) = matched else {
+        return Err(SyscallError::ENOENT);
+    };
+    let mut b = NlMsgBuilder::new();
+    append_inet_diag_msg(
+        &mut b,
+        msg_type,
+        0,
+        hdr.nlmsg_seq,
+        port_id,
+        entry,
+        idiag_ext,
+    )?;
+    sock.enqueue_response(b.into_vec())?;
+    if (hdr.nlmsg_flags & NLM_F_ACK) != 0 {
+        let ack = build_nlmsg_error(hdr, 0, port_id)?;
+        sock.enqueue_response(ack)?;
+    }
+    Ok(())
+}
+
+fn handle_sock_diag_request(
+    sock: &NetlinkSocketState,
+    hdr: &ParsedNlHdr,
+    body: &[u8],
+    port_id: u32,
+) -> Result<(), SyscallError> {
+    match hdr.nlmsg_type {
+        TCPDIAG_GETSOCK => {
+            // Legacy `struct inet_diag_req` (60 bytes) for IPv4/IPv6 TCP.
+            if body.len() < INET_DIAG_REQ_V1_LEN {
+                return Err(SyscallError::EINVAL);
+            }
+            let family = if body[0] == 0 { 2 } else { body[0] };
+            if family != 2 && family != 10 {
+                return Err(SyscallError::ENOENT);
+            }
+            let idiag_ext = body[3];
+            let idiag_states = u32::from_ne_bytes([body[52], body[53], body[54], body[55]]);
+            handle_inet_diag_common(
+                sock,
+                hdr,
+                port_id,
+                TCPDIAG_GETSOCK,
+                family,
+                6, // IPPROTO_TCP
+                idiag_ext,
+                idiag_states,
+                &body[4..52],
+            )
+        }
+        SOCK_DIAG_BY_FAMILY => {
+            if body.is_empty() {
+                return Err(SyscallError::EINVAL);
+            }
+            let family = body[0];
+            match family {
+                2 | 10 => {
+                    // AF_INET (2) / AF_INET6 (10): `struct inet_diag_req_v2` (56 bytes).
+                    if body.len() < INET_DIAG_REQ_V2_LEN {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    let protocol = body[1];
+                    let idiag_ext = body[2];
+                    let idiag_states = u32::from_ne_bytes([body[4], body[5], body[6], body[7]]);
+                    handle_inet_diag_common(
+                        sock,
+                        hdr,
+                        port_id,
+                        SOCK_DIAG_BY_FAMILY,
+                        family,
+                        protocol,
+                        idiag_ext,
+                        idiag_states,
+                        &body[8..56],
+                    )
+                }
+                1 => {
+                    // AF_UNIX (1): `struct unix_diag_req` (24 bytes).
+                    if body.len() < UNIX_DIAG_REQ_LEN {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    let udiag_states = u32::from_ne_bytes([body[4], body[5], body[6], body[7]]);
+                    let udiag_ino = u32::from_ne_bytes([body[8], body[9], body[10], body[11]]);
+                    let udiag_show = u32::from_ne_bytes([body[12], body[13], body[14], body[15]]);
+                    let is_dump = (hdr.nlmsg_flags & NLM_F_DUMP) == NLM_F_DUMP
+                        || (hdr.nlmsg_flags & NLM_F_ROOT) != 0;
+                    let entries =
+                        crate::unix_socket::snapshot_unix_diag(sock.net_ns.id().0, udiag_states)?;
+                    if is_dump {
+                        let mut b = NlMsgBuilder::new();
+                        for entry in entries.as_slice() {
+                            append_unix_diag_msg(
+                                &mut b,
+                                NLM_F_MULTI,
+                                hdr.nlmsg_seq,
+                                port_id,
+                                entry,
+                                udiag_show,
+                            )?;
+                            if b.buf.len() >= SOCK_DIAG_FLUSH_THRESHOLD {
+                                sock.enqueue_response(b.into_vec())?;
+                                b = NlMsgBuilder::new();
+                            }
+                        }
+                        append_nlmsg_done(&mut b, hdr.nlmsg_seq, port_id)?;
+                        sock.enqueue_response(b.into_vec())?;
+                        return Ok(());
+                    }
+                    let matched = entries
+                        .as_slice()
+                        .iter()
+                        .find(|e| (e.id as u32).max(1) == udiag_ino);
+                    let Some(entry) = matched else {
+                        return Err(SyscallError::ENOENT);
+                    };
+                    let mut b = NlMsgBuilder::new();
+                    append_unix_diag_msg(&mut b, 0, hdr.nlmsg_seq, port_id, entry, udiag_show)?;
+                    sock.enqueue_response(b.into_vec())?;
+                    if (hdr.nlmsg_flags & NLM_F_ACK) != 0 {
+                        let ack = build_nlmsg_error(hdr, 0, port_id)?;
+                        sock.enqueue_response(ack)?;
+                    }
+                    Ok(())
+                }
+                16 => {
+                    // AF_NETLINK (16): `struct netlink_diag_req` (24 bytes).
+                    if body.len() < NETLINK_DIAG_REQ_LEN {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    let is_dump = (hdr.nlmsg_flags & NLM_F_DUMP) == NLM_F_DUMP
+                        || (hdr.nlmsg_flags & NLM_F_ROOT) != 0;
+                    if !is_dump {
+                        return Err(SyscallError::ENOENT);
+                    }
+                    let mut b = NlMsgBuilder::new();
+                    append_nlmsg_done(&mut b, hdr.nlmsg_seq, port_id)?;
+                    sock.enqueue_response(b.into_vec())?;
+                    Ok(())
+                }
+                _ => Err(SyscallError::ENOENT),
+            }
         }
         _ => Err(SyscallError::EOPNOTSUPP),
     }
@@ -2835,6 +3165,7 @@ fn handle_rtm_getlink(
             lo_flags,
             "lo",
             ns.lo_mtu(),
+            ns.lo_txqlen(),
             [0u8; 6],
             [0u8; 6],
             None,
@@ -2857,6 +3188,7 @@ fn handle_rtm_getlink(
                 ns.eth0_flags() as u32,
                 "eth0",
                 ns.eth0_mtu(),
+                ns.eth0_txqlen(),
                 cfg.our_mac.0,
                 [0xff; 6],
                 None,
@@ -2884,6 +3216,7 @@ fn handle_rtm_getlink(
                 link.flags as u32,
                 link.name.as_str(),
                 link.mtu,
+                crate::net_namespace::DEFAULT_TX_QUEUE_LEN,
                 link.mac.0,
                 [0xff; 6],
                 same_ns_peer,
@@ -2908,6 +3241,7 @@ fn handle_rtm_getlink(
                 br.flags as u32,
                 br.name.as_str(),
                 br.mtu,
+                crate::net_namespace::DEFAULT_TX_QUEUE_LEN,
                 br.mac.0,
                 [0xff; 6],
                 None,
@@ -2937,6 +3271,7 @@ fn handle_rtm_getlink(
                 dev.flags as u32,
                 dev.name.as_str(),
                 dev.mtu,
+                crate::net_namespace::DEFAULT_TX_QUEUE_LEN,
                 dev.mac.0,
                 bcast,
                 None,
@@ -2983,6 +3318,7 @@ fn handle_rtm_newlink(
 
     let mut ifname: Option<&str> = None;
     let mut mtu: Option<u32> = None;
+    let mut txqlen: Option<u32> = None;
     let mut link_ifindex: Option<u32> = None;
     let mut master_ifindex: Option<u32> = None;
     let mut ns_fd: Option<i32> = None;
@@ -2995,6 +3331,7 @@ fn handle_rtm_newlink(
         match ty {
             IFLA_IFNAME => ifname = Some(parse_nla_str(val)?),
             IFLA_MTU => mtu = Some(parse_nla_u32(val)?),
+            IFLA_TXQLEN => txqlen = Some(parse_nla_u32(val)?),
             IFLA_LINK => link_ifindex = Some(parse_nla_u32(val)?),
             IFLA_MASTER => master_ifindex = Some(parse_nla_u32(val)?),
             IFLA_NET_NS_FD => ns_fd = Some(parse_nla_i32(val)?),
@@ -3503,6 +3840,9 @@ fn handle_rtm_newlink(
         if let Some(m) = mtu {
             ns.set_eth0_mtu(m).map_err(|_| SyscallError::EINVAL)?;
         }
+        if let Some(q) = txqlen {
+            ns.set_eth0_txqlen(q);
+        }
         if (ifi_change & (net::IFF_UP as u32)) != 0 {
             let mut cur = ns.eth0_flags();
             if (ifi_flags & (net::IFF_UP as u32)) != 0 {
@@ -3528,6 +3868,9 @@ fn handle_rtm_newlink(
         }
         if let Some(m) = mtu {
             ns.set_lo_mtu(m).map_err(|_| SyscallError::EINVAL)?;
+        }
+        if let Some(q) = txqlen {
+            ns.set_lo_txqlen(q);
         }
     } else {
         return Err(SyscallError::ENODEV);
@@ -4819,5 +5162,277 @@ mod tests {
         netfilter_drain_ns(ns_id);
         assert!(NFT_STATE.read().get(&ns_id).is_none());
         assert!(IPT_TABLES.read().get(&(ns_id, 0)).is_none());
+    }
+
+    #[test]
+    fn netlink_audit_accepts_user_msg2_range_and_enforces_cap() {
+        let ns = NetNamespace::new_child(Arc::clone(&crate::net_namespace::ROOT_NET_NAMESPACE))
+            .expect("ns");
+        let sock = create_netlink_socket(Arc::clone(&ns), 3, NETLINK_AUDIT, 0).expect("audit sock");
+
+        // AUDIT_CRYPTO_SESSION (2404) is in AUDIT_FIRST_USER_MSG2..=AUDIT_LAST_USER_MSG2.
+        const AUDIT_CRYPTO_SESSION: u16 = 2404;
+        let mut req = NlMsgBuilder::new();
+        let st = req
+            .begin_msg(AUDIT_CRYPTO_SESSION, NLM_F_REQUEST | NLM_F_ACK, 55, 0)
+            .expect("begin");
+        req.push_bytes(b"op=start cipher=chacha20-poly1305\0")
+            .expect("payload");
+        req.finish_msg(st).expect("finish");
+        let req_bytes = req.into_vec();
+
+        // Without CAP_AUDIT_WRITE, returns -EPERM in NLMSG_ERROR.
+        handle_netlink_send_with_caps(
+            &sock,
+            req_bytes.as_slice(),
+            100,
+            NetlinkCallerCaps {
+                net_admin: true,
+                audit_control: true,
+                audit_write: false,
+            },
+        )
+        .expect("send unpriv");
+        let rep = sock
+            .recv_with_commit(false, |b, _| Ok(b.to_vec()))
+            .expect("err reply");
+        assert_eq!(parse_nl_hdr(&rep).unwrap().nlmsg_type, NLMSG_ERROR);
+        let err_code = i32::from_ne_bytes([rep[16], rep[17], rep[18], rep[19]]);
+        assert_eq!(err_code, SyscallError::EPERM as i32);
+
+        // With CAP_AUDIT_WRITE, returns 0 ACK in NLMSG_ERROR.
+        handle_netlink_send_with_caps(
+            &sock,
+            req_bytes.as_slice(),
+            100,
+            NetlinkCallerCaps {
+                net_admin: false,
+                audit_control: false,
+                audit_write: true,
+            },
+        )
+        .expect("send priv");
+        let rep2 = sock
+            .recv_with_commit(false, |b, _| Ok(b.to_vec()))
+            .expect("ack reply");
+        assert_eq!(parse_nl_hdr(&rep2).unwrap().nlmsg_type, NLMSG_ERROR);
+        let ok_code = i32::from_ne_bytes([rep2[16], rep2[17], rep2[18], rep2[19]]);
+        assert_eq!(ok_code, 0);
+
+        close_netlink_socket(sock.id);
+    }
+
+    #[test]
+    fn netlink_rtm_getlink_emits_and_updates_ifla_txqlen() {
+        let ns = NetNamespace::new_child(Arc::clone(&crate::net_namespace::ROOT_NET_NAMESPACE))
+            .expect("ns");
+        let sock = create_netlink_socket(Arc::clone(&ns), 3, NETLINK_ROUTE, 0).expect("rtnl sock");
+
+        let find_txqlen = |raw: &[u8]| -> Option<u32> {
+            let hdr = parse_nl_hdr(raw)?;
+            assert_eq!(hdr.nlmsg_type, RTM_NEWLINK);
+            let body = &raw[NLMSG_HDRLEN..hdr.nlmsg_len as usize];
+            for attr in NlaIter::new(&body[IFINFOMSG_LEN..]) {
+                let (ty, val) = attr.ok()?;
+                if ty == IFLA_TXQLEN {
+                    return parse_nla_u32(val).ok();
+                }
+            }
+            None
+        };
+
+        // Query `lo` single link and verify default IFLA_TXQLEN == 1000.
+        let mut get_req = NlMsgBuilder::new();
+        let st = get_req
+            .begin_msg(RTM_GETLINK, NLM_F_REQUEST, 1, 0)
+            .expect("begin");
+        get_req.push_bytes(&[0u8; 4]).expect("hdr0");
+        get_req
+            .push_bytes(&(net::IFINDEX_LO as i32).to_ne_bytes())
+            .expect("ifidx");
+        get_req.push_bytes(&[0u8; 8]).expect("hdr2");
+        get_req.finish_msg(st).expect("finish");
+        let get_bytes = get_req.into_vec();
+
+        handle_netlink_send(&sock, get_bytes.as_slice(), 101, false).expect("getlink");
+        let rep = sock
+            .recv_with_commit(false, |b, _| Ok(b.to_vec()))
+            .expect("rep");
+        assert_eq!(
+            find_txqlen(&rep),
+            Some(crate::net_namespace::DEFAULT_TX_QUEUE_LEN)
+        );
+
+        // Update `lo` txqlen via RTM_SETLINK and verify round-trip.
+        let mut set_req = NlMsgBuilder::new();
+        let st2 = set_req
+            .begin_msg(RTM_SETLINK, NLM_F_REQUEST | NLM_F_ACK, 2, 0)
+            .expect("begin set");
+        set_req.push_bytes(&[0u8; 4]).expect("hdr0");
+        set_req
+            .push_bytes(&(net::IFINDEX_LO as i32).to_ne_bytes())
+            .expect("ifidx");
+        set_req.push_bytes(&[0u8; 8]).expect("hdr2");
+        set_req.put_attr_u32(IFLA_TXQLEN, 2500).expect("txqlen");
+        set_req.finish_msg(st2).expect("finish set");
+        handle_netlink_send(&sock, set_req.into_vec().as_slice(), 101, true).expect("setlink");
+        let ack = sock
+            .recv_with_commit(false, |b, _| Ok(b.to_vec()))
+            .expect("ack");
+        assert_eq!(parse_nl_hdr(&ack).unwrap().nlmsg_type, NLMSG_ERROR);
+        assert_eq!(i32::from_ne_bytes([ack[16], ack[17], ack[18], ack[19]]), 0);
+
+        handle_netlink_send(&sock, get_bytes.as_slice(), 101, false).expect("getlink2");
+        let rep2 = sock
+            .recv_with_commit(false, |b, _| Ok(b.to_vec()))
+            .expect("rep2");
+        assert_eq!(find_txqlen(&rep2), Some(2500));
+
+        close_netlink_socket(sock.id);
+    }
+
+    #[test]
+    fn netlink_sock_diag_dumps_inet_unix_and_netlink() {
+        let ns = NetNamespace::new_child(Arc::clone(&crate::net_namespace::ROOT_NET_NAMESPACE))
+            .expect("ns");
+        let ns_id = ns.id();
+        let diag_sock =
+            create_netlink_socket(Arc::clone(&ns), 3, NETLINK_SOCK_DIAG, 0).expect("diag sock");
+
+        // Create a listening TCP socket in `ns_id`.
+        let ctx = lsm::ProcessCtx::new(102, 102, 0, 0, 0, 0);
+        let lbl = net::SocketLabel {
+            creator: ctx,
+            secmark: 0,
+        };
+        let tcp = net::socket_table()
+            .create_tcp_socket(lbl, ns_id)
+            .expect("tcp sock");
+        net::socket_table()
+            .bind_tcp(
+                &tcp,
+                &ctx,
+                cap::CapId::INVALID,
+                net::Ipv4Addr::LOCALHOST,
+                Some(22022),
+                true,
+                net::BindCharge::None,
+            )
+            .expect("bind tcp");
+        net::socket_table()
+            .listen(&tcp, &ctx, cap::CapId::INVALID, 64, true)
+            .expect("listen tcp");
+
+        // 1. Dump AF_INET TCP LISTEN sockets with INET_DIAG_INFO extension.
+        let mut req = NlMsgBuilder::new();
+        let st = req
+            .begin_msg(SOCK_DIAG_BY_FAMILY, NLM_F_REQUEST | NLM_F_DUMP, 7, 0)
+            .expect("begin inet diag");
+        let mut body = [0u8; INET_DIAG_REQ_V2_LEN];
+        body[0] = 2; // AF_INET
+        body[1] = 6; // IPPROTO_TCP
+        body[2] = 1u8 << (INET_DIAG_INFO - 1);
+        let states = 1u32 << net::LINUX_TCP_LISTEN;
+        body[4..8].copy_from_slice(&states.to_ne_bytes());
+        req.push_bytes(&body).expect("body");
+        req.finish_msg(st).expect("finish");
+
+        handle_netlink_send(&diag_sock, req.into_vec().as_slice(), 102, false)
+            .expect("send inet diag");
+        let rep = diag_sock
+            .recv_with_commit(false, |b, _| Ok(b.to_vec()))
+            .expect("recv inet diag");
+        let first_hdr = parse_nl_hdr(&rep).expect("hdr");
+        assert_eq!(first_hdr.nlmsg_type, SOCK_DIAG_BY_FAMILY);
+        let first_len = first_hdr.nlmsg_len as usize;
+        assert!(first_len >= NLMSG_HDRLEN + INET_DIAG_MSG_LEN);
+        let msg_body = &rep[NLMSG_HDRLEN..first_len];
+        assert_eq!(msg_body[0], 2); // AF_INET
+        assert_eq!(msg_body[1], net::LINUX_TCP_LISTEN);
+        let sport = u16::from_be_bytes([msg_body[4], msg_body[5]]);
+        assert_eq!(sport, 22022);
+        // Verify INET_DIAG_INFO (104B) attribute was attached.
+        let mut saw_tcp_info = false;
+        for attr in NlaIter::new(&msg_body[INET_DIAG_MSG_LEN..]) {
+            let (ty, val) = attr.expect("attr");
+            if ty == INET_DIAG_INFO {
+                assert_eq!(val.len(), 104);
+                assert_eq!(val[0], net::LINUX_TCP_LISTEN);
+                saw_tcp_info = true;
+            }
+        }
+        assert!(saw_tcp_info, "expected INET_DIAG_INFO attribute");
+        // Verify NLMSG_DONE follows in the stream.
+        let done_off = nlmsg_align(first_len);
+        let done_hdr = parse_nl_hdr(&rep[done_off..]).expect("done hdr");
+        assert_eq!(done_hdr.nlmsg_type, NLMSG_DONE);
+
+        // 2. AF_UNIX dump with UDIAG_SHOW_NAME | UDIAG_SHOW_RQLEN.
+        let unix_sock = crate::unix_socket::create_unix_socket(
+            crate::unix_socket::UnixSockType::Stream,
+            ns_id,
+            ctx,
+            crate::unix_socket::UnixPeerCred::default(),
+        )
+        .expect("unix sock");
+        let abs = crate::unix_socket::UnixAbstractName::from_slice(b"diag_test_sock").unwrap();
+        crate::unix_socket::bind_unix_abstract(&unix_sock, abs).expect("bind abs");
+        crate::unix_socket::listen_unix(&unix_sock, 16).expect("unix listen");
+
+        let mut ureq = NlMsgBuilder::new();
+        let ust = ureq
+            .begin_msg(SOCK_DIAG_BY_FAMILY, NLM_F_REQUEST | NLM_F_DUMP, 8, 0)
+            .expect("begin unix diag");
+        let mut ubody = [0u8; UNIX_DIAG_REQ_LEN];
+        ubody[0] = 1; // AF_UNIX
+        ubody[4..8].copy_from_slice(&(1u32 << net::LINUX_TCP_LISTEN).to_ne_bytes());
+        ubody[12..16].copy_from_slice(&(UDIAG_SHOW_NAME | UDIAG_SHOW_RQLEN).to_ne_bytes());
+        ureq.push_bytes(&ubody).expect("ubody");
+        ureq.finish_msg(ust).expect("finish unix");
+
+        handle_netlink_send(&diag_sock, ureq.into_vec().as_slice(), 102, false)
+            .expect("send unix diag");
+        let urep = diag_sock
+            .recv_with_commit(false, |b, _| Ok(b.to_vec()))
+            .expect("recv unix diag");
+        let uhdr = parse_nl_hdr(&urep).expect("uhdr");
+        assert_eq!(uhdr.nlmsg_type, SOCK_DIAG_BY_FAMILY);
+        let umsg = &urep[NLMSG_HDRLEN..uhdr.nlmsg_len as usize];
+        assert_eq!(umsg[0], 1); // AF_UNIX
+        assert_eq!(umsg[2], net::LINUX_TCP_LISTEN);
+        let mut saw_name = false;
+        let mut saw_rqlen = false;
+        for attr in NlaIter::new(&umsg[UNIX_DIAG_MSG_LEN..]) {
+            let (ty, val) = attr.expect("uattr");
+            if ty == UNIX_DIAG_NAME {
+                assert_eq!(val, b"\0diag_test_sock");
+                saw_name = true;
+            } else if ty == UNIX_DIAG_RQLEN {
+                assert_eq!(val.len(), 8);
+                assert_eq!(u32::from_ne_bytes([val[4], val[5], val[6], val[7]]), 16);
+                saw_rqlen = true;
+            }
+        }
+        assert!(saw_name && saw_rqlen);
+
+        // 3. AF_NETLINK dump returns NLMSG_DONE cleanly.
+        let mut nlreq = NlMsgBuilder::new();
+        let nlst = nlreq
+            .begin_msg(SOCK_DIAG_BY_FAMILY, NLM_F_REQUEST | NLM_F_DUMP, 9, 0)
+            .expect("begin nl diag");
+        let mut nlbody = [0u8; NETLINK_DIAG_REQ_LEN];
+        nlbody[0] = 16; // AF_NETLINK
+        nlreq.push_bytes(&nlbody).expect("nlbody");
+        nlreq.finish_msg(nlst).expect("finish nl");
+        handle_netlink_send(&diag_sock, nlreq.into_vec().as_slice(), 102, false)
+            .expect("send nl diag");
+        let nlrep = diag_sock
+            .recv_with_commit(false, |b, _| Ok(b.to_vec()))
+            .expect("recv nl diag");
+        assert_eq!(parse_nl_hdr(&nlrep).unwrap().nlmsg_type, NLMSG_DONE);
+
+        crate::unix_socket::close_unix_socket(unix_sock.id);
+        net::socket_table().close(tcp.id);
+        close_netlink_socket(diag_sock.id);
     }
 }

@@ -687,6 +687,8 @@ pub(super) fn sys_netlink_setsockopt(
                     sock.drop_membership(val)?;
                     Ok(0)
                 }
+                // NETLINK_CAP_ACK (10), NETLINK_EXT_ACK (11), NETLINK_GET_STRICT_CHK (12)
+                10 | 11 | 12 => Ok(0),
                 _ => Err(SyscallError::ENOPROTOOPT),
             }
         }
@@ -717,11 +719,15 @@ pub(super) fn sys_netlink_getsockopt(
     const SO_ERROR: i32 = 4;
     const SO_SNDBUF: i32 = 7;
     const SO_RCVBUF: i32 = 8;
+    const SO_PROTOCOL: i32 = 38;
+    const SO_DOMAIN: i32 = 39;
     let val: i32 = match (level, optname) {
         (SOL_SOCKET, SO_TYPE) => sock.sock_type as i32,
         (SOL_SOCKET, SO_ERROR) => 0,
         (SOL_SOCKET, SO_SNDBUF) => 16 * 1024,
         (SOL_SOCKET, SO_RCVBUF) => 128 * 1024,
+        (SOL_SOCKET, SO_PROTOCOL) => sock.protocol as i32,
+        (SOL_SOCKET, SO_DOMAIN) => crate::netlink::AF_NETLINK as i32,
         _ => return Err(SyscallError::ENOPROTOOPT),
     };
     let bytes = val.to_ne_bytes();

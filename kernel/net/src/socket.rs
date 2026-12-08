@@ -2129,6 +2129,32 @@ pub struct SocketState {
     opt_sndbuf: AtomicU32,
     /// Socket option: IP_TTL (1..=255)
     opt_ip_ttl: AtomicU8,
+    /// Socket option: IP_TOS (0..=255, default 0)
+    opt_ip_tos: AtomicU8,
+    /// Socket option: IP_PKTINFO (default false)
+    opt_ip_pktinfo: AtomicBool,
+    /// Socket option: IP_RECVERR (default false)
+    opt_ip_recverr: AtomicBool,
+    /// Socket option: IPV6_RECVERR (default false)
+    opt_ipv6_recverr: AtomicBool,
+    /// Socket option: TCP_CORK (default false)
+    opt_tcp_cork: AtomicBool,
+    /// Socket option: TCP_QUICKACK (default false)
+    opt_tcp_quickack: AtomicBool,
+    /// Socket option: TCP_USER_TIMEOUT in milliseconds (default 0)
+    opt_tcp_user_timeout: AtomicU32,
+    /// Socket option: TCP_SYNCNT (1..=255, default 6)
+    opt_tcp_syncnt: AtomicU8,
+    /// Socket option: TCP_LINGER2 in seconds (default 60)
+    opt_tcp_linger2: AtomicI32,
+    /// Socket option: TCP_DEFER_ACCEPT in seconds (default 0)
+    opt_tcp_defer_accept: AtomicU32,
+    /// Socket option: TCP_WINDOW_CLAMP in bytes (default 0 = unclamped)
+    opt_tcp_window_clamp: AtomicU32,
+    /// Socket option: SO_BINDTODEVICE bound interface index (0 = unbound)
+    opt_bind_ifindex: AtomicU32,
+    /// Socket option: SO_BINDTODEVICE bound interface name `(buf, len)` (inline, 0 heap)
+    opt_bind_ifname: Mutex<([u8; 16], u8)>,
     /// Socket option: SO_ERROR (positive Linux errno, cleared on read)
     opt_pending_error: AtomicI32,
     /// Socket option: SO_RCVTIMEO in microseconds (0 = disabled)
@@ -2236,6 +2262,19 @@ impl SocketState {
             opt_rcvbuf: AtomicU32::new(SOCK_BUF_DEFAULT),
             opt_sndbuf: AtomicU32::new(SOCK_BUF_DEFAULT),
             opt_ip_ttl: AtomicU8::new(DEFAULT_IP_TTL),
+            opt_ip_tos: AtomicU8::new(0),
+            opt_ip_pktinfo: AtomicBool::new(false),
+            opt_ip_recverr: AtomicBool::new(false),
+            opt_ipv6_recverr: AtomicBool::new(false),
+            opt_tcp_cork: AtomicBool::new(false),
+            opt_tcp_quickack: AtomicBool::new(false),
+            opt_tcp_user_timeout: AtomicU32::new(0),
+            opt_tcp_syncnt: AtomicU8::new(6),
+            opt_tcp_linger2: AtomicI32::new(60),
+            opt_tcp_defer_accept: AtomicU32::new(0),
+            opt_tcp_window_clamp: AtomicU32::new(0),
+            opt_bind_ifindex: AtomicU32::new(0),
+            opt_bind_ifname: Mutex::new(([0u8; 16], 0)),
             opt_pending_error: AtomicI32::new(0),
             opt_rcvtimeo_us: AtomicU64::new(0),
             opt_sndtimeo_us: AtomicU64::new(0),
@@ -2338,6 +2377,223 @@ impl SocketState {
     #[inline]
     pub fn set_ipv6_tclass(&self, tc: u8) {
         self.opt_ipv6_tclass.store(tc, Ordering::Relaxed);
+    }
+
+    /// `IP_TOS` option (DSCP/ECN byte).
+    #[inline]
+    pub fn ip_tos(&self) -> u8 {
+        self.opt_ip_tos.load(Ordering::Relaxed)
+    }
+
+    /// Set `IP_TOS` option.
+    #[inline]
+    pub fn set_ip_tos(&self, tos: u8) {
+        self.opt_ip_tos.store(tos, Ordering::Relaxed);
+    }
+
+    /// `IP_PKTINFO` option.
+    #[inline]
+    pub fn ip_pktinfo(&self) -> bool {
+        self.opt_ip_pktinfo.load(Ordering::Relaxed)
+    }
+
+    /// Set `IP_PKTINFO` option.
+    #[inline]
+    pub fn set_ip_pktinfo(&self, enabled: bool) {
+        self.opt_ip_pktinfo.store(enabled, Ordering::Relaxed);
+    }
+
+    /// `IP_RECVERR` option.
+    #[inline]
+    pub fn ip_recverr(&self) -> bool {
+        self.opt_ip_recverr.load(Ordering::Relaxed)
+    }
+
+    /// Set `IP_RECVERR` option.
+    #[inline]
+    pub fn set_ip_recverr(&self, enabled: bool) {
+        self.opt_ip_recverr.store(enabled, Ordering::Relaxed);
+    }
+
+    /// `IPV6_RECVERR` option.
+    #[inline]
+    pub fn ipv6_recverr(&self) -> bool {
+        self.opt_ipv6_recverr.load(Ordering::Relaxed)
+    }
+
+    /// Set `IPV6_RECVERR` option.
+    #[inline]
+    pub fn set_ipv6_recverr(&self, enabled: bool) {
+        self.opt_ipv6_recverr.store(enabled, Ordering::Relaxed);
+    }
+
+    /// `TCP_CORK` option.
+    #[inline]
+    pub fn tcp_cork(&self) -> bool {
+        self.opt_tcp_cork.load(Ordering::Relaxed)
+    }
+
+    /// Set `TCP_CORK` option.
+    #[inline]
+    pub fn set_tcp_cork(&self, enabled: bool) {
+        self.opt_tcp_cork.store(enabled, Ordering::Relaxed);
+    }
+
+    /// `TCP_QUICKACK` option.
+    #[inline]
+    pub fn tcp_quickack(&self) -> bool {
+        self.opt_tcp_quickack.load(Ordering::Relaxed)
+    }
+
+    /// Set `TCP_QUICKACK` option.
+    #[inline]
+    pub fn set_tcp_quickack(&self, enabled: bool) {
+        self.opt_tcp_quickack.store(enabled, Ordering::Relaxed);
+    }
+
+    /// `TCP_USER_TIMEOUT` option (ms).
+    #[inline]
+    pub fn tcp_user_timeout(&self) -> u32 {
+        self.opt_tcp_user_timeout.load(Ordering::Relaxed)
+    }
+
+    /// Set `TCP_USER_TIMEOUT` option (ms).
+    #[inline]
+    pub fn set_tcp_user_timeout(&self, ms: u32) {
+        self.opt_tcp_user_timeout.store(ms, Ordering::Relaxed);
+    }
+
+    /// `TCP_SYNCNT` option (1..=255).
+    #[inline]
+    pub fn tcp_syncnt(&self) -> u8 {
+        self.opt_tcp_syncnt.load(Ordering::Relaxed)
+    }
+
+    /// Set `TCP_SYNCNT` option.
+    #[inline]
+    pub fn set_tcp_syncnt(&self, cnt: u8) {
+        self.opt_tcp_syncnt.store(cnt, Ordering::Relaxed);
+    }
+
+    /// `TCP_LINGER2` option (seconds).
+    #[inline]
+    pub fn tcp_linger2(&self) -> i32 {
+        self.opt_tcp_linger2.load(Ordering::Relaxed)
+    }
+
+    /// Set `TCP_LINGER2` option.
+    #[inline]
+    pub fn set_tcp_linger2(&self, secs: i32) {
+        self.opt_tcp_linger2.store(secs, Ordering::Relaxed);
+    }
+
+    /// `TCP_DEFER_ACCEPT` option (seconds).
+    #[inline]
+    pub fn tcp_defer_accept(&self) -> u32 {
+        self.opt_tcp_defer_accept.load(Ordering::Relaxed)
+    }
+
+    /// Set `TCP_DEFER_ACCEPT` option.
+    #[inline]
+    pub fn set_tcp_defer_accept(&self, secs: u32) {
+        self.opt_tcp_defer_accept.store(secs, Ordering::Relaxed);
+    }
+
+    /// `TCP_WINDOW_CLAMP` option (bytes).
+    #[inline]
+    pub fn tcp_window_clamp(&self) -> u32 {
+        self.opt_tcp_window_clamp.load(Ordering::Relaxed)
+    }
+
+    /// Set `TCP_WINDOW_CLAMP` option.
+    #[inline]
+    pub fn set_tcp_window_clamp(&self, clamp: u32) {
+        self.opt_tcp_window_clamp.store(clamp, Ordering::Relaxed);
+    }
+
+    /// `SO_BINDTODEVICE` bound interface index (`0` = unbound).
+    #[inline]
+    pub fn bind_ifindex(&self) -> u32 {
+        self.opt_bind_ifindex.load(Ordering::Acquire)
+    }
+
+    /// Get bound device name (`([u8; 16], len)` where `len == 0` means unbound).
+    pub fn bind_device(&self) -> ([u8; 16], usize) {
+        let g = self.opt_bind_ifname.lock();
+        (g.0, g.1 as usize)
+    }
+
+    /// Set or clear `SO_BINDTODEVICE` (`ifindex == 0` clears binding).
+    pub fn set_bind_device(&self, ifindex: u32, name: &[u8]) {
+        let mut g = self.opt_bind_ifname.lock();
+        g.0 = [0u8; 16];
+        if ifindex == 0 || name.is_empty() {
+            g.1 = 0;
+            self.opt_bind_ifindex.store(0, Ordering::Release);
+        } else {
+            let n = name.len().min(15);
+            g.0[..n].copy_from_slice(&name[..n]);
+            g.1 = n as u8;
+            self.opt_bind_ifindex.store(ifindex, Ordering::Release);
+        }
+    }
+
+    /// Snapshot live TCP telemetry for Linux `getsockopt(IPPROTO_TCP, TCP_INFO)`.
+    pub fn tcp_info_snapshot(&self) -> TcpInfoSnapshot {
+        let mut info = TcpInfoSnapshot::default();
+        if self.listen.lock().is_some() {
+            info.state = LINUX_TCP_LISTEN;
+            info.snd_mss = crate::tcp::TCP_DEFAULT_MSS as u32;
+            info.rcv_mss = crate::tcp::TCP_DEFAULT_MSS as u32;
+            info.pmtu = 1500;
+            info.advmss = crate::tcp::TCP_DEFAULT_MSS as u32;
+            info.reordering = 3;
+            info.rcv_space = self.rcvbuf();
+            return info;
+        }
+        let tcp_guard = self.tcp.lock();
+        if let Some(ref ts) = *tcp_guard {
+            let tcb = &ts.control;
+            info.state = tcp_state_to_linux(tcb.state);
+            info.retransmits = tcb.retries;
+            let mut opts = 0u8;
+            if tcb.ts_enabled {
+                opts |= 1; // TCPI_OPT_TIMESTAMPS
+            }
+            if tcb.sack_received {
+                opts |= 2; // TCPI_OPT_SACK
+            }
+            if tcb.wscale_received {
+                opts |= 4; // TCPI_OPT_WSCALE
+            }
+            info.options = opts;
+            info.wscale = (tcb.snd_wscale & 0x0f) | ((tcb.rcv_wscale & 0x0f) << 4);
+            info.rto = (tcb.rto_ms.saturating_mul(1000)).min(u32::MAX as u64) as u32;
+            info.snd_mss = tcb.snd_mss as u32;
+            info.rcv_mss = tcb.rcv_mss as u32;
+            let in_flight = tcb.snd_nxt.wrapping_sub(tcb.snd_una);
+            let mss = (tcb.snd_mss as u32).max(1);
+            info.unacked = in_flight.div_ceil(mss);
+            info.pmtu = (tcb.snd_mss as u32).saturating_add(40);
+            info.rcv_ssthresh = tcb.rcv_wnd;
+            info.rtt = tcb.srtt_us.min(u32::MAX as u64) as u32;
+            info.rttvar = tcb.rttvar_us.min(u32::MAX as u64) as u32;
+            info.snd_ssthresh = tcb.ssthresh / mss;
+            info.snd_cwnd = (tcb.cwnd / mss).max(1);
+            info.advmss = tcb.rcv_mss as u32;
+            info.reordering = 3;
+            info.rcv_space = tcb.rcv_wnd;
+            info.total_retrans = tcb.retries as u32;
+        } else {
+            info.state = LINUX_TCP_CLOSE;
+            info.snd_mss = crate::tcp::TCP_DEFAULT_MSS as u32;
+            info.rcv_mss = crate::tcp::TCP_DEFAULT_MSS as u32;
+            info.pmtu = 1500;
+            info.advmss = crate::tcp::TCP_DEFAULT_MSS as u32;
+            info.reordering = 3;
+            info.rcv_space = self.rcvbuf();
+        }
+        info
     }
 
     /// SO_REUSEADDR option.
@@ -11322,8 +11578,275 @@ impl SocketTable {
     pub fn get(&self, socket_id: u64) -> Option<SocketArc> {
         self.sockets.read().get(&socket_id).cloned()
     }
+}
 
-    /// Get table statistics.
+/// Linux TCP state numbers (`<netinet/tcp.h>` / `SOCK_DIAG`).
+pub const LINUX_TCP_ESTABLISHED: u8 = 1;
+pub const LINUX_TCP_SYN_SENT: u8 = 2;
+pub const LINUX_TCP_SYN_RECV: u8 = 3;
+pub const LINUX_TCP_FIN_WAIT1: u8 = 4;
+pub const LINUX_TCP_FIN_WAIT2: u8 = 5;
+pub const LINUX_TCP_TIME_WAIT: u8 = 6;
+pub const LINUX_TCP_CLOSE: u8 = 7;
+pub const LINUX_TCP_CLOSE_WAIT: u8 = 8;
+pub const LINUX_TCP_LAST_ACK: u8 = 9;
+pub const LINUX_TCP_LISTEN: u8 = 10;
+pub const LINUX_TCP_CLOSING: u8 = 11;
+
+#[inline]
+fn tcp_state_to_linux(state: TcpState) -> u8 {
+    match state {
+        TcpState::Established => LINUX_TCP_ESTABLISHED,
+        TcpState::SynSent => LINUX_TCP_SYN_SENT,
+        TcpState::SynReceived => LINUX_TCP_SYN_RECV,
+        TcpState::FinWait1 => LINUX_TCP_FIN_WAIT1,
+        TcpState::FinWait2 => LINUX_TCP_FIN_WAIT2,
+        TcpState::TimeWait => LINUX_TCP_TIME_WAIT,
+        TcpState::Closed => LINUX_TCP_CLOSE,
+        TcpState::CloseWait => LINUX_TCP_CLOSE_WAIT,
+        TcpState::LastAck => LINUX_TCP_LAST_ACK,
+        TcpState::Listen => LINUX_TCP_LISTEN,
+        TcpState::Closing => LINUX_TCP_CLOSING,
+    }
+}
+
+/// Core 104-byte Linux `struct tcp_info` telemetry snapshot (`<linux/tcp.h>`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TcpInfoSnapshot {
+    pub state: u8,
+    pub ca_state: u8,
+    pub retransmits: u8,
+    pub probes: u8,
+    pub backoff: u8,
+    pub options: u8,
+    pub wscale: u8,
+    pub delivery_rate_app_limited: u8,
+    pub rto: u32,
+    pub ato: u32,
+    pub snd_mss: u32,
+    pub rcv_mss: u32,
+    pub unacked: u32,
+    pub sacked: u32,
+    pub lost: u32,
+    pub retrans: u32,
+    pub fackets: u32,
+    pub last_data_sent: u32,
+    pub last_ack_sent: u32,
+    pub last_data_recv: u32,
+    pub last_ack_recv: u32,
+    pub pmtu: u32,
+    pub rcv_ssthresh: u32,
+    pub rtt: u32,
+    pub rttvar: u32,
+    pub snd_ssthresh: u32,
+    pub snd_cwnd: u32,
+    pub advmss: u32,
+    pub reordering: u32,
+    pub rcv_rtt: u32,
+    pub rcv_space: u32,
+    pub total_retrans: u32,
+}
+
+impl TcpInfoSnapshot {
+    /// Encode into exact 104-byte Linux x86-64 `struct tcp_info` wire layout.
+    pub fn to_linux_bytes(&self) -> [u8; 104] {
+        let mut buf = [0u8; 104];
+        buf[0] = self.state;
+        buf[1] = self.ca_state;
+        buf[2] = self.retransmits;
+        buf[3] = self.probes;
+        buf[4] = self.backoff;
+        buf[5] = self.options;
+        buf[6] = self.wscale;
+        buf[7] = self.delivery_rate_app_limited;
+        let words: [u32; 24] = [
+            self.rto,
+            self.ato,
+            self.snd_mss,
+            self.rcv_mss,
+            self.unacked,
+            self.sacked,
+            self.lost,
+            self.retrans,
+            self.fackets,
+            self.last_data_sent,
+            self.last_ack_sent,
+            self.last_data_recv,
+            self.last_ack_recv,
+            self.pmtu,
+            self.rcv_ssthresh,
+            self.rtt,
+            self.rttvar,
+            self.snd_ssthresh,
+            self.snd_cwnd,
+            self.advmss,
+            self.reordering,
+            self.rcv_rtt,
+            self.rcv_space,
+            self.total_retrans,
+        ];
+        for (i, w) in words.iter().enumerate() {
+            let off = 8 + i * 4;
+            buf[off..off + 4].copy_from_slice(&w.to_ne_bytes());
+        }
+        buf
+    }
+}
+
+/// Snapshot of one INET/INET6 socket for `NETLINK_SOCK_DIAG` (`SOCK_DIAG_BY_FAMILY`).
+#[derive(Debug, Clone, Copy)]
+pub struct InetDiagEntry {
+    pub family: u8,
+    pub state: u8,
+    pub sport: u16,
+    pub dport: u16,
+    pub src_ip: [u8; 16],
+    pub dst_ip: [u8; 16],
+    pub iface: u32,
+    pub cookie: u64,
+    pub rqueue: u32,
+    pub wqueue: u32,
+    pub uid: u32,
+    pub inode: u32,
+    pub tcp_info: Option<TcpInfoSnapshot>,
+}
+
+impl SocketTable {
+    /// Snapshot active INET/INET6 TCP or UDP sockets belonging to `net_ns_id`
+    /// matching `family` (`AF_INET=2` / `AF_INET6=10`), `protocol` (`IPPROTO_TCP=6` /
+    /// `IPPROTO_UDP=17`), and `states_mask` (bitmask `1 << LINUX_TCP_*`).
+    ///
+    /// Preserves strict lock order: collects `SocketArc` handles under `self.sockets.read()`,
+    /// releases the table lock, then inspects each socket's leaf locks independently.
+    pub fn snapshot_inet_diag(
+        &self,
+        net_ns_id: NamespaceId,
+        family: u8,
+        protocol: u8,
+        states_mask: u32,
+    ) -> Result<AdmittedVec<InetDiagEntry>, SocketError> {
+        const MAX_DIAG_ENTRIES: usize = 4096;
+        let want_domain = match family {
+            2 => SocketDomain::Inet4,
+            10 => SocketDomain::Inet6,
+            _ => return Ok(AdmittedVec::new(HeapClass::SocketObject)),
+        };
+        let want_type = match protocol {
+            6 => SocketType::Stream,
+            17 => SocketType::Dgram,
+            _ => return Ok(AdmittedVec::new(HeapClass::SocketObject)),
+        };
+
+        let mut handles: AdmittedVec<SocketArc> = AdmittedVec::new(HeapClass::SocketObject);
+        {
+            let table = self.sockets.read();
+            for sock in table.values() {
+                if sock.net_ns_id != net_ns_id
+                    || sock.domain != want_domain
+                    || sock.ty != want_type
+                    || sock.is_closed()
+                {
+                    continue;
+                }
+                if handles.len() >= MAX_DIAG_ENTRIES {
+                    break;
+                }
+                handles
+                    .try_push(Arc::clone(sock))
+                    .map_err(|_| SocketError::NoMemory)?;
+            }
+        }
+
+        let mut out: AdmittedVec<InetDiagEntry> = AdmittedVec::new(HeapClass::SocketObject);
+        for sock in handles.as_slice() {
+            let (state, rqueue, wqueue) = if protocol == 6 {
+                if let Some(ref listen) = *sock.listen.lock() {
+                    (
+                        LINUX_TCP_LISTEN,
+                        listen.accept_queue.len() as u32,
+                        listen.accept_backlog as u32,
+                    )
+                } else if let Some(ref tcp) = *sock.tcp.lock() {
+                    let st = tcp_state_to_linux(tcp.control.state);
+                    let rq = sock.rx_queued_bytes.load(Ordering::Relaxed) as u32;
+                    let wq = tcp.control.snd_nxt.wrapping_sub(tcp.control.snd_una);
+                    (st, rq, wq)
+                } else {
+                    (LINUX_TCP_CLOSE, 0, 0)
+                }
+            } else {
+                // UDP: ESTABLISHED(1) if connected to a peer, CLOSE(7) if unconnected.
+                let meta = sock.meta.lock();
+                let connected = meta.remote_port.is_some();
+                drop(meta);
+                let st = if connected {
+                    LINUX_TCP_ESTABLISHED
+                } else {
+                    LINUX_TCP_CLOSE
+                };
+                let rq = sock.rx_queued_bytes.load(Ordering::Relaxed) as u32;
+                (st, rq, 0)
+            };
+
+            if state >= 32 || (states_mask & (1u32 << state)) == 0 {
+                continue;
+            }
+
+            let meta = sock.meta.lock();
+            let sport = meta.local_port.unwrap_or(0);
+            let dport = meta.remote_port.unwrap_or(0);
+            // Skip unbound non-connected CLOSE sockets (matching Linux inet_diag_dump_icsk).
+            if state == LINUX_TCP_CLOSE && sport == 0 && dport == 0 {
+                continue;
+            }
+            let mut src_ip = [0u8; 16];
+            let mut dst_ip = [0u8; 16];
+            if family == 2 {
+                if let Some(ip4) = meta.local_ip {
+                    src_ip[0..4].copy_from_slice(&ip4);
+                }
+                if let Some(ip4) = meta.remote_ip {
+                    dst_ip[0..4].copy_from_slice(&ip4);
+                }
+            } else {
+                if let Some(ip6) = meta.local_ip6 {
+                    src_ip = ip6;
+                }
+                if let Some(ip6) = meta.remote_ip6 {
+                    dst_ip = ip6;
+                }
+            }
+            drop(meta);
+
+            let tcp_info = if protocol == 6 {
+                Some(sock.tcp_info_snapshot())
+            } else {
+                None
+            };
+
+            out.try_push(InetDiagEntry {
+                family,
+                state,
+                sport,
+                dport,
+                src_ip,
+                dst_ip,
+                iface: sock.bind_ifindex(),
+                cookie: sock.id,
+                rqueue,
+                wqueue,
+                uid: sock.label.creator.uid,
+                inode: (sock.id as u32).max(1),
+                tcp_info,
+            })
+            .map_err(|_| SocketError::NoMemory)?;
+        }
+
+        Ok(out)
+    }
+}
+
+impl SocketTable {
     pub fn stats(&self) -> TableStats {
         TableStats {
             created: self.created.load(Ordering::Relaxed),
@@ -23546,6 +24069,168 @@ mod tests {
         table.close(cli_sock.id);
         crate::tcp::tfo_cache_cleanup_namespace(ns.0);
 
+        test_reset_counters();
+    }
+
+    #[test]
+    fn tcp_info_snapshot_and_socket_options_parity() {
+        let _guard = lock_test_tcp_counters();
+        test_reset_counters();
+        mm::publish_heap_budgets();
+
+        let table = SocketTable::new();
+        let lbl = test_label();
+        let ctx = lsm::ProcessCtx::new(1, 1, 0, 0, 0, 0);
+        let ns = NamespaceId(7201);
+        let sock = table.create_tcp_socket(lbl, ns).expect("create tcp");
+
+        // Verify socket option getters/setters round-trip cleanly.
+        sock.set_ip_tos(0x48);
+        assert_eq!(sock.ip_tos(), 0x48);
+        sock.set_ip_pktinfo(true);
+        assert!(sock.ip_pktinfo());
+        sock.set_ip_recverr(true);
+        assert!(sock.ip_recverr());
+        sock.set_ipv6_recverr(true);
+        assert!(sock.ipv6_recverr());
+        sock.set_tcp_cork(true);
+        assert!(sock.tcp_cork());
+        sock.set_tcp_quickack(false);
+        assert!(!sock.tcp_quickack());
+        sock.set_tcp_user_timeout(15_000);
+        assert_eq!(sock.tcp_user_timeout(), 15_000);
+        sock.set_tcp_syncnt(4);
+        assert_eq!(sock.tcp_syncnt(), 4);
+        sock.set_tcp_linger2(30);
+        assert_eq!(sock.tcp_linger2(), 30);
+        sock.set_tcp_defer_accept(5);
+        assert_eq!(sock.tcp_defer_accept(), 5);
+        sock.set_tcp_window_clamp(32768);
+        assert_eq!(sock.tcp_window_clamp(), 32768);
+        sock.set_bind_device(2, b"eth0");
+        assert_eq!(sock.bind_ifindex(), 2);
+        let (name_buf, name_len) = sock.bind_device();
+        assert_eq!(&name_buf[..name_len], b"eth0");
+        sock.set_bind_device(0, b"");
+        assert_eq!(sock.bind_ifindex(), 0);
+        assert_eq!(sock.bind_device().1, 0);
+
+        // Bind + listen and verify 104-byte Linux `struct tcp_info` wire layout.
+        table
+            .bind_tcp(
+                &sock,
+                &ctx,
+                CapId::INVALID,
+                Ipv4Addr::LOCALHOST,
+                Some(2222),
+                true,
+                BindCharge::None,
+            )
+            .expect("bind tcp");
+        table
+            .listen(&sock, &ctx, CapId::INVALID, 16, true)
+            .expect("listen tcp");
+        assert!(sock.is_listening());
+
+        let snap = sock.tcp_info_snapshot();
+        assert_eq!(snap.state, LINUX_TCP_LISTEN);
+        let raw = snap.to_linux_bytes();
+        assert_eq!(raw.len(), 104);
+        assert_eq!(raw[0], LINUX_TCP_LISTEN);
+        let snd_mss = u32::from_ne_bytes([raw[20], raw[21], raw[22], raw[23]]);
+        assert!(snd_mss >= 536);
+
+        table.close(sock.id);
+        test_reset_counters();
+    }
+
+    #[test]
+    fn snapshot_inet_diag_filters_by_ns_family_proto_and_state() {
+        let _guard = lock_test_tcp_counters();
+        test_reset_counters();
+        mm::publish_heap_budgets();
+
+        let table = SocketTable::new();
+        let lbl = test_label();
+        let ctx = lsm::ProcessCtx::new(1, 1, 0, 0, 0, 0);
+        let ns_a = NamespaceId(7202);
+        let ns_b = NamespaceId(7203);
+
+        let tcp_listen = table.create_tcp_socket(lbl, ns_a).expect("tcp listen");
+        table
+            .bind_tcp(
+                &tcp_listen,
+                &ctx,
+                CapId::INVALID,
+                Ipv4Addr::LOCALHOST,
+                Some(8081),
+                true,
+                BindCharge::None,
+            )
+            .expect("bind tcp");
+        table
+            .listen(&tcp_listen, &ctx, CapId::INVALID, 32, true)
+            .expect("listen");
+
+        let tcp_unbound = table.create_tcp_socket(lbl, ns_a).expect("tcp unbound");
+        let udp_bound = table.create_udp_socket(lbl, ns_a).expect("udp bound");
+        table
+            .bind_udp(
+                &udp_bound,
+                &ctx,
+                CapId::INVALID,
+                Ipv4Addr::LOCALHOST,
+                Some(5353),
+                true,
+                BindCharge::None,
+            )
+            .expect("bind udp");
+
+        let tcp_other_ns = table.create_tcp_socket(lbl, ns_b).expect("tcp ns_b");
+        table
+            .bind_tcp(
+                &tcp_other_ns,
+                &ctx,
+                CapId::INVALID,
+                Ipv4Addr::LOCALHOST,
+                Some(9090),
+                true,
+                BindCharge::None,
+            )
+            .expect("bind ns_b");
+        table
+            .listen(&tcp_other_ns, &ctx, CapId::INVALID, 8, true)
+            .expect("listen ns_b");
+
+        let listen_mask = 1u32 << LINUX_TCP_LISTEN;
+        let tcp_entries = table
+            .snapshot_inet_diag(ns_a, 2, 6, listen_mask)
+            .expect("diag tcp");
+        assert_eq!(tcp_entries.len(), 1);
+        assert_eq!(tcp_entries[0].sport, 8081);
+        assert_eq!(tcp_entries[0].state, LINUX_TCP_LISTEN);
+        assert_eq!(tcp_entries[0].wqueue, 32);
+        assert!(tcp_entries[0].tcp_info.is_some());
+
+        // Unbound CLOSE TCP socket must not appear even with all-states mask.
+        let all_tcp = table
+            .snapshot_inet_diag(ns_a, 2, 6, u32::MAX)
+            .expect("diag all tcp");
+        assert_eq!(all_tcp.len(), 1);
+
+        // Bound unconnected UDP appears under LINUX_TCP_CLOSE (matching `ss -uln`).
+        let udp_entries = table
+            .snapshot_inet_diag(ns_a, 2, 17, 1u32 << LINUX_TCP_CLOSE)
+            .expect("diag udp");
+        assert_eq!(udp_entries.len(), 1);
+        assert_eq!(udp_entries[0].sport, 5353);
+        assert_eq!(udp_entries[0].state, LINUX_TCP_CLOSE);
+        assert!(udp_entries[0].tcp_info.is_none());
+
+        table.close(tcp_listen.id);
+        table.close(tcp_unbound.id);
+        table.close(udp_bound.id);
+        table.close(tcp_other_ns.id);
         test_reset_counters();
     }
 }

@@ -1426,6 +1426,84 @@ fn alloc_unix_id() -> Result<u64, SyscallError> {
         .map_err(|_| SyscallError::ENFILE)
 }
 
+/// Snapshot of one live `AF_UNIX` socket for `NETLINK_SOCK_DIAG` (`AF_UNIX`).
+#[derive(Debug, Clone, Copy)]
+pub struct UnixDiagEntry {
+    pub id: u64,
+    pub sock_type: u8,
+    pub linux_state: u8,
+    pub peer_id: Option<u64>,
+    pub shutdown_mask: u8,
+    pub rqueue: u32,
+    pub wqueue: u32,
+    pub bound: UnixBoundAddr,
+}
+
+/// Snapshot live `AF_UNIX` sockets belonging to `net_ns_id` matching
+/// `states_mask` (`1 << LINUX_TCP_*`).
+///
+/// Lock-order safe: collects `Arc<UnixSocketState>` handles under
+/// `UNIX_TABLE.read()`, releases `UNIX_TABLE`, then inspects each socket's
+/// `inner` mutex independently and drops all handles outside every lock.
+pub fn snapshot_unix_diag(
+    net_ns_id: u64,
+    states_mask: u32,
+) -> Result<AdmittedVec<UnixDiagEntry>, SyscallError> {
+    let target_ns = cap::NamespaceId(net_ns_id);
+    let mut handles: AdmittedVec<Arc<UnixSocketState>> = AdmittedVec::new(HeapClass::SocketObject);
+    {
+        let table = UNIX_TABLE.read();
+        for sock in table.sockets.values() {
+            if sock.net_ns_id != target_ns {
+                continue;
+            }
+            if handles.len() >= UNIX_MAX_SOCKETS {
+                break;
+            }
+            handles
+                .try_push(Arc::clone(sock))
+                .map_err(|_| SyscallError::ENOMEM)?;
+        }
+    }
+
+    let mut out: AdmittedVec<UnixDiagEntry> = AdmittedVec::new(HeapClass::SocketObject);
+    for sock in handles.as_slice() {
+        let inner = sock.inner.lock();
+        if inner.state == UnixConnState::Closed {
+            continue;
+        }
+        let linux_state = match inner.state {
+            UnixConnState::Listening => net::LINUX_TCP_LISTEN,
+            UnixConnState::Connected => net::LINUX_TCP_ESTABLISHED,
+            UnixConnState::Unconnected | UnixConnState::Closed => net::LINUX_TCP_CLOSE,
+        };
+        if states_mask != 0 && (linux_state >= 32 || (states_mask & (1u32 << linux_state)) == 0) {
+            continue;
+        }
+        let (rqueue, wqueue) = if inner.state == UnixConnState::Listening {
+            (inner.accept_queue.len() as u32, inner.backlog as u32)
+        } else {
+            let ring_bytes = sock.ring.get().map_or(0, |r| r.len());
+            let rq = inner.queued_bytes.saturating_add(ring_bytes) as u32;
+            (rq, sock.sndbuf())
+        };
+        let entry = UnixDiagEntry {
+            id: sock.id,
+            sock_type: sock.ty.to_raw() as u8,
+            linux_state,
+            peer_id: inner.peer_id,
+            shutdown_mask: inner.shut_flags,
+            rqueue,
+            wqueue,
+            bound: inner.bound,
+        };
+        drop(inner);
+        out.try_push(entry).map_err(|_| SyscallError::ENOMEM)?;
+    }
+
+    Ok(out)
+}
+
 /// Look up a live `AF_UNIX` socket by ID.
 pub fn get_unix_socket(id: u64) -> Option<Arc<UnixSocketState>> {
     UNIX_TABLE.read().sockets.get(&id).cloned()
