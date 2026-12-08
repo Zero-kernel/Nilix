@@ -867,6 +867,116 @@ pub(super) const fn validate_rwf_flags(flags: u32) -> Result<u32, SyscallError> 
 }
 
 /// Shared implementation for `preadv(295)` and `preadv2(327)`.
+#[inline(never)]
+fn preadv_small_buffered(
+    fd: i32,
+    iovs: &[Iovec],
+    total_req: usize,
+    offset: u64,
+    target: PositionedFd,
+) -> SyscallResult {
+    validate_iovecs_writable(iovs, total_req)?;
+    let mut tmp = IoScratchBuffer::try_zeroed(total_req)?;
+    let bytes_read = match target {
+        PositionedFd::Direct(direct) => direct.pread(offset, tmp.as_mut_slice())?,
+        PositionedFd::Fallback => {
+            let pread_fn = get_vfs_pread_callback().ok_or(SyscallError::ENOSYS)?;
+            pread_fn(fd, tmp.as_mut_slice(), offset)?
+        }
+    };
+    let bytes_read = bytes_read.min(total_req);
+    if bytes_read > 0 {
+        let mut iter = UserIovIter::new(iovs)?;
+        let _ = iter.copy_to_iter(&tmp.as_slice()[..bytes_read])?;
+    }
+    Ok(bytes_read)
+}
+
+#[inline(never)]
+fn preadv_stream_iovecs(
+    fd: i32,
+    iovs: &[Iovec],
+    total_req: usize,
+    offset: u64,
+    target: PositionedFd,
+) -> SyscallResult {
+    // Large multi-segment positioned read: allocate ONE reusable admitted chunk
+    // buffer and stream via `UserIovIter` without mutating fd offset.
+    const PREADV_CHUNK_BYTES: usize = 32 * 1024;
+    let buf_cap = total_req.min(PREADV_CHUNK_BYTES);
+    let mut chunk_buf = try_admitted_zeroed_io_buffer(buf_cap)?;
+    let mut cur_off = offset;
+    let mut total_read: usize = 0;
+
+    for entry in iovs.iter() {
+        if entry.iov_len == 0 {
+            continue;
+        }
+        if entry.iov_len > MAX_RW_SIZE {
+            if total_read > 0 {
+                return Ok(total_read);
+            }
+            return Err(SyscallError::E2BIG);
+        }
+        if let Err(e) = validate_user_ptr_mut(entry.iov_base as *mut u8, entry.iov_len) {
+            if total_read > 0 {
+                return Ok(total_read);
+            }
+            return Err(e);
+        }
+        let mut iter = UserIovIter::new(core::slice::from_ref(entry))?;
+        let mut short_read = false;
+        while !iter.is_empty() {
+            let chunk = iter.remaining().min(buf_cap);
+            let res = match &target {
+                PositionedFd::Direct(direct) => {
+                    direct.pread(cur_off, &mut chunk_buf.as_mut_slice()[..chunk])
+                }
+                PositionedFd::Fallback => match get_vfs_pread_callback() {
+                    Some(pread_fn) => pread_fn(fd, &mut chunk_buf.as_mut_slice()[..chunk], cur_off),
+                    None => Err(SyscallError::ENOSYS),
+                },
+            };
+            match res {
+                Ok(0) => {
+                    short_read = true;
+                    break;
+                }
+                Ok(n) => {
+                    let n = n.min(chunk);
+                    if let Err(e) = iter.copy_to_iter(&chunk_buf.as_slice()[..n]) {
+                        if total_read > 0 {
+                            return Ok(total_read);
+                        }
+                        return Err(e);
+                    }
+                    total_read = total_read.checked_add(n).ok_or(SyscallError::EOVERFLOW)?;
+                    cur_off = cur_off
+                        .checked_add(n as u64)
+                        .ok_or(SyscallError::EOVERFLOW)?;
+                    if n < chunk {
+                        short_read = true;
+                        break;
+                    }
+                    if total_read >= 65536 {
+                        crate::scheduler_hook::cond_resched();
+                    }
+                }
+                Err(e) => {
+                    if total_read > 0 {
+                        return Ok(total_read);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        if short_read {
+            break;
+        }
+    }
+    Ok(total_read)
+}
+
 fn sys_preadv_common(
     fd: i32,
     iov: *const Iovec,
@@ -890,104 +1000,140 @@ fn sys_preadv_common(
         return Ok(0);
     }
 
-    // Fast path: <= 4 KiB single stack buffer (zero heap alloc, single inode read).
     if total_req <= SMALL_IO_STACK_BUF {
-        validate_iovecs_writable(&iov_array, total_req)?;
-        let mut tmp = IoScratchBuffer::try_zeroed(total_req)?;
-        let bytes_read = match target {
-            PositionedFd::Direct(direct) => direct.pread(offset as u64, tmp.as_mut_slice())?,
-            PositionedFd::Fallback => {
-                let pread_fn = get_vfs_pread_callback().ok_or(SyscallError::ENOSYS)?;
-                pread_fn(fd, tmp.as_mut_slice(), offset as u64)?
-            }
-        };
-        let bytes_read = bytes_read.min(total_req);
-        if bytes_read > 0 {
-            copy_slice_to_iovecs(&iov_array, &tmp.as_slice()[..bytes_read])?;
-        }
-        return Ok(bytes_read);
+        return preadv_small_buffered(fd, &iov_array, total_req, offset as u64, target);
     }
+    preadv_stream_iovecs(fd, &iov_array, total_req, offset as u64, target)
+}
 
-    // Large multi-segment positioned read: stream in <= 32 KiB chunks without mutating fd offset.
-    const PREADV_CHUNK_BYTES: usize = 32 * 1024;
-    let mut cur_off = offset as u64;
-    let mut total_read: usize = 0;
-    for entry in iov_array.iter() {
+#[inline(never)]
+fn pwritev_small_buffered(
+    fd: i32,
+    iovs: &[Iovec],
+    total_req: usize,
+    offset: u64,
+    target: PositionedFd,
+    rwf_flags: u32,
+) -> SyscallResult {
+    for entry in iovs.iter() {
+        if entry.iov_len != 0 {
+            validate_user_ptr(entry.iov_base, entry.iov_len)?;
+        }
+    }
+    let tmp = IoScratchBuffer::try_from_user_iovecs(iovs, total_req)?;
+    let written = match target {
+        PositionedFd::Direct(direct) => direct.pwrite_flags(offset, tmp.as_slice(), rwf_flags)?,
+        PositionedFd::Fallback => {
+            if rwf_flags & (RWF_APPEND | RWF_NOAPPEND) != 0 {
+                return Err(SyscallError::EOPNOTSUPP);
+            }
+            let pwrite_fn = get_vfs_pwrite_callback().ok_or(SyscallError::ENOSYS)?;
+            let n = pwrite_fn(fd, tmp.as_slice(), offset)?;
+            if rwf_flags & (RWF_DSYNC | RWF_SYNC) != 0 {
+                if let Ok(cb) = durability_callbacks() {
+                    let _ = (cb.fsync)(fd);
+                }
+            }
+            n
+        }
+    };
+    Ok(written.min(total_req))
+}
+
+#[inline(never)]
+fn pwritev_stream_iovecs(
+    fd: i32,
+    iovs: &[Iovec],
+    total_req: usize,
+    offset: u64,
+    target: PositionedFd,
+    rwf_flags: u32,
+) -> SyscallResult {
+    // Large multi-segment positioned write: allocate ONE reusable admitted chunk
+    // buffer and stream via `UserIovIter` without mutating fd offset.
+    const PWRITEV_CHUNK_BYTES: usize = 32 * 1024;
+    let buf_cap = total_req.min(PWRITEV_CHUNK_BYTES);
+    let mut chunk_buf = try_admitted_zeroed_io_buffer(buf_cap)?;
+    let mut cur_off = offset;
+    let mut total_written: usize = 0;
+
+    for entry in iovs.iter() {
         if entry.iov_len == 0 {
             continue;
         }
         if entry.iov_len > MAX_RW_SIZE {
-            if total_read > 0 {
-                return Ok(total_read);
+            if total_written > 0 {
+                return Ok(total_written);
             }
             return Err(SyscallError::E2BIG);
         }
-        if let Err(e) = validate_user_ptr_mut(entry.iov_base as *mut u8, entry.iov_len) {
-            if total_read > 0 {
-                return Ok(total_read);
+        if let Err(e) = validate_user_ptr(entry.iov_base, entry.iov_len) {
+            if total_written > 0 {
+                return Ok(total_written);
             }
             return Err(e);
         }
-        let mut seg_done = 0usize;
-        let mut short_read = false;
-        while seg_done < entry.iov_len {
-            let chunk = (entry.iov_len - seg_done).min(PREADV_CHUNK_BYTES);
-            let mut tmp = match IoScratchBuffer::try_zeroed(chunk) {
-                Ok(t) => t,
+        let mut iter = UserIovIter::new(core::slice::from_ref(entry))?;
+        let mut short_write = false;
+        while !iter.is_empty() {
+            let chunk = iter.remaining().min(buf_cap);
+            let copied = match iter.copy_from_iter(&mut chunk_buf.as_mut_slice()[..chunk]) {
+                Ok(n) => n,
                 Err(e) => {
-                    if total_read > 0 {
-                        return Ok(total_read);
+                    if total_written > 0 {
+                        return Ok(total_written);
                     }
                     return Err(e);
                 }
             };
             let res = match &target {
-                PositionedFd::Direct(direct) => direct.pread(cur_off, tmp.as_mut_slice()),
-                PositionedFd::Fallback => match get_vfs_pread_callback() {
-                    Some(pread_fn) => pread_fn(fd, tmp.as_mut_slice(), cur_off),
-                    None => Err(SyscallError::ENOSYS),
-                },
+                PositionedFd::Direct(direct) => {
+                    direct.pwrite_flags(cur_off, &chunk_buf.as_slice()[..copied], rwf_flags)
+                }
+                PositionedFd::Fallback => {
+                    if rwf_flags & (RWF_APPEND | RWF_NOAPPEND) != 0 {
+                        Err(SyscallError::EOPNOTSUPP)
+                    } else {
+                        match get_vfs_pwrite_callback() {
+                            Some(pwrite_fn) => {
+                                pwrite_fn(fd, &chunk_buf.as_slice()[..copied], cur_off)
+                            }
+                            None => Err(SyscallError::ENOSYS),
+                        }
+                    }
+                }
             };
             match res {
-                Ok(0) => {
-                    short_read = true;
-                    break;
-                }
-                Ok(n) => {
-                    let n = n.min(chunk);
-                    let dst = unsafe { (entry.iov_base as *mut u8).add(seg_done) };
-                    if let Err(e) = copy_to_user(dst, &tmp.as_slice()[..n]) {
-                        if total_read > 0 {
-                            return Ok(total_read);
-                        }
-                        return Err(e);
-                    }
-                    total_read = total_read.checked_add(n).ok_or(SyscallError::EOVERFLOW)?;
-                    cur_off = cur_off
-                        .checked_add(n as u64)
+                Ok(w) => {
+                    let w = w.min(copied);
+                    total_written = total_written
+                        .checked_add(w)
                         .ok_or(SyscallError::EOVERFLOW)?;
-                    seg_done += n;
-                    if n < chunk {
-                        short_read = true;
+                    cur_off = cur_off
+                        .checked_add(w as u64)
+                        .ok_or(SyscallError::EOVERFLOW)?;
+                    if w < copied {
+                        iter.revert(copied - w);
+                        short_write = true;
                         break;
                     }
-                    if total_read >= 65536 {
+                    if total_written >= 65536 {
                         crate::scheduler_hook::cond_resched();
                     }
                 }
                 Err(e) => {
-                    if total_read > 0 {
-                        return Ok(total_read);
+                    if total_written > 0 {
+                        return Ok(total_written);
                     }
                     return Err(e);
                 }
             }
         }
-        if short_read {
+        if short_write {
             break;
         }
     }
-    Ok(total_read)
+    Ok(total_written)
 }
 
 /// Shared implementation for `pwritev(296)` and `pwritev2(328)`.
@@ -1020,123 +1166,10 @@ fn sys_pwritev_common(
         return Ok(0);
     }
 
-    // Fast path: <= 4 KiB single stack buffer (zero heap alloc, single inode write).
-    // Also serves musl's pwrite() wrapper which issues pwritev2(..., RWF_NOAPPEND)
-    // with iovcnt=1, avoiding a 3-syscall ENOSYS -> fcntl -> pwrite64 fallback.
     if total_req <= SMALL_IO_STACK_BUF {
-        for entry in iov_array.iter() {
-            if entry.iov_len != 0 {
-                validate_user_ptr(entry.iov_base, entry.iov_len)?;
-            }
-        }
-        let tmp = IoScratchBuffer::try_from_user_iovecs(&iov_array, total_req)?;
-        let written = match target {
-            PositionedFd::Direct(direct) => {
-                direct.pwrite_flags(offset as u64, tmp.as_slice(), rwf_flags)?
-            }
-            PositionedFd::Fallback => {
-                if rwf_flags & (RWF_APPEND | RWF_NOAPPEND) != 0 {
-                    return Err(SyscallError::EOPNOTSUPP);
-                }
-                let pwrite_fn = get_vfs_pwrite_callback().ok_or(SyscallError::ENOSYS)?;
-                let n = pwrite_fn(fd, tmp.as_slice(), offset as u64)?;
-                if rwf_flags & (RWF_DSYNC | RWF_SYNC) != 0 {
-                    if let Ok(cb) = durability_callbacks() {
-                        let _ = (cb.fsync)(fd);
-                    }
-                }
-                n
-            }
-        };
-        return Ok(written.min(total_req));
+        return pwritev_small_buffered(fd, &iov_array, total_req, offset as u64, target, rwf_flags);
     }
-
-    // Large multi-segment positioned write: stream in <= 32 KiB chunks without mutating fd offset.
-    const PWRITEV_CHUNK_BYTES: usize = 32 * 1024;
-    let mut cur_off = offset as u64;
-    let mut total_written: usize = 0;
-    for entry in iov_array.iter() {
-        if entry.iov_len == 0 {
-            continue;
-        }
-        if entry.iov_len > MAX_RW_SIZE {
-            if total_written > 0 {
-                return Ok(total_written);
-            }
-            return Err(SyscallError::E2BIG);
-        }
-        if let Err(e) = validate_user_ptr(entry.iov_base, entry.iov_len) {
-            if total_written > 0 {
-                return Ok(total_written);
-            }
-            return Err(e);
-        }
-        let mut seg_done = 0usize;
-        let mut short_write = false;
-        while seg_done < entry.iov_len {
-            let chunk = (entry.iov_len - seg_done).min(PWRITEV_CHUNK_BYTES);
-            let src = unsafe { entry.iov_base.add(seg_done) };
-            let mut tmp = match IoScratchBuffer::try_zeroed(chunk) {
-                Ok(t) => t,
-                Err(e) => {
-                    if total_written > 0 {
-                        return Ok(total_written);
-                    }
-                    return Err(e);
-                }
-            };
-            if let Err(e) = copy_from_user(tmp.as_mut_slice(), src) {
-                if total_written > 0 {
-                    return Ok(total_written);
-                }
-                return Err(e);
-            }
-            let res = match &target {
-                PositionedFd::Direct(direct) => {
-                    direct.pwrite_flags(cur_off, tmp.as_slice(), rwf_flags)
-                }
-                PositionedFd::Fallback => {
-                    if rwf_flags & (RWF_APPEND | RWF_NOAPPEND) != 0 {
-                        Err(SyscallError::EOPNOTSUPP)
-                    } else {
-                        match get_vfs_pwrite_callback() {
-                            Some(pwrite_fn) => pwrite_fn(fd, tmp.as_slice(), cur_off),
-                            None => Err(SyscallError::ENOSYS),
-                        }
-                    }
-                }
-            };
-            match res {
-                Ok(w) => {
-                    let w = w.min(chunk);
-                    total_written = total_written
-                        .checked_add(w)
-                        .ok_or(SyscallError::EOVERFLOW)?;
-                    cur_off = cur_off
-                        .checked_add(w as u64)
-                        .ok_or(SyscallError::EOVERFLOW)?;
-                    seg_done += w;
-                    if w < chunk {
-                        short_write = true;
-                        break;
-                    }
-                    if total_written >= 65536 {
-                        crate::scheduler_hook::cond_resched();
-                    }
-                }
-                Err(e) => {
-                    if total_written > 0 {
-                        return Ok(total_written);
-                    }
-                    return Err(e);
-                }
-            }
-        }
-        if short_write {
-            break;
-        }
-    }
-    Ok(total_written)
+    pwritev_stream_iovecs(fd, &iov_array, total_req, offset as u64, target, rwf_flags)
 }
 
 /// sys_preadv(295) - vectored positioned read (does not modify fd offset).
@@ -2007,88 +2040,10 @@ pub(super) fn sys_writev(fd: i32, iov: *const Iovec, iovcnt: usize) -> SyscallRe
     match fd_kind {
         RwFdLookup::Console(console) => return sys_writev_console(console, &iov_array),
         RwFdLookup::Direct(direct) => {
-            // Fast path: gather <= 4 KiB multi-segment writes into ONE stack
-            // scratch buffer and ONE `direct.write()` call (zero heap alloc,
-            // single inode/metadata update).
             if total_req <= SMALL_IO_STACK_BUF {
-                for entry in iov_array.iter() {
-                    if entry.iov_len != 0 {
-                        validate_user_ptr(entry.iov_base, entry.iov_len)?;
-                    }
-                }
-                let tmp = IoScratchBuffer::try_from_user_iovecs(&iov_array, total_req)?;
-                let written = direct.write(tmp.as_slice())?;
-                return Ok(written.min(total_req));
+                return writev_direct_small(&direct, &iov_array, total_req);
             }
-
-            // Large multi-segment direct write: reuse the already-resolved
-            // `direct` handle across segments without re-locking `Process`.
-            const WRITEV_CHUNK_BYTES: usize = 32 * 1024;
-            let mut total_written: usize = 0;
-            for entry in iov_array.iter() {
-                if entry.iov_len == 0 {
-                    continue;
-                }
-                if entry.iov_len > MAX_RW_SIZE {
-                    if total_written > 0 {
-                        return Ok(total_written);
-                    }
-                    return Err(SyscallError::E2BIG);
-                }
-                if let Err(e) = validate_user_ptr(entry.iov_base, entry.iov_len) {
-                    if total_written > 0 {
-                        return Ok(total_written);
-                    }
-                    return Err(e);
-                }
-                let mut seg_done = 0usize;
-                let mut short_write = false;
-                while seg_done < entry.iov_len {
-                    let chunk = (entry.iov_len - seg_done).min(WRITEV_CHUNK_BYTES);
-                    let ptr = unsafe { entry.iov_base.add(seg_done) };
-                    let mut tmp = match IoScratchBuffer::try_zeroed(chunk) {
-                        Ok(t) => t,
-                        Err(e) => {
-                            if total_written > 0 {
-                                return Ok(total_written);
-                            }
-                            return Err(e);
-                        }
-                    };
-                    if let Err(e) = copy_from_user(tmp.as_mut_slice(), ptr) {
-                        if total_written > 0 {
-                            return Ok(total_written);
-                        }
-                        return Err(e);
-                    }
-                    match direct.write(tmp.as_slice()) {
-                        Ok(w) => {
-                            let w = w.min(chunk);
-                            total_written = total_written
-                                .checked_add(w)
-                                .ok_or(SyscallError::EOVERFLOW)?;
-                            seg_done += w;
-                            if w < chunk {
-                                short_write = true;
-                                break;
-                            }
-                            if total_written >= 65536 {
-                                crate::scheduler_hook::cond_resched();
-                            }
-                        }
-                        Err(e) => {
-                            if total_written > 0 {
-                                return Ok(total_written);
-                            }
-                            return Err(e);
-                        }
-                    }
-                }
-                if short_write {
-                    break;
-                }
-            }
-            return Ok(total_written);
+            return writev_direct_stream(&direct, &iov_array, total_req);
         }
         RwFdLookup::Socket(ResolvedSocketFd::Unix {
             cap_id,
@@ -2299,9 +2254,175 @@ pub(super) fn write_console_lossy(session: &mut drivers::vga_buffer::ConsoleWrit
     }
 }
 
+#[inline(never)]
+fn writev_direct_small(
+    direct: &crate::poll::OwnedDirectRw,
+    iovs: &[Iovec],
+    total_req: usize,
+) -> SyscallResult {
+    for entry in iovs.iter() {
+        if entry.iov_len != 0 {
+            validate_user_ptr(entry.iov_base, entry.iov_len)?;
+        }
+    }
+    let tmp = IoScratchBuffer::try_from_user_iovecs(iovs, total_req)?;
+    let written = direct.write(tmp.as_slice())?;
+    Ok(written.min(total_req))
+}
+
+#[inline(never)]
+fn writev_direct_stream(
+    direct: &crate::poll::OwnedDirectRw,
+    iovs: &[Iovec],
+    total_req: usize,
+) -> SyscallResult {
+    // Large multi-segment direct write: allocate ONE reusable admitted chunk
+    // buffer and stream via `UserIovIter` without re-locking `Process`.
+    const WRITEV_CHUNK_BYTES: usize = 32 * 1024;
+    let buf_cap = total_req.min(WRITEV_CHUNK_BYTES);
+    let mut chunk_buf = try_admitted_zeroed_io_buffer(buf_cap)?;
+    let mut total_written: usize = 0;
+
+    for entry in iovs.iter() {
+        if entry.iov_len == 0 {
+            continue;
+        }
+        if entry.iov_len > MAX_RW_SIZE {
+            if total_written > 0 {
+                return Ok(total_written);
+            }
+            return Err(SyscallError::E2BIG);
+        }
+        if let Err(e) = validate_user_ptr(entry.iov_base, entry.iov_len) {
+            if total_written > 0 {
+                return Ok(total_written);
+            }
+            return Err(e);
+        }
+        let mut iter = UserIovIter::new(core::slice::from_ref(entry))?;
+        let mut short_write = false;
+        while !iter.is_empty() {
+            let chunk = iter.remaining().min(buf_cap);
+            let copied = match iter.copy_from_iter(&mut chunk_buf.as_mut_slice()[..chunk]) {
+                Ok(n) => n,
+                Err(e) => {
+                    if total_written > 0 {
+                        return Ok(total_written);
+                    }
+                    return Err(e);
+                }
+            };
+            match direct.write(&chunk_buf.as_slice()[..copied]) {
+                Ok(w) => {
+                    let w = w.min(copied);
+                    total_written = total_written
+                        .checked_add(w)
+                        .ok_or(SyscallError::EOVERFLOW)?;
+                    if w < copied {
+                        iter.revert(copied - w);
+                        short_write = true;
+                        break;
+                    }
+                    if total_written >= 65536 {
+                        crate::scheduler_hook::cond_resched();
+                    }
+                }
+                Err(e) => {
+                    if total_written > 0 {
+                        return Ok(total_written);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        if short_write {
+            break;
+        }
+    }
+    Ok(total_written)
+}
+
+/// Stream a single `Iovec` to the console via `UserIovIter` in 512 B uninitialized
+/// chunks (zero heap allocation, preserves UTF-8 sequences split across chunks).
+#[inline(never)]
+fn stream_iovec_to_console(
+    session: &mut drivers::vga_buffer::ConsoleWrite,
+    console_readable: bool,
+    entry: &Iovec,
+) -> Result<usize, SyscallError> {
+    if entry.iov_len > MAX_RW_SIZE {
+        return Err(SyscallError::E2BIG);
+    }
+    validate_user_ptr(entry.iov_base, entry.iov_len)?;
+
+    const CONSOLE_CHUNK_BYTES: usize = 512;
+    let mut chunk_buf = [core::mem::MaybeUninit::<u8>::uninit(); CONSOLE_CHUNK_BYTES];
+    let mut utf8_carry = [0u8; 4];
+    let mut carry_len = 0usize;
+    let mut iter = UserIovIter::new(core::slice::from_ref(entry))?;
+    let mut seg_written = 0usize;
+
+    while !iter.is_empty() {
+        for (i, &b) in utf8_carry[..carry_len].iter().enumerate() {
+            chunk_buf[i].write(b);
+        }
+        let copied_len = match iter.copy_from_iter_uninit(&mut chunk_buf[carry_len..]) {
+            Ok(slice) => slice.len(),
+            Err(_) if seg_written > 0 => break,
+            Err(err) => return Err(err),
+        };
+        if console_readable {
+            return Err(SyscallError::EBADF);
+        }
+        #[cfg(feature = "kcov")]
+        if seg_written == 0 {
+            coverage::trace_pc(1011); // sys_write stdout/stderr path
+        }
+        let active_len = carry_len + copied_len;
+        // SAFETY: `chunk_buf[..carry_len]` was written above and `chunk_buf[carry_len..active_len]`
+        // was initialized by `copy_from_iter_uninit`.
+        // lint-repr-c-copy: allow (initialized u8 byte slice, zero padding)
+        let active =
+            unsafe { core::slice::from_raw_parts(chunk_buf.as_ptr().cast::<u8>(), active_len) };
+
+        // Hold back an incomplete trailing UTF-8 sequence across chunks (<= 3 bytes)
+        // when more bytes remain in this iovec.
+        let mut flush_len = active_len;
+        carry_len = 0;
+        if !iter.is_empty() {
+            let tail_start = active_len.saturating_sub(3);
+            let mut probe = tail_start;
+            while probe < active_len {
+                match core::str::from_utf8(&active[probe..]) {
+                    Ok(_) => break,
+                    Err(err) if err.error_len().is_none() && err.valid_up_to() == 0 => {
+                        let rem = active_len - probe;
+                        utf8_carry[..rem].copy_from_slice(&active[probe..]);
+                        carry_len = rem;
+                        flush_len = probe;
+                        break;
+                    }
+                    Err(_) => probe += 1,
+                }
+            }
+        }
+        if flush_len > 0 {
+            write_console_lossy(session, &active[..flush_len]);
+        }
+        seg_written = seg_written
+            .checked_add(copied_len)
+            .ok_or(SyscallError::EOVERFLOW)?;
+    }
+
+    if carry_len > 0 {
+        write_console_lossy(session, &utf8_carry[..carry_len]);
+    }
+    Ok(seg_written)
+}
+
 /// `writev` on a console descriptor, as one console write
 /// session. Per iovec this keeps `sys_write`'s console contract (size cap,
-/// pointer validation, admitted copy, then EBADF for a readable console); an
+/// pointer validation, streaming usercopy, then EBADF for a readable console); an
 /// error after some bytes returns the count written so far.
 pub(super) fn sys_writev_console(
     console: crate::process::ConsoleFile,
@@ -2314,31 +2435,15 @@ pub(super) fn sys_writev_console(
         {
             coverage::trace_pc(1010); // sys_write entry
         }
-        let copied = (|| {
-            if entry.iov_len > MAX_RW_SIZE {
-                return Err(SyscallError::E2BIG);
+        match stream_iovec_to_console(&mut session, console.readable, entry) {
+            Ok(seg_written) => {
+                total_written = total_written
+                    .checked_add(seg_written)
+                    .ok_or(SyscallError::EOVERFLOW)?;
             }
-            validate_user_ptr(entry.iov_base, entry.iov_len)?;
-            let mut tmp = IoScratchBuffer::try_zeroed(entry.iov_len)?;
-            copy_from_user(tmp.as_mut_slice(), entry.iov_base)?;
-            if console.readable {
-                return Err(SyscallError::EBADF);
-            }
-            Ok(tmp)
-        })();
-        let tmp = match copied {
-            Ok(tmp) => tmp,
             Err(_) if total_written > 0 => break,
             Err(error) => return Err(error),
-        };
-        #[cfg(feature = "kcov")]
-        {
-            coverage::trace_pc(1011); // sys_write stdout/stderr path
         }
-        write_console_lossy(&mut session, tmp.as_slice());
-        total_written = total_written
-            .checked_add(tmp.len())
-            .ok_or(SyscallError::EOVERFLOW)?;
     }
     drop(session);
     // F11 diagnostic: console output is the stress runner's progress.
@@ -2584,17 +2689,31 @@ pub(super) fn sys_readv(fd: i32, iov: *const Iovec, iovcnt: usize) -> SyscallRes
         } else {
             read_cap
         };
+    readv_buffered(fd, &iov_array, effective_cap, direct_rw)
+}
+
+#[inline(never)]
+fn readv_buffered(
+    fd: i32,
+    iovs: &[Iovec],
+    effective_cap: usize,
+    direct_rw: Option<crate::poll::OwnedDirectRw>,
+) -> SyscallResult {
     let mut tmp = IoScratchBuffer::try_zeroed(effective_cap)?;
     let bytes_read = if let Some(direct) = direct_rw {
         direct.read_with_commit(tmp.as_mut_slice(), &mut |bytes| {
-            copy_slice_to_iovecs(&iov_array, bytes).map(|_| ())
+            let mut iter = UserIovIter::new(iovs)?;
+            iter.copy_to_iter(bytes).map(|_| ())
         })?
     } else {
         let read_fn = get_fd_read_callback().ok_or(SyscallError::EBADF)?;
         read_fn(
             fd,
             tmp.as_mut_slice(),
-            &mut |bytes| copy_slice_to_iovecs(&iov_array, bytes).map(|_| ()),
+            &mut |bytes| {
+                let mut iter = UserIovIter::new(iovs)?;
+                iter.copy_to_iter(bytes).map(|_| ())
+            },
             None,
         )?
     };

@@ -70,7 +70,7 @@ pub type ReschedCallback = fn(force: bool, origin: ReschedOrigin);
 
 /// 全局定时器回调列表（支持多个回调，按注册顺序依次调用）
 const MAX_TIMER_CALLBACKS: usize = 8;
-const MAX_DEFERRED_CALLBACKS: usize = 4;
+const MAX_DEFERRED_CALLBACKS: usize = 8;
 static TIMER_CBS: Mutex<CallbackSlots<MAX_TIMER_CALLBACKS>> = Mutex::new(CallbackSlots::new());
 static SOFT_PROGRESS_CBS: Mutex<CallbackSlots<MAX_DEFERRED_CALLBACKS>> =
     Mutex::new(CallbackSlots::new());

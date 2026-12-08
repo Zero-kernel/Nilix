@@ -4832,8 +4832,532 @@ fn transmit_veth(
 /// Maximum loopback IPv4 payload length (fits in IPv4 `total_len` u16 without fragmentation).
 const LOOPBACK_MAX_L4_PAYLOAD: usize = (u16::MAX as usize) - IPV4_HEADER_MIN_LEN;
 
-/// Maximum iterative loopback reply hops per TX call (bounds stack & prevents infinite ping-pong).
+/// Maximum iterative loopback reply hops per packet chain (prevents infinite ping-pong).
 const MAX_LOOPBACK_CHAIN: usize = 16;
+
+/// Per-CPU `NET_RX_SOFTIRQ` backlog queue depth (mirrors Linux `netdev_max_backlog`
+/// scaled for bounded kernel memory usage).
+pub const NET_RX_BACKLOG_CAPACITY: usize = 64;
+
+/// Maximum loopback packets processed per `NET_RX_SOFTIRQ` activation (mirrors
+/// Linux `NAPI_POLL_WEIGHT` / `netdev_budget` = 64). Excess items are deferred
+/// to kernel `soft_progress` so long bursts never starve scheduling or syscall exit.
+pub const NET_RX_SOFTIRQ_BUDGET: usize = 64;
+
+/// Observable counters for the per-CPU `NET_RX_SOFTIRQ` loopback backlog.
+#[derive(Debug, Default)]
+pub struct NetRxSoftirqStats {
+    /// Total loopback packets enqueued onto a CPU's `softnet_data` backlog.
+    pub enqueued: AtomicU64,
+    /// Total loopback packets drained and delivered by `NET_RX_SOFTIRQ`.
+    pub processed: AtomicU64,
+    /// Loopback packets dropped due to backlog full, OOM, or exceeding `MAX_LOOPBACK_CHAIN`.
+    pub dropped: AtomicU64,
+    /// Times `NET_RX_SOFTIRQ` hit `NET_RX_SOFTIRQ_BUDGET` and deferred remaining work.
+    pub deferred: AtomicU64,
+    /// Loopback enqueues from hard-IRQ or nested softirq context (zero stack recursion).
+    pub nested_enqueues: AtomicU64,
+}
+
+impl NetRxSoftirqStats {
+    const fn new() -> Self {
+        Self {
+            enqueued: AtomicU64::new(0),
+            processed: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            deferred: AtomicU64::new(0),
+            nested_enqueues: AtomicU64::new(0),
+        }
+    }
+}
+
+static NET_RX_SOFTIRQ_STATS: NetRxSoftirqStats = NetRxSoftirqStats::new();
+
+/// Access global `NET_RX_SOFTIRQ` backlog statistics.
+#[inline]
+pub fn net_rx_softirq_stats() -> &'static NetRxSoftirqStats {
+    &NET_RX_SOFTIRQ_STATS
+}
+
+/// Optional kernel callback raised whenever `NET_RX_SOFTIRQ` defers backlog work
+/// (wired during boot to `kernel_core::request_soft_progress_from_irq`).
+static NET_RX_SOFTIRQ_RAISE_HOOK: Once<fn()> = Once::new();
+
+/// Register the kernel soft-progress wakeup hook for `NET_RX_SOFTIRQ`.
+pub fn register_net_rx_softirq_hook(cb: fn()) {
+    NET_RX_SOFTIRQ_RAISE_HOOK.call_once(|| cb);
+}
+
+#[inline]
+fn raise_net_rx_softirq() {
+    if let Some(cb) = NET_RX_SOFTIRQ_RAISE_HOOK.get() {
+        cb();
+    }
+}
+
+/// One queued loopback packet in a CPU's `softnet_data` backlog (`NET_RX_SOFTIRQ`).
+enum LoopbackBacklogItem {
+    /// Hop-0 IPv4 loopback delivery directly from validated L4 payload (avoids
+    /// header serialize + checksum + reparse overhead while preserving exact
+    /// local-IP matching semantics).
+    Ipv4Direct {
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        proto: Ipv4Proto,
+        ttl: u8,
+        net_ns_id: u64,
+        now_ms: u64,
+        hop: u8,
+        payload: WirePacket,
+    },
+    /// Subsequent IPv4 loopback reply packet (`ProcessResult::Reply`).
+    Ipv4Packet {
+        net_ns_id: u64,
+        now_ms: u64,
+        hop: u8,
+        pkt: WirePacket,
+    },
+    /// IPv6 loopback packet (hop 0 and subsequent TCP reply hops).
+    Ipv6Packet {
+        net_ns_id: u64,
+        ingress_ifindex: u32,
+        now_ms: u64,
+        hop: u8,
+        pkt: WirePacket,
+    },
+}
+
+struct SoftnetBacklog {
+    ring: [Option<LoopbackBacklogItem>; NET_RX_BACKLOG_CAPACITY],
+    head: usize,
+    tail: usize,
+    len: usize,
+}
+
+impl SoftnetBacklog {
+    const fn new() -> Self {
+        Self {
+            ring: [const { None }; NET_RX_BACKLOG_CAPACITY],
+            head: 0,
+            tail: 0,
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, item: LoopbackBacklogItem) -> bool {
+        if self.len >= NET_RX_BACKLOG_CAPACITY {
+            return false;
+        }
+        self.ring[self.tail] = Some(item);
+        self.tail = (self.tail + 1) % NET_RX_BACKLOG_CAPACITY;
+        self.len += 1;
+        true
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<LoopbackBacklogItem> {
+        if self.len == 0 {
+            return None;
+        }
+        let item = self.ring[self.head].take();
+        self.head = (self.head + 1) % NET_RX_BACKLOG_CAPACITY;
+        self.len -= 1;
+        item
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+/// Per-CPU softirq receive backlog (mirrors Linux `struct softnet_data`).
+struct SoftnetData {
+    backlog: Mutex<SoftnetBacklog>,
+    pending: AtomicBool,
+    draining: AtomicBool,
+}
+
+impl SoftnetData {
+    const fn new() -> Self {
+        Self {
+            backlog: Mutex::new(SoftnetBacklog::new()),
+            pending: AtomicBool::new(false),
+            draining: AtomicBool::new(false),
+        }
+    }
+}
+
+static SOFTNET_DATA: [SoftnetData; cpu_local::MAX_CPUS] = {
+    const INIT: SoftnetData = SoftnetData::new();
+    [INIT; cpu_local::MAX_CPUS]
+};
+
+/// Exact sum of queued loopback packets across all CPUs' `SOFTNET_DATA` rings.
+/// Gives `drain_net_rx_softirq()` an O(1) lock-free idle check and allows
+/// cross-CPU draining if a task migrates between enqueue and soft-progress drain.
+static GLOBAL_NET_RX_PENDING: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn current_softnet_cpu() -> usize {
+    cpu_local::current_cpu_id() % cpu_local::MAX_CPUS
+}
+
+#[inline]
+fn with_softnet_lock<R>(cpu: usize, f: impl FnOnce(&mut SoftnetBacklog) -> R) -> R {
+    #[cfg(not(test))]
+    {
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let mut guard = SOFTNET_DATA[cpu].backlog.lock();
+            f(&mut guard)
+        })
+    }
+    #[cfg(test)]
+    {
+        let mut guard = SOFTNET_DATA[cpu].backlog.lock();
+        f(&mut guard)
+    }
+}
+
+/// Enqueue one loopback packet onto CPU `cpu`'s `NET_RX_SOFTIRQ` backlog
+/// (mirrors Linux `enqueue_to_backlog`).
+fn enqueue_loopback_item(cpu: usize, item: LoopbackBacklogItem) -> bool {
+    let pushed = with_softnet_lock(cpu, |backlog| {
+        if backlog.push(item) {
+            GLOBAL_NET_RX_PENDING.fetch_add(1, Ordering::AcqRel);
+            SOFTNET_DATA[cpu].pending.store(true, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    });
+    if pushed {
+        NET_RX_SOFTIRQ_STATS
+            .enqueued
+            .fetch_add(1, Ordering::Relaxed);
+    } else {
+        NET_RX_SOFTIRQ_STATS.dropped.fetch_add(1, Ordering::Relaxed);
+    }
+    pushed
+}
+
+fn pop_loopback_item(cpu: usize) -> Option<LoopbackBacklogItem> {
+    with_softnet_lock(cpu, |backlog| {
+        let item = backlog.pop();
+        if item.is_some() {
+            GLOBAL_NET_RX_PENDING.fetch_sub(1, Ordering::AcqRel);
+        }
+        if backlog.is_empty() {
+            SOFTNET_DATA[cpu].pending.store(false, Ordering::Release);
+        }
+        item
+    })
+}
+
+/// Process a single IPv4 loopback backlog item and enqueue any generated reply
+/// back onto CPU `cpu`'s `NET_RX_SOFTIRQ` backlog (zero recursion).
+#[inline(never)]
+fn process_softirq_ipv4_result(
+    result: ProcessResult,
+    net_ns_id: u64,
+    now_ms: u64,
+    next_hop: u8,
+    cpu: usize,
+    stats: &NetStats,
+) {
+    let ProcessResult::Reply(mut reply) = result else {
+        return;
+    };
+    if usize::from(next_hop) >= MAX_LOOPBACK_CHAIN {
+        NET_RX_SOFTIRQ_STATS.dropped.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let egress_class = reply.egress_class;
+    if !matches!(
+        egress_firewall_allows_prepared(&reply, net_ns_id, now_ms, egress_class, true),
+        EgressFirewallDecision::Allow
+    ) {
+        return;
+    }
+    reply.authorize(net_ns_id, now_ms);
+    let Some(ip_slice) = reply.as_slice().get(ETH_HEADER_SIZE..) else {
+        return;
+    };
+    let Ok(next_ip_pkt) = WirePacket::try_copy_from_slice(ip_slice) else {
+        NET_RX_SOFTIRQ_STATS.dropped.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    if complete_prepared_reply_transaction(reply, now_ms, net_ns_id, stats, true, || Ok(())).is_ok()
+    {
+        let _ = enqueue_loopback_item(
+            cpu,
+            LoopbackBacklogItem::Ipv4Packet {
+                net_ns_id,
+                now_ms,
+                hop: next_hop,
+                pkt: next_ip_pkt,
+            },
+        );
+    }
+}
+
+/// Process a single dequeued loopback packet in flat `NET_RX_SOFTIRQ` context.
+#[inline(never)]
+fn process_softirq_item(item: LoopbackBacklogItem, cpu: usize, stats: &NetStats) {
+    match item {
+        LoopbackBacklogItem::Ipv4Direct {
+            src_ip,
+            dst_ip,
+            proto,
+            ttl,
+            net_ns_id,
+            now_ms,
+            hop,
+            payload,
+        } => {
+            if crate::packet_sock::has_active_capture_sockets() {
+                let ip_hdr = build_ipv4_header(src_ip, dst_ip, proto, payload.len() as u16, ttl);
+                if let Ok(ip_pkt) = WirePacket::try_from_slices(&[&ip_hdr, payload.as_slice()]) {
+                    crate::packet_sock::tap_packet_ipv4(
+                        net_ns_id,
+                        crate::route::IFINDEX_LO,
+                        crate::packet_sock::ARPHRD_LOOPBACK,
+                        crate::packet_sock::PACKET_HOST,
+                        EthAddr::ZERO,
+                        EthAddr::ZERO,
+                        ip_pkt.as_slice(),
+                    );
+                }
+            }
+            stats.inc_rx_packets();
+            let result = process_ipv4_loopback_direct(
+                src_ip,
+                dst_ip,
+                proto,
+                ttl,
+                payload.as_slice(),
+                stats,
+                NamespaceId::new(net_ns_id),
+                now_ms,
+            );
+            process_softirq_ipv4_result(
+                result,
+                net_ns_id,
+                now_ms,
+                hop.saturating_add(1),
+                cpu,
+                stats,
+            );
+        }
+        LoopbackBacklogItem::Ipv4Packet {
+            net_ns_id,
+            now_ms,
+            hop,
+            pkt,
+        } => {
+            crate::packet_sock::tap_packet_ipv4(
+                net_ns_id,
+                crate::route::IFINDEX_LO,
+                crate::packet_sock::ARPHRD_LOOPBACK,
+                crate::packet_sock::PACKET_HOST,
+                EthAddr::ZERO,
+                EthAddr::ZERO,
+                pkt.as_slice(),
+            );
+            stats.inc_rx_packets();
+            let result = process_ipv4_loopback(&pkt, stats, NamespaceId::new(net_ns_id), now_ms);
+            process_softirq_ipv4_result(
+                result,
+                net_ns_id,
+                now_ms,
+                hop.saturating_add(1),
+                cpu,
+                stats,
+            );
+        }
+        LoopbackBacklogItem::Ipv6Packet {
+            net_ns_id,
+            ingress_ifindex,
+            now_ms,
+            hop,
+            pkt,
+        } => {
+            stats.inc_rx_packets();
+            stats.inc_ipv6_rx();
+            let Ok((hdr, payload)) = parse_ipv6(&pkt) else {
+                stats.inc_rx_errors();
+                return;
+            };
+            match hdr.next_header {
+                IPV6_NEXT_UDP => {
+                    let Ok(udp_hdr) = parse_udp_header(payload) else {
+                        stats.inc_rx_errors();
+                        return;
+                    };
+                    if udp_hdr.length as usize != payload.len()
+                        || payload.len() < UDP_HEADER_LEN
+                        || !verify_udp_checksum_v6(hdr.src, hdr.dst, payload)
+                    {
+                        stats.inc_rx_errors();
+                        return;
+                    }
+                    let _ = socket_table().deliver_udp_v6(
+                        NamespaceId::new(net_ns_id),
+                        ingress_ifindex,
+                        hdr.src,
+                        udp_hdr.src_port,
+                        hdr.dst,
+                        udp_hdr.dst_port,
+                        &payload[UDP_HEADER_LEN..],
+                        now_ms,
+                    );
+                }
+                IPV6_NEXT_TCP => {
+                    let Ok(tcp_hdr) = parse_tcp_header(payload) else {
+                        stats.inc_rx_errors();
+                        return;
+                    };
+                    if tcp_hdr.header_len() > payload.len()
+                        || !verify_tcp_checksum_v6(hdr.src, hdr.dst, payload)
+                    {
+                        stats.inc_rx_errors();
+                        return;
+                    }
+                    let tcp_data = &payload[tcp_hdr.header_len()..];
+                    if let Some((r_src, r_dst, r_tcp)) = socket_table().handle_tcp_v6_segment(
+                        NamespaceId::new(net_ns_id),
+                        hdr.src,
+                        hdr.dst,
+                        &tcp_hdr,
+                        tcp_data,
+                    ) {
+                        let next_hop = hop.saturating_add(1);
+                        if usize::from(next_hop) >= MAX_LOOPBACK_CHAIN {
+                            NET_RX_SOFTIRQ_STATS.dropped.fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
+                        if r_tcp.len() <= u16::MAX as usize {
+                            let reply_hdr = build_ipv6_header(
+                                r_src,
+                                r_dst,
+                                IPV6_NEXT_TCP,
+                                r_tcp.len() as u16,
+                                64,
+                                0,
+                                0,
+                            );
+                            if let Ok(next_pkt) = WirePacket::try_from_slices(&[&reply_hdr, &r_tcp])
+                            {
+                                let _ = enqueue_loopback_item(
+                                    cpu,
+                                    LoopbackBacklogItem::Ipv6Packet {
+                                        net_ns_id,
+                                        ingress_ifindex,
+                                        now_ms,
+                                        hop: next_hop,
+                                        pkt: next_pkt,
+                                    },
+                                );
+                            } else {
+                                NET_RX_SOFTIRQ_STATS.dropped.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Drain up to `budget` queued loopback packets from `SOFTNET_DATA[cpu]`
+/// (mirrors Linux `net_rx_action` -> `process_backlog`). Non-reentrant per CPU.
+#[inline(never)]
+fn drain_softnet_cpu(cpu: usize, budget: usize) -> usize {
+    if budget == 0 || !SOFTNET_DATA[cpu].pending.load(Ordering::Acquire) {
+        return 0;
+    }
+    if SOFTNET_DATA[cpu]
+        .draining
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return 0;
+    }
+    struct DrainGuard<'a>(&'a AtomicBool);
+    impl Drop for DrainGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let _guard = DrainGuard(&SOFTNET_DATA[cpu].draining);
+
+    let stats = rx_ingress_net_stats();
+    let mut processed = 0usize;
+    while processed < budget {
+        let Some(item) = pop_loopback_item(cpu) else {
+            break;
+        };
+        process_softirq_item(item, cpu, stats);
+        processed += 1;
+    }
+    if processed > 0 {
+        NET_RX_SOFTIRQ_STATS
+            .processed
+            .fetch_add(processed as u64, Ordering::Relaxed);
+    }
+    if SOFTNET_DATA[cpu].pending.load(Ordering::Acquire) {
+        NET_RX_SOFTIRQ_STATS
+            .deferred
+            .fetch_add(1, Ordering::Relaxed);
+        raise_net_rx_softirq();
+    }
+    processed
+}
+
+/// Trigger `NET_RX_SOFTIRQ` processing at the outermost TX exit boundary
+/// (mirrors Linux `local_bh_enable() -> __do_softirq()`). Nested or hard-IRQ
+/// callers return immediately without recursing, deferring delivery to the
+/// enclosing softirq drain or kernel `soft_progress` loop.
+#[inline(never)]
+fn kick_net_rx_softirq(cpu: usize) {
+    if cpu_local::current_cpu().in_irq() || SOFTNET_DATA[cpu].draining.load(Ordering::Acquire) {
+        NET_RX_SOFTIRQ_STATS
+            .nested_enqueues
+            .fetch_add(1, Ordering::Relaxed);
+        raise_net_rx_softirq();
+        return;
+    }
+    let _ = drain_softnet_cpu(cpu, NET_RX_SOFTIRQ_BUDGET);
+}
+
+/// Process-context `NET_RX_SOFTIRQ` deferred drain registered with
+/// `kernel_core::register_soft_progress_callback`. Drains the local CPU's
+/// backlog first and falls back to any other CPU with pending packets so
+/// cross-CPU task migration can never strand queued loopback traffic.
+pub fn drain_net_rx_softirq() {
+    if GLOBAL_NET_RX_PENDING.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let cur = current_softnet_cpu();
+    let mut remaining = NET_RX_SOFTIRQ_BUDGET;
+    remaining = remaining.saturating_sub(drain_softnet_cpu(cur, remaining));
+    if remaining == 0 || GLOBAL_NET_RX_PENDING.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    for cpu in 0..cpu_local::MAX_CPUS {
+        if cpu == cur {
+            continue;
+        }
+        if GLOBAL_NET_RX_PENDING.load(Ordering::Acquire) == 0 || remaining == 0 {
+            break;
+        }
+        if SOFTNET_DATA[cpu].pending.load(Ordering::Acquire) {
+            remaining = remaining.saturating_sub(drain_softnet_cpu(cpu, remaining));
+        }
+    }
+}
 
 /// Verify that `net_ns_id` is a live namespace with loopback (`lo`) enabled.
 ///
@@ -4874,6 +5398,8 @@ pub fn deliver_loopback_v6_chain(
 
 /// Deliver an IPv6 packet locally inside `net_ns_id` scoped to `ingress_ifindex`
 /// (used for `lo` unicast/multicast and `IPV6_MULTICAST_LOOP` local copies on non-`lo` links).
+/// Enqueues onto the current CPU's `NET_RX_SOFTIRQ` backlog (`SOFTNET_DATA`) and
+/// kicks softirq drain at the outermost TX boundary (zero TX->RX recursion).
 #[allow(clippy::too_many_arguments)]
 pub fn deliver_loopback_v6_chain_on_if(
     net_ns_id: u64,
@@ -4903,94 +5429,19 @@ pub fn deliver_loopback_v6_chain_on_if(
     let initial_pkt =
         WirePacket::try_from_slices(&[&ip6_hdr, l4_payload]).map_err(|_| TxError::NoMemory)?;
 
-    let stats = rx_ingress_net_stats();
     let now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(0);
-
-    let mut ring: [Option<WirePacket>; MAX_LOOPBACK_CHAIN] = [const { None }; MAX_LOOPBACK_CHAIN];
-    ring[0] = Some(initial_pkt);
-    let mut head = 0usize;
-    let mut tail = 1usize;
-    let mut steps = 0usize;
-
-    while head != tail && steps < MAX_LOOPBACK_CHAIN {
-        let Some(pkt) = ring[head].take() else {
-            break;
-        };
-        head = (head + 1) % MAX_LOOPBACK_CHAIN;
-        steps += 1;
-
-        stats.inc_rx_packets();
-        stats.inc_ipv6_rx();
-        let Ok((hdr, payload)) = parse_ipv6(&pkt) else {
-            stats.inc_rx_errors();
-            continue;
-        };
-
-        match hdr.next_header {
-            IPV6_NEXT_UDP => {
-                let Ok(udp_hdr) = parse_udp_header(payload) else {
-                    stats.inc_rx_errors();
-                    continue;
-                };
-                if udp_hdr.length as usize != payload.len()
-                    || payload.len() < UDP_HEADER_LEN
-                    || !verify_udp_checksum_v6(hdr.src, hdr.dst, payload)
-                {
-                    stats.inc_rx_errors();
-                    continue;
-                }
-                let _ = socket_table().deliver_udp_v6(
-                    NamespaceId::new(net_ns_id),
-                    ingress_ifindex,
-                    hdr.src,
-                    udp_hdr.src_port,
-                    hdr.dst,
-                    udp_hdr.dst_port,
-                    &payload[UDP_HEADER_LEN..],
-                    now_ms,
-                );
-            }
-            IPV6_NEXT_TCP => {
-                let Ok(tcp_hdr) = parse_tcp_header(payload) else {
-                    stats.inc_rx_errors();
-                    continue;
-                };
-                if tcp_hdr.header_len() > payload.len()
-                    || !verify_tcp_checksum_v6(hdr.src, hdr.dst, payload)
-                {
-                    stats.inc_rx_errors();
-                    continue;
-                }
-                let tcp_data = &payload[tcp_hdr.header_len()..];
-                if let Some((r_src, r_dst, r_tcp)) = socket_table().handle_tcp_v6_segment(
-                    NamespaceId::new(net_ns_id),
-                    hdr.src,
-                    hdr.dst,
-                    &tcp_hdr,
-                    tcp_data,
-                ) {
-                    if r_tcp.len() <= u16::MAX as usize {
-                        let reply_hdr = build_ipv6_header(
-                            r_src,
-                            r_dst,
-                            IPV6_NEXT_TCP,
-                            r_tcp.len() as u16,
-                            64,
-                            0,
-                            0,
-                        );
-                        if let Ok(next_pkt) = WirePacket::try_from_slices(&[&reply_hdr, &r_tcp]) {
-                            let next_tail = (tail + 1) % MAX_LOOPBACK_CHAIN;
-                            if next_tail != head {
-                                ring[tail] = Some(next_pkt);
-                                tail = next_tail;
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
+    let cpu = current_softnet_cpu();
+    if enqueue_loopback_item(
+        cpu,
+        LoopbackBacklogItem::Ipv6Packet {
+            net_ns_id,
+            ingress_ifindex,
+            now_ms,
+            hop: 0,
+            pkt: initial_pkt,
+        },
+    ) {
+        kick_net_rx_softirq(cpu);
     }
 
     Ok(())
@@ -5089,85 +5540,25 @@ fn deliver_loopback_chain_direct(
     net_ns_id: u64,
     now_ms: u64,
 ) {
-    let stats = rx_ingress_net_stats();
-    let ns = NamespaceId::new(net_ns_id);
-
-    let mut ring: [Option<WirePacket>; MAX_LOOPBACK_CHAIN] = [const { None }; MAX_LOOPBACK_CHAIN];
-    let mut head = 0usize;
-    let mut tail = 0usize;
-    let mut steps = 0usize;
-
-    // Hop 0: deliver directly from caller's `payload` slice (zero heap alloc / zero copy).
-    if crate::packet_sock::has_active_capture_sockets() {
-        let ip_hdr = build_ipv4_header(src_ip, dst_ip, proto, payload.len() as u16, ttl);
-        if let Ok(ip_pkt) = WirePacket::try_from_slices(&[&ip_hdr, payload]) {
-            crate::packet_sock::tap_packet_ipv4(
-                net_ns_id,
-                crate::route::IFINDEX_LO,
-                crate::packet_sock::ARPHRD_LOOPBACK,
-                crate::packet_sock::PACKET_HOST,
-                EthAddr::ZERO,
-                EthAddr::ZERO,
-                ip_pkt.as_slice(),
-            );
-        }
-    }
-    stats.inc_rx_packets();
-    let mut first_result = Some(process_ipv4_loopback_direct(
-        src_ip, dst_ip, proto, ttl, payload, stats, ns, now_ms,
-    ));
-
-    loop {
-        let result = if let Some(res) = first_result.take() {
-            steps += 1;
-            res
-        } else {
-            if head == tail || steps >= MAX_LOOPBACK_CHAIN {
-                break;
-            }
-            let Some(pkt) = ring[head].take() else {
-                break;
-            };
-            head = (head + 1) % MAX_LOOPBACK_CHAIN;
-            steps += 1;
-            crate::packet_sock::tap_packet_ipv4(
-                net_ns_id,
-                crate::route::IFINDEX_LO,
-                crate::packet_sock::ARPHRD_LOOPBACK,
-                crate::packet_sock::PACKET_HOST,
-                EthAddr::ZERO,
-                EthAddr::ZERO,
-                pkt.as_slice(),
-            );
-            stats.inc_rx_packets();
-            process_ipv4_loopback(&pkt, stats, ns, now_ms)
-        };
-
-        if let ProcessResult::Reply(mut reply) = result {
-            let egress_class = reply.egress_class;
-            if !matches!(
-                egress_firewall_allows_prepared(&reply, net_ns_id, now_ms, egress_class, true),
-                EgressFirewallDecision::Allow
-            ) {
-                continue;
-            }
-            reply.authorize(net_ns_id, now_ms);
-            let Some(ip_slice) = reply.as_slice().get(ETH_HEADER_SIZE..) else {
-                continue;
-            };
-            let Ok(next_ip_pkt) = WirePacket::try_copy_from_slice(ip_slice) else {
-                continue;
-            };
-            if complete_prepared_reply_transaction(reply, now_ms, net_ns_id, stats, true, || Ok(()))
-                .is_ok()
-            {
-                let next_tail = (tail + 1) % MAX_LOOPBACK_CHAIN;
-                if next_tail != head {
-                    ring[tail] = Some(next_ip_pkt);
-                    tail = next_tail;
-                }
-            }
-        }
+    let Ok(pkt_payload) = WirePacket::try_copy_from_slice(payload) else {
+        NET_RX_SOFTIRQ_STATS.dropped.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    let cpu = current_softnet_cpu();
+    if enqueue_loopback_item(
+        cpu,
+        LoopbackBacklogItem::Ipv4Direct {
+            src_ip,
+            dst_ip,
+            proto,
+            ttl,
+            net_ns_id,
+            now_ms,
+            hop: 0,
+            payload: pkt_payload,
+        },
+    ) {
+        kick_net_rx_softirq(cpu);
     }
 }
 
@@ -11470,5 +11861,91 @@ mod tests {
                 csum_offset: 16,
             }]
         );
+    }
+
+    #[test]
+    fn net_rx_softirq_backlog_fifo_capacity_and_budget_deferral() {
+        // Use a dedicated high CPU slot to stay isolated from parallel hosted tests on CPU 0.
+        let test_cpu = cpu_local::MAX_CPUS - 1;
+        // Drain any leftover items first.
+        while pop_loopback_item(test_cpu).is_some() {}
+
+        let dropped_before = net_rx_softirq_stats().dropped.load(Ordering::Relaxed);
+        let deferred_before = net_rx_softirq_stats().deferred.load(Ordering::Relaxed);
+
+        // Fill backlog to exact NET_RX_BACKLOG_CAPACITY; verify (capacity + 1)th is dropped.
+        for seq in 0..NET_RX_BACKLOG_CAPACITY {
+            let pkt = WirePacket::try_copy_from_slice(&[seq as u8; 8]).expect("alloc");
+            assert!(enqueue_loopback_item(
+                test_cpu,
+                LoopbackBacklogItem::Ipv4Packet {
+                    net_ns_id: 0,
+                    now_ms: seq as u64,
+                    hop: 0,
+                    pkt,
+                },
+            ));
+        }
+        let overflow_pkt = WirePacket::try_copy_from_slice(&[0xffu8; 8]).expect("alloc");
+        assert!(!enqueue_loopback_item(
+            test_cpu,
+            LoopbackBacklogItem::Ipv4Packet {
+                net_ns_id: 0,
+                now_ms: 999,
+                hop: 0,
+                pkt: overflow_pkt,
+            },
+        ));
+        assert!(net_rx_softirq_stats().dropped.load(Ordering::Relaxed) > dropped_before);
+
+        // Bounded drain of 10 packets leaves the remaining 54 queued and marks deferral.
+        let drained = drain_softnet_cpu(test_cpu, 10);
+        assert_eq!(drained, 10);
+        assert!(SOFTNET_DATA[test_cpu].pending.load(Ordering::Acquire));
+        assert!(net_rx_softirq_stats().deferred.load(Ordering::Relaxed) > deferred_before);
+
+        // Cross-CPU soft-progress drain finishes the remaining backlog cleanly.
+        drain_net_rx_softirq();
+        assert!(!SOFTNET_DATA[test_cpu].pending.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn net_rx_softirq_non_reentrant_guard_defers_nested_kick() {
+        let test_cpu = cpu_local::MAX_CPUS - 2;
+        while pop_loopback_item(test_cpu).is_some() {}
+
+        // Simulate active enclosing NET_RX_SOFTIRQ drain on `test_cpu`.
+        assert!(!SOFTNET_DATA[test_cpu].draining.swap(true, Ordering::AcqRel));
+        let nested_before = net_rx_softirq_stats()
+            .nested_enqueues
+            .load(Ordering::Relaxed);
+
+        let pkt = WirePacket::try_copy_from_slice(&[0x42u8; 8]).expect("alloc");
+        assert!(enqueue_loopback_item(
+            test_cpu,
+            LoopbackBacklogItem::Ipv4Packet {
+                net_ns_id: 0,
+                now_ms: 1,
+                hop: 0,
+                pkt,
+            },
+        ));
+        kick_net_rx_softirq(test_cpu);
+
+        // Nested kick must NOT recurse or consume the queued item.
+        assert!(
+            net_rx_softirq_stats()
+                .nested_enqueues
+                .load(Ordering::Relaxed)
+                > nested_before
+        );
+        assert!(SOFTNET_DATA[test_cpu].pending.load(Ordering::Acquire));
+
+        // Release enclosing drain guard and verify normal drain consumes the item.
+        SOFTNET_DATA[test_cpu]
+            .draining
+            .store(false, Ordering::Release);
+        assert_eq!(drain_softnet_cpu(test_cpu, NET_RX_SOFTIRQ_BUDGET), 1);
+        assert!(!SOFTNET_DATA[test_cpu].pending.load(Ordering::Acquire));
     }
 }

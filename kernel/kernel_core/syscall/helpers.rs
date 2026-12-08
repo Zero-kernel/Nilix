@@ -969,6 +969,208 @@ impl IoScratchBuffer {
     }
 }
 
+/// Linux `struct iov_iter` (`ITER_IOVEC` / `ITER_UBUF`) cursor for streaming
+/// scatter-gather usercopy without allocating full-transfer stack scratch buffers.
+///
+/// Supports O(1) progression (`advance`), rollback (`revert`), and atomic-chunk
+/// streaming (`copy_from_iter*` / `copy_to_iter*`) across arbitrary `Iovec`
+/// slices while transparently skipping zero-length segments.
+#[derive(Clone, Copy)]
+pub(super) struct UserIovIter<'a> {
+    iovs: &'a [Iovec],
+    idx: usize,
+    offset: usize,
+    remaining: usize,
+}
+
+impl<'a> UserIovIter<'a> {
+    /// Build a cursor spanning all entries in `iovs`, failing with `EOVERFLOW`
+    /// if the total length overflows `usize`.
+    pub(super) fn new(iovs: &'a [Iovec]) -> Result<Self, SyscallError> {
+        let mut total = 0usize;
+        for entry in iovs {
+            total = total
+                .checked_add(entry.iov_len)
+                .ok_or(SyscallError::EOVERFLOW)?;
+        }
+        let mut iter = Self {
+            iovs,
+            idx: 0,
+            offset: 0,
+            remaining: total,
+        };
+        iter.skip_empty();
+        Ok(iter)
+    }
+
+    #[inline]
+    pub(super) fn remaining(&self) -> usize {
+        self.remaining
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.remaining == 0
+    }
+
+    #[inline]
+    fn skip_empty(&mut self) {
+        while self.idx < self.iovs.len() && self.offset >= self.iovs[self.idx].iov_len {
+            self.idx += 1;
+            self.offset = 0;
+        }
+    }
+
+    /// Advance the cursor forward by `n` bytes (mirrors Linux `iov_iter_advance`).
+    pub(super) fn advance(&mut self, n: usize) {
+        let mut todo = n.min(self.remaining);
+        self.remaining -= todo;
+        while todo > 0 && self.idx < self.iovs.len() {
+            let seg_left = self.iovs[self.idx].iov_len - self.offset;
+            if todo < seg_left {
+                self.offset += todo;
+                return;
+            }
+            todo -= seg_left;
+            self.idx += 1;
+            self.offset = 0;
+        }
+        self.skip_empty();
+    }
+
+    /// Rewind the cursor backward by `n` bytes (mirrors Linux `iov_iter_revert`),
+    /// clamped to the start of `iovs`.
+    pub(super) fn revert(&mut self, mut n: usize) {
+        while n > 0 {
+            if self.offset > 0 {
+                let back = n.min(self.offset);
+                self.offset -= back;
+                self.remaining += back;
+                n -= back;
+            } else if self.idx > 0 {
+                self.idx -= 1;
+                let seg_len = self.iovs[self.idx].iov_len;
+                let back = n.min(seg_len);
+                self.offset = seg_len - back;
+                self.remaining += back;
+                n -= back;
+            } else {
+                break;
+            }
+        }
+        self.skip_empty();
+    }
+
+    /// Stream up to `dst.len().min(self.remaining)` bytes from user iovecs into
+    /// `dst` using `copy_in`. On error, `self` is left unchanged.
+    pub(super) fn copy_from_iter_with<F>(
+        &mut self,
+        dst: &mut [u8],
+        mut copy_in: F,
+    ) -> Result<usize, SyscallError>
+    where
+        F: FnMut(&mut [u8], *const u8) -> Result<(), SyscallError>,
+    {
+        let target = dst.len().min(self.remaining);
+        if target == 0 {
+            return Ok(0);
+        }
+        let mut cursor = *self;
+        let mut copied = 0usize;
+        while copied < target {
+            cursor.skip_empty();
+            let seg = &cursor.iovs[cursor.idx];
+            let chunk = (seg.iov_len - cursor.offset).min(target - copied);
+            let src_ptr = unsafe { seg.iov_base.add(cursor.offset) };
+            copy_in(&mut dst[copied..copied + chunk], src_ptr)?;
+            copied += chunk;
+            cursor.advance(chunk);
+        }
+        *self = cursor;
+        Ok(copied)
+    }
+
+    /// Stream up to `dst.len().min(self.remaining)` bytes into uninitialized
+    /// scratch storage without pre-zeroing. On error, `self` is left unchanged.
+    pub(super) fn copy_from_iter_uninit_with<'b, F>(
+        &mut self,
+        dst: &'b mut [core::mem::MaybeUninit<u8>],
+        mut copy_in: F,
+    ) -> Result<&'b [u8], SyscallError>
+    where
+        F: FnMut(&mut [core::mem::MaybeUninit<u8>], *const u8) -> Result<(), SyscallError>,
+    {
+        let target = dst.len().min(self.remaining);
+        if target == 0 {
+            return Ok(&[]);
+        }
+        let mut cursor = *self;
+        let mut copied = 0usize;
+        while copied < target {
+            cursor.skip_empty();
+            let seg = &cursor.iovs[cursor.idx];
+            let chunk = (seg.iov_len - cursor.offset).min(target - copied);
+            let src_ptr = unsafe { seg.iov_base.add(cursor.offset) };
+            copy_in(&mut dst[copied..copied + chunk], src_ptr)?;
+            copied += chunk;
+            cursor.advance(chunk);
+        }
+        *self = cursor;
+        // SAFETY: every byte in `dst[..copied]` was initialized by `copy_in`.
+        // lint-repr-c-copy: allow (initialized u8 byte slice, zero padding)
+        Ok(unsafe { core::slice::from_raw_parts(dst.as_ptr().cast::<u8>(), copied) })
+    }
+
+    /// Stream up to `src.len().min(self.remaining)` bytes from `src` into user
+    /// iovecs using `copy_out`. On error, `self` is left unchanged.
+    pub(super) fn copy_to_iter_with<F>(
+        &mut self,
+        src: &[u8],
+        mut copy_out: F,
+    ) -> Result<usize, SyscallError>
+    where
+        F: FnMut(*mut u8, &[u8]) -> Result<(), SyscallError>,
+    {
+        let target = src.len().min(self.remaining);
+        if target == 0 {
+            return Ok(0);
+        }
+        let mut cursor = *self;
+        let mut copied = 0usize;
+        while copied < target {
+            cursor.skip_empty();
+            let seg = &cursor.iovs[cursor.idx];
+            let chunk = (seg.iov_len - cursor.offset).min(target - copied);
+            let dst_ptr = unsafe { (seg.iov_base as *mut u8).add(cursor.offset) };
+            copy_out(dst_ptr, &src[copied..copied + chunk])?;
+            copied += chunk;
+            cursor.advance(chunk);
+        }
+        *self = cursor;
+        Ok(copied)
+    }
+
+    #[inline]
+    pub(super) fn copy_from_iter(&mut self, dst: &mut [u8]) -> Result<usize, SyscallError> {
+        self.copy_from_iter_with(dst, |out, src| copy_from_user(out, src))
+    }
+
+    #[inline]
+    pub(super) fn copy_from_iter_uninit<'b>(
+        &mut self,
+        dst: &'b mut [core::mem::MaybeUninit<u8>],
+    ) -> Result<&'b [u8], SyscallError> {
+        self.copy_from_iter_uninit_with(dst, |out, src| {
+            crate::usercopy::copy_from_user_uninit(out, src).map_err(|_| SyscallError::EFAULT)
+        })
+    }
+
+    #[inline]
+    pub(super) fn copy_to_iter(&mut self, src: &[u8]) -> Result<usize, SyscallError> {
+        self.copy_to_iter_with(src, |dst, bytes| copy_to_user(dst, bytes))
+    }
+}
+
 /// executable regression probe: independently live blocking buffers
 /// accumulate in the authoritative byte ledger and release exactly, including
 /// the deallocation-before-uncharge owner ordering above.
@@ -1047,6 +1249,123 @@ mod io_scratch_buffer_tests {
         );
         drop(large);
         assert_eq!(mm::heap_class_snapshot(mm::HeapClass::BlockingIo), before);
+    }
+
+    #[test]
+    fn user_iov_iter_streams_advances_and_reverts_across_empty_segments() {
+        let mut seg0 = [b'a', b'b', b'c'];
+        let mut seg2 = [b'd', b'e', b'f', b'g'];
+        let iovs = [
+            Iovec {
+                iov_base: seg0.as_ptr(),
+                iov_len: seg0.len(),
+            },
+            Iovec {
+                iov_base: core::ptr::null(),
+                iov_len: 0,
+            },
+            Iovec {
+                iov_base: seg2.as_ptr(),
+                iov_len: seg2.len(),
+            },
+        ];
+
+        let mut iter = UserIovIter::new(&iovs).expect("valid iovecs");
+        assert_eq!(iter.remaining(), 7);
+
+        let mut chunk = [0u8; 5];
+        let n = iter
+            .copy_from_iter_with(&mut chunk, |dst, src| {
+                // SAFETY: `src` points into local test arrays above.
+                // lint-repr-c-copy: allow (hosted test raw u8 byte copy, zero padding)
+                unsafe {
+                    core::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), dst.len());
+                }
+                Ok(())
+            })
+            .expect("stream first 5 bytes");
+        assert_eq!(n, 5);
+        assert_eq!(&chunk, b"abcde");
+        assert_eq!(iter.remaining(), 2);
+
+        // Revert 3 bytes back across the empty middle segment into seg0.
+        iter.revert(3);
+        assert_eq!(iter.remaining(), 5);
+        let mut rest = [0u8; 5];
+        let n2 = iter
+            .copy_from_iter_with(&mut rest, |dst, src| {
+                // lint-repr-c-copy: allow (hosted test raw u8 byte copy, zero padding)
+                unsafe {
+                    core::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), dst.len());
+                }
+                Ok(())
+            })
+            .expect("re-read reverted 5 bytes");
+        assert_eq!(n2, 5);
+        assert_eq!(&rest, b"cdefg");
+        assert!(iter.is_empty());
+
+        // Scatter write back into seg0 + seg2 via copy_to_iter_with.
+        let mut witer = UserIovIter::new(&iovs).expect("valid write iovecs");
+        let written = witer
+            .copy_to_iter_with(b"1234567", |dst, src| {
+                // lint-repr-c-copy: allow (hosted test raw u8 byte copy, zero padding)
+                unsafe {
+                    core::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
+                }
+                Ok(())
+            })
+            .expect("scatter write");
+        assert_eq!(written, 7);
+        assert_eq!(&seg0, b"123");
+        assert_eq!(&seg2, b"4567");
+    }
+
+    #[test]
+    fn user_iov_iter_preserves_cursor_on_copy_error_and_rejects_overflow() {
+        let overflow = [
+            Iovec {
+                iov_base: core::ptr::null(),
+                iov_len: usize::MAX,
+            },
+            Iovec {
+                iov_base: core::ptr::null(),
+                iov_len: 1,
+            },
+        ];
+        assert_eq!(
+            UserIovIter::new(&overflow).err(),
+            Some(SyscallError::EOVERFLOW)
+        );
+
+        let seg = [1u8, 2, 3, 4];
+        let iovs = [
+            Iovec {
+                iov_base: seg.as_ptr(),
+                iov_len: 2,
+            },
+            Iovec {
+                iov_base: unsafe { seg.as_ptr().add(2) },
+                iov_len: 2,
+            },
+        ];
+        let mut iter = UserIovIter::new(&iovs).expect("valid");
+        let mut dst = [0u8; 4];
+        let mut calls = 0usize;
+        let err = iter.copy_from_iter_with(&mut dst, |out, src| {
+            calls += 1;
+            if calls == 2 {
+                return Err(SyscallError::EFAULT);
+            }
+            // lint-repr-c-copy: allow (hosted test raw u8 byte copy, zero padding)
+            unsafe {
+                core::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), out.len());
+            }
+            Ok(())
+        });
+        assert_eq!(err, Err(SyscallError::EFAULT));
+        // Cursor must remain untouched on mid-chunk EFAULT.
+        assert_eq!(iter.remaining(), 4);
     }
 }
 
