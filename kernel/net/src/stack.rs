@@ -4932,6 +4932,8 @@ struct SoftnetBacklog {
     head: usize,
     tail: usize,
     len: usize,
+    /// Slots reserved via `SoftnetSlotReservation` awaiting post-commit publish.
+    reserved: usize,
 }
 
 impl SoftnetBacklog {
@@ -4941,18 +4943,43 @@ impl SoftnetBacklog {
             head: 0,
             tail: 0,
             len: 0,
+            reserved: 0,
         }
     }
 
     #[inline]
     fn push(&mut self, item: LoopbackBacklogItem) -> Result<(), LoopbackBacklogItem> {
-        if self.len >= NET_RX_BACKLOG_CAPACITY {
+        if self.len.saturating_add(self.reserved) >= NET_RX_BACKLOG_CAPACITY {
             return Err(item);
         }
         self.ring[self.tail] = Some(item);
         self.tail = (self.tail + 1) % NET_RX_BACKLOG_CAPACITY;
         self.len += 1;
         Ok(())
+    }
+
+    #[inline]
+    fn reserve_slot(&mut self) -> bool {
+        if self.len.saturating_add(self.reserved) >= NET_RX_BACKLOG_CAPACITY {
+            return false;
+        }
+        self.reserved += 1;
+        true
+    }
+
+    #[inline]
+    fn cancel_slot(&mut self) {
+        debug_assert!(self.reserved > 0);
+        self.reserved = self.reserved.saturating_sub(1);
+    }
+
+    #[inline]
+    fn publish_reserved(&mut self, item: LoopbackBacklogItem) {
+        debug_assert!(self.reserved > 0 && self.len < NET_RX_BACKLOG_CAPACITY);
+        self.reserved = self.reserved.saturating_sub(1);
+        self.ring[self.tail] = Some(item);
+        self.tail = (self.tail + 1) % NET_RX_BACKLOG_CAPACITY;
+        self.len += 1;
     }
 
     #[inline]
@@ -5038,18 +5065,59 @@ fn interrupts_enabled() -> bool {
     }
 }
 
-/// Enqueue one loopback packet onto CPU `cpu`'s `NET_RX_SOFTIRQ` backlog
-/// (mirrors Linux `enqueue_to_backlog`).
+/// Two-phase `SOFTNET_DATA[cpu]` capacity reservation.
 ///
-/// If the ring is full, the rejected `LoopbackBacklogItem` is returned via
-/// `rejected_out` so callers holding outer locks (e.g. conntrack / socket locks)
-/// can drop its heap-backed `WirePacket` *after* releasing all spinlocks and
-/// restoring interrupts.
-fn enqueue_loopback_item_deferred_drop(
+/// Reserving a slot inside a conntrack/socket egress transaction proves
+/// queue capacity (`Err(TxError::QueueFull)` if full) WITHOUT making the
+/// packet visible to remote CPUs before `finalize_egress_reservation()` and
+/// `operation.commit()` complete. Dropping an unpublished reservation
+/// automatically returns the slot to `SoftnetBacklog`.
+struct SoftnetSlotReservation {
     cpu: usize,
-    item: LoopbackBacklogItem,
-    rejected_out: &mut Option<LoopbackBacklogItem>,
-) -> Result<(), TxError> {
+    active: bool,
+}
+
+impl SoftnetSlotReservation {
+    fn publish(mut self, item: LoopbackBacklogItem) {
+        debug_assert!(self.active);
+        self.active = false;
+        with_softnet_lock(self.cpu, |backlog| {
+            backlog.publish_reserved(item);
+            GLOBAL_NET_RX_PENDING.fetch_add(1, Ordering::AcqRel);
+            SOFTNET_DATA[self.cpu].pending.store(true, Ordering::SeqCst);
+        });
+        NET_RX_SOFTIRQ_STATS
+            .enqueued
+            .fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl Drop for SoftnetSlotReservation {
+    fn drop(&mut self) {
+        if self.active {
+            with_softnet_lock(self.cpu, |backlog| {
+                backlog.cancel_slot();
+            });
+        }
+    }
+}
+
+/// Reserve one capacity slot on CPU `cpu`'s `NET_RX_SOFTIRQ` backlog without
+/// publishing a packet yet. Allocation-free and drop-free under the leaf lock.
+fn reserve_softnet_slot(cpu: usize) -> Result<SoftnetSlotReservation, TxError> {
+    let ok = with_softnet_lock(cpu, |backlog| backlog.reserve_slot());
+    if ok {
+        Ok(SoftnetSlotReservation { cpu, active: true })
+    } else {
+        NET_RX_SOFTIRQ_STATS.dropped.fetch_add(1, Ordering::Relaxed);
+        Err(TxError::QueueFull)
+    }
+}
+
+/// Enqueue one loopback packet onto CPU `cpu`'s `NET_RX_SOFTIRQ` backlog
+/// (mirrors Linux `enqueue_to_backlog`). Drops any rejected item strictly
+/// outside `SOFTNET_DATA[cpu].backlog` and with interrupts restored.
+fn enqueue_loopback_item(cpu: usize, item: LoopbackBacklogItem) -> bool {
     let push_res = with_softnet_lock(cpu, |backlog| match backlog.push(item) {
         Ok(()) => {
             GLOBAL_NET_RX_PENDING.fetch_add(1, Ordering::AcqRel);
@@ -5063,24 +5131,14 @@ fn enqueue_loopback_item_deferred_drop(
             NET_RX_SOFTIRQ_STATS
                 .enqueued
                 .fetch_add(1, Ordering::Relaxed);
-            Ok(())
+            true
         }
         Err(rejected) => {
-            *rejected_out = Some(rejected);
+            drop(rejected);
             NET_RX_SOFTIRQ_STATS.dropped.fetch_add(1, Ordering::Relaxed);
-            Err(TxError::QueueFull)
+            false
         }
     }
-}
-
-/// Convenience wrapper for callers holding no outer spinlocks: drops any
-/// rejected `LoopbackBacklogItem` only after `SOFTNET_DATA[cpu].backlog` is
-/// released and interrupts are restored.
-fn enqueue_loopback_item(cpu: usize, item: LoopbackBacklogItem) -> bool {
-    let mut rejected = None;
-    let ok = enqueue_loopback_item_deferred_drop(cpu, item, &mut rejected).is_ok();
-    drop(rejected);
-    ok
 }
 
 fn pop_loopback_item(cpu: usize) -> Option<LoopbackBacklogItem> {
@@ -5129,19 +5187,26 @@ fn process_softirq_ipv4_result(
         NET_RX_SOFTIRQ_STATS.dropped.fetch_add(1, Ordering::Relaxed);
         return;
     };
-    let mut pending_item = Some(LoopbackBacklogItem::Ipv4Packet {
+    let next_item = LoopbackBacklogItem::Ipv4Packet {
         net_ns_id,
         now_ms,
         hop: next_hop,
         pkt: next_ip_pkt,
-    });
-    let mut rejected = None;
-    let _ = complete_prepared_reply_transaction(reply, now_ms, net_ns_id, stats, true, || {
-        let item = pending_item.take().ok_or(TxError::InvalidBuffer)?;
-        enqueue_loopback_item_deferred_drop(cpu, item, &mut rejected)
-    });
-    drop(pending_item);
-    drop(rejected);
+    };
+    let mut slot: Option<SoftnetSlotReservation> = None;
+    if complete_prepared_reply_transaction(reply, now_ms, net_ns_id, stats, true, || {
+        slot = Some(reserve_softnet_slot(cpu)?);
+        Ok(())
+    })
+    .is_ok()
+    {
+        if let Some(reservation) = slot.take() {
+            reservation.publish(next_item);
+        }
+    } else {
+        drop(slot);
+        drop(next_item);
+    }
 }
 
 /// Process a single dequeued loopback packet in flat `NET_RX_SOFTIRQ` context.
@@ -5912,10 +5977,9 @@ fn transmit_loopback(
     let eff_ttl = ttl.max(1);
     let now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(0);
     let cpu = current_softnet_cpu();
-    let mut pending_item = Some(prepare_loopback_direct_item(
-        src_ip, dst_ip, proto, eff_ttl, payload, net_ns_id, now_ms,
-    )?);
-    let mut rejected = None;
+    let pending_item =
+        prepare_loopback_direct_item(src_ip, dst_ip, proto, eff_ttl, payload, net_ns_id, now_ms)?;
+    let mut slot: Option<SoftnetSlotReservation> = None;
 
     #[cfg(feature = "conntrack")]
     {
@@ -5946,8 +6010,8 @@ fn transmit_loopback(
                         payload.len() - header_len,
                         now_ms,
                         || {
-                            let item = pending_item.take().ok_or(TxError::InvalidBuffer)?;
-                            enqueue_loopback_item_deferred_drop(cpu, item, &mut rejected)
+                            slot = Some(reserve_softnet_slot(cpu)?);
+                            Ok(())
                         },
                         || operation.commit(&tcp, now_ms),
                     );
@@ -5964,8 +6028,8 @@ fn transmit_loopback(
                         payload.len() - header_len,
                         now_ms,
                         || {
-                            let item = pending_item.take().ok_or(TxError::InvalidBuffer)?;
-                            enqueue_loopback_item_deferred_drop(cpu, item, &mut rejected)
+                            slot = Some(reserve_softnet_slot(cpu)?);
+                            Ok(())
                         },
                     )
                 }
@@ -5986,25 +6050,28 @@ fn transmit_loopback(
                     payload.len() - UDP_HEADER_LEN,
                     now_ms,
                     || {
-                        let item = pending_item.take().ok_or(TxError::InvalidBuffer)?;
-                        enqueue_loopback_item_deferred_drop(cpu, item, &mut rejected)
+                        slot = Some(reserve_softnet_slot(cpu)?);
+                        Ok(())
                     },
                 )
             }
             _ => {
-                let item = pending_item.take().ok_or(TxError::InvalidBuffer)?;
-                let res = enqueue_loopback_item_deferred_drop(cpu, item, &mut rejected);
-                drop(rejected);
-                res?;
+                let reservation = reserve_softnet_slot(cpu)?;
+                reservation.publish(pending_item);
                 kick_net_rx_softirq(cpu);
                 return Ok(());
             }
         };
 
-        drop(pending_item);
-        drop(rejected);
         match outcome {
             CtEgressResult::Committed(_) => {
+                // Conntrack finalization and TCP owner commit have completed
+                // and all outer locks are dropped; publish visibly now.
+                if let Some(reservation) = slot.take() {
+                    reservation.publish(pending_item);
+                } else if !enqueue_loopback_item(cpu, pending_item) {
+                    return Err(TxError::QueueFull);
+                }
                 kick_net_rx_softirq(cpu);
                 return Ok(());
             }
@@ -6027,23 +6094,18 @@ fn transmit_loopback(
             let mut operation = socket_table()
                 .lock_tcp_reply_operation(binding, &tcp)
                 .ok_or(TxError::InvalidBuffer)?;
-            let item = pending_item.take().ok_or(TxError::InvalidBuffer)?;
-            let enq = enqueue_loopback_item_deferred_drop(cpu, item, &mut rejected);
-            if let Err(err) = enq {
-                drop(operation);
-                drop(rejected);
-                return Err(err);
-            }
+            let reservation = reserve_softnet_slot(cpu)?;
             let committed = operation.commit(&tcp, now_ms);
             drop(operation);
             if !committed {
+                drop(reservation);
+                drop(pending_item);
                 return Err(TxError::InvalidBuffer);
             }
+            reservation.publish(pending_item);
         } else {
-            let item = pending_item.take().ok_or(TxError::InvalidBuffer)?;
-            let enq = enqueue_loopback_item_deferred_drop(cpu, item, &mut rejected);
-            drop(rejected);
-            enq?;
+            let reservation = reserve_softnet_slot(cpu)?;
+            reservation.publish(pending_item);
         }
         kick_net_rx_softirq(cpu);
         Ok(())
@@ -12109,47 +12171,48 @@ mod tests {
     }
 
     #[test]
-    fn net_rx_softirq_deferred_drop_returns_item_and_rearms_after_guard_release() {
+    fn net_rx_softirq_two_phase_slot_reservation_hides_uncommitted_and_rolls_back() {
         let _guard = SOFTNET_TEST_LOCK.lock();
         let test_cpu = cpu_local::MAX_CPUS - 3;
         while pop_loopback_item(test_cpu).is_some() {}
 
-        for seq in 0..NET_RX_BACKLOG_CAPACITY {
+        // Reserve one slot: capacity drops by 1, yet pending remains false until publish.
+        let r0 = reserve_softnet_slot(test_cpu).expect("slot 0");
+        assert!(!SOFTNET_DATA[test_cpu].pending.load(Ordering::SeqCst));
+
+        // Fill the remaining capacity - 1 slots.
+        for seq in 0..(NET_RX_BACKLOG_CAPACITY - 1) {
             let pkt = WirePacket::try_copy_from_slice(&[seq as u8; 8]).expect("alloc");
-            let mut rejected = None;
-            assert_eq!(
-                enqueue_loopback_item_deferred_drop(
-                    test_cpu,
-                    LoopbackBacklogItem::Ipv4Packet {
-                        net_ns_id: 0,
-                        now_ms: seq as u64,
-                        hop: 0,
-                        pkt,
-                    },
-                    &mut rejected,
-                ),
-                Ok(())
-            );
-            assert!(rejected.is_none());
-        }
-        // Overflow must return QueueFull and hand back the rejected item for out-of-lock drop.
-        let extra = WirePacket::try_copy_from_slice(&[0xeeu8; 8]).expect("alloc");
-        let mut rejected = None;
-        assert_eq!(
-            enqueue_loopback_item_deferred_drop(
+            assert!(enqueue_loopback_item(
                 test_cpu,
                 LoopbackBacklogItem::Ipv4Packet {
                     net_ns_id: 0,
-                    now_ms: 999,
+                    now_ms: seq as u64,
                     hop: 0,
-                    pkt: extra,
+                    pkt,
                 },
-                &mut rejected,
-            ),
+            ));
+        }
+        // Ring is now at capacity (len=63 + reserved=1 == 64): another reservation must fail QueueFull.
+        assert!(matches!(
+            reserve_softnet_slot(test_cpu),
             Err(TxError::QueueFull)
-        );
-        assert!(rejected.is_some());
-        drop(rejected);
+        ));
+
+        // Dropping r0 rolls back the reservation, allowing a fresh reservation and publish.
+        drop(r0);
+        let r1 = reserve_softnet_slot(test_cpu).expect("slot after rollback");
+        let last_pkt = WirePacket::try_copy_from_slice(&[0xeeu8; 8]).expect("alloc");
+        r1.publish(LoopbackBacklogItem::Ipv4Packet {
+            net_ns_id: 0,
+            now_ms: 999,
+            hop: 0,
+            pkt: last_pkt,
+        });
+        assert!(matches!(
+            reserve_softnet_slot(test_cpu),
+            Err(TxError::QueueFull)
+        ));
 
         // Draining partial budget releases `draining` BEFORE returning.
         assert_eq!(drain_softnet_cpu(test_cpu, 1), 1);
