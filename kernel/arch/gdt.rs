@@ -26,7 +26,7 @@ use x86_64::{
 };
 
 /// Maximum supported CPUs
-const MAX_CPUS: usize = 64;
+pub(crate) const MAX_CPUS: usize = 64;
 
 /// IST 索引：双重错误处理程序使用的栈
 pub const DOUBLE_FAULT_IST_INDEX: u16 = 0;
@@ -49,6 +49,10 @@ pub const DOUBLE_FAULT_STACK_SIZE: usize = 8 * 4096;
 
 /// NMI IST stack size (32 KB, matches double-fault for consistency)
 pub const NMI_STACK_SIZE: usize = 8 * 4096;
+
+/// Per-CPU hardware IRQ stack size (20 KiB = 4 KiB unmapped bottom guard page
+/// + 16 KiB usable IRQ stack, mirroring Linux x86-64 `IRQ_STACK_SIZE`).
+pub const HARDIRQ_STACK_SIZE: usize = 5 * 4096;
 
 /// Page-aligned kernel stack structure.
 ///
@@ -80,6 +84,18 @@ static mut AP_DOUBLE_FAULT_STACKS: [AlignedStack<DOUBLE_FAULT_STACK_SIZE>; MAX_C
 /// Per-AP dedicated NMI IST stacks.
 static mut AP_NMI_STACKS: [AlignedStack<NMI_STACK_SIZE>; MAX_CPUS] = {
     const INIT: AlignedStack<NMI_STACK_SIZE> = AlignedStack([0; NMI_STACK_SIZE]);
+    [INIT; MAX_CPUS]
+};
+
+/// Per-CPU dedicated hardware IRQ stacks (CPU 0 = BSP, CPUs 1..MAX_CPUS = APs).
+///
+/// Mirrors Linux x86-64 `hardirq_stack_ptr` (`arch/x86/kernel/irq_64.c`):
+/// hardware IRQ stubs switch `RSP` onto this per-CPU stack so timer ticks,
+/// device MSI/PIC ISRs, and IPIs never consume the interrupted task's kernel
+/// stack. The bottom 4 KiB page of every CPU's stack is unmapped as a guard
+/// page by `install_ist_guard_pages_before_smp`.
+static mut PER_CPU_HARDIRQ_STACKS: [AlignedStack<HARDIRQ_STACK_SIZE>; MAX_CPUS] = {
+    const INIT: AlignedStack<HARDIRQ_STACK_SIZE> = AlignedStack([0; HARDIRQ_STACK_SIZE]);
     [INIT; MAX_CPUS]
 };
 
@@ -308,6 +324,23 @@ fn ap_nmi_guard_page(cpu_id: usize) -> Page<Size4KiB> {
     Page::containing_address(start)
 }
 
+#[inline]
+fn hardirq_guard_page(cpu_id: usize) -> Page<Size4KiB> {
+    let start = VirtAddr::from_ptr(unsafe { &raw const PER_CPU_HARDIRQ_STACKS[cpu_id].0 });
+    Page::containing_address(start)
+}
+
+/// Return the 16-byte-aligned top address of CPU `cpu_id`'s dedicated hardware
+/// IRQ stack (0 if `cpu_id >= MAX_CPUS`).
+#[inline]
+pub fn hardirq_stack_top(cpu_id: usize) -> u64 {
+    if cpu_id >= MAX_CPUS {
+        return 0;
+    }
+    let start = VirtAddr::from_ptr(unsafe { &raw const PER_CPU_HARDIRQ_STACKS[cpu_id].0 });
+    (start + HARDIRQ_STACK_SIZE as u64).as_u64()
+}
+
 fn ensure_guard_pte(
     page: Page<Size4KiB>,
     frame_allocator: &mut impl PagingFrameAllocator<Size4KiB>,
@@ -401,15 +434,18 @@ pub fn install_ist_guard_pages_before_smp(
     // mapping. A demotion failure halts boot with every stack still mapped.
     ensure_guard_pte(bsp_double_fault_guard_page(), frame_allocator);
     ensure_guard_pte(bsp_nmi_guard_page(), frame_allocator);
+    ensure_guard_pte(hardirq_guard_page(0), frame_allocator);
     for cpu_id in 1..MAX_CPUS {
         ensure_guard_pte(ap_double_fault_guard_page(cpu_id), frame_allocator);
         ensure_guard_pte(ap_nmi_guard_page(cpu_id), frame_allocator);
+        ensure_guard_pte(hardirq_guard_page(cpu_id), frame_allocator);
     }
 
     unsafe {
         mm::page_table::with_kernel_manager(VirtAddr::new(0), |manager| {
             unmap_guard_page(manager, bsp_double_fault_guard_page(), 0, "double-fault");
             unmap_guard_page(manager, bsp_nmi_guard_page(), 0, "NMI");
+            unmap_guard_page(manager, hardirq_guard_page(0), 0, "hardirq");
             for cpu_id in 1..MAX_CPUS {
                 unmap_guard_page(
                     manager,
@@ -418,6 +454,7 @@ pub fn install_ist_guard_pages_before_smp(
                     "double-fault",
                 );
                 unmap_guard_page(manager, ap_nmi_guard_page(cpu_id), cpu_id, "NMI");
+                unmap_guard_page(manager, hardirq_guard_page(cpu_id), cpu_id, "hardirq");
             }
         });
     }
@@ -501,6 +538,7 @@ pub unsafe fn init_for_ap(cpu_id: usize, kernel_stack_top: u64) {
                 "double-fault",
             );
             verify_guard_page(manager, ap_nmi_guard_page(cpu_id), cpu_id, "NMI");
+            verify_guard_page(manager, hardirq_guard_page(cpu_id), cpu_id, "hardirq");
         });
     }
 

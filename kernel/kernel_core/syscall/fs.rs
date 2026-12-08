@@ -1281,6 +1281,110 @@ fn lookup_tty_ioctl_target(fd: i32) -> Result<Option<bool>, SyscallError> {
     Ok(None)
 }
 
+#[inline(never)]
+fn read_direct_buffered(
+    direct: &crate::poll::OwnedDirectRw,
+    buf: *mut u8,
+    effective_count: usize,
+) -> SyscallResult {
+    let mut tmp = IoScratchBuffer::try_zeroed(effective_count)?;
+    let n = direct.read_with_commit(tmp.as_mut_slice(), &mut |bytes| copy_to_user(buf, bytes))?;
+    Ok(n.min(effective_count))
+}
+
+#[inline(never)]
+fn read_slow_buffered(
+    fd: i32,
+    buf: *mut u8,
+    effective_count: usize,
+    direct_rw: Option<crate::poll::OwnedDirectRw>,
+    entry_proc: Option<&ProcessArc>,
+) -> SyscallResult {
+    let mut tmp = IoScratchBuffer::try_zeroed(effective_count)?;
+    let bytes_read = if let Some(direct) = direct_rw {
+        direct.read_with_commit(tmp.as_mut_slice(), &mut |bytes| copy_to_user(buf, bytes))?
+    } else {
+        // 获取回调函数指针（无锁原子读取）
+        let read_fn = get_fd_read_callback().ok_or(SyscallError::EBADF)?;
+        read_fn(
+            fd,
+            tmp.as_mut_slice(),
+            &mut |bytes| copy_to_user(buf, bytes),
+            entry_proc,
+        )?
+    };
+    Ok(bytes_read.min(effective_count))
+}
+
+#[inline(never)]
+fn write_direct_buffered(
+    direct: &crate::poll::OwnedDirectRw,
+    buf: *const u8,
+    count: usize,
+) -> SyscallResult {
+    let tmp = IoScratchBuffer::try_from_user(buf, count)?;
+    let n = direct.write(tmp.as_slice())?;
+    Ok(n.min(count))
+}
+
+#[inline(never)]
+fn write_slow_buffered(
+    fd: i32,
+    buf: *const u8,
+    count: usize,
+    console: Option<crate::process::ConsoleFile>,
+    direct_rw: Option<crate::poll::OwnedDirectRw>,
+    entry_proc: Option<&ProcessArc>,
+) -> SyscallResult {
+    // Keep aggregate admission through copyin and any blocking
+    // pipe/socket write callback. Small transfers (<= SMALL_IO_STACK_BUF) use
+    // stack storage without redundant pre-zeroing and consume zero heap bytes.
+    let tmp = IoScratchBuffer::try_from_user(buf, count)?;
+
+    // stdout(1)/stderr(2): 直接打印
+    // Accept non-UTF-8 bytes (POSIX write(2) is byte-oriented).
+    // Display valid UTF-8 as text; replace invalid sequences with U+FFFD.
+    if let Some(console) = console {
+        if console.readable {
+            return Err(SyscallError::EBADF);
+        }
+        #[cfg(feature = "kcov")]
+        {
+            coverage::trace_pc(1011); // sys_write stdout/stderr path
+        }
+        // One console write session for the whole call.
+        let mut session = console_write_session();
+        write_console_lossy(&mut session, tmp.as_slice());
+        drop(session);
+        // F11 diagnostic: console output is the stress runner's progress.
+        #[cfg(feature = "stall_dump")]
+        crate::process::LAST_CONSOLE_WRITE_TICK
+            .store(crate::get_ticks(), core::sync::atomic::Ordering::Relaxed);
+        Ok(tmp.len())
+    } else if let Some(direct) = direct_rw {
+        #[cfg(feature = "kcov")]
+        {
+            coverage::trace_pc(1013); // sys_write fd callback path
+        }
+        let bytes_written = direct.write(tmp.as_slice())?;
+        // Z-4 安全修复：将回调返回值 clamp 到请求的大小
+        Ok(bytes_written.min(count))
+    } else {
+        #[cfg(feature = "kcov")]
+        {
+            coverage::trace_pc(1013); // sys_write fd callback path
+        }
+        // 获取回调函数指针（无锁原子读取）
+        let write_fn = get_fd_write_callback().ok_or(SyscallError::EBADF)?;
+
+        // 在锁外执行写入
+        let bytes_written = write_fn(fd, tmp.as_slice(), entry_proc)?;
+
+        // Z-4 安全修复：将回调返回值 clamp 到请求的大小
+        Ok(bytes_written.min(count))
+    }
+}
+
 pub(super) fn sys_read(
     fd: i32,
     buf: *mut u8,
@@ -1328,10 +1432,7 @@ pub(super) fn sys_read(
                         })?;
                     return Ok(n.min(effective_count));
                 }
-                let mut tmp = IoScratchBuffer::try_zeroed(effective_count)?;
-                let n = direct
-                    .read_with_commit(tmp.as_mut_slice(), &mut |bytes| copy_to_user(buf, bytes))?;
-                return Ok(n.min(effective_count));
+                return read_direct_buffered(&direct, buf, effective_count);
             }
             FastRwLookup::EventFd { id, rights, cached } => {
                 if !rights.contains(cap::CapRights::READ) {
@@ -1552,26 +1653,7 @@ pub(super) fn sys_read(
         };
         return Ok(bytes_read.min(effective_count));
     }
-    let mut tmp = IoScratchBuffer::try_zeroed(effective_count)?;
-    let bytes_read = if let Some(direct) = direct_rw {
-        direct.read_with_commit(tmp.as_mut_slice(), &mut |bytes| copy_to_user(buf, bytes))?
-    } else {
-        // 获取回调函数指针（无锁原子读取）
-        let read_fn = get_fd_read_callback().ok_or(SyscallError::EBADF)?;
-        read_fn(
-            fd,
-            tmp.as_mut_slice(),
-            &mut |bytes| copy_to_user(buf, bytes),
-            entry_proc,
-        )?
-    };
-
-    // Z-4 安全修复：将回调返回值 clamp 到请求的大小
-    // 防止恶意/错误回调返回超大值导致切片越界 panic
-    let bytes_read = bytes_read.min(effective_count);
-
-    // The callback copied out before committing its source transaction.
-    Ok(bytes_read)
+    read_slow_buffered(fd, buf, effective_count, direct_rw, entry_proc)
 }
 
 /// sys_write - 向文件描述符写入数据
@@ -1625,9 +1707,7 @@ pub(super) fn sys_write(
                     let n = direct.write(slice)?;
                     return Ok(n.min(count));
                 }
-                let tmp = IoScratchBuffer::try_from_user(buf, count)?;
-                let n = direct.write(tmp.as_slice())?;
-                return Ok(n.min(count));
+                return write_direct_buffered(&direct, buf, count);
             }
             FastRwLookup::EventFd { id, rights, cached } => {
                 if !rights.contains(cap::CapRights::WRITE) {
@@ -1771,53 +1851,7 @@ pub(super) fn sys_write(
         return Ok(bytes_written.min(count));
     }
 
-    // Keep aggregate admission through copyin and any blocking
-    // pipe/socket write callback. Small transfers (<= 4 KiB) use stack storage
-    // without redundant pre-zeroing and consume zero heap bytes.
-    let tmp = IoScratchBuffer::try_from_user(buf, count)?;
-
-    // stdout(1)/stderr(2): 直接打印
-    // Accept non-UTF-8 bytes (POSIX write(2) is byte-oriented).
-    // Display valid UTF-8 as text; replace invalid sequences with U+FFFD.
-    if let Some(console) = console {
-        if console.readable {
-            return Err(SyscallError::EBADF);
-        }
-        #[cfg(feature = "kcov")]
-        {
-            coverage::trace_pc(1011); // sys_write stdout/stderr path
-        }
-        // One console write session for the whole call.
-        let mut session = console_write_session();
-        write_console_lossy(&mut session, tmp.as_slice());
-        drop(session);
-        // F11 diagnostic: console output is the stress runner's progress.
-        #[cfg(feature = "stall_dump")]
-        crate::process::LAST_CONSOLE_WRITE_TICK
-            .store(crate::get_ticks(), core::sync::atomic::Ordering::Relaxed);
-        Ok(tmp.len())
-    } else if let Some(direct) = direct_rw {
-        #[cfg(feature = "kcov")]
-        {
-            coverage::trace_pc(1013); // sys_write fd callback path
-        }
-        let bytes_written = direct.write(tmp.as_slice())?;
-        // Z-4 安全修复：将回调返回值 clamp 到请求的大小
-        Ok(bytes_written.min(count))
-    } else {
-        #[cfg(feature = "kcov")]
-        {
-            coverage::trace_pc(1013); // sys_write fd callback path
-        }
-        // 获取回调函数指针（无锁原子读取）
-        let write_fn = get_fd_write_callback().ok_or(SyscallError::EBADF)?;
-
-        // 在锁外执行写入
-        let bytes_written = write_fn(fd, tmp.as_slice(), entry_proc)?;
-
-        // Z-4 安全修复：将回调返回值 clamp 到请求的大小
-        Ok(bytes_written.min(count))
-    }
+    write_slow_buffered(fd, buf, count, console, direct_rw, entry_proc)
 }
 
 /// iovec 结构，用于 writev/readv 分散-聚集 I/O

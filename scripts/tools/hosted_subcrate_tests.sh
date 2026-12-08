@@ -256,8 +256,8 @@ run_suite kernel-core 387 0 \
     --features host_harness \
     --lib --locked
 
-# Includes SMP AP trampoline GDT/CR4/CR3/page-separation invariants, x2APIC helpers, syscall frame layout, and CMOS RTC tests.
-run_suite arch 20 0 \
+# Includes SMP AP trampoline GDT/CR4/CR3/page-separation invariants, x2APIC helpers, syscall frame layout, hardirq stack layout, and CMOS RTC tests.
+run_suite arch 21 0 \
     --manifest-path kernel/arch/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness \

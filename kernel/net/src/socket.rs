@@ -11860,6 +11860,853 @@ impl SocketTable {
         response
     }
 
+    /// Out-of-line RFC 793/5961 RST handling (`#[inline(never)]`) so the
+    /// established TCP receive hot path stays lean on the kernel stack.
+    #[inline(never)]
+    fn process_tcp_rst_segment(
+        &self,
+        net_ns_id: NamespaceId,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        header: &TcpHeader,
+    ) -> Option<WirePacket> {
+        // If we have a connection, validate RST before accepting
+        if let Some(sock) =
+            self.lookup_tcp_conn(net_ns_id, dst_ip, header.dst_port, src_ip, header.src_port)
+        {
+            let mut guard = sock.tcp.lock();
+            if let Some(tcp_state) = guard.as_mut() {
+                let old_state = tcp_state.control.state;
+
+                // Validate RST per RFC 5961 Section 3.2.
+                // In synchronized states, accept RST ONLY if SEG.SEQ == RCV.NXT (exact match).
+                // In-window but non-exact RSTs trigger a rate-limited challenge ACK.
+                // Out-of-window RSTs are silently dropped.
+                let (accept_rst, send_challenge) = match old_state {
+                    TcpState::SynSent => {
+                        // In SYN_SENT, require ACK flag on RST per RFC 793 §3.4.
+                        // Never send challenge ACK — RFC 5961 challenge ACKs are for
+                        // synchronized states only. Bare RST (no ACK) is silently dropped.
+                        let has_ack = header.flags & TCP_FLAG_ACK != 0;
+                        let matches_fallback = tcp_state.control.tfo_syn_fallback_sent
+                            && header.ack_num == tcp_state.control.iss.wrapping_add(1);
+                        (
+                            has_ack
+                                && (header.ack_num == tcp_state.control.snd_nxt
+                                    || matches_fallback),
+                            false,
+                        )
+                    }
+                    // Accept RST in SynReceived so
+                    // half-open connections can be aborted and SYN queue
+                    // slots freed. Per RFC 793 Section 3.4, a valid RST
+                    // in SYN_RECEIVED returns the connection to CLOSED.
+                    TcpState::SynReceived
+                    | TcpState::Established
+                    | TcpState::FinWait1
+                    | TcpState::FinWait2
+                    | TcpState::CloseWait
+                    | TcpState::Closing
+                    | TcpState::LastAck => {
+                        // RFC 5961 strict RST validation.
+                        // Only exact seq match accepts RST; in-window triggers challenge ACK.
+                        let wnd = tcp_state.control.rcv_wnd.max(1);
+                        if header.seq_num == tcp_state.control.rcv_nxt {
+                            (true, false)
+                        } else if seq_in_window(header.seq_num, tcp_state.control.rcv_nxt, wnd) {
+                            (false, true)
+                        } else {
+                            (false, false)
+                        }
+                    }
+                    _ => (false, false), // Silently drop RST in other states
+                };
+
+                if !accept_rst {
+                    // Out-of-window RSTs are silently dropped (no challenge ACK).
+                    if !send_challenge {
+                        drop(guard);
+                        return None;
+                    }
+                    // Rate limit challenge ACKs to prevent amplification attacks
+                    // An attacker could send spoofed RST packets at high rate to exhaust
+                    // CPU and bandwidth via unlimited challenge ACK responses.
+                    if !allow_challenge_ack(self.time_wait_now()) {
+                        drop(guard);
+                        return None;
+                    }
+
+                    // IMPROVEMENT: Send challenge ACK per RFC 5961 Section 3.2
+                    // This allows legitimate endpoints to prove their connection state
+                    // while preventing blind RST injection attacks
+                    // Use scaled window advertisement
+                    let advertised_wnd = Self::current_adv_window(&tcp_state.control);
+                    let challenge_seq = tcp_state.control.snd_nxt;
+                    let challenge_ack_num = tcp_state.control.rcv_nxt;
+                    let now_ms = self.time_wait_now();
+
+                    let challenge_ack = Self::build_tcb_segment(
+                        &mut tcp_state.control,
+                        dst_ip,            // Our IP
+                        src_ip,            // Peer IP
+                        header.dst_port,   // Our port
+                        header.src_port,   // Peer port
+                        challenge_seq,     // Our next seq
+                        challenge_ack_num, // Expected peer seq
+                        TCP_FLAG_ACK,
+                        advertised_wnd,
+                        &[],
+                        now_ms,
+                    );
+                    drop(guard);
+                    return Some(challenge_ack);
+                }
+
+                // Extend RST cleanup to all synchronized states.
+                // RFC 793 §3.4 requires a valid RST in any synchronized state
+                // to immediately close the connection. Previously only SynSent
+                // and Established triggered cleanup; closing-state RSTs were
+                // silently ignored, leaving sockets until timer sweep.
+                if matches!(
+                    old_state,
+                    TcpState::SynSent
+                        | TcpState::SynReceived
+                        | TcpState::Established
+                        | TcpState::FinWait1
+                        | TcpState::FinWait2
+                        | TcpState::CloseWait
+                        | TcpState::Closing
+                        | TcpState::LastAck
+                ) {
+                    let was_early_tfo = tcp_state.control.tfo_accepted_early;
+                    let was_detached_tfo = tcp_state.control.tfo_detached_from_listener;
+                    tcp_state.control.state = TcpState::Closed;
+                    drop(guard);
+
+                    // Record pending async error for getsockopt(SO_ERROR).
+                    if old_state == TcpState::SynSent {
+                        sock.set_pending_error(111); // ECONNREFUSED
+                    } else if old_state == TcpState::Established
+                        || (old_state == TcpState::SynReceived && was_early_tfo && was_detached_tfo)
+                    {
+                        sock.set_pending_error(104); // ECONNRESET
+                    }
+
+                    // When RST aborts an unaccepted early-published TFO child still
+                    // queued in `accept_queue`, mark it closed so `poll_accept_ready`
+                    // retires it instead of handing out a TCB-less descriptor.
+                    if old_state == TcpState::SynReceived && was_early_tfo && !was_detached_tfo {
+                        sock.mark_closed();
+                    }
+
+                    // When RST aborts a SynReceived connection,
+                    // remove the PendingSyn entry from the listener's SYN
+                    // queue and decrement GLOBAL_HALF_OPEN_COUNT. Without
+                    // this, the slot leaks until SYN timeout (30s), allowing
+                    // an attacker to exhaust the half-open limit.
+                    if old_state == TcpState::SynReceived {
+                        let syn_key = tcp_map_key_from_parts(
+                            net_ns_id,
+                            dst_ip,
+                            header.dst_port,
+                            src_ip,
+                            header.src_port,
+                        );
+                        if let Some(listener) = self.lookup_tcp_listener_owning_syn(
+                            net_ns_id,
+                            src_ip,
+                            header.src_port,
+                            dst_ip,
+                            header.dst_port,
+                            &syn_key,
+                            Some(&sock),
+                        ) {
+                            let mut listen_guard = listener.listen.lock();
+                            if let Some(listen_state) = listen_guard.as_mut() {
+                                listen_state.take_syn(&syn_key, self);
+                            }
+                        }
+                    }
+
+                    self.cleanup_tcp_connection(&sock);
+                    sock.wake_tcp_waiters();
+
+                    // The RST passed RFC 5961
+                    // validation and closed the TCB; let conntrack retire
+                    // the flow too (it ignores RST itself, R145-4), so a
+                    // reset connection no longer pins its slot.
+                    #[cfg(feature = "conntrack")]
+                    crate::conntrack::ct_commit_tcp_ingress_reset(
+                        net_ns_id.0,
+                        src_ip,
+                        dst_ip,
+                        header.src_port,
+                        header.dst_port,
+                    );
+                }
+            }
+        }
+        return None;
+    }
+
+    /// Out-of-line passive-open SYN handling (`#[inline(never)]`) so its
+    /// stack-resident `TcpControlBlock` builder never bloats the established
+    /// TCP receive path (mirrors Linux `tcp_v4_rcv` -> `tcp_v4_conn_request`).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn process_tcp_passive_syn(
+        &self,
+        net_ns_id: NamespaceId,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        header: &TcpHeader,
+        payload: &[u8],
+        options: &TcpOptions,
+        reply_binding: &mut Option<TcpReplyBinding>,
+    ) -> Option<WirePacket> {
+        // Look up listener within the specified namespace (SO_REUSEPORT hashed)
+        if let Some(listener) = self.lookup_tcp_listener_for_flow(
+            net_ns_id,
+            src_ip,
+            header.src_port,
+            dst_ip,
+            header.dst_port,
+        ) {
+            // Evaluate receive policy (cgroup ingress, socket BPF filter, LSM
+            // hook_net_recv) BEFORE acquiring `listener.listen` so TFO SYN data
+            // cannot bypass receive filters or violate lock ordering.
+            let tfo_payload_policy_ok = if !payload.is_empty()
+                && listener.tcp_fastopen_qlen() > 0
+                && options.fastopen.is_some()
+            {
+                let cgroup_ok = bpf_net_hooks().map_or(true, |hooks| {
+                    !hooks.has_active_cgroup_inet()
+                        || hooks.run_cgroup_inet_ingress(listener.cgroup_id, payload, 2, 6)
+                });
+                let bpf_ok = listener.eval_bpf_filter(
+                    payload,
+                    &BpfPktMeta {
+                        pkt_type: 0,
+                        protocol: crate::ethernet::ETHERTYPE_IPV4 as u32,
+                        ifindex: 0,
+                    },
+                ) != Some(0);
+                let lsm_ok = if cgroup_ok && bpf_ok {
+                    let mut recv_ctx = self.ctx_from_socket(&listener);
+                    recv_ctx.remote = ipv4_to_u64(src_ip.0);
+                    recv_ctx.remote_port = header.src_port;
+                    hook_net_recv(&listener.label.creator, &recv_ctx, payload.len()).is_ok()
+                } else {
+                    false
+                };
+                cgroup_ok && bpf_ok && lsm_ok
+            } else {
+                false
+            };
+            let mut listen_guard = listener.listen.lock();
+            if let Some(listen_state) = listen_guard.as_mut() {
+                let syn_key = tcp_map_key_from_parts(
+                    listener.net_ns_id,
+                    dst_ip,
+                    header.dst_port,
+                    src_ip,
+                    header.src_port,
+                );
+
+                // Handle retransmitted SYN: resend cached SYN-ACK
+                if let Some(existing) = listen_state.get_syn(&syn_key) {
+                    let retry = Self::try_clone_wire_segment(existing.syn_ack.as_slice())?;
+                    let token = next_nonzero_generation(&NEXT_TCP_EGRESS_TOKEN).ok()?;
+                    {
+                        let mut child_tcp = existing.sock.tcp.lock();
+                        let child_state = child_tcp.as_mut()?;
+                        if child_state.control.state != TcpState::SynReceived
+                            || child_state.control.passive_egress_confirmed
+                        {
+                            return None;
+                        }
+                        child_state.control.pending_reply_token = Some(token);
+                    }
+                    *reply_binding = Some(self.bind_tcp_reply(&existing.sock, token));
+                    return Some(retry);
+                }
+
+                // Get current timestamp for SYN cookie timing
+                let now_ms = self.time_wait_now();
+
+                // Select MSS for SYN cookie (used in both paths)
+                let (mss_index, cookie_mss) = syn_cookie_select_mss(options.mss);
+
+                // Determine if we should fall back to SYN cookies.
+                // When the global connection limit is reached, use stateless
+                // SYN-ACK instead of silently dropping.  This ensures legitimate
+                // clients can still complete handshakes once connection slots
+                // free up, while attackers gain no DoS advantage.
+                let mut force_syn_cookie = false;
+                {
+                    let mut conns = self.tcp_conns.lock();
+                    self.conns_retain_accounted(&mut conns);
+                    if conns.len() >= TCP_MAX_ACTIVE_CONNECTIONS {
+                        // Global active connection limit reached —
+                        // fall back to SYN cookies instead of dropping the SYN.
+                        force_syn_cookie = true;
+                    }
+                    // Check if 4-tuple already exists (race condition guard)
+                    if conns.get(&syn_key).and_then(|w| w.upgrade()).is_some() {
+                        return None;
+                    }
+                }
+
+                // SYN Cookie Path — use stateless SYN-ACK when:
+                // 1. Per-listener SYN backlog is full (original condition), OR
+                // 2. Global active connection limit is reached (new condition)
+                // SYN cookies require zero per-connection state, providing
+                // graceful degradation instead of silent SYN drops.
+                if force_syn_cookie || listen_state.syn_queue.len() >= listen_state.syn_backlog {
+                    // Rate limit stateless SYN-cookie SYN-ACK
+                    // generation to reduce spoofed-source reflection.
+                    if !allow_syn_cookie_ack(now_ms) {
+                        return None;
+                    }
+
+                    // Generate SYN cookie ISN (encodes 4-tuple, time, MSS)
+                    let cookie_iss = generate_syn_cookie_isn(
+                        now_ms,
+                        dst_ip,
+                        header.dst_port,
+                        src_ip,
+                        header.src_port,
+                        mss_index,
+                    );
+
+                    // Build SYN-ACK with cookie ISN and MSS option
+                    // Note: Window scaling is NOT preserved in SYN cookies
+                    let syn_ack_options = [TcpOptionKind::Mss(cookie_mss)];
+                    if self.passive_syn_ack_build_faulted() {
+                        return None;
+                    }
+                    let syn_ack = match try_build_tcp_segment_with_options(
+                        dst_ip,
+                        src_ip,
+                        header.dst_port,
+                        header.src_port,
+                        cookie_iss,
+                        header.seq_num.wrapping_add(1), // ACK = IRS + 1
+                        TCP_FLAG_SYN | TCP_FLAG_ACK,
+                        TCP_DEFAULT_WINDOW, // Unscaled window
+                        &syn_ack_options,
+                        &[],
+                    ) {
+                        Ok(segment) => segment,
+                        Err(_) => return None,
+                    };
+                    // Count only a cookie whose complete
+                    // option-bearing SYN-ACK was actually prepared.
+                    SYN_COOKIES_GENERATED.fetch_add(1, Ordering::Relaxed);
+
+                    // REVIEW FIX: ingress already created
+                    // the SYN flow. The returned SYN-ACK advances it
+                    // only in transmit_prepared_reply after queueing.
+                    return Some(syn_ack);
+                }
+
+                // Build the complete child privately with ID 0.
+                // The real ID and every registry/counter publication are committed
+                // together below, after all fallible Arc/TCB/cache allocations.
+                let child = match SocketState::try_new_arc(
+                    0,
+                    listener.domain,
+                    listener.ty,
+                    listener.proto,
+                    listener.label,
+                    listener.net_ns_id,
+                ) {
+                    Ok(child) => child,
+                    Err(_) => return None,
+                };
+
+                // Set local and remote addresses
+                child.bind_local(dst_ip, header.dst_port);
+                child.set_remote(src_ip, header.src_port);
+
+                // Generate server ISN using the secure ISN generator
+                let iss = generate_isn(dst_ip, header.dst_port, src_ip, header.src_port);
+
+                // Inherit listener's TCP congestion control algorithm
+                let inherited_cc = listener.tcp_congestion();
+                child.set_tcp_congestion(inherited_cc);
+
+                // Create server-side TCB in SynReceived state
+                let mut tcb = TcpControlBlock::new_server(
+                    dst_ip,
+                    header.dst_port,
+                    src_ip,
+                    header.src_port,
+                    iss,
+                    header.seq_num,
+                );
+                tcb.set_congestion_algorithm(inherited_cc);
+
+                // Set MSS from negotiated value
+                tcb.snd_mss = cookie_mss;
+                tcb.rcv_mss = cookie_mss;
+                tcb.cwnd = initial_cwnd(cookie_mss);
+                // RFC 7323 §2.2 / RFC 7413 §4.2: initialize peer's unscaled
+                // send window from the SYN so an early-accepted TFO child can
+                // immediately write response bytes before the final 3WHS ACK.
+                tcb.snd_wnd = decode_window(header.window, 0);
+                tcb.snd_wl1 = header.seq_num;
+
+                // RFC 7323 Window Scaling - process WSopt from incoming SYN
+                // If client sent WSopt, we should respond with our own WSopt
+                if let Some(peer_scale) = options.window_scale {
+                    tcb.snd_wscale = peer_scale.min(TCP_MAX_WINDOW_SCALE);
+                    tcb.wscale_received = true;
+                    // Calculate our scale factor for outgoing window advertisements
+                    tcb.rcv_wscale = calc_wscale(tcb.rcv_wnd);
+                    tcb.wscale_requested = true;
+                }
+
+                // RFC 2018: SACK negotiation — record peer's SACK-Permitted
+                // and advertise our own capability in the SYN-ACK.
+                if options.sack_permitted {
+                    tcb.sack_received = true;
+                }
+                tcb.sack_requested = true;
+
+                // RFC 7323 Timestamps negotiation: echo peer TSval if offered.
+                let syn_now_ms = self.time_wait_now();
+                let peer_ts_opt = if let Some((peer_tsval, _)) = options.timestamps {
+                    tcb.ts_requested = true;
+                    tcb.ts_enabled = true;
+                    tcb.ts_recent = peer_tsval;
+                    tcb.ts_recent_age_ms = syn_now_ms;
+                    tcb.last_ack_sent = tcb.rcv_nxt;
+                    tcb.last_activity = syn_now_ms;
+                    Some(TcpOptionKind::Timestamps {
+                        ts_val: tcb.current_ts_val(syn_now_ms),
+                        ts_ecr: peer_tsval,
+                    })
+                } else {
+                    None
+                };
+
+                // RFC 7413 TCP Fast Open (server side):
+                // - If listener has `TCP_FASTOPEN` enabled (`qlen > 0`) and SYN carries
+                //   kind=34:
+                //   * Valid 8-byte cookie + payload + receive policy ok + pending TFO
+                //     below `qlen` and accept backlog -> enqueue SYN payload directly
+                //     into `tcb.recv_buffer`, mark `tcb.tfo_child = true`, and
+                //     acknowledge `seq + 1 + payload.len()`.
+                //   * Cookie request (`len == 0`) or invalid cookie -> ignore any SYN
+                //     payload and issue a fresh 8-byte cookie in the SYN-ACK.
+                let mut syn_ack_ack_num = header.seq_num.wrapping_add(1);
+                let mut syn_ack_tfo_opt: Option<TcpOptionKind> = None;
+                let tfo_qlen = listener.tcp_fastopen_qlen();
+                if tfo_qlen > 0 {
+                    if let Some((req_cookie, req_len)) = options.fastopen {
+                        let peer_key = crate::tcp::tfo_peer_key_v4(src_ip);
+                        let valid_cookie = usize::from(req_len)
+                            == crate::tcp::TCP_FASTOPEN_COOKIE_LEN
+                            && crate::tcp::validate_tfo_cookie(
+                                listener.net_ns_id.0,
+                                peer_key,
+                                &req_cookie[..crate::tcp::TCP_FASTOPEN_COOKIE_LEN],
+                            );
+                        if valid_cookie {
+                            if tfo_payload_policy_ok
+                                && listen_state.tfo_pending.load(Ordering::Acquire) < tfo_qlen
+                                && listen_state.accept_queue.len() < listen_state.accept_backlog
+                                && !payload.is_empty()
+                                && payload.len() <= usize::from(cookie_mss)
+                                && payload.len() <= tcb.rcv_wnd as usize
+                            {
+                                if let Ok(reserved) = self
+                                    .try_reserve_ns_recv_staged(listener.net_ns_id, payload.len())
+                                {
+                                    if tcb.recv_buffer.try_extend_from_slice(payload).is_ok() {
+                                        // Transfer the staged namespace recv quota
+                                        // directly into the child's mirror so no
+                                        // concurrent socket can evict a zero slot.
+                                        tcb.ns_charged_recv_bytes = reserved;
+                                        tcb.tfo_child = true;
+                                        tcb.rcv_nxt =
+                                            tcb.rcv_nxt.wrapping_add(payload.len() as u32);
+                                        syn_ack_ack_num = tcb.rcv_nxt;
+                                    } else {
+                                        self.uncharge_ns_recv_residual(
+                                            listener.net_ns_id,
+                                            reserved,
+                                        );
+                                    }
+                                }
+                            }
+                        } else if let Some(fresh) =
+                            crate::tcp::generate_tfo_cookie(listener.net_ns_id.0, peer_key)
+                        {
+                            let mut c16 = [0u8; 16];
+                            c16[..crate::tcp::TCP_FASTOPEN_COOKIE_LEN].copy_from_slice(&fresh);
+                            syn_ack_tfo_opt = Some(TcpOptionKind::FastOpen {
+                                cookie: c16,
+                                len: crate::tcp::TCP_FASTOPEN_COOKIE_LEN as u8,
+                            });
+                        }
+                    }
+                }
+
+                let tfo_charged = tcb.ns_charged_recv_bytes;
+                if child.attach_tcp(tcb).is_err() {
+                    self.uncharge_ns_recv_residual(listener.net_ns_id, tfo_charged);
+                    return None;
+                }
+
+                // Calculate window for SYN-ACK (unscaled per RFC 7323)
+                // RFC 7323 Section 2.2: The window field in SYN and SYN-ACK
+                // segments is never scaled; scaling takes effect only after
+                // the SYN exchange is complete.
+                let syn_ack_wnd = {
+                    let guard = child.tcp.lock();
+                    if let Some(ts) = guard.as_ref() {
+                        encode_window(
+                            ts.control
+                                .rcv_wnd
+                                .saturating_sub(ts.control.recv_buffer.len() as u32),
+                            0,
+                            true,
+                        )
+                    } else {
+                        TCP_DEFAULT_WINDOW
+                    }
+                };
+
+                // Build SYN-ACK segment with MSS, SACK-Permitted, optional WSopt,
+                // optional RFC 7323 Timestamps, and optional RFC 7413 TFO cookie.
+                // RFC 793: SYN consumes 1 sequence number (+ any accepted TFO payload).
+                if self.passive_syn_ack_build_faulted() {
+                    return None;
+                }
+                let mut syn_ack_opts = [const { TcpOptionKind::Nop }; 7];
+                let mut opt_count = 0usize;
+                syn_ack_opts[opt_count] = TcpOptionKind::Mss(cookie_mss);
+                opt_count += 1;
+                if options.window_scale.is_some() {
+                    let our_scale = {
+                        let guard = child.tcp.lock();
+                        guard.as_ref().map(|ts| ts.control.rcv_wscale).unwrap_or(0)
+                    };
+                    syn_ack_opts[opt_count] = TcpOptionKind::WindowScale(our_scale);
+                    opt_count += 1;
+                }
+                syn_ack_opts[opt_count] = TcpOptionKind::SackPermitted;
+                opt_count += 1;
+                if let Some(ts_opt) = peer_ts_opt {
+                    syn_ack_opts[opt_count] = TcpOptionKind::Nop;
+                    opt_count += 1;
+                    syn_ack_opts[opt_count] = TcpOptionKind::Nop;
+                    opt_count += 1;
+                    syn_ack_opts[opt_count] = ts_opt;
+                    opt_count += 1;
+                }
+                if let Some(tfo_opt) = syn_ack_tfo_opt {
+                    syn_ack_opts[opt_count] = tfo_opt;
+                    opt_count += 1;
+                }
+                let syn_ack = try_build_tcp_segment_with_options(
+                    dst_ip,
+                    src_ip,
+                    header.dst_port,
+                    header.src_port,
+                    iss,
+                    syn_ack_ack_num,
+                    TCP_FLAG_SYN | TCP_FLAG_ACK,
+                    syn_ack_wnd,
+                    &syn_ack_opts[..opt_count],
+                    &[],
+                );
+                // A passive child must not become
+                // observable unless its initial and cached SYN-ACK
+                // are both complete. In particular, option
+                // serialization OOM cannot publish a TCB that claims
+                // window-scale/SACK state absent from the wire.
+                let syn_ack = match syn_ack {
+                    Ok(segment) => segment,
+                    Err(_) => return None,
+                };
+
+                // Register connection for demux.
+                // Charge the per-namespace connection budget bound
+                // to this tcp_conns insertion. If the tenant is already at
+                // its connection cap, skip the insert + SYN queue and fall
+                // back to stateless SYN cookies (handled below), exactly
+                // like the global half-open / queue_syn failure path.
+                let cached_syn_ack = match WirePacket::try_copy_from_slice(&syn_ack) {
+                    Ok(cached) => cached,
+                    Err(_) => return None,
+                };
+
+                let token = match next_nonzero_generation(&NEXT_TCP_EGRESS_TOKEN) {
+                    Ok(token) => token,
+                    Err(_) => return None,
+                };
+                {
+                    let mut child_tcp = child.tcp.lock();
+                    let Some(child_state) = child_tcp.as_mut() else {
+                        return None;
+                    };
+                    child_state.control.pending_reply_token = Some(token);
+                }
+                // Pass the sole Arc owner into try_publish_pending_syn_child
+                // so Arc::get_mut succeeds, assigns the real socket ID, and returns
+                // the published handle for reply_binding.
+                if let Some(binding_owner) = self.try_publish_pending_syn_child(
+                    listen_state,
+                    syn_key,
+                    child,
+                    cached_syn_ack,
+                    now_ms,
+                ) {
+                    self.created.fetch_add(1, Ordering::Relaxed);
+                    // REVIEW FIX: child publication records
+                    // the accepted ingress SYN, not an unsent SYN-ACK.
+                    // Conntrack transition is deferred to device queue.
+                    *reply_binding = Some(self.bind_tcp_reply(&binding_owner, token));
+                    return Some(syn_ack);
+                }
+
+                // Publication/admission failed without leaving a live ID,
+                // counter, or registry entry. Fall back statelessly.
+
+                // Fall back to stateless SYN cookie SYN-ACK
+                // Rate limit fallback SYN-cookie path as well.
+                if !allow_syn_cookie_ack(now_ms) {
+                    return None;
+                }
+                let cookie_iss = generate_syn_cookie_isn(
+                    now_ms,
+                    dst_ip,
+                    header.dst_port,
+                    src_ip,
+                    header.src_port,
+                    mss_index,
+                );
+                let syn_ack_options = [TcpOptionKind::Mss(cookie_mss)];
+                if self.passive_syn_ack_build_faulted() {
+                    return None;
+                }
+                let cookie_syn_ack = match try_build_tcp_segment_with_options(
+                    dst_ip,
+                    src_ip,
+                    header.dst_port,
+                    header.src_port,
+                    cookie_iss,
+                    header.seq_num.wrapping_add(1),
+                    TCP_FLAG_SYN | TCP_FLAG_ACK,
+                    TCP_DEFAULT_WINDOW,
+                    &syn_ack_options,
+                    &[],
+                ) {
+                    Ok(segment) => segment,
+                    Err(_) => return None,
+                };
+                // Count only successfully built cookie replies.
+                SYN_COOKIES_GENERATED.fetch_add(1, Ordering::Relaxed);
+                // REVIEW FIX: the fallback cookie remains
+                // stateless until its admitted reply is queued.
+                return Some(cookie_syn_ack);
+            }
+        }
+        self.build_tcp_rst(dst_ip, src_ip, header, payload)
+    }
+
+    /// Out-of-line SYN-cookie ACK validation (`#[inline(never)]`) so its
+    /// `TcpControlBlock` construction stays off both the established data path
+    /// and the normal passive-SYN path.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn process_tcp_syn_cookie_ack(
+        &self,
+        net_ns_id: NamespaceId,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        header: &TcpHeader,
+        payload: &[u8],
+        ingress_handshake_committed: &mut bool,
+    ) -> Option<WirePacket> {
+        // Look up listener within the specified namespace (SO_REUSEPORT hashed)
+        if let Some(listener) = self.lookup_tcp_listener_for_flow(
+            net_ns_id,
+            src_ip,
+            header.src_port,
+            dst_ip,
+            header.dst_port,
+        ) {
+            let now_ms = self.time_wait_now();
+
+            // The cookie ISN is (ACK number - 1) since we sent SYN-ACK with ISN,
+            // and client ACK should acknowledge ISN+1
+            let cookie_isn = header.ack_num.wrapping_sub(1);
+
+            if let Some(cookie_data) = validate_syn_cookie(
+                now_ms,
+                cookie_isn,
+                dst_ip,
+                header.dst_port,
+                src_ip,
+                header.src_port,
+            ) {
+                SYN_COOKIES_VALIDATED.fetch_add(1, Ordering::Relaxed);
+                // Security: Final ACK must exactly acknowledge our SYN (ISS + 1)
+                // This prevents attacks with forged ACK numbers that could
+                // corrupt send-window accounting
+                if header.ack_num != cookie_data.iss.wrapping_add(1) {
+                    return self.build_tcp_rst(dst_ip, src_ip, header, payload);
+                }
+
+                // Security: SYN-cookie completion must be a pure ACK (no data)
+                // Accepting data here would silently drop or misorder it
+                // and increase attack surface for injection attacks
+                if !payload.is_empty() {
+                    return self.build_tcp_rst(dst_ip, src_ip, header, payload);
+                }
+
+                // Valid SYN cookie - create connection
+                let syn_key = tcp_map_key_from_parts(
+                    listener.net_ns_id,
+                    dst_ip,
+                    header.dst_port,
+                    src_ip,
+                    header.src_port,
+                );
+
+                // Check limits before creating connection.
+                // When at capacity, attempt TIME_WAIT eviction so that
+                // validated SYN cookie completions are not silently
+                // dropped under sustained load.
+                {
+                    let mut conns = self.tcp_conns.lock();
+                    self.conns_retain_accounted(&mut conns);
+                    // Check for duplicate first (race condition guard)
+                    if conns.get(&syn_key).and_then(|w| w.upgrade()).is_some() {
+                        return None;
+                    }
+                    if conns.len() >= TCP_MAX_ACTIVE_CONNECTIONS {
+                        // Release lock — try_evict needs it internally.
+                        drop(conns);
+                        if !self.try_evict_time_wait_for_cookie(now_ms) {
+                            // Genuinely no capacity even after eviction.
+                            return None;
+                        }
+                        // Re-check under fresh lock: another core may have
+                        // consumed the freed slot or inserted a duplicate.
+                        let mut conns = self.tcp_conns.lock();
+                        self.conns_retain_accounted(&mut conns);
+                        if conns.len() >= TCP_MAX_ACTIVE_CONNECTIONS {
+                            return None;
+                        }
+                        if conns.get(&syn_key).and_then(|w| w.upgrade()).is_some() {
+                            return None;
+                        }
+                    }
+                }
+
+                // Check accept queue capacity
+                {
+                    let mut listen_guard = listener.listen.lock();
+                    if let Some(listen_state) = listen_guard.as_mut() {
+                        if listen_state.accept_queue.len() >= listen_state.accept_backlog {
+                            // Accept queue full - send RST
+                            return self.build_tcp_rst(dst_ip, src_ip, header, payload);
+                        }
+                        if listen_state.accept_queue.ensure_capacity_for(1).is_err() {
+                            return self.build_tcp_rst(dst_ip, src_ip, header, payload);
+                        }
+                    }
+                }
+
+                // As in the stateful SYN path, construct a
+                // private ID-0 child. The transaction helper assigns the real
+                // ID only after all TCB/waiter/map backing is prepared.
+                let child = match SocketState::try_new_arc(
+                    0,
+                    listener.domain,
+                    listener.ty,
+                    listener.proto,
+                    listener.label,
+                    listener.net_ns_id,
+                ) {
+                    Ok(child) => child,
+                    Err(_) => return self.build_tcp_rst(dst_ip, src_ip, header, payload),
+                };
+
+                let inherited_cc = listener.tcp_congestion();
+                child.set_tcp_congestion(inherited_cc);
+                child.bind_local(dst_ip, header.dst_port);
+                child.set_remote(src_ip, header.src_port);
+
+                // Create TCB in Established state (handshake completed via cookie)
+                // The IRS (Initial Receive Sequence) was header.seq_num in the original SYN
+                // which is now header.seq_num - 1 (they sent +1 in their ACK)
+                let irs = header.seq_num.wrapping_sub(1);
+                let mut tcb = TcpControlBlock::new_server(
+                    dst_ip,
+                    header.dst_port,
+                    src_ip,
+                    header.src_port,
+                    cookie_data.iss,
+                    irs,
+                );
+                tcb.set_congestion_algorithm(inherited_cc);
+
+                // SYN cookie connections do not negotiate window
+                // scaling. Cap rcv_wnd to what can be advertised in the 16-bit
+                // TCP window field without WSopt. Without this cap, the stack
+                // accepts up to 256 KiB per connection while only advertising
+                // 64 KiB, enabling 4x memory amplification under SYN flood.
+                if !tcb.wscale_enabled() {
+                    tcb.rcv_wnd = tcb.rcv_wnd.min(u16::MAX as u32);
+                }
+
+                // Set MSS from cookie
+                tcb.snd_mss = cookie_data.mss;
+                tcb.rcv_mss = cookie_data.mss;
+                tcb.cwnd = initial_cwnd(cookie_data.mss);
+
+                // Update sequence numbers: our SYN consumed 1 byte
+                tcb.snd_nxt = cookie_data.iss.wrapping_add(1);
+                tcb.snd_una = cookie_data.iss;
+
+                // Initialize send window from their ACK
+                // Note: No window scaling for SYN cookie connections
+                tcb.snd_wnd = decode_window(header.window, 0);
+                tcb.snd_wl1 = header.seq_num;
+                tcb.snd_wl2 = header.ack_num;
+
+                // Transition directly to Established (cookie validated)
+                tcb.state = TcpState::Established;
+                tcb.established_at = now_ms;
+                tcb.last_activity = now_ms;
+
+                // Process the ACK to update snd_una
+                handle_ack(&mut tcb, header.ack_num, now_ms);
+
+                if child.attach_tcp(tcb).is_err() {
+                    return self.build_tcp_rst(dst_ip, src_ip, header, payload);
+                }
+
+                if !self.try_publish_cookie_child(&listener, syn_key, child) {
+                    return self.build_tcp_rst(dst_ip, src_ip, header, payload);
+                }
+                *ingress_handshake_committed = true;
+                self.created.fetch_add(1, Ordering::Relaxed);
+                return None;
+            } else {
+                SYN_COOKIES_REJECTED.fetch_add(1, Ordering::Relaxed);
+                // FIX
+            }
+        }
+        self.build_tcp_rst(dst_ip, src_ip, header, payload)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn process_tcp_segment_inner(
         &self,
@@ -11890,187 +12737,7 @@ impl SocketTable {
 
         // RFC 793/5961: Handle RST segments with sequence validation
         if header.flags & TCP_FLAG_RST != 0 {
-            // If we have a connection, validate RST before accepting
-            if let Some(sock) =
-                self.lookup_tcp_conn(net_ns_id, dst_ip, header.dst_port, src_ip, header.src_port)
-            {
-                let mut guard = sock.tcp.lock();
-                if let Some(tcp_state) = guard.as_mut() {
-                    let old_state = tcp_state.control.state;
-
-                    // Validate RST per RFC 5961 Section 3.2.
-                    // In synchronized states, accept RST ONLY if SEG.SEQ == RCV.NXT (exact match).
-                    // In-window but non-exact RSTs trigger a rate-limited challenge ACK.
-                    // Out-of-window RSTs are silently dropped.
-                    let (accept_rst, send_challenge) = match old_state {
-                        TcpState::SynSent => {
-                            // In SYN_SENT, require ACK flag on RST per RFC 793 §3.4.
-                            // Never send challenge ACK — RFC 5961 challenge ACKs are for
-                            // synchronized states only. Bare RST (no ACK) is silently dropped.
-                            let has_ack = header.flags & TCP_FLAG_ACK != 0;
-                            let matches_fallback = tcp_state.control.tfo_syn_fallback_sent
-                                && header.ack_num == tcp_state.control.iss.wrapping_add(1);
-                            (
-                                has_ack
-                                    && (header.ack_num == tcp_state.control.snd_nxt
-                                        || matches_fallback),
-                                false,
-                            )
-                        }
-                        // Accept RST in SynReceived so
-                        // half-open connections can be aborted and SYN queue
-                        // slots freed. Per RFC 793 Section 3.4, a valid RST
-                        // in SYN_RECEIVED returns the connection to CLOSED.
-                        TcpState::SynReceived
-                        | TcpState::Established
-                        | TcpState::FinWait1
-                        | TcpState::FinWait2
-                        | TcpState::CloseWait
-                        | TcpState::Closing
-                        | TcpState::LastAck => {
-                            // RFC 5961 strict RST validation.
-                            // Only exact seq match accepts RST; in-window triggers challenge ACK.
-                            let wnd = tcp_state.control.rcv_wnd.max(1);
-                            if header.seq_num == tcp_state.control.rcv_nxt {
-                                (true, false)
-                            } else if seq_in_window(header.seq_num, tcp_state.control.rcv_nxt, wnd)
-                            {
-                                (false, true)
-                            } else {
-                                (false, false)
-                            }
-                        }
-                        _ => (false, false), // Silently drop RST in other states
-                    };
-
-                    if !accept_rst {
-                        // Out-of-window RSTs are silently dropped (no challenge ACK).
-                        if !send_challenge {
-                            drop(guard);
-                            return None;
-                        }
-                        // Rate limit challenge ACKs to prevent amplification attacks
-                        // An attacker could send spoofed RST packets at high rate to exhaust
-                        // CPU and bandwidth via unlimited challenge ACK responses.
-                        if !allow_challenge_ack(self.time_wait_now()) {
-                            drop(guard);
-                            return None;
-                        }
-
-                        // IMPROVEMENT: Send challenge ACK per RFC 5961 Section 3.2
-                        // This allows legitimate endpoints to prove their connection state
-                        // while preventing blind RST injection attacks
-                        // Use scaled window advertisement
-                        let advertised_wnd = Self::current_adv_window(&tcp_state.control);
-                        let challenge_seq = tcp_state.control.snd_nxt;
-                        let challenge_ack_num = tcp_state.control.rcv_nxt;
-                        let now_ms = self.time_wait_now();
-
-                        let challenge_ack = Self::build_tcb_segment(
-                            &mut tcp_state.control,
-                            dst_ip,            // Our IP
-                            src_ip,            // Peer IP
-                            header.dst_port,   // Our port
-                            header.src_port,   // Peer port
-                            challenge_seq,     // Our next seq
-                            challenge_ack_num, // Expected peer seq
-                            TCP_FLAG_ACK,
-                            advertised_wnd,
-                            &[],
-                            now_ms,
-                        );
-                        drop(guard);
-                        return Some(challenge_ack);
-                    }
-
-                    // Extend RST cleanup to all synchronized states.
-                    // RFC 793 §3.4 requires a valid RST in any synchronized state
-                    // to immediately close the connection. Previously only SynSent
-                    // and Established triggered cleanup; closing-state RSTs were
-                    // silently ignored, leaving sockets until timer sweep.
-                    if matches!(
-                        old_state,
-                        TcpState::SynSent
-                            | TcpState::SynReceived
-                            | TcpState::Established
-                            | TcpState::FinWait1
-                            | TcpState::FinWait2
-                            | TcpState::CloseWait
-                            | TcpState::Closing
-                            | TcpState::LastAck
-                    ) {
-                        let was_early_tfo = tcp_state.control.tfo_accepted_early;
-                        let was_detached_tfo = tcp_state.control.tfo_detached_from_listener;
-                        tcp_state.control.state = TcpState::Closed;
-                        drop(guard);
-
-                        // Record pending async error for getsockopt(SO_ERROR).
-                        if old_state == TcpState::SynSent {
-                            sock.set_pending_error(111); // ECONNREFUSED
-                        } else if old_state == TcpState::Established
-                            || (old_state == TcpState::SynReceived
-                                && was_early_tfo
-                                && was_detached_tfo)
-                        {
-                            sock.set_pending_error(104); // ECONNRESET
-                        }
-
-                        // When RST aborts an unaccepted early-published TFO child still
-                        // queued in `accept_queue`, mark it closed so `poll_accept_ready`
-                        // retires it instead of handing out a TCB-less descriptor.
-                        if old_state == TcpState::SynReceived && was_early_tfo && !was_detached_tfo
-                        {
-                            sock.mark_closed();
-                        }
-
-                        // When RST aborts a SynReceived connection,
-                        // remove the PendingSyn entry from the listener's SYN
-                        // queue and decrement GLOBAL_HALF_OPEN_COUNT. Without
-                        // this, the slot leaks until SYN timeout (30s), allowing
-                        // an attacker to exhaust the half-open limit.
-                        if old_state == TcpState::SynReceived {
-                            let syn_key = tcp_map_key_from_parts(
-                                net_ns_id,
-                                dst_ip,
-                                header.dst_port,
-                                src_ip,
-                                header.src_port,
-                            );
-                            if let Some(listener) = self.lookup_tcp_listener_owning_syn(
-                                net_ns_id,
-                                src_ip,
-                                header.src_port,
-                                dst_ip,
-                                header.dst_port,
-                                &syn_key,
-                                Some(&sock),
-                            ) {
-                                let mut listen_guard = listener.listen.lock();
-                                if let Some(listen_state) = listen_guard.as_mut() {
-                                    listen_state.take_syn(&syn_key, self);
-                                }
-                            }
-                        }
-
-                        self.cleanup_tcp_connection(&sock);
-                        sock.wake_tcp_waiters();
-
-                        // The RST passed RFC 5961
-                        // validation and closed the TCB; let conntrack retire
-                        // the flow too (it ignores RST itself, R145-4), so a
-                        // reset connection no longer pins its slot.
-                        #[cfg(feature = "conntrack")]
-                        crate::conntrack::ct_commit_tcp_ingress_reset(
-                            net_ns_id.0,
-                            src_ip,
-                            dst_ip,
-                            header.src_port,
-                            header.dst_port,
-                        );
-                    }
-                }
-            }
-            return None;
+            return self.process_tcp_rst_segment(net_ns_id, src_ip, dst_ip, header);
         }
 
         // Capture the conntrack incarnation before looking up the socket.
@@ -12120,484 +12787,15 @@ impl SocketTable {
 
                     // Pure SYN (without ACK) indicates new connection request
                     if is_syn && !is_ack {
-                        // Look up listener within the specified namespace (SO_REUSEPORT hashed)
-                        if let Some(listener) = self.lookup_tcp_listener_for_flow(
+                        return self.process_tcp_passive_syn(
                             net_ns_id,
                             src_ip,
-                            header.src_port,
                             dst_ip,
-                            header.dst_port,
-                        ) {
-                            // Evaluate receive policy (cgroup ingress, socket BPF filter, LSM
-                            // hook_net_recv) BEFORE acquiring `listener.listen` so TFO SYN data
-                            // cannot bypass receive filters or violate lock ordering.
-                            let tfo_payload_policy_ok = if !payload.is_empty()
-                                && listener.tcp_fastopen_qlen() > 0
-                                && options.fastopen.is_some()
-                            {
-                                let cgroup_ok = bpf_net_hooks().map_or(true, |hooks| {
-                                    !hooks.has_active_cgroup_inet()
-                                        || hooks.run_cgroup_inet_ingress(
-                                            listener.cgroup_id,
-                                            payload,
-                                            2,
-                                            6,
-                                        )
-                                });
-                                let bpf_ok = listener.eval_bpf_filter(
-                                    payload,
-                                    &BpfPktMeta {
-                                        pkt_type: 0,
-                                        protocol: crate::ethernet::ETHERTYPE_IPV4 as u32,
-                                        ifindex: 0,
-                                    },
-                                ) != Some(0);
-                                let lsm_ok = if cgroup_ok && bpf_ok {
-                                    let mut recv_ctx = self.ctx_from_socket(&listener);
-                                    recv_ctx.remote = ipv4_to_u64(src_ip.0);
-                                    recv_ctx.remote_port = header.src_port;
-                                    hook_net_recv(&listener.label.creator, &recv_ctx, payload.len())
-                                        .is_ok()
-                                } else {
-                                    false
-                                };
-                                cgroup_ok && bpf_ok && lsm_ok
-                            } else {
-                                false
-                            };
-                            let mut listen_guard = listener.listen.lock();
-                            if let Some(listen_state) = listen_guard.as_mut() {
-                                let syn_key = tcp_map_key_from_parts(
-                                    listener.net_ns_id,
-                                    dst_ip,
-                                    header.dst_port,
-                                    src_ip,
-                                    header.src_port,
-                                );
-
-                                // Handle retransmitted SYN: resend cached SYN-ACK
-                                if let Some(existing) = listen_state.get_syn(&syn_key) {
-                                    let retry =
-                                        Self::try_clone_wire_segment(existing.syn_ack.as_slice())?;
-                                    let token =
-                                        next_nonzero_generation(&NEXT_TCP_EGRESS_TOKEN).ok()?;
-                                    {
-                                        let mut child_tcp = existing.sock.tcp.lock();
-                                        let child_state = child_tcp.as_mut()?;
-                                        if child_state.control.state != TcpState::SynReceived
-                                            || child_state.control.passive_egress_confirmed
-                                        {
-                                            return None;
-                                        }
-                                        child_state.control.pending_reply_token = Some(token);
-                                    }
-                                    *reply_binding =
-                                        Some(self.bind_tcp_reply(&existing.sock, token));
-                                    return Some(retry);
-                                }
-
-                                // Get current timestamp for SYN cookie timing
-                                let now_ms = self.time_wait_now();
-
-                                // Select MSS for SYN cookie (used in both paths)
-                                let (mss_index, cookie_mss) = syn_cookie_select_mss(options.mss);
-
-                                // Determine if we should fall back to SYN cookies.
-                                // When the global connection limit is reached, use stateless
-                                // SYN-ACK instead of silently dropping.  This ensures legitimate
-                                // clients can still complete handshakes once connection slots
-                                // free up, while attackers gain no DoS advantage.
-                                let mut force_syn_cookie = false;
-                                {
-                                    let mut conns = self.tcp_conns.lock();
-                                    self.conns_retain_accounted(&mut conns);
-                                    if conns.len() >= TCP_MAX_ACTIVE_CONNECTIONS {
-                                        // Global active connection limit reached —
-                                        // fall back to SYN cookies instead of dropping the SYN.
-                                        force_syn_cookie = true;
-                                    }
-                                    // Check if 4-tuple already exists (race condition guard)
-                                    if conns.get(&syn_key).and_then(|w| w.upgrade()).is_some() {
-                                        return None;
-                                    }
-                                }
-
-                                // SYN Cookie Path — use stateless SYN-ACK when:
-                                // 1. Per-listener SYN backlog is full (original condition), OR
-                                // 2. Global active connection limit is reached (new condition)
-                                // SYN cookies require zero per-connection state, providing
-                                // graceful degradation instead of silent SYN drops.
-                                if force_syn_cookie
-                                    || listen_state.syn_queue.len() >= listen_state.syn_backlog
-                                {
-                                    // Rate limit stateless SYN-cookie SYN-ACK
-                                    // generation to reduce spoofed-source reflection.
-                                    if !allow_syn_cookie_ack(now_ms) {
-                                        return None;
-                                    }
-
-                                    // Generate SYN cookie ISN (encodes 4-tuple, time, MSS)
-                                    let cookie_iss = generate_syn_cookie_isn(
-                                        now_ms,
-                                        dst_ip,
-                                        header.dst_port,
-                                        src_ip,
-                                        header.src_port,
-                                        mss_index,
-                                    );
-
-                                    // Build SYN-ACK with cookie ISN and MSS option
-                                    // Note: Window scaling is NOT preserved in SYN cookies
-                                    let syn_ack_options = [TcpOptionKind::Mss(cookie_mss)];
-                                    if self.passive_syn_ack_build_faulted() {
-                                        return None;
-                                    }
-                                    let syn_ack = match try_build_tcp_segment_with_options(
-                                        dst_ip,
-                                        src_ip,
-                                        header.dst_port,
-                                        header.src_port,
-                                        cookie_iss,
-                                        header.seq_num.wrapping_add(1), // ACK = IRS + 1
-                                        TCP_FLAG_SYN | TCP_FLAG_ACK,
-                                        TCP_DEFAULT_WINDOW, // Unscaled window
-                                        &syn_ack_options,
-                                        &[],
-                                    ) {
-                                        Ok(segment) => segment,
-                                        Err(_) => return None,
-                                    };
-                                    // Count only a cookie whose complete
-                                    // option-bearing SYN-ACK was actually prepared.
-                                    SYN_COOKIES_GENERATED.fetch_add(1, Ordering::Relaxed);
-
-                                    // REVIEW FIX: ingress already created
-                                    // the SYN flow. The returned SYN-ACK advances it
-                                    // only in transmit_prepared_reply after queueing.
-                                    return Some(syn_ack);
-                                }
-
-                                // Build the complete child privately with ID 0.
-                                // The real ID and every registry/counter publication are committed
-                                // together below, after all fallible Arc/TCB/cache allocations.
-                                let child = match SocketState::try_new_arc(
-                                    0,
-                                    listener.domain,
-                                    listener.ty,
-                                    listener.proto,
-                                    listener.label,
-                                    listener.net_ns_id,
-                                ) {
-                                    Ok(child) => child,
-                                    Err(_) => return None,
-                                };
-
-                                // Set local and remote addresses
-                                child.bind_local(dst_ip, header.dst_port);
-                                child.set_remote(src_ip, header.src_port);
-
-                                // Generate server ISN using the secure ISN generator
-                                let iss =
-                                    generate_isn(dst_ip, header.dst_port, src_ip, header.src_port);
-
-                                // Inherit listener's TCP congestion control algorithm
-                                let inherited_cc = listener.tcp_congestion();
-                                child.set_tcp_congestion(inherited_cc);
-
-                                // Create server-side TCB in SynReceived state
-                                let mut tcb = TcpControlBlock::new_server(
-                                    dst_ip,
-                                    header.dst_port,
-                                    src_ip,
-                                    header.src_port,
-                                    iss,
-                                    header.seq_num,
-                                );
-                                tcb.set_congestion_algorithm(inherited_cc);
-
-                                // Set MSS from negotiated value
-                                tcb.snd_mss = cookie_mss;
-                                tcb.rcv_mss = cookie_mss;
-                                tcb.cwnd = initial_cwnd(cookie_mss);
-                                // RFC 7323 §2.2 / RFC 7413 §4.2: initialize peer's unscaled
-                                // send window from the SYN so an early-accepted TFO child can
-                                // immediately write response bytes before the final 3WHS ACK.
-                                tcb.snd_wnd = decode_window(header.window, 0);
-                                tcb.snd_wl1 = header.seq_num;
-
-                                // RFC 7323 Window Scaling - process WSopt from incoming SYN
-                                // If client sent WSopt, we should respond with our own WSopt
-                                if let Some(peer_scale) = options.window_scale {
-                                    tcb.snd_wscale = peer_scale.min(TCP_MAX_WINDOW_SCALE);
-                                    tcb.wscale_received = true;
-                                    // Calculate our scale factor for outgoing window advertisements
-                                    tcb.rcv_wscale = calc_wscale(tcb.rcv_wnd);
-                                    tcb.wscale_requested = true;
-                                }
-
-                                // RFC 2018: SACK negotiation — record peer's SACK-Permitted
-                                // and advertise our own capability in the SYN-ACK.
-                                if options.sack_permitted {
-                                    tcb.sack_received = true;
-                                }
-                                tcb.sack_requested = true;
-
-                                // RFC 7323 Timestamps negotiation: echo peer TSval if offered.
-                                let syn_now_ms = self.time_wait_now();
-                                let peer_ts_opt = if let Some((peer_tsval, _)) = options.timestamps
-                                {
-                                    tcb.ts_requested = true;
-                                    tcb.ts_enabled = true;
-                                    tcb.ts_recent = peer_tsval;
-                                    tcb.ts_recent_age_ms = syn_now_ms;
-                                    tcb.last_ack_sent = tcb.rcv_nxt;
-                                    tcb.last_activity = syn_now_ms;
-                                    Some(TcpOptionKind::Timestamps {
-                                        ts_val: tcb.current_ts_val(syn_now_ms),
-                                        ts_ecr: peer_tsval,
-                                    })
-                                } else {
-                                    None
-                                };
-
-                                // RFC 7413 TCP Fast Open (server side):
-                                // - If listener has `TCP_FASTOPEN` enabled (`qlen > 0`) and SYN carries
-                                //   kind=34:
-                                //   * Valid 8-byte cookie + payload + receive policy ok + pending TFO
-                                //     below `qlen` and accept backlog -> enqueue SYN payload directly
-                                //     into `tcb.recv_buffer`, mark `tcb.tfo_child = true`, and
-                                //     acknowledge `seq + 1 + payload.len()`.
-                                //   * Cookie request (`len == 0`) or invalid cookie -> ignore any SYN
-                                //     payload and issue a fresh 8-byte cookie in the SYN-ACK.
-                                let mut syn_ack_ack_num = header.seq_num.wrapping_add(1);
-                                let mut syn_ack_tfo_opt: Option<TcpOptionKind> = None;
-                                let tfo_qlen = listener.tcp_fastopen_qlen();
-                                if tfo_qlen > 0 {
-                                    if let Some((req_cookie, req_len)) = options.fastopen {
-                                        let peer_key = crate::tcp::tfo_peer_key_v4(src_ip);
-                                        let valid_cookie = usize::from(req_len)
-                                            == crate::tcp::TCP_FASTOPEN_COOKIE_LEN
-                                            && crate::tcp::validate_tfo_cookie(
-                                                listener.net_ns_id.0,
-                                                peer_key,
-                                                &req_cookie[..crate::tcp::TCP_FASTOPEN_COOKIE_LEN],
-                                            );
-                                        if valid_cookie {
-                                            if tfo_payload_policy_ok
-                                                && listen_state.tfo_pending.load(Ordering::Acquire)
-                                                    < tfo_qlen
-                                                && listen_state.accept_queue.len()
-                                                    < listen_state.accept_backlog
-                                                && !payload.is_empty()
-                                                && payload.len() <= usize::from(cookie_mss)
-                                                && payload.len() <= tcb.rcv_wnd as usize
-                                            {
-                                                if let Ok(reserved) = self
-                                                    .try_reserve_ns_recv_staged(
-                                                        listener.net_ns_id,
-                                                        payload.len(),
-                                                    )
-                                                {
-                                                    if tcb
-                                                        .recv_buffer
-                                                        .try_extend_from_slice(payload)
-                                                        .is_ok()
-                                                    {
-                                                        // Transfer the staged namespace recv quota
-                                                        // directly into the child's mirror so no
-                                                        // concurrent socket can evict a zero slot.
-                                                        tcb.ns_charged_recv_bytes = reserved;
-                                                        tcb.tfo_child = true;
-                                                        tcb.rcv_nxt = tcb
-                                                            .rcv_nxt
-                                                            .wrapping_add(payload.len() as u32);
-                                                        syn_ack_ack_num = tcb.rcv_nxt;
-                                                    } else {
-                                                        self.uncharge_ns_recv_residual(
-                                                            listener.net_ns_id,
-                                                            reserved,
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                        } else if let Some(fresh) = crate::tcp::generate_tfo_cookie(
-                                            listener.net_ns_id.0,
-                                            peer_key,
-                                        ) {
-                                            let mut c16 = [0u8; 16];
-                                            c16[..crate::tcp::TCP_FASTOPEN_COOKIE_LEN]
-                                                .copy_from_slice(&fresh);
-                                            syn_ack_tfo_opt = Some(TcpOptionKind::FastOpen {
-                                                cookie: c16,
-                                                len: crate::tcp::TCP_FASTOPEN_COOKIE_LEN as u8,
-                                            });
-                                        }
-                                    }
-                                }
-
-                                let tfo_charged = tcb.ns_charged_recv_bytes;
-                                if child.attach_tcp(tcb).is_err() {
-                                    self.uncharge_ns_recv_residual(listener.net_ns_id, tfo_charged);
-                                    return None;
-                                }
-
-                                // Calculate window for SYN-ACK (unscaled per RFC 7323)
-                                // RFC 7323 Section 2.2: The window field in SYN and SYN-ACK
-                                // segments is never scaled; scaling takes effect only after
-                                // the SYN exchange is complete.
-                                let syn_ack_wnd = {
-                                    let guard = child.tcp.lock();
-                                    if let Some(ts) = guard.as_ref() {
-                                        encode_window(
-                                        ts.control
-                                            .rcv_wnd
-                                            .saturating_sub(ts.control.recv_buffer.len() as u32),
-                                        0,
-                                        true,
-                                    )
-                                    } else {
-                                        TCP_DEFAULT_WINDOW
-                                    }
-                                };
-
-                                // Build SYN-ACK segment with MSS, SACK-Permitted, optional WSopt,
-                                // optional RFC 7323 Timestamps, and optional RFC 7413 TFO cookie.
-                                // RFC 793: SYN consumes 1 sequence number (+ any accepted TFO payload).
-                                if self.passive_syn_ack_build_faulted() {
-                                    return None;
-                                }
-                                let mut syn_ack_opts = [const { TcpOptionKind::Nop }; 7];
-                                let mut opt_count = 0usize;
-                                syn_ack_opts[opt_count] = TcpOptionKind::Mss(cookie_mss);
-                                opt_count += 1;
-                                if options.window_scale.is_some() {
-                                    let our_scale = {
-                                        let guard = child.tcp.lock();
-                                        guard.as_ref().map(|ts| ts.control.rcv_wscale).unwrap_or(0)
-                                    };
-                                    syn_ack_opts[opt_count] = TcpOptionKind::WindowScale(our_scale);
-                                    opt_count += 1;
-                                }
-                                syn_ack_opts[opt_count] = TcpOptionKind::SackPermitted;
-                                opt_count += 1;
-                                if let Some(ts_opt) = peer_ts_opt {
-                                    syn_ack_opts[opt_count] = TcpOptionKind::Nop;
-                                    opt_count += 1;
-                                    syn_ack_opts[opt_count] = TcpOptionKind::Nop;
-                                    opt_count += 1;
-                                    syn_ack_opts[opt_count] = ts_opt;
-                                    opt_count += 1;
-                                }
-                                if let Some(tfo_opt) = syn_ack_tfo_opt {
-                                    syn_ack_opts[opt_count] = tfo_opt;
-                                    opt_count += 1;
-                                }
-                                let syn_ack = try_build_tcp_segment_with_options(
-                                    dst_ip,
-                                    src_ip,
-                                    header.dst_port,
-                                    header.src_port,
-                                    iss,
-                                    syn_ack_ack_num,
-                                    TCP_FLAG_SYN | TCP_FLAG_ACK,
-                                    syn_ack_wnd,
-                                    &syn_ack_opts[..opt_count],
-                                    &[],
-                                );
-                                // A passive child must not become
-                                // observable unless its initial and cached SYN-ACK
-                                // are both complete. In particular, option
-                                // serialization OOM cannot publish a TCB that claims
-                                // window-scale/SACK state absent from the wire.
-                                let syn_ack = match syn_ack {
-                                    Ok(segment) => segment,
-                                    Err(_) => return None,
-                                };
-
-                                // Register connection for demux.
-                                // Charge the per-namespace connection budget bound
-                                // to this tcp_conns insertion. If the tenant is already at
-                                // its connection cap, skip the insert + SYN queue and fall
-                                // back to stateless SYN cookies (handled below), exactly
-                                // like the global half-open / queue_syn failure path.
-                                let cached_syn_ack = match WirePacket::try_copy_from_slice(&syn_ack)
-                                {
-                                    Ok(cached) => cached,
-                                    Err(_) => return None,
-                                };
-
-                                let token = match next_nonzero_generation(&NEXT_TCP_EGRESS_TOKEN) {
-                                    Ok(token) => token,
-                                    Err(_) => return None,
-                                };
-                                {
-                                    let mut child_tcp = child.tcp.lock();
-                                    let Some(child_state) = child_tcp.as_mut() else {
-                                        return None;
-                                    };
-                                    child_state.control.pending_reply_token = Some(token);
-                                }
-                                // Pass the sole Arc owner into try_publish_pending_syn_child
-                                // so Arc::get_mut succeeds, assigns the real socket ID, and returns
-                                // the published handle for reply_binding.
-                                if let Some(binding_owner) = self.try_publish_pending_syn_child(
-                                    listen_state,
-                                    syn_key,
-                                    child,
-                                    cached_syn_ack,
-                                    now_ms,
-                                ) {
-                                    self.created.fetch_add(1, Ordering::Relaxed);
-                                    // REVIEW FIX: child publication records
-                                    // the accepted ingress SYN, not an unsent SYN-ACK.
-                                    // Conntrack transition is deferred to device queue.
-                                    *reply_binding =
-                                        Some(self.bind_tcp_reply(&binding_owner, token));
-                                    return Some(syn_ack);
-                                }
-
-                                // Publication/admission failed without leaving a live ID,
-                                // counter, or registry entry. Fall back statelessly.
-
-                                // Fall back to stateless SYN cookie SYN-ACK
-                                // Rate limit fallback SYN-cookie path as well.
-                                if !allow_syn_cookie_ack(now_ms) {
-                                    return None;
-                                }
-                                let cookie_iss = generate_syn_cookie_isn(
-                                    now_ms,
-                                    dst_ip,
-                                    header.dst_port,
-                                    src_ip,
-                                    header.src_port,
-                                    mss_index,
-                                );
-                                let syn_ack_options = [TcpOptionKind::Mss(cookie_mss)];
-                                if self.passive_syn_ack_build_faulted() {
-                                    return None;
-                                }
-                                let cookie_syn_ack = match try_build_tcp_segment_with_options(
-                                    dst_ip,
-                                    src_ip,
-                                    header.dst_port,
-                                    header.src_port,
-                                    cookie_iss,
-                                    header.seq_num.wrapping_add(1),
-                                    TCP_FLAG_SYN | TCP_FLAG_ACK,
-                                    TCP_DEFAULT_WINDOW,
-                                    &syn_ack_options,
-                                    &[],
-                                ) {
-                                    Ok(segment) => segment,
-                                    Err(_) => return None,
-                                };
-                                // Count only successfully built cookie replies.
-                                SYN_COOKIES_GENERATED.fetch_add(1, Ordering::Relaxed);
-                                // REVIEW FIX: the fallback cookie remains
-                                // stateless until its admitted reply is queued.
-                                return Some(cookie_syn_ack);
-                            }
-                        }
+                            header,
+                            payload,
+                            options,
+                            reply_binding,
+                        );
                     }
 
                     // SYN Cookie Validation Path: If this is an ACK with no half-open
@@ -12606,185 +12804,14 @@ impl SocketTable {
                     let is_syn = header.flags & TCP_FLAG_SYN != 0;
 
                     if is_ack && !is_syn {
-                        // Look up listener within the specified namespace (SO_REUSEPORT hashed)
-                        if let Some(listener) = self.lookup_tcp_listener_for_flow(
+                        return self.process_tcp_syn_cookie_ack(
                             net_ns_id,
                             src_ip,
-                            header.src_port,
                             dst_ip,
-                            header.dst_port,
-                        ) {
-                            let now_ms = self.time_wait_now();
-
-                            // The cookie ISN is (ACK number - 1) since we sent SYN-ACK with ISN,
-                            // and client ACK should acknowledge ISN+1
-                            let cookie_isn = header.ack_num.wrapping_sub(1);
-
-                            if let Some(cookie_data) = validate_syn_cookie(
-                                now_ms,
-                                cookie_isn,
-                                dst_ip,
-                                header.dst_port,
-                                src_ip,
-                                header.src_port,
-                            ) {
-                                SYN_COOKIES_VALIDATED.fetch_add(1, Ordering::Relaxed);
-                                // Security: Final ACK must exactly acknowledge our SYN (ISS + 1)
-                                // This prevents attacks with forged ACK numbers that could
-                                // corrupt send-window accounting
-                                if header.ack_num != cookie_data.iss.wrapping_add(1) {
-                                    return self.build_tcp_rst(dst_ip, src_ip, header, payload);
-                                }
-
-                                // Security: SYN-cookie completion must be a pure ACK (no data)
-                                // Accepting data here would silently drop or misorder it
-                                // and increase attack surface for injection attacks
-                                if !payload.is_empty() {
-                                    return self.build_tcp_rst(dst_ip, src_ip, header, payload);
-                                }
-
-                                // Valid SYN cookie - create connection
-                                let syn_key = tcp_map_key_from_parts(
-                                    listener.net_ns_id,
-                                    dst_ip,
-                                    header.dst_port,
-                                    src_ip,
-                                    header.src_port,
-                                );
-
-                                // Check limits before creating connection.
-                                // When at capacity, attempt TIME_WAIT eviction so that
-                                // validated SYN cookie completions are not silently
-                                // dropped under sustained load.
-                                {
-                                    let mut conns = self.tcp_conns.lock();
-                                    self.conns_retain_accounted(&mut conns);
-                                    // Check for duplicate first (race condition guard)
-                                    if conns.get(&syn_key).and_then(|w| w.upgrade()).is_some() {
-                                        return None;
-                                    }
-                                    if conns.len() >= TCP_MAX_ACTIVE_CONNECTIONS {
-                                        // Release lock — try_evict needs it internally.
-                                        drop(conns);
-                                        if !self.try_evict_time_wait_for_cookie(now_ms) {
-                                            // Genuinely no capacity even after eviction.
-                                            return None;
-                                        }
-                                        // Re-check under fresh lock: another core may have
-                                        // consumed the freed slot or inserted a duplicate.
-                                        let mut conns = self.tcp_conns.lock();
-                                        self.conns_retain_accounted(&mut conns);
-                                        if conns.len() >= TCP_MAX_ACTIVE_CONNECTIONS {
-                                            return None;
-                                        }
-                                        if conns.get(&syn_key).and_then(|w| w.upgrade()).is_some() {
-                                            return None;
-                                        }
-                                    }
-                                }
-
-                                // Check accept queue capacity
-                                {
-                                    let mut listen_guard = listener.listen.lock();
-                                    if let Some(listen_state) = listen_guard.as_mut() {
-                                        if listen_state.accept_queue.len()
-                                            >= listen_state.accept_backlog
-                                        {
-                                            // Accept queue full - send RST
-                                            return self
-                                                .build_tcp_rst(dst_ip, src_ip, header, payload);
-                                        }
-                                        if listen_state.accept_queue.ensure_capacity_for(1).is_err()
-                                        {
-                                            return self
-                                                .build_tcp_rst(dst_ip, src_ip, header, payload);
-                                        }
-                                    }
-                                }
-
-                                // As in the stateful SYN path, construct a
-                                // private ID-0 child. The transaction helper assigns the real
-                                // ID only after all TCB/waiter/map backing is prepared.
-                                let child = match SocketState::try_new_arc(
-                                    0,
-                                    listener.domain,
-                                    listener.ty,
-                                    listener.proto,
-                                    listener.label,
-                                    listener.net_ns_id,
-                                ) {
-                                    Ok(child) => child,
-                                    Err(_) => {
-                                        return self.build_tcp_rst(dst_ip, src_ip, header, payload)
-                                    }
-                                };
-
-                                let inherited_cc = listener.tcp_congestion();
-                                child.set_tcp_congestion(inherited_cc);
-                                child.bind_local(dst_ip, header.dst_port);
-                                child.set_remote(src_ip, header.src_port);
-
-                                // Create TCB in Established state (handshake completed via cookie)
-                                // The IRS (Initial Receive Sequence) was header.seq_num in the original SYN
-                                // which is now header.seq_num - 1 (they sent +1 in their ACK)
-                                let irs = header.seq_num.wrapping_sub(1);
-                                let mut tcb = TcpControlBlock::new_server(
-                                    dst_ip,
-                                    header.dst_port,
-                                    src_ip,
-                                    header.src_port,
-                                    cookie_data.iss,
-                                    irs,
-                                );
-                                tcb.set_congestion_algorithm(inherited_cc);
-
-                                // SYN cookie connections do not negotiate window
-                                // scaling. Cap rcv_wnd to what can be advertised in the 16-bit
-                                // TCP window field without WSopt. Without this cap, the stack
-                                // accepts up to 256 KiB per connection while only advertising
-                                // 64 KiB, enabling 4x memory amplification under SYN flood.
-                                if !tcb.wscale_enabled() {
-                                    tcb.rcv_wnd = tcb.rcv_wnd.min(u16::MAX as u32);
-                                }
-
-                                // Set MSS from cookie
-                                tcb.snd_mss = cookie_data.mss;
-                                tcb.rcv_mss = cookie_data.mss;
-                                tcb.cwnd = initial_cwnd(cookie_data.mss);
-
-                                // Update sequence numbers: our SYN consumed 1 byte
-                                tcb.snd_nxt = cookie_data.iss.wrapping_add(1);
-                                tcb.snd_una = cookie_data.iss;
-
-                                // Initialize send window from their ACK
-                                // Note: No window scaling for SYN cookie connections
-                                tcb.snd_wnd = decode_window(header.window, 0);
-                                tcb.snd_wl1 = header.seq_num;
-                                tcb.snd_wl2 = header.ack_num;
-
-                                // Transition directly to Established (cookie validated)
-                                tcb.state = TcpState::Established;
-                                tcb.established_at = now_ms;
-                                tcb.last_activity = now_ms;
-
-                                // Process the ACK to update snd_una
-                                handle_ack(&mut tcb, header.ack_num, now_ms);
-
-                                if child.attach_tcp(tcb).is_err() {
-                                    return self.build_tcp_rst(dst_ip, src_ip, header, payload);
-                                }
-
-                                if !self.try_publish_cookie_child(&listener, syn_key, child) {
-                                    return self.build_tcp_rst(dst_ip, src_ip, header, payload);
-                                }
-                                *ingress_handshake_committed = true;
-                                self.created.fetch_add(1, Ordering::Relaxed);
-                                return None;
-                            } else {
-                                SYN_COOKIES_REJECTED.fetch_add(1, Ordering::Relaxed);
-                                // FIX
-                            }
-                        }
+                            header,
+                            payload,
+                            ingress_handshake_committed,
+                        );
                     }
 
                     // No connection found - send RST per RFC 793
