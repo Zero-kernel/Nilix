@@ -105,7 +105,7 @@ else
     for candidate_url in "${DOWNLOAD_URLS[@]}"; do
         rm -f "$TMP_ARCHIVE"
         echo "Fetching $SUITE ($VERSION) from $candidate_url..."
-        if ! curl \
+        if curl \
             --fail \
             --silent \
             --show-error \
@@ -118,6 +118,8 @@ else
             --max-time 120 \
             --output "$TMP_ARCHIVE" \
             "$candidate_url"; then
+            :
+        else
             last_curl_status=$?
             echo "CONFORMANCE-FETCH WARNING: source unavailable (curl exit $last_curl_status): $candidate_url" >&2
             continue
