@@ -1231,6 +1231,12 @@ pub trait MmapFileBacking: Send + Sync {
         Ok(())
     }
 
+    /// Optional physical MMIO aperture `(phys_base, size_bytes)` for zero-copy
+    /// device `mmap(MAP_SHARED)` (e.g. `/dev/fb0` GOP framebuffer).
+    fn mmio_phys_range(&self) -> Option<(u64, u64)> {
+        None
+    }
+
     /// Notify backing inode when a `MAP_SHARED` mapping attaches/detaches.
     fn on_shared_mmap_attach(&self) {}
     fn on_shared_mmap_detach(&self) {}
@@ -4040,6 +4046,11 @@ pub struct FdState {
     /// Process-locked transaction that migrates the charge.
     pub(crate) charge_cgroup: crate::cgroup::CgroupId,
 
+    /// Bitmask of file descriptors installed by `execve`/`execveat` as permanently
+    /// write-sealed IMA-appraised script bindings (`/dev/fd/<N>`). Cleared automatically
+    /// whenever the descriptor is closed, replaced, or recycled.
+    pub(crate) appraised_script_fds: [u64; FD_RESERVATION_WORDS],
+
     /// step 2: tasks holding this table. The task whose exit
     /// drops it to zero closes the descriptors and returns the charge; the
     /// others leave the table to their siblings.
@@ -4056,6 +4067,7 @@ impl FdState {
             fd_reservations_charged_count: 0,
             fds_charged_count: 0, // No fds charged at construction
             charge_cgroup: 0,
+            appraised_script_fds: [0; FD_RESERVATION_WORDS],
             owners: 1,
         }
     }
@@ -4127,6 +4139,7 @@ impl FilesTable {
             state.fd_reservations_charged_count = 0;
             state.fds_charged_count = 0;
             state.charge_cgroup = 0;
+            state.appraised_script_fds.fill(0);
             state.owners = 1;
             old_fds
         };
@@ -4278,7 +4291,35 @@ impl FdState {
     }
 
     #[inline]
+    pub(crate) fn is_appraised_script_fd(&self, fd: i32) -> bool {
+        if !(0..MAX_FD).contains(&fd) {
+            return false;
+        }
+        let fd = fd as usize;
+        self.appraised_script_fds
+            .get(fd / 64)
+            .is_some_and(|word| word & (1u64 << (fd % 64)) != 0)
+    }
+
+    #[inline]
+    pub(crate) fn set_appraised_script_fd(&mut self, fd: i32, pinned: bool) {
+        if !(0..MAX_FD).contains(&fd) {
+            return;
+        }
+        let fd = fd as usize;
+        if let Some(word) = self.appraised_script_fds.get_mut(fd / 64) {
+            let mask = 1u64 << (fd % 64);
+            if pinned {
+                *word |= mask;
+            } else {
+                *word &= !mask;
+            }
+        }
+    }
+
+    #[inline]
     fn remove_fd_entry_preserving_reservations(&mut self, fd: i32) -> Option<FileDescriptor> {
+        self.set_appraised_script_fd(fd, false);
         if self.fd_reservations_charged_count == 0 {
             self.fd_table.remove(&fd)
         } else {
@@ -4601,6 +4642,7 @@ impl FdState {
         }
         // Occupied → insert returns the old entry (its charge is reused, count
         // unchanged); empty → returns None.
+        self.set_appraised_script_fd(fd, false);
         let displaced = if occupied {
             self.fd_table
                 .try_insert(fd, desc)
@@ -4885,6 +4927,7 @@ impl FdState {
         if !self.cloexec_fds.is_empty() {
             let _ = self.cloexec_fds.remove_retaining_capacity(&fd);
         }
+        self.set_appraised_script_fd(fd, false);
         let removed = if self.fd_table.len() > 1 {
             self.fd_table.remove_retaining_capacity(&fd)
         } else {
@@ -4943,6 +4986,7 @@ impl FdState {
             if has_cloexec {
                 let _ = self.cloexec_fds.remove_retaining_capacity(&fd);
             }
+            self.set_appraised_script_fd(fd, false);
             let removed = if self.fd_table.len() > 1 {
                 self.fd_table.remove_retaining_capacity(&fd)
             } else {
@@ -5033,6 +5077,7 @@ impl FdState {
         if !self.cloexec_fds.is_empty() {
             let _ = self.cloexec_fds.remove_retaining_capacity(&fd);
         }
+        self.set_appraised_script_fd(fd, false);
         let removed = if self.fd_table.len() > 1 {
             self.fd_table.remove_retaining_capacity(&fd)
         } else {
@@ -7874,6 +7919,19 @@ impl Process {
         Some(FdRef { _files: files, ptr })
     }
 
+    /// Return the lowest published open file descriptor `>= min_fd` for resumable
+    /// `/dev/fd` directory enumeration without allocating.
+    pub fn next_open_fd_from(&self, min_fd: i32) -> Option<i32> {
+        let start = min_fd.max(0);
+        let files = self.files.lock();
+        let next = files
+            .fd_table
+            .range(start..)
+            .find(|(&fd, _)| !files.fd_is_reserved(fd))
+            .map(|(&fd, _)| fd);
+        next
+    }
+
     /// 移除并返回指定 fd 的描述符
     ///
     /// 关闭文件描述符时使用，描述符的 Drop 会自动处理资源清理
@@ -8064,7 +8122,11 @@ impl Process {
                 return Err((SyscallError::EMFILE, cloned_fds, None));
             }
             while let Some((fd, desc)) = cloned_fds.pop() {
+                let was_appraised = old_state.is_appraised_script_fd(fd);
                 let _ = new_state.fd_table.insert_unique_reserved(fd, desc);
+                if was_appraised {
+                    new_state.set_appraised_script_fd(fd, true);
+                }
             }
             for fd in old_state.cloexec_fds.iter() {
                 if keep_fd(fd) {
@@ -9546,6 +9608,11 @@ pub struct PreparedExePath {
 }
 
 impl PreparedExePath {
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        self.entry.as_str()
+    }
+
     pub fn try_new(
         raw: &str,
         file: Option<Arc<dyn crate::fs_context::FsExecFileHandle>>,
@@ -13401,18 +13468,28 @@ pub fn request_exit_group_atomic(
     marked
 }
 
+/// Kernel-held, pre-populated, write-sealed read-only script memfd waiting to be
+/// published into the exec'ing task's private FD table once sibling access ends.
+pub struct PendingAppraisedScript {
+    pub(crate) argv_index: Option<usize>,
+    pub(crate) prepared: crate::syscall::PreparedVfsOpen,
+}
+
 /// exec step 2: an exec that a non-leader T hands its group leader L,
 /// which runs it under the group's PID (the PID fixes the kernel stack and
 /// every PID-keyed registration, so T cannot take it over). Built by T,
 /// stored only in L's PCB, taken only by L.
 pub struct ExecHandoff {
     pub(crate) elf_data: crate::elf_loader::ExecImage,
+    pub(crate) interp_data: Option<crate::elf_loader::ExecImage>,
     pub(crate) argv: Vec<Vec<u8>>,
     pub(crate) envp: Vec<Vec<u8>>,
     pub(crate) execfn: Vec<u8>,
     /// N4: Pre-admitted VFS-resolved canonical `/proc/[pid]/exe` path for the
     /// final ELF leaf (`None` for anonymous `sys_spawn_image`).
     pub(crate) exe_path: Option<PreparedExePath>,
+    /// Unpublished, sealed IMA-appraised script descriptors transferred to the leader.
+    pub(crate) pending_scripts: Vec<PendingAppraisedScript>,
     pub(crate) thread: HandoffThreadState,
     /// The exec front-end's staging admission; held until L's exec returns.
     pub(crate) peak: Option<mm::TransientPeakGuard>,
@@ -13499,20 +13576,24 @@ impl ExecHandoff {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_new(
         elf_data: crate::elf_loader::ExecImage,
+        interp_data: Option<crate::elf_loader::ExecImage>,
         argv: Vec<Vec<u8>>,
         envp: Vec<Vec<u8>>,
         execfn: Vec<u8>,
         exe_path: Option<PreparedExePath>,
+        pending_scripts: Vec<PendingAppraisedScript>,
         thread: HandoffThreadState,
         peak: Option<mm::TransientPeakGuard>,
         stub_va: u64,
     ) -> Result<Box<Self>, AllocError> {
         Box::try_new(Self {
             elf_data,
+            interp_data,
             argv,
             envp,
             execfn,
             exe_path,
+            pending_scripts,
             thread,
             peak,
             stub_va,
@@ -13799,12 +13880,15 @@ pub fn poll_exec_handoff(leader: &ProcessArc) -> HandoffPoll {
 /// has been installed.
 pub struct TakenExecHandoff {
     pub elf_data: crate::elf_loader::ExecImage,
+    pub interp_data: Option<crate::elf_loader::ExecImage>,
     pub argv: Vec<Vec<u8>>,
     pub envp: Vec<Vec<u8>>,
     pub execfn: Vec<u8>,
     /// N4: Pre-admitted VFS-resolved canonical `/proc/[pid]/exe` path
     /// (`None` for anonymous `sys_spawn_image`).
     pub exe_path: Option<PreparedExePath>,
+    /// Unpublished, sealed IMA-appraised script descriptors transferred to the leader.
+    pub pending_scripts: Vec<PendingAppraisedScript>,
     /// The exec'ing thread's staging admission; drop after the exec.
     pub peak: Option<mm::TransientPeakGuard>,
     /// Former global TID of the exec'ing non-leader thread (for `PTRACE_EVENT_EXEC`).
@@ -13835,10 +13919,12 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
         let handoff = take_handoff_locked(&mut proc)?;
         let ExecHandoff {
             elf_data,
+            interp_data,
             argv,
             envp,
             execfn,
             exe_path,
+            pending_scripts,
             thread,
             peak,
             ..
@@ -13895,10 +13981,12 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
         (
             TakenExecHandoff {
                 elf_data,
+                interp_data,
                 argv,
                 envp,
                 execfn,
                 exe_path,
+                pending_scripts,
                 peak,
                 exec_former_tid: thread.exec_former_tid,
                 exec_former_tid_in_tracer_ns: thread.exec_former_tid_in_tracer_ns,
@@ -18057,6 +18145,45 @@ pub fn current_host_euid_egid() -> Option<(u32, u32)> {
     Some((uid, gid))
 }
 
+/// Map the current process's filesystem UID and GID (`fsuid`/`fsgid`) through its
+/// user namespace into host IDs using `SharedCredentials::begin_authorization()`.
+/// If `fd` is an active IMA-appraised, permanently write-sealed script descriptor
+/// installed by `execve`/`execveat` in the current task's `FilesTable`, return a
+/// detached handle to that pinned file object directly (bypassing mount-namespace
+/// races and devfs-less chroots).
+///
+/// Returns `Ok(None)` ONLY when `fd` is unmarked; returns `Err(())` when `fd` IS
+/// marked as an appraised script binding but cloning its handle fails (e.g. OOM),
+/// so callers fail closed instead of falling back to namespace lookup.
+pub fn lookup_current_appraised_script_fd(fd: i32) -> Result<Option<FileDescriptor>, ()> {
+    let Some(pid) = current_pid() else {
+        return Ok(None);
+    };
+    with_current_process_locked(pid, |proc| {
+        let files = proc.files.lock();
+        if !files.is_appraised_script_fd(fd) {
+            return Ok(None);
+        }
+        let desc = files.fd_table.get(&fd).ok_or(())?;
+        desc.try_clone_detached_for_transfer().map(Some)
+    })
+    .unwrap_or(Ok(None))
+}
+
+pub fn current_host_fsuid_fsgid() -> Option<(u32, u32)> {
+    let pid = current_pid()?;
+    let proc_arc = get_process(pid)?;
+    let (creds_arc, user_ns) = {
+        let proc = proc_arc.lock();
+        (proc.shared_credentials(), proc.user_ns.clone())
+    };
+    let auth = creds_arc.begin_authorization();
+    let creds = auth.read();
+    let uid = user_ns.map_uid_from_ns(creds.fsuid).unwrap_or(65534);
+    let gid = user_ns.map_gid_from_ns(creds.fsgid).unwrap_or(65534);
+    Some((uid, gid))
+}
+
 /// Clear `ThreadGroup::ctty` on every live process in session `sid` whose
 /// controlling terminal still matches `expected_ctty`.
 ///
@@ -20077,12 +20204,14 @@ mod thread_group_tests {
             l.exec_handoff = Some(
                 ExecHandoff::try_new(
                     crate::elf_loader::ExecImage::new(),
+                    None,
                     Vec::new(),
                     Vec::new(),
                     b"/usr/bin/script".to_vec(),
                     Some(
                         PreparedExePath::try_new("/mnt/test/bin/busybox", None).expect("exe_path"),
                     ),
+                    Vec::new(),
                     state,
                     None,
                     0x7FFF_FFFF_E000,
@@ -20172,10 +20301,12 @@ mod thread_group_tests {
             l.exec_handoff = Some(
                 ExecHandoff::try_new(
                     crate::elf_loader::ExecImage::new(),
+                    None,
                     Vec::new(),
                     Vec::new(),
                     b"/exec".to_vec(),
                     None,
+                    Vec::new(),
                     state,
                     None,
                     0x7FFF_FFFF_E000,

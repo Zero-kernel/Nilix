@@ -1476,6 +1476,10 @@ impl AuditRing {
         let id = self.next_id;
         slot.id = id;
         self.next_id = id.wrapping_add(1);
+        LATEST_FINALIZED_AUDIT_ID.store(self.next_id, Ordering::Release);
+        if durable_sink::is_durable_sink_enabled() {
+            BACKGROUND_DRAIN_REQUESTED.store(true, Ordering::Release);
+        }
         let prev_hash = self.prev_hash;
         slot.prev_hash = prev_hash;
         let dropped = core::mem::take(&mut self.dropped_pending);
@@ -1538,6 +1542,10 @@ impl AuditRing {
 
         let id = self.next_id;
         self.next_id = id.wrapping_add(1);
+        LATEST_FINALIZED_AUDIT_ID.store(self.next_id, Ordering::Release);
+        if durable_sink::is_durable_sink_enabled() {
+            BACKGROUND_DRAIN_REQUESTED.store(true, Ordering::Release);
+        }
         let prev_hash = self.prev_hash;
         let dropped = core::mem::take(&mut self.dropped_pending);
 
@@ -1633,6 +1641,10 @@ impl AuditRing {
         let slot = self.buf[tail].insert(event);
         slot.id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
+        LATEST_FINALIZED_AUDIT_ID.store(self.next_id, Ordering::Release);
+        if durable_sink::is_durable_sink_enabled() {
+            BACKGROUND_DRAIN_REQUESTED.store(true, Ordering::Release);
+        }
         slot.prev_hash = self.prev_hash;
         // Transfer only dropped_pending into event, leaving
         // dropped_total and dropped_since_snapshot intact for stats/snapshot
@@ -3130,6 +3142,7 @@ where
 }
 
 static BACKGROUND_DRAIN_REQUESTED: AtomicBool = AtomicBool::new(false);
+static DURABLE_EXPORT_DEFERRED: AtomicBool = AtomicBool::new(false);
 static BG_DRAIN_ACTIVE: AtomicBool = AtomicBool::new(false);
 static BACKGROUND_DRAIN_KICK_CB: spin::Once<fn(usize) -> bool> = spin::Once::new();
 
@@ -3141,7 +3154,36 @@ pub fn register_background_drain_kick(cb: fn(usize) -> bool) {
 
 #[inline(always)]
 pub fn has_background_drain_requested() -> bool {
-    BACKGROUND_DRAIN_REQUESTED.load(Ordering::Acquire)
+    if BACKGROUND_DRAIN_REQUESTED.load(Ordering::Acquire) {
+        return true;
+    }
+    if DURABLE_EXPORT_DEFERRED.load(Ordering::Acquire)
+        && !AUDIT_RING.0.is_locked()
+        && !durable_sink::is_global_sink_locked()
+        && DURABLE_EXPORT_DEFERRED.swap(false, Ordering::AcqRel)
+    {
+        DURABLE_FLUSH_CONTEND_RETRIES.store(0, Ordering::Release);
+        BACKGROUND_DRAIN_REQUESTED.store(true, Ordering::Release);
+        return true;
+    }
+    false
+}
+
+#[inline]
+pub(crate) fn request_durable_export_drain() {
+    DURABLE_EXPORT_DEFERRED.store(false, Ordering::Release);
+    BACKGROUND_DRAIN_REQUESTED.store(true, Ordering::Release);
+}
+
+#[inline]
+pub(crate) fn wake_deferred_durable_export() {
+    if DURABLE_EXPORT_DEFERRED.swap(false, Ordering::AcqRel) {
+        DURABLE_FLUSH_CONTEND_RETRIES.store(0, Ordering::Release);
+        BACKGROUND_DRAIN_REQUESTED.store(true, Ordering::Release);
+        if let Some(&kick) = BACKGROUND_DRAIN_KICK_CB.get() {
+            let _ = kick(current_audit_cpu());
+        }
+    }
 }
 
 #[inline]
@@ -3275,6 +3317,114 @@ pub fn try_background_drain() {
     }
     if used_sha_ni_any {
         kernel_crypto::sha256::ShaNiScratch::scrub(&mut sha_scratch);
+    }
+    flush_new_events_to_durable_sink();
+}
+
+static NEXT_UNEXPORTED_AUDIT_ID: AtomicU64 = AtomicU64::new(0);
+static LATEST_FINALIZED_AUDIT_ID: AtomicU64 = AtomicU64::new(0);
+static DURABLE_FLUSH_CONTEND_RETRIES: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+static DURABLE_FLUSH_LOCK: Mutex<()> = Mutex::new(());
+
+/// Copy up to 16 newly finalized audit events out of `AUDIT_RING` without holding
+/// the ring lock across durable-sink writes or heap allocations.
+/// Advances `NEXT_UNEXPORTED_AUDIT_ID` only after each event's durable write succeeds,
+/// stopping at the first error or lock contention so no frame is skipped.
+/// Re-arms `BACKGROUND_DRAIN_REQUESTED` whenever additional unexported events remain
+/// after forward progress or on bounded transient lock contention so trailing events
+/// drain to completion even after syscall producers go quiet.
+fn flush_new_events_to_durable_sink() {
+    const MAX_CONTEND_RETRIES: usize = 16;
+    if !durable_sink::is_durable_sink_enabled() {
+        return;
+    }
+    let Some(_flush_guard) = DURABLE_FLUSH_LOCK.try_lock() else {
+        if DURABLE_FLUSH_CONTEND_RETRIES.load(Ordering::Acquire) < MAX_CONTEND_RETRIES {
+            let _ = DURABLE_FLUSH_CONTEND_RETRIES.fetch_update(
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+                |n| n.checked_add(1),
+            );
+            BACKGROUND_DRAIN_REQUESTED.store(true, Ordering::Release);
+        }
+        return;
+    };
+    let next_id = NEXT_UNEXPORTED_AUDIT_ID.load(Ordering::Acquire);
+    let mut batch: [Option<AuditEvent>; 16] = [None; 16];
+    let mut count = 0usize;
+    let mut has_more = false;
+    let mut ring_contended = false;
+    if let Some(guard) = AUDIT_RING.0.try_lock() {
+        if let Some(ref ring) = *guard {
+            LATEST_FINALIZED_AUDIT_ID.store(ring.next_id, Ordering::Release);
+            let cap = ring.buf.len();
+            if cap > 0 {
+                for i in 0..ring.len {
+                    let idx = (ring.head + i) % cap;
+                    if let Some(ref ev) = ring.buf[idx] {
+                        if ev.id >= next_id {
+                            if count == batch.len() {
+                                has_more = true;
+                                break;
+                            }
+                            batch[count] = Some(*ev);
+                            count += 1;
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        ring_contended = true;
+    }
+    let mut all_ok = true;
+    let mut sink_contended = false;
+    let mut committed_next_id = next_id;
+    if count > 0 {
+        for ev in batch.iter().take(count).flatten() {
+            match durable_sink::export_event_if_enabled(ev) {
+                durable_sink::DurableExportOutcome::Exported => {
+                    committed_next_id = ev.id.saturating_add(1);
+                }
+                durable_sink::DurableExportOutcome::Contended => {
+                    sink_contended = true;
+                    all_ok = false;
+                    break;
+                }
+                durable_sink::DurableExportOutcome::Failed => {
+                    all_ok = false;
+                    break;
+                }
+            }
+        }
+        if committed_next_id > next_id {
+            NEXT_UNEXPORTED_AUDIT_ID.store(committed_next_id, Ordering::Release);
+            DURABLE_FLUSH_CONTEND_RETRIES.store(0, Ordering::Release);
+        }
+    }
+    let latest_id = LATEST_FINALIZED_AUDIT_ID.load(Ordering::Acquire);
+    if ring_contended || sink_contended {
+        if DURABLE_FLUSH_CONTEND_RETRIES.load(Ordering::Acquire) < MAX_CONTEND_RETRIES {
+            let _ = DURABLE_FLUSH_CONTEND_RETRIES.fetch_update(
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+                |n| n.checked_add(1),
+            );
+            BACKGROUND_DRAIN_REQUESTED.store(true, Ordering::Release);
+        } else {
+            // Stop immediate spinning under sustained contention, but remember that
+            // unexported events remain so the next lock release or idle readiness
+            // check re-arms the background drain even on a quiet system.
+            DURABLE_FLUSH_CONTEND_RETRIES.store(0, Ordering::Release);
+            DURABLE_EXPORT_DEFERRED.store(true, Ordering::Release);
+        }
+    } else if count > 0 && all_ok && (has_more || committed_next_id < latest_id) {
+        DURABLE_FLUSH_CONTEND_RETRIES.store(0, Ordering::Release);
+        DURABLE_EXPORT_DEFERRED.store(false, Ordering::Release);
+        BACKGROUND_DRAIN_REQUESTED.store(true, Ordering::Release);
+    } else if committed_next_id >= latest_id {
+        DURABLE_EXPORT_DEFERRED.store(false, Ordering::Release);
     }
 }
 

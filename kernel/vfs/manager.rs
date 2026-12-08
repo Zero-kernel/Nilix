@@ -508,6 +508,65 @@ fn prepare_syscall_memfd(
     ))
 }
 
+/// Create a private, pre-populated, permanently write-sealed read-only anonymous
+/// memfd holding the exact IMA-appraised `ExecImage` bytes. The inode is populated
+/// and sealed before any `FileDescriptor` is opened or installed into a process
+/// FD table, closing `CLONE_FILES` tampering windows.
+fn prepare_sealed_script_memfd(
+    image: &kernel_core::elf_loader::ExecImage,
+    authorization: &kernel_core::process::CredentialAuthorization,
+) -> Result<kernel_core::syscall::PreparedVfsOpen, SyscallError> {
+    let op_ctx = crate::context::OperationContext::current_using(Some(authorization))
+        .map_err(fs_error_to_syscall)?;
+    let (uid, gid) = (op_ctx.uid, op_ctx.gid);
+    let fs = get_or_init_memfd_ramfs().map_err(|err| match err {
+        FsError::NoSpace => SyscallError::ENOMEM,
+        other => fs_error_to_syscall(other),
+    })?;
+    let inode = fs
+        .create_memfd_inode(true, false, uid, gid)
+        .map_err(|err| match err {
+            FsError::NoSpace => SyscallError::ENOMEM,
+            other => fs_error_to_syscall(other),
+        })?;
+    let mut chunk = [0u8; 4096];
+    let total_len = image.len();
+    let mut off = 0usize;
+    while off < total_len {
+        let n = (total_len - off).min(chunk.len());
+        image
+            .read_at(off, &mut chunk[..n])
+            .map_err(|_| SyscallError::EIO)?;
+        let mut written = 0usize;
+        while written < n {
+            let w = inode
+                .write_at((off + written) as u64, &chunk[written..n])
+                .map_err(fs_error_to_syscall)?;
+            if w == 0 {
+                return Err(SyscallError::EIO);
+            }
+            written += w;
+        }
+        off += n;
+    }
+    let all_seals = crate::ramfs::F_SEAL_SEAL
+        | crate::ramfs::F_SEAL_SHRINK
+        | crate::ramfs::F_SEAL_GROW
+        | crate::ramfs::F_SEAL_WRITE;
+    inode.add_seals(all_seals).map_err(fs_error_to_syscall)?;
+
+    let prepared_handle = PreparedFileHandle::try_new()
+        .map_err(fs_error_to_syscall)?
+        .bind_filesystem(fs as Arc<dyn FileSystem>);
+    let descriptor = inode
+        .open(OpenFlags(OpenFlags::O_RDONLY), prepared_handle)
+        .map_err(fs_error_to_syscall)?;
+    Ok(kernel_core::syscall::PreparedVfsOpen::new(
+        descriptor,
+        finish_syscall_memfd,
+    ))
+}
+
 fn prepare_syscall_open_at(
     dirfd: i32,
     path: &str,
@@ -588,7 +647,7 @@ fn finish_open_using(
     descriptor: &dyn kernel_core::process::FileOps,
     truncate_hook: fn(&LsmProcessCtx, u64, u64) -> lsm::LsmResult,
 ) -> Result<bool, FsError> {
-    if descriptor.is_namespace_fd() {
+    if descriptor.is_namespace_fd() || descriptor.pipe_id().is_some() {
         return Ok(false);
     }
     let file = descriptor
@@ -607,6 +666,9 @@ fn finish_open_using(
         return Err(FsError::Busy);
     }
     let context = context.ok_or(FsError::PermDenied)?;
+    if !file.landlock_allows_truncate() {
+        return Err(FsError::PermDenied);
+    }
     if !context.permits(&stat, file.flags().is_readable(), true, false) {
         return Err(FsError::PermDenied);
     }
@@ -1235,6 +1297,7 @@ pub fn register_syscall_callbacks() {
                 })
             },
             create_memfd: prepare_syscall_memfd,
+            create_sealed_script_memfd: prepare_sealed_script_memfd,
             mount: |source, target, fstype, flags, data, has_cap_admin| {
                 VFS.mount_syscall(source, target, fstype, flags, data, has_cap_admin)
             },

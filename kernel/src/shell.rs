@@ -209,6 +209,14 @@ impl Shell {
         );
 
         while self.running.load(Ordering::Acquire) {
+            if arch::acpi::poll_acpi_power_button() {
+                klog_always!(
+                    "[ACPI] Power button pressed — syncing filesystems and powering off..."
+                );
+                kernel_core::syscall::invoke_vfs_shutdown_sync();
+                drivers::framebuffer::set_graphics_mode(false);
+                arch::shutdown();
+            }
             // C3 repair 3 (#90): the BSP's wait sequence before the pass.
             let snapshot = kernel_core::wait_kick::snapshot();
             // Check for serial input (non-blocking)
@@ -668,12 +676,19 @@ impl Shell {
     }
 }
 
+/// Set by `kernel_main` when a Ring-3 `init=<path>` process owns the console.
+pub static RING3_INIT_ACTIVE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 /// Global shell instance (lazy initialization)
 static SHELL: spin::Once<Shell> = spin::Once::new();
 
 /// Initialize and run the shell
 pub fn init_and_run() -> ! {
-    if compliance::policy().debug_interfaces_enabled && !cfg!(feature = "busybox_gate") {
+    if compliance::policy().debug_interfaces_enabled
+        && !cfg!(feature = "busybox_gate")
+        && !RING3_INIT_ACTIVE.load(Ordering::Acquire)
+    {
         let shell = SHELL.call_once(|| Shell::new());
         shell.run();
     } else {
@@ -686,6 +701,12 @@ pub fn init_and_run() -> ! {
 
     // If shell exits, return to idle loop
     loop {
+        if arch::acpi::poll_acpi_power_button() {
+            klog_always!("[ACPI] Power button pressed — syncing filesystems and powering off...");
+            kernel_core::syscall::invoke_vfs_shutdown_sync();
+            drivers::framebuffer::set_graphics_mode(false);
+            arch::shutdown();
+        }
         let snapshot = kernel_core::wait_kick::snapshot();
         kernel_core::reschedule_if_needed();
         if audit::has_background_drain_requested() {

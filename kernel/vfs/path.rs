@@ -1786,6 +1786,50 @@ pub(crate) fn parent(
     )))
 }
 
+/// Revalidate under the held VFS topology lock that `parent_dir` still contains a
+/// directory entry resolving to `child` (preventing stale pre-rename parent grants
+/// in Landlock when reopening a regular file through an existing fd).
+pub(crate) fn parent_still_contains_child(
+    mount: &Arc<Mount>,
+    parent_dir: &Arc<dyn Inode>,
+    child: &Arc<dyn Inode>,
+) -> bool {
+    if child.is_dir() {
+        return true;
+    }
+    if mount.fs.is_userspace_blocking() || !parent_dir.is_dir() {
+        return false;
+    }
+    let child_fs_id = child.fs_id();
+    let child_ino = child.ino();
+    if parent_dir.fs_id() != child_fs_id {
+        return false;
+    }
+    let mut offset = 0usize;
+    for _ in 0..4096 {
+        match parent_dir.readdir(offset) {
+            Ok(Some((next_off, entry))) => {
+                if next_off <= offset {
+                    break;
+                }
+                offset = next_off;
+                if entry.name == "." || entry.name == ".." {
+                    continue;
+                }
+                if entry.ino == child_ino {
+                    if let Ok(resolved) = mount.fs.lookup(parent_dir, &entry.name) {
+                        if resolved.fs_id() == child_fs_id && resolved.ino() == child_ino {
+                            return true;
+                        }
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    false
+}
+
 pub(crate) fn walk_landlock_ancestors(
     target: &ResolvedPath,
     target_parent: Option<&ResolvedPath>,
@@ -3337,9 +3381,6 @@ fn resolve_at_inner(
             all_static_fs = false;
         }
         if next.inode.is_symlink() {
-            if flags.no_symlinks() || (flags.no_magiclinks() && next.mount.fs.fs_type() == "proc") {
-                return Err(FsError::SymlinkLoop);
-            }
             if is_last && !trailing_slash {
                 match final_link {
                     FinalLink::Return => {
@@ -3372,6 +3413,13 @@ fn resolve_at_inner(
                     FinalLink::Reject => return Err(FsError::SymlinkLoop),
                     FinalLink::Follow => {}
                 }
+            }
+            if flags.no_symlinks()
+                || (flags.no_magiclinks()
+                    && (next.mount.fs.fs_type() == "proc"
+                        || next.inode.as_any().is::<crate::devfs::DevFdEntryInode>()))
+            {
+                return Err(FsError::SymlinkLoop);
             }
             if next.mount.is_nosymfollow() {
                 return Err(FsError::SymlinkLoop);
@@ -3440,6 +3488,83 @@ fn resolve_at_inner(
                 carried_exec = None;
                 cursor = end;
                 continue;
+            }
+            // Follow `/dev/fd/<N>` as a Linux magiclink directly to the FD's
+            // pinned `(mount, inode)` (supporting intermediate directory traversal,
+            // releasable target `stat`, and reopening regular/FIFO/device targets)
+            // or a non-symlink special-target inode for pipes/PTYs/sockets.
+            if let Some(dev_fd) = next
+                .inode
+                .as_any()
+                .downcast_ref::<crate::devfs::DevFdEntryInode>()
+            {
+                if flags.beneath() || flags.in_root() {
+                    return Err(FsError::CrossDev);
+                }
+                match dev_fd.resolve_magic_target()? {
+                    crate::devfs::DevFdMagicTarget::VfsPath {
+                        mount,
+                        inode: target_inode,
+                        parent_dir,
+                    } => {
+                        if flags.no_xdev() && mount.id != next.mount.id {
+                            return Err(FsError::CrossDev);
+                        }
+                        let target = ResolvedPath {
+                            mount,
+                            inode: target_inode,
+                            epoch: locks.view().epoch,
+                        };
+                        current = locks.view().canonical_same_mount(&target).unwrap_or(target);
+                        if clear_expire {
+                            current.mount.clear_expire_mark();
+                        }
+                        all_static_fs = false;
+                        last_step = None;
+                        last_parent_dir = if track_parent {
+                            parent_dir.and_then(|p| {
+                                if parent_still_contains_child(&current.mount, &p, &current.inode) {
+                                    Some(ResolvedPath {
+                                        mount: current.mount.clone(),
+                                        inode: p,
+                                        epoch: current.epoch,
+                                    })
+                                } else {
+                                    None
+                                }
+                            })
+                        } else {
+                            None
+                        };
+                        carried_exec = None;
+                        cursor = end;
+                        continue;
+                    }
+                    crate::devfs::DevFdMagicTarget::Special(special_inode) => {
+                        if flags.no_xdev() {
+                            return Err(FsError::CrossDev);
+                        }
+                        if !is_last || trailing_slash {
+                            return Err(FsError::NotDir);
+                        }
+                        if track_parent {
+                            last_parent_dir = Some(current);
+                        }
+                        current = ResolvedPath {
+                            mount: Arc::clone(&next.mount),
+                            inode: special_inode,
+                            epoch: locks.view().epoch,
+                        };
+                        if clear_expire {
+                            current.mount.clear_expire_mark();
+                        }
+                        all_static_fs = false;
+                        last_step = None;
+                        carried_exec = None;
+                        cursor = end;
+                        continue;
+                    }
+                }
             }
             let next_blocking = next.mount.fs.is_userspace_blocking();
             let stat = locks.with_released_if(next_blocking, || next.inode.stat())?;

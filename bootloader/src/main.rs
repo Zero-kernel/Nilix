@@ -719,6 +719,34 @@ fn read_uefi_cmdline(handle: Handle, system_table: &SystemTable<Boot>) -> (usize
         }
     }
 
+    // Fallback: if UEFI LoadOptions is empty, check optional `\cmdline.txt` on ESP
+    // so universal kernel images can pass `selftest=0 init=/mnt/doom ...` cleanly.
+    if cmdline_len == 0 {
+        if let Ok(mut fs) = boot_services.get_image_file_system(handle) {
+            if let Ok(mut root) = fs.open_volume() {
+                let mut name_buf = [0u16; 16];
+                if let Ok(path) = CStr16::from_str_with_buf("cmdline.txt", &mut name_buf) {
+                    if let Ok(file_handle) = root.open(path, FileMode::Read, FileAttribute::empty())
+                    {
+                        if let Ok(uefi::proto::media::file::FileType::Regular(mut reg)) =
+                            file_handle.into_type()
+                        {
+                            if let Ok(n) = reg.read(&mut cmdline) {
+                                let mut len = n.min(cmdline.len());
+                                while len > 0
+                                    && matches!(cmdline[len - 1], b'\n' | b'\r' | b' ' | b'\t' | 0)
+                                {
+                                    len -= 1;
+                                }
+                                cmdline_len = len;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     (cmdline_len, cmdline)
 }
 

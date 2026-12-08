@@ -7,8 +7,11 @@
 //!   `FUSE_READ`, `FUSE_WRITE`, `FUSE_RELEASE`, `FUSE_INIT`, `FUSE_READDIR`).
 //! - `VirtioFsSession` request-ID multiplexer tracking in-flight FUSE requests.
 
+use alloc::format;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use spin::Mutex;
 
 /// VirtIO-FS PCI vendor/device IDs.
 pub const VIRTIO_FS_PCI_VENDOR: u16 = 0x1AF4;
@@ -18,14 +21,19 @@ pub const VIRTIO_FS_PCI_DEVICE: u16 = 0x105A;
 pub const FUSE_LOOKUP: u32 = 1;
 pub const FUSE_FORGET: u32 = 2;
 pub const FUSE_GETATTR: u32 = 3;
+pub const FUSE_SETATTR: u32 = 4;
+pub const FUSE_READLINK: u32 = 5;
 pub const FUSE_OPEN: u32 = 14;
 pub const FUSE_READ: u32 = 15;
 pub const FUSE_WRITE: u32 = 16;
 pub const FUSE_RELEASE: u32 = 18;
+pub const FUSE_FSYNC: u32 = 20;
 pub const FUSE_INIT: u32 = 26;
 pub const FUSE_OPENDIR: u32 = 27;
 pub const FUSE_READDIR: u32 = 28;
 pub const FUSE_RELEASEDIR: u32 = 29;
+pub const FUSE_FSYNCDIR: u32 = 30;
+pub const FUSE_SYNCFS: u32 = 50;
 
 /// Parsed VirtIO-FS device configuration space (`struct virtio_fs_config`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,10 +148,12 @@ pub struct VirtioFsSession {
     in_flight: Vec<u64>,
     pub negotiated_major: u32,
     pub negotiated_minor: u32,
+    pub negotiated_max_write: u32,
 }
 
 impl VirtioFsSession {
     pub const MAX_IN_FLIGHT: usize = 64;
+    pub const DEFAULT_MAX_WRITE: u32 = 65_456; // 65536 - 40 (FuseInHeader) - 40 (fuse_write_in)
 
     pub fn new(config: VirtioFsConfig) -> Self {
         Self {
@@ -152,6 +162,7 @@ impl VirtioFsSession {
             in_flight: Vec::new(),
             negotiated_major: 0,
             negotiated_minor: 0,
+            negotiated_max_write: Self::DEFAULT_MAX_WRITE,
         }
     }
 
@@ -190,6 +201,70 @@ impl VirtioFsSession {
         Ok((unique, frame))
     }
 
+    /// Build a one-way `FUSE_FORGET` request (`FuseInHeader || fuse_forget_in`)
+    /// without allocating an in-flight response slot (FUSE_FORGET has no reply).
+    pub fn build_forget_request(
+        &mut self,
+        nodeid: u64,
+        uid: u32,
+        gid: u32,
+        pid: u32,
+        nlookup: u64,
+    ) -> Result<Vec<u8>, ()> {
+        let unique = self.next_unique;
+        self.next_unique = self.next_unique.saturating_add(1);
+        let hdr = FuseInHeader {
+            len: 48,
+            opcode: FUSE_FORGET,
+            unique,
+            nodeid,
+            uid,
+            gid,
+            pid,
+            padding: 0,
+        };
+        let mut frame = Vec::new();
+        frame.try_reserve_exact(48).map_err(|_| ())?;
+        frame.extend_from_slice(&hdr.encode());
+        frame.extend_from_slice(&nlookup.to_le_bytes());
+        Ok(frame)
+    }
+
+    /// Release an in-flight request slot when transport submission or framing fails.
+    pub fn cancel_request(&mut self, unique: u64) {
+        if let Some(pos) = self.in_flight.iter().position(|&u| u == unique) {
+            self.in_flight.remove(pos);
+        }
+    }
+
+    /// Match and complete an incoming FUSE response frame, requiring its `unique`
+    /// ID to match `expected_unique`. Always releases `expected_unique` from the
+    /// in-flight table on terminal failure so slots never leak.
+    pub fn complete_response_for<'a>(
+        &mut self,
+        expected_unique: u64,
+        raw: &'a [u8],
+    ) -> Result<(FuseOutHeader, &'a [u8]), ()> {
+        let Some(hdr) = FuseOutHeader::decode(raw) else {
+            self.cancel_request(expected_unique);
+            return Err(());
+        };
+        if (hdr.len as usize) < 16
+            || (hdr.len as usize) > raw.len()
+            || hdr.unique != expected_unique
+        {
+            self.cancel_request(expected_unique);
+            return Err(());
+        }
+        let pos = self
+            .in_flight
+            .iter()
+            .position(|&u| u == expected_unique)
+            .ok_or(())?;
+        self.in_flight.remove(pos);
+        Ok((hdr, &raw[16..hdr.len as usize]))
+    }
+
     /// Match and complete an incoming FUSE response frame.
     pub fn complete_response<'a>(
         &mut self,
@@ -211,6 +286,110 @@ impl VirtioFsSession {
     pub fn in_flight_count(&self) -> usize {
         self.in_flight.len()
     }
+}
+
+// ============================================================================
+// PCI Discovery & Global VirtIO-FS Device Registry
+// ============================================================================
+
+/// Discovered VirtIO-FS PCI device summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VirtioFsDeviceInfo {
+    pub bus: u8,
+    pub device: u8,
+    pub function: u8,
+    pub tag: String,
+    pub num_request_queues: u32,
+}
+
+/// Live VirtIO-FS hardware or host-bridge transport executing FUSE request frames.
+pub trait VirtioFsTransport: Send + Sync {
+    /// Mount tag advertised by this VirtIO-FS device (up to 36 UTF-8 bytes).
+    fn tag(&self) -> &str;
+    /// Number of configured FUSE request virtqueues.
+    fn num_request_queues(&self) -> u32 {
+        1
+    }
+    /// Submit one serialized FUSE request (`FuseInHeader || body`) and return the
+    /// complete serialized FUSE response (`FuseOutHeader || body`).
+    fn submit_fuse_request(&self, req_frame: &[u8]) -> Result<Vec<u8>, ()>;
+    /// Submit a one-way `FUSE_FORGET` frame (no reply expected, transmitted on the
+    /// VirtIO-FS hiprio queue per VirtIO Spec §5.11.6).
+    fn submit_fuse_forget(&self, _req_frame: &[u8]) -> Result<(), ()> {
+        Ok(())
+    }
+}
+
+static VIRTIO_FS_DEVICES: Mutex<Vec<VirtioFsDeviceInfo>> = Mutex::new(Vec::new());
+static VIRTIO_FS_TRANSPORTS: Mutex<Vec<Arc<dyn VirtioFsTransport>>> = Mutex::new(Vec::new());
+
+/// Register a live VirtIO-FS transport keyed by its mount `tag()`.
+pub fn register_virtio_fs_transport(transport: Arc<dyn VirtioFsTransport>) {
+    let mut guard = VIRTIO_FS_TRANSPORTS.lock();
+    guard.retain(|existing| existing.tag() != transport.tag());
+    guard.push(transport);
+}
+
+/// Unregister a previously registered VirtIO-FS transport by `tag`.
+pub fn unregister_virtio_fs_transport(tag: &str) {
+    VIRTIO_FS_TRANSPORTS.lock().retain(|t| t.tag() != tag);
+}
+
+/// Resolve a live VirtIO-FS transport for `tag`, or `None` if no device backs that tag.
+pub fn lookup_virtio_fs_transport(tag: &str) -> Option<Arc<dyn VirtioFsTransport>> {
+    VIRTIO_FS_TRANSPORTS
+        .lock()
+        .iter()
+        .find(|t| t.tag() == tag)
+        .cloned()
+}
+
+static VIRTIO_FS_DRIVER_IDS: [crate::bus::DriverIdTable; 1] = [crate::bus::DriverIdTable {
+    bus: crate::bus::BusType::Pci,
+    vendor_id: VIRTIO_FS_PCI_VENDOR,
+    product_id: VIRTIO_FS_PCI_DEVICE,
+    class_code: 0,
+}];
+
+/// Probe PCI for VirtIO-FS (`0x1AF4:0x105A`) devices and register them in `GLOBAL_BUS_REGISTRY`.
+pub fn init_virtio_fs_subsystem() -> usize {
+    let found = crate::bus::pci_scan_matching(|d| {
+        d.vendor_id == VIRTIO_FS_PCI_VENDOR && d.device_id == VIRTIO_FS_PCI_DEVICE
+    });
+    let mut bus = crate::bus::GLOBAL_BUS_REGISTRY.lock();
+    bus.register_driver(crate::bus::DriverDescriptor {
+        name: "virtiofs",
+        id_table: &VIRTIO_FS_DRIVER_IDS,
+    });
+    let mut list = VIRTIO_FS_DEVICES.lock();
+    list.clear();
+    for (idx, dev) in found.iter().enumerate() {
+        let tag = format!("virtiofs{}", idx);
+        list.push(VirtioFsDeviceInfo {
+            bus: dev.bus,
+            device: dev.device,
+            function: dev.function,
+            tag,
+            num_request_queues: 1,
+        });
+        let devpath = format!(
+            "/devices/pci0000:{:02x}/{:02x}:{:02x}.{}",
+            dev.bus, dev.bus, dev.device, dev.function
+        );
+        bus.register_device(
+            crate::bus::BusType::Pci,
+            dev.vendor_id,
+            dev.device_id,
+            dev.class_code,
+            &devpath,
+        );
+    }
+    list.len()
+}
+
+/// Snapshot discovered VirtIO-FS PCI devices.
+pub fn virtio_fs_devices() -> Vec<VirtioFsDeviceInfo> {
+    VIRTIO_FS_DEVICES.lock().clone()
 }
 
 #[cfg(test)]

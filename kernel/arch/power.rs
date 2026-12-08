@@ -138,15 +138,66 @@ impl Default for PStateLimits {
 
 static ACTIVE_GOVERNOR: AtomicU8 = AtomicU8::new(PStateGovernor::Schedutil as u8);
 static LAST_PERF_CTL: AtomicU64 = AtomicU64::new(0);
+/// Encoded ACPI `_S3_` sleep types: bit 16 = valid, bits 8..16 = slp_typb, bits 0..8 = slp_typa.
+static S3_SLEEP_TYPES: AtomicU64 = AtomicU64::new(0);
+
+/// Record ACPI DSDT `_S3_` sleep-type values discovered at boot.
+pub fn set_s3_sleep_types(slp_typa: u8, slp_typb: u8) {
+    let encoded = (1u64 << 16) | ((slp_typb as u64) << 8) | (slp_typa as u64);
+    S3_SLEEP_TYPES.store(encoded, Ordering::Release);
+}
+
+/// Return cached ACPI `_S3_` `(slp_typa, slp_typb)` if discovered in DSDT.
+pub fn s3_sleep_types() -> Option<(u8, u8)> {
+    let v = S3_SLEEP_TYPES.load(Ordering::Acquire);
+    if (v & (1u64 << 16)) == 0 {
+        None
+    } else {
+        Some(((v & 0xFF) as u8, ((v >> 8) & 0xFF) as u8))
+    }
+}
 
 /// Select the global P-state governor.
 pub fn set_pstate_governor(gov: PStateGovernor) {
     ACTIVE_GOVERNOR.store(gov as u8, Ordering::Release);
+    let _ = update_pstate_for_util(PStateLimits::default(), 512);
 }
 
 /// Read the active P-state governor.
 pub fn pstate_governor() -> PStateGovernor {
     PStateGovernor::from_u8(ACTIVE_GOVERNOR.load(Ordering::Acquire))
+}
+
+/// Return Linux `cpufreq` sysfs name for the active P-state governor.
+pub fn pstate_governor_name() -> &'static str {
+    match pstate_governor() {
+        PStateGovernor::Performance => "performance",
+        PStateGovernor::Powersave => "powersave",
+        PStateGovernor::Schedutil => "schedutil",
+    }
+}
+
+/// Update P-state governor from a sysfs write (`"performance"`, `"powersave"`, or `"schedutil"`).
+pub fn set_pstate_governor_name(raw: &str) -> Result<(), ()> {
+    let gov = match raw.trim() {
+        "performance" => PStateGovernor::Performance,
+        "powersave" => PStateGovernor::Powersave,
+        "schedutil" => PStateGovernor::Schedutil,
+        _ => return Err(()),
+    };
+    set_pstate_governor(gov);
+    Ok(())
+}
+
+/// Return current nominal CPU frequency in kHz based on `LAST_PERF_CTL` or active governor.
+pub fn current_freq_khz() -> u32 {
+    let ctl = LAST_PERF_CTL.load(Ordering::Acquire);
+    let ratio = if ctl != 0 {
+        ((ctl >> 8) & 0xFF) as u32
+    } else {
+        select_pstate_ratio(pstate_governor(), PStateLimits::default(), 512) as u32
+    };
+    ratio.saturating_mul(100_000)
 }
 
 /// Compute the target P-state multiplier ratio for utilization `util` (`0..=1024`).

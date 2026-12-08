@@ -576,6 +576,12 @@ pub fn emit_netdev_uevent(net_ns_id: u64, action: &str, ifname: &str, ifindex: u
     );
 }
 
+/// Broadcast a pre-formatted NUL-separated `kobject_uevent` payload from `drivers::bus`
+/// to root-namespace `NETLINK_KOBJECT_UEVENT` subscribers.
+pub fn broadcast_raw_uevent(payload: &[u8]) {
+    broadcast_netlink_group(NETLINK_KOBJECT_UEVENT, 0, UEVENT_MCAST_GROUP_BIT, payload);
+}
+
 /// Broadcast an `RTNLGRP_LINK` (`RTM_NEWLINK` / `RTM_DELLINK`) notification for a VLAN.
 pub fn broadcast_vlan_link_event(ns_id: u64, msg_type: u16, snap: &net::vlan::VlanSnapshot) {
     let mut b = NlMsgBuilder::new();

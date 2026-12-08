@@ -103,6 +103,7 @@ fn audit_weak_isn_observation(count: u32) {
 mod demo;
 mod integration_test;
 mod interrupt_demo;
+mod pci_hw;
 mod runtime_tests;
 mod shell;
 mod stack_guard;
@@ -131,6 +132,59 @@ unsafe fn serial_write_str(s: &str) {
     for byte in s.bytes() {
         serial_write_byte(byte);
     }
+}
+
+/// Parsed Linux-style boot command line options (`selftest=0`, `init=<path>`,
+/// `init_arg=<arg>`, `root=<dev>`).
+struct BootCmdlineOptions {
+    selftest: bool,
+    init_path: Option<alloc::string::String>,
+    init_args: alloc::vec::Vec<alloc::string::String>,
+    root_dev: Option<alloc::string::String>,
+}
+
+fn parse_boot_cmdline_options(boot_info: Option<&BootInfo>) -> BootCmdlineOptions {
+    let mut opts = BootCmdlineOptions {
+        selftest: true,
+        init_path: None,
+        init_args: alloc::vec::Vec::new(),
+        root_dev: None,
+    };
+    let Some(info) = boot_info else {
+        return opts;
+    };
+    let Some(raw) = info.cmdline.get(..info.cmdline_len) else {
+        return opts;
+    };
+    let raw = raw.split(|&b| b == 0).next().unwrap_or(&[]);
+    let Ok(text) = core::str::from_utf8(raw) else {
+        return opts;
+    };
+    for tok in text.split_ascii_whitespace() {
+        if tok.eq_ignore_ascii_case("selftest=0")
+            || tok.eq_ignore_ascii_case("selftest=off")
+            || tok.eq_ignore_ascii_case("noselftest")
+        {
+            opts.selftest = false;
+        } else if tok.eq_ignore_ascii_case("selftest=1") || tok.eq_ignore_ascii_case("selftest=on")
+        {
+            opts.selftest = true;
+        } else if let Some(val) = tok.strip_prefix("init=") {
+            if !val.is_empty() {
+                opts.init_path = Some(alloc::string::String::from(val));
+            }
+        } else if let Some(val) = tok.strip_prefix("init_arg=") {
+            if !val.is_empty() {
+                opts.init_args.push(alloc::string::String::from(val));
+            }
+        } else if let Some(val) = tok.strip_prefix("root=") {
+            let trimmed = val.strip_prefix("/dev/").unwrap_or(val);
+            if !trimmed.is_empty() {
+                opts.root_dev = Some(alloc::string::String::from(trimmed));
+            }
+        }
+    }
+    opts
 }
 
 /// Parse the hardening profile from the UEFI boot command line.
@@ -792,6 +846,19 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
             klog_always!("      ! Partial CPU protection (some features unavailable)");
         }
 
+        // Probe Intel CET (Shadow Stack + IBT) and activate CR4.CET when supported.
+        #[cfg(target_os = "none")]
+        {
+            let cet_caps = arch::cet::enable_cet_if_supported();
+            klog_always!(
+                "        - CET/Retpoline: ss={}, ibt={}, cr4_cet={}, retpoline={}",
+                cet_caps.shadow_stack,
+                cet_caps.ibt,
+                cet_caps.cr4_cet_enabled,
+                cet_caps.retpoline_active
+            );
+        }
+
         // V-4 fix: No longer need to update SMAP status cache.
         // clac_if_smap() now reads CR4 directly for SMP safety.
     }
@@ -1146,6 +1213,8 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
 
     kernel_core::register_soft_progress_callback(kernel_core::tty::drain_pending_tty_signals)
         .expect("Console TTY deferred signal callback slots exhausted");
+    kernel_core::register_soft_progress_callback(pci_hw::poll_pci_hw_deferred)
+        .expect("PCI HW deferred progress callback slots exhausted");
 
     match iommu::init(rsdp_phys) {
         Ok(units) => {
@@ -1228,9 +1297,89 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
             }
         }
     }
-    // Parse ACPI FADT + DSDT \_S5 AFTER HPET/MADT/DMAR/MCFG so critical boot
+    // Parse ACPI FADT + DSDT \_S5/_S3 AFTER HPET/MADT/DMAR/MCFG so critical boot
     // tables always get first claim on the firmware arena, then wire sys_reboot(2).
     let _ = arch::acpi::init();
+    // Parse ACPI SRAT/SLIT NUMA topology if present and install into mm::numa.
+    if let Some(srat_bytes) = arch::smp::find_acpi_table(b"SRAT") {
+        if let Ok(mut numa_topo) = mm::numa::parse_acpi_srat(srat_bytes) {
+            if let Some(slit_bytes) = arch::smp::find_acpi_table(b"SLIT") {
+                let _ = mm::numa::parse_acpi_slit_into(slit_bytes, &mut numa_topo);
+            }
+            mm::numa::install_numa_topology(numa_topo);
+            let node_count = mm::numa::online_node_count();
+            klog_always!(
+                "      ✓ NUMA topology installed from ACPI SRAT/SLIT ({} node(s))",
+                node_count
+            );
+        }
+    }
+    // Wire unified bus uevent forwarder -> NETLINK_KOBJECT_UEVENT and built-in platform devices.
+    drivers::bus::register_uevent_forwarder(kernel_core::netlink::broadcast_raw_uevent);
+    drivers::bus::register_platform_devices();
+    // Wire arch::power / arch::hotplug / arch::cet hooks into kernel_core for sysfs.
+    kernel_core::register_platform_sysfs_hooks(kernel_core::PlatformSysfsHooks {
+        get_pstate_governor: arch::power::pstate_governor_name,
+        set_pstate_governor: arch::power::set_pstate_governor_name,
+        current_freq_khz: arch::power::current_freq_khz,
+        s3_supported: || arch::power::s3_sleep_types().is_some(),
+        cpu_is_online: |cpu| cpu == 0 || arch::is_cpu_online(cpu),
+        // Runtime CPU hot-add/offline requires live scheduler runqueue and IRQ migration
+        // callbacks; fail closed with EOPNOTSUPP instead of flipping disconnected state.
+        cpu_up: |_cpu| Err(()),
+        cpu_down: |_cpu| Err(()),
+        cet_summary: || {
+            let c = arch::cet::probe_cet_capabilities();
+            (c.shadow_stack, c.ibt, c.cr4_cet_enabled)
+        },
+    });
+    // Wire hardware watchdog timer tick (driven by real wall-clock elapsed ms,
+    // triggering hardware reset on expiry) and xHCI event polling.
+    static WATCHDOG_LAST_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    static WATCHDOG_REBOOTING: core::sync::atomic::AtomicBool =
+        core::sync::atomic::AtomicBool::new(false);
+    kernel_core::register_timer_callback(|| {
+        let now_ms = kernel_core::time::current_timestamp_ms();
+        let mut prev_ms = WATCHDOG_LAST_MS.load(core::sync::atomic::Ordering::Relaxed);
+        let delta_ms = loop {
+            if prev_ms == 0 {
+                match WATCHDOG_LAST_MS.compare_exchange_weak(
+                    0,
+                    now_ms,
+                    core::sync::atomic::Ordering::AcqRel,
+                    core::sync::atomic::Ordering::Relaxed,
+                ) {
+                    Ok(_) => break 0u32,
+                    Err(actual) => {
+                        prev_ms = actual;
+                        continue;
+                    }
+                }
+            }
+            if now_ms <= prev_ms {
+                break 0u32;
+            }
+            match WATCHDOG_LAST_MS.compare_exchange_weak(
+                prev_ms,
+                now_ms,
+                core::sync::atomic::Ordering::AcqRel,
+                core::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => break (now_ms - prev_ms).min(u32::MAX as u64) as u32,
+                Err(actual) => prev_ms = actual,
+            }
+        };
+        if delta_ms > 0
+            && drivers::bus::watchdog_timer_tick_ms(delta_ms)
+            && !WATCHDOG_REBOOTING.swap(true, core::sync::atomic::Ordering::AcqRel)
+        {
+            klog_force!("Watchdog timer expired; resetting system");
+            arch::reboot();
+        }
+        pci_hw::poll_xhci_events_tick();
+        pci_hw::signal_virtio_vsock_rx_irq_tick();
+    })
+    .expect("Failed to register watchdog and xHCI timer callback");
     kernel_core::syscall::register_power_control_hooks(kernel_core::syscall::PowerControlHooks {
         reboot: arch::reboot,
         power_off: arch::shutdown,
@@ -1240,6 +1389,9 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     unsafe {
         block::run_mmio_access_self_test();
     }
+    let boot_opts = parse_boot_cmdline_options(boot_info);
+    let preferred_root = boot_opts.root_dev.as_deref();
+
     // Probe virtio-blk and NVMe sequentially so each device commits or rolls
     // back its MMIO VA reservation before the next probe acquires HIGH_MMIO_OFFSET.
     let mut mnt_mounted = false;
@@ -1321,11 +1473,16 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                     }
                 }
 
-                // Phase C: Try to mount the first ext2-formatted partition (if partitioned)
-                // or raw whole block device on /mnt.
+                // Phase C: Mount the requested `root=<dev>` (if specified on cmdline)
+                // or otherwise the first ext2-formatted partition / whole block device on /mnt.
                 if !*mnt_mounted {
                     let mut mounted_part = false;
                     for (part_name, part_dev) in &discovered_parts {
+                        if let Some(target_root) = preferred_root {
+                            if part_name.as_str() != target_root {
+                                continue;
+                            }
+                        }
                         if let Ok(fs) = vfs::Ext2Fs::mount(part_dev.clone()) {
                             if vfs::VFS
                                 .mount_in_namespace(&kernel_core::ROOT_MNT_NAMESPACE, "/mnt", fs)
@@ -1338,7 +1495,11 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                             }
                         }
                     }
-                    if !mounted_part && discovered_parts.is_empty() {
+                    let whole_allowed = match preferred_root {
+                        Some(target_root) => name == target_root,
+                        None => discovered_parts.is_empty(),
+                    };
+                    if !mounted_part && whole_allowed {
                         match vfs::Ext2Fs::mount(device) {
                             Ok(fs) => match vfs::VFS.mount_in_namespace(
                                 &kernel_core::ROOT_MNT_NAMESPACE,
@@ -1395,6 +1556,94 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     if let Some(probed) = block::probe_ahci_devices(iommu_required) {
         publish_block_device(probed, &mut mnt_mounted);
     }
+
+    // Initialize graphics DRM/KMS & VirtIO-GPU subsystem (`/dev/fb0`, `/dev/dri/card0`).
+    let drm_report = drivers::drm_virtio_gpu::init_drm_subsystem();
+    if let Some((b, d, f)) = drm_report.pci_bdf {
+        if let Some((hw_w, hw_h)) = pci_hw::init_virtio_gpu_hw((b, d, f), iommu_required) {
+            klog_always!(
+                "      ✓ DRM/VirtIO-GPU 2D controlq DMA active @ {:02x}:{:02x}.{} ({}x{}, /dev/dri/card0)",
+                b,
+                d,
+                f,
+                hw_w,
+                hw_h
+            );
+        } else {
+            klog_always!(
+                "      ✓ DRM/VirtIO-GPU probed @ {:02x}:{:02x}.{} ({}x{}, /dev/dri/card0)",
+                b,
+                d,
+                f,
+                drm_report.width,
+                drm_report.height
+            );
+        }
+    } else {
+        klog_always!(
+            "      ✓ DRM/KMS ready via GOP scanout ({}x{}, /dev/fb0 & /dev/dri/card0)",
+            drm_report.width,
+            drm_report.height
+        );
+    }
+
+    // Initialize PS/2 mouse (IRQ12 -> /dev/input/event1 & /dev/input/mice) and USB xHCI.
+    drivers::keyboard::init_ps2_mouse();
+    let xhci_count = drivers::usb_xhci::init_xhci_subsystem();
+    if let Some(xs) = pci_hw::init_xhci_hw(iommu_required) {
+        klog_always!(
+            "      ✓ Input/USB ready: PS/2 mouse + xHCI v{:#x} ({} ports, {} connected, {} slot(s), {} HID ep(s))",
+            xs.hci_version,
+            xs.max_ports,
+            xs.connected_ports,
+            xs.slots_enabled,
+            xs.hid_endpoints_configured
+        );
+    } else {
+        klog_always!(
+            "      ✓ Input/USB ready: PS/2 mouse (/dev/input/event1, /dev/input/mice), {} xHCI controller(s)",
+            xhci_count
+        );
+    }
+
+    // Initialize kernel audio subsystem (VirtIO-sound / Intel AC97 / HDA -> /dev/dsp & /dev/snd/*).
+    let audio_backend = drivers::audio::init_audio_subsystem();
+    let ac97_dma_active = pci_hw::init_ac97_dma_hw(iommu_required);
+    klog_always!(
+        "      ✓ Audio ready: {} (dma={}, /dev/dsp, /dev/snd/controlC0, /dev/snd/pcmC0D0p)",
+        audio_backend.driver_name(),
+        ac97_dma_active
+    );
+    if let Some(root_name) = preferred_root {
+        if !mnt_mounted {
+            if let Some(dev) = block::get_device(root_name) {
+                if let Ok(fs) = vfs::Ext2Fs::mount(dev) {
+                    if vfs::VFS
+                        .mount_in_namespace(&kernel_core::ROOT_MNT_NAMESPACE, "/mnt", fs)
+                        .is_ok()
+                    {
+                        mnt_mounted = true;
+                        klog_always!("      ✓ Mounted cmdline root=/dev/{} on /mnt", root_name);
+                    }
+                }
+            }
+        }
+    }
+
+    // Initialize VirtIO-vsock (`AF_VSOCK` / `/dev/vsock`) and VirtIO-FS (`mount -t virtiofs`).
+    let (vsock_pci, mut vsock_cid) = drivers::virtio_vsock::init_vsock_subsystem();
+    if let Some(hw_cid) = pci_hw::init_virtio_vsock_hw(iommu_required) {
+        vsock_cid = hw_cid;
+    }
+    let vfs_pci_cnt = drivers::virtio_fs::init_virtio_fs_subsystem();
+    let vfs_live_cnt = pci_hw::init_virtio_fs_hw(iommu_required);
+    klog_always!(
+        "      ✓ VirtIO-vsock (cid={}, pci={}) & VirtIO-FS ({} PCI, {} live transport(s)) ready",
+        vsock_cid,
+        vsock_pci,
+        vfs_pci_cnt,
+        vfs_live_cnt
+    );
 
     klog_always!("[7.6/8] Initializing audit subsystem...");
     // G.fin.1: Audit ring capacity is derived from the boot-time PolicySurface.
@@ -1589,6 +1838,8 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                 },
             );
             klog_always!("      ✓ Livepatch audit callback registered (P1-4)");
+            audit::durable_sink::enable_default_durable_sink();
+            klog_always!("      ✓ Durable audit sink pipeline enabled (256 KiB rotating ring)");
         }
         Err(e) => {
             // D-1: Secure requires audit; Balanced/Performance degrade explicitly.
@@ -1649,26 +1900,40 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     // runtime, and Ring 3 usermode tests to reduce the attack surface and
     // eliminate test-only code paths in production deployments.
     let pending_usermode_process = if compliance::policy().debug_interfaces_enabled {
-        // 运行集成测试
-        integration_test::run_all_tests();
+        if boot_opts.selftest {
+            // 运行集成测试
+            integration_test::run_all_tests();
 
-        // 运行运行时功能测试
-        let test_report = runtime_tests::run_all_runtime_tests();
-        if test_report.failed > 0 {
-            klog!(
-                Warn,
-                "WARNING: {} runtime tests failed!",
-                test_report.failed
-            );
+            // 运行运行时功能测试
+            let test_report = runtime_tests::run_all_runtime_tests();
+            if test_report.failed > 0 {
+                klog!(
+                    Warn,
+                    "WARNING: {} runtime tests failed!",
+                    test_report.failed
+                );
+            }
+        } else {
+            klog_always!("[8.5/9] Boot selftests skipped (cmdline selftest=0)");
         }
 
-        // 运行 Ring 3 用户态测试
-        klog_always!("[9/9] Running Ring 3 user mode test...");
-        let pending = usermode_test::prepare_usermode_test();
-        if pending.is_some() {
-            klog_always!("      ✓ Ring 3 test process prepared successfully");
+        // 运行 Ring 3 用户态进程（支持 cmdline `init=<path>` 从 VFS 直接启动，或回退到内嵌 ELF）
+        klog_always!("[9/9] Preparing Ring 3 user process...");
+        let pending = if let Some(ref init_path) = boot_opts.init_path {
+            let arg_refs: alloc::vec::Vec<&str> =
+                boot_opts.init_args.iter().map(|s| s.as_str()).collect();
+            let proc_opt = usermode_test::prepare_usermode_from_vfs(init_path.as_str(), &arg_refs);
+            if proc_opt.is_some() {
+                shell::RING3_INIT_ACTIVE.store(true, core::sync::atomic::Ordering::Release);
+            }
+            proc_opt
         } else {
-            klog!(Error, "      ! Ring 3 test setup failed");
+            usermode_test::prepare_usermode_test()
+        };
+        if pending.is_some() {
+            klog_always!("      ✓ Ring 3 user process prepared successfully");
+        } else {
+            klog!(Error, "      ! Ring 3 user process setup failed");
         }
         pending
     } else {

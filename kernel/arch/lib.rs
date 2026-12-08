@@ -69,7 +69,8 @@ pub use cpu_local::{current_cpu_id, max_cpus, CpuLocal};
 
 // Re-export PerCpuData and related functions for SMP support
 pub use cpu_local::{
-    current_cpu, init_bsp, num_online_cpus, register_cpu_id, PerCpuData, RawTaskPtr, PER_CPU_DATA,
+    current_cpu, init_bsp, is_cpu_online, num_online_cpus, register_cpu_id, PerCpuData, RawTaskPtr,
+    PER_CPU_DATA,
 };
 
 // C3 repair 2 (#90) + Issue #109 §2.1: fast CPU identity via GS-base / IA32_TSC_AUX.

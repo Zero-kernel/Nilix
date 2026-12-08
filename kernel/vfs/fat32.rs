@@ -915,7 +915,7 @@ impl Fat32Fs {
         parent_lease_key: usize,
         mut opts: Fat32MountOptions,
     ) -> Result<Arc<Self>, FsError> {
-        let mount_lease = BlockMountLease::acquire_with_parent(lease_key, parent_lease_key)?;
+        let mount_lease = BlockMountLease::acquire_for_device(&dev, lease_key, parent_lease_key)?;
 
         let dev_geom = dev.geometry().map_err(map_block_error)?;
         let dev_sector_size = u64::from(dev_geom.sector_size());
