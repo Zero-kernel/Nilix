@@ -1572,7 +1572,7 @@ fn execute_io_uring_sqe(state: &IoUringState, sqe: &IoUringSqe) -> (i32, u32) {
             }
         }
         IORING_OP_FILES_UPDATE => {
-            if fixed || sqe.off > u64::from(u32::MAX) {
+            if fixed || sqe.off > u64::from(u32::MAX) || sqe.op_flags != 0 {
                 Err(SyscallError::EINVAL)
             } else if let Some(pid) = current_pid() {
                 update_registered_files_from_user(
@@ -1588,15 +1588,30 @@ fn execute_io_uring_sqe(state: &IoUringState, sqe: &IoUringSqe) -> (i32, u32) {
         }
         IORING_OP_FADVISE => {
             if fixed {
-                clone_registered_file(state, sqe.fd).and_then(|_desc| {
-                    if (sqe.off as i64) < 0 {
-                        Err(SyscallError::EINVAL)
-                    } else if matches!(sqe.op_flags as i32, 0..=5) {
+                const S_IFMT: u32 = 0o170000;
+                const S_IFIFO: u32 = 0o010000;
+                const S_IFSOCK: u32 = 0o140000;
+                if (sqe.off as i64) < 0 || !matches!(sqe.op_flags as i32, 0..=5) {
+                    Err(SyscallError::EINVAL)
+                } else {
+                    clone_registered_file(state, sqe.fd).and_then(|desc| {
+                        if desc.pipe_id().is_some()
+                            || desc.as_any().is::<SocketFile>()
+                            || desc.as_any().is::<UnixSocketFile>()
+                            || desc.as_any().is::<NetlinkSocketFile>()
+                            || desc.as_any().is::<PacketSocketFile>()
+                            || desc.as_any().is::<super::vsock_sock::VsockSocketFile>()
+                        {
+                            return Err(SyscallError::ESPIPE);
+                        }
+                        let st = desc.stat()?;
+                        let ft = st.mode & S_IFMT;
+                        if ft == S_IFIFO || ft == S_IFSOCK {
+                            return Err(SyscallError::ESPIPE);
+                        }
                         Ok(0)
-                    } else {
-                        Err(SyscallError::EINVAL)
-                    }
-                })
+                    })
+                }
             } else {
                 sys_fadvise64(
                     sqe.fd,
@@ -1607,7 +1622,7 @@ fn execute_io_uring_sqe(state: &IoUringState, sqe: &IoUringSqe) -> (i32, u32) {
             }
         }
         IORING_OP_MADVISE => {
-            if fixed {
+            if fixed || sqe.off != 0 {
                 Err(SyscallError::EINVAL)
             } else {
                 sys_madvise(sqe.addr as usize, sqe.len as usize, sqe.op_flags as i32)
@@ -1659,15 +1674,17 @@ fn execute_io_uring_sqe(state: &IoUringState, sqe: &IoUringSqe) -> (i32, u32) {
             }
         }
         IORING_OP_PROVIDE_BUFFERS => {
-            if fixed || sqe.fd <= 0 || sqe.off > u64::from(u16::MAX) || sqe.op_flags != 0 {
+            if fixed
+                || sqe.fd <= 0
+                || sqe.off > u64::from(u16::MAX)
+                || sqe.op_flags != 0
+                || (sqe.len as usize) > MAX_RW_SIZE
+            {
                 Err(SyscallError::EINVAL)
             } else {
                 let nr = sqe.fd as usize;
                 let total_bytes = nr.checked_mul(sqe.len as usize).ok_or(SyscallError::EFAULT);
                 total_bytes.and_then(|tb| {
-                    if tb > MAX_RW_SIZE {
-                        return Err(SyscallError::EINVAL);
-                    }
                     if tb > 0 {
                         if sqe.addr == 0 {
                             return Err(SyscallError::EFAULT);
@@ -1715,21 +1732,21 @@ fn execute_io_uring_sqe(state: &IoUringState, sqe: &IoUringSqe) -> (i32, u32) {
             }
         }
         IORING_OP_UNLINKAT => {
-            if fixed {
+            if fixed || sqe.off != 0 || sqe.len != 0 {
                 Err(SyscallError::EINVAL)
             } else {
                 sys_unlinkat(sqe.fd, sqe.addr as *const u8, sqe.op_flags as i32)
             }
         }
         IORING_OP_MKDIRAT => {
-            if fixed {
+            if fixed || sqe.off != 0 || sqe.op_flags != 0 {
                 Err(SyscallError::EINVAL)
             } else {
                 sys_mkdirat(sqe.fd, sqe.addr as *const u8, sqe.len)
             }
         }
         IORING_OP_SYMLINKAT => {
-            if fixed {
+            if fixed || sqe.len != 0 || sqe.op_flags != 0 {
                 Err(SyscallError::EINVAL)
             } else {
                 sys_symlinkat(sqe.addr as *const u8, sqe.fd, sqe.off as *const u8)
@@ -2534,15 +2551,15 @@ pub(super) fn sys_io_uring_register(
                 u32::from_ne_bytes(raw[4..8].try_into().unwrap()),
             ];
             let mut cur = state.iowq_max_workers.lock();
+            let prev = *cur;
             for i in 0..2 {
                 if req[i] != 0 {
                     cur[i] = req[i].min(1024);
                 }
             }
-            let out = *cur;
             drop(cur);
-            raw[0..4].copy_from_slice(&out[0].to_ne_bytes());
-            raw[4..8].copy_from_slice(&out[1].to_ne_bytes());
+            raw[0..4].copy_from_slice(&prev[0].to_ne_bytes());
+            raw[4..8].copy_from_slice(&prev[1].to_ne_bytes());
             copy_to_user(arg, &raw)?;
             Ok(0)
         }
