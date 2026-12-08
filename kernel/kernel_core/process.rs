@@ -1369,6 +1369,31 @@ impl SharedFilePages {
         }
         Ok(())
     }
+
+    /// Zero all resident shared file pages intersecting `[file_page_start, file_page_end)`
+    /// and write the zeroed pages back to the backing file (`madvise(MADV_REMOVE)`).
+    pub fn zero_range(&self, file_page_start: u64, file_page_end: u64) -> Result<(), SyscallError> {
+        if !self.writable.load(Ordering::Acquire) {
+            return Err(SyscallError::EACCES);
+        }
+        let region_start = self.base_file_page;
+        let region_end = region_start.saturating_add(self.pages.len() as u64);
+        let from = file_page_start.max(region_start);
+        let to = file_page_end.min(region_end);
+        for page_idx in from..to {
+            let slot_idx = (page_idx - region_start) as usize;
+            if let Some(ref page) = self.pages[slot_idx] {
+                let virt =
+                    mm::page_table::phys_to_virt(x86_64::PhysAddr::new(page.physical_address()));
+                unsafe {
+                    core::ptr::write_bytes(virt.as_mut_ptr::<u8>(), 0, 0x1000);
+                }
+                mm::PAGE_CACHE.mark_dirty(page);
+                self.backing.sync_page(page_idx, page, false)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Drop for SharedFilePages {
@@ -2723,6 +2748,12 @@ pub struct MmState {
     /// Inherited across `fork()`, trimmed on `munmap`/`mremap`, cleared on `execve()`.
     pub huge_ranges: mm::AdmittedMap<usize, (usize, u8)>,
 
+    /// Per-range `madvise(2)` VMA behavior bitmask intervals `start -> (end, mask)`
+    /// (`VMA_MADV_DONTFORK`, `VMA_MADV_WIPEONFORK`, `VMA_MADV_DONTDUMP`).
+    /// Enforced during `fork()`, exposed via `/proc/[pid]/smaps` (`dc`/`wf`/`dd`),
+    /// trimmed/relocated on `munmap`/`mmap(MAP_FIXED)`/`mremap`, cleared on `execve()`.
+    pub madv_flags: mm::AdmittedMap<usize, (usize, u8)>,
+
     /// `mbind(237)` per-range NUMA memory policy intervals `(start, end, mode)`.
     /// Inherited across `fork()` and cleared on `execve()`.
     pub mbind_policies: mm::AdmittedVec<(usize, usize, u32)>,
@@ -3033,6 +3064,11 @@ pub const HUGE_POLICY_THP: u8 = 2;
 /// Transparent huge-page opt-out (`MADV_NOHUGEPAGE`).
 pub const HUGE_POLICY_NOHUGE: u8 = 3;
 
+/// Per-VMA `madvise(2)` behavior flags stored in `MmState::madv_flags`.
+pub const VMA_MADV_DONTFORK: u8 = 1 << 0;
+pub const VMA_MADV_WIPEONFORK: u8 = 1 << 1;
+pub const VMA_MADV_DONTDUMP: u8 = 1 << 2;
+
 impl MmState {
     /// Return `true` if `page_base` belongs to a direct-map-unmapped
     /// `memfd_secret(447)` region (must never be read/written via `phys_to_virt`
@@ -3296,6 +3332,344 @@ impl MmState {
         }
     }
 
+    /// Query the `VMA_MADV_*` bitmask covering virtual address `va` (`0` if none).
+    #[inline]
+    pub fn query_madv_flags(&self, va: usize) -> u8 {
+        if self.madv_flags.is_empty() {
+            return 0;
+        }
+        if let Some((&_s, &(e, mask))) = self.madv_flags.range(..=va).next_back() {
+            if va < e {
+                return mask;
+            }
+        }
+        0
+    }
+
+    /// Returns true if any byte in `[start, end)` has any bit in `mask` set.
+    #[inline]
+    pub fn range_has_madv_flags(&self, start: usize, end: usize, mask: u8) -> bool {
+        if self.madv_flags.is_empty() || start >= end || mask == 0 {
+            return false;
+        }
+        if let Some((&_s, &(pe, p))) = self.madv_flags.range(..start).next_back() {
+            if pe > start && (p & mask) != 0 {
+                return true;
+            }
+        }
+        for (&s, &(_e, p)) in self.madv_flags.range(start..end) {
+            if s < end && (p & mask) != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Transactionally update orthogonal `VMA_MADV_*` bits across `[start, end)`:
+    /// for every byte in `[start, end)`, `new_mask = (old_mask | set_mask) & !clear_mask`.
+    /// Splits overlapping intervals, drops zero-mask pieces, coalesces adjacent identical
+    /// intervals, enforces a 1024-interval cap, and rolls back atomically on OOM.
+    pub fn update_madv_flags(
+        &mut self,
+        start: usize,
+        end: usize,
+        set_mask: u8,
+        clear_mask: u8,
+    ) -> Result<(), crate::syscall::SyscallError> {
+        if start >= end {
+            return Ok(());
+        }
+        let mut overlapping: mm::AdmittedVec<(usize, usize, u8)> =
+            mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        if let Some((&ps, &(pe, pp))) = self.madv_flags.range(..start).next_back() {
+            if pe >= start {
+                overlapping
+                    .try_push((ps, pe, pp))
+                    .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
+            }
+        }
+        for (&s, &(e, p)) in self.madv_flags.range(start..=end) {
+            if s <= end {
+                overlapping
+                    .try_push((s, e, p))
+                    .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
+            }
+        }
+
+        let mut pieces: mm::AdmittedVec<(usize, usize, u8)> =
+            mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        let push_coalesced = |out: &mut mm::AdmittedVec<(usize, usize, u8)>,
+                              s: usize,
+                              e: usize,
+                              m: u8|
+         -> Result<(), crate::syscall::SyscallError> {
+            if s >= e || m == 0 {
+                return Ok(());
+            }
+            if let Some(last) = out.as_mut_slice().last_mut() {
+                if last.1 == s && last.2 == m {
+                    last.1 = e;
+                    return Ok(());
+                }
+            }
+            out.try_push((s, e, m))
+                .map_err(|_| crate::syscall::SyscallError::ENOMEM)
+        };
+
+        let fill_mask = set_mask & !clear_mask;
+        let mut cursor = start;
+
+        for &(s, e, p) in overlapping.as_slice() {
+            if e <= start {
+                // Strictly adjacent predecessor `[s, start)`: preserve unchanged (may coalesce).
+                push_coalesced(&mut pieces, s, e, p)?;
+                continue;
+            }
+            if s >= end {
+                // Strictly adjacent successor `[end, e)`: first emit any remaining `[cursor, end)`.
+                if cursor < end {
+                    push_coalesced(&mut pieces, cursor, end, fill_mask)?;
+                    cursor = end;
+                }
+                push_coalesced(&mut pieces, s, e, p)?;
+                continue;
+            }
+            // Prefix before `start`:
+            if s < start {
+                push_coalesced(&mut pieces, s, start, p)?;
+            }
+            // Uncovered gap between `cursor` and `s.max(start)`:
+            let ov_start = s.max(start);
+            let ov_end = e.min(end);
+            if cursor < ov_start {
+                push_coalesced(&mut pieces, cursor, ov_start, fill_mask)?;
+            }
+            // Overlapping portion `[ov_start, ov_end)`:
+            let updated = (p | set_mask) & !clear_mask;
+            push_coalesced(&mut pieces, ov_start, ov_end, updated)?;
+            cursor = ov_end;
+            // Suffix after `end`:
+            if e > end {
+                push_coalesced(&mut pieces, end, e, p)?;
+            }
+        }
+        if cursor < end {
+            push_coalesced(&mut pieces, cursor, end, fill_mask)?;
+        }
+
+        let net_growth = pieces.len().saturating_sub(overlapping.len());
+        if self.madv_flags.len().saturating_add(net_growth) > 1024 {
+            return Err(crate::syscall::SyscallError::ENOMEM);
+        }
+
+        for &(s, _, _) in overlapping.as_slice() {
+            let _ = self.madv_flags.remove(&s);
+        }
+        let mut inserted = 0usize;
+        for &(s, e, m) in pieces.as_slice() {
+            if self.madv_flags.try_insert(s, (e, m)).is_err() {
+                for &(rs, _, _) in &pieces.as_slice()[..inserted] {
+                    let _ = self.madv_flags.remove(&rs);
+                }
+                for &(os, oe, om) in overlapping.as_slice() {
+                    let _ = self.madv_flags.try_insert(os, (oe, om));
+                }
+                return Err(crate::syscall::SyscallError::ENOMEM);
+            }
+            inserted += 1;
+        }
+        Ok(())
+    }
+
+    /// Clear all `VMA_MADV_*` flags over `[start, end)` with an OOM-safe fallback so
+    /// `munmap` / `MAP_FIXED` / `mremap` never leave stale advice flags behind.
+    pub fn clear_madv_flags_range(&mut self, start: usize, end: usize) {
+        if self.madv_flags.is_empty() || start >= end {
+            return;
+        }
+        if self.update_madv_flags(start, end, 0, u8::MAX).is_ok() {
+            return;
+        }
+        loop {
+            let victim = self
+                .madv_flags
+                .range(..end)
+                .next_back()
+                .filter(|(_, &(e, _))| e > start)
+                .map(|(&s, &(e, m))| (s, e, m));
+            let Some((s, e, m)) = victim else {
+                break;
+            };
+            let _ = self.madv_flags.remove(&s);
+            if s < start {
+                let _ = self.madv_flags.try_insert(s, (start, m));
+            } else if e > end {
+                let _ = self.madv_flags.try_insert(end, (e, m));
+            }
+        }
+    }
+
+    /// Pre-reserve `madv_flags` map capacity before `mremap` Phase-2 PT mutation so
+    /// Phase-3 flag relocation / tail growth cannot silently drop security-sensitive flags.
+    pub fn reserve_madv_flags_for_mremap(
+        &mut self,
+        old_base: usize,
+        old_len: usize,
+    ) -> Result<(), crate::syscall::SyscallError> {
+        if self.madv_flags.is_empty() || old_len == 0 {
+            return Ok(());
+        }
+        let old_end = old_base.saturating_add(old_len);
+        let mut count = 0usize;
+        if let Some((&_s, &(pe, _))) = self.madv_flags.range(..old_base).next_back() {
+            if pe > old_base {
+                count += 1;
+            }
+        }
+        count += self.madv_flags.range(old_base..old_end).count();
+        if count == 0 {
+            return Ok(());
+        }
+        // Relocation / growth adds at most 2 split boundaries + 1 tail interval.
+        let extra = 3usize;
+        if self.madv_flags.len().saturating_add(extra) > 1024 {
+            return Err(crate::syscall::SyscallError::ENOMEM);
+        }
+        self.madv_flags
+            .try_reserve(count.saturating_add(extra))
+            .map_err(|_| crate::syscall::SyscallError::ENOMEM)
+    }
+
+    /// Relocate any `VMA_MADV_*` flags from `[old_base, old_base + old_len)` to
+    /// `[new_base, new_base + new_len)` on `mremap` relocation, clearing any stale
+    /// destination entries first, preserving sub-ranges, and extending tail flags when growing.
+    pub fn relocate_madv_flags(
+        &mut self,
+        old_base: usize,
+        old_len: usize,
+        new_base: usize,
+        new_len: usize,
+    ) -> Result<(), crate::syscall::SyscallError> {
+        if self.madv_flags.is_empty() || old_len == 0 || new_len == 0 {
+            return Ok(());
+        }
+        let old_end = old_base.saturating_add(old_len);
+        let new_end = new_base.saturating_add(new_len);
+        let tail_mask = if new_len > old_len {
+            self.query_madv_flags(old_end.saturating_sub(1))
+        } else {
+            0
+        };
+        let mut moved: mm::AdmittedVec<(usize, usize, u8)> =
+            mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        let copy_len = old_len.min(new_len);
+        let copy_end = old_base.saturating_add(copy_len);
+        if let Some((&_s, &(pe, pm))) = self.madv_flags.range(..old_base).next_back() {
+            if pe > old_base {
+                let seg_end = pe.min(copy_end);
+                moved
+                    .try_push((new_base, new_base + (seg_end - old_base), pm))
+                    .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
+            }
+        }
+        for (&s, &(e, m)) in self.madv_flags.range(old_base..copy_end) {
+            let seg_end = e.min(copy_end);
+            if seg_end > s {
+                moved
+                    .try_push((
+                        new_base + (s - old_base),
+                        new_base + (seg_end - old_base),
+                        m,
+                    ))
+                    .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
+            }
+        }
+        self.clear_madv_flags_range(old_base, old_end);
+        self.clear_madv_flags_range(new_base, new_end);
+        for &(s, e, m) in moved.as_slice() {
+            self.update_madv_flags(s, e, m, 0)?;
+        }
+        if tail_mask != 0 && new_len > old_len {
+            self.update_madv_flags(
+                new_base.saturating_add(old_len),
+                new_base.saturating_add(new_len),
+                tail_mask,
+                0,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Transactionally remove or split any `mseal(462)` intervals overlapping `[start, end)`
+    /// (used when omitting a `VMA_MADV_DONTFORK` VMA from a freshly forked child's `MmState`).
+    /// Never silently drops a surviving sealed interval on OOM: rolls back and returns `ENOMEM`.
+    pub fn trim_sealed_range(
+        &mut self,
+        start: usize,
+        end: usize,
+    ) -> Result<(), crate::syscall::SyscallError> {
+        if self.sealed_ranges.is_empty() || start >= end {
+            return Ok(());
+        }
+        let mut overlapping: mm::AdmittedVec<(usize, usize)> =
+            mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        if let Some((&ps, &pe)) = self.sealed_ranges.range(..start).next_back() {
+            if pe > start {
+                overlapping
+                    .try_push((ps, pe))
+                    .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
+            }
+        }
+        for (&s, &e) in self.sealed_ranges.range(start..end) {
+            if s < end {
+                overlapping
+                    .try_push((s, e))
+                    .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
+            }
+        }
+        if overlapping.is_empty() {
+            return Ok(());
+        }
+        let mut replacements: mm::AdmittedVec<(usize, usize)> =
+            mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        for &(s, e) in overlapping.as_slice() {
+            if s < start {
+                replacements
+                    .try_push((s, start))
+                    .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
+            }
+            if e > end {
+                replacements
+                    .try_push((end, e))
+                    .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
+            }
+        }
+        let net_growth = replacements.len().saturating_sub(overlapping.len());
+        if self.sealed_ranges.len().saturating_add(net_growth) > 1024 {
+            return Err(crate::syscall::SyscallError::ENOMEM);
+        }
+        self.sealed_ranges
+            .try_reserve(net_growth)
+            .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
+        for &(s, _) in overlapping.as_slice() {
+            let _ = self.sealed_ranges.remove(&s);
+        }
+        let mut inserted = 0usize;
+        for &(s, e) in replacements.as_slice() {
+            if self.sealed_ranges.try_insert(s, e).is_err() {
+                for &(rs, _) in &replacements.as_slice()[..inserted] {
+                    let _ = self.sealed_ranges.remove(&rs);
+                }
+                for &(os, oe) in overlapping.as_slice() {
+                    let _ = self.sealed_ranges.try_insert(os, oe);
+                }
+                return Err(crate::syscall::SyscallError::ENOMEM);
+            }
+            inserted += 1;
+        }
+        Ok(())
+    }
+
     /// Check if any byte in `[start, end)` overlaps a sealed range (`mseal(462)`).
     #[inline]
     pub fn is_range_sealed(&self, start: usize, end: usize) -> bool {
@@ -3365,6 +3739,7 @@ impl MmState {
             file_regions: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             sealed_ranges: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             huge_ranges: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
+            madv_flags: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             mbind_policies: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
             aio_contexts: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
             uffd_ranges: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),

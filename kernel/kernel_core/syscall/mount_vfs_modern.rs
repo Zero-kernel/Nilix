@@ -1169,7 +1169,7 @@ pub(super) fn sys_process_madvise(
         return Err(SyscallError::EINVAL);
     }
     let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let (target_tgid, caller_ctx) =
+    let (target_tgid, caller_ctx, caller_mm) =
         crate::process::with_process_ref(caller_pid, |process| -> Result<_, SyscallError> {
             let proc = process.lock();
             let fd_obj = proc.get_fd(pidfd).ok_or(SyscallError::EBADF)?;
@@ -1178,7 +1178,7 @@ pub(super) fn sys_process_madvise(
                 .downcast_ref::<PidFdFile>()
                 .ok_or(SyscallError::EBADF)?;
             let lsm_ctx = lsm_process_ctx_from(&proc)?;
-            Ok((pfd.target_tgid, lsm_ctx))
+            Ok((pfd.target_tgid, lsm_ctx, alloc::sync::Arc::clone(&proc.mm)))
         })
         .ok_or(SyscallError::ESRCH)??;
 
@@ -1196,7 +1196,8 @@ pub(super) fn sys_process_madvise(
             alloc::sync::Arc::clone(&tproc.mm),
         )
     };
-    if caller_pid != target_tgid {
+    let same_mm = alloc::sync::Arc::ptr_eq(&caller_mm, &target_mm);
+    if !same_mm {
         if !lsm::is_permissive_noop() {
             lsm::hook_ptrace(&caller_ctx, &target_ctx, 1).map_err(lsm_error_to_syscall)?;
         }
@@ -1216,10 +1217,11 @@ pub(super) fn sys_process_madvise(
         }
     }
 
-    if matches!(behavior, MADV_POPULATE_READ | MADV_POPULATE_WRITE) {
-        return Err(SyscallError::EOPNOTSUPP);
-    }
-    if behavior == MADV_DONTNEED && caller_pid != target_tgid {
+    if matches!(
+        behavior,
+        MADV_DONTNEED | MADV_POPULATE_READ | MADV_POPULATE_WRITE
+    ) && !same_mm
+    {
         return Err(SyscallError::EOPNOTSUPP);
     }
 
@@ -1252,9 +1254,12 @@ pub(super) fn sys_process_madvise(
                 .checked_add(len_aligned)
                 .filter(|&e| e <= USER_SPACE_TOP)
                 .ok_or(SyscallError::ENOMEM)?;
-            if behavior == MADV_DONTNEED {
+            if matches!(
+                behavior,
+                MADV_DONTNEED | MADV_POPULATE_READ | MADV_POPULATE_WRITE
+            ) {
                 // Same-process target: delegate directly to `sys_madvise`.
-                sys_madvise(base, len, MADV_DONTNEED)?;
+                sys_madvise(base, len, behavior)?;
                 return Ok(());
             }
             // Verify full VMA coverage in target_mm before counting advisory bytes.

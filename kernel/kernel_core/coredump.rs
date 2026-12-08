@@ -700,18 +700,71 @@ pub fn maybe_write_coredump(pid: ProcessId, exit_code: i32) -> bool {
             if flags == 0 {
                 continue;
             }
-            if segments
-                .try_push(CoreSegment {
-                    start,
-                    end,
-                    flags,
-                    is_unfaulted: entry.is_unfaulted(),
-                    file_offset: 0,
-                    filesz: 0,
-                })
-                .is_err()
-            {
-                break;
+            // Exclude any sub-ranges marked `MADV_DONTDUMP` (`VMA_MADV_DONTDUMP`).
+            let vma_start = start as usize;
+            let vma_end = end as usize;
+            if !mm.range_has_madv_flags(vma_start, vma_end, crate::process::VMA_MADV_DONTDUMP) {
+                if segments
+                    .try_push(CoreSegment {
+                        start,
+                        end,
+                        flags,
+                        is_unfaulted: entry.is_unfaulted(),
+                        file_offset: 0,
+                        filesz: 0,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            } else {
+                let mut cur = vma_start;
+                if let Some((&_ps, &(pe, pm))) = mm.madv_flags.range(..vma_start).next_back() {
+                    if pe > vma_start && (pm & crate::process::VMA_MADV_DONTDUMP) != 0 {
+                        cur = pe.min(vma_end);
+                    }
+                }
+                for (&ms, &(me, mmask)) in mm.madv_flags.range(vma_start..vma_end) {
+                    if (mmask & crate::process::VMA_MADV_DONTDUMP) == 0 {
+                        continue;
+                    }
+                    if ms > cur {
+                        if segments.len() >= MAX_CORE_SEGMENTS
+                            || segments
+                                .try_push(CoreSegment {
+                                    start: cur as u64,
+                                    end: ms.min(vma_end) as u64,
+                                    flags,
+                                    is_unfaulted: entry.is_unfaulted(),
+                                    file_offset: 0,
+                                    filesz: 0,
+                                })
+                                .is_err()
+                        {
+                            cur = vma_end;
+                            break;
+                        }
+                    }
+                    cur = cur.max(me.min(vma_end));
+                    if cur >= vma_end {
+                        break;
+                    }
+                }
+                if cur < vma_end && segments.len() < MAX_CORE_SEGMENTS {
+                    if segments
+                        .try_push(CoreSegment {
+                            start: cur as u64,
+                            end: vma_end as u64,
+                            flags,
+                            is_unfaulted: entry.is_unfaulted(),
+                            file_offset: 0,
+                            filesz: 0,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
             }
         }
 

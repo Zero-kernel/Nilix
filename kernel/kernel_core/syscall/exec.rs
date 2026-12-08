@@ -1657,6 +1657,9 @@ pub(super) fn exec_from_bytes(
                 old_mm.shared_fault_pt_frames.clear();
                 old_mm.pt_inherited_bytes = 0;
                 old_mm.mmap_regions.clear();
+                old_mm.madv_flags.clear();
+                old_mm.huge_ranges.clear();
+                old_mm.sealed_ranges.clear();
                 old_mm.reset_lazy_anon_cache_empty();
                 old_shared_regions = core::mem::replace(
                     &mut old_mm.shared_regions,
@@ -1765,6 +1768,9 @@ pub(super) fn exec_from_bytes(
             );
             mm.mm_exec_gen = mm.mm_exec_gen.wrapping_add(1);
             mm.mmap_regions.clear();
+            mm.madv_flags.clear();
+            mm.huge_ranges.clear();
+            mm.sealed_ranges.clear();
             mm.reset_lazy_anon_cache_empty();
             mm.next_mmap_addr = security::randomized_mmap_base(crate::process::DEFAULT_MMAP_BASE);
             mm.brk_start = load_result.brk_start;

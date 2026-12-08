@@ -978,6 +978,9 @@ fn prepare_child_set_tid_plan(
         if parent_mm.is_secret_page(page_va)
             || (parent_mm.vvar_va != 0 && page_va == parent_mm.vvar_va)
             || (parent_mm.vdso_va != 0 && page_va == parent_mm.vdso_va)
+            || (parent_mm.query_madv_flags(page_va)
+                & (crate::process::VMA_MADV_DONTFORK | crate::process::VMA_MADV_WIPEONFORK))
+                != 0
             || mmio_ranges
                 .iter()
                 .any(|&(start, end)| page_va >= start && page_va < end)
@@ -1232,6 +1235,8 @@ fn apply_child_set_tid_plan(
 struct PreparedForkState {
     shared_ranges: InlineSharedRanges,
     mmio_ranges: InlineSharedRanges,
+    skip_ranges: InlineSharedRanges,
+    skip_lazy_ranges: InlineSharedRanges,
     child_fd_count: u64,
     charge_guard: ForkChargeGuard,
     child_cpuset_id: u32,
@@ -1262,6 +1267,8 @@ fn fork_prepare_child_state(
     // PT transaction and is dropped only after the child view is prepared.
     let mut shared_ranges = InlineSharedRanges::new();
     let mut mmio_ranges = InlineSharedRanges::new();
+    let mut skip_ranges = InlineSharedRanges::new();
+    let mut skip_lazy_ranges = InlineSharedRanges::new();
     // fork-DF diagnosis: coarse stage tags (debug builds only).
     #[cfg(debug_assertions)]
     kprintln!("[FORKDIAG] FD1 reservation");
@@ -1656,15 +1663,57 @@ fn fork_prepare_child_state(
         );
 
         let mut charge_bytes = 0u64;
+        let mut inherited_count = 0usize;
+        let mut dontfork_vm_charged = 0u64;
+        let mut dontfork_ranges = InlineSharedRanges::new();
+        let has_madv_flags = !parent_mm.madv_flags.is_empty();
         for (&base, entry) in parent_mm.mmap_regions.iter() {
             let entry: &crate::syscall::MmapEntry = entry;
             if entry.has_transient() {
                 return Err(ForkError::MmapTransientState);
             }
+            let rlen = crate::syscall::mmap_region_len(*entry);
+            let end = base
+                .checked_add(rlen)
+                .ok_or(ForkError::MemoryAllocationFailed)?;
+            let madv = if has_madv_flags {
+                parent_mm.query_madv_flags(base)
+            } else {
+                0
+            };
+            if (madv & crate::process::VMA_MADV_DONTFORK) != 0 {
+                skip_ranges
+                    .try_push((base, end))
+                    .map_err(|_| ForkError::MemoryAllocationFailed)?;
+                if entry.is_lazy_anon() && !entry.is_shared() && !entry.is_prot_none() {
+                    skip_lazy_ranges
+                        .try_push((base, end))
+                        .map_err(|_| ForkError::MemoryAllocationFailed)?;
+                }
+                dontfork_ranges
+                    .try_push((base, end))
+                    .map_err(|_| ForkError::MemoryAllocationFailed)?;
+                if !entry.is_shared() && !entry.is_prot_none() {
+                    dontfork_vm_charged = dontfork_vm_charged.saturating_add(rlen as u64);
+                }
+                continue;
+            }
+            inherited_count += 1;
+            if (madv & crate::process::VMA_MADV_WIPEONFORK) != 0 {
+                skip_ranges
+                    .try_push((base, end))
+                    .map_err(|_| ForkError::MemoryAllocationFailed)?;
+                if entry.is_lazy_anon() && !entry.is_shared() && !entry.is_prot_none() {
+                    skip_lazy_ranges
+                        .try_push((base, end))
+                        .map_err(|_| ForkError::MemoryAllocationFailed)?;
+                }
+                if !entry.is_prot_none() {
+                    charge_bytes = charge_bytes.saturating_add(rlen as u64);
+                }
+                continue;
+            }
             if entry.is_shared() {
-                let end = base
-                    .checked_add(crate::syscall::mmap_region_len(*entry))
-                    .ok_or(ForkError::MemoryAllocationFailed)?;
                 shared_ranges
                     .try_push((base, end))
                     .map_err(|_| ForkError::MemoryAllocationFailed)?;
@@ -1679,8 +1728,7 @@ fn fork_prepare_child_state(
                         .map_err(|_| ForkError::MemoryAllocationFailed)?;
                 }
             } else if !entry.is_prot_none() {
-                charge_bytes =
-                    charge_bytes.saturating_add(crate::syscall::mmap_region_len(*entry) as u64);
+                charge_bytes = charge_bytes.saturating_add(rlen as u64);
             }
         }
         // Treat the global read-only [vvar, vdso] pair as shared mappings
@@ -1712,7 +1760,7 @@ fn fork_prepare_child_state(
             .saturating_add(parent_mm.pt_charged_bytes)
             .saturating_add(child_set_tid_plan.extra_pt_bytes);
 
-        let region_count = parent_mm.mmap_regions.len();
+        let region_count = inherited_count;
         // Re-assert the MAX_MAP_COUNT bound before cloning. mmap()
         // already enforces it on insert, but checking here keeps the child's
         // infallible BTreeMap build (below) bounded even if a future path
@@ -1720,6 +1768,35 @@ fn fork_prepare_child_state(
         if region_count > crate::syscall::MAX_MAP_COUNT {
             return Err(ForkError::MemoryAllocationFailed);
         }
+        let map_child_entry = |base: usize, entry: &crate::syscall::MmapEntry| {
+            let madv = if has_madv_flags {
+                parent_mm.query_madv_flags(base)
+            } else {
+                0
+            };
+            if (madv & crate::process::VMA_MADV_DONTFORK) != 0 {
+                return None;
+            }
+            let stripped = entry.fork_stripped();
+            if (madv & crate::process::VMA_MADV_WIPEONFORK) != 0 && !stripped.is_prot_none() {
+                let prot_bits = stripped.flags()
+                    & (crate::syscall::MMAP_REGION_FLAG_PROT_READ
+                        | crate::syscall::MMAP_REGION_FLAG_PROT_WRITE
+                        | crate::syscall::MMAP_REGION_FLAG_PROT_EXEC);
+                // Only preserve `UNFAULTED` if the parent VMA was already `UNFAULTED`
+                // (so the strict `UNFAULTED => zero intermediate PT frames` invariant holds).
+                let unfaulted_bit = if stripped.is_unfaulted() {
+                    crate::syscall::MMAP_REGION_FLAG_UNFAULTED
+                } else {
+                    0
+                };
+                return Some(crate::syscall::MmapEntry::from_len_flags(
+                    stripped.len(),
+                    prot_bits | crate::syscall::MMAP_REGION_FLAG_LAZY_ANON | unfaulted_bit,
+                ));
+            }
+            Some(stripped)
+        };
         // Reserve the exact snapshot backing before asking the
         // allocator for it. The reservation is handed to the map constructor
         // after population, so this path cannot double-reserve or allocate
@@ -1737,10 +1814,10 @@ fn fork_prepare_child_state(
                 mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             );
             for (&base, len_with_flags) in parent_mm.mmap_regions.iter() {
-                if map
-                    .insert_unique_reserved(base, len_with_flags.fork_stripped())
-                    .is_err()
-                {
+                let Some(child_entry) = map_child_entry(base, len_with_flags) else {
+                    continue;
+                };
+                if map.insert_unique_reserved(base, child_entry).is_err() {
                     panic!("fork mmap_regions reuse violated reserved capacity");
                 }
             }
@@ -1766,10 +1843,11 @@ fn fork_prepare_child_state(
             }
             // D2 Phase 2: strip transient flags via the typed accessor (clears
             // PENDING_*, preserves PROT_NONE + prot bits, which are load-bearing
-            // for the child's cgroup-charge skip).
-            snap.extend(parent_mm.mmap_regions.iter().map(
+            // for the child's cgroup-charge skip), omitting DONTFORK VMAs and
+            // converting WIPEONFORK VMAs into demand-zeroed LAZY_ANON | UNFAULTED.
+            snap.extend(parent_mm.mmap_regions.iter().filter_map(
                 |(&base, len_with_flags): (&usize, &crate::syscall::MmapEntry)| {
-                    (base, len_with_flags.fork_stripped())
+                    map_child_entry(base, len_with_flags).map(|e| (base, e))
                 },
             ));
             match mm::AdmittedMap::from_sorted_vec_with_reservation(snap, reservation) {
@@ -1800,6 +1878,11 @@ fn fork_prepare_child_state(
             return Err(ForkError::MemoryAllocationFailed);
         }
         for (&base, region) in parent_mm.shared_regions.iter() {
+            if has_madv_flags
+                && (parent_mm.query_madv_flags(base) & crate::process::VMA_MADV_DONTFORK) != 0
+            {
+                continue;
+            }
             let child_region = if region.shm_id.is_some() {
                 region
                     .try_clone_for_fork()
@@ -1824,6 +1907,11 @@ fn fork_prepare_child_state(
             return Err(ForkError::MemoryAllocationFailed);
         }
         for (&base, region) in parent_mm.file_regions.iter() {
+            if has_madv_flags
+                && (parent_mm.query_madv_flags(base) & crate::process::VMA_MADV_DONTFORK) != 0
+            {
+                continue;
+            }
             if child_file_regions.try_insert(base, region.clone()).is_err() {
                 return Err(ForkError::MemoryAllocationFailed);
             }
@@ -1864,6 +1952,21 @@ fn fork_prepare_child_state(
             drop(parent_mm);
             return Err(ForkError::MemoryAllocationFailed);
         }
+        let mut child_madv_flags = mm::AdmittedMap::new(mm::HeapClass::CoreProcess);
+        let madv_ok = {
+            let mut ok = true;
+            for (&s, &v) in parent_mm.madv_flags.iter() {
+                if child_madv_flags.try_insert(s, v).is_err() {
+                    ok = false;
+                    break;
+                }
+            }
+            ok
+        };
+        if !madv_ok {
+            drop(parent_mm);
+            return Err(ForkError::MemoryAllocationFailed);
+        }
         let child_mbind_policies = mm::AdmittedVec::try_copy_from_slice(
             mm::HeapClass::CoreProcess,
             parent_mm.mbind_policies.as_slice(),
@@ -1888,6 +1991,7 @@ fn fork_prepare_child_state(
             file_regions: child_file_regions,
             sealed_ranges: child_sealed_ranges,
             huge_ranges: child_huge_ranges,
+            madv_flags: child_madv_flags,
             mbind_policies: child_mbind_policies,
             // Linux io_setup(2): AIO contexts are NOT inherited across fork().
             aio_contexts: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
@@ -1901,7 +2005,9 @@ fn fork_prepare_child_state(
             brk_start: parent_mm.brk_start,
             brk: parent_mm.brk,
             next_mmap_addr: parent_mm.next_mmap_addr,
-            vm_charged_bytes: parent_mm.vm_charged_bytes,
+            vm_charged_bytes: parent_mm
+                .vm_charged_bytes
+                .saturating_sub(dontfork_vm_charged),
             lazy_anon_resident_bytes: parent_mm.lazy_anon_resident_bytes,
             // POSIX mlock(2): memory locks are not inherited across fork().
             locked_vm_bytes: 0,
@@ -1974,6 +2080,13 @@ fn fork_prepare_child_state(
             lazy_pt_bound_slots: 0,
             mdwe_flags: crate::process::inherit_mdwe_flags(parent_mm.mdwe_flags),
         };
+        for &(df_start, df_end) in dontfork_ranges.as_slice() {
+            child_mm
+                .trim_sealed_range(df_start, df_end)
+                .map_err(|_| ForkError::MemoryAllocationFailed)?;
+            child_mm.clear_huge_policy_range(df_start, df_end);
+            child_mm.clear_madv_flags_range(df_start, df_end);
+        }
         let child_vdso_va = parent_mm.vdso_va;
         child_mm
             .reserve_shared_fault_pt(None)
@@ -2138,6 +2251,8 @@ fn fork_prepare_child_state(
         PreparedForkState {
             shared_ranges,
             mmio_ranges,
+            skip_ranges,
+            skip_lazy_ranges,
             child_fd_count,
             charge_guard,
             child_cpuset_id,
@@ -2173,6 +2288,8 @@ fn fork_inner(
         PreparedForkState {
             shared_ranges,
             mmio_ranges,
+            skip_ranges,
+            skip_lazy_ranges,
             child_fd_count,
             charge_guard,
             child_cpuset_id,
@@ -2207,15 +2324,17 @@ fn fork_inner(
         debug_assert_table_zeroed(child_root_frame);
     }
     let child_memory_space = child_root_frame.start_address().as_u64() as usize;
-    let child_user_memory_space = unsafe {
+    let (child_user_memory_space, skipped_lazy_bytes) = unsafe {
         match copy_page_table_cow_with_shared_and_pool(
             parent_root,
             child_memory_space,
             shared_ranges.as_slice(),
             mmio_ranges.as_slice(),
+            skip_ranges.as_slice(),
+            skip_lazy_ranges.as_slice(),
             &mut table_pool,
         ) {
-            Ok(user_memory_space) => user_memory_space,
+            Ok(pair) => pair,
             Err(error) => {
                 drop(table_pool);
                 // copy_page_table_cow guarantees the root's user half is
@@ -2230,6 +2349,12 @@ fn fork_inner(
     let mut child = child_process.lock();
     child.memory_space = child_memory_space;
     child.user_memory_space = child_user_memory_space;
+    if skipped_lazy_bytes > 0 {
+        let mut child_mm = child.mm.lock();
+        child_mm.lazy_anon_resident_bytes = child_mm
+            .lazy_anon_resident_bytes
+            .saturating_sub(skipped_lazy_bytes);
+    }
     // Publish `CLONE_CHILD_SETTID` into the child's own address space using the
     // child's namespace-local TID (never mutating the parent's private COW page).
     let child_view_pid =
@@ -2469,8 +2594,11 @@ pub unsafe fn copy_page_table_cow_with_shared(
         child_page_table,
         shared_ranges,
         &[],
+        &[],
+        &[],
         &mut table_pool,
     )
+    .map(|(user_root, _)| user_root)
 }
 
 unsafe fn copy_page_table_cow_with_shared_and_pool(
@@ -2478,8 +2606,10 @@ unsafe fn copy_page_table_cow_with_shared_and_pool(
     child_page_table: usize,
     shared_ranges: &[(usize, usize)],
     mmio_ranges: &[(usize, usize)],
+    skip_ranges: &[(usize, usize)],
+    skip_lazy_ranges: &[(usize, usize)],
     table_pool: &mut CowTableFramePool,
-) -> Result<usize, ForkError> {
+) -> Result<(usize, u64), ForkError> {
     // + Issue #109 §1.1: Hold only the parent address space's PT lock shard
     // during COW cloning so unrelated processes fork concurrently. The child PML4
     // is unpublished until this function returns. High-half PML4[256..512] copy
@@ -2568,6 +2698,8 @@ unsafe fn copy_page_table_cow_with_shared_and_pool(
             0,
             shared_ranges,
             mmio_ranges,
+            skip_ranges,
+            skip_lazy_ranges,
         ) {
             rollback_prepared_child_clone(
                 child_pml4,
@@ -2661,7 +2793,7 @@ unsafe fn copy_page_table_cow_with_shared_and_pool(
             .saturating_add(usize::from(user_memory_space != 0));
         record_fork_pt_frame_hint(total_pt_frames);
 
-        Ok(user_memory_space)
+        Ok((user_memory_space, plan.skipped_lazy_bytes))
     })
 }
 
@@ -5372,6 +5504,38 @@ impl SharedAnonPages {
         Ok(pages.len())
     }
 
+    /// Zero materialized pages in `[start_page, start_page + count)` in place (`MADV_REMOVE`).
+    pub fn zero_page_range(
+        &self,
+        start_page: usize,
+        count: usize,
+    ) -> Result<(), crate::syscall::SyscallError> {
+        const CHUNK_PAGES: usize = 16;
+        if self.is_secret {
+            return Err(crate::syscall::SyscallError::EINVAL);
+        }
+        let end_page = start_page
+            .checked_add(count)
+            .filter(|&e| e <= self.page_count)
+            .ok_or(crate::syscall::SyscallError::EINVAL)?;
+        let mut cursor = start_page;
+        while cursor < end_page {
+            let chunk_end = (cursor + CHUNK_PAGES).min(end_page);
+            let pages = self.pages.lock();
+            for pg_idx in cursor..chunk_end {
+                if let Some(page) = pages.get(pg_idx).copied().flatten() {
+                    let virt = mm::page_table::phys_to_virt(PhysAddr::new(page.phys_addr as u64));
+                    unsafe {
+                        core::ptr::write_bytes(virt.as_mut_ptr::<u8>(), 0, 0x1000);
+                    }
+                }
+            }
+            drop(pages);
+            cursor = chunk_end;
+        }
+        Ok(())
+    }
+
     /// Atomic Release store of a 4-byte aligned `u32` inside shared backing pages.
     pub fn store_u32_release(&self, offset: usize, val: u32) -> bool {
         if self.is_secret || (offset & 3) != 0 {
@@ -5528,6 +5692,26 @@ impl SharedAnonRegion {
             crate::ipc_sysv::shm_on_fork_attach(id);
         }
         Ok(cloned)
+    }
+
+    /// Zero all materialized backing pages overlapping `[va_start, va_end)` (`MADV_REMOVE`).
+    pub fn zero_va_range(
+        &self,
+        va_start: usize,
+        va_end: usize,
+    ) -> Result<(), crate::syscall::SyscallError> {
+        let region_end = self
+            .base
+            .saturating_add(self.page_count.saturating_mul(0x1000));
+        let lo = va_start.max(self.base);
+        let hi = va_end.min(region_end);
+        if lo >= hi {
+            return Ok(());
+        }
+        let rel_start = (lo - self.base) / 0x1000;
+        let rel_count = (hi - lo) / 0x1000;
+        self.backing
+            .zero_page_range(self.page_offset.saturating_add(rel_start), rel_count)
     }
 
     #[inline]
@@ -6276,6 +6460,9 @@ struct CowClonePlan {
     /// Swap PTEs duplicated into the child during PREPARE so rollback frees
     /// every duplicated swap slot reference without leaking.
     swap_dups: mm::AdmittedVec<u64>,
+    /// Resident bytes belonging to `LAZY_ANON` VMAs skipped due to
+    /// `VMA_MADV_DONTFORK` / `VMA_MADV_WIPEONFORK` so child RSS accounting matches.
+    skipped_lazy_bytes: u64,
 }
 
 impl CowClonePlan {
@@ -6288,6 +6475,7 @@ impl CowClonePlan {
             parent_dirty_len: 0,
             parent_dirty_overflow: false,
             swap_dups: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            skipped_lazy_bytes: 0,
         }
     }
 
@@ -6480,6 +6668,8 @@ fn clone_leaf_pt(
     virt_base: usize,
     shared_ranges: &[(usize, usize)],
     mmio_ranges: &[(usize, usize)],
+    skip_ranges: &[(usize, usize)],
+    skip_lazy_ranges: &[(usize, usize)],
 ) -> Result<(), ForkError> {
     const _: () = assert!(core::mem::size_of::<PageTableEntry>() == 8);
     const _: () = assert!(core::mem::size_of::<PageTable>() == 512 * 8);
@@ -6487,6 +6677,8 @@ fn clone_leaf_pt(
     let child_ptr = (child as *mut PageTable).cast::<u64>();
     let has_shared = !shared_ranges.is_empty();
     let has_mmio = !mmio_ranges.is_empty();
+    let has_skip = !skip_ranges.is_empty();
+    let has_skip_lazy = !skip_lazy_ranges.is_empty();
 
     let mut base_idx = 0usize;
     while base_idx < 512 {
@@ -6511,6 +6703,16 @@ fn clone_leaf_pt(
             if (raw & RAW_PTE_PRESENT) == 0 {
                 if mm::page_table::is_swap_pte(raw) {
                     let idx = base_idx + off;
+                    if has_skip {
+                        let entry_base = virt_base | (idx << 12);
+                        let leaf_end = entry_base.saturating_add(0x1000);
+                        if skip_ranges
+                            .iter()
+                            .any(|&(start, end)| entry_base < end && leaf_end > start)
+                        {
+                            continue;
+                        }
+                    }
                     plan.swap_dups
                         .try_reserve(1)
                         .map_err(|_| ForkError::MemoryAllocationFailed)?;
@@ -6534,6 +6736,24 @@ fn clone_leaf_pt(
                 continue;
             }
             let entry_base = virt_base | (idx << 12);
+            if has_skip {
+                let leaf_end = entry_base
+                    .checked_add(0x1000)
+                    .ok_or(ForkError::PageTableCopyFailed)?;
+                if skip_ranges
+                    .iter()
+                    .any(|&(start, end)| entry_base < end && leaf_end > start)
+                {
+                    if has_skip_lazy
+                        && skip_lazy_ranges
+                            .iter()
+                            .any(|&(start, end)| entry_base < end && leaf_end > start)
+                    {
+                        plan.skipped_lazy_bytes = plan.skipped_lazy_bytes.saturating_add(0x1000);
+                    }
+                    continue;
+                }
+            }
             let (shared, mmio) = if has_shared || has_mmio {
                 let leaf_end = entry_base
                     .checked_add(0x1000)
@@ -6619,9 +6839,20 @@ fn clone_child_level(
     virt_base: usize,
     shared_ranges: &[(usize, usize)],
     mmio_ranges: &[(usize, usize)],
+    skip_ranges: &[(usize, usize)],
+    skip_lazy_ranges: &[(usize, usize)],
 ) -> Result<(), ForkError> {
     if level == 1 {
-        return clone_leaf_pt(parent, child, plan, virt_base, shared_ranges, mmio_ranges);
+        return clone_leaf_pt(
+            parent,
+            child,
+            plan,
+            virt_base,
+            shared_ranges,
+            mmio_ranges,
+            skip_ranges,
+            skip_lazy_ranges,
+        );
     }
     const _: () = assert!(core::mem::size_of::<PageTableEntry>() == 8);
     const _: () = assert!(core::mem::size_of::<PageTable>() == 512 * 8);
@@ -6677,6 +6908,34 @@ fn clone_child_level(
                 let leaf_end = entry_base
                     .checked_add(leaf_len)
                     .ok_or(ForkError::PageTableCopyFailed)?;
+                if !skip_ranges.is_empty()
+                    && skip_ranges
+                        .iter()
+                        .any(|&(start, end)| entry_base < end && leaf_end > start)
+                {
+                    // Guard against partial 2 MiB overlap: only skip when `skip_ranges`
+                    // covers the entire 2 MiB span; otherwise fail closed.
+                    let mut covered = entry_base;
+                    for &(start, end) in skip_ranges {
+                        if start <= covered && end > covered {
+                            covered = covered.max(end.min(leaf_end));
+                        }
+                    }
+                    if covered < leaf_end {
+                        return Err(ForkError::PageTableCopyFailed);
+                    }
+                    if !skip_lazy_ranges.is_empty() {
+                        for &(start, end) in skip_lazy_ranges {
+                            let ov_s = start.max(entry_base);
+                            let ov_e = end.min(leaf_end);
+                            if ov_e > ov_s {
+                                plan.skipped_lazy_bytes =
+                                    plan.skipped_lazy_bytes.saturating_add((ov_e - ov_s) as u64);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let shared = !shared_ranges.is_empty()
                     && shared_ranges
                         .iter()
@@ -6722,6 +6981,24 @@ fn clone_child_level(
                     } else {
                         mmio_ranges
                     };
+                    let leaf_skip = if skip_ranges.is_empty()
+                        || !skip_ranges
+                            .iter()
+                            .any(|&(start, end)| entry_base < end && pd_end > start)
+                    {
+                        &[]
+                    } else {
+                        skip_ranges
+                    };
+                    let leaf_skip_lazy = if skip_lazy_ranges.is_empty()
+                        || !skip_lazy_ranges
+                            .iter()
+                            .any(|&(start, end)| entry_base < end && pd_end > start)
+                    {
+                        &[]
+                    } else {
+                        skip_lazy_ranges
+                    };
                     clone_leaf_pt(
                         parent_next,
                         child_next,
@@ -6729,6 +7006,8 @@ fn clone_child_level(
                         entry_base,
                         leaf_shared,
                         leaf_mmio,
+                        leaf_skip,
+                        leaf_skip_lazy,
                     )?;
                 } else {
                     clone_child_level(
@@ -6741,6 +7020,8 @@ fn clone_child_level(
                         entry_base,
                         shared_ranges,
                         mmio_ranges,
+                        skip_ranges,
+                        skip_lazy_ranges,
                     )?;
                 }
             }

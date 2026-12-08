@@ -233,6 +233,7 @@ pub fn current_cpu_need_resched() -> bool {
         .need_resched
         .load(core::sync::atomic::Ordering::Relaxed)
 }
+pub use process::{VMA_MADV_DONTDUMP, VMA_MADV_DONTFORK, VMA_MADV_WIPEONFORK};
 pub use scheduler_hook::{
     cond_resched, cond_resched_switches, drain_and_force_reschedule, drain_and_yield_reschedule,
     drain_requested_soft_progress, force_init_resched_locals, force_reschedule,

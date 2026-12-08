@@ -375,9 +375,11 @@ mod res_2_mremap_tests {
     #[test]
     fn madvise_and_mlockall_validation_contract() {
         use super::{
-            validate_madvise_advice, validate_mlockall_flags, MADV_DONTNEED, MADV_FREE,
-            MADV_HUGEPAGE, MADV_NOHUGEPAGE, MADV_NORMAL, MADV_RANDOM, MADV_SEQUENTIAL,
-            MADV_WILLNEED, MCL_CURRENT, MCL_FUTURE, MCL_ONFAULT,
+            validate_madvise_advice, validate_mlockall_flags, MADV_COLD, MADV_DODUMP, MADV_DOFORK,
+            MADV_DONTDUMP, MADV_DONTFORK, MADV_DONTNEED, MADV_DONTNEED_LOCKED, MADV_FREE,
+            MADV_HUGEPAGE, MADV_KEEPONFORK, MADV_NOHUGEPAGE, MADV_NORMAL, MADV_PAGEOUT,
+            MADV_POPULATE_READ, MADV_POPULATE_WRITE, MADV_RANDOM, MADV_REMOVE, MADV_SEQUENTIAL,
+            MADV_WILLNEED, MADV_WIPEONFORK, MCL_CURRENT, MCL_FUTURE, MCL_ONFAULT,
         };
         use crate::syscall::SyscallError;
 
@@ -388,12 +390,24 @@ mod res_2_mremap_tests {
             MADV_WILLNEED,
             MADV_DONTNEED,
             MADV_FREE,
+            MADV_REMOVE,
+            MADV_DONTFORK,
+            MADV_DOFORK,
             MADV_HUGEPAGE,
             MADV_NOHUGEPAGE,
+            MADV_DONTDUMP,
+            MADV_DODUMP,
+            MADV_WIPEONFORK,
+            MADV_KEEPONFORK,
+            MADV_COLD,
+            MADV_PAGEOUT,
+            MADV_POPULATE_READ,
+            MADV_POPULATE_WRITE,
+            MADV_DONTNEED_LOCKED,
         ] {
             assert_eq!(validate_madvise_advice(ok_adv), Ok(()));
         }
-        for bad_adv in [-1, 5, 7, 10, 99] {
+        for bad_adv in [-1, 5, 6, 7, 12, 99] {
             assert_eq!(validate_madvise_advice(bad_adv), Err(SyscallError::EINVAL));
         }
 
@@ -413,6 +427,63 @@ mod res_2_mremap_tests {
                 Err(SyscallError::EINVAL)
             );
         }
+    }
+
+    #[test]
+    fn madv_flags_interval_algebra_and_relocation() {
+        use crate::process::{MmState, VMA_MADV_DONTDUMP, VMA_MADV_DONTFORK, VMA_MADV_WIPEONFORK};
+        mm::publish_heap_budgets();
+        let mut mm = MmState::new(0x1000_0000);
+
+        // Set orthogonal flags across overlapping ranges and verify split + merge.
+        mm.update_madv_flags(0x1000, 0x5000, VMA_MADV_WIPEONFORK, 0)
+            .expect("set wipeonfork");
+        mm.update_madv_flags(0x2000, 0x4000, VMA_MADV_DONTDUMP, 0)
+            .expect("set dontdump");
+        assert_eq!(mm.query_madv_flags(0x1000), VMA_MADV_WIPEONFORK);
+        assert_eq!(
+            mm.query_madv_flags(0x2000),
+            VMA_MADV_WIPEONFORK | VMA_MADV_DONTDUMP
+        );
+        assert_eq!(mm.query_madv_flags(0x4000), VMA_MADV_WIPEONFORK);
+        assert_eq!(mm.query_madv_flags(0x5000), 0);
+        assert_eq!(mm.madv_flags.len(), 3);
+
+        // Clear DONTDUMP in the middle -> all 3 segments coalesce back to 1!
+        mm.update_madv_flags(0x2000, 0x4000, 0, VMA_MADV_DONTDUMP)
+            .expect("clear dontdump");
+        assert_eq!(mm.madv_flags.len(), 1);
+        assert_eq!(mm.query_madv_flags(0x2000), VMA_MADV_WIPEONFORK);
+
+        // Relocate with growth: tail inherits last-byte flags.
+        mm.update_madv_flags(0x3000, 0x5000, VMA_MADV_DONTFORK, 0)
+            .expect("set dontfork tail");
+        mm.relocate_madv_flags(0x1000, 0x4000, 0x2000_0000, 0x6000)
+            .expect("relocate madv flags");
+        assert_eq!(mm.query_madv_flags(0x1000), 0);
+        assert_eq!(mm.query_madv_flags(0x2000_0000), VMA_MADV_WIPEONFORK);
+        assert_eq!(
+            mm.query_madv_flags(0x2000_2000),
+            VMA_MADV_WIPEONFORK | VMA_MADV_DONTFORK
+        );
+        assert_eq!(
+            mm.query_madv_flags(0x2000_5000),
+            VMA_MADV_WIPEONFORK | VMA_MADV_DONTFORK
+        );
+
+        // Clear interior range & verify `range_has_madv_flags`.
+        mm.clear_madv_flags_range(0x2000_1000, 0x2000_3000);
+        assert_eq!(mm.query_madv_flags(0x2000_1000), 0);
+        assert!(mm.range_has_madv_flags(0x2000_0000, 0x2000_2000, VMA_MADV_WIPEONFORK));
+        assert!(!mm.range_has_madv_flags(0x2000_1000, 0x2000_3000, VMA_MADV_DONTFORK));
+
+        // Sealed-range trimming for DONTFORK child omission.
+        mm.seal_range(0x10000, 0x40000).expect("seal");
+        mm.trim_sealed_range(0x20000, 0x30000)
+            .expect("trim sealed range");
+        assert!(mm.is_range_sealed(0x10000, 0x20000));
+        assert!(!mm.is_range_sealed(0x20000, 0x30000));
+        assert!(mm.is_range_sealed(0x30000, 0x40000));
     }
 
     #[test]
@@ -1113,10 +1184,20 @@ pub(super) const MADV_SEQUENTIAL: i32 = 2;
 pub(super) const MADV_WILLNEED: i32 = 3;
 pub(super) const MADV_DONTNEED: i32 = 4;
 pub(super) const MADV_FREE: i32 = 8;
+pub(super) const MADV_REMOVE: i32 = 9;
+pub(super) const MADV_DONTFORK: i32 = 10;
+pub(super) const MADV_DOFORK: i32 = 11;
 pub(super) const MADV_HUGEPAGE: i32 = 14;
 pub(super) const MADV_NOHUGEPAGE: i32 = 15;
+pub(super) const MADV_DONTDUMP: i32 = 16;
+pub(super) const MADV_DODUMP: i32 = 17;
+pub(super) const MADV_WIPEONFORK: i32 = 18;
+pub(super) const MADV_KEEPONFORK: i32 = 19;
 pub(super) const MADV_COLD: i32 = 20;
 pub(super) const MADV_PAGEOUT: i32 = 21;
+pub(super) const MADV_POPULATE_READ: i32 = 22;
+pub(super) const MADV_POPULATE_WRITE: i32 = 23;
+pub(super) const MADV_DONTNEED_LOCKED: i32 = 24;
 
 /// Linux x86-64 `mlockall(2)` flag bits.
 pub(super) const MCL_CURRENT: i32 = 1;
@@ -1223,7 +1304,9 @@ fn admit_lazy_anon_overcommit(requested_pages: usize) -> bool {
 pub(super) fn validate_madvise_advice(advice: i32) -> Result<(), SyscallError> {
     match advice {
         MADV_NORMAL | MADV_RANDOM | MADV_SEQUENTIAL | MADV_WILLNEED | MADV_DONTNEED | MADV_FREE
-        | MADV_HUGEPAGE | MADV_NOHUGEPAGE | MADV_COLD | MADV_PAGEOUT => Ok(()),
+        | MADV_REMOVE | MADV_DONTFORK | MADV_DOFORK | MADV_HUGEPAGE | MADV_NOHUGEPAGE
+        | MADV_DONTDUMP | MADV_DODUMP | MADV_WIPEONFORK | MADV_KEEPONFORK | MADV_COLD
+        | MADV_PAGEOUT | MADV_POPULATE_READ | MADV_POPULATE_WRITE | MADV_DONTNEED_LOCKED => Ok(()),
         _ => Err(SyscallError::EINVAL),
     }
 }
@@ -4823,6 +4906,7 @@ pub(crate) fn mmap_attach_shared_backing_slice(
     if update_next && mm.next_mmap_addr < end {
         mm.next_mmap_addr = end;
     }
+    mm.clear_madv_flags_range(base, end);
     Ok(base)
 }
 
@@ -4911,6 +4995,7 @@ pub(super) fn sys_mmap_4k_anon_fast_on_cpu(cpu: usize, pid: ProcessId) -> Option
             return Some(Err(SyscallError::ENOMEM));
         }
         mm.note_lazy_anon_inserted(base, LENGTH);
+        mm.clear_madv_flags_range(base, end);
         mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_add(LENGTH as u64);
         if mm.next_mmap_addr < end {
             mm.next_mmap_addr = end;
@@ -4952,7 +5037,9 @@ pub(super) fn sys_munmap_4k_fast_on_cpu(
                 if mm.is_range_sealed(addr, end) {
                     return Some(Err(SyscallError::EPERM));
                 }
-                if mm.range_has_huge_policy(addr, end) {
+                if mm.range_has_huge_policy(addr, end)
+                    || (!mm.madv_flags.is_empty() && mm.range_has_madv_flags(addr, end, u8::MAX))
+                {
                     return None;
                 }
             }
@@ -5572,6 +5659,7 @@ pub(super) fn sys_mmap(
                 return Err(SyscallError::ENOMEM);
             }
             mm.note_lazy_anon_inserted(base, length_aligned);
+            mm.clear_madv_flags_range(base, end);
             mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_add(length_aligned as u64);
             if lock_future {
                 mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_add(length_aligned as u64);
@@ -5695,8 +5783,10 @@ pub(super) fn sys_mmap(
                 mm.reclaim_empty_shared_fault_pt_capacity();
                 return Err(SyscallError::ENOMEM);
             }
+            mm.clear_madv_flags_range(base, end);
         } else {
             mm.clear_huge_policy_range(base, end);
+            mm.clear_madv_flags_range(base, end);
         }
 
         // Advance next_mmap_addr early so concurrent auto-mmaps don't collide.
@@ -5891,6 +5981,7 @@ pub(super) fn sys_mmap(
                     let mut mm = mm_arc.lock();
                     mm.mmap_regions.remove(&base);
                     mm.clear_huge_policy_range(base, end);
+                    mm.clear_madv_flags_range(base, end);
                     if update_next && mm.next_mmap_addr == end {
                         mm.next_mmap_addr = old_next_mmap_addr;
                     }
@@ -6310,6 +6401,7 @@ fn sys_munmap_impl(
             let was_present = mm.mmap_regions.remove(&addr).is_some();
             let uffd_removed = if was_present {
                 mm.clear_huge_policy_range(addr, addr.saturating_add(recorded_length));
+                mm.clear_madv_flags_range(addr, addr.saturating_add(recorded_length));
                 let removed =
                     mm.remove_uffd_range_collect(addr, addr.saturating_add(recorded_length), None);
                 mm.note_lazy_anon_removed(addr, recorded_length);
@@ -6438,6 +6530,7 @@ fn sys_munmap_impl(
                 let was_present = mm.mmap_regions.remove(&addr).is_some();
                 let uffd_removed = if was_present {
                     mm.clear_huge_policy_range(addr, addr.saturating_add(recorded_length));
+                    mm.clear_madv_flags_range(addr, addr.saturating_add(recorded_length));
                     mm.remove_uffd_range_collect(addr, addr.saturating_add(recorded_length), None)
                 } else {
                     mm::AdmittedVec::new(mm::HeapClass::CoreProcess)
@@ -6811,6 +6904,7 @@ fn sys_munmap_impl(
         let was_present = mm.mmap_regions.remove(&addr).is_some();
         let uffd_removed = if was_present {
             mm.clear_huge_policy_range(addr, addr.saturating_add(recorded_length));
+            mm.clear_madv_flags_range(addr, addr.saturating_add(recorded_length));
             mm.remove_uffd_range_collect(addr, addr.saturating_add(recorded_length), None)
         } else {
             mm::AdmittedVec::new(mm::HeapClass::CoreProcess)
@@ -7122,7 +7216,9 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                 if mm.is_range_sealed(addr, addr.saturating_add(0x1000)) {
                     return Some(Err(SyscallError::EPERM));
                 }
-                if mm.range_has_huge_policy(addr, end) {
+                if mm.range_has_huge_policy(addr, end)
+                    || (!mm.madv_flags.is_empty() && mm.range_has_madv_flags(addr, end, u8::MAX))
+                {
                     return None;
                 }
                 let mdwe_flags = mm.mdwe_flags;
@@ -8954,6 +9050,7 @@ pub(super) fn sys_mremap(
             // Compute the final end address BEFORE any mutation: a `?` after
             // the reservation/charge/claim below would strand all three.
             let new_end = new_base.checked_add(new_len).ok_or(SyscallError::EFAULT)?;
+            mm.reserve_madv_flags_for_mremap(old_base, old_len)?;
 
             // Refuse growing a pre-MDWE RWX VMA into fresh RWX pages once
             // `PR_SET_MDWE(PR_MDWE_REFUSE_EXEC_GAIN)` is latched.
@@ -9636,6 +9733,7 @@ pub(super) fn sys_mremap(
                 })?;
             mm.mmap_regions.remove(&tx.old_base);
             mm.clear_huge_policy_range(tx.old_base, tx.old_base.saturating_add(tx.old_len));
+            let _ = mm.relocate_madv_flags(tx.old_base, tx.old_len, tx.new_base, tx.new_len);
             mremap_uffd_removed = mm.remove_uffd_range_collect(
                 tx.old_base,
                 tx.old_base.saturating_add(tx.old_len),
@@ -9657,11 +9755,25 @@ pub(super) fn sys_mremap(
                     tx.old_base.saturating_add(tx.new_len),
                     tx.old_base.saturating_add(tx.old_len),
                 );
+                mm.clear_madv_flags_range(
+                    tx.old_base.saturating_add(tx.new_len),
+                    tx.old_base.saturating_add(tx.old_len),
+                );
                 mremap_uffd_removed = mm.remove_uffd_range_collect(
                     tx.old_base.saturating_add(tx.new_len),
                     tx.old_base.saturating_add(tx.old_len),
                     None,
                 );
+            } else if tx.new_len > tx.old_len && !mm.madv_flags.is_empty() {
+                let tail_mask = mm.query_madv_flags(tx.old_base.saturating_add(tx.old_len - 1));
+                if tail_mask != 0 {
+                    let _ = mm.update_madv_flags(
+                        tx.old_base.saturating_add(tx.old_len),
+                        tx.old_base.saturating_add(tx.new_len),
+                        tail_mask,
+                        0,
+                    );
+                }
             }
         }
         if cleared_mlock_on_grow {
@@ -10614,6 +10726,7 @@ fn evict_map_fixed_overlaps(
         for &(rb, rlen, rflags) in &fast_remove {
             if mm.mmap_regions.remove(&rb).is_some() {
                 mm.clear_huge_policy_range(rb, rb.saturating_add(rlen));
+                mm.clear_madv_flags_range(rb, rb.saturating_add(rlen));
                 let woken = mm.remove_uffd_range_collect(rb, rb.saturating_add(rlen), None);
                 for item in woken.as_slice() {
                     let _ = fast_uffd_removed.try_push((Arc::clone(&item.0), item.1, item.2));
@@ -10692,6 +10805,7 @@ fn evict_map_fixed_overlaps(
             let was_present = mm.mmap_regions.remove(&vma_base).is_some();
             let uffd_removed = if was_present {
                 mm.clear_huge_policy_range(vma_base, vma_base.saturating_add(vma_len));
+                mm.clear_madv_flags_range(vma_base, vma_base.saturating_add(vma_len));
                 mm.remove_uffd_range_collect(vma_base, vma_base.saturating_add(vma_len), None)
             } else {
                 mm::AdmittedVec::new(mm::HeapClass::CoreProcess)
@@ -11012,17 +11126,45 @@ pub(super) fn sys_madvise_on_cpu(
             return Err(SyscallError::EAGAIN);
         }
         verify_vma_coverage(&mm, addr, end)?;
-        if matches!(advice, MADV_DONTNEED | MADV_FREE) && mm.is_range_sealed(addr, end) {
+        if matches!(
+            advice,
+            MADV_DONTNEED
+                | MADV_DONTNEED_LOCKED
+                | MADV_FREE
+                | MADV_REMOVE
+                | MADV_DONTFORK
+                | MADV_WIPEONFORK
+        ) && mm.is_range_sealed(addr, end)
+        {
             return Err(SyscallError::EPERM);
         }
 
-        // Check lock/shared/file restrictions across all overlapping VMAs before mutating.
+        // Check lock/shared/file/permission restrictions across all overlapping VMAs before mutating.
         let mut check_vma = |entry: MmapEntry| -> Result<(), SyscallError> {
-            if matches!(advice, MADV_DONTNEED | MADV_FREE) && entry.is_mlocked() {
+            if matches!(advice, MADV_DONTNEED | MADV_FREE | MADV_REMOVE) && entry.is_mlocked() {
                 return Err(SyscallError::EINVAL);
             }
-            if advice == MADV_FREE && (entry.is_shared() || entry.is_file()) {
+            if matches!(advice, MADV_FREE | MADV_WIPEONFORK | MADV_KEEPONFORK)
+                && (entry.is_shared() || entry.is_file())
+            {
                 return Err(SyscallError::EINVAL);
+            }
+            if advice == MADV_REMOVE {
+                if entry.has_transient() {
+                    return Err(SyscallError::EBUSY);
+                }
+                if !entry.is_shared() {
+                    return Err(SyscallError::EINVAL);
+                }
+                if entry.is_prot_none() || !entry.prot_write() {
+                    return Err(SyscallError::EACCES);
+                }
+            }
+            if advice == MADV_POPULATE_READ && (entry.is_prot_none() || !entry.prot_read()) {
+                return Err(SyscallError::EFAULT);
+            }
+            if advice == MADV_POPULATE_WRITE && (entry.is_prot_none() || !entry.prot_write()) {
+                return Err(SyscallError::EFAULT);
             }
             Ok(())
         };
@@ -11049,13 +11191,187 @@ pub(super) fn sys_madvise_on_cpu(
             mm.set_huge_policy(addr, end, crate::process::HUGE_POLICY_NOHUGE)?;
             return Ok(0);
         }
+        if matches!(
+            advice,
+            MADV_DONTFORK
+                | MADV_DOFORK
+                | MADV_WIPEONFORK
+                | MADV_KEEPONFORK
+                | MADV_DONTDUMP
+                | MADV_DODUMP
+        ) {
+            let (set_bits, clear_bits, require_vma_split, needs_huge_split) = match advice {
+                MADV_DONTFORK => (crate::process::VMA_MADV_DONTFORK, 0, true, true),
+                MADV_DOFORK => (0, crate::process::VMA_MADV_DONTFORK, true, false),
+                MADV_WIPEONFORK => (crate::process::VMA_MADV_WIPEONFORK, 0, true, true),
+                MADV_KEEPONFORK => (0, crate::process::VMA_MADV_WIPEONFORK, true, false),
+                MADV_DONTDUMP => (crate::process::VMA_MADV_DONTDUMP, 0, false, false),
+                MADV_DODUMP => (0, crate::process::VMA_MADV_DONTDUMP, false, false),
+                _ => unreachable!(),
+            };
+            // Split VMA boundaries FIRST (while holding `mm`) so `/proc/[pid]/smaps`
+            // reflects exact per-VMA flags and no concurrent thread can install a fresh
+            // straddling 2 MiB huge PDE across `[addr, end)` while huge pages are split.
+            if require_vma_split {
+                split_mmap_boundaries(&mut mm, addr, end, true)?;
+            } else {
+                // For `DONTDUMP`/`DODUMP`, split non-shared-anon VMAs for exact `smaps`
+                // reporting; if a sub-range falls inside `MAP_SHARED | MAP_ANONYMOUS`
+                // (`EOPNOTSUPP`), keep going because `coredump.rs` subtracts `madv_flags`
+                // intervals directly.
+                match split_mmap_boundaries(&mut mm, addr, end, true) {
+                    Ok(()) | Err(SyscallError::EOPNOTSUPP) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            let unaligned_2m = ((addr | end) & (mm::HUGE_PAGE_2M_SIZE - 1)) != 0;
+            let huge_probe_start = addr & !(mm::HUGE_PAGE_2M_SIZE - 1);
+            let huge_probe_end =
+                end.saturating_add(mm::HUGE_PAGE_2M_SIZE - 1) & !(mm::HUGE_PAGE_2M_SIZE - 1);
+            if needs_huge_split
+                && unaligned_2m
+                && mm.range_has_huge_policy(huge_probe_start, huge_probe_end)
+            {
+                drop(mm);
+                drop(proc);
+                split_huge_pages_in_range(&process, &mm_arc, addr, len_aligned)?;
+                let _proc2 = process.lock();
+                let mut mm2 = mm_arc.lock();
+                if mm2.fork_in_progress {
+                    return Err(SyscallError::EAGAIN);
+                }
+                verify_vma_coverage(&mm2, addr, end)?;
+                if matches!(advice, MADV_DONTFORK | MADV_WIPEONFORK)
+                    && mm2.is_range_sealed(addr, end)
+                {
+                    return Err(SyscallError::EPERM);
+                }
+                if matches!(advice, MADV_WIPEONFORK | MADV_KEEPONFORK) {
+                    if let Some((&pb, &pe)) = mm2.mmap_regions.range(..addr).next_back() {
+                        if pb.saturating_add(mmap_region_len(pe)) > addr
+                            && (pe.is_shared() || pe.is_file())
+                        {
+                            return Err(SyscallError::EINVAL);
+                        }
+                    }
+                    for (_, &re) in mm2.mmap_regions.range(addr..end) {
+                        if re.is_shared() || re.is_file() {
+                            return Err(SyscallError::EINVAL);
+                        }
+                    }
+                }
+                split_mmap_boundaries(&mut mm2, addr, end, true)?;
+                mm2.update_madv_flags(addr, end, set_bits, clear_bits)?;
+                return Ok(0);
+            }
+            mm.update_madv_flags(addr, end, set_bits, clear_bits)?;
+            return Ok(0);
+        }
+        if advice == MADV_REMOVE {
+            enum RemoveTarget {
+                SharedAnon {
+                    region: Arc<crate::fork::SharedAnonRegion>,
+                    clip_start: usize,
+                    clip_end: usize,
+                },
+                SharedFile {
+                    pages: Arc<crate::process::SharedFilePages>,
+                    file_page_start: u64,
+                    file_page_end: u64,
+                },
+            }
+            let mut remove_targets: vec::Vec<RemoveTarget> = vec::Vec::new();
+            let mut collect_remove = |rb: usize, re: MmapEntry| -> Result<(), SyscallError> {
+                let rlen = mmap_region_len(re);
+                let rend = rb.saturating_add(rlen);
+                let clip_start = rb.max(addr);
+                let clip_end = rend.min(end);
+                if clip_start >= clip_end {
+                    return Ok(());
+                }
+                if re.is_file() {
+                    let fr = mm.file_regions.get(&rb).ok_or(SyscallError::EINVAL)?;
+                    if fr.backing.mmio_phys_range().is_some() {
+                        return Err(SyscallError::EOPNOTSUPP);
+                    }
+                    if !fr.backing.is_writable() {
+                        return Err(SyscallError::EACCES);
+                    }
+                    let pages = fr
+                        .shared_pages
+                        .as_ref()
+                        .map(Arc::clone)
+                        .ok_or(SyscallError::EACCES)?;
+                    let off_start = fr.file_offset.saturating_add((clip_start - rb) as u64);
+                    let off_end = fr.file_offset.saturating_add((clip_end - rb) as u64);
+                    remove_targets
+                        .try_reserve(1)
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                    remove_targets.push(RemoveTarget::SharedFile {
+                        pages,
+                        file_page_start: off_start / 0x1000,
+                        file_page_end: off_end.div_ceil(0x1000),
+                    });
+                } else {
+                    let region = mm
+                        .shared_regions
+                        .get(&rb)
+                        .map(Arc::clone)
+                        .ok_or(SyscallError::EINVAL)?;
+                    remove_targets
+                        .try_reserve(1)
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                    remove_targets.push(RemoveTarget::SharedAnon {
+                        region,
+                        clip_start,
+                        clip_end,
+                    });
+                }
+                Ok(())
+            };
+            if let Some((&pb, &pe)) = mm.mmap_regions.range(..addr).next_back() {
+                if pb.saturating_add(mmap_region_len(pe)) > addr {
+                    collect_remove(pb, pe)?;
+                }
+            }
+            for (&rb, &re) in mm.mmap_regions.range(addr..end) {
+                collect_remove(rb, re)?;
+            }
+            drop(mm);
+            drop(proc);
+            for target in remove_targets {
+                match target {
+                    RemoveTarget::SharedAnon {
+                        region,
+                        clip_start,
+                        clip_end,
+                    } => {
+                        region.zero_va_range(clip_start, clip_end)?;
+                    }
+                    RemoveTarget::SharedFile {
+                        pages,
+                        file_page_start,
+                        file_page_end,
+                    } => {
+                        pages.zero_range(file_page_start, file_page_end)?;
+                    }
+                }
+            }
+            return Ok(0);
+        }
+        if matches!(advice, MADV_POPULATE_READ | MADV_POPULATE_WRITE) {
+            let is_write = advice == MADV_POPULATE_WRITE;
+            drop(mm);
+            drop(proc);
+            return madvise_populate_range(&mm_arc, pid, addr, end, is_write);
+        }
         if advice == MADV_PAGEOUT {
             drop(mm);
             drop(proc);
             let _ = crate::swap::swap_out_user_range(&process, addr, len_aligned)?;
             return Ok(0);
         }
-        if advice != MADV_DONTNEED {
+        if !matches!(advice, MADV_DONTNEED | MADV_DONTNEED_LOCKED) {
             return Ok(0);
         }
 
@@ -11239,7 +11555,8 @@ pub(super) fn sys_madvise_on_cpu(
                 let prot_bits = old_flags
                     & (MMAP_REGION_FLAG_PROT_READ
                         | MMAP_REGION_FLAG_PROT_WRITE
-                        | MMAP_REGION_FLAG_PROT_EXEC);
+                        | MMAP_REGION_FLAG_PROT_EXEC
+                        | MMAP_REGION_FLAG_MLOCKED);
                 let unfaulted_bit = if full_vma {
                     MMAP_REGION_FLAG_UNFAULTED
                 } else {
@@ -11261,6 +11578,160 @@ pub(super) fn sys_madvise_on_cpu(
         }
     }
 
+    Ok(0)
+}
+
+/// Prefault every page in `[addr, end)` for reading or writing (`MADV_POPULATE_READ` /
+/// `MADV_POPULATE_WRITE`), materializing lazy anonymous, shared anonymous, swapped-out,
+/// demand-paged ELF/file, and CoW pages cleanly without holding `Process` or `MmState` locks.
+fn madvise_populate_range(
+    mm_arc: &Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>,
+    pid: ProcessId,
+    addr: usize,
+    end: usize,
+    is_write: bool,
+) -> SyscallResult {
+    use crate::fork::{CowFaultFailure, CowFaultResult, ElfDemandFaultError, SharedFaultResult};
+    use crate::swap::SwapInError;
+    use x86_64::structures::paging::PageTableFlags;
+    use x86_64::VirtAddr;
+
+    const MAX_PAGE_RETRIES: usize = 64;
+    let mut va = addr;
+    let mut pages_done = 0usize;
+    while va < end {
+        if (pages_done & 63) == 0 {
+            if crate::signal::pending_fatal_signal(pid).is_some() {
+                return Err(SyscallError::EINTR);
+            }
+            let _ = crate::scheduler_hook::cond_resched();
+        }
+        let mut populated = false;
+        for _ in 0..MAX_PAGE_RETRIES {
+            if crate::signal::pending_fatal_signal(pid).is_some() {
+                return Err(SyscallError::EINTR);
+            }
+            let virt = VirtAddr::new(va as u64);
+            let translated = unsafe {
+                mm::page_table::with_current_manager(VirtAddr::new(0), |mgr| {
+                    mgr.translate_with_flags(virt)
+                })
+            };
+            match translated {
+                Some((_, flags))
+                    if flags.contains(PageTableFlags::USER_ACCESSIBLE)
+                        && (!is_write || flags.contains(PageTableFlags::WRITABLE)) =>
+                {
+                    populated = true;
+                    break;
+                }
+                Some((_, flags)) if !flags.contains(PageTableFlags::USER_ACCESSIBLE) => {
+                    return Err(SyscallError::EFAULT);
+                }
+                Some((_, flags)) => {
+                    if flags.contains(mm::page_table::PTE_UFFD_WP) {
+                        let uffd_opt = {
+                            let mm = mm_arc.lock();
+                            mm.lookup_uffd_for_fault(
+                                va,
+                                crate::userfaultfd::UFFDIO_REGISTER_MODE_WP,
+                            )
+                        };
+                        if let Some(uffd) = uffd_opt {
+                            if crate::userfaultfd::handle_userfault_block(pid, uffd, va, true, true)
+                                .is_err()
+                            {
+                                return Err(SyscallError::EFAULT);
+                            }
+                            continue;
+                        }
+                        return Err(SyscallError::EFAULT);
+                    }
+                    match unsafe { crate::fork::handle_cow_page_fault(pid, va) } {
+                        CowFaultResult::Handled => continue,
+                        CowFaultResult::Busy => {
+                            crate::scheduler_hook::force_reschedule();
+                            continue;
+                        }
+                        CowFaultResult::Fatal(CowFaultFailure::OutOfMemory) => {
+                            return Err(SyscallError::ENOMEM);
+                        }
+                        CowFaultResult::NotCow | CowFaultResult::Fatal(_) => {
+                            return Err(SyscallError::EFAULT);
+                        }
+                    }
+                }
+                None => match unsafe {
+                    crate::fork::handle_demand_page_fault(pid, va, is_write, false, true)
+                } {
+                    SharedFaultResult::Handled => continue,
+                    SharedFaultResult::Busy => {
+                        crate::scheduler_hook::force_reschedule();
+                        continue;
+                    }
+                    SharedFaultResult::NeedsSwapIn(swap_pte) => {
+                        match crate::swap::handle_swap_in_fault(pid, va, swap_pte) {
+                            Ok(()) => continue,
+                            Err(SwapInError::Retry) => {
+                                crate::scheduler_hook::force_reschedule();
+                                continue;
+                            }
+                            Err(SwapInError::Fatal) => {
+                                return Err(SyscallError::EFAULT);
+                            }
+                        }
+                    }
+                    SharedFaultResult::NeedsElfDemand {
+                        page_base,
+                        mm_exec_gen,
+                    } => {
+                        match crate::fork::handle_elf_demand_page_fault(
+                            pid,
+                            page_base,
+                            mm_exec_gen,
+                            is_write,
+                            false,
+                        ) {
+                            Ok(_) => continue,
+                            Err(ElfDemandFaultError::Retry) => {
+                                crate::scheduler_hook::force_reschedule();
+                                continue;
+                            }
+                            Err(ElfDemandFaultError::Fatal) => {
+                                return Err(SyscallError::EFAULT);
+                            }
+                        }
+                    }
+                    SharedFaultResult::NeedsUserfault {
+                        uffd,
+                        page_va,
+                        is_write: uw,
+                        is_wp,
+                    } => {
+                        if crate::userfaultfd::handle_userfault_block(pid, uffd, page_va, uw, is_wp)
+                            .is_err()
+                        {
+                            return Err(SyscallError::EFAULT);
+                        }
+                        continue;
+                    }
+                    SharedFaultResult::Fatal(CowFaultFailure::OutOfMemory) => {
+                        return Err(SyscallError::ENOMEM);
+                    }
+                    SharedFaultResult::NotShared
+                    | SharedFaultResult::Fatal(_)
+                    | SharedFaultResult::Reentry(_) => {
+                        return Err(SyscallError::EFAULT);
+                    }
+                },
+            }
+        }
+        if !populated {
+            return Err(SyscallError::EAGAIN);
+        }
+        va = va.saturating_add(0x1000);
+        pages_done += 1;
+    }
     Ok(0)
 }
 
