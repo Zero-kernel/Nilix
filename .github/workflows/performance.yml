@@ -37,7 +37,7 @@ jobs:
           path: |
             target/conformance/downloads
             target/conformance/src/busybox
-          key: conformance-${{ runner.os }}-${{ hashFiles('scripts/conformance/third_party.lock') }}
+          key: conformance-v2-${{ runner.os }}-${{ hashFiles('scripts/conformance/third_party.lock') }}
       - name: Record runner and enable KVM
         shell: bash
         run: |
