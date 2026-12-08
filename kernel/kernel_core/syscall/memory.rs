@@ -1164,6 +1164,12 @@ pub fn current_overcommit_policy() -> OvercommitPolicy {
     }
 }
 
+/// Update the active kernel overcommit admission policy (`/proc/sys/vm/overcommit_memory`).
+#[inline]
+pub fn set_overcommit_policy(policy: OvercommitPolicy) {
+    OVERCOMMIT_POLICY.store(policy as u8, core::sync::atomic::Ordering::Release);
+}
+
 /// Pure overcommit admission decision for lazy private-anonymous mappings.
 #[inline]
 pub fn check_overcommit_admission(

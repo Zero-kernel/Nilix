@@ -2165,16 +2165,60 @@ impl Inode for RamFsInode {
             return Ok(prepared.finalize_fifo(inode, flags, end));
         }
 
-        if matches!(
-            self.kind,
-            NodeKind::Socket { .. } | NodeKind::CharDevice { .. }
-        ) {
+        if matches!(self.kind, NodeKind::Socket { .. }) {
             if flags.is_path() {
                 let inode: Arc<dyn Inode> = self;
                 return Ok(prepared.finalize(inode, flags, false));
             }
             // Linux ABI: open(2) on an S_IFSOCK inode fails with ENXIO.
             return Err(FsError::NoDevice);
+        }
+
+        if let NodeKind::CharDevice { rdev, .. } = &self.kind {
+            if flags.is_path() {
+                let inode: Arc<dyn Inode> = self;
+                return Ok(prepared.finalize(inode, flags, false));
+            }
+            let (major, minor) = crate::devfs::decode_linux_dev(*rdev);
+            return match (major, minor) {
+                // Standard virtual character devices (/dev/null, zero, full, random, urandom, console).
+                (1, 3 | 5 | 7 | 8 | 9) | (5, 1) => {
+                    let inode: Arc<dyn Inode> = self;
+                    Ok(prepared.finalize(inode, flags, false))
+                }
+                // /dev/tty (5, 0): bind to caller's controlling terminal.
+                (5, 0) => {
+                    let pid = kernel_core::current_pid().ok_or(FsError::NoDevice)?;
+                    let proc_arc = kernel_core::get_process(pid).ok_or(FsError::NoDevice)?;
+                    let (ctty_raw, caller_sid) = {
+                        let proc = proc_arc.lock();
+                        (proc.thread_group.ctty_raw(), proc.thread_group.sid())
+                    };
+                    if ctty_raw == kernel_core::process::ThreadGroup::CTTY_NONE {
+                        return Err(FsError::NoDevice);
+                    }
+                    if ctty_raw >= 2 {
+                        let endpoint =
+                            kernel_core::pty::open_slave_by_generation(ctty_raw, caller_sid)
+                                .map_err(crate::devpts::syscall_to_fs_error)?;
+                        let inode: Arc<dyn Inode> = self;
+                        return Ok(prepared.finalize_pty(inode, flags, endpoint));
+                    }
+                    let inode: Arc<dyn Inode> = self;
+                    Ok(prepared.finalize(inode, flags, false))
+                }
+                // /dev/ptmx (5, 2): allocate a new PTY master endpoint.
+                (5, 2) => {
+                    let (uid, gid) = kernel_core::process::current_host_euid_egid()
+                        .ok_or(FsError::PermDenied)?;
+                    let endpoint = kernel_core::pty::allocate_pty(uid, gid)
+                        .map_err(crate::devpts::syscall_to_fs_error)?;
+                    let inode: Arc<dyn Inode> = self;
+                    Ok(prepared.finalize_pty(inode, flags, endpoint))
+                }
+                // Unknown device numbers (including OverlayFS 0:0 whiteouts) fail closed with ENXIO.
+                _ => Err(FsError::NoDevice),
+            };
         }
 
         let inode: Arc<dyn Inode> = self;
@@ -2579,9 +2623,37 @@ impl Inode for RamFsInode {
                 Ok(to_read)
             }
             NodeKind::Dir { .. } => Err(FsError::IsDir),
-            NodeKind::Fifo { .. } | NodeKind::Socket { .. } | NodeKind::CharDevice { .. } => {
-                Err(FsError::Seek)
-            }
+            NodeKind::CharDevice { rdev, .. } => match crate::devfs::decode_linux_dev(*rdev) {
+                (1, 3) | (5, 1) => Ok(0),
+                (1, 5) | (1, 7) => {
+                    buf.fill(0);
+                    Ok(buf.len())
+                }
+                (1, 8) | (1, 9) => {
+                    if !buf.is_empty() {
+                        match security::rng::fill_random(buf) {
+                            Ok(()) => {}
+                            Err(security::rng::RngError::FipsBlocked) => {
+                                return Err(FsError::NotPermitted);
+                            }
+                            Err(security::rng::RngError::NotInitialized) => {
+                                security::rng::init_global().map_err(|_| FsError::Again)?;
+                                security::rng::fill_random(buf).map_err(|_| FsError::Io)?;
+                            }
+                            Err(_) => return Err(FsError::Io),
+                        }
+                    }
+                    Ok(buf.len())
+                }
+                (5, 0) => {
+                    if !kernel_core::process::console_input_allowed() {
+                        return Err(FsError::NotPermitted);
+                    }
+                    Ok(drivers::keyboard_read(buf))
+                }
+                _ => Err(FsError::NoDevice),
+            },
+            NodeKind::Fifo { .. } | NodeKind::Socket { .. } => Err(FsError::Seek),
         }
     }
 
@@ -2681,9 +2753,61 @@ impl Inode for RamFsInode {
                 Ok(to_read)
             }
             NodeKind::Dir { .. } => Err(FsError::IsDir),
-            NodeKind::Fifo { .. } | NodeKind::Socket { .. } | NodeKind::CharDevice { .. } => {
-                Err(FsError::Seek)
-            }
+            NodeKind::CharDevice { rdev, .. } => match crate::devfs::decode_linux_dev(*rdev) {
+                (1, 3) | (5, 1) => Ok(0),
+                (1, 5) | (1, 7) => {
+                    unsafe {
+                        core::ptr::write_bytes(dst.as_mut_ptr().cast::<u8>(), 0, dst.len());
+                    }
+                    Ok(dst.len())
+                }
+                (1, 8) | (1, 9) => {
+                    let mut done = 0usize;
+                    let mut tmp = [0u8; 256];
+                    while done < dst.len() {
+                        let n = (dst.len() - done).min(tmp.len());
+                        match security::rng::fill_random(&mut tmp[..n]) {
+                            Ok(()) => {}
+                            Err(security::rng::RngError::FipsBlocked) => {
+                                return Err(FsError::NotPermitted);
+                            }
+                            Err(security::rng::RngError::NotInitialized) => {
+                                security::rng::init_global().map_err(|_| FsError::Again)?;
+                                security::rng::fill_random(&mut tmp[..n])
+                                    .map_err(|_| FsError::Io)?;
+                            }
+                            Err(_) => return Err(FsError::Io),
+                        }
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                tmp.as_ptr(),
+                                dst.as_mut_ptr().cast::<u8>().add(done),
+                                n,
+                            );
+                        }
+                        done += n;
+                    }
+                    Ok(dst.len())
+                }
+                (5, 0) => {
+                    if !kernel_core::process::console_input_allowed() {
+                        return Err(FsError::NotPermitted);
+                    }
+                    let mut tmp = [0u8; 256];
+                    let cap = dst.len().min(tmp.len());
+                    let n = drivers::keyboard_read(&mut tmp[..cap]);
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            tmp.as_ptr(),
+                            dst.as_mut_ptr().cast::<u8>(),
+                            n,
+                        );
+                    }
+                    Ok(n)
+                }
+                _ => Err(FsError::NoDevice),
+            },
+            NodeKind::Fifo { .. } | NodeKind::Socket { .. } => Err(FsError::Seek),
         }
     }
 
@@ -2746,9 +2870,26 @@ impl Inode for RamFsInode {
             }
             NodeKind::Dir { .. } => Err(FsError::IsDir),
             NodeKind::Symlink { .. } => Err(FsError::Invalid), // Symlinks are immutable
-            NodeKind::Fifo { .. } | NodeKind::Socket { .. } | NodeKind::CharDevice { .. } => {
-                Err(FsError::Seek)
-            }
+            NodeKind::CharDevice { rdev, .. } => match crate::devfs::decode_linux_dev(*rdev) {
+                (1, 3) | (1, 5) | (1, 8) | (1, 9) => Ok(data_in.len()),
+                (1, 7) => Err(FsError::NoSpace),
+                (5, 0) | (5, 1) => {
+                    let mut session = drivers::vga_buffer::ConsoleWrite::begin(
+                        kernel_core::current_pid().unwrap_or(0),
+                    );
+                    if let Ok(s) = core::str::from_utf8(data_in) {
+                        session.write_str(s);
+                    } else {
+                        let mut utf8 = [0u8; 4];
+                        for &b in data_in {
+                            session.write_str((b as char).encode_utf8(&mut utf8));
+                        }
+                    }
+                    Ok(data_in.len())
+                }
+                _ => Err(FsError::NoDevice),
+            },
+            NodeKind::Fifo { .. } | NodeKind::Socket { .. } => Err(FsError::Seek),
         }
     }
 
@@ -2795,11 +2936,29 @@ impl Inode for RamFsInode {
 
                 Ok((data_in.len(), required_len as u64))
             }
+            NodeKind::CharDevice { rdev, .. } => match crate::devfs::decode_linux_dev(*rdev) {
+                (1, 3) | (1, 5) | (1, 8) | (1, 9) => Ok((data_in.len(), 0)),
+                (1, 7) => Err(FsError::NoSpace),
+                (5, 0) | (5, 1) => {
+                    let mut session = drivers::vga_buffer::ConsoleWrite::begin(
+                        kernel_core::current_pid().unwrap_or(0),
+                    );
+                    if let Ok(s) = core::str::from_utf8(data_in) {
+                        session.write_str(s);
+                    } else {
+                        let mut utf8 = [0u8; 4];
+                        for &b in data_in {
+                            session.write_str((b as char).encode_utf8(&mut utf8));
+                        }
+                    }
+                    Ok((data_in.len(), 0))
+                }
+                _ => Err(FsError::NoDevice),
+            },
             NodeKind::Dir { .. } => Err(FsError::IsDir),
-            NodeKind::Symlink { .. }
-            | NodeKind::Fifo { .. }
-            | NodeKind::Socket { .. }
-            | NodeKind::CharDevice { .. } => Err(FsError::Invalid),
+            NodeKind::Symlink { .. } | NodeKind::Fifo { .. } | NodeKind::Socket { .. } => {
+                Err(FsError::Invalid)
+            }
         }
     }
 
@@ -2842,11 +3001,11 @@ impl Inode for RamFsInode {
 
                 Ok(())
             }
+            NodeKind::CharDevice { .. } => Ok(()),
             NodeKind::Dir { .. } => Err(FsError::IsDir),
-            NodeKind::Symlink { .. }
-            | NodeKind::Fifo { .. }
-            | NodeKind::Socket { .. }
-            | NodeKind::CharDevice { .. } => Err(FsError::Invalid),
+            NodeKind::Symlink { .. } | NodeKind::Fifo { .. } | NodeKind::Socket { .. } => {
+                Err(FsError::Invalid)
+            }
         }
     }
 
@@ -3558,6 +3717,49 @@ impl FileSystem for RamFs {
             parent.inc_nlink();
         }
 
+        Ok(new_inode as Arc<dyn Inode>)
+    }
+
+    fn mknod_device(
+        &self,
+        parent: &Arc<dyn Inode>,
+        name: &str,
+        mode: FileMode,
+        rdev: u64,
+        context: &MutationContext<'_>,
+    ) -> Result<Arc<dyn Inode>, FsError> {
+        if !mode.is_char_device() {
+            return Err(FsError::NotSupported);
+        }
+        let parent = parent
+            .as_any()
+            .downcast_ref::<RamFsInode>()
+            .ok_or(FsError::Invalid)?;
+        if !parent.is_dir() {
+            return Err(FsError::NotDir);
+        }
+        let ino = self.alloc_ino()?;
+        let uid = context.uid;
+        let parent_meta = parent.meta.read();
+        let gid = if parent_meta.mode.perm & 0o2000 != 0 {
+            parent_meta.gid
+        } else {
+            context.gid
+        };
+        drop(parent_meta);
+
+        let new_inode = RamFsInode::new_char_device(
+            self.fs_id,
+            ino,
+            mode.perm,
+            uid,
+            gid,
+            rdev,
+            self.mount_quota.as_ref(),
+        )?;
+        let _topology_guard = RAMFS_TOPOLOGY_LOCK.lock();
+        parent.ensure_attached_dir()?;
+        parent.add_child(name, new_inode.clone())?;
         Ok(new_inode as Arc<dyn Inode>)
     }
 
@@ -4725,6 +4927,79 @@ mod tests {
         };
 
         drop((f1, f2, f4, root, fs));
+    }
+
+    #[test]
+    fn tmpfs_mknod_standard_char_devices_and_devfs_full() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let fs = RamFs::try_new_tmpfs_with_options(0o755, 0, 0, Some(64 * 1024), Some(32))
+            .expect("tmpfs");
+        let root = fs.root_inode();
+
+        let (null_ino, zero_ino, full_ino, urand_ino, whiteout_ino) = {
+            let topology = crate::topology::write();
+            let setup = topology.setup(0, 0);
+            let mk = |name: &str, maj: u32, min: u32| {
+                fs.mknod_device(
+                    &root,
+                    name,
+                    FileMode::char_device(0o666),
+                    crate::devfs::make_dev(maj, min) as u64,
+                    &setup,
+                )
+                .expect("mknod char device")
+            };
+            (
+                mk("null", 1, 3),
+                mk("zero", 1, 5),
+                mk("full", 1, 7),
+                mk("urandom", 1, 9),
+                mk("whiteout", 0, 0),
+            )
+        };
+
+        // /dev/null (1,3): read EOF, write succeeds.
+        assert_eq!(null_ino.stat().unwrap().rdev, crate::devfs::make_dev(1, 3));
+        let mut buf = [0xAAu8; 16];
+        assert_eq!(null_ino.read_at(0, &mut buf), Ok(0));
+        assert_eq!(null_ino.write_at(0, b"discard"), Ok(7));
+        let null_prep = PreparedFileHandle::try_new()
+            .expect("prep null")
+            .bind_filesystem(fs.clone());
+        assert!(null_ino.open(OpenFlags(OpenFlags::O_RDWR), null_prep).is_ok());
+
+        // /dev/zero (1,5): read zeros, write succeeds.
+        assert_eq!(zero_ino.read_at(0, &mut buf), Ok(16));
+        assert_eq!(buf, [0u8; 16]);
+        assert_eq!(zero_ino.write_at(0, b"discard"), Ok(7));
+
+        // /dev/full (1,7): read zeros, write fails with ENOSPC (NoSpace).
+        buf.fill(0xFF);
+        assert_eq!(full_ino.read_at(0, &mut buf), Ok(16));
+        assert_eq!(buf, [0u8; 16]);
+        assert_eq!(full_ino.write_at(0, b"nope"), Err(FsError::NoSpace));
+
+        // /dev/urandom (1,9): read fills bytes.
+        assert_eq!(urand_ino.read_at(0, &mut buf), Ok(16));
+        assert_eq!(urand_ino.write_at(0, b"seed"), Ok(4));
+
+        // OverlayFS whiteout (0,0): fails closed with ENXIO (NoDevice).
+        let wo_prep = PreparedFileHandle::try_new()
+            .expect("prep wo")
+            .bind_filesystem(fs.clone());
+        assert!(matches!(
+            whiteout_ino.open(OpenFlags(OpenFlags::O_RDONLY), wo_prep),
+            Err(FsError::NoDevice)
+        ));
+
+        // DevFs also exposes /dev/full (1,7).
+        let devfs = crate::DevFs::new();
+        let dev_full = devfs
+            .lookup(&devfs.root_inode(), "full")
+            .expect("lookup /dev/full");
+        assert_eq!(dev_full.stat().unwrap().rdev, crate::devfs::make_dev(1, 7));
+        assert_eq!(dev_full.write_at(0, b"x"), Err(FsError::NoSpace));
     }
 }
 

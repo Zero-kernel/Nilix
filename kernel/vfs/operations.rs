@@ -8343,6 +8343,26 @@ impl Vfs {
         input: &str,
         mode: FileMode,
     ) -> Result<Arc<dyn Inode>, FsError> {
+        self.create_at_with_rdev(dirfd, input, mode, None)
+    }
+
+    pub fn mknod_at(
+        &self,
+        dirfd: i32,
+        input: &str,
+        mode: FileMode,
+        rdev: u64,
+    ) -> Result<Arc<dyn Inode>, FsError> {
+        self.create_at_with_rdev(dirfd, input, mode, Some(rdev))
+    }
+
+    fn create_at_with_rdev(
+        &self,
+        dirfd: i32,
+        input: &str,
+        mode: FileMode,
+        rdev: Option<u64>,
+    ) -> Result<Arc<dyn Inode>, FsError> {
         let context = OperationContext::current_for_path(input)?;
         let base_handle = Self::dirfd_base_handle(&context, dirfd, input, false)?;
         let mode = context.creation_mode(mode);
@@ -8404,10 +8424,16 @@ impl Vfs {
                 let parent_ino = parent.inode.ino();
                 let unlocked = topology::unlocked_for_userspace_fs();
                 let mutation = unlocked.context(&context);
-                let created = parent
-                    .mount
-                    .fs
-                    .create(&parent.inode, &name, mode, &mutation)?;
+                let created = match rdev {
+                    Some(dev) => parent
+                        .mount
+                        .fs
+                        .mknod_device(&parent.inode, &name, mode, dev, &mutation)?,
+                    None => parent
+                        .mount
+                        .fs
+                        .create(&parent.inode, &name, mode, &mutation)?,
+                };
                 topology::notify_unlocked_mutation();
                 let child_ino = created.ino();
                 let obj = crate::traits::make_fanotify_object(&parent.mount, &created);
@@ -8471,10 +8497,16 @@ impl Vfs {
         let fs_id = current.inode.fs_id();
         let mount_id = current.mount.id;
         let parent_ino = current.inode.ino();
-        let created = current
-            .mount
-            .fs
-            .create(&current.inode, &current_name, mode, &mutation)?;
+        let created = match rdev {
+            Some(dev) => current
+                .mount
+                .fs
+                .mknod_device(&current.inode, &current_name, mode, dev, &mutation)?,
+            None => current
+                .mount
+                .fs
+                .create(&current.inode, &current_name, mode, &mutation)?,
+        };
         let child_ino = created.ino();
         let obj = crate::traits::make_fanotify_object(&current.mount, &created);
         drop(view);

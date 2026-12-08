@@ -7077,6 +7077,83 @@ impl Inode for ProcVmstatInode {
     }
 }
 
+/// `/proc/sys/vm/overcommit_memory` — live-wired to `kernel_core::syscall::OvercommitPolicy`.
+struct ProcSysVmOvercommitInode {
+    fs_id: u64,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl Inode for ProcSysVmOvercommitInode {
+    fn ino(&self) -> u64 {
+        45
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: 45,
+            mode: FileMode::regular(0o644),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let content = match kernel_core::syscall::current_overcommit_policy() {
+            kernel_core::syscall::OvercommitPolicy::Heuristic => "0\n",
+            kernel_core::syscall::OvercommitPolicy::Always => "1\n",
+            kernel_core::syscall::OvercommitPolicy::Never => "2\n",
+        };
+        read_from_content(content, offset, buf)
+    }
+
+    fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        let is_priv = kernel_core::current_is_host_root()
+            || kernel_core::current_has_cap_rights(kernel_core::CapRights::ADMIN);
+        if !is_priv {
+            return Err(FsError::PermDenied);
+        }
+        let text = core::str::from_utf8(data).map_err(|_| FsError::Invalid)?.trim();
+        let policy = match text {
+            "0" => kernel_core::syscall::OvercommitPolicy::Heuristic,
+            "1" => kernel_core::syscall::OvercommitPolicy::Always,
+            "2" => kernel_core::syscall::OvercommitPolicy::Never,
+            _ => return Err(FsError::Invalid),
+        };
+        kernel_core::syscall::set_overcommit_policy(policy);
+        Ok(data.len())
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
 /// `/proc/sys/vm` directory inode (inode 27).
 struct ProcSysVmDirInode {
     fs_id: u64,
@@ -7096,10 +7173,8 @@ impl ProcSysVmDirInode {
                 overcommit: true,
                 _heap_charge: Some(charge),
             })?),
-            "overcommit_memory" => Ok(try_new_procfs_arc(|charge| ProcStaticTextInode {
+            "overcommit_memory" => Ok(try_new_procfs_arc(|charge| ProcSysVmOvercommitInode {
                 fs_id: self.fs_id,
-                ino: 45,
-                content: "0\n",
                 _heap_charge: Some(charge),
             })?),
             "max_map_count" => Ok(try_new_procfs_arc(|charge| ProcStaticTextInode {
@@ -10318,6 +10393,18 @@ mod thread_listing_tests {
 
         // /proc/sys/vm/*, /proc/sys/fs/*, /proc/sys/net/*
         let vm_dir = proc_fs.lookup(&sys_dir, "vm").expect("sys/vm");
+        let overcommit = proc_fs
+            .lookup(&vm_dir, "overcommit_memory")
+            .expect("overcommit_memory");
+        let orig_oc = read_all(&overcommit);
+        assert_eq!(orig_oc, "2\n");
+        overcommit.write_at(0, b"0\n").expect("set overcommit 0");
+        assert_eq!(read_all(&overcommit), "0\n");
+        overcommit.write_at(0, b"1\n").expect("set overcommit 1");
+        assert_eq!(read_all(&overcommit), "1\n");
+        overcommit
+            .write_at(0, orig_oc.as_bytes())
+            .expect("restore overcommit");
         assert_eq!(
             read_all(&proc_fs.lookup(&vm_dir, "max_map_count").expect("max_map_count")),
             "65536\n"

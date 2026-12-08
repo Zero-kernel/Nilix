@@ -1854,6 +1854,7 @@ pub struct VfsExtendedCallbacks {
     ) -> Result<PreparedVfsOpen, SyscallError>,
     pub stat_at: fn(i32, &str, bool, bool) -> Result<(VfsStat, u64), SyscallError>,
     pub create_at: fn(i32, &str, u32) -> Result<(), SyscallError>,
+    pub mknod_at: fn(i32, &str, u32, u64) -> Result<(), SyscallError>,
     pub create_socket_at: fn(i32, &str, u32) -> Result<VfsStat, SyscallError>,
     pub unlink_if_ino_at: fn(i32, &str, u64) -> Result<(), SyscallError>,
     pub resolve_socket_at: fn(i32, &str) -> Result<VfsStat, SyscallError>,

@@ -1142,6 +1142,17 @@ pub fn register_syscall_callbacks() {
                     .map(|_| ())
                     .map_err(fs_error_to_syscall)
             },
+            mknod_at: |dirfd, path, raw_mode, dev| {
+                let perm = (raw_mode & 0o7777) as u16;
+                let ftype = raw_mode & 0o170000;
+                let file_mode = match ftype {
+                    0o020000 => FileMode::char_device(perm),
+                    _ => return Err(SyscallError::EINVAL),
+                };
+                VFS.mknod_at(dirfd, path, file_mode, dev)
+                    .map(|_| ())
+                    .map_err(fs_error_to_syscall)
+            },
             create_socket_at: |dirfd, path, raw_mode| {
                 let perm = (raw_mode & 0o7777) as u16;
                 let inode = VFS

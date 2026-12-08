@@ -143,6 +143,19 @@ pub trait FileSystem: Send + Sync {
         Err(FsError::NotSupported)
     }
 
+    /// Create a character or block device node (`mknod`/`mknodat`) with explicit Linux `rdev`.
+    fn mknod_device(
+        &self,
+        parent: &Arc<dyn Inode>,
+        name: &str,
+        mode: FileMode,
+        rdev: u64,
+        context: &MutationContext<'_>,
+    ) -> Result<Arc<dyn Inode>, FsError> {
+        let _ = (parent, name, mode, rdev, context);
+        Err(FsError::NotSupported)
+    }
+
     /// Remove a file or empty directory.
     ///
     /// `expected_ino` / `must_be_dir` mirror `rename`'s identity-binding discipline.

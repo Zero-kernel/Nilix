@@ -43,7 +43,7 @@ impl DevFs {
         // reach DRIVER_OK. Later publication uses insert_unique_reserved and is
         // therefore allocator-independent.
         devices
-            .try_reserve_exact(12 + block::MAX_BLOCK_DEVICES)
+            .try_reserve_exact(13 + block::MAX_BLOCK_DEVICES)
             .expect("devfs: boot block-node slot reservation OOM");
 
         let null_inode = Arc::new(NullDevInode::new(fs_id));
@@ -54,6 +54,11 @@ impl DevFs {
         let zero_inode = Arc::new(ZeroDevInode::new(fs_id));
         devices
             .try_insert("zero".into(), zero_inode)
+            .expect("devfs: boot device registration OOM");
+
+        let full_inode = Arc::new(FullDevInode::new(fs_id));
+        devices
+            .try_insert("full".into(), full_inode)
             .expect("devfs: boot device registration OOM");
 
         let console_inode = Arc::new(ConsoleDevInode::new(fs_id));
@@ -464,6 +469,76 @@ impl Inode for ZeroDevInode {
     fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
         // /dev/zero discards all data
         Ok(data.len())
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+// ============================================================================
+// /dev/full implementation (major 1, minor 7)
+// ============================================================================
+
+/// /dev/full inode: reads infinite zeros, writes always fail with `ENOSPC`.
+struct FullDevInode {
+    fs_id: u64,
+    ino: u64,
+}
+
+impl FullDevInode {
+    fn new(fs_id: u64) -> Self {
+        Self { fs_id, ino: 15 }
+    }
+}
+
+impl Inode for FullDevInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::char_device(0o666),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: make_dev(1, 7), // major 1, minor 7 = /dev/full
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+
+    fn read_at(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        buf.fill(0);
+        Ok(buf.len())
+    }
+
+    fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::NoSpace)
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -1229,8 +1304,16 @@ impl Inode for DevMountDirInode {
 
 /// Create device number from major and minor
 #[inline]
-fn make_dev(major: u32, minor: u32) -> u32 {
+pub(crate) fn make_dev(major: u32, minor: u32) -> u32 {
     ((major & 0xFFF) << 8) | (minor & 0xFF) | ((minor & 0xFFF00) << 12)
+}
+
+/// Decode a Linux `dev_t` (32-bit or 64-bit `gnu_dev_makedev`) into `(major, minor)`.
+#[inline]
+pub(crate) fn decode_linux_dev(rdev: u64) -> (u32, u32) {
+    let major = (((rdev >> 8) & 0xfff) | ((rdev >> 32) & !0xfff)) as u32;
+    let minor = ((rdev & 0xff) | ((rdev >> 12) & !0xff)) as u32;
+    (major, minor)
 }
 
 // ============================================================================

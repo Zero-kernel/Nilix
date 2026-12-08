@@ -216,6 +216,7 @@ pub(crate) use memory::{
     MMAP_REGION_FLAG_PENDING_MAP, MMAP_REGION_FLAG_PROT_NONE, MMAP_REGION_FLAG_SHARED,
     MMAP_REGION_FLAG_TRANSIENT_MASK, MMAP_REGION_FLAG_UNFAULTED,
 };
+pub use memory::{current_overcommit_policy, set_overcommit_policy, OvercommitPolicy};
 pub use memory::{
     mmap_flags_to_perms, run_cow_mprotect_self_test, run_mmap_flags_self_test,
     run_mremap_flags_self_test, run_mremap_geometry_self_test,
