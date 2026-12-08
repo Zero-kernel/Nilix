@@ -2651,12 +2651,13 @@ impl ProcPidFdSymlink {
     /// anonymous/special target inode (including unmounted `memfd_create` FDs
     /// used by `runc` `execve("/proc/self/fd/N")` self-clone).
     pub(crate) fn resolve_magic_target(&self) -> Result<crate::devfs::DevFdMagicTarget, FsError> {
-        let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
-        let cloned = {
-            let proc = process.lock();
+        // Match Linux `fs/proc/fd.c::proc_fd_link` (`PTRACE_MODE_READ_FSCREDS`):
+        // authorize against target euid/suid, dumpable flag, user_ns, and LSM
+        // ptrace hook rather than real UID alone.
+        let cloned = authorize_proc_ptrace_read(&self.identity, |proc| {
             proc.get_fd(self.fd as i32)
                 .and_then(|d| d.try_clone_box().ok())
-        }
+        })?
         .ok_or(FsError::NotFound)?;
         if let Some(src_fh) = cloned.as_any().downcast_ref::<crate::traits::FileHandle>() {
             if src_fh.inode.as_any().is::<crate::devfs::DevFdEntryInode>()
@@ -2743,10 +2744,41 @@ impl Inode for ProcPidFdSymlink {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
-        // Defense-in-depth access check for each read operation.
-        // Handles race conditions where PID is reused between open and read.
-        let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
-        let target = get_fd_target(&process, self.fd)?;
+        // Enforce `PTRACE_MODE_READ_FSCREDS` on readlink(`/proc/<pid>/fd/<N>`)
+        // to prevent leaking open file paths of setuid/non-dumpable processes.
+        enum FdTarget {
+            VfsHandle(crate::traits::FileHandle),
+            Fallback(&'static str),
+            Missing,
+        }
+        let snapshot = authorize_proc_ptrace_read(&self.identity, |proc| {
+            let files = proc.files.lock();
+            match files.fd_table.get(&(self.fd as i32)) {
+                Some(fd_obj) => {
+                    if let Some(fh) = fd_obj.as_any().downcast_ref::<crate::traits::FileHandle>() {
+                        FdTarget::VfsHandle(fh.clone())
+                    } else {
+                        FdTarget::Fallback(fd_obj.type_name())
+                    }
+                }
+                None => FdTarget::Missing,
+            }
+        })?;
+        let target = match snapshot {
+            FdTarget::VfsHandle(fh) => {
+                if let Ok(Some(rendered)) = crate::manager::VFS.render_fd_handle_path(&fh) {
+                    AdmittedString::try_from_str(HeapClass::Procfs, &rendered)
+                        .map_err(|_| FsError::NoMem)?
+                } else {
+                    AdmittedString::try_from_str(HeapClass::Procfs, "FileHandle")
+                        .map_err(|_| FsError::NoMem)?
+                }
+            }
+            FdTarget::Fallback(name) => {
+                AdmittedString::try_from_str(HeapClass::Procfs, name).map_err(|_| FsError::NoMem)?
+            }
+            FdTarget::Missing => return Err(FsError::NotFound),
+        };
         read_from_content(&target, offset, buf)
     }
 

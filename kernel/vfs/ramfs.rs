@@ -398,30 +398,45 @@ const RAMFS_PAGE_SIZE: usize = mm::PAGE_SIZE;
 #[cfg(not(any(test, feature = "host_harness")))]
 struct RamFsPage {
     frame: mm::PhysFrame,
+    cgroup_id: u64,
 }
 
 #[cfg(not(any(test, feature = "host_harness")))]
 impl RamFsPage {
     fn try_alloc_zeroed() -> Result<Self, FsError> {
-        let frame = mm::buddy_allocator::alloc_physical_pages(1).ok_or(FsError::NoMem)?;
-        let ptr =
-            (frame.start_address().as_u64() + mm::page_table::PHYSICAL_MEMORY_OFFSET) as *mut u8;
-        // SAFETY: `frame` is an exclusively owned 4 KiB physical page accessible via
-        // the kernel direct-map window (`PHYSICAL_MEMORY_OFFSET`).
-        unsafe {
-            core::ptr::write_bytes(ptr, 0, RAMFS_PAGE_SIZE);
+        let cgroup_id = kernel_core::process::current_cgroup_id().unwrap_or(0);
+        if kernel_core::cgroup::try_charge_memory(cgroup_id, RAMFS_PAGE_SIZE as u64).is_err() {
+            return Err(FsError::NoMem);
         }
-        Ok(Self { frame })
+        let Some(frame) = mm::buddy_allocator::alloc_physical_pages(1) else {
+            kernel_core::cgroup::uncharge_memory(cgroup_id, RAMFS_PAGE_SIZE as u64);
+            return Err(FsError::NoMem);
+        };
+        let Some(virt) = mm::try_phys_to_virt(frame.start_address(), RAMFS_PAGE_SIZE as u64) else {
+            mm::buddy_allocator::free_physical_pages(frame, 1);
+            kernel_core::cgroup::uncharge_memory(cgroup_id, RAMFS_PAGE_SIZE as u64);
+            return Err(FsError::NoMem);
+        };
+        // SAFETY: `frame` is an exclusively owned 4 KiB physical page validated
+        // through `mm::try_phys_to_virt`.
+        unsafe {
+            core::ptr::write_bytes(virt.as_mut_ptr::<u8>(), 0, RAMFS_PAGE_SIZE);
+        }
+        Ok(Self { frame, cgroup_id })
     }
 
     #[inline]
     fn as_ptr(&self) -> *const u8 {
-        (self.frame.start_address().as_u64() + mm::page_table::PHYSICAL_MEMORY_OFFSET) as *const u8
+        mm::try_phys_to_virt(self.frame.start_address(), RAMFS_PAGE_SIZE as u64)
+            .expect("RamFsPage direct-map validated on allocation")
+            .as_ptr()
     }
 
     #[inline]
     fn as_mut_ptr(&mut self) -> *mut u8 {
-        (self.frame.start_address().as_u64() + mm::page_table::PHYSICAL_MEMORY_OFFSET) as *mut u8
+        mm::try_phys_to_virt(self.frame.start_address(), RAMFS_PAGE_SIZE as u64)
+            .expect("RamFsPage direct-map validated on allocation")
+            .as_mut_ptr()
     }
 
     #[inline]
@@ -443,6 +458,7 @@ impl RamFsPage {
 impl Drop for RamFsPage {
     fn drop(&mut self) {
         mm::buddy_allocator::free_physical_pages(self.frame, 1);
+        kernel_core::cgroup::uncharge_memory(self.cgroup_id, RAMFS_PAGE_SIZE as u64);
     }
 }
 

@@ -92,6 +92,10 @@ pub(crate) struct ForkCloneConfig {
     /// When `CLONE_PARENT` is set, make the child a sibling of the caller
     /// (sharing `parent.ppid`) instead of a direct child of the caller.
     pub clone_parent: bool,
+    /// When `CLONE_PARENT_SETTID` is set on a non-`CLONE_VM` clone, write the
+    /// child's parent-view TID to this user address BEFORE making the child
+    /// runnable, rolling back with `EFAULT` on copy failure.
+    pub parent_set_tid: u64,
     pub new_pid_ns: Option<crate::pid_namespace::PidNamespaceArc>,
     pub new_mount_ns: Option<Arc<crate::mount_namespace::MountNamespace>>,
     pub new_mount_fs_state: Option<(crate::fs_context::FsContextState, u16)>,
@@ -245,10 +249,16 @@ pub(crate) fn sys_fork_with_parent_and_clone_config(
 
     // Check cgroup pids.max limit and capture parent metadata + namespaces in ONE lock
     // acquisition before creating any resources, then release before create_process_arc_for_fork.
-    let (parent_root, parent_pid, parent_ppid, parent_prio, child_name, parent_ns, parent_exe) = {
+    let (parent_root, parent_pid, parent_prio, child_name, parent_ns, parent_exe) = {
         let parent = parent_process.lock();
-        if clone_config.clone_parent && (parent.pid == 1 || parent.ppid == 0) {
-            return Err(ForkError::InvalidCloneParent);
+        if clone_config.clone_parent {
+            let owning_entry = parent.pid_ns_chain.last();
+            let is_ns_init = owning_entry.is_some_and(|m| m.pid == 1);
+            let pid_ns_unshared =
+                !owning_entry.is_some_and(|m| Arc::ptr_eq(&m.ns, &parent.pid_ns_for_children));
+            if parent.pid == 1 || parent.ppid == 0 || is_ns_init || pid_ns_unshared {
+                return Err(ForkError::InvalidCloneParent);
+            }
         }
         if !crate::cgroup::check_fork_allowed(parent.cgroup_id) {
             return Err(ForkError::CgroupPidsLimitExceeded);
@@ -270,7 +280,6 @@ pub(crate) fn sys_fork_with_parent_and_clone_config(
         (
             root,
             parent.pid,
-            parent.ppid,
             parent.priority,
             crate::process::ProcessNameSnapshot::from_parts(&parent.name, "-child"),
             (child_pid_ns, child_mount_ns),
@@ -387,35 +396,139 @@ pub(crate) fn sys_fork_with_parent_and_clone_config(
     drop(parent);
     drop(displaced_fs_state);
 
-    // CLONE_PARENT: re-parent the newly created child from `parent_pid` to
-    // `parent_ppid` (the caller's parent) BEFORE making it runnable, so the
-    // grandparent can `waitpid` on it (required by `runc` `nsexec` stage-0 -> stage-1).
+    // Write CLONE_PARENT_SETTID BEFORE reparenting or committing the child to
+    // the scheduler so a faulting `parent_tid` rolls back cleanly with EFAULT.
+    if clone_config.parent_set_tid != 0 {
+        let tid_i32 = parent_view_pid as i32;
+        if crate::syscall::copy_to_user(
+            clone_config.parent_set_tid as *mut u8,
+            &tid_i32.to_ne_bytes(),
+        )
+        .is_err()
+        {
+            parent_process.lock().children.retain(|&p| p != child_pid);
+            crate::cgroup::detach_task_by_id(parent_cgroup_id, child_pid as u64);
+            drop(scheduler_permit);
+            cleanup_partial_child(child_pid);
+            return Err(ForkError::InvalidChildTid);
+        }
+    }
+
+    // CLONE_PARENT: atomically re-parent the newly created child under
+    // `PROCESS_TABLE` (one PCB lock at a time) BEFORE making it runnable,
+    // reading live `parent.ppid`, respecting `PR_SET_CHILD_SUBREAPER` and PID
+    // namespace init, and rolling back on `children.try_push` OOM.
     if clone_config.clone_parent {
-        let target_parent_pid = if let Some(gp_arc) = get_process(parent_ppid) {
-            let mut gp = gp_arc.lock();
-            if !matches!(
-                gp.state,
-                crate::process::ProcessState::Zombie | crate::process::ProcessState::Terminated
-            ) {
-                let _ = gp.children.try_push(child_pid);
-                Some(parent_ppid)
-            } else {
-                None
+        let reparent_res: Result<(), ForkError> = {
+            let table = crate::process::PROCESS_TABLE.lock();
+            let (live_ppid, leaf_ns_id, leaf_init_pid) = {
+                let p = parent_process.lock();
+                let leaf = p.pid_ns_chain.last();
+                (
+                    p.ppid,
+                    leaf.map(|m| m.ns.id()),
+                    leaf.and_then(|m| m.ns.init_global_pid()),
+                )
+            };
+            // Build prioritized candidate list: live grandparent -> nearest alive
+            // same-ns subreaper -> leaf namespace init -> root init.
+            let mut cands = [0usize; 4];
+            let mut cand_count = 0usize;
+            if live_ppid != 0 {
+                cands[cand_count] = live_ppid;
+                cand_count += 1;
             }
-        } else {
-            None
-        };
-        let final_ppid = match target_parent_pid {
-            Some(p) => p,
-            None => {
-                if let Some(init_arc) = get_process(1) {
-                    let _ = init_arc.lock().children.try_push(child_pid);
+            let mut cur_anc = live_ppid;
+            for _ in 0..64 {
+                if cur_anc == 0 || cur_anc == child_pid || cur_anc == parent_pid {
+                    break;
                 }
-                1
+                if Some(cur_anc) == leaf_init_pid {
+                    break;
+                }
+                let Some(anc_arc) = table.get(cur_anc).and_then(|s| s.as_ref()) else {
+                    break;
+                };
+                let (is_sr, next_ppid, same_ns, alive) = {
+                    let anc = anc_arc.lock();
+                    (
+                        anc.is_child_subreaper,
+                        anc.ppid,
+                        anc.pid_ns_chain.last().map(|m| m.ns.id()) == leaf_ns_id,
+                        !matches!(
+                            anc.state,
+                            crate::process::ProcessState::Zombie
+                                | crate::process::ProcessState::Terminated
+                        ),
+                    )
+                };
+                if !same_ns {
+                    break;
+                }
+                if is_sr && alive && cur_anc != live_ppid {
+                    cands[cand_count] = cur_anc;
+                    cand_count += 1;
+                    break;
+                }
+                if next_ppid == cur_anc {
+                    break;
+                }
+                cur_anc = next_ppid;
+            }
+            if let Some(init_pid) = leaf_init_pid {
+                if !cands[..cand_count].contains(&init_pid) {
+                    cands[cand_count] = init_pid;
+                    cand_count += 1;
+                }
+            }
+            let root_init = crate::pid_namespace::ROOT_PID_NAMESPACE
+                .init_global_pid()
+                .unwrap_or(1);
+            if !cands[..cand_count].contains(&root_init) {
+                cands[cand_count] = root_init;
+                cand_count += 1;
+            }
+
+            let mut chosen: Option<ProcessId> = None;
+            let mut oom = false;
+            for &cand in &cands[..cand_count] {
+                if cand == 0 || cand == child_pid || cand == parent_pid {
+                    continue;
+                }
+                let Some(cand_arc) = table.get(cand).and_then(|s| s.as_ref()) else {
+                    continue;
+                };
+                let mut target = cand_arc.lock();
+                if matches!(
+                    target.state,
+                    crate::process::ProcessState::Zombie | crate::process::ProcessState::Terminated
+                ) {
+                    continue;
+                }
+                if target.children.try_push(child_pid).is_err() {
+                    oom = true;
+                    break;
+                }
+                chosen = Some(cand);
+                break;
+            }
+            if oom {
+                Err(ForkError::MemoryAllocationFailed)
+            } else if let Some(final_ppid) = chosen {
+                parent_process.lock().children.retain(|&p| p != child_pid);
+                child_process.lock().ppid = final_ppid;
+                Ok(())
+            } else {
+                Err(ForkError::InvalidCloneParent)
             }
         };
-        parent_process.lock().children.retain(|&p| p != child_pid);
-        child_process.lock().ppid = final_ppid;
+        if let Err(err) = reparent_res {
+            parent_process.lock().children.retain(|&p| p != child_pid);
+            crate::cgroup::detach_task_by_id(parent_cgroup_id, child_pid as u64);
+            drop(scheduler_permit);
+            cleanup_partial_child(child_pid);
+            return Err(err);
+        }
     }
 
     scheduler_permit.commit();
@@ -1495,6 +1608,12 @@ fn fork_prepare_child_state(
             None
         };
 
+    // Re-check `CLONE_NEWUSER` chroot restriction under `parent` lock to close
+    // any concurrent `CLONE_FS` sibling `chroot()` TOCTOU window.
+    if clone_config.new_user_ns.is_some() && parent.fs.is_chrooted() {
+        return Err(ForkError::SecurityDenied);
+    }
+
     // Build the child's independent MmState from the
     // parent's shared mm. This replaces the old per-field copies of
     // brk_start, brk, elf_charged_bytes, mmap_regions, and next_mmap_addr.
@@ -1780,7 +1899,11 @@ fn fork_prepare_child_state(
             mlockall_flags: 0,
             membarrier_state: parent_mm.membarrier_state,
             dumpable: parent_mm.dumpable,
-            user_ns: Arc::clone(&parent_mm.user_ns),
+            user_ns: clone_config
+                .new_user_ns
+                .as_ref()
+                .map(Arc::clone)
+                .unwrap_or_else(|| Arc::clone(&parent_mm.user_ns)),
             elf_charged_bytes: parent_mm.elf_charged_bytes,
             // Inherit the page-table-frame kmem charge. The child
             // builds its OWN page tables (so the value, like elf, is a copy of
@@ -3605,7 +3728,12 @@ pub fn handle_elf_demand_page_fault(
     let process = get_process(pid).ok_or(ElfDemandFaultError::Fatal)?;
 
     // Step 1: Validate segment metadata and fast-check if already mapped.
-    let (backing, seg_vaddr, file_offset, filesz, prot_write, prot_exec, cgroup_id) = {
+    #[derive(Clone, Copy)]
+    enum DemandSource {
+        Elf,
+        SharedFile { vma_base: usize },
+    }
+    let (demand_source, backing, seg_vaddr, file_offset, filesz, prot_write, prot_exec, cgroup_id) = {
         let proc = process.lock();
         if proc.state == crate::process::ProcessState::Terminated || proc.memory_space == 0 {
             return Err(ElfDemandFaultError::Fatal);
@@ -3616,57 +3744,59 @@ pub fn handle_elf_demand_page_fault(
         if mm.mm_exec_gen != expected_exec_gen || mm.fork_in_progress {
             return Err(ElfDemandFaultError::Retry);
         }
-        let (backing, seg_vaddr, file_offset, filesz, prot_write, prot_exec) = if let Some(seg) =
-            mm.elf_demand_segments.as_deref().and_then(|segs| {
+        let (demand_source, backing, seg_vaddr, file_offset, filesz, prot_write, prot_exec) =
+            if let Some(seg) = mm.elf_demand_segments.as_deref().and_then(|segs| {
                 segs.iter()
                     .find(|s| page_base >= s.page_base && page_base < s.page_end)
             }) {
-            if (is_write && !seg.prot_write) || (is_exec && !seg.prot_exec) {
+                if (is_write && !seg.prot_write) || (is_exec && !seg.prot_exec) {
+                    return Err(ElfDemandFaultError::Fatal);
+                }
+                (
+                    DemandSource::Elf,
+                    Arc::clone(&seg.backing),
+                    seg.seg_vaddr,
+                    seg.file_offset,
+                    seg.filesz,
+                    seg.prot_write,
+                    seg.prot_exec,
+                )
+            } else if let Some((&vma_base, fr)) = mm.file_regions.range(..=page_base).next_back() {
+                let vma_end = vma_base.saturating_add(fr.len);
+                if page_base >= vma_end
+                    || !fr.shared
+                    || fr.shared_pages.is_some()
+                    || fr.backing.mmio_phys_range().is_some()
+                {
+                    return Err(ElfDemandFaultError::Fatal);
+                }
+                let entry = mm
+                    .mmap_regions
+                    .range(..=page_base)
+                    .next_back()
+                    .and_then(|(&mb, &e)| (page_base < mb.saturating_add(e.len())).then_some(e))
+                    .ok_or(ElfDemandFaultError::Fatal)?;
+                if entry.is_prot_none()
+                    || entry.has_transient()
+                    || is_write
+                    || (is_exec && !entry.prot_exec())
+                {
+                    return Err(ElfDemandFaultError::Fatal);
+                }
+                let file_len = usize::try_from(fr.mapped_eof.saturating_sub(fr.file_offset))
+                    .unwrap_or(usize::MAX);
+                (
+                    DemandSource::SharedFile { vma_base },
+                    Arc::clone(&fr.backing),
+                    vma_base,
+                    fr.file_offset,
+                    file_len.min(fr.len),
+                    false,
+                    entry.prot_exec(),
+                )
+            } else {
                 return Err(ElfDemandFaultError::Fatal);
-            }
-            (
-                Arc::clone(&seg.backing),
-                seg.seg_vaddr,
-                seg.file_offset,
-                seg.filesz,
-                seg.prot_write,
-                seg.prot_exec,
-            )
-        } else if let Some((&vma_base, fr)) = mm.file_regions.range(..=page_base).next_back() {
-            let vma_end = vma_base.saturating_add(fr.len);
-            if page_base >= vma_end
-                || !fr.shared
-                || fr.shared_pages.is_some()
-                || fr.backing.mmio_phys_range().is_some()
-            {
-                return Err(ElfDemandFaultError::Fatal);
-            }
-            let entry = mm
-                .mmap_regions
-                .range(..=page_base)
-                .next_back()
-                .and_then(|(&mb, &e)| (page_base < mb.saturating_add(e.len())).then_some(e))
-                .ok_or(ElfDemandFaultError::Fatal)?;
-            if entry.is_prot_none()
-                || entry.has_transient()
-                || is_write
-                || (is_exec && !entry.prot_exec())
-            {
-                return Err(ElfDemandFaultError::Fatal);
-            }
-            let file_len =
-                usize::try_from(fr.mapped_eof.saturating_sub(fr.file_offset)).unwrap_or(usize::MAX);
-            (
-                Arc::clone(&fr.backing),
-                vma_base,
-                fr.file_offset,
-                file_len.min(fr.len),
-                false,
-                entry.prot_exec(),
-            )
-        } else {
-            return Err(ElfDemandFaultError::Fatal);
-        };
+            };
         let already_mapped = unsafe {
             mm::page_table::with_user_root_manager_sync(root_phys, user_root_phys, |mgr| {
                 (mgr.translate_with_flags(virt).is_some(), false)
@@ -3676,6 +3806,7 @@ pub fn handle_elf_demand_page_fault(
             return Ok(false);
         }
         (
+            demand_source,
             backing,
             seg_vaddr,
             file_offset,
@@ -3760,7 +3891,47 @@ pub fn handle_elf_demand_page_fault(
             let is_current_as = active_cr3 == proc.memory_space
                 || (proc.user_memory_space != 0 && active_cr3 == proc.user_memory_space);
             let mut mm = proc.mm.lock();
-            if mm.mm_exec_gen != expected_exec_gen || mm.fork_in_progress {
+            // Re-validate the exact demand-page VMA / ELF segment under `mm` lock
+            // to prevent SMP TOCTOU ghost-PTE installation across concurrent
+            // `munmap` / `mprotect` / `MAP_FIXED` / `mremap` mutations.
+            let still_valid = if mm.mm_exec_gen != expected_exec_gen || mm.fork_in_progress {
+                false
+            } else {
+                match demand_source {
+                    DemandSource::Elf => mm.elf_demand_segments.as_deref().is_some_and(|segs| {
+                        segs.iter().any(|s| {
+                            page_base >= s.page_base
+                                && page_base < s.page_end
+                                && Arc::ptr_eq(&s.backing, &backing)
+                                && s.seg_vaddr == seg_vaddr
+                                && s.file_offset == file_offset
+                                && s.filesz == filesz
+                                && s.prot_write == prot_write
+                                && s.prot_exec == prot_exec
+                        })
+                    }),
+                    DemandSource::SharedFile { vma_base } => {
+                        let fr_ok = mm.file_regions.get(&vma_base).is_some_and(|fr| {
+                            page_base < vma_base.saturating_add(fr.len)
+                                && fr.shared
+                                && fr.shared_pages.is_none()
+                                && fr.backing.mmio_phys_range().is_none()
+                                && Arc::ptr_eq(&fr.backing, &backing)
+                                && fr.file_offset == file_offset
+                        });
+                        let vma_ok = mm.mmap_regions.range(..=page_base).next_back().is_some_and(
+                            |(&mb, &e)| {
+                                page_base < mb.saturating_add(e.len())
+                                    && !e.is_prot_none()
+                                    && !e.has_transient()
+                                    && e.prot_exec() == prot_exec
+                            },
+                        );
+                        fr_ok && vma_ok
+                    }
+                }
+            };
+            if !still_valid {
                 InstallOutcome::Retry
             } else {
                 let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
@@ -3845,7 +4016,7 @@ pub fn try_fault_in_elf_demand_range_for_pid(
     len: usize,
     is_write: bool,
 ) -> usize {
-    if !crate::elf_loader::has_active_demand_elf() || pid == 0 || len == 0 {
+    if pid == 0 || len == 0 {
         return 0;
     }
     let Some(end) = base.checked_add(len) else {
@@ -3870,21 +4041,46 @@ pub fn try_fault_in_elf_demand_range_for_pid(
         let root_phys = proc.memory_space as u64;
         let user_root_phys = proc.user_memory_space as u64;
         let mm = proc.mm.lock();
-        let Some(segs) = mm.elf_demand_segments.as_deref() else {
+        let segs = mm.elf_demand_segments.as_deref();
+        if segs.is_none() && (is_write || mm.file_regions.is_empty()) {
             return 0;
-        };
+        }
         exec_gen = mm.mm_exec_gen;
         unsafe {
             mm::page_table::with_user_root_manager_sync(root_phys, user_root_phys, |mgr| {
                 let mut va = page_start;
                 while va < page_end && batch_len < batch.len() {
-                    if let Some(seg) = segs.iter().find(|s| va >= s.page_base && va < s.page_end) {
-                        if (!is_write || seg.prot_write)
-                            && mgr.translate_with_flags(VirtAddr::new(va as u64)).is_none()
-                        {
-                            batch[batch_len] = va;
-                            batch_len += 1;
-                        }
+                    let elf_eligible = segs.is_some_and(|s| {
+                        s.iter()
+                            .find(|seg| va >= seg.page_base && va < seg.page_end)
+                            .is_some_and(|seg| !is_write || seg.prot_write)
+                    });
+                    let shared_file_eligible = !elf_eligible
+                        && !is_write
+                        && mm
+                            .file_regions
+                            .range(..=va)
+                            .next_back()
+                            .is_some_and(|(&vb, fr)| {
+                                va < vb.saturating_add(fr.len)
+                                    && fr.shared
+                                    && fr.shared_pages.is_none()
+                                    && fr.backing.mmio_phys_range().is_none()
+                            })
+                        && mm
+                            .mmap_regions
+                            .range(..=va)
+                            .next_back()
+                            .is_some_and(|(&mb, &e)| {
+                                va < mb.saturating_add(e.len())
+                                    && !e.is_prot_none()
+                                    && !e.has_transient()
+                            });
+                    if (elf_eligible || shared_file_eligible)
+                        && mgr.translate_with_flags(VirtAddr::new(va as u64)).is_none()
+                    {
+                        batch[batch_len] = va;
+                        batch_len += 1;
                     }
                     va += 4096;
                 }

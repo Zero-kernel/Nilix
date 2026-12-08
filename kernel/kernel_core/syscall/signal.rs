@@ -4239,7 +4239,31 @@ pub fn deliver_forced_page_fault_on_exception_return(
     } else if (raw_error_code & 1) != 0 {
         (crate::signal::Signal::SIGSEGV, crate::signal::SEGV_ACCERR)
     } else {
-        (crate::signal::Signal::SIGSEGV, crate::signal::SEGV_MAPERR)
+        // Non-present PTE fault (`P == 0`) inside an existing VMA (notably
+        // `PROT_NONE` guard/safepoint pages or read-only lazy VMAs) reports
+        // `SEGV_ACCERR`, matching Linux `arch/x86/mm/fault.c`.
+        let fa = fault_addr as usize;
+        let in_vma = crate::process::with_process_ref(pid as usize, |proc_arc| {
+            let proc = proc_arc.lock();
+            let mm = proc.mm.lock();
+            let in_mmap = mm
+                .mmap_regions
+                .range(..=fa)
+                .next_back()
+                .is_some_and(|(&base, &entry)| fa < base.saturating_add(entry.len()));
+            let in_elf = mm
+                .elf_segments
+                .as_deref()
+                .is_some_and(|segs| segs.iter().any(|&(s, e)| fa >= s && fa < e));
+            in_mmap || in_elf
+        })
+        .unwrap_or(false);
+        let code = if in_vma {
+            crate::signal::SEGV_ACCERR
+        } else {
+            crate::signal::SEGV_MAPERR
+        };
+        (crate::signal::Signal::SIGSEGV, code)
     };
     let siginfo = crate::signal::SigInfo::for_fault(sig, si_code, fault_addr);
     deliver_exception_signal_on_return_inner(

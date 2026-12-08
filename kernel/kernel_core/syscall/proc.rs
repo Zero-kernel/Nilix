@@ -908,12 +908,6 @@ pub(super) fn sys_clone(
         if (flags & NON_VM_INCOMPATIBLE) != 0 {
             return Err(SyscallError::EINVAL);
         }
-        if flags & CLONE_PARENT_SETTID != 0 {
-            if parent_tid.is_null() {
-                return Err(SyscallError::EFAULT);
-            }
-            validate_user_ptr(parent_tid as *const u8, core::mem::size_of::<i32>())?;
-        }
         let needs_ns_or_stack = (flags & CLONE_NEW_ALL) != 0
             || (flags & CLONE_PARENT) != 0
             || !stack.is_null()
@@ -1134,6 +1128,11 @@ pub(super) fn sys_clone(
             },
             stack_top: stack as u64,
             clone_parent: (flags & CLONE_PARENT) != 0,
+            parent_set_tid: if flags & CLONE_PARENT_SETTID != 0 {
+                parent_tid as u64
+            } else {
+                0
+            },
             new_pid_ns: new_pid_ns.clone(),
             new_mount_ns: new_mount_ns.clone(),
             new_mount_fs_state,
@@ -1150,10 +1149,6 @@ pub(super) fn sys_clone(
                     guard.commit();
                 }
                 drop(new_mount_fs_permit);
-                if flags & CLONE_PARENT_SETTID != 0 {
-                    let tid_i32 = parent_view_pid as i32;
-                    let _ = copy_to_user(parent_tid as *mut u8, &tid_i32.to_ne_bytes());
-                }
                 return Ok(parent_view_pid);
             }
             Err(e) => {

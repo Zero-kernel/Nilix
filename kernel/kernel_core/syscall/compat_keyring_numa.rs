@@ -2702,6 +2702,33 @@ pub(super) fn sys_keyctl(
             let id = arg2 as i32;
             let new_uid = arg3 as i32;
             let new_gid = arg4 as i32;
+            if new_uid < -1 || new_gid < -1 {
+                return Err(SyscallError::EINVAL);
+            }
+            // Validate UID/GID mappings in caller's user namespace and snapshot
+            // caller capabilities/groups BEFORE locking KEYRING_STORE.
+            let (ns_sys_admin, in_target_group) = crate::process::with_process_ref(
+                caller.pid,
+                |process| -> Result<(bool, bool), SyscallError> {
+                    let p = process.lock();
+                    if new_uid != -1 && p.user_ns.map_uid_from_ns(new_uid as u32).is_none() {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    if new_gid != -1 && p.user_ns.map_gid_from_ns(new_gid as u32).is_none() {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    let c_arc = p.shared_credentials();
+                    let c = c_arc.try_read().ok_or(SyscallError::EAGAIN)?;
+                    let ns_admin = c.has_cap(CAP_SYS_ADMIN);
+                    let in_grp = new_gid == -1
+                        || (new_gid as u32) == c.egid
+                        || c.supplementary_groups
+                            .as_slice()
+                            .contains(&(new_gid as u32));
+                    Ok((ns_admin, in_grp))
+                },
+            )
+            .ok_or(SyscallError::ESRCH)??;
             let mut store = KEYRING_STORE.lock();
             let (serial, _) = resolve_ring_serial(&mut store, &mut caller, id, false)?;
             let key = store.find_key_mut(serial).ok_or(SyscallError::ENOKEY)?;
@@ -2709,6 +2736,20 @@ pub(super) fn sys_keyctl(
                 return Err(SyscallError::EKEYREVOKED);
             }
             check_key_owner(key, caller)?;
+            // Match Linux `security/keys/keyctl.c::keyctl_chown_key`:
+            // - Changing owner_uid to a different UID requires CAP_SYS_ADMIN.
+            // - Changing owner_gid to a different GID requires CAP_SYS_ADMIN or
+            //   membership in the target group.
+            if new_uid != -1 && (new_uid as u32) != key.owner_uid && !ns_sys_admin {
+                return Err(SyscallError::EACCES);
+            }
+            if new_gid != -1
+                && (new_gid as u32) != key.owner_gid
+                && !ns_sys_admin
+                && !in_target_group
+            {
+                return Err(SyscallError::EACCES);
+            }
             if new_uid != -1 {
                 key.owner_uid = new_uid as u32;
             }

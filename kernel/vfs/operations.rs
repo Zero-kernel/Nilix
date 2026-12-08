@@ -8084,47 +8084,242 @@ impl Vfs {
         match lookup {
             FdLookup::Handle(h) => Ok(h),
             FdLookup::MountTree(mt_state) => {
-                let (fs, fs_state, source, flags) = {
-                    let mut st = mt_state.lock();
+                // Step 1: inspect `MountTreeState` briefly and drop the spinlock
+                // BEFORE any filesystem constructor or process lookup so we never
+                // invert `Process -> MountTreeState` (ABBA deadlock) or hold a
+                // spinlock across heavy allocations.
+                enum MtPrep {
+                    Ready {
+                        fs: Arc<dyn FileSystem>,
+                        fs_state: Arc<path::FsWriteState>,
+                        source: Option<Arc<path::MountSource>>,
+                        flags: u64,
+                        attr_override: Option<(u64, u64)>,
+                    },
+                    NeedBuild {
+                        fs_type: mm::AdmittedString,
+                        source_str: mm::AdmittedString,
+                        options: mm::AdmittedString,
+                        ms_flags: u64,
+                        attr_override: Option<(u64, u64)>,
+                        creator_pid_ns: Option<kernel_core::pid_namespace::PidNamespaceArc>,
+                    },
+                }
+
+                let prep = {
+                    let st = mt_state.lock();
                     if let Some(ref pinned) = st.pinned_tree {
                         let tree = pinned
                             .downcast_ref::<PinnedMountTree>()
                             .ok_or(FsError::NotDir)?;
                         let root_node = tree.nodes.as_slice().first().ok_or(FsError::NotDir)?;
-                        (
-                            Arc::clone(&root_node.fs),
-                            Arc::clone(&root_node.fs_state),
-                            root_node.source.clone(),
-                            root_node.flags,
-                        )
+                        MtPrep::Ready {
+                            fs: Arc::clone(&root_node.fs),
+                            fs_state: Arc::clone(&root_node.fs_state),
+                            source: root_node.source.clone(),
+                            flags: root_node.flags,
+                            attr_override: st.attr_override,
+                        }
                     } else {
-                        let fs: Arc<dyn FileSystem> = match st.fs_type.as_str() {
+                        MtPrep::NeedBuild {
+                            fs_type: mm::AdmittedString::try_from_str(
+                                HeapClass::Vfs,
+                                st.fs_type.as_str(),
+                            )
+                            .map_err(|_| FsError::NoMem)?,
+                            source_str: mm::AdmittedString::try_from_str(
+                                HeapClass::Vfs,
+                                st.source.as_str(),
+                            )
+                            .map_err(|_| FsError::NoMem)?,
+                            options: mm::AdmittedString::try_from_str(
+                                HeapClass::Vfs,
+                                st.options.as_str(),
+                            )
+                            .map_err(|_| FsError::NoMem)?,
+                            ms_flags: st.ms_flags,
+                            attr_override: st.attr_override,
+                            creator_pid_ns: st.creator_pid_ns.clone(),
+                        }
+                    }
+                };
+
+                let (fs, base_fs_state, source, base_flags, attr_override) = match prep {
+                    MtPrep::Ready {
+                        fs,
+                        fs_state,
+                        source,
+                        flags,
+                        attr_override,
+                    } => (fs, fs_state, source, flags, attr_override),
+                    MtPrep::NeedBuild {
+                        fs_type,
+                        source_str,
+                        options,
+                        mut ms_flags,
+                        attr_override,
+                        creator_pid_ns,
+                    } => {
+                        let built_fs: Arc<dyn FileSystem> = match fs_type.as_str() {
                             "proc" => {
-                                let pid_ns = kernel_core::current_pid()
-                                    .and_then(kernel_core::get_process)
-                                    .and_then(|p| {
-                                        let g = p.lock();
-                                        kernel_core::owning_namespace(&g.pid_ns_chain)
-                                    })
-                                    .unwrap_or_else(|| {
-                                        Arc::clone(&kernel_core::ROOT_PID_NAMESPACE)
-                                    });
+                                let pid_ns = creator_pid_ns.unwrap_or_else(|| {
+                                    Arc::clone(&kernel_core::ROOT_PID_NAMESPACE)
+                                });
                                 crate::procfs::ProcFs::try_new_for_pid_ns(pid_ns)?
                             }
-                            "tmpfs" => RamFs::try_new_tmpfs_with_root_attrs(0o1777, 0, 0)?,
-                            "ramfs" => RamFs::try_new()?,
+                            "tmpfs" | "ramfs" => {
+                                let is_tmpfs = fs_type.as_str() == "tmpfs";
+                                let mut root_mode: u32 = if is_tmpfs { 0o1777 } else { 0o755 };
+                                let mut root_uid: u32 = context.fsuid;
+                                let mut root_gid: u32 = context.fsgid;
+                                let mut max_bytes: usize = crate::ramfs::DEFAULT_TMPFS_MAX_BYTES;
+                                let mut max_inodes: u64 = crate::ramfs::DEFAULT_TMPFS_MAX_INODES;
+                                for tok in options.as_str().split(',').filter(|t| !t.is_empty()) {
+                                    if let Some(val) = tok.strip_prefix("mode=") {
+                                        let parsed = u32::from_str_radix(val, 8)
+                                            .map_err(|_| FsError::Invalid)?;
+                                        if parsed > 0o7777 {
+                                            return Err(FsError::Invalid);
+                                        }
+                                        root_mode = parsed;
+                                    } else if let Some(val) = tok.strip_prefix("uid=") {
+                                        let parsed =
+                                            val.parse::<u32>().map_err(|_| FsError::Invalid)?;
+                                        root_uid = if context.user_namespace().is_root() {
+                                            parsed
+                                        } else {
+                                            context
+                                                .user_namespace()
+                                                .map_uid_from_ns(parsed)
+                                                .ok_or(FsError::Invalid)?
+                                        };
+                                    } else if let Some(val) = tok.strip_prefix("gid=") {
+                                        let parsed =
+                                            val.parse::<u32>().map_err(|_| FsError::Invalid)?;
+                                        root_gid = if context.user_namespace().is_root() {
+                                            parsed
+                                        } else {
+                                            context
+                                                .user_namespace()
+                                                .map_gid_from_ns(parsed)
+                                                .ok_or(FsError::Invalid)?
+                                        };
+                                    } else if is_tmpfs && tok.starts_with("size=") {
+                                        let val = &tok["size=".len()..];
+                                        if val.is_empty() || val.starts_with('+') {
+                                            return Err(FsError::Invalid);
+                                        }
+                                        if let Some(pct_str) = val.strip_suffix('%') {
+                                            if pct_str.starts_with('+') {
+                                                return Err(FsError::Invalid);
+                                            }
+                                            let pct = pct_str
+                                                .parse::<usize>()
+                                                .map_err(|_| FsError::Invalid)?;
+                                            if pct > 100 {
+                                                return Err(FsError::Invalid);
+                                            }
+                                            let pool = crate::ramfs::DEFAULT_TMPFS_MAX_BYTES
+                                                .saturating_mul(2);
+                                            max_bytes = if pct == 0 {
+                                                pool
+                                            } else {
+                                                let raw = pool
+                                                    .checked_mul(pct)
+                                                    .map(|v| v / 100)
+                                                    .ok_or(FsError::Invalid)?;
+                                                raw.div_ceil(4096).saturating_mul(4096)
+                                            };
+                                        } else {
+                                            let (num_str, mult): (&str, usize) = match val
+                                                .as_bytes()
+                                                .last()
+                                            {
+                                                Some(b'k' | b'K') => (&val[..val.len() - 1], 1024),
+                                                Some(b'm' | b'M') => {
+                                                    (&val[..val.len() - 1], 1024 * 1024)
+                                                }
+                                                Some(b'g' | b'G') => {
+                                                    (&val[..val.len() - 1], 1024 * 1024 * 1024)
+                                                }
+                                                _ => (val, 1),
+                                            };
+                                            if num_str.is_empty() || num_str.starts_with('+') {
+                                                return Err(FsError::Invalid);
+                                            }
+                                            let raw = num_str
+                                                .parse::<usize>()
+                                                .map_err(|_| FsError::Invalid)?;
+                                            max_bytes = if raw == 0 {
+                                                0
+                                            } else {
+                                                let bytes = raw
+                                                    .checked_mul(mult)
+                                                    .ok_or(FsError::Invalid)?;
+                                                bytes
+                                                    .checked_add(4095)
+                                                    .map(|b| b & !4095)
+                                                    .ok_or(FsError::Invalid)?
+                                            };
+                                        }
+                                    } else if is_tmpfs && tok.starts_with("nr_inodes=") {
+                                        let val = &tok["nr_inodes=".len()..];
+                                        if val.is_empty() || val.starts_with('+') {
+                                            return Err(FsError::Invalid);
+                                        }
+                                        let (num_str, mult): (&str, u64) =
+                                            match val.as_bytes().last() {
+                                                Some(b'k' | b'K') => (&val[..val.len() - 1], 1024),
+                                                Some(b'm' | b'M') => {
+                                                    (&val[..val.len() - 1], 1024 * 1024)
+                                                }
+                                                Some(b'g' | b'G') => {
+                                                    (&val[..val.len() - 1], 1024 * 1024 * 1024)
+                                                }
+                                                _ => (val, 1),
+                                            };
+                                        if num_str.is_empty() || num_str.starts_with('+') {
+                                            return Err(FsError::Invalid);
+                                        }
+                                        let raw =
+                                            num_str.parse::<u64>().map_err(|_| FsError::Invalid)?;
+                                        max_inodes =
+                                            raw.checked_mul(mult).ok_or(FsError::Invalid)?;
+                                    } else if tok == "ro" {
+                                        ms_flags |= path::MOUNT_FLAG_RDONLY;
+                                    } else if tok == "nosuid" {
+                                        ms_flags |= path::MOUNT_FLAG_NOSUID;
+                                    } else if tok == "nodev" {
+                                        ms_flags |= path::MOUNT_FLAG_NODEV;
+                                    } else if tok == "noexec" {
+                                        ms_flags |= path::MOUNT_FLAG_NOEXEC;
+                                    } else if tok == "nosymfollow" {
+                                        ms_flags |= path::MOUNT_FLAG_NOSYMFOLLOW;
+                                    }
+                                }
+                                if is_tmpfs {
+                                    RamFs::try_new_tmpfs_with_options(
+                                        root_mode,
+                                        root_uid,
+                                        root_gid,
+                                        Some(max_bytes),
+                                        Some(max_inodes),
+                                    )?
+                                } else {
+                                    RamFs::try_new_with_root_attrs(root_mode, root_uid, root_gid)?
+                                }
+                            }
                             "sysfs" => crate::sysfs::SysFs::try_new()?,
                             "cgroup2" => CgroupFs::new(),
                             "devtmpfs" | "devfs" => DevFs::new(),
-                            _ => return Err(FsError::NotDir),
+                            _ => return Err(FsError::NotSupported),
                         };
-                        let fs_state = path::FsWriteState::try_new(
-                            (st.ms_flags & path::MOUNT_FLAG_RDONLY) != 0,
-                        )?;
-                        let source = if st.source.as_str().is_empty() {
+                        let built_fs_state =
+                            path::FsWriteState::try_new((ms_flags & path::MOUNT_FLAG_RDONLY) != 0)?;
+                        let built_source = if source_str.as_str().is_empty() {
                             None
                         } else {
-                            Some(path::MountSource::try_new(st.source.as_str())?)
+                            Some(path::MountSource::try_new(source_str.as_str())?)
                         };
                         let mut nodes: mm::AdmittedVec<PinnedMountNode> =
                             mm::AdmittedVec::new(HeapClass::Vfs);
@@ -8132,26 +8327,65 @@ impl Vfs {
                             .try_push(PinnedMountNode {
                                 parent_idx: None,
                                 covered_inode: None,
-                                fs: Arc::clone(&fs),
-                                fs_state: Arc::clone(&fs_state),
-                                source: source.clone(),
-                                flags: st.ms_flags,
+                                fs: Arc::clone(&built_fs),
+                                fs_state: Arc::clone(&built_fs_state),
+                                source: built_source.clone(),
+                                flags: ms_flags,
                                 propagation: path::MOUNT_PROP_PRIVATE,
                             })
                             .map_err(|_| FsError::NoMem)?;
-                        let tree =
+                        let built_tree =
                             Arc::try_new(PinnedMountTree { nodes }).map_err(|_| FsError::NoMem)?;
-                        st.pinned_tree = Some(tree as Arc<dyn core::any::Any + Send + Sync>);
-                        (fs, fs_state, source, st.ms_flags)
+
+                        // Step 2: re-lock `MountTreeState` to publish only if still `None`.
+                        let mut st = mt_state.lock();
+                        if let Some(ref existing) = st.pinned_tree {
+                            let tree = existing
+                                .downcast_ref::<PinnedMountTree>()
+                                .ok_or(FsError::NotDir)?;
+                            let root_node = tree.nodes.as_slice().first().ok_or(FsError::NotDir)?;
+                            (
+                                Arc::clone(&root_node.fs),
+                                Arc::clone(&root_node.fs_state),
+                                root_node.source.clone(),
+                                root_node.flags,
+                                st.attr_override,
+                            )
+                        } else {
+                            st.pinned_tree =
+                                Some(built_tree as Arc<dyn core::any::Any + Send + Sync>);
+                            (
+                                built_fs,
+                                built_fs_state,
+                                built_source,
+                                ms_flags,
+                                st.attr_override.or(attr_override),
+                            )
+                        }
                     }
+                };
+
+                // Apply `open_tree_attr(MOUNT_ATTR_*)` overrides so detached
+                // `openat(mnt_fd, ...)` honors `MOUNT_ATTR_RDONLY`, `NOEXEC`,
+                // `NOSUID`, `NODEV`, and `NOSYMFOLLOW`.
+                let effective_flags = match attr_override {
+                    Some((clr, set)) => (base_flags & !clr) | set,
+                    None => base_flags,
+                };
+                let effective_fs_state = if (effective_flags & path::MOUNT_FLAG_RDONLY) != 0
+                    && !base_fs_state.is_readonly()
+                {
+                    path::FsWriteState::try_new(true)?
+                } else {
+                    base_fs_state
                 };
                 let retirement = Retirement::try_new(HeapClass::Vfs)?;
                 let mount = path::Mount::try_new_with_fs_state(
                     fs,
                     None,
-                    flags,
+                    effective_flags,
                     path::MOUNT_PROP_PRIVATE,
-                    fs_state,
+                    effective_fs_state,
                     source,
                     &retirement,
                 )?;
@@ -9997,7 +10231,11 @@ impl Vfs {
         let context = OperationContext::current_for_path(name)?;
         let inode = if name.is_empty() {
             if dirfd < 0 {
-                return Err(FsError::NotFound);
+                return Err(if dirfd == -100 {
+                    FsError::NotFound
+                } else {
+                    FsError::BadFd
+                });
             }
             let fh = Self::fd_file_handle(&context, dirfd)?;
             if !fh.inode.is_symlink() {
@@ -10052,7 +10290,11 @@ impl Vfs {
         let context = OperationContext::current_for_path(name)?;
         let inode = if name.is_empty() {
             if dirfd < 0 {
-                return Err(FsError::NotFound);
+                return Err(if dirfd == -100 {
+                    FsError::NotFound
+                } else {
+                    FsError::BadFd
+                });
             }
             let fh = Self::fd_file_handle(&context, dirfd)?;
             if !fh.inode.is_symlink() {
@@ -11875,8 +12117,13 @@ impl Vfs {
         let handle = match Self::fd_file_handle(&context, fd) {
             Ok(h) => h,
             // Valid non-FileHandle kernel descriptors (pipes, sockets, console)
-            // are backed by virtual pipefs/sockfs inodes on Linux and accept fchmod.
-            Err(FsError::NotDir) => return Ok(()),
+            // are backed by virtual pipefs/sockfs inodes on Linux and accept fchmod
+            // after LSM permission checking.
+            Err(FsError::NotDir) => {
+                lsm::hook_file_chmod(&context.subject, 0, mode & 0o7777)
+                    .map_err(|_| FsError::PermDenied)?;
+                return Ok(());
+            }
             Err(err) => return Err(err),
         };
         if handle.flags().is_path() {
@@ -12039,14 +12286,48 @@ impl Vfs {
             Ok(h) => h,
             // Valid non-FileHandle kernel descriptors (pipes, sockets, console)
             // are backed by virtual pipefs/sockfs inodes on Linux and accept fchown
-            // (used by runc to chown sync pipes/sockets to container root).
+            // (used by runc to chown sync pipes/sockets to container root) subject
+            // to standard UID/GID mapping, CAP_CHOWN / same-owner, and LSM checks.
             Err(FsError::NotDir) => {
-                if uid != u32::MAX && context.user_namespace().map_uid_from_ns(uid).is_none() {
-                    return Err(FsError::Invalid);
+                let req_uid = if uid == u32::MAX {
+                    None
+                } else {
+                    Some(
+                        context
+                            .user_namespace()
+                            .map_uid_from_ns(uid)
+                            .ok_or(FsError::Invalid)?,
+                    )
+                };
+                let req_gid = if gid == u32::MAX {
+                    None
+                } else {
+                    Some(
+                        context
+                            .user_namespace()
+                            .map_gid_from_ns(gid)
+                            .ok_or(FsError::Invalid)?,
+                    )
+                };
+                if context.uid != 0 {
+                    if let Some(new_u) = req_uid {
+                        if new_u != context.uid {
+                            return Err(FsError::NotPermitted);
+                        }
+                    }
+                    if let Some(new_g) = req_gid {
+                        if new_g != context.gid && !context.groups.as_slice().contains(&new_g) {
+                            return Err(FsError::NotPermitted);
+                        }
+                    }
                 }
-                if gid != u32::MAX && context.user_namespace().map_gid_from_ns(gid).is_none() {
-                    return Err(FsError::Invalid);
-                }
+                lsm::hook_file_chown(
+                    &context.subject,
+                    0,
+                    req_uid.unwrap_or(context.uid),
+                    req_gid.unwrap_or(context.gid),
+                )
+                .map_err(|_| FsError::PermDenied)?;
                 return Ok(());
             }
             Err(err) => return Err(err),

@@ -2877,7 +2877,12 @@ impl DevFdEntryInode {
         .flatten()
         .ok_or(FsError::NotFound)?;
         if let Some(src_fh) = cloned.as_any().downcast_ref::<crate::traits::FileHandle>() {
-            if src_fh.inode.as_any().is::<DevFdEntryInode>() {
+            if src_fh.inode.as_any().is::<DevFdEntryInode>()
+                || src_fh
+                    .inode
+                    .as_any()
+                    .is::<crate::procfs::ProcPidFdSymlink>()
+            {
                 return Err(FsError::SymlinkLoop);
             }
             if src_fh.inode.as_any().is::<DevFdSpecialTargetInode>()

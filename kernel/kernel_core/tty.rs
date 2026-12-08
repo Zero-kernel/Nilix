@@ -221,8 +221,8 @@ pub fn set_termios_bytes(raw: &[u8; TERMIOS_SIZE], flush_input: bool) {
         updated.c_ispeed = guard.c_ispeed;
         updated.c_ospeed = guard.c_ospeed;
         *guard = updated;
+        RX_CONFIG.store(updated.pack_rx_config(), Ordering::Release);
     }
-    RX_CONFIG.store(parsed.pack_rx_config(), Ordering::Release);
     if flush_input {
         flush_console_input();
     }
@@ -234,8 +234,8 @@ pub fn set_termios2_bytes(raw: &[u8; TERMIOS2_SIZE], flush_input: bool) {
     {
         let mut guard = CONSOLE_TERMIOS.lock();
         *guard = parsed;
+        RX_CONFIG.store(parsed.pack_rx_config(), Ordering::Release);
     }
-    RX_CONFIG.store(parsed.pack_rx_config(), Ordering::Release);
     if flush_input {
         flush_console_input();
     }
