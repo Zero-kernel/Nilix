@@ -1969,8 +1969,7 @@ extern "C" fn general_protection_fault_handler(
     #[cfg(feature = "ci_fault_diagnostics")]
     drivers::vga_buffer::serial_print(format_args!(
         "\n[GPF-DETAIL] cpu={} error={:#018x} rip={:#018x} cs={:#06x} rflags={:#018x}\n",
-        cpu_local::try_current_cpu_id_gs_fast()
-            .unwrap_or_else(cpu_local::current_cpu_id),
+        cpu_local::try_current_cpu_id_gs_fast().unwrap_or_else(cpu_local::current_cpu_id),
         error_code,
         stack_frame.instruction_pointer.as_u64(),
         stack_frame.code_segment.0,
