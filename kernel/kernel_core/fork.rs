@@ -821,6 +821,12 @@ fn fork_prepare_child_state(
             .cloexec_fds
             .ensure_capacity_for(parent_files.cloexec_fds.len())
             .map_err(|_| ForkError::MemoryAllocationFailed)?;
+        if parent_files.cloexec_fds.has_high_words() {
+            child_files
+                .cloexec_fds
+                .ensure_high_words()
+                .map_err(|_| ForkError::MemoryAllocationFailed)?;
+        }
         for (&fd, desc) in parent_files.fd_table.iter() {
             let cloned = desc
                 .try_clone_box()

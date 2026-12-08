@@ -516,6 +516,11 @@ pub type KptiCr3UpdateCallback = fn(u64, u64);
 /// 最大文件描述符数量（每进程，提升至 4096 以支持 Go/Python/runc 等并发工作负载）
 pub const MAX_FD: i32 = 4096;
 const FD_RESERVATION_WORDS: usize = (MAX_FD as usize + 63) / 64;
+/// Linux `files_struct` / `fdtable` style inline fast-path bitmap: 128 FDs (16 bytes)
+/// stay inline in `FdState` with zero heap cost; FDs `128..MAX_FD` expand on demand.
+const FD_INLINE_WORDS: usize = 2;
+const FD_INLINE_MAX: i32 = (FD_INLINE_WORDS * 64) as i32;
+const FD_HIGH_WORDS: usize = FD_RESERVATION_WORDS - FD_INLINE_WORDS;
 
 /// Linux mutable open-file-description status bits supported by this kernel.
 pub const FILE_STATUS_APPEND: u32 = 0x400;
@@ -3859,18 +3864,21 @@ impl TaskKcovState {
     }
 }
 
-/// Zero-heap inline fixed bitmap tracking `FD_CLOEXEC` across `0..MAX_FD`.
+/// Inline fast-path + demand-expanded bitmap tracking `FD_CLOEXEC` across `0..MAX_FD`
+/// (mirrors Linux `struct files_struct` / `struct fdtable` expansion).
 ///
-/// Replaces `AdmittedSet<i32>` inside `FdState` so `dup3(O_CLOEXEC)` / `open(O_CLOEXEC)` /
-/// `pipe2(O_CLOEXEC)` + `close()` perform zero heap allocations and zero admission churn.
-#[derive(Debug, Clone, Copy)]
+/// FDs `0..128` live in `low` (16 bytes inline, zero heap allocations); FDs `128..MAX_FD`
+/// lazily allocate `FD_HIGH_WORDS` words under `HeapClass::CoreProcess` when needed.
+#[derive(Debug)]
 pub struct CloexecSet {
-    words: [u64; FD_RESERVATION_WORDS],
+    low: [u64; FD_INLINE_WORDS],
+    high: AdmittedVec<u64>,
     len: u16,
 }
 
 pub struct CloexecIter<'a> {
-    words: &'a [u64; FD_RESERVATION_WORDS],
+    low: &'a [u64; FD_INLINE_WORDS],
+    high: &'a [u64],
     word_idx: usize,
     cur: u64,
 }
@@ -3880,11 +3888,16 @@ impl Iterator for CloexecIter<'_> {
 
     #[inline]
     fn next(&mut self) -> Option<i32> {
+        let total_words = FD_INLINE_WORDS + self.high.len();
         while self.cur == 0 {
-            if self.word_idx >= FD_RESERVATION_WORDS {
+            if self.word_idx >= total_words {
                 return None;
             }
-            self.cur = self.words[self.word_idx];
+            self.cur = if self.word_idx < FD_INLINE_WORDS {
+                self.low[self.word_idx]
+            } else {
+                self.high[self.word_idx - FD_INLINE_WORDS]
+            };
             self.word_idx += 1;
         }
         let bit = self.cur.trailing_zeros() as usize;
@@ -3897,7 +3910,8 @@ impl CloexecSet {
     #[inline]
     pub const fn new() -> Self {
         Self {
-            words: [0; FD_RESERVATION_WORDS],
+            low: [0; FD_INLINE_WORDS],
+            high: AdmittedVec::new(HeapClass::CoreProcess),
             len: 0,
         }
     }
@@ -3913,20 +3927,57 @@ impl CloexecSet {
     }
 
     #[inline]
+    pub fn has_high_words(&self) -> bool {
+        !self.high.is_empty()
+    }
+
+    #[inline]
+    pub fn ensure_high_words(&mut self) -> Result<(), mm::AdmittedAllocError> {
+        if !self.high.is_empty() {
+            return Ok(());
+        }
+        self.high.try_reserve_exact(FD_HIGH_WORDS)?;
+        for _ in 0..FD_HIGH_WORDS {
+            let _ = self.high.push_reserved(0);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn ensure_capacity_for_fd(&mut self, fd: i32) -> Result<(), mm::AdmittedAllocError> {
+        if fd >= FD_INLINE_MAX && fd < MAX_FD {
+            self.ensure_high_words()?;
+        }
+        Ok(())
+    }
+
+    #[inline]
     pub fn contains(&self, fd: &i32) -> bool {
         let fd = *fd;
         if fd < 0 || fd >= MAX_FD {
             return false;
         }
         let idx = fd as usize;
-        (self.words[idx >> 6] & (1u64 << (idx & 63))) != 0
+        let word_idx = idx >> 6;
+        let mask = 1u64 << (idx & 63);
+        if word_idx < FD_INLINE_WORDS {
+            (self.low[word_idx] & mask) != 0
+        } else {
+            self.high
+                .as_slice()
+                .get(word_idx - FD_INLINE_WORDS)
+                .is_some_and(|w| (*w & mask) != 0)
+        }
     }
 
     #[inline]
     pub fn ensure_capacity_for(
         &mut self,
-        _additional: usize,
+        additional: usize,
     ) -> Result<(), mm::AdmittedAllocError> {
+        if (self.len as usize).saturating_add(additional) > FD_INLINE_MAX as usize {
+            self.ensure_high_words()?;
+        }
         Ok(())
     }
 
@@ -3936,8 +3987,16 @@ impl CloexecSet {
             return Err(());
         }
         let idx = fd as usize;
+        let word_idx = idx >> 6;
         let mask = 1u64 << (idx & 63);
-        let word = &mut self.words[idx >> 6];
+        let word = if word_idx < FD_INLINE_WORDS {
+            &mut self.low[word_idx]
+        } else {
+            self.high
+                .as_mut_slice()
+                .get_mut(word_idx - FD_INLINE_WORDS)
+                .ok_or(())?
+        };
         if (*word & mask) != 0 {
             return Ok(false);
         }
@@ -3953,8 +4012,15 @@ impl CloexecSet {
             return false;
         }
         let idx = fd as usize;
+        let word_idx = idx >> 6;
         let mask = 1u64 << (idx & 63);
-        let word = &mut self.words[idx >> 6];
+        let Some(word) = (if word_idx < FD_INLINE_WORDS {
+            Some(&mut self.low[word_idx])
+        } else {
+            self.high.as_mut_slice().get_mut(word_idx - FD_INLINE_WORDS)
+        }) else {
+            return false;
+        };
         if (*word & mask) == 0 {
             return false;
         }
@@ -3969,20 +4035,28 @@ impl CloexecSet {
     }
 
     #[inline]
-    pub fn reclaim_empty_capacity(&mut self) {}
+    pub fn reclaim_empty_capacity(&mut self) {
+        if self.len == 0 && !self.high.is_empty() {
+            self.high = AdmittedVec::new(HeapClass::CoreProcess);
+        }
+    }
 
     #[inline]
     pub fn clear(&mut self) {
         if self.len != 0 {
-            self.words.fill(0);
+            self.low.fill(0);
+            self.high = AdmittedVec::new(HeapClass::CoreProcess);
             self.len = 0;
+        } else if !self.high.is_empty() {
+            self.high = AdmittedVec::new(HeapClass::CoreProcess);
         }
     }
 
     #[inline]
     pub fn iter(&self) -> CloexecIter<'_> {
         CloexecIter {
-            words: &self.words,
+            low: &self.low,
+            high: self.high.as_slice(),
             word_idx: 0,
             cur: 0,
         }
@@ -4006,15 +4080,15 @@ pub struct FdState {
     /// exec 时会关闭这些 fd，防止敏感句柄泄漏到新程序
     pub cloexec_fds: CloexecSet,
 
-    /// FD numbers admitted for an in-progress open transaction but not
-    /// yet published in `fd_table`. Fixed bitmap: reservation cannot allocate,
-    /// competing allocators skip the slot, and guessed use still observes EBADF.
-    pub(crate) fd_reservations: [u64; FD_RESERVATION_WORDS],
+    /// FD numbers admitted for an in-progress open transaction (`0..128` inline fast path).
+    pub(crate) fd_reservations: [u64; FD_INLINE_WORDS],
 
-    /// Subset of `fd_reservations` whose eventual publication must atomically
-    /// install FD_CLOEXEC. Keeping this in fixed storage lets reservation also
-    /// pre-grow the admitted set before a mutating VFS operation begins.
-    pub(crate) fd_cloexec_reservations: [u64; FD_RESERVATION_WORDS],
+    /// Subset of `fd_reservations` with `FD_CLOEXEC` (`0..128` inline fast path).
+    pub(crate) fd_cloexec_reservations: [u64; FD_INLINE_WORDS],
+
+    /// On-demand expanded reservation words for FDs `128..MAX_FD` (`[0..FD_HIGH_WORDS]` =
+    /// reservations, `[FD_HIGH_WORDS..2*FD_HIGH_WORDS]` = cloexec reservations).
+    pub(crate) fd_high_reservations: AdmittedVec<u64>,
 
     /// `files.max` charges currently held by `fd_reservations`. Kept separate
     /// from the installed-FD count so both invariants remain auditable at exit.
@@ -4051,8 +4125,9 @@ impl FdState {
         Self {
             fd_table: AdmittedMap::new(HeapClass::CoreProcess),
             cloexec_fds: CloexecSet::new(),
-            fd_reservations: [0; FD_RESERVATION_WORDS],
-            fd_cloexec_reservations: [0; FD_RESERVATION_WORDS],
+            fd_reservations: [0; FD_INLINE_WORDS],
+            fd_cloexec_reservations: [0; FD_INLINE_WORDS],
+            fd_high_reservations: AdmittedVec::new(HeapClass::CoreProcess),
             fd_reservations_charged_count: 0,
             fds_charged_count: 0, // No fds charged at construction
             charge_cgroup: 0,
@@ -4124,6 +4199,7 @@ impl FilesTable {
             state.cloexec_fds.clear();
             state.fd_reservations.fill(0);
             state.fd_cloexec_reservations.fill(0);
+            state.fd_high_reservations = AdmittedVec::new(HeapClass::CoreProcess);
             state.fd_reservations_charged_count = 0;
             state.fds_charged_count = 0;
             state.charge_cgroup = 0;
@@ -4181,14 +4257,36 @@ impl FdState {
     /// Both failure arms are charge-neutral: the no-slot arm never charged,
     /// and the charge arm's `try_charge_fds` already failed.
     #[inline]
+    fn ensure_high_reservations(&mut self) -> Result<(), ()> {
+        let needed = 2 * FD_HIGH_WORDS;
+        if self.fd_high_reservations.len() >= needed {
+            return Ok(());
+        }
+        self.fd_high_reservations
+            .try_reserve_exact(needed)
+            .map_err(|_| ())?;
+        while self.fd_high_reservations.len() < needed {
+            self.fd_high_reservations.push_reserved(0).map_err(|_| ())?;
+        }
+        Ok(())
+    }
+
+    #[inline]
     fn fd_is_reserved(&self, fd: i32) -> bool {
         if !(0..MAX_FD).contains(&fd) {
             return false;
         }
         let fd = fd as usize;
-        self.fd_reservations
-            .get(fd / 64)
-            .is_some_and(|word| word & (1u64 << (fd % 64)) != 0)
+        let word_idx = fd / 64;
+        let mask = 1u64 << (fd % 64);
+        if word_idx < FD_INLINE_WORDS {
+            (self.fd_reservations[word_idx] & mask) != 0
+        } else {
+            self.fd_high_reservations
+                .as_slice()
+                .get(word_idx - FD_INLINE_WORDS)
+                .is_some_and(|word| (*word & mask) != 0)
+        }
     }
 
     #[inline]
@@ -4197,10 +4295,17 @@ impl FdState {
             return false;
         }
         let fd = fd as usize;
-        let Some(word) = self.fd_reservations.get_mut(fd / 64) else {
+        let word_idx = fd / 64;
+        let mask = 1u64 << (fd % 64);
+        let Some(word) = (if word_idx < FD_INLINE_WORDS {
+            Some(&mut self.fd_reservations[word_idx])
+        } else {
+            self.fd_high_reservations
+                .as_mut_slice()
+                .get_mut(word_idx - FD_INLINE_WORDS)
+        }) else {
             return false;
         };
-        let mask = 1u64 << (fd % 64);
         let was_reserved = *word & mask != 0;
         if reserved {
             *word |= mask;
@@ -4216,9 +4321,16 @@ impl FdState {
             return false;
         }
         let fd = fd as usize;
-        self.fd_cloexec_reservations
-            .get(fd / 64)
-            .is_some_and(|word| word & (1u64 << (fd % 64)) != 0)
+        let word_idx = fd / 64;
+        let mask = 1u64 << (fd % 64);
+        if word_idx < FD_INLINE_WORDS {
+            (self.fd_cloexec_reservations[word_idx] & mask) != 0
+        } else {
+            self.fd_high_reservations
+                .as_slice()
+                .get(FD_HIGH_WORDS + (word_idx - FD_INLINE_WORDS))
+                .is_some_and(|word| (*word & mask) != 0)
+        }
     }
 
     #[inline]
@@ -4227,10 +4339,17 @@ impl FdState {
             return false;
         }
         let fd = fd as usize;
-        let Some(word) = self.fd_cloexec_reservations.get_mut(fd / 64) else {
+        let word_idx = fd / 64;
+        let mask = 1u64 << (fd % 64);
+        let Some(word) = (if word_idx < FD_INLINE_WORDS {
+            Some(&mut self.fd_cloexec_reservations[word_idx])
+        } else {
+            self.fd_high_reservations
+                .as_mut_slice()
+                .get_mut(FD_HIGH_WORDS + (word_idx - FD_INLINE_WORDS))
+        }) else {
             return false;
         };
-        let mask = 1u64 << (fd % 64);
         let was_reserved = *word & mask != 0;
         if reserved {
             *word |= mask;
@@ -4247,15 +4366,23 @@ impl FdState {
 
     #[inline]
     fn pending_cloexec_reservations(&self) -> usize {
-        self.fd_cloexec_reservations
+        let low_cnt: usize = self
+            .fd_cloexec_reservations
             .iter()
             .map(|word| word.count_ones() as usize)
-            .sum()
+            .sum();
+        let high_cnt: usize = self
+            .fd_high_reservations
+            .as_slice()
+            .get(FD_HIGH_WORDS..)
+            .map(|s| s.iter().map(|w| w.count_ones() as usize).sum())
+            .unwrap_or(0);
+        low_cnt + high_cnt
     }
 
     /// Ensure live admitted backing has room for all existing reservations and
     /// one additional publication. No externally visible state is changed.
-    fn prepare_fd_reservation_storage(&mut self, cloexec: bool) -> Result<(), ()> {
+    fn prepare_fd_reservation_storage_for(&mut self, fd: i32, cloexec: bool) -> Result<(), ()> {
         let fd_additional = self
             .pending_fd_reservations()
             .ok_or(())?
@@ -4264,6 +4391,9 @@ impl FdState {
         self.fd_table
             .ensure_capacity_for(fd_additional)
             .map_err(|_| ())?;
+        if fd >= FD_INLINE_MAX {
+            self.ensure_high_reservations()?;
+        }
 
         if cloexec {
             let cloexec_additional = self
@@ -4272,6 +4402,9 @@ impl FdState {
                 .ok_or(())?;
             self.cloexec_fds
                 .ensure_capacity_for(cloexec_additional)
+                .map_err(|_| ())?;
+            self.cloexec_fds
+                .ensure_capacity_for_fd(fd)
                 .map_err(|_| ())?;
         }
         Ok(())
@@ -4339,7 +4472,7 @@ impl FdState {
         limit: i32,
     ) -> Option<i32> {
         let fd = self.next_available_fd_from(min_fd, limit)?;
-        self.prepare_fd_reservation_storage(cloexec).ok()?;
+        self.prepare_fd_reservation_storage_for(fd, cloexec).ok()?;
         crate::cgroup::try_charge_fds(self.charge_cgroup, 1).ok()?;
         let Some(next_reserved_count) = self.fd_reservations_charged_count.checked_add(1) else {
             crate::cgroup::uncharge_fds(self.charge_cgroup, 1);
@@ -4473,6 +4606,9 @@ impl FdState {
             self.cloexec_fds
                 .ensure_capacity_for(additional)
                 .map_err(|_| ())?;
+            self.cloexec_fds
+                .ensure_capacity_for_fd(fd)
+                .map_err(|_| ())?;
             match self.cloexec_fds.insert_reserved(fd) {
                 Ok(true) => {}
                 Ok(false) => panic!("CLOEXEC marker appeared during locked publication"),
@@ -4592,7 +4728,9 @@ impl FdState {
                 }
                 return Err(desc);
             };
-            if self.cloexec_fds.ensure_capacity_for(additional).is_err() {
+            if self.cloexec_fds.ensure_capacity_for(additional).is_err()
+                || self.cloexec_fds.ensure_capacity_for_fd(fd).is_err()
+            {
                 if !occupied {
                     crate::cgroup::uncharge_fds(self.charge_cgroup, 1);
                 }
@@ -4851,6 +4989,10 @@ impl FdState {
             *rejected_out = Some(cloned);
             return Some(Err(SyscallError::ENOMEM));
         }
+        if cloexec && self.cloexec_fds.ensure_capacity_for_fd(newfd).is_err() {
+            *rejected_out = Some(cloned);
+            return Some(Err(SyscallError::ENOMEM));
+        }
         let Some(next_charged) = self.fds_charged_count.checked_add(1) else {
             *rejected_out = Some(cloned);
             return Some(Err(SyscallError::ENOMEM));
@@ -4998,6 +5140,10 @@ impl FdState {
             *rejected_out = Some(cloned);
             return Some(Err(SyscallError::ENOMEM));
         }
+        if cloexec && self.cloexec_fds.ensure_capacity_for_fd(newfd).is_err() {
+            *rejected_out = Some(cloned);
+            return Some(Err(SyscallError::ENOMEM));
+        }
         let Some(next_charged) = self.fds_charged_count.checked_add(1) else {
             *rejected_out = Some(cloned);
             return Some(Err(SyscallError::ENOMEM));
@@ -5086,7 +5232,9 @@ impl FdState {
             let Some(cloexec_add) = self.pending_cloexec_reservations().checked_add(1) else {
                 return Err(fd_obj);
             };
-            if self.cloexec_fds.ensure_capacity_for(cloexec_add).is_err() {
+            if self.cloexec_fds.ensure_capacity_for(cloexec_add).is_err()
+                || self.cloexec_fds.ensure_capacity_for_fd(fd).is_err()
+            {
                 return Err(fd_obj);
             }
         }
@@ -5166,6 +5314,9 @@ impl FdState {
                 .ok_or(SyscallError::ENOMEM)?;
             self.cloexec_fds
                 .ensure_capacity_for(cloexec_add)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            self.cloexec_fds
+                .ensure_capacity_for_fd(fd)
                 .map_err(|_| SyscallError::ENOMEM)?;
         }
         let next_charged = self
@@ -24613,6 +24764,7 @@ fn release_files_owner_locked_for_exit(
     files.fd_reservations_charged_count = 0;
     files.fd_reservations.fill(0);
     files.fd_cloexec_reservations.fill(0);
+    files.fd_high_reservations = AdmittedVec::new(HeapClass::CoreProcess);
     drop(files);
     if fd_count > 0 {
         kprintln!(
@@ -24672,6 +24824,7 @@ fn release_files_owner_locked(
     files.fd_reservations_charged_count = 0;
     files.fd_reservations.fill(0);
     files.fd_cloexec_reservations.fill(0);
+    files.fd_high_reservations = AdmittedVec::new(HeapClass::CoreProcess);
     drop(files);
     // Gate all resource-cleanup diagnostics behind debug_assertions
     // to prevent leaking fd count, page table root addresses, and PID in release.
@@ -26701,6 +26854,7 @@ mod process_hotpath_tests {
 
     #[test]
     fn fd_ceiling_4096_rlimit_and_reservation_bitmap() {
+        mm::publish_heap_budgets();
         assert_eq!(MAX_FD, 4096);
         assert_eq!(FD_RESERVATION_WORDS, 64);
 
@@ -26709,17 +26863,36 @@ mod process_hotpath_tests {
         assert_eq!(limits[RLIMIT_NOFILE].rlim_max, 4096);
 
         let mut fds = FdState::new();
+        // Low FDs (0..128) stay strictly inline with zero heap allocation.
+        assert!(!fds.set_fd_reserved(3, true));
+        assert!(fds.fd_is_reserved(3));
+        assert!(fds.fd_high_reservations.is_empty());
+        assert_eq!(fds.cloexec_fds.insert_reserved(3), Ok(true));
+        assert!(!fds.cloexec_fds.has_high_words());
+
+        // High FDs (128..4096) expand on demand (Linux fdtable model).
+        fds.ensure_high_reservations()
+            .expect("expand high fd reservations");
+        fds.cloexec_fds
+            .ensure_capacity_for_fd(4095)
+            .expect("expand high cloexec bitmap");
         assert!(!fds.fd_is_reserved(512));
         assert!(!fds.fd_is_reserved(4095));
         assert!(!fds.set_fd_reserved(512, true));
         assert!(fds.fd_is_reserved(512));
         assert!(!fds.set_fd_reserved(4095, true));
         assert!(fds.fd_is_reserved(4095));
+        assert_eq!(fds.cloexec_fds.insert_reserved(512), Ok(true));
+        assert_eq!(fds.cloexec_fds.insert_reserved(4095), Ok(true));
+        let listed: alloc::vec::Vec<i32> = fds.cloexec_fds.iter().collect();
+        assert_eq!(listed, alloc::vec![3, 512, 4095]);
+
         // Out-of-range fds fail closed without panicking.
         assert!(!fds.set_fd_reserved(4096, true));
         assert!(!fds.fd_is_reserved(4096));
         assert!(!fds.set_fd_reserved(-1, true));
         assert!(!fds.fd_is_reserved(-1));
+        assert!(fds.set_fd_reserved(3, false));
         assert!(fds.set_fd_reserved(512, false));
         assert!(!fds.fd_is_reserved(512));
         assert!(fds.set_fd_reserved(4095, false));
