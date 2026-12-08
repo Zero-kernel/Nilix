@@ -893,6 +893,15 @@ pub struct CgroupLimits {
     /// If exceeded, reclaim is triggered but no OOM. Maps to `memory.high`.
     pub memory_high: Option<u64>,
 
+    /// Hard memory reclaim protection floor in bytes (`memory.min`).
+    pub memory_min: Option<u64>,
+
+    /// Best-effort memory reclaim protection floor in bytes (`memory.low`).
+    pub memory_low: Option<u64>,
+
+    /// Group OOM kill policy (`memory.oom.group`: `true` kills whole cgroup on OOM).
+    pub memory_oom_group: Option<bool>,
+
     /// Maximum number of tasks (processes + threads) in the cgroup.
     ///
     /// fork/clone fails with EAGAIN when limit is reached.
@@ -926,6 +935,278 @@ pub struct CgroupLimits {
     /// lands in J.2 item 10.)
     pub vfs_dir_max: Option<u64>,
 }
+
+// ============================================================================
+// Pressure Stall Information (PSI — Linux 4.20+)
+// ============================================================================
+
+/// PSI resource family (`cpu`, `memory`, `io`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PsiResource {
+    Cpu,
+    Memory,
+    Io,
+}
+
+/// Fixed-point 1.0 (`FIXED_1 = 2048`) and 2-second decay weights matching
+/// Linux `kernel/sched/psi.c` (`EXP_10`, `EXP_60`, `EXP_300`).
+const PSI_FREQ_NS: u64 = 2_000_000_000;
+const PSI_FIXED_1: u64 = 2048;
+const PSI_EXP_10: u64 = 1677;
+const PSI_EXP_60: u64 = 1981;
+const PSI_EXP_300: u64 = 2034;
+const PSI_MAX_DECAY_PERIODS: u64 = 512;
+
+/// Linux `psi_trigger_parse` bounds (`window`: 0.5s..=10s in microseconds).
+pub const PSI_WINDOW_MIN_US: u64 = 500_000;
+pub const PSI_WINDOW_MAX_US: u64 = 10_000_000;
+
+/// Point-in-time snapshot of a PSI resource (`some` and `full` averages + totals).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PsiSnapshot {
+    pub some_avg10: (u32, u32),
+    pub some_avg60: (u32, u32),
+    pub some_avg300: (u32, u32),
+    pub some_total_us: u64,
+    pub full_avg10: (u32, u32),
+    pub full_avg60: (u32, u32),
+    pub full_avg300: (u32, u32),
+    pub full_total_us: u64,
+}
+
+#[derive(Debug)]
+struct PsiEwmaState {
+    last_update_ns: u64,
+    prev_some_ns: u64,
+    prev_full_ns: u64,
+    avg_some: [u64; 3],
+    avg_full: [u64; 3],
+}
+
+impl PsiEwmaState {
+    const fn new() -> Self {
+        Self {
+            last_update_ns: 0,
+            prev_some_ns: 0,
+            prev_full_ns: 0,
+            avg_some: [0; 3],
+            avg_full: [0; 3],
+        }
+    }
+}
+
+#[inline]
+fn psi_calc_ewma(prev: u64, exp: u64, sample: u64) -> u64 {
+    let decayed = prev.saturating_mul(exp);
+    let added = sample.saturating_mul(PSI_FIXED_1 - exp);
+    decayed.saturating_add(added) / PSI_FIXED_1
+}
+
+#[inline]
+fn psi_fixed_to_parts(val: u64) -> (u32, u32) {
+    let clamped = val.min(100 * PSI_FIXED_1);
+    let whole = (clamped / PSI_FIXED_1) as u32;
+    let frac = (((clamped % PSI_FIXED_1) * 100) / PSI_FIXED_1) as u32;
+    (whole, frac)
+}
+
+/// Lock-free stall accumulator + lazily updated 2-second EWMA for one PSI resource.
+#[derive(Debug)]
+pub struct PsiResourceState {
+    some_total_ns: AtomicU64,
+    full_total_ns: AtomicU64,
+    ewma: Mutex<PsiEwmaState>,
+}
+
+impl PsiResourceState {
+    pub const fn new() -> Self {
+        Self {
+            some_total_ns: AtomicU64::new(0),
+            full_total_ns: AtomicU64::new(0),
+            ewma: Mutex::new(PsiEwmaState::new()),
+        }
+    }
+
+    /// Record stall durations (in nanoseconds). Lock-free and IRQ-safe.
+    #[inline]
+    pub fn record_stall(&self, some_ns: u64, full_ns: u64) {
+        if some_ns != 0 {
+            self.some_total_ns.fetch_add(some_ns, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
+        }
+        if full_ns != 0 {
+            self.full_total_ns.fetch_add(full_ns, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
+        }
+    }
+
+    /// Advance the 2-second EWMA to `now_ns` and return a formatted-ready snapshot.
+    pub fn snapshot(&self, now_ns: u64) -> PsiSnapshot {
+        let some_total = self.some_total_ns.load(Ordering::Relaxed);
+        let full_total = self.full_total_ns.load(Ordering::Relaxed);
+        let mut ewma = self.ewma.lock();
+
+        if ewma.last_update_ns == 0 {
+            ewma.last_update_ns = now_ns;
+            if some_total > 0 || full_total > 0 {
+                let some_sample = (some_total.min(PSI_FREQ_NS) * 100 * PSI_FIXED_1) / PSI_FREQ_NS;
+                let full_sample = (full_total.min(PSI_FREQ_NS) * 100 * PSI_FIXED_1) / PSI_FREQ_NS;
+                let exps = [PSI_EXP_10, PSI_EXP_60, PSI_EXP_300];
+                for i in 0..3 {
+                    ewma.avg_some[i] = psi_calc_ewma(ewma.avg_some[i], exps[i], some_sample);
+                    ewma.avg_full[i] = psi_calc_ewma(ewma.avg_full[i], exps[i], full_sample);
+                }
+                ewma.prev_some_ns = some_total;
+                ewma.prev_full_ns = full_total;
+            }
+        } else if now_ns >= ewma.last_update_ns.saturating_add(PSI_FREQ_NS) {
+            let elapsed = now_ns - ewma.last_update_ns;
+            let periods = (elapsed / PSI_FREQ_NS).min(PSI_MAX_DECAY_PERIODS);
+            let delta_some = some_total.saturating_sub(ewma.prev_some_ns);
+            let delta_full = full_total.saturating_sub(ewma.prev_full_ns);
+            let some_sample = (delta_some.min(PSI_FREQ_NS) * 100 * PSI_FIXED_1) / PSI_FREQ_NS;
+            let full_sample = (delta_full.min(PSI_FREQ_NS) * 100 * PSI_FIXED_1) / PSI_FREQ_NS;
+            let exps = [PSI_EXP_10, PSI_EXP_60, PSI_EXP_300];
+
+            for i in 0..3 {
+                ewma.avg_some[i] = psi_calc_ewma(ewma.avg_some[i], exps[i], some_sample);
+                ewma.avg_full[i] = psi_calc_ewma(ewma.avg_full[i], exps[i], full_sample);
+            }
+            if periods > 1 {
+                if periods >= PSI_MAX_DECAY_PERIODS {
+                    ewma.avg_some = [0; 3];
+                    ewma.avg_full = [0; 3];
+                } else {
+                    for _ in 1..periods {
+                        for i in 0..3 {
+                            ewma.avg_some[i] = psi_calc_ewma(ewma.avg_some[i], exps[i], 0);
+                            ewma.avg_full[i] = psi_calc_ewma(ewma.avg_full[i], exps[i], 0);
+                        }
+                    }
+                }
+            }
+            ewma.last_update_ns = now_ns;
+            ewma.prev_some_ns = some_total;
+            ewma.prev_full_ns = full_total;
+        }
+
+        PsiSnapshot {
+            some_avg10: psi_fixed_to_parts(ewma.avg_some[0]),
+            some_avg60: psi_fixed_to_parts(ewma.avg_some[1]),
+            some_avg300: psi_fixed_to_parts(ewma.avg_some[2]),
+            some_total_us: some_total / 1_000,
+            full_avg10: psi_fixed_to_parts(ewma.avg_full[0]),
+            full_avg60: psi_fixed_to_parts(ewma.avg_full[1]),
+            full_avg300: psi_fixed_to_parts(ewma.avg_full[2]),
+            full_total_us: full_total / 1_000,
+        }
+    }
+}
+
+/// Per-cgroup (and global) PSI tracker across CPU, memory, and I/O resources.
+#[derive(Debug)]
+pub struct CgroupPsi {
+    pub cpu: PsiResourceState,
+    pub memory: PsiResourceState,
+    pub io: PsiResourceState,
+}
+
+impl CgroupPsi {
+    pub const fn new() -> Self {
+        Self {
+            cpu: PsiResourceState::new(),
+            memory: PsiResourceState::new(),
+            io: PsiResourceState::new(),
+        }
+    }
+
+    #[inline]
+    pub fn resource(&self, res: PsiResource) -> &PsiResourceState {
+        match res {
+            PsiResource::Cpu => &self.cpu,
+            PsiResource::Memory => &self.memory,
+            PsiResource::Io => &self.io,
+        }
+    }
+}
+
+/// System-wide PSI aggregate exposed at `/proc/pressure/{cpu,memory,io}`.
+static SYSTEM_PSI: CgroupPsi = CgroupPsi::new();
+
+/// Snapshot system-wide PSI metrics for `/proc/pressure/{cpu,memory,io}`.
+pub fn system_psi_snapshot(resource: PsiResource, now_ns: u64) -> PsiSnapshot {
+    SYSTEM_PSI.resource(resource).snapshot(now_ns)
+}
+
+/// Record a system-wide PSI stall sample (lock-free, IRQ-safe).
+#[inline]
+pub fn record_system_psi_stall(resource: PsiResource, some_ns: u64, full_ns: u64) {
+    SYSTEM_PSI.resource(resource).record_stall(some_ns, full_ns);
+}
+
+/// Validate a Linux PSI trigger specification (`"some <stall_us> <window_us>"` or
+/// `"full <stall_us> <window_us>"`). Returns `(is_full, stall_us, window_us)`.
+pub fn parse_psi_trigger(input: &str) -> Result<(bool, u64, u64), CgroupError> {
+    let trimmed = input.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\0');
+    let mut parts = trimmed.split_ascii_whitespace();
+    let kind = parts.next().ok_or(CgroupError::InvalidLimit)?;
+    let stall_s = parts.next().ok_or(CgroupError::InvalidLimit)?;
+    let window_s = parts.next().ok_or(CgroupError::InvalidLimit)?;
+    if parts.next().is_some() {
+        return Err(CgroupError::InvalidLimit);
+    }
+    let is_full = match kind {
+        "some" => false,
+        "full" => true,
+        _ => return Err(CgroupError::InvalidLimit),
+    };
+    let stall_us: u64 = stall_s.parse().map_err(|_| CgroupError::InvalidLimit)?;
+    let window_us: u64 = window_s.parse().map_err(|_| CgroupError::InvalidLimit)?;
+    if !(PSI_WINDOW_MIN_US..=PSI_WINDOW_MAX_US).contains(&window_us) {
+        return Err(CgroupError::InvalidLimit);
+    }
+    if stall_us == 0 || stall_us > window_us {
+        return Err(CgroupError::InvalidLimit);
+    }
+    Ok((is_full, stall_us, window_us))
+}
+
+/// Linux `sched_prio_to_weight[40]` table (`nice = -20..=19`) used for `cpu.weight.nice`.
+const SCHED_PRIO_TO_WEIGHT: [u32; 40] = [
+    88761, 71755, 56483, 46273, 36291, 29154, 23254, 18705, 14949, 11916, 9548, 7620, 6100, 4904,
+    3906, 3121, 2501, 1991, 1586, 1277, 1024, 820, 655, 526, 423, 335, 272, 215, 172, 137, 110, 87,
+    70, 56, 45, 36, 29, 23, 18, 15,
+];
+
+/// Convert a cgroup v2 `cpu.weight.nice` value (`-20..=19`) into `cpu.weight` (`1..=10000`),
+/// matching Linux `kernel/sched/core.c:cpu_weight_nice_write_s64`.
+pub fn cpu_weight_from_nice(nice: i32) -> Result<u32, CgroupError> {
+    if !(-20..=19).contains(&nice) {
+        return Err(CgroupError::InvalidLimit);
+    }
+    let load = u64::from(SCHED_PRIO_TO_WEIGHT[(nice + 20) as usize]);
+    let weight = ((load * 100) + 512) / 1024;
+    Ok((weight as u32).clamp(1, 10_000))
+}
+
+/// Convert a cgroup v2 `cpu.weight` (`1..=10000`) into the nearest `cpu.weight.nice`
+/// value (`-20..=19`), matching Linux `kernel/sched/core.c:cpu_weight_nice_read_s64`.
+pub fn nice_from_cpu_weight(weight: u32) -> i32 {
+    let clamped = weight.clamp(1, 10_000);
+    let mut best_nice = 0i32;
+    let mut best_dist = u32::MAX;
+    for idx in 0..40usize {
+        let nice = (idx as i32) - 20;
+        let w = cpu_weight_from_nice(nice).unwrap_or(100);
+        let dist = clamped.abs_diff(w);
+        if dist < best_dist {
+            best_dist = dist;
+            best_nice = nice;
+        }
+    }
+    best_nice
+}
+
+/// Fast-path count of currently frozen cgroups (`0` => zero overhead on scheduler hot path).
+static ANY_CGROUP_FROZEN: AtomicU32 = AtomicU32::new(0);
 
 // ============================================================================
 // Statistics
@@ -1039,6 +1320,12 @@ pub struct CgroupStats {
     /// Current bytes of kernel memory charged to this cgroup (observability;
     /// hard enforcement remains via `memory_current`).
     pub kmem_current: AtomicU64,
+    /// Peak memory usage watermark in bytes (`memory.peak`).
+    pub memory_peak: AtomicU64,
+    /// Peak attached task count watermark (`pids.peak`).
+    pub pids_peak: AtomicU64,
+    /// Per-cgroup Pressure Stall Information (`cpu.pressure`, `memory.pressure`, `io.pressure`).
+    pub psi: CgroupPsi,
 }
 
 impl CgroupStats {
@@ -1068,17 +1355,26 @@ impl CgroupStats {
             mem_pinned: AtomicU64::new(0),
             vfs_dir_current: AtomicU64::new(0),
             kmem_current: AtomicU64::new(0),
+            memory_peak: AtomicU64::new(0),
+            pids_peak: AtomicU64::new(0),
+            psi: CgroupPsi::new(),
         }
     }
 
     /// Produces a consistent point-in-time snapshot of all counters.
     pub fn snapshot(&self) -> CgroupStatsSnapshot {
+        let mem_cur = self.memory_current.load(Ordering::Relaxed);
+        let mem_peak = self.memory_peak.load(Ordering::Relaxed).max(mem_cur);
+        let pids_cur = self.pids_current.load(Ordering::Relaxed);
+        let pids_peak = self.pids_peak.load(Ordering::Relaxed).max(pids_cur);
         CgroupStatsSnapshot {
             cpu_time_ns: self.cpu_time_ns.load(Ordering::Relaxed),
-            memory_current: self.memory_current.load(Ordering::Relaxed),
+            memory_current: mem_cur,
+            memory_peak: mem_peak,
             memory_events_high: self.memory_events_high.load(Ordering::Relaxed),
             memory_events_max: self.memory_events_max.load(Ordering::Relaxed),
-            pids_current: self.pids_current.load(Ordering::Relaxed),
+            pids_current: pids_cur,
+            pids_peak,
             pids_events_max: self.pids_events_max.load(Ordering::Relaxed),
             io_read_bytes: self.io_read_bytes.load(Ordering::Relaxed),
             io_write_bytes: self.io_write_bytes.load(Ordering::Relaxed),
@@ -1095,6 +1391,26 @@ impl CgroupStats {
             cpu_nr_throttled: 0,
             cpu_throttled_ns: 0,
         }
+    }
+
+    /// Update `memory.peak` watermark atomically whenever `memory_current` rises.
+    #[inline]
+    pub fn update_memory_peak(&self, new_bytes: u64) {
+        self.memory_peak.fetch_max(new_bytes, Ordering::Relaxed);
+    }
+
+    /// Reset `memory.peak` to current `memory_current` (Linux 6.12 reset-on-write).
+    #[inline]
+    pub fn reset_memory_peak(&self) {
+        let cur = self.memory_current.load(Ordering::Acquire);
+        self.memory_peak.store(cur, Ordering::Release);
+    }
+
+    /// Reset `pids.peak` to current `pids_current` (Linux 6.12 reset-on-write).
+    #[inline]
+    pub fn reset_pids_peak(&self) {
+        let cur = self.pids_current.load(Ordering::Acquire);
+        self.pids_peak.store(cur, Ordering::Release);
     }
 
     /// Records additional CPU time consumed by this cgroup.
@@ -1121,22 +1437,28 @@ impl CgroupStats {
         self.memory_current.load(Ordering::Relaxed)
     }
 
-    /// Records a memory.high exceeded event.
+    /// Records a memory.high exceeded event (and 1 ms partial memory PSI stall).
     #[inline]
     pub fn record_memory_high(&self) {
         self.memory_events_high.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
+        self.psi.memory.record_stall(1_000_000, 0);
+        SYSTEM_PSI.memory.record_stall(1_000_000, 0);
     }
 
-    /// Records a memory.max (OOM) event.
+    /// Records a memory.max (OOM) event (and 2 ms full memory PSI stall).
     #[inline]
     pub fn record_memory_max(&self) {
         self.memory_events_max.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
+        self.psi.memory.record_stall(2_000_000, 2_000_000);
+        SYSTEM_PSI.memory.record_stall(2_000_000, 2_000_000);
     }
 
-    /// Increments the attached task count.
+    /// Increments the attached task count and updates `pids.peak`.
     #[inline]
     fn increment_pids(&self) {
-        self.pids_current.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
+        let prev = self.pids_current.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
+        self.pids_peak
+            .fetch_max(prev.saturating_add(1), Ordering::Relaxed);
     }
 
     /// Decrements the attached task count (saturating at zero).
@@ -1285,7 +1607,11 @@ fn try_increment_pids(stats: &CgroupStats, limit: Option<u64>) -> Result<(), ()>
                 Some(next)
             }
         })
-        .map(|_| ())
+        .map(|prev| {
+            stats
+                .pids_peak
+                .fetch_max(prev.saturating_add(1), Ordering::Relaxed);
+        })
         .map_err(|_| ())
 }
 
@@ -1297,9 +1623,11 @@ fn try_increment_pids(stats: &CgroupStats, limit: Option<u64>) -> Result<(), ()>
 pub struct CgroupStatsSnapshot {
     pub cpu_time_ns: u64,
     pub memory_current: u64,
+    pub memory_peak: u64,
     pub memory_events_high: u64,
     pub memory_events_max: u64,
     pub pids_current: u64,
+    pub pids_peak: u64,
     pub pids_events_max: u32,
     pub io_read_bytes: u64,
     pub io_write_bytes: u64,
@@ -1905,6 +2233,11 @@ impl IoThrottleState {
         if throttle_until != 0 {
             bucket.throttle_until_ns = throttle_until;
             stats.io_throttle_events.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
+            let stall_ns = throttle_until
+                .saturating_sub(now_ns)
+                .clamp(1_000, 100_000_000);
+            stats.psi.io.record_stall(stall_ns, stall_ns);
+            SYSTEM_PSI.io.record_stall(stall_ns, stall_ns);
             return IoThrottleStatus::Throttled(throttle_until);
         }
 
@@ -2059,6 +2392,9 @@ pub struct CgroupNode {
     ///
     /// Tracks IO bandwidth and IOPS tokens for the IO controller.
     io_throttle: IoThrottleState,
+
+    /// Cgroup v2 freezer state (`cgroup.freeze`, hierarchical to all descendants).
+    frozen: AtomicBool,
 }
 
 impl CgroupNode {
@@ -2089,6 +2425,7 @@ impl CgroupNode {
                 delegate_uid: Mutex::new(None),
                 cpu_quota: CpuQuotaState::new(), // CPU quota tracking
                 io_throttle: IoThrottleState::new(), // IO throttle state
+                frozen: AtomicBool::new(false),
             },
             allocator,
         ) {
@@ -2467,6 +2804,7 @@ impl CgroupNode {
                 delegate_uid: Mutex::new(None),
                 cpu_quota: CpuQuotaState::new(), // CPU quota tracking
                 io_throttle: IoThrottleState::new(), // IO throttle state
+                frozen: AtomicBool::new(false),
             },
             allocator,
         ) {
@@ -3086,6 +3424,15 @@ impl CgroupNode {
                 limits.memory_high = Some(v);
                 self.memory_high_atomic.store(v, Ordering::Release);
             }
+            if let Some(v) = updated.memory_min {
+                limits.memory_min = Some(v);
+            }
+            if let Some(v) = updated.memory_low {
+                limits.memory_low = Some(v);
+            }
+            if let Some(v) = updated.memory_oom_group {
+                limits.memory_oom_group = Some(v);
+            }
             if let Some(v) = updated.pids_max {
                 limits.pids_max = Some(v);
             }
@@ -3132,6 +3479,157 @@ impl CgroupNode {
         snap.cpu_nr_throttled = nr_throttled;
         snap.cpu_throttled_ns = throttled_ns;
         snap
+    }
+
+    /// Snapshot per-cgroup PSI metrics (`cpu.pressure`, `memory.pressure`, `io.pressure`).
+    pub fn psi_snapshot(&self, resource: PsiResource) -> PsiSnapshot {
+        let now_ns = crate::get_ticks().saturating_mul(1_000_000);
+        self.stats.psi.resource(resource).snapshot(now_ns)
+    }
+
+    /// Reset `memory.peak` watermark to current `memory.current`.
+    pub fn reset_memory_peak(&self) {
+        self.stats.reset_memory_peak();
+    }
+
+    /// Reset `pids.peak` watermark to current `pids.current`.
+    pub fn reset_pids_peak(&self) {
+        self.stats.reset_pids_peak();
+    }
+
+    /// Returns whether this cgroup's own `cgroup.freeze` toggle is set (`1`).
+    #[inline]
+    pub fn is_self_frozen(&self) -> bool {
+        self.frozen.load(Ordering::Acquire)
+    }
+
+    /// Returns whether this cgroup or any ancestor is frozen (effective `cgroup.events` state).
+    pub fn is_effectively_frozen(&self) -> bool {
+        if ANY_CGROUP_FROZEN.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        if self.frozen.load(Ordering::Acquire) {
+            return true;
+        }
+        let mut depth: u32 = 0;
+        let mut cursor = self.parent();
+        while let Some(node) = cursor {
+            if node.frozen.load(Ordering::Acquire) {
+                return true;
+            }
+            if depth >= MAX_CGROUP_DEPTH {
+                break;
+            }
+            depth = depth.saturating_add(1);
+            cursor = node.parent();
+        }
+        false
+    }
+
+    /// Freeze (`true`) or thaw (`false`) this non-root cgroup subtree.
+    /// Tasks in frozen subtrees are skipped by `cpu_quota_is_throttled_for_cpu`
+    /// until thawed; thawing arms per-CPU wakeup trackers and kicks the scheduler.
+    pub fn set_frozen(&self, freeze: bool) -> Result<(), CgroupError> {
+        if self.id == 0 {
+            return Err(CgroupError::InvalidLimit);
+        }
+        if self.deleted.load(Ordering::Acquire) {
+            return Err(CgroupError::NotFound);
+        }
+        let prev = self.frozen.swap(freeze, Ordering::AcqRel);
+        if prev != freeze {
+            if freeze {
+                let _ = ANY_CGROUP_FROZEN.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |v| {
+                    Some(v.saturating_add(1))
+                });
+            } else {
+                let _ = ANY_CGROUP_FROZEN.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |v| {
+                    Some(v.saturating_sub(1))
+                });
+                for cpu in 0..cpu_local::MAX_CPUS {
+                    note_throttle_expiry_on_cpu(cpu, 1);
+                }
+            }
+            let _ = crate::signal::kernel_kick_reschedule();
+        }
+        Ok(())
+    }
+
+    /// Count all live descendant cgroups under `self` (`cgroup.stat` `nr_descendants`).
+    pub fn count_descendants(&self) -> usize {
+        let mut stack: AdmittedVec<CgroupId> = AdmittedVec::new(HeapClass::Cgroup);
+        let Ok(direct) = self.children() else {
+            return 0;
+        };
+        for &cid in direct.as_slice() {
+            if stack.len() >= MAX_CGROUPS || stack.try_push(cid).is_err() {
+                break;
+            }
+        }
+        let mut count = 0usize;
+        while let Some(cid) = stack.pop() {
+            if count >= MAX_CGROUPS {
+                break;
+            }
+            count += 1;
+            if let Some(node) = lookup_cgroup(cid) {
+                if let Ok(grand) = node.children() {
+                    for &gid in grand.as_slice() {
+                        if stack.len() >= MAX_CGROUPS || stack.try_push(gid).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        count
+    }
+
+    /// Send `SIGKILL` to every task attached to this non-root cgroup and all of its
+    /// descendants (`cgroup.kill`, Linux 5.14+). Drops all cgroup locks before signaling.
+    pub fn kill_subtree(&self) -> Result<usize, CgroupError> {
+        if self.id == 0 {
+            return Err(CgroupError::InvalidLimit);
+        }
+        let mut nodes: AdmittedVec<CgroupId> = AdmittedVec::new(HeapClass::Cgroup);
+        let mut pids: AdmittedVec<TaskId> = AdmittedVec::new(HeapClass::Cgroup);
+        nodes
+            .try_push(self.id)
+            .map_err(|_| CgroupError::OutOfMemory)?;
+        let mut visited = 0usize;
+        while let Some(cid) = nodes.pop() {
+            if visited >= MAX_CGROUPS {
+                break;
+            }
+            visited += 1;
+            let Some(node) = lookup_cgroup(cid) else {
+                continue;
+            };
+            {
+                let procs = node.processes.lock();
+                for &tid in procs.iter() {
+                    if pids.try_push(tid).is_err() {
+                        return Err(CgroupError::OutOfMemory);
+                    }
+                }
+            }
+            if let Ok(children) = node.children() {
+                for &child_id in children.as_slice() {
+                    if nodes.len() < MAX_CGROUPS {
+                        let _ = nodes.try_push(child_id);
+                    }
+                }
+            }
+        }
+        let mut killed = 0usize;
+        for &tid in pids.as_slice() {
+            if let Ok(pid) = usize::try_from(tid) {
+                if crate::signal::send_signal(pid, crate::signal::Signal::SIGKILL).is_ok() {
+                    killed += 1;
+                }
+            }
+        }
+        Ok(killed)
     }
 
     /// Increments the manual reference count (R112-2: overflow-safe).
@@ -3753,6 +4251,11 @@ pub fn delete_cgroup(id: CgroupId) -> Result<(), CgroupError> {
     let retired_registry = registry.take_empty_capacity();
     drop(children);
     drop(registry);
+    if node.frozen.swap(false, Ordering::AcqRel) {
+        let _ = ANY_CGROUP_FROZEN.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |v| {
+            Some(v.saturating_sub(1))
+        });
+    }
     drop(retired_children);
     drop(retired_registry);
     drop(removed);
@@ -4386,9 +4889,12 @@ pub fn try_charge_memory(cgroup_id: CgroupId, allocation_bytes: u64) -> Result<(
             let (root_max, root_high) = root.memory_limits_atomic();
             if root_max.is_none() && root_high.is_none() {
                 // Bounded by physical memory; exact paired uncharge. lint-fetch-add: allow
-                root.stats
+                let old = root
+                    .stats
                     .memory_current
                     .fetch_add(allocation_bytes, Ordering::SeqCst);
+                root.stats
+                    .update_memory_peak(old.saturating_add(allocation_bytes));
             } else {
                 match root.stats.memory_current.fetch_update(
                     Ordering::SeqCst,
@@ -4404,8 +4910,10 @@ pub fn try_charge_memory(cgroup_id: CgroupId, allocation_bytes: u64) -> Result<(
                     },
                 ) {
                     Ok(old) => {
+                        let new = old.saturating_add(allocation_bytes);
+                        root.stats.update_memory_peak(new);
                         if let Some(high) = root_high {
-                            if old.saturating_add(allocation_bytes) > high {
+                            if new > high {
                                 root.stats.record_memory_high();
                             }
                         }
@@ -4447,7 +4955,7 @@ pub fn try_charge_memory(cgroup_id: CgroupId, allocation_bytes: u64) -> Result<(
             } else {
                 (None, None)
             };
-            let mut node_charged = false;
+            let mut node_charged_new: Option<u64> = None;
             if node_mem {
                 match node.stats.memory_current.fetch_update(
                     Ordering::SeqCst,
@@ -4463,12 +4971,13 @@ pub fn try_charge_memory(cgroup_id: CgroupId, allocation_bytes: u64) -> Result<(
                     },
                 ) {
                     Ok(old) => {
+                        let new = old.saturating_add(allocation_bytes);
                         if let Some(high) = node_high {
-                            if old.saturating_add(allocation_bytes) > high {
+                            if new > high {
                                 node.stats.record_memory_high();
                             }
                         }
-                        node_charged = true;
+                        node_charged_new = Some(new);
                     }
                     Err(_) => {
                         node.stats.record_memory_max();
@@ -4492,15 +5001,17 @@ pub fn try_charge_memory(cgroup_id: CgroupId, allocation_bytes: u64) -> Result<(
                     },
                 ) {
                     Ok(old) => {
+                        let new = old.saturating_add(allocation_bytes);
+                        root.stats.update_memory_peak(new);
                         if let Some(high) = root_high {
-                            if old.saturating_add(allocation_bytes) > high {
+                            if new > high {
                                 root.stats.record_memory_high();
                             }
                         }
                     }
                     Err(_) => {
                         root.stats.record_memory_max();
-                        if node_charged {
+                        if node_charged_new.is_some() {
                             let _ = node.stats.memory_current.fetch_update(
                                 Ordering::SeqCst,
                                 Ordering::Relaxed,
@@ -4511,6 +5022,9 @@ pub fn try_charge_memory(cgroup_id: CgroupId, allocation_bytes: u64) -> Result<(
                         return Err(CgroupError::MemoryLimitExceeded);
                     }
                 }
+            }
+            if let Some(new) = node_charged_new {
+                node.stats.update_memory_peak(new);
             }
             return Ok(());
         }
@@ -4566,6 +5080,7 @@ pub fn try_charge_memory(cgroup_id: CgroupId, allocation_bytes: u64) -> Result<(
     // Successful charges are always a prefix, so one count is a complete,
     // allocation-free rollback ledger.
     let mut charged_len = 0usize;
+    let mut charged_new_vals = [0u64; CHAIN_CAPACITY];
 
     for idx in 0..chain_len {
         let Some(cgroup) = chain[idx].as_ref() else {
@@ -4605,6 +5120,7 @@ pub fn try_charge_memory(cgroup_id: CgroupId, allocation_bytes: u64) -> Result<(
                         cgroup.stats.record_memory_high();
                     }
                 }
+                charged_new_vals[charged_len] = new;
                 charged_len += 1;
             }
             Err(_) => {
@@ -4633,6 +5149,12 @@ pub fn try_charge_memory(cgroup_id: CgroupId, allocation_bytes: u64) -> Result<(
 
                 return Err(CgroupError::MemoryLimitExceeded);
             }
+        }
+    }
+
+    for j in 0..charged_len {
+        if let Some(charged) = chain[j].as_ref() {
+            charged.stats.update_memory_peak(charged_new_vals[j]);
         }
     }
 
@@ -4743,11 +5265,13 @@ pub fn charge_memory_forced(cgroup_id: CgroupId, bytes: u64) {
         let root = &*ROOT_CGROUP;
         root.stats.pin_origin(&root.stats.mem_pinned, bytes);
         if root.controllers.contains(CgroupControllers::MEMORY) {
-            let _ = root.stats.memory_current.fetch_update(
+            if let Ok(old) = root.stats.memory_current.fetch_update(
                 Ordering::SeqCst,
                 Ordering::Relaxed,
                 |current| Some(current.saturating_add(bytes)),
-            );
+            ) {
+                root.stats.update_memory_peak(old.saturating_add(bytes));
+            }
         }
         return;
     }
@@ -4767,11 +5291,13 @@ pub fn charge_memory_forced(cgroup_id: CgroupId, bytes: u64) {
         if cgroup.controllers.contains(CgroupControllers::MEMORY) {
             // fetch_update (never fetch_add — lint-fetch-add) with a closure that
             // always returns Some never fails: an unconditional saturating add.
-            let _ = cgroup.stats.memory_current.fetch_update(
+            if let Ok(old) = cgroup.stats.memory_current.fetch_update(
                 Ordering::SeqCst,
                 Ordering::Relaxed,
                 |current| Some(current.saturating_add(bytes)),
-            );
+            ) {
+                cgroup.stats.update_memory_peak(old.saturating_add(bytes));
+            }
         }
 
         if depth >= MAX_CGROUP_DEPTH {
@@ -5841,11 +6367,13 @@ pub fn charge_cpu_quota(cgroup_id: CgroupId, delta_ns: u64, now_ns: u64) -> CpuQ
         if until != 0 {
             note_throttle_expiry(until);
             overall_throttle_until = overall_throttle_until.max(until);
+            cgroup.stats.psi.cpu.record_stall(delta_ns, delta_ns);
         }
     }
     drop(guards);
 
     if overall_throttle_until != 0 {
+        SYSTEM_PSI.cpu.record_stall(delta_ns, 0);
         CpuQuotaStatus::Throttled(overall_throttle_until)
     } else {
         CpuQuotaStatus::Allowed
@@ -5897,7 +6425,11 @@ pub fn cpu_quota_is_throttled_for_cpu(
     let mut cursor = try_lookup_cgroup(cgroup_id);
     let mut overall_until: u64 = 0;
 
+    let any_frozen = ANY_CGROUP_FROZEN.load(Ordering::Relaxed) != 0;
     while let Some(cgroup) = cursor {
+        if any_frozen && cgroup.frozen.load(Ordering::Acquire) {
+            overall_until = overall_until.max(now_ns.saturating_add(20_000_000));
+        }
         if cgroup.controllers.contains(CgroupControllers::CPU) {
             if let Some(until) = cgroup.cpu_quota.try_check_throttled(now_ns) {
                 overall_until = overall_until.max(until);
@@ -8353,8 +8885,11 @@ mod cgroup_limit_tests {
         delete_cgroup(id).expect("delete soft-pt test cgroup");
     }
 
+    static THROTTLE_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
     #[test]
     fn hierarchical_cpu_weight_quota_and_stat_replenishment() {
+        let _throttle_serial = THROTTLE_TEST_LOCK.lock();
         let parent = create_cgroup(0, CgroupControllers::CPU).expect("create parent cpu cg");
         let child =
             create_cgroup(parent.id(), CgroupControllers::CPU).expect("create child cpu cg");
@@ -8491,5 +9026,122 @@ mod cgroup_limit_tests {
         delete_cgroup(child.id()).expect("delete child");
         delete_cgroup(parent.id()).expect("delete parent");
         delete_cgroup(sibling.id()).expect("delete sibling");
+    }
+
+    #[test]
+    fn cgroup_psi_freeze_peaks_nice_and_descendants_contract() {
+        let _throttle_serial = THROTTLE_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // 1. PSI EWMA math, idle decay, and trigger parser bounds.
+        let psi = PsiResourceState::new();
+        let s0 = psi.snapshot(2_000_000_000);
+        assert_eq!(s0.some_total_us, 0);
+        assert_eq!(s0.some_avg10, (0, 0));
+
+        // 1 second of stall inside a 2-second window = 50% instantaneous load.
+        psi.record_stall(1_000_000_000, 500_000_000);
+        let s1 = psi.snapshot(4_000_000_000);
+        assert_eq!(s1.some_total_us, 1_000_000);
+        assert_eq!(s1.full_total_us, 500_000);
+        assert!(s1.some_avg10.0 > 0);
+        assert!(s1.full_avg10.0 > 0);
+
+        // Long idle decays EWMA back to 0.00 while preserving cumulative total_us.
+        let s2 = psi.snapshot(4_000_000_000 + 2_000_000_000 * 600);
+        assert_eq!(s2.some_avg10, (0, 0));
+        assert_eq!(s2.some_total_us, 1_000_000);
+
+        assert_eq!(
+            parse_psi_trigger("some 150000 1000000"),
+            Ok((false, 150_000, 1_000_000))
+        );
+        assert_eq!(
+            parse_psi_trigger("full 500000 500000\n"),
+            Ok((true, 500_000, 500_000))
+        );
+        assert!(parse_psi_trigger("some 0 1000000").is_err());
+        assert!(parse_psi_trigger("some 1000001 1000000").is_err());
+        assert!(parse_psi_trigger("some 100000 400000").is_err());
+        assert!(parse_psi_trigger("some 100000 11000000").is_err());
+        assert!(parse_psi_trigger("bogus 100000 1000000").is_err());
+
+        // 2. cpu.weight.nice <-> cpu.weight conversion parity.
+        assert_eq!(cpu_weight_from_nice(0), Ok(100));
+        assert_eq!(nice_from_cpu_weight(100), 0);
+        assert!(cpu_weight_from_nice(-20).unwrap() > 8000);
+        assert_eq!(cpu_weight_from_nice(19), Ok(1));
+        assert!(cpu_weight_from_nice(-21).is_err());
+        assert!(cpu_weight_from_nice(20).is_err());
+
+        // 3. Hierarchical cgroup.freeze, memory.peak, memory.min/low/oom.group, count_descendants.
+        let parent = create_cgroup(0, CgroupControllers::all()).expect("create parent");
+        let child = create_cgroup(parent.id(), CgroupControllers::all()).expect("create child");
+        assert_eq!(parent.count_descendants(), 1);
+        assert_eq!(child.count_descendants(), 0);
+
+        // Root cannot be frozen or killed.
+        assert!(root_cgroup().set_frozen(true).is_err());
+        assert!(root_cgroup().kill_subtree().is_err());
+
+        // Freezing parent freezes child hierarchically and throttles scheduler pick.
+        assert!(!parent.is_effectively_frozen());
+        assert!(!child.is_effectively_frozen());
+        parent.set_frozen(true).expect("freeze parent");
+        assert!(parent.is_self_frozen());
+        assert!(!child.is_self_frozen());
+        assert!(child.is_effectively_frozen());
+        while try_lookup_cgroup(child.id()).is_none() {
+            std::thread::yield_now();
+        }
+        assert!(cpu_quota_is_throttled_for_cpu(child.id(), 10_000_000, None).is_some());
+
+        parent.set_frozen(false).expect("thaw parent");
+        // Drain the wakeup tracker armed by thaw so subsequent tests start clean.
+        let _ = poll_throttle_replenishment(u64::MAX);
+        assert!(!parent.is_effectively_frozen());
+        assert!(!child.is_effectively_frozen());
+        while try_lookup_cgroup(child.id()).is_none() {
+            std::thread::yield_now();
+        }
+        assert!(cpu_quota_is_throttled_for_cpu(child.id(), 10_000_000, None).is_none());
+
+        // memory.peak tracks high-water mark, ignores rejected charges, and resets to current.
+        parent
+            .set_limit(CgroupLimits {
+                memory_max: Some(8192),
+                memory_min: Some(1024),
+                memory_low: Some(2048),
+                memory_oom_group: Some(true),
+                ..Default::default()
+            })
+            .expect("set memory limits");
+        let lim = parent.limits();
+        assert_eq!(lim.memory_min, Some(1024));
+        assert_eq!(lim.memory_low, Some(2048));
+        assert_eq!(lim.memory_oom_group, Some(true));
+
+        try_charge_memory(child.id(), 4096).expect("charge 4096");
+        assert_eq!(child.get_stats().memory_peak, 4096);
+        assert_eq!(parent.get_stats().memory_peak, 4096);
+        // Rejected over-limit charge must NOT bump memory.peak, but MUST record memory PSI!
+        assert_eq!(
+            try_charge_memory(child.id(), 8192),
+            Err(CgroupError::MemoryLimitExceeded)
+        );
+        assert_eq!(child.get_stats().memory_peak, 4096);
+        assert!(parent.psi_snapshot(PsiResource::Memory).full_total_us >= 2_000);
+
+        uncharge_memory(child.id(), 4096);
+        assert_eq!(child.get_stats().memory_current, 0);
+        assert_eq!(child.get_stats().memory_peak, 4096);
+        child.reset_memory_peak();
+        assert_eq!(child.get_stats().memory_peak, 0);
+
+        // Clean teardown (also verify deleting a frozen child cleans ANY_CGROUP_FROZEN).
+        child.set_frozen(true).expect("freeze child before delete");
+        delete_cgroup(child.id()).expect("delete frozen empty child");
+        delete_cgroup(parent.id()).expect("delete parent");
+        assert_eq!(ANY_CGROUP_FROZEN.load(Ordering::Acquire), 0);
     }
 }

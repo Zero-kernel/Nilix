@@ -295,6 +295,13 @@ impl FileSystem for ProcFs {
                 attached: true,
             }));
         }
+        if inode.as_any().is::<ProcPressureDirInode>() {
+            return Ok(Some(crate::traits::DirectoryParent {
+                inode: self.root.clone(),
+                name: crate::types::try_dirent_name("pressure")?,
+                attached: true,
+            }));
+        }
         if inode.as_any().is::<ProcSysDirInode>() {
             return Ok(Some(crate::traits::DirectoryParent {
                 inode: self.root.clone(),
@@ -481,6 +488,11 @@ impl FileSystem for ProcFs {
             return net_dir.lookup_child(name);
         }
 
+        // Resolve entries under /proc/pressure
+        if let Some(psi_dir) = parent.as_any().downcast_ref::<ProcPressureDirInode>() {
+            return psi_dir.lookup_child(name);
+        }
+
         // Resolve entries under /proc/sys, /proc/sys/kernel, /proc/sys/fs, /proc/sys/fs/binfmt_misc
         if let Some(sys_dir) = parent.as_any().downcast_ref::<ProcSysDirInode>() {
             return sys_dir.lookup_child(name);
@@ -651,6 +663,10 @@ impl ProcRootInode {
                 content: "console=ttyS0 root=/dev/vda rw\n",
                 _heap_charge: Some(charge),
             })?),
+            "pressure" => Ok(try_new_procfs_arc(|charge| ProcPressureDirInode {
+                fs_id: self.fs_id,
+                _heap_charge: Some(charge),
+            })?),
             _ => {
                 // Try to parse as PID
                 if let Ok(ns_pid) = name.parse::<u32>() {
@@ -734,13 +750,14 @@ impl Inode for ProcRootInode {
             "devices",
             "modules",
             "cmdline",
+            "pressure",
         ];
 
         if offset < static_entries.len() {
             let name = static_entries[offset];
             let file_type = if matches!(name, "self" | "thread-self") {
                 FileType::Symlink
-            } else if matches!(name, "net" | "sys") {
+            } else if matches!(name, "net" | "sys" | "pressure") {
                 FileType::Directory
             } else {
                 FileType::Regular
@@ -754,6 +771,7 @@ impl Inode for ProcRootInode {
                 "devices" => 30,
                 "modules" => 31,
                 "cmdline" => 32,
+                "pressure" => 33,
                 _ => (offset + 2) as u64,
             };
             return Ok(Some((
@@ -7730,6 +7748,204 @@ impl Inode for ProcVmHugepagesInode {
 }
 
 /// `/proc/net` directory inode (inode 11).
+// ============================================================================
+// /proc/pressure/{cpu,memory,io} (PSI — Linux 4.20+)
+// ============================================================================
+
+struct ProcPressureDirInode {
+    fs_id: u64,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl ProcPressureDirInode {
+    fn lookup_child(&self, name: &str) -> Result<Arc<dyn Inode>, FsError> {
+        let (ino, resource) = match name {
+            "cpu" => (33_001, kernel_core::cgroup::PsiResource::Cpu),
+            "memory" => (33_002, kernel_core::cgroup::PsiResource::Memory),
+            "io" => (33_003, kernel_core::cgroup::PsiResource::Io),
+            _ => return Err(FsError::NotFound),
+        };
+        Ok(try_new_procfs_arc(|charge| ProcPressureFileInode {
+            fs_id: self.fs_id,
+            ino,
+            resource,
+            _heap_charge: Some(charge),
+        })?)
+    }
+}
+
+impl Inode for ProcPressureDirInode {
+    fn ino(&self) -> u64 {
+        33
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: 33,
+            mode: FileMode::directory(0o555),
+            nlink: 2,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() {
+            return Err(FsError::IsDir);
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+
+    fn is_dir(&self) -> bool {
+        true
+    }
+
+    fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
+        const ENTRIES: [(&str, u64); 3] = [("cpu", 33_001), ("memory", 33_002), ("io", 33_003)];
+        let Some(&(name, ino)) = ENTRIES.get(offset) else {
+            return Ok(None);
+        };
+        Ok(Some((
+            offset + 1,
+            DirEntry {
+                name: crate::types::try_dirent_name(name)?,
+                ino,
+                file_type: FileType::Regular,
+            },
+        )))
+    }
+
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Err(FsError::IsDir)
+    }
+
+    fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::IsDir)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+struct ProcPressureFileInode {
+    fs_id: u64,
+    ino: u64,
+    resource: kernel_core::cgroup::PsiResource,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl Inode for ProcPressureFileInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::regular(0o666),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+
+    fn is_dir(&self) -> bool {
+        false
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let now_ns = kernel_core::get_ticks().saturating_mul(1_000_000);
+        let snap = kernel_core::cgroup::system_psi_snapshot(self.resource, now_ns);
+        let mut out = AdmittedString::new(HeapClass::Procfs);
+        out.try_reserve(160).map_err(|_| FsError::NoMem)?;
+        write!(
+            out,
+            "some avg10={}.{:02} avg60={}.{:02} avg300={}.{:02} total={}\nfull avg10={}.{:02} avg60={}.{:02} avg300={}.{:02} total={}\n",
+            snap.some_avg10.0,
+            snap.some_avg10.1,
+            snap.some_avg60.0,
+            snap.some_avg60.1,
+            snap.some_avg300.0,
+            snap.some_avg300.1,
+            snap.some_total_us,
+            snap.full_avg10.0,
+            snap.full_avg10.1,
+            snap.full_avg60.0,
+            snap.full_avg60.1,
+            snap.full_avg300.0,
+            snap.full_avg300.1,
+            snap.full_total_us,
+        )
+        .map_err(|_| FsError::NoMem)?;
+        let bytes = out.as_bytes();
+        let start = offset as usize;
+        if start >= bytes.len() {
+            return Ok(0);
+        }
+        let end = (start + buf.len()).min(bytes.len());
+        let n = end - start;
+        buf[..n].copy_from_slice(&bytes[start..end]);
+        Ok(n)
+    }
+
+    fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        let text = core::str::from_utf8(data).map_err(|_| FsError::Invalid)?;
+        kernel_core::cgroup::parse_psi_trigger(text).map_err(|_| FsError::Invalid)?;
+        Ok(data.len())
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
 struct ProcNetDirInode {
     fs_id: u64,
     _heap_charge: Option<HeapCharge>,
@@ -10883,5 +11099,51 @@ mod thread_listing_tests {
 
         drop(_cleanup);
         drop(proc_arc);
+    }
+
+    #[test]
+    fn proc_pressure_psi_directory_and_triggers() {
+        let _serial = TEST_LOCK.lock();
+        let proc_fs: Arc<dyn FileSystem> = ProcFs::try_new().expect("procfs fixture");
+        let root = proc_fs.root_inode();
+
+        let pdir = proc_fs
+            .lookup(&root, "pressure")
+            .expect("lookup /proc/pressure");
+        assert!(pdir.is_dir());
+        let parent = proc_fs
+            .directory_parent(&pdir)
+            .expect("dir parent")
+            .expect("has parent");
+        assert_eq!(parent.name, "pressure");
+        assert_eq!(parent.inode.ino(), root.ino());
+
+        let mut names = alloc::vec::Vec::new();
+        let mut off = 0usize;
+        while let Some((next, ent)) = pdir.readdir(off).expect("readdir pressure") {
+            names.push(ent.name);
+            off = next;
+        }
+        assert_eq!(names, alloc::vec!["cpu", "memory", "io"]);
+
+        kernel_core::cgroup::record_system_psi_stall(
+            kernel_core::cgroup::PsiResource::Memory,
+            5_000_000,
+            2_000_000,
+        );
+        for name in ["cpu", "memory", "io"] {
+            let f = proc_fs.lookup(&pdir, name).expect("lookup psi file");
+            let txt = read_all(&f);
+            assert!(txt.contains("some avg10="));
+            assert!(txt.contains("full avg10="));
+            assert!(txt.contains("total="));
+            assert_eq!(
+                f.write_at(0, b"some 150000 1000000\n")
+                    .expect("valid psi trigger"),
+                20
+            );
+            assert_eq!(f.write_at(0, b"some 0 1000000"), Err(FsError::Invalid));
+            assert_eq!(f.write_at(0, b"bogus 100 1000000"), Err(FsError::Invalid));
+        }
     }
 }

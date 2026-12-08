@@ -42,10 +42,6 @@ const MAX_CGROUP_NAMES: usize = 256;
 static CGROUP_NAMES: Mutex<AdmittedVec<(CgroupId, CgroupId, AdmittedString)>> =
     Mutex::new(AdmittedVec::new(HeapClass::Cgroup));
 
-/// Bounded set of cgroup IDs currently marked frozen via `cgroup.freeze`.
-static CGROUP_FROZEN: Mutex<AdmittedVec<CgroupId>> =
-    Mutex::new(AdmittedVec::new(HeapClass::Cgroup));
-
 /// Bounded per-cgroup `cpuset.cpus` bitmask overrides (0 means inherit from parent).
 static CGROUP_CPUSET_CPUS: Mutex<AdmittedVec<(CgroupId, u64)>> =
     Mutex::new(AdmittedVec::new(HeapClass::Cgroup));
@@ -204,28 +200,8 @@ fn effective_cpuset_mask(
 }
 
 fn cleanup_cgroup_metadata(cgroup_id: CgroupId) {
-    let _ = set_cgroup_frozen(cgroup_id, false);
     let _ = set_cpuset_override(&CGROUP_CPUSET_CPUS, cgroup_id, 0);
     let _ = set_cpuset_override(&CGROUP_CPUSET_MEMS, cgroup_id, 0);
-}
-
-fn is_cgroup_frozen(cgroup_id: CgroupId) -> bool {
-    CGROUP_FROZEN.lock().as_slice().contains(&cgroup_id)
-}
-
-fn set_cgroup_frozen(cgroup_id: CgroupId, frozen: bool) -> Result<(), FsError> {
-    let mut list = CGROUP_FROZEN.lock();
-    if frozen {
-        if !list.as_slice().contains(&cgroup_id) {
-            if list.len() >= MAX_CGROUP_NAMES {
-                return Err(FsError::NoSpace);
-            }
-            list.try_push(cgroup_id).map_err(|_| FsError::NoMem)?;
-        }
-    } else if let Some(pos) = list.as_slice().iter().position(|&id| id == cgroup_id) {
-        list.remove(pos);
-    }
-    Ok(())
 }
 
 fn register_cgroup_name(
@@ -388,6 +364,32 @@ enum CtrlKind {
     CpusetMems,
     /// cpuset.mems.effective - Effective memory node list (read-only)
     CpusetMemsEffective,
+    // Module 5 — cgroup v2 PSI, cgroup.kill, cgroup.stat, memory/pids peaks & stats,
+    // memory.min/low/oom.group, and cpu.weight.nice. Appended last for inode stability.
+    /// cgroup.kill - Send SIGKILL to all tasks in subtree (write-only "1")
+    Kill,
+    /// cgroup.stat - Subtree descendant counts (read-only)
+    Stat,
+    /// cpu.pressure - CPU PSI metrics & trigger validation
+    CpuPressure,
+    /// memory.pressure - Memory PSI metrics & trigger validation
+    MemoryPressure,
+    /// io.pressure - I/O PSI metrics & trigger validation
+    IoPressure,
+    /// memory.stat - Detailed memory controller breakdown (read-only)
+    MemoryStat,
+    /// memory.peak - Peak memory usage watermark (reset on write)
+    MemoryPeak,
+    /// memory.min - Hard memory reclaim protection floor
+    MemoryMin,
+    /// memory.low - Best-effort memory reclaim protection floor
+    MemoryLow,
+    /// memory.oom.group - Group OOM kill toggle (0 or 1)
+    MemoryOomGroup,
+    /// pids.peak - Peak PID count watermark (reset on write)
+    PidsPeak,
+    /// cpu.weight.nice - CPU weight expressed as nice value (-20..=19)
+    CpuWeightNice,
 }
 
 impl CtrlKind {
@@ -423,6 +425,18 @@ impl CtrlKind {
             CtrlKind::CpusetCpusEffective => "cpuset.cpus.effective",
             CtrlKind::CpusetMems => "cpuset.mems",
             CtrlKind::CpusetMemsEffective => "cpuset.mems.effective",
+            CtrlKind::Kill => "cgroup.kill",
+            CtrlKind::Stat => "cgroup.stat",
+            CtrlKind::CpuPressure => "cpu.pressure",
+            CtrlKind::MemoryPressure => "memory.pressure",
+            CtrlKind::IoPressure => "io.pressure",
+            CtrlKind::MemoryStat => "memory.stat",
+            CtrlKind::MemoryPeak => "memory.peak",
+            CtrlKind::MemoryMin => "memory.min",
+            CtrlKind::MemoryLow => "memory.low",
+            CtrlKind::MemoryOomGroup => "memory.oom.group",
+            CtrlKind::PidsPeak => "pids.peak",
+            CtrlKind::CpuWeightNice => "cpu.weight.nice",
         }
     }
 
@@ -445,22 +459,36 @@ impl CtrlKind {
                 | CtrlKind::PidsEvents
                 | CtrlKind::CpusetCpusEffective
                 | CtrlKind::CpusetMemsEffective
+                | CtrlKind::Stat
+                | CtrlKind::MemoryStat
         )
+    }
+
+    /// Check if this control file is write-only (mode `0o200`, e.g. `cgroup.kill`).
+    fn is_writeonly(&self) -> bool {
+        matches!(self, CtrlKind::Kill)
     }
 
     /// Check if this control requires a specific controller to be enabled
     fn required_controller(&self) -> Option<CgroupControllers> {
         match self {
-            CtrlKind::CpuWeight | CtrlKind::CpuMax | CtrlKind::CpuStat => {
-                Some(CgroupControllers::CPU)
-            }
+            CtrlKind::CpuWeight
+            | CtrlKind::CpuWeightNice
+            | CtrlKind::CpuMax
+            | CtrlKind::CpuStat => Some(CgroupControllers::CPU),
             CtrlKind::MemoryMax
             | CtrlKind::MemoryHigh
+            | CtrlKind::MemoryMin
+            | CtrlKind::MemoryLow
+            | CtrlKind::MemoryOomGroup
             | CtrlKind::MemoryCurrent
+            | CtrlKind::MemoryPeak
+            | CtrlKind::MemoryStat
             | CtrlKind::MemoryEvents => Some(CgroupControllers::MEMORY),
-            CtrlKind::PidsMax | CtrlKind::PidsCurrent | CtrlKind::PidsEvents => {
-                Some(CgroupControllers::PIDS)
-            }
+            CtrlKind::PidsMax
+            | CtrlKind::PidsCurrent
+            | CtrlKind::PidsPeak
+            | CtrlKind::PidsEvents => Some(CgroupControllers::PIDS),
             CtrlKind::IoMax | CtrlKind::IoStat => Some(CgroupControllers::IO),
             CtrlKind::FilesMax | CtrlKind::FilesCurrent => Some(CgroupControllers::FILES),
             CtrlKind::PortsMax | CtrlKind::PortsCurrent => Some(CgroupControllers::NET),
@@ -503,6 +531,19 @@ impl CtrlKind {
             CtrlKind::CpusetCpusEffective,
             CtrlKind::CpusetMems,
             CtrlKind::CpusetMemsEffective,
+            // Module 5 — appended last for inode stability.
+            CtrlKind::Kill,
+            CtrlKind::Stat,
+            CtrlKind::CpuPressure,
+            CtrlKind::MemoryPressure,
+            CtrlKind::IoPressure,
+            CtrlKind::MemoryStat,
+            CtrlKind::MemoryPeak,
+            CtrlKind::MemoryMin,
+            CtrlKind::MemoryLow,
+            CtrlKind::MemoryOomGroup,
+            CtrlKind::PidsPeak,
+            CtrlKind::CpuWeightNice,
         ]
     }
 
@@ -543,6 +584,18 @@ impl CtrlKind {
             "cpuset.cpus.effective" => Some(CtrlKind::CpusetCpusEffective),
             "cpuset.mems" => Some(CtrlKind::CpusetMems),
             "cpuset.mems.effective" => Some(CtrlKind::CpusetMemsEffective),
+            "cgroup.kill" => Some(CtrlKind::Kill),
+            "cgroup.stat" => Some(CtrlKind::Stat),
+            "cpu.pressure" => Some(CtrlKind::CpuPressure),
+            "memory.pressure" => Some(CtrlKind::MemoryPressure),
+            "io.pressure" => Some(CtrlKind::IoPressure),
+            "memory.stat" => Some(CtrlKind::MemoryStat),
+            "memory.peak" => Some(CtrlKind::MemoryPeak),
+            "memory.min" => Some(CtrlKind::MemoryMin),
+            "memory.low" => Some(CtrlKind::MemoryLow),
+            "memory.oom.group" => Some(CtrlKind::MemoryOomGroup),
+            "pids.peak" => Some(CtrlKind::PidsPeak),
+            "cpu.weight.nice" => Some(CtrlKind::CpuWeightNice),
             _ => None,
         }
     }
@@ -1211,19 +1264,22 @@ impl CgroupCtrlInode {
             }
             CtrlKind::Events => {
                 let populated = usize::from(stats.pids_current > 0);
-                let frozen = usize::from(is_cgroup_frozen(self.cgroup_id));
+                let frozen = usize::from(cgroup.is_effectively_frozen());
                 format!("populated {}\nfrozen {}\n", populated, frozen)
             }
             CtrlKind::Freeze => {
-                if is_cgroup_frozen(self.cgroup_id) {
+                if cgroup.is_self_frozen() {
                     String::from("1\n")
                 } else {
                     String::from("0\n")
                 }
             }
             CtrlKind::Type => String::from("domain\n"),
-            CtrlKind::MemoryEvents => String::from("low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n"),
-            CtrlKind::PidsEvents => String::from("max 0\n"),
+            CtrlKind::MemoryEvents => format!(
+                "low 0\nhigh {}\nmax {}\noom {}\noom_kill 0\n",
+                stats.memory_events_high, stats.memory_events_max, stats.memory_events_max
+            ),
+            CtrlKind::PidsEvents => format!("max {}\n", stats.pids_events_max),
             CtrlKind::CpusetCpus => {
                 let mask =
                     get_cpuset_override(&CGROUP_CPUSET_CPUS, self.cgroup_id).unwrap_or_else(|| {
@@ -1267,6 +1323,51 @@ impl CgroupCtrlInode {
                         String::from(s.as_str())
                     })
                     .unwrap_or_else(|_| String::from("0\n"))
+            }
+            CtrlKind::Kill => String::new(),
+            CtrlKind::Stat => {
+                let nr_desc = cgroup.count_descendants();
+                format!("nr_descendants {}\nnr_dying_descendants 0\n", nr_desc)
+            }
+            CtrlKind::CpuPressure => {
+                format_psi_string(&cgroup.psi_snapshot(cgroup::PsiResource::Cpu))
+            }
+            CtrlKind::MemoryPressure => {
+                format_psi_string(&cgroup.psi_snapshot(cgroup::PsiResource::Memory))
+            }
+            CtrlKind::IoPressure => {
+                format_psi_string(&cgroup.psi_snapshot(cgroup::PsiResource::Io))
+            }
+            CtrlKind::MemoryStat => {
+                let anon = stats.memory_current.saturating_sub(stats.kmem_current);
+                let kernel = stats.kmem_current.saturating_add(stats.vfs_dir_current);
+                format!(
+                    "anon {}\nfile 0\nkernel {}\nkernel_stack 0\npagetables 0\nsock 0\nslab {}\ninactive_anon {}\nactive_anon 0\ninactive_file 0\nactive_file 0\nunevictable 0\npgfault 0\npgmajfault 0\n",
+                    anon, kernel, stats.vfs_dir_current, anon
+                )
+            }
+            CtrlKind::MemoryPeak => format!("{}\n", stats.memory_peak),
+            CtrlKind::MemoryMin => match limits.memory_min {
+                Some(v) if v == u64::MAX => String::from("max\n"),
+                Some(v) => format!("{}\n", v),
+                None => String::from("0\n"),
+            },
+            CtrlKind::MemoryLow => match limits.memory_low {
+                Some(v) if v == u64::MAX => String::from("max\n"),
+                Some(v) => format!("{}\n", v),
+                None => String::from("0\n"),
+            },
+            CtrlKind::MemoryOomGroup => {
+                if limits.memory_oom_group.unwrap_or(false) {
+                    String::from("1\n")
+                } else {
+                    String::from("0\n")
+                }
+            }
+            CtrlKind::PidsPeak => format!("{}\n", stats.pids_peak),
+            CtrlKind::CpuWeightNice => {
+                let weight = limits.cpu_weight.unwrap_or(100);
+                format!("{}\n", cgroup::nice_from_cpu_weight(weight))
             }
         }
     }
@@ -1691,11 +1792,89 @@ impl CgroupCtrlInode {
                 if self.cgroup_id == 0 {
                     return Err(FsError::Invalid);
                 }
-                match data {
-                    "0" => set_cgroup_frozen(self.cgroup_id, false),
-                    "1" => set_cgroup_frozen(self.cgroup_id, true),
-                    _ => Err(FsError::Invalid),
+                let freeze = match data {
+                    "0" => false,
+                    "1" => true,
+                    _ => return Err(FsError::Invalid),
+                };
+                cgroup.set_frozen(freeze).map_err(|e| match e {
+                    CgroupError::NotFound => FsError::NotFound,
+                    CgroupError::PermissionDenied => FsError::PermDenied,
+                    _ => FsError::Invalid,
+                })
+            }
+            CtrlKind::Kill => {
+                if self.cgroup_id == 0 || data != "1" {
+                    return Err(FsError::Invalid);
                 }
+                cgroup.kill_subtree().map(|_| ()).map_err(|e| match e {
+                    CgroupError::OutOfMemory => FsError::NoMem,
+                    CgroupError::PermissionDenied => FsError::PermDenied,
+                    CgroupError::NotFound => FsError::NotFound,
+                    _ => FsError::Invalid,
+                })
+            }
+            CtrlKind::CpuPressure | CtrlKind::MemoryPressure | CtrlKind::IoPressure => {
+                cgroup::parse_psi_trigger(data)
+                    .map(|_| ())
+                    .map_err(|_| FsError::Invalid)
+            }
+            CtrlKind::MemoryPeak => {
+                cgroup.reset_memory_peak();
+                Ok(())
+            }
+            CtrlKind::PidsPeak => {
+                cgroup.reset_pids_peak();
+                Ok(())
+            }
+            CtrlKind::MemoryMin => {
+                let min = if data == "max" {
+                    u64::MAX
+                } else {
+                    data.parse().map_err(|_| FsError::Invalid)?
+                };
+                let limits = CgroupLimits {
+                    memory_min: Some(min),
+                    ..Default::default()
+                };
+                apply_limit(&cgroup, &limits, is_delegate)?;
+                Ok(())
+            }
+            CtrlKind::MemoryLow => {
+                let low = if data == "max" {
+                    u64::MAX
+                } else {
+                    data.parse().map_err(|_| FsError::Invalid)?
+                };
+                let limits = CgroupLimits {
+                    memory_low: Some(low),
+                    ..Default::default()
+                };
+                apply_limit(&cgroup, &limits, is_delegate)?;
+                Ok(())
+            }
+            CtrlKind::MemoryOomGroup => {
+                let enable = match data {
+                    "0" => false,
+                    "1" => true,
+                    _ => return Err(FsError::Invalid),
+                };
+                let limits = CgroupLimits {
+                    memory_oom_group: Some(enable),
+                    ..Default::default()
+                };
+                apply_limit(&cgroup, &limits, is_delegate)?;
+                Ok(())
+            }
+            CtrlKind::CpuWeightNice => {
+                let nice: i32 = data.parse().map_err(|_| FsError::Invalid)?;
+                let weight = cgroup::cpu_weight_from_nice(nice).map_err(|_| FsError::Invalid)?;
+                let limits = CgroupLimits {
+                    cpu_weight: Some(weight),
+                    ..Default::default()
+                };
+                apply_limit(&cgroup, &limits, is_delegate)?;
+                Ok(())
             }
             CtrlKind::CpusetCpus => {
                 if self.cgroup_id == 0 {
@@ -1733,6 +1912,8 @@ impl Inode for CgroupCtrlInode {
         // checks remain authoritative if credentials or delegation change.
         let mode = if self.authorized_cgroup().is_err() {
             FileMode::regular(0)
+        } else if self.kind.is_writeonly() {
+            FileMode::regular(0o200)
         } else if self.kind.is_readonly() {
             FileMode::regular(0o444)
         } else {
@@ -1765,8 +1946,11 @@ impl Inode for CgroupCtrlInode {
         flags: OpenFlags,
         prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
-        // Check write permission for read-only files
+        // Check write permission for read-only files and read permission for write-only files.
         if flags.is_writable() && self.kind.is_readonly() {
+            return Err(FsError::PermDenied);
+        }
+        if flags.is_readable() && self.kind.is_writeonly() {
             return Err(FsError::PermDenied);
         }
 
@@ -1780,6 +1964,9 @@ impl Inode for CgroupCtrlInode {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        if self.kind.is_writeonly() {
+            return Err(FsError::PermDenied);
+        }
         if self.kind == CtrlKind::CpuStat {
             // Stack-formatted zero-allocation read path for `cpu.stat`.
             let cgroup = self.authorized_cgroup()?;
@@ -1830,6 +2017,26 @@ impl Inode for CgroupCtrlInode {
 // ============================================================================
 // Helper Functions
 // ============================================================================
+
+fn format_psi_string(snap: &cgroup::PsiSnapshot) -> String {
+    format!(
+        "some avg10={}.{:02} avg60={}.{:02} avg300={}.{:02} total={}\nfull avg10={}.{:02} avg60={}.{:02} avg300={}.{:02} total={}\n",
+        snap.some_avg10.0,
+        snap.some_avg10.1,
+        snap.some_avg60.0,
+        snap.some_avg60.1,
+        snap.some_avg300.0,
+        snap.some_avg300.1,
+        snap.some_total_us,
+        snap.full_avg10.0,
+        snap.full_avg10.1,
+        snap.full_avg60.0,
+        snap.full_avg60.1,
+        snap.full_avg300.0,
+        snap.full_avg300.1,
+        snap.full_total_us
+    )
+}
 
 fn can_access_control(cgroup: &CgroupArc, host_euid: Option<u32>, has_cap_admin: bool) -> bool {
     host_euid == Some(0)
