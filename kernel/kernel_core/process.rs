@@ -3804,8 +3804,12 @@ unsafe fn init_default_rlimits_in_place(dst: *mut [RLimit; RLIMIT_NLIMITS]) {
     for i in 0..RLIMIT_NLIMITS {
         elem.add(i).write(inf);
     }
+    // Match Linux `INR_OPEN_CUR = 1024` / `INR_OPEN_MAX = 4096`: legacy binaries
+    // (and `FD_SETSIZE = 1024` callers such as `hello_musl`) observe soft limit 1024,
+    // while Go, Python, and `runc` raise `rlim_cur` up to `MAX_FD` (4096) via `setrlimit`.
+    const DEFAULT_RLIMIT_NOFILE_SOFT: u64 = 1024;
     elem.add(RLIMIT_NOFILE).write(RLimit {
-        rlim_cur: MAX_FD as u64,
+        rlim_cur: DEFAULT_RLIMIT_NOFILE_SOFT,
         rlim_max: MAX_FD as u64,
     });
     // Derived from single-sourced mapped floor.
@@ -20276,8 +20280,8 @@ mod thread_group_tests {
             assert_eq!(proc.context.fx.data[25], 0x1F);
             assert!(proc.context.fx.data[2..24].iter().all(|&b| b == 0));
             assert!(proc.context.fx.data[26..].iter().all(|&b| b == 0));
-            // Verify in-place rlimits initialization
-            assert_eq!(proc.rlimits[RLIMIT_NOFILE].rlim_cur, MAX_FD as u64);
+            // Verify in-place rlimits initialization (Linux INR_OPEN_CUR=1024, INR_OPEN_MAX=4096)
+            assert_eq!(proc.rlimits[RLIMIT_NOFILE].rlim_cur, 1024);
             assert_eq!(proc.rlimits[RLIMIT_NOFILE].rlim_max, MAX_FD as u64);
             assert_eq!(proc.rlimits[RLIMIT_STACK].rlim_max, RLIM_INFINITY);
             assert_eq!(proc.rlimits[0].rlim_cur, RLIM_INFINITY);
@@ -27055,7 +27059,7 @@ mod process_hotpath_tests {
         assert_eq!(FD_RESERVATION_WORDS, 64);
 
         let limits = default_rlimits();
-        assert_eq!(limits[RLIMIT_NOFILE].rlim_cur, 4096);
+        assert_eq!(limits[RLIMIT_NOFILE].rlim_cur, 1024);
         assert_eq!(limits[RLIMIT_NOFILE].rlim_max, 4096);
 
         let mut fds = FdState::new();

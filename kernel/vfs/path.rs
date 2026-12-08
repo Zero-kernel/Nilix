@@ -204,6 +204,12 @@ pub(crate) struct MountState {
     _charge: HeapCharge,
 }
 
+fn allocate_peer_group_id() -> Result<u64, FsError> {
+    NEXT_PEER_GROUP
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .map_err(|_| FsError::NoMem)
+}
+
 impl MountState {
     pub(crate) fn try_new(flags: u64, propagation: u32) -> Result<Arc<Self>, FsError> {
         let fs_state = FsWriteState::try_new((flags & MOUNT_FLAG_RDONLY) != 0)?;
@@ -222,7 +228,7 @@ impl MountState {
             0
         };
         let peer_group = if propagation == MOUNT_PROP_SHARED {
-            NEXT_PEER_GROUP.fetch_add(1, Ordering::Relaxed)
+            allocate_peer_group_id()?
         } else {
             0
         };
@@ -621,13 +627,14 @@ impl Mount {
         match prop {
             MOUNT_PROP_SHARED => {
                 if self.state.peer_group.load(Ordering::Acquire) == 0 {
-                    let pg = NEXT_PEER_GROUP.fetch_add(1, Ordering::Relaxed);
-                    let _ = self.state.peer_group.compare_exchange(
-                        0,
-                        pg,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    );
+                    if let Ok(pg) = allocate_peer_group_id() {
+                        let _ = self.state.peer_group.compare_exchange(
+                            0,
+                            pg,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                    }
                 }
                 self.state
                     .propagation

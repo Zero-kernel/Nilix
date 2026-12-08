@@ -7082,14 +7082,11 @@ pub(super) fn sys_getsockopt(
                 local_port,
             )
             .ok_or(SyscallError::ENOENT)?;
-            let out = SockAddrIn::from_addr(orig_ip.0, orig_port);
-            let raw = unsafe {
-                core::slice::from_raw_parts(
-                    (&out as *const SockAddrIn) as *const u8,
-                    core::mem::size_of::<SockAddrIn>(),
-                )
-            };
-            write_bytes(raw)
+            let mut raw = [0u8; core::mem::size_of::<SockAddrIn>()];
+            raw[0..2].copy_from_slice(&(AF_INET as u16).to_ne_bytes());
+            raw[2..4].copy_from_slice(&orig_port.to_be_bytes());
+            raw[4..8].copy_from_slice(&orig_ip.0);
+            write_bytes(&raw)
         }
         (IPPROTO_IP, IPT_SO_GET_INFO) => {
             if !crate::netlink::NetlinkCallerCaps::from_current_process().net_admin {

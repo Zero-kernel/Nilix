@@ -4326,7 +4326,13 @@ fn format_uuid_v4(mut raw: [u8; 16]) -> Result<AdmittedString, FsError> {
 fn fill_uuid_entropy(out: &mut [u8; 16]) {
     if security::rng::fill_random(out).is_err() {
         static FALLBACK_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
-        let seq = FALLBACK_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let seq = FALLBACK_SEQ
+            .fetch_update(
+                core::sync::atomic::Ordering::Relaxed,
+                core::sync::atomic::Ordering::Relaxed,
+                |v| Some(v.wrapping_add(1)),
+            )
+            .unwrap_or(1);
         let t = time::get_ticks();
         out[..8].copy_from_slice(&t.to_le_bytes());
         out[8..].copy_from_slice(&seq.to_le_bytes());
