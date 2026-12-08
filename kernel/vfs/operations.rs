@@ -6479,6 +6479,7 @@ impl Vfs {
     pub fn bpf_get_pinned_object(
         &self,
         path: &str,
+        want_read: bool,
         want_write: bool,
     ) -> Result<Arc<dyn core::any::Any + Send + Sync>, FsError> {
         let context = OperationContext::current_for_path(path)?;
@@ -6488,7 +6489,7 @@ impl Vfs {
             return Err(FsError::ReadOnly);
         }
         let stat = resolved.inode.stat()?;
-        if !context.permits(&stat, true, want_write, false) {
+        if !context.permits(&stat, want_read, want_write, false) {
             return Err(FsError::PermDenied);
         }
         let pinned = resolved
