@@ -1708,7 +1708,12 @@ impl Scheduler {
                 if !Self::cpu_allowed(target_cpu, effective_mask) {
                     continue;
                 }
-                if cgroup::cpu_quota_is_throttled_for_cpu(proc.cgroup_id, now_ns, note_throttle_cpu)
+                if !proc.pending_kill.load(Ordering::Acquire)
+                    && cgroup::cpu_quota_is_throttled_for_cpu(
+                        proc.cgroup_id,
+                        now_ns,
+                        note_throttle_cpu,
+                    )
                     .is_some()
                 {
                     continue;
@@ -1816,12 +1821,13 @@ impl Scheduler {
                     if !Self::cpu_allowed(target_cpu, effective_mask) {
                         return Err(SelectReject::NotAllowed);
                     }
-                    if cgroup::cpu_quota_is_throttled_for_cpu(
-                        proc.cgroup_id,
-                        now_ns,
-                        note_throttle_cpu,
-                    )
-                    .is_some()
+                    if !proc.pending_kill.load(Ordering::Acquire)
+                        && cgroup::cpu_quota_is_throttled_for_cpu(
+                            proc.cgroup_id,
+                            now_ns,
+                            note_throttle_cpu,
+                        )
+                        .is_some()
                     {
                         return Err(SelectReject::Throttled);
                     }
@@ -2597,8 +2603,11 @@ impl Scheduler {
                 }
                 let now_tick = kernel_core::get_ticks();
                 let now_ns = now_tick.saturating_mul(TICK_NS);
-                let throttle_until =
-                    cgroup::cpu_quota_is_throttled_for_cpu(proc.cgroup_id, now_ns, None);
+                let throttle_until = if proc.pending_kill.load(Ordering::Acquire) {
+                    None
+                } else {
+                    cgroup::cpu_quota_is_throttled_for_cpu(proc.cgroup_id, now_ns, None)
+                };
                 let dl_replenish = if proc.sched_policy == sched_policy::SCHED_DEADLINE
                     && proc.dl.is_throttled_at(now_ns)
                 {
@@ -2676,7 +2685,9 @@ impl Scheduler {
                     process::note_sleep_wake_tick(dst_cpu, wake_tick);
                 }
                 if let Some(until_ns) = throttle_until {
-                    cgroup::note_throttle_expiry_on_cpu(dst_cpu, until_ns);
+                    if until_ns != u64::MAX {
+                        cgroup::note_throttle_expiry_on_cpu(dst_cpu, until_ns);
+                    }
                 }
                 if let Some(dl_ns) = dl_replenish {
                     process::note_dl_replenish_ns(dst_cpu, dl_ns);
@@ -2693,7 +2704,9 @@ impl Scheduler {
                     process::note_sleep_wake_tick(src_cpu, wake_tick);
                 }
                 if let Some(until_ns) = throttle_until {
-                    cgroup::note_throttle_expiry_on_cpu(src_cpu, until_ns);
+                    if until_ns != u64::MAX {
+                        cgroup::note_throttle_expiry_on_cpu(src_cpu, until_ns);
+                    }
                 }
                 if let Some(dl_ns) = dl_replenish {
                     process::note_dl_replenish_ns(src_cpu, dl_ns);
@@ -3451,8 +3464,9 @@ impl Scheduler {
                 || process::is_pending_irq_kill(pid) // don't steal IRQ-killed tasks
                 || !Self::cpu_allowed(local_cpu, effective_mask)
                 || pcb.is_sleeping_at(now_tick)
-                || cgroup::cpu_quota_is_throttled_for_cpu(pcb.cgroup_id, now_ns, queue_cpu)
-                    .is_some()
+                || (!pcb.pending_kill.load(Ordering::Acquire)
+                    && cgroup::cpu_quota_is_throttled_for_cpu(pcb.cgroup_id, now_ns, queue_cpu)
+                        .is_some())
                 || (pcb.sched_policy == sched_policy::SCHED_DEADLINE
                     && pcb.dl.is_throttled_at(now_ns))
             {
@@ -4106,26 +4120,28 @@ impl Scheduler {
                     0
                 };
                 let mut preempted_by_quota = false;
-                match cgroup::charge_cpu_quota(
-                    proc.cgroup_id,
-                    accounted_ns.saturating_add(debt_ns),
-                    now_ns,
-                ) {
-                    cgroup::CpuQuotaStatus::ContentionDeferred(_) => {
-                        proc.cpu_quota_debt_ns = debt_ns.saturating_add(accounted_ns);
-                        proc.cpu_quota_debt_cgid = proc.cgroup_id;
-                        proc.enter_ready_at(now_tick);
-                        current_cpu().set_need_resched();
-                        preempted_by_quota = true;
-                    }
-                    cgroup::CpuQuotaStatus::Throttled(_) => {
-                        proc.cpu_quota_debt_ns = 0;
-                        proc.enter_ready_at(now_tick);
-                        current_cpu().set_need_resched();
-                        preempted_by_quota = true;
-                    }
-                    cgroup::CpuQuotaStatus::Allowed | cgroup::CpuQuotaStatus::Unlimited => {
-                        proc.cpu_quota_debt_ns = 0;
+                if !proc.pending_kill.load(Ordering::Acquire) {
+                    match cgroup::charge_cpu_quota(
+                        proc.cgroup_id,
+                        accounted_ns.saturating_add(debt_ns),
+                        now_ns,
+                    ) {
+                        cgroup::CpuQuotaStatus::ContentionDeferred(_) => {
+                            proc.cpu_quota_debt_ns = debt_ns.saturating_add(accounted_ns);
+                            proc.cpu_quota_debt_cgid = proc.cgroup_id;
+                            proc.enter_ready_at(now_tick);
+                            current_cpu().set_need_resched();
+                            preempted_by_quota = true;
+                        }
+                        cgroup::CpuQuotaStatus::Throttled(_) => {
+                            proc.cpu_quota_debt_ns = 0;
+                            proc.enter_ready_at(now_tick);
+                            current_cpu().set_need_resched();
+                            preempted_by_quota = true;
+                        }
+                        cgroup::CpuQuotaStatus::Allowed | cgroup::CpuQuotaStatus::Unlimited => {
+                            proc.cpu_quota_debt_ns = 0;
+                        }
                     }
                 }
 
@@ -4238,12 +4254,13 @@ impl Scheduler {
                                             && !dl_proc.is_sched_stopped()
                                             && !dl_proc.on_cpu.load(Ordering::Acquire)
                                             && !dl_proc.is_sleeping_at(now_tick)
-                                            && cgroup::cpu_quota_is_throttled_for_cpu(
-                                                dl_proc.cgroup_id,
-                                                now_ns,
-                                                None,
-                                            )
-                                            .is_none()
+                                            && (dl_proc.pending_kill.load(Ordering::Acquire)
+                                                || cgroup::cpu_quota_is_throttled_for_cpu(
+                                                    dl_proc.cgroup_id,
+                                                    now_ns,
+                                                    None,
+                                                )
+                                                .is_none())
                                             && dl_proc.sched_policy == sched_policy::SCHED_DEADLINE
                                             && !dl_proc.dl.is_throttled_at(now_ns);
                                         if !eligible {
@@ -4288,12 +4305,13 @@ impl Scheduler {
                                             && !rt_proc.is_sched_stopped()
                                             && !rt_proc.on_cpu.load(Ordering::Acquire)
                                             && !rt_proc.is_sleeping_at(now_tick)
-                                            && cgroup::cpu_quota_is_throttled_for_cpu(
-                                                rt_proc.cgroup_id,
-                                                now_ns,
-                                                None,
-                                            )
-                                            .is_none();
+                                            && (rt_proc.pending_kill.load(Ordering::Acquire)
+                                                || cgroup::cpu_quota_is_throttled_for_cpu(
+                                                    rt_proc.cgroup_id,
+                                                    now_ns,
+                                                    None,
+                                                )
+                                                .is_none());
                                         if !eligible {
                                             false
                                         } else {
@@ -4553,7 +4571,18 @@ impl Scheduler {
                         if old_dl_throttled {
                             process::note_dl_replenish_ns(local_cpu, old.dl.replenish_ns);
                         }
-                        if need_affinity_idle || disallowed_drain_handoff || old_dl_throttled {
+                        let old_cgroup_throttled = !old.pending_kill.load(Ordering::Acquire)
+                            && cgroup::cpu_quota_is_throttled_for_cpu(
+                                old.cgroup_id,
+                                now_ns,
+                                Some(local_cpu),
+                            )
+                            .is_some();
+                        if need_affinity_idle
+                            || disallowed_drain_handoff
+                            || old_dl_throttled
+                            || old_cgroup_throttled
+                        {
                             if let Some(bootstrap) = bootstrap_context().target() {
                                 let old_pid = old.pid;
                                 let old_generation = old.generation;
@@ -4680,8 +4709,9 @@ impl Scheduler {
             || process::is_pending_irq_kill(next_pid)
             || !Self::cpu_allowed(local_cpu, effective_mask)
             || next.is_sleeping_at(now_tick)
-            || cgroup::cpu_quota_is_throttled_for_cpu(next.cgroup_id, now_ns, Some(local_cpu))
-                .is_some()
+            || (!next.pending_kill.load(Ordering::Acquire)
+                && cgroup::cpu_quota_is_throttled_for_cpu(next.cgroup_id, now_ns, Some(local_cpu))
+                    .is_some())
             || (next.sched_policy == sched_policy::SCHED_DEADLINE
                 && next.dl.is_throttled_at(now_ns))
         {
@@ -4723,12 +4753,13 @@ impl Scheduler {
                     && !old_ref.is_sleeping_at(now_tick)
                     && !(old_ref.sched_policy == sched_policy::SCHED_DEADLINE
                         && old_ref.dl.is_throttled_at(now_ns))
-                    && cgroup::cpu_quota_is_throttled_for_cpu(
-                        old_ref.cgroup_id,
-                        now_ns,
-                        Some(local_cpu),
-                    )
-                    .is_none();
+                    && (old_ref.pending_kill.load(Ordering::Acquire)
+                        || cgroup::cpu_quota_is_throttled_for_cpu(
+                            old_ref.cgroup_id,
+                            now_ns,
+                            Some(local_cpu),
+                        )
+                        .is_none());
 
             if old_still_runnable {
                 old_ref.refresh_eevdf_weight();
@@ -4921,12 +4952,13 @@ impl Scheduler {
                     && !old.is_sleeping_at(now_tick)
                     && !(old.sched_policy == sched_policy::SCHED_DEADLINE
                         && old.dl.is_throttled_at(now_ns))
-                    && cgroup::cpu_quota_is_throttled_for_cpu(
-                        old.cgroup_id,
-                        now_ns,
-                        Some(local_cpu),
-                    )
-                    .is_none();
+                    && (old.pending_kill.load(Ordering::Acquire)
+                        || cgroup::cpu_quota_is_throttled_for_cpu(
+                            old.cgroup_id,
+                            now_ns,
+                            Some(local_cpu),
+                        )
+                        .is_none());
             if old_is_runnable_stay {
                 if voluntary_yield {
                     match old.sched_class() {

@@ -189,6 +189,123 @@ fn control_files_enforce_live_delegation_and_mapped_identity() {
         assert_eq!(read(&memory_max).unwrap(), "2048\n");
     }
 
+    // Exercise Module 5 cgroup v2 control files (cgroup.kill, cgroup.stat,
+    // cgroup.freeze, *.pressure, memory.{stat,events,peak,min,low,oom.group},
+    // pids.{peak,events}, cpu.weight.nice) under live ADMIN/root credentials.
+    {
+        let root_dir = fs.root_inode();
+        let read_big = |inode: &Arc<dyn Inode>| -> String {
+            let mut buf = [0u8; 512];
+            let len = inode.read_at(0, &mut buf).unwrap();
+            String::from_utf8(buf[..len].to_vec()).unwrap()
+        };
+
+        // 1. `cgroup.kill` & `memory.{min,low,oom.group}` are hidden on root (CFTYPE_NOT_ON_ROOT).
+        for hidden in [
+            "cgroup.kill",
+            "memory.min",
+            "memory.low",
+            "memory.oom.group",
+        ] {
+            assert_eq!(
+                fs.lookup(&root_dir, hidden).err(),
+                Some(FsError::NotFound),
+                "{hidden} must not exist on root cgroup"
+            );
+        }
+        // Root `cpu.pressure` omits `full` line and rejects `full` trigger & oversized payloads.
+        let root_cpu_psi = fs.lookup(&root_dir, "cpu.pressure").unwrap();
+        let root_cpu_txt = read_big(&root_cpu_psi);
+        assert!(root_cpu_txt.contains("some avg10="));
+        assert!(!root_cpu_txt.contains("full avg10="));
+        assert_eq!(
+            root_cpu_psi.write_at(0, b"full 100000 1000000\n"),
+            Err(FsError::Invalid)
+        );
+        assert_eq!(root_cpu_psi.write_at(0, &[b' '; 65]), Err(FsError::Invalid));
+        assert!(root_cpu_psi.write_at(0, b"some 100000 1000000\n").is_ok());
+        assert_eq!(
+            root_cpu_psi.write_at(1, b"some 100000 1000000\n"),
+            Err(FsError::Invalid)
+        );
+
+        // 2. Child cgroup control files via `child_dir`.
+        let root_stat = fs.lookup(&root_dir, "cgroup.stat").unwrap();
+        assert!(read_big(&root_stat).contains("nr_descendants "));
+
+        let kill_f = fs.lookup(&child_dir, "cgroup.kill").unwrap();
+        assert_eq!(kill_f.stat().unwrap().mode.perm, 0o200);
+        assert_eq!(open(&fs, &kill_f).err(), Some(FsError::PermDenied));
+        assert_eq!(kill_f.read_at(0, &mut [0u8; 16]), Err(FsError::PermDenied));
+        assert_eq!(kill_f.write_at(0, b"0\n"), Err(FsError::Invalid));
+        assert_eq!(kill_f.write_at(1, b"1\n"), Err(FsError::Invalid));
+
+        // Self-in-subtree cgroup.kill must post deferred SIGKILL cleanly without diverging!
+        child.attach_task(1).unwrap();
+        assert!(kill_f.write_at(0, b"1\n").is_ok());
+        assert!(task
+            .lock()
+            .pending_kill
+            .load(core::sync::atomic::Ordering::Acquire));
+        task.lock()
+            .pending_kill
+            .store(false, core::sync::atomic::Ordering::Release);
+        child.detach_task(1).unwrap();
+
+        // cgroup.freeze + cgroup.events
+        let freeze_f = fs.lookup(&child_dir, "cgroup.freeze").unwrap();
+        let events_f = fs.lookup(&child_dir, "cgroup.events").unwrap();
+        assert_eq!(read_big(&freeze_f), "0\n");
+        assert!(read_big(&events_f).contains("frozen 0\n"));
+        freeze_f.write_at(0, b"1\n").unwrap();
+        assert_eq!(read_big(&freeze_f), "1\n");
+        assert!(read_big(&events_f).contains("frozen 1\n"));
+        freeze_f.write_at(0, b"0\n").unwrap();
+        assert_eq!(read_big(&freeze_f), "0\n");
+        assert!(read_big(&events_f).contains("frozen 0\n"));
+
+        // Non-root cpu.pressure exposes both `some` and `full` and accepts `full` trigger.
+        let child_cpu_psi = fs.lookup(&child_dir, "cpu.pressure").unwrap();
+        let child_cpu_txt = read_big(&child_cpu_psi);
+        assert!(child_cpu_txt.contains("some avg10="));
+        assert!(child_cpu_txt.contains("full avg10="));
+        assert!(child_cpu_psi.write_at(0, b"full 100000 1000000\n").is_ok());
+
+        // memory.stat / memory.events / memory.min / memory.low / memory.oom.group / peak
+        let mem_stat = fs.lookup(&child_dir, "memory.stat").unwrap();
+        assert!(read_big(&mem_stat).contains("anon "));
+        let mem_ev = fs.lookup(&child_dir, "memory.events").unwrap();
+        let mem_ev_txt = read_big(&mem_ev);
+        assert!(mem_ev_txt.contains("low "));
+        assert!(mem_ev_txt.contains("oom_kill "));
+
+        let mem_min = fs.lookup(&child_dir, "memory.min").unwrap();
+        mem_min.write_at(0, b"4096\n").unwrap();
+        assert_eq!(read_big(&mem_min), "4096\n");
+        let mem_low = fs.lookup(&child_dir, "memory.low").unwrap();
+        mem_low.write_at(0, b"max\n").unwrap();
+        assert_eq!(read_big(&mem_low), "max\n");
+        let mem_oom_grp = fs.lookup(&child_dir, "memory.oom.group").unwrap();
+        assert_eq!(read_big(&mem_oom_grp), "0\n");
+        mem_oom_grp.write_at(0, b"1\n").unwrap();
+        assert_eq!(read_big(&mem_oom_grp), "1\n");
+
+        let mem_peak = fs.lookup(&child_dir, "memory.peak").unwrap();
+        mem_peak.write_at(0, b"reset\n").unwrap();
+        assert_eq!(read_big(&mem_peak), "0\n");
+        let pids_peak = fs.lookup(&child_dir, "pids.peak").unwrap();
+        pids_peak.write_at(0, b"reset\n").unwrap();
+        assert_eq!(read_big(&pids_peak), "0\n");
+
+        // cpu.weight.nice valid round-trip + ERANGE on out-of-range
+        let nice_f = fs.lookup(&child_dir, "cpu.weight.nice").unwrap();
+        assert_eq!(read_big(&nice_f), "0\n");
+        nice_f.write_at(0, b"-5\n").unwrap();
+        assert_eq!(read_big(&nice_f), "-5\n");
+        assert_eq!(nice_f.write_at(0, b"-21\n"), Err(FsError::Range));
+        assert_eq!(nice_f.write_at(0, b"20\n"), Err(FsError::Range));
+    }
+
     process::set_current_pid(None);
     assert_eq!(read(&controls[0]), Err(FsError::PermDenied));
     *PROCESS_TABLE.lock().get_mut(1).unwrap() = None;
