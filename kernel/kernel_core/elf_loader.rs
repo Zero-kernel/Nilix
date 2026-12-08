@@ -1390,12 +1390,13 @@ fn load_single_elf_segments<S: ElfImageSource + ?Sized>(
     let entry = (load_bias as u64)
         .checked_add(hdr.entry)
         .ok_or(ElfLoadError::SegmentOutOfRange)?;
-    if entry < USER_BASE as u64 || entry >= USER_STACK_TOP {
+    let user_min = crate::usercopy::MMAP_MIN_ADDR as u64;
+    if entry < user_min || entry >= USER_STACK_TOP {
         klog!(
             Debug,
             "ELF loader: invalid entry point 0x{:x} (valid range: 0x{:x}-0x{:x})",
             entry,
-            USER_BASE,
+            user_min,
             USER_STACK_TOP
         );
         return Err(ElfLoadError::SegmentOutOfRange);
@@ -1673,7 +1674,7 @@ fn compute_phdr_va_from_source<S: ElfImageSource + ?Sized>(
         Some(e) => e,
         None => return 0,
     };
-    let user_floor = USER_BASE as u64;
+    let user_floor = crate::usercopy::MMAP_MIN_ADDR as u64;
     let user_ceiling = user_mapping_reserved_window().0 as u64;
     if candidate < user_floor || cand_end > user_ceiling {
         return 0;
@@ -1833,7 +1834,7 @@ fn register_demand_segment<S: ElfImageSource + ?Sized>(
         return Err(ElfLoadError::OutOfBounds);
     }
     let end = vaddr.checked_add(memsz).ok_or(ElfLoadError::OutOfBounds)?;
-    if vaddr < USER_BASE {
+    if vaddr < crate::usercopy::MMAP_MIN_ADDR {
         return Err(ElfLoadError::SegmentOutOfRange);
     }
     if end > user_mapping_reserved_window().0 {
@@ -1912,7 +1913,7 @@ fn load_segment_tracked<S: ElfImageSource + ?Sized>(
     }
 
     let end = vaddr.checked_add(memsz).ok_or(ElfLoadError::OutOfBounds)?;
-    if vaddr < USER_BASE {
+    if vaddr < crate::usercopy::MMAP_MIN_ADDR {
         return Err(ElfLoadError::SegmentOutOfRange);
     }
     if end > user_mapping_reserved_window().0 {

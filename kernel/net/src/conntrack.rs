@@ -727,6 +727,24 @@ impl ConntrackTable {
             })
     }
 
+    /// Bounded spin acquisition for SMP callers: concurrent `connect()` / flow
+    /// creators wait briefly for an in-flight conntrack creation transaction
+    /// instead of spuriously failing with `EINVAL`, while still failing closed
+    /// without deadlocking if a caller holds the permit indefinitely.
+    fn acquire_capacity_permit_bounded(&self) -> Option<ConntrackCapacityPermit<'_>> {
+        #[cfg(test)]
+        const MAX_SPINS: usize = 64;
+        #[cfg(not(test))]
+        const MAX_SPINS: usize = 200_000;
+        for _ in 0..MAX_SPINS {
+            if let Some(permit) = self.try_capacity_permit() {
+                return Some(permit);
+            }
+            core::hint::spin_loop();
+        }
+        None
+    }
+
     fn resource_rejection(dir: ConntrackDir) -> CtUpdateResult {
         CtUpdateResult {
             decision: CtDecision::Invalid,
@@ -919,7 +937,7 @@ impl ConntrackTable {
                 .unwrap_or(true)
         };
         let capacity_permit = if needs_capacity_transaction {
-            match self.try_capacity_permit() {
+            match self.acquire_capacity_permit_bounded() {
                 Some(permit) => Some(permit),
                 None => {
                     self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
@@ -1623,7 +1641,7 @@ impl ConntrackTable {
             _ => CtProtoState::Other,
         };
 
-        let capacity_permit = match self.try_capacity_permit() {
+        let capacity_permit = match self.acquire_capacity_permit_bounded() {
             Some(permit) => permit,
             None => {
                 self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
