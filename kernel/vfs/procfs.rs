@@ -346,6 +346,73 @@ impl FileSystem for ProcFs {
                 attached: true,
             }));
         }
+        if inode.as_any().is::<ProcSysKernelRandomDirInode>() {
+            let parent: Arc<dyn Inode> = try_new_procfs_arc(|charge| ProcSysKernelDirInode {
+                fs_id: self.fs_id,
+                _heap_charge: Some(charge),
+            })?;
+            return Ok(Some(crate::traits::DirectoryParent {
+                inode: parent,
+                name: crate::types::try_dirent_name("random")?,
+                attached: true,
+            }));
+        }
+        if inode.as_any().is::<ProcSysFsInotifyDirInode>() {
+            let parent: Arc<dyn Inode> = try_new_procfs_arc(|charge| ProcSysFsDirInode {
+                fs_id: self.fs_id,
+                _heap_charge: Some(charge),
+            })?;
+            return Ok(Some(crate::traits::DirectoryParent {
+                inode: parent,
+                name: crate::types::try_dirent_name("inotify")?,
+                attached: true,
+            }));
+        }
+        if inode.as_any().is::<ProcSysNetDirInode>() {
+            let parent: Arc<dyn Inode> = try_new_procfs_arc(|charge| ProcSysDirInode {
+                fs_id: self.fs_id,
+                _heap_charge: Some(charge),
+            })?;
+            return Ok(Some(crate::traits::DirectoryParent {
+                inode: parent,
+                name: crate::types::try_dirent_name("net")?,
+                attached: true,
+            }));
+        }
+        if inode.as_any().is::<ProcSysNetIpv4DirInode>() {
+            let parent: Arc<dyn Inode> = try_new_procfs_arc(|charge| ProcSysNetDirInode {
+                fs_id: self.fs_id,
+                _heap_charge: Some(charge),
+            })?;
+            return Ok(Some(crate::traits::DirectoryParent {
+                inode: parent,
+                name: crate::types::try_dirent_name("ipv4")?,
+                attached: true,
+            }));
+        }
+        if inode.as_any().is::<ProcSysNetCoreDirInode>() {
+            let parent: Arc<dyn Inode> = try_new_procfs_arc(|charge| ProcSysNetDirInode {
+                fs_id: self.fs_id,
+                _heap_charge: Some(charge),
+            })?;
+            return Ok(Some(crate::traits::DirectoryParent {
+                inode: parent,
+                name: crate::types::try_dirent_name("core")?,
+                attached: true,
+            }));
+        }
+        if let Some(attr_dir) = inode.as_any().downcast_ref::<ProcPidAttrDirInode>() {
+            let parent: Arc<dyn Inode> = try_new_procfs_arc(|charge| ProcPidDirInode {
+                fs_id: self.fs_id,
+                identity: attr_dir.identity.clone(),
+                _heap_charge: Some(charge),
+            })?;
+            return Ok(Some(crate::traits::DirectoryParent {
+                inode: parent,
+                name: crate::types::try_dirent_name("attr")?,
+                attached: true,
+            }));
+        }
         Err(FsError::NotDir)
     }
     fn fs_id(&self) -> u64 {
@@ -429,6 +496,24 @@ impl FileSystem for ProcFs {
         }
         if let Some(vm_dir) = parent.as_any().downcast_ref::<ProcSysVmDirInode>() {
             return vm_dir.lookup_child(name);
+        }
+        if let Some(rnd_dir) = parent.as_any().downcast_ref::<ProcSysKernelRandomDirInode>() {
+            return rnd_dir.lookup_child(name);
+        }
+        if let Some(ino_dir) = parent.as_any().downcast_ref::<ProcSysFsInotifyDirInode>() {
+            return ino_dir.lookup_child(name);
+        }
+        if let Some(net_sys) = parent.as_any().downcast_ref::<ProcSysNetDirInode>() {
+            return net_sys.lookup_child(name);
+        }
+        if let Some(ipv4_sys) = parent.as_any().downcast_ref::<ProcSysNetIpv4DirInode>() {
+            return ipv4_sys.lookup_child(name);
+        }
+        if let Some(core_sys) = parent.as_any().downcast_ref::<ProcSysNetCoreDirInode>() {
+            return core_sys.lookup_child(name);
+        }
+        if let Some(attr_dir) = parent.as_any().downcast_ref::<ProcPidAttrDirInode>() {
+            return attr_dir.lookup_child(name);
         }
 
         Err(FsError::NotFound)
@@ -543,6 +628,24 @@ impl ProcRootInode {
                 fs_id: self.fs_id,
                 _heap_charge: Some(charge),
             })?),
+            "devices" => Ok(try_new_procfs_arc(|charge| ProcStaticTextInode {
+                fs_id: self.fs_id,
+                ino: 30,
+                content: "Character devices:\n  1 mem\n  4 /dev/vc/0\n  4 tty\n  5 /dev/tty\n  5 /dev/console\n  5 /dev/ptmx\n 10 misc\n136 pts\n\nBlock devices:\n  7 loop\n  8 sd\n253 virtblk\n259 blkext\n",
+                _heap_charge: Some(charge),
+            })?),
+            "modules" => Ok(try_new_procfs_arc(|charge| ProcStaticTextInode {
+                fs_id: self.fs_id,
+                ino: 31,
+                content: "",
+                _heap_charge: Some(charge),
+            })?),
+            "cmdline" => Ok(try_new_procfs_arc(|charge| ProcStaticTextInode {
+                fs_id: self.fs_id,
+                ino: 32,
+                content: "console=ttyS0 root=/dev/vda rw\n",
+                _heap_charge: Some(charge),
+            })?),
             _ => {
                 // Try to parse as PID
                 if let Ok(ns_pid) = name.parse::<u32>() {
@@ -623,6 +726,9 @@ impl Inode for ProcRootInode {
             "cgroups",
             "stat",
             "loadavg",
+            "devices",
+            "modules",
+            "cmdline",
         ];
 
         if offset < static_entries.len() {
@@ -640,6 +746,9 @@ impl Inode for ProcRootInode {
                 "cgroups" => 22,
                 "stat" => 23,
                 "loadavg" => 24,
+                "devices" => 30,
+                "modules" => 31,
+                "cmdline" => 32,
                 _ => (offset + 2) as u64,
             };
             return Ok(Some((
@@ -900,7 +1009,7 @@ impl Inode for ProcThreadSelfSymlink {
 
 /// Entries of /proc/[pid]/. New entries are appended so older entries keep
 /// their offsets.
-const PID_DIR_ENTRIES: [&str; 19] = [
+const PID_DIR_ENTRIES: [&str; 23] = [
     "status",
     "cmdline",
     "stat",
@@ -920,11 +1029,15 @@ const PID_DIR_ENTRIES: [&str; 19] = [
     "comm",
     "setgroups",
     "oom_score_adj",
+    "cwd",
+    "root",
+    "environ",
+    "attr",
 ];
 
 /// Entries of /proc/[pid]/task/[tid]/: the per-pid entries without `task`,
 /// as on Linux.
-const TASK_TID_DIR_ENTRIES: [&str; 18] = [
+const TASK_TID_DIR_ENTRIES: [&str; 22] = [
     "status",
     "cmdline",
     "stat",
@@ -943,6 +1056,10 @@ const TASK_TID_DIR_ENTRIES: [&str; 18] = [
     "comm",
     "setgroups",
     "oom_score_adj",
+    "cwd",
+    "root",
+    "environ",
+    "attr",
 ];
 
 /// One fixed entry of a per-pid or per-task directory.
@@ -954,9 +1071,9 @@ fn pid_dir_readdir(
     let Some(&name) = entries.get(offset) else {
         return Ok(None);
     };
-    let file_type = if matches!(name, "fd" | "fdinfo" | "task" | "ns") {
+    let file_type = if matches!(name, "fd" | "fdinfo" | "task" | "ns" | "attr") {
         FileType::Directory
-    } else if name == "exe" {
+    } else if matches!(name, "exe" | "cwd" | "root") {
         FileType::Symlink
     } else {
         FileType::Regular
@@ -1087,6 +1204,28 @@ impl ProcPidDirInode {
                 _heap_charge: Some(charge),
             })?),
             "oom_score_adj" => Ok(try_new_procfs_arc(|charge| ProcPidOomScoreAdjInode {
+                fs_id: self.fs_id,
+                identity: self.identity.clone(),
+                _heap_charge: Some(charge),
+            })?),
+            "cwd" => Ok(try_new_procfs_arc(|charge| ProcPidPathLinkInode {
+                fs_id: self.fs_id,
+                identity: self.identity.clone(),
+                is_root: false,
+                _heap_charge: Some(charge),
+            })?),
+            "root" => Ok(try_new_procfs_arc(|charge| ProcPidPathLinkInode {
+                fs_id: self.fs_id,
+                identity: self.identity.clone(),
+                is_root: true,
+                _heap_charge: Some(charge),
+            })?),
+            "environ" => Ok(try_new_procfs_arc(|charge| ProcPidEnvironInode {
+                fs_id: self.fs_id,
+                identity: self.identity.clone(),
+                _heap_charge: Some(charge),
+            })?),
+            "attr" => Ok(try_new_procfs_arc(|charge| ProcPidAttrDirInode {
                 fs_id: self.fs_id,
                 identity: self.identity.clone(),
                 _heap_charge: Some(charge),
@@ -3947,6 +4086,1274 @@ impl Inode for ProcPidOomScoreAdjInode {
 }
 
 // ============================================================================
+// Static /proc helpers, /proc/sys/*, /proc/net/*, /proc/[pid]/{cwd,root,environ,attr}
+// ============================================================================
+
+struct ProcStaticTextInode {
+    fs_id: u64,
+    ino: u64,
+    content: &'static str,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl Inode for ProcStaticTextInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::regular(0o444),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        read_from_content(self.content, offset, buf)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ProcUtsSysctlKind {
+    Ostype,
+    Osrelease,
+    Hostname,
+    Domainname,
+    LinuxCompat,
+}
+
+struct ProcUtsSysctlInode {
+    fs_id: u64,
+    kind: ProcUtsSysctlKind,
+    _heap_charge: Option<HeapCharge>,
+}
+
+fn uts_field_to_str(field: &[u8; 65]) -> &str {
+    let len = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    core::str::from_utf8(&field[..len]).unwrap_or("")
+}
+
+fn str_to_uts_field(s: &str) -> Result<[u8; 65], FsError> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 || bytes.contains(&0) {
+        return Err(FsError::Invalid);
+    }
+    let mut out = [0u8; 65];
+    out[..bytes.len()].copy_from_slice(bytes);
+    Ok(out)
+}
+
+impl Inode for ProcUtsSysctlInode {
+    fn ino(&self) -> u64 {
+        match self.kind {
+            ProcUtsSysctlKind::Ostype => 33,
+            ProcUtsSysctlKind::Osrelease => 34,
+            ProcUtsSysctlKind::Hostname => 35,
+            ProcUtsSysctlKind::Domainname => 36,
+            ProcUtsSysctlKind::LinuxCompat => 37,
+        }
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino(),
+            mode: FileMode::regular(0o644),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let uts_ns = kernel_core::current_uts_ns()
+            .unwrap_or_else(kernel_core::uts_namespace::root_uts_namespace);
+        let strings = uts_ns.read_strings();
+        let mut out = AdmittedString::new(HeapClass::Procfs);
+        match self.kind {
+            ProcUtsSysctlKind::Ostype => {
+                out.try_push_str(uts_field_to_str(&strings.sysname))
+                    .map_err(|_| FsError::NoMem)?;
+            }
+            ProcUtsSysctlKind::Osrelease => {
+                out.try_push_str(uts_field_to_str(&strings.release))
+                    .map_err(|_| FsError::NoMem)?;
+            }
+            ProcUtsSysctlKind::Hostname => {
+                out.try_push_str(uts_field_to_str(&strings.nodename))
+                    .map_err(|_| FsError::NoMem)?;
+            }
+            ProcUtsSysctlKind::Domainname => {
+                out.try_push_str(uts_field_to_str(&strings.domainname))
+                    .map_err(|_| FsError::NoMem)?;
+            }
+            ProcUtsSysctlKind::LinuxCompat => {
+                out.try_push_str(if uts_ns.is_linux_compat() { "1" } else { "0" })
+                    .map_err(|_| FsError::NoMem)?;
+            }
+        }
+        out.try_push_str("\n").map_err(|_| FsError::NoMem)?;
+        read_from_content(out.as_str(), offset, buf)
+    }
+
+    fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        let is_priv = kernel_core::current_is_host_root()
+            || kernel_core::current_has_cap_rights(kernel_core::CapRights::ADMIN);
+        if !is_priv {
+            return Err(FsError::PermDenied);
+        }
+        let text = core::str::from_utf8(data).map_err(|_| FsError::Invalid)?.trim();
+        let uts_ns = kernel_core::current_uts_ns()
+            .unwrap_or_else(kernel_core::uts_namespace::root_uts_namespace);
+        match self.kind {
+            ProcUtsSysctlKind::Ostype => uts_ns.set_sysname(str_to_uts_field(text)?),
+            ProcUtsSysctlKind::Osrelease => uts_ns.set_release(str_to_uts_field(text)?),
+            ProcUtsSysctlKind::Hostname => uts_ns.set_nodename(str_to_uts_field(text)?),
+            ProcUtsSysctlKind::Domainname => uts_ns.set_domainname(str_to_uts_field(text)?),
+            ProcUtsSysctlKind::LinuxCompat => match text {
+                "0" => uts_ns.set_linux_compat(false),
+                "1" => uts_ns.set_linux_compat(true),
+                _ => return Err(FsError::Invalid),
+            },
+        }
+        Ok(data.len())
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// Format 16 bytes into a standard RFC 4122 UUID v4 string (`36` chars + `\n`).
+fn format_uuid_v4(mut raw: [u8; 16]) -> Result<AdmittedString, FsError> {
+    raw[6] = (raw[6] & 0x0f) | 0x40;
+    raw[8] = (raw[8] & 0x3f) | 0x80;
+    let mut out = AdmittedString::new(HeapClass::Procfs);
+    write!(
+        &mut out,
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}\n",
+        raw[0], raw[1], raw[2], raw[3],
+        raw[4], raw[5], raw[6], raw[7],
+        raw[8], raw[9], raw[10], raw[11],
+        raw[12], raw[13], raw[14], raw[15],
+    )
+    .map_err(|_| FsError::NoMem)?;
+    Ok(out)
+}
+
+fn fill_uuid_entropy(out: &mut [u8; 16]) {
+    if security::rng::fill_random(out).is_err() {
+        static FALLBACK_SEQ: core::sync::atomic::AtomicU64 =
+            core::sync::atomic::AtomicU64::new(1);
+        let seq = FALLBACK_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let t = time::get_ticks();
+        out[..8].copy_from_slice(&t.to_le_bytes());
+        out[8..].copy_from_slice(&seq.to_le_bytes());
+    }
+}
+
+static BOOT_UUID_BYTES: spin::Once<[u8; 16]> = spin::Once::new();
+
+struct ProcSysKernelRandomDirInode {
+    fs_id: u64,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl ProcSysKernelRandomDirInode {
+    fn lookup_child(&self, name: &str) -> Result<Arc<dyn Inode>, FsError> {
+        match name {
+            "boot_id" => Ok(try_new_procfs_arc(|charge| ProcRandomUuidInode {
+                fs_id: self.fs_id,
+                boot_id: true,
+                _heap_charge: Some(charge),
+            })?),
+            "uuid" => Ok(try_new_procfs_arc(|charge| ProcRandomUuidInode {
+                fs_id: self.fs_id,
+                boot_id: false,
+                _heap_charge: Some(charge),
+            })?),
+            _ => Err(FsError::NotFound),
+        }
+    }
+}
+
+impl Inode for ProcSysKernelRandomDirInode {
+    fn ino(&self) -> u64 {
+        42
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: 42,
+            mode: FileMode::directory(0o555),
+            nlink: 2,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() {
+            return Err(FsError::IsDir);
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+
+    fn is_dir(&self) -> bool {
+        true
+    }
+
+    fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
+        match offset {
+            0 => Ok(Some((
+                1,
+                DirEntry {
+                    name: crate::types::try_dirent_name("boot_id")?,
+                    ino: 43,
+                    file_type: FileType::Regular,
+                },
+            ))),
+            1 => Ok(Some((
+                2,
+                DirEntry {
+                    name: crate::types::try_dirent_name("uuid")?,
+                    ino: 44,
+                    file_type: FileType::Regular,
+                },
+            ))),
+            _ => Ok(None),
+        }
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+struct ProcRandomUuidInode {
+    fs_id: u64,
+    boot_id: bool,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl Inode for ProcRandomUuidInode {
+    fn ino(&self) -> u64 {
+        if self.boot_id {
+            43
+        } else {
+            44
+        }
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino(),
+            mode: FileMode::regular(0o444),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let raw = if self.boot_id {
+            *BOOT_UUID_BYTES.call_once(|| {
+                let mut b = [0u8; 16];
+                fill_uuid_entropy(&mut b);
+                b
+            })
+        } else {
+            let mut b = [0u8; 16];
+            fill_uuid_entropy(&mut b);
+            b
+        };
+        let rendered = format_uuid_v4(raw)?;
+        read_from_content(rendered.as_str(), offset, buf)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+struct ProcSysFsInotifyDirInode {
+    fs_id: u64,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl ProcSysFsInotifyDirInode {
+    fn lookup_child(&self, name: &str) -> Result<Arc<dyn Inode>, FsError> {
+        match name {
+            "max_user_watches" => Ok(try_new_procfs_arc(|charge| ProcStaticTextInode {
+                fs_id: self.fs_id,
+                ino: 50,
+                content: "65536\n",
+                _heap_charge: Some(charge),
+            })?),
+            "max_user_instances" => Ok(try_new_procfs_arc(|charge| ProcStaticTextInode {
+                fs_id: self.fs_id,
+                ino: 51,
+                content: "128\n",
+                _heap_charge: Some(charge),
+            })?),
+            "max_queued_events" => Ok(try_new_procfs_arc(|charge| ProcStaticTextInode {
+                fs_id: self.fs_id,
+                ino: 52,
+                content: "16384\n",
+                _heap_charge: Some(charge),
+            })?),
+            _ => Err(FsError::NotFound),
+        }
+    }
+}
+
+impl Inode for ProcSysFsInotifyDirInode {
+    fn ino(&self) -> u64 {
+        49
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: 49,
+            mode: FileMode::directory(0o555),
+            nlink: 2,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() {
+            return Err(FsError::IsDir);
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+
+    fn is_dir(&self) -> bool {
+        true
+    }
+
+    fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
+        let entries: [(&str, u64); 3] = [
+            ("max_user_watches", 50),
+            ("max_user_instances", 51),
+            ("max_queued_events", 52),
+        ];
+        if let Some(&(name, ino)) = entries.get(offset) {
+            return Ok(Some((
+                offset + 1,
+                DirEntry {
+                    name: crate::types::try_dirent_name(name)?,
+                    ino,
+                    file_type: FileType::Regular,
+                },
+            )));
+        }
+        Ok(None)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+struct ProcSysNetDirInode {
+    fs_id: u64,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl ProcSysNetDirInode {
+    fn lookup_child(&self, name: &str) -> Result<Arc<dyn Inode>, FsError> {
+        match name {
+            "ipv4" => Ok(try_new_procfs_arc(|charge| ProcSysNetIpv4DirInode {
+                fs_id: self.fs_id,
+                _heap_charge: Some(charge),
+            })?),
+            "core" => Ok(try_new_procfs_arc(|charge| ProcSysNetCoreDirInode {
+                fs_id: self.fs_id,
+                _heap_charge: Some(charge),
+            })?),
+            _ => Err(FsError::NotFound),
+        }
+    }
+}
+
+impl Inode for ProcSysNetDirInode {
+    fn ino(&self) -> u64 {
+        53
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: 53,
+            mode: FileMode::directory(0o555),
+            nlink: 2,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() {
+            return Err(FsError::IsDir);
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+
+    fn is_dir(&self) -> bool {
+        true
+    }
+
+    fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
+        match offset {
+            0 => Ok(Some((
+                1,
+                DirEntry {
+                    name: crate::types::try_dirent_name("ipv4")?,
+                    ino: 54,
+                    file_type: FileType::Directory,
+                },
+            ))),
+            1 => Ok(Some((
+                2,
+                DirEntry {
+                    name: crate::types::try_dirent_name("core")?,
+                    ino: 57,
+                    file_type: FileType::Directory,
+                },
+            ))),
+            _ => Ok(None),
+        }
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+struct ProcSysNetIpv4DirInode {
+    fs_id: u64,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl ProcSysNetIpv4DirInode {
+    fn lookup_child(&self, name: &str) -> Result<Arc<dyn Inode>, FsError> {
+        match name {
+            "ip_forward" => Ok(try_new_procfs_arc(|charge| ProcSysNetIpForwardInode {
+                fs_id: self.fs_id,
+                _heap_charge: Some(charge),
+            })?),
+            "ip_unprivileged_port_start" => {
+                Ok(try_new_procfs_arc(|charge| ProcStaticTextInode {
+                    fs_id: self.fs_id,
+                    ino: 56,
+                    content: "1024\n",
+                    _heap_charge: Some(charge),
+                })?)
+            }
+            _ => Err(FsError::NotFound),
+        }
+    }
+}
+
+impl Inode for ProcSysNetIpv4DirInode {
+    fn ino(&self) -> u64 {
+        54
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: 54,
+            mode: FileMode::directory(0o555),
+            nlink: 2,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() {
+            return Err(FsError::IsDir);
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+
+    fn is_dir(&self) -> bool {
+        true
+    }
+
+    fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
+        match offset {
+            0 => Ok(Some((
+                1,
+                DirEntry {
+                    name: crate::types::try_dirent_name("ip_forward")?,
+                    ino: 55,
+                    file_type: FileType::Regular,
+                },
+            ))),
+            1 => Ok(Some((
+                2,
+                DirEntry {
+                    name: crate::types::try_dirent_name("ip_unprivileged_port_start")?,
+                    ino: 56,
+                    file_type: FileType::Regular,
+                },
+            ))),
+            _ => Ok(None),
+        }
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+struct ProcSysNetIpForwardInode {
+    fs_id: u64,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl Inode for ProcSysNetIpForwardInode {
+    fn ino(&self) -> u64 {
+        55
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: 55,
+            mode: FileMode::regular(0o644),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let s = if kernel_core::net_namespace::current_ip_forward_enabled() {
+            "1\n"
+        } else {
+            "0\n"
+        };
+        read_from_content(s, offset, buf)
+    }
+
+    fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        let text = core::str::from_utf8(data).map_err(|_| FsError::Invalid)?.trim();
+        let enabled = match text {
+            "0" => false,
+            "1" => true,
+            _ => return Err(FsError::Invalid),
+        };
+        kernel_core::net_namespace::set_current_ip_forward(enabled)
+            .map_err(map_firewall_ctrl_err)?;
+        Ok(data.len())
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+struct ProcSysNetCoreDirInode {
+    fs_id: u64,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl ProcSysNetCoreDirInode {
+    fn lookup_child(&self, name: &str) -> Result<Arc<dyn Inode>, FsError> {
+        match name {
+            "somaxconn" => Ok(try_new_procfs_arc(|charge| ProcStaticTextInode {
+                fs_id: self.fs_id,
+                ino: 58,
+                content: "4096\n",
+                _heap_charge: Some(charge),
+            })?),
+            _ => Err(FsError::NotFound),
+        }
+    }
+}
+
+impl Inode for ProcSysNetCoreDirInode {
+    fn ino(&self) -> u64 {
+        57
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: 57,
+            mode: FileMode::directory(0o555),
+            nlink: 2,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() {
+            return Err(FsError::IsDir);
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+
+    fn is_dir(&self) -> bool {
+        true
+    }
+
+    fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
+        if offset == 0 {
+            return Ok(Some((
+                1,
+                DirEntry {
+                    name: crate::types::try_dirent_name("somaxconn")?,
+                    ino: 58,
+                    file_type: FileType::Regular,
+                },
+            )));
+        }
+        Ok(None)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ProcNetInfoKind {
+    Dev,
+    Route,
+    Tcp,
+    Udp,
+    Unix,
+    IfInet6,
+    Ipv6Route,
+}
+
+struct ProcNetInfoInode {
+    fs_id: u64,
+    kind: ProcNetInfoKind,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl Inode for ProcNetInfoInode {
+    fn ino(&self) -> u64 {
+        match self.kind {
+            ProcNetInfoKind::Dev => 60,
+            ProcNetInfoKind::Route => 61,
+            ProcNetInfoKind::Tcp => 62,
+            ProcNetInfoKind::Udp => 63,
+            ProcNetInfoKind::Unix => 64,
+            ProcNetInfoKind::IfInet6 => 65,
+            ProcNetInfoKind::Ipv6Route => 66,
+        }
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino(),
+            mode: FileMode::regular(0o444),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        match self.kind {
+            ProcNetInfoKind::Dev => {
+                let s = kernel_core::net_namespace::format_current_net_dev()
+                    .map_err(|_| FsError::NoMem)?;
+                read_from_content(s.as_str(), offset, buf)
+            }
+            ProcNetInfoKind::Route => {
+                let s = kernel_core::net_namespace::format_current_net_route()
+                    .map_err(|_| FsError::NoMem)?;
+                read_from_content(s.as_str(), offset, buf)
+            }
+            ProcNetInfoKind::Tcp => read_from_content(
+                "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n",
+                offset,
+                buf,
+            ),
+            ProcNetInfoKind::Udp => read_from_content(
+                "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n",
+                offset,
+                buf,
+            ),
+            ProcNetInfoKind::Unix => read_from_content(
+                "Num       RefCount Protocol Flags    Type St Inode Path\n",
+                offset,
+                buf,
+            ),
+            ProcNetInfoKind::IfInet6 => read_from_content(
+                "00000000000000000000000000000001 01 80 10 80       lo\n",
+                offset,
+                buf,
+            ),
+            ProcNetInfoKind::Ipv6Route => read_from_content(
+                "00000000000000000000000000000001 80 00000000000000000000000000000000 00 00000000000000000000000000000000 00000000 00000001 00000000 00000001       lo\n",
+                offset,
+                buf,
+            ),
+        }
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+struct ProcPidPathLinkInode {
+    fs_id: u64,
+    identity: ProcIdentity,
+    is_root: bool,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl Inode for ProcPidPathLinkInode {
+    fn ino(&self) -> u64 {
+        let base = if self.is_root { 190000 } else { 180000 };
+        base + self.identity.display_pid as u64
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
+        let (uid, gid) = get_process_owner(&process)?;
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino(),
+            mode: FileMode::new(FileType::Symlink, 0o777),
+            nlink: 1,
+            uid,
+            gid,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        _flags: OpenFlags,
+        _prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        Err(FsError::Invalid)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let _ = authorize_proc_ptrace_read(&self.identity, |_| ())?;
+        if self.is_root {
+            return read_from_content("/", offset, buf);
+        }
+        let caller = get_current_pid();
+        if caller == self.identity.pid {
+            if let Ok(cwd) = crate::manager::VFS.getcwd() {
+                return read_from_content(&cwd, offset, buf);
+            }
+        }
+        read_from_content("/", offset, buf)
+    }
+
+    fn is_symlink(&self) -> bool {
+        true
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+struct ProcPidEnvironInode {
+    fs_id: u64,
+    identity: ProcIdentity,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl Inode for ProcPidEnvironInode {
+    fn ino(&self) -> u64 {
+        200000 + self.identity.display_pid as u64
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
+        let (uid, gid) = get_process_owner(&process)?;
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino(),
+            mode: FileMode::regular(0o400),
+            nlink: 1,
+            uid,
+            gid,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let _ = authorize_proc_ptrace_read(&self.identity, |_| ())?;
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let snapshot = authorize_proc_ptrace_read(&self.identity, |proc| {
+            mm::AdmittedVec::try_copy_from_slice(HeapClass::Procfs, proc.environ.as_slice())
+        })?
+        .map_err(|_| FsError::NoMem)?;
+        let bytes = snapshot.as_slice();
+        let off = offset as usize;
+        if off >= bytes.len() {
+            return Ok(0);
+        }
+        let avail = &bytes[off..];
+        let n = avail.len().min(buf.len());
+        buf[..n].copy_from_slice(&avail[..n]);
+        Ok(n)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+struct ProcPidAttrDirInode {
+    fs_id: u64,
+    identity: ProcIdentity,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl ProcPidAttrDirInode {
+    fn lookup_child(&self, name: &str) -> Result<Arc<dyn Inode>, FsError> {
+        if validate_proc_identity(&self.identity).is_none() {
+            return Err(FsError::PermDenied);
+        }
+        match name {
+            "current" => Ok(try_new_procfs_arc(|charge| ProcPidAttrFileInode {
+                fs_id: self.fs_id,
+                identity: self.identity.clone(),
+                is_exec: false,
+                _heap_charge: Some(charge),
+            })?),
+            "exec" => Ok(try_new_procfs_arc(|charge| ProcPidAttrFileInode {
+                fs_id: self.fs_id,
+                identity: self.identity.clone(),
+                is_exec: true,
+                _heap_charge: Some(charge),
+            })?),
+            _ => Err(FsError::NotFound),
+        }
+    }
+}
+
+impl Inode for ProcPidAttrDirInode {
+    fn ino(&self) -> u64 {
+        210000 + self.identity.display_pid as u64
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
+        let (uid, gid) = get_process_owner(&process)?;
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino(),
+            mode: FileMode::directory(0o555),
+            nlink: 2,
+            uid,
+            gid,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() {
+            return Err(FsError::IsDir);
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+
+    fn is_dir(&self) -> bool {
+        true
+    }
+
+    fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
+        match offset {
+            0 => Ok(Some((
+                1,
+                DirEntry {
+                    name: crate::types::try_dirent_name("current")?,
+                    ino: 220000 + self.identity.display_pid as u64,
+                    file_type: FileType::Regular,
+                },
+            ))),
+            1 => Ok(Some((
+                2,
+                DirEntry {
+                    name: crate::types::try_dirent_name("exec")?,
+                    ino: 230000 + self.identity.display_pid as u64,
+                    file_type: FileType::Regular,
+                },
+            ))),
+            _ => Ok(None),
+        }
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+struct ProcPidAttrFileInode {
+    fs_id: u64,
+    identity: ProcIdentity,
+    is_exec: bool,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl Inode for ProcPidAttrFileInode {
+    fn ino(&self) -> u64 {
+        let base = if self.is_exec { 230000 } else { 220000 };
+        base + self.identity.display_pid as u64
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
+        let (uid, gid) = get_process_owner(&process)?;
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino(),
+            mode: FileMode::regular(0o666),
+            nlink: 1,
+            uid,
+            gid,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if validate_proc_identity(&self.identity).is_none() {
+            return Err(FsError::PermDenied);
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        if validate_proc_identity(&self.identity).is_none() {
+            return Err(FsError::PermDenied);
+        }
+        let content = if self.is_exec { "" } else { "unconfined\n" };
+        read_from_content(content, offset, buf)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+// ============================================================================
 // /proc/meminfo
 // ============================================================================
 
@@ -4397,6 +5804,10 @@ impl ProcSysDirInode {
                 fs_id: self.fs_id,
                 _heap_charge: Some(charge),
             })?),
+            "net" => Ok(try_new_procfs_arc(|charge| ProcSysNetDirInode {
+                fs_id: self.fs_id,
+                _heap_charge: Some(charge),
+            })?),
             _ => Err(FsError::NotFound),
         }
     }
@@ -4471,6 +5882,14 @@ impl Inode for ProcSysDirInode {
                     file_type: FileType::Directory,
                 },
             ))),
+            3 => Ok(Some((
+                4,
+                DirEntry {
+                    name: crate::types::try_dirent_name("net")?,
+                    ino: 53,
+                    file_type: FileType::Directory,
+                },
+            ))),
             _ => Ok(None),
         }
     }
@@ -4525,6 +5944,59 @@ impl ProcSysKernelDirInode {
             "sched_util_clamp_max" => Ok(try_new_procfs_arc(|charge| ProcSchedSysctlInode {
                 fs_id: self.fs_id,
                 kind: ProcSchedSysctlKind::UclampMax,
+                _heap_charge: Some(charge),
+            })?),
+            "ostype" => Ok(try_new_procfs_arc(|charge| ProcUtsSysctlInode {
+                fs_id: self.fs_id,
+                kind: ProcUtsSysctlKind::Ostype,
+                _heap_charge: Some(charge),
+            })?),
+            "osrelease" => Ok(try_new_procfs_arc(|charge| ProcUtsSysctlInode {
+                fs_id: self.fs_id,
+                kind: ProcUtsSysctlKind::Osrelease,
+                _heap_charge: Some(charge),
+            })?),
+            "hostname" => Ok(try_new_procfs_arc(|charge| ProcUtsSysctlInode {
+                fs_id: self.fs_id,
+                kind: ProcUtsSysctlKind::Hostname,
+                _heap_charge: Some(charge),
+            })?),
+            "domainname" => Ok(try_new_procfs_arc(|charge| ProcUtsSysctlInode {
+                fs_id: self.fs_id,
+                kind: ProcUtsSysctlKind::Domainname,
+                _heap_charge: Some(charge),
+            })?),
+            "linux_compat" => Ok(try_new_procfs_arc(|charge| ProcUtsSysctlInode {
+                fs_id: self.fs_id,
+                kind: ProcUtsSysctlKind::LinuxCompat,
+                _heap_charge: Some(charge),
+            })?),
+            "pid_max" => Ok(try_new_procfs_arc(|charge| ProcStaticTextInode {
+                fs_id: self.fs_id,
+                ino: 38,
+                content: "32768\n",
+                _heap_charge: Some(charge),
+            })?),
+            "threads-max" => Ok(try_new_procfs_arc(|charge| ProcStaticTextInode {
+                fs_id: self.fs_id,
+                ino: 39,
+                content: "32768\n",
+                _heap_charge: Some(charge),
+            })?),
+            "ngroups_max" => Ok(try_new_procfs_arc(|charge| ProcStaticTextInode {
+                fs_id: self.fs_id,
+                ino: 40,
+                content: "65536\n",
+                _heap_charge: Some(charge),
+            })?),
+            "cap_last_cap" => Ok(try_new_procfs_arc(|charge| ProcStaticTextInode {
+                fs_id: self.fs_id,
+                ino: 41,
+                content: "40\n",
+                _heap_charge: Some(charge),
+            })?),
+            "random" => Ok(try_new_procfs_arc(|charge| ProcSysKernelRandomDirInode {
+                fs_id: self.fs_id,
                 _heap_charge: Some(charge),
             })?),
             _ => Err(FsError::NotFound),
@@ -4631,6 +6103,86 @@ impl Inode for ProcSysKernelDirInode {
                     name: crate::types::try_dirent_name("sched_util_clamp_max")?,
                     ino: 25,
                     file_type: FileType::Regular,
+                },
+            ))),
+            7 => Ok(Some((
+                8,
+                DirEntry {
+                    name: crate::types::try_dirent_name("ostype")?,
+                    ino: 33,
+                    file_type: FileType::Regular,
+                },
+            ))),
+            8 => Ok(Some((
+                9,
+                DirEntry {
+                    name: crate::types::try_dirent_name("osrelease")?,
+                    ino: 34,
+                    file_type: FileType::Regular,
+                },
+            ))),
+            9 => Ok(Some((
+                10,
+                DirEntry {
+                    name: crate::types::try_dirent_name("hostname")?,
+                    ino: 35,
+                    file_type: FileType::Regular,
+                },
+            ))),
+            10 => Ok(Some((
+                11,
+                DirEntry {
+                    name: crate::types::try_dirent_name("domainname")?,
+                    ino: 36,
+                    file_type: FileType::Regular,
+                },
+            ))),
+            11 => Ok(Some((
+                12,
+                DirEntry {
+                    name: crate::types::try_dirent_name("linux_compat")?,
+                    ino: 37,
+                    file_type: FileType::Regular,
+                },
+            ))),
+            12 => Ok(Some((
+                13,
+                DirEntry {
+                    name: crate::types::try_dirent_name("pid_max")?,
+                    ino: 38,
+                    file_type: FileType::Regular,
+                },
+            ))),
+            13 => Ok(Some((
+                14,
+                DirEntry {
+                    name: crate::types::try_dirent_name("threads-max")?,
+                    ino: 39,
+                    file_type: FileType::Regular,
+                },
+            ))),
+            14 => Ok(Some((
+                15,
+                DirEntry {
+                    name: crate::types::try_dirent_name("ngroups_max")?,
+                    ino: 40,
+                    file_type: FileType::Regular,
+                },
+            ))),
+            15 => Ok(Some((
+                16,
+                DirEntry {
+                    name: crate::types::try_dirent_name("cap_last_cap")?,
+                    ino: 41,
+                    file_type: FileType::Regular,
+                },
+            ))),
+            16 => Ok(Some((
+                17,
+                DirEntry {
+                    name: crate::types::try_dirent_name("random")?,
+                    ino: 42,
+                    file_type: FileType::Directory,
                 },
             ))),
             _ => Ok(None),
@@ -4860,6 +6412,22 @@ impl ProcSysFsDirInode {
                 fs_id: self.fs_id,
                 _heap_charge: Some(charge),
             })?),
+            "file-max" => Ok(try_new_procfs_arc(|charge| ProcStaticTextInode {
+                fs_id: self.fs_id,
+                ino: 47,
+                content: "65536\n",
+                _heap_charge: Some(charge),
+            })?),
+            "nr_open" => Ok(try_new_procfs_arc(|charge| ProcStaticTextInode {
+                fs_id: self.fs_id,
+                ino: 48,
+                content: "4096\n",
+                _heap_charge: Some(charge),
+            })?),
+            "inotify" => Ok(try_new_procfs_arc(|charge| ProcSysFsInotifyDirInode {
+                fs_id: self.fs_id,
+                _heap_charge: Some(charge),
+            })?),
             _ => Err(FsError::NotFound),
         }
     }
@@ -4909,13 +6477,19 @@ impl Inode for ProcSysFsDirInode {
     }
 
     fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
-        if offset == 0 {
+        let entries: [(&str, u64, FileType); 4] = [
+            ("binfmt_misc", 17, FileType::Directory),
+            ("file-max", 47, FileType::Regular),
+            ("nr_open", 48, FileType::Regular),
+            ("inotify", 49, FileType::Directory),
+        ];
+        if let Some(&(name, ino, file_type)) = entries.get(offset) {
             return Ok(Some((
-                1,
+                offset + 1,
                 DirEntry {
-                    name: crate::types::try_dirent_name("binfmt_misc")?,
-                    ino: 17,
-                    file_type: FileType::Directory,
+                    name: crate::types::try_dirent_name(name)?,
+                    ino,
+                    file_type,
                 },
             )));
         }
@@ -5521,6 +7095,18 @@ impl ProcSysVmDirInode {
                 overcommit: true,
                 _heap_charge: Some(charge),
             })?),
+            "overcommit_memory" => Ok(try_new_procfs_arc(|charge| ProcStaticTextInode {
+                fs_id: self.fs_id,
+                ino: 45,
+                content: "0\n",
+                _heap_charge: Some(charge),
+            })?),
+            "max_map_count" => Ok(try_new_procfs_arc(|charge| ProcStaticTextInode {
+                fs_id: self.fs_id,
+                ino: 46,
+                content: "65536\n",
+                _heap_charge: Some(charge),
+            })?),
             _ => Err(FsError::NotFound),
         }
     }
@@ -5584,6 +7170,22 @@ impl Inode for ProcSysVmDirInode {
                 DirEntry {
                     name: crate::types::try_dirent_name("nr_overcommit_hugepages")?,
                     ino: 29,
+                    file_type: FileType::Regular,
+                },
+            ))),
+            2 => Ok(Some((
+                3,
+                DirEntry {
+                    name: crate::types::try_dirent_name("overcommit_memory")?,
+                    ino: 45,
+                    file_type: FileType::Regular,
+                },
+            ))),
+            3 => Ok(Some((
+                4,
+                DirEntry {
+                    name: crate::types::try_dirent_name("max_map_count")?,
+                    ino: 46,
                     file_type: FileType::Regular,
                 },
             ))),
@@ -5712,6 +7314,41 @@ impl ProcNetDirInode {
                 fs_id: self.fs_id,
                 _heap_charge: Some(charge),
             })?),
+            "dev" => Ok(try_new_procfs_arc(|charge| ProcNetInfoInode {
+                fs_id: self.fs_id,
+                kind: ProcNetInfoKind::Dev,
+                _heap_charge: Some(charge),
+            })?),
+            "route" => Ok(try_new_procfs_arc(|charge| ProcNetInfoInode {
+                fs_id: self.fs_id,
+                kind: ProcNetInfoKind::Route,
+                _heap_charge: Some(charge),
+            })?),
+            "tcp" => Ok(try_new_procfs_arc(|charge| ProcNetInfoInode {
+                fs_id: self.fs_id,
+                kind: ProcNetInfoKind::Tcp,
+                _heap_charge: Some(charge),
+            })?),
+            "udp" => Ok(try_new_procfs_arc(|charge| ProcNetInfoInode {
+                fs_id: self.fs_id,
+                kind: ProcNetInfoKind::Udp,
+                _heap_charge: Some(charge),
+            })?),
+            "unix" => Ok(try_new_procfs_arc(|charge| ProcNetInfoInode {
+                fs_id: self.fs_id,
+                kind: ProcNetInfoKind::Unix,
+                _heap_charge: Some(charge),
+            })?),
+            "if_inet6" => Ok(try_new_procfs_arc(|charge| ProcNetInfoInode {
+                fs_id: self.fs_id,
+                kind: ProcNetInfoKind::IfInet6,
+                _heap_charge: Some(charge),
+            })?),
+            "ipv6_route" => Ok(try_new_procfs_arc(|charge| ProcNetInfoInode {
+                fs_id: self.fs_id,
+                kind: ProcNetInfoKind::Ipv6Route,
+                _heap_charge: Some(charge),
+            })?),
             _ => Err(FsError::NotFound),
         }
     }
@@ -5761,12 +7398,22 @@ impl Inode for ProcNetDirInode {
     }
 
     fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
-        if offset == 0 {
+        let entries: [(&str, u64); 8] = [
+            ("firewall", 12),
+            ("dev", 60),
+            ("route", 61),
+            ("tcp", 62),
+            ("udp", 63),
+            ("unix", 64),
+            ("if_inet6", 65),
+            ("ipv6_route", 66),
+        ];
+        if let Some(&(name, ino)) = entries.get(offset) {
             return Ok(Some((
-                1,
+                offset + 1,
                 DirEntry {
-                    name: crate::types::try_dirent_name("firewall")?,
-                    ino: 12,
+                    name: crate::types::try_dirent_name(name)?,
+                    ino,
                     file_type: FileType::Regular,
                 },
             )));
@@ -8327,7 +9974,7 @@ mod thread_listing_tests {
         assert_eq!(entry.name, "firewall");
         assert_eq!(entry.ino, 12);
         assert_eq!(entry.file_type, FileType::Regular);
-        assert!(net_dir.readdir(1).expect("/proc/net readdir eof").is_none());
+        assert!(net_dir.readdir(8).expect("/proc/net readdir eof").is_none());
 
         let fw = fs
             .lookup(&net_dir, "firewall")
@@ -8556,5 +10203,186 @@ mod thread_listing_tests {
         // Restore defaults cleanly.
         uclamp_max.write_at(0, b"1024\n").expect("reset uclamp_max");
         uclamp_min.write_at(0, b"0\n").expect("reset uclamp_min");
+    }
+
+    #[test]
+    fn proc_runtime_runc_sys_net_and_pid_entries() {
+        let _serial = TEST_LOCK.lock();
+        let proc_fs: Arc<dyn FileSystem> = ProcFs::try_new().expect("procfs fixture");
+        let root = proc_fs.root_inode();
+
+        // Top-level runtime/container entries.
+        let filesystems = read_all(&proc_fs.lookup(&root, "filesystems").expect("filesystems"));
+        assert!(filesystems.contains("tmpfs\n"));
+        assert!(filesystems.contains("overlay\n"));
+        assert!(filesystems.contains("cgroup2\n"));
+        let cgroups = read_all(&proc_fs.lookup(&root, "cgroups").expect("cgroups"));
+        assert!(cgroups.contains("#subsys_name\thierarchy\tnum_cgroups\tenabled"));
+        let stat_txt = read_all(&proc_fs.lookup(&root, "stat").expect("stat"));
+        assert!(stat_txt.contains("cpu "));
+        assert!(stat_txt.contains("btime "));
+        let loadavg = read_all(&proc_fs.lookup(&root, "loadavg").expect("loadavg"));
+        assert!(loadavg.contains("0.00 0.00 0.00"));
+        let devices = read_all(&proc_fs.lookup(&root, "devices").expect("devices"));
+        assert!(devices.contains("Character devices:"));
+        let _modules = read_all(&proc_fs.lookup(&root, "modules").expect("modules"));
+        let _cmdline = read_all(&proc_fs.lookup(&root, "cmdline").expect("cmdline"));
+
+        // /proc/sys/kernel/* & random/*
+        let sys_dir = proc_fs.lookup(&root, "sys").expect("sys");
+        let kernel_dir = proc_fs.lookup(&sys_dir, "kernel").expect("sys/kernel");
+        let cap_last = read_all(&proc_fs.lookup(&kernel_dir, "cap_last_cap").expect("cap_last_cap"));
+        assert_eq!(cap_last, "40\n");
+        let pid_max = read_all(&proc_fs.lookup(&kernel_dir, "pid_max").expect("pid_max"));
+        assert_eq!(pid_max, "32768\n");
+        let random_dir = proc_fs.lookup(&kernel_dir, "random").expect("sys/kernel/random");
+        let uuid = read_all(&proc_fs.lookup(&random_dir, "uuid").expect("uuid"));
+        assert_eq!(uuid.trim().len(), 36);
+        assert_eq!(uuid.as_bytes()[8], b'-');
+        assert_eq!(uuid.as_bytes()[14], b'4');
+        let boot_id = read_all(&proc_fs.lookup(&random_dir, "boot_id").expect("boot_id"));
+        assert_eq!(boot_id.trim().len(), 36);
+
+        let linux_compat = proc_fs.lookup(&kernel_dir, "linux_compat").expect("linux_compat");
+        let ostype = proc_fs.lookup(&kernel_dir, "ostype").expect("ostype");
+        let osrelease = proc_fs.lookup(&kernel_dir, "osrelease").expect("osrelease");
+        assert_eq!(read_all(&linux_compat), "0\n");
+        assert_eq!(read_all(&ostype), "Zero-OS\n");
+        // Without a privileged caller, sysctl writes fail closed.
+        process::set_current_pid(None);
+        assert!(matches!(
+            linux_compat.write_at(0, b"1\n"),
+            Err(FsError::PermDenied)
+        ));
+
+        // Mount a temporary root process in PROCESS_TABLE to test privileged sysctls & /proc/<pid>/*.
+        let pid = {
+            let table = PROCESS_TABLE.lock();
+            (64..(64 + 256))
+                .find(|&p| table.get(p).is_none_or(Option::is_none))
+                .expect("free pid slot")
+        };
+        let proc_arc =
+            Process::try_new_pcb(pid, 1, ProcessNameSnapshot::from_parts("runc-test", ""), 120)
+                .expect("test pcb");
+        {
+            let mut g = proc_arc.lock();
+            g.state = ProcessState::Ready;
+            g.user_ns = user_namespace::root_user_namespace();
+            g.user_ns_for_children = user_namespace::root_user_namespace();
+            g.environ
+                .try_extend_from_slice(b"PATH=/usr/bin\0HOME=/root\0")
+                .expect("seed environ");
+            g.shared_credentials().hosted_mutate_credentials(|c| {
+                c.uid = 0;
+                c.euid = 0;
+                c.suid = 0;
+                c.gid = 0;
+                c.egid = 0;
+                c.sgid = 0;
+                c.cap_effective = u64::MAX;
+                c.cap_permitted = u64::MAX;
+            });
+        }
+        {
+            let mut table = PROCESS_TABLE.lock();
+            if table.len() <= pid {
+                let missing = pid + 1 - table.len();
+                table.try_reserve_exact(missing).expect("reserve table");
+                while table.len() <= pid {
+                    table.push_reserved(None).expect("push slot");
+                }
+            }
+            table[pid] = Some(proc_arc.clone());
+        }
+        process::set_current_pid(Some(pid));
+        struct PidCleanup(usize);
+        impl Drop for PidCleanup {
+            fn drop(&mut self) {
+                kernel_core::uts_namespace::root_uts_namespace().set_linux_compat(false);
+                process::set_current_pid(None);
+                let detached = PROCESS_TABLE.lock()[self.0].take();
+                drop(detached);
+            }
+        }
+        let _cleanup = PidCleanup(pid);
+
+        // Privileged linux_compat round-trip (restore afterwards).
+        linux_compat.write_at(0, b"1\n").expect("enable linux_compat");
+        assert_eq!(read_all(&linux_compat), "1\n");
+        assert_eq!(read_all(&ostype), "Linux\n");
+        assert_eq!(read_all(&osrelease), "6.12.0-nilix\n");
+        linux_compat.write_at(0, b"0\n").expect("restore linux_compat");
+        assert_eq!(read_all(&ostype), "Zero-OS\n");
+
+        // /proc/sys/vm/*, /proc/sys/fs/*, /proc/sys/net/*
+        let vm_dir = proc_fs.lookup(&sys_dir, "vm").expect("sys/vm");
+        assert_eq!(
+            read_all(&proc_fs.lookup(&vm_dir, "max_map_count").expect("max_map_count")),
+            "65536\n"
+        );
+        let fs_dir = proc_fs.lookup(&sys_dir, "fs").expect("sys/fs");
+        let inotify_dir = proc_fs.lookup(&fs_dir, "inotify").expect("sys/fs/inotify");
+        assert_eq!(
+            read_all(&proc_fs.lookup(&inotify_dir, "max_user_watches").expect("max_user_watches")),
+            "65536\n"
+        );
+        let sys_net = proc_fs.lookup(&sys_dir, "net").expect("sys/net");
+        let ipv4_dir = proc_fs.lookup(&sys_net, "ipv4").expect("sys/net/ipv4");
+        let ip_forward = proc_fs.lookup(&ipv4_dir, "ip_forward").expect("ip_forward");
+        let orig_fwd = read_all(&ip_forward);
+        ip_forward.write_at(0, b"1\n").expect("enable ip_forward");
+        assert_eq!(read_all(&ip_forward), "1\n");
+        ip_forward.write_at(0, orig_fwd.as_bytes()).expect("restore ip_forward");
+
+        // /proc/net/{dev,route,tcp,udp,unix,if_inet6,ipv6_route}
+        let net_dir = proc_fs.lookup(&root, "net").expect("proc/net");
+        let net_dev = read_all(&proc_fs.lookup(&net_dir, "dev").expect("net/dev"));
+        assert!(net_dev.contains("Inter-|"));
+        assert!(net_dev.contains("lo:"));
+        let net_route = read_all(&proc_fs.lookup(&net_dir, "route").expect("net/route"));
+        assert!(net_route.contains("Iface\tDestination"));
+        assert!(read_all(&proc_fs.lookup(&net_dir, "tcp").expect("net/tcp")).contains("local_address"));
+        assert!(read_all(&proc_fs.lookup(&net_dir, "udp").expect("net/udp")).contains("local_address"));
+        assert!(read_all(&proc_fs.lookup(&net_dir, "unix").expect("net/unix")).contains("Num"));
+
+        // /proc/<pid>/{comm,setgroups,oom_score_adj,environ,cwd,root,attr/current,status}
+        let pid_dir = proc_fs
+            .lookup(&root, &alloc::format!("{pid}"))
+            .expect("lookup /proc/<pid>");
+        let comm = proc_fs.lookup(&pid_dir, "comm").expect("comm");
+        assert_eq!(read_all(&comm), "runc-test\n");
+        let env_inode = proc_fs.lookup(&pid_dir, "environ").expect("environ");
+        let mut env_buf = [0u8; 64];
+        let env_n = env_inode.read_at(0, &mut env_buf).expect("read environ");
+        assert_eq!(&env_buf[..env_n], b"PATH=/usr/bin\0HOME=/root\0");
+        let oom = proc_fs.lookup(&pid_dir, "oom_score_adj").expect("oom_score_adj");
+        assert_eq!(read_all(&oom), "0\n");
+        oom.write_at(0, b"-500\n").expect("set oom_score_adj");
+        assert_eq!(read_all(&oom), "-500\n");
+        let setgroups = proc_fs.lookup(&pid_dir, "setgroups").expect("setgroups");
+        assert_eq!(read_all(&setgroups), "allow\n");
+        setgroups.write_at(0, b"deny\n").expect("deny setgroups");
+        assert_eq!(read_all(&setgroups), "deny\n");
+        let status_txt = read_all(&proc_fs.lookup(&pid_dir, "status").expect("status"));
+        assert!(status_txt.contains("CapEff:\t"));
+        assert!(status_txt.contains("CapBnd:\t"));
+        assert!(status_txt.contains("CapAmb:\t"));
+        assert!(status_txt.contains("NoNewPrivs:\t"));
+        assert!(status_txt.contains("Seccomp:\t"));
+        let attr_dir = proc_fs.lookup(&pid_dir, "attr").expect("attr");
+        assert_eq!(
+            read_all(&proc_fs.lookup(&attr_dir, "current").expect("attr/current")),
+            "unconfined\n"
+        );
+        let cwd_inode = proc_fs.lookup(&pid_dir, "cwd").expect("cwd");
+        assert!(cwd_inode.stat().expect("stat cwd").mode.is_symlink());
+        assert_eq!(read_all(&cwd_inode), "/");
+        let root_inode = proc_fs.lookup(&pid_dir, "root").expect("root");
+        assert!(root_inode.stat().expect("stat root").mode.is_symlink());
+        assert_eq!(read_all(&root_inode), "/");
+
+        drop(_cleanup);
+        drop(proc_arc);
     }
 }

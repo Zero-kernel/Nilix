@@ -737,6 +737,7 @@ pub(super) static DEFAULT_UTS_BYTES: [u8; 390] = build_default_uts_bytes();
 #[inline(always)]
 pub(super) fn is_uts_modified() -> bool {
     UTS_MODIFIED.load(core::sync::atomic::Ordering::Acquire)
+        || crate::uts_namespace::uts_identity_modified()
 }
 
 /// Linux `CAP_SYS_ADMIN` / `CAP_SYS_BOOT` / `CAP_SYSLOG` numbers.
@@ -787,14 +788,14 @@ pub(super) fn sys_uname(buf: *mut UtsName) -> SyscallResult {
     }
 
     let mut uts = UtsName::default();
-    fill_field(&mut uts.sysname, "Zero-OS");
-    fill_field(&mut uts.release, "0.6.5");
-    fill_field(&mut uts.version, "Security Foundation Phase A");
     fill_field(&mut uts.machine, "x86_64");
     {
         let uts_ns =
             crate::current_uts_ns().unwrap_or_else(crate::uts_namespace::root_uts_namespace);
         let strings = uts_ns.read_strings();
+        uts.sysname = strings.sysname;
+        uts.release = strings.release;
+        uts.version = strings.version;
         uts.nodename = strings.nodename;
         uts.domainname = strings.domainname;
     }

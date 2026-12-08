@@ -1113,6 +1113,36 @@ pub(super) fn exec_from_bytes(
     // builder contract is unchanged (shared with the boot Ring-3 / musl gate).
     let execfn_ref: &[u8] = &execfn;
 
+    // Build bounded NUL-separated `/proc/<pid>/environ` snapshot (<= 16 KiB)
+    // before the point of no return so commit under the Process lock is a pure move.
+    const MAX_PROC_ENVIRON_BYTES: usize = 16 * 1024;
+    let mut prepared_environ = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+    {
+        let mut total = 0usize;
+        for entry in envp_vec.iter() {
+            let need = entry.len().saturating_add(1);
+            if total.saturating_add(need) > MAX_PROC_ENVIRON_BYTES {
+                break;
+            }
+            total += need;
+        }
+        if total > 0 && prepared_environ.try_reserve(total).is_ok() {
+            let mut written = 0usize;
+            for entry in envp_vec.iter() {
+                let need = entry.len().saturating_add(1);
+                if written.saturating_add(need) > total {
+                    break;
+                }
+                if prepared_environ.try_extend_from_slice(entry).is_err()
+                    || prepared_environ.try_push(0).is_err()
+                {
+                    break;
+                }
+                written += need;
+            }
+        }
+    }
+
     let stack_layout = crate::user_stack::build_initial_user_stack(
         &load_result,
         &argv_vec,
@@ -1223,6 +1253,7 @@ pub(super) fn exec_from_bytes(
         old_uffd_ranges,
         exec_tgid,
         displaced_exe_path,
+        displaced_environ,
         displaced_lsm_attrs,
         vfork_parent_to_wake,
     ) = {
@@ -1612,6 +1643,7 @@ pub(super) fn exec_from_bytes(
         // pure move (no allocation) under this same already-held Process lock.
         proc.commit_prepared_name(comm_name);
         let displaced_exe_path = proc.commit_prepared_exe_path(prepared_exe_path);
+        let displaced_environ = core::mem::replace(&mut proc.environ, prepared_environ);
         let displaced_lsm_attrs = if let Some(next_attrs) = prepared_lsm_attrs {
             core::mem::replace(&mut proc.lsm_attrs, next_attrs)
         } else {
@@ -1627,11 +1659,13 @@ pub(super) fn exec_from_bytes(
             old_uffd_ranges,
             exec_tgid,
             displaced_exe_path,
+            displaced_environ,
             displaced_lsm_attrs,
             vfork_parent_to_wake,
         )
     };
     drop(displaced_exe_path);
+    drop(displaced_environ);
     drop(displaced_lsm_attrs);
 
     // Commit post-exec saved/effective setuid/setgid credentials outside

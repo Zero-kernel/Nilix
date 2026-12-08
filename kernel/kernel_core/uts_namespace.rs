@@ -37,6 +37,22 @@ static UTS_NS_COUNT: AtomicU32 = AtomicU32::new(1);
 /// Next available UTS namespace ID (starts at 1, 0 is reserved for root).
 static NEXT_UTS_NS_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Set once any UTS namespace mutates its identity (`sysname`/`release`/`version`/`nodename`/`domainname`).
+static UTS_IDENTITY_MODIFIED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Returns `true` if any UTS namespace identity field has been modified from boot defaults.
+#[inline]
+pub fn uts_identity_modified() -> bool {
+    UTS_IDENTITY_MODIFIED.load(Ordering::Acquire)
+}
+
+/// Mark UTS identity as modified so `sys_uname` reads live `UtsNamespace` strings.
+#[inline]
+pub fn mark_uts_identity_modified() {
+    UTS_IDENTITY_MODIFIED.store(true, Ordering::Release);
+}
+
 // ============================================================================
 // Error Types
 // ============================================================================
@@ -58,33 +74,36 @@ pub enum UtsNsError {
 // UTS Strings Storage
 // ============================================================================
 
-/// Fixed-size UTS hostname / NIS domainname storage (zero heap allocation).
+/// Fixed-size UTS identity storage (zero heap allocation).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct UtsStrings {
+    pub sysname: [u8; 65],
+    pub release: [u8; 65],
+    pub version: [u8; 65],
     pub nodename: [u8; 65],
     pub domainname: [u8; 65],
 }
 
+const fn copy_uts_field(src: &[u8]) -> [u8; 65] {
+    let mut out = [0u8; 65];
+    let len = if src.len() < 64 { src.len() } else { 64 };
+    let mut i = 0;
+    while i < len {
+        out[i] = src[i];
+        i += 1;
+    }
+    out
+}
+
 impl UtsStrings {
-    /// Initial default strings (`zero-node` / `(none)`).
+    /// Initial default strings (`Zero-OS` / `0.6.5` / `zero-node` / `(none)`).
     pub const fn default_init() -> Self {
-        let mut nodename = [0u8; 65];
-        let default_host = b"zero-node";
-        let mut i = 0;
-        while i < default_host.len() {
-            nodename[i] = default_host[i];
-            i += 1;
-        }
-        let mut domainname = [0u8; 65];
-        let default_dom = b"(none)";
-        let mut j = 0;
-        while j < default_dom.len() {
-            domainname[j] = default_dom[j];
-            j += 1;
-        }
         Self {
-            nodename,
-            domainname,
+            sysname: copy_uts_field(b"Zero-OS"),
+            release: copy_uts_field(b"0.6.5"),
+            version: copy_uts_field(b"Security Foundation Phase A"),
+            nodename: copy_uts_field(b"zero-node"),
+            domainname: copy_uts_field(b"(none)"),
         }
     }
 }
@@ -240,12 +259,51 @@ impl UtsNamespace {
     #[inline]
     pub fn set_nodename(&self, nodename: [u8; 65]) {
         self.strings.write().nodename = nodename;
+        mark_uts_identity_modified();
     }
 
     /// Update `domainname` in this UTS namespace.
     #[inline]
     pub fn set_domainname(&self, domainname: [u8; 65]) {
         self.strings.write().domainname = domainname;
+        mark_uts_identity_modified();
+    }
+
+    /// Update `sysname` (`ostype`) in this UTS namespace.
+    #[inline]
+    pub fn set_sysname(&self, sysname: [u8; 65]) {
+        self.strings.write().sysname = sysname;
+        mark_uts_identity_modified();
+    }
+
+    /// Update `release` (`osrelease`) in this UTS namespace.
+    #[inline]
+    pub fn set_release(&self, release: [u8; 65]) {
+        self.strings.write().release = release;
+        mark_uts_identity_modified();
+    }
+
+    /// Toggle Linux-compatible `uname(2)` identity (`Linux` / `6.12.0-nilix`)
+    /// vs native Nilix identity (`Zero-OS` / `0.6.5`).
+    pub fn set_linux_compat(&self, enabled: bool) {
+        let mut s = self.strings.write();
+        if enabled {
+            s.sysname = copy_uts_field(b"Linux");
+            s.release = copy_uts_field(b"6.12.0-nilix");
+            s.version = copy_uts_field(b"#1 SMP PREEMPT_DYNAMIC Nilix");
+        } else {
+            s.sysname = copy_uts_field(b"Zero-OS");
+            s.release = copy_uts_field(b"0.6.5");
+            s.version = copy_uts_field(b"Security Foundation Phase A");
+        }
+        mark_uts_identity_modified();
+    }
+
+    /// True if this UTS namespace currently advertises `sysname == "Linux"`.
+    #[inline]
+    pub fn is_linux_compat(&self) -> bool {
+        let s = self.strings.read();
+        s.sysname[..6] == *b"Linux\0"
     }
 }
 
@@ -402,5 +460,36 @@ mod tests {
         assert_eq!(&root.read_strings().domainname[..6], b"(none)");
         assert_eq!(child.read_strings().nodename, host_b);
         assert_eq!(child.read_strings().domainname, dom_b);
+    }
+
+    #[test]
+    fn uts_linux_compat_and_ostype_osrelease_isolation() {
+        fn field_str(buf: &[u8; 65]) -> &str {
+            let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            core::str::from_utf8(&buf[..len]).expect("uts ascii")
+        }
+
+        let root = Arc::new(UtsNamespace::new_root());
+        assert!(!root.is_linux_compat());
+        assert_eq!(field_str(&root.read_strings().sysname), "Zero-OS");
+        assert_eq!(field_str(&root.read_strings().release), "0.6.5");
+
+        let child = clone_uts_namespace(Arc::clone(&root)).expect("clone child uts");
+        child.set_linux_compat(true);
+        assert!(child.is_linux_compat());
+        assert_eq!(field_str(&child.read_strings().sysname), "Linux");
+        assert_eq!(field_str(&child.read_strings().release), "6.12.0-nilix");
+        assert!(!root.is_linux_compat());
+        assert_eq!(field_str(&root.read_strings().sysname), "Zero-OS");
+
+        let mut custom_rel = [0u8; 65];
+        custom_rel[..13].copy_from_slice(b"6.12.0-custom");
+        child.set_release(custom_rel);
+        assert_eq!(field_str(&child.read_strings().release), "6.12.0-custom");
+
+        child.set_linux_compat(false);
+        assert!(!child.is_linux_compat());
+        assert_eq!(field_str(&child.read_strings().sysname), "Zero-OS");
+        assert_eq!(field_str(&child.read_strings().release), "0.6.5");
     }
 }

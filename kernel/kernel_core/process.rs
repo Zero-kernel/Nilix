@@ -6485,6 +6485,9 @@ pub struct Process {
     /// Inherited hint indicating an ancestor in the same PID namespace is a subreaper.
     pub has_child_subreaper: bool,
 
+    /// Bounded NUL-separated `envp` snapshot captured at `execve` for `/proc/<pid>/environ`.
+    pub environ: AdmittedVec<u8>,
+
     // ========== 堆管理 (brk) — moved to MmState ==========
 
     // ========== TLS 支持 ==========
@@ -7441,6 +7444,7 @@ impl Process {
                 pdeathsig: _,
                 is_child_subreaper: _,
                 has_child_subreaper: _,
+                environ: _,
                 fs_base: _,
                 gs_base: _,
                 clear_child_tid: _,
@@ -7645,6 +7649,7 @@ impl Process {
         addr_of_mut!((*dst).pdeathsig).write(0);
         addr_of_mut!((*dst).is_child_subreaper).write(false);
         addr_of_mut!((*dst).has_child_subreaper).write(false);
+        addr_of_mut!((*dst).environ).write(AdmittedVec::new(HeapClass::CoreProcess));
         // TLS 支持
         addr_of_mut!((*dst).fs_base).write(0);
         addr_of_mut!((*dst).gs_base).write(0);
@@ -10897,6 +10902,7 @@ fn try_pop_recycled_pcb_for_fork(
                 pdeathsig: _,
                 is_child_subreaper: _,
                 has_child_subreaper: _,
+                environ: _,
                 fs_base: _,
                 gs_base: _,
                 clear_child_tid: _,
@@ -11075,6 +11081,7 @@ fn try_pop_recycled_pcb_for_fork(
         proc.pdeathsig = 0;
         proc.is_child_subreaper = false;
         proc.has_child_subreaper = false;
+        proc.environ = AdmittedVec::new(HeapClass::CoreProcess);
         proc.fs_base = 0;
         proc.gs_base = 0;
         proc.clear_child_tid = 0;
