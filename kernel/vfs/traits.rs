@@ -254,6 +254,7 @@ pub trait FileSystem: Send + Sync {
             "tracefs" => 0x7472_6163_i64,  // TRACEFS_MAGIC
             "ext2" | "ext4" => 0xef53_i64, // EXT2/EXT4_SUPER_MAGIC
             "vfat" | "fat32" | "msdos" => crate::fat32::MSDOS_SUPER_MAGIC,
+            "squashfs" => i64::from(crate::squashfs::SQUASHFS_MAGIC),
             "fuse" | "fuseblk" => crate::fuse::FUSE_SUPER_MAGIC,
             "overlay" => crate::overlayfs::OVERLAYFS_SUPER_MAGIC,
             _ => 0x5a45_524f_i64, // "ZERO" fallback magic

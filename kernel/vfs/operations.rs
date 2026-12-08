@@ -3275,6 +3275,45 @@ impl Vfs {
                 )
                 .map_err(crate::manager::fs_error_to_syscall)?
             }
+            "squashfs" => {
+                // SquashFS is inherently read-only (Linux `squashfs_fill_super` sets SB_RDONLY).
+                mount_flags |= MS_RDONLY;
+                if let Some(opts) = non_empty_data {
+                    for tok in opts.split(',').filter(|t| !t.is_empty()) {
+                        match tok {
+                            "ro" => {}
+                            "nosuid" => mount_flags |= MS_NOSUID,
+                            "nodev" => mount_flags |= MS_NODEV,
+                            "noexec" => mount_flags |= MS_NOEXEC,
+                            "errors=continue" | "errors=panic" => {}
+                            _ => return Err(SyscallError::EINVAL),
+                        }
+                    }
+                }
+                let src_path = source
+                    .filter(|s| !s.is_empty())
+                    .ok_or(SyscallError::EINVAL)?;
+                let src_inode = self
+                    .lookup_path(src_path)
+                    .map_err(crate::manager::fs_error_to_syscall)?;
+                let blk_dev = crate::devfs::block_device_from_inode(src_inode.as_ref())
+                    .ok_or(SyscallError::EINVAL)?;
+                let lease_key = Arc::as_ptr(&blk_dev) as *const () as usize;
+                let parent_lease_key = blk_dev
+                    .parent_name()
+                    .and_then(block::get_device)
+                    .map(|p| Arc::as_ptr(&p) as *const () as usize)
+                    .unwrap_or(0);
+                let mount_dev: Arc<dyn block::BlockDevice> =
+                    Arc::try_new(ReadOnlyBlockDevice { inner: blk_dev })
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                crate::squashfs::SquashFs::mount_with_lease_keys(
+                    mount_dev,
+                    lease_key,
+                    parent_lease_key,
+                )
+                .map_err(crate::manager::fs_error_to_syscall)?
+            }
             s if s == "fuse" || s == "fuseblk" || s.starts_with("fuse.") => {
                 let data_str = non_empty_data.ok_or(SyscallError::EINVAL)?;
                 let mut fuse_opts = crate::fuse::parse_fuse_mount_options(data_str)?;
@@ -11022,6 +11061,7 @@ impl Vfs {
                                         "hugetlbfs" => 0x9584_58f6,
                                         "ext2" | "ext4" => 0xef53,
                                         "vfat" | "fat32" | "msdos" => 0x4d44,
+                                        "squashfs" => u64::from(crate::squashfs::SQUASHFS_MAGIC),
                                         "fuse" | "fuseblk" | "virtiofs" => 0x6573_5546,
                                         "proc" | "procfs" => 0x9fa0,
                                         "overlay" => 0x794c_7630,
@@ -11216,6 +11256,7 @@ impl Vfs {
                 "hugetlbfs" => 0x9584_58f6,
                 "ext2" | "ext4" => 0xef53,
                 "vfat" | "fat32" | "msdos" => 0x4d44,
+                "squashfs" => u64::from(crate::squashfs::SQUASHFS_MAGIC),
                 "fuse" | "fuseblk" => 0x6573_5546,
                 "proc" | "procfs" => 0x9fa0,
                 "overlay" => 0x794c_7630,
