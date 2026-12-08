@@ -842,7 +842,19 @@ fn handle_net_ioctl(cmd: u64, arg: u64) -> SyscallResult {
                     ns.set_eth0_txqlen(qlen as u32);
                     Ok(0)
                 }
-                Err(_) => Err(SyscallError::ENODEV),
+                Err(_) => {
+                    let name = parse_ifname(&ifr.ifr_name).ok_or(SyscallError::ENODEV)?;
+                    let ns_id = ns.id().0;
+                    if net::veth::lookup_veth_by_name(ns_id, name).is_ok()
+                        || net::bridge::lookup_bridge_by_name(ns_id, name).is_ok()
+                        || net::tuntap::lookup_tuntap_by_name(ns_id, name).is_ok()
+                        || net::vlan::lookup_vlan_by_name(ns_id, name).is_ok()
+                    {
+                        Err(SyscallError::EOPNOTSUPP)
+                    } else {
+                        Err(SyscallError::ENODEV)
+                    }
+                }
             }
         }
         SIOCGIFHWADDR => {

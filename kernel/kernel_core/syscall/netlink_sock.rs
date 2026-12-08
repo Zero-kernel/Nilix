@@ -122,11 +122,12 @@ pub(super) fn sys_netlink_socket(type_: i32, protocol: i32) -> SyscallResult {
 
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
-    let (tgid, net_ns, cap_authority, credentials) = {
+    let (tgid, net_ns, user_ns, cap_authority, credentials) = {
         let proc = process.lock();
         (
             proc.tgid,
             Arc::clone(&proc.net_ns),
+            Arc::clone(&proc.user_ns),
             proc.capability_table_authority(),
             proc.shared_credentials(),
         )
@@ -158,7 +159,8 @@ pub(super) fn sys_netlink_socket(type_: i32, protocol: i32) -> SyscallResult {
     } else {
         0
     };
-    let sock = netlink::create_netlink_socket(net_ns, clean_ty, proto, status_flags)?;
+    let sock =
+        netlink::create_netlink_socket_in_user_ns(net_ns, user_ns, clean_ty, proto, status_flags)?;
 
     let rights = cap::CapRights::READ | cap::CapRights::WRITE | cap::CapRights::BIND;
     let cap_entry = cap::CapEntry::with_flags(

@@ -1145,6 +1145,7 @@ pub(super) struct PreparedSocketPublication<'a> {
     pub(super) fd_reservation: FdPublicationReservation,
     pub(super) capability: AuthorizedCapReservation<'a>,
     pub(super) net_ns_id: cap::NamespaceId,
+    pub(super) owner_host_uid: Option<u32>,
 }
 
 impl PreparedSocketPublication<'_> {
@@ -1171,6 +1172,7 @@ impl PreparedSocketPublication<'_> {
             fd_reservation,
             capability,
             net_ns_id: _,
+            owner_host_uid: _,
         } = self;
         socket.set_file_status_flags(if nonblocking {
             crate::process::FILE_STATUS_NONBLOCK
@@ -1340,21 +1342,26 @@ pub(super) fn sys_socket(domain: i32, type_: i32, protocol: i32) -> SyscallResul
                     crate::process::FileDescriptor::try_prepare(mm::HeapClass::SocketObject)
                         .map_err(|_| SyscallError::ENOMEM)?;
                 let fd_reservation = FdPublicationReservation::try_new(process.clone(), cloexec)?;
-                let (capability, net_ns_id) = {
+                let (capability, net_ns_id, owner_host_uid) = {
                     let proc = process.lock();
                     let net_ns_id = proc.net_ns.id();
+                    let owner_host_uid = {
+                        let creds = credential_authorization.read();
+                        proc.user_ns.map_uid_from_ns(creds.euid)
+                    };
                     let capability = prepare_cap_allocation_authorized(
                         &proc,
                         &cap_authority,
                         credential_authorization,
                     )?;
-                    (capability, net_ns_id)
+                    (capability, net_ns_id, owner_host_uid)
                 };
                 Ok(PreparedSocketPublication {
                     descriptor,
                     fd_reservation,
                     capability,
                     net_ns_id,
+                    owner_host_uid,
                 })
             },
             |prepared| {
@@ -1367,15 +1374,17 @@ pub(super) fn sys_socket(domain: i32, type_: i32, protocol: i32) -> SyscallResul
                     creator: *prepared.process_context(),
                     secmark: 0,
                 };
-                match (ty, proto) {
+                let sock = match (ty, proto) {
                     (net::SocketType::Dgram, net::SocketProtocol::Udp) => net::socket_table()
                         .create_udp_socket_in_domain(domain_val, label, prepared.net_ns_id())
-                        .map_err(socket_error_to_syscall),
+                        .map_err(socket_error_to_syscall)?,
                     (net::SocketType::Stream, net::SocketProtocol::Tcp) => net::socket_table()
                         .create_tcp_socket_in_domain(domain_val, label, prepared.net_ns_id())
-                        .map_err(socket_error_to_syscall),
-                    _ => Err(SyscallError::EPROTONOSUPPORT),
-                }
+                        .map_err(socket_error_to_syscall)?,
+                    _ => return Err(SyscallError::EPROTONOSUPPORT),
+                };
+                sock.set_owner_host_uid(prepared.owner_host_uid);
+                Ok(sock)
             },
         )?;
         (pair, rights)
@@ -1419,6 +1428,7 @@ pub(super) fn prepare_accept_publication<'a>(
         fd_reservation,
         capability,
         net_ns_id,
+        owner_host_uid: None,
     })
 }
 
@@ -6617,7 +6627,7 @@ pub(super) fn sys_setsockopt(
                 return Err(SyscallError::ENOPROTOOPT);
             }
             let val = read_i32_opt()?;
-            if !(1..=255).contains(&val) {
+            if !(1..=127).contains(&val) {
                 return Err(SyscallError::EINVAL);
             }
             socket.set_tcp_syncnt(val as u8);
@@ -6710,7 +6720,9 @@ pub(super) fn sys_setsockopt(
             Ok(0)
         }
         (IPPROTO_IP, IP_TOS) => {
-            let val = if optlen == 1 {
+            let val = if optlen == 0 {
+                0u8
+            } else if optlen < 4 {
                 if optval.is_null() {
                     return Err(SyscallError::EFAULT);
                 }
@@ -7096,7 +7108,7 @@ pub(super) fn sys_getsockopt(
         ResolvedSocketMeta::Inet { socket, .. } => socket,
     };
 
-    if optval.is_null() || optlen.is_null() {
+    if optlen.is_null() {
         return Err(SyscallError::EFAULT);
     }
 
@@ -7111,6 +7123,9 @@ pub(super) fn sys_getsockopt(
     let write_bytes = |data: &[u8]| -> SyscallResult {
         let write_len = core::cmp::min(provided_len as usize, data.len());
         if write_len > 0 {
+            if optval.is_null() {
+                return Err(SyscallError::EFAULT);
+            }
             validate_user_ptr_mut(optval, write_len)?;
             copy_to_user(optval, &data[..write_len])?;
         }
@@ -7159,6 +7174,9 @@ pub(super) fn sys_getsockopt(
             let needed = len + 1;
             if (provided_len as usize) < needed {
                 return Err(SyscallError::EINVAL);
+            }
+            if optval.is_null() {
+                return Err(SyscallError::EFAULT);
             }
             let mut out = [0u8; 17];
             out[..len].copy_from_slice(&name_buf[..len]);
@@ -7308,6 +7326,9 @@ pub(super) fn sys_getsockopt(
             if (provided_len as usize) < crate::netlink::IPT_GETINFO_LEN {
                 return Err(SyscallError::EINVAL);
             }
+            if optval.is_null() {
+                return Err(SyscallError::EFAULT);
+            }
             validate_user_ptr_mut(optval, crate::netlink::IPT_GETINFO_LEN)?;
             let mut info = [0u8; crate::netlink::IPT_GETINFO_LEN];
             copy_from_user(&mut info, optval as *const u8)?;
@@ -7320,6 +7341,9 @@ pub(super) fn sys_getsockopt(
             }
             if (provided_len as usize) < crate::netlink::IPT_GET_ENTRIES_HDR_LEN {
                 return Err(SyscallError::EINVAL);
+            }
+            if optval.is_null() {
+                return Err(SyscallError::EFAULT);
             }
             validate_user_ptr_mut(optval, provided_len as usize)?;
             let mut hdr = [0u8; crate::netlink::IPT_GET_ENTRIES_HDR_LEN];
@@ -7362,6 +7386,9 @@ pub(super) fn sys_getsockopt(
             }
             if (provided_len as usize) < 30 {
                 return Err(SyscallError::EINVAL);
+            }
+            if optval.is_null() {
+                return Err(SyscallError::EFAULT);
             }
             validate_user_ptr(optval as *const u8, 30)?;
             let mut rev_buf = [0u8; 30];

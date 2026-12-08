@@ -2151,6 +2151,8 @@ pub struct SocketState {
     opt_tcp_defer_accept: AtomicU32,
     /// Socket option: TCP_WINDOW_CLAMP in bytes (default 0 = unclamped)
     opt_tcp_window_clamp: AtomicU32,
+    /// Canonical host UID of socket creator (`u32::MAX` = unmapped/unknown)
+    owner_host_uid: AtomicU32,
     /// Socket option: SO_BINDTODEVICE bound interface index (0 = unbound)
     opt_bind_ifindex: AtomicU32,
     /// Socket option: SO_BINDTODEVICE bound interface name `(buf, len)` (inline, 0 heap)
@@ -2267,12 +2269,13 @@ impl SocketState {
             opt_ip_recverr: AtomicBool::new(false),
             opt_ipv6_recverr: AtomicBool::new(false),
             opt_tcp_cork: AtomicBool::new(false),
-            opt_tcp_quickack: AtomicBool::new(false),
+            opt_tcp_quickack: AtomicBool::new(true),
             opt_tcp_user_timeout: AtomicU32::new(0),
             opt_tcp_syncnt: AtomicU8::new(6),
             opt_tcp_linger2: AtomicI32::new(60),
             opt_tcp_defer_accept: AtomicU32::new(0),
             opt_tcp_window_clamp: AtomicU32::new(0),
+            owner_host_uid: AtomicU32::new(u32::MAX),
             opt_bind_ifindex: AtomicU32::new(0),
             opt_bind_ifname: Mutex::new(([0u8; 16], 0)),
             opt_pending_error: AtomicI32::new(0),
@@ -2538,62 +2541,109 @@ impl SocketState {
         }
     }
 
+    /// Canonical host UID of this socket's owner (`None` if unmapped).
+    #[inline]
+    pub fn owner_host_uid(&self) -> Option<u32> {
+        let raw = self.owner_host_uid.load(Ordering::Acquire);
+        if raw == u32::MAX {
+            None
+        } else {
+            Some(raw)
+        }
+    }
+
+    /// Set the canonical host UID of this socket's owner (`None` = unmapped).
+    #[inline]
+    pub fn set_owner_host_uid(&self, uid: Option<u32>) {
+        let raw = match uid {
+            Some(u) if u != u32::MAX => u,
+            _ => u32::MAX,
+        };
+        self.owner_host_uid.store(raw, Ordering::Release);
+    }
+
+    fn build_tcp_info_listen(&self) -> TcpInfoSnapshot {
+        TcpInfoSnapshot {
+            state: LINUX_TCP_LISTEN,
+            snd_mss: crate::tcp::TCP_DEFAULT_MSS as u32,
+            rcv_mss: crate::tcp::TCP_DEFAULT_MSS as u32,
+            pmtu: 1500,
+            advmss: crate::tcp::TCP_DEFAULT_MSS as u32,
+            reordering: 3,
+            rcv_space: self.rcvbuf(),
+            ..TcpInfoSnapshot::default()
+        }
+    }
+
+    fn build_tcp_info_close(&self) -> TcpInfoSnapshot {
+        TcpInfoSnapshot {
+            state: LINUX_TCP_CLOSE,
+            snd_mss: crate::tcp::TCP_DEFAULT_MSS as u32,
+            rcv_mss: crate::tcp::TCP_DEFAULT_MSS as u32,
+            pmtu: 1500,
+            advmss: crate::tcp::TCP_DEFAULT_MSS as u32,
+            reordering: 3,
+            rcv_space: self.rcvbuf(),
+            ..TcpInfoSnapshot::default()
+        }
+    }
+
+    fn build_tcp_info_from_tcb(&self, tcb: &TcpControlBlock) -> TcpInfoSnapshot {
+        let mut info = TcpInfoSnapshot::default();
+        info.state = tcp_state_to_linux(tcb.state);
+        info.ca_state = match tcb.congestion_state {
+            crate::tcp::TcpCongestionState::FastRecovery => 3, // TCP_CA_Recovery
+            _ => 0,                                            // TCP_CA_Open
+        };
+        info.retransmits = tcb.retries;
+        let mut opts = 0u8;
+        if tcb.ts_enabled {
+            opts |= 1; // TCPI_OPT_TIMESTAMPS
+        }
+        if tcb.sack_received {
+            opts |= 2; // TCPI_OPT_SACK
+        }
+        if tcb.wscale_received {
+            opts |= 4; // TCPI_OPT_WSCALE
+        }
+        info.options = opts;
+        info.wscale = (tcb.snd_wscale & 0x0f) | ((tcb.rcv_wscale & 0x0f) << 4);
+        info.rto = (tcb.rto_ms.saturating_mul(1000)).min(u32::MAX as u64) as u32;
+        info.snd_mss = tcb.snd_mss as u32;
+        info.rcv_mss = tcb.rcv_mss as u32;
+        let in_flight = tcb.snd_nxt.wrapping_sub(tcb.snd_una);
+        let mss = (tcb.snd_mss as u32).max(1);
+        info.unacked = in_flight.div_ceil(mss);
+        let hdr_overhead = if self.domain == SocketDomain::Inet6 {
+            60
+        } else {
+            40
+        };
+        info.pmtu = (tcb.snd_mss as u32).saturating_add(hdr_overhead);
+        info.rcv_ssthresh = tcb.rcv_wnd;
+        info.rtt = tcb.srtt_us.min(u32::MAX as u64) as u32;
+        info.rttvar = tcb.rttvar_us.min(u32::MAX as u64) as u32;
+        info.snd_ssthresh = tcb.ssthresh / mss;
+        info.snd_cwnd = (tcb.cwnd / mss).max(1);
+        info.advmss = tcb.rcv_mss as u32;
+        info.reordering = 3;
+        info.rcv_space = tcb.rcv_wnd;
+        info.total_retrans = tcb.retries as u32;
+        info
+    }
+
     /// Snapshot live TCP telemetry for Linux `getsockopt(IPPROTO_TCP, TCP_INFO)`.
     pub fn tcp_info_snapshot(&self) -> TcpInfoSnapshot {
-        let mut info = TcpInfoSnapshot::default();
-        if self.listen.lock().is_some() {
-            info.state = LINUX_TCP_LISTEN;
-            info.snd_mss = crate::tcp::TCP_DEFAULT_MSS as u32;
-            info.rcv_mss = crate::tcp::TCP_DEFAULT_MSS as u32;
-            info.pmtu = 1500;
-            info.advmss = crate::tcp::TCP_DEFAULT_MSS as u32;
-            info.reordering = 3;
-            info.rcv_space = self.rcvbuf();
-            return info;
+        let is_listen = { self.listen.lock().is_some() };
+        if is_listen {
+            return self.build_tcp_info_listen();
         }
         let tcp_guard = self.tcp.lock();
         if let Some(ref ts) = *tcp_guard {
-            let tcb = &ts.control;
-            info.state = tcp_state_to_linux(tcb.state);
-            info.retransmits = tcb.retries;
-            let mut opts = 0u8;
-            if tcb.ts_enabled {
-                opts |= 1; // TCPI_OPT_TIMESTAMPS
-            }
-            if tcb.sack_received {
-                opts |= 2; // TCPI_OPT_SACK
-            }
-            if tcb.wscale_received {
-                opts |= 4; // TCPI_OPT_WSCALE
-            }
-            info.options = opts;
-            info.wscale = (tcb.snd_wscale & 0x0f) | ((tcb.rcv_wscale & 0x0f) << 4);
-            info.rto = (tcb.rto_ms.saturating_mul(1000)).min(u32::MAX as u64) as u32;
-            info.snd_mss = tcb.snd_mss as u32;
-            info.rcv_mss = tcb.rcv_mss as u32;
-            let in_flight = tcb.snd_nxt.wrapping_sub(tcb.snd_una);
-            let mss = (tcb.snd_mss as u32).max(1);
-            info.unacked = in_flight.div_ceil(mss);
-            info.pmtu = (tcb.snd_mss as u32).saturating_add(40);
-            info.rcv_ssthresh = tcb.rcv_wnd;
-            info.rtt = tcb.srtt_us.min(u32::MAX as u64) as u32;
-            info.rttvar = tcb.rttvar_us.min(u32::MAX as u64) as u32;
-            info.snd_ssthresh = tcb.ssthresh / mss;
-            info.snd_cwnd = (tcb.cwnd / mss).max(1);
-            info.advmss = tcb.rcv_mss as u32;
-            info.reordering = 3;
-            info.rcv_space = tcb.rcv_wnd;
-            info.total_retrans = tcb.retries as u32;
+            self.build_tcp_info_from_tcb(&ts.control)
         } else {
-            info.state = LINUX_TCP_CLOSE;
-            info.snd_mss = crate::tcp::TCP_DEFAULT_MSS as u32;
-            info.rcv_mss = crate::tcp::TCP_DEFAULT_MSS as u32;
-            info.pmtu = 1500;
-            info.advmss = crate::tcp::TCP_DEFAULT_MSS as u32;
-            info.reordering = 3;
-            info.rcv_space = self.rcvbuf();
+            self.build_tcp_info_close()
         }
-        info
     }
 
     /// SO_REUSEADDR option.
@@ -11706,9 +11756,8 @@ pub struct InetDiagEntry {
     pub cookie: u64,
     pub rqueue: u32,
     pub wqueue: u32,
-    pub uid: u32,
+    pub owner_host_uid: Option<u32>,
     pub inode: u32,
-    pub tcp_info: Option<TcpInfoSnapshot>,
 }
 
 impl SocketTable {
@@ -11716,28 +11765,47 @@ impl SocketTable {
     /// matching `family` (`AF_INET=2` / `AF_INET6=10`), `protocol` (`IPPROTO_TCP=6` /
     /// `IPPROTO_UDP=17`), and `states_mask` (bitmask `1 << LINUX_TCP_*`).
     ///
+    /// When `need_tcp_info` is `true` and `protocol == 6`, returns a parallel
+    /// `AdmittedVec<TcpInfoSnapshot>` captured atomically under the same per-socket
+    /// `listen` / `tcp` lock as `state`/`rqueue`/`wqueue` (zero bytes allocated when
+    /// `need_tcp_info` is `false`).
+    ///
     /// Preserves strict lock order: collects `SocketArc` handles under `self.sockets.read()`,
-    /// releases the table lock, then inspects each socket's leaf locks independently.
+    /// releases the table lock, then inspects each socket's leaf locks independently
+    /// without nesting `listen` and `tcp` guards. All scratch vectors charge
+    /// `HeapClass::SocketPayload` so diagnostics never starve `HeapClass::SocketObject`.
     pub fn snapshot_inet_diag(
         &self,
         net_ns_id: NamespaceId,
         family: u8,
         protocol: u8,
         states_mask: u32,
-    ) -> Result<AdmittedVec<InetDiagEntry>, SocketError> {
+        need_tcp_info: bool,
+    ) -> Result<(AdmittedVec<InetDiagEntry>, AdmittedVec<TcpInfoSnapshot>), SocketError> {
         const MAX_DIAG_ENTRIES: usize = 4096;
         let want_domain = match family {
             2 => SocketDomain::Inet4,
             10 => SocketDomain::Inet6,
-            _ => return Ok(AdmittedVec::new(HeapClass::SocketObject)),
+            _ => {
+                return Ok((
+                    AdmittedVec::new(HeapClass::SocketPayload),
+                    AdmittedVec::new(HeapClass::SocketPayload),
+                ));
+            }
         };
         let want_type = match protocol {
             6 => SocketType::Stream,
             17 => SocketType::Dgram,
-            _ => return Ok(AdmittedVec::new(HeapClass::SocketObject)),
+            _ => {
+                return Ok((
+                    AdmittedVec::new(HeapClass::SocketPayload),
+                    AdmittedVec::new(HeapClass::SocketPayload),
+                ));
+            }
         };
+        let collect_tcp_info = need_tcp_info && protocol == 6;
 
-        let mut handles: AdmittedVec<SocketArc> = AdmittedVec::new(HeapClass::SocketObject);
+        let mut handles: AdmittedVec<SocketArc> = AdmittedVec::new(HeapClass::SocketPayload);
         {
             let table = self.sockets.read();
             for sock in table.values() {
@@ -11757,35 +11825,48 @@ impl SocketTable {
             }
         }
 
-        let mut out: AdmittedVec<InetDiagEntry> = AdmittedVec::new(HeapClass::SocketObject);
+        let mut out: AdmittedVec<InetDiagEntry> = AdmittedVec::new(HeapClass::SocketPayload);
+        let mut infos: AdmittedVec<TcpInfoSnapshot> = AdmittedVec::new(HeapClass::SocketPayload);
         for sock in handles.as_slice() {
-            let (state, rqueue, wqueue) = if protocol == 6 {
-                if let Some(ref listen) = *sock.listen.lock() {
-                    (
-                        LINUX_TCP_LISTEN,
-                        listen.accept_queue.len() as u32,
-                        listen.accept_backlog as u32,
-                    )
-                } else if let Some(ref tcp) = *sock.tcp.lock() {
-                    let st = tcp_state_to_linux(tcp.control.state);
-                    let rq = sock.rx_queued_bytes.load(Ordering::Relaxed) as u32;
-                    let wq = tcp.control.snd_nxt.wrapping_sub(tcp.control.snd_una);
-                    (st, rq, wq)
+            let (state, rqueue, wqueue, tcp_info) = if protocol == 6 {
+                // Scope `sock.listen.lock()` strictly before touching `sock.tcp.lock()`
+                // (Rust 2021 `if let ... else if let` would otherwise nest both guards).
+                let listen_snap = {
+                    let guard = sock.listen.lock();
+                    guard.as_ref().map(|listen| {
+                        (
+                            listen.accept_queue.len() as u32,
+                            listen.accept_backlog as u32,
+                        )
+                    })
+                };
+                if let Some((rq, wq)) = listen_snap {
+                    let info = collect_tcp_info.then(|| sock.build_tcp_info_listen());
+                    (LINUX_TCP_LISTEN, rq, wq, info)
                 } else {
-                    (LINUX_TCP_CLOSE, 0, 0)
+                    let tcp_guard = sock.tcp.lock();
+                    if let Some(ref tcp) = *tcp_guard {
+                        let st = tcp_state_to_linux(tcp.control.state);
+                        let rq = tcp.control.recv_buffer.len().min(u32::MAX as usize) as u32;
+                        let wq = tcp.control.snd_nxt.wrapping_sub(tcp.control.snd_una);
+                        let info =
+                            collect_tcp_info.then(|| sock.build_tcp_info_from_tcb(&tcp.control));
+                        (st, rq, wq, info)
+                    } else {
+                        let info = collect_tcp_info.then(|| sock.build_tcp_info_close());
+                        (LINUX_TCP_CLOSE, 0, 0, info)
+                    }
                 }
             } else {
                 // UDP: ESTABLISHED(1) if connected to a peer, CLOSE(7) if unconnected.
-                let meta = sock.meta.lock();
-                let connected = meta.remote_port.is_some();
-                drop(meta);
+                let connected = { sock.meta.lock().remote_port.is_some() };
                 let st = if connected {
                     LINUX_TCP_ESTABLISHED
                 } else {
                     LINUX_TCP_CLOSE
                 };
                 let rq = sock.rx_queued_bytes.load(Ordering::Relaxed) as u32;
-                (st, rq, 0)
+                (st, rq, 0, None)
             };
 
             if state >= 32 || (states_mask & (1u32 << state)) == 0 {
@@ -11818,12 +11899,6 @@ impl SocketTable {
             }
             drop(meta);
 
-            let tcp_info = if protocol == 6 {
-                Some(sock.tcp_info_snapshot())
-            } else {
-                None
-            };
-
             out.try_push(InetDiagEntry {
                 family,
                 state,
@@ -11835,14 +11910,16 @@ impl SocketTable {
                 cookie: sock.id,
                 rqueue,
                 wqueue,
-                uid: sock.label.creator.uid,
+                owner_host_uid: sock.owner_host_uid(),
                 inode: (sock.id as u32).max(1),
-                tcp_info,
             })
             .map_err(|_| SocketError::NoMemory)?;
+            if let Some(info) = tcp_info {
+                infos.try_push(info).map_err(|_| SocketError::NoMemory)?;
+            }
         }
 
-        Ok(out)
+        Ok((out, infos))
     }
 }
 
@@ -12755,9 +12832,10 @@ impl SocketTable {
                 // Generate server ISN using the secure ISN generator
                 let iss = generate_isn(dst_ip, header.dst_port, src_ip, header.src_port);
 
-                // Inherit listener's TCP congestion control algorithm
+                // Inherit listener's TCP congestion control algorithm and owner host UID
                 let inherited_cc = listener.tcp_congestion();
                 child.set_tcp_congestion(inherited_cc);
+                child.set_owner_host_uid(listener.owner_host_uid());
 
                 // Create server-side TCB in SynReceived state
                 let mut tcb = TcpControlBlock::new_server(
@@ -13163,6 +13241,7 @@ impl SocketTable {
 
                 let inherited_cc = listener.tcp_congestion();
                 child.set_tcp_congestion(inherited_cc);
+                child.set_owner_host_uid(listener.owner_host_uid());
                 child.bind_local(dst_ip, header.dst_port);
                 child.set_remote(src_ip, header.src_port);
 
@@ -20019,6 +20098,7 @@ impl SocketTable {
                     ) {
                         let inherited_cc = listener.tcp_congestion();
                         child.set_tcp_congestion(inherited_cc);
+                        child.set_owner_host_uid(listener.owner_host_uid());
                         let iss = generate_isn(
                             Ipv4Addr::LOCALHOST,
                             header.dst_port,
@@ -24074,8 +24154,6 @@ mod tests {
 
     #[test]
     fn tcp_info_snapshot_and_socket_options_parity() {
-        let _guard = lock_test_tcp_counters();
-        test_reset_counters();
         mm::publish_heap_budgets();
 
         let table = SocketTable::new();
@@ -24095,6 +24173,7 @@ mod tests {
         assert!(sock.ipv6_recverr());
         sock.set_tcp_cork(true);
         assert!(sock.tcp_cork());
+        assert!(sock.tcp_quickack());
         sock.set_tcp_quickack(false);
         assert!(!sock.tcp_quickack());
         sock.set_tcp_user_timeout(15_000);
@@ -24137,17 +24216,16 @@ mod tests {
         let raw = snap.to_linux_bytes();
         assert_eq!(raw.len(), 104);
         assert_eq!(raw[0], LINUX_TCP_LISTEN);
-        let snd_mss = u32::from_ne_bytes([raw[20], raw[21], raw[22], raw[23]]);
+        let snd_mss = u32::from_ne_bytes([raw[16], raw[17], raw[18], raw[19]]);
+        let rcv_mss = u32::from_ne_bytes([raw[20], raw[21], raw[22], raw[23]]);
         assert!(snd_mss >= 536);
+        assert!(rcv_mss >= 536);
 
         table.close(sock.id);
-        test_reset_counters();
     }
 
     #[test]
     fn snapshot_inet_diag_filters_by_ns_family_proto_and_state() {
-        let _guard = lock_test_tcp_counters();
-        test_reset_counters();
         mm::publish_heap_budgets();
 
         let table = SocketTable::new();
@@ -24203,34 +24281,35 @@ mod tests {
             .expect("listen ns_b");
 
         let listen_mask = 1u32 << LINUX_TCP_LISTEN;
-        let tcp_entries = table
-            .snapshot_inet_diag(ns_a, 2, 6, listen_mask)
+        let (tcp_entries, tcp_infos) = table
+            .snapshot_inet_diag(ns_a, 2, 6, listen_mask, true)
             .expect("diag tcp");
         assert_eq!(tcp_entries.len(), 1);
+        assert_eq!(tcp_infos.len(), 1);
         assert_eq!(tcp_entries[0].sport, 8081);
         assert_eq!(tcp_entries[0].state, LINUX_TCP_LISTEN);
         assert_eq!(tcp_entries[0].wqueue, 32);
-        assert!(tcp_entries[0].tcp_info.is_some());
+        assert_eq!(tcp_infos[0].state, LINUX_TCP_LISTEN);
 
         // Unbound CLOSE TCP socket must not appear even with all-states mask.
-        let all_tcp = table
-            .snapshot_inet_diag(ns_a, 2, 6, u32::MAX)
+        let (all_tcp, no_infos) = table
+            .snapshot_inet_diag(ns_a, 2, 6, u32::MAX, false)
             .expect("diag all tcp");
         assert_eq!(all_tcp.len(), 1);
+        assert!(no_infos.is_empty());
 
         // Bound unconnected UDP appears under LINUX_TCP_CLOSE (matching `ss -uln`).
-        let udp_entries = table
-            .snapshot_inet_diag(ns_a, 2, 17, 1u32 << LINUX_TCP_CLOSE)
+        let (udp_entries, udp_infos) = table
+            .snapshot_inet_diag(ns_a, 2, 17, 1u32 << LINUX_TCP_CLOSE, true)
             .expect("diag udp");
         assert_eq!(udp_entries.len(), 1);
         assert_eq!(udp_entries[0].sport, 5353);
         assert_eq!(udp_entries[0].state, LINUX_TCP_CLOSE);
-        assert!(udp_entries[0].tcp_info.is_none());
+        assert!(udp_infos.is_empty());
 
         table.close(tcp_listen.id);
         table.close(tcp_unbound.id);
         table.close(udp_bound.id);
         table.close(tcp_other_ns.id);
-        test_reset_counters();
     }
 }

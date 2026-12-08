@@ -1436,6 +1436,7 @@ pub struct UnixDiagEntry {
     pub shutdown_mask: u8,
     pub rqueue: u32,
     pub wqueue: u32,
+    pub creator_host_uid: Option<u32>,
     pub bound: UnixBoundAddr,
 }
 
@@ -1445,12 +1446,13 @@ pub struct UnixDiagEntry {
 /// Lock-order safe: collects `Arc<UnixSocketState>` handles under
 /// `UNIX_TABLE.read()`, releases `UNIX_TABLE`, then inspects each socket's
 /// `inner` mutex independently and drops all handles outside every lock.
+/// Uses `HeapClass::SocketPayload` so diagnostics never starve `SocketObject`.
 pub fn snapshot_unix_diag(
     net_ns_id: u64,
     states_mask: u32,
 ) -> Result<AdmittedVec<UnixDiagEntry>, SyscallError> {
     let target_ns = cap::NamespaceId(net_ns_id);
-    let mut handles: AdmittedVec<Arc<UnixSocketState>> = AdmittedVec::new(HeapClass::SocketObject);
+    let mut handles: AdmittedVec<Arc<UnixSocketState>> = AdmittedVec::new(HeapClass::SocketPayload);
     {
         let table = UNIX_TABLE.read();
         for sock in table.sockets.values() {
@@ -1466,7 +1468,7 @@ pub fn snapshot_unix_diag(
         }
     }
 
-    let mut out: AdmittedVec<UnixDiagEntry> = AdmittedVec::new(HeapClass::SocketObject);
+    let mut out: AdmittedVec<UnixDiagEntry> = AdmittedVec::new(HeapClass::SocketPayload);
     for sock in handles.as_slice() {
         let inner = sock.inner.lock();
         if inner.state == UnixConnState::Closed {
@@ -1477,7 +1479,7 @@ pub fn snapshot_unix_diag(
             UnixConnState::Connected => net::LINUX_TCP_ESTABLISHED,
             UnixConnState::Unconnected | UnixConnState::Closed => net::LINUX_TCP_CLOSE,
         };
-        if states_mask != 0 && (linux_state >= 32 || (states_mask & (1u32 << linux_state)) == 0) {
+        if linux_state >= 32 || (states_mask & (1u32 << linux_state)) == 0 {
             continue;
         }
         let (rqueue, wqueue) = if inner.state == UnixConnState::Listening {
@@ -1495,6 +1497,7 @@ pub fn snapshot_unix_diag(
             shutdown_mask: inner.shut_flags,
             rqueue,
             wqueue,
+            creator_host_uid: sock.creator_cred.host_uid,
             bound: inner.bound,
         };
         drop(inner);
