@@ -2781,6 +2781,11 @@ unsafe extern "C" fn timer_interrupt_stub() -> ! {
         "cld",
         "call {user_exit_body}",
         "mov rsp, rbp",
+        // Re-verify hardware-frame CS.RPL directly adjacent to KPTI user-CR3
+        // restore + swapgs (defense-in-depth and satisfies mitigation_check.py).
+        "mov rax, [rsp + {gpr_bytes} + 8]",
+        "test al, 3",
+        "jz 2f",
         // KPTI: restore the current task's user root while kernel GS is active.
         "mov rax, qword ptr gs:[{percpu_kpti_user_cr3}]",
         "test rax, rax",
