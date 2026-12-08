@@ -143,6 +143,19 @@ pub trait FileSystem: Send + Sync {
         Err(FsError::NotSupported)
     }
 
+    /// Create a character or block device node (`mknod`/`mknodat`) with explicit Linux `rdev`.
+    fn mknod_device(
+        &self,
+        parent: &Arc<dyn Inode>,
+        name: &str,
+        mode: FileMode,
+        rdev: u64,
+        context: &MutationContext<'_>,
+    ) -> Result<Arc<dyn Inode>, FsError> {
+        let _ = (parent, name, mode, rdev, context);
+        Err(FsError::NotSupported)
+    }
+
     /// Remove a file or empty directory.
     ///
     /// `expected_ino` / `must_be_dir` mirror `rename`'s identity-binding discipline.
@@ -671,6 +684,32 @@ pub trait Inode: Send + Sync {
         false
     }
 
+    /// Acquire a writable-open reference (`i_writecount: 0 -> +1`), failing
+    /// with `FsError::Busy` while the inode is write-denied (`i_writecount < 0`)
+    /// by an active demand-paged executable mapping.
+    fn try_get_write_access(&self) -> Result<(), FsError> {
+        Ok(())
+    }
+
+    /// Release one writable-open reference (`i_writecount: +N -> +(N-1)`).
+    fn put_write_access(&self) {}
+
+    /// Acquire an executable write-denial pin (`i_writecount: <= 0 -> -1`),
+    /// failing with `FsError::Busy` if any writable FD is open (`i_writecount > 0`).
+    /// Filesystems without per-inode write-denial return `FsError::NotSupported`
+    /// so `execve` safely falls back to eager executable snapshotting.
+    fn try_deny_write_access(&self) -> Result<(), FsError> {
+        Err(FsError::NotSupported)
+    }
+
+    /// Release one executable write-denial pin (`i_writecount: -N -> -(N-1)`).
+    fn allow_write_access(&self) {}
+
+    /// Return true iff this inode is currently write-denied (`i_writecount < 0`).
+    fn is_write_denied(&self) -> bool {
+        false
+    }
+
     /// Get as Any for downcasting
     fn as_any(&self) -> &dyn Any;
 
@@ -692,6 +731,82 @@ pub(crate) fn inode_is_active_swap(inode: &dyn Inode) -> bool {
     inode
         .stat()
         .is_ok_and(|st| kernel_core::swap::is_active_swap_inode(st.dev, st.ino))
+}
+
+/// Return `true` when userspace mutations to `inode` must fail with `EBUSY`
+/// (either an active swap file or an active demand-paged executable image).
+#[inline]
+pub(crate) fn inode_is_write_blocked(inode: &dyn Inode) -> bool {
+    inode.is_write_denied() || inode_is_active_swap(inode)
+}
+
+/// Shared Linux `i_writecount` atomic helpers for filesystems supporting
+/// demand-paged executable write-denial (`RamFsInode`, `Ext2Inode`).
+#[inline]
+pub(crate) fn inode_write_count_try_get(wc: &core::sync::atomic::AtomicI32) -> Result<(), FsError> {
+    wc.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |c| {
+        if c < 0 {
+            None
+        } else {
+            c.checked_add(1)
+        }
+    })
+    .map(|_| ())
+    .map_err(|_| FsError::Busy)
+}
+
+#[inline]
+pub(crate) fn inode_write_count_put(wc: &core::sync::atomic::AtomicI32) {
+    let _ = wc.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |c| {
+        if c > 0 {
+            Some(c - 1)
+        } else {
+            None
+        }
+    });
+}
+
+#[inline]
+pub(crate) fn inode_write_count_try_deny(
+    wc: &core::sync::atomic::AtomicI32,
+) -> Result<(), FsError> {
+    wc.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |c| {
+        if c > 0 {
+            None
+        } else {
+            c.checked_sub(1)
+        }
+    })
+    .map(|_| ())
+    .map_err(|_| FsError::Busy)
+}
+
+#[inline]
+pub(crate) fn inode_write_count_allow(wc: &core::sync::atomic::AtomicI32) {
+    let _ = wc.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |c| {
+        if c < 0 {
+            Some(c + 1)
+        } else {
+            None
+        }
+    });
+}
+
+/// RAII writable-open reference holding one `try_get_write_access` count on an
+/// inode for the lifetime of an open file description (`SharedFileOffsetInner`).
+pub(crate) struct InodeWriteGuard(Arc<dyn Inode>);
+
+impl InodeWriteGuard {
+    pub(crate) fn try_acquire(inode: &Arc<dyn Inode>) -> Result<Self, FsError> {
+        inode.try_get_write_access()?;
+        Ok(Self(Arc::clone(inode)))
+    }
+}
+
+impl Drop for InodeWriteGuard {
+    fn drop(&mut self) {
+        self.0.put_write_access();
+    }
 }
 
 const MAX_SHARED_OFFSET_REFS: usize = isize::MAX as usize;
@@ -742,6 +857,9 @@ struct SharedFileOffsetInner {
     has_pending_context: core::sync::atomic::AtomicBool,
     /// True when this open file description incremented `Mount::active_writers`.
     writable_mount_guard: core::sync::atomic::AtomicBool,
+    /// Active writable-open inode pin (`i_writecount > 0`) preventing concurrent
+    /// demand-paged `execve` from aliasing a writable open file description.
+    inode_write_guard: ManuallyDrop<Option<InodeWriteGuard>>,
     pending_context:
         ManuallyDrop<spin::Mutex<Option<alloc::boxed::Box<crate::context::OperationContext>>>>,
     /// Initialized before publication and moved out only by the last weak
@@ -1016,6 +1134,7 @@ impl SharedFileOffset {
                 core::ptr::write(&mut inner.parent_dir, ManuallyDrop::new(None));
                 inner.has_pending_context.store(false, Ordering::Relaxed);
                 inner.writable_mount_guard.store(false, Ordering::Relaxed);
+                core::ptr::write(&mut inner.inode_write_guard, ManuallyDrop::new(None));
                 core::ptr::write(
                     &mut inner.pending_context,
                     ManuallyDrop::new(spin::Mutex::new(None)),
@@ -1048,6 +1167,7 @@ impl SharedFileOffset {
             parent_dir: ManuallyDrop::new(None),
             has_pending_context: core::sync::atomic::AtomicBool::new(false),
             writable_mount_guard: core::sync::atomic::AtomicBool::new(false),
+            inode_write_guard: ManuallyDrop::new(None),
             pending_context: ManuallyDrop::new(spin::Mutex::new(None)),
             charge: MaybeUninit::uninit(),
         })
@@ -1100,6 +1220,7 @@ impl SharedFileOffset {
         parent_dir: Option<Arc<dyn Inode>>,
         context: Option<alloc::boxed::Box<crate::context::OperationContext>>,
         pre_reserved_writer: Option<crate::path::MountWriterGuard>,
+        inode_write_guard: Option<InodeWriteGuard>,
         track_writable_mount: bool,
     ) {
         // SAFETY: `self` is uniquely owned before publication (`strong == 1`).
@@ -1131,6 +1252,7 @@ impl SharedFileOffset {
             *inner.fuse_open = fuse_open;
             *inner.loop_open = loop_open;
             *inner.parent_dir = parent_dir;
+            *inner.inode_write_guard = inode_write_guard;
             let has_ctx = context.is_some();
             *inner.pending_context.get_mut() = context;
             inner.has_pending_context.store(has_ctx, Ordering::Release);
@@ -1430,6 +1552,7 @@ impl Drop for SharedFileOffset {
                 }
             }
             ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).pending_context));
+            ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).inode_write_guard));
             ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).parent_dir));
             ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).endpoint_peer));
             ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).loop_open));
@@ -1527,6 +1650,7 @@ pub struct PreparedFileHandle {
     owner: Option<FileLifetime>,
     context: Option<alloc::boxed::Box<crate::context::OperationContext>>,
     writer_guard: Option<crate::path::MountWriterGuard>,
+    inode_write_guard: Option<InodeWriteGuard>,
     parent_dir: Option<Arc<dyn Inode>>,
     landlock_allow_truncate: bool,
 }
@@ -1563,6 +1687,7 @@ impl PreparedFileHandle {
             owner: None,
             context: None,
             writer_guard: None,
+            inode_write_guard: None,
             parent_dir: None,
             landlock_allow_truncate: true,
         })
@@ -1583,6 +1708,14 @@ impl PreparedFileHandle {
         writer_guard: Option<crate::path::MountWriterGuard>,
     ) -> Self {
         self.writer_guard = writer_guard;
+        self
+    }
+
+    pub(crate) fn with_inode_write_guard(
+        mut self,
+        inode_write_guard: Option<InodeWriteGuard>,
+    ) -> Self {
+        self.inode_write_guard = inode_write_guard;
         self
     }
 
@@ -1962,6 +2095,7 @@ impl PreparedFileHandle {
             self.parent_dir,
             self.context,
             self.writer_guard,
+            self.inode_write_guard,
             track_writable_mount,
         );
         let mut cached_bits = 0u8;
@@ -2470,10 +2604,11 @@ impl FileHandle {
     }
 
     /// Return `true` when this handle's backing inode is currently active as a
-    /// swap area (`S_SWAPFILE`), which must reject userspace mutations (`EBUSY`).
+    /// Return `true` when this handle's inode is currently write-blocked
+    /// (active swap area `S_SWAPFILE` or write-denied demand-paged executable).
     #[inline]
     pub(crate) fn is_active_swap_inode(&self) -> bool {
-        inode_is_active_swap(self.inode.as_ref())
+        inode_is_write_blocked(self.inode.as_ref())
     }
 
     /// Write to current offset (or end if append mode)
@@ -2876,7 +3011,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                 }
             }
         }
-        if inode_is_active_swap(self.inode.as_ref()) {
+        if inode_is_write_blocked(self.inode.as_ref()) {
             return Err(SyscallError::EBUSY);
         }
         let sync = cur_flags.is_sync();
@@ -2991,7 +3126,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         if !self.seekable {
             return Err(SyscallError::ESPIPE);
         }
-        if inode_is_active_swap(self.inode.as_ref()) {
+        if inode_is_write_blocked(self.inode.as_ref()) {
             return Err(SyscallError::EBUSY);
         }
         let sync = cur_flags.is_sync() || (rwf_flags & (RWF_DSYNC | RWF_SYNC) != 0);
@@ -3978,6 +4113,7 @@ impl FileOps for FileHandle {
             allow_exec,
             cached_size: core::sync::atomic::AtomicU64::new(inode_stat.size),
             mount_writer_refs: core::sync::atomic::AtomicUsize::new(0),
+            exec_write_denied: false,
         };
         let arc: Arc<VfsMmapBacking> = Arc::try_new(backing).map_err(|_| SyscallError::ENOMEM)?;
         Ok(arc)
@@ -4005,7 +4141,7 @@ impl FileOps for FileHandle {
 
 /// Regular-file backing adapter bridging `vfs::Inode` + `FileLifetime`
 /// into `kernel_core::process::MmapFileBacking`.
-struct VfsMmapBacking {
+pub(crate) struct VfsMmapBacking {
     inode: Arc<dyn Inode>,
     _owner: FileLifetime,
     writable: bool,
@@ -4014,9 +4150,42 @@ struct VfsMmapBacking {
     /// Active writable `MAP_SHARED` VMA reservations pinned against `_owner`
     /// so `MS_REMOUNT | MS_RDONLY` stays blocked even after the FD closes.
     mount_writer_refs: core::sync::atomic::AtomicUsize,
+    /// True when this backing holds an `inode.try_deny_write_access()` pin
+    /// (`i_writecount < 0`) for a demand-paged ELF executable.
+    exec_write_denied: bool,
 }
 
 impl VfsMmapBacking {
+    /// Construct a read-only executable backing anchor for demand-paged ELF
+    /// loading (`execve` / `execveat`), pinning both the inode (via Linux
+    /// `deny_write_access` / `i_writecount < 0`) and its mount.
+    pub(crate) fn try_new_exec_backing(
+        inode: Arc<dyn Inode>,
+        mount: Arc<crate::path::Mount>,
+        size: u64,
+    ) -> Result<Arc<dyn kernel_core::process::MmapFileBacking>, SyscallError> {
+        inode
+            .try_deny_write_access()
+            .map_err(crate::manager::fs_error_to_syscall)?;
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if inode.has_writable_shared_mappings() {
+            inode.allow_write_access();
+            return Err(SyscallError::EBUSY);
+        }
+        let allow_exec = !mount.is_noexec();
+        let backing = Self {
+            inode,
+            _owner: FileLifetime::Mount(mount),
+            writable: false,
+            allow_exec,
+            cached_size: core::sync::atomic::AtomicU64::new(size),
+            mount_writer_refs: core::sync::atomic::AtomicUsize::new(0),
+            exec_write_denied: true,
+        };
+        let arc: Arc<VfsMmapBacking> = Arc::try_new(backing).map_err(|_| SyscallError::ENOMEM)?;
+        Ok(arc)
+    }
+
     fn reserve_mount_writer(&self) -> Result<bool, SyscallError> {
         if let FileLifetime::Mount(ref mount) = self._owner {
             // Lock-free atomic admission against MountState::writer_gate;
@@ -4046,6 +4215,9 @@ impl VfsMmapBacking {
 
 impl Drop for VfsMmapBacking {
     fn drop(&mut self) {
+        if self.exec_write_denied {
+            self.inode.allow_write_access();
+        }
         let remaining = self.mount_writer_refs.swap(0, Ordering::AcqRel);
         if remaining > 0 {
             if let FileLifetime::Mount(ref mount) = self._owner {
@@ -4124,7 +4296,7 @@ impl kernel_core::process::MmapFileBacking for VfsMmapBacking {
     }
 
     fn try_on_shared_mmap_attach(&self, writable: bool) -> Result<(), SyscallError> {
-        if writable && inode_is_active_swap(self.inode.as_ref()) {
+        if writable && inode_is_write_blocked(self.inode.as_ref()) {
             return Err(SyscallError::EBUSY);
         }
         let reserved = if writable {
@@ -4143,13 +4315,24 @@ impl kernel_core::process::MmapFileBacking for VfsMmapBacking {
             return Err(err);
         }
         if writable {
+            // Dekker pair with `try_new_exec_backing`: after publishing our
+            // writable MAP_SHARED count, verify no concurrent demand-exec
+            // write-denial became active (`i_writecount < 0`).
+            core::sync::atomic::fence(Ordering::SeqCst);
+            if self.inode.is_write_denied() {
+                self.inode.mmap_shared_detach_with_mode(true);
+                if reserved {
+                    self.release_mount_writer();
+                }
+                return Err(SyscallError::EBUSY);
+            }
             crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
         }
         Ok(())
     }
 
     fn try_on_shared_mmap_upgrade_writable(&self) -> Result<(), SyscallError> {
-        if inode_is_active_swap(self.inode.as_ref()) {
+        if inode_is_write_blocked(self.inode.as_ref()) {
             return Err(SyscallError::EBUSY);
         }
         let reserved = self.reserve_mount_writer()?;
@@ -4162,6 +4345,17 @@ impl kernel_core::process::MmapFileBacking for VfsMmapBacking {
                 self.release_mount_writer();
             }
             return Err(err);
+        }
+        // Dekker pair with `try_new_exec_backing`: after publishing the
+        // upgraded writable MAP_SHARED count, reject if a concurrent
+        // demand-exec write-denial became active (`i_writecount < 0`).
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if self.inode.is_write_denied() {
+            self.inode.mmap_shared_rollback_writable();
+            if reserved {
+                self.release_mount_writer();
+            }
+            return Err(SyscallError::EBUSY);
         }
         crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
         Ok(())

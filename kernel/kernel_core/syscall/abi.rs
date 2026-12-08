@@ -17,16 +17,31 @@ pub(super) const SECCOMP_MODE_STRICT: usize = 1;
 pub(super) const SECCOMP_MODE_FILTER: usize = 2;
 
 /// prctl option codes (Linux x86_64 ABI)
+pub(super) const PR_SET_PDEATHSIG: i32 = 1;
+pub(super) const PR_GET_PDEATHSIG: i32 = 2;
 pub(super) const PR_GET_DUMPABLE: i32 = 3;
 pub(super) const PR_SET_DUMPABLE: i32 = 4;
+pub(super) const PR_GET_KEEPCAPS: i32 = 7;
+pub(super) const PR_SET_KEEPCAPS: i32 = 8;
 pub(super) const PR_SET_NAME: i32 = 15;
 pub(super) const PR_GET_NAME: i32 = 16;
 pub(super) const PR_GET_SECCOMP: i32 = 21;
 pub(super) const PR_SET_SECCOMP: i32 = 22;
+pub(super) const PR_CAPBSET_READ: i32 = 23;
+pub(super) const PR_CAPBSET_DROP: i32 = 24;
+pub(super) const PR_SET_CHILD_SUBREAPER: i32 = 36;
+pub(super) const PR_GET_CHILD_SUBREAPER: i32 = 37;
 pub(super) const PR_SET_NO_NEW_PRIVS: i32 = 38;
 pub(super) const PR_GET_NO_NEW_PRIVS: i32 = 39;
+pub(super) const PR_CAP_AMBIENT: i32 = 47;
+pub(super) const PR_CAP_AMBIENT_IS_SET: u64 = 1;
+pub(super) const PR_CAP_AMBIENT_RAISE: u64 = 2;
+pub(super) const PR_CAP_AMBIENT_LOWER: u64 = 3;
+pub(super) const PR_CAP_AMBIENT_CLEAR_ALL: u64 = 4;
 pub(super) const PR_GET_SPECULATION_CTRL: i32 = 52;
 pub(super) const PR_SET_SPECULATION_CTRL: i32 = 53;
+pub(super) const PR_SET_VMA: i32 = 0x5356_4d41;
+pub(super) const PR_SET_VMA_ANON_NAME: u64 = 0;
 
 /// Linux prctl(PR_GET/SET_SPECULATION_CTRL) sub-operations and flags (uapi/linux/prctl.h)
 pub(super) const PR_SPEC_STORE_BYPASS: u64 = 0;
@@ -342,6 +357,14 @@ pub(super) const IP_MULTICAST_TTL: i32 = 33;
 pub(super) const IP_MULTICAST_LOOP: i32 = 34;
 pub(super) const IP_ADD_MEMBERSHIP: i32 = 35;
 pub(super) const IP_DROP_MEMBERSHIP: i32 = 36;
+/// Netfilter / iptables legacy `SOL_IP` socket options (Linux x86_64 ABI)
+pub(super) const IPT_SO_SET_REPLACE: i32 = 64;
+pub(super) const IPT_SO_SET_ADD_COUNTERS: i32 = 65;
+pub(super) const IPT_SO_GET_INFO: i32 = 64;
+pub(super) const IPT_SO_GET_ENTRIES: i32 = 65;
+pub(super) const IPT_SO_GET_REVISION_MATCH: i32 = 66;
+pub(super) const IPT_SO_GET_REVISION_TARGET: i32 = 67;
+pub(super) const SO_ORIGINAL_DST: i32 = 80;
 
 /// IPPROTO_IPV6 option names (Linux x86_64 ABI, N4.5)
 pub(super) const IPV6_UNICAST_HOPS: i32 = 16;

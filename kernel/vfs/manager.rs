@@ -662,7 +662,7 @@ fn finish_open_using(
     if stat.mode.file_type != FileType::Regular {
         return Ok(false);
     }
-    if kernel_core::swap::is_active_swap_inode(stat.dev, stat.ino) {
+    if file.inode.is_write_denied() || kernel_core::swap::is_active_swap_inode(stat.dev, stat.ino) {
         return Err(FsError::Busy);
     }
     let context = context.ok_or(FsError::PermDenied)?;
@@ -1201,6 +1201,17 @@ pub fn register_syscall_callbacks() {
                     _ => return Err(SyscallError::EINVAL),
                 };
                 VFS.create_at(dirfd, path, file_mode)
+                    .map(|_| ())
+                    .map_err(fs_error_to_syscall)
+            },
+            mknod_at: |dirfd, path, raw_mode, dev| {
+                let perm = (raw_mode & 0o7777) as u16;
+                let ftype = raw_mode & 0o170000;
+                let file_mode = match ftype {
+                    0o020000 => FileMode::char_device(perm),
+                    _ => return Err(SyscallError::EINVAL),
+                };
+                VFS.mknod_at(dirfd, path, file_mode, dev)
                     .map(|_| ())
                     .map_err(fs_error_to_syscall)
             },
@@ -2302,7 +2313,7 @@ fn vfs_truncate_callback(fd: i32, length: u64) -> Result<(), SyscallError> {
         })
         .ok_or(SyscallError::ESRCH)??;
     let stat = file.inode.stat().map_err(fs_error_to_syscall)?;
-    if kernel_core::swap::is_active_swap_inode(stat.dev, stat.ino) {
+    if file.inode.is_write_denied() || kernel_core::swap::is_active_swap_inode(stat.dev, stat.ino) {
         return Err(SyscallError::EBUSY);
     }
     lsm::hook_file_truncate(&context.subject, stat.ino, length).map_err(|_| SyscallError::EPERM)?;
@@ -2735,7 +2746,7 @@ fn vfs_fallocate_callback(fd: i32, mode: i32, offset: u64, len: u64) -> Result<(
         .ok_or(SyscallError::ESRCH)??;
 
     let stat = file.inode.stat().map_err(fs_error_to_syscall)?;
-    if kernel_core::swap::is_active_swap_inode(stat.dev, stat.ino) {
+    if file.inode.is_write_denied() || kernel_core::swap::is_active_swap_inode(stat.dev, stat.ino) {
         return Err(SyscallError::EBUSY);
     }
     match stat.mode.file_type {

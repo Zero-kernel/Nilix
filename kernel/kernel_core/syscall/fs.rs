@@ -7068,26 +7068,47 @@ pub(super) fn sys_mknod(path: *const u8, mode: u32, dev: u64) -> SyscallResult {
 }
 
 /// mknodat(259) - create special or regular file relative to directory fd.
-pub(super) fn sys_mknodat(dirfd: i32, path: *const u8, mode: u32, _dev: u64) -> SyscallResult {
+pub(super) fn sys_mknodat(dirfd: i32, path: *const u8, mode: u32, dev: u64) -> SyscallResult {
     if path.is_null() {
         return Err(SyscallError::EFAULT);
     }
     let ftype = mode & 0o170000;
-    match ftype {
-        0 | 0o100000 | 0o010000 | 0o140000 => {} // S_IFREG (or 0 => S_IFREG), S_IFIFO, or S_IFSOCK
-        0o020000 | 0o060000 => {
-            // S_IFCHR / S_IFBLK require CAP_MKNOD (root) and custom device nodes are unsupported.
+    let is_char_dev = match ftype {
+        0 | 0o100000 | 0o010000 | 0o140000 => false, // S_IFREG (or 0 => S_IFREG), S_IFIFO, or S_IFSOCK
+        0o020000 => {
+            // S_IFCHR requires CAP_MKNOD (bit 27) in root user namespace (or CapRights::ADMIN).
+            // Checking CAP_MKNOD directly ensures dropping CAP_MKNOD revokes mknod even for euid 0.
+            let allowed = current_pid()
+                .and_then(get_process)
+                .map(|p| {
+                    let proc = p.lock();
+                    proc.user_ns.is_root()
+                        && (proc.has_cap_rights(cap::CapRights::ADMIN)
+                            || proc.try_credentials_read().is_some_and(|c| c.has_cap(27)))
+                })
+                .unwrap_or(false);
+            if !allowed {
+                return Err(SyscallError::EPERM);
+            }
+            true
+        }
+        0o060000 => {
+            // S_IFBLK requires host root and custom block device nodes remain unsupported.
             if !crate::current_is_host_root() {
                 return Err(SyscallError::EPERM);
             }
             return Err(SyscallError::EOPNOTSUPP);
         }
         _ => return Err(SyscallError::EINVAL),
-    }
+    };
     let path_bytes = crate::usercopy::copy_user_cstring(path).map_err(|_| SyscallError::EFAULT)?;
     let path_str = core::str::from_utf8(&path_bytes).map_err(|_| SyscallError::EINVAL)?;
     let ext = get_vfs_extended_callbacks()?;
-    (ext.create_at)(dirfd, path_str, mode)?;
+    if is_char_dev {
+        (ext.mknod_at)(dirfd, path_str, mode, dev)?;
+    } else {
+        (ext.create_at)(dirfd, path_str, mode)?;
+    }
     Ok(0)
 }
 

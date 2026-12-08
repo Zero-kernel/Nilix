@@ -2234,6 +2234,38 @@ extern "C" fn page_fault_handler(stack_frame: &mut InterruptStackFrameValue, raw
                         }
                     }
                 }
+                kernel_core::fork::SharedFaultResult::NeedsElfDemand {
+                    page_base,
+                    mm_exec_gen,
+                } => {
+                    if error_code.contains(PageFaultErrorCode::USER_MODE)
+                        && stack_frame
+                            .cpu_flags
+                            .contains(x86_64::registers::rflags::RFlags::INTERRUPT_FLAG)
+                    {
+                        let is_write = error_code.contains(PageFaultErrorCode::CAUSED_BY_WRITE);
+                        let is_exec = error_code.contains(PageFaultErrorCode::INSTRUCTION_FETCH);
+                        x86_64::instructions::interrupts::enable();
+                        let res = kernel_core::fork::handle_elf_demand_page_fault(
+                            pid,
+                            page_base,
+                            mm_exec_gen,
+                            is_write,
+                            is_exec,
+                        );
+                        x86_64::instructions::interrupts::disable();
+                        match res {
+                            Ok(_) | Err(kernel_core::fork::ElfDemandFaultError::Retry) => return,
+                            Err(kernel_core::fork::ElfDemandFaultError::Fatal) => {
+                                klog_force!(
+                                    "MM: demand ELF fault failed at {:#x} (pid {})",
+                                    fault_addr,
+                                    pid
+                                );
+                            }
+                        }
+                    }
+                }
                 kernel_core::fork::SharedFaultResult::Busy => {
                     assert_ne!(
                         mm::pt_lock_owner_cpu(),

@@ -769,6 +769,190 @@ pub(super) fn sys_prctl(
             lsm::syscall_test::mark(arg2, pid).map_err(|()| SyscallError::EINVAL)?;
             Ok(0)
         }
+        PR_SET_PDEATHSIG => {
+            if arg2 > 64 {
+                return Err(SyscallError::EINVAL);
+            }
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            crate::process::with_process_ref(pid, |proc_arc| {
+                proc_arc.lock().pdeathsig = arg2 as u8;
+            })
+            .ok_or(SyscallError::ESRCH)?;
+            Ok(0)
+        }
+        PR_GET_PDEATHSIG => {
+            let dst = arg2 as *mut u8;
+            validate_user_ptr_mut(dst, core::mem::size_of::<i32>())?;
+            let sig: i32 = if let Some(proc_arc) = entry_proc {
+                proc_arc.lock().pdeathsig as i32
+            } else {
+                let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+                crate::process::with_process_ref(pid, |proc_arc| proc_arc.lock().pdeathsig as i32)
+                    .ok_or(SyscallError::ESRCH)?
+            };
+            crate::usercopy::copy_to_user_safe(dst, &sig.to_ne_bytes())
+                .map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        PR_GET_KEEPCAPS => {
+            if arg2 != 0 || arg3 != 0 || _arg4 != 0 || _arg5 != 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+            let creds = proc_arc.lock().shared_credentials();
+            let guard = creds.try_read().ok_or(SyscallError::EAGAIN)?;
+            Ok(usize::from(guard.keepcaps))
+        }
+        PR_SET_KEEPCAPS => {
+            if arg2 > 1 || arg3 != 0 || _arg4 != 0 || _arg5 != 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+            let creds = proc_arc.lock().shared_credentials();
+            let enable = arg2 != 0;
+            creds
+                .mutate(|c| {
+                    if c.keepcaps == enable {
+                        Ok(crate::process::CredentialMutation::Unchanged(()))
+                    } else {
+                        c.keepcaps = enable;
+                        Ok(crate::process::CredentialMutation::Changed(()))
+                    }
+                })
+                .map_err(|_| SyscallError::EPERM)?;
+            Ok(0)
+        }
+        PR_CAPBSET_READ => {
+            if arg2 > crate::process::CAP_LAST_CAP as u64 {
+                return Err(SyscallError::EINVAL);
+            }
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+            let creds = proc_arc.lock().shared_credentials();
+            let bit = 1u64 << (arg2 as u32);
+            let guard = creds.try_read().ok_or(SyscallError::EAGAIN)?;
+            Ok(usize::from((guard.cap_bounding & bit) != 0))
+        }
+        PR_CAPBSET_DROP => {
+            if arg2 > crate::process::CAP_LAST_CAP as u64 {
+                return Err(SyscallError::EINVAL);
+            }
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+            let creds = proc_arc.lock().shared_credentials();
+            let cap = arg2 as u32;
+            let mut inner_err = None;
+            creds
+                .mutate(|c| match apply_capbset_drop_locked(c, cap) {
+                    Ok(true) => Ok(crate::process::CredentialMutation::Changed(())),
+                    Ok(false) => Ok(crate::process::CredentialMutation::Unchanged(())),
+                    Err(e) => {
+                        inner_err = Some(e);
+                        Ok(crate::process::CredentialMutation::Unchanged(()))
+                    }
+                })
+                .map_err(|_| SyscallError::EPERM)?;
+            if let Some(e) = inner_err {
+                return Err(e);
+            }
+            crate::process::bump_syscall_slow_event_seq();
+            Ok(0)
+        }
+        PR_SET_CHILD_SUBREAPER => {
+            let enable = arg2 != 0;
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            crate::process::with_process_ref(pid, |proc_arc| {
+                let mut proc = proc_arc.lock();
+                proc.is_child_subreaper = enable;
+                if enable {
+                    proc.has_child_subreaper = true;
+                }
+            })
+            .ok_or(SyscallError::ESRCH)?;
+            Ok(0)
+        }
+        PR_GET_CHILD_SUBREAPER => {
+            let dst = arg2 as *mut u8;
+            validate_user_ptr_mut(dst, core::mem::size_of::<i32>())?;
+            let val: i32 = if let Some(proc_arc) = entry_proc {
+                i32::from(proc_arc.lock().is_child_subreaper)
+            } else {
+                let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+                crate::process::with_process_ref(pid, |proc_arc| {
+                    i32::from(proc_arc.lock().is_child_subreaper)
+                })
+                .ok_or(SyscallError::ESRCH)?
+            };
+            crate::usercopy::copy_to_user_safe(dst, &val.to_ne_bytes())
+                .map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        PR_CAP_AMBIENT => {
+            if _arg4 != 0 || _arg5 != 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+            let creds = proc_arc.lock().shared_credentials();
+            match arg2 {
+                PR_CAP_AMBIENT_IS_SET => {
+                    if arg3 > crate::process::CAP_LAST_CAP as u64 {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    let bit = 1u64 << (arg3 as u32);
+                    let guard = creds.try_read().ok_or(SyscallError::EAGAIN)?;
+                    Ok(usize::from((guard.cap_ambient & bit) != 0))
+                }
+                PR_CAP_AMBIENT_RAISE | PR_CAP_AMBIENT_LOWER | PR_CAP_AMBIENT_CLEAR_ALL => {
+                    let mut inner_err = None;
+                    creds
+                        .mutate(|c| match apply_cap_ambient_locked(c, arg2, arg3) {
+                            Ok(true) => Ok(crate::process::CredentialMutation::Changed(())),
+                            Ok(false) => Ok(crate::process::CredentialMutation::Unchanged(())),
+                            Err(e) => {
+                                inner_err = Some(e);
+                                Ok(crate::process::CredentialMutation::Unchanged(()))
+                            }
+                        })
+                        .map_err(|_| SyscallError::EPERM)?;
+                    if let Some(e) = inner_err {
+                        return Err(e);
+                    }
+                    crate::process::bump_syscall_slow_event_seq();
+                    Ok(0)
+                }
+                _ => Err(SyscallError::EINVAL),
+            }
+        }
+        PR_SET_VMA => {
+            if arg2 != PR_SET_VMA_ANON_NAME {
+                return Err(SyscallError::EINVAL);
+            }
+            // Validate page alignment, non-zero length, and user address bounds.
+            if (arg3 & 0xfff) != 0 || _arg4 == 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            let end = arg3.checked_add(_arg4).ok_or(SyscallError::EINVAL)?;
+            if end > USER_SPACE_TOP as u64 {
+                return Err(SyscallError::EINVAL);
+            }
+            // If a name pointer is supplied, validate user pointer and Linux anon-VMA name rules.
+            if _arg5 != 0 {
+                let name = crate::usercopy::copy_user_cstring(_arg5 as *const u8)
+                    .map_err(|_| SyscallError::EFAULT)?;
+                if name.len() >= 80
+                    || name.iter().any(|&b| {
+                        !(0x20..=0x7e).contains(&b)
+                            || matches!(b, b'\\' | b'`' | b'$' | b'[' | b']')
+                    })
+                {
+                    return Err(SyscallError::EINVAL);
+                }
+            }
+            Ok(0)
+        }
         PR_GET_DUMPABLE => {
             if arg2 != 0 || arg3 != 0 || _arg4 != 0 || _arg5 != 0 {
                 return Err(SyscallError::EINVAL);
@@ -1273,9 +1457,134 @@ pub(super) fn sys_arch_prctl(code: i32, addr: u64) -> SyscallResult {
     }
 }
 
+/// Pure Linux `prctl(PR_CAPBSET_DROP)` validator and mutator.
+pub(super) fn apply_capbset_drop_locked(
+    creds: &mut crate::process::Credentials,
+    cap: u32,
+) -> Result<bool, SyscallError> {
+    if cap > crate::process::CAP_LAST_CAP {
+        return Err(SyscallError::EINVAL);
+    }
+    if !creds.has_cap(crate::process::CAP_SETPCAP) {
+        return Err(SyscallError::EPERM);
+    }
+    let bit = 1u64 << cap;
+    let changed = (creds.cap_bounding & bit) != 0;
+    creds.cap_bounding &= !bit;
+    Ok(changed)
+}
+
+/// Pure Linux `prctl(PR_CAP_AMBIENT, op, cap)` validator and mutator.
+pub(super) fn apply_cap_ambient_locked(
+    creds: &mut crate::process::Credentials,
+    op: u64,
+    cap: u64,
+) -> Result<bool, SyscallError> {
+    match op {
+        PR_CAP_AMBIENT_CLEAR_ALL => {
+            if cap != 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            let changed = creds.cap_ambient != 0;
+            creds.cap_ambient = 0;
+            Ok(changed)
+        }
+        PR_CAP_AMBIENT_RAISE => {
+            if cap > crate::process::CAP_LAST_CAP as u64 {
+                return Err(SyscallError::EINVAL);
+            }
+            let bit = 1u64 << (cap as u32);
+            if (creds.cap_permitted & bit) == 0 || (creds.cap_inheritable & bit) == 0 {
+                return Err(SyscallError::EPERM);
+            }
+            let changed = (creds.cap_ambient & bit) == 0;
+            creds.cap_ambient |= bit;
+            Ok(changed)
+        }
+        PR_CAP_AMBIENT_LOWER => {
+            if cap > crate::process::CAP_LAST_CAP as u64 {
+                return Err(SyscallError::EINVAL);
+            }
+            let bit = 1u64 << (cap as u32);
+            let changed = (creds.cap_ambient & bit) != 0;
+            creds.cap_ambient &= !bit;
+            Ok(changed)
+        }
+        _ => Err(SyscallError::EINVAL),
+    }
+}
+
 #[cfg(test)]
 mod segment_base_tests {
     use super::*;
+
+    #[test]
+    fn prctl_capbset_and_ambient_and_keepcaps_semantics() {
+        let mut c = crate::process::Credentials::with_ids(0, 0, 0, 0);
+        // CAP_NET_BIND_SERVICE = 10
+        assert_eq!(apply_capbset_drop_locked(&mut c, 10), Ok(true));
+        assert_eq!(apply_capbset_drop_locked(&mut c, 10), Ok(false));
+        assert_eq!(c.cap_bounding & (1u64 << 10), 0);
+        assert_eq!(
+            apply_capbset_drop_locked(&mut c, crate::process::CAP_LAST_CAP + 1),
+            Err(SyscallError::EINVAL)
+        );
+
+        // Ambient raise requires BOTH permitted and inheritable.
+        assert_eq!(
+            apply_cap_ambient_locked(&mut c, PR_CAP_AMBIENT_RAISE, 10),
+            Err(SyscallError::EPERM)
+        );
+        c.cap_inheritable |= 1u64 << 10;
+        assert_eq!(
+            apply_cap_ambient_locked(&mut c, PR_CAP_AMBIENT_RAISE, 10),
+            Ok(true)
+        );
+        assert_eq!(c.cap_ambient & (1u64 << 10), 1u64 << 10);
+        assert_eq!(
+            apply_cap_ambient_locked(&mut c, PR_CAP_AMBIENT_LOWER, 10),
+            Ok(true)
+        );
+        assert_eq!(c.cap_ambient, 0);
+
+        // PR_SET_KEEPCAPS retains cap_permitted across root -> non-root UID drop.
+        c.keepcaps = true;
+        c.uid = 1000;
+        c.euid = 1000;
+        c.suid = 1000;
+        c.apply_uid_cap_transition(0, 0, 0);
+        assert_ne!(c.cap_permitted, 0);
+        assert_eq!(c.cap_effective, 0);
+        assert_eq!(c.cap_ambient, 0);
+
+        // Without CAP_SETPCAP effective, PR_CAPBSET_DROP must fail with EPERM.
+        assert_eq!(
+            apply_capbset_drop_locked(&mut c, 12),
+            Err(SyscallError::EPERM)
+        );
+
+        // Non-root execve must clear non-ambient permitted/effective caps and keepcaps,
+        // retaining ONLY ambient capabilities (intersected with bounding & inheritable).
+        c.cap_effective = c.cap_permitted;
+        c.cap_inheritable = 1u64 << 12; // CAP_NET_ADMIN
+        assert_eq!(
+            apply_cap_ambient_locked(&mut c, PR_CAP_AMBIENT_RAISE, 12),
+            Ok(true)
+        );
+        super::exec::apply_post_exec_caps_locked(&mut c);
+        assert!(!c.keepcaps);
+        assert_eq!(c.cap_ambient, 1u64 << 12);
+        assert_eq!(c.cap_permitted, 1u64 << 12);
+        assert_eq!(c.cap_effective, 1u64 << 12);
+
+        // With empty ambient set, non-root execve clears all permitted/effective caps.
+        c.cap_ambient = 0;
+        c.cap_permitted = 1u64 << 21; // CAP_SYS_ADMIN
+        c.cap_effective = 1u64 << 21;
+        super::exec::apply_post_exec_caps_locked(&mut c);
+        assert_eq!(c.cap_permitted, 0);
+        assert_eq!(c.cap_effective, 0);
+    }
 
     #[test]
     fn segment_base_must_stay_in_user_half() {

@@ -45,6 +45,7 @@ use cap::NamespaceId;
 pub const AF_NETLINK: u32 = 16;
 pub const NETLINK_ROUTE: u32 = 0;
 pub const NETLINK_AUDIT: u32 = 9;
+pub const NETLINK_NETFILTER: u32 = 12;
 pub const NETLINK_KOBJECT_UEVENT: u32 = 15;
 pub const NETLINK_GENERIC: u32 = 16;
 pub const SOL_NETLINK: i32 = 270;
@@ -89,12 +90,57 @@ pub const AUDIT_STATUS_RATE_LIMIT: u32 = 0x0008;
 pub const AUDIT_STATUS_BACKLOG_LIMIT: u32 = 0x0010;
 pub const AUDIT_STATUS_LEN: usize = 44;
 
+/// `NETLINK_NETFILTER` (`<linux/netfilter/nfnetlink.h>`, `<linux/netfilter/nf_tables.h>`) constants.
+pub const NFNL_SUBSYS_NONE: u8 = 0;
+pub const NFNL_SUBSYS_NFTABLES: u8 = 10;
+pub const NFNL_MSG_BATCH_BEGIN: u16 = 0x10;
+pub const NFNL_MSG_BATCH_END: u16 = 0x11;
+pub const NFGENMSG_LEN: usize = 4;
+
+pub const NFT_MSG_NEWTABLE: u8 = 0;
+pub const NFT_MSG_GETTABLE: u8 = 1;
+pub const NFT_MSG_DELTABLE: u8 = 2;
+pub const NFT_MSG_NEWCHAIN: u8 = 3;
+pub const NFT_MSG_GETCHAIN: u8 = 4;
+pub const NFT_MSG_DELCHAIN: u8 = 5;
+pub const NFT_MSG_NEWRULE: u8 = 6;
+pub const NFT_MSG_GETRULE: u8 = 7;
+pub const NFT_MSG_DELRULE: u8 = 8;
+pub const NFT_MSG_GETGEN: u8 = 18;
+pub const NFT_MSG_NEWGEN: u8 = 19;
+
+pub const NFTA_TABLE_NAME: u16 = 1;
+pub const NFTA_TABLE_FLAGS: u16 = 2;
+pub const NFTA_TABLE_USE: u16 = 3;
+pub const NFTA_TABLE_HANDLE: u16 = 4;
+
+pub const NFTA_CHAIN_TABLE: u16 = 1;
+pub const NFTA_CHAIN_HANDLE: u16 = 2;
+pub const NFTA_CHAIN_NAME: u16 = 3;
+pub const NFTA_CHAIN_HOOK: u16 = 4;
+pub const NFTA_CHAIN_POLICY: u16 = 5;
+pub const NFTA_CHAIN_USE: u16 = 6;
+pub const NFTA_CHAIN_TYPE: u16 = 7;
+
+pub const NFTA_RULE_TABLE: u16 = 1;
+pub const NFTA_RULE_CHAIN: u16 = 2;
+pub const NFTA_RULE_HANDLE: u16 = 3;
+pub const NFTA_RULE_EXPRESSIONS: u16 = 4;
+pub const NFTA_RULE_USERDATA: u16 = 7;
+
+pub const NFTA_GEN_ID: u16 = 1;
+pub const NFTA_GEN_PROC_PID: u16 = 2;
+
 /// Returns `true` iff `protocol` is a supported `AF_NETLINK` protocol family.
 #[inline]
 pub const fn is_supported_netlink_protocol(protocol: u32) -> bool {
     matches!(
         protocol,
-        NETLINK_ROUTE | NETLINK_AUDIT | NETLINK_KOBJECT_UEVENT | NETLINK_GENERIC
+        NETLINK_ROUTE
+            | NETLINK_AUDIT
+            | NETLINK_NETFILTER
+            | NETLINK_KOBJECT_UEVENT
+            | NETLINK_GENERIC
     )
 }
 
@@ -1506,6 +1552,7 @@ pub fn handle_netlink_send_with_caps(
         let res = match sock.protocol {
             NETLINK_GENERIC => handle_genl_request(sock, &hdr, body, port_id),
             NETLINK_AUDIT => handle_audit_request(sock, &hdr, body, port_id, caps),
+            NETLINK_NETFILTER => handle_nfnetlink_request(sock, &hdr, body, port_id, caps),
             NETLINK_ROUTE => match hdr.nlmsg_type {
                 RTM_GETLINK => handle_rtm_getlink(sock, &hdr, body, port_id),
                 RTM_NEWLINK | RTM_SETLINK => require_net_admin(caps.net_admin)
@@ -1535,6 +1582,959 @@ pub fn handle_netlink_send_with_caps(
     }
 
     Ok(data.len())
+}
+
+// ============================================================================
+// NETLINK_NETFILTER (`nf_tables`) & Legacy `iptables` Control-Plane Bridge
+// ============================================================================
+
+const MAX_NFT_NAMESPACES: usize = 64;
+const MAX_NFT_TABLES_PER_NS: usize = 16;
+const MAX_NFT_CHAINS_PER_NS: usize = 64;
+const MAX_NFT_RULES_PER_NS: usize = 256;
+const MAX_NFT_NAME_LEN: usize = 64;
+const MAX_NFT_EXPR_BYTES: usize = 4096;
+
+struct NftTableEntry {
+    family: u8,
+    name: AdmittedString,
+    flags: u32,
+    handle: u64,
+}
+
+struct NftChainEntry {
+    family: u8,
+    table: AdmittedString,
+    name: AdmittedString,
+    chain_type: AdmittedString,
+    policy: u32,
+    handle: u64,
+}
+
+struct NftRuleEntry {
+    family: u8,
+    table: AdmittedString,
+    chain: AdmittedString,
+    handle: u64,
+    expressions: AdmittedVec<u8>,
+    userdata: AdmittedVec<u8>,
+}
+
+struct NsNftState {
+    gen_id: u32,
+    next_handle: u64,
+    tables: AdmittedVec<NftTableEntry>,
+    chains: AdmittedVec<NftChainEntry>,
+    rules: AdmittedVec<NftRuleEntry>,
+}
+
+impl NsNftState {
+    const fn new() -> Self {
+        Self {
+            gen_id: 1,
+            next_handle: 1,
+            tables: AdmittedVec::new(HeapClass::NetnsConfig),
+            chains: AdmittedVec::new(HeapClass::NetnsConfig),
+            rules: AdmittedVec::new(HeapClass::NetnsConfig),
+        }
+    }
+
+    fn alloc_handle(&mut self) -> u64 {
+        let h = self.next_handle;
+        self.next_handle = self.next_handle.saturating_add(1);
+        h
+    }
+
+    fn bump_gen(&mut self) {
+        self.gen_id = self.gen_id.wrapping_add(1);
+        if self.gen_id == 0 {
+            self.gen_id = 1;
+        }
+    }
+}
+
+static NFT_STATE: RwLock<AdmittedMap<u64, NsNftState>> =
+    RwLock::new(AdmittedMap::new(HeapClass::NetnsConfig));
+
+fn parse_nla_strz(val: &[u8]) -> Result<&str, SyscallError> {
+    let end = val.iter().position(|&b| b == 0).unwrap_or(val.len());
+    if end == 0 || end > MAX_NFT_NAME_LEN {
+        return Err(SyscallError::EINVAL);
+    }
+    core::str::from_utf8(&val[..end]).map_err(|_| SyscallError::EINVAL)
+}
+
+fn admitted_netns_string(s: &str) -> Result<AdmittedString, SyscallError> {
+    let mut out = AdmittedString::new(HeapClass::NetnsConfig);
+    out.try_push_str(s).map_err(|_| SyscallError::ENOMEM)?;
+    Ok(out)
+}
+
+fn admitted_netns_bytes(src: &[u8]) -> Result<AdmittedVec<u8>, SyscallError> {
+    let mut out = AdmittedVec::new(HeapClass::NetnsConfig);
+    out.try_extend_from_slice(src)
+        .map_err(|_| SyscallError::ENOMEM)?;
+    Ok(out)
+}
+
+fn ensure_nft_ns<'a>(
+    map: &'a mut AdmittedMap<u64, NsNftState>,
+    ns_id: u64,
+) -> Result<&'a mut NsNftState, SyscallError> {
+    if map.get(&ns_id).is_none() {
+        if map.len() >= MAX_NFT_NAMESPACES {
+            return Err(SyscallError::ENOSPC);
+        }
+        map.try_insert(ns_id, NsNftState::new())
+            .map_err(|_| SyscallError::ENOMEM)?;
+    }
+    map.get_mut(&ns_id).ok_or(SyscallError::ENOMEM)
+}
+
+fn append_nft_table_msg(
+    b: &mut NlMsgBuilder,
+    flags: u16,
+    seq: u32,
+    port_id: u32,
+    t: &NftTableEntry,
+    use_count: u32,
+) -> Result<(), SyscallError> {
+    let msg_type = ((NFNL_SUBSYS_NFTABLES as u16) << 8) | (NFT_MSG_NEWTABLE as u16);
+    let start = b.begin_msg(msg_type, flags, seq, port_id)?;
+    b.push_bytes(&[t.family, 0, 0, 0])?;
+    b.put_attr_strz(NFTA_TABLE_NAME, t.name.as_str())?;
+    b.put_attr(NFTA_TABLE_FLAGS, &t.flags.to_be_bytes())?;
+    b.put_attr(NFTA_TABLE_USE, &use_count.to_be_bytes())?;
+    b.put_attr(NFTA_TABLE_HANDLE, &t.handle.to_be_bytes())?;
+    b.finish_msg(start)
+}
+
+fn append_nft_chain_msg(
+    b: &mut NlMsgBuilder,
+    flags: u16,
+    seq: u32,
+    port_id: u32,
+    c: &NftChainEntry,
+    use_count: u32,
+) -> Result<(), SyscallError> {
+    let msg_type = ((NFNL_SUBSYS_NFTABLES as u16) << 8) | (NFT_MSG_NEWCHAIN as u16);
+    let start = b.begin_msg(msg_type, flags, seq, port_id)?;
+    b.push_bytes(&[c.family, 0, 0, 0])?;
+    b.put_attr_strz(NFTA_CHAIN_TABLE, c.table.as_str())?;
+    b.put_attr_strz(NFTA_CHAIN_NAME, c.name.as_str())?;
+    b.put_attr(NFTA_CHAIN_HANDLE, &c.handle.to_be_bytes())?;
+    b.put_attr(NFTA_CHAIN_POLICY, &c.policy.to_be_bytes())?;
+    b.put_attr(NFTA_CHAIN_USE, &use_count.to_be_bytes())?;
+    if !c.chain_type.is_empty() {
+        b.put_attr_strz(NFTA_CHAIN_TYPE, c.chain_type.as_str())?;
+    }
+    b.finish_msg(start)
+}
+
+fn append_nft_rule_msg(
+    b: &mut NlMsgBuilder,
+    flags: u16,
+    seq: u32,
+    port_id: u32,
+    r: &NftRuleEntry,
+) -> Result<(), SyscallError> {
+    let msg_type = ((NFNL_SUBSYS_NFTABLES as u16) << 8) | (NFT_MSG_NEWRULE as u16);
+    let start = b.begin_msg(msg_type, flags, seq, port_id)?;
+    b.push_bytes(&[r.family, 0, 0, 0])?;
+    b.put_attr_strz(NFTA_RULE_TABLE, r.table.as_str())?;
+    b.put_attr_strz(NFTA_RULE_CHAIN, r.chain.as_str())?;
+    b.put_attr(NFTA_RULE_HANDLE, &r.handle.to_be_bytes())?;
+    if !r.expressions.is_empty() {
+        b.put_attr(NFTA_RULE_EXPRESSIONS, r.expressions.as_slice())?;
+    }
+    if !r.userdata.is_empty() {
+        b.put_attr(NFTA_RULE_USERDATA, r.userdata.as_slice())?;
+    }
+    b.finish_msg(start)
+}
+
+fn handle_nfnetlink_request(
+    sock: &NetlinkSocketState,
+    hdr: &ParsedNlHdr,
+    body: &[u8],
+    port_id: u32,
+    caps: NetlinkCallerCaps,
+) -> Result<(), SyscallError> {
+    let ns_id = sock.net_ns.id().0;
+    let subsys = (hdr.nlmsg_type >> 8) as u8;
+    let msg_id = (hdr.nlmsg_type & 0xff) as u8;
+
+    // Linux `nfnetlink_rcv_msg` enforces `CAP_NET_ADMIN` for all netfilter
+    // control-plane operations (including ruleset inspection / GET* dumps).
+    require_net_admin(caps.net_admin)?;
+
+    // NFNL batch begin/end markers (subsys 0, type 0x10 / 0x11).
+    if subsys == NFNL_SUBSYS_NONE
+        && matches!(hdr.nlmsg_type, NFNL_MSG_BATCH_BEGIN | NFNL_MSG_BATCH_END)
+    {
+        if (hdr.nlmsg_flags & NLM_F_ACK) != 0 {
+            let ack = build_nlmsg_error(hdr, 0, port_id)?;
+            sock.enqueue_response(ack)?;
+        }
+        return Ok(());
+    }
+
+    if subsys != NFNL_SUBSYS_NFTABLES {
+        return Err(SyscallError::EOPNOTSUPP);
+    }
+    if body.len() < NFGENMSG_LEN {
+        return Err(SyscallError::EINVAL);
+    }
+    let family = body[0];
+    let attrs = &body[NFGENMSG_LEN..];
+    let is_dump = (hdr.nlmsg_flags & NLM_F_DUMP) == NLM_F_DUMP;
+
+    match msg_id {
+        NFT_MSG_GETGEN => {
+            let gen_id = NFT_STATE.read().get(&ns_id).map(|s| s.gen_id).unwrap_or(1);
+            let mut b = NlMsgBuilder::new();
+            let msg_type = ((NFNL_SUBSYS_NFTABLES as u16) << 8) | (NFT_MSG_NEWGEN as u16);
+            let start = b.begin_msg(msg_type, 0, hdr.nlmsg_seq, port_id)?;
+            b.push_bytes(&[0, 0, 0, 0])?;
+            b.put_attr(NFTA_GEN_ID, &gen_id.to_be_bytes())?;
+            b.put_attr(NFTA_GEN_PROC_PID, &port_id.to_be_bytes())?;
+            b.finish_msg(start)?;
+            sock.enqueue_response(b.into_vec())?;
+            Ok(())
+        }
+        NFT_MSG_NEWTABLE => {
+            require_net_admin(caps.net_admin)?;
+            let mut name_opt: Option<&str> = None;
+            let mut flags: u32 = 0;
+            for attr in NlaIter::new(attrs) {
+                let (ty, val) = attr?;
+                match ty {
+                    NFTA_TABLE_NAME => name_opt = Some(parse_nla_strz(val)?),
+                    NFTA_TABLE_FLAGS if val.len() == 4 => {
+                        flags = u32::from_be_bytes([val[0], val[1], val[2], val[3]]);
+                    }
+                    _ => {}
+                }
+            }
+            let name = name_opt.ok_or(SyscallError::EINVAL)?;
+            let mut map = NFT_STATE.write();
+            let st = ensure_nft_ns(&mut map, ns_id)?;
+            if let Some(existing) = st
+                .tables
+                .as_mut_slice()
+                .iter_mut()
+                .find(|t| t.family == family && t.name.as_str() == name)
+            {
+                if (hdr.nlmsg_flags & NLM_F_EXCL) != 0 {
+                    return Err(SyscallError::EEXIST);
+                }
+                existing.flags = flags;
+                st.bump_gen();
+            } else {
+                if st.tables.len() >= MAX_NFT_TABLES_PER_NS {
+                    return Err(SyscallError::ENOSPC);
+                }
+                let handle = st.alloc_handle();
+                let owned_name = admitted_netns_string(name)?;
+                st.tables
+                    .try_push(NftTableEntry {
+                        family,
+                        name: owned_name,
+                        flags,
+                        handle,
+                    })
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                st.bump_gen();
+            }
+            drop(map);
+            if (hdr.nlmsg_flags & NLM_F_ACK) != 0 {
+                let ack = build_nlmsg_error(hdr, 0, port_id)?;
+                sock.enqueue_response(ack)?;
+            }
+            Ok(())
+        }
+        NFT_MSG_GETTABLE => {
+            let mut req_name: Option<&str> = None;
+            for attr in NlaIter::new(attrs) {
+                let (ty, val) = attr?;
+                if ty == NFTA_TABLE_NAME {
+                    req_name = Some(parse_nla_strz(val)?);
+                }
+            }
+            let map = NFT_STATE.read();
+            let mut b = NlMsgBuilder::new();
+            let mut found = false;
+            if let Some(st) = map.get(&ns_id) {
+                for t in st.tables.as_slice() {
+                    if family != 0 && t.family != family {
+                        continue;
+                    }
+                    if let Some(rn) = req_name {
+                        if t.name.as_str() != rn {
+                            continue;
+                        }
+                    }
+                    let use_cnt = st
+                        .chains
+                        .as_slice()
+                        .iter()
+                        .filter(|c| c.family == t.family && c.table.as_str() == t.name.as_str())
+                        .count() as u32;
+                    let flags = if is_dump { NLM_F_MULTI } else { 0 };
+                    append_nft_table_msg(&mut b, flags, hdr.nlmsg_seq, port_id, t, use_cnt)?;
+                    found = true;
+                    if !is_dump {
+                        break;
+                    }
+                }
+            }
+            drop(map);
+            if is_dump {
+                let start = b.begin_msg(NLMSG_DONE, NLM_F_MULTI, hdr.nlmsg_seq, port_id)?;
+                b.push_bytes(&0i32.to_ne_bytes())?;
+                b.finish_msg(start)?;
+                sock.enqueue_response(b.into_vec())?;
+            } else if found {
+                sock.enqueue_response(b.into_vec())?;
+            } else {
+                return Err(SyscallError::ENOENT);
+            }
+            Ok(())
+        }
+        NFT_MSG_DELTABLE => {
+            require_net_admin(caps.net_admin)?;
+            let mut req_name: Option<&str> = None;
+            for attr in NlaIter::new(attrs) {
+                let (ty, val) = attr?;
+                if ty == NFTA_TABLE_NAME {
+                    req_name = Some(parse_nla_strz(val)?);
+                }
+            }
+            let name = req_name.ok_or(SyscallError::EINVAL)?;
+            let mut map = NFT_STATE.write();
+            let st = map.get_mut(&ns_id).ok_or(SyscallError::ENOENT)?;
+            let pos = st
+                .tables
+                .as_slice()
+                .iter()
+                .position(|t| (family == 0 || t.family == family) && t.name.as_str() == name)
+                .ok_or(SyscallError::ENOENT)?;
+            let fam = st.tables.as_slice()[pos].family;
+            st.tables.remove(pos);
+            let mut ci = 0;
+            while ci < st.chains.len() {
+                if st.chains.as_slice()[ci].family == fam
+                    && st.chains.as_slice()[ci].table.as_str() == name
+                {
+                    st.chains.remove(ci);
+                } else {
+                    ci += 1;
+                }
+            }
+            let mut ri = 0;
+            while ri < st.rules.len() {
+                if st.rules.as_slice()[ri].family == fam
+                    && st.rules.as_slice()[ri].table.as_str() == name
+                {
+                    st.rules.remove(ri);
+                } else {
+                    ri += 1;
+                }
+            }
+            st.bump_gen();
+            drop(map);
+            if (hdr.nlmsg_flags & NLM_F_ACK) != 0 {
+                let ack = build_nlmsg_error(hdr, 0, port_id)?;
+                sock.enqueue_response(ack)?;
+            }
+            Ok(())
+        }
+        NFT_MSG_NEWCHAIN => {
+            require_net_admin(caps.net_admin)?;
+            let mut table_opt: Option<&str> = None;
+            let mut name_opt: Option<&str> = None;
+            let mut type_opt: Option<&str> = None;
+            let mut policy: u32 = 1; // NF_ACCEPT
+            for attr in NlaIter::new(attrs) {
+                let (ty, val) = attr?;
+                match ty {
+                    NFTA_CHAIN_TABLE => table_opt = Some(parse_nla_strz(val)?),
+                    NFTA_CHAIN_NAME => name_opt = Some(parse_nla_strz(val)?),
+                    NFTA_CHAIN_TYPE => type_opt = Some(parse_nla_strz(val)?),
+                    NFTA_CHAIN_POLICY if val.len() == 4 => {
+                        policy = u32::from_be_bytes([val[0], val[1], val[2], val[3]]);
+                    }
+                    _ => {}
+                }
+            }
+            let table = table_opt.ok_or(SyscallError::EINVAL)?;
+            let name = name_opt.ok_or(SyscallError::EINVAL)?;
+            let mut map = NFT_STATE.write();
+            let st = map.get_mut(&ns_id).ok_or(SyscallError::ENOENT)?;
+            if !st
+                .tables
+                .as_slice()
+                .iter()
+                .any(|t| t.family == family && t.name.as_str() == table)
+            {
+                return Err(SyscallError::ENOENT);
+            }
+            if let Some(existing) = st.chains.as_mut_slice().iter_mut().find(|c| {
+                c.family == family && c.table.as_str() == table && c.name.as_str() == name
+            }) {
+                if (hdr.nlmsg_flags & NLM_F_EXCL) != 0 {
+                    return Err(SyscallError::EEXIST);
+                }
+                existing.policy = policy;
+                st.bump_gen();
+            } else {
+                if st.chains.len() >= MAX_NFT_CHAINS_PER_NS {
+                    return Err(SyscallError::ENOSPC);
+                }
+                let handle = st.alloc_handle();
+                let owned_table = admitted_netns_string(table)?;
+                let owned_name = admitted_netns_string(name)?;
+                let owned_type = admitted_netns_string(type_opt.unwrap_or("filter"))?;
+                st.chains
+                    .try_push(NftChainEntry {
+                        family,
+                        table: owned_table,
+                        name: owned_name,
+                        chain_type: owned_type,
+                        policy,
+                        handle,
+                    })
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                st.bump_gen();
+            }
+            drop(map);
+            if (hdr.nlmsg_flags & NLM_F_ACK) != 0 {
+                let ack = build_nlmsg_error(hdr, 0, port_id)?;
+                sock.enqueue_response(ack)?;
+            }
+            Ok(())
+        }
+        NFT_MSG_GETCHAIN => {
+            let mut req_table: Option<&str> = None;
+            let mut req_name: Option<&str> = None;
+            for attr in NlaIter::new(attrs) {
+                let (ty, val) = attr?;
+                match ty {
+                    NFTA_CHAIN_TABLE => req_table = Some(parse_nla_strz(val)?),
+                    NFTA_CHAIN_NAME => req_name = Some(parse_nla_strz(val)?),
+                    _ => {}
+                }
+            }
+            let map = NFT_STATE.read();
+            let mut b = NlMsgBuilder::new();
+            let mut found = false;
+            if let Some(st) = map.get(&ns_id) {
+                for c in st.chains.as_slice() {
+                    if family != 0 && c.family != family {
+                        continue;
+                    }
+                    if let Some(rt) = req_table {
+                        if c.table.as_str() != rt {
+                            continue;
+                        }
+                    }
+                    if let Some(rn) = req_name {
+                        if c.name.as_str() != rn {
+                            continue;
+                        }
+                    }
+                    let use_cnt = st
+                        .rules
+                        .as_slice()
+                        .iter()
+                        .filter(|r| {
+                            r.family == c.family
+                                && r.table.as_str() == c.table.as_str()
+                                && r.chain.as_str() == c.name.as_str()
+                        })
+                        .count() as u32;
+                    let flags = if is_dump { NLM_F_MULTI } else { 0 };
+                    append_nft_chain_msg(&mut b, flags, hdr.nlmsg_seq, port_id, c, use_cnt)?;
+                    found = true;
+                    if !is_dump {
+                        break;
+                    }
+                }
+            }
+            drop(map);
+            if is_dump {
+                let start = b.begin_msg(NLMSG_DONE, NLM_F_MULTI, hdr.nlmsg_seq, port_id)?;
+                b.push_bytes(&0i32.to_ne_bytes())?;
+                b.finish_msg(start)?;
+                sock.enqueue_response(b.into_vec())?;
+            } else if found {
+                sock.enqueue_response(b.into_vec())?;
+            } else {
+                return Err(SyscallError::ENOENT);
+            }
+            Ok(())
+        }
+        NFT_MSG_DELCHAIN => {
+            require_net_admin(caps.net_admin)?;
+            let mut req_table: Option<&str> = None;
+            let mut req_name: Option<&str> = None;
+            for attr in NlaIter::new(attrs) {
+                let (ty, val) = attr?;
+                match ty {
+                    NFTA_CHAIN_TABLE => req_table = Some(parse_nla_strz(val)?),
+                    NFTA_CHAIN_NAME => req_name = Some(parse_nla_strz(val)?),
+                    _ => {}
+                }
+            }
+            let table = req_table.ok_or(SyscallError::EINVAL)?;
+            let name = req_name.ok_or(SyscallError::EINVAL)?;
+            let mut map = NFT_STATE.write();
+            let st = map.get_mut(&ns_id).ok_or(SyscallError::ENOENT)?;
+            let pos = st
+                .chains
+                .as_slice()
+                .iter()
+                .position(|c| {
+                    (family == 0 || c.family == family)
+                        && c.table.as_str() == table
+                        && c.name.as_str() == name
+                })
+                .ok_or(SyscallError::ENOENT)?;
+            let fam = st.chains.as_slice()[pos].family;
+            st.chains.remove(pos);
+            let mut ri = 0;
+            while ri < st.rules.len() {
+                if st.rules.as_slice()[ri].family == fam
+                    && st.rules.as_slice()[ri].table.as_str() == table
+                    && st.rules.as_slice()[ri].chain.as_str() == name
+                {
+                    st.rules.remove(ri);
+                } else {
+                    ri += 1;
+                }
+            }
+            st.bump_gen();
+            drop(map);
+            if (hdr.nlmsg_flags & NLM_F_ACK) != 0 {
+                let ack = build_nlmsg_error(hdr, 0, port_id)?;
+                sock.enqueue_response(ack)?;
+            }
+            Ok(())
+        }
+        NFT_MSG_NEWRULE => {
+            require_net_admin(caps.net_admin)?;
+            let mut table_opt: Option<&str> = None;
+            let mut chain_opt: Option<&str> = None;
+            let mut expr_slice: &[u8] = &[];
+            let mut udata_slice: &[u8] = &[];
+            for attr in NlaIter::new(attrs) {
+                let (ty, val) = attr?;
+                match ty {
+                    NFTA_RULE_TABLE => table_opt = Some(parse_nla_strz(val)?),
+                    NFTA_RULE_CHAIN => chain_opt = Some(parse_nla_strz(val)?),
+                    NFTA_RULE_EXPRESSIONS => {
+                        if val.len() > MAX_NFT_EXPR_BYTES {
+                            return Err(SyscallError::EINVAL);
+                        }
+                        expr_slice = val;
+                    }
+                    NFTA_RULE_USERDATA => {
+                        if val.len() > 256 {
+                            return Err(SyscallError::EINVAL);
+                        }
+                        udata_slice = val;
+                    }
+                    _ => {}
+                }
+            }
+            let table = table_opt.ok_or(SyscallError::EINVAL)?;
+            let chain = chain_opt.ok_or(SyscallError::EINVAL)?;
+
+            // Preflight table/chain existence, capacity, and allocations BEFORE
+            // touching the live data plane so errors never leave partial mutations.
+            {
+                let map = NFT_STATE.read();
+                let st = map.get(&ns_id).ok_or(SyscallError::ENOENT)?;
+                if !st.chains.as_slice().iter().any(|c| {
+                    c.family == family && c.table.as_str() == table && c.name.as_str() == chain
+                }) {
+                    return Err(SyscallError::ENOENT);
+                }
+                if st.rules.len() >= MAX_NFT_RULES_PER_NS {
+                    return Err(SyscallError::ENOSPC);
+                }
+            }
+            let owned_table = admitted_netns_string(table)?;
+            let owned_chain = admitted_netns_string(chain)?;
+            let owned_expr = admitted_netns_bytes(expr_slice)?;
+            let owned_udata = admitted_netns_bytes(udata_slice)?;
+
+            // Optional bridge: if rule userdata carries a `"nilix:<cmd>"` directive,
+            // forward it directly into the live `net::nat` / `net::firewall` data plane
+            // outside `NFT_STATE` lock.
+            if let Ok(ud_str) = core::str::from_utf8(udata_slice) {
+                if let Some(cmd) = ud_str.trim_end_matches('\0').strip_prefix("nilix:") {
+                    if let Some(nat_res) = net::nat::try_apply_nat_control_command(ns_id, cmd) {
+                        nat_res.map_err(|_| SyscallError::EINVAL)?;
+                    } else {
+                        let fw = net::firewall::firewall_table_for_ns(ns_id);
+                        fw.apply_control_command(cmd)
+                            .map_err(|_| SyscallError::EINVAL)?;
+                    }
+                }
+            }
+
+            let mut map = NFT_STATE.write();
+            let st = map.get_mut(&ns_id).ok_or(SyscallError::ENOENT)?;
+            if !st.chains.as_slice().iter().any(|c| {
+                c.family == family && c.table.as_str() == table && c.name.as_str() == chain
+            }) {
+                return Err(SyscallError::ENOENT);
+            }
+            if st.rules.len() >= MAX_NFT_RULES_PER_NS {
+                return Err(SyscallError::ENOSPC);
+            }
+            let handle = st.alloc_handle();
+            st.rules
+                .try_push(NftRuleEntry {
+                    family,
+                    table: owned_table,
+                    chain: owned_chain,
+                    handle,
+                    expressions: owned_expr,
+                    userdata: owned_udata,
+                })
+                .map_err(|_| SyscallError::ENOMEM)?;
+            st.bump_gen();
+            drop(map);
+            if (hdr.nlmsg_flags & NLM_F_ACK) != 0 {
+                let ack = build_nlmsg_error(hdr, 0, port_id)?;
+                sock.enqueue_response(ack)?;
+            }
+            Ok(())
+        }
+        NFT_MSG_GETRULE => {
+            let mut req_table: Option<&str> = None;
+            let mut req_chain: Option<&str> = None;
+            let mut req_handle: Option<u64> = None;
+            for attr in NlaIter::new(attrs) {
+                let (ty, val) = attr?;
+                match ty {
+                    NFTA_RULE_TABLE => req_table = Some(parse_nla_strz(val)?),
+                    NFTA_RULE_CHAIN => req_chain = Some(parse_nla_strz(val)?),
+                    NFTA_RULE_HANDLE if val.len() == 8 => {
+                        req_handle = Some(u64::from_be_bytes([
+                            val[0], val[1], val[2], val[3], val[4], val[5], val[6], val[7],
+                        ]));
+                    }
+                    _ => {}
+                }
+            }
+            let map = NFT_STATE.read();
+            let mut b = NlMsgBuilder::new();
+            let mut found = false;
+            if let Some(st) = map.get(&ns_id) {
+                for r in st.rules.as_slice() {
+                    if family != 0 && r.family != family {
+                        continue;
+                    }
+                    if let Some(rt) = req_table {
+                        if r.table.as_str() != rt {
+                            continue;
+                        }
+                    }
+                    if let Some(rc) = req_chain {
+                        if r.chain.as_str() != rc {
+                            continue;
+                        }
+                    }
+                    if let Some(rh) = req_handle {
+                        if r.handle != rh {
+                            continue;
+                        }
+                    }
+                    let flags = if is_dump { NLM_F_MULTI } else { 0 };
+                    append_nft_rule_msg(&mut b, flags, hdr.nlmsg_seq, port_id, r)?;
+                    found = true;
+                    if !is_dump {
+                        break;
+                    }
+                }
+            }
+            drop(map);
+            if is_dump {
+                let start = b.begin_msg(NLMSG_DONE, NLM_F_MULTI, hdr.nlmsg_seq, port_id)?;
+                b.push_bytes(&0i32.to_ne_bytes())?;
+                b.finish_msg(start)?;
+                sock.enqueue_response(b.into_vec())?;
+            } else if found {
+                sock.enqueue_response(b.into_vec())?;
+            } else {
+                return Err(SyscallError::ENOENT);
+            }
+            Ok(())
+        }
+        NFT_MSG_DELRULE => {
+            require_net_admin(caps.net_admin)?;
+            let mut req_table: Option<&str> = None;
+            let mut req_chain: Option<&str> = None;
+            let mut req_handle: Option<u64> = None;
+            for attr in NlaIter::new(attrs) {
+                let (ty, val) = attr?;
+                match ty {
+                    NFTA_RULE_TABLE => req_table = Some(parse_nla_strz(val)?),
+                    NFTA_RULE_CHAIN => req_chain = Some(parse_nla_strz(val)?),
+                    NFTA_RULE_HANDLE if val.len() == 8 => {
+                        req_handle = Some(u64::from_be_bytes([
+                            val[0], val[1], val[2], val[3], val[4], val[5], val[6], val[7],
+                        ]));
+                    }
+                    _ => {}
+                }
+            }
+            let table = req_table.ok_or(SyscallError::EINVAL)?;
+            let chain = req_chain.ok_or(SyscallError::EINVAL)?;
+            let mut map = NFT_STATE.write();
+            let st = map.get_mut(&ns_id).ok_or(SyscallError::ENOENT)?;
+            if let Some(rh) = req_handle {
+                let pos = st
+                    .rules
+                    .as_slice()
+                    .iter()
+                    .position(|r| {
+                        (family == 0 || r.family == family)
+                            && r.table.as_str() == table
+                            && r.chain.as_str() == chain
+                            && r.handle == rh
+                    })
+                    .ok_or(SyscallError::ENOENT)?;
+                st.rules.remove(pos);
+            } else {
+                // Flush all rules in the named chain.
+                let mut ri = 0;
+                while ri < st.rules.len() {
+                    if (family == 0 || st.rules.as_slice()[ri].family == family)
+                        && st.rules.as_slice()[ri].table.as_str() == table
+                        && st.rules.as_slice()[ri].chain.as_str() == chain
+                    {
+                        st.rules.remove(ri);
+                    } else {
+                        ri += 1;
+                    }
+                }
+            }
+            st.bump_gen();
+            drop(map);
+            if (hdr.nlmsg_flags & NLM_F_ACK) != 0 {
+                let ack = build_nlmsg_error(hdr, 0, port_id)?;
+                sock.enqueue_response(ack)?;
+            }
+            Ok(())
+        }
+        _ => Err(SyscallError::EOPNOTSUPP),
+    }
+}
+
+// ============================================================================
+// Legacy `iptables` (`SOL_IP` `IPT_SO_*`) Per-NetNS Table Store
+// ============================================================================
+
+/// Linux x86_64 `struct ipt_getinfo` byte size (32 + 4 + 20 + 20 + 4 + 4).
+pub const IPT_GETINFO_LEN: usize = 84;
+/// Linux x86_64 `struct ipt_get_entries` header size (32 + 4 + 4 pad).
+pub const IPT_GET_ENTRIES_HDR_LEN: usize = 40;
+/// Linux x86_64 `struct ipt_replace` header size (32 + 4*3 + 20 + 20 + 4 + 8).
+pub const IPT_REPLACE_HDR_LEN: usize = 96;
+/// Maximum accepted `ipt_replace.entries` blob size per table (64 KiB).
+pub const MAX_IPT_BLOB_BYTES: usize = 64 * 1024;
+
+struct IptTableBlob {
+    valid_hooks: u32,
+    hook_entry: [u32; 5],
+    underflow: [u32; 5],
+    num_entries: u32,
+    entries: AdmittedVec<u8>,
+}
+
+static IPT_TABLES: RwLock<AdmittedMap<(u64, u8), IptTableBlob>> =
+    RwLock::new(AdmittedMap::new(HeapClass::NetnsConfig));
+
+fn ipt_table_id(name: &str) -> Option<(u8, u32)> {
+    match name {
+        // filter: NF_INET_LOCAL_IN (1) | FORWARD (2) | LOCAL_OUT (3)
+        "filter" => Some((0, (1 << 1) | (1 << 2) | (1 << 3))),
+        // nat: PREROUTING (0) | INPUT (1) | OUTPUT (3) | POSTROUTING (4)
+        "nat" => Some((1, (1 << 0) | (1 << 1) | (1 << 3) | (1 << 4))),
+        // mangle: all 5 hooks
+        "mangle" => Some((2, 0x1f)),
+        // raw: PREROUTING (0) | OUTPUT (3)
+        "raw" => Some((3, (1 << 0) | (1 << 3))),
+        _ => None,
+    }
+}
+
+fn cstr_from_fixed(buf: &[u8]) -> Result<&str, SyscallError> {
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    core::str::from_utf8(&buf[..end]).map_err(|_| SyscallError::EINVAL)
+}
+
+/// Populate `struct ipt_getinfo` (84 bytes) for `ns_id` from the table name in `buf[0..32]`.
+pub fn ipt_get_info(ns_id: u64, buf: &mut [u8; IPT_GETINFO_LEN]) -> Result<(), SyscallError> {
+    let name = cstr_from_fixed(&buf[..32])?;
+    let (tid, default_hooks) = ipt_table_id(name).ok_or(SyscallError::ENOENT)?;
+    let map = IPT_TABLES.read();
+    if let Some(blob) = map.get(&(ns_id, tid)) {
+        buf[32..36].copy_from_slice(&blob.valid_hooks.to_ne_bytes());
+        for i in 0..5 {
+            buf[36 + i * 4..40 + i * 4].copy_from_slice(&blob.hook_entry[i].to_ne_bytes());
+            buf[56 + i * 4..60 + i * 4].copy_from_slice(&blob.underflow[i].to_ne_bytes());
+        }
+        buf[76..80].copy_from_slice(&blob.num_entries.to_ne_bytes());
+        buf[80..84].copy_from_slice(&(blob.entries.len() as u32).to_ne_bytes());
+    } else {
+        buf[32..36].copy_from_slice(&default_hooks.to_ne_bytes());
+        buf[36..76].fill(0);
+        let default_entries = if tid == 1 {
+            net::nat::nat_rule_count(ns_id) as u32
+        } else {
+            net::firewall::try_firewall_table_for_ns(ns_id)
+                .map(|fw| fw.rule_count() as u32)
+                .unwrap_or(0)
+        };
+        buf[76..80].copy_from_slice(&default_entries.to_ne_bytes());
+        buf[80..84].copy_from_slice(&0u32.to_ne_bytes());
+    }
+    Ok(())
+}
+
+/// Copy the stored `entries` blob for table `name` in `ns_id` into `out_entries`.
+/// Returns the actual number of bytes written.
+pub fn ipt_get_entries(
+    ns_id: u64,
+    name_buf: &[u8; 32],
+    requested_size: usize,
+    out_entries: &mut [u8],
+) -> Result<usize, SyscallError> {
+    let name = cstr_from_fixed(name_buf)?;
+    let (tid, _) = ipt_table_id(name).ok_or(SyscallError::ENOENT)?;
+    let map = IPT_TABLES.read();
+    let Some(blob) = map.get(&(ns_id, tid)) else {
+        if requested_size == 0 {
+            return Ok(0);
+        }
+        return Err(SyscallError::EINVAL);
+    };
+    let len = blob.entries.len();
+    if requested_size != len || out_entries.len() < len {
+        return Err(SyscallError::EINVAL);
+    }
+    out_entries[..len].copy_from_slice(blob.entries.as_slice());
+    Ok(len)
+}
+
+/// Store a validated `struct ipt_replace` blob for `ns_id`.
+pub fn ipt_set_replace(
+    ns_id: u64,
+    hdr: &[u8; IPT_REPLACE_HDR_LEN],
+    entries: &[u8],
+) -> Result<(), SyscallError> {
+    let name = cstr_from_fixed(&hdr[..32])?;
+    let (tid, default_hooks) = ipt_table_id(name).ok_or(SyscallError::ENOENT)?;
+    let valid_hooks = u32::from_ne_bytes([hdr[32], hdr[33], hdr[34], hdr[35]]);
+    let num_entries = u32::from_ne_bytes([hdr[36], hdr[37], hdr[38], hdr[39]]);
+    let size = u32::from_ne_bytes([hdr[40], hdr[41], hdr[42], hdr[43]]) as usize;
+    if size > MAX_IPT_BLOB_BYTES || entries.len() != size {
+        return Err(SyscallError::EINVAL);
+    }
+    let mut hook_entry = [0u32; 5];
+    let mut underflow = [0u32; 5];
+    for i in 0..5 {
+        hook_entry[i] = u32::from_ne_bytes([
+            hdr[44 + i * 4],
+            hdr[45 + i * 4],
+            hdr[46 + i * 4],
+            hdr[47 + i * 4],
+        ]);
+        underflow[i] = u32::from_ne_bytes([
+            hdr[64 + i * 4],
+            hdr[65 + i * 4],
+            hdr[66 + i * 4],
+            hdr[67 + i * 4],
+        ]);
+    }
+    let stored_entries = admitted_netns_bytes(entries)?;
+    let blob = IptTableBlob {
+        valid_hooks: if valid_hooks != 0 {
+            valid_hooks
+        } else {
+            default_hooks
+        },
+        hook_entry,
+        underflow,
+        num_entries,
+        entries: stored_entries,
+    };
+    let mut map = IPT_TABLES.write();
+    if map.get(&(ns_id, tid)).is_none() && map.len() >= MAX_NFT_NAMESPACES * 4 {
+        return Err(SyscallError::ENOSPC);
+    }
+    map.try_insert((ns_id, tid), blob)
+        .map_err(|_| SyscallError::ENOMEM)?;
+    Ok(())
+}
+
+/// Reclaim all per-namespace `nf_tables` and legacy `iptables` control-plane
+/// entries when a child `NetNamespace` is destroyed so `MAX_NFT_NAMESPACES`
+/// never leaks across container lifecycles.
+pub(crate) fn netfilter_drain_ns(ns_id: u64) {
+    let _ = NFT_STATE.write().remove(&ns_id);
+    let mut ipt = IPT_TABLES.write();
+    for tid in 0u8..4 {
+        let _ = ipt.remove(&(ns_id, tid));
+    }
+}
+
+/// Check whether an iptables match/target revision is supported (`IPT_SO_GET_REVISION_*`).
+pub fn ipt_check_revision(
+    is_target: bool,
+    name_buf: &[u8],
+    revision: u8,
+) -> Result<(), SyscallError> {
+    let name = cstr_from_fixed(name_buf)?;
+    let supported = if is_target {
+        matches!(
+            name,
+            "" | "standard"
+                | "ACCEPT"
+                | "DROP"
+                | "RETURN"
+                | "REJECT"
+                | "MASQUERADE"
+                | "DNAT"
+                | "SNAT"
+                | "REDIRECT"
+                | "MARK"
+                | "LOG"
+        ) && revision <= 2
+    } else {
+        matches!(
+            name,
+            "" | "tcp"
+                | "udp"
+                | "icmp"
+                | "comment"
+                | "conntrack"
+                | "state"
+                | "addrtype"
+                | "multiport"
+                | "mark"
+        ) && revision <= 3
+    };
+    if supported {
+        Ok(())
+    } else {
+        Err(SyscallError::ENOENT)
+    }
 }
 
 // ============================================================================
@@ -3646,5 +4646,178 @@ mod tests {
         close_netlink_socket(mon_sock.id);
         close_netlink_socket(ctl_sock.id);
         let _ = net::veth::delete_veth_link(ns.id().0, va);
+    }
+
+    #[test]
+    fn netlink_netfilter_and_iptables_control_plane_roundtrip() {
+        mm::publish_heap_budgets();
+        let ns =
+            crate::net_namespace::clone_net_namespace(crate::net_namespace::root_net_namespace())
+                .expect("child netns");
+        let ns_id = ns.id().0;
+
+        // 1. NETLINK_NETFILTER socket creation + unprivileged mutation rejected with EPERM.
+        let nf_sock =
+            create_netlink_socket(Arc::clone(&ns), 3, NETLINK_NETFILTER, 0).expect("nf sock");
+        let newtable_msg = ((NFNL_SUBSYS_NFTABLES as u16) << 8) | (NFT_MSG_NEWTABLE as u16);
+        let mut req = NlMsgBuilder::new();
+        let s = req
+            .begin_msg(newtable_msg, NLM_F_REQUEST | NLM_F_ACK, 1, 0)
+            .unwrap();
+        req.push_bytes(&[2, 0, 0, 0]).unwrap(); // AF_INET
+        req.put_attr_strz(NFTA_TABLE_NAME, "nat").unwrap();
+        req.finish_msg(s).unwrap();
+        let newtable_bytes = req.into_vec();
+
+        handle_netlink_send(&nf_sock, newtable_bytes.as_slice(), 200, false)
+            .expect("unpriv nf send");
+        let err_rep = nf_sock
+            .recv_with_commit(false, |b, _| Ok(b.to_vec()))
+            .expect("unpriv err reply");
+        assert_eq!(parse_nl_hdr(&err_rep).unwrap().nlmsg_type, NLMSG_ERROR);
+        let errno = i32::from_ne_bytes([
+            err_rep[NLMSG_HDRLEN],
+            err_rep[NLMSG_HDRLEN + 1],
+            err_rep[NLMSG_HDRLEN + 2],
+            err_rep[NLMSG_HDRLEN + 3],
+        ]);
+        assert_eq!(errno, SyscallError::EPERM as i32);
+
+        // 2. Privileged batch: create table "nat", chain "postrouting", rule with nilix: masquerade directive.
+        let mut batch = NlMsgBuilder::new();
+        let b0 = batch
+            .begin_msg(NFNL_MSG_BATCH_BEGIN, NLM_F_REQUEST | NLM_F_ACK, 2, 0)
+            .unwrap();
+        batch.push_bytes(&[0, 0, 0, 10]).unwrap();
+        batch.finish_msg(b0).unwrap();
+
+        let b1 = batch
+            .begin_msg(newtable_msg, NLM_F_REQUEST | NLM_F_ACK, 3, 0)
+            .unwrap();
+        batch.push_bytes(&[2, 0, 0, 0]).unwrap();
+        batch.put_attr_strz(NFTA_TABLE_NAME, "nat").unwrap();
+        batch.finish_msg(b1).unwrap();
+
+        let newchain_msg = ((NFNL_SUBSYS_NFTABLES as u16) << 8) | (NFT_MSG_NEWCHAIN as u16);
+        let b2 = batch
+            .begin_msg(newchain_msg, NLM_F_REQUEST | NLM_F_ACK, 4, 0)
+            .unwrap();
+        batch.push_bytes(&[2, 0, 0, 0]).unwrap();
+        batch.put_attr_strz(NFTA_CHAIN_TABLE, "nat").unwrap();
+        batch.put_attr_strz(NFTA_CHAIN_NAME, "postrouting").unwrap();
+        batch.put_attr_strz(NFTA_CHAIN_TYPE, "nat").unwrap();
+        batch.finish_msg(b2).unwrap();
+
+        let newrule_msg = ((NFNL_SUBSYS_NFTABLES as u16) << 8) | (NFT_MSG_NEWRULE as u16);
+        let b3 = batch
+            .begin_msg(newrule_msg, NLM_F_REQUEST | NLM_F_ACK, 5, 0)
+            .unwrap();
+        batch.push_bytes(&[2, 0, 0, 0]).unwrap();
+        batch.put_attr_strz(NFTA_RULE_TABLE, "nat").unwrap();
+        batch.put_attr_strz(NFTA_RULE_CHAIN, "postrouting").unwrap();
+        batch
+            .put_attr(NFTA_RULE_USERDATA, b"nilix:masquerade 10.200.0.0/24")
+            .unwrap();
+        batch.finish_msg(b3).unwrap();
+
+        let b4 = batch
+            .begin_msg(NFNL_MSG_BATCH_END, NLM_F_REQUEST | NLM_F_ACK, 6, 0)
+            .unwrap();
+        batch.push_bytes(&[0, 0, 0, 10]).unwrap();
+        batch.finish_msg(b4).unwrap();
+
+        handle_netlink_send(&nf_sock, batch.into_vec().as_slice(), 200, true)
+            .expect("admin batch send");
+        for _ in 0..5 {
+            let ack = nf_sock
+                .recv_with_commit(false, |b, _| Ok(b.to_vec()))
+                .expect("batch ack");
+            assert_eq!(parse_nl_hdr(&ack).unwrap().nlmsg_type, NLMSG_ERROR);
+            let err = i32::from_ne_bytes([
+                ack[NLMSG_HDRLEN],
+                ack[NLMSG_HDRLEN + 1],
+                ack[NLMSG_HDRLEN + 2],
+                ack[NLMSG_HDRLEN + 3],
+            ]);
+            assert_eq!(err, 0, "expected ACK 0");
+        }
+        assert_eq!(net::nat::nat_rule_count(ns_id), 1);
+
+        // 3. Dump rules via NFT_MSG_GETRULE | NLM_F_DUMP (requires CAP_NET_ADMIN).
+        let getrule_msg = ((NFNL_SUBSYS_NFTABLES as u16) << 8) | (NFT_MSG_GETRULE as u16);
+        let mut dump_req = NlMsgBuilder::new();
+        let d0 = dump_req
+            .begin_msg(getrule_msg, NLM_F_REQUEST | NLM_F_DUMP, 7, 0)
+            .unwrap();
+        dump_req.push_bytes(&[2, 0, 0, 0]).unwrap();
+        dump_req.finish_msg(d0).unwrap();
+        let dump_bytes = dump_req.into_vec();
+        // Unprivileged dump must fail with -EPERM (matching Linux nfnetlink_rcv_msg).
+        handle_netlink_send(&nf_sock, dump_bytes.as_slice(), 200, false).expect("unpriv dump send");
+        let unpriv_rep = nf_sock
+            .recv_with_commit(false, |b, _| Ok(b.to_vec()))
+            .expect("unpriv dump error");
+        assert_eq!(parse_nl_hdr(&unpriv_rep).unwrap().nlmsg_type, NLMSG_ERROR);
+        let unpriv_err = i32::from_ne_bytes([
+            unpriv_rep[NLMSG_HDRLEN],
+            unpriv_rep[NLMSG_HDRLEN + 1],
+            unpriv_rep[NLMSG_HDRLEN + 2],
+            unpriv_rep[NLMSG_HDRLEN + 3],
+        ]);
+        assert_eq!(unpriv_err, SyscallError::EPERM as i32);
+
+        // Privileged dump succeeds and returns the rule.
+        handle_netlink_send(&nf_sock, dump_bytes.as_slice(), 200, true).expect("admin dump rules");
+        let dump_rep = nf_sock
+            .recv_with_commit(false, |b, _| Ok(b.to_vec()))
+            .expect("dump reply");
+        assert_eq!(parse_nl_hdr(&dump_rep).unwrap().nlmsg_type, newrule_msg);
+
+        // 4. Legacy iptables IPT_SO_GET_INFO / IPT_SO_SET_REPLACE / IPT_SO_GET_ENTRIES round-trip.
+        let mut info = [0u8; IPT_GETINFO_LEN];
+        info[..6].copy_from_slice(b"filter");
+        ipt_get_info(ns_id, &mut info).expect("default filter info");
+        let valid_hooks = u32::from_ne_bytes([info[32], info[33], info[34], info[35]]);
+        assert_eq!(valid_hooks, (1 << 1) | (1 << 2) | (1 << 3));
+
+        let mut repl_hdr = [0u8; IPT_REPLACE_HDR_LEN];
+        repl_hdr[..6].copy_from_slice(b"filter");
+        repl_hdr[32..36].copy_from_slice(&valid_hooks.to_ne_bytes());
+        repl_hdr[36..40].copy_from_slice(&3u32.to_ne_bytes());
+        let payload = [0xABu8; 64];
+        repl_hdr[40..44].copy_from_slice(&(payload.len() as u32).to_ne_bytes());
+        ipt_set_replace(ns_id, &repl_hdr, &payload).expect("ipt_set_replace");
+
+        let mut info2 = [0u8; IPT_GETINFO_LEN];
+        info2[..6].copy_from_slice(b"filter");
+        ipt_get_info(ns_id, &mut info2).expect("updated filter info");
+        assert_eq!(
+            u32::from_ne_bytes([info2[76], info2[77], info2[78], info2[79]]),
+            3
+        );
+        assert_eq!(
+            u32::from_ne_bytes([info2[80], info2[81], info2[82], info2[83]]),
+            64
+        );
+
+        let mut name32 = [0u8; 32];
+        name32[..6].copy_from_slice(b"filter");
+        let mut out_entries = [0u8; 64];
+        let got = ipt_get_entries(ns_id, &name32, 64, &mut out_entries).expect("ipt_get_entries");
+        assert_eq!(got, 64);
+        assert_eq!(out_entries, payload);
+
+        assert!(ipt_check_revision(true, b"MASQUERADE\0", 0).is_ok());
+        assert!(ipt_check_revision(false, b"conntrack\0", 3).is_ok());
+        assert_eq!(
+            ipt_check_revision(true, b"NONEXISTENT\0", 0),
+            Err(SyscallError::ENOENT)
+        );
+
+        close_netlink_socket(nf_sock.id);
+        net::nat::nat_drain_ns(ns_id);
+        netfilter_drain_ns(ns_id);
+        assert!(NFT_STATE.read().get(&ns_id).is_none());
+        assert!(IPT_TABLES.read().get(&(ns_id, 0)).is_none());
     }
 }

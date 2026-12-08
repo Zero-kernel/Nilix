@@ -1164,6 +1164,12 @@ pub fn current_overcommit_policy() -> OvercommitPolicy {
     }
 }
 
+/// Update the active kernel overcommit admission policy (`/proc/sys/vm/overcommit_memory`).
+#[inline]
+pub fn set_overcommit_policy(policy: OvercommitPolicy) {
+    OVERCOMMIT_POLICY.store(policy as u8, core::sync::atomic::Ordering::Release);
+}
+
 /// Pure overcommit admission decision for lazy private-anonymous mappings.
 #[inline]
 pub fn check_overcommit_admission(
@@ -5957,6 +5963,15 @@ pub(super) fn sys_munmap(
     length: usize,
     entry_proc: Option<&ProcessArc>,
 ) -> SyscallResult {
+    sys_munmap_impl(addr, length, entry_proc, true)
+}
+
+fn sys_munmap_impl(
+    addr: usize,
+    length: usize,
+    entry_proc: Option<&ProcessArc>,
+    allow_multi: bool,
+) -> SyscallResult {
     #[cfg(feature = "kcov")]
     {
         coverage::trace_pc(1060); // sys_munmap entry
@@ -5989,6 +6004,10 @@ pub(super) fn sys_munmap(
     };
     // 对齐到页边界（使用 checked_add 防止整数溢出）
     let length_aligned = length.checked_add(0xfff).ok_or(SyscallError::EINVAL)? & !0xfff;
+    let end = addr
+        .checked_add(length_aligned)
+        .filter(|&e| e <= crate::usercopy::USER_SPACE_TOP)
+        .ok_or(SyscallError::EINVAL)?;
 
     // Three-phase munmap to respect documented lock
     // ordering while preventing concurrent munmap double-free.
@@ -6009,10 +6028,73 @@ pub(super) fn sys_munmap(
         }
 
         // `mseal(462)` forbids unmapping any sealed interval.
-        if let Some(end) = addr.checked_add(length_aligned) {
-            if mm.is_range_sealed(addr, end) {
-                return Err(SyscallError::EPERM);
+        if mm.is_range_sealed(addr, end) {
+            return Err(SyscallError::EPERM);
+        }
+
+        let exact_match = mm
+            .mmap_regions
+            .get(&addr)
+            .is_some_and(|e| mmap_region_len(*e) == length_aligned);
+        if !exact_match {
+            if !allow_multi {
+                return Err(SyscallError::EINVAL);
             }
+            // Multi-VMA or partial-VMA munmap (e.g. Go runtime freeing an arena
+            // split by mprotect(PROT_NONE -> PROT_READ|PROT_WRITE)).
+            let preceding = mm
+                .mmap_regions
+                .range(..addr)
+                .next_back()
+                .map(|(&base, &lf)| (base, lf));
+            let preceding_overlaps = preceding.is_some_and(|(base, lf)| {
+                let len = mmap_region_len(lf);
+                len > 0 && base.saturating_add(len) > addr
+            });
+            let overlapping_count = mm
+                .mmap_regions
+                .range(addr..end)
+                .count()
+                .checked_add(usize::from(preceding_overlaps))
+                .ok_or(SyscallError::ENOMEM)?;
+            if overlapping_count == 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            if preceding_overlaps && preceding.is_some_and(|(_, lf)| lf.has_transient()) {
+                return Err(SyscallError::EBUSY);
+            }
+            if mm
+                .mmap_regions
+                .range(addr..end)
+                .any(|(_, lf)| lf.has_transient())
+            {
+                return Err(SyscallError::EBUSY);
+            }
+            if !lsm::is_permissive_noop() {
+                let ctx = lsm_process_ctx_from(&proc)?;
+                if lsm::hook_memory_munmap(&ctx, addr as u64, length_aligned as u64).is_err() {
+                    return Err(SyscallError::EPERM);
+                }
+            }
+            split_mmap_boundaries(&mut mm, addr, end, true)?;
+            let sub_count = mm.mmap_regions.range(addr..end).count();
+            let mut sub_vmas: Vec<(usize, usize)> = Vec::new();
+            sub_vmas
+                .try_reserve_exact(sub_count)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            for (&sub_base, &sub_lf) in mm.mmap_regions.range(addr..end) {
+                let sub_len = mmap_region_len(sub_lf);
+                if sub_len > 0 {
+                    // lint-fallible: PREALLOCATED(try_reserve_exact(sub_count))
+                    sub_vmas.push((sub_base, sub_len));
+                }
+            }
+            drop(mm);
+            drop(proc);
+            for (sub_base, sub_len) in sub_vmas {
+                sys_munmap_impl(sub_base, sub_len, Some(&process), false)?;
+            }
+            return Ok(0);
         }
 
         // 检查该区域是否在 mmap 记录中（单次 BTreeMap 查找并就地标记 PENDING_UNMAP）
@@ -7066,8 +7148,12 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                 .as_deref()
                 .is_some_and(|segs| elf_segments_cover(segs, addr, end))
         {
+            let has_demand_elf = mm.elf_demand_segments.is_some();
             drop(mm);
             drop(proc);
+            if has_demand_elf {
+                crate::fork::materialize_elf_demand_range(pid, addr, len_aligned)?;
+            }
             let mut elf_flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
             if prot & PROT_WRITE != 0 {
                 elf_flags |= PageTableFlags::WRITABLE;

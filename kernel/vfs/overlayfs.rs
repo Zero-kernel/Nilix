@@ -34,7 +34,7 @@ use crate::types::{DirEntry, FileMode, FileType, FsError, FsStat, OpenFlags, Set
 pub const OVERLAYFS_SUPER_MAGIC: i64 = 0x794c_7630;
 
 /// Maximum number of colon-separated `lowerdir` entries allowed per mount.
-pub const MAX_LOWER_LAYERS: usize = 16;
+pub const MAX_LOWER_LAYERS: usize = 128;
 
 /// Maximum stacked OverlayFS nesting depth (`FILESYSTEM_MAX_STACK_DEPTH = 2`).
 pub const MAX_OVERLAY_STACK_DEPTH: u8 = 2;

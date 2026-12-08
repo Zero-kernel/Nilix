@@ -141,6 +141,11 @@ impl OperationContext {
             .unwrap_or(&*kernel_core::ROOT_USER_NAMESPACE)
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_user_namespace(&mut self, ns: Option<Arc<UserNamespace>>) {
+        self.user_namespace = ns;
+    }
+
     #[inline]
     pub(crate) fn with_process<R>(&self, f: impl FnOnce(&ProcessArc) -> R) -> Option<R> {
         if let Some(p) = &self.process {

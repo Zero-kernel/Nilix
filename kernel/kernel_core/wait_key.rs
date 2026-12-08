@@ -735,19 +735,31 @@ pub fn notify_wait_key(key: WaitKey) {
         }
     }
 
-    const MAX_WAKE_BATCH: usize = crate::epoll::EPOLL_MAX_INSTANCES;
-    let mut frontier = [key; MAX_WAKE_BATCH];
-    let mut frontier_len = 1usize;
+    notify_wait_key_nested_slow(key);
+}
 
-    for _depth in 0..=EPOLL_MAX_WAKE_DEPTH {
-        if frontier_len == 0 {
+#[inline(never)]
+fn notify_wait_key_nested_slow(key: WaitKey) {
+    const MAX_WAKE_BATCH: usize = crate::epoll::EPOLL_MAX_INSTANCES;
+    let mut frontier_ids = [0u64; MAX_WAKE_BATCH];
+    let mut frontier_len = 0usize;
+
+    for depth in 0..=EPOLL_MAX_WAKE_DEPTH {
+        let count = if depth == 0 { 1 } else { frontier_len };
+        if count == 0 {
             break;
         }
-        let mut next_frontier = [WaitKey::ConsoleOut; MAX_WAKE_BATCH];
+        let mut next_ids = [0u64; MAX_WAKE_BATCH];
         let mut next_len = 0usize;
 
-        for &cur_key in &frontier[..frontier_len] {
-            let mut subs = [(0u64, false); MAX_WAKE_BATCH];
+        for idx in 0..count {
+            let cur_key = if depth == 0 {
+                key
+            } else {
+                WaitKey::Epoll(frontier_ids[idx])
+            };
+            let mut sub_ids = [0u64; MAX_WAKE_BATCH];
+            let mut sub_excl = [false; MAX_WAKE_BATCH];
             let mut sub_len = 0usize;
 
             with_irq_disabled(|| {
@@ -755,7 +767,8 @@ pub fn notify_wait_key(key: WaitKey) {
                 if let Some(slice) = table.get_slice(&cur_key) {
                     for s in slice {
                         if sub_len < MAX_WAKE_BATCH {
-                            subs[sub_len] = (s.epoll_id, s.exclusive);
+                            sub_ids[sub_len] = s.epoll_id;
+                            sub_excl[sub_len] = s.exclusive;
                             sub_len += 1;
                         }
                     }
@@ -763,7 +776,9 @@ pub fn notify_wait_key(key: WaitKey) {
             });
 
             let mut exclusive_woken = false;
-            for &(epoll_id, exclusive) in &subs[..sub_len] {
+            for i in 0..sub_len {
+                let epoll_id = sub_ids[i];
+                let exclusive = sub_excl[i];
                 if exclusive && exclusive_woken {
                     // EPOLLEXCLUSIVE: once one exclusive epoll with a blocked
                     // waiter has been woken, do not wake additional exclusive
@@ -779,35 +794,37 @@ pub fn notify_wait_key(key: WaitKey) {
                 let ep_key = WaitKey::Epoll(epoll_id);
                 let _ = bump_wait_key_epoch_irq(ep_key);
                 wake_poll_slots_for(ep_key);
-                if next_len < MAX_WAKE_BATCH && !next_frontier[..next_len].contains(&ep_key) {
-                    next_frontier[next_len] = ep_key;
+                if next_len < MAX_WAKE_BATCH && !next_ids[..next_len].contains(&epoll_id) {
+                    next_ids[next_len] = epoll_id;
                     next_len += 1;
                 }
             }
         }
 
-        frontier[..next_len].copy_from_slice(&next_frontier[..next_len]);
+        frontier_ids[..next_len].copy_from_slice(&next_ids[..next_len]);
         frontier_len = next_len;
     }
 }
+
+const _: () = assert!(POLL_WAIT_POOL_SIZE <= 64);
 
 #[inline]
 fn wake_poll_slots_for(key: WaitKey) {
     if ACTIVE_POLL_WAITERS.load(Ordering::Acquire) == 0 {
         return;
     }
-    let mut to_wake = [0usize; POLL_WAIT_POOL_SIZE];
-    let mut n = 0usize;
+    let mut mask = 0u64;
     with_irq_disabled(|| {
         let meta = POLL_SLOTS_META.lock();
         for (idx, entry) in meta.iter().enumerate() {
             if entry.matches(key) {
-                to_wake[n] = idx;
-                n += 1;
+                mask |= 1u64 << idx;
             }
         }
     });
-    for &idx in &to_wake[..n] {
+    while mask != 0 {
+        let idx = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
         POLL_WAIT_QUEUES[idx].wake_all();
     }
 }
@@ -817,16 +834,14 @@ fn try_wake_poll_slots_for(key: WaitKey) -> bool {
     if ACTIVE_POLL_WAITERS.load(Ordering::Acquire) == 0 {
         return true;
     }
-    let mut to_wake = [0usize; POLL_WAIT_POOL_SIZE];
-    let mut n = 0usize;
+    let mut mask = 0u64;
     let ok = with_irq_disabled(|| {
         let Some(meta) = POLL_SLOTS_META.try_lock() else {
             return false;
         };
         for (idx, entry) in meta.iter().enumerate() {
             if entry.matches(key) {
-                to_wake[n] = idx;
-                n += 1;
+                mask |= 1u64 << idx;
             }
         }
         true
@@ -834,7 +849,9 @@ fn try_wake_poll_slots_for(key: WaitKey) -> bool {
     if !ok {
         return false;
     }
-    for &idx in &to_wake[..n] {
+    while mask != 0 {
+        let idx = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
         POLL_WAIT_QUEUES[idx].wake_all();
     }
     true
@@ -856,19 +873,77 @@ pub fn try_notify_wait_key(key: WaitKey) -> bool {
         return true;
     }
 
-    const MAX_WAKE_BATCH: usize = crate::epoll::EPOLL_MAX_INSTANCES;
-    let mut frontier = [key; MAX_WAKE_BATCH];
-    let mut frontier_len = 1usize;
+    if NESTED_EPOLL_SUBS.load(Ordering::Acquire) == 0
+        && ACTIVE_POLL_WAITERS.load(Ordering::Acquire) == 0
+    {
+        const FAST_SUB_CAP: usize = 8;
+        let mut fast_ids = [0u64; FAST_SUB_CAP];
+        let mut fast_excl = [false; FAST_SUB_CAP];
+        let mut fast_len = 0usize;
+        let mut overflow = false;
+        let ok = with_irq_disabled(|| {
+            let Some(table) = EPOLL_SUBSCRIBERS.try_read() else {
+                return false;
+            };
+            if let Some(slice) = table.get_slice(&key) {
+                if slice.len() > FAST_SUB_CAP {
+                    overflow = true;
+                } else {
+                    for s in slice {
+                        fast_ids[fast_len] = s.epoll_id;
+                        fast_excl[fast_len] = s.exclusive;
+                        fast_len += 1;
+                    }
+                }
+            }
+            true
+        });
+        if !ok {
+            return false;
+        }
+        if !overflow {
+            let mut exclusive_woken = false;
+            for i in 0..fast_len {
+                let epoll_id = fast_ids[i];
+                let exclusive = fast_excl[i];
+                if exclusive && exclusive_woken {
+                    continue;
+                }
+                let woke = crate::epoll::try_notify_epoll_instance(epoll_id, exclusive);
+                if exclusive && woke {
+                    exclusive_woken = true;
+                }
+                let _ = bump_wait_key_epoch_irq(WaitKey::Epoll(epoll_id));
+            }
+            return true;
+        }
+    }
 
-    for _depth in 0..=EPOLL_MAX_WAKE_DEPTH {
-        if frontier_len == 0 {
+    try_notify_wait_key_nested_slow(key)
+}
+
+#[inline(never)]
+fn try_notify_wait_key_nested_slow(key: WaitKey) -> bool {
+    const MAX_WAKE_BATCH: usize = crate::epoll::EPOLL_MAX_INSTANCES;
+    let mut frontier_ids = [0u64; MAX_WAKE_BATCH];
+    let mut frontier_len = 0usize;
+
+    for depth in 0..=EPOLL_MAX_WAKE_DEPTH {
+        let count = if depth == 0 { 1 } else { frontier_len };
+        if count == 0 {
             break;
         }
-        let mut next_frontier = [WaitKey::ConsoleOut; MAX_WAKE_BATCH];
+        let mut next_ids = [0u64; MAX_WAKE_BATCH];
         let mut next_len = 0usize;
 
-        for &cur_key in &frontier[..frontier_len] {
-            let mut subs = [(0u64, false); MAX_WAKE_BATCH];
+        for idx in 0..count {
+            let cur_key = if depth == 0 {
+                key
+            } else {
+                WaitKey::Epoll(frontier_ids[idx])
+            };
+            let mut sub_ids = [0u64; MAX_WAKE_BATCH];
+            let mut sub_excl = [false; MAX_WAKE_BATCH];
             let mut sub_len = 0usize;
 
             let ok = with_irq_disabled(|| {
@@ -878,7 +953,8 @@ pub fn try_notify_wait_key(key: WaitKey) -> bool {
                 if let Some(slice) = table.get_slice(&cur_key) {
                     for s in slice {
                         if sub_len < MAX_WAKE_BATCH {
-                            subs[sub_len] = (s.epoll_id, s.exclusive);
+                            sub_ids[sub_len] = s.epoll_id;
+                            sub_excl[sub_len] = s.exclusive;
                             sub_len += 1;
                         }
                     }
@@ -890,7 +966,9 @@ pub fn try_notify_wait_key(key: WaitKey) -> bool {
             }
 
             let mut exclusive_woken = false;
-            for &(epoll_id, exclusive) in &subs[..sub_len] {
+            for i in 0..sub_len {
+                let epoll_id = sub_ids[i];
+                let exclusive = sub_excl[i];
                 if exclusive && exclusive_woken {
                     continue;
                 }
@@ -903,14 +981,14 @@ pub fn try_notify_wait_key(key: WaitKey) -> bool {
                 if !try_wake_poll_slots_for(ep_key) {
                     return false;
                 }
-                if next_len < MAX_WAKE_BATCH && !next_frontier[..next_len].contains(&ep_key) {
-                    next_frontier[next_len] = ep_key;
+                if next_len < MAX_WAKE_BATCH && !next_ids[..next_len].contains(&epoll_id) {
+                    next_ids[next_len] = epoll_id;
                     next_len += 1;
                 }
             }
         }
 
-        frontier[..next_len].copy_from_slice(&next_frontier[..next_len]);
+        frontier_ids[..next_len].copy_from_slice(&next_ids[..next_len]);
         frontier_len = next_len;
     }
     true

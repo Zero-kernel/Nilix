@@ -1182,9 +1182,10 @@ impl Drop for NetNamespace {
             // to None anyway (fail-closed at the gate), but removing keeps the
             // map bounded by live count, matching the firewall-table contract.
             NET_NS_BY_ID.write().remove(&self.id.0);
-            // Clean up per-namespace firewall table to prevent
-            // unbounded growth of the global FIREWALL_TABLES map.
+            // Clean up per-namespace firewall table and netfilter control-plane state
+            // to prevent unbounded growth across container lifecycles.
             net::firewall::firewall_remove_ns(self.id.0);
+            crate::netlink::netfilter_drain_ns(self.id.0);
             // Clean up per-namespace NAT/forwarding state, bridges, TUN/TAP, packet sockets, IGMP groups, and veth pairs.
             net::nat::nat_drain_ns(self.id.0);
             net::igmp::cleanup_namespace(self.id.0);
@@ -1521,6 +1522,76 @@ pub fn list_netns_sysfs_ifaces(
 pub fn list_current_netns_sysfs_ifaces() -> Result<alloc::vec::Vec<SysfsNetIfaceSnapshot>, ()> {
     let ns = current_or_root_net_ns();
     list_netns_sysfs_ifaces(&ns)
+}
+
+/// Return whether IPv4 forwarding is enabled in the caller's network namespace.
+pub fn current_ip_forward_enabled() -> bool {
+    let ns_id = crate::process::current_net_ns_id()
+        .map(|id| id.raw())
+        .unwrap_or(0);
+    net::nat::is_ip_forward_enabled(ns_id)
+}
+
+/// Enable or disable IPv4 forwarding in the caller's network namespace (`CAP_NET_ADMIN`).
+pub fn set_current_ip_forward(enabled: bool) -> Result<(), net::FirewallControlError> {
+    let ns_id = require_current_netns_firewall_admin()?;
+    net::nat::set_ip_forward(ns_id, enabled).map_err(|_| net::FirewallControlError::OutOfMemory)
+}
+
+/// Format `/proc/net/dev` for the caller's network namespace.
+pub fn format_current_net_dev() -> Result<mm::AdmittedString, ()> {
+    use core::fmt::Write;
+    let ifaces = list_current_netns_sysfs_ifaces()?;
+    let mut out = mm::AdmittedString::new(mm::HeapClass::Procfs);
+    out.try_push_str(
+        "Inter-|   Receive                                                |  Transmit\n\
+         face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n",
+    )
+    .map_err(|_| ())?;
+    for iface in ifaces.iter() {
+        write!(
+            &mut out,
+            "{:>6}: {:>7} {:>7} {:>4} {:>4} {:>4} {:>5} {:>10} {:>9} {:>8} {:>7} {:>4} {:>4} {:>4} {:>5} {:>7} {:>10}\n",
+            iface.name, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+        )
+        .map_err(|_| ())?;
+    }
+    Ok(out)
+}
+
+/// Format `/proc/net/route` in Linux hex format for the caller's network namespace.
+pub fn format_current_net_route() -> Result<mm::AdmittedString, ()> {
+    use core::fmt::Write;
+    let ns = current_or_root_net_ns();
+    let ifaces = list_netns_sysfs_ifaces(&ns)?;
+    let routes = ns.list_v4_routes().map_err(|_| ())?;
+    let mut out = mm::AdmittedString::new(mm::HeapClass::Procfs);
+    out.try_push_str(
+        "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n",
+    )
+    .map_err(|_| ())?;
+    for r in routes.as_slice() {
+        let ifname = ifaces
+            .iter()
+            .find(|i| i.ifindex == r.ifindex)
+            .map(|i| i.name.as_str())
+            .unwrap_or("lo");
+        let dst_le = u32::from_le_bytes(r.dst.0);
+        let gw_le = r.gateway.map(|g| u32::from_le_bytes(g.0)).unwrap_or(0);
+        let mask_host = if r.prefix_len == 0 {
+            0u32
+        } else {
+            !0u32 << (32 - r.prefix_len)
+        };
+        let mask_le = u32::from_le_bytes(mask_host.to_be_bytes());
+        write!(
+            &mut out,
+            "{}\t{:08X}\t{:08X}\t{:04X}\t0\t0\t{}\t{:08X}\t0\t0\t0\n",
+            ifname, dst_le, gw_le, r.flags, r.metric, mask_le
+        )
+        .map_err(|_| ())?;
+    }
+    Ok(out)
 }
 
 /// Look up a single network interface by name in `ns`, propagating allocation failures.

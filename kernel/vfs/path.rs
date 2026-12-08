@@ -15,6 +15,7 @@ use crate::types::{FsError, ResolveFlags};
 
 static NEXT_MOUNT: AtomicU64 = AtomicU64::new(1);
 static NEXT_ROOT_EPOCH: AtomicU64 = AtomicU64::new(1);
+static NEXT_PEER_GROUP: AtomicU64 = AtomicU64::new(1);
 const MAX_ANCESTORS: usize = 4096;
 pub(crate) const MAX_ROOT_TRANSITIONS: usize = 256;
 
@@ -52,6 +53,8 @@ pub(crate) const MOUNT_FLAG_NODIRATIME: u64 = 2048;
 /// Persistent mount propagation mode stored on each `Mount`.
 pub(crate) const MOUNT_PROP_PRIVATE: u32 = 0;
 pub(crate) const MOUNT_PROP_UNBINDABLE: u32 = 1;
+pub(crate) const MOUNT_PROP_SLAVE: u32 = 2;
+pub(crate) const MOUNT_PROP_SHARED: u32 = 3;
 /// High bit of `MountState::writer_gate`: set while the mount is read-only so
 /// writer admission (`open`, `mmap`, `mprotect`) and `MS_REMOUNT | MS_RDONLY`
 /// serialize lock-free without acquiring `topology::read()` under PCB/mm locks.
@@ -174,14 +177,20 @@ pub(crate) struct MountState {
     /// Persistent Linux `MS_*` mount flags (`MS_RDONLY`, `MS_NOSUID`, `MS_NODEV`,
     /// `MS_NOEXEC`, `MS_NOSYMFOLLOW`, etc.).
     pub flags: AtomicU64,
-    /// Persistent mount propagation mode (`MOUNT_PROP_PRIVATE` or `MOUNT_PROP_UNBINDABLE`).
+    /// Persistent mount propagation mode (`MOUNT_PROP_PRIVATE`, `UNBINDABLE`, `SLAVE`, or `SHARED`).
     pub propagation: AtomicU32,
+    /// Shared/slave propagation peer-group ID (`0` when private/unbindable).
+    pub peer_group: AtomicU64,
     /// Two-step `MNT_EXPIRE` probe latch (cleared whenever a non-umount operation uses the mount).
     pub expire_marked: AtomicBool,
     /// Set when this mount is lazily detached (`MNT_DETACH`) or unmounted so `..`
     /// traversal from retained descriptors stops at the detached mount root instead
     /// of escaping through its former parent edge.
     pub detached: AtomicBool,
+    /// Linux `MNT_LOCKED`: set on mounts cloned across a user-namespace privilege
+    /// boundary so less-privileged user namespaces cannot unmount or non-recursively
+    /// bind-bypass overmounts / masked paths inherited from an ancestor namespace.
+    pub locked: AtomicBool,
     /// Owning mount namespace ID (`0` until bound to a `NamespaceMountTable`).
     pub owner_ns_id: AtomicU64,
     /// Weak back-reference to the owning `NamespaceMountTable` so retained directory
@@ -197,6 +206,12 @@ pub(crate) struct MountState {
     /// Optional mount source name supplied to `mount(2)` (`None` falls back to `fs_type`).
     pub source: Option<Arc<MountSource>>,
     _charge: HeapCharge,
+}
+
+fn allocate_peer_group_id() -> Result<u64, FsError> {
+    NEXT_PEER_GROUP
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .map_err(|_| FsError::NoMem)
 }
 
 impl MountState {
@@ -216,11 +231,18 @@ impl MountState {
         } else {
             0
         };
+        let peer_group = if propagation == MOUNT_PROP_SHARED {
+            allocate_peer_group_id()?
+        } else {
+            0
+        };
         Arc::try_new(Self {
             flags: AtomicU64::new(flags),
             propagation: AtomicU32::new(propagation),
+            peer_group: AtomicU64::new(peer_group),
             expire_marked: AtomicBool::new(false),
             detached: AtomicBool::new(false),
+            locked: AtomicBool::new(false),
             owner_ns_id: AtomicU64::new(0),
             owner_table: spin::Once::new(),
             writer_gate: AtomicU64::new(initial_gate),
@@ -246,6 +268,9 @@ impl MountState {
 pub(crate) struct Mount {
     pub id: u64,
     pub fs: Arc<dyn FileSystem>,
+    /// Root inode of this mount (equals `fs.root_inode()` for normal mounts,
+    /// or the bound subdirectory/file inode for `MS_BIND` mounts).
+    pub root: Arc<dyn Inode>,
     pub covered: Option<Arc<dyn Inode>>,
     pub parent: Option<Edge<Mount>>,
     /// Cached `(parent_mount_id, covered_fs_id, covered_ino)` for zero-vtable
@@ -280,8 +305,10 @@ impl Mount {
         Self::try_represent_with_attrs(id, fs, covered, flags, propagation, retirement)
     }
 
-    pub(crate) fn try_new_with_fs_state(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_new_with_root_and_fs_state(
         fs: Arc<dyn FileSystem>,
+        root: Arc<dyn Inode>,
         covered: Option<&ResolvedPath>,
         flags: u64,
         propagation: u32,
@@ -292,9 +319,32 @@ impl Mount {
         let id = NEXT_MOUNT
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| FsError::NoSpace)?;
-        Self::try_represent_with_fs_state(
+        Self::try_represent_with_root_and_fs_state(
             id,
             fs,
+            root,
+            covered,
+            flags,
+            propagation,
+            fs_state,
+            source,
+            retirement,
+        )
+    }
+
+    pub(crate) fn try_new_with_fs_state(
+        fs: Arc<dyn FileSystem>,
+        covered: Option<&ResolvedPath>,
+        flags: u64,
+        propagation: u32,
+        fs_state: Arc<FsWriteState>,
+        source: Option<Arc<MountSource>>,
+        retirement: &Arc<Retirement<Mount>>,
+    ) -> Result<Arc<Self>, FsError> {
+        let root = fs.root_inode();
+        Self::try_new_with_root_and_fs_state(
+            fs,
+            root,
             covered,
             flags,
             propagation,
@@ -327,6 +377,22 @@ impl Mount {
         Self::try_represent_with_state(id, fs, covered, state, retirement)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_represent_with_root_and_fs_state(
+        id: u64,
+        fs: Arc<dyn FileSystem>,
+        root: Arc<dyn Inode>,
+        covered: Option<&ResolvedPath>,
+        flags: u64,
+        propagation: u32,
+        fs_state: Arc<FsWriteState>,
+        source: Option<Arc<MountSource>>,
+        retirement: &Arc<Retirement<Mount>>,
+    ) -> Result<Arc<Self>, FsError> {
+        let state = MountState::try_new_with_fs_state(flags, propagation, fs_state, source)?;
+        Self::try_represent_with_root_and_state(id, fs, root, covered, state, retirement)
+    }
+
     pub(crate) fn try_represent_with_fs_state(
         id: u64,
         fs: Arc<dyn FileSystem>,
@@ -337,8 +403,18 @@ impl Mount {
         source: Option<Arc<MountSource>>,
         retirement: &Arc<Retirement<Mount>>,
     ) -> Result<Arc<Self>, FsError> {
-        let state = MountState::try_new_with_fs_state(flags, propagation, fs_state, source)?;
-        Self::try_represent_with_state(id, fs, covered, state, retirement)
+        let root = fs.root_inode();
+        Self::try_represent_with_root_and_fs_state(
+            id,
+            fs,
+            root,
+            covered,
+            flags,
+            propagation,
+            fs_state,
+            source,
+            retirement,
+        )
     }
 
     /// Replace a mount's ancestry within the same namespace while sharing its
@@ -347,6 +423,18 @@ impl Mount {
     pub(crate) fn try_represent_with_state(
         id: u64,
         fs: Arc<dyn FileSystem>,
+        covered: Option<&ResolvedPath>,
+        state: Arc<MountState>,
+        retirement: &Arc<Retirement<Mount>>,
+    ) -> Result<Arc<Self>, FsError> {
+        let root = fs.root_inode();
+        Self::try_represent_with_root_and_state(id, fs, root, covered, state, retirement)
+    }
+
+    pub(crate) fn try_represent_with_root_and_state(
+        id: u64,
+        fs: Arc<dyn FileSystem>,
+        root: Arc<dyn Inode>,
         covered: Option<&ResolvedPath>,
         state: Arc<MountState>,
         retirement: &Arc<Retirement<Mount>>,
@@ -362,6 +450,7 @@ impl Mount {
         Arc::try_new(Self {
             id,
             fs,
+            root,
             covered,
             parent,
             parent_id,
@@ -371,6 +460,11 @@ impl Mount {
             _charge: charge_arc::<Self>()?,
         })
         .map_err(|_| FsError::NoMem)
+    }
+
+    #[inline]
+    pub(crate) fn root_inode(&self) -> Arc<dyn Inode> {
+        self.root.clone()
     }
 
     #[inline]
@@ -535,7 +629,54 @@ impl Mount {
 
     #[inline]
     pub(crate) fn set_propagation(&self, prop: u32) {
-        self.state.propagation.store(prop, Ordering::Release);
+        match prop {
+            MOUNT_PROP_SHARED => {
+                if self.state.peer_group.load(Ordering::Acquire) == 0 {
+                    if let Ok(pg) = allocate_peer_group_id() {
+                        let _ = self.state.peer_group.compare_exchange(
+                            0,
+                            pg,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                    }
+                }
+                self.state
+                    .propagation
+                    .store(MOUNT_PROP_SHARED, Ordering::Release);
+            }
+            MOUNT_PROP_SLAVE => {
+                // Linux `do_change_type(MS_SLAVE)`: if the mount has an active
+                // peer group (was shared or slave), become slave of that group;
+                // otherwise an already-private mount remains private.
+                if self.state.peer_group.load(Ordering::Acquire) != 0 {
+                    self.state
+                        .propagation
+                        .store(MOUNT_PROP_SLAVE, Ordering::Release);
+                } else {
+                    self.state
+                        .propagation
+                        .store(MOUNT_PROP_PRIVATE, Ordering::Release);
+                }
+            }
+            MOUNT_PROP_UNBINDABLE => {
+                self.state.peer_group.store(0, Ordering::Release);
+                self.state
+                    .propagation
+                    .store(MOUNT_PROP_UNBINDABLE, Ordering::Release);
+            }
+            _ => {
+                self.state.peer_group.store(0, Ordering::Release);
+                self.state
+                    .propagation
+                    .store(MOUNT_PROP_PRIVATE, Ordering::Release);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn peer_group(&self) -> u64 {
+        self.state.peer_group.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -548,6 +689,16 @@ impl Mount {
         if self.state.expire_marked.load(Ordering::Relaxed) {
             self.state.expire_marked.store(false, Ordering::Release);
         }
+    }
+
+    #[inline]
+    pub(crate) fn is_locked(&self) -> bool {
+        self.state.locked.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn mark_locked(&self) {
+        self.state.locked.store(true, Ordering::Release);
     }
 
     #[inline]
@@ -606,7 +757,7 @@ impl Mount {
     pub fn root(self: &Arc<Self>, epoch: u64) -> ResolvedPath {
         ResolvedPath {
             mount: self.clone(),
-            inode: self.fs.root_inode(),
+            inode: self.root.clone(),
             epoch,
         }
     }
@@ -826,9 +977,10 @@ impl MountView {
             .map_err(|_| FsError::NoMem)?;
         next.epoch = epoch;
         next.root = Some(new_root.mount.id);
-        let root = Mount::try_represent_with_state(
+        let root = Mount::try_represent_with_root_and_state(
             new_root.mount.id,
             new_root.mount.fs.clone(),
+            new_root.mount.root.clone(),
             None,
             Arc::clone(&new_root.mount.state),
             retirement,
@@ -890,9 +1042,10 @@ impl MountView {
                     inode: covered,
                     epoch,
                 };
-                let replacement = Mount::try_represent_with_state(
+                let replacement = Mount::try_represent_with_root_and_state(
                     child_id,
                     source.fs.clone(),
+                    source.root.clone(),
                     Some(&attachment),
                     Arc::clone(&source.state),
                     retirement,
@@ -923,6 +1076,15 @@ impl NamespaceMountTable {
     pub fn try_new(
         ns_id: u64,
         parent: Option<&Self>,
+        retirement: &Arc<Retirement<Mount>>,
+    ) -> Result<Arc<Self>, FsError> {
+        Self::try_new_with_lock(ns_id, parent, false, retirement)
+    }
+
+    pub fn try_new_with_lock(
+        ns_id: u64,
+        parent: Option<&Self>,
+        lock_inherited: bool,
         retirement: &Arc<Retirement<Mount>>,
     ) -> Result<Arc<Self>, FsError> {
         let mut view = MountView::empty(ns_id);
@@ -977,9 +1139,10 @@ impl NamespaceMountTable {
                     }
                     (Some(_), None) => return Err(FsError::Invalid),
                 };
-                let cloned = Mount::try_represent_with_fs_state(
+                let cloned = Mount::try_represent_with_root_and_fs_state(
                     cur_id,
                     src_mount.fs.clone(),
+                    src_mount.root.clone(),
                     attachment.as_ref(),
                     src_mount.flags(),
                     src_mount.propagation(),
@@ -987,6 +1150,13 @@ impl NamespaceMountTable {
                     src_mount.state.source.clone(),
                     retirement,
                 )?;
+                let src_pg = src_mount.peer_group();
+                if src_pg != 0 {
+                    cloned.state.peer_group.store(src_pg, Ordering::Release);
+                }
+                if lock_inherited || src_mount.is_locked() {
+                    cloned.mark_locked();
+                }
                 view.mounts
                     .try_insert(cur_id, cloned)
                     .map_err(|_| FsError::NoMem)?;
@@ -1385,7 +1555,10 @@ fn cross_down_in_view(
         if no_xdev {
             return Err(FsError::CrossDev);
         }
-        if context.uid != 0 && !context.permits_dac(&path.inode.dac_meta()?, false, false, true) {
+        if path.inode.is_dir()
+            && context.uid != 0
+            && !context.permits_dac(&path.inode.dac_meta()?, false, false, true)
+        {
             return Err(FsError::PermDenied);
         }
         if clear_expire {
@@ -1489,9 +1662,6 @@ fn cross_down_with_locks(
     no_xdev: bool,
     clear_expire: bool,
 ) -> Result<ResolvedPath, FsError> {
-    if !path.inode.is_dir() {
-        return Ok(path);
-    }
     let in_current_view = {
         let view = locks.view();
         view.mounts
@@ -1528,7 +1698,7 @@ fn cross_down_with_locks(
             if no_xdev {
                 return Err(FsError::CrossDev);
             }
-            if context.uid != 0 {
+            if path.inode.is_dir() && context.uid != 0 {
                 let blocking = path.mount.fs.is_userspace_blocking();
                 let dac = locks.with_released_if(blocking, || path.inode.dac_meta())?;
                 if !context.permits_dac(&dac, false, false, true) {
@@ -1621,7 +1791,7 @@ pub(crate) fn parent_with_locks(
     }
     let mut path = locks.view().canonical_same_mount(path)?;
     for _ in 0..crate::mount_namespace::MAX_MOUNTS_PER_NS {
-        if path.inode.ino() != path.mount.fs.root_inode().ino() {
+        if path.inode.ino() != path.mount.root_inode().ino() {
             break;
         }
         if path.mount.is_detached() {
@@ -1653,7 +1823,7 @@ pub(crate) fn parent_with_locks(
             return Ok(Some((path, String::new(), true)));
         }
     }
-    if path.inode.ino() == path.mount.fs.root_inode().ino() {
+    if path.inode.ino() == path.mount.root_inode().ino() {
         return Err(FsError::SymlinkLoop);
     }
     let blocking = path.mount.fs.is_userspace_blocking();
@@ -1684,10 +1854,6 @@ fn cross_down(
     no_xdev: bool,
     clear_expire: bool,
 ) -> Result<ResolvedPath, FsError> {
-    // Mounts can only cover directory inodes (enforced by `insert_mount`).
-    if !path.inode.is_dir() {
-        return Ok(path);
-    }
     if view
         .mounts
         .get(&path.mount.id)
@@ -1733,7 +1899,7 @@ pub(crate) fn parent(
     // mounted over an inherited `/proc`) before querying the underlying
     // directory's parent entry.
     for _ in 0..crate::mount_namespace::MAX_MOUNTS_PER_NS {
-        if path.inode.ino() != path.mount.fs.root_inode().ino() {
+        if path.inode.ino() != path.mount.root_inode().ino() {
             break;
         }
         // Lazy unmount (`MNT_DETACH`) disconnects the mount's parent edge so
@@ -1766,7 +1932,7 @@ pub(crate) fn parent(
             return Ok(Some((path, String::new(), true)));
         }
     }
-    if path.inode.ino() == path.mount.fs.root_inode().ino() {
+    if path.inode.ino() == path.mount.root_inode().ino() {
         return Err(FsError::SymlinkLoop);
     }
     let Some(observed) = path.mount.fs.directory_parent(&path.inode)? else {
@@ -1862,7 +2028,7 @@ pub(crate) fn walk_landlock_ancestors(
     for _ in 0..MAX_ANCESTORS {
         let mut stopped = false;
         for _ in 0..crate::mount_namespace::MAX_MOUNTS_PER_NS {
-            if cur.inode.ino() != cur.mount.fs.root_inode().ino() {
+            if cur.inode.ino() != cur.mount.root_inode().ino() {
                 break;
             }
             if cur.mount.is_detached() {
@@ -1893,7 +2059,7 @@ pub(crate) fn walk_landlock_ancestors(
             }
         }
         if stopped
-            || cur.inode.ino() == cur.mount.fs.root_inode().ino()
+            || cur.inode.ino() == cur.mount.root_inode().ino()
             || cur.mount.fs.is_userspace_blocking()
         {
             break;
@@ -2278,7 +2444,7 @@ fn resolve_from_start_fast_tracked(
         }
         current.inode = inode;
         current.epoch = view.epoch;
-        if has_submounts && current.inode.is_dir() {
+        if has_submounts {
             let cur_ino = current.inode.ino();
             if !bloom_valid || (view.covered_ino_bloom & (1u64 << (cur_ino & 63))) != 0 {
                 for _ in 0..crate::mount_namespace::MAX_MOUNTS_PER_NS {
@@ -2297,7 +2463,7 @@ fn resolve_from_start_fast_tracked(
                     let Some(mount) = crossing else {
                         break;
                     };
-                    if euid != 0 {
+                    if current.inode.is_dir() && euid != 0 {
                         let dac = current.inode.dac_meta()?;
                         if !crate::manager::permission_bits_allow_dac(
                             euid,
@@ -2566,6 +2732,8 @@ pub(crate) fn render_mountinfo_locks(
         fs_type: &'static str,
         readonly: bool,
         flags: u64,
+        propagation: u32,
+        peer_group: u64,
     }
     let mut entries: AdmittedVec<MountInfoRow> = AdmittedVec::new(HeapClass::Procfs);
     entries
@@ -2633,6 +2801,8 @@ pub(crate) fn render_mountinfo_locks(
                     fs_type: mount.fs.fs_type(),
                     readonly: mount.is_readonly(),
                     flags: mount.flags(),
+                    propagation: mount.propagation(),
+                    peer_group: mount.peer_group(),
                 })
                 .map_err(|_| FsError::NoMem)?;
         }
@@ -2687,6 +2857,18 @@ pub(crate) fn render_mountinfo_locks(
         write_escaped_mount_field(&mut out, &row.target)?;
         out.write_str(" ").map_err(|_| FsError::NoMem)?;
         write_mount_opts(&mut out, row.readonly, row.flags)?;
+        match row.propagation {
+            MOUNT_PROP_SHARED if row.peer_group != 0 => {
+                write!(&mut out, " shared:{}", row.peer_group).map_err(|_| FsError::NoMem)?;
+            }
+            MOUNT_PROP_SLAVE if row.peer_group != 0 => {
+                write!(&mut out, " master:{}", row.peer_group).map_err(|_| FsError::NoMem)?;
+            }
+            MOUNT_PROP_UNBINDABLE => {
+                out.write_str(" unbindable").map_err(|_| FsError::NoMem)?;
+            }
+            _ => {}
+        }
         out.write_str(" - ").map_err(|_| FsError::NoMem)?;
         write_escaped_mount_field(&mut out, row.fs_type)?;
         out.write_str(" ").map_err(|_| FsError::NoMem)?;

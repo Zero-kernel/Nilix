@@ -334,7 +334,8 @@ pub use pid_namespace::{
 };
 // Mount namespace support
 pub use mount_namespace::{
-    clone_namespace as clone_mount_namespace, init as init_mount_namespace,
+    clone_namespace as clone_mount_namespace,
+    clone_namespace_with_owner as clone_mount_namespace_with_owner, init as init_mount_namespace,
     print_namespace_info as print_mount_namespace_info, MountFlags, MountNamespace,
     MountNamespaceFd, MountNsError, MAX_MNT_NS_LEVEL, ROOT_MNT_NAMESPACE,
 };

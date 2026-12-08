@@ -1377,6 +1377,36 @@ pub(super) fn exec_from_bytes(
     // builder contract is unchanged (shared with the boot Ring-3 / musl gate).
     let execfn_ref: &[u8] = &execfn;
 
+    // Build bounded NUL-separated `/proc/<pid>/environ` snapshot (<= 16 KiB)
+    // before the point of no return so commit under the Process lock is a pure move.
+    const MAX_PROC_ENVIRON_BYTES: usize = 16 * 1024;
+    let mut prepared_environ = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+    {
+        let mut total = 0usize;
+        for entry in envp_vec.iter() {
+            let need = entry.len().saturating_add(1);
+            if total.saturating_add(need) > MAX_PROC_ENVIRON_BYTES {
+                break;
+            }
+            total += need;
+        }
+        if total > 0 && prepared_environ.try_reserve(total).is_ok() {
+            let mut written = 0usize;
+            for entry in envp_vec.iter() {
+                let need = entry.len().saturating_add(1);
+                if written.saturating_add(need) > total {
+                    break;
+                }
+                if prepared_environ.try_extend_from_slice(entry).is_err()
+                    || prepared_environ.try_push(0).is_err()
+                {
+                    break;
+                }
+                written += need;
+            }
+        }
+    }
+
     let stack_layout = crate::user_stack::build_initial_user_stack(
         &load_result,
         &argv_vec,
@@ -1424,6 +1454,11 @@ pub(super) fn exec_from_bytes(
     } else {
         Some(Arc::try_new(load_result.loaded_segments).map_err(|_| SyscallError::ENOMEM)?)
     };
+    let new_elf_demand_segments = if load_result.demand_segments.is_empty() {
+        None
+    } else {
+        Some(Arc::try_new(load_result.demand_segments).map_err(|_| SyscallError::ENOMEM)?)
+    };
 
     // N4: Pre-populate the detached private `MmState` before publishing it under
     // `PROCESS_TABLE.lock()` so the table-locked swap is allocation-free and leaf-pure.
@@ -1437,6 +1472,7 @@ pub(super) fn exec_from_bytes(
             mm.apply_exec_access(stack_creds.at_secure, &exec_user_ns);
             mm.elf_charged_bytes = load_result.charged_bytes;
             mm.elf_segments = new_elf_segments.clone();
+            mm.elf_demand_segments = new_elf_demand_segments.clone();
             mm.saved_auxv = stack_layout.saved_auxv.clone();
             mm.stack_floor_committed = load_result.stack_floor as usize;
             mm.stack_top = load_result.stack_top as usize;
@@ -1484,10 +1520,13 @@ pub(super) fn exec_from_bytes(
         cloexec_closed,
         old_shared_regions,
         old_file_regions,
+        old_elf_demand_segments,
         old_uffd_ranges,
         exec_tgid,
         displaced_exe_path,
+        displaced_environ,
         displaced_lsm_attrs,
+        non_setid_creds_arc,
         vfork_parent_to_wake,
     ) = {
         let mut proc = process.lock();
@@ -1495,6 +1534,7 @@ pub(super) fn exec_from_bytes(
         debug_assert_eq!(proc.user_memory_space, new_user_memory_space);
         let old_shared_regions;
         let old_file_regions;
+        let old_elf_demand_segments;
         let old_uffd_ranges;
 
         // M0 #1: store the actual entry stack pointer (matches the CLONE-with-stack
@@ -1596,6 +1636,7 @@ pub(super) fn exec_from_bytes(
                     &mut old_mm.file_regions,
                     mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
                 );
+                old_elf_demand_segments = old_mm.elf_demand_segments.take();
                 old_uffd_ranges = core::mem::replace(
                     &mut old_mm.uffd_ranges,
                     mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
@@ -1604,6 +1645,7 @@ pub(super) fn exec_from_bytes(
             } else {
                 old_shared_regions = mm::AdmittedMap::new(mm::HeapClass::CoreProcess);
                 old_file_regions = mm::AdmittedMap::new(mm::HeapClass::CoreProcess);
+                old_elf_demand_segments = None;
                 old_uffd_ranges = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
             }
         } else {
@@ -1671,6 +1713,8 @@ pub(super) fn exec_from_bytes(
             mm.exec_pending_bytes = 0;
             mm.elf_charged_bytes = load_result.charged_bytes;
             mm.elf_segments = new_elf_segments;
+            old_elf_demand_segments =
+                core::mem::replace(&mut mm.elf_demand_segments, new_elf_demand_segments);
             mm.saved_auxv = stack_layout.saved_auxv.clone();
             mm.stack_floor_committed = load_result.stack_floor as usize;
             mm.stack_top = load_result.stack_top as usize;
@@ -1876,8 +1920,27 @@ pub(super) fn exec_from_bytes(
         // pure move (no allocation) under this same already-held Process lock.
         proc.commit_prepared_name(comm_name);
         let displaced_exe_path = proc.commit_prepared_exe_path(prepared_exe_path);
+        let displaced_environ = core::mem::replace(&mut proc.environ, prepared_environ);
         let displaced_lsm_attrs = if let Some(next_attrs) = prepared_lsm_attrs {
             core::mem::replace(&mut proc.lsm_attrs, next_attrs)
+        } else {
+            None
+        };
+        if pending_exec_creds.is_some() {
+            // Linux clears pdeathsig on privilege-changing execve so an unprivileged
+            // parent cannot signal a setuid/setgid child upon parent exit.
+            proc.pdeathsig = 0;
+        }
+        let non_setid_creds_arc = if pending_exec_creds.is_none() {
+            proc.try_credentials_read().and_then(|c| {
+                let needs_update = c.keepcaps
+                    || (c.euid == 0
+                        && (c.cap_permitted & !c.cap_bounding != 0
+                            || c.cap_effective & !c.cap_bounding != 0))
+                    || (c.euid != 0
+                        && (c.cap_permitted != 0 || c.cap_effective != 0 || c.cap_ambient != 0));
+                needs_update.then(|| proc.shared_credentials())
+            })
         } else {
             None
         };
@@ -1888,14 +1951,18 @@ pub(super) fn exec_from_bytes(
             cloexec_closed,
             old_shared_regions,
             old_file_regions,
+            old_elf_demand_segments,
             old_uffd_ranges,
             exec_tgid,
             displaced_exe_path,
+            displaced_environ,
             displaced_lsm_attrs,
+            non_setid_creds_arc,
             vfork_parent_to_wake,
         )
     };
     drop(displaced_exe_path);
+    drop(displaced_environ);
     drop(displaced_lsm_attrs);
 
     // Commit post-exec saved/effective setuid/setgid credentials outside
@@ -1906,18 +1973,38 @@ pub(super) fn exec_from_bytes(
             let old_uid = creds.uid;
             let old_euid = creds.euid;
             let old_suid = creds.suid;
+            let old_egid = creds.egid;
+            let id_changed = old_euid != transition.new_euid || old_egid != transition.new_egid;
             creds.euid = transition.new_euid;
             creds.suid = transition.new_euid;
             creds.fsuid = transition.new_euid;
             creds.egid = transition.new_egid;
             creds.sgid = transition.new_egid;
             creds.fsgid = transition.new_egid;
+            creds.keepcaps = false;
+            if id_changed {
+                // Linux unconditionally clears ambient capabilities across any
+                // setuid or setgid execve transition.
+                creds.cap_ambient = 0;
+            }
             if transition.new_euid == 0 {
-                creds.cap_permitted = crate::process::CAP_VALID_MASK;
-                creds.cap_effective = crate::process::CAP_VALID_MASK;
+                creds.cap_permitted = creds.cap_bounding & crate::process::CAP_VALID_MASK;
+                creds.cap_effective = creds.cap_permitted;
+                creds.cap_ambient = 0;
             } else {
                 creds.apply_uid_cap_transition(old_uid, old_euid, old_suid);
+                let amb = creds.cap_ambient & creds.cap_bounding & creds.cap_inheritable;
+                creds.cap_ambient = amb;
+                creds.cap_permitted = amb;
+                creds.cap_effective = amb;
             }
+            Ok(crate::process::CredentialMutation::Changed(()))
+        });
+    } else if let Some(creds_arc) = non_setid_creds_arc {
+        // Non-setuid execve: always clear keepcaps, enforce cap_bounding for root,
+        // and apply ambient capability inheritance for non-root tasks.
+        let _ = creds_arc.mutate(|creds| {
+            apply_post_exec_caps_locked(creds);
             Ok(crate::process::CredentialMutation::Changed(()))
         });
     }
@@ -2001,6 +2088,7 @@ pub(super) fn exec_from_bytes(
     // walk and are released only after every leaf has been detached.
     drop(old_shared_regions);
     drop(old_file_regions);
+    drop(old_elf_demand_segments);
     for r in old_uffd_ranges.as_slice() {
         r.uffd.wake_range(r.start, r.end.saturating_sub(r.start));
     }
@@ -2062,6 +2150,23 @@ pub(super) fn exec_from_bytes(
     security::spectre::exec_barrier();
 
     Ok(0)
+}
+
+/// Apply Linux post-`execve` capability transitions for a non-setid execution:
+/// always clear `keepcaps`, clamp root capabilities by `cap_bounding`, and reset
+/// non-root `cap_permitted`/`cap_effective` strictly to `cap_ambient` (no file caps).
+pub(super) fn apply_post_exec_caps_locked(creds: &mut crate::process::Credentials) {
+    creds.keepcaps = false;
+    if creds.euid == 0 {
+        let bound = creds.cap_bounding & crate::process::CAP_VALID_MASK;
+        creds.cap_permitted &= bound;
+        creds.cap_effective &= creds.cap_permitted;
+    } else {
+        let amb = creds.cap_ambient & creds.cap_bounding & creds.cap_inheritable;
+        creds.cap_ambient = amb;
+        creds.cap_permitted = amb;
+        creds.cap_effective = amb;
+    }
 }
 
 // ============================================================================

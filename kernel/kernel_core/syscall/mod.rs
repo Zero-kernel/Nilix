@@ -217,6 +217,7 @@ pub(crate) use memory::{
     MMAP_REGION_FLAG_PENDING_MAP, MMAP_REGION_FLAG_PROT_NONE, MMAP_REGION_FLAG_SHARED,
     MMAP_REGION_FLAG_TRANSIENT_MASK, MMAP_REGION_FLAG_UNFAULTED,
 };
+pub use memory::{current_overcommit_policy, set_overcommit_policy, OvercommitPolicy};
 pub use memory::{
     mmap_flags_to_perms, run_cow_mprotect_self_test, run_mmap_flags_self_test,
     run_mremap_flags_self_test, run_mremap_geometry_self_test,
@@ -8182,7 +8183,8 @@ mod dispatch_parity_tests {
 pub fn run_rlimit_self_test() {
     use crate::process::{default_rlimits, RLimit, RLIMIT_NOFILE, RLIMIT_STACK, RLIM_INFINITY};
     let d = default_rlimits();
-    assert_eq!(d[RLIMIT_NOFILE].rlim_cur, crate::process::MAX_FD as u64);
+    assert_eq!(d[RLIMIT_NOFILE].rlim_cur, 1024);
+    assert_eq!(d[RLIMIT_NOFILE].rlim_max, crate::process::MAX_FD as u64);
     assert_eq!(d[0].rlim_cur, RLIM_INFINITY); // CPU index = infinity
                                               // STACK soft limit reports the ACTUAL writable stack = reserved window minus
                                               // the permanently-unmapped low guard page (must NOT overstate the mapped extent).

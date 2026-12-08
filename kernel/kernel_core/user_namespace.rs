@@ -428,6 +428,21 @@ impl UserNamespace {
         self.parent.is_none()
     }
 
+    /// Return `true` iff `self` is the same user namespace as `target` or an ancestor of `target`.
+    pub fn is_same_or_ancestor_of(&self, target: &UserNamespace) -> bool {
+        if self.id == target.id {
+            return true;
+        }
+        let mut cur = target.parent();
+        while let Some(ns) = cur {
+            if ns.id == self.id {
+                return true;
+            }
+            cur = ns.parent();
+        }
+        false
+    }
+
     /// Get reference count.
     #[inline]
     pub fn ref_count(&self) -> u32 {

@@ -22,6 +22,7 @@ LAUNCHERS = {
     'scripts/gates/boot/extended_smp_test.sh': 1,
     'scripts/gates/boot/kernel_test.sh': 1,
     'scripts/gates/boot/musl_check.sh': 1,
+    'scripts/gates/boot/phase3_runtime_check.sh': 1,
     'scripts/gates/boot/smp_test.sh': 1,
     'scripts/gates/boot/smp_test_4core.sh': 1,
     'scripts/gates/conformance/busybox_gate.py': 1,

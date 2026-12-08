@@ -16239,6 +16239,7 @@ impl Ext2Fs {
             write_lock: Mutex::new(()),
             dirty: RwLock::new(Ext2DirtyState::new()),
             shared_mmap_count: AtomicUsize::new(0),
+            write_count: core::sync::atomic::AtomicI32::new(0),
         })
         .map_err(|_| FsError::NoMem)
     }
@@ -18027,6 +18028,9 @@ pub struct Ext2Inode {
     dirty: RwLock<Ext2DirtyState>,
     /// Active `MAP_SHARED` file mappings attached to this inode.
     shared_mmap_count: AtomicUsize,
+    /// Linux `i_writecount`: `> 0` for writable open FDs, `< 0` while write-denied
+    /// by active demand-paged executable mappings.
+    write_count: core::sync::atomic::AtomicI32,
 }
 
 impl Drop for Ext2Inode {
@@ -20072,6 +20076,12 @@ impl Inode for Ext2Inode {
         // Regular files must use the shared-offset FileHandle so
         // O_APPEND reaches Ext2Inode::append_write.
         let inode: Arc<dyn Inode> = self;
+        let prepared = if flags.is_writable() && !flags.is_path() {
+            let guard = crate::traits::InodeWriteGuard::try_acquire(&inode)?;
+            prepared.with_inode_write_guard(Some(guard))
+        } else {
+            prepared
+        };
         Ok(prepared.finalize(inode, flags, true))
     }
 
@@ -20301,6 +20311,26 @@ impl Inode for Ext2Inode {
 
     fn has_writable_shared_mappings(&self) -> bool {
         self.shared_mmap_count.load(Ordering::SeqCst) > 0
+    }
+
+    fn try_get_write_access(&self) -> Result<(), FsError> {
+        crate::traits::inode_write_count_try_get(&self.write_count)
+    }
+
+    fn put_write_access(&self) {
+        crate::traits::inode_write_count_put(&self.write_count);
+    }
+
+    fn try_deny_write_access(&self) -> Result<(), FsError> {
+        crate::traits::inode_write_count_try_deny(&self.write_count)
+    }
+
+    fn allow_write_access(&self) {
+        crate::traits::inode_write_count_allow(&self.write_count);
+    }
+
+    fn is_write_denied(&self) -> bool {
+        self.write_count.load(Ordering::SeqCst) < 0
     }
 
     fn mmap_shared_attach(&self) {

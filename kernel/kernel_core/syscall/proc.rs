@@ -167,9 +167,9 @@ pub(super) fn sys_fork(entry_proc: Option<&ProcessArc>) -> SyscallResult {
                 | ForkError::CredentialBusy
                 | ForkError::SchedulerAdmissionFailed => Err(SyscallError::EAGAIN),
                 ForkError::SecurityDenied => Err(SyscallError::EPERM),
-                ForkError::NamespaceTranslationFailed => Err(SyscallError::EFAULT),
-                // Unusable parent user frame — fail closed.
-                ForkError::InvalidUserFrame => Err(SyscallError::EFAULT),
+                ForkError::NamespaceTranslationFailed
+                | ForkError::InvalidUserFrame
+                | ForkError::InvalidChildTid => Err(SyscallError::EFAULT),
                 _ => Err(SyscallError::ENOMEM),
             }
         }
@@ -227,12 +227,14 @@ pub(super) const CLONE_NEWCGROUP: u64 = crate::CLONE_NEWCGROUP;
 
 // Bitmask of flags incompatible with non-CLONE_VM fork path.
 // Fork creates an independent child with COW address space, inherited namespaces,
-// and independent fd_table/TLS/TID state. It CANNOT honor isolation flags
-// (CLONE_NEW*), sharing flags (CLONE_FS/FILES/SIGHAND), or pointer-setup flags
-// (CLONE_SETTLS/PARENT_SETTID/CHILD_SETTID/CHILD_CLEARTID) that require operating
-// on the child after creation. A non-null alternate stack is likewise unsupported
-// on the fork delegation path. Reject every such semantic before sys_fork rather
-// than returning success after silently discarding part of the caller's request.
+// and independent fd_table/TLS state. `CLONE_CHILD_SETTID` and
+// `CLONE_CHILD_CLEARTID` ARE supported (used by glibc `_Fork()` / `fork()`):
+// `sys_fork_with_parent_and_tid` writes the child's namespace-local TID into the
+// child's own address space (breaking COW without touching the parent's page)
+// and records `clear_child_tid` on the child PCB. Isolation flags (`CLONE_NEW*`),
+// sharing flags (`CLONE_FS`/`FILES`/`SIGHAND`), `CLONE_SETTLS`,
+// `CLONE_PARENT_SETTID`, `CLONE_VFORK`, `CLONE_THREAD`, and a non-null alternate
+// stack remain rejected with `EINVAL` rather than silently discarded.
 pub(super) const NON_VM_INCOMPATIBLE: u64 = CLONE_NEWNS
     | CLONE_NEWUTS
     | CLONE_NEWCGROUP
@@ -241,8 +243,6 @@ pub(super) const NON_VM_INCOMPATIBLE: u64 = CLONE_NEWNS
     | CLONE_NEWUSER
     | CLONE_NEWPID
     | CLONE_SETTLS
-    | CLONE_CHILD_SETTID
-    | CLONE_CHILD_CLEARTID
     | CLONE_PARENT_SETTID
     | CLONE_FS
     | CLONE_FILES
@@ -413,7 +413,41 @@ mod clone_contract_tests {
             }),
             Err(SyscallError::EINVAL)
         );
-        // Unsupported exit_signal > 64 or set_tid / pidfd / cgroup fails closed.
+        // glibc 2.34+ pthread_create populates `pidfd` even when CLONE_PIDFD is
+        // clear; Linux ignores `pidfd`/`cgroup` unless their flag bit is set.
+        assert_eq!(
+            validate_clone3_args(&CloneArgs {
+                flags: CLONE_VM
+                    | CLONE_FS
+                    | CLONE_FILES
+                    | CLONE_SIGHAND
+                    | CLONE_THREAD
+                    | CLONE_SYSVSEM
+                    | CLONE_SETTLS
+                    | CLONE_PARENT_SETTID
+                    | CLONE_CHILD_CLEARTID,
+                pidfd: 0x0000_7000_02d0,
+                child_tid: 0x0000_7000_0628,
+                parent_tid: 0x0000_7000_02d0,
+                stack: 0x0000_7000_0000,
+                stack_size: 0x10_0000,
+                tls: 0x0000_7000_0000,
+                ..Default::default()
+            }),
+            Ok((
+                CLONE_VM
+                    | CLONE_FS
+                    | CLONE_FILES
+                    | CLONE_SIGHAND
+                    | CLONE_THREAD
+                    | CLONE_SYSVSEM
+                    | CLONE_SETTLS
+                    | CLONE_PARENT_SETTID
+                    | CLONE_CHILD_CLEARTID,
+                0x0000_7010_0000
+            ))
+        );
+        // Unsupported exit_signal > 64 or set_tid fails closed.
         assert_eq!(
             validate_clone3_args(&CloneArgs {
                 exit_signal: 65,
@@ -428,6 +462,29 @@ mod clone_contract_tests {
             }),
             Err(SyscallError::EINVAL)
         );
+    }
+
+    #[test]
+    fn non_vm_fork_allows_glibc_child_tid_flags_and_rejects_others() {
+        // glibc `_Fork()` invokes clone(CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID | SIGCHLD).
+        let glibc_fork_flags = CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID | CLONE_EXIT_SIGCHLD;
+        assert!(clone_flags_supported(glibc_fork_flags));
+        assert_eq!(glibc_fork_flags & NON_VM_INCOMPATIBLE, 0);
+        // Unsupported non-VM flags must remain rejected.
+        for flag in [
+            CLONE_SETTLS,
+            CLONE_PARENT_SETTID,
+            CLONE_NEWNS,
+            CLONE_NEWPID,
+            CLONE_NEWUSER,
+            CLONE_FS,
+            CLONE_FILES,
+            CLONE_SIGHAND,
+            CLONE_VFORK,
+            CLONE_THREAD,
+        ] {
+            assert_ne!(flag & NON_VM_INCOMPATIBLE, 0);
+        }
     }
 }
 
@@ -450,7 +507,11 @@ pub(super) fn validate_clone3_args(args: &CloneArgs) -> Result<(u64, u64), Sysca
     if (args.flags & (CLONE_PIDFD | CLONE_CLEAR_SIGHAND | CLONE_INTO_CGROUP)) != 0 {
         return Err(SyscallError::EINVAL);
     }
-    if args.pidfd != 0 || args.set_tid != 0 || args.set_tid_size != 0 || args.cgroup != 0 {
+    // Linux `kernel/fork.c` only inspects `args.pidfd` when `CLONE_PIDFD` is
+    // set and `args.cgroup` when `CLONE_INTO_CGROUP` is set; glibc 2.34+
+    // `pthread_create` unconditionally populates `args.pidfd` with `&pd->tid`
+    // while leaving `CLONE_PIDFD` clear.
+    if args.set_tid != 0 || args.set_tid_size != 0 {
         return Err(SyscallError::EINVAL);
     }
     if args.exit_signal > 64 {
@@ -770,14 +831,18 @@ pub(super) fn sys_clone(
         validate_user_ptr_mut(parent_tid as *mut u8, mem::size_of::<i32>())?;
     }
 
-    // 验证 child_tid 指针 (skip software PT walk when `CLONE_CHILD_SETTID` will
-    // fault-tolerantly write + roll back below; keep check for CLEARTID-only).
+    // 验证 child_tid 指针:
+    // - On the `CLONE_VM | CLONE_CHILD_SETTID` path, `store_user_tid` below
+    //   fault-tolerantly writes + rolls back, so skip the software PT walk.
+    // - On `CLONE_CHILD_CLEARTID`-only OR non-`CLONE_VM` `CLONE_CHILD_SETTID`,
+    //   verify & fault-in the writable user page(s) up front so COW fork sees
+    //   resident writable PTEs before committing parent COW.
     if flags & (CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID) != 0 {
         if child_tid.is_null() {
             return Err(SyscallError::EINVAL);
         }
         validate_user_ptr_mut(child_tid as *mut u8, mem::size_of::<i32>())?;
-        if flags & CLONE_CHILD_SETTID == 0 {
+        if flags & CLONE_CHILD_SETTID == 0 || flags & CLONE_VM == 0 {
             verify_user_memory(child_tid as *const u8, mem::size_of::<i32>(), true)?;
         }
     }
@@ -814,7 +879,19 @@ pub(super) fn sys_clone(
         if (flags & NON_VM_INCOMPATIBLE) != 0 || !stack.is_null() {
             return Err(SyscallError::EINVAL);
         }
-        match crate::fork::sys_fork_with_parent(parent_arc) {
+        let tid_config = crate::fork::ForkChildTidConfig {
+            set_child_tid: if flags & CLONE_CHILD_SETTID != 0 {
+                child_tid as u64
+            } else {
+                0
+            },
+            clear_child_tid: if flags & CLONE_CHILD_CLEARTID != 0 {
+                child_tid as u64
+            } else {
+                0
+            },
+        };
+        match crate::fork::sys_fork_with_parent_and_tid(parent_arc, tid_config) {
             Ok((_child_pid, parent_view_pid)) => return Ok(parent_view_pid),
             Err(e) => {
                 use crate::fork::ForkError;
@@ -825,8 +902,9 @@ pub(super) fn sys_clone(
                     | ForkError::CredentialBusy
                     | ForkError::SchedulerAdmissionFailed => SyscallError::EAGAIN,
                     ForkError::SecurityDenied => SyscallError::EPERM,
-                    ForkError::NamespaceTranslationFailed => SyscallError::EFAULT,
-                    ForkError::InvalidUserFrame => SyscallError::EFAULT,
+                    ForkError::NamespaceTranslationFailed
+                    | ForkError::InvalidUserFrame
+                    | ForkError::InvalidChildTid => SyscallError::EFAULT,
                     _ => SyscallError::ENOMEM,
                 });
             }
@@ -876,6 +954,7 @@ pub(super) fn sys_clone(
         parent_cloexec_snapshot,      // cloexec_fds snapshot under parent lock
         parent_cap_table_clone,       // cap_table clone under parent lock
         parent_files_table,           // Shared under CLONE_FILES
+        parent_environ_snapshot,      // /proc/<pid>/environ snapshot under parent lock
     ) = {
         let mut parent = parent_arc.lock();
         if creating_user_ns && parent.fs.is_chrooted() {
@@ -1000,6 +1079,15 @@ pub(super) fn sys_clone(
         // before create_process when the parent is mid-exec (mutual exclusion
         // with the exec share_count→load_elf→commit window).
         let parent_exec_in_progress = parent.exec_in_progress;
+        let environ_snapshot = if !parent.environ.is_empty() {
+            mm::AdmittedVec::try_copy_from_slice(
+                mm::HeapClass::CoreProcess,
+                parent.environ.as_slice(),
+            )
+            .unwrap_or_else(|_| mm::AdmittedVec::new(mm::HeapClass::CoreProcess))
+        } else {
+            mm::AdmittedVec::new(mm::HeapClass::CoreProcess)
+        };
 
         (
             parent.memory_space,
@@ -1053,6 +1141,7 @@ pub(super) fn sys_clone(
             cloexec_snapshot,                     // cloexec_fds snapshot
             cap_clone,                            // cap_table clone
             Arc::clone(&parent.files),            // fd table handle
+            environ_snapshot,                     // /proc/<pid>/environ snapshot
         )
     };
 
@@ -1106,7 +1195,9 @@ pub(super) fn sys_clone(
                     | ForkError::CredentialBusy
                     | ForkError::SchedulerAdmissionFailed => SyscallError::EAGAIN,
                     ForkError::SecurityDenied => SyscallError::EPERM,
-                    ForkError::NamespaceTranslationFailed => SyscallError::EFAULT,
+                    ForkError::NamespaceTranslationFailed
+                    | ForkError::InvalidUserFrame
+                    | ForkError::InvalidChildTid => SyscallError::EFAULT,
                     _ => SyscallError::ENOMEM,
                 });
             }
@@ -1120,10 +1211,62 @@ pub(super) fn sys_clone(
     // allocation happens only inside the admitted PCB constructor.
     let child_name = parent_name;
 
+    // Handle CLONE_NEWUSER first so any accompanying CLONE_NEWNS records the
+    // newly created user namespace as its owner (matching Linux clone semantics).
+    let new_user_ns = if flags & CLONE_NEWUSER != 0 {
+        match crate::user_namespace::clone_user_namespace(parent_user_ns_for_children.clone()) {
+            Ok(ns) => {
+                // Audit emission moved to post-commit (after scheduler_permit.commit()).
+                // Namespace creation succeeds here, but the audit SUCCESS record must reflect
+                // the final committed state, not the prepare phase. Early emission causes audit
+                // truth violation: a namespace that rolls back on later error still emitted SUCCESS.
+                klog!(
+                    Info,
+                    "[sys_clone] Created new user namespace: id={}, level={}",
+                    ns.id().raw(),
+                    ns.level()
+                );
+
+                Some(ns)
+            }
+            Err(crate::user_namespace::UserNsError::MaxDepthExceeded) => {
+                klog!(
+                    Error,
+                    "[sys_clone] Failed to create user namespace: max depth exceeded"
+                );
+                return Err(SyscallError::EAGAIN);
+            }
+            Err(crate::user_namespace::UserNsError::MaxNamespaces) => {
+                klog!(
+                    Error,
+                    "[sys_clone] Failed to create user namespace: max namespaces exceeded"
+                );
+                return Err(SyscallError::EAGAIN);
+            }
+            Err(e) => {
+                klog!(
+                    Error,
+                    "[sys_clone] Failed to create user namespace: {:?}",
+                    e
+                );
+                return Err(SyscallError::ENOMEM);
+            }
+        }
+    } else {
+        None
+    };
+
     // Handle CLONE_NEWNS - create new mount namespace
     let (new_mount_ns, mut new_mount_table_guard, mut new_mount_fs_state, new_mount_fs_permit) =
         if flags & CLONE_NEWNS != 0 {
-            match crate::mount_namespace::clone_namespace(parent_mount_ns.clone()) {
+            let owner_user_ns = new_user_ns
+                .as_ref()
+                .unwrap_or(&parent_user_ns_for_children)
+                .clone();
+            match crate::mount_namespace::clone_namespace_with_owner(
+                parent_mount_ns.clone(),
+                owner_user_ns,
+            ) {
                 Ok(ns) => {
                     // Eagerly materialize mount namespace tables.
                     //
@@ -1293,50 +1436,6 @@ pub(super) fn sys_clone(
                 klog!(
                     Error,
                     "[sys_clone] Failed to create network namespace: {:?}",
-                    e
-                );
-                return Err(SyscallError::ENOMEM);
-            }
-        }
-    } else {
-        None
-    };
-
-    // Handle CLONE_NEWUSER - create new user namespace
-    let new_user_ns = if flags & CLONE_NEWUSER != 0 {
-        match crate::user_namespace::clone_user_namespace(parent_user_ns_for_children.clone()) {
-            Ok(ns) => {
-                // Audit emission moved to post-commit (after scheduler_permit.commit()).
-                // Namespace creation succeeds here, but the audit SUCCESS record must reflect
-                // the final committed state, not the prepare phase. Early emission causes audit
-                // truth violation: a namespace that rolls back on later error still emitted SUCCESS.
-                klog!(
-                    Info,
-                    "[sys_clone] Created new user namespace: id={}, level={}",
-                    ns.id().raw(),
-                    ns.level()
-                );
-
-                Some(ns)
-            }
-            Err(crate::user_namespace::UserNsError::MaxDepthExceeded) => {
-                klog!(
-                    Error,
-                    "[sys_clone] Failed to create user namespace: max depth exceeded"
-                );
-                return Err(SyscallError::EAGAIN);
-            }
-            Err(crate::user_namespace::UserNsError::MaxNamespaces) => {
-                klog!(
-                    Error,
-                    "[sys_clone] Failed to create user namespace: max namespaces exceeded"
-                );
-                return Err(SyscallError::EAGAIN);
-            }
-            Err(e) => {
-                klog!(
-                    Error,
-                    "[sys_clone] Failed to create user namespace: {:?}",
                     e
                 );
                 return Err(SyscallError::ENOMEM);
@@ -1854,6 +1953,11 @@ pub(super) fn sys_clone(
         }
         let mut child = child_arc.lock();
         child.inherit_sched_from(&parent);
+        child.oom_score_adj = parent.oom_score_adj;
+        child.pdeathsig = 0;
+        child.is_child_subreaper = false;
+        child.has_child_subreaper = parent.has_child_subreaper || parent.is_child_subreaper;
+        child.environ = parent_environ_snapshot;
         child.seccomp_state = parent_seccomp_state;
         child.pledge_state = parent_pledge_state;
         child.landlock_domain = parent.landlock_domain.clone();
@@ -1903,6 +2007,10 @@ pub(super) fn sys_clone(
             // refusal the snapshots are dropped only after the PCB lock.
             let child_files = Arc::clone(&child.files);
             let mut child_files = child_files.lock();
+            let needs_high_cloexec = parent_cloexec_snapshot.iter().any(|&fd| fd >= 128);
+            let needs_high_appraised = parent_fd_table_snapshot
+                .iter()
+                .any(|&(fd, _, is_appraised)| is_appraised && fd >= 128);
             let storage_ready = child_files
                 .fd_table
                 .ensure_capacity_for(parent_fd_table_snapshot.len())
@@ -1911,7 +2019,15 @@ pub(super) fn sys_clone(
                         .cloexec_fds
                         .ensure_capacity_for(parent_cloexec_snapshot.len())
                 })
-                .is_ok();
+                .and_then(|()| {
+                    if needs_high_cloexec {
+                        child_files.cloexec_fds.ensure_high_words()
+                    } else {
+                        Ok(())
+                    }
+                })
+                .is_ok()
+                && (!needs_high_appraised || child_files.ensure_high_reservations().is_ok());
             if !storage_ready {
                 drop(child_files);
                 child.state = ProcessState::Terminated;
@@ -5649,17 +5765,27 @@ pub(super) fn apply_capset_locked(
         return Err(SyscallError::EPERM);
     }
     // 3. new inheritable cannot add bits outside (old_inh | old_perm) unless
-    //    CAP_SETPCAP is currently effective.
+    //    CAP_SETPCAP is currently effective, and with CAP_SETPCAP cannot exceed
+    //    (old_inh | cap_bounding).
     let has_setpcap = creds.has_cap(crate::process::CAP_SETPCAP);
     if !has_setpcap && (inh & !(creds.cap_inheritable | creds.cap_permitted)) != 0 {
         return Err(SyscallError::EPERM);
     }
+    if has_setpcap
+        && (inh & !(creds.cap_inheritable | creds.cap_permitted | creds.cap_bounding)) != 0
+    {
+        return Err(SyscallError::EPERM);
+    }
 
-    let changed =
-        creds.cap_effective != eff || creds.cap_permitted != perm || creds.cap_inheritable != inh;
+    let new_amb = creds.cap_ambient & perm & inh;
+    let changed = creds.cap_effective != eff
+        || creds.cap_permitted != perm
+        || creds.cap_inheritable != inh
+        || creds.cap_ambient != new_amb;
     creds.cap_effective = eff;
     creds.cap_permitted = perm;
     creds.cap_inheritable = inh;
+    creds.cap_ambient = new_amb;
     Ok(changed)
 }
 
@@ -6110,7 +6236,10 @@ pub(super) fn sys_setgroups(size: usize, list: *const u32) -> SyscallResult {
                 let proc = proc_arc.lock();
                 if let Some(c) = proc.try_credentials_read() {
                     let has_cap_setgid = (c.cap_effective & (1u64 << 6)) != 0;
-                    if (c.euid == 0 || has_cap_setgid) && c.supplementary_groups.is_empty() {
+                    if !c.setgroups_denied
+                        && (c.euid == 0 || has_cap_setgid)
+                        && c.supplementary_groups.is_empty()
+                    {
                         return Some(Ok(0));
                     }
                 }

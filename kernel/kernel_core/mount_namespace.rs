@@ -134,6 +134,9 @@ pub struct MountNamespace {
     /// Parent namespace (None for root)
     parent: Option<Arc<MountNamespace>>,
 
+    /// Owning user namespace (Linux `mnt_namespace->user_ns`).
+    owner_user_ns: Arc<crate::user_namespace::UserNamespace>,
+
     /// Nesting level (0 = root)
     level: u8,
 
@@ -168,6 +171,7 @@ impl MountNamespace {
         Self {
             id: NamespaceId::new(0),
             parent: None,
+            owner_user_ns: crate::user_namespace::ROOT_USER_NAMESPACE.clone(),
             level: 0,
             root_path: RwLock::new(
                 AdmittedString::try_from_str(HeapClass::CoreProcess, "/")
@@ -178,16 +182,35 @@ impl MountNamespace {
         }
     }
 
-    /// Create a new child namespace.
+    /// Create a new child namespace inheriting its parent's owning user namespace.
     pub fn new_child(parent: Arc<MountNamespace>) -> Result<Arc<Self>, MountNsError> {
-        Self::new_child_with_context(
+        let owner = Arc::clone(&parent.owner_user_ns);
+        Self::new_child_with_owner(parent, owner)
+    }
+
+    /// Create a new child namespace owned by `owner_user_ns`.
+    pub fn new_child_with_owner(
+        parent: Arc<MountNamespace>,
+        owner_user_ns: Arc<crate::user_namespace::UserNamespace>,
+    ) -> Result<Arc<Self>, MountNsError> {
+        Self::new_child_with_owner_and_context(
             parent,
+            owner_user_ns,
             &NamespaceCreateContext::new(&MNT_NS_COUNT, &NEXT_MNT_NS_ID, MAX_MNT_NS_COUNT),
         )
     }
 
     fn new_child_with_context(
         parent: Arc<MountNamespace>,
+        context: &NamespaceCreateContext,
+    ) -> Result<Arc<Self>, MountNsError> {
+        let owner = Arc::clone(&parent.owner_user_ns);
+        Self::new_child_with_owner_and_context(parent, owner, context)
+    }
+
+    fn new_child_with_owner_and_context(
+        parent: Arc<MountNamespace>,
+        owner_user_ns: Arc<crate::user_namespace::UserNamespace>,
         context: &NamespaceCreateContext,
     ) -> Result<Arc<Self>, MountNsError> {
         if parent.level >= MAX_MNT_NS_LEVEL {
@@ -222,6 +245,7 @@ impl MountNamespace {
             .try_arc(Self {
                 id: NamespaceId::new(id),
                 parent: Some(Arc::clone(&parent)),
+                owner_user_ns,
                 level: parent.level.saturating_add(1),
                 root_path: RwLock::new(root_path),
                 _count_permit: Some(count_permit),
@@ -259,6 +283,21 @@ impl MountNamespace {
     #[inline]
     pub fn parent(&self) -> Option<Arc<MountNamespace>> {
         self.parent.as_ref().map(Arc::clone)
+    }
+
+    /// Get the owning user namespace (Linux `mnt_namespace->user_ns`).
+    #[inline]
+    pub fn owner_user_ns(&self) -> &Arc<crate::user_namespace::UserNamespace> {
+        &self.owner_user_ns
+    }
+
+    /// Return `true` iff this mount namespace belongs to a different user namespace
+    /// than its parent (so inherited mounts must be marked `MNT_LOCKED`).
+    #[inline]
+    pub fn crosses_user_ns_from_parent(&self) -> bool {
+        self.parent
+            .as_ref()
+            .is_some_and(|p| p.owner_user_ns.id() != self.owner_user_ns.id())
     }
 
     /// Get the nesting level (0 = root).
@@ -324,6 +363,14 @@ pub fn init() -> Arc<MountNamespace> {
 /// Create a new child namespace (for CLONE_NEWNS).
 pub fn clone_namespace(parent: Arc<MountNamespace>) -> Result<Arc<MountNamespace>, MountNsError> {
     MountNamespace::new_child(parent)
+}
+
+/// Create a new child namespace owned by `owner_user_ns` (for `CLONE_NEWNS` / `CLONE_NEWUSER`).
+pub fn clone_namespace_with_owner(
+    parent: Arc<MountNamespace>,
+    owner_user_ns: Arc<crate::user_namespace::UserNamespace>,
+) -> Result<Arc<MountNamespace>, MountNsError> {
+    MountNamespace::new_child_with_owner(parent, owner_user_ns)
 }
 
 /// Print namespace information for debugging.

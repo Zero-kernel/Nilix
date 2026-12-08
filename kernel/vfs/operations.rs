@@ -322,6 +322,85 @@ fn insert_exec_image_cache(key: ExecCacheKey, image: kernel_core::ExecImage) {
     drop(evicted);
 }
 
+/// Minimum regular-file ELF size (64 KiB) to use demand-paged file-backed
+/// `PT_LOAD` loading instead of eager full-file frame copy during `execve`.
+const DEMAND_ELF_MIN_BYTES: u64 = 64 * 1024;
+
+/// Try to open an eligible mounted regular-file ELF (`>= 64 KiB`) as a
+/// demand-paged file-backed `ExecImage`, reading only its leading 4 KiB header
+/// prefix up front. Returns `Ok(None)` for small files, non-ELF scripts,
+/// userspace-blocking filesystems (FUSE), or files with writable `MAP_SHARED`
+/// mappings so the caller falls back to `read_inode_into_exec_image_cached`.
+fn try_open_demand_exec_image(
+    inode: &Arc<dyn Inode>,
+    mount: &Arc<Mount>,
+    stat: &Stat,
+    setid: kernel_core::ExecSetid,
+    max: usize,
+) -> Result<Option<kernel_core::ExecImage>, SyscallError> {
+    if stat.size < DEMAND_ELF_MIN_BYTES
+        || stat.size > max as u64
+        || mount.fs.is_userspace_blocking()
+        || mount.fs.fs_type() == "overlay"
+        || setid.setuid.is_some()
+        || setid.setgid.is_some()
+        || lsm::ima_mode() != lsm::ImaMode::Disabled
+        || inode.has_writable_shared_mappings()
+    {
+        return Ok(None);
+    }
+    // Acquire Linux `deny_write_access` (`i_writecount < 0`) BEFORE reading
+    // the header prefix so no concurrent or subsequent writer/truncator or
+    // writable MAP_SHARED mapping can mutate unfaulted pages after execve.
+    // Fall back to eager snapshotting if a writable FD is already open (EBUSY)
+    // or the filesystem does not implement per-inode write-denial (EOPNOTSUPP).
+    let backing = match crate::traits::VfsMmapBacking::try_new_exec_backing(
+        Arc::clone(inode),
+        Arc::clone(mount),
+        stat.size,
+    ) {
+        Ok(b) => b,
+        Err(SyscallError::EBUSY | SyscallError::EOPNOTSUPP | SyscallError::ENOSYS) => {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    let live_stat = inode.stat().map_err(fs_error_to_syscall)?;
+    if live_stat.size != stat.size {
+        return Ok(None);
+    }
+    let want = (stat.size as usize).min(4096);
+    let mut buf = [0u8; 4096];
+    let mut read_total = 0usize;
+    while read_total < want {
+        let count = inode
+            .read_at(read_total as u64, &mut buf[read_total..want])
+            .map_err(fs_error_to_syscall)?;
+        if count > want - read_total {
+            return Err(SyscallError::EIO);
+        }
+        if count == 0 {
+            break;
+        }
+        read_total += count;
+    }
+    if read_total < 64 || &buf[..4] != b"\x7fELF" {
+        return Ok(None);
+    }
+    let mut prefix: Vec<u8> = Vec::new();
+    prefix
+        .try_reserve_exact(read_total)
+        .map_err(|_| SyscallError::ENOMEM)?;
+    // lint-fallible: PREALLOCATED(try_reserve_exact(read_total))
+    prefix.extend_from_slice(&buf[..read_total]);
+    Ok(Some(kernel_core::ExecImage::from_file_backing(
+        backing,
+        stat.size as usize,
+        prefix,
+        setid,
+    )?))
+}
+
 fn read_inode_into_exec_image_cached(
     inode: &Arc<dyn Inode>,
     stat: &Stat,
@@ -920,7 +999,13 @@ impl Vfs {
             .map(|parent| self.ensure_namespace_table(&parent))
             .transpose()?;
         let retirement = self.retirement()?;
-        let prepared = NamespaceMountTable::try_new(ns_id.0, parent.as_deref(), &retirement)?;
+        let lock_inherited = ns.crosses_user_ns_from_parent();
+        let prepared = NamespaceMountTable::try_new_with_lock(
+            ns_id.0,
+            parent.as_deref(),
+            lock_inherited,
+            &retirement,
+        )?;
         let mut registry = self.mount_tables.write();
         if let Some(table) = registry.get(&ns_id) {
             if is_root_ns {
@@ -1148,9 +1233,42 @@ impl Vfs {
         source: Option<Arc<crate::path::MountSource>>,
         retirement: &Arc<Retirement<Mount>>,
     ) -> Result<(), FsError> {
+        self.insert_mount_with_root_and_fs_state(
+            owner_table,
+            view,
+            covered,
+            fs,
+            None,
+            flags,
+            propagation,
+            shared_fs_state,
+            source,
+            retirement,
+        )
+        .map(|_| ())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_mount_with_root_and_fs_state(
+        &self,
+        owner_table: &Arc<NamespaceMountTable>,
+        view: &mut MountView,
+        covered: Option<&ResolvedPath>,
+        fs: Arc<dyn FileSystem>,
+        root_override: Option<Arc<dyn Inode>>,
+        flags: u64,
+        propagation: u32,
+        shared_fs_state: Option<Arc<crate::path::FsWriteState>>,
+        source: Option<Arc<crate::path::MountSource>>,
+        retirement: &Arc<Retirement<Mount>>,
+    ) -> Result<Arc<Mount>, FsError> {
         if view.mounts.len() >= crate::mount_namespace::MAX_MOUNTS_PER_NS {
             return Err(FsError::NoMem);
         }
+        let mount_root = match root_override {
+            Some(ref r) => r.clone(),
+            None => fs.root_inode(),
+        };
         if let Some(covered) = covered {
             if !view
                 .mounts
@@ -1159,11 +1277,15 @@ impl Vfs {
             {
                 return Err(FsError::NotFound);
             }
-            if !covered.inode.is_dir() {
+            if root_override.is_some() {
+                if mount_root.is_dir() != covered.inode.is_dir() {
+                    return Err(FsError::NotDir);
+                }
+            } else if !covered.inode.is_dir() {
                 return Err(FsError::NotDir);
             }
             if Some(covered.mount.id) == view.root
-                && covered.inode.ino() == covered.mount.fs.root_inode().ino()
+                && covered.inode.ino() == covered.mount.root_inode().ino()
             {
                 return Err(FsError::Busy);
             }
@@ -1175,10 +1297,15 @@ impl Vfs {
             }) {
                 return Err(FsError::Busy);
             }
-        } else if view.root.is_some() {
-            return Err(FsError::Exists);
+        } else {
+            if view.root.is_some() {
+                return Err(FsError::Exists);
+            }
+            if !mount_root.is_dir() {
+                return Err(FsError::NotDir);
+            }
         }
-        if !fs.root_inode().is_dir() {
+        if root_override.is_none() && !mount_root.is_dir() {
             return Err(FsError::NotDir);
         }
         let fs_state = match shared_fs_state {
@@ -1187,8 +1314,9 @@ impl Vfs {
                 crate::path::FsWriteState::try_new((flags & crate::path::MOUNT_FLAG_RDONLY) != 0)?
             }
         };
-        let mount = Mount::try_new_with_fs_state(
+        let mount = Mount::try_new_with_root_and_fs_state(
             fs,
+            mount_root,
             covered,
             flags,
             propagation,
@@ -1198,6 +1326,7 @@ impl Vfs {
         )?;
         mount.bind_owner_table(view.ns_id, owner_table);
         let id = mount.id;
+        let ret = mount.clone();
         view.mounts
             .try_insert(id, mount)
             .map_err(|_| FsError::NoMem)?;
@@ -1205,7 +1334,292 @@ impl Vfs {
             view.root = Some(id);
         }
         view.recompute_covered_bloom();
-        Ok(())
+        Ok(ret)
+    }
+
+    /// Check whether `candidate` inode resides strictly inside (or equals) the
+    /// directory `subdir_ino` within the same filesystem `fs` bounded by `mount_root_ino`.
+    /// Returns `Err(FsError::NotSupported)` if the filesystem is userspace-blocking
+    /// (unsafe to query under `topology::write()`) or parent links cannot be resolved.
+    fn is_inode_under_subdir(
+        fs: &Arc<dyn FileSystem>,
+        subdir_ino: u64,
+        mount_root_ino: u64,
+        candidate: &Arc<dyn Inode>,
+    ) -> Result<bool, FsError> {
+        if candidate.ino() == subdir_ino {
+            return Ok(true);
+        }
+        if fs.is_userspace_blocking() || !candidate.is_dir() {
+            return Err(FsError::NotSupported);
+        }
+        let mut cur = candidate.clone();
+        for _ in 0..256 {
+            if cur.ino() == mount_root_ino {
+                return Ok(false);
+            }
+            match fs.directory_parent(&cur) {
+                Ok(Some(dp)) => {
+                    if dp.inode.ino() == subdir_ino {
+                        return Ok(true);
+                    }
+                    if dp.inode.ino() == cur.ino() {
+                        return Ok(false);
+                    }
+                    cur = dp.inode;
+                }
+                Ok(None) => return Ok(false),
+                Err(_) => return Err(FsError::NotSupported),
+            }
+        }
+        Err(FsError::NotSupported)
+    }
+
+    /// True if `mount(2)` with `(flags, fstype)` is permitted for a caller with
+    /// `CAP_SYS_ADMIN` inside a non-root `UserNamespace` operating on a non-root
+    /// `MountNamespace` (Linux `FS_USERNS_MOUNT` + bind/move/propagation semantics).
+    fn mount_allowed_in_unpriv_userns(flags: u64, fstype: Option<&str>) -> bool {
+        const MS_REMOUNT: u64 = 32;
+        const MS_BIND: u64 = 4096;
+        const MS_MOVE: u64 = 8192;
+        const MS_UNBINDABLE: u64 = 1 << 17;
+        const MS_PRIVATE: u64 = 1 << 18;
+        const MS_SLAVE: u64 = 1 << 19;
+        const MS_SHARED: u64 = 1 << 20;
+        const MS_PROPAGATION_MASK: u64 = MS_UNBINDABLE | MS_PRIVATE | MS_SLAVE | MS_SHARED;
+
+        // Check MS_REMOUNT BEFORE MS_BIND: unprivileged user namespaces may only
+        // perform bind-remounts (and Mode 1 enforces locked flags so existing
+        // restrictions like MS_RDONLY/MS_NOSUID/MS_NODEV/MS_NOEXEC cannot be cleared).
+        if (flags & MS_REMOUNT) != 0 {
+            return (flags & MS_BIND) != 0 && (flags & (MS_MOVE | MS_PROPAGATION_MASK)) == 0;
+        }
+        if (flags & (MS_BIND | MS_MOVE | MS_PROPAGATION_MASK)) != 0 {
+            return true;
+        }
+        matches!(
+            fstype,
+            Some(
+                "tmpfs" | "ramfs" | "proc" | "sysfs" | "devpts" | "mqueue" | "cgroup2" | "overlay"
+            )
+        )
+    }
+
+    /// Propagate a newly attached mount from a `MOUNT_PROP_SHARED` parent mount
+    /// to every peer (`SHARED`) and slave (`SLAVE`) mount in the same peer group
+    /// across all active mount namespaces.
+    ///
+    /// Caller MUST hold `topology::write()` and MUST NOT hold any `table.view` lock.
+    #[allow(clippy::too_many_arguments)]
+    fn propagate_mount_to_peers(
+        &self,
+        origin_ns_id: u64,
+        origin_parent: &Arc<Mount>,
+        covered_inode: &Arc<dyn Inode>,
+        created: &Arc<Mount>,
+        retirement: &Arc<Retirement<Mount>>,
+        caller_is_root_userns: bool,
+    ) {
+        if origin_parent.propagation() != crate::path::MOUNT_PROP_SHARED {
+            return;
+        }
+        let parent_pg = origin_parent.peer_group();
+        if parent_pg == 0 {
+            return;
+        }
+
+        let mut tables: mm::AdmittedVec<Arc<NamespaceMountTable>> =
+            mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        {
+            let registry = self.mount_tables.read();
+            if tables.try_reserve(registry.len()).is_err() {
+                return;
+            }
+            for tbl in registry.values() {
+                if tables.try_push(Arc::clone(tbl)).is_err() {
+                    return;
+                }
+            }
+        }
+
+        let mut child_pg = created.peer_group();
+        for other_table in tables.iter() {
+            let mut other_view = other_table.view.write();
+            // Non-root user namespaces must NEVER propagate mounts into host
+            // ROOT_MNT_NAMESPACE or sibling container mount namespaces.
+            if !caller_is_root_userns && other_view.ns_id != origin_ns_id {
+                continue;
+            }
+            let mut matching_peers: mm::AdmittedVec<Arc<Mount>> =
+                mm::AdmittedVec::new(mm::HeapClass::Vfs);
+            for m in other_view.mounts.values() {
+                if m.peer_group() == parent_pg
+                    && matches!(
+                        m.propagation(),
+                        crate::path::MOUNT_PROP_SHARED | crate::path::MOUNT_PROP_SLAVE
+                    )
+                    && !(other_view.ns_id == origin_ns_id && m.id == origin_parent.id)
+                    && m.fs.fs_id() == origin_parent.fs.fs_id()
+                {
+                    if matching_peers.try_push(Arc::clone(m)).is_err() {
+                        break;
+                    }
+                }
+            }
+            for peer_mount in matching_peers.iter() {
+                let already_covered = other_view.mounts.values().any(|c| {
+                    c.parent_id == peer_mount.id
+                        && c.covered_fs_id == covered_inode.fs_id()
+                        && c.covered_ino == covered_inode.ino()
+                        && c.covered.is_some()
+                });
+                if already_covered {
+                    continue;
+                }
+                if child_pg == 0 {
+                    created.set_propagation(crate::path::MOUNT_PROP_SHARED);
+                    child_pg = created.peer_group();
+                }
+                let child_prop = if peer_mount.propagation() == crate::path::MOUNT_PROP_SHARED {
+                    crate::path::MOUNT_PROP_SHARED
+                } else {
+                    crate::path::MOUNT_PROP_SLAVE
+                };
+                let peer_covered = ResolvedPath {
+                    mount: Arc::clone(peer_mount),
+                    inode: Arc::clone(covered_inode),
+                    epoch: other_view.epoch,
+                };
+                if let Ok(prop_mount) = self.insert_mount_with_root_and_fs_state(
+                    other_table,
+                    &mut other_view,
+                    Some(&peer_covered),
+                    created.fs.clone(),
+                    Some(created.root_inode()),
+                    created.flags(),
+                    child_prop,
+                    Some(Arc::clone(&created.state.fs_state)),
+                    created.state.source.clone(),
+                    retirement,
+                ) {
+                    if child_pg != 0 {
+                        prop_mount
+                            .state
+                            .peer_group
+                            .store(child_pg, core::sync::atomic::Ordering::Release);
+                    }
+                    if created.is_locked() {
+                        prop_mount.mark_locked();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Propagate an unmount performed under a `MOUNT_PROP_SHARED` parent mount
+    /// to every matching child mount attached under `SHARED`/`SLAVE` peers in
+    /// the same peer group across all active mount namespaces.
+    ///
+    /// Caller MUST hold `topology::write()` and MUST NOT hold any `table.view` lock.
+    #[allow(clippy::too_many_arguments)]
+    fn propagate_umount_to_peers(
+        &self,
+        origin_ns_id: u64,
+        parent_pg: u64,
+        covered_fs_id: u64,
+        covered_ino: u64,
+        target_fs_id: u64,
+        target_root_ino: u64,
+        detach: bool,
+        detached: &mut mm::AdmittedVec<Arc<Mount>>,
+        caller_is_root_userns: bool,
+    ) {
+        if parent_pg == 0 {
+            return;
+        }
+        let mut tables: mm::AdmittedVec<Arc<NamespaceMountTable>> =
+            mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        {
+            let registry = self.mount_tables.read();
+            if tables.try_reserve(registry.len()).is_err() {
+                return;
+            }
+            for tbl in registry.values() {
+                if tables.try_push(Arc::clone(tbl)).is_err() {
+                    return;
+                }
+            }
+        }
+
+        for other_table in tables.iter() {
+            let mut other_view = other_table.view.write();
+            // Non-root user namespaces must NEVER propagate unmounts into host
+            // ROOT_MNT_NAMESPACE or sibling container mount namespaces.
+            if !caller_is_root_userns && other_view.ns_id != origin_ns_id {
+                continue;
+            }
+            let mut victim_ids: mm::AdmittedVec<u64> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+            for m in other_view.mounts.values() {
+                if Some(m.id) == other_view.root {
+                    continue;
+                }
+                if m.covered_fs_id != covered_fs_id
+                    || m.covered_ino != covered_ino
+                    || m.fs.fs_id() != target_fs_id
+                    || m.root_inode().ino() != target_root_ino
+                {
+                    continue;
+                }
+                let parent_matches = m.parent.as_ref().is_some_and(|p| {
+                    p.peer_group() == parent_pg
+                        && matches!(
+                            p.propagation(),
+                            crate::path::MOUNT_PROP_SHARED | crate::path::MOUNT_PROP_SLAVE
+                        )
+                });
+                if !parent_matches {
+                    continue;
+                }
+                if !detach {
+                    let has_children = other_view
+                        .mounts
+                        .values()
+                        .any(|c| c.parent_id == m.id && c.id != m.id);
+                    if has_children || Arc::strong_count(m) > 1 || Arc::strong_count(&m.state) > 1 {
+                        continue;
+                    }
+                }
+                if victim_ids.try_push(m.id).is_err() {
+                    break;
+                }
+            }
+            if victim_ids.is_empty() {
+                continue;
+            }
+            for &vid in victim_ids.iter() {
+                let ids = if detach {
+                    match Self::collect_mount_subtree_ids(&other_view.mounts, vid) {
+                        Ok(sub) => sub,
+                        Err(_) => continue,
+                    }
+                } else {
+                    let mut one: mm::AdmittedVec<u64> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+                    if one.try_push(vid).is_err() {
+                        continue;
+                    }
+                    one
+                };
+                for &mid in ids.iter() {
+                    if let Some(m) = other_view.mounts.remove(&mid) {
+                        if detach && mid == vid {
+                            m.mark_detached();
+                        }
+                        let _ = detached.try_push(m);
+                    }
+                }
+            }
+            other_view.recompute_covered_bloom();
+        }
     }
 
     pub fn mount(&self, name: &str, fs: Arc<dyn FileSystem>) -> Result<(), FsError> {
@@ -1280,7 +1694,7 @@ impl Vfs {
                     }
                 }
                 if Some(target.mount.id) == view.root
-                    || target.inode.ino() != target.mount.fs.root_inode().ino()
+                    || target.inode.ino() != target.mount.root_inode().ino()
                 {
                     return Err(FsError::Busy);
                 }
@@ -1436,16 +1850,26 @@ impl Vfs {
             Some(ctx) => ctx,
             None => OperationContext::current().map_err(crate::manager::fs_error_to_syscall)?,
         };
-        if !(context.user_namespace().is_root()
-            && (context.uid == 0 || context.has_cap_sys_admin || has_cap_admin))
-        {
+        let caller_owns_mount_ns = context
+            .user_namespace()
+            .is_same_or_ancestor_of(context.mount_namespace().owner_user_ns());
+        let is_root_userns_priv = context.user_namespace().is_root()
+            && (context.uid == 0 || context.has_cap_sys_admin || has_cap_admin);
+        let is_unpriv_userns_allowed = !context.user_namespace().is_root()
+            && !context.is_root_mount_ns()
+            && caller_owns_mount_ns
+            && (context.has_cap_sys_admin || has_cap_admin)
+            && Self::mount_allowed_in_unpriv_userns(flags, fstype);
+        if !is_root_userns_priv && !is_unpriv_userns_allowed {
             return Err(SyscallError::EPERM);
         }
 
         let (covered, covered_blocking) = self
             .lookup_using_tracked(target, ResolveFlags::empty(), FinalLink::Follow, &context)
             .map_err(crate::manager::fs_error_to_syscall)?;
-        if !covered.inode.is_dir() {
+        let allow_non_dir_target =
+            (flags & (MS_BIND | MS_REMOUNT | MS_MOVE | MS_PROPAGATION_MASK)) != 0;
+        if !allow_non_dir_target && !covered.inode.is_dir() {
             return Err(SyscallError::ENOTDIR);
         }
 
@@ -1529,7 +1953,7 @@ impl Vfs {
             {
                 return Err(SyscallError::EINVAL);
             }
-            if current.inode.ino() != current.mount.fs.root_inode().ino() {
+            if current.inode.ino() != current.mount.root_inode().ino() {
                 return Err(SyscallError::EINVAL);
             }
             if (remount_flags & MS_RDONLY) == 0 && current.mount.fs.is_inherently_readonly() {
@@ -1542,6 +1966,21 @@ impl Vfs {
             if (remount_flags & MS_ATIME_MASK) == 0 {
                 remount_flags |= current.mount.flags() & MS_ATIME_MASK;
             }
+            // Linux user-namespace locked mount flags: a non-root userns may
+            // add restrictions on a bind remount, never strip existing flags.
+            if !context.user_namespace().is_root() {
+                const LOCKED_MASK: u64 = MS_RDONLY
+                    | MS_NOSUID
+                    | MS_NODEV
+                    | MS_NOEXEC
+                    | MS_NOSYMFOLLOW
+                    | MS_NOATIME
+                    | MS_NODIRATIME;
+                let existing_locked = current.mount.flags() & LOCKED_MASK;
+                if (existing_locked & !remount_flags) != 0 {
+                    return Err(SyscallError::EPERM);
+                }
+            }
             current
                 .mount
                 .try_set_flags(remount_flags, is_bind_remount)
@@ -1550,14 +1989,11 @@ impl Vfs {
             return Ok(());
         }
 
-        // Mode 2: MS_BIND (mount-root bind mount; refuses MS_UNBINDABLE sources).
+        // Mode 2: MS_BIND (mount-root, subdirectory, single-file, and MS_BIND | MS_REC
+        // recursive bind mounts; refuses MS_UNBINDABLE sources).
         // Linux `mount(2)` ignores the `data` option string on initial `MS_BIND`.
         if (flags & MS_BIND) != 0 {
-            if (flags & MS_REC) != 0 {
-                // Recursive bind-mount subtree cloning is not yet implemented;
-                // fail closed instead of silently publishing only the root mount.
-                return Err(SyscallError::EOPNOTSUPP);
-            }
+            let recursive = (flags & MS_REC) != 0;
             let src_path = match source {
                 Some(s) if !s.is_empty() => s,
                 _ => return Err(SyscallError::ENOENT),
@@ -1565,7 +2001,7 @@ impl Vfs {
             let (src_resolved, src_blocking) = self
                 .lookup_using_tracked(src_path, ResolveFlags::empty(), FinalLink::Follow, &context)
                 .map_err(crate::manager::fs_error_to_syscall)?;
-            if !src_resolved.inode.is_dir() {
+            if src_resolved.inode.is_dir() != covered.inode.is_dir() {
                 return Err(SyscallError::ENOTDIR);
             }
             let topology = topology::write();
@@ -1622,8 +2058,8 @@ impl Vfs {
             {
                 return Err(SyscallError::EINVAL);
             }
-            if current_src.inode.ino() != current_src.mount.fs.root_inode().ino() {
-                return Err(SyscallError::EOPNOTSUPP);
+            if current_src.inode.is_dir() != current_dst.inode.is_dir() {
+                return Err(SyscallError::ENOTDIR);
             }
             if current_src.mount.is_unbindable() {
                 return Err(SyscallError::EINVAL);
@@ -1632,23 +2068,188 @@ impl Vfs {
             // the initial `MS_BIND`, inheriting the source mount's flags verbatim;
             // per-mount flags are updated separately via `MS_REMOUNT | MS_BIND`.
             let bind_flags = current_src.mount.flags();
-            return self
-                .insert_mount_with_optional_fs_state(
+            let src_is_mount_root = current_src.inode.ino() == current_src.mount.root_inode().ino();
+            // Linux `MNT_LOCKED` protection: a less-privileged user namespace must
+            // not perform a non-recursive `MS_BIND` that would separate a locked
+            // child mount from its parent and expose masked files underneath.
+            if !is_root_userns_priv && !recursive {
+                let src_root_ino = current_src.mount.root_inode().ino();
+                for m in view.mounts.values() {
+                    if m.parent_id == current_src.mount.id && m.is_locked() {
+                        if src_is_mount_root {
+                            return Err(SyscallError::EINVAL);
+                        }
+                        let Some(cov_inode) = m.covered.as_ref() else {
+                            return Err(SyscallError::EINVAL);
+                        };
+                        match Self::is_inode_under_subdir(
+                            &current_src.mount.fs,
+                            current_src.inode.ino(),
+                            src_root_ino,
+                            cov_inode,
+                        ) {
+                            Ok(false) => {}
+                            Ok(true) | Err(_) => return Err(SyscallError::EINVAL),
+                        }
+                    }
+                }
+            }
+            let src_prop = current_src.mount.propagation();
+            let src_pg = current_src.mount.peer_group();
+            let bind_prop = if src_prop == crate::path::MOUNT_PROP_SHARED && src_pg != 0 {
+                crate::path::MOUNT_PROP_SHARED
+            } else {
+                crate::path::MOUNT_PROP_PRIVATE
+            };
+            let root_bind = self
+                .insert_mount_with_root_and_fs_state(
                     &table,
                     &mut view,
                     Some(&current_dst),
                     current_src.mount.fs.clone(),
+                    Some(current_src.inode.clone()),
                     bind_flags,
-                    crate::path::MOUNT_PROP_PRIVATE,
+                    bind_prop,
                     Some(Arc::clone(&current_src.mount.state.fs_state)),
                     current_src.mount.state.source.clone(),
                     &retirement,
                 )
-                .map_err(crate::manager::fs_error_to_syscall);
+                .map_err(crate::manager::fs_error_to_syscall)?;
+            if bind_prop == crate::path::MOUNT_PROP_SHARED && src_pg != 0 {
+                root_bind
+                    .state
+                    .peer_group
+                    .store(src_pg, core::sync::atomic::Ordering::Release);
+            }
+            let bind_parent = current_dst.mount.clone();
+            let bind_cov_inode = current_dst.inode.clone();
+            let bind_origin_ns_id = view.ns_id;
+            let root_bind_for_prop = root_bind.clone();
+
+            // Recursive `MS_BIND | MS_REC`: clone non-unbindable descendant mounts
+            // under the bound source (mount root or subdirectory) onto the new subtree,
+            // preserving `MNT_LOCKED` on cloned locked descendants and failing closed
+            // if subdirectory descendant containment cannot be verified safely.
+            if recursive {
+                let mut inserted_ids: mm::AdmittedVec<u64> =
+                    mm::AdmittedVec::new(mm::HeapClass::Vfs);
+                if inserted_ids.try_push(root_bind.id).is_err() {
+                    let _ = view.mounts.remove(&root_bind.id);
+                    view.recompute_covered_bloom();
+                    return Err(SyscallError::ENOMEM);
+                }
+                let mut queue: mm::AdmittedVec<(u64, Arc<Mount>, bool)> =
+                    mm::AdmittedVec::new(mm::HeapClass::Vfs);
+                if queue
+                    .try_push((current_src.mount.id, root_bind, !src_is_mount_root))
+                    .is_err()
+                {
+                    let _ = view.mounts.remove(&inserted_ids[0]);
+                    view.recompute_covered_bloom();
+                    return Err(SyscallError::ENOMEM);
+                }
+                let src_subdir_ino = current_src.inode.ino();
+                let src_mount_root_ino = current_src.mount.root_inode().ino();
+                let mut q_idx = 0usize;
+                let mut clone_err: Option<FsError> = None;
+                'bfs: while q_idx < queue.len() {
+                    let (src_parent_id, dst_parent_mount, filter_subdir) = queue[q_idx].clone();
+                    q_idx += 1;
+                    let mut children: mm::AdmittedVec<Arc<Mount>> =
+                        mm::AdmittedVec::new(mm::HeapClass::Vfs);
+                    for m in view.mounts.values() {
+                        if m.parent_id == src_parent_id
+                            && m.covered.is_some()
+                            && !m.is_unbindable()
+                            && !inserted_ids.as_slice().contains(&m.id)
+                        {
+                            if filter_subdir {
+                                let Some(cov_inode) = m.covered.as_ref() else {
+                                    continue;
+                                };
+                                match Self::is_inode_under_subdir(
+                                    &current_src.mount.fs,
+                                    src_subdir_ino,
+                                    src_mount_root_ino,
+                                    cov_inode,
+                                ) {
+                                    Ok(false) => continue,
+                                    Ok(true) => {}
+                                    Err(e) => {
+                                        clone_err = Some(e);
+                                        break 'bfs;
+                                    }
+                                }
+                            }
+                            if children.try_push(m.clone()).is_err() {
+                                clone_err = Some(FsError::NoMem);
+                                break 'bfs;
+                            }
+                        }
+                    }
+                    for child in children.iter() {
+                        let Some(cov_inode) = child.covered.as_ref() else {
+                            continue;
+                        };
+                        let dst_cov = ResolvedPath {
+                            mount: dst_parent_mount.clone(),
+                            inode: cov_inode.clone(),
+                            epoch: view.epoch,
+                        };
+                        match self.insert_mount_with_root_and_fs_state(
+                            &table,
+                            &mut view,
+                            Some(&dst_cov),
+                            child.fs.clone(),
+                            Some(child.root_inode()),
+                            child.flags(),
+                            crate::path::MOUNT_PROP_PRIVATE,
+                            Some(Arc::clone(&child.state.fs_state)),
+                            child.state.source.clone(),
+                            &retirement,
+                        ) {
+                            Ok(cloned_child) => {
+                                if child.is_locked() {
+                                    cloned_child.mark_locked();
+                                }
+                                let cid = cloned_child.id;
+                                if inserted_ids.try_push(cid).is_err()
+                                    || queue.try_push((child.id, cloned_child, false)).is_err()
+                                {
+                                    let _ = view.mounts.remove(&cid);
+                                    clone_err = Some(FsError::NoMem);
+                                    break 'bfs;
+                                }
+                            }
+                            Err(e) => {
+                                clone_err = Some(e);
+                                break 'bfs;
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = clone_err {
+                    for &mid in inserted_ids.as_slice().iter().rev() {
+                        let _ = view.mounts.remove(&mid);
+                    }
+                    view.recompute_covered_bloom();
+                    return Err(crate::manager::fs_error_to_syscall(err));
+                }
+            }
+            drop(view);
+            self.propagate_mount_to_peers(
+                bind_origin_ns_id,
+                &bind_parent,
+                &bind_cov_inode,
+                &root_bind_for_prop,
+                &retirement,
+                context.user_namespace().is_root(),
+            );
+            return Ok(());
         }
 
-        // Mode 3: Propagation-only change (persists MS_PRIVATE / MS_UNBINDABLE with
-        // optional MS_REC; returns EOPNOTSUPP for unmodeled MS_SHARED / MS_SLAVE).
+        // Mode 3: Propagation-only change (persists MS_PRIVATE / MS_UNBINDABLE /
+        // MS_SLAVE / MS_SHARED with optional MS_REC).
         if prop_bits != 0 && (flags & MS_MOVE) == 0 {
             // Linux `do_change_type` rejects any flag outside the selected
             // propagation mode, `MS_REC`, and `MS_SILENT`, and ignores `data`.
@@ -1658,7 +2259,8 @@ impl Vfs {
             let new_prop = match prop_bits {
                 MS_PRIVATE => crate::path::MOUNT_PROP_PRIVATE,
                 MS_UNBINDABLE => crate::path::MOUNT_PROP_UNBINDABLE,
-                MS_SHARED | MS_SLAVE => return Err(SyscallError::EOPNOTSUPP),
+                MS_SLAVE => crate::path::MOUNT_PROP_SLAVE,
+                MS_SHARED => crate::path::MOUNT_PROP_SHARED,
                 _ => return Err(SyscallError::EINVAL),
             };
             let _topology = topology::write();
@@ -1692,7 +2294,7 @@ impl Vfs {
             {
                 return Err(SyscallError::EINVAL);
             }
-            if current.inode.ino() != current.mount.fs.root_inode().ino() {
+            if current.inode.ino() != current.mount.root_inode().ino() {
                 return Err(SyscallError::EINVAL);
             }
             if (flags & MS_REC) != 0 {
@@ -1781,8 +2383,11 @@ impl Vfs {
                     return Err(SyscallError::EINVAL);
                 }
                 if Some(current_src.mount.id) == view.root
-                    || current_src.inode.ino() != current_src.mount.fs.root_inode().ino()
+                    || current_src.inode.ino() != current_src.mount.root_inode().ino()
                 {
+                    return Err(SyscallError::EINVAL);
+                }
+                if !is_root_userns_priv && current_src.mount.is_locked() {
                     return Err(SyscallError::EINVAL);
                 }
                 // Reject moving a mount onto itself or inside its own subtree.
@@ -1805,7 +2410,7 @@ impl Vfs {
                 // already covered by another mount (stacking onto the top mount
                 // root of a non-root mount point is allowed).
                 if (Some(current_dst.mount.id) == view.root
-                    && current_dst.inode.ino() == current_dst.mount.fs.root_inode().ino())
+                    && current_dst.inode.ino() == current_dst.mount.root_inode().ino())
                     || view.mounts.values().any(|m| {
                         m.parent_id == current_dst.mount.id
                             && m.covered_fs_id == current_dst.inode.fs_id()
@@ -1814,9 +2419,10 @@ impl Vfs {
                 {
                     return Err(SyscallError::EBUSY);
                 }
-                let replacement = Mount::try_represent_with_state(
+                let replacement = Mount::try_represent_with_root_and_state(
                     current_src.mount.id,
                     current_src.mount.fs.clone(),
+                    current_src.mount.root.clone(),
                     Some(&current_dst),
                     Arc::clone(&current_src.mount.state),
                     &retirement,
@@ -1846,6 +2452,10 @@ impl Vfs {
             _ => return Err(SyscallError::EINVAL),
         };
         let mut mount_flags = flags & MS_PERSISTENT_MASK;
+        if !context.user_namespace().is_root() {
+            // Linux SB_I_NODEV | SB_I_NOSUID equivalent for unprivileged userns mounts.
+            mount_flags |= MS_NODEV | MS_NOSUID;
+        }
         let mut shared_fs_state: Option<Arc<crate::path::FsWriteState>> = None;
         let fs: Arc<dyn FileSystem> = match fs_name {
             "tmpfs" | "ramfs" => {
@@ -1866,9 +2476,25 @@ impl Vfs {
                             }
                             root_mode = parsed;
                         } else if let Some(val) = tok.strip_prefix("uid=") {
-                            root_uid = val.parse::<u32>().map_err(|_| SyscallError::EINVAL)?;
+                            let parsed = val.parse::<u32>().map_err(|_| SyscallError::EINVAL)?;
+                            root_uid = if context.user_namespace().is_root() {
+                                parsed
+                            } else {
+                                context
+                                    .user_namespace()
+                                    .map_uid_from_ns(parsed)
+                                    .ok_or(SyscallError::EINVAL)?
+                            };
                         } else if let Some(val) = tok.strip_prefix("gid=") {
-                            root_gid = val.parse::<u32>().map_err(|_| SyscallError::EINVAL)?;
+                            let parsed = val.parse::<u32>().map_err(|_| SyscallError::EINVAL)?;
+                            root_gid = if context.user_namespace().is_root() {
+                                parsed
+                            } else {
+                                context
+                                    .user_namespace()
+                                    .map_gid_from_ns(parsed)
+                                    .ok_or(SyscallError::EINVAL)?
+                            };
                         } else if fs_name == "tmpfs" && tok.starts_with("size=") {
                             let val = &tok["size=".len()..];
                             if val.is_empty() || val.starts_with('+') {
@@ -1950,6 +2576,23 @@ impl Vfs {
                             mount_flags |= MS_NODEV;
                         } else if tok == "noexec" {
                             mount_flags |= MS_NOEXEC;
+                        } else if tok == "nosymfollow" {
+                            mount_flags |= MS_NOSYMFOLLOW;
+                        } else if matches!(
+                            tok,
+                            "strictatime"
+                                | "relatime"
+                                | "noatime"
+                                | "nodiratime"
+                                | "diratime"
+                                | "lazytime"
+                                | "huge=never"
+                                | "huge=always"
+                                | "huge=within_size"
+                                | "huge=advise"
+                        ) || tok.starts_with("mpol=")
+                        {
+                            // Accepted standard Linux tmpfs/VFS mount options.
                         } else {
                             return Err(SyscallError::EINVAL);
                         }
@@ -1968,6 +2611,28 @@ impl Vfs {
                     crate::ramfs::RamFs::try_new_with_root_attrs(root_mode, root_uid, root_gid)
                         .map_err(crate::manager::fs_error_to_syscall)?
                 }
+            }
+            "mqueue" => {
+                if let Some(opts) = non_empty_data {
+                    for tok in opts.split(',').filter(|t| !t.is_empty()) {
+                        match tok {
+                            "ro" => mount_flags |= MS_RDONLY,
+                            "rw" => {
+                                if (flags & MS_RDONLY) != 0 {
+                                    return Err(SyscallError::EINVAL);
+                                }
+                                mount_flags &= !MS_RDONLY;
+                            }
+                            "nosuid" => mount_flags |= MS_NOSUID,
+                            "nodev" => mount_flags |= MS_NODEV,
+                            "noexec" => mount_flags |= MS_NOEXEC,
+                            "strictatime" | "relatime" | "noatime" | "nodiratime" => {}
+                            _ => return Err(SyscallError::EINVAL),
+                        }
+                    }
+                }
+                crate::ramfs::RamFs::try_new_mqueue()
+                    .map_err(crate::manager::fs_error_to_syscall)?
             }
             "hugetlbfs" => {
                 let page_size = crate::hugetlbfs::parse_hugetlbfs_pagesize(non_empty_data)
@@ -1995,6 +2660,7 @@ impl Vfs {
                             "nosuid" => mount_flags |= MS_NOSUID,
                             "nodev" => mount_flags |= MS_NODEV,
                             "noexec" => mount_flags |= MS_NOEXEC,
+                            "strictatime" | "relatime" | "noatime" | "nodiratime" => {}
                             _ => return Err(SyscallError::EINVAL),
                         }
                     }
@@ -2007,8 +2673,25 @@ impl Vfs {
                     .map_err(crate::manager::fs_error_to_syscall)?
             }
             "proc" => {
-                if non_empty_data.is_some() {
-                    return Err(SyscallError::EINVAL);
+                if let Some(opts) = non_empty_data {
+                    for tok in opts.split(',').filter(|t| !t.is_empty()) {
+                        match tok {
+                            "ro" => mount_flags |= MS_RDONLY,
+                            "rw" => {
+                                if (flags & MS_RDONLY) != 0 {
+                                    return Err(SyscallError::EINVAL);
+                                }
+                                mount_flags &= !MS_RDONLY;
+                            }
+                            "nosuid" => mount_flags |= MS_NOSUID,
+                            "nodev" => mount_flags |= MS_NODEV,
+                            "noexec" => mount_flags |= MS_NOEXEC,
+                            "strictatime" | "relatime" | "noatime" | "nodiratime"
+                            | "subset=pid" => {}
+                            _ if tok.starts_with("hidepid=") || tok.starts_with("gid=") => {}
+                            _ => return Err(SyscallError::EINVAL),
+                        }
+                    }
                 }
                 let mount_pid_ns = context
                     .with_process(|process| {
@@ -2029,8 +2712,27 @@ impl Vfs {
                     .map_err(crate::manager::fs_error_to_syscall)?
             }
             "devtmpfs" | "devfs" => {
-                if non_empty_data.is_some() {
-                    return Err(SyscallError::EINVAL);
+                if let Some(opts) = non_empty_data {
+                    for tok in opts.split(',').filter(|t| !t.is_empty()) {
+                        match tok {
+                            "ro" => mount_flags |= MS_RDONLY,
+                            "rw" => {
+                                if (flags & MS_RDONLY) != 0 {
+                                    return Err(SyscallError::EINVAL);
+                                }
+                                mount_flags &= !MS_RDONLY;
+                            }
+                            "nosuid" => mount_flags |= MS_NOSUID,
+                            "nodev" => mount_flags |= MS_NODEV,
+                            "noexec" => mount_flags |= MS_NOEXEC,
+                            "nosymfollow" => mount_flags |= MS_NOSYMFOLLOW,
+                            "strictatime" | "relatime" | "noatime" | "nodiratime" => {}
+                            _ if tok.starts_with("mode=")
+                                || tok.starts_with("size=")
+                                || tok.starts_with("nr_inodes=") => {}
+                            _ => return Err(SyscallError::EINVAL),
+                        }
+                    }
                 }
                 shared_fs_state = self.devfs_write_state.read().clone();
                 let guard = self.devfs.read();
@@ -2039,15 +2741,25 @@ impl Vfs {
             "devpts" => {
                 if let Some(opts) = non_empty_data {
                     for tok in opts.split(',').filter(|t| !t.is_empty()) {
-                        let valid = matches!(
-                            tok,
-                            "newinstance" | "rw" | "ro" | "nosuid" | "noexec" | "nodev"
-                        ) || tok.starts_with("mode=")
-                            || tok.starts_with("ptmxmode=")
-                            || tok.starts_with("gid=")
-                            || tok.starts_with("uid=");
-                        if !valid {
-                            return Err(SyscallError::EINVAL);
+                        match tok {
+                            "ro" => mount_flags |= MS_RDONLY,
+                            "rw" => {
+                                if (flags & MS_RDONLY) != 0 {
+                                    return Err(SyscallError::EINVAL);
+                                }
+                                mount_flags &= !MS_RDONLY;
+                            }
+                            "nosuid" => mount_flags |= MS_NOSUID,
+                            "nodev" => mount_flags |= MS_NODEV,
+                            "noexec" => mount_flags |= MS_NOEXEC,
+                            "nosymfollow" => mount_flags |= MS_NOSYMFOLLOW,
+                            "newinstance" | "strictatime" | "relatime" | "noatime"
+                            | "nodiratime" => {}
+                            _ if tok.starts_with("mode=")
+                                || tok.starts_with("ptmxmode=")
+                                || tok.starts_with("gid=")
+                                || tok.starts_with("uid=") => {}
+                            _ => return Err(SyscallError::EINVAL),
                         }
                     }
                 }
@@ -2059,8 +2771,30 @@ impl Vfs {
                 }
             }
             "cgroup2" => {
-                if non_empty_data.is_some() {
-                    return Err(SyscallError::EINVAL);
+                if let Some(opts) = non_empty_data {
+                    for tok in opts.split(',').filter(|t| !t.is_empty()) {
+                        match tok {
+                            "ro" => mount_flags |= MS_RDONLY,
+                            "rw" => {
+                                if (flags & MS_RDONLY) != 0 {
+                                    return Err(SyscallError::EINVAL);
+                                }
+                                mount_flags &= !MS_RDONLY;
+                            }
+                            "nosuid" => mount_flags |= MS_NOSUID,
+                            "nodev" => mount_flags |= MS_NODEV,
+                            "noexec" => mount_flags |= MS_NOEXEC,
+                            "strictatime"
+                            | "relatime"
+                            | "noatime"
+                            | "nodiratime"
+                            | "nsdelegate"
+                            | "memory_recursiveprot"
+                            | "memory_localevents"
+                            | "favordynmods" => {}
+                            _ => return Err(SyscallError::EINVAL),
+                        }
+                    }
                 }
                 crate::cgroupfs::CgroupFs::try_new().map_err(crate::manager::fs_error_to_syscall)?
             }
@@ -2104,6 +2838,33 @@ impl Vfs {
                             return Err(SyscallError::EINVAL);
                         }
                         mount_flags &= !MS_RDONLY;
+                    } else if tok == "nosuid" {
+                        mount_flags |= MS_NOSUID;
+                    } else if tok == "nodev" {
+                        mount_flags |= MS_NODEV;
+                    } else if tok == "noexec" {
+                        mount_flags |= MS_NOEXEC;
+                    } else if matches!(
+                        tok,
+                        "strictatime"
+                            | "relatime"
+                            | "noatime"
+                            | "nodiratime"
+                            | "index=off"
+                            | "index=on"
+                            | "metacopy=off"
+                            | "metacopy=on"
+                            | "redirect_dir=off"
+                            | "redirect_dir=on"
+                            | "redirect_dir=nofollow"
+                            | "userxattr"
+                            | "volatile"
+                            | "nfs_export=off"
+                            | "xino=auto"
+                            | "xino=off"
+                            | "xino=on"
+                    ) {
+                        // Accepted standard Linux overlayfs container mount options.
                     } else {
                         return Err(SyscallError::EINVAL);
                     }
@@ -2357,19 +3118,33 @@ impl Vfs {
                     }
                     cur
                 };
-                return self
-                    .insert_mount_with_optional_fs_state(
+                let ovl_origin_ns_id = view.ns_id;
+                let ovl_parent = current.mount.clone();
+                let ovl_cov_inode = current.inode.clone();
+                let created_ovl = self
+                    .insert_mount_with_root_and_fs_state(
                         &table,
                         &mut view,
                         Some(&current),
                         overlay_fs,
+                        None,
                         mount_flags,
                         crate::path::MOUNT_PROP_PRIVATE,
                         shared_fs_state,
                         mount_source,
                         &retirement,
                     )
-                    .map_err(crate::manager::fs_error_to_syscall);
+                    .map_err(crate::manager::fs_error_to_syscall)?;
+                drop(view);
+                self.propagate_mount_to_peers(
+                    ovl_origin_ns_id,
+                    &ovl_parent,
+                    &ovl_cov_inode,
+                    &created_ovl,
+                    &retirement,
+                    context.user_namespace().is_root(),
+                );
+                return Ok(());
             }
             "ext2" | "ext4" => {
                 if let Some(opts) = non_empty_data {
@@ -2573,18 +3348,33 @@ impl Vfs {
             }
             cur
         };
-        self.insert_mount_with_optional_fs_state(
-            &table,
-            &mut view,
-            Some(&current),
-            fs,
-            mount_flags,
-            crate::path::MOUNT_PROP_PRIVATE,
-            shared_fs_state,
-            mount_source,
+        let origin_ns_id = view.ns_id;
+        let origin_parent = current.mount.clone();
+        let cov_inode = current.inode.clone();
+        let created_mount = self
+            .insert_mount_with_root_and_fs_state(
+                &table,
+                &mut view,
+                Some(&current),
+                fs,
+                None,
+                mount_flags,
+                crate::path::MOUNT_PROP_PRIVATE,
+                shared_fs_state,
+                mount_source,
+                &retirement,
+            )
+            .map_err(crate::manager::fs_error_to_syscall)?;
+        drop(view);
+        self.propagate_mount_to_peers(
+            origin_ns_id,
+            &origin_parent,
+            &cov_inode,
+            &created_mount,
             &retirement,
-        )
-        .map_err(crate::manager::fs_error_to_syscall)
+            context.user_namespace().is_root(),
+        );
+        Ok(())
     }
 
     /// Linux `umount2(2)` implementation supporting `MNT_FORCE`, `MNT_DETACH`,
@@ -2631,9 +3421,19 @@ impl Vfs {
             Some(ctx) => ctx,
             None => OperationContext::current().map_err(crate::manager::fs_error_to_syscall)?,
         };
-        if !(context.user_namespace().is_root()
-            && (context.uid == 0 || context.has_cap_sys_admin || has_cap_admin))
-        {
+        let caller_owns_mount_ns = context
+            .user_namespace()
+            .is_same_or_ancestor_of(context.mount_namespace().owner_user_ns());
+        let is_root_userns_priv = context.user_namespace().is_root()
+            && (context.uid == 0 || context.has_cap_sys_admin || has_cap_admin);
+        let is_unpriv_userns_priv = !context.user_namespace().is_root()
+            && !context.is_root_mount_ns()
+            && caller_owns_mount_ns
+            && (context.has_cap_sys_admin || has_cap_admin);
+        if !is_root_userns_priv && !is_unpriv_userns_priv {
+            return Err(SyscallError::EPERM);
+        }
+        if !is_root_userns_priv && (flags & MNT_FORCE) != 0 {
             return Err(SyscallError::EPERM);
         }
 
@@ -2684,7 +3484,10 @@ impl Vfs {
                     return Err(SyscallError::EAGAIN);
                 }
             }
-            if target.inode.ino() != target.mount.fs.root_inode().ino() {
+            if target.inode.ino() != target.mount.root_inode().ino() {
+                return Err(SyscallError::EINVAL);
+            }
+            if !is_root_userns_priv && target.mount.is_locked() {
                 return Err(SyscallError::EINVAL);
             }
             let target_mount_id = target.mount.id;
@@ -2703,6 +3506,8 @@ impl Vfs {
             // under `topology::write()`, with per-CPU `OPEN_PATH_CACHE` already
             // cleared by `topology::write()`).
             let caller_mount_ns = Arc::clone(context.mount_namespace());
+            let caller_is_root_userns = context.user_namespace().is_root();
+            let origin_ns_id = view.ns_id;
             drop(target);
             drop(context);
 
@@ -2793,6 +3598,20 @@ impl Vfs {
             detached
                 .try_reserve(to_remove.len())
                 .map_err(|_| SyscallError::ENOMEM)?;
+            let umount_prop_info = view.mounts.get(&target_mount_id).and_then(|tm| {
+                let p = tm.parent.as_ref()?;
+                if p.propagation() == crate::path::MOUNT_PROP_SHARED && p.peer_group() != 0 {
+                    Some((
+                        p.peer_group(),
+                        tm.covered_fs_id,
+                        tm.covered_ino,
+                        tm.fs.fs_id(),
+                        tm.root_inode().ino(),
+                    ))
+                } else {
+                    None
+                }
+            });
             for &mid in to_remove.iter() {
                 if let Some(m) = view.mounts.remove(&mid) {
                     if (flags & MNT_DETACH) != 0 && mid == target_mount_id {
@@ -2805,6 +3624,20 @@ impl Vfs {
                 }
             }
             view.recompute_covered_bloom();
+            drop(view);
+            if let Some((parent_pg, cov_fs, cov_ino, tgt_fs, tgt_root)) = umount_prop_info {
+                self.propagate_umount_to_peers(
+                    origin_ns_id,
+                    parent_pg,
+                    cov_fs,
+                    cov_ino,
+                    tgt_fs,
+                    tgt_root,
+                    (flags & MNT_DETACH) != 0,
+                    &mut detached,
+                    caller_is_root_userns,
+                );
+            }
             detached
         };
         if (flags & MNT_DETACH) != 0 {
@@ -4021,6 +4854,7 @@ impl Vfs {
                 return Err(FsError::PermDenied);
             }
         }
+        let _inode_write_guard = crate::traits::InodeWriteGuard::try_acquire(&resolved.inode)?;
         resolved.inode.truncate(length)?;
         invalidate_exec_image_cache_ino(stat.ino);
         Ok(Some(()))
@@ -6575,7 +7409,10 @@ impl Vfs {
             setuid: (!nosuid && mode_raw & 0o4000 != 0).then_some(stat.uid),
             setgid: (!nosuid && mode_raw & 0o2000 != 0).then_some(stat.gid),
         };
-        let image = read_inode_into_exec_image_cached(&path.inode, &stat, setid, max)?;
+        let image = match try_open_demand_exec_image(&path.inode, &path.mount, &stat, setid, max)? {
+            Some(demand_img) => demand_img,
+            None => read_inode_into_exec_image_cached(&path.inode, &stat, setid, max)?,
+        };
         Ok(kernel_core::syscall::ExecReadResult {
             image,
             canonical_path,
@@ -6764,7 +7601,13 @@ impl Vfs {
             setuid: (!nosuid && mode_raw & 0o4000 != 0).then_some(stat.uid),
             setgid: (!nosuid && mode_raw & 0o2000 != 0).then_some(stat.gid),
         };
-        let image = read_inode_into_exec_image_cached(&target_inode, &stat, setid, max)?;
+        let image = match target_mount.as_ref() {
+            Some(m) => match try_open_demand_exec_image(&target_inode, m, &stat, setid, max)? {
+                Some(demand_img) => demand_img,
+                None => read_inode_into_exec_image_cached(&target_inode, &stat, setid, max)?,
+            },
+            None => read_inode_into_exec_image_cached(&target_inode, &stat, setid, max)?,
+        };
         Ok(kernel_core::syscall::ExecReadResult {
             image,
             canonical_path,
@@ -8225,6 +9068,26 @@ impl Vfs {
         input: &str,
         mode: FileMode,
     ) -> Result<Arc<dyn Inode>, FsError> {
+        self.create_at_with_rdev(dirfd, input, mode, None)
+    }
+
+    pub fn mknod_at(
+        &self,
+        dirfd: i32,
+        input: &str,
+        mode: FileMode,
+        rdev: u64,
+    ) -> Result<Arc<dyn Inode>, FsError> {
+        self.create_at_with_rdev(dirfd, input, mode, Some(rdev))
+    }
+
+    fn create_at_with_rdev(
+        &self,
+        dirfd: i32,
+        input: &str,
+        mode: FileMode,
+        rdev: Option<u64>,
+    ) -> Result<Arc<dyn Inode>, FsError> {
         let context = OperationContext::current_for_path(input)?;
         let base_handle = Self::dirfd_base_handle(&context, dirfd, input, false)?;
         let mode = context.creation_mode(mode);
@@ -8286,10 +9149,18 @@ impl Vfs {
                 let parent_ino = parent.inode.ino();
                 let unlocked = topology::unlocked_for_userspace_fs();
                 let mutation = unlocked.context(&context);
-                let created = parent
-                    .mount
-                    .fs
-                    .create(&parent.inode, &name, mode, &mutation)?;
+                let created = match rdev {
+                    Some(dev) => {
+                        parent
+                            .mount
+                            .fs
+                            .mknod_device(&parent.inode, &name, mode, dev, &mutation)?
+                    }
+                    None => parent
+                        .mount
+                        .fs
+                        .create(&parent.inode, &name, mode, &mutation)?,
+                };
                 topology::notify_unlocked_mutation();
                 let child_ino = created.ino();
                 let obj = crate::traits::make_fanotify_object(&parent.mount, &created);
@@ -8353,10 +9224,19 @@ impl Vfs {
         let fs_id = current.inode.fs_id();
         let mount_id = current.mount.id;
         let parent_ino = current.inode.ino();
-        let created = current
-            .mount
-            .fs
-            .create(&current.inode, &current_name, mode, &mutation)?;
+        let created = match rdev {
+            Some(dev) => current.mount.fs.mknod_device(
+                &current.inode,
+                &current_name,
+                mode,
+                dev,
+                &mutation,
+            )?,
+            None => current
+                .mount
+                .fs
+                .create(&current.inode, &current_name, mode, &mutation)?,
+        };
         let child_ino = created.ino();
         let obj = crate::traits::make_fanotify_object(&current.mount, &created);
         drop(view);
@@ -9450,7 +10330,9 @@ impl Vfs {
         }
         let new_prop = match propagation {
             0 => None,
-            MS_PRIVATE | MS_SLAVE | MS_SHARED => Some(crate::path::MOUNT_PROP_PRIVATE),
+            MS_PRIVATE => Some(crate::path::MOUNT_PROP_PRIVATE),
+            MS_SLAVE => Some(crate::path::MOUNT_PROP_SLAVE),
+            MS_SHARED => Some(crate::path::MOUNT_PROP_SHARED),
             MS_UNBINDABLE => Some(crate::path::MOUNT_PROP_UNBINDABLE),
             _ => return Err(FsError::Invalid),
         };
@@ -10168,7 +11050,7 @@ impl Vfs {
             {
                 return Err(FsError::Invalid);
             }
-            if resolved.inode.ino() != resolved.mount.fs.root_inode().ino() {
+            if resolved.inode.ino() != resolved.mount.root_inode().ino() {
                 return Err(FsError::NotSupported);
             }
             if resolved.mount.is_unbindable() {
@@ -10332,7 +11214,7 @@ impl Vfs {
             return Err(SyscallError::ENOTDIR);
         }
         if Some(target.mount.id) == view.root
-            && target.inode.ino() == target.mount.fs.root_inode().ino()
+            && target.inode.ino() == target.mount.root_inode().ino()
         {
             return Err(SyscallError::EBUSY);
         }
@@ -10531,7 +11413,7 @@ impl Vfs {
                 return Err(SyscallError::EINVAL);
             }
             if Some(current_src.mount.id) == view.root
-                || current_src.inode.ino() != current_src.mount.fs.root_inode().ino()
+                || current_src.inode.ino() != current_src.mount.root_inode().ino()
             {
                 return Err(SyscallError::EINVAL);
             }
@@ -10547,7 +11429,7 @@ impl Vfs {
                 cursor = m.parent.as_ref().map(|e| Arc::clone(e));
             }
             if (Some(current_dst.mount.id) == view.root
-                && current_dst.inode.ino() == current_dst.mount.fs.root_inode().ino())
+                && current_dst.inode.ino() == current_dst.mount.root_inode().ino())
                 || view.mounts.values().any(|m| {
                     m.parent_id == current_dst.mount.id
                         && m.covered_fs_id == current_dst.inode.fs_id()
@@ -10587,9 +11469,10 @@ impl Vfs {
                         epoch: view.epoch,
                     }
                 };
-                let replacement = Mount::try_represent_with_state(
+                let replacement = Mount::try_represent_with_root_and_state(
                     old_m.id,
                     old_m.fs.clone(),
+                    old_m.root.clone(),
                     Some(&covered_rp),
                     Arc::clone(&old_m.state),
                     &retirement,
@@ -10749,6 +11632,7 @@ impl Vfs {
         if !context.permits(&stat, false, true, false) {
             return Err(FsError::PermDenied);
         }
+        let _inode_write_guard = crate::traits::InodeWriteGuard::try_acquire(&resolved.inode)?;
         lsm::hook_file_truncate(&context.subject, stat.ino, len)
             .map_err(|_| FsError::PermDenied)?;
         let res = resolved.inode.truncate(len);
@@ -11361,7 +12245,7 @@ impl Vfs {
         let view = locks.view();
         if new_root.mount.id == root.mount.id
             || !view.mounts.contains_key(&new_root.mount.id)
-            || new_root.inode.ino() != new_root.mount.fs.root_inode().ino()
+            || new_root.inode.ino() != new_root.mount.root_inode().ino()
             || new_root.mount.parent.is_none()
             || put_old.mount.id != new_root.mount.id
             || put_old.same(&new_root)
@@ -11458,7 +12342,7 @@ impl Vfs {
                 }
                 if cn.mount.id == root.mount.id
                     || !view.mounts.contains_key(&cn.mount.id)
-                    || cn.inode.ino() != cn.mount.fs.root_inode().ino()
+                    || cn.inode.ino() != cn.mount.root_inode().ino()
                     || cn.mount.parent.is_none()
                     || co.mount.id != cn.mount.id
                     || co.same(&cn)
@@ -14594,12 +15478,13 @@ mod tests {
         assert!(setid.setuid.is_none() && setid.setgid.is_none());
         drop(exec_handle);
 
-        // 5. Propagation: MS_SHARED returns EOPNOTSUPP; MS_UNBINDABLE blocks MS_BIND;
-        // MS_PRIVATE restores bindability.
-        assert_eq!(
-            vfs.mount_syscall_with_context(None, "/m1", None, MS_SHARED, None, true, opt_ctx()),
-            Err(SyscallError::EOPNOTSUPP)
-        );
+        // 5. Propagation: MS_SHARED and MS_SLAVE persist peer-group state;
+        // MS_UNBINDABLE blocks MS_BIND; MS_PRIVATE restores bindability.
+        vfs.mount_syscall_with_context(None, "/m1", None, MS_SHARED, None, true, opt_ctx())
+            .expect("set MS_SHARED");
+        const MS_SLAVE: u64 = 1 << 19;
+        vfs.mount_syscall_with_context(None, "/m1", None, MS_SLAVE, None, true, opt_ctx())
+            .expect("set MS_SLAVE");
         vfs.mount_syscall_with_context(None, "/m1", None, MS_UNBINDABLE, None, true, opt_ctx())
             .expect("set MS_UNBINDABLE");
         assert_eq!(
@@ -14817,10 +15702,11 @@ mod tests {
         vfs.umount2_syscall_with_context("/m2", 0, true, opt_ctx())
             .expect("unmount /m2 after closing last descriptor");
 
-        // 10. Regression checks: MS_BIND|MS_REC and MS_SYNCHRONOUS return EOPNOTSUPP,
-        // stat_using clears MNT_EXPIRE, MS_NOEXEC disables mmap_backing allows_exec(),
-        // writable MAP_SHARED keeps active_writers > 0 after FD close, and inherited
-        // parent DirectoryHandles in a child mount namespace resolve to child's Mount.
+        // 10. Regression checks: MS_SYNCHRONOUS returns EOPNOTSUPP, MS_BIND|MS_REC
+        // clones the mount subtree cleanly, stat_using clears MNT_EXPIRE, MS_NOEXEC
+        // disables mmap_backing allows_exec(), writable MAP_SHARED keeps
+        // active_writers > 0 after FD close, and inherited parent DirectoryHandles
+        // in a child mount namespace resolve to child's Mount.
         const MS_SYNCHRONOUS: u64 = 16;
         const MS_REC: u64 = 16384;
         assert_eq!(
@@ -14845,18 +15731,18 @@ mod tests {
             opt_ctx(),
         )
         .expect("mount /m1 with MS_NOEXEC");
-        assert_eq!(
-            vfs.mount_syscall_with_context(
-                Some("/m1"),
-                "/m2",
-                None,
-                MS_BIND | MS_REC,
-                None,
-                true,
-                opt_ctx(),
-            ),
-            Err(SyscallError::EOPNOTSUPP)
-        );
+        vfs.mount_syscall_with_context(
+            Some("/m1"),
+            "/m2",
+            None,
+            MS_BIND | MS_REC,
+            None,
+            true,
+            opt_ctx(),
+        )
+        .expect("recursive MS_BIND | MS_REC succeeds");
+        vfs.umount2_syscall_with_context("/m2", 0, true, opt_ctx())
+            .expect("unmount /m2 after MS_BIND | MS_REC");
 
         let f_mm = vfs
             .create_trusted("/m1/map.bin", FileMode::regular(0o644))
@@ -15544,5 +16430,867 @@ mod tests {
         );
         vfs.umount2_syscall_with_context("/merged", 0, true, Some(root_ctx()))
             .expect("umount lower-only /merged");
+    }
+
+    #[test]
+    fn test_bind_mount_subdir_file_recursive_and_propagation() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let vfs = crate::manager::Vfs::new();
+        let root_ram = crate::ramfs::RamFs::try_new().expect("root ramfs");
+        vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/", root_ram)
+            .expect("mount root");
+
+        let root_ctx = || context_at(&vfs, "/", "/", 0);
+
+        const MS_BIND: u64 = 4096;
+        const MS_REC: u64 = 16384;
+        const MS_PRIVATE: u64 = 1 << 18;
+        const MS_SLAVE: u64 = 1 << 19;
+        const MS_SHARED: u64 = 1 << 20;
+
+        for dir in [
+            "/src",
+            "/src/sub",
+            "/dst_sub",
+            "/rec_src",
+            "/rec_src/child",
+            "/rec_dst",
+        ] {
+            let _ = vfs
+                .create_trusted(dir, FileMode::directory(0o755))
+                .expect("mkdir");
+        }
+        // Populate subdirectory file and standalone single-file bind source/target.
+        let sub_f = vfs
+            .create_trusted("/src/sub/hello.txt", FileMode::regular(0o644))
+            .expect("create sub file");
+        sub_f
+            .write_at(0, b"SUBDIR-BIND-OK")
+            .expect("write sub file");
+        drop(sub_f);
+
+        let src_file = vfs
+            .create_trusted("/src/resolv.conf", FileMode::regular(0o644))
+            .expect("create src file");
+        src_file
+            .write_at(0, b"nameserver 10.0.2.3\n")
+            .expect("write src file");
+        drop(src_file);
+
+        let dst_file = vfs
+            .create_trusted("/dst_resolv.conf", FileMode::regular(0o644))
+            .expect("create dst file");
+        dst_file.write_at(0, b"old").expect("write dst file");
+        drop(dst_file);
+
+        // 1. Subdirectory bind mount: /src/sub -> /dst_sub
+        vfs.mount_syscall_with_context(
+            Some("/src/sub"),
+            "/dst_sub",
+            None,
+            MS_BIND,
+            None,
+            true,
+            Some(root_ctx()),
+        )
+        .expect("subdirectory MS_BIND succeeds");
+        let bound_sub = vfs
+            .lookup_using(
+                "/dst_sub/hello.txt",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx(),
+            )
+            .expect("lookup through subdir bind mount");
+        let mut buf = [0u8; 32];
+        let n = bound_sub
+            .inode
+            .read_at(0, &mut buf)
+            .expect("read bound sub file");
+        assert_eq!(&buf[..n], b"SUBDIR-BIND-OK");
+
+        // 2. Single-file bind mount: /src/resolv.conf -> /dst_resolv.conf
+        vfs.mount_syscall_with_context(
+            Some("/src/resolv.conf"),
+            "/dst_resolv.conf",
+            None,
+            MS_BIND,
+            None,
+            true,
+            Some(root_ctx()),
+        )
+        .expect("single-file MS_BIND succeeds");
+        let bound_file = vfs
+            .lookup_using(
+                "/dst_resolv.conf",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx(),
+            )
+            .expect("lookup bound file");
+        let n2 = bound_file
+            .inode
+            .read_at(0, &mut buf)
+            .expect("read bound file");
+        assert_eq!(&buf[..n2], b"nameserver 10.0.2.3\n");
+
+        // Mismatched dir -> file bind must fail with ENOTDIR.
+        assert_eq!(
+            vfs.mount_syscall_with_context(
+                Some("/src/sub"),
+                "/dst_resolv.conf",
+                None,
+                MS_BIND,
+                None,
+                true,
+                Some(root_ctx()),
+            ),
+            Err(SyscallError::ENOTDIR)
+        );
+
+        // 3. Recursive MS_BIND | MS_REC clones nested child mount.
+        vfs.mount_syscall_with_context(
+            None,
+            "/rec_src",
+            Some("tmpfs"),
+            0,
+            None,
+            true,
+            Some(root_ctx()),
+        )
+        .expect("mount /rec_src tmpfs");
+        let _ = vfs
+            .create_trusted("/rec_src/nested", FileMode::directory(0o755))
+            .expect("mkdir /rec_src/nested");
+        vfs.mount_syscall_with_context(
+            None,
+            "/rec_src/nested",
+            Some("tmpfs"),
+            0,
+            None,
+            true,
+            Some(root_ctx()),
+        )
+        .expect("mount nested tmpfs");
+        let nf = vfs
+            .create_trusted("/rec_src/nested/token", FileMode::regular(0o644))
+            .expect("create nested token");
+        nf.write_at(0, b"RBIND-NESTED").expect("write nested token");
+        drop(nf);
+
+        vfs.mount_syscall_with_context(
+            Some("/rec_src"),
+            "/rec_dst",
+            None,
+            MS_BIND | MS_REC,
+            None,
+            true,
+            Some(root_ctx()),
+        )
+        .expect("MS_BIND | MS_REC succeeds");
+        let cloned_nf = vfs
+            .lookup_using(
+                "/rec_dst/nested/token",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx(),
+            )
+            .expect("lookup nested token through MS_BIND | MS_REC");
+        let n3 = cloned_nf
+            .inode
+            .read_at(0, &mut buf)
+            .expect("read nested token");
+        assert_eq!(&buf[..n3], b"RBIND-NESTED");
+
+        // 4. MS_SHARED and MS_SLAVE | MS_REC succeed and emit mountinfo tags.
+        vfs.mount_syscall_with_context(
+            None,
+            "/rec_dst",
+            None,
+            MS_SHARED | MS_REC,
+            None,
+            true,
+            Some(root_ctx()),
+        )
+        .expect("MS_SHARED | MS_REC");
+        let mi_shared = vfs
+            .render_mountinfo_for_process(&ROOT_MNT_NAMESPACE, &root_ctx().fs.root)
+            .expect("render mountinfo shared");
+        assert!(
+            mi_shared.as_str().contains(" shared:"),
+            "expected shared:<id> in mountinfo: {}",
+            mi_shared.as_str()
+        );
+        vfs.mount_syscall_with_context(
+            None,
+            "/rec_dst",
+            None,
+            MS_SLAVE | MS_REC,
+            None,
+            true,
+            Some(root_ctx()),
+        )
+        .expect("MS_SLAVE | MS_REC");
+        let mi_slave = vfs
+            .render_mountinfo_for_process(&ROOT_MNT_NAMESPACE, &root_ctx().fs.root)
+            .expect("render mountinfo slave");
+        assert!(
+            mi_slave.as_str().contains(" master:"),
+            "expected master:<id> in mountinfo: {}",
+            mi_slave.as_str()
+        );
+        vfs.mount_syscall_with_context(
+            None,
+            "/rec_dst",
+            None,
+            MS_PRIVATE | MS_REC,
+            None,
+            true,
+            Some(root_ctx()),
+        )
+        .expect("MS_PRIVATE | MS_REC");
+
+        // Clean unmounts including single-file bind mount.
+        drop(bound_sub);
+        drop(bound_file);
+        drop(cloned_nf);
+        vfs.umount2_syscall_with_context("/dst_resolv.conf", 0, true, Some(root_ctx()))
+            .expect("umount single-file bind mount");
+        vfs.umount2_syscall_with_context("/dst_sub", 0, true, Some(root_ctx()))
+            .expect("umount subdir bind mount");
+        vfs.umount2_syscall_with_context("/rec_dst/nested", 0, true, Some(root_ctx()))
+            .expect("umount cloned nested mount");
+        vfs.umount2_syscall_with_context("/rec_dst", 0, true, Some(root_ctx()))
+            .expect("umount /rec_dst");
+        vfs.umount2_syscall_with_context("/rec_src/nested", 0, true, Some(root_ctx()))
+            .expect("umount /rec_src/nested");
+        vfs.umount2_syscall_with_context("/rec_src", 0, true, Some(root_ctx()))
+            .expect("umount /rec_src");
+    }
+
+    #[test]
+    fn test_runc_container_mount_options_and_mqueue() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let vfs = crate::manager::Vfs::new();
+        let root_ramfs = crate::RamFs::try_new().expect("ramfs");
+        vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/", root_ramfs)
+            .expect("mount /");
+
+        let root_ctx = || context_at(&vfs, "/", "/", 0);
+
+        const MS_NOSUID: u64 = 2;
+        const MS_NODEV: u64 = 4;
+        const MS_NOEXEC: u64 = 8;
+
+        for dir in [
+            "/dev",
+            "/mqueue",
+            "/proc_mnt",
+            "/cgroup_mnt",
+            "/ovl_l",
+            "/ovl_u",
+            "/ovl_w",
+            "/ovl_m",
+        ] {
+            let _ = vfs
+                .create_trusted(dir, FileMode::directory(0o755))
+                .expect("mkdir");
+        }
+
+        // tmpfs with strictatime + nosymfollow + mode + size (exact runc /dev mount options)
+        vfs.mount_syscall_with_context(
+            Some("tmpfs"),
+            "/dev",
+            Some("tmpfs"),
+            MS_NOSUID,
+            Some("strictatime,nosymfollow,mode=755,size=65536k"),
+            true,
+            Some(root_ctx()),
+        )
+        .expect("mount tmpfs strictatime+nosymfollow");
+        let dev_resolved = vfs
+            .lookup_using(
+                "/dev",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx(),
+            )
+            .expect("lookup /dev");
+        assert!(
+            (dev_resolved.mount.flags() & 256) != 0,
+            "tmpfs -o nosymfollow must set MS_NOSYMFOLLOW"
+        );
+        drop(dev_resolved);
+
+        // mqueue mount with standard options + statfs MQUEUE_MAGIC
+        vfs.mount_syscall_with_context(
+            Some("mqueue"),
+            "/mqueue",
+            Some("mqueue"),
+            MS_NOSUID | MS_NODEV | MS_NOEXEC,
+            Some("relatime"),
+            true,
+            Some(root_ctx()),
+        )
+        .expect("mount mqueue");
+        let mq_resolved = vfs
+            .lookup_using(
+                "/mqueue",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx(),
+            )
+            .expect("lookup /mqueue");
+        assert_eq!(mq_resolved.mount.fs.fs_type(), "mqueue");
+        assert_eq!(
+            mq_resolved.mount.fs.statfs().expect("mqueue statfs").f_type,
+            crate::ramfs::RamFs::MQUEUE_MAGIC
+        );
+
+        // proc with hidepid=2 & relatime
+        vfs.mount_syscall_with_context(
+            Some("proc"),
+            "/proc_mnt",
+            Some("proc"),
+            MS_NOSUID | MS_NODEV | MS_NOEXEC,
+            Some("hidepid=2,relatime"),
+            true,
+            Some(root_ctx()),
+        )
+        .expect("mount proc with hidepid=2");
+
+        // cgroup2 with nsdelegate,memory_recursiveprot
+        vfs.mount_syscall_with_context(
+            Some("cgroup2"),
+            "/cgroup_mnt",
+            Some("cgroup2"),
+            MS_NOSUID | MS_NODEV | MS_NOEXEC,
+            Some("nsdelegate,memory_recursiveprot"),
+            true,
+            Some(root_ctx()),
+        )
+        .expect("mount cgroup2 with nsdelegate");
+
+        // overlay with index=off,metacopy=off,userxattr
+        vfs.mount_syscall_with_context(
+            Some("overlay"),
+            "/ovl_m",
+            Some("overlay"),
+            0,
+            Some("lowerdir=/ovl_l,upperdir=/ovl_u,workdir=/ovl_w,index=off,metacopy=off,userxattr"),
+            true,
+            Some(root_ctx()),
+        )
+        .expect("mount overlay with container options");
+
+        // devpts with data-string security flags must apply them to mount_flags (P2 fix).
+        let _ = vfs
+            .create_trusted("/pts_mnt", FileMode::directory(0o755))
+            .expect("mkdir /pts_mnt");
+        vfs.mount_syscall_with_context(
+            Some("devpts"),
+            "/pts_mnt",
+            Some("devpts"),
+            0,
+            Some("ro,nosuid,noexec,nodev,newinstance,ptmxmode=0666"),
+            true,
+            Some(root_ctx()),
+        )
+        .expect("mount devpts with data security flags");
+        let pts_resolved = vfs
+            .lookup_using(
+                "/pts_mnt",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx(),
+            )
+            .expect("lookup /pts_mnt");
+        assert!(pts_resolved.mount.is_readonly());
+        assert!(pts_resolved.mount.is_nosuid());
+        assert!(pts_resolved.mount.is_noexec());
+        assert!(pts_resolved.mount.is_nodev());
+        drop(pts_resolved);
+
+        drop(mq_resolved);
+        for target in [
+            "/pts_mnt",
+            "/ovl_m",
+            "/cgroup_mnt",
+            "/proc_mnt",
+            "/mqueue",
+            "/dev",
+        ] {
+            vfs.umount2_syscall_with_context(target, 0, true, Some(root_ctx()))
+                .expect("umount container mount");
+        }
+    }
+
+    #[test]
+    fn test_cross_ns_mount_propagation_and_unpriv_userns_mounts() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let vfs = crate::manager::Vfs::new();
+        let root_ramfs = crate::RamFs::try_new().expect("ramfs");
+        vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/", root_ramfs)
+            .expect("mount /");
+
+        const MS_BIND: u64 = 4096;
+        const MS_SLAVE: u64 = 1 << 19;
+        const MS_SHARED: u64 = 1 << 20;
+
+        for dir in [
+            "/shared_base",
+            "/shared_base/slot_a",
+            "/shared_base/slot_b",
+            "/userns_tmp",
+            "/userns_bind_dst",
+        ] {
+            let _ = vfs
+                .create_trusted(dir, FileMode::directory(0o755))
+                .expect("mkdir");
+        }
+
+        let ctx_in = |ns: &Arc<MountNamespace>,
+                      user_ns: Option<Arc<kernel_core::user_namespace::UserNamespace>>,
+                      has_admin: bool| {
+            let mut ctx = vfs.trusted_context(ns).expect("trusted ctx");
+            ctx.set_user_namespace(user_ns);
+            ctx.has_cap_sys_admin = has_admin;
+            ctx.uid = 0;
+            ctx.gid = 0;
+            ctx.fsuid = 0;
+            ctx.fsgid = 0;
+            ctx
+        };
+
+        // 1. Mark / as MS_SHARED in root mount namespace before cloning child namespaces.
+        vfs.mount_syscall_with_context(
+            None,
+            "/",
+            None,
+            MS_SHARED,
+            None,
+            true,
+            Some(ctx_in(&ROOT_MNT_NAMESPACE, None, true)),
+        )
+        .expect("mark root MS_SHARED");
+
+        // 2. Clone two child mount namespaces:
+        //    - peer_ns keeps / as MS_SHARED (same peer group)
+        //    - slave_ns switches / to MS_SLAVE (receives from root, never propagates back)
+        let peer_ns =
+            kernel_core::clone_mount_namespace(ROOT_MNT_NAMESPACE.clone()).expect("clone peer_ns");
+        vfs.materialize_namespace(&peer_ns)
+            .expect("materialize peer_ns");
+        let slave_ns =
+            kernel_core::clone_mount_namespace(ROOT_MNT_NAMESPACE.clone()).expect("clone slave_ns");
+        vfs.materialize_namespace(&slave_ns)
+            .expect("materialize slave_ns");
+
+        vfs.mount_syscall_with_context(
+            None,
+            "/",
+            None,
+            MS_SLAVE,
+            None,
+            true,
+            Some(ctx_in(&slave_ns, None, true)),
+        )
+        .expect("switch slave_ns / to MS_SLAVE");
+
+        // 3. Mount a tmpfs on /shared_base/slot_a in ROOT_MNT_NAMESPACE -> must propagate to BOTH peer_ns and slave_ns!
+        vfs.mount_syscall_with_context(
+            Some("tmpfs"),
+            "/shared_base/slot_a",
+            Some("tmpfs"),
+            0,
+            Some("size=4m"),
+            true,
+            Some(ctx_in(&ROOT_MNT_NAMESPACE, None, true)),
+        )
+        .expect("mount tmpfs in root shared");
+
+        let peer_a = vfs
+            .lookup_using(
+                "/shared_base/slot_a",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &ctx_in(&peer_ns, None, true),
+            )
+            .expect("lookup slot_a in peer_ns");
+        assert_eq!(peer_a.mount.fs.fs_type(), "tmpfs");
+        let slave_a = vfs
+            .lookup_using(
+                "/shared_base/slot_a",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &ctx_in(&slave_ns, None, true),
+            )
+            .expect("lookup slot_a in slave_ns");
+        assert_eq!(slave_a.mount.fs.fs_type(), "tmpfs");
+        drop((peer_a, slave_a));
+
+        // 4. Mount a tmpfs on /shared_base/slot_b inside slave_ns -> must NOT propagate back to root or peer_ns!
+        vfs.mount_syscall_with_context(
+            Some("tmpfs"),
+            "/shared_base/slot_b",
+            Some("tmpfs"),
+            0,
+            Some("size=4m"),
+            true,
+            Some(ctx_in(&slave_ns, None, true)),
+        )
+        .expect("mount tmpfs in slave_ns");
+        let root_b = vfs
+            .lookup_using(
+                "/shared_base/slot_b",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &ctx_in(&ROOT_MNT_NAMESPACE, None, true),
+            )
+            .expect("lookup slot_b in root");
+        assert_eq!(
+            root_b.mount.fs.fs_type(),
+            "ramfs",
+            "slave mount must NOT propagate back to master"
+        );
+        drop(root_b);
+
+        // 5. Unmount /shared_base/slot_a from ROOT_MNT_NAMESPACE -> must propagate umount to peer_ns and slave_ns!
+        vfs.umount2_syscall_with_context(
+            "/shared_base/slot_a",
+            0,
+            true,
+            Some(ctx_in(&ROOT_MNT_NAMESPACE, None, true)),
+        )
+        .expect("umount slot_a from root");
+        let peer_a_after = vfs
+            .lookup_using(
+                "/shared_base/slot_a",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &ctx_in(&peer_ns, None, true),
+            )
+            .expect("lookup slot_a in peer_ns after umount");
+        assert_eq!(peer_a_after.mount.fs.fs_type(), "ramfs");
+        let slave_a_after = vfs
+            .lookup_using(
+                "/shared_base/slot_a",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &ctx_in(&slave_ns, None, true),
+            )
+            .expect("lookup slot_a in slave_ns after umount");
+        assert_eq!(slave_a_after.mount.fs.fs_type(), "ramfs");
+        drop((peer_a_after, slave_a_after));
+
+        // 6. Unprivileged UserNamespace mount policy:
+        //    - Denied on ROOT_MNT_NAMESPACE
+        //    - Denied on foreign non-root MountNamespace owned by ROOT_USER_NAMESPACE (P0: unshare(CLONE_NEWUSER) hijack)
+        //    - Denied for host-only filesystems ("bpf", "ext2") even in owned child mount ns
+        //    - Allowed for safe container mounts ("tmpfs", "MS_BIND") & umount2 in owned child mount ns with CAP_SYS_ADMIN
+        //    - Inherited mounts across userns boundary are MNT_LOCKED (P1: cannot umount/MS_MOVE/non-rec MS_BIND to unmask)
+        let child_user_ns = kernel_core::user_namespace::UserNamespace::new_child(
+            kernel_core::user_namespace::root_user_namespace(),
+        )
+        .expect("child user_ns");
+        let userns_mnt_ns =
+            kernel_core::clone_mount_namespace_with_owner(slave_ns.clone(), child_user_ns.clone())
+                .expect("clone userns-owned mount ns");
+        vfs.materialize_namespace(&userns_mnt_ns)
+            .expect("materialize userns_mnt_ns");
+        let userns_shared_ns =
+            kernel_core::clone_mount_namespace_with_owner(peer_ns.clone(), child_user_ns.clone())
+                .expect("clone userns-owned shared mount ns");
+        vfs.materialize_namespace(&userns_shared_ns)
+            .expect("materialize userns_shared_ns");
+
+        assert_eq!(
+            vfs.mount_syscall_with_context(
+                Some("tmpfs"),
+                "/userns_tmp",
+                Some("tmpfs"),
+                0,
+                None,
+                true,
+                Some(ctx_in(
+                    &ROOT_MNT_NAMESPACE,
+                    Some(child_user_ns.clone()),
+                    true
+                )),
+            ),
+            Err(kernel_core::SyscallError::EPERM),
+            "non-root userns must be denied on root mount namespace"
+        );
+        assert_eq!(
+            vfs.mount_syscall_with_context(
+                Some("tmpfs"),
+                "/userns_tmp",
+                Some("tmpfs"),
+                0,
+                None,
+                true,
+                Some(ctx_in(&slave_ns, Some(child_user_ns.clone()), true)),
+            ),
+            Err(kernel_core::SyscallError::EPERM),
+            "non-root userns must be denied on non-root mount namespace owned by ROOT_USER_NAMESPACE"
+        );
+        assert_eq!(
+            vfs.umount2_syscall_with_context(
+                "/shared_base/slot_b",
+                0,
+                true,
+                Some(ctx_in(&slave_ns, Some(child_user_ns.clone()), true)),
+            ),
+            Err(kernel_core::SyscallError::EPERM),
+            "non-root userns must be denied umount2 on foreign non-root mount namespace"
+        );
+        assert_eq!(
+            vfs.mount_syscall_with_context(
+                Some("bpf"),
+                "/userns_tmp",
+                Some("bpf"),
+                0,
+                None,
+                true,
+                Some(ctx_in(&userns_mnt_ns, Some(child_user_ns.clone()), true)),
+            ),
+            Err(kernel_core::SyscallError::EPERM),
+            "non-root userns must be denied host-only bpf mounts"
+        );
+        // P1 MNT_LOCKED: inherited /shared_base/slot_b cannot be unmounted, moved, or bypassed via non-recursive MS_BIND.
+        const MS_MOVE_T: u64 = 8192;
+        const MS_REC_T: u64 = 16384;
+        const MNT_DETACH_T: u32 = 2;
+        assert_eq!(
+            vfs.umount2_syscall_with_context(
+                "/shared_base/slot_b",
+                0,
+                true,
+                Some(ctx_in(&userns_mnt_ns, Some(child_user_ns.clone()), true)),
+            ),
+            Err(kernel_core::SyscallError::EINVAL),
+            "non-root userns must NOT umount inherited MNT_LOCKED mount"
+        );
+        assert_eq!(
+            vfs.mount_syscall_with_context(
+                Some("/shared_base/slot_b"),
+                "/userns_bind_dst",
+                None,
+                MS_MOVE_T,
+                None,
+                true,
+                Some(ctx_in(&userns_mnt_ns, Some(child_user_ns.clone()), true)),
+            ),
+            Err(kernel_core::SyscallError::EINVAL),
+            "non-root userns must NOT MS_MOVE inherited MNT_LOCKED mount"
+        );
+        assert_eq!(
+            vfs.mount_syscall_with_context(
+                Some("/shared_base"),
+                "/userns_bind_dst",
+                None,
+                MS_BIND,
+                None,
+                true,
+                Some(ctx_in(&userns_mnt_ns, Some(child_user_ns.clone()), true)),
+            ),
+            Err(kernel_core::SyscallError::EINVAL),
+            "non-root userns must NOT non-recursively MS_BIND a subdir containing a MNT_LOCKED child"
+        );
+        // P2 + P1: subdirectory MS_BIND | MS_REC clones /shared_base/slot_b AND keeps the clone MNT_LOCKED.
+        vfs.mount_syscall_with_context(
+            Some("/shared_base"),
+            "/userns_bind_dst",
+            None,
+            MS_BIND | MS_REC_T,
+            None,
+            true,
+            Some(ctx_in(&userns_mnt_ns, Some(child_user_ns.clone()), true)),
+        )
+        .expect("subdir MS_BIND | MS_REC clones nested mount in userns");
+        let cloned_locked = vfs
+            .lookup_using(
+                "/userns_bind_dst/slot_b",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &ctx_in(&userns_mnt_ns, Some(child_user_ns.clone()), true),
+            )
+            .expect("lookup cloned subdir nested mount");
+        assert_eq!(cloned_locked.mount.fs.fs_type(), "tmpfs");
+        drop(cloned_locked);
+        assert_eq!(
+            vfs.umount2_syscall_with_context(
+                "/userns_bind_dst/slot_b",
+                0,
+                true,
+                Some(ctx_in(&userns_mnt_ns, Some(child_user_ns.clone()), true)),
+            ),
+            Err(kernel_core::SyscallError::EINVAL),
+            "cloned MNT_LOCKED descendant must remain locked against umount2"
+        );
+        vfs.umount2_syscall_with_context(
+            "/userns_bind_dst",
+            MNT_DETACH_T,
+            true,
+            Some(ctx_in(&userns_mnt_ns, Some(child_user_ns.clone()), true)),
+        )
+        .expect("MNT_DETACH on unlocked parent bind mount succeeds");
+
+        vfs.mount_syscall_with_context(
+            Some("tmpfs"),
+            "/userns_tmp",
+            Some("tmpfs"),
+            0,
+            Some("size=2m"),
+            true,
+            Some(ctx_in(&userns_mnt_ns, Some(child_user_ns.clone()), true)),
+        )
+        .expect("non-root userns with CAP_SYS_ADMIN can mount tmpfs in owned child mount ns");
+        // Verify non-root userns mounts force MS_NODEV | MS_NOSUID.
+        let userns_tmp_path = vfs
+            .lookup_using(
+                "/userns_tmp",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &ctx_in(&userns_mnt_ns, Some(child_user_ns.clone()), true),
+            )
+            .expect("lookup /userns_tmp");
+        assert!(
+            userns_tmp_path.mount.is_nodev(),
+            "unpriv userns tmpfs must have MS_NODEV"
+        );
+        assert!(
+            userns_tmp_path.mount.is_nosuid(),
+            "unpriv userns tmpfs must have MS_NOSUID"
+        );
+        drop(userns_tmp_path);
+
+        // Non-root userns MS_BIND | MS_REMOUNT may add MS_RDONLY, never strip MS_NODEV/MS_NOSUID/MS_RDONLY.
+        const MS_RDONLY_T: u64 = 1;
+        const MS_NOSUID_T: u64 = 2;
+        const MS_NODEV_T: u64 = 4;
+        const MS_REMOUNT_T: u64 = 32;
+        vfs.mount_syscall_with_context(
+            Some("/userns_tmp"),
+            "/userns_bind_dst",
+            None,
+            MS_BIND,
+            None,
+            true,
+            Some(ctx_in(&userns_mnt_ns, Some(child_user_ns.clone()), true)),
+        )
+        .expect("non-root userns with CAP_SYS_ADMIN can bind-mount in owned child mount ns");
+        assert_eq!(
+            vfs.mount_syscall_with_context(
+                None,
+                "/userns_bind_dst",
+                None,
+                MS_BIND | MS_REMOUNT_T,
+                None,
+                true,
+                Some(ctx_in(&userns_mnt_ns, Some(child_user_ns.clone()), true)),
+            ),
+            Err(kernel_core::SyscallError::EPERM),
+            "non-root userns must NOT strip locked MS_NODEV/MS_NOSUID via MS_BIND|MS_REMOUNT"
+        );
+        vfs.mount_syscall_with_context(
+            None,
+            "/userns_bind_dst",
+            None,
+            MS_BIND | MS_REMOUNT_T | MS_RDONLY_T | MS_NODEV_T | MS_NOSUID_T,
+            None,
+            true,
+            Some(ctx_in(&userns_mnt_ns, Some(child_user_ns.clone()), true)),
+        )
+        .expect("non-root userns may tighten MS_BIND|MS_REMOUNT by adding MS_RDONLY");
+        assert_eq!(
+            vfs.mount_syscall_with_context(
+                None,
+                "/userns_bind_dst",
+                None,
+                MS_BIND | MS_REMOUNT_T | MS_NODEV_T | MS_NOSUID_T,
+                None,
+                true,
+                Some(ctx_in(&userns_mnt_ns, Some(child_user_ns.clone()), true)),
+            ),
+            Err(kernel_core::SyscallError::EPERM),
+            "non-root userns must NOT strip MS_RDONLY once set"
+        );
+
+        // Non-root userns mounting under an inherited MS_SHARED peer must NOT propagate to ROOT_MNT_NAMESPACE.
+        vfs.mount_syscall_with_context(
+            Some("tmpfs"),
+            "/shared_base/slot_a",
+            Some("tmpfs"),
+            0,
+            Some("size=1m"),
+            true,
+            Some(ctx_in(&userns_shared_ns, Some(child_user_ns.clone()), true)),
+        )
+        .expect("non-root userns mount under shared dir in owned userns_shared_ns");
+        let root_a_iso = vfs
+            .lookup_using(
+                "/shared_base/slot_a",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &ctx_in(&ROOT_MNT_NAMESPACE, None, true),
+            )
+            .expect("lookup slot_a in root");
+        assert_eq!(
+            root_a_iso.mount.fs.fs_type(),
+            "ramfs",
+            "non-root userns mount must NEVER propagate into ROOT_MNT_NAMESPACE"
+        );
+        drop(root_a_iso);
+        vfs.umount2_syscall_with_context(
+            "/shared_base/slot_a",
+            0,
+            true,
+            Some(ctx_in(&userns_shared_ns, Some(child_user_ns.clone()), true)),
+        )
+        .expect("cleanup slot_a in userns_shared_ns");
+
+        // MNT_FORCE is forbidden for non-root userns.
+        assert_eq!(
+            vfs.umount2_syscall_with_context(
+                "/userns_bind_dst",
+                1,
+                true,
+                Some(ctx_in(&userns_mnt_ns, Some(child_user_ns.clone()), true)),
+            ),
+            Err(kernel_core::SyscallError::EPERM),
+            "non-root userns must be denied MNT_FORCE"
+        );
+        vfs.umount2_syscall_with_context(
+            "/userns_bind_dst",
+            0,
+            true,
+            Some(ctx_in(&userns_mnt_ns, Some(child_user_ns.clone()), true)),
+        )
+        .expect("non-root userns can umount bind mount");
+        vfs.umount2_syscall_with_context(
+            "/userns_tmp",
+            0,
+            true,
+            Some(ctx_in(&userns_mnt_ns, Some(child_user_ns), true)),
+        )
+        .expect("non-root userns can umount tmpfs");
+
+        // Clean up remaining test mounts & tables.
+        vfs.umount2_syscall_with_context(
+            "/shared_base/slot_b",
+            0,
+            true,
+            Some(ctx_in(&slave_ns, None, true)),
+        )
+        .expect("umount slot_b");
+        vfs.remove_namespace_id(userns_mnt_ns.id());
+        vfs.remove_namespace_id(userns_shared_ns.id());
+        vfs.remove_namespace_id(peer_ns.id());
+        vfs.remove_namespace_id(slave_ns.id());
     }
 }
