@@ -2626,6 +2626,79 @@ extern "C" fn page_fault_handler(
         if let Some(pid) = kernel_core::process::current_pid() {
             // Issue #109 §2.1: page_fault_stub already established kernel GS + KPTI root.
             crate::syscall::assert_kernel_gs_base();
+            // Traced Ring-3 fault: give ptrace tracer a signal-delivery stop before
+            // default SIGSEGV/SIGBUS termination (matching Linux `force_sig_fault` ->
+            // `ptrace_signal`, required by GDB crash catching and `linux_ptrace_test_ret_to_nx`).
+            let mut pf_frame = kernel_core::syscall::SyscallFrame {
+                rax: gprs.rax,
+                rcx: gprs.rcx,
+                rdx: gprs.rdx,
+                rbx: gprs.rbx,
+                rsp: stack_frame.stack_pointer.as_u64(),
+                rbp: gprs.rbp,
+                rsi: gprs.rsi,
+                rdi: gprs.rdi,
+                r8: gprs.r8,
+                r9: gprs.r9,
+                r10: gprs.r10,
+                r11: gprs.r11,
+                r12: gprs.r12,
+                r13: gprs.r13,
+                r14: gprs.r14,
+                r15: gprs.r15,
+            };
+            let mut pf_rip = stack_frame.instruction_pointer.as_u64();
+            let mut pf_rflags = stack_frame.cpu_flags.bits();
+            match kernel_core::syscall::handle_ptrace_fault_trap(
+                user_file_sigbus,
+                fault_addr_raw,
+                raw_error_code,
+                &mut pf_frame,
+                &mut pf_rip,
+                &mut pf_rflags,
+            ) {
+                kernel_core::syscall::PtraceTrapOutcome::NotHandled => {}
+                outcome @ (kernel_core::syscall::PtraceTrapOutcome::Resumed
+                | kernel_core::syscall::PtraceTrapOutcome::ResumedWithHandler) => {
+                    gprs.rax = pf_frame.rax;
+                    gprs.rcx = pf_frame.rcx;
+                    gprs.rdx = pf_frame.rdx;
+                    gprs.rbx = pf_frame.rbx;
+                    gprs.rbp = pf_frame.rbp;
+                    gprs.rsi = pf_frame.rsi;
+                    gprs.rdi = pf_frame.rdi;
+                    gprs.r8 = pf_frame.r8;
+                    gprs.r9 = pf_frame.r9;
+                    gprs.r10 = pf_frame.r10;
+                    gprs.r11 = pf_frame.r11;
+                    gprs.r12 = pf_frame.r12;
+                    gprs.r13 = pf_frame.r13;
+                    gprs.r14 = pf_frame.r14;
+                    gprs.r15 = pf_frame.r15;
+                    if pf_rip < 0x0000_8000_0000_0000 {
+                        stack_frame.instruction_pointer = x86_64::VirtAddr::new(pf_rip);
+                    }
+                    if pf_frame.rsp < 0x0000_8000_0000_0000 {
+                        stack_frame.stack_pointer = x86_64::VirtAddr::new(pf_frame.rsp);
+                    }
+                    stack_frame.cpu_flags = x86_64::registers::rflags::RFlags::from_bits_retain(
+                        (pf_rflags & crate::syscall::RFLAGS_USER_MASK) | 0x202,
+                    );
+                    if matches!(
+                        outcome,
+                        kernel_core::syscall::PtraceTrapOutcome::ResumedWithHandler
+                    ) {
+                        deliver_approved_handler_on_exception_return(stack_frame, gprs);
+                    }
+                    return;
+                }
+                kernel_core::syscall::PtraceTrapOutcome::Fatal(fatal_pid, exit_code) => {
+                    let cur_cpu = cpu_local::try_current_cpu_id_gs_fast()
+                        .unwrap_or_else(cpu_local::current_cpu_id);
+                    trace_unresolved_page_fault(error_code, stack_frame, fault_addr, cur_cpu);
+                    kernel_core::process::terminate_group_self_and_halt(fatal_pid, exit_code);
+                }
+            }
             let fpu_state = unsafe {
                 irq_save_fpu();
                 let state = capture_irq_sigframe_fpu(pid);

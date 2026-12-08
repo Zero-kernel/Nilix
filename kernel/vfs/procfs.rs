@@ -1022,7 +1022,7 @@ impl Inode for ProcThreadSelfSymlink {
 
 /// Entries of /proc/[pid]/. New entries are appended so older entries keep
 /// their offsets.
-const PID_DIR_ENTRIES: [&str; 23] = [
+const PID_DIR_ENTRIES: [&str; 24] = [
     "status",
     "cmdline",
     "stat",
@@ -1046,11 +1046,12 @@ const PID_DIR_ENTRIES: [&str; 23] = [
     "root",
     "environ",
     "attr",
+    "mem",
 ];
 
 /// Entries of /proc/[pid]/task/[tid]/: the per-pid entries without `task`,
 /// as on Linux.
-const TASK_TID_DIR_ENTRIES: [&str; 22] = [
+const TASK_TID_DIR_ENTRIES: [&str; 23] = [
     "status",
     "cmdline",
     "stat",
@@ -1073,6 +1074,7 @@ const TASK_TID_DIR_ENTRIES: [&str; 22] = [
     "root",
     "environ",
     "attr",
+    "mem",
 ];
 
 /// One fixed entry of a per-pid or per-task directory.
@@ -1239,6 +1241,11 @@ impl ProcPidDirInode {
                 _heap_charge: Some(charge),
             })?),
             "attr" => Ok(try_new_procfs_arc(|charge| ProcPidAttrDirInode {
+                fs_id: self.fs_id,
+                identity: self.identity.clone(),
+                _heap_charge: Some(charge),
+            })?),
+            "mem" => Ok(try_new_procfs_arc(|charge| ProcPidMemInode {
                 fs_id: self.fs_id,
                 identity: self.identity.clone(),
                 _heap_charge: Some(charge),
@@ -2520,6 +2527,173 @@ impl Inode for ProcPidMapsInode {
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
         let content = generate_maps(&process)?;
         read_from_content(&content, offset, buf)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+// ============================================================================
+// /proc/[pid]/mem (PTRACE_MODE_ATTACH_FSCREDS + open-time mm pinning)
+// ============================================================================
+
+fn map_proc_mem_err(err: kernel_core::SyscallError) -> FsError {
+    match err {
+        kernel_core::SyscallError::EACCES | kernel_core::SyscallError::EPERM => FsError::PermDenied,
+        kernel_core::SyscallError::ESRCH => FsError::NotFound,
+        kernel_core::SyscallError::ENOMEM => FsError::NoMem,
+        kernel_core::SyscallError::EAGAIN => FsError::Busy,
+        _ => FsError::Io,
+    }
+}
+
+struct ProcPidMemInode {
+    fs_id: u64,
+    identity: ProcIdentity,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl Inode for ProcPidMemInode {
+    fn ino(&self) -> u64 {
+        240000 + self.identity.display_pid as u64
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
+        let (uid, gid) = get_process_owner(&process)?;
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino(),
+            mode: FileMode::regular(0o600),
+            nlink: 1,
+            uid,
+            gid,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        // Authorize via PTRACE_MODE_ATTACH_FSCREDS and pin the target's `mm`
+        // snapshot at open() time (preventing post-open execve CVE-2012-0056).
+        let snapshot = kernel_core::syscall::proc_mem_open_snapshot(
+            self.identity.pid as usize,
+            self.identity.generation,
+        )
+        .map_err(map_proc_mem_err)?;
+        let opened: Arc<dyn Inode> = try_new_procfs_arc(|charge| ProcPidMemOpenInode {
+            fs_id: self.fs_id,
+            identity: self.identity.clone(),
+            snapshot,
+            _heap_charge: Some(charge),
+        })?;
+        Ok(prepared.finalize(opened, flags, true))
+    }
+
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Err(FsError::PermDenied)
+    }
+
+    fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::PermDenied)
+    }
+
+    fn truncate(&self, _len: u64) -> Result<(), FsError> {
+        Ok(())
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+struct ProcPidMemOpenInode {
+    fs_id: u64,
+    identity: ProcIdentity,
+    snapshot: kernel_core::syscall::ProcMemSnapshot,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl Inode for ProcPidMemOpenInode {
+    fn ino(&self) -> u64 {
+        240000 + self.identity.display_pid as u64
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
+        let (uid, gid) = get_process_owner(&process)?;
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino(),
+            mode: FileMode::regular(0o600),
+            nlink: 1,
+            uid,
+            gid,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let snapshot = kernel_core::syscall::proc_mem_open_snapshot(
+            self.identity.pid as usize,
+            self.identity.generation,
+        )
+        .map_err(map_proc_mem_err)?;
+        let opened: Arc<dyn Inode> = try_new_procfs_arc(|charge| ProcPidMemOpenInode {
+            fs_id: self.fs_id,
+            identity: self.identity.clone(),
+            snapshot,
+            _heap_charge: Some(charge),
+        })?;
+        Ok(prepared.finalize(opened, flags, true))
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        kernel_core::syscall::proc_mem_read(&self.snapshot, offset, buf).map_err(map_proc_mem_err)
+    }
+
+    fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        kernel_core::syscall::proc_mem_write(&self.snapshot, offset, data).map_err(map_proc_mem_err)
+    }
+
+    fn truncate(&self, _len: u64) -> Result<(), FsError> {
+        Ok(())
     }
 
     fn as_any(&self) -> &dyn Any {

@@ -19253,7 +19253,28 @@ pub(crate) fn evaluate_seccomp_locked(
 
     // Then evaluate seccomp filters
     if proc.seccomp_state.has_filters() {
-        let mut verdict = proc.seccomp_state.evaluate(syscall_nr, args);
+        let user_ip = {
+            let ptr = proc.saved_frame_ptr;
+            let lo = proc.kernel_stack.as_u64();
+            let hi = proc.kernel_stack_top.as_u64();
+            let frame_sz = core::mem::size_of::<crate::syscall::SyscallFrame>() as u64;
+            if ptr != 0
+                && proc.saved_frame_owner == proc.pid as u64
+                && (ptr & 0x7) == 0
+                && lo != 0
+                && hi > lo
+                && ptr >= lo
+                && ptr.checked_add(frame_sz).is_some_and(|end| end <= hi)
+            {
+                // SAFETY: `ptr` is aligned and bounded within the task's live kernel stack.
+                unsafe { (*(ptr as *const crate::syscall::SyscallFrame)).rcx }
+            } else {
+                0
+            }
+        };
+        let mut verdict = proc
+            .seccomp_state
+            .evaluate_with_ip(syscall_nr, args, user_ip);
 
         // Honor log_violations flag
         // When log_violations is set, convert Allow to Log for auditing

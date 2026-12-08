@@ -123,74 +123,10 @@ pub(super) fn translate_user_insn(
     }
 }
 
-/// Linux x86_64 cBPF `struct sock_filter` (8 bytes).
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct LinuxSockFilter {
-    code: u16,
-    jt: u8,
-    jf: u8,
-    k: u32,
-}
-
-fn decode_linux_seccomp_ret(k: u32) -> Result<seccomp::SeccompAction, SyscallError> {
-    const SECCOMP_RET_ACTION_FULL: u32 = 0xffff_0000;
-    const SECCOMP_RET_DATA: u32 = 0x0000_ffff;
-    const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
-    const SECCOMP_RET_KILL_THREAD: u32 = 0x0000_0000;
-    const SECCOMP_RET_TRAP: u32 = 0x0003_0000;
-    const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
-    const SECCOMP_RET_LOG: u32 = 0x7ffc_0000;
-    const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
-    match k & SECCOMP_RET_ACTION_FULL {
-        SECCOMP_RET_ALLOW => Ok(seccomp::SeccompAction::Allow),
-        SECCOMP_RET_LOG => Ok(seccomp::SeccompAction::Log),
-        SECCOMP_RET_ERRNO => Ok(seccomp::SeccompAction::Errno((k & SECCOMP_RET_DATA) as i32)),
-        SECCOMP_RET_TRAP => Ok(seccomp::SeccompAction::Trap),
-        SECCOMP_RET_KILL_THREAD | SECCOMP_RET_KILL_PROCESS => Ok(seccomp::SeccompAction::Kill),
-        _ => Err(SyscallError::EINVAL),
-    }
-}
-
-fn translate_linux_cbpf_insn(f: &LinuxSockFilter) -> Result<seccomp::SeccompInsn, SyscallError> {
-    // Linux cBPF instruction classes & opcodes (`<linux/bpf_common.h>`).
-    const BPF_LD_W_ABS: u16 = 0x20;
-    const BPF_LD_IMM: u16 = 0x00;
-    const BPF_ALU_AND_K: u16 = 0x54;
-    const BPF_ALU_OR_K: u16 = 0x44;
-    const BPF_ALU_RSH_K: u16 = 0x74;
-    const BPF_JMP_JA: u16 = 0x05;
-    const BPF_JMP_JEQ_K: u16 = 0x15;
-    const BPF_JMP_JGT_K: u16 = 0x25;
-    const BPF_JMP_JGE_K: u16 = 0x35;
-    const BPF_RET_K: u16 = 0x06;
-    const AUDIT_ARCH_X86_64: u64 = 0xc000_003e;
-
-    match f.code {
-        BPF_LD_W_ABS => match f.k {
-            0 => Ok(seccomp::SeccompInsn::LdSyscallNr),
-            4 => Ok(seccomp::SeccompInsn::LdConst(AUDIT_ARCH_X86_64)),
-            16 | 24 | 32 | 40 | 48 | 56 => {
-                let idx = ((f.k - 16) / 8) as u8;
-                Ok(seccomp::SeccompInsn::LdArg(idx))
-            }
-            _ => Err(SyscallError::EINVAL),
-        },
-        BPF_LD_IMM => Ok(seccomp::SeccompInsn::LdConst(f.k as u64)),
-        BPF_ALU_AND_K => Ok(seccomp::SeccompInsn::And(f.k as u64)),
-        BPF_ALU_OR_K => Ok(seccomp::SeccompInsn::Or(f.k as u64)),
-        BPF_ALU_RSH_K => Ok(seccomp::SeccompInsn::Shr(to_shift_amount_checked(
-            f.k as u64,
-        )?)),
-        BPF_JMP_JA => Ok(seccomp::SeccompInsn::Jmp(to_u8_checked(f.k as u64)?)),
-        BPF_JMP_JEQ_K => Ok(seccomp::SeccompInsn::JmpEq(f.k as u64, f.jt, f.jf)),
-        BPF_JMP_JGT_K => Ok(seccomp::SeccompInsn::JmpGt(f.k as u64, f.jt, f.jf)),
-        BPF_JMP_JGE_K => Ok(seccomp::SeccompInsn::JmpGe(f.k as u64, f.jt, f.jf)),
-        BPF_RET_K => Ok(seccomp::SeccompInsn::Ret(decode_linux_seccomp_ret(f.k)?)),
-        _ => Err(SyscallError::EINVAL),
-    }
-}
-
+/// Load a standard Linux `struct sock_fprog` cBPF filter from a 16-byte user header.
+///
+/// Allocates instructions fallibly on the heap (never a 32 KiB stack buffer) and
+/// copies in small stack chunks before delegating to [`seccomp::SeccompFilter::new_linux_cbpf`].
 fn try_load_linux_cbpf_filter(
     raw_hdr: &[u8; 16],
     filter_flags: seccomp::SeccompFlags,
@@ -205,36 +141,45 @@ fn try_load_linux_cbpf_filter(
         raw_hdr[13],
         raw_hdr[14],
         raw_hdr[15],
-    ]) as *const LinuxSockFilter;
-    if len == 0 || len > seccomp::MAX_INSNS {
+    ]) as *const seccomp::LinuxSockFilter;
+    if len == 0 || len > seccomp::LINUX_BPF_MAXINSNS {
         return Err(SyscallError::EINVAL);
     }
     if insn_ptr.is_null() {
         return Err(SyscallError::EFAULT);
     }
-    let total = mem::size_of::<LinuxSockFilter>()
-        .checked_mul(len)
-        .ok_or(SyscallError::EFAULT)?;
+    let insn_size = mem::size_of::<seccomp::LinuxSockFilter>();
+    let total = insn_size.checked_mul(len).ok_or(SyscallError::EFAULT)?;
     validate_user_ptr(insn_ptr as *const u8, total)?;
-    let mut raw_insns = [LinuxSockFilter::default(); seccomp::MAX_INSNS];
-    let raw_bytes =
-        unsafe { core::slice::from_raw_parts_mut(raw_insns.as_mut_ptr() as *mut u8, total) };
-    copy_from_user(raw_bytes, insn_ptr as *const u8)?;
 
-    let mut program = [seccomp::SeccompInsn::Ret(seccomp::SeccompAction::Kill); seccomp::MAX_INSNS];
-    for (slot, insn) in program[..len].iter_mut().zip(raw_insns[..len].iter()) {
-        *slot = translate_linux_cbpf_insn(insn)?;
+    let mut raw_insns = Vec::new();
+    raw_insns
+        .try_reserve_exact(len)
+        .map_err(|_| SyscallError::ENOMEM)?;
+
+    const CHUNK_INSNS: usize = 64;
+    let mut chunk = [seccomp::LinuxSockFilter::default(); CHUNK_INSNS];
+    let mut copied = 0usize;
+    while copied < len {
+        let count = (len - copied).min(CHUNK_INSNS);
+        let byte_len = count * insn_size;
+        // lint-repr-c-copy: allow (no-padding: LinuxSockFilter {u16,u8,u8,u32} = 8 bytes; user→kernel)
+        let dst_bytes =
+            unsafe { core::slice::from_raw_parts_mut(chunk.as_mut_ptr() as *mut u8, byte_len) };
+        let src_ptr = (insn_ptr as usize)
+            .checked_add(copied * insn_size)
+            .ok_or(SyscallError::EFAULT)? as *const u8;
+        copy_from_user(dst_bytes, src_ptr)?;
+        raw_insns.extend_from_slice(&chunk[..count]);
+        copied += count;
     }
-    seccomp::SeccompFilter::new_from_slice(
-        &program[..len],
-        seccomp::SeccompAction::Kill,
-        filter_flags,
-    )
-    .map_err(seccomp_error_to_syscall)
+
+    seccomp::SeccompFilter::new_linux_cbpf(&raw_insns, filter_flags)
+        .map_err(seccomp_error_to_syscall)
 }
 
-/// Load and validate a seccomp filter from userspace (supports both Nilix `UserSeccompProg`
-/// and standard Linux `struct sock_fprog` cBPF bytecode).
+/// Load and validate a seccomp filter from userspace (supports both standard Linux
+/// `struct sock_fprog` cBPF bytecode and Nilix legacy `UserSeccompProg`).
 pub(super) fn load_user_seccomp_filter(
     flags: u32,
     args: u64,
@@ -261,12 +206,21 @@ pub(super) fn load_user_seccomp_filter(
     };
     prog_bytes.copy_from_slice(&raw_hdr);
 
-    // If the header looks like a Linux `struct sock_fprog` (u16 len + zeroed default_action/pad),
-    // try Linux cBPF translation first; if not valid cBPF, fall through to Nilix UserSeccompProg.
-    if prog.len <= u16::MAX as u32 && prog.default_action == 0 {
-        if let Ok(filter) = try_load_linux_cbpf_filter(&raw_hdr, filter_flags) {
-            return Ok(filter);
-        }
+    // Note: in Linux `struct sock_fprog { u16 len; pad[6]; struct sock_filter *filter; }`,
+    // bytes 2..8 are uninitialized stack padding and `len` can be up to BPF_MAXINSNS (4096).
+    // If the header cannot be a valid Nilix UserSeccompProg (len > 64 or default_action > 4),
+    // parse strictly as Linux `struct sock_fprog` and return its exact error.
+    let could_be_legacy_nilix = prog.len > 0
+        && prog.len <= seccomp::MAX_INSNS as u32
+        && prog.default_action <= SECCOMP_USER_ACTION_KILL;
+    if !could_be_legacy_nilix {
+        return try_load_linux_cbpf_filter(&raw_hdr, filter_flags);
+    }
+
+    // Header fits both formats: try standard Linux cBPF first, falling back to legacy
+    // Nilix `UserSeccompProg` if validation rejects it as cBPF.
+    if let Ok(filter) = try_load_linux_cbpf_filter(&raw_hdr, filter_flags) {
+        return Ok(filter);
     }
 
     // Validate program length
@@ -656,26 +610,37 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
             let mut raw = [0u8; 4];
             copy_from_user(&mut raw, args as *const u8)?;
             let action = u32::from_ne_bytes(raw);
-            // Linux SECCOMP_RET_* action constants supported by Nilix seccomp.
-            const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
-            const SECCOMP_RET_KILL_THREAD: u32 = 0x0000_0000;
-            const SECCOMP_RET_TRAP: u32 = 0x0003_0000;
-            const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
-            const SECCOMP_RET_LOG: u32 = 0x7ffc_0000;
-            const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
             if matches!(
                 action,
-                SECCOMP_RET_KILL_PROCESS
-                    | SECCOMP_RET_KILL_THREAD
-                    | SECCOMP_RET_TRAP
-                    | SECCOMP_RET_ERRNO
-                    | SECCOMP_RET_LOG
-                    | SECCOMP_RET_ALLOW
+                seccomp::SECCOMP_RET_KILL_PROCESS
+                    | seccomp::SECCOMP_RET_KILL_THREAD
+                    | seccomp::SECCOMP_RET_TRAP
+                    | seccomp::SECCOMP_RET_ERRNO
+                    | seccomp::SECCOMP_RET_TRACE
+                    | seccomp::SECCOMP_RET_LOG
+                    | seccomp::SECCOMP_RET_ALLOW
             ) {
                 Ok(0)
             } else {
                 Err(SyscallError::EOPNOTSUPP)
             }
+        }
+        3 => {
+            // SECCOMP_GET_NOTIF_SIZES (Linux ABI: op=3, flags=0, args=*mut seccomp_notif_sizes)
+            if flags != 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            if args == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            // Linux x86_64: { seccomp_notif: 80, seccomp_notif_resp: 24, seccomp_data: 64 }
+            let sizes: [u16; 3] = [80, 24, 64];
+            let mut out = [0u8; 6];
+            out[0..2].copy_from_slice(&sizes[0].to_le_bytes());
+            out[2..4].copy_from_slice(&sizes[1].to_le_bytes());
+            out[4..6].copy_from_slice(&sizes[2].to_le_bytes());
+            copy_to_user(args as *mut u8, &out)?;
+            Ok(0)
         }
         _ => Err(SyscallError::EINVAL),
     }
@@ -1071,28 +1036,14 @@ pub(super) fn sys_prctl(
             }
         }
         PR_SET_SECCOMP => {
-            // prctl(PR_SET_SECCOMP, mode, filter_ptr, 0, 0)
-            // Extra args (arg4/arg5) must be zero
-            if _arg4 != 0 || _arg5 != 0 {
-                return Err(SyscallError::EINVAL);
-            }
-
-            // Delegate to sys_seccomp based on mode
-            // Note: prctl doesn't support flags, so we always pass 0
-            let mode = arg2 as u32;
+            // Linux `prctl(PR_SET_SECCOMP, mode, filter_ptr)` (`kernel/sys.c`):
+            // variadic 2- or 3-argument C call, so arg4/arg5 may contain arbitrary
+            // register values and MUST NOT be rejected. Modes are `SECCOMP_MODE_STRICT` (1)
+            // and `SECCOMP_MODE_FILTER` (2) — distinct from `sys_seccomp` ops (0 and 1).
+            let mode = arg2 as usize;
             match mode {
-                SECCOMP_SET_MODE_STRICT => {
-                    // Strict mode requires arg3=0
-                    if arg3 != 0 {
-                        return Err(SyscallError::EINVAL);
-                    }
-                    sys_seccomp(SECCOMP_SET_MODE_STRICT, 0, 0)
-                }
-                SECCOMP_SET_MODE_FILTER => {
-                    // arg3 is pointer to filter prog
-                    // prctl interface doesn't support flags (use sys_seccomp directly for flags)
-                    sys_seccomp(SECCOMP_SET_MODE_FILTER, 0, arg3)
-                }
+                SECCOMP_MODE_STRICT => sys_seccomp(SECCOMP_SET_MODE_STRICT, 0, 0),
+                SECCOMP_MODE_FILTER => sys_seccomp(SECCOMP_SET_MODE_FILTER, 0, arg3),
                 _ => Err(SyscallError::EINVAL),
             }
         }
