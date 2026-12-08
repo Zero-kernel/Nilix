@@ -89,8 +89,24 @@ else
     }
     trap cleanup_tmp EXIT
     echo "Fetching $SUITE ($VERSION) from $URL..."
-    if ! curl -fsSL --retry 3 --retry-delay 2 -o "$TMP_ARCHIVE" "$URL"; then
-        echo "CONFORMANCE-FETCH ERROR: download failed for $SUITE" >&2
+    if curl \
+        --fail \
+        --silent \
+        --show-error \
+        --location \
+        --retry 5 \
+        --retry-all-errors \
+        --retry-delay 2 \
+        --retry-max-time 600 \
+        --connect-timeout 15 \
+        --max-time 180 \
+        --output "$TMP_ARCHIVE" \
+        "$URL"; then
+        :
+    else
+        curl_status=$?
+        echo "CONFORMANCE-FETCH ERROR: download failed for $SUITE (curl exit $curl_status)" >&2
+        echo "  source: $URL" >&2
         exit 2
     fi
     if ! verify_sha "$TMP_ARCHIVE"; then
