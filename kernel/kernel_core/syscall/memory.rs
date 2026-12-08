@@ -5430,6 +5430,10 @@ pub(super) fn sys_mmap(
             return Err(SyscallError::EAGAIN);
         }
 
+        // Re-check W^X / PR_SET_MDWE under `mm_arc.lock()` to close any
+        // concurrent `prctl(PR_SET_MDWE)` TOCTOU race across CLONE_VM siblings.
+        check_mmap_wx_policy(strict_wx, mm.mdwe_flags, prot, !is_shared && !is_file)?;
+
         // Enforce RLIMIT_AS when finite (N3.2a explicit overcommit boundary).
         let rlim_as = proc.rlimits[crate::process::RLIMIT_AS].rlim_cur;
         if rlim_as != crate::process::RLIM_INFINITY {
@@ -7324,11 +7328,9 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                 .as_deref()
                 .is_some_and(|segs| elf_segments_cover(segs, addr, end))
         {
-            // Loaded ELF segments always enforce strict W^X.
-            if (prot & PROT_WRITE != 0) && (prot & PROT_EXEC != 0) {
-                return Err(SyscallError::EPERM);
-            }
-            let mdwe_refuse_exec_gain = (mdwe_flags & PR_MDWE_REFUSE_EXEC_GAIN) != 0;
+            // Loaded ELF segments always enforce W^X (returning EACCES under
+            // MDWE when !strict_wx, EPERM under strict W^X).
+            check_mprotect_wx_policy(strict_wx, mdwe_flags, prot, true, false)?;
             let has_demand_elf = mm.elf_demand_segments.is_some();
             drop(mm);
             drop(proc);
@@ -7347,6 +7349,12 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             previous_pte_flags
                 .try_reserve_exact(page_count)
                 .map_err(|_| SyscallError::ENOMEM)?;
+            // Hold `mm_arc` across PTE inspection/update (canonical MmState -> PT_LOCK
+            // order) and re-read `mm.mdwe_flags` to close concurrent PR_SET_MDWE races.
+            let mm_guard = mm_arc.lock();
+            let live_mdwe_flags = mm_guard.mdwe_flags;
+            check_mprotect_wx_policy(strict_wx, live_mdwe_flags, prot, true, false)?;
+            let mdwe_refuse_exec_gain = (live_mdwe_flags & PR_MDWE_REFUSE_EXEC_GAIN) != 0;
             let res: Result<(), SyscallError> = unsafe {
                 with_current_manager(VirtAddr::new(0), |manager| {
                     for offset in (0..len_aligned).step_by(0x1000) {
@@ -7383,6 +7391,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                     Ok(())
                 })
             };
+            drop(mm_guard);
             res?;
             mm::flush_current_as_range(VirtAddr::new(addr as u64), len_aligned);
             return Ok(0);
@@ -7515,6 +7524,38 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                     drop(proc);
                     cgroup::uncharge_memory(cgroup_id, region_len as u64);
                     return Err(SyscallError::EBUSY);
+                }
+                // Re-check W^X / PR_SET_MDWE and backing `allows_exec` against
+                // live `mm.mdwe_flags` and live VMA flags under `mm_arc.lock()`
+                // before committing Path A.
+                if entry_copy.is_prot_none()
+                    && !entry_copy.has_transient()
+                    && entry_copy.len() == region_len
+                {
+                    if let Err(err) = check_mprotect_wx_policy(
+                        strict_wx,
+                        mm.mdwe_flags,
+                        prot,
+                        entry_copy.prot_exec(),
+                        !entry_copy.is_shared() && !entry_copy.is_file(),
+                    ) {
+                        drop(mm);
+                        drop(proc);
+                        cgroup::uncharge_memory(cgroup_id, region_len as u64);
+                        return Err(err);
+                    }
+                    if entry_copy.is_file() && (prot & PROT_EXEC) != 0 {
+                        let allows = mm
+                            .file_regions
+                            .get(&region_base)
+                            .is_some_and(|fr| fr.backing.allows_exec());
+                        if !allows {
+                            drop(mm);
+                            drop(proc);
+                            cgroup::uncharge_memory(cgroup_id, region_len as u64);
+                            return Err(SyscallError::EACCES);
+                        }
+                    }
                 }
                 // next-phase #11 (symmetric with R168 Path B / IM-12): re-validate
                 // the live entry against the Phase-0 snapshot before mutating state.
@@ -8114,6 +8155,27 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             // uncharging cgroup memory.
             if is_target_prot_none && !entry.is_prot_none() {
                 return Err(SyscallError::EBUSY);
+            }
+            // Re-validate W^X / PR_SET_MDWE and backing `allows_exec` under
+            // `mm_arc.lock()` before committing Path C to prevent RW->RX or
+            // concurrent MDWE latch TOCTOU bypasses across CLONE_VM siblings.
+            if !is_target_prot_none {
+                check_mprotect_wx_policy(
+                    strict_wx,
+                    mm.mdwe_flags,
+                    prot,
+                    entry.prot_exec(),
+                    !entry.is_shared() && !entry.is_file(),
+                )?;
+                if entry.is_file() && (prot & PROT_EXEC) != 0 {
+                    let allows = mm
+                        .file_regions
+                        .get(&region_base)
+                        .is_some_and(|fr| fr.backing.allows_exec());
+                    if !allows {
+                        return Err(SyscallError::EACCES);
+                    }
+                }
             }
             if !entry.is_unfaulted() || entry.is_prot_none() {
                 all_unfaulted_real = false;
@@ -8856,6 +8918,15 @@ pub(super) fn sys_mremap(
             // Compute the final end address BEFORE any mutation: a `?` after
             // the reservation/charge/claim below would strand all three.
             let new_end = new_base.checked_add(new_len).ok_or(SyscallError::EFAULT)?;
+
+            // Refuse growing a pre-MDWE RWX VMA into fresh RWX pages once
+            // `PR_SET_MDWE(PR_MDWE_REFUSE_EXEC_GAIN)` is latched.
+            check_mmap_wx_policy(
+                user_strict_wxorx(),
+                mm.mdwe_flags,
+                mmap_flags_to_prot(committed_flags) as i32,
+                true,
+            )?;
 
             if lsm::hook_memory_mmap(
                 &ctx,

@@ -517,10 +517,19 @@ impl FileState {
                 tail_target > self.pages[tail_idx].capacity()
             };
             let need_index_grow = new_pages > self.pages.capacity();
+            let target_index_cap = if need_index_grow {
+                let max_pages = Self::page_count_for(MAX_FILE_SIZE).max(new_pages);
+                new_pages
+                    .max(self.pages.capacity().saturating_mul(2))
+                    .max(8)
+                    .min(max_pages)
+            } else {
+                0
+            };
 
             let mut est_charge = 0usize;
             if need_index_grow {
-                let idx_est = heap_no_space(mm::vec_charge_bytes::<Vec<u8>>(new_pages))?;
+                let idx_est = heap_no_space(mm::vec_charge_bytes::<Vec<u8>>(target_index_cap))?;
                 est_charge = est_charge.checked_add(idx_est).ok_or(FsError::NoSpace)?;
             }
             if need_tail_grow {
@@ -533,16 +542,32 @@ impl FileState {
                 let page_est = string_buffer_charge(Self::page_target_len(p, new_len))?;
                 est_charge = est_charge.checked_add(page_est).ok_or(FsError::NoSpace)?;
             }
+            let added_count = new_pages - old_pages;
+            let transient_added_charge = if added_count > 0 {
+                heap_no_space(mm::vec_charge_bytes::<Vec<u8>>(added_count))?
+            } else {
+                0
+            };
 
             let mut reservation = heap_no_space(mm::heap_admission::try_reserve_owned(
                 HeapClass::RamFs,
                 est_charge,
-                owner,
+                owner.clone(),
             ))?;
+            let transient_added_res = if transient_added_charge > 0 {
+                Some(heap_no_space(mm::heap_admission::try_reserve_owned(
+                    HeapClass::RamFs,
+                    transient_added_charge,
+                    owner,
+                ))?)
+            } else {
+                None
+            };
 
             let mut new_index: Option<Vec<Vec<u8>>> = if need_index_grow {
                 let mut v = Vec::new();
-                v.try_reserve_exact(new_pages).map_err(|_| FsError::NoMem)?;
+                v.try_reserve_exact(target_index_cap)
+                    .map_err(|_| FsError::NoMem)?;
                 Some(v)
             } else {
                 None
@@ -564,9 +589,9 @@ impl FileState {
             };
 
             let mut added_pages: Vec<Vec<u8>> = Vec::new();
-            if new_pages > old_pages {
+            if added_count > 0 {
                 added_pages
-                    .try_reserve_exact(new_pages - old_pages)
+                    .try_reserve_exact(added_count)
                     .map_err(|_| FsError::NoMem)?;
                 for p in old_pages..new_pages {
                     let target = Self::page_target_len(p, new_len);
@@ -638,6 +663,9 @@ impl FileState {
                     self.pages.push(page);
                 }
             }
+            // Drop temporary staging Vec before releasing its transient admission.
+            drop(added_pages);
+            drop(transient_added_res);
 
             self.len = new_len;
             growth_quota
@@ -646,80 +674,11 @@ impl FileState {
             return Ok(());
         }
 
-        let need_tail_shrink = new_pages > 0 && {
-            let tail_idx = new_pages - 1;
-            let tail_target = Self::page_target_len(tail_idx, new_len);
-            tail_target < self.pages[tail_idx].capacity()
-        };
-        let need_index_compact = if new_pages == 0 {
-            self.pages.capacity() > 0
-        } else {
-            self.pages.capacity() > new_pages.saturating_mul(2)
-        };
-
-        let mut est_charge = 0usize;
-        if need_tail_shrink {
-            let tail_target = Self::page_target_len(new_pages - 1, new_len);
-            est_charge = est_charge
-                .checked_add(string_buffer_charge(tail_target)?)
-                .ok_or(FsError::NoSpace)?;
-        }
-        if need_index_compact && new_pages > 0 {
-            let idx_est = heap_no_space(mm::vec_charge_bytes::<Vec<u8>>(new_pages))?;
-            est_charge = est_charge.checked_add(idx_est).ok_or(FsError::NoSpace)?;
-        }
-
-        let mut reservation = heap_no_space(mm::heap_admission::try_reserve_owned(
-            HeapClass::RamFs,
-            est_charge,
-            owner,
-        ))?;
-
-        let replacement_tail: Option<(usize, Vec<u8>)> = if need_tail_shrink {
-            let tail_idx = new_pages - 1;
-            let tail_target = Self::page_target_len(tail_idx, new_len);
-            let mut buf = Vec::new();
-            buf.try_reserve_exact(tail_target)
-                .map_err(|_| FsError::NoMem)?;
-            buf.resize(tail_target, 0);
-            buf.copy_from_slice(&self.pages[tail_idx][..tail_target]);
-            let old_tail_charge = string_buffer_charge(self.pages[tail_idx].capacity())?;
-            Some((old_tail_charge, buf))
-        } else {
-            None
-        };
-
-        let mut compact_index: Option<Vec<Vec<u8>>> = if need_index_compact {
-            let mut v = Vec::new();
-            if new_pages > 0 {
-                v.try_reserve_exact(new_pages).map_err(|_| FsError::NoMem)?;
-            }
-            Some(v)
-        } else {
-            None
-        };
-
-        let mut actual_charge = 0usize;
-        if let Some((_, ref tail_buf)) = replacement_tail {
-            actual_charge = actual_charge
-                .checked_add(string_buffer_charge(tail_buf.capacity())?)
-                .ok_or(FsError::NoSpace)?;
-        }
-        if let Some(ref idx_vec) = compact_index {
-            if idx_vec.capacity() > 0 {
-                let idx_actual =
-                    heap_no_space(mm::vec_charge_bytes::<Vec<u8>>(idx_vec.capacity()))?;
-                actual_charge = actual_charge
-                    .checked_add(idx_actual)
-                    .ok_or(FsError::NoSpace)?;
-            }
-        }
-        heap_no_space(reservation.resize(actual_charge))?;
-
+        // Shrink path: commit owner stability and drop retired full pages FIRST
+        // so freeing storage can never fail with ENOSPC/ENOMEM at a quota edge.
         transfer
             .commit(&mut self.heap_charge)
             .expect("RAMFS stable owner transfer");
-        absorb_prepared(&mut self.heap_charge, reservation);
 
         let mut released_pages_charge = 0usize;
         while self.pages.len() > new_pages {
@@ -731,26 +690,83 @@ impl FileState {
         }
         release_deallocated(&mut self.heap_charge, released_pages_charge);
 
-        if let Some((old_tail_charge, tail_buf)) = replacement_tail {
-            let tail_idx = new_pages - 1;
-            let retired = core::mem::replace(&mut self.pages[tail_idx], tail_buf);
-            drop(retired);
-            release_deallocated(&mut self.heap_charge, old_tail_charge);
-        }
-
-        if let Some(mut idx_vec) = compact_index.take() {
-            let old_idx_charge = if self.pages.capacity() > 0 {
-                mm::vec_charge_bytes::<Vec<u8>>(self.pages.capacity())
-                    .expect("valid old index capacity")
-            } else {
-                0
-            };
-            for page in self.pages.drain(..) {
-                idx_vec.push(page);
+        if new_pages == 0 {
+            if self.pages.capacity() > 0 {
+                let old_idx_charge = mm::vec_charge_bytes::<Vec<u8>>(self.pages.capacity())
+                    .expect("valid old index capacity");
+                let retired_idx = core::mem::take(&mut self.pages);
+                drop(retired_idx);
+                release_deallocated(&mut self.heap_charge, old_idx_charge);
             }
-            let retired_idx = core::mem::replace(&mut self.pages, idx_vec);
-            drop(retired_idx);
-            release_deallocated(&mut self.heap_charge, old_idx_charge);
+        } else {
+            let tail_idx = new_pages - 1;
+            let tail_target = Self::page_target_len(tail_idx, new_len);
+            let need_tail_shrink = tail_target < self.pages[tail_idx].capacity();
+            let need_index_compact = self.pages.capacity() > new_pages.saturating_mul(2);
+
+            // Best-effort admitted compaction of tail page and page-index Vec; if
+            // the owner is at exact quota headroom, truncate in-place so shrinking
+            // always succeeds without ENOSPC.
+            let mut compacted_tail = false;
+            if need_tail_shrink {
+                if let Ok(tail_est) = string_buffer_charge(tail_target) {
+                    if let Ok(mut res) = mm::heap_admission::try_reserve_owned(
+                        HeapClass::RamFs,
+                        tail_est,
+                        owner.clone(),
+                    ) {
+                        let mut buf = Vec::new();
+                        if buf.try_reserve_exact(tail_target).is_ok() {
+                            buf.resize(tail_target, 0);
+                            buf.copy_from_slice(&self.pages[tail_idx][..tail_target]);
+                            if let Ok(actual) = string_buffer_charge(buf.capacity()) {
+                                if res.resize(actual).is_ok() {
+                                    let old_tail_charge =
+                                        string_buffer_charge(self.pages[tail_idx].capacity())
+                                            .expect("valid old tail capacity");
+                                    absorb_prepared(&mut self.heap_charge, res);
+                                    let retired =
+                                        core::mem::replace(&mut self.pages[tail_idx], buf);
+                                    drop(retired);
+                                    release_deallocated(&mut self.heap_charge, old_tail_charge);
+                                    compacted_tail = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !compacted_tail && self.pages[tail_idx].len() > tail_target {
+                self.pages[tail_idx].truncate(tail_target);
+            }
+
+            if need_index_compact {
+                if let Ok(idx_est) = mm::vec_charge_bytes::<Vec<u8>>(new_pages) {
+                    if let Ok(mut res) =
+                        mm::heap_admission::try_reserve_owned(HeapClass::RamFs, idx_est, owner)
+                    {
+                        let mut idx_vec: Vec<Vec<u8>> = Vec::new();
+                        if idx_vec.try_reserve_exact(new_pages).is_ok() {
+                            if let Ok(idx_actual) =
+                                mm::vec_charge_bytes::<Vec<u8>>(idx_vec.capacity())
+                            {
+                                if res.resize(idx_actual).is_ok() {
+                                    let old_idx_charge =
+                                        mm::vec_charge_bytes::<Vec<u8>>(self.pages.capacity())
+                                            .expect("valid old index capacity");
+                                    absorb_prepared(&mut self.heap_charge, res);
+                                    for page in self.pages.drain(..) {
+                                        idx_vec.push(page);
+                                    }
+                                    let retired_idx = core::mem::replace(&mut self.pages, idx_vec);
+                                    drop(retired_idx);
+                                    release_deallocated(&mut self.heap_charge, old_idx_charge);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         self.len = new_len;
@@ -3454,7 +3470,10 @@ impl Inode for RamFsInode {
                         core::ptr::write_bytes(virt, 0, mm::PAGE_SIZE);
                     }
                     let state = state_lock.read();
-                    if let Some(page_buf) = state.pages.get(page_index as usize) {
+                    if let Some(page_buf) = usize::try_from(page_index)
+                        .ok()
+                        .and_then(|idx| state.pages.get(idx))
+                    {
                         let copy_len = page_buf.len().min(mm::PAGE_SIZE);
                         unsafe {
                             core::ptr::copy_nonoverlapping(page_buf.as_ptr(), virt, copy_len);
