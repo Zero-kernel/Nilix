@@ -83,19 +83,60 @@ if [ -f "$ARCHIVE" ]; then
         exit 2
     fi
 else
-    TMP_ARCHIVE="$ARCHIVE.tmp.$$"
+    TMP_ARCHIVE="$ARCHIVE.tmp.$"
     cleanup_tmp() {
         rm -f "${TMP_ARCHIVE:-}"
     }
     trap cleanup_tmp EXIT
-    echo "Fetching $SUITE ($VERSION) from $URL..."
-    if ! curl -fsSL --retry 3 --retry-delay 2 -o "$TMP_ARCHIVE" "$URL"; then
-        echo "CONFORMANCE-FETCH ERROR: download failed for $SUITE" >&2
+
+    # busybox.net may be unreachable from hosted CI regions. Try byte-for-byte
+    # mirrors of the pinned upstream release; every candidate must pass the
+    # same lockfile SHA-256 before it can be cached or extracted.
+    DOWNLOAD_URLS=("$URL")
+    if [ "$SUITE" = "busybox" ]; then
+        DOWNLOAD_URLS+=(
+            "https://download.automotivelinux.org/AGL/mirror/busybox-$VERSION.tar.bz2"
+            "https://mirror4.lzu.edu.cn/buildroot/busybox/busybox-$VERSION.tar.bz2"
+        )
+    fi
+
+    downloaded=0
+    last_curl_status=0
+    for candidate_url in "${DOWNLOAD_URLS[@]}"; do
+        rm -f "$TMP_ARCHIVE"
+        echo "Fetching $SUITE ($VERSION) from $candidate_url..."
+        if curl \
+            --fail \
+            --silent \
+            --show-error \
+            --location \
+            --retry 2 \
+            --retry-all-errors \
+            --retry-delay 2 \
+            --retry-max-time 180 \
+            --connect-timeout 15 \
+            --max-time 120 \
+            --output "$TMP_ARCHIVE" \
+            "$candidate_url"; then
+            :
+        else
+            last_curl_status=$?
+            echo "CONFORMANCE-FETCH WARNING: source unavailable (curl exit $last_curl_status): $candidate_url" >&2
+            continue
+        fi
+
+        if verify_sha "$TMP_ARCHIVE"; then
+            downloaded=1
+            break
+        fi
+        echo "CONFORMANCE-FETCH WARNING: rejecting source with checksum mismatch: $candidate_url" >&2
+    done
+
+    if [ "$downloaded" -ne 1 ]; then
+        echo "CONFORMANCE-FETCH ERROR: all download sources failed verification for $SUITE" >&2
         exit 2
     fi
-    if ! verify_sha "$TMP_ARCHIVE"; then
-        exit 2
-    fi
+
     mv -f "$TMP_ARCHIVE" "$ARCHIVE"
     trap - EXIT
 fi
