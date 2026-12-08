@@ -77,6 +77,29 @@ pub enum ForkError {
     /// `CLONE_CHILD_SETTID` target address is unmapped, read-only, or
     /// ineligible for child-space TID publication.
     InvalidChildTid,
+    /// `CLONE_PARENT` invoked by init (PID 1) or with no valid parent process.
+    InvalidCloneParent,
+}
+
+/// Full optional clone configuration for non-`CLONE_VM` `clone(2)` / `clone3(2)`
+/// callers (container runtimes such as `crun` / `runc` / `unshare -f` creating
+/// isolated namespaces with an independent COW address space and optional stack).
+#[derive(Default)]
+pub(crate) struct ForkCloneConfig {
+    pub tid: ForkChildTidConfig,
+    /// Optional non-zero alternate user stack top (`clone(..., stack)`).
+    pub stack_top: u64,
+    /// When `CLONE_PARENT` is set, make the child a sibling of the caller
+    /// (sharing `parent.ppid`) instead of a direct child of the caller.
+    pub clone_parent: bool,
+    pub new_pid_ns: Option<crate::pid_namespace::PidNamespaceArc>,
+    pub new_mount_ns: Option<Arc<crate::mount_namespace::MountNamespace>>,
+    pub new_mount_fs_state: Option<(crate::fs_context::FsContextState, u16)>,
+    pub new_ipc_ns: Option<Arc<crate::ipc_namespace::IpcNamespace>>,
+    pub new_uts_ns: Option<Arc<crate::uts_namespace::UtsNamespace>>,
+    pub new_cgroup_ns: Option<Arc<crate::cgroup_namespace::CgroupNamespace>>,
+    pub new_net_ns: Option<Arc<crate::net_namespace::NetNamespace>>,
+    pub new_user_ns: Option<Arc<crate::user_namespace::UserNamespace>>,
 }
 
 /// Optional TID-address setup for non-`CLONE_VM` `clone(2)` / `clone3(2)` calls
@@ -200,6 +223,21 @@ pub(crate) fn sys_fork_with_parent_and_tid(
     parent_process: ProcessArc,
     tid_config: ForkChildTidConfig,
 ) -> Result<(ProcessId, ProcessId), ForkError> {
+    sys_fork_with_parent_and_clone_config(
+        parent_process,
+        ForkCloneConfig {
+            tid: tid_config,
+            ..Default::default()
+        },
+    )
+}
+
+/// Fork with optional namespace creation (`CLONE_NEW*`), alternate user stack,
+/// and child TID publication for non-`CLONE_VM` `clone(2)` / `clone3(2)`.
+pub(crate) fn sys_fork_with_parent_and_clone_config(
+    parent_process: ProcessArc,
+    mut clone_config: ForkCloneConfig,
+) -> Result<(ProcessId, ProcessId), ForkError> {
     // On-demand syscall FPU materialization: snapshot live hardware FPU into
     // this task's syscall stack slot BEFORE acquiring any PCB lock so `#NM`
     // lazy FPU) can settle ownership cleanly without lock contention.
@@ -207,8 +245,11 @@ pub(crate) fn sys_fork_with_parent_and_tid(
 
     // Check cgroup pids.max limit and capture parent metadata + namespaces in ONE lock
     // acquisition before creating any resources, then release before create_process_arc_for_fork.
-    let (parent_root, parent_pid, parent_prio, child_name, parent_ns, parent_exe) = {
+    let (parent_root, parent_pid, parent_ppid, parent_prio, child_name, parent_ns, parent_exe) = {
         let parent = parent_process.lock();
+        if clone_config.clone_parent && (parent.pid == 1 || parent.ppid == 0) {
+            return Err(ForkError::InvalidCloneParent);
+        }
         if !crate::cgroup::check_fork_allowed(parent.cgroup_id) {
             return Err(ForkError::CgroupPidsLimitExceeded);
         }
@@ -218,15 +259,21 @@ pub(crate) fn sys_fork_with_parent_and_tid(
         } else {
             parent.memory_space
         };
+        let child_pid_ns = clone_config
+            .new_pid_ns
+            .take()
+            .unwrap_or_else(|| parent.pid_ns_for_children.clone());
+        let child_mount_ns = clone_config
+            .new_mount_ns
+            .take()
+            .unwrap_or_else(|| parent.mount_ns_for_children.clone());
         (
             root,
             parent.pid,
+            parent.ppid,
             parent.priority,
             crate::process::ProcessNameSnapshot::from_parts(&parent.name, "-child"),
-            (
-                parent.pid_ns_for_children.clone(),
-                parent.mount_ns_for_children.clone(),
-            ),
+            (child_pid_ns, child_mount_ns),
             parent.exe_path.clone(),
         )
     };
@@ -316,14 +363,14 @@ pub(crate) fn sys_fork_with_parent_and_tid(
         return Err(ForkError::CgroupPidsLimitExceeded);
     }
 
-    match fork_inner(
+    let displaced_fs_state = match fork_inner(
         &mut parent,
         &child_process,
         parent_root,
         child_credentials,
-        tid_config,
+        &mut clone_config,
     ) {
-        Ok(()) => {}
+        Ok(displaced) => displaced,
         Err(error) => {
             parent.children.retain(|&pid| pid != child_pid);
             crate::cgroup::detach_task_by_id(parent_cgroup_id, child_pid as u64);
@@ -332,12 +379,45 @@ pub(crate) fn sys_fork_with_parent_and_tid(
             cleanup_partial_child(child_pid);
             return Err(error);
         }
-    }
+    };
 
     // Publication is infallible and centralized here so syscall wrappers have
     // no post-COW lookup/failure window.  Drop the parent PCB lock first; the
     // scheduler may inspect process state through independent locks.
     drop(parent);
+    drop(displaced_fs_state);
+
+    // CLONE_PARENT: re-parent the newly created child from `parent_pid` to
+    // `parent_ppid` (the caller's parent) BEFORE making it runnable, so the
+    // grandparent can `waitpid` on it (required by `runc` `nsexec` stage-0 -> stage-1).
+    if clone_config.clone_parent {
+        let target_parent_pid = if let Some(gp_arc) = get_process(parent_ppid) {
+            let mut gp = gp_arc.lock();
+            if !matches!(
+                gp.state,
+                crate::process::ProcessState::Zombie | crate::process::ProcessState::Terminated
+            ) {
+                let _ = gp.children.try_push(child_pid);
+                Some(parent_ppid)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let final_ppid = match target_parent_pid {
+            Some(p) => p,
+            None => {
+                if let Some(init_arc) = get_process(1) {
+                    let _ = init_arc.lock().children.try_push(child_pid);
+                }
+                1
+            }
+        };
+        parent_process.lock().children.retain(|&p| p != child_pid);
+        child_process.lock().ppid = final_ppid;
+    }
+
     scheduler_permit.commit();
     Ok((child_pid, parent_view_pid))
 }
@@ -1053,8 +1133,8 @@ fn fork_prepare_child_state(
     child_process: &ProcessArc,
     parent_root: usize,
     child_credentials: crate::process::Credentials,
-    tid_config: ForkChildTidConfig,
-) -> Result<PreparedForkState, ForkError> {
+    clone_config: &mut ForkCloneConfig,
+) -> Result<(PreparedForkState, Option<crate::fs_context::FsContextState>), ForkError> {
     // Snapshot shared-anonymous ranges while the parent MmState is
     // already locked below. The admitted temporary vector lives through the
     // PT transaction and is dropped only after the child view is prepared.
@@ -1128,7 +1208,12 @@ fn fork_prepare_child_state(
             .ptrace_irq_rip_rflags
             .rip_rflags()
             .unwrap_or((frame.rcx, frame.r11));
-        if frame.rsp >= USER_ADDR_LIMIT || parent_rip >= USER_ADDR_LIMIT {
+        let child_rsp = if clone_config.stack_top != 0 {
+            clone_config.stack_top
+        } else {
+            frame.rsp
+        };
+        if child_rsp >= USER_ADDR_LIMIT || parent_rip >= USER_ADDR_LIMIT {
             return Err(ForkError::InvalidUserFrame);
         }
         // SYSCALL entry saved: rcx = user RIP, r11 = user RFLAGS (or separated
@@ -1141,7 +1226,10 @@ fn fork_prepare_child_state(
         child.context.rsi = frame.rsi;
         child.context.rdi = frame.rdi;
         child.context.rbp = frame.rbp;
-        child.context.rsp = frame.rsp; // user RSP
+        child.context.rsp = child_rsp; // user RSP (or caller-provided clone stack)
+        if clone_config.stack_top != 0 {
+            child.user_stack = Some(VirtAddr::new(child_rsp));
+        }
         child.context.r8 = frame.r8;
         child.context.r9 = frame.r9;
         child.context.r10 = frame.r10;
@@ -1380,6 +1468,14 @@ fn fork_prepare_child_state(
             child.environ = env_copy;
         }
     }
+    if !parent.cmdline.is_empty() {
+        if let Ok(cmd_copy) = mm::AdmittedVec::try_copy_from_slice(
+            mm::HeapClass::CoreProcess,
+            parent.cmdline.as_slice(),
+        ) {
+            child.cmdline = cmd_copy;
+        }
+    }
 
     // 继承父进程的凭证（fork 创建独立副本）
     //
@@ -1388,8 +1484,16 @@ fn fork_prepare_child_state(
     // instead of allocating and dropping a second `Arc`.
     child.install_credentials_for_fork(child_credentials);
     // fork deep-copies root/cwd/umask into the child's own
-    // (already admitted) handle; parent and child are never shared.
-    child.fs.copy_from(&parent.fs);
+    // (already admitted) handle; when `CLONE_NEWNS` rebound the mount
+    // namespace, install the rebound root/cwd instead.
+    let displaced_fs_state =
+        if let Some((rebound_state, rebound_umask)) = clone_config.new_mount_fs_state.take() {
+            child.fs.set_umask(rebound_umask);
+            Some(child.fs.replace(rebound_state))
+        } else {
+            child.fs.copy_from(&parent.fs);
+            None
+        };
 
     // Build the child's independent MmState from the
     // parent's shared mm. This replaces the old per-field copies of
@@ -1464,7 +1568,7 @@ fn fork_prepare_child_state(
                 .map_err(|_| ForkError::MemoryAllocationFailed)?;
         }
         let child_set_tid_plan = prepare_child_set_tid_plan(
-            tid_config.set_child_tid,
+            clone_config.tid.set_child_tid,
             parent_root,
             &parent_mm,
             shared_ranges.as_slice(),
@@ -1763,28 +1867,47 @@ fn fork_prepare_child_state(
     // 防止 fork() 产生的子进程意外回落到 root namespace 造成隔离逃逸
     // 注：PID namespace 和 Mount namespace 已在 create_process() 中继承
     // Skip Arc clone/drop RMW bounces when recycled/new child already shares root ns.
-    if !Arc::ptr_eq(&child.ipc_ns, &parent.ipc_ns) {
-        child.ipc_ns = parent.ipc_ns.clone();
+    if let Some(ref ns) = clone_config.new_ipc_ns {
+        child.ipc_ns = Arc::clone(ns);
+        child.ipc_ns_for_children = Arc::clone(ns);
+    } else {
+        if !Arc::ptr_eq(&child.ipc_ns, &parent.ipc_ns) {
+            child.ipc_ns = parent.ipc_ns.clone();
+        }
+        if !Arc::ptr_eq(&child.ipc_ns_for_children, &parent.ipc_ns_for_children) {
+            child.ipc_ns_for_children = parent.ipc_ns_for_children.clone();
+        }
     }
-    if !Arc::ptr_eq(&child.ipc_ns_for_children, &parent.ipc_ns_for_children) {
-        child.ipc_ns_for_children = parent.ipc_ns_for_children.clone();
+    if let Some(ref ns) = clone_config.new_net_ns {
+        child.net_ns = Arc::clone(ns);
+        child.net_ns_for_children = Arc::clone(ns);
+    } else {
+        if !Arc::ptr_eq(&child.net_ns, &parent.net_ns) {
+            child.net_ns = parent.net_ns.clone();
+        }
+        if !Arc::ptr_eq(&child.net_ns_for_children, &parent.net_ns_for_children) {
+            child.net_ns_for_children = parent.net_ns_for_children.clone();
+        }
     }
-    if !Arc::ptr_eq(&child.net_ns, &parent.net_ns) {
-        child.net_ns = parent.net_ns.clone();
+    if let Some(ref ns) = clone_config.new_user_ns {
+        child.user_ns = Arc::clone(ns);
+        child.user_ns_for_children = Arc::clone(ns);
+    } else {
+        if !Arc::ptr_eq(&child.user_ns, &parent.user_ns) {
+            child.user_ns = parent.user_ns.clone();
+        }
+        if !Arc::ptr_eq(&child.user_ns_for_children, &parent.user_ns_for_children) {
+            child.user_ns_for_children = parent.user_ns_for_children.clone();
+        }
     }
-    if !Arc::ptr_eq(&child.net_ns_for_children, &parent.net_ns_for_children) {
-        child.net_ns_for_children = parent.net_ns_for_children.clone();
-    }
-    if !Arc::ptr_eq(&child.user_ns, &parent.user_ns) {
-        child.user_ns = parent.user_ns.clone();
-    }
-    if !Arc::ptr_eq(&child.user_ns_for_children, &parent.user_ns_for_children) {
-        child.user_ns_for_children = parent.user_ns_for_children.clone();
-    }
-    if !Arc::ptr_eq(&child.uts_ns, &parent.uts_ns) {
+    if let Some(ref ns) = clone_config.new_uts_ns {
+        child.uts_ns = Arc::clone(ns);
+    } else if !Arc::ptr_eq(&child.uts_ns, &parent.uts_ns) {
         child.uts_ns = parent.uts_ns.clone();
     }
-    if !Arc::ptr_eq(&child.cgroup_ns, &parent.cgroup_ns) {
+    if let Some(ref ns) = clone_config.new_cgroup_ns {
+        child.cgroup_ns = Arc::clone(ns);
+    } else if !Arc::ptr_eq(&child.cgroup_ns, &parent.cgroup_ns) {
         child.cgroup_ns = parent.cgroup_ns.clone();
     }
     // Time Namespace: child enters `parent.time_ns_for_children` (frozen at fork commit).
@@ -1839,8 +1962,8 @@ fn fork_prepare_child_state(
 
     // Finish every infallible PCB field before scheduler admission. The
     // reserved queue entry is non-runnable until its permit is committed.
-    child.clear_child_tid = tid_config.clear_child_tid;
-    child.set_child_tid = tid_config.set_child_tid;
+    child.clear_child_tid = clone_config.tid.clear_child_tid;
+    child.set_child_tid = clone_config.tid.set_child_tid;
     child.robust_list_head = 0;
     child.robust_list_len = 0;
     child.rseq_addr = 0;
@@ -1879,16 +2002,19 @@ fn fork_prepare_child_state(
     #[cfg(debug_assertions)]
     kprintln!("[FORKDIAG] FD3 charged");
 
-    Ok(PreparedForkState {
-        shared_ranges,
-        mmio_ranges,
-        child_fd_count,
-        charge_guard,
-        child_cpuset_id,
-        child_vdso_va,
-        timens_vdso_guard,
-        child_set_tid_plan,
-    })
+    Ok((
+        PreparedForkState {
+            shared_ranges,
+            mmio_ranges,
+            child_fd_count,
+            charge_guard,
+            child_cpuset_id,
+            child_vdso_va,
+            timens_vdso_guard,
+            child_set_tid_plan,
+        },
+        displaced_fs_state,
+    ))
 }
 
 /// Fork 的内部实现，便于错误处理和回滚
@@ -1897,27 +2023,30 @@ fn fork_inner(
     child_process: &ProcessArc,
     parent_root: usize,
     child_credentials: crate::process::Credentials,
-    tid_config: ForkChildTidConfig,
-) -> Result<(), ForkError> {
+    clone_config: &mut ForkCloneConfig,
+) -> Result<Option<crate::fs_context::FsContextState>, ForkError> {
     // Reject fork() while any mmap/munmap operation is in-flight.
     // mmap_regions now lives inside MmState behind parent.mm.
     // Lock ordering: Process (held) → MmState — never reverse.
     let _mm_fork_reservation = ForkMmReservation::acquire(Arc::clone(&parent.mm))?;
-    let PreparedForkState {
-        shared_ranges,
-        mmio_ranges,
-        child_fd_count,
-        mut charge_guard,
-        child_cpuset_id,
-        child_vdso_va,
-        mut timens_vdso_guard,
-        mut child_set_tid_plan,
-    } = fork_prepare_child_state(
+    let (
+        PreparedForkState {
+            shared_ranges,
+            mmio_ranges,
+            child_fd_count,
+            mut charge_guard,
+            child_cpuset_id,
+            child_vdso_va,
+            mut timens_vdso_guard,
+            mut child_set_tid_plan,
+        },
+        displaced_fs_state,
+    ) = fork_prepare_child_state(
         parent,
         child_process,
         parent_root,
         child_credentials,
-        tid_config,
+        clone_config,
     )?;
 
     // The parent-PTE COW transition is the COMMIT point.
@@ -2006,7 +2135,7 @@ fn fork_inner(
         parent.pid,
         committed_child_pid
     );
-    Ok(())
+    Ok(displaced_fs_state)
 }
 
 /// 清理失败的 fork 创建的部分子进程
@@ -3147,7 +3276,9 @@ pub unsafe fn handle_demand_page_fault(
                     }
                 }
 
-                if allow_private_demand && mm_state.elf_demand_segments.is_some() {
+                if allow_private_demand
+                    && (mm_state.elf_demand_segments.is_some() || !mm_state.file_regions.is_empty())
+                {
                     let elf_res =
                         probe_elf_demand_fault_locked(&mm_state, fault_addr, is_write, is_exec);
                     if !matches!(elf_res, SharedFaultResult::NotShared) {
@@ -3214,7 +3345,9 @@ pub unsafe fn handle_demand_page_fault(
             }
         }
 
-        if allow_private_demand && mm_state.elf_demand_segments.is_some() {
+        if allow_private_demand
+            && (mm_state.elf_demand_segments.is_some() || !mm_state.file_regions.is_empty())
+        {
             let elf_res = probe_elf_demand_fault_locked(&mm_state, fault_addr, is_write, is_exec);
             if !matches!(elf_res, SharedFaultResult::NotShared) {
                 return elf_res;
@@ -3355,19 +3488,45 @@ unsafe fn probe_elf_demand_fault_locked(
     is_exec: bool,
 ) -> SharedFaultResult {
     let page_base = fault_addr & !0xfff;
-    let Some(segs) = mm_state.elf_demand_segments.as_deref() else {
-        return SharedFaultResult::NotShared;
-    };
-    let Some(seg) = segs
-        .iter()
-        .find(|s| page_base >= s.page_base && page_base < s.page_end)
-    else {
+    let perm_ok = if let Some(seg) = mm_state.elf_demand_segments.as_deref().and_then(|segs| {
+        segs.iter()
+            .find(|s| page_base >= s.page_base && page_base < s.page_end)
+    }) {
+        !(is_write && !seg.prot_write) && !(is_exec && !seg.prot_exec)
+    } else if let Some((&vma_base, fr)) = mm_state.file_regions.range(..=page_base).next_back() {
+        let vma_end = vma_base.saturating_add(fr.len);
+        if page_base < vma_end
+            && fr.shared
+            && fr.shared_pages.is_none()
+            && fr.backing.mmio_phys_range().is_none()
+        {
+            let file_off = fr.file_offset.saturating_add((page_base - vma_base) as u64);
+            if file_off >= fr.mapped_eof {
+                // Wholly past EOF -> fall through so SIGBUS classification handles it.
+                return SharedFaultResult::NotShared;
+            }
+            match mm_state.mmap_regions.range(..=page_base).next_back() {
+                Some((&mb, &entry))
+                    if page_base < mb.saturating_add(entry.len())
+                        && !entry.is_prot_none()
+                        && !entry.has_transient()
+                        && !is_write
+                        && (!is_exec || entry.prot_exec()) =>
+                {
+                    true
+                }
+                _ => return SharedFaultResult::NotShared,
+            }
+        } else {
+            return SharedFaultResult::NotShared;
+        }
+    } else {
         return SharedFaultResult::NotShared;
     };
     if mm_state.fork_in_progress {
         return SharedFaultResult::Busy;
     }
-    if (is_write && !seg.prot_write) || (is_exec && !seg.prot_exec) {
+    if !perm_ok {
         return SharedFaultResult::NotShared;
     }
     // If a racing sibling thread already mapped this ELF page before we
@@ -3457,18 +3616,57 @@ pub fn handle_elf_demand_page_fault(
         if mm.mm_exec_gen != expected_exec_gen || mm.fork_in_progress {
             return Err(ElfDemandFaultError::Retry);
         }
-        let Some(segs) = mm.elf_demand_segments.as_deref() else {
+        let (backing, seg_vaddr, file_offset, filesz, prot_write, prot_exec) = if let Some(seg) =
+            mm.elf_demand_segments.as_deref().and_then(|segs| {
+                segs.iter()
+                    .find(|s| page_base >= s.page_base && page_base < s.page_end)
+            }) {
+            if (is_write && !seg.prot_write) || (is_exec && !seg.prot_exec) {
+                return Err(ElfDemandFaultError::Fatal);
+            }
+            (
+                Arc::clone(&seg.backing),
+                seg.seg_vaddr,
+                seg.file_offset,
+                seg.filesz,
+                seg.prot_write,
+                seg.prot_exec,
+            )
+        } else if let Some((&vma_base, fr)) = mm.file_regions.range(..=page_base).next_back() {
+            let vma_end = vma_base.saturating_add(fr.len);
+            if page_base >= vma_end
+                || !fr.shared
+                || fr.shared_pages.is_some()
+                || fr.backing.mmio_phys_range().is_some()
+            {
+                return Err(ElfDemandFaultError::Fatal);
+            }
+            let entry = mm
+                .mmap_regions
+                .range(..=page_base)
+                .next_back()
+                .and_then(|(&mb, &e)| (page_base < mb.saturating_add(e.len())).then_some(e))
+                .ok_or(ElfDemandFaultError::Fatal)?;
+            if entry.is_prot_none()
+                || entry.has_transient()
+                || is_write
+                || (is_exec && !entry.prot_exec())
+            {
+                return Err(ElfDemandFaultError::Fatal);
+            }
+            let file_len =
+                usize::try_from(fr.mapped_eof.saturating_sub(fr.file_offset)).unwrap_or(usize::MAX);
+            (
+                Arc::clone(&fr.backing),
+                vma_base,
+                fr.file_offset,
+                file_len.min(fr.len),
+                false,
+                entry.prot_exec(),
+            )
+        } else {
             return Err(ElfDemandFaultError::Fatal);
         };
-        let Some(seg) = segs
-            .iter()
-            .find(|s| page_base >= s.page_base && page_base < s.page_end)
-        else {
-            return Err(ElfDemandFaultError::Fatal);
-        };
-        if (is_write && !seg.prot_write) || (is_exec && !seg.prot_exec) {
-            return Err(ElfDemandFaultError::Fatal);
-        }
         let already_mapped = unsafe {
             mm::page_table::with_user_root_manager_sync(root_phys, user_root_phys, |mgr| {
                 (mgr.translate_with_flags(virt).is_some(), false)
@@ -3478,12 +3676,12 @@ pub fn handle_elf_demand_page_fault(
             return Ok(false);
         }
         (
-            Arc::clone(&seg.backing),
-            seg.seg_vaddr,
-            seg.file_offset,
-            seg.filesz,
-            seg.prot_write,
-            seg.prot_exec,
+            backing,
+            seg_vaddr,
+            file_offset,
+            filesz,
+            prot_write,
+            prot_exec,
             proc.cgroup_id,
         )
     };

@@ -21,9 +21,16 @@ use crate::signal::Signal;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 
-/// Linux x86_64 `struct termios` wire size in bytes (`NCCS = 32`).
-pub const TERMIOS_SIZE: usize = 60;
-const NCCS: usize = 32;
+/// Linux x86_64 kernel UAPI `struct termios` wire size in bytes (`NCCS = 19`,
+/// `include/uapi/asm-generic/termbits.h`: `4*u32 + u8 + [u8; 19] = 36`).
+/// Note: glibc's userspace `struct termios` is 60 bytes, but the kernel
+/// `TCGETS`/`TCSETS*` syscall ABI is strictly 36 bytes; writing 60 bytes
+/// overflows glibc/Go/musl stack buffers by 24 bytes.
+pub const TERMIOS_SIZE: usize = 36;
+/// Linux x86_64 kernel UAPI `struct termios2` wire size in bytes
+/// (`TCGETS2`/`TCSETS2*`: 36-byte `termios` + `c_ispeed: u32` + `c_ospeed: u32` = 44).
+pub const TERMIOS2_SIZE: usize = 44;
+const NCCS: usize = 19;
 
 // Input flags (`c_iflag`)
 pub const ICRNL: u32 = 0x0100;
@@ -112,10 +119,7 @@ impl ConsoleTermios {
         out[8..12].copy_from_slice(&self.c_cflag.to_ne_bytes());
         out[12..16].copy_from_slice(&self.c_lflag.to_ne_bytes());
         out[16] = self.c_line;
-        out[17..49].copy_from_slice(&self.c_cc);
-        // bytes 49..52 are struct padding (stay zero)
-        out[52..56].copy_from_slice(&self.c_ispeed.to_ne_bytes());
-        out[56..60].copy_from_slice(&self.c_ospeed.to_ne_bytes());
+        out[17..36].copy_from_slice(&self.c_cc);
         out
     }
 
@@ -126,9 +130,7 @@ impl ConsoleTermios {
         let c_lflag = u32::from_ne_bytes([raw[12], raw[13], raw[14], raw[15]]);
         let c_line = raw[16];
         let mut c_cc = [0u8; NCCS];
-        c_cc.copy_from_slice(&raw[17..49]);
-        let c_ispeed = u32::from_ne_bytes([raw[52], raw[53], raw[54], raw[55]]);
-        let c_ospeed = u32::from_ne_bytes([raw[56], raw[57], raw[58], raw[59]]);
+        c_cc.copy_from_slice(&raw[17..36]);
         Self {
             c_iflag,
             c_oflag,
@@ -136,9 +138,25 @@ impl ConsoleTermios {
             c_lflag,
             c_line,
             c_cc,
-            c_ispeed,
-            c_ospeed,
+            c_ispeed: B38400,
+            c_ospeed: B38400,
         }
+    }
+
+    pub fn to_termios2_bytes(&self) -> [u8; TERMIOS2_SIZE] {
+        let mut out = [0u8; TERMIOS2_SIZE];
+        out[0..TERMIOS_SIZE].copy_from_slice(&self.to_bytes());
+        out[36..40].copy_from_slice(&self.c_ispeed.to_ne_bytes());
+        out[40..44].copy_from_slice(&self.c_ospeed.to_ne_bytes());
+        out
+    }
+
+    pub fn from_termios2_bytes(raw: &[u8; TERMIOS2_SIZE]) -> Self {
+        let base: &[u8; TERMIOS_SIZE] = raw[0..TERMIOS_SIZE].try_into().unwrap();
+        let mut parsed = Self::from_bytes(base);
+        parsed.c_ispeed = u32::from_ne_bytes([raw[36], raw[37], raw[38], raw[39]]);
+        parsed.c_ospeed = u32::from_ne_bytes([raw[40], raw[41], raw[42], raw[43]]);
+        parsed
     }
 
     const fn pack_rx_config(&self) -> u64 {
@@ -184,14 +202,35 @@ pub fn fg_pgid() -> ProcessId {
     CONSOLE_FG_PGID.load(Ordering::Acquire)
 }
 
-/// Serialize the current console `struct termios` for `TCGETS`.
+/// Serialize the current console `struct termios` for `TCGETS` (36 bytes).
 pub fn get_termios_bytes() -> [u8; TERMIOS_SIZE] {
     CONSOLE_TERMIOS.lock().to_bytes()
 }
 
-/// Update the console `struct termios` for `TCSETS`/`TCSETSW`/`TCSETSF`.
+/// Serialize the current console `struct termios2` for `TCGETS2` (44 bytes).
+pub fn get_termios2_bytes() -> [u8; TERMIOS2_SIZE] {
+    CONSOLE_TERMIOS.lock().to_termios2_bytes()
+}
+
+/// Update the console `struct termios` for `TCSETS`/`TCSETSW`/`TCSETSF` (36 bytes).
 pub fn set_termios_bytes(raw: &[u8; TERMIOS_SIZE], flush_input: bool) {
     let parsed = ConsoleTermios::from_bytes(raw);
+    {
+        let mut guard = CONSOLE_TERMIOS.lock();
+        let mut updated = parsed;
+        updated.c_ispeed = guard.c_ispeed;
+        updated.c_ospeed = guard.c_ospeed;
+        *guard = updated;
+    }
+    RX_CONFIG.store(parsed.pack_rx_config(), Ordering::Release);
+    if flush_input {
+        flush_console_input();
+    }
+}
+
+/// Update the console `struct termios2` for `TCSETS2`/`TCSETSW2`/`TCSETSF2` (44 bytes).
+pub fn set_termios2_bytes(raw: &[u8; TERMIOS2_SIZE], flush_input: bool) {
+    let parsed = ConsoleTermios::from_termios2_bytes(raw);
     {
         let mut guard = CONSOLE_TERMIOS.lock();
         *guard = parsed;
@@ -517,6 +556,18 @@ mod tests {
         assert_eq!(parsed.c_cc[VINTR], 0x03);
         assert_eq!(parsed.c_cc[VQUIT], 0x1C);
         assert_eq!(parsed.c_cc[VSUSP], 0x1A);
+    }
+
+    #[test]
+    fn termios_36_byte_and_termios2_44_byte_linux_uapi_layout() {
+        assert_eq!(TERMIOS_SIZE, 36);
+        assert_eq!(TERMIOS2_SIZE, 44);
+        let def = ConsoleTermios::posix_default();
+        let t2 = def.to_termios2_bytes();
+        assert_eq!(t2.len(), 44);
+        assert_eq!(&t2[..36], &def.to_bytes()[..36]);
+        let parsed = ConsoleTermios::from_termios2_bytes(&t2);
+        assert_eq!(parsed, def);
     }
 
     #[test]

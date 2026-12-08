@@ -444,6 +444,15 @@ pub trait Inode: Send + Sync {
         self.stat().map(|s| s.mode.is_symlink()).unwrap_or(false)
     }
 
+    /// True for Linux "magic links" (`nd_jump_link`: `/proc/[pid]/fd/*`,
+    /// `/proc/[pid]/exe`, `/proc/[pid]/root`, `/proc/[pid]/cwd`,
+    /// `/proc/[pid]/ns/*`, `/dev/fd/*`) blocked by `RESOLVE_NO_MAGICLINKS`.
+    /// Regular procfs string symlinks (`/proc/self`, `/proc/thread-self`) are
+    /// NOT magic links on Linux and return `false`.
+    fn is_magiclink(&self) -> bool {
+        false
+    }
+
     /// Read directory entries
     ///
     /// # Arguments
@@ -2589,7 +2598,9 @@ impl FileHandle {
 
         let mut offset = self.offset.lock();
         let n = self.inode.read_at(*offset, buf)?;
-        *offset += n as u64;
+        if self.seekable {
+            *offset += n as u64;
+        }
         drop(offset);
         if n > 0 {
             crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
@@ -2680,8 +2691,10 @@ impl FileHandle {
             return Ok(n);
         }
 
-        // O_APPEND uses inode-level atomic append primitive
-        if flags.is_append() {
+        // O_APPEND uses inode-level atomic append primitive for seekable files.
+        // Non-seekable character devices (e.g. /dev/console, /dev/null, /dev/tty)
+        // have no EOF concept and fall through to `write_at` as in Linux.
+        if flags.is_append() && self.seekable {
             // Keep this open file description's offset lock across
             // EOF selection, I/O, and final offset publication. Independent
             // handles serialize at the inode; clones serialize here.
@@ -2711,7 +2724,9 @@ impl FileHandle {
         } else {
             self.inode.write_buffered_at(*offset, data)?
         };
-        *offset += n as u64;
+        if self.seekable {
+            *offset += n as u64;
+        }
         drop(offset);
         if n > 0 {
             crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
@@ -2778,20 +2793,47 @@ impl FileHandle {
             return Err(FsError::Seek);
         }
 
-        // For SEEK_END, compute file size BEFORE taking the SharedFileOffset
-        // spinlock so blocking filesystems (FUSE) never sleep under the lock.
-        if matches!(whence, crate::types::SeekWhence::End) {
+        // For SEEK_END / SEEK_DATA / SEEK_HOLE, compute file size BEFORE taking
+        // the SharedFileOffset spinlock so blocking filesystems (FUSE) never
+        // sleep under the lock.
+        if matches!(
+            whence,
+            crate::types::SeekWhence::End
+                | crate::types::SeekWhence::Data
+                | crate::types::SeekWhence::Hole
+        ) {
             if !self.seekable {
-                // Linux dcache_dir_lseek rejects SEEK_END on directory fds.
+                // Linux dcache_dir_lseek rejects SEEK_END/DATA/HOLE on directory fds.
                 return Err(FsError::Invalid);
             }
             let stat = self.inode.stat()?;
-            let size = stat.size as i64;
-            let new = size.checked_add(off).ok_or(FsError::Invalid)?;
-            if new < 0 {
-                return Err(FsError::Invalid);
-            }
-            let new_offset = new as u64;
+            let new_offset = match whence {
+                crate::types::SeekWhence::End => {
+                    let size = stat.size as i64;
+                    let new = size.checked_add(off).ok_or(FsError::Invalid)?;
+                    if new < 0 {
+                        return Err(FsError::Invalid);
+                    }
+                    new as u64
+                }
+                crate::types::SeekWhence::Data => {
+                    // Linux simple/dense SEEK_DATA: if 0 <= off < size, data
+                    // starts at `off`; otherwise ENXIO.
+                    if off < 0 || (off as u64) >= stat.size {
+                        return Err(FsError::NoDevice);
+                    }
+                    off as u64
+                }
+                crate::types::SeekWhence::Hole => {
+                    // Linux simple/dense SEEK_HOLE: virtual hole begins at EOF
+                    // (`stat.size`) if 0 <= off < size; otherwise ENXIO.
+                    if off < 0 || (off as u64) >= stat.size {
+                        return Err(FsError::NoDevice);
+                    }
+                    stat.size
+                }
+                _ => unreachable!(),
+            };
             *self.offset.lock() = new_offset;
             return Ok(new_offset);
         }
@@ -2812,7 +2854,9 @@ impl FileHandle {
                 }
                 new as u64
             }
-            crate::types::SeekWhence::End => unreachable!(),
+            crate::types::SeekWhence::End
+            | crate::types::SeekWhence::Data
+            | crate::types::SeekWhence::Hole => unreachable!(),
         };
 
         *offset = new_offset;
@@ -3020,7 +3064,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         // non-O_SYNC writes so ext2 buffered writeback and multi-FD append
         // atomicity are preserved identically.
         let mut offset = self.offset.lock();
-        if cur_flags.is_append() {
+        if cur_flags.is_append() && self.seekable {
             let (written, final_offset) = if sync {
                 self.inode.append_write(buf)
             } else {
@@ -3219,9 +3263,10 @@ impl FileOps for FileHandle {
         if !self.seekable && !dir_seek {
             return Some(Err(SyscallError::EINVAL));
         }
-        // SEEK_END(2) on regular files requires `inode.stat()` outside Process lock;
-        // on directories Linux rejects SEEK_END with EINVAL.
-        if whence == 2 {
+        // SEEK_END(2), SEEK_DATA(3), SEEK_HOLE(4) on regular files require
+        // `inode.stat()` outside Process lock; on directories Linux rejects them
+        // with EINVAL.
+        if matches!(whence, 2..=4) {
             if !self.seekable {
                 return Some(Err(SyscallError::EINVAL));
             }
@@ -4030,7 +4075,7 @@ impl FileOps for FileHandle {
             return Some(Err(SyscallError::EBUSY));
         }
         self.offset.with_offset_mut(|offset| {
-            if cur_flags.is_append() {
+            if cur_flags.is_append() && self.seekable {
                 match self.inode.append_write(data) {
                     Ok((written, final_offset)) => {
                         if written > 0 {

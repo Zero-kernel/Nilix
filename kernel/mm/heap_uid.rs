@@ -57,11 +57,44 @@ pub(super) const MAX_UID_DOMAINS: usize = 64;
 /// `execve` with spurious ENOMEM while `UID_NON_EXEC_BYTES` and
 /// `UID_BLOCKING_IO_BYTES` anti-DoS ceilings remain unchanged.
 #[inline]
+fn runtime_uid_non_exec_bytes() -> usize {
+    let scale = super::admission_scale();
+    if scale >= 2 {
+        UID_NON_EXEC_BYTES
+            .saturating_mul(scale.min(8))
+            .min(super::runtime_admitted_heap_bytes() / 2)
+    } else {
+        UID_NON_EXEC_BYTES
+    }
+}
+
+#[inline]
 fn runtime_uid_total_bytes() -> usize {
     if super::admission_scale() >= 2 {
-        UID_NON_EXEC_BYTES + crate::heap_budget::EXEC_TRANSACTION_PEAK_BYTES
+        runtime_uid_non_exec_bytes().saturating_add(crate::heap_budget::EXEC_TRANSACTION_PEAK_BYTES)
     } else {
         UID_HEAP_BYTES
+    }
+}
+
+#[inline]
+fn runtime_uid_blocking_io_bytes() -> usize {
+    let scale = super::admission_scale();
+    if scale >= 2 {
+        UID_BLOCKING_IO_BYTES.saturating_mul(scale.min(4))
+    } else {
+        UID_BLOCKING_IO_BYTES
+    }
+}
+
+#[inline]
+fn runtime_uid_class_limit(class: HeapClass) -> usize {
+    if class == HeapClass::Exec {
+        class.limit_bytes()
+    } else if super::admission_scale() >= 2 {
+        class.runtime_limit_bytes() / 8 * 7
+    } else {
+        class.limit_bytes() / 8 * 7
     }
 }
 
@@ -143,20 +176,26 @@ impl UidLease {
             .total
             .try_charge_with_limit(bytes, runtime_uid_total_bytes())
             .map_err(|_| HeapAdmissionError::UidLimit)?;
-        if class != HeapClass::Exec && budget.non_exec.try_charge(bytes).is_err() {
+        if class != HeapClass::Exec
+            && budget
+                .non_exec
+                .try_charge_with_limit(bytes, runtime_uid_non_exec_bytes())
+                .is_err()
+        {
             budget.total.release(bytes);
             return Err(HeapAdmissionError::UidLimit);
         }
-        let limit = if class == HeapClass::Exec {
-            class.limit_bytes()
-        } else {
-            class.limit_bytes() / 8 * 7
-        };
+        let limit = runtime_uid_class_limit(class);
         if super::add_reserved(&budget.classes[class.index()], bytes, limit).is_err() {
             budget.release_total(class, bytes);
             return Err(HeapAdmissionError::UidClassLimit);
         }
-        if class == HeapClass::BlockingIo && budget.blocking_io.try_charge(bytes).is_err() {
+        if class == HeapClass::BlockingIo
+            && budget
+                .blocking_io
+                .try_charge_with_limit(bytes, runtime_uid_blocking_io_bytes())
+                .is_err()
+        {
             super::subtract_reserved(&budget.classes[class.index()], bytes)
                 .expect("UID class rollback");
             budget.release_total(class, bytes);

@@ -5812,6 +5812,18 @@ pub(super) fn sys_mmap(
                     fr.file_offset,
                 )
                 .map(|frames| (frames, None))
+            } else if !page_flags.contains(x86_64::structures::paging::PageTableFlags::WRITABLE)
+                && !fr.backing.is_writable()
+                && !shape.populate
+                && !lock_future
+                && length_aligned > 2 * 1024 * 1024
+            {
+                // Linux `mm/filemap.c` demand-paged read-only `MAP_SHARED` file
+                // mapping (e.g. OpenJDK 25 139 MiB `lib/modules` jimage):
+                // avoid eagerly allocating tens of thousands of PageCacheEntry
+                // slots during `mmap()`; faults materialize individual 4 KiB
+                // pages on demand via `handle_elf_demand_page_fault`.
+                Ok((vec::Vec::new(), None))
             } else {
                 populate_file_shared_pages(
                     base,

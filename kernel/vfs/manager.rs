@@ -726,6 +726,8 @@ fn vfs_lseek_callback(
             0 => SeekWhence::Set,
             1 => SeekWhence::Cur,
             2 => SeekWhence::End,
+            3 => SeekWhence::Data,
+            4 => SeekWhence::Hole,
             _ => return Err(SyscallError::EINVAL),
         };
 
@@ -737,12 +739,14 @@ fn vfs_lseek_callback(
                     SyscallError::EINVAL
                 }
             }
+            FsError::NoDevice => SyscallError::ENXIO,
             FsError::Invalid => SyscallError::EINVAL,
             _ => SyscallError::EIO,
         })
     } else {
-        // Not a VFS FileHandle (e.g., pipe), seek not supported
-        Err(SyscallError::EINVAL)
+        // Not a seekable VFS FileHandle (e.g., pipe, socket, eventfd, timerfd,
+        // signalfd, epoll): POSIX/Linux lseek(2) always returns ESPIPE.
+        Err(SyscallError::ESPIPE)
     }
 }
 

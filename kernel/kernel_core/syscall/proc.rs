@@ -226,29 +226,22 @@ pub(super) const CLONE_NEWUTS: u64 = crate::CLONE_NEWUTS;
 pub(super) const CLONE_NEWCGROUP: u64 = crate::CLONE_NEWCGROUP;
 
 // Bitmask of flags incompatible with non-CLONE_VM fork path.
-// Fork creates an independent child with COW address space, inherited namespaces,
-// and independent fd_table/TLS state. `CLONE_CHILD_SETTID` and
-// `CLONE_CHILD_CLEARTID` ARE supported (used by glibc `_Fork()` / `fork()`):
-// `sys_fork_with_parent_and_tid` writes the child's namespace-local TID into the
-// child's own address space (breaking COW without touching the parent's page)
-// and records `clear_child_tid` on the child PCB. Isolation flags (`CLONE_NEW*`),
-// sharing flags (`CLONE_FS`/`FILES`/`SIGHAND`), `CLONE_SETTLS`,
-// `CLONE_PARENT_SETTID`, `CLONE_VFORK`, `CLONE_THREAD`, and a non-null alternate
-// stack remain rejected with `EINVAL` rather than silently discarded.
-pub(super) const NON_VM_INCOMPATIBLE: u64 = CLONE_NEWNS
+// Fork creates an independent child with COW address space, independent
+// fd_table/TLS state, optional `CLONE_CHILD_SETTID`/`CLONE_CHILD_CLEARTID`
+// (glibc `_Fork()`), optional `CLONE_PARENT_SETTID`, optional alternate stack,
+// and full `CLONE_NEW*` namespace isolation (container runtimes `crun`/`runc`/
+// `unshare -f`). Sharing flags (`CLONE_FS`/`FILES`/`SIGHAND`), `CLONE_SETTLS`,
+// `CLONE_VFORK`, and `CLONE_THREAD` remain rejected with `EINVAL`.
+pub(super) const NON_VM_INCOMPATIBLE: u64 =
+    CLONE_SETTLS | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_VFORK | CLONE_THREAD;
+
+const CLONE_NEW_ALL: u64 = CLONE_NEWNS
     | CLONE_NEWUTS
     | CLONE_NEWCGROUP
     | CLONE_NEWIPC
     | CLONE_NEWNET
     | CLONE_NEWUSER
-    | CLONE_NEWPID
-    | CLONE_SETTLS
-    | CLONE_PARENT_SETTID
-    | CLONE_FS
-    | CLONE_FILES
-    | CLONE_SIGHAND
-    | CLONE_VFORK
-    | CLONE_THREAD;
+    | CLONE_NEWPID;
 
 /// step 7: thread groups (CLONE_SIGHAND|CLONE_THREAD, which
 /// sys_clone requires to come with CLONE_VM) plus CLONE_FS and, inside a thread
@@ -262,8 +255,11 @@ pub(super) const SUPPORTED_CLONE_FLAGS: u64 = BASE_CLONE_FLAGS
     | CLONE_SYSVSEM
     | CLONE_DETACHED;
 
+pub(super) const CLONE_PARENT: u64 = 0x0000_8000;
+
 pub(super) const BASE_CLONE_FLAGS: u64 = CLONE_VM
     | CLONE_VFORK
+    | CLONE_PARENT
     | CLONE_SETTLS
     | CLONE_PARENT_SETTID
     | CLONE_CHILD_CLEARTID
@@ -313,8 +309,9 @@ mod clone_contract_tests {
             CLONE_VM | CLONE_VFORK | CLONE_EXIT_SIGCHLD
         ));
         assert!(clone_flags_supported(CLONE_EXIT_SIGCHLD));
-        // CLONE_PTRACE, CLONE_PARENT, and unsupported exit signals stay outside the set.
-        for flag in [0x0000_2000, 0x0000_8000, 9] {
+        assert!(clone_flags_supported(CLONE_PARENT | CLONE_EXIT_SIGCHLD));
+        // CLONE_PTRACE and unsupported exit signals stay outside the set.
+        for flag in [0x0000_2000, 9] {
             assert!(!clone_flags_supported(CLONE_VM | flag));
         }
     }
@@ -470,13 +467,22 @@ mod clone_contract_tests {
         let glibc_fork_flags = CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID | CLONE_EXIT_SIGCHLD;
         assert!(clone_flags_supported(glibc_fork_flags));
         assert_eq!(glibc_fork_flags & NON_VM_INCOMPATIBLE, 0);
-        // Unsupported non-VM flags must remain rejected.
+        // Container runtimes (`crun`/`runc`/`unshare -f`) pass `CLONE_NEW*` without `CLONE_VM`.
         for flag in [
-            CLONE_SETTLS,
-            CLONE_PARENT_SETTID,
             CLONE_NEWNS,
             CLONE_NEWPID,
             CLONE_NEWUSER,
+            CLONE_NEWIPC,
+            CLONE_NEWUTS,
+            CLONE_NEWNET,
+            CLONE_NEWCGROUP,
+            CLONE_PARENT_SETTID,
+        ] {
+            assert_eq!(flag & NON_VM_INCOMPATIBLE, 0);
+        }
+        // Unsupported non-VM flags must remain rejected.
+        for flag in [
+            CLONE_SETTLS,
             CLONE_FS,
             CLONE_FILES,
             CLONE_SIGHAND,
@@ -485,6 +491,29 @@ mod clone_contract_tests {
         ] {
             assert_ne!(flag & NON_VM_INCOMPATIBLE, 0);
         }
+    }
+
+    #[test]
+    fn clone_parent_supported_without_vm_and_rejected_with_exit_signal_in_clone3() {
+        assert!(clone_flags_supported(CLONE_PARENT | CLONE_EXIT_SIGCHLD));
+        assert_eq!(CLONE_PARENT & NON_VM_INCOMPATIBLE, 0);
+        // clone3 forbids exit_signal != 0 alongside CLONE_PARENT (Linux kernel/fork.c).
+        assert_eq!(
+            validate_clone3_args(&CloneArgs {
+                flags: CLONE_PARENT,
+                exit_signal: 17,
+                ..Default::default()
+            }),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            validate_clone3_args(&CloneArgs {
+                flags: CLONE_PARENT,
+                exit_signal: 0,
+                ..Default::default()
+            }),
+            Ok((CLONE_PARENT, 0))
+        );
     }
 }
 
@@ -747,6 +776,15 @@ pub(super) fn sys_clone(
         return Err(SyscallError::EINVAL);
     }
 
+    // Linux `copy_process`: CLONE_PARENT cannot be combined with CLONE_NEWUSER or CLONE_NEWPID.
+    if flags & CLONE_PARENT != 0 && flags & (CLONE_NEWUSER | CLONE_NEWPID) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    // Currently CLONE_PARENT is supported on the non-CLONE_VM fork path (used by `runc` nsexec).
+    if flags & CLONE_PARENT != 0 && flags & CLONE_VM != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+
     // When CLONE_NEWUSER is present alongside other namespace flags,
     // skip privilege checks for those flags. Linux processes CLONE_NEWUSER first,
     // granting capabilities within the new user namespace. We match this behavior
@@ -861,38 +899,263 @@ pub(super) fn sys_clone(
         0
     };
 
-    // Fast non-CLONE_VM fork delegation (musl `fork()` / `clone3(SIGCHLD)`):
-    // check SCHED_DEADLINE, sync live FS_BASE, enforce NON_VM_INCOMPATIBLE / stack
-    // validation, and delegate directly to `sys_fork_with_parent` BEFORE running
-    // the full CLONE_VM parent snapshot (`fd_table`, `cap_table`, 9 namespace Arcs)
-    // that the non-CLONE_VM branch would immediately discard.
+    // Non-CLONE_VM fork / container-clone delegation:
+    // Fast path for plain `fork()` / glibc `_Fork()` (no `CLONE_NEW*`, no alternate
+    // stack, no `CLONE_PARENT_SETTID`) skips namespace construction; container
+    // `clone(CLONE_NEW* | SIGCHLD, stack)` prepares requested namespaces and
+    // delegates to `sys_fork_with_parent_and_clone_config`.
     if flags & CLONE_VM == 0 {
-        {
+        if (flags & NON_VM_INCOMPATIBLE) != 0 {
+            return Err(SyscallError::EINVAL);
+        }
+        if flags & CLONE_PARENT_SETTID != 0 {
+            if parent_tid.is_null() {
+                return Err(SyscallError::EFAULT);
+            }
+            validate_user_ptr(parent_tid as *const u8, core::mem::size_of::<i32>())?;
+        }
+        let needs_ns_or_stack = (flags & CLONE_NEW_ALL) != 0
+            || (flags & CLONE_PARENT) != 0
+            || !stack.is_null()
+            || (flags & CLONE_PARENT_SETTID) != 0;
+        if !needs_ns_or_stack {
+            {
+                let mut parent = parent_arc.lock();
+                if parent.sched_policy == 6 && !parent.sched_reset_on_fork {
+                    return Err(SyscallError::EAGAIN);
+                }
+                if current_fs_base != 0 {
+                    parent.fs_base = current_fs_base;
+                }
+            }
+            let tid_config = crate::fork::ForkChildTidConfig {
+                set_child_tid: if flags & CLONE_CHILD_SETTID != 0 {
+                    child_tid as u64
+                } else {
+                    0
+                },
+                clear_child_tid: if flags & CLONE_CHILD_CLEARTID != 0 {
+                    child_tid as u64
+                } else {
+                    0
+                },
+            };
+            match crate::fork::sys_fork_with_parent_and_tid(parent_arc, tid_config) {
+                Ok((_child_pid, parent_view_pid)) => return Ok(parent_view_pid),
+                Err(e) => {
+                    use crate::fork::ForkError;
+                    return Err(match e {
+                        ForkError::CgroupPidsLimitExceeded
+                        | ForkError::CgroupFilesLimitExceeded
+                        | ForkError::MmapTransientState
+                        | ForkError::CredentialBusy
+                        | ForkError::SchedulerAdmissionFailed => SyscallError::EAGAIN,
+                        ForkError::SecurityDenied => SyscallError::EPERM,
+                        ForkError::NamespaceTranslationFailed
+                        | ForkError::InvalidUserFrame
+                        | ForkError::InvalidChildTid => SyscallError::EFAULT,
+                        _ => SyscallError::ENOMEM,
+                    });
+                }
+            }
+        }
+
+        let (
+            p_cgroup_id,
+            p_fs,
+            p_pid_ns_for_children,
+            p_mount_ns,
+            p_ipc_ns_for_children,
+            p_net_ns_for_children,
+            p_user_ns_for_children,
+            p_uts_ns,
+            p_cgroup_ns,
+        ) = {
             let mut parent = parent_arc.lock();
+            if creating_user_ns && parent.fs.is_chrooted() {
+                return Err(SyscallError::EPERM);
+            }
             if parent.sched_policy == 6 && !parent.sched_reset_on_fork {
                 return Err(SyscallError::EAGAIN);
             }
             if current_fs_base != 0 {
                 parent.fs_base = current_fs_base;
             }
-        }
-        if (flags & NON_VM_INCOMPATIBLE) != 0 || !stack.is_null() {
-            return Err(SyscallError::EINVAL);
-        }
-        let tid_config = crate::fork::ForkChildTidConfig {
-            set_child_tid: if flags & CLONE_CHILD_SETTID != 0 {
-                child_tid as u64
-            } else {
-                0
-            },
-            clear_child_tid: if flags & CLONE_CHILD_CLEARTID != 0 {
-                child_tid as u64
-            } else {
-                0
-            },
+            (
+                parent.cgroup_id,
+                Arc::clone(&parent.fs),
+                parent.pid_ns_for_children.clone(),
+                parent.mount_ns.clone(),
+                parent.ipc_ns_for_children.clone(),
+                parent.net_ns_for_children.clone(),
+                parent.user_ns_for_children.clone(),
+                parent.uts_ns.clone(),
+                parent.cgroup_ns.clone(),
+            )
         };
-        match crate::fork::sys_fork_with_parent_and_tid(parent_arc, tid_config) {
-            Ok((_child_pid, parent_view_pid)) => return Ok(parent_view_pid),
+
+        let new_user_ns = if flags & CLONE_NEWUSER != 0 {
+            Some(
+                crate::user_namespace::clone_user_namespace(p_user_ns_for_children.clone())
+                    .map_err(|e| match e {
+                        crate::user_namespace::UserNsError::MaxDepthExceeded
+                        | crate::user_namespace::UserNsError::MaxNamespaces => SyscallError::EAGAIN,
+                        _ => SyscallError::ENOMEM,
+                    })?,
+            )
+        } else {
+            None
+        };
+
+        let (new_mount_ns, mut new_mount_table_guard, new_mount_fs_state, new_mount_fs_permit) =
+            if flags & CLONE_NEWNS != 0 {
+                let owner_user_ns = new_user_ns
+                    .as_ref()
+                    .unwrap_or(&p_user_ns_for_children)
+                    .clone();
+                let ns = crate::mount_namespace::clone_namespace_with_owner(
+                    p_mount_ns.clone(),
+                    owner_user_ns,
+                )
+                .map_err(|e| match e {
+                    crate::mount_namespace::MountNsError::MaxDepthExceeded => SyscallError::EAGAIN,
+                    _ => SyscallError::ENOMEM,
+                })?;
+                materialize_namespace(&p_mount_ns).map_err(|_| SyscallError::ENOMEM)?;
+                materialize_namespace(&ns).map_err(|_| SyscallError::ENOMEM)?;
+                let guard = PreparedMountTableGuard {
+                    ns: Arc::clone(&ns),
+                    armed: true,
+                };
+                let (parent_fs_state, parent_fs_umask) = p_fs.snapshot();
+                let bindings = (crate::fs_context::callbacks()?.namespace_bindings)(
+                    &p_mount_ns,
+                    &ns,
+                    &parent_fs_state,
+                )?;
+                (
+                    Some(ns),
+                    Some(guard),
+                    Some((bindings.state, parent_fs_umask)),
+                    Some(bindings.permit),
+                )
+            } else {
+                (None, None, None, None)
+            };
+
+        let new_ipc_ns = if flags & CLONE_NEWIPC != 0 {
+            Some(
+                crate::ipc_namespace::clone_ipc_namespace(p_ipc_ns_for_children.clone()).map_err(
+                    |e| match e {
+                        crate::ipc_namespace::IpcNsError::MaxDepthExceeded
+                        | crate::ipc_namespace::IpcNsError::MaxNamespaces => SyscallError::EAGAIN,
+                        _ => SyscallError::ENOMEM,
+                    },
+                )?,
+            )
+        } else {
+            None
+        };
+
+        let new_uts_ns = if flags & CLONE_NEWUTS != 0 {
+            Some(
+                crate::uts_namespace::clone_uts_namespace(p_uts_ns.clone()).map_err(
+                    |e| match e {
+                        crate::uts_namespace::UtsNsError::MaxDepthExceeded
+                        | crate::uts_namespace::UtsNsError::MaxNamespaces
+                        | crate::uts_namespace::UtsNsError::NamespaceIdOverflow => {
+                            SyscallError::EAGAIN
+                        }
+                        _ => SyscallError::ENOMEM,
+                    },
+                )?,
+            )
+        } else {
+            None
+        };
+
+        let new_cgroup_ns = if flags & CLONE_NEWCGROUP != 0 {
+            Some(
+                crate::cgroup_namespace::clone_cgroup_namespace(p_cgroup_ns.clone(), p_cgroup_id)
+                    .map_err(|e| match e {
+                    crate::cgroup_namespace::CgroupNsError::MaxDepthExceeded
+                    | crate::cgroup_namespace::CgroupNsError::MaxNamespaces
+                    | crate::cgroup_namespace::CgroupNsError::NamespaceIdOverflow => {
+                        SyscallError::EAGAIN
+                    }
+                    _ => SyscallError::ENOMEM,
+                })?,
+            )
+        } else {
+            None
+        };
+
+        let new_net_ns = if flags & CLONE_NEWNET != 0 {
+            Some(
+                crate::net_namespace::clone_net_namespace(p_net_ns_for_children.clone()).map_err(
+                    |e| match e {
+                        crate::net_namespace::NetNsError::MaxDepthExceeded
+                        | crate::net_namespace::NetNsError::MaxNamespaces => SyscallError::EAGAIN,
+                        _ => SyscallError::ENOMEM,
+                    },
+                )?,
+            )
+        } else {
+            None
+        };
+
+        let new_pid_ns = if flags & CLONE_NEWPID != 0 {
+            Some(
+                crate::pid_namespace::PidNamespace::new_child(Arc::clone(&p_pid_ns_for_children))
+                    .map_err(|e| match e {
+                    crate::pid_namespace::PidNamespaceError::MaxDepthExceeded
+                    | crate::pid_namespace::PidNamespaceError::MaxNamespaces => {
+                        SyscallError::EAGAIN
+                    }
+                    _ => SyscallError::ENOMEM,
+                })?,
+            )
+        } else {
+            None
+        };
+
+        let clone_config = crate::fork::ForkCloneConfig {
+            tid: crate::fork::ForkChildTidConfig {
+                set_child_tid: if flags & CLONE_CHILD_SETTID != 0 {
+                    child_tid as u64
+                } else {
+                    0
+                },
+                clear_child_tid: if flags & CLONE_CHILD_CLEARTID != 0 {
+                    child_tid as u64
+                } else {
+                    0
+                },
+            },
+            stack_top: stack as u64,
+            clone_parent: (flags & CLONE_PARENT) != 0,
+            new_pid_ns: new_pid_ns.clone(),
+            new_mount_ns: new_mount_ns.clone(),
+            new_mount_fs_state,
+            new_ipc_ns: new_ipc_ns.clone(),
+            new_uts_ns: new_uts_ns.clone(),
+            new_cgroup_ns: new_cgroup_ns.clone(),
+            new_net_ns: new_net_ns.clone(),
+            new_user_ns: new_user_ns.clone(),
+        };
+
+        match crate::fork::sys_fork_with_parent_and_clone_config(parent_arc, clone_config) {
+            Ok((_child_pid, parent_view_pid)) => {
+                if let Some(ref mut guard) = new_mount_table_guard {
+                    guard.commit();
+                }
+                drop(new_mount_fs_permit);
+                if flags & CLONE_PARENT_SETTID != 0 {
+                    let tid_i32 = parent_view_pid as i32;
+                    let _ = copy_to_user(parent_tid as *mut u8, &tid_i32.to_ne_bytes());
+                }
+                return Ok(parent_view_pid);
+            }
             Err(e) => {
                 use crate::fork::ForkError;
                 return Err(match e {
@@ -905,6 +1168,7 @@ pub(super) fn sys_clone(
                     ForkError::NamespaceTranslationFailed
                     | ForkError::InvalidUserFrame
                     | ForkError::InvalidChildTid => SyscallError::EFAULT,
+                    ForkError::InvalidCloneParent => SyscallError::EINVAL,
                     _ => SyscallError::ENOMEM,
                 });
             }
@@ -955,6 +1219,7 @@ pub(super) fn sys_clone(
         parent_cap_table_clone,       // cap_table clone under parent lock
         parent_files_table,           // Shared under CLONE_FILES
         parent_environ_snapshot,      // /proc/<pid>/environ snapshot under parent lock
+        parent_cmdline_snapshot,      // /proc/<pid>/cmdline snapshot under parent lock
     ) = {
         let mut parent = parent_arc.lock();
         if creating_user_ns && parent.fs.is_chrooted() {
@@ -1088,6 +1353,15 @@ pub(super) fn sys_clone(
         } else {
             mm::AdmittedVec::new(mm::HeapClass::CoreProcess)
         };
+        let cmdline_snapshot = if !parent.cmdline.is_empty() {
+            mm::AdmittedVec::try_copy_from_slice(
+                mm::HeapClass::CoreProcess,
+                parent.cmdline.as_slice(),
+            )
+            .unwrap_or_else(|_| mm::AdmittedVec::new(mm::HeapClass::CoreProcess))
+        } else {
+            mm::AdmittedVec::new(mm::HeapClass::CoreProcess)
+        };
 
         (
             parent.memory_space,
@@ -1142,6 +1416,7 @@ pub(super) fn sys_clone(
             cap_clone,                            // cap_table clone
             Arc::clone(&parent.files),            // fd table handle
             environ_snapshot,                     // /proc/<pid>/environ snapshot
+            cmdline_snapshot,                     // /proc/<pid>/cmdline snapshot
         )
     };
 
@@ -1198,6 +1473,7 @@ pub(super) fn sys_clone(
                     ForkError::NamespaceTranslationFailed
                     | ForkError::InvalidUserFrame
                     | ForkError::InvalidChildTid => SyscallError::EFAULT,
+                    ForkError::InvalidCloneParent => SyscallError::EINVAL,
                     _ => SyscallError::ENOMEM,
                 });
             }
@@ -1958,6 +2234,7 @@ pub(super) fn sys_clone(
         child.is_child_subreaper = false;
         child.has_child_subreaper = parent.has_child_subreaper || parent.is_child_subreaper;
         child.environ = parent_environ_snapshot;
+        child.cmdline = parent_cmdline_snapshot;
         child.seccomp_state = parent_seccomp_state;
         child.pledge_state = parent_pledge_state;
         child.landlock_domain = parent.landlock_domain.clone();

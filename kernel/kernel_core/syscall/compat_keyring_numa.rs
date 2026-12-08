@@ -1727,6 +1727,8 @@ const KEYCTL_GET_KEYRING_ID: i32 = 0;
 const KEYCTL_JOIN_SESSION_KEYRING: i32 = 1;
 const KEYCTL_UPDATE: i32 = 2;
 const KEYCTL_REVOKE: i32 = 3;
+const KEYCTL_CHOWN: i32 = 4;
+const KEYCTL_SETPERM: i32 = 5;
 const KEYCTL_DESCRIBE: i32 = 6;
 const KEYCTL_CLEAR: i32 = 7;
 const KEYCTL_LINK: i32 = 8;
@@ -1774,6 +1776,7 @@ struct KernelKey {
     user_ns_id: u64,
     owner_uid: u32,
     owner_gid: u32,
+    perm: u32,
     kind: KeyKind,
     description: mm::AdmittedString,
     payload: mm::AdmittedVec<u8>,
@@ -1866,6 +1869,7 @@ impl KeyringStore {
                 user_ns_id,
                 owner_uid: uid,
                 owner_gid: gid,
+                perm: 0x3f01_0000,
                 kind: KeyKind::Keyring,
                 description: desc,
                 payload: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
@@ -1920,6 +1924,7 @@ impl KeyringStore {
                 user_ns_id,
                 owner_uid: uid,
                 owner_gid: gid,
+                perm: 0x3f01_0000,
                 kind: KeyKind::Keyring,
                 description: desc,
                 payload: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
@@ -2238,6 +2243,7 @@ pub(super) fn sys_add_key_fast_on_cpu(
                     user_ns_id: caller.user_ns_id,
                     owner_uid: caller.uid,
                     owner_gid: caller.gid,
+                    perm: 0x3f01_0000,
                     kind,
                     description: desc,
                     payload,
@@ -2354,6 +2360,7 @@ pub(super) fn sys_add_key(
                 user_ns_id: caller.user_ns_id,
                 owner_uid: caller.uid,
                 owner_gid: caller.gid,
+                perm: 0x3f01_0000,
                 kind,
                 description: desc,
                 payload,
@@ -2691,6 +2698,42 @@ pub(super) fn sys_keyctl(
             key.revoked = true;
             Ok(0)
         }
+        KEYCTL_CHOWN => {
+            let id = arg2 as i32;
+            let new_uid = arg3 as i32;
+            let new_gid = arg4 as i32;
+            let mut store = KEYRING_STORE.lock();
+            let (serial, _) = resolve_ring_serial(&mut store, &mut caller, id, false)?;
+            let key = store.find_key_mut(serial).ok_or(SyscallError::ENOKEY)?;
+            if KeyringStore::is_dead(key) {
+                return Err(SyscallError::EKEYREVOKED);
+            }
+            check_key_owner(key, caller)?;
+            if new_uid != -1 {
+                key.owner_uid = new_uid as u32;
+            }
+            if new_gid != -1 {
+                key.owner_gid = new_gid as u32;
+            }
+            Ok(0)
+        }
+        KEYCTL_SETPERM => {
+            const KEY_PERM_VALID_MASK: u32 = 0x3f3f_3f3f;
+            let id = arg2 as i32;
+            let perm = arg3 as u32;
+            if (perm & !KEY_PERM_VALID_MASK) != 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            let mut store = KEYRING_STORE.lock();
+            let (serial, _) = resolve_ring_serial(&mut store, &mut caller, id, false)?;
+            let key = store.find_key_mut(serial).ok_or(SyscallError::ENOKEY)?;
+            if KeyringStore::is_dead(key) {
+                return Err(SyscallError::EKEYREVOKED);
+            }
+            check_key_owner(key, caller)?;
+            key.perm = perm;
+            Ok(0)
+        }
         KEYCTL_DESCRIBE => {
             let id = arg2 as i32;
             let buf_ptr = arg3 as *mut u8;
@@ -2707,9 +2750,10 @@ pub(super) fn sys_keyctl(
                 let _ = s.try_push_str(key.kind.as_str());
                 let _ = s.try_push_str(";");
                 let formatted = alloc::format!(
-                    "{};{};3f010000;{}",
+                    "{};{};{:08x};{}",
                     key.owner_uid,
                     key.owner_gid,
+                    key.perm,
                     key.description.as_str()
                 );
                 s.try_push_str(&formatted)

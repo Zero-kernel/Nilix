@@ -3352,6 +3352,7 @@ fn resolve_at_inner(
             None => {
                 let cwd = handle_path(&context.fs.cwd, locks.view())?;
                 if (!input.starts_with('/') || flags.beneath() || flags.in_root())
+                    && !cwd.mount.is_detached()
                     && !is_beneath_locks(&cwd, &root, locks, false)?
                 {
                     return Err(FsError::PermDenied);
@@ -3596,11 +3597,7 @@ fn resolve_at_inner(
                     FinalLink::Follow => {}
                 }
             }
-            if flags.no_symlinks()
-                || (flags.no_magiclinks()
-                    && (next.mount.fs.fs_type() == "proc"
-                        || next.inode.as_any().is::<crate::devfs::DevFdEntryInode>()))
-            {
+            if flags.no_symlinks() || (flags.no_magiclinks() && next.inode.is_magiclink()) {
                 return Err(FsError::SymlinkLoop);
             }
             if next.mount.is_nosymfollow() {
@@ -3671,19 +3668,61 @@ fn resolve_at_inner(
                 cursor = end;
                 continue;
             }
-            // Follow `/dev/fd/<N>` as a Linux magiclink directly to the FD's
-            // pinned `(mount, inode)` (supporting intermediate directory traversal,
-            // releasable target `stat`, and reopening regular/FIFO/device targets)
-            // or a non-symlink special-target inode for pipes/PTYs/sockets.
-            if let Some(dev_fd) = next
+            // Follow `/proc/[pid]/cwd` and `/proc/[pid]/root` as Linux magiclinks
+            // directly to the target process's saved directory handle without
+            // re-entrantly invoking `VFS::getcwd()` under the held `ViewLock`.
+            if let Some(proc_path_link) = next
                 .inode
                 .as_any()
-                .downcast_ref::<crate::devfs::DevFdEntryInode>()
+                .downcast_ref::<crate::procfs::ProcPidPathLinkInode>()
             {
                 if flags.beneath() || flags.in_root() {
                     return Err(FsError::CrossDev);
                 }
-                match dev_fd.resolve_magic_target()? {
+                let dir_handle = proc_path_link.resolve_magic_dir()?;
+                let target = handle_path(&dir_handle, locks.view())?;
+                if flags.no_xdev() && target.mount.id != next.mount.id {
+                    return Err(FsError::CrossDev);
+                }
+                current = target;
+                if clear_expire {
+                    current.mount.clear_expire_mark();
+                }
+                all_static_fs = false;
+                last_step = None;
+                last_parent_dir = None;
+                carried_exec = None;
+                cursor = end;
+                continue;
+            }
+            // Follow `/dev/fd/<N>` and `/proc/[pid]/fd/<N>` as Linux magiclinks
+            // directly to the FD's pinned `(mount, inode)` (supporting intermediate
+            // directory traversal, releasable target `stat`, and reopening regular/
+            // FIFO/device targets) or a non-symlink special/anonymous inode (e.g.
+            // `memfd_create` for `runc` `execve("/proc/self/fd/N")`, pipes, PTYs).
+            let magic_fd_target = if let Some(dev_fd) =
+                next.inode
+                    .as_any()
+                    .downcast_ref::<crate::devfs::DevFdEntryInode>()
+            {
+                if flags.beneath() || flags.in_root() {
+                    return Err(FsError::CrossDev);
+                }
+                Some(dev_fd.resolve_magic_target()?)
+            } else if let Some(proc_fd) = next
+                .inode
+                .as_any()
+                .downcast_ref::<crate::procfs::ProcPidFdSymlink>()
+            {
+                if flags.beneath() || flags.in_root() {
+                    return Err(FsError::CrossDev);
+                }
+                Some(proc_fd.resolve_magic_target()?)
+            } else {
+                None
+            };
+            if let Some(magic_target) = magic_fd_target {
+                match magic_target {
                     crate::devfs::DevFdMagicTarget::VfsPath {
                         mount,
                         inode: target_inode,
@@ -3875,6 +3914,73 @@ pub(crate) fn resolve_parent_at_locks(
         return Err(FsError::PermDenied);
     }
     Ok((parent, crate::types::try_dirent_name(name)?, trailing))
+}
+
+/// Parent resolver for directory/node creation (`mkdir`, `mkdirat`, `mknod`).
+///
+/// Mirrors Linux `fs/namei.c:filename_create()`: when the final component is
+/// `"."`, `".."`, or `"/"` (empty after stripping trailing slashes), resolving
+/// the target path itself yields `EEXIST` if it already exists, or the true
+/// lookup error (`ENOENT` / `ENOTDIR` / `EACCES`) otherwise — never `EINVAL`
+/// or `EBUSY` (which `rmdir` still preserves via `resolve_parent_at_locks`).
+pub(crate) fn resolve_parent_for_create_at_locks(
+    context: &OperationContext,
+    locks: &mut ViewLock<'_>,
+    base: Option<&ResolvedPath>,
+    path: &str,
+) -> Result<(ResolvedPath, String, bool), FsError> {
+    match resolve_parent_at_locks(context, locks, base, path) {
+        Ok(ok) => Ok(ok),
+        Err(FsError::Invalid | FsError::Busy) => {
+            let trimmed = path.trim_end_matches('/');
+            let final_comp = match trimmed.rsplit_once('/') {
+                Some((_, name)) => name,
+                None => trimmed,
+            };
+            if final_comp.is_empty() || final_comp == "." || final_comp == ".." {
+                let _existing = resolve_at_locks(
+                    context,
+                    locks,
+                    base,
+                    path,
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    false,
+                )?
+                .found()?;
+                return Err(FsError::Exists);
+            }
+            Err(FsError::Invalid)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+pub(crate) fn resolve_parent_for_create_locks(
+    context: &OperationContext,
+    locks: &mut ViewLock<'_>,
+    path: &str,
+) -> Result<(ResolvedPath, String, bool), FsError> {
+    resolve_parent_for_create_at_locks(context, locks, None, path)
+}
+
+pub(crate) fn resolve_parent_for_create(
+    context: &OperationContext,
+    view: &MountView,
+    path: &str,
+) -> Result<(ResolvedPath, String, bool), FsError> {
+    let mut locks = ViewLock::Borrowed(view);
+    resolve_parent_for_create_at_locks(context, &mut locks, None, path)
+}
+
+pub(crate) fn resolve_parent_for_create_at(
+    context: &OperationContext,
+    view: &MountView,
+    base: Option<&ResolvedPath>,
+    path: &str,
+) -> Result<(ResolvedPath, String, bool), FsError> {
+    let mut locks = ViewLock::Borrowed(view);
+    resolve_parent_for_create_at_locks(context, &mut locks, base, path)
 }
 
 #[cfg(test)]

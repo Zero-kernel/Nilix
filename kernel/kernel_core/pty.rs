@@ -20,8 +20,8 @@ use crate::process::ProcessId;
 use crate::signal::Signal;
 use crate::syscall::SyscallError;
 use crate::tty::{
-    ConsoleTermios, ECHO, ECHOE, ECHOK, ICANON, ICRNL, ISIG, ONLCR, OPOST, TERMIOS_SIZE, VEOF,
-    VERASE, VINTR, VKILL, VMIN, VQUIT, VSUSP, VTIME,
+    ConsoleTermios, ECHO, ECHOE, ECHOK, ICANON, ICRNL, ISIG, ONLCR, OPOST, TERMIOS2_SIZE,
+    TERMIOS_SIZE, VEOF, VERASE, VINTR, VKILL, VMIN, VQUIT, VSUSP, VTIME,
 };
 use crate::wait_key::{self, WaitKey};
 use alloc::boxed::Box;
@@ -73,6 +73,10 @@ pub const TCGETS: u64 = 0x5401;
 pub const TCSETS: u64 = 0x5402;
 pub const TCSETSW: u64 = 0x5403;
 pub const TCSETSF: u64 = 0x5404;
+pub const TCGETS2: u64 = 0x802C_542A;
+pub const TCSETS2: u64 = 0x402C_542B;
+pub const TCSETSW2: u64 = 0x402C_542C;
+pub const TCSETSF2: u64 = 0x402C_542D;
 pub const TCFLSH: u64 = 0x540B;
 pub const TIOCSCTTY: u64 = 0x540E;
 pub const TIOCGPGRP: u64 = 0x540F;
@@ -912,14 +916,33 @@ impl PtyPair {
         self.inner.lock().locked = locked;
     }
 
-    /// Serialize `struct termios` for `TCGETS`.
+    /// Serialize `struct termios` for `TCGETS` (36 bytes).
     pub fn get_termios_bytes(&self) -> [u8; TERMIOS_SIZE] {
         self.inner.lock().discipline.termios.to_bytes()
     }
 
-    /// Update `struct termios` for `TCSETS`/`TCSETSW`/`TCSETSF`.
+    /// Serialize `struct termios2` for `TCGETS2` (44 bytes).
+    pub fn get_termios2_bytes(&self) -> [u8; TERMIOS2_SIZE] {
+        self.inner.lock().discipline.termios.to_termios2_bytes()
+    }
+
+    /// Update `struct termios` for `TCSETS`/`TCSETSW`/`TCSETSF` (36 bytes).
     pub fn set_termios_bytes(&self, raw: &[u8; TERMIOS_SIZE], flush_input: bool) {
-        let parsed = ConsoleTermios::from_bytes(raw);
+        let mut parsed = ConsoleTermios::from_bytes(raw);
+        {
+            let mut st = self.inner.lock();
+            parsed.c_ispeed = st.discipline.termios.c_ispeed;
+            parsed.c_ospeed = st.discipline.termios.c_ospeed;
+            st.discipline.set_termios(parsed, flush_input);
+        }
+        self.wake_slave_rx();
+        self.wake_slave_tx();
+        self.wake_master_tx();
+    }
+
+    /// Update `struct termios2` for `TCSETS2`/`TCSETSW2`/`TCSETSF2` (44 bytes).
+    pub fn set_termios2_bytes(&self, raw: &[u8; TERMIOS2_SIZE], flush_input: bool) {
+        let parsed = ConsoleTermios::from_termios2_bytes(raw);
         {
             let mut st = self.inner.lock();
             st.discipline.set_termios(parsed, flush_input);
