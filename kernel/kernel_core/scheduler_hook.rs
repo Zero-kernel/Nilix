@@ -11,10 +11,11 @@ use spin::{Mutex, Once};
 /// 定时器回调类型：在定时器中断时调用
 pub type TimerCallback = fn();
 /// Bounded callback runnable at an IRQ-return soft progress point after
-/// `irq_exit` with IF=1. It must not sleep, schedule, allocate, or retain a lock
-/// across a context switch. Spin/blocking MMIO work is permitted because the
-/// interrupted CPL3 context holds no kernel lock and nested CPL0 timers do not
-/// recurse into the progress point.
+/// `irq_exit` with IF=1. It must not sleep, schedule, or retain a lock across
+/// a context switch. Spin/blocking MMIO work and fallible admitted heap
+/// allocations (outside spinlocks) are permitted because the interrupted CPL3
+/// context holds no kernel lock and nested CPL0 timers do not recurse into the
+/// progress point.
 pub type SoftProgressCallback = fn();
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

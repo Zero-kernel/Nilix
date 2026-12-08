@@ -984,14 +984,17 @@ pub(super) struct UserIovIter<'a> {
 }
 
 impl<'a> UserIovIter<'a> {
-    /// Build a cursor spanning all entries in `iovs`, failing with `EOVERFLOW`
-    /// if the total length overflows `usize`.
+    /// Build a cursor spanning all entries in `iovs`, failing with `EINVAL`
+    /// if the total length overflows `isize::MAX` (POSIX `SSIZE_MAX` limit).
     pub(super) fn new(iovs: &'a [Iovec]) -> Result<Self, SyscallError> {
         let mut total = 0usize;
         for entry in iovs {
             total = total
                 .checked_add(entry.iov_len)
-                .ok_or(SyscallError::EOVERFLOW)?;
+                .ok_or(SyscallError::EINVAL)?;
+            if total > isize::MAX as usize {
+                return Err(SyscallError::EINVAL);
+            }
         }
         let mut iter = Self {
             iovs,
@@ -1081,7 +1084,10 @@ impl<'a> UserIovIter<'a> {
             cursor.skip_empty();
             let seg = &cursor.iovs[cursor.idx];
             let chunk = (seg.iov_len - cursor.offset).min(target - copied);
-            let src_ptr = unsafe { seg.iov_base.add(cursor.offset) };
+            let src_addr = (seg.iov_base as usize)
+                .checked_add(cursor.offset)
+                .ok_or(SyscallError::EFAULT)?;
+            let src_ptr = src_addr as *const u8;
             copy_in(&mut dst[copied..copied + chunk], src_ptr)?;
             copied += chunk;
             cursor.advance(chunk);
@@ -1092,7 +1098,11 @@ impl<'a> UserIovIter<'a> {
 
     /// Stream up to `dst.len().min(self.remaining)` bytes into uninitialized
     /// scratch storage without pre-zeroing. On error, `self` is left unchanged.
-    pub(super) fn copy_from_iter_uninit_with<'b, F>(
+    ///
+    /// # Safety
+    /// Whenever `copy_in(out, src)` returns `Ok(())`, it must have initialized
+    /// every byte in `out`.
+    pub(super) unsafe fn copy_from_iter_uninit_with<'b, F>(
         &mut self,
         dst: &'b mut [core::mem::MaybeUninit<u8>],
         mut copy_in: F,
@@ -1110,13 +1120,17 @@ impl<'a> UserIovIter<'a> {
             cursor.skip_empty();
             let seg = &cursor.iovs[cursor.idx];
             let chunk = (seg.iov_len - cursor.offset).min(target - copied);
-            let src_ptr = unsafe { seg.iov_base.add(cursor.offset) };
+            let src_addr = (seg.iov_base as usize)
+                .checked_add(cursor.offset)
+                .ok_or(SyscallError::EFAULT)?;
+            let src_ptr = src_addr as *const u8;
             copy_in(&mut dst[copied..copied + chunk], src_ptr)?;
             copied += chunk;
             cursor.advance(chunk);
         }
         *self = cursor;
-        // SAFETY: every byte in `dst[..copied]` was initialized by `copy_in`.
+        // SAFETY: caller guarantees `copy_in` initializes every byte of `out` on `Ok(())`,
+        // so `dst[..copied]` is fully initialized.
         // lint-repr-c-copy: allow (initialized u8 byte slice, zero padding)
         Ok(unsafe { core::slice::from_raw_parts(dst.as_ptr().cast::<u8>(), copied) })
     }
@@ -1141,7 +1155,10 @@ impl<'a> UserIovIter<'a> {
             cursor.skip_empty();
             let seg = &cursor.iovs[cursor.idx];
             let chunk = (seg.iov_len - cursor.offset).min(target - copied);
-            let dst_ptr = unsafe { (seg.iov_base as *mut u8).add(cursor.offset) };
+            let dst_addr = (seg.iov_base as usize)
+                .checked_add(cursor.offset)
+                .ok_or(SyscallError::EFAULT)?;
+            let dst_ptr = dst_addr as *mut u8;
             copy_out(dst_ptr, &src[copied..copied + chunk])?;
             copied += chunk;
             cursor.advance(chunk);
@@ -1160,9 +1177,12 @@ impl<'a> UserIovIter<'a> {
         &mut self,
         dst: &'b mut [core::mem::MaybeUninit<u8>],
     ) -> Result<&'b [u8], SyscallError> {
-        self.copy_from_iter_uninit_with(dst, |out, src| {
-            crate::usercopy::copy_from_user_uninit(out, src).map_err(|_| SyscallError::EFAULT)
-        })
+        // SAFETY: `copy_from_user_uninit` initializes every byte of `out` on `Ok(())`.
+        unsafe {
+            self.copy_from_iter_uninit_with(dst, |out, src| {
+                crate::usercopy::copy_from_user_uninit(out, src).map_err(|_| SyscallError::EFAULT)
+            })
+        }
     }
 
     #[inline]
@@ -1335,7 +1355,28 @@ mod io_scratch_buffer_tests {
         ];
         assert_eq!(
             UserIovIter::new(&overflow).err(),
-            Some(SyscallError::EOVERFLOW)
+            Some(SyscallError::EINVAL)
+        );
+        let over_ssize = [Iovec {
+            iov_base: core::ptr::null(),
+            iov_len: (isize::MAX as usize) + 1,
+        }];
+        assert_eq!(
+            UserIovIter::new(&over_ssize).err(),
+            Some(SyscallError::EINVAL)
+        );
+
+        // Checked arithmetic must reject wrapping user addresses with EFAULT.
+        let wrap_iov = [Iovec {
+            iov_base: usize::MAX as *const u8,
+            iov_len: 4,
+        }];
+        let mut wrap_iter = UserIovIter::new(&wrap_iov).expect("length valid");
+        wrap_iter.advance(1);
+        let mut tmp = [0u8; 2];
+        assert_eq!(
+            wrap_iter.copy_from_iter_with(&mut tmp, |_, _| Ok(())),
+            Err(SyscallError::EFAULT)
         );
 
         let seg = [1u8, 2, 3, 4];

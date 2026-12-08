@@ -900,11 +900,11 @@ fn preadv_stream_iovecs(
     offset: u64,
     target: PositionedFd,
 ) -> SyscallResult {
-    // Large multi-segment positioned read: allocate ONE reusable admitted chunk
-    // buffer and stream via `UserIovIter` without mutating fd offset.
+    // Large multi-segment positioned read: lazily allocate ONE reusable admitted
+    // chunk buffer on the first valid non-empty iovec and stream via `UserIovIter`.
     const PREADV_CHUNK_BYTES: usize = 32 * 1024;
     let buf_cap = total_req.min(PREADV_CHUNK_BYTES);
-    let mut chunk_buf = try_admitted_zeroed_io_buffer(buf_cap)?;
+    let mut chunk_buf = None;
     let mut cur_off = offset;
     let mut total_read: usize = 0;
 
@@ -924,16 +924,20 @@ fn preadv_stream_iovecs(
             }
             return Err(e);
         }
+        let buf = match chunk_buf.as_mut() {
+            Some(buf) => buf,
+            None => chunk_buf.insert(try_admitted_zeroed_io_buffer(buf_cap)?),
+        };
         let mut iter = UserIovIter::new(core::slice::from_ref(entry))?;
         let mut short_read = false;
         while !iter.is_empty() {
             let chunk = iter.remaining().min(buf_cap);
             let res = match &target {
                 PositionedFd::Direct(direct) => {
-                    direct.pread(cur_off, &mut chunk_buf.as_mut_slice()[..chunk])
+                    direct.pread(cur_off, &mut buf.as_mut_slice()[..chunk])
                 }
                 PositionedFd::Fallback => match get_vfs_pread_callback() {
-                    Some(pread_fn) => pread_fn(fd, &mut chunk_buf.as_mut_slice()[..chunk], cur_off),
+                    Some(pread_fn) => pread_fn(fd, &mut buf.as_mut_slice()[..chunk], cur_off),
                     None => Err(SyscallError::ENOSYS),
                 },
             };
@@ -944,7 +948,7 @@ fn preadv_stream_iovecs(
                 }
                 Ok(n) => {
                     let n = n.min(chunk);
-                    if let Err(e) = iter.copy_to_iter(&chunk_buf.as_slice()[..n]) {
+                    if let Err(e) = iter.copy_to_iter(&buf.as_slice()[..n]) {
                         if total_read > 0 {
                             return Ok(total_read);
                         }
@@ -1049,11 +1053,11 @@ fn pwritev_stream_iovecs(
     target: PositionedFd,
     rwf_flags: u32,
 ) -> SyscallResult {
-    // Large multi-segment positioned write: allocate ONE reusable admitted chunk
-    // buffer and stream via `UserIovIter` without mutating fd offset.
+    // Large multi-segment positioned write: lazily allocate ONE reusable admitted
+    // chunk buffer on the first valid non-empty iovec and stream via `UserIovIter`.
     const PWRITEV_CHUNK_BYTES: usize = 32 * 1024;
     let buf_cap = total_req.min(PWRITEV_CHUNK_BYTES);
-    let mut chunk_buf = try_admitted_zeroed_io_buffer(buf_cap)?;
+    let mut chunk_buf = None;
     let mut cur_off = offset;
     let mut total_written: usize = 0;
 
@@ -1073,11 +1077,15 @@ fn pwritev_stream_iovecs(
             }
             return Err(e);
         }
+        let buf = match chunk_buf.as_mut() {
+            Some(buf) => buf,
+            None => chunk_buf.insert(try_admitted_zeroed_io_buffer(buf_cap)?),
+        };
         let mut iter = UserIovIter::new(core::slice::from_ref(entry))?;
         let mut short_write = false;
         while !iter.is_empty() {
             let chunk = iter.remaining().min(buf_cap);
-            let copied = match iter.copy_from_iter(&mut chunk_buf.as_mut_slice()[..chunk]) {
+            let copied = match iter.copy_from_iter(&mut buf.as_mut_slice()[..chunk]) {
                 Ok(n) => n,
                 Err(e) => {
                     if total_written > 0 {
@@ -1088,16 +1096,14 @@ fn pwritev_stream_iovecs(
             };
             let res = match &target {
                 PositionedFd::Direct(direct) => {
-                    direct.pwrite_flags(cur_off, &chunk_buf.as_slice()[..copied], rwf_flags)
+                    direct.pwrite_flags(cur_off, &buf.as_slice()[..copied], rwf_flags)
                 }
                 PositionedFd::Fallback => {
                     if rwf_flags & (RWF_APPEND | RWF_NOAPPEND) != 0 {
                         Err(SyscallError::EOPNOTSUPP)
                     } else {
                         match get_vfs_pwrite_callback() {
-                            Some(pwrite_fn) => {
-                                pwrite_fn(fd, &chunk_buf.as_slice()[..copied], cur_off)
-                            }
+                            Some(pwrite_fn) => pwrite_fn(fd, &buf.as_slice()[..copied], cur_off),
                             None => Err(SyscallError::ENOSYS),
                         }
                     }
@@ -1113,7 +1119,6 @@ fn pwritev_stream_iovecs(
                         .checked_add(w as u64)
                         .ok_or(SyscallError::EOVERFLOW)?;
                     if w < copied {
-                        iter.revert(copied - w);
                         short_write = true;
                         break;
                     }
@@ -2276,11 +2281,11 @@ fn writev_direct_stream(
     iovs: &[Iovec],
     total_req: usize,
 ) -> SyscallResult {
-    // Large multi-segment direct write: allocate ONE reusable admitted chunk
-    // buffer and stream via `UserIovIter` without re-locking `Process`.
+    // Large multi-segment direct write: lazily allocate ONE reusable admitted
+    // chunk buffer on the first valid non-empty iovec and stream via `UserIovIter`.
     const WRITEV_CHUNK_BYTES: usize = 32 * 1024;
     let buf_cap = total_req.min(WRITEV_CHUNK_BYTES);
-    let mut chunk_buf = try_admitted_zeroed_io_buffer(buf_cap)?;
+    let mut chunk_buf = None;
     let mut total_written: usize = 0;
 
     for entry in iovs.iter() {
@@ -2299,11 +2304,15 @@ fn writev_direct_stream(
             }
             return Err(e);
         }
+        let buf = match chunk_buf.as_mut() {
+            Some(buf) => buf,
+            None => chunk_buf.insert(try_admitted_zeroed_io_buffer(buf_cap)?),
+        };
         let mut iter = UserIovIter::new(core::slice::from_ref(entry))?;
         let mut short_write = false;
         while !iter.is_empty() {
             let chunk = iter.remaining().min(buf_cap);
-            let copied = match iter.copy_from_iter(&mut chunk_buf.as_mut_slice()[..chunk]) {
+            let copied = match iter.copy_from_iter(&mut buf.as_mut_slice()[..chunk]) {
                 Ok(n) => n,
                 Err(e) => {
                     if total_written > 0 {
@@ -2312,14 +2321,13 @@ fn writev_direct_stream(
                     return Err(e);
                 }
             };
-            match direct.write(&chunk_buf.as_slice()[..copied]) {
+            match direct.write(&buf.as_slice()[..copied]) {
                 Ok(w) => {
                     let w = w.min(copied);
                     total_written = total_written
                         .checked_add(w)
                         .ok_or(SyscallError::EOVERFLOW)?;
                     if w < copied {
-                        iter.revert(copied - w);
                         short_write = true;
                         break;
                     }
@@ -2440,6 +2448,11 @@ pub(super) fn sys_writev_console(
                 total_written = total_written
                     .checked_add(seg_written)
                     .ok_or(SyscallError::EOVERFLOW)?;
+                // Stop immediately on a short segment write (e.g. mid-iovec
+                // EFAULT) so later iovecs are never concatenated past a hole.
+                if seg_written < entry.iov_len {
+                    break;
+                }
             }
             Err(_) if total_written > 0 => break,
             Err(error) => return Err(error),
