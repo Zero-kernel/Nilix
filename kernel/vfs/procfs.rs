@@ -2547,7 +2547,7 @@ fn map_proc_mem_err(err: kernel_core::SyscallError) -> FsError {
         kernel_core::SyscallError::EACCES | kernel_core::SyscallError::EPERM => FsError::PermDenied,
         kernel_core::SyscallError::ESRCH => FsError::NotFound,
         kernel_core::SyscallError::ENOMEM => FsError::NoMem,
-        kernel_core::SyscallError::EAGAIN => FsError::Busy,
+        kernel_core::SyscallError::EAGAIN => FsError::Again,
         _ => FsError::Io,
     }
 }

@@ -2885,6 +2885,9 @@ pub fn handle_ptrace_fault_trap(
     rip: &mut u64,
     rflags: &mut u64,
 ) -> PtraceTrapOutcome {
+    if crate::process::active_ptrace_count() == 0 {
+        return PtraceTrapOutcome::NotHandled;
+    }
     let (sig, si_code) = if is_sigbus {
         (Signal::SIGBUS, crate::signal::BUS_ADRERR)
     } else if (raw_error_code & 1) != 0 {
@@ -5392,6 +5395,7 @@ fn check_proc_mem_access(
     target_arc: &ProcessArc,
     target_pid: ProcessId,
     target_gen: u64,
+    in_open_auth: bool,
 ) -> Result<
     (
         bool,
@@ -5413,9 +5417,20 @@ fn check_proc_mem_access(
             caller.shared_credentials(),
         )
     };
-    // Read caller credentials outside `caller_arc.lock()` (leaf lock, blocking read
-    // avoids spurious contention errors) using `fsuid`/`fsgid` (`PTRACE_MODE_ATTACH_FSCREDS`).
-    let (caller_fsuid, caller_fsgid, caller_cap_effective, caller_cap_permitted) = {
+    // Read caller credentials outside `caller_arc.lock()` using `fsuid`/`fsgid`
+    // (`PTRACE_MODE_ATTACH_FSCREDS`). When called from `open()` (`in_open_auth == true`),
+    // `sys_open`/`sys_openat` ALREADY holds an outer `CredentialAuthorization` on
+    // `caller_creds_arc`, so a re-entrant `begin_authorization()` would self-deadlock
+    // against a concurrent `setuid`/`capset` writer; use nonblocking `try_read()` instead.
+    let (caller_fsuid, caller_fsgid, caller_cap_effective, caller_cap_permitted) = if in_open_auth {
+        let creds = caller_creds_arc.try_read().ok_or(SyscallError::EAGAIN)?;
+        (
+            caller_user_ns.map_uid_from_ns(creds.fsuid),
+            caller_user_ns.map_gid_from_ns(creds.fsgid),
+            creds.cap_effective,
+            creds.cap_permitted,
+        )
+    } else {
         let auth = caller_creds_arc.begin_authorization();
         let creds = auth.read();
         (
@@ -5478,19 +5493,33 @@ fn check_proc_mem_access(
     };
 
     if !is_same_tg {
-        let (uid, euid, suid, gid, egid, sgid, cap_permitted) = {
-            let auth = target_creds_arc.begin_authorization();
-            let c = auth.read();
-            (
-                c.uid,
-                c.euid,
-                c.suid,
-                c.gid,
-                c.egid,
-                c.sgid,
-                c.cap_permitted,
-            )
-        };
+        // Avoid re-entrant `begin_authorization()` if `in_open_auth` and target shares
+        // `caller_creds_arc` (e.g., sibling thread mid-`execve` after `mm` swap).
+        let (uid, euid, suid, gid, egid, sgid, cap_permitted) =
+            if in_open_auth && Arc::ptr_eq(&caller_creds_arc, &target_creds_arc) {
+                let c = target_creds_arc.try_read().ok_or(SyscallError::EAGAIN)?;
+                (
+                    c.uid,
+                    c.euid,
+                    c.suid,
+                    c.gid,
+                    c.egid,
+                    c.sgid,
+                    c.cap_permitted,
+                )
+            } else {
+                let auth = target_creds_arc.begin_authorization();
+                let c = auth.read();
+                (
+                    c.uid,
+                    c.euid,
+                    c.suid,
+                    c.gid,
+                    c.egid,
+                    c.sgid,
+                    c.cap_permitted,
+                )
+            };
         let same_user_ns = Arc::ptr_eq(&caller_user_ns, &target_user_ns)
             && Arc::ptr_eq(&caller_user_ns, &mm_user_ns);
         let ns_ok = (Arc::ptr_eq(&caller_user_ns, &target_user_ns)
@@ -5542,7 +5571,7 @@ pub fn proc_mem_open_snapshot(
     let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let target_arc = get_process(target_pid).ok_or(SyscallError::ESRCH)?;
     let (_, _, _, mm_ptr, root_phys, mm_exec_gen) =
-        check_proc_mem_access(caller_pid, &target_arc, target_pid, target_gen)?;
+        check_proc_mem_access(caller_pid, &target_arc, target_pid, target_gen, true)?;
     Ok(ProcMemSnapshot {
         target_pid,
         target_gen,
@@ -5566,7 +5595,13 @@ pub fn proc_mem_read(
         return Ok(0);
     };
     let (is_self, has_cap_sys_ptrace, caller_user_ns, mm_ptr, root_phys, mm_exec_gen) =
-        match check_proc_mem_access(caller_pid, &target_arc, snap.target_pid, snap.target_gen) {
+        match check_proc_mem_access(
+            caller_pid,
+            &target_arc,
+            snap.target_pid,
+            snap.target_gen,
+            false,
+        ) {
             Ok(v) => v,
             Err(SyscallError::ESRCH) => return Ok(0),
             Err(e) => return Err(e),
@@ -5621,7 +5656,13 @@ pub fn proc_mem_write(
     let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let target_arc = get_process(snap.target_pid).ok_or(SyscallError::EIO)?;
     let (is_self, has_cap_sys_ptrace, caller_user_ns, mm_ptr, root_phys, mm_exec_gen) =
-        match check_proc_mem_access(caller_pid, &target_arc, snap.target_pid, snap.target_gen) {
+        match check_proc_mem_access(
+            caller_pid,
+            &target_arc,
+            snap.target_pid,
+            snap.target_gen,
+            false,
+        ) {
             Ok(v) => v,
             Err(SyscallError::ESRCH) => return Err(SyscallError::EIO),
             Err(e) => return Err(e),

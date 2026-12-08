@@ -16676,24 +16676,11 @@ pub(crate) fn try_mark_job_control_stopped_locked(proc: &mut Process) -> bool {
     true
 }
 
-/// Mark a tracee as parked in an acknowledged ptrace stop (distinct from
-/// ordinary job-control `stopped` so `SIGCONT` cannot release the tracee).
-///
-/// Flushes any live lazy-FPU hardware state owned by the current tracee into
-/// `proc.context.fx.data`, releases per-CPU FPU ownership, and arms `CR0.TS = 1`
-/// BEFORE publishing `ptrace_stopped = true`. This guarantees:
-/// 1. `PTRACE_GETFPREGS` / `PTRACE_GETREGSET(NT_PRFPREG | NT_X86_XSTATE)` always
-///    observe up-to-date hardware x87/SSE/AVX registers;
-/// 2. `save_outgoing_tls_and_fpu` cannot race with `PTRACE_SETFPREGS`/`SETREGSET`;
-/// 3. Returning to Ring 3 without a context switch always traps `#NM` and reloads
-///    any tracer-written FPU/XSTATE modifications.
-pub(crate) fn try_mark_ptrace_stopped_locked(proc: &mut Process) -> bool {
-    if proc.pending_kill.load(Ordering::Acquire)
-        || proc.exec_handoff.is_some()
-        || proc.thread_group.exec_draining()
-    {
-        return false;
-    }
+/// Flush any live lazy-FPU hardware state owned by `proc` on the current CPU into
+/// `proc.context.fx.data`, release per-CPU FPU ownership, and arm `CR0.TS = 1`
+/// BEFORE publishing `proc.ptrace_stopped = true`.
+#[inline]
+fn flush_current_fpu_for_ptrace_stop_locked(proc: &mut Process) {
     #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
     {
         x86_64::instructions::interrupts::without_interrupts(|| {
@@ -16725,6 +16712,20 @@ pub(crate) fn try_mark_ptrace_stopped_locked(proc: &mut Process) -> bool {
             }
         });
     }
+    #[cfg(not(all(target_arch = "x86_64", not(feature = "host_harness"))))]
+    let _ = proc;
+}
+
+/// Mark a tracee as parked in an acknowledged ptrace stop (distinct from
+/// ordinary job-control `stopped` so `SIGCONT` cannot release the tracee).
+pub(crate) fn try_mark_ptrace_stopped_locked(proc: &mut Process) -> bool {
+    if proc.pending_kill.load(Ordering::Acquire)
+        || proc.exec_handoff.is_some()
+        || proc.thread_group.exec_draining()
+    {
+        return false;
+    }
+    flush_current_fpu_for_ptrace_stop_locked(proc);
     proc.ptrace_stopped = true;
     true
 }
@@ -16813,6 +16814,7 @@ pub(crate) fn wait_for_ptrace_resume(pid: ProcessId, generation: u64) -> Option<
                                     let req_sig =
                                         core::mem::take(&mut proc.ptrace_request_stop_sig);
                                     let req_ev = core::mem::take(&mut proc.ptrace_stop_event_code);
+                                    flush_current_fpu_for_ptrace_stop_locked(&mut proc);
                                     proc.ptrace_stopped = true;
                                     proc.ptrace_in_signal_stop = false;
                                     proc.ptrace_stop_sig = req_sig;
@@ -16951,6 +16953,7 @@ pub(crate) fn wait_for_job_control_resume(pid: ProcessId, generation: u64) {
                                     let req_sig =
                                         core::mem::take(&mut proc.ptrace_request_stop_sig);
                                     let req_ev = core::mem::take(&mut proc.ptrace_stop_event_code);
+                                    flush_current_fpu_for_ptrace_stop_locked(&mut proc);
                                     proc.ptrace_stopped = true;
                                     proc.ptrace_in_signal_stop = false;
                                     proc.ptrace_stop_sig = req_sig;

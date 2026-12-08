@@ -245,26 +245,17 @@ pub(super) fn load_user_seccomp_filter(
         return try_load_linux_cbpf_filter(&raw_hdr, filter_flags);
     }
 
-    // Legacy Nilix callers with non-zero `default_action` (LOG/ERRNO/TRAP/KILL)
-    // cannot collide with zero-initialized Linux `struct sock_fprog` headers;
-    // try strictly-validated legacy first so `[LD_NR, JMP_EQ, ...]` is never
-    // misparsed as 4x `LD_IMM(0)` + `RET_K(0)`. If legacy fails (e.g. random stack
-    // padding on a Linux `sock_fprog`), fall through to Linux cBPF.
-    if prog.default_action != 0 {
-        if let Ok(filter) = try_load_legacy_nilix_filter(&prog, filter_flags) {
-            return Ok(filter);
-        }
-        return try_load_linux_cbpf_filter(&raw_hdr, filter_flags);
+    // Header fits both formats (`1 <= len <= 64`, `default_action <= 4`).
+    // Try strictly-validated legacy `UserSeccompProg` first (requires `_padding == [0; 7]`
+    // on all `len` 32-byte entries, valid `op <= 13`, and final `RET`), so 5-insn legacy
+    // `[LD_NR, JMP_EQ, ...]` filters with `default_action == ALLOW (0)` are never
+    // misparsed as 4x `LD_IMM(0)` + `RET_K(0)`. On any failure (including short buffers
+    // or Linux cBPF opcodes like `0x20 > 13`), fall through to standard Linux cBPF so
+    // Linux callers always observe the exact cBPF error (`EINVAL`/`EFAULT`/`ENOMEM`).
+    if let Ok(filter) = try_load_legacy_nilix_filter(&prog, filter_flags) {
+        return Ok(filter);
     }
-
-    // `default_action == 0` with `1 <= len <= 64`: standard zero-padded Linux
-    // `struct sock_fprog` OR legacy `UserSeccompProg` with `default_action = ALLOW`.
-    // Never swallow `EFAULT`/`ENOMEM`/`E2BIG` from Linux cBPF into a 4x larger read.
-    match try_load_linux_cbpf_filter(&raw_hdr, filter_flags) {
-        Ok(filter) => Ok(filter),
-        Err(SyscallError::EINVAL) => try_load_legacy_nilix_filter(&prog, filter_flags),
-        Err(err) => Err(err),
-    }
+    try_load_linux_cbpf_filter(&raw_hdr, filter_flags)
 }
 
 /// Get current seccomp mode for PR_GET_SECCOMP
