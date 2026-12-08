@@ -1736,6 +1736,7 @@ fn fork_prepare_child_state(
             lazy_anon_cache_valid: false,
             lazy_anon_region_count: 0,
             lazy_pt_bound_slots: 0,
+            mdwe_flags: crate::process::inherit_mdwe_flags(parent_mm.mdwe_flags),
         };
         let child_vdso_va = parent_mm.vdso_va;
         child_mm

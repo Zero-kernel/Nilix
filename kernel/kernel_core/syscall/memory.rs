@@ -1832,6 +1832,69 @@ mod mremap_oracle_tests {
     }
 
     #[test]
+    fn wx_and_mdwe_policy_matrix_matches_linux_and_profile_contract() {
+        let rwx = PROT_READ | PROT_WRITE | PROT_EXEC;
+        let rx = PROT_READ | PROT_EXEC;
+        let rw = PROT_READ | PROT_WRITE;
+
+        // 1) Balanced/Performance without MDWE: private anonymous RWX allowed
+        //    for JIT engines; file-backed/shared RWX still denied with EPERM.
+        assert_eq!(check_mmap_wx_policy(false, 0, rwx, true), Ok(()));
+        assert_eq!(
+            check_mmap_wx_policy(false, 0, rwx, false),
+            Err(SyscallError::EPERM)
+        );
+        assert_eq!(check_mprotect_wx_policy(false, 0, rwx, false, true), Ok(()));
+        assert_eq!(
+            check_mprotect_wx_policy(false, 0, rwx, false, false),
+            Err(SyscallError::EPERM)
+        );
+        assert_eq!(check_mprotect_wx_policy(false, 0, rx, false, true), Ok(()));
+
+        // 2) Linux PR_SET_MDWE(PR_MDWE_REFUSE_EXEC_GAIN): refuses both W+X and
+        //    adding PROT_EXEC to any non-exec VMA with EACCES; keeping RX on
+        //    an already-exec VMA or dropping exec to RW stays allowed.
+        let mdwe = PR_MDWE_REFUSE_EXEC_GAIN;
+        assert_eq!(
+            check_mmap_wx_policy(false, mdwe, rwx, true),
+            Err(SyscallError::EACCES)
+        );
+        assert_eq!(check_mmap_wx_policy(false, mdwe, rx, true), Ok(()));
+        assert_eq!(
+            check_mprotect_wx_policy(false, mdwe, rwx, false, true),
+            Err(SyscallError::EACCES)
+        );
+        assert_eq!(
+            check_mprotect_wx_policy(false, mdwe, rwx, true, true),
+            Err(SyscallError::EACCES)
+        );
+        assert_eq!(
+            check_mprotect_wx_policy(false, mdwe, rx, false, true),
+            Err(SyscallError::EACCES)
+        );
+        assert_eq!(
+            check_mprotect_wx_policy(false, mdwe, rx, true, true),
+            Ok(())
+        );
+        assert_eq!(
+            check_mprotect_wx_policy(false, mdwe, rw, true, true),
+            Ok(())
+        );
+
+        // 3) HardeningProfile::Secure (`strict_wxorx == true`): globally denies
+        //    W+X with EPERM even when MDWE is not set.
+        assert_eq!(
+            check_mmap_wx_policy(true, 0, rwx, true),
+            Err(SyscallError::EPERM)
+        );
+        assert_eq!(
+            check_mprotect_wx_policy(true, 0, rwx, false, true),
+            Err(SyscallError::EPERM)
+        );
+        assert_eq!(check_mprotect_wx_policy(true, 0, rx, false, true), Ok(()));
+    }
+
+    #[test]
     fn mremap_placement_and_byte_delta_are_symmetric() {
         run_mremap_geometry_self_test();
     }
@@ -4992,6 +5055,81 @@ pub(super) fn sys_munmap_4k_fast_on_cpu(
 
 /// sys_mmap - 内存映射
 ///
+/// Returns `true` when the active boot hardening profile globally forbids
+/// user-space W+X mappings (`HardeningProfile::Secure`).
+#[inline]
+pub(super) fn user_strict_wxorx() -> bool {
+    compliance::is_policy_initialized() && compliance::policy().strict_wxorx
+}
+
+/// Pure W^X + Linux 6.3+ `PR_SET_MDWE` policy check for `mmap(2)`.
+///
+/// - Under `HardeningProfile::Secure` (`strict_wxorx == true`): every W+X
+///   mapping fails with `EPERM`.
+/// - When `PR_MDWE_REFUSE_EXEC_GAIN` is latched on the `MmState`: W+X fails
+///   with `EACCES` (Linux `mm/mmap.c` `map_deny_write_exec`).
+/// - Under `Balanced`/`Performance` without MDWE: private anonymous mappings
+///   (`MAP_PRIVATE | MAP_ANONYMOUS`) are allowed to request `PROT_WRITE |
+///   PROT_EXEC` for JIT engines (e.g. V8 / Wasmtime), while file-backed and
+///   shared mappings retain strict W^X (`EPERM`).
+#[inline]
+pub(super) fn check_mmap_wx_policy(
+    strict_wxorx: bool,
+    mdwe_flags: u64,
+    prot: i32,
+    is_private_anon: bool,
+) -> Result<(), SyscallError> {
+    let want_write = (prot & PROT_WRITE) != 0;
+    let want_exec = (prot & PROT_EXEC) != 0;
+    if !(want_write && want_exec) {
+        return Ok(());
+    }
+    if strict_wxorx {
+        return Err(SyscallError::EPERM);
+    }
+    if (mdwe_flags & PR_MDWE_REFUSE_EXEC_GAIN) != 0 {
+        return Err(SyscallError::EACCES);
+    }
+    if !is_private_anon {
+        return Err(SyscallError::EPERM);
+    }
+    Ok(())
+}
+
+/// Pure W^X + Linux 6.3+ `PR_SET_MDWE` policy check for `mprotect(2)`.
+///
+/// Mirrors Linux `mm/mprotect.c` (`map_deny_write_exec`) plus Nilix's
+/// profile-aware W^X boundary:
+/// - Under `HardeningProfile::Secure`: W+X fails with `EPERM`.
+/// - Under `PR_MDWE_REFUSE_EXEC_GAIN`: granting `PROT_EXEC` together with
+///   `PROT_WRITE` OR adding `PROT_EXEC` to a VMA that did not already have
+///   `PROT_EXEC` fails with `EACCES`.
+/// - File-backed, shared, and ELF VMAs always reject W+X with `EPERM`.
+#[inline]
+pub(super) fn check_mprotect_wx_policy(
+    strict_wxorx: bool,
+    mdwe_flags: u64,
+    prot: i32,
+    existing_has_exec: bool,
+    is_private_anon: bool,
+) -> Result<(), SyscallError> {
+    let want_write = (prot & PROT_WRITE) != 0;
+    let want_exec = (prot & PROT_EXEC) != 0;
+    if strict_wxorx && want_write && want_exec {
+        return Err(SyscallError::EPERM);
+    }
+    if (mdwe_flags & PR_MDWE_REFUSE_EXEC_GAIN) != 0
+        && want_exec
+        && (want_write || !existing_has_exec)
+    {
+        return Err(SyscallError::EACCES);
+    }
+    if want_write && want_exec && !is_private_anon {
+        return Err(SyscallError::EPERM);
+    }
+    Ok(())
+}
+
 /// 使用当前进程的地址空间进行映射，确保进程隔离
 pub(super) fn sys_mmap(
     addr: usize,
@@ -5021,10 +5159,11 @@ pub(super) fn sys_mmap(
         return Err(SyscallError::EINVAL);
     }
 
-    // Enforce W^X policy - reject PROT_WRITE | PROT_EXEC
-    // PROT_WRITE = 0x2, PROT_EXEC = 0x4
-    // Mirrors the check in sys_mprotect for consistency
-    if (prot & 0x2 != 0) && (prot & 0x4 != 0) {
+    // Fast-fail global W^X under HardeningProfile::Secure before touching
+    // any mapping state. Under Balanced/Performance, private anonymous RWX
+    // mappings are governed per-mm by Linux PR_SET_MDWE below.
+    let strict_wx = user_strict_wxorx();
+    if strict_wx && (prot & PROT_WRITE != 0) && (prot & PROT_EXEC != 0) {
         #[cfg(feature = "kcov")]
         {
             coverage::trace_pc(1051); // sys_mmap W^X violation
@@ -5073,6 +5212,25 @@ pub(super) fn sys_mmap(
 
     let is_shared = shape.shared;
     let is_file = !shape.anonymous;
+
+    // Enforce Linux PR_SET_MDWE + profile-aware W^X policy before allocating
+    // any backing or modifying VMA/page-table state.
+    if (prot & PROT_WRITE != 0) && (prot & PROT_EXEC != 0) {
+        let mdwe_flags = held_proc
+            .as_ref()
+            .expect("held_proc initialized")
+            .mm
+            .lock()
+            .mdwe_flags;
+        if let Err(err) = check_mmap_wx_policy(strict_wx, mdwe_flags, prot, !is_shared && !is_file)
+        {
+            #[cfg(feature = "kcov")]
+            {
+                coverage::trace_pc(1051); // sys_mmap W^X / MDWE violation
+            }
+            return Err(err);
+        }
+    }
 
     // 对齐到页边界（使用 checked_add 防止整数溢出）；MAP_HUGETLB 对齐到 2 MiB
     let length_aligned = if shape.hugetlb {
@@ -6878,8 +7036,12 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
         return Err(SyscallError::EINVAL);
     }
 
-    // W^X 安全检查：禁止同时可写可执行
-    if (prot & PROT_WRITE != 0) && (prot & PROT_EXEC != 0) {
+    // Under HardeningProfile::Secure, fast-fail global W^X. Under
+    // Balanced/Performance, private anonymous VMAs follow Linux PR_SET_MDWE
+    // (checked per-VMA under `mm` lock below), while file-backed, shared, and
+    // ELF VMAs retain strict W^X.
+    let strict_wx = user_strict_wxorx();
+    if strict_wx && (prot & PROT_WRITE != 0) && (prot & PROT_EXEC != 0) {
         return Err(SyscallError::EPERM);
     }
 
@@ -6923,6 +7085,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                 if mm.range_has_huge_policy(addr, end) {
                     return None;
                 }
+                let mdwe_flags = mm.mdwe_flags;
                 let slot = mm.mmap_regions.get_mut(&addr)?;
                 if mmap_region_len(*slot) != 0x1000
                     || slot.is_shared()
@@ -6931,6 +7094,11 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                     || slot.has_transient()
                 {
                     return None;
+                }
+                if let Err(err) =
+                    check_mprotect_wx_policy(strict_wx, mdwe_flags, prot, slot.prot_exec(), true)
+                {
+                    return Some(Err(err));
                 }
                 let mut needs_flush = false;
                 if !slot.is_unfaulted() {
@@ -7028,10 +7196,18 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
         // and the MAX_MAP_COUNT ceiling BEFORE mutating any SharedFilePages
         // writability state; then upgrade shared file VMAs with rollback if a
         // later VMA is write-sealed (EPERM).
+        let mdwe_flags = mm.mdwe_flags;
         for (&base, &entry) in mm.mmap_regions.iter() {
             let region_len = mmap_region_len(entry);
             let region_end = base.saturating_add(region_len);
             if base < end && region_end > addr {
+                check_mprotect_wx_policy(
+                    strict_wx,
+                    mdwe_flags,
+                    prot,
+                    entry.prot_exec(),
+                    !entry.is_shared() && !entry.is_file(),
+                )?;
                 if entry.is_file() && (prot & PROT_EXEC) != 0 {
                     let Some(fr) = mm.file_regions.get(&base) else {
                         return Err(SyscallError::EACCES);
@@ -7148,6 +7324,11 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                 .as_deref()
                 .is_some_and(|segs| elf_segments_cover(segs, addr, end))
         {
+            // Loaded ELF segments always enforce strict W^X.
+            if (prot & PROT_WRITE != 0) && (prot & PROT_EXEC != 0) {
+                return Err(SyscallError::EPERM);
+            }
+            let mdwe_refuse_exec_gain = (mdwe_flags & PR_MDWE_REFUSE_EXEC_GAIN) != 0;
             let has_demand_elf = mm.elf_demand_segments.is_some();
             drop(mm);
             drop(proc);
@@ -7179,6 +7360,16 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                             mm::flush_current_as_range(VirtAddr::new(addr as u64), len_aligned);
                             return Err(SyscallError::ENOMEM);
                         };
+                        if mdwe_refuse_exec_gain
+                            && (prot & PROT_EXEC) != 0
+                            && current_flags.contains(PageTableFlags::NO_EXECUTE)
+                        {
+                            for &(rb_page, rb_flags) in previous_pte_flags.iter().rev() {
+                                let _ = manager.update_flags(rb_page, rb_flags);
+                            }
+                            mm::flush_current_as_range(VirtAddr::new(addr as u64), len_aligned);
+                            return Err(SyscallError::EACCES);
+                        }
                         previous_pte_flags.push((page, current_flags));
                         let new_flags = reconcile_cow_mprotect_flags(current_flags, elf_flags);
                         if manager.update_flags(page, new_flags).is_err() {
