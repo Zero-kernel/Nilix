@@ -151,25 +151,32 @@ const FUTEX_TABLE_SLOT_BYTES: usize = size_of::<(FutexKey, FutexBucketRef)>();
 /// backing growth, alignment, and allocator metadata. A bucket holds at most
 /// this many physically attached waiters (`waiter_count`), at most this many
 /// PI waiters, and records under [`MAX_FUTEX_RECORDS_PER_BUCKET`].
-const MAX_FUTEX_WAITERS_PER_BUCKET: usize = 16;
+///
+/// Sized at 64 so high-concurrency Linux thread pools (FFmpeg, HotSpot JVM,
+/// Go runtime) contending on a single mutex/condvar do not trip glibc's
+/// `futex_fatal_error` on the 17th waiter.
+const MAX_FUTEX_WAITERS_PER_BUCKET: usize = 64;
 /// futex parity: a requeue moves records (never the sleeping task) and
 /// moves one into a bucket only while that bucket holds fewer than
 /// [`MAX_FUTEX_WAITERS_PER_BUCKET`] records, so at most that many are foreign;
 /// a waiter attached here adds at most one more, and a direct FUTEX_WAIT is
 /// admitted below twice the bound. A requeue-to-mutex broadcast therefore never
 /// shuts out the threads that then contend on the mutex with FUTEX_WAIT
-/// (Linux has no such bound at all). The extra record headroom is charged to
-/// every bucket below.
+/// (Linux has no such bound at all).
 const MAX_FUTEX_RECORDS_PER_BUCKET: usize = 2 * MAX_FUTEX_WAITERS_PER_BUCKET;
 const FUTEX_PER_WAITER_RAW_BYTES: usize = 8 * size_of::<usize>();
+/// Base per-bucket residency estimate (bucket + wait queue + map slot + 1
+/// waiter). Additional waiters beyond the first are dynamically charged
+/// byte-for-byte against `HeapClass::Futex` by `WaitQueue` and `AdmittedVec`,
+/// so empty/single-waiter buckets do not waste budget by pre-charging 64
+/// waiters up front (which previously capped a process to ~10 concurrent
+/// futex addresses).
 const FUTEX_BUCKET_RAW_BYTES: usize = size_of::<Mutex<FutexBucket>>()
     + ARC_HEADER_BYTES
     + size_of::<WaitQueue>()
     + ARC_HEADER_BYTES
     + 2 * FUTEX_TABLE_SLOT_BYTES
-    + MAX_FUTEX_WAITERS_PER_BUCKET * FUTEX_PER_WAITER_RAW_BYTES
-    + (MAX_FUTEX_RECORDS_PER_BUCKET - MAX_FUTEX_WAITERS_PER_BUCKET)
-        * size_of::<FutexWaiterRecord>();
+    + FUTEX_PER_WAITER_RAW_BYTES;
 const FUTEX_BUCKET_CHARGE_BYTES: usize = 2 * FUTEX_BUCKET_RAW_BYTES;
 const MAX_FUTEX_BUCKETS_GLOBAL: usize = FUTEX_HEAP_BUDGET_BYTES / FUTEX_BUCKET_CHARGE_BYTES;
 /// A single key space (address space, see [`FutexSpace`]) receives at most

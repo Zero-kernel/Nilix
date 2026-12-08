@@ -90,6 +90,23 @@ fn dispatch_pty_ioctl(ep: pty::PtyEndpointRef, cmd: u64, arg: u64) -> SyscallRes
             pair.set_termios_bytes(&termios_buf, cmd == TCSETSF);
             Ok(0)
         }
+        crate::pty::TCGETS2 => {
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let termios2 = pair.get_termios2_bytes();
+            copy_to_user(arg as *mut u8, &termios2)?;
+            Ok(0)
+        }
+        crate::pty::TCSETS2 | crate::pty::TCSETSW2 | crate::pty::TCSETSF2 => {
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let mut termios2_buf = [0u8; crate::tty::TERMIOS2_SIZE];
+            copy_from_user(&mut termios2_buf, arg as *const u8)?;
+            pair.set_termios2_bytes(&termios2_buf, cmd == crate::pty::TCSETSF2);
+            Ok(0)
+        }
         TCFLSH => {
             pair.flush_queues(arg)?;
             Ok(0)

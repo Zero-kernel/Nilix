@@ -477,16 +477,19 @@ pub(super) fn sys_fsmount(fs_fd: i32, flags: u32, attr_flags: u32) -> SyscallRes
     }
     require_root_cap_sys_admin()?;
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let state_arc = crate::process::with_process_ref(pid, |process| -> Result<_, SyscallError> {
-        let proc = process.lock();
-        let fd_obj = proc.get_fd(fs_fd).ok_or(SyscallError::EBADF)?;
-        let fsc = fd_obj
-            .as_any()
-            .downcast_ref::<FsContextFile>()
-            .ok_or(SyscallError::EINVAL)?;
-        Ok(alloc::sync::Arc::clone(&fsc.state))
-    })
-    .ok_or(SyscallError::ESRCH)??;
+    let (state_arc, creator_pid_ns) =
+        crate::process::with_process_ref(pid, |process| -> Result<_, SyscallError> {
+            let proc = process.lock();
+            let fd_obj = proc.get_fd(fs_fd).ok_or(SyscallError::EBADF)?;
+            let fsc = fd_obj
+                .as_any()
+                .downcast_ref::<FsContextFile>()
+                .ok_or(SyscallError::EINVAL)?;
+            let pid_ns = crate::owning_namespace(&proc.pid_ns_chain)
+                .unwrap_or_else(|| alloc::sync::Arc::clone(&crate::ROOT_PID_NAMESPACE));
+            Ok((alloc::sync::Arc::clone(&fsc.state), pid_ns))
+        })
+        .ok_or(SyscallError::ESRCH)??;
 
     let mt_file = {
         let st = state_arc.lock();
@@ -499,12 +502,13 @@ pub(super) fn sys_fsmount(fs_fd: i32, flags: u32, attr_flags: u32) -> SyscallRes
             .map(|s| s.as_str())
             .unwrap_or(st.fs_type.as_str());
         let combined_flags = st.ms_flags | mount_attr_bits_to_ms(attr_flags as u64);
-        MountTreeFile::try_new(
+        MountTreeFile::try_new_with_pid_ns(
             st.fs_type.as_str(),
             src,
             st.options.as_str(),
             combined_flags,
             false,
+            Some(creator_pid_ns),
         )?
     };
     install_new_fd(mt_file, (flags & FSMOUNT_CLOEXEC) != 0)

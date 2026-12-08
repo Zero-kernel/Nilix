@@ -82,18 +82,35 @@ unsafe fn fast_copy_bytes_nonoverlapping(dst: *mut u8, src: *const u8, len: usiz
     core::ptr::copy_nonoverlapping(src, dst, len);
 }
 
-/// V-3 fix: Maximum allowed file size in ramfs (bytes)
-///
-/// Prevents memory exhaustion DoS by limiting individual file sizes.
-/// 16 MiB is sufficient for typical boot files and temporary data while
-/// protecting against unbounded kernel heap allocation.
+/// V-3 fix: Base maximum allowed file size in ramfs (bytes) on <=512 MiB RAM
+/// and in hosted test builds. On multi-GiB hosts (`admission_scale() >= 4`),
+/// physical-page-backed `tmpfs`/`memfd` scales to 64 MiB per file.
 const MAX_FILE_SIZE: usize = 16 * 1024 * 1024; // 16 MiB
 
-/// Global quota: Maximum total bytes allowed across all ramfs instances
-///
-/// Provides defense-in-depth against memory exhaustion by limiting
-/// the combined size of all files in all ramfs mounts.
+/// Global quota: Base maximum total bytes allowed across all ramfs instances
+/// on <=512 MiB RAM and in hosted test builds.
 const MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
+
+/// Runtime per-file cap (scales on >=1 GiB hosts where RamFS data pages are
+/// backed by physical buddy frames instead of the kernel slab heap).
+#[inline]
+fn runtime_max_file_size() -> usize {
+    if mm::heap_admission::admission_scale() >= 4 {
+        64 * 1024 * 1024
+    } else {
+        MAX_FILE_SIZE
+    }
+}
+
+/// Runtime aggregate cap across all ramfs/tmpfs/memfd instances.
+#[inline]
+fn runtime_max_total_bytes() -> usize {
+    if mm::heap_admission::admission_scale() >= 4 {
+        256 * 1024 * 1024
+    } else {
+        MAX_TOTAL_BYTES
+    }
+}
 
 /// Global counter tracking total bytes used by all ramfs instances
 static TOTAL_BYTES_USED: AtomicUsize = AtomicUsize::new(0);
@@ -126,7 +143,7 @@ fn quota_try_alloc(bytes: usize) -> bool {
             Some(t) => t,
             None => return false, // overflow
         };
-        if new_total > MAX_TOTAL_BYTES {
+        if new_total > runtime_max_total_bytes() {
             return false; // would exceed quota
         }
         match TOTAL_BYTES_USED.compare_exchange_weak(
@@ -331,7 +348,7 @@ pub fn ramfs_bytes_used() -> usize {
 /// Get maximum allowed bytes for ramfs
 #[allow(dead_code)]
 pub fn ramfs_max_bytes() -> usize {
-    MAX_TOTAL_BYTES
+    runtime_max_total_bytes()
 }
 
 /// Inode metadata
@@ -370,20 +387,91 @@ type DirectoryBacking = PreparedOrderedMapBacking<String, Edge<RamFsInode>>;
 /// 4 KiB page granularity).
 const RAMFS_PAGE_SIZE: usize = mm::PAGE_SIZE;
 
-/// Linux `mm/shmem.c`-style 4 KiB page-chunked regular-file storage and the
-/// lifetime charge covering the inode Arc, the page-index vector, and every
-/// allocated chunk buffer.
+/// Physical 4 KiB page frame backing a single `RamFs`/`tmpfs`/`memfd` data page
+/// on bare-metal kernels (matching Linux `mm/shmem.c`).
 ///
-/// Storing file contents as independent `<= 4 KiB` page chunks eliminates both
-/// O(N²) full-file copies on incremental writes and the 2× double-peak heap
-/// reservation of a monolithic `Vec<u8>`, while preserving exact transactional
-/// `HeapClass::RamFs` + `HeapOwner` accounting.
+/// Backing file data with order-0 buddy frames keeps multi-megabyte `tmpfs` and
+/// `memfd_create` payloads (e.g., `runc` 13.6 MiB self-clone, compiler outputs)
+/// completely off the kernel slab heap while retaining `HeapClass::RamFs` +
+/// `HeapOwner` admission on the compact `8 B / 4 KiB` page-index vector and
+/// strict global/`TmpfsQuota` byte accounting.
+#[cfg(not(any(test, feature = "host_harness")))]
+struct RamFsPage {
+    frame: mm::PhysFrame,
+    cgroup_id: u64,
+}
+
+#[cfg(not(any(test, feature = "host_harness")))]
+impl RamFsPage {
+    fn try_alloc_zeroed(cgroup_id: u64) -> Result<Self, FsError> {
+        if kernel_core::cgroup::try_charge_memory(cgroup_id, RAMFS_PAGE_SIZE as u64).is_err() {
+            return Err(FsError::NoMem);
+        }
+        let Some(frame) = mm::buddy_allocator::alloc_physical_pages(1) else {
+            kernel_core::cgroup::uncharge_memory(cgroup_id, RAMFS_PAGE_SIZE as u64);
+            return Err(FsError::NoMem);
+        };
+        let Some(virt) = mm::try_phys_to_virt(frame.start_address(), RAMFS_PAGE_SIZE as u64) else {
+            mm::buddy_allocator::free_physical_pages(frame, 1);
+            kernel_core::cgroup::uncharge_memory(cgroup_id, RAMFS_PAGE_SIZE as u64);
+            return Err(FsError::NoMem);
+        };
+        // SAFETY: `frame` is an exclusively owned 4 KiB physical page validated
+        // through `mm::try_phys_to_virt`.
+        unsafe {
+            core::ptr::write_bytes(virt.as_mut_ptr::<u8>(), 0, RAMFS_PAGE_SIZE);
+        }
+        Ok(Self { frame, cgroup_id })
+    }
+
+    #[inline]
+    fn as_ptr(&self) -> *const u8 {
+        mm::try_phys_to_virt(self.frame.start_address(), RAMFS_PAGE_SIZE as u64)
+            .expect("RamFsPage direct-map validated on allocation")
+            .as_ptr()
+    }
+
+    #[inline]
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        mm::try_phys_to_virt(self.frame.start_address(), RAMFS_PAGE_SIZE as u64)
+            .expect("RamFsPage direct-map validated on allocation")
+            .as_mut_ptr()
+    }
+
+    #[inline]
+    fn as_slice(&self, len: usize) -> &[u8] {
+        debug_assert!(len <= RAMFS_PAGE_SIZE);
+        // SAFETY: Exclusively owned direct-mapped 4 KiB frame.
+        unsafe { core::slice::from_raw_parts(self.as_ptr(), len) }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self, len: usize) -> &mut [u8] {
+        debug_assert!(len <= RAMFS_PAGE_SIZE);
+        // SAFETY: Exclusively owned direct-mapped 4 KiB frame.
+        unsafe { core::slice::from_raw_parts_mut(self.as_mut_ptr(), len) }
+    }
+}
+
+#[cfg(not(any(test, feature = "host_harness")))]
+impl Drop for RamFsPage {
+    fn drop(&mut self) {
+        mm::buddy_allocator::free_physical_pages(self.frame, 1);
+        kernel_core::cgroup::uncharge_memory(self.cgroup_id, RAMFS_PAGE_SIZE as u64);
+    }
+}
+
+/// Linux `mm/shmem.c`-style 4 KiB page-chunked regular-file storage and the
+/// lifetime charge covering the inode Arc, the page-index vector, and (in
+/// hosted test builds without a physical buddy allocator) each chunk buffer.
+#[cfg(not(any(test, feature = "host_harness")))]
 struct FileState {
-    pages: Vec<Vec<u8>>,
+    pages: Vec<RamFsPage>,
     len: usize,
     heap_charge: HeapCharge,
 }
 
+#[cfg(not(any(test, feature = "host_harness")))]
 impl FileState {
     fn new(heap_charge: HeapCharge) -> Self {
         Self {
@@ -412,6 +500,308 @@ impl FileState {
     fn page_target_len(page_idx: usize, total_len: usize) -> usize {
         let start = page_idx * RAMFS_PAGE_SIZE;
         (total_len - start).min(RAMFS_PAGE_SIZE)
+    }
+
+    #[inline]
+    fn page_slice(&self, page_idx: usize) -> Option<&[u8]> {
+        let page = self.pages.get(page_idx)?;
+        Some(page.as_slice(Self::page_target_len(page_idx, self.len)))
+    }
+
+    fn read_slice(&self, offset: usize, dst: &mut [u8]) {
+        let mut done = 0usize;
+        while done < dst.len() {
+            let cursor = offset + done;
+            let page_idx = cursor / RAMFS_PAGE_SIZE;
+            let page_off = cursor % RAMFS_PAGE_SIZE;
+            let page_len = Self::page_target_len(page_idx, self.len);
+            let page = self.pages[page_idx].as_slice(page_len);
+            let chunk = (dst.len() - done).min(page_len - page_off);
+            dst[done..done + chunk].copy_from_slice(&page[page_off..page_off + chunk]);
+            done += chunk;
+        }
+    }
+
+    fn read_uninit(&self, offset: usize, dst: &mut [core::mem::MaybeUninit<u8>]) {
+        let mut done = 0usize;
+        while done < dst.len() {
+            let cursor = offset + done;
+            let page_idx = cursor / RAMFS_PAGE_SIZE;
+            let page_off = cursor % RAMFS_PAGE_SIZE;
+            let page_len = Self::page_target_len(page_idx, self.len);
+            let page = &self.pages[page_idx];
+            let chunk = (dst.len() - done).min(page_len - page_off);
+            // SAFETY: `done + chunk <= dst.len()` and `page_off + chunk <= page_len <= RAMFS_PAGE_SIZE`.
+            unsafe {
+                fast_copy_bytes_nonoverlapping(
+                    dst.as_mut_ptr().cast::<u8>().add(done),
+                    page.as_ptr().add(page_off),
+                    chunk,
+                );
+            }
+            done += chunk;
+        }
+    }
+
+    fn write_slice(&mut self, offset: usize, src: &[u8]) {
+        let mut done = 0usize;
+        while done < src.len() {
+            let cursor = offset + done;
+            let page_idx = cursor / RAMFS_PAGE_SIZE;
+            let page_off = cursor % RAMFS_PAGE_SIZE;
+            let page_len = Self::page_target_len(page_idx, self.len);
+            let page = &mut self.pages[page_idx];
+            let chunk = (src.len() - done).min(page_len - page_off);
+            // SAFETY: `page_off + chunk <= page_len <= RAMFS_PAGE_SIZE` and `done + chunk <= src.len()`.
+            unsafe {
+                fast_copy_bytes_nonoverlapping(
+                    page.as_mut_ptr().add(page_off),
+                    src.as_ptr().add(done),
+                    chunk,
+                );
+            }
+            done += chunk;
+        }
+    }
+
+    fn fill_zero(&mut self, start: usize, end: usize) {
+        let mut cursor = start;
+        while cursor < end {
+            let page_idx = cursor / RAMFS_PAGE_SIZE;
+            let page_off = cursor % RAMFS_PAGE_SIZE;
+            let page_len = Self::page_target_len(page_idx, self.len);
+            let page = self.pages[page_idx].as_mut_slice(page_len);
+            let chunk = (end - cursor).min(page_len - page_off);
+            page[page_off..page_off + chunk].fill(0);
+            cursor += chunk;
+        }
+    }
+
+    fn resize_data(
+        &mut self,
+        new_len: usize,
+        mount_quota: Option<&TmpfsQuota>,
+    ) -> Result<(), FsError> {
+        let old_len = self.len;
+        if new_len == old_len {
+            return Ok(());
+        }
+
+        let growth_quota = if new_len > old_len {
+            Some(QuotaGuard::try_new(new_len - old_len, mount_quota)?)
+        } else {
+            None
+        };
+
+        let owner = if new_len > old_len {
+            self.heap_charge.growth_owner()
+        } else {
+            self.heap_charge.owner()
+        };
+        let transfer = heap_no_space(self.heap_charge.prepare_owner_transfer(owner.clone()))?;
+
+        let old_pages = self.pages.len();
+        let new_pages = Self::page_count_for(new_len);
+
+        if new_len > old_len {
+            let need_index_grow = new_pages > self.pages.capacity();
+            let mut reservation = if need_index_grow {
+                let max_pages = runtime_max_file_size().div_ceil(RAMFS_PAGE_SIZE);
+                let target_cap = new_pages
+                    .max(self.pages.capacity().saturating_mul(2))
+                    .max(8)
+                    .min(max_pages);
+                let idx_est = heap_no_space(mm::vec_charge_bytes::<RamFsPage>(target_cap))?;
+                let mut res = heap_no_space(mm::heap_admission::try_reserve_owned(
+                    HeapClass::RamFs,
+                    idx_est,
+                    owner,
+                ))?;
+                let mut idx_vec: Vec<RamFsPage> = Vec::new();
+                idx_vec
+                    .try_reserve_exact(target_cap)
+                    .map_err(|_| FsError::NoMem)?;
+                let idx_actual =
+                    heap_no_space(mm::vec_charge_bytes::<RamFsPage>(idx_vec.capacity()))?;
+                heap_no_space(res.resize(idx_actual))?;
+                Some((res, idx_vec))
+            } else {
+                None
+            };
+
+            let added_count = new_pages.saturating_sub(old_pages);
+            let charge_cgroup_id = kernel_core::process::current_cgroup_id_fast();
+            if let Some((_, ref mut idx_vec)) = reservation {
+                idx_vec.extend(self.pages.drain(..));
+                for _ in 0..added_count {
+                    match RamFsPage::try_alloc_zeroed(charge_cgroup_id) {
+                        Ok(page) => idx_vec.push(page),
+                        Err(e) => {
+                            idx_vec.truncate(old_pages);
+                            self.pages.extend(idx_vec.drain(..));
+                            return Err(e);
+                        }
+                    }
+                }
+            } else if added_count > 0 {
+                for _ in 0..added_count {
+                    match RamFsPage::try_alloc_zeroed(charge_cgroup_id) {
+                        Ok(page) => self.pages.push(page),
+                        Err(e) => {
+                            self.pages.truncate(old_pages);
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+
+            transfer
+                .commit(&mut self.heap_charge)
+                .expect("RAMFS stable owner transfer");
+            if let Some((res, idx_vec)) = reservation {
+                absorb_prepared(&mut self.heap_charge, res);
+                let old_idx_charge = if self.pages.capacity() > 0 {
+                    mm::vec_charge_bytes::<RamFsPage>(self.pages.capacity())
+                        .expect("valid old index capacity")
+                } else {
+                    0
+                };
+                let retired_idx = core::mem::replace(&mut self.pages, idx_vec);
+                drop(retired_idx);
+                release_deallocated(&mut self.heap_charge, old_idx_charge);
+            }
+
+            self.len = new_len;
+            growth_quota
+                .expect("RAMFS growth quota guard missing")
+                .commit();
+            return Ok(());
+        }
+
+        let need_index_compact = if new_pages == 0 {
+            self.pages.capacity() > 0
+        } else {
+            self.pages.capacity() > new_pages.saturating_mul(2)
+        };
+
+        let compact = if need_index_compact {
+            let idx_est = if new_pages > 0 {
+                heap_no_space(mm::vec_charge_bytes::<RamFsPage>(new_pages))?
+            } else {
+                0
+            };
+            let mut res = heap_no_space(mm::heap_admission::try_reserve_owned(
+                HeapClass::RamFs,
+                idx_est,
+                owner,
+            ))?;
+            let mut idx_vec: Vec<RamFsPage> = Vec::new();
+            if new_pages > 0 {
+                idx_vec
+                    .try_reserve_exact(new_pages)
+                    .map_err(|_| FsError::NoMem)?;
+                let idx_actual =
+                    heap_no_space(mm::vec_charge_bytes::<RamFsPage>(idx_vec.capacity()))?;
+                heap_no_space(res.resize(idx_actual))?;
+            }
+            Some((res, idx_vec))
+        } else {
+            None
+        };
+
+        transfer
+            .commit(&mut self.heap_charge)
+            .expect("RAMFS stable owner transfer");
+        self.pages.truncate(new_pages);
+        if new_len % RAMFS_PAGE_SIZE != 0 {
+            let tail_off = new_len % RAMFS_PAGE_SIZE;
+            self.pages[new_pages - 1].as_mut_slice(RAMFS_PAGE_SIZE)[tail_off..].fill(0);
+        }
+
+        if let Some((res, mut idx_vec)) = compact {
+            absorb_prepared(&mut self.heap_charge, res);
+            let old_idx_charge = if self.pages.capacity() > 0 {
+                mm::vec_charge_bytes::<RamFsPage>(self.pages.capacity())
+                    .expect("valid old index capacity")
+            } else {
+                0
+            };
+            idx_vec.extend(self.pages.drain(..));
+            let retired_idx = core::mem::replace(&mut self.pages, idx_vec);
+            drop(retired_idx);
+            release_deallocated(&mut self.heap_charge, old_idx_charge);
+        }
+
+        self.len = new_len;
+        if let Some(q) = mount_quota {
+            q.release_bytes(old_len - new_len);
+        }
+        quota_release(old_len - new_len);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn claim_for_write(&mut self) -> Result<(), FsError> {
+        let cur = mm::heap_admission::current_owner_key();
+        if cur == 0 || cur == self.heap_charge.owner_key() {
+            return Ok(());
+        }
+        let transfer = heap_no_space(
+            self.heap_charge
+                .prepare_owner_transfer(self.heap_charge.growth_owner()),
+        )?;
+        transfer
+            .commit(&mut self.heap_charge)
+            .expect("RAMFS stable owner transfer");
+        Ok(())
+    }
+}
+
+/// Hosted-test 4 KiB page-chunked regular-file storage (no physical buddy
+/// allocator in `host_harness`/`test` builds; retains full `HeapOwner` data
+/// charging for `ramfs_owner_tests.rs`).
+#[cfg(any(test, feature = "host_harness"))]
+struct FileState {
+    pages: Vec<Vec<u8>>,
+    len: usize,
+    heap_charge: HeapCharge,
+}
+
+#[cfg(any(test, feature = "host_harness"))]
+impl FileState {
+    fn new(heap_charge: HeapCharge) -> Self {
+        Self {
+            pages: Vec::new(),
+            len: 0,
+            heap_charge,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn page_count_for(len: usize) -> usize {
+        len.div_ceil(RAMFS_PAGE_SIZE)
+    }
+
+    #[inline]
+    fn page_target_len(page_idx: usize, total_len: usize) -> usize {
+        let start = page_idx * RAMFS_PAGE_SIZE;
+        (total_len - start).min(RAMFS_PAGE_SIZE)
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    fn page_slice(&self, page_idx: usize) -> Option<&[u8]> {
+        self.pages.get(page_idx).map(|v| v.as_slice())
     }
 
     fn read_slice(&self, offset: usize, dst: &mut [u8]) {
@@ -3152,7 +3542,7 @@ impl Inode for RamFsInode {
                 }
 
                 // V-3 fix: Enforce maximum file size to prevent memory exhaustion DoS
-                if required_len > MAX_FILE_SIZE {
+                if required_len > runtime_max_file_size() {
                     return Err(FsError::NoSpace);
                 }
 
@@ -3227,7 +3617,7 @@ impl Inode for RamFsInode {
                 }
 
                 // V-3 fix: Enforce maximum file size
-                if required_len > MAX_FILE_SIZE {
+                if required_len > runtime_max_file_size() {
                     return Err(FsError::NoSpace);
                 }
 
@@ -3281,7 +3671,7 @@ impl Inode for RamFsInode {
                 let new_len = usize::try_from(len).map_err(|_| FsError::Invalid)?;
 
                 // V-3 fix: Enforce maximum file size to prevent memory exhaustion DoS
-                if new_len > MAX_FILE_SIZE {
+                if new_len > runtime_max_file_size() {
                     return Err(FsError::NoSpace);
                 }
 
@@ -3360,7 +3750,7 @@ impl Inode for RamFsInode {
                 let mut mutated = false;
                 if !keep_size && end_u64 > old_len as u64 {
                     let new_len = usize::try_from(end_u64).map_err(|_| FsError::NoSpace)?;
-                    if new_len > MAX_FILE_SIZE {
+                    if new_len > runtime_max_file_size() {
                         return Err(FsError::NoSpace);
                     }
                     state.resize_data(new_len, self.mount_quota.as_deref())?;
@@ -3472,7 +3862,7 @@ impl Inode for RamFsInode {
                     let state = state_lock.read();
                     if let Some(page_buf) = usize::try_from(page_index)
                         .ok()
-                        .and_then(|idx| state.pages.get(idx))
+                        .and_then(|idx| state.page_slice(idx))
                     {
                         let copy_len = page_buf.len().min(mm::PAGE_SIZE);
                         unsafe {
@@ -3726,10 +4116,11 @@ impl RamFs {
         max_bytes: Option<usize>,
         max_inodes: Option<u64>,
     ) -> Result<Arc<Self>, FsError> {
+        let max_total = runtime_max_total_bytes();
         let eff_bytes = match max_bytes {
-            Some(0) => MAX_TOTAL_BYTES,
-            Some(b) => b.min(MAX_TOTAL_BYTES),
-            None => DEFAULT_TMPFS_MAX_BYTES,
+            Some(0) => max_total,
+            Some(b) => b.min(max_total),
+            None => max_total / 2,
         };
         let eff_inodes = match max_inodes {
             Some(0) => u64::MAX,
@@ -3882,7 +4273,7 @@ impl FileSystem for RamFs {
             };
             (total, free, files, free_files)
         } else {
-            let total = (MAX_TOTAL_BYTES / 4096) as u64;
+            let total = (runtime_max_total_bytes() / 4096) as u64;
             let used = (ramfs_bytes_used().div_ceil(4096)) as u64;
             let free = total.saturating_sub(used);
             let files = 65536u64;

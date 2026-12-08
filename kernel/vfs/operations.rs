@@ -4113,6 +4113,9 @@ impl Vfs {
         let Some(desc) = dir_fd else {
             return Ok(None);
         };
+        if desc.as_any().is::<kernel_core::syscall::MountTreeFile>() {
+            return Ok(None);
+        }
         let handle = desc
             .as_any()
             .downcast_ref::<FileHandle>()
@@ -6493,7 +6496,7 @@ impl Vfs {
             let (parent, name, trailing, touched_blocking) =
                 self.observe_locks(&context, |locks| {
                     let (parent, name, trailing) =
-                        path::resolve_parent_locks(&context, locks, input)?;
+                        path::resolve_parent_for_create_locks(&context, locks, input)?;
                     Ok((parent, name, trailing, locks.touched_blocking()))
                 })?;
             if trailing && !mode.is_dir() {
@@ -6575,7 +6578,7 @@ impl Vfs {
             Some((parent, name, true)) => (view.canonical_same_mount(&parent)?, name),
             preflight => {
                 let (current, current_name, trailing) =
-                    path::resolve_parent(&context, &view, input)?;
+                    path::resolve_parent_for_create(&context, &view, input)?;
                 if trailing && !mode.is_dir() {
                     return Err(FsError::NotDir);
                 }
@@ -8048,22 +8051,355 @@ impl Vfs {
     // ========================================================================
 
     /// Extract a cloned VFS `FileHandle` from `fd` in the calling process.
+    ///
+    /// Also handles Linux New Mount API `MountTreeFile` FDs (from `fsmount(432)`
+    /// or `open_tree(OPEN_TREE_CLONE)`), synthesizing a detached root `FileHandle`
+    /// so `openat(mnt_fd, "self/setgroups", ...)` and other `*at` syscalls work
+    /// natively on detached mount trees (used by `crun 1.31+`).
     fn fd_file_handle(context: &OperationContext, fd: i32) -> Result<FileHandle, FsError> {
         if fd < 0 {
             return Err(FsError::BadFd);
         }
-        context
+        enum FdLookup {
+            Handle(FileHandle),
+            MountTree(Arc<spin::Mutex<kernel_core::syscall::MountTreeState>>),
+        }
+        let lookup = context
             .with_process(|process| {
                 let proc = process.lock();
                 let desc = proc.get_fd(fd).ok_or(FsError::BadFd)?;
-                let handle = desc
+                if let Some(handle) = desc.as_any().downcast_ref::<FileHandle>() {
+                    return Ok(FdLookup::Handle(handle.clone()));
+                }
+                if let Some(mt) = desc
+                    .as_any()
+                    .downcast_ref::<kernel_core::syscall::MountTreeFile>()
+                {
+                    return Ok(FdLookup::MountTree(Arc::clone(&mt.state)));
+                }
+                Err(FsError::NotDir)
+            })
+            .ok_or(FsError::BadFd)??;
+
+        match lookup {
+            FdLookup::Handle(h) => Ok(h),
+            FdLookup::MountTree(mt_state) => {
+                // Step 1: inspect `MountTreeState` briefly and drop the spinlock
+                // BEFORE any filesystem constructor or process lookup so we never
+                // invert `Process -> MountTreeState` (ABBA deadlock) or hold a
+                // spinlock across heavy allocations.
+                enum MtPrep {
+                    Ready {
+                        fs: Arc<dyn FileSystem>,
+                        fs_state: Arc<path::FsWriteState>,
+                        source: Option<Arc<path::MountSource>>,
+                        flags: u64,
+                        attr_override: Option<(u64, u64)>,
+                    },
+                    NeedBuild {
+                        fs_type: mm::AdmittedString,
+                        source_str: mm::AdmittedString,
+                        options: mm::AdmittedString,
+                        ms_flags: u64,
+                        attr_override: Option<(u64, u64)>,
+                        creator_pid_ns: Option<kernel_core::pid_namespace::PidNamespaceArc>,
+                    },
+                }
+
+                let prep = {
+                    let st = mt_state.lock();
+                    if let Some(ref pinned) = st.pinned_tree {
+                        let tree = pinned
+                            .downcast_ref::<PinnedMountTree>()
+                            .ok_or(FsError::NotDir)?;
+                        let root_node = tree.nodes.as_slice().first().ok_or(FsError::NotDir)?;
+                        MtPrep::Ready {
+                            fs: Arc::clone(&root_node.fs),
+                            fs_state: Arc::clone(&root_node.fs_state),
+                            source: root_node.source.clone(),
+                            flags: root_node.flags,
+                            attr_override: st.attr_override,
+                        }
+                    } else {
+                        MtPrep::NeedBuild {
+                            fs_type: mm::AdmittedString::try_from_str(
+                                HeapClass::Vfs,
+                                st.fs_type.as_str(),
+                            )
+                            .map_err(|_| FsError::NoMem)?,
+                            source_str: mm::AdmittedString::try_from_str(
+                                HeapClass::Vfs,
+                                st.source.as_str(),
+                            )
+                            .map_err(|_| FsError::NoMem)?,
+                            options: mm::AdmittedString::try_from_str(
+                                HeapClass::Vfs,
+                                st.options.as_str(),
+                            )
+                            .map_err(|_| FsError::NoMem)?,
+                            ms_flags: st.ms_flags,
+                            attr_override: st.attr_override,
+                            creator_pid_ns: st.creator_pid_ns.clone(),
+                        }
+                    }
+                };
+
+                let (fs, base_fs_state, source, base_flags, attr_override) = match prep {
+                    MtPrep::Ready {
+                        fs,
+                        fs_state,
+                        source,
+                        flags,
+                        attr_override,
+                    } => (fs, fs_state, source, flags, attr_override),
+                    MtPrep::NeedBuild {
+                        fs_type,
+                        source_str,
+                        options,
+                        mut ms_flags,
+                        attr_override,
+                        creator_pid_ns,
+                    } => {
+                        let built_fs: Arc<dyn FileSystem> = match fs_type.as_str() {
+                            "proc" => {
+                                let pid_ns = creator_pid_ns.unwrap_or_else(|| {
+                                    Arc::clone(&kernel_core::ROOT_PID_NAMESPACE)
+                                });
+                                crate::procfs::ProcFs::try_new_for_pid_ns(pid_ns)?
+                            }
+                            "tmpfs" | "ramfs" => {
+                                let is_tmpfs = fs_type.as_str() == "tmpfs";
+                                let mut root_mode: u32 = if is_tmpfs { 0o1777 } else { 0o755 };
+                                let mut root_uid: u32 = context.fsuid;
+                                let mut root_gid: u32 = context.fsgid;
+                                let mut max_bytes: Option<usize> = None;
+                                let mut max_inodes: Option<u64> = None;
+                                for tok in options.as_str().split(',').filter(|t| !t.is_empty()) {
+                                    if let Some(val) = tok.strip_prefix("mode=") {
+                                        let parsed = u32::from_str_radix(val, 8)
+                                            .map_err(|_| FsError::Invalid)?;
+                                        if parsed > 0o7777 {
+                                            return Err(FsError::Invalid);
+                                        }
+                                        root_mode = parsed;
+                                    } else if let Some(val) = tok.strip_prefix("uid=") {
+                                        let parsed =
+                                            val.parse::<u32>().map_err(|_| FsError::Invalid)?;
+                                        root_uid = if context.user_namespace().is_root() {
+                                            parsed
+                                        } else {
+                                            context
+                                                .user_namespace()
+                                                .map_uid_from_ns(parsed)
+                                                .ok_or(FsError::Invalid)?
+                                        };
+                                    } else if let Some(val) = tok.strip_prefix("gid=") {
+                                        let parsed =
+                                            val.parse::<u32>().map_err(|_| FsError::Invalid)?;
+                                        root_gid = if context.user_namespace().is_root() {
+                                            parsed
+                                        } else {
+                                            context
+                                                .user_namespace()
+                                                .map_gid_from_ns(parsed)
+                                                .ok_or(FsError::Invalid)?
+                                        };
+                                    } else if is_tmpfs && tok.starts_with("size=") {
+                                        let val = &tok["size=".len()..];
+                                        if val.is_empty() || val.starts_with('+') {
+                                            return Err(FsError::Invalid);
+                                        }
+                                        if let Some(pct_str) = val.strip_suffix('%') {
+                                            if pct_str.starts_with('+') {
+                                                return Err(FsError::Invalid);
+                                            }
+                                            let pct = pct_str
+                                                .parse::<usize>()
+                                                .map_err(|_| FsError::Invalid)?;
+                                            if pct > 100 {
+                                                return Err(FsError::Invalid);
+                                            }
+                                            let pool = crate::ramfs::DEFAULT_TMPFS_MAX_BYTES
+                                                .saturating_mul(2);
+                                            max_bytes = Some(if pct == 0 {
+                                                pool
+                                            } else {
+                                                let raw = pool
+                                                    .checked_mul(pct)
+                                                    .map(|v| v / 100)
+                                                    .ok_or(FsError::Invalid)?;
+                                                raw.div_ceil(4096).saturating_mul(4096)
+                                            });
+                                        } else {
+                                            let (num_str, mult): (&str, usize) = match val
+                                                .as_bytes()
+                                                .last()
+                                            {
+                                                Some(b'k' | b'K') => (&val[..val.len() - 1], 1024),
+                                                Some(b'm' | b'M') => {
+                                                    (&val[..val.len() - 1], 1024 * 1024)
+                                                }
+                                                Some(b'g' | b'G') => {
+                                                    (&val[..val.len() - 1], 1024 * 1024 * 1024)
+                                                }
+                                                _ => (val, 1),
+                                            };
+                                            if num_str.is_empty() || num_str.starts_with('+') {
+                                                return Err(FsError::Invalid);
+                                            }
+                                            let raw = num_str
+                                                .parse::<usize>()
+                                                .map_err(|_| FsError::Invalid)?;
+                                            max_bytes = Some(if raw == 0 {
+                                                0
+                                            } else {
+                                                let bytes = raw
+                                                    .checked_mul(mult)
+                                                    .ok_or(FsError::Invalid)?;
+                                                bytes
+                                                    .checked_add(4095)
+                                                    .map(|b| b & !4095)
+                                                    .ok_or(FsError::Invalid)?
+                                            });
+                                        }
+                                    } else if is_tmpfs && tok.starts_with("nr_inodes=") {
+                                        let val = &tok["nr_inodes=".len()..];
+                                        if val.is_empty() || val.starts_with('+') {
+                                            return Err(FsError::Invalid);
+                                        }
+                                        let (num_str, mult): (&str, u64) =
+                                            match val.as_bytes().last() {
+                                                Some(b'k' | b'K') => (&val[..val.len() - 1], 1024),
+                                                Some(b'm' | b'M') => {
+                                                    (&val[..val.len() - 1], 1024 * 1024)
+                                                }
+                                                Some(b'g' | b'G') => {
+                                                    (&val[..val.len() - 1], 1024 * 1024 * 1024)
+                                                }
+                                                _ => (val, 1),
+                                            };
+                                        if num_str.is_empty() || num_str.starts_with('+') {
+                                            return Err(FsError::Invalid);
+                                        }
+                                        let raw =
+                                            num_str.parse::<u64>().map_err(|_| FsError::Invalid)?;
+                                        max_inodes =
+                                            Some(raw.checked_mul(mult).ok_or(FsError::Invalid)?);
+                                    } else if tok == "ro" {
+                                        ms_flags |= path::MOUNT_FLAG_RDONLY;
+                                    } else if tok == "nosuid" {
+                                        ms_flags |= path::MOUNT_FLAG_NOSUID;
+                                    } else if tok == "nodev" {
+                                        ms_flags |= path::MOUNT_FLAG_NODEV;
+                                    } else if tok == "noexec" {
+                                        ms_flags |= path::MOUNT_FLAG_NOEXEC;
+                                    } else if tok == "nosymfollow" {
+                                        ms_flags |= path::MOUNT_FLAG_NOSYMFOLLOW;
+                                    }
+                                }
+                                if is_tmpfs {
+                                    RamFs::try_new_tmpfs_with_options(
+                                        root_mode, root_uid, root_gid, max_bytes, max_inodes,
+                                    )?
+                                } else {
+                                    RamFs::try_new_with_root_attrs(root_mode, root_uid, root_gid)?
+                                }
+                            }
+                            "sysfs" => crate::sysfs::SysFs::try_new()?,
+                            "cgroup2" => CgroupFs::new(),
+                            "devtmpfs" | "devfs" => DevFs::new(),
+                            _ => return Err(FsError::NotSupported),
+                        };
+                        let built_fs_state =
+                            path::FsWriteState::try_new((ms_flags & path::MOUNT_FLAG_RDONLY) != 0)?;
+                        let built_source = if source_str.as_str().is_empty() {
+                            None
+                        } else {
+                            Some(path::MountSource::try_new(source_str.as_str())?)
+                        };
+                        let mut nodes: mm::AdmittedVec<PinnedMountNode> =
+                            mm::AdmittedVec::new(HeapClass::Vfs);
+                        nodes
+                            .try_push(PinnedMountNode {
+                                parent_idx: None,
+                                covered_inode: None,
+                                fs: Arc::clone(&built_fs),
+                                fs_state: Arc::clone(&built_fs_state),
+                                source: built_source.clone(),
+                                flags: ms_flags,
+                                propagation: path::MOUNT_PROP_PRIVATE,
+                            })
+                            .map_err(|_| FsError::NoMem)?;
+                        let built_tree =
+                            Arc::try_new(PinnedMountTree { nodes }).map_err(|_| FsError::NoMem)?;
+
+                        // Step 2: re-lock `MountTreeState` to publish only if still `None`.
+                        let mut st = mt_state.lock();
+                        if let Some(ref existing) = st.pinned_tree {
+                            let tree = existing
+                                .downcast_ref::<PinnedMountTree>()
+                                .ok_or(FsError::NotDir)?;
+                            let root_node = tree.nodes.as_slice().first().ok_or(FsError::NotDir)?;
+                            (
+                                Arc::clone(&root_node.fs),
+                                Arc::clone(&root_node.fs_state),
+                                root_node.source.clone(),
+                                root_node.flags,
+                                st.attr_override,
+                            )
+                        } else {
+                            st.pinned_tree =
+                                Some(built_tree as Arc<dyn core::any::Any + Send + Sync>);
+                            (
+                                built_fs,
+                                built_fs_state,
+                                built_source,
+                                ms_flags,
+                                st.attr_override.or(attr_override),
+                            )
+                        }
+                    }
+                };
+
+                // Apply `open_tree_attr(MOUNT_ATTR_*)` overrides so detached
+                // `openat(mnt_fd, ...)` honors `MOUNT_ATTR_RDONLY`, `NOEXEC`,
+                // `NOSUID`, `NODEV`, and `NOSYMFOLLOW`.
+                let effective_flags = match attr_override {
+                    Some((clr, set)) => (base_flags & !clr) | set,
+                    None => base_flags,
+                };
+                let effective_fs_state = if (effective_flags & path::MOUNT_FLAG_RDONLY) != 0
+                    && !base_fs_state.is_readonly()
+                {
+                    path::FsWriteState::try_new(true)?
+                } else {
+                    base_fs_state
+                };
+                let retirement = Retirement::try_new(HeapClass::Vfs)?;
+                let mount = path::Mount::try_new_with_fs_state(
+                    fs,
+                    None,
+                    effective_flags,
+                    path::MOUNT_PROP_PRIVATE,
+                    effective_fs_state,
+                    source,
+                    &retirement,
+                )?;
+                let root_inode = Arc::clone(&mount.root);
+                let prepared = PreparedFileHandle::try_new()?.bind_mount_only_owned(mount);
+                let fd_obj = prepared.finalize(
+                    root_inode,
+                    OpenFlags::from_bits(OpenFlags::O_RDONLY | OpenFlags::O_PATH),
+                    false,
+                );
+                let handle = fd_obj
                     .as_any()
                     .downcast_ref::<FileHandle>()
                     .ok_or(FsError::NotDir)?
                     .clone();
                 Ok(handle)
-            })
-            .ok_or(FsError::BadFd)?
+            }
+        }
     }
 
     /// Resolve an optional base `FileHandle` for a `dirfd` + `path` pair.
@@ -9100,8 +9436,12 @@ impl Vfs {
                         Some(h) => Some(h.resolved_path(locks.view())?),
                         None => None,
                     };
-                    let (parent, name, trailing) =
-                        path::resolve_parent_at_locks(&context, locks, base.as_ref(), input)?;
+                    let (parent, name, trailing) = path::resolve_parent_for_create_at_locks(
+                        &context,
+                        locks,
+                        base.as_ref(),
+                        input,
+                    )?;
                     Ok((parent, name, trailing, locks.touched_blocking()))
                 })?;
             if trailing && !mode.is_dir() {
@@ -9195,7 +9535,7 @@ impl Vfs {
                     None => None,
                 };
                 let (current, current_name, trailing) =
-                    path::resolve_parent_at(&context, &view, base.as_ref(), input)?;
+                    path::resolve_parent_for_create_at(&context, &view, base.as_ref(), input)?;
                 if trailing && !mode.is_dir() {
                     return Err(FsError::NotDir);
                 }
@@ -9885,31 +10225,47 @@ impl Vfs {
 
     pub fn readlink_at(&self, dirfd: i32, name: &str) -> Result<String, FsError> {
         let context = OperationContext::current_for_path(name)?;
-        let base_handle = Self::dirfd_base_handle(&context, dirfd, name, false)?;
-        let path = self.observe_locks(&context, |locks| {
-            let base = match base_handle.as_ref() {
-                Some(h) => Some(h.resolved_path(locks.view())?),
-                None => None,
-            };
-            path::resolve_at_locks(
-                &context,
-                locks,
-                base.as_ref(),
-                name,
-                ResolveFlags::empty(),
-                FinalLink::Return,
-                false,
-            )?
-            .found()
-        })?;
-        path.mount.clear_expire_mark();
-        if !path.inode.is_symlink() {
-            return Err(FsError::Invalid);
-        }
-        lsm::hook_file_permission(&context.subject, path.inode.ino(), 0)
+        let inode = if name.is_empty() {
+            if dirfd < 0 {
+                return Err(if dirfd == -100 {
+                    FsError::NotFound
+                } else {
+                    FsError::BadFd
+                });
+            }
+            let fh = Self::fd_file_handle(&context, dirfd)?;
+            if !fh.inode.is_symlink() {
+                return Err(FsError::Invalid);
+            }
+            Arc::clone(&fh.inode)
+        } else {
+            let base_handle = Self::dirfd_base_handle(&context, dirfd, name, false)?;
+            let path = self.observe_locks(&context, |locks| {
+                let base = match base_handle.as_ref() {
+                    Some(h) => Some(h.resolved_path(locks.view())?),
+                    None => None,
+                };
+                path::resolve_at_locks(
+                    &context,
+                    locks,
+                    base.as_ref(),
+                    name,
+                    ResolveFlags::empty(),
+                    FinalLink::Return,
+                    false,
+                )?
+                .found()
+            })?;
+            path.mount.clear_expire_mark();
+            if !path.inode.is_symlink() {
+                return Err(FsError::Invalid);
+            }
+            path.inode
+        };
+        lsm::hook_file_permission(&context.subject, inode.ino(), 0)
             .map_err(|_| FsError::PermDenied)?;
         let mut bytes = try_zeroed_buf(4097)?;
-        let size = path.inode.read_at(0, &mut bytes)?;
+        let size = inode.read_at(0, &mut bytes)?;
         if size > 4096 {
             return Err(FsError::NameTooLong);
         }
@@ -9928,33 +10284,49 @@ impl Vfs {
         dst: &mut [u8],
     ) -> Result<Result<usize, String>, FsError> {
         let context = OperationContext::current_for_path(name)?;
-        let base_handle = Self::dirfd_base_handle(&context, dirfd, name, false)?;
-        let path = self.observe_locks(&context, |locks| {
-            let base = match base_handle.as_ref() {
-                Some(h) => Some(h.resolved_path(locks.view())?),
-                None => None,
-            };
-            path::resolve_at_locks(
-                &context,
-                locks,
-                base.as_ref(),
-                name,
-                ResolveFlags::empty(),
-                FinalLink::Return,
-                false,
-            )?
-            .found()
-        })?;
-        path.mount.clear_expire_mark();
-        if !path.inode.is_symlink() {
-            return Err(FsError::Invalid);
-        }
+        let inode = if name.is_empty() {
+            if dirfd < 0 {
+                return Err(if dirfd == -100 {
+                    FsError::NotFound
+                } else {
+                    FsError::BadFd
+                });
+            }
+            let fh = Self::fd_file_handle(&context, dirfd)?;
+            if !fh.inode.is_symlink() {
+                return Err(FsError::Invalid);
+            }
+            Arc::clone(&fh.inode)
+        } else {
+            let base_handle = Self::dirfd_base_handle(&context, dirfd, name, false)?;
+            let path = self.observe_locks(&context, |locks| {
+                let base = match base_handle.as_ref() {
+                    Some(h) => Some(h.resolved_path(locks.view())?),
+                    None => None,
+                };
+                path::resolve_at_locks(
+                    &context,
+                    locks,
+                    base.as_ref(),
+                    name,
+                    ResolveFlags::empty(),
+                    FinalLink::Return,
+                    false,
+                )?
+                .found()
+            })?;
+            path.mount.clear_expire_mark();
+            if !path.inode.is_symlink() {
+                return Err(FsError::Invalid);
+            }
+            path.inode
+        };
         if !lsm::is_permissive_noop() {
-            lsm::hook_file_permission(&context.subject, path.inode.ino(), 0)
+            lsm::hook_file_permission(&context.subject, inode.ino(), 0)
                 .map_err(|_| FsError::PermDenied)?;
         }
         let mut small = [0u8; 256];
-        let size = path.inode.read_at(0, &mut small)?;
+        let size = inode.read_at(0, &mut small)?;
         if size < small.len() {
             core::str::from_utf8(&small[..size]).map_err(|_| FsError::Invalid)?;
             let copy_len = size.min(dst.len());
@@ -9962,7 +10334,7 @@ impl Vfs {
             return Ok(Ok(copy_len));
         }
         let mut bytes = try_zeroed_buf(4097)?;
-        let full_size = path.inode.read_at(0, &mut bytes)?;
+        let full_size = inode.read_at(0, &mut bytes)?;
         if full_size > 4096 {
             return Err(FsError::NameTooLong);
         }
@@ -10072,10 +10444,10 @@ impl Vfs {
 
     pub fn fchdir(&self, fd: i32) -> Result<(), FsError> {
         let context = OperationContext::current()?;
+        // Linux 3.5+ `fchdir(2)` uses `fdget_raw(fd)`: O_PATH directory fds are
+        // explicitly allowed (used by `rsync 3.5+` to prevent symlink races),
+        // subject to the directory check + execute permission + LSM checks below.
         let handle = Self::fd_file_handle(&context, fd)?;
-        if handle.flags().is_path() {
-            return Err(FsError::BadFd);
-        }
         if !lsm::is_permissive_noop() {
             let stat = handle.inode().stat()?;
             if !stat.mode.is_dir() {
@@ -11738,7 +12110,18 @@ impl Vfs {
 
     pub fn fchmod(&self, fd: i32, mode: u32) -> Result<(), FsError> {
         let context = OperationContext::current()?;
-        let handle = Self::fd_file_handle(&context, fd)?;
+        let handle = match Self::fd_file_handle(&context, fd) {
+            Ok(h) => h,
+            // Valid non-FileHandle kernel descriptors (pipes, sockets, console)
+            // are backed by virtual pipefs/sockfs inodes on Linux and accept fchmod
+            // after LSM permission checking.
+            Err(FsError::NotDir) => {
+                lsm::hook_file_chmod(&context.subject, 0, mode & 0o7777)
+                    .map_err(|_| FsError::PermDenied)?;
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
         if handle.flags().is_path() {
             return Err(FsError::BadFd);
         }
@@ -11895,7 +12278,56 @@ impl Vfs {
 
     pub fn fchown(&self, fd: i32, uid: u32, gid: u32) -> Result<(), FsError> {
         let context = OperationContext::current()?;
-        let handle = Self::fd_file_handle(&context, fd)?;
+        let handle = match Self::fd_file_handle(&context, fd) {
+            Ok(h) => h,
+            // Valid non-FileHandle kernel descriptors (pipes, sockets, console)
+            // are backed by virtual pipefs/sockfs inodes on Linux and accept fchown
+            // (used by runc to chown sync pipes/sockets to container root) subject
+            // to standard UID/GID mapping, CAP_CHOWN / same-owner, and LSM checks.
+            Err(FsError::NotDir) => {
+                let req_uid = if uid == u32::MAX {
+                    None
+                } else {
+                    Some(
+                        context
+                            .user_namespace()
+                            .map_uid_from_ns(uid)
+                            .ok_or(FsError::Invalid)?,
+                    )
+                };
+                let req_gid = if gid == u32::MAX {
+                    None
+                } else {
+                    Some(
+                        context
+                            .user_namespace()
+                            .map_gid_from_ns(gid)
+                            .ok_or(FsError::Invalid)?,
+                    )
+                };
+                if context.uid != 0 {
+                    if let Some(new_u) = req_uid {
+                        if new_u != context.uid {
+                            return Err(FsError::NotPermitted);
+                        }
+                    }
+                    if let Some(new_g) = req_gid {
+                        if new_g != context.gid && !context.groups.as_slice().contains(&new_g) {
+                            return Err(FsError::NotPermitted);
+                        }
+                    }
+                }
+                lsm::hook_file_chown(
+                    &context.subject,
+                    0,
+                    req_uid.unwrap_or(context.uid),
+                    req_gid.unwrap_or(context.gid),
+                )
+                .map_err(|_| FsError::PermDenied)?;
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
         if handle.flags().is_path() {
             return Err(FsError::BadFd);
         }
@@ -12248,7 +12680,6 @@ impl Vfs {
             || new_root.inode.ino() != new_root.mount.root_inode().ino()
             || new_root.mount.parent.is_none()
             || put_old.mount.id != new_root.mount.id
-            || put_old.same(&new_root)
             || !beneath
         {
             return Err(FsError::Invalid);
@@ -12345,7 +12776,6 @@ impl Vfs {
                     || cn.inode.ino() != cn.mount.root_inode().ino()
                     || cn.mount.parent.is_none()
                     || co.mount.id != cn.mount.id
-                    || co.same(&cn)
                 {
                     return Err(FsError::Invalid);
                 }
@@ -12901,7 +13331,6 @@ mod tests {
         for (new_root, put_old) in [
             ("/", "/new/old"),
             ("/old-work", "/old-work"),
-            ("/new", "/new"),
             ("/new", "/old-work"),
             ("/new", "/new/nested"),
         ] {
@@ -12933,6 +13362,98 @@ mod tests {
         ));
         assert!(table.root().unwrap().same(&root));
         assert_eq!(table.view.read().epoch, 0);
+    }
+
+    #[test]
+    fn pivot_root_same_dir_allows_lazy_detach_and_second_umount_einval() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let vfs = pivot_fixture();
+        let table = vfs.ensure_namespace_table(&ROOT_MNT_NAMESPACE).unwrap();
+        let epoch_before = table.view.read().epoch;
+        let old_root_handle = table.root().unwrap().directory_handle().unwrap();
+        let new_root_ctx = context_at(&vfs, "/", "/new", 0);
+        // Linux OCI container runtime pattern (`runc`/`crun`): `pivot_root(".", ".")`
+        // mounts old_root on top of new_root.
+        vfs.pivot_authorized(".", ".", new_root_ctx, |_, _, _| Ok(()))
+            .expect("pivot_root(\".\", \".\") must succeed");
+        let pivoted_root = table.root().unwrap();
+        assert!(table.view.read().epoch > epoch_before);
+
+        // Simulate `fchdir(oldroot)` after `pivot_root(".", ".")`: cwd points to the
+        // stacked old_root mount at the new epoch, while fs.root is the new root.
+        let mut oldroot_cwd_state = path::initial_state(&pivoted_root).unwrap();
+        let old_root_rebased = {
+            let view = table.view.read();
+            let rp = path::handle_path(&Some(old_root_handle), &view).unwrap();
+            let old_rp = view
+                .mounts
+                .values()
+                .find(|m| {
+                    m.parent_id == pivoted_root.mount.id
+                        && m.covered_ino == pivoted_root.inode.ino()
+                })
+                .expect("old root stacked on new root")
+                .root(view.epoch);
+            let _ = rp;
+            old_rp
+        };
+        oldroot_cwd_state.cwd = Some(old_root_rebased.directory_handle().unwrap());
+        let detach_ctx1 =
+            OperationContext::trusted(ROOT_MNT_NAMESPACE.clone(), oldroot_cwd_state.clone());
+        let detach_ctx2 = OperationContext::trusted(ROOT_MNT_NAMESPACE.clone(), oldroot_cwd_state);
+
+        // First `umount2(".", MNT_DETACH)` detaches old_root.
+        vfs.umount2_syscall_with_context(".", 2 /* MNT_DETACH */, true, Some(detach_ctx1))
+            .expect("first umount2(\".\", MNT_DETACH) must detach oldroot");
+
+        // Second `umount2(".", MNT_DETACH)` from the already-detached cwd must
+        // return EINVAL (not EACCES), matching Linux `crun` `do_pivot` loop.
+        assert_eq!(
+            vfs.umount2_syscall_with_context(".", 2 /* MNT_DETACH */, true, Some(detach_ctx2)),
+            Err(kernel_core::SyscallError::EINVAL)
+        );
+    }
+
+    #[test]
+    fn mkdir_dot_dotdot_and_root_return_exists() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let vfs = pivot_fixture();
+        for path in [".", "..", "/"] {
+            let ctx = vfs.trusted_context(&ROOT_MNT_NAMESPACE).unwrap();
+            assert!(
+                matches!(
+                    vfs.create_using(path, FileMode::directory(0o755), ctx),
+                    Err(FsError::Exists)
+                ),
+                "mkdir({path}) must return EEXIST"
+            );
+        }
+    }
+
+    #[test]
+    fn non_seekable_o_append_writes_through_without_enosys() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let vfs = Vfs::new();
+        let devfs = crate::devfs::DevFs::new();
+        vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/", devfs)
+            .unwrap();
+        let ctx = vfs.trusted_context(&ROOT_MNT_NAMESPACE).unwrap();
+        let fd = vfs
+            .open_at_with_resolve_using(
+                -100,
+                "/null",
+                OpenFlags(OpenFlags::O_WRONLY | OpenFlags::O_APPEND),
+                0,
+                ResolveFlags::empty(),
+                PreparedFileHandle::try_new,
+                ctx,
+            )
+            .expect("open /null O_WRONLY|O_APPEND");
+        let fh = fd
+            .as_any()
+            .downcast_ref::<FileHandle>()
+            .expect("FileHandle");
+        assert_eq!(fh.write(b"hello-append"), Ok(12));
     }
 
     #[cfg(feature = "host_harness")]

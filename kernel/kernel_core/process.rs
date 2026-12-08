@@ -6763,6 +6763,9 @@ pub struct Process {
     /// Bounded NUL-separated `envp` snapshot captured at `execve` for `/proc/<pid>/environ`.
     pub environ: AdmittedVec<u8>,
 
+    /// Bounded NUL-separated `argv` snapshot captured at `execve` for `/proc/<pid>/cmdline`.
+    pub cmdline: AdmittedVec<u8>,
+
     // ========== 堆管理 (brk) — moved to MmState ==========
 
     // ========== TLS 支持 ==========
@@ -7720,6 +7723,7 @@ impl Process {
                 is_child_subreaper: _,
                 has_child_subreaper: _,
                 environ: _,
+                cmdline: _,
                 fs_base: _,
                 gs_base: _,
                 clear_child_tid: _,
@@ -7925,6 +7929,7 @@ impl Process {
         addr_of_mut!((*dst).is_child_subreaper).write(false);
         addr_of_mut!((*dst).has_child_subreaper).write(false);
         addr_of_mut!((*dst).environ).write(AdmittedVec::new(HeapClass::CoreProcess));
+        addr_of_mut!((*dst).cmdline).write(AdmittedVec::new(HeapClass::CoreProcess));
         // TLS 支持
         addr_of_mut!((*dst).fs_base).write(0);
         addr_of_mut!((*dst).gs_base).write(0);
@@ -8116,6 +8121,9 @@ impl Process {
     pub fn set_cgroup_id(&mut self, cgroup_id: crate::cgroup::CgroupId) {
         self.cgroup_id = cgroup_id;
         self.files.lock().charge_cgroup = cgroup_id;
+        if current_pid() == Some(self.pid) {
+            set_current_cgroup_id_fast(cgroup_id);
+        }
         self.refresh_eevdf_weight();
         bump_syscall_slow_event_seq();
     }
@@ -10530,6 +10538,25 @@ impl CurrentPidSlot {
 static CURRENT_PID: [CurrentPidSlot; cpu_local::MAX_CPUS] =
     [const { CurrentPidSlot::new() }; cpu_local::MAX_CPUS];
 
+/// Per-CPU cached cgroup ID for the currently running task (updated on context
+/// switch and `Process::set_cgroup_id`), enabling lock-free cgroup charging
+/// from leaf VFS / allocator paths without touching `PROCESS_TABLE` or `Process`.
+#[repr(align(64))]
+struct CurrentCgroupSlot {
+    cgroup_id: AtomicU64,
+}
+
+impl CurrentCgroupSlot {
+    const fn new() -> Self {
+        Self {
+            cgroup_id: AtomicU64::new(0),
+        }
+    }
+}
+
+static CURRENT_CGROUP_ID: [CurrentCgroupSlot; cpu_local::MAX_CPUS] =
+    [const { CurrentCgroupSlot::new() }; cpu_local::MAX_CPUS];
+
 /// Raw pointer to the coverage mutex owned by the task currently executing on
 /// each CPU. A fixed array keeps the recorder hot path allocation-free.
 #[cfg(feature = "kcov")]
@@ -11214,6 +11241,7 @@ fn try_pop_recycled_pcb_for_fork(
                 is_child_subreaper: _,
                 has_child_subreaper: _,
                 environ: _,
+                cmdline: _,
                 fs_base: _,
                 gs_base: _,
                 clear_child_tid: _,
@@ -11393,6 +11421,7 @@ fn try_pop_recycled_pcb_for_fork(
         proc.is_child_subreaper = false;
         proc.has_child_subreaper = false;
         proc.environ = AdmittedVec::new(HeapClass::CoreProcess);
+        proc.cmdline = AdmittedVec::new(HeapClass::CoreProcess);
         proc.fs_base = 0;
         proc.gs_base = 0;
         proc.clear_child_tid = 0;
@@ -17244,6 +17273,30 @@ pub fn set_current_pid(pid: Option<ProcessId>) {
     let cpu = cpu_local::current_cpu_id();
     let idx = if cpu < cpu_local::MAX_CPUS { cpu } else { 0 };
     CURRENT_PID[idx].pid.store(raw, Ordering::Relaxed);
+    if raw == 0 {
+        CURRENT_CGROUP_ID[idx].cgroup_id.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Lock-free update of the current CPU's cached cgroup ID (called on context
+/// switch and `Process::set_cgroup_id`).
+#[inline]
+pub fn set_current_cgroup_id_fast(cgroup_id: crate::cgroup::CgroupId) {
+    let cpu = cpu_local::current_cpu_id();
+    let idx = if cpu < cpu_local::MAX_CPUS { cpu } else { 0 };
+    CURRENT_CGROUP_ID[idx]
+        .cgroup_id
+        .store(cgroup_id, Ordering::Relaxed);
+}
+
+/// Lock-free read of the current CPU's cached cgroup ID (returns `0` / root
+/// cgroup when idle or during early boot). Safe to call under any VFS /
+/// `FilesTable` / inode lock without inverting `PROCESS_TABLE -> Process`.
+#[inline]
+pub fn current_cgroup_id_fast() -> crate::cgroup::CgroupId {
+    let cpu = cpu_local::current_cpu_id();
+    let idx = if cpu < cpu_local::MAX_CPUS { cpu } else { 0 };
+    CURRENT_CGROUP_ID[idx].cgroup_id.load(Ordering::Relaxed)
 }
 
 // ========== 进程凭证访问 (DAC支持) ==========

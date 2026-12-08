@@ -180,7 +180,11 @@ pub(super) fn try_dispatch_kill_self_handler_fast(
         drop(creds);
         proc.saved_frame_ptr = entry_fp;
         proc.saved_frame_owner = entry_owner;
-        let visible_pid = proc.ns_tgid.max(proc.tgid);
+        let visible_pid = if proc.ns_tgid != 0 {
+            proc.ns_tgid
+        } else {
+            crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain).unwrap_or(proc.tgid)
+        };
         let stack_floor_committed = proc
             .mm
             .try_lock()
@@ -501,7 +505,8 @@ pub(super) fn try_dispatch_rt_sigreturn_fast(
         proc.saved_blocked = 0;
         proc.in_signal_handler = false;
         crate::process::bump_syscall_slow_event_seq();
-        let is_clean = proc.pending_bits() == 0
+        let is_clean = !divergent_rcx_r11
+            && proc.pending_bits() == 0
             && proc.ptrace_pending_bits() == 0
             && !proc.pending_kill.load(AtomicOrdering::Acquire)
             && proc.exec_handoff.is_none()
@@ -574,7 +579,11 @@ pub(super) fn sys_kill_self_blocked_fast_on_cpu(
                 return None;
             }
         }
-        let visible_pid = proc.ns_tgid.max(proc.tgid);
+        let visible_pid = if proc.ns_tgid != 0 {
+            proc.ns_tgid
+        } else {
+            crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain).unwrap_or(proc.tgid)
+        };
         let si = SigInfo::from_sender(signal, SI_USER, visible_pid as i32, sender_uid);
         if let Err(err) = proc
             .thread_group
@@ -2208,7 +2217,8 @@ pub(super) fn sys_rt_sigreturn(
         proc.saved_blocked = 0;
         proc.in_signal_handler = false;
         crate::process::bump_syscall_slow_event_seq();
-        let is_clean = proc.pending_bits() == 0
+        let is_clean = !divergent_rcx_r11
+            && proc.pending_bits() == 0
             && proc.ptrace_pending_bits() == 0
             && !proc.pending_kill.load(AtomicOrdering::Acquire)
             && proc.exec_handoff.is_none()
@@ -3762,6 +3772,7 @@ fn deliver_exception_signal_on_return_inner(
     interrupted_r15: u64,
     fpu_state: &[u8; crate::fpu::FPU_STATE_SIZE],
     forced_trap: Option<(crate::signal::Signal, crate::signal::SigInfo)>,
+    fault_meta: Option<(u64, u64, u64)>,
 ) -> ExceptionSignalOutcome {
     let Some(proc_arc) = get_process(pid as ProcessId) else {
         return ExceptionSignalOutcome::NotDeliverable;
@@ -3956,11 +3967,12 @@ fn deliver_exception_signal_on_return_inner(
         };
 
         let mut frame_bytes = [0u8; crate::signal_frame::SIGFRAME_SIZE];
-        if crate::signal_frame::assemble_sigframe_full(
+        if crate::signal_frame::assemble_sigframe_full_with_fault(
             &layout,
             &interrupted_ctx,
             fpu_state,
             &siginfo,
+            fault_meta,
             altstack.as_stack_t_fields(interrupted_rsp),
             old_blocked,
             sa.handler,
@@ -4119,6 +4131,7 @@ pub fn deliver_ptrace_handler_on_exception_return(
         interrupted_r15,
         fpu_state,
         None,
+        None,
     )
 }
 
@@ -4179,6 +4192,103 @@ pub fn deliver_forced_sigtrap_on_exception_return(
         interrupted_r15,
         fpu_state,
         Some((crate::signal::Signal::SIGTRAP, siginfo)),
+        None,
+    )
+}
+
+/// Deliver a synchronous Ring-3 `#PF` fault (`SIGSEGV` or `SIGBUS`) to a
+/// user-installed signal handler with Linux x86-64 `siginfo_t` (`si_addr = CR2`,
+/// `si_code = SEGV_MAPERR / SEGV_ACCERR / BUS_ADRERR`) and `ucontext_t`
+/// (`REG_ERR`, `REG_TRAPNO = 14`, `REG_CR2 = CR2`).
+///
+/// Mirrors Linux `arch/x86/mm/fault.c` -> `force_sig_fault()`:
+/// - If the task has an unblocked user handler installed, builds the full
+///   `rt_sigframe` (honoring `SA_ONSTACK` altstack and lazy main-stack growth)
+///   and returns `ExceptionSignalOutcome::Redirected(redir)`.
+/// - Otherwise returns `ExceptionSignalOutcome::Fatal(139 or 135)` so the
+///   caller terminates the thread group cleanly.
+#[allow(clippy::too_many_arguments)]
+pub fn deliver_forced_page_fault_on_exception_return(
+    pid: u64,
+    is_sigbus: bool,
+    fault_addr: u64,
+    raw_error_code: u64,
+    interrupted_rip: u64,
+    interrupted_rsp: u64,
+    interrupted_rflags: u64,
+    interrupted_rax: u64,
+    interrupted_rbx: u64,
+    interrupted_rcx: u64,
+    interrupted_rdx: u64,
+    interrupted_rsi: u64,
+    interrupted_rdi: u64,
+    interrupted_rbp: u64,
+    interrupted_r8: u64,
+    interrupted_r9: u64,
+    interrupted_r10: u64,
+    interrupted_r11: u64,
+    interrupted_r12: u64,
+    interrupted_r13: u64,
+    interrupted_r14: u64,
+    interrupted_r15: u64,
+    fpu_state: &[u8; crate::fpu::FPU_STATE_SIZE],
+) -> ExceptionSignalOutcome {
+    const X86_TRAP_PF: u64 = 14;
+    let (sig, si_code) = if is_sigbus {
+        (crate::signal::Signal::SIGBUS, crate::signal::BUS_ADRERR)
+    } else if (raw_error_code & 1) != 0 {
+        (crate::signal::Signal::SIGSEGV, crate::signal::SEGV_ACCERR)
+    } else {
+        // Non-present PTE fault (`P == 0`) inside an existing VMA (notably
+        // `PROT_NONE` guard/safepoint pages or read-only lazy VMAs) reports
+        // `SEGV_ACCERR`, matching Linux `arch/x86/mm/fault.c`.
+        let fa = fault_addr as usize;
+        let in_vma = crate::process::with_process_ref(pid as usize, |proc_arc| {
+            let proc = proc_arc.lock();
+            let mm = proc.mm.lock();
+            let in_mmap = mm
+                .mmap_regions
+                .range(..=fa)
+                .next_back()
+                .is_some_and(|(&base, &entry)| fa < base.saturating_add(entry.len()));
+            let in_elf = mm
+                .elf_segments
+                .as_deref()
+                .is_some_and(|segs| segs.iter().any(|&(s, e)| fa >= s && fa < e));
+            in_mmap || in_elf
+        })
+        .unwrap_or(false);
+        let code = if in_vma {
+            crate::signal::SEGV_ACCERR
+        } else {
+            crate::signal::SEGV_MAPERR
+        };
+        (crate::signal::Signal::SIGSEGV, code)
+    };
+    let siginfo = crate::signal::SigInfo::for_fault(sig, si_code, fault_addr);
+    deliver_exception_signal_on_return_inner(
+        pid,
+        interrupted_rip,
+        interrupted_rsp,
+        interrupted_rflags,
+        interrupted_rax,
+        interrupted_rbx,
+        interrupted_rcx,
+        interrupted_rdx,
+        interrupted_rsi,
+        interrupted_rdi,
+        interrupted_rbp,
+        interrupted_r8,
+        interrupted_r9,
+        interrupted_r10,
+        interrupted_r11,
+        interrupted_r12,
+        interrupted_r13,
+        interrupted_r14,
+        interrupted_r15,
+        fpu_state,
+        Some((sig, siginfo)),
+        Some((raw_error_code, X86_TRAP_PF, fault_addr)),
     )
 }
 

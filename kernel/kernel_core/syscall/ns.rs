@@ -795,10 +795,25 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> SyscallResult {
     }
 
     // Early type-specific validation (fail-fast before LSM / allocations).
-    let requires_single_thread = matches!(target, SetnsTarget::Mount(_) | SetnsTarget::User(_));
+    // Linux semantics:
+    // - `CLONE_NEWUSER` (`userns_install`) requires a single-threaded process AND unshared `fs`.
+    // - `CLONE_NEWNS` (`mntns_install`) only requires unshared `fs` (`current->fs->users == 1`),
+    //   allowing a multi-threaded caller (e.g. Go `runc` mount-source thread) that called
+    //   `unshare(CLONE_FS)` to join a mount namespace.
+    let requires_single_thread = matches!(target, SetnsTarget::User(_));
+    let requires_unshared_fs = matches!(target, SetnsTarget::Mount(_) | SetnsTarget::User(_));
     if requires_single_thread {
         let thread_count = crate::thread_group_size(tgid);
         if thread_count > 1 {
+            return Err(SyscallError::EINVAL);
+        }
+    }
+    if requires_unshared_fs {
+        let fs_shared = {
+            let proc = proc_arc.lock();
+            Arc::strong_count(&proc.fs) > 1
+        };
+        if fs_shared {
             return Err(SyscallError::EINVAL);
         }
     }
@@ -893,7 +908,7 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> SyscallResult {
 
     let mut old_ns_id = 0u64;
 
-    let displaced = if requires_single_thread {
+    let displaced = if requires_unshared_fs {
         const TXN_MAX_RETRIES: usize = 64;
         let mut last_result = None;
         for _ in 0..TXN_MAX_RETRIES {
@@ -903,20 +918,22 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> SyscallResult {
                 }
                 let mut proc = txn.try_lock_process(pid)?;
 
-                let mut live_threads = 1usize;
-                txn.try_visit_all_except(None, |_pid, sibling| {
-                    if sibling.tgid == tgid
-                        && !matches!(
-                            sibling.state,
-                            crate::process::ProcessState::Zombie
-                                | crate::process::ProcessState::Terminated
-                        )
-                    {
-                        live_threads = live_threads.saturating_add(1);
+                if requires_single_thread {
+                    let mut live_threads = 1usize;
+                    txn.try_visit_all_except(None, |_pid, sibling| {
+                        if sibling.tgid == tgid
+                            && !matches!(
+                                sibling.state,
+                                crate::process::ProcessState::Zombie
+                                    | crate::process::ProcessState::Terminated
+                            )
+                        {
+                            live_threads = live_threads.saturating_add(1);
+                        }
+                    })?;
+                    if live_threads > 1 {
+                        return Ok(Err(SyscallError::EINVAL));
                     }
-                })?;
-                if live_threads > 1 {
-                    return Ok(Err(SyscallError::EINVAL));
                 }
                 if Arc::strong_count(&proc.fs) > 1 {
                     return Ok(Err(SyscallError::EINVAL));

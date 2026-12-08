@@ -1327,7 +1327,7 @@ pub(super) fn sys_unix_recvfrom(
     src_addr: *mut u8,
     addrlen: *mut u32,
 ) -> SyscallResult {
-    if (flags & !(MSG_DONTWAIT | MSG_PEEK)) != 0 {
+    if (flags & !(MSG_DONTWAIT | MSG_PEEK | MSG_TRUNC)) != 0 {
         return Err(SyscallError::EINVAL);
     }
     let (entry, sock) = resolve_unix_socket(cap_id, unix_id)?;
@@ -1351,7 +1351,7 @@ pub(super) fn sys_unix_recvfrom_resolved(
     src_addr: *mut u8,
     addrlen: *mut u32,
 ) -> SyscallResult {
-    if (flags & !(MSG_DONTWAIT | MSG_PEEK)) != 0 {
+    if (flags & !(MSG_DONTWAIT | MSG_PEEK | MSG_TRUNC)) != 0 {
         return Err(SyscallError::EINVAL);
     }
     if !entry.rights.allows(cap::CapRights::READ) {
@@ -1371,11 +1371,12 @@ pub(super) fn sys_unix_recvfrom_resolved(
     lsm::hook_net_recv(&proc_ctx, &lsm_ctx, len).map_err(lsm_error_to_syscall)?;
 
     let is_peek = (flags & MSG_PEEK) != 0;
+    let is_trunc = (flags & MSG_TRUNC) != 0;
     let timeout = resolve_unix_timeout(&sock, nonblock, flags, false);
 
     // Fast zero-alloc, zero-intermediate-copy path for plain `SOCK_STREAM`
-    // receives (no MSG_PEEK, no src_addr).
-    if sock.ty == UnixSockType::Stream && !is_peek && src_addr.is_null() && len > 0 {
+    // receives (no MSG_PEEK, no MSG_TRUNC, no src_addr).
+    if sock.ty == UnixSockType::Stream && !is_peek && !is_trunc && src_addr.is_null() && len > 0 {
         if let Some(n) = unix_socket::recv_unix_stream_fast(&sock, len, timeout, |off, slice| {
             // SAFETY: `off + slice.len() <= len` and `validate_user_ptr_mut(buf, len)`
             // succeeded above; `copy_to_user` re-checks range and faults safely.
@@ -1384,7 +1385,7 @@ pub(super) fn sys_unix_recvfrom_resolved(
         })? {
             return Ok(n);
         }
-    } else if sock.ty == UnixSockType::Dgram && !is_peek && src_addr.is_null() {
+    } else if sock.ty == UnixSockType::Dgram && !is_peek && !is_trunc && src_addr.is_null() {
         if let Some((n, _truncated)) =
             unix_socket::recv_unix_dgram_fast(&sock, len, timeout, |off, slice| {
                 let dst = unsafe { buf.add(off) };
@@ -1405,7 +1406,12 @@ pub(super) fn sys_unix_recvfrom_resolved(
         if !data.is_empty() {
             copy_to_user(buf, data)?;
         }
-        Ok(data.len())
+        let ret_len = if is_trunc && sock.ty.preserves_boundaries() {
+            staged.chunk().orig_len
+        } else {
+            data.len()
+        };
+        Ok(ret_len)
     })();
 
     match copy_res {
@@ -2030,7 +2036,7 @@ pub(super) fn recv_unix_into_iovecs(
     msg_control_out: Option<(*mut u8, usize)>,
     msg_hdr_user: Option<*mut MsgHdr>,
 ) -> SyscallResult {
-    if (flags & !(MSG_DONTWAIT | MSG_PEEK | MSG_CMSG_CLOEXEC)) != 0 {
+    if (flags & !(MSG_DONTWAIT | MSG_PEEK | MSG_TRUNC | MSG_CMSG_CLOEXEC)) != 0 {
         return Err(SyscallError::EINVAL);
     }
     let (entry, sock) = resolve_unix_socket(cap_id, unix_id)?;
@@ -2049,6 +2055,7 @@ pub(super) fn recv_unix_into_iovecs(
     lsm::hook_net_recv(&proc_ctx, &lsm_ctx, total_cap).map_err(lsm_error_to_syscall)?;
 
     let is_peek = (flags & MSG_PEEK) != 0;
+    let is_trunc = (flags & MSG_TRUNC) != 0;
     let cmsg_cloexec = (flags & MSG_CMSG_CLOEXEC) != 0;
     let timeout = resolve_unix_timeout(&sock, nonblock, flags, false);
     let mut staged = unix_socket::begin_unix_recv(&sock, total_cap, is_peek, timeout)?;
@@ -2231,7 +2238,11 @@ pub(super) fn recv_unix_into_iovecs(
 
         // === INFALLIBLE COMMIT POINT ===
         // Every usercopy has succeeded; no error return is possible below.
-        let copied_bytes = staged.chunk().data.len();
+        let copied_bytes = if is_trunc && sock.ty.preserves_boundaries() {
+            staged.chunk().orig_len
+        } else {
+            staged.chunk().data.len()
+        };
         if deliver_count > 0 {
             let mut rights = staged.take_rights();
             for _ in 0..deliver_count {

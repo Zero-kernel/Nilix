@@ -868,9 +868,13 @@ impl Inode for ProcSelfSymlink {
 
     fn open(
         self: Arc<Self>,
-        _flags: OpenFlags,
-        _prepared: PreparedFileHandle,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
+        if flags.is_path() {
+            let inode: Arc<dyn Inode> = self;
+            return Ok(prepared.finalize(inode, flags, false));
+        }
         Err(FsError::Invalid)
     }
 
@@ -968,9 +972,13 @@ impl Inode for ProcThreadSelfSymlink {
 
     fn open(
         self: Arc<Self>,
-        _flags: OpenFlags,
-        _prepared: PreparedFileHandle,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
+        if flags.is_path() {
+            let inode: Arc<dyn Inode> = self;
+            return Ok(prepared.finalize(inode, flags, false));
+        }
         Err(FsError::Invalid)
     }
 
@@ -1799,6 +1807,10 @@ impl ProcPidExeInode {
 }
 
 impl Inode for ProcPidExeInode {
+    fn is_magiclink(&self) -> bool {
+        true
+    }
+
     fn ino(&self) -> u64 {
         // Distinct band above uid_map (60000) and gid_map (70000).
         80000 + self.identity.display_pid as u64
@@ -1834,9 +1846,13 @@ impl Inode for ProcPidExeInode {
 
     fn open(
         self: Arc<Self>,
-        _flags: OpenFlags,
-        _prepared: PreparedFileHandle,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
+        if flags.is_path() {
+            let inode: Arc<dyn Inode> = self;
+            return Ok(prepared.finalize(inode, flags, false));
+        }
         Err(FsError::Invalid)
     }
 
@@ -2146,6 +2162,10 @@ impl ProcPidNsEntryInode {
 }
 
 impl Inode for ProcPidNsEntryInode {
+    fn is_magiclink(&self) -> bool {
+        true
+    }
+
     fn ino(&self) -> u64 {
         (90000 + self.identity.display_pid as u64) * 16 + self.kind.index()
     }
@@ -2176,9 +2196,13 @@ impl Inode for ProcPidNsEntryInode {
 
     fn open(
         self: Arc<Self>,
-        _flags: OpenFlags,
-        _prepared: PreparedFileHandle,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
+        if flags.is_path() {
+            let inode: Arc<dyn Inode> = self;
+            return Ok(prepared.finalize(inode, flags, false));
+        }
         Err(FsError::Invalid)
     }
 
@@ -2349,7 +2373,15 @@ impl Inode for ProcPidCmdlineInode {
         // Validate both ownership and generation
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
         let content = get_process_cmdline(&process)?;
-        read_from_content(&content, offset, buf)
+        let bytes = content.as_slice();
+        let off = offset as usize;
+        if off >= bytes.len() {
+            return Ok(0);
+        }
+        let avail = &bytes[off..];
+        let n = avail.len().min(buf.len());
+        buf[..n].copy_from_slice(&avail[..n]);
+        Ok(n)
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -2606,14 +2638,55 @@ impl Inode for ProcPidFdDirInode {
 // /proc/[pid]/fd/<n> Symlink
 // ============================================================================
 
-struct ProcPidFdSymlink {
+pub(crate) struct ProcPidFdSymlink {
     fs_id: u64,
     identity: ProcIdentity,
     fd: u32,
     _heap_charge: Option<HeapCharge>,
 }
 
+impl ProcPidFdSymlink {
+    /// Follow `/proc/[pid]/fd/<N>` as a Linux magic link (`proc_fd_link` /
+    /// `nd_jump_link`) directly to the open FD's pinned `(mount, inode)` or
+    /// anonymous/special target inode (including unmounted `memfd_create` FDs
+    /// used by `runc` `execve("/proc/self/fd/N")` self-clone).
+    pub(crate) fn resolve_magic_target(&self) -> Result<crate::devfs::DevFdMagicTarget, FsError> {
+        // Match Linux `fs/proc/fd.c::proc_fd_link` (`PTRACE_MODE_READ_FSCREDS`):
+        // authorize against target euid/suid, dumpable flag, user_ns, and LSM
+        // ptrace hook rather than real UID alone.
+        let cloned = authorize_proc_ptrace_read(&self.identity, |proc| {
+            proc.get_fd(self.fd as i32)
+                .and_then(|d| d.try_clone_box().ok())
+        })?
+        .ok_or(FsError::NotFound)?;
+        if let Some(src_fh) = cloned.as_any().downcast_ref::<crate::traits::FileHandle>() {
+            if src_fh.inode.as_any().is::<crate::devfs::DevFdEntryInode>()
+                || src_fh.inode.as_any().is::<ProcPidFdSymlink>()
+            {
+                return Err(FsError::SymlinkLoop);
+            }
+            if !src_fh.has_special_endpoint() {
+                if let Some(mount) = src_fh.pinned_mount() {
+                    return Ok(crate::devfs::DevFdMagicTarget::VfsPath {
+                        mount: Arc::clone(mount),
+                        inode: Arc::clone(&src_fh.inode),
+                        parent_dir: src_fh.pinned_parent().cloned(),
+                    });
+                }
+                return Ok(crate::devfs::DevFdMagicTarget::Special(Arc::clone(
+                    &src_fh.inode,
+                )));
+            }
+        }
+        crate::devfs::wrap_fd_special_target(self.fs_id, self.ino(), cloned)
+    }
+}
+
 impl Inode for ProcPidFdSymlink {
+    fn is_magiclink(&self) -> bool {
+        true
+    }
+
     fn ino(&self) -> u64 {
         // Namespace-local PID for inode number
         (50000 + self.identity.display_pid as u64) * 1000 + self.fd as u64
@@ -2629,7 +2702,18 @@ impl Inode for ProcPidFdSymlink {
         // process reuses the PID, we must not expose the new process's FD info.
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
         let (uid, gid) = get_process_owner(&process)?;
-        let target = get_fd_target(&process, self.fd)?;
+        let fd_present = {
+            let proc = process.lock();
+            let files = proc.files.lock();
+            files.fd_table.contains_key(&(self.fd as i32))
+        };
+        if !fd_present {
+            return Err(FsError::NotFound);
+        }
+        // Linux `fs/proc/fd.c` (`proc_fd_instantiate`) sets fixed `i_size = 64`
+        // for `/proc/[pid]/fd/<N>` symlinks and never resolves the dynamic
+        // target pathname inside `stat(2)`, which would re-entrantly acquire
+        // `topology::read()` while metadata/mount paths hold `topology::write()`.
         Ok(Stat {
             dev: self.fs_id,
             ino: self.ino(),
@@ -2638,7 +2722,7 @@ impl Inode for ProcPidFdSymlink {
             uid,
             gid,
             rdev: 0,
-            size: target.len() as u64,
+            size: 64,
             blksize: 4096,
             blocks: 0,
             atime: TimeSpec::now(),
@@ -2649,17 +2733,52 @@ impl Inode for ProcPidFdSymlink {
 
     fn open(
         self: Arc<Self>,
-        _flags: OpenFlags,
-        _prepared: PreparedFileHandle,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
+        if flags.is_path() {
+            let inode: Arc<dyn Inode> = self;
+            return Ok(prepared.finalize(inode, flags, false));
+        }
         Err(FsError::Invalid)
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
-        // Defense-in-depth access check for each read operation.
-        // Handles race conditions where PID is reused between open and read.
-        let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
-        let target = get_fd_target(&process, self.fd)?;
+        // Enforce `PTRACE_MODE_READ_FSCREDS` on readlink(`/proc/<pid>/fd/<N>`)
+        // to prevent leaking open file paths of setuid/non-dumpable processes.
+        enum FdTarget {
+            VfsHandle(crate::traits::FileHandle),
+            Fallback(&'static str),
+            Missing,
+        }
+        let snapshot = authorize_proc_ptrace_read(&self.identity, |proc| {
+            let files = proc.files.lock();
+            match files.fd_table.get(&(self.fd as i32)) {
+                Some(fd_obj) => {
+                    if let Some(fh) = fd_obj.as_any().downcast_ref::<crate::traits::FileHandle>() {
+                        FdTarget::VfsHandle(fh.clone())
+                    } else {
+                        FdTarget::Fallback(fd_obj.type_name())
+                    }
+                }
+                None => FdTarget::Missing,
+            }
+        })?;
+        let target = match snapshot {
+            FdTarget::VfsHandle(fh) => {
+                if let Ok(Some(rendered)) = crate::manager::VFS.render_fd_handle_path(&fh) {
+                    AdmittedString::try_from_str(HeapClass::Procfs, &rendered)
+                        .map_err(|_| FsError::NoMem)?
+                } else {
+                    AdmittedString::try_from_str(HeapClass::Procfs, "FileHandle")
+                        .map_err(|_| FsError::NoMem)?
+                }
+            }
+            FdTarget::Fallback(name) => {
+                AdmittedString::try_from_str(HeapClass::Procfs, name).map_err(|_| FsError::NoMem)?
+            }
+            FdTarget::Missing => return Err(FsError::NotFound),
+        };
         read_from_content(&target, offset, buf)
     }
 
@@ -5071,14 +5190,36 @@ impl Inode for ProcNetInfoInode {
     }
 }
 
-struct ProcPidPathLinkInode {
+pub(crate) struct ProcPidPathLinkInode {
     fs_id: u64,
     identity: ProcIdentity,
     is_root: bool,
     _heap_charge: Option<HeapCharge>,
 }
 
+impl ProcPidPathLinkInode {
+    /// Follow `/proc/[pid]/cwd` or `/proc/[pid]/root` as a Linux magiclink
+    /// directly to the target process's saved `DirectoryHandle` without
+    /// re-entrantly acquiring `topology::read()` inside `resolve_at_inner`.
+    pub(crate) fn resolve_magic_dir(
+        &self,
+    ) -> Result<Option<Arc<dyn kernel_core::fs_context::FsDirectoryHandle>>, FsError> {
+        authorize_proc_ptrace_read(&self.identity, |proc| {
+            let state = proc.fs.state();
+            if self.is_root {
+                state.root
+            } else {
+                state.cwd
+            }
+        })
+    }
+}
+
 impl Inode for ProcPidPathLinkInode {
+    fn is_magiclink(&self) -> bool {
+        true
+    }
+
     fn ino(&self) -> u64 {
         let base = if self.is_root { 190000 } else { 180000 };
         base + self.identity.display_pid as u64
@@ -5110,9 +5251,13 @@ impl Inode for ProcPidPathLinkInode {
 
     fn open(
         self: Arc<Self>,
-        _flags: OpenFlags,
-        _prepared: PreparedFileHandle,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
+        if flags.is_path() {
+            let inode: Arc<dyn Inode> = self;
+            return Ok(prepared.finalize(inode, flags, false));
+        }
         Err(FsError::Invalid)
     }
 
@@ -8536,19 +8681,21 @@ fn get_bound_process_host_uid_opt(process: &BoundProcess) -> Option<u32> {
     user_ns.map_uid_from_ns(ns_uid)
 }
 
-/// Get process command line
-///
-/// Now returns actual process name from PCB
-fn get_process_cmdline(process: &BoundProcess) -> Result<AdmittedString, FsError> {
+/// Get process command line (NUL-separated `argv` from `execve`, falling back to `comm\0`).
+fn get_process_cmdline(process: &BoundProcess) -> Result<AdmittedVec<u8>, FsError> {
     let process = process.lock();
-    let mut output = AdmittedString::new(HeapClass::Procfs);
+    if !process.cmdline.is_empty() {
+        return AdmittedVec::try_copy_from_slice(HeapClass::Procfs, process.cmdline.as_slice())
+            .map_err(|_| FsError::NoMem);
+    }
+    let mut output = AdmittedVec::new(HeapClass::Procfs);
     output
         .try_reserve(process.name.len().saturating_add(1))
         .map_err(|_| FsError::NoMem)?;
     output
-        .try_push_str(process.name.as_str())
+        .try_extend_from_slice(process.name.as_bytes())
         .map_err(|_| FsError::NoMem)?;
-    output.try_push('\0').map_err(|_| FsError::NoMem)?;
+    output.try_push(0).map_err(|_| FsError::NoMem)?;
     Ok(output)
 }
 
@@ -8579,16 +8726,6 @@ fn list_process_fds(process: &BoundProcess) -> Result<AdmittedVec<u32>, FsError>
 /// Resolve a file descriptor target for /proc/[pid]/fd/<n>
 ///
 /// Now returns actual FD type from process
-fn get_fd_target(process: &BoundProcess, fd: u32) -> Result<AdmittedString, FsError> {
-    let process = process.lock();
-    let files = process.files.lock();
-    match files.fd_table.get(&(fd as i32)) {
-        Some(fd_obj) => AdmittedString::try_from_str(HeapClass::Procfs, fd_obj.type_name())
-            .map_err(|_| FsError::NoMem),
-        None => Ok(AdmittedString::new(HeapClass::Procfs)),
-    }
-}
-
 /// Generate /proc/[pid]/status content
 ///
 /// Now uses real process data

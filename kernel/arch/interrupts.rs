@@ -823,8 +823,89 @@ define_idt_stub_err!(
     general_protection_fault_stub,
     general_protection_fault_handler
 );
-define_idt_stub_err!(page_fault_stub, page_fault_handler);
 define_idt_stub_err!(alignment_check_stub, alignment_check_handler);
+
+macro_rules! define_idt_stub_err_with_gprs {
+    ($(#[$meta:meta])* $stub:ident, $body:ident) => {
+        $(#[$meta])*
+        #[unsafe(naked)]
+        unsafe extern "C" fn $stub() -> ! {
+            core::arch::naked_asm!(
+                "push rax",
+                "push rbx",
+                "push rcx",
+                "push rdx",
+                "push rsi",
+                "push rdi",
+                "push rbp",
+                "push r8",
+                "push r9",
+                "push r10",
+                "push r11",
+                "push r12",
+                "push r13",
+                "push r14",
+                "push r15",
+                "mov rax, [rsp + {gpr_bytes} + 16]",
+                "test al, 3",
+                "jz 1f",
+                "swapgs",
+                "lfence",
+                "mov rax, qword ptr gs:[{percpu_kpti_kernel_cr3}]",
+                "test rax, rax",
+                "jz 1f",
+                "cmp rax, qword ptr gs:[{percpu_kpti_user_cr3}]",
+                "je 1f",
+                "mov cr3, rax",
+                "1:",
+                // rdi = &mut InterruptStackFrameValue, rsi = error_code, rdx = &mut ParanoidGprFrame
+                "lea rdi, [rsp + {gpr_bytes} + 8]",
+                "mov rsi, [rsp + {gpr_bytes}]",
+                "mov rdx, rsp",
+                "mov rbp, rsp",
+                "and rsp, -16",
+                "cld",
+                "call {body}",
+                "mov rsp, rbp",
+                "mov rax, [rsp + {gpr_bytes} + 16]",
+                "test al, 3",
+                "jz 2f",
+                "mov rax, qword ptr gs:[{percpu_kpti_user_cr3}]",
+                "test rax, rax",
+                "jz 3f",
+                "cmp rax, qword ptr gs:[{percpu_kpti_kernel_cr3}]",
+                "je 3f",
+                "mov cr3, rax",
+                "3:",
+                "swapgs",
+                "2:",
+                "pop r15",
+                "pop r14",
+                "pop r13",
+                "pop r12",
+                "pop r11",
+                "pop r10",
+                "pop r9",
+                "pop r8",
+                "pop rbp",
+                "pop rdi",
+                "pop rsi",
+                "pop rdx",
+                "pop rcx",
+                "pop rbx",
+                "pop rax",
+                "add rsp, 8",
+                "iretq",
+                gpr_bytes = const IRQ_GPR_FRAME_BYTES,
+                percpu_kpti_kernel_cr3 = const crate::syscall::PERCPU_KPTI_KERNEL_CR3_OFFSET,
+                percpu_kpti_user_cr3 = const crate::syscall::PERCPU_KPTI_USER_CR3_OFFSET,
+                body = sym $body,
+            );
+        }
+    };
+}
+
+define_idt_stub_err_with_gprs!(page_fault_stub, page_fault_handler);
 
 /// Saved GPR frame layout pushed by `define_paranoid_idt_stub_no_err_with_gprs!`.
 #[repr(C)]
@@ -2146,7 +2227,11 @@ fn trace_unresolved_page_fault(
 /// - USER_MODE 标志表示 CPU 在 Ring 3 时触发
 /// - 内核态访问用户内存的缺页如果在 usercopy 中会被优雅处理
 /// - 其他内核态缺页仍会 panic（内核 bug）
-extern "C" fn page_fault_handler(stack_frame: &mut InterruptStackFrameValue, raw_error_code: u64) {
+extern "C" fn page_fault_handler(
+    stack_frame: &mut InterruptStackFrameValue,
+    raw_error_code: u64,
+    gprs: &mut ParanoidGprFrame,
+) {
     // Immediately restore SMAP protection
     // If this interrupt occurred during a STAC region, AC is set and SMAP is bypassed.
     // We must clear AC before doing anything else to prevent SMAP bypass attacks.
@@ -2527,14 +2612,11 @@ extern "C" fn page_fault_handler(stack_frame: &mut InterruptStackFrameValue, raw
         }
     }
 
-    // Every resolving path (copy-on-write, shared-anonymous and stack demand
-    // faults, usercopy fixups) has returned by now.
-    trace_unresolved_page_fault(error_code, stack_frame, fault_addr, cpu);
-
     // 【安全修复 S-3】检查是否为用户态触发的用户空间缺页
     // USER_MODE 标志表示 CPU 在 Ring 3（用户态）时触发了缺页
-    // 只有在用户态触发且地址在用户空间时才终止进程
-    // 内核态访问用户内存的缺页仍然 panic（这是内核bug，如TOCTOU）
+    // 优先尝试向用户态注册的 SA_SIGINFO SIGSEGV/SIGBUS 处理函数投递同步信号
+    //（支持 OpenJDK HotSpot SafeFetch/safepoint、Wasmtime/V8 trap handler、Go recover 等）；
+    // 无有效处理器或栈帧不可写时，再回退到终止整个线程组。
     let is_user_mode = error_code.contains(PageFaultErrorCode::USER_MODE);
 
     // USER_MODE is authoritative. Ring 3 can fault on a
@@ -2544,13 +2626,63 @@ extern "C" fn page_fault_handler(stack_frame: &mut InterruptStackFrameValue, raw
         if let Some(pid) = kernel_core::process::current_pid() {
             // Issue #109 §2.1: page_fault_stub already established kernel GS + KPTI root.
             crate::syscall::assert_kernel_gs_base();
-            // Accessing a wholly-past-EOF page of a file-backed mmap delivers
-            // SIGBUS (128 + 7 = 135) instead of SIGSEGV (128 + 11 = 139).
-            let exit_code = if user_file_sigbus { 135 } else { 139 };
-            // SIGSEGV/SIGBUS ends the whole thread group.
-            kernel_core::process::terminate_group_self_and_halt(pid, exit_code);
+            let fpu_state = unsafe {
+                irq_save_fpu();
+                let state = capture_irq_sigframe_fpu(pid);
+                irq_restore_fpu();
+                state
+            };
+            x86_64::instructions::interrupts::enable();
+            let outcome = kernel_core::syscall::deliver_forced_page_fault_on_exception_return(
+                pid as u64,
+                user_file_sigbus,
+                fault_addr_raw,
+                raw_error_code,
+                stack_frame.instruction_pointer.as_u64(),
+                stack_frame.stack_pointer.as_u64(),
+                stack_frame.cpu_flags.bits(),
+                gprs.rax,
+                gprs.rbx,
+                gprs.rcx,
+                gprs.rdx,
+                gprs.rsi,
+                gprs.rdi,
+                gprs.rbp,
+                gprs.r8,
+                gprs.r9,
+                gprs.r10,
+                gprs.r11,
+                gprs.r12,
+                gprs.r13,
+                gprs.r14,
+                gprs.r15,
+                &fpu_state,
+            );
+            x86_64::instructions::interrupts::disable();
+            match outcome {
+                kernel_core::syscall::ExceptionSignalOutcome::Redirected(redir) => {
+                    apply_paranoid_sig_redirect(stack_frame, gprs, redir);
+                    return;
+                }
+                kernel_core::syscall::ExceptionSignalOutcome::Fatal(exit_code) => {
+                    let cur_cpu = cpu_local::try_current_cpu_id_gs_fast()
+                        .unwrap_or_else(cpu_local::current_cpu_id);
+                    trace_unresolved_page_fault(error_code, stack_frame, fault_addr, cur_cpu);
+                    kernel_core::process::terminate_group_self_and_halt(pid, exit_code);
+                }
+                kernel_core::syscall::ExceptionSignalOutcome::NotDeliverable => {
+                    let cur_cpu = cpu_local::try_current_cpu_id_gs_fast()
+                        .unwrap_or_else(cpu_local::current_cpu_id);
+                    trace_unresolved_page_fault(error_code, stack_frame, fault_addr, cur_cpu);
+                    let exit_code = if user_file_sigbus { 135 } else { 139 };
+                    kernel_core::process::terminate_group_self_and_halt(pid, exit_code);
+                }
+            }
         }
     }
+
+    // Kernel-mode page fault — trace and panic below.
+    trace_unresolved_page_fault(error_code, stack_frame, fault_addr, cpu);
 
     // 内核空间缺页或内核态触发的用户空间缺页是严重的内核 bug
     // 先通过串口输出关键信息（避免VGA/堆访问）

@@ -105,6 +105,10 @@ const MC_RCX: u64 = OFF_MCONTEXT + 112;
 const MC_RSP: u64 = OFF_MCONTEXT + 120;
 const MC_RIP: u64 = OFF_MCONTEXT + 128;
 const MC_EFLAGS: u64 = OFF_MCONTEXT + 136;
+const MC_ERR: u64 = OFF_MCONTEXT + 152;
+const MC_TRAPNO: u64 = OFF_MCONTEXT + 160;
+const MC_OLDMASK: u64 = OFF_MCONTEXT + 168;
+const MC_CR2: u64 = OFF_MCONTEXT + 176;
 const MC_FPSTATE_PTR: u64 = OFF_MCONTEXT + 184;
 // reserved1[8] follows at +192..+256; left zero.
 
@@ -365,6 +369,27 @@ pub fn assemble_sigframe_full(
     restorer: u64,
     out: &mut [u8; SIGFRAME_SIZE],
 ) -> Result<(), SyscallError> {
+    assemble_sigframe_full_with_fault(
+        layout, ctx, fpstate, siginfo, None, uc_stack, uc_sigmask, handler, restorer, out,
+    )
+}
+
+/// Full `rt_sigframe` builder with optional x86-64 hardware fault metadata
+/// `(err, trapno, cr2)` populated into `uc_mcontext.gregs[REG_ERR/REG_TRAPNO/REG_CR2]`
+/// for synchronous `#PF` (`SIGSEGV`/`SIGBUS`) delivery.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_sigframe_full_with_fault(
+    layout: &SigframeLayout,
+    ctx: &SavedUserContext,
+    fpstate: &[u8; FXSAVE_SIZE],
+    siginfo: &crate::signal::SigInfo,
+    fault_meta: Option<(u64, u64, u64)>,
+    uc_stack: (u64, u32, u64),
+    uc_sigmask: u64,
+    handler: u64,
+    restorer: u64,
+    out: &mut [u8; SIGFRAME_SIZE],
+) -> Result<(), SyscallError> {
     // Overflow gate BEFORE any write: a corrupt layout can never diverge the
     // initialized region from the caller's fixed-size usercopy. Unreachable in
     // practice (compute_sigframe_layout always sets len == FRAME_SIZE).
@@ -402,6 +427,12 @@ pub fn assemble_sigframe_full(
     put_u64(&mut buf, MC_RSP, ctx.rsp);
     put_u64(&mut buf, MC_RIP, ctx.rip);
     put_u64(&mut buf, MC_EFLAGS, ctx.rflags);
+    if let Some((err, trapno, cr2)) = fault_meta {
+        put_u64(&mut buf, MC_ERR, err);
+        put_u64(&mut buf, MC_TRAPNO, trapno);
+        put_u64(&mut buf, MC_OLDMASK, uc_sigmask);
+        put_u64(&mut buf, MC_CR2, cr2);
+    }
     // uc_mcontext.fpstate pointer is ABI shape only; rt_sigreturn re-derives the VA.
     put_u64(&mut buf, MC_FPSTATE_PTR, layout.fpstate_va);
     // uc_sigmask (informative for handler; rt_sigreturn restores PCB saved_blocked).
@@ -1122,6 +1153,56 @@ fn selftest_xsave_inbound_sanitize() {
     }
 }
 
+fn selftest_fault_sigframe_fields() {
+    let layout = compute_sigframe_layout(0x7fff_0000_2000, 0x7fff_0000_0000).unwrap();
+    let ctx = SavedUserContext {
+        rip: 0x0040_1234,
+        rsp: 0x7fff_0000_2000,
+        rflags: 0x246,
+        ..SavedUserContext::default()
+    };
+    let fx = [0u8; FXSAVE_SIZE];
+    let cr2 = 0x0000_7f00_dead_beef;
+    let err = 0x4u64;
+    let trapno = 14u64;
+    let mask = 0x1020u64;
+    let si = crate::signal::SigInfo::for_fault(
+        crate::signal::Signal::SIGSEGV,
+        crate::signal::SEGV_MAPERR,
+        cr2,
+    );
+    assert!(si.is_sigfault_layout());
+    let mut buf = [0u8; SIGFRAME_SIZE];
+    assemble_sigframe_full_with_fault(
+        &layout,
+        &ctx,
+        &fx,
+        &si,
+        Some((err, trapno, cr2)),
+        (0, crate::signal::SS_DISABLE, 0),
+        mask,
+        0x0040_9990,
+        0x0040_8880,
+        &mut buf,
+    )
+    .unwrap();
+    let rd64 = |off: u64| -> u64 {
+        let o = off as usize;
+        u64::from_ne_bytes(buf[o..o + 8].try_into().unwrap())
+    };
+    let rd32 = |off: u64| -> u32 {
+        let o = off as usize;
+        u32::from_ne_bytes(buf[o..o + 4].try_into().unwrap())
+    };
+    assert_eq!(rd32(SI_SIGNO), 11);
+    assert_eq!(rd32(SI_CODE), crate::signal::SEGV_MAPERR as u32);
+    assert_eq!(rd64(SI_PID), cr2); // _sifields._sigfault.si_addr at +16
+    assert_eq!(rd64(MC_ERR), err);
+    assert_eq!(rd64(MC_TRAPNO), trapno);
+    assert_eq!(rd64(MC_OLDMASK), mask);
+    assert_eq!(rd64(MC_CR2), cr2);
+}
+
 pub fn run_signal_frame_self_test() {
     selftest_layout_alignment();
     selftest_assemble_roundtrip();
@@ -1131,4 +1212,5 @@ pub fn run_signal_frame_self_test() {
     selftest_srop_canonical();
     selftest_mcontext_roundtrip();
     selftest_sigframe_floor();
+    selftest_fault_sigframe_fields();
 }

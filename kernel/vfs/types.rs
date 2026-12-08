@@ -666,6 +666,10 @@ pub enum SeekWhence {
     Cur = 1,
     /// Seek from end of file
     End = 2,
+    /// Seek to next data byte >= offset (Linux 3.1+ SEEK_DATA)
+    Data = 3,
+    /// Seek to next hole >= offset (Linux 3.1+ SEEK_HOLE)
+    Hole = 4,
 }
 
 impl SeekWhence {
@@ -675,6 +679,8 @@ impl SeekWhence {
             0 => Some(SeekWhence::Set),
             1 => Some(SeekWhence::Cur),
             2 => Some(SeekWhence::End),
+            3 => Some(SeekWhence::Data),
+            4 => Some(SeekWhence::Hole),
             _ => None,
         }
     }

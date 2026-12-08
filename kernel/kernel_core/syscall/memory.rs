@@ -5812,6 +5812,18 @@ pub(super) fn sys_mmap(
                     fr.file_offset,
                 )
                 .map(|frames| (frames, None))
+            } else if !page_flags.contains(x86_64::structures::paging::PageTableFlags::WRITABLE)
+                && !fr.backing.is_writable()
+                && !shape.populate
+                && !lock_future
+                && length_aligned > 2 * 1024 * 1024
+            {
+                // Linux `mm/filemap.c` demand-paged read-only `MAP_SHARED` file
+                // mapping (e.g. OpenJDK 25 139 MiB `lib/modules` jimage):
+                // avoid eagerly allocating tens of thousands of PageCacheEntry
+                // slots during `mmap()`; faults materialize individual 4 KiB
+                // pages on demand via `handle_elf_demand_page_fault`.
+                Ok((vec::Vec::new(), None))
             } else {
                 populate_file_shared_pages(
                     base,
@@ -6467,6 +6479,19 @@ fn sys_munmap_impl(
                             mm.lazy_anon_resident_bytes.saturating_sub(0x1000);
                     }
                     total_uncharge = total_uncharge.saturating_add(length_aligned as u64);
+                } else if was_present
+                    && (committed_flags & MMAP_REGION_FLAG_SHARED) != 0
+                    && (committed_flags & MMAP_REGION_FLAG_PROT_NONE) == 0
+                    && removed_leaf_count > 0
+                    && file_region.as_ref().is_some_and(|fr| {
+                        fr.shared
+                            && fr.shared_pages.is_none()
+                            && fr.backing.mmio_phys_range().is_none()
+                    })
+                {
+                    let demand_bytes = (removed_leaf_count as u64).saturating_mul(0x1000);
+                    mm.elf_charged_bytes = mm.elf_charged_bytes.saturating_sub(demand_bytes);
+                    total_uncharge = total_uncharge.saturating_add(demand_bytes);
                 }
 
                 if mm.pt_ledger_authoritative {
@@ -6825,6 +6850,17 @@ fn sys_munmap_impl(
                     .saturating_sub((removed_leaf_count as u64).saturating_mul(0x1000));
             }
             total_uncharge = total_uncharge.saturating_add(length_aligned as u64);
+        } else if was_present
+            && (committed_flags & MMAP_REGION_FLAG_SHARED) != 0
+            && (committed_flags & MMAP_REGION_FLAG_PROT_NONE) == 0
+            && removed_leaf_count > 0
+            && file_region.as_ref().is_some_and(|fr| {
+                fr.shared && fr.shared_pages.is_none() && fr.backing.mmio_phys_range().is_none()
+            })
+        {
+            let demand_bytes = (removed_leaf_count as u64).saturating_mul(0x1000);
+            mm.elf_charged_bytes = mm.elf_charged_bytes.saturating_sub(demand_bytes);
+            total_uncharge = total_uncharge.saturating_add(demand_bytes);
         }
 
         // PT leg: reconcile the ledger with the frames prune reclaimed. Uncharge a

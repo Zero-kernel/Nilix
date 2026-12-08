@@ -3165,6 +3165,10 @@ pub struct MountTreeState {
     pub pinned_tree: Option<alloc::sync::Arc<dyn core::any::Any + Send + Sync>>,
     /// Optional `(ms_clr, ms_set)` mount-attribute override from `open_tree_attr(467)`.
     pub attr_override: Option<(u64, u64)>,
+    /// Creator's owning PID namespace captured at `fsmount(432)` time so
+    /// deferred `proc` instantiation binds to the creator's PID namespace rather
+    /// than whoever later opens or inherits the mount FD.
+    pub creator_pid_ns: Option<crate::pid_namespace::PidNamespaceArc>,
 }
 
 /// Detached mount FD consumed by `move_mount(429)`.
@@ -3180,7 +3184,28 @@ impl MountTreeFile {
         ms_flags: u64,
         is_bind: bool,
     ) -> Result<Self, SyscallError> {
-        Self::try_new_with_pinned(fs_type, source, options, ms_flags, is_bind, None)
+        Self::try_new_with_pinned_and_pid_ns(
+            fs_type, source, options, ms_flags, is_bind, None, None,
+        )
+    }
+
+    pub fn try_new_with_pid_ns(
+        fs_type: &str,
+        source: &str,
+        options: &str,
+        ms_flags: u64,
+        is_bind: bool,
+        creator_pid_ns: Option<crate::pid_namespace::PidNamespaceArc>,
+    ) -> Result<Self, SyscallError> {
+        Self::try_new_with_pinned_and_pid_ns(
+            fs_type,
+            source,
+            options,
+            ms_flags,
+            is_bind,
+            None,
+            creator_pid_ns,
+        )
     }
 
     pub fn try_new_with_pinned(
@@ -3190,6 +3215,26 @@ impl MountTreeFile {
         ms_flags: u64,
         is_bind: bool,
         pinned_tree: Option<alloc::sync::Arc<dyn core::any::Any + Send + Sync>>,
+    ) -> Result<Self, SyscallError> {
+        Self::try_new_with_pinned_and_pid_ns(
+            fs_type,
+            source,
+            options,
+            ms_flags,
+            is_bind,
+            pinned_tree,
+            None,
+        )
+    }
+
+    fn try_new_with_pinned_and_pid_ns(
+        fs_type: &str,
+        source: &str,
+        options: &str,
+        ms_flags: u64,
+        is_bind: bool,
+        pinned_tree: Option<alloc::sync::Arc<dyn core::any::Any + Send + Sync>>,
+        creator_pid_ns: Option<crate::pid_namespace::PidNamespaceArc>,
     ) -> Result<Self, SyscallError> {
         let fs_s = mm::AdmittedString::try_from_str(mm::HeapClass::CoreProcess, fs_type)
             .map_err(|_| SyscallError::ENOMEM)?;
@@ -3206,6 +3251,7 @@ impl MountTreeFile {
             attached: false,
             pinned_tree,
             attr_override: None,
+            creator_pid_ns,
         }))
         .map_err(|_| SyscallError::ENOMEM)?;
         Ok(Self { state })
