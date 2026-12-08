@@ -527,6 +527,11 @@ pub(crate) fn ensure_metrics_read_allowed() -> Result<(), TraceError> {
     }
 }
 
+/// Check whether the installed trace read guard permits tracepoint/event reads.
+pub fn check_read_allowed() -> Result<(), TraceError> {
+    ensure_metrics_read_allowed()
+}
+
 /// Register a tracepoint with the global registry.
 ///
 /// Tracepoints must have unique IDs. Registration is typically done during

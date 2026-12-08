@@ -3960,6 +3960,10 @@ const PERF_FORMAT_TOTAL_TIME_ENABLED: u64 = 1 << 0;
 const PERF_FORMAT_TOTAL_TIME_RUNNING: u64 = 1 << 1;
 const PERF_FORMAT_ID: u64 = 1 << 2;
 const PERF_FORMAT_GROUP: u64 = 1 << 3;
+const PERF_VALID_READ_FORMAT: u64 = PERF_FORMAT_TOTAL_TIME_ENABLED
+    | PERF_FORMAT_TOTAL_TIME_RUNNING
+    | PERF_FORMAT_ID
+    | PERF_FORMAT_GROUP;
 
 const PERF_IOC_FLAG_GROUP: u64 = 1 << 0;
 const MAX_PERF_GROUP_MEMBERS: usize = 32;
@@ -4417,6 +4421,7 @@ pub struct PerfEventState {
     pub ring: spin::Once<PerfRingBacking>,
     pub attached_bpf: spin::Mutex<Option<Arc<BpfProgState>>>,
     pub is_group_leader: bool,
+    pub group_leader: Option<alloc::sync::Weak<PerfEventState>>,
     pub paused_output: AtomicBool,
     pub group_members: spin::Mutex<mm::AdmittedVec<alloc::sync::Weak<PerfEventState>>>,
 }
@@ -4581,6 +4586,16 @@ impl PerfEventState {
         }
     }
 
+    fn resolve_group_leader(&self) -> Option<Arc<PerfEventState>> {
+        if self.is_group_leader {
+            None
+        } else {
+            self.group_leader
+                .as_ref()
+                .and_then(alloc::sync::Weak::upgrade)
+        }
+    }
+
     fn live_group_members(&self) -> ([Option<Arc<PerfEventState>>; MAX_PERF_GROUP_MEMBERS], usize) {
         let mut out: [Option<Arc<PerfEventState>>; MAX_PERF_GROUP_MEMBERS] =
             core::array::from_fn(|_| None);
@@ -4588,27 +4603,43 @@ impl PerfEventState {
             return (out, 0);
         }
         let mut count = 0usize;
-        let mut guard = self.group_members.lock();
-        let mut idx = 0usize;
-        while idx < guard.len() {
-            if let Some(member) = guard.as_slice()[idx].upgrade() {
-                if count < MAX_PERF_GROUP_MEMBERS {
-                    out[count] = Some(member);
-                    count += 1;
+        let mut pruned: [Option<alloc::sync::Weak<PerfEventState>>; MAX_PERF_GROUP_MEMBERS] =
+            core::array::from_fn(|_| None);
+        let mut pruned_cnt = 0usize;
+        let retired_cap = {
+            let mut guard = self.group_members.lock();
+            let mut idx = 0usize;
+            while idx < guard.len() {
+                if let Some(member) = guard.as_slice()[idx].upgrade() {
+                    if count < MAX_PERF_GROUP_MEMBERS {
+                        out[count] = Some(member);
+                        count += 1;
+                    }
+                    idx += 1;
+                } else if let Some(dead) = guard.remove_retaining_capacity(idx) {
+                    if pruned_cnt < pruned.len() {
+                        pruned[pruned_cnt] = Some(dead);
+                        pruned_cnt += 1;
+                    }
                 }
-                idx += 1;
-            } else {
-                let _ = guard.remove(idx);
             }
-        }
+            guard.take_empty_capacity()
+        };
+        drop(pruned);
+        drop(retired_cap);
         (out, count)
     }
 
     fn apply_group_op(&self, op: impl Fn(&PerfEventState)) {
-        op(self);
         if !self.is_group_leader {
+            if let Some(leader) = self.resolve_group_leader() {
+                leader.apply_group_op(op);
+                return;
+            }
+            op(self);
             return;
         }
+        op(self);
         let (members, count) = self.live_group_members();
         for member in members.iter().take(count).flatten() {
             op(member);
@@ -4619,21 +4650,80 @@ impl PerfEventState {
         if !self.is_group_leader {
             return Err(SyscallError::EINVAL);
         }
-        let mut guard = self.group_members.lock();
-        let mut idx = 0usize;
-        while idx < guard.len() {
-            if guard.as_slice()[idx].strong_count() == 0 {
-                let _ = guard.remove(idx);
-            } else {
-                idx += 1;
+        let weak = Arc::downgrade(member);
+        let mut prepared: Option<
+            mm::PreparedAdmittedVecCapacity<alloc::sync::Weak<PerfEventState>>,
+        > = None;
+        loop {
+            let mut pruned: [Option<alloc::sync::Weak<PerfEventState>>; MAX_PERF_GROUP_MEMBERS] =
+                core::array::from_fn(|_| None);
+            let mut pruned_cnt = 0usize;
+            let (need_cap, retired_cap, res) = {
+                let mut guard = self.group_members.lock();
+                let mut idx = 0usize;
+                while idx < guard.len() {
+                    if guard.as_slice()[idx].strong_count() == 0 {
+                        if let Some(dead) = guard.remove_retaining_capacity(idx) {
+                            if pruned_cnt < pruned.len() {
+                                pruned[pruned_cnt] = Some(dead);
+                                pruned_cnt += 1;
+                            }
+                        }
+                    } else {
+                        idx += 1;
+                    }
+                }
+                if guard.len() >= MAX_PERF_GROUP_MEMBERS {
+                    (
+                        0usize,
+                        guard.take_empty_capacity(),
+                        Some(Err(SyscallError::ENOSPC)),
+                    )
+                } else {
+                    let required = guard.len() + 1;
+                    if guard.capacity() < required {
+                        if prepared.as_ref().is_some_and(|p| p.capacity() >= required) {
+                            let prep = prepared.take().unwrap();
+                            match guard.install_prepared_deferred(prep) {
+                                Ok(old) => {
+                                    let _ = guard.push_reserved(weak);
+                                    return {
+                                        drop(guard);
+                                        drop(pruned);
+                                        drop(old);
+                                        Ok(())
+                                    };
+                                }
+                                Err(_) => (0, None, Some(Err(SyscallError::ENOMEM))),
+                            }
+                        } else {
+                            (required, None, None)
+                        }
+                    } else {
+                        let _ = guard.push_reserved(weak);
+                        return {
+                            drop(guard);
+                            drop(pruned);
+                            drop(prepared);
+                            Ok(())
+                        };
+                    }
+                }
+            };
+            drop(pruned);
+            drop(retired_cap);
+            if let Some(done) = res {
+                drop(prepared);
+                return done;
             }
+            // Drop any too-small prepared buffer strictly outside `group_members.lock()`.
+            drop(prepared.take());
+            let target = need_cap.next_power_of_two().min(MAX_PERF_GROUP_MEMBERS);
+            prepared = Some(
+                mm::PreparedAdmittedVecCapacity::try_new(mm::HeapClass::CoreProcess, target)
+                    .map_err(|_| SyscallError::ENOMEM)?,
+            );
         }
-        if guard.len() >= MAX_PERF_GROUP_MEMBERS {
-            return Err(SyscallError::ENOSPC);
-        }
-        guard
-            .try_push(Arc::downgrade(member))
-            .map_err(|_| SyscallError::ENOMEM)
     }
 
     fn reset(&self) {
@@ -4823,74 +4913,65 @@ impl crate::process::FileOps for PerfEventFile {
             commit: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
         ) -> Result<usize, SyscallError> {
             let st = &*(ptr as *const PerfEventState);
-            let (val, elapsed) = st.current_value();
             if (st.read_format & PERF_FORMAT_GROUP) != 0 {
-                let (members, member_cnt) = st.live_group_members();
+                let leader_arc = st.resolve_group_leader();
+                let leader: &PerfEventState = leader_arc.as_deref().unwrap_or(st);
+                let (val, elapsed) = leader.current_value();
+                let (members, member_cnt) = leader.live_group_members();
                 // Linux `PERF_FORMAT_GROUP`: nr, [time_enabled], [time_running],
                 // followed by (value, [id]) for the leader and every live member.
-                let mut words = [0u64; 3 + (1 + MAX_PERF_GROUP_MEMBERS) * 2];
-                let mut n = 0usize;
-                words[n] = (1 + member_cnt) as u64;
-                n += 1;
+                let mut out = [0u8; (3 + (1 + MAX_PERF_GROUP_MEMBERS) * 2) * 8];
+                let mut off = 0usize;
+                let mut push_u64 = |v: u64| {
+                    out[off..off + 8].copy_from_slice(&v.to_ne_bytes());
+                    off += 8;
+                };
+                push_u64((1 + member_cnt) as u64);
                 if (st.read_format & PERF_FORMAT_TOTAL_TIME_ENABLED) != 0 {
-                    words[n] = elapsed;
-                    n += 1;
+                    push_u64(elapsed);
                 }
                 if (st.read_format & PERF_FORMAT_TOTAL_TIME_RUNNING) != 0 {
-                    words[n] = elapsed;
-                    n += 1;
+                    push_u64(elapsed);
                 }
-                words[n] = val;
-                n += 1;
+                push_u64(val);
                 if (st.read_format & PERF_FORMAT_ID) != 0 {
-                    words[n] = st.id;
-                    n += 1;
+                    push_u64(leader.id);
                 }
                 for member in members.iter().take(member_cnt).flatten() {
                     let (mval, _) = member.current_value();
-                    words[n] = mval;
-                    n += 1;
+                    push_u64(mval);
                     if (st.read_format & PERF_FORMAT_ID) != 0 {
-                        words[n] = member.id;
-                        n += 1;
+                        push_u64(member.id);
                     }
                 }
-                let bytes_len = n * 8;
-                if buf.len() < bytes_len {
+                if buf.len() < off {
                     return Err(SyscallError::ENOSPC);
                 }
-                let mut out = [0u8; (3 + (1 + MAX_PERF_GROUP_MEMBERS) * 2) * 8];
-                for (i, &w) in words[..n].iter().enumerate() {
-                    out[i * 8..i * 8 + 8].copy_from_slice(&w.to_ne_bytes());
-                }
-                commit(&out[..bytes_len])?;
-                return Ok(bytes_len);
+                commit(&out[..off])?;
+                return Ok(off);
             }
-            let mut words = [0u64; 4];
-            let mut n = 1usize;
-            words[0] = val;
+            let (val, elapsed) = st.current_value();
+            let mut out = [0u8; 32];
+            let mut off = 0usize;
+            out[off..off + 8].copy_from_slice(&val.to_ne_bytes());
+            off += 8;
             if (st.read_format & PERF_FORMAT_TOTAL_TIME_ENABLED) != 0 {
-                words[n] = elapsed;
-                n += 1;
+                out[off..off + 8].copy_from_slice(&elapsed.to_ne_bytes());
+                off += 8;
             }
             if (st.read_format & PERF_FORMAT_TOTAL_TIME_RUNNING) != 0 {
-                words[n] = elapsed;
-                n += 1;
+                out[off..off + 8].copy_from_slice(&elapsed.to_ne_bytes());
+                off += 8;
             }
             if (st.read_format & PERF_FORMAT_ID) != 0 {
-                words[n] = st.id;
-                n += 1;
+                out[off..off + 8].copy_from_slice(&st.id.to_ne_bytes());
+                off += 8;
             }
-            let bytes_len = n * 8;
-            if buf.len() < bytes_len {
+            if buf.len() < off {
                 return Err(SyscallError::ENOSPC);
             }
-            let mut out = [0u8; 32];
-            for (i, &w) in words[..n].iter().enumerate() {
-                out[i * 8..i * 8 + 8].copy_from_slice(&w.to_ne_bytes());
-            }
-            commit(&out[..bytes_len])?;
-            Ok(bytes_len)
+            commit(&out[..off])?;
+            Ok(off)
         }
         unsafe fn write_fn(
             _ptr: *const (),
@@ -4946,6 +5027,9 @@ pub(super) fn sys_perf_event_open(
     if pid < -1 || cpu < -1 || (pid == -1 && cpu == -1) {
         return Err(SyscallError::EINVAL);
     }
+    if cpu >= cpu_local::max_cpus() as i32 {
+        return Err(SyscallError::EINVAL);
+    }
     if attr_ptr.is_null() {
         return Err(SyscallError::EFAULT);
     }
@@ -4971,6 +5055,9 @@ pub(super) fn sys_perf_event_open(
     let read_format = u64::from_ne_bytes([
         hdr[32], hdr[33], hdr[34], hdr[35], hdr[36], hdr[37], hdr[38], hdr[39],
     ]);
+    if (read_format & !PERF_VALID_READ_FORMAT) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
     let bitfield = u64::from_ne_bytes([
         hdr[40], hdr[41], hdr[42], hdr[43], hdr[44], hdr[45], hdr[46], hdr[47],
     ]);
@@ -4981,7 +5068,10 @@ pub(super) fn sys_perf_event_open(
     let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let needs_perfmon = pid == -1
         || (pid > 0 && pid as usize != caller_pid)
-        || ev_type == PERF_TYPE_TRACEPOINT
+        || matches!(
+            ev_type,
+            PERF_TYPE_HARDWARE | PERF_TYPE_HW_CACHE | PERF_TYPE_TRACEPOINT
+        )
         || (ev_type == PERF_TYPE_SOFTWARE
             && !matches!(
                 config,
@@ -4993,6 +5083,7 @@ pub(super) fn sys_perf_event_open(
         return Err(SyscallError::EACCES);
     }
 
+    let no_group = (flags & PERF_FLAG_FD_NO_GROUP) != 0;
     let group_leader = if group_fd >= 0 {
         let leader = crate::process::with_process_ref(caller_pid, |process| {
             let proc = process.lock();
@@ -5004,10 +5095,14 @@ pub(super) fn sys_perf_event_open(
         })
         .flatten()
         .ok_or(SyscallError::EBADF)?;
-        if !leader.is_group_leader {
-            return Err(SyscallError::EINVAL);
+        if no_group {
+            None
+        } else {
+            if !leader.is_group_leader {
+                return Err(SyscallError::EINVAL);
+            }
+            Some(leader)
         }
-        Some(leader)
     } else {
         None
     };
@@ -5136,6 +5231,7 @@ pub(super) fn sys_perf_event_open(
         ring: spin::Once::new(),
         attached_bpf: spin::Mutex::new(None),
         is_group_leader: group_leader.is_none(),
+        group_leader: group_leader.as_ref().map(Arc::downgrade),
         paused_output: AtomicBool::new(false),
         group_members: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
     })
@@ -5183,6 +5279,9 @@ pub(super) fn try_security_fd_ioctl(fd: i32, cmd: u64, arg: u64) -> Option<Sysca
         Kind::Uffd(st) => handle_uffd_ioctl(&st, cmd, arg),
         Kind::Perf(st) => match cmd {
             PERF_EVENT_IOC_ENABLE => {
+                if (arg & !PERF_IOC_FLAG_GROUP) != 0 {
+                    return Some(Err(SyscallError::EINVAL));
+                }
                 if (arg & PERF_IOC_FLAG_GROUP) != 0 {
                     st.apply_group_op(PerfEventState::enable);
                 } else {
@@ -5191,6 +5290,9 @@ pub(super) fn try_security_fd_ioctl(fd: i32, cmd: u64, arg: u64) -> Option<Sysca
                 Ok(0)
             }
             PERF_EVENT_IOC_DISABLE => {
+                if (arg & !PERF_IOC_FLAG_GROUP) != 0 {
+                    return Some(Err(SyscallError::EINVAL));
+                }
                 if (arg & PERF_IOC_FLAG_GROUP) != 0 {
                     st.apply_group_op(PerfEventState::disable);
                 } else {
@@ -5199,6 +5301,9 @@ pub(super) fn try_security_fd_ioctl(fd: i32, cmd: u64, arg: u64) -> Option<Sysca
                 Ok(0)
             }
             PERF_EVENT_IOC_RESET => {
+                if (arg & !PERF_IOC_FLAG_GROUP) != 0 {
+                    return Some(Err(SyscallError::EINVAL));
+                }
                 if (arg & PERF_IOC_FLAG_GROUP) != 0 {
                     st.apply_group_op(PerfEventState::reset);
                 } else {
@@ -5535,39 +5640,122 @@ fn register_weak_bpf_obj<T>(
     id: u32,
     obj: &Arc<T>,
 ) -> Result<(), SyscallError> {
-    let mut reg = registry.lock();
-    let mut i = 0usize;
-    while i < reg.len() {
-        if reg.as_slice()[i].1.strong_count() == 0 {
-            let _ = reg.remove(i);
-        } else {
-            i += 1;
+    let mut weak_opt = Some(Arc::downgrade(obj));
+    let mut prepared: Option<mm::PreparedAdmittedVecCapacity<(u32, alloc::sync::Weak<T>)>> = None;
+    loop {
+        let mut pruned: [Option<(u32, alloc::sync::Weak<T>)>; 32] = core::array::from_fn(|_| None);
+        let mut pruned_cnt = 0usize;
+        let mut more_dead = false;
+        let mut need_cap = 0usize;
+        let mut retired_cap = None;
+        let res = {
+            let mut reg = registry.lock();
+            let mut i = 0usize;
+            while i < reg.len() {
+                if reg.as_slice()[i].1.strong_count() == 0 {
+                    if pruned_cnt < pruned.len() {
+                        if let Some(dead) = reg.remove_retaining_capacity(i) {
+                            pruned[pruned_cnt] = Some(dead);
+                            pruned_cnt += 1;
+                        }
+                    } else {
+                        more_dead = true;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            if more_dead {
+                None
+            } else if reg.len() >= BPF_MAX_LIVE_OBJECTS {
+                retired_cap = reg.take_empty_capacity();
+                Some(Err(SyscallError::ENOSPC))
+            } else {
+                let required = reg.len() + 1;
+                if reg.capacity() < required {
+                    if prepared.as_ref().is_some_and(|p| p.capacity() >= required) {
+                        let prep = prepared.take().unwrap();
+                        match reg.install_prepared_deferred(prep) {
+                            Ok(old) => {
+                                retired_cap = Some(old);
+                                let w = weak_opt.take().unwrap();
+                                let _ = reg.push_reserved((id, w));
+                                Some(Ok(()))
+                            }
+                            Err(_) => Some(Err(SyscallError::ENOMEM)),
+                        }
+                    } else {
+                        need_cap = required;
+                        None
+                    }
+                } else {
+                    let w = weak_opt.take().unwrap();
+                    let _ = reg.push_reserved((id, w));
+                    Some(Ok(()))
+                }
+            }
+        };
+        drop(pruned);
+        drop(retired_cap);
+        if let Some(done) = res {
+            drop(weak_opt);
+            drop(prepared);
+            return done;
         }
+        if more_dead {
+            continue;
+        }
+        drop(prepared.take());
+        let target = need_cap
+            .next_power_of_two()
+            .min(BPF_MAX_LIVE_OBJECTS)
+            .max(need_cap);
+        prepared = Some(
+            mm::PreparedAdmittedVecCapacity::try_new(mm::HeapClass::CoreProcess, target)
+                .map_err(|_| SyscallError::ENOMEM)?,
+        );
     }
-    if reg.len() >= BPF_MAX_LIVE_OBJECTS {
-        return Err(SyscallError::ENOSPC);
-    }
-    reg.try_push((id, Arc::downgrade(obj)))
-        .map_err(|_| SyscallError::ENOMEM)
 }
 
 fn lookup_weak_bpf_obj<T>(
     registry: &spin::Mutex<mm::AdmittedVec<(u32, alloc::sync::Weak<T>)>>,
     id: u32,
 ) -> Option<Arc<T>> {
-    let mut reg = registry.lock();
-    let mut found = None;
-    let mut i = 0usize;
-    while i < reg.len() {
-        if let Some(arc) = reg.as_slice()[i].1.upgrade() {
-            if reg.as_slice()[i].0 == id {
-                found = Some(arc);
+    let mut pruned: [Option<(u32, alloc::sync::Weak<T>)>; 16] = core::array::from_fn(|_| None);
+    let mut pruned_cnt = 0usize;
+    let (found, retired_cap) = {
+        let mut reg = registry.lock();
+        let mut found = None;
+        let mut i = 0usize;
+        while i < reg.len() {
+            let entry_id = reg.as_slice()[i].0;
+            if entry_id == id {
+                // Only upgrade the matching entry so we never drop an unrelated `Arc<T>`
+                // (e.g. `BpfProgState` / `BpfLinkState`) while holding `registry.lock()`.
+                if let Some(arc) = reg.as_slice()[i].1.upgrade() {
+                    found = Some(arc);
+                } else if pruned_cnt < pruned.len() {
+                    if let Some(dead) = reg.remove_retaining_capacity(i) {
+                        pruned[pruned_cnt] = Some(dead);
+                    }
+                }
+                break;
+            }
+            if reg.as_slice()[i].1.strong_count() == 0 && pruned_cnt < pruned.len() {
+                if let Some(dead) = reg.remove_retaining_capacity(i) {
+                    pruned[pruned_cnt] = Some(dead);
+                    pruned_cnt += 1;
+                }
+                continue;
             }
             i += 1;
-        } else {
-            let _ = reg.remove(i);
         }
-    }
+        let retired = reg.take_empty_capacity();
+        (found, retired)
+    };
+    drop(pruned);
+    drop(retired_cap);
     found
 }
 
@@ -5575,20 +5763,35 @@ fn next_weak_bpf_id<T>(
     registry: &spin::Mutex<mm::AdmittedVec<(u32, alloc::sync::Weak<T>)>>,
     start_id: u32,
 ) -> Option<u32> {
-    let mut reg = registry.lock();
-    let mut best: Option<u32> = None;
-    let mut i = 0usize;
-    while i < reg.len() {
-        if reg.as_slice()[i].1.strong_count() == 0 {
-            let _ = reg.remove(i);
-            continue;
+    let mut pruned: [Option<(u32, alloc::sync::Weak<T>)>; 16] = core::array::from_fn(|_| None);
+    let mut pruned_cnt = 0usize;
+    let (best, retired_cap) = {
+        let mut reg = registry.lock();
+        let mut best: Option<u32> = None;
+        let mut i = 0usize;
+        while i < reg.len() {
+            if reg.as_slice()[i].1.strong_count() == 0 {
+                if pruned_cnt < pruned.len() {
+                    if let Some(dead) = reg.remove_retaining_capacity(i) {
+                        pruned[pruned_cnt] = Some(dead);
+                        pruned_cnt += 1;
+                    }
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            let id = reg.as_slice()[i].0;
+            if id > start_id {
+                best = Some(best.map_or(id, |b| b.min(id)));
+            }
+            i += 1;
         }
-        let id = reg.as_slice()[i].0;
-        if id > start_id {
-            best = Some(best.map_or(id, |b| b.min(id)));
-        }
-        i += 1;
-    }
+        let retired = reg.take_empty_capacity();
+        (best, retired)
+    };
+    drop(pruned);
+    drop(retired_cap);
     best
 }
 
@@ -5605,26 +5808,242 @@ pub struct BpfMapState {
 }
 
 impl BpfMapState {
-    /// Pop the oldest queued record from a `BPF_MAP_TYPE_RINGBUF` map.
+    /// Pop the oldest queued record from a `BPF_MAP_TYPE_RINGBUF` map without
+    /// deallocating heap capacity while holding `entries.lock()`.
     pub fn ringbuf_pop(&self) -> Option<mm::AdmittedVec<u8>> {
         if self.map_type != BPF_MAP_TYPE_RINGBUF {
             return None;
         }
-        let mut entries = self.entries.lock();
-        let (_, payload) = entries.remove(0)?;
-        let len = payload.len() as u64;
-        let _ = self
-            .ringbuf_bytes
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                Some(cur.saturating_sub(len))
-            });
-        Some(payload)
+        let (popped, retired_cap) = {
+            let mut entries = self.entries.lock();
+            let item = entries.remove_retaining_capacity(0);
+            if let Some((_, ref payload)) = item {
+                let len = payload.len() as u64;
+                let _ =
+                    self.ringbuf_bytes
+                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                            Some(cur.saturating_sub(len))
+                        });
+            }
+            let retired = entries.take_empty_capacity();
+            (item, retired)
+        };
+        drop(retired_cap);
+        popped.map(|(empty_k, payload)| {
+            drop(empty_k);
+            payload
+        })
+    }
+
+    /// Update or insert a map entry using detached prepare/publish so zero heap
+    /// allocations or deallocations happen while holding `self.entries.lock()`.
+    fn update_owned(
+        &self,
+        key_owned: mm::AdmittedVec<u8>,
+        val_owned: mm::AdmittedVec<u8>,
+        flags: u64,
+    ) -> Result<(), SyscallError> {
+        if flags > BPF_EXIST
+            || key_owned.len() != self.key_size as usize
+            || val_owned.len() != self.value_size as usize
+            || self.map_type == BPF_MAP_TYPE_RINGBUF
+        {
+            return Err(SyscallError::EINVAL);
+        }
+        if self.map_type == BPF_MAP_TYPE_ARRAY {
+            if flags == BPF_NOEXIST {
+                return Err(SyscallError::EEXIST);
+            }
+            let idx = u32::from_ne_bytes([
+                key_owned.as_slice()[0],
+                key_owned.as_slice()[1],
+                key_owned.as_slice()[2],
+                key_owned.as_slice()[3],
+            ]);
+            if idx >= self.max_entries {
+                return Err(SyscallError::E2BIG);
+            }
+        }
+        let mut key_opt = Some(key_owned);
+        let mut val_opt = Some(val_owned);
+        let mut prepared: Option<
+            mm::PreparedAdmittedVecCapacity<(mm::AdmittedVec<u8>, mm::AdmittedVec<u8>)>,
+        > = None;
+        loop {
+            let mut drop_pair: Option<(mm::AdmittedVec<u8>, mm::AdmittedVec<u8>)> = None;
+            let mut drop_val: Option<mm::AdmittedVec<u8>> = None;
+            let mut retired_cap = None;
+            let mut need_cap = 0usize;
+            let res = {
+                let mut entries = self.entries.lock();
+                let key_bytes = key_opt.as_ref().unwrap().as_slice();
+                if let Some(pos) = entries
+                    .as_slice()
+                    .iter()
+                    .position(|(k, _)| k.as_slice() == key_bytes)
+                {
+                    if flags == BPF_NOEXIST {
+                        Some(Err(SyscallError::EEXIST))
+                    } else {
+                        let new_val = val_opt.take().unwrap();
+                        if self.map_type == BPF_MAP_TYPE_LRU_HASH && pos + 1 < entries.len() {
+                            if let Some((existing_k, old_v)) =
+                                entries.remove_retaining_capacity(pos)
+                            {
+                                drop_val = Some(old_v);
+                                let _ = entries.push_reserved((existing_k, new_val));
+                            }
+                        } else {
+                            drop_val = Some(core::mem::replace(
+                                &mut entries.as_mut_slice()[pos].1,
+                                new_val,
+                            ));
+                        }
+                        Some(Ok(()))
+                    }
+                } else if flags == BPF_EXIST && self.map_type != BPF_MAP_TYPE_ARRAY {
+                    Some(Err(SyscallError::ENOENT))
+                } else if entries.len() >= self.max_entries as usize {
+                    if self.map_type == BPF_MAP_TYPE_LRU_HASH && !entries.is_empty() {
+                        // Evict least-recently-used entry while retaining backing capacity so
+                        // `max_entries == 1` never drops and re-allocates its slot.
+                        drop_pair = entries.remove_retaining_capacity(0);
+                        let k = key_opt.take().unwrap();
+                        let v = val_opt.take().unwrap();
+                        let _ = entries.push_reserved((k, v));
+                        Some(Ok(()))
+                    } else {
+                        Some(Err(SyscallError::E2BIG))
+                    }
+                } else {
+                    let required = entries.len() + 1;
+                    if entries.capacity() < required {
+                        if prepared.as_ref().is_some_and(|p| p.capacity() >= required) {
+                            let prep = prepared.take().unwrap();
+                            match entries.install_prepared_deferred(prep) {
+                                Ok(old) => {
+                                    retired_cap = Some(old);
+                                    let k = key_opt.take().unwrap();
+                                    let v = val_opt.take().unwrap();
+                                    let _ = entries.push_reserved((k, v));
+                                    Some(Ok(()))
+                                }
+                                Err(_) => Some(Err(SyscallError::ENOMEM)),
+                            }
+                        } else {
+                            need_cap = required;
+                            None
+                        }
+                    } else {
+                        let k = key_opt.take().unwrap();
+                        let v = val_opt.take().unwrap();
+                        let _ = entries.push_reserved((k, v));
+                        Some(Ok(()))
+                    }
+                }
+            };
+            drop(drop_pair);
+            drop(drop_val);
+            drop(retired_cap);
+            if let Some(done) = res {
+                drop(key_opt);
+                drop(val_opt);
+                drop(prepared);
+                return done;
+            }
+            drop(prepared.take());
+            let target = need_cap
+                .next_power_of_two()
+                .min(self.max_entries as usize)
+                .max(need_cap);
+            prepared = Some(
+                mm::PreparedAdmittedVecCapacity::try_new(mm::HeapClass::CoreProcess, target)
+                    .map_err(|_| SyscallError::ENOMEM)?,
+            );
+        }
+    }
+
+    /// Delete a key from a `HASH`/`LRU_HASH` map with deferred drops strictly
+    /// outside `self.entries.lock()`.
+    fn delete_key_res(&self, key: &[u8]) -> Result<(), SyscallError> {
+        if !matches!(self.map_type, BPF_MAP_TYPE_HASH | BPF_MAP_TYPE_LRU_HASH)
+            || key.len() != self.key_size as usize
+        {
+            return Err(SyscallError::EINVAL);
+        }
+        let (removed, retired_cap) = {
+            let mut entries = self.entries.lock();
+            let Some(pos) = entries
+                .as_slice()
+                .iter()
+                .position(|(k, _)| k.as_slice() == key)
+            else {
+                return Err(SyscallError::ENOENT);
+            };
+            let item = entries.remove_retaining_capacity(pos);
+            let retired = entries.take_empty_capacity();
+            (item, retired)
+        };
+        drop(removed);
+        drop(retired_cap);
+        Ok(())
+    }
+}
+
+/// Defense-in-depth wrapper enforcing `BPF_F_RDONLY` / `BPF_F_WRONLY` FD access
+/// rights on maps bound into eBPF programs.
+struct RestrictedBpfMapRuntime {
+    inner: Arc<BpfMapState>,
+    can_read: bool,
+    can_write: bool,
+}
+
+impl crate::ebpf::BpfMapRuntime for RestrictedBpfMapRuntime {
+    fn map_type(&self) -> u32 {
+        self.inner.map_type
+    }
+
+    fn key_size(&self) -> u32 {
+        self.inner.key_size
+    }
+
+    fn value_size(&self) -> u32 {
+        self.inner.value_size
+    }
+
+    fn lookup_copy(&self, key: &[u8], out: &mut [u8]) -> bool {
+        if !self.can_read {
+            return false;
+        }
+        self.inner.lookup_copy(key, out)
+    }
+
+    fn update_copy(&self, key: &[u8], val: &[u8], flags: u64) -> i64 {
+        if !self.can_write {
+            return SyscallError::EPERM as i64;
+        }
+        self.inner.update_copy(key, val, flags)
+    }
+
+    fn delete_key(&self, key: &[u8]) -> i64 {
+        if !self.can_write {
+            return SyscallError::EPERM as i64;
+        }
+        self.inner.delete_key(key)
+    }
+
+    fn ringbuf_output(&self, data: &[u8], flags: u64) -> i64 {
+        if !self.can_write {
+            return SyscallError::EPERM as i64;
+        }
+        self.inner.ringbuf_output(data, flags)
     }
 }
 
 pub struct BpfMapFile {
     pub state: Arc<BpfMapState>,
-    pub readonly: bool,
+    pub can_read: bool,
+    pub can_write: bool,
 }
 
 impl crate::process::FileOps for BpfMapFile {
@@ -5632,7 +6051,8 @@ impl crate::process::FileOps for BpfMapFile {
         let prepared = FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)?;
         Ok(prepared.finalize(Self {
             state: Arc::clone(&self.state),
-            readonly: self.readonly,
+            can_read: self.can_read,
+            can_write: self.can_write,
         }))
     }
 
@@ -5686,9 +6106,9 @@ impl crate::ebpf::BpfMapRuntime for BpfMapState {
             .position(|(k, _)| k.as_slice() == key)
         {
             out.copy_from_slice(entries.as_slice()[pos].1.as_slice());
-            // Promote hit to MRU tail for LRU_HASH without reallocating.
+            // Promote hit to MRU tail for LRU_HASH without allocating or deallocating.
             if self.map_type == BPF_MAP_TYPE_LRU_HASH && pos + 1 < entries.len() {
-                if let Some(item) = entries.remove(pos) {
+                if let Some(item) = entries.remove_retaining_capacity(pos) {
                     let _ = entries.push_reserved(item);
                 }
             }
@@ -5709,15 +6129,6 @@ impl crate::ebpf::BpfMapRuntime for BpfMapState {
         {
             return SyscallError::EINVAL as i64;
         }
-        if self.map_type == BPF_MAP_TYPE_ARRAY {
-            if flags == BPF_NOEXIST {
-                return SyscallError::EEXIST as i64;
-            }
-            let idx = u32::from_ne_bytes([key[0], key[1], key[2], key[3]]);
-            if idx >= self.max_entries {
-                return SyscallError::E2BIG as i64;
-            }
-        }
         let Ok(key_owned) = mm::AdmittedVec::try_copy_from_slice(mm::HeapClass::CoreProcess, key)
         else {
             return SyscallError::ENOMEM as i64;
@@ -5726,57 +6137,17 @@ impl crate::ebpf::BpfMapRuntime for BpfMapState {
         else {
             return SyscallError::ENOMEM as i64;
         };
-        let mut entries = self.entries.lock();
-        if let Some(pos) = entries
-            .as_slice()
-            .iter()
-            .position(|(k, _)| k.as_slice() == key)
-        {
-            if flags == BPF_NOEXIST {
-                return SyscallError::EEXIST as i64;
-            }
-            if self.map_type == BPF_MAP_TYPE_LRU_HASH && pos + 1 < entries.len() {
-                if let Some((existing_k, _)) = entries.remove(pos) {
-                    let _ = entries.push_reserved((existing_k, val_owned));
-                }
-            } else {
-                entries.as_mut_slice()[pos].1 = val_owned;
-            }
-            return 0;
+        match self.update_owned(key_owned, val_owned, flags) {
+            Ok(()) => 0,
+            Err(e) => e as i64,
         }
-        if flags == BPF_EXIST && self.map_type != BPF_MAP_TYPE_ARRAY {
-            return SyscallError::ENOENT as i64;
-        }
-        if entries.len() >= self.max_entries as usize {
-            if self.map_type == BPF_MAP_TYPE_LRU_HASH && !entries.is_empty() {
-                // Evict least-recently-used entry at front of queue.
-                let _ = entries.remove(0);
-            } else {
-                return SyscallError::E2BIG as i64;
-            }
-        }
-        if entries.try_push((key_owned, val_owned)).is_err() {
-            return SyscallError::ENOMEM as i64;
-        }
-        0
     }
 
     fn delete_key(&self, key: &[u8]) -> i64 {
-        if !matches!(self.map_type, BPF_MAP_TYPE_HASH | BPF_MAP_TYPE_LRU_HASH)
-            || key.len() != self.key_size as usize
-        {
-            return SyscallError::EINVAL as i64;
+        match self.delete_key_res(key) {
+            Ok(()) => 0,
+            Err(e) => e as i64,
         }
-        let mut entries = self.entries.lock();
-        let Some(pos) = entries
-            .as_slice()
-            .iter()
-            .position(|(k, _)| k.as_slice() == key)
-        else {
-            return SyscallError::ENOENT as i64;
-        };
-        let _ = entries.remove(pos);
-        0
     }
 
     fn ringbuf_output(&self, data: &[u8], flags: u64) -> i64 {
@@ -5790,18 +6161,69 @@ impl crate::ebpf::BpfMapRuntime for BpfMapState {
         else {
             return SyscallError::ENOMEM as i64;
         };
-        let empty_key = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
-        let mut entries = self.entries.lock();
-        let cur_bytes = self.ringbuf_bytes.load(Ordering::Acquire);
-        let new_bytes = cur_bytes.saturating_add(data.len() as u64);
-        if entries.len() >= BPF_RINGBUF_MAX_RECORDS || new_bytes > self.max_entries as u64 {
-            return SyscallError::EAGAIN as i64;
+        let mut payload_opt = Some(payload);
+        let mut prepared: Option<
+            mm::PreparedAdmittedVecCapacity<(mm::AdmittedVec<u8>, mm::AdmittedVec<u8>)>,
+        > = None;
+        loop {
+            let mut retired_cap = None;
+            let mut need_cap = 0usize;
+            let res = {
+                let mut entries = self.entries.lock();
+                let cur_bytes = self.ringbuf_bytes.load(Ordering::Acquire);
+                let new_bytes = cur_bytes.saturating_add(data.len() as u64);
+                if entries.len() >= BPF_RINGBUF_MAX_RECORDS || new_bytes > self.max_entries as u64 {
+                    Some(SyscallError::EAGAIN as i64)
+                } else {
+                    let required = entries.len() + 1;
+                    if entries.capacity() < required {
+                        if prepared.as_ref().is_some_and(|p| p.capacity() >= required) {
+                            let prep = prepared.take().unwrap();
+                            match entries.install_prepared_deferred(prep) {
+                                Ok(old) => {
+                                    retired_cap = Some(old);
+                                    let p = payload_opt.take().unwrap();
+                                    let _ = entries.push_reserved((
+                                        mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                                        p,
+                                    ));
+                                    self.ringbuf_bytes.store(new_bytes, Ordering::Release);
+                                    Some(0)
+                                }
+                                Err(_) => Some(SyscallError::ENOMEM as i64),
+                            }
+                        } else {
+                            need_cap = required;
+                            None
+                        }
+                    } else {
+                        let p = payload_opt.take().unwrap();
+                        let _ = entries
+                            .push_reserved((mm::AdmittedVec::new(mm::HeapClass::CoreProcess), p));
+                        self.ringbuf_bytes.store(new_bytes, Ordering::Release);
+                        Some(0)
+                    }
+                }
+            };
+            drop(retired_cap);
+            if let Some(rc) = res {
+                drop(payload_opt);
+                drop(prepared);
+                return rc;
+            }
+            drop(prepared.take());
+            let target = need_cap
+                .next_power_of_two()
+                .min(BPF_RINGBUF_MAX_RECORDS)
+                .max(need_cap);
+            let Ok(prep) =
+                mm::PreparedAdmittedVecCapacity::try_new(mm::HeapClass::CoreProcess, target)
+            else {
+                drop(payload_opt);
+                return SyscallError::ENOMEM as i64;
+            };
+            prepared = Some(prep);
         }
-        if entries.try_push((empty_key, payload)).is_err() {
-            return SyscallError::ENOMEM as i64;
-        }
-        self.ringbuf_bytes.store(new_bytes, Ordering::Release);
-        0
     }
 }
 
@@ -5819,7 +6241,7 @@ pub struct BpfProgState {
 impl BpfProgState {
     /// Execute this verified/JIT'd eBPF program against a 64-byte packet context
     /// (`0..4 = pkt.len()`, `4..16 = meta[0..3]`, `16..64 = pkt[0..48]`).
-    pub fn execute_packet(&self, pkt: &[u8], meta: &[u32; 3]) -> u32 {
+    pub fn execute_packet(&self, pkt: &[u8], meta: &[u32; 3], cgroup_id: u64) -> u32 {
         let mut ctx_buf = [0u8; crate::ebpf::BPF_STATIC_CTX_SIZE];
         ctx_buf[0..4].copy_from_slice(&(pkt.len().min(u32::MAX as usize) as u32).to_ne_bytes());
         ctx_buf[4..8].copy_from_slice(&meta[0].to_ne_bytes());
@@ -5832,7 +6254,7 @@ impl BpfProgState {
         let ktime = crate::time::monotonic_ns();
         let cpu_id = cpu_local::current_cpu_id() as u32;
         let mut env = crate::ebpf::BpfExecEnv::new(self.bound_maps.as_slice(), ktime, 0, 0)
-            .with_context(cpu_id, 0, [0u8; 16]);
+            .with_context(cpu_id, cgroup_id, [0u8; 16]);
         let ret = if let Some(ref jit) = self.jited_image {
             jit.execute(&ctx_buf, &mut env)
         } else {
@@ -5849,7 +6271,7 @@ struct SocketBpfFilterAdapter {
 impl net::SocketBpfFilter for SocketBpfFilterAdapter {
     fn filter_packet(&self, pkt: &[u8], meta: &net::BpfPktMeta) -> usize {
         self.prog
-            .execute_packet(pkt, &[meta.pkt_type, meta.protocol, meta.ifindex]) as usize
+            .execute_packet(pkt, &[meta.pkt_type, meta.protocol, meta.ifindex], 0) as usize
     }
 }
 
@@ -6225,7 +6647,7 @@ impl net::BpfNetHooks for KernelBpfNetHooks {
         let Some(prog) = prog else {
             return net::XDP_PASS;
         };
-        prog.execute_packet(frame, &[0, 0, ifindex])
+        prog.execute_packet(frame, &[0, 0, ifindex], 0)
     }
 
     #[inline]
@@ -6292,7 +6714,7 @@ fn eval_cgroup_inet_hooks(
         for slot in batch.iter().take(batch_cnt) {
             if let Some(ref prog) = slot {
                 // Linux BPF_PROG_TYPE_CGROUP_SKB: return 1 = allow, 0 = drop/EPERM.
-                if prog.execute_packet(pkt, &meta) == 0 {
+                if prog.execute_packet(pkt, &meta, cgroup_id) == 0 {
                     return false;
                 }
             }
@@ -6392,10 +6814,18 @@ fn get_bpf_prog_state(prog_fd: i32) -> Result<Arc<BpfProgState>, SyscallError> {
     .ok_or(SyscallError::ESRCH)?
 }
 
-fn get_bpf_map_state_with_access(
-    map_fd: i32,
-    require_write: bool,
-) -> Result<Arc<BpfMapState>, SyscallError> {
+fn bpf_map_access_from_open_flags(flags: u32) -> Result<(bool, bool), SyscallError> {
+    if (flags & !(BPF_F_RDONLY | BPF_F_WRONLY)) != 0
+        || ((flags & BPF_F_RDONLY) != 0 && (flags & BPF_F_WRONLY) != 0)
+    {
+        return Err(SyscallError::EINVAL);
+    }
+    let can_read = (flags & BPF_F_WRONLY) == 0;
+    let can_write = (flags & BPF_F_RDONLY) == 0;
+    Ok((can_read, can_write))
+}
+
+fn get_bpf_map_file_access(map_fd: i32) -> Result<(Arc<BpfMapState>, bool, bool), SyscallError> {
     if map_fd < 0 {
         return Err(SyscallError::EBADF);
     }
@@ -6407,16 +6837,21 @@ fn get_bpf_map_state_with_access(
             .as_any()
             .downcast_ref::<BpfMapFile>()
             .ok_or(SyscallError::EINVAL)?;
-        if require_write && mf.readonly {
-            return Err(SyscallError::EPERM);
-        }
-        Ok(Arc::clone(&mf.state))
+        Ok((Arc::clone(&mf.state), mf.can_read, mf.can_write))
     })
     .ok_or(SyscallError::ESRCH)?
 }
 
-fn get_bpf_map_state(map_fd: i32) -> Result<Arc<BpfMapState>, SyscallError> {
-    get_bpf_map_state_with_access(map_fd, false)
+fn get_bpf_map_state_with_access(
+    map_fd: i32,
+    require_read: bool,
+    require_write: bool,
+) -> Result<Arc<BpfMapState>, SyscallError> {
+    let (state, can_read, can_write) = get_bpf_map_file_access(map_fd)?;
+    if (require_read && !can_read) || (require_write && !can_write) {
+        return Err(SyscallError::EPERM);
+    }
+    Ok(state)
 }
 
 /// bpf(321) - perform eBPF map creation/operations, program verification/loading, and object inspection.
@@ -6471,6 +6906,11 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                 }
                 _ => return Err(SyscallError::EINVAL),
             }
+            if (map_flags & BPF_F_RDONLY) != 0 && (map_flags & BPF_F_WRONLY) != 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            let can_read = (map_flags & BPF_F_WRONLY) == 0;
+            let can_write = (map_flags & BPF_F_RDONLY) == 0;
             let id = next_bpf_id()?;
             let state = Arc::try_new(BpfMapState {
                 id,
@@ -6488,67 +6928,31 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             install_anon_security_fd(
                 BpfMapFile {
                     state,
-                    readonly: false,
+                    can_read,
+                    can_write,
                 },
                 true,
             )
         }
         BPF_MAP_LOOKUP_ELEM => {
+            use crate::ebpf::BpfMapRuntime;
             let map_fd = attr.u32_at(0) as i32;
             let key_ptr = attr.u64_at(8) as *const u8;
             let val_ptr = attr.u64_at(16) as *mut u8;
-            let st = get_bpf_map_state(map_fd)?;
+            let st = get_bpf_map_state_with_access(map_fd, true, false)?;
             if st.map_type == BPF_MAP_TYPE_RINGBUF {
                 return Err(SyscallError::EINVAL);
             }
             let mut key =
                 mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, st.key_size as usize)
                     .map_err(|_| SyscallError::ENOMEM)?;
+            let mut val =
+                mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, st.value_size as usize)
+                    .map_err(|_| SyscallError::ENOMEM)?;
             copy_from_user(key.as_mut_slice(), key_ptr)?;
-            if st.map_type == BPF_MAP_TYPE_ARRAY {
-                let idx = u32::from_ne_bytes([
-                    key.as_slice()[0],
-                    key.as_slice()[1],
-                    key.as_slice()[2],
-                    key.as_slice()[3],
-                ]);
-                if idx >= st.max_entries {
-                    return Err(SyscallError::ENOENT);
-                }
-            }
-            let found_val = {
-                let mut entries = st.entries.lock();
-                match entries
-                    .as_slice()
-                    .iter()
-                    .position(|(k, _)| k.as_slice() == key.as_slice())
-                {
-                    Some(pos) => {
-                        let copy = mm::AdmittedVec::try_copy_from_slice(
-                            mm::HeapClass::CoreProcess,
-                            entries.as_slice()[pos].1.as_slice(),
-                        )
-                        .map_err(|_| SyscallError::ENOMEM)?;
-                        if st.map_type == BPF_MAP_TYPE_LRU_HASH && pos + 1 < entries.len() {
-                            if let Some(item) = entries.remove(pos) {
-                                let _ = entries.push_reserved(item);
-                            }
-                        }
-                        Some(copy)
-                    }
-                    None if st.map_type == BPF_MAP_TYPE_ARRAY => Some(
-                        mm::AdmittedVec::try_zeroed(
-                            mm::HeapClass::CoreProcess,
-                            st.value_size as usize,
-                        )
-                        .map_err(|_| SyscallError::ENOMEM)?,
-                    ),
-                    None => None,
-                }
-            };
-            let Some(val) = found_val else {
+            if !st.lookup_copy(key.as_slice(), val.as_mut_slice()) {
                 return Err(SyscallError::ENOENT);
-            };
+            }
             copy_to_user(val_ptr, val.as_slice())?;
             Ok(0)
         }
@@ -6560,7 +6964,7 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             if flags > BPF_EXIST {
                 return Err(SyscallError::EINVAL);
             }
-            let st = get_bpf_map_state_with_access(map_fd, true)?;
+            let st = get_bpf_map_state_with_access(map_fd, false, true)?;
             if st.map_type == BPF_MAP_TYPE_RINGBUF {
                 return Err(SyscallError::EINVAL);
             }
@@ -6572,59 +6976,13 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                     .map_err(|_| SyscallError::ENOMEM)?;
             copy_from_user(key.as_mut_slice(), key_ptr)?;
             copy_from_user(val.as_mut_slice(), val_ptr)?;
-
-            if st.map_type == BPF_MAP_TYPE_ARRAY {
-                if flags == BPF_NOEXIST {
-                    return Err(SyscallError::EEXIST);
-                }
-                let idx = u32::from_ne_bytes([
-                    key.as_slice()[0],
-                    key.as_slice()[1],
-                    key.as_slice()[2],
-                    key.as_slice()[3],
-                ]);
-                if idx >= st.max_entries {
-                    return Err(SyscallError::E2BIG);
-                }
-            }
-
-            let mut entries = st.entries.lock();
-            if let Some(pos) = entries
-                .as_slice()
-                .iter()
-                .position(|(k, _)| k.as_slice() == key.as_slice())
-            {
-                if flags == BPF_NOEXIST {
-                    return Err(SyscallError::EEXIST);
-                }
-                if st.map_type == BPF_MAP_TYPE_LRU_HASH && pos + 1 < entries.len() {
-                    if let Some((existing_k, _)) = entries.remove(pos) {
-                        let _ = entries.push_reserved((existing_k, val));
-                    }
-                } else {
-                    entries.as_mut_slice()[pos].1 = val;
-                }
-                return Ok(0);
-            }
-            if flags == BPF_EXIST && st.map_type != BPF_MAP_TYPE_ARRAY {
-                return Err(SyscallError::ENOENT);
-            }
-            if entries.len() >= st.max_entries as usize {
-                if st.map_type == BPF_MAP_TYPE_LRU_HASH && !entries.is_empty() {
-                    let _ = entries.remove(0);
-                } else {
-                    return Err(SyscallError::E2BIG);
-                }
-            }
-            entries
-                .try_push((key, val))
-                .map_err(|_| SyscallError::ENOMEM)?;
+            st.update_owned(key, val, flags)?;
             Ok(0)
         }
         BPF_MAP_DELETE_ELEM => {
             let map_fd = attr.u32_at(0) as i32;
             let key_ptr = attr.u64_at(8) as *const u8;
-            let st = get_bpf_map_state_with_access(map_fd, true)?;
+            let st = get_bpf_map_state_with_access(map_fd, false, true)?;
             if !matches!(st.map_type, BPF_MAP_TYPE_HASH | BPF_MAP_TYPE_LRU_HASH) {
                 return Err(SyscallError::EINVAL);
             }
@@ -6632,22 +6990,14 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                 mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, st.key_size as usize)
                     .map_err(|_| SyscallError::ENOMEM)?;
             copy_from_user(key.as_mut_slice(), key_ptr)?;
-            let mut entries = st.entries.lock();
-            let Some(pos) = entries
-                .as_slice()
-                .iter()
-                .position(|(k, _)| k.as_slice() == key.as_slice())
-            else {
-                return Err(SyscallError::ENOENT);
-            };
-            let _ = entries.remove(pos);
+            st.delete_key_res(key.as_slice())?;
             Ok(0)
         }
         BPF_MAP_GET_NEXT_KEY => {
             let map_fd = attr.u32_at(0) as i32;
             let key_ptr = attr.u64_at(8) as *const u8;
             let next_key_ptr = attr.u64_at(16) as *mut u8;
-            let st = get_bpf_map_state(map_fd)?;
+            let st = get_bpf_map_state_with_access(map_fd, true, false)?;
             if st.map_type == BPF_MAP_TYPE_RINGBUF {
                 return Err(SyscallError::EINVAL);
             }
@@ -6679,7 +7029,10 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                 copy_from_user(k.as_mut_slice(), key_ptr)?;
                 Some(k)
             };
-            let next_k = {
+            let mut next_k =
+                mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, st.key_size as usize)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+            let found = {
                 let entries = st.entries.lock();
                 let target_idx = match cur_key {
                     None => 0,
@@ -6692,22 +7045,17 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                         None => 0,
                     },
                 };
-                entries
-                    .as_slice()
-                    .get(target_idx)
-                    .map(|(k, _)| {
-                        mm::AdmittedVec::try_copy_from_slice(
-                            mm::HeapClass::CoreProcess,
-                            k.as_slice(),
-                        )
-                        .map_err(|_| SyscallError::ENOMEM)
-                    })
-                    .transpose()?
+                if let Some((k, _)) = entries.as_slice().get(target_idx) {
+                    next_k.as_mut_slice().copy_from_slice(k.as_slice());
+                    true
+                } else {
+                    false
+                }
             };
-            let Some(nk) = next_k else {
+            if !found {
                 return Err(SyscallError::ENOENT);
-            };
-            copy_to_user(next_key_ptr, nk.as_slice())?;
+            }
+            copy_to_user(next_key_ptr, next_k.as_slice())?;
             Ok(0)
         }
         BPF_PROG_LOAD => {
@@ -6741,7 +7089,7 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
 
             let mut bound_maps: mm::AdmittedVec<Arc<dyn crate::ebpf::BpfMapRuntime>> =
                 mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
-            let mut bound_map_ids: mm::AdmittedVec<u32> =
+            let mut bound_map_keys: mm::AdmittedVec<(u32, bool, bool)> =
                 mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
             let mut verify_log = if log_level > 0 {
                 Some(mm::AdmittedVec::new(mm::HeapClass::CoreProcess))
@@ -6752,17 +7100,18 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             let verify_res = crate::ebpf::verify_ebpf_program(
                 insns.as_slice(),
                 |map_fd| {
-                    let map_state = get_bpf_map_state(map_fd)?;
-                    if let Some(existing_idx) = bound_map_ids
-                        .as_slice()
-                        .iter()
-                        .position(|&id| id == map_state.id)
+                    let (map_state, can_read, can_write) = get_bpf_map_file_access(map_fd)?;
+                    let map_key = (map_state.id, can_read, can_write);
+                    if let Some(existing_idx) =
+                        bound_map_keys.as_slice().iter().position(|&k| k == map_key)
                     {
                         return Ok(crate::ebpf::BpfMapMeta {
                             map_idx: existing_idx,
                             map_type: map_state.map_type,
                             key_size: map_state.key_size,
                             value_size: map_state.value_size,
+                            can_read,
+                            can_write,
                         });
                     }
                     if bound_maps.len() >= 64 {
@@ -6774,14 +7123,24 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                         map_type: map_state.map_type,
                         key_size: map_state.key_size,
                         value_size: map_state.value_size,
+                        can_read,
+                        can_write,
                     };
-                    let map_id = map_state.id;
-                    let dyn_map: Arc<dyn crate::ebpf::BpfMapRuntime> = map_state;
+                    let dyn_map: Arc<dyn crate::ebpf::BpfMapRuntime> = if can_read && can_write {
+                        map_state
+                    } else {
+                        Arc::try_new(RestrictedBpfMapRuntime {
+                            inner: map_state,
+                            can_read,
+                            can_write,
+                        })
+                        .map_err(|_| SyscallError::ENOMEM)?
+                    };
                     bound_maps
                         .try_push(dyn_map)
                         .map_err(|_| SyscallError::ENOMEM)?;
-                    bound_map_ids
-                        .try_push(map_id)
+                    bound_map_keys
+                        .try_push(map_key)
                         .map_err(|_| SyscallError::ENOMEM)?;
                     Ok(meta)
                 },
@@ -6964,21 +7323,18 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             let pathname_ptr = attr.u64_at(0) as *const u8;
             let bpf_fd = attr.u32_at(8);
             let file_flags = attr.u32_at(12);
-            if bpf_fd != 0
-                || (file_flags & !(BPF_F_RDONLY | BPF_F_WRONLY)) != 0
-                || ((file_flags & BPF_F_RDONLY) != 0 && (file_flags & BPF_F_WRONLY) != 0)
-            {
+            if bpf_fd != 0 {
                 return Err(SyscallError::EINVAL);
             }
-            let readonly = (file_flags & BPF_F_RDONLY) != 0;
-            let want_write = !readonly;
+            let (can_read, can_write) = bpf_map_access_from_open_flags(file_flags)?;
             let cb = get_vfs_bpf_callbacks()?;
-            let obj = with_user_path_str(pathname_ptr, |path| (cb.get_obj)(path, want_write))?;
+            let obj = with_user_path_str(pathname_ptr, |path| (cb.get_obj)(path, can_write))?;
             if let Ok(map_state) = Arc::downcast::<BpfMapState>(Arc::clone(&obj)) {
                 return install_anon_security_fd(
                     BpfMapFile {
                         state: map_state,
-                        readonly,
+                        can_read,
+                        can_write,
                     },
                     true,
                 );
@@ -7345,39 +7701,51 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             install_anon_security_fd(BpfBtfFile { state }, true)
         }
         BPF_PROG_GET_NEXT_ID => {
+            if !current_has_root_cap(CAP_SYS_ADMIN)? {
+                return Err(SyscallError::EPERM);
+            }
+            if size < 8 {
+                return Err(SyscallError::EINVAL);
+            }
             let start_id = attr.u32_at(0);
             let next_id =
                 next_weak_bpf_id(&BPF_PROG_REGISTRY, start_id).ok_or(SyscallError::ENOENT)?;
-            if size >= 8 {
-                let out_ptr = (attr_ptr as usize)
-                    .checked_add(4)
-                    .ok_or(SyscallError::EFAULT)? as *mut u8;
-                copy_to_user(out_ptr, &next_id.to_ne_bytes())?;
-            }
+            let out_ptr = (attr_ptr as usize)
+                .checked_add(4)
+                .ok_or(SyscallError::EFAULT)? as *mut u8;
+            copy_to_user(out_ptr, &next_id.to_ne_bytes())?;
             Ok(0)
         }
         BPF_MAP_GET_NEXT_ID => {
+            if !current_has_root_cap(CAP_SYS_ADMIN)? {
+                return Err(SyscallError::EPERM);
+            }
+            if size < 8 {
+                return Err(SyscallError::EINVAL);
+            }
             let start_id = attr.u32_at(0);
             let next_id =
                 next_weak_bpf_id(&BPF_MAP_REGISTRY, start_id).ok_or(SyscallError::ENOENT)?;
-            if size >= 8 {
-                let out_ptr = (attr_ptr as usize)
-                    .checked_add(4)
-                    .ok_or(SyscallError::EFAULT)? as *mut u8;
-                copy_to_user(out_ptr, &next_id.to_ne_bytes())?;
-            }
+            let out_ptr = (attr_ptr as usize)
+                .checked_add(4)
+                .ok_or(SyscallError::EFAULT)? as *mut u8;
+            copy_to_user(out_ptr, &next_id.to_ne_bytes())?;
             Ok(0)
         }
         BPF_LINK_GET_NEXT_ID => {
+            if !current_has_root_cap(CAP_SYS_ADMIN)? {
+                return Err(SyscallError::EPERM);
+            }
+            if size < 8 {
+                return Err(SyscallError::EINVAL);
+            }
             let start_id = attr.u32_at(0);
             let next_id =
                 next_weak_bpf_id(&BPF_LINK_REGISTRY, start_id).ok_or(SyscallError::ENOENT)?;
-            if size >= 8 {
-                let out_ptr = (attr_ptr as usize)
-                    .checked_add(4)
-                    .ok_or(SyscallError::EFAULT)? as *mut u8;
-                copy_to_user(out_ptr, &next_id.to_ne_bytes())?;
-            }
+            let out_ptr = (attr_ptr as usize)
+                .checked_add(4)
+                .ok_or(SyscallError::EFAULT)? as *mut u8;
+            copy_to_user(out_ptr, &next_id.to_ne_bytes())?;
             Ok(0)
         }
         BPF_PROG_GET_FD_BY_ID => {
@@ -7395,15 +7763,17 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             }
             let map_id = attr.u32_at(0);
             let open_flags = attr.u32_at(8);
-            if (open_flags & !(BPF_F_RDONLY | BPF_F_WRONLY)) != 0
-                || ((open_flags & BPF_F_RDONLY) != 0 && (open_flags & BPF_F_WRONLY) != 0)
-            {
-                return Err(SyscallError::EINVAL);
-            }
-            let readonly = (open_flags & BPF_F_RDONLY) != 0;
+            let (can_read, can_write) = bpf_map_access_from_open_flags(open_flags)?;
             let state =
                 lookup_weak_bpf_obj(&BPF_MAP_REGISTRY, map_id).ok_or(SyscallError::ENOENT)?;
-            install_anon_security_fd(BpfMapFile { state, readonly }, true)
+            install_anon_security_fd(
+                BpfMapFile {
+                    state,
+                    can_read,
+                    can_write,
+                },
+                true,
+            )
         }
         BPF_LINK_GET_FD_BY_ID => {
             if !current_has_root_cap(CAP_SYS_ADMIN)? {
@@ -7418,14 +7788,15 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             if !current_has_root_cap(CAP_SYS_ADMIN)? {
                 return Err(SyscallError::EPERM);
             }
+            if size < 8 {
+                return Err(SyscallError::EINVAL);
+            }
             let start_id = attr.u32_at(0);
             let next_id = next_bpf_btf_id(start_id).ok_or(SyscallError::ENOENT)?;
-            if size >= 8 {
-                let out_ptr = (attr_ptr as usize)
-                    .checked_add(4)
-                    .ok_or(SyscallError::EFAULT)? as *mut u8;
-                copy_to_user(out_ptr, &next_id.to_ne_bytes())?;
-            }
+            let out_ptr = (attr_ptr as usize)
+                .checked_add(4)
+                .ok_or(SyscallError::EFAULT)? as *mut u8;
+            copy_to_user(out_ptr, &next_id.to_ne_bytes())?;
             Ok(0)
         }
         _ => Err(SyscallError::EOPNOTSUPP),
@@ -7595,6 +7966,72 @@ mod uring_wave4_tests {
         assert_eq!(lru.delete_key(&1u32.to_ne_bytes()), 0);
         assert!(!lru.lookup_copy(&1u32.to_ne_bytes(), &mut val_out));
 
+        // 1b. `LRU_HASH` with `max_entries == 1`: evicting the sole entry must retain capacity.
+        let lru1 = Arc::try_new(BpfMapState {
+            id: 9003,
+            map_type: BPF_MAP_TYPE_LRU_HASH,
+            key_size: 4,
+            value_size: 4,
+            max_entries: 1,
+            map_flags: 0,
+            name: [0u8; 16],
+            entries: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            ringbuf_bytes: AtomicU64::new(0),
+        })
+        .expect("lru1 map");
+        assert_eq!(
+            lru1.update_copy(&1u32.to_ne_bytes(), &11u32.to_ne_bytes(), BPF_ANY),
+            0
+        );
+        assert_eq!(
+            lru1.update_copy(&2u32.to_ne_bytes(), &22u32.to_ne_bytes(), BPF_ANY),
+            0
+        );
+        assert!(!lru1.lookup_copy(&1u32.to_ne_bytes(), &mut val_out));
+        assert!(lru1.lookup_copy(&2u32.to_ne_bytes(), &mut val_out));
+        assert_eq!(u32::from_ne_bytes(val_out), 22);
+
+        // 1c. `RestrictedBpfMapRuntime` enforces `BPF_F_RDONLY` / `BPF_F_WRONLY` rights.
+        let ro_rt = RestrictedBpfMapRuntime {
+            inner: Arc::clone(&lru1),
+            can_read: true,
+            can_write: false,
+        };
+        assert!(ro_rt.lookup_copy(&2u32.to_ne_bytes(), &mut val_out));
+        assert_eq!(
+            ro_rt.update_copy(&2u32.to_ne_bytes(), &99u32.to_ne_bytes(), BPF_ANY),
+            SyscallError::EPERM as i64
+        );
+        assert_eq!(
+            ro_rt.delete_key(&2u32.to_ne_bytes()),
+            SyscallError::EPERM as i64
+        );
+        let wo_rt = RestrictedBpfMapRuntime {
+            inner: Arc::clone(&lru1),
+            can_read: false,
+            can_write: true,
+        };
+        assert!(!wo_rt.lookup_copy(&2u32.to_ne_bytes(), &mut val_out));
+        assert_eq!(
+            wo_rt.update_copy(&2u32.to_ne_bytes(), &77u32.to_ne_bytes(), BPF_ANY),
+            0
+        );
+        assert!(lru1.lookup_copy(&2u32.to_ne_bytes(), &mut val_out));
+        assert_eq!(u32::from_ne_bytes(val_out), 77);
+        assert_eq!(bpf_map_access_from_open_flags(0), Ok((true, true)));
+        assert_eq!(
+            bpf_map_access_from_open_flags(BPF_F_RDONLY),
+            Ok((true, false))
+        );
+        assert_eq!(
+            bpf_map_access_from_open_flags(BPF_F_WRONLY),
+            Ok((false, true))
+        );
+        assert_eq!(
+            bpf_map_access_from_open_flags(BPF_F_RDONLY | BPF_F_WRONLY),
+            Err(SyscallError::EINVAL)
+        );
+
         // 2. BPF_MAP_TYPE_RINGBUF output/pop and bounded capacity EAGAIN.
         let rb = Arc::try_new(BpfMapState {
             id: 9002,
@@ -7640,46 +8077,63 @@ mod uring_wave4_tests {
         assert!(!validate_perf_hw_cache_config(2 << 16)); // invalid result_id
         assert!(!validate_perf_hw_cache_config(1 << 24)); // non-zero upper bits
 
-        let make_ev = |id: u64, is_leader: bool| {
-            Arc::try_new(PerfEventState {
-                id,
-                ev_type: PERF_TYPE_SOFTWARE,
-                config: PERF_COUNT_SW_CPU_CLOCK,
-                target_pid: None,
-                target_cpu: -1,
-                read_format: PERF_FORMAT_GROUP | PERF_FORMAT_ID,
-                exclude_user: false,
-                exclude_kernel: true,
-                sample_period: AtomicU64::new(0),
-                sample_type: 0,
-                sample_ticks: AtomicU64::new(0),
-                enabled: AtomicBool::new(false),
-                registered: AtomicBool::new(false),
-                hw_pmu_cpu: AtomicI32::new(-1),
-                base_ns: AtomicU64::new(0),
-                accumulated_ns: AtomicU64::new(0),
-                base_task_ns: AtomicU64::new(0),
-                accumulated_task_ns: AtomicU64::new(0),
-                base_raw_counter: AtomicU64::new(0),
-                accumulated_raw_counter: AtomicU64::new(0),
-                tp_hits: AtomicU64::new(0),
-                ring: spin::Once::new(),
-                attached_bpf: spin::Mutex::new(None),
-                is_group_leader: is_leader,
-                paused_output: AtomicBool::new(false),
-                group_members: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
-            })
-            .expect("perf event")
-        };
-        let leader = make_ev(501, true);
-        let child = make_ev(502, false);
-        leader.add_group_member(&child).expect("attach member");
+        let make_ev =
+            |id: u64, is_leader: bool, group_leader: Option<alloc::sync::Weak<PerfEventState>>| {
+                Arc::try_new(PerfEventState {
+                    id,
+                    ev_type: PERF_TYPE_SOFTWARE,
+                    config: PERF_COUNT_SW_CPU_CLOCK,
+                    target_pid: None,
+                    target_cpu: -1,
+                    read_format: PERF_FORMAT_GROUP | PERF_FORMAT_ID,
+                    exclude_user: false,
+                    exclude_kernel: true,
+                    sample_period: AtomicU64::new(0),
+                    sample_type: 0,
+                    sample_ticks: AtomicU64::new(0),
+                    enabled: AtomicBool::new(false),
+                    registered: AtomicBool::new(false),
+                    hw_pmu_cpu: AtomicI32::new(-1),
+                    base_ns: AtomicU64::new(0),
+                    accumulated_ns: AtomicU64::new(0),
+                    base_task_ns: AtomicU64::new(0),
+                    accumulated_task_ns: AtomicU64::new(0),
+                    base_raw_counter: AtomicU64::new(0),
+                    accumulated_raw_counter: AtomicU64::new(0),
+                    tp_hits: AtomicU64::new(0),
+                    ring: spin::Once::new(),
+                    attached_bpf: spin::Mutex::new(None),
+                    is_group_leader: is_leader,
+                    group_leader,
+                    paused_output: AtomicBool::new(false),
+                    group_members: spin::Mutex::new(mm::AdmittedVec::new(
+                        mm::HeapClass::CoreProcess,
+                    )),
+                })
+                .expect("perf event")
+            };
+        let leader = make_ev(501, true, None);
+        let child = make_ev(502, false, Some(Arc::downgrade(&leader)));
+        let child2 = make_ev(503, false, Some(Arc::downgrade(&leader)));
+        leader.add_group_member(&child).expect("attach member 1");
+        leader.add_group_member(&child2).expect("attach member 2");
         assert_eq!(child.add_group_member(&leader), Err(SyscallError::EINVAL));
         leader.apply_group_op(PerfEventState::enable);
         assert!(leader.enabled.load(Ordering::Acquire));
         assert!(child.enabled.load(Ordering::Acquire));
-        leader.apply_group_op(PerfEventState::disable);
+        assert!(child2.enabled.load(Ordering::Acquire));
+        // Invoking a group op on a non-leader member must resolve the leader and toggle the whole group.
+        child.apply_group_op(PerfEventState::disable);
         assert!(!leader.enabled.load(Ordering::Acquire));
         assert!(!child.enabled.load(Ordering::Acquire));
+        assert!(!child2.enabled.load(Ordering::Acquire));
+        child2.apply_group_op(PerfEventState::enable);
+        assert!(leader.enabled.load(Ordering::Acquire));
+        assert!(child.enabled.load(Ordering::Acquire));
+        assert!(child2.enabled.load(Ordering::Acquire));
+        assert_eq!(
+            child.resolve_group_leader().expect("leader resolved").id,
+            501
+        );
     }
 }

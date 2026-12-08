@@ -63,7 +63,149 @@ static TRACE_BUFFER_SIZE_KB: AtomicU64 = AtomicU64::new(64);
 const TRACE_INO_EVENTS_DIR: u64 = 100;
 const TRACE_INO_EVENTS_ENABLE: u64 = 101;
 const TRACE_INO_CATEGORY_BASE: u64 = 110;
+const TRACE_INO_CATEGORY_ENABLE_BASE: u64 = 130;
 const TRACE_INO_EVENT_BASE: u64 = 1000;
+
+/// Fixed-capacity stack formatter so `trace_pipe` formatting under `pipe_state.lock()`
+/// never performs heap allocations.
+struct StackWriter<'a> {
+    buf: &'a mut [u8],
+    len: usize,
+}
+
+impl<'a> StackWriter<'a> {
+    fn new(buf: &'a mut [u8]) -> Self {
+        Self { buf, len: 0 }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+}
+
+impl core::fmt::Write for StackWriter<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let bytes = s.as_bytes();
+        let avail = self.buf.len().saturating_sub(self.len);
+        let n = bytes.len().min(avail);
+        self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
+        self.len += n;
+        Ok(())
+    }
+}
+
+fn format_trace_entry_line(entry: &trace::ring::TraceRingEntry, dst: &mut [u8; 256]) -> usize {
+    let secs = entry.timestamp_ns / 1_000_000_000;
+    let usecs = (entry.timestamp_ns % 1_000_000_000) / 1_000;
+    let mut w = StackWriter::new(dst);
+    if entry.is_marker {
+        let _ = writeln!(
+            &mut w,
+            "            task-{:<5} [{:03}] {:5}.{:06}: {}: {}",
+            entry.pid,
+            entry.cpu,
+            secs,
+            usecs,
+            entry.name_str(),
+            entry.msg_str()
+        );
+    } else {
+        let _ = writeln!(
+            &mut w,
+            "            task-{:<5} [{:03}] {:5}.{:06}: {}:{} arg0={:#x} arg1={:#x}",
+            entry.pid,
+            entry.cpu,
+            secs,
+            usecs,
+            category_name(entry.category),
+            entry.name_str(),
+            entry.args[0],
+            entry.args[1]
+        );
+    }
+    w.len()
+}
+
+/// Serialized destructive consumer state for `trace_pipe`.
+///
+/// Tracks the last fully/partially consumed ring ticket and any leftover bytes from
+/// a single line when the caller supplied a buffer shorter than that line, preventing
+/// data loss or mid-line truncation across short or concurrent reads.
+struct TracePipeState {
+    cursor: u64,
+    pending: [u8; 256],
+    pending_off: usize,
+    pending_len: usize,
+}
+
+impl TracePipeState {
+    const fn new() -> Self {
+        Self {
+            cursor: 0,
+            pending: [0u8; 256],
+            pending_off: 0,
+            pending_len: 0,
+        }
+    }
+
+    fn read_from_snapshot(
+        &mut self,
+        entries: &[trace::ring::TraceRingEntry],
+        buf: &mut [u8],
+    ) -> usize {
+        if buf.is_empty() {
+            return 0;
+        }
+        let mut written = 0usize;
+        if self.pending_off < self.pending_len {
+            let rem = self.pending_len - self.pending_off;
+            let n = rem.min(buf.len());
+            buf[..n].copy_from_slice(&self.pending[self.pending_off..self.pending_off + n]);
+            self.pending_off += n;
+            written += n;
+            if self.pending_off >= self.pending_len {
+                self.pending_off = 0;
+                self.pending_len = 0;
+            }
+            if written == buf.len() {
+                return written;
+            }
+        }
+
+        let mut line = [0u8; 256];
+        for entry in entries {
+            if entry.ticket <= self.cursor {
+                continue;
+            }
+            let line_len = format_trace_entry_line(entry, &mut line);
+            let avail = buf.len() - written;
+            if line_len <= avail {
+                buf[written..written + line_len].copy_from_slice(&line[..line_len]);
+                written += line_len;
+                self.cursor = entry.ticket;
+            } else if written == 0 {
+                buf[..avail].copy_from_slice(&line[..avail]);
+                let rem = line_len - avail;
+                self.pending[..rem].copy_from_slice(&line[avail..line_len]);
+                self.pending_off = 0;
+                self.pending_len = rem;
+                self.cursor = entry.ticket;
+                return avail;
+            } else {
+                // Keep entry unconsumed so the next read starts cleanly on a line boundary.
+                break;
+            }
+        }
+        written
+    }
+}
+
+fn map_trace_err(e: trace::TraceError) -> FsError {
+    match e {
+        trace::TraceError::AccessDenied => FsError::PermDenied,
+        _ => FsError::NoMem,
+    }
+}
 
 const ALL_CATEGORIES: [trace::TraceCategory; 9] = [
     trace::TraceCategory::Sched,
@@ -184,7 +326,7 @@ struct TraceFsFileInode {
     fs_id: u64,
     ino: u64,
     kind: TraceFileKind,
-    pipe_cursor: AtomicU64,
+    pipe_state: Arc<spin::Mutex<TracePipeState>>,
     _heap_charge: HeapCharge,
 }
 
@@ -199,6 +341,12 @@ struct TraceEventsEnableInode {
 }
 
 struct TraceCategoryDirInode {
+    fs_id: u64,
+    category: trace::TraceCategory,
+    _heap_charge: HeapCharge,
+}
+
+struct TraceCategoryEnableInode {
     fs_id: u64,
     category: trace::TraceCategory,
     _heap_charge: HeapCharge,
@@ -281,8 +429,10 @@ impl TraceFsFileInode {
                 writeln!(&mut out, "#           TASK-PID   CPU#   TIMESTAMP  EVENT")
                     .map_err(|_| FsError::NoMem)?;
                 let mut entries = AdmittedVec::new(HeapClass::Vfs);
-                entries.try_reserve_exact(64).map_err(|_| FsError::NoMem)?;
-                for _ in 0..64 {
+                entries
+                    .try_reserve_exact(trace::ring::TRACE_RING_CAPACITY)
+                    .map_err(|_| FsError::NoMem)?;
+                for _ in 0..trace::ring::TRACE_RING_CAPACITY {
                     entries
                         .try_push(trace::ring::TraceRingEntry::empty())
                         .map_err(|_| FsError::NoMem)?;
@@ -338,66 +488,16 @@ impl TraceFsFileInode {
                 writeln!(&mut out, "{}", per_cpu.saturating_mul(cpus))
                     .map_err(|_| FsError::NoMem)?;
             }
-            TraceFileKind::TracePipe => {
-                let mut entries = AdmittedVec::new(HeapClass::Vfs);
-                entries.try_reserve_exact(64).map_err(|_| FsError::NoMem)?;
-                for _ in 0..64 {
-                    entries
-                        .try_push(trace::ring::TraceRingEntry::empty())
-                        .map_err(|_| FsError::NoMem)?;
-                }
-                let n = trace::ring::snapshot_trace_ring(entries.as_mut_slice());
-                let prev_cursor = self.pipe_cursor.load(Ordering::Acquire);
-                let mut max_ticket = prev_cursor;
-                for entry in &entries.as_slice()[..n] {
-                    if entry.ticket <= prev_cursor {
-                        continue;
-                    }
-                    if entry.ticket > max_ticket {
-                        max_ticket = entry.ticket;
-                    }
-                    let secs = entry.timestamp_ns / 1_000_000_000;
-                    let usecs = (entry.timestamp_ns % 1_000_000_000) / 1_000;
-                    if entry.is_marker {
-                        writeln!(
-                            &mut out,
-                            "            task-{:<5} [{:03}] {:5}.{:06}: {}: {}",
-                            entry.pid,
-                            entry.cpu,
-                            secs,
-                            usecs,
-                            entry.name_str(),
-                            entry.msg_str()
-                        )
-                        .map_err(|_| FsError::NoMem)?;
-                    } else {
-                        writeln!(
-                            &mut out,
-                            "            task-{:<5} [{:03}] {:5}.{:06}: {}:{} arg0={:#x} arg1={:#x}",
-                            entry.pid,
-                            entry.cpu,
-                            secs,
-                            usecs,
-                            category_name(entry.category),
-                            entry.name_str(),
-                            entry.args[0],
-                            entry.args[1]
-                        )
-                        .map_err(|_| FsError::NoMem)?;
-                    }
-                }
-                if max_ticket > prev_cursor {
-                    self.pipe_cursor.fetch_max(max_ticket, Ordering::AcqRel);
-                }
+            TraceFileKind::TracePipe | TraceFileKind::TraceMarker => {
+                return Err(FsError::PermDenied);
             }
-            TraceFileKind::TraceMarker => return Err(FsError::PermDenied),
         }
         Ok(out)
     }
 
     fn apply_set_event(&self, text: &str) -> Result<(), FsError> {
         let trimmed = text.trim();
-        let tps = trace::tracepoints().map_err(|_| FsError::PermDenied)?;
+        let tps = trace::tracepoints().map_err(map_trace_err)?;
         if trimmed.is_empty() {
             for tp in tps {
                 let _ = trace::disable_tracepoint(tp.id);
@@ -481,7 +581,7 @@ impl Inode for TraceFsRootInode {
             dev: self.fs_id,
             ino: 1,
             mode: FileMode::directory(0o755),
-            nlink: 2,
+            nlink: 3,
             uid: 0,
             gid: 0,
             rdev: 0,
@@ -614,11 +714,21 @@ impl Inode for TraceFsFileInode {
                 trace::ring::clear_trace_ring();
             }
         }
-        if flags.is_readable()
-            && matches!(self.kind, TraceFileKind::Trace | TraceFileKind::TracePipe)
-            && !caller_is_root_tracing_admin()
-        {
-            return Err(FsError::PermDenied);
+        if flags.is_readable() {
+            if self.kind == TraceFileKind::TraceMarker {
+                return Err(FsError::PermDenied);
+            }
+            if matches!(self.kind, TraceFileKind::Trace | TraceFileKind::TracePipe)
+                && !caller_is_root_tracing_admin()
+            {
+                return Err(FsError::PermDenied);
+            }
+            if matches!(
+                self.kind,
+                TraceFileKind::AvailableEvents | TraceFileKind::SetEvent
+            ) {
+                trace::check_read_allowed().map_err(map_trace_err)?;
+            }
         }
         let seekable = self.kind != TraceFileKind::TracePipe;
         let inode: Arc<dyn Inode> = self;
@@ -631,15 +741,31 @@ impl Inode for TraceFsFileInode {
         {
             return Err(FsError::PermDenied);
         }
+        // `trace_pipe` is a streaming destructive consumer: snapshot full ring capacity
+        // outside `pipe_state.lock()`, then copy/stash under the lock with zero allocations.
+        if self.kind == TraceFileKind::TracePipe {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            let mut entries = AdmittedVec::new(HeapClass::Vfs);
+            entries
+                .try_reserve_exact(trace::ring::TRACE_RING_CAPACITY)
+                .map_err(|_| FsError::NoMem)?;
+            for _ in 0..trace::ring::TRACE_RING_CAPACITY {
+                entries
+                    .try_push(trace::ring::TraceRingEntry::empty())
+                    .map_err(|_| FsError::NoMem)?;
+            }
+            let n = trace::ring::snapshot_trace_ring(entries.as_mut_slice());
+            let written = {
+                let mut state = self.pipe_state.lock();
+                state.read_from_snapshot(&entries.as_slice()[..n], buf)
+            };
+            drop(entries);
+            return Ok(written);
+        }
         let content = self.render_content()?;
         let bytes = content.as_bytes();
-        // `trace_pipe` is a streaming consumer: each read returns newly arrived entries
-        // starting from byte 0 of the drained batch regardless of file offset.
-        if self.kind == TraceFileKind::TracePipe {
-            let n = bytes.len().min(buf.len());
-            buf[..n].copy_from_slice(&bytes[..n]);
-            return Ok(n);
-        }
         let off = usize::try_from(offset).unwrap_or(usize::MAX);
         if off >= bytes.len() {
             return Ok(0);
@@ -905,14 +1031,14 @@ impl Inode for TraceEventsEnableInode {
         if flags.is_writable() && !caller_is_root_tracing_admin() {
             return Err(FsError::PermDenied);
         }
+        if flags.is_readable() {
+            trace::check_read_allowed().map_err(map_trace_err)?;
+        }
         let inode: Arc<dyn Inode> = self;
         Ok(prepared.finalize(inode, flags, true))
     }
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
-        let tps = trace::tracepoints().map_err(|e| match e {
-            trace::TraceError::AccessDenied => FsError::PermDenied,
-            _ => FsError::NoMem,
-        })?;
+        let tps = trace::tracepoints().map_err(map_trace_err)?;
         let mut any_on = false;
         let mut any_off = false;
         for tp in &tps {
@@ -945,7 +1071,7 @@ impl Inode for TraceEventsEnableInode {
             "1" => true,
             _ => return Err(FsError::Invalid),
         };
-        let tps = trace::tracepoints().map_err(|_| FsError::PermDenied)?;
+        let tps = trace::tracepoints().map_err(map_trace_err)?;
         for tp in tps {
             if enable {
                 let _ = trace::enable_tracepoint(tp.id);
@@ -999,11 +1125,19 @@ impl Inode for TraceCategoryDirInode {
     }
     fn stat(&self) -> Result<Stat, FsError> {
         let now = TimeSpec::now();
+        let subdirs = trace::tracepoints()
+            .map(|tps| {
+                tps.iter()
+                    .filter(|tp| tp.category == self.category)
+                    .count()
+                    .min(u32::MAX as usize - 2) as u32
+            })
+            .unwrap_or(0);
         Ok(Stat {
             dev: self.fs_id,
             ino: self.ino(),
             mode: FileMode::directory(0o755),
-            nlink: 2,
+            nlink: 2 + subdirs,
             uid: 0,
             gid: 0,
             rdev: 0,
@@ -1023,18 +1157,29 @@ impl Inode for TraceCategoryDirInode {
         if flags.is_writable() {
             return Err(FsError::IsDir);
         }
+        if flags.is_readable() {
+            trace::check_read_allowed().map_err(map_trace_err)?;
+        }
         let inode: Arc<dyn Inode> = self;
         Ok(prepared.finalize(inode, flags, false))
     }
     fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
-        let tps = trace::tracepoints().map_err(|e| match e {
-            trace::TraceError::AccessDenied => FsError::PermDenied,
-            _ => FsError::NoMem,
-        })?;
+        if offset == 0 {
+            trace::check_read_allowed().map_err(map_trace_err)?;
+            return Ok(Some((
+                1,
+                DirEntry {
+                    name: crate::types::try_dirent_name("enable")?,
+                    ino: TRACE_INO_CATEGORY_ENABLE_BASE + category_index(self.category),
+                    file_type: FileType::Regular,
+                },
+            )));
+        }
+        let tps = trace::tracepoints().map_err(map_trace_err)?;
         let Some(tp) = tps
             .iter()
             .filter(|tp| tp.category == self.category)
-            .nth(offset)
+            .nth(offset - 1)
         else {
             return Ok(None);
         };
@@ -1047,6 +1192,124 @@ impl Inode for TraceCategoryDirInode {
                 file_type: FileType::Directory,
             },
         )))
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+impl Inode for TraceCategoryEnableInode {
+    fn ino(&self) -> u64 {
+        TRACE_INO_CATEGORY_ENABLE_BASE + category_index(self.category)
+    }
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+    fn is_dir(&self) -> bool {
+        false
+    }
+    fn is_file(&self) -> bool {
+        true
+    }
+    fn dac_meta(&self) -> Result<DacMeta, FsError> {
+        Ok(DacMeta {
+            perm: 0o644,
+            uid: 0,
+            gid: 0,
+        })
+    }
+    fn open_stat(&self) -> Result<OpenStat, FsError> {
+        Ok(OpenStat {
+            dev: self.fs_id,
+            ino: self.ino(),
+            file_type: FileType::Regular,
+            dac: self.dac_meta()?,
+        })
+    }
+    fn stat(&self) -> Result<Stat, FsError> {
+        let now = TimeSpec::now();
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino(),
+            mode: FileMode::regular(0o644),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: now,
+            mtime: now,
+            ctime: now,
+        })
+    }
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() && !caller_is_root_tracing_admin() {
+            return Err(FsError::PermDenied);
+        }
+        if flags.is_readable() {
+            trace::check_read_allowed().map_err(map_trace_err)?;
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let tps = trace::tracepoints().map_err(map_trace_err)?;
+        let mut any_on = false;
+        let mut any_off = false;
+        for tp in tps.iter().filter(|tp| tp.category == self.category) {
+            if tp.enabled {
+                any_on = true;
+            } else {
+                any_off = true;
+            }
+        }
+        let s: &[u8] = match (any_on, any_off) {
+            (true, true) => b"X\n",
+            (true, false) => b"1\n",
+            _ => b"0\n",
+        };
+        let off = usize::try_from(offset).unwrap_or(usize::MAX);
+        if off >= s.len() {
+            return Ok(0);
+        }
+        let n = (s.len() - off).min(buf.len());
+        buf[..n].copy_from_slice(&s[off..off + n]);
+        Ok(n)
+    }
+    fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        if !caller_is_root_tracing_admin() {
+            return Err(FsError::PermDenied);
+        }
+        let text = core::str::from_utf8(data).map_err(|_| FsError::Invalid)?;
+        let enable = match text.trim() {
+            "0" => false,
+            "1" => true,
+            _ => return Err(FsError::Invalid),
+        };
+        let tps = trace::tracepoints().map_err(map_trace_err)?;
+        for tp in tps.iter().filter(|tp| tp.category == self.category) {
+            if enable {
+                let _ = trace::enable_tracepoint(tp.id);
+            } else {
+                let _ = trace::disable_tracepoint(tp.id);
+            }
+        }
+        Ok(data.len())
+    }
+    fn truncate(&self, _length: u64) -> Result<(), FsError> {
+        if !caller_is_root_tracing_admin() {
+            return Err(FsError::PermDenied);
+        }
+        Ok(())
     }
     fn as_any(&self) -> &dyn Any {
         self
@@ -1109,6 +1372,9 @@ impl Inode for TraceEventDirInode {
     ) -> Result<FileDescriptor, FsError> {
         if flags.is_writable() {
             return Err(FsError::IsDir);
+        }
+        if flags.is_readable() {
+            trace::check_read_allowed().map_err(map_trace_err)?;
         }
         let inode: Arc<dyn Inode> = self;
         Ok(prepared.finalize(inode, flags, false))
@@ -1196,10 +1462,14 @@ impl Inode for TraceEventFileInode {
                 return Err(FsError::PermDenied);
             }
         }
+        if flags.is_readable() {
+            trace::check_read_allowed().map_err(map_trace_err)?;
+        }
         let inode: Arc<dyn Inode> = self;
         Ok(prepared.finalize(inode, flags, true))
     }
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        trace::check_read_allowed().map_err(map_trace_err)?;
         let mut out = AdmittedString::new(HeapClass::Vfs);
         match self.kind {
             TraceEventFileKind::Id => {
@@ -1275,6 +1545,7 @@ impl Inode for TraceEventFileInode {
 pub struct TraceFs {
     fs_id: u64,
     root: Arc<TraceFsRootInode>,
+    pipe_state: Arc<spin::Mutex<TracePipeState>>,
 }
 
 impl TraceFs {
@@ -1284,7 +1555,14 @@ impl TraceFs {
             fs_id,
             _heap_charge: charge,
         })?;
-        Arc::try_new(Self { fs_id, root }).map_err(|_| FsError::NoMem)
+        let pipe_state =
+            Arc::try_new(spin::Mutex::new(TracePipeState::new())).map_err(|_| FsError::NoMem)?;
+        Arc::try_new(Self {
+            fs_id,
+            root,
+            pipe_state,
+        })
+        .map_err(|_| FsError::NoMem)
     }
 }
 
@@ -1302,6 +1580,9 @@ impl FileSystem for TraceFs {
     }
 
     fn directory_parent(&self, inode: &Arc<dyn Inode>) -> Result<Option<DirectoryParent>, FsError> {
+        if inode.fs_id() != self.fs_id {
+            return Err(FsError::Invalid);
+        }
         let any = inode.as_any();
         if any.is::<TraceFsRootInode>() {
             return Ok(None);
@@ -1340,6 +1621,9 @@ impl FileSystem for TraceFs {
     }
 
     fn lookup(&self, parent: &Arc<dyn Inode>, name: &str) -> Result<Arc<dyn Inode>, FsError> {
+        if parent.fs_id() != self.fs_id {
+            return Err(FsError::Invalid);
+        }
         let any = parent.as_any();
         if any.is::<TraceFsRootInode>() {
             if name == "events" {
@@ -1354,7 +1638,7 @@ impl FileSystem for TraceFs {
                 fs_id: self.fs_id,
                 ino,
                 kind,
-                pipe_cursor: AtomicU64::new(0),
+                pipe_state: Arc::clone(&self.pipe_state),
                 _heap_charge: charge,
             })?;
             return Ok(file as Arc<dyn Inode>);
@@ -1376,10 +1660,15 @@ impl FileSystem for TraceFs {
             return Ok(dir as Arc<dyn Inode>);
         }
         if let Some(cat_dir) = any.downcast_ref::<TraceCategoryDirInode>() {
-            let tps = trace::tracepoints().map_err(|e| match e {
-                trace::TraceError::AccessDenied => FsError::PermDenied,
-                _ => FsError::NoMem,
-            })?;
+            if name == "enable" {
+                let f = alloc_trace_inode(|charge| TraceCategoryEnableInode {
+                    fs_id: self.fs_id,
+                    category: cat_dir.category,
+                    _heap_charge: charge,
+                })?;
+                return Ok(f as Arc<dyn Inode>);
+            }
+            let tps = trace::tracepoints().map_err(map_trace_err)?;
             let tp = tps
                 .iter()
                 .find(|tp| tp.category == cat_dir.category && tp.name == name)
@@ -1643,5 +1932,68 @@ mod tests {
         let pipe_f = fs.lookup(&root, "trace_pipe").expect("trace_pipe");
         assert_eq!(pipe_f.read_at(0, &mut [0u8; 64]), Err(FsError::PermDenied));
         assert_eq!(pipe_f.write_at(0, b"x"), Err(FsError::PermDenied));
+
+        // 3. Per-category `events/sched/enable`, directory nlink accuracy, and cross-fs guard.
+        assert_eq!(root.stat().unwrap().nlink, 3);
+        assert!(sched_dir.stat().unwrap().nlink >= 3);
+        let sched_en = fs
+            .lookup(&sched_dir, "enable")
+            .expect("events/sched/enable");
+        let sched_en_txt = read_str(&sched_en);
+        assert!(matches!(sched_en_txt.as_str(), "0\n" | "1\n" | "X\n"));
+        assert_eq!(sched_en.write_at(0, b"1\n"), Err(FsError::PermDenied));
+
+        let other_fs = TraceFs::try_new().expect("second tracefs");
+        let other_root = other_fs.root_inode();
+        assert_eq!(
+            fs.lookup(&other_root, "events").err(),
+            Some(FsError::Invalid)
+        );
+        assert_eq!(
+            fs.directory_parent(&other_root).err(),
+            Some(FsError::Invalid)
+        );
+
+        // 4. `TracePipeState` lossless streaming: 0-byte reads, short-buffer reads, and line boundaries.
+        let mut e1 = trace::ring::TraceRingEntry::empty();
+        e1.ticket = 10;
+        e1.pid = 42;
+        e1.cpu = 1;
+        e1.timestamp_ns = 1_000_000_000;
+        e1.is_marker = true;
+        e1.name[..12].copy_from_slice(b"tracing_mark");
+        e1.name_len = 12;
+        e1.msg[..5].copy_from_slice(b"hello");
+        e1.msg_len = 5;
+
+        let mut e2 = e1;
+        e2.ticket = 11;
+        e2.msg[..5].copy_from_slice(b"world");
+
+        let mut line1_ref = [0u8; 256];
+        let l1_len = format_trace_entry_line(&e1, &mut line1_ref);
+        let mut line2_ref = [0u8; 256];
+        let l2_len = format_trace_entry_line(&e2, &mut line2_ref);
+        let snap = [e1, e2];
+
+        let mut pipe = TracePipeState::new();
+        // Zero-length read must not consume or lose entries.
+        assert_eq!(pipe.read_from_snapshot(&snap, &mut []), 0);
+        // Short buffer smaller than line 1: must return prefix and stash exact remainder.
+        let mut short = [0u8; 17];
+        assert_eq!(pipe.read_from_snapshot(&snap, &mut short), 17);
+        assert_eq!(&short, &line1_ref[..17]);
+        // Buffer sized to hold remainder of line 1 + partial line 2: must stop at line 1 boundary!
+        let mut mid = [0u8; 256];
+        let mid_cap = (l1_len - 17) + (l2_len / 2);
+        let n_mid = pipe.read_from_snapshot(&snap, &mut mid[..mid_cap]);
+        assert_eq!(n_mid, l1_len - 17);
+        assert_eq!(&mid[..n_mid], &line1_ref[17..l1_len]);
+        // Next full read delivers line 2 intact, then EOF (0).
+        let mut full = [0u8; 256];
+        let n_full = pipe.read_from_snapshot(&snap, &mut full);
+        assert_eq!(n_full, l2_len);
+        assert_eq!(&full[..n_full], &line2_ref[..l2_len]);
+        assert_eq!(pipe.read_from_snapshot(&snap, &mut full), 0);
     }
 }

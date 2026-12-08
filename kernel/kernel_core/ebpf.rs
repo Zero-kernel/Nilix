@@ -151,6 +151,8 @@ pub struct BpfMapMeta {
     pub map_type: u32,
     pub key_size: u32,
     pub value_size: u32,
+    pub can_read: bool,
+    pub can_write: bool,
 }
 
 /// Verified and map-relocated eBPF program ready for JIT compilation or interpretation.
@@ -179,15 +181,19 @@ enum RegState {
         map_type: u32,
         key_size: u32,
         value_size: u32,
+        can_read: bool,
+        can_write: bool,
     },
     PtrToMapValue {
         map_idx: usize,
         value_size: u32,
         off: i32,
+        can_write: bool,
     },
     PtrToMapValueOrNull {
         map_idx: usize,
         value_size: u32,
+        can_write: bool,
     },
 }
 
@@ -416,6 +422,8 @@ where
                             map_type: meta.map_type,
                             key_size: meta.key_size,
                             value_size: meta.value_size,
+                            can_read: meta.can_read,
+                            can_write: meta.can_write,
                         };
                     } else {
                         let lo = insn.imm as u32 as u64;
@@ -510,8 +518,18 @@ where
                             state.mark_stack_init(eff, size);
                         }
                         RegState::PtrToMapValue {
-                            value_size, off, ..
+                            value_size,
+                            off,
+                            can_write,
+                            ..
                         } => {
+                            if !can_write {
+                                verify_log_write(
+                                    &mut log,
+                                    "ebpf: store to read-only map value rejected\n",
+                                );
+                                return Err(SyscallError::EACCES);
+                            }
                             let eff = off
                                 .checked_add(i32::from(insn.off))
                                 .ok_or(SyscallError::EACCES)?;
@@ -702,6 +720,7 @@ where
                                 map_idx,
                                 value_size,
                                 off,
+                                can_write,
                             } => {
                                 let new_off =
                                     off.checked_add(delta_i32).ok_or(SyscallError::EACCES)?;
@@ -716,6 +735,7 @@ where
                                     map_idx,
                                     value_size,
                                     off: new_off,
+                                    can_write,
                                 };
                             }
                             _ => {
@@ -784,6 +804,8 @@ where
                                     map_type,
                                     key_size,
                                     value_size,
+                                    can_read,
+                                    can_write,
                                 } = state.regs[1]
                                 else {
                                     verify_log_write(
@@ -792,7 +814,7 @@ where
                                     );
                                     return Err(SyscallError::EACCES);
                                 };
-                                if map_type == BPF_MAP_TYPE_RINGBUF {
+                                if !can_read || map_type == BPF_MAP_TYPE_RINGBUF {
                                     return Err(SyscallError::EACCES);
                                 }
                                 let RegState::PtrToStack { off } = state.regs[2] else {
@@ -812,6 +834,7 @@ where
                                 state.regs[0] = RegState::PtrToMapValueOrNull {
                                     map_idx,
                                     value_size,
+                                    can_write,
                                 };
                             }
                             BPF_FUNC_MAP_UPDATE_ELEM => {
@@ -819,6 +842,7 @@ where
                                     map_type,
                                     key_size,
                                     value_size,
+                                    can_write,
                                     ..
                                 } = state.regs[1]
                                 else {
@@ -828,7 +852,7 @@ where
                                     );
                                     return Err(SyscallError::EACCES);
                                 };
-                                if map_type == BPF_MAP_TYPE_RINGBUF {
+                                if !can_write || map_type == BPF_MAP_TYPE_RINGBUF {
                                     return Err(SyscallError::EACCES);
                                 }
                                 let RegState::PtrToStack { off: koff } = state.regs[2] else {
@@ -865,7 +889,10 @@ where
                             }
                             BPF_FUNC_MAP_DELETE_ELEM => {
                                 let RegState::ConstMapPtr {
-                                    map_type, key_size, ..
+                                    map_type,
+                                    key_size,
+                                    can_write,
+                                    ..
                                 } = state.regs[1]
                                 else {
                                     verify_log_write(
@@ -874,7 +901,12 @@ where
                                     );
                                     return Err(SyscallError::EACCES);
                                 };
-                                if !matches!(map_type, BPF_MAP_TYPE_HASH | BPF_MAP_TYPE_LRU_HASH) {
+                                if !can_write
+                                    || !matches!(
+                                        map_type,
+                                        BPF_MAP_TYPE_HASH | BPF_MAP_TYPE_LRU_HASH
+                                    )
+                                {
                                     return Err(SyscallError::EACCES);
                                 }
                                 let RegState::PtrToStack { off } = state.regs[2] else {
@@ -933,17 +965,22 @@ where
                                 state.regs[0] = RegState::Scalar { const_val: None };
                             }
                             BPF_FUNC_RINGBUF_OUTPUT => {
-                                let RegState::ConstMapPtr { map_type, .. } = state.regs[1] else {
+                                let RegState::ConstMapPtr {
+                                    map_type,
+                                    can_write,
+                                    ..
+                                } = state.regs[1]
+                                else {
                                     verify_log_write(
                                         &mut log,
                                         "ebpf: ringbuf_output R1 must be ConstMapPtr\n",
                                     );
                                     return Err(SyscallError::EACCES);
                                 };
-                                if map_type != BPF_MAP_TYPE_RINGBUF {
+                                if !can_write || map_type != BPF_MAP_TYPE_RINGBUF {
                                     verify_log_write(
                                         &mut log,
-                                        "ebpf: ringbuf_output R1 must be RINGBUF map\n",
+                                        "ebpf: ringbuf_output R1 must be writable RINGBUF map\n",
                                     );
                                     return Err(SyscallError::EACCES);
                                 }
@@ -1100,12 +1137,14 @@ where
                         if let RegState::PtrToMapValueOrNull {
                             map_idx,
                             value_size,
+                            can_write,
                         } = dst_state
                         {
                             let non_null = RegState::PtrToMapValue {
                                 map_idx,
                                 value_size,
                                 off: 0,
+                                can_write,
                             };
                             let null_scalar = RegState::Scalar { const_val: Some(0) };
                             if op == BPF_JEQ {
@@ -1369,23 +1408,23 @@ extern "C" fn jit_helper_get_prandom_u32(
     env: *mut (),
 ) -> u64 {
     let ktime = unsafe { (*(env as *const BpfExecEnv<'_>)).ktime_ns };
-    let next = BPF_PRANDOM_STATE
-        .fetch_update(
-            core::sync::atomic::Ordering::Relaxed,
-            core::sync::atomic::Ordering::Relaxed,
-            |cur| {
-                let mut x = (cur ^ ktime).wrapping_add(0x9e37_79b9_7f4a_7c15);
-                if x == 0 {
-                    x = 0x2545_f491_4f6c_dd1d;
-                }
-                x ^= x >> 12;
-                x ^= x << 25;
-                x ^= x >> 27;
-                Some(x)
-            },
-        )
-        .unwrap_or(0x2545_f491_4f6c_dd1d);
-    let mixed = next.wrapping_mul(0x2545_f491_4f6c_dd1d);
+    let mut updated = 0x2545_f491_4f6c_dd1du64;
+    let _ = BPF_PRANDOM_STATE.fetch_update(
+        core::sync::atomic::Ordering::Relaxed,
+        core::sync::atomic::Ordering::Relaxed,
+        |cur| {
+            let mut x = (cur ^ ktime).wrapping_add(0x9e37_79b9_7f4a_7c15);
+            if x == 0 {
+                x = 0x2545_f491_4f6c_dd1d;
+            }
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            updated = x;
+            Some(x)
+        },
+    );
+    let mixed = updated.wrapping_mul(0x2545_f491_4f6c_dd1d);
     u64::from((mixed >> 32) as u32)
 }
 
@@ -3033,6 +3072,8 @@ mod tests {
                     map_type: BPF_MAP_TYPE_HASH,
                     key_size: 4,
                     value_size: 8,
+                    can_read: true,
+                    can_write: true,
                 })
             } else {
                 Err(SyscallError::EBADF)
@@ -3115,6 +3156,8 @@ mod tests {
                     map_type: BPF_MAP_TYPE_HASH,
                     key_size: 4,
                     value_size: 8,
+                    can_read: true,
+                    can_write: true,
                 })
             },
             Some(&mut log),
@@ -3302,6 +3345,8 @@ mod tests {
                     map_type: BPF_MAP_TYPE_RINGBUF,
                     key_size: 0,
                     value_size: 0,
+                    can_read: true,
+                    can_write: true,
                 })
             },
             None,
@@ -3325,7 +3370,8 @@ mod tests {
         assert_eq!(&recs[0][..6], b"nilix\0");
         assert!(recs[0][6..].iter().all(|&b| b == 0));
 
-        // Negative verifier check: ringbuf_output with uninitialized stack must fail!
+        // Negative verifier checks:
+        // (a) ringbuf_output with uninitialized stack must fail.
         let bad_uninit_rb = [
             insn(BPF_LD | BPF_DW | BPF_IMM, 1, BPF_PSEUDO_MAP_FD, 0, 7),
             insn(0, 0, 0, 0, 0),
@@ -3344,11 +3390,80 @@ mod tests {
                     map_type: BPF_MAP_TYPE_RINGBUF,
                     key_size: 0,
                     value_size: 0,
+                    can_read: true,
+                    can_write: true,
                 }),
                 None
             )
             .err(),
             Some(SyscallError::EACCES)
         );
+
+        // (b) read-only ringbuf map rejects BPF_FUNC_RINGBUF_OUTPUT; read-only hash rejects store.
+        assert_eq!(
+            verify_ebpf_program(
+                &prog_raw,
+                |_| Ok(BpfMapMeta {
+                    map_idx: 0,
+                    map_type: BPF_MAP_TYPE_RINGBUF,
+                    key_size: 0,
+                    value_size: 0,
+                    can_read: true,
+                    can_write: false,
+                }),
+                None
+            )
+            .err(),
+            Some(SyscallError::EACCES)
+        );
+        // (c) write-only hash map rejects BPF_FUNC_MAP_LOOKUP_ELEM.
+        let lookup_prog = [
+            insn(BPF_ST | BPF_MEM | BPF_W, 10, 0, -4, 1),
+            insn(BPF_LD | BPF_DW | BPF_IMM, 1, BPF_PSEUDO_MAP_FD, 0, 7),
+            insn(0, 0, 0, 0, 0),
+            insn(BPF_ALU64 | BPF_MOV | BPF_X, 2, 10, 0, 0),
+            insn(BPF_ALU64 | BPF_ADD | BPF_K, 2, 0, 0, -4),
+            insn(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_MAP_LOOKUP_ELEM),
+            insn(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0),
+            insn(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ];
+        assert_eq!(
+            verify_ebpf_program(
+                &lookup_prog,
+                |_| Ok(BpfMapMeta {
+                    map_idx: 0,
+                    map_type: BPF_MAP_TYPE_HASH,
+                    key_size: 4,
+                    value_size: 8,
+                    can_read: false,
+                    can_write: true,
+                }),
+                None
+            )
+            .err(),
+            Some(SyscallError::EACCES)
+        );
+
+        // (d) get_current_comm negative verifier checks: size 0, size > 512, stack OOB.
+        for (off, sz) in [(-16i32, 0i32), (-512, 513), (-8, 16)] {
+            let bad_comm = [
+                insn(BPF_ALU64 | BPF_MOV | BPF_X, 1, 10, 0, 0),
+                insn(BPF_ALU64 | BPF_ADD | BPF_K, 1, 0, 0, off),
+                insn(BPF_ALU64 | BPF_MOV | BPF_K, 2, 0, 0, sz),
+                insn(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_GET_CURRENT_COMM),
+                insn(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+            ];
+            assert_eq!(
+                verify_ebpf_program(&bad_comm, |_| Err(SyscallError::EBADF), None).err(),
+                Some(SyscallError::EACCES),
+                "get_current_comm(off={off}, sz={sz}) must be rejected"
+            );
+        }
+
+        // (e) get_prandom_u32 uses updated PRNG state (non-constant across consecutive calls).
+        let env_ptr = &mut env as *mut BpfExecEnv<'_> as *mut ();
+        let r1 = jit_helper_get_prandom_u32(0, 0, 0, 0, 0, env_ptr);
+        let r2 = jit_helper_get_prandom_u32(0, 0, 0, 0, 0, env_ptr);
+        assert_ne!(r1, r2);
     }
 }
