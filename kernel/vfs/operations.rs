@@ -1031,6 +1031,234 @@ impl Vfs {
         Ok(ret)
     }
 
+    /// True if `mount(2)` with `(flags, fstype)` is permitted for a caller with
+    /// `CAP_SYS_ADMIN` inside a non-root `UserNamespace` operating on a non-root
+    /// `MountNamespace` (Linux `FS_USERNS_MOUNT` + bind/move/propagation semantics).
+    fn mount_allowed_in_unpriv_userns(flags: u64, fstype: Option<&str>) -> bool {
+        const MS_REMOUNT: u64 = 32;
+        const MS_BIND: u64 = 4096;
+        const MS_MOVE: u64 = 8192;
+        const MS_UNBINDABLE: u64 = 1 << 17;
+        const MS_PRIVATE: u64 = 1 << 18;
+        const MS_SLAVE: u64 = 1 << 19;
+        const MS_SHARED: u64 = 1 << 20;
+        const MS_PROPAGATION_MASK: u64 = MS_UNBINDABLE | MS_PRIVATE | MS_SLAVE | MS_SHARED;
+
+        if (flags & (MS_BIND | MS_MOVE | MS_PROPAGATION_MASK)) != 0 {
+            return true;
+        }
+        if (flags & MS_REMOUNT) != 0 {
+            return false;
+        }
+        matches!(
+            fstype,
+            Some("tmpfs" | "ramfs" | "proc" | "sysfs" | "devpts" | "mqueue" | "cgroup2" | "overlay")
+        )
+    }
+
+    /// Propagate a newly attached mount from a `MOUNT_PROP_SHARED` parent mount
+    /// to every peer (`SHARED`) and slave (`SLAVE`) mount in the same peer group
+    /// across all active mount namespaces.
+    ///
+    /// Caller MUST hold `topology::write()` and MUST NOT hold any `table.view` lock.
+    fn propagate_mount_to_peers(
+        &self,
+        origin_ns_id: u64,
+        origin_parent: &Arc<Mount>,
+        covered_inode: &Arc<dyn Inode>,
+        created: &Arc<Mount>,
+        retirement: &Arc<Retirement<Mount>>,
+    ) {
+        if origin_parent.propagation() != crate::path::MOUNT_PROP_SHARED {
+            return;
+        }
+        let parent_pg = origin_parent.peer_group();
+        if parent_pg == 0 {
+            return;
+        }
+
+        let mut tables: mm::AdmittedVec<Arc<NamespaceMountTable>> =
+            mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        {
+            let registry = self.mount_tables.read();
+            if tables.try_reserve(registry.len()).is_err() {
+                return;
+            }
+            for tbl in registry.values() {
+                if tables.try_push(Arc::clone(tbl)).is_err() {
+                    return;
+                }
+            }
+        }
+
+        let mut child_pg = created.peer_group();
+        for other_table in tables.iter() {
+            let mut other_view = other_table.view.write();
+            let mut matching_peers: mm::AdmittedVec<Arc<Mount>> =
+                mm::AdmittedVec::new(mm::HeapClass::Vfs);
+            for m in other_view.mounts.values() {
+                if m.peer_group() == parent_pg
+                    && matches!(
+                        m.propagation(),
+                        crate::path::MOUNT_PROP_SHARED | crate::path::MOUNT_PROP_SLAVE
+                    )
+                    && !(other_view.ns_id == origin_ns_id && m.id == origin_parent.id)
+                    && m.fs.fs_id() == origin_parent.fs.fs_id()
+                {
+                    if matching_peers.try_push(Arc::clone(m)).is_err() {
+                        break;
+                    }
+                }
+            }
+            for peer_mount in matching_peers.iter() {
+                let already_covered = other_view.mounts.values().any(|c| {
+                    c.parent_id == peer_mount.id
+                        && c.covered_fs_id == covered_inode.fs_id()
+                        && c.covered_ino == covered_inode.ino()
+                        && c.covered.is_some()
+                });
+                if already_covered {
+                    continue;
+                }
+                if child_pg == 0 {
+                    created.set_propagation(crate::path::MOUNT_PROP_SHARED);
+                    child_pg = created.peer_group();
+                }
+                let child_prop = if peer_mount.propagation() == crate::path::MOUNT_PROP_SHARED {
+                    crate::path::MOUNT_PROP_SHARED
+                } else {
+                    crate::path::MOUNT_PROP_SLAVE
+                };
+                let peer_covered = ResolvedPath {
+                    mount: Arc::clone(peer_mount),
+                    inode: Arc::clone(covered_inode),
+                    epoch: other_view.epoch,
+                };
+                if let Ok(prop_mount) = self.insert_mount_with_root_and_fs_state(
+                    other_table,
+                    &mut other_view,
+                    Some(&peer_covered),
+                    created.fs.clone(),
+                    Some(created.root_inode()),
+                    created.flags(),
+                    child_prop,
+                    Some(Arc::clone(&created.state.fs_state)),
+                    created.state.source.clone(),
+                    retirement,
+                ) {
+                    if child_pg != 0 {
+                        prop_mount
+                            .state
+                            .peer_group
+                            .store(child_pg, core::sync::atomic::Ordering::Release);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Propagate an unmount performed under a `MOUNT_PROP_SHARED` parent mount
+    /// to every matching child mount attached under `SHARED`/`SLAVE` peers in
+    /// the same peer group across all active mount namespaces.
+    ///
+    /// Caller MUST hold `topology::write()` and MUST NOT hold any `table.view` lock.
+    #[allow(clippy::too_many_arguments)]
+    fn propagate_umount_to_peers(
+        &self,
+        parent_pg: u64,
+        covered_fs_id: u64,
+        covered_ino: u64,
+        target_fs_id: u64,
+        target_root_ino: u64,
+        detach: bool,
+        detached: &mut mm::AdmittedVec<Arc<Mount>>,
+    ) {
+        if parent_pg == 0 {
+            return;
+        }
+        let mut tables: mm::AdmittedVec<Arc<NamespaceMountTable>> =
+            mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        {
+            let registry = self.mount_tables.read();
+            if tables.try_reserve(registry.len()).is_err() {
+                return;
+            }
+            for tbl in registry.values() {
+                if tables.try_push(Arc::clone(tbl)).is_err() {
+                    return;
+                }
+            }
+        }
+
+        for other_table in tables.iter() {
+            let mut other_view = other_table.view.write();
+            let mut victim_ids: mm::AdmittedVec<u64> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+            for m in other_view.mounts.values() {
+                if Some(m.id) == other_view.root {
+                    continue;
+                }
+                if m.covered_fs_id != covered_fs_id
+                    || m.covered_ino != covered_ino
+                    || m.fs.fs_id() != target_fs_id
+                    || m.root_inode().ino() != target_root_ino
+                {
+                    continue;
+                }
+                let parent_matches = m.parent.as_ref().is_some_and(|p| {
+                    p.peer_group() == parent_pg
+                        && matches!(
+                            p.propagation(),
+                            crate::path::MOUNT_PROP_SHARED | crate::path::MOUNT_PROP_SLAVE
+                        )
+                });
+                if !parent_matches {
+                    continue;
+                }
+                if !detach {
+                    let has_children = other_view
+                        .mounts
+                        .values()
+                        .any(|c| c.parent_id == m.id && c.id != m.id);
+                    if has_children
+                        || Arc::strong_count(m) > 1
+                        || Arc::strong_count(&m.state) > 1
+                    {
+                        continue;
+                    }
+                }
+                if victim_ids.try_push(m.id).is_err() {
+                    break;
+                }
+            }
+            if victim_ids.is_empty() {
+                continue;
+            }
+            for &vid in victim_ids.iter() {
+                let ids = if detach {
+                    match Self::collect_mount_subtree_ids(&other_view.mounts, vid) {
+                        Ok(sub) => sub,
+                        Err(_) => continue,
+                    }
+                } else {
+                    let mut one: mm::AdmittedVec<u64> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+                    if one.try_push(vid).is_err() {
+                        continue;
+                    }
+                    one
+                };
+                for &mid in ids.iter() {
+                    if let Some(m) = other_view.mounts.remove(&mid) {
+                        if detach && mid == vid {
+                            m.mark_detached();
+                        }
+                        let _ = detached.try_push(m);
+                    }
+                }
+            }
+            other_view.recompute_covered_bloom();
+        }
+    }
+
     pub fn mount(&self, name: &str, fs: Arc<dyn FileSystem>) -> Result<(), FsError> {
         let context = OperationContext::current()?;
         if context.uid != 0 {
@@ -1259,9 +1487,13 @@ impl Vfs {
             Some(ctx) => ctx,
             None => OperationContext::current().map_err(crate::manager::fs_error_to_syscall)?,
         };
-        if !(context.user_namespace().is_root()
-            && (context.uid == 0 || context.has_cap_sys_admin || has_cap_admin))
-        {
+        let is_root_userns_priv = context.user_namespace().is_root()
+            && (context.uid == 0 || context.has_cap_sys_admin || has_cap_admin);
+        let is_unpriv_userns_allowed = !context.user_namespace().is_root()
+            && !context.is_root_mount_ns()
+            && (context.has_cap_sys_admin || has_cap_admin)
+            && Self::mount_allowed_in_unpriv_userns(flags, fstype);
+        if !is_root_userns_priv && !is_unpriv_userns_allowed {
             return Err(SyscallError::EPERM);
         }
 
@@ -1455,6 +1687,13 @@ impl Vfs {
             let bind_flags = current_src.mount.flags();
             let src_is_mount_root =
                 current_src.inode.ino() == current_src.mount.root_inode().ino();
+            let src_prop = current_src.mount.propagation();
+            let src_pg = current_src.mount.peer_group();
+            let bind_prop = if src_prop == crate::path::MOUNT_PROP_SHARED && src_pg != 0 {
+                crate::path::MOUNT_PROP_SHARED
+            } else {
+                crate::path::MOUNT_PROP_PRIVATE
+            };
             let root_bind = self
                 .insert_mount_with_root_and_fs_state(
                     &table,
@@ -1463,12 +1702,22 @@ impl Vfs {
                     current_src.mount.fs.clone(),
                     Some(current_src.inode.clone()),
                     bind_flags,
-                    crate::path::MOUNT_PROP_PRIVATE,
+                    bind_prop,
                     Some(Arc::clone(&current_src.mount.state.fs_state)),
                     current_src.mount.state.source.clone(),
                     &retirement,
                 )
                 .map_err(crate::manager::fs_error_to_syscall)?;
+            if bind_prop == crate::path::MOUNT_PROP_SHARED && src_pg != 0 {
+                root_bind
+                    .state
+                    .peer_group
+                    .store(src_pg, core::sync::atomic::Ordering::Release);
+            }
+            let bind_parent = current_dst.mount.clone();
+            let bind_cov_inode = current_dst.inode.clone();
+            let bind_origin_ns_id = view.ns_id;
+            let root_bind_for_prop = root_bind.clone();
 
             // Recursive `MS_BIND | MS_REC`: clone non-unbindable descendant mounts
             // under the source mount root onto the newly bound subtree.
@@ -1552,6 +1801,14 @@ impl Vfs {
                     return Err(crate::manager::fs_error_to_syscall(err));
                 }
             }
+            drop(view);
+            self.propagate_mount_to_peers(
+                bind_origin_ns_id,
+                &bind_parent,
+                &bind_cov_inode,
+                &root_bind_for_prop,
+                &retirement,
+            );
             return Ok(());
         }
 
@@ -2392,19 +2649,32 @@ impl Vfs {
                     }
                     cur
                 };
-                return self
-                    .insert_mount_with_optional_fs_state(
+                let ovl_origin_ns_id = view.ns_id;
+                let ovl_parent = current.mount.clone();
+                let ovl_cov_inode = current.inode.clone();
+                let created_ovl = self
+                    .insert_mount_with_root_and_fs_state(
                         &table,
                         &mut view,
                         Some(&current),
                         overlay_fs,
+                        None,
                         mount_flags,
                         crate::path::MOUNT_PROP_PRIVATE,
                         shared_fs_state,
                         mount_source,
                         &retirement,
                     )
-                    .map_err(crate::manager::fs_error_to_syscall);
+                    .map_err(crate::manager::fs_error_to_syscall)?;
+                drop(view);
+                self.propagate_mount_to_peers(
+                    ovl_origin_ns_id,
+                    &ovl_parent,
+                    &ovl_cov_inode,
+                    &created_ovl,
+                    &retirement,
+                );
+                return Ok(());
             }
             "ext2" | "ext4" => {
                 if let Some(opts) = non_empty_data {
@@ -2608,18 +2878,32 @@ impl Vfs {
             }
             cur
         };
-        self.insert_mount_with_optional_fs_state(
-            &table,
-            &mut view,
-            Some(&current),
-            fs,
-            mount_flags,
-            crate::path::MOUNT_PROP_PRIVATE,
-            shared_fs_state,
-            mount_source,
+        let origin_ns_id = view.ns_id;
+        let origin_parent = current.mount.clone();
+        let cov_inode = current.inode.clone();
+        let created_mount = self
+            .insert_mount_with_root_and_fs_state(
+                &table,
+                &mut view,
+                Some(&current),
+                fs,
+                None,
+                mount_flags,
+                crate::path::MOUNT_PROP_PRIVATE,
+                shared_fs_state,
+                mount_source,
+                &retirement,
+            )
+            .map_err(crate::manager::fs_error_to_syscall)?;
+        drop(view);
+        self.propagate_mount_to_peers(
+            origin_ns_id,
+            &origin_parent,
+            &cov_inode,
+            &created_mount,
             &retirement,
-        )
-        .map_err(crate::manager::fs_error_to_syscall)
+        );
+        Ok(())
     }
 
     /// Linux `umount2(2)` implementation supporting `MNT_FORCE`, `MNT_DETACH`,
@@ -2666,9 +2950,12 @@ impl Vfs {
             Some(ctx) => ctx,
             None => OperationContext::current().map_err(crate::manager::fs_error_to_syscall)?,
         };
-        if !(context.user_namespace().is_root()
-            && (context.uid == 0 || context.has_cap_sys_admin || has_cap_admin))
-        {
+        let is_root_userns_priv = context.user_namespace().is_root()
+            && (context.uid == 0 || context.has_cap_sys_admin || has_cap_admin);
+        let is_unpriv_userns_priv = !context.user_namespace().is_root()
+            && !context.is_root_mount_ns()
+            && (context.has_cap_sys_admin || has_cap_admin);
+        if !is_root_userns_priv && !is_unpriv_userns_priv {
             return Err(SyscallError::EPERM);
         }
 
@@ -2828,6 +3115,20 @@ impl Vfs {
             detached
                 .try_reserve(to_remove.len())
                 .map_err(|_| SyscallError::ENOMEM)?;
+            let umount_prop_info = view.mounts.get(&target_mount_id).and_then(|tm| {
+                let p = tm.parent.as_ref()?;
+                if p.propagation() == crate::path::MOUNT_PROP_SHARED && p.peer_group() != 0 {
+                    Some((
+                        p.peer_group(),
+                        tm.covered_fs_id,
+                        tm.covered_ino,
+                        tm.fs.fs_id(),
+                        tm.root_inode().ino(),
+                    ))
+                } else {
+                    None
+                }
+            });
             for &mid in to_remove.iter() {
                 if let Some(m) = view.mounts.remove(&mid) {
                     if (flags & MNT_DETACH) != 0 && mid == target_mount_id {
@@ -2840,6 +3141,18 @@ impl Vfs {
                 }
             }
             view.recompute_covered_bloom();
+            drop(view);
+            if let Some((parent_pg, cov_fs, cov_ino, tgt_fs, tgt_root)) = umount_prop_info {
+                self.propagate_umount_to_peers(
+                    parent_pg,
+                    cov_fs,
+                    cov_ino,
+                    tgt_fs,
+                    tgt_root,
+                    (flags & MNT_DETACH) != 0,
+                    &mut detached,
+                );
+            }
             detached
         };
         if (flags & MNT_DETACH) != 0 {
@@ -15680,5 +15993,250 @@ mod tests {
             vfs.umount2_syscall_with_context(target, 0, true, Some(root_ctx()))
                 .expect("umount container mount");
         }
+    }
+
+    #[test]
+    fn test_cross_ns_mount_propagation_and_unpriv_userns_mounts() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let vfs = crate::manager::Vfs::new();
+        let root_ramfs = crate::RamFs::try_new().expect("ramfs");
+        vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/", root_ramfs)
+            .expect("mount /");
+
+        const MS_BIND: u64 = 4096;
+        const MS_SLAVE: u64 = 1 << 19;
+        const MS_SHARED: u64 = 1 << 20;
+
+        for dir in [
+            "/shared_base",
+            "/shared_base/slot_a",
+            "/shared_base/slot_b",
+            "/userns_tmp",
+            "/userns_bind_dst",
+        ] {
+            let _ = vfs
+                .create_trusted(dir, FileMode::directory(0o755))
+                .expect("mkdir");
+        }
+
+        let ctx_in = |ns: &Arc<MountNamespace>,
+                      user_ns: Option<Arc<kernel_core::user_namespace::UserNamespace>>,
+                      has_admin: bool| {
+            let mut ctx = vfs.trusted_context(ns).expect("trusted ctx");
+            ctx.set_user_namespace(user_ns);
+            ctx.has_cap_sys_admin = has_admin;
+            ctx.uid = 0;
+            ctx.gid = 0;
+            ctx.fsuid = 0;
+            ctx.fsgid = 0;
+            ctx
+        };
+
+        // 1. Mark / as MS_SHARED in root mount namespace before cloning child namespaces.
+        vfs.mount_syscall_with_context(
+            None,
+            "/",
+            None,
+            MS_SHARED,
+            None,
+            true,
+            Some(ctx_in(&ROOT_MNT_NAMESPACE, None, true)),
+        )
+        .expect("mark root MS_SHARED");
+
+        // 2. Clone two child mount namespaces:
+        //    - peer_ns keeps / as MS_SHARED (same peer group)
+        //    - slave_ns switches / to MS_SLAVE (receives from root, never propagates back)
+        let peer_ns =
+            kernel_core::clone_mount_namespace(ROOT_MNT_NAMESPACE.clone()).expect("clone peer_ns");
+        vfs.materialize_namespace(&peer_ns)
+            .expect("materialize peer_ns");
+        let slave_ns =
+            kernel_core::clone_mount_namespace(ROOT_MNT_NAMESPACE.clone()).expect("clone slave_ns");
+        vfs.materialize_namespace(&slave_ns)
+            .expect("materialize slave_ns");
+
+        vfs.mount_syscall_with_context(
+            None,
+            "/",
+            None,
+            MS_SLAVE,
+            None,
+            true,
+            Some(ctx_in(&slave_ns, None, true)),
+        )
+        .expect("switch slave_ns / to MS_SLAVE");
+
+        // 3. Mount a tmpfs on /shared_base/slot_a in ROOT_MNT_NAMESPACE -> must propagate to BOTH peer_ns and slave_ns!
+        vfs.mount_syscall_with_context(
+            Some("tmpfs"),
+            "/shared_base/slot_a",
+            Some("tmpfs"),
+            0,
+            Some("size=4m"),
+            true,
+            Some(ctx_in(&ROOT_MNT_NAMESPACE, None, true)),
+        )
+        .expect("mount tmpfs in root shared");
+
+        let peer_a = vfs
+            .lookup_using(
+                "/shared_base/slot_a",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &ctx_in(&peer_ns, None, true),
+            )
+            .expect("lookup slot_a in peer_ns");
+        assert_eq!(peer_a.mount.fs.fs_type(), "tmpfs");
+        let slave_a = vfs
+            .lookup_using(
+                "/shared_base/slot_a",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &ctx_in(&slave_ns, None, true),
+            )
+            .expect("lookup slot_a in slave_ns");
+        assert_eq!(slave_a.mount.fs.fs_type(), "tmpfs");
+        drop((peer_a, slave_a));
+
+        // 4. Mount a tmpfs on /shared_base/slot_b inside slave_ns -> must NOT propagate back to root or peer_ns!
+        vfs.mount_syscall_with_context(
+            Some("tmpfs"),
+            "/shared_base/slot_b",
+            Some("tmpfs"),
+            0,
+            Some("size=4m"),
+            true,
+            Some(ctx_in(&slave_ns, None, true)),
+        )
+        .expect("mount tmpfs in slave_ns");
+        let root_b = vfs
+            .lookup_using(
+                "/shared_base/slot_b",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &ctx_in(&ROOT_MNT_NAMESPACE, None, true),
+            )
+            .expect("lookup slot_b in root");
+        assert_eq!(
+            root_b.mount.fs.fs_type(),
+            "ramfs",
+            "slave mount must NOT propagate back to master"
+        );
+        drop(root_b);
+
+        // 5. Unmount /shared_base/slot_a from ROOT_MNT_NAMESPACE -> must propagate umount to peer_ns and slave_ns!
+        vfs.umount2_syscall_with_context(
+            "/shared_base/slot_a",
+            0,
+            true,
+            Some(ctx_in(&ROOT_MNT_NAMESPACE, None, true)),
+        )
+        .expect("umount slot_a from root");
+        let peer_a_after = vfs
+            .lookup_using(
+                "/shared_base/slot_a",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &ctx_in(&peer_ns, None, true),
+            )
+            .expect("lookup slot_a in peer_ns after umount");
+        assert_eq!(peer_a_after.mount.fs.fs_type(), "ramfs");
+        let slave_a_after = vfs
+            .lookup_using(
+                "/shared_base/slot_a",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &ctx_in(&slave_ns, None, true),
+            )
+            .expect("lookup slot_a in slave_ns after umount");
+        assert_eq!(slave_a_after.mount.fs.fs_type(), "ramfs");
+        drop((peer_a_after, slave_a_after));
+
+        // 6. Unprivileged UserNamespace mount policy:
+        //    - Denied on ROOT_MNT_NAMESPACE
+        //    - Denied for host-only filesystems ("bpf", "ext2") even in child mount ns
+        //    - Allowed for safe container mounts ("tmpfs", "MS_BIND") & umount2 in child mount ns with CAP_SYS_ADMIN
+        let child_user_ns = kernel_core::user_namespace::UserNamespace::new_child(
+            kernel_core::user_namespace::root_user_namespace(),
+        )
+        .expect("child user_ns");
+
+        assert_eq!(
+            vfs.mount_syscall_with_context(
+                Some("tmpfs"),
+                "/userns_tmp",
+                Some("tmpfs"),
+                0,
+                None,
+                true,
+                Some(ctx_in(
+                    &ROOT_MNT_NAMESPACE,
+                    Some(child_user_ns.clone()),
+                    true
+                )),
+            ),
+            Err(kernel_core::SyscallError::EPERM),
+            "non-root userns must be denied on root mount namespace"
+        );
+        assert_eq!(
+            vfs.mount_syscall_with_context(
+                Some("bpf"),
+                "/userns_tmp",
+                Some("bpf"),
+                0,
+                None,
+                true,
+                Some(ctx_in(&slave_ns, Some(child_user_ns.clone()), true)),
+            ),
+            Err(kernel_core::SyscallError::EPERM),
+            "non-root userns must be denied host-only bpf mounts"
+        );
+        vfs.mount_syscall_with_context(
+            Some("tmpfs"),
+            "/userns_tmp",
+            Some("tmpfs"),
+            0,
+            Some("size=2m"),
+            true,
+            Some(ctx_in(&slave_ns, Some(child_user_ns.clone()), true)),
+        )
+        .expect("non-root userns with CAP_SYS_ADMIN can mount tmpfs in child mount ns");
+        vfs.mount_syscall_with_context(
+            Some("/userns_tmp"),
+            "/userns_bind_dst",
+            None,
+            MS_BIND,
+            None,
+            true,
+            Some(ctx_in(&slave_ns, Some(child_user_ns.clone()), true)),
+        )
+        .expect("non-root userns with CAP_SYS_ADMIN can bind-mount in child mount ns");
+        vfs.umount2_syscall_with_context(
+            "/userns_bind_dst",
+            0,
+            true,
+            Some(ctx_in(&slave_ns, Some(child_user_ns.clone()), true)),
+        )
+        .expect("non-root userns can umount bind mount");
+        vfs.umount2_syscall_with_context(
+            "/userns_tmp",
+            0,
+            true,
+            Some(ctx_in(&slave_ns, Some(child_user_ns), true)),
+        )
+        .expect("non-root userns can umount tmpfs");
+
+        // Clean up remaining test mounts & tables.
+        vfs.umount2_syscall_with_context(
+            "/shared_base/slot_b",
+            0,
+            true,
+            Some(ctx_in(&slave_ns, None, true)),
+        )
+        .expect("umount slot_b");
+        vfs.remove_namespace_id(peer_ns.id());
+        vfs.remove_namespace_id(slave_ns.id());
     }
 }
