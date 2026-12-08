@@ -357,6 +357,14 @@ pub(super) const IP_MULTICAST_TTL: i32 = 33;
 pub(super) const IP_MULTICAST_LOOP: i32 = 34;
 pub(super) const IP_ADD_MEMBERSHIP: i32 = 35;
 pub(super) const IP_DROP_MEMBERSHIP: i32 = 36;
+/// Netfilter / iptables legacy `SOL_IP` socket options (Linux x86_64 ABI)
+pub(super) const IPT_SO_SET_REPLACE: i32 = 64;
+pub(super) const IPT_SO_SET_ADD_COUNTERS: i32 = 65;
+pub(super) const IPT_SO_GET_INFO: i32 = 64;
+pub(super) const IPT_SO_GET_ENTRIES: i32 = 65;
+pub(super) const IPT_SO_GET_REVISION_MATCH: i32 = 66;
+pub(super) const IPT_SO_GET_REVISION_TARGET: i32 = 67;
+pub(super) const SO_ORIGINAL_DST: i32 = 80;
 
 /// IPPROTO_IPV6 option names (Linux x86_64 ABI, N4.5)
 pub(super) const IPV6_UNICAST_HOPS: i32 = 16;

@@ -6563,6 +6563,47 @@ pub(super) fn sys_setsockopt(
             socket.set_multicast_loop(val != 0);
             Ok(0)
         }
+        (IPPROTO_IP, IPT_SO_SET_REPLACE) => {
+            if !crate::netlink::NetlinkCallerCaps::from_current_process().net_admin {
+                return Err(SyscallError::EPERM);
+            }
+            let total_len = optlen as usize;
+            if total_len < crate::netlink::IPT_REPLACE_HDR_LEN
+                || total_len
+                    > crate::netlink::IPT_REPLACE_HDR_LEN + crate::netlink::MAX_IPT_BLOB_BYTES
+            {
+                return Err(SyscallError::EINVAL);
+            }
+            validate_user_ptr(optval, total_len)?;
+            let mut hdr = [0u8; crate::netlink::IPT_REPLACE_HDR_LEN];
+            copy_from_user(&mut hdr, optval)?;
+            let entries_len = total_len - crate::netlink::IPT_REPLACE_HDR_LEN;
+            let mut entries = mm::AdmittedVec::new(mm::HeapClass::NetnsConfig);
+            entries
+                .try_reserve_exact(entries_len)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            for _ in 0..entries_len {
+                entries.push_reserved(0).map_err(|_| SyscallError::ENOMEM)?;
+            }
+            if entries_len > 0 {
+                let entries_ptr = (optval as usize)
+                    .checked_add(crate::netlink::IPT_REPLACE_HDR_LEN)
+                    .ok_or(SyscallError::EFAULT)? as *const u8;
+                copy_from_user(entries.as_mut_slice(), entries_ptr)?;
+            }
+            crate::netlink::ipt_set_replace(socket.net_ns_id.0, &hdr, entries.as_slice())?;
+            Ok(0)
+        }
+        (IPPROTO_IP, IPT_SO_SET_ADD_COUNTERS) => {
+            if !crate::netlink::NetlinkCallerCaps::from_current_process().net_admin {
+                return Err(SyscallError::EPERM);
+            }
+            if (optlen as usize) < 36 {
+                return Err(SyscallError::EINVAL);
+            }
+            validate_user_ptr(optval, optlen as usize)?;
+            Ok(0)
+        }
         (IPPROTO_IP, IP_ADD_MEMBERSHIP | IP_DROP_MEMBERSHIP) => {
             // struct ip_mreq (8 bytes) or struct ip_mreqn (12 bytes)
             if optlen < 8 {
@@ -6867,6 +6908,115 @@ pub(super) fn sys_getsockopt(
         (IPPROTO_IP, IP_MULTICAST_IF) => write_bytes(&socket.multicast_if().0),
         (IPPROTO_IP, IP_MULTICAST_TTL) => write_i32(socket.multicast_ttl() as i32),
         (IPPROTO_IP, IP_MULTICAST_LOOP) => write_i32(i32::from(socket.multicast_loop())),
+        (IPPROTO_IP, SO_ORIGINAL_DST) => {
+            if socket.domain != net::SocketDomain::Inet4 {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            if (provided_len as usize) < core::mem::size_of::<SockAddrIn>() {
+                return Err(SyscallError::EINVAL);
+            }
+            let (local_ip, local_port) = match (socket.local_ip(), socket.local_port()) {
+                (Some(ip), Some(port)) if port != 0 => (ip, port),
+                _ => return Err(SyscallError::ENOENT),
+            };
+            let (remote_ip, remote_port) = match (socket.remote_ip(), socket.remote_port()) {
+                (Some(ip), Some(port)) if port != 0 => (ip, port),
+                _ => return Err(SyscallError::ENOENT),
+            };
+            let proto = match socket.proto {
+                net::SocketProtocol::Tcp => net::Ipv4Proto::Tcp as u8,
+                net::SocketProtocol::Udp => net::Ipv4Proto::Udp as u8,
+                _ => return Err(SyscallError::ENOENT),
+            };
+            let (orig_ip, orig_port) = net::nat::lookup_original_dst(
+                socket.net_ns_id.0,
+                proto,
+                net::Ipv4Addr(remote_ip),
+                remote_port,
+                net::Ipv4Addr(local_ip),
+                local_port,
+            )
+            .ok_or(SyscallError::ENOENT)?;
+            let out = SockAddrIn::from_addr(orig_ip.0, orig_port);
+            let raw = unsafe {
+                core::slice::from_raw_parts(
+                    (&out as *const SockAddrIn) as *const u8,
+                    core::mem::size_of::<SockAddrIn>(),
+                )
+            };
+            write_bytes(raw)
+        }
+        (IPPROTO_IP, IPT_SO_GET_INFO) => {
+            if !crate::netlink::NetlinkCallerCaps::from_current_process().net_admin {
+                return Err(SyscallError::EPERM);
+            }
+            if (provided_len as usize) < crate::netlink::IPT_GETINFO_LEN {
+                return Err(SyscallError::EINVAL);
+            }
+            validate_user_ptr_mut(optval, crate::netlink::IPT_GETINFO_LEN)?;
+            let mut info = [0u8; crate::netlink::IPT_GETINFO_LEN];
+            copy_from_user(&mut info, optval as *const u8)?;
+            crate::netlink::ipt_get_info(socket.net_ns_id.0, &mut info)?;
+            write_bytes(&info)
+        }
+        (IPPROTO_IP, IPT_SO_GET_ENTRIES) => {
+            if !crate::netlink::NetlinkCallerCaps::from_current_process().net_admin {
+                return Err(SyscallError::EPERM);
+            }
+            if (provided_len as usize) < crate::netlink::IPT_GET_ENTRIES_HDR_LEN {
+                return Err(SyscallError::EINVAL);
+            }
+            validate_user_ptr_mut(optval, provided_len as usize)?;
+            let mut hdr = [0u8; crate::netlink::IPT_GET_ENTRIES_HDR_LEN];
+            copy_from_user(&mut hdr, optval as *const u8)?;
+            let mut name_buf = [0u8; 32];
+            name_buf.copy_from_slice(&hdr[..32]);
+            let req_size = u32::from_ne_bytes([hdr[32], hdr[33], hdr[34], hdr[35]]) as usize;
+            if req_size > crate::netlink::MAX_IPT_BLOB_BYTES
+                || (provided_len as usize) < crate::netlink::IPT_GET_ENTRIES_HDR_LEN + req_size
+            {
+                return Err(SyscallError::EINVAL);
+            }
+            let mut entries = mm::AdmittedVec::new(mm::HeapClass::NetnsConfig);
+            entries
+                .try_reserve_exact(req_size)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            for _ in 0..req_size {
+                entries.push_reserved(0).map_err(|_| SyscallError::ENOMEM)?;
+            }
+            let written = crate::netlink::ipt_get_entries(
+                socket.net_ns_id.0,
+                &name_buf,
+                req_size,
+                entries.as_mut_slice(),
+            )?;
+            if written > 0 {
+                let dst_ptr = (optval as usize)
+                    .checked_add(crate::netlink::IPT_GET_ENTRIES_HDR_LEN)
+                    .ok_or(SyscallError::EFAULT)? as *mut u8;
+                copy_to_user(dst_ptr, &entries.as_slice()[..written])?;
+            }
+            let out_total = ((crate::netlink::IPT_GET_ENTRIES_HDR_LEN + written) as u32).to_ne_bytes();
+            copy_to_user(optlen as *mut u8, &out_total)?;
+            Ok(0)
+        }
+        (IPPROTO_IP, IPT_SO_GET_REVISION_MATCH | IPT_SO_GET_REVISION_TARGET) => {
+            if !crate::netlink::NetlinkCallerCaps::from_current_process().net_admin {
+                return Err(SyscallError::EPERM);
+            }
+            if (provided_len as usize) < 30 {
+                return Err(SyscallError::EINVAL);
+            }
+            validate_user_ptr(optval as *const u8, 30)?;
+            let mut rev_buf = [0u8; 30];
+            copy_from_user(&mut rev_buf, optval as *const u8)?;
+            crate::netlink::ipt_check_revision(
+                optname == IPT_SO_GET_REVISION_TARGET,
+                &rev_buf[..29],
+                rev_buf[29],
+            )?;
+            Ok(0)
+        }
         (IPPROTO_IPV6, IPV6_V6ONLY) => {
             if socket.domain != net::SocketDomain::Inet6 {
                 return Err(SyscallError::ENOPROTOOPT);

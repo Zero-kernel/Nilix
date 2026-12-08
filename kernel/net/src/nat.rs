@@ -839,6 +839,46 @@ pub fn has_reverse_dnat_binding(ns_id: u64, pkt: &[u8]) -> bool {
         .is_some_and(|b| b.kind == NatKind::Dnat)
 }
 
+/// Look up the pre-DNAT original destination `(orig_dst_ip, orig_dst_port)` for
+/// a connected socket tuple `(client_ip, client_port) -> (local_ip, local_port)`
+/// in network namespace `ns_id` (`SOL_IP` / `SO_ORIGINAL_DST`).
+pub fn lookup_original_dst(
+    ns_id: u64,
+    proto: u8,
+    client_ip: Ipv4Addr,
+    client_port: u16,
+    local_ip: Ipv4Addr,
+    local_port: u16,
+) -> Option<(Ipv4Addr, u16)> {
+    if !NAT_ANY_ACTIVE.load(Ordering::Acquire) {
+        return None;
+    }
+    let reply_key = NatTuple {
+        ns_id,
+        proto,
+        src_ip: local_ip.0,
+        dst_ip: client_ip.0,
+        src_port: local_port,
+        dst_port: client_port,
+    };
+    let state = NAT_STATE.read();
+    let binding = state.by_reply.get(&reply_key)?;
+    if binding.kind != NatKind::Dnat {
+        return None;
+    }
+    Some((Ipv4Addr(binding.orig.dst_ip), binding.orig.dst_port))
+}
+
+/// Return the number of configured NAT rules in `ns_id`.
+pub fn nat_rule_count(ns_id: u64) -> usize {
+    let state = NAT_STATE.read();
+    state
+        .ns_configs
+        .get(&ns_id)
+        .map(|cfg| cfg.rules.len())
+        .unwrap_or(0)
+}
+
 /// PREROUTING NAT hook (runs on validated ingress IPv4 packets before routing decision).
 ///
 /// 1. If the packet is a reply to an existing SNAT/Masquerade binding, rewrites
@@ -1570,6 +1610,11 @@ mod tests {
         assert!(!has_reverse_dnat_binding(ns_id, &resp));
         assert!(commit_nat_binding(pending));
         assert!(has_reverse_dnat_binding(ns_id, &resp));
+        assert_eq!(
+            lookup_original_dst(ns_id, Ipv4Proto::Udp as u8, ext_client, 44444, internal_srv, 80),
+            Some((pub_ip, 8080))
+        );
+        assert_eq!(nat_rule_count(ns_id), 1);
 
         let (ip_hdr, _, l4) = parse_ipv4(&req).expect("valid dnat IPv4");
         assert_eq!(ip_hdr.dst, internal_srv);
