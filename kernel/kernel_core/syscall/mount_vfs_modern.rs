@@ -1216,10 +1216,11 @@ pub(super) fn sys_process_madvise(
         }
     }
 
-    if matches!(behavior, MADV_POPULATE_READ | MADV_POPULATE_WRITE) {
-        return Err(SyscallError::EOPNOTSUPP);
-    }
-    if behavior == MADV_DONTNEED && caller_pid != target_tgid {
+    if matches!(
+        behavior,
+        MADV_DONTNEED | MADV_POPULATE_READ | MADV_POPULATE_WRITE
+    ) && caller_pid != target_tgid
+    {
         return Err(SyscallError::EOPNOTSUPP);
     }
 
@@ -1252,9 +1253,12 @@ pub(super) fn sys_process_madvise(
                 .checked_add(len_aligned)
                 .filter(|&e| e <= USER_SPACE_TOP)
                 .ok_or(SyscallError::ENOMEM)?;
-            if behavior == MADV_DONTNEED {
+            if matches!(
+                behavior,
+                MADV_DONTNEED | MADV_POPULATE_READ | MADV_POPULATE_WRITE
+            ) {
                 // Same-process target: delegate directly to `sys_madvise`.
-                sys_madvise(base, len, MADV_DONTNEED)?;
+                sys_madvise(base, len, behavior)?;
                 return Ok(());
             }
             // Verify full VMA coverage in target_mm before counting advisory bytes.

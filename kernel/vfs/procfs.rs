@@ -9315,7 +9315,12 @@ fn generate_fdinfo(identity: &ProcIdentity, fd: u32) -> Result<AdmittedString, F
 }
 
 /// Format Linux `VmFlags:` tokens corresponding to a 4-byte `rwxp`/`rwxs` string.
-fn write_vm_flags(out: &mut AdmittedString, perms: &[u8; 4]) -> Result<(), FsError> {
+fn write_vm_flags(
+    out: &mut AdmittedString,
+    perms: &[u8; 4],
+    madv_flags: u8,
+    is_mlocked: bool,
+) -> Result<(), FsError> {
     out.try_push_str("VmFlags:").map_err(|_| FsError::NoMem)?;
     if perms[0] == b'r' {
         out.try_push_str(" rd").map_err(|_| FsError::NoMem)?;
@@ -9331,6 +9336,18 @@ fn write_vm_flags(out: &mut AdmittedString, perms: &[u8; 4]) -> Result<(), FsErr
             .map_err(|_| FsError::NoMem)?;
     } else {
         out.try_push_str(" mr mw me").map_err(|_| FsError::NoMem)?;
+    }
+    if is_mlocked {
+        out.try_push_str(" lo").map_err(|_| FsError::NoMem)?;
+    }
+    if (madv_flags & kernel_core::VMA_MADV_DONTFORK) != 0 {
+        out.try_push_str(" dc").map_err(|_| FsError::NoMem)?;
+    }
+    if (madv_flags & kernel_core::VMA_MADV_DONTDUMP) != 0 {
+        out.try_push_str(" dd").map_err(|_| FsError::NoMem)?;
+    }
+    if (madv_flags & kernel_core::VMA_MADV_WIPEONFORK) != 0 {
+        out.try_push_str(" wf").map_err(|_| FsError::NoMem)?;
     }
     out.try_push_str("\n").map_err(|_| FsError::NoMem)?;
     Ok(())
@@ -9351,8 +9368,9 @@ fn generate_smaps(identity: &ProcIdentity) -> Result<AdmittedString, FsError> {
                 .file_regions
                 .get(&start)
                 .map(|r| (r.file_offset, r.backing.dev_ino()));
+            let madv_flags = mm.query_madv_flags(start);
             regions
-                .push_reserved((start, entry.raw(), file_meta))
+                .push_reserved((start, entry.raw(), file_meta, madv_flags))
                 .map_err(|_| FsError::NoMem)?;
         }
         let stack = proc.user_stack.map(|s| s.as_u64());
@@ -9369,6 +9387,8 @@ fn generate_smaps(identity: &ProcIdentity) -> Result<AdmittedString, FsError> {
                             end: u64,
                             perms: [u8; 4],
                             is_prot_none: bool,
+                            madv_flags: u8,
+                            is_mlocked: bool,
                             file_meta: Option<(u64, (u64, u64))>,
                             label: Option<&str>|
      -> Result<(), FsError> {
@@ -9434,11 +9454,11 @@ fn generate_smaps(identity: &ProcIdentity) -> Result<AdmittedString, FsError> {
             anon_kb,
         )
         .map_err(|_| FsError::NoMem)?;
-        write_vm_flags(out, &perms)?;
+        write_vm_flags(out, &perms, madv_flags, is_mlocked)?;
         Ok(())
     };
 
-    for &(start, raw, file_meta) in &regions {
+    for &(start, raw, file_meta, madv_flags) in &regions {
         if entries >= MAX_MAPS_ENTRIES || result.len() > MAX_SMAPS_OUTPUT {
             truncated = true;
             break;
@@ -9447,6 +9467,7 @@ fn generate_smaps(identity: &ProcIdentity) -> Result<AdmittedString, FsError> {
         let flags = raw & 0xfff;
         let perms = kernel_core::mmap_flags_to_perms(flags);
         let is_prot_none = (flags & (1 << 2)) != 0;
+        let is_mlocked = (flags & (1 << 10)) != 0;
         let before = result.len();
         emit_smaps_entry(
             &mut result,
@@ -9454,6 +9475,8 @@ fn generate_smaps(identity: &ProcIdentity) -> Result<AdmittedString, FsError> {
             end as u64,
             perms,
             is_prot_none,
+            madv_flags,
+            is_mlocked,
             file_meta,
             None,
         )?;
@@ -9476,6 +9499,8 @@ fn generate_smaps(identity: &ProcIdentity) -> Result<AdmittedString, FsError> {
                     stack_top,
                     *b"rw-p",
                     false,
+                    0,
+                    false,
                     None,
                     Some("[stack]"),
                 )?;
@@ -9495,6 +9520,8 @@ fn generate_smaps(identity: &ProcIdentity) -> Result<AdmittedString, FsError> {
             0x0040_0000,
             0x0040_1000,
             *b"r-xp",
+            false,
+            0,
             false,
             None,
             Some("[code]"),
