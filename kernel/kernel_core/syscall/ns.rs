@@ -242,24 +242,50 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
         (None, None)
     };
 
+    // Prepare CLONE_NEWUSER first so any accompanying CLONE_NEWNS / CLONE_NEWTIME
+    // records the newly created user namespace as its owner (matching Linux unshare).
+    let prepared_user_ns = if creating_user_ns {
+        Some(
+            crate::user_namespace::clone_user_namespace(current_user_ns.clone()).map_err(|e| {
+                match e {
+                    crate::user_namespace::UserNsError::MaxDepthExceeded
+                    | crate::user_namespace::UserNsError::MaxNamespaces
+                    | crate::user_namespace::UserNsError::NamespaceIdOverflow => {
+                        SyscallError::EAGAIN
+                    }
+                    _ => SyscallError::ENOMEM,
+                }
+            })?,
+        )
+    } else {
+        None
+    };
+
     let (prepared_mount_ns, mut prepared_mount_table_guard, mut prepared_fs, binding_permit) =
         if flags & CLONE_NEWNS != 0 {
-            let new_ns = crate::mount_namespace::clone_namespace(current_mount_ns.clone())
-                .map_err(|e| {
-                    klog!(
-                        Error,
-                        "[sys_unshare] Failed to prepare mount namespace: {:?}",
-                        e
-                    );
-                    match e {
-                        crate::mount_namespace::MountNsError::MaxDepthExceeded
-                        | crate::mount_namespace::MountNsError::MaxCountExceeded
-                        | crate::mount_namespace::MountNsError::NamespaceShuttingDown => {
-                            SyscallError::EAGAIN
-                        }
-                        _ => SyscallError::ENOMEM,
+            let owner_user_ns = prepared_user_ns
+                .as_ref()
+                .unwrap_or(&current_user_ns)
+                .clone();
+            let new_ns = crate::mount_namespace::clone_namespace_with_owner(
+                current_mount_ns.clone(),
+                owner_user_ns,
+            )
+            .map_err(|e| {
+                klog!(
+                    Error,
+                    "[sys_unshare] Failed to prepare mount namespace: {:?}",
+                    e
+                );
+                match e {
+                    crate::mount_namespace::MountNsError::MaxDepthExceeded
+                    | crate::mount_namespace::MountNsError::MaxCountExceeded
+                    | crate::mount_namespace::MountNsError::NamespaceShuttingDown => {
+                        SyscallError::EAGAIN
                     }
-                })?;
+                    _ => SyscallError::ENOMEM,
+                }
+            })?;
 
             materialize_namespace(&current_mount_ns).map_err(|_| SyscallError::ENOMEM)?;
             materialize_namespace(&new_ns).map_err(|_| SyscallError::ENOMEM)?;
@@ -350,23 +376,6 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
                     SyscallError::EAGAIN
                 }
                 crate::cgroup_namespace::CgroupNsError::OutOfMemory => SyscallError::ENOMEM,
-            })?,
-        )
-    } else {
-        None
-    };
-
-    let prepared_user_ns = if creating_user_ns {
-        Some(
-            crate::user_namespace::clone_user_namespace(current_user_ns.clone()).map_err(|e| {
-                match e {
-                    crate::user_namespace::UserNsError::MaxDepthExceeded
-                    | crate::user_namespace::UserNsError::MaxNamespaces
-                    | crate::user_namespace::UserNsError::NamespaceIdOverflow => {
-                        SyscallError::EAGAIN
-                    }
-                    _ => SyscallError::ENOMEM,
-                }
             })?,
         )
     } else {

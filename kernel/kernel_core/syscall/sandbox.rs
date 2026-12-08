@@ -1562,6 +1562,28 @@ mod segment_base_tests {
             apply_capbset_drop_locked(&mut c, 12),
             Err(SyscallError::EPERM)
         );
+
+        // Non-root execve must clear non-ambient permitted/effective caps and keepcaps,
+        // retaining ONLY ambient capabilities (intersected with bounding & inheritable).
+        c.cap_effective = c.cap_permitted;
+        c.cap_inheritable = 1u64 << 12; // CAP_NET_ADMIN
+        assert_eq!(
+            apply_cap_ambient_locked(&mut c, PR_CAP_AMBIENT_RAISE, 12),
+            Ok(true)
+        );
+        super::exec::apply_post_exec_caps_locked(&mut c);
+        assert!(!c.keepcaps);
+        assert_eq!(c.cap_ambient, 1u64 << 12);
+        assert_eq!(c.cap_permitted, 1u64 << 12);
+        assert_eq!(c.cap_effective, 1u64 << 12);
+
+        // With empty ambient set, non-root execve clears all permitted/effective caps.
+        c.cap_ambient = 0;
+        c.cap_permitted = 1u64 << 21; // CAP_SYS_ADMIN
+        c.cap_effective = 1u64 << 21;
+        super::exec::apply_post_exec_caps_locked(&mut c);
+        assert_eq!(c.cap_permitted, 0);
+        assert_eq!(c.cap_effective, 0);
     }
 
     #[test]

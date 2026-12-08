@@ -920,7 +920,13 @@ impl Vfs {
             .map(|parent| self.ensure_namespace_table(&parent))
             .transpose()?;
         let retirement = self.retirement()?;
-        let prepared = NamespaceMountTable::try_new(ns_id.0, parent.as_deref(), &retirement)?;
+        let lock_inherited = ns.crosses_user_ns_from_parent();
+        let prepared = NamespaceMountTable::try_new_with_lock(
+            ns_id.0,
+            parent.as_deref(),
+            lock_inherited,
+            &retirement,
+        )?;
         let mut registry = self.mount_tables.write();
         if let Some(table) = registry.get(&ns_id) {
             if is_root_ns {
@@ -1252,6 +1258,44 @@ impl Vfs {
         Ok(ret)
     }
 
+    /// Check whether `candidate` inode resides strictly inside (or equals) the
+    /// directory `subdir_ino` within the same filesystem `fs` bounded by `mount_root_ino`.
+    /// Returns `Err(FsError::NotSupported)` if the filesystem is userspace-blocking
+    /// (unsafe to query under `topology::write()`) or parent links cannot be resolved.
+    fn is_inode_under_subdir(
+        fs: &Arc<dyn FileSystem>,
+        subdir_ino: u64,
+        mount_root_ino: u64,
+        candidate: &Arc<dyn Inode>,
+    ) -> Result<bool, FsError> {
+        if candidate.ino() == subdir_ino {
+            return Ok(true);
+        }
+        if fs.is_userspace_blocking() || !candidate.is_dir() {
+            return Err(FsError::NotSupported);
+        }
+        let mut cur = candidate.clone();
+        for _ in 0..256 {
+            if cur.ino() == mount_root_ino {
+                return Ok(false);
+            }
+            match fs.directory_parent(&cur) {
+                Ok(Some(dp)) => {
+                    if dp.inode.ino() == subdir_ino {
+                        return Ok(true);
+                    }
+                    if dp.inode.ino() == cur.ino() {
+                        return Ok(false);
+                    }
+                    cur = dp.inode;
+                }
+                Ok(None) => return Ok(false),
+                Err(_) => return Err(FsError::NotSupported),
+            }
+        }
+        Err(FsError::NotSupported)
+    }
+
     /// True if `mount(2)` with `(flags, fstype)` is permitted for a caller with
     /// `CAP_SYS_ADMIN` inside a non-root `UserNamespace` operating on a non-root
     /// `MountNamespace` (Linux `FS_USERNS_MOUNT` + bind/move/propagation semantics).
@@ -1384,6 +1428,9 @@ impl Vfs {
                             .state
                             .peer_group
                             .store(child_pg, core::sync::atomic::Ordering::Release);
+                    }
+                    if created.is_locked() {
+                        prop_mount.mark_locked();
                     }
                 }
             }
@@ -1724,10 +1771,14 @@ impl Vfs {
             Some(ctx) => ctx,
             None => OperationContext::current().map_err(crate::manager::fs_error_to_syscall)?,
         };
+        let caller_owns_mount_ns = context
+            .user_namespace()
+            .is_same_or_ancestor_of(context.mount_namespace().owner_user_ns());
         let is_root_userns_priv = context.user_namespace().is_root()
             && (context.uid == 0 || context.has_cap_sys_admin || has_cap_admin);
         let is_unpriv_userns_allowed = !context.user_namespace().is_root()
             && !context.is_root_mount_ns()
+            && caller_owns_mount_ns
             && (context.has_cap_sys_admin || has_cap_admin)
             && Self::mount_allowed_in_unpriv_userns(flags, fstype);
         if !is_root_userns_priv && !is_unpriv_userns_allowed {
@@ -1939,6 +1990,31 @@ impl Vfs {
             // per-mount flags are updated separately via `MS_REMOUNT | MS_BIND`.
             let bind_flags = current_src.mount.flags();
             let src_is_mount_root = current_src.inode.ino() == current_src.mount.root_inode().ino();
+            // Linux `MNT_LOCKED` protection: a less-privileged user namespace must
+            // not perform a non-recursive `MS_BIND` that would separate a locked
+            // child mount from its parent and expose masked files underneath.
+            if !is_root_userns_priv && !recursive {
+                let src_root_ino = current_src.mount.root_inode().ino();
+                for m in view.mounts.values() {
+                    if m.parent_id == current_src.mount.id && m.is_locked() {
+                        if src_is_mount_root {
+                            return Err(SyscallError::EINVAL);
+                        }
+                        let Some(cov_inode) = m.covered.as_ref() else {
+                            return Err(SyscallError::EINVAL);
+                        };
+                        match Self::is_inode_under_subdir(
+                            &current_src.mount.fs,
+                            current_src.inode.ino(),
+                            src_root_ino,
+                            cov_inode,
+                        ) {
+                            Ok(false) => {}
+                            Ok(true) | Err(_) => return Err(SyscallError::EINVAL),
+                        }
+                    }
+                }
+            }
             let src_prop = current_src.mount.propagation();
             let src_pg = current_src.mount.peer_group();
             let bind_prop = if src_prop == crate::path::MOUNT_PROP_SHARED && src_pg != 0 {
@@ -1972,8 +2048,10 @@ impl Vfs {
             let root_bind_for_prop = root_bind.clone();
 
             // Recursive `MS_BIND | MS_REC`: clone non-unbindable descendant mounts
-            // under the source mount root onto the newly bound subtree.
-            if recursive && src_is_mount_root {
+            // under the bound source (mount root or subdirectory) onto the new subtree,
+            // preserving `MNT_LOCKED` on cloned locked descendants and failing closed
+            // if subdirectory descendant containment cannot be verified safely.
+            if recursive {
                 let mut inserted_ids: mm::AdmittedVec<u64> =
                     mm::AdmittedVec::new(mm::HeapClass::Vfs);
                 if inserted_ids.try_push(root_bind.id).is_err() {
@@ -1981,17 +2059,22 @@ impl Vfs {
                     view.recompute_covered_bloom();
                     return Err(SyscallError::ENOMEM);
                 }
-                let mut queue: mm::AdmittedVec<(u64, Arc<Mount>)> =
+                let mut queue: mm::AdmittedVec<(u64, Arc<Mount>, bool)> =
                     mm::AdmittedVec::new(mm::HeapClass::Vfs);
-                if queue.try_push((current_src.mount.id, root_bind)).is_err() {
+                if queue
+                    .try_push((current_src.mount.id, root_bind, !src_is_mount_root))
+                    .is_err()
+                {
                     let _ = view.mounts.remove(&inserted_ids[0]);
                     view.recompute_covered_bloom();
                     return Err(SyscallError::ENOMEM);
                 }
+                let src_subdir_ino = current_src.inode.ino();
+                let src_mount_root_ino = current_src.mount.root_inode().ino();
                 let mut q_idx = 0usize;
                 let mut clone_err: Option<FsError> = None;
                 'bfs: while q_idx < queue.len() {
-                    let (src_parent_id, dst_parent_mount) = queue[q_idx].clone();
+                    let (src_parent_id, dst_parent_mount, filter_subdir) = queue[q_idx].clone();
                     q_idx += 1;
                     let mut children: mm::AdmittedVec<Arc<Mount>> =
                         mm::AdmittedVec::new(mm::HeapClass::Vfs);
@@ -2001,6 +2084,24 @@ impl Vfs {
                             && !m.is_unbindable()
                             && !inserted_ids.as_slice().contains(&m.id)
                         {
+                            if filter_subdir {
+                                let Some(cov_inode) = m.covered.as_ref() else {
+                                    continue;
+                                };
+                                match Self::is_inode_under_subdir(
+                                    &current_src.mount.fs,
+                                    src_subdir_ino,
+                                    src_mount_root_ino,
+                                    cov_inode,
+                                ) {
+                                    Ok(false) => continue,
+                                    Ok(true) => {}
+                                    Err(e) => {
+                                        clone_err = Some(e);
+                                        break 'bfs;
+                                    }
+                                }
+                            }
                             if children.try_push(m.clone()).is_err() {
                                 clone_err = Some(FsError::NoMem);
                                 break 'bfs;
@@ -2029,9 +2130,12 @@ impl Vfs {
                             &retirement,
                         ) {
                             Ok(cloned_child) => {
+                                if child.is_locked() {
+                                    cloned_child.mark_locked();
+                                }
                                 let cid = cloned_child.id;
                                 if inserted_ids.try_push(cid).is_err()
-                                    || queue.try_push((child.id, cloned_child)).is_err()
+                                    || queue.try_push((child.id, cloned_child, false)).is_err()
                                 {
                                     let _ = view.mounts.remove(&cid);
                                     clone_err = Some(FsError::NoMem);
@@ -2202,6 +2306,9 @@ impl Vfs {
                 if Some(current_src.mount.id) == view.root
                     || current_src.inode.ino() != current_src.mount.root_inode().ino()
                 {
+                    return Err(SyscallError::EINVAL);
+                }
+                if !is_root_userns_priv && current_src.mount.is_locked() {
                     return Err(SyscallError::EINVAL);
                 }
                 // Reject moving a mount onto itself or inside its own subtree.
@@ -2390,6 +2497,8 @@ impl Vfs {
                             mount_flags |= MS_NODEV;
                         } else if tok == "noexec" {
                             mount_flags |= MS_NOEXEC;
+                        } else if tok == "nosymfollow" {
+                            mount_flags |= MS_NOSYMFOLLOW;
                         } else if matches!(
                             tok,
                             "strictatime"
@@ -2398,7 +2507,6 @@ impl Vfs {
                                 | "nodiratime"
                                 | "diratime"
                                 | "lazytime"
-                                | "nosymfollow"
                                 | "huge=never"
                                 | "huge=always"
                                 | "huge=within_size"
@@ -2527,21 +2635,23 @@ impl Vfs {
             "devtmpfs" | "devfs" => {
                 if let Some(opts) = non_empty_data {
                     for tok in opts.split(',').filter(|t| !t.is_empty()) {
-                        let valid = matches!(
-                            tok,
-                            "rw" | "ro"
-                                | "nosuid"
-                                | "noexec"
-                                | "nodev"
-                                | "strictatime"
-                                | "relatime"
-                                | "noatime"
-                                | "nodiratime"
-                        ) || tok.starts_with("mode=")
-                            || tok.starts_with("size=")
-                            || tok.starts_with("nr_inodes=");
-                        if !valid {
-                            return Err(SyscallError::EINVAL);
+                        match tok {
+                            "ro" => mount_flags |= MS_RDONLY,
+                            "rw" => {
+                                if (flags & MS_RDONLY) != 0 {
+                                    return Err(SyscallError::EINVAL);
+                                }
+                                mount_flags &= !MS_RDONLY;
+                            }
+                            "nosuid" => mount_flags |= MS_NOSUID,
+                            "nodev" => mount_flags |= MS_NODEV,
+                            "noexec" => mount_flags |= MS_NOEXEC,
+                            "nosymfollow" => mount_flags |= MS_NOSYMFOLLOW,
+                            "strictatime" | "relatime" | "noatime" | "nodiratime" => {}
+                            _ if tok.starts_with("mode=")
+                                || tok.starts_with("size=")
+                                || tok.starts_with("nr_inodes=") => {}
+                            _ => return Err(SyscallError::EINVAL),
                         }
                     }
                 }
@@ -2552,24 +2662,25 @@ impl Vfs {
             "devpts" => {
                 if let Some(opts) = non_empty_data {
                     for tok in opts.split(',').filter(|t| !t.is_empty()) {
-                        let valid = matches!(
-                            tok,
-                            "newinstance"
-                                | "rw"
-                                | "ro"
-                                | "nosuid"
-                                | "noexec"
-                                | "nodev"
-                                | "strictatime"
-                                | "relatime"
-                                | "noatime"
-                                | "nodiratime"
-                        ) || tok.starts_with("mode=")
-                            || tok.starts_with("ptmxmode=")
-                            || tok.starts_with("gid=")
-                            || tok.starts_with("uid=");
-                        if !valid {
-                            return Err(SyscallError::EINVAL);
+                        match tok {
+                            "ro" => mount_flags |= MS_RDONLY,
+                            "rw" => {
+                                if (flags & MS_RDONLY) != 0 {
+                                    return Err(SyscallError::EINVAL);
+                                }
+                                mount_flags &= !MS_RDONLY;
+                            }
+                            "nosuid" => mount_flags |= MS_NOSUID,
+                            "nodev" => mount_flags |= MS_NODEV,
+                            "noexec" => mount_flags |= MS_NOEXEC,
+                            "nosymfollow" => mount_flags |= MS_NOSYMFOLLOW,
+                            "newinstance" | "strictatime" | "relatime" | "noatime"
+                            | "nodiratime" => {}
+                            _ if tok.starts_with("mode=")
+                                || tok.starts_with("ptmxmode=")
+                                || tok.starts_with("gid=")
+                                || tok.starts_with("uid=") => {}
+                            _ => return Err(SyscallError::EINVAL),
                         }
                     }
                 }
@@ -3231,10 +3342,14 @@ impl Vfs {
             Some(ctx) => ctx,
             None => OperationContext::current().map_err(crate::manager::fs_error_to_syscall)?,
         };
+        let caller_owns_mount_ns = context
+            .user_namespace()
+            .is_same_or_ancestor_of(context.mount_namespace().owner_user_ns());
         let is_root_userns_priv = context.user_namespace().is_root()
             && (context.uid == 0 || context.has_cap_sys_admin || has_cap_admin);
         let is_unpriv_userns_priv = !context.user_namespace().is_root()
             && !context.is_root_mount_ns()
+            && caller_owns_mount_ns
             && (context.has_cap_sys_admin || has_cap_admin);
         if !is_root_userns_priv && !is_unpriv_userns_priv {
             return Err(SyscallError::EPERM);
@@ -3291,6 +3406,9 @@ impl Vfs {
                 }
             }
             if target.inode.ino() != target.mount.root_inode().ino() {
+                return Err(SyscallError::EINVAL);
+            }
+            if !is_root_userns_priv && target.mount.is_locked() {
                 return Err(SyscallError::EINVAL);
             }
             let target_mount_id = target.mount.id;
@@ -16492,17 +16610,30 @@ mod tests {
                 .expect("mkdir");
         }
 
-        // tmpfs with strictatime + mode + size (exact runc /dev mount options)
+        // tmpfs with strictatime + nosymfollow + mode + size (exact runc /dev mount options)
         vfs.mount_syscall_with_context(
             Some("tmpfs"),
             "/dev",
             Some("tmpfs"),
             MS_NOSUID,
-            Some("strictatime,mode=755,size=65536k"),
+            Some("strictatime,nosymfollow,mode=755,size=65536k"),
             true,
             Some(root_ctx()),
         )
-        .expect("mount tmpfs strictatime");
+        .expect("mount tmpfs strictatime+nosymfollow");
+        let dev_resolved = vfs
+            .lookup_using(
+                "/dev",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx(),
+            )
+            .expect("lookup /dev");
+        assert!(
+            (dev_resolved.mount.flags() & 256) != 0,
+            "tmpfs -o nosymfollow must set MS_NOSYMFOLLOW"
+        );
+        drop(dev_resolved);
 
         // mqueue mount with standard options + statfs MQUEUE_MAGIC
         vfs.mount_syscall_with_context(
@@ -16565,8 +16696,43 @@ mod tests {
         )
         .expect("mount overlay with container options");
 
+        // devpts with data-string security flags must apply them to mount_flags (P2 fix).
+        let _ = vfs
+            .create_trusted("/pts_mnt", FileMode::directory(0o755))
+            .expect("mkdir /pts_mnt");
+        vfs.mount_syscall_with_context(
+            Some("devpts"),
+            "/pts_mnt",
+            Some("devpts"),
+            0,
+            Some("ro,nosuid,noexec,nodev,newinstance,ptmxmode=0666"),
+            true,
+            Some(root_ctx()),
+        )
+        .expect("mount devpts with data security flags");
+        let pts_resolved = vfs
+            .lookup_using(
+                "/pts_mnt",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx(),
+            )
+            .expect("lookup /pts_mnt");
+        assert!(pts_resolved.mount.is_readonly());
+        assert!(pts_resolved.mount.is_nosuid());
+        assert!(pts_resolved.mount.is_noexec());
+        assert!(pts_resolved.mount.is_nodev());
+        drop(pts_resolved);
+
         drop(mq_resolved);
-        for target in ["/ovl_m", "/cgroup_mnt", "/proc_mnt", "/mqueue", "/dev"] {
+        for target in [
+            "/pts_mnt",
+            "/ovl_m",
+            "/cgroup_mnt",
+            "/proc_mnt",
+            "/mqueue",
+            "/dev",
+        ] {
             vfs.umount2_syscall_with_context(target, 0, true, Some(root_ctx()))
                 .expect("umount container mount");
         }
@@ -16733,12 +16899,24 @@ mod tests {
 
         // 6. Unprivileged UserNamespace mount policy:
         //    - Denied on ROOT_MNT_NAMESPACE
-        //    - Denied for host-only filesystems ("bpf", "ext2") even in child mount ns
-        //    - Allowed for safe container mounts ("tmpfs", "MS_BIND") & umount2 in child mount ns with CAP_SYS_ADMIN
+        //    - Denied on foreign non-root MountNamespace owned by ROOT_USER_NAMESPACE (P0: unshare(CLONE_NEWUSER) hijack)
+        //    - Denied for host-only filesystems ("bpf", "ext2") even in owned child mount ns
+        //    - Allowed for safe container mounts ("tmpfs", "MS_BIND") & umount2 in owned child mount ns with CAP_SYS_ADMIN
+        //    - Inherited mounts across userns boundary are MNT_LOCKED (P1: cannot umount/MS_MOVE/non-rec MS_BIND to unmask)
         let child_user_ns = kernel_core::user_namespace::UserNamespace::new_child(
             kernel_core::user_namespace::root_user_namespace(),
         )
         .expect("child user_ns");
+        let userns_mnt_ns =
+            kernel_core::clone_mount_namespace_with_owner(slave_ns.clone(), child_user_ns.clone())
+                .expect("clone userns-owned mount ns");
+        vfs.materialize_namespace(&userns_mnt_ns)
+            .expect("materialize userns_mnt_ns");
+        let userns_shared_ns =
+            kernel_core::clone_mount_namespace_with_owner(peer_ns.clone(), child_user_ns.clone())
+                .expect("clone userns-owned shared mount ns");
+        vfs.materialize_namespace(&userns_shared_ns)
+            .expect("materialize userns_shared_ns");
 
         assert_eq!(
             vfs.mount_syscall_with_context(
@@ -16759,17 +16937,119 @@ mod tests {
         );
         assert_eq!(
             vfs.mount_syscall_with_context(
-                Some("bpf"),
+                Some("tmpfs"),
                 "/userns_tmp",
-                Some("bpf"),
+                Some("tmpfs"),
                 0,
                 None,
                 true,
                 Some(ctx_in(&slave_ns, Some(child_user_ns.clone()), true)),
             ),
             Err(kernel_core::SyscallError::EPERM),
+            "non-root userns must be denied on non-root mount namespace owned by ROOT_USER_NAMESPACE"
+        );
+        assert_eq!(
+            vfs.umount2_syscall_with_context(
+                "/shared_base/slot_b",
+                0,
+                true,
+                Some(ctx_in(&slave_ns, Some(child_user_ns.clone()), true)),
+            ),
+            Err(kernel_core::SyscallError::EPERM),
+            "non-root userns must be denied umount2 on foreign non-root mount namespace"
+        );
+        assert_eq!(
+            vfs.mount_syscall_with_context(
+                Some("bpf"),
+                "/userns_tmp",
+                Some("bpf"),
+                0,
+                None,
+                true,
+                Some(ctx_in(&userns_mnt_ns, Some(child_user_ns.clone()), true)),
+            ),
+            Err(kernel_core::SyscallError::EPERM),
             "non-root userns must be denied host-only bpf mounts"
         );
+        // P1 MNT_LOCKED: inherited /shared_base/slot_b cannot be unmounted, moved, or bypassed via non-recursive MS_BIND.
+        const MS_MOVE_T: u64 = 8192;
+        const MS_REC_T: u64 = 16384;
+        const MNT_DETACH_T: u32 = 2;
+        assert_eq!(
+            vfs.umount2_syscall_with_context(
+                "/shared_base/slot_b",
+                0,
+                true,
+                Some(ctx_in(&userns_mnt_ns, Some(child_user_ns.clone()), true)),
+            ),
+            Err(kernel_core::SyscallError::EINVAL),
+            "non-root userns must NOT umount inherited MNT_LOCKED mount"
+        );
+        assert_eq!(
+            vfs.mount_syscall_with_context(
+                Some("/shared_base/slot_b"),
+                "/userns_bind_dst",
+                None,
+                MS_MOVE_T,
+                None,
+                true,
+                Some(ctx_in(&userns_mnt_ns, Some(child_user_ns.clone()), true)),
+            ),
+            Err(kernel_core::SyscallError::EINVAL),
+            "non-root userns must NOT MS_MOVE inherited MNT_LOCKED mount"
+        );
+        assert_eq!(
+            vfs.mount_syscall_with_context(
+                Some("/shared_base"),
+                "/userns_bind_dst",
+                None,
+                MS_BIND,
+                None,
+                true,
+                Some(ctx_in(&userns_mnt_ns, Some(child_user_ns.clone()), true)),
+            ),
+            Err(kernel_core::SyscallError::EINVAL),
+            "non-root userns must NOT non-recursively MS_BIND a subdir containing a MNT_LOCKED child"
+        );
+        // P2 + P1: subdirectory MS_BIND | MS_REC clones /shared_base/slot_b AND keeps the clone MNT_LOCKED.
+        vfs.mount_syscall_with_context(
+            Some("/shared_base"),
+            "/userns_bind_dst",
+            None,
+            MS_BIND | MS_REC_T,
+            None,
+            true,
+            Some(ctx_in(&userns_mnt_ns, Some(child_user_ns.clone()), true)),
+        )
+        .expect("subdir MS_BIND | MS_REC clones nested mount in userns");
+        let cloned_locked = vfs
+            .lookup_using(
+                "/userns_bind_dst/slot_b",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &ctx_in(&userns_mnt_ns, Some(child_user_ns.clone()), true),
+            )
+            .expect("lookup cloned subdir nested mount");
+        assert_eq!(cloned_locked.mount.fs.fs_type(), "tmpfs");
+        drop(cloned_locked);
+        assert_eq!(
+            vfs.umount2_syscall_with_context(
+                "/userns_bind_dst/slot_b",
+                0,
+                true,
+                Some(ctx_in(&userns_mnt_ns, Some(child_user_ns.clone()), true)),
+            ),
+            Err(kernel_core::SyscallError::EINVAL),
+            "cloned MNT_LOCKED descendant must remain locked against umount2"
+        );
+        vfs.umount2_syscall_with_context(
+            "/userns_bind_dst",
+            MNT_DETACH_T,
+            true,
+            Some(ctx_in(&userns_mnt_ns, Some(child_user_ns.clone()), true)),
+        )
+        .expect("MNT_DETACH on unlocked parent bind mount succeeds");
+
         vfs.mount_syscall_with_context(
             Some("tmpfs"),
             "/userns_tmp",
@@ -16777,16 +17057,16 @@ mod tests {
             0,
             Some("size=2m"),
             true,
-            Some(ctx_in(&slave_ns, Some(child_user_ns.clone()), true)),
+            Some(ctx_in(&userns_mnt_ns, Some(child_user_ns.clone()), true)),
         )
-        .expect("non-root userns with CAP_SYS_ADMIN can mount tmpfs in child mount ns");
+        .expect("non-root userns with CAP_SYS_ADMIN can mount tmpfs in owned child mount ns");
         // Verify non-root userns mounts force MS_NODEV | MS_NOSUID.
         let userns_tmp_path = vfs
             .lookup_using(
                 "/userns_tmp",
                 ResolveFlags::empty(),
                 FinalLink::Follow,
-                &ctx_in(&slave_ns, Some(child_user_ns.clone()), true),
+                &ctx_in(&userns_mnt_ns, Some(child_user_ns.clone()), true),
             )
             .expect("lookup /userns_tmp");
         assert!(
@@ -16811,9 +17091,9 @@ mod tests {
             MS_BIND,
             None,
             true,
-            Some(ctx_in(&slave_ns, Some(child_user_ns.clone()), true)),
+            Some(ctx_in(&userns_mnt_ns, Some(child_user_ns.clone()), true)),
         )
-        .expect("non-root userns with CAP_SYS_ADMIN can bind-mount in child mount ns");
+        .expect("non-root userns with CAP_SYS_ADMIN can bind-mount in owned child mount ns");
         assert_eq!(
             vfs.mount_syscall_with_context(
                 None,
@@ -16822,7 +17102,7 @@ mod tests {
                 MS_BIND | MS_REMOUNT_T,
                 None,
                 true,
-                Some(ctx_in(&slave_ns, Some(child_user_ns.clone()), true)),
+                Some(ctx_in(&userns_mnt_ns, Some(child_user_ns.clone()), true)),
             ),
             Err(kernel_core::SyscallError::EPERM),
             "non-root userns must NOT strip locked MS_NODEV/MS_NOSUID via MS_BIND|MS_REMOUNT"
@@ -16834,7 +17114,7 @@ mod tests {
             MS_BIND | MS_REMOUNT_T | MS_RDONLY_T | MS_NODEV_T | MS_NOSUID_T,
             None,
             true,
-            Some(ctx_in(&slave_ns, Some(child_user_ns.clone()), true)),
+            Some(ctx_in(&userns_mnt_ns, Some(child_user_ns.clone()), true)),
         )
         .expect("non-root userns may tighten MS_BIND|MS_REMOUNT by adding MS_RDONLY");
         assert_eq!(
@@ -16845,7 +17125,7 @@ mod tests {
                 MS_BIND | MS_REMOUNT_T | MS_NODEV_T | MS_NOSUID_T,
                 None,
                 true,
-                Some(ctx_in(&slave_ns, Some(child_user_ns.clone()), true)),
+                Some(ctx_in(&userns_mnt_ns, Some(child_user_ns.clone()), true)),
             ),
             Err(kernel_core::SyscallError::EPERM),
             "non-root userns must NOT strip MS_RDONLY once set"
@@ -16859,9 +17139,9 @@ mod tests {
             0,
             Some("size=1m"),
             true,
-            Some(ctx_in(&peer_ns, Some(child_user_ns.clone()), true)),
+            Some(ctx_in(&userns_shared_ns, Some(child_user_ns.clone()), true)),
         )
-        .expect("non-root userns mount under shared dir in peer_ns");
+        .expect("non-root userns mount under shared dir in owned userns_shared_ns");
         let root_a_iso = vfs
             .lookup_using(
                 "/shared_base/slot_a",
@@ -16880,9 +17160,9 @@ mod tests {
             "/shared_base/slot_a",
             0,
             true,
-            Some(ctx_in(&peer_ns, Some(child_user_ns.clone()), true)),
+            Some(ctx_in(&userns_shared_ns, Some(child_user_ns.clone()), true)),
         )
-        .expect("cleanup slot_a in peer_ns");
+        .expect("cleanup slot_a in userns_shared_ns");
 
         // MNT_FORCE is forbidden for non-root userns.
         assert_eq!(
@@ -16890,7 +17170,7 @@ mod tests {
                 "/userns_bind_dst",
                 1,
                 true,
-                Some(ctx_in(&slave_ns, Some(child_user_ns.clone()), true)),
+                Some(ctx_in(&userns_mnt_ns, Some(child_user_ns.clone()), true)),
             ),
             Err(kernel_core::SyscallError::EPERM),
             "non-root userns must be denied MNT_FORCE"
@@ -16899,14 +17179,14 @@ mod tests {
             "/userns_bind_dst",
             0,
             true,
-            Some(ctx_in(&slave_ns, Some(child_user_ns.clone()), true)),
+            Some(ctx_in(&userns_mnt_ns, Some(child_user_ns.clone()), true)),
         )
         .expect("non-root userns can umount bind mount");
         vfs.umount2_syscall_with_context(
             "/userns_tmp",
             0,
             true,
-            Some(ctx_in(&slave_ns, Some(child_user_ns), true)),
+            Some(ctx_in(&userns_mnt_ns, Some(child_user_ns), true)),
         )
         .expect("non-root userns can umount tmpfs");
 
@@ -16918,6 +17198,8 @@ mod tests {
             Some(ctx_in(&slave_ns, None, true)),
         )
         .expect("umount slot_b");
+        vfs.remove_namespace_id(userns_mnt_ns.id());
+        vfs.remove_namespace_id(userns_shared_ns.id());
         vfs.remove_namespace_id(peer_ns.id());
         vfs.remove_namespace_id(slave_ns.id());
     }

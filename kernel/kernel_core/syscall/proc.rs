@@ -876,6 +876,7 @@ pub(super) fn sys_clone(
         parent_cloexec_snapshot,      // cloexec_fds snapshot under parent lock
         parent_cap_table_clone,       // cap_table clone under parent lock
         parent_files_table,           // Shared under CLONE_FILES
+        parent_environ_snapshot,      // /proc/<pid>/environ snapshot under parent lock
     ) = {
         let mut parent = parent_arc.lock();
         if creating_user_ns && parent.fs.is_chrooted() {
@@ -1000,6 +1001,15 @@ pub(super) fn sys_clone(
         // before create_process when the parent is mid-exec (mutual exclusion
         // with the exec share_count→load_elf→commit window).
         let parent_exec_in_progress = parent.exec_in_progress;
+        let environ_snapshot = if !parent.environ.is_empty() {
+            mm::AdmittedVec::try_copy_from_slice(
+                mm::HeapClass::CoreProcess,
+                parent.environ.as_slice(),
+            )
+            .unwrap_or_else(|_| mm::AdmittedVec::new(mm::HeapClass::CoreProcess))
+        } else {
+            mm::AdmittedVec::new(mm::HeapClass::CoreProcess)
+        };
 
         (
             parent.memory_space,
@@ -1053,6 +1063,7 @@ pub(super) fn sys_clone(
             cloexec_snapshot,                     // cloexec_fds snapshot
             cap_clone,                            // cap_table clone
             Arc::clone(&parent.files),            // fd table handle
+            environ_snapshot,                     // /proc/<pid>/environ snapshot
         )
     };
 
@@ -1120,10 +1131,62 @@ pub(super) fn sys_clone(
     // allocation happens only inside the admitted PCB constructor.
     let child_name = parent_name;
 
+    // Handle CLONE_NEWUSER first so any accompanying CLONE_NEWNS records the
+    // newly created user namespace as its owner (matching Linux clone semantics).
+    let new_user_ns = if flags & CLONE_NEWUSER != 0 {
+        match crate::user_namespace::clone_user_namespace(parent_user_ns_for_children.clone()) {
+            Ok(ns) => {
+                // Audit emission moved to post-commit (after scheduler_permit.commit()).
+                // Namespace creation succeeds here, but the audit SUCCESS record must reflect
+                // the final committed state, not the prepare phase. Early emission causes audit
+                // truth violation: a namespace that rolls back on later error still emitted SUCCESS.
+                klog!(
+                    Info,
+                    "[sys_clone] Created new user namespace: id={}, level={}",
+                    ns.id().raw(),
+                    ns.level()
+                );
+
+                Some(ns)
+            }
+            Err(crate::user_namespace::UserNsError::MaxDepthExceeded) => {
+                klog!(
+                    Error,
+                    "[sys_clone] Failed to create user namespace: max depth exceeded"
+                );
+                return Err(SyscallError::EAGAIN);
+            }
+            Err(crate::user_namespace::UserNsError::MaxNamespaces) => {
+                klog!(
+                    Error,
+                    "[sys_clone] Failed to create user namespace: max namespaces exceeded"
+                );
+                return Err(SyscallError::EAGAIN);
+            }
+            Err(e) => {
+                klog!(
+                    Error,
+                    "[sys_clone] Failed to create user namespace: {:?}",
+                    e
+                );
+                return Err(SyscallError::ENOMEM);
+            }
+        }
+    } else {
+        None
+    };
+
     // Handle CLONE_NEWNS - create new mount namespace
     let (new_mount_ns, mut new_mount_table_guard, mut new_mount_fs_state, new_mount_fs_permit) =
         if flags & CLONE_NEWNS != 0 {
-            match crate::mount_namespace::clone_namespace(parent_mount_ns.clone()) {
+            let owner_user_ns = new_user_ns
+                .as_ref()
+                .unwrap_or(&parent_user_ns_for_children)
+                .clone();
+            match crate::mount_namespace::clone_namespace_with_owner(
+                parent_mount_ns.clone(),
+                owner_user_ns,
+            ) {
                 Ok(ns) => {
                     // Eagerly materialize mount namespace tables.
                     //
@@ -1293,50 +1356,6 @@ pub(super) fn sys_clone(
                 klog!(
                     Error,
                     "[sys_clone] Failed to create network namespace: {:?}",
-                    e
-                );
-                return Err(SyscallError::ENOMEM);
-            }
-        }
-    } else {
-        None
-    };
-
-    // Handle CLONE_NEWUSER - create new user namespace
-    let new_user_ns = if flags & CLONE_NEWUSER != 0 {
-        match crate::user_namespace::clone_user_namespace(parent_user_ns_for_children.clone()) {
-            Ok(ns) => {
-                // Audit emission moved to post-commit (after scheduler_permit.commit()).
-                // Namespace creation succeeds here, but the audit SUCCESS record must reflect
-                // the final committed state, not the prepare phase. Early emission causes audit
-                // truth violation: a namespace that rolls back on later error still emitted SUCCESS.
-                klog!(
-                    Info,
-                    "[sys_clone] Created new user namespace: id={}, level={}",
-                    ns.id().raw(),
-                    ns.level()
-                );
-
-                Some(ns)
-            }
-            Err(crate::user_namespace::UserNsError::MaxDepthExceeded) => {
-                klog!(
-                    Error,
-                    "[sys_clone] Failed to create user namespace: max depth exceeded"
-                );
-                return Err(SyscallError::EAGAIN);
-            }
-            Err(crate::user_namespace::UserNsError::MaxNamespaces) => {
-                klog!(
-                    Error,
-                    "[sys_clone] Failed to create user namespace: max namespaces exceeded"
-                );
-                return Err(SyscallError::EAGAIN);
-            }
-            Err(e) => {
-                klog!(
-                    Error,
-                    "[sys_clone] Failed to create user namespace: {:?}",
                     e
                 );
                 return Err(SyscallError::ENOMEM);
@@ -1854,6 +1873,11 @@ pub(super) fn sys_clone(
         }
         let mut child = child_arc.lock();
         child.inherit_sched_from(&parent);
+        child.oom_score_adj = parent.oom_score_adj;
+        child.pdeathsig = 0;
+        child.is_child_subreaper = false;
+        child.has_child_subreaper = parent.has_child_subreaper || parent.is_child_subreaper;
+        child.environ = parent_environ_snapshot;
         child.seccomp_state = parent_seccomp_state;
         child.pledge_state = parent_pledge_state;
         child.landlock_domain = parent.landlock_domain.clone();
@@ -1904,6 +1928,9 @@ pub(super) fn sys_clone(
             let child_files = Arc::clone(&child.files);
             let mut child_files = child_files.lock();
             let needs_high_cloexec = parent_cloexec_snapshot.iter().any(|&fd| fd >= 128);
+            let needs_high_appraised = parent_fd_table_snapshot
+                .iter()
+                .any(|&(fd, _, is_appraised)| is_appraised && fd >= 128);
             let storage_ready = child_files
                 .fd_table
                 .ensure_capacity_for(parent_fd_table_snapshot.len())
@@ -1919,7 +1946,8 @@ pub(super) fn sys_clone(
                         Ok(())
                     }
                 })
-                .is_ok();
+                .is_ok()
+                && (!needs_high_appraised || child_files.ensure_high_reservations().is_ok());
             if !storage_ready {
                 drop(child_files);
                 child.state = ProcessState::Terminated;

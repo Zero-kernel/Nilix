@@ -187,6 +187,10 @@ pub(crate) struct MountState {
     /// traversal from retained descriptors stops at the detached mount root instead
     /// of escaping through its former parent edge.
     pub detached: AtomicBool,
+    /// Linux `MNT_LOCKED`: set on mounts cloned across a user-namespace privilege
+    /// boundary so less-privileged user namespaces cannot unmount or non-recursively
+    /// bind-bypass overmounts / masked paths inherited from an ancestor namespace.
+    pub locked: AtomicBool,
     /// Owning mount namespace ID (`0` until bound to a `NamespaceMountTable`).
     pub owner_ns_id: AtomicU64,
     /// Weak back-reference to the owning `NamespaceMountTable` so retained directory
@@ -238,6 +242,7 @@ impl MountState {
             peer_group: AtomicU64::new(peer_group),
             expire_marked: AtomicBool::new(false),
             detached: AtomicBool::new(false),
+            locked: AtomicBool::new(false),
             owner_ns_id: AtomicU64::new(0),
             owner_table: spin::Once::new(),
             writer_gate: AtomicU64::new(initial_gate),
@@ -687,6 +692,16 @@ impl Mount {
     }
 
     #[inline]
+    pub(crate) fn is_locked(&self) -> bool {
+        self.state.locked.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn mark_locked(&self) {
+        self.state.locked.store(true, Ordering::Release);
+    }
+
+    #[inline]
     pub(crate) fn try_mark_or_consume_expire(&self) -> bool {
         self.state.expire_marked.swap(true, Ordering::AcqRel)
     }
@@ -1063,6 +1078,15 @@ impl NamespaceMountTable {
         parent: Option<&Self>,
         retirement: &Arc<Retirement<Mount>>,
     ) -> Result<Arc<Self>, FsError> {
+        Self::try_new_with_lock(ns_id, parent, false, retirement)
+    }
+
+    pub fn try_new_with_lock(
+        ns_id: u64,
+        parent: Option<&Self>,
+        lock_inherited: bool,
+        retirement: &Arc<Retirement<Mount>>,
+    ) -> Result<Arc<Self>, FsError> {
         let mut view = MountView::empty(ns_id);
         if let Some(parent) = parent {
             let source = parent.view.read();
@@ -1129,6 +1153,9 @@ impl NamespaceMountTable {
                 let src_pg = src_mount.peer_group();
                 if src_pg != 0 {
                     cloned.state.peer_group.store(src_pg, Ordering::Release);
+                }
+                if lock_inherited || src_mount.is_locked() {
+                    cloned.mark_locked();
                 }
                 view.mounts
                     .try_insert(cur_id, cloned)

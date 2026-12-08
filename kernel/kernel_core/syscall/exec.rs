@@ -1925,7 +1925,8 @@ pub(super) fn exec_from_bytes(
                     || (c.euid == 0
                         && (c.cap_permitted & !c.cap_bounding != 0
                             || c.cap_effective & !c.cap_bounding != 0))
-                    || (c.euid != 0 && c.cap_ambient != 0);
+                    || (c.euid != 0
+                        && (c.cap_permitted != 0 || c.cap_effective != 0 || c.cap_ambient != 0));
                 needs_update.then(|| proc.shared_credentials())
             })
         } else {
@@ -1980,8 +1981,9 @@ pub(super) fn exec_from_bytes(
             } else {
                 creds.apply_uid_cap_transition(old_uid, old_euid, old_suid);
                 let amb = creds.cap_ambient & creds.cap_bounding & creds.cap_inheritable;
-                creds.cap_permitted |= amb;
-                creds.cap_effective |= amb;
+                creds.cap_ambient = amb;
+                creds.cap_permitted = amb;
+                creds.cap_effective = amb;
             }
             Ok(crate::process::CredentialMutation::Changed(()))
         });
@@ -1989,17 +1991,7 @@ pub(super) fn exec_from_bytes(
         // Non-setuid execve: always clear keepcaps, enforce cap_bounding for root,
         // and apply ambient capability inheritance for non-root tasks.
         let _ = creds_arc.mutate(|creds| {
-            creds.keepcaps = false;
-            if creds.euid == 0 {
-                let bound = creds.cap_bounding & crate::process::CAP_VALID_MASK;
-                creds.cap_permitted &= bound;
-                creds.cap_effective &= creds.cap_permitted;
-            } else {
-                let amb = creds.cap_ambient & creds.cap_bounding & creds.cap_inheritable;
-                creds.cap_ambient = amb;
-                creds.cap_permitted |= amb;
-                creds.cap_effective |= amb;
-            }
+            apply_post_exec_caps_locked(creds);
             Ok(crate::process::CredentialMutation::Changed(()))
         });
     }
@@ -2144,6 +2136,23 @@ pub(super) fn exec_from_bytes(
     security::spectre::exec_barrier();
 
     Ok(0)
+}
+
+/// Apply Linux post-`execve` capability transitions for a non-setid execution:
+/// always clear `keepcaps`, clamp root capabilities by `cap_bounding`, and reset
+/// non-root `cap_permitted`/`cap_effective` strictly to `cap_ambient` (no file caps).
+pub(super) fn apply_post_exec_caps_locked(creds: &mut crate::process::Credentials) {
+    creds.keepcaps = false;
+    if creds.euid == 0 {
+        let bound = creds.cap_bounding & crate::process::CAP_VALID_MASK;
+        creds.cap_permitted &= bound;
+        creds.cap_effective &= creds.cap_permitted;
+    } else {
+        let amb = creds.cap_ambient & creds.cap_bounding & creds.cap_inheritable;
+        creds.cap_ambient = amb;
+        creds.cap_permitted = amb;
+        creds.cap_effective = amb;
+    }
 }
 
 // ============================================================================

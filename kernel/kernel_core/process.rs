@@ -8295,6 +8295,8 @@ impl Process {
                     .is_err()
                 || (old_state.cloexec_fds.has_high_words()
                     && new_state.cloexec_fds.ensure_high_words().is_err())
+                || (old_state.has_high_appraised_script_fds()
+                    && new_state.ensure_high_reservations().is_err())
             {
                 drop(new_state);
                 drop(old_state);
