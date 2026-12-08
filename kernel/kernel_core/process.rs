@@ -3000,6 +3000,28 @@ pub struct MmState {
     pub(crate) lazy_anon_cache_valid: bool,
     pub(crate) lazy_anon_region_count: usize,
     pub(crate) lazy_pt_bound_slots: usize,
+
+    /// Linux 6.3+ `prctl(PR_SET_MDWE)` / `prctl(PR_GET_MDWE)` address-space
+    /// Memory-Deny-Write-Execute flags (`MMF_VM_MDWE` / `MMF_VM_MDWE_NO_INHERIT`).
+    /// Stored on `MmState` so `CLONE_THREAD`/`CLONE_VM` siblings observe the
+    /// same policy atomically.
+    pub mdwe_flags: u64,
+}
+
+/// Linux `PR_MDWE_REFUSE_EXEC_GAIN` (`1 << 0`): deny creating RWX mappings or
+/// granting `PROT_EXEC` to any VMA that did not already have `PROT_EXEC`.
+pub const PR_MDWE_REFUSE_EXEC_GAIN: u64 = 1 << 0;
+/// Linux 6.6+ `PR_MDWE_NO_INHERIT` (`1 << 1`): do not inherit MDWE across `fork`/`exec`.
+pub const PR_MDWE_NO_INHERIT: u64 = 1 << 1;
+
+/// Compute child/post-exec MDWE flags from parent/pre-exec flags.
+#[inline]
+pub const fn inherit_mdwe_flags(parent_flags: u64) -> u64 {
+    if (parent_flags & PR_MDWE_NO_INHERIT) != 0 {
+        0
+    } else {
+        parent_flags
+    }
 }
 
 /// Default huge-page policy (normal 4 KiB pages unless explicitly opted in).
@@ -3390,6 +3412,7 @@ impl MmState {
             lazy_anon_cache_valid: true,
             lazy_anon_region_count: 0,
             lazy_pt_bound_slots: 0,
+            mdwe_flags: 0,
         }
     }
 
@@ -14549,8 +14572,9 @@ pub fn syscall_clean_tail_eligible_with_args(syscall_num: u64, args: &[u64; 6]) 
         13 => args[1] == 0,
         // rt_sigprocmask(how, set, oldset, sigsetsize): pure query when set == NULL
         14 => args[1] == 0,
-        // prctl: pure read-only queries (PR_GET_NAME=16, PR_GET_SECCOMP=21, PR_GET_NO_NEW_PRIVS=39)
-        157 => matches!(args[0] as i32, 16 | 21 | 39),
+        // prctl: pure read-only queries (PR_GET_NAME=16, PR_GET_SECCOMP=21,
+        // PR_GET_NO_NEW_PRIVS=39, PR_GET_MDWE=66)
+        157 => matches!(args[0] as i32, 16 | 21 | 39 | 66),
         _ => false,
     }
 }

@@ -1056,12 +1056,13 @@ pub(super) fn exec_from_bytes(
                 .map_err(|_| SyscallError::ENOMEM)?;
         let mm_res = mm::try_reserve_heap(mm::HeapClass::CoreProcess, mm_bytes)
             .map_err(|_| SyscallError::ENOMEM)?;
-        let new_mm = Arc::try_new(crate::owner_lock::OwnerCpuMutex::new(
-            crate::process::MmState::new(security::randomized_mmap_base(
-                crate::process::DEFAULT_MMAP_BASE,
-            )),
-        ))
-        .map_err(|_| SyscallError::ENOMEM)?;
+        let mut detached_mm = crate::process::MmState::new(security::randomized_mmap_base(
+            crate::process::DEFAULT_MMAP_BASE,
+        ));
+        detached_mm.mdwe_flags =
+            crate::process::inherit_mdwe_flags(process.lock().mm.lock().mdwe_flags);
+        let new_mm = Arc::try_new(crate::owner_lock::OwnerCpuMutex::new(detached_mm))
+            .map_err(|_| SyscallError::ENOMEM)?;
         Some((new_mm, mm_res))
     } else {
         None
@@ -1699,6 +1700,7 @@ pub(super) fn exec_from_bytes(
             mm.locked_vm_bytes = 0;
             mm.mlockall_flags = 0;
             mm.membarrier_state = 0;
+            mm.mdwe_flags = crate::process::inherit_mdwe_flags(mm.mdwe_flags);
             mm.apply_exec_access(stack_creds.at_secure, &proc.user_ns);
             mm.brk_pending_growth = 0;
             mm.brk_in_progress = false;

@@ -235,7 +235,7 @@ run_suite crypto 3 0 \
     --manifest-path kernel/crypto/Cargo.toml \
     --target x86_64-unknown-linux-gnu --lib --locked -- --nocapture
 
-run_suite vfs 173 0 \
+run_suite vfs 175 0 \
     --manifest-path kernel/vfs/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features host_harness \

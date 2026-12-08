@@ -17720,17 +17720,21 @@ impl FileSystem for Ext2Fs {
         }
     }
 
-    /// Transactional same-directory rename for a regular file (renameat2
-    /// RENAME_NOREPLACE).  The source dirent's name is rewritten in place (the
-    /// dest name must fit in the source entry's rec_len) and the parent
-    /// directory's mtime/ctime is bumped; the inode itself is unchanged.  Two
-    /// metadata homes commit in one JBD2 transaction or none do.
+    /// Transactional same-directory rename for a regular file (POSIX `rename(2)`
+    /// and `renameat2(RENAME_NOREPLACE)`).
     ///
-    /// Scope: same-directory, regular-file source, NOREPLACE (dest absent),
-    /// in-place name rewrite.  Cross-directory rename, directory rename,
-    /// overwrite rename, and a dest name too long for the source entry's
-    /// rec_len return `NotSupported`. Kind 18 authenticates source entries in
-    /// any mapped directory block; clean last-direct entries retain kind 4.
+    /// When `!noreplace` and `expected_dest_ino == Some(dest_ino)`:
+    /// - If `dest_ino == expected_src_ino`: validates both names resolve to that
+    ///   inode and returns `Ok(())` (POSIX same-inode no-op).
+    /// - Otherwise: flushes buffered source writes, pre-validates that source
+    ///   and destination are regular files and that the in-place rename will
+    ///   succeed, unlinks the destination via journaled `unlink_namespace`
+    ///   (preserving open-while-unlinked handles via the orphan list), and then
+    ///   commits the journaled in-place dirent rename (`kind 4` / `kind 18`).
+    ///
+    /// Scope: same-directory, regular-file source/dest, in-place name rewrite.
+    /// Cross-directory rename, directory rename, and a dest name too long for
+    /// the source entry's `rec_len` return `NotSupported`.
     #[allow(clippy::too_many_arguments)]
     fn rename(
         &self,
@@ -17771,10 +17775,8 @@ impl FileSystem for Ext2Fs {
         {
             return Err(FsError::NotSupported);
         }
-        // NOREPLACE only: an existing dest (Some expected_dest_ino) is overwrite,
-        // which would need to free the dest inode — out of scope.
-        if !noreplace || expected_dest_ino.is_some() {
-            return Err(FsError::NotSupported);
+        if noreplace && expected_dest_ino.is_some() {
+            return Err(FsError::Exists);
         }
         let fs = old_parent_ext2.fs.upgrade().ok_or(FsError::Invalid)?;
         if fs.dev.is_read_only() {
@@ -17787,7 +17789,7 @@ impl FileSystem for Ext2Fs {
         let src_inode = fs.load_inode(source_ino)?;
         // Ext4 `auto_da_alloc` crash-safety contract: serialize with and flush
         // any buffered dirty writes on the renamed source file BEFORE committing
-        // the rename transaction so `open(tmp) -> write -> close -> rename`
+        // any unlink/rename transaction so `open(tmp) -> write -> close -> rename`
         // never exposes a zero-length or partially written target on crash.
         if src_inode.is_file_inner() {
             let _ = src_inode.flush_dirty_to_disk_with_fs(&fs)?;
@@ -17795,6 +17797,253 @@ impl FileSystem for Ext2Fs {
         let parent_ino = old_parent_ext2.ino;
         let mut scratch = Ext2MutationScratch::try_new_admitted(fs.block_size)?;
         let block_size_us = fs.block_size as usize;
+
+        // Handle POSIX `!noreplace` when an existing destination entry was
+        // resolved by VFS: same-inode no-op or journaled regular-file overwrite.
+        if let Some(dest_ino_u64) = expected_dest_ino {
+            let dest_ino = u32::try_from(dest_ino_u64).map_err(|_| FsError::Invalid)?;
+            if dest_ino == source_ino {
+                // POSIX: renaming a file onto itself (or another link to the
+                // exact same inode) is a successful no-op after verifying both
+                // directory entries still resolve to `source_ino`.
+                let _parent_guard = old_parent_ext2.write_lock.lock();
+                let raw_guard = old_parent_ext2.raw.read();
+                let _meta = fs.meta_lock.lock();
+                fs.ensure_io_healthy()?;
+                let committed_parent = *raw_guard;
+                if committed_parent.links_count == 0 {
+                    return Err(FsError::NotFound);
+                }
+                fs.check_directory_shape(&committed_parent)?;
+                let dir_size = committed_parent.size_lo as u64;
+                if dir_size == 0 {
+                    return Err(FsError::NotFound);
+                }
+                let block_size = fs.block_size as u64;
+                let last_block_idx =
+                    u32::try_from(dir_size.checked_sub(1).ok_or(FsError::Invalid)? / block_size)
+                        .map_err(|_| FsError::Invalid)?;
+                let head_size = size_of::<Ext2DirEntryHead>();
+                let mut found_old = false;
+                let mut found_new = false;
+                for block_idx in 0..=last_block_idx {
+                    let dir_block_home = match fs.map_file_block_with_scratch(
+                        &committed_parent,
+                        block_idx,
+                        &mut scratch,
+                    )? {
+                        Some(phys) => phys,
+                        None => return Err(FsError::NotSupported),
+                    };
+                    fs.read_block(dir_block_home, scratch.block_mut())?;
+                    let dir_block = scratch.block();
+                    let mut off = 0usize;
+                    while off
+                        .checked_add(head_size)
+                        .map_or(false, |end| end <= block_size_us)
+                    {
+                        let head: Ext2DirEntryHead = unsafe {
+                            core::ptr::read_unaligned(dir_block[off..].as_ptr() as *const _)
+                        };
+                        let rec_len = usize::from(head.rec_len);
+                        if rec_len < head_size
+                            || rec_len % 4 != 0
+                            || off.checked_add(rec_len).map_or(true, |e| e > block_size_us)
+                        {
+                            return Err(FsError::Invalid);
+                        }
+                        if head.inode != 0
+                            && head.name_len > 0
+                            && usize::from(head.name_len) <= rec_len - head_size
+                        {
+                            let name_start = off.checked_add(head_size).ok_or(FsError::Invalid)?;
+                            let name_end = name_start
+                                .checked_add(usize::from(head.name_len))
+                                .ok_or(FsError::Invalid)?;
+                            let nb = &dir_block[name_start..name_end];
+                            if nb == old_name.as_bytes() && head.inode == source_ino {
+                                found_old = true;
+                            }
+                            if nb == new_name.as_bytes() && head.inode == source_ino {
+                                found_new = true;
+                            }
+                        }
+                        off = off.checked_add(rec_len).ok_or(FsError::Invalid)?;
+                    }
+                }
+                if !found_old || !found_new {
+                    return Err(FsError::NotFound);
+                }
+                return Ok(());
+            }
+
+            // Overwrite rename (`dest_ino != source_ino`): pre-validate ALL
+            // preconditions for both the unlink and the subsequent in-place
+            // rename BEFORE mutating the filesystem.
+            if dest_ino == parent_ino || dest_ino < fs.superblock.read().first_ino {
+                return Err(FsError::PermDenied);
+            }
+            {
+                let dest_inode = fs.load_inode(dest_ino)?;
+                let _parent_guard = old_parent_ext2.write_lock.lock();
+                let raw_guard = old_parent_ext2.raw.read();
+                let source_raw = src_inode.raw.read();
+                let dest_raw = dest_inode.raw.read();
+                let _meta = fs.meta_lock.lock();
+                fs.ensure_io_healthy()?;
+                let committed_parent = *raw_guard;
+                if committed_parent.links_count == 0
+                    || source_raw.links_count == 0
+                    || dest_raw.links_count == 0
+                {
+                    return Err(FsError::NotFound);
+                }
+                fs.check_directory_shape(&committed_parent)?;
+                if (committed_parent.flags | source_raw.flags | dest_raw.flags)
+                    & (EXT2_IMMUTABLE_FL | EXT2_APPEND_FL)
+                    != 0
+                {
+                    return Err(FsError::PermDenied);
+                }
+                if committed_parent.flags & (EXT2_INDEX_FL | EXT2_UNSUPPORTED_WRITE_LAYOUT_FL) != 0
+                {
+                    return Err(FsError::NotSupported);
+                }
+                let src_type = source_raw.mode & EXT2_S_IFMT;
+                let dest_type = dest_raw.mode & EXT2_S_IFMT;
+                if src_type == EXT2_S_IFREG && dest_type == EXT2_S_IFDIR {
+                    return Err(FsError::IsDir);
+                }
+                if src_type == EXT2_S_IFDIR && dest_type != EXT2_S_IFDIR {
+                    return Err(FsError::NotDir);
+                }
+                if src_type != EXT2_S_IFREG || dest_type != EXT2_S_IFREG {
+                    return Err(FsError::NotSupported);
+                }
+                let journal_inum = fs.superblock.read().journal_inum;
+                let journal_guard = fs.journal.lock();
+                let journal = journal_guard.as_ref().ok_or(FsError::ReadOnly)?;
+                if parent_ino == journal_inum
+                    || source_ino == journal_inum
+                    || dest_ino == journal_inum
+                {
+                    return Err(FsError::PermDenied);
+                }
+                if journal
+                    .first
+                    .checked_add(4)
+                    .map_or(true, |end| end > journal.max_len)
+                {
+                    return Err(FsError::NotSupported);
+                }
+                let dir_size = committed_parent.size_lo as u64;
+                if dir_size == 0 {
+                    return Err(FsError::NotSupported);
+                }
+                let block_size = fs.block_size as u64;
+                let last_block_idx =
+                    u32::try_from(dir_size.checked_sub(1).ok_or(FsError::Invalid)? / block_size)
+                        .map_err(|_| FsError::Invalid)?;
+                let head_size = size_of::<Ext2DirEntryHead>();
+                let mut found_src = false;
+                let mut found_dest = false;
+                let mut src_dir_off = 0usize;
+                let mut src_rec_len = 0u16;
+                let mut src_block_idx = 0u32;
+                for block_idx in 0..=last_block_idx {
+                    let dir_block_home = match fs.map_file_block_with_scratch(
+                        &committed_parent,
+                        block_idx,
+                        &mut scratch,
+                    )? {
+                        Some(phys) => phys,
+                        None => return Err(FsError::NotSupported),
+                    };
+                    fs.read_block(dir_block_home, scratch.block_mut())?;
+                    let dir_block = scratch.block();
+                    let mut off = 0usize;
+                    while off
+                        .checked_add(head_size)
+                        .map_or(false, |end| end <= block_size_us)
+                    {
+                        let head: Ext2DirEntryHead = unsafe {
+                            core::ptr::read_unaligned(dir_block[off..].as_ptr() as *const _)
+                        };
+                        let rec_len = usize::from(head.rec_len);
+                        if rec_len < head_size
+                            || rec_len % 4 != 0
+                            || off.checked_add(rec_len).map_or(true, |e| e > block_size_us)
+                        {
+                            return Err(FsError::Invalid);
+                        }
+                        if head.inode != 0
+                            && head.name_len > 0
+                            && usize::from(head.name_len) <= rec_len - head_size
+                        {
+                            let name_start = off.checked_add(head_size).ok_or(FsError::Invalid)?;
+                            let name_end = name_start
+                                .checked_add(usize::from(head.name_len))
+                                .ok_or(FsError::Invalid)?;
+                            let nb = &dir_block[name_start..name_end];
+                            if nb == old_name.as_bytes() {
+                                if found_src || head.inode != source_ino {
+                                    return Err(FsError::PermDenied);
+                                }
+                                found_src = true;
+                                src_dir_off = off;
+                                src_rec_len = head.rec_len;
+                                src_block_idx = block_idx;
+                            }
+                            if nb == new_name.as_bytes() {
+                                if found_dest || head.inode != dest_ino {
+                                    return Err(FsError::PermDenied);
+                                }
+                                found_dest = true;
+                            }
+                        }
+                        off = off.checked_add(rec_len).ok_or(FsError::Invalid)?;
+                    }
+                }
+                if !found_src || !found_dest {
+                    return Err(FsError::NotFound);
+                }
+                let new_entry_min = (8usize + new_name.len() + 3) & !3;
+                if new_entry_min > usize::from(src_rec_len) {
+                    return Err(FsError::NotSupported);
+                }
+                let dir_block_home = match fs.map_file_block_with_scratch(
+                    &committed_parent,
+                    src_block_idx,
+                    &mut scratch,
+                )? {
+                    Some(phys) => phys,
+                    None => return Err(FsError::NotSupported),
+                };
+                let parent_target = fs.inode_write_target(parent_ino)?;
+                if dir_block_home == parent_target.block {
+                    return Err(FsError::NotSupported);
+                }
+                if journal.contains_physical(dir_block_home)
+                    || journal.contains_physical(parent_target.block)
+                {
+                    return Err(FsError::Invalid);
+                }
+                fs.read_block(dir_block_home, scratch.block_mut())?;
+                let old_end = src_dir_off + 8 + old_name.len();
+                let new_end = src_dir_off + 8 + new_name.len();
+                if new_end > old_end
+                    && scratch.block()[old_end..new_end]
+                        .iter()
+                        .any(|byte| *byte != 0)
+                {
+                    return Err(FsError::NotSupported);
+                }
+                // Drop `dest_inode` before `unlink_namespace` so unreferenced
+                // destinations can take the `UNLINK_FREE` / immediate-discard path.
+            }
+
+            self.unlink_namespace(new_parent, new_name, dest_ino_u64, Some(false))?;
+        }
 
         // Lock order mirrors create/write_mutation.
         let _parent_guard = old_parent_ext2.write_lock.lock();
@@ -22093,5 +22342,120 @@ mod ext2_fastpath_tests {
                 .is_ok(),
             "volume must remount cleanly after rejected special-inode setattr"
         );
+    }
+
+    #[test]
+    fn posix_rename_absent_overwrite_and_same_inode_noop() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
+        let fs = Ext2Fs::mount(dev.clone()).unwrap();
+        let root = fs.root_inode();
+        let topology = crate::topology::write();
+        let creds = topology.setup(0, 0);
+
+        // 1) Normal POSIX rename (noreplace=false) onto an absent destination:
+        //    e.g., git's `config.lock` -> `config`.
+        let cfg_lock = fs
+            .create(&root, "config.lock", FileMode::regular(0o644), &creds)
+            .unwrap();
+        assert_eq!(cfg_lock.write_at(0, b"version=1\n"), Ok(10));
+        fs.rename(
+            &root,
+            "config.lock",
+            &root,
+            "config",
+            false,
+            cfg_lock.ino(),
+            None,
+            &creds,
+        )
+        .unwrap();
+        assert!(matches!(
+            fs.lookup(&root, "config.lock"),
+            Err(FsError::NotFound)
+        ));
+        let cfg_v1 = fs.lookup(&root, "config").unwrap();
+        assert_eq!(cfg_v1.ino(), cfg_lock.ino());
+
+        // 2) RENAME_NOREPLACE onto an existing destination still fails EEXIST.
+        let cfg_lock2 = fs
+            .create(&root, "config.lock", FileMode::regular(0o644), &creds)
+            .unwrap();
+        assert_eq!(cfg_lock2.write_at(0, b"version=2\n"), Ok(10));
+        assert_eq!(
+            fs.rename(
+                &root,
+                "config.lock",
+                &root,
+                "config",
+                true,
+                cfg_lock2.ino(),
+                Some(cfg_v1.ino()),
+                &creds,
+            ),
+            Err(FsError::Exists)
+        );
+
+        // 3) POSIX overwrite rename (noreplace=false, dest exists) atomically
+        //    replaces `config` while an existing open reference (`cfg_v1`)
+        //    continues reading the old contents until closed.
+        fs.rename(
+            &root,
+            "config.lock",
+            &root,
+            "config",
+            false,
+            cfg_lock2.ino(),
+            Some(cfg_v1.ino()),
+            &creds,
+        )
+        .unwrap();
+        assert!(matches!(
+            fs.lookup(&root, "config.lock"),
+            Err(FsError::NotFound)
+        ));
+        let cfg_v2 = fs.lookup(&root, "config").unwrap();
+        assert_eq!(cfg_v2.ino(), cfg_lock2.ino());
+        let cfg_v2_ext2 = cfg_v2.as_any().downcast_ref::<Ext2Inode>().unwrap();
+        let cfg_v1_ext2 = cfg_v1.as_any().downcast_ref::<Ext2Inode>().unwrap();
+        let mut blk = [0u8; BLK];
+        let v2_phys = cfg_v2_ext2.raw.read().block[0];
+        let v1_phys = cfg_v1_ext2.raw.read().block[0];
+        assert_ne!(v2_phys, 0);
+        assert_ne!(v1_phys, 0);
+        assert_ne!(v2_phys, v1_phys);
+        fs.read_block(v2_phys, &mut blk).unwrap();
+        assert_eq!(&blk[..10], b"version=2\n");
+        fs.read_block(v1_phys, &mut blk).unwrap();
+        assert_eq!(&blk[..10], b"version=1\n");
+
+        // 4) POSIX same-inode rename is a no-op.
+        fs.rename(
+            &root,
+            "config",
+            &root,
+            "config",
+            false,
+            cfg_v2.ino(),
+            Some(cfg_v2.ino()),
+            &creds,
+        )
+        .unwrap();
+        assert_eq!(fs.lookup(&root, "config").unwrap().ino(), cfg_v2.ino());
+
+        // 5) Drop old handle, sync, and verify clean remount preserves v2 on disk.
+        drop((cfg_lock, cfg_v1, cfg_lock2, cfg_v2));
+        assert_eq!(FileSystem::sync(&*fs), Ok(()));
+        let snap = dev.durable_snapshot();
+        let remount =
+            Ext2Fs::mount(Arc::try_new(CoalescingCrashDevice::new(snap)).unwrap()).unwrap();
+        let rroot = remount.root_inode();
+        let rcfg = remount.lookup(&rroot, "config").unwrap();
+        assert_eq!(rcfg.stat().unwrap().size, 10);
+        let rcfg_ext2 = rcfg.as_any().downcast_ref::<Ext2Inode>().unwrap();
+        let rphys = rcfg_ext2.raw.read().block[0];
+        remount.read_block(rphys, &mut blk).unwrap();
+        assert_eq!(&blk[..10], b"version=2\n");
     }
 }

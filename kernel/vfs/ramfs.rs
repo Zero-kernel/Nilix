@@ -366,25 +366,129 @@ impl Meta {
 type DirectoryMap = FallibleOrderedMap<String, Edge<RamFsInode>>;
 type DirectoryBacking = PreparedOrderedMapBacking<String, Edge<RamFsInode>>;
 
-/// Regular-file storage and the lifetime charge covering both the inode Arc
-/// allocation and the allocator's actual data-vector capacity.
+/// Page chunk size for `RamFs` regular-file backing (mirrors Linux `mm/shmem.c`
+/// 4 KiB page granularity).
+const RAMFS_PAGE_SIZE: usize = mm::PAGE_SIZE;
+
+/// Linux `mm/shmem.c`-style 4 KiB page-chunked regular-file storage and the
+/// lifetime charge covering the inode Arc, the page-index vector, and every
+/// allocated chunk buffer.
+///
+/// Storing file contents as independent `<= 4 KiB` page chunks eliminates both
+/// O(N²) full-file copies on incremental writes and the 2× double-peak heap
+/// reservation of a monolithic `Vec<u8>`, while preserving exact transactional
+/// `HeapClass::RamFs` + `HeapOwner` accounting.
 struct FileState {
-    data: Vec<u8>,
+    pages: Vec<Vec<u8>>,
+    len: usize,
     heap_charge: HeapCharge,
 }
 
 impl FileState {
+    fn new(heap_charge: HeapCharge) -> Self {
+        Self {
+            pages: Vec::new(),
+            len: 0,
+            heap_charge,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn page_count_for(len: usize) -> usize {
+        len.div_ceil(RAMFS_PAGE_SIZE)
+    }
+
+    #[inline]
+    fn page_target_len(page_idx: usize, total_len: usize) -> usize {
+        let start = page_idx * RAMFS_PAGE_SIZE;
+        (total_len - start).min(RAMFS_PAGE_SIZE)
+    }
+
+    fn read_slice(&self, offset: usize, dst: &mut [u8]) {
+        let mut done = 0usize;
+        while done < dst.len() {
+            let cursor = offset + done;
+            let page_idx = cursor / RAMFS_PAGE_SIZE;
+            let page_off = cursor % RAMFS_PAGE_SIZE;
+            let page = &self.pages[page_idx];
+            let chunk = (dst.len() - done).min(page.len() - page_off);
+            dst[done..done + chunk].copy_from_slice(&page[page_off..page_off + chunk]);
+            done += chunk;
+        }
+    }
+
+    fn read_uninit(&self, offset: usize, dst: &mut [core::mem::MaybeUninit<u8>]) {
+        let mut done = 0usize;
+        while done < dst.len() {
+            let cursor = offset + done;
+            let page_idx = cursor / RAMFS_PAGE_SIZE;
+            let page_off = cursor % RAMFS_PAGE_SIZE;
+            let page = &self.pages[page_idx];
+            let chunk = (dst.len() - done).min(page.len() - page_off);
+            // SAFETY: `done + chunk <= dst.len()` and `page_off + chunk <= page.len()`.
+            unsafe {
+                fast_copy_bytes_nonoverlapping(
+                    dst.as_mut_ptr().cast::<u8>().add(done),
+                    page.as_ptr().add(page_off),
+                    chunk,
+                );
+            }
+            done += chunk;
+        }
+    }
+
+    fn write_slice(&mut self, offset: usize, src: &[u8]) {
+        let mut done = 0usize;
+        while done < src.len() {
+            let cursor = offset + done;
+            let page_idx = cursor / RAMFS_PAGE_SIZE;
+            let page_off = cursor % RAMFS_PAGE_SIZE;
+            let page = &mut self.pages[page_idx];
+            let chunk = (src.len() - done).min(page.len() - page_off);
+            // SAFETY: `page_off + chunk <= page.len()` and `done + chunk <= src.len()`.
+            unsafe {
+                fast_copy_bytes_nonoverlapping(
+                    page.as_mut_ptr().add(page_off),
+                    src.as_ptr().add(done),
+                    chunk,
+                );
+            }
+            done += chunk;
+        }
+    }
+
+    fn fill_zero(&mut self, start: usize, end: usize) {
+        let mut cursor = start;
+        while cursor < end {
+            let page_idx = cursor / RAMFS_PAGE_SIZE;
+            let page_off = cursor % RAMFS_PAGE_SIZE;
+            let page = &mut self.pages[page_idx];
+            let chunk = (end - cursor).min(page.len() - page_off);
+            page[page_off..page_off + chunk].fill(0);
+            cursor += chunk;
+        }
+    }
+
     /// Resize file storage transactionally under the inode's state write lock.
-    /// Detached replacement keeps the old bytes reachable and charged until
-    /// the new allocation has been admitted, allocated, reconciled, and
-    /// committed. This also compacts capacity on truncate, preventing churn
-    /// from retaining an unbounded high-water allocation.
+    /// Existing full 4 KiB pages are retained in place; only newly added pages
+    /// and a partial tail page (<= 4 KiB) are allocated, keeping peak admission
+    /// strictly proportional to the incremental delta.
     fn resize_data(
         &mut self,
         new_len: usize,
         mount_quota: Option<&TmpfsQuota>,
     ) -> Result<(), FsError> {
-        let old_len = self.data.len();
+        let old_len = self.len;
         if new_len == old_len {
             return Ok(());
         }
@@ -403,53 +507,257 @@ impl FileState {
         };
         let transfer = heap_no_space(self.heap_charge.prepare_owner_transfer(owner.clone()))?;
 
-        // Existing boot capacity is also admitted to the caller before use.
-        if new_len > old_len && new_len <= self.data.capacity() {
+        let old_pages = self.pages.len();
+        let new_pages = Self::page_count_for(new_len);
+
+        if new_len > old_len {
+            let need_tail_grow = old_pages > 0 && {
+                let tail_idx = old_pages - 1;
+                let tail_target = Self::page_target_len(tail_idx, new_len);
+                tail_target > self.pages[tail_idx].capacity()
+            };
+            let need_index_grow = new_pages > self.pages.capacity();
+
+            let mut est_charge = 0usize;
+            if need_index_grow {
+                let idx_est = heap_no_space(mm::vec_charge_bytes::<Vec<u8>>(new_pages))?;
+                est_charge = est_charge.checked_add(idx_est).ok_or(FsError::NoSpace)?;
+            }
+            if need_tail_grow {
+                let tail_idx = old_pages - 1;
+                let tail_target = Self::page_target_len(tail_idx, new_len);
+                let tail_est = string_buffer_charge(tail_target)?;
+                est_charge = est_charge.checked_add(tail_est).ok_or(FsError::NoSpace)?;
+            }
+            for p in old_pages..new_pages {
+                let page_est = string_buffer_charge(Self::page_target_len(p, new_len))?;
+                est_charge = est_charge.checked_add(page_est).ok_or(FsError::NoSpace)?;
+            }
+
+            let mut reservation = heap_no_space(mm::heap_admission::try_reserve_owned(
+                HeapClass::RamFs,
+                est_charge,
+                owner,
+            ))?;
+
+            let mut new_index: Option<Vec<Vec<u8>>> = if need_index_grow {
+                let mut v = Vec::new();
+                v.try_reserve_exact(new_pages).map_err(|_| FsError::NoMem)?;
+                Some(v)
+            } else {
+                None
+            };
+
+            let replacement_tail: Option<(usize, Vec<u8>)> = if need_tail_grow {
+                let tail_idx = old_pages - 1;
+                let tail_target = Self::page_target_len(tail_idx, new_len);
+                let mut buf = Vec::new();
+                buf.try_reserve_exact(tail_target)
+                    .map_err(|_| FsError::NoMem)?;
+                buf.resize(tail_target, 0);
+                let old_tail = &self.pages[tail_idx];
+                buf[..old_tail.len()].copy_from_slice(old_tail);
+                let old_tail_charge = string_buffer_charge(old_tail.capacity())?;
+                Some((old_tail_charge, buf))
+            } else {
+                None
+            };
+
+            let mut added_pages: Vec<Vec<u8>> = Vec::new();
+            if new_pages > old_pages {
+                added_pages
+                    .try_reserve_exact(new_pages - old_pages)
+                    .map_err(|_| FsError::NoMem)?;
+                for p in old_pages..new_pages {
+                    let target = Self::page_target_len(p, new_len);
+                    let mut buf = Vec::new();
+                    buf.try_reserve_exact(target).map_err(|_| FsError::NoMem)?;
+                    buf.resize(target, 0);
+                    added_pages.push(buf);
+                }
+            }
+
+            let mut actual_charge = 0usize;
+            if let Some(ref idx_vec) = new_index {
+                let idx_actual =
+                    heap_no_space(mm::vec_charge_bytes::<Vec<u8>>(idx_vec.capacity()))?;
+                actual_charge = actual_charge
+                    .checked_add(idx_actual)
+                    .ok_or(FsError::NoSpace)?;
+            }
+            if let Some((_, ref tail_buf)) = replacement_tail {
+                let tail_actual = string_buffer_charge(tail_buf.capacity())?;
+                actual_charge = actual_charge
+                    .checked_add(tail_actual)
+                    .ok_or(FsError::NoSpace)?;
+            }
+            for buf in &added_pages {
+                let p_actual = string_buffer_charge(buf.capacity())?;
+                actual_charge = actual_charge
+                    .checked_add(p_actual)
+                    .ok_or(FsError::NoSpace)?;
+            }
+            heap_no_space(reservation.resize(actual_charge))?;
+
             transfer
                 .commit(&mut self.heap_charge)
                 .expect("RAMFS stable owner transfer");
-            self.data.resize(new_len, 0);
+            absorb_prepared(&mut self.heap_charge, reservation);
+
+            if let Some((old_tail_charge, tail_buf)) = replacement_tail {
+                let tail_idx = old_pages - 1;
+                let retired_tail = core::mem::replace(&mut self.pages[tail_idx], tail_buf);
+                drop(retired_tail);
+                release_deallocated(&mut self.heap_charge, old_tail_charge);
+            } else if old_pages > 0 {
+                let tail_idx = old_pages - 1;
+                let tail_target = Self::page_target_len(tail_idx, new_len);
+                if tail_target > self.pages[tail_idx].len() {
+                    self.pages[tail_idx].resize(tail_target, 0);
+                }
+            }
+
+            if let Some(mut idx_vec) = new_index.take() {
+                let old_idx_charge = if self.pages.capacity() > 0 {
+                    mm::vec_charge_bytes::<Vec<u8>>(self.pages.capacity())
+                        .expect("valid old index capacity")
+                } else {
+                    0
+                };
+                for page in self.pages.drain(..) {
+                    idx_vec.push(page);
+                }
+                for page in added_pages.drain(..) {
+                    idx_vec.push(page);
+                }
+                let retired_idx = core::mem::replace(&mut self.pages, idx_vec);
+                drop(retired_idx);
+                release_deallocated(&mut self.heap_charge, old_idx_charge);
+            } else {
+                for page in added_pages.drain(..) {
+                    self.pages.push(page);
+                }
+            }
+
+            self.len = new_len;
             growth_quota
                 .expect("RAMFS growth quota guard missing")
                 .commit();
             return Ok(());
         }
 
-        let old_capacity = self.data.capacity();
-        let old_charge = string_buffer_charge(old_capacity)?;
+        let need_tail_shrink = new_pages > 0 && {
+            let tail_idx = new_pages - 1;
+            let tail_target = Self::page_target_len(tail_idx, new_len);
+            tail_target < self.pages[tail_idx].capacity()
+        };
+        let need_index_compact = if new_pages == 0 {
+            self.pages.capacity() > 0
+        } else {
+            self.pages.capacity() > new_pages.saturating_mul(2)
+        };
 
-        let estimated_new = string_buffer_charge(new_len)?;
+        let mut est_charge = 0usize;
+        if need_tail_shrink {
+            let tail_target = Self::page_target_len(new_pages - 1, new_len);
+            est_charge = est_charge
+                .checked_add(string_buffer_charge(tail_target)?)
+                .ok_or(FsError::NoSpace)?;
+        }
+        if need_index_compact && new_pages > 0 {
+            let idx_est = heap_no_space(mm::vec_charge_bytes::<Vec<u8>>(new_pages))?;
+            est_charge = est_charge.checked_add(idx_est).ok_or(FsError::NoSpace)?;
+        }
+
         let mut reservation = heap_no_space(mm::heap_admission::try_reserve_owned(
             HeapClass::RamFs,
-            estimated_new,
+            est_charge,
             owner,
         ))?;
-        let mut replacement = Vec::new();
-        replacement
-            .try_reserve_exact(new_len)
-            .map_err(|_| FsError::NoMem)?;
-        let actual_new = string_buffer_charge(replacement.capacity())?;
-        heap_no_space(reservation.resize(actual_new))?;
-        replacement.resize(new_len, 0);
-        let preserved = core::cmp::min(old_len, new_len);
-        replacement[..preserved].copy_from_slice(&self.data[..preserved]);
+
+        let replacement_tail: Option<(usize, Vec<u8>)> = if need_tail_shrink {
+            let tail_idx = new_pages - 1;
+            let tail_target = Self::page_target_len(tail_idx, new_len);
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(tail_target)
+                .map_err(|_| FsError::NoMem)?;
+            buf.resize(tail_target, 0);
+            buf.copy_from_slice(&self.pages[tail_idx][..tail_target]);
+            let old_tail_charge = string_buffer_charge(self.pages[tail_idx].capacity())?;
+            Some((old_tail_charge, buf))
+        } else {
+            None
+        };
+
+        let mut compact_index: Option<Vec<Vec<u8>>> = if need_index_compact {
+            let mut v = Vec::new();
+            if new_pages > 0 {
+                v.try_reserve_exact(new_pages).map_err(|_| FsError::NoMem)?;
+            }
+            Some(v)
+        } else {
+            None
+        };
+
+        let mut actual_charge = 0usize;
+        if let Some((_, ref tail_buf)) = replacement_tail {
+            actual_charge = actual_charge
+                .checked_add(string_buffer_charge(tail_buf.capacity())?)
+                .ok_or(FsError::NoSpace)?;
+        }
+        if let Some(ref idx_vec) = compact_index {
+            if idx_vec.capacity() > 0 {
+                let idx_actual =
+                    heap_no_space(mm::vec_charge_bytes::<Vec<u8>>(idx_vec.capacity()))?;
+                actual_charge = actual_charge
+                    .checked_add(idx_actual)
+                    .ok_or(FsError::NoSpace)?;
+            }
+        }
+        heap_no_space(reservation.resize(actual_charge))?;
 
         transfer
             .commit(&mut self.heap_charge)
             .expect("RAMFS stable owner transfer");
         absorb_prepared(&mut self.heap_charge, reservation);
-        let retired = core::mem::replace(&mut self.data, replacement);
-        drop(retired);
-        release_deallocated(&mut self.heap_charge, old_charge);
 
-        if let Some(guard) = growth_quota {
-            guard.commit();
-        } else {
-            if let Some(q) = mount_quota {
-                q.release_bytes(old_len - new_len);
+        let mut released_pages_charge = 0usize;
+        while self.pages.len() > new_pages {
+            if let Some(dropped) = self.pages.pop() {
+                let c = string_buffer_charge(dropped.capacity()).expect("valid page capacity");
+                drop(dropped);
+                released_pages_charge += c;
             }
-            quota_release(old_len - new_len);
         }
+        release_deallocated(&mut self.heap_charge, released_pages_charge);
+
+        if let Some((old_tail_charge, tail_buf)) = replacement_tail {
+            let tail_idx = new_pages - 1;
+            let retired = core::mem::replace(&mut self.pages[tail_idx], tail_buf);
+            drop(retired);
+            release_deallocated(&mut self.heap_charge, old_tail_charge);
+        }
+
+        if let Some(mut idx_vec) = compact_index.take() {
+            let old_idx_charge = if self.pages.capacity() > 0 {
+                mm::vec_charge_bytes::<Vec<u8>>(self.pages.capacity())
+                    .expect("valid old index capacity")
+            } else {
+                0
+            };
+            for page in self.pages.drain(..) {
+                idx_vec.push(page);
+            }
+            let retired_idx = core::mem::replace(&mut self.pages, idx_vec);
+            drop(retired_idx);
+            release_deallocated(&mut self.heap_charge, old_idx_charge);
+        }
+
+        self.len = new_len;
+        if let Some(q) = mount_quota {
+            q.release_bytes(old_len - new_len);
+        }
+        quota_release(old_len - new_len);
         Ok(())
     }
 
@@ -1382,10 +1690,7 @@ impl RamFsInode {
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
             cached_write_ms: AtomicU64::new(u64::MAX),
             kind: NodeKind::File {
-                state: RwLock::new(FileState {
-                    data: Vec::new(),
-                    heap_charge: charge,
-                }),
+                state: RwLock::new(FileState::new(charge)),
             },
             detached: AtomicBool::new(false),
             parent: RwLock::new(None),
@@ -1432,10 +1737,7 @@ impl RamFsInode {
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
             cached_write_ms: AtomicU64::new(u64::MAX),
             kind: NodeKind::File {
-                state: RwLock::new(FileState {
-                    data: Vec::new(),
-                    heap_charge: charge,
-                }),
+                state: RwLock::new(FileState::new(charge)),
             },
             detached: AtomicBool::new(false),
             parent: RwLock::new(None),
@@ -2021,11 +2323,11 @@ impl Drop for RamFsInode {
         match &self.kind {
             NodeKind::File { state } => {
                 let state = state.read();
-                if !state.data.is_empty() {
+                if !state.is_empty() {
                     if let Some(ref q) = self.mount_quota {
-                        q.release_bytes(state.data.len());
+                        q.release_bytes(state.len());
                     }
-                    quota_release(state.data.len());
+                    quota_release(state.len());
                 }
             }
             NodeKind::Symlink { state } => {
@@ -2569,17 +2871,16 @@ impl Inode for RamFsInode {
         match &self.kind {
             NodeKind::File { state } => {
                 let state = state.read();
-                let data = &state.data;
                 let offset = usize::try_from(offset).map_err(|_| FsError::Invalid)?;
 
-                if offset >= data.len() {
+                if offset >= state.len() {
                     return Ok(0); // EOF
                 }
 
-                let available = data.len() - offset;
+                let available = state.len() - offset;
                 let to_read = buf.len().min(available);
                 if !self.has_cached_pages.load(Ordering::Acquire) || self.cache_id == 0 {
-                    buf[..to_read].copy_from_slice(&data[offset..offset + to_read]);
+                    state.read_slice(offset, &mut buf[..to_read]);
                 } else {
                     // Prefer resident PageCacheEntry frames so `read(2)`
                     // observes live `MAP_SHARED` writes immediately.
@@ -2611,7 +2912,7 @@ impl Inode for RamFsInode {
                             page.put();
                         }
                         if !copied_from_cache {
-                            buf[done..done + chunk].copy_from_slice(&data[cursor..cursor + chunk]);
+                            state.read_slice(cursor, &mut buf[done..done + chunk]);
                         }
                         done += chunk;
                     }
@@ -2695,21 +2996,13 @@ impl Inode for RamFsInode {
         match &self.kind {
             NodeKind::File { state } => {
                 let state = state.read();
-                let data = &state.data;
                 let offset = usize::try_from(offset).map_err(|_| FsError::Invalid)?;
-                if offset >= data.len() {
+                if offset >= state.len() {
                     return Ok(0);
                 }
-                let to_read = dst.len().min(data.len() - offset);
+                let to_read = dst.len().min(state.len() - offset);
                 if !self.has_cached_pages.load(Ordering::Acquire) || self.cache_id == 0 {
-                    // SAFETY: `to_read <= dst.len()` and `offset + to_read <= data.len()`.
-                    unsafe {
-                        fast_copy_bytes_nonoverlapping(
-                            dst.as_mut_ptr().cast::<u8>(),
-                            data.as_ptr().add(offset),
-                            to_read,
-                        );
-                    }
+                    state.read_uninit(offset, &mut dst[..to_read]);
                     return Ok(to_read);
                 }
                 let mut done = 0usize;
@@ -2739,13 +3032,7 @@ impl Inode for RamFsInode {
                         page.put();
                     }
                     if !copied_from_cache {
-                        unsafe {
-                            core::ptr::copy_nonoverlapping(
-                                data.as_ptr().add(cursor),
-                                dst.as_mut_ptr().cast::<u8>().add(done),
-                                chunk,
-                            );
-                        }
+                        state.read_uninit(cursor, &mut dst[done..done + chunk]);
                     }
                     done += chunk;
                 }
@@ -2832,7 +3119,7 @@ impl Inode for RamFsInode {
             NodeKind::File { state } => {
                 let mut state = state.write();
                 let offset = usize::try_from(offset).map_err(|_| FsError::Invalid)?;
-                let current_len = state.data.len();
+                let current_len = state.len();
 
                 // Expand file if needed (with checked addition)
                 let required_len = offset.checked_add(data_in.len()).ok_or(FsError::Invalid)?;
@@ -2859,14 +3146,8 @@ impl Inode for RamFsInode {
                     state.claim_for_write()?;
                 }
 
-                // Write data (in-place, no allocation)
-                unsafe {
-                    fast_copy_bytes_nonoverlapping(
-                        state.data.as_mut_ptr().add(offset),
-                        data_in.as_ptr(),
-                        data_in.len(),
-                    );
-                }
+                // Write data across 4 KiB chunks (in-place, no allocation)
+                state.write_slice(offset, data_in);
                 self.publish_write_to_page_cache(offset, data_in);
 
                 // Update metadata (skip `meta.write()` on same-ms in-place overwrites).
@@ -2875,7 +3156,7 @@ impl Inode for RamFsInode {
                     || self.cached_write_ms.load(Ordering::Acquire) != now_ms
                 {
                     let mut meta = self.meta.write();
-                    meta.size = state.data.len() as u64;
+                    meta.size = state.len() as u64;
                     let now = TimeSpec::from_ms(now_ms);
                     meta.mtime = now;
                     meta.ctime = now;
@@ -2915,7 +3196,7 @@ impl Inode for RamFsInode {
             NodeKind::File { state } => {
                 // Lock file data (inode-level) for atomic EOF + write
                 let mut state = state.write();
-                let offset = state.data.len();
+                let offset = state.len();
                 let required_len = offset.checked_add(data_in.len()).ok_or(FsError::Invalid)?;
 
                 // Enforce memfd write/grow seals atomically under FileState write lock.
@@ -2939,12 +3220,12 @@ impl Inode for RamFsInode {
                 }
 
                 // Write data at EOF
-                state.data[offset..required_len].copy_from_slice(data_in);
+                state.write_slice(offset, data_in);
                 self.publish_write_to_page_cache(offset, data_in);
 
                 // Update metadata
                 let mut meta = self.meta.write();
-                meta.size = state.data.len() as u64;
+                meta.size = state.len() as u64;
                 let now = TimeSpec::now();
                 meta.mtime = now;
                 meta.ctime = now;
@@ -2989,7 +3270,7 @@ impl Inode for RamFsInode {
                 }
 
                 let mut state = state.write();
-                let old_len = state.data.len();
+                let old_len = state.len();
 
                 // Enforce memfd shrink/grow seals atomically under FileState write lock.
                 if let Some(ref seal_lock) = self.memfd_seals {
@@ -3046,7 +3327,7 @@ impl Inode for RamFsInode {
             NodeKind::File { state } => {
                 let end_u64 = offset.checked_add(len).ok_or(FsError::Invalid)?;
                 let mut state = state.write();
-                let old_len = state.data.len();
+                let old_len = state.len();
 
                 // Enforce memfd write/future-write/grow seals atomically under
                 // the inode write lock, even when KEEP_SIZE or offset >= old_len.
@@ -3071,12 +3352,12 @@ impl Inode for RamFsInode {
                 }
 
                 if punch_hole || zero_range {
-                    let cur_len = state.data.len();
+                    let cur_len = state.len();
                     let start = usize::try_from(offset).unwrap_or(cur_len).min(cur_len);
                     let end = usize::try_from(end_u64).unwrap_or(cur_len).min(cur_len);
                     if start < end {
                         state.claim_for_write()?;
-                        state.data[start..end].fill(0);
+                        state.fill_zero(start, end);
                         self.zero_page_cache_range(start, end);
                         mutated = true;
                     }
@@ -3084,7 +3365,7 @@ impl Inode for RamFsInode {
 
                 if mutated {
                     let mut meta = self.meta.write();
-                    meta.size = state.data.len() as u64;
+                    meta.size = state.len() as u64;
                     let now = TimeSpec::now();
                     meta.mtime = now;
                     meta.ctime = now;
@@ -3173,15 +3454,10 @@ impl Inode for RamFsInode {
                         core::ptr::write_bytes(virt, 0, mm::PAGE_SIZE);
                     }
                     let state = state_lock.read();
-                    let page_start = (page_index as usize).saturating_mul(mm::PAGE_SIZE);
-                    if page_start < state.data.len() {
-                        let copy_len = (state.data.len() - page_start).min(mm::PAGE_SIZE);
+                    if let Some(page_buf) = state.pages.get(page_index as usize) {
+                        let copy_len = page_buf.len().min(mm::PAGE_SIZE);
                         unsafe {
-                            core::ptr::copy_nonoverlapping(
-                                state.data[page_start..].as_ptr(),
-                                virt,
-                                copy_len,
-                            );
+                            core::ptr::copy_nonoverlapping(page_buf.as_ptr(), virt, copy_len);
                         }
                     }
                 }
@@ -3219,11 +3495,11 @@ impl Inode for RamFsInode {
         let page_start = usize::try_from(page_index.saturating_mul(mm::PAGE_SIZE as u64))
             .map_err(|_| FsError::Invalid)?;
         let mut state = state_lock.write();
-        if page_start < state.data.len() {
-            let valid_len = (state.data.len() - page_start).min(mm::PAGE_SIZE);
+        if page_start < state.len() {
+            let valid_len = (state.len() - page_start).min(mm::PAGE_SIZE);
             if valid_len > 0 {
                 state.claim_for_write()?;
-                state.data[page_start..page_start + valid_len].copy_from_slice(&tmp[..valid_len]);
+                state.write_slice(page_start, &tmp[..valid_len]);
                 let mut meta = self.meta.write();
                 let now = TimeSpec::now();
                 meta.mtime = now;
