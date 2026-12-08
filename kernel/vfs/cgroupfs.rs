@@ -886,6 +886,10 @@ impl CgroupDirInode {
     fn lookup_child(&self, fs_id: u64, name: &str) -> Result<Arc<dyn Inode>, FsError> {
         // First, check if it's a control file
         if let Some(kind) = CtrlKind::from_filename(name) {
+            // Linux CFTYPE_NOT_ON_ROOT: `cgroup.kill` does not exist on root cgroup.
+            if self.cgroup_id == 0 && kind == CtrlKind::Kill {
+                return Err(FsError::NotFound);
+            }
             // Check if the required controller is enabled
             if let Some(required) = kind.required_controller() {
                 let cgroup = cgroup::lookup_cgroup(self.cgroup_id).ok_or(FsError::NotFound)?;
@@ -952,6 +956,9 @@ impl CgroupDirInode {
         let mut selected = None;
         let mut visible = 0usize;
         for kind in CtrlKind::all().iter().copied() {
+            if self.cgroup_id == 0 && kind == CtrlKind::Kill {
+                continue;
+            }
             let enabled = kind
                 .required_controller()
                 .map_or(true, |required| controllers.contains(required));
@@ -1101,11 +1108,9 @@ impl CgroupCtrlInode {
         Ok(self.format_content(&cgroup))
     }
 
-    /// Format `cpu.stat` into a fixed stack buffer without heap allocation.
-    fn format_cpu_stat_stack(
-        stats: &kernel_core::cgroup::CgroupStatsSnapshot,
-        out: &mut [u8; 256],
-    ) -> usize {
+    /// Format bounded control files directly into a fixed stack buffer without
+    /// any heap allocation (fail-safe under OOM). Returns `Some(len)` if handled.
+    fn format_control_stack(&self, cgroup: &CgroupArc, out: &mut [u8; 512]) -> Option<usize> {
         struct StackWriter<'a> {
             buf: &'a mut [u8],
             len: usize,
@@ -1120,21 +1125,165 @@ impl CgroupCtrlInode {
                 Ok(())
             }
         }
-        let usage_usec = stats.cpu_time_ns / 1_000;
-        let throttled_usec = stats.cpu_throttled_ns / 1_000;
         let mut w = StackWriter { buf: out, len: 0 };
-        let _ = core::fmt::write(
-            &mut w,
-            format_args!(
-                "usage_usec {}\nuser_usec {}\nsystem_usec 0\nnr_periods {}\nnr_throttled {}\nthrottled_usec {}\n",
-                usage_usec,
-                usage_usec,
-                stats.cpu_nr_periods,
-                stats.cpu_nr_throttled,
-                throttled_usec
-            ),
-        );
-        w.len
+        match self.kind {
+            CtrlKind::CpuStat => {
+                let stats = cgroup.get_stats();
+                let usage_usec = stats.cpu_time_ns / 1_000;
+                let throttled_usec = stats.cpu_throttled_ns / 1_000;
+                let _ = core::fmt::write(
+                    &mut w,
+                    format_args!(
+                        "usage_usec {}\nuser_usec {}\nsystem_usec 0\nnr_periods {}\nnr_throttled {}\nthrottled_usec {}\n",
+                        usage_usec,
+                        usage_usec,
+                        stats.cpu_nr_periods,
+                        stats.cpu_nr_throttled,
+                        throttled_usec
+                    ),
+                );
+                Some(w.len)
+            }
+            CtrlKind::Events => {
+                let stats = cgroup.get_stats();
+                let populated = usize::from(stats.pids_current > 0);
+                let frozen = usize::from(cgroup.is_effectively_frozen());
+                let _ = core::fmt::write(
+                    &mut w,
+                    format_args!("populated {}\nfrozen {}\n", populated, frozen),
+                );
+                Some(w.len)
+            }
+            CtrlKind::Freeze => {
+                let _ = core::fmt::write(
+                    &mut w,
+                    format_args!("{}\n", usize::from(cgroup.is_self_frozen())),
+                );
+                Some(w.len)
+            }
+            CtrlKind::Type => {
+                let _ = core::fmt::write(&mut w, format_args!("domain\n"));
+                Some(w.len)
+            }
+            CtrlKind::MemoryEvents => {
+                let stats = cgroup.get_stats();
+                let _ = core::fmt::write(
+                    &mut w,
+                    format_args!(
+                        "low {}\nhigh {}\nmax {}\noom {}\noom_kill {}\n",
+                        stats.memory_events_low,
+                        stats.memory_events_high,
+                        stats.memory_events_max,
+                        stats.memory_events_max,
+                        stats.memory_events_oom_kill
+                    ),
+                );
+                Some(w.len)
+            }
+            CtrlKind::PidsEvents => {
+                let stats = cgroup.get_stats();
+                let _ = core::fmt::write(&mut w, format_args!("max {}\n", stats.pids_events_max));
+                Some(w.len)
+            }
+            CtrlKind::Stat => {
+                let nr_desc = cgroup.count_descendants();
+                let _ = core::fmt::write(
+                    &mut w,
+                    format_args!("nr_descendants {}\nnr_dying_descendants 0\n", nr_desc),
+                );
+                Some(w.len)
+            }
+            CtrlKind::CpuPressure => {
+                let snap = cgroup.psi_snapshot(cgroup::PsiResource::Cpu);
+                // Root cgroup cpu.pressure matches /proc/pressure/cpu (`some`-only).
+                write_psi_to(&mut w, &snap, self.cgroup_id != 0);
+                Some(w.len)
+            }
+            CtrlKind::MemoryPressure => {
+                let snap = cgroup.psi_snapshot(cgroup::PsiResource::Memory);
+                write_psi_to(&mut w, &snap, true);
+                Some(w.len)
+            }
+            CtrlKind::IoPressure => {
+                let snap = cgroup.psi_snapshot(cgroup::PsiResource::Io);
+                write_psi_to(&mut w, &snap, true);
+                Some(w.len)
+            }
+            CtrlKind::MemoryStat => {
+                let stats = cgroup.get_stats();
+                let anon = stats.memory_current.saturating_sub(stats.kmem_current);
+                let kernel = stats.kmem_current.saturating_add(stats.vfs_dir_current);
+                let _ = core::fmt::write(
+                    &mut w,
+                    format_args!(
+                        "anon {}\nfile 0\nkernel {}\nkernel_stack 0\npagetables 0\nsock 0\nslab {}\ninactive_anon {}\nactive_anon 0\ninactive_file 0\nactive_file 0\nunevictable 0\npgfault 0\npgmajfault 0\n",
+                        anon, kernel, stats.vfs_dir_current, anon
+                    ),
+                );
+                Some(w.len)
+            }
+            CtrlKind::MemoryPeak => {
+                let stats = cgroup.get_stats();
+                let _ = core::fmt::write(&mut w, format_args!("{}\n", stats.memory_peak));
+                Some(w.len)
+            }
+            CtrlKind::MemoryMin => {
+                let limits = cgroup.limits();
+                match limits.memory_min {
+                    Some(v) if v == u64::MAX => {
+                        let _ = core::fmt::write(&mut w, format_args!("max\n"));
+                    }
+                    Some(v) => {
+                        let _ = core::fmt::write(&mut w, format_args!("{}\n", v));
+                    }
+                    None => {
+                        let _ = core::fmt::write(&mut w, format_args!("0\n"));
+                    }
+                }
+                Some(w.len)
+            }
+            CtrlKind::MemoryLow => {
+                let limits = cgroup.limits();
+                match limits.memory_low {
+                    Some(v) if v == u64::MAX => {
+                        let _ = core::fmt::write(&mut w, format_args!("max\n"));
+                    }
+                    Some(v) => {
+                        let _ = core::fmt::write(&mut w, format_args!("{}\n", v));
+                    }
+                    None => {
+                        let _ = core::fmt::write(&mut w, format_args!("0\n"));
+                    }
+                }
+                Some(w.len)
+            }
+            CtrlKind::MemoryOomGroup => {
+                let limits = cgroup.limits();
+                let _ = core::fmt::write(
+                    &mut w,
+                    format_args!(
+                        "{}\n",
+                        usize::from(limits.memory_oom_group.unwrap_or(false))
+                    ),
+                );
+                Some(w.len)
+            }
+            CtrlKind::PidsPeak => {
+                let stats = cgroup.get_stats();
+                let _ = core::fmt::write(&mut w, format_args!("{}\n", stats.pids_peak));
+                Some(w.len)
+            }
+            CtrlKind::CpuWeightNice => {
+                let limits = cgroup.limits();
+                let weight = limits.cpu_weight.unwrap_or(100);
+                let _ = core::fmt::write(
+                    &mut w,
+                    format_args!("{}\n", cgroup::nice_from_cpu_weight(weight)),
+                );
+                Some(w.len)
+            }
+            _ => None,
+        }
     }
 
     /// Formatting only; callers must authorize before exposing these values.
@@ -1251,9 +1400,27 @@ impl CgroupCtrlInode {
                 None => String::from("max\n"),
             },
             CtrlKind::VfsDirCurrent => format!("{}\n", stats.vfs_dir_current),
-            CtrlKind::CpuStat => {
-                let mut stack_buf = [0u8; 256];
-                let len = Self::format_cpu_stat_stack(&stats, &mut stack_buf);
+            CtrlKind::CpuStat
+            | CtrlKind::Events
+            | CtrlKind::Freeze
+            | CtrlKind::Type
+            | CtrlKind::MemoryEvents
+            | CtrlKind::PidsEvents
+            | CtrlKind::Stat
+            | CtrlKind::CpuPressure
+            | CtrlKind::MemoryPressure
+            | CtrlKind::IoPressure
+            | CtrlKind::MemoryStat
+            | CtrlKind::MemoryPeak
+            | CtrlKind::MemoryMin
+            | CtrlKind::MemoryLow
+            | CtrlKind::MemoryOomGroup
+            | CtrlKind::PidsPeak
+            | CtrlKind::CpuWeightNice => {
+                let mut stack_buf = [0u8; 512];
+                let len = self
+                    .format_control_stack(cgroup, &mut stack_buf)
+                    .unwrap_or(0);
                 let mut s = String::new();
                 if s.try_reserve_exact(len).is_ok() {
                     if let Ok(text) = core::str::from_utf8(&stack_buf[..len]) {
@@ -1262,24 +1429,6 @@ impl CgroupCtrlInode {
                 }
                 s
             }
-            CtrlKind::Events => {
-                let populated = usize::from(stats.pids_current > 0);
-                let frozen = usize::from(cgroup.is_effectively_frozen());
-                format!("populated {}\nfrozen {}\n", populated, frozen)
-            }
-            CtrlKind::Freeze => {
-                if cgroup.is_self_frozen() {
-                    String::from("1\n")
-                } else {
-                    String::from("0\n")
-                }
-            }
-            CtrlKind::Type => String::from("domain\n"),
-            CtrlKind::MemoryEvents => format!(
-                "low 0\nhigh {}\nmax {}\noom {}\noom_kill 0\n",
-                stats.memory_events_high, stats.memory_events_max, stats.memory_events_max
-            ),
-            CtrlKind::PidsEvents => format!("max {}\n", stats.pids_events_max),
             CtrlKind::CpusetCpus => {
                 let mask =
                     get_cpuset_override(&CGROUP_CPUSET_CPUS, self.cgroup_id).unwrap_or_else(|| {
@@ -1325,50 +1474,6 @@ impl CgroupCtrlInode {
                     .unwrap_or_else(|_| String::from("0\n"))
             }
             CtrlKind::Kill => String::new(),
-            CtrlKind::Stat => {
-                let nr_desc = cgroup.count_descendants();
-                format!("nr_descendants {}\nnr_dying_descendants 0\n", nr_desc)
-            }
-            CtrlKind::CpuPressure => {
-                format_psi_string(&cgroup.psi_snapshot(cgroup::PsiResource::Cpu))
-            }
-            CtrlKind::MemoryPressure => {
-                format_psi_string(&cgroup.psi_snapshot(cgroup::PsiResource::Memory))
-            }
-            CtrlKind::IoPressure => {
-                format_psi_string(&cgroup.psi_snapshot(cgroup::PsiResource::Io))
-            }
-            CtrlKind::MemoryStat => {
-                let anon = stats.memory_current.saturating_sub(stats.kmem_current);
-                let kernel = stats.kmem_current.saturating_add(stats.vfs_dir_current);
-                format!(
-                    "anon {}\nfile 0\nkernel {}\nkernel_stack 0\npagetables 0\nsock 0\nslab {}\ninactive_anon {}\nactive_anon 0\ninactive_file 0\nactive_file 0\nunevictable 0\npgfault 0\npgmajfault 0\n",
-                    anon, kernel, stats.vfs_dir_current, anon
-                )
-            }
-            CtrlKind::MemoryPeak => format!("{}\n", stats.memory_peak),
-            CtrlKind::MemoryMin => match limits.memory_min {
-                Some(v) if v == u64::MAX => String::from("max\n"),
-                Some(v) => format!("{}\n", v),
-                None => String::from("0\n"),
-            },
-            CtrlKind::MemoryLow => match limits.memory_low {
-                Some(v) if v == u64::MAX => String::from("max\n"),
-                Some(v) => format!("{}\n", v),
-                None => String::from("0\n"),
-            },
-            CtrlKind::MemoryOomGroup => {
-                if limits.memory_oom_group.unwrap_or(false) {
-                    String::from("1\n")
-                } else {
-                    String::from("0\n")
-                }
-            }
-            CtrlKind::PidsPeak => format!("{}\n", stats.pids_peak),
-            CtrlKind::CpuWeightNice => {
-                let weight = limits.cpu_weight.unwrap_or(100);
-                format!("{}\n", cgroup::nice_from_cpu_weight(weight))
-            }
         }
     }
 
@@ -1575,7 +1680,9 @@ impl CgroupCtrlInode {
                         _ => FsError::Invalid,
                     });
                 }
-                if let Err(error) = cgroup::try_charge_memory(self.cgroup_id, total_charged_bytes) {
+                if let Err(error) =
+                    cgroup::try_charge_memory_precharge(self.cgroup_id, total_charged_bytes)
+                {
                     cgroup::uncharge_fds(self.cgroup_id, fd_count);
                     drop(proc_guard);
                     return Err(match error {
@@ -1601,7 +1708,8 @@ impl CgroupCtrlInode {
                     });
                 }
 
-                // Membership is committed; only now release the source copies.
+                // Membership is committed; update destination memory.peak and release source copies.
+                cgroup::commit_memory_peak(self.cgroup_id);
                 cgroup::uncharge_memory(from_id, total_charged_bytes);
                 cgroup::uncharge_fds(from_id, fd_count);
 
@@ -1815,9 +1923,15 @@ impl CgroupCtrlInode {
                 })
             }
             CtrlKind::CpuPressure | CtrlKind::MemoryPressure | CtrlKind::IoPressure => {
-                cgroup::parse_psi_trigger(data)
-                    .map(|_| ())
-                    .map_err(|_| FsError::Invalid)
+                if data.is_empty() || data.len() > 64 {
+                    return Err(FsError::Invalid);
+                }
+                let (is_full, _, _) =
+                    cgroup::parse_psi_trigger(data).map_err(|_| FsError::Invalid)?;
+                if self.kind == CtrlKind::CpuPressure && self.cgroup_id == 0 && is_full {
+                    return Err(FsError::Invalid);
+                }
+                Ok(())
             }
             CtrlKind::MemoryPeak => {
                 cgroup.reset_memory_peak();
@@ -1868,7 +1982,7 @@ impl CgroupCtrlInode {
             }
             CtrlKind::CpuWeightNice => {
                 let nice: i32 = data.parse().map_err(|_| FsError::Invalid)?;
-                let weight = cgroup::cpu_weight_from_nice(nice).map_err(|_| FsError::Invalid)?;
+                let weight = cgroup::cpu_weight_from_nice(nice).map_err(|_| FsError::Range)?;
                 let limits = CgroupLimits {
                     cpu_weight: Some(weight),
                     ..Default::default()
@@ -1967,12 +2081,10 @@ impl Inode for CgroupCtrlInode {
         if self.kind.is_writeonly() {
             return Err(FsError::PermDenied);
         }
-        if self.kind == CtrlKind::CpuStat {
-            // Stack-formatted zero-allocation read path for `cpu.stat`.
-            let cgroup = self.authorized_cgroup()?;
-            let stats = cgroup.get_stats();
-            let mut stack_buf = [0u8; 256];
-            let len = Self::format_cpu_stat_stack(&stats, &mut stack_buf);
+        let cgroup = self.authorized_cgroup()?;
+        let mut stack_buf = [0u8; 512];
+        if let Some(len) = self.format_control_stack(&cgroup, &mut stack_buf) {
+            // Stack-formatted zero-allocation read path for all bounded control files.
             let content_bytes = &stack_buf[..len];
             if offset as usize >= content_bytes.len() {
                 return Ok(0);
@@ -1983,7 +2095,7 @@ impl Inode for CgroupCtrlInode {
             buf[..n].copy_from_slice(&content_bytes[start..end]);
             return Ok(n);
         }
-        let content = self.read_content()?;
+        let content = self.format_content(&cgroup);
         let content_bytes = content.as_bytes();
 
         if offset as usize >= content_bytes.len() {
@@ -1998,7 +2110,17 @@ impl Inode for CgroupCtrlInode {
         Ok(len)
     }
 
-    fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+    fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        if matches!(
+            self.kind,
+            CtrlKind::Kill
+                | CtrlKind::CpuPressure
+                | CtrlKind::MemoryPressure
+                | CtrlKind::IoPressure
+        ) && offset != 0
+        {
+            return Err(FsError::Invalid);
+        }
         // Convert to string and write
         let content = core::str::from_utf8(data).map_err(|_| FsError::Invalid)?;
         self.write_content(content)?;
@@ -2018,24 +2140,35 @@ impl Inode for CgroupCtrlInode {
 // Helper Functions
 // ============================================================================
 
-fn format_psi_string(snap: &cgroup::PsiSnapshot) -> String {
-    format!(
-        "some avg10={}.{:02} avg60={}.{:02} avg300={}.{:02} total={}\nfull avg10={}.{:02} avg60={}.{:02} avg300={}.{:02} total={}\n",
-        snap.some_avg10.0,
-        snap.some_avg10.1,
-        snap.some_avg60.0,
-        snap.some_avg60.1,
-        snap.some_avg300.0,
-        snap.some_avg300.1,
-        snap.some_total_us,
-        snap.full_avg10.0,
-        snap.full_avg10.1,
-        snap.full_avg60.0,
-        snap.full_avg60.1,
-        snap.full_avg300.0,
-        snap.full_avg300.1,
-        snap.full_total_us
-    )
+fn write_psi_to<W: core::fmt::Write>(w: &mut W, snap: &cgroup::PsiSnapshot, include_full: bool) {
+    let _ = core::fmt::write(
+        w,
+        format_args!(
+            "some avg10={}.{:02} avg60={}.{:02} avg300={}.{:02} total={}\n",
+            snap.some_avg10.0,
+            snap.some_avg10.1,
+            snap.some_avg60.0,
+            snap.some_avg60.1,
+            snap.some_avg300.0,
+            snap.some_avg300.1,
+            snap.some_total_us,
+        ),
+    );
+    if include_full {
+        let _ = core::fmt::write(
+            w,
+            format_args!(
+                "full avg10={}.{:02} avg60={}.{:02} avg300={}.{:02} total={}\n",
+                snap.full_avg10.0,
+                snap.full_avg10.1,
+                snap.full_avg60.0,
+                snap.full_avg60.1,
+                snap.full_avg300.0,
+                snap.full_avg300.1,
+                snap.full_total_us,
+            ),
+        );
+    }
 }
 
 fn can_access_control(cgroup: &CgroupArc, host_euid: Option<u32>, has_cap_admin: bool) -> bool {

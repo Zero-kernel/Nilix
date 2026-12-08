@@ -1909,6 +1909,45 @@ pub fn send_signal_tgsigqueueinfo(
     )
 }
 
+/// Post a deferred fatal `SIGKILL` to `pid` without ever diverging inline.
+///
+/// Unlike `send_signal(..., Signal::SIGKILL)`, this helper NEVER calls
+/// `terminate_group_self_and_halt()` directly when `pid == current_pid()`.
+/// Instead it publishes `pending_kill` + `group_fatal = true` under the PCB lock
+/// and completes the scheduler kick after dropping the lock, so callers holding
+/// VFS/file locks (such as `cgroup.kill` inside `FileHandle::write`) unwind and
+/// release all locks/allocations cleanly before terminating at syscall return.
+pub(crate) fn post_deferred_sigkill(pid: ProcessId) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let Some(proc_arc) = process::get_process(pid) else {
+        return false;
+    };
+    let post = {
+        let mut proc = proc_arc.lock();
+        if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated) {
+            return false;
+        }
+        let code = signal_exit_code(Signal::SIGKILL);
+        let post = process::request_process_exit_locked(&mut proc, code, crate::get_ticks());
+        if post != process::FatalExitPost::None {
+            proc.group_fatal = true;
+            if proc.tracer_pid.is_some() && proc.term_sig == 0 {
+                proc.term_sig = Signal::SIGKILL.as_u8();
+            }
+        }
+        post
+    };
+    if post == process::FatalExitPost::None {
+        return false;
+    }
+    if crate::event_fd::has_active_signalfds() {
+        crate::event_fd::notify_signalfds_for_signal(Signal::SIGKILL);
+    }
+    process::finish_process_exit_request(post)
+}
+
 /// Kernel-authoritative signal delivery — bypasses POSIX permission checks.
 ///
 /// Only callable from kernel-internal paths that require unconditional authority:

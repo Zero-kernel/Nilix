@@ -27219,8 +27219,10 @@ mod process_arc_freelist_tests {
 /// or credential object is deferred to a later allocator-failure poll.
 pub fn oom_snapshot() -> Option<mm::OomProcessInfo> {
     let table = PROCESS_TABLE.try_lock()?;
-    let mut best = None;
-    let mut best_score = i64::MIN;
+    let mut best_unprotected: Option<mm::OomProcessInfo> = None;
+    let mut best_unprotected_score = i64::MIN;
+    let mut best_low_protected: Option<(mm::OomProcessInfo, crate::cgroup::CgroupId)> = None;
+    let mut best_low_protected_score = i64::MIN;
 
     for process in table.iter().flatten() {
         let proc = match process.try_lock() {
@@ -27228,6 +27230,12 @@ pub fn oom_snapshot() -> Option<mm::OomProcessInfo> {
             None => continue,
         };
         if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated) {
+            continue;
+        }
+
+        // Respect cgroup v2 memory.min (hard protection) and memory.low (best-effort protection).
+        let protection = crate::cgroup::memory_protection_state(proc.cgroup_id);
+        if protection == crate::cgroup::MemoryProtection::MinProtected {
             continue;
         }
 
@@ -27247,6 +27255,7 @@ pub fn oom_snapshot() -> Option<mm::OomProcessInfo> {
             (creds.uid, creds.gid)
         };
 
+        let cgroup_id = proc.cgroup_id;
         let candidate = mm::OomProcessInfo {
             pid: proc.pid,
             generation: proc.generation,
@@ -27260,13 +27269,25 @@ pub fn oom_snapshot() -> Option<mm::OomProcessInfo> {
             is_kernel_thread: proc.memory_space == 0,
         };
         let score = mm::score_oom_process(&candidate);
-        if score > best_score {
-            best_score = score;
-            best = Some(candidate);
+        if protection == crate::cgroup::MemoryProtection::LowProtected {
+            if score > best_low_protected_score {
+                best_low_protected_score = score;
+                best_low_protected = Some((candidate, cgroup_id));
+            }
+        } else if score > best_unprotected_score {
+            best_unprotected_score = score;
+            best_unprotected = Some(candidate);
         }
     }
 
-    best
+    if best_unprotected.is_some() {
+        best_unprotected
+    } else if let Some((candidate, cgroup_id)) = best_low_protected {
+        crate::cgroup::record_memory_low_event(cgroup_id);
+        Some(candidate)
+    } else {
+        None
+    }
 }
 
 /// Post a generation-bound deferred exit request for the selected OOM victim.
@@ -27285,6 +27306,7 @@ pub fn oom_kill(pid: ProcessId, generation: u64, exit_code: i32) -> bool {
         return false;
     }
 
+    let victim_cgroup_id = proc.cgroup_id;
     let post = request_process_exit_locked(&mut proc, exit_code, crate::get_ticks());
     // The threads share the victim's memory, so killing one
     // frees nothing; its teardown ends the whole group.
@@ -27292,7 +27314,11 @@ pub fn oom_kill(pid: ProcessId, generation: u64, exit_code: i32) -> bool {
         proc.group_fatal = true;
     }
     drop(proc);
-    finish_process_exit_request(post)
+    let killed = finish_process_exit_request(post);
+    if killed {
+        crate::cgroup::on_oom_kill_event(victim_cgroup_id, pid, exit_code);
+    }
+    killed
 }
 
 /// OOM killer 调用的时间戳函数
