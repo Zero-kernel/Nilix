@@ -1964,8 +1964,18 @@ extern "C" fn general_protection_fault_handler(
         return;
     }
 
-    // Only output RIP in debug builds to prevent leaking kernel addresses
-    #[cfg(debug_assertions)]
+    // Address-bearing details are enabled only in the dedicated CI image.
+    // Use the SMP-aware writer so concurrent CPU faults cannot corrupt records.
+    #[cfg(feature = "ci_fault_diagnostics")]
+    drivers::vga_buffer::serial_print(format_args!(
+        "\n[GPF-DETAIL] cpu={} error={:#018x} rip={:#018x} cs={:#06x} rflags={:#018x}\n",
+        cpu_local::try_current_cpu_id_gs_fast().unwrap_or_else(cpu_local::current_cpu_id),
+        error_code,
+        stack_frame.instruction_pointer.as_u64(),
+        stack_frame.code_segment.0,
+        stack_frame.cpu_flags.bits(),
+    ));
+    #[cfg(all(debug_assertions, not(feature = "ci_fault_diagnostics")))]
     unsafe {
         serial_write_str("\n[GPF] error=");
         serial_write_hex(error_code);
@@ -1973,7 +1983,7 @@ extern "C" fn general_protection_fault_handler(
         serial_write_hex(stack_frame.instruction_pointer.as_u64());
         serial_write_str("\n");
     }
-    #[cfg(not(debug_assertions))]
+    #[cfg(all(not(debug_assertions), not(feature = "ci_fault_diagnostics")))]
     unsafe {
         serial_write_str("\n[GPF] error=");
         serial_write_hex(error_code);
@@ -1993,14 +2003,29 @@ extern "C" fn general_protection_fault_handler(
 /// Both traces take the serial console lock; they are not fatal
 /// paths (an unresolved user fault ends in a kill).
 #[inline(always)]
-fn trace_unresolved_page_fault(error_code: PageFaultErrorCode) {
-    #[cfg(not(debug_assertions))]
+fn trace_unresolved_page_fault(
+    error_code: PageFaultErrorCode,
+    stack_frame: &InterruptStackFrameValue,
+    fault_addr: usize,
+    cpu: usize,
+) {
+    #[cfg(feature = "ci_fault_diagnostics")]
+    drivers::vga_buffer::serial_print(format_args!(
+        "\n[PF-DETAIL] cpu={} cr2={:#018x} error={:#018x} rip={:#018x} cs={:#06x} rflags={:#018x}\n",
+        cpu,
+        fault_addr,
+        error_code.bits(),
+        stack_frame.instruction_pointer.as_u64(),
+        stack_frame.code_segment.0,
+        stack_frame.cpu_flags.bits(),
+    ));
+    #[cfg(all(not(debug_assertions), not(feature = "ci_fault_diagnostics")))]
     drivers::vga_buffer::serial_print(format_args!(
         "\n[PF ENTRY] err={:#018x}\n",
         error_code.bits()
     ));
     #[cfg(debug_assertions)]
-    let _ = error_code;
+    let _ = (error_code, stack_frame, fault_addr, cpu);
 }
 
 /// #PF - Page Fault (页错误)
@@ -2323,7 +2348,7 @@ extern "C" fn page_fault_handler(stack_frame: &mut InterruptStackFrameValue, raw
             return;
         }
 
-        trace_unresolved_page_fault(error_code);
+        trace_unresolved_page_fault(error_code, stack_frame, fault_addr, cpu);
         // Fallback: no exception-table entry for this RIP.
         // Keep old kill behavior to avoid a user-triggerable kernel panic
         // if a non-annotated access slips in.
@@ -2400,7 +2425,7 @@ extern "C" fn page_fault_handler(stack_frame: &mut InterruptStackFrameValue, raw
 
     // Every resolving path (copy-on-write, shared-anonymous and stack demand
     // faults, usercopy fixups) has returned by now.
-    trace_unresolved_page_fault(error_code);
+    trace_unresolved_page_fault(error_code, stack_frame, fault_addr, cpu);
 
     // 【安全修复 S-3】检查是否为用户态触发的用户空间缺页
     // USER_MODE 标志表示 CPU 在 Ring 3（用户态）时触发了缺页
