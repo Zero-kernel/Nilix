@@ -4315,6 +4315,17 @@ impl kernel_core::process::MmapFileBacking for VfsMmapBacking {
             return Err(err);
         }
         if writable {
+            // Dekker pair with `try_new_exec_backing`: after publishing our
+            // writable MAP_SHARED count, verify no concurrent demand-exec
+            // write-denial became active (`i_writecount < 0`).
+            core::sync::atomic::fence(Ordering::SeqCst);
+            if self.inode.is_write_denied() {
+                self.inode.mmap_shared_detach_with_mode(true);
+                if reserved {
+                    self.release_mount_writer();
+                }
+                return Err(SyscallError::EBUSY);
+            }
             crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
         }
         Ok(())
@@ -4334,6 +4345,17 @@ impl kernel_core::process::MmapFileBacking for VfsMmapBacking {
                 self.release_mount_writer();
             }
             return Err(err);
+        }
+        // Dekker pair with `try_new_exec_backing`: after publishing the
+        // upgraded writable MAP_SHARED count, reject if a concurrent
+        // demand-exec write-denial became active (`i_writecount < 0`).
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if self.inode.is_write_denied() {
+            self.inode.mmap_shared_rollback_writable();
+            if reserved {
+                self.release_mount_writer();
+            }
+            return Err(SyscallError::EBUSY);
         }
         crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
         Ok(())

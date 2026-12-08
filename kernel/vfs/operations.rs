@@ -360,7 +360,9 @@ fn try_open_demand_exec_image(
         stat.size,
     ) {
         Ok(b) => b,
-        Err(SyscallError::EBUSY | SyscallError::EOPNOTSUPP) => return Ok(None),
+        Err(SyscallError::EBUSY | SyscallError::EOPNOTSUPP | SyscallError::ENOSYS) => {
+            return Ok(None);
+        }
         Err(e) => return Err(e),
     };
     let live_stat = inode.stat().map_err(fs_error_to_syscall)?;
@@ -4836,9 +4838,7 @@ impl Vfs {
         if stat.mode.is_dir() {
             return Err(FsError::IsDir);
         }
-        if resolved.inode.is_write_denied()
-            || kernel_core::swap::is_active_swap_inode(stat.dev, stat.ino)
-        {
+        if kernel_core::swap::is_active_swap_inode(stat.dev, stat.ino) {
             return Err(FsError::Busy);
         }
         if euid != 0 {
@@ -4854,6 +4854,7 @@ impl Vfs {
                 return Err(FsError::PermDenied);
             }
         }
+        let _inode_write_guard = crate::traits::InodeWriteGuard::try_acquire(&resolved.inode)?;
         resolved.inode.truncate(length)?;
         invalidate_exec_image_cache_ino(stat.ino);
         Ok(Some(()))
@@ -11625,14 +11626,13 @@ impl Vfs {
         if !stat.mode.is_file() {
             return Err(FsError::Invalid);
         }
-        if resolved.inode.is_write_denied()
-            || kernel_core::swap::is_active_swap_inode(stat.dev, stat.ino)
-        {
+        if kernel_core::swap::is_active_swap_inode(stat.dev, stat.ino) {
             return Err(FsError::Busy);
         }
         if !context.permits(&stat, false, true, false) {
             return Err(FsError::PermDenied);
         }
+        let _inode_write_guard = crate::traits::InodeWriteGuard::try_acquire(&resolved.inode)?;
         lsm::hook_file_truncate(&context.subject, stat.ino, len)
             .map_err(|_| FsError::PermDenied)?;
         let res = resolved.inode.truncate(len);
