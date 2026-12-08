@@ -2458,6 +2458,8 @@ pub(super) fn sys_unix_getsockopt_resolved(
 
     match (level, optname) {
         (SOL_SOCKET, SO_TYPE) => write_i32(sock.ty.to_raw()),
+        (SOL_SOCKET, SO_DOMAIN) => write_i32(AF_UNIX as i32),
+        (SOL_SOCKET, SO_PROTOCOL) => write_i32(0),
         (SOL_SOCKET, SO_ERROR) => write_i32(sock.take_pending_error()),
         (SOL_SOCKET, SO_RCVBUF) => write_i32(sock.rcvbuf() as i32),
         (SOL_SOCKET, SO_SNDBUF) => write_i32(sock.sndbuf() as i32),

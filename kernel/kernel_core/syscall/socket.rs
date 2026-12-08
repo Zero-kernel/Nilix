@@ -1145,6 +1145,7 @@ pub(super) struct PreparedSocketPublication<'a> {
     pub(super) fd_reservation: FdPublicationReservation,
     pub(super) capability: AuthorizedCapReservation<'a>,
     pub(super) net_ns_id: cap::NamespaceId,
+    pub(super) owner_host_uid: Option<u32>,
 }
 
 impl PreparedSocketPublication<'_> {
@@ -1171,6 +1172,7 @@ impl PreparedSocketPublication<'_> {
             fd_reservation,
             capability,
             net_ns_id: _,
+            owner_host_uid: _,
         } = self;
         socket.set_file_status_flags(if nonblocking {
             crate::process::FILE_STATUS_NONBLOCK
@@ -1340,21 +1342,26 @@ pub(super) fn sys_socket(domain: i32, type_: i32, protocol: i32) -> SyscallResul
                     crate::process::FileDescriptor::try_prepare(mm::HeapClass::SocketObject)
                         .map_err(|_| SyscallError::ENOMEM)?;
                 let fd_reservation = FdPublicationReservation::try_new(process.clone(), cloexec)?;
-                let (capability, net_ns_id) = {
+                let (capability, net_ns_id, owner_host_uid) = {
                     let proc = process.lock();
                     let net_ns_id = proc.net_ns.id();
+                    let owner_host_uid = {
+                        let creds = credential_authorization.read();
+                        proc.user_ns.map_uid_from_ns(creds.euid)
+                    };
                     let capability = prepare_cap_allocation_authorized(
                         &proc,
                         &cap_authority,
                         credential_authorization,
                     )?;
-                    (capability, net_ns_id)
+                    (capability, net_ns_id, owner_host_uid)
                 };
                 Ok(PreparedSocketPublication {
                     descriptor,
                     fd_reservation,
                     capability,
                     net_ns_id,
+                    owner_host_uid,
                 })
             },
             |prepared| {
@@ -1367,15 +1374,17 @@ pub(super) fn sys_socket(domain: i32, type_: i32, protocol: i32) -> SyscallResul
                     creator: *prepared.process_context(),
                     secmark: 0,
                 };
-                match (ty, proto) {
+                let sock = match (ty, proto) {
                     (net::SocketType::Dgram, net::SocketProtocol::Udp) => net::socket_table()
                         .create_udp_socket_in_domain(domain_val, label, prepared.net_ns_id())
-                        .map_err(socket_error_to_syscall),
+                        .map_err(socket_error_to_syscall)?,
                     (net::SocketType::Stream, net::SocketProtocol::Tcp) => net::socket_table()
                         .create_tcp_socket_in_domain(domain_val, label, prepared.net_ns_id())
-                        .map_err(socket_error_to_syscall),
-                    _ => Err(SyscallError::EPROTONOSUPPORT),
-                }
+                        .map_err(socket_error_to_syscall)?,
+                    _ => return Err(SyscallError::EPROTONOSUPPORT),
+                };
+                sock.set_owner_host_uid(prepared.owner_host_uid);
+                Ok(sock)
             },
         )?;
         (pair, rights)
@@ -1419,6 +1428,7 @@ pub(super) fn prepare_accept_publication<'a>(
         fd_reservation,
         capability,
         net_ns_id,
+        owner_host_uid: None,
     })
 }
 
@@ -6567,12 +6577,107 @@ pub(super) fn sys_setsockopt(
                 Err(SyscallError::ENOENT)
             }
         }
+        (SOL_SOCKET, SO_BINDTODEVICE) => {
+            // Linux `sock_bindtodevice` checks CAP_NET_RAW before inspecting optval.
+            if !crate::net_namespace::current_has_net_raw() {
+                return Err(SyscallError::EPERM);
+            }
+            if optlen == 0 {
+                socket.set_bind_device(0, b"");
+                return Ok(0);
+            }
+            if optval.is_null() {
+                return Err(SyscallError::EFAULT);
+            }
+            let copy_len = core::cmp::min(optlen as usize, 16);
+            validate_user_ptr(optval, copy_len)?;
+            let mut raw = [0u8; 16];
+            copy_from_user(&mut raw[..copy_len], optval)?;
+            let nul_pos = raw[..copy_len]
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(copy_len);
+            if nul_pos == 0 {
+                socket.set_bind_device(0, b"");
+                return Ok(0);
+            }
+            let name = core::str::from_utf8(&raw[..nul_pos]).map_err(|_| SyscallError::ENODEV)?;
+            let ifindex = resolve_ifname_in_ns(socket.net_ns_id.0, name)?;
+            socket.set_bind_device(ifindex, &raw[..nul_pos]);
+            Ok(0)
+        }
         (IPPROTO_TCP, TCP_NODELAY) => {
             if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
                 return Err(SyscallError::ENOPROTOOPT);
             }
             let val = read_i32_opt()?;
             socket.set_nodelay(val != 0);
+            Ok(0)
+        }
+        (IPPROTO_TCP, TCP_CORK) => {
+            if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            let val = read_i32_opt()?;
+            socket.set_tcp_cork(val != 0);
+            Ok(0)
+        }
+        (IPPROTO_TCP, TCP_SYNCNT) => {
+            if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            let val = read_i32_opt()?;
+            if !(1..=127).contains(&val) {
+                return Err(SyscallError::EINVAL);
+            }
+            socket.set_tcp_syncnt(val as u8);
+            Ok(0)
+        }
+        (IPPROTO_TCP, TCP_LINGER2) => {
+            if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            let val = read_i32_opt()?;
+            let clamped = if val < 0 { -1 } else { val.min(120) };
+            socket.set_tcp_linger2(clamped);
+            Ok(0)
+        }
+        (IPPROTO_TCP, TCP_DEFER_ACCEPT) => {
+            if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            let val = read_i32_opt()?;
+            socket.set_tcp_defer_accept(if val < 0 { 0 } else { val as u32 });
+            Ok(0)
+        }
+        (IPPROTO_TCP, TCP_WINDOW_CLAMP) => {
+            if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            let val = read_i32_opt()?;
+            if val < 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            socket.set_tcp_window_clamp(val as u32);
+            Ok(0)
+        }
+        (IPPROTO_TCP, TCP_QUICKACK) => {
+            if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            let val = read_i32_opt()?;
+            socket.set_tcp_quickack(val != 0);
+            Ok(0)
+        }
+        (IPPROTO_TCP, TCP_USER_TIMEOUT) => {
+            if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            let val = read_i32_opt()?;
+            if val < 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            socket.set_tcp_user_timeout(val as u32);
             Ok(0)
         }
         (IPPROTO_TCP, TCP_CONGESTION) => {
@@ -6614,6 +6719,23 @@ pub(super) fn sys_setsockopt(
             socket.set_tcp_fastopen_connect(val != 0);
             Ok(0)
         }
+        (IPPROTO_IP, IP_TOS) => {
+            let val = if optlen == 0 {
+                0u8
+            } else if optlen < 4 {
+                if optval.is_null() {
+                    return Err(SyscallError::EFAULT);
+                }
+                validate_user_ptr(optval, 1)?;
+                let mut b = [0u8; 1];
+                copy_from_user(&mut b, optval)?;
+                b[0]
+            } else {
+                read_i32_opt()? as u8
+            };
+            socket.set_ip_tos(val);
+            Ok(0)
+        }
         (IPPROTO_IP, IP_TTL) => {
             let val = read_i32_opt()?;
             if val == -1 {
@@ -6623,6 +6745,16 @@ pub(super) fn sys_setsockopt(
             } else {
                 return Err(SyscallError::EINVAL);
             }
+            Ok(0)
+        }
+        (IPPROTO_IP, IP_PKTINFO) => {
+            let val = read_i32_opt()?;
+            socket.set_ip_pktinfo(val != 0);
+            Ok(0)
+        }
+        (IPPROTO_IP, IP_RECVERR) => {
+            let val = read_i32_opt()?;
+            socket.set_ip_recverr(val != 0);
             Ok(0)
         }
         (IPPROTO_IP, IP_MULTICAST_IF) => {
@@ -6853,6 +6985,14 @@ pub(super) fn sys_setsockopt(
             let _val = read_i32_opt()?;
             Ok(0)
         }
+        (IPPROTO_IPV6, IPV6_RECVERR) => {
+            if socket.domain != net::SocketDomain::Inet6 {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            let val = read_i32_opt()?;
+            socket.set_ipv6_recverr(val != 0);
+            Ok(0)
+        }
         (IPPROTO_IPV6, IPV6_MULTICAST_IF) => {
             if socket.domain != net::SocketDomain::Inet6 {
                 return Err(SyscallError::ENOPROTOOPT);
@@ -6968,7 +7108,7 @@ pub(super) fn sys_getsockopt(
         ResolvedSocketMeta::Inet { socket, .. } => socket,
     };
 
-    if optval.is_null() || optlen.is_null() {
+    if optlen.is_null() {
         return Err(SyscallError::EFAULT);
     }
 
@@ -6983,6 +7123,9 @@ pub(super) fn sys_getsockopt(
     let write_bytes = |data: &[u8]| -> SyscallResult {
         let write_len = core::cmp::min(provided_len as usize, data.len());
         if write_len > 0 {
+            if optval.is_null() {
+                return Err(SyscallError::EFAULT);
+            }
             validate_user_ptr_mut(optval, write_len)?;
             copy_to_user(optval, &data[..write_len])?;
         }
@@ -7007,6 +7150,42 @@ pub(super) fn sys_getsockopt(
             write_i32(raw_ty)
         }
         (SOL_SOCKET, SO_ERROR) => write_i32(socket.take_pending_error()),
+        (SOL_SOCKET, SO_ACCEPTCONN) => write_i32(i32::from(socket.is_listening())),
+        (SOL_SOCKET, SO_DOMAIN) => {
+            let raw_dom = match socket.domain {
+                net::SocketDomain::Inet4 => AF_INET as i32,
+                net::SocketDomain::Inet6 => AF_INET6 as i32,
+            };
+            write_i32(raw_dom)
+        }
+        (SOL_SOCKET, SO_PROTOCOL) => {
+            let raw_proto = match socket.proto {
+                net::SocketProtocol::Tcp => IPPROTO_TCP,
+                net::SocketProtocol::Udp => net::SocketProtocol::IPPROTO_UDP as i32,
+            };
+            write_i32(raw_proto)
+        }
+        (SOL_SOCKET, SO_BINDTODEVICE) => {
+            let (name_buf, len) = socket.bind_device();
+            if len == 0 {
+                copy_to_user(optlen as *mut u8, &0u32.to_ne_bytes())?;
+                return Ok(0);
+            }
+            let needed = len + 1;
+            if (provided_len as usize) < needed {
+                return Err(SyscallError::EINVAL);
+            }
+            if optval.is_null() {
+                return Err(SyscallError::EFAULT);
+            }
+            let mut out = [0u8; 17];
+            out[..len].copy_from_slice(&name_buf[..len]);
+            out[len] = 0;
+            validate_user_ptr_mut(optval, needed)?;
+            copy_to_user(optval, &out[..needed])?;
+            copy_to_user(optlen as *mut u8, &(needed as u32).to_ne_bytes())?;
+            Ok(0)
+        }
         (SOL_SOCKET, SO_RCVTIMEO | SO_SNDTIMEO) => {
             let us = if optname == SO_RCVTIMEO {
                 socket.rcvtimeo_us()
@@ -7025,6 +7204,55 @@ pub(super) fn sys_getsockopt(
                 return Err(SyscallError::ENOPROTOOPT);
             }
             write_i32(i32::from(socket.nodelay()))
+        }
+        (IPPROTO_TCP, TCP_CORK) => {
+            if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            write_i32(i32::from(socket.tcp_cork()))
+        }
+        (IPPROTO_TCP, TCP_SYNCNT) => {
+            if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            write_i32(socket.tcp_syncnt() as i32)
+        }
+        (IPPROTO_TCP, TCP_LINGER2) => {
+            if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            write_i32(socket.tcp_linger2())
+        }
+        (IPPROTO_TCP, TCP_DEFER_ACCEPT) => {
+            if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            write_i32(socket.tcp_defer_accept() as i32)
+        }
+        (IPPROTO_TCP, TCP_WINDOW_CLAMP) => {
+            if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            write_i32(socket.tcp_window_clamp() as i32)
+        }
+        (IPPROTO_TCP, TCP_INFO) => {
+            if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            let info_bytes = socket.tcp_info_snapshot().to_linux_bytes();
+            write_bytes(&info_bytes)
+        }
+        (IPPROTO_TCP, TCP_QUICKACK) => {
+            if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            write_i32(i32::from(socket.tcp_quickack()))
+        }
+        (IPPROTO_TCP, TCP_USER_TIMEOUT) => {
+            if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            write_i32(socket.tcp_user_timeout() as i32)
         }
         (IPPROTO_TCP, TCP_CONGESTION) => {
             if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
@@ -7049,7 +7277,10 @@ pub(super) fn sys_getsockopt(
             }
             write_i32(i32::from(socket.tcp_fastopen_connect()))
         }
+        (IPPROTO_IP, IP_TOS) => write_i32(socket.ip_tos() as i32),
         (IPPROTO_IP, IP_TTL) => write_i32(socket.ip_ttl() as i32),
+        (IPPROTO_IP, IP_PKTINFO) => write_i32(i32::from(socket.ip_pktinfo())),
+        (IPPROTO_IP, IP_RECVERR) => write_i32(i32::from(socket.ip_recverr())),
         (IPPROTO_IP, IP_MULTICAST_IF) => write_bytes(&socket.multicast_if().0),
         (IPPROTO_IP, IP_MULTICAST_TTL) => write_i32(socket.multicast_ttl() as i32),
         (IPPROTO_IP, IP_MULTICAST_LOOP) => write_i32(i32::from(socket.multicast_loop())),
@@ -7095,6 +7326,9 @@ pub(super) fn sys_getsockopt(
             if (provided_len as usize) < crate::netlink::IPT_GETINFO_LEN {
                 return Err(SyscallError::EINVAL);
             }
+            if optval.is_null() {
+                return Err(SyscallError::EFAULT);
+            }
             validate_user_ptr_mut(optval, crate::netlink::IPT_GETINFO_LEN)?;
             let mut info = [0u8; crate::netlink::IPT_GETINFO_LEN];
             copy_from_user(&mut info, optval as *const u8)?;
@@ -7107,6 +7341,9 @@ pub(super) fn sys_getsockopt(
             }
             if (provided_len as usize) < crate::netlink::IPT_GET_ENTRIES_HDR_LEN {
                 return Err(SyscallError::EINVAL);
+            }
+            if optval.is_null() {
+                return Err(SyscallError::EFAULT);
             }
             validate_user_ptr_mut(optval, provided_len as usize)?;
             let mut hdr = [0u8; crate::netlink::IPT_GET_ENTRIES_HDR_LEN];
@@ -7150,6 +7387,9 @@ pub(super) fn sys_getsockopt(
             if (provided_len as usize) < 30 {
                 return Err(SyscallError::EINVAL);
             }
+            if optval.is_null() {
+                return Err(SyscallError::EFAULT);
+            }
             validate_user_ptr(optval as *const u8, 30)?;
             let mut rev_buf = [0u8; 30];
             copy_from_user(&mut rev_buf, optval as *const u8)?;
@@ -7183,6 +7423,12 @@ pub(super) fn sys_getsockopt(
                 return Err(SyscallError::ENOPROTOOPT);
             }
             write_i32(0)
+        }
+        (IPPROTO_IPV6, IPV6_RECVERR) => {
+            if socket.domain != net::SocketDomain::Inet6 {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            write_i32(i32::from(socket.ipv6_recverr()))
         }
         (IPPROTO_IPV6, IPV6_MULTICAST_IF) => {
             if socket.domain != net::SocketDomain::Inet6 {
@@ -8022,6 +8268,41 @@ impl ResolvedSocketFd {
             }
         }
     }
+}
+
+/// Resolve an interface name inside `ns_id` to its `ifindex`. Returns `ENODEV`
+/// if no matching interface exists in `ns_id`.
+fn resolve_ifname_in_ns(ns_id: u64, name: &str) -> Result<u32, SyscallError> {
+    if name == "lo" {
+        return Ok(net::IFINDEX_LO);
+    }
+    if name == "eth0" {
+        let has_eth0 = if ns_id == 0 {
+            true
+        } else {
+            crate::net_namespace::lookup_net_ns(ns_id)
+                .and_then(|ns| ns.net_config())
+                .is_some()
+        };
+        return if has_eth0 {
+            Ok(net::IFINDEX_ETH0)
+        } else {
+            Err(SyscallError::ENODEV)
+        };
+    }
+    if let Ok(v) = net::veth::lookup_veth_by_name(ns_id, name) {
+        return Ok(v.ifindex);
+    }
+    if let Ok(b) = net::bridge::lookup_bridge_by_name(ns_id, name) {
+        return Ok(b.ifindex);
+    }
+    if let Ok(t) = net::tuntap::lookup_tuntap_by_name(ns_id, name) {
+        return Ok(t.ifindex);
+    }
+    if let Ok(v) = net::vlan::lookup_vlan_by_name(ns_id, name) {
+        return Ok(v.ifindex);
+    }
+    Err(SyscallError::ENODEV)
 }
 
 /// Resolve an interface index inside `ns_id` to its primary IPv4 address (or

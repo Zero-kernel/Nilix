@@ -523,7 +523,7 @@ impl<T> AdmittedVec<T> {
     }
 
     #[inline]
-    pub(crate) fn as_slice(&self) -> &[T] {
+    pub fn as_slice(&self) -> &[T] {
         &self.values
     }
 

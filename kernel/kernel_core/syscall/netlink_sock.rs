@@ -122,11 +122,12 @@ pub(super) fn sys_netlink_socket(type_: i32, protocol: i32) -> SyscallResult {
 
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
-    let (tgid, net_ns, cap_authority, credentials) = {
+    let (tgid, net_ns, user_ns, cap_authority, credentials) = {
         let proc = process.lock();
         (
             proc.tgid,
             Arc::clone(&proc.net_ns),
+            Arc::clone(&proc.user_ns),
             proc.capability_table_authority(),
             proc.shared_credentials(),
         )
@@ -158,7 +159,8 @@ pub(super) fn sys_netlink_socket(type_: i32, protocol: i32) -> SyscallResult {
     } else {
         0
     };
-    let sock = netlink::create_netlink_socket(net_ns, clean_ty, proto, status_flags)?;
+    let sock =
+        netlink::create_netlink_socket_in_user_ns(net_ns, user_ns, clean_ty, proto, status_flags)?;
 
     let rights = cap::CapRights::READ | cap::CapRights::WRITE | cap::CapRights::BIND;
     let cap_entry = cap::CapEntry::with_flags(
@@ -687,6 +689,8 @@ pub(super) fn sys_netlink_setsockopt(
                     sock.drop_membership(val)?;
                     Ok(0)
                 }
+                // NETLINK_CAP_ACK (10), NETLINK_EXT_ACK (11), NETLINK_GET_STRICT_CHK (12)
+                10 | 11 | 12 => Ok(0),
                 _ => Err(SyscallError::ENOPROTOOPT),
             }
         }
@@ -717,11 +721,15 @@ pub(super) fn sys_netlink_getsockopt(
     const SO_ERROR: i32 = 4;
     const SO_SNDBUF: i32 = 7;
     const SO_RCVBUF: i32 = 8;
+    const SO_PROTOCOL: i32 = 38;
+    const SO_DOMAIN: i32 = 39;
     let val: i32 = match (level, optname) {
         (SOL_SOCKET, SO_TYPE) => sock.sock_type as i32,
         (SOL_SOCKET, SO_ERROR) => 0,
         (SOL_SOCKET, SO_SNDBUF) => 16 * 1024,
         (SOL_SOCKET, SO_RCVBUF) => 128 * 1024,
+        (SOL_SOCKET, SO_PROTOCOL) => sock.protocol as i32,
+        (SOL_SOCKET, SO_DOMAIN) => crate::netlink::AF_NETLINK as i32,
         _ => return Err(SyscallError::ENOPROTOOPT),
     };
     let bytes = val.to_ne_bytes();

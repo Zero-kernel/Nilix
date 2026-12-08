@@ -7,8 +7,8 @@
 use super::abi::{
     IfConf, IfReq, RtEntry, SockAddrIn, AF_INET, ARPHRD_ETHER, ARPHRD_LOOPBACK, SIOCADDRT,
     SIOCDELRT, SIOCGIFADDR, SIOCGIFBRDADDR, SIOCGIFCONF, SIOCGIFFLAGS, SIOCGIFHWADDR, SIOCGIFINDEX,
-    SIOCGIFMTU, SIOCGIFNAME, SIOCGIFNETMASK, SIOCGIFVLAN, SIOCSIFADDR, SIOCSIFFLAGS, SIOCSIFMTU,
-    SIOCSIFNETMASK, SIOCSIFVLAN,
+    SIOCGIFMTU, SIOCGIFNAME, SIOCGIFNETMASK, SIOCGIFTXQLEN, SIOCGIFVLAN, SIOCSIFADDR, SIOCSIFFLAGS,
+    SIOCSIFMTU, SIOCSIFNETMASK, SIOCSIFTXQLEN, SIOCSIFVLAN,
 };
 use super::socket::{resolve_socket, socket_handle_from_fd};
 use super::{SyscallError, SyscallResult};
@@ -44,6 +44,8 @@ fn is_socket_net_ioctl(cmd: u64) -> bool {
             | SIOCSIFMTU
             | SIOCGIFHWADDR
             | SIOCGIFINDEX
+            | SIOCGIFTXQLEN
+            | SIOCSIFTXQLEN
             | SIOCGIFVLAN
             | SIOCSIFVLAN
             | SIOCADDRT
@@ -790,6 +792,65 @@ fn handle_net_ioctl(cmd: u64, arg: u64) -> SyscallResult {
                             crate::netlink::broadcast_vlan_link_event(ns_id, 16, &snap);
                         }
                         Ok(0)
+                    } else {
+                        Err(SyscallError::ENODEV)
+                    }
+                }
+            }
+        }
+        SIOCGIFTXQLEN => {
+            let mut ifr = read_ifreq(arg)?;
+            let qlen: i32 = match resolve_iface_by_name(&ns, &ifr.ifr_name) {
+                Ok(NetIface::Lo) => ns.lo_txqlen() as i32,
+                Ok(NetIface::Eth0) => ns.eth0_txqlen() as i32,
+                Err(_) => {
+                    let name = parse_ifname(&ifr.ifr_name).ok_or(SyscallError::ENODEV)?;
+                    let ns_id = ns.id().0;
+                    if net::veth::lookup_veth_by_name(ns_id, name).is_ok()
+                        || net::bridge::lookup_bridge_by_name(ns_id, name).is_ok()
+                        || net::tuntap::lookup_tuntap_by_name(ns_id, name).is_ok()
+                        || net::vlan::lookup_vlan_by_name(ns_id, name).is_ok()
+                    {
+                        crate::net_namespace::DEFAULT_TX_QUEUE_LEN as i32
+                    } else {
+                        return Err(SyscallError::ENODEV);
+                    }
+                }
+            };
+            ifr.ifr_data[0..4].copy_from_slice(&qlen.to_ne_bytes());
+            write_ifreq(arg, &ifr)?;
+            Ok(0)
+        }
+        SIOCSIFTXQLEN => {
+            require_net_admin()?;
+            let ifr = read_ifreq(arg)?;
+            let qlen = i32::from_ne_bytes([
+                ifr.ifr_data[0],
+                ifr.ifr_data[1],
+                ifr.ifr_data[2],
+                ifr.ifr_data[3],
+            ]);
+            if qlen < 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            match resolve_iface_by_name(&ns, &ifr.ifr_name) {
+                Ok(NetIface::Lo) => {
+                    ns.set_lo_txqlen(qlen as u32);
+                    Ok(0)
+                }
+                Ok(NetIface::Eth0) => {
+                    ns.set_eth0_txqlen(qlen as u32);
+                    Ok(0)
+                }
+                Err(_) => {
+                    let name = parse_ifname(&ifr.ifr_name).ok_or(SyscallError::ENODEV)?;
+                    let ns_id = ns.id().0;
+                    if net::veth::lookup_veth_by_name(ns_id, name).is_ok()
+                        || net::bridge::lookup_bridge_by_name(ns_id, name).is_ok()
+                        || net::tuntap::lookup_tuntap_by_name(ns_id, name).is_ok()
+                        || net::vlan::lookup_vlan_by_name(ns_id, name).is_ok()
+                    {
+                        Err(SyscallError::EOPNOTSUPP)
                     } else {
                         Err(SyscallError::ENODEV)
                     }
