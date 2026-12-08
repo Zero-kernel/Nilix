@@ -50,9 +50,10 @@ pub const DOUBLE_FAULT_STACK_SIZE: usize = 8 * 4096;
 /// NMI IST stack size (32 KB, matches double-fault for consistency)
 pub const NMI_STACK_SIZE: usize = 8 * 4096;
 
-/// Per-CPU hardware IRQ stack size (20 KiB = 4 KiB unmapped bottom guard page
-/// + 16 KiB usable IRQ stack, mirroring Linux x86-64 `IRQ_STACK_SIZE`).
-pub const HARDIRQ_STACK_SIZE: usize = 5 * 4096;
+/// Per-CPU hardware IRQ stack size (32 KiB = 4 KiB unmapped bottom guard page
+/// + 28 KiB usable IRQ stack, matching DOUBLE_FAULT/NMI IST stacks and leaving
+/// generous headroom for device MSI/virtio-net IRQ paths).
+pub const HARDIRQ_STACK_SIZE: usize = 8 * 4096;
 
 /// Page-aligned kernel stack structure.
 ///

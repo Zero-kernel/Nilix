@@ -317,7 +317,7 @@ pub struct SyscallPerCpu {
     /// querying `current_cpu_id()` or indexing `PER_CPU_TSS`. Stored within the
     /// existing 128-byte aligned struct padding.
     pub kernel_rsp0: u64,
-    /// Top of this CPU's dedicated 16 KiB hardware IRQ stack (pre-computed at
+    /// Top of this CPU's dedicated 28 KiB hardware IRQ stack (pre-computed at
     /// `init_syscall_percpu` from `gdt::hardirq_stack_top(cpu_id)`). Mirrors
     /// Linux x86-64 `hardirq_stack_ptr` (`arch/x86/kernel/irq_64.c`).
     pub hardirq_stack_top: u64,
@@ -1979,7 +1979,7 @@ mod tests {
         assert_eq!(core::mem::size_of::<SyscallPerCpu>(), 128);
         assert_eq!(PERCPU_HARDIRQ_STACK_TOP_OFFSET, 112);
         assert_eq!(PERCPU_HARDIRQ_STACK_IN_USE_OFFSET, 120);
-        assert_eq!(crate::gdt::HARDIRQ_STACK_SIZE, 5 * 4096);
+        assert_eq!(crate::gdt::HARDIRQ_STACK_SIZE, 8 * 4096);
         let top0 = crate::gdt::hardirq_stack_top(0);
         assert_ne!(top0, 0);
         assert_eq!(top0 & 0xF, 0);

@@ -33,7 +33,7 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use spin::{Mutex, Once};
+use spin::Mutex;
 
 use crate::counters::{increment_counter, TraceCounter};
 use crate::{ensure_metrics_read_allowed, TraceCategory, TraceError, TraceId, Tracepoint};
@@ -201,10 +201,12 @@ struct WatchdogState {
 }
 
 impl WatchdogState {
-    /// Create initialized state.
-    fn new() -> Self {
+    /// Create initialized state at compile time (zero runtime stack usage, safe
+    /// for first-tick polling on the dedicated hardware IRQ stack).
+    const fn new() -> Self {
+        const EMPTY_SLOT: WatchdogSlot = WatchdogSlot::new();
         Self {
-            slots: core::array::from_fn(|_| WatchdogSlot::new()),
+            slots: [EMPTY_SLOT; MAX_WATCHDOG_SLOTS],
             alloc_guard: Mutex::new(()),
             next_generation: AtomicU64::new(1), // Start at 1 so 0 is never valid
             next_slot_hint: core::sync::atomic::AtomicUsize::new(0),
@@ -212,12 +214,14 @@ impl WatchdogState {
     }
 }
 
-// Lazy initialization of global state
-static WATCHDOG_STATE: Once<WatchdogState> = Once::new();
+// Statically initialized global state (lives directly in .data/.bss; avoids a
+// 20 KiB stack frame on first timer-IRQ poll_watchdogs() call).
+static WATCHDOG_STATE: WatchdogState = WatchdogState::new();
 
-/// Get or initialize global watchdog state.
+/// Get global watchdog state.
+#[inline]
 fn state() -> &'static WatchdogState {
-    WATCHDOG_STATE.call_once(WatchdogState::new)
+    &WATCHDOG_STATE
 }
 
 // ============================================================================
