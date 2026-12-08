@@ -1618,7 +1618,7 @@ extern "C" fn debug_handler(
                         outcome,
                         kernel_core::syscall::PtraceTrapOutcome::ResumedWithHandler
                     ) {
-                        deliver_approved_handler_on_exception_return(stack_frame, gprs);
+                        deliver_approved_handler_on_exception_return(stack_frame, gprs, None);
                     }
                 }
                 kernel_core::syscall::PtraceTrapOutcome::Fatal(pid, code) => {
@@ -1669,6 +1669,7 @@ fn apply_paranoid_sig_redirect(
 fn deliver_approved_handler_on_exception_return(
     stack_frame: &mut InterruptStackFrameValue,
     gprs: &mut ParanoidGprFrame,
+    fault_ctx: Option<(u64, u64, u64)>,
 ) {
     if let Some(pid) = kernel_core::process::current_pid() {
         let fpu_state = unsafe {
@@ -1699,6 +1700,7 @@ fn deliver_approved_handler_on_exception_return(
             gprs.r14,
             gprs.r15,
             &fpu_state,
+            fault_ctx,
         );
         x86_64::instructions::interrupts::disable();
         match outcome {
@@ -1780,7 +1782,7 @@ extern "C" fn breakpoint_handler(
                         outcome,
                         kernel_core::syscall::PtraceTrapOutcome::ResumedWithHandler
                     ) {
-                        deliver_approved_handler_on_exception_return(stack_frame, gprs);
+                        deliver_approved_handler_on_exception_return(stack_frame, gprs, None);
                     }
                 }
                 kernel_core::syscall::PtraceTrapOutcome::Fatal(pid, code) => {
@@ -2649,14 +2651,20 @@ extern "C" fn page_fault_handler(
             };
             let mut pf_rip = stack_frame.instruction_pointer.as_u64();
             let mut pf_rflags = stack_frame.cpu_flags.bits();
-            match kernel_core::syscall::handle_ptrace_fault_trap(
+            // Enable IRQs before acquiring blocking PROCESS_TABLE/Process/MmState locks
+            // inside `handle_ptrace_fault_trap` so SMP TLB shootdown IPIs can never deadlock
+            // against a spinning CPU with IF == 0 (matching `deliver_forced_page_fault_on_exception_return`).
+            x86_64::instructions::interrupts::enable();
+            let pf_ptrace_outcome = kernel_core::syscall::handle_ptrace_fault_trap(
                 user_file_sigbus,
                 fault_addr_raw,
                 raw_error_code,
                 &mut pf_frame,
                 &mut pf_rip,
                 &mut pf_rflags,
-            ) {
+            );
+            x86_64::instructions::interrupts::disable();
+            match pf_ptrace_outcome {
                 kernel_core::syscall::PtraceTrapOutcome::NotHandled => {}
                 outcome @ (kernel_core::syscall::PtraceTrapOutcome::Resumed
                 | kernel_core::syscall::PtraceTrapOutcome::ResumedWithHandler) => {
@@ -2688,7 +2696,12 @@ extern "C" fn page_fault_handler(
                         outcome,
                         kernel_core::syscall::PtraceTrapOutcome::ResumedWithHandler
                     ) {
-                        deliver_approved_handler_on_exception_return(stack_frame, gprs);
+                        const X86_TRAP_PF: u64 = 14;
+                        deliver_approved_handler_on_exception_return(
+                            stack_frame,
+                            gprs,
+                            Some((raw_error_code, X86_TRAP_PF, fault_addr_raw)),
+                        );
                     }
                     return;
                 }
@@ -3598,7 +3611,7 @@ extern "C" fn timer_irq_exit_user(
                     x86_interrupts::enable();
                     let outcome = kernel_core::syscall::deliver_ptrace_handler_on_exception_return(
                         pid as u64, rip, rsp, rflags, rax, rbx, rcx, rdx, rsi, rdi, rbp, r8, r9,
-                        r10, r11, r12, r13, r14, r15, &fpu_state,
+                        r10, r11, r12, r13, r14, r15, &fpu_state, None,
                     );
                     x86_interrupts::disable();
                     match outcome {

@@ -125,8 +125,9 @@ pub(super) fn translate_user_insn(
 
 /// Load a standard Linux `struct sock_fprog` cBPF filter from a 16-byte user header.
 ///
-/// Allocates instructions fallibly on the heap (never a 32 KiB stack buffer) and
-/// copies in small stack chunks before delegating to [`seccomp::SeccompFilter::new_linux_cbpf`].
+/// Reserves `HeapClass::CoreProcess` capacity up front via
+/// [`seccomp::SeccompFilter::new_linux_cbpf_from_reader`] and copies directly into
+/// the single admitted backing buffer (zero uncharged heap, zero duplicate 32 KiB copy).
 fn try_load_linux_cbpf_filter(
     raw_hdr: &[u8; 16],
     filter_flags: seccomp::SeccompFlags,
@@ -152,29 +153,56 @@ fn try_load_linux_cbpf_filter(
     let total = insn_size.checked_mul(len).ok_or(SyscallError::EFAULT)?;
     validate_user_ptr(insn_ptr as *const u8, total)?;
 
-    let mut raw_insns = Vec::new();
-    raw_insns
-        .try_reserve_exact(len)
-        .map_err(|_| SyscallError::ENOMEM)?;
-
-    const CHUNK_INSNS: usize = 64;
-    let mut chunk = [seccomp::LinuxSockFilter::default(); CHUNK_INSNS];
-    let mut copied = 0usize;
-    while copied < len {
-        let count = (len - copied).min(CHUNK_INSNS);
-        let byte_len = count * insn_size;
+    seccomp::SeccompFilter::new_linux_cbpf_from_reader(len, filter_flags, |dst| {
         // lint-repr-c-copy: allow (no-padding: LinuxSockFilter {u16,u8,u8,u32} = 8 bytes; user→kernel)
         let dst_bytes =
-            unsafe { core::slice::from_raw_parts_mut(chunk.as_mut_ptr() as *mut u8, byte_len) };
-        let src_ptr = (insn_ptr as usize)
-            .checked_add(copied * insn_size)
-            .ok_or(SyscallError::EFAULT)? as *const u8;
-        copy_from_user(dst_bytes, src_ptr)?;
-        raw_insns.extend_from_slice(&chunk[..count]);
-        copied += count;
+            unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, total) };
+        copy_from_user(dst_bytes, insn_ptr as *const u8).map_err(|_| seccomp::SeccompError::Fault)
+    })
+    .map_err(seccomp_error_to_syscall)
+}
+
+/// Try to load a legacy Nilix `UserSeccompProg` (32-byte `UserSeccompInsn` entries).
+///
+/// Enforces strict structural checks (`_padding == [0; 7]` on every instruction,
+/// valid `op <= SECCOMP_USER_OP_RET`, valid final `RET`) so random Linux cBPF
+/// bytecode cannot accidentally validate as a legacy Nilix program.
+fn try_load_legacy_nilix_filter(
+    prog: &UserSeccompProg,
+    filter_flags: seccomp::SeccompFlags,
+) -> Result<seccomp::SeccompFilter, SyscallError> {
+    let len = prog.len as usize;
+    if len == 0 || len > seccomp::MAX_INSNS {
+        return Err(SyscallError::EINVAL);
+    }
+    let insn_ptr = prog.filter as *const UserSeccompInsn;
+    if insn_ptr.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    let insn_size = mem::size_of::<UserSeccompInsn>();
+    let total = insn_size.checked_mul(len).ok_or(SyscallError::EFAULT)?;
+    validate_user_ptr(insn_ptr as *const u8, total)?;
+
+    let mut raw_insns = [UserSeccompInsn::default(); seccomp::MAX_INSNS];
+    // lint-repr-c-copy: allow (explicit [u8; 7] padding in UserSeccompInsn = 32 bytes; user→kernel)
+    let raw_bytes =
+        unsafe { core::slice::from_raw_parts_mut(raw_insns.as_mut_ptr() as *mut u8, total) };
+    copy_from_user(raw_bytes, insn_ptr as *const u8)?;
+
+    for insn in &raw_insns[..len] {
+        if insn._padding != [0u8; 7] {
+            return Err(SyscallError::EINVAL);
+        }
     }
 
-    seccomp::SeccompFilter::new_linux_cbpf(&raw_insns, filter_flags)
+    let default_action = decode_user_action(prog.default_action, 0)?;
+
+    let mut program = [seccomp::SeccompInsn::Ret(seccomp::SeccompAction::Kill); seccomp::MAX_INSNS];
+    for (slot, insn) in program[..len].iter_mut().zip(raw_insns[..len].iter()) {
+        *slot = translate_user_insn(insn)?;
+    }
+
+    seccomp::SeccompFilter::new_from_slice(&program[..len], default_action, filter_flags)
         .map_err(seccomp_error_to_syscall)
 }
 
@@ -217,47 +245,26 @@ pub(super) fn load_user_seccomp_filter(
         return try_load_linux_cbpf_filter(&raw_hdr, filter_flags);
     }
 
-    // Header fits both formats: try standard Linux cBPF first, falling back to legacy
-    // Nilix `UserSeccompProg` if validation rejects it as cBPF.
-    if let Ok(filter) = try_load_linux_cbpf_filter(&raw_hdr, filter_flags) {
-        return Ok(filter);
+    // Legacy Nilix callers with non-zero `default_action` (LOG/ERRNO/TRAP/KILL)
+    // cannot collide with zero-initialized Linux `struct sock_fprog` headers;
+    // try strictly-validated legacy first so `[LD_NR, JMP_EQ, ...]` is never
+    // misparsed as 4x `LD_IMM(0)` + `RET_K(0)`. If legacy fails (e.g. random stack
+    // padding on a Linux `sock_fprog`), fall through to Linux cBPF.
+    if prog.default_action != 0 {
+        if let Ok(filter) = try_load_legacy_nilix_filter(&prog, filter_flags) {
+            return Ok(filter);
+        }
+        return try_load_linux_cbpf_filter(&raw_hdr, filter_flags);
     }
 
-    // Validate program length
-    let len = prog.len as usize;
-    if len == 0 || len > seccomp::MAX_INSNS {
-        return Err(SyscallError::EINVAL);
+    // `default_action == 0` with `1 <= len <= 64`: standard zero-padded Linux
+    // `struct sock_fprog` OR legacy `UserSeccompProg` with `default_action = ALLOW`.
+    // Never swallow `EFAULT`/`ENOMEM`/`E2BIG` from Linux cBPF into a 4x larger read.
+    match try_load_linux_cbpf_filter(&raw_hdr, filter_flags) {
+        Ok(filter) => Ok(filter),
+        Err(SyscallError::EINVAL) => try_load_legacy_nilix_filter(&prog, filter_flags),
+        Err(err) => Err(err),
     }
-
-    // Validate filter pointer
-    let insn_ptr = prog.filter as *const UserSeccompInsn;
-    if insn_ptr.is_null() {
-        return Err(SyscallError::EFAULT);
-    }
-
-    // Calculate total size and validate
-    let insn_size = mem::size_of::<UserSeccompInsn>();
-    let total = insn_size.checked_mul(len).ok_or(SyscallError::EFAULT)?;
-    validate_user_ptr(insn_ptr as *const u8, total)?;
-
-    // Fallible allocation — user-controlled len can exhaust kernel heap.
-    let mut raw_insns = [UserSeccompInsn::default(); seccomp::MAX_INSNS];
-    let raw_bytes =
-        unsafe { core::slice::from_raw_parts_mut(raw_insns.as_mut_ptr() as *mut u8, total) };
-    copy_from_user(raw_bytes, insn_ptr as *const u8)?;
-
-    // Decode default action
-    let default_action = decode_user_action(prog.default_action, 0)?;
-
-    // Fallible allocation for translated program.
-    let mut program = [seccomp::SeccompInsn::Ret(seccomp::SeccompAction::Kill); seccomp::MAX_INSNS];
-    for (slot, insn) in program[..len].iter_mut().zip(raw_insns[..len].iter()) {
-        *slot = translate_user_insn(insn)?;
-    }
-
-    // Create and validate filter
-    seccomp::SeccompFilter::new_from_slice(&program[..len], default_action, filter_flags)
-        .map_err(seccomp_error_to_syscall)
 }
 
 /// Get current seccomp mode for PR_GET_SECCOMP

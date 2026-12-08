@@ -180,14 +180,17 @@ pub(crate) use crate::syscall_table::*;
 
 /// Action to take when a seccomp filter matches.
 ///
-/// Actions have a severity ordering: Kill > Trap > Errno > Log > Allow.
-/// When multiple filters are stacked, the most restrictive action wins.
+/// Actions have a severity ordering: Kill > Trap > Errno > Trace > Log > Allow.
+/// When multiple filters are stacked, the most restrictive action wins (and among
+/// equal-precedence actions, the newest filter wins, matching Linux).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeccompAction {
     /// Allow the syscall to proceed.
     Allow,
     /// Log the syscall but allow it.
     Log,
+    /// Notify a tracer (`SECCOMP_RET_TRACE`); returns `ENOSYS` if untraced.
+    Trace(u16),
     /// Return an error without executing the syscall.
     Errno(i32),
     /// Trigger a trap (SIGSYS with handler).
@@ -203,9 +206,10 @@ impl SeccompAction {
         match self {
             SeccompAction::Allow => 0,
             SeccompAction::Log => 1,
-            SeccompAction::Errno(_) => 2,
-            SeccompAction::Trap => 3,
-            SeccompAction::Kill => 4,
+            SeccompAction::Trace(_) => 2,
+            SeccompAction::Errno(_) => 3,
+            SeccompAction::Trap => 4,
+            SeccompAction::Kill => 5,
         }
     }
 
@@ -415,8 +419,8 @@ pub fn decode_linux_seccomp_action(ret: u32) -> SeccompAction {
             let err = (ret & SECCOMP_RET_DATA).min(SECCOMP_MAX_ERRNO) as i32;
             SeccompAction::Errno(err)
         }
-        // Without a PTRACE_O_TRACESECCOMP tracer, Linux fails SECCOMP_RET_TRACE with ENOSYS (38).
-        SECCOMP_RET_TRACE => SeccompAction::Errno(38),
+        // Trace has lower precedence than Errno (Linux: ERRNO > TRACE > LOG > ALLOW).
+        SECCOMP_RET_TRACE => SeccompAction::Trace((ret & SECCOMP_RET_DATA) as u16),
         SECCOMP_RET_TRAP => SeccompAction::Trap,
         SECCOMP_RET_KILL_THREAD | SECCOMP_RET_KILL_PROCESS => SeccompAction::Kill,
         _ => SeccompAction::Kill,
@@ -580,7 +584,29 @@ impl SeccompFilter {
         prog: &[LinuxSockFilter],
         flags: SeccompFlags,
     ) -> Result<Self, SeccompError> {
-        validate_linux_cbpf(prog)?;
+        Self::new_linux_cbpf_from_reader(prog.len(), flags, |dst| {
+            dst.copy_from_slice(prog);
+            Ok(())
+        })
+    }
+
+    /// Reserve `HeapClass::CoreProcess` capacity up front, populate a single
+    /// admitted `Vec<LinuxSockFilter>` via `fill`, validate it, and build a
+    /// [`SeccompFilter`] with zero uncharged allocations and zero duplicate copy.
+    pub fn new_linux_cbpf_from_reader<F>(
+        len: usize,
+        flags: SeccompFlags,
+        fill: F,
+    ) -> Result<Self, SeccompError>
+    where
+        F: FnOnce(&mut [LinuxSockFilter]) -> Result<(), SeccompError>,
+    {
+        if len == 0 {
+            return Err(SeccompError::NoTerminator);
+        }
+        if len > LINUX_BPF_MAXINSNS {
+            return Err(SeccompError::ProgramTooLong);
+        }
         #[cfg(test)]
         {
             static TEST_ADMISSION: spin::Once<()> = spin::Once::new();
@@ -588,8 +614,8 @@ impl SeccompFilter {
         }
         let arc_bytes =
             arc_charge_bytes::<Vec<LinuxSockFilter>>().map_err(|_| SeccompError::OutOfMemory)?;
-        let vec_bytes = vec_charge_bytes::<LinuxSockFilter>(prog.len())
-            .map_err(|_| SeccompError::OutOfMemory)?;
+        let vec_bytes =
+            vec_charge_bytes::<LinuxSockFilter>(len).map_err(|_| SeccompError::OutOfMemory)?;
         let total = arc_bytes
             .checked_add(vec_bytes)
             .ok_or(SeccompError::OutOfMemory)?;
@@ -598,7 +624,7 @@ impl SeccompFilter {
 
         let mut owned = Vec::new();
         owned
-            .try_reserve_exact(prog.len())
+            .try_reserve_exact(len)
             .map_err(|_| SeccompError::OutOfMemory)?;
         let actual = arc_bytes
             .checked_add(
@@ -609,11 +635,13 @@ impl SeccompFilter {
         reservation
             .resize(actual)
             .map_err(|_| SeccompError::OutOfMemory)?;
-        owned.extend_from_slice(prog);
-        let owned = Arc::try_new(owned).map_err(|_| SeccompError::OutOfMemory)?;
+        owned.resize(len, LinuxSockFilter::default());
+        fill(&mut owned)?;
+        validate_linux_cbpf(&owned)?;
 
-        let fast_allow = compute_fast_allow_linux_cbpf(prog);
-        let id = compute_linux_cbpf_filter_id(prog);
+        let fast_allow = compute_fast_allow_linux_cbpf(&owned);
+        let id = compute_linux_cbpf_filter_id(&owned);
+        let owned = Arc::try_new(owned).map_err(|_| SeccompError::OutOfMemory)?;
         let charge = reservation
             .commit()
             .map_err(|_| SeccompError::OutOfMemory)?;
@@ -1459,8 +1487,9 @@ impl SeccompState {
         for filter in &self.filters {
             let action = filter.evaluate_with_ip(syscall_nr, args, ip);
 
-            // Track the most restrictive action seen
-            if action.more_restrictive_than(&result.action) {
+            // Track the most restrictive action seen; break equal-severity ties
+            // in favor of the newer (more recently installed) filter, matching Linux.
+            if action.severity() >= result.action.severity() {
                 result = SeccompVerdict {
                     action,
                     filter_id: filter.id,
@@ -1785,6 +1814,12 @@ fn compute_filter_id(prog: &[SeccompInsn]) -> u64 {
         match action {
             SeccompAction::Allow => fnv_byte(hash, 0),
             SeccompAction::Log => fnv_byte(hash, 1),
+            SeccompAction::Trace(data) => {
+                fnv_byte(hash, 5);
+                for b in data.to_le_bytes() {
+                    fnv_byte(hash, b);
+                }
+            }
             SeccompAction::Errno(e) => {
                 fnv_byte(hash, 2);
                 fnv_i32(hash, e);
@@ -2317,5 +2352,45 @@ mod invariant_tests {
         assert!(!big_filter.fast_allows(120));
         assert_eq!(big_filter.evaluate(119, &[0; 6]), SeccompAction::Allow);
         assert_eq!(big_filter.evaluate(120, &[0; 6]), SeccompAction::Kill);
+    }
+
+    #[test]
+    fn stacked_cbpf_errno_beats_trace_and_newest_errno_wins() {
+        let trace_prog = [LinuxSockFilter {
+            code: CBPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_TRACE | 7,
+        }];
+        let errno_older = [LinuxSockFilter {
+            code: CBPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ERRNO | 1, // EPERM
+        }];
+        let errno_newer = [LinuxSockFilter {
+            code: CBPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ERRNO | 13, // EACCES
+        }];
+
+        let mut state = SeccompState::new();
+        state
+            .add_filter(SeccompFilter::new_linux_cbpf(&trace_prog, SeccompFlags::empty()).unwrap())
+            .unwrap();
+        assert_eq!(state.evaluate(39, &[0; 6]).action, SeccompAction::Trace(7));
+
+        // ERRNO has higher precedence than TRACE.
+        state
+            .add_filter(SeccompFilter::new_linux_cbpf(&errno_older, SeccompFlags::empty()).unwrap())
+            .unwrap();
+        assert_eq!(state.evaluate(39, &[0; 6]).action, SeccompAction::Errno(1));
+
+        // Among equal-precedence ERRNO filters, the newer filter wins (matching Linux).
+        state
+            .add_filter(SeccompFilter::new_linux_cbpf(&errno_newer, SeccompFlags::empty()).unwrap())
+            .unwrap();
+        assert_eq!(state.evaluate(39, &[0; 6]).action, SeccompAction::Errno(13));
     }
 }

@@ -16149,6 +16149,7 @@ pub fn syscall_entry_prepare(
         || proc.in_signal_handler
         || proc.exec_handoff.is_some()
         || proc.tracer_pid.is_some()
+        || proc.has_seccomp_or_pledge.load(Ordering::Relaxed)
         || multi_member
         || has_custom_handler
     {
@@ -16677,12 +16678,52 @@ pub(crate) fn try_mark_job_control_stopped_locked(proc: &mut Process) -> bool {
 
 /// Mark a tracee as parked in an acknowledged ptrace stop (distinct from
 /// ordinary job-control `stopped` so `SIGCONT` cannot release the tracee).
+///
+/// Flushes any live lazy-FPU hardware state owned by the current tracee into
+/// `proc.context.fx.data`, releases per-CPU FPU ownership, and arms `CR0.TS = 1`
+/// BEFORE publishing `ptrace_stopped = true`. This guarantees:
+/// 1. `PTRACE_GETFPREGS` / `PTRACE_GETREGSET(NT_PRFPREG | NT_X86_XSTATE)` always
+///    observe up-to-date hardware x87/SSE/AVX registers;
+/// 2. `save_outgoing_tls_and_fpu` cannot race with `PTRACE_SETFPREGS`/`SETREGSET`;
+/// 3. Returning to Ring 3 without a context switch always traps `#NM` and reloads
+///    any tracer-written FPU/XSTATE modifications.
 pub(crate) fn try_mark_ptrace_stopped_locked(proc: &mut Process) -> bool {
     if proc.pending_kill.load(Ordering::Acquire)
         || proc.exec_handoff.is_some()
         || proc.thread_group.exec_draining()
     {
         return false;
+    }
+    #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
+    {
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            if current_pid() == Some(proc.pid) {
+                use x86_64::registers::control::{Cr0, Cr0Flags};
+                let per_cpu = cpu_local::current_cpu();
+                if per_cpu.get_fpu_owner() == proc.pid {
+                    unsafe {
+                        let cr0 = Cr0::read();
+                        if cr0.contains(Cr0Flags::TASK_SWITCHED) {
+                            let mut clear_ts = cr0;
+                            clear_ts.remove(Cr0Flags::TASK_SWITCHED);
+                            Cr0::write(clear_ts);
+                        }
+                        crate::fpu::save_fpu_state(proc.context.fx.data.as_mut_ptr());
+                    }
+                    proc.fpu_used = true;
+                    per_cpu.set_fpu_owner(cpu_local::NO_FPU_OWNER);
+                }
+                // Always arm CR0.TS=1 so any tracer FPU/XSTATE writes reload via #NM
+                // on resume even if the tracee stays on this CPU without a context switch.
+                unsafe {
+                    let mut cr0 = Cr0::read();
+                    if !cr0.contains(Cr0Flags::TASK_SWITCHED) {
+                        cr0.insert(Cr0Flags::TASK_SWITCHED);
+                        Cr0::write(cr0);
+                    }
+                }
+            }
+        });
     }
     proc.ptrace_stopped = true;
     true

@@ -332,7 +332,7 @@ fn action_to_audit(action: &SeccompAction) -> AuditSeccompAction {
     match action {
         SeccompAction::Allow => AuditSeccompAction::Allow,
         SeccompAction::Log => AuditSeccompAction::Log,
-        SeccompAction::Errno(_) => AuditSeccompAction::Errno,
+        SeccompAction::Trace(_) | SeccompAction::Errno(_) => AuditSeccompAction::Errno,
         SeccompAction::Trap => AuditSeccompAction::Trap,
         SeccompAction::Kill => AuditSeccompAction::Kill,
     }

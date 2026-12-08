@@ -4108,6 +4108,7 @@ pub fn deliver_ptrace_handler_on_exception_return(
     interrupted_r14: u64,
     interrupted_r15: u64,
     fpu_state: &[u8; crate::fpu::FPU_STATE_SIZE],
+    fault_ctx: Option<(u64, u64, u64)>,
 ) -> ExceptionSignalOutcome {
     deliver_exception_signal_on_return_inner(
         pid,
@@ -4131,7 +4132,7 @@ pub fn deliver_ptrace_handler_on_exception_return(
         interrupted_r15,
         fpu_state,
         None,
-        None,
+        fault_ctx,
     )
 }
 
