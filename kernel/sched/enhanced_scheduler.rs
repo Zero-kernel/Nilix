@@ -4868,6 +4868,7 @@ impl Scheduler {
         let next_kcov_token = process::task_kcov_switch_token(&next);
         let next_generation = next.generation;
         let next_heap_owner = next.thread_group.heap_owner.clone();
+        let next_cgroup_id = next.cgroup_id;
 
         // Compute Linux-aligned Spectre switch flags while both PCBs are already
         // locked (zero extra lock acquisitions; fail closed on contention or
@@ -5015,6 +5016,7 @@ impl Scheduler {
         drop(current_guard);
         mm::heap_admission::set_current_owner(Some(next_heap_owner));
         process::set_current_pid(Some(next_pid));
+        process::set_current_cgroup_id_fast(next_cgroup_id);
         kernel_core::syscall::publish_syscall_frame_binding(0, next_pid as u64);
         process::note_context_switch(local_cpu);
         record_sched_stat_switch(local_cpu);

@@ -8726,44 +8726,6 @@ fn list_process_fds(process: &BoundProcess) -> Result<AdmittedVec<u32>, FsError>
 /// Resolve a file descriptor target for /proc/[pid]/fd/<n>
 ///
 /// Now returns actual FD type from process
-fn get_fd_target(process: &BoundProcess, fd: u32) -> Result<AdmittedString, FsError> {
-    enum FdTarget {
-        VfsHandle(crate::traits::FileHandle),
-        Fallback(&'static str),
-        Missing,
-    }
-
-    let snapshot = {
-        let process = process.lock();
-        let files = process.files.lock();
-        match files.fd_table.get(&(fd as i32)) {
-            Some(fd_obj) => {
-                if let Some(fh) = fd_obj.as_any().downcast_ref::<crate::traits::FileHandle>() {
-                    FdTarget::VfsHandle(fh.clone())
-                } else {
-                    FdTarget::Fallback(fd_obj.type_name())
-                }
-            }
-            None => FdTarget::Missing,
-        }
-    };
-
-    match snapshot {
-        FdTarget::VfsHandle(fh) => {
-            if let Ok(Some(rendered)) = crate::manager::VFS.render_fd_handle_path(&fh) {
-                return AdmittedString::try_from_str(HeapClass::Procfs, &rendered)
-                    .map_err(|_| FsError::NoMem);
-            }
-            AdmittedString::try_from_str(HeapClass::Procfs, "FileHandle")
-                .map_err(|_| FsError::NoMem)
-        }
-        FdTarget::Fallback(name) => {
-            AdmittedString::try_from_str(HeapClass::Procfs, name).map_err(|_| FsError::NoMem)
-        }
-        FdTarget::Missing => Ok(AdmittedString::new(HeapClass::Procfs)),
-    }
-}
-
 /// Generate /proc/[pid]/status content
 ///
 /// Now uses real process data

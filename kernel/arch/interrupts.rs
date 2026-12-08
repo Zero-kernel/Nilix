@@ -2665,11 +2665,15 @@ extern "C" fn page_fault_handler(
                     return;
                 }
                 kernel_core::syscall::ExceptionSignalOutcome::Fatal(exit_code) => {
-                    trace_unresolved_page_fault(error_code);
+                    let cur_cpu = cpu_local::try_current_cpu_id_gs_fast()
+                        .unwrap_or_else(cpu_local::current_cpu_id);
+                    trace_unresolved_page_fault(error_code, stack_frame, fault_addr, cur_cpu);
                     kernel_core::process::terminate_group_self_and_halt(pid, exit_code);
                 }
                 kernel_core::syscall::ExceptionSignalOutcome::NotDeliverable => {
-                    trace_unresolved_page_fault(error_code);
+                    let cur_cpu = cpu_local::try_current_cpu_id_gs_fast()
+                        .unwrap_or_else(cpu_local::current_cpu_id);
+                    trace_unresolved_page_fault(error_code, stack_frame, fault_addr, cur_cpu);
                     let exit_code = if user_file_sigbus { 135 } else { 139 };
                     kernel_core::process::terminate_group_self_and_halt(pid, exit_code);
                 }
@@ -2678,7 +2682,7 @@ extern "C" fn page_fault_handler(
     }
 
     // Kernel-mode page fault — trace and panic below.
-    trace_unresolved_page_fault(error_code);
+    trace_unresolved_page_fault(error_code, stack_frame, fault_addr, cpu);
 
     // 内核空间缺页或内核态触发的用户空间缺页是严重的内核 bug
     // 先通过串口输出关键信息（避免VGA/堆访问）

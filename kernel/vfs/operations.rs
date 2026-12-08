@@ -8172,8 +8172,8 @@ impl Vfs {
                                 let mut root_mode: u32 = if is_tmpfs { 0o1777 } else { 0o755 };
                                 let mut root_uid: u32 = context.fsuid;
                                 let mut root_gid: u32 = context.fsgid;
-                                let mut max_bytes: usize = crate::ramfs::DEFAULT_TMPFS_MAX_BYTES;
-                                let mut max_inodes: u64 = crate::ramfs::DEFAULT_TMPFS_MAX_INODES;
+                                let mut max_bytes: Option<usize> = None;
+                                let mut max_inodes: Option<u64> = None;
                                 for tok in options.as_str().split(',').filter(|t| !t.is_empty()) {
                                     if let Some(val) = tok.strip_prefix("mode=") {
                                         let parsed = u32::from_str_radix(val, 8)
@@ -8221,7 +8221,7 @@ impl Vfs {
                                             }
                                             let pool = crate::ramfs::DEFAULT_TMPFS_MAX_BYTES
                                                 .saturating_mul(2);
-                                            max_bytes = if pct == 0 {
+                                            max_bytes = Some(if pct == 0 {
                                                 pool
                                             } else {
                                                 let raw = pool
@@ -8229,7 +8229,7 @@ impl Vfs {
                                                     .map(|v| v / 100)
                                                     .ok_or(FsError::Invalid)?;
                                                 raw.div_ceil(4096).saturating_mul(4096)
-                                            };
+                                            });
                                         } else {
                                             let (num_str, mult): (&str, usize) = match val
                                                 .as_bytes()
@@ -8250,7 +8250,7 @@ impl Vfs {
                                             let raw = num_str
                                                 .parse::<usize>()
                                                 .map_err(|_| FsError::Invalid)?;
-                                            max_bytes = if raw == 0 {
+                                            max_bytes = Some(if raw == 0 {
                                                 0
                                             } else {
                                                 let bytes = raw
@@ -8260,7 +8260,7 @@ impl Vfs {
                                                     .checked_add(4095)
                                                     .map(|b| b & !4095)
                                                     .ok_or(FsError::Invalid)?
-                                            };
+                                            });
                                         }
                                     } else if is_tmpfs && tok.starts_with("nr_inodes=") {
                                         let val = &tok["nr_inodes=".len()..];
@@ -8284,7 +8284,7 @@ impl Vfs {
                                         let raw =
                                             num_str.parse::<u64>().map_err(|_| FsError::Invalid)?;
                                         max_inodes =
-                                            raw.checked_mul(mult).ok_or(FsError::Invalid)?;
+                                            Some(raw.checked_mul(mult).ok_or(FsError::Invalid)?);
                                     } else if tok == "ro" {
                                         ms_flags |= path::MOUNT_FLAG_RDONLY;
                                     } else if tok == "nosuid" {
@@ -8299,11 +8299,7 @@ impl Vfs {
                                 }
                                 if is_tmpfs {
                                     RamFs::try_new_tmpfs_with_options(
-                                        root_mode,
-                                        root_uid,
-                                        root_gid,
-                                        Some(max_bytes),
-                                        Some(max_inodes),
+                                        root_mode, root_uid, root_gid, max_bytes, max_inodes,
                                     )?
                                 } else {
                                     RamFs::try_new_with_root_attrs(root_mode, root_uid, root_gid)?

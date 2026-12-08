@@ -8121,6 +8121,9 @@ impl Process {
     pub fn set_cgroup_id(&mut self, cgroup_id: crate::cgroup::CgroupId) {
         self.cgroup_id = cgroup_id;
         self.files.lock().charge_cgroup = cgroup_id;
+        if current_pid() == Some(self.pid) {
+            set_current_cgroup_id_fast(cgroup_id);
+        }
         self.refresh_eevdf_weight();
         bump_syscall_slow_event_seq();
     }
@@ -10534,6 +10537,25 @@ impl CurrentPidSlot {
 /// PID 0 is never assigned, so 0 is a safe sentinel.
 static CURRENT_PID: [CurrentPidSlot; cpu_local::MAX_CPUS] =
     [const { CurrentPidSlot::new() }; cpu_local::MAX_CPUS];
+
+/// Per-CPU cached cgroup ID for the currently running task (updated on context
+/// switch and `Process::set_cgroup_id`), enabling lock-free cgroup charging
+/// from leaf VFS / allocator paths without touching `PROCESS_TABLE` or `Process`.
+#[repr(align(64))]
+struct CurrentCgroupSlot {
+    cgroup_id: AtomicU64,
+}
+
+impl CurrentCgroupSlot {
+    const fn new() -> Self {
+        Self {
+            cgroup_id: AtomicU64::new(0),
+        }
+    }
+}
+
+static CURRENT_CGROUP_ID: [CurrentCgroupSlot; cpu_local::MAX_CPUS] =
+    [const { CurrentCgroupSlot::new() }; cpu_local::MAX_CPUS];
 
 /// Raw pointer to the coverage mutex owned by the task currently executing on
 /// each CPU. A fixed array keeps the recorder hot path allocation-free.
@@ -17251,6 +17273,30 @@ pub fn set_current_pid(pid: Option<ProcessId>) {
     let cpu = cpu_local::current_cpu_id();
     let idx = if cpu < cpu_local::MAX_CPUS { cpu } else { 0 };
     CURRENT_PID[idx].pid.store(raw, Ordering::Relaxed);
+    if raw == 0 {
+        CURRENT_CGROUP_ID[idx].cgroup_id.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Lock-free update of the current CPU's cached cgroup ID (called on context
+/// switch and `Process::set_cgroup_id`).
+#[inline]
+pub fn set_current_cgroup_id_fast(cgroup_id: crate::cgroup::CgroupId) {
+    let cpu = cpu_local::current_cpu_id();
+    let idx = if cpu < cpu_local::MAX_CPUS { cpu } else { 0 };
+    CURRENT_CGROUP_ID[idx]
+        .cgroup_id
+        .store(cgroup_id, Ordering::Relaxed);
+}
+
+/// Lock-free read of the current CPU's cached cgroup ID (returns `0` / root
+/// cgroup when idle or during early boot). Safe to call under any VFS /
+/// `FilesTable` / inode lock without inverting `PROCESS_TABLE -> Process`.
+#[inline]
+pub fn current_cgroup_id_fast() -> crate::cgroup::CgroupId {
+    let cpu = cpu_local::current_cpu_id();
+    let idx = if cpu < cpu_local::MAX_CPUS { cpu } else { 0 };
+    CURRENT_CGROUP_ID[idx].cgroup_id.load(Ordering::Relaxed)
 }
 
 // ========== 进程凭证访问 (DAC支持) ==========

@@ -403,8 +403,7 @@ struct RamFsPage {
 
 #[cfg(not(any(test, feature = "host_harness")))]
 impl RamFsPage {
-    fn try_alloc_zeroed() -> Result<Self, FsError> {
-        let cgroup_id = kernel_core::process::current_cgroup_id().unwrap_or(0);
+    fn try_alloc_zeroed(cgroup_id: u64) -> Result<Self, FsError> {
         if kernel_core::cgroup::try_charge_memory(cgroup_id, RAMFS_PAGE_SIZE as u64).is_err() {
             return Err(FsError::NoMem);
         }
@@ -631,10 +630,11 @@ impl FileState {
             };
 
             let added_count = new_pages.saturating_sub(old_pages);
+            let charge_cgroup_id = kernel_core::process::current_cgroup_id_fast();
             if let Some((_, ref mut idx_vec)) = reservation {
                 idx_vec.extend(self.pages.drain(..));
                 for _ in 0..added_count {
-                    match RamFsPage::try_alloc_zeroed() {
+                    match RamFsPage::try_alloc_zeroed(charge_cgroup_id) {
                         Ok(page) => idx_vec.push(page),
                         Err(e) => {
                             idx_vec.truncate(old_pages);
@@ -645,7 +645,7 @@ impl FileState {
                 }
             } else if added_count > 0 {
                 for _ in 0..added_count {
-                    match RamFsPage::try_alloc_zeroed() {
+                    match RamFsPage::try_alloc_zeroed(charge_cgroup_id) {
                         Ok(page) => self.pages.push(page),
                         Err(e) => {
                             self.pages.truncate(old_pages);

@@ -372,14 +372,14 @@ pub(crate) fn sys_fork_with_parent_and_clone_config(
         return Err(ForkError::CgroupPidsLimitExceeded);
     }
 
-    let displaced_fs_state = match fork_inner(
+    let (displaced_fs_state, mut charge_guard, child_fd_count, child_cpuset_id) = match fork_inner(
         &mut parent,
         &child_process,
         parent_root,
         child_credentials,
         &mut clone_config,
     ) {
-        Ok(displaced) => displaced,
+        Ok(res) => res,
         Err(error) => {
             parent.children.retain(|&pid| pid != child_pid);
             crate::cgroup::detach_task_by_id(parent_cgroup_id, child_pid as u64);
@@ -396,8 +396,9 @@ pub(crate) fn sys_fork_with_parent_and_clone_config(
     drop(parent);
     drop(displaced_fs_state);
 
-    // Write CLONE_PARENT_SETTID BEFORE reparenting or committing the child to
-    // the scheduler so a faulting `parent_tid` rolls back cleanly with EFAULT.
+    // Write CLONE_PARENT_SETTID BEFORE reparenting or committing cgroup/cpuset/
+    // scheduler ownership so a faulting `parent_tid` rolls back cleanly with
+    // `EFAULT` and zero leaked cgroup memory, FD budget, or cpuset count.
     if clone_config.parent_set_tid != 0 {
         let tid_i32 = parent_view_pid as i32;
         if crate::syscall::copy_to_user(
@@ -406,6 +407,7 @@ pub(crate) fn sys_fork_with_parent_and_clone_config(
         )
         .is_err()
         {
+            drop(charge_guard);
             parent_process.lock().children.retain(|&p| p != child_pid);
             crate::cgroup::detach_task_by_id(parent_cgroup_id, child_pid as u64);
             drop(scheduler_permit);
@@ -523,6 +525,7 @@ pub(crate) fn sys_fork_with_parent_and_clone_config(
             }
         };
         if let Err(err) = reparent_res {
+            drop(charge_guard);
             parent_process.lock().children.retain(|&p| p != child_pid);
             crate::cgroup::detach_task_by_id(parent_cgroup_id, child_pid as u64);
             drop(scheduler_permit);
@@ -531,6 +534,12 @@ pub(crate) fn sys_fork_with_parent_and_clone_config(
         }
     }
 
+    // All fallible operations (including CLONE_PARENT_SETTID and CLONE_PARENT)
+    // have succeeded. Commit cgroup memory/FD ownership, cpuset membership, and
+    // scheduler runnability atomically together.
+    child_process.lock().files.lock().fds_charged_count = child_fd_count;
+    charge_guard.commit();
+    crate::process::notify_cpuset_task_joined(child_cpuset_id);
     scheduler_permit.commit();
     Ok((child_pid, parent_view_pid))
 }
@@ -1596,6 +1605,12 @@ fn fork_prepare_child_state(
     // `Arc<SharedCredentials>` from `try_new_pcb`; overwrite it in place
     // instead of allocating and dropping a second `Arc`.
     child.install_credentials_for_fork(child_credentials);
+    // Re-check `CLONE_NEWUSER` chroot restriction under `parent` lock BEFORE
+    // mutating `child.fs` so `displaced_fs_state` is never dropped under PCB locks.
+    if clone_config.new_user_ns.is_some() && parent.fs.is_chrooted() {
+        return Err(ForkError::SecurityDenied);
+    }
+
     // fork deep-copies root/cwd/umask into the child's own
     // (already admitted) handle; when `CLONE_NEWNS` rebound the mount
     // namespace, install the rebound root/cwd instead.
@@ -1607,12 +1622,6 @@ fn fork_prepare_child_state(
             child.fs.copy_from(&parent.fs);
             None
         };
-
-    // Re-check `CLONE_NEWUSER` chroot restriction under `parent` lock to close
-    // any concurrent `CLONE_FS` sibling `chroot()` TOCTOU window.
-    if clone_config.new_user_ns.is_some() && parent.fs.is_chrooted() {
-        return Err(ForkError::SecurityDenied);
-    }
 
     // Build the child's independent MmState from the
     // parent's shared mm. This replaces the old per-field copies of
@@ -2147,7 +2156,15 @@ fn fork_inner(
     parent_root: usize,
     child_credentials: crate::process::Credentials,
     clone_config: &mut ForkCloneConfig,
-) -> Result<Option<crate::fs_context::FsContextState>, ForkError> {
+) -> Result<
+    (
+        Option<crate::fs_context::FsContextState>,
+        ForkChargeGuard,
+        u64,
+        u32,
+    ),
+    ForkError,
+> {
     // Reject fork() while any mmap/munmap operation is in-flight.
     // mmap_regions now lives inside MmState behind parent.mm.
     // Lock ordering: Process (held) → MmState — never reverse.
@@ -2157,7 +2174,7 @@ fn fork_inner(
             shared_ranges,
             mmio_ranges,
             child_fd_count,
-            mut charge_guard,
+            charge_guard,
             child_cpuset_id,
             child_vdso_va,
             mut timens_vdso_guard,
@@ -2242,23 +2259,23 @@ fn fork_inner(
     // released automatically when `timens_vdso_guard` drops.
     drop(timens_vdso_guard);
 
-    // The admission charge becomes owned by the child at the same commit.
-    // No error path exists below this assignment; normal exit now performs
-    // the exact matching uncharge.
-    child.files.lock().fds_charged_count = child_fd_count;
-    charge_guard.commit();
-
-    // All fallible operations above have succeeded. Safe to
-    // commit the cpuset counter increment now — no error path can leak it.
+    // Defer committing `charge_guard`, `fds_charged_count`, and
+    // `notify_cpuset_task_joined` to `sys_fork_with_parent_and_clone_config`
+    // so post-COW `CLONE_PARENT_SETTID` / `CLONE_PARENT` failures roll back
+    // cgroup memory, FD budget, and cpuset counts cleanly.
     let committed_child_pid = child.pid;
     drop(child);
-    crate::process::notify_cpuset_task_joined(child_cpuset_id);
     kprintln!(
         "Fork: parent={}, child={}, COW enabled",
         parent.pid,
         committed_child_pid
     );
-    Ok(displaced_fs_state)
+    Ok((
+        displaced_fs_state,
+        charge_guard,
+        child_fd_count,
+        child_cpuset_id,
+    ))
 }
 
 /// 清理失败的 fork 创建的部分子进程
@@ -3763,7 +3780,9 @@ pub fn handle_elf_demand_page_fault(
                 )
             } else if let Some((&vma_base, fr)) = mm.file_regions.range(..=page_base).next_back() {
                 let vma_end = vma_base.saturating_add(fr.len);
+                let page_file_off = fr.file_offset.saturating_add((page_base - vma_base) as u64);
                 if page_base >= vma_end
+                    || page_file_off >= fr.mapped_eof
                     || !fr.shared
                     || fr.shared_pages.is_some()
                     || fr.backing.mmio_phys_range().is_some()
@@ -4063,6 +4082,8 @@ pub fn try_fault_in_elf_demand_range_for_pid(
                             .next_back()
                             .is_some_and(|(&vb, fr)| {
                                 va < vb.saturating_add(fr.len)
+                                    && fr.file_offset.saturating_add((va - vb) as u64)
+                                        < fr.mapped_eof
                                     && fr.shared
                                     && fr.shared_pages.is_none()
                                     && fr.backing.mmio_phys_range().is_none()
