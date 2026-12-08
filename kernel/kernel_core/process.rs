@@ -4092,8 +4092,10 @@ pub struct FdState {
     /// Subset of `fd_reservations` with `FD_CLOEXEC` (`0..128` inline fast path).
     pub(crate) fd_cloexec_reservations: [u64; FD_INLINE_WORDS],
 
-    /// On-demand expanded reservation words for FDs `128..MAX_FD` (`[0..FD_HIGH_WORDS]` =
-    /// reservations, `[FD_HIGH_WORDS..2*FD_HIGH_WORDS]` = cloexec reservations).
+    /// On-demand expanded bitmaps for FDs `128..MAX_FD`:
+    /// - `[0..FD_HIGH_WORDS]` = reservations
+    /// - `[FD_HIGH_WORDS..2*FD_HIGH_WORDS]` = cloexec reservations
+    /// - `[2*FD_HIGH_WORDS..3*FD_HIGH_WORDS]` = IMA-appraised script FDs
     pub(crate) fd_high_reservations: AdmittedVec<u64>,
 
     /// `files.max` charges currently held by `fd_reservations`. Kept separate
@@ -4123,7 +4125,9 @@ pub struct FdState {
     /// Bitmask of file descriptors installed by `execve`/`execveat` as permanently
     /// write-sealed IMA-appraised script bindings (`/dev/fd/<N>`). Cleared automatically
     /// whenever the descriptor is closed, replaced, or recycled.
-    pub(crate) appraised_script_fds: [u64; FD_RESERVATION_WORDS],
+    /// Inline fast-path bitmap of descriptors (`0..128`) pinned by execve shebang
+    /// IMA appraisal; FDs `128..MAX_FD` spill into `fd_high_reservations` on demand.
+    pub(crate) appraised_script_fds: [u64; FD_INLINE_WORDS],
 
     /// step 2: tasks holding this table. The task whose exit
     /// drops it to zero closes the descriptors and returns the charge; the
@@ -4142,7 +4146,7 @@ impl FdState {
             fd_reservations_charged_count: 0,
             fds_charged_count: 0, // No fds charged at construction
             charge_cgroup: 0,
-            appraised_script_fds: [0; FD_RESERVATION_WORDS],
+            appraised_script_fds: [0; FD_INLINE_WORDS],
             owners: 1,
         }
     }
@@ -4270,8 +4274,8 @@ impl FdState {
     /// Both failure arms are charge-neutral: the no-slot arm never charged,
     /// and the charge arm's `try_charge_fds` already failed.
     #[inline]
-    fn ensure_high_reservations(&mut self) -> Result<(), ()> {
-        let needed = 2 * FD_HIGH_WORDS;
+    pub(crate) fn ensure_high_reservations(&mut self) -> Result<(), ()> {
+        let needed = 3 * FD_HIGH_WORDS;
         if self.fd_high_reservations.len() >= needed {
             return Ok(());
         }
@@ -4387,7 +4391,7 @@ impl FdState {
         let high_cnt: usize = self
             .fd_high_reservations
             .as_slice()
-            .get(FD_HIGH_WORDS..)
+            .get(FD_HIGH_WORDS..2 * FD_HIGH_WORDS)
             .map(|s| s.iter().map(|w| w.count_ones() as usize).sum())
             .unwrap_or(0);
         low_cnt + high_cnt
@@ -4424,14 +4428,43 @@ impl FdState {
     }
 
     #[inline]
+    pub(crate) fn has_high_appraised_script_fds(&self) -> bool {
+        self.fd_high_reservations
+            .as_slice()
+            .get(2 * FD_HIGH_WORDS..3 * FD_HIGH_WORDS)
+            .is_some_and(|s| s.iter().any(|&w| w != 0))
+    }
+
+    #[inline]
+    pub(crate) fn copy_high_appraised_script_fds_from(&mut self, src: &Self) {
+        if let (Some(src_slice), Some(dst_slice)) = (
+            src.fd_high_reservations
+                .as_slice()
+                .get(2 * FD_HIGH_WORDS..3 * FD_HIGH_WORDS),
+            self.fd_high_reservations
+                .as_mut_slice()
+                .get_mut(2 * FD_HIGH_WORDS..3 * FD_HIGH_WORDS),
+        ) {
+            dst_slice.copy_from_slice(src_slice);
+        }
+    }
+
+    #[inline]
     pub(crate) fn is_appraised_script_fd(&self, fd: i32) -> bool {
         if !(0..MAX_FD).contains(&fd) {
             return false;
         }
         let fd = fd as usize;
-        self.appraised_script_fds
-            .get(fd / 64)
-            .is_some_and(|word| word & (1u64 << (fd % 64)) != 0)
+        let word_idx = fd / 64;
+        let mask = 1u64 << (fd % 64);
+        if word_idx < FD_INLINE_WORDS {
+            (self.appraised_script_fds[word_idx] & mask) != 0
+        } else {
+            self.fd_high_reservations
+                .as_slice()
+                .get(2 * FD_HIGH_WORDS + (word_idx - FD_INLINE_WORDS))
+                .is_some_and(|word| (*word & mask) != 0)
+        }
     }
 
     #[inline]
@@ -4440,12 +4473,28 @@ impl FdState {
             return;
         }
         let fd = fd as usize;
-        if let Some(word) = self.appraised_script_fds.get_mut(fd / 64) {
-            let mask = 1u64 << (fd % 64);
+        let word_idx = fd / 64;
+        let mask = 1u64 << (fd % 64);
+        if word_idx < FD_INLINE_WORDS {
             if pinned {
-                *word |= mask;
+                self.appraised_script_fds[word_idx] |= mask;
             } else {
-                *word &= !mask;
+                self.appraised_script_fds[word_idx] &= !mask;
+            }
+        } else {
+            if pinned && self.ensure_high_reservations().is_err() {
+                return;
+            }
+            if let Some(word) = self
+                .fd_high_reservations
+                .as_mut_slice()
+                .get_mut(2 * FD_HIGH_WORDS + (word_idx - FD_INLINE_WORDS))
+            {
+                if pinned {
+                    *word |= mask;
+                } else {
+                    *word &= !mask;
+                }
             }
         }
     }

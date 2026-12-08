@@ -851,6 +851,12 @@ fn fork_prepare_child_state(
             }
         }
         child_files.appraised_script_fds = parent_files.appraised_script_fds;
+        if parent_files.has_high_appraised_script_fds() {
+            child_files
+                .ensure_high_reservations()
+                .map_err(|_| ForkError::MemoryAllocationFailed)?;
+            child_files.copy_high_appraised_script_fds_from(&parent_files);
+        }
     }
 
     // Inherit POSIX resource limits across fork (POSIX: child inherits
