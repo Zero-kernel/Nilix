@@ -2444,7 +2444,7 @@ fn resolve_from_start_fast_tracked(
         }
         current.inode = inode;
         current.epoch = view.epoch;
-        if has_submounts && current.inode.is_dir() {
+        if has_submounts {
             let cur_ino = current.inode.ino();
             if !bloom_valid || (view.covered_ino_bloom & (1u64 << (cur_ino & 63))) != 0 {
                 for _ in 0..crate::mount_namespace::MAX_MOUNTS_PER_NS {
@@ -2463,7 +2463,7 @@ fn resolve_from_start_fast_tracked(
                     let Some(mount) = crossing else {
                         break;
                     };
-                    if euid != 0 {
+                    if current.inode.is_dir() && euid != 0 {
                         let dac = current.inode.dac_meta()?;
                         if !crate::manager::permission_bits_allow_dac(
                             euid,

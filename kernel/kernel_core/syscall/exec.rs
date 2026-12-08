@@ -1454,6 +1454,11 @@ pub(super) fn exec_from_bytes(
     } else {
         Some(Arc::try_new(load_result.loaded_segments).map_err(|_| SyscallError::ENOMEM)?)
     };
+    let new_elf_demand_segments = if load_result.demand_segments.is_empty() {
+        None
+    } else {
+        Some(Arc::try_new(load_result.demand_segments).map_err(|_| SyscallError::ENOMEM)?)
+    };
 
     // N4: Pre-populate the detached private `MmState` before publishing it under
     // `PROCESS_TABLE.lock()` so the table-locked swap is allocation-free and leaf-pure.
@@ -1467,6 +1472,7 @@ pub(super) fn exec_from_bytes(
             mm.apply_exec_access(stack_creds.at_secure, &exec_user_ns);
             mm.elf_charged_bytes = load_result.charged_bytes;
             mm.elf_segments = new_elf_segments.clone();
+            mm.elf_demand_segments = new_elf_demand_segments.clone();
             mm.saved_auxv = stack_layout.saved_auxv.clone();
             mm.stack_floor_committed = load_result.stack_floor as usize;
             mm.stack_top = load_result.stack_top as usize;
@@ -1514,6 +1520,7 @@ pub(super) fn exec_from_bytes(
         cloexec_closed,
         old_shared_regions,
         old_file_regions,
+        old_elf_demand_segments,
         old_uffd_ranges,
         exec_tgid,
         displaced_exe_path,
@@ -1527,6 +1534,7 @@ pub(super) fn exec_from_bytes(
         debug_assert_eq!(proc.user_memory_space, new_user_memory_space);
         let old_shared_regions;
         let old_file_regions;
+        let old_elf_demand_segments;
         let old_uffd_ranges;
 
         // M0 #1: store the actual entry stack pointer (matches the CLONE-with-stack
@@ -1628,6 +1636,7 @@ pub(super) fn exec_from_bytes(
                     &mut old_mm.file_regions,
                     mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
                 );
+                old_elf_demand_segments = old_mm.elf_demand_segments.take();
                 old_uffd_ranges = core::mem::replace(
                     &mut old_mm.uffd_ranges,
                     mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
@@ -1636,6 +1645,7 @@ pub(super) fn exec_from_bytes(
             } else {
                 old_shared_regions = mm::AdmittedMap::new(mm::HeapClass::CoreProcess);
                 old_file_regions = mm::AdmittedMap::new(mm::HeapClass::CoreProcess);
+                old_elf_demand_segments = None;
                 old_uffd_ranges = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
             }
         } else {
@@ -1703,6 +1713,8 @@ pub(super) fn exec_from_bytes(
             mm.exec_pending_bytes = 0;
             mm.elf_charged_bytes = load_result.charged_bytes;
             mm.elf_segments = new_elf_segments;
+            old_elf_demand_segments =
+                core::mem::replace(&mut mm.elf_demand_segments, new_elf_demand_segments);
             mm.saved_auxv = stack_layout.saved_auxv.clone();
             mm.stack_floor_committed = load_result.stack_floor as usize;
             mm.stack_top = load_result.stack_top as usize;
@@ -1939,6 +1951,7 @@ pub(super) fn exec_from_bytes(
             cloexec_closed,
             old_shared_regions,
             old_file_regions,
+            old_elf_demand_segments,
             old_uffd_ranges,
             exec_tgid,
             displaced_exe_path,
@@ -2075,6 +2088,7 @@ pub(super) fn exec_from_bytes(
     // walk and are released only after every leaf has been detached.
     drop(old_shared_regions);
     drop(old_file_regions);
+    drop(old_elf_demand_segments);
     for r in old_uffd_ranges.as_slice() {
         r.uffd.wake_range(r.start, r.end.saturating_sub(r.start));
     }

@@ -179,6 +179,141 @@ impl Drop for SharedExecFrames {
     }
 }
 
+/// Global count of live demand-paged ELF `PT_LOAD` segments across all processes.
+/// Checked with a single relaxed load on Ring-0 usercopy fault slow paths so
+/// processes without demand-paged ELF binaries pay zero overhead.
+static ACTIVE_DEMAND_ELF_SEGMENTS: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// Return true if at least one demand-paged ELF segment is currently live.
+#[inline]
+pub fn has_active_demand_elf() -> bool {
+    ACTIVE_DEMAND_ELF_SEGMENTS.load(core::sync::atomic::Ordering::Relaxed) != 0
+}
+
+/// Metadata for one demand-paged file-backed ELF `PT_LOAD` segment.
+///
+/// Installed into `MmState::elf_demand_segments` during `execve(2)` with zero
+/// upfront data-frame allocation; each 4 KiB page is read on first Ring-3 or
+/// `usercopy` page fault via `backing.read_at` (with zero-filled BSS tail).
+pub struct DemandElfSegment {
+    /// Page-aligned virtual start (`seg_vaddr & !0xfff`).
+    pub page_base: usize,
+    /// Page-aligned exclusive virtual end (`align_up(seg_vaddr + memsz, 4096)`).
+    pub page_end: usize,
+    /// Exact virtual start of the `PT_LOAD` segment (`load_bias + p_vaddr`).
+    pub seg_vaddr: usize,
+    /// Exact byte offset in `backing` corresponding to `seg_vaddr` (`p_offset`).
+    pub file_offset: u64,
+    /// Exact file-backed byte length (`p_filesz`); bytes beyond this are BSS zeros.
+    pub filesz: usize,
+    pub prot_read: bool,
+    pub prot_write: bool,
+    pub prot_exec: bool,
+    /// Backing regular-file anchor (keeps inode + filesystem alive even after unlink).
+    pub backing: Arc<dyn crate::process::MmapFileBacking>,
+}
+
+impl DemandElfSegment {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        page_base: usize,
+        page_end: usize,
+        seg_vaddr: usize,
+        file_offset: u64,
+        filesz: usize,
+        prot_read: bool,
+        prot_write: bool,
+        prot_exec: bool,
+        backing: Arc<dyn crate::process::MmapFileBacking>,
+    ) -> Self {
+        let _ = ACTIVE_DEMAND_ELF_SEGMENTS.fetch_update(
+            core::sync::atomic::Ordering::Relaxed,
+            core::sync::atomic::Ordering::Relaxed,
+            |n| n.checked_add(1),
+        );
+        Self {
+            page_base,
+            page_end,
+            seg_vaddr,
+            file_offset,
+            filesz,
+            prot_read,
+            prot_write,
+            prot_exec,
+            backing,
+        }
+    }
+}
+
+impl Clone for DemandElfSegment {
+    fn clone(&self) -> Self {
+        Self::new(
+            self.page_base,
+            self.page_end,
+            self.seg_vaddr,
+            self.file_offset,
+            self.filesz,
+            self.prot_read,
+            self.prot_write,
+            self.prot_exec,
+            Arc::clone(&self.backing),
+        )
+    }
+}
+
+impl Drop for DemandElfSegment {
+    fn drop(&mut self) {
+        let _ = ACTIVE_DEMAND_ELF_SEGMENTS.fetch_update(
+            core::sync::atomic::Ordering::Relaxed,
+            core::sync::atomic::Ordering::Relaxed,
+            |n| Some(n.saturating_sub(1)),
+        );
+    }
+}
+
+impl core::fmt::Debug for DemandElfSegment {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let (dev, ino) = self.backing.dev_ino();
+        f.debug_struct("DemandElfSegment")
+            .field("page_base", &self.page_base)
+            .field("page_end", &self.page_end)
+            .field("seg_vaddr", &self.seg_vaddr)
+            .field("file_offset", &self.file_offset)
+            .field("filesz", &self.filesz)
+            .field("prot_write", &self.prot_write)
+            .field("prot_exec", &self.prot_exec)
+            .field("dev", &dev)
+            .field("ino", &ino)
+            .finish()
+    }
+}
+
+/// Compute the exact file-backed byte slice `(dst_off_in_page, file_off, copy_len)`
+/// for a single 4 KiB page `[page_base, page_base + PAGE_SIZE)` within a
+/// `DemandElfSegment`.
+///
+/// Returns `None` for pure zero-filled BSS pages (no file I/O required).
+#[inline]
+pub fn compute_elf_page_slice(
+    seg_vaddr: usize,
+    file_offset: u64,
+    filesz: usize,
+    page_base: usize,
+) -> Option<(usize, u64, usize)> {
+    let page_end = page_base.checked_add(PAGE_SIZE)?;
+    let file_va_end = seg_vaddr.checked_add(filesz)?;
+    let overlap_start = cmp::max(page_base, seg_vaddr);
+    let overlap_end = cmp::min(page_end, file_va_end);
+    if overlap_start >= overlap_end {
+        return None;
+    }
+    let dst_off = overlap_start - page_base;
+    let file_off = file_offset.checked_add((overlap_start - seg_vaddr) as u64)?;
+    let copy_len = overlap_end - overlap_start;
+    Some((dst_off, file_off, copy_len))
+}
+
 enum ExecImageStorage {
     Heap(Vec<u8>),
     Paged {
@@ -186,6 +321,14 @@ enum ExecImageStorage {
         len: usize,
     },
     SharedPaged(Arc<SharedExecFrames>),
+    /// Demand-paged file-backed executable image: only the leading header/magic
+    /// window (`prefix`, <= 4 KiB) is read up front; `PT_LOAD` segments fault in
+    /// individual 4 KiB pages on demand from `backing`.
+    FileBacked {
+        backing: Arc<dyn crate::process::MmapFileBacking>,
+        len: usize,
+        prefix: Vec<u8>,
+    },
 }
 
 /// Executable image buffer backing `execve(59)` and `spawn_image(517)`.
@@ -219,6 +362,20 @@ impl core::fmt::Debug for ExecImage {
                 .field("frames", &shared.frames.len())
                 .field("setid", &self.setid)
                 .finish(),
+            ExecImageStorage::FileBacked {
+                backing,
+                len,
+                prefix,
+            } => {
+                let (dev, ino) = backing.dev_ino();
+                f.debug_struct("ExecImage::FileBacked")
+                    .field("len", len)
+                    .field("prefix_len", &prefix.len())
+                    .field("dev", &dev)
+                    .field("ino", &ino)
+                    .field("setid", &self.setid)
+                    .finish()
+            }
         }
     }
 }
@@ -254,6 +411,36 @@ impl ExecImage {
         }
     }
 
+    /// Construct a demand-paged file-backed `ExecImage` anchored by `backing`.
+    ///
+    /// `prefix` holds the pre-read leading bytes (`<= 4096`, covering ELF header,
+    /// shebang, and LSM prefix hash) so header/phdr validation avoids extra VFS
+    /// calls while `PT_LOAD` data pages fault in lazily on first access.
+    pub fn from_file_backing(
+        backing: Arc<dyn crate::process::MmapFileBacking>,
+        len: usize,
+        prefix: Vec<u8>,
+        setid: ExecSetid,
+    ) -> Result<Self, SyscallError> {
+        if len > MAX_EXEC_IMAGE_BYTES {
+            return Err(SyscallError::E2BIG);
+        }
+        Ok(Self {
+            storage: ExecImageStorage::FileBacked {
+                backing,
+                len,
+                prefix,
+            },
+            setid,
+        })
+    }
+
+    /// True if this image is demand-paged from a live `MmapFileBacking`.
+    #[inline]
+    pub fn is_file_backed(&self) -> bool {
+        matches!(self.storage, ExecImageStorage::FileBacked { .. })
+    }
+
     /// Return any setuid/setgid host IDs carried by the backing file inode.
     #[inline]
     pub const fn setid(&self) -> ExecSetid {
@@ -273,6 +460,7 @@ impl ExecImage {
             ExecImageStorage::Heap(v) => v.len(),
             ExecImageStorage::Paged { len, .. } => *len,
             ExecImageStorage::SharedPaged(shared) => shared.len,
+            ExecImageStorage::FileBacked { len, .. } => *len,
         }
     }
 
@@ -425,6 +613,10 @@ impl ExecImage {
                     )
                 }
             }
+            ExecImageStorage::FileBacked { prefix, .. } => {
+                let avail = cmp::min(want, prefix.len());
+                &prefix[..avail]
+            }
         }
     }
 
@@ -469,6 +661,33 @@ impl ExecImage {
                 }
                 Ok(())
             }
+            ExecImageStorage::FileBacked {
+                backing, prefix, ..
+            } => {
+                if end <= prefix.len() {
+                    dst.copy_from_slice(&prefix[offset..end]);
+                    return Ok(());
+                }
+                let mut pos = offset;
+                let mut written = 0usize;
+                if pos < prefix.len() {
+                    let take = cmp::min(prefix.len() - pos, dst.len());
+                    dst[..take].copy_from_slice(&prefix[pos..pos + take]);
+                    pos += take;
+                    written += take;
+                }
+                while written < dst.len() {
+                    let n = backing
+                        .read_at(pos as u64, &mut dst[written..])
+                        .map_err(|_| ElfLoadError::OutOfBounds)?;
+                    if n == 0 || n > dst.len() - written {
+                        return Err(ElfLoadError::OutOfBounds);
+                    }
+                    pos += n;
+                    written += n;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -495,9 +714,9 @@ impl ExecImage {
                     v.extend_from_slice(chunk);
                     Ok(())
                 }
-                ExecImageStorage::Paged { .. } | ExecImageStorage::SharedPaged(_) => {
-                    Err(SyscallError::ENOMEM)
-                }
+                ExecImageStorage::Paged { .. }
+                | ExecImageStorage::SharedPaged(_)
+                | ExecImageStorage::FileBacked { .. } => Err(SyscallError::ENOMEM),
             }
         }
 
@@ -670,6 +889,10 @@ trait ElfImageSource {
     fn borrow_shared_page_frame(&self, _offset: usize) -> Option<PhysFrame<Size4KiB>> {
         None
     }
+    /// Optional live file backing for demand-paged ELF `PT_LOAD` segments.
+    fn demand_file_backing(&self) -> Option<&Arc<dyn crate::process::MmapFileBacking>> {
+        None
+    }
 }
 
 impl ElfImageSource for [u8] {
@@ -708,6 +931,14 @@ impl ElfImageSource for ExecImage {
     #[inline]
     fn borrow_shared_page_frame(&self, offset: usize) -> Option<PhysFrame<Size4KiB>> {
         ExecImage::borrow_shared_page_frame(self, offset)
+    }
+
+    #[inline]
+    fn demand_file_backing(&self) -> Option<&Arc<dyn crate::process::MmapFileBacking>> {
+        match &self.storage {
+            ExecImageStorage::FileBacked { backing, .. } => Some(backing),
+            _ => None,
+        }
     }
 }
 
@@ -990,6 +1221,9 @@ pub struct ElfLoadResult {
     /// Page-aligned `[page_base, page_end)` spans of all loaded `PT_LOAD`
     /// segments (main + interpreter) so `sys_mprotect` can enforce `PT_GNU_RELRO`.
     pub loaded_segments: Vec<(usize, usize)>,
+    /// Demand-paged file-backed `PT_LOAD` segment descriptors to install into
+    /// `MmState::elf_demand_segments` (empty for eager-loaded images).
+    pub demand_segments: Vec<DemandElfSegment>,
 }
 
 impl ElfLoadResult {
@@ -1051,12 +1285,14 @@ fn compute_randomized_load_bias(e_type: u16, is_interp: bool) -> usize {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_single_elf_segments<S: ElfImageSource + ?Sized>(
     source: &S,
     is_interp: bool,
     total_segment_pages: &mut usize,
     loaded_ranges: &mut Vec<(usize, usize)>,
     all_mappings: &mut Vec<MappedRange>,
+    demand_segments: &mut Vec<DemandElfSegment>,
     pt_frames_acc: &mut Vec<PhysFrame<Size4KiB>>,
     cgroup_id: cgroup::CgroupId,
 ) -> Result<(Elf64Header, usize, usize, u64, u64), ElfLoadError> {
@@ -1122,20 +1358,32 @@ fn load_single_elf_segments<S: ElfImageSource + ?Sized>(
                 }
             }
 
-            let (seg_charged, seg_pages, seg_pt) = load_segment_tracked(
-                source,
-                &ph,
-                load_bias,
-                *total_segment_pages,
-                all_mappings,
-                cgroup_id,
-            )?;
-            *total_segment_pages = total_segment_pages.saturating_add(seg_pages);
-            charged_bytes = charged_bytes.saturating_add(seg_charged);
-            pt_frames_acc
-                .try_reserve(seg_pt.len())
-                .map_err(|_| ElfLoadError::OutOfMemory)?;
-            pt_frames_acc.extend(seg_pt);
+            if let Some(backing) = source.demand_file_backing() {
+                let seg_pages = register_demand_segment(
+                    source,
+                    backing,
+                    &ph,
+                    load_bias,
+                    *total_segment_pages,
+                    demand_segments,
+                )?;
+                *total_segment_pages = total_segment_pages.saturating_add(seg_pages);
+            } else {
+                let (seg_charged, seg_pages, seg_pt) = load_segment_tracked(
+                    source,
+                    &ph,
+                    load_bias,
+                    *total_segment_pages,
+                    all_mappings,
+                    cgroup_id,
+                )?;
+                *total_segment_pages = total_segment_pages.saturating_add(seg_pages);
+                charged_bytes = charged_bytes.saturating_add(seg_charged);
+                pt_frames_acc
+                    .try_reserve(seg_pt.len())
+                    .map_err(|_| ElfLoadError::OutOfMemory)?;
+                pt_frames_acc.extend(seg_pt);
+            }
         }
     }
 
@@ -1179,6 +1427,7 @@ fn load_elf_source_with_interp<S1: ElfImageSource + ?Sized, S2: ElfImageSource +
     min_initial_stack_bytes: usize,
 ) -> Result<ElfLoadResult, ElfLoadError> {
     let mut all_mappings: Vec<MappedRange> = Vec::new();
+    let mut demand_segments: Vec<DemandElfSegment> = Vec::new();
     let mut charged_bytes: u64 = 0;
     let mut pt_frames_acc: Vec<PhysFrame<Size4KiB>> = Vec::new();
     let mut total_segment_pages: usize = 0;
@@ -1191,6 +1440,7 @@ fn load_elf_source_with_interp<S1: ElfImageSource + ?Sized, S2: ElfImageSource +
             &mut total_segment_pages,
             &mut loaded_ranges,
             &mut all_mappings,
+            &mut demand_segments,
             &mut pt_frames_acc,
             cgroup_id,
         ) {
@@ -1222,6 +1472,7 @@ fn load_elf_source_with_interp<S1: ElfImageSource + ?Sized, S2: ElfImageSource +
                 &mut total_segment_pages,
                 &mut loaded_ranges,
                 &mut all_mappings,
+                &mut demand_segments,
                 &mut pt_frames_acc,
                 cgroup_id,
             ) {
@@ -1336,6 +1587,7 @@ fn load_elf_source_with_interp<S1: ElfImageSource + ?Sized, S2: ElfImageSource +
         phent,
         phnum,
         loaded_segments,
+        demand_segments,
     })
 }
 
@@ -1554,6 +1806,86 @@ impl Drop for ElfDataFrameBatch {
             self.pos = self.len;
         }
     }
+}
+
+/// Validate a `PT_LOAD` segment and record it for demand-paged file-backed
+/// loading (`execve` allocates zero physical data frames up front).
+fn register_demand_segment<S: ElfImageSource + ?Sized>(
+    source: &S,
+    backing: &Arc<dyn crate::process::MmapFileBacking>,
+    ph: &Elf64Phdr,
+    load_bias: usize,
+    accumulated_pages: usize,
+    demand_segments: &mut Vec<DemandElfSegment>,
+) -> Result<usize, ElfLoadError> {
+    let raw_vaddr = usize::try_from(ph.p_vaddr).map_err(|_| ElfLoadError::InvalidSegment)?;
+    let vaddr = load_bias
+        .checked_add(raw_vaddr)
+        .ok_or(ElfLoadError::InvalidSegment)?;
+    let memsz = usize::try_from(ph.p_memsz).map_err(|_| ElfLoadError::InvalidSegment)?;
+    let filesz = usize::try_from(ph.p_filesz).map_err(|_| ElfLoadError::InvalidSegment)?;
+    let offset = usize::try_from(ph.p_offset).map_err(|_| ElfLoadError::OutOfBounds)?;
+
+    if memsz == 0 {
+        return Ok(0);
+    }
+    if filesz > memsz {
+        return Err(ElfLoadError::OutOfBounds);
+    }
+    let end = vaddr.checked_add(memsz).ok_or(ElfLoadError::OutOfBounds)?;
+    if vaddr < USER_BASE {
+        return Err(ElfLoadError::SegmentOutOfRange);
+    }
+    if end > user_mapping_reserved_window().0 {
+        return Err(ElfLoadError::OverlapWithStack);
+    }
+    if offset.checked_add(filesz).is_none_or(|e| e > source.len()) {
+        return Err(ElfLoadError::OutOfBounds);
+    }
+    let writable = ph.is_write();
+    let executable = ph.is_execute();
+    if writable && executable {
+        return Err(ElfLoadError::WritableExecutableSegment);
+    }
+
+    let page_base = vaddr & !(PAGE_SIZE - 1);
+    let page_offset = vaddr - page_base;
+    let map_len = page_offset
+        .checked_add(memsz)
+        .ok_or(ElfLoadError::OutOfBounds)?;
+    let page_count = map_len
+        .checked_add(PAGE_SIZE - 1)
+        .ok_or(ElfLoadError::OutOfBounds)?
+        / PAGE_SIZE;
+    let page_end = page_base
+        .checked_add(page_count * PAGE_SIZE)
+        .ok_or(ElfLoadError::OutOfBounds)?;
+
+    let _ = check_segment_page_budget(page_count, accumulated_pages)?;
+    demand_segments
+        .try_reserve(1)
+        .map_err(|_| ElfLoadError::OutOfMemory)?;
+    demand_segments.push(DemandElfSegment::new(
+        page_base,
+        page_end,
+        vaddr,
+        ph.p_offset,
+        filesz,
+        true,
+        writable,
+        executable,
+        Arc::clone(backing),
+    ));
+    kprintln!(
+        "  demand_segment: vaddr=0x{:x}, memsz={}, filesz={}, pages={} (R=true W={} X={})",
+        vaddr,
+        memsz,
+        filesz,
+        page_count,
+        writable,
+        executable
+    );
+    Ok(page_count)
 }
 
 fn load_segment_tracked<S: ElfImageSource + ?Sized>(
@@ -2359,5 +2691,131 @@ mod tests {
             parse_elf_interp_source(&bad_len[..]),
             Err(ElfLoadError::OutOfBounds)
         ));
+    }
+
+    #[test]
+    fn demand_elf_page_slice_and_file_backing_streaming() {
+        // 1. Verify compute_elf_page_slice across all 4 boundary cases:
+        //    seg_vaddr = 0x401234, file_offset = 0x234, filesz = 0x2200 (ends at 0x403434)
+        let seg_vaddr = 0x40_1234usize;
+        let file_off = 0x234u64;
+        let filesz = 0x2200usize;
+
+        // First page [0x401000, 0x402000): unaligned start at dst_off = 0x234
+        assert_eq!(
+            compute_elf_page_slice(seg_vaddr, file_off, filesz, 0x40_1000),
+            Some((0x234, 0x234, 0x1000 - 0x234))
+        );
+        // Interior page [0x402000, 0x403000): full 4 KiB page
+        assert_eq!(
+            compute_elf_page_slice(seg_vaddr, file_off, filesz, 0x40_2000),
+            Some((0, 0x1000, 0x1000))
+        );
+        // Tail page [0x403000, 0x404000): partial file bytes [0..0x434), rest BSS zero
+        assert_eq!(
+            compute_elf_page_slice(seg_vaddr, file_off, filesz, 0x40_3000),
+            Some((0, 0x2000, 0x434))
+        );
+        // Pure BSS page [0x404000, 0x405000): no file I/O required
+        assert_eq!(
+            compute_elf_page_slice(seg_vaddr, file_off, filesz, 0x40_4000),
+            None
+        );
+
+        // 2. Verify ExecImage::from_file_backing streaming + prefix + ELF validation
+        struct MemBacking {
+            data: Vec<u8>,
+        }
+        impl crate::process::MmapFileBacking for MemBacking {
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, SyscallError> {
+                let off = usize::try_from(offset).map_err(|_| SyscallError::EINVAL)?;
+                if off >= self.data.len() {
+                    return Ok(0);
+                }
+                let avail = (self.data.len() - off).min(buf.len());
+                buf[..avail].copy_from_slice(&self.data[off..off + avail]);
+                Ok(avail)
+            }
+            fn file_size(&self) -> Result<u64, SyscallError> {
+                Ok(self.data.len() as u64)
+            }
+            fn dev_ino(&self) -> (u64, u64) {
+                (7, 42)
+            }
+            fn is_writable(&self) -> bool {
+                false
+            }
+            fn allows_exec(&self) -> bool {
+                true
+            }
+        }
+
+        let total_len = 96 * 1024;
+        let mut raw =
+            build_synthetic_elf64(total_len, USER_BASE as u64, total_len as u64, 128 * 1024);
+        // Stamp deterministic pattern across prefix boundary (4096) and tail (90 KiB)
+        for (i, b) in raw.iter_mut().enumerate().skip(256) {
+            *b = ((i * 31) ^ (i >> 8)) as u8;
+        }
+        let prefix = raw[..4096].to_vec();
+        let backing: Arc<dyn crate::process::MmapFileBacking> =
+            Arc::new(MemBacking { data: raw.clone() });
+        let img = ExecImage::from_file_backing(
+            Arc::clone(&backing),
+            total_len,
+            prefix,
+            ExecSetid::default(),
+        )
+        .expect("from_file_backing must succeed");
+        assert!(img.is_file_backed());
+        assert_eq!(img.len(), total_len);
+        assert_eq!(img.prefix_slice(16), &raw[..16]);
+        assert!(img.demand_file_backing().is_some());
+
+        // Validate ELF header & phdrs directly via streaming ElfImageSource
+        validate_exec_image(&img).expect("file-backed ELF image must validate");
+
+        // Read strictly inside prefix, straddling 4096, and deep in the tail
+        let mut tmp = [0u8; 256];
+        img.read_at(4000, &mut tmp).expect("straddling prefix read");
+        assert_eq!(&tmp[..], &raw[4000..4256]);
+        img.read_at(90 * 1024, &mut tmp).expect("tail read");
+        assert_eq!(&tmp[..], &raw[90 * 1024..90 * 1024 + 256]);
+        assert!(matches!(
+            img.read_at(total_len - 16, &mut tmp),
+            Err(ElfLoadError::OutOfBounds)
+        ));
+
+        // Verify DemandElfSegment active counter lifecycle
+        let before = ACTIVE_DEMAND_ELF_SEGMENTS.load(core::sync::atomic::Ordering::Relaxed);
+        {
+            let seg = DemandElfSegment::new(
+                USER_BASE,
+                USER_BASE + 128 * 1024,
+                USER_BASE,
+                0,
+                total_len,
+                true,
+                false,
+                true,
+                Arc::clone(&backing),
+            );
+            assert!(has_active_demand_elf());
+            assert_eq!(
+                ACTIVE_DEMAND_ELF_SEGMENTS.load(core::sync::atomic::Ordering::Relaxed),
+                before + 1
+            );
+            let cloned = seg.clone();
+            assert_eq!(
+                ACTIVE_DEMAND_ELF_SEGMENTS.load(core::sync::atomic::Ordering::Relaxed),
+                before + 2
+            );
+            drop(cloned);
+            drop(seg);
+        }
+        assert_eq!(
+            ACTIVE_DEMAND_ELF_SEGMENTS.load(core::sync::atomic::Ordering::Relaxed),
+            before
+        );
     }
 }

@@ -2750,6 +2750,11 @@ pub struct MmState {
     /// per-fork heap allocations.
     pub elf_segments: Option<Arc<Vec<(usize, usize)>>>,
 
+    /// Demand-paged file-backed ELF `PT_LOAD` segment descriptors installed on
+    /// `execve()` for large regular-file executables and shared via `Arc` across
+    /// `fork()`. `None` for eager-loaded images (zero per-process heap overhead).
+    pub elf_demand_segments: Option<Arc<Vec<crate::elf_loader::DemandElfSegment>>>,
+
     /// Saved auxiliary vector `(tag, val)` pairs populated on `execve` and shared via
     /// `Arc` across `fork()`, emitted as `NT_AUXV` in ELF64 core dumps.
     pub saved_auxv: Option<Arc<SavedAuxv>>,
@@ -3344,6 +3349,7 @@ impl MmState {
             mm_exec_gen: 0,
             swap_out_in_progress: false,
             elf_segments: None,
+            elf_demand_segments: None,
             saved_auxv: None,
             brk_start: 0,
             brk: 0,

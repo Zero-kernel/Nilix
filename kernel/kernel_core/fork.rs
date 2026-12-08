@@ -1170,6 +1170,7 @@ fn fork_prepare_child_state(
         // Share immutable loaded ELF PT_LOAD spans via Arc::clone
         // (zero heap allocation/deallocation per fork/reap).
         let child_elf_segments = parent_mm.elf_segments.clone();
+        let child_elf_demand_segments = parent_mm.elf_demand_segments.clone();
 
         let mut child_sealed_ranges = mm::AdmittedMap::new(mm::HeapClass::CoreProcess);
         let sealed_ok = {
@@ -1232,6 +1233,7 @@ fn fork_prepare_child_state(
             mm_exec_gen: 0,
             swap_out_in_progress: false,
             elf_segments: child_elf_segments,
+            elf_demand_segments: child_elf_demand_segments,
             saved_auxv: parent_mm.saved_auxv.clone(),
 
             brk_start: parent_mm.brk_start,
@@ -2491,6 +2493,13 @@ pub enum SharedFaultResult {
         is_write: bool,
         is_wp: bool,
     },
+    /// Fault hit an unfaulted demand-paged ELF `PT_LOAD` page; caller must drop
+    /// all spinlocks, enable interrupts (`sti`), and invoke
+    /// `crate::fork::handle_elf_demand_page_fault`.
+    NeedsElfDemand {
+        page_base: usize,
+        mm_exec_gen: u64,
+    },
     Fatal(CowFaultFailure),
     /// The named lock is held by the context this fault
     /// interrupted on the same CPU. Retrying could never succeed.
@@ -2683,6 +2692,14 @@ pub unsafe fn handle_demand_page_fault(
                     }
                 }
 
+                if allow_private_demand && mm_state.elf_demand_segments.is_some() {
+                    let elf_res =
+                        probe_elf_demand_fault_locked(&mm_state, fault_addr, is_write, is_exec);
+                    if !matches!(elf_res, SharedFaultResult::NotShared) {
+                        return elf_res;
+                    }
+                }
+
                 if allow_private_demand {
                     handle_private_anon_page_fault_locked(
                         proc,
@@ -2739,6 +2756,13 @@ pub unsafe fn handle_demand_page_fault(
                 probe_uffd_missing_fault_locked(&mm_state, fault_addr, is_write, is_exec);
             if !matches!(uffd_res, SharedFaultResult::NotShared) {
                 return uffd_res;
+            }
+        }
+
+        if allow_private_demand && mm_state.elf_demand_segments.is_some() {
+            let elf_res = probe_elf_demand_fault_locked(&mm_state, fault_addr, is_write, is_exec);
+            if !matches!(elf_res, SharedFaultResult::NotShared) {
+                return elf_res;
             }
         }
 
@@ -2865,6 +2889,430 @@ unsafe fn probe_uffd_missing_fault_locked(
         is_write,
         is_wp: false,
     }
+}
+
+/// Inspect `MmState::elf_demand_segments` while holding `Process -> MmState`
+/// inside `#PF` (`IF=0`). Never allocates or invokes VFS I/O.
+unsafe fn probe_elf_demand_fault_locked(
+    mm_state: &crate::process::MmState,
+    fault_addr: usize,
+    is_write: bool,
+    is_exec: bool,
+) -> SharedFaultResult {
+    let page_base = fault_addr & !0xfff;
+    let Some(segs) = mm_state.elf_demand_segments.as_deref() else {
+        return SharedFaultResult::NotShared;
+    };
+    let Some(seg) = segs
+        .iter()
+        .find(|s| page_base >= s.page_base && page_base < s.page_end)
+    else {
+        return SharedFaultResult::NotShared;
+    };
+    if mm_state.fork_in_progress {
+        return SharedFaultResult::Busy;
+    }
+    if (is_write && !seg.prot_write) || (is_exec && !seg.prot_exec) {
+        return SharedFaultResult::NotShared;
+    }
+    // If a racing sibling thread already mapped this ELF page before we
+    // entered `#PF`, flush the local TLB and resume without blocking I/O.
+    let virt = VirtAddr::new(page_base as u64);
+    match mm::page_table::try_with_current_manager(VirtAddr::new(0), |mgr| {
+        mgr.translate_with_flags(virt).is_some()
+    }) {
+        None => return SharedFaultResult::Busy,
+        Some(true) => {
+            mm::tlb_shootdown::flush_page_local(virt);
+            return SharedFaultResult::Handled;
+        }
+        Some(false) => {}
+    }
+    SharedFaultResult::NeedsElfDemand {
+        page_base,
+        mm_exec_gen: mm_state.mm_exec_gen,
+    }
+}
+
+/// Error returned by [`handle_elf_demand_page_fault`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElfDemandFaultError {
+    /// Concurrent `fork`, `execve`, cgroup migration, or PT contention;
+    /// caller should retry cleanly.
+    Retry,
+    /// Fatal I/O error, OOM, cgroup memory limit exceeded, or invalid access.
+    Fatal,
+}
+
+/// Frame allocator wrapper recording up to 3 intermediate page-table frames
+/// allocated while installing one demand-paged ELF leaf page.
+struct ElfDemandPtRecorder {
+    inner: FrameAllocator,
+    used: [Option<PhysFrame<Size4KiB>>; 3],
+    count: usize,
+}
+
+impl ElfDemandPtRecorder {
+    fn new() -> Self {
+        Self {
+            inner: FrameAllocator::new(),
+            used: [None; 3],
+            count: 0,
+        }
+    }
+}
+
+unsafe impl x86_64::structures::paging::FrameAllocator<Size4KiB> for ElfDemandPtRecorder {
+    fn allocate_frame(&mut self) -> Option<PhysFrame<Size4KiB>> {
+        let frame = self.inner.allocate_frame()?;
+        if self.count < self.used.len() {
+            self.used[self.count] = Some(frame);
+            self.count += 1;
+        }
+        Some(frame)
+    }
+}
+
+/// Resolve one demand-paged ELF `PT_LOAD` page fault for `pid` at `page_base`.
+///
+/// MUST be invoked outside all `Process`/`MmState`/`PT_LOCK` locks with
+/// interrupts enabled (`IF=1`), as it performs blocking VFS `read_at` I/O.
+/// Returns `Ok(true)` if a new 4 KiB frame was mapped, `Ok(false)` if a
+/// sibling thread already mapped the page.
+pub fn handle_elf_demand_page_fault(
+    pid: ProcessId,
+    page_base: usize,
+    expected_exec_gen: u64,
+    is_write: bool,
+    is_exec: bool,
+) -> Result<bool, ElfDemandFaultError> {
+    let page_base = page_base & !0xfff;
+    let virt = VirtAddr::new(page_base as u64);
+    let process = get_process(pid).ok_or(ElfDemandFaultError::Fatal)?;
+
+    // Step 1: Validate segment metadata and fast-check if already mapped.
+    let (backing, seg_vaddr, file_offset, filesz, prot_write, prot_exec, cgroup_id) = {
+        let proc = process.lock();
+        if proc.state == crate::process::ProcessState::Terminated || proc.memory_space == 0 {
+            return Err(ElfDemandFaultError::Fatal);
+        }
+        let root_phys = proc.memory_space as u64;
+        let user_root_phys = proc.user_memory_space as u64;
+        let mm = proc.mm.lock();
+        if mm.mm_exec_gen != expected_exec_gen || mm.fork_in_progress {
+            return Err(ElfDemandFaultError::Retry);
+        }
+        let Some(segs) = mm.elf_demand_segments.as_deref() else {
+            return Err(ElfDemandFaultError::Fatal);
+        };
+        let Some(seg) = segs
+            .iter()
+            .find(|s| page_base >= s.page_base && page_base < s.page_end)
+        else {
+            return Err(ElfDemandFaultError::Fatal);
+        };
+        if (is_write && !seg.prot_write) || (is_exec && !seg.prot_exec) {
+            return Err(ElfDemandFaultError::Fatal);
+        }
+        let already_mapped = unsafe {
+            mm::page_table::with_user_root_manager_sync(root_phys, user_root_phys, |mgr| {
+                (mgr.translate_with_flags(virt).is_some(), false)
+            })
+        };
+        if already_mapped == Some(true) {
+            return Ok(false);
+        }
+        (
+            Arc::clone(&seg.backing),
+            seg.seg_vaddr,
+            seg.file_offset,
+            seg.filesz,
+            seg.prot_write,
+            seg.prot_exec,
+            proc.cgroup_id,
+        )
+    };
+
+    // Step 2: Allocate one zeroed 4 KiB physical frame and populate file bytes
+    // strictly outside all Process/MmState/PT locks.
+    let mut frame_alloc = FrameAllocator::new();
+    let frame = frame_alloc
+        .allocate_frame()
+        .ok_or(ElfDemandFaultError::Fatal)?;
+    let Some(frame_virt) = mm::try_phys_to_virt(frame.start_address(), 4096) else {
+        frame_alloc.deallocate_frame(frame);
+        return Err(ElfDemandFaultError::Fatal);
+    };
+    unsafe {
+        core::ptr::write_bytes(frame_virt.as_mut_ptr::<u8>(), 0, 4096);
+    }
+
+    if let Some((dst_off, file_off, copy_len)) =
+        crate::elf_loader::compute_elf_page_slice(seg_vaddr, file_offset, filesz, page_base)
+    {
+        // SAFETY: `compute_elf_page_slice` guarantees `dst_off + copy_len <= 4096`,
+        // and `frame` is freshly allocated and exclusively owned by this thread.
+        let dst_slice = unsafe {
+            core::slice::from_raw_parts_mut(frame_virt.as_mut_ptr::<u8>().add(dst_off), copy_len)
+        };
+        let mut done = 0usize;
+        while done < copy_len {
+            let read_off = match file_off.checked_add(done as u64) {
+                Some(o) => o,
+                None => {
+                    frame_alloc.deallocate_frame(frame);
+                    return Err(ElfDemandFaultError::Fatal);
+                }
+            };
+            match backing.read_at(read_off, &mut dst_slice[done..]) {
+                Ok(0) => {
+                    frame_alloc.deallocate_frame(frame);
+                    return Err(ElfDemandFaultError::Fatal);
+                }
+                Ok(n) if n <= copy_len - done => {
+                    done += n;
+                }
+                _ => {
+                    frame_alloc.deallocate_frame(frame);
+                    return Err(ElfDemandFaultError::Fatal);
+                }
+            }
+        }
+    }
+    core::sync::atomic::compiler_fence(Ordering::Release);
+
+    // Charge 4 KiB to the process's cgroup before installing the PTE.
+    if crate::cgroup::try_charge_memory(cgroup_id, 4096).is_err() {
+        frame_alloc.deallocate_frame(frame);
+        return Err(ElfDemandFaultError::Fatal);
+    }
+
+    // Step 3: Re-lock Process -> MmState -> AS_PT_LOCK and install the leaf PTE.
+    enum InstallOutcome {
+        Mapped(bool),
+        AlreadyMapped,
+        Retry,
+        Fatal,
+    }
+    let outcome = {
+        let proc = process.lock();
+        if proc.state == crate::process::ProcessState::Terminated || proc.memory_space == 0 {
+            InstallOutcome::Fatal
+        } else if proc.cgroup_id != cgroup_id {
+            InstallOutcome::Retry
+        } else {
+            let root_phys = proc.memory_space as u64;
+            let user_root_phys = proc.user_memory_space as u64;
+            let active_cr3 = Cr3::read().0.start_address().as_u64() as usize;
+            let is_current_as = active_cr3 == proc.memory_space
+                || (proc.user_memory_space != 0 && active_cr3 == proc.user_memory_space);
+            let mut mm = proc.mm.lock();
+            if mm.mm_exec_gen != expected_exec_gen || mm.fork_in_progress {
+                InstallOutcome::Retry
+            } else {
+                let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+                if prot_write {
+                    flags |= PageTableFlags::WRITABLE;
+                }
+                if !prot_exec {
+                    flags |= PageTableFlags::NO_EXECUTE;
+                }
+                let page = Page::<Size4KiB>::containing_address(virt);
+                let mut pt_rec = ElfDemandPtRecorder::new();
+                enum MapStep {
+                    Ok,
+                    AlreadyMapped,
+                    Failed,
+                }
+                let map_res = unsafe {
+                    mm::page_table::with_user_root_manager_sync(
+                        root_phys,
+                        user_root_phys,
+                        |mgr| -> (MapStep, bool) {
+                            if mgr.translate_with_flags(virt).is_some() {
+                                return (MapStep::AlreadyMapped, false);
+                            }
+                            match mgr.map_page(page, frame, flags, &mut pt_rec) {
+                                Ok(()) => (MapStep::Ok, true),
+                                Err(_) => (MapStep::Failed, false),
+                            }
+                        },
+                    )
+                };
+                if pt_rec.count > 0 {
+                    let pt_bytes = (pt_rec.count as u64).saturating_mul(4096);
+                    crate::cgroup::charge_memory_forced(cgroup_id, pt_bytes);
+                    mm.record_shared_fault_pt_charge(&pt_rec.used, pt_bytes);
+                }
+                match map_res {
+                    Some(MapStep::Ok) => {
+                        mm.elf_charged_bytes = mm.elf_charged_bytes.saturating_add(4096);
+                        InstallOutcome::Mapped(is_current_as)
+                    }
+                    Some(MapStep::AlreadyMapped) => InstallOutcome::AlreadyMapped,
+                    Some(MapStep::Failed) => InstallOutcome::Fatal,
+                    None => InstallOutcome::Retry,
+                }
+            }
+        }
+    };
+
+    match outcome {
+        InstallOutcome::Mapped(is_current_as) => {
+            if is_current_as {
+                mm::tlb_shootdown::flush_page_local(virt);
+            }
+            Ok(true)
+        }
+        InstallOutcome::AlreadyMapped => {
+            crate::cgroup::uncharge_memory(cgroup_id, 4096);
+            frame_alloc.deallocate_frame(frame);
+            Ok(false)
+        }
+        InstallOutcome::Retry => {
+            crate::cgroup::uncharge_memory(cgroup_id, 4096);
+            frame_alloc.deallocate_frame(frame);
+            Err(ElfDemandFaultError::Retry)
+        }
+        InstallOutcome::Fatal => {
+            crate::cgroup::uncharge_memory(cgroup_id, 4096);
+            frame_alloc.deallocate_frame(frame);
+            Err(ElfDemandFaultError::Fatal)
+        }
+    }
+}
+
+/// Fault in unfaulted demand-paged ELF pages covering `[base, base + len)` for
+/// `pid` (called from Ring-0 `usercopy` retry slow paths strictly outside
+/// `UserCopyScope` with `IF=1`). Returns the number of pages newly faulted in
+/// (up to 64 per call).
+pub fn try_fault_in_elf_demand_range_for_pid(
+    pid: ProcessId,
+    base: usize,
+    len: usize,
+    is_write: bool,
+) -> usize {
+    if !crate::elf_loader::has_active_demand_elf() || pid == 0 || len == 0 {
+        return 0;
+    }
+    let Some(end) = base.checked_add(len) else {
+        return 0;
+    };
+    if end > crate::usercopy::USER_SPACE_TOP {
+        return 0;
+    }
+    let Some(process) = get_process(pid) else {
+        return 0;
+    };
+    let page_start = base & !0xfff;
+    let page_end = (end + 0xfff) & !0xfff;
+    let mut batch = [0usize; 64];
+    let mut batch_len = 0usize;
+    let exec_gen: u64;
+    {
+        let proc = process.lock();
+        if proc.state == crate::process::ProcessState::Terminated || proc.memory_space == 0 {
+            return 0;
+        }
+        let mm = proc.mm.lock();
+        let Some(segs) = mm.elf_demand_segments.as_deref() else {
+            return 0;
+        };
+        exec_gen = mm.mm_exec_gen;
+        let mut va = page_start;
+        while va < page_end && batch_len < batch.len() {
+            if let Some(seg) = segs.iter().find(|s| va >= s.page_base && va < s.page_end) {
+                if !is_write || seg.prot_write {
+                    batch[batch_len] = va;
+                    batch_len += 1;
+                }
+            }
+            va += 4096;
+        }
+    }
+    let mut faulted = 0usize;
+    for &va in &batch[..batch_len] {
+        let mut retries = 0usize;
+        loop {
+            match handle_elf_demand_page_fault(pid, va, exec_gen, is_write, false) {
+                Ok(true) => {
+                    faulted += 1;
+                    break;
+                }
+                Ok(false) => break,
+                Err(ElfDemandFaultError::Retry) if retries < 4 => {
+                    retries += 1;
+                    crate::scheduler_hook::force_reschedule();
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    faulted
+}
+
+/// Materialize all unfaulted demand-paged ELF pages intersecting
+/// `[start, start + len)` before in-place `mprotect(PT_GNU_RELRO)` updates
+/// their PTE flags.
+pub fn materialize_elf_demand_range(
+    pid: ProcessId,
+    start: usize,
+    len: usize,
+) -> Result<(), crate::syscall::SyscallError> {
+    if !crate::elf_loader::has_active_demand_elf() || len == 0 {
+        return Ok(());
+    }
+    let end = start
+        .checked_add(len)
+        .ok_or(crate::syscall::SyscallError::ENOMEM)?;
+    let process = get_process(pid).ok_or(crate::syscall::SyscallError::ESRCH)?;
+
+    let mut cur = start & !0xfff;
+    while cur < end {
+        let mut batch = [0usize; 32];
+        let mut batch_len = 0usize;
+        let scan_end = end.min(cur.saturating_add(32 * 4096));
+        let exec_gen: u64;
+        {
+            let proc = process.lock();
+            if proc.state == crate::process::ProcessState::Terminated || proc.memory_space == 0 {
+                return Err(crate::syscall::SyscallError::ESRCH);
+            }
+            let mm = proc.mm.lock();
+            let Some(segs) = mm.elf_demand_segments.as_deref() else {
+                return Ok(());
+            };
+            exec_gen = mm.mm_exec_gen;
+            let mut va = cur;
+            while va < scan_end && batch_len < batch.len() {
+                if segs.iter().any(|s| va >= s.page_base && va < s.page_end) {
+                    batch[batch_len] = va;
+                    batch_len += 1;
+                }
+                va += 4096;
+            }
+        }
+        for &va in &batch[..batch_len] {
+            let mut retries = 0usize;
+            loop {
+                match handle_elf_demand_page_fault(pid, va, exec_gen, false, false) {
+                    Ok(_) => break,
+                    Err(ElfDemandFaultError::Retry) if retries < 8 => {
+                        retries += 1;
+                        crate::scheduler_hook::force_reschedule();
+                    }
+                    Err(ElfDemandFaultError::Retry) => {
+                        return Err(crate::syscall::SyscallError::EAGAIN);
+                    }
+                    Err(ElfDemandFaultError::Fatal) => {
+                        return Err(crate::syscall::SyscallError::ENOMEM);
+                    }
+                }
+            }
+        }
+        cur = scan_end;
+    }
+    Ok(())
 }
 
 unsafe fn handle_shared_page_fault_locked(

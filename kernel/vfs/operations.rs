@@ -322,6 +322,66 @@ fn insert_exec_image_cache(key: ExecCacheKey, image: kernel_core::ExecImage) {
     drop(evicted);
 }
 
+/// Minimum regular-file ELF size (64 KiB) to use demand-paged file-backed
+/// `PT_LOAD` loading instead of eager full-file frame copy during `execve`.
+const DEMAND_ELF_MIN_BYTES: u64 = 64 * 1024;
+
+/// Try to open an eligible mounted regular-file ELF (`>= 64 KiB`) as a
+/// demand-paged file-backed `ExecImage`, reading only its leading 4 KiB header
+/// prefix up front. Returns `Ok(None)` for small files, non-ELF scripts,
+/// userspace-blocking filesystems (FUSE), or files with writable `MAP_SHARED`
+/// mappings so the caller falls back to `read_inode_into_exec_image_cached`.
+fn try_open_demand_exec_image(
+    inode: &Arc<dyn Inode>,
+    mount: &Arc<Mount>,
+    stat: &Stat,
+    setid: kernel_core::ExecSetid,
+    max: usize,
+) -> Result<Option<kernel_core::ExecImage>, SyscallError> {
+    if stat.size < DEMAND_ELF_MIN_BYTES
+        || stat.size > max as u64
+        || mount.fs.is_userspace_blocking()
+        || inode.has_writable_shared_mappings()
+    {
+        return Ok(None);
+    }
+    let want = (stat.size as usize).min(4096);
+    let mut buf = [0u8; 4096];
+    let mut read_total = 0usize;
+    while read_total < want {
+        let count = inode
+            .read_at(read_total as u64, &mut buf[read_total..want])
+            .map_err(fs_error_to_syscall)?;
+        if count > want - read_total {
+            return Err(SyscallError::EIO);
+        }
+        if count == 0 {
+            break;
+        }
+        read_total += count;
+    }
+    if read_total < 64 || &buf[..4] != b"\x7fELF" {
+        return Ok(None);
+    }
+    let mut prefix: Vec<u8> = Vec::new();
+    prefix
+        .try_reserve_exact(read_total)
+        .map_err(|_| SyscallError::ENOMEM)?;
+    // lint-fallible: PREALLOCATED(try_reserve_exact(read_total))
+    prefix.extend_from_slice(&buf[..read_total]);
+    let backing = crate::traits::VfsMmapBacking::try_new_exec_backing(
+        Arc::clone(inode),
+        Arc::clone(mount),
+        stat.size,
+    )?;
+    Ok(Some(kernel_core::ExecImage::from_file_backing(
+        backing,
+        stat.size as usize,
+        prefix,
+        setid,
+    )?))
+}
+
 fn read_inode_into_exec_image_cached(
     inode: &Arc<dyn Inode>,
     stat: &Stat,
@@ -7329,7 +7389,10 @@ impl Vfs {
             setuid: (!nosuid && mode_raw & 0o4000 != 0).then_some(stat.uid),
             setgid: (!nosuid && mode_raw & 0o2000 != 0).then_some(stat.gid),
         };
-        let image = read_inode_into_exec_image_cached(&path.inode, &stat, setid, max)?;
+        let image = match try_open_demand_exec_image(&path.inode, &path.mount, &stat, setid, max)? {
+            Some(demand_img) => demand_img,
+            None => read_inode_into_exec_image_cached(&path.inode, &stat, setid, max)?,
+        };
         Ok(kernel_core::syscall::ExecReadResult {
             image,
             canonical_path,
@@ -7518,7 +7581,13 @@ impl Vfs {
             setuid: (!nosuid && mode_raw & 0o4000 != 0).then_some(stat.uid),
             setgid: (!nosuid && mode_raw & 0o2000 != 0).then_some(stat.gid),
         };
-        let image = read_inode_into_exec_image_cached(&target_inode, &stat, setid, max)?;
+        let image = match target_mount.as_ref() {
+            Some(m) => match try_open_demand_exec_image(&target_inode, m, &stat, setid, max)? {
+                Some(demand_img) => demand_img,
+                None => read_inode_into_exec_image_cached(&target_inode, &stat, setid, max)?,
+            },
+            None => read_inode_into_exec_image_cached(&target_inode, &stat, setid, max)?,
+        };
         Ok(kernel_core::syscall::ExecReadResult {
             image,
             canonical_path,

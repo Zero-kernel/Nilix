@@ -4018,7 +4018,7 @@ impl FileOps for FileHandle {
 
 /// Regular-file backing adapter bridging `vfs::Inode` + `FileLifetime`
 /// into `kernel_core::process::MmapFileBacking`.
-struct VfsMmapBacking {
+pub(crate) struct VfsMmapBacking {
     inode: Arc<dyn Inode>,
     _owner: FileLifetime,
     writable: bool,
@@ -4030,6 +4030,26 @@ struct VfsMmapBacking {
 }
 
 impl VfsMmapBacking {
+    /// Construct a read-only executable backing anchor for demand-paged ELF
+    /// loading (`execve` / `execveat`), pinning both the inode and its mount.
+    pub(crate) fn try_new_exec_backing(
+        inode: Arc<dyn Inode>,
+        mount: Arc<crate::path::Mount>,
+        size: u64,
+    ) -> Result<Arc<dyn kernel_core::process::MmapFileBacking>, SyscallError> {
+        let allow_exec = !mount.is_noexec();
+        let backing = Self {
+            inode,
+            _owner: FileLifetime::Mount(mount),
+            writable: false,
+            allow_exec,
+            cached_size: core::sync::atomic::AtomicU64::new(size),
+            mount_writer_refs: core::sync::atomic::AtomicUsize::new(0),
+        };
+        let arc: Arc<VfsMmapBacking> = Arc::try_new(backing).map_err(|_| SyscallError::ENOMEM)?;
+        Ok(arc)
+    }
+
     fn reserve_mount_writer(&self) -> Result<bool, SyscallError> {
         if let FileLifetime::Mount(ref mount) = self._owner {
             // Lock-free atomic admission against MountState::writer_gate;

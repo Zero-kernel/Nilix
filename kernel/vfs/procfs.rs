@@ -8613,6 +8613,7 @@ fn generate_status(
         cap_amb: u64,
         no_new_privs: u8,
         seccomp_mode: u8,
+        vm_rss_kb: u64,
     }
 
     let snap = {
@@ -8635,6 +8636,10 @@ fn generate_status(
         } else {
             0
         };
+        let vm_rss_kb = {
+            let mm = process.mm.lock();
+            mm.elf_charged_bytes.saturating_add(mm.vm_charged_bytes) / 1024
+        };
         StatusSnap {
             name: AdmittedString::try_from_str(HeapClass::Procfs, process.name.as_str())
                 .map_err(|_| FsError::NoMem)?,
@@ -8652,6 +8657,7 @@ fn generate_status(
             cap_amb: creds.cap_ambient,
             no_new_privs: u8::from(process.seccomp_state.no_new_privs),
             seccomp_mode,
+            vm_rss_kb,
         }
     };
     // G8: Tgid, PPid and Threads describe the task's thread group.
@@ -8671,6 +8677,7 @@ fn generate_status(
                  Uid:\t{}\t{}\t{}\t{}\n\
                  Gid:\t{}\t{}\t{}\t{}\n\
                  Threads:\t{}\n\
+                 VmRSS:\t{:8} kB\n\
                  CapInh:\t{:016x}\n\
                  CapPrm:\t{:016x}\n\
                  CapEff:\t{:016x}\n\
@@ -8694,6 +8701,7 @@ fn generate_status(
             s.gid,
             s.gid,
             group.threads,
+            s.vm_rss_kb,
             s.cap_inh,
             s.cap_prm,
             s.cap_eff,
