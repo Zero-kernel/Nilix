@@ -413,7 +413,41 @@ mod clone_contract_tests {
             }),
             Err(SyscallError::EINVAL)
         );
-        // Unsupported exit_signal > 64 or set_tid / pidfd / cgroup fails closed.
+        // glibc 2.34+ pthread_create populates `pidfd` even when CLONE_PIDFD is
+        // clear; Linux ignores `pidfd`/`cgroup` unless their flag bit is set.
+        assert_eq!(
+            validate_clone3_args(&CloneArgs {
+                flags: CLONE_VM
+                    | CLONE_FS
+                    | CLONE_FILES
+                    | CLONE_SIGHAND
+                    | CLONE_THREAD
+                    | CLONE_SYSVSEM
+                    | CLONE_SETTLS
+                    | CLONE_PARENT_SETTID
+                    | CLONE_CHILD_CLEARTID,
+                pidfd: 0x0000_7000_02d0,
+                child_tid: 0x0000_7000_0628,
+                parent_tid: 0x0000_7000_02d0,
+                stack: 0x0000_7000_0000,
+                stack_size: 0x10_0000,
+                tls: 0x0000_7000_0000,
+                ..Default::default()
+            }),
+            Ok((
+                CLONE_VM
+                    | CLONE_FS
+                    | CLONE_FILES
+                    | CLONE_SIGHAND
+                    | CLONE_THREAD
+                    | CLONE_SYSVSEM
+                    | CLONE_SETTLS
+                    | CLONE_PARENT_SETTID
+                    | CLONE_CHILD_CLEARTID,
+                0x0000_7010_0000
+            ))
+        );
+        // Unsupported exit_signal > 64 or set_tid fails closed.
         assert_eq!(
             validate_clone3_args(&CloneArgs {
                 exit_signal: 65,
@@ -450,7 +484,11 @@ pub(super) fn validate_clone3_args(args: &CloneArgs) -> Result<(u64, u64), Sysca
     if (args.flags & (CLONE_PIDFD | CLONE_CLEAR_SIGHAND | CLONE_INTO_CGROUP)) != 0 {
         return Err(SyscallError::EINVAL);
     }
-    if args.pidfd != 0 || args.set_tid != 0 || args.set_tid_size != 0 || args.cgroup != 0 {
+    // Linux `kernel/fork.c` only inspects `args.pidfd` when `CLONE_PIDFD` is
+    // set and `args.cgroup` when `CLONE_INTO_CGROUP` is set; glibc 2.34+
+    // `pthread_create` unconditionally populates `args.pidfd` with `&pd->tid`
+    // while leaving `CLONE_PIDFD` clear.
+    if args.set_tid != 0 || args.set_tid_size != 0 {
         return Err(SyscallError::EINVAL);
     }
     if args.exit_signal > 64 {
