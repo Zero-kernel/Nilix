@@ -124,6 +124,7 @@ impl Signal {
     pub const SIGTSTP: Signal = Signal(20); // Stop typed at terminal
     pub const SIGTTIN: Signal = Signal(21); // Background read from tty
     pub const SIGTTOU: Signal = Signal(22); // Background write to tty
+    pub const SIGURG: Signal = Signal(23); // Urgent condition on socket (POSIX/Linux default: Ignore)
     pub const SIGWINCH: Signal = Signal(28); // Terminal window size change
 
     /// First real-time signal number (Linux x86_64 `SIGRTMIN`).
@@ -218,6 +219,11 @@ pub const MAX_QUEUED_RT_SIGNALS: usize = 32;
 pub const TRAP_BRKPT: i32 = 1;
 pub const TRAP_TRACE: i32 = 2;
 
+/// Linux x86-64 `SIGSEGV` / `SIGBUS` `si_code` values for memory faults.
+pub const SEGV_MAPERR: i32 = 1;
+pub const SEGV_ACCERR: i32 = 2;
+pub const BUS_ADRERR: i32 = 2;
+
 /// Compact kernel representation of a signal's `siginfo_t` payload.
 /// `signo == 0` marks an empty slot in [`RtSigQueue`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -288,27 +294,40 @@ impl SigInfo {
         }
     }
 
-    /// Construct `_sigfault` metadata for a synchronous `SIGTRAP` (`TRAP_BRKPT`
-    /// or `TRAP_TRACE`) carrying the architectural trap address in `si_addr`.
+    /// Construct `_sigfault` metadata for a synchronous fault signal
+    /// (`SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGFPE`, `SIGTRAP`) carrying the
+    /// faulting address in `si_addr`.
     #[inline]
-    pub const fn for_trap(code: i32, trap_addr: u64) -> Self {
+    pub const fn for_fault(signal: Signal, code: i32, fault_addr: u64) -> Self {
         Self {
-            signo: Signal::SIGTRAP.0 as i32,
+            signo: signal.0 as i32,
             errno: 0,
             code,
             pid: 0,
             uid: 0,
             value: 0,
-            addr: trap_addr,
+            addr: fault_addr,
         }
+    }
+
+    /// Construct `_sigfault` metadata for a synchronous `SIGTRAP` (`TRAP_BRKPT`
+    /// or `TRAP_TRACE`) carrying the architectural trap address in `si_addr`.
+    #[inline]
+    pub const fn for_trap(code: i32, trap_addr: u64) -> Self {
+        Self::for_fault(Signal::SIGTRAP, code, trap_addr)
     }
 
     /// True when this record uses the Linux `_sigfault` union layout
     /// (`si_addr` at bytes `16..24`) instead of `_rt`/`_kill` (`si_pid`/`si_uid`/`si_value`).
     #[inline]
     pub const fn is_sigfault_layout(&self) -> bool {
-        self.signo == Signal::SIGTRAP.0 as i32
-            && (self.code == TRAP_BRKPT || self.code == TRAP_TRACE)
+        if self.code <= 0 {
+            return false;
+        }
+        matches!(
+            self.signo,
+            4 | 5 | 7 | 8 | 11 // SIGILL, SIGTRAP, SIGBUS, SIGFPE, SIGSEGV
+        )
     }
 
     /// Serialize into a 128-byte Linux x86_64 `siginfo_t` wire buffer.
@@ -1768,7 +1787,7 @@ pub fn default_action(signal: Signal) -> SignalAction {
         SignalAction::Continue
     } else if signal.is_stop() {
         SignalAction::Stop
-    } else if signal == Signal::SIGCHLD || signal == Signal::SIGWINCH {
+    } else if signal == Signal::SIGCHLD || signal == Signal::SIGWINCH || signal == Signal::SIGURG {
         SignalAction::Ignore
     } else {
         SignalAction::Terminate
@@ -2184,15 +2203,22 @@ fn send_signal_inner_with_arc(
         // and intentionally bypass this branch.
         let sender_pid = require_signal_sender_pid(process::current_pid())?;
         let sender_arc = process::get_process(sender_pid).ok_or(SignalError::NoSuchProcess)?;
-        let sender_tgid = {
+        let (sender_tgid, sender_uid) = {
             let s = sender_arc.lock();
-            if explicit_info.is_none() {
-                let uid = s.try_credentials_read().map_or(0, |c| c.uid);
-                let visible_pid = s.ns_tgid.max(s.tgid);
-                synthesized_sender = Some((visible_pid as i32, uid));
-            }
-            s.tgid
+            let uid = s.try_credentials_read().map_or(0, |c| c.uid);
+            (s.tgid, uid)
         };
+        if explicit_info.is_none() {
+            let target_owning_ns = {
+                let target = process_arc.lock();
+                crate::pid_namespace::owning_namespace(&target.pid_ns_chain)
+            };
+            let visible_pid = match target_owning_ns {
+                Some(ns) => crate::pid_namespace::pid_in_namespace(&ns, sender_tgid).unwrap_or(0),
+                None => sender_tgid,
+            };
+            synthesized_sender = Some((visible_pid as i32, sender_uid));
+        }
         let has_dac_permission = user_signal_dac_allowed(&process_arc)?;
         let mut namespace_init_supervisor = false;
         // (review D1): init is a process; name the target's and the
@@ -2298,7 +2324,12 @@ fn send_signal_inner_with_arc(
                 .try_credentials_read()
                 .ok_or(SignalError::CredentialBusy)?;
             if explicit_info.is_none() {
-                let visible_pid = proc.ns_tgid.max(proc.tgid);
+                let visible_pid = if proc.ns_tgid != 0 {
+                    proc.ns_tgid
+                } else {
+                    crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain)
+                        .unwrap_or(proc.tgid)
+                };
                 synthesized_sender = Some((visible_pid as i32, creds.uid));
             }
         }
@@ -2862,6 +2893,23 @@ pub fn run_signal_self_test() {
     );
 }
 
+#[cfg(test)]
+#[test]
+fn sigurg_default_ignore_and_fault_siginfo() {
+    assert_eq!(default_action(Signal::SIGURG), SignalAction::Ignore);
+    assert_eq!(signal_name(Signal::SIGURG), "SIGURG");
+    let si = SigInfo::for_fault(Signal::SIGSEGV, SEGV_MAPERR, 0x1234_5000);
+    assert_eq!(si.signo, Signal::SIGSEGV.as_i32());
+    assert_eq!(si.code, SEGV_MAPERR);
+    assert_eq!(si.addr, 0x1234_5000);
+    let mut wire = [0u8; 128];
+    si.write_wire_bytes(&mut wire);
+    assert_eq!(
+        u64::from_ne_bytes(wire[16..24].try_into().unwrap()),
+        0x1234_5000
+    );
+}
+
 /// Get signal name for debugging
 pub fn signal_name(signal: Signal) -> &'static str {
     match signal.as_u8() {
@@ -2886,6 +2934,7 @@ pub fn signal_name(signal: Signal) -> &'static str {
         20 => "SIGTSTP",
         21 => "SIGTTIN",
         22 => "SIGTTOU",
+        23 => "SIGURG",
         28 => "SIGWINCH",
         _ => "SIG???",
     }

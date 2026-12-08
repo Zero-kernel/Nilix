@@ -2660,6 +2660,11 @@ impl FileOps for PipeHandle {
         (Arc::as_ptr(&self.pipe) as usize) ^ usize::from(self.end_type == PipeEndType::Read)
     }
 
+    fn try_seek_fast(&self, _offset: i64, _whence: i32) -> Option<Result<u64, SyscallError>> {
+        // POSIX/Linux: lseek(2) on a pipe always fails with ESPIPE regardless of whence.
+        Some(Err(SyscallError::ESPIPE))
+    }
+
     fn pipe_is_read_end(&self) -> Option<bool> {
         Some(self.end_type == PipeEndType::Read)
     }
@@ -3429,6 +3434,26 @@ mod tests {
         let n2 = read_end.read(&mut rest).expect("drain read");
         assert_eq!(n2, 9);
         assert_eq!(read_end.fionread_bytes_lockfree(), Some(0));
+        drop(read_end);
+        drop(write_end);
+        let _ = drain_all_recycled_pipe_storage();
+    }
+
+    #[test]
+    fn pipe_lseek_returns_espipe_for_all_whence() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        publish_heap_admission();
+        let (read_end, write_end) = create_pipe(PipeFlags::default()).expect("create pipe");
+        for whence in [0, 1, 2, 3, 4] {
+            assert_eq!(
+                read_end.try_seek_fast(0, whence),
+                Some(Err(SyscallError::ESPIPE))
+            );
+            assert_eq!(
+                write_end.try_seek_fast(0, whence),
+                Some(Err(SyscallError::ESPIPE))
+            );
+        }
         drop(read_end);
         drop(write_end);
         let _ = drain_all_recycled_pipe_storage();

@@ -376,6 +376,9 @@ pub struct UnixRecvChunk {
     pub sender_addr: UnixBoundAddr,
     pub sender_cred: UnixPeerCred,
     pub rights: AdmittedVec<InFlightFd>,
+    /// Real untruncated message length (used by Linux `MSG_TRUNC` on
+    /// `SOCK_DGRAM` and `SOCK_SEQPACKET` sockets).
+    pub orig_len: usize,
     pub truncated: bool,
     pub eor: bool,
     pub eof: bool,
@@ -3274,6 +3277,7 @@ pub fn begin_unix_recv(
                                 sender_addr: UnixBoundAddr::Unbound,
                                 sender_cred: UnixPeerCred::default(),
                                 rights: AdmittedVec::new(HeapClass::SocketPayload),
+                                orig_len: 0,
                                 truncated: false,
                                 eor: false,
                                 eof: true,
@@ -3305,6 +3309,7 @@ pub fn begin_unix_recv(
                                 sender_addr: front.sender_addr,
                                 sender_cred: front.sender_cred,
                                 rights: AdmittedVec::new(HeapClass::SocketPayload),
+                                orig_len: avail.len(),
                                 truncated,
                                 eor,
                                 eof: false,
@@ -3366,6 +3371,7 @@ pub fn begin_unix_recv(
                                 sender_addr,
                                 sender_cred,
                                 rights,
+                                orig_len: full_len,
                                 truncated,
                                 eor,
                                 eof: false,
@@ -3403,12 +3409,14 @@ pub fn begin_unix_recv(
                                 break;
                             }
                         }
+                        let orig_len = out.len();
                         Step::Ready(StagedUnixRecv {
                             chunk: UnixRecvChunk {
                                 data: out,
                                 sender_addr,
                                 sender_cred,
                                 rights: AdmittedVec::new(HeapClass::SocketPayload),
+                                orig_len,
                                 truncated: false,
                                 eor: false,
                                 eof: false,
@@ -3564,12 +3572,14 @@ pub fn begin_unix_recv(
                         }
                         inner.staged_unix_len = slen as u8;
 
+                        let orig_len = out.len();
                         Step::Ready(StagedUnixRecv {
                             chunk: UnixRecvChunk {
                                 data: out,
                                 sender_addr,
                                 sender_cred,
                                 rights,
+                                orig_len,
                                 truncated: false,
                                 eor: false,
                                 eof: false,
@@ -4285,5 +4295,46 @@ mod tests {
         listen_unix(&listener, 4).expect("listen");
         assert_eq!(listener.fionread_bytes(), Err(SyscallError::EINVAL));
         close_unix_socket(listener.id);
+    }
+
+    #[test]
+    fn seqpacket_and_dgram_orig_len_for_msg_trunc() {
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let ns = cap::NamespaceId(9912);
+        let cred = UnixPeerCred {
+            host_tgid: 42,
+            host_uid: Some(0),
+            host_gid: Some(0),
+        };
+        let (qa, qb) = create_unix_socketpair(UnixSockType::SeqPacket, ns, test_ctx(991), cred)
+            .expect("seqpacket pair");
+        assert_eq!(
+            send_unix_message(
+                &qb,
+                None,
+                payload(b"0123456789abcdef"),
+                AdmittedVec::new(HeapClass::SocketPayload),
+                cred,
+                Some(0),
+            ),
+            Ok(16)
+        );
+        // Zero-length MSG_PEEK (used with MSG_TRUNC by runc to query packet size).
+        let peeked = begin_unix_recv(&qa, 0, true, Some(0)).expect("zero peek");
+        assert_eq!(peeked.chunk().data.len(), 0);
+        assert_eq!(peeked.chunk().orig_len, 16);
+        assert!(peeked.chunk().truncated);
+        commit_unix_recv(&qa, peeked);
+
+        // Partial consuming recv preserves full `orig_len` and sets `truncated`.
+        let partial = begin_unix_recv(&qa, 4, false, Some(0)).expect("partial recv");
+        assert_eq!(partial.chunk().data.as_slice(), b"0123");
+        assert_eq!(partial.chunk().orig_len, 16);
+        assert!(partial.chunk().truncated);
+        commit_unix_recv(&qa, partial);
+
+        close_unix_socket(qa.id);
+        close_unix_socket(qb.id);
     }
 }

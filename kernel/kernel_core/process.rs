@@ -6763,6 +6763,9 @@ pub struct Process {
     /// Bounded NUL-separated `envp` snapshot captured at `execve` for `/proc/<pid>/environ`.
     pub environ: AdmittedVec<u8>,
 
+    /// Bounded NUL-separated `argv` snapshot captured at `execve` for `/proc/<pid>/cmdline`.
+    pub cmdline: AdmittedVec<u8>,
+
     // ========== 堆管理 (brk) — moved to MmState ==========
 
     // ========== TLS 支持 ==========
@@ -7720,6 +7723,7 @@ impl Process {
                 is_child_subreaper: _,
                 has_child_subreaper: _,
                 environ: _,
+                cmdline: _,
                 fs_base: _,
                 gs_base: _,
                 clear_child_tid: _,
@@ -7925,6 +7929,7 @@ impl Process {
         addr_of_mut!((*dst).is_child_subreaper).write(false);
         addr_of_mut!((*dst).has_child_subreaper).write(false);
         addr_of_mut!((*dst).environ).write(AdmittedVec::new(HeapClass::CoreProcess));
+        addr_of_mut!((*dst).cmdline).write(AdmittedVec::new(HeapClass::CoreProcess));
         // TLS 支持
         addr_of_mut!((*dst).fs_base).write(0);
         addr_of_mut!((*dst).gs_base).write(0);
@@ -11214,6 +11219,7 @@ fn try_pop_recycled_pcb_for_fork(
                 is_child_subreaper: _,
                 has_child_subreaper: _,
                 environ: _,
+                cmdline: _,
                 fs_base: _,
                 gs_base: _,
                 clear_child_tid: _,
@@ -11393,6 +11399,7 @@ fn try_pop_recycled_pcb_for_fork(
         proc.is_child_subreaper = false;
         proc.has_child_subreaper = false;
         proc.environ = AdmittedVec::new(HeapClass::CoreProcess);
+        proc.cmdline = AdmittedVec::new(HeapClass::CoreProcess);
         proc.fs_base = 0;
         proc.gs_base = 0;
         proc.clear_child_tid = 0;

@@ -2846,6 +2846,24 @@ pub(crate) struct DevFdEntryInode {
     fd_num: i32,
 }
 
+pub(crate) fn wrap_fd_special_target(
+    fs_id: u64,
+    ino: u64,
+    pinned: FileDescriptor,
+) -> Result<DevFdMagicTarget, FsError> {
+    let target_ino = pinned
+        .pipe_id()
+        .map(|id| 0x0003_0000_0000u64 | (id & 0xFFFF_FFFF))
+        .unwrap_or(ino | 0x0002_0000_0000u64);
+    let special = Arc::try_new(DevFdSpecialTargetInode {
+        fs_id,
+        ino: target_ino,
+        pinned,
+    })
+    .map_err(|_| FsError::NoMem)?;
+    Ok(DevFdMagicTarget::Special(special))
+}
+
 impl DevFdEntryInode {
     /// Follow `/dev/fd/<N>` as a Linux magic link to either its pinned `(mount, inode)`
     /// or a non-symlink special-target inode, without performing cross-filesystem I/O
@@ -2875,19 +2893,12 @@ impl DevFdEntryInode {
                         parent_dir: src_fh.pinned_parent().cloned(),
                     });
                 }
+                // Anonymous unmounted regular files (e.g. `memfd_create`): jump
+                // directly to the backing inode so `open`/`stat`/`execve` work.
+                return Ok(DevFdMagicTarget::Special(Arc::clone(&src_fh.inode)));
             }
         }
-        let target_ino = cloned
-            .pipe_id()
-            .map(|id| 0x0003_0000_0000u64 | (id & 0xFFFF_FFFF))
-            .unwrap_or(self.ino | 0x0002_0000_0000u64);
-        let special = Arc::try_new(DevFdSpecialTargetInode {
-            fs_id: self.fs_id,
-            ino: target_ino,
-            pinned: cloned,
-        })
-        .map_err(|_| FsError::NoMem)?;
-        Ok(DevFdMagicTarget::Special(special))
+        wrap_fd_special_target(self.fs_id, self.ino, cloned)
     }
 }
 
@@ -2933,6 +2944,10 @@ impl Inode for DevFdEntryInode {
     }
 
     fn is_symlink(&self) -> bool {
+        true
+    }
+
+    fn is_magiclink(&self) -> bool {
         true
     }
 

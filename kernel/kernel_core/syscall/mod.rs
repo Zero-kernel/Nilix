@@ -146,7 +146,8 @@ use xattr::*;
 
 pub use abi::{
     run_linux_wire_abi_self_test, EventFdFile, FanotifyFile, FsContextFile, InotifyFile,
-    MountTreeFile, PidFdFile, SignalFdFile, TimerFdFile, LINUX_DIRENT64_NAME_OFFSET,
+    MountTreeFile, MountTreeState, PidFdFile, SignalFdFile, TimerFdFile,
+    LINUX_DIRENT64_NAME_OFFSET,
 };
 pub(crate) use abi::{SocketFile, UnixSocketFile};
 pub use aio_legacy_compat::AioContext;
@@ -238,11 +239,11 @@ pub(crate) use ptrace::{
 };
 pub(crate) use signal::reset_sigactions_for_exec;
 pub use signal::{
-    default_fxsave_area, deliver_forced_sigtrap_on_exception_return,
-    deliver_ptrace_handler_on_exception_return, run_exec_signal_safepoint_self_test,
-    run_irq_signal_delivery_self_test, run_sigframe_stack_locator_self_test,
-    sanitize_fxsave_for_export, try_deliver_signal_on_irq_return, ExceptionSignalOutcome,
-    IrqSignalRedirect,
+    default_fxsave_area, deliver_forced_page_fault_on_exception_return,
+    deliver_forced_sigtrap_on_exception_return, deliver_ptrace_handler_on_exception_return,
+    run_exec_signal_safepoint_self_test, run_irq_signal_delivery_self_test,
+    run_sigframe_stack_locator_self_test, sanitize_fxsave_for_export,
+    try_deliver_signal_on_irq_return, ExceptionSignalOutcome, IrqSignalRedirect,
 };
 pub use socket::{
     check_socket_timeouts, drain_socket_waiter_cleanup, register_cgroup_port_hooks,

@@ -3403,7 +3403,7 @@ pub(super) fn sys_lseek_fast_on_cpu(
             if let Some(res) = fd_obj.try_seek_fast(offset, whence) {
                 return Some(res.map(|v| v as usize));
             }
-            if !(0..=2).contains(&whence) {
+            if !(0..=4).contains(&whence) {
                 return Some(Err(SyscallError::EINVAL));
             }
             None
@@ -3433,11 +3433,14 @@ pub(super) fn sys_lseek(fd: i32, offset: i64, whence: i32) -> SyscallResult {
         {
             return Ok(SeekStep::Done(Err(SyscallError::ESPIPE)));
         }
-        if whence < 0 || whence > 2 {
-            return Ok(SeekStep::Done(Err(SyscallError::EINVAL)));
-        }
+        // Check descriptor-specific fast seek BEFORE whence bounds so
+        // non-seekable descriptors (pipes, FIFOs, PTYs) always return ESPIPE
+        // even for SEEK_DATA(3) / SEEK_HOLE(4), matching Linux `vfs_llseek`.
         if let Some(res) = fd_obj.try_seek_fast(offset, whence) {
             return Ok(SeekStep::Done(res));
+        }
+        if !(0..=4).contains(&whence) {
+            return Ok(SeekStep::Done(Err(SyscallError::EINVAL)));
         }
         let cloned = fd_obj.try_clone_box().map_err(|_| SyscallError::ENOMEM)?;
         Ok(SeekStep::Slow(cloned))
@@ -3629,7 +3632,7 @@ pub(super) fn sys_ioctl(fd: i32, cmd: u64, arg: u64) -> SyscallResult {
 
     match cmd {
         TCGETS if console.is_some() => {
-            // Return live console termios structure (60 bytes on x86_64).
+            // Return live console termios structure (36 bytes Linux UAPI on x86_64).
             if arg == 0 {
                 return Err(SyscallError::EFAULT);
             }
@@ -3646,6 +3649,25 @@ pub(super) fn sys_ioctl(fd: i32, cmd: u64, arg: u64) -> SyscallResult {
             crate::usercopy::copy_from_user_safe(&mut termios_buf, arg as *const u8)
                 .map_err(|_| SyscallError::EFAULT)?;
             crate::tty::set_termios_bytes(&termios_buf, cmd == TCSETSF);
+            Ok(0)
+        }
+        crate::pty::TCGETS2 if console.is_some() => {
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let termios2 = crate::tty::get_termios2_bytes();
+            crate::usercopy::copy_to_user_safe(arg as *mut u8, &termios2)
+                .map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        crate::pty::TCSETS2 | crate::pty::TCSETSW2 | crate::pty::TCSETSF2 if console.is_some() => {
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let mut termios2_buf = [0u8; crate::tty::TERMIOS2_SIZE];
+            crate::usercopy::copy_from_user_safe(&mut termios2_buf, arg as *const u8)
+                .map_err(|_| SyscallError::EFAULT)?;
+            crate::tty::set_termios2_bytes(&termios2_buf, cmd == crate::pty::TCSETSF2);
             Ok(0)
         }
         TIOCGWINSZ if console.is_some() => {
@@ -9193,6 +9215,9 @@ fn clone_dirfd_for_fast_at(
             let Some(fd_ref) = files.get_fd_direct(dirfd) else {
                 return Err(Some(SyscallError::EBADF));
             };
+            if fd_ref.as_any().is::<MountTreeFile>() {
+                return Err(None);
+            }
             if fd_ref.is_vfs_dir() != Some(true) {
                 return Err(Some(SyscallError::ENOTDIR));
             }
