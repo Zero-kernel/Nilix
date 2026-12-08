@@ -136,7 +136,11 @@ pub const NFTA_GEN_PROC_PID: u16 = 2;
 pub const fn is_supported_netlink_protocol(protocol: u32) -> bool {
     matches!(
         protocol,
-        NETLINK_ROUTE | NETLINK_AUDIT | NETLINK_NETFILTER | NETLINK_KOBJECT_UEVENT | NETLINK_GENERIC
+        NETLINK_ROUTE
+            | NETLINK_AUDIT
+            | NETLINK_NETFILTER
+            | NETLINK_KOBJECT_UEVENT
+            | NETLINK_GENERIC
     )
 }
 
@@ -1787,11 +1791,7 @@ fn handle_nfnetlink_request(
 
     match msg_id {
         NFT_MSG_GETGEN => {
-            let gen_id = NFT_STATE
-                .read()
-                .get(&ns_id)
-                .map(|s| s.gen_id)
-                .unwrap_or(1);
+            let gen_id = NFT_STATE.read().get(&ns_id).map(|s| s.gen_id).unwrap_or(1);
             let mut b = NlMsgBuilder::new();
             let msg_type = ((NFNL_SUBSYS_NFTABLES as u16) << 8) | (NFT_MSG_NEWGEN as u16);
             let start = b.begin_msg(msg_type, 0, hdr.nlmsg_seq, port_id)?;
@@ -2186,12 +2186,9 @@ fn handle_nfnetlink_request(
 
             let mut map = NFT_STATE.write();
             let st = map.get_mut(&ns_id).ok_or(SyscallError::ENOENT)?;
-            if !st
-                .chains
-                .as_slice()
-                .iter()
-                .any(|c| c.family == family && c.table.as_str() == table && c.name.as_str() == chain)
-            {
+            if !st.chains.as_slice().iter().any(|c| {
+                c.family == family && c.table.as_str() == table && c.name.as_str() == chain
+            }) {
                 return Err(SyscallError::ENOENT);
             }
             if st.rules.len() >= MAX_NFT_RULES_PER_NS {
@@ -2436,7 +2433,11 @@ pub fn ipt_get_entries(
 }
 
 /// Store a validated `struct ipt_replace` blob for `ns_id`.
-pub fn ipt_set_replace(ns_id: u64, hdr: &[u8; IPT_REPLACE_HDR_LEN], entries: &[u8]) -> Result<(), SyscallError> {
+pub fn ipt_set_replace(
+    ns_id: u64,
+    hdr: &[u8; IPT_REPLACE_HDR_LEN],
+    entries: &[u8],
+) -> Result<(), SyscallError> {
     let name = cstr_from_fixed(&hdr[..32])?;
     let (tid, default_hooks) = ipt_table_id(name).ok_or(SyscallError::ENOENT)?;
     let valid_hooks = u32::from_ne_bytes([hdr[32], hdr[33], hdr[34], hdr[35]]);
@@ -2494,7 +2495,11 @@ pub(crate) fn netfilter_drain_ns(ns_id: u64) {
 }
 
 /// Check whether an iptables match/target revision is supported (`IPT_SO_GET_REVISION_*`).
-pub fn ipt_check_revision(is_target: bool, name_buf: &[u8], revision: u8) -> Result<(), SyscallError> {
+pub fn ipt_check_revision(
+    is_target: bool,
+    name_buf: &[u8],
+    revision: u8,
+) -> Result<(), SyscallError> {
     let name = cstr_from_fixed(name_buf)?;
     let supported = if is_target {
         matches!(
@@ -4646,10 +4651,9 @@ mod tests {
     #[test]
     fn netlink_netfilter_and_iptables_control_plane_roundtrip() {
         mm::publish_heap_budgets();
-        let ns = crate::net_namespace::clone_net_namespace(
-            crate::net_namespace::root_net_namespace(),
-        )
-        .expect("child netns");
+        let ns =
+            crate::net_namespace::clone_net_namespace(crate::net_namespace::root_net_namespace())
+                .expect("child netns");
         let ns_id = ns.id().0;
 
         // 1. NETLINK_NETFILTER socket creation + unprivileged mutation rejected with EPERM.
@@ -4749,8 +4753,7 @@ mod tests {
         dump_req.finish_msg(d0).unwrap();
         let dump_bytes = dump_req.into_vec();
         // Unprivileged dump must fail with -EPERM (matching Linux nfnetlink_rcv_msg).
-        handle_netlink_send(&nf_sock, dump_bytes.as_slice(), 200, false)
-            .expect("unpriv dump send");
+        handle_netlink_send(&nf_sock, dump_bytes.as_slice(), 200, false).expect("unpriv dump send");
         let unpriv_rep = nf_sock
             .recv_with_commit(false, |b, _| Ok(b.to_vec()))
             .expect("unpriv dump error");
@@ -4764,8 +4767,7 @@ mod tests {
         assert_eq!(unpriv_err, SyscallError::EPERM as i32);
 
         // Privileged dump succeeds and returns the rule.
-        handle_netlink_send(&nf_sock, dump_bytes.as_slice(), 200, true)
-            .expect("admin dump rules");
+        handle_netlink_send(&nf_sock, dump_bytes.as_slice(), 200, true).expect("admin dump rules");
         let dump_rep = nf_sock
             .recv_with_commit(false, |b, _| Ok(b.to_vec()))
             .expect("dump reply");

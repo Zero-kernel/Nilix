@@ -951,9 +951,10 @@ fn fork_prepare_child_state(
     child.is_child_subreaper = false;
     child.has_child_subreaper = parent.has_child_subreaper || parent.is_child_subreaper;
     if !parent.environ.is_empty() {
-        if let Ok(env_copy) =
-            mm::AdmittedVec::try_copy_from_slice(mm::HeapClass::CoreProcess, parent.environ.as_slice())
-        {
+        if let Ok(env_copy) = mm::AdmittedVec::try_copy_from_slice(
+            mm::HeapClass::CoreProcess,
+            parent.environ.as_slice(),
+        ) {
             child.environ = env_copy;
         }
     }

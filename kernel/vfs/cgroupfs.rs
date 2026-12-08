@@ -43,7 +43,8 @@ static CGROUP_NAMES: Mutex<AdmittedVec<(CgroupId, CgroupId, AdmittedString)>> =
     Mutex::new(AdmittedVec::new(HeapClass::Cgroup));
 
 /// Bounded set of cgroup IDs currently marked frozen via `cgroup.freeze`.
-static CGROUP_FROZEN: Mutex<AdmittedVec<CgroupId>> = Mutex::new(AdmittedVec::new(HeapClass::Cgroup));
+static CGROUP_FROZEN: Mutex<AdmittedVec<CgroupId>> =
+    Mutex::new(AdmittedVec::new(HeapClass::Cgroup));
 
 /// Bounded per-cgroup `cpuset.cpus` bitmask overrides (0 means inherit from parent).
 static CGROUP_CPUSET_CPUS: Mutex<AdmittedVec<(CgroupId, u64)>> =
@@ -127,7 +128,10 @@ fn format_cpulist(mask: u64) -> Result<AdmittedString, FsError> {
     Ok(out)
 }
 
-fn get_cpuset_override(table: &Mutex<AdmittedVec<(CgroupId, u64)>>, cgroup_id: CgroupId) -> Option<u64> {
+fn get_cpuset_override(
+    table: &Mutex<AdmittedVec<(CgroupId, u64)>>,
+    cgroup_id: CgroupId,
+) -> Option<u64> {
     table
         .lock()
         .as_slice()
@@ -143,7 +147,11 @@ fn set_cpuset_override(
 ) -> Result<(), FsError> {
     let mut guard = table.lock();
     if mask == 0 {
-        if let Some(pos) = guard.as_slice().iter().position(|(cid, _)| *cid == cgroup_id) {
+        if let Some(pos) = guard
+            .as_slice()
+            .iter()
+            .position(|(cid, _)| *cid == cgroup_id)
+        {
             guard.remove(pos);
         }
         return Ok(());
@@ -1214,13 +1222,17 @@ impl CgroupCtrlInode {
                 }
             }
             CtrlKind::Type => String::from("domain\n"),
-            CtrlKind::MemoryEvents => {
-                String::from("low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n")
-            }
+            CtrlKind::MemoryEvents => String::from("low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n"),
             CtrlKind::PidsEvents => String::from("max 0\n"),
             CtrlKind::CpusetCpus => {
-                let mask = get_cpuset_override(&CGROUP_CPUSET_CPUS, self.cgroup_id)
-                    .unwrap_or_else(|| if self.cgroup_id == 0 { online_cpu_mask() } else { 0 });
+                let mask =
+                    get_cpuset_override(&CGROUP_CPUSET_CPUS, self.cgroup_id).unwrap_or_else(|| {
+                        if self.cgroup_id == 0 {
+                            online_cpu_mask()
+                        } else {
+                            0
+                        }
+                    });
                 format_cpulist(mask)
                     .map(|s| {
                         // lint-fallible: BOUNDED(<=256 bytes cpulist formatting)
@@ -2144,7 +2156,10 @@ mod tests {
         assert_eq!(parse_cpulist("").unwrap(), 0);
         assert_eq!(parse_cpulist("0").unwrap(), 0b1);
         assert_eq!(parse_cpulist("0-3").unwrap(), 0b1111);
-        assert_eq!(parse_cpulist("0,2-3,5").unwrap(), (1 << 0) | (1 << 2) | (1 << 3) | (1 << 5));
+        assert_eq!(
+            parse_cpulist("0,2-3,5").unwrap(),
+            (1 << 0) | (1 << 2) | (1 << 3) | (1 << 5)
+        );
         assert!(parse_cpulist("3-1").is_err());
         assert!(parse_cpulist("64").is_err());
 

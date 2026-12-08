@@ -497,7 +497,10 @@ impl FileSystem for ProcFs {
         if let Some(vm_dir) = parent.as_any().downcast_ref::<ProcSysVmDirInode>() {
             return vm_dir.lookup_child(name);
         }
-        if let Some(rnd_dir) = parent.as_any().downcast_ref::<ProcSysKernelRandomDirInode>() {
+        if let Some(rnd_dir) = parent
+            .as_any()
+            .downcast_ref::<ProcSysKernelRandomDirInode>()
+        {
             return rnd_dir.lookup_child(name);
         }
         if let Some(ino_dir) = parent.as_any().downcast_ref::<ProcSysFsInotifyDirInode>() {
@@ -628,11 +631,13 @@ impl ProcRootInode {
                 fs_id: self.fs_id,
                 _heap_charge: Some(charge),
             })?),
-            "devices" => Ok(try_new_procfs_arc(|charge| ProcStaticTextInode {
+            "devices" => Ok(try_new_procfs_arc(|charge| {
+                ProcStaticTextInode {
                 fs_id: self.fs_id,
                 ino: 30,
                 content: "Character devices:\n  1 mem\n  4 /dev/vc/0\n  4 tty\n  5 /dev/tty\n  5 /dev/console\n  5 /dev/ptmx\n 10 misc\n136 pts\n\nBlock devices:\n  7 loop\n  8 sd\n253 virtblk\n259 blkext\n",
                 _heap_charge: Some(charge),
+            }
             })?),
             "modules" => Ok(try_new_procfs_arc(|charge| ProcStaticTextInode {
                 fs_id: self.fs_id,
@@ -3984,7 +3989,9 @@ impl Inode for ProcPidSetgroupsInode {
         if !authorized {
             return Err(FsError::PermDenied);
         }
-        let text = core::str::from_utf8(data).map_err(|_| FsError::Invalid)?.trim();
+        let text = core::str::from_utf8(data)
+            .map_err(|_| FsError::Invalid)?
+            .trim();
         let creds = process.lock().shared_credentials();
         match text {
             "deny" => {
@@ -3993,10 +4000,7 @@ impl Inode for ProcPidSetgroupsInode {
                 Ok(data.len())
             }
             "allow" => {
-                let denied = creds
-                    .try_read()
-                    .ok_or(FsError::Busy)?
-                    .setgroups_denied;
+                let denied = creds.try_read().ok_or(FsError::Busy)?.setgroups_denied;
                 if denied {
                     // Sticky once denied, matching Linux user_namespaces(7).
                     return Err(FsError::PermDenied);
@@ -4081,7 +4085,9 @@ impl Inode for ProcPidOomScoreAdjInode {
         if caller != self.identity.pid && !is_priv && !same_owner {
             return Err(FsError::PermDenied);
         }
-        let text = core::str::from_utf8(data).map_err(|_| FsError::Invalid)?.trim();
+        let text = core::str::from_utf8(data)
+            .map_err(|_| FsError::Invalid)?
+            .trim();
         let val: i32 = text.parse().map_err(|_| FsError::Invalid)?;
         if !(-1000..=1000).contains(&val) {
             return Err(FsError::Invalid);
@@ -4272,7 +4278,9 @@ impl Inode for ProcUtsSysctlInode {
         if !is_priv {
             return Err(FsError::PermDenied);
         }
-        let text = core::str::from_utf8(data).map_err(|_| FsError::Invalid)?.trim();
+        let text = core::str::from_utf8(data)
+            .map_err(|_| FsError::Invalid)?
+            .trim();
         let uts_ns = kernel_core::current_uts_ns()
             .unwrap_or_else(kernel_core::uts_namespace::root_uts_namespace);
         match self.kind {
@@ -4317,8 +4325,7 @@ fn format_uuid_v4(mut raw: [u8; 16]) -> Result<AdmittedString, FsError> {
 
 fn fill_uuid_entropy(out: &mut [u8; 16]) {
     if security::rng::fill_random(out).is_err() {
-        static FALLBACK_SEQ: core::sync::atomic::AtomicU64 =
-            core::sync::atomic::AtomicU64::new(1);
+        static FALLBACK_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
         let seq = FALLBACK_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let t = time::get_ticks();
         out[..8].copy_from_slice(&t.to_le_bytes());
@@ -4705,14 +4712,12 @@ impl ProcSysNetIpv4DirInode {
                 fs_id: self.fs_id,
                 _heap_charge: Some(charge),
             })?),
-            "ip_unprivileged_port_start" => {
-                Ok(try_new_procfs_arc(|charge| ProcStaticTextInode {
-                    fs_id: self.fs_id,
-                    ino: 56,
-                    content: "1024\n",
-                    _heap_charge: Some(charge),
-                })?)
-            }
+            "ip_unprivileged_port_start" => Ok(try_new_procfs_arc(|charge| ProcStaticTextInode {
+                fs_id: self.fs_id,
+                ino: 56,
+                content: "1024\n",
+                _heap_charge: Some(charge),
+            })?),
             _ => Err(FsError::NotFound),
         }
     }
@@ -4843,7 +4848,9 @@ impl Inode for ProcSysNetIpForwardInode {
     }
 
     fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
-        let text = core::str::from_utf8(data).map_err(|_| FsError::Invalid)?.trim();
+        let text = core::str::from_utf8(data)
+            .map_err(|_| FsError::Invalid)?
+            .trim();
         let enabled = match text {
             "0" => false,
             "1" => true,
@@ -7151,7 +7158,9 @@ impl Inode for ProcSysVmOvercommitInode {
         if !is_priv {
             return Err(FsError::PermDenied);
         }
-        let text = core::str::from_utf8(data).map_err(|_| FsError::Invalid)?.trim();
+        let text = core::str::from_utf8(data)
+            .map_err(|_| FsError::Invalid)?
+            .trim();
         let policy = match text {
             "0" => kernel_core::syscall::OvercommitPolicy::Heuristic,
             "1" => kernel_core::syscall::OvercommitPolicy::Always,
@@ -10324,11 +10333,17 @@ mod thread_listing_tests {
         // /proc/sys/kernel/* & random/*
         let sys_dir = proc_fs.lookup(&root, "sys").expect("sys");
         let kernel_dir = proc_fs.lookup(&sys_dir, "kernel").expect("sys/kernel");
-        let cap_last = read_all(&proc_fs.lookup(&kernel_dir, "cap_last_cap").expect("cap_last_cap"));
+        let cap_last = read_all(
+            &proc_fs
+                .lookup(&kernel_dir, "cap_last_cap")
+                .expect("cap_last_cap"),
+        );
         assert_eq!(cap_last, "40\n");
         let pid_max = read_all(&proc_fs.lookup(&kernel_dir, "pid_max").expect("pid_max"));
         assert_eq!(pid_max, "32768\n");
-        let random_dir = proc_fs.lookup(&kernel_dir, "random").expect("sys/kernel/random");
+        let random_dir = proc_fs
+            .lookup(&kernel_dir, "random")
+            .expect("sys/kernel/random");
         let uuid = read_all(&proc_fs.lookup(&random_dir, "uuid").expect("uuid"));
         assert_eq!(uuid.trim().len(), 36);
         assert_eq!(uuid.as_bytes()[8], b'-');
@@ -10336,7 +10351,9 @@ mod thread_listing_tests {
         let boot_id = read_all(&proc_fs.lookup(&random_dir, "boot_id").expect("boot_id"));
         assert_eq!(boot_id.trim().len(), 36);
 
-        let linux_compat = proc_fs.lookup(&kernel_dir, "linux_compat").expect("linux_compat");
+        let linux_compat = proc_fs
+            .lookup(&kernel_dir, "linux_compat")
+            .expect("linux_compat");
         let ostype = proc_fs.lookup(&kernel_dir, "ostype").expect("ostype");
         let osrelease = proc_fs.lookup(&kernel_dir, "osrelease").expect("osrelease");
         assert_eq!(read_all(&linux_compat), "0\n");
@@ -10355,9 +10372,13 @@ mod thread_listing_tests {
                 .find(|&p| table.get(p).is_none_or(Option::is_none))
                 .expect("free pid slot")
         };
-        let proc_arc =
-            Process::try_new_pcb(pid, 1, ProcessNameSnapshot::from_parts("runc-test", ""), 120)
-                .expect("test pcb");
+        let proc_arc = Process::try_new_pcb(
+            pid,
+            1,
+            ProcessNameSnapshot::from_parts("runc-test", ""),
+            120,
+        )
+        .expect("test pcb");
         {
             let mut g = proc_arc.lock();
             g.state = ProcessState::Ready;
@@ -10401,11 +10422,15 @@ mod thread_listing_tests {
         let _cleanup = PidCleanup(pid);
 
         // Privileged linux_compat round-trip (restore afterwards).
-        linux_compat.write_at(0, b"1\n").expect("enable linux_compat");
+        linux_compat
+            .write_at(0, b"1\n")
+            .expect("enable linux_compat");
         assert_eq!(read_all(&linux_compat), "1\n");
         assert_eq!(read_all(&ostype), "Linux\n");
         assert_eq!(read_all(&osrelease), "6.12.0-nilix\n");
-        linux_compat.write_at(0, b"0\n").expect("restore linux_compat");
+        linux_compat
+            .write_at(0, b"0\n")
+            .expect("restore linux_compat");
         assert_eq!(read_all(&ostype), "Zero-OS\n");
 
         // /proc/sys/vm/*, /proc/sys/fs/*, /proc/sys/net/*
@@ -10423,13 +10448,21 @@ mod thread_listing_tests {
             .write_at(0, orig_oc.as_bytes())
             .expect("restore overcommit");
         assert_eq!(
-            read_all(&proc_fs.lookup(&vm_dir, "max_map_count").expect("max_map_count")),
+            read_all(
+                &proc_fs
+                    .lookup(&vm_dir, "max_map_count")
+                    .expect("max_map_count")
+            ),
             "65536\n"
         );
         let fs_dir = proc_fs.lookup(&sys_dir, "fs").expect("sys/fs");
         let inotify_dir = proc_fs.lookup(&fs_dir, "inotify").expect("sys/fs/inotify");
         assert_eq!(
-            read_all(&proc_fs.lookup(&inotify_dir, "max_user_watches").expect("max_user_watches")),
+            read_all(
+                &proc_fs
+                    .lookup(&inotify_dir, "max_user_watches")
+                    .expect("max_user_watches")
+            ),
             "65536\n"
         );
         let sys_net = proc_fs.lookup(&sys_dir, "net").expect("sys/net");
@@ -10438,7 +10471,9 @@ mod thread_listing_tests {
         let orig_fwd = read_all(&ip_forward);
         ip_forward.write_at(0, b"1\n").expect("enable ip_forward");
         assert_eq!(read_all(&ip_forward), "1\n");
-        ip_forward.write_at(0, orig_fwd.as_bytes()).expect("restore ip_forward");
+        ip_forward
+            .write_at(0, orig_fwd.as_bytes())
+            .expect("restore ip_forward");
 
         // /proc/net/{dev,route,tcp,udp,unix,if_inet6,ipv6_route}
         let net_dir = proc_fs.lookup(&root, "net").expect("proc/net");
@@ -10447,8 +10482,12 @@ mod thread_listing_tests {
         assert!(net_dev.contains("lo:"));
         let net_route = read_all(&proc_fs.lookup(&net_dir, "route").expect("net/route"));
         assert!(net_route.contains("Iface\tDestination"));
-        assert!(read_all(&proc_fs.lookup(&net_dir, "tcp").expect("net/tcp")).contains("local_address"));
-        assert!(read_all(&proc_fs.lookup(&net_dir, "udp").expect("net/udp")).contains("local_address"));
+        assert!(
+            read_all(&proc_fs.lookup(&net_dir, "tcp").expect("net/tcp")).contains("local_address")
+        );
+        assert!(
+            read_all(&proc_fs.lookup(&net_dir, "udp").expect("net/udp")).contains("local_address")
+        );
         assert!(read_all(&proc_fs.lookup(&net_dir, "unix").expect("net/unix")).contains("Num"));
 
         // /proc/<pid>/{comm,setgroups,oom_score_adj,environ,cwd,root,attr/current,status}
@@ -10461,7 +10500,9 @@ mod thread_listing_tests {
         let mut env_buf = [0u8; 64];
         let env_n = env_inode.read_at(0, &mut env_buf).expect("read environ");
         assert_eq!(&env_buf[..env_n], b"PATH=/usr/bin\0HOME=/root\0");
-        let oom = proc_fs.lookup(&pid_dir, "oom_score_adj").expect("oom_score_adj");
+        let oom = proc_fs
+            .lookup(&pid_dir, "oom_score_adj")
+            .expect("oom_score_adj");
         assert_eq!(read_all(&oom), "0\n");
         oom.write_at(0, b"-500\n").expect("set oom_score_adj");
         assert_eq!(read_all(&oom), "-500\n");

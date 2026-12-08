@@ -7084,9 +7084,7 @@ pub(super) fn sys_mknodat(dirfd: i32, path: *const u8, mode: u32, dev: u64) -> S
                     let proc = p.lock();
                     proc.user_ns.is_root()
                         && (proc.has_cap_rights(cap::CapRights::ADMIN)
-                            || proc
-                                .try_credentials_read()
-                                .is_some_and(|c| c.has_cap(27)))
+                            || proc.try_credentials_read().is_some_and(|c| c.has_cap(27)))
                 })
                 .unwrap_or(false);
             if !allowed {

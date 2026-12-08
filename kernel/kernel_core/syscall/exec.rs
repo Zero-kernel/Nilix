@@ -1960,8 +1960,7 @@ pub(super) fn exec_from_bytes(
             let old_euid = creds.euid;
             let old_suid = creds.suid;
             let old_egid = creds.egid;
-            let id_changed =
-                old_euid != transition.new_euid || old_egid != transition.new_egid;
+            let id_changed = old_euid != transition.new_euid || old_egid != transition.new_egid;
             creds.euid = transition.new_euid;
             creds.suid = transition.new_euid;
             creds.fsuid = transition.new_euid;

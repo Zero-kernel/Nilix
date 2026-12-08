@@ -3977,10 +3977,7 @@ impl CloexecSet {
     }
 
     #[inline]
-    pub fn ensure_capacity_for(
-        &mut self,
-        additional: usize,
-    ) -> Result<(), mm::AdmittedAllocError> {
+    pub fn ensure_capacity_for(&mut self, additional: usize) -> Result<(), mm::AdmittedAllocError> {
         if (self.len as usize).saturating_add(additional) > FD_INLINE_MAX as usize {
             self.ensure_high_words()?;
         }
@@ -24019,7 +24016,8 @@ fn reparent_orphans(orphans: &[ProcessId], dying_pid: ProcessId, dying_group: &A
                     n += 1;
                 }
             }
-            let child_alive = !matches!(child.state, ProcessState::Zombie | ProcessState::Terminated);
+            let child_alive =
+                !matches!(child.state, ProcessState::Zombie | ProcessState::Terminated);
             (
                 if child_alive { child.pdeathsig } else { 0 },
                 child.has_child_subreaper,
@@ -24055,7 +24053,8 @@ fn reparent_orphans(orphans: &[ProcessId], dying_pid: ProcessId, dying_group: &A
                 let (anc_is_subreaper, anc_next_ppid, anc_same_ns, anc_alive) = {
                     let anc = anc_arc.lock();
                     let anc_ns = anc.pid_ns_chain.last().map(|m| m.ns.id());
-                    let alive = !matches!(anc.state, ProcessState::Zombie | ProcessState::Terminated);
+                    let alive =
+                        !matches!(anc.state, ProcessState::Zombie | ProcessState::Terminated);
                     (
                         anc.is_child_subreaper,
                         anc.ppid,

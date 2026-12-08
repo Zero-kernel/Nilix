@@ -629,16 +629,22 @@ impl Mount {
                         Ordering::Acquire,
                     );
                 }
-                self.state.propagation.store(MOUNT_PROP_SHARED, Ordering::Release);
+                self.state
+                    .propagation
+                    .store(MOUNT_PROP_SHARED, Ordering::Release);
             }
             MOUNT_PROP_SLAVE => {
                 // Linux `do_change_type(MS_SLAVE)`: if the mount has an active
                 // peer group (was shared or slave), become slave of that group;
                 // otherwise an already-private mount remains private.
                 if self.state.peer_group.load(Ordering::Acquire) != 0 {
-                    self.state.propagation.store(MOUNT_PROP_SLAVE, Ordering::Release);
+                    self.state
+                        .propagation
+                        .store(MOUNT_PROP_SLAVE, Ordering::Release);
                 } else {
-                    self.state.propagation.store(MOUNT_PROP_PRIVATE, Ordering::Release);
+                    self.state
+                        .propagation
+                        .store(MOUNT_PROP_PRIVATE, Ordering::Release);
                 }
             }
             MOUNT_PROP_UNBINDABLE => {

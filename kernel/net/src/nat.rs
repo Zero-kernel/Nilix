@@ -1611,7 +1611,14 @@ mod tests {
         assert!(commit_nat_binding(pending));
         assert!(has_reverse_dnat_binding(ns_id, &resp));
         assert_eq!(
-            lookup_original_dst(ns_id, Ipv4Proto::Udp as u8, ext_client, 44444, internal_srv, 80),
+            lookup_original_dst(
+                ns_id,
+                Ipv4Proto::Udp as u8,
+                ext_client,
+                44444,
+                internal_srv,
+                80
+            ),
             Some((pub_ip, 8080))
         );
         assert_eq!(nat_rule_count(ns_id), 1);

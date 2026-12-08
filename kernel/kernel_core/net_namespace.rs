@@ -1566,8 +1566,10 @@ pub fn format_current_net_route() -> Result<mm::AdmittedString, ()> {
     let ifaces = list_netns_sysfs_ifaces(&ns)?;
     let routes = ns.list_v4_routes().map_err(|_| ())?;
     let mut out = mm::AdmittedString::new(mm::HeapClass::Procfs);
-    out.try_push_str("Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n")
-        .map_err(|_| ())?;
+    out.try_push_str(
+        "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n",
+    )
+    .map_err(|_| ())?;
     for r in routes.as_slice() {
         let ifname = ifaces
             .iter()
@@ -1575,10 +1577,7 @@ pub fn format_current_net_route() -> Result<mm::AdmittedString, ()> {
             .map(|i| i.name.as_str())
             .unwrap_or("lo");
         let dst_le = u32::from_le_bytes(r.dst.0);
-        let gw_le = r
-            .gateway
-            .map(|g| u32::from_le_bytes(g.0))
-            .unwrap_or(0);
+        let gw_le = r.gateway.map(|g| u32::from_le_bytes(g.0)).unwrap_or(0);
         let mask_host = if r.prefix_len == 0 {
             0u32
         } else {

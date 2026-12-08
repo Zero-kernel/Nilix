@@ -4967,7 +4967,9 @@ mod tests {
         let null_prep = PreparedFileHandle::try_new()
             .expect("prep null")
             .bind_filesystem(fs.clone());
-        assert!(null_ino.open(OpenFlags(OpenFlags::O_RDWR), null_prep).is_ok());
+        assert!(null_ino
+            .open(OpenFlags(OpenFlags::O_RDWR), null_prep)
+            .is_ok());
 
         // /dev/zero (1,5): read zeros, write succeeds.
         assert_eq!(zero_ino.read_at(0, &mut buf), Ok(16));

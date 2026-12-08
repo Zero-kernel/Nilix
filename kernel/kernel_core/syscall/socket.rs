@@ -7141,7 +7141,8 @@ pub(super) fn sys_getsockopt(
                     .ok_or(SyscallError::EFAULT)? as *mut u8;
                 copy_to_user(dst_ptr, &entries.as_slice()[..written])?;
             }
-            let out_total = ((crate::netlink::IPT_GET_ENTRIES_HDR_LEN + written) as u32).to_ne_bytes();
+            let out_total =
+                ((crate::netlink::IPT_GET_ENTRIES_HDR_LEN + written) as u32).to_ne_bytes();
             copy_to_user(optlen as *mut u8, &out_total)?;
             Ok(0)
         }

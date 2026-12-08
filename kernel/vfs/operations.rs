@@ -1276,7 +1276,9 @@ impl Vfs {
         }
         matches!(
             fstype,
-            Some("tmpfs" | "ramfs" | "proc" | "sysfs" | "devpts" | "mqueue" | "cgroup2" | "overlay")
+            Some(
+                "tmpfs" | "ramfs" | "proc" | "sysfs" | "devpts" | "mqueue" | "cgroup2" | "overlay"
+            )
         )
     }
 
@@ -1457,10 +1459,7 @@ impl Vfs {
                         .mounts
                         .values()
                         .any(|c| c.parent_id == m.id && c.id != m.id);
-                    if has_children
-                        || Arc::strong_count(m) > 1
-                        || Arc::strong_count(&m.state) > 1
-                    {
+                    if has_children || Arc::strong_count(m) > 1 || Arc::strong_count(&m.state) > 1 {
                         continue;
                     }
                 }
@@ -1738,7 +1737,8 @@ impl Vfs {
         let (covered, covered_blocking) = self
             .lookup_using_tracked(target, ResolveFlags::empty(), FinalLink::Follow, &context)
             .map_err(crate::manager::fs_error_to_syscall)?;
-        let allow_non_dir_target = (flags & (MS_BIND | MS_REMOUNT | MS_MOVE | MS_PROPAGATION_MASK)) != 0;
+        let allow_non_dir_target =
+            (flags & (MS_BIND | MS_REMOUNT | MS_MOVE | MS_PROPAGATION_MASK)) != 0;
         if !allow_non_dir_target && !covered.inode.is_dir() {
             return Err(SyscallError::ENOTDIR);
         }
@@ -1938,8 +1938,7 @@ impl Vfs {
             // the initial `MS_BIND`, inheriting the source mount's flags verbatim;
             // per-mount flags are updated separately via `MS_REMOUNT | MS_BIND`.
             let bind_flags = current_src.mount.flags();
-            let src_is_mount_root =
-                current_src.inode.ino() == current_src.mount.root_inode().ino();
+            let src_is_mount_root = current_src.inode.ino() == current_src.mount.root_inode().ino();
             let src_prop = current_src.mount.propagation();
             let src_pg = current_src.mount.peer_group();
             let bind_prop = if src_prop == crate::path::MOUNT_PROP_SHARED && src_pg != 0 {
@@ -8944,10 +8943,12 @@ impl Vfs {
                 let unlocked = topology::unlocked_for_userspace_fs();
                 let mutation = unlocked.context(&context);
                 let created = match rdev {
-                    Some(dev) => parent
-                        .mount
-                        .fs
-                        .mknod_device(&parent.inode, &name, mode, dev, &mutation)?,
+                    Some(dev) => {
+                        parent
+                            .mount
+                            .fs
+                            .mknod_device(&parent.inode, &name, mode, dev, &mutation)?
+                    }
                     None => parent
                         .mount
                         .fs
@@ -9017,10 +9018,13 @@ impl Vfs {
         let mount_id = current.mount.id;
         let parent_ino = current.inode.ino();
         let created = match rdev {
-            Some(dev) => current
-                .mount
-                .fs
-                .mknod_device(&current.inode, &current_name, mode, dev, &mutation)?,
+            Some(dev) => current.mount.fs.mknod_device(
+                &current.inode,
+                &current_name,
+                mode,
+                dev,
+                &mutation,
+            )?,
             None => current
                 .mount
                 .fs
@@ -16254,7 +16258,9 @@ mod tests {
         let sub_f = vfs
             .create_trusted("/src/sub/hello.txt", FileMode::regular(0o644))
             .expect("create sub file");
-        sub_f.write_at(0, b"SUBDIR-BIND-OK").expect("write sub file");
+        sub_f
+            .write_at(0, b"SUBDIR-BIND-OK")
+            .expect("write sub file");
         drop(sub_f);
 
         let src_file = vfs
@@ -16510,7 +16516,12 @@ mod tests {
         )
         .expect("mount mqueue");
         let mq_resolved = vfs
-            .lookup_using("/mqueue", ResolveFlags::empty(), FinalLink::Follow, &root_ctx())
+            .lookup_using(
+                "/mqueue",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx(),
+            )
             .expect("lookup /mqueue");
         assert_eq!(mq_resolved.mount.fs.fs_type(), "mqueue");
         assert_eq!(
@@ -16778,8 +16789,14 @@ mod tests {
                 &ctx_in(&slave_ns, Some(child_user_ns.clone()), true),
             )
             .expect("lookup /userns_tmp");
-        assert!(userns_tmp_path.mount.is_nodev(), "unpriv userns tmpfs must have MS_NODEV");
-        assert!(userns_tmp_path.mount.is_nosuid(), "unpriv userns tmpfs must have MS_NOSUID");
+        assert!(
+            userns_tmp_path.mount.is_nodev(),
+            "unpriv userns tmpfs must have MS_NODEV"
+        );
+        assert!(
+            userns_tmp_path.mount.is_nosuid(),
+            "unpriv userns tmpfs must have MS_NOSUID"
+        );
         drop(userns_tmp_path);
 
         // Non-root userns MS_BIND | MS_REMOUNT may add MS_RDONLY, never strip MS_NODEV/MS_NOSUID/MS_RDONLY.

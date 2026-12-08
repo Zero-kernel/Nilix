@@ -5663,7 +5663,9 @@ pub(super) fn apply_capset_locked(
     if !has_setpcap && (inh & !(creds.cap_inheritable | creds.cap_permitted)) != 0 {
         return Err(SyscallError::EPERM);
     }
-    if has_setpcap && (inh & !(creds.cap_inheritable | creds.cap_permitted | creds.cap_bounding)) != 0 {
+    if has_setpcap
+        && (inh & !(creds.cap_inheritable | creds.cap_permitted | creds.cap_bounding)) != 0
+    {
         return Err(SyscallError::EPERM);
     }
 
