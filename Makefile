@@ -362,7 +362,7 @@ build-busybox: build-busybox-init
 	CARGO_TARGET_DIR=../$(BUSYBOX_TARGET_DIR) \
 	ZERO_OS_BUSYBOX_INIT_ELF="$(BUSYBOX_INIT_ELF)" \
 	RUSTFLAGS="-C link-arg=-T$(KERNEL_LD) -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-pie -C relocation-model=pie -C code-model=kernel -C panic=abort" \
-	cargo build --release --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --features busybox_gate
+	cargo build --release --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --features busybox_gate,ci_fault_diagnostics
 
 	@echo "=== Preparing isolated BusyBox ESP ==="
 	mkdir -p "$(BUSYBOX_ESP_DIR)"
