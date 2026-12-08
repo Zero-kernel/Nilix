@@ -11,6 +11,8 @@ path = "lib.rs"
 iommu_device_probe = []
 namespace_probe = ["kernel_core/namespace_probe"]
 syscall_test = ["kernel_core/syscall_test"]
+# Address-bearing fault diagnostics for dedicated CI guest images only.
+ci_fault_diagnostics = []
 
 [dependencies]
 kernel_core = { path = "../kernel_core" }
