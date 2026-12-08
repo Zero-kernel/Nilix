@@ -29,6 +29,15 @@ jobs:
         with:
           qemu: 'true'
           cache-key: performance
+      # Cache only immutable, checksum-pinned source inputs. Do not cache compiled
+      # BusyBox output: that must be rebuilt with the current runner/toolchain.
+      - name: Cache conformance source dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            target/conformance/downloads
+            target/conformance/src/busybox
+          key: conformance-${{ runner.os }}-${{ hashFiles('scripts/conformance/third_party.lock') }}
       - name: Record runner and enable KVM
         shell: bash
         run: |
