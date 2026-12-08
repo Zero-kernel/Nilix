@@ -1230,6 +1230,37 @@ pub(super) fn sys_prctl(
             crate::process::apply_current_task_spec_ctrl(new_flags);
             Ok(0)
         }
+        PR_SET_MDWE => {
+            // Linux 6.3+/6.6+ prctl(PR_SET_MDWE, flags, 0, 0, 0)
+            if arg3 != 0 || _arg4 != 0 || _arg5 != 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+            let proc = proc_arc.lock();
+            let mut mm = proc.mm.lock();
+            mm.mdwe_flags = apply_mdwe_flags(mm.mdwe_flags, arg2)?;
+            Ok(0)
+        }
+        PR_GET_MDWE => {
+            // Linux 6.3+/6.6+ prctl(PR_GET_MDWE, 0, 0, 0, 0)
+            if arg2 != 0 || arg3 != 0 || _arg4 != 0 || _arg5 != 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            if let Some(proc_arc) = entry_proc {
+                let proc = proc_arc.lock();
+                let flags = proc.mm.lock().mdwe_flags;
+                Ok(flags as usize)
+            } else {
+                let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+                crate::process::with_process_ref(pid, |proc_arc| {
+                    let proc = proc_arc.lock();
+                    let flags = proc.mm.lock().mdwe_flags;
+                    flags as usize
+                })
+                .ok_or(SyscallError::ESRCH)
+            }
+        }
         _ => {
             // Other prctl options not implemented
             Err(SyscallError::EINVAL)
@@ -1514,6 +1545,27 @@ pub(super) fn apply_cap_ambient_locked(
     }
 }
 
+/// Pure Linux 6.3+/6.6+ `prctl(PR_SET_MDWE)` validator and state transition.
+///
+/// Mirrors `prctl_set_mdwe()` in Linux `kernel/sys.c`:
+/// - Rejects unknown flag bits with `EINVAL`.
+/// - Rejects `PR_MDWE_NO_INHERIT` without `PR_MDWE_REFUSE_EXEC_GAIN` with `EINVAL`.
+/// - Immutable once set: once `current != 0`, any change (including adding
+///   `PR_MDWE_NO_INHERIT` to strip inheritance) fails with `EPERM`.
+#[inline]
+pub(super) fn apply_mdwe_flags(current: u64, requested: u64) -> Result<u64, SyscallError> {
+    if (requested & !PR_MDWE_KNOWN_MASK) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if (requested & PR_MDWE_NO_INHERIT) != 0 && (requested & PR_MDWE_REFUSE_EXEC_GAIN) == 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if current != 0 && current != requested {
+        return Err(SyscallError::EPERM);
+    }
+    Ok(requested)
+}
+
 #[cfg(test)]
 mod segment_base_tests {
     use super::*;
@@ -1608,5 +1660,44 @@ mod segment_base_tests {
                 kernel_or_noncanonical
             );
         }
+    }
+
+    #[test]
+    fn prctl_mdwe_validation_latch_and_inheritance() {
+        // Unknown bits and NO_INHERIT without REFUSE_EXEC_GAIN fail EINVAL.
+        assert_eq!(apply_mdwe_flags(0, 1 << 2), Err(SyscallError::EINVAL));
+        assert_eq!(
+            apply_mdwe_flags(0, PR_MDWE_NO_INHERIT),
+            Err(SyscallError::EINVAL)
+        );
+        // Setting 0 when 0 is a no-op.
+        assert_eq!(apply_mdwe_flags(0, 0), Ok(0));
+
+        // Latching PR_MDWE_REFUSE_EXEC_GAIN succeeds and cannot be cleared.
+        let s1 = apply_mdwe_flags(0, PR_MDWE_REFUSE_EXEC_GAIN).unwrap();
+        assert_eq!(s1, PR_MDWE_REFUSE_EXEC_GAIN);
+        assert_eq!(apply_mdwe_flags(s1, 0), Err(SyscallError::EPERM));
+        assert_eq!(apply_mdwe_flags(s1, PR_MDWE_REFUSE_EXEC_GAIN), Ok(s1));
+        assert_eq!(
+            crate::process::inherit_mdwe_flags(s1),
+            PR_MDWE_REFUSE_EXEC_GAIN
+        );
+
+        // Once inheritable REFUSE_EXEC_GAIN is latched, adding PR_MDWE_NO_INHERIT
+        // must fail EPERM so a sandboxed process cannot strip inheritance via fork/exec.
+        let both = PR_MDWE_REFUSE_EXEC_GAIN | PR_MDWE_NO_INHERIT;
+        assert_eq!(apply_mdwe_flags(s1, both), Err(SyscallError::EPERM));
+
+        // Latching REFUSE_EXEC_GAIN | NO_INHERIT directly from 0 succeeds, is
+        // immutable afterward, and drops MDWE on fork/exec inheritance.
+        let s2 = apply_mdwe_flags(0, both).unwrap();
+        assert_eq!(s2, both);
+        assert_eq!(apply_mdwe_flags(s2, both), Ok(both));
+        assert_eq!(
+            apply_mdwe_flags(s2, PR_MDWE_REFUSE_EXEC_GAIN),
+            Err(SyscallError::EPERM)
+        );
+        assert_eq!(apply_mdwe_flags(s2, 0), Err(SyscallError::EPERM));
+        assert_eq!(crate::process::inherit_mdwe_flags(s2), 0);
     }
 }

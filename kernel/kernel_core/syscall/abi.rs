@@ -40,8 +40,15 @@ pub(super) const PR_CAP_AMBIENT_LOWER: u64 = 3;
 pub(super) const PR_CAP_AMBIENT_CLEAR_ALL: u64 = 4;
 pub(super) const PR_GET_SPECULATION_CTRL: i32 = 52;
 pub(super) const PR_SET_SPECULATION_CTRL: i32 = 53;
+pub(super) const PR_SET_MDWE: i32 = 65;
+pub(super) const PR_GET_MDWE: i32 = 66;
 pub(super) const PR_SET_VMA: i32 = 0x5356_4d41;
 pub(super) const PR_SET_VMA_ANON_NAME: u64 = 0;
+
+/// Linux prctl(PR_SET_MDWE / PR_GET_MDWE) flags (uapi/linux/prctl.h, Linux 6.3+/6.6+)
+pub(super) const PR_MDWE_REFUSE_EXEC_GAIN: u64 = crate::process::PR_MDWE_REFUSE_EXEC_GAIN;
+pub(super) const PR_MDWE_NO_INHERIT: u64 = crate::process::PR_MDWE_NO_INHERIT;
+pub(super) const PR_MDWE_KNOWN_MASK: u64 = PR_MDWE_REFUSE_EXEC_GAIN | PR_MDWE_NO_INHERIT;
 
 /// Linux prctl(PR_GET/SET_SPECULATION_CTRL) sub-operations and flags (uapi/linux/prctl.h)
 pub(super) const PR_SPEC_STORE_BYPASS: u64 = 0;

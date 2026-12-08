@@ -247,3 +247,53 @@ fn cross_owner_rename_is_atomic_on_denial_and_keeps_unlink_available() {
     }
     assert_eq!(mm::heap_admission::snapshot(), baseline);
 }
+
+#[test]
+fn page_chunked_incremental_writes_avoid_double_peak_enospc() {
+    let _serial = HEAP_TEST_LOCK.lock();
+    mm::publish_heap_budgets();
+    set_current_owner(None);
+    let baseline = mm::heap_admission::snapshot();
+    {
+        let owner = HeapOwner::try_new_for_uid(51008).unwrap();
+        set_current_owner(Some(owner.clone()));
+        let file = RamFsInode::new_file(0x5158, 1, 0o600, 0, 0).unwrap();
+
+        // Previously, monolithic Vec<u8> growth doubled peak reservation on
+        // reallocation and hit ENOSPC around ~193 KiB under a single HeapOwner
+        // (384 KiB RamFs class limit). Page-chunked shmem storage must smoothly
+        // absorb incremental 4 KiB appends past 300 KiB.
+        const CHUNKS: usize = 75; // 300 KiB
+        let mut chunk = [0u8; 4096];
+        for i in 0..CHUNKS {
+            chunk.fill((i as u8).wrapping_mul(17).wrapping_add(3));
+            file.append_write(&chunk).unwrap();
+        }
+        assert_eq!(file.stat().unwrap().size, (CHUNKS * 4096) as u64);
+        assert!(file_charge(&file) >= CHUNKS * 4096);
+        assert!(file_charge(&file) <= 384 * 1024);
+
+        // Verify cross-page read fidelity.
+        let mut verify = [0u8; 4096];
+        for i in [0usize, 1, 37, CHUNKS - 1] {
+            let n = file.read_at((i * 4096) as u64, &mut verify).unwrap();
+            assert_eq!(n, 4096);
+            let expected = (i as u8).wrapping_mul(17).wrapping_add(3);
+            assert!(verify.iter().all(|&b| b == expected));
+        }
+
+        // Still fails closed above the per-owner RamFs ceiling.
+        assert_eq!(file.truncate(480 * 1024), Err(FsError::NoSpace));
+        assert_eq!(file.stat().unwrap().size, (CHUNKS * 4096) as u64);
+
+        // Shrinking releases pages and shrinks owner charge.
+        file.truncate(8192).unwrap();
+        assert_eq!(file.stat().unwrap().size, 8192);
+        assert!(file_charge(&file) < 32 * 1024);
+
+        set_current_owner(None);
+        drop(file);
+        assert_eq!(owner.snapshot().used_bytes, 0);
+    }
+    assert_eq!(mm::heap_admission::snapshot(), baseline);
+}
