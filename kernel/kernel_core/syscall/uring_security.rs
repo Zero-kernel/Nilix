@@ -6825,6 +6825,23 @@ fn bpf_map_access_from_open_flags(flags: u32) -> Result<(bool, bool), SyscallErr
     Ok((can_read, can_write))
 }
 
+/// Validate `BPF_OBJ_GET` `file_flags` for non-map pinned objects (`prog` / `link`).
+/// - Pinned `BpfLinkState` supports `BPF_LINK_UPDATE` / `BPF_LINK_DETACH` and has no
+///   read-only FD mode, so non-zero `file_flags` (`BPF_F_RDONLY` / `BPF_F_WRONLY`) are rejected.
+/// - Pinned `BpfProgState` is immutable and allows `0` or `BPF_F_RDONLY` (e.g. on `MS_RDONLY`
+///   `bpffs` mounts), but rejects `BPF_F_WRONLY`.
+fn validate_bpf_obj_get_non_map_flags(is_link: bool, file_flags: u32) -> Result<(), SyscallError> {
+    let _ = bpf_map_access_from_open_flags(file_flags)?;
+    if is_link {
+        if file_flags != 0 {
+            return Err(SyscallError::EINVAL);
+        }
+    } else if (file_flags & BPF_F_WRONLY) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    Ok(())
+}
+
 /// Compute effective `(can_read, can_write)` for a `BpfMapFile` by intersecting
 /// the map's creation-time `map_flags` (`BPF_F_RDONLY` / `BPF_F_WRONLY`) with
 /// the caller's `open_flags`, rejecting incompatible access requests with `EACCES`.
@@ -7364,9 +7381,11 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                 );
             }
             if let Ok(prog_state) = Arc::downcast::<BpfProgState>(Arc::clone(&obj)) {
+                validate_bpf_obj_get_non_map_flags(false, file_flags)?;
                 return install_anon_security_fd(BpfProgFile { state: prog_state }, true);
             }
             if let Ok(link_state) = Arc::downcast::<BpfLinkState>(obj) {
+                validate_bpf_obj_get_non_map_flags(true, file_flags)?;
                 return install_anon_security_fd(BpfLinkFile { state: link_state }, true);
             }
             Err(SyscallError::EINVAL)
@@ -7776,6 +7795,9 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             if !current_has_root_cap(CAP_SYS_ADMIN)? {
                 return Err(SyscallError::EPERM);
             }
+            if attr.u32_at(8) != 0 {
+                return Err(SyscallError::EINVAL);
+            }
             let prog_id = attr.u32_at(0);
             let state =
                 lookup_weak_bpf_obj(&BPF_PROG_REGISTRY, prog_id).ok_or(SyscallError::ENOENT)?;
@@ -7803,6 +7825,9 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
         BPF_LINK_GET_FD_BY_ID => {
             if !current_has_root_cap(CAP_SYS_ADMIN)? {
                 return Err(SyscallError::EPERM);
+            }
+            if attr.u32_at(8) != 0 {
+                return Err(SyscallError::EINVAL);
             }
             let link_id = attr.u32_at(0);
             let state =
@@ -8075,6 +8100,25 @@ mod uring_wave4_tests {
         assert_eq!(
             bpf_map_effective_access(BPF_F_WRONLY, BPF_F_RDONLY),
             Err(SyscallError::EACCES)
+        );
+        // Pinned prog/link `BPF_OBJ_GET` flag rules.
+        assert_eq!(validate_bpf_obj_get_non_map_flags(false, 0), Ok(()));
+        assert_eq!(
+            validate_bpf_obj_get_non_map_flags(false, BPF_F_RDONLY),
+            Ok(())
+        );
+        assert_eq!(
+            validate_bpf_obj_get_non_map_flags(false, BPF_F_WRONLY),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(validate_bpf_obj_get_non_map_flags(true, 0), Ok(()));
+        assert_eq!(
+            validate_bpf_obj_get_non_map_flags(true, BPF_F_RDONLY),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            validate_bpf_obj_get_non_map_flags(true, BPF_F_WRONLY),
+            Err(SyscallError::EINVAL)
         );
 
         // 2. BPF_MAP_TYPE_RINGBUF output/pop and bounded capacity EAGAIN.
