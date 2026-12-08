@@ -45,6 +45,149 @@ static CGROUP_NAMES: Mutex<AdmittedVec<(CgroupId, CgroupId, AdmittedString)>> =
 /// Bounded set of cgroup IDs currently marked frozen via `cgroup.freeze`.
 static CGROUP_FROZEN: Mutex<AdmittedVec<CgroupId>> = Mutex::new(AdmittedVec::new(HeapClass::Cgroup));
 
+/// Bounded per-cgroup `cpuset.cpus` bitmask overrides (0 means inherit from parent).
+static CGROUP_CPUSET_CPUS: Mutex<AdmittedVec<(CgroupId, u64)>> =
+    Mutex::new(AdmittedVec::new(HeapClass::Cgroup));
+
+/// Bounded per-cgroup `cpuset.mems` bitmask overrides (0 means inherit from parent).
+static CGROUP_CPUSET_MEMS: Mutex<AdmittedVec<(CgroupId, u64)>> =
+    Mutex::new(AdmittedVec::new(HeapClass::Cgroup));
+
+fn online_cpu_mask() -> u64 {
+    let raw = kernel_core::online_cpu_mask();
+    if raw == 0 {
+        1
+    } else {
+        raw
+    }
+}
+
+fn parse_cpulist(input: &str) -> Result<u64, FsError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+    let mut mask = 0u64;
+    for part in trimmed.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return Err(FsError::Invalid);
+        }
+        if let Some((start_s, end_s)) = part.split_once('-') {
+            let start: u32 = start_s.trim().parse().map_err(|_| FsError::Invalid)?;
+            let end: u32 = end_s.trim().parse().map_err(|_| FsError::Invalid)?;
+            if start > end || end >= 64 {
+                return Err(FsError::Invalid);
+            }
+            for bit in start..=end {
+                mask |= 1u64 << bit;
+            }
+        } else {
+            let bit: u32 = part.parse().map_err(|_| FsError::Invalid)?;
+            if bit >= 64 {
+                return Err(FsError::Invalid);
+            }
+            mask |= 1u64 << bit;
+        }
+    }
+    Ok(mask)
+}
+
+fn format_cpulist(mask: u64) -> Result<AdmittedString, FsError> {
+    use core::fmt::Write;
+    let mut out = AdmittedString::new(HeapClass::Cgroup);
+    if mask == 0 {
+        out.try_push_str("\n").map_err(|_| FsError::NoMem)?;
+        return Ok(out);
+    }
+    let mut first = true;
+    let mut bit = 0u32;
+    while bit < 64 {
+        if (mask & (1u64 << bit)) == 0 {
+            bit += 1;
+            continue;
+        }
+        let start = bit;
+        while bit + 1 < 64 && (mask & (1u64 << (bit + 1))) != 0 {
+            bit += 1;
+        }
+        let end = bit;
+        if !first {
+            out.try_push_str(",").map_err(|_| FsError::NoMem)?;
+        }
+        first = false;
+        if start == end {
+            write!(&mut out, "{}", start).map_err(|_| FsError::NoMem)?;
+        } else {
+            write!(&mut out, "{}-{}", start, end).map_err(|_| FsError::NoMem)?;
+        }
+        bit += 1;
+    }
+    out.try_push_str("\n").map_err(|_| FsError::NoMem)?;
+    Ok(out)
+}
+
+fn get_cpuset_override(table: &Mutex<AdmittedVec<(CgroupId, u64)>>, cgroup_id: CgroupId) -> Option<u64> {
+    table
+        .lock()
+        .as_slice()
+        .iter()
+        .find(|(cid, _)| *cid == cgroup_id)
+        .map(|(_, mask)| *mask)
+}
+
+fn set_cpuset_override(
+    table: &Mutex<AdmittedVec<(CgroupId, u64)>>,
+    cgroup_id: CgroupId,
+    mask: u64,
+) -> Result<(), FsError> {
+    let mut guard = table.lock();
+    if mask == 0 {
+        if let Some(pos) = guard.as_slice().iter().position(|(cid, _)| *cid == cgroup_id) {
+            guard.remove(pos);
+        }
+        return Ok(());
+    }
+    if let Some((_, existing)) = guard
+        .as_mut_slice()
+        .iter_mut()
+        .find(|(cid, _)| *cid == cgroup_id)
+    {
+        *existing = mask;
+        return Ok(());
+    }
+    if guard.len() >= MAX_CGROUP_NAMES {
+        return Err(FsError::NoSpace);
+    }
+    guard
+        .try_push((cgroup_id, mask))
+        .map_err(|_| FsError::NoMem)?;
+    Ok(())
+}
+
+fn effective_cpuset_mask(
+    table: &Mutex<AdmittedVec<(CgroupId, u64)>>,
+    cgroup: &CgroupArc,
+    root_default: u64,
+) -> u64 {
+    let mut cur = Some(Arc::clone(cgroup));
+    let mut depth = 0usize;
+    while let Some(cg) = cur {
+        if let Some(mask) = get_cpuset_override(table, cg.id()) {
+            let eff = mask & root_default;
+            if eff != 0 {
+                return eff;
+            }
+        }
+        cur = cg.parent();
+        depth += 1;
+        if depth > 64 {
+            break;
+        }
+    }
+    root_default
+}
+
 fn is_cgroup_frozen(cgroup_id: CgroupId) -> bool {
     CGROUP_FROZEN.lock().as_slice().contains(&cgroup_id)
 }
@@ -216,6 +359,14 @@ enum CtrlKind {
     MemoryEvents,
     /// pids.events - PIDs controller event counters (read-only)
     PidsEvents,
+    /// cpuset.cpus - Configured CPU affinity list
+    CpusetCpus,
+    /// cpuset.cpus.effective - Effective online CPU list (read-only)
+    CpusetCpusEffective,
+    /// cpuset.mems - Configured memory node list
+    CpusetMems,
+    /// cpuset.mems.effective - Effective memory node list (read-only)
+    CpusetMemsEffective,
 }
 
 impl CtrlKind {
@@ -247,6 +398,10 @@ impl CtrlKind {
             CtrlKind::Type => "cgroup.type",
             CtrlKind::MemoryEvents => "memory.events",
             CtrlKind::PidsEvents => "pids.events",
+            CtrlKind::CpusetCpus => "cpuset.cpus",
+            CtrlKind::CpusetCpusEffective => "cpuset.cpus.effective",
+            CtrlKind::CpusetMems => "cpuset.mems",
+            CtrlKind::CpusetMemsEffective => "cpuset.mems.effective",
         }
     }
 
@@ -267,6 +422,8 @@ impl CtrlKind {
                 | CtrlKind::Type
                 | CtrlKind::MemoryEvents
                 | CtrlKind::PidsEvents
+                | CtrlKind::CpusetCpusEffective
+                | CtrlKind::CpusetMemsEffective
         )
     }
 
@@ -321,6 +478,10 @@ impl CtrlKind {
             CtrlKind::Type,
             CtrlKind::MemoryEvents,
             CtrlKind::PidsEvents,
+            CtrlKind::CpusetCpus,
+            CtrlKind::CpusetCpusEffective,
+            CtrlKind::CpusetMems,
+            CtrlKind::CpusetMemsEffective,
         ]
     }
 
@@ -357,6 +518,10 @@ impl CtrlKind {
             "cgroup.type" => Some(CtrlKind::Type),
             "memory.events" => Some(CtrlKind::MemoryEvents),
             "pids.events" => Some(CtrlKind::PidsEvents),
+            "cpuset.cpus" => Some(CtrlKind::CpusetCpus),
+            "cpuset.cpus.effective" => Some(CtrlKind::CpusetCpusEffective),
+            "cpuset.mems" => Some(CtrlKind::CpusetMems),
+            "cpuset.mems.effective" => Some(CtrlKind::CpusetMemsEffective),
             _ => None,
         }
     }
@@ -1039,6 +1204,44 @@ impl CgroupCtrlInode {
                 String::from("low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n")
             }
             CtrlKind::PidsEvents => String::from("max 0\n"),
+            CtrlKind::CpusetCpus => {
+                let mask = get_cpuset_override(&CGROUP_CPUSET_CPUS, self.cgroup_id)
+                    .unwrap_or_else(|| if self.cgroup_id == 0 { online_cpu_mask() } else { 0 });
+                format_cpulist(mask)
+                    .map(|s| {
+                        // lint-fallible: BOUNDED(<=256 bytes cpulist formatting)
+                        String::from(s.as_str())
+                    })
+                    .unwrap_or_else(|_| String::from("\n"))
+            }
+            CtrlKind::CpusetCpusEffective => {
+                let mask = effective_cpuset_mask(&CGROUP_CPUSET_CPUS, &cgroup, online_cpu_mask());
+                format_cpulist(mask)
+                    .map(|s| {
+                        // lint-fallible: BOUNDED(<=256 bytes cpulist formatting)
+                        String::from(s.as_str())
+                    })
+                    .unwrap_or_else(|_| String::from("0\n"))
+            }
+            CtrlKind::CpusetMems => {
+                let mask = get_cpuset_override(&CGROUP_CPUSET_MEMS, self.cgroup_id)
+                    .unwrap_or(if self.cgroup_id == 0 { 1 } else { 0 });
+                format_cpulist(mask)
+                    .map(|s| {
+                        // lint-fallible: BOUNDED(<=256 bytes mems list formatting)
+                        String::from(s.as_str())
+                    })
+                    .unwrap_or_else(|_| String::from("\n"))
+            }
+            CtrlKind::CpusetMemsEffective => {
+                let mask = effective_cpuset_mask(&CGROUP_CPUSET_MEMS, &cgroup, 1);
+                format_cpulist(mask)
+                    .map(|s| {
+                        // lint-fallible: BOUNDED(<=256 bytes mems list formatting)
+                        String::from(s.as_str())
+                    })
+                    .unwrap_or_else(|_| String::from("0\n"))
+            }
         }
     }
 
@@ -1467,6 +1670,23 @@ impl CgroupCtrlInode {
                     "1" => set_cgroup_frozen(self.cgroup_id, true),
                     _ => Err(FsError::Invalid),
                 }
+            }
+            CtrlKind::CpusetCpus => {
+                if self.cgroup_id == 0 {
+                    return Err(FsError::Invalid);
+                }
+                let mask = parse_cpulist(data)?;
+                set_cpuset_override(&CGROUP_CPUSET_CPUS, self.cgroup_id, mask)
+            }
+            CtrlKind::CpusetMems => {
+                if self.cgroup_id == 0 {
+                    return Err(FsError::Invalid);
+                }
+                let mask = parse_cpulist(data)?;
+                if mask != 0 && (mask & !1u64) != 0 {
+                    return Err(FsError::Invalid);
+                }
+                set_cpuset_override(&CGROUP_CPUSET_MEMS, self.cgroup_id, mask)
             }
             _ => Err(FsError::NotSupported),
         }
@@ -1903,5 +2123,38 @@ mod tests {
     fn test_ctrl_index_within_inode_stride() {
         // Append-only inode safety (mirrors the boot self-test guard).
         assert!((CtrlKind::all().len() as u64) < CGROUPFS_INO_STRIDE);
+    }
+
+    #[test]
+    fn test_cpuset_parse_format_and_ctrl_metadata() {
+        assert_eq!(parse_cpulist("").unwrap(), 0);
+        assert_eq!(parse_cpulist("0").unwrap(), 0b1);
+        assert_eq!(parse_cpulist("0-3").unwrap(), 0b1111);
+        assert_eq!(parse_cpulist("0,2-3,5").unwrap(), (1 << 0) | (1 << 2) | (1 << 3) | (1 << 5));
+        assert!(parse_cpulist("3-1").is_err());
+        assert!(parse_cpulist("64").is_err());
+
+        assert_eq!(format_cpulist(0).unwrap().as_str(), "\n");
+        assert_eq!(format_cpulist(0b1).unwrap().as_str(), "0\n");
+        assert_eq!(format_cpulist(0b1111).unwrap().as_str(), "0-3\n");
+        assert_eq!(
+            format_cpulist((1 << 0) | (1 << 2) | (1 << 3) | (1 << 5))
+                .unwrap()
+                .as_str(),
+            "0,2-3,5\n"
+        );
+
+        assert_eq!(
+            CtrlKind::from_filename("cpuset.cpus"),
+            Some(CtrlKind::CpusetCpus)
+        );
+        assert_eq!(
+            CtrlKind::from_filename("cpuset.cpus.effective"),
+            Some(CtrlKind::CpusetCpusEffective)
+        );
+        assert!(!CtrlKind::CpusetCpus.is_readonly());
+        assert!(CtrlKind::CpusetCpusEffective.is_readonly());
+        assert!(!CtrlKind::CpusetMems.is_readonly());
+        assert!(CtrlKind::CpusetMemsEffective.is_readonly());
     }
 }

@@ -3247,6 +3247,15 @@ impl RamFs {
         Self::try_new_with_kind("tmpfs", Self::TMPFS_MAGIC, mode, uid, gid, Some(quota))
     }
 
+    /// Linux `MQUEUE_MAGIC` (`0x19800202`) for POSIX message-queue mounts (`/dev/mqueue`).
+    pub const MQUEUE_MAGIC: i64 = 0x1980_0202;
+
+    /// Construct a bounded POSIX `mqueue` mount instance (`mode=01777`, 1 MiB, 256 inodes).
+    pub fn try_new_mqueue() -> Result<Arc<Self>, FsError> {
+        let quota = TmpfsQuota::try_new(1024 * 1024, 256)?;
+        Self::try_new_with_kind("mqueue", Self::MQUEUE_MAGIC, 0o1777, 0, 0, Some(quota))
+    }
+
     fn try_new_with_kind(
         fs_name: &'static str,
         magic: i64,

@@ -3605,6 +3605,7 @@ nodev\tsysfs\n\
 nodev\tdevfs\n\
 nodev\tdevtmpfs\n\
 nodev\tdevpts\n\
+nodev\tmqueue\n\
 nodev\tcgroup2\n\
 nodev\toverlay\n\
 nodev\ttracefs\n\

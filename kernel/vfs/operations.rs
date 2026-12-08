@@ -1860,6 +1860,22 @@ impl Vfs {
                             mount_flags |= MS_NODEV;
                         } else if tok == "noexec" {
                             mount_flags |= MS_NOEXEC;
+                        } else if matches!(
+                            tok,
+                            "strictatime"
+                                | "relatime"
+                                | "noatime"
+                                | "nodiratime"
+                                | "diratime"
+                                | "lazytime"
+                                | "nosymfollow"
+                                | "huge=never"
+                                | "huge=always"
+                                | "huge=within_size"
+                                | "huge=advise"
+                        ) || tok.starts_with("mpol=")
+                        {
+                            // Accepted standard Linux tmpfs/VFS mount options.
                         } else {
                             return Err(SyscallError::EINVAL);
                         }
@@ -1878,6 +1894,28 @@ impl Vfs {
                     crate::ramfs::RamFs::try_new_with_root_attrs(root_mode, root_uid, root_gid)
                         .map_err(crate::manager::fs_error_to_syscall)?
                 }
+            }
+            "mqueue" => {
+                if let Some(opts) = non_empty_data {
+                    for tok in opts.split(',').filter(|t| !t.is_empty()) {
+                        match tok {
+                            "ro" => mount_flags |= MS_RDONLY,
+                            "rw" => {
+                                if (flags & MS_RDONLY) != 0 {
+                                    return Err(SyscallError::EINVAL);
+                                }
+                                mount_flags &= !MS_RDONLY;
+                            }
+                            "nosuid" => mount_flags |= MS_NOSUID,
+                            "nodev" => mount_flags |= MS_NODEV,
+                            "noexec" => mount_flags |= MS_NOEXEC,
+                            "strictatime" | "relatime" | "noatime" | "nodiratime" => {}
+                            _ => return Err(SyscallError::EINVAL),
+                        }
+                    }
+                }
+                crate::ramfs::RamFs::try_new_mqueue()
+                    .map_err(crate::manager::fs_error_to_syscall)?
             }
             "hugetlbfs" => {
                 let page_size = crate::hugetlbfs::parse_hugetlbfs_pagesize(non_empty_data)
@@ -1899,6 +1937,7 @@ impl Vfs {
                             "nosuid" => mount_flags |= MS_NOSUID,
                             "nodev" => mount_flags |= MS_NODEV,
                             "noexec" => mount_flags |= MS_NOEXEC,
+                            "strictatime" | "relatime" | "noatime" | "nodiratime" => {}
                             _ => return Err(SyscallError::EINVAL),
                         }
                     }
@@ -1911,8 +1950,25 @@ impl Vfs {
                     .map_err(crate::manager::fs_error_to_syscall)?
             }
             "proc" => {
-                if non_empty_data.is_some() {
-                    return Err(SyscallError::EINVAL);
+                if let Some(opts) = non_empty_data {
+                    for tok in opts.split(',').filter(|t| !t.is_empty()) {
+                        match tok {
+                            "ro" => mount_flags |= MS_RDONLY,
+                            "rw" => {
+                                if (flags & MS_RDONLY) != 0 {
+                                    return Err(SyscallError::EINVAL);
+                                }
+                                mount_flags &= !MS_RDONLY;
+                            }
+                            "nosuid" => mount_flags |= MS_NOSUID,
+                            "nodev" => mount_flags |= MS_NODEV,
+                            "noexec" => mount_flags |= MS_NOEXEC,
+                            "strictatime" | "relatime" | "noatime" | "nodiratime"
+                            | "subset=pid" => {}
+                            _ if tok.starts_with("hidepid=") || tok.starts_with("gid=") => {}
+                            _ => return Err(SyscallError::EINVAL),
+                        }
+                    }
                 }
                 let mount_pid_ns = context
                     .with_process(|process| {
@@ -1933,8 +1989,25 @@ impl Vfs {
                     .map_err(crate::manager::fs_error_to_syscall)?
             }
             "devtmpfs" | "devfs" => {
-                if non_empty_data.is_some() {
-                    return Err(SyscallError::EINVAL);
+                if let Some(opts) = non_empty_data {
+                    for tok in opts.split(',').filter(|t| !t.is_empty()) {
+                        let valid = matches!(
+                            tok,
+                            "rw" | "ro"
+                                | "nosuid"
+                                | "noexec"
+                                | "nodev"
+                                | "strictatime"
+                                | "relatime"
+                                | "noatime"
+                                | "nodiratime"
+                        ) || tok.starts_with("mode=")
+                            || tok.starts_with("size=")
+                            || tok.starts_with("nr_inodes=");
+                        if !valid {
+                            return Err(SyscallError::EINVAL);
+                        }
+                    }
                 }
                 shared_fs_state = self.devfs_write_state.read().clone();
                 let guard = self.devfs.read();
@@ -1945,7 +2018,16 @@ impl Vfs {
                     for tok in opts.split(',').filter(|t| !t.is_empty()) {
                         let valid = matches!(
                             tok,
-                            "newinstance" | "rw" | "ro" | "nosuid" | "noexec" | "nodev"
+                            "newinstance"
+                                | "rw"
+                                | "ro"
+                                | "nosuid"
+                                | "noexec"
+                                | "nodev"
+                                | "strictatime"
+                                | "relatime"
+                                | "noatime"
+                                | "nodiratime"
                         ) || tok.starts_with("mode=")
                             || tok.starts_with("ptmxmode=")
                             || tok.starts_with("gid=")
@@ -1963,8 +2045,30 @@ impl Vfs {
                 }
             }
             "cgroup2" => {
-                if non_empty_data.is_some() {
-                    return Err(SyscallError::EINVAL);
+                if let Some(opts) = non_empty_data {
+                    for tok in opts.split(',').filter(|t| !t.is_empty()) {
+                        match tok {
+                            "ro" => mount_flags |= MS_RDONLY,
+                            "rw" => {
+                                if (flags & MS_RDONLY) != 0 {
+                                    return Err(SyscallError::EINVAL);
+                                }
+                                mount_flags &= !MS_RDONLY;
+                            }
+                            "nosuid" => mount_flags |= MS_NOSUID,
+                            "nodev" => mount_flags |= MS_NODEV,
+                            "noexec" => mount_flags |= MS_NOEXEC,
+                            "strictatime"
+                            | "relatime"
+                            | "noatime"
+                            | "nodiratime"
+                            | "nsdelegate"
+                            | "memory_recursiveprot"
+                            | "memory_localevents"
+                            | "favordynmods" => {}
+                            _ => return Err(SyscallError::EINVAL),
+                        }
+                    }
                 }
                 crate::cgroupfs::CgroupFs::try_new().map_err(crate::manager::fs_error_to_syscall)?
             }
@@ -2008,6 +2112,33 @@ impl Vfs {
                             return Err(SyscallError::EINVAL);
                         }
                         mount_flags &= !MS_RDONLY;
+                    } else if tok == "nosuid" {
+                        mount_flags |= MS_NOSUID;
+                    } else if tok == "nodev" {
+                        mount_flags |= MS_NODEV;
+                    } else if tok == "noexec" {
+                        mount_flags |= MS_NOEXEC;
+                    } else if matches!(
+                        tok,
+                        "strictatime"
+                            | "relatime"
+                            | "noatime"
+                            | "nodiratime"
+                            | "index=off"
+                            | "index=on"
+                            | "metacopy=off"
+                            | "metacopy=on"
+                            | "redirect_dir=off"
+                            | "redirect_dir=on"
+                            | "redirect_dir=nofollow"
+                            | "userxattr"
+                            | "volatile"
+                            | "nfs_export=off"
+                            | "xino=auto"
+                            | "xino=off"
+                            | "xino=on"
+                    ) {
+                        // Accepted standard Linux overlayfs container mount options.
                     } else {
                         return Err(SyscallError::EINVAL);
                     }
@@ -15444,5 +15575,110 @@ mod tests {
             .expect("umount /rec_src/nested");
         vfs.umount2_syscall_with_context("/rec_src", 0, true, Some(root_ctx()))
             .expect("umount /rec_src");
+    }
+
+    #[test]
+    fn test_runc_container_mount_options_and_mqueue() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let vfs = crate::manager::Vfs::new();
+        let root_ramfs = crate::RamFs::try_new().expect("ramfs");
+        vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/", root_ramfs)
+            .expect("mount /");
+
+        let root_ctx = || context_at(&vfs, "/", "/", 0);
+
+        const MS_NOSUID: u64 = 2;
+        const MS_NODEV: u64 = 4;
+        const MS_NOEXEC: u64 = 8;
+
+        for dir in [
+            "/dev",
+            "/mqueue",
+            "/proc_mnt",
+            "/cgroup_mnt",
+            "/ovl_l",
+            "/ovl_u",
+            "/ovl_w",
+            "/ovl_m",
+        ] {
+            let _ = vfs
+                .create_trusted(dir, FileMode::directory(0o755))
+                .expect("mkdir");
+        }
+
+        // tmpfs with strictatime + mode + size (exact runc /dev mount options)
+        vfs.mount_syscall_with_context(
+            Some("tmpfs"),
+            "/dev",
+            Some("tmpfs"),
+            MS_NOSUID,
+            Some("strictatime,mode=755,size=65536k"),
+            true,
+            Some(root_ctx()),
+        )
+        .expect("mount tmpfs strictatime");
+
+        // mqueue mount with standard options + statfs MQUEUE_MAGIC
+        vfs.mount_syscall_with_context(
+            Some("mqueue"),
+            "/mqueue",
+            Some("mqueue"),
+            MS_NOSUID | MS_NODEV | MS_NOEXEC,
+            Some("relatime"),
+            true,
+            Some(root_ctx()),
+        )
+        .expect("mount mqueue");
+        let mq_resolved = vfs
+            .lookup_using("/mqueue", ResolveFlags::empty(), FinalLink::Follow, &root_ctx())
+            .expect("lookup /mqueue");
+        assert_eq!(mq_resolved.mount.fs.fs_type(), "mqueue");
+        assert_eq!(
+            mq_resolved.mount.fs.statfs().expect("mqueue statfs").f_type,
+            crate::ramfs::RamFs::MQUEUE_MAGIC
+        );
+
+        // proc with hidepid=2 & relatime
+        vfs.mount_syscall_with_context(
+            Some("proc"),
+            "/proc_mnt",
+            Some("proc"),
+            MS_NOSUID | MS_NODEV | MS_NOEXEC,
+            Some("hidepid=2,relatime"),
+            true,
+            Some(root_ctx()),
+        )
+        .expect("mount proc with hidepid=2");
+
+        // cgroup2 with nsdelegate,memory_recursiveprot
+        vfs.mount_syscall_with_context(
+            Some("cgroup2"),
+            "/cgroup_mnt",
+            Some("cgroup2"),
+            MS_NOSUID | MS_NODEV | MS_NOEXEC,
+            Some("nsdelegate,memory_recursiveprot"),
+            true,
+            Some(root_ctx()),
+        )
+        .expect("mount cgroup2 with nsdelegate");
+
+        // overlay with index=off,metacopy=off,userxattr
+        vfs.mount_syscall_with_context(
+            Some("overlay"),
+            "/ovl_m",
+            Some("overlay"),
+            0,
+            Some("lowerdir=/ovl_l,upperdir=/ovl_u,workdir=/ovl_w,index=off,metacopy=off,userxattr"),
+            true,
+            Some(root_ctx()),
+        )
+        .expect("mount overlay with container options");
+
+        drop(mq_resolved);
+        for target in ["/ovl_m", "/cgroup_mnt", "/proc_mnt", "/mqueue", "/dev"] {
+            vfs.umount2_syscall_with_context(target, 0, true, Some(root_ctx()))
+                .expect("umount container mount");
+        }
     }
 }
