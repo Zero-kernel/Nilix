@@ -2787,7 +2787,9 @@ impl DevFdEntryInode {
             if src_fh.inode.as_any().is::<DevFdEntryInode>() {
                 return Err(FsError::SymlinkLoop);
             }
-            if src_fh.inode.as_any().is::<DevFdSpecialTargetInode>() {
+            if src_fh.inode.as_any().is::<DevFdSpecialTargetInode>()
+                || src_fh.inode.as_any().is::<DevFdPathInode>()
+            {
                 return Ok(DevFdMagicTarget::Special(Arc::clone(&src_fh.inode)));
             }
             if !src_fh.has_special_endpoint() {
@@ -2800,10 +2802,14 @@ impl DevFdEntryInode {
                 }
             }
         }
+        let target_ino = cloned
+            .pipe_id()
+            .map(|id| 0x0003_0000_0000u64 | (id & 0xFFFF_FFFF))
+            .unwrap_or(self.ino | 0x0002_0000_0000u64);
         let special = Arc::try_new(DevFdSpecialTargetInode {
             fs_id: self.fs_id,
-            ino: self.ino | 0x0002_0000_0000u64,
-            fd_num: self.fd_num,
+            ino: target_ino,
+            pinned: cloned,
         })
         .map_err(|_| FsError::NoMem)?;
         Ok(DevFdMagicTarget::Special(special))
@@ -2918,12 +2924,35 @@ impl Inode for DevFdEntryInode {
         })
         .flatten()
         .ok_or(FsError::NotFound)?;
+        if let Some(src_fh) = cloned.as_any().downcast_ref::<crate::traits::FileHandle>() {
+            if !src_fh.inode.as_any().is::<DevFdEntryInode>()
+                && !src_fh.inode.as_any().is::<DevFdSpecialTargetInode>()
+                && !src_fh.inode.as_any().is::<DevFdPathInode>()
+            {
+                if let Ok(Some(rendered)) = crate::manager::VFS.render_fd_handle_path(src_fh) {
+                    let bytes = rendered.as_bytes();
+                    let off = offset as usize;
+                    if off >= bytes.len() {
+                        return Ok(0);
+                    }
+                    let n = (bytes.len() - off).min(buf.len());
+                    buf[..n].copy_from_slice(&bytes[off..off + n]);
+                    return Ok(n);
+                }
+            }
+        }
         let mut target = StackLinkBuf::new();
         if let Some(pipe_id) = cloned.pipe_id() {
             let _ = write!(target, "pipe:[{}]", pipe_id);
         } else if let Some(src_fh) = cloned.as_any().downcast_ref::<crate::traits::FileHandle>() {
             if let Some(inner) = src_fh.inode.as_any().downcast_ref::<DevFdEntryInode>() {
                 let _ = write!(target, "/dev/fd/{}", inner.fd_num);
+            } else if let Some(path_ino) = src_fh.inode.as_any().downcast_ref::<DevFdPathInode>() {
+                if path_ino.file_type == crate::FileType::Fifo {
+                    let _ = write!(target, "pipe:[{}]", path_ino.ino & 0xFFFF_FFFF);
+                } else {
+                    let _ = write!(target, "anon_inode:[{}]", path_ino.ino);
+                }
             } else {
                 let _ = write!(
                     target,
@@ -2958,12 +2987,95 @@ impl Inode for DevFdEntryInode {
     }
 }
 
+/// Stable metadata-only inode pinned inside an `O_PATH` descriptor opened through
+/// `/dev/fd/<N>` on an anonymous non-VFS object (pipe, socket, eventfd, etc.).
+/// Retains no live fd number or pipe reader/writer refcount so `fstat()` stays
+/// accurate even after the original fd closes or its slot is reused.
+pub(crate) struct DevFdPathInode {
+    fs_id: u64,
+    ino: u64,
+    file_type: crate::FileType,
+    perm: u16,
+    uid: u32,
+    gid: u32,
+    size: u64,
+}
+
+impl Inode for DevFdPathInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn is_dir(&self) -> bool {
+        false
+    }
+
+    fn is_symlink(&self) -> bool {
+        false
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::new(self.file_type, self.perm),
+            nlink: 1,
+            uid: self.uid,
+            gid: self.gid,
+            rdev: 0,
+            size: self.size,
+            blksize: 4096,
+            blocks: self.size.div_ceil(512),
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_path() {
+            if flags.is_directory() {
+                return Err(FsError::NotDir);
+            }
+            let inode: Arc<dyn Inode> = self;
+            return Ok(prepared.finalize(inode, flags, false));
+        }
+        Err(FsError::BadFd)
+    }
+
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Err(FsError::Invalid)
+    }
+
+    fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::Invalid)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
 /// Non-symlink target inode returned after following `/dev/fd/<N>` for a special or
 /// non-mounted descriptor (anonymous pipe, PTY, tun/tap, `/dev/fuse`, evdev, etc.).
+/// Pins the resolved `FileDescriptor` directly so `stat()` and `open()` never
+/// depend on `fd_num` slot reuse or recurse back into `proc.get_fd()`.
 pub(crate) struct DevFdSpecialTargetInode {
     fs_id: u64,
     ino: u64,
-    fd_num: i32,
+    pinned: FileDescriptor,
 }
 
 impl Inode for DevFdSpecialTargetInode {
@@ -2984,13 +3096,7 @@ impl Inode for DevFdSpecialTargetInode {
     }
 
     fn stat(&self) -> Result<Stat, FsError> {
-        let pid = kernel_core::current_pid().ok_or(FsError::NotFound)?;
-        let cloned = kernel_core::process::with_current_process_locked(pid, |proc| {
-            proc.get_fd(self.fd_num)
-                .and_then(|d| d.try_clone_box().ok())
-        })
-        .flatten()
-        .ok_or(FsError::NotFound)?;
+        let cloned = &self.pinned;
         if let Some(src_fh) = cloned.as_any().downcast_ref::<crate::traits::FileHandle>() {
             if !src_fh.inode.as_any().is::<DevFdEntryInode>()
                 && !src_fh.inode.as_any().is::<DevFdSpecialTargetInode>()
@@ -2998,10 +3104,11 @@ impl Inode for DevFdSpecialTargetInode {
                 return src_fh.inode.stat();
             }
         }
-        let (uid, gid) = match crate::context::active_operation_creds(pid) {
-            Some(creds) => creds,
-            None => kernel_core::process::current_host_fsuid_fsgid().unwrap_or((0, 0)),
-        };
+        let (uid, gid) =
+            match kernel_core::current_pid().and_then(crate::context::active_operation_creds) {
+                Some(creds) => creds,
+                None => kernel_core::process::current_host_fsuid_fsgid().unwrap_or((0, 0)),
+            };
         let acc = cloned.status_flags().unwrap_or(0) & 3;
         let write_sealed = (cloned.fcntl_get_seals().unwrap_or(0) & 0x08) != 0;
         let perm = if acc != 0 && !write_sealed {
@@ -3039,18 +3146,13 @@ impl Inode for DevFdSpecialTargetInode {
         flags: OpenFlags,
         prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
-        let pid = kernel_core::current_pid().ok_or(FsError::NotFound)?;
-        let cloned = kernel_core::process::with_current_process_locked(pid, |proc| {
-            proc.get_fd(self.fd_num)
-                .and_then(|d| d.try_clone_box().ok())
-        })
-        .flatten()
-        .ok_or(FsError::NotFound)?;
+        let pinned = &self.pinned;
 
         // Following `O_PATH` opens must return a path-only description without granting
-        // read/write capabilities on an underlying anonymous pipe or PTY endpoint.
+        // read/write capabilities on an underlying anonymous pipe or PTY endpoint, and
+        // without retaining a live fd number or pipe reader/writer refcount.
         if flags.is_path() {
-            if let Some(src_fh) = cloned.as_any().downcast_ref::<crate::traits::FileHandle>() {
+            if let Some(src_fh) = pinned.as_any().downcast_ref::<crate::traits::FileHandle>() {
                 if !src_fh.inode.as_any().is::<DevFdEntryInode>()
                     && !src_fh.inode.as_any().is::<DevFdSpecialTargetInode>()
                 {
@@ -3061,21 +3163,32 @@ impl Inode for DevFdSpecialTargetInode {
             if flags.is_directory() {
                 return Err(FsError::NotDir);
             }
-            let inode: Arc<dyn Inode> = self;
-            return Ok(prepared.finalize(inode, flags, false));
+            let st = self.stat()?;
+            let path_inode: Arc<dyn Inode> = Arc::try_new(DevFdPathInode {
+                fs_id: self.fs_id,
+                ino: self.ino,
+                file_type: st.mode.file_type,
+                perm: st.mode.perm,
+                uid: st.uid,
+                gid: st.gid,
+                size: st.size,
+            })
+            .map_err(|_| FsError::NoMem)?;
+            return Ok(prepared.finalize(path_inode, flags, false));
         }
 
-        let acc = cloned.status_flags().unwrap_or(0) & 3;
-        let write_sealed = (cloned.fcntl_get_seals().unwrap_or(0) & 0x08) != 0;
+        let acc = pinned.status_flags().unwrap_or(0) & 3;
+        let write_sealed = (pinned.fcntl_get_seals().unwrap_or(0) & 0x08) != 0;
         if flags.is_writable() && (acc == 0 || write_sealed) {
             return Err(FsError::PermDenied);
         }
         if flags.is_readable() && acc == 1 {
             return Err(FsError::PermDenied);
         }
-        if let Some(src_fh) = cloned.as_any().downcast_ref::<crate::traits::FileHandle>() {
+        if let Some(src_fh) = pinned.as_any().downcast_ref::<crate::traits::FileHandle>() {
             if src_fh.inode.as_any().is::<DevFdEntryInode>()
                 || src_fh.inode.as_any().is::<DevFdSpecialTargetInode>()
+                || src_fh.inode.as_any().is::<DevFdPathInode>()
                 || src_fh.flags().is_path()
             {
                 return Err(FsError::BadFd);
@@ -3084,16 +3197,16 @@ impl Inode for DevFdSpecialTargetInode {
             if !src_fh.has_special_endpoint() {
                 return Arc::clone(&src_fh.inode).open(flags, prepared);
             }
-            // Enforce the requested access mode (e.g. O_RDONLY on an O_RDWR PTY) on the
-            // reopened special-endpoint description instead of leaking the original flags.
-            drop(prepared);
-            return src_fh.try_reopen_special_with_flags(flags);
+            // Finalize a fresh open file description with independent mutable status
+            // flags (`O_NONBLOCK`, `F_SETFL`) while retaining `src_fh`'s endpoint.
+            return Ok(prepared.finalize_reopened_special(src_fh, flags));
         }
         if flags.is_directory() {
             return Err(FsError::NotDir);
         }
+        let fresh = pinned.try_clone_box().map_err(|()| FsError::NoMem)?;
         drop(prepared);
-        Ok(cloned)
+        Ok(fresh)
     }
 
     fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {

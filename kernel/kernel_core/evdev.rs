@@ -902,6 +902,10 @@ static PENDING_MOUSE_DISCONNECT_SLOTS: [AtomicU64; 4] = [
     AtomicU64::new(0),
     AtomicU64::new(0),
 ];
+/// Set whenever a mouse disconnect release could not acquire the legacy
+/// `/dev/input/mice` ring lock in IRQ context so process context retries
+/// publishing the current aggregate button mask.
+static PENDING_LEGACY_MICE_SYNC: AtomicBool = AtomicBool::new(false);
 
 fn enqueue_pending_mouse_disconnect(slot_id: u8) {
     let word = (slot_id as usize) >> 6;
@@ -917,11 +921,12 @@ fn has_pending_mouse_disconnects() -> bool {
         .any(|w| w.load(Ordering::Acquire) != 0)
 }
 
-fn push_legacy_mice_packet(pkt: drivers::keyboard::MousePacket, blocking: bool) {
+fn push_legacy_mice_packet(pkt: drivers::keyboard::MousePacket, blocking: bool) -> bool {
     if blocking {
         drivers::keyboard::push_mouse_packet_blocking(pkt);
+        true
     } else {
-        drivers::keyboard::push_mouse_packet(pkt);
+        drivers::keyboard::push_mouse_packet(pkt)
     }
 }
 
@@ -962,7 +967,7 @@ fn remove_mouse_slot_and_publish_locked(
                 crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES,
             );
         }
-        push_legacy_mice_packet(
+        if push_legacy_mice_packet(
             drivers::keyboard::MousePacket {
                 buttons: agg_buttons,
                 dx: 0,
@@ -970,7 +975,15 @@ fn remove_mouse_slot_and_publish_locked(
                 wheel: 0,
             },
             blocking_legacy,
-        );
+        ) {
+            PENDING_LEGACY_MICE_SYNC.store(false, Ordering::Release);
+        } else {
+            PENDING_LEGACY_MICE_SYNC.store(true, Ordering::Release);
+            crate::scheduler_hook::request_soft_progress_from_irq();
+            crate::scheduler_hook::notify_deferred_work(
+                crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES,
+            );
+        }
     }
     true
 }
@@ -993,15 +1006,24 @@ fn drain_pending_mouse_disconnects_locked(
 }
 
 /// Process-context drain retrying any xHCI mouse disconnect whose IRQ-time cleanup
-/// hit a contended `MOUSE_EVDEV_LOCK`, ensuring removed sources release held buttons
-/// on both `/dev/input/event1` and `/dev/input/mice`.
+/// hit a contended `MOUSE_EVDEV_LOCK` or legacy `MOUSE_RING` lock, ensuring removed
+/// sources release held buttons on both `/dev/input/event1` and `/dev/input/mice`.
 pub fn drain_pending_mouse_disconnects() {
-    if !has_pending_mouse_disconnects() {
+    if !has_pending_mouse_disconnects() && !PENDING_LEGACY_MICE_SYNC.load(Ordering::Acquire) {
         return;
     }
     let _guard = MOUSE_EVDEV_LOCK.lock();
     let mut table = MOUSE_SOURCE_BUTTONS.lock();
     drain_pending_mouse_disconnects_locked(&mut table, true);
+    if PENDING_LEGACY_MICE_SYNC.swap(false, Ordering::AcqRel) {
+        let agg_buttons = aggregate_mouse_buttons(&table);
+        drivers::keyboard::push_mouse_packet_blocking(drivers::keyboard::MousePacket {
+            buttons: agg_buttons,
+            dx: 0,
+            dy: 0,
+            wheel: 0,
+        });
+    }
 }
 
 fn publish_mouse_event_locked(ev: InputEvent) {
@@ -1068,7 +1090,7 @@ pub fn push_mouse_packet_for_source_irq(source_key: u16, buttons: u8, dx: i16, d
         }
         aggregate_mouse_buttons(&table)
     };
-    push_legacy_mice_packet(
+    if push_legacy_mice_packet(
         drivers::keyboard::MousePacket {
             buttons: agg_buttons,
             dx,
@@ -1076,7 +1098,9 @@ pub fn push_mouse_packet_for_source_irq(source_key: u16, buttons: u8, dx: i16, d
             wheel,
         },
         false,
-    );
+    ) {
+        PENDING_LEGACY_MICE_SYNC.store(false, Ordering::Release);
+    }
     let prev = MOUSE_PREV_BUTTONS.swap(agg_buttons as u32, Ordering::AcqRel) as u8;
     let mut emitted = emit_mouse_button_diff_locked(tv_sec, tv_usec, prev, agg_buttons);
     if dx != 0 {

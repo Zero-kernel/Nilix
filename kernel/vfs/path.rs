@@ -1786,6 +1786,50 @@ pub(crate) fn parent(
     )))
 }
 
+/// Revalidate under the held VFS topology lock that `parent_dir` still contains a
+/// directory entry resolving to `child` (preventing stale pre-rename parent grants
+/// in Landlock when reopening a regular file through an existing fd).
+pub(crate) fn parent_still_contains_child(
+    mount: &Arc<Mount>,
+    parent_dir: &Arc<dyn Inode>,
+    child: &Arc<dyn Inode>,
+) -> bool {
+    if child.is_dir() {
+        return true;
+    }
+    if mount.fs.is_userspace_blocking() || !parent_dir.is_dir() {
+        return false;
+    }
+    let child_fs_id = child.fs_id();
+    let child_ino = child.ino();
+    if parent_dir.fs_id() != child_fs_id {
+        return false;
+    }
+    let mut offset = 0usize;
+    for _ in 0..4096 {
+        match parent_dir.readdir(offset) {
+            Ok(Some((next_off, entry))) => {
+                if next_off <= offset {
+                    break;
+                }
+                offset = next_off;
+                if entry.name == "." || entry.name == ".." {
+                    continue;
+                }
+                if entry.ino == child_ino {
+                    if let Ok(resolved) = mount.fs.lookup(parent_dir, &entry.name) {
+                        if resolved.fs_id() == child_fs_id && resolved.ino() == child_ino {
+                            return true;
+                        }
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    false
+}
+
 pub(crate) fn walk_landlock_ancestors(
     target: &ResolvedPath,
     target_parent: Option<&ResolvedPath>,
@@ -3337,9 +3381,6 @@ fn resolve_at_inner(
             all_static_fs = false;
         }
         if next.inode.is_symlink() {
-            if flags.no_symlinks() {
-                return Err(FsError::SymlinkLoop);
-            }
             if is_last && !trailing_slash {
                 match final_link {
                     FinalLink::Return => {
@@ -3373,9 +3414,10 @@ fn resolve_at_inner(
                     FinalLink::Follow => {}
                 }
             }
-            if flags.no_magiclinks()
-                && (next.mount.fs.fs_type() == "proc"
-                    || next.inode.as_any().is::<crate::devfs::DevFdEntryInode>())
+            if flags.no_symlinks()
+                || (flags.no_magiclinks()
+                    && (next.mount.fs.fs_type() == "proc"
+                        || next.inode.as_any().is::<crate::devfs::DevFdEntryInode>()))
             {
                 return Err(FsError::SymlinkLoop);
             }
@@ -3480,10 +3522,16 @@ fn resolve_at_inner(
                         all_static_fs = false;
                         last_step = None;
                         last_parent_dir = if track_parent {
-                            parent_dir.map(|p| ResolvedPath {
-                                mount: current.mount.clone(),
-                                inode: p,
-                                epoch: current.epoch,
+                            parent_dir.and_then(|p| {
+                                if parent_still_contains_child(&current.mount, &p, &current.inode) {
+                                    Some(ResolvedPath {
+                                        mount: current.mount.clone(),
+                                        inode: p,
+                                        epoch: current.epoch,
+                                    })
+                                } else {
+                                    None
+                                }
                             })
                         } else {
                             None

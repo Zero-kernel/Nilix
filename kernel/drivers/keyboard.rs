@@ -600,10 +600,14 @@ impl MouseRing {
 static MOUSE_RING: Mutex<MouseRing> = Mutex::new(MouseRing::new());
 
 /// Push a complete mouse packet (from USB HID or aggregated pointer state) into the
-/// `/dev/input/mice` pointer ring (IRQ-safe non-blocking).
-pub fn push_mouse_packet(pkt: MousePacket) {
+/// `/dev/input/mice` pointer ring (IRQ-safe non-blocking). Returns `true` if queued,
+/// or `false` if `MOUSE_RING` was currently contended.
+pub fn push_mouse_packet(pkt: MousePacket) -> bool {
     if let Some(mut ring) = MOUSE_RING.try_lock() {
         ring.push(pkt);
+        true
+    } else {
+        false
     }
 }
 

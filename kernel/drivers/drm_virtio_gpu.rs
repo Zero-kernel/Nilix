@@ -929,10 +929,12 @@ impl DrmKmsDevice {
         let viewport_pixels = &pixels[start_off..];
         let mut has_backend = false;
         let mut presented = false;
+        let mut virtio_presented = false;
         if let Some(hook) = *VIRTIO_GPU_SCANOUT_HOOK.lock() {
             has_backend = true;
             if hook(mode_w, mode_h, pitch, viewport_pixels) {
                 presented = true;
+                virtio_presented = true;
             }
         }
         if crate::framebuffer::is_initialized() {
@@ -958,7 +960,10 @@ impl DrmKmsDevice {
         self.active_x = x;
         self.active_y = y;
         self.crtc_enabled = true;
-        self.pending_hw_disable = false;
+        // Clear pending VirtIO disable only once VirtIO itself confirms a replacement scanout.
+        if virtio_presented {
+            self.pending_hw_disable = false;
+        }
         self.active_mode = DrmModeInfo {
             width: mode_w,
             height: mode_h,

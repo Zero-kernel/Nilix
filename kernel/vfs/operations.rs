@@ -660,6 +660,206 @@ impl Vfs {
         Self::format_exec_display_path(base, deleted)
     }
 
+    fn find_entry_name_in_dir(
+        mount: &Arc<crate::path::Mount>,
+        dir_inode: &Arc<dyn Inode>,
+        target: &Arc<dyn Inode>,
+        locks: &mut path::ViewLock<'_>,
+    ) -> Result<Option<String>, FsError> {
+        let blocking = mount.fs.is_userspace_blocking();
+        let target_fs_id = target.fs_id();
+        let target_ino = target.ino();
+        if dir_inode.fs_id() != target_fs_id {
+            return Ok(None);
+        }
+        let mut offset = 0usize;
+        for _ in 0..4096 {
+            let step = locks.with_released_if(blocking, || dir_inode.readdir(offset))?;
+            let Some((next_off, entry)) = step else {
+                break;
+            };
+            if next_off <= offset {
+                break;
+            }
+            offset = next_off;
+            if entry.name == "." || entry.name == ".." {
+                continue;
+            }
+            if entry.ino == target_ino {
+                if let Ok(resolved) =
+                    locks.with_released_if(blocking, || mount.fs.lookup(dir_inode, &entry.name))
+                {
+                    if resolved.fs_id() == target_fs_id && resolved.ino() == target_ino {
+                        return Ok(Some(entry.name));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn find_live_entry_on_mount(
+        mount: &Arc<crate::path::Mount>,
+        target: &Arc<dyn Inode>,
+        locks: &mut path::ViewLock<'_>,
+    ) -> Result<Option<(ResolvedPath, String)>, FsError> {
+        if mount.fs.is_userspace_blocking() {
+            return Ok(None);
+        }
+        let target_fs_id = target.fs_id();
+        let target_ino = target.ino();
+        if mount.fs.fs_id() != target_fs_id {
+            return Ok(None);
+        }
+        const MAX_DIRS: usize = 256;
+        let mut queue: alloc::collections::VecDeque<Arc<dyn Inode>> =
+            alloc::collections::VecDeque::new();
+        queue.try_reserve(MAX_DIRS).map_err(|_| FsError::NoMem)?;
+        // lint-fallible: PREALLOCATED(try_reserve(MAX_DIRS) above; visited bounded by MAX_DIRS)
+        queue.push_back(mount.fs.root_inode());
+        let mut visited = 0usize;
+        while let Some(dir) = queue.pop_front() {
+            visited += 1;
+            if visited > MAX_DIRS {
+                break;
+            }
+            let mut offset = 0usize;
+            for _ in 0..4096 {
+                let Ok(Some((next_off, entry))) = dir.readdir(offset) else {
+                    break;
+                };
+                if next_off <= offset {
+                    break;
+                }
+                offset = next_off;
+                if entry.name == "." || entry.name == ".." {
+                    continue;
+                }
+                if entry.ino == target_ino {
+                    if let Ok(resolved) = mount.fs.lookup(&dir, &entry.name) {
+                        if resolved.fs_id() == target_fs_id && resolved.ino() == target_ino {
+                            let parent_rp = ResolvedPath {
+                                mount: Arc::clone(mount),
+                                inode: dir,
+                                epoch: locks.view().epoch,
+                            };
+                            return Ok(Some((parent_rp, entry.name)));
+                        }
+                    }
+                } else if entry.file_type == FileType::Directory && visited + queue.len() < MAX_DIRS
+                {
+                    if let Ok(sub) = mount.fs.lookup(&dir, &entry.name) {
+                        if sub.is_dir() && sub.fs_id() == target_fs_id {
+                            // lint-fallible: PREALLOCATED(try_reserve(MAX_DIRS); visited + queue.len() < MAX_DIRS)
+                            queue.push_back(sub);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Render the namespace-relative pathname of an open `FileHandle` for
+    /// `readlink("/dev/fd/<N>")`, reflecting live renames and appending
+    /// `" (deleted)"` when unlinked.
+    pub(crate) fn render_fd_handle_path(
+        &self,
+        handle: &FileHandle,
+    ) -> Result<Option<String>, FsError> {
+        let Some(mount) = handle.pinned_mount() else {
+            return Ok(None);
+        };
+        let Ok(context) = OperationContext::current() else {
+            return Ok(None);
+        };
+        let table = self.ensure_namespace_table(context.mount_namespace())?;
+        let nlink_zero = handle.inode.stat().map(|s| s.nlink == 0).unwrap_or(false);
+        let mut locks = path::ViewLock::new_releasable(&table);
+        context.revalidate()?;
+        let root = path::handle_path(&context.fs.root, locks.view())?;
+        let target_rp = ResolvedPath {
+            mount: Arc::clone(mount),
+            inode: Arc::clone(&handle.inode),
+            epoch: locks.view().epoch,
+        };
+        let target_rp = locks
+            .view()
+            .canonical_same_mount(&target_rp)
+            .unwrap_or(target_rp);
+        if handle.inode.is_dir() {
+            return match path::render_directory_locks(&target_rp, &root, &mut locks) {
+                Ok(rendered) => Ok(Some(Self::format_exec_display_path(&rendered, nlink_zero)?)),
+                Err(FsError::NotFound | FsError::NameTooLong) => Ok(None),
+                Err(err) => Err(err),
+            };
+        }
+        let parent_rp = handle.pinned_parent().map(|p| {
+            let rp = ResolvedPath {
+                mount: Arc::clone(&target_rp.mount),
+                inode: Arc::clone(p),
+                epoch: locks.view().epoch,
+            };
+            locks.view().canonical_same_mount(&rp).unwrap_or(rp)
+        });
+        if !nlink_zero {
+            if let Some(ref p_rp) = parent_rp {
+                if let Some(leaf) = Self::find_entry_name_in_dir(
+                    &p_rp.mount,
+                    &p_rp.inode,
+                    &handle.inode,
+                    &mut locks,
+                )? {
+                    match path::render_entry_locks(p_rp, &leaf, &root, &mut locks) {
+                        Ok(rendered) => return Ok(Some(rendered)),
+                        Err(FsError::NotFound | FsError::NameTooLong) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            if let Some((live_parent, live_leaf)) =
+                Self::find_live_entry_on_mount(&target_rp.mount, &handle.inode, &mut locks)?
+            {
+                match path::render_entry_locks(&live_parent, &live_leaf, &root, &mut locks) {
+                    Ok(rendered) => return Ok(Some(rendered)),
+                    Err(FsError::NotFound | FsError::NameTooLong) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        if let Some(ref p_rp) = parent_rp {
+            if let Ok(dir) = path::render_directory_locks(p_rp, &root, &mut locks) {
+                let mut digits = [0u8; 20];
+                let mut n = handle.inode.ino();
+                let mut pos = digits.len();
+                loop {
+                    pos -= 1;
+                    digits[pos] = b'0' + (n % 10) as u8;
+                    n /= 10;
+                    if n == 0 {
+                        break;
+                    }
+                }
+                let ino_str = core::str::from_utf8(&digits[pos..]).unwrap_or("0");
+                let suffix = " (deleted)";
+                let needs_slash = !dir.ends_with('/');
+                let extra = usize::from(needs_slash) + ino_str.len() + suffix.len();
+                let mut out = dir;
+                out.try_reserve(extra).map_err(|_| FsError::NoMem)?;
+                if needs_slash {
+                    // lint-fallible: PREALLOCATED(try_reserve(extra) above)
+                    out.push('/');
+                }
+                // lint-fallible: PREALLOCATED(try_reserve(extra) above)
+                out.push_str(ino_str);
+                // lint-fallible: PREALLOCATED(try_reserve(extra) above)
+                out.push_str(suffix);
+                return Ok(Some(out));
+            }
+        }
+        Ok(None)
+    }
+
     fn format_exec_display_path(base: &str, deleted: bool) -> Result<String, FsError> {
         if base.is_empty() {
             return Err(FsError::NotFound);
@@ -2793,10 +2993,16 @@ impl Vfs {
                 inode: Arc::clone(inode),
                 epoch: view.epoch,
             };
-            let parent_rp = parent_dir.map(|p| ResolvedPath {
-                mount: Arc::clone(mount),
-                inode: Arc::clone(p),
-                epoch: view.epoch,
+            let parent_rp = parent_dir.and_then(|p| {
+                if path::parent_still_contains_child(mount, p, inode) {
+                    Some(ResolvedPath {
+                        mount: Arc::clone(mount),
+                        inode: Arc::clone(p),
+                        epoch: view.epoch,
+                    })
+                } else {
+                    None
+                }
             });
             Ok(Self::landlock_check_path(
                 context,
@@ -4618,7 +4824,9 @@ impl Vfs {
         let flags = OpenFlags::new(flags.0 & !OpenFlags::FMODE_NONOTIFY);
         flags.validate_access_mode()?;
         let prepared = prepare()?;
-        let final_link = if flags.is_create() && flags.is_exclusive() {
+        let final_link = if (flags.is_create() && flags.is_exclusive())
+            || (flags.is_path() && flags.is_nofollow())
+        {
             FinalLink::Return
         } else if flags.is_nofollow() {
             FinalLink::Reject

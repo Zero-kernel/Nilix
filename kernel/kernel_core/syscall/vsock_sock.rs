@@ -599,12 +599,17 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
         return;
     }
 
+    // VirtIO-vsock §5.10.6.4: reject unsupported socket types before listener or
+    // active-flow lookup or credit updates (avoiding RST replies to RST packets).
+    if sock_type != VIRTIO_VSOCK_TYPE_STREAM {
+        if op != VIRTIO_VSOCK_OP_RST {
+            send_host_rst(dst_cid, src_cid as u64, dst_port, src_port);
+        }
+        return;
+    }
+
     // Handle incoming host-initiated stream connections (`VIRTIO_VSOCK_OP_REQUEST`).
     if op == VIRTIO_VSOCK_OP_REQUEST {
-        if sock_type != VIRTIO_VSOCK_TYPE_STREAM {
-            send_host_rst(dst_cid, src_cid as u64, dst_port, src_port);
-            return;
-        }
         // Only match host-reachable listeners (explicitly excluding `VMADDR_CID_LOCAL`),
         // rechecking `local_cid()` under `VSOCK_LISTENERS` so a concurrent CID migration
         // cannot let a stale request match a wildcard listener.
@@ -794,8 +799,12 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
                 if st.connect_deadline_ns.take().is_some() {
                     cleared_connecting = true;
                 }
+                let local_shut_rd = st.shut_rd;
                 let rx_empty = if let Some(conn) = st.conn.as_mut() {
                     conn.state = VsockConnState::Closed;
+                    if local_shut_rd {
+                        conn.clear_rx();
+                    }
                     conn.rx_available() == 0
                 } else {
                     true
@@ -2680,45 +2689,103 @@ pub(super) fn sys_vsock_shutdown(resolved: &ResolvedVsockFd, how: i32) -> Syscal
     let lsm_ctx = resolved.endpoint.lsm_ctx(Some(resolved.cap_id));
     lsm::hook_net_shutdown(&resolved.ctx, &lsm_ctx, how).map_err(lsm_error_to_syscall)?;
 
-    let (peer, remote_shut_hdr) = {
+    let (was_connected, peer, remote_shut_hdr, clean_shutdown_rst) = {
         let mut st = resolved.endpoint.state.lock();
-        if !st.is_connected() {
-            return Err(SyscallError::ENOTCONN);
-        }
-        if how == 0 || how == 2 {
-            st.shut_rd = true;
-        }
-        if how == 1 || how == 2 {
-            st.shut_wr = true;
-        }
-        let remote_hdr = if st.remote_transport {
-            let flags = match how {
-                0 => 0x01, // VIRTIO_VSOCK_SHUTDOWN_RCV
-                1 => 0x02, // VIRTIO_VSOCK_SHUTDOWN_SEND
-                _ => 0x03, // both
+        let connected = st.is_connected();
+        if !connected {
+            // If the peer already closed both directions while unread RX bytes kept
+            // the host tuple alive, `shutdown(SHUT_RD)` discards those unread bytes
+            // and completes clean VirtIO-vsock disconnect right away.
+            let rst = if (how == 0 || how == 2)
+                && st.remote_transport
+                && st.peer_shut_rd
+                && st.peer_shut_wr
+            {
+                st.shut_rd = true;
+                if let Some(conn) = st.conn.as_mut() {
+                    conn.clear_rx();
+                }
+                st.remote_transport = false;
+                Some((
+                    st.local_cid as u64,
+                    st.peer_cid as u64,
+                    st.local_port,
+                    st.peer_port,
+                ))
+            } else {
+                None
             };
-            let (buf_alloc, fwd_cnt) = st
-                .conn
-                .as_ref()
-                .map(|c| (c.rx_buf_alloc, c.rx_fwd_cnt))
-                .unwrap_or((0, 0));
-            Some(VirtioVsockHdr {
-                src_cid: st.local_cid as u64,
-                dst_cid: st.peer_cid as u64,
-                src_port: st.local_port,
-                dst_port: st.peer_port,
-                len: 0,
-                sock_type: VIRTIO_VSOCK_TYPE_STREAM,
-                op: VIRTIO_VSOCK_OP_SHUTDOWN,
-                flags,
-                buf_alloc,
-                fwd_cnt,
-            })
+            (false, None, None, rst)
         } else {
-            None
-        };
-        (st.peer.as_ref().and_then(|w| w.upgrade()), remote_hdr)
+            if how == 0 || how == 2 {
+                st.shut_rd = true;
+                if let Some(conn) = st.conn.as_mut() {
+                    conn.clear_rx();
+                }
+            }
+            if how == 1 || how == 2 {
+                st.shut_wr = true;
+            }
+            let rst = if (how == 0 || how == 2)
+                && st.remote_transport
+                && st.peer_shut_rd
+                && st.peer_shut_wr
+            {
+                st.remote_transport = false;
+                Some((
+                    st.local_cid as u64,
+                    st.peer_cid as u64,
+                    st.local_port,
+                    st.peer_port,
+                ))
+            } else {
+                None
+            };
+            let remote_hdr = if rst.is_none() && st.remote_transport {
+                let flags = match how {
+                    0 => 0x01, // VIRTIO_VSOCK_SHUTDOWN_RCV
+                    1 => 0x02, // VIRTIO_VSOCK_SHUTDOWN_SEND
+                    _ => 0x03, // both
+                };
+                let (buf_alloc, fwd_cnt) = st
+                    .conn
+                    .as_ref()
+                    .map(|c| (c.rx_buf_alloc, c.rx_fwd_cnt))
+                    .unwrap_or((0, 0));
+                Some(VirtioVsockHdr {
+                    src_cid: st.local_cid as u64,
+                    dst_cid: st.peer_cid as u64,
+                    src_port: st.local_port,
+                    dst_port: st.peer_port,
+                    len: 0,
+                    sock_type: VIRTIO_VSOCK_TYPE_STREAM,
+                    op: VIRTIO_VSOCK_OP_SHUTDOWN,
+                    flags,
+                    buf_alloc,
+                    fwd_cnt,
+                })
+            } else {
+                None
+            };
+            (
+                true,
+                st.peer.as_ref().and_then(|w| w.upgrade()),
+                remote_hdr,
+                rst,
+            )
+        }
     };
+    if let Some((lcid, pcid, lport, pport)) = clean_shutdown_rst {
+        VSOCK_HOST_CONNS.lock().retain(|(_, _, _, w)| {
+            w.upgrade()
+                .is_some_and(|e| !Arc::ptr_eq(&e, &resolved.endpoint))
+        });
+        send_host_rst(lcid, pcid, lport, pport);
+        resolved.endpoint.notify_waiters();
+    }
+    if !was_connected {
+        return Err(SyscallError::ENOTCONN);
+    }
     // Wake local readers AND local writers (e.g. a writer blocked on exhausted peer
     // credit when another thread calls `shutdown(SHUT_WR)` must wake and return EPIPE).
     resolved.endpoint.notify_waiters();

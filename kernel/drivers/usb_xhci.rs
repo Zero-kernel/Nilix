@@ -125,6 +125,10 @@ impl XhciRing {
         self.cycle
     }
 
+    pub fn next_enqueue_index(&self) -> usize {
+        self.enqueue
+    }
+
     pub fn entries(&self) -> &[XhciTrb] {
         &self.entries
     }

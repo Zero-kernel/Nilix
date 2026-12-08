@@ -730,6 +730,10 @@ struct SharedFileOffsetInner {
     fuse_open: ManuallyDrop<Option<kernel_core::fuse_channel::FuseOpenFileState>>,
     /// Active open-file-description reference for `/dev/loopN` (`LO_FLAGS_AUTOCLEAR`).
     loop_open: ManuallyDrop<Option<crate::loopdev::LoopOpenGuard>>,
+    /// Retained root open-file description owning a special endpoint (PTY, tun/tap,
+    /// `/dev/fuse`, evdev, loop) when reopened via `/dev/fd/<N>` so the reopened
+    /// descriptor keeps its own independent mutable status flags (`O_NONBLOCK`, `F_SETFL`).
+    endpoint_peer: ManuallyDrop<Option<SharedFileOffset>>,
     /// Parent directory inode captured at open time (when `O_PATH` or Landlock
     /// FS restrictions are active) so `execveat(fd, "", AT_EMPTY_PATH)` can walk
     /// ancestor hierarchies for directory-scoped Landlock `EXECUTE` rules.
@@ -1008,6 +1012,7 @@ impl SharedFileOffset {
                 core::ptr::write(&mut inner.evdev_end, ManuallyDrop::new(None));
                 core::ptr::write(&mut inner.fuse_open, ManuallyDrop::new(None));
                 core::ptr::write(&mut inner.loop_open, ManuallyDrop::new(None));
+                core::ptr::write(&mut inner.endpoint_peer, ManuallyDrop::new(None));
                 core::ptr::write(&mut inner.parent_dir, ManuallyDrop::new(None));
                 inner.has_pending_context.store(false, Ordering::Relaxed);
                 inner.writable_mount_guard.store(false, Ordering::Relaxed);
@@ -1039,6 +1044,7 @@ impl SharedFileOffset {
             evdev_end: ManuallyDrop::new(None),
             fuse_open: ManuallyDrop::new(None),
             loop_open: ManuallyDrop::new(None),
+            endpoint_peer: ManuallyDrop::new(None),
             parent_dir: ManuallyDrop::new(None),
             has_pending_context: core::sync::atomic::AtomicBool::new(false),
             writable_mount_guard: core::sync::atomic::AtomicBool::new(false),
@@ -1052,6 +1058,7 @@ impl SharedFileOffset {
                 unsafe {
                     ManuallyDrop::drop(&mut inner.pending_context);
                     ManuallyDrop::drop(&mut inner.parent_dir);
+                    ManuallyDrop::drop(&mut inner.endpoint_peer);
                     ManuallyDrop::drop(&mut inner.loop_open);
                     ManuallyDrop::drop(&mut inner.fuse_open);
                     ManuallyDrop::drop(&mut inner.evdev_end);
@@ -1144,6 +1151,27 @@ impl SharedFileOffset {
     }
 
     #[inline]
+    fn endpoint_peer(&self) -> Option<&SharedFileOffset> {
+        unsafe { self.ptr.as_ref().endpoint_peer.as_ref() }
+    }
+
+    #[inline]
+    fn root_endpoint_source(&self) -> SharedFileOffset {
+        match self.endpoint_peer() {
+            Some(peer) => peer.clone(),
+            None => self.clone(),
+        }
+    }
+
+    #[inline]
+    fn set_endpoint_peer(&self, peer: SharedFileOffset) {
+        unsafe {
+            let inner = &mut *self.ptr.as_ptr();
+            *inner.endpoint_peer = Some(peer);
+        }
+    }
+
+    #[inline]
     fn fifo_end(&self) -> Option<&crate::ramfs::FifoEnd> {
         unsafe { self.ptr.as_ref().fifo_end.as_ref() }
     }
@@ -1151,21 +1179,25 @@ impl SharedFileOffset {
     #[inline]
     fn pty_end(&self) -> Option<&kernel_core::pty::PtyEndpoint> {
         unsafe { self.ptr.as_ref().pty_end.as_ref() }
+            .or_else(|| self.endpoint_peer().and_then(|p| p.pty_end()))
     }
 
     #[inline]
     fn tuntap_end(&self) -> Option<&kernel_core::tuntap::TunTapEndpoint> {
         unsafe { self.ptr.as_ref().tuntap_end.as_ref() }
+            .or_else(|| self.endpoint_peer().and_then(|p| p.tuntap_end()))
     }
 
     #[inline]
     fn fuse_end(&self) -> Option<&kernel_core::fuse_channel::FuseDevEndpoint> {
         unsafe { self.ptr.as_ref().fuse_end.as_ref() }
+            .or_else(|| self.endpoint_peer().and_then(|p| p.fuse_end()))
     }
 
     #[inline]
     fn evdev_end(&self) -> Option<&kernel_core::evdev::EvdevEndpoint> {
         unsafe { self.ptr.as_ref().evdev_end.as_ref() }
+            .or_else(|| self.endpoint_peer().and_then(|p| p.evdev_end()))
     }
 
     #[inline]
@@ -1175,7 +1207,8 @@ impl SharedFileOffset {
 
     #[inline]
     fn has_loop_open(&self) -> bool {
-        unsafe { self.ptr.as_ref().loop_open.is_some() }
+        let local = unsafe { self.ptr.as_ref().loop_open.is_some() };
+        local || self.endpoint_peer().is_some_and(|p| p.has_loop_open())
     }
 
     #[inline]
@@ -1398,6 +1431,7 @@ impl Drop for SharedFileOffset {
             }
             ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).pending_context));
             ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).parent_dir));
+            ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).endpoint_peer));
             ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).loop_open));
             ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).fuse_open));
             ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).evdev_end));
@@ -1692,6 +1726,33 @@ impl PreparedFileHandle {
         )
     }
 
+    /// Finalize a `/dev/fd/<N>` reopen of a special-endpoint `FileHandle` (PTY,
+    /// tun/tap, `/dev/fuse`, evdev, loop) using `self`'s own fresh `SharedFileOffset`
+    /// so mutable status flags (`O_NONBLOCK`, `F_SETFL`) are independent of `src`
+    /// while `src`'s endpoint lifetime stays retained.
+    pub(crate) fn finalize_reopened_special(
+        self,
+        src: &FileHandle,
+        flags: OpenFlags,
+    ) -> FileDescriptor {
+        src.offset
+            .assert_finalized("unfinalized file handle reopened via /dev/fd");
+        self.offset
+            .set_endpoint_peer(src.offset.root_endpoint_source());
+        self.finalize_inner(
+            Arc::clone(&src.inode),
+            flags,
+            src.seekable,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+
     pub(crate) fn finalize_fifo(
         self,
         inode: Arc<dyn Inode>,
@@ -1861,7 +1922,9 @@ impl PreparedFileHandle {
             .status()
             .store(flags.0 & FILE_STATUS_MUTABLE, Ordering::Relaxed);
         let is_dir = inode.is_dir();
-        let is_special = fifo_end.is_some()
+        let has_peer_endpoint = self.offset.endpoint_peer().is_some();
+        let is_special = has_peer_endpoint
+            || fifo_end.is_some()
             || pty_end.is_some()
             || tuntap_end.is_some()
             || fuse_end.is_some()
@@ -1874,6 +1937,7 @@ impl PreparedFileHandle {
                     | crate::types::FileType::Socket)
             );
         let fsync_is_noop_ramfs = !flags.is_path()
+            && !has_peer_endpoint
             && fifo_end.is_none()
             && pty_end.is_none()
             && tuntap_end.is_none()
@@ -2317,27 +2381,6 @@ impl FileHandle {
             cached_bits: self.cached_bits,
         };
         Ok(prepared.finalize(detached))
-    }
-
-    /// Reopen a special-endpoint handle (PTY, tun/tap, `/dev/fuse`, evdev) via
-    /// `/dev/fd/<N>` with the requested access mode (`O_RDONLY`/`O_WRONLY`/`O_RDWR`)
-    /// enforced on the returned descriptor and a fresh unbound `cap_id`.
-    pub(crate) fn try_reopen_special_with_flags(
-        &self,
-        flags: OpenFlags,
-    ) -> Result<FileDescriptor, FsError> {
-        self.offset
-            .assert_finalized("unfinalized file handle reopened via /dev/fd");
-        let prepared = FileDescriptor::try_prepare(HeapClass::Vfs).map_err(|()| FsError::NoMem)?;
-        let reopened = Self {
-            inode: Arc::clone(&self.inode),
-            offset: self.offset.clone(),
-            cap_id: core::sync::atomic::AtomicU64::new(0),
-            flags,
-            seekable: self.seekable,
-            cached_bits: self.cached_bits,
-        };
-        Ok(prepared.finalize(reopened))
     }
 
     /// U.S2 SLICE-3B: Set the capability ID for this handle.

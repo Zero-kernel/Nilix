@@ -304,6 +304,10 @@ impl VsockConnection {
     pub fn rx_available(&self) -> usize {
         self.rx_queue.len()
     }
+
+    pub fn clear_rx(&mut self) {
+        self.rx_queue.clear();
+    }
 }
 
 // ============================================================================
