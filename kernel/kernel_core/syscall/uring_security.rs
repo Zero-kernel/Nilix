@@ -233,12 +233,25 @@ const IORING_OP_CONNECT: u8 = 16;
 const IORING_OP_FALLOCATE: u8 = 17;
 const IORING_OP_OPENAT: u8 = 18;
 const IORING_OP_CLOSE: u8 = 19;
+const IORING_OP_FILES_UPDATE: u8 = 20;
 const IORING_OP_STATX: u8 = 21;
 const IORING_OP_READ: u8 = 22;
 const IORING_OP_WRITE: u8 = 23;
+const IORING_OP_FADVISE: u8 = 24;
+const IORING_OP_MADVISE: u8 = 25;
 const IORING_OP_SEND: u8 = 26;
 const IORING_OP_RECV: u8 = 27;
+const IORING_OP_OPENAT2: u8 = 28;
+const IORING_OP_SPLICE: u8 = 30;
+const IORING_OP_PROVIDE_BUFFERS: u8 = 31;
+const IORING_OP_REMOVE_BUFFERS: u8 = 32;
+const IORING_OP_TEE: u8 = 33;
 const IORING_OP_SHUTDOWN: u8 = 34;
+const IORING_OP_RENAMEAT: u8 = 35;
+const IORING_OP_UNLINKAT: u8 = 36;
+const IORING_OP_MKDIRAT: u8 = 37;
+const IORING_OP_SYMLINKAT: u8 = 38;
+const IORING_OP_LINKAT: u8 = 39;
 const IORING_OP_SOCKET: u8 = 45;
 const IORING_OP_LAST_KNOWN: usize = 46;
 
@@ -246,8 +259,12 @@ const IOSQE_FIXED_FILE: u8 = 1 << 0;
 const IOSQE_IO_DRAIN: u8 = 1 << 1;
 const IOSQE_IO_LINK: u8 = 1 << 2;
 const IOSQE_IO_HARDLINK: u8 = 1 << 3;
+const IOSQE_BUFFER_SELECT: u8 = 1 << 5;
 const IOSQE_SUPPORTED_FLAGS: u8 =
-    IOSQE_FIXED_FILE | IOSQE_IO_DRAIN | IOSQE_IO_LINK | IOSQE_IO_HARDLINK;
+    IOSQE_FIXED_FILE | IOSQE_IO_DRAIN | IOSQE_IO_LINK | IOSQE_IO_HARDLINK | IOSQE_BUFFER_SELECT;
+
+const IORING_CQE_F_BUFFER: u32 = 1 << 0;
+const IORING_CQE_BUFFER_SHIFT: u32 = 16;
 
 const IORING_TIMEOUT_ABS: u32 = 1 << 0;
 const IORING_ERR_ETIME: i32 = -62;
@@ -263,9 +280,12 @@ const IORING_REGISTER_FILES_UPDATE: u32 = 6;
 const IORING_REGISTER_EVENTFD_ASYNC: u32 = 7;
 const IORING_REGISTER_PROBE: u32 = 8;
 const IORING_REGISTER_ENABLE_RINGS: u32 = 12;
+const IORING_REGISTER_IOWQ_MAX_WORKERS: u32 = 19;
 
 const IORING_MAX_REGISTERED_FILES: usize = 256;
 const IORING_MAX_REGISTERED_BUFFERS: usize = 64;
+const IORING_MAX_PROVIDED_BUFFERS: usize = 1024;
+const IORING_MAX_PROVIDED_GROUPS: usize = 64;
 
 const IO_URING_OP_SUPPORTED: u16 = 1;
 
@@ -293,12 +313,25 @@ const fn io_uring_op_supported(op: u8) -> bool {
             | IORING_OP_FALLOCATE
             | IORING_OP_OPENAT
             | IORING_OP_CLOSE
+            | IORING_OP_FILES_UPDATE
             | IORING_OP_STATX
             | IORING_OP_READ
             | IORING_OP_WRITE
+            | IORING_OP_FADVISE
+            | IORING_OP_MADVISE
             | IORING_OP_SEND
             | IORING_OP_RECV
+            | IORING_OP_OPENAT2
+            | IORING_OP_SPLICE
+            | IORING_OP_PROVIDE_BUFFERS
+            | IORING_OP_REMOVE_BUFFERS
+            | IORING_OP_TEE
             | IORING_OP_SHUTDOWN
+            | IORING_OP_RENAMEAT
+            | IORING_OP_UNLINKAT
+            | IORING_OP_MKDIRAT
+            | IORING_OP_SYMLINKAT
+            | IORING_OP_LINKAT
             | IORING_OP_SOCKET
     )
 }
@@ -407,6 +440,156 @@ const RING_OFF_CQ_OVERFLOW: usize = 0x28;
 const RING_OFF_CQ_FLAGS: usize = 0x2c;
 const RING_OFF_CQES: usize = 0x40;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IoUringProvidedBuf {
+    addr: u64,
+    len: u32,
+    bid: u16,
+}
+
+struct IoUringProvidedBufTable {
+    groups: mm::AdmittedMap<u16, mm::AdmittedDeque<IoUringProvidedBuf>>,
+    total_count: usize,
+}
+
+impl IoUringProvidedBufTable {
+    const fn new() -> Self {
+        Self {
+            groups: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
+            total_count: 0,
+        }
+    }
+
+    fn provide(
+        &mut self,
+        bgid: u16,
+        base_addr: u64,
+        buf_len: u32,
+        nr: usize,
+        start_bid: u16,
+    ) -> Result<(), SyscallError> {
+        if nr == 0 || nr > IORING_MAX_PROVIDED_BUFFERS {
+            return Err(SyscallError::EINVAL);
+        }
+        if self.total_count.saturating_add(nr) > IORING_MAX_PROVIDED_BUFFERS {
+            return Err(SyscallError::ENOMEM);
+        }
+        // Validate the entire address range up front so `provide` is all-or-nothing.
+        let total_span = (nr as u64)
+            .checked_mul(u64::from(buf_len))
+            .ok_or(SyscallError::EFAULT)?;
+        let _ = base_addr
+            .checked_add(total_span)
+            .ok_or(SyscallError::EFAULT)?;
+
+        let inserted_new = self.groups.get(&bgid).is_none();
+        if inserted_new {
+            if self.groups.len() >= IORING_MAX_PROVIDED_GROUPS {
+                return Err(SyscallError::ENOMEM);
+            }
+            self.groups
+                .try_insert(bgid, mm::AdmittedDeque::new(mm::HeapClass::CoreProcess))
+                .map_err(|_| SyscallError::ENOMEM)?;
+        }
+        let reserve_res = self
+            .groups
+            .get_mut(&bgid)
+            .ok_or(SyscallError::ENOMEM)
+            .and_then(|deque| deque.try_reserve(nr).map_err(|_| SyscallError::ENOMEM));
+        if let Err(err) = reserve_res {
+            if inserted_new {
+                let _ = self.groups.remove(&bgid);
+            }
+            return Err(err);
+        }
+        let deque = self.groups.get_mut(&bgid).ok_or(SyscallError::ENOMEM)?;
+        for i in 0..nr {
+            let addr = base_addr + (i as u64) * u64::from(buf_len);
+            deque
+                .push_back_reserved(IoUringProvidedBuf {
+                    addr,
+                    len: buf_len,
+                    bid: start_bid.wrapping_add(i as u16),
+                })
+                .map_err(|_| SyscallError::ENOMEM)?;
+        }
+        self.total_count += nr;
+        Ok(())
+    }
+
+    fn pop(&mut self, bgid: u16) -> Result<IoUringProvidedBuf, SyscallError> {
+        let (buf, remove_empty) = {
+            let deque = self.groups.get_mut(&bgid).ok_or(SyscallError::ENOBUFS)?;
+            let buf = deque
+                .pop_front_retaining_capacity()
+                .ok_or(SyscallError::ENOBUFS)?;
+            (buf, deque.is_empty())
+        };
+        self.total_count = self.total_count.saturating_sub(1);
+        if remove_empty {
+            let _ = self.groups.remove(&bgid);
+        }
+        Ok(buf)
+    }
+
+    fn restore_front(&mut self, bgid: u16, buf: IoUringProvidedBuf) {
+        if self.total_count >= IORING_MAX_PROVIDED_BUFFERS {
+            return;
+        }
+        if self.groups.get(&bgid).is_none() {
+            if self.groups.len() >= IORING_MAX_PROVIDED_GROUPS {
+                return;
+            }
+            if self
+                .groups
+                .try_insert(bgid, mm::AdmittedDeque::new(mm::HeapClass::CoreProcess))
+                .is_err()
+            {
+                return;
+            }
+        }
+        if let Some(deque) = self.groups.get_mut(&bgid) {
+            match deque.push_front_reserved(buf) {
+                Ok(()) => self.total_count += 1,
+                Err(b) => {
+                    if deque.try_push_front(b).is_ok() {
+                        self.total_count += 1;
+                    } else if deque.is_empty() {
+                        let _ = self.groups.remove(&bgid);
+                    }
+                }
+            }
+        }
+    }
+
+    fn remove(&mut self, bgid: u16, max_nr: usize) -> Result<usize, SyscallError> {
+        if max_nr == 0 {
+            return Err(SyscallError::EINVAL);
+        }
+        let mut removed = 0usize;
+        let remove_empty = {
+            let deque = self.groups.get_mut(&bgid).ok_or(SyscallError::ENOENT)?;
+            while removed < max_nr {
+                if deque.pop_front_retaining_capacity().is_some() {
+                    removed += 1;
+                } else {
+                    break;
+                }
+            }
+            deque.is_empty()
+        };
+        self.total_count = self.total_count.saturating_sub(removed);
+        if remove_empty {
+            let _ = self.groups.remove(&bgid);
+        }
+        if removed == 0 {
+            Err(SyscallError::ENOENT)
+        } else {
+            Ok(removed)
+        }
+    }
+}
+
 pub struct IoUringState {
     pub id: u64,
     pub sq_entries: u32,
@@ -423,6 +606,8 @@ pub struct IoUringState {
     pub registered_buffers: spin::Mutex<mm::AdmittedVec<(usize, usize)>>,
     pub registered_eventfd: spin::Mutex<Option<Arc<crate::event_fd::EventFdInstance>>>,
     pub eventfd_async: AtomicBool,
+    provided_buffers: spin::Mutex<IoUringProvidedBufTable>,
+    iowq_max_workers: spin::Mutex<[u32; 2]>,
 }
 
 impl IoUringState {
@@ -693,6 +878,8 @@ pub(super) fn sys_io_uring_setup(entries: u32, params_ptr: *mut u8) -> SyscallRe
         registered_buffers: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
         registered_eventfd: spin::Mutex::new(None),
         eventfd_async: AtomicBool::new(false),
+        provided_buffers: spin::Mutex::new(IoUringProvidedBufTable::new()),
+        iowq_max_workers: spin::Mutex::new([16, 16]),
     })
     .map_err(|_| SyscallError::ENOMEM)?;
 
@@ -923,13 +1110,147 @@ fn execute_io_uring_timeout(state: &IoUringState, sqe: &IoUringSqe) -> i32 {
     IORING_ERR_ETIME
 }
 
-fn execute_io_uring_sqe(state: &IoUringState, sqe: &IoUringSqe) -> i32 {
+fn update_registered_files_from_user(
+    state: &IoUringState,
+    pid: crate::process::ProcessId,
+    offset: usize,
+    count: usize,
+    fds_ptr: usize,
+) -> SyscallResult {
+    if count == 0 || count > IORING_MAX_REGISTERED_FILES {
+        return Err(SyscallError::EINVAL);
+    }
+    if fds_ptr == 0 {
+        return Err(SyscallError::EFAULT);
+    }
+    let mut raw_fds = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+    raw_fds
+        .try_reserve(count)
+        .map_err(|_| SyscallError::ENOMEM)?;
+    for i in 0..count {
+        let mut raw = [0u8; 4];
+        let ptr = fds_ptr.checked_add(i * 4).ok_or(SyscallError::EFAULT)? as *const u8;
+        copy_from_user(&mut raw, ptr)?;
+        raw_fds
+            .try_push(i32::from_ne_bytes(raw))
+            .map_err(|_| SyscallError::ENOMEM)?;
+    }
+    let mut updates: mm::AdmittedVec<Option<FileDescriptor>> =
+        mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+    updates
+        .try_reserve(count)
+        .map_err(|_| SyscallError::ENOMEM)?;
+    crate::process::with_process_ref(pid, |process| -> Result<(), SyscallError> {
+        let proc = process.lock();
+        for &target_fd in raw_fds.as_slice() {
+            if target_fd == -1 {
+                updates.try_push(None).map_err(|_| SyscallError::ENOMEM)?;
+                continue;
+            }
+            let fd_obj = proc.get_fd(target_fd).ok_or(SyscallError::EBADF)?;
+            if fd_obj.as_any().is::<IoUringFile>()
+                || fd_obj.as_any().is::<super::abi::UnixSocketFile>()
+                || fd_obj.as_any().is::<super::abi::EpollFile>()
+            {
+                return Err(SyscallError::EINVAL);
+            }
+            let cloned = fd_obj.try_clone_box().map_err(|_| SyscallError::ENOMEM)?;
+            updates
+                .try_push(Some(cloned))
+                .map_err(|_| SyscallError::ENOMEM)?;
+        }
+        Ok(())
+    })
+    .ok_or(SyscallError::ESRCH)??;
+    let mut displaced: mm::AdmittedVec<Option<FileDescriptor>> =
+        mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+    displaced
+        .try_reserve(count)
+        .map_err(|_| SyscallError::ENOMEM)?;
+    {
+        let mut files = state.registered_files.lock();
+        if files.is_empty() {
+            return Err(SyscallError::ENXIO);
+        }
+        let end = offset.checked_add(count).ok_or(SyscallError::EINVAL)?;
+        if end > files.len() {
+            return Err(SyscallError::EINVAL);
+        }
+        let dst = files.as_mut_slice();
+        let src = updates.as_mut_slice();
+        for i in 0..count {
+            let prev = core::mem::replace(&mut dst[offset + i], src[i].take());
+            let _ = displaced.try_push(prev);
+        }
+    }
+    drop(displaced);
+    Ok(count)
+}
+
+fn execute_io_uring_sqe(state: &IoUringState, sqe: &IoUringSqe) -> (i32, u32) {
     if (sqe.flags & !IOSQE_SUPPORTED_FLAGS) != 0 {
-        return SyscallError::EOPNOTSUPP as i32;
+        return (SyscallError::EOPNOTSUPP as i32, 0);
     }
     let fixed = (sqe.flags & IOSQE_FIXED_FILE) != 0;
+    let buf_select = (sqe.flags & IOSQE_BUFFER_SELECT) != 0;
+    if buf_select && !matches!(sqe.opcode, IORING_OP_READ | IORING_OP_RECV) {
+        return (SyscallError::EINVAL as i32, 0);
+    }
     if sqe.opcode == IORING_OP_TIMEOUT {
-        return execute_io_uring_timeout(state, sqe);
+        return (execute_io_uring_timeout(state, sqe), 0);
+    }
+    if buf_select {
+        let picked = match state.provided_buffers.lock().pop(sqe.buf_index) {
+            Ok(b) => b,
+            Err(e) => return (e as i32, 0),
+        };
+        let eff_len = if sqe.len == 0 {
+            picked.len as usize
+        } else {
+            (sqe.len.min(picked.len)) as usize
+        };
+        let io_res: SyscallResult = match sqe.opcode {
+            IORING_OP_READ => {
+                if fixed {
+                    clone_registered_file(state, sqe.fd).and_then(|desc| {
+                        fixed_file_read(&desc, picked.addr as *mut u8, eff_len, sqe.off)
+                    })
+                } else if sqe.off == u64::MAX {
+                    sys_read(sqe.fd, picked.addr as *mut u8, eff_len, None)
+                } else {
+                    sys_pread64(sqe.fd, picked.addr as *mut u8, eff_len, sqe.off as i64)
+                }
+            }
+            IORING_OP_RECV => {
+                if fixed {
+                    Err(SyscallError::EINVAL)
+                } else {
+                    sys_recvfrom(
+                        sqe.fd,
+                        picked.addr as *mut u8,
+                        eff_len,
+                        sqe.op_flags as i32,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        None,
+                    )
+                }
+            }
+            _ => Err(SyscallError::EINVAL),
+        };
+        return match io_res {
+            Ok(v) => (
+                v as i32,
+                IORING_CQE_F_BUFFER | (u32::from(picked.bid) << IORING_CQE_BUFFER_SHIFT),
+            ),
+            Err(e) => {
+                state
+                    .provided_buffers
+                    .lock()
+                    .restore_front(sqe.buf_index, picked);
+                (e as i32, 0)
+            }
+        };
     }
     let res: SyscallResult = match sqe.opcode {
         IORING_OP_NOP => Ok(0),
@@ -1250,12 +1571,189 @@ fn execute_io_uring_sqe(state: &IoUringState, sqe: &IoUringSqe) -> i32 {
                 )
             }
         }
+        IORING_OP_FILES_UPDATE => {
+            if fixed || sqe.off > u64::from(u32::MAX) {
+                Err(SyscallError::EINVAL)
+            } else if let Some(pid) = current_pid() {
+                update_registered_files_from_user(
+                    state,
+                    pid,
+                    sqe.off as usize,
+                    sqe.len as usize,
+                    sqe.addr as usize,
+                )
+            } else {
+                Err(SyscallError::ESRCH)
+            }
+        }
+        IORING_OP_FADVISE => {
+            if fixed {
+                clone_registered_file(state, sqe.fd).and_then(|_desc| {
+                    if (sqe.off as i64) < 0 {
+                        Err(SyscallError::EINVAL)
+                    } else if matches!(sqe.op_flags as i32, 0..=5) {
+                        Ok(0)
+                    } else {
+                        Err(SyscallError::EINVAL)
+                    }
+                })
+            } else {
+                sys_fadvise64(
+                    sqe.fd,
+                    sqe.off as i64,
+                    i64::from(sqe.len),
+                    sqe.op_flags as i32,
+                )
+            }
+        }
+        IORING_OP_MADVISE => {
+            if fixed {
+                Err(SyscallError::EINVAL)
+            } else {
+                sys_madvise(sqe.addr as usize, sqe.len as usize, sqe.op_flags as i32)
+            }
+        }
+        IORING_OP_OPENAT2 => {
+            if fixed {
+                Err(SyscallError::EINVAL)
+            } else {
+                sys_openat2(
+                    sqe.fd,
+                    sqe.addr as *const u8,
+                    sqe.off as *const OpenHow,
+                    sqe.len as usize,
+                )
+            }
+        }
+        IORING_OP_SPLICE => {
+            const SPLICE_F_FD_IN_FIXED: u32 = 1u32 << 31;
+            if fixed || (sqe.op_flags & SPLICE_F_FD_IN_FIXED) != 0 {
+                Err(SyscallError::EINVAL)
+            } else {
+                let off_in_i64 = sqe.addr as i64;
+                let off_out_i64 = sqe.off as i64;
+                if off_in_i64 < -1 || off_out_i64 < -1 {
+                    Err(SyscallError::EINVAL)
+                } else {
+                    let off_in = (off_in_i64 >= 0).then_some(off_in_i64 as u64);
+                    let off_out = (off_out_i64 >= 0).then_some(off_out_i64 as u64);
+                    sys_splice_with_offsets(
+                        sqe.splice_fd_in,
+                        off_in,
+                        sqe.fd,
+                        off_out,
+                        sqe.len as usize,
+                        sqe.op_flags,
+                    )
+                    .map(|(n, _, _)| n)
+                }
+            }
+        }
+        IORING_OP_TEE => {
+            const SPLICE_F_FD_IN_FIXED: u32 = 1u32 << 31;
+            if fixed || (sqe.op_flags & SPLICE_F_FD_IN_FIXED) != 0 || sqe.addr != 0 || sqe.off != 0
+            {
+                Err(SyscallError::EINVAL)
+            } else {
+                sys_tee(sqe.splice_fd_in, sqe.fd, sqe.len as usize, sqe.op_flags)
+            }
+        }
+        IORING_OP_PROVIDE_BUFFERS => {
+            if fixed || sqe.fd <= 0 || sqe.off > u64::from(u16::MAX) || sqe.op_flags != 0 {
+                Err(SyscallError::EINVAL)
+            } else {
+                let nr = sqe.fd as usize;
+                let total_bytes = nr.checked_mul(sqe.len as usize).ok_or(SyscallError::EFAULT);
+                total_bytes.and_then(|tb| {
+                    if tb > MAX_RW_SIZE {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    if tb > 0 {
+                        if sqe.addr == 0 {
+                            return Err(SyscallError::EFAULT);
+                        }
+                        validate_user_ptr_mut(sqe.addr as *mut u8, tb)?;
+                    }
+                    state.provided_buffers.lock().provide(
+                        sqe.buf_index,
+                        sqe.addr,
+                        sqe.len,
+                        nr,
+                        sqe.off as u16,
+                    )?;
+                    Ok(0)
+                })
+            }
+        }
+        IORING_OP_REMOVE_BUFFERS => {
+            if fixed
+                || sqe.fd <= 0
+                || sqe.addr != 0
+                || sqe.len != 0
+                || sqe.off != 0
+                || sqe.op_flags != 0
+            {
+                Err(SyscallError::EINVAL)
+            } else {
+                state
+                    .provided_buffers
+                    .lock()
+                    .remove(sqe.buf_index, sqe.fd as usize)
+            }
+        }
+        IORING_OP_RENAMEAT => {
+            if fixed {
+                Err(SyscallError::EINVAL)
+            } else {
+                sys_renameat2(
+                    sqe.fd,
+                    sqe.addr as *const u8,
+                    sqe.len as i32,
+                    sqe.off as *const u8,
+                    sqe.op_flags,
+                )
+            }
+        }
+        IORING_OP_UNLINKAT => {
+            if fixed {
+                Err(SyscallError::EINVAL)
+            } else {
+                sys_unlinkat(sqe.fd, sqe.addr as *const u8, sqe.op_flags as i32)
+            }
+        }
+        IORING_OP_MKDIRAT => {
+            if fixed {
+                Err(SyscallError::EINVAL)
+            } else {
+                sys_mkdirat(sqe.fd, sqe.addr as *const u8, sqe.len)
+            }
+        }
+        IORING_OP_SYMLINKAT => {
+            if fixed {
+                Err(SyscallError::EINVAL)
+            } else {
+                sys_symlinkat(sqe.addr as *const u8, sqe.fd, sqe.off as *const u8)
+            }
+        }
+        IORING_OP_LINKAT => {
+            if fixed {
+                Err(SyscallError::EINVAL)
+            } else {
+                sys_linkat(
+                    sqe.fd,
+                    sqe.addr as *const u8,
+                    sqe.len as i32,
+                    sqe.off as *const u8,
+                    sqe.op_flags as i32,
+                )
+            }
+        }
         _ => Err(SyscallError::EOPNOTSUPP),
     };
     match res {
-        Ok(v) => v as i32,
+        Ok(v) => (v as i32, 0),
         // SyscallError discriminants are already negative Linux errnos (e.g. EBADF = -9).
-        Err(e) => e as i32,
+        Err(e) => (e as i32, 0),
     }
 }
 
@@ -1597,14 +2095,14 @@ pub(super) fn sys_io_uring_enter(
         for sqe in batch.as_slice() {
             let is_link = (sqe.flags & IOSQE_IO_LINK) != 0;
             let is_hardlink = (sqe.flags & IOSQE_IO_HARDLINK) != 0;
-            let res = if in_link_chain && link_broken {
-                IORING_ERR_ECANCELED
+            let (res, cqe_flags) = if in_link_chain && link_broken {
+                (IORING_ERR_ECANCELED, 0u32)
             } else {
-                let r = execute_io_uring_sqe(&state, sqe);
+                let (r, cf) = execute_io_uring_sqe(&state, sqe);
                 if r < 0 && is_link && !is_hardlink {
                     link_broken = true;
                 }
-                r
+                (r, cf)
             };
             if is_link || is_hardlink {
                 in_link_chain = true;
@@ -1638,7 +2136,7 @@ pub(super) fn sys_io_uring_enter(
                     let mut cqe_raw = [0u8; 16];
                     cqe_raw[0..8].copy_from_slice(&sqe.user_data.to_ne_bytes());
                     cqe_raw[8..12].copy_from_slice(&res.to_ne_bytes());
-                    cqe_raw[12..16].copy_from_slice(&0u32.to_ne_bytes());
+                    cqe_raw[12..16].copy_from_slice(&cqe_flags.to_ne_bytes());
                     let _ = state
                         .ring_pages
                         .write_bytes(RING_OFF_CQES + cqe_slot * 16, &cqe_raw);
@@ -1914,10 +2412,6 @@ pub(super) fn sys_io_uring_register(
             Ok(0)
         }
         IORING_REGISTER_FILES_UPDATE => {
-            let count = nr_args as usize;
-            if count == 0 || count > IORING_MAX_REGISTERED_FILES {
-                return Err(SyscallError::EINVAL);
-            }
             if arg.is_null() {
                 return Err(SyscallError::EFAULT);
             }
@@ -1929,68 +2423,7 @@ pub(super) fn sys_io_uring_register(
             if resv != 0 || fds_ptr == 0 {
                 return Err(SyscallError::EINVAL);
             }
-            let mut raw_fds = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
-            raw_fds
-                .try_reserve(count)
-                .map_err(|_| SyscallError::ENOMEM)?;
-            for i in 0..count {
-                let mut raw = [0u8; 4];
-                let ptr = fds_ptr.checked_add(i * 4).ok_or(SyscallError::EFAULT)? as *const u8;
-                copy_from_user(&mut raw, ptr)?;
-                raw_fds
-                    .try_push(i32::from_ne_bytes(raw))
-                    .map_err(|_| SyscallError::ENOMEM)?;
-            }
-            let mut updates: mm::AdmittedVec<Option<FileDescriptor>> =
-                mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
-            updates
-                .try_reserve(count)
-                .map_err(|_| SyscallError::ENOMEM)?;
-            crate::process::with_process_ref(pid, |process| -> Result<(), SyscallError> {
-                let proc = process.lock();
-                for &target_fd in raw_fds.as_slice() {
-                    if target_fd == -1 {
-                        updates.try_push(None).map_err(|_| SyscallError::ENOMEM)?;
-                        continue;
-                    }
-                    let fd_obj = proc.get_fd(target_fd).ok_or(SyscallError::EBADF)?;
-                    if fd_obj.as_any().is::<IoUringFile>()
-                        || fd_obj.as_any().is::<super::abi::UnixSocketFile>()
-                        || fd_obj.as_any().is::<super::abi::EpollFile>()
-                    {
-                        return Err(SyscallError::EINVAL);
-                    }
-                    let cloned = fd_obj.try_clone_box().map_err(|_| SyscallError::ENOMEM)?;
-                    updates
-                        .try_push(Some(cloned))
-                        .map_err(|_| SyscallError::ENOMEM)?;
-                }
-                Ok(())
-            })
-            .ok_or(SyscallError::ESRCH)??;
-            let mut displaced: mm::AdmittedVec<Option<FileDescriptor>> =
-                mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
-            displaced
-                .try_reserve(count)
-                .map_err(|_| SyscallError::ENOMEM)?;
-            {
-                let mut files = state.registered_files.lock();
-                if files.is_empty() {
-                    return Err(SyscallError::ENXIO);
-                }
-                let end = offset.checked_add(count).ok_or(SyscallError::EINVAL)?;
-                if end > files.len() {
-                    return Err(SyscallError::EINVAL);
-                }
-                let dst = files.as_mut_slice();
-                let src = updates.as_mut_slice();
-                for i in 0..count {
-                    let prev = core::mem::replace(&mut dst[offset + i], src[i].take());
-                    let _ = displaced.try_push(prev);
-                }
-            }
-            drop(displaced);
-            Ok(count)
+            update_registered_files_from_user(&state, pid, offset, nr_args as usize, fds_ptr)
         }
         IORING_REGISTER_BUFFERS => {
             let count = nr_args as usize;
@@ -2084,6 +2517,33 @@ pub(super) fn sys_io_uring_register(
                 return Err(SyscallError::ENXIO);
             }
             state.eventfd_async.store(false, Ordering::Release);
+            Ok(0)
+        }
+        IORING_REGISTER_IOWQ_MAX_WORKERS => {
+            if nr_args != 2 {
+                return Err(SyscallError::EINVAL);
+            }
+            if arg.is_null() {
+                return Err(SyscallError::EFAULT);
+            }
+            validate_user_ptr_mut(arg, 8)?;
+            let mut raw = [0u8; 8];
+            copy_from_user(&mut raw, arg as *const u8)?;
+            let req = [
+                u32::from_ne_bytes(raw[0..4].try_into().unwrap()),
+                u32::from_ne_bytes(raw[4..8].try_into().unwrap()),
+            ];
+            let mut cur = state.iowq_max_workers.lock();
+            for i in 0..2 {
+                if req[i] != 0 {
+                    cur[i] = req[i].min(1024);
+                }
+            }
+            let out = *cur;
+            drop(cur);
+            raw[0..4].copy_from_slice(&out[0].to_ne_bytes());
+            raw[4..8].copy_from_slice(&out[1].to_ne_bytes());
+            copy_to_user(arg, &raw)?;
             Ok(0)
         }
         _ => Err(SyscallError::EINVAL),
@@ -6497,14 +6957,70 @@ mod uring_wave4_tests {
             IORING_OP_LINK_TIMEOUT,
             IORING_OP_CONNECT,
             IORING_OP_FALLOCATE,
+            IORING_OP_OPENAT,
+            IORING_OP_CLOSE,
+            IORING_OP_FILES_UPDATE,
+            IORING_OP_STATX,
+            IORING_OP_READ,
+            IORING_OP_WRITE,
+            IORING_OP_FADVISE,
+            IORING_OP_MADVISE,
             IORING_OP_SEND,
             IORING_OP_RECV,
+            IORING_OP_OPENAT2,
+            IORING_OP_SPLICE,
+            IORING_OP_PROVIDE_BUFFERS,
+            IORING_OP_REMOVE_BUFFERS,
+            IORING_OP_TEE,
             IORING_OP_SHUTDOWN,
+            IORING_OP_RENAMEAT,
+            IORING_OP_UNLINKAT,
+            IORING_OP_MKDIRAT,
+            IORING_OP_SYMLINKAT,
+            IORING_OP_LINKAT,
             IORING_OP_SOCKET,
         ] {
             assert!(io_uring_op_supported(op), "opcode {} must be supported", op);
             assert!((op as usize) < IORING_OP_LAST_KNOWN);
         }
+        assert!((IOSQE_SUPPORTED_FLAGS & IOSQE_BUFFER_SELECT) != 0);
+    }
+
+    #[test]
+    fn io_uring_provided_buffers_lifecycle_and_limits() {
+        let mut tbl = IoUringProvidedBufTable::new();
+        assert_eq!(tbl.pop(7), Err(SyscallError::ENOBUFS));
+        assert_eq!(tbl.remove(7, 1), Err(SyscallError::ENOENT));
+
+        tbl.provide(7, 0x1000_0000, 256, 3, 10)
+            .expect("provide 3 buffers");
+        assert_eq!(tbl.total_count, 3);
+
+        let b0 = tbl.pop(7).expect("pop first");
+        assert_eq!(
+            b0,
+            IoUringProvidedBuf {
+                addr: 0x1000_0000,
+                len: 256,
+                bid: 10
+            }
+        );
+        // Restore on transient error preserves FIFO order and count.
+        tbl.restore_front(7, b0);
+        assert_eq!(tbl.total_count, 3);
+        let b0_again = tbl.pop(7).expect("pop restored");
+        assert_eq!(b0_again.bid, 10);
+
+        let removed = tbl.remove(7, 10).expect("remove remaining");
+        assert_eq!(removed, 2);
+        assert_eq!(tbl.total_count, 0);
+        assert_eq!(tbl.pop(7), Err(SyscallError::ENOBUFS));
+
+        // Enforces global cap.
+        assert_eq!(
+            tbl.provide(1, 0x2000_0000, 64, IORING_MAX_PROVIDED_BUFFERS + 1, 0),
+            Err(SyscallError::EINVAL)
+        );
     }
 
     #[test]

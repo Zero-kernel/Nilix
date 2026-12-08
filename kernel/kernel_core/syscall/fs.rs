@@ -5430,6 +5430,28 @@ pub(super) fn sys_splice(
     len: usize,
     flags: u32,
 ) -> SyscallResult {
+    let user_off_in = read_user_opt_offset(off_in_ptr)?;
+    let user_off_out = read_user_opt_offset(off_out_ptr)?;
+    let (total, new_in, new_out) =
+        sys_splice_with_offsets(fd_in, user_off_in, fd_out, user_off_out, len, flags)?;
+    if let Some(off) = new_in {
+        write_user_offset(off_in_ptr, off)?;
+    }
+    if let Some(off) = new_out {
+        write_user_offset(off_out_ptr, off)?;
+    }
+    Ok(total)
+}
+
+/// Core `splice(2)` / `IORING_OP_SPLICE` implementation taking optional inline offsets.
+pub(super) fn sys_splice_with_offsets(
+    fd_in: i32,
+    mut user_off_in: Option<u64>,
+    fd_out: i32,
+    mut user_off_out: Option<u64>,
+    len: usize,
+    flags: u32,
+) -> Result<(usize, Option<u64>, Option<u64>), SyscallError> {
     let force_nonblock = validate_splice_flags(flags)?;
     let (in_desc, out_desc) = clone_fd_pair(fd_in, fd_out)?;
 
@@ -5441,10 +5463,10 @@ pub(super) fn sys_splice(
     if in_pipe.is_some() && in_pipe == out_pipe {
         return Err(SyscallError::EINVAL);
     }
-    if in_pipe.is_some() && !off_in_ptr.is_null() {
+    if in_pipe.is_some() && user_off_in.is_some() {
         return Err(SyscallError::ESPIPE);
     }
-    if out_pipe.is_some() && !off_out_ptr.is_null() {
+    if out_pipe.is_some() && user_off_out.is_some() {
         return Err(SyscallError::ESPIPE);
     }
 
@@ -5467,9 +5489,6 @@ pub(super) fn sys_splice(
         }
     }
 
-    let mut user_off_in = read_user_opt_offset(off_in_ptr)?;
-    let mut user_off_out = read_user_opt_offset(off_out_ptr)?;
-
     // Pin non-pipe endpoints ONCE so no loop iteration re-looks up raw FD ints.
     let in_target = if in_pipe.is_none() {
         Some(PinnedIoTarget::from_desc(&in_desc, false)?)
@@ -5484,7 +5503,7 @@ pub(super) fn sys_splice(
 
     let mut remaining = len.min(MAX_KERNEL_TRANSFER);
     if remaining == 0 {
-        return Ok(0);
+        return Ok((0, user_off_in, user_off_out));
     }
 
     // R2-P0-1 & R2-P0-2 FIX: destination writes inside a read transaction are
@@ -5722,13 +5741,7 @@ pub(super) fn sys_splice(
         }
     }
 
-    if let Some(off) = user_off_in {
-        write_user_offset(off_in_ptr, off)?;
-    }
-    if let Some(off) = user_off_out {
-        write_user_offset(off_out_ptr, off)?;
-    }
-    Ok(total)
+    Ok((total, user_off_in, user_off_out))
 }
 
 /// Linux `tee(2)` (syscall 276) — duplicate data between two pipes without consuming input.

@@ -106,6 +106,7 @@ pub mod posix_acl;
 pub mod posix_lock;
 pub mod procfs;
 pub mod ramfs;
+pub mod squashfs;
 pub mod sysfs;
 mod topology;
 pub mod tracefs;
@@ -131,6 +132,7 @@ pub use manager::{
 pub use overlayfs::{OverlayFs, OverlayInode, OverlayLayer};
 pub use procfs::ProcFs;
 pub use ramfs::{RamFs, RamFsInode};
+pub use squashfs::{SquashFs, SquashFsInode, SQUASHFS_MAGIC};
 pub use sysfs::SysFs;
 pub use traits::{
     FileHandle, FileSystem, Inode, PreparedFileHandle, SharedFileOffset, WeakSharedFileOffset,

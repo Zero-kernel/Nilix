@@ -3913,7 +3913,8 @@ nodev\tfuse\n\
 \text2\n\
 \text3\n\
 \text4\n\
-\tvfat\n";
+\tvfat\n\
+\tsquashfs\n";
         read_from_content(CONTENT, offset, buf)
     }
 
