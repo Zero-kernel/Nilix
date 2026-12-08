@@ -2319,6 +2319,27 @@ impl FileHandle {
         Ok(prepared.finalize(detached))
     }
 
+    /// Reopen a special-endpoint handle (PTY, tun/tap, `/dev/fuse`, evdev) via
+    /// `/dev/fd/<N>` with the requested access mode (`O_RDONLY`/`O_WRONLY`/`O_RDWR`)
+    /// enforced on the returned descriptor and a fresh unbound `cap_id`.
+    pub(crate) fn try_reopen_special_with_flags(
+        &self,
+        flags: OpenFlags,
+    ) -> Result<FileDescriptor, FsError> {
+        self.offset
+            .assert_finalized("unfinalized file handle reopened via /dev/fd");
+        let prepared = FileDescriptor::try_prepare(HeapClass::Vfs).map_err(|()| FsError::NoMem)?;
+        let reopened = Self {
+            inode: Arc::clone(&self.inode),
+            offset: self.offset.clone(),
+            cap_id: core::sync::atomic::AtomicU64::new(0),
+            flags,
+            seekable: self.seekable,
+            cached_bits: self.cached_bits,
+        };
+        Ok(prepared.finalize(reopened))
+    }
+
     /// U.S2 SLICE-3B: Set the capability ID for this handle.
     ///
     /// Called by the syscall layer after LSM authorization and before fd install.

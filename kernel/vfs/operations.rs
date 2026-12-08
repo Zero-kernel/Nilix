@@ -3440,11 +3440,15 @@ impl Vfs {
             return Err(FsError::SymlinkLoop);
         }
         // Always route `/dev/fd/<N>` opens through the full credential-aware open path
-        // so `DevFdEntryInode` receives an `OperationContext` and runs `finish_open`.
+        // so `DevFdEntryInode` / `DevFdSpecialTargetInode` receive an `OperationContext`.
         if resolved
             .inode
             .as_any()
             .is::<crate::devfs::DevFdEntryInode>()
+            || resolved
+                .inode
+                .as_any()
+                .is::<crate::devfs::DevFdSpecialTargetInode>()
         {
             return Ok(None);
         }
@@ -4727,6 +4731,10 @@ impl Vfs {
                                         .inode
                                         .as_any()
                                         .is::<crate::devfs::DevFdEntryInode>()
+                                    && !resolved_path
+                                        .inode
+                                        .as_any()
+                                        .is::<crate::devfs::DevFdSpecialTargetInode>()
                                 {
                                     insert_open_path_cache(
                                         seq,
@@ -4780,6 +4788,10 @@ impl Vfs {
                     };
                 let prepared = prepared.with_writer_guard(writer_guard);
                 let need_open_context = (flags.is_truncate() && flags.is_writable())
+                    || resolved
+                        .inode
+                        .as_any()
+                        .is::<crate::devfs::DevFdSpecialTargetInode>()
                     || (!flags.is_path()
                         && resolved
                             .inode
@@ -5249,6 +5261,10 @@ impl Vfs {
             .with_landlock_allow_truncate(landlock_allow_truncate)
             .with_parent_dir(open_parent_dir);
         let need_open_context = (flags.is_truncate() && flags.is_writable())
+            || resolved
+                .inode
+                .as_any()
+                .is::<crate::devfs::DevFdSpecialTargetInode>()
             || (!flags.is_path()
                 && resolved
                     .inode

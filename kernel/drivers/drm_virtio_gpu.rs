@@ -279,6 +279,9 @@ pub struct DrmKmsDevice {
     active_x: u32,
     active_y: u32,
     crtc_enabled: bool,
+    /// True if a final-close hardware scanout disable failed and must be retried
+    /// before the next client relies on a blanked backend.
+    pending_hw_disable: bool,
     /// Open client `owner_id` currently holding DRM master modesetting authority.
     master_owner_id: Option<u64>,
     buffers: Vec<DrmDumbSlot>,
@@ -311,6 +314,7 @@ impl DrmKmsDevice {
             active_x: 0,
             active_y: 0,
             crtc_enabled: true,
+            pending_hw_disable: false,
             master_owner_id: None,
             buffers: Vec::new(),
             framebuffers: Vec::new(),
@@ -711,10 +715,27 @@ impl DrmKmsDevice {
         });
         if active_cleared {
             if self.crtc_enabled {
-                let _ = self.disable_crtc();
+                if self.disable_crtc().is_err() {
+                    // Final close has already removed the owner's framebuffers. Detach
+                    // software CRTC state, blank any available GOP fallback so the previous
+                    // image does not remain visible, and flag the failed backend for retry.
+                    if crate::framebuffer::is_initialized() {
+                        crate::framebuffer::clear_black();
+                    }
+                    self.active_fb_handle = None;
+                    self.active_fb_id = 0;
+                    self.crtc_enabled = false;
+                    self.pending_hw_disable = true;
+                }
             } else {
                 self.active_fb_handle = None;
                 self.active_fb_id = 0;
+            }
+        } else if self.pending_hw_disable {
+            if let Some(hook) = *VIRTIO_GPU_DISABLE_SCANOUT_HOOK.lock() {
+                if hook() {
+                    self.pending_hw_disable = false;
+                }
             }
         }
         (ranges, count)
@@ -937,6 +958,7 @@ impl DrmKmsDevice {
         self.active_x = x;
         self.active_y = y;
         self.crtc_enabled = true;
+        self.pending_hw_disable = false;
         self.active_mode = DrmModeInfo {
             width: mode_w,
             height: mode_h,
@@ -998,7 +1020,36 @@ impl DrmKmsDevice {
         self.active_fb_handle = None;
         self.active_fb_id = 0;
         self.crtc_enabled = false;
+        self.pending_hw_disable = false;
         Ok(())
+    }
+
+    /// Retry a previously failed backend scanout disable when no scanout is active.
+    pub fn retry_pending_hw_disable(&mut self) -> bool {
+        if !self.pending_hw_disable {
+            return true;
+        }
+        if let Some(hook) = *VIRTIO_GPU_DISABLE_SCANOUT_HOOK.lock() {
+            if hook() {
+                self.pending_hw_disable = false;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Enumerate framebuffer IDs owned by `owner_id` into `out` (returns total owned count).
+    pub fn list_fbs_for_owner(&self, owner_id: u64, out: &mut [u32]) -> usize {
+        let mut total = 0usize;
+        for fb in &self.framebuffers {
+            if fb.owner_id == owner_id {
+                if total < out.len() {
+                    out[total] = fb.fb_id;
+                }
+                total += 1;
+            }
+        }
+        total
     }
 
     pub fn active_fb_id(&self) -> u32 {

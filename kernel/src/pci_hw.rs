@@ -1369,6 +1369,18 @@ struct XhciPortSlot {
     ep1_ring_phys: u64,
 }
 
+/// Deferred xHCI slot teardown awaiting a matching `Disable Slot` Command
+/// Completion Event before clearing `DCBAA[slot_id]` and reclaiming DMA frames.
+#[derive(Clone, Copy)]
+struct XhciPendingTeardown {
+    slot_id: u8,
+    disable_cmd_phys: u64,
+    dev_ctx_phys: u64,
+    ep0_ring_phys: u64,
+    ep1_ring_phys: u64,
+    in_ctx_phys: u64,
+}
+
 struct XhciRuntime {
     op_va: u64,
     rt_va: u64,
@@ -1390,6 +1402,12 @@ struct XhciRuntime {
     /// Bitmask of ports currently executing `enumerate_connected_port` so reset
     /// completion PSC events never re-queue enumeration of the same port.
     enumerating_ports: u32,
+    /// Bitmask of ports that saw a real connect/disconnect change while
+    /// `enumerating_ports` was set, re-queued as soon as enumeration finishes.
+    pending_port_changes: u32,
+    /// Slots whose `Disable Slot` timed out or is awaiting a matching completion
+    /// before `DCBAA[slot_id]` is cleared and their DMA pages are freed.
+    pending_teardowns: [Option<XhciPendingTeardown>; 32],
 }
 
 // SAFETY: Access is serialized by `XHCI_RUNTIME` spinlock.
@@ -1486,8 +1504,14 @@ impl XhciHidEndpoint {
 }
 
 impl XhciRuntime {
-    unsafe fn enqueue_cmd_and_ring(&mut self, param: u64, status: u32, trb_type: u8, flags: u32) {
-        let (idx, _) = self.cmd_ring.enqueue(param, status, trb_type, flags);
+    unsafe fn enqueue_cmd_and_ring(
+        &mut self,
+        param: u64,
+        status: u32,
+        trb_type: u8,
+        flags: u32,
+    ) -> u64 {
+        let (idx, cmd_trb_phys) = self.cmd_ring.enqueue(param, status, trb_type, flags);
         if let Some(trb) = self.cmd_ring.entries().get(idx) {
             ptr::write_volatile(self.cmd_ring_va.add(idx), *trb);
         }
@@ -1499,17 +1523,40 @@ impl XhciRuntime {
         fence(Ordering::SeqCst);
         // Doorbell 0 = Host Controller Command Doorbell
         ptr::write_volatile(self.db_va as *mut u32, 0u32);
+        cmd_trb_phys
     }
 
-    unsafe fn wait_cmd_completion(&mut self) -> Option<(u8, u8)> {
+    unsafe fn complete_pending_teardown(&mut self, cmd_trb_phys: u64, cc: u8) {
+        if cmd_trb_phys == 0 || cc != 1 {
+            return;
+        }
+        for entry in &mut self.pending_teardowns {
+            if let Some(td) = *entry {
+                if td.disable_cmd_phys == cmd_trb_phys {
+                    *entry = None;
+                    ptr::write_volatile(self.dcbaa_va.add(td.slot_id as usize), 0u64);
+                    fence(Ordering::SeqCst);
+                    free_dma_page(td.dev_ctx_phys);
+                    free_dma_page(td.ep0_ring_phys);
+                    free_dma_page(td.ep1_ring_phys);
+                    free_dma_page(td.in_ctx_phys);
+                    break;
+                }
+            }
+        }
+    }
+
+    unsafe fn wait_cmd_completion(&mut self, expected_trb_phys: u64) -> Option<(u8, u8)> {
         for _ in 0..80_000 {
             let (evs, count) = self.drain_event_ring();
             if count > 0 {
                 // Forward any Interrupt-IN Transfer Events for already-armed HID endpoints
-                // so multi-slot enumeration never drops active keyboard/mouse completions.
+                // and reclaim any late-completing deferred teardowns.
                 self.process_transfer_events(&evs[..count]);
                 for ev in &evs[..count] {
-                    if ev.trb_type() == drivers::usb_xhci::TRB_TYPE_CMD_COMPLETION_EVENT {
+                    if ev.trb_type() == drivers::usb_xhci::TRB_TYPE_CMD_COMPLETION_EVENT
+                        && (ev.param & !0xFu64) == expected_trb_phys
+                    {
                         return Some((ev.completion_code(), ev.slot_id()));
                     }
                 }
@@ -1567,28 +1614,44 @@ impl XhciRuntime {
         (out, count)
     }
 
-    /// Issue `Disable Slot` for `slot_id`, wait for completion, clear `DCBAA[slot_id]`,
-    /// and reclaim its DMA pages once the host controller has stopped accessing them.
+    /// Issue `Disable Slot` for `slot_id`, require its matching Command Completion
+    /// Event before clearing `DCBAA[slot_id]` and reclaiming DMA pages (including any
+    /// still-owned Input Context). If the disable times out or fails, retain the
+    /// teardown record until a matching completion arrives (or controller reset).
     unsafe fn disable_slot_and_free(
         &mut self,
         slot_id: u8,
         dev_ctx_phys: u64,
         ep0_ring_phys: u64,
         ep1_ring_phys: u64,
+        in_ctx_phys: u64,
     ) {
-        self.enqueue_cmd_and_ring(
+        let cmd_trb_phys = self.enqueue_cmd_and_ring(
             0,
             0,
             drivers::usb_xhci::TRB_TYPE_DISABLE_SLOT_CMD,
             (slot_id as u32) << 24,
         );
-        let disabled = matches!(self.wait_cmd_completion(), Some((1, _)));
+        let disabled = matches!(self.wait_cmd_completion(cmd_trb_phys), Some((1, _)));
         if disabled {
             ptr::write_volatile(self.dcbaa_va.add(slot_id as usize), 0u64);
             fence(Ordering::SeqCst);
             free_dma_page(dev_ctx_phys);
             free_dma_page(ep0_ring_phys);
             free_dma_page(ep1_ring_phys);
+            free_dma_page(in_ctx_phys);
+        } else if dev_ctx_phys != 0 || ep0_ring_phys != 0 || ep1_ring_phys != 0 || in_ctx_phys != 0
+        {
+            if let Some(slot) = self.pending_teardowns.iter_mut().find(|s| s.is_none()) {
+                *slot = Some(XhciPendingTeardown {
+                    slot_id,
+                    disable_cmd_phys: cmd_trb_phys,
+                    dev_ctx_phys,
+                    ep0_ring_phys,
+                    ep1_ring_phys,
+                    in_ctx_phys,
+                });
+            }
         }
     }
 
@@ -1604,21 +1667,21 @@ impl XhciRuntime {
         ctx_size: usize,
     ) -> bool {
         let Some((dev_ctx_phys, _dev_ctx_va)) = alloc_zeroed_dma_page() else {
-            self.disable_slot_and_free(slot_id, 0, 0, 0);
+            self.disable_slot_and_free(slot_id, 0, 0, 0, 0);
             return false;
         };
         let Some((in_ctx_phys, in_ctx_va)) = alloc_zeroed_dma_page() else {
-            self.disable_slot_and_free(slot_id, dev_ctx_phys, 0, 0);
+            self.disable_slot_and_free(slot_id, dev_ctx_phys, 0, 0, 0);
             return false;
         };
         let Some((ep0_ring_phys, ep0_ring_va_u8)) = alloc_zeroed_dma_page() else {
             free_dma_page(in_ctx_phys);
-            self.disable_slot_and_free(slot_id, dev_ctx_phys, 0, 0);
+            self.disable_slot_and_free(slot_id, dev_ctx_phys, 0, 0, 0);
             return false;
         };
         let Some((ep1_ring_phys, ep1_ring_va_u8)) = alloc_zeroed_dma_page() else {
             free_dma_page(in_ctx_phys);
-            self.disable_slot_and_free(slot_id, dev_ctx_phys, ep0_ring_phys, 0);
+            self.disable_slot_and_free(slot_id, dev_ctx_phys, ep0_ring_phys, 0, 0);
             return false;
         };
         let (Some(mut ep0_ring), Some(ep1_ring)) = (
@@ -1626,7 +1689,7 @@ impl XhciRuntime {
             drivers::usb_xhci::XhciRing::new(64, ep1_ring_phys),
         ) else {
             free_dma_page(in_ctx_phys);
-            self.disable_slot_and_free(slot_id, dev_ctx_phys, ep0_ring_phys, ep1_ring_phys);
+            self.disable_slot_and_free(slot_id, dev_ctx_phys, ep0_ring_phys, ep1_ring_phys, 0);
             return false;
         };
 
@@ -1664,16 +1727,23 @@ impl XhciRuntime {
         ptr::write_volatile(ep0_ctx.add(4), 8u32);
 
         fence(Ordering::SeqCst);
-        self.enqueue_cmd_and_ring(
+        let addr_cmd_phys = self.enqueue_cmd_and_ring(
             in_ctx_phys,
             0,
             drivers::usb_xhci::TRB_TYPE_ADDRESS_DEV_CMD,
             (slot_id as u32) << 24,
         );
-        let addr_ok = matches!(self.wait_cmd_completion(), Some((1, _)));
+        let addr_ok = matches!(self.wait_cmd_completion(addr_cmd_phys), Some((1, _)));
         if !addr_ok {
-            self.disable_slot_and_free(slot_id, dev_ctx_phys, ep0_ring_phys, ep1_ring_phys);
-            free_dma_page(in_ctx_phys);
+            // Keep `in_ctx_phys` owned through Disable Slot completion so the controller
+            // can never read a recycled page after an Address Device timeout.
+            self.disable_slot_and_free(
+                slot_id,
+                dev_ctx_phys,
+                ep0_ring_phys,
+                ep1_ring_phys,
+                in_ctx_phys,
+            );
             return false;
         }
 
@@ -1825,13 +1895,13 @@ impl XhciRuntime {
             ptr::write_volatile(ep_ctx.add(4), mps | (mps << 16));
 
             fence(Ordering::SeqCst);
-            self.enqueue_cmd_and_ring(
+            let cfg_cmd_phys = self.enqueue_cmd_and_ring(
                 in_ctx_phys,
                 0,
                 drivers::usb_xhci::TRB_TYPE_CONFIGURE_EP_CMD,
                 (slot_id as u32) << 24,
             );
-            if !matches!(self.wait_cmd_completion(), Some((1, _))) {
+            if !matches!(self.wait_cmd_completion(cfg_cmd_phys), Some((1, _))) {
                 break 'setup;
             }
 
@@ -1863,10 +1933,20 @@ impl XhciRuntime {
             setup_ok = true;
         }
 
-        // Input Context is only read by Address/Configure Endpoint commands; reclaim it now.
-        free_dma_page(in_ctx_phys);
-        if !setup_ok {
-            self.disable_slot_and_free(slot_id, dev_ctx_phys, ep0_ring_phys, ep1_ring_phys);
+        if setup_ok {
+            // Configure Endpoint completed with a matching Command Completion Event, so
+            // hardware is done reading the Input Context.
+            free_dma_page(in_ctx_phys);
+        } else {
+            // Keep `in_ctx_phys` owned across Disable Slot completion in case Configure
+            // Endpoint timed out and the controller is still reading it.
+            self.disable_slot_and_free(
+                slot_id,
+                dev_ctx_phys,
+                ep0_ring_phys,
+                ep1_ring_phys,
+                in_ctx_phys,
+            );
         }
         setup_ok
     }
@@ -1876,47 +1956,52 @@ impl XhciRuntime {
     unsafe fn enumerate_connected_port(&mut self, port_1based: u8) -> (bool, bool) {
         let port_bit = 1u32 << (port_1based.saturating_sub(1) as u32);
         self.enumerating_ports |= port_bit;
+        self.pending_port_changes &= !port_bit;
         let port = (port_1based - 1) as u64;
         let portsc_ptr = (self.op_va + 0x400 + port * 0x10) as *mut u32;
+        let mut result = (false, false);
         let portsc = ptr::read_volatile(portsc_ptr);
-        if (portsc & 0x01) == 0 {
-            self.enumerating_ports &= !port_bit;
-            return (false, false);
-        }
-        // Reset connected port (PR = bit 4) while preserving PP (bit 9).
-        ptr::write_volatile(portsc_ptr, (portsc & 0x0000_0200) | (1 << 4));
-        for _ in 0..50_000 {
-            if (ptr::read_volatile(portsc_ptr) & (1 << 4)) == 0 {
-                break;
+        if (portsc & 0x01) != 0 {
+            // Reset connected port (PR = bit 4) while preserving PP (bit 9).
+            ptr::write_volatile(portsc_ptr, (portsc & 0x0000_0200) | (1 << 4));
+            for _ in 0..50_000 {
+                if (ptr::read_volatile(portsc_ptr) & (1 << 4)) == 0 {
+                    break;
+                }
+                core::hint::spin_loop();
             }
-            core::hint::spin_loop();
-        }
-        let post_portsc = ptr::read_volatile(portsc_ptr);
-        // Clear W1C port-reset/connect change bits while preserving PP (bit 9).
-        if (post_portsc & 0x00FE_0000) != 0 {
-            ptr::write_volatile(
-                portsc_ptr,
-                (post_portsc & 0x0000_0200) | (post_portsc & 0x00FE_0000),
-            );
-        }
-        if (post_portsc & 0x01) == 0 {
-            self.enumerating_ports &= !port_bit;
-            return (false, false);
-        }
-        let speed = (post_portsc >> 10) & 0xF;
-        self.enqueue_cmd_and_ring(0, 0, drivers::usb_xhci::TRB_TYPE_ENABLE_SLOT_CMD, 0);
-        let result = if let Some((cc, slot_id)) = self.wait_cmd_completion() {
-            if cc == 1 && slot_id > 0 && slot_id <= self.enabled_slots {
-                let configured =
-                    self.setup_hid_slot(self.dcbaa_va, slot_id, port_1based, speed, self.ctx_size);
-                (configured, configured)
-            } else {
-                (false, false)
+            let post_portsc = ptr::read_volatile(portsc_ptr);
+            // Clear W1C port-reset/connect change bits while preserving PP (bit 9).
+            if (post_portsc & 0x00FE_0000) != 0 {
+                ptr::write_volatile(
+                    portsc_ptr,
+                    (post_portsc & 0x0000_0200) | (post_portsc & 0x00FE_0000),
+                );
             }
-        } else {
-            (false, false)
-        };
+            if (post_portsc & 0x01) != 0 {
+                let speed = (post_portsc >> 10) & 0xF;
+                let enable_cmd_phys =
+                    self.enqueue_cmd_and_ring(0, 0, drivers::usb_xhci::TRB_TYPE_ENABLE_SLOT_CMD, 0);
+                if let Some((cc, slot_id)) = self.wait_cmd_completion(enable_cmd_phys) {
+                    if cc == 1 && slot_id > 0 && slot_id <= self.enabled_slots {
+                        let configured = self.setup_hid_slot(
+                            self.dcbaa_va,
+                            slot_id,
+                            port_1based,
+                            speed,
+                            self.ctx_size,
+                        );
+                        result = (configured, configured);
+                    }
+                }
+            }
+        }
         self.enumerating_ports &= !port_bit;
+        if (self.pending_port_changes & port_bit) != 0 {
+            self.pending_port_changes &= !port_bit;
+            XHCI_PORT_CHANGE_MASK.fetch_or(port_bit, Ordering::Release);
+            kernel_core::request_soft_progress_from_irq();
+        }
         result
     }
 
@@ -1947,6 +2032,10 @@ impl XhciRuntime {
     unsafe fn process_transfer_events(&mut self, evs: &[drivers::usb_xhci::XhciTrb]) {
         for ev in evs {
             let trb_type = ev.trb_type();
+            if trb_type == drivers::usb_xhci::TRB_TYPE_CMD_COMPLETION_EVENT {
+                self.complete_pending_teardown(ev.param & !0xFu64, ev.completion_code());
+                continue;
+            }
             if trb_type == drivers::usb_xhci::TRB_TYPE_PORT_STATUS_CHANGE {
                 let port_1based = ((ev.param >> 24) & 0xFF) as u8;
                 let max_p = self.max_ports.min(32);
@@ -1965,17 +2054,23 @@ impl XhciRuntime {
                         // Immediately stop polling and release held keys/buttons; also
                         // schedule deferred Disable Slot + DMA reclamation in process context.
                         self.retire_disconnected_port(port_1based);
-                        if self.port_slots[(port_1based - 1) as usize].is_some() {
+                        if (self.enumerating_ports & port_bit) != 0 {
+                            self.pending_port_changes |= port_bit;
+                        } else if self.port_slots[(port_1based - 1) as usize].is_some() {
                             XHCI_PORT_CHANGE_MASK.fetch_or(port_bit, Ordering::Release);
                             kernel_core::request_soft_progress_from_irq();
                         }
-                    } else if (portsc & (1 << 17)) != 0 && (self.enumerating_ports & port_bit) == 0
-                    {
-                        // Schedule process-context hotplug enumeration strictly on an actual
-                        // Connect Status Change (CSC) outside active port enumeration so
-                        // port-reset completion events never loop enumeration.
-                        XHCI_PORT_CHANGE_MASK.fetch_or(port_bit, Ordering::Release);
-                        kernel_core::request_soft_progress_from_irq();
+                    } else if (portsc & (1 << 17)) != 0 {
+                        // Real Connect Status Change (CSC): if this port is mid-enumeration
+                        // (e.g. a replacement device plugged in while old EP0 is pending),
+                        // preserve the event and process it right after enumeration exits;
+                        // reset-completion events with CSC clear are still ignored.
+                        if (self.enumerating_ports & port_bit) != 0 {
+                            self.pending_port_changes |= port_bit;
+                        } else {
+                            XHCI_PORT_CHANGE_MASK.fetch_or(port_bit, Ordering::Release);
+                            kernel_core::request_soft_progress_from_irq();
+                        }
                     }
                 }
                 continue;
@@ -2187,6 +2282,8 @@ pub fn init_xhci_hw(iommu_required: bool) -> Option<XhciRuntimeSummary> {
             hid_endpoints: Vec::new(),
             port_slots: [None; 32],
             enumerating_ports: 0,
+            pending_port_changes: 0,
+            pending_teardowns: [None; 32],
         };
 
         // 5. Scan root-hub PORTSC registers (op_va + 0x400 + port * 0x10)
@@ -2259,6 +2356,7 @@ pub fn poll_xhci_hotplug_deferred() {
                     old_slot.dev_ctx_phys,
                     old_slot.ep0_ring_phys,
                     old_slot.ep1_ring_phys,
+                    0,
                 );
             }
         }
@@ -3071,6 +3169,7 @@ pub fn signal_virtio_vsock_rx_irq_tick() {
 /// soft-progress slot): services xHCI USB hotplug re-enumeration AND VirtIO-vsock
 /// event/RX queues + connect timeouts.
 pub fn poll_pci_hw_deferred() {
+    kernel_core::evdev::drain_pending_mouse_disconnects();
     poll_xhci_hotplug_deferred();
     poll_virtio_vsock_rx_deferred();
 }

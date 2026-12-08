@@ -593,15 +593,26 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
     let src_port = { hdr.src_port };
     let sock_type = { hdr.sock_type };
 
+    // Discard packets addressed to a superseded guest CID (e.g. buffered across a
+    // transport reset/migration) before looking up listeners or existing flows.
+    if dst_cid != virtio_vsock::local_cid() {
+        return;
+    }
+
     // Handle incoming host-initiated stream connections (`VIRTIO_VSOCK_OP_REQUEST`).
     if op == VIRTIO_VSOCK_OP_REQUEST {
         if sock_type != VIRTIO_VSOCK_TYPE_STREAM {
             send_host_rst(dst_cid, src_cid as u64, dst_port, src_port);
             return;
         }
-        // Only match host-reachable listeners (explicitly excluding `VMADDR_CID_LOCAL`).
+        // Only match host-reachable listeners (explicitly excluding `VMADDR_CID_LOCAL`),
+        // rechecking `local_cid()` under `VSOCK_LISTENERS` so a concurrent CID migration
+        // cannot let a stale request match a wildcard listener.
         let listener = {
             let listeners = VSOCK_LISTENERS.lock();
+            if dst_cid != virtio_vsock::local_cid() {
+                return;
+            }
             listeners
                 .iter()
                 .find(|(_, scope_cid, p, _)| {
@@ -746,11 +757,15 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
     let mut cleared_connecting = false;
     let mut reject_late_response = false;
     let mut reset_on_rx_error = false;
+    let mut ack_clean_shutdown = false;
     let mut detach_host_conn = false;
     let mut should_notify = true;
     let mut credit_reply: Option<VirtioVsockHdr> = None;
     {
         let mut st = ep.state.lock();
+        if st.local_cid as u64 != dst_cid || dst_cid != virtio_vsock::local_cid() {
+            return;
+        }
         let flags = { hdr.flags };
         let was_connecting = st
             .conn
@@ -779,8 +794,18 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
                 if st.connect_deadline_ns.take().is_some() {
                     cleared_connecting = true;
                 }
-                if let Some(conn) = st.conn.as_mut() {
+                let rx_empty = if let Some(conn) = st.conn.as_mut() {
                     conn.state = VsockConnState::Closed;
+                    conn.rx_available() == 0
+                } else {
+                    true
+                };
+                // Per VirtIO-vsock stream disconnect protocol: acknowledge a fully
+                // shut-down peer with RST and detach the host tuple as soon as no
+                // queued RX bytes remain to be drained by the local application.
+                if st.remote_transport && rx_empty {
+                    st.remote_transport = false;
+                    ack_clean_shutdown = true;
                 }
             }
         } else if op == VIRTIO_VSOCK_OP_RESPONSE {
@@ -899,6 +924,14 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
         VSOCK_HOST_CONNS
             .lock()
             .retain(|(_, _, _, w)| w.upgrade().is_some_and(|e| !Arc::ptr_eq(&e, &ep)));
+    }
+    if ack_clean_shutdown {
+        VSOCK_HOST_CONNS
+            .lock()
+            .retain(|(_, _, _, w)| w.upgrade().is_some_and(|e| !Arc::ptr_eq(&e, &ep)));
+        send_host_rst(dst_cid, src_cid as u64, dst_port, src_port);
+        ep.notify_waiters();
+        return;
     }
     if reset_on_rx_error {
         VSOCK_HOST_CONNS
@@ -1390,6 +1423,19 @@ pub(super) fn sys_vsock_bind(
     let ns_id = resolved.endpoint.net_ns_id;
     let is_ephemeral = svm.port == VMADDR_PORT_ANY;
     let mut bound_ports = VSOCK_BOUND_PORTS.lock();
+    // Revalidate the bind CID and derive wildcard's effective CID under
+    // `VSOCK_BOUND_PORTS` (the same lock held by `notify_host_transport_reset`)
+    // so a concurrent guest CID migration can never commit an obsolete bind key.
+    let live_local_cid = virtio_vsock::local_cid() as u32;
+    if svm.cid != VMADDR_CID_ANY && svm.cid != VMADDR_CID_LOCAL as u32 && svm.cid != live_local_cid
+    {
+        return Err(SyscallError::EADDRNOTAVAIL);
+    }
+    let bind_cid = if svm.cid == VMADDR_CID_ANY {
+        live_local_cid
+    } else {
+        svm.cid
+    };
     bound_ports.retain(|(_, _, _, w)| w.strong_count() > 0);
     let chosen_port = if is_ephemeral {
         let mut picked = None;
@@ -2286,26 +2332,48 @@ fn vsock_recv_inner_with_commit(
             }
             let credit_info = {
                 let mut st = endpoint.state.lock();
-                let conn = st.conn.as_mut().ok_or(SyscallError::ENOTCONN)?;
-                let consumed = conn.consume_rx(n);
-                let credit_hdr = VirtioVsockHdr {
-                    src_cid: conn.local_cid,
-                    dst_cid: conn.peer_cid,
-                    src_port: conn.local_port,
-                    dst_port: conn.peer_port,
-                    len: 0,
-                    sock_type: VIRTIO_VSOCK_TYPE_STREAM,
-                    op: drivers::virtio_vsock::VIRTIO_VSOCK_OP_CREDIT_UPDATE,
-                    flags: 0,
-                    buf_alloc: conn.rx_buf_alloc,
-                    fwd_cnt: conn.rx_fwd_cnt,
+                let (consumed, rx_empty, credit_hdr, conn_tuple) = {
+                    let conn = st.conn.as_mut().ok_or(SyscallError::ENOTCONN)?;
+                    let consumed = conn.consume_rx(n);
+                    let rx_empty = conn.rx_available() == 0;
+                    let credit_hdr = VirtioVsockHdr {
+                        src_cid: conn.local_cid,
+                        dst_cid: conn.peer_cid,
+                        src_port: conn.local_port,
+                        dst_port: conn.peer_port,
+                        len: 0,
+                        sock_type: VIRTIO_VSOCK_TYPE_STREAM,
+                        op: drivers::virtio_vsock::VIRTIO_VSOCK_OP_CREDIT_UPDATE,
+                        flags: 0,
+                        buf_alloc: conn.rx_buf_alloc,
+                        fwd_cnt: conn.rx_fwd_cnt,
+                    };
+                    let conn_tuple = (
+                        conn.local_cid,
+                        conn.peer_cid,
+                        conn.local_port,
+                        conn.peer_port,
+                    );
+                    (consumed, rx_empty, credit_hdr, conn_tuple)
                 };
+                let clean_shutdown_rst =
+                    if st.remote_transport && st.peer_shut_rd && st.peer_shut_wr && rx_empty {
+                        st.remote_transport = false;
+                        Some(conn_tuple)
+                    } else {
+                        None
+                    };
                 let peer = st.peer.as_ref().and_then(|w| w.upgrade());
                 let is_remote = st.remote_transport;
-                (consumed, peer, is_remote, credit_hdr)
+                (consumed, peer, is_remote, credit_hdr, clean_shutdown_rst)
             };
-            let (consumed, peer, is_remote, credit_hdr) = credit_info;
-            if consumed > 0 {
+            let (consumed, peer, is_remote, credit_hdr, clean_shutdown_rst) = credit_info;
+            if let Some((lcid, pcid, lport, pport)) = clean_shutdown_rst {
+                VSOCK_HOST_CONNS
+                    .lock()
+                    .retain(|(_, _, _, w)| w.upgrade().is_some_and(|e| !Arc::ptr_eq(&e, endpoint)));
+                send_host_rst(lcid, pcid, lport, pport);
+            } else if consumed > 0 {
                 if is_remote {
                     if let Some(transport) = virtio_vsock::host_transport() {
                         let _ = transport.send_packet(&credit_hdr, &[]);

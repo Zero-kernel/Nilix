@@ -599,11 +599,17 @@ impl MouseRing {
 
 static MOUSE_RING: Mutex<MouseRing> = Mutex::new(MouseRing::new());
 
-/// Push a complete mouse packet (from USB HID or injected input) into the pointer ring.
+/// Push a complete mouse packet (from USB HID or aggregated pointer state) into the
+/// `/dev/input/mice` pointer ring (IRQ-safe non-blocking).
 pub fn push_mouse_packet(pkt: MousePacket) {
     if let Some(mut ring) = MOUSE_RING.try_lock() {
         ring.push(pkt);
     }
+}
+
+/// Push a complete mouse packet into `/dev/input/mice` from process context (blocking lock).
+pub fn push_mouse_packet_blocking(pkt: MousePacket) {
+    MOUSE_RING.lock().push(pkt);
 }
 
 /// Feed one raw PS/2 auxiliary byte from IRQ12; returns `Some(MousePacket)` when a 3-byte
@@ -645,7 +651,6 @@ pub fn push_ps2_mouse_byte(byte: u8) -> Option<MousePacket> {
                 dy,
                 wheel: 0,
             };
-            ring.push(pkt);
             Some(pkt)
         }
     }

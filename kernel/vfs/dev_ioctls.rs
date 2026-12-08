@@ -401,10 +401,12 @@ pub fn dispatch_drm_ioctl(
             if !writable {
                 return Err(SyscallError::EACCES);
             }
-            let is_cur_master =
-                drivers::drm_virtio_gpu::with_drm_device(|drm| drm.is_master(owner_id));
-            if !is_cur_master {
-                require_dev_admin()?;
+            // Linux drm_dropmaster_ioctl(): require CAP_SYS_ADMIN or an open client fd
+            // whose opener TGID matches the caller and that held master, preventing a
+            // child inheriting the writable master fd from revoking the compositor's master.
+            let permitted = caller_is_dev_admin() || (was_master && caller_tgid == opener_tgid);
+            if !permitted {
+                return Err(SyscallError::EPERM);
             }
             return drivers::drm_virtio_gpu::with_drm_device(|drm| drm.drop_master(owner_id))
                 .map_err(|_| SyscallError::EINVAL)
@@ -459,12 +461,29 @@ pub fn dispatch_drm_ioctl(
             // struct drm_mode_card_res (64 bytes)
             let mut raw = [0u8; 64];
             copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
+            let fb_ptr = get_u64(&raw, 0);
             let crtc_ptr = get_u64(&raw, 8);
             let conn_ptr = get_u64(&raw, 16);
             let enc_ptr = get_u64(&raw, 24);
+            let cap_fbs = get_u32(&raw, 32) as usize;
             let count_crtcs = get_u32(&raw, 36);
             let count_conns = get_u32(&raw, 40);
             let count_encs = get_u32(&raw, 44);
+            let mut fb_ids = [0u32; drivers::drm_virtio_gpu::DrmKmsDevice::MAX_FRAMEBUFFERS];
+            let total_fbs = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+                let _ = drm.retry_pending_hw_disable();
+                drm.list_fbs_for_owner(owner_id, &mut fb_ids)
+            });
+            if fb_ptr != 0 && cap_fbs > 0 && total_fbs > 0 {
+                let to_copy = total_fbs.min(cap_fbs).min(fb_ids.len());
+                for (i, &fb_id) in fb_ids[..to_copy].iter().enumerate() {
+                    let dst = fb_ptr
+                        .checked_add((i as u64).saturating_mul(4))
+                        .ok_or(SyscallError::EFAULT)?;
+                    copy_to_user_safe(dst as *mut u8, &fb_id.to_le_bytes())
+                        .map_err(|_| SyscallError::EFAULT)?;
+                }
+            }
             if crtc_ptr != 0 && count_crtcs >= 1 {
                 let id = drivers::drm_virtio_gpu::DrmKmsDevice::CRTC_ID.to_le_bytes();
                 copy_to_user_safe(crtc_ptr as *mut u8, &id).map_err(|_| SyscallError::EFAULT)?;
@@ -477,7 +496,7 @@ pub fn dispatch_drm_ioctl(
                 let id = drivers::drm_virtio_gpu::DrmKmsDevice::ENCODER_ID.to_le_bytes();
                 copy_to_user_safe(enc_ptr as *mut u8, &id).map_err(|_| SyscallError::EFAULT)?;
             }
-            put_u32(&mut raw, 32, 0); // count_fbs
+            put_u32(&mut raw, 32, total_fbs as u32); // count_fbs
             put_u32(&mut raw, 36, 1); // count_crtcs
             put_u32(&mut raw, 40, 1); // count_connectors
             put_u32(&mut raw, 44, 1); // count_encoders

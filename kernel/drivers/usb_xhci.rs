@@ -567,15 +567,11 @@ pub fn disconnect_hid_keyboard_slot(slot_id: u8) {
 }
 
 /// Decode a USB HID Boot Mouse report for a specific `(slot_id, dci)` endpoint
-/// and forward into the unified pointer ring and any registered `evdev` forwarder.
+/// and forward into the registered `evdev` aggregator (which publishes the unified
+/// aggregate button mask to both `/dev/input/event1` and `/dev/input/mice`), or
+/// fall back to the legacy pointer ring when no aggregator is registered.
 pub fn dispatch_hid_mouse_report_for(endpoint_key: u16, report: &[u8]) -> Option<HidMouseReport> {
     let parsed = decode_hid_boot_mouse(report)?;
-    crate::keyboard::push_mouse_packet(crate::keyboard::MousePacket {
-        buttons: parsed.buttons & 0x07,
-        dx: i16::from(parsed.dx),
-        dy: i16::from(parsed.dy),
-        wheel: parsed.wheel,
-    });
     if let Some(fwd) = *XHCI_HID_MOUSE_FWD.lock() {
         fwd(
             endpoint_key,
@@ -584,6 +580,13 @@ pub fn dispatch_hid_mouse_report_for(endpoint_key: u16, report: &[u8]) -> Option
             parsed.wheel,
             parsed.buttons & 0x07,
         );
+    } else {
+        crate::keyboard::push_mouse_packet(crate::keyboard::MousePacket {
+            buttons: parsed.buttons & 0x07,
+            dx: i16::from(parsed.dx),
+            dy: i16::from(parsed.dy),
+            wheel: parsed.wheel,
+        });
     }
     Some(parsed)
 }

@@ -894,6 +894,115 @@ const MAX_MOUSE_SOURCES: usize = 32;
 /// `(slot_id << 8) | dci` for USB HID mice) guarded by `MOUSE_EVDEV_LOCK`.
 static MOUSE_SOURCE_BUTTONS: Mutex<[Option<(u16, u8)>; MAX_MOUSE_SOURCES]> =
     Mutex::new([None; MAX_MOUSE_SOURCES]);
+/// Lock-free 256-bit pending disconnect mask for xHCI `slot_id`s whose unplug
+/// encountered a contended `MOUSE_EVDEV_LOCK` and must be retried in process context.
+static PENDING_MOUSE_DISCONNECT_SLOTS: [AtomicU64; 4] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+fn enqueue_pending_mouse_disconnect(slot_id: u8) {
+    let word = (slot_id as usize) >> 6;
+    let bit = 1u64 << (slot_id & 63);
+    PENDING_MOUSE_DISCONNECT_SLOTS[word].fetch_or(bit, Ordering::Release);
+    crate::scheduler_hook::request_soft_progress_from_irq();
+    crate::scheduler_hook::notify_deferred_work(crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES);
+}
+
+fn has_pending_mouse_disconnects() -> bool {
+    PENDING_MOUSE_DISCONNECT_SLOTS
+        .iter()
+        .any(|w| w.load(Ordering::Acquire) != 0)
+}
+
+fn push_legacy_mice_packet(pkt: drivers::keyboard::MousePacket, blocking: bool) {
+    if blocking {
+        drivers::keyboard::push_mouse_packet_blocking(pkt);
+    } else {
+        drivers::keyboard::push_mouse_packet(pkt);
+    }
+}
+
+fn remove_mouse_slot_and_publish_locked(
+    slot_id: u8,
+    table: &mut [Option<(u16, u8)>; MAX_MOUSE_SOURCES],
+    blocking_legacy: bool,
+) -> bool {
+    let mut removed = false;
+    for slot in table.iter_mut() {
+        if let Some((key, _)) = *slot {
+            if key != 0 && ((key >> 8) as u8) == slot_id {
+                *slot = None;
+                removed = true;
+            }
+        }
+    }
+    if !removed {
+        return false;
+    }
+    let agg_buttons = aggregate_mouse_buttons(table);
+    let prev = MOUSE_PREV_BUTTONS.swap(agg_buttons as u32, Ordering::AcqRel) as u8;
+    if prev != agg_buttons {
+        let now_ns = crate::time::realtime_ns();
+        let tv_sec = (now_ns / 1_000_000_000) as i64;
+        let tv_usec = ((now_ns % 1_000_000_000) / 1_000) as i64;
+        if emit_mouse_button_diff_locked(tv_sec, tv_usec, prev, agg_buttons) {
+            publish_mouse_event_locked(InputEvent {
+                tv_sec,
+                tv_usec,
+                type_: EV_SYN,
+                code: SYN_REPORT,
+                value: 0,
+            });
+            wait_key::bump_wait_key_epoch_irq(WaitKey::Evdev(0));
+            EVDEV_WAKE_PENDING.store(true, Ordering::Release);
+            crate::scheduler_hook::notify_deferred_work(
+                crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES,
+            );
+        }
+        push_legacy_mice_packet(
+            drivers::keyboard::MousePacket {
+                buttons: agg_buttons,
+                dx: 0,
+                dy: 0,
+                wheel: 0,
+            },
+            blocking_legacy,
+        );
+    }
+    true
+}
+
+fn drain_pending_mouse_disconnects_locked(
+    table: &mut [Option<(u16, u8)>; MAX_MOUSE_SOURCES],
+    blocking_legacy: bool,
+) {
+    for (word_idx, word) in PENDING_MOUSE_DISCONNECT_SLOTS.iter().enumerate() {
+        let mut bits = word.swap(0, Ordering::AcqRel);
+        while bits != 0 {
+            let tz = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let slot_id = ((word_idx << 6) | tz) as u8;
+            if slot_id != 0 {
+                let _ = remove_mouse_slot_and_publish_locked(slot_id, table, blocking_legacy);
+            }
+        }
+    }
+}
+
+/// Process-context drain retrying any xHCI mouse disconnect whose IRQ-time cleanup
+/// hit a contended `MOUSE_EVDEV_LOCK`, ensuring removed sources release held buttons
+/// on both `/dev/input/event1` and `/dev/input/mice`.
+pub fn drain_pending_mouse_disconnects() {
+    if !has_pending_mouse_disconnects() {
+        return;
+    }
+    let _guard = MOUSE_EVDEV_LOCK.lock();
+    let mut table = MOUSE_SOURCE_BUTTONS.lock();
+    drain_pending_mouse_disconnects_locked(&mut table, true);
+}
 
 fn publish_mouse_event_locked(ev: InputEvent) {
     let ticket = MOUSE_EVDEV_HEAD.load(Ordering::Relaxed);
@@ -935,7 +1044,8 @@ fn emit_mouse_button_diff_locked(tv_sec: i64, tv_usec: i64, prev: u8, agg: u8) -
 /// IRQ-safe entry point called by PS/2 IRQ12 (`source_key = 0`) or a specific
 /// USB HID mouse endpoint (`source_key = (slot_id << 8) | dci`). Tracks held
 /// button masks per source so movement from an idle mouse never cancels a drag
-/// held on another pointer device.
+/// held on another pointer device, and publishes the unified aggregate button
+/// mask to both `/dev/input/event1` and `/dev/input/mice`.
 pub fn push_mouse_packet_for_source_irq(source_key: u16, buttons: u8, dx: i16, dy: i16, wheel: i8) {
     let Some(_guard) = MOUSE_EVDEV_LOCK.try_lock() else {
         return;
@@ -947,13 +1057,26 @@ pub fn push_mouse_packet_for_source_irq(source_key: u16, buttons: u8, dx: i16, d
         let Some(mut table) = MOUSE_SOURCE_BUTTONS.try_lock() else {
             return;
         };
+        if has_pending_mouse_disconnects() {
+            drain_pending_mouse_disconnects_locked(&mut table, false);
+        }
+        let clean_buttons = buttons & 0x07;
         if let Some(entry) = table.iter_mut().flatten().find(|(k, _)| *k == source_key) {
-            entry.1 = buttons;
+            entry.1 = clean_buttons;
         } else if let Some(slot) = table.iter_mut().find(|s| s.is_none()) {
-            *slot = Some((source_key, buttons));
+            *slot = Some((source_key, clean_buttons));
         }
         aggregate_mouse_buttons(&table)
     };
+    push_legacy_mice_packet(
+        drivers::keyboard::MousePacket {
+            buttons: agg_buttons,
+            dx,
+            dy,
+            wheel,
+        },
+        false,
+    );
     let prev = MOUSE_PREV_BUTTONS.swap(agg_buttons as u32, Ordering::AcqRel) as u8;
     let mut emitted = emit_mouse_button_diff_locked(tv_sec, tv_usec, prev, agg_buttons);
     if dx != 0 {
@@ -1009,47 +1132,25 @@ pub fn push_mouse_packet_irq(buttons: u8, dx: i16, dy: i16, wheel: i8) {
 
 /// Remove every tracked USB HID mouse source belonging to disconnected xHCI
 /// `slot_id` and emit button-up transitions for any buttons no longer held by
-/// another attached pointer device.
+/// another attached pointer device (on both `/dev/input/event1` and `/dev/input/mice`).
+/// If the event lock is currently contended, queues `slot_id` for process-context
+/// retry via `drain_pending_mouse_disconnects()`.
 pub fn disconnect_mouse_slot_irq(slot_id: u8) {
+    if slot_id == 0 {
+        return;
+    }
     let Some(_guard) = MOUSE_EVDEV_LOCK.try_lock() else {
+        enqueue_pending_mouse_disconnect(slot_id);
         return;
     };
-    let agg_buttons = {
-        let Some(mut table) = MOUSE_SOURCE_BUTTONS.try_lock() else {
-            return;
-        };
-        let mut removed = false;
-        for slot in table.iter_mut() {
-            if let Some((key, _)) = *slot {
-                if key != 0 && ((key >> 8) as u8) == slot_id {
-                    *slot = None;
-                    removed = true;
-                }
-            }
-        }
-        if !removed {
-            return;
-        }
-        aggregate_mouse_buttons(&table)
+    let Some(mut table) = MOUSE_SOURCE_BUTTONS.try_lock() else {
+        enqueue_pending_mouse_disconnect(slot_id);
+        return;
     };
-    let now_ns = crate::time::realtime_ns();
-    let tv_sec = (now_ns / 1_000_000_000) as i64;
-    let tv_usec = ((now_ns % 1_000_000_000) / 1_000) as i64;
-    let prev = MOUSE_PREV_BUTTONS.swap(agg_buttons as u32, Ordering::AcqRel) as u8;
-    if emit_mouse_button_diff_locked(tv_sec, tv_usec, prev, agg_buttons) {
-        publish_mouse_event_locked(InputEvent {
-            tv_sec,
-            tv_usec,
-            type_: EV_SYN,
-            code: SYN_REPORT,
-            value: 0,
-        });
-        wait_key::bump_wait_key_epoch_irq(WaitKey::Evdev(0));
-        EVDEV_WAKE_PENDING.store(true, Ordering::Release);
-        crate::scheduler_hook::notify_deferred_work(
-            crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES,
-        );
+    if has_pending_mouse_disconnects() {
+        drain_pending_mouse_disconnects_locked(&mut table, false);
     }
+    let _ = remove_mouse_slot_and_publish_locked(slot_id, &mut table, false);
 }
 
 /// Current write head of `/dev/input/event1` used to initialize each new open FD's read cursor.
@@ -1063,6 +1164,7 @@ pub fn read_mouse_evdev_with_cursor(
     cursor_ref: &mut u64,
     buf: &mut [u8],
 ) -> Result<usize, SyscallError> {
+    drain_pending_mouse_disconnects();
     if buf.len() < INPUT_EVENT_SIZE {
         return Err(SyscallError::EINVAL);
     }
@@ -1126,6 +1228,7 @@ pub fn write_mouse_evdev(data: &[u8]) -> Result<usize, SyscallError> {
 
 /// Non-blocking read of 3-byte standard PS/2 mouse packets from `/dev/input/mice`.
 pub fn read_input_mice(buf: &mut [u8]) -> Result<usize, SyscallError> {
+    drain_pending_mouse_disconnects();
     if buf.len() < 3 {
         return Err(SyscallError::EINVAL);
     }

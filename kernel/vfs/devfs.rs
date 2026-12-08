@@ -2751,11 +2751,91 @@ impl Inode for DevFdDirInode {
     }
 }
 
-/// `/dev/fd/<N>` entry opening a fresh handle on the current process's FD `N`.
+/// Resolved magic-link target of a `/dev/fd/<N>` entry during VFS path traversal.
+pub(crate) enum DevFdMagicTarget {
+    /// Normal mounted VFS `(mount, inode)` (regular file, directory, named FIFO, device, etc.).
+    VfsPath {
+        mount: Arc<crate::path::Mount>,
+        inode: Arc<dyn Inode>,
+        parent_dir: Option<Arc<dyn Inode>>,
+    },
+    /// Special/non-mounted FD target (anonymous pipe, PTY, tun/tap, `/dev/fuse`, evdev, etc.)
+    /// represented by a non-symlink devfs target inode.
+    Special(Arc<dyn Inode>),
+}
+
+/// `/dev/fd/<N>` magic-link entry referencing the current process's open FD `N`.
 pub(crate) struct DevFdEntryInode {
     fs_id: u64,
     ino: u64,
     fd_num: i32,
+}
+
+impl DevFdEntryInode {
+    /// Follow `/dev/fd/<N>` as a Linux magic link to either its pinned `(mount, inode)`
+    /// or a non-symlink special-target inode, without performing cross-filesystem I/O
+    /// while VFS topology locks are held.
+    pub(crate) fn resolve_magic_target(&self) -> Result<DevFdMagicTarget, FsError> {
+        let pid = kernel_core::current_pid().ok_or(FsError::NotFound)?;
+        let cloned = kernel_core::process::with_current_process_locked(pid, |proc| {
+            proc.get_fd(self.fd_num)
+                .and_then(|d| d.try_clone_box().ok())
+        })
+        .flatten()
+        .ok_or(FsError::NotFound)?;
+        if let Some(src_fh) = cloned.as_any().downcast_ref::<crate::traits::FileHandle>() {
+            if src_fh.inode.as_any().is::<DevFdEntryInode>() {
+                return Err(FsError::SymlinkLoop);
+            }
+            if src_fh.inode.as_any().is::<DevFdSpecialTargetInode>() {
+                return Ok(DevFdMagicTarget::Special(Arc::clone(&src_fh.inode)));
+            }
+            if !src_fh.has_special_endpoint() {
+                if let Some(mount) = src_fh.pinned_mount() {
+                    return Ok(DevFdMagicTarget::VfsPath {
+                        mount: Arc::clone(mount),
+                        inode: Arc::clone(&src_fh.inode),
+                        parent_dir: src_fh.pinned_parent().cloned(),
+                    });
+                }
+            }
+        }
+        let special = Arc::try_new(DevFdSpecialTargetInode {
+            fs_id: self.fs_id,
+            ino: self.ino | 0x0002_0000_0000u64,
+            fd_num: self.fd_num,
+        })
+        .map_err(|_| FsError::NoMem)?;
+        Ok(DevFdMagicTarget::Special(special))
+    }
+}
+
+struct StackLinkBuf {
+    buf: [u8; 96],
+    len: usize,
+}
+
+impl StackLinkBuf {
+    const fn new() -> Self {
+        Self {
+            buf: [0u8; 96],
+            len: 0,
+        }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl core::fmt::Write for StackLinkBuf {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let avail = self.buf.len().saturating_sub(self.len);
+        let take = s.len().min(avail);
+        self.buf[self.len..self.len + take].copy_from_slice(&s.as_bytes()[..take]);
+        self.len += take;
+        Ok(())
+    }
 }
 
 impl Inode for DevFdEntryInode {
@@ -2767,6 +2847,142 @@ impl Inode for DevFdEntryInode {
         self.fs_id
     }
 
+    fn is_dir(&self) -> bool {
+        false
+    }
+
+    fn is_symlink(&self) -> bool {
+        true
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        let pid = kernel_core::current_pid().ok_or(FsError::NotFound)?;
+        let (acc, write_sealed) = kernel_core::process::with_current_process_locked(pid, |proc| {
+            proc.get_fd(self.fd_num).map(|d| {
+                let acc = d.status_flags().unwrap_or(0) & 3;
+                let sealed = (d.fcntl_get_seals().unwrap_or(0) & 0x08) != 0;
+                (acc, sealed)
+            })
+        })
+        .flatten()
+        .ok_or(FsError::NotFound)?;
+        let (uid, gid) = match crate::context::active_operation_creds(pid) {
+            Some(creds) => creds,
+            None => kernel_core::process::current_host_fsuid_fsgid().unwrap_or((0, 0)),
+        };
+        // Keep `/dev/fd/<N>` link metadata strictly local to devfs (`S_IFLNK`, `st_size == 0`)
+        // so `lstat` and link classification never invoke cross-filesystem `stat()` (e.g. FUSE)
+        // under VFS topology locks.
+        let perm = match acc {
+            1 if !write_sealed => 0o300,
+            2 if !write_sealed => 0o700,
+            _ => 0o500,
+        };
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::new(crate::FileType::Symlink, perm),
+            nlink: 1,
+            uid,
+            gid,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        // Following opens traverse the magic link in `path.rs`; direct `open()` on
+        // `DevFdEntryInode` is only reached for `O_PATH | O_NOFOLLOW`.
+        if flags.is_path() && flags.is_nofollow() {
+            let inode: Arc<dyn Inode> = self;
+            return Ok(prepared.finalize(inode, flags, false));
+        }
+        Err(FsError::SymlinkLoop)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        use core::fmt::Write;
+        let pid = kernel_core::current_pid().ok_or(FsError::NotFound)?;
+        let cloned = kernel_core::process::with_current_process_locked(pid, |proc| {
+            proc.get_fd(self.fd_num)
+                .and_then(|d| d.try_clone_box().ok())
+        })
+        .flatten()
+        .ok_or(FsError::NotFound)?;
+        let mut target = StackLinkBuf::new();
+        if let Some(pipe_id) = cloned.pipe_id() {
+            let _ = write!(target, "pipe:[{}]", pipe_id);
+        } else if let Some(src_fh) = cloned.as_any().downcast_ref::<crate::traits::FileHandle>() {
+            if let Some(inner) = src_fh.inode.as_any().downcast_ref::<DevFdEntryInode>() {
+                let _ = write!(target, "/dev/fd/{}", inner.fd_num);
+            } else {
+                let _ = write!(
+                    target,
+                    "inode:[{}:{}]",
+                    src_fh.inode.fs_id(),
+                    src_fh.inode.ino()
+                );
+            }
+        } else {
+            let _ = write!(target, "anon_inode:[{}]", cloned.type_name());
+        }
+        let bytes = target.as_bytes();
+        let off = offset as usize;
+        if off >= bytes.len() {
+            return Ok(0);
+        }
+        let n = (bytes.len() - off).min(buf.len());
+        buf[..n].copy_from_slice(&bytes[off..off + n]);
+        Ok(n)
+    }
+
+    fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::Invalid)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// Non-symlink target inode returned after following `/dev/fd/<N>` for a special or
+/// non-mounted descriptor (anonymous pipe, PTY, tun/tap, `/dev/fuse`, evdev, etc.).
+pub(crate) struct DevFdSpecialTargetInode {
+    fs_id: u64,
+    ino: u64,
+    fd_num: i32,
+}
+
+impl Inode for DevFdSpecialTargetInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn is_dir(&self) -> bool {
+        false
+    }
+
+    fn is_symlink(&self) -> bool {
+        false
+    }
+
     fn stat(&self) -> Result<Stat, FsError> {
         let pid = kernel_core::current_pid().ok_or(FsError::NotFound)?;
         let cloned = kernel_core::process::with_current_process_locked(pid, |proc| {
@@ -2775,6 +2991,13 @@ impl Inode for DevFdEntryInode {
         })
         .flatten()
         .ok_or(FsError::NotFound)?;
+        if let Some(src_fh) = cloned.as_any().downcast_ref::<crate::traits::FileHandle>() {
+            if !src_fh.inode.as_any().is::<DevFdEntryInode>()
+                && !src_fh.inode.as_any().is::<DevFdSpecialTargetInode>()
+            {
+                return src_fh.inode.stat();
+            }
+        }
         let (uid, gid) = match crate::context::active_operation_creds(pid) {
             Some(creds) => creds,
             None => kernel_core::process::current_host_fsuid_fsgid().unwrap_or((0, 0)),
@@ -2786,26 +3009,14 @@ impl Inode for DevFdEntryInode {
         } else {
             0o400
         };
-        let (file_type, size) =
-            if let Some(src_fh) = cloned.as_any().downcast_ref::<crate::traits::FileHandle>() {
-                // Break potential cycles when an `O_PATH | O_NOFOLLOW` descriptor points
-                // at a `DevFdEntryInode` (which could re-enter `DevFdEntryInode::stat`).
-                if src_fh.inode.as_any().is::<DevFdEntryInode>() {
-                    (crate::FileType::Regular, 0)
-                } else {
-                    match src_fh.inode.stat() {
-                        Ok(st) => (st.mode.file_type, st.size),
-                        Err(_) => (crate::FileType::Regular, 0),
-                    }
-                }
-            } else if cloned.pipe_id().is_some() {
-                (crate::FileType::Fifo, 0)
-            } else {
-                (
-                    crate::FileType::Regular,
-                    cloned.stat().map(|s| s.size.max(0) as u64).unwrap_or(0),
-                )
-            };
+        let (file_type, size) = if cloned.pipe_id().is_some() {
+            (crate::FileType::Fifo, 0)
+        } else {
+            (
+                crate::FileType::Regular,
+                cloned.stat().map(|s| s.size.max(0) as u64).unwrap_or(0),
+            )
+        };
         Ok(Stat {
             dev: self.fs_id,
             ino: self.ino,
@@ -2828,13 +3039,6 @@ impl Inode for DevFdEntryInode {
         flags: OpenFlags,
         prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
-        // Only `O_PATH | O_NOFOLLOW` opens the `/dev/fd/<N>` alias inode itself without
-        // following the target descriptor; a following `O_PATH` open (e.g. `O_PATH | O_DIRECTORY`)
-        // pins the underlying target inode and mount so relative `openat` works on it.
-        if flags.is_path() && flags.is_nofollow() {
-            let inode: Arc<dyn Inode> = self;
-            return Ok(prepared.finalize(inode, flags, false));
-        }
         let pid = kernel_core::current_pid().ok_or(FsError::NotFound)?;
         let cloned = kernel_core::process::with_current_process_locked(pid, |proc| {
             proc.get_fd(self.fd_num)
@@ -2842,27 +3046,51 @@ impl Inode for DevFdEntryInode {
         })
         .flatten()
         .ok_or(FsError::NotFound)?;
-        if !flags.is_path() {
-            let acc = cloned.status_flags().unwrap_or(0) & 3;
-            let write_sealed = (cloned.fcntl_get_seals().unwrap_or(0) & 0x08) != 0;
-            if flags.is_writable() && (acc == 0 || write_sealed) {
-                return Err(FsError::PermDenied);
+
+        // Following `O_PATH` opens must return a path-only description without granting
+        // read/write capabilities on an underlying anonymous pipe or PTY endpoint.
+        if flags.is_path() {
+            if let Some(src_fh) = cloned.as_any().downcast_ref::<crate::traits::FileHandle>() {
+                if !src_fh.inode.as_any().is::<DevFdEntryInode>()
+                    && !src_fh.inode.as_any().is::<DevFdSpecialTargetInode>()
+                {
+                    let prepared = prepared.rebind_from_handle(src_fh, flags)?;
+                    return Ok(prepared.finalize(Arc::clone(&src_fh.inode), flags, false));
+                }
             }
-            if flags.is_readable() && acc == 1 {
-                return Err(FsError::PermDenied);
+            if flags.is_directory() {
+                return Err(FsError::NotDir);
             }
+            let inode: Arc<dyn Inode> = self;
+            return Ok(prepared.finalize(inode, flags, false));
+        }
+
+        let acc = cloned.status_flags().unwrap_or(0) & 3;
+        let write_sealed = (cloned.fcntl_get_seals().unwrap_or(0) & 0x08) != 0;
+        if flags.is_writable() && (acc == 0 || write_sealed) {
+            return Err(FsError::PermDenied);
+        }
+        if flags.is_readable() && acc == 1 {
+            return Err(FsError::PermDenied);
         }
         if let Some(src_fh) = cloned.as_any().downcast_ref::<crate::traits::FileHandle>() {
-            if src_fh.inode.as_any().is::<DevFdEntryInode>() {
-                return Err(FsError::SymlinkLoop);
-            }
-            if !flags.is_path() && src_fh.flags().is_path() {
+            if src_fh.inode.as_any().is::<DevFdEntryInode>()
+                || src_fh.inode.as_any().is::<DevFdSpecialTargetInode>()
+                || src_fh.flags().is_path()
+            {
                 return Err(FsError::BadFd);
             }
+            let prepared = prepared.rebind_from_handle(src_fh, flags)?;
             if !src_fh.has_special_endpoint() {
-                let prepared = prepared.rebind_from_handle(src_fh, flags)?;
                 return Arc::clone(&src_fh.inode).open(flags, prepared);
             }
+            // Enforce the requested access mode (e.g. O_RDONLY on an O_RDWR PTY) on the
+            // reopened special-endpoint description instead of leaking the original flags.
+            drop(prepared);
+            return src_fh.try_reopen_special_with_flags(flags);
+        }
+        if flags.is_directory() {
+            return Err(FsError::NotDir);
         }
         drop(prepared);
         Ok(cloned)
