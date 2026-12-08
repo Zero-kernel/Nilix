@@ -167,9 +167,9 @@ pub(super) fn sys_fork(entry_proc: Option<&ProcessArc>) -> SyscallResult {
                 | ForkError::CredentialBusy
                 | ForkError::SchedulerAdmissionFailed => Err(SyscallError::EAGAIN),
                 ForkError::SecurityDenied => Err(SyscallError::EPERM),
-                ForkError::NamespaceTranslationFailed => Err(SyscallError::EFAULT),
-                // Unusable parent user frame — fail closed.
-                ForkError::InvalidUserFrame => Err(SyscallError::EFAULT),
+                ForkError::NamespaceTranslationFailed
+                | ForkError::InvalidUserFrame
+                | ForkError::InvalidChildTid => Err(SyscallError::EFAULT),
                 _ => Err(SyscallError::ENOMEM),
             }
         }
@@ -227,12 +227,14 @@ pub(super) const CLONE_NEWCGROUP: u64 = crate::CLONE_NEWCGROUP;
 
 // Bitmask of flags incompatible with non-CLONE_VM fork path.
 // Fork creates an independent child with COW address space, inherited namespaces,
-// and independent fd_table/TLS/TID state. It CANNOT honor isolation flags
-// (CLONE_NEW*), sharing flags (CLONE_FS/FILES/SIGHAND), or pointer-setup flags
-// (CLONE_SETTLS/PARENT_SETTID/CHILD_SETTID/CHILD_CLEARTID) that require operating
-// on the child after creation. A non-null alternate stack is likewise unsupported
-// on the fork delegation path. Reject every such semantic before sys_fork rather
-// than returning success after silently discarding part of the caller's request.
+// and independent fd_table/TLS state. `CLONE_CHILD_SETTID` and
+// `CLONE_CHILD_CLEARTID` ARE supported (used by glibc `_Fork()` / `fork()`):
+// `sys_fork_with_parent_and_tid` writes the child's namespace-local TID into the
+// child's own address space (breaking COW without touching the parent's page)
+// and records `clear_child_tid` on the child PCB. Isolation flags (`CLONE_NEW*`),
+// sharing flags (`CLONE_FS`/`FILES`/`SIGHAND`), `CLONE_SETTLS`,
+// `CLONE_PARENT_SETTID`, `CLONE_VFORK`, `CLONE_THREAD`, and a non-null alternate
+// stack remain rejected with `EINVAL` rather than silently discarded.
 pub(super) const NON_VM_INCOMPATIBLE: u64 = CLONE_NEWNS
     | CLONE_NEWUTS
     | CLONE_NEWCGROUP
@@ -241,8 +243,6 @@ pub(super) const NON_VM_INCOMPATIBLE: u64 = CLONE_NEWNS
     | CLONE_NEWUSER
     | CLONE_NEWPID
     | CLONE_SETTLS
-    | CLONE_CHILD_SETTID
-    | CLONE_CHILD_CLEARTID
     | CLONE_PARENT_SETTID
     | CLONE_FS
     | CLONE_FILES
@@ -462,6 +462,29 @@ mod clone_contract_tests {
             }),
             Err(SyscallError::EINVAL)
         );
+    }
+
+    #[test]
+    fn non_vm_fork_allows_glibc_child_tid_flags_and_rejects_others() {
+        // glibc `_Fork()` invokes clone(CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID | SIGCHLD).
+        let glibc_fork_flags = CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID | CLONE_EXIT_SIGCHLD;
+        assert!(clone_flags_supported(glibc_fork_flags));
+        assert_eq!(glibc_fork_flags & NON_VM_INCOMPATIBLE, 0);
+        // Unsupported non-VM flags must remain rejected.
+        for flag in [
+            CLONE_SETTLS,
+            CLONE_PARENT_SETTID,
+            CLONE_NEWNS,
+            CLONE_NEWPID,
+            CLONE_NEWUSER,
+            CLONE_FS,
+            CLONE_FILES,
+            CLONE_SIGHAND,
+            CLONE_VFORK,
+            CLONE_THREAD,
+        ] {
+            assert_ne!(flag & NON_VM_INCOMPATIBLE, 0);
+        }
     }
 }
 
@@ -808,14 +831,18 @@ pub(super) fn sys_clone(
         validate_user_ptr_mut(parent_tid as *mut u8, mem::size_of::<i32>())?;
     }
 
-    // 验证 child_tid 指针 (skip software PT walk when `CLONE_CHILD_SETTID` will
-    // fault-tolerantly write + roll back below; keep check for CLEARTID-only).
+    // 验证 child_tid 指针:
+    // - On the `CLONE_VM | CLONE_CHILD_SETTID` path, `store_user_tid` below
+    //   fault-tolerantly writes + rolls back, so skip the software PT walk.
+    // - On `CLONE_CHILD_CLEARTID`-only OR non-`CLONE_VM` `CLONE_CHILD_SETTID`,
+    //   verify & fault-in the writable user page(s) up front so COW fork sees
+    //   resident writable PTEs before committing parent COW.
     if flags & (CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID) != 0 {
         if child_tid.is_null() {
             return Err(SyscallError::EINVAL);
         }
         validate_user_ptr_mut(child_tid as *mut u8, mem::size_of::<i32>())?;
-        if flags & CLONE_CHILD_SETTID == 0 {
+        if flags & CLONE_CHILD_SETTID == 0 || flags & CLONE_VM == 0 {
             verify_user_memory(child_tid as *const u8, mem::size_of::<i32>(), true)?;
         }
     }
@@ -852,7 +879,19 @@ pub(super) fn sys_clone(
         if (flags & NON_VM_INCOMPATIBLE) != 0 || !stack.is_null() {
             return Err(SyscallError::EINVAL);
         }
-        match crate::fork::sys_fork_with_parent(parent_arc) {
+        let tid_config = crate::fork::ForkChildTidConfig {
+            set_child_tid: if flags & CLONE_CHILD_SETTID != 0 {
+                child_tid as u64
+            } else {
+                0
+            },
+            clear_child_tid: if flags & CLONE_CHILD_CLEARTID != 0 {
+                child_tid as u64
+            } else {
+                0
+            },
+        };
+        match crate::fork::sys_fork_with_parent_and_tid(parent_arc, tid_config) {
             Ok((_child_pid, parent_view_pid)) => return Ok(parent_view_pid),
             Err(e) => {
                 use crate::fork::ForkError;
@@ -863,8 +902,9 @@ pub(super) fn sys_clone(
                     | ForkError::CredentialBusy
                     | ForkError::SchedulerAdmissionFailed => SyscallError::EAGAIN,
                     ForkError::SecurityDenied => SyscallError::EPERM,
-                    ForkError::NamespaceTranslationFailed => SyscallError::EFAULT,
-                    ForkError::InvalidUserFrame => SyscallError::EFAULT,
+                    ForkError::NamespaceTranslationFailed
+                    | ForkError::InvalidUserFrame
+                    | ForkError::InvalidChildTid => SyscallError::EFAULT,
                     _ => SyscallError::ENOMEM,
                 });
             }
@@ -1155,7 +1195,9 @@ pub(super) fn sys_clone(
                     | ForkError::CredentialBusy
                     | ForkError::SchedulerAdmissionFailed => SyscallError::EAGAIN,
                     ForkError::SecurityDenied => SyscallError::EPERM,
-                    ForkError::NamespaceTranslationFailed => SyscallError::EFAULT,
+                    ForkError::NamespaceTranslationFailed
+                    | ForkError::InvalidUserFrame
+                    | ForkError::InvalidChildTid => SyscallError::EFAULT,
                     _ => SyscallError::ENOMEM,
                 });
             }

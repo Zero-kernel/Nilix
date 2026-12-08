@@ -74,6 +74,22 @@ pub enum ForkError {
     NamespaceTranslationFailed,
     /// The scheduler could not reserve an exact pre-COW queue slot.
     SchedulerAdmissionFailed,
+    /// `CLONE_CHILD_SETTID` target address is unmapped, read-only, or
+    /// ineligible for child-space TID publication.
+    InvalidChildTid,
+}
+
+/// Optional TID-address setup for non-`CLONE_VM` `clone(2)` / `clone3(2)` calls
+/// (notably glibc `_Fork()` / `fork()`, which passes
+/// `CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID | SIGCHLD`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ForkChildTidConfig {
+    /// Non-zero when `CLONE_CHILD_SETTID` is set: write the child's own
+    /// namespace-local TID into the child's address space before scheduling it.
+    pub set_child_tid: u64,
+    /// Non-zero when `CLONE_CHILD_CLEARTID` is set: record `clear_child_tid`
+    /// on the child PCB so exit clears the word and wakes a futex waiter.
+    pub clear_child_tid: u64,
 }
 
 /// shared-MM transaction reservation spanning metadata snapshot
@@ -174,6 +190,15 @@ pub fn sys_fork() -> Result<(ProcessId, ProcessId), ForkError> {
 /// at syscall entry, avoiding a second `PROCESS_TABLE` lock acquisition.
 pub(crate) fn sys_fork_with_parent(
     parent_process: ProcessArc,
+) -> Result<(ProcessId, ProcessId), ForkError> {
+    sys_fork_with_parent_and_tid(parent_process, ForkChildTidConfig::default())
+}
+
+/// Fork with optional `CLONE_CHILD_SETTID` / `CLONE_CHILD_CLEARTID` setup for
+/// non-`CLONE_VM` `clone(2)` / `clone3(2)` callers (e.g. glibc `fork()`).
+pub(crate) fn sys_fork_with_parent_and_tid(
+    parent_process: ProcessArc,
+    tid_config: ForkChildTidConfig,
 ) -> Result<(ProcessId, ProcessId), ForkError> {
     // On-demand syscall FPU materialization: snapshot live hardware FPU into
     // this task's syscall stack slot BEFORE acquiring any PCB lock so `#NM`
@@ -291,7 +316,13 @@ pub(crate) fn sys_fork_with_parent(
         return Err(ForkError::CgroupPidsLimitExceeded);
     }
 
-    match fork_inner(&mut parent, &child_process, parent_root, child_credentials) {
+    match fork_inner(
+        &mut parent,
+        &child_process,
+        parent_root,
+        child_credentials,
+        tid_config,
+    ) {
         Ok(()) => {}
         Err(error) => {
             parent.children.retain(|&pid| pid != child_pid);
@@ -506,6 +537,30 @@ mod frameless_fork_tests {
             "a frameless user fork is not a transient failure"
         );
     }
+
+    #[test]
+    fn child_set_tid_span_splitting_handles_aligned_straddling_and_invalid() {
+        let base = crate::usercopy::MMAP_MIN_ADDR;
+        // Aligned intra-page word touches one 4-byte span.
+        let spans = compute_child_set_tid_spans((base + 0x2d0) as u64).unwrap();
+        assert_eq!(spans[0], (base, 0x2d0, 0, 4));
+        assert_eq!(spans[1], (0, 0, 0, 0));
+
+        // Page-boundary straddling word splits cleanly across two consecutive pages.
+        let spans = compute_child_set_tid_spans((base + 0xffe) as u64).unwrap();
+        assert_eq!(spans[0], (base, 0xffe, 0, 2));
+        assert_eq!(spans[1], (base + 0x1000, 0, 2, 2));
+
+        // Addresses below MMAP_MIN_ADDR or straddling USER_SPACE_TOP fail closed.
+        assert!(matches!(
+            compute_child_set_tid_spans((base - 4) as u64),
+            Err(ForkError::InvalidChildTid)
+        ));
+        assert!(matches!(
+            compute_child_set_tid_spans((crate::usercopy::USER_SPACE_TOP - 2) as u64),
+            Err(ForkError::InvalidChildTid)
+        ));
+    }
 }
 
 /// F2: may the child inherit a *rebased copy of the parent's kernel stack* as
@@ -609,6 +664,369 @@ impl Drop for TimensVdsoGuard {
     }
 }
 
+/// One 4 KiB page slice of a `CLONE_CHILD_SETTID` 4-byte `pid_t` write
+/// prepared before the parent-PTE COW commit point.
+struct ChildSetTidPagePlan {
+    page_va: usize,
+    page_off: usize,
+    byte_start: usize,
+    byte_len: usize,
+    /// Pre-allocated private 4 KiB frame used to break COW in the child's
+    /// address space (`None` when the page is `MAP_SHARED` and writable in place).
+    cow_frame: Option<PhysFrame<Size4KiB>>,
+    /// Pre-allocated zeroed 4 KiB PT frame used to split a private 2 MiB huge
+    /// page in the child's address space before breaking COW on `page_va`.
+    split_pt_frame: Option<PhysFrame<Size4KiB>>,
+}
+
+/// Pre-validated, pre-allocated plan for `CLONE_CHILD_SETTID` on a non-`CLONE_VM`
+/// fork. All validation and frame allocations happen BEFORE the COW commit point;
+/// `Drop` releases any unconsumed frames on error paths.
+struct ChildSetTidPlan {
+    pages: [Option<ChildSetTidPagePlan>; 2],
+    /// Extra kmem bytes (4096 per `split_pt_frame`) folded into the child's
+    /// `pt_charged_bytes` / `pt_inherited_bytes` and `fork_charge_bytes`.
+    extra_pt_bytes: u64,
+}
+
+impl ChildSetTidPlan {
+    #[inline]
+    fn none() -> Self {
+        Self {
+            pages: [None, None],
+            extra_pt_bytes: 0,
+        }
+    }
+}
+
+impl Drop for ChildSetTidPlan {
+    fn drop(&mut self) {
+        let mut frame_alloc = FrameAllocator::new();
+        for slot in self.pages.iter_mut() {
+            if let Some(plan) = slot.take() {
+                if let Some(frame) = plan.cow_frame {
+                    frame_alloc.deallocate_frame(frame);
+                }
+                if let Some(pt_frame) = plan.split_pt_frame {
+                    frame_alloc.deallocate_frame(pt_frame);
+                }
+            }
+        }
+    }
+}
+
+/// Split a 4-byte user `child_tid` virtual address into 1 (aligned or intra-page)
+/// or 2 (page-straddling) `(page_va, page_off, byte_start, byte_len)` spans.
+fn compute_child_set_tid_spans(
+    set_child_tid: u64,
+) -> Result<[(usize, usize, usize, usize); 2], ForkError> {
+    let tid_va = usize::try_from(set_child_tid).map_err(|_| ForkError::InvalidChildTid)?;
+    let tid_end = tid_va
+        .checked_add(core::mem::size_of::<i32>())
+        .ok_or(ForkError::InvalidChildTid)?;
+    if tid_va < crate::usercopy::MMAP_MIN_ADDR || tid_end > crate::usercopy::USER_SPACE_TOP {
+        return Err(ForkError::InvalidChildTid);
+    }
+    let page0_va = tid_va & !0xfff;
+    let page0_off = tid_va & 0xfff;
+    let page0_len = (4096 - page0_off).min(core::mem::size_of::<i32>());
+    let span0 = (page0_va, page0_off, 0, page0_len);
+    let span1 = if page0_len < core::mem::size_of::<i32>() {
+        (
+            page0_va + 0x1000,
+            0,
+            page0_len,
+            core::mem::size_of::<i32>() - page0_len,
+        )
+    } else {
+        (0, 0, 0, 0)
+    };
+    Ok([span0, span1])
+}
+
+/// Validate `set_child_tid` against `parent_mm` / `parent_root` and pre-allocate
+/// any private COW replacement frames (and 2 MiB split PT frames) BEFORE the
+/// parent-PTE COW commit point.
+fn prepare_child_set_tid_plan(
+    set_child_tid: u64,
+    parent_root: usize,
+    parent_mm: &crate::process::MmState,
+    shared_ranges: &[(usize, usize)],
+    mmio_ranges: &[(usize, usize)],
+) -> Result<ChildSetTidPlan, ForkError> {
+    use mm::page_table::UserLeafEntry;
+
+    if set_child_tid == 0 {
+        return Ok(ChildSetTidPlan::none());
+    }
+    let spans = compute_child_set_tid_spans(set_child_tid)?;
+
+    #[derive(Clone, Copy)]
+    enum PageNeed {
+        SharedInPlace,
+        Private4K,
+        PrivateHuge2M { huge_base: usize },
+    }
+
+    let mut needs = [None; 2];
+    for (idx, &(page_va, _page_off, _byte_start, byte_len)) in spans.iter().enumerate() {
+        if byte_len == 0 {
+            continue;
+        }
+        if parent_mm.is_secret_page(page_va)
+            || (parent_mm.vvar_va != 0 && page_va == parent_mm.vvar_va)
+            || (parent_mm.vdso_va != 0 && page_va == parent_mm.vdso_va)
+            || mmio_ranges
+                .iter()
+                .any(|&(start, end)| page_va >= start && page_va < end)
+        {
+            return Err(ForkError::InvalidChildTid);
+        }
+        let leaf = unsafe {
+            mm::page_table::with_user_root_manager(parent_root as u64, |mgr| {
+                mgr.inspect_user_leaf(VirtAddr::new(page_va as u64))
+            })
+        }
+        .flatten()
+        .ok_or(ForkError::InvalidChildTid)?;
+
+        let is_shared_range = shared_ranges
+            .iter()
+            .any(|&(start, end)| page_va >= start && page_va < end);
+
+        let need = match leaf {
+            UserLeafEntry::Leaf4K { frame, flags } => {
+                if !flags.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+                    || flags.contains(mm::page_table::PTE_UFFD_WP)
+                    || crate::vdso::is_shared_frame(frame)
+                {
+                    return Err(ForkError::InvalidChildTid);
+                }
+                if is_shared_range {
+                    if !flags.contains(PageTableFlags::WRITABLE) {
+                        return Err(ForkError::InvalidChildTid);
+                    }
+                    PageNeed::SharedInPlace
+                } else {
+                    if !flags.contains(PageTableFlags::WRITABLE) && !flags.contains(cow_flag()) {
+                        return Err(ForkError::InvalidChildTid);
+                    }
+                    PageNeed::Private4K
+                }
+            }
+            UserLeafEntry::Huge2M { flags, .. } => {
+                if !flags.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+                    || flags.contains(mm::page_table::PTE_UFFD_WP)
+                {
+                    return Err(ForkError::InvalidChildTid);
+                }
+                if is_shared_range {
+                    if !flags.contains(PageTableFlags::WRITABLE) {
+                        return Err(ForkError::InvalidChildTid);
+                    }
+                    PageNeed::SharedInPlace
+                } else {
+                    if !flags.contains(PageTableFlags::WRITABLE) && !flags.contains(cow_flag()) {
+                        return Err(ForkError::InvalidChildTid);
+                    }
+                    PageNeed::PrivateHuge2M {
+                        huge_base: page_va & !(mm::HUGE_PAGE_2M_SIZE - 1),
+                    }
+                }
+            }
+        };
+        needs[idx] = Some(need);
+    }
+
+    // Allocate replacement frames strictly outside `PT_LOCK`.
+    let mut plan = ChildSetTidPlan::none();
+    let mut frame_alloc = FrameAllocator::new();
+    let mut first_split_huge_base: Option<usize> = None;
+
+    for (idx, &(page_va, page_off, byte_start, byte_len)) in spans.iter().enumerate() {
+        let Some(need) = needs[idx] else {
+            continue;
+        };
+        let (cow_frame, split_pt_frame) = match need {
+            PageNeed::SharedInPlace => (None, None),
+            PageNeed::Private4K => {
+                let frame = frame_alloc
+                    .allocate_frame()
+                    .ok_or(ForkError::MemoryAllocationFailed)?;
+                (Some(frame), None)
+            }
+            PageNeed::PrivateHuge2M { huge_base } => {
+                let cow_frame = frame_alloc
+                    .allocate_frame()
+                    .ok_or(ForkError::MemoryAllocationFailed)?;
+                let split_pt_frame = if first_split_huge_base == Some(huge_base) {
+                    None
+                } else {
+                    let Some(pt_frame) = frame_alloc.allocate_frame() else {
+                        frame_alloc.deallocate_frame(cow_frame);
+                        return Err(ForkError::MemoryAllocationFailed);
+                    };
+                    first_split_huge_base = Some(huge_base);
+                    plan.extra_pt_bytes = plan.extra_pt_bytes.saturating_add(4096);
+                    Some(pt_frame)
+                };
+                (Some(cow_frame), split_pt_frame)
+            }
+        };
+        plan.pages[idx] = Some(ChildSetTidPagePlan {
+            page_va,
+            page_off,
+            byte_start,
+            byte_len,
+            cow_frame,
+            split_pt_frame,
+        });
+    }
+
+    Ok(plan)
+}
+
+/// Write `bytes` at `page_off` inside physical frame `frame_base_phys`, using a
+/// single atomic 32-bit `Release` store when writing a 4-byte aligned word.
+unsafe fn write_tid_slice_to_frame(frame_base_phys: PhysAddr, page_off: usize, bytes: &[u8]) {
+    let phys = frame_base_phys + page_off as u64;
+    let Some(direct) = mm::try_phys_to_virt(phys, bytes.len() as u64) else {
+        debug_assert!(false, "child_tid physical frame outside direct map");
+        return;
+    };
+    if bytes.len() == 4 && (page_off & 3) == 0 {
+        let val = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let slot = &*(direct.as_ptr::<AtomicU32>());
+        slot.store(val, Ordering::Release);
+    } else {
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), direct.as_mut_ptr::<u8>(), bytes.len());
+    }
+}
+
+/// Publish `child_view_pid` to the child's own address space after COW cloning
+/// completes and before the child becomes runnable.
+///
+/// Infallible by construction: `prepare_child_set_tid_plan` already verified
+/// every target PTE under `ForkMmReservation` and pre-allocated every needed
+/// replacement / split-PT frame before the COW commit point.
+fn apply_child_set_tid_plan(
+    child_memory_space: usize,
+    child_user_memory_space: usize,
+    child_view_pid: ProcessId,
+    plan: &mut ChildSetTidPlan,
+) {
+    use mm::page_table::UserLeafEntry;
+
+    if plan.pages[0].is_none() && plan.pages[1].is_none() {
+        return;
+    }
+    let tid_bytes = (child_view_pid as i32).to_ne_bytes();
+    let mut deferred_free: [Option<PhysFrame<Size4KiB>>; 2] = [None, None];
+
+    unsafe {
+        let _ = mm::page_table::with_user_root_manager_sync(
+            child_memory_space as u64,
+            child_user_memory_space as u64,
+            |mgr| {
+                for (idx, slot) in plan.pages.iter_mut().enumerate() {
+                    let Some(page_plan) = slot.as_mut() else {
+                        continue;
+                    };
+                    let virt = VirtAddr::new(page_plan.page_va as u64);
+                    if let Some(pt_frame) = page_plan.split_pt_frame.take() {
+                        let mut slots = [Some(pt_frame)];
+                        let mut used = [None; 3];
+                        let mut alloc = PreallocTableSlice {
+                            slots: &mut slots,
+                            used: &mut used,
+                            used_len: 0,
+                        };
+                        let _ = mgr.split_user_2m_to_4k_no_flush(virt, &mut alloc);
+                        if let Some(unused) = slots[0].take() {
+                            page_plan.split_pt_frame = Some(unused);
+                        }
+                    }
+
+                    let page = Page::containing_address(virt);
+                    let slice =
+                        &tid_bytes[page_plan.byte_start..page_plan.byte_start + page_plan.byte_len];
+                    match mgr.lookup_present_leaf_mut(page) {
+                        Ok(mut leaf) => {
+                            let flags = leaf.flags();
+                            let old_frame = leaf.frame();
+                            if flags.contains(cow_flag()) {
+                                let Some(new_frame) = page_plan.cow_frame.take() else {
+                                    debug_assert!(
+                                        false,
+                                        "missing pre-allocated COW frame for child_tid"
+                                    );
+                                    continue;
+                                };
+                                let old_v = mm::try_phys_to_virt(old_frame.start_address(), 4096);
+                                let new_v = mm::try_phys_to_virt(new_frame.start_address(), 4096);
+                                let (Some(old_v), Some(new_v)) = (old_v, new_v) else {
+                                    page_plan.cow_frame = Some(new_frame);
+                                    debug_assert!(false, "child_tid COW frame outside direct map");
+                                    continue;
+                                };
+                                core::ptr::copy_nonoverlapping(
+                                    old_v.as_ptr::<u8>(),
+                                    new_v.as_mut_ptr::<u8>(),
+                                    4096,
+                                );
+                                write_tid_slice_to_frame(
+                                    new_frame.start_address(),
+                                    page_plan.page_off,
+                                    slice,
+                                );
+                                core::sync::atomic::compiler_fence(Ordering::Release);
+                                let mut new_flags = flags;
+                                new_flags.remove(cow_flag());
+                                new_flags.remove(cow_readonly_flag());
+                                new_flags.insert(PageTableFlags::WRITABLE);
+                                if leaf.replace(old_frame, new_frame, new_flags).is_ok() {
+                                    let old_phys = old_frame.start_address().as_u64() as usize;
+                                    if PAGE_REF_COUNT.release(old_phys) == CowPageRelease::Last {
+                                        deferred_free[idx] = Some(old_frame);
+                                    }
+                                } else {
+                                    page_plan.cow_frame = Some(new_frame);
+                                    debug_assert!(false, "child_tid leaf.replace failed");
+                                }
+                            } else if flags.contains(PageTableFlags::WRITABLE) {
+                                write_tid_slice_to_frame(
+                                    old_frame.start_address(),
+                                    page_plan.page_off,
+                                    slice,
+                                );
+                            }
+                        }
+                        Err(_) => {
+                            if let Some(UserLeafEntry::Huge2M { frame, flags }) =
+                                mgr.inspect_user_leaf(virt)
+                            {
+                                if flags.contains(PageTableFlags::WRITABLE)
+                                    && !flags.contains(cow_flag())
+                                {
+                                    let sub_base = frame.start_address()
+                                        + (page_plan.page_va & (mm::HUGE_PAGE_2M_SIZE - 1)) as u64;
+                                    write_tid_slice_to_frame(sub_base, page_plan.page_off, slice);
+                                }
+                            }
+                        }
+                    }
+                }
+                ((), false)
+            },
+        );
+    }
+
+    let mut frame_alloc = FrameAllocator::new();
+    for frame in deferred_free.into_iter().flatten() {
+        frame_alloc.deallocate_frame(frame);
+    }
+}
+
 struct PreparedForkState {
     shared_ranges: InlineSharedRanges,
     mmio_ranges: InlineSharedRanges,
@@ -620,6 +1038,8 @@ struct PreparedForkState {
     /// child enters a non-root `TimeNamespace` that is unfrozen or already has
     /// non-zero clock offsets.
     timens_vdso_guard: TimensVdsoGuard,
+    /// Pre-validated, pre-allocated `CLONE_CHILD_SETTID` publication plan.
+    child_set_tid_plan: ChildSetTidPlan,
 }
 
 /// Phase 1 of `fork_inner`: copy context, FDs, capabilities, credentials, VFS,
@@ -631,7 +1051,9 @@ struct PreparedForkState {
 fn fork_prepare_child_state(
     parent: &mut crate::process::Process,
     child_process: &ProcessArc,
+    parent_root: usize,
     child_credentials: crate::process::Credentials,
+    tid_config: ForkChildTidConfig,
 ) -> Result<PreparedForkState, ForkError> {
     // Snapshot shared-anonymous ranges while the parent MmState is
     // already locked below. The admitted temporary vector lives through the
@@ -987,7 +1409,7 @@ fn fork_prepare_child_state(
     // We pre-allocate into a Vec first to detect OOM early.
     //
     // Lock ordering: Process (held) → MmState — never reverse.
-    let (fork_charge_bytes, child_vdso_va) = {
+    let (fork_charge_bytes, child_vdso_va, child_set_tid_plan) = {
         let parent_mm = parent.mm.lock();
 
         // Re-check every transient at the actual snapshot point.  The early
@@ -1041,6 +1463,13 @@ fn fork_prepare_child_state(
                 .try_push((parent_mm.vvar_va, vdso_pair_end))
                 .map_err(|_| ForkError::MemoryAllocationFailed)?;
         }
+        let child_set_tid_plan = prepare_child_set_tid_plan(
+            tid_config.set_child_tid,
+            parent_root,
+            &parent_mm,
+            shared_ranges.as_slice(),
+            mmio_ranges.as_slice(),
+        )?;
         const PAGE_SIZE: usize = 0x1000;
         let brk_aligned = parent_mm.brk.saturating_add(PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
         let brk_start_aligned =
@@ -1048,7 +1477,8 @@ fn fork_prepare_child_state(
         charge_bytes = charge_bytes
             .saturating_add(brk_aligned.saturating_sub(brk_start_aligned) as u64)
             .saturating_add(parent_mm.elf_charged_bytes)
-            .saturating_add(parent_mm.pt_charged_bytes);
+            .saturating_add(parent_mm.pt_charged_bytes)
+            .saturating_add(child_set_tid_plan.extra_pt_bytes);
 
         let region_count = parent_mm.mmap_regions.len();
         // Re-assert the MAX_MAP_COUNT bound before cloning. mmap()
@@ -1252,7 +1682,9 @@ fn fork_prepare_child_state(
             // builds its OWN page tables (so the value, like elf, is a copy of
             // the parent's) and its last-exit uncharges this; the matching
             // charge to the parent cgroup is folded into fork_charge_bytes.
-            pt_charged_bytes: parent_mm.pt_charged_bytes,
+            pt_charged_bytes: parent_mm
+                .pt_charged_bytes
+                .saturating_add(child_set_tid_plan.extra_pt_bytes),
             // The child's whole inherited PT
             // basis lives in `pt_inherited_bytes` with an EMPTY frame ledger —
             // the child's page tables are freshly built at DIFFERENT physical
@@ -1268,7 +1700,9 @@ fn fork_prepare_child_state(
             // (AdmittedMap::new charges nothing for zero capacity).
             pt_charged_frames: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             shared_fault_pt_frames: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
-            pt_inherited_bytes: parent_mm.pt_charged_bytes,
+            pt_inherited_bytes: parent_mm
+                .pt_charged_bytes
+                .saturating_add(child_set_tid_plan.extra_pt_bytes),
             pt_ledger_authoritative: false,
             // Transient pending counters reset for child — no in-flight
             // operations can be inherited across fork.
@@ -1312,7 +1746,7 @@ fn fork_prepare_child_state(
         // instead of allocating and dropping a second `Arc`.
         *child_mm_guard = child_mm;
         drop(child_mm_guard);
-        (charge_bytes, child_vdso_va)
+        (charge_bytes, child_vdso_va, child_set_tid_plan)
     };
 
     // 复制 TLS 状态（FS/GS base）
@@ -1404,8 +1838,8 @@ fn fork_prepare_child_state(
 
     // Finish every infallible PCB field before scheduler admission. The
     // reserved queue entry is non-runnable until its permit is committed.
-    child.clear_child_tid = 0;
-    child.set_child_tid = 0;
+    child.clear_child_tid = tid_config.clear_child_tid;
+    child.set_child_tid = tid_config.set_child_tid;
     child.robust_list_head = 0;
     child.robust_list_len = 0;
     child.rseq_addr = 0;
@@ -1452,6 +1886,7 @@ fn fork_prepare_child_state(
         child_cpuset_id,
         child_vdso_va,
         timens_vdso_guard,
+        child_set_tid_plan,
     })
 }
 
@@ -1461,6 +1896,7 @@ fn fork_inner(
     child_process: &ProcessArc,
     parent_root: usize,
     child_credentials: crate::process::Credentials,
+    tid_config: ForkChildTidConfig,
 ) -> Result<(), ForkError> {
     // Reject fork() while any mmap/munmap operation is in-flight.
     // mmap_regions now lives inside MmState behind parent.mm.
@@ -1474,7 +1910,14 @@ fn fork_inner(
         child_cpuset_id,
         child_vdso_va,
         mut timens_vdso_guard,
-    } = fork_prepare_child_state(parent, child_process, child_credentials)?;
+        mut child_set_tid_plan,
+    } = fork_prepare_child_state(
+        parent,
+        child_process,
+        parent_root,
+        child_credentials,
+        tid_config,
+    )?;
 
     // The parent-PTE COW transition is the COMMIT point.
     // Every heap allocation, namespace/capability/credential clone, cgroup
@@ -1517,6 +1960,17 @@ fn fork_inner(
     let mut child = child_process.lock();
     child.memory_space = child_memory_space;
     child.user_memory_space = child_user_memory_space;
+    // Publish `CLONE_CHILD_SETTID` into the child's own address space using the
+    // child's namespace-local TID (never mutating the parent's private COW page).
+    let child_view_pid =
+        crate::pid_namespace::pid_in_owning_namespace(&child.pid_ns_chain).unwrap_or(child.pid);
+    apply_child_set_tid_plan(
+        child_memory_space,
+        child_user_memory_space,
+        child_view_pid,
+        &mut child_set_tid_plan,
+    );
+    drop(child_set_tid_plan);
     // Freeze the child's time namespace FIRST at the exact fork commit point so
     // any concurrent `/proc/<parent>/timens_offsets` writer either completes
     // before we inspect `has_nonzero_offsets()` or fails with `EACCES`.

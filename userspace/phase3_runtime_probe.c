@@ -13,6 +13,7 @@
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/types.h>
 #include <sys/utsname.h>
@@ -799,6 +800,93 @@ static void test_demand_paged_elf(const char *self_path) {
     fflush(stdout);
 }
 
+/* ============================================================================
+ * Phase 3.5: glibc-style non-CLONE_VM fork via clone(CLONE_CHILD_SETTID |
+ *            CLONE_CHILD_CLEARTID | SIGCHLD)
+ * ============================================================================ */
+
+static void test_glibc_style_fork_clone(void) {
+    const unsigned long kCloneChildSettid = 0x01000000UL;
+    const unsigned long kCloneChildCleartid = 0x00200000UL;
+    const unsigned long kGlibcForkFlags =
+        kCloneChildSettid | kCloneChildCleartid | (unsigned long)SIGCHLD;
+
+    /* 1. Private COW page (matches glibc `&THREAD_SELF->tid`):
+     *    child observes its own PID in `private_tid`, while parent's copy stays intact. */
+    volatile int32_t private_tid = (int32_t)getpid();
+    int32_t parent_pid = private_tid;
+    long pid = syscall(SYS_clone, kGlibcForkFlags, (void *)0, (void *)0,
+                       (void *)&private_tid, 0UL);
+    if (pid < 0) {
+        fail("glibc-fork", "clone(CLONE_CHILD_SETTID|CLONE_CHILD_CLEARTID|SIGCHLD) failed");
+    }
+    if (pid == 0) {
+        int32_t my_pid = (int32_t)getpid();
+        if (private_tid != my_pid || private_tid == parent_pid) {
+            _exit(21);
+        }
+        private_tid = 0x12345678;
+        if (private_tid != 0x12345678) {
+            _exit(22);
+        }
+        _exit(0);
+    }
+    int status = 0;
+    if (waitpid((pid_t)pid, &status, 0) != (pid_t)pid || !WIFEXITED(status) ||
+        WEXITSTATUS(status) != 0) {
+        fail("glibc-fork", "private-page child_tid check failed");
+    }
+    if (private_tid != parent_pid) {
+        fail("glibc-fork", "parent private_tid was corrupted across COW fork");
+    }
+
+    /* 2. MAP_SHARED page: child observes its own TID via CLONE_CHILD_SETTID and
+     *    exit zeroes the shared word via CLONE_CHILD_CLEARTID. */
+    volatile int32_t *shared_tid =
+        (volatile int32_t *)mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                                 MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (shared_tid == MAP_FAILED) {
+        fail("glibc-fork", "MAP_SHARED mmap failed");
+    }
+    *shared_tid = 0x55555555;
+    pid = syscall(SYS_clone, kGlibcForkFlags, (void *)0, (void *)0,
+                  (void *)shared_tid, 0UL);
+    if (pid < 0) {
+        fail("glibc-fork", "MAP_SHARED clone(SETTID|CLEARTID|SIGCHLD) failed");
+    }
+    if (pid == 0) {
+        if (*shared_tid != (int32_t)getpid()) {
+            _exit(31);
+        }
+        _exit(0);
+    }
+    status = 0;
+    if (waitpid((pid_t)pid, &status, 0) != (pid_t)pid || !WIFEXITED(status) ||
+        WEXITSTATUS(status) != 0) {
+        fail("glibc-fork", "MAP_SHARED child_tid check failed");
+    }
+    if (*shared_tid != 0) {
+        fail("glibc-fork", "CLONE_CHILD_CLEARTID did not clear MAP_SHARED word on exit");
+    }
+    (void)munmap((void *)shared_tid, 4096);
+
+    /* 3. Read-only child_tid target must fail closed with EFAULT. */
+    void *ro_page = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (ro_page == MAP_FAILED) {
+        fail("glibc-fork", "PROT_READ mmap failed");
+    }
+    errno = 0;
+    pid = syscall(SYS_clone, kCloneChildSettid | (unsigned long)SIGCHLD,
+                  (void *)0, (void *)0, ro_page, 0UL);
+    if (pid != -1 || errno != EFAULT) {
+        fail("glibc-fork", "read-only child_tid did not fail with EFAULT");
+    }
+    (void)munmap(ro_page, 4096);
+
+    printf("PHASE3-GLIBC-FORK-OK\n");
+    fflush(stdout);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 3 && strcmp(argv[1], "--demand-child") == 0) {
         return run_demand_child(argv[2], argv[0]);
@@ -815,6 +903,7 @@ int main(int argc, char **argv) {
     test_go_runtime_primitives();
     test_proc_and_prctl();
     test_mount_and_mknod();
+    test_glibc_style_fork_clone();
     test_demand_paged_elf(self_path);
 
     printf("PHASE3-RUNTIME-ALL-PASSED\n");
