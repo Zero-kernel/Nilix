@@ -1106,8 +1106,8 @@ pub fn register_syscall_callbacks() {
     );
     kernel_core::syscall::register_vfs_bpf_callbacks(kernel_core::syscall::VfsBpfCallbacks {
         pin_obj: |path, obj| VFS.bpf_pin_object(path, obj).map_err(fs_error_to_syscall),
-        get_obj: |path, want_write| {
-            VFS.bpf_get_pinned_object(path, want_write)
+        get_obj: |path, want_read, want_write| {
+            VFS.bpf_get_pinned_object(path, want_read, want_write)
                 .map_err(fs_error_to_syscall)
         },
         cgroup_id_from_fd: |fd| VFS.cgroup_id_from_fd(fd).map_err(fs_error_to_syscall),

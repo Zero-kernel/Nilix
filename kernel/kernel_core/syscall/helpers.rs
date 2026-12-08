@@ -2556,8 +2556,12 @@ pub(crate) fn get_vfs_coredump_callbacks() -> Option<VfsCoredumpCallbacks> {
 pub struct VfsBpfCallbacks {
     pub pin_obj:
         fn(&str, alloc::sync::Arc<dyn core::any::Any + Send + Sync>) -> Result<(), SyscallError>,
-    pub get_obj:
-        fn(&str, bool) -> Result<alloc::sync::Arc<dyn core::any::Any + Send + Sync>, SyscallError>,
+    pub get_obj: fn(
+        &str,
+        bool,
+        bool,
+    )
+        -> Result<alloc::sync::Arc<dyn core::any::Any + Send + Sync>, SyscallError>,
     pub cgroup_id_from_fd: fn(i32) -> Result<u64, SyscallError>,
 }
 

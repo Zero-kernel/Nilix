@@ -1380,6 +1380,7 @@ impl Inode for TraceEventDirInode {
         Ok(prepared.finalize(inode, flags, false))
     }
     fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
+        trace::check_read_allowed().map_err(map_trace_err)?;
         const FILES: [(&str, u64); 3] = [("enable", 1), ("id", 2), ("format", 3)];
         let Some(&(name, sub)) = FILES.get(offset) else {
             return Ok(None);

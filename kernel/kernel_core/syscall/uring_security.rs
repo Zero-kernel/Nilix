@@ -6825,6 +6825,26 @@ fn bpf_map_access_from_open_flags(flags: u32) -> Result<(bool, bool), SyscallErr
     Ok((can_read, can_write))
 }
 
+/// Compute effective `(can_read, can_write)` for a `BpfMapFile` by intersecting
+/// the map's creation-time `map_flags` (`BPF_F_RDONLY` / `BPF_F_WRONLY`) with
+/// the caller's `open_flags`, rejecting incompatible access requests with `EACCES`.
+fn bpf_map_effective_access(map_flags: u32, open_flags: u32) -> Result<(bool, bool), SyscallError> {
+    let (open_read, open_write) = bpf_map_access_from_open_flags(open_flags)?;
+    let map_read = (map_flags & BPF_F_WRONLY) == 0;
+    let map_write = (map_flags & BPF_F_RDONLY) == 0;
+    if ((open_flags & BPF_F_WRONLY) != 0 && !map_write)
+        || ((open_flags & BPF_F_RDONLY) != 0 && !map_read)
+    {
+        return Err(SyscallError::EACCES);
+    }
+    let can_read = open_read && map_read;
+    let can_write = open_write && map_write;
+    if !can_read && !can_write {
+        return Err(SyscallError::EACCES);
+    }
+    Ok((can_read, can_write))
+}
+
 fn get_bpf_map_file_access(map_fd: i32) -> Result<(Arc<BpfMapState>, bool, bool), SyscallError> {
     if map_fd < 0 {
         return Err(SyscallError::EBADF);
@@ -7326,10 +7346,14 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             if bpf_fd != 0 {
                 return Err(SyscallError::EINVAL);
             }
-            let (can_read, can_write) = bpf_map_access_from_open_flags(file_flags)?;
+            let (want_read, want_write) = bpf_map_access_from_open_flags(file_flags)?;
             let cb = get_vfs_bpf_callbacks()?;
-            let obj = with_user_path_str(pathname_ptr, |path| (cb.get_obj)(path, can_write))?;
+            let obj = with_user_path_str(pathname_ptr, |path| {
+                (cb.get_obj)(path, want_read, want_write)
+            })?;
             if let Ok(map_state) = Arc::downcast::<BpfMapState>(Arc::clone(&obj)) {
+                let (can_read, can_write) =
+                    bpf_map_effective_access(map_state.map_flags, file_flags)?;
                 return install_anon_security_fd(
                     BpfMapFile {
                         state: map_state,
@@ -7763,9 +7787,10 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             }
             let map_id = attr.u32_at(0);
             let open_flags = attr.u32_at(8);
-            let (can_read, can_write) = bpf_map_access_from_open_flags(open_flags)?;
+            let _ = bpf_map_access_from_open_flags(open_flags)?;
             let state =
                 lookup_weak_bpf_obj(&BPF_MAP_REGISTRY, map_id).ok_or(SyscallError::ENOENT)?;
+            let (can_read, can_write) = bpf_map_effective_access(state.map_flags, open_flags)?;
             install_anon_security_fd(
                 BpfMapFile {
                     state,
@@ -8030,6 +8055,26 @@ mod uring_wave4_tests {
         assert_eq!(
             bpf_map_access_from_open_flags(BPF_F_RDONLY | BPF_F_WRONLY),
             Err(SyscallError::EINVAL)
+        );
+        // Map-level `BPF_F_RDONLY` / `BPF_F_WRONLY` cannot be escalated on reopen.
+        assert_eq!(bpf_map_effective_access(0, 0), Ok((true, true)));
+        assert_eq!(bpf_map_effective_access(BPF_F_RDONLY, 0), Ok((true, false)));
+        assert_eq!(
+            bpf_map_effective_access(BPF_F_RDONLY, BPF_F_RDONLY),
+            Ok((true, false))
+        );
+        assert_eq!(
+            bpf_map_effective_access(BPF_F_RDONLY, BPF_F_WRONLY),
+            Err(SyscallError::EACCES)
+        );
+        assert_eq!(bpf_map_effective_access(BPF_F_WRONLY, 0), Ok((false, true)));
+        assert_eq!(
+            bpf_map_effective_access(BPF_F_WRONLY, BPF_F_WRONLY),
+            Ok((false, true))
+        );
+        assert_eq!(
+            bpf_map_effective_access(BPF_F_WRONLY, BPF_F_RDONLY),
+            Err(SyscallError::EACCES)
         );
 
         // 2. BPF_MAP_TYPE_RINGBUF output/pop and bounded capacity EAGAIN.
