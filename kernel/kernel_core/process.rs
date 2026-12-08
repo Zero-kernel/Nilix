@@ -13429,6 +13429,24 @@ pub fn note_task_migration(cpu: usize) {
     }
 }
 
+/// Read cumulative ready-task migrations onto `cpu` (IRQ-safe, lock-free).
+#[inline]
+pub fn cpu_task_migrations(cpu: usize) -> u64 {
+    CPU_MIGRATIONS_IN
+        .get(cpu)
+        .map_or(0, |c| c.load(Ordering::Relaxed))
+}
+
+/// Read system-wide cumulative ready-task migrations across all CPUs (IRQ-safe, lock-free).
+#[inline]
+pub fn total_task_migrations() -> u64 {
+    let mut sum = 0u64;
+    for c in CPU_MIGRATIONS_IN.iter() {
+        sum = sum.saturating_add(c.load(Ordering::Relaxed));
+    }
+    sum
+}
+
 /// C3 E1 (#90): reschedule and TLB-shootdown IPIs sent to each CPU, and the
 /// handler runs on it. Counting by target needs no LAPIC read on the sending
 /// side. These cumulative counts are sampled independently: handled may

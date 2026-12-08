@@ -3910,11 +3910,16 @@ pub(super) fn sys_userfaultfd(flags: u32) -> SyscallResult {
 const PERF_TYPE_HARDWARE: u32 = 0;
 const PERF_TYPE_SOFTWARE: u32 = 1;
 const PERF_TYPE_TRACEPOINT: u32 = 2;
+const PERF_TYPE_HW_CACHE: u32 = 3;
 
 const PERF_COUNT_HW_CPU_CYCLES: u64 = 0;
 const PERF_COUNT_HW_INSTRUCTIONS: u64 = 1;
+const PERF_COUNT_HW_CACHE_REFERENCES: u64 = 2;
+const PERF_COUNT_HW_CACHE_MISSES: u64 = 3;
 const PERF_COUNT_HW_BRANCH_INSTRUCTIONS: u64 = 4;
 const PERF_COUNT_HW_BRANCH_MISSES: u64 = 5;
+const PERF_COUNT_HW_BUS_CYCLES: u64 = 6;
+const PERF_COUNT_HW_REF_CPU_CYCLES: u64 = 9;
 
 const PERF_COUNT_SW_CPU_CLOCK: u64 = 0;
 const PERF_COUNT_SW_TASK_CLOCK: u64 = 1;
@@ -3928,8 +3933,11 @@ const PERF_COUNT_SW_DUMMY: u64 = 9;
 const PERF_SAMPLE_IP: u64 = 1 << 0;
 const PERF_SAMPLE_TID: u64 = 1 << 1;
 const PERF_SAMPLE_TIME: u64 = 1 << 2;
+const PERF_SAMPLE_ID: u64 = 1 << 3;
+const PERF_SAMPLE_STREAM_ID: u64 = 1 << 4;
 const PERF_SAMPLE_CPU: u64 = 1 << 7;
 const PERF_SAMPLE_PERIOD: u64 = 1 << 8;
+const PERF_SAMPLE_IDENTIFIER: u64 = 1 << 16;
 
 const PERF_RECORD_SAMPLE: u32 = 9;
 const PERF_RECORD_MISC_KERNEL: u16 = 1 << 0;
@@ -3951,6 +3959,10 @@ const PERF_VALID_FLAGS: u64 =
 const PERF_FORMAT_TOTAL_TIME_ENABLED: u64 = 1 << 0;
 const PERF_FORMAT_TOTAL_TIME_RUNNING: u64 = 1 << 1;
 const PERF_FORMAT_ID: u64 = 1 << 2;
+const PERF_FORMAT_GROUP: u64 = 1 << 3;
+
+const PERF_IOC_FLAG_GROUP: u64 = 1 << 0;
+const MAX_PERF_GROUP_MEMBERS: usize = 32;
 
 const PERF_EVENT_IOC_ENABLE: u64 = 0x2400;
 const PERF_EVENT_IOC_DISABLE: u64 = 0x2401;
@@ -3958,6 +3970,18 @@ const PERF_EVENT_IOC_RESET: u64 = 0x2403;
 const PERF_EVENT_IOC_PERIOD: u64 = 0x4008_2404;
 const PERF_EVENT_IOC_ID: u64 = 0x8008_2407;
 const PERF_EVENT_IOC_SET_BPF: u64 = 0x4004_2408;
+const PERF_EVENT_IOC_PAUSE_OUTPUT: u64 = 0x4004_2409;
+
+#[inline]
+fn validate_perf_hw_cache_config(config: u64) -> bool {
+    if (config & !0x00ff_ffff) != 0 {
+        return false;
+    }
+    let cache_id = config & 0xff; // 0..=6: L1D, L1I, LL, DTLB, ITLB, BPU, NODE
+    let op_id = (config >> 8) & 0xff; // 0..=2: READ, WRITE, PREFETCH
+    let result_id = (config >> 16) & 0xff; // 0..=1: ACCESS, MISS
+    cache_id <= 6 && op_id <= 2 && result_id <= 1
+}
 
 #[inline]
 fn read_tsc_u64() -> u64 {
@@ -4055,6 +4079,7 @@ impl PerfRingBacking {
     fn try_write_sample(
         &self,
         sample_type: u64,
+        event_id: u64,
         ip: u64,
         pid: u32,
         tid: u32,
@@ -4069,8 +4094,13 @@ impl PerfRingBacking {
         {
             return false;
         }
-        let mut record = [0u8; 64];
+        // Max record: 8B header + 8 fields * 8B = 72 bytes (fits in 96B).
+        let mut record = [0u8; 96];
         let mut len = 8usize;
+        if (sample_type & PERF_SAMPLE_IDENTIFIER) != 0 {
+            record[len..len + 8].copy_from_slice(&event_id.to_ne_bytes());
+            len += 8;
+        }
         if (sample_type & PERF_SAMPLE_IP) != 0 {
             record[len..len + 8].copy_from_slice(&ip.to_ne_bytes());
             len += 8;
@@ -4082,6 +4112,14 @@ impl PerfRingBacking {
         }
         if (sample_type & PERF_SAMPLE_TIME) != 0 {
             record[len..len + 8].copy_from_slice(&timestamp_ns.to_ne_bytes());
+            len += 8;
+        }
+        if (sample_type & PERF_SAMPLE_ID) != 0 {
+            record[len..len + 8].copy_from_slice(&event_id.to_ne_bytes());
+            len += 8;
+        }
+        if (sample_type & PERF_SAMPLE_STREAM_ID) != 0 {
+            record[len..len + 8].copy_from_slice(&event_id.to_ne_bytes());
             len += 8;
         }
         if (sample_type & PERF_SAMPLE_CPU) != 0 {
@@ -4242,16 +4280,19 @@ pub fn perf_on_timer_tick_sample(timestamp_ns: u64, pid: u64, rip: u64, cpu: u32
         if ticks % tick_stride != 0 {
             continue;
         }
-        if let Some(ring) = st.ring.get() {
-            let _ = ring.try_write_sample(
-                st.sample_type,
-                rip,
-                pid as u32,
-                pid as u32,
-                timestamp_ns,
-                cpu,
-                period,
-            );
+        if !st.paused_output.load(Ordering::Acquire) {
+            if let Some(ring) = st.ring.get() {
+                let _ = ring.try_write_sample(
+                    st.sample_type,
+                    st.id,
+                    rip,
+                    pid as u32,
+                    pid as u32,
+                    timestamp_ns,
+                    cpu,
+                    period,
+                );
+            }
         }
     }
 }
@@ -4284,17 +4325,20 @@ pub fn perf_on_pmu_overflow_sample(timestamp_ns: u64, pid: u64, rip: u64, cpu: u
         if st.target_cpu >= 0 && st.target_cpu as u32 != cpu {
             continue;
         }
-        if let Some(ring) = st.ring.get() {
-            let period = st.sample_period.load(Ordering::Acquire).max(1);
-            let _ = ring.try_write_sample(
-                st.sample_type,
-                rip,
-                pid as u32,
-                pid as u32,
-                timestamp_ns,
-                cpu,
-                period,
-            );
+        if !st.paused_output.load(Ordering::Acquire) {
+            if let Some(ring) = st.ring.get() {
+                let period = st.sample_period.load(Ordering::Acquire).max(1);
+                let _ = ring.try_write_sample(
+                    st.sample_type,
+                    st.id,
+                    rip,
+                    pid as u32,
+                    pid as u32,
+                    timestamp_ns,
+                    cpu,
+                    period,
+                );
+            }
         }
     }
 }
@@ -4329,17 +4373,20 @@ fn perf_on_tracepoint_hit(trace_id: u32, timestamp_ns: u64, cpu: u32) {
         }
         // lint-fetch-add: allow (monotonic tracepoint hit counter)
         st.tp_hits.fetch_add(1, Ordering::Relaxed);
-        if let Some(ring) = st.ring.get() {
-            let period = st.sample_period.load(Ordering::Acquire).max(1);
-            let _ = ring.try_write_sample(
-                st.sample_type,
-                0,
-                pid as u32,
-                pid as u32,
-                timestamp_ns,
-                cpu,
-                period,
-            );
+        if !st.paused_output.load(Ordering::Acquire) {
+            if let Some(ring) = st.ring.get() {
+                let period = st.sample_period.load(Ordering::Acquire).max(1);
+                let _ = ring.try_write_sample(
+                    st.sample_type,
+                    st.id,
+                    0,
+                    pid as u32,
+                    pid as u32,
+                    timestamp_ns,
+                    cpu,
+                    period,
+                );
+            }
         }
     }
 }
@@ -4369,6 +4416,9 @@ pub struct PerfEventState {
     pub tp_hits: AtomicU64,
     pub ring: spin::Once<PerfRingBacking>,
     pub attached_bpf: spin::Mutex<Option<Arc<BpfProgState>>>,
+    pub is_group_leader: bool,
+    pub paused_output: AtomicBool,
+    pub group_members: spin::Mutex<mm::AdmittedVec<alloc::sync::Weak<PerfEventState>>>,
 }
 
 /// Process-context owner of a `perf_event` FD: when the final user FD closes,
@@ -4406,11 +4456,23 @@ impl PerfEventState {
             PERF_TYPE_HARDWARE => {
                 let tsc = read_tsc_u64();
                 match self.config {
-                    PERF_COUNT_HW_CPU_CYCLES => tsc,
+                    PERF_COUNT_HW_CPU_CYCLES | PERF_COUNT_HW_REF_CPU_CYCLES => tsc,
                     PERF_COUNT_HW_INSTRUCTIONS => tsc / 2,
+                    PERF_COUNT_HW_BUS_CYCLES => tsc / 4,
                     PERF_COUNT_HW_BRANCH_INSTRUCTIONS => tsc / 8,
+                    PERF_COUNT_HW_CACHE_REFERENCES => tsc / 16,
                     PERF_COUNT_HW_BRANCH_MISSES => tsc / 128,
+                    PERF_COUNT_HW_CACHE_MISSES => tsc / 256,
                     _ => tsc,
+                }
+            }
+            PERF_TYPE_HW_CACHE => {
+                let tsc = read_tsc_u64();
+                let is_miss = ((self.config >> 16) & 0xff) == 1;
+                if is_miss {
+                    tsc / 256
+                } else {
+                    tsc / 16
                 }
             }
             PERF_TYPE_SOFTWARE => match self.config {
@@ -4420,7 +4482,14 @@ impl PerfEventState {
                 PERF_COUNT_SW_CONTEXT_SWITCHES => trace::counters::get_counter_total(
                     trace::counters::TraceCounter::ContextSwitches,
                 ),
-                PERF_COUNT_SW_CPU_MIGRATIONS | PERF_COUNT_SW_PAGE_FAULTS_MAJ => 0,
+                PERF_COUNT_SW_CPU_MIGRATIONS => {
+                    if self.target_cpu >= 0 {
+                        crate::process::cpu_task_migrations(self.target_cpu as usize)
+                    } else {
+                        crate::process::total_task_migrations()
+                    }
+                }
+                PERF_COUNT_SW_PAGE_FAULTS_MAJ => 0,
                 _ => 0,
             },
             PERF_TYPE_TRACEPOINT => self.tp_hits.load(Ordering::Acquire),
@@ -4466,7 +4535,7 @@ impl PerfEventState {
                     }
                 }
             },
-            PERF_TYPE_HARDWARE => {
+            PERF_TYPE_HARDWARE | PERF_TYPE_HW_CACHE => {
                 if self.enabled.load(Ordering::Acquire) {
                     let cur = self.sample_raw_counter();
                     self.accumulated_raw_counter
@@ -4510,6 +4579,61 @@ impl PerfEventState {
             self.accumulated_raw_counter
                 .fetch_add(rdelta, Ordering::AcqRel);
         }
+    }
+
+    fn live_group_members(&self) -> ([Option<Arc<PerfEventState>>; MAX_PERF_GROUP_MEMBERS], usize) {
+        let mut out: [Option<Arc<PerfEventState>>; MAX_PERF_GROUP_MEMBERS] =
+            core::array::from_fn(|_| None);
+        if !self.is_group_leader {
+            return (out, 0);
+        }
+        let mut count = 0usize;
+        let mut guard = self.group_members.lock();
+        let mut idx = 0usize;
+        while idx < guard.len() {
+            if let Some(member) = guard.as_slice()[idx].upgrade() {
+                if count < MAX_PERF_GROUP_MEMBERS {
+                    out[count] = Some(member);
+                    count += 1;
+                }
+                idx += 1;
+            } else {
+                let _ = guard.remove(idx);
+            }
+        }
+        (out, count)
+    }
+
+    fn apply_group_op(&self, op: impl Fn(&PerfEventState)) {
+        op(self);
+        if !self.is_group_leader {
+            return;
+        }
+        let (members, count) = self.live_group_members();
+        for member in members.iter().take(count).flatten() {
+            op(member);
+        }
+    }
+
+    fn add_group_member(&self, member: &Arc<PerfEventState>) -> Result<(), SyscallError> {
+        if !self.is_group_leader {
+            return Err(SyscallError::EINVAL);
+        }
+        let mut guard = self.group_members.lock();
+        let mut idx = 0usize;
+        while idx < guard.len() {
+            if guard.as_slice()[idx].strong_count() == 0 {
+                let _ = guard.remove(idx);
+            } else {
+                idx += 1;
+            }
+        }
+        if guard.len() >= MAX_PERF_GROUP_MEMBERS {
+            return Err(SyscallError::ENOSPC);
+        }
+        guard
+            .try_push(Arc::downgrade(member))
+            .map_err(|_| SyscallError::ENOMEM)
     }
 
     fn reset(&self) {
@@ -4700,6 +4824,48 @@ impl crate::process::FileOps for PerfEventFile {
         ) -> Result<usize, SyscallError> {
             let st = &*(ptr as *const PerfEventState);
             let (val, elapsed) = st.current_value();
+            if (st.read_format & PERF_FORMAT_GROUP) != 0 {
+                let (members, member_cnt) = st.live_group_members();
+                // Linux `PERF_FORMAT_GROUP`: nr, [time_enabled], [time_running],
+                // followed by (value, [id]) for the leader and every live member.
+                let mut words = [0u64; 3 + (1 + MAX_PERF_GROUP_MEMBERS) * 2];
+                let mut n = 0usize;
+                words[n] = (1 + member_cnt) as u64;
+                n += 1;
+                if (st.read_format & PERF_FORMAT_TOTAL_TIME_ENABLED) != 0 {
+                    words[n] = elapsed;
+                    n += 1;
+                }
+                if (st.read_format & PERF_FORMAT_TOTAL_TIME_RUNNING) != 0 {
+                    words[n] = elapsed;
+                    n += 1;
+                }
+                words[n] = val;
+                n += 1;
+                if (st.read_format & PERF_FORMAT_ID) != 0 {
+                    words[n] = st.id;
+                    n += 1;
+                }
+                for member in members.iter().take(member_cnt).flatten() {
+                    let (mval, _) = member.current_value();
+                    words[n] = mval;
+                    n += 1;
+                    if (st.read_format & PERF_FORMAT_ID) != 0 {
+                        words[n] = member.id;
+                        n += 1;
+                    }
+                }
+                let bytes_len = n * 8;
+                if buf.len() < bytes_len {
+                    return Err(SyscallError::ENOSPC);
+                }
+                let mut out = [0u8; (3 + (1 + MAX_PERF_GROUP_MEMBERS) * 2) * 8];
+                for (i, &w) in words[..n].iter().enumerate() {
+                    out[i * 8..i * 8 + 8].copy_from_slice(&w.to_ne_bytes());
+                }
+                commit(&out[..bytes_len])?;
+                return Ok(bytes_len);
+            }
             let mut words = [0u64; 4];
             let mut n = 1usize;
             words[0] = val;
@@ -4827,17 +4993,24 @@ pub(super) fn sys_perf_event_open(
         return Err(SyscallError::EACCES);
     }
 
-    if group_fd >= 0 {
-        let valid_group = crate::process::with_process_ref(caller_pid, |process| {
+    let group_leader = if group_fd >= 0 {
+        let leader = crate::process::with_process_ref(caller_pid, |process| {
             let proc = process.lock();
-            proc.get_fd(group_fd)
-                .is_some_and(|f| f.as_any().is::<PerfEventFile>())
+            proc.get_fd(group_fd).and_then(|f| {
+                f.as_any()
+                    .downcast_ref::<PerfEventFile>()
+                    .map(|pf| Arc::clone(&pf.owner.state))
+            })
         })
-        .unwrap_or(false);
-        if !valid_group {
-            return Err(SyscallError::EBADF);
+        .flatten()
+        .ok_or(SyscallError::EBADF)?;
+        if !leader.is_group_leader {
+            return Err(SyscallError::EINVAL);
         }
-    }
+        Some(leader)
+    } else {
+        None
+    };
 
     match ev_type {
         PERF_TYPE_HARDWARE => {
@@ -4845,10 +5018,19 @@ pub(super) fn sys_perf_event_open(
                 config,
                 PERF_COUNT_HW_CPU_CYCLES
                     | PERF_COUNT_HW_INSTRUCTIONS
+                    | PERF_COUNT_HW_CACHE_REFERENCES
+                    | PERF_COUNT_HW_CACHE_MISSES
                     | PERF_COUNT_HW_BRANCH_INSTRUCTIONS
                     | PERF_COUNT_HW_BRANCH_MISSES
+                    | PERF_COUNT_HW_BUS_CYCLES
+                    | PERF_COUNT_HW_REF_CPU_CYCLES
             ) {
                 return Err(SyscallError::EOPNOTSUPP);
+            }
+        }
+        PERF_TYPE_HW_CACHE => {
+            if !validate_perf_hw_cache_config(config) {
+                return Err(SyscallError::EINVAL);
             }
         }
         PERF_TYPE_SOFTWARE => {
@@ -4889,19 +5071,40 @@ pub(super) fn sys_perf_event_open(
         .unwrap_or(0);
 
     let init_raw = match ev_type {
-        PERF_TYPE_HARDWARE => match config {
-            PERF_COUNT_HW_CPU_CYCLES => read_tsc_u64(),
-            PERF_COUNT_HW_INSTRUCTIONS => read_tsc_u64() / 2,
-            PERF_COUNT_HW_BRANCH_INSTRUCTIONS => read_tsc_u64() / 8,
-            PERF_COUNT_HW_BRANCH_MISSES => read_tsc_u64() / 128,
-            _ => 0,
-        },
+        PERF_TYPE_HARDWARE => {
+            let tsc = read_tsc_u64();
+            match config {
+                PERF_COUNT_HW_CPU_CYCLES | PERF_COUNT_HW_REF_CPU_CYCLES => tsc,
+                PERF_COUNT_HW_INSTRUCTIONS => tsc / 2,
+                PERF_COUNT_HW_BUS_CYCLES => tsc / 4,
+                PERF_COUNT_HW_BRANCH_INSTRUCTIONS => tsc / 8,
+                PERF_COUNT_HW_CACHE_REFERENCES => tsc / 16,
+                PERF_COUNT_HW_BRANCH_MISSES => tsc / 128,
+                PERF_COUNT_HW_CACHE_MISSES => tsc / 256,
+                _ => 0,
+            }
+        }
+        PERF_TYPE_HW_CACHE => {
+            let tsc = read_tsc_u64();
+            if ((config >> 16) & 0xff) == 1 {
+                tsc / 256
+            } else {
+                tsc / 16
+            }
+        }
         PERF_TYPE_SOFTWARE => match config {
             PERF_COUNT_SW_PAGE_FAULTS | PERF_COUNT_SW_PAGE_FAULTS_MIN => {
                 trace::counters::get_counter_total(trace::counters::TraceCounter::PageFaults)
             }
             PERF_COUNT_SW_CONTEXT_SWITCHES => {
                 trace::counters::get_counter_total(trace::counters::TraceCounter::ContextSwitches)
+            }
+            PERF_COUNT_SW_CPU_MIGRATIONS => {
+                if cpu >= 0 {
+                    crate::process::cpu_task_migrations(cpu as usize)
+                } else {
+                    crate::process::total_task_migrations()
+                }
             }
             _ => 0,
         },
@@ -4932,8 +5135,15 @@ pub(super) fn sys_perf_event_open(
         tp_hits: AtomicU64::new(0),
         ring: spin::Once::new(),
         attached_bpf: spin::Mutex::new(None),
+        is_group_leader: group_leader.is_none(),
+        paused_output: AtomicBool::new(false),
+        group_members: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
     })
     .map_err(|_| SyscallError::ENOMEM)?;
+
+    if let Some(ref leader) = group_leader {
+        leader.add_group_member(&state)?;
+    }
 
     // Allocate `PerfEventFdOwner` BEFORE registering the strong global sampler slot so an
     // OOM here can never leak a slot in `ACTIVE_PERF_SAMPLERS`.
@@ -4973,15 +5183,31 @@ pub(super) fn try_security_fd_ioctl(fd: i32, cmd: u64, arg: u64) -> Option<Sysca
         Kind::Uffd(st) => handle_uffd_ioctl(&st, cmd, arg),
         Kind::Perf(st) => match cmd {
             PERF_EVENT_IOC_ENABLE => {
-                st.enable();
+                if (arg & PERF_IOC_FLAG_GROUP) != 0 {
+                    st.apply_group_op(PerfEventState::enable);
+                } else {
+                    st.enable();
+                }
                 Ok(0)
             }
             PERF_EVENT_IOC_DISABLE => {
-                st.disable();
+                if (arg & PERF_IOC_FLAG_GROUP) != 0 {
+                    st.apply_group_op(PerfEventState::disable);
+                } else {
+                    st.disable();
+                }
                 Ok(0)
             }
             PERF_EVENT_IOC_RESET => {
-                st.reset();
+                if (arg & PERF_IOC_FLAG_GROUP) != 0 {
+                    st.apply_group_op(PerfEventState::reset);
+                } else {
+                    st.reset();
+                }
+                Ok(0)
+            }
+            PERF_EVENT_IOC_PAUSE_OUTPUT => {
+                st.paused_output.store(arg != 0, Ordering::Release);
                 Ok(0)
             }
             PERF_EVENT_IOC_ID => {
@@ -5050,12 +5276,18 @@ const BPF_OBJ_GET: i32 = 7;
 const BPF_PROG_ATTACH: i32 = 8;
 const BPF_PROG_DETACH: i32 = 9;
 const BPF_PROG_TEST_RUN: i32 = 10;
+const BPF_PROG_GET_NEXT_ID: i32 = 11;
+const BPF_MAP_GET_NEXT_ID: i32 = 12;
+const BPF_PROG_GET_FD_BY_ID: i32 = 13;
+const BPF_MAP_GET_FD_BY_ID: i32 = 14;
 const BPF_OBJ_GET_INFO_BY_FD: i32 = 15;
 const BPF_BTF_LOAD: i32 = 18;
 const BPF_BTF_GET_FD_BY_ID: i32 = 19;
 const BPF_BTF_GET_NEXT_ID: i32 = 23;
 const BPF_LINK_CREATE: i32 = 28;
 const BPF_LINK_UPDATE: i32 = 29;
+const BPF_LINK_GET_FD_BY_ID: i32 = 30;
+const BPF_LINK_GET_NEXT_ID: i32 = 31;
 const BPF_LINK_DETACH: i32 = 34;
 
 const BPF_PROG_TYPE_SOCKET_FILTER: u32 = 1;
@@ -5097,7 +5329,13 @@ const BPF_MAX_CGROUP_ATTACHMENTS: usize = 128;
 
 const BPF_MAP_TYPE_HASH: u32 = 1;
 const BPF_MAP_TYPE_ARRAY: u32 = 2;
+const BPF_MAP_TYPE_LRU_HASH: u32 = 9;
 const BPF_MAP_TYPE_RINGBUF: u32 = 27;
+
+const BPF_RB_NO_WAKEUP: u64 = 1;
+const BPF_RB_FORCE_WAKEUP: u64 = 2;
+const BPF_MAX_LIVE_OBJECTS: usize = 256;
+const BPF_RINGBUF_MAX_RECORDS: usize = 1024;
 
 const BPF_ANY: u64 = 0;
 const BPF_NOEXIST: u64 = 1;
@@ -5282,6 +5520,78 @@ fn next_bpf_btf_id(start_id: u32) -> Option<u32> {
         .min()
 }
 
+/// Bounded weak-reference registries for live BPF maps, programs, and links
+/// backing `BPF_{MAP,PROG,LINK}_GET_{NEXT_ID,FD_BY_ID}`. Dead `Weak` entries are
+/// pruned on insert and lookup so closing the last FD frees objects with zero leak.
+static BPF_MAP_REGISTRY: spin::Mutex<mm::AdmittedVec<(u32, alloc::sync::Weak<BpfMapState>)>> =
+    spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess));
+static BPF_PROG_REGISTRY: spin::Mutex<mm::AdmittedVec<(u32, alloc::sync::Weak<BpfProgState>)>> =
+    spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess));
+static BPF_LINK_REGISTRY: spin::Mutex<mm::AdmittedVec<(u32, alloc::sync::Weak<BpfLinkState>)>> =
+    spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess));
+
+fn register_weak_bpf_obj<T>(
+    registry: &spin::Mutex<mm::AdmittedVec<(u32, alloc::sync::Weak<T>)>>,
+    id: u32,
+    obj: &Arc<T>,
+) -> Result<(), SyscallError> {
+    let mut reg = registry.lock();
+    let mut i = 0usize;
+    while i < reg.len() {
+        if reg.as_slice()[i].1.strong_count() == 0 {
+            let _ = reg.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    if reg.len() >= BPF_MAX_LIVE_OBJECTS {
+        return Err(SyscallError::ENOSPC);
+    }
+    reg.try_push((id, Arc::downgrade(obj)))
+        .map_err(|_| SyscallError::ENOMEM)
+}
+
+fn lookup_weak_bpf_obj<T>(
+    registry: &spin::Mutex<mm::AdmittedVec<(u32, alloc::sync::Weak<T>)>>,
+    id: u32,
+) -> Option<Arc<T>> {
+    let mut reg = registry.lock();
+    let mut found = None;
+    let mut i = 0usize;
+    while i < reg.len() {
+        if let Some(arc) = reg.as_slice()[i].1.upgrade() {
+            if reg.as_slice()[i].0 == id {
+                found = Some(arc);
+            }
+            i += 1;
+        } else {
+            let _ = reg.remove(i);
+        }
+    }
+    found
+}
+
+fn next_weak_bpf_id<T>(
+    registry: &spin::Mutex<mm::AdmittedVec<(u32, alloc::sync::Weak<T>)>>,
+    start_id: u32,
+) -> Option<u32> {
+    let mut reg = registry.lock();
+    let mut best: Option<u32> = None;
+    let mut i = 0usize;
+    while i < reg.len() {
+        if reg.as_slice()[i].1.strong_count() == 0 {
+            let _ = reg.remove(i);
+            continue;
+        }
+        let id = reg.as_slice()[i].0;
+        if id > start_id {
+            best = Some(best.map_or(id, |b| b.min(id)));
+        }
+        i += 1;
+    }
+    best
+}
+
 pub struct BpfMapState {
     pub id: u32,
     pub map_type: u32,
@@ -5291,6 +5601,25 @@ pub struct BpfMapState {
     pub map_flags: u32,
     pub name: [u8; 16],
     pub entries: spin::Mutex<mm::AdmittedVec<(mm::AdmittedVec<u8>, mm::AdmittedVec<u8>)>>,
+    pub ringbuf_bytes: AtomicU64,
+}
+
+impl BpfMapState {
+    /// Pop the oldest queued record from a `BPF_MAP_TYPE_RINGBUF` map.
+    pub fn ringbuf_pop(&self) -> Option<mm::AdmittedVec<u8>> {
+        if self.map_type != BPF_MAP_TYPE_RINGBUF {
+            return None;
+        }
+        let mut entries = self.entries.lock();
+        let (_, payload) = entries.remove(0)?;
+        let len = payload.len() as u64;
+        let _ = self
+            .ringbuf_bytes
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(len))
+            });
+        Some(payload)
+    }
 }
 
 pub struct BpfMapFile {
@@ -5350,9 +5679,19 @@ impl crate::ebpf::BpfMapRuntime for BpfMapState {
                 return false;
             }
         }
-        let entries = self.entries.lock();
-        if let Some((_, v)) = entries.as_slice().iter().find(|(k, _)| k.as_slice() == key) {
-            out.copy_from_slice(v.as_slice());
+        let mut entries = self.entries.lock();
+        if let Some(pos) = entries
+            .as_slice()
+            .iter()
+            .position(|(k, _)| k.as_slice() == key)
+        {
+            out.copy_from_slice(entries.as_slice()[pos].1.as_slice());
+            // Promote hit to MRU tail for LRU_HASH without reallocating.
+            if self.map_type == BPF_MAP_TYPE_LRU_HASH && pos + 1 < entries.len() {
+                if let Some(item) = entries.remove(pos) {
+                    let _ = entries.push_reserved(item);
+                }
+            }
             true
         } else if self.map_type == BPF_MAP_TYPE_ARRAY {
             out.fill(0);
@@ -5396,14 +5735,25 @@ impl crate::ebpf::BpfMapRuntime for BpfMapState {
             if flags == BPF_NOEXIST {
                 return SyscallError::EEXIST as i64;
             }
-            entries.as_mut_slice()[pos].1 = val_owned;
+            if self.map_type == BPF_MAP_TYPE_LRU_HASH && pos + 1 < entries.len() {
+                if let Some((existing_k, _)) = entries.remove(pos) {
+                    let _ = entries.push_reserved((existing_k, val_owned));
+                }
+            } else {
+                entries.as_mut_slice()[pos].1 = val_owned;
+            }
             return 0;
         }
         if flags == BPF_EXIST && self.map_type != BPF_MAP_TYPE_ARRAY {
             return SyscallError::ENOENT as i64;
         }
         if entries.len() >= self.max_entries as usize {
-            return SyscallError::E2BIG as i64;
+            if self.map_type == BPF_MAP_TYPE_LRU_HASH && !entries.is_empty() {
+                // Evict least-recently-used entry at front of queue.
+                let _ = entries.remove(0);
+            } else {
+                return SyscallError::E2BIG as i64;
+            }
         }
         if entries.try_push((key_owned, val_owned)).is_err() {
             return SyscallError::ENOMEM as i64;
@@ -5412,7 +5762,9 @@ impl crate::ebpf::BpfMapRuntime for BpfMapState {
     }
 
     fn delete_key(&self, key: &[u8]) -> i64 {
-        if self.map_type != BPF_MAP_TYPE_HASH || key.len() != self.key_size as usize {
+        if !matches!(self.map_type, BPF_MAP_TYPE_HASH | BPF_MAP_TYPE_LRU_HASH)
+            || key.len() != self.key_size as usize
+        {
             return SyscallError::EINVAL as i64;
         }
         let mut entries = self.entries.lock();
@@ -5424,6 +5776,31 @@ impl crate::ebpf::BpfMapRuntime for BpfMapState {
             return SyscallError::ENOENT as i64;
         };
         let _ = entries.remove(pos);
+        0
+    }
+
+    fn ringbuf_output(&self, data: &[u8], flags: u64) -> i64 {
+        if self.map_type != BPF_MAP_TYPE_RINGBUF
+            || data.is_empty()
+            || !matches!(flags, 0 | BPF_RB_NO_WAKEUP | BPF_RB_FORCE_WAKEUP)
+        {
+            return SyscallError::EINVAL as i64;
+        }
+        let Ok(payload) = mm::AdmittedVec::try_copy_from_slice(mm::HeapClass::CoreProcess, data)
+        else {
+            return SyscallError::ENOMEM as i64;
+        };
+        let empty_key = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        let mut entries = self.entries.lock();
+        let cur_bytes = self.ringbuf_bytes.load(Ordering::Acquire);
+        let new_bytes = cur_bytes.saturating_add(data.len() as u64);
+        if entries.len() >= BPF_RINGBUF_MAX_RECORDS || new_bytes > self.max_entries as u64 {
+            return SyscallError::EAGAIN as i64;
+        }
+        if entries.try_push((empty_key, payload)).is_err() {
+            return SyscallError::ENOMEM as i64;
+        }
+        self.ringbuf_bytes.store(new_bytes, Ordering::Release);
         0
     }
 }
@@ -5453,7 +5830,9 @@ impl BpfProgState {
             ctx_buf[16..16 + copy_n].copy_from_slice(&pkt[..copy_n]);
         }
         let ktime = crate::time::monotonic_ns();
-        let mut env = crate::ebpf::BpfExecEnv::new(self.bound_maps.as_slice(), ktime, 0, 0);
+        let cpu_id = cpu_local::current_cpu_id() as u32;
+        let mut env = crate::ebpf::BpfExecEnv::new(self.bound_maps.as_slice(), ktime, 0, 0)
+            .with_context(cpu_id, 0, [0u8; 16]);
         let ret = if let Some(ref jit) = self.jited_image {
             jit.execute(&ctx_buf, &mut env)
         } else {
@@ -6058,7 +6437,7 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             let mut name = [0u8; 16];
             name.copy_from_slice(&attr.raw[40..56]);
             match map_type {
-                BPF_MAP_TYPE_HASH => {
+                BPF_MAP_TYPE_HASH | BPF_MAP_TYPE_LRU_HASH => {
                     if key_size == 0
                         || key_size > BPF_MAX_KEY_BYTES
                         || value_size == 0
@@ -6102,8 +6481,10 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                 map_flags,
                 name,
                 entries: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+                ringbuf_bytes: AtomicU64::new(0),
             })
             .map_err(|_| SyscallError::ENOMEM)?;
+            register_weak_bpf_obj(&BPF_MAP_REGISTRY, id, &state)?;
             install_anon_security_fd(
                 BpfMapFile {
                     state,
@@ -6136,19 +6517,25 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                 }
             }
             let found_val = {
-                let entries = st.entries.lock();
+                let mut entries = st.entries.lock();
                 match entries
                     .as_slice()
                     .iter()
-                    .find(|(k, _)| k.as_slice() == key.as_slice())
+                    .position(|(k, _)| k.as_slice() == key.as_slice())
                 {
-                    Some((_, v)) => Some(
-                        mm::AdmittedVec::try_copy_from_slice(
+                    Some(pos) => {
+                        let copy = mm::AdmittedVec::try_copy_from_slice(
                             mm::HeapClass::CoreProcess,
-                            v.as_slice(),
+                            entries.as_slice()[pos].1.as_slice(),
                         )
-                        .map_err(|_| SyscallError::ENOMEM)?,
-                    ),
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                        if st.map_type == BPF_MAP_TYPE_LRU_HASH && pos + 1 < entries.len() {
+                            if let Some(item) = entries.remove(pos) {
+                                let _ = entries.push_reserved(item);
+                            }
+                        }
+                        Some(copy)
+                    }
                     None if st.map_type == BPF_MAP_TYPE_ARRAY => Some(
                         mm::AdmittedVec::try_zeroed(
                             mm::HeapClass::CoreProcess,
@@ -6210,14 +6597,24 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                 if flags == BPF_NOEXIST {
                     return Err(SyscallError::EEXIST);
                 }
-                entries.as_mut_slice()[pos].1 = val;
+                if st.map_type == BPF_MAP_TYPE_LRU_HASH && pos + 1 < entries.len() {
+                    if let Some((existing_k, _)) = entries.remove(pos) {
+                        let _ = entries.push_reserved((existing_k, val));
+                    }
+                } else {
+                    entries.as_mut_slice()[pos].1 = val;
+                }
                 return Ok(0);
             }
             if flags == BPF_EXIST && st.map_type != BPF_MAP_TYPE_ARRAY {
                 return Err(SyscallError::ENOENT);
             }
             if entries.len() >= st.max_entries as usize {
-                return Err(SyscallError::E2BIG);
+                if st.map_type == BPF_MAP_TYPE_LRU_HASH && !entries.is_empty() {
+                    let _ = entries.remove(0);
+                } else {
+                    return Err(SyscallError::E2BIG);
+                }
             }
             entries
                 .try_push((key, val))
@@ -6228,7 +6625,7 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             let map_fd = attr.u32_at(0) as i32;
             let key_ptr = attr.u64_at(8) as *const u8;
             let st = get_bpf_map_state_with_access(map_fd, true)?;
-            if st.map_type != BPF_MAP_TYPE_HASH {
+            if !matches!(st.map_type, BPF_MAP_TYPE_HASH | BPF_MAP_TYPE_LRU_HASH) {
                 return Err(SyscallError::EINVAL);
             }
             let mut key =
@@ -6430,6 +6827,7 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                 jited_len,
             })
             .map_err(|_| SyscallError::ENOMEM)?;
+            register_weak_bpf_obj(&BPF_PROG_REGISTRY, id, &state)?;
             install_anon_security_fd(BpfProgFile { state }, true)
         }
         BPF_PROG_TEST_RUN => {
@@ -6472,12 +6870,18 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             let pid = current_pid().ok_or(SyscallError::ESRCH)?;
             let creds = crate::process::current_credentials().ok_or(SyscallError::ESRCH)?;
             let uid_gid = ((creds.gid as u64) << 32) | (creds.uid as u64);
-            let pid_tgid = crate::process::with_process_ref(pid, |process| {
+            let (pid_tgid, cgroup_id, comm) = crate::process::with_process_ref(pid, |process| {
                 let proc = process.lock();
-                ((proc.tgid as u64) << 32) | (proc.pid as u64)
+                let pt = ((proc.tgid as u64) << 32) | (proc.pid as u64);
+                let mut comm_bytes = [0u8; 16];
+                let name_bytes = proc.name.as_bytes();
+                let n = name_bytes.len().min(15);
+                comm_bytes[..n].copy_from_slice(&name_bytes[..n]);
+                (pt, proc.cgroup_id, comm_bytes)
             })
             .ok_or(SyscallError::ESRCH)?;
 
+            let cpu_id = cpu_local::current_cpu_id() as u32;
             let start_ns = crate::time::monotonic_ns();
             let mut last_retval = 0u64;
             for _ in 0..repeat {
@@ -6487,7 +6891,8 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                     ktime,
                     pid_tgid,
                     uid_gid,
-                );
+                )
+                .with_context(cpu_id, cgroup_id, comm);
                 last_retval = if let Some(ref jit) = prog.jited_image {
                     jit.execute(&ctx_buf, &mut env)
                 } else {
@@ -6719,6 +7124,10 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                     return Err(SyscallError::ENOMEM);
                 }
             };
+            if let Err(err) = register_weak_bpf_obj(&BPF_LINK_REGISTRY, link_id, &state) {
+                state.detach();
+                return Err(err);
+            }
             install_anon_security_fd(BpfLinkFile { state }, true)
         }
         BPF_LINK_UPDATE => {
@@ -6935,6 +7344,76 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             let state = lookup_bpf_btf_by_id(btf_id).ok_or(SyscallError::ENOENT)?;
             install_anon_security_fd(BpfBtfFile { state }, true)
         }
+        BPF_PROG_GET_NEXT_ID => {
+            let start_id = attr.u32_at(0);
+            let next_id =
+                next_weak_bpf_id(&BPF_PROG_REGISTRY, start_id).ok_or(SyscallError::ENOENT)?;
+            if size >= 8 {
+                let out_ptr = (attr_ptr as usize)
+                    .checked_add(4)
+                    .ok_or(SyscallError::EFAULT)? as *mut u8;
+                copy_to_user(out_ptr, &next_id.to_ne_bytes())?;
+            }
+            Ok(0)
+        }
+        BPF_MAP_GET_NEXT_ID => {
+            let start_id = attr.u32_at(0);
+            let next_id =
+                next_weak_bpf_id(&BPF_MAP_REGISTRY, start_id).ok_or(SyscallError::ENOENT)?;
+            if size >= 8 {
+                let out_ptr = (attr_ptr as usize)
+                    .checked_add(4)
+                    .ok_or(SyscallError::EFAULT)? as *mut u8;
+                copy_to_user(out_ptr, &next_id.to_ne_bytes())?;
+            }
+            Ok(0)
+        }
+        BPF_LINK_GET_NEXT_ID => {
+            let start_id = attr.u32_at(0);
+            let next_id =
+                next_weak_bpf_id(&BPF_LINK_REGISTRY, start_id).ok_or(SyscallError::ENOENT)?;
+            if size >= 8 {
+                let out_ptr = (attr_ptr as usize)
+                    .checked_add(4)
+                    .ok_or(SyscallError::EFAULT)? as *mut u8;
+                copy_to_user(out_ptr, &next_id.to_ne_bytes())?;
+            }
+            Ok(0)
+        }
+        BPF_PROG_GET_FD_BY_ID => {
+            if !current_has_root_cap(CAP_SYS_ADMIN)? {
+                return Err(SyscallError::EPERM);
+            }
+            let prog_id = attr.u32_at(0);
+            let state =
+                lookup_weak_bpf_obj(&BPF_PROG_REGISTRY, prog_id).ok_or(SyscallError::ENOENT)?;
+            install_anon_security_fd(BpfProgFile { state }, true)
+        }
+        BPF_MAP_GET_FD_BY_ID => {
+            if !current_has_root_cap(CAP_SYS_ADMIN)? {
+                return Err(SyscallError::EPERM);
+            }
+            let map_id = attr.u32_at(0);
+            let open_flags = attr.u32_at(8);
+            if (open_flags & !(BPF_F_RDONLY | BPF_F_WRONLY)) != 0
+                || ((open_flags & BPF_F_RDONLY) != 0 && (open_flags & BPF_F_WRONLY) != 0)
+            {
+                return Err(SyscallError::EINVAL);
+            }
+            let readonly = (open_flags & BPF_F_RDONLY) != 0;
+            let state =
+                lookup_weak_bpf_obj(&BPF_MAP_REGISTRY, map_id).ok_or(SyscallError::ENOENT)?;
+            install_anon_security_fd(BpfMapFile { state, readonly }, true)
+        }
+        BPF_LINK_GET_FD_BY_ID => {
+            if !current_has_root_cap(CAP_SYS_ADMIN)? {
+                return Err(SyscallError::EPERM);
+            }
+            let link_id = attr.u32_at(0);
+            let state =
+                lookup_weak_bpf_obj(&BPF_LINK_REGISTRY, link_id).ok_or(SyscallError::ENOENT)?;
+            install_anon_security_fd(BpfLinkFile { state }, true)
+        }
         BPF_BTF_GET_NEXT_ID => {
             if !current_has_root_cap(CAP_SYS_ADMIN)? {
                 return Err(SyscallError::EPERM);
@@ -7072,5 +7551,135 @@ mod uring_wave4_tests {
         assert_eq!(found.id, state.id);
         assert_eq!(found.str_len, 8);
         assert!(next_bpf_btf_id(state.id - 1).is_some());
+    }
+
+    #[test]
+    fn bpf_lru_hash_ringbuf_weak_registry_and_perf_groups() {
+        use crate::ebpf::BpfMapRuntime;
+        mm::publish_heap_budgets();
+
+        // 1. BPF_MAP_TYPE_LRU_HASH: evicts LRU entry when full; lookup refreshes MRU order.
+        let lru = Arc::try_new(BpfMapState {
+            id: 9001,
+            map_type: BPF_MAP_TYPE_LRU_HASH,
+            key_size: 4,
+            value_size: 4,
+            max_entries: 2,
+            map_flags: 0,
+            name: [0u8; 16],
+            entries: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            ringbuf_bytes: AtomicU64::new(0),
+        })
+        .expect("lru map");
+        assert_eq!(
+            lru.update_copy(&1u32.to_ne_bytes(), &10u32.to_ne_bytes(), BPF_ANY),
+            0
+        );
+        assert_eq!(
+            lru.update_copy(&2u32.to_ne_bytes(), &20u32.to_ne_bytes(), BPF_ANY),
+            0
+        );
+        // Touch key 1 so key 2 becomes least-recently-used.
+        let mut val_out = [0u8; 4];
+        assert!(lru.lookup_copy(&1u32.to_ne_bytes(), &mut val_out));
+        assert_eq!(u32::from_ne_bytes(val_out), 10);
+        // Insert key 3 -> must evict key 2, keeping keys 1 and 3!
+        assert_eq!(
+            lru.update_copy(&3u32.to_ne_bytes(), &30u32.to_ne_bytes(), BPF_ANY),
+            0
+        );
+        assert!(!lru.lookup_copy(&2u32.to_ne_bytes(), &mut val_out));
+        assert!(lru.lookup_copy(&1u32.to_ne_bytes(), &mut val_out));
+        assert!(lru.lookup_copy(&3u32.to_ne_bytes(), &mut val_out));
+        assert_eq!(u32::from_ne_bytes(val_out), 30);
+        assert_eq!(lru.delete_key(&1u32.to_ne_bytes()), 0);
+        assert!(!lru.lookup_copy(&1u32.to_ne_bytes(), &mut val_out));
+
+        // 2. BPF_MAP_TYPE_RINGBUF output/pop and bounded capacity EAGAIN.
+        let rb = Arc::try_new(BpfMapState {
+            id: 9002,
+            map_type: BPF_MAP_TYPE_RINGBUF,
+            key_size: 0,
+            value_size: 0,
+            max_entries: 16,
+            map_flags: 0,
+            name: [0u8; 16],
+            entries: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            ringbuf_bytes: AtomicU64::new(0),
+        })
+        .expect("ringbuf map");
+        assert_eq!(rb.ringbuf_output(b"abcdefgh", 0), 0);
+        assert_eq!(rb.ringbuf_output(b"12345678", BPF_RB_NO_WAKEUP), 0);
+        // Ring is now at 16/16 bytes -> next output returns -EAGAIN.
+        assert_eq!(rb.ringbuf_output(b"x", 0), SyscallError::EAGAIN as i64);
+        assert_eq!(rb.ringbuf_output(b"x", 99), SyscallError::EINVAL as i64);
+        assert_eq!(rb.ringbuf_pop().expect("rec1").as_slice(), b"abcdefgh");
+        assert_eq!(rb.ringbuf_output(b"z", BPF_RB_FORCE_WAKEUP), 0);
+        assert_eq!(rb.ringbuf_pop().expect("rec2").as_slice(), b"12345678");
+        assert_eq!(rb.ringbuf_pop().expect("rec3").as_slice(), b"z");
+        assert!(rb.ringbuf_pop().is_none());
+
+        // 3. Weak live-object registry lookup, next_id, and auto-prune on drop.
+        let reg: spin::Mutex<mm::AdmittedVec<(u32, alloc::sync::Weak<BpfMapState>)>> =
+            spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess));
+        register_weak_bpf_obj(&reg, lru.id, &lru).expect("register lru");
+        register_weak_bpf_obj(&reg, rb.id, &rb).expect("register rb");
+        assert_eq!(next_weak_bpf_id(&reg, 0), Some(9001));
+        assert_eq!(next_weak_bpf_id(&reg, 9001), Some(9002));
+        assert_eq!(next_weak_bpf_id(&reg, 9002), None);
+        assert_eq!(lookup_weak_bpf_obj(&reg, 9001).expect("found").id, 9001);
+        drop(lru);
+        assert!(lookup_weak_bpf_obj(&reg, 9001).is_none());
+        assert_eq!(next_weak_bpf_id(&reg, 0), Some(9002));
+
+        // 4. Perf HW_CACHE config validation & group leader/member enable/disable/reset.
+        assert!(validate_perf_hw_cache_config(0)); // L1D | READ | ACCESS
+        assert!(validate_perf_hw_cache_config(6 | (2 << 8) | (1 << 16))); // NODE | PREFETCH | MISS
+        assert!(!validate_perf_hw_cache_config(7)); // invalid cache_id
+        assert!(!validate_perf_hw_cache_config(3 << 8)); // invalid op_id
+        assert!(!validate_perf_hw_cache_config(2 << 16)); // invalid result_id
+        assert!(!validate_perf_hw_cache_config(1 << 24)); // non-zero upper bits
+
+        let make_ev = |id: u64, is_leader: bool| {
+            Arc::try_new(PerfEventState {
+                id,
+                ev_type: PERF_TYPE_SOFTWARE,
+                config: PERF_COUNT_SW_CPU_CLOCK,
+                target_pid: None,
+                target_cpu: -1,
+                read_format: PERF_FORMAT_GROUP | PERF_FORMAT_ID,
+                exclude_user: false,
+                exclude_kernel: true,
+                sample_period: AtomicU64::new(0),
+                sample_type: 0,
+                sample_ticks: AtomicU64::new(0),
+                enabled: AtomicBool::new(false),
+                registered: AtomicBool::new(false),
+                hw_pmu_cpu: AtomicI32::new(-1),
+                base_ns: AtomicU64::new(0),
+                accumulated_ns: AtomicU64::new(0),
+                base_task_ns: AtomicU64::new(0),
+                accumulated_task_ns: AtomicU64::new(0),
+                base_raw_counter: AtomicU64::new(0),
+                accumulated_raw_counter: AtomicU64::new(0),
+                tp_hits: AtomicU64::new(0),
+                ring: spin::Once::new(),
+                attached_bpf: spin::Mutex::new(None),
+                is_group_leader: is_leader,
+                paused_output: AtomicBool::new(false),
+                group_members: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            })
+            .expect("perf event")
+        };
+        let leader = make_ev(501, true);
+        let child = make_ev(502, false);
+        leader.add_group_member(&child).expect("attach member");
+        assert_eq!(child.add_group_member(&leader), Err(SyscallError::EINVAL));
+        leader.apply_group_op(PerfEventState::enable);
+        assert!(leader.enabled.load(Ordering::Acquire));
+        assert!(child.enabled.load(Ordering::Acquire));
+        leader.apply_group_op(PerfEventState::disable);
+        assert!(!leader.enabled.load(Ordering::Acquire));
+        assert!(!child.enabled.load(Ordering::Acquire));
     }
 }
