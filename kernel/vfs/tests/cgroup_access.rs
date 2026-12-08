@@ -200,12 +200,20 @@ fn control_files_enforce_live_delegation_and_mapped_identity() {
             String::from_utf8(buf[..len].to_vec()).unwrap()
         };
 
-        // 1. `cgroup.kill` is hidden on root (CFTYPE_NOT_ON_ROOT).
-        assert_eq!(
-            fs.lookup(&root_dir, "cgroup.kill").err(),
-            Some(FsError::NotFound)
-        );
-        // Root `cpu.pressure` omits `full` line and rejects `full` trigger.
+        // 1. `cgroup.kill` & `memory.{min,low,oom.group}` are hidden on root (CFTYPE_NOT_ON_ROOT).
+        for hidden in [
+            "cgroup.kill",
+            "memory.min",
+            "memory.low",
+            "memory.oom.group",
+        ] {
+            assert_eq!(
+                fs.lookup(&root_dir, hidden).err(),
+                Some(FsError::NotFound),
+                "{hidden} must not exist on root cgroup"
+            );
+        }
+        // Root `cpu.pressure` omits `full` line and rejects `full` trigger & oversized payloads.
         let root_cpu_psi = fs.lookup(&root_dir, "cpu.pressure").unwrap();
         let root_cpu_txt = read_big(&root_cpu_psi);
         assert!(root_cpu_txt.contains("some avg10="));
@@ -214,6 +222,7 @@ fn control_files_enforce_live_delegation_and_mapped_identity() {
             root_cpu_psi.write_at(0, b"full 100000 1000000\n"),
             Err(FsError::Invalid)
         );
+        assert_eq!(root_cpu_psi.write_at(0, &[b' '; 65]), Err(FsError::Invalid));
         assert!(root_cpu_psi.write_at(0, b"some 100000 1000000\n").is_ok());
         assert_eq!(
             root_cpu_psi.write_at(1, b"some 100000 1000000\n"),

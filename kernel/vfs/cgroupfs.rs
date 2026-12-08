@@ -886,8 +886,16 @@ impl CgroupDirInode {
     fn lookup_child(&self, fs_id: u64, name: &str) -> Result<Arc<dyn Inode>, FsError> {
         // First, check if it's a control file
         if let Some(kind) = CtrlKind::from_filename(name) {
-            // Linux CFTYPE_NOT_ON_ROOT: `cgroup.kill` does not exist on root cgroup.
-            if self.cgroup_id == 0 && kind == CtrlKind::Kill {
+            // Linux CFTYPE_NOT_ON_ROOT: these control files do not exist on root cgroup.
+            if self.cgroup_id == 0
+                && matches!(
+                    kind,
+                    CtrlKind::Kill
+                        | CtrlKind::MemoryMin
+                        | CtrlKind::MemoryLow
+                        | CtrlKind::MemoryOomGroup
+                )
+            {
                 return Err(FsError::NotFound);
             }
             // Check if the required controller is enabled
@@ -956,7 +964,15 @@ impl CgroupDirInode {
         let mut selected = None;
         let mut visible = 0usize;
         for kind in CtrlKind::all().iter().copied() {
-            if self.cgroup_id == 0 && kind == CtrlKind::Kill {
+            if self.cgroup_id == 0
+                && matches!(
+                    kind,
+                    CtrlKind::Kill
+                        | CtrlKind::MemoryMin
+                        | CtrlKind::MemoryLow
+                        | CtrlKind::MemoryOomGroup
+                )
+            {
                 continue;
             }
             let enabled = kind
@@ -1708,9 +1724,10 @@ impl CgroupCtrlInode {
                     });
                 }
 
-                // Membership is committed; update destination memory.peak and release source copies.
-                cgroup::commit_memory_peak(self.cgroup_id);
+                // Membership is committed; release source copies FIRST so shared
+                // ancestors settle before updating destination `memory.peak` (no 2x spike).
                 cgroup::uncharge_memory(from_id, total_charged_bytes);
+                cgroup::commit_memory_peak(self.cgroup_id);
                 cgroup::uncharge_fds(from_id, fd_count);
 
                 // This `cgroup.procs` write is the THIRD live
@@ -1942,6 +1959,9 @@ impl CgroupCtrlInode {
                 Ok(())
             }
             CtrlKind::MemoryMin => {
+                if self.cgroup_id == 0 {
+                    return Err(FsError::Invalid);
+                }
                 let min = if data == "max" {
                     u64::MAX
                 } else {
@@ -1955,6 +1975,9 @@ impl CgroupCtrlInode {
                 Ok(())
             }
             CtrlKind::MemoryLow => {
+                if self.cgroup_id == 0 {
+                    return Err(FsError::Invalid);
+                }
                 let low = if data == "max" {
                     u64::MAX
                 } else {
@@ -1968,6 +1991,9 @@ impl CgroupCtrlInode {
                 Ok(())
             }
             CtrlKind::MemoryOomGroup => {
+                if self.cgroup_id == 0 {
+                    return Err(FsError::Invalid);
+                }
                 let enable = match data {
                     "0" => false,
                     "1" => true,
@@ -2118,6 +2144,13 @@ impl Inode for CgroupCtrlInode {
                 | CtrlKind::MemoryPressure
                 | CtrlKind::IoPressure
         ) && offset != 0
+        {
+            return Err(FsError::Invalid);
+        }
+        if matches!(
+            self.kind,
+            CtrlKind::CpuPressure | CtrlKind::MemoryPressure | CtrlKind::IoPressure
+        ) && (data.is_empty() || data.len() > 64)
         {
             return Err(FsError::Invalid);
         }

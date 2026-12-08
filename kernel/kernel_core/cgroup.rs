@@ -627,6 +627,8 @@ impl FaultMemoryCharge {
             .map_err(|_| FaultChargeError::Overflow)?;
 
         let mut charged_len = 0usize;
+        let mut charged_len = 0usize;
+        let mut high_breached = false;
         for index in 0..self.chain_len {
             let Some(node) = self.chain_node(index) else {
                 self.rollback_delta(bytes, charged_len);
@@ -644,12 +646,7 @@ impl FaultMemoryCharge {
                     node.stats.update_memory_peak(new);
                     if high.is_some_and(|limit| new > limit) {
                         node.stats.record_memory_high();
-                        record_psi_stall_hierarchical(
-                            self.origin_node(),
-                            PsiResource::Memory,
-                            1_000_000,
-                            0,
-                        );
+                        high_breached = true;
                     }
                 }
                 Err(_) => {
@@ -657,6 +654,9 @@ impl FaultMemoryCharge {
                     return Err(FaultChargeError::Overflow);
                 }
             }
+        }
+        if high_breached {
+            record_psi_stall_hierarchical(self.origin_node(), PsiResource::Memory, 1_000_000, 0);
         }
 
         self.charged_bytes = new_total;
@@ -1803,7 +1803,8 @@ static THROTTLE_EXPIRY_TRACKERS: [crate::sched_policy::PerCpuDeadlineTracker; cp
 /// Arm the per-CPU cgroup throttle replenishment tracker on `cpu` for `until_ns`.
 #[inline]
 pub fn note_throttle_expiry_on_cpu(cpu: usize, until_ns: u64) {
-    if until_ns == 0 || cpu >= cpu_local::MAX_CPUS {
+    // Ignore sentinel values: 0 = unthrottled, u64::MAX = frozen-only (woken explicitly on thaw).
+    if until_ns == 0 || until_ns == u64::MAX || cpu >= cpu_local::MAX_CPUS {
         return;
     }
     THROTTLE_EXPIRY_TRACKERS[cpu].note(until_ns);
@@ -2682,6 +2683,9 @@ impl CgroupNode {
         let mut eff_cpu_max: Option<(u64, u64)> = None;
         let mut eff_memory_max: Option<u64> = None;
         let mut eff_memory_high: Option<u64> = None;
+        let mut eff_memory_min: u64 = 0;
+        let mut eff_memory_low: u64 = 0;
+        let mut has_non_root_ancestor = false;
         let mut eff_pids_max: Option<u64> = None;
         let mut eff_io_bps: Option<u64> = None;
         let mut eff_io_iops: Option<u64> = None;
@@ -2726,6 +2730,21 @@ impl CgroupNode {
             if let Some(v) = al.memory_high {
                 if v != u64::MAX {
                     eff_memory_high = Some(eff_memory_high.map_or(v, |e: u64| e.min(v)));
+                }
+            }
+            // Hierarchical protection boundary (non-root ancestors only): a delegated
+            // cgroup cannot grant itself more memory.min/low protection than every
+            // non-root ancestor has granted it (default 0 when no non-root ancestor).
+            if ancestor.id != 0 {
+                let amin = al.memory_min.unwrap_or(0);
+                let alow = al.memory_low.unwrap_or(0);
+                if !has_non_root_ancestor {
+                    eff_memory_min = amin;
+                    eff_memory_low = alow;
+                    has_non_root_ancestor = true;
+                } else {
+                    eff_memory_min = eff_memory_min.min(amin);
+                    eff_memory_low = eff_memory_low.min(alow);
                 }
             }
             if let Some(v) = al.pids_max {
@@ -2798,6 +2817,19 @@ impl CgroupNode {
                 if high == u64::MAX || high > ehigh {
                     return Err(CgroupError::PermissionDenied);
                 }
+            }
+        }
+
+        // memory.min / memory.low: delegated callers cannot grant OOM protection
+        // beyond their effective non-root ancestor protection (0 on delegation root).
+        if let Some(min_val) = updated.memory_min {
+            if min_val > eff_memory_min {
+                return Err(CgroupError::PermissionDenied);
+            }
+        }
+        if let Some(low_val) = updated.memory_low {
+            if low_val > eff_memory_low {
+                return Err(CgroupError::PermissionDenied);
             }
         }
 
@@ -3490,6 +3522,15 @@ impl CgroupNode {
                 return Err(CgroupError::ControllerDisabled);
             }
         }
+        if updated.memory_min.is_some()
+            || updated.memory_low.is_some()
+            || updated.memory_oom_group.is_some()
+        {
+            // Linux CFTYPE_NOT_ON_ROOT: protection & oom.group apply to non-root cgroups only.
+            if self.id == 0 {
+                return Err(CgroupError::InvalidLimit);
+            }
+        }
         if updated.memory_max.is_some()
             || updated.memory_high.is_some()
             || updated.memory_min.is_some()
@@ -3789,13 +3830,34 @@ impl CgroupNode {
             let Some(node) = lookup_cgroup(cid) else {
                 continue;
             };
-            {
-                let procs = node.processes.lock();
-                for &tid in procs.iter() {
-                    if pids.try_push(tid).is_err() {
-                        return Err(CgroupError::OutOfMemory);
+            // Reserve space in `pids` outside `node.processes.lock()` so we never
+            // invoke Level-4 heap admission while holding a Level-5 cgroup mutex.
+            let mut needed = node.processes.lock().len();
+            loop {
+                if needed != 0 {
+                    let target_cap = pids
+                        .len()
+                        .checked_add(needed)
+                        .ok_or(CgroupError::OutOfMemory)?;
+                    if pids.capacity() < target_cap {
+                        let prepared =
+                            PreparedAdmittedVecCapacity::try_new(HeapClass::Cgroup, target_cap)
+                                .map_err(|_| CgroupError::OutOfMemory)?;
+                        pids.install_prepared(prepared)
+                            .map_err(|_| CgroupError::OutOfMemory)?;
                     }
                 }
+                let procs = node.processes.lock();
+                if pids.capacity().saturating_sub(pids.len()) < procs.len() {
+                    needed = procs.len();
+                    drop(procs);
+                    continue;
+                }
+                for &tid in procs.iter() {
+                    pids.push_reserved(tid)
+                        .map_err(|_| CgroupError::OutOfMemory)?;
+                }
+                break;
             }
             let children = node.children()?;
             for &child_id in children.as_slice() {
@@ -6861,23 +6923,45 @@ pub enum MemoryProtection {
     MinProtected,
 }
 
-/// Lock-free, non-blocking check of whether `cgroup_id` (or an ancestor) is currently
-/// protected by `memory.min` or `memory.low`. Safe to call from OOM snapshot paths.
+/// Lock-free, non-blocking check of whether `cgroup_id` is currently protected
+/// by hierarchical `memory.min` or `memory.low`.
+///
+/// Matches Linux cgroup v2 (`mm/page_counter.c`): root (`id == 0`) carries no
+/// protection, and effective `emin`/`elow` is hierarchically bounded by EVERY
+/// non-root ancestor along the path (`emin = min(self.min, parent.emin)`), so a
+/// child cannot grant itself protection unless every non-root ancestor grants it
+/// and remains within its own protection threshold.
 pub fn memory_protection_state(cgroup_id: CgroupId) -> MemoryProtection {
-    let mut cursor = try_lookup_cgroup(cgroup_id);
-    let mut tier = MemoryProtection::None;
+    if cgroup_id == 0 {
+        return MemoryProtection::None;
+    }
+    let Some(origin) = try_lookup_cgroup(cgroup_id) else {
+        return MemoryProtection::None;
+    };
+    let origin_cur = origin.stats.memory_current.load(Ordering::Acquire);
+    let mut eff_min = u64::MAX;
+    let mut eff_low = u64::MAX;
+    let mut min_satisfied = true;
+    let mut low_satisfied = true;
+    let mut cursor = Some(origin);
     let mut depth: u32 = 0;
     while let Some(cgroup) = cursor {
-        if cgroup.controllers.contains(CgroupControllers::MEMORY) {
-            let cur = cgroup.stats.memory_current.load(Ordering::Acquire);
-            let min_lim = cgroup.memory_min_atomic.load(Ordering::Acquire);
-            if min_lim != 0 && cur <= min_lim {
-                return MemoryProtection::MinProtected;
-            }
-            let low_lim = cgroup.memory_low_atomic.load(Ordering::Acquire);
-            if low_lim != 0 && cur <= low_lim {
-                tier = MemoryProtection::LowProtected;
-            }
+        if cgroup.id == 0 {
+            break;
+        }
+        if !cgroup.controllers.contains(CgroupControllers::MEMORY) {
+            return MemoryProtection::None;
+        }
+        let cur = cgroup.stats.memory_current.load(Ordering::Acquire);
+        let min_lim = cgroup.memory_min_atomic.load(Ordering::Acquire);
+        let low_lim = cgroup.memory_low_atomic.load(Ordering::Acquire);
+        eff_min = eff_min.min(min_lim);
+        eff_low = eff_low.min(low_lim);
+        if min_lim == 0 || cur > min_lim {
+            min_satisfied = false;
+        }
+        if low_lim == 0 || cur > low_lim {
+            low_satisfied = false;
         }
         if depth >= MAX_CGROUP_DEPTH {
             break;
@@ -6885,13 +6969,29 @@ pub fn memory_protection_state(cgroup_id: CgroupId) -> MemoryProtection {
         depth = depth.saturating_add(1);
         cursor = cgroup.parent();
     }
-    tier
+    if min_satisfied && eff_min != 0 && origin_cur <= eff_min {
+        MemoryProtection::MinProtected
+    } else if low_satisfied && eff_low != 0 && origin_cur <= eff_low {
+        MemoryProtection::LowProtected
+    } else {
+        MemoryProtection::None
+    }
 }
 
-/// Non-blocking recording of a `memory.low` protection breach on `cgroup_id`.
+/// Non-blocking hierarchical recording of a `memory.low` protection breach
+/// across `cgroup_id` and its `MEMORY`-enabled ancestors up to root.
 pub fn record_memory_low_event(cgroup_id: CgroupId) {
-    if let Some(cgroup) = try_lookup_cgroup(cgroup_id) {
-        cgroup.stats.record_memory_low();
+    let mut cursor = try_lookup_cgroup(cgroup_id);
+    let mut depth: u32 = 0;
+    while let Some(cgroup) = cursor {
+        if cgroup.controllers.contains(CgroupControllers::MEMORY) {
+            cgroup.stats.record_memory_low();
+        }
+        if depth >= MAX_CGROUP_DEPTH {
+            break;
+        }
+        depth = depth.saturating_add(1);
+        cursor = cgroup.parent();
     }
 }
 
@@ -6933,10 +7033,12 @@ pub fn on_oom_kill_event(cgroup_id: CgroupId, victim_pid: usize, exit_code: i32)
     let mut peer_count = 0usize;
     let mut node_stack: [Option<CgroupArc>; MAX_OOM_PEERS] = core::array::from_fn(|_| None);
     let mut stack_len = 1usize;
+    let mut visited = 0usize;
     node_stack[0] = Some(group_node);
 
-    while stack_len > 0 && peer_count < MAX_OOM_PEERS {
+    while stack_len > 0 && peer_count < MAX_OOM_PEERS && visited < MAX_CGROUPS {
         stack_len -= 1;
+        visited += 1;
         let Some(node) = node_stack[stack_len].take() else {
             continue;
         };
@@ -6946,7 +7048,7 @@ pub fn on_oom_kill_event(cgroup_id: CgroupId, victim_pid: usize, exit_code: i32)
                     break;
                 }
                 if let Ok(pid) = usize::try_from(tid) {
-                    if pid != 0 && pid != victim_pid {
+                    if pid > 1 && pid != victim_pid {
                         peer_pids[peer_count] = pid;
                         peer_count += 1;
                     }
@@ -6970,11 +7072,22 @@ pub fn on_oom_kill_event(cgroup_id: CgroupId, victim_pid: usize, exit_code: i32)
     for &pid in &peer_pids[..peer_count] {
         if let Some(Some(proc_arc)) = crate::process::try_get_process(pid) {
             let post = if let Some(mut proc) = proc_arc.try_lock() {
-                let p = crate::process::request_process_exit_locked(&mut proc, exit_code, now_tick);
-                if p != crate::process::FatalExitPost::None {
-                    proc.group_fatal = true;
+                // Match Linux `oom_kill_memcg_member`: never kill init (PID/TGID 1),
+                // kernel threads (`memory_space == 0`), or OOM-immune tasks (`oom_score_adj <= -1000`).
+                if proc.pid <= 1
+                    || proc.tgid <= 1
+                    || proc.memory_space == 0
+                    || proc.oom_score_adj <= -1000
+                {
+                    crate::process::FatalExitPost::None
+                } else {
+                    let p =
+                        crate::process::request_process_exit_locked(&mut proc, exit_code, now_tick);
+                    if p != crate::process::FatalExitPost::None {
+                        proc.group_fatal = true;
+                    }
+                    p
                 }
-                p
             } else {
                 crate::process::FatalExitPost::None
             };
@@ -9728,10 +9841,46 @@ mod cgroup_limit_tests {
         assert_eq!(lim.memory_oom_group, Some(true));
 
         try_charge_memory(child.id(), 4096).expect("charge 4096");
+        // Child has memory.min=0 while parent has 4096 -> hierarchical emin = 0 (unprotected)!
+        assert_eq!(memory_protection_state(child.id()), MemoryProtection::None);
+        // Once child also sets memory.min=4096 (<= parent's 4096), both are within min -> MinProtected.
+        child
+            .set_limit(CgroupLimits {
+                memory_min: Some(4096),
+                memory_low: Some(6144),
+                ..Default::default()
+            })
+            .expect("set child memory min/low");
         assert_eq!(
             memory_protection_state(child.id()),
             MemoryProtection::MinProtected
         );
+        // Delegated boundary check must block raising memory.min/low above parent's protection,
+        // and root cgroup must reject memory_min/low/oom_group (CFTYPE_NOT_ON_ROOT).
+        assert_eq!(
+            child.check_limit_boundary(&CgroupLimits {
+                memory_min: Some(u64::MAX),
+                ..Default::default()
+            }),
+            Err(CgroupError::PermissionDenied)
+        );
+        assert_eq!(
+            parent.check_limit_boundary(&CgroupLimits {
+                memory_min: Some(4096),
+                ..Default::default()
+            }),
+            Err(CgroupError::PermissionDenied)
+        );
+        assert_eq!(
+            root_cgroup().set_limit(CgroupLimits {
+                memory_min: Some(4096),
+                ..Default::default()
+            }),
+            Err(CgroupError::InvalidLimit)
+        );
+        // note_throttle_expiry_on_cpu must ignore u64::MAX frozen sentinel (no leaked slot).
+        note_throttle_expiry_on_cpu(0, u64::MAX);
+        assert!(!poll_throttle_replenishment(u64::MAX));
         assert_eq!(child.get_stats().memory_peak, 4096);
         assert_eq!(parent.get_stats().memory_peak, 4096);
         // Rejected over-limit charge must NOT bump memory.peak, MUST propagate memory PSI

@@ -474,7 +474,7 @@ pub(super) fn sys_cgroup_attach(
             _ => SyscallError::EAGAIN,
         });
     }
-    if let Err(error) = cgroup::try_charge_memory(cgroup_id, total_charged_bytes) {
+    if let Err(error) = cgroup::try_charge_memory_precharge(cgroup_id, total_charged_bytes) {
         cgroup::uncharge_fds(cgroup_id, fd_count);
         return Err(match error {
             cgroup::CgroupError::NotFound => SyscallError::ENOENT,
@@ -495,9 +495,10 @@ pub(super) fn sys_cgroup_attach(
         };
     }
 
-    // Membership is committed. Release the source copies only now, keeping all
-    // precommit windows conservative (over-counted) rather than permissive.
+    // Membership is committed. Release the source copies FIRST so shared
+    // ancestors settle before updating destination `memory.peak` (no 2x spike).
     cgroup::uncharge_memory(from_id, total_charged_bytes);
+    cgroup::commit_memory_peak(cgroup_id);
     cgroup::uncharge_fds(from_id, fd_count);
 
     // Land any contention-deferred CPU-quota debt on the old cgroup

@@ -27223,6 +27223,8 @@ pub fn oom_snapshot() -> Option<mm::OomProcessInfo> {
     let mut best_unprotected_score = i64::MIN;
     let mut best_low_protected: Option<(mm::OomProcessInfo, crate::cgroup::CgroupId)> = None;
     let mut best_low_protected_score = i64::MIN;
+    let mut best_min_protected: Option<mm::OomProcessInfo> = None;
+    let mut best_min_protected_score = i64::MIN;
 
     for process in table.iter().flatten() {
         let proc = match process.try_lock() {
@@ -27233,11 +27235,9 @@ pub fn oom_snapshot() -> Option<mm::OomProcessInfo> {
             continue;
         }
 
-        // Respect cgroup v2 memory.min (hard protection) and memory.low (best-effort protection).
+        // Respect cgroup v2 memory.min (hard protection) and memory.low (best-effort
+        // protection), keeping a fallback tier so OOM recovery can never livelock.
         let protection = crate::cgroup::memory_protection_state(proc.cgroup_id);
-        if protection == crate::cgroup::MemoryProtection::MinProtected {
-            continue;
-        }
 
         let rss_pages = {
             let mm_state = match proc.mm.try_lock() {
@@ -27269,14 +27269,25 @@ pub fn oom_snapshot() -> Option<mm::OomProcessInfo> {
             is_kernel_thread: proc.memory_space == 0,
         };
         let score = mm::score_oom_process(&candidate);
-        if protection == crate::cgroup::MemoryProtection::LowProtected {
-            if score > best_low_protected_score {
-                best_low_protected_score = score;
-                best_low_protected = Some((candidate, cgroup_id));
+        match protection {
+            crate::cgroup::MemoryProtection::None => {
+                if score > best_unprotected_score {
+                    best_unprotected_score = score;
+                    best_unprotected = Some(candidate);
+                }
             }
-        } else if score > best_unprotected_score {
-            best_unprotected_score = score;
-            best_unprotected = Some(candidate);
+            crate::cgroup::MemoryProtection::LowProtected => {
+                if score > best_low_protected_score {
+                    best_low_protected_score = score;
+                    best_low_protected = Some((candidate, cgroup_id));
+                }
+            }
+            crate::cgroup::MemoryProtection::MinProtected => {
+                if score > best_min_protected_score {
+                    best_min_protected_score = score;
+                    best_min_protected = Some(candidate);
+                }
+            }
         }
     }
 
@@ -27286,7 +27297,7 @@ pub fn oom_snapshot() -> Option<mm::OomProcessInfo> {
         crate::cgroup::record_memory_low_event(cgroup_id);
         Some(candidate)
     } else {
-        None
+        best_min_protected
     }
 }
 
