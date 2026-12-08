@@ -939,23 +939,127 @@ define_paranoid_idt_stub_no_err!(nmi_stub, nmi_handler);
 define_paranoid_idt_stub_no_err!(machine_check_stub, machine_check_handler);
 define_paranoid_idt_stub_err!(double_fault_stub, double_fault_handler);
 
-// Hardware IRQs & IPIs (all without hardware error code; timer uses timer_interrupt_stub)
-define_idt_stub_no_err!(keyboard_interrupt_stub, keyboard_interrupt_handler);
-define_idt_stub_no_err!(mouse_interrupt_stub, mouse_interrupt_handler);
-define_idt_stub_no_err!(
+/// Hardware IRQ/IPI naked stub with Linux x86-64 `call_on_irqstack` semantics:
+/// after saving GPRs and establishing kernel GS + KPTI CR3, switches `RSP` onto
+/// this CPU's dedicated 16 KiB `HARDIRQ_STACK` (`gs:[PERCPU_HARDIRQ_STACK_TOP_OFFSET]`)
+/// when not already on it (`gs:[PERCPU_HARDIRQ_STACK_IN_USE_OFFSET] == 0`), so
+/// hardware interrupts and IPIs never consume the interrupted task's kernel stack.
+macro_rules! define_hw_irq_stub {
+    ($(#[$meta:meta])* $stub:ident, $body:ident) => {
+        $(#[$meta])*
+        #[unsafe(naked)]
+        unsafe extern "C" fn $stub() -> ! {
+            core::arch::naked_asm!(
+                "push rax",
+                "push rbx",
+                "push rcx",
+                "push rdx",
+                "push rsi",
+                "push rdi",
+                "push rbp",
+                "push r8",
+                "push r9",
+                "push r10",
+                "push r11",
+                "push r12",
+                "push r13",
+                "push r14",
+                "push r15",
+                // CS sits at [rsp + IRQ_GPR_FRAME_BYTES + 8] (no hardware error code).
+                "mov rax, [rsp + {gpr_bytes} + 8]",
+                "test al, 3",
+                "jz 1f",
+                "swapgs",
+                "lfence",
+                "mov rax, qword ptr gs:[{percpu_kpti_kernel_cr3}]",
+                "test rax, rax",
+                "jz 1f",
+                "cmp rax, qword ptr gs:[{percpu_kpti_user_cr3}]",
+                "je 1f",
+                "mov cr3, rax",
+                "1:",
+                // rdi = &mut InterruptStackFrameValue (lives on the interrupted stack).
+                "lea rdi, [rsp + {gpr_bytes}]",
+                "mov rbp, rsp",
+                // Switch to this CPU's dedicated hardirq stack if initialized & idle.
+                "xor r12d, r12d",
+                "mov rax, qword ptr gs:[{percpu_hardirq_top}]",
+                "test rax, rax",
+                "jz 10f",
+                "cmp qword ptr gs:[{percpu_hardirq_in_use}], 0",
+                "jne 10f",
+                "mov qword ptr gs:[{percpu_hardirq_in_use}], 1",
+                "mov r12d, 1",
+                "mov rsp, rax",
+                "jmp 11f",
+                "10:",
+                "and rsp, -16",
+                "11:",
+                "cld",
+                "call {body}",
+                "mov rsp, rbp",
+                "test r12d, r12d",
+                "jz 12f",
+                "mov qword ptr gs:[{percpu_hardirq_in_use}], 0",
+                "12:",
+                "mov rax, [rsp + {gpr_bytes} + 8]",
+                "test al, 3",
+                "jz 2f",
+                "mov rax, qword ptr gs:[{percpu_kpti_user_cr3}]",
+                "test rax, rax",
+                "jz 3f",
+                "cmp rax, qword ptr gs:[{percpu_kpti_kernel_cr3}]",
+                "je 3f",
+                "mov cr3, rax",
+                "3:",
+                "swapgs",
+                "2:",
+                "pop r15",
+                "pop r14",
+                "pop r13",
+                "pop r12",
+                "pop r11",
+                "pop r10",
+                "pop r9",
+                "pop r8",
+                "pop rbp",
+                "pop rdi",
+                "pop rsi",
+                "pop rdx",
+                "pop rcx",
+                "pop rbx",
+                "pop rax",
+                "iretq",
+                gpr_bytes = const IRQ_GPR_FRAME_BYTES,
+                percpu_kpti_kernel_cr3 = const crate::syscall::PERCPU_KPTI_KERNEL_CR3_OFFSET,
+                percpu_kpti_user_cr3 = const crate::syscall::PERCPU_KPTI_USER_CR3_OFFSET,
+                percpu_hardirq_top = const crate::syscall::PERCPU_HARDIRQ_STACK_TOP_OFFSET,
+                percpu_hardirq_in_use = const crate::syscall::PERCPU_HARDIRQ_STACK_IN_USE_OFFSET,
+                body = sym $body,
+            );
+        }
+    };
+}
+
+// Hardware IRQs & IPIs (all without hardware error code; timer uses timer_interrupt_stub).
+// Every normal hardware IRQ/IPI runs on this CPU's dedicated 16 KiB HARDIRQ_STACK.
+define_hw_irq_stub!(keyboard_interrupt_stub, keyboard_interrupt_handler);
+define_hw_irq_stub!(mouse_interrupt_stub, mouse_interrupt_handler);
+define_hw_irq_stub!(
     #[cfg(feature = "iommu_device_probe")]
     iommu_probe_irq_stub,
     iommu_probe_irq
 );
-define_idt_stub_no_err!(serial_interrupt_stub, serial_interrupt_handler);
-define_idt_stub_no_err!(reschedule_ipi_stub, reschedule_ipi_handler);
-define_idt_stub_no_err!(tlb_shootdown_ipi_stub, tlb_shootdown_ipi_handler);
+define_hw_irq_stub!(serial_interrupt_stub, serial_interrupt_handler);
+define_hw_irq_stub!(reschedule_ipi_stub, reschedule_ipi_handler);
+define_hw_irq_stub!(tlb_shootdown_ipi_stub, tlb_shootdown_ipi_handler);
 define_idt_stub_no_err!(panic_ipi_stub, panic_ipi_handler);
 define_idt_stub_no_err!(spurious_interrupt_stub, spurious_interrupt_handler);
-define_idt_stub_no_err!(pmu_overflow_stub, pmu_overflow_handler);
+define_hw_irq_stub!(pmu_overflow_stub, pmu_overflow_handler);
 
 // PCI MSI / MSI-X vectors (0x40..0x50): 16 SWAPGS+KPTI-safe naked stubs with
-// SMAP restoration (`clac_if_smap`), IRQ context tracking, and FPU save/restore.
+// per-CPU HARDIRQ_STACK switching, SMAP restoration (`clac_if_smap`), IRQ
+// context tracking, and FPU save/restore.
 macro_rules! define_msi_irq_entry {
     ($stub:ident, $body:ident, $slot:expr) => {
         extern "C" fn $body(_frame: &mut InterruptStackFrameValue) {
@@ -970,7 +1074,7 @@ macro_rules! define_msi_irq_entry {
             }
             current_cpu().irq_exit();
         }
-        define_idt_stub_no_err!($stub, $body);
+        define_hw_irq_stub!($stub, $body);
     };
 }
 
@@ -2639,17 +2743,46 @@ unsafe extern "C" fn timer_interrupt_stub() -> ! {
         "je 1f",
         "mov cr3, rax",
         "1:",
-        // rdi = &mut IrqGprFrame (current rsp, r15 at the lowest address).
-        "mov rdi, rsp",
-        // rsi = &mut InterruptStackFrameValue (just above the pushed GPRs).
-        "lea rsi, [rsp + {gpr_bytes}]",
-        // Align the stack to 16 bytes for the SysV C call (preserve the real rsp in rbp).
+        // Phase 1: execute the pure hard-IRQ tick body (`timer_hardirq_body`) on
+        // this CPU's dedicated 16 KiB HARDIRQ_STACK (mirroring Linux x86-64
+        // `call_on_irqstack`), so Ring-0 timer ticks never consume the interrupted
+        // task's kernel stack. `rdi = &mut InterruptStackFrameValue`.
+        "lea rdi, [rsp + {gpr_bytes}]",
         "mov rbp, rsp",
+        "xor r12d, r12d",
+        "mov rax, qword ptr gs:[{percpu_hardirq_top}]",
+        "test rax, rax",
+        "jz 10f",
+        "cmp qword ptr gs:[{percpu_hardirq_in_use}], 0",
+        "jne 10f",
+        "mov qword ptr gs:[{percpu_hardirq_in_use}], 1",
+        "mov r12d, 1",
+        "mov rsp, rax",
+        "jmp 11f",
+        "10:",
         "and rsp, -16",
-        "call {body}",
+        "11:",
+        "cld",
+        "call {hardirq_body}",
         "mov rsp, rbp",
-        // Restore user GS if we swapped.
-        // Reload CS after the call because RAX is caller-clobbered.
+        "test r12d, r12d",
+        "jz 12f",
+        "mov qword ptr gs:[{percpu_hardirq_in_use}], 0",
+        "12:",
+        // Phase 2: only when returning to Ring-3 (CS.RPL == 3), run user-exit work
+        // (pending exit, signal delivery, rseq, ptrace stop, preemption) back on
+        // the task's own kernel stack so `switch_context` never saves HARDIRQ_STACK.
+        "mov rax, [rsp + {gpr_bytes} + 8]",
+        "test al, 3",
+        "jz 2f",
+        "mov rdi, rsp",
+        "lea rsi, [rsp + {gpr_bytes}]",
+        "and rsp, -16",
+        "cld",
+        "call {user_exit_body}",
+        "mov rsp, rbp",
+        // Re-verify hardware-frame CS.RPL directly adjacent to KPTI user-CR3
+        // restore + swapgs (defense-in-depth and satisfies mitigation_check.py).
         "mov rax, [rsp + {gpr_bytes} + 8]",
         "test al, 3",
         "jz 2f",
@@ -2683,7 +2816,10 @@ unsafe extern "C" fn timer_interrupt_stub() -> ! {
         gpr_bytes = const IRQ_GPR_FRAME_BYTES,
         percpu_kpti_kernel_cr3 = const crate::syscall::PERCPU_KPTI_KERNEL_CR3_OFFSET,
         percpu_kpti_user_cr3 = const crate::syscall::PERCPU_KPTI_USER_CR3_OFFSET,
-        body = sym timer_interrupt_body,
+        percpu_hardirq_top = const crate::syscall::PERCPU_HARDIRQ_STACK_TOP_OFFSET,
+        percpu_hardirq_in_use = const crate::syscall::PERCPU_HARDIRQ_STACK_IN_USE_OFFSET,
+        hardirq_body = sym timer_hardirq_body,
+        user_exit_body = sym timer_irq_exit_user,
     );
 }
 
@@ -2843,15 +2979,10 @@ unsafe fn capture_irq_sigframe_fpu(pid: usize) -> [u8; FXSAVE_SIZE] {
     result
 }
 
-/// The timer IRQ Rust body, called by `timer_interrupt_stub` with the
-/// saved GPR file and the hardware InterruptStackFrame. This is the former
-/// `timer_interrupt_handler` body VERBATIM (the hardware frame is read via `isf` instead
-/// of the `extern "x86-interrupt"` `stack_frame` argument). SLICE 3b consumes `gpr` to
-/// build a preemptive signal frame.
-extern "C" fn timer_interrupt_body(
-    gpr: &mut IrqGprFrame,
-    isf: &mut x86_64::structures::idt::InterruptStackFrameValue,
-) {
+/// Phase 1 of timer IRQ: pure hard-IRQ tick accounting + EOI, executed on this
+/// CPU's dedicated 16 KiB `HARDIRQ_STACK`. Always returns cleanly without
+/// switching tasks or terminating processes.
+extern "C" fn timer_hardirq_body(isf: &mut x86_64::structures::idt::InterruptStackFrameValue) {
     let stack_frame = isf;
     // Immediately restore SMAP protection
     clac_if_smap();
@@ -2939,57 +3070,71 @@ extern "C" fn timer_interrupt_body(
         apic::lapic_eoi();
     }
 
-    // 检查是否即将返回用户态（RPL == 3）
-    // CS 的低 2 位是请求特权级 (RPL)
-    let returning_to_user = (stack_frame.code_segment.0 & 0x3) == 3;
+    // Restore FPU state before returning from the hard-IRQ stack.
+    unsafe {
+        irq_restore_fpu();
+    }
 
-    // 【关键修复】返回用户态前仅标记需要调度，避免在中断栈上直接 switch_context
-    // 在中断上下文中调用 switch_context 会导致：
-    // 1. 使用中断栈而非进程内核栈
-    // 2. 没有正确的 iret 降权路径
-    // 实际调度延迟到安全路径（syscall 返回）执行
-    if returning_to_user {
-        let mut retry_pending_exit = false;
-        // Check pending_kill before returning to user-mode.
-        if let Some(pid) = current_pid() {
-            match kernel_core::process::try_defer_pending_process_exit(pid) {
-                kernel_core::process::IrqExitDefer::Queued => {
-                    // Queue claim, pending consumption, and provisional
-                    // Zombie publication are one exact-PCB try-lock transaction.
-                    unsafe {
-                        irq_restore_fpu();
-                    }
-                    current_cpu().irq_exit();
+    // Mark leaving hard-IRQ context before switching back to the task stack.
+    current_cpu().irq_exit();
+}
 
-                    x86_interrupts::disable();
-                    kernel_core::process::activate_memory_space(0, Some(0));
+/// Phase 2 of timer IRQ (Ring-3 returns only): executed back on the task's own
+/// kernel stack after `timer_hardirq_body` has finished EOI and left the
+/// per-CPU `HARDIRQ_STACK`. Mirrors Linux `irqentry_exit_to_user_mode()`.
+extern "C" fn timer_irq_exit_user(
+    gpr: &mut IrqGprFrame,
+    isf: &mut x86_64::structures::idt::InterruptStackFrameValue,
+) {
+    let stack_frame = isf;
+    clac_if_smap();
+    debug_assert!(!current_cpu().in_irq());
+    debug_assert!(!x86_interrupts::are_enabled());
 
-                    // A bounded local selection may legitimately miss because
-                    // a queue/PCB is contended or the runnable task lies in a
-                    // later cursor window. Stay on boot CR3, allow interrupts,
-                    // and retry after each wake. Deferred teardown is gated by
-                    // `on_cpu`, so this kernel stack remains pinned until a
-                    // replacement context has actually been saved.
-                    loop {
-                        kernel_core::force_reschedule_from_irq();
-                        x86_64::instructions::interrupts::enable_and_hlt();
-                        x86_interrupts::disable();
-                    }
+    // Protect user FPU/XMM state across pending-exit, exec-handoff, signal, and rseq checks.
+    unsafe {
+        irq_save_fpu();
+    }
+
+    let mut retry_pending_exit = false;
+    // Check pending_kill before returning to user-mode.
+    if let Some(pid) = current_pid() {
+        match kernel_core::process::try_defer_pending_process_exit(pid) {
+            kernel_core::process::IrqExitDefer::Queued => {
+                // Queue claim, pending consumption, and provisional
+                // Zombie publication are one exact-PCB try-lock transaction.
+                // Already back on the task's own kernel stack with `irq_count == 0`.
+                unsafe {
+                    irq_restore_fpu();
                 }
-                kernel_core::process::IrqExitDefer::Retry => retry_pending_exit = true,
-                kernel_core::process::IrqExitDefer::NoRequest => {}
+                x86_interrupts::disable();
+                kernel_core::process::activate_memory_space(0, Some(0));
+
+                // A bounded local selection may legitimately miss because
+                // a queue/PCB is contended or the runnable task lies in a
+                // later cursor window. Stay on boot CR3, allow interrupts,
+                // and retry after each wake. Deferred teardown is gated by
+                // `on_cpu`, so this kernel stack remains pinned until a
+                // replacement context has actually been saved.
+                loop {
+                    kernel_core::force_reschedule_from_irq();
+                    x86_64::instructions::interrupts::enable_and_hlt();
+                    x86_interrupts::disable();
+                }
             }
+            kernel_core::process::IrqExitDefer::Retry => retry_pending_exit = true,
+            kernel_core::process::IrqExitDefer::NoRequest => {}
         }
+    }
+
+    {
         // IRQ-context signal delivery hook.
         // INVARIANT FOR FUTURE EDITS (FIX B): This hook site requires: (1) the
         // syscall-path signal-frame build (maybe_deliver_signal Phase 2/3) completes
         // entirely at Ring-0 with no SYSRET-to-user before in_signal_handler=true
         // (see INVARIANT comment at syscall.rs:6966), and (2) the timer IRQ delivers
-        // ONLY when interrupting Ring-3 (RPL==3 gate: `returning_to_user` at line 1477).
-        // If kernel-mode preemption is ever added, a delivery-in-progress interlock
-        // (e.g. an atomic flag checked here + set by maybe_deliver_signal Phase 2)
-        // becomes MANDATORY to prevent double-delivery (IRQ hook + syscall-path both
-        // mid-build). Today the RPL==3 + in_signal_handler exclusion is airtight.
+        // ONLY when interrupting Ring-3 (RPL==3 gate: `timer_irq_exit_user` is
+        // called exclusively when CS.RPL == 3).
         //
         // exec step 2: a group leader holding an exec handed over by a
         // non-leader is sent to the trampoline instead (after the pending-exit
@@ -3101,13 +3246,10 @@ extern "C" fn timer_interrupt_body(
         }
     }
 
-    // Restore FPU state before returning from IRQ
+    // Restore FPU state before enabling interrupts for soft-progress / ptrace.
     unsafe {
         irq_restore_fpu();
     }
-
-    // Mark leaving IRQ context
-    current_cpu().irq_exit();
 
     // VT-d fault progress: a syscall-free Ring-3 workload must not starve
     // blocking fault containment forever. EOI and FPU restoration are complete,
@@ -3116,7 +3258,7 @@ extern "C" fn timer_interrupt_body(
     // level-triggered callback snapshot, then restore IF=0 before the existing
     // IRQ-return scheduler/IRET path. A nested timer interrupts CPL0 and therefore
     // cannot recurse into this CPL3-only soft progress point.
-    if returning_to_user {
+    {
         debug_assert!(!current_cpu().in_irq());
         debug_assert!(!x86_interrupts::are_enabled());
         x86_interrupts::enable();
@@ -3269,7 +3411,7 @@ extern "C" fn timer_interrupt_body(
     // The scheduler must not re-enable interrupts, or we reintroduce the race. We use
     // x86_interrupts::without_interrupts() which is a no-op when IRQs are already disabled,
     // ensuring the scheduler runs with IRQs off.
-    if returning_to_user && current_cpu().need_resched.load(Ordering::Acquire) {
+    if current_cpu().need_resched.load(Ordering::Acquire) {
         x86_interrupts::without_interrupts(|| {
             kernel_core::scheduler_hook::force_reschedule_from_irq();
         });

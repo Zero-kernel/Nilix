@@ -317,6 +317,14 @@ pub struct SyscallPerCpu {
     /// querying `current_cpu_id()` or indexing `PER_CPU_TSS`. Stored within the
     /// existing 128-byte aligned struct padding.
     pub kernel_rsp0: u64,
+    /// Top of this CPU's dedicated 28 KiB hardware IRQ stack (pre-computed at
+    /// `init_syscall_percpu` from `gdt::hardirq_stack_top(cpu_id)`). Mirrors
+    /// Linux x86-64 `hardirq_stack_ptr` (`arch/x86/kernel/irq_64.c`).
+    pub hardirq_stack_top: u64,
+    /// Reentrancy guard for this CPU's hardware IRQ stack (0 = on task stack,
+    /// 1 = already switched onto `hardirq_stack_top`). Keeps nested/early-boot
+    /// interrupts safe while occupying the final 8 bytes of the 128-byte struct.
+    pub hardirq_stack_in_use: u64,
 }
 
 impl SyscallPerCpu {
@@ -336,6 +344,8 @@ impl SyscallPerCpu {
             per_cpu_data_ptr: 0,
             dr_dirty: 1,
             kernel_rsp0: 0,
+            hardirq_stack_top: 0,
+            hardirq_stack_in_use: 0,
         }
     }
 }
@@ -418,6 +428,10 @@ pub const PERCPU_PER_CPU_DATA_PTR_OFFSET: usize = 88;
 pub const PERCPU_DR_DIRTY_OFFSET: usize = 96;
 /// Offset of cached `kernel_rsp0` in SyscallPerCpu (mirror of `PER_CPU_TSS[cpu].rsp0`).
 pub const PERCPU_KERNEL_RSP0_OFFSET: usize = 104;
+/// Offset of `hardirq_stack_top` in SyscallPerCpu (Linux `hardirq_stack_ptr` equivalent).
+pub const PERCPU_HARDIRQ_STACK_TOP_OFFSET: usize = 112;
+/// Offset of `hardirq_stack_in_use` in SyscallPerCpu (0 = task stack, 1 = on hardirq stack).
+pub const PERCPU_HARDIRQ_STACK_IN_USE_OFFSET: usize = 120;
 
 // Compile-time assertions that the offsets match the struct layout.
 // If SyscallPerCpu is reordered, these will produce a build error.
@@ -481,6 +495,15 @@ const _: () = {
     assert!(
         core::mem::offset_of!(SyscallPerCpu, dr_dirty) == PERCPU_DR_DIRTY_OFFSET,
         "PERCPU_DR_DIRTY_OFFSET does not match struct layout"
+    );
+    assert!(
+        core::mem::offset_of!(SyscallPerCpu, hardirq_stack_top) == PERCPU_HARDIRQ_STACK_TOP_OFFSET,
+        "PERCPU_HARDIRQ_STACK_TOP_OFFSET does not match struct layout"
+    );
+    assert!(
+        core::mem::offset_of!(SyscallPerCpu, hardirq_stack_in_use)
+            == PERCPU_HARDIRQ_STACK_IN_USE_OFFSET,
+        "PERCPU_HARDIRQ_STACK_IN_USE_OFFSET does not match struct layout"
     );
     assert!(
         core::mem::size_of::<SyscallPerCpu>() == 128,
@@ -1069,6 +1092,8 @@ pub unsafe fn init_syscall_percpu(cpu_id: usize) {
     );
     SYSCALL_PERCPU[cpu_id].dr_dirty = 0;
     SYSCALL_PERCPU[cpu_id].kernel_rsp0 = gdt::get_kernel_stack().as_u64();
+    SYSCALL_PERCPU[cpu_id].hardirq_stack_top = gdt::hardirq_stack_top(cpu_id);
+    SYSCALL_PERCPU[cpu_id].hardirq_stack_in_use = 0;
 
     // Program kernel GS base to point to this CPU's SyscallPerCpu
     // After SWAPGS, GS:0 will point to SYSCALL_PERCPU[cpu_id]
@@ -1947,5 +1972,17 @@ mod tests {
         assert!(syscall_rcx_is_kernel_origin(0xffff_8000_0000_0000));
         // Non-canonical values with bit 47 set are fail-closed as well.
         assert!(syscall_rcx_is_kernel_origin(0x0000_8000_0000_0000));
+    }
+
+    #[test]
+    fn hardirq_stack_percpu_layout_and_bounds() {
+        assert_eq!(core::mem::size_of::<SyscallPerCpu>(), 128);
+        assert_eq!(PERCPU_HARDIRQ_STACK_TOP_OFFSET, 112);
+        assert_eq!(PERCPU_HARDIRQ_STACK_IN_USE_OFFSET, 120);
+        assert_eq!(crate::gdt::HARDIRQ_STACK_SIZE, 8 * 4096);
+        let top0 = crate::gdt::hardirq_stack_top(0);
+        assert_ne!(top0, 0);
+        assert_eq!(top0 & 0xF, 0);
+        assert_eq!(crate::gdt::hardirq_stack_top(crate::gdt::MAX_CPUS), 0);
     }
 }
