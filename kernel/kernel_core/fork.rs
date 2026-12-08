@@ -3214,20 +3214,29 @@ pub fn try_fault_in_elf_demand_range_for_pid(
         if proc.state == crate::process::ProcessState::Terminated || proc.memory_space == 0 {
             return 0;
         }
+        let root_phys = proc.memory_space as u64;
+        let user_root_phys = proc.user_memory_space as u64;
         let mm = proc.mm.lock();
         let Some(segs) = mm.elf_demand_segments.as_deref() else {
             return 0;
         };
         exec_gen = mm.mm_exec_gen;
-        let mut va = page_start;
-        while va < page_end && batch_len < batch.len() {
-            if let Some(seg) = segs.iter().find(|s| va >= s.page_base && va < s.page_end) {
-                if !is_write || seg.prot_write {
-                    batch[batch_len] = va;
-                    batch_len += 1;
+        unsafe {
+            mm::page_table::with_user_root_manager_sync(root_phys, user_root_phys, |mgr| {
+                let mut va = page_start;
+                while va < page_end && batch_len < batch.len() {
+                    if let Some(seg) = segs.iter().find(|s| va >= s.page_base && va < s.page_end) {
+                        if (!is_write || seg.prot_write)
+                            && mgr.translate_with_flags(VirtAddr::new(va as u64)).is_none()
+                        {
+                            batch[batch_len] = va;
+                            batch_len += 1;
+                        }
+                    }
+                    va += 4096;
                 }
-            }
-            va += 4096;
+                ((), false)
+            });
         }
     }
     let mut faulted = 0usize;

@@ -135,13 +135,26 @@ static long read_self_vmrss_kb(void) {
     return strtol(p, NULL, 10);
 }
 
-static int run_demand_child(const char *tag) {
+static int run_demand_child(const char *tag, const char *self_path) {
     /* 0. Snapshot VmRSS before touching any of the 144 KiB .rodata/.data/.bss
      *    payload pages. Under eager loading VmRSS would already include them;
      *    under demand-paged ELF loading VmRSS grows dynamically by >= 96 KiB. */
     long rss_before = read_self_vmrss_kb();
     if (rss_before < 0) {
         fail("demand-child", "failed reading initial VmRSS from /proc/self/status");
+    }
+
+    /* 0b. Verify Linux deny_write_access: while demand-paged ELF is active,
+     *     opening the backing binary for write or truncating it must fail EBUSY. */
+    errno = 0;
+    int wfd = open(self_path, O_WRONLY);
+    if (wfd >= 0 || errno != EBUSY) {
+        if (wfd >= 0) close(wfd);
+        fail("demand-child", "open(O_WRONLY) on active demand ELF did not fail EBUSY");
+    }
+    errno = 0;
+    if (truncate(self_path, 0) == 0 || errno != EBUSY) {
+        fail("demand-child", "truncate() on active demand ELF did not fail EBUSY");
     }
 
     /* 1. Ring-0 copy_user_cstring fault-in on untouched .rodata page */
@@ -775,13 +788,20 @@ static void test_demand_paged_elf(const char *self_path) {
     copy_file(self_path, "/tmp_p3/demand_probe");
     spawn_demand_child("/tmp_p3/demand_probe", "tmpfs");
 
+    /* 3. Once the demand-paged child exits, write access must be restored cleanly. */
+    int rwfd = open("/tmp_p3/demand_probe", O_WRONLY);
+    if (rwfd < 0) {
+        fail("demand-elf", "open(O_WRONLY) failed after demand child exited");
+    }
+    close(rwfd);
+
     printf("PHASE4-DEMAND-ELF-OK\n");
     fflush(stdout);
 }
 
 int main(int argc, char **argv) {
     if (argc >= 3 && strcmp(argv[1], "--demand-child") == 0) {
-        return run_demand_child(argv[2]);
+        return run_demand_child(argv[2], argv[0]);
     }
 
     const char *self_path = (argc >= 1 && argv[0] && argv[0][0] == '/')

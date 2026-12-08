@@ -341,8 +341,30 @@ fn try_open_demand_exec_image(
     if stat.size < DEMAND_ELF_MIN_BYTES
         || stat.size > max as u64
         || mount.fs.is_userspace_blocking()
+        || mount.fs.fs_type() == "overlay"
+        || setid.setuid.is_some()
+        || setid.setgid.is_some()
+        || lsm::ima_mode() != lsm::ImaMode::Disabled
         || inode.has_writable_shared_mappings()
     {
+        return Ok(None);
+    }
+    // Acquire Linux `deny_write_access` (`i_writecount < 0`) BEFORE reading
+    // the header prefix so no concurrent or subsequent writer/truncator or
+    // writable MAP_SHARED mapping can mutate unfaulted pages after execve.
+    // Fall back to eager snapshotting if a writable FD is already open (EBUSY)
+    // or the filesystem does not implement per-inode write-denial (EOPNOTSUPP).
+    let backing = match crate::traits::VfsMmapBacking::try_new_exec_backing(
+        Arc::clone(inode),
+        Arc::clone(mount),
+        stat.size,
+    ) {
+        Ok(b) => b,
+        Err(SyscallError::EBUSY | SyscallError::EOPNOTSUPP) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let live_stat = inode.stat().map_err(fs_error_to_syscall)?;
+    if live_stat.size != stat.size {
         return Ok(None);
     }
     let want = (stat.size as usize).min(4096);
@@ -369,11 +391,6 @@ fn try_open_demand_exec_image(
         .map_err(|_| SyscallError::ENOMEM)?;
     // lint-fallible: PREALLOCATED(try_reserve_exact(read_total))
     prefix.extend_from_slice(&buf[..read_total]);
-    let backing = crate::traits::VfsMmapBacking::try_new_exec_backing(
-        Arc::clone(inode),
-        Arc::clone(mount),
-        stat.size,
-    )?;
     Ok(Some(kernel_core::ExecImage::from_file_backing(
         backing,
         stat.size as usize,
@@ -4819,7 +4836,9 @@ impl Vfs {
         if stat.mode.is_dir() {
             return Err(FsError::IsDir);
         }
-        if kernel_core::swap::is_active_swap_inode(stat.dev, stat.ino) {
+        if resolved.inode.is_write_denied()
+            || kernel_core::swap::is_active_swap_inode(stat.dev, stat.ino)
+        {
             return Err(FsError::Busy);
         }
         if euid != 0 {
@@ -11606,7 +11625,9 @@ impl Vfs {
         if !stat.mode.is_file() {
             return Err(FsError::Invalid);
         }
-        if kernel_core::swap::is_active_swap_inode(stat.dev, stat.ino) {
+        if resolved.inode.is_write_denied()
+            || kernel_core::swap::is_active_swap_inode(stat.dev, stat.ino)
+        {
             return Err(FsError::Busy);
         }
         if !context.permits(&stat, false, true, false) {

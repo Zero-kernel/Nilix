@@ -1112,6 +1112,9 @@ pub struct RamFsInode {
     /// files, not just memfds) so `ExecImageCache` stays coherent across direct
     /// userspace stores.
     writable_shared_maps: AtomicUsize,
+    /// Linux `i_writecount`: `> 0` for writable open FDs, `< 0` while write-denied
+    /// by active demand-paged executable mappings.
+    write_count: core::sync::atomic::AtomicI32,
     meta: RwLock<Meta>,
     /// Lock-free atomic mirrors of `meta.mode.perm` and `(meta.uid, meta.gid)`
     /// updated under `self.meta.write()` in `setattr()` for zero-lock directory
@@ -1317,6 +1320,7 @@ impl RamFsInode {
             cache_id: 0,
             has_cached_pages: AtomicBool::new(false),
             writable_shared_maps: AtomicUsize::new(0),
+            write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
@@ -1372,6 +1376,7 @@ impl RamFsInode {
             cache_id,
             has_cached_pages: AtomicBool::new(false),
             writable_shared_maps: AtomicUsize::new(0),
+            write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
@@ -1421,6 +1426,7 @@ impl RamFsInode {
             cache_id,
             has_cached_pages: AtomicBool::new(false),
             writable_shared_maps: AtomicUsize::new(0),
+            write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
@@ -1469,6 +1475,7 @@ impl RamFsInode {
             cache_id: 0,
             has_cached_pages: AtomicBool::new(false),
             writable_shared_maps: AtomicUsize::new(0),
+            write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
@@ -1511,6 +1518,7 @@ impl RamFsInode {
             cache_id: 0,
             has_cached_pages: AtomicBool::new(false),
             writable_shared_maps: AtomicUsize::new(0),
+            write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
@@ -1564,6 +1572,7 @@ impl RamFsInode {
             cache_id: 0,
             has_cached_pages: AtomicBool::new(false),
             writable_shared_maps: AtomicUsize::new(0),
+            write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
@@ -1624,6 +1633,7 @@ impl RamFsInode {
             cache_id: 0,
             has_cached_pages: AtomicBool::new(false),
             writable_shared_maps: AtomicUsize::new(0),
+            write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
@@ -2222,6 +2232,12 @@ impl Inode for RamFsInode {
         }
 
         let inode: Arc<dyn Inode> = self;
+        let prepared = if flags.is_writable() && !flags.is_path() {
+            let guard = crate::traits::InodeWriteGuard::try_acquire(&inode)?;
+            prepared.with_inode_write_guard(Some(guard))
+        } else {
+            prepared
+        };
         Ok(prepared.finalize(inode, flags, true))
     }
 
@@ -3253,7 +3269,30 @@ impl Inode for RamFsInode {
         self.writable_shared_maps.load(Ordering::SeqCst) > 0
     }
 
+    fn try_get_write_access(&self) -> Result<(), FsError> {
+        crate::traits::inode_write_count_try_get(&self.write_count)
+    }
+
+    fn put_write_access(&self) {
+        crate::traits::inode_write_count_put(&self.write_count);
+    }
+
+    fn try_deny_write_access(&self) -> Result<(), FsError> {
+        crate::traits::inode_write_count_try_deny(&self.write_count)
+    }
+
+    fn allow_write_access(&self) {
+        crate::traits::inode_write_count_allow(&self.write_count);
+    }
+
+    fn is_write_denied(&self) -> bool {
+        self.write_count.load(Ordering::SeqCst) < 0
+    }
+
     fn try_mmap_shared_attach(&self, writable: bool) -> Result<(), FsError> {
+        if writable && self.is_write_denied() {
+            return Err(FsError::Busy);
+        }
         if let Some(ref seal_lock) = self.memfd_seals {
             let mut guard = seal_lock.lock();
             if writable {
