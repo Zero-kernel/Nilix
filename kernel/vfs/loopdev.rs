@@ -1225,6 +1225,12 @@ pub fn handle_vfs_device_ioctl(fd: i32, cmd: u64, arg: u64) -> Option<SyscallRes
         return Some(crate::fuse::handle_fuse_dev_ioctl(&handle, cmd32, arg));
     }
 
+    // 2.5. Char device ioctls (`/dev/fb0`, `/dev/dri/card0`, `/dev/dsp`, `/dev/snd/*`,
+    // `/dev/vsock`, `/dev/mapper/control`, `/dev/rtc0`, `/dev/watchdog`).
+    if let Some(res) = crate::dev_ioctls::try_handle_dev_ioctl(&handle, cmd32, arg) {
+        return Some(res);
+    }
+
     // 3. Block device ioctls (`BLK*` and `LOOP_*`)
     let blk_dev = crate::devfs::block_device_from_inode(handle.inode().as_ref())?;
     Some(dispatch_block_and_loop_ioctl(&handle, &blk_dev, cmd32, arg))

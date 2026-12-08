@@ -67,7 +67,8 @@ pub mod ima;
 pub mod policy;
 
 pub use ima::{
-    compute_evm_tag, hmac_sha256, ima_measure_and_appraise, ima_measurement_log, ima_mode,
+    compute_evm_tag, hash_ima_path, hmac_sha256, ima_measure_and_appraise,
+    ima_measure_and_appraise_digest, ima_measurement_log, ima_mode, ima_reference_count,
     ima_status, register_reference_hash, set_evm_key, set_ima_mode, EvmMetadata, ImaMeasurement,
     ImaMode, ImaPolicy, StackedLsmPolicy, IMA_POLICY, MAX_STACKED_LSMS,
 };

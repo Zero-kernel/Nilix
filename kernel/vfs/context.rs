@@ -1,11 +1,85 @@
 //! One stable authorization and filesystem snapshot for a pathname operation.
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use kernel_core::fs_context::FsContextState;
 use kernel_core::process::{CredentialAuthorization, ProcessArc};
 use kernel_core::{current_pid, get_process, MountNamespace, UserNamespace};
 use mm::{AdmittedVec, HeapClass};
 
 use crate::types::{FileMode, FsError, Stat};
+
+#[derive(Clone, Copy)]
+struct ActiveOpCredEntry {
+    pid: kernel_core::ProcessId,
+    fsuid: u32,
+    fsgid: u32,
+}
+
+static ACTIVE_OP_CREDS: spin::Mutex<Vec<ActiveOpCredEntry>> = spin::Mutex::new(Vec::new());
+
+/// Look up the host-mapped `(fsuid, fsgid)` from the innermost active
+/// `OperationContext` for `pid`, avoiding re-entering credential reader locks
+/// during VFS callbacks (e.g. VirtIO-FS / FUSE).
+pub(crate) fn active_operation_creds(pid: kernel_core::ProcessId) -> Option<(u32, u32)> {
+    if pid == 0 {
+        return None;
+    }
+    let table = ACTIVE_OP_CREDS.lock();
+    for entry in table.iter().rev() {
+        if entry.pid == pid {
+            return Some((entry.fsuid, entry.fsgid));
+        }
+    }
+    None
+}
+
+pub(crate) struct ActiveOpCredsGuard {
+    pid: kernel_core::ProcessId,
+    fsuid: u32,
+    fsgid: u32,
+    registered: bool,
+}
+
+impl ActiveOpCredsGuard {
+    fn register(pid: kernel_core::ProcessId, fsuid: u32, fsgid: u32) -> Result<Self, FsError> {
+        if pid == 0 {
+            return Ok(Self::none());
+        }
+        let mut table = ACTIVE_OP_CREDS.lock();
+        table.try_reserve(1).map_err(|_| FsError::NoMem)?;
+        // lint-fallible: PREALLOCATED(try_reserve(1) above)
+        table.push(ActiveOpCredEntry { pid, fsuid, fsgid });
+        Ok(Self {
+            pid,
+            fsuid,
+            fsgid,
+            registered: true,
+        })
+    }
+
+    fn none() -> Self {
+        Self {
+            pid: 0,
+            fsuid: 0,
+            fsgid: 0,
+            registered: false,
+        }
+    }
+}
+
+impl Drop for ActiveOpCredsGuard {
+    fn drop(&mut self) {
+        if self.registered {
+            let mut table = ACTIVE_OP_CREDS.lock();
+            if let Some(pos) = table
+                .iter()
+                .rposition(|e| e.pid == self.pid && e.fsuid == self.fsuid && e.fsgid == self.fsgid)
+            {
+                table.remove(pos);
+            }
+        }
+    }
+}
 
 pub(crate) struct OperationContext {
     pub process: Option<ProcessArc>,
@@ -40,6 +114,8 @@ pub(crate) struct OperationContext {
     /// True when `fs.cwd` was intentionally omitted for an absolute-path open
     /// after verifying `cwd.is_some()` under the snapshot lock.
     cwd_omitted: bool,
+    /// RAII registration of `(pid, fsuid, fsgid)` while this context is active.
+    _active_creds_guard: ActiveOpCredsGuard,
 }
 
 impl OperationContext {
@@ -318,6 +394,7 @@ impl OperationContext {
             subject,
             snapshot_seq,
             cwd_omitted,
+            _active_creds_guard: ActiveOpCredsGuard::register(pid, fsuid, fsgid)?,
         })
     }
 
@@ -465,6 +542,7 @@ impl OperationContext {
             subject: lsm::ProcessCtx::new(0, 0, 0, 0, 0, 0),
             snapshot_seq: 0,
             cwd_omitted: false,
+            _active_creds_guard: ActiveOpCredsGuard::none(),
         }
     }
 

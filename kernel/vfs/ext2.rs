@@ -8132,6 +8132,9 @@ pub fn run_ext2_create_self_test() {
 pub(crate) struct BlockMountLease {
     key: usize,
     parent_key: usize,
+    /// Optional mounted `BlockDevice` handle whose DM mount-holder lease is
+    /// released automatically when this `BlockMountLease` drops.
+    dm_holder: Option<Arc<dyn BlockDevice>>,
 }
 
 static ACTIVE_BLOCK_MOUNTS: Mutex<[(usize, usize); 64]> = Mutex::new([(0usize, 0usize); 64]);
@@ -8142,7 +8145,47 @@ impl BlockMountLease {
     }
 
     pub(crate) fn acquire_with_parent(key: usize, parent_key: usize) -> Result<Self, FsError> {
+        Self::acquire_inner(key, parent_key, None)
+    }
+
+    /// Acquire a mount lease for `dev`, additionally claiming a `DmDevice`
+    /// mount-holder lease (preventing removal or logical sector-size changes
+    /// while mounted) when `dev` (or its parent whole disk) is a DM device.
+    pub(crate) fn acquire_for_device(
+        dev: &Arc<dyn BlockDevice>,
+        key: usize,
+        parent_key: usize,
+    ) -> Result<Self, FsError> {
+        let dm_holder = if let Some(dm) = dev.as_dm_device() {
+            dm.try_acquire_mount_holder().map_err(|_| FsError::Busy)?;
+            Some(Arc::clone(dev))
+        } else if let Some(parent_dev) = dev.parent_name().and_then(block::get_device) {
+            if let Some(dm) = parent_dev.as_dm_device() {
+                dm.try_acquire_mount_holder().map_err(|_| FsError::Busy)?;
+                Some(parent_dev)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        match Self::acquire_inner(key, parent_key, dm_holder) {
+            Ok(lease) => Ok(lease),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn acquire_inner(
+        key: usize,
+        parent_key: usize,
+        dm_holder: Option<Arc<dyn BlockDevice>>,
+    ) -> Result<Self, FsError> {
         if key == 0 {
+            if let Some(ref d) = dm_holder {
+                if let Some(dm) = d.as_dm_device() {
+                    dm.release_mount_holder();
+                }
+            }
             return Err(FsError::Invalid);
         }
         let mut slots = ACTIVE_BLOCK_MOUNTS.lock();
@@ -8150,14 +8193,29 @@ impl BlockMountLease {
             ek != 0
                 && (ek == key || (parent_key != 0 && ek == parent_key) || (ep != 0 && ep == key))
         }) {
+            drop(slots);
+            if let Some(ref d) = dm_holder {
+                if let Some(dm) = d.as_dm_device() {
+                    dm.release_mount_holder();
+                }
+            }
             return Err(FsError::Busy);
         }
-        let empty = slots
-            .iter_mut()
-            .find(|slot| slot.0 == 0)
-            .ok_or(FsError::NoMem)?;
+        let Some(empty) = slots.iter_mut().find(|slot| slot.0 == 0) else {
+            drop(slots);
+            if let Some(ref d) = dm_holder {
+                if let Some(dm) = d.as_dm_device() {
+                    dm.release_mount_holder();
+                }
+            }
+            return Err(FsError::NoMem);
+        };
         *empty = (key, parent_key);
-        Ok(Self { key, parent_key })
+        Ok(Self {
+            key,
+            parent_key,
+            dm_holder,
+        })
     }
 
     pub(crate) fn is_tree_mounted(key: usize) -> bool {
@@ -8193,6 +8251,11 @@ impl Drop for BlockMountLease {
             }
         }
         crate::loopdev::on_block_mount_released(self.key, self.parent_key);
+        if let Some(ref dev) = self.dm_holder {
+            if let Some(dm) = dev.as_dm_device() {
+                dm.release_mount_holder();
+            }
+        }
     }
 }
 
@@ -8315,7 +8378,7 @@ impl Ext2Fs {
         lease_key: usize,
         parent_lease_key: usize,
     ) -> Result<Arc<Self>, FsError> {
-        let mount_lease = BlockMountLease::acquire_with_parent(lease_key, parent_lease_key)?;
+        let mount_lease = BlockMountLease::acquire_for_device(&dev, lease_key, parent_lease_key)?;
         // Read superblock
         let (superblock, block_size) = Self::read_super(&dev)?;
 

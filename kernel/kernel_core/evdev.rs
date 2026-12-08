@@ -33,7 +33,20 @@ pub const BUS_I8042: u16 = 0x11;
 /// Linux input event types (`EV_*`).
 pub const EV_SYN: u16 = 0x00;
 pub const EV_KEY: u16 = 0x01;
+pub const EV_REL: u16 = 0x02;
 pub const EV_MAX: u16 = 0x1F;
+
+/// Linux relative axis codes (`REL_*`) and mouse button codes (`BTN_*`).
+pub const REL_X: u16 = 0x00;
+pub const REL_Y: u16 = 0x01;
+pub const REL_WHEEL: u16 = 0x08;
+pub const BTN_LEFT: u16 = 0x110;
+pub const BTN_RIGHT: u16 = 0x111;
+pub const BTN_MIDDLE: u16 = 0x112;
+
+/// Linux char device minor for `/dev/input/event1` (mouse) and `/dev/input/mice`.
+pub const EVDEV_MOUSE_MINOR: u32 = 65;
+pub const INPUT_MICE_MINOR: u32 = 63;
 
 /// Linux sync event codes (`SYN_*`).
 pub const SYN_REPORT: u16 = 0x00;
@@ -177,8 +190,11 @@ static EVDEV_RING: [EvdevRingSlot; EVDEV_RING_CAPACITY] =
 /// Monotonic published event count (only advanced AFTER slot payload + even seq are written).
 static EVDEV_HEAD: AtomicU64 = AtomicU64::new(0);
 
-/// Client ID holding exclusive `EVIOCGRAB`, or `0` when ungrabbed.
+/// Client ID holding exclusive `EVIOCGRAB` on `/dev/input/event0`, or `0` when ungrabbed.
 static EVDEV_GRABBED_BY: AtomicU64 = AtomicU64::new(0);
+
+/// Client ID holding exclusive `EVIOCGRAB` on `/dev/input/event1` (mouse), or `0` when ungrabbed.
+static MOUSE_EVDEV_GRABBED_BY: AtomicU64 = AtomicU64::new(0);
 
 /// Deferred wakeup flag set in IRQ context and drained in process context.
 static EVDEV_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
@@ -197,9 +213,10 @@ static NEXT_EVDEV_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 static EVDEV_CLIENTS: RwLock<[Option<(u64, Weak<EvdevClientInner>)>; MAX_EVDEV_CLIENTS]> =
     RwLock::new([const { None }; MAX_EVDEV_CLIENTS]);
 
-/// Shared state for one open `/dev/input/event0` file description.
+/// Shared state for one open `/dev/input/event0` or `/dev/input/event1` file description.
 struct EvdevClientInner {
     client_id: u64,
+    is_mouse: bool,
     cursor: AtomicU64,
     /// Serializes concurrent `read()` calls sharing the same open file
     /// description (`dup`/`fork`) without holding a spinlock across usercopy.
@@ -216,7 +233,12 @@ impl Drop for ReadInFlightGuard<'_> {
 
 impl Drop for EvdevClientInner {
     fn drop(&mut self) {
-        let released_grab = EVDEV_GRABBED_BY
+        let grab_atom = if self.is_mouse {
+            &MOUSE_EVDEV_GRABBED_BY
+        } else {
+            &EVDEV_GRABBED_BY
+        };
+        let released_grab = grab_atom
             .compare_exchange(self.client_id, 0, Ordering::AcqRel, Ordering::Acquire)
             .is_ok();
         {
@@ -247,16 +269,30 @@ pub struct EvdevEndpoint {
 }
 
 impl EvdevEndpoint {
-    /// Open a new independent `/dev/input/event0` client positioned at the current ring head.
+    /// Open a new independent `/dev/input/event0` (keyboard) client positioned at the current ring head.
     pub fn open_new() -> Result<Self, SyscallError> {
+        Self::open_with_kind(false)
+    }
+
+    /// Open a new independent `/dev/input/event1` (mouse) client positioned at the current ring head.
+    pub fn open_new_mouse() -> Result<Self, SyscallError> {
+        Self::open_with_kind(true)
+    }
+
+    fn open_with_kind(is_mouse: bool) -> Result<Self, SyscallError> {
         let client_id = NEXT_EVDEV_CLIENT_ID
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
                 cur.checked_add(1)
             })
             .map_err(|_| SyscallError::ENOMEM)?;
-        let head = EVDEV_HEAD.load(Ordering::Acquire);
+        let head = if is_mouse {
+            MOUSE_EVDEV_HEAD.load(Ordering::Acquire)
+        } else {
+            EVDEV_HEAD.load(Ordering::Acquire)
+        };
         let inner = Arc::try_new(EvdevClientInner {
             client_id,
+            is_mouse,
             cursor: AtomicU64::new(head),
             read_in_flight: AtomicBool::new(false),
         })
@@ -332,12 +368,21 @@ impl EvdevEndpoint {
         };
 
         let max_events = buf.len() / INPUT_EVENT_SIZE;
+        let (head_atom, ring, grab_atom) = if self.inner.is_mouse {
+            (
+                &MOUSE_EVDEV_HEAD,
+                &MOUSE_EVDEV_RING,
+                &MOUSE_EVDEV_GRABBED_BY,
+            )
+        } else {
+            (&EVDEV_HEAD, &EVDEV_RING, &EVDEV_GRABBED_BY)
+        };
 
         loop {
-            let grabbed_by = EVDEV_GRABBED_BY.load(Ordering::Acquire);
+            let grabbed_by = grab_atom.load(Ordering::Acquire);
             let blocked_by_grab = grabbed_by != 0 && grabbed_by != self.inner.client_id;
 
-            let head = EVDEV_HEAD.load(Ordering::Acquire);
+            let head = head_atom.load(Ordering::Acquire);
             let start_cur = self.inner.cursor.load(Ordering::Acquire);
             let oldest = head.saturating_sub(EVDEV_RING_CAPACITY as u64);
             let mut cur = start_cur.max(oldest);
@@ -345,7 +390,7 @@ impl EvdevEndpoint {
 
             if !blocked_by_grab {
                 while written < max_events && cur < head {
-                    let slot = &EVDEV_RING[(cur as usize) & EVDEV_RING_MASK];
+                    let slot = &ring[(cur as usize) & EVDEV_RING_MASK];
                     match slot.read(cur) {
                         SlotReadResult::Ready(ev) => {
                             let off = written * INPUT_EVENT_SIZE;
@@ -354,8 +399,7 @@ impl EvdevEndpoint {
                             cur = cur.saturating_add(1);
                         }
                         SlotReadResult::NotYetPublished => {
-                            // Defensive: `EVDEV_HEAD` is published strictly after
-                            // slot completion, so this should not persist; stop batch.
+                            // Defensive: head is published strictly after slot completion.
                             break;
                         }
                         SlotReadResult::Overwritten => {
@@ -379,16 +423,16 @@ impl EvdevEndpoint {
                 return Err(SyscallError::EAGAIN);
             }
 
-            // Block until an event arrives on `/dev/input/event0` (or grab releases) or a signal interrupts.
+            // Block until an event arrives (or grab releases) or a signal interrupts.
             if has_sig() {
                 return Err(SyscallError::EINTR);
             }
             if let Some(wait_guard) = PollWaitGuard::try_acquire(&[WaitKey::Evdev(0)]) {
                 wait_guard.prepare_scan();
-                let cur_grab = EVDEV_GRABBED_BY.load(Ordering::Acquire);
+                let cur_grab = grab_atom.load(Ordering::Acquire);
                 let can_read_now = (cur_grab == 0 || cur_grab == self.inner.client_id)
                     && self.inner.cursor.load(Ordering::Acquire)
-                        < EVDEV_HEAD.load(Ordering::Acquire);
+                        < head_atom.load(Ordering::Acquire);
                 if can_read_now {
                     continue;
                 }
@@ -412,6 +456,9 @@ impl EvdevEndpoint {
 
     /// Inject one or more 24-byte `struct input_event` records (matches Linux `evdev_write`).
     pub fn write(&self, data: &[u8]) -> Result<usize, SyscallError> {
+        if self.inner.is_mouse {
+            return write_mouse_evdev(data);
+        }
         if data.len() < INPUT_EVENT_SIZE || (data.len() % INPUT_EVENT_SIZE) != 0 {
             return Err(SyscallError::EINVAL);
         }
@@ -459,10 +506,15 @@ pub fn poll_evdev_client(client_id: u64) -> PollStatus {
             rdhup: false,
         };
     };
-    let grabbed_by = EVDEV_GRABBED_BY.load(Ordering::Acquire);
+    let (grab_atom, head_atom) = if client.is_mouse {
+        (&MOUSE_EVDEV_GRABBED_BY, &MOUSE_EVDEV_HEAD)
+    } else {
+        (&EVDEV_GRABBED_BY, &EVDEV_HEAD)
+    };
+    let grabbed_by = grab_atom.load(Ordering::Acquire);
     let allowed = grabbed_by == 0 || grabbed_by == client_id;
     let readable =
-        allowed && client.cursor.load(Ordering::Acquire) < EVDEV_HEAD.load(Ordering::Acquire);
+        allowed && client.cursor.load(Ordering::Acquire) < head_atom.load(Ordering::Acquire);
     drop(client);
     PollStatus {
         readable,
@@ -674,9 +726,19 @@ fn fill_supported_key_bits(out: &mut [u8]) {
     }
 }
 
-/// Handle Linux `EVIOC*` ioctls on `/dev/input/event0`.
+/// Handle Linux `EVIOC*` ioctls on `/dev/input/event0` or `/dev/input/event1`.
 pub fn handle_evdev_ioctl(client_id: u64, cmd: u64, arg: u64) -> Result<usize, SyscallError> {
     use crate::syscall::copy_to_user;
+
+    let is_mouse = {
+        let table = EVDEV_CLIENTS.read();
+        table
+            .iter()
+            .flatten()
+            .find(|(id, _)| *id == client_id)
+            .and_then(|(_, w)| w.upgrade())
+            .is_some_and(|c| c.is_mouse)
+    };
 
     let cmd32 = cmd as u32;
     let dir = (cmd32 >> 30) & 0x3;
@@ -686,6 +748,31 @@ pub fn handle_evdev_ioctl(client_id: u64, cmd: u64, arg: u64) -> Result<usize, S
 
     if ioc_type != b'E' {
         return Err(SyscallError::ENOTTY);
+    }
+
+    if is_mouse {
+        if dir == 1 && nr == 0x90 {
+            // EVIOCGRAB on `/dev/input/event1`
+            if arg != 0 {
+                MOUSE_EVDEV_GRABBED_BY
+                    .compare_exchange(0, client_id, Ordering::AcqRel, Ordering::Acquire)
+                    .map_err(|cur| {
+                        if cur == client_id {
+                            SyscallError::EBUSY
+                        } else {
+                            SyscallError::EBUSY
+                        }
+                    })?;
+                return Ok(0);
+            } else {
+                MOUSE_EVDEV_GRABBED_BY
+                    .compare_exchange(client_id, 0, Ordering::AcqRel, Ordering::Acquire)
+                    .map_err(|_| SyscallError::EINVAL)?;
+                notify_evdev_waiters_process_context();
+                return Ok(0);
+            }
+        }
+        return handle_mouse_evdev_ioctl(cmd, arg);
     }
 
     const IOC_WRITE: u32 = 1;
@@ -789,6 +876,483 @@ pub fn try_evdev_ioctl(fd: i32, cmd: u64, arg: u64) -> Option<Result<usize, Sysc
     })
     .flatten()?;
     Some(handle_evdev_ioctl(client_id, cmd, arg))
+}
+
+// ============================================================================
+// Mouse evdev (`/dev/input/event1`) & Legacy `/dev/input/mice` Stream
+// ============================================================================
+
+static MOUSE_EVDEV_LOCK: Mutex<()> = Mutex::new(());
+static MOUSE_EVDEV_RING: [EvdevRingSlot; EVDEV_RING_CAPACITY] =
+    [const { EvdevRingSlot::new() }; EVDEV_RING_CAPACITY];
+static MOUSE_EVDEV_HEAD: AtomicU64 = AtomicU64::new(0);
+static MOUSE_EVDEV_TAIL: AtomicU64 = AtomicU64::new(0);
+static MOUSE_PREV_BUTTONS: AtomicU32 = AtomicU32::new(0);
+
+const MAX_MOUSE_SOURCES: usize = 32;
+/// Fixed zero-allocation per-pointer held button masks (`source_key = 0` for PS/2,
+/// `(slot_id << 8) | dci` for USB HID mice) guarded by `MOUSE_EVDEV_LOCK`.
+static MOUSE_SOURCE_BUTTONS: Mutex<[Option<(u16, u8)>; MAX_MOUSE_SOURCES]> =
+    Mutex::new([None; MAX_MOUSE_SOURCES]);
+/// Lock-free 256-bit pending disconnect mask for xHCI `slot_id`s whose unplug
+/// encountered a contended `MOUSE_EVDEV_LOCK` and must be retried in process context.
+static PENDING_MOUSE_DISCONNECT_SLOTS: [AtomicU64; 4] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+/// Set whenever a mouse disconnect release could not acquire the legacy
+/// `/dev/input/mice` ring lock in IRQ context so process context retries
+/// publishing the current aggregate button mask.
+static PENDING_LEGACY_MICE_SYNC: AtomicBool = AtomicBool::new(false);
+
+fn enqueue_pending_mouse_disconnect(slot_id: u8) {
+    let word = (slot_id as usize) >> 6;
+    let bit = 1u64 << (slot_id & 63);
+    PENDING_MOUSE_DISCONNECT_SLOTS[word].fetch_or(bit, Ordering::Release);
+    crate::scheduler_hook::request_soft_progress_from_irq();
+    crate::scheduler_hook::notify_deferred_work(crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES);
+}
+
+fn has_pending_mouse_disconnects() -> bool {
+    PENDING_MOUSE_DISCONNECT_SLOTS
+        .iter()
+        .any(|w| w.load(Ordering::Acquire) != 0)
+}
+
+fn push_legacy_mice_packet(pkt: drivers::keyboard::MousePacket, blocking: bool) -> bool {
+    if blocking {
+        drivers::keyboard::push_mouse_packet_blocking(pkt);
+        true
+    } else {
+        drivers::keyboard::push_mouse_packet(pkt)
+    }
+}
+
+fn remove_mouse_slot_and_publish_locked(
+    slot_id: u8,
+    table: &mut [Option<(u16, u8)>; MAX_MOUSE_SOURCES],
+    blocking_legacy: bool,
+) -> bool {
+    let mut removed = false;
+    for slot in table.iter_mut() {
+        if let Some((key, _)) = *slot {
+            if key != 0 && ((key >> 8) as u8) == slot_id {
+                *slot = None;
+                removed = true;
+            }
+        }
+    }
+    if !removed {
+        return false;
+    }
+    let agg_buttons = aggregate_mouse_buttons(table);
+    let prev = MOUSE_PREV_BUTTONS.swap(agg_buttons as u32, Ordering::AcqRel) as u8;
+    if prev != agg_buttons {
+        let now_ns = crate::time::realtime_ns();
+        let tv_sec = (now_ns / 1_000_000_000) as i64;
+        let tv_usec = ((now_ns % 1_000_000_000) / 1_000) as i64;
+        if emit_mouse_button_diff_locked(tv_sec, tv_usec, prev, agg_buttons) {
+            publish_mouse_event_locked(InputEvent {
+                tv_sec,
+                tv_usec,
+                type_: EV_SYN,
+                code: SYN_REPORT,
+                value: 0,
+            });
+            wait_key::bump_wait_key_epoch_irq(WaitKey::Evdev(0));
+            EVDEV_WAKE_PENDING.store(true, Ordering::Release);
+            crate::scheduler_hook::notify_deferred_work(
+                crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES,
+            );
+        }
+        if push_legacy_mice_packet(
+            drivers::keyboard::MousePacket {
+                buttons: agg_buttons,
+                dx: 0,
+                dy: 0,
+                wheel: 0,
+            },
+            blocking_legacy,
+        ) {
+            PENDING_LEGACY_MICE_SYNC.store(false, Ordering::Release);
+        } else {
+            PENDING_LEGACY_MICE_SYNC.store(true, Ordering::Release);
+            crate::scheduler_hook::request_soft_progress_from_irq();
+            crate::scheduler_hook::notify_deferred_work(
+                crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES,
+            );
+        }
+    }
+    true
+}
+
+fn drain_pending_mouse_disconnects_locked(
+    table: &mut [Option<(u16, u8)>; MAX_MOUSE_SOURCES],
+    blocking_legacy: bool,
+) {
+    for (word_idx, word) in PENDING_MOUSE_DISCONNECT_SLOTS.iter().enumerate() {
+        let mut bits = word.swap(0, Ordering::AcqRel);
+        while bits != 0 {
+            let tz = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let slot_id = ((word_idx << 6) | tz) as u8;
+            if slot_id != 0 {
+                let _ = remove_mouse_slot_and_publish_locked(slot_id, table, blocking_legacy);
+            }
+        }
+    }
+}
+
+/// Process-context drain retrying any xHCI mouse disconnect whose IRQ-time cleanup
+/// hit a contended `MOUSE_EVDEV_LOCK` or legacy `MOUSE_RING` lock, ensuring removed
+/// sources release held buttons on both `/dev/input/event1` and `/dev/input/mice`.
+pub fn drain_pending_mouse_disconnects() {
+    if !has_pending_mouse_disconnects() && !PENDING_LEGACY_MICE_SYNC.load(Ordering::Acquire) {
+        return;
+    }
+    let _guard = MOUSE_EVDEV_LOCK.lock();
+    let mut table = MOUSE_SOURCE_BUTTONS.lock();
+    drain_pending_mouse_disconnects_locked(&mut table, true);
+    if PENDING_LEGACY_MICE_SYNC.swap(false, Ordering::AcqRel) {
+        let agg_buttons = aggregate_mouse_buttons(&table);
+        drivers::keyboard::push_mouse_packet_blocking(drivers::keyboard::MousePacket {
+            buttons: agg_buttons,
+            dx: 0,
+            dy: 0,
+            wheel: 0,
+        });
+    }
+}
+
+fn publish_mouse_event_locked(ev: InputEvent) {
+    let ticket = MOUSE_EVDEV_HEAD.load(Ordering::Relaxed);
+    MOUSE_EVDEV_RING[(ticket as usize) & EVDEV_RING_MASK].write(ticket, ev);
+    MOUSE_EVDEV_HEAD.store(ticket.wrapping_add(1), Ordering::Release);
+}
+
+fn aggregate_mouse_buttons(table: &[Option<(u16, u8)>; MAX_MOUSE_SOURCES]) -> u8 {
+    let mut agg = 0u8;
+    for &(_, mask) in table.iter().flatten() {
+        agg |= mask;
+    }
+    agg
+}
+
+fn emit_mouse_button_diff_locked(tv_sec: i64, tv_usec: i64, prev: u8, agg: u8) -> bool {
+    let mut emitted = false;
+    for (bit, code) in [
+        (0x01u8, BTN_LEFT),
+        (0x02u8, BTN_RIGHT),
+        (0x04u8, BTN_MIDDLE),
+    ] {
+        let was = (prev & bit) != 0;
+        let now = (agg & bit) != 0;
+        if was != now {
+            publish_mouse_event_locked(InputEvent {
+                tv_sec,
+                tv_usec,
+                type_: EV_KEY,
+                code,
+                value: if now { 1 } else { 0 },
+            });
+            emitted = true;
+        }
+    }
+    emitted
+}
+
+/// IRQ-safe entry point called by PS/2 IRQ12 (`source_key = 0`) or a specific
+/// USB HID mouse endpoint (`source_key = (slot_id << 8) | dci`). Tracks held
+/// button masks per source so movement from an idle mouse never cancels a drag
+/// held on another pointer device, and publishes the unified aggregate button
+/// mask to both `/dev/input/event1` and `/dev/input/mice`.
+pub fn push_mouse_packet_for_source_irq(source_key: u16, buttons: u8, dx: i16, dy: i16, wheel: i8) {
+    let Some(_guard) = MOUSE_EVDEV_LOCK.try_lock() else {
+        return;
+    };
+    let now_ns = crate::time::realtime_ns();
+    let tv_sec = (now_ns / 1_000_000_000) as i64;
+    let tv_usec = ((now_ns % 1_000_000_000) / 1_000) as i64;
+    let agg_buttons = {
+        let Some(mut table) = MOUSE_SOURCE_BUTTONS.try_lock() else {
+            return;
+        };
+        if has_pending_mouse_disconnects() {
+            drain_pending_mouse_disconnects_locked(&mut table, false);
+        }
+        let clean_buttons = buttons & 0x07;
+        if let Some(entry) = table.iter_mut().flatten().find(|(k, _)| *k == source_key) {
+            entry.1 = clean_buttons;
+        } else if let Some(slot) = table.iter_mut().find(|s| s.is_none()) {
+            *slot = Some((source_key, clean_buttons));
+        }
+        aggregate_mouse_buttons(&table)
+    };
+    if push_legacy_mice_packet(
+        drivers::keyboard::MousePacket {
+            buttons: agg_buttons,
+            dx,
+            dy,
+            wheel,
+        },
+        false,
+    ) {
+        PENDING_LEGACY_MICE_SYNC.store(false, Ordering::Release);
+    }
+    let prev = MOUSE_PREV_BUTTONS.swap(agg_buttons as u32, Ordering::AcqRel) as u8;
+    let mut emitted = emit_mouse_button_diff_locked(tv_sec, tv_usec, prev, agg_buttons);
+    if dx != 0 {
+        publish_mouse_event_locked(InputEvent {
+            tv_sec,
+            tv_usec,
+            type_: EV_REL,
+            code: REL_X,
+            value: dx as i32,
+        });
+        emitted = true;
+    }
+    if dy != 0 {
+        publish_mouse_event_locked(InputEvent {
+            tv_sec,
+            tv_usec,
+            type_: EV_REL,
+            code: REL_Y,
+            value: dy as i32,
+        });
+        emitted = true;
+    }
+    if wheel != 0 {
+        publish_mouse_event_locked(InputEvent {
+            tv_sec,
+            tv_usec,
+            type_: EV_REL,
+            code: REL_WHEEL,
+            value: wheel as i32,
+        });
+        emitted = true;
+    }
+    if emitted {
+        publish_mouse_event_locked(InputEvent {
+            tv_sec,
+            tv_usec,
+            type_: EV_SYN,
+            code: SYN_REPORT,
+            value: 0,
+        });
+        wait_key::bump_wait_key_epoch_irq(WaitKey::Evdev(0));
+        EVDEV_WAKE_PENDING.store(true, Ordering::Release);
+        crate::scheduler_hook::notify_deferred_work(
+            crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES,
+        );
+    }
+}
+
+/// IRQ-safe PS/2 mouse entry point (uses dedicated source key `0`).
+pub fn push_mouse_packet_irq(buttons: u8, dx: i16, dy: i16, wheel: i8) {
+    push_mouse_packet_for_source_irq(0, buttons, dx, dy, wheel);
+}
+
+/// Remove every tracked USB HID mouse source belonging to disconnected xHCI
+/// `slot_id` and emit button-up transitions for any buttons no longer held by
+/// another attached pointer device (on both `/dev/input/event1` and `/dev/input/mice`).
+/// If the event lock is currently contended, queues `slot_id` for process-context
+/// retry via `drain_pending_mouse_disconnects()`.
+pub fn disconnect_mouse_slot_irq(slot_id: u8) {
+    if slot_id == 0 {
+        return;
+    }
+    let Some(_guard) = MOUSE_EVDEV_LOCK.try_lock() else {
+        enqueue_pending_mouse_disconnect(slot_id);
+        return;
+    };
+    let Some(mut table) = MOUSE_SOURCE_BUTTONS.try_lock() else {
+        enqueue_pending_mouse_disconnect(slot_id);
+        return;
+    };
+    if has_pending_mouse_disconnects() {
+        drain_pending_mouse_disconnects_locked(&mut table, false);
+    }
+    let _ = remove_mouse_slot_and_publish_locked(slot_id, &mut table, false);
+}
+
+/// Current write head of `/dev/input/event1` used to initialize each new open FD's read cursor.
+pub fn mouse_evdev_current_head() -> u64 {
+    MOUSE_EVDEV_HEAD.load(Ordering::Acquire)
+}
+
+/// Non-blocking read of 24-byte `struct input_event` records from `/dev/input/event1`
+/// using a caller-owned per-open-FD cursor so concurrent readers never steal each other's events.
+pub fn read_mouse_evdev_with_cursor(
+    cursor_ref: &mut u64,
+    buf: &mut [u8],
+) -> Result<usize, SyscallError> {
+    drain_pending_mouse_disconnects();
+    if buf.len() < INPUT_EVENT_SIZE {
+        return Err(SyscallError::EINVAL);
+    }
+    let max_events = buf.len() / INPUT_EVENT_SIZE;
+    let mut written = 0usize;
+    let mut cursor = *cursor_ref;
+    let head = MOUSE_EVDEV_HEAD.load(Ordering::Acquire);
+    let oldest = head.saturating_sub(EVDEV_RING_CAPACITY as u64);
+    if cursor < oldest {
+        cursor = oldest;
+    }
+    while written < max_events && cursor < head {
+        match MOUSE_EVDEV_RING[(cursor as usize) & EVDEV_RING_MASK].read(cursor) {
+            SlotReadResult::Ready(ev) => {
+                let off = written * INPUT_EVENT_SIZE;
+                buf[off..off + INPUT_EVENT_SIZE].copy_from_slice(&ev.to_le_bytes());
+                written += 1;
+                cursor = cursor.wrapping_add(1);
+            }
+            SlotReadResult::Overwritten => {
+                cursor = MOUSE_EVDEV_HEAD
+                    .load(Ordering::Acquire)
+                    .saturating_sub(EVDEV_RING_CAPACITY as u64);
+            }
+            SlotReadResult::NotYetPublished => break,
+        }
+    }
+    *cursor_ref = cursor;
+    if written == 0 {
+        Err(SyscallError::EAGAIN)
+    } else {
+        Ok(written * INPUT_EVENT_SIZE)
+    }
+}
+
+/// Non-blocking read of 24-byte `struct input_event` records using the legacy shared tail cursor.
+pub fn read_mouse_evdev(buf: &mut [u8]) -> Result<usize, SyscallError> {
+    let mut cursor = MOUSE_EVDEV_TAIL.load(Ordering::Acquire);
+    let res = read_mouse_evdev_with_cursor(&mut cursor, buf);
+    MOUSE_EVDEV_TAIL.store(cursor, Ordering::Release);
+    res
+}
+
+/// Inject 24-byte `struct input_event` records into `/dev/input/event1`.
+pub fn write_mouse_evdev(data: &[u8]) -> Result<usize, SyscallError> {
+    if data.is_empty() || (data.len() % INPUT_EVENT_SIZE) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    let count = (data.len() / INPUT_EVENT_SIZE).min(MAX_WRITE_EVENTS);
+    {
+        let _guard = MOUSE_EVDEV_LOCK.lock();
+        for i in 0..count {
+            let mut raw = [0u8; INPUT_EVENT_SIZE];
+            raw.copy_from_slice(&data[i * INPUT_EVENT_SIZE..(i + 1) * INPUT_EVENT_SIZE]);
+            publish_mouse_event_locked(InputEvent::from_le_bytes(&raw));
+        }
+    }
+    notify_evdev_waiters_process_context();
+    Ok(count * INPUT_EVENT_SIZE)
+}
+
+/// Non-blocking read of 3-byte standard PS/2 mouse packets from `/dev/input/mice`.
+pub fn read_input_mice(buf: &mut [u8]) -> Result<usize, SyscallError> {
+    drain_pending_mouse_disconnects();
+    if buf.len() < 3 {
+        return Err(SyscallError::EINVAL);
+    }
+    let mut written = 0usize;
+    while written + 3 <= buf.len() {
+        let Some(pkt) = drivers::keyboard::pop_mouse_packet() else {
+            break;
+        };
+        let mut flags: u8 = 0x08 | (pkt.buttons & 0x07);
+        if pkt.dx < 0 {
+            flags |= 0x10;
+        }
+        // PS/2 wire protocol uses positive-up Y sign bit.
+        let ps2_dy = pkt.dy.saturating_neg();
+        if ps2_dy < 0 {
+            flags |= 0x20;
+        }
+        buf[written] = flags;
+        buf[written + 1] = pkt.dx as u8;
+        buf[written + 2] = ps2_dy as u8;
+        written += 3;
+    }
+    if written == 0 {
+        Err(SyscallError::EAGAIN)
+    } else {
+        Ok(written)
+    }
+}
+
+/// Handle Linux `EVIOC*` ioctls for `/dev/input/event1` (mouse/pointer device).
+pub fn handle_mouse_evdev_ioctl(cmd: u64, arg: u64) -> Result<usize, SyscallError> {
+    let dir = ((cmd >> 30) & 0x3) as u32;
+    let size = ((cmd >> 16) & 0x3FFF) as usize;
+    let ty = ((cmd >> 8) & 0xFF) as u8;
+    let nr = (cmd & 0xFF) as u8;
+    if ty != b'E' {
+        return Err(SyscallError::ENOTTY);
+    }
+    if arg == 0 {
+        return Err(SyscallError::EFAULT);
+    }
+    match (dir, nr) {
+        (2, 0x01) if size == 4 => {
+            crate::usercopy::copy_to_user_safe(
+                arg as *mut u8,
+                &EVDEV_PROTOCOL_VERSION.to_le_bytes(),
+            )
+            .map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        (2, 0x02) if size == 8 => {
+            let mut id = [0u8; 8];
+            id[0..2].copy_from_slice(&BUS_I8042.to_le_bytes());
+            id[2..4].copy_from_slice(&0x0002u16.to_le_bytes());
+            id[4..6].copy_from_slice(&0x0001u16.to_le_bytes());
+            id[6..8].copy_from_slice(&0x0100u16.to_le_bytes());
+            crate::usercopy::copy_to_user_safe(arg as *mut u8, &id)
+                .map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        (2, 0x06) => {
+            let name = b"Nilix PS/2 & USB HID Mouse\0";
+            let n = name.len().min(size);
+            if n > 0 {
+                crate::usercopy::copy_to_user_safe(arg as *mut u8, &name[..n])
+                    .map_err(|_| SyscallError::EFAULT)?;
+            }
+            Ok(n)
+        }
+        (2, 0x20..=0x3F) => {
+            let ev_type = (nr - 0x20) as u16;
+            let mut bits = [0u8; 64];
+            match ev_type {
+                0 => {
+                    // EV_SYN | EV_KEY | EV_REL
+                    bits[0] = (1 << EV_SYN) | (1 << EV_KEY) | (1 << EV_REL);
+                }
+                EV_REL => {
+                    bits[0] = (1 << REL_X) | (1 << REL_Y);
+                    bits[1] = 1 << (REL_WHEEL - 8);
+                }
+                EV_KEY => {
+                    for code in [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE] {
+                        let byte_idx = (code / 8) as usize;
+                        if byte_idx < bits.len() {
+                            bits[byte_idx] |= 1u8 << (code % 8);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let copy_len = size.min(bits.len());
+            if copy_len > 0 {
+                crate::usercopy::copy_to_user_safe(arg as *mut u8, &bits[..copy_len])
+                    .map_err(|_| SyscallError::EFAULT)?;
+            }
+            Ok(copy_len)
+        }
+        _ => Err(SyscallError::ENOTTY),
+    }
 }
 
 #[cfg(test)]

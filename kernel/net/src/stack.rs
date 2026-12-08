@@ -10700,6 +10700,7 @@ mod tests {
 
     #[test]
     fn wire_ipv6_icmpv6_ndp_and_loopback_v6_sockets() {
+        let _serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
         use crate::ipv6::{
             build_ndp_neighbor_solicitation, compute_ipv6_upper_checksum, ICMPV6_TYPE_ECHO_REPLY,
             ICMPV6_TYPE_NEIGHBOR_ADVERTISEMENT,
@@ -11046,6 +11047,7 @@ mod tests {
 
     #[test]
     fn mld_query_reply_and_ipv6_multicast_udp_delivery() {
+        let _serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let ns_id = 77_301;
         let ns = NamespaceId(ns_id);
@@ -11295,6 +11297,7 @@ mod tests {
 
     #[test]
     fn tx_eth0_offload_sets_tso4_csum_and_falls_back_to_software_gso() {
+        let _serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let src_ip = Ipv4Addr::new(10, 0, 2, 15);
         let dst_ip = Ipv4Addr::new(10, 0, 2, 2);

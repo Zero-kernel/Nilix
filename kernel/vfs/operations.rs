@@ -54,6 +54,23 @@ impl block::BlockDevice for ReadOnlyBlockDevice {
     fn dev_minor_override(&self) -> Option<u32> {
         self.inner.dev_minor_override()
     }
+    fn as_dm_device(&self) -> Option<&block::dm::DmDevice> {
+        self.inner.as_dm_device()
+    }
+    fn read_bytes_at(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Option<Result<usize, block::BlockError>> {
+        self.inner.read_bytes_at(offset, buf)
+    }
+    fn write_bytes_at(
+        &self,
+        _offset: u64,
+        _data: &[u8],
+    ) -> Option<Result<usize, block::BlockError>> {
+        Some(Err(block::BlockError::ReadOnly))
+    }
     fn parent_name(&self) -> Option<&str> {
         self.inner.parent_name()
     }
@@ -643,6 +660,206 @@ impl Vfs {
         Self::format_exec_display_path(base, deleted)
     }
 
+    fn find_entry_name_in_dir(
+        mount: &Arc<crate::path::Mount>,
+        dir_inode: &Arc<dyn Inode>,
+        target: &Arc<dyn Inode>,
+        locks: &mut path::ViewLock<'_>,
+    ) -> Result<Option<String>, FsError> {
+        let blocking = mount.fs.is_userspace_blocking();
+        let target_fs_id = target.fs_id();
+        let target_ino = target.ino();
+        if dir_inode.fs_id() != target_fs_id {
+            return Ok(None);
+        }
+        let mut offset = 0usize;
+        for _ in 0..4096 {
+            let step = locks.with_released_if(blocking, || dir_inode.readdir(offset))?;
+            let Some((next_off, entry)) = step else {
+                break;
+            };
+            if next_off <= offset {
+                break;
+            }
+            offset = next_off;
+            if entry.name == "." || entry.name == ".." {
+                continue;
+            }
+            if entry.ino == target_ino {
+                if let Ok(resolved) =
+                    locks.with_released_if(blocking, || mount.fs.lookup(dir_inode, &entry.name))
+                {
+                    if resolved.fs_id() == target_fs_id && resolved.ino() == target_ino {
+                        return Ok(Some(entry.name));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn find_live_entry_on_mount(
+        mount: &Arc<crate::path::Mount>,
+        target: &Arc<dyn Inode>,
+        locks: &mut path::ViewLock<'_>,
+    ) -> Result<Option<(ResolvedPath, String)>, FsError> {
+        if mount.fs.is_userspace_blocking() {
+            return Ok(None);
+        }
+        let target_fs_id = target.fs_id();
+        let target_ino = target.ino();
+        if mount.fs.fs_id() != target_fs_id {
+            return Ok(None);
+        }
+        const MAX_DIRS: usize = 256;
+        let mut queue: alloc::collections::VecDeque<Arc<dyn Inode>> =
+            alloc::collections::VecDeque::new();
+        queue.try_reserve(MAX_DIRS).map_err(|_| FsError::NoMem)?;
+        // lint-fallible: PREALLOCATED(try_reserve(MAX_DIRS) above; visited bounded by MAX_DIRS)
+        queue.push_back(mount.fs.root_inode());
+        let mut visited = 0usize;
+        while let Some(dir) = queue.pop_front() {
+            visited += 1;
+            if visited > MAX_DIRS {
+                break;
+            }
+            let mut offset = 0usize;
+            for _ in 0..4096 {
+                let Ok(Some((next_off, entry))) = dir.readdir(offset) else {
+                    break;
+                };
+                if next_off <= offset {
+                    break;
+                }
+                offset = next_off;
+                if entry.name == "." || entry.name == ".." {
+                    continue;
+                }
+                if entry.ino == target_ino {
+                    if let Ok(resolved) = mount.fs.lookup(&dir, &entry.name) {
+                        if resolved.fs_id() == target_fs_id && resolved.ino() == target_ino {
+                            let parent_rp = ResolvedPath {
+                                mount: Arc::clone(mount),
+                                inode: dir,
+                                epoch: locks.view().epoch,
+                            };
+                            return Ok(Some((parent_rp, entry.name)));
+                        }
+                    }
+                } else if entry.file_type == FileType::Directory && visited + queue.len() < MAX_DIRS
+                {
+                    if let Ok(sub) = mount.fs.lookup(&dir, &entry.name) {
+                        if sub.is_dir() && sub.fs_id() == target_fs_id {
+                            // lint-fallible: PREALLOCATED(try_reserve(MAX_DIRS); visited + queue.len() < MAX_DIRS)
+                            queue.push_back(sub);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Render the namespace-relative pathname of an open `FileHandle` for
+    /// `readlink("/dev/fd/<N>")`, reflecting live renames and appending
+    /// `" (deleted)"` when unlinked.
+    pub(crate) fn render_fd_handle_path(
+        &self,
+        handle: &FileHandle,
+    ) -> Result<Option<String>, FsError> {
+        let Some(mount) = handle.pinned_mount() else {
+            return Ok(None);
+        };
+        let Ok(context) = OperationContext::current() else {
+            return Ok(None);
+        };
+        let table = self.ensure_namespace_table(context.mount_namespace())?;
+        let nlink_zero = handle.inode.stat().map(|s| s.nlink == 0).unwrap_or(false);
+        let mut locks = path::ViewLock::new_releasable(&table);
+        context.revalidate()?;
+        let root = path::handle_path(&context.fs.root, locks.view())?;
+        let target_rp = ResolvedPath {
+            mount: Arc::clone(mount),
+            inode: Arc::clone(&handle.inode),
+            epoch: locks.view().epoch,
+        };
+        let target_rp = locks
+            .view()
+            .canonical_same_mount(&target_rp)
+            .unwrap_or(target_rp);
+        if handle.inode.is_dir() {
+            return match path::render_directory_locks(&target_rp, &root, &mut locks) {
+                Ok(rendered) => Ok(Some(Self::format_exec_display_path(&rendered, nlink_zero)?)),
+                Err(FsError::NotFound | FsError::NameTooLong) => Ok(None),
+                Err(err) => Err(err),
+            };
+        }
+        let parent_rp = handle.pinned_parent().map(|p| {
+            let rp = ResolvedPath {
+                mount: Arc::clone(&target_rp.mount),
+                inode: Arc::clone(p),
+                epoch: locks.view().epoch,
+            };
+            locks.view().canonical_same_mount(&rp).unwrap_or(rp)
+        });
+        if !nlink_zero {
+            if let Some(ref p_rp) = parent_rp {
+                if let Some(leaf) = Self::find_entry_name_in_dir(
+                    &p_rp.mount,
+                    &p_rp.inode,
+                    &handle.inode,
+                    &mut locks,
+                )? {
+                    match path::render_entry_locks(p_rp, &leaf, &root, &mut locks) {
+                        Ok(rendered) => return Ok(Some(rendered)),
+                        Err(FsError::NotFound | FsError::NameTooLong) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            if let Some((live_parent, live_leaf)) =
+                Self::find_live_entry_on_mount(&target_rp.mount, &handle.inode, &mut locks)?
+            {
+                match path::render_entry_locks(&live_parent, &live_leaf, &root, &mut locks) {
+                    Ok(rendered) => return Ok(Some(rendered)),
+                    Err(FsError::NotFound | FsError::NameTooLong) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        if let Some(ref p_rp) = parent_rp {
+            if let Ok(dir) = path::render_directory_locks(p_rp, &root, &mut locks) {
+                let mut digits = [0u8; 20];
+                let mut n = handle.inode.ino();
+                let mut pos = digits.len();
+                loop {
+                    pos -= 1;
+                    digits[pos] = b'0' + (n % 10) as u8;
+                    n /= 10;
+                    if n == 0 {
+                        break;
+                    }
+                }
+                let ino_str = core::str::from_utf8(&digits[pos..]).unwrap_or("0");
+                let suffix = " (deleted)";
+                let needs_slash = !dir.ends_with('/');
+                let extra = usize::from(needs_slash) + ino_str.len() + suffix.len();
+                let mut out = dir;
+                out.try_reserve(extra).map_err(|_| FsError::NoMem)?;
+                if needs_slash {
+                    // lint-fallible: PREALLOCATED(try_reserve(extra) above)
+                    out.push('/');
+                }
+                // lint-fallible: PREALLOCATED(try_reserve(extra) above)
+                out.push_str(ino_str);
+                // lint-fallible: PREALLOCATED(try_reserve(extra) above)
+                out.push_str(suffix);
+                return Ok(Some(out));
+            }
+        }
+        Ok(None)
+    }
+
     fn format_exec_display_path(base: &str, deleted: bool) -> Result<String, FsError> {
         if base.is_empty() {
             return Err(FsError::NotFound);
@@ -780,6 +997,10 @@ impl Vfs {
         self.mount_in_namespace(&ns, "/dev/pts", devpts.clone())
             .expect("boot: devpts mount failed");
         *self.devpts.write() = Some(devpts);
+        let shm_fs = RamFs::try_new_tmpfs_with_root_attrs(0o1777, 0, 0)
+            .expect("boot: /dev/shm tmpfs allocation failed");
+        self.mount_in_namespace(&ns, "/dev/shm", shm_fs)
+            .expect("boot: /dev/shm mount failed");
         self.mount_in_namespace(
             &ns,
             "/proc",
@@ -2233,6 +2454,12 @@ impl Vfs {
                 crate::hugetlbfs::HugeTlbFs::try_new(page_size)
                     .map_err(crate::manager::fs_error_to_syscall)?
             }
+            "virtiofs" => {
+                let tag = source.unwrap_or("virtiofs0");
+                let tag = if tag.is_empty() { "virtiofs0" } else { tag };
+                crate::virtiofs::VirtioFs::try_new(tag)
+                    .map_err(crate::manager::fs_error_to_syscall)?
+            }
             "sysfs" => {
                 if let Some(opts) = non_empty_data {
                     for tok in opts.split(',').filter(|t| !t.is_empty()) {
@@ -3286,7 +3513,30 @@ impl Vfs {
     }
 
     #[inline]
-    fn landlock_open_access(flags: OpenFlags, is_dir: bool) -> u64 {
+    fn enforce_devfd_resolve_flags(
+        inode: &Arc<dyn Inode>,
+        flags: OpenFlags,
+        resolve: ResolveFlags,
+    ) -> Result<(), FsError> {
+        if inode.as_any().is::<crate::devfs::DevFdEntryInode>() {
+            // Only `O_PATH | O_NOFOLLOW` opens the fd alias inode itself without
+            // traversing to the target; ordinary `O_NOFOLLOW` or restricted
+            // `openat2` resolution flags must fail closed.
+            if flags.is_path() && flags.is_nofollow() {
+                return Ok(());
+            }
+            if flags.is_nofollow() || resolve.no_magiclinks() || resolve.no_symlinks() {
+                return Err(FsError::SymlinkLoop);
+            }
+            if resolve.beneath() || resolve.in_root() || resolve.no_xdev() {
+                return Err(FsError::CrossDev);
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn landlock_open_access(flags: OpenFlags, is_dir: bool) -> u64 {
         if flags.is_path() {
             return 0;
         }
@@ -3352,6 +3602,79 @@ impl Vfs {
         } else {
             Err(FsError::PermDenied)
         }
+    }
+
+    /// Evaluate whether `context`'s Landlock domain allows `required_access`
+    /// on a pinned `(mount, inode, parent_dir)` target (used when reopening via `/dev/fd/<N>`).
+    pub(crate) fn landlock_allows_target_access(
+        &self,
+        context: &OperationContext,
+        mount: &Arc<crate::path::Mount>,
+        inode: &Arc<dyn Inode>,
+        parent_dir: Option<&Arc<dyn Inode>>,
+        required_access: u64,
+    ) -> bool {
+        if required_access == 0 {
+            return true;
+        }
+        let Some(ref domain) = context.landlock_domain else {
+            return true;
+        };
+        if !domain.has_fs_restrictions() {
+            return true;
+        }
+        self.observe_locks(context, |locks| {
+            let view = locks.view();
+            let target = ResolvedPath {
+                mount: Arc::clone(mount),
+                inode: Arc::clone(inode),
+                epoch: view.epoch,
+            };
+            let parent_rp = parent_dir.and_then(|p| {
+                if path::parent_still_contains_child(mount, p, inode) {
+                    Some(ResolvedPath {
+                        mount: Arc::clone(mount),
+                        inode: Arc::clone(p),
+                        epoch: view.epoch,
+                    })
+                } else {
+                    None
+                }
+            });
+            Ok(Self::landlock_check_path(
+                context,
+                view,
+                &target,
+                parent_rp.as_ref(),
+                required_access,
+            )
+            .is_ok())
+        })
+        .unwrap_or(false)
+    }
+
+    fn parse_dev_fd_number(path: &str) -> Option<i32> {
+        let rest = path.strip_prefix("/dev/fd/")?;
+        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let n: i32 = rest.parse().ok()?;
+        (n >= 0).then_some(n)
+    }
+
+    fn pinned_appraised_script_stat(
+        pinned: &FileDescriptor,
+        context: &OperationContext,
+    ) -> Result<Stat, FsError> {
+        let src_fh = pinned
+            .as_any()
+            .downcast_ref::<FileHandle>()
+            .ok_or(FsError::BadFd)?;
+        let mut st = src_fh.inode.stat()?;
+        st.mode = FileMode::regular(0o400);
+        st.uid = context.fsuid;
+        st.gid = context.fsgid;
+        Ok(st)
     }
 
     #[inline(never)]
@@ -3678,7 +4001,7 @@ impl Vfs {
         egid: u32,
         event_seq: u64,
     ) -> Result<Option<(Stat, u64)>, FsError> {
-        if !lsm::is_permissive_noop() {
+        if !lsm::is_permissive_noop() || Self::parse_dev_fd_number(name).is_some() {
             return Ok(None);
         }
         let Some(table) = self.root_mount_table.get() else {
@@ -3736,7 +4059,7 @@ impl Vfs {
         if mode & !7 != 0 {
             return Err(FsError::Invalid);
         }
-        if !lsm::is_permissive_noop() {
+        if !lsm::is_permissive_noop() || Self::parse_dev_fd_number(name).is_some() {
             return Ok(None);
         }
         let Some(table) = self.root_mount_table.get() else {
@@ -3920,6 +4243,7 @@ impl Vfs {
         event_seq: u64,
     ) -> Result<Option<(FileDescriptor, u64, u64)>, FsError> {
         if !lsm::is_permissive_noop()
+            || Self::parse_dev_fd_number(name).is_some()
             || kernel_core::fs_notify::has_active_watches()
             || kernel_core::syscall::has_active_landlock_fs_domains()
         {
@@ -3957,6 +4281,19 @@ impl Vfs {
         };
         if resolved.inode.is_symlink() {
             return Err(FsError::SymlinkLoop);
+        }
+        // Always route `/dev/fd/<N>` opens through the full credential-aware open path
+        // so `DevFdEntryInode` / `DevFdSpecialTargetInode` receive an `OperationContext`.
+        if resolved
+            .inode
+            .as_any()
+            .is::<crate::devfs::DevFdEntryInode>()
+            || resolved
+                .inode
+                .as_any()
+                .is::<crate::devfs::DevFdSpecialTargetInode>()
+        {
+            return Ok(None);
         }
         let stat = resolved.inode.stat()?;
         if stat.mode.file_type != FileType::Regular {
@@ -4967,6 +5304,67 @@ impl Vfs {
     where
         P: FnOnce() -> Result<PreparedFileHandle, FsError>,
     {
+        if let Some(fd_num) = Self::parse_dev_fd_number(name) {
+            // `O_PATH | O_NOFOLLOW` opens the `/dev/fd/<N>` alias inode itself without
+            // following the pinned appraised script (even under `RESOLVE_NO_MAGICLINKS`);
+            // route it through normal devfs resolution instead of this shortcut.
+            if !(flags.is_path() && flags.is_nofollow()) {
+                if let Some(pinned) =
+                    kernel_core::process::lookup_current_appraised_script_fd(fd_num)
+                        .map_err(|()| FsError::NoMem)?
+                {
+                    // Linux openat2(2): `/dev/fd/<N>` is a magic-link traversal, so ordinary
+                    // `O_NOFOLLOW`, `RESOLVE_NO_MAGICLINKS`, and `RESOLVE_NO_SYMLINKS` fail with ELOOP.
+                    if flags.is_nofollow() || resolve.no_magiclinks() || resolve.no_symlinks() {
+                        return Err(FsError::SymlinkLoop);
+                    }
+                    if resolve.beneath() || resolve.in_root() || resolve.no_xdev() {
+                        return Err(FsError::CrossDev);
+                    }
+                    if flags.is_create() && flags.is_exclusive() {
+                        return Err(FsError::Exists);
+                    }
+                    if flags.is_directory() {
+                        return Err(FsError::NotDir);
+                    }
+                    if flags.is_writable() || flags.is_truncate() {
+                        return Err(FsError::PermDenied);
+                    }
+                    let src_fh = pinned
+                        .as_any()
+                        .downcast_ref::<FileHandle>()
+                        .ok_or(FsError::BadFd)?;
+                    let stat = Self::pinned_appraised_script_stat(&pinned, &context)?;
+                    // Enforce the caller's LSM and Landlock open policies against the pinned
+                    // script (visiting its `(fs_id, ino)` so explicit Landlock grants on the
+                    // inherited script fd are honored) before publishing a fresh descriptor.
+                    lsm::hook_file_open(
+                        &context.subject,
+                        stat.ino,
+                        LsmOpenFlags(flags.0),
+                        &LsmFileCtx::new(stat.ino, stat.mode.to_raw(), hash_path(name)),
+                    )
+                    .map_err(|_| FsError::PermDenied)?;
+                    if !flags.is_path() {
+                        if let Some(ref domain) = context.landlock_domain {
+                            if domain.has_fs_restrictions() {
+                                let required = Self::landlock_open_access(flags, false);
+                                let mut eval = domain.fs_evaluator();
+                                eval.visit_ancestor(src_fh.inode.fs_id(), src_fh.inode.ino());
+                                if !eval.permits(required) {
+                                    return Err(FsError::PermDenied);
+                                }
+                            }
+                        }
+                    }
+                    let prepared = prepare()?
+                        .with_landlock_allow_truncate(false)
+                        .rebind_from_handle(src_fh, flags)?;
+                    let desc = Arc::clone(&src_fh.inode).open(flags, prepared)?;
+                    return Ok((desc, None));
+                }
+            }
+        }
         let base_handle = Self::dirfd_base_handle(
             &context,
             dirfd,
@@ -5063,7 +5461,9 @@ impl Vfs {
         let flags = OpenFlags::new(flags.0 & !OpenFlags::FMODE_NONOTIFY);
         flags.validate_access_mode()?;
         let prepared = prepare()?;
-        let final_link = if flags.is_create() && flags.is_exclusive() {
+        let final_link = if (flags.is_create() && flags.is_exclusive())
+            || (flags.is_path() && flags.is_nofollow())
+        {
             FinalLink::Return
         } else if flags.is_nofollow() {
             FinalLink::Reject
@@ -5170,7 +5570,17 @@ impl Vfs {
                                 )?;
                                 let resolved_path = plan.found()?;
                                 let (st, g) = check_file(&resolved_path)?;
-                                if static_no_symlink && st.file_type == FileType::Regular {
+                                if static_no_symlink
+                                    && st.file_type == FileType::Regular
+                                    && !resolved_path
+                                        .inode
+                                        .as_any()
+                                        .is::<crate::devfs::DevFdEntryInode>()
+                                    && !resolved_path
+                                        .inode
+                                        .as_any()
+                                        .is::<crate::devfs::DevFdSpecialTargetInode>()
+                                {
                                     insert_open_path_cache(
                                         seq,
                                         view.epoch,
@@ -5208,6 +5618,7 @@ impl Vfs {
                 }
             };
             if let Some((resolved, stat_summary, writer_guard)) = fast_resolved {
+                Self::enforce_devfd_resolve_flags(&resolved.inode, flags, resolve)?;
                 let notify_info =
                     if kernel_core::fs_notify::has_active_watches() && !flags.is_path() {
                         Some((
@@ -5221,7 +5632,17 @@ impl Vfs {
                         None
                     };
                 let prepared = prepared.with_writer_guard(writer_guard);
-                let prepared = if flags.is_truncate() && flags.is_writable() {
+                let need_open_context = (flags.is_truncate() && flags.is_writable())
+                    || resolved
+                        .inode
+                        .as_any()
+                        .is::<crate::devfs::DevFdSpecialTargetInode>()
+                    || (!flags.is_path()
+                        && resolved
+                            .inode
+                            .as_any()
+                            .is::<crate::devfs::DevFdEntryInode>());
+                let prepared = if need_open_context {
                     prepared.try_bind_path(&resolved, context)?
                 } else {
                     prepared.bind_mount_only_owned(resolved.mount)
@@ -5679,11 +6100,22 @@ impl Vfs {
         } else {
             None
         };
+        Self::enforce_devfd_resolve_flags(&resolved.inode, flags, resolve)?;
         let prepared = prepared
             .with_writer_guard(writer_guard)
             .with_landlock_allow_truncate(landlock_allow_truncate)
             .with_parent_dir(open_parent_dir);
-        let fd = if flags.is_truncate() && flags.is_writable() {
+        let need_open_context = (flags.is_truncate() && flags.is_writable())
+            || resolved
+                .inode
+                .as_any()
+                .is::<crate::devfs::DevFdSpecialTargetInode>()
+            || (!flags.is_path()
+                && resolved
+                    .inode
+                    .as_any()
+                    .is::<crate::devfs::DevFdEntryInode>());
+        let fd = if need_open_context {
             let prepared = prepared.try_bind_path(&resolved, context)?;
             resolved.inode.open(flags, prepared)?
         } else {
@@ -5741,6 +6173,16 @@ impl Vfs {
         follow: bool,
         context: OperationContext,
     ) -> Result<Stat, FsError> {
+        if let Some(fd_num) = Self::parse_dev_fd_number(name) {
+            if let Some(pinned) = kernel_core::process::lookup_current_appraised_script_fd(fd_num)
+                .map_err(|()| FsError::NoMem)?
+            {
+                let stat = Self::pinned_appraised_script_stat(&pinned, &context)?;
+                lsm::hook_file_permission(&context.subject, stat.ino, 0)
+                    .map_err(|_| FsError::PermDenied)?;
+                return Ok(stat);
+            }
+        }
         let path = self.lookup_using(
             name,
             ResolveFlags::empty(),
@@ -7617,6 +8059,21 @@ impl Vfs {
         empty_path: bool,
     ) -> Result<(Stat, u64), FsError> {
         let context = OperationContext::current_for_path(name)?;
+        if !(empty_path && name.is_empty()) {
+            if let Some(fd_num) = Self::parse_dev_fd_number(name) {
+                if let Some(pinned) =
+                    kernel_core::process::lookup_current_appraised_script_fd(fd_num)
+                        .map_err(|()| FsError::NoMem)?
+                {
+                    let stat = Self::pinned_appraised_script_stat(&pinned, &context)?;
+                    if !lsm::is_permissive_noop() {
+                        lsm::hook_file_permission(&context.subject, stat.ino, 0)
+                            .map_err(|_| FsError::PermDenied)?;
+                    }
+                    return Ok((stat, 0));
+                }
+            }
+        }
         let base_handle = Self::target_base_handle(&context, dirfd, name, empty_path)?;
         let final_link = if follow {
             FinalLink::Follow
@@ -9308,6 +9765,21 @@ impl Vfs {
             return Err(FsError::Invalid);
         }
         let context = OperationContext::current_for_path(name)?;
+        if let Some(fd_num) = Self::parse_dev_fd_number(name) {
+            if let Some(pinned) = kernel_core::process::lookup_current_appraised_script_fd(fd_num)
+                .map_err(|()| FsError::NoMem)?
+            {
+                let stat = Self::pinned_appraised_script_stat(&pinned, &context)?;
+                if (mode & 2) != 0 || (mode & 1) != 0 {
+                    return Err(FsError::PermDenied);
+                }
+                if !lsm::is_permissive_noop() {
+                    lsm::hook_file_permission(&context.subject, stat.ino, 0)
+                        .map_err(|_| FsError::PermDenied)?;
+                }
+                return Ok(());
+            }
+        }
         let base_handle = Self::dirfd_base_handle(&context, dirfd, name, false)?;
         let final_link = if flags & AT_SYMLINK_NOFOLLOW != 0 {
             FinalLink::Return
@@ -9967,7 +10439,7 @@ impl Vfs {
                                         "hugetlbfs" => 0x9584_58f6,
                                         "ext2" | "ext4" => 0xef53,
                                         "vfat" | "fat32" | "msdos" => 0x4d44,
-                                        "fuse" | "fuseblk" => 0x6573_5546,
+                                        "fuse" | "fuseblk" | "virtiofs" => 0x6573_5546,
                                         "proc" | "procfs" => 0x9fa0,
                                         "overlay" => 0x794c_7630,
                                         "sysfs" => 0x6265_6572,

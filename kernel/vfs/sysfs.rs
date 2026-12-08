@@ -37,6 +37,11 @@ const INO_DEVICES_SYSTEM_CPU: u64 = 9;
 const INO_KERNEL: u64 = 10;
 const INO_FS_BPF: u64 = 11;
 const INO_KERNEL_TRACING: u64 = 12;
+const INO_BUS: u64 = 13;
+const INO_POWER: u64 = 14;
+const INO_DEVICES_SYSTEM_NODE: u64 = 15;
+const INO_KERNEL_SECURITY: u64 = 16;
+const INO_KERNEL_SECURITY_IMA: u64 = 17;
 
 /// Fixed-capacity stack formatter so sysfs attribute generation never triggers
 /// infallible heap allocations.
@@ -183,6 +188,8 @@ enum BlockAttr {
     LogicalBlockSize,
     PhysicalBlockSize,
     MaxSectorsKb,
+    Scheduler,
+    NrRequests,
 }
 
 #[derive(Clone)]
@@ -207,6 +214,39 @@ enum KernelAttr {
     OsType,
     OsRelease,
     Version,
+    AuditSink,
+    CetStatus,
+}
+
+#[derive(Clone, Copy)]
+enum PowerAttr {
+    State,
+}
+
+#[derive(Clone, Copy)]
+enum CpuSubAttr {
+    Online,
+    ScalingGovernor,
+    ScalingAvailableGovernors,
+    ScalingCurFreq,
+}
+
+#[derive(Clone, Copy)]
+enum NodeAttr {
+    Online,
+    Possible,
+    CpuList(u16),
+    Distance(u16),
+    MemInfo(u16),
+}
+
+#[derive(Clone, Copy)]
+enum ImaAttr {
+    Policy,
+    Reference,
+    RuntimeMeasurementsCount,
+    Violations,
+    AsciiRuntimeMeasurements,
 }
 
 enum SysFsKind {
@@ -214,6 +254,11 @@ enum SysFsKind {
     FsDir,
     FsCgroupDir,
     FsBpfDir,
+    BusDir,
+    BusTypeDir(drivers::bus::BusType),
+    BusDevicesFile(drivers::bus::BusType),
+    PowerDir,
+    PowerAttrFile(PowerAttr),
     BlockDir,
     BlockDiskDir {
         disk: AdmittedString,
@@ -245,9 +290,21 @@ enum SysFsKind {
     DevicesDir,
     DevicesSystemDir,
     DevicesSystemCpuDir,
+    CpuUnitDir(usize),
+    CpuFreqDir(usize),
     CpuAttrFile(CpuAttr),
+    CpuSubAttrFile {
+        cpu_id: usize,
+        attr: CpuSubAttr,
+    },
+    DevicesSystemNodeDir,
+    NodeUnitDir(u16),
+    NodeAttrFile(NodeAttr),
     KernelDir,
     KernelTracingDir,
+    KernelSecurityDir,
+    KernelSecurityImaDir,
+    ImaAttrFile(ImaAttr),
     KernelAttrFile(KernelAttr),
 }
 
@@ -279,7 +336,28 @@ impl SysFsInode {
             SysFsKind::BlockAttrFile { .. }
                 | SysFsKind::NetAttrFile { .. }
                 | SysFsKind::CpuAttrFile(_)
+                | SysFsKind::CpuSubAttrFile { .. }
                 | SysFsKind::KernelAttrFile(_)
+                | SysFsKind::BusDevicesFile(_)
+                | SysFsKind::PowerAttrFile(_)
+                | SysFsKind::NodeAttrFile(_)
+                | SysFsKind::ImaAttrFile(_)
+        )
+    }
+
+    #[inline]
+    fn is_writable_attr(&self) -> bool {
+        matches!(
+            self.kind,
+            SysFsKind::BlockAttrFile {
+                attr: BlockAttr::Scheduler,
+                ..
+            } | SysFsKind::PowerAttrFile(PowerAttr::State)
+                | SysFsKind::CpuSubAttrFile {
+                    attr: CpuSubAttr::Online | CpuSubAttr::ScalingGovernor,
+                    ..
+                }
+                | SysFsKind::ImaAttrFile(ImaAttr::Policy | ImaAttr::Reference)
         )
     }
 
@@ -319,6 +397,17 @@ impl SysFsInode {
                         let kb =
                             (dev.max_sectors_per_bio() as u64).saturating_mul(sector_size) / 1024;
                         let _ = writeln!(out, "{}", kb);
+                    }
+                    BlockAttr::Scheduler => {
+                        let _ = write!(
+                            out,
+                            "{}",
+                            block::get_device_scheduler_sysfs(dev_name.as_str())
+                        );
+                    }
+                    BlockAttr::NrRequests => {
+                        let _ =
+                            writeln!(out, "{}", block::get_device_nr_requests(dev_name.as_str()));
                     }
                 }
                 Ok(())
@@ -386,6 +475,143 @@ impl SysFsInode {
                     KernelAttr::Version => {
                         let _ = writeln!(out, "#1 SMP Nilix Microkernel");
                     }
+                    KernelAttr::AuditSink => {
+                        if let Some(st) = kernel_core::durable_audit_sink_stats() {
+                            let _ = writeln!(
+                                out,
+                                "enabled=1 exported={} bytes={} rotations={} dropped={}",
+                                st.records_exported,
+                                st.bytes_written,
+                                st.rotations,
+                                st.dropped_backpressure
+                            );
+                        } else {
+                            let _ = writeln!(out, "enabled=0");
+                        }
+                    }
+                    KernelAttr::CetStatus => {
+                        if let Some(hooks) = kernel_core::platform_sysfs_hooks() {
+                            let (ss, ibt, cr4) = (hooks.cet_summary)();
+                            let _ = writeln!(
+                                out,
+                                "shadow_stack={} ibt={} cr4_cet={} retpoline=1",
+                                u8::from(ss),
+                                u8::from(ibt),
+                                u8::from(cr4)
+                            );
+                        } else {
+                            let _ = writeln!(out, "shadow_stack=0 ibt=0 cr4_cet=0 retpoline=1");
+                        }
+                    }
+                }
+                Ok(())
+            }
+            SysFsKind::BusDevicesFile(bus_ty) => {
+                let reg = drivers::bus::GLOBAL_BUS_REGISTRY.lock();
+                for dev in reg.devices() {
+                    if dev.bus == *bus_ty {
+                        let drv = dev.bound_driver.unwrap_or("unbound");
+                        let _ = writeln!(
+                            out,
+                            "{} {:04x}:{:04x} driver={}",
+                            dev.devpath, dev.vendor_id, dev.product_id, drv
+                        );
+                    }
+                }
+                Ok(())
+            }
+            SysFsKind::PowerAttrFile(PowerAttr::State) => {
+                // System sleep/suspend transitions (task freezing, device suspend,
+                // and ACPI S3 resume) are not yet implemented; report no supported
+                // sleep states instead of advertising fake targets.
+                let _ = writeln!(out);
+                Ok(())
+            }
+            SysFsKind::CpuSubAttrFile { cpu_id, attr } => {
+                match attr {
+                    CpuSubAttr::Online => {
+                        let on = kernel_core::platform_sysfs_hooks()
+                            .map(|h| (h.cpu_is_online)(*cpu_id))
+                            .unwrap_or(*cpu_id == 0);
+                        let _ = writeln!(out, "{}", u8::from(on));
+                    }
+                    CpuSubAttr::ScalingGovernor => {
+                        let gov = kernel_core::platform_sysfs_hooks()
+                            .map(|h| (h.get_pstate_governor)())
+                            .unwrap_or("schedutil");
+                        let _ = writeln!(out, "{}", gov);
+                    }
+                    CpuSubAttr::ScalingAvailableGovernors => {
+                        let _ = writeln!(out, "performance powersave schedutil");
+                    }
+                    CpuSubAttr::ScalingCurFreq => {
+                        let khz = kernel_core::platform_sysfs_hooks()
+                            .map(|h| (h.current_freq_khz)())
+                            .unwrap_or(2_400_000);
+                        let _ = writeln!(out, "{}", khz);
+                    }
+                }
+                Ok(())
+            }
+            SysFsKind::NodeAttrFile(attr) => {
+                match *attr {
+                    NodeAttr::Online | NodeAttr::Possible => {
+                        format_cpu_mask(mm::numa::online_nodes_mask(), out);
+                    }
+                    NodeAttr::CpuList(nid) => {
+                        if nid == 0 {
+                            format_cpu_mask(kernel_core::online_cpu_mask(), out);
+                        } else {
+                            let _ = writeln!(out);
+                        }
+                    }
+                    NodeAttr::Distance(nid) => {
+                        let cnt = mm::numa::online_node_count().max(1);
+                        for dst in 0..cnt {
+                            if dst > 0 {
+                                let _ = out.write_char(' ');
+                            }
+                            let _ = write!(out, "{}", mm::numa::node_distance(nid, dst as u16));
+                        }
+                        let _ = out.write_char('\n');
+                    }
+                    NodeAttr::MemInfo(nid) => {
+                        let stats = mm::memory::FrameAllocator::new().stats();
+                        let total_kb = (stats.total_physical_pages as u64).saturating_mul(4);
+                        let free_kb = (stats.free_physical_pages as u64).saturating_mul(4);
+                        let _ = writeln!(out, "Node {} MemTotal: {} kB", nid, total_kb);
+                        let _ = writeln!(out, "Node {} MemFree: {} kB", nid, free_kb);
+                    }
+                }
+                Ok(())
+            }
+            SysFsKind::ImaAttrFile(attr) => {
+                let (pcr, count, violations) = lsm::ima_status();
+                match attr {
+                    ImaAttr::Policy => {
+                        let name = match lsm::ima_mode() {
+                            lsm::ImaMode::Disabled => "disabled",
+                            lsm::ImaMode::Audit => "audit",
+                            lsm::ImaMode::Enforce => "enforce",
+                        };
+                        let _ = writeln!(out, "{}", name);
+                    }
+                    ImaAttr::Reference => {
+                        let _ = writeln!(out, "{}", lsm::ima_reference_count());
+                    }
+                    ImaAttr::RuntimeMeasurementsCount => {
+                        let _ = writeln!(out, "{}", count);
+                    }
+                    ImaAttr::Violations => {
+                        let _ = writeln!(out, "{}", violations);
+                    }
+                    ImaAttr::AsciiRuntimeMeasurements => {
+                        let _ = write!(out, "10 ");
+                        for b in pcr.iter().take(16) {
+                            let _ = write!(out, "{:02x}", b);
+                        }
+                        let _ = writeln!(out, " ima-ng count={} violations={}", count, violations);
+                    }
                 }
                 Ok(())
             }
@@ -408,7 +634,7 @@ impl FileSystem for SysFs {
     }
 
     fn is_inherently_readonly(&self) -> bool {
-        true
+        false
     }
 
     fn root_inode(&self) -> Arc<dyn Inode> {
@@ -495,10 +721,73 @@ impl FileSystem for SysFs {
                 alloc_sysfs_inode(self.fs_id, INO_KERNEL, SysFsKind::KernelDir)?,
                 "tracing",
             ),
+            SysFsKind::BusDir => (Arc::clone(&self.root), "bus"),
+            SysFsKind::BusTypeDir(b) => (
+                alloc_sysfs_inode(self.fs_id, INO_BUS, SysFsKind::BusDir)?,
+                b.as_str(),
+            ),
+            SysFsKind::PowerDir => (Arc::clone(&self.root), "power"),
+            SysFsKind::CpuUnitDir(cpu_id) => {
+                let mut sb = StackBuf::new();
+                let _ = write!(sb, "cpu{}", cpu_id);
+                let name = core::str::from_utf8(sb.as_slice()).unwrap_or("cpu0");
+                return Ok(Some(DirectoryParent {
+                    inode: alloc_sysfs_inode(
+                        self.fs_id,
+                        INO_DEVICES_SYSTEM_CPU,
+                        SysFsKind::DevicesSystemCpuDir,
+                    )? as Arc<dyn Inode>,
+                    name: try_copy_str(name)?,
+                    attached: true,
+                }));
+            }
+            SysFsKind::CpuFreqDir(cpu_id) => (
+                alloc_sysfs_inode(
+                    self.fs_id,
+                    dynamic_ino(11, "cpu", if *cpu_id == 0 { "cpu0" } else { "cpuN" }),
+                    SysFsKind::CpuUnitDir(*cpu_id),
+                )?,
+                "cpufreq",
+            ),
+            SysFsKind::DevicesSystemNodeDir => (
+                alloc_sysfs_inode(self.fs_id, INO_DEVICES_SYSTEM, SysFsKind::DevicesSystemDir)?,
+                "node",
+            ),
+            SysFsKind::NodeUnitDir(nid) => {
+                let mut sb = StackBuf::new();
+                let _ = write!(sb, "node{}", nid);
+                let name = core::str::from_utf8(sb.as_slice()).unwrap_or("node0");
+                return Ok(Some(DirectoryParent {
+                    inode: alloc_sysfs_inode(
+                        self.fs_id,
+                        INO_DEVICES_SYSTEM_NODE,
+                        SysFsKind::DevicesSystemNodeDir,
+                    )? as Arc<dyn Inode>,
+                    name: try_copy_str(name)?,
+                    attached: true,
+                }));
+            }
+            SysFsKind::KernelSecurityDir => (
+                alloc_sysfs_inode(self.fs_id, INO_KERNEL, SysFsKind::KernelDir)?,
+                "security",
+            ),
+            SysFsKind::KernelSecurityImaDir => (
+                alloc_sysfs_inode(
+                    self.fs_id,
+                    INO_KERNEL_SECURITY,
+                    SysFsKind::KernelSecurityDir,
+                )?,
+                "ima",
+            ),
             SysFsKind::BlockAttrFile { .. }
             | SysFsKind::NetAttrFile { .. }
             | SysFsKind::CpuAttrFile(_)
-            | SysFsKind::KernelAttrFile(_) => return Err(FsError::NotDir),
+            | SysFsKind::CpuSubAttrFile { .. }
+            | SysFsKind::KernelAttrFile(_)
+            | SysFsKind::BusDevicesFile(_)
+            | SysFsKind::PowerAttrFile(_)
+            | SysFsKind::NodeAttrFile(_)
+            | SysFsKind::ImaAttrFile(_) => return Err(FsError::NotDir),
         };
         Ok(Some(DirectoryParent {
             inode: parent as Arc<dyn Inode>,
@@ -571,10 +860,43 @@ impl FileSystem for SysFs {
         let child: Arc<SysFsInode> = match &node.kind {
             SysFsKind::Root => match name {
                 "fs" => alloc_sysfs_inode(self.fs_id, INO_FS, SysFsKind::FsDir)?,
+                "bus" => alloc_sysfs_inode(self.fs_id, INO_BUS, SysFsKind::BusDir)?,
+                "power" => alloc_sysfs_inode(self.fs_id, INO_POWER, SysFsKind::PowerDir)?,
                 "block" => alloc_sysfs_inode(self.fs_id, INO_BLOCK, SysFsKind::BlockDir)?,
                 "class" => alloc_sysfs_inode(self.fs_id, INO_CLASS, SysFsKind::ClassDir)?,
                 "devices" => alloc_sysfs_inode(self.fs_id, INO_DEVICES, SysFsKind::DevicesDir)?,
                 "kernel" => alloc_sysfs_inode(self.fs_id, INO_KERNEL, SysFsKind::KernelDir)?,
+                _ => return Err(FsError::NotFound),
+            },
+            SysFsKind::BusDir => {
+                let bus_ty = match name {
+                    "pci" => drivers::bus::BusType::Pci,
+                    "virtio" => drivers::bus::BusType::Virtio,
+                    "usb" => drivers::bus::BusType::Usb,
+                    "platform" => drivers::bus::BusType::Platform,
+                    "i2c" => drivers::bus::BusType::I2c,
+                    _ => return Err(FsError::NotFound),
+                };
+                alloc_sysfs_inode(
+                    self.fs_id,
+                    dynamic_ino(12, "bus", name),
+                    SysFsKind::BusTypeDir(bus_ty),
+                )?
+            }
+            SysFsKind::BusTypeDir(bus_ty) => match name {
+                "devices" => alloc_sysfs_inode(
+                    self.fs_id,
+                    dynamic_ino(13, bus_ty.as_str(), "devices"),
+                    SysFsKind::BusDevicesFile(*bus_ty),
+                )?,
+                _ => return Err(FsError::NotFound),
+            },
+            SysFsKind::PowerDir => match name {
+                "state" => alloc_sysfs_inode(
+                    self.fs_id,
+                    dynamic_ino(14, "power", "state"),
+                    SysFsKind::PowerAttrFile(PowerAttr::State),
+                )?,
                 _ => return Err(FsError::NotFound),
             },
             SysFsKind::FsDir => match name {
@@ -659,6 +981,8 @@ impl FileSystem for SysFs {
                     "logical_block_size" => BlockAttr::LogicalBlockSize,
                     "physical_block_size" => BlockAttr::PhysicalBlockSize,
                     "max_sectors_kb" => BlockAttr::MaxSectorsKb,
+                    "scheduler" => BlockAttr::Scheduler,
+                    "nr_requests" => BlockAttr::NrRequests,
                     _ => return Err(FsError::NotFound),
                 };
                 alloc_sysfs_inode(
@@ -759,9 +1083,25 @@ impl FileSystem for SysFs {
                     INO_DEVICES_SYSTEM_CPU,
                     SysFsKind::DevicesSystemCpuDir,
                 )?,
+                "node" => alloc_sysfs_inode(
+                    self.fs_id,
+                    INO_DEVICES_SYSTEM_NODE,
+                    SysFsKind::DevicesSystemNodeDir,
+                )?,
                 _ => return Err(FsError::NotFound),
             },
             SysFsKind::DevicesSystemCpuDir => {
+                if let Some(num_str) = name.strip_prefix("cpu") {
+                    if let Ok(cpu_id) = num_str.parse::<usize>() {
+                        if cpu_id < kernel_core::MAX_CPUS {
+                            return Ok(alloc_sysfs_inode(
+                                self.fs_id,
+                                dynamic_ino(11, "cpu", name),
+                                SysFsKind::CpuUnitDir(cpu_id),
+                            )? as Arc<dyn Inode>);
+                        }
+                    }
+                }
                 let attr = match name {
                     "online" => CpuAttr::Online,
                     "possible" => CpuAttr::Possible,
@@ -774,14 +1114,90 @@ impl FileSystem for SysFs {
                     SysFsKind::CpuAttrFile(attr),
                 )?
             }
+            SysFsKind::CpuUnitDir(cpu_id) => match name {
+                "online" => alloc_sysfs_inode(
+                    self.fs_id,
+                    dynamic_ino(15, "cpu_online", if *cpu_id == 0 { "0" } else { "N" }),
+                    SysFsKind::CpuSubAttrFile {
+                        cpu_id: *cpu_id,
+                        attr: CpuSubAttr::Online,
+                    },
+                )?,
+                "cpufreq" => alloc_sysfs_inode(
+                    self.fs_id,
+                    dynamic_ino(16, "cpufreq", if *cpu_id == 0 { "0" } else { "N" }),
+                    SysFsKind::CpuFreqDir(*cpu_id),
+                )?,
+                _ => return Err(FsError::NotFound),
+            },
+            SysFsKind::CpuFreqDir(cpu_id) => {
+                let attr = match name {
+                    "scaling_governor" => CpuSubAttr::ScalingGovernor,
+                    "scaling_available_governors" => CpuSubAttr::ScalingAvailableGovernors,
+                    "scaling_cur_freq" => CpuSubAttr::ScalingCurFreq,
+                    _ => return Err(FsError::NotFound),
+                };
+                alloc_sysfs_inode(
+                    self.fs_id,
+                    dynamic_ino(17, "cpufreq", name),
+                    SysFsKind::CpuSubAttrFile {
+                        cpu_id: *cpu_id,
+                        attr,
+                    },
+                )?
+            }
+            SysFsKind::DevicesSystemNodeDir => {
+                if let Some(num_str) = name.strip_prefix("node") {
+                    if let Ok(nid) = num_str.parse::<u16>() {
+                        if (nid as usize) < mm::numa::online_node_count().max(1) {
+                            return Ok(alloc_sysfs_inode(
+                                self.fs_id,
+                                dynamic_ino(18, "node", name),
+                                SysFsKind::NodeUnitDir(nid),
+                            )? as Arc<dyn Inode>);
+                        }
+                    }
+                }
+                let attr = match name {
+                    "online" => NodeAttr::Online,
+                    "possible" => NodeAttr::Possible,
+                    _ => return Err(FsError::NotFound),
+                };
+                alloc_sysfs_inode(
+                    self.fs_id,
+                    dynamic_ino(19, "node", name),
+                    SysFsKind::NodeAttrFile(attr),
+                )?
+            }
+            SysFsKind::NodeUnitDir(nid) => {
+                let attr = match name {
+                    "cpulist" => NodeAttr::CpuList(*nid),
+                    "distance" => NodeAttr::Distance(*nid),
+                    "meminfo" => NodeAttr::MemInfo(*nid),
+                    _ => return Err(FsError::NotFound),
+                };
+                alloc_sysfs_inode(
+                    self.fs_id,
+                    dynamic_ino(20, "node_attr", name),
+                    SysFsKind::NodeAttrFile(attr),
+                )?
+            }
             SysFsKind::KernelDir => {
                 if name == "tracing" {
                     alloc_sysfs_inode(self.fs_id, INO_KERNEL_TRACING, SysFsKind::KernelTracingDir)?
+                } else if name == "security" {
+                    alloc_sysfs_inode(
+                        self.fs_id,
+                        INO_KERNEL_SECURITY,
+                        SysFsKind::KernelSecurityDir,
+                    )?
                 } else {
                     let attr = match name {
                         "ostype" => KernelAttr::OsType,
                         "osrelease" => KernelAttr::OsRelease,
                         "version" => KernelAttr::Version,
+                        "audit_sink" => KernelAttr::AuditSink,
+                        "cet_status" => KernelAttr::CetStatus,
                         _ => return Err(FsError::NotFound),
                     };
                     alloc_sysfs_inode(
@@ -791,11 +1207,39 @@ impl FileSystem for SysFs {
                     )?
                 }
             }
+            SysFsKind::KernelSecurityDir => match name {
+                "ima" => alloc_sysfs_inode(
+                    self.fs_id,
+                    INO_KERNEL_SECURITY_IMA,
+                    SysFsKind::KernelSecurityImaDir,
+                )?,
+                _ => return Err(FsError::NotFound),
+            },
+            SysFsKind::KernelSecurityImaDir => {
+                let attr = match name {
+                    "policy" => ImaAttr::Policy,
+                    "reference" => ImaAttr::Reference,
+                    "runtime_measurements_count" => ImaAttr::RuntimeMeasurementsCount,
+                    "violations" => ImaAttr::Violations,
+                    "ascii_runtime_measurements" => ImaAttr::AsciiRuntimeMeasurements,
+                    _ => return Err(FsError::NotFound),
+                };
+                alloc_sysfs_inode(
+                    self.fs_id,
+                    dynamic_ino(21, "ima", name),
+                    SysFsKind::ImaAttrFile(attr),
+                )?
+            }
             SysFsKind::KernelTracingDir => return Err(FsError::NotFound),
             SysFsKind::BlockAttrFile { .. }
             | SysFsKind::NetAttrFile { .. }
             | SysFsKind::CpuAttrFile(_)
-            | SysFsKind::KernelAttrFile(_) => return Err(FsError::NotDir),
+            | SysFsKind::CpuSubAttrFile { .. }
+            | SysFsKind::KernelAttrFile(_)
+            | SysFsKind::BusDevicesFile(_)
+            | SysFsKind::PowerAttrFile(_)
+            | SysFsKind::NodeAttrFile(_)
+            | SysFsKind::ImaAttrFile(_) => return Err(FsError::NotDir),
         };
         Ok(child as Arc<dyn Inode>)
     }
@@ -828,7 +1272,13 @@ impl Inode for SysFsInode {
 
     fn dac_meta(&self) -> Result<DacMeta, FsError> {
         Ok(DacMeta {
-            perm: if self.is_dir_kind() { 0o755 } else { 0o444 },
+            perm: if self.is_dir_kind() {
+                0o755
+            } else if self.is_writable_attr() {
+                0o644
+            } else {
+                0o444
+            },
             uid: 0,
             gid: 0,
         })
@@ -862,7 +1312,12 @@ impl Inode for SysFsInode {
                 Err(FsError::NoMem) => return Err(FsError::NoMem),
                 Err(_) => 0,
             };
-            (FileMode::regular(0o444), sz, 1u32)
+            let perm = if self.is_writable_attr() {
+                0o644
+            } else {
+                0o444
+            };
+            (FileMode::regular(perm), sz, 1u32)
         };
         let now = TimeSpec::now();
         Ok(Stat {
@@ -898,8 +1353,87 @@ impl Inode for SysFsInode {
         Ok(n)
     }
 
-    fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
-        Err(FsError::ReadOnly)
+    fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        // Privileged kernel control attributes require positive host root / CAP_SYS_ADMIN.
+        if !crate::dev_ioctls::caller_is_dev_admin() {
+            return Err(FsError::PermDenied);
+        }
+        let text = core::str::from_utf8(data).map_err(|_| FsError::Invalid)?;
+        match &self.kind {
+            SysFsKind::BlockAttrFile {
+                dev_name,
+                attr: BlockAttr::Scheduler,
+            } => {
+                block::set_device_scheduler(dev_name.as_str(), text).map_err(|e| match e {
+                    block::BlockError::NotSupported => FsError::NotSupported,
+                    block::BlockError::NotFound => FsError::NotFound,
+                    _ => FsError::Invalid,
+                })?;
+                Ok(data.len())
+            }
+            SysFsKind::PowerAttrFile(PowerAttr::State) => Err(FsError::NotSupported),
+            SysFsKind::CpuSubAttrFile {
+                cpu_id,
+                attr: CpuSubAttr::Online,
+            } => {
+                let hooks = kernel_core::platform_sysfs_hooks().ok_or(FsError::NotSupported)?;
+                match text.trim() {
+                    "1" => (hooks.cpu_up)(*cpu_id).map_err(|_| FsError::NotSupported)?,
+                    "0" => (hooks.cpu_down)(*cpu_id).map_err(|_| FsError::NotSupported)?,
+                    _ => return Err(FsError::Invalid),
+                }
+                Ok(data.len())
+            }
+            SysFsKind::CpuSubAttrFile {
+                cpu_id: _,
+                attr: CpuSubAttr::ScalingGovernor,
+            } => {
+                let hooks = kernel_core::platform_sysfs_hooks().ok_or(FsError::NotSupported)?;
+                (hooks.set_pstate_governor)(text).map_err(|_| FsError::Invalid)?;
+                Ok(data.len())
+            }
+            SysFsKind::ImaAttrFile(ImaAttr::Policy) => {
+                let mode = match text.trim() {
+                    "disabled" => lsm::ImaMode::Disabled,
+                    "audit" => lsm::ImaMode::Audit,
+                    "enforce" => lsm::ImaMode::Enforce,
+                    _ => return Err(FsError::Invalid),
+                };
+                lsm::set_ima_mode(mode);
+                Ok(data.len())
+            }
+            SysFsKind::ImaAttrFile(ImaAttr::Reference) => {
+                // Provision a reference SHA-256 digest bound to a stable VFS path:
+                // format: "<abs_path> <64-hex-sha256>"
+                let mut parts = text.split_whitespace();
+                let path = parts.next().ok_or(FsError::Invalid)?;
+                let hex = parts.next().ok_or(FsError::Invalid)?;
+                if !path.starts_with('/') || hex.len() != 64 || parts.next().is_some() {
+                    return Err(FsError::Invalid);
+                }
+                let bytes = hex.as_bytes();
+                let mut digest = [0u8; 32];
+                for (i, slot) in digest.iter_mut().enumerate() {
+                    let hi = match bytes[i * 2] {
+                        b'0'..=b'9' => bytes[i * 2] - b'0',
+                        b'a'..=b'f' => bytes[i * 2] - b'a' + 10,
+                        b'A'..=b'F' => bytes[i * 2] - b'A' + 10,
+                        _ => return Err(FsError::Invalid),
+                    };
+                    let lo = match bytes[i * 2 + 1] {
+                        b'0'..=b'9' => bytes[i * 2 + 1] - b'0',
+                        b'a'..=b'f' => bytes[i * 2 + 1] - b'a' + 10,
+                        b'A'..=b'F' => bytes[i * 2 + 1] - b'A' + 10,
+                        _ => return Err(FsError::Invalid),
+                    };
+                    *slot = (hi << 4) | lo;
+                }
+                lsm::register_reference_hash(lsm::hash_ima_path(path), digest)
+                    .map_err(|_| FsError::NoSpace)?;
+                Ok(data.len())
+            }
+            _ => Err(FsError::ReadOnly),
+        }
     }
 
     fn truncate(&self, _length: u64) -> Result<(), FsError> {
@@ -923,10 +1457,12 @@ impl Inode for SysFsInode {
             SysFsKind::Root => {
                 const ENTRIES: &[(&str, u64)] = &[
                     ("block", INO_BLOCK),
+                    ("bus", INO_BUS),
                     ("class", INO_CLASS),
                     ("devices", INO_DEVICES),
                     ("fs", INO_FS),
                     ("kernel", INO_KERNEL),
+                    ("power", INO_POWER),
                 ];
                 let Some(&(name, ino)) = ENTRIES.get(offset) else {
                     return Ok(None);
@@ -935,6 +1471,44 @@ impl Inode for SysFsInode {
                     offset + 1,
                     dir_entry(name, ino, FileType::Directory)?,
                 )))
+            }
+            SysFsKind::BusDir => {
+                const ENTRIES: &[&str] = &["i2c", "pci", "platform", "usb", "virtio"];
+                let Some(&name) = ENTRIES.get(offset) else {
+                    return Ok(None);
+                };
+                Ok(Some((
+                    offset + 1,
+                    dir_entry(name, dynamic_ino(12, "bus", name), FileType::Directory)?,
+                )))
+            }
+            SysFsKind::BusTypeDir(bus_ty) => {
+                if offset == 0 {
+                    Ok(Some((
+                        1,
+                        dir_entry(
+                            "devices",
+                            dynamic_ino(13, bus_ty.as_str(), "devices"),
+                            FileType::Regular,
+                        )?,
+                    )))
+                } else {
+                    Ok(None)
+                }
+            }
+            SysFsKind::PowerDir => {
+                if offset == 0 {
+                    Ok(Some((
+                        1,
+                        dir_entry(
+                            "state",
+                            dynamic_ino(14, "power", "state"),
+                            FileType::Regular,
+                        )?,
+                    )))
+                } else {
+                    Ok(None)
+                }
             }
             SysFsKind::FsDir => match offset {
                 0 => Ok(Some((
@@ -1003,7 +1577,9 @@ impl Inode for SysFsInode {
                 const ENTRIES: &[&str] = &[
                     "logical_block_size",
                     "max_sectors_kb",
+                    "nr_requests",
                     "physical_block_size",
+                    "scheduler",
                 ];
                 let Some(&name) = ENTRIES.get(offset) else {
                     return Ok(None);
@@ -1078,29 +1654,95 @@ impl Inode for SysFsInode {
                 }
             }
             SysFsKind::DevicesSystemDir => {
-                if offset == 0 {
-                    Ok(Some((
-                        1,
-                        dir_entry("cpu", INO_DEVICES_SYSTEM_CPU, FileType::Directory)?,
-                    )))
-                } else {
-                    Ok(None)
-                }
+                const ENTRIES: &[(&str, u64)] = &[
+                    ("cpu", INO_DEVICES_SYSTEM_CPU),
+                    ("node", INO_DEVICES_SYSTEM_NODE),
+                ];
+                let Some(&(name, ino)) = ENTRIES.get(offset) else {
+                    return Ok(None);
+                };
+                Ok(Some((
+                    offset + 1,
+                    dir_entry(name, ino, FileType::Directory)?,
+                )))
             }
             SysFsKind::DevicesSystemCpuDir => {
-                const ENTRIES: &[&str] = &["online", "possible", "present"];
+                const ENTRIES: &[(&str, FileType)] = &[
+                    ("cpu0", FileType::Directory),
+                    ("online", FileType::Regular),
+                    ("possible", FileType::Regular),
+                    ("present", FileType::Regular),
+                ];
+                let Some(&(name, ftype)) = ENTRIES.get(offset) else {
+                    return Ok(None);
+                };
+                Ok(Some((
+                    offset + 1,
+                    dir_entry(name, dynamic_ino(9, "cpu", name), ftype)?,
+                )))
+            }
+            SysFsKind::CpuUnitDir(cpu_id) => {
+                const ENTRIES: &[(&str, FileType)] = &[
+                    ("cpufreq", FileType::Directory),
+                    ("online", FileType::Regular),
+                ];
+                let Some(&(name, ftype)) = ENTRIES.get(offset) else {
+                    return Ok(None);
+                };
+                Ok(Some((
+                    offset + 1,
+                    dir_entry(
+                        name,
+                        dynamic_ino(15, if *cpu_id == 0 { "cpu0" } else { "cpuN" }, name),
+                        ftype,
+                    )?,
+                )))
+            }
+            SysFsKind::CpuFreqDir(_) => {
+                const ENTRIES: &[&str] = &[
+                    "scaling_available_governors",
+                    "scaling_cur_freq",
+                    "scaling_governor",
+                ];
                 let Some(&name) = ENTRIES.get(offset) else {
                     return Ok(None);
                 };
                 Ok(Some((
                     offset + 1,
-                    dir_entry(name, dynamic_ino(9, "cpu", name), FileType::Regular)?,
+                    dir_entry(name, dynamic_ino(17, "cpufreq", name), FileType::Regular)?,
+                )))
+            }
+            SysFsKind::DevicesSystemNodeDir => {
+                const ENTRIES: &[(&str, FileType)] = &[
+                    ("node0", FileType::Directory),
+                    ("online", FileType::Regular),
+                    ("possible", FileType::Regular),
+                ];
+                let Some(&(name, ftype)) = ENTRIES.get(offset) else {
+                    return Ok(None);
+                };
+                Ok(Some((
+                    offset + 1,
+                    dir_entry(name, dynamic_ino(18, "node", name), ftype)?,
+                )))
+            }
+            SysFsKind::NodeUnitDir(_) => {
+                const ENTRIES: &[&str] = &["cpulist", "distance", "meminfo"];
+                let Some(&name) = ENTRIES.get(offset) else {
+                    return Ok(None);
+                };
+                Ok(Some((
+                    offset + 1,
+                    dir_entry(name, dynamic_ino(20, "node_attr", name), FileType::Regular)?,
                 )))
             }
             SysFsKind::KernelDir => {
                 const ENTRIES: &[(&str, u64, FileType)] = &[
+                    ("audit_sink", 0, FileType::Regular),
+                    ("cet_status", 0, FileType::Regular),
                     ("osrelease", 0, FileType::Regular),
                     ("ostype", 0, FileType::Regular),
+                    ("security", INO_KERNEL_SECURITY, FileType::Directory),
                     ("tracing", INO_KERNEL_TRACING, FileType::Directory),
                     ("version", 0, FileType::Regular),
                 ];
@@ -1114,6 +1756,32 @@ impl Inode for SysFsInode {
                 };
                 Ok(Some((offset + 1, dir_entry(name, ino, ftype)?)))
             }
+            SysFsKind::KernelSecurityDir => {
+                if offset == 0 {
+                    Ok(Some((
+                        1,
+                        dir_entry("ima", INO_KERNEL_SECURITY_IMA, FileType::Directory)?,
+                    )))
+                } else {
+                    Ok(None)
+                }
+            }
+            SysFsKind::KernelSecurityImaDir => {
+                const ENTRIES: &[&str] = &[
+                    "ascii_runtime_measurements",
+                    "policy",
+                    "reference",
+                    "runtime_measurements_count",
+                    "violations",
+                ];
+                let Some(&name) = ENTRIES.get(offset) else {
+                    return Ok(None);
+                };
+                Ok(Some((
+                    offset + 1,
+                    dir_entry(name, dynamic_ino(21, "ima", name), FileType::Regular)?,
+                )))
+            }
             _ => Err(FsError::NotDir),
         }
     }
@@ -1124,11 +1792,19 @@ impl Inode for SysFsInode {
         prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
         if flags.is_writable() {
-            return Err(if self.is_dir_kind() {
-                FsError::IsDir
-            } else {
-                FsError::ReadOnly
-            });
+            if !self.is_writable_attr() {
+                return Err(if self.is_dir_kind() {
+                    FsError::IsDir
+                } else {
+                    FsError::ReadOnly
+                });
+            }
+            if let Some(euid) = kernel_core::current_host_euid() {
+                if euid != 0 && !kernel_core::current_has_cap_rights(kernel_core::CapRights::ADMIN)
+                {
+                    return Err(FsError::PermDenied);
+                }
+            }
         }
         let inode: Arc<dyn Inode> = self;
         Ok(prepared.finalize(inode, flags, false))
@@ -1190,5 +1866,56 @@ mod tests {
 
         // Read-only enforcement
         assert_eq!(ostype.write_at(0, b"nope"), Err(FsError::ReadOnly));
+    }
+
+    #[test]
+    fn sysfs_exposes_bus_power_numa_ima_and_audit_controls() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let fs = SysFs::try_new().expect("create sysfs");
+        let root = fs.root_inode();
+
+        // /sys/bus/{pci,usb,virtio,platform,i2c}/devices
+        let bus_dir = fs.lookup(&root, "bus").expect("bus dir");
+        for bus_name in ["pci", "usb", "virtio", "platform", "i2c"] {
+            let sub = fs.lookup(&bus_dir, bus_name).expect("bus subdir");
+            let devs = fs.lookup(&sub, "devices").expect("bus devices");
+            let _ = read_to_string(&devs);
+        }
+
+        // /sys/power/state (honestly reports no sleep transitions supported yet)
+        let power_dir = fs.lookup(&root, "power").expect("power dir");
+        let state = fs.lookup(&power_dir, "state").expect("power state");
+        assert_eq!(read_to_string(&state), "\n");
+        assert_eq!(state.write_at(0, b"freeze\n"), Err(FsError::NotSupported));
+        assert_eq!(state.write_at(0, b"mem\n"), Err(FsError::NotSupported));
+
+        // /sys/devices/system/node/{online,possible,node0/{cpulist,distance,meminfo}}
+        let dev_dir = fs.lookup(&root, "devices").expect("devices");
+        let sys_dir = fs.lookup(&dev_dir, "system").expect("system");
+        let node_dir = fs.lookup(&sys_dir, "node").expect("node");
+        assert!(!read_to_string(&fs.lookup(&node_dir, "online").expect("node online")).is_empty());
+        let node0 = fs.lookup(&node_dir, "node0").expect("node0");
+        assert!(!read_to_string(&fs.lookup(&node0, "cpulist").expect("cpulist")).is_empty());
+        assert!(!read_to_string(&fs.lookup(&node0, "distance").expect("distance")).is_empty());
+        assert!(read_to_string(&fs.lookup(&node0, "meminfo").expect("meminfo")).contains("Node 0"));
+
+        // /sys/kernel/{audit_sink,cet_status,security/ima/*}
+        let kernel_dir = fs.lookup(&root, "kernel").expect("kernel");
+        assert!(
+            read_to_string(&fs.lookup(&kernel_dir, "audit_sink").expect("audit_sink"))
+                .contains("enabled=")
+        );
+        assert!(
+            read_to_string(&fs.lookup(&kernel_dir, "cet_status").expect("cet_status"))
+                .contains("retpoline=")
+        );
+        let sec_dir = fs.lookup(&kernel_dir, "security").expect("security");
+        let ima_dir = fs.lookup(&sec_dir, "ima").expect("ima");
+        let ima_policy = fs.lookup(&ima_dir, "policy").expect("ima policy");
+        let _ = read_to_string(&ima_policy);
+        assert_eq!(ima_policy.write_at(0, b"audit\n"), Ok(6));
+        assert_eq!(read_to_string(&ima_policy), "audit\n");
+        assert_eq!(ima_policy.write_at(0, b"disabled\n"), Ok(9));
     }
 }

@@ -369,6 +369,12 @@ pub trait Inode: Send + Sync {
         false
     }
 
+    /// Returns `true` iff this non-regular inode (e.g. `/dev/fb0`, `/dev/dri/card0`)
+    /// supports page-backed `mmap(2)` through `read_at`/`write_at`.
+    fn is_mmap_capable(&self) -> bool {
+        false
+    }
+
     /// Lightweight DAC metadata (`perm`, `uid`, `gid`) for path traversal.
     #[inline]
     fn dac_meta(&self) -> Result<DacMeta, FsError> {
@@ -425,6 +431,12 @@ pub trait Inode: Send + Sync {
     /// Check if this inode is a regular file
     fn is_file(&self) -> bool {
         self.stat().map(|s| s.mode.is_file()).unwrap_or(false)
+    }
+
+    /// Optional physical MMIO aperture `(phys_base, size_bytes)` for zero-copy
+    /// device `mmap(MAP_SHARED)` (e.g. `/dev/fb0` GOP framebuffer).
+    fn mmap_mmio_phys_range(&self) -> Option<(u64, u64)> {
+        None
     }
 
     /// Check if this inode is a symbolic link
@@ -731,6 +743,10 @@ struct SharedFileOffsetInner {
     fuse_open: ManuallyDrop<Option<kernel_core::fuse_channel::FuseOpenFileState>>,
     /// Active open-file-description reference for `/dev/loopN` (`LO_FLAGS_AUTOCLEAR`).
     loop_open: ManuallyDrop<Option<crate::loopdev::LoopOpenGuard>>,
+    /// Retained root open-file description owning a special endpoint (PTY, tun/tap,
+    /// `/dev/fuse`, evdev, loop) when reopened via `/dev/fd/<N>` so the reopened
+    /// descriptor keeps its own independent mutable status flags (`O_NONBLOCK`, `F_SETFL`).
+    endpoint_peer: ManuallyDrop<Option<SharedFileOffset>>,
     /// Parent directory inode captured at open time (when `O_PATH` or Landlock
     /// FS restrictions are active) so `execveat(fd, "", AT_EMPTY_PATH)` can walk
     /// ancestor hierarchies for directory-scoped Landlock `EXECUTE` rules.
@@ -1009,6 +1025,7 @@ impl SharedFileOffset {
                 core::ptr::write(&mut inner.evdev_end, ManuallyDrop::new(None));
                 core::ptr::write(&mut inner.fuse_open, ManuallyDrop::new(None));
                 core::ptr::write(&mut inner.loop_open, ManuallyDrop::new(None));
+                core::ptr::write(&mut inner.endpoint_peer, ManuallyDrop::new(None));
                 core::ptr::write(&mut inner.parent_dir, ManuallyDrop::new(None));
                 inner.has_pending_context.store(false, Ordering::Relaxed);
                 inner.writable_mount_guard.store(false, Ordering::Relaxed);
@@ -1040,6 +1057,7 @@ impl SharedFileOffset {
             evdev_end: ManuallyDrop::new(None),
             fuse_open: ManuallyDrop::new(None),
             loop_open: ManuallyDrop::new(None),
+            endpoint_peer: ManuallyDrop::new(None),
             parent_dir: ManuallyDrop::new(None),
             has_pending_context: core::sync::atomic::AtomicBool::new(false),
             writable_mount_guard: core::sync::atomic::AtomicBool::new(false),
@@ -1053,6 +1071,7 @@ impl SharedFileOffset {
                 unsafe {
                     ManuallyDrop::drop(&mut inner.pending_context);
                     ManuallyDrop::drop(&mut inner.parent_dir);
+                    ManuallyDrop::drop(&mut inner.endpoint_peer);
                     ManuallyDrop::drop(&mut inner.loop_open);
                     ManuallyDrop::drop(&mut inner.fuse_open);
                     ManuallyDrop::drop(&mut inner.evdev_end);
@@ -1145,6 +1164,27 @@ impl SharedFileOffset {
     }
 
     #[inline]
+    fn endpoint_peer(&self) -> Option<&SharedFileOffset> {
+        unsafe { self.ptr.as_ref().endpoint_peer.as_ref() }
+    }
+
+    #[inline]
+    fn root_endpoint_source(&self) -> SharedFileOffset {
+        match self.endpoint_peer() {
+            Some(peer) => peer.clone(),
+            None => self.clone(),
+        }
+    }
+
+    #[inline]
+    fn set_endpoint_peer(&self, peer: SharedFileOffset) {
+        unsafe {
+            let inner = &mut *self.ptr.as_ptr();
+            *inner.endpoint_peer = Some(peer);
+        }
+    }
+
+    #[inline]
     fn fifo_end(&self) -> Option<&crate::ramfs::FifoEnd> {
         unsafe { self.ptr.as_ref().fifo_end.as_ref() }
     }
@@ -1152,26 +1192,49 @@ impl SharedFileOffset {
     #[inline]
     fn pty_end(&self) -> Option<&kernel_core::pty::PtyEndpoint> {
         unsafe { self.ptr.as_ref().pty_end.as_ref() }
+            .or_else(|| self.endpoint_peer().and_then(|p| p.pty_end()))
     }
 
     #[inline]
     fn tuntap_end(&self) -> Option<&kernel_core::tuntap::TunTapEndpoint> {
         unsafe { self.ptr.as_ref().tuntap_end.as_ref() }
+            .or_else(|| self.endpoint_peer().and_then(|p| p.tuntap_end()))
     }
 
     #[inline]
     fn fuse_end(&self) -> Option<&kernel_core::fuse_channel::FuseDevEndpoint> {
         unsafe { self.ptr.as_ref().fuse_end.as_ref() }
+            .or_else(|| self.endpoint_peer().and_then(|p| p.fuse_end()))
     }
 
     #[inline]
     fn evdev_end(&self) -> Option<&kernel_core::evdev::EvdevEndpoint> {
         unsafe { self.ptr.as_ref().evdev_end.as_ref() }
+            .or_else(|| self.endpoint_peer().and_then(|p| p.evdev_end()))
     }
 
     #[inline]
     fn fuse_open(&self) -> Option<&kernel_core::fuse_channel::FuseOpenFileState> {
         unsafe { self.ptr.as_ref().fuse_open.as_ref() }
+    }
+
+    #[inline]
+    fn has_loop_open(&self) -> bool {
+        let local = unsafe { self.ptr.as_ref().loop_open.is_some() };
+        local || self.endpoint_peer().is_some_and(|p| p.has_loop_open())
+    }
+
+    #[inline]
+    pub(crate) fn has_special_endpoint(&self) -> bool {
+        // Regular files, `/dev/fuse` files, and named FIFOs MUST reopen via
+        // `inode.open(flags, prepared)` so requested open flags (`O_RDONLY`/`O_WRONLY`/
+        // `O_TRUNC`) and independent status flags take effect; only stateful device/
+        // PTY/tuntap/evdev/loop endpoints bypass inode reopen.
+        self.pty_end().is_some()
+            || self.tuntap_end().is_some()
+            || self.fuse_end().is_some()
+            || self.evdev_end().is_some()
+            || self.has_loop_open()
     }
 
     #[inline]
@@ -1381,6 +1444,7 @@ impl Drop for SharedFileOffset {
             }
             ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).pending_context));
             ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).parent_dir));
+            ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).endpoint_peer));
             ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).loop_open));
             ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).fuse_open));
             ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).evdev_end));
@@ -1563,6 +1627,107 @@ impl PreparedFileHandle {
         self
     }
 
+    /// Rebind a `PreparedFileHandle` from `/dev/fd/<N>` onto the target `FileHandle`'s
+    /// owning filesystem/mount while authorizing the fresh open (current DAC, Landlock
+    /// open + truncate policy, and LSM open hook) against the pinned target inode and
+    /// acquiring a writable-mount guard on the target mount when needed.
+    pub(crate) fn rebind_from_handle(
+        mut self,
+        src: &FileHandle,
+        flags: OpenFlags,
+    ) -> Result<Self, FsError> {
+        let owner = src.offset.owner().clone();
+        // Preserve any Landlock truncate restriction already on `src`, AND re-check
+        // the current task's DAC, Landlock (open + truncate), and LSM policies against
+        // the pinned target inode/hierarchy (not the synthetic `/dev/fd` alias).
+        let mut allow_truncate = self.landlock_allow_truncate && src.landlock_allows_truncate();
+        if let Some(ref ctx) = self.context {
+            let target_stat = src.inode.stat()?;
+            if flags.is_directory() && !target_stat.mode.is_dir() {
+                return Err(FsError::NotDir);
+            }
+            if target_stat.mode.is_dir() && flags.is_writable() {
+                return Err(FsError::IsDir);
+            }
+            if !flags.is_path()
+                && !ctx.permits(
+                    &target_stat,
+                    flags.is_readable(),
+                    flags.is_writable(),
+                    false,
+                )
+            {
+                return Err(FsError::PermDenied);
+            }
+            if let Some(ref domain) = ctx.landlock_domain {
+                if domain.has_fs_restrictions() {
+                    let open_access =
+                        crate::manager::Vfs::landlock_open_access(flags, target_stat.mode.is_dir());
+                    if open_access != 0 {
+                        let open_allowed = match &owner {
+                            FileLifetime::Mount(mount) => crate::manager::VFS
+                                .landlock_allows_target_access(
+                                    ctx,
+                                    mount,
+                                    &src.inode,
+                                    src.offset.parent_dir(),
+                                    open_access,
+                                ),
+                            FileLifetime::Filesystem(_) => {
+                                let mut eval = domain.fs_evaluator();
+                                eval.visit_ancestor(src.inode.fs_id(), src.inode.ino());
+                                eval.permits(open_access)
+                            }
+                        };
+                        if !open_allowed {
+                            return Err(FsError::PermDenied);
+                        }
+                    }
+                    if allow_truncate {
+                        allow_truncate = match &owner {
+                            FileLifetime::Mount(mount) => crate::manager::VFS
+                                .landlock_allows_target_access(
+                                    ctx,
+                                    mount,
+                                    &src.inode,
+                                    src.offset.parent_dir(),
+                                    kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE,
+                                ),
+                            FileLifetime::Filesystem(_) => {
+                                let mut eval = domain.fs_evaluator();
+                                eval.visit_ancestor(src.inode.fs_id(), src.inode.ino());
+                                eval.permits(kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE)
+                            }
+                        };
+                    }
+                }
+            }
+            lsm::hook_file_open(
+                &ctx.subject,
+                target_stat.ino,
+                lsm::OpenFlags(flags.0),
+                &lsm::FileCtx::new(target_stat.ino, target_stat.mode.to_raw(), 0),
+            )
+            .map_err(|_| FsError::PermDenied)?;
+        }
+        self.landlock_allow_truncate = allow_truncate;
+        if flags.is_truncate() && flags.is_writable() && !allow_truncate {
+            return Err(FsError::PermDenied);
+        }
+        if !(flags.is_truncate() && flags.is_writable()) {
+            self.context = None;
+        }
+        self.writer_guard = None;
+        if flags.is_writable() && !flags.is_path() && !src.is_special_cached() {
+            if let FileLifetime::Mount(ref mount) = owner {
+                self.writer_guard = Some(crate::path::MountWriterGuard::try_acquire(mount)?);
+            }
+        }
+        self.owner = Some(owner);
+        self.parent_dir = src.offset.parent_dir().cloned();
+        Ok(self)
+    }
+
     pub fn finalize(
         self,
         inode: Arc<dyn Inode>,
@@ -1571,6 +1736,33 @@ impl PreparedFileHandle {
     ) -> FileDescriptor {
         self.finalize_inner(
             inode, flags, seekable, None, None, None, None, None, None, None,
+        )
+    }
+
+    /// Finalize a `/dev/fd/<N>` reopen of a special-endpoint `FileHandle` (PTY,
+    /// tun/tap, `/dev/fuse`, evdev, loop) using `self`'s own fresh `SharedFileOffset`
+    /// so mutable status flags (`O_NONBLOCK`, `F_SETFL`) are independent of `src`
+    /// while `src`'s endpoint lifetime stays retained.
+    pub(crate) fn finalize_reopened_special(
+        self,
+        src: &FileHandle,
+        flags: OpenFlags,
+    ) -> FileDescriptor {
+        src.offset
+            .assert_finalized("unfinalized file handle reopened via /dev/fd");
+        self.offset
+            .set_endpoint_peer(src.offset.root_endpoint_source());
+        self.finalize_inner(
+            Arc::clone(&src.inode),
+            flags,
+            src.seekable,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
         )
     }
 
@@ -1743,7 +1935,9 @@ impl PreparedFileHandle {
             .status()
             .store(flags.0 & FILE_STATUS_MUTABLE, Ordering::Relaxed);
         let is_dir = inode.is_dir();
-        let is_special = fifo_end.is_some()
+        let has_peer_endpoint = self.offset.endpoint_peer().is_some();
+        let is_special = has_peer_endpoint
+            || fifo_end.is_some()
             || pty_end.is_some()
             || tuntap_end.is_some()
             || fuse_end.is_some()
@@ -1756,6 +1950,7 @@ impl PreparedFileHandle {
                     | crate::types::FileType::Socket)
             );
         let fsync_is_noop_ramfs = !flags.is_path()
+            && !has_peer_endpoint
             && fifo_end.is_none()
             && pty_end.is_none()
             && tuntap_end.is_none()
@@ -1970,6 +2165,11 @@ impl FileHandle {
         (self.cached_bits & FILE_HANDLE_BIT_LEAF_SAFE) != 0
     }
 
+    #[inline(always)]
+    pub(crate) fn has_special_endpoint(&self) -> bool {
+        self.offset.has_special_endpoint()
+    }
+
     /// Access/creation semantics are immutable; mutable bits are shared by all
     /// dup/fork/transient copies of this open file description.
     pub fn flags(&self) -> OpenFlags {
@@ -2003,6 +2203,9 @@ impl FileHandle {
                 // Flush any inode-local buffered writes (including open
                 // unlinked descriptors no longer in the fs dirty registry)
                 // before issuing the filesystem-wide durability barrier.
+                if let Some(res) = crate::virtiofs::virtiofs_inode_fsync(self.inode.as_ref()) {
+                    return res;
+                }
                 if let Some(fh) = self.fuse_open_fh() {
                     if let Some(res) = crate::fuse::fuse_inode_fsync_fh(self.inode.as_ref(), fh) {
                         res?;
@@ -3755,7 +3958,9 @@ impl FileOps for FileHandle {
             return Err(SyscallError::ENODEV);
         }
         let inode_stat = self.inode.stat().map_err(SyscallError::from)?;
-        if inode_stat.mode.file_type != crate::types::FileType::Regular {
+        if inode_stat.mode.file_type != crate::types::FileType::Regular
+            && !self.inode.is_mmap_capable()
+        {
             return Err(SyscallError::ENODEV);
         }
         let flags = self.flags();
@@ -3889,7 +4094,12 @@ impl kernel_core::process::MmapFileBacking for VfsMmapBacking {
     }
 
     fn allows_exec(&self) -> bool {
-        self.allow_exec
+        // Hardware MMIO device mappings (e.g. /dev/fb0) must never be executable.
+        self.allow_exec && self.inode.mmap_mmio_phys_range().is_none()
+    }
+
+    fn mmio_phys_range(&self) -> Option<(u64, u64)> {
+        self.inode.mmap_mmio_phys_range()
     }
 
     fn get_or_load_page(&self, page_index: u64) -> Result<Arc<mm::PageCacheEntry>, SyscallError> {

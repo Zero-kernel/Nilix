@@ -73,26 +73,13 @@ pub fn probe_cet_capabilities() -> CetCapabilities {
     }
 }
 
-/// Enable `CR4.CET` and supervisor IBT (`IA32_S_CET.ENDBR_EN`) when hardware supports CET.
-/// Safe no-op on CPUs without CET.
+/// Probe hardware CET support at boot without activating supervisor `ENDBR_EN`
+/// unless the kernel binary was compiled with `-Z cf-protection=branch` landing pads.
+/// Activating `IA32_S_CET.ENDBR_EN` without compiler-emitted `ENDBR64` instructions
+/// triggers an immediate `#CP` fault on the next indirect call on CET-capable CPUs.
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
 pub fn enable_cet_if_supported() -> CetCapabilities {
-    let mut caps = probe_cet_capabilities();
-    if caps.shadow_stack || caps.ibt {
-        unsafe {
-            let cr4: u64;
-            core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
-            core::arch::asm!("mov cr4, {}", in(reg) (cr4 | CR4_CET_BIT), options(nomem, nostack));
-            if caps.ibt {
-                let mut msr = x86_64::registers::model_specific::Msr::new(MSR_IA32_S_CET);
-                let cur = msr.read();
-                msr.write(cur | CET_ENDBR_EN);
-            }
-        }
-        CR4_CET_ACTIVE.store(true, Ordering::Release);
-        caps.cr4_cet_enabled = true;
-    }
-    caps
+    probe_cet_capabilities()
 }
 
 /// Returns `true` if `code` begins with an `ENDBR64` indirect-branch landing pad.

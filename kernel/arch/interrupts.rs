@@ -941,6 +941,7 @@ define_paranoid_idt_stub_err!(double_fault_stub, double_fault_handler);
 
 // Hardware IRQs & IPIs (all without hardware error code; timer uses timer_interrupt_stub)
 define_idt_stub_no_err!(keyboard_interrupt_stub, keyboard_interrupt_handler);
+define_idt_stub_no_err!(mouse_interrupt_stub, mouse_interrupt_handler);
 define_idt_stub_no_err!(
     #[cfg(feature = "iommu_device_probe")]
     iommu_probe_irq_stub,
@@ -1053,6 +1054,8 @@ lazy_static! {
             idt[0x31].set_handler_addr(x86_64::VirtAddr::new(iommu_probe_irq_stub as u64));
             // IRQ 4: Serial COM1
             idt[36].set_handler_addr(x86_64::VirtAddr::new(serial_interrupt_stub as u64));
+            // IRQ 12: PS/2 Auxiliary Mouse (vector 32 + 12 = 44)
+            idt[44].set_handler_addr(x86_64::VirtAddr::new(mouse_interrupt_stub as u64));
 
             // PCI MSI / MSI-X vectors (0x40..0x50)
             let msi_stubs: [u64; crate::msi::MSI_VECTOR_COUNT] = [
@@ -3329,6 +3332,37 @@ extern "C" fn keyboard_interrupt_handler(_stack_frame: &mut InterruptStackFrameV
     current_cpu().irq_exit();
 }
 
+/// IRQ 12 - PS/2 Auxiliary Mouse Interrupt (vector 44)
+extern "C" fn mouse_interrupt_handler(_stack_frame: &mut InterruptStackFrameValue) {
+    clac_if_smap();
+    current_cpu().irq_enter();
+    unsafe {
+        irq_save_fpu();
+    }
+
+    increment_counter(TraceCounter::Interrupts, 1);
+
+    let byte: u8;
+    unsafe {
+        core::arch::asm!("in al, 0x60", out("al") byte, options(nostack, nomem));
+    }
+
+    if let Some(pkt) = drivers::keyboard::push_ps2_mouse_byte(byte) {
+        kernel_core::evdev::push_mouse_packet_irq(pkt.buttons, pkt.dx, pkt.dy, pkt.wheel);
+        kernel_core::request_resched_from_irq();
+    }
+
+    unsafe {
+        pic_send_eoi(12);
+        apic::lapic_eoi();
+    }
+
+    unsafe {
+        irq_restore_fpu();
+    }
+    current_cpu().irq_exit();
+}
+
 /// IRQ 4 - Serial COM1 Interrupt (串口中断)
 ///
 /// 处理串口接收数据，用于 `-nographic` 模式下的键盘输入
@@ -3514,9 +3548,9 @@ pub unsafe fn pic_init() {
     io_wait();
 
     // 恢复中断掩码（或设置新掩码）
-    // 启用 IRQ0 (定时器), IRQ1 (键盘), IRQ4 (串口 COM1)
-    let new_mask1: u8 = 0xEC; // 11101100 - 启用 IRQ0, IRQ1, IRQ4
-    let new_mask2: u8 = 0xFF; // 11111111 - 禁用所有从 PIC 中断
+    // 启用 IRQ0 (定时器), IRQ1 (键盘), IRQ2 (从 PIC 级联), IRQ4 (串口 COM1) 和 IRQ12 (PS/2 鼠标)
+    let new_mask1: u8 = 0xE8; // 11101000 - 启用 IRQ0, IRQ1, IRQ2(cascade), IRQ4
+    let new_mask2: u8 = 0xEF; // 11101111 - 启用 IRQ12 (PS/2 mouse)
     core::arch::asm!("out dx, al", in("dx") PIC1_DATA, in("al") new_mask1, options(nostack, nomem));
     core::arch::asm!("out dx, al", in("dx") PIC2_DATA, in("al") new_mask2, options(nostack, nomem));
 

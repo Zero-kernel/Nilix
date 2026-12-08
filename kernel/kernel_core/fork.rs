@@ -611,6 +611,7 @@ impl Drop for TimensVdsoGuard {
 
 struct PreparedForkState {
     shared_ranges: InlineSharedRanges,
+    mmio_ranges: InlineSharedRanges,
     child_fd_count: u64,
     charge_guard: ForkChargeGuard,
     child_cpuset_id: u32,
@@ -636,6 +637,7 @@ fn fork_prepare_child_state(
     // already locked below. The admitted temporary vector lives through the
     // PT transaction and is dropped only after the child view is prepared.
     let mut shared_ranges = InlineSharedRanges::new();
+    let mut mmio_ranges = InlineSharedRanges::new();
     // fork-DF diagnosis: coarse stage tags (debug builds only).
     #[cfg(debug_assertions)]
     kprintln!("[FORKDIAG] FD1 reservation");
@@ -848,6 +850,7 @@ fn fork_prepare_child_state(
                 panic!("fork CLOEXEC snapshot exceeded prepared capacity");
             }
         }
+        child_files.appraised_script_fds = parent_files.appraised_script_fds;
     }
 
     // Inherit POSIX resource limits across fork (POSIX: child inherits
@@ -1004,6 +1007,16 @@ fn fork_prepare_child_state(
                 shared_ranges
                     .try_push((base, end))
                     .map_err(|_| ForkError::MemoryAllocationFailed)?;
+                if entry.is_file()
+                    && parent_mm
+                        .file_regions
+                        .get(&base)
+                        .is_some_and(|fr| fr.backing.mmio_phys_range().is_some())
+                {
+                    mmio_ranges
+                        .try_push((base, end))
+                        .map_err(|_| ForkError::MemoryAllocationFailed)?;
+                }
             } else if !entry.is_prot_none() {
                 charge_bytes =
                     charge_bytes.saturating_add(crate::syscall::mmap_region_len(*entry) as u64);
@@ -1424,6 +1437,7 @@ fn fork_prepare_child_state(
 
     Ok(PreparedForkState {
         shared_ranges,
+        mmio_ranges,
         child_fd_count,
         charge_guard,
         child_cpuset_id,
@@ -1445,6 +1459,7 @@ fn fork_inner(
     let _mm_fork_reservation = ForkMmReservation::acquire(Arc::clone(&parent.mm))?;
     let PreparedForkState {
         shared_ranges,
+        mmio_ranges,
         child_fd_count,
         mut charge_guard,
         child_cpuset_id,
@@ -1475,6 +1490,7 @@ fn fork_inner(
             parent_root,
             child_memory_space,
             shared_ranges.as_slice(),
+            mmio_ranges.as_slice(),
             &mut table_pool,
         ) {
             Ok(user_memory_space) => user_memory_space,
@@ -1719,6 +1735,7 @@ pub unsafe fn copy_page_table_cow_with_shared(
         parent_page_table,
         child_page_table,
         shared_ranges,
+        &[],
         &mut table_pool,
     )
 }
@@ -1727,6 +1744,7 @@ unsafe fn copy_page_table_cow_with_shared_and_pool(
     parent_page_table: usize,
     child_page_table: usize,
     shared_ranges: &[(usize, usize)],
+    mmio_ranges: &[(usize, usize)],
     table_pool: &mut CowTableFramePool,
 ) -> Result<usize, ForkError> {
     // + Issue #109 §1.1: Hold only the parent address space's PT lock shard
@@ -1816,6 +1834,7 @@ unsafe fn copy_page_table_cow_with_shared_and_pool(
             4,
             0,
             shared_ranges,
+            mmio_ranges,
         ) {
             rollback_prepared_child_clone(
                 child_pml4,
@@ -4470,12 +4489,13 @@ impl PhysicalPageRefCount {
                 }
             }
 
-            let (phys_addr, flags, shared, is_huge_2m) = {
+            let (phys_addr, flags, shared, mmio, is_huge_2m) = {
                 let leaf = &leaves[index];
                 (
                     leaf.phys_addr.as_u64() as usize,
                     leaf.original_flags,
                     leaf.shared,
+                    leaf.mmio,
                     leaf.is_huge_2m,
                 )
             };
@@ -4531,6 +4551,13 @@ impl PhysicalPageRefCount {
                 }
                 leaves[index].ref_delta = staged_delta;
             } else {
+                if shared && mmio {
+                    // Verified device MMIO mapping from parent_mm.file_regions (e.g.
+                    // /dev/fb0 GOP VRAM, whether outside RAM or inside a reserved RAM
+                    // zone): shared across fork without buddy refcounts.
+                    leaves[index].ref_delta = 0;
+                    continue;
+                }
                 let Some(slot) = Self::slot_with_zone0(phys_addr, zone0) else {
                     self.rollback_clone_refs(&mut leaves[..index]);
                     return Err(ForkError::PageTableCopyFailed);
@@ -4676,6 +4703,8 @@ struct LeafUpdate {
     /// shared-anonymous leaves retain their writable flags in both
     /// address spaces and use a mapping-reference increment instead of COW.
     shared: bool,
+    /// True iff this leaf belongs to a verified device MMIO mapping in `file_regions`.
+    mmio: bool,
     /// True iff this leaf is a 2 MiB PDE huge page covering 512 order-0 subpages.
     is_huge_2m: bool,
 }
@@ -4889,6 +4918,7 @@ impl CowClonePlan {
             phys_addr: entry.addr(),
             ref_delta: 0,
             shared,
+            mmio: false,
             is_huge_2m,
         };
         let leaf_idx = self.leaf_updates.len();
@@ -5061,12 +5091,14 @@ fn clone_leaf_pt(
     plan: &mut CowClonePlan,
     virt_base: usize,
     shared_ranges: &[(usize, usize)],
+    mmio_ranges: &[(usize, usize)],
 ) -> Result<(), ForkError> {
     const _: () = assert!(core::mem::size_of::<PageTableEntry>() == 8);
     const _: () = assert!(core::mem::size_of::<PageTable>() == 512 * 8);
     let parent_ptr = (parent as *mut PageTable).cast::<u64>();
     let child_ptr = (child as *mut PageTable).cast::<u64>();
     let has_shared = !shared_ranges.is_empty();
+    let has_mmio = !mmio_ranges.is_empty();
 
     let mut base_idx = 0usize;
     while base_idx < 512 {
@@ -5114,15 +5146,21 @@ fn clone_leaf_pt(
                 continue;
             }
             let entry_base = virt_base | (idx << 12);
-            let shared = if has_shared {
+            let (shared, mmio) = if has_shared || has_mmio {
                 let leaf_end = entry_base
                     .checked_add(0x1000)
                     .ok_or(ForkError::PageTableCopyFailed)?;
-                shared_ranges
-                    .iter()
-                    .any(|&(start, end)| entry_base < end && leaf_end > start)
+                let is_shared = has_shared
+                    && shared_ranges
+                        .iter()
+                        .any(|&(start, end)| entry_base < end && leaf_end > start);
+                let is_mmio = has_mmio
+                    && mmio_ranges
+                        .iter()
+                        .any(|&(start, end)| entry_base < end && leaf_end > start);
+                (is_shared, is_mmio)
             } else {
-                false
+                (false, false)
             };
 
             let original_flags = PageTableFlags::from_bits_truncate(raw);
@@ -5145,6 +5183,7 @@ fn clone_leaf_pt(
                 phys_addr,
                 ref_delta: 0,
                 shared,
+                mmio,
                 is_huge_2m: false,
             })?;
             if !shared {
@@ -5191,9 +5230,10 @@ fn clone_child_level(
     level: u8,
     virt_base: usize,
     shared_ranges: &[(usize, usize)],
+    mmio_ranges: &[(usize, usize)],
 ) -> Result<(), ForkError> {
     if level == 1 {
-        return clone_leaf_pt(parent, child, plan, virt_base, shared_ranges);
+        return clone_leaf_pt(parent, child, plan, virt_base, shared_ranges, mmio_ranges);
     }
     const _: () = assert!(core::mem::size_of::<PageTableEntry>() == 8);
     const _: () = assert!(core::mem::size_of::<PageTable>() == 512 * 8);
@@ -5285,7 +5325,23 @@ fn clone_child_level(
                     } else {
                         shared_ranges
                     };
-                    clone_leaf_pt(parent_next, child_next, plan, entry_base, leaf_shared)?;
+                    let leaf_mmio = if mmio_ranges.is_empty()
+                        || !mmio_ranges
+                            .iter()
+                            .any(|&(start, end)| entry_base < end && pd_end > start)
+                    {
+                        &[]
+                    } else {
+                        mmio_ranges
+                    };
+                    clone_leaf_pt(
+                        parent_next,
+                        child_next,
+                        plan,
+                        entry_base,
+                        leaf_shared,
+                        leaf_mmio,
+                    )?;
                 } else {
                     clone_child_level(
                         parent_next,
@@ -5296,6 +5352,7 @@ fn clone_child_level(
                         level - 1,
                         entry_base,
                         shared_ranges,
+                        mmio_ranges,
                     )?;
                 }
             }
@@ -5534,6 +5591,7 @@ pub fn run_cow_refcount_self_test() {
         phys_addr: PhysAddr::new(0x1000),
         ref_delta: 1,
         shared: true,
+        mmio: false,
         is_huge_2m: false,
     };
     build_child_leaf(&mut shared_child, &shared_plan);
@@ -5608,6 +5666,7 @@ pub fn run_cow_refcount_self_test() {
                 phys_addr: PhysAddr::new(phys as u64),
                 ref_delta: 0,
                 shared: false,
+                mmio: false,
                 is_huge_2m: false,
             })
             .expect("three-leaf rollback plan");
@@ -5633,6 +5692,7 @@ pub fn run_cow_refcount_self_test() {
         phys_addr: PhysAddr::new(base as u64),
         ref_delta: 0,
         shared: false,
+        mmio: false,
         is_huge_2m: false,
     };
     apply_leaf(
@@ -5653,6 +5713,7 @@ pub fn run_cow_refcount_self_test() {
         phys_addr: PhysAddr::new(base as u64),
         ref_delta: 2,
         shared: false,
+        mmio: false,
         is_huge_2m: false,
     };
     // PREPARE must construct the child view without touching parent
@@ -5677,6 +5738,7 @@ pub fn run_cow_refcount_self_test() {
         phys_addr: PhysAddr::new(base as u64),
         ref_delta: 1,
         shared: false,
+        mmio: false,
         is_huge_2m: false,
     };
     apply_leaf(&mut refork_parent, &mut refork_child, &refork_plan);
@@ -6611,6 +6673,7 @@ mod tests {
                 phys_addr: PhysAddr::new(0x10_0000 + (i as u64) * 4096),
                 ref_delta: (i & 3) as u32,
                 shared: i % 5 == 0,
+                mmio: false,
                 is_huge_2m: false,
             };
             leaves.try_push(item).expect("push leaf update");

@@ -1068,8 +1068,12 @@ impl Inode for FuseInode {
         }
 
         let fs = self.fs.upgrade().ok_or(FsError::Io)?;
+        // Strip O_TRUNC/O_CREAT/O_EXCL from the wire FUSE_OPEN flags so the daemon
+        // never truncates before `finish_open_using` runs DAC, Landlock, and LSM
+        // truncate authorization; `flags` itself is preserved on the new FileHandle.
+        let wire_flags = flags.0 & !(OpenFlags::O_TRUNC | OpenFlags::O_CREAT | OpenFlags::O_EXCL);
         let mut open_in = [0u8; 8];
-        open_in[0..4].copy_from_slice(&flags.0.to_le_bytes());
+        open_in[0..4].copy_from_slice(&wire_flags.to_le_bytes());
         let opcode = if is_dir { FUSE_OPENDIR } else { FUSE_OPEN };
 
         let fh = match fs.call_daemon(opcode, self.nodeid, &open_in) {

@@ -767,10 +767,10 @@ pub(super) fn sys_pread64(fd: i32, buf: *mut u8, count: usize, offset: i64) -> S
         return Err(SyscallError::EINVAL);
     }
 
-    // Bound count (same MAX_RW_SIZE limit as sys_read)
+    // Linux/POSIX short-read semantics: clamp count to MAX_RW_SIZE instead of E2BIG.
     let count = match count {
         0 => return Ok(0),
-        c if c > MAX_RW_SIZE => return Err(SyscallError::E2BIG),
+        c if c > MAX_RW_SIZE => MAX_RW_SIZE,
         c => c,
     };
 
@@ -822,10 +822,10 @@ pub(super) fn sys_pwrite64(fd: i32, buf: *const u8, count: usize, offset: i64) -
         return Err(SyscallError::EINVAL);
     }
 
-    // Bound count (same MAX_RW_SIZE limit as sys_write)
+    // Linux/POSIX short-write semantics: clamp count to MAX_RW_SIZE instead of E2BIG.
     let count = match count {
         0 => return Ok(0),
-        c if c > MAX_RW_SIZE => return Err(SyscallError::E2BIG),
+        c if c > MAX_RW_SIZE => MAX_RW_SIZE,
         c => c,
     };
 
@@ -1292,6 +1292,10 @@ pub(super) fn sys_read(
         coverage::trace_pc(1000); // sys_read entry
     }
 
+    // Clamp oversized read counts BEFORE descriptor classification so sockets
+    // retain short-I/O classification instead of falling through to `Other`.
+    let count = count.min(MAX_RW_SIZE);
+
     // Single-lock compact classification: pipes, regular files, and
     // event/timer/signal FDs stay on the 40-byte `FastRwLookup` fast path;
     // sockets, consoles, and other descriptors populate `slow_slot` under
@@ -1389,7 +1393,7 @@ pub(super) fn sys_read(
                 _ => return Ok(0),
             }
         }
-        c if c > MAX_RW_SIZE => return Err(SyscallError::E2BIG),
+        c if c > MAX_RW_SIZE => MAX_RW_SIZE,
         c => c,
     };
 
@@ -1408,6 +1412,9 @@ pub(super) fn sys_read(
                 core::ptr::null_mut(),
                 core::ptr::null_mut(),
             );
+        }
+        RwFdLookup::Vsock(resolved) => {
+            return super::vsock_sock::sys_vsock_recvfrom(&resolved, buf, count, 0);
         }
         RwFdLookup::Direct(direct) => (None, Some(direct)),
         RwFdLookup::EventFd { id, rights, cached } => {
@@ -1589,6 +1596,10 @@ pub(super) fn sys_write(
         coverage::trace_pc(1010); // sys_write entry
     }
 
+    // Clamp oversized write counts BEFORE descriptor classification so sockets
+    // retain short-I/O classification instead of falling through to `Other`.
+    let count = count.min(MAX_RW_SIZE);
+
     // Single-lock compact classification: pipes, regular files, and eventfd
     // stay on the 40-byte `FastRwLookup` fast path; sockets, consoles, and
     // other descriptors populate `slow_slot` under the same `Process` lock.
@@ -1661,7 +1672,7 @@ pub(super) fn sys_write(
                 _ => return Ok(0),
             }
         }
-        c if c > MAX_RW_SIZE => return Err(SyscallError::E2BIG),
+        c if c > MAX_RW_SIZE => MAX_RW_SIZE,
         c => c,
     };
 
@@ -1673,6 +1684,9 @@ pub(super) fn sys_write(
         RwFdLookup::Socket(resolved) => {
             // POSIX: write() on a socket fd is equivalent to send(fd, buf, count, 0).
             return sys_sendto_resolved(resolved, buf, count, 0, core::ptr::null(), 0);
+        }
+        RwFdLookup::Vsock(resolved) => {
+            return super::vsock_sock::sys_vsock_sendto(&resolved, buf, count, 0);
         }
         RwFdLookup::Direct(direct) => (None, Some(direct)),
         RwFdLookup::EventFd { id, rights, cached } => {
@@ -2173,6 +2187,7 @@ pub(super) fn sys_writev(fd: i32, iov: *const Iovec, iovcnt: usize) -> SyscallRe
             }
         }
         RwFdLookup::Socket(_)
+        | RwFdLookup::Vsock(_)
         | RwFdLookup::EventFd { .. }
         | RwFdLookup::TimerFd { .. }
         | RwFdLookup::SignalFd { .. }
@@ -2315,6 +2330,7 @@ pub(super) fn fd_is_socket(fd: i32, entry_proc: Option<&ProcessArc>) -> bool {
                 || obj.as_any().is::<UnixSocketFile>()
                 || obj.as_any().is::<NetlinkSocketFile>()
                 || obj.as_any().is::<PacketSocketFile>()
+                || obj.as_any().is::<super::vsock_sock::VsockSocketFile>()
         })
         .unwrap_or(false)
 }
@@ -2509,6 +2525,13 @@ pub(super) fn sys_readv(fd: i32, iov: *const Iovec, iovcnt: usize) -> SyscallRes
         RwFdLookup::Socket(_) => {
             // Socket descriptors scatter via the shared transactional socket recv path.
             return recv_socket_into_iovecs(fd, &iov_array, read_cap, 0, None, None);
+        }
+        RwFdLookup::Vsock(resolved) => {
+            // Single transactional scatter receive across the entire iovec array
+            // so allocation/EFAULT failures never lose already-consumed bytes.
+            return super::socket::recv_vsock_into_iovecs(
+                &resolved, &iov_array, read_cap, 0, None, None,
+            );
         }
         RwFdLookup::Direct(direct) => Some(direct),
         RwFdLookup::EventFd { .. }
@@ -2949,7 +2972,19 @@ where
             {
                 return Err(SyscallError::EAGAIN);
             }
-            let grant = if mode & S_IFMT == 0o100000 && !descriptor.is_namespace_fd() {
+            let existing_pipe_cap = if descriptor.pipe_id().is_some() {
+                descriptor.cap_id()
+            } else {
+                None
+            };
+            if let Some(cid) = existing_pipe_cap {
+                proc.capability_lookup(cid)
+                    .map_err(|_| SyscallError::EBADF)?;
+            }
+            let grant = if mode & S_IFMT == 0o100000
+                && !descriptor.is_namespace_fd()
+                && descriptor.pipe_id().is_none()
+            {
                 let mut rights = cap::CapRights::empty();
                 let access_mode = open_flags & 0x3;
                 if access_mode == 0 || access_mode == 2 {
@@ -2975,6 +3010,9 @@ where
             };
             let pty_ep = descriptor.pty_endpoint();
             let fd = commit_fd(&mut proc, descriptor);
+            if let Some(cid) = existing_pipe_cap {
+                proc.capability_increment_refcount(cid);
+            }
             (fd, grant, pty_ep)
         };
         if let Some(grant) = grant {
@@ -3011,7 +3049,10 @@ where
             }
             return Err(SyscallError::EAGAIN);
         }
-        if mode & S_IFMT == 0o100000 && !descriptor.is_namespace_fd() {
+        if mode & S_IFMT == 0o100000
+            && !descriptor.is_namespace_fd()
+            && descriptor.pipe_id().is_none()
+        {
             let mut rights = cap::CapRights::empty();
             let access_mode = open_flags & 0x3;
             if access_mode == 0 || access_mode == 2 {
@@ -3044,8 +3085,22 @@ where
     })?;
     let (fd, grant, pty_ep) = {
         let mut proc = process.lock();
+        let existing_pipe_cap = if descriptor.pipe_id().is_some() {
+            descriptor.cap_id()
+        } else {
+            None
+        };
+        if let Some(cid) = existing_pipe_cap {
+            if proc.capability_lookup(cid).is_err() {
+                drop(prepared_cap);
+                return Err(SyscallError::EBADF);
+            }
+        }
         let pty_ep = descriptor.pty_endpoint();
         let fd = commit_fd(&mut proc, descriptor);
+        if let Some(cid) = existing_pipe_cap {
+            proc.capability_increment_refcount(cid);
+        }
         let grant = prepared_cap.map(|(reservation, entry)| reservation.install(entry));
         (fd, grant, pty_ep)
     };
@@ -5919,6 +5974,7 @@ pub(super) fn sys_fadvise64_fast_on_cpu(
                 || fd_obj.as_any().is::<UnixSocketFile>()
                 || fd_obj.as_any().is::<NetlinkSocketFile>()
                 || fd_obj.as_any().is::<PacketSocketFile>()
+                || fd_obj.as_any().is::<super::vsock_sock::VsockSocketFile>()
             {
                 return Some(Err(SyscallError::ESPIPE));
             }
@@ -5980,6 +6036,7 @@ pub(super) fn sys_readahead_fast_on_cpu(
                 || fd_obj.as_any().is::<UnixSocketFile>()
                 || fd_obj.as_any().is::<NetlinkSocketFile>()
                 || fd_obj.as_any().is::<PacketSocketFile>()
+                || fd_obj.as_any().is::<super::vsock_sock::VsockSocketFile>()
                 || fd_obj.as_any().is::<crate::process::ConsoleFile>()
             {
                 return Some(Err(SyscallError::EINVAL));
@@ -6582,6 +6639,7 @@ pub(super) fn sys_fadvise64(fd: i32, _offset: i64, len: i64, advice: i32) -> Sys
                 || fd_obj.as_any().is::<UnixSocketFile>()
                 || fd_obj.as_any().is::<NetlinkSocketFile>()
                 || fd_obj.as_any().is::<PacketSocketFile>()
+                || fd_obj.as_any().is::<super::vsock_sock::VsockSocketFile>()
             {
                 return Err(SyscallError::ESPIPE);
             }
@@ -6636,6 +6694,7 @@ pub(super) fn sys_readahead(fd: i32, offset: i64, _count: usize) -> SyscallResul
                 || fd_obj.as_any().is::<UnixSocketFile>()
                 || fd_obj.as_any().is::<NetlinkSocketFile>()
                 || fd_obj.as_any().is::<PacketSocketFile>()
+                || fd_obj.as_any().is::<super::vsock_sock::VsockSocketFile>()
                 || fd_obj.as_any().is::<crate::process::ConsoleFile>()
             {
                 return Err(SyscallError::EINVAL);

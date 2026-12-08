@@ -9,7 +9,9 @@
 //! - USB HID Boot Keyboard (8-byte) and Boot Mouse (3/4-byte) report decoders.
 //! - USB Mass Storage Bulk-Only Transport (`CBW` 31-byte command / `CSW` 13-byte status).
 
+use alloc::format;
 use alloc::vec::Vec;
+use spin::Mutex;
 
 /// PCI class/subclass/prog-if for xHCI USB 3.x host controllers.
 pub const PCI_CLASS_XHCI: u32 = 0x0C0330;
@@ -21,6 +23,7 @@ pub const TRB_TYPE_DATA_STAGE: u8 = 3;
 pub const TRB_TYPE_STATUS_STAGE: u8 = 4;
 pub const TRB_TYPE_LINK: u8 = 6;
 pub const TRB_TYPE_ENABLE_SLOT_CMD: u8 = 9;
+pub const TRB_TYPE_DISABLE_SLOT_CMD: u8 = 10;
 pub const TRB_TYPE_ADDRESS_DEV_CMD: u8 = 11;
 pub const TRB_TYPE_CONFIGURE_EP_CMD: u8 = 12;
 pub const TRB_TYPE_NOOP_CMD: u8 = 23;
@@ -120,6 +123,10 @@ impl XhciRing {
 
     pub fn current_cycle(&self) -> bool {
         self.cycle
+    }
+
+    pub fn next_enqueue_index(&self) -> usize {
+        self.enqueue
     }
 
     pub fn entries(&self) -> &[XhciTrb] {
@@ -296,6 +303,301 @@ pub fn decode_msc_csw(raw: &[u8]) -> Option<MscCsw> {
         data_residue: u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),
         status: raw[12],
     })
+}
+
+// ============================================================================
+// PCI xHCI Discovery, Controller Registry & HID Input Bridge
+// ============================================================================
+
+/// Discovered USB 3.x xHCI PCI host controller metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XhciControllerInfo {
+    pub bus: u8,
+    pub device: u8,
+    pub function: u8,
+    pub vendor_id: u16,
+    pub device_id: u16,
+    pub mmio_base: u64,
+    pub irq_line: u8,
+}
+
+static XHCI_CONTROLLERS: Mutex<Vec<XhciControllerInfo>> = Mutex::new(Vec::new());
+
+static XHCI_DRIVER_IDS: [crate::bus::DriverIdTable; 1] = [crate::bus::DriverIdTable {
+    bus: crate::bus::BusType::Pci,
+    vendor_id: crate::bus::DriverIdTable::ANY_ID,
+    product_id: crate::bus::DriverIdTable::ANY_ID,
+    class_code: PCI_CLASS_XHCI,
+}];
+
+/// Probe PCI for xHCI USB 3.x controllers (`class 0x0C0330`), record them in
+/// `XHCI_CONTROLLERS`, and register them with `drivers::bus::GLOBAL_BUS_REGISTRY`.
+pub fn init_xhci_subsystem() -> usize {
+    let found = crate::bus::pci_scan_matching(|d| d.class_code == PCI_CLASS_XHCI);
+    let mut bus = crate::bus::GLOBAL_BUS_REGISTRY.lock();
+    bus.register_driver(crate::bus::DriverDescriptor {
+        name: "xhci_hcd",
+        id_table: &XHCI_DRIVER_IDS,
+    });
+    let mut list = XHCI_CONTROLLERS.lock();
+    list.clear();
+    for dev in &found {
+        let bar_lo = (dev.bar0 & !0xFu32) as u64;
+        let is_64 = (dev.bar0 & 0x06) == 0x04;
+        let mmio_base = if is_64 {
+            bar_lo | ((dev.bar1 as u64) << 32)
+        } else {
+            bar_lo
+        };
+        list.push(XhciControllerInfo {
+            bus: dev.bus,
+            device: dev.device,
+            function: dev.function,
+            vendor_id: dev.vendor_id,
+            device_id: dev.device_id,
+            mmio_base,
+            irq_line: dev.irq_line,
+        });
+        let devpath = format!(
+            "/devices/pci0000:{:02x}/{:02x}:{:02x}.{}",
+            dev.bus, dev.bus, dev.device, dev.function
+        );
+        bus.register_device(
+            crate::bus::BusType::Pci,
+            dev.vendor_id,
+            dev.device_id,
+            dev.class_code,
+            &devpath,
+        );
+    }
+    list.len()
+}
+
+/// Snapshot discovered xHCI host controllers.
+pub fn xhci_controllers() -> Vec<XhciControllerInfo> {
+    XHCI_CONTROLLERS.lock().clone()
+}
+
+/// Optional HID keyboard/mouse forwarder callbacks to bridge USB HID reports into `evdev`.
+pub type XhciHidKeyForwarder = fn(usage_id: u8, pressed: bool);
+pub type XhciHidMouseForwarder = fn(endpoint_key: u16, dx: i8, dy: i8, wheel: i8, buttons: u8);
+
+static XHCI_HID_KEY_FWD: Mutex<Option<XhciHidKeyForwarder>> = Mutex::new(None);
+static XHCI_HID_MOUSE_FWD: Mutex<Option<XhciHidMouseForwarder>> = Mutex::new(None);
+
+#[derive(Clone, Copy)]
+struct HidEndpointKbdState {
+    endpoint_key: u16,
+    modifiers: u8,
+    keycodes: [u8; 6],
+}
+
+const MAX_HID_KEYBOARD_ENDPOINTS: usize = 32;
+
+static HID_KEYBOARD_STATES: Mutex<[Option<HidEndpointKbdState>; MAX_HID_KEYBOARD_ENDPOINTS]> =
+    Mutex::new([None; MAX_HID_KEYBOARD_ENDPOINTS]);
+
+/// Register callbacks to forward USB HID reports into Linux `evdev`.
+pub fn register_hid_evdev_forwarders(
+    key_fwd: XhciHidKeyForwarder,
+    mouse_fwd: XhciHidMouseForwarder,
+) {
+    *XHCI_HID_KEY_FWD.lock() = Some(key_fwd);
+    *XHCI_HID_MOUSE_FWD.lock() = Some(mouse_fwd);
+}
+
+fn aggregate_keyboard_state(
+    states: &[Option<HidEndpointKbdState>; MAX_HID_KEYBOARD_ENDPOINTS],
+) -> (u8, [u8; 32], usize) {
+    let mut mods = 0u8;
+    let mut keys = [0u8; 32];
+    let mut len = 0usize;
+    for st in states.iter().flatten() {
+        mods |= st.modifiers;
+        for &k in &st.keycodes {
+            if k != 0 && !keys[..len].contains(&k) && len < keys.len() {
+                keys[len] = k;
+                len += 1;
+            }
+        }
+    }
+    (mods, keys, len)
+}
+
+/// Diff a USB HID Boot Keyboard report for a specific `(slot_id, dci)` endpoint
+/// against its previous state while preserving aggregate pressed keys across
+/// multiple concurrently attached USB keyboards. Runs with zero heap allocation
+/// so it is safe to invoke from timer-interrupt context.
+pub fn dispatch_hid_keyboard_report_for(
+    endpoint_key: u16,
+    report: &[u8],
+) -> Option<HidKeyboardReport> {
+    let parsed = decode_hid_boot_keyboard(report)?;
+    if parsed.rollover_error {
+        return Some(parsed);
+    }
+    let (
+        prev_agg_mods,
+        prev_agg_keys,
+        prev_agg_len,
+        prev_ep_keys,
+        new_agg_mods,
+        new_agg_keys,
+        new_agg_len,
+    ) = {
+        let mut states = HID_KEYBOARD_STATES.lock();
+        let (pm, pk, pl) = aggregate_keyboard_state(&states);
+        let prev_ep_keys = if let Some(entry) = states
+            .iter_mut()
+            .flatten()
+            .find(|s| s.endpoint_key == endpoint_key)
+        {
+            let old = entry.keycodes;
+            entry.modifiers = parsed.modifiers;
+            entry.keycodes = parsed.keycodes;
+            old
+        } else {
+            if let Some(slot) = states.iter_mut().find(|s| s.is_none()) {
+                *slot = Some(HidEndpointKbdState {
+                    endpoint_key,
+                    modifiers: parsed.modifiers,
+                    keycodes: parsed.keycodes,
+                });
+            }
+            [0u8; 6]
+        };
+        let (nm, nk, nl) = aggregate_keyboard_state(&states);
+        (pm, pk, pl, prev_ep_keys, nm, nk, nl)
+    };
+    let key_fwd = *XHCI_HID_KEY_FWD.lock();
+
+    // Emit modifier press/release transitions using aggregate modifier state (0xE0..=0xE7).
+    if let Some(fwd) = key_fwd {
+        let changed_mods = prev_agg_mods ^ new_agg_mods;
+        if changed_mods != 0 {
+            for bit in 0u8..8 {
+                let mask = 1u8 << bit;
+                if (changed_mods & mask) != 0 {
+                    fwd(0xE0 + bit, (new_agg_mods & mask) != 0);
+                }
+            }
+        }
+    }
+
+    // Emit key-up only for usages no longer pressed on ANY attached keyboard.
+    if let Some(fwd) = key_fwd {
+        for &old_usage in &prev_agg_keys[..prev_agg_len] {
+            if old_usage != 0 && !new_agg_keys[..new_agg_len].contains(&old_usage) {
+                fwd(old_usage, false);
+            }
+        }
+    }
+
+    // Emit key-down (and console ASCII) for newly pressed usages on this endpoint.
+    let shift = (new_agg_mods & 0x22) != 0;
+    for &usage in &parsed.keycodes {
+        if usage == 0 || prev_ep_keys.contains(&usage) {
+            continue;
+        }
+        let ch = match usage {
+            0x04..=0x1D => {
+                let base = if shift { b'A' } else { b'a' };
+                Some(base + (usage - 0x04))
+            }
+            0x1E..=0x26 => Some(b'1' + (usage - 0x1E)),
+            0x27 => Some(b'0'),
+            0x28 => Some(b'\n'),
+            0x29 => Some(0x1B),
+            0x2A => Some(0x08),
+            0x2B => Some(b'\t'),
+            0x2C => Some(b' '),
+            _ => None,
+        };
+        if let Some(c) = ch {
+            let _ = crate::keyboard::push_char(c);
+        }
+        if !prev_agg_keys[..prev_agg_len].contains(&usage) {
+            if let Some(fwd) = key_fwd {
+                fwd(usage, true);
+            }
+        }
+    }
+    Some(parsed)
+}
+
+/// Convenience wrapper for single-keyboard / default endpoint `0`.
+pub fn dispatch_hid_keyboard_report(report: &[u8]) -> Option<HidKeyboardReport> {
+    dispatch_hid_keyboard_report_for(0, report)
+}
+
+/// Retire every tracked HID keyboard endpoint belonging to disconnected xHCI
+/// `slot_id` and emit key-up transitions for any modifier or keycode no longer
+/// held on any remaining connected keyboard. Runs with zero heap allocation.
+pub fn disconnect_hid_keyboard_slot(slot_id: u8) {
+    let (prev_agg_mods, prev_agg_keys, prev_agg_len, new_agg_mods, new_agg_keys, new_agg_len) = {
+        let mut states = HID_KEYBOARD_STATES.lock();
+        let (pm, pk, pl) = aggregate_keyboard_state(&states);
+        let mut removed = false;
+        for slot in states.iter_mut() {
+            if let Some(entry) = *slot {
+                if ((entry.endpoint_key >> 8) as u8) == slot_id {
+                    *slot = None;
+                    removed = true;
+                }
+            }
+        }
+        if !removed {
+            return;
+        }
+        let (nm, nk, nl) = aggregate_keyboard_state(&states);
+        (pm, pk, pl, nm, nk, nl)
+    };
+    let Some(fwd) = *XHCI_HID_KEY_FWD.lock() else {
+        return;
+    };
+    let released_mods = prev_agg_mods & !new_agg_mods;
+    if released_mods != 0 {
+        for bit in 0u8..8 {
+            if (released_mods & (1u8 << bit)) != 0 {
+                fwd(0xE0 + bit, false);
+            }
+        }
+    }
+    for &old_usage in &prev_agg_keys[..prev_agg_len] {
+        if old_usage != 0 && !new_agg_keys[..new_agg_len].contains(&old_usage) {
+            fwd(old_usage, false);
+        }
+    }
+}
+
+/// Decode a USB HID Boot Mouse report for a specific `(slot_id, dci)` endpoint
+/// and forward into the registered `evdev` aggregator (which publishes the unified
+/// aggregate button mask to both `/dev/input/event1` and `/dev/input/mice`), or
+/// fall back to the legacy pointer ring when no aggregator is registered.
+pub fn dispatch_hid_mouse_report_for(endpoint_key: u16, report: &[u8]) -> Option<HidMouseReport> {
+    let parsed = decode_hid_boot_mouse(report)?;
+    if let Some(fwd) = *XHCI_HID_MOUSE_FWD.lock() {
+        fwd(
+            endpoint_key,
+            parsed.dx,
+            parsed.dy,
+            parsed.wheel,
+            parsed.buttons & 0x07,
+        );
+    } else {
+        crate::keyboard::push_mouse_packet(crate::keyboard::MousePacket {
+            buttons: parsed.buttons & 0x07,
+            dx: i16::from(parsed.dx),
+            dy: i16::from(parsed.dy),
+            wheel: parsed.wheel,
+        });
+    }
+    Some(parsed)
+}
+
+/// Convenience wrapper for single-mouse / default endpoint `0x0100`.
+pub fn dispatch_hid_mouse_report(report: &[u8]) -> Option<HidMouseReport> {
+    dispatch_hid_mouse_report_for(0x0100, report)
 }
 
 #[cfg(test)]

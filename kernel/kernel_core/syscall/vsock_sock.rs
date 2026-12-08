@@ -1,0 +1,2857 @@
+//! Linux `AF_VSOCK (40)` Stream Socket Syscall Implementation.
+//!
+//! Bridges POSIX stream socket syscalls (`socket`, `bind`, `listen`, `accept`,
+//! `connect`, `sendto`, `recvfrom`, `read`, `write`, `getsockname`, `getpeername`,
+//! `shutdown`) onto [`drivers::virtio_vsock`] credit-based `VirtioVsockHdr` /
+//! `VsockConnection` framing, with:
+//! - Capability enforcement (`cap_id`, `CapRights`, network namespace) and LSM
+//!   security hooks (`hook_net_socket`, `hook_net_bind`, `hook_net_listen`,
+//!   `hook_net_accept`, `hook_net_connect`, `hook_net_send`) on every operation;
+//! - Acyclic `Weak<VsockEndpoint>` peer links with half-close (`SHUT_WR`) vs
+//!   full-close EOF/RST tracking so closing one direction preserves the reverse
+//!   direction and closing both ends leaks zero memory;
+//! - Lost-wakeup-free blocking `WaitQueue` (`wake_epoch()` + `wait_since()`)
+//!   outside `FilesTable` lock for `accept(2)`, `recvfrom(2)`, and `read(2)`;
+//! - Pending guest-to-host handshake state + `deliver_host_packet` completion
+//!   when a live VirtIO-vsock host transport is registered.
+
+use alloc::collections::VecDeque;
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use spin::Mutex;
+
+use drivers::virtio_vsock::{
+    self, VirtioVsockHdr, VsockConnState, VsockConnection, VsockRxError, VsockSendError, AF_VSOCK,
+    VIRTIO_VSOCK_OP_CREDIT_REQUEST, VIRTIO_VSOCK_OP_CREDIT_UPDATE, VIRTIO_VSOCK_OP_REQUEST,
+    VIRTIO_VSOCK_OP_RESPONSE, VIRTIO_VSOCK_OP_RST, VIRTIO_VSOCK_OP_RW, VIRTIO_VSOCK_OP_SHUTDOWN,
+    VIRTIO_VSOCK_TYPE_STREAM, VMADDR_CID_LOCAL,
+};
+
+use super::*;
+
+pub(super) const VSOCK_AF: u32 = AF_VSOCK as u32;
+pub const VMADDR_CID_ANY: u32 = u32::MAX;
+pub const VMADDR_PORT_ANY: u32 = u32::MAX;
+
+/// Linux `struct sockaddr_vm` size (16 bytes).
+pub const SOCKADDR_VM_LEN: usize = 16;
+
+static NEXT_VSOCK_ID: AtomicU64 = AtomicU64::new(1);
+
+fn alloc_vsock_id() -> Result<u64, SyscallError> {
+    NEXT_VSOCK_ID
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .map_err(|_| SyscallError::ENOMEM)
+}
+
+/// Parsed Linux `struct sockaddr_vm`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SockAddrVm {
+    pub family: u16,
+    pub port: u32,
+    pub cid: u32,
+}
+
+impl SockAddrVm {
+    pub fn decode(raw: &[u8]) -> Result<Self, SyscallError> {
+        if raw.len() < SOCKADDR_VM_LEN {
+            return Err(SyscallError::EINVAL);
+        }
+        let family = u16::from_le_bytes([raw[0], raw[1]]);
+        if family != AF_VSOCK {
+            return Err(SyscallError::EAFNOSUPPORT);
+        }
+        let port = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+        let cid = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+        Ok(Self { family, port, cid })
+    }
+
+    pub fn encode(&self) -> [u8; SOCKADDR_VM_LEN] {
+        let mut out = [0u8; SOCKADDR_VM_LEN];
+        out[0..2].copy_from_slice(&self.family.to_le_bytes());
+        out[4..8].copy_from_slice(&self.port.to_le_bytes());
+        out[8..12].copy_from_slice(&self.cid.to_le_bytes());
+        out
+    }
+}
+
+/// Authorized VSOCK FD resolution carrying capability ID, rights, endpoint, and LSM context.
+pub(super) struct ResolvedVsockFd {
+    pub cap_id: cap::CapId,
+    pub rights: cap::CapRights,
+    pub endpoint: Arc<VsockEndpoint>,
+    pub nonblock: bool,
+    pub ctx: lsm::ProcessCtx,
+}
+
+/// Mutable protocol state for one `AF_VSOCK` stream socket endpoint.
+pub struct VsockSocketState {
+    pub local_cid: u32,
+    /// Original bind CID scope (`VMADDR_CID_ANY`, `VMADDR_CID_LOCAL`, or guest CID).
+    pub bind_scope_cid: u32,
+    pub local_port: u32,
+    pub peer_cid: u32,
+    pub peer_port: u32,
+    pub bound: bool,
+    pub listening: bool,
+    pub backlog: usize,
+    /// In-flight host handshakes that have reserved a backlog slot before `RESPONSE` completes.
+    pub reserved_backlog: usize,
+    pub conn: Option<VsockConnection>,
+    /// True when connected over a registered VirtIO-vsock host PCI transport.
+    pub remote_transport: bool,
+    /// Weak peer link for local (`VMADDR_CID_LOCAL` / same-CID) connected pairs
+    /// so connected endpoints never form an `Arc` reference cycle.
+    pub peer: Option<Weak<VsockEndpoint>>,
+    /// Pending accepted server endpoints waiting for `accept(2)`.
+    pub accept_queue: VecDeque<Arc<VsockEndpoint>>,
+    /// Peer shut down its write half (`SHUT_WR` / `VIRTIO_VSOCK_SHUTDOWN_SEND`):
+    /// local reads return EOF after buffered bytes drain, while local writes remain open.
+    pub peer_shut_wr: bool,
+    /// Peer shut down its receive half (`SHUT_RD` / `VIRTIO_VSOCK_SHUTDOWN_RCV`):
+    /// local writes fail with `EPIPE`, while local reads remain open.
+    pub peer_shut_rd: bool,
+    /// Peer fully closed or reset the connection (no further writes possible).
+    pub peer_closed: bool,
+    pub shut_rd: bool,
+    pub shut_wr: bool,
+    /// Pending asynchronous socket error (positive Linux errno, e.g. `ECONNREFUSED`),
+    /// reported via `poll(POLLERR)` and retrieved/cleared by `getsockopt(SOL_SOCKET, SO_ERROR)`.
+    pub so_error: i32,
+    /// Monotonic deadline (`ns`) for an in-flight remote host `connect()` handshake.
+    pub connect_deadline_ns: Option<u64>,
+    /// True while one `VIRTIO_VSOCK_OP_CREDIT_REQUEST` is outstanding for this stream.
+    pub credit_request_sent: bool,
+}
+
+impl VsockSocketState {
+    fn new() -> Self {
+        Self {
+            local_cid: virtio_vsock::local_cid() as u32,
+            bind_scope_cid: VMADDR_CID_ANY,
+            local_port: 0,
+            peer_cid: VMADDR_CID_ANY,
+            peer_port: VMADDR_PORT_ANY,
+            bound: false,
+            listening: false,
+            backlog: 0,
+            reserved_backlog: 0,
+            conn: None,
+            remote_transport: false,
+            peer: None,
+            accept_queue: VecDeque::new(),
+            peer_shut_wr: false,
+            peer_shut_rd: false,
+            peer_closed: false,
+            shut_rd: false,
+            shut_wr: false,
+            so_error: 0,
+            connect_deadline_ns: None,
+            credit_request_sent: false,
+        }
+    }
+
+    fn is_connected(&self) -> bool {
+        self.conn
+            .as_ref()
+            .is_some_and(|c| c.state == VsockConnState::Connected)
+    }
+
+    fn readable(&self) -> bool {
+        if self.listening {
+            return !self.accept_queue.is_empty();
+        }
+        if self.shut_rd || self.peer_shut_wr || self.peer_closed {
+            return true;
+        }
+        self.conn
+            .as_ref()
+            .is_some_and(|c| c.rx_available() > 0 || c.state == VsockConnState::Closed)
+    }
+
+    fn writable(&self) -> bool {
+        if self.shut_wr || self.peer_shut_rd || self.peer_closed {
+            return false;
+        }
+        self.conn
+            .as_ref()
+            .is_some_and(|c| c.state == VsockConnState::Connected && c.peer_free_credit() > 0)
+    }
+
+    fn poll_status(&self) -> crate::poll::PollStatus {
+        crate::poll::PollStatus {
+            readable: self.readable(),
+            writable: self.writable() || (!self.listening && self.so_error != 0),
+            hup: self.peer_closed,
+            err: self.so_error != 0,
+            rdhup: self.peer_shut_wr || self.peer_closed,
+        }
+    }
+}
+
+const LINUX_ECONNRESET: i32 = 104;
+const LINUX_ETIMEDOUT: i32 = 110;
+const LINUX_ECONNREFUSED: i32 = 111;
+const VSOCK_CONNECT_TIMEOUT_NS: u64 = 5_000_000_000;
+
+#[inline]
+fn vsock_so_error_to_syscall(err: i32) -> SyscallError {
+    match err {
+        LINUX_ETIMEDOUT => SyscallError::ETIMEDOUT,
+        LINUX_ECONNREFUSED => SyscallError::ECONNREFUSED,
+        _ => SyscallError::ECONNRESET,
+    }
+}
+
+/// Monotonic VirtIO-vsock transport generation incremented on every transport
+/// reset so pre-reset endpoints can be retired cleanly without dropping newly
+/// created post-reset handshakes from `VSOCK_PENDING_CONNECTS`.
+static VSOCK_TRANSPORT_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// Propagate a VirtIO-vsock transport reset (`VIRTIO_VSOCK_EVENT_TRANSPORT_RESET`
+/// on queue 2 or fatal TX-timeout device poisoning) to every pre-reset host
+/// endpoint, waking blocked readers/writers/connects with `ECONNRESET` while
+/// preserving existing listeners, refreshing their lookup CIDs, and leaving
+/// post-reset connections untouched.
+pub fn notify_host_transport_reset(new_cid: Option<u64>) {
+    // Atomically update the guest CID, bound/listener registries, AND transport
+    // generation under the canonical lock order (`VSOCK_BOUND_PORTS` ->
+    // `VSOCK_HOST_CONNS` -> `VSOCK_PENDING_CONNECTS`) so outgoing connects
+    // sampling `(local_cid, transport_gen)` under those locks can never pair an
+    // obsolete CID with the post-reset generation.
+    let reset_gen = {
+        let mut bound_ports = VSOCK_BOUND_PORTS.lock();
+        let mut listeners = VSOCK_LISTENERS.lock();
+        let _conns = VSOCK_HOST_CONNS.lock();
+        let _pending = VSOCK_PENDING_CONNECTS.lock();
+        if let Some(cid) = new_cid {
+            if cid >= 3 {
+                let old_cid = virtio_vsock::local_cid() as u32;
+                let new_cid_u32 = cid as u32;
+                virtio_vsock::set_local_cid(cid);
+                bound_ports.retain(|(_, _, _, w)| w.strong_count() > 0);
+                for (_, bound_cid, _, weak_ep) in bound_ports.iter_mut() {
+                    if *bound_cid == old_cid {
+                        *bound_cid = new_cid_u32;
+                        if let Some(ep) = weak_ep.upgrade() {
+                            let mut st = ep.state.lock();
+                            if st.local_cid == old_cid {
+                                st.local_cid = new_cid_u32;
+                            }
+                            if st.bind_scope_cid == old_cid {
+                                st.bind_scope_cid = new_cid_u32;
+                            }
+                        }
+                    }
+                }
+                for (_, scope_cid, _, ep) in listeners.iter_mut() {
+                    if *scope_cid != VMADDR_CID_LOCAL as u32 {
+                        if *scope_cid == old_cid {
+                            *scope_cid = new_cid_u32;
+                        }
+                        let mut st = ep.state.lock();
+                        st.local_cid = new_cid_u32;
+                        if st.bind_scope_cid == old_cid {
+                            st.bind_scope_cid = new_cid_u32;
+                        }
+                    }
+                }
+            }
+        }
+        VSOCK_TRANSPORT_GEN
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |g| {
+                Some(g.saturating_add(1))
+            })
+            .unwrap_or(1)
+    };
+    const BATCH_CAP: usize = 16;
+    loop {
+        let mut batch: [Option<Arc<VsockEndpoint>>; BATCH_CAP] = [const { None }; BATCH_CAP];
+        let mut batch_len = 0usize;
+        {
+            let mut conns = VSOCK_HOST_CONNS.lock();
+            let mut pending = VSOCK_PENDING_CONNECTS.lock();
+            let mut i = 0usize;
+            while i < conns.len() && batch_len < BATCH_CAP {
+                match conns[i].3.upgrade() {
+                    None => {
+                        conns.swap_remove(i);
+                    }
+                    Some(ep) => {
+                        if ep.transport_gen.load(Ordering::Acquire) <= reset_gen {
+                            conns.swap_remove(i);
+                            let ep_id = ep.id;
+                            pending.retain(|(id, w)| *id != ep_id && w.strong_count() > 0);
+                            batch[batch_len] = Some(ep);
+                            batch_len += 1;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            if batch_len == 0 {
+                // Prune any remaining stale pre-reset entries from `VSOCK_PENDING_CONNECTS`
+                // while keeping all post-reset (`transport_gen > reset_gen`) entries intact.
+                pending.retain(|(_, w)| {
+                    w.upgrade()
+                        .is_some_and(|e| e.transport_gen.load(Ordering::Acquire) > reset_gen)
+                });
+            }
+        }
+        if batch_len == 0 {
+            break;
+        }
+        for slot in batch.iter_mut().take(batch_len) {
+            let Some(ep) = slot.take() else {
+                continue;
+            };
+            let was_pending = {
+                let mut st = ep.state.lock();
+                // Detach from the host transport so subsequent reads/writes/close on
+                // this retired FD can never emit RST/CREDIT packets for a reused tuple.
+                st.remote_transport = false;
+                st.peer_shut_rd = true;
+                st.peer_shut_wr = true;
+                st.peer_closed = true;
+                st.credit_request_sent = false;
+                let pending = st.connect_deadline_ns.take().is_some();
+                if st.so_error == 0 {
+                    st.so_error = LINUX_ECONNRESET;
+                }
+                if let Some(conn) = st.conn.as_mut() {
+                    conn.state = VsockConnState::Closed;
+                }
+                pending
+            };
+            if was_pending {
+                dec_vsock_connecting_count();
+            }
+            ep.notify_waiters();
+        }
+    }
+}
+
+static VSOCK_CONNECTING_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn dec_vsock_connecting_count() {
+    let _ = VSOCK_CONNECTING_COUNT.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+        Some(v.saturating_sub(1))
+    });
+}
+
+/// Return `true` iff at least one remote host `connect()` handshake is awaiting a response.
+pub fn has_pending_host_connects() -> bool {
+    VSOCK_CONNECTING_COUNT.load(Ordering::Acquire) > 0
+}
+
+/// Atomic result of checking or forcing expiry on a pending remote host `connect()`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExpireOutcome {
+    Expired,
+    AlreadyConnected,
+    AlreadyClosed(i32),
+    StillPending,
+}
+
+/// Retire a pending remote host `connect()` on `endpoint` if its deadline has elapsed
+/// (or unconditionally when `force_now` is true). Decides the winning outcome atomically
+/// under `endpoint.state.lock()` so a concurrent host `RESPONSE` and timeout can never
+/// both succeed or overwrite each other.
+fn expire_endpoint_if_overdue(
+    endpoint: &VsockEndpoint,
+    force_now: bool,
+    clear_so_error: bool,
+) -> ExpireOutcome {
+    let rst_tuple = {
+        let mut st = endpoint.state.lock();
+        let Some(conn) = st.conn.as_ref() else {
+            let err = if clear_so_error {
+                core::mem::take(&mut st.so_error)
+            } else {
+                st.so_error
+            };
+            return ExpireOutcome::AlreadyClosed(err);
+        };
+        if conn.state == VsockConnState::Connected {
+            if clear_so_error {
+                st.so_error = 0;
+            }
+            return ExpireOutcome::AlreadyConnected;
+        }
+        if conn.state == VsockConnState::Closed || st.peer_closed {
+            let err = if clear_so_error {
+                core::mem::take(&mut st.so_error)
+            } else {
+                st.so_error
+            };
+            return ExpireOutcome::AlreadyClosed(err);
+        }
+        let Some(deadline) = st.connect_deadline_ns else {
+            return ExpireOutcome::StillPending;
+        };
+        if !force_now && crate::time::monotonic_ns() < deadline {
+            return ExpireOutcome::StillPending;
+        }
+        st.connect_deadline_ns = None;
+        st.remote_transport = false;
+        st.peer_shut_rd = true;
+        st.peer_shut_wr = true;
+        st.peer_closed = true;
+        st.so_error = if clear_so_error {
+            0
+        } else if st.so_error == 0 {
+            LINUX_ETIMEDOUT
+        } else {
+            st.so_error
+        };
+        if let Some(conn) = st.conn.as_mut() {
+            conn.state = VsockConnState::Closed;
+        }
+        (
+            st.local_cid as u64,
+            st.peer_cid as u64,
+            st.local_port,
+            st.peer_port,
+        )
+    };
+    dec_vsock_connecting_count();
+    unregister_pending_connect(endpoint.id);
+    let ep_ptr = endpoint as *const VsockEndpoint;
+    VSOCK_HOST_CONNS.lock().retain(|(_, _, _, w)| {
+        w.upgrade()
+            .is_some_and(|e| !core::ptr::eq(Arc::as_ptr(&e), ep_ptr))
+    });
+    send_host_rst(rst_tuple.0, rst_tuple.1, rst_tuple.2, rst_tuple.3);
+    endpoint.notify_waiters();
+    ExpireOutcome::Expired
+}
+
+/// Remove `endpoint_id` (and any dead weak handles) from `VSOCK_PENDING_CONNECTS`.
+fn unregister_pending_connect(endpoint_id: u64) {
+    VSOCK_PENDING_CONNECTS
+        .lock()
+        .retain(|(id, w)| *id != endpoint_id && w.strong_count() > 0);
+}
+
+/// Sweep only pending remote host `connect()` handshakes in zero-allocation fixed stack
+/// batches using a monotonic endpoint-ID cursor so dead entries are pruned once and each
+/// pending handshake is visited at most once per sweep without scanning established flows.
+pub fn expire_overdue_host_connects() {
+    if VSOCK_CONNECTING_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    {
+        let mut pending = VSOCK_PENDING_CONNECTS.lock();
+        pending.retain(|(_, w)| w.strong_count() > 0);
+        if pending.is_empty() {
+            return;
+        }
+    }
+    const BATCH_CAP: usize = 16;
+    let mut next_min_id: u64 = 0;
+    loop {
+        let mut batch: [Option<Arc<VsockEndpoint>>; BATCH_CAP] = [const { None }; BATCH_CAP];
+        let mut batch_len = 0usize;
+        let done = {
+            let pending = VSOCK_PENDING_CONNECTS.lock();
+            let start = pending.partition_point(|(id, _)| *id < next_min_id);
+            let mut idx = start;
+            while idx < pending.len() && batch_len < BATCH_CAP {
+                let (id, ref weak) = pending[idx];
+                next_min_id = id.saturating_add(1);
+                if let Some(ep) = weak.upgrade() {
+                    batch[batch_len] = Some(ep);
+                    batch_len += 1;
+                }
+                idx += 1;
+            }
+            idx >= pending.len()
+        };
+        for slot in batch.iter_mut().take(batch_len) {
+            if let Some(ep) = slot.take() {
+                let _ = expire_endpoint_if_overdue(&ep, false, false);
+            }
+        }
+        if done || VSOCK_CONNECTING_COUNT.load(Ordering::Acquire) == 0 {
+            break;
+        }
+    }
+}
+
+/// Shared `AF_VSOCK` endpoint pairing locked state with blocking [`net::WaitQueue`]s.
+pub struct VsockEndpoint {
+    pub id: u64,
+    pub net_ns_id: cap::NamespaceId,
+    pub state: Mutex<VsockSocketState>,
+    pub wait_q: net::WaitQueue,
+    /// Wait queue for competing readers contending on `recv_in_flight` during usercopy.
+    pub recv_lock_q: net::WaitQueue,
+    pub open_handles: AtomicUsize,
+    /// Shared open-file-description `O_NONBLOCK` flag visible across `dup`/`fork`.
+    pub nonblock: AtomicBool,
+    /// Serializes concurrent transactional `recvfrom`/`recvmsg` calls on dup'd FDs so two
+    /// readers never peek and copy the same bytes simultaneously (never held across data waits).
+    pub recv_in_flight: AtomicBool,
+    /// Transport generation stamped when registered in `VSOCK_HOST_CONNS`.
+    pub transport_gen: AtomicU64,
+}
+
+struct RecvInFlightGuard<'a>(&'a VsockEndpoint);
+impl Drop for RecvInFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.recv_in_flight.store(false, Ordering::Release);
+        self.0.recv_lock_q.wake_all();
+    }
+}
+
+impl VsockEndpoint {
+    fn try_new(
+        net_ns_id: cap::NamespaceId,
+        state: VsockSocketState,
+    ) -> Result<Arc<Self>, SyscallError> {
+        let id = alloc_vsock_id()?;
+        Arc::try_new(Self {
+            id,
+            net_ns_id,
+            state: Mutex::new(state),
+            wait_q: net::WaitQueue::new(mm::HeapClass::SocketObject),
+            recv_lock_q: net::WaitQueue::new(mm::HeapClass::SocketObject),
+            open_handles: AtomicUsize::new(0),
+            nonblock: AtomicBool::new(false),
+            recv_in_flight: AtomicBool::new(false),
+            transport_gen: AtomicU64::new(0),
+        })
+        .map_err(|_| SyscallError::ENOMEM)
+    }
+
+    /// Unconditionally advance `wait_q`'s wake epoch, wake blocking socket waiters,
+    /// and fire `WaitKey::Vsock(id)` for `poll`/`select`/`epoll`.
+    #[inline]
+    fn notify_waiters(&self) {
+        self.wait_q.wake_all();
+        crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::Vsock(self.id));
+    }
+
+    fn lsm_ctx(&self, cap: Option<cap::CapId>) -> lsm::NetCtx {
+        let st = self.state.lock();
+        lsm::NetCtx {
+            socket_id: self.id,
+            proto: AF_VSOCK,
+            local: st.local_cid as u64,
+            local_port: st.local_port as u16,
+            remote: st.peer_cid as u64,
+            remote_port: st.peer_port as u16,
+            cap,
+        }
+    }
+}
+
+/// Global registry of listening `AF_VSOCK` sockets indexed by
+/// `(net_ns_id, bind_scope_cid, bound_port)`.
+static VSOCK_LISTENERS: Mutex<Vec<(cap::NamespaceId, u32, u32, Arc<VsockEndpoint>)>> =
+    Mutex::new(Vec::new());
+
+/// Global registry of bound `(net_ns_id, local_cid, local_port)` tuples preventing duplicate binds.
+static VSOCK_BOUND_PORTS: Mutex<Vec<(cap::NamespaceId, u32, u32, Weak<VsockEndpoint>)>> =
+    Mutex::new(Vec::new());
+
+/// Active remote (guest-to-host) VSOCK endpoints keyed by `(local_port, peer_cid, peer_port)`.
+static VSOCK_HOST_CONNS: Mutex<Vec<(u32, u32, u32, Weak<VsockEndpoint>)>> = Mutex::new(Vec::new());
+
+/// In-flight remote host `connect()` handshakes sorted by ascending `endpoint.id`.
+static VSOCK_PENDING_CONNECTS: Mutex<Vec<(u64, Weak<VsockEndpoint>)>> = Mutex::new(Vec::new());
+
+fn send_host_rst(src_cid: u64, dst_cid: u64, src_port: u32, dst_port: u32) {
+    if let Some(transport) = virtio_vsock::host_transport() {
+        let rst = VirtioVsockHdr {
+            src_cid,
+            dst_cid,
+            src_port,
+            dst_port,
+            len: 0,
+            sock_type: VIRTIO_VSOCK_TYPE_STREAM,
+            op: VIRTIO_VSOCK_OP_RST,
+            flags: 0,
+            buf_alloc: 0,
+            fwd_cnt: 0,
+        };
+        let _ = transport.send_packet(&rst, &[]);
+    }
+}
+
+/// Deliver an incoming VirtIO-vsock host transport packet (`REQUEST`, `RESPONSE`,
+/// `RW`, `CREDIT_UPDATE`, `SHUTDOWN`, `RST`) to the matching local listener or
+/// endpoint and wake waiters.
+pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
+    let op = { hdr.op };
+    let dst_cid = { hdr.dst_cid };
+    let dst_port = { hdr.dst_port };
+    let src_cid = { hdr.src_cid } as u32;
+    let src_port = { hdr.src_port };
+    let sock_type = { hdr.sock_type };
+
+    // Discard packets addressed to a superseded guest CID (e.g. buffered across a
+    // transport reset/migration) before looking up listeners or existing flows.
+    if dst_cid != virtio_vsock::local_cid() {
+        return;
+    }
+
+    // VirtIO-vsock §5.10.6.4: reject unsupported socket types before listener or
+    // active-flow lookup or credit updates (avoiding RST replies to RST packets).
+    if sock_type != VIRTIO_VSOCK_TYPE_STREAM {
+        if op != VIRTIO_VSOCK_OP_RST {
+            send_host_rst(dst_cid, src_cid as u64, dst_port, src_port);
+        }
+        return;
+    }
+
+    // Handle incoming host-initiated stream connections (`VIRTIO_VSOCK_OP_REQUEST`).
+    if op == VIRTIO_VSOCK_OP_REQUEST {
+        // Only match host-reachable listeners (explicitly excluding `VMADDR_CID_LOCAL`),
+        // rechecking `local_cid()` under `VSOCK_LISTENERS` so a concurrent CID migration
+        // cannot let a stale request match a wildcard listener.
+        let listener = {
+            let listeners = VSOCK_LISTENERS.lock();
+            if dst_cid != virtio_vsock::local_cid() {
+                return;
+            }
+            listeners
+                .iter()
+                .find(|(_, scope_cid, p, _)| {
+                    *p == dst_port
+                        && *scope_cid != VMADDR_CID_LOCAL as u32
+                        && (*scope_cid == VMADDR_CID_ANY || *scope_cid == dst_cid as u32)
+                })
+                .map(|(_, _, _, s)| Arc::clone(s))
+        };
+        let Some(listener) = listener else {
+            send_host_rst(dst_cid, src_cid as u64, dst_port, src_port);
+            return;
+        };
+        let Some(transport) = virtio_vsock::host_transport() else {
+            return;
+        };
+
+        let mut server_conn = VsockConnection::new(dst_cid, dst_port, src_cid as u64, src_port);
+        server_conn.state = VsockConnState::Connected;
+        server_conn.update_peer_credit(hdr);
+
+        let Ok(server_ep) = VsockEndpoint::try_new(
+            listener.net_ns_id,
+            VsockSocketState {
+                local_cid: dst_cid as u32,
+                bind_scope_cid: dst_cid as u32,
+                local_port: dst_port,
+                peer_cid: src_cid,
+                peer_port: src_port,
+                bound: true,
+                listening: false,
+                backlog: 0,
+                reserved_backlog: 0,
+                conn: Some(server_conn),
+                remote_transport: true,
+                peer: None,
+                accept_queue: VecDeque::new(),
+                peer_shut_wr: false,
+                peer_shut_rd: false,
+                peer_closed: false,
+                shut_rd: false,
+                shut_wr: false,
+                so_error: 0,
+                connect_deadline_ns: None,
+                credit_request_sent: false,
+            },
+        ) else {
+            send_host_rst(dst_cid, src_cid as u64, dst_port, src_port);
+            return;
+        };
+
+        // Reserve the 3-tuple, `VSOCK_HOST_CONNS` slot, AND `accept_queue` capacity
+        // (accounting for all outstanding reservations) fallibly BEFORE sending
+        // `VIRTIO_VSOCK_OP_RESPONSE` so OOM never panics or orphans a peer handshake.
+        let reserved = {
+            let mut conns = VSOCK_HOST_CONNS.lock();
+            conns.retain(|(_, _, _, w)| w.strong_count() > 0);
+            let dup = conns
+                .iter()
+                .any(|(lp, pc, pp, _)| *lp == dst_port && *pc == src_cid && *pp == src_port);
+            if dup {
+                false
+            } else {
+                let mut lst = listener.state.lock();
+                let needed_additional = lst.reserved_backlog.saturating_add(1);
+                if lst.listening
+                    && lst.accept_queue.len().saturating_add(lst.reserved_backlog)
+                        < lst.backlog.max(1)
+                    && conns.try_reserve(1).is_ok()
+                    && lst.accept_queue.try_reserve(needed_additional).is_ok()
+                {
+                    server_ep.transport_gen.store(
+                        VSOCK_TRANSPORT_GEN.load(Ordering::Acquire),
+                        Ordering::Release,
+                    );
+                    conns.push((dst_port, src_cid, src_port, Arc::downgrade(&server_ep)));
+                    lst.reserved_backlog = needed_additional;
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if !reserved {
+            send_host_rst(dst_cid, src_cid as u64, dst_port, src_port);
+            return;
+        }
+        let resp = VirtioVsockHdr {
+            src_cid: dst_cid,
+            dst_cid: src_cid as u64,
+            src_port: dst_port,
+            dst_port: src_port,
+            len: 0,
+            sock_type: VIRTIO_VSOCK_TYPE_STREAM,
+            op: VIRTIO_VSOCK_OP_RESPONSE,
+            flags: 0,
+            buf_alloc: VsockConnection::DEFAULT_BUF_ALLOC,
+            fwd_cnt: 0,
+        };
+        if transport.send_packet(&resp, &[]).is_err() {
+            {
+                let mut lst = listener.state.lock();
+                lst.reserved_backlog = lst.reserved_backlog.saturating_sub(1);
+            }
+            VSOCK_HOST_CONNS
+                .lock()
+                .retain(|(_, _, _, w)| w.upgrade().is_some_and(|e| !Arc::ptr_eq(&e, &server_ep)));
+            return;
+        }
+        let published = {
+            let mut lst = listener.state.lock();
+            lst.reserved_backlog = lst.reserved_backlog.saturating_sub(1);
+            if lst.listening {
+                lst.accept_queue.push_back(server_ep.clone());
+                true
+            } else {
+                false
+            }
+        };
+        if published {
+            listener.notify_waiters();
+        } else {
+            VSOCK_HOST_CONNS
+                .lock()
+                .retain(|(_, _, _, w)| w.upgrade().is_some_and(|e| !Arc::ptr_eq(&e, &server_ep)));
+            send_host_rst(dst_cid, src_cid as u64, dst_port, src_port);
+        }
+        return;
+    }
+
+    let target = {
+        let mut conns = VSOCK_HOST_CONNS.lock();
+        conns.retain(|(_, _, _, w)| w.strong_count() > 0);
+        conns
+            .iter()
+            .find(|(lp, pc, pp, _)| *lp == dst_port && *pc == src_cid && *pp == src_port)
+            .and_then(|(_, _, _, w)| w.upgrade())
+    };
+    let Some(ep) = target else {
+        return;
+    };
+    let mut cleared_connecting = false;
+    let mut reject_late_response = false;
+    let mut reset_on_rx_error = false;
+    let mut ack_clean_shutdown = false;
+    let mut detach_host_conn = false;
+    let mut should_notify = true;
+    let mut credit_reply: Option<VirtioVsockHdr> = None;
+    {
+        let mut st = ep.state.lock();
+        if st.local_cid as u64 != dst_cid || dst_cid != virtio_vsock::local_cid() {
+            return;
+        }
+        let flags = { hdr.flags };
+        let was_connecting = st
+            .conn
+            .as_ref()
+            .is_some_and(|c| c.state == VsockConnState::Connecting);
+        if op == VIRTIO_VSOCK_OP_SHUTDOWN {
+            if let Some(conn) = st.conn.as_mut() {
+                conn.update_peer_credit(hdr);
+            }
+            // VirtIO-vsock §5.10.6.5:
+            //   bit 0 (0x01) = peer will not receive more data -> reject local writes
+            //   bit 1 (0x02) = peer will not send more data -> deliver EOF to local reads
+            if (flags & 0x01) != 0 {
+                st.peer_shut_rd = true;
+            }
+            if (flags & 0x02) != 0 {
+                st.peer_shut_wr = true;
+            }
+            if (flags & 0x03) == 0 || (st.peer_shut_rd && st.peer_shut_wr) {
+                st.peer_shut_rd = true;
+                st.peer_shut_wr = true;
+                st.peer_closed = true;
+                if was_connecting && st.so_error == 0 {
+                    st.so_error = LINUX_ECONNREFUSED;
+                }
+                if st.connect_deadline_ns.take().is_some() {
+                    cleared_connecting = true;
+                }
+                let local_shut_rd = st.shut_rd;
+                let rx_empty = if let Some(conn) = st.conn.as_mut() {
+                    conn.state = VsockConnState::Closed;
+                    if local_shut_rd {
+                        conn.clear_rx();
+                    }
+                    conn.rx_available() == 0
+                } else {
+                    true
+                };
+                // Per VirtIO-vsock stream disconnect protocol: acknowledge a fully
+                // shut-down peer with RST and detach the host tuple as soon as no
+                // queued RX bytes remain to be drained by the local application.
+                if st.remote_transport && rx_empty {
+                    st.remote_transport = false;
+                    ack_clean_shutdown = true;
+                }
+            }
+        } else if op == VIRTIO_VSOCK_OP_RESPONSE {
+            // Accept RESPONSE strictly while the handshake is still pending; if expiry
+            // already won, leave the expired state and SO_ERROR intact and RST the peer.
+            if was_connecting {
+                if let Some(conn) = st.conn.as_mut() {
+                    let _ = conn.on_rx_packet(hdr, payload);
+                }
+                st.so_error = 0;
+                st.credit_request_sent = false;
+                if st.connect_deadline_ns.take().is_some() {
+                    cleared_connecting = true;
+                }
+            } else {
+                reject_late_response = true;
+            }
+        } else if op == VIRTIO_VSOCK_OP_CREDIT_REQUEST {
+            let mut clear_credit_req = false;
+            if let Some(conn) = st.conn.as_mut() {
+                if conn.state == VsockConnState::Connected {
+                    let _ = conn.on_rx_packet(hdr, payload);
+                    if conn.peer_free_credit() > 0 {
+                        clear_credit_req = true;
+                    }
+                    credit_reply = Some(VirtioVsockHdr {
+                        src_cid: conn.local_cid,
+                        dst_cid: conn.peer_cid,
+                        src_port: conn.local_port,
+                        dst_port: conn.peer_port,
+                        len: 0,
+                        sock_type: VIRTIO_VSOCK_TYPE_STREAM,
+                        op: VIRTIO_VSOCK_OP_CREDIT_UPDATE,
+                        flags: 0,
+                        buf_alloc: conn.rx_buf_alloc,
+                        fwd_cnt: conn.rx_fwd_cnt,
+                    });
+                }
+            }
+            if clear_credit_req {
+                st.credit_request_sent = false;
+            }
+        } else {
+            let mut clear_credit_req = false;
+            let mut zero_credit_update = false;
+            let declared_len = { hdr.len } as usize;
+            let rx_res = if op == VIRTIO_VSOCK_OP_RW && payload.len() != declared_len {
+                // Reject truncated RW descriptors without delivering any partial prefix.
+                Err(VsockRxError::Overflow)
+            } else if let Some(conn) = st.conn.as_mut() {
+                let r = conn.on_rx_packet(hdr, payload);
+                if r.is_ok() {
+                    if conn.peer_free_credit() > 0 {
+                        clear_credit_req = true;
+                    } else if op == VIRTIO_VSOCK_OP_CREDIT_UPDATE {
+                        zero_credit_update = true;
+                    }
+                }
+                r
+            } else {
+                Ok(())
+            };
+            if clear_credit_req {
+                st.credit_request_sent = false;
+            }
+            if zero_credit_update {
+                // Keep blocked writers asleep without re-sending CREDIT_REQUEST in a loop
+                // when the peer replies with unchanged zero credit.
+                should_notify = false;
+            }
+            if op == VIRTIO_VSOCK_OP_RW && rx_res.is_err() {
+                // Never leave a silent data gap in a stream after RX OOM, truncation, or
+                // credit overflow: tear down the flow, detach from transport, set ECONNRESET,
+                // and send RST.
+                st.remote_transport = false;
+                st.peer_shut_rd = true;
+                st.peer_shut_wr = true;
+                st.peer_closed = true;
+                if st.connect_deadline_ns.take().is_some() {
+                    cleared_connecting = true;
+                }
+                if st.so_error == 0 {
+                    st.so_error = LINUX_ECONNRESET;
+                }
+                if let Some(conn) = st.conn.as_mut() {
+                    conn.state = VsockConnState::Closed;
+                }
+                reset_on_rx_error = true;
+            } else if op == VIRTIO_VSOCK_OP_RST {
+                // Detach the reset tuple immediately so the host can reconnect on the
+                // same ports even while the old application fd remains open, while
+                // keeping the saved `so_error` readable on the old fd.
+                st.remote_transport = false;
+                st.peer_shut_rd = true;
+                st.peer_shut_wr = true;
+                st.peer_closed = true;
+                if st.connect_deadline_ns.take().is_some() {
+                    cleared_connecting = true;
+                }
+                if st.so_error == 0 {
+                    st.so_error = if was_connecting {
+                        LINUX_ECONNREFUSED
+                    } else {
+                        LINUX_ECONNRESET
+                    };
+                }
+                detach_host_conn = true;
+            }
+        }
+    }
+    if cleared_connecting {
+        dec_vsock_connecting_count();
+        unregister_pending_connect(ep.id);
+    }
+    if detach_host_conn {
+        VSOCK_HOST_CONNS
+            .lock()
+            .retain(|(_, _, _, w)| w.upgrade().is_some_and(|e| !Arc::ptr_eq(&e, &ep)));
+    }
+    if ack_clean_shutdown {
+        VSOCK_HOST_CONNS
+            .lock()
+            .retain(|(_, _, _, w)| w.upgrade().is_some_and(|e| !Arc::ptr_eq(&e, &ep)));
+        send_host_rst(dst_cid, src_cid as u64, dst_port, src_port);
+        ep.notify_waiters();
+        return;
+    }
+    if reset_on_rx_error {
+        VSOCK_HOST_CONNS
+            .lock()
+            .retain(|(_, _, _, w)| w.upgrade().is_some_and(|e| !Arc::ptr_eq(&e, &ep)));
+        send_host_rst(dst_cid, src_cid as u64, dst_port, src_port);
+        ep.notify_waiters();
+        return;
+    }
+    if reject_late_response {
+        send_host_rst(dst_cid, src_cid as u64, dst_port, src_port);
+        return;
+    }
+    if let Some(reply_hdr) = credit_reply {
+        if let Some(transport) = virtio_vsock::host_transport() {
+            let _ = transport.send_packet(&reply_hdr, &[]);
+        }
+    }
+    if should_notify {
+        ep.notify_waiters();
+    }
+}
+
+/// File descriptor object backing an `AF_VSOCK` socket.
+pub struct VsockSocketFile {
+    pub cap_id: AtomicU64,
+    pub endpoint: Arc<VsockEndpoint>,
+}
+
+impl VsockSocketFile {
+    fn new(cap_id: cap::CapId, endpoint: Arc<VsockEndpoint>, nonblock: bool) -> Self {
+        // lint-fetch-add: allow (bounded open handle refcount)
+        endpoint.open_handles.fetch_add(1, Ordering::AcqRel);
+        endpoint.nonblock.store(nonblock, Ordering::Release);
+        Self {
+            cap_id: AtomicU64::new(cap_id.raw()),
+            endpoint,
+        }
+    }
+
+    pub(super) fn cap_id_val(&self) -> cap::CapId {
+        cap::CapId(self.cap_id.load(Ordering::Acquire))
+    }
+
+    pub(super) fn is_nonblock(&self) -> bool {
+        self.endpoint.nonblock.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for VsockSocketFile {
+    fn drop(&mut self) {
+        let prev = self.endpoint.open_handles.fetch_sub(1, Ordering::AcqRel);
+        if prev != 1 {
+            return;
+        }
+        // Final open FD handle closed: unregister any listener, signal peer EOF/RST,
+        // and close our own wait queue so no blocked readers/accepters stall.
+        let (listening_port, peer_strong, queued_accepts, remote_rst, was_pending_connect) = {
+            let mut st = self.endpoint.state.lock();
+            let port = if st.listening {
+                st.listening = false;
+                Some(st.local_port)
+            } else {
+                None
+            };
+            let peer = st.peer.take().and_then(|w| w.upgrade());
+            let rst_hdr = if st.remote_transport {
+                st.remote_transport = false;
+                Some(VirtioVsockHdr {
+                    src_cid: st.local_cid as u64,
+                    dst_cid: st.peer_cid as u64,
+                    src_port: st.local_port,
+                    dst_port: st.peer_port,
+                    len: 0,
+                    sock_type: VIRTIO_VSOCK_TYPE_STREAM,
+                    op: VIRTIO_VSOCK_OP_RST,
+                    flags: 0,
+                    buf_alloc: 0,
+                    fwd_cnt: 0,
+                })
+            } else {
+                None
+            };
+            let was_pending = st.connect_deadline_ns.take().is_some();
+            if was_pending {
+                dec_vsock_connecting_count();
+            }
+            if let Some(conn) = st.conn.as_mut() {
+                conn.state = VsockConnState::Closed;
+            }
+            let queued = core::mem::take(&mut st.accept_queue);
+            (port, peer, queued, rst_hdr, was_pending)
+        };
+        if was_pending_connect {
+            unregister_pending_connect(self.endpoint.id);
+        }
+        if let Some(p) = listening_port {
+            VSOCK_LISTENERS
+                .lock()
+                .retain(|(_, _, lp, s)| !(*lp == p && Arc::ptr_eq(s, &self.endpoint)));
+        }
+        VSOCK_BOUND_PORTS.lock().retain(|(_, _, _, w)| {
+            w.upgrade()
+                .is_some_and(|e| !Arc::ptr_eq(&e, &self.endpoint))
+        });
+        if let Some(rst) = remote_rst {
+            VSOCK_HOST_CONNS.lock().retain(|(_, _, _, w)| {
+                w.upgrade()
+                    .is_some_and(|e| !Arc::ptr_eq(&e, &self.endpoint))
+            });
+            if let Some(transport) = virtio_vsock::host_transport() {
+                let _ = transport.send_packet(&rst, &[]);
+            }
+        }
+        for pending in queued_accepts {
+            let (client_peer, pending_rst) = {
+                let mut pst = pending.state.lock();
+                let rst = if pst.remote_transport {
+                    pst.remote_transport = false;
+                    Some((
+                        pst.local_cid as u64,
+                        pst.peer_cid as u64,
+                        pst.local_port,
+                        pst.peer_port,
+                    ))
+                } else {
+                    None
+                };
+                (pst.peer.take().and_then(|w| w.upgrade()), rst)
+            };
+            if let Some((sc, dc, sp, dp)) = pending_rst {
+                VSOCK_HOST_CONNS
+                    .lock()
+                    .retain(|(_, _, _, w)| w.upgrade().is_some_and(|e| !Arc::ptr_eq(&e, &pending)));
+                send_host_rst(sc, dc, sp, dp);
+            }
+            if let Some(client) = client_peer {
+                notify_peer_closed(&client);
+            }
+        }
+        if let Some(peer) = peer_strong {
+            notify_peer_closed(&peer);
+        }
+        self.endpoint.wait_q.close();
+        crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::Vsock(self.endpoint.id));
+    }
+}
+
+fn notify_peer_shut_wr(peer: &Arc<VsockEndpoint>) {
+    {
+        let mut pst = peer.state.lock();
+        pst.peer_shut_wr = true;
+    }
+    peer.notify_waiters();
+}
+
+fn notify_peer_shut_rd(peer: &Arc<VsockEndpoint>) {
+    {
+        let mut pst = peer.state.lock();
+        pst.peer_shut_rd = true;
+    }
+    peer.notify_waiters();
+}
+
+fn notify_peer_closed(peer: &Arc<VsockEndpoint>) {
+    {
+        let mut pst = peer.state.lock();
+        pst.peer_shut_rd = true;
+        pst.peer_shut_wr = true;
+        pst.peer_closed = true;
+        if let Some(pconn) = pst.conn.as_mut() {
+            let rst = VirtioVsockHdr {
+                op: VIRTIO_VSOCK_OP_RST,
+                ..VirtioVsockHdr::default()
+            };
+            let _ = pconn.on_rx_packet(&rst, &[]);
+        }
+    }
+    peer.notify_waiters();
+}
+
+impl crate::process::FileOps for VsockSocketFile {
+    fn clone_box(&self) -> Result<FileDescriptor, ()> {
+        let prepared = FileDescriptor::try_prepare(mm::HeapClass::SocketObject)?;
+        // lint-fetch-add: allow (bounded open handle refcount)
+        self.endpoint.open_handles.fetch_add(1, Ordering::AcqRel);
+        Ok(prepared.finalize(Self {
+            cap_id: AtomicU64::new(self.cap_id.load(Ordering::Acquire)),
+            endpoint: Arc::clone(&self.endpoint),
+        }))
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+        self
+    }
+
+    fn type_name(&self) -> &'static str {
+        "vsock"
+    }
+
+    fn cap_id(&self) -> Option<cap::CapId> {
+        let raw = self.cap_id.load(Ordering::Acquire);
+        (raw != 0).then_some(cap::CapId(raw))
+    }
+
+    fn set_cap_id(&self, id: cap::CapId) {
+        self.cap_id.store(id.raw(), Ordering::Release);
+    }
+
+    // Keep fast-path hooks returning `None` so `read(2)` and `write(2)` always run
+    // outside `FilesTable` lock through `RwFdLookup::Vsock` with full capability + LSM checks.
+    fn try_read_fast_uninit(
+        &self,
+        _dst: &mut [core::mem::MaybeUninit<u8>],
+    ) -> Option<Result<(usize, u64), SyscallError>> {
+        None
+    }
+
+    fn try_write_fast(&self, _data: &[u8]) -> Option<Result<usize, SyscallError>> {
+        None
+    }
+
+    fn status_flags(&self) -> Result<u32, SyscallError> {
+        Ok(if self.is_nonblock() { 0o4000 } else { 0 })
+    }
+
+    fn set_status_flags(&self, flags: u32) -> Result<(), SyscallError> {
+        self.endpoint
+            .nonblock
+            .store((flags & 0o4000) != 0, Ordering::Release);
+        Ok(())
+    }
+
+    fn poll_arm(&self) -> crate::poll::PollArm {
+        unsafe fn probe_vsock(ptr: *const ()) -> crate::poll::PollStatus {
+            let ep = &*(ptr as *const VsockEndpoint);
+            let _ = expire_endpoint_if_overdue(ep, false, false);
+            ep.state.lock().poll_status()
+        }
+        unsafe fn clone_vsock(ptr: *const ()) -> *const () {
+            Arc::increment_strong_count(ptr as *const VsockEndpoint);
+            ptr
+        }
+        unsafe fn drop_vsock(ptr: *const ()) {
+            drop(Arc::from_raw(ptr as *const VsockEndpoint));
+        }
+        let ptr = Arc::into_raw(Arc::clone(&self.endpoint)) as *const ();
+        let probe = unsafe {
+            crate::poll::OwnedPollProbe::from_raw_owned(
+                ptr,
+                probe_vsock,
+                probe_vsock,
+                clone_vsock,
+                drop_vsock,
+            )
+        };
+        crate::poll::PollArm::Dyn {
+            probe,
+            write_end: false,
+            wait_key: Some(crate::wait_key::WaitKey::Vsock(self.endpoint.id)),
+        }
+    }
+
+    fn try_poll_ready_fast(&self, events: u16) -> Option<u16> {
+        let status = {
+            let st = self.endpoint.state.lock();
+            // Never perform synchronous PCI RST or waiter notification while the
+            // caller holds `FilesTable.lock()`; fall back to `poll_arm` on expiry.
+            if st
+                .conn
+                .as_ref()
+                .is_some_and(|c| c.state == VsockConnState::Connecting)
+                && st
+                    .connect_deadline_ns
+                    .is_some_and(|d| crate::time::monotonic_ns() >= d)
+            {
+                return None;
+            }
+            st.poll_status()
+        };
+        let mut ready = 0u16;
+        if status.readable {
+            ready |= (crate::poll::POLLIN | crate::poll::POLLRDNORM) as u16;
+        }
+        if status.rdhup {
+            ready |= crate::poll::POLLRDHUP as u16;
+        }
+        if status.writable {
+            ready |= (crate::poll::POLLOUT | crate::poll::POLLWRNORM) as u16;
+        }
+        ready &= events;
+        // POSIX/Linux poll(2): POLLERR and POLLHUP are always reported unconditionally.
+        if status.err {
+            ready |= crate::poll::POLLERR as u16;
+        }
+        if status.hup {
+            ready |= crate::poll::POLLHUP as u16;
+        }
+        Some(ready)
+    }
+}
+
+fn vsock_default_rights() -> cap::CapRights {
+    cap::CapRights::READ
+        | cap::CapRights::WRITE
+        | cap::CapRights::BIND
+        | cap::CapRights::CONNECT
+        | cap::CapRights::LISTEN
+        | cap::CapRights::ACCEPT
+}
+
+/// Publish an `Arc<VsockEndpoint>` as an FD + mediated capability using the same
+/// reserve-FD -> allocate-cap -> install -> audit protocol as `AF_NETLINK`/`AF_UNIX`.
+fn publish_vsock_fd(
+    endpoint: Arc<VsockEndpoint>,
+    rights: cap::CapRights,
+    nonblock: bool,
+    cloexec: bool,
+    run_socket_lsm: bool,
+) -> SyscallResult {
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let (tgid, net_ns_id, cap_authority, credentials) = {
+        let proc = process.lock();
+        (
+            proc.tgid,
+            proc.net_ns.id().raw(),
+            proc.capability_table_authority(),
+            proc.shared_credentials(),
+        )
+    };
+
+    let auth = credentials.begin_authorization();
+    if run_socket_lsm {
+        let creds = auth.read();
+        let task_ctx =
+            lsm::ProcessCtx::new(pid, tgid, creds.uid, creds.gid, creds.euid, creds.egid);
+        let net_ctx = lsm::NetCtx {
+            socket_id: 0,
+            proto: AF_VSOCK,
+            local: 0,
+            local_port: 0,
+            remote: 0,
+            remote_port: 0,
+            cap: None,
+        };
+        lsm::hook_net_socket(&task_ctx, &net_ctx).map_err(lsm_error_to_syscall)?;
+    }
+
+    let descriptor = FileDescriptor::try_prepare(mm::HeapClass::SocketObject)
+        .map_err(|_| SyscallError::ENOMEM)?;
+    let cap_entry = cap::CapEntry::with_flags(
+        cap::CapObject::Socket(cap::Socket::new(endpoint.id, net_ns_id)),
+        rights,
+        cap::CapFlags::empty(),
+    );
+
+    let mut proc = process.lock();
+    let Some(fd) = proc.reserve_fd_with_cloexec(cloexec) else {
+        return Err(SyscallError::EMFILE);
+    };
+    let res = match prepare_cap_allocation_authorized(&mut proc, &cap_authority, auth) {
+        Ok(capability) => {
+            let cap_id = capability.cap_id();
+            let grant = capability.install(cap_entry);
+            let desc = descriptor.finalize(VsockSocketFile::new(cap_id, endpoint, nonblock));
+            if proc.install_reserved_fd(fd, desc).is_err() {
+                panic!("prepared AF_VSOCK FD publication invariant failed");
+            }
+            let audited = grant.audit();
+            debug_assert_eq!(cap_id, audited);
+            Ok(fd as usize)
+        }
+        Err(e) => {
+            let _ = proc.cancel_fd_reservation(fd);
+            Err(e)
+        }
+    };
+    res
+}
+
+/// Resolve a `VsockSocketFile` under a held `Process` lock, validating its published
+/// `cap_id`, `CapObject::Socket` identity, and network namespace isolation.
+pub(super) fn resolve_vsock_from_locked_proc(
+    proc: &crate::process::Process,
+    vf: &VsockSocketFile,
+) -> Result<ResolvedVsockFd, SyscallError> {
+    let cap_id = vf.cap_id_val();
+    let entry = proc
+        .capability_lookup(cap_id)
+        .map_err(cap_error_to_syscall)?;
+    let caller_ns_id = proc.net_ns.id();
+    match &entry.object {
+        cap::CapObject::Socket(ref h)
+            if h.socket_id == vf.endpoint.id && h.net_ns_id == vf.endpoint.net_ns_id.raw() => {}
+        _ => return Err(SyscallError::EBADF),
+    }
+    if vf.endpoint.net_ns_id != caller_ns_id {
+        return Err(SyscallError::EACCES);
+    }
+    let ctx = lsm_process_ctx_from(proc)?;
+    Ok(ResolvedVsockFd {
+        cap_id,
+        rights: entry.rights,
+        endpoint: Arc::clone(&vf.endpoint),
+        nonblock: vf.is_nonblock(),
+        ctx,
+    })
+}
+
+pub(super) fn try_vsock_from_fd(fd: i32) -> Result<Option<ResolvedVsockFd>, SyscallError> {
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let proc = process.lock();
+    let fd_obj = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+    let Some(vf) = fd_obj.as_any().downcast_ref::<VsockSocketFile>() else {
+        return Ok(None);
+    };
+    Ok(Some(resolve_vsock_from_locked_proc(&proc, vf)?))
+}
+
+pub(super) fn sys_vsock_socket(type_: i32, protocol: i32) -> SyscallResult {
+    let raw_type = (type_ as u32) & !(SOCK_CLOEXEC | SOCK_NONBLOCK);
+    if raw_type != 1 {
+        // SOCK_STREAM only
+        return Err(SyscallError::EPROTONOSUPPORT);
+    }
+    if protocol != 0 {
+        return Err(SyscallError::EPROTONOSUPPORT);
+    }
+    let nonblock = ((type_ as u32) & SOCK_NONBLOCK) != 0;
+    let cloexec = ((type_ as u32) & SOCK_CLOEXEC) != 0;
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let net_ns_id = {
+        let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+        let proc = process.lock();
+        proc.net_ns.id()
+    };
+    let endpoint = VsockEndpoint::try_new(net_ns_id, VsockSocketState::new())?;
+    publish_vsock_fd(endpoint, vsock_default_rights(), nonblock, cloexec, true)
+}
+
+pub(super) fn sys_vsock_bind(
+    resolved: &ResolvedVsockFd,
+    addr: *const u8,
+    addrlen: u32,
+) -> SyscallResult {
+    if !resolved.rights.allows(cap::CapRights::BIND) {
+        return Err(SyscallError::EACCES);
+    }
+    if addr.is_null() || (addrlen as usize) < SOCKADDR_VM_LEN {
+        return Err(SyscallError::EINVAL);
+    }
+    let mut raw = [0u8; SOCKADDR_VM_LEN];
+    crate::usercopy::copy_from_user_safe(&mut raw, addr).map_err(|_| SyscallError::EFAULT)?;
+    let svm = SockAddrVm::decode(&raw)?;
+    let _ = expire_endpoint_if_overdue(&resolved.endpoint, false, false);
+    let local_cid = virtio_vsock::local_cid() as u32;
+    if svm.cid != VMADDR_CID_ANY && svm.cid != VMADDR_CID_LOCAL as u32 && svm.cid != local_cid {
+        return Err(SyscallError::EADDRNOTAVAIL);
+    }
+    let port = if svm.port == VMADDR_PORT_ANY {
+        virtio_vsock::alloc_ephemeral_port()
+    } else {
+        svm.port
+    };
+    const VSOCK_PRIVILEGED_PORT_LIMIT: u32 = 1024;
+    if port < VSOCK_PRIVILEGED_PORT_LIMIT
+        && !(crate::current_is_host_root()
+            || crate::current_has_cap_rights(cap::CapRights::NET_BIND_SERVICE))
+    {
+        return Err(SyscallError::EACCES);
+    }
+    let bind_cid = if svm.cid == VMADDR_CID_ANY {
+        local_cid
+    } else {
+        svm.cid
+    };
+
+    let mut lsm_ctx = resolved.endpoint.lsm_ctx(Some(resolved.cap_id));
+    lsm_ctx.local = bind_cid as u64;
+    lsm_ctx.local_port = port as u16;
+    lsm::hook_net_bind(&resolved.ctx, &lsm_ctx).map_err(lsm_error_to_syscall)?;
+
+    let ns_id = resolved.endpoint.net_ns_id;
+    let is_ephemeral = svm.port == VMADDR_PORT_ANY;
+    let mut bound_ports = VSOCK_BOUND_PORTS.lock();
+    // Revalidate the bind CID and derive wildcard's effective CID under
+    // `VSOCK_BOUND_PORTS` (the same lock held by `notify_host_transport_reset`)
+    // so a concurrent guest CID migration can never commit an obsolete bind key.
+    let live_local_cid = virtio_vsock::local_cid() as u32;
+    if svm.cid != VMADDR_CID_ANY && svm.cid != VMADDR_CID_LOCAL as u32 && svm.cid != live_local_cid
+    {
+        return Err(SyscallError::EADDRNOTAVAIL);
+    }
+    let bind_cid = if svm.cid == VMADDR_CID_ANY {
+        live_local_cid
+    } else {
+        svm.cid
+    };
+    bound_ports.retain(|(_, _, _, w)| w.strong_count() > 0);
+    let chosen_port = if is_ephemeral {
+        let mut picked = None;
+        for _ in 0..16_384 {
+            let cand = virtio_vsock::alloc_ephemeral_port();
+            let in_use = bound_ports.iter().any(|(ns, c, p, w)| {
+                *ns == ns_id
+                    && *p == cand
+                    && (*c == bind_cid || *c == VMADDR_CID_ANY || bind_cid == VMADDR_CID_ANY)
+                    && w.upgrade()
+                        .is_some_and(|e| !Arc::ptr_eq(&e, &resolved.endpoint))
+            });
+            if !in_use {
+                picked = Some(cand);
+                break;
+            }
+        }
+        picked.ok_or(SyscallError::EADDRINUSE)?
+    } else {
+        if bound_ports.iter().any(|(ns, c, p, w)| {
+            *ns == ns_id
+                && *p == port
+                && (*c == bind_cid || *c == VMADDR_CID_ANY || bind_cid == VMADDR_CID_ANY)
+                && w.upgrade()
+                    .is_some_and(|e| !Arc::ptr_eq(&e, &resolved.endpoint))
+        }) {
+            return Err(SyscallError::EADDRINUSE);
+        }
+        port
+    };
+    let mut st = resolved.endpoint.state.lock();
+    if st.bound {
+        return Err(SyscallError::EINVAL);
+    }
+    bound_ports
+        .try_reserve(1)
+        .map_err(|_| SyscallError::ENOMEM)?;
+    bound_ports.push((
+        ns_id,
+        bind_cid,
+        chosen_port,
+        Arc::downgrade(&resolved.endpoint),
+    ));
+    st.local_cid = bind_cid;
+    st.bind_scope_cid = svm.cid;
+    st.local_port = chosen_port;
+    st.bound = true;
+    Ok(0)
+}
+
+pub(super) fn sys_vsock_listen(resolved: &ResolvedVsockFd, backlog: i32) -> SyscallResult {
+    if !resolved.rights.allows(cap::CapRights::LISTEN) {
+        return Err(SyscallError::EACCES);
+    }
+    let eff_backlog = backlog.clamp(1, 64) as usize;
+    let lsm_ctx = resolved.endpoint.lsm_ctx(Some(resolved.cap_id));
+    lsm::hook_net_listen(&resolved.ctx, &lsm_ctx, eff_backlog as u32)
+        .map_err(lsm_error_to_syscall)?;
+
+    let ns_id = resolved.endpoint.net_ns_id;
+    let mut listeners = VSOCK_LISTENERS.lock();
+    let mut st = resolved.endpoint.state.lock();
+    if !st.bound {
+        return Err(SyscallError::EINVAL);
+    }
+    if st.conn.is_some() {
+        return Err(SyscallError::EINVAL);
+    }
+    let port = st.local_port;
+    let scope_cid = st.bind_scope_cid;
+    let externally_visible = scope_cid != VMADDR_CID_LOCAL as u32;
+    let conflict = listeners.iter().any(|(ns, sc, p, s)| {
+        if *p != port || Arc::ptr_eq(s, &resolved.endpoint) {
+            return false;
+        }
+        // Within the same namespace, overlapping CID scopes on the same port collide.
+        if *ns == ns_id
+            && (*sc == scope_cid || *sc == VMADDR_CID_ANY || scope_cid == VMADDR_CID_ANY)
+        {
+            return true;
+        }
+        // Across namespaces, enforce a single host-visible listener per (guest CID, port).
+        externally_visible && *sc != VMADDR_CID_LOCAL as u32
+    });
+    if conflict {
+        return Err(SyscallError::EADDRINUSE);
+    }
+    if !listeners
+        .iter()
+        .any(|(_, _, _, s)| Arc::ptr_eq(s, &resolved.endpoint))
+    {
+        listeners.try_reserve(1).map_err(|_| SyscallError::ENOMEM)?;
+        listeners.push((ns_id, scope_cid, port, Arc::clone(&resolved.endpoint)));
+    }
+    st.listening = true;
+    st.backlog = eff_backlog;
+    Ok(0)
+}
+
+pub(super) fn sys_vsock_connect(
+    resolved: &ResolvedVsockFd,
+    addr: *const u8,
+    addrlen: u32,
+) -> SyscallResult {
+    if !resolved.rights.allows(cap::CapRights::CONNECT) {
+        return Err(SyscallError::EACCES);
+    }
+    if addr.is_null() || (addrlen as usize) < SOCKADDR_VM_LEN {
+        return Err(SyscallError::EINVAL);
+    }
+    let mut raw = [0u8; SOCKADDR_VM_LEN];
+    crate::usercopy::copy_from_user_safe(&mut raw, addr).map_err(|_| SyscallError::EFAULT)?;
+    let svm = SockAddrVm::decode(&raw)?;
+
+    let mut lsm_ctx = resolved.endpoint.lsm_ctx(Some(resolved.cap_id));
+    lsm_ctx.remote = svm.cid as u64;
+    lsm_ctx.remote_port = svm.port as u16;
+    lsm::hook_net_connect(&resolved.ctx, &lsm_ctx).map_err(lsm_error_to_syscall)?;
+
+    let _ = expire_endpoint_if_overdue(&resolved.endpoint, false, false);
+    let local_cid = virtio_vsock::local_cid() as u32;
+    let ns_id = resolved.endpoint.net_ns_id;
+    let is_local = svm.cid == VMADDR_CID_LOCAL as u32 || svm.cid == local_cid;
+    if !is_local {
+        // Non-local / host CID connection requires a live VirtIO-vsock PCI transport.
+        let Some(transport) = virtio_vsock::host_transport() else {
+            return Err(SyscallError::ENETUNREACH);
+        };
+        // Atomically reserve an unused ephemeral port (when unbound) in `VSOCK_BOUND_PORTS`
+        // and verify global `(local_port, peer_cid, peer_port)` uniqueness in `VSOCK_HOST_CONNS`
+        // across all namespaces before registering the remote connection.
+        let (req_hdr, auto_bound_port, deadline_ns) = {
+            let mut bound_ports = VSOCK_BOUND_PORTS.lock();
+            bound_ports.retain(|(_, _, _, w)| w.strong_count() > 0);
+            let mut conns = VSOCK_HOST_CONNS.lock();
+            conns.retain(|(_, _, _, w)| w.strong_count() > 0);
+            let mut pending_connects = VSOCK_PENDING_CONNECTS.lock();
+            pending_connects.retain(|(_, w)| w.strong_count() > 0);
+            // Sample `local_cid` and `VSOCK_TRANSPORT_GEN` together under the
+            // same registration locks held by `notify_host_transport_reset` so
+            // an outgoing REQUEST can never pair an old CID with a new generation.
+            let local_cid = virtio_vsock::local_cid() as u32;
+            let cur_gen = VSOCK_TRANSPORT_GEN.load(Ordering::Acquire);
+            if svm.cid == local_cid {
+                return Err(SyscallError::EAGAIN);
+            }
+            let mut st = resolved.endpoint.state.lock();
+            if st.listening {
+                return Err(SyscallError::EINVAL);
+            }
+            if let Some(ref existing) = st.conn {
+                return match existing.state {
+                    VsockConnState::Connecting => Err(SyscallError::EALREADY),
+                    _ => Err(SyscallError::EISCONN),
+                };
+            }
+            if st.peer.is_some() || st.remote_transport {
+                return Err(SyscallError::EISCONN);
+            }
+            // Reserve all registry slots fallibly before mutating endpoint state.
+            conns.try_reserve(1).map_err(|_| SyscallError::ENOMEM)?;
+            pending_connects
+                .try_reserve(1)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            if !st.bound {
+                bound_ports
+                    .try_reserve(1)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+            }
+            let (client_port, auto_bound) = if st.bound {
+                let p = st.local_port;
+                let dup = conns.iter().any(|(lp, pc, pp, w)| {
+                    *lp == p
+                        && *pc == svm.cid
+                        && *pp == svm.port
+                        && w.upgrade()
+                            .is_some_and(|e| !Arc::ptr_eq(&e, &resolved.endpoint))
+                });
+                if dup {
+                    return Err(SyscallError::EADDRINUSE);
+                }
+                (p, false)
+            } else {
+                let mut picked = None;
+                for _ in 0..16_384 {
+                    let cand = virtio_vsock::alloc_ephemeral_port();
+                    let bound_conflict = bound_ports.iter().any(|(ns, c, p, _)| {
+                        *ns == ns_id && *p == cand && (*c == local_cid || *c == VMADDR_CID_ANY)
+                    });
+                    let host_conflict = conns
+                        .iter()
+                        .any(|(lp, pc, pp, _)| *lp == cand && *pc == svm.cid && *pp == svm.port);
+                    if !bound_conflict && !host_conflict {
+                        picked = Some(cand);
+                        break;
+                    }
+                }
+                let p = picked.ok_or(SyscallError::EADDRNOTAVAIL)?;
+                bound_ports.push((ns_id, local_cid, p, Arc::downgrade(&resolved.endpoint)));
+                st.local_cid = local_cid;
+                st.local_port = p;
+                st.bound = true;
+                (p, true)
+            };
+            let client_conn =
+                VsockConnection::new(local_cid as u64, client_port, svm.cid as u64, svm.port);
+            let req_hdr = client_conn.build_connect_request();
+            let deadline_ns = crate::time::monotonic_ns().saturating_add(VSOCK_CONNECT_TIMEOUT_NS);
+            st.peer_cid = svm.cid;
+            st.peer_port = svm.port;
+            st.conn = Some(client_conn);
+            st.remote_transport = true;
+            st.peer_shut_wr = false;
+            st.peer_shut_rd = false;
+            st.peer_closed = false;
+            st.so_error = 0;
+            st.connect_deadline_ns = Some(deadline_ns);
+            // lint-fetch-add: allow (bounded by active connecting VSOCK sockets)
+            VSOCK_CONNECTING_COUNT.fetch_add(1, Ordering::AcqRel);
+            resolved
+                .endpoint
+                .transport_gen
+                .store(cur_gen, Ordering::Release);
+            let ep_id = resolved.endpoint.id;
+            let ins_pos = pending_connects.partition_point(|(id, _)| *id < ep_id);
+            pending_connects.insert(ins_pos, (ep_id, Arc::downgrade(&resolved.endpoint)));
+            conns.push((
+                client_port,
+                svm.cid,
+                svm.port,
+                Arc::downgrade(&resolved.endpoint),
+            ));
+            (req_hdr, auto_bound, deadline_ns)
+        };
+        let epoch_before_send = resolved.endpoint.wait_q.wake_epoch();
+        if transport.send_packet(&req_hdr, &[]).is_err() {
+            if auto_bound_port {
+                VSOCK_BOUND_PORTS.lock().retain(|(_, _, _, w)| {
+                    w.upgrade()
+                        .is_some_and(|e| !Arc::ptr_eq(&e, &resolved.endpoint))
+                });
+            }
+            VSOCK_HOST_CONNS.lock().retain(|(_, _, _, w)| {
+                w.upgrade()
+                    .is_some_and(|e| !Arc::ptr_eq(&e, &resolved.endpoint))
+            });
+            let was_pending = {
+                let mut st = resolved.endpoint.state.lock();
+                let pending = st.connect_deadline_ns.take().is_some();
+                if pending {
+                    dec_vsock_connecting_count();
+                }
+                st.conn = None;
+                st.remote_transport = false;
+                if auto_bound_port {
+                    st.bound = false;
+                    st.local_port = 0;
+                }
+                pending
+            };
+            if was_pending {
+                unregister_pending_connect(resolved.endpoint.id);
+            }
+            return Err(SyscallError::ENETUNREACH);
+        }
+        if resolved.nonblock {
+            return Err(SyscallError::EINPROGRESS);
+        }
+        // Wait for host RESPONSE or RST via `deliver_host_vsock_packet`.
+        let mut epoch = epoch_before_send;
+        loop {
+            transport.poll_rx();
+            {
+                let mut st = resolved.endpoint.state.lock();
+                if let Some(conn) = st.conn.as_ref() {
+                    if conn.state == VsockConnState::Connected {
+                        st.so_error = 0;
+                        return Ok(0);
+                    }
+                    if conn.state == VsockConnState::Closed || st.peer_closed {
+                        let err = if st.so_error == LINUX_ETIMEDOUT {
+                            SyscallError::ETIMEDOUT
+                        } else {
+                            SyscallError::ECONNREFUSED
+                        };
+                        st.so_error = 0;
+                        return Err(err);
+                    }
+                } else {
+                    st.so_error = 0;
+                    return Err(SyscallError::ECONNREFUSED);
+                }
+            }
+            let now = crate::time::monotonic_ns();
+            if now >= deadline_ns {
+                return match expire_endpoint_if_overdue(&resolved.endpoint, true, true) {
+                    ExpireOutcome::AlreadyConnected => Ok(0),
+                    ExpireOutcome::AlreadyClosed(err) => Err(if err == LINUX_ETIMEDOUT {
+                        SyscallError::ETIMEDOUT
+                    } else {
+                        SyscallError::ECONNREFUSED
+                    }),
+                    ExpireOutcome::Expired | ExpireOutcome::StillPending => {
+                        Err(SyscallError::ETIMEDOUT)
+                    }
+                };
+            }
+            if let Some(pid) = current_pid() {
+                if super::should_interrupt_blocking_wait(pid) {
+                    return Err(SyscallError::EINTR);
+                }
+            }
+            match resolved
+                .endpoint
+                .wait_q
+                .wait_since(epoch, Some(deadline_ns - now))
+            {
+                net::WaitOutcome::Woken => {
+                    epoch = resolved.endpoint.wait_q.wake_epoch();
+                }
+                net::WaitOutcome::TimedOut => {
+                    return match expire_endpoint_if_overdue(&resolved.endpoint, true, true) {
+                        ExpireOutcome::AlreadyConnected => Ok(0),
+                        ExpireOutcome::AlreadyClosed(err) => Err(if err == LINUX_ETIMEDOUT {
+                            SyscallError::ETIMEDOUT
+                        } else {
+                            SyscallError::ECONNREFUSED
+                        }),
+                        ExpireOutcome::Expired | ExpireOutcome::StillPending => {
+                            Err(SyscallError::ETIMEDOUT)
+                        }
+                    };
+                }
+                net::WaitOutcome::Interrupted => return Err(SyscallError::EINTR),
+                net::WaitOutcome::Closed => return Err(SyscallError::ECONNREFUSED),
+                net::WaitOutcome::NoProcess => return Err(SyscallError::EINPROGRESS),
+            }
+        }
+    }
+
+    let listener = {
+        let listeners = VSOCK_LISTENERS.lock();
+        listeners
+            .iter()
+            .find(|(ns, sc, p, _)| {
+                *ns == ns_id && *p == svm.port && (*sc == VMADDR_CID_ANY || *sc == svm.cid)
+            })
+            .map(|(_, _, _, s)| Arc::clone(s))
+    }
+    .ok_or(SyscallError::ECONNREFUSED)?;
+
+    // Atomically validate the client is unconnected and reserve a `Connecting`
+    // state + ephemeral port so concurrent `connect()` calls on the same FD
+    // receive `EALREADY`/`EISCONN` instead of clobbering a live peer.
+    let (client_port, auto_bound_port) = {
+        let mut bound_ports = VSOCK_BOUND_PORTS.lock();
+        bound_ports.retain(|(_, _, _, w)| w.strong_count() > 0);
+        let mut st = resolved.endpoint.state.lock();
+        if st.listening {
+            return Err(SyscallError::EINVAL);
+        }
+        if let Some(ref existing) = st.conn {
+            return match existing.state {
+                VsockConnState::Connecting => Err(SyscallError::EALREADY),
+                _ => Err(SyscallError::EISCONN),
+            };
+        }
+        if st.peer.is_some() || st.remote_transport {
+            return Err(SyscallError::EISCONN);
+        }
+        let auto_bound = if !st.bound {
+            bound_ports
+                .try_reserve(1)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            let mut picked = None;
+            for _ in 0..16_384 {
+                let cand = virtio_vsock::alloc_ephemeral_port();
+                let conflict = bound_ports.iter().any(|(ns, c, p, _)| {
+                    *ns == ns_id && *p == cand && (*c == local_cid || *c == VMADDR_CID_ANY)
+                });
+                if !conflict {
+                    picked = Some(cand);
+                    break;
+                }
+            }
+            let p = picked.ok_or(SyscallError::EADDRNOTAVAIL)?;
+            bound_ports.push((ns_id, local_cid, p, Arc::downgrade(&resolved.endpoint)));
+            st.local_cid = local_cid;
+            st.bind_scope_cid = local_cid;
+            st.local_port = p;
+            st.bound = true;
+            true
+        } else {
+            false
+        };
+        let mut connecting =
+            VsockConnection::new(local_cid as u64, st.local_port, svm.cid as u64, svm.port);
+        connecting.state = VsockConnState::Connecting;
+        st.conn = Some(connecting);
+        (st.local_port, auto_bound)
+    };
+
+    let rollback_local_connect = |ep: &Arc<VsockEndpoint>, unbind: bool| {
+        if unbind {
+            VSOCK_BOUND_PORTS
+                .lock()
+                .retain(|(_, _, _, w)| w.upgrade().is_some_and(|e| !Arc::ptr_eq(&e, ep)));
+        }
+        let mut st = ep.state.lock();
+        st.peer_cid = VMADDR_CID_ANY;
+        st.peer_port = VMADDR_PORT_ANY;
+        st.conn = None;
+        st.peer = None;
+        if unbind {
+            st.bound = false;
+            st.local_port = 0;
+        }
+    };
+
+    // Establish credit-tracked bidirectional VsockConnection handshake using VirtioVsockHdr.
+    let mut client_conn =
+        VsockConnection::new(local_cid as u64, client_port, svm.cid as u64, svm.port);
+    let _req_hdr = client_conn.build_connect_request();
+
+    let mut server_conn =
+        VsockConnection::new(svm.cid as u64, svm.port, local_cid as u64, client_port);
+    let server_resp = VirtioVsockHdr {
+        src_cid: svm.cid as u64,
+        dst_cid: local_cid as u64,
+        src_port: svm.port,
+        dst_port: client_port,
+        len: 0,
+        sock_type: VIRTIO_VSOCK_TYPE_STREAM,
+        op: VIRTIO_VSOCK_OP_RESPONSE,
+        flags: 0,
+        buf_alloc: VsockConnection::DEFAULT_BUF_ALLOC,
+        fwd_cnt: 0,
+    };
+    let client_ack = VirtioVsockHdr {
+        src_cid: local_cid as u64,
+        dst_cid: svm.cid as u64,
+        src_port: client_port,
+        dst_port: svm.port,
+        len: 0,
+        sock_type: VIRTIO_VSOCK_TYPE_STREAM,
+        op: VIRTIO_VSOCK_OP_RESPONSE,
+        flags: 0,
+        buf_alloc: VsockConnection::DEFAULT_BUF_ALLOC,
+        fwd_cnt: 0,
+    };
+    if client_conn.on_rx_packet(&server_resp, &[]).is_err()
+        || server_conn.on_rx_packet(&client_ack, &[]).is_err()
+    {
+        rollback_local_connect(&resolved.endpoint, auto_bound_port);
+        return Err(SyscallError::ECONNREFUSED);
+    }
+
+    // Acyclic peer wiring: both endpoints store `Weak<VsockEndpoint>` to their peer.
+    let server_ep = match VsockEndpoint::try_new(
+        ns_id,
+        VsockSocketState {
+            local_cid: svm.cid,
+            bind_scope_cid: svm.cid,
+            local_port: svm.port,
+            peer_cid: local_cid,
+            peer_port: client_port,
+            bound: true,
+            listening: false,
+            backlog: 0,
+            reserved_backlog: 0,
+            conn: Some(server_conn),
+            remote_transport: false,
+            peer: Some(Arc::downgrade(&resolved.endpoint)),
+            accept_queue: VecDeque::new(),
+            peer_shut_wr: false,
+            peer_shut_rd: false,
+            peer_closed: false,
+            shut_rd: false,
+            shut_wr: false,
+            so_error: 0,
+            connect_deadline_ns: None,
+            credit_request_sent: false,
+        },
+    ) {
+        Ok(ep) => ep,
+        Err(e) => {
+            rollback_local_connect(&resolved.endpoint, auto_bound_port);
+            return Err(e);
+        }
+    };
+    let server_weak = Arc::downgrade(&server_ep);
+
+    // Install connected client state BEFORE publishing `server_ep` to the listener's
+    // accept queue so an immediate accept + write from the server never loses data.
+    {
+        let mut st = resolved.endpoint.state.lock();
+        st.peer_cid = svm.cid;
+        st.peer_port = svm.port;
+        st.conn = Some(client_conn);
+        st.remote_transport = false;
+        st.peer = Some(server_weak);
+        st.peer_shut_wr = false;
+        st.peer_shut_rd = false;
+        st.peer_closed = false;
+    }
+
+    let queue_res: Result<(), SyscallError> = {
+        let mut lst = listener.state.lock();
+        if !lst.listening
+            || lst.accept_queue.len().saturating_add(lst.reserved_backlog) >= lst.backlog.max(1)
+        {
+            Err(SyscallError::ECONNREFUSED)
+        } else {
+            // Reserve capacity for this local entry PLUS all outstanding host/accept
+            // reservations so neither this push nor any in-flight host/rollback push
+            // can panic under memory pressure.
+            let needed = lst.reserved_backlog.saturating_add(1);
+            if lst.accept_queue.try_reserve(needed).is_err() {
+                Err(SyscallError::ENOMEM)
+            } else {
+                lst.accept_queue.push_back(server_ep);
+                Ok(())
+            }
+        }
+    };
+    if let Err(err) = queue_res {
+        rollback_local_connect(&resolved.endpoint, auto_bound_port);
+        return Err(err);
+    }
+    listener.notify_waiters();
+
+    Ok(0)
+}
+
+fn rollback_accepted_endpoint(listener: &Arc<VsockEndpoint>, accepted: Arc<VsockEndpoint>) {
+    let requeued = {
+        let mut lst = listener.state.lock();
+        // Release the accept-in-flight reservation acquired when `accepted` was popped;
+        // capacity was preserved for it so `push_front` is guaranteed allocation-free.
+        lst.reserved_backlog = lst.reserved_backlog.saturating_sub(1);
+        if lst.listening {
+            lst.accept_queue.push_front(accepted.clone());
+            true
+        } else {
+            false
+        }
+    };
+    if requeued {
+        listener.notify_waiters();
+        return;
+    }
+    // Listener already closed: abort the popped peer so no client sleeps forever.
+    let (client_peer, remote_rst) = {
+        let mut st = accepted.state.lock();
+        let rst = if st.remote_transport {
+            st.remote_transport = false;
+            Some((
+                st.local_cid as u64,
+                st.peer_cid as u64,
+                st.local_port,
+                st.peer_port,
+            ))
+        } else {
+            None
+        };
+        (st.peer.take().and_then(|w| w.upgrade()), rst)
+    };
+    if let Some((sc, dc, sp, dp)) = remote_rst {
+        VSOCK_HOST_CONNS
+            .lock()
+            .retain(|(_, _, _, w)| w.upgrade().is_some_and(|e| !Arc::ptr_eq(&e, &accepted)));
+        send_host_rst(sc, dc, sp, dp);
+    }
+    if let Some(client) = client_peer {
+        notify_peer_closed(&client);
+    }
+}
+
+pub(super) fn sys_vsock_accept(
+    resolved: &ResolvedVsockFd,
+    addr: *mut u8,
+    addrlen: *mut u32,
+    accept_flags: u32,
+) -> SyscallResult {
+    if !resolved.rights.allows(cap::CapRights::ACCEPT) {
+        return Err(SyscallError::EACCES);
+    }
+    let lsm_ctx = resolved.endpoint.lsm_ctx(Some(resolved.cap_id));
+    lsm::hook_net_accept(&resolved.ctx, &lsm_ctx).map_err(lsm_error_to_syscall)?;
+
+    let accepted = loop {
+        if let Some(transport) = virtio_vsock::host_transport() {
+            transport.poll_rx();
+        }
+        // Snapshot WaitQueue wake epoch BEFORE inspecting accept_queue so no
+        // concurrent `connect` wakeup can be missed before parking in `wait_since`.
+        let epoch = resolved.endpoint.wait_q.wake_epoch();
+        {
+            let mut st = resolved.endpoint.state.lock();
+            if !st.listening {
+                return Err(SyscallError::EINVAL);
+            }
+            if let Some(ep) = st.accept_queue.pop_front() {
+                // Keep this slot accounted in `reserved_backlog` until FD publication
+                // commits so concurrent connects cannot steal its reserved capacity
+                // before `rollback_accepted_endpoint` could re-push it.
+                st.reserved_backlog = st.reserved_backlog.saturating_add(1);
+                break ep;
+            }
+        }
+        if resolved.nonblock {
+            return Err(SyscallError::EAGAIN);
+        }
+        if let Some(pid) = current_pid() {
+            if super::should_interrupt_blocking_wait(pid) {
+                return Err(SyscallError::EINTR);
+            }
+        }
+        match resolved.endpoint.wait_q.wait_since(epoch, None) {
+            net::WaitOutcome::Woken | net::WaitOutcome::TimedOut => continue,
+            net::WaitOutcome::Interrupted => return Err(SyscallError::EINTR),
+            net::WaitOutcome::Closed => return Err(SyscallError::EINVAL),
+            net::WaitOutcome::NoProcess => return Err(SyscallError::EAGAIN),
+        }
+    };
+
+    if !addr.is_null() && !addrlen.is_null() {
+        let copy_res = (|| -> Result<(), SyscallError> {
+            let peer_vm = {
+                let st = accepted.state.lock();
+                SockAddrVm {
+                    family: AF_VSOCK,
+                    port: st.peer_port,
+                    cid: st.peer_cid,
+                }
+            };
+            let mut len_raw = [0u8; 4];
+            crate::usercopy::copy_from_user_safe(&mut len_raw, addrlen as *const u8)
+                .map_err(|_| SyscallError::EFAULT)?;
+            let avail = u32::from_le_bytes(len_raw) as usize;
+            let encoded = peer_vm.encode();
+            let copy_n = avail.min(encoded.len());
+            if copy_n > 0 {
+                crate::usercopy::copy_to_user_safe(addr, &encoded[..copy_n])
+                    .map_err(|_| SyscallError::EFAULT)?;
+            }
+            crate::usercopy::copy_to_user_safe(
+                addrlen as *mut u8,
+                &(SOCKADDR_VM_LEN as u32).to_le_bytes(),
+            )
+            .map_err(|_| SyscallError::EFAULT)?;
+            Ok(())
+        })();
+        if let Err(e) = copy_res {
+            rollback_accepted_endpoint(&resolved.endpoint, accepted);
+            return Err(e);
+        }
+    }
+
+    let nonblock = (accept_flags & SOCK_NONBLOCK) != 0;
+    let cloexec = (accept_flags & SOCK_CLOEXEC) != 0;
+    // Derive accepted child capability rights strictly from the listener's rights
+    // (preventing privilege amplification from a restricted listening socket).
+    let child_rights =
+        resolved.rights & (cap::CapRights::READ | cap::CapRights::WRITE | cap::CapRights::CONNECT);
+    match publish_vsock_fd(
+        Arc::clone(&accepted),
+        child_rights,
+        nonblock,
+        cloexec,
+        false,
+    ) {
+        Ok(fd) => {
+            let mut lst = resolved.endpoint.state.lock();
+            lst.reserved_backlog = lst.reserved_backlog.saturating_sub(1);
+            Ok(fd)
+        }
+        Err(e) => {
+            rollback_accepted_endpoint(&resolved.endpoint, accepted);
+            Err(e)
+        }
+    }
+}
+
+const VSOCK_MSG_PEEK: u32 = 0x0002;
+const VSOCK_MSG_DONTWAIT: u32 = 0x0040;
+const VSOCK_MSG_NOSIGNAL: u32 = 0x4000;
+
+fn vsock_send_inner(
+    endpoint: &Arc<VsockEndpoint>,
+    data: &[u8],
+    nonblock: bool,
+) -> Result<usize, SyscallError> {
+    if data.is_empty() {
+        return Ok(0);
+    }
+    let (hdr, payload, peer_opt, remote_transport) = loop {
+        let epoch = endpoint.wait_q.wake_epoch();
+        let (attempt, credit_req) = {
+            let mut st = endpoint.state.lock();
+            if st.shut_wr || st.peer_shut_rd || st.peer_closed {
+                return Err(SyscallError::EPIPE);
+            }
+            let is_remote = st.remote_transport;
+            let (peer_opt, transport_opt, send_slice) = if is_remote {
+                let transport = virtio_vsock::host_transport().ok_or(SyscallError::ENETUNREACH)?;
+                let max_payload = transport.max_payload_bytes().max(1);
+                let clamped = &data[..data.len().min(max_payload)];
+                (None, Some(transport), clamped)
+            } else {
+                let peer_weak = st.peer.as_ref().ok_or(SyscallError::ENOTCONN)?;
+                let Some(peer) = peer_weak.upgrade() else {
+                    st.peer_closed = true;
+                    return Err(SyscallError::EPIPE);
+                };
+                (Some(peer), None, data)
+            };
+            let already_requested_credit = st.credit_request_sent;
+            let (res, req_hdr) = {
+                let conn = st.conn.as_mut().ok_or(SyscallError::ENOTCONN)?;
+                if conn.state != VsockConnState::Connected {
+                    return Err(SyscallError::EPIPE);
+                }
+                match conn.build_send_packet(send_slice) {
+                    Ok((hdr, payload)) => (Some((hdr, payload, peer_opt, transport_opt)), None),
+                    Err(VsockSendError::NoCredit) => {
+                        let req = if is_remote && !already_requested_credit {
+                            Some(VirtioVsockHdr {
+                                src_cid: conn.local_cid,
+                                dst_cid: conn.peer_cid,
+                                src_port: conn.local_port,
+                                dst_port: conn.peer_port,
+                                len: 0,
+                                sock_type: VIRTIO_VSOCK_TYPE_STREAM,
+                                op: VIRTIO_VSOCK_OP_CREDIT_REQUEST,
+                                flags: 0,
+                                buf_alloc: conn.rx_buf_alloc,
+                                fwd_cnt: conn.rx_fwd_cnt,
+                            })
+                        } else {
+                            None
+                        };
+                        (None, req.zip(transport_opt))
+                    }
+                    Err(VsockSendError::NoMem) => return Err(SyscallError::ENOMEM),
+                    Err(VsockSendError::NotConnected) => return Err(SyscallError::EPIPE),
+                }
+            };
+            if req_hdr.is_some() {
+                st.credit_request_sent = true;
+            }
+            (res, req_hdr)
+        };
+        if let Some(pkt) = attempt {
+            break pkt;
+        }
+        if let Some((req_hdr, transport)) = credit_req {
+            if transport.send_packet(&req_hdr, &[]).is_err() {
+                endpoint.state.lock().credit_request_sent = false;
+            } else {
+                transport.poll_rx();
+            }
+        }
+        if nonblock {
+            return Err(SyscallError::EAGAIN);
+        }
+        if let Some(pid) = current_pid() {
+            if super::should_interrupt_blocking_wait(pid) {
+                return Err(SyscallError::EINTR);
+            }
+        }
+        match endpoint.wait_q.wait_since(epoch, None) {
+            net::WaitOutcome::Woken | net::WaitOutcome::TimedOut => continue,
+            net::WaitOutcome::Interrupted => return Err(SyscallError::EINTR),
+            net::WaitOutcome::Closed => return Err(SyscallError::EPIPE),
+            net::WaitOutcome::NoProcess => return Err(SyscallError::EAGAIN),
+        }
+    };
+    let n = payload.len();
+    if let Some(transport) = remote_transport {
+        if transport.send_packet(&hdr, &payload).is_err() {
+            let mut st = endpoint.state.lock();
+            if let Some(conn) = st.conn.as_mut() {
+                conn.rollback_tx_cnt(n);
+            }
+            return Err(SyscallError::EPIPE);
+        }
+        return Ok(n);
+    }
+    if let Some(peer) = peer_opt {
+        {
+            let mut p = peer.state.lock();
+            if let Some(pconn) = p.conn.as_mut() {
+                if let Err(err) = pconn.on_rx_packet(&hdr, &payload) {
+                    drop(p);
+                    let mut st = endpoint.state.lock();
+                    if let Some(conn) = st.conn.as_mut() {
+                        conn.rollback_tx_cnt(n);
+                    }
+                    return Err(match err {
+                        VsockRxError::NoMem => SyscallError::ENOMEM,
+                        VsockRxError::InvalidState => SyscallError::EPIPE,
+                        VsockRxError::Overflow | VsockRxError::Unsupported => SyscallError::EAGAIN,
+                    });
+                }
+            }
+        }
+        peer.notify_waiters();
+    }
+    Ok(n)
+}
+
+fn vsock_recv_inner_with_commit(
+    endpoint: &Arc<VsockEndpoint>,
+    buf: &mut [u8],
+    nonblock: bool,
+    peek: bool,
+    commit: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
+) -> Result<usize, SyscallError> {
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    loop {
+        // Acquire `recv_in_flight` ONLY while inspecting and copying available data;
+        // never hold it across an indefinite data wait, and park competing readers
+        // on `recv_lock_q` rather than busy-rescheduling.
+        let recv_guard = loop {
+            if endpoint
+                .recv_in_flight
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                break RecvInFlightGuard(endpoint);
+            }
+            if nonblock {
+                return Err(SyscallError::EAGAIN);
+            }
+            let lock_epoch = endpoint.recv_lock_q.wake_epoch();
+            if endpoint
+                .recv_in_flight
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                break RecvInFlightGuard(endpoint);
+            }
+            if let Some(pid) = current_pid() {
+                if super::should_interrupt_blocking_wait(pid) {
+                    return Err(SyscallError::EINTR);
+                }
+            }
+            match endpoint.recv_lock_q.wait_since(lock_epoch, None) {
+                net::WaitOutcome::Woken | net::WaitOutcome::TimedOut => continue,
+                net::WaitOutcome::Interrupted => return Err(SyscallError::EINTR),
+                net::WaitOutcome::Closed => return Ok(0),
+                net::WaitOutcome::NoProcess => return Err(SyscallError::EAGAIN),
+            }
+        };
+
+        if let Some(transport) = virtio_vsock::host_transport() {
+            transport.poll_rx();
+        }
+        // Snapshot WaitQueue wake epoch BEFORE inspecting rx_queue so a concurrent
+        // sender or peer-close cannot race and lose the wakeup before `wait_since`.
+        let epoch = endpoint.wait_q.wake_epoch();
+        let peeked = {
+            let mut st = endpoint.state.lock();
+            if st.shut_rd {
+                return Ok(0);
+            }
+            let conn = st.conn.as_ref().ok_or(SyscallError::ENOTCONN)?;
+            let n = conn.peek_rx(buf);
+            if n > 0 {
+                Some(n)
+            } else if conn.state == VsockConnState::Closed
+                || st.peer_shut_wr
+                || st.peer_closed
+                || (!st.remote_transport && st.peer.as_ref().is_some_and(|w| w.upgrade().is_none()))
+            {
+                let pending_err = core::mem::take(&mut st.so_error);
+                if pending_err != 0 {
+                    return Err(vsock_so_error_to_syscall(pending_err));
+                }
+                return Ok(0);
+            } else {
+                None
+            }
+        };
+        if let Some(n) = peeked {
+            // Transactional copyout: if usercopy faults (`EFAULT`), bytes stay intact
+            // in `rx_queue` and no credit update is emitted.
+            commit(&buf[..n])?;
+            if peek {
+                return Ok(n);
+            }
+            let credit_info = {
+                let mut st = endpoint.state.lock();
+                let (consumed, rx_empty, credit_hdr, conn_tuple) = {
+                    let conn = st.conn.as_mut().ok_or(SyscallError::ENOTCONN)?;
+                    let consumed = conn.consume_rx(n);
+                    let rx_empty = conn.rx_available() == 0;
+                    let credit_hdr = VirtioVsockHdr {
+                        src_cid: conn.local_cid,
+                        dst_cid: conn.peer_cid,
+                        src_port: conn.local_port,
+                        dst_port: conn.peer_port,
+                        len: 0,
+                        sock_type: VIRTIO_VSOCK_TYPE_STREAM,
+                        op: drivers::virtio_vsock::VIRTIO_VSOCK_OP_CREDIT_UPDATE,
+                        flags: 0,
+                        buf_alloc: conn.rx_buf_alloc,
+                        fwd_cnt: conn.rx_fwd_cnt,
+                    };
+                    let conn_tuple = (
+                        conn.local_cid,
+                        conn.peer_cid,
+                        conn.local_port,
+                        conn.peer_port,
+                    );
+                    (consumed, rx_empty, credit_hdr, conn_tuple)
+                };
+                let clean_shutdown_rst =
+                    if st.remote_transport && st.peer_shut_rd && st.peer_shut_wr && rx_empty {
+                        st.remote_transport = false;
+                        Some(conn_tuple)
+                    } else {
+                        None
+                    };
+                let peer = st.peer.as_ref().and_then(|w| w.upgrade());
+                let is_remote = st.remote_transport;
+                (consumed, peer, is_remote, credit_hdr, clean_shutdown_rst)
+            };
+            let (consumed, peer, is_remote, credit_hdr, clean_shutdown_rst) = credit_info;
+            if let Some((lcid, pcid, lport, pport)) = clean_shutdown_rst {
+                VSOCK_HOST_CONNS
+                    .lock()
+                    .retain(|(_, _, _, w)| w.upgrade().is_some_and(|e| !Arc::ptr_eq(&e, endpoint)));
+                send_host_rst(lcid, pcid, lport, pport);
+            } else if consumed > 0 {
+                if is_remote {
+                    if let Some(transport) = virtio_vsock::host_transport() {
+                        let _ = transport.send_packet(&credit_hdr, &[]);
+                    }
+                } else if let Some(peer) = peer {
+                    {
+                        let mut p = peer.state.lock();
+                        if let Some(pconn) = p.conn.as_mut() {
+                            let _ = pconn.on_rx_packet(&credit_hdr, &[]);
+                        }
+                    }
+                    // Wake any peer writer blocked waiting on RX credit.
+                    peer.notify_waiters();
+                }
+            }
+            return Ok(consumed);
+        }
+        // Drop `recv_guard` BEFORE sleeping so other readers/pollers never contend
+        // on `recv_in_flight` while this reader blocks waiting for incoming data.
+        drop(recv_guard);
+        if nonblock {
+            return Err(SyscallError::EAGAIN);
+        }
+        if let Some(pid) = current_pid() {
+            if super::should_interrupt_blocking_wait(pid) {
+                return Err(SyscallError::EINTR);
+            }
+        }
+        match endpoint.wait_q.wait_since(epoch, None) {
+            net::WaitOutcome::Woken | net::WaitOutcome::TimedOut => continue,
+            net::WaitOutcome::Interrupted => return Err(SyscallError::EINTR),
+            net::WaitOutcome::Closed => return Ok(0),
+            net::WaitOutcome::NoProcess => return Err(SyscallError::EAGAIN),
+        }
+    }
+}
+
+pub(super) fn sys_vsock_sendto(
+    resolved: &ResolvedVsockFd,
+    buf_ptr: *const u8,
+    len: usize,
+    flags: u32,
+) -> SyscallResult {
+    if (flags & !(VSOCK_MSG_DONTWAIT | VSOCK_MSG_NOSIGNAL)) != 0 {
+        return Err(SyscallError::EOPNOTSUPP);
+    }
+    if !resolved.rights.allows(cap::CapRights::WRITE) {
+        return Err(SyscallError::EACCES);
+    }
+    let lsm_ctx = resolved.endpoint.lsm_ctx(Some(resolved.cap_id));
+    lsm::hook_net_send(&resolved.ctx, &lsm_ctx, len).map_err(lsm_error_to_syscall)?;
+
+    if len == 0 {
+        return Ok(0);
+    }
+    if buf_ptr.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    let clamped = len.min(64 * 1024);
+    let mut kbuf = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, clamped)
+        .map_err(|_| SyscallError::ENOMEM)?;
+    crate::usercopy::copy_from_user_safe(kbuf.as_mut_slice(), buf_ptr)
+        .map_err(|_| SyscallError::EFAULT)?;
+    let eff_nonblock = resolved.nonblock || (flags & VSOCK_MSG_DONTWAIT) != 0;
+    vsock_send_inner(&resolved.endpoint, kbuf.as_slice(), eff_nonblock)
+}
+
+pub(super) fn sys_vsock_recvfrom(
+    resolved: &ResolvedVsockFd,
+    buf_ptr: *mut u8,
+    len: usize,
+    flags: u32,
+) -> SyscallResult {
+    if (flags & !(VSOCK_MSG_PEEK | VSOCK_MSG_DONTWAIT)) != 0 {
+        return Err(SyscallError::EOPNOTSUPP);
+    }
+    if !resolved.rights.allows(cap::CapRights::READ) {
+        return Err(SyscallError::EACCES);
+    }
+    let lsm_ctx = resolved.endpoint.lsm_ctx(Some(resolved.cap_id));
+    lsm::hook_net_recv(&resolved.ctx, &lsm_ctx, len).map_err(lsm_error_to_syscall)?;
+
+    if len == 0 {
+        return Ok(0);
+    }
+    if buf_ptr.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    let clamped = len.min(64 * 1024);
+    let mut kbuf = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, clamped)
+        .map_err(|_| SyscallError::ENOMEM)?;
+    let eff_nonblock = resolved.nonblock || (flags & VSOCK_MSG_DONTWAIT) != 0;
+    let peek = (flags & VSOCK_MSG_PEEK) != 0;
+    let mut commit = |slice: &[u8]| -> Result<(), SyscallError> {
+        crate::usercopy::copy_to_user_safe(buf_ptr, slice).map_err(|_| SyscallError::EFAULT)
+    };
+    vsock_recv_inner_with_commit(
+        &resolved.endpoint,
+        kbuf.as_mut_slice(),
+        eff_nonblock,
+        peek,
+        &mut commit,
+    )
+}
+
+/// Send a pre-gathered byte slice on a connected `AF_VSOCK` stream (`sendmsg`).
+pub(super) fn sys_vsock_send_slice(
+    resolved: &ResolvedVsockFd,
+    data: &[u8],
+    flags: u32,
+) -> SyscallResult {
+    if (flags & !(VSOCK_MSG_DONTWAIT | VSOCK_MSG_NOSIGNAL)) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if !resolved.rights.allows(cap::CapRights::WRITE) {
+        return Err(SyscallError::EACCES);
+    }
+    let lsm_ctx = resolved.endpoint.lsm_ctx(Some(resolved.cap_id));
+    lsm::hook_net_send(&resolved.ctx, &lsm_ctx, data.len()).map_err(lsm_error_to_syscall)?;
+
+    if data.is_empty() {
+        let st = resolved.endpoint.state.lock();
+        if st.shut_wr || st.peer_shut_rd || st.peer_closed {
+            return Err(SyscallError::EPIPE);
+        }
+        if !st.is_connected() {
+            return Err(SyscallError::ENOTCONN);
+        }
+        return Ok(0);
+    }
+    let eff_nonblock = resolved.nonblock || (flags & VSOCK_MSG_DONTWAIT) != 0;
+    vsock_send_inner(&resolved.endpoint, data, eff_nonblock)
+}
+
+/// Transactionally receive bytes from a connected `AF_VSOCK` stream into a custom
+/// scatter/commit closure (`recvmsg` / `recv_socket_into_iovecs`).
+pub(super) fn sys_vsock_recv_with_commit<F>(
+    resolved: &ResolvedVsockFd,
+    max_len: usize,
+    flags: u32,
+    commit: &mut F,
+) -> SyscallResult
+where
+    F: FnMut(&[u8]) -> Result<(), SyscallError>,
+{
+    if (flags & !(VSOCK_MSG_PEEK | VSOCK_MSG_DONTWAIT)) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if !resolved.rights.allows(cap::CapRights::READ) {
+        return Err(SyscallError::EACCES);
+    }
+    let lsm_ctx = resolved.endpoint.lsm_ctx(Some(resolved.cap_id));
+    lsm::hook_net_recv(&resolved.ctx, &lsm_ctx, max_len).map_err(lsm_error_to_syscall)?;
+
+    if max_len == 0 {
+        {
+            let st = resolved.endpoint.state.lock();
+            if st.conn.is_none() {
+                return Err(SyscallError::ENOTCONN);
+            }
+        }
+        commit(&[])?;
+        return Ok(0);
+    }
+    let clamped = max_len.min(64 * 1024);
+    let mut kbuf = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, clamped)
+        .map_err(|_| SyscallError::ENOMEM)?;
+    let eff_nonblock = resolved.nonblock || (flags & VSOCK_MSG_DONTWAIT) != 0;
+    let peek = (flags & VSOCK_MSG_PEEK) != 0;
+    vsock_recv_inner_with_commit(
+        &resolved.endpoint,
+        kbuf.as_mut_slice(),
+        eff_nonblock,
+        peek,
+        commit,
+    )
+}
+
+/// `getsockopt(2)` handler for `AF_VSOCK` sockets (`SO_ERROR`, `SO_TYPE`, `SO_DOMAIN`, `SO_ACCEPTCONN`).
+pub(super) fn sys_vsock_getsockopt(
+    resolved: &ResolvedVsockFd,
+    level: i32,
+    optname: i32,
+    optval: *mut u8,
+    optlen: *mut u32,
+) -> SyscallResult {
+    const SOL_SOCKET: i32 = 1;
+    const SO_TYPE: i32 = 3;
+    const SO_ERROR: i32 = 4;
+    const SO_ACCEPTCONN: i32 = 30;
+    const SO_DOMAIN: i32 = 39;
+
+    if optval.is_null() || optlen.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    let mut len_raw = [0u8; 4];
+    crate::usercopy::copy_from_user_safe(&mut len_raw, optlen as *const u8)
+        .map_err(|_| SyscallError::EFAULT)?;
+    let provided_len = u32::from_ne_bytes(len_raw);
+    if (provided_len as i32) < 0 {
+        return Err(SyscallError::EINVAL);
+    }
+
+    let val: i32 = match (level, optname) {
+        (SOL_SOCKET, SO_ERROR) => {
+            if let Some(transport) = virtio_vsock::host_transport() {
+                transport.poll_rx();
+            }
+            let _ = expire_endpoint_if_overdue(&resolved.endpoint, false, false);
+            let mut st = resolved.endpoint.state.lock();
+            core::mem::take(&mut st.so_error)
+        }
+        (SOL_SOCKET, SO_TYPE) => 1, // SOCK_STREAM
+        (SOL_SOCKET, SO_DOMAIN) => AF_VSOCK as i32,
+        (SOL_SOCKET, SO_ACCEPTCONN) => i32::from(resolved.endpoint.state.lock().listening),
+        _ => return Err(SyscallError::ENOPROTOOPT),
+    };
+
+    let bytes = val.to_ne_bytes();
+    let write_len = (provided_len as usize).min(bytes.len());
+    if write_len > 0 {
+        crate::usercopy::copy_to_user_safe(optval, &bytes[..write_len])
+            .map_err(|_| SyscallError::EFAULT)?;
+    }
+    let out_len = (write_len as u32).to_ne_bytes();
+    crate::usercopy::copy_to_user_safe(optlen as *mut u8, &out_len)
+        .map_err(|_| SyscallError::EFAULT)?;
+    Ok(0)
+}
+
+pub(super) fn sys_vsock_getsockname(
+    resolved: &ResolvedVsockFd,
+    addr: *mut u8,
+    addrlen: *mut u32,
+) -> SyscallResult {
+    if addr.is_null() || addrlen.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    let svm = {
+        let st = resolved.endpoint.state.lock();
+        SockAddrVm {
+            family: AF_VSOCK,
+            port: st.local_port,
+            cid: st.local_cid,
+        }
+    };
+    let mut len_raw = [0u8; 4];
+    crate::usercopy::copy_from_user_safe(&mut len_raw, addrlen as *const u8)
+        .map_err(|_| SyscallError::EFAULT)?;
+    let avail = u32::from_le_bytes(len_raw) as usize;
+    let enc = svm.encode();
+    let n = avail.min(enc.len());
+    if n > 0 {
+        crate::usercopy::copy_to_user_safe(addr, &enc[..n]).map_err(|_| SyscallError::EFAULT)?;
+    }
+    crate::usercopy::copy_to_user_safe(addrlen as *mut u8, &(SOCKADDR_VM_LEN as u32).to_le_bytes())
+        .map_err(|_| SyscallError::EFAULT)?;
+    Ok(0)
+}
+
+pub(super) fn sys_vsock_getpeername(
+    resolved: &ResolvedVsockFd,
+    addr: *mut u8,
+    addrlen: *mut u32,
+) -> SyscallResult {
+    if addr.is_null() || addrlen.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    let svm = {
+        let st = resolved.endpoint.state.lock();
+        if !st.is_connected() {
+            return Err(SyscallError::ENOTCONN);
+        }
+        SockAddrVm {
+            family: AF_VSOCK,
+            port: st.peer_port,
+            cid: st.peer_cid,
+        }
+    };
+    let mut len_raw = [0u8; 4];
+    crate::usercopy::copy_from_user_safe(&mut len_raw, addrlen as *const u8)
+        .map_err(|_| SyscallError::EFAULT)?;
+    let avail = u32::from_le_bytes(len_raw) as usize;
+    let enc = svm.encode();
+    let n = avail.min(enc.len());
+    if n > 0 {
+        crate::usercopy::copy_to_user_safe(addr, &enc[..n]).map_err(|_| SyscallError::EFAULT)?;
+    }
+    crate::usercopy::copy_to_user_safe(addrlen as *mut u8, &(SOCKADDR_VM_LEN as u32).to_le_bytes())
+        .map_err(|_| SyscallError::EFAULT)?;
+    Ok(0)
+}
+
+pub(super) fn sys_vsock_shutdown(resolved: &ResolvedVsockFd, how: i32) -> SyscallResult {
+    if !(0..=2).contains(&how) {
+        return Err(SyscallError::EINVAL);
+    }
+    if (how == 0 || how == 2) && !resolved.rights.allows(cap::CapRights::READ) {
+        return Err(SyscallError::EACCES);
+    }
+    if (how == 1 || how == 2) && !resolved.rights.allows(cap::CapRights::WRITE) {
+        return Err(SyscallError::EACCES);
+    }
+    let lsm_ctx = resolved.endpoint.lsm_ctx(Some(resolved.cap_id));
+    lsm::hook_net_shutdown(&resolved.ctx, &lsm_ctx, how).map_err(lsm_error_to_syscall)?;
+
+    let (was_connected, peer, remote_shut_hdr, clean_shutdown_rst) = {
+        let mut st = resolved.endpoint.state.lock();
+        let connected = st.is_connected();
+        if !connected {
+            // If the peer already closed both directions while unread RX bytes kept
+            // the host tuple alive, `shutdown(SHUT_RD)` discards those unread bytes
+            // and completes clean VirtIO-vsock disconnect right away.
+            let rst = if (how == 0 || how == 2)
+                && st.remote_transport
+                && st.peer_shut_rd
+                && st.peer_shut_wr
+            {
+                st.shut_rd = true;
+                if let Some(conn) = st.conn.as_mut() {
+                    conn.clear_rx();
+                }
+                st.remote_transport = false;
+                Some((
+                    st.local_cid as u64,
+                    st.peer_cid as u64,
+                    st.local_port,
+                    st.peer_port,
+                ))
+            } else {
+                None
+            };
+            (false, None, None, rst)
+        } else {
+            if how == 0 || how == 2 {
+                st.shut_rd = true;
+                if let Some(conn) = st.conn.as_mut() {
+                    conn.clear_rx();
+                }
+            }
+            if how == 1 || how == 2 {
+                st.shut_wr = true;
+            }
+            let rst = if (how == 0 || how == 2)
+                && st.remote_transport
+                && st.peer_shut_rd
+                && st.peer_shut_wr
+            {
+                st.remote_transport = false;
+                Some((
+                    st.local_cid as u64,
+                    st.peer_cid as u64,
+                    st.local_port,
+                    st.peer_port,
+                ))
+            } else {
+                None
+            };
+            let remote_hdr = if rst.is_none() && st.remote_transport {
+                let flags = match how {
+                    0 => 0x01, // VIRTIO_VSOCK_SHUTDOWN_RCV
+                    1 => 0x02, // VIRTIO_VSOCK_SHUTDOWN_SEND
+                    _ => 0x03, // both
+                };
+                let (buf_alloc, fwd_cnt) = st
+                    .conn
+                    .as_ref()
+                    .map(|c| (c.rx_buf_alloc, c.rx_fwd_cnt))
+                    .unwrap_or((0, 0));
+                Some(VirtioVsockHdr {
+                    src_cid: st.local_cid as u64,
+                    dst_cid: st.peer_cid as u64,
+                    src_port: st.local_port,
+                    dst_port: st.peer_port,
+                    len: 0,
+                    sock_type: VIRTIO_VSOCK_TYPE_STREAM,
+                    op: VIRTIO_VSOCK_OP_SHUTDOWN,
+                    flags,
+                    buf_alloc,
+                    fwd_cnt,
+                })
+            } else {
+                None
+            };
+            (
+                true,
+                st.peer.as_ref().and_then(|w| w.upgrade()),
+                remote_hdr,
+                rst,
+            )
+        }
+    };
+    if let Some((lcid, pcid, lport, pport)) = clean_shutdown_rst {
+        VSOCK_HOST_CONNS.lock().retain(|(_, _, _, w)| {
+            w.upgrade()
+                .is_some_and(|e| !Arc::ptr_eq(&e, &resolved.endpoint))
+        });
+        send_host_rst(lcid, pcid, lport, pport);
+        resolved.endpoint.notify_waiters();
+    }
+    if !was_connected {
+        return Err(SyscallError::ENOTCONN);
+    }
+    // Wake local readers AND local writers (e.g. a writer blocked on exhausted peer
+    // credit when another thread calls `shutdown(SHUT_WR)` must wake and return EPIPE).
+    resolved.endpoint.notify_waiters();
+    if let Some(hdr) = remote_shut_hdr {
+        if let Some(transport) = virtio_vsock::host_transport() {
+            let _ = transport.send_packet(&hdr, &[]);
+        }
+    } else if let Some(p) = peer {
+        if how == 0 {
+            notify_peer_shut_rd(&p);
+        } else if how == 1 {
+            // Half-close (SHUT_WR): deliver EOF to peer reader while keeping reverse
+            // write direction open so peer can still send its reply.
+            notify_peer_shut_wr(&p);
+        } else if how == 2 {
+            // Full duplex shutdown (SHUT_RDWR): close both directions.
+            notify_peer_closed(&p);
+        }
+    }
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sockaddr_vm_codec_roundtrip() {
+        let addr = SockAddrVm {
+            family: AF_VSOCK,
+            port: 12345,
+            cid: 3,
+        };
+        let enc = addr.encode();
+        assert_eq!(SockAddrVm::decode(&enc), Ok(addr));
+
+        // Verify Weak peer wiring leaves zero reference cycles, SHUT_WR preserves reverse
+        // direction, and full close propagates EOF.
+        let ns = cap::NamespaceId::new(1);
+        let ep_a = VsockEndpoint::try_new(ns, VsockSocketState::new()).expect("ep_a");
+        let ep_b = VsockEndpoint::try_new(ns, VsockSocketState::new()).expect("ep_b");
+        let weak_a = Arc::downgrade(&ep_a);
+        let weak_b = Arc::downgrade(&ep_b);
+        ep_a.state.lock().peer = Some(Arc::downgrade(&ep_b));
+        ep_b.state.lock().peer = Some(Arc::downgrade(&ep_a));
+        let file_a = VsockSocketFile::new(cap::CapId(1), ep_a, true);
+        let file_b = VsockSocketFile::new(cap::CapId(2), ep_b, true);
+
+        // Half-close: peer sees peer_shut_wr without peer_closed so reverse writes stay open.
+        notify_peer_shut_wr(&file_b.endpoint);
+        assert!(file_b.endpoint.state.lock().peer_shut_wr);
+        assert!(!file_b.endpoint.state.lock().peer_closed);
+
+        drop(file_a);
+        assert!(
+            weak_a.upgrade().is_none(),
+            "ep_a must drop with zero cycles"
+        );
+        assert!(
+            file_b.endpoint.state.lock().peer_closed,
+            "peer close must propagate EOF"
+        );
+        drop(file_b);
+        assert!(
+            weak_b.upgrade().is_none(),
+            "ep_b must drop with zero cycles"
+        );
+    }
+}

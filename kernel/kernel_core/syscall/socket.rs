@@ -1278,6 +1278,10 @@ pub(super) fn sys_socket(domain: i32, type_: i32, protocol: i32) -> SyscallResul
     if domain as u32 == AF_PACKET {
         return sys_packet_socket(type_, protocol);
     }
+    // VirtIO-vsock guest/host/local stream sockets (AF_VSOCK = 40)
+    if domain as u32 == super::vsock_sock::VSOCK_AF {
+        return super::vsock_sock::sys_vsock_socket(type_, protocol);
+    }
     // Raw IPv4 sockets (AF_INET + SOCK_RAW)
     if domain as u32 == AF_INET && ((type_ as u32) & !(SOCK_CLOEXEC | SOCK_NONBLOCK)) == 3 {
         return sys_inet_raw_socket(type_, protocol);
@@ -1438,6 +1442,9 @@ pub(super) fn sys_bind(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> Syscal
     }
     if let Some((cap_id, packet_id, _nonblock)) = try_packet_handle_from_fd(fd)? {
         return sys_packet_bind(cap_id, packet_id, addr as *const u8, addrlen);
+    }
+    if let Some(vsock) = super::vsock_sock::try_vsock_from_fd(fd)? {
+        return super::vsock_sock::sys_vsock_bind(&vsock, addr as *const u8, addrlen);
     }
     let (cap_id, socket_id, _nonblock) = socket_handle_from_fd(fd)?;
     let (entry, socket) = resolve_socket(cap_id, socket_id)?;
@@ -1738,8 +1745,14 @@ pub(super) fn sys_listen_fast_on_cpu(
     }
     let resolved = unsafe {
         crate::process::with_files_and_cap_ptrs_locked(files_ptr, cap_ptr, |files, cap_table| {
-            let desc = files.get_fd_direct(fd).ok_or(SyscallError::EBADF)?;
-            resolve_listen_fd_checked(
+            let desc = match files.get_fd_direct(fd) {
+                Some(d) => d,
+                None => return Some(Err(SyscallError::EBADF)),
+            };
+            if desc.as_any().is::<super::vsock_sock::VsockSocketFile>() {
+                return None;
+            }
+            Some(resolve_listen_fd_checked(
                 &desc,
                 backlog,
                 |cap_id, check| {
@@ -1748,9 +1761,9 @@ pub(super) fn sys_listen_fast_on_cpu(
                         .map_err(cap_error_to_syscall)?
                 },
                 || cap_table.has_rights(cap::CapRights::NET_BIND_SERVICE),
-            )
+            ))
         })
-    };
+    }?;
     let target = match resolved {
         Ok(t) => t,
         Err(e) => return Some(Err(e)),
@@ -1776,6 +1789,9 @@ pub(super) fn sys_listen_fast_on_cpu(
 pub(super) fn sys_listen(fd: i32, backlog: i32) -> SyscallResult {
     if fd < 0 {
         return Err(SyscallError::EBADF);
+    }
+    if let Some(vsock) = super::vsock_sock::try_vsock_from_fd(fd)? {
+        return super::vsock_sock::sys_vsock_listen(&vsock, backlog);
     }
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let (target, caller_ns_id, ctx, ns_euid, non_root_user_ns) =
@@ -1862,6 +1878,9 @@ pub(super) fn sys_accept_common(
             addrlen,
             accept_flags,
         );
+    }
+    if let Some(vsock) = super::vsock_sock::try_vsock_from_fd(fd)? {
+        return super::vsock_sock::sys_vsock_accept(&vsock, addr as *mut u8, addrlen, accept_flags);
     }
     if try_netlink_handle_from_fd(fd)?.is_some() || try_packet_handle_from_fd(fd)?.is_some() {
         return Err(SyscallError::EOPNOTSUPP);
@@ -2275,6 +2294,9 @@ pub(super) fn sys_connect(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> Sys
     }
     if let Some((cap_id, netlink_id, _nonblock)) = try_netlink_handle_from_fd(fd)? {
         return sys_netlink_connect(cap_id, netlink_id, addr as *const u8, addrlen);
+    }
+    if let Some(vsock) = super::vsock_sock::try_vsock_from_fd(fd)? {
+        return super::vsock_sock::sys_vsock_connect(&vsock, addr as *const u8, addrlen);
     }
     if try_packet_handle_from_fd(fd)?.is_some() {
         return Err(SyscallError::EOPNOTSUPP);
@@ -2878,6 +2900,11 @@ pub(super) fn classify_rw_fd_fast_or_slow(
                 ctx,
             }));
         }
+        if let Some(vf) = any.downcast_ref::<super::vsock_sock::VsockSocketFile>() {
+            let resolved = super::vsock_sock::resolve_vsock_from_locked_proc(proc, vf)?;
+            slow_out.write(RwFdLookup::Vsock(resolved));
+            return Ok(Step::SlowImmediate);
+        }
         if let Some(direct) = fd_obj.direct_rw_arm() {
             slow_out.write(RwFdLookup::Direct(direct));
         } else {
@@ -2896,6 +2923,11 @@ pub(super) fn classify_rw_fd_fast_or_slow(
                 return Ok(Step::Fast(FastRwLookup::Direct(direct)));
             }
             let any = fd_obj.as_any();
+            if let Some(vf) = any.downcast_ref::<super::vsock_sock::VsockSocketFile>() {
+                let resolved = super::vsock_sock::resolve_vsock_from_locked_proc(proc, vf)?;
+                slow_out.write(RwFdLookup::Vsock(resolved));
+                return Ok(Step::SlowImmediate);
+            }
             if let Some(efd_file) = any.downcast_ref::<EventFdFile>() {
                 let efd_id = efd_file.eventfd_id;
                 let rights = proc
@@ -3077,6 +3109,7 @@ pub(super) fn classify_rw_fd_fast_or_slow(
 pub(super) enum RwFdLookup {
     Console(crate::process::ConsoleFile),
     Socket(ResolvedSocketFd),
+    Vsock(super::vsock_sock::ResolvedVsockFd),
     Direct(crate::poll::OwnedDirectRw),
     EventFd {
         id: u64,
@@ -3161,6 +3194,10 @@ pub(super) fn classify_rw_fd_unified(
             }
         }
         let any = fd_obj.as_any();
+        if let Some(vf) = any.downcast_ref::<super::vsock_sock::VsockSocketFile>() {
+            let resolved = super::vsock_sock::resolve_vsock_from_locked_proc(&proc, vf)?;
+            return Ok(ClassifyOutcome::Immediate(RwFdLookup::Vsock(resolved)));
+        }
         if let Some(&console) = any.downcast_ref::<crate::process::ConsoleFile>() {
             return Ok(ClassifyOutcome::Immediate(RwFdLookup::Console(console)));
         }
@@ -3341,6 +3378,9 @@ pub(super) fn classify_rw_fd_unified(
                 caller_ns_id,
                 ctx,
             }))
+        } else if let Some(vf) = any.downcast_ref::<super::vsock_sock::VsockSocketFile>() {
+            let resolved = super::vsock_sock::resolve_vsock_from_locked_proc(&proc, vf)?;
+            Ok(ClassifyOutcome::Immediate(RwFdLookup::Vsock(resolved)))
         } else if let Some(direct) = fd_obj.direct_rw_arm() {
             Ok(ClassifyOutcome::Immediate(RwFdLookup::Direct(direct)))
         } else {
@@ -3757,6 +3797,9 @@ pub(super) fn sys_sendto(
     addrlen: u32,
     entry_proc: Option<&ProcessArc>,
 ) -> SyscallResult {
+    if let Some(vsock) = super::vsock_sock::try_vsock_from_fd(fd)? {
+        return super::vsock_sock::sys_vsock_sendto(&vsock, buf, len, flags as u32);
+    }
     let resolved = match resolve_socket_fd_unified(fd, entry_proc, true)? {
         SocketFdLookup::NotFound => return Err(SyscallError::EBADF),
         SocketFdLookup::NotSocket => return Err(SyscallError::ENOTSOCK),
@@ -4368,6 +4411,9 @@ pub(super) fn sys_recvfrom(
     addrlen: *mut u32,
     entry_proc: Option<&ProcessArc>,
 ) -> SyscallResult {
+    if let Some(vsock) = super::vsock_sock::try_vsock_from_fd(fd)? {
+        return super::vsock_sock::sys_vsock_recvfrom(&vsock, buf, len, flags as u32);
+    }
     let resolved = match resolve_socket_fd_unified(fd, entry_proc, false)? {
         SocketFdLookup::NotFound => return Err(SyscallError::EBADF),
         SocketFdLookup::NotSocket => return Err(SyscallError::ENOTSOCK),
@@ -4551,6 +4597,36 @@ pub(super) fn sys_recvfrom_resolved(
 ///
 /// Returns `(bytes_copied, msg_flags)` where `msg_flags` sets `MSG_TRUNC` when
 /// a UDP datagram was larger than the total iovec capacity.
+pub(super) fn recv_vsock_into_iovecs(
+    vsock: &super::vsock_sock::ResolvedVsockFd,
+    iovs: &[Iovec],
+    total_cap: usize,
+    flag_bits: u32,
+    msg_name_out: Option<(*mut u8, u32)>,
+    msg_hdr_user: Option<*mut MsgHdr>,
+) -> SyscallResult {
+    let out_namelen = msg_name_out.map(|_| 0u32);
+    let mut header_written = false;
+    let mut commit = |slice: &[u8]| -> Result<(), SyscallError> {
+        if !slice.is_empty() {
+            copy_slice_to_iovecs(iovs, slice)?;
+        }
+        if let Some(hdr_ptr) = msg_hdr_user {
+            write_msghdr_out_fields(hdr_ptr, out_namelen, 0)?;
+            header_written = true;
+        }
+        Ok(())
+    };
+    let n =
+        super::vsock_sock::sys_vsock_recv_with_commit(vsock, total_cap, flag_bits, &mut commit)?;
+    if !header_written {
+        if let Some(hdr_ptr) = msg_hdr_user {
+            write_msghdr_out_fields(hdr_ptr, out_namelen, 0)?;
+        }
+    }
+    Ok(n)
+}
+
 pub(super) fn recv_socket_into_iovecs(
     fd: i32,
     iovs: &[Iovec],
@@ -4569,6 +4645,16 @@ pub(super) fn recv_socket_into_iovecs(
             flag_bits,
             msg_name_out,
             None,
+            msg_hdr_user,
+        );
+    }
+    if let Some(vsock) = super::vsock_sock::try_vsock_from_fd(fd)? {
+        return recv_vsock_into_iovecs(
+            &vsock,
+            iovs,
+            total_cap,
+            flag_bits,
+            msg_name_out,
             msg_hdr_user,
         );
     }
@@ -4922,6 +5008,26 @@ pub(super) fn sys_sendmsg(fd: i32, msg: *const MsgHdr, flags: i32) -> SyscallRes
     if let Some((cap_id, packet_id, _nonblock)) = try_packet_handle_from_fd(fd)? {
         return sys_packet_sendmsg(cap_id, packet_id, msg, flag_bits);
     }
+    if let Some(vsock) = super::vsock_sock::try_vsock_from_fd(fd)? {
+        if flag_bits & !(MSG_DONTWAIT | MSG_NOSIGNAL) != 0 {
+            return Err(SyscallError::EINVAL);
+        }
+        if !vsock.rights.allows(cap::CapRights::WRITE) {
+            return Err(SyscallError::EACCES);
+        }
+        let hdr = read_msghdr_from_user(msg)?;
+        if hdr.msg_controllen != 0 {
+            return Err(SyscallError::EOPNOTSUPP);
+        }
+        let iov_array = copy_iovec_array_from_user(hdr.msg_iov, hdr.msg_iovlen)?;
+        let data = gather_iovecs_from_user(
+            &iov_array,
+            mm::HeapClass::SocketPayload,
+            MAX_RW_SIZE,
+            SyscallError::EMSGSIZE,
+        )?;
+        return super::vsock_sock::sys_vsock_send_slice(&vsock, &data, flag_bits);
+    }
     if flag_bits & !(MSG_DONTWAIT | MSG_NOSIGNAL | MSG_FASTOPEN) != 0 {
         return Err(SyscallError::EINVAL);
     }
@@ -5079,6 +5185,33 @@ pub(super) fn sys_recvmsg(fd: i32, msg: *mut MsgHdr, flags: i32) -> SyscallResul
     if let Some((cap_id, packet_id, nonblock)) = try_packet_handle_from_fd(fd)? {
         return sys_packet_recvmsg(cap_id, packet_id, nonblock, msg, flag_bits);
     }
+    if let Some(vsock) = super::vsock_sock::try_vsock_from_fd(fd)? {
+        if flag_bits & !(MSG_DONTWAIT | MSG_PEEK) != 0 {
+            return Err(SyscallError::EINVAL);
+        }
+        let hdr = read_msghdr_from_user(msg as *const MsgHdr)?;
+        if (hdr.msg_namelen as i32) < 0 {
+            return Err(SyscallError::EINVAL);
+        }
+        let iov_array = copy_iovec_array_from_user(hdr.msg_iov, hdr.msg_iovlen)?;
+        let total_cap = iovec_total_len(&iov_array)?;
+        if total_cap > MAX_RW_SIZE {
+            return Err(SyscallError::EINVAL);
+        }
+        let name_out = if hdr.msg_name.is_null() {
+            None
+        } else {
+            Some((hdr.msg_name, hdr.msg_namelen))
+        };
+        return recv_vsock_into_iovecs(
+            &vsock,
+            &iov_array,
+            total_cap,
+            flag_bits,
+            name_out,
+            Some(msg),
+        );
+    }
     if let Some((cap_id, unix_id, nonblock)) = try_unix_handle_from_fd(fd)? {
         let hdr = read_msghdr_from_user(msg as *const MsgHdr)?;
         if (hdr.msg_namelen as i32) < 0 {
@@ -5152,6 +5285,9 @@ const MMSG_MAX_VLEN: usize = 1024;
 fn validate_socket_fd_for_mmsg(fd: i32) -> Result<bool, SyscallError> {
     if let Some((_cap_id, _unix_id, nonblock)) = try_unix_handle_from_fd(fd)? {
         return Ok(nonblock);
+    }
+    if let Some(vsock) = super::vsock_sock::try_vsock_from_fd(fd)? {
+        return Ok(vsock.nonblock);
     }
     let (_cap_id, _socket_id, nonblock) = socket_handle_from_fd(fd)?;
     Ok(nonblock)
@@ -5961,6 +6097,9 @@ pub(super) fn sys_getsockname(
     addrlen: *mut u32,
     entry_proc: Option<&ProcessArc>,
 ) -> SyscallResult {
+    if let Some(vsock) = super::vsock_sock::try_vsock_from_fd(fd)? {
+        return super::vsock_sock::sys_vsock_getsockname(&vsock, addr as *mut u8, addrlen);
+    }
     if let Some((cap_id, netlink_id, _)) = try_netlink_handle_from_fd(fd)? {
         let (_entry, sock) = resolve_netlink_socket(cap_id, netlink_id)?;
         return sys_netlink_getsockname(sock, addr as *mut u8, addrlen);
@@ -6221,6 +6360,9 @@ pub(super) fn sys_getpeername(
     addrlen: *mut u32,
     entry_proc: Option<&ProcessArc>,
 ) -> SyscallResult {
+    if let Some(vsock) = super::vsock_sock::try_vsock_from_fd(fd)? {
+        return super::vsock_sock::sys_vsock_getpeername(&vsock, addr as *mut u8, addrlen);
+    }
     if let Some((cap_id, netlink_id, _)) = try_netlink_handle_from_fd(fd)? {
         let (_entry, sock) = resolve_netlink_socket(cap_id, netlink_id)?;
         return sys_netlink_getpeername(sock, addr as *mut u8, addrlen);
@@ -6816,6 +6958,9 @@ pub(super) fn sys_getsockopt(
         let (_entry, sock) = resolve_packet_socket(cap_id, packet_id)?;
         return sys_packet_getsockopt(sock, level, optname, optval, optlen);
     }
+    if let Some(vsock) = super::vsock_sock::try_vsock_from_fd(fd)? {
+        return super::vsock_sock::sys_vsock_getsockopt(&vsock, level, optname, optval, optlen);
+    }
     let socket = match resolve_socket_meta_fd(fd, entry_proc, false)? {
         ResolvedSocketMeta::Unix { socket, .. } => {
             return sys_unix_getsockopt_resolved(socket, level, optname, optval, optlen);
@@ -7252,14 +7397,20 @@ pub(super) fn sys_shutdown_fast_on_cpu(
     }
     let resolved = unsafe {
         crate::process::with_files_and_cap_ptrs_locked(files_ptr, cap_ptr, |files, cap_table| {
-            let desc = files.get_fd_direct(fd).ok_or(SyscallError::EBADF)?;
-            resolve_shutdown_fd_checked(&desc, how, |cap_id, check| {
+            let desc = match files.get_fd_direct(fd) {
+                Some(d) => d,
+                None => return Some(Err(SyscallError::EBADF)),
+            };
+            if desc.as_any().is::<super::vsock_sock::VsockSocketFile>() {
+                return None;
+            }
+            Some(resolve_shutdown_fd_checked(&desc, how, |cap_id, check| {
                 cap_table
                     .with_entry(cap_id, check)
                     .map_err(cap_error_to_syscall)?
-            })
+            }))
         })
-    };
+    }?;
     let target = match resolved {
         Ok(t) => t,
         Err(e) => return Some(Err(e)),
@@ -7278,6 +7429,9 @@ pub(super) fn sys_shutdown_fast_on_cpu(
 pub(super) fn sys_shutdown(fd: i32, how: i32) -> SyscallResult {
     if fd < 0 {
         return Err(SyscallError::EBADF);
+    }
+    if let Some(vsock) = super::vsock_sock::try_vsock_from_fd(fd)? {
+        return super::vsock_sock::sys_vsock_shutdown(&vsock, how);
     }
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let (target, caller_ns_id, ctx) = crate::process::with_process_ref(pid, |process_arc| {

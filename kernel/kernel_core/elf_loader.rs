@@ -64,24 +64,24 @@ const PAGE_SIZE: usize = 0x1000;
 
 /// Maximum executable image size accepted by `execve(59)` and `spawn_image(517)`.
 ///
-/// Raised to 128 MiB (supporting full compiler backends, Go toolchains, and
-/// container runtimes) by backing images larger than `EXEC_IMAGE_HEAP_FAST_BYTES`
-/// with physical 4 KiB frames (`ExecImage::Paged`), keeping kernel heap usage
-/// bounded to ~256 KiB of frame descriptors for a full 128 MiB binary.
-pub const MAX_EXEC_IMAGE_BYTES: usize = 128 * 1024 * 1024;
+/// Raised to 256 MiB (supporting full compiler/linker backends such as GCC `cc1`,
+/// Clang, and `rust-lld`) by backing images larger than `EXEC_IMAGE_HEAP_FAST_BYTES`
+/// with physical 4 KiB frames (`ExecImage::Paged`), keeping kernel heap usage bounded
+/// to frame descriptors.
+pub const MAX_EXEC_IMAGE_BYTES: usize = 256 * 1024 * 1024;
 
 /// Small-image threshold that stays on the kernel heap before spilling to
 /// physical 4 KiB frames (`ExecImage::Paged`). Fits easily inside the 2 MiB
 /// kernel heap alongside argv/envp/stack staging.
 pub const EXEC_IMAGE_HEAP_FAST_BYTES: usize = 64 * 1024;
 
-/// Maximum pages per single ELF `PT_LOAD` segment (32768 pages = 128 MiB).
-pub const MAX_ELF_SEGMENT_PAGES: usize = 32768;
+/// Maximum pages per single ELF `PT_LOAD` segment (65536 pages = 256 MiB).
+pub const MAX_ELF_SEGMENT_PAGES: usize = 65536;
 
 /// Aggregate ceiling on mapped `PT_LOAD` pages across all segments in one
-/// ELF binary (65536 pages = 256 MiB) so a crafted binary with `MAX_ELF_LOAD_SEGMENTS`
-/// max-sized segments cannot exhaust physical memory in a single exec.
-pub const MAX_ELF_TOTAL_PAGES: usize = 65536;
+/// ELF binary (131072 pages = 512 MiB) so large toolchain binaries load cleanly
+/// while still bounding physical memory consumption per `execve`.
+pub const MAX_ELF_TOTAL_PAGES: usize = 131072;
 
 /// Maximum `PT_LOAD` segments permitted in one ELF binary.
 pub const MAX_ELF_LOAD_SEGMENTS: usize = 32;
@@ -2193,7 +2193,7 @@ mod tests {
 
     #[test]
     fn exec_image_append_read_and_e2big_limits() {
-        assert_eq!(MAX_EXEC_IMAGE_BYTES, 128 * 1024 * 1024);
+        assert_eq!(MAX_EXEC_IMAGE_BYTES, 256 * 1024 * 1024);
         assert!(MAX_EXEC_IMAGE_BYTES > 256 * 1024);
 
         let mut img = ExecImage::new();
@@ -2234,10 +2234,10 @@ mod tests {
 
     #[test]
     fn elf_segment_and_total_page_budgets() {
-        assert_eq!(MAX_ELF_SEGMENT_PAGES, 32768);
-        assert_eq!(MAX_ELF_TOTAL_PAGES, 65536);
+        assert_eq!(MAX_ELF_SEGMENT_PAGES, 65536);
+        assert_eq!(MAX_ELF_TOTAL_PAGES, 131072);
 
-        // 2 MiB (512 pages) and 64 MiB (16384 pages) segments are now accepted.
+        // 2 MiB (512 pages) and 256 MiB (65536 pages) segments are now accepted.
         assert_eq!(check_segment_page_budget(512, 0).unwrap(), 512);
         assert_eq!(
             check_segment_page_budget(MAX_ELF_SEGMENT_PAGES, 0).unwrap(),

@@ -10,6 +10,7 @@ extern crate alloc;
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Mutex;
 
 use crate::AuditEvent;
@@ -293,6 +294,82 @@ impl AuditDurableBackend for MemorySegmentSink {
         *cnt = cnt.saturating_add(1);
         Ok(())
     }
+}
+
+// ============================================================================
+// Global Kernel Durable Audit Sink Pipeline
+// ============================================================================
+
+static DURABLE_SINK_ENABLED: AtomicBool = AtomicBool::new(false);
+static GLOBAL_DURABLE_SINK: Mutex<Option<AuditSinkPipeline<MemorySegmentSink>>> = Mutex::new(None);
+
+/// Enable the global durable audit sink pipeline backed by a bounded 256 KiB
+/// rotating `MemorySegmentSink` (with `DropOldest` backpressure so audit producers
+/// never block).
+pub fn enable_default_durable_sink() {
+    let mut guard = GLOBAL_DURABLE_SINK.lock();
+    if guard.is_none() {
+        let backend = MemorySegmentSink::new(256 * 1024);
+        let cfg = AuditRotationConfig {
+            max_segment_bytes: 64 * 1024,
+            max_retained_segments: 4,
+            backpressure: BackpressurePolicy::DropOldest,
+        };
+        *guard = Some(AuditSinkPipeline::new(backend, cfg));
+    }
+    DURABLE_SINK_ENABLED.store(true, Ordering::Release);
+    crate::request_durable_export_drain();
+}
+
+/// Return whether the global durable audit sink pipeline has been enabled.
+#[inline]
+pub fn is_durable_sink_enabled() -> bool {
+    DURABLE_SINK_ENABLED.load(Ordering::Acquire)
+}
+
+/// Lock-free check whether `GLOBAL_DURABLE_SINK` is currently held.
+#[inline]
+pub(crate) fn is_global_sink_locked() -> bool {
+    GLOBAL_DURABLE_SINK.is_locked()
+}
+
+/// Outcome of attempting to export one finalized audit event to the global durable sink.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DurableExportOutcome {
+    /// Event was durably written into the sink.
+    Exported,
+    /// Sink lock was transiently contended; caller should retry later without advancing cursor.
+    Contended,
+    /// Durable sink is disabled or returned a backend write error.
+    Failed,
+}
+
+/// Export one finalized `AuditEvent` into the global durable sink, distinguishing
+/// transient lock contention from permanent backend failure.
+#[inline]
+pub fn export_event_if_enabled(event: &AuditEvent) -> DurableExportOutcome {
+    if !DURABLE_SINK_ENABLED.load(Ordering::Acquire) {
+        return DurableExportOutcome::Failed;
+    }
+    let Some(guard) = GLOBAL_DURABLE_SINK.try_lock() else {
+        return DurableExportOutcome::Contended;
+    };
+    if let Some(ref pipeline) = *guard {
+        if pipeline.export_event(event).is_ok() {
+            return DurableExportOutcome::Exported;
+        }
+    }
+    DurableExportOutcome::Failed
+}
+
+/// Snapshot global durable audit sink statistics (if enabled).
+pub fn global_durable_sink_stats() -> Option<AuditSinkStats> {
+    if !DURABLE_SINK_ENABLED.load(Ordering::Acquire) {
+        return None;
+    }
+    let stats = GLOBAL_DURABLE_SINK.lock().as_ref().map(|p| p.stats());
+    crate::wake_deferred_durable_export();
+    stats
 }
 
 #[cfg(test)]

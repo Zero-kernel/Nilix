@@ -159,6 +159,9 @@ impl DeviceBusRegistry {
     fn emit_uevent(&mut self, action: UeventAction, dev: &DeviceDescriptor) {
         self.seqnum = self.seqnum.saturating_add(1);
         let payload = format_uevent_payload(action, dev, self.seqnum);
+        if let Some(cb) = *UEVENT_FORWARDER.lock() {
+            cb(&payload);
+        }
         if self.uevent_log.len() >= 128 {
             self.uevent_log.remove(0);
         }
@@ -245,8 +248,133 @@ impl Default for DeviceBusRegistry {
     }
 }
 
+/// Optional callback forwarding formatted uevent payloads to `NETLINK_KOBJECT_UEVENT`.
+static UEVENT_FORWARDER: Mutex<Option<fn(&[u8])>> = Mutex::new(None);
+
+/// Register a kernel-wide uevent forwarder (wired at boot to `kernel_core::netlink`).
+pub fn register_uevent_forwarder(cb: fn(&[u8])) {
+    *UEVENT_FORWARDER.lock() = Some(cb);
+}
+
 /// Global device/driver bus registry.
 pub static GLOBAL_BUS_REGISTRY: Mutex<DeviceBusRegistry> = Mutex::new(DeviceBusRegistry::new());
+
+/// Read-only PCI device discovery summary returned by [`pci_scan_matching`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PciDeviceSummary {
+    pub bus: u8,
+    pub device: u8,
+    pub function: u8,
+    pub vendor_id: u16,
+    pub device_id: u16,
+    /// Full 24-bit class code `(class << 16) | (subclass << 8) | prog_if`.
+    pub class_code: u32,
+    pub bar0: u32,
+    pub bar1: u32,
+    pub irq_line: u8,
+}
+
+/// Read a 32-bit PCI configuration register via legacy I/O ports `0xCF8`/`0xCFC`.
+#[cfg(target_os = "none")]
+pub fn pci_config_read32(bus: u8, device: u8, function: u8, offset: u8) -> u32 {
+    use x86_64::instructions::port::Port;
+    let addr: u32 = 0x8000_0000
+        | ((bus as u32) << 16)
+        | (((device as u32) & 0x1F) << 11)
+        | (((function as u32) & 0x07) << 8)
+        | ((offset as u32) & 0xFC);
+    unsafe {
+        let mut addr_port = Port::<u32>::new(0xCF8);
+        let mut data_port = Port::<u32>::new(0xCFC);
+        addr_port.write(addr);
+        data_port.read()
+    }
+}
+
+#[cfg(not(target_os = "none"))]
+pub fn pci_config_read32(_bus: u8, _device: u8, _function: u8, _offset: u8) -> u32 {
+    0xFFFF_FFFF
+}
+
+/// Write a 32-bit PCI configuration register via legacy I/O ports `0xCF8`/`0xCFC`.
+#[cfg(target_os = "none")]
+pub unsafe fn pci_config_write32(bus: u8, device: u8, function: u8, offset: u8, value: u32) {
+    use x86_64::instructions::port::Port;
+    let addr: u32 = 0x8000_0000
+        | ((bus as u32) << 16)
+        | (((device as u32) & 0x1F) << 11)
+        | (((function as u32) & 0x07) << 8)
+        | ((offset as u32) & 0xFC);
+    let mut addr_port = Port::<u32>::new(0xCF8);
+    let mut data_port = Port::<u32>::new(0xCFC);
+    addr_port.write(addr);
+    data_port.write(value);
+}
+
+#[cfg(not(target_os = "none"))]
+pub unsafe fn pci_config_write32(_bus: u8, _device: u8, _function: u8, _offset: u8, _value: u32) {}
+
+/// Scan PCI bus 0..=7 for devices matching `predicate` (bounded to avoid slow probes).
+pub fn pci_scan_matching<F>(mut predicate: F) -> Vec<PciDeviceSummary>
+where
+    F: FnMut(&PciDeviceSummary) -> bool,
+{
+    #[allow(unused_mut)]
+    let mut found = Vec::new();
+    #[cfg(target_os = "none")]
+    {
+        for bus in 0u8..=7u8 {
+            for device in 0u8..32u8 {
+                let id0 = pci_config_read32(bus, device, 0, 0x00);
+                let vendor0 = (id0 & 0xFFFF) as u16;
+                if vendor0 == 0xFFFF || vendor0 == 0x0000 {
+                    continue;
+                }
+                let hdr_type = ((pci_config_read32(bus, device, 0, 0x0C) >> 16) & 0xFF) as u8;
+                let max_fn = if (hdr_type & 0x80) != 0 { 8u8 } else { 1u8 };
+                for function in 0u8..max_fn {
+                    let id = if function == 0 {
+                        id0
+                    } else {
+                        pci_config_read32(bus, device, function, 0x00)
+                    };
+                    let vendor_id = (id & 0xFFFF) as u16;
+                    if vendor_id == 0xFFFF || vendor_id == 0x0000 {
+                        continue;
+                    }
+                    let device_id = ((id >> 16) & 0xFFFF) as u16;
+                    let class_rev = pci_config_read32(bus, device, function, 0x08);
+                    let class_code = class_rev >> 8;
+                    let bar0 = pci_config_read32(bus, device, function, 0x10);
+                    let bar1 = pci_config_read32(bus, device, function, 0x14);
+                    let irq_line = (pci_config_read32(bus, device, function, 0x3C) & 0xFF) as u8;
+                    let summary = PciDeviceSummary {
+                        bus,
+                        device,
+                        function,
+                        vendor_id,
+                        device_id,
+                        class_code,
+                        bar0,
+                        bar1,
+                        irq_line,
+                    };
+                    if predicate(&summary) {
+                        found.push(summary);
+                        if found.len() >= 16 {
+                            return found;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        let _ = &mut predicate;
+    }
+    found
+}
 
 // ============================================================================
 // Hardware CMOS / MC146818 RTC Clock & Alarm Decoder
@@ -405,6 +533,228 @@ impl HwWatchdog {
             false
         }
     }
+}
+
+/// Signed second offset applied to live CMOS RTC reads after `RTC_SET_TIME` so the
+/// software-adjusted calendar clock keeps advancing smoothly alongside hardware ticks.
+static RTC_OFFSET_SECS: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(0);
+/// Software RTC alarm setting (`RTC_ALM_SET` / `RTC_ALM_READ`).
+static RTC_ALARM: Mutex<RtcDateTime> = Mutex::new(RtcDateTime {
+    year: 2026,
+    month: 1,
+    day: 1,
+    hour: 0,
+    minute: 0,
+    second: 0,
+});
+
+/// Howard Hinnant's Gregorian calendar -> days since 1970-01-01 conversion.
+fn days_from_civil(year: i64, month: u8, day: u8) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+/// Howard Hinnant's days since 1970-01-01 -> Gregorian `(year, month, day)`.
+fn civil_from_days(z: i64) -> (i64, u8, u8) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year, m as u8, d as u8)
+}
+
+fn rtc_to_unix_secs(dt: RtcDateTime) -> i64 {
+    let days = days_from_civil(dt.year as i64, dt.month, dt.day);
+    days.saturating_mul(86_400)
+        .saturating_add((dt.hour as i64) * 3600)
+        .saturating_add((dt.minute as i64) * 60)
+        .saturating_add(dt.second as i64)
+}
+
+fn unix_secs_to_rtc(secs: i64) -> Option<RtcDateTime> {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    if !(1970..=9999).contains(&year) {
+        return None;
+    }
+    Some(RtcDateTime {
+        year: year as u16,
+        month,
+        day,
+        hour: (rem / 3600) as u8,
+        minute: ((rem % 3600) / 60) as u8,
+        second: (rem % 60) as u8,
+    })
+}
+
+fn read_raw_cmos_rtc() -> Option<RtcDateTime> {
+    #[cfg(target_os = "none")]
+    {
+        use x86_64::instructions::port::Port;
+        let read_reg = |reg: u8| -> u8 {
+            unsafe {
+                let mut idx = Port::<u8>::new(0x70);
+                let mut data = Port::<u8>::new(0x71);
+                idx.write(reg & 0x7F);
+                data.read()
+            }
+        };
+        // Wait briefly for Update-In-Progress (UIP) bit 7 in Status Register A to clear.
+        for _ in 0..1024 {
+            if (read_reg(0x0A) & 0x80) == 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        let sec = read_reg(0x00);
+        let min = read_reg(0x02);
+        let hour = read_reg(0x04);
+        let day = read_reg(0x07);
+        let month = read_reg(0x08);
+        let year = read_reg(0x09);
+        let century = read_reg(0x32);
+        let status_b = read_reg(0x0B);
+        decode_cmos_rtc(sec, min, hour, day, month, year, century, status_b)
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        Some(RtcDateTime {
+            year: 2026,
+            month: 12,
+            day: 7,
+            hour: 0,
+            minute: 0,
+            second: 0,
+        })
+    }
+}
+
+/// Read live calendar date/time from hardware MC146818 CMOS RTC adjusted by any
+/// `RTC_SET_TIME` offset so the clock advances continuously rather than freezing.
+pub fn read_live_cmos_rtc() -> Option<RtcDateTime> {
+    let base = read_raw_cmos_rtc()?;
+    let offset = RTC_OFFSET_SECS.load(core::sync::atomic::Ordering::Acquire);
+    if offset == 0 {
+        return Some(base);
+    }
+    let adjusted = rtc_to_unix_secs(base).saturating_add(offset);
+    unix_secs_to_rtc(adjusted).or(Some(base))
+}
+
+/// Set software RTC date/time (`RTC_SET_TIME`) as a signed delta against live CMOS time.
+pub fn set_rtc_time(dt: RtcDateTime) -> Result<(), ()> {
+    if dt.second > 59
+        || dt.minute > 59
+        || dt.hour > 23
+        || !(1..=12).contains(&dt.month)
+        || !(1..=31).contains(&dt.day)
+        || dt.year < 1970
+    {
+        return Err(());
+    }
+    let base = read_raw_cmos_rtc().ok_or(())?;
+    let delta = rtc_to_unix_secs(dt).saturating_sub(rtc_to_unix_secs(base));
+    RTC_OFFSET_SECS.store(delta, core::sync::atomic::Ordering::Release);
+    Ok(())
+}
+
+/// Read configured RTC alarm time (`RTC_ALM_READ`).
+pub fn read_rtc_alarm() -> RtcDateTime {
+    *RTC_ALARM.lock()
+}
+
+/// Update configured RTC alarm time (`RTC_ALM_SET`).
+pub fn set_rtc_alarm(dt: RtcDateTime) -> Result<(), ()> {
+    if dt.second > 59 || dt.minute > 59 || dt.hour > 23 {
+        return Err(());
+    }
+    *RTC_ALARM.lock() = dt;
+    Ok(())
+}
+
+/// Global hardware watchdog instance exposed via `/dev/watchdog`.
+pub static GLOBAL_HW_WATCHDOG: Mutex<HwWatchdog> = Mutex::new(HwWatchdog::new(60_000, false));
+
+static DEFERRED_WATCHDOG_MS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Advance global watchdog countdown by elapsed wall-clock milliseconds (non-blocking).
+/// Accumulates missed delta when the watchdog lock is momentarily contended so expiry
+/// is never silently lost.
+pub fn watchdog_timer_tick_ms(delta_ms: u32) -> bool {
+    if let Some(mut wdt) = GLOBAL_HW_WATCHDOG.try_lock() {
+        let pending = DEFERRED_WATCHDOG_MS.swap(0, core::sync::atomic::Ordering::AcqRel);
+        let total = delta_ms.saturating_add(pending);
+        if total == 0 {
+            false
+        } else {
+            wdt.tick(total)
+        }
+    } else {
+        let _ = DEFERRED_WATCHDOG_MS.fetch_update(
+            core::sync::atomic::Ordering::AcqRel,
+            core::sync::atomic::Ordering::Relaxed,
+            |cur| Some(cur.saturating_add(delta_ms)),
+        );
+        false
+    }
+}
+
+/// Register built-in platform devices (RTC, watchdog, framebuffer) into `GLOBAL_BUS_REGISTRY`.
+pub fn register_platform_devices() {
+    let mut reg = GLOBAL_BUS_REGISTRY.lock();
+    if reg
+        .devices()
+        .iter()
+        .any(|d| d.devpath == "/devices/platform/rtc_cmos")
+    {
+        return;
+    }
+    static RTC_IDS: [DriverIdTable; 1] = [DriverIdTable {
+        bus: BusType::Platform,
+        vendor_id: 0x0001,
+        product_id: 0x0001,
+        class_code: 0,
+    }];
+    static WDT_IDS: [DriverIdTable; 1] = [DriverIdTable {
+        bus: BusType::Platform,
+        vendor_id: 0x0001,
+        product_id: 0x0002,
+        class_code: 0,
+    }];
+    reg.register_driver(DriverDescriptor {
+        name: "rtc_cmos",
+        id_table: &RTC_IDS,
+    });
+    reg.register_driver(DriverDescriptor {
+        name: "i6300esb_wdt",
+        id_table: &WDT_IDS,
+    });
+    reg.register_device(
+        BusType::Platform,
+        0x0001,
+        0x0001,
+        0,
+        "/devices/platform/rtc_cmos",
+    );
+    reg.register_device(
+        BusType::Platform,
+        0x0001,
+        0x0002,
+        0,
+        "/devices/platform/watchdog",
+    );
 }
 
 #[cfg(test)]

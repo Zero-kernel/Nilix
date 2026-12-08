@@ -83,6 +83,7 @@ mod sys;
 mod time;
 mod unix_sock;
 mod uring_security;
+pub mod vsock_sock;
 mod xattr;
 
 #[allow(unused_imports)]
@@ -394,6 +395,7 @@ pub enum SyscallError {
     EINPROGRESS = -115,    // 操作正在进行
     EOPNOTSUPP = -95,      // 操作不支持
     ECONNABORTED = -103,   // 连接被中止 (accept on closed listener)
+    ECONNRESET = -104,     // 连接被对端重置
     ENOBUFS = -105,        // No network buffer space available
     // PI: Robust futex error
     EOWNERDEAD = -130, // PI: Robust futex - 锁持有者已退出

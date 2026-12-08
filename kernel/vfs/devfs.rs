@@ -43,7 +43,7 @@ impl DevFs {
         // reach DRIVER_OK. Later publication uses insert_unique_reserved and is
         // therefore allocator-independent.
         devices
-            .try_reserve_exact(13 + block::MAX_BLOCK_DEVICES)
+            .try_reserve_exact(33 + block::MAX_BLOCK_DEVICES)
             .expect("devfs: boot block-node slot reservation OOM");
 
         let null_inode = Arc::new(NullDevInode::new(fs_id));
@@ -71,6 +71,11 @@ impl DevFs {
             .try_insert("tty".into(), tty_inode)
             .expect("devfs: boot device registration OOM");
 
+        let tty0_inode = Arc::new(Tty0DevInode::new(fs_id));
+        devices
+            .try_insert("tty0".into(), tty0_inode)
+            .expect("devfs: boot /dev/tty0 registration OOM");
+
         let urandom_inode = Arc::new(UrandomDevInode::new_urandom(fs_id));
         devices
             .try_insert("urandom".into(), urandom_inode)
@@ -90,6 +95,11 @@ impl DevFs {
         devices
             .try_insert("pts".into(), pts_dir_inode)
             .expect("devfs: boot device registration OOM");
+
+        let shm_dir_inode = Arc::new(DevMountDirInode::new(fs_id, 30));
+        devices
+            .try_insert("shm".into(), shm_dir_inode)
+            .expect("devfs: boot /dev/shm registration OOM");
 
         let mut net_entries: FallibleOrderedMap<String, Arc<dyn Inode>> = FallibleOrderedMap::new();
         net_entries
@@ -121,12 +131,20 @@ impl DevFs {
         let mut input_entries: FallibleOrderedMap<String, Arc<dyn Inode>> =
             FallibleOrderedMap::new();
         input_entries
-            .try_reserve_exact(1)
+            .try_reserve_exact(3)
             .expect("devfs: boot /dev/input slot reservation OOM");
         let evdev_inode = Arc::new(EvdevDevInode::new(fs_id));
         input_entries
             .try_insert("event0".into(), evdev_inode)
             .expect("devfs: boot /dev/input/event0 registration OOM");
+        let mouse_evdev_inode = Arc::new(MouseEvdevDevInode::new(fs_id));
+        input_entries
+            .try_insert("event1".into(), mouse_evdev_inode)
+            .expect("devfs: boot /dev/input/event1 registration OOM");
+        let mice_inode = Arc::new(InputMiceDevInode::new(fs_id));
+        input_entries
+            .try_insert("mice".into(), mice_inode)
+            .expect("devfs: boot /dev/input/mice registration OOM");
         let input_dir_inode = Arc::new(DevDirInode {
             fs_id,
             ino: 14,
@@ -135,6 +153,100 @@ impl DevFs {
         devices
             .try_insert("input".into(), input_dir_inode)
             .expect("devfs: boot /dev/input registration OOM");
+
+        // `/dev/fb0` (29:0) UEFI GOP linear framebuffer device
+        devices
+            .try_insert("fb0".into(), Arc::new(FbDevInode::new(fs_id)))
+            .expect("devfs: boot /dev/fb0 registration OOM");
+
+        // `/dev/dri/card0` (226:0) DRM/KMS & VirtIO-GPU display device
+        let mut dri_entries: FallibleOrderedMap<String, Arc<dyn Inode>> = FallibleOrderedMap::new();
+        dri_entries
+            .try_reserve_exact(1)
+            .expect("devfs: boot /dev/dri slot reservation OOM");
+        dri_entries
+            .try_insert("card0".into(), Arc::new(DrmCardInode::new(fs_id)))
+            .expect("devfs: boot /dev/dri/card0 registration OOM");
+        devices
+            .try_insert(
+                "dri".into(),
+                Arc::new(DevDirInode {
+                    fs_id,
+                    ino: 17,
+                    entries: RwLock::new(dri_entries),
+                }),
+            )
+            .expect("devfs: boot /dev/dri registration OOM");
+
+        // `/dev/dsp` (14:3) OSS PCM playback device
+        devices
+            .try_insert("dsp".into(), Arc::new(AudioDspDevInode::new(fs_id)))
+            .expect("devfs: boot /dev/dsp registration OOM");
+
+        // `/dev/snd/{controlC0,pcmC0D0p}` (116:0, 116:16) ALSA sound devices
+        let mut snd_entries: FallibleOrderedMap<String, Arc<dyn Inode>> = FallibleOrderedMap::new();
+        snd_entries
+            .try_reserve_exact(2)
+            .expect("devfs: boot /dev/snd slot reservation OOM");
+        snd_entries
+            .try_insert(
+                "controlC0".into(),
+                Arc::new(AlsaControlDevInode::new(fs_id)),
+            )
+            .expect("devfs: boot /dev/snd/controlC0 registration OOM");
+        snd_entries
+            .try_insert("pcmC0D0p".into(), Arc::new(AlsaPcmDevInode::new(fs_id)))
+            .expect("devfs: boot /dev/snd/pcmC0D0p registration OOM");
+        devices
+            .try_insert(
+                "snd".into(),
+                Arc::new(DevDirInode {
+                    fs_id,
+                    ino: 21,
+                    entries: RwLock::new(snd_entries),
+                }),
+            )
+            .expect("devfs: boot /dev/snd registration OOM");
+
+        // `/dev/vsock` (10:241) VirtIO-vsock local CID query device
+        devices
+            .try_insert("vsock".into(), Arc::new(VsockDevInode::new(fs_id)))
+            .expect("devfs: boot /dev/vsock registration OOM");
+
+        // `/dev/mapper/control` (10:236) Linux Device-Mapper control device
+        let mut mapper_entries: FallibleOrderedMap<String, Arc<dyn Inode>> =
+            FallibleOrderedMap::new();
+        mapper_entries
+            .try_reserve_exact(1)
+            .expect("devfs: boot /dev/mapper slot reservation OOM");
+        mapper_entries
+            .try_insert("control".into(), Arc::new(DmControlDevInode::new(fs_id)))
+            .expect("devfs: boot /dev/mapper/control registration OOM");
+        devices
+            .try_insert(
+                "mapper".into(),
+                Arc::new(DevDirInode {
+                    fs_id,
+                    ino: 26,
+                    entries: RwLock::new(mapper_entries),
+                }),
+            )
+            .expect("devfs: boot /dev/mapper registration OOM");
+
+        // `/dev/rtc0` (254:0) Hardware MC146818 CMOS RTC
+        devices
+            .try_insert("rtc0".into(), Arc::new(RtcDevInode::new(fs_id)))
+            .expect("devfs: boot /dev/rtc0 registration OOM");
+
+        // `/dev/watchdog` (10:130) Hardware Watchdog Timer
+        devices
+            .try_insert("watchdog".into(), Arc::new(WatchdogDevInode::new(fs_id)))
+            .expect("devfs: boot /dev/watchdog registration OOM");
+
+        // `/dev/fd` per-process open file descriptor directory
+        devices
+            .try_insert("fd".into(), Arc::new(DevFdDirInode::new(fs_id)))
+            .expect("devfs: boot /dev/fd registration OOM");
 
         let root = Arc::new(DevDirInode {
             fs_id,
@@ -240,6 +352,9 @@ impl FileSystem for DevFs {
     }
 
     fn lookup(&self, parent: &Arc<dyn Inode>, name: &str) -> Result<Arc<dyn Inode>, FsError> {
+        if let Some(fd_dir) = parent.as_any().downcast_ref::<DevFdDirInode>() {
+            return fd_dir.lookup_fd(name);
+        }
         let dir = parent
             .as_any()
             .downcast_ref::<DevDirInode>()
@@ -492,7 +607,7 @@ struct FullDevInode {
 
 impl FullDevInode {
     fn new(fs_id: u64) -> Self {
-        Self { fs_id, ino: 15 }
+        Self { fs_id, ino: 32 }
     }
 }
 
@@ -1156,6 +1271,1359 @@ pub(crate) fn is_fuse_dev_inode(inode: &dyn Inode) -> bool {
     inode.as_any().is::<FuseDevInode>()
 }
 
+/// `/dev/fb0` (29:0) Linux linear framebuffer device backed by UEFI GOP.
+struct FbDevInode {
+    fs_id: u64,
+    ino: u64,
+}
+
+impl FbDevInode {
+    fn new(fs_id: u64) -> Self {
+        Self { fs_id, ino: 16 }
+    }
+}
+
+impl Inode for FbDevInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+    fn is_mmap_capable(&self) -> bool {
+        true
+    }
+    fn mmap_mmio_phys_range(&self) -> Option<(u64, u64)> {
+        drivers::framebuffer::fb_info_snapshot()
+            .filter(|fb| fb.phys_base != 0 && fb.size != 0)
+            .map(|fb| (fb.phys_base, fb.size as u64))
+    }
+    fn stat(&self) -> Result<Stat, FsError> {
+        let size = drivers::framebuffer::fb_info_snapshot()
+            .map(|fb| fb.size as u64)
+            .unwrap_or(800 * 600 * 4);
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::char_device(0o660),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: make_dev(29, 0),
+            size,
+            blksize: 4096,
+            blocks: size.div_ceil(512),
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let off = usize::try_from(offset).map_err(|_| FsError::Invalid)?;
+        Ok(drivers::framebuffer::read_fb_bytes(off, buf))
+    }
+    fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        let off = usize::try_from(offset).map_err(|_| FsError::Invalid)?;
+        let written = drivers::framebuffer::write_fb_bytes(off, data);
+        if written == 0 && !data.is_empty() && !drivers::framebuffer::is_initialized() {
+            return Ok(data.len());
+        }
+        Ok(written)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+pub(crate) fn is_fb_dev_inode(inode: &dyn Inode) -> bool {
+    inode.as_any().is::<FbDevInode>()
+}
+
+/// `/dev/tty0` (4:0) Linux active virtual terminal device (`KDGETMODE`/`KDSETMODE`/`VT_*`).
+struct Tty0DevInode {
+    fs_id: u64,
+    ino: u64,
+}
+
+impl Tty0DevInode {
+    fn new(fs_id: u64) -> Self {
+        Self { fs_id, ino: 31 }
+    }
+}
+
+impl Inode for Tty0DevInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::char_device(0o620),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: make_dev(4, 0),
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Ok(0)
+    }
+    fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        Ok(data.len())
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+pub(crate) fn is_tty0_dev_inode(inode: &dyn Inode) -> bool {
+    inode.as_any().is::<Tty0DevInode>()
+}
+
+/// Disjoint page-cache inode ID reserved for `/dev/dri/card0` dumb-buffer mappings
+/// (Ext2 uses `1..`, RamFS uses `(1 << 63) | 1..`, DRM uses `(1 << 62) | 1`).
+const DRM_CARD_PAGE_CACHE_ID: u64 = (1u64 << 62) | 1;
+
+static NEXT_DRM_OWNER_ID: AtomicU64 = AtomicU64::new(1);
+
+fn alloc_drm_owner_id() -> Result<u64, FsError> {
+    NEXT_DRM_OWNER_ID
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            cur.checked_add(1)
+        })
+        .map_err(|_| FsError::NoSpace)
+}
+
+/// Overlay bytes from any resident uptodate `PAGE_CACHE` pages covering
+/// `[offset, offset + dst.len())` so `pread`/`read` sees live `MAP_SHARED` writes.
+fn overlay_drm_read_from_page_cache(offset: u64, dst: &mut [u8]) {
+    if dst.is_empty() {
+        return;
+    }
+    let mut cursor = offset;
+    let mut pos = 0usize;
+    while pos < dst.len() {
+        let page_index = cursor / mm::PAGE_SIZE as u64;
+        let page_off = (cursor % mm::PAGE_SIZE as u64) as usize;
+        let chunk = (dst.len() - pos).min(mm::PAGE_SIZE - page_off);
+        if let Some(page) = mm::PAGE_CACHE.find_get_page(DRM_CARD_PAGE_CACHE_ID, page_index) {
+            if page.is_uptodate() {
+                #[cfg(not(any(test, feature = "host_harness")))]
+                {
+                    let virt = (page.physical_address() + mm::page_table::PHYSICAL_MEMORY_OFFSET)
+                        as *const u8;
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            virt.add(page_off),
+                            dst[pos..].as_mut_ptr(),
+                            chunk,
+                        );
+                    }
+                }
+            }
+            page.put();
+        }
+        pos += chunk;
+        cursor = cursor.saturating_add(chunk as u64);
+    }
+}
+
+/// Mirror bytes written via `pwrite`/`write` into any resident `PAGE_CACHE` pages covering
+/// `[offset, offset + data.len())` so `MAP_SHARED` mappings and `flush_drm_dumb_pages` stay
+/// coherent with direct file writes.
+fn publish_drm_write_to_page_cache(offset: u64, data: &[u8]) {
+    if data.is_empty() {
+        return;
+    }
+    let mut cursor = offset;
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let page_index = cursor / mm::PAGE_SIZE as u64;
+        let page_off = (cursor % mm::PAGE_SIZE as u64) as usize;
+        let chunk = (data.len() - pos).min(mm::PAGE_SIZE - page_off);
+        if let Some(page) = mm::PAGE_CACHE.find_get_page(DRM_CARD_PAGE_CACHE_ID, page_index) {
+            if page.is_uptodate() {
+                #[cfg(not(any(test, feature = "host_harness")))]
+                {
+                    let virt = (page.physical_address() + mm::page_table::PHYSICAL_MEMORY_OFFSET)
+                        as *mut u8;
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            data[pos..].as_ptr(),
+                            virt.add(page_off),
+                            chunk,
+                        );
+                    }
+                }
+            }
+            page.put();
+        }
+        pos += chunk;
+        cursor = cursor.saturating_add(chunk as u64);
+    }
+}
+
+/// `/dev/dri/card0` (226:0) Linux DRM/KMS & VirtIO-GPU display device directory entry.
+/// Opening this node creates a per-FD [`DrmClientInode`] with an isolated `owner_id`.
+struct DrmCardInode {
+    fs_id: u64,
+    ino: u64,
+}
+
+impl DrmCardInode {
+    fn new(fs_id: u64) -> Self {
+        Self { fs_id, ino: 18 }
+    }
+}
+
+impl Inode for DrmCardInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+    fn is_mmap_capable(&self) -> bool {
+        true
+    }
+    fn stat(&self) -> Result<Stat, FsError> {
+        let aperture = drivers::drm_virtio_gpu::with_drm_device(|drm| drm.mmap_aperture_bytes());
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::char_device(0o660),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: make_dev(226, 0),
+            size: aperture,
+            blksize: 4096,
+            blocks: aperture.div_ceil(512),
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_path() {
+            let inode: Arc<dyn Inode> = self;
+            return Ok(prepared.finalize(inode, flags, false));
+        }
+        let owner_id = alloc_drm_owner_id()?;
+        let opener_tgid = kernel_core::process::current_tgid().unwrap_or(0) as u64;
+        let claimed_master = if flags.is_writable() {
+            drivers::drm_virtio_gpu::with_drm_device(|drm| drm.claim_master_if_none(owner_id))
+        } else {
+            false
+        };
+        let client = Arc::try_new(DrmClientInode {
+            fs_id: self.fs_id,
+            ino: self.ino,
+            owner_id,
+            opener_tgid,
+            was_master: core::sync::atomic::AtomicBool::new(claimed_master),
+        })
+        .map_err(|_| {
+            drivers::drm_virtio_gpu::with_drm_device(|drm| drm.release_master(owner_id));
+            FsError::NoMem
+        })?;
+        let inode: Arc<dyn Inode> = client;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Err(FsError::PermDenied)
+    }
+    fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::PermDenied)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// Per-open DRM client file handle instance scoping dumb buffers, framebuffers,
+/// former-master reacquisition state, and `mmap`/read/write access to one open description.
+struct DrmClientInode {
+    fs_id: u64,
+    ino: u64,
+    owner_id: u64,
+    opener_tgid: u64,
+    was_master: core::sync::atomic::AtomicBool,
+}
+
+impl Drop for DrmClientInode {
+    fn drop(&mut self) {
+        let (ranges, count) = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+            drm.destroy_all_for_owner(self.owner_id)
+        });
+        for &(off, size) in &ranges[..count] {
+            invalidate_drm_dumb_pages(off, size);
+        }
+    }
+}
+
+impl Inode for DrmClientInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+    fn is_mmap_capable(&self) -> bool {
+        true
+    }
+    fn mmap_get_page(&self, page_index: u64) -> Result<Arc<mm::PageCacheEntry>, FsError> {
+        let off = page_index
+            .checked_mul(mm::PAGE_SIZE as u64)
+            .ok_or(FsError::Invalid)?;
+        let owned = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+            drm.owns_mmap_offset(self.owner_id, off)
+        });
+        if !owned {
+            return Err(FsError::PermDenied);
+        }
+        let owner_id = self.owner_id;
+        let page_cache_owner = kernel_core::process::current_cgroup_id().unwrap_or(0);
+        let alloc_pfn = || -> Option<u64> {
+            let frame = mm::buddy_allocator::alloc_physical_pages(1)?;
+            Some(frame.start_address().as_u64() / mm::PAGE_SIZE as u64)
+        };
+        let page = mm::page_cache::read_page(
+            DRM_CARD_PAGE_CACHE_ID,
+            page_index,
+            page_cache_owner,
+            |cgroup_id, bytes| kernel_core::cgroup::try_charge_memory(cgroup_id, bytes).is_ok(),
+            kernel_core::cgroup::uncharge_memory,
+            alloc_pfn,
+            |page_entry: &mm::PageCacheEntry| {
+                #[cfg(not(any(test, feature = "host_harness")))]
+                {
+                    let mut tmp = [0u8; mm::PAGE_SIZE];
+                    let _ = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+                        drm.read_dumb_at_owned(owner_id, off, &mut tmp)
+                    });
+                    let virt = (page_entry.physical_address()
+                        + mm::page_table::PHYSICAL_MEMORY_OFFSET)
+                        as *mut u8;
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(tmp.as_ptr(), virt, mm::PAGE_SIZE);
+                    }
+                }
+                #[cfg(any(test, feature = "host_harness"))]
+                {
+                    let _ = (page_entry, owner_id);
+                }
+                Ok(())
+            },
+        )
+        .ok_or(FsError::NoMem)?;
+        page.put();
+        Ok(page)
+    }
+    fn mmap_sync_page(
+        &self,
+        page_index: u64,
+        page: &mm::PageCacheEntry,
+        _sync_to_disk: bool,
+    ) -> Result<(), FsError> {
+        let mut tmp = [0u8; mm::PAGE_SIZE];
+        #[cfg(not(any(test, feature = "host_harness")))]
+        {
+            let virt =
+                (page.physical_address() + mm::page_table::PHYSICAL_MEMORY_OFFSET) as *const u8;
+            unsafe {
+                core::ptr::copy_nonoverlapping(virt, tmp.as_mut_ptr(), mm::PAGE_SIZE);
+            }
+        }
+        #[cfg(any(test, feature = "host_harness"))]
+        {
+            let _ = page;
+        }
+        let off = page_index
+            .checked_mul(mm::PAGE_SIZE as u64)
+            .ok_or(FsError::Invalid)?;
+        let _ = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+            drm.write_dumb_at_owned(self.owner_id, off, &tmp)
+        });
+        Ok(())
+    }
+    fn stat(&self) -> Result<Stat, FsError> {
+        let aperture = drivers::drm_virtio_gpu::with_drm_device(|drm| drm.mmap_aperture_bytes());
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::char_device(0o660),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: make_dev(226, 0),
+            size: aperture,
+            blksize: 4096,
+            blocks: aperture.div_ceil(512),
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let n = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+            drm.read_dumb_at_owned(self.owner_id, offset, buf)
+        })
+        .map_err(|_| FsError::PermDenied)?;
+        if n > 0 {
+            overlay_drm_read_from_page_cache(offset, &mut buf[..n]);
+        }
+        Ok(n)
+    }
+    fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        let written = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+            drm.write_dumb_at_owned(self.owner_id, offset, data)
+        })
+        .map_err(|_| FsError::PermDenied)?;
+        if written > 0 {
+            publish_drm_write_to_page_cache(offset, &data[..written]);
+        }
+        Ok(written)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// Synchronize any resident `MAP_SHARED` page-cache pages covering `[offset, offset + size)`
+/// back into the owner's DRM dumb-buffer backing store before scanout (`PAGE_FLIP` / `SETCRTC`).
+pub(crate) fn flush_drm_dumb_pages(owner_id: u64, offset: u64, size: u64) {
+    if size == 0 {
+        return;
+    }
+    let first_page = offset / mm::PAGE_SIZE as u64;
+    let last_page = offset.saturating_add(size).saturating_sub(1) / mm::PAGE_SIZE as u64;
+    let mut next = first_page;
+    while let Some(page) = mm::PAGE_CACHE.next_inode_page(DRM_CARD_PAGE_CACHE_ID, next, last_page) {
+        let page_index = page.index;
+        #[cfg(not(any(test, feature = "host_harness")))]
+        {
+            let mut tmp = [0u8; mm::PAGE_SIZE];
+            let virt =
+                (page.physical_address() + mm::page_table::PHYSICAL_MEMORY_OFFSET) as *const u8;
+            unsafe {
+                core::ptr::copy_nonoverlapping(virt, tmp.as_mut_ptr(), mm::PAGE_SIZE);
+            }
+            let off = page_index.saturating_mul(mm::PAGE_SIZE as u64);
+            let _ = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+                drm.write_dumb_at_owned(owner_id, off, &tmp)
+            });
+        }
+        #[cfg(any(test, feature = "host_harness"))]
+        {
+            let _ = owner_id;
+        }
+        {
+            let _io = page.lock_io();
+            mm::PAGE_CACHE.clear_dirty(&page);
+        }
+        drop(page);
+        match page_index.checked_add(1) {
+            Some(n) if n <= last_page => next = n,
+            _ => break,
+        }
+    }
+}
+
+/// Drop cached pages covering a destroyed DRM dumb buffer so reused handles start clean.
+/// Mirrors `PageCache::retire_inode`: clears obsolete dirty state under the page I/O lock
+/// and drops our cloned `Arc` BEFORE `remove_from_cache` so the strong refcount reaches 2.
+pub(crate) fn invalidate_drm_dumb_pages(offset: u64, size: u64) {
+    if size == 0 {
+        return;
+    }
+    let first_page = offset / mm::PAGE_SIZE as u64;
+    let last_page = offset.saturating_add(size).saturating_sub(1) / mm::PAGE_SIZE as u64;
+    let mut next = first_page;
+    while let Some(page) = mm::PAGE_CACHE.next_inode_page(DRM_CARD_PAGE_CACHE_ID, next, last_page) {
+        let page_index = page.index;
+        {
+            let _io = page.lock_io();
+            mm::PAGE_CACHE.clear_dirty(&page);
+        }
+        drop(page);
+        let _ = mm::PAGE_CACHE.remove_from_cache(DRM_CARD_PAGE_CACHE_ID, page_index);
+        match page_index.checked_add(1) {
+            Some(n) if n <= last_page => next = n,
+            _ => break,
+        }
+    }
+}
+
+pub(crate) fn drm_card_client_info(inode: &dyn Inode) -> Option<(u64, u64, bool)> {
+    inode
+        .as_any()
+        .downcast_ref::<DrmClientInode>()
+        .map(|client| {
+            (
+                client.owner_id,
+                client.opener_tgid,
+                client.was_master.load(Ordering::Acquire),
+            )
+        })
+}
+
+pub(crate) fn drm_card_mark_was_master(inode: &dyn Inode) {
+    if let Some(client) = inode.as_any().downcast_ref::<DrmClientInode>() {
+        client.was_master.store(true, Ordering::Release);
+    }
+}
+
+pub(crate) fn is_drm_card_inode(inode: &dyn Inode) -> bool {
+    inode.as_any().is::<DrmClientInode>() || inode.as_any().is::<DrmCardInode>()
+}
+
+/// `/dev/input/event1` (13:65) Linux `evdev` mouse/pointer input device.
+struct MouseEvdevDevInode {
+    fs_id: u64,
+    ino: u64,
+}
+
+impl MouseEvdevDevInode {
+    fn new(fs_id: u64) -> Self {
+        Self { fs_id, ino: 19 }
+    }
+}
+
+impl Inode for MouseEvdevDevInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::char_device(0o660),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: make_dev(
+                kernel_core::evdev::INPUT_DEV_MAJOR,
+                kernel_core::evdev::EVDEV_MOUSE_MINOR,
+            ),
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_path() {
+            let inode: Arc<dyn Inode> = self;
+            return Ok(prepared.finalize(inode, flags, false));
+        }
+        let endpoint = kernel_core::evdev::EvdevEndpoint::open_new_mouse()
+            .map_err(crate::devpts::syscall_to_fs_error)?;
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize_evdev(inode, flags, endpoint))
+    }
+    fn read_at(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        kernel_core::evdev::read_mouse_evdev(buf).map_err(crate::devpts::syscall_to_fs_error)
+    }
+    fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        kernel_core::evdev::write_mouse_evdev(data).map_err(crate::devpts::syscall_to_fs_error)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+pub(crate) fn is_mouse_evdev_inode(inode: &dyn Inode) -> bool {
+    inode.as_any().is::<MouseEvdevDevInode>()
+}
+
+/// `/dev/input/mice` (13:63) multiplexed legacy PS/2 3-byte mouse stream.
+struct InputMiceDevInode {
+    fs_id: u64,
+    ino: u64,
+}
+
+impl InputMiceDevInode {
+    fn new(fs_id: u64) -> Self {
+        Self { fs_id, ino: 20 }
+    }
+}
+
+impl Inode for InputMiceDevInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::char_device(0o660),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: make_dev(
+                kernel_core::evdev::INPUT_DEV_MAJOR,
+                kernel_core::evdev::INPUT_MICE_MINOR,
+            ),
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+    fn read_at(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        kernel_core::evdev::read_input_mice(buf).map_err(crate::devpts::syscall_to_fs_error)
+    }
+    fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        Ok(data.len())
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+static NEXT_AUDIO_OWNER_ID: AtomicU64 = AtomicU64::new(1);
+
+fn alloc_audio_owner_id() -> Result<u64, FsError> {
+    NEXT_AUDIO_OWNER_ID
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .map_err(|_| FsError::NoMem)
+}
+
+/// Per-open exclusive OSS `/dev/dsp` playback handle; releases stream ownership on `Drop`.
+struct AudioDspClientInode {
+    fs_id: u64,
+    ino: u64,
+    owner_id: u64,
+}
+
+impl Drop for AudioDspClientInode {
+    fn drop(&mut self) {
+        if drivers::audio::GLOBAL_AUDIO
+            .lock()
+            .is_playback_owner(self.owner_id)
+        {
+            let _ = drivers::audio::drain_audio_hardware();
+        }
+        drivers::audio::GLOBAL_AUDIO
+            .lock()
+            .release_playback_owner(self.owner_id);
+    }
+}
+
+impl Inode for AudioDspClientInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::char_device(0o660),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: make_dev(14, 3),
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Ok(0)
+    }
+    fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let mut audio = drivers::audio::GLOBAL_AUDIO.lock();
+        if !audio.is_playback_owner(self.owner_id) {
+            return Err(FsError::Busy);
+        }
+        let n = audio.write_pcm(data);
+        if n == 0 {
+            Err(FsError::Again)
+        } else {
+            Ok(n)
+        }
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// `/dev/dsp` (14:3) OSS PCM audio playback device.
+struct AudioDspDevInode {
+    fs_id: u64,
+    ino: u64,
+}
+
+impl AudioDspDevInode {
+    fn new(fs_id: u64) -> Self {
+        Self { fs_id, ino: 22 }
+    }
+}
+
+impl Inode for AudioDspDevInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::char_device(0o660),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: make_dev(14, 3),
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_path() {
+            let inode: Arc<dyn Inode> = self;
+            return Ok(prepared.finalize(inode, flags, false));
+        }
+        let owner_id = alloc_audio_owner_id()?;
+        if !drivers::audio::GLOBAL_AUDIO
+            .lock()
+            .try_acquire_playback_owner(owner_id)
+        {
+            return Err(FsError::Busy);
+        }
+        // On OOM, `Arc::try_new` drops `AudioDspClientInode`, whose `Drop` releases ownership.
+        let client = Arc::try_new(AudioDspClientInode {
+            fs_id: self.fs_id,
+            ino: self.ino,
+            owner_id,
+        })
+        .map_err(|_| FsError::NoMem)?;
+        let inode: Arc<dyn Inode> = client;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Err(FsError::BadFd)
+    }
+    fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::BadFd)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+pub(crate) fn audio_dsp_owner_id(inode: &dyn Inode) -> Option<u64> {
+    inode
+        .as_any()
+        .downcast_ref::<AudioDspClientInode>()
+        .map(|c| c.owner_id)
+}
+
+pub(crate) fn is_audio_dsp_inode(inode: &dyn Inode) -> bool {
+    inode.as_any().is::<AudioDspClientInode>() || inode.as_any().is::<AudioDspDevInode>()
+}
+
+/// `/dev/snd/controlC0` (116:0) ALSA mixer/card control device.
+struct AlsaControlDevInode {
+    fs_id: u64,
+    ino: u64,
+}
+
+impl AlsaControlDevInode {
+    fn new(fs_id: u64) -> Self {
+        Self { fs_id, ino: 23 }
+    }
+}
+
+impl Inode for AlsaControlDevInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::char_device(0o660),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: make_dev(116, 0),
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Ok(0)
+    }
+    fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::Invalid)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+pub(crate) fn is_alsa_control_inode(inode: &dyn Inode) -> bool {
+    inode.as_any().is::<AlsaControlDevInode>()
+}
+
+/// Per-open exclusive ALSA `/dev/snd/pcmC0D0p` playback handle; releases stream ownership on `Drop`.
+struct AlsaPcmClientInode {
+    fs_id: u64,
+    ino: u64,
+    owner_id: u64,
+}
+
+impl Drop for AlsaPcmClientInode {
+    fn drop(&mut self) {
+        if drivers::audio::GLOBAL_AUDIO
+            .lock()
+            .is_playback_owner(self.owner_id)
+        {
+            let _ = drivers::audio::drain_audio_hardware();
+        }
+        drivers::audio::GLOBAL_AUDIO
+            .lock()
+            .release_playback_owner(self.owner_id);
+    }
+}
+
+impl Inode for AlsaPcmClientInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::char_device(0o660),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: make_dev(116, 16),
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Ok(0)
+    }
+    fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let mut audio = drivers::audio::GLOBAL_AUDIO.lock();
+        if !audio.is_playback_owner(self.owner_id) {
+            return Err(FsError::Busy);
+        }
+        let n = audio.write_pcm(data);
+        if n == 0 {
+            Err(FsError::Again)
+        } else {
+            Ok(n)
+        }
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// `/dev/snd/pcmC0D0p` (116:16) ALSA PCM playback device.
+struct AlsaPcmDevInode {
+    fs_id: u64,
+    ino: u64,
+}
+
+impl AlsaPcmDevInode {
+    fn new(fs_id: u64) -> Self {
+        Self { fs_id, ino: 24 }
+    }
+}
+
+impl Inode for AlsaPcmDevInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::char_device(0o660),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: make_dev(116, 16),
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_path() {
+            let inode: Arc<dyn Inode> = self;
+            return Ok(prepared.finalize(inode, flags, false));
+        }
+        let owner_id = alloc_audio_owner_id()?;
+        if !drivers::audio::GLOBAL_AUDIO
+            .lock()
+            .try_acquire_playback_owner(owner_id)
+        {
+            return Err(FsError::Busy);
+        }
+        let client = Arc::try_new(AlsaPcmClientInode {
+            fs_id: self.fs_id,
+            ino: self.ino,
+            owner_id,
+        })
+        .map_err(|_| FsError::NoMem)?;
+        let inode: Arc<dyn Inode> = client;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Err(FsError::BadFd)
+    }
+    fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::BadFd)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+pub(crate) fn alsa_pcm_owner_id(inode: &dyn Inode) -> Option<u64> {
+    inode
+        .as_any()
+        .downcast_ref::<AlsaPcmClientInode>()
+        .map(|c| c.owner_id)
+}
+
+pub(crate) fn is_alsa_pcm_inode(inode: &dyn Inode) -> bool {
+    inode.as_any().is::<AlsaPcmClientInode>() || inode.as_any().is::<AlsaPcmDevInode>()
+}
+
+/// `/dev/vsock` (10:241) Linux VirtIO-vsock misc device (`IOCTL_VM_SOCKETS_GET_LOCAL_CID`).
+struct VsockDevInode {
+    fs_id: u64,
+    ino: u64,
+}
+
+impl VsockDevInode {
+    fn new(fs_id: u64) -> Self {
+        Self { fs_id, ino: 25 }
+    }
+}
+
+impl Inode for VsockDevInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::char_device(0o666),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: make_dev(10, 241),
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Err(FsError::Invalid)
+    }
+    fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::Invalid)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+pub(crate) fn is_vsock_dev_inode(inode: &dyn Inode) -> bool {
+    inode.as_any().is::<VsockDevInode>()
+}
+
+/// `/dev/mapper/control` (10:236) Linux Device-Mapper control misc device.
+struct DmControlDevInode {
+    fs_id: u64,
+    ino: u64,
+}
+
+impl DmControlDevInode {
+    fn new(fs_id: u64) -> Self {
+        Self { fs_id, ino: 27 }
+    }
+}
+
+impl Inode for DmControlDevInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::char_device(0o600),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: make_dev(10, 236),
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Err(FsError::Invalid)
+    }
+    fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::Invalid)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+pub(crate) fn is_dm_control_inode(inode: &dyn Inode) -> bool {
+    inode.as_any().is::<DmControlDevInode>()
+}
+
+/// `/dev/rtc0` (254:0) Linux MC146818 CMOS Real-Time Clock character device.
+struct RtcDevInode {
+    fs_id: u64,
+    ino: u64,
+}
+
+impl RtcDevInode {
+    fn new(fs_id: u64) -> Self {
+        Self { fs_id, ino: 28 }
+    }
+}
+
+impl Inode for RtcDevInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::char_device(0o644),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: make_dev(254, 0),
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Ok(0)
+    }
+    fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::Invalid)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+pub(crate) fn is_rtc_dev_inode(inode: &dyn Inode) -> bool {
+    inode.as_any().is::<RtcDevInode>()
+}
+
+/// `/dev/watchdog` (10:130) Linux hardware watchdog timer character device.
+struct WatchdogDevInode {
+    fs_id: u64,
+    ino: u64,
+}
+
+impl WatchdogDevInode {
+    fn new(fs_id: u64) -> Self {
+        Self { fs_id, ino: 29 }
+    }
+}
+
+impl Inode for WatchdogDevInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::char_device(0o600),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: make_dev(10, 130),
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if !flags.is_path() {
+            if !crate::dev_ioctls::caller_is_dev_admin() {
+                return Err(FsError::PermDenied);
+            }
+            drivers::bus::GLOBAL_HW_WATCHDOG.lock().enable();
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Err(FsError::Invalid)
+    }
+    fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        if !crate::dev_ioctls::caller_is_dev_admin() {
+            return Err(FsError::PermDenied);
+        }
+        let mut wdt = drivers::bus::GLOBAL_HW_WATCHDOG.lock();
+        if data.contains(&b'V') {
+            let _ = wdt.disable();
+        } else {
+            wdt.ping();
+        }
+        Ok(data.len())
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+pub(crate) fn is_watchdog_dev_inode(inode: &dyn Inode) -> bool {
+    inode.as_any().is::<WatchdogDevInode>()
+}
+
 /// `/dev/input/event0` (13:64) Linux `evdev` keyboard input character device inode.
 struct EvdevDevInode {
     fs_id: u64,
@@ -1219,6 +2687,609 @@ impl Inode for EvdevDevInode {
 
     fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
         Err(FsError::Io)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// `/dev/fd` directory exposing the current process's open file descriptors.
+struct DevFdDirInode {
+    fs_id: u64,
+    ino: u64,
+}
+
+impl DevFdDirInode {
+    fn new(fs_id: u64) -> Self {
+        Self { fs_id, ino: 31 }
+    }
+
+    fn lookup_fd(&self, name: &str) -> Result<Arc<dyn Inode>, FsError> {
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(FsError::NotFound);
+        }
+        let fd_num: i32 = name.parse().map_err(|_| FsError::NotFound)?;
+        if fd_num < 0 {
+            return Err(FsError::NotFound);
+        }
+        let pid = kernel_core::current_pid().ok_or(FsError::NotFound)?;
+        let exists = kernel_core::process::with_current_process_locked(pid, |proc| {
+            proc.get_fd(fd_num).is_some()
+        })
+        .unwrap_or(false);
+        if !exists {
+            return Err(FsError::NotFound);
+        }
+        let entry = Arc::try_new(DevFdEntryInode {
+            fs_id: self.fs_id,
+            ino: 0x0001_0000_0000u64 | (fd_num as u64),
+            fd_num,
+        })
+        .map_err(|_| FsError::NoMem)?;
+        Ok(entry)
+    }
+}
+
+impl Inode for DevFdDirInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::directory(0o555),
+            nlink: 2,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() {
+            return Err(FsError::IsDir);
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+
+    fn is_dir(&self) -> bool {
+        true
+    }
+
+    fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
+        let Some(pid) = kernel_core::current_pid() else {
+            return Ok(None);
+        };
+        let min_fd = i32::try_from(offset).unwrap_or(i32::MAX);
+        let next_fd = kernel_core::process::with_current_process_locked(pid, |proc| {
+            proc.next_open_fd_from(min_fd)
+        })
+        .flatten();
+        let Some(fd_num) = next_fd else {
+            return Ok(None);
+        };
+        let next_offset = (fd_num as usize).saturating_add(1);
+        let mut digits = [0u8; 10];
+        let mut n = fd_num as u32;
+        let mut pos = digits.len();
+        loop {
+            pos -= 1;
+            digits[pos] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        let s = core::str::from_utf8(&digits[pos..]).unwrap_or("0");
+        let mut name = String::new();
+        name.try_reserve(s.len()).map_err(|_| FsError::NoMem)?;
+        // lint-fallible: PREALLOCATED(try_reserve(s.len()) directly above)
+        name.push_str(s);
+        Ok(Some((
+            next_offset,
+            DirEntry {
+                name,
+                ino: 0x0001_0000_0000u64 | (fd_num as u64),
+                file_type: crate::FileType::Symlink,
+            },
+        )))
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// Resolved magic-link target of a `/dev/fd/<N>` entry during VFS path traversal.
+pub(crate) enum DevFdMagicTarget {
+    /// Normal mounted VFS `(mount, inode)` (regular file, directory, named FIFO, device, etc.).
+    VfsPath {
+        mount: Arc<crate::path::Mount>,
+        inode: Arc<dyn Inode>,
+        parent_dir: Option<Arc<dyn Inode>>,
+    },
+    /// Special/non-mounted FD target (anonymous pipe, PTY, tun/tap, `/dev/fuse`, evdev, etc.)
+    /// represented by a non-symlink devfs target inode.
+    Special(Arc<dyn Inode>),
+}
+
+/// `/dev/fd/<N>` magic-link entry referencing the current process's open FD `N`.
+pub(crate) struct DevFdEntryInode {
+    fs_id: u64,
+    ino: u64,
+    fd_num: i32,
+}
+
+impl DevFdEntryInode {
+    /// Follow `/dev/fd/<N>` as a Linux magic link to either its pinned `(mount, inode)`
+    /// or a non-symlink special-target inode, without performing cross-filesystem I/O
+    /// while VFS topology locks are held.
+    pub(crate) fn resolve_magic_target(&self) -> Result<DevFdMagicTarget, FsError> {
+        let pid = kernel_core::current_pid().ok_or(FsError::NotFound)?;
+        let cloned = kernel_core::process::with_current_process_locked(pid, |proc| {
+            proc.get_fd(self.fd_num)
+                .and_then(|d| d.try_clone_box().ok())
+        })
+        .flatten()
+        .ok_or(FsError::NotFound)?;
+        if let Some(src_fh) = cloned.as_any().downcast_ref::<crate::traits::FileHandle>() {
+            if src_fh.inode.as_any().is::<DevFdEntryInode>() {
+                return Err(FsError::SymlinkLoop);
+            }
+            if src_fh.inode.as_any().is::<DevFdSpecialTargetInode>()
+                || src_fh.inode.as_any().is::<DevFdPathInode>()
+            {
+                return Ok(DevFdMagicTarget::Special(Arc::clone(&src_fh.inode)));
+            }
+            if !src_fh.has_special_endpoint() {
+                if let Some(mount) = src_fh.pinned_mount() {
+                    return Ok(DevFdMagicTarget::VfsPath {
+                        mount: Arc::clone(mount),
+                        inode: Arc::clone(&src_fh.inode),
+                        parent_dir: src_fh.pinned_parent().cloned(),
+                    });
+                }
+            }
+        }
+        let target_ino = cloned
+            .pipe_id()
+            .map(|id| 0x0003_0000_0000u64 | (id & 0xFFFF_FFFF))
+            .unwrap_or(self.ino | 0x0002_0000_0000u64);
+        let special = Arc::try_new(DevFdSpecialTargetInode {
+            fs_id: self.fs_id,
+            ino: target_ino,
+            pinned: cloned,
+        })
+        .map_err(|_| FsError::NoMem)?;
+        Ok(DevFdMagicTarget::Special(special))
+    }
+}
+
+struct StackLinkBuf {
+    buf: [u8; 96],
+    len: usize,
+}
+
+impl StackLinkBuf {
+    const fn new() -> Self {
+        Self {
+            buf: [0u8; 96],
+            len: 0,
+        }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl core::fmt::Write for StackLinkBuf {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let avail = self.buf.len().saturating_sub(self.len);
+        let take = s.len().min(avail);
+        self.buf[self.len..self.len + take].copy_from_slice(&s.as_bytes()[..take]);
+        self.len += take;
+        Ok(())
+    }
+}
+
+impl Inode for DevFdEntryInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn is_dir(&self) -> bool {
+        false
+    }
+
+    fn is_symlink(&self) -> bool {
+        true
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        let pid = kernel_core::current_pid().ok_or(FsError::NotFound)?;
+        let (acc, write_sealed) = kernel_core::process::with_current_process_locked(pid, |proc| {
+            proc.get_fd(self.fd_num).map(|d| {
+                let acc = d.status_flags().unwrap_or(0) & 3;
+                let sealed = (d.fcntl_get_seals().unwrap_or(0) & 0x08) != 0;
+                (acc, sealed)
+            })
+        })
+        .flatten()
+        .ok_or(FsError::NotFound)?;
+        let (uid, gid) = match crate::context::active_operation_creds(pid) {
+            Some(creds) => creds,
+            None => kernel_core::process::current_host_fsuid_fsgid().unwrap_or((0, 0)),
+        };
+        // Keep `/dev/fd/<N>` link metadata strictly local to devfs (`S_IFLNK`, `st_size == 0`)
+        // so `lstat` and link classification never invoke cross-filesystem `stat()` (e.g. FUSE)
+        // under VFS topology locks.
+        let perm = match acc {
+            1 if !write_sealed => 0o300,
+            2 if !write_sealed => 0o700,
+            _ => 0o500,
+        };
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::new(crate::FileType::Symlink, perm),
+            nlink: 1,
+            uid,
+            gid,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        // Following opens traverse the magic link in `path.rs`; direct `open()` on
+        // `DevFdEntryInode` is only reached for `O_PATH | O_NOFOLLOW`.
+        if flags.is_path() && flags.is_nofollow() {
+            let inode: Arc<dyn Inode> = self;
+            return Ok(prepared.finalize(inode, flags, false));
+        }
+        Err(FsError::SymlinkLoop)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        use core::fmt::Write;
+        let pid = kernel_core::current_pid().ok_or(FsError::NotFound)?;
+        let cloned = kernel_core::process::with_current_process_locked(pid, |proc| {
+            proc.get_fd(self.fd_num)
+                .and_then(|d| d.try_clone_box().ok())
+        })
+        .flatten()
+        .ok_or(FsError::NotFound)?;
+        if let Some(src_fh) = cloned.as_any().downcast_ref::<crate::traits::FileHandle>() {
+            if !src_fh.inode.as_any().is::<DevFdEntryInode>()
+                && !src_fh.inode.as_any().is::<DevFdSpecialTargetInode>()
+                && !src_fh.inode.as_any().is::<DevFdPathInode>()
+            {
+                if let Ok(Some(rendered)) = crate::manager::VFS.render_fd_handle_path(src_fh) {
+                    let bytes = rendered.as_bytes();
+                    let off = offset as usize;
+                    if off >= bytes.len() {
+                        return Ok(0);
+                    }
+                    let n = (bytes.len() - off).min(buf.len());
+                    buf[..n].copy_from_slice(&bytes[off..off + n]);
+                    return Ok(n);
+                }
+            }
+        }
+        let mut target = StackLinkBuf::new();
+        if let Some(pipe_id) = cloned.pipe_id() {
+            let _ = write!(target, "pipe:[{}]", pipe_id);
+        } else if let Some(src_fh) = cloned.as_any().downcast_ref::<crate::traits::FileHandle>() {
+            if let Some(inner) = src_fh.inode.as_any().downcast_ref::<DevFdEntryInode>() {
+                let _ = write!(target, "/dev/fd/{}", inner.fd_num);
+            } else if let Some(path_ino) = src_fh.inode.as_any().downcast_ref::<DevFdPathInode>() {
+                if path_ino.file_type == crate::FileType::Fifo {
+                    let _ = write!(target, "pipe:[{}]", path_ino.ino & 0xFFFF_FFFF);
+                } else {
+                    let _ = write!(target, "anon_inode:[{}]", path_ino.ino);
+                }
+            } else {
+                let _ = write!(
+                    target,
+                    "inode:[{}:{}]",
+                    src_fh.inode.fs_id(),
+                    src_fh.inode.ino()
+                );
+            }
+        } else {
+            let _ = write!(target, "anon_inode:[{}]", cloned.type_name());
+        }
+        let bytes = target.as_bytes();
+        let off = offset as usize;
+        if off >= bytes.len() {
+            return Ok(0);
+        }
+        let n = (bytes.len() - off).min(buf.len());
+        buf[..n].copy_from_slice(&bytes[off..off + n]);
+        Ok(n)
+    }
+
+    fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::Invalid)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// Stable metadata-only inode pinned inside an `O_PATH` descriptor opened through
+/// `/dev/fd/<N>` on an anonymous non-VFS object (pipe, socket, eventfd, etc.).
+/// Retains no live fd number or pipe reader/writer refcount so `fstat()` stays
+/// accurate even after the original fd closes or its slot is reused.
+pub(crate) struct DevFdPathInode {
+    fs_id: u64,
+    ino: u64,
+    file_type: crate::FileType,
+    perm: u16,
+    uid: u32,
+    gid: u32,
+    size: u64,
+}
+
+impl Inode for DevFdPathInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn is_dir(&self) -> bool {
+        false
+    }
+
+    fn is_symlink(&self) -> bool {
+        false
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::new(self.file_type, self.perm),
+            nlink: 1,
+            uid: self.uid,
+            gid: self.gid,
+            rdev: 0,
+            size: self.size,
+            blksize: 4096,
+            blocks: self.size.div_ceil(512),
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_path() {
+            if flags.is_directory() {
+                return Err(FsError::NotDir);
+            }
+            let inode: Arc<dyn Inode> = self;
+            return Ok(prepared.finalize(inode, flags, false));
+        }
+        Err(FsError::BadFd)
+    }
+
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Err(FsError::Invalid)
+    }
+
+    fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::Invalid)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// Non-symlink target inode returned after following `/dev/fd/<N>` for a special or
+/// non-mounted descriptor (anonymous pipe, PTY, tun/tap, `/dev/fuse`, evdev, etc.).
+/// Pins the resolved `FileDescriptor` directly so `stat()` and `open()` never
+/// depend on `fd_num` slot reuse or recurse back into `proc.get_fd()`.
+pub(crate) struct DevFdSpecialTargetInode {
+    fs_id: u64,
+    ino: u64,
+    pinned: FileDescriptor,
+}
+
+impl Inode for DevFdSpecialTargetInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn is_dir(&self) -> bool {
+        false
+    }
+
+    fn is_symlink(&self) -> bool {
+        false
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        let cloned = &self.pinned;
+        if let Some(src_fh) = cloned.as_any().downcast_ref::<crate::traits::FileHandle>() {
+            if !src_fh.inode.as_any().is::<DevFdEntryInode>()
+                && !src_fh.inode.as_any().is::<DevFdSpecialTargetInode>()
+            {
+                return src_fh.inode.stat();
+            }
+        }
+        let (uid, gid) =
+            match kernel_core::current_pid().and_then(crate::context::active_operation_creds) {
+                Some(creds) => creds,
+                None => kernel_core::process::current_host_fsuid_fsgid().unwrap_or((0, 0)),
+            };
+        let acc = cloned.status_flags().unwrap_or(0) & 3;
+        let write_sealed = (cloned.fcntl_get_seals().unwrap_or(0) & 0x08) != 0;
+        let perm = if acc != 0 && !write_sealed {
+            0o600
+        } else {
+            0o400
+        };
+        let (file_type, size) = if cloned.pipe_id().is_some() {
+            (crate::FileType::Fifo, 0)
+        } else {
+            (
+                crate::FileType::Regular,
+                cloned.stat().map(|s| s.size.max(0) as u64).unwrap_or(0),
+            )
+        };
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::new(file_type, perm),
+            nlink: 1,
+            uid,
+            gid,
+            rdev: 0,
+            size,
+            blksize: 4096,
+            blocks: size.div_ceil(512),
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let pinned = &self.pinned;
+
+        // Following `O_PATH` opens must return a path-only description without granting
+        // read/write capabilities on an underlying anonymous pipe or PTY endpoint, and
+        // without retaining a live fd number or pipe reader/writer refcount.
+        if flags.is_path() {
+            if let Some(src_fh) = pinned.as_any().downcast_ref::<crate::traits::FileHandle>() {
+                if !src_fh.inode.as_any().is::<DevFdEntryInode>()
+                    && !src_fh.inode.as_any().is::<DevFdSpecialTargetInode>()
+                {
+                    let prepared = prepared.rebind_from_handle(src_fh, flags)?;
+                    return Ok(prepared.finalize(Arc::clone(&src_fh.inode), flags, false));
+                }
+            }
+            if flags.is_directory() {
+                return Err(FsError::NotDir);
+            }
+            let st = self.stat()?;
+            let path_inode: Arc<dyn Inode> = Arc::try_new(DevFdPathInode {
+                fs_id: self.fs_id,
+                ino: self.ino,
+                file_type: st.mode.file_type,
+                perm: st.mode.perm,
+                uid: st.uid,
+                gid: st.gid,
+                size: st.size,
+            })
+            .map_err(|_| FsError::NoMem)?;
+            return Ok(prepared.finalize(path_inode, flags, false));
+        }
+
+        let acc = pinned.status_flags().unwrap_or(0) & 3;
+        let write_sealed = (pinned.fcntl_get_seals().unwrap_or(0) & 0x08) != 0;
+        if flags.is_writable() && (acc == 0 || write_sealed) {
+            return Err(FsError::PermDenied);
+        }
+        if flags.is_readable() && acc == 1 {
+            return Err(FsError::PermDenied);
+        }
+        if let Some(src_fh) = pinned.as_any().downcast_ref::<crate::traits::FileHandle>() {
+            if src_fh.inode.as_any().is::<DevFdEntryInode>()
+                || src_fh.inode.as_any().is::<DevFdSpecialTargetInode>()
+                || src_fh.inode.as_any().is::<DevFdPathInode>()
+                || src_fh.flags().is_path()
+            {
+                return Err(FsError::BadFd);
+            }
+            let prepared = prepared.rebind_from_handle(src_fh, flags)?;
+            if !src_fh.has_special_endpoint() {
+                return Arc::clone(&src_fh.inode).open(flags, prepared);
+            }
+            // Finalize a fresh open file description with independent mutable status
+            // flags (`O_NONBLOCK`, `F_SETFL`) while retaining `src_fh`'s endpoint.
+            return Ok(prepared.finalize_reopened_special(src_fh, flags));
+        }
+        if flags.is_directory() {
+            return Err(FsError::NotDir);
+        }
+        let fresh = pinned.try_clone_box().map_err(|()| FsError::NoMem)?;
+        drop(prepared);
+        Ok(fresh)
+    }
+
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Err(FsError::Invalid)
+    }
+
+    fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::Invalid)
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -1322,10 +3393,65 @@ pub(crate) fn decode_linux_dev(rdev: u64) -> (u32, u32) {
 
 /// Extract the backing [`BlockDevice`] handle from a `devfs` block-device inode.
 pub(crate) fn block_device_from_inode(inode: &dyn Inode) -> Option<Arc<dyn BlockDevice>> {
-    inode
-        .as_any()
-        .downcast_ref::<BlockDevInode>()
-        .map(|bdev| bdev.device.clone())
+    if let Some(bdev) = inode.as_any().downcast_ref::<BlockDevInode>() {
+        return Some(bdev.device.clone());
+    }
+    if let Some(dm_open) = inode.as_any().downcast_ref::<DmOpenBlockDevInode>() {
+        return Some(dm_open.inner.device.clone());
+    }
+    None
+}
+
+/// Per-open device-mapper block handle tracking active open holders until `Drop`.
+struct DmOpenBlockDevInode {
+    inner: Arc<BlockDevInode>,
+}
+
+impl Drop for DmOpenBlockDevInode {
+    fn drop(&mut self) {
+        if let Some(dm) = self.inner.device.as_dm_device() {
+            dm.dec_open_holders();
+        }
+    }
+}
+
+impl Inode for DmOpenBlockDevInode {
+    fn ino(&self) -> u64 {
+        self.inner.ino()
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.inner.fs_id()
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        self.inner.stat()
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        self.inner.read_at(offset, buf)
+    }
+
+    fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        self.inner.write_at(offset, data)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
 }
 
 /// Block device inode (/dev/vdX, /dev/sdX, etc.)
@@ -1403,15 +3529,36 @@ impl Inode for BlockDevInode {
         } else {
             None
         };
-        let inode: Arc<dyn Inode> = self;
         if let Some(guard) = loop_guard {
-            Ok(prepared.finalize_loop_dev(inode, flags, guard))
-        } else {
-            Ok(prepared.finalize(inode, flags, true))
+            let inode: Arc<dyn Inode> = self;
+            return Ok(prepared.finalize_loop_dev(inode, flags, guard));
         }
+        if !flags.is_path() {
+            if let Some(dm) = self.device.as_dm_device() {
+                dm.inc_open_holders().map_err(|_| FsError::Busy)?;
+                // On OOM, `Arc::try_new` drops `DmOpenBlockDevInode`, whose `Drop`
+                // releases the single acquired open-holder reference.
+                let opened = Arc::try_new(DmOpenBlockDevInode {
+                    inner: Arc::clone(&self),
+                })
+                .map_err(|_| FsError::NoMem)?;
+                let inode: Arc<dyn Inode> = opened;
+                return Ok(prepared.finalize(inode, flags, true));
+            }
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        if let Some(res) = self.device.read_bytes_at(offset, buf) {
+            return res.map_err(|e| match e {
+                block::BlockError::NoMem => FsError::NoMem,
+                block::BlockError::Invalid => FsError::Invalid,
+                block::BlockError::Busy => FsError::Busy,
+                _ => FsError::Io,
+            });
+        }
         let geometry = self.device.geometry().map_err(|_| FsError::Invalid)?;
         let sector_size = u64::from(geometry.sector_size());
         let capacity_bytes = geometry.capacity_bytes();
@@ -1472,6 +3619,16 @@ impl Inode for BlockDevInode {
     }
 
     fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        if let Some(res) = self.device.write_bytes_at(offset, data) {
+            return res.map_err(|e| match e {
+                block::BlockError::TooLarge => FsError::NoSpace,
+                block::BlockError::ReadOnly => FsError::ReadOnly,
+                block::BlockError::NoMem => FsError::NoMem,
+                block::BlockError::Invalid => FsError::Invalid,
+                block::BlockError::Busy => FsError::Busy,
+                _ => FsError::Io,
+            });
+        }
         let geometry = self.device.geometry().map_err(|_| FsError::Invalid)?;
         let sector_size = u64::from(geometry.sector_size());
         let capacity_bytes = geometry.capacity_bytes();
@@ -1893,5 +4050,89 @@ pub(crate) mod block_geometry_tests {
         assert!(tty
             .open(OpenFlags::new(OpenFlags::O_PATH), prepared_path)
             .is_ok());
+    }
+
+    #[test]
+    fn devfs_exposes_graphics_input_audio_vsock_dm_rtc_watchdog_and_shm() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let devfs = DevFs::new();
+        let root = devfs.root_inode();
+
+        // /dev/fb0 (29:0) & /dev/dri/card0 (226:0)
+        let fb0 = devfs.lookup(&root, "fb0").expect("/dev/fb0");
+        assert!(fb0.stat().unwrap().mode.is_char_device());
+        assert_eq!(fb0.stat().unwrap().rdev, make_dev(29, 0));
+        assert!(fb0.is_mmap_capable());
+
+        let dri = devfs.lookup(&root, "dri").expect("/dev/dri");
+        let card0 = devfs.lookup(&dri, "card0").expect("/dev/dri/card0");
+        assert_eq!(card0.stat().unwrap().rdev, make_dev(226, 0));
+        assert!(card0.is_mmap_capable());
+
+        // /dev/input/{event0,event1,mice}
+        let input = devfs.lookup(&root, "input").expect("/dev/input");
+        assert_eq!(
+            devfs.lookup(&input, "event1").unwrap().stat().unwrap().rdev,
+            make_dev(13, 65)
+        );
+        assert_eq!(
+            devfs.lookup(&input, "mice").unwrap().stat().unwrap().rdev,
+            make_dev(13, 63)
+        );
+
+        // /dev/dsp (14:3) & /dev/snd/{controlC0,pcmC0D0p}
+        assert_eq!(
+            devfs.lookup(&root, "dsp").unwrap().stat().unwrap().rdev,
+            make_dev(14, 3)
+        );
+        let snd = devfs.lookup(&root, "snd").expect("/dev/snd");
+        assert_eq!(
+            devfs
+                .lookup(&snd, "controlC0")
+                .unwrap()
+                .stat()
+                .unwrap()
+                .rdev,
+            make_dev(116, 0)
+        );
+        assert_eq!(
+            devfs.lookup(&snd, "pcmC0D0p").unwrap().stat().unwrap().rdev,
+            make_dev(116, 16)
+        );
+
+        // /dev/vsock (10:241), /dev/mapper/control (10:236), /dev/rtc0 (254:0), /dev/watchdog (10:130)
+        assert_eq!(
+            devfs.lookup(&root, "vsock").unwrap().stat().unwrap().rdev,
+            make_dev(10, 241)
+        );
+        let mapper = devfs.lookup(&root, "mapper").expect("/dev/mapper");
+        assert_eq!(
+            devfs
+                .lookup(&mapper, "control")
+                .unwrap()
+                .stat()
+                .unwrap()
+                .rdev,
+            make_dev(10, 236)
+        );
+        assert_eq!(
+            devfs.lookup(&root, "rtc0").unwrap().stat().unwrap().rdev,
+            make_dev(254, 0)
+        );
+        assert_eq!(
+            devfs
+                .lookup(&root, "watchdog")
+                .unwrap()
+                .stat()
+                .unwrap()
+                .rdev,
+            make_dev(10, 130)
+        );
+
+        // /dev/shm mountpoint directory and /dev/tty0 (4:0)
+        let shm = devfs.lookup(&root, "shm").expect("/dev/shm");
+        assert!(shm.stat().unwrap().mode.is_dir());
+        let tty0 = devfs.lookup(&root, "tty0").expect("/dev/tty0");
+        assert_eq!(tty0.stat().unwrap().rdev, make_dev(4, 0));
     }
 }

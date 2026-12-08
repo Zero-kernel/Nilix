@@ -530,9 +530,14 @@ pub trait BlockDevice: Send + Sync {
         BLOCK_DEV_MAJOR
     }
 
-    /// Optional explicit minor number (e.g. `N` for `/dev/loopN`). When `None`,
+    /// Optional explicit minor number (e.g. `N` for `/dev/loopN` or `/dev/dm-N`). When `None`,
     /// consumers use the registry-assigned minor.
     fn dev_minor_override(&self) -> Option<u32> {
+        None
+    }
+
+    /// Downcast helper for device-mapper cycle detection across stacked `DmDevice` targets.
+    fn as_dm_device(&self) -> Option<&crate::dm::DmDevice> {
         None
     }
 
@@ -574,6 +579,18 @@ pub trait BlockDevice: Send + Sync {
     fn write_sync(&self, sector: u64, buf: &[u8]) -> Result<usize, BlockError> {
         let _ = (sector, buf);
         Err(BlockError::NotSupported)
+    }
+
+    /// Optional atomic byte-addressed read for devices whose geometry or table
+    /// mapping can change dynamically (e.g., device-mapper).
+    fn read_bytes_at(&self, _offset: u64, _buf: &mut [u8]) -> Option<Result<usize, BlockError>> {
+        None
+    }
+
+    /// Optional atomic byte-addressed write (including partial-sector RMW) for
+    /// devices whose geometry or table mapping can change dynamically.
+    fn write_bytes_at(&self, _offset: u64, _data: &[u8]) -> Option<Result<usize, BlockError>> {
+        None
     }
 
     /// Synchronously submit multiple independent write requests that may
@@ -904,6 +921,23 @@ impl BlockDeviceRegistry {
             .map(|registered| Arc::clone(&registered.device))
     }
 
+    /// Look up a device by `(major, minor)` pair, honoring `dev_minor_override()`.
+    pub fn get_by_major_minor(&self, major: u32, minor: u32) -> Option<Arc<dyn BlockDevice>> {
+        let devices = self.devices.read();
+        devices
+            .iter()
+            .flatten()
+            .find(|registered| {
+                registered.device.dev_major() == major
+                    && registered
+                        .device
+                        .dev_minor_override()
+                        .unwrap_or(registered.minor)
+                        == minor
+            })
+            .map(|registered| Arc::clone(&registered.device))
+    }
+
     /// Get list of all registered device names.
     pub fn list_devices(&self) -> Result<Vec<String>, BlockError> {
         let devices = self.devices.read();
@@ -973,9 +1007,112 @@ pub fn get_device(name: &str) -> Option<Arc<dyn BlockDevice>> {
     BLOCK_REGISTRY.get_by_name(name)
 }
 
+// ============================================================================
+// Per-Device Block I/O Scheduler Selection (`mq-deadline` / `none`)
+// ============================================================================
+
+/// Active block I/O scheduler algorithm for a registered block device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockSchedulerKind {
+    MqDeadline,
+    None,
+}
+
+impl BlockSchedulerKind {
+    pub const fn as_sysfs_str(self) -> &'static str {
+        match self {
+            Self::None => "[none]\n",
+            Self::MqDeadline => "[mq-deadline] none\n",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "none" => Some(Self::None),
+            "mq-deadline" => Some(Self::MqDeadline),
+            _ => None,
+        }
+    }
+}
+
+struct DeviceQueuePolicy {
+    name: String,
+    scheduler: BlockSchedulerKind,
+    config: mq_deadline::MqDeadlineConfig,
+    nr_requests: u32,
+}
+
+static BLOCK_QUEUE_POLICIES: Mutex<Vec<DeviceQueuePolicy>> = Mutex::new(Vec::new());
+
+/// Query the active `/sys/block/<dev>/queue/scheduler` string for `name`.
+/// Block drivers currently execute direct synchronous submission (`none`).
+pub fn get_device_scheduler_sysfs(name: &str) -> &'static str {
+    let policies = BLOCK_QUEUE_POLICIES.lock();
+    policies
+        .iter()
+        .find(|p| p.name == name)
+        .map(|p| p.scheduler.as_sysfs_str())
+        .unwrap_or(BlockSchedulerKind::None.as_sysfs_str())
+}
+
+/// Validate `/sys/block/<dev>/queue/scheduler` selection for `name`.
+/// Only `"none"` is supported on direct-submission queues; requesting an unwired
+/// elevator fails honestly with `BlockError::NotSupported`.
+pub fn set_device_scheduler(name: &str, sched_str: &str) -> Result<BlockSchedulerKind, BlockError> {
+    if get_device(name).is_none() {
+        return Err(BlockError::NotFound);
+    }
+    let kind = BlockSchedulerKind::parse(sched_str).ok_or(BlockError::Invalid)?;
+    if kind != BlockSchedulerKind::None {
+        return Err(BlockError::NotSupported);
+    }
+    let mut policies = BLOCK_QUEUE_POLICIES.lock();
+    if let Some(p) = policies.iter_mut().find(|p| p.name == name) {
+        p.scheduler = kind;
+        return Ok(kind);
+    }
+    let mut owned = String::new();
+    owned
+        .try_reserve_exact(name.len())
+        .map_err(|_| BlockError::NoMem)?;
+    owned.push_str(name);
+    policies.push(DeviceQueuePolicy {
+        name: owned,
+        scheduler: kind,
+        config: mq_deadline::MqDeadlineConfig::default(),
+        nr_requests: 128,
+    });
+    Ok(kind)
+}
+
+/// Query `/sys/block/<dev>/queue/nr_requests` for `name`.
+pub fn get_device_nr_requests(name: &str) -> u32 {
+    let policies = BLOCK_QUEUE_POLICIES.lock();
+    policies
+        .iter()
+        .find(|p| p.name == name)
+        .map(|p| p.nr_requests)
+        .unwrap_or(128)
+}
+
+/// Query active `mq-deadline` configuration for `name`.
+pub fn get_device_mq_deadline_config(name: &str) -> mq_deadline::MqDeadlineConfig {
+    let policies = BLOCK_QUEUE_POLICIES.lock();
+    policies
+        .iter()
+        .find(|p| p.name == name)
+        .map(|p| p.config)
+        .unwrap_or_default()
+}
+
 /// Get a block device by minor number.
 pub fn get_device_by_minor(minor: u32) -> Option<Arc<dyn BlockDevice>> {
     BLOCK_REGISTRY.get_by_minor(minor)
+}
+
+/// Get a block device by `(major, minor)` device numbers (matching devfs `rdev`).
+pub fn get_device_by_major_minor(major: u32, minor: u32) -> Option<Arc<dyn BlockDevice>> {
+    BLOCK_REGISTRY.get_by_major_minor(major, minor)
 }
 
 /// Get the minor number for a registered block device by name.

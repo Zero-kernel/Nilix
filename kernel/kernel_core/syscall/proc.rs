@@ -917,7 +917,7 @@ pub(super) fn sys_clone(
         // Fallible fd_table snapshot (bounded by MAX_FD).
         // Both snapshots come from one fd-table critical section.
         let (fd_snapshot, cloexec_snapshot): (
-            Vec<(i32, crate::process::FileDescriptor)>,
+            Vec<(i32, crate::process::FileDescriptor, bool)>,
             Vec<i32>,
         ) = if share_files {
             // A shared table needs neither lock nor copy.
@@ -941,7 +941,8 @@ pub(super) fn sys_clone(
                             break;
                         }
                     };
-                    snap.push((fd, cloned));
+                    let is_appraised = parent_files.is_appraised_script_fd(fd);
+                    snap.push((fd, cloned, is_appraised));
                 }
                 if clone_failed {
                     // Socket/FileOps destructors may acquire foreign locks; never
@@ -1933,13 +1934,16 @@ pub(super) fn sys_clone(
                 cleanup_unscheduled_process(child_pid);
                 return Err(SyscallError::ENOMEM);
             }
-            for (fd, desc) in parent_fd_table_snapshot {
+            for (fd, desc, is_appraised) in parent_fd_table_snapshot {
                 if child_files
                     .fd_table
                     .insert_unique_reserved(fd, desc)
                     .is_err()
                 {
                     panic!("prepared CLONE_FILES descriptor slot disappeared");
+                }
+                if is_appraised {
+                    child_files.set_appraised_script_fd(fd, true);
                 }
             }
             // Inherit the close-on-exec marks captured under the

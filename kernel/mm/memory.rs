@@ -118,6 +118,7 @@ pub fn validate_framebuffer_region(
         _ => return false,
     };
     let count = map_info.size / map_info.descriptor_size;
+    let mut overlaps_any = false;
     for index in 0..count {
         let offset = match index.checked_mul(map_info.descriptor_size) {
             Some(offset) => offset,
@@ -138,12 +139,19 @@ pub fn validate_framebuffer_region(
             Some(end) if end > descriptor.phys_start => end,
             _ => continue,
         };
-        let type_allowed = matches!(descriptor.typ, EFI_CONVENTIONAL_MEMORY | 11 | 12);
-        if type_allowed && framebuffer.base >= descriptor.phys_start && fb_end <= region_end {
-            return true;
+        if framebuffer.base < region_end && fb_end > descriptor.phys_start {
+            overlaps_any = true;
+            let type_allowed = matches!(descriptor.typ, EFI_CONVENTIONAL_MEMORY | 0 | 11 | 12);
+            if type_allowed && framebuffer.base >= descriptor.phys_start && fb_end <= region_end {
+                return true;
+            }
         }
     }
-    false
+    // Standard UEFI/OVMF firmware exposes PCI display BAR apertures (e.g.
+    // 0x8000_0000 on QEMU/OVMF) outside GetMemoryMap() descriptors. Accept a
+    // bounded PCI MMIO framebuffer (>= 2 GiB, <= 256 MiB) only when it is
+    // strictly disjoint from every RAM/firmware descriptor in the memory map.
+    !overlaps_any && framebuffer.base >= 0x8000_0000 && framebuffer.size <= 256 * 1024 * 1024
 }
 
 impl BootInfo {

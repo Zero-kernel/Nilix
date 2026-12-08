@@ -1882,6 +1882,13 @@ pub struct VfsExtendedCallbacks {
         bool,
         &crate::process::CredentialAuthorization,
     ) -> Result<PreparedVfsOpen, SyscallError>,
+    /// Create a private, pre-populated, permanently write-sealed read-only anonymous
+    /// memfd (`PreparedVfsOpen`) from an IMA-appraised `ExecImage` without exposing a
+    /// writable descriptor to any FD table.
+    pub create_sealed_script_memfd: fn(
+        &crate::elf_loader::ExecImage,
+        &crate::process::CredentialAuthorization,
+    ) -> Result<PreparedVfsOpen, SyscallError>,
     /// Linux `mount(2)` callback.
     pub mount:
         fn(Option<&str>, &str, Option<&str>, u64, Option<&str>, bool) -> Result<(), SyscallError>,

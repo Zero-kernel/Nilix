@@ -5640,15 +5640,27 @@ pub(super) fn sys_mmap(
                 vec::Vec<x86_64::structures::paging::PhysFrame>,
             ),
         > = if fr.shared {
-            populate_file_shared_pages(
-                base,
-                length_aligned,
-                page_flags,
-                &fr.backing,
-                fr.file_offset,
-                fr.mapped_eof,
-            )
-            .map(|(frames, sfp)| (frames, Some(sfp)))
+            if let Some((mmio_phys, mmio_size)) = fr.backing.mmio_phys_range() {
+                populate_mmio_shared_pages(
+                    base,
+                    length_aligned,
+                    page_flags,
+                    mmio_phys,
+                    mmio_size,
+                    fr.file_offset,
+                )
+                .map(|frames| (frames, None))
+            } else {
+                populate_file_shared_pages(
+                    base,
+                    length_aligned,
+                    page_flags,
+                    &fr.backing,
+                    fr.file_offset,
+                    fr.mapped_eof,
+                )
+                .map(|(frames, sfp)| (frames, Some(sfp)))
+            }
         } else {
             populate_file_private_pages(
                 base,
@@ -6671,6 +6683,10 @@ pub(super) fn reconcile_cow_mprotect_flags(
         requested.remove(PageTableFlags::WRITABLE);
         requested.insert(mm::page_table::PTE_UFFD_WP);
     }
+    // Preserve hardware device-memory cache attributes (e.g. /dev/fb0 MMIO VRAM)
+    // across mprotect permission changes so MMIO PTEs never become write-back RAM.
+    let mmio_cache_attrs = current & (PageTableFlags::WRITE_THROUGH | PageTableFlags::NO_CACHE);
+    requested.insert(mmio_cache_attrs);
     requested
 }
 
@@ -11713,6 +11729,94 @@ fn reload_file_private_range(
 /// Each page within `file_size` is fetched via `backing.get_or_load_page`,
 /// pinned with `PAGE_REF_COUNT.acquire_external_shared_pair` (+1 owner pin held
 /// by `SharedFilePages` + 1 PTE mapping pin), and mapped directly into the
+/// Zero-copy `MAP_SHARED` device MMIO mapper (e.g. `/dev/fb0` GOP framebuffer).
+///
+/// Maps validated hardware physical frames directly into the user page table
+/// with `NO_EXECUTE | WRITE_THROUGH` (no buddy frame allocation and no
+/// `PAGE_REF_COUNT` mutation, so `munmap`/exit never frees device MMIO frames).
+fn populate_mmio_shared_pages(
+    base: usize,
+    len: usize,
+    page_flags: x86_64::structures::paging::PageTableFlags,
+    mmio_phys: u64,
+    mmio_size: u64,
+    file_offset: u64,
+) -> Result<
+    vec::Vec<x86_64::structures::paging::PhysFrame>,
+    (
+        SyscallError,
+        vec::Vec<x86_64::structures::paging::PhysFrame>,
+    ),
+> {
+    use mm::page_table::with_current_manager;
+    use x86_64::structures::paging::{Page, PageTableFlags, PhysFrame};
+    use x86_64::{PhysAddr, VirtAddr};
+
+    const CHUNK: usize = crate::populate::POPULATE_CHUNK_PAGES;
+    if mmio_phys == 0 || mmio_phys % 0x1000 != 0 || mmio_size == 0 || file_offset % 0x1000 != 0 {
+        return Err((SyscallError::EINVAL, vec::Vec::new()));
+    }
+    let mmio_size_aligned = mmio_size
+        .checked_add(0xFFF)
+        .map(|v| v & !0xFFF)
+        .ok_or_else(|| (SyscallError::EINVAL, vec::Vec::new()))?;
+    let end_off = file_offset
+        .checked_add(len as u64)
+        .ok_or_else(|| (SyscallError::EINVAL, vec::Vec::new()))?;
+    if end_off > mmio_size_aligned {
+        return Err((SyscallError::EINVAL, vec::Vec::new()));
+    }
+    let start_phys = mmio_phys
+        .checked_add(file_offset)
+        .ok_or_else(|| (SyscallError::EINVAL, vec::Vec::new()))?;
+    if start_phys.checked_add(len as u64).is_none() {
+        return Err((SyscallError::EINVAL, vec::Vec::new()));
+    }
+
+    // Never allow executable device MMIO mappings; use PWT (write-through / WC friendly).
+    let mmio_flags = page_flags | PageTableFlags::NO_EXECUTE | PageTableFlags::WRITE_THROUGH;
+    let total_pages = len / 0x1000;
+    let mut all_pt_frames: vec::Vec<PhysFrame> = vec::Vec::new();
+    let mut cursor = 0usize;
+
+    while cursor < total_pages {
+        let batch = (total_pages - cursor).min(CHUNK);
+        let mut recorder = RecordingFrameAllocator::new();
+        let map_res: Result<(), SyscallError> = unsafe {
+            with_current_manager(VirtAddr::new(0), |manager| {
+                for i in 0..batch {
+                    let page_idx = cursor + i;
+                    let va = VirtAddr::new((base + page_idx * 0x1000) as u64);
+                    let pa = PhysAddr::new(start_phys + (page_idx as u64) * 0x1000);
+                    let page = Page::containing_address(va);
+                    let frame = PhysFrame::containing_address(pa);
+                    if manager
+                        .map_page(page, frame, mmio_flags, &mut recorder)
+                        .is_err()
+                    {
+                        return Err(SyscallError::ENOMEM);
+                    }
+                }
+                Ok(())
+            })
+        };
+        let chunk_pt = recorder.take_pt_frames();
+        if all_pt_frames.try_reserve(chunk_pt.len()).is_ok() {
+            all_pt_frames.extend(chunk_pt);
+        }
+        if let Err(err) = map_res {
+            let mapped_bytes = (cursor + batch) * 0x1000;
+            let tables = unmap_vma_pt_range(base, mapped_bytes, true)
+                .map(|(_, t)| t)
+                .unwrap_or_default();
+            return Err((err, tables));
+        }
+        cursor += batch;
+    }
+
+    Ok(all_pt_frames)
+}
+
 /// process page table. Pages wholly beyond EOF stay unmapped (`SIGBUS` 135).
 fn populate_file_shared_pages(
     base: usize,
