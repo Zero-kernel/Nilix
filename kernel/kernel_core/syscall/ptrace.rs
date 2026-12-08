@@ -39,6 +39,8 @@ pub const PTRACE_KILL: i64 = 8;
 pub const PTRACE_SINGLESTEP: i64 = 9;
 pub const PTRACE_GETREGS: i64 = 12;
 pub const PTRACE_SETREGS: i64 = 13;
+pub const PTRACE_GETFPREGS: i64 = 14;
+pub const PTRACE_SETFPREGS: i64 = 15;
 pub const PTRACE_ATTACH: i64 = 16;
 pub const PTRACE_DETACH: i64 = 17;
 pub const PTRACE_SYSCALL: i64 = 24;
@@ -46,9 +48,45 @@ pub const PTRACE_SETOPTIONS: i64 = 0x4200;
 pub const PTRACE_GETEVENTMSG: i64 = 0x4201;
 pub const PTRACE_GETSIGINFO: i64 = 0x4202;
 pub const PTRACE_SETSIGINFO: i64 = 0x4203;
+pub const PTRACE_GETREGSET: i64 = 0x4204;
+pub const PTRACE_SETREGSET: i64 = 0x4205;
 pub const PTRACE_SEIZE: i64 = 0x4206;
 pub const PTRACE_INTERRUPT: i64 = 0x4207;
 pub const PTRACE_LISTEN: i64 = 0x4208;
+
+/// Linux ELF note types for `PTRACE_GETREGSET` / `PTRACE_SETREGSET`.
+pub const NT_PRSTATUS: u64 = 1;
+pub const NT_PRFPREG: u64 = 2;
+pub const NT_X86_XSTATE: u64 = 0x202;
+
+/// Architectural legacy FXSAVE area size (`struct user_fpregs_struct`, 512 bytes).
+const FPREGS_BYTES: usize = crate::fpu::FXSAVE_LEGACY_SIZE;
+/// Minimal x86-64 XSAVE area size (512-byte FXSAVE + 64-byte XSAVE header, x87 + SSE).
+const XSTATE_MIN_BYTES: usize = crate::fpu::FXSAVE_LEGACY_SIZE + crate::fpu::XSAVE_HEADER_SIZE;
+/// Full x86-64 XSAVE area size (512-byte FXSAVE + 64-byte header + 256-byte AVX YMM_Hi128).
+const XSTATE_MAX_BYTES: usize = crate::fpu::FPU_STATE_SIZE;
+/// Byte offset of `mxcsr` inside FXSAVE area (u32).
+const FXSAVE_MXCSR_OFFSET: usize = 24;
+/// Byte offset of `mxcsr_mask` inside FXSAVE area (u32).
+const FXSAVE_MXCSR_MASK_OFFSET: usize = 28;
+/// Byte offset of FXSAVE reserved tail `[416..512)` (after XMM15).
+const FXSAVE_RESERVED_TAIL_OFFSET: usize = 416;
+/// Byte offset of Linux ptrace `xcr0` software field inside `NT_X86_XSTATE` (`I386_LINUX_XSAVE_XCR0_OFFSET`).
+const XSTATE_PTRACE_XCR0_OFFSET: usize = 464;
+/// Architectural default MXCSR mask (clears reserved bits that would `#GP` on `fxrstor`/`xrstor`).
+const MXCSR_SAFE_MASK: u32 = 0x0000_ffbf;
+/// Baseline XCR0 feature mask (`XFEATURE_MASK_FP | XFEATURE_MASK_SSE`).
+const BASELINE_XCR0_MASK: u64 = crate::fpu::XCR0_X87 | crate::fpu::XCR0_SSE;
+
+#[inline]
+fn active_ptrace_xcr0_and_len() -> (u64, usize) {
+    let hw = crate::fpu::xcr0_mask() & crate::fpu::XCR0_SUPPORTED_MASK;
+    if (hw & crate::fpu::XCR0_AVX) != 0 {
+        (hw | BASELINE_XCR0_MASK, XSTATE_MAX_BYTES)
+    } else {
+        (BASELINE_XCR0_MASK, XSTATE_MIN_BYTES)
+    }
+}
 
 /// Supported Linux `PTRACE_O_*` option bits (only events actually delivered).
 pub const PTRACE_O_TRACESYSGOOD: u64 = 0x0000_0001;
@@ -65,9 +103,11 @@ pub const PTRACE_EVENTMSG_SYSCALL_EXIT: u64 = 2;
 /// Valid Linux `PTRACE_O_*` option mask limited strictly to wired event producers.
 pub const PTRACE_O_MASK: u64 = PTRACE_O_TRACESYSGOOD | PTRACE_O_TRACEEXEC | PTRACE_O_EXITKILL;
 
-/// Ring-3 segment selectors (matching `arch/gdt.rs`).
-const USER_CS: u64 = 0x23;
-const USER_SS: u64 = 0x1b;
+/// Linux x86-64 ptrace ABI 64-bit Ring-3 segment selectors (`__USER_CS = 0x33`,
+/// `__USER_DS = 0x2b`). GDB/lldb distinguish 64-bit `i386:x86-64` from 32-bit
+/// compat `i386` (`__USER32_CS = 0x23`) by inspecting `user_regs_struct.cs`.
+const USER_CS: u64 = 0x33;
+const USER_SS: u64 = 0x2b;
 
 /// User-modifiable x86-64 RFLAGS bits (CF, PF, AF, ZF, SF, TF, DF, OF, RF, AC, ID).
 /// Never allows changing IOPL, IF, NT, VM, VIF, or VIP.
@@ -277,6 +317,114 @@ pub(crate) fn write_tracee_regs(
     proc.fs_base = new_fs_base;
     proc.gs_base = new_gs_base;
     Ok(())
+}
+
+/// Read a stopped tracee's 512-byte architectural legacy FXSAVE area (`struct user_fpregs_struct`).
+pub(crate) fn read_tracee_fpregs(proc: &Process) -> [u8; FPREGS_BYTES] {
+    if !proc.fpu_used {
+        let mut init = [0u8; FPREGS_BYTES];
+        // Architectural x87/SSE reset defaults: FCW = 0x037f, MXCSR = 0x1f80, MXCSR_MASK = 0xffbf.
+        init[0..2].copy_from_slice(&0x037fu16.to_le_bytes());
+        init[FXSAVE_MXCSR_OFFSET..FXSAVE_MXCSR_OFFSET + 4]
+            .copy_from_slice(&0x1f80u32.to_le_bytes());
+        init[FXSAVE_MXCSR_MASK_OFFSET..FXSAVE_MXCSR_MASK_OFFSET + 4]
+            .copy_from_slice(&MXCSR_SAFE_MASK.to_le_bytes());
+        return init;
+    }
+    let mut out = [0u8; FPREGS_BYTES];
+    out.copy_from_slice(&proc.context.fx.data[..FPREGS_BYTES]);
+    if u32::from_le_bytes(
+        out[FXSAVE_MXCSR_MASK_OFFSET..FXSAVE_MXCSR_MASK_OFFSET + 4]
+            .try_into()
+            .unwrap(),
+    ) == 0
+    {
+        out[FXSAVE_MXCSR_MASK_OFFSET..FXSAVE_MXCSR_MASK_OFFSET + 4]
+            .copy_from_slice(&MXCSR_SAFE_MASK.to_le_bytes());
+    }
+    out
+}
+
+/// Write a stopped tracee's 512-byte legacy FXSAVE area, sanitizing `MXCSR` and
+/// XSAVE header so `fxrstor`/`xrstor` never `#GP`s and observes the updated x87/SSE state.
+pub(crate) fn write_tracee_fpregs(proc: &mut Process, raw: &[u8; FPREGS_BYTES]) {
+    let mut sanitized = *raw;
+    let mxcsr = u32::from_le_bytes(
+        sanitized[FXSAVE_MXCSR_OFFSET..FXSAVE_MXCSR_OFFSET + 4]
+            .try_into()
+            .unwrap(),
+    ) & MXCSR_SAFE_MASK;
+    sanitized[FXSAVE_MXCSR_OFFSET..FXSAVE_MXCSR_OFFSET + 4].copy_from_slice(&mxcsr.to_le_bytes());
+    sanitized[FXSAVE_MXCSR_MASK_OFFSET..FXSAVE_MXCSR_MASK_OFFSET + 4]
+        .copy_from_slice(&MXCSR_SAFE_MASK.to_le_bytes());
+    // Scrub full FXSAVE reserved tail `[416..512)` in the stored FXSAVE buffer.
+    sanitized[FXSAVE_RESERVED_TAIL_OFFSET..FPREGS_BYTES].fill(0);
+    proc.context.fx.data[..FPREGS_BYTES].copy_from_slice(&sanitized);
+    // Keep XSAVE header valid (standard format, xcomp_bv = 0, reserved = 0, x87|SSE active).
+    let (active_xcr0, _) = active_ptrace_xcr0_and_len();
+    let cur_xstate_bv = u64::from_le_bytes(
+        proc.context.fx.data[FPREGS_BYTES..FPREGS_BYTES + 8]
+            .try_into()
+            .unwrap(),
+    );
+    let new_xstate_bv = (cur_xstate_bv & active_xcr0) | BASELINE_XCR0_MASK;
+    proc.context.fx.data[FPREGS_BYTES..FPREGS_BYTES + 8]
+        .copy_from_slice(&new_xstate_bv.to_le_bytes());
+    proc.context.fx.data[FPREGS_BYTES + 8..XSTATE_MIN_BYTES].fill(0);
+    proc.fpu_used = true;
+    cpu_local::clear_fpu_owner_all_cpus(proc.pid);
+}
+
+/// Read a stopped tracee's Linux `NT_X86_XSTATE` XSAVE area (`(buf, active_len)`).
+///
+/// Linux exposes `xcr0` in the FXSAVE software-usable field at offset 464
+/// (`I386_LINUX_XSAVE_XCR0_OFFSET`) and `xstate_bv` at offset 512.
+pub(crate) fn read_tracee_xstate(proc: &Process) -> ([u8; XSTATE_MAX_BYTES], usize) {
+    let (active_xcr0, xstate_len) = active_ptrace_xcr0_and_len();
+    let mut out = [0u8; XSTATE_MAX_BYTES];
+    let fpregs = read_tracee_fpregs(proc);
+    out[..XSTATE_PTRACE_XCR0_OFFSET].copy_from_slice(&fpregs[..XSTATE_PTRACE_XCR0_OFFSET]);
+    out[XSTATE_PTRACE_XCR0_OFFSET..XSTATE_PTRACE_XCR0_OFFSET + 8]
+        .copy_from_slice(&active_xcr0.to_le_bytes());
+    if proc.fpu_used {
+        let bv = u64::from_le_bytes(
+            proc.context.fx.data[FPREGS_BYTES..FPREGS_BYTES + 8]
+                .try_into()
+                .unwrap(),
+        ) & active_xcr0;
+        out[FPREGS_BYTES..FPREGS_BYTES + 8].copy_from_slice(&bv.to_le_bytes());
+        // Only expose YMM_Hi128 when the AVX component is marked active in xstate_bv;
+        // otherwise leave zeros (architectural init state) to avoid leaking stale YMM halves.
+        if xstate_len > XSTATE_MIN_BYTES && (bv & crate::fpu::XCR0_AVX) != 0 {
+            out[XSTATE_MIN_BYTES..xstate_len]
+                .copy_from_slice(&proc.context.fx.data[XSTATE_MIN_BYTES..xstate_len]);
+        }
+    } else {
+        out[FPREGS_BYTES..FPREGS_BYTES + 8].copy_from_slice(&BASELINE_XCR0_MASK.to_le_bytes());
+    }
+    (out, xstate_len)
+}
+
+/// Write a stopped tracee's Linux `NT_X86_XSTATE` XSAVE area, sanitizing `MXCSR`,
+/// `xstate_bv`, `xcomp_bv`, and reserved header bytes so `xrstor` never `#GP`s.
+pub(crate) fn write_tracee_xstate(proc: &mut Process, raw: &[u8], active_xcr0: u64) {
+    let mut fpregs = read_tracee_fpregs(proc);
+    let fx_copy = raw.len().min(XSTATE_PTRACE_XCR0_OFFSET);
+    fpregs[..fx_copy].copy_from_slice(&raw[..fx_copy]);
+    write_tracee_fpregs(proc, &fpregs);
+    if raw.len() >= XSTATE_MIN_BYTES {
+        let bv = u64::from_le_bytes(raw[FPREGS_BYTES..FPREGS_BYTES + 8].try_into().unwrap())
+            & active_xcr0;
+        proc.context.fx.data[FPREGS_BYTES..FPREGS_BYTES + 8].copy_from_slice(&bv.to_le_bytes());
+        proc.context.fx.data[FPREGS_BYTES + 8..XSTATE_MIN_BYTES].fill(0);
+        if (bv & crate::fpu::XCR0_AVX) == 0 {
+            proc.context.fx.data[XSTATE_MIN_BYTES..XSTATE_MAX_BYTES].fill(0);
+        } else if raw.len() > XSTATE_MIN_BYTES {
+            let ymm_copy = raw.len().min(XSTATE_MAX_BYTES) - XSTATE_MIN_BYTES;
+            proc.context.fx.data[XSTATE_MIN_BYTES..XSTATE_MIN_BYTES + ymm_copy]
+                .copy_from_slice(&raw[XSTATE_MIN_BYTES..XSTATE_MIN_BYTES + ymm_copy]);
+        }
+    }
 }
 
 /// Set or clear `RFLAGS.TF` (single-step trap flag) on a stopped tracee's
@@ -2254,6 +2402,11 @@ pub(crate) fn maybe_ptrace_syscall_exit_stop(
 enum Ring3TrapKind {
     DebugSingleStep,
     Breakpoint,
+    Fault {
+        sig: Signal,
+        si_code: i32,
+        fault_addr: u64,
+    },
     TimerIrq,
 }
 
@@ -2341,6 +2494,20 @@ fn park_ring3_interrupt_stop(
                     Signal::SIGTRAP.as_u8(),
                     0u8,
                     Some(siginfo_to_ptrace_bytes(Signal::SIGTRAP, &si)),
+                    true,
+                    None,
+                )
+            }
+            Ring3TrapKind::Fault {
+                sig,
+                si_code,
+                fault_addr,
+            } => {
+                let si = crate::signal::SigInfo::for_fault(sig, si_code, fault_addr);
+                (
+                    sig.as_u8(),
+                    0u8,
+                    Some(siginfo_to_ptrace_bytes(sig, &si)),
                     true,
                     None,
                 )
@@ -2506,6 +2673,11 @@ fn park_ring3_interrupt_stop(
         }
     };
 
+    let forced_fault_sig = match kind {
+        Ring3TrapKind::Fault { sig, .. } => Some(sig),
+        _ => None,
+    };
+
     finish_ring3_injected_signal(
         pid,
         generation,
@@ -2514,11 +2686,13 @@ fn park_ring3_interrupt_stop(
         rip,
         rflags,
         enable_irqs_while_parked,
+        forced_fault_sig,
     )
 }
 
 /// Complete post-resume disposition for any signal approved/injected by the
-/// tracer while parked at a Ring-3 `#DB`, `#BP`, or timer-IRQ stop.
+/// tracer while parked at a Ring-3 `#DB`, `#BP`, `#PF`, or timer-IRQ stop.
+#[allow(clippy::too_many_arguments)]
 fn finish_ring3_injected_signal(
     pid: ProcessId,
     generation: u64,
@@ -2527,6 +2701,7 @@ fn finish_ring3_injected_signal(
     rip: &mut u64,
     rflags: &mut u64,
     enable_irqs_while_parked: bool,
+    forced_fault_sig: Option<Signal>,
 ) -> PtraceTrapOutcome {
     enum PostAction {
         None,
@@ -2541,21 +2716,35 @@ fn finish_ring3_injected_signal(
         };
         let mut proc = proc_arc.lock();
         if let Some(deliver_sig) = proc.ptrace_injected_sig {
+            let is_forced_fault = forced_fault_sig == Some(deliver_sig);
             // Linux signal-delivery semantics: if the debugger substituted a
             // signal currently blocked by the tracee's signal mask (and not
             // uncatchable like SIGKILL/SIGSTOP), keep it pending with its
             // preserved `siginfo` until unblocked rather than executing now.
+            // Exception: synchronous hardware fault signals (`force_sig_fault`)
+            // cannot be blocked or ignored — force default termination instead
+            // of infinitely re-executing the faulting instruction.
             if (proc.blocked & !crate::signal::uncatchable_mask()) & deliver_sig.bit() != 0 {
-                // Requeue any blocked debugger substitution into the tracee's
-                // pending state (retaining it in `ptrace_injected_sig` only if
-                // `rt_sigqueue` is currently at capacity).
-                let si = proc
-                    .ptrace_injected_siginfo
-                    .unwrap_or_else(|| crate::signal::SigInfo::default_for(deliver_sig));
-                if proc.requeue_ptrace_blocked_signal(deliver_sig, si) {
+                if is_forced_fault {
                     proc.consume_ptrace_injected();
+                    proc.group_fatal = true;
+                    proc.term_sig = deliver_sig.as_u8();
+                    proc.saved_frame_ptr = prev_frame_ptr;
+                    proc.saved_frame_owner = prev_frame_owner;
+                    proc.ptrace_irq_rip_rflags.clear_irq_only();
+                    PostAction::Fatal(crate::signal::signal_exit_code(deliver_sig))
+                } else {
+                    // Requeue any blocked debugger substitution into the tracee's
+                    // pending state (retaining it in `ptrace_injected_sig` only if
+                    // `rt_sigqueue` is currently at capacity).
+                    let si = proc
+                        .ptrace_injected_siginfo
+                        .unwrap_or_else(|| crate::signal::SigInfo::default_for(deliver_sig));
+                    if proc.requeue_ptrace_blocked_signal(deliver_sig, si) {
+                        proc.consume_ptrace_injected();
+                    }
+                    PostAction::None
                 }
-                PostAction::None
             } else {
                 let actions = *proc.sigactions.lock();
                 match crate::signal::resolve_disposition(&actions, deliver_sig) {
@@ -2584,7 +2773,16 @@ fn finish_ring3_injected_signal(
                         crate::signal::SignalAction::Ignore | crate::signal::SignalAction::Continue,
                     ) => {
                         proc.consume_ptrace_injected();
-                        PostAction::None
+                        if is_forced_fault {
+                            proc.group_fatal = true;
+                            proc.term_sig = deliver_sig.as_u8();
+                            proc.saved_frame_ptr = prev_frame_ptr;
+                            proc.saved_frame_owner = prev_frame_owner;
+                            proc.ptrace_irq_rip_rflags.clear_irq_only();
+                            PostAction::Fatal(crate::signal::signal_exit_code(deliver_sig))
+                        } else {
+                            PostAction::None
+                        }
                     }
                     crate::signal::Disposition::Handler { .. } => {
                         // Keep `ptrace_injected_sig` + `ptrace_injected_siginfo`
@@ -2671,6 +2869,69 @@ pub fn handle_ptrace_breakpoint_trap(
     rflags: &mut u64,
 ) -> PtraceTrapOutcome {
     park_ring3_interrupt_stop(frame, rip, rflags, Ring3TrapKind::Breakpoint, true)
+}
+
+/// Handle a Ring-3 unresolved `#PF` (`SIGSEGV`/`SIGBUS`) on a traced task,
+/// delivering a ptrace signal-delivery stop before default termination or handler
+/// redirection (matching Linux `force_sig_fault` -> `get_signal` -> `ptrace_signal`).
+///
+/// Caller (`page_fault_handler`) MUST enable interrupts before invoking so
+/// blocking `PROCESS_TABLE`/`Process`/`MmState` locks never spin with `IF == 0`.
+pub fn handle_ptrace_fault_trap(
+    is_sigbus: bool,
+    fault_addr: u64,
+    raw_error_code: u64,
+    frame: &mut SyscallFrame,
+    rip: &mut u64,
+    rflags: &mut u64,
+) -> PtraceTrapOutcome {
+    if crate::process::active_ptrace_count() == 0 {
+        return PtraceTrapOutcome::NotHandled;
+    }
+    let (sig, si_code) = if is_sigbus {
+        (Signal::SIGBUS, crate::signal::BUS_ADRERR)
+    } else if (raw_error_code & 1) != 0 {
+        (Signal::SIGSEGV, crate::signal::SEGV_ACCERR)
+    } else {
+        // Non-present PTE fault (`P == 0`) inside an existing VMA (e.g., `PROT_NONE`
+        // guard/safepoint pages) reports `SEGV_ACCERR`, matching Linux `arch/x86/mm/fault.c`.
+        let fa = fault_addr as usize;
+        let in_vma = current_pid()
+            .and_then(|pid| {
+                crate::process::with_process_ref(pid, |proc_arc| {
+                    let proc = proc_arc.lock();
+                    let mm = proc.mm.lock();
+                    let in_mmap = mm
+                        .mmap_regions
+                        .range(..=fa)
+                        .next_back()
+                        .is_some_and(|(&base, &entry)| fa < base.saturating_add(entry.len()));
+                    let in_elf = mm
+                        .elf_segments
+                        .as_deref()
+                        .is_some_and(|segs| segs.iter().any(|&(s, e)| fa >= s && fa < e));
+                    in_mmap || in_elf
+                })
+            })
+            .unwrap_or(false);
+        let code = if in_vma {
+            crate::signal::SEGV_ACCERR
+        } else {
+            crate::signal::SEGV_MAPERR
+        };
+        (Signal::SIGSEGV, code)
+    };
+    park_ring3_interrupt_stop(
+        frame,
+        rip,
+        rflags,
+        Ring3TrapKind::Fault {
+            sig,
+            si_code,
+            fault_addr,
+        },
+        false,
+    )
 }
 
 /// Consume a pending per-thread `PTRACE_ATTACH`, `PTRACE_INTERRUPT`, or pending
@@ -3452,6 +3713,259 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
             Ok(0)
         }
 
+        PTRACE_GETFPREGS => {
+            validate_user_ptr(data as *const u8, FPREGS_BYTES)?;
+            let fpregs = {
+                let t = target_arc.lock();
+                if t.tracer_pid != Some(caller_pid)
+                    || t.tracer_generation != caller_gen
+                    || matches!(t.state, ProcessState::Zombie | ProcessState::Terminated)
+                    || !t.ptrace_stopped
+                {
+                    return Err(SyscallError::ESRCH);
+                }
+                read_tracee_fpregs(&t)
+            };
+            copy_to_user(data as *mut u8, &fpregs)?;
+            Ok(0)
+        }
+
+        PTRACE_SETFPREGS => {
+            validate_user_ptr(data as *const u8, FPREGS_BYTES)?;
+            let mut fpregs = [0u8; FPREGS_BYTES];
+            crate::usercopy::copy_from_user_safe(&mut fpregs, data as *const u8)
+                .map_err(|_| SyscallError::EFAULT)?;
+            let mut t = target_arc.lock();
+            if t.tracer_pid != Some(caller_pid)
+                || t.tracer_generation != caller_gen
+                || matches!(t.state, ProcessState::Zombie | ProcessState::Terminated)
+                || !t.ptrace_stopped
+            {
+                return Err(SyscallError::ESRCH);
+            }
+            write_tracee_fpregs(&mut t, &fpregs);
+            Ok(0)
+        }
+
+        PTRACE_GETREGSET => {
+            // Check tracer ownership & stopped state BEFORE validating `addr` or reading `iov`
+            // (matching Linux `ptrace_check_attach` returning `ESRCH` before `EINVAL`/`EFAULT`).
+            {
+                let t = target_arc.lock();
+                if t.tracer_pid != Some(caller_pid)
+                    || t.tracer_generation != caller_gen
+                    || matches!(t.state, ProcessState::Zombie | ProcessState::Terminated)
+                    || !t.ptrace_stopped
+                {
+                    return Err(SyscallError::ESRCH);
+                }
+            }
+            validate_user_ptr(data as *const u8, 16)?;
+            let mut iov_raw = [0u8; 16];
+            crate::usercopy::copy_from_user_safe(&mut iov_raw, data as *const u8)
+                .map_err(|_| SyscallError::EFAULT)?;
+            let iov_base = u64::from_le_bytes(iov_raw[0..8].try_into().unwrap());
+            let iov_len = u64::from_le_bytes(iov_raw[8..16].try_into().unwrap()) as usize;
+
+            match addr {
+                NT_PRSTATUS => {
+                    let regs = {
+                        let t = target_arc.lock();
+                        if t.tracer_pid != Some(caller_pid)
+                            || t.tracer_generation != caller_gen
+                            || matches!(t.state, ProcessState::Zombie | ProcessState::Terminated)
+                            || !t.ptrace_stopped
+                        {
+                            return Err(SyscallError::ESRCH);
+                        }
+                        read_tracee_regs(&t)?
+                    };
+                    let wire = regs.to_le_bytes();
+                    let copy_len = iov_len.min(wire.len());
+                    if copy_len > 0 {
+                        validate_user_ptr(iov_base as *const u8, copy_len)?;
+                        copy_to_user(iov_base as *mut u8, &wire[..copy_len])?;
+                    }
+                    let new_len = (copy_len as u64).to_le_bytes();
+                    copy_to_user((data + 8) as *mut u8, &new_len)?;
+                    Ok(0)
+                }
+                NT_PRFPREG => {
+                    let fpregs = {
+                        let t = target_arc.lock();
+                        if t.tracer_pid != Some(caller_pid)
+                            || t.tracer_generation != caller_gen
+                            || matches!(t.state, ProcessState::Zombie | ProcessState::Terminated)
+                            || !t.ptrace_stopped
+                        {
+                            return Err(SyscallError::ESRCH);
+                        }
+                        read_tracee_fpregs(&t)
+                    };
+                    let copy_len = iov_len.min(fpregs.len());
+                    if copy_len > 0 {
+                        validate_user_ptr(iov_base as *const u8, copy_len)?;
+                        copy_to_user(iov_base as *mut u8, &fpregs[..copy_len])?;
+                    }
+                    let new_len = (copy_len as u64).to_le_bytes();
+                    copy_to_user((data + 8) as *mut u8, &new_len)?;
+                    Ok(0)
+                }
+                NT_X86_XSTATE => {
+                    let (xstate, xstate_len) = {
+                        let t = target_arc.lock();
+                        if t.tracer_pid != Some(caller_pid)
+                            || t.tracer_generation != caller_gen
+                            || matches!(t.state, ProcessState::Zombie | ProcessState::Terminated)
+                            || !t.ptrace_stopped
+                        {
+                            return Err(SyscallError::ESRCH);
+                        }
+                        read_tracee_xstate(&t)
+                    };
+                    let copy_len = iov_len.min(xstate_len);
+                    if copy_len > 0 {
+                        validate_user_ptr(iov_base as *const u8, copy_len)?;
+                        copy_to_user(iov_base as *mut u8, &xstate[..copy_len])?;
+                    }
+                    let new_len = (copy_len as u64).to_le_bytes();
+                    copy_to_user((data + 8) as *mut u8, &new_len)?;
+                    Ok(0)
+                }
+                _ => Err(SyscallError::EINVAL),
+            }
+        }
+
+        PTRACE_SETREGSET => {
+            {
+                let t = target_arc.lock();
+                if t.tracer_pid != Some(caller_pid)
+                    || t.tracer_generation != caller_gen
+                    || matches!(t.state, ProcessState::Zombie | ProcessState::Terminated)
+                    || !t.ptrace_stopped
+                {
+                    return Err(SyscallError::ESRCH);
+                }
+            }
+            validate_user_ptr(data as *const u8, 16)?;
+            let mut iov_raw = [0u8; 16];
+            crate::usercopy::copy_from_user_safe(&mut iov_raw, data as *const u8)
+                .map_err(|_| SyscallError::EFAULT)?;
+            let iov_base = u64::from_le_bytes(iov_raw[0..8].try_into().unwrap());
+            let iov_len = u64::from_le_bytes(iov_raw[8..16].try_into().unwrap()) as usize;
+
+            match addr {
+                NT_PRSTATUS => {
+                    // Linux `ptrace_regset` requires `iov_len` aligned to regset element size (8).
+                    if (iov_len & 7) != 0 {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    let copy_len = iov_len.min(USER_REGS_BYTES);
+                    let mut partial = [0u8; USER_REGS_BYTES];
+                    if copy_len > 0 {
+                        validate_user_ptr(iov_base as *const u8, copy_len)?;
+                        crate::usercopy::copy_from_user_safe(
+                            &mut partial[..copy_len],
+                            iov_base as *const u8,
+                        )
+                        .map_err(|_| SyscallError::EFAULT)?;
+                    }
+                    {
+                        let mut t = target_arc.lock();
+                        if t.tracer_pid != Some(caller_pid)
+                            || t.tracer_generation != caller_gen
+                            || matches!(t.state, ProcessState::Zombie | ProcessState::Terminated)
+                            || !t.ptrace_stopped
+                        {
+                            return Err(SyscallError::ESRCH);
+                        }
+                        let mut wire = read_tracee_regs(&t)?.to_le_bytes();
+                        wire[..copy_len].copy_from_slice(&partial[..copy_len]);
+                        let regs = UserRegs::from_le_bytes(&wire);
+                        write_tracee_regs(&mut t, &regs)?;
+                    }
+                    let new_len = (copy_len as u64).to_le_bytes();
+                    copy_to_user((data + 8) as *mut u8, &new_len)?;
+                    Ok(0)
+                }
+                NT_PRFPREG => {
+                    let copy_len = iov_len.min(FPREGS_BYTES);
+                    let mut partial = [0u8; FPREGS_BYTES];
+                    if copy_len > 0 {
+                        validate_user_ptr(iov_base as *const u8, copy_len)?;
+                        crate::usercopy::copy_from_user_safe(
+                            &mut partial[..copy_len],
+                            iov_base as *const u8,
+                        )
+                        .map_err(|_| SyscallError::EFAULT)?;
+                    }
+                    {
+                        let mut t = target_arc.lock();
+                        if t.tracer_pid != Some(caller_pid)
+                            || t.tracer_generation != caller_gen
+                            || matches!(t.state, ProcessState::Zombie | ProcessState::Terminated)
+                            || !t.ptrace_stopped
+                        {
+                            return Err(SyscallError::ESRCH);
+                        }
+                        let mut fpregs = read_tracee_fpregs(&t);
+                        fpregs[..copy_len].copy_from_slice(&partial[..copy_len]);
+                        write_tracee_fpregs(&mut t, &fpregs);
+                    }
+                    let new_len = (copy_len as u64).to_le_bytes();
+                    copy_to_user((data + 8) as *mut u8, &new_len)?;
+                    Ok(0)
+                }
+                NT_X86_XSTATE => {
+                    let (active_xcr0, xstate_len) = active_ptrace_xcr0_and_len();
+                    let copy_len = iov_len.min(xstate_len);
+                    // Reject partial XSAVE headers (512 < copy_len < 576): either write legacy
+                    // FXSAVE prefix (<= 512) or include the complete 64-byte XSAVE header (>= 576).
+                    if copy_len > FPREGS_BYTES && copy_len < XSTATE_MIN_BYTES {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    let mut partial = [0u8; XSTATE_MAX_BYTES];
+                    if copy_len > 0 {
+                        validate_user_ptr(iov_base as *const u8, copy_len)?;
+                        crate::usercopy::copy_from_user_safe(
+                            &mut partial[..copy_len],
+                            iov_base as *const u8,
+                        )
+                        .map_err(|_| SyscallError::EFAULT)?;
+                    }
+                    if copy_len >= XSTATE_MIN_BYTES {
+                        // Linux `validate_user_xstate_header`: reject unsupported `xfeatures`,
+                        // non-zero `xcomp_bv`, or any non-zero reserved byte in `[520..576)`.
+                        let hdr_xfeatures = u64::from_le_bytes(
+                            partial[FPREGS_BYTES..FPREGS_BYTES + 8].try_into().unwrap(),
+                        );
+                        if (hdr_xfeatures & !active_xcr0) != 0
+                            || partial[FPREGS_BYTES + 8..XSTATE_MIN_BYTES]
+                                .iter()
+                                .any(|&b| b != 0)
+                        {
+                            return Err(SyscallError::EINVAL);
+                        }
+                    }
+                    {
+                        let mut t = target_arc.lock();
+                        if t.tracer_pid != Some(caller_pid)
+                            || t.tracer_generation != caller_gen
+                            || matches!(t.state, ProcessState::Zombie | ProcessState::Terminated)
+                            || !t.ptrace_stopped
+                        {
+                            return Err(SyscallError::ESRCH);
+                        }
+                        write_tracee_xstate(&mut t, &partial[..copy_len], active_xcr0);
+                    }
+                    let new_len = (copy_len as u64).to_le_bytes();
+                    copy_to_user((data + 8) as *mut u8, &new_len)?;
+                    Ok(0)
+                }
+                _ => Err(SyscallError::EINVAL),
+            }
+        }
+
         PTRACE_PEEKUSER => {
             if (addr & 0x7) != 0 || addr >= USER_STRUCT_MAX_BYTES {
                 return Err(SyscallError::EIO);
@@ -3844,6 +4358,8 @@ fn read_remote_vm_chunk(
     target_arc: &ProcessArc,
     expected_mm_ptr: usize,
     expected_root_phys: u64,
+    expected_target_gen: Option<u64>,
+    expected_mm_exec_gen: Option<u64>,
     remote_addr: usize,
     out: &mut [u8],
     caller_has_ptrace: bool,
@@ -3860,6 +4376,9 @@ fn read_remote_vm_chunk(
     if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated) {
         return Err(SyscallError::ESRCH);
     }
+    if expected_target_gen.is_some_and(|g| proc.generation != g) {
+        return Err(SyscallError::ESRCH);
+    }
     let root_phys = proc.memory_space as u64;
     if root_phys == 0
         || root_phys != expected_root_phys
@@ -3868,6 +4387,9 @@ fn read_remote_vm_chunk(
         return Err(SyscallError::ESRCH);
     }
     let mm_guard = proc.mm.lock();
+    if expected_mm_exec_gen.is_some_and(|eg| mm_guard.mm_exec_gen != eg) {
+        return Err(SyscallError::ESRCH);
+    }
     if !is_self {
         let caller_ns_covers_mm = Arc::ptr_eq(caller_user_ns, &mm_guard.user_ns)
             || crate::signal::user_namespace_is_strict_ancestor(caller_user_ns, &mm_guard.user_ns);
@@ -3995,19 +4517,23 @@ fn read_remote_vm_chunk(
 }
 
 /// Write up to `src.len()` bytes into `target_arc` at `remote_addr`, respecting
-/// user write permissions, breaking writable CoW safely, and flushing TLB before
+/// user write permissions (or `FOLL_FORCE` on private RO mappings when `force_write`
+/// is true for `/proc/[pid]/mem`), breaking CoW safely, and flushing TLB before
 /// dropping any replaced CoW frame.
 #[allow(clippy::too_many_arguments)]
 fn write_remote_vm_chunk(
     target_arc: &ProcessArc,
     expected_mm_ptr: usize,
     expected_root_phys: u64,
+    expected_target_gen: Option<u64>,
+    expected_mm_exec_gen: Option<u64>,
     caller_pid: ProcessId,
     remote_addr: usize,
     src: &[u8],
     caller_has_ptrace: bool,
     caller_user_ns: &Arc<crate::user_namespace::UserNamespace>,
     is_self: bool,
+    force_write: bool,
 ) -> Result<usize, SyscallError> {
     if src.is_empty() {
         return Ok(0);
@@ -4030,6 +4556,9 @@ fn write_remote_vm_chunk(
             if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated) {
                 break 'step StepRes::Err(SyscallError::ESRCH);
             }
+            if expected_target_gen.is_some_and(|g| proc.generation != g) {
+                break 'step StepRes::Err(SyscallError::ESRCH);
+            }
             let root_phys = proc.memory_space as u64;
             let user_root_phys = proc.user_memory_space as u64;
             let target_cgroup_id = proc.cgroup_id;
@@ -4040,6 +4569,9 @@ fn write_remote_vm_chunk(
                 break 'step StepRes::Err(SyscallError::ESRCH);
             }
             let mut mm_guard = proc.mm.lock();
+            if expected_mm_exec_gen.is_some_and(|eg| mm_guard.mm_exec_gen != eg) {
+                break 'step StepRes::Err(SyscallError::ESRCH);
+            }
             if !is_self {
                 let caller_ns_covers_mm = Arc::ptr_eq(caller_user_ns, &mm_guard.user_ns)
                     || crate::signal::user_namespace_is_strict_ancestor(
@@ -4099,7 +4631,18 @@ fn write_remote_vm_chunk(
                         {
                             return (PresentCheck::Err(SyscallError::EFAULT), false);
                         }
-                        if flags.contains(cow_flag()) {
+                        let is_shared_mapping = mm_guard
+                            .mmap_regions
+                            .range(..=page_base)
+                            .next_back()
+                            .is_some_and(|(&base, &entry)| {
+                                page_base < base.saturating_add(entry.len()) && entry.is_shared()
+                            });
+                        let is_ro_force_cow = force_write
+                            && !flags.contains(PageTableFlags::WRITABLE)
+                            && !is_shared_mapping
+                            && flags.contains(cow_readonly_flag());
+                        if flags.contains(cow_flag()) || is_ro_force_cow {
                             let old_frame = frame_out;
                             let old_phys = old_frame.start_address().as_u64() as usize;
                             let new_flags = ptrace_cow_broken_flags(flags);
@@ -4153,7 +4696,10 @@ fn write_remote_vm_chunk(
                                 }
                             }
                         } else if !flags.contains(PageTableFlags::WRITABLE) {
-                            return (PresentCheck::Err(SyscallError::EFAULT), false);
+                            // Never allow FOLL_FORCE to mutate a read-only MAP_SHARED mapping.
+                            if !force_write || is_shared_mapping {
+                                return (PresentCheck::Err(SyscallError::EFAULT), false);
+                            }
                         }
 
                         let phys = frame_out.start_address() + page_off as u64;
@@ -4268,10 +4814,12 @@ fn write_remote_vm_chunk(
                             let len = mmap_region_len(entry);
                             let end = start.saturating_add(len);
                             let f = entry.flags();
+                            let write_ok = (f & super::memory::MMAP_REGION_FLAG_PROT_WRITE) != 0
+                                || force_write;
                             if page_base >= start
                                 && page_base < end
                                 && (f & super::memory::MMAP_REGION_FLAG_LAZY_ANON) != 0
-                                && (f & super::memory::MMAP_REGION_FLAG_PROT_WRITE) != 0
+                                && write_ok
                                 && (f & super::memory::MMAP_REGION_FLAG_PROT_NONE) == 0
                                 && (f & super::memory::MMAP_REGION_FLAG_TRANSIENT_MASK) == 0
                             {
@@ -4309,9 +4857,12 @@ fn write_remote_vm_chunk(
                         page_slice[page_off..page_off + chunk]
                             .copy_from_slice(&src[written..written + chunk]);
 
-                        let mut pte_flags = PageTableFlags::PRESENT
-                            | PageTableFlags::USER_ACCESSIBLE
-                            | PageTableFlags::WRITABLE;
+                        let mut pte_flags =
+                            PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+                        // Preserve W^X: only set WRITABLE if the VMA itself has PROT_WRITE.
+                        if (vma_flags & super::memory::MMAP_REGION_FLAG_PROT_WRITE) != 0 {
+                            pte_flags |= PageTableFlags::WRITABLE;
+                        }
                         if (vma_flags & super::memory::MMAP_REGION_FLAG_PROT_EXEC) == 0 {
                             pte_flags |= PageTableFlags::NO_EXECUTE;
                         }
@@ -4643,6 +5194,8 @@ where
                 &target_arc,
                 expected_mm_ptr,
                 expected_root_phys,
+                None,
+                None,
                 r_addr,
                 &mut bounce[..chunk],
                 has_cap_sys_ptrace,
@@ -4679,12 +5232,15 @@ where
                 &target_arc,
                 expected_mm_ptr,
                 expected_root_phys,
+                None,
+                None,
                 caller_pid,
                 r_addr,
                 &bounce[..chunk],
                 has_cap_sys_ptrace,
                 &caller_user_ns,
                 is_self,
+                false,
             ) {
                 Ok(n) => n,
                 Err(e) => return if total > 0 { Ok(total) } else { Err(e) },
@@ -4816,10 +5372,404 @@ pub(super) fn sys_process_vm_writev(
     )
 }
 
+// ============================================================================
+// /proc/[pid]/mem (PTRACE_MODE_ATTACH_FSCREDS + open-time mm pinning)
+// ============================================================================
+
+/// Open-time address-space identity pinned by an open `/proc/[pid]/mem` descriptor.
+///
+/// Mirrors Linux's `mm_access` pinning at `open()` time so an `execve()` after
+/// `open()` cannot expose the replacement (potentially privileged) address space
+/// (`CVE-2012-0056`).
+#[derive(Clone, Copy, Debug)]
+pub struct ProcMemSnapshot {
+    pub target_pid: ProcessId,
+    pub target_gen: u64,
+    pub expected_mm_ptr: usize,
+    pub expected_root_phys: u64,
+    pub expected_mm_exec_gen: u64,
+}
+
+fn check_proc_mem_access(
+    caller_pid: ProcessId,
+    target_arc: &ProcessArc,
+    target_pid: ProcessId,
+    target_gen: u64,
+    in_open_auth: bool,
+) -> Result<
+    (
+        bool,
+        bool,
+        Arc<crate::user_namespace::UserNamespace>,
+        usize,
+        u64,
+        u64,
+    ),
+    SyscallError,
+> {
+    let caller_arc = get_process(caller_pid).ok_or(SyscallError::ESRCH)?;
+    let (caller_tgid, caller_mm_ptr, caller_user_ns, caller_creds_arc) = {
+        let caller = caller_arc.lock();
+        (
+            caller.tgid,
+            Arc::as_ptr(&caller.mm) as usize,
+            Arc::clone(&caller.user_ns),
+            caller.shared_credentials(),
+        )
+    };
+    // Read caller credentials outside `caller_arc.lock()` using `fsuid`/`fsgid`
+    // (`PTRACE_MODE_ATTACH_FSCREDS`). When called from `open()` (`in_open_auth == true`),
+    // `sys_open`/`sys_openat` ALREADY holds an outer `CredentialAuthorization` on
+    // `caller_creds_arc`, so a re-entrant `begin_authorization()` would self-deadlock
+    // against a concurrent `setuid`/`capset` writer; use nonblocking `try_read()` instead.
+    let (caller_fsuid, caller_fsgid, caller_cap_effective, caller_cap_permitted) = if in_open_auth {
+        let creds = caller_creds_arc.try_read().ok_or(SyscallError::EAGAIN)?;
+        (
+            caller_user_ns.map_uid_from_ns(creds.fsuid),
+            caller_user_ns.map_gid_from_ns(creds.fsgid),
+            creds.cap_effective,
+            creds.cap_permitted,
+        )
+    } else {
+        let auth = caller_creds_arc.begin_authorization();
+        let creds = auth.read();
+        (
+            caller_user_ns.map_uid_from_ns(creds.fsuid),
+            caller_user_ns.map_gid_from_ns(creds.fsgid),
+            creds.cap_effective,
+            creds.cap_permitted,
+        )
+    };
+    let caller_has_admin = current_has_cap_rights(cap::CapRights::ADMIN);
+    let has_cap_sys_ptrace = (caller_cap_effective & CAP_SYS_PTRACE_BIT) != 0
+        || (caller_user_ns.is_root() && caller_has_admin);
+
+    let (
+        is_same_tg,
+        target_ctx,
+        target_creds_arc,
+        target_user_ns,
+        mm_dumpable,
+        mm_user_ns,
+        mm_ptr,
+        root_phys,
+        mm_exec_gen,
+    ) = {
+        let t = target_arc.lock();
+        if t.generation != target_gen
+            || matches!(t.state, ProcessState::Zombie | ProcessState::Terminated)
+        {
+            return Err(SyscallError::ESRCH);
+        }
+        if t.memory_space == 0 {
+            return Err(SyscallError::EIO);
+        }
+        let mm_ptr = Arc::as_ptr(&t.mm) as usize;
+        let root_phys = t.memory_space as u64;
+        let (mm_dumpable, mm_user_ns, mm_exec_gen) = {
+            let mm = t.mm.lock();
+            (mm.dumpable, Arc::clone(&mm.user_ns), mm.mm_exec_gen)
+        };
+        // Match Linux `__ptrace_may_access`: any thread in the same thread group
+        // sharing the same `mm` passes self-access even when `!dumpable`.
+        let same_tg =
+            target_pid == caller_pid || (t.tgid == caller_tgid && mm_ptr == caller_mm_ptr);
+        let target_ctx = if same_tg {
+            None
+        } else {
+            Some(lsm_process_ctx_from(&t)?)
+        };
+        (
+            same_tg,
+            target_ctx,
+            t.shared_credentials(),
+            Arc::clone(&t.user_ns),
+            mm_dumpable,
+            mm_user_ns,
+            mm_ptr,
+            root_phys,
+            mm_exec_gen,
+        )
+    };
+
+    if !is_same_tg {
+        // Avoid re-entrant `begin_authorization()` if `in_open_auth` and target shares
+        // `caller_creds_arc` (e.g., sibling thread mid-`execve` after `mm` swap).
+        let (uid, euid, suid, gid, egid, sgid, cap_permitted) =
+            if in_open_auth && Arc::ptr_eq(&caller_creds_arc, &target_creds_arc) {
+                let c = target_creds_arc.try_read().ok_or(SyscallError::EAGAIN)?;
+                (
+                    c.uid,
+                    c.euid,
+                    c.suid,
+                    c.gid,
+                    c.egid,
+                    c.sgid,
+                    c.cap_permitted,
+                )
+            } else {
+                let auth = target_creds_arc.begin_authorization();
+                let c = auth.read();
+                (
+                    c.uid,
+                    c.euid,
+                    c.suid,
+                    c.gid,
+                    c.egid,
+                    c.sgid,
+                    c.cap_permitted,
+                )
+            };
+        let same_user_ns = Arc::ptr_eq(&caller_user_ns, &target_user_ns)
+            && Arc::ptr_eq(&caller_user_ns, &mm_user_ns);
+        let ns_ok = (Arc::ptr_eq(&caller_user_ns, &target_user_ns)
+            || crate::signal::user_namespace_is_strict_ancestor(&caller_user_ns, &target_user_ns))
+            && (Arc::ptr_eq(&caller_user_ns, &mm_user_ns)
+                || crate::signal::user_namespace_is_strict_ancestor(&caller_user_ns, &mm_user_ns));
+        let (dac_ok, _) = ptrace_dac_permits(
+            has_cap_sys_ptrace,
+            ns_ok,
+            same_user_ns,
+            mm_dumpable,
+            caller_fsuid,
+            caller_fsgid,
+            caller_cap_permitted,
+            target_user_ns.map_uid_from_ns(uid),
+            target_user_ns.map_uid_from_ns(euid),
+            target_user_ns.map_uid_from_ns(suid),
+            target_user_ns.map_gid_from_ns(gid),
+            target_user_ns.map_gid_from_ns(egid),
+            target_user_ns.map_gid_from_ns(sgid),
+            cap_permitted,
+        );
+        if !dac_ok {
+            return Err(SyscallError::EACCES);
+        }
+        let caller_ctx = lsm_current_process_ctx().ok_or(SyscallError::EACCES)?;
+        if let Some(ref target_ctx) = target_ctx {
+            lsm::hook_ptrace(&caller_ctx, target_ctx, lsm::ptrace_op::ATTACH)
+                .map_err(lsm_error_to_syscall)?;
+        }
+    }
+
+    Ok((
+        is_same_tg,
+        has_cap_sys_ptrace,
+        caller_user_ns,
+        mm_ptr,
+        root_phys,
+        mm_exec_gen,
+    ))
+}
+
+/// Authorize opening `/proc/[pid]/mem` (`PTRACE_MODE_ATTACH_FSCREDS`) and capture
+/// the open-time `mm` identity snapshot.
+pub fn proc_mem_open_snapshot(
+    target_pid: ProcessId,
+    target_gen: u64,
+) -> Result<ProcMemSnapshot, SyscallError> {
+    let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let target_arc = get_process(target_pid).ok_or(SyscallError::ESRCH)?;
+    let (_, _, _, mm_ptr, root_phys, mm_exec_gen) =
+        check_proc_mem_access(caller_pid, &target_arc, target_pid, target_gen, true)?;
+    Ok(ProcMemSnapshot {
+        target_pid,
+        target_gen,
+        expected_mm_ptr: mm_ptr,
+        expected_root_phys: root_phys,
+        expected_mm_exec_gen: mm_exec_gen,
+    })
+}
+
+/// Read target virtual memory via an open `/proc/[pid]/mem` descriptor.
+pub fn proc_mem_read(
+    snap: &ProcMemSnapshot,
+    addr: u64,
+    out: &mut [u8],
+) -> Result<usize, SyscallError> {
+    if out.is_empty() {
+        return Ok(0);
+    }
+    let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let Some(target_arc) = get_process(snap.target_pid) else {
+        return Ok(0);
+    };
+    let (is_self, has_cap_sys_ptrace, caller_user_ns, mm_ptr, root_phys, mm_exec_gen) =
+        match check_proc_mem_access(
+            caller_pid,
+            &target_arc,
+            snap.target_pid,
+            snap.target_gen,
+            false,
+        ) {
+            Ok(v) => v,
+            Err(SyscallError::ESRCH) => return Ok(0),
+            Err(e) => return Err(e),
+        };
+    if mm_ptr != snap.expected_mm_ptr
+        || root_phys != snap.expected_root_phys
+        || mm_exec_gen != snap.expected_mm_exec_gen
+    {
+        return Ok(0);
+    }
+    let addr_usize = usize::try_from(addr).map_err(|_| SyscallError::EIO)?;
+    validate_remote_user_span(addr_usize, out.len()).map_err(|_| SyscallError::EIO)?;
+    // Fault in any lazy ELF demand-paged pages covering [addr, addr + len) with
+    // pinned target_gen + mm_exec_gen across arbitrary transfer lengths.
+    let _ = crate::fork::try_fault_in_elf_demand_range_checked(
+        snap.target_pid,
+        snap.target_gen,
+        snap.expected_mm_exec_gen,
+        addr_usize,
+        out.len(),
+        false,
+    );
+    match read_remote_vm_chunk(
+        &target_arc,
+        snap.expected_mm_ptr,
+        snap.expected_root_phys,
+        Some(snap.target_gen),
+        Some(snap.expected_mm_exec_gen),
+        addr_usize,
+        out,
+        has_cap_sys_ptrace,
+        &caller_user_ns,
+        is_self,
+    ) {
+        Ok(n) => Ok(n),
+        Err(SyscallError::ESRCH) => Ok(0),
+        Err(SyscallError::EFAULT) => Err(SyscallError::EIO),
+        Err(e) => Err(e),
+    }
+}
+
+/// Write target virtual memory via an open `/proc/[pid]/mem` descriptor (`FOLL_FORCE`
+/// on private read-only pages, preserving W^X and breaking CoW cleanly).
+pub fn proc_mem_write(
+    snap: &ProcMemSnapshot,
+    addr: u64,
+    src: &[u8],
+) -> Result<usize, SyscallError> {
+    if src.is_empty() {
+        return Ok(0);
+    }
+    let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let target_arc = get_process(snap.target_pid).ok_or(SyscallError::EIO)?;
+    let (is_self, has_cap_sys_ptrace, caller_user_ns, mm_ptr, root_phys, mm_exec_gen) =
+        match check_proc_mem_access(
+            caller_pid,
+            &target_arc,
+            snap.target_pid,
+            snap.target_gen,
+            false,
+        ) {
+            Ok(v) => v,
+            Err(SyscallError::ESRCH) => return Err(SyscallError::EIO),
+            Err(e) => return Err(e),
+        };
+    if mm_ptr != snap.expected_mm_ptr
+        || root_phys != snap.expected_root_phys
+        || mm_exec_gen != snap.expected_mm_exec_gen
+    {
+        return Err(SyscallError::EIO);
+    }
+    let addr_usize = usize::try_from(addr).map_err(|_| SyscallError::EIO)?;
+    validate_remote_user_span(addr_usize, src.len()).map_err(|_| SyscallError::EIO)?;
+    let _ = crate::fork::try_fault_in_elf_demand_range_checked(
+        snap.target_pid,
+        snap.target_gen,
+        snap.expected_mm_exec_gen,
+        addr_usize,
+        src.len(),
+        false,
+    );
+    match write_remote_vm_chunk(
+        &target_arc,
+        snap.expected_mm_ptr,
+        snap.expected_root_phys,
+        Some(snap.target_gen),
+        Some(snap.expected_mm_exec_gen),
+        caller_pid,
+        addr_usize,
+        src,
+        has_cap_sys_ptrace,
+        &caller_user_ns,
+        is_self,
+        true,
+    ) {
+        Ok(n) => Ok(n),
+        Err(SyscallError::ESRCH | SyscallError::EFAULT) => Err(SyscallError::EIO),
+        Err(e) => Err(e),
+    }
+}
+
 #[cfg(test)]
 mod ptrace_tests {
     use super::*;
     use alloc::string::String;
+
+    #[test]
+    fn fpregs_and_xstate_layout_and_mxcsr_sanitization() {
+        let mut proc = Process::new(7701, 1, String::from("fpregs-test"), 120);
+        // Uninitialized FPU exposes architectural defaults (FCW=0x037f, MXCSR=0x1f80).
+        let init = read_tracee_fpregs(&proc);
+        assert_eq!(init.len(), 512);
+        assert_eq!(u16::from_le_bytes([init[0], init[1]]), 0x037f);
+        assert_eq!(
+            u32::from_le_bytes(
+                init[FXSAVE_MXCSR_OFFSET..FXSAVE_MXCSR_OFFSET + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            0x1f80
+        );
+
+        // Writing reserved MXCSR bits must be masked to MXCSR_SAFE_MASK so fxrstor/xrstor never #GPs.
+        let mut dirty = [0u8; FPREGS_BYTES];
+        dirty[FXSAVE_MXCSR_OFFSET..FXSAVE_MXCSR_OFFSET + 4]
+            .copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+        dirty[160] = 0x5a; // XMM0 low byte
+        dirty[500] = 0xde; // Reserved tail must be scrubbed
+        write_tracee_fpregs(&mut proc, &dirty);
+        assert!(proc.fpu_used);
+        let after = read_tracee_fpregs(&proc);
+        assert_eq!(
+            u32::from_le_bytes(
+                after[FXSAVE_MXCSR_OFFSET..FXSAVE_MXCSR_OFFSET + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            MXCSR_SAFE_MASK
+        );
+        assert_eq!(after[160], 0x5a);
+        assert_eq!(after[500], 0);
+
+        // NT_X86_XSTATE exposes XCR0 at offset 464 and XSTATE_BV at offset 512.
+        let (xstate, xstate_len) = read_tracee_xstate(&proc);
+        let (expected_xcr0, expected_len) = active_ptrace_xcr0_and_len();
+        assert_eq!(xstate_len, expected_len);
+        assert_eq!(xstate[160], 0x5a);
+        assert_eq!(
+            u64::from_le_bytes(
+                xstate[XSTATE_PTRACE_XCR0_OFFSET..XSTATE_PTRACE_XCR0_OFFSET + 8]
+                    .try_into()
+                    .unwrap()
+            ),
+            expected_xcr0
+        );
+        assert_eq!(
+            u64::from_le_bytes(xstate[FPREGS_BYTES..FPREGS_BYTES + 8].try_into().unwrap()),
+            BASELINE_XCR0_MASK
+        );
+        assert_eq!(
+            u64::from_le_bytes(
+                xstate[FPREGS_BYTES + 8..FPREGS_BYTES + 16]
+                    .try_into()
+                    .unwrap()
+            ),
+            0
+        );
+    }
 
     fn bind_test_user_frame(proc: &mut Process, frame: &mut SyscallFrame) {
         let base = frame as *mut SyscallFrame as u64;

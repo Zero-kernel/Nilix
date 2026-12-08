@@ -230,8 +230,9 @@ pub use modern::try_rseq_on_irq_return;
 pub use poll::run_poll_socket_arm_self_test;
 pub(crate) use ptrace::read_tracee_regs;
 pub use ptrace::{
-    handle_ptrace_breakpoint_trap, handle_ptrace_debug_trap, handle_ptrace_irq_stop,
-    has_pending_ptrace_wait_stop, should_interrupt_blocking_wait, take_current_syscall_iretq,
+    handle_ptrace_breakpoint_trap, handle_ptrace_debug_trap, handle_ptrace_fault_trap,
+    handle_ptrace_irq_stop, has_pending_ptrace_wait_stop, proc_mem_open_snapshot, proc_mem_read,
+    proc_mem_write, should_interrupt_blocking_wait, take_current_syscall_iretq, ProcMemSnapshot,
     PtraceTrapOutcome,
 };
 pub(crate) use ptrace::{
@@ -5309,7 +5310,7 @@ fn try_dispatch_tier1_leaf(
             emit_tier1_audit(cpu, 272, &args, tgid, euid_egid);
             Ok(0)
         }
-        317 if (arg0 as u32) > 2 => Err(SyscallError::EINVAL),
+        317 if (arg0 as u32) > 3 => Err(SyscallError::EINVAL),
         317 if (arg0 as u32) == 2 => {
             let euid_egid = slot.euid_egid();
             let tgid = slot.tgid();
@@ -5332,19 +5333,14 @@ fn try_dispatch_tier1_leaf(
                 {
                     Err(SyscallError::EFAULT)
                 } else {
-                    const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
-                    const SECCOMP_RET_KILL_THREAD: u32 = 0x0000_0000;
-                    const SECCOMP_RET_TRAP: u32 = 0x0003_0000;
-                    const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
-                    const SECCOMP_RET_LOG: u32 = 0x7ffc_0000;
-                    const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
                     match u32::from_ne_bytes(raw) {
-                        SECCOMP_RET_KILL_PROCESS
-                        | SECCOMP_RET_KILL_THREAD
-                        | SECCOMP_RET_TRAP
-                        | SECCOMP_RET_ERRNO
-                        | SECCOMP_RET_LOG
-                        | SECCOMP_RET_ALLOW => Ok(0),
+                        seccomp::SECCOMP_RET_KILL_PROCESS
+                        | seccomp::SECCOMP_RET_KILL_THREAD
+                        | seccomp::SECCOMP_RET_TRAP
+                        | seccomp::SECCOMP_RET_ERRNO
+                        | seccomp::SECCOMP_RET_TRACE
+                        | seccomp::SECCOMP_RET_LOG
+                        | seccomp::SECCOMP_RET_ALLOW => Ok(0),
                         _ => Err(SyscallError::EOPNOTSUPP),
                     }
                 }
@@ -6113,6 +6109,31 @@ fn syscall_dispatcher_full(
             drop(entry_proc);
             // Use centralized terminate_self_and_halt().
             crate::process::terminate_group_self_and_halt(pid, 128 + 31);
+        }
+        seccomp::SeccompAction::Trace(_) => {
+            // Without a `PTRACE_O_TRACESECCOMP` tracer, Linux fails SECCOMP_RET_TRACE
+            // with -ENOSYS (38).
+            increment_counter(TraceCounter::SyscallDenied, 1);
+            if let Some(creds) = entry_creds {
+                if let Some(pid) = entry_pid {
+                    seccomp::notify_violation(
+                        pid as u32,
+                        creds.uid,
+                        creds.gid,
+                        syscall_num,
+                        &verdict,
+                        crate::time::get_ticks(),
+                    );
+                }
+            }
+            return finish_syscall_tail_raw(
+                -(SyscallError::ENOSYS as i64),
+                false,
+                None,
+                entry_proc,
+                false,
+                entry_event_seq,
+            );
         }
         seccomp::SeccompAction::Errno(e) => {
             increment_counter(TraceCounter::SyscallDenied, 1);

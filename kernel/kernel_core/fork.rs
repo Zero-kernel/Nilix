@@ -4035,6 +4035,41 @@ pub fn try_fault_in_elf_demand_range_for_pid(
     len: usize,
     is_write: bool,
 ) -> usize {
+    try_fault_in_elf_demand_range_inner(pid, None, None, base, len, is_write, 1)
+}
+
+/// Generation- and `mm_exec_gen`-pinned variant of
+/// [`try_fault_in_elf_demand_range_for_pid`] for `/proc/[pid]/mem` (`CVE-2012-0056`),
+/// looping across arbitrary ranges in 64-page batches so transfers > 256 KiB do not
+/// prematurely truncate.
+pub fn try_fault_in_elf_demand_range_checked(
+    pid: ProcessId,
+    expected_target_gen: u64,
+    expected_mm_exec_gen: u64,
+    base: usize,
+    len: usize,
+    is_write: bool,
+) -> usize {
+    try_fault_in_elf_demand_range_inner(
+        pid,
+        Some(expected_target_gen),
+        Some(expected_mm_exec_gen),
+        base,
+        len,
+        is_write,
+        usize::MAX,
+    )
+}
+
+fn try_fault_in_elf_demand_range_inner(
+    pid: ProcessId,
+    expected_target_gen: Option<u64>,
+    expected_mm_exec_gen: Option<u64>,
+    base: usize,
+    len: usize,
+    is_write: bool,
+    max_batches: usize,
+) -> usize {
     if pid == 0 || len == 0 {
         return 0;
     }
@@ -4049,85 +4084,104 @@ pub fn try_fault_in_elf_demand_range_for_pid(
     };
     let page_start = base & !0xfff;
     let page_end = (end + 0xfff) & !0xfff;
-    let mut batch = [0usize; 64];
-    let mut batch_len = 0usize;
-    let exec_gen: u64;
-    {
-        let proc = process.lock();
-        if proc.state == crate::process::ProcessState::Terminated || proc.memory_space == 0 {
-            return 0;
-        }
-        let root_phys = proc.memory_space as u64;
-        let user_root_phys = proc.user_memory_space as u64;
-        let mm = proc.mm.lock();
-        let segs = mm.elf_demand_segments.as_deref();
-        if segs.is_none() && (is_write || mm.file_regions.is_empty()) {
-            return 0;
-        }
-        exec_gen = mm.mm_exec_gen;
-        unsafe {
-            mm::page_table::with_user_root_manager_sync(root_phys, user_root_phys, |mgr| {
-                let mut va = page_start;
-                while va < page_end && batch_len < batch.len() {
-                    let elf_eligible = segs.is_some_and(|s| {
-                        s.iter()
-                            .find(|seg| va >= seg.page_base && va < seg.page_end)
-                            .is_some_and(|seg| !is_write || seg.prot_write)
-                    });
-                    let shared_file_eligible = !elf_eligible
-                        && !is_write
-                        && mm
-                            .file_regions
-                            .range(..=va)
-                            .next_back()
-                            .is_some_and(|(&vb, fr)| {
-                                va < vb.saturating_add(fr.len)
-                                    && fr.file_offset.saturating_add((va - vb) as u64)
-                                        < fr.mapped_eof
-                                    && fr.shared
-                                    && fr.shared_pages.is_none()
-                                    && fr.backing.mmio_phys_range().is_none()
-                            })
-                        && mm
-                            .mmap_regions
-                            .range(..=va)
-                            .next_back()
-                            .is_some_and(|(&mb, &e)| {
-                                va < mb.saturating_add(e.len())
-                                    && !e.is_prot_none()
-                                    && !e.has_transient()
-                            });
-                    if (elf_eligible || shared_file_eligible)
-                        && mgr.translate_with_flags(VirtAddr::new(va as u64)).is_none()
-                    {
-                        batch[batch_len] = va;
-                        batch_len += 1;
+    let mut total_faulted = 0usize;
+    let mut scan_va = page_start;
+    let mut batches_run = 0usize;
+
+    while scan_va < page_end && batches_run < max_batches {
+        batches_run += 1;
+        let mut batch = [0usize; 64];
+        let mut batch_len = 0usize;
+        let exec_gen: u64;
+        let next_scan_va: usize;
+        {
+            let proc = process.lock();
+            if proc.state == crate::process::ProcessState::Terminated || proc.memory_space == 0 {
+                return total_faulted;
+            }
+            if let Some(exp_gen) = expected_target_gen {
+                if proc.generation != exp_gen {
+                    return total_faulted;
+                }
+            }
+            let root_phys = proc.memory_space as u64;
+            let user_root_phys = proc.user_memory_space as u64;
+            let mm = proc.mm.lock();
+            if let Some(exp_exec_gen) = expected_mm_exec_gen {
+                if mm.mm_exec_gen != exp_exec_gen {
+                    return total_faulted;
+                }
+            }
+            let segs = mm.elf_demand_segments.as_deref();
+            if segs.is_none() && (is_write || mm.file_regions.is_empty()) {
+                return total_faulted;
+            }
+            exec_gen = mm.mm_exec_gen;
+            let mut va = scan_va;
+            unsafe {
+                mm::page_table::with_user_root_manager_sync(root_phys, user_root_phys, |mgr| {
+                    while va < page_end && batch_len < batch.len() {
+                        let elf_eligible = segs.is_some_and(|s| {
+                            s.iter()
+                                .find(|seg| va >= seg.page_base && va < seg.page_end)
+                                .is_some_and(|seg| !is_write || seg.prot_write)
+                        });
+                        let shared_file_eligible =
+                            !elf_eligible
+                                && !is_write
+                                && mm.file_regions.range(..=va).next_back().is_some_and(
+                                    |(&vb, fr)| {
+                                        va < vb.saturating_add(fr.len)
+                                            && fr.file_offset.saturating_add((va - vb) as u64)
+                                                < fr.mapped_eof
+                                            && fr.shared
+                                            && fr.shared_pages.is_none()
+                                            && fr.backing.mmio_phys_range().is_none()
+                                    },
+                                )
+                                && mm.mmap_regions.range(..=va).next_back().is_some_and(
+                                    |(&mb, &e)| {
+                                        va < mb.saturating_add(e.len())
+                                            && !e.is_prot_none()
+                                            && !e.has_transient()
+                                    },
+                                );
+                        if (elf_eligible || shared_file_eligible)
+                            && mgr.translate_with_flags(VirtAddr::new(va as u64)).is_none()
+                        {
+                            batch[batch_len] = va;
+                            batch_len += 1;
+                        }
+                        va += 4096;
                     }
-                    va += 4096;
-                }
-                ((), false)
-            });
+                    ((), false)
+                });
+            }
+            next_scan_va = va;
         }
-    }
-    let mut faulted = 0usize;
-    for &va in &batch[..batch_len] {
-        let mut retries = 0usize;
-        loop {
-            match handle_elf_demand_page_fault(pid, va, exec_gen, is_write, false) {
-                Ok(true) => {
-                    faulted += 1;
-                    break;
+        if batch_len == 0 {
+            break;
+        }
+        for &va in &batch[..batch_len] {
+            let mut retries = 0usize;
+            loop {
+                match handle_elf_demand_page_fault(pid, va, exec_gen, is_write, false) {
+                    Ok(true) => {
+                        total_faulted += 1;
+                        break;
+                    }
+                    Ok(false) => break,
+                    Err(ElfDemandFaultError::Retry) if retries < 4 => {
+                        retries += 1;
+                        crate::scheduler_hook::force_reschedule();
+                    }
+                    Err(_) => break,
                 }
-                Ok(false) => break,
-                Err(ElfDemandFaultError::Retry) if retries < 4 => {
-                    retries += 1;
-                    crate::scheduler_hook::force_reschedule();
-                }
-                Err(_) => break,
             }
         }
+        scan_va = next_scan_va;
     }
-    faulted
+    total_faulted
 }
 
 /// Materialize all unfaulted demand-paged ELF pages intersecting

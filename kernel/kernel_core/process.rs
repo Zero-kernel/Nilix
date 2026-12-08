@@ -16149,6 +16149,7 @@ pub fn syscall_entry_prepare(
         || proc.in_signal_handler
         || proc.exec_handoff.is_some()
         || proc.tracer_pid.is_some()
+        || proc.has_seccomp_or_pledge.load(Ordering::Relaxed)
         || multi_member
         || has_custom_handler
     {
@@ -16675,6 +16676,46 @@ pub(crate) fn try_mark_job_control_stopped_locked(proc: &mut Process) -> bool {
     true
 }
 
+/// Flush any live lazy-FPU hardware state owned by `proc` on the current CPU into
+/// `proc.context.fx.data`, release per-CPU FPU ownership, and arm `CR0.TS = 1`
+/// BEFORE publishing `proc.ptrace_stopped = true`.
+#[inline]
+fn flush_current_fpu_for_ptrace_stop_locked(proc: &mut Process) {
+    #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
+    {
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            if current_pid() == Some(proc.pid) {
+                use x86_64::registers::control::{Cr0, Cr0Flags};
+                let per_cpu = cpu_local::current_cpu();
+                if per_cpu.get_fpu_owner() == proc.pid {
+                    unsafe {
+                        let cr0 = Cr0::read();
+                        if cr0.contains(Cr0Flags::TASK_SWITCHED) {
+                            let mut clear_ts = cr0;
+                            clear_ts.remove(Cr0Flags::TASK_SWITCHED);
+                            Cr0::write(clear_ts);
+                        }
+                        crate::fpu::save_fpu_state(proc.context.fx.data.as_mut_ptr());
+                    }
+                    proc.fpu_used = true;
+                    per_cpu.set_fpu_owner(cpu_local::NO_FPU_OWNER);
+                }
+                // Always arm CR0.TS=1 so any tracer FPU/XSTATE writes reload via #NM
+                // on resume even if the tracee stays on this CPU without a context switch.
+                unsafe {
+                    let mut cr0 = Cr0::read();
+                    if !cr0.contains(Cr0Flags::TASK_SWITCHED) {
+                        cr0.insert(Cr0Flags::TASK_SWITCHED);
+                        Cr0::write(cr0);
+                    }
+                }
+            }
+        });
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(feature = "host_harness"))))]
+    let _ = proc;
+}
+
 /// Mark a tracee as parked in an acknowledged ptrace stop (distinct from
 /// ordinary job-control `stopped` so `SIGCONT` cannot release the tracee).
 pub(crate) fn try_mark_ptrace_stopped_locked(proc: &mut Process) -> bool {
@@ -16684,6 +16725,7 @@ pub(crate) fn try_mark_ptrace_stopped_locked(proc: &mut Process) -> bool {
     {
         return false;
     }
+    flush_current_fpu_for_ptrace_stop_locked(proc);
     proc.ptrace_stopped = true;
     true
 }
@@ -16772,6 +16814,7 @@ pub(crate) fn wait_for_ptrace_resume(pid: ProcessId, generation: u64) -> Option<
                                     let req_sig =
                                         core::mem::take(&mut proc.ptrace_request_stop_sig);
                                     let req_ev = core::mem::take(&mut proc.ptrace_stop_event_code);
+                                    flush_current_fpu_for_ptrace_stop_locked(&mut proc);
                                     proc.ptrace_stopped = true;
                                     proc.ptrace_in_signal_stop = false;
                                     proc.ptrace_stop_sig = req_sig;
@@ -16910,6 +16953,7 @@ pub(crate) fn wait_for_job_control_resume(pid: ProcessId, generation: u64) {
                                     let req_sig =
                                         core::mem::take(&mut proc.ptrace_request_stop_sig);
                                     let req_ev = core::mem::take(&mut proc.ptrace_stop_event_code);
+                                    flush_current_fpu_for_ptrace_stop_locked(&mut proc);
                                     proc.ptrace_stopped = true;
                                     proc.ptrace_in_signal_stop = false;
                                     proc.ptrace_stop_sig = req_sig;
@@ -19253,7 +19297,28 @@ pub(crate) fn evaluate_seccomp_locked(
 
     // Then evaluate seccomp filters
     if proc.seccomp_state.has_filters() {
-        let mut verdict = proc.seccomp_state.evaluate(syscall_nr, args);
+        let user_ip = {
+            let ptr = proc.saved_frame_ptr;
+            let lo = proc.kernel_stack.as_u64();
+            let hi = proc.kernel_stack_top.as_u64();
+            let frame_sz = core::mem::size_of::<crate::syscall::SyscallFrame>() as u64;
+            if ptr != 0
+                && proc.saved_frame_owner == proc.pid as u64
+                && (ptr & 0x7) == 0
+                && lo != 0
+                && hi > lo
+                && ptr >= lo
+                && ptr.checked_add(frame_sz).is_some_and(|end| end <= hi)
+            {
+                // SAFETY: `ptr` is aligned and bounded within the task's live kernel stack.
+                unsafe { (*(ptr as *const crate::syscall::SyscallFrame)).rcx }
+            } else {
+                0
+            }
+        };
+        let mut verdict = proc
+            .seccomp_state
+            .evaluate_with_ip(syscall_nr, args, user_ip);
 
         // Honor log_violations flag
         // When log_violations is set, convert Allow to Log for auditing
