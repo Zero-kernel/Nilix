@@ -1902,6 +1902,7 @@ pub(super) fn sys_clone(
             // refusal the snapshots are dropped only after the PCB lock.
             let child_files = Arc::clone(&child.files);
             let mut child_files = child_files.lock();
+            let needs_high_cloexec = parent_cloexec_snapshot.iter().any(|&fd| fd >= 128);
             let storage_ready = child_files
                 .fd_table
                 .ensure_capacity_for(parent_fd_table_snapshot.len())
@@ -1909,6 +1910,13 @@ pub(super) fn sys_clone(
                     child_files
                         .cloexec_fds
                         .ensure_capacity_for(parent_cloexec_snapshot.len())
+                })
+                .and_then(|()| {
+                    if needs_high_cloexec {
+                        child_files.cloexec_fds.ensure_high_words()
+                    } else {
+                        Ok(())
+                    }
                 })
                 .is_ok();
             if !storage_ready {

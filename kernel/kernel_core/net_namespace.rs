@@ -1182,9 +1182,10 @@ impl Drop for NetNamespace {
             // to None anyway (fail-closed at the gate), but removing keeps the
             // map bounded by live count, matching the firewall-table contract.
             NET_NS_BY_ID.write().remove(&self.id.0);
-            // Clean up per-namespace firewall table to prevent
-            // unbounded growth of the global FIREWALL_TABLES map.
+            // Clean up per-namespace firewall table and netfilter control-plane state
+            // to prevent unbounded growth across container lifecycles.
             net::firewall::firewall_remove_ns(self.id.0);
+            crate::netlink::netfilter_drain_ns(self.id.0);
             // Clean up per-namespace NAT/forwarding state, bridges, TUN/TAP, packet sockets, IGMP groups, and veth pairs.
             net::nat::nat_drain_ns(self.id.0);
             net::igmp::cleanup_namespace(self.id.0);

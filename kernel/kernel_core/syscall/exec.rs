@@ -1255,6 +1255,7 @@ pub(super) fn exec_from_bytes(
         displaced_exe_path,
         displaced_environ,
         displaced_lsm_attrs,
+        non_setid_creds_arc,
         vfork_parent_to_wake,
     ) = {
         let mut proc = process.lock();
@@ -1649,6 +1650,23 @@ pub(super) fn exec_from_bytes(
         } else {
             None
         };
+        if pending_exec_creds.is_some() {
+            // Linux clears pdeathsig on privilege-changing execve so an unprivileged
+            // parent cannot signal a setuid/setgid child upon parent exit.
+            proc.pdeathsig = 0;
+        }
+        let non_setid_creds_arc = if pending_exec_creds.is_none() {
+            proc.try_credentials_read().and_then(|c| {
+                let needs_update = c.keepcaps
+                    || (c.euid == 0
+                        && (c.cap_permitted & !c.cap_bounding != 0
+                            || c.cap_effective & !c.cap_bounding != 0))
+                    || (c.euid != 0 && c.cap_ambient != 0);
+                needs_update.then(|| proc.shared_credentials())
+            })
+        } else {
+            None
+        };
         let vfork_parent_to_wake = proc.vfork_parent.take();
 
         (
@@ -1661,6 +1679,7 @@ pub(super) fn exec_from_bytes(
             displaced_exe_path,
             displaced_environ,
             displaced_lsm_attrs,
+            non_setid_creds_arc,
             vfork_parent_to_wake,
         )
     };
@@ -1676,6 +1695,9 @@ pub(super) fn exec_from_bytes(
             let old_uid = creds.uid;
             let old_euid = creds.euid;
             let old_suid = creds.suid;
+            let old_egid = creds.egid;
+            let id_changed =
+                old_euid != transition.new_euid || old_egid != transition.new_egid;
             creds.euid = transition.new_euid;
             creds.suid = transition.new_euid;
             creds.fsuid = transition.new_euid;
@@ -1683,6 +1705,11 @@ pub(super) fn exec_from_bytes(
             creds.sgid = transition.new_egid;
             creds.fsgid = transition.new_egid;
             creds.keepcaps = false;
+            if id_changed {
+                // Linux unconditionally clears ambient capabilities across any
+                // setuid or setgid execve transition.
+                creds.cap_ambient = 0;
+            }
             if transition.new_euid == 0 {
                 creds.cap_permitted = creds.cap_bounding & crate::process::CAP_VALID_MASK;
                 creds.cap_effective = creds.cap_permitted;
@@ -1690,6 +1717,23 @@ pub(super) fn exec_from_bytes(
             } else {
                 creds.apply_uid_cap_transition(old_uid, old_euid, old_suid);
                 let amb = creds.cap_ambient & creds.cap_bounding & creds.cap_inheritable;
+                creds.cap_permitted |= amb;
+                creds.cap_effective |= amb;
+            }
+            Ok(crate::process::CredentialMutation::Changed(()))
+        });
+    } else if let Some(creds_arc) = non_setid_creds_arc {
+        // Non-setuid execve: always clear keepcaps, enforce cap_bounding for root,
+        // and apply ambient capability inheritance for non-root tasks.
+        let _ = creds_arc.mutate(|creds| {
+            creds.keepcaps = false;
+            if creds.euid == 0 {
+                let bound = creds.cap_bounding & crate::process::CAP_VALID_MASK;
+                creds.cap_permitted &= bound;
+                creds.cap_effective &= creds.cap_permitted;
+            } else {
+                let amb = creds.cap_ambient & creds.cap_bounding & creds.cap_inheritable;
+                creds.cap_ambient = amb;
                 creds.cap_permitted |= amb;
                 creds.cap_effective |= amb;
             }

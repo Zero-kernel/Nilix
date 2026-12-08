@@ -170,22 +170,35 @@ fn effective_cpuset_mask(
     cgroup: &CgroupArc,
     root_default: u64,
 ) -> u64 {
+    // Collect ancestor chain leaf -> root on the stack, then intersect top-down
+    // so a child cgroup can never widen its effective cpuset beyond its parent.
+    let mut chain = [0 as CgroupId; 64];
+    let mut len = 0usize;
     let mut cur = Some(Arc::clone(cgroup));
-    let mut depth = 0usize;
     while let Some(cg) = cur {
-        if let Some(mask) = get_cpuset_override(table, cg.id()) {
-            let eff = mask & root_default;
-            if eff != 0 {
-                return eff;
-            }
-        }
-        cur = cg.parent();
-        depth += 1;
-        if depth > 64 {
+        if len >= chain.len() {
             break;
         }
+        chain[len] = cg.id();
+        len += 1;
+        cur = cg.parent();
     }
-    root_default
+    let mut eff = root_default;
+    for &cid in chain[..len].iter().rev() {
+        if let Some(mask) = get_cpuset_override(table, cid) {
+            let next = eff & mask;
+            if next != 0 {
+                eff = next;
+            }
+        }
+    }
+    eff
+}
+
+fn cleanup_cgroup_metadata(cgroup_id: CgroupId) {
+    let _ = set_cgroup_frozen(cgroup_id, false);
+    let _ = set_cpuset_override(&CGROUP_CPUSET_CPUS, cgroup_id, 0);
+    let _ = set_cpuset_override(&CGROUP_CPUSET_MEMS, cgroup_id, 0);
 }
 
 fn is_cgroup_frozen(cgroup_id: CgroupId) -> bool {
@@ -777,6 +790,7 @@ impl FileSystem for CgroupFs {
         match cgroup::delete_cgroup(child_id) {
             Ok(()) => {
                 unregister_cgroup_name(child_id);
+                cleanup_cgroup_metadata(child_id);
                 Ok(())
             }
             // Cgroup rmdir of a non-empty cgroup is EBUSY in Linux (NOT

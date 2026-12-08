@@ -7017,18 +7017,19 @@ pub(super) fn sys_mknodat(dirfd: i32, path: *const u8, mode: u32, dev: u64) -> S
     let is_char_dev = match ftype {
         0 | 0o100000 | 0o010000 | 0o140000 => false, // S_IFREG (or 0 => S_IFREG), S_IFIFO, or S_IFSOCK
         0o020000 => {
-            // S_IFCHR requires CAP_MKNOD (bit 27) in root user namespace or host root.
-            let allowed = crate::current_is_host_root()
-                || current_pid()
-                    .and_then(get_process)
-                    .map(|p| {
-                        let proc = p.lock();
-                        proc.user_ns.is_root()
-                            && proc
+            // S_IFCHR requires CAP_MKNOD (bit 27) in root user namespace (or CapRights::ADMIN).
+            // Checking CAP_MKNOD directly ensures dropping CAP_MKNOD revokes mknod even for euid 0.
+            let allowed = current_pid()
+                .and_then(get_process)
+                .map(|p| {
+                    let proc = p.lock();
+                    proc.user_ns.is_root()
+                        && (proc.has_cap_rights(cap::CapRights::ADMIN)
+                            || proc
                                 .try_credentials_read()
-                                .is_some_and(|c| (c.cap_effective & (1u64 << 27)) != 0)
-                    })
-                    .unwrap_or(false);
+                                .is_some_and(|c| c.has_cap(27)))
+                })
+                .unwrap_or(false);
             if !allowed {
                 return Err(SyscallError::EPERM);
             }

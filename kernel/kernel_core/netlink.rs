@@ -1754,11 +1754,14 @@ fn handle_nfnetlink_request(
     let subsys = (hdr.nlmsg_type >> 8) as u8;
     let msg_id = (hdr.nlmsg_type & 0xff) as u8;
 
+    // Linux `nfnetlink_rcv_msg` enforces `CAP_NET_ADMIN` for all netfilter
+    // control-plane operations (including ruleset inspection / GET* dumps).
+    require_net_admin(caps.net_admin)?;
+
     // NFNL batch begin/end markers (subsys 0, type 0x10 / 0x11).
     if subsys == NFNL_SUBSYS_NONE
         && matches!(hdr.nlmsg_type, NFNL_MSG_BATCH_BEGIN | NFNL_MSG_BATCH_END)
     {
-        require_net_admin(caps.net_admin)?;
         if (hdr.nlmsg_flags & NLM_F_ACK) != 0 {
             let ack = build_nlmsg_error(hdr, 0, port_id)?;
             sock.enqueue_response(ack)?;
@@ -2141,8 +2144,28 @@ fn handle_nfnetlink_request(
             let table = table_opt.ok_or(SyscallError::EINVAL)?;
             let chain = chain_opt.ok_or(SyscallError::EINVAL)?;
 
+            // Preflight table/chain existence, capacity, and allocations BEFORE
+            // touching the live data plane so errors never leave partial mutations.
+            {
+                let map = NFT_STATE.read();
+                let st = map.get(&ns_id).ok_or(SyscallError::ENOENT)?;
+                if !st.chains.as_slice().iter().any(|c| {
+                    c.family == family && c.table.as_str() == table && c.name.as_str() == chain
+                }) {
+                    return Err(SyscallError::ENOENT);
+                }
+                if st.rules.len() >= MAX_NFT_RULES_PER_NS {
+                    return Err(SyscallError::ENOSPC);
+                }
+            }
+            let owned_table = admitted_netns_string(table)?;
+            let owned_chain = admitted_netns_string(chain)?;
+            let owned_expr = admitted_netns_bytes(expr_slice)?;
+            let owned_udata = admitted_netns_bytes(udata_slice)?;
+
             // Optional bridge: if rule userdata carries a `"nilix:<cmd>"` directive,
-            // forward it directly into the live `net::nat` / `net::firewall` data plane.
+            // forward it directly into the live `net::nat` / `net::firewall` data plane
+            // outside `NFT_STATE` lock.
             if let Ok(ud_str) = core::str::from_utf8(udata_slice) {
                 if let Some(cmd) = ud_str.trim_end_matches('\0').strip_prefix("nilix:") {
                     if let Some(nat_res) = net::nat::try_apply_nat_control_command(ns_id, cmd) {
@@ -2169,10 +2192,6 @@ fn handle_nfnetlink_request(
                 return Err(SyscallError::ENOSPC);
             }
             let handle = st.alloc_handle();
-            let owned_table = admitted_netns_string(table)?;
-            let owned_chain = admitted_netns_string(chain)?;
-            let owned_expr = admitted_netns_bytes(expr_slice)?;
-            let owned_udata = admitted_netns_bytes(udata_slice)?;
             st.rules
                 .try_push(NftRuleEntry {
                     family,
@@ -2455,6 +2474,17 @@ pub fn ipt_set_replace(ns_id: u64, hdr: &[u8; IPT_REPLACE_HDR_LEN], entries: &[u
     map.try_insert((ns_id, tid), blob)
         .map_err(|_| SyscallError::ENOMEM)?;
     Ok(())
+}
+
+/// Reclaim all per-namespace `nf_tables` and legacy `iptables` control-plane
+/// entries when a child `NetNamespace` is destroyed so `MAX_NFT_NAMESPACES`
+/// never leaks across container lifecycles.
+pub(crate) fn netfilter_drain_ns(ns_id: u64) {
+    let _ = NFT_STATE.write().remove(&ns_id);
+    let mut ipt = IPT_TABLES.write();
+    for tid in 0u8..4 {
+        let _ = ipt.remove(&(ns_id, tid));
+    }
 }
 
 /// Check whether an iptables match/target revision is supported (`IPT_SO_GET_REVISION_*`).
@@ -4703,7 +4733,7 @@ mod tests {
         }
         assert_eq!(net::nat::nat_rule_count(ns_id), 1);
 
-        // 3. Dump rules via NFT_MSG_GETRULE | NLM_F_DUMP.
+        // 3. Dump rules via NFT_MSG_GETRULE | NLM_F_DUMP (requires CAP_NET_ADMIN).
         let getrule_msg = ((NFNL_SUBSYS_NFTABLES as u16) << 8) | (NFT_MSG_GETRULE as u16);
         let mut dump_req = NlMsgBuilder::new();
         let d0 = dump_req
@@ -4711,8 +4741,25 @@ mod tests {
             .unwrap();
         dump_req.push_bytes(&[2, 0, 0, 0]).unwrap();
         dump_req.finish_msg(d0).unwrap();
-        handle_netlink_send(&nf_sock, dump_req.into_vec().as_slice(), 200, false)
-            .expect("dump rules");
+        let dump_bytes = dump_req.into_vec();
+        // Unprivileged dump must fail with -EPERM (matching Linux nfnetlink_rcv_msg).
+        handle_netlink_send(&nf_sock, dump_bytes.as_slice(), 200, false)
+            .expect("unpriv dump send");
+        let unpriv_rep = nf_sock
+            .recv_with_commit(false, |b, _| Ok(b.to_vec()))
+            .expect("unpriv dump error");
+        assert_eq!(parse_nl_hdr(&unpriv_rep).unwrap().nlmsg_type, NLMSG_ERROR);
+        let unpriv_err = i32::from_ne_bytes([
+            unpriv_rep[NLMSG_HDRLEN],
+            unpriv_rep[NLMSG_HDRLEN + 1],
+            unpriv_rep[NLMSG_HDRLEN + 2],
+            unpriv_rep[NLMSG_HDRLEN + 3],
+        ]);
+        assert_eq!(unpriv_err, SyscallError::EPERM as i32);
+
+        // Privileged dump succeeds and returns the rule.
+        handle_netlink_send(&nf_sock, dump_bytes.as_slice(), 200, true)
+            .expect("admin dump rules");
         let dump_rep = nf_sock
             .recv_with_commit(false, |b, _| Ok(b.to_vec()))
             .expect("dump reply");
@@ -4761,7 +4808,8 @@ mod tests {
 
         close_netlink_socket(nf_sock.id);
         net::nat::nat_drain_ns(ns_id);
-        let _ = NFT_STATE.write().remove(&ns_id);
-        let _ = IPT_TABLES.write().remove(&(ns_id, 0));
+        netfilter_drain_ns(ns_id);
+        assert!(NFT_STATE.read().get(&ns_id).is_none());
+        assert!(IPT_TABLES.read().get(&(ns_id, 0)).is_none());
     }
 }

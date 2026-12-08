@@ -3882,8 +3882,12 @@ impl Inode for ProcPidCommInode {
             Some(pos) => &data[..pos],
             None => data,
         };
-        let capped = &trimmed[..trimmed.len().min(15)];
-        let text = core::str::from_utf8(capped).map_err(|_| FsError::Invalid)?;
+        let full_text = core::str::from_utf8(trimmed).map_err(|_| FsError::Invalid)?;
+        let mut cap = full_text.len().min(15);
+        while cap > 0 && !full_text.is_char_boundary(cap) {
+            cap -= 1;
+        }
+        let text = &full_text[..cap];
         let mut s = alloc::string::String::new();
         s.try_reserve(text.len()).map_err(|_| FsError::NoMem)?;
         s.push_str(text);
@@ -3973,6 +3977,13 @@ impl Inode for ProcPidSetgroupsInode {
         }
         let process =
             validate_proc_identity_for_id_map(&self.identity).ok_or(FsError::PermDenied)?;
+        let caller = get_current_pid();
+        let authorized = caller == self.identity.pid
+            || id_map_parent_still_authorized(&self.identity, &process)
+            || kernel_core::current_is_host_root();
+        if !authorized {
+            return Err(FsError::PermDenied);
+        }
         let text = core::str::from_utf8(data).map_err(|_| FsError::Invalid)?.trim();
         let creds = process.lock().shared_credentials();
         match text {
@@ -4062,13 +4073,19 @@ impl Inode for ProcPidOomScoreAdjInode {
 
     fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
+        let caller = get_current_pid();
+        let is_priv = kernel_core::current_is_host_root()
+            || kernel_core::current_has_cap_rights(kernel_core::CapRights::ADMIN);
+        let (target_uid, _) = get_process_owner(&process)?;
+        let same_owner = kernel_core::current_host_euid() == Some(target_uid);
+        if caller != self.identity.pid && !is_priv && !same_owner {
+            return Err(FsError::PermDenied);
+        }
         let text = core::str::from_utf8(data).map_err(|_| FsError::Invalid)?.trim();
         let val: i32 = text.parse().map_err(|_| FsError::Invalid)?;
         if !(-1000..=1000).contains(&val) {
             return Err(FsError::Invalid);
         }
-        let is_priv = kernel_core::current_is_host_root()
-            || kernel_core::current_has_cap_rights(kernel_core::CapRights::ADMIN);
         let mut proc = process.lock();
         if val < proc.oom_score_adj && !is_priv {
             return Err(FsError::PermDenied);

@@ -844,14 +844,16 @@ pub(super) fn sys_prctl(
             let creds = proc_arc.lock().shared_credentials();
             let cap = arg2 as u32;
             let mut inner_err = None;
-            let _ = creds.mutate(|c| match apply_capbset_drop_locked(c, cap) {
-                Ok(true) => Ok(crate::process::CredentialMutation::Changed(())),
-                Ok(false) => Ok(crate::process::CredentialMutation::Unchanged(())),
-                Err(e) => {
-                    inner_err = Some(e);
-                    Ok(crate::process::CredentialMutation::Unchanged(()))
-                }
-            });
+            creds
+                .mutate(|c| match apply_capbset_drop_locked(c, cap) {
+                    Ok(true) => Ok(crate::process::CredentialMutation::Changed(())),
+                    Ok(false) => Ok(crate::process::CredentialMutation::Unchanged(())),
+                    Err(e) => {
+                        inner_err = Some(e);
+                        Ok(crate::process::CredentialMutation::Unchanged(()))
+                    }
+                })
+                .map_err(|_| SyscallError::EPERM)?;
             if let Some(e) = inner_err {
                 return Err(e);
             }
@@ -905,14 +907,16 @@ pub(super) fn sys_prctl(
                 }
                 PR_CAP_AMBIENT_RAISE | PR_CAP_AMBIENT_LOWER | PR_CAP_AMBIENT_CLEAR_ALL => {
                     let mut inner_err = None;
-                    let _ = creds.mutate(|c| match apply_cap_ambient_locked(c, arg2, arg3) {
-                        Ok(true) => Ok(crate::process::CredentialMutation::Changed(())),
-                        Ok(false) => Ok(crate::process::CredentialMutation::Unchanged(())),
-                        Err(e) => {
-                            inner_err = Some(e);
-                            Ok(crate::process::CredentialMutation::Unchanged(()))
-                        }
-                    });
+                    creds
+                        .mutate(|c| match apply_cap_ambient_locked(c, arg2, arg3) {
+                            Ok(true) => Ok(crate::process::CredentialMutation::Changed(())),
+                            Ok(false) => Ok(crate::process::CredentialMutation::Unchanged(())),
+                            Err(e) => {
+                                inner_err = Some(e);
+                                Ok(crate::process::CredentialMutation::Unchanged(()))
+                            }
+                        })
+                        .map_err(|_| SyscallError::EPERM)?;
                     if let Some(e) = inner_err {
                         return Err(e);
                     }
@@ -926,9 +930,26 @@ pub(super) fn sys_prctl(
             if arg2 != PR_SET_VMA_ANON_NAME {
                 return Err(SyscallError::EINVAL);
             }
-            // Validate range alignment/bounds; VMA annotation names are advisory metadata.
+            // Validate page alignment, non-zero length, and user address bounds.
             if (arg3 & 0xfff) != 0 || _arg4 == 0 {
                 return Err(SyscallError::EINVAL);
+            }
+            let end = arg3.checked_add(_arg4).ok_or(SyscallError::EINVAL)?;
+            if end > USER_SPACE_TOP as u64 {
+                return Err(SyscallError::EINVAL);
+            }
+            // If a name pointer is supplied, validate user pointer and Linux anon-VMA name rules.
+            if _arg5 != 0 {
+                let name = crate::usercopy::copy_user_cstring(_arg5 as *const u8)
+                    .map_err(|_| SyscallError::EFAULT)?;
+                if name.len() >= 80
+                    || name.iter().any(|&b| {
+                        !(0x20..=0x7e).contains(&b)
+                            || matches!(b, b'\\' | b'`' | b'$' | b'[' | b']')
+                    })
+                {
+                    return Err(SyscallError::EINVAL);
+                }
             }
             Ok(0)
         }

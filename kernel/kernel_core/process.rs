@@ -8185,6 +8185,8 @@ impl Process {
                     .cloexec_fds
                     .ensure_capacity_for(cloexec_count)
                     .is_err()
+                || (old_state.cloexec_fds.has_high_words()
+                    && new_state.cloexec_fds.ensure_high_words().is_err())
             {
                 drop(new_state);
                 drop(old_state);
@@ -8257,10 +8259,14 @@ impl Process {
     pub fn set_fd_cloexec_range(&mut self, lo: i32, hi: i32) -> Result<(), SyscallError> {
         let mut files = self.files.lock();
         let mut to_add = 0usize;
+        let mut needs_high = false;
         for &fd in files.fd_table.keys() {
             if fd >= lo && fd <= hi && !files.fd_is_reserved(fd) && !files.cloexec_fds.contains(&fd)
             {
                 to_add += 1;
+                if fd >= FD_INLINE_MAX {
+                    needs_high = true;
+                }
             }
         }
         if to_add == 0 {
@@ -8274,6 +8280,12 @@ impl Process {
             .cloexec_fds
             .ensure_capacity_for(additional)
             .map_err(|_| SyscallError::ENOMEM)?;
+        if needs_high {
+            files
+                .cloexec_fds
+                .ensure_high_words()
+                .map_err(|_| SyscallError::ENOMEM)?;
+        }
         let mut batch = [0i32; 32];
         loop {
             let mut n = 0usize;
@@ -23827,7 +23839,12 @@ fn reparent_orphans(orphans: &[ProcessId], dying_pid: ProcessId, dying_group: &A
                     n += 1;
                 }
             }
-            (child.pdeathsig, child.has_child_subreaper, leaf_ns)
+            let child_alive = !matches!(child.state, ProcessState::Zombie | ProcessState::Terminated);
+            (
+                if child_alive { child.pdeathsig } else { 0 },
+                child.has_child_subreaper,
+                leaf_ns,
+            )
         }; // child PCB lock dropped here
 
         if child_pdeathsig != 0 && pdeath_count < MAX_PDEATHSIG_BATCH {
