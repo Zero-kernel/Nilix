@@ -51,7 +51,7 @@ conformance_runner = []
 # N2 (#66): BusyBox boot gate init wrapper.
 busybox_gate = ["kernel_core/busybox_gate"]
 # Emit address-bearing fault records in dedicated CI diagnostic images only.
-ci_fault_diagnostics = []
+ci_fault_diagnostics = ["arch/ci_fault_diagnostics"]
 
 [dependencies]
 spin = "0.12"
