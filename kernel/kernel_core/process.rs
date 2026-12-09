@@ -20308,6 +20308,82 @@ pub fn try_with_process_ref<R>(
     Some(table.get(pid).and_then(|slot| slot.as_ref()).map(f))
 }
 
+/// Find any live (non-Zombie, non-Terminated) thread ID belonging to thread group `tgid`.
+/// Used by uprobe disarm / CoW-reclaim paths when the thread-group leader exited while
+/// sibling threads in the same address space are still alive (P0-3).
+pub fn find_live_tid_for_tgid(tgid: ProcessId) -> Option<ProcessId> {
+    let table = PROCESS_TABLE.read();
+    if let Some(Some(leader)) = table.get(tgid) {
+        let p = leader.lock();
+        if p.tgid == tgid
+            && !matches!(
+                p.state,
+                ProcessState::Provisioning | ProcessState::Zombie | ProcessState::Terminated
+            )
+            && p.memory_space != 0
+        {
+            return Some(tgid);
+        }
+    }
+    for (idx, slot) in table.iter().enumerate() {
+        if let Some(proc_arc) = slot.as_ref() {
+            let p = proc_arc.lock();
+            if p.tgid == tgid
+                && !matches!(
+                    p.state,
+                    ProcessState::Provisioning | ProcessState::Zombie | ProcessState::Terminated
+                )
+                && p.memory_space != 0
+            {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+/// Find any live task owning `mm_root_phys` (preferring `tgid`, falling back to
+/// any live `CLONE_VM` / `vfork` sharer of `mm_root_phys`). Used when disarming
+/// a uprobe whose `vfork` child exec'd away from the shared parent address space.
+pub fn find_live_tid_for_mm_root(tgid: ProcessId, mm_root_phys: u64) -> Option<ProcessId> {
+    if mm_root_phys == 0 {
+        return find_live_tid_for_tgid(tgid);
+    }
+    let table = PROCESS_TABLE.read();
+    if let Some(Some(leader)) = table.get(tgid) {
+        let p = leader.lock();
+        if p.tgid == tgid
+            && p.memory_space as u64 == mm_root_phys
+            && !matches!(
+                p.state,
+                ProcessState::Provisioning | ProcessState::Zombie | ProcessState::Terminated
+            )
+        {
+            return Some(tgid);
+        }
+    }
+    let mut cross_tgid_match: Option<ProcessId> = None;
+    for (idx, slot) in table.iter().enumerate() {
+        if let Some(proc_arc) = slot.as_ref() {
+            let p = proc_arc.lock();
+            if p.memory_space as u64 == mm_root_phys
+                && !matches!(
+                    p.state,
+                    ProcessState::Provisioning | ProcessState::Zombie | ProcessState::Terminated
+                )
+            {
+                if p.tgid == tgid {
+                    return Some(idx);
+                }
+                if cross_tgid_match.is_none() {
+                    cross_tgid_match = Some(idx);
+                }
+            }
+        }
+    }
+    cross_tgid_match
+}
+
 /// runtime probe: verify `try_get_process` never blocks when
 /// `PROCESS_TABLE` is held (as on a timer IRQ interrupting a table writer on
 /// the same CPU) and distinguishes contended (`None`) from absent (`Some(None)`).
@@ -22832,7 +22908,11 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         // G8: the cascade belongs to the init *process*: it runs when its
         // last live member exits, under the group id (an init is always a group
         // leader), never when the first of several threads does.
+        // Clean up any per-thread pending uprobe single-step state on every thread exit,
+        // and disarm all process-scoped uprobes only once the last live thread exits (P1-1).
+        crate::probes::cleanup_pending_uprobe_step_for_tid(pid);
         if last_live {
+            crate::probes::cleanup_uprobes_for_tgid(tgid);
             // Wake any poll/select/epoll waiters watching a pidfd for this thread group.
             if crate::wait_key::has_active_waiters() {
                 crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::PidFd(tgid as u64));

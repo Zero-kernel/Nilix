@@ -2052,6 +2052,14 @@ pub(super) fn exec_from_bytes(
     // POSIX execve(2) deletes POSIX timer_create timers while preserving
     // ITIMER_REAL / alarm. Run outside the Process lock.
     crate::time::cleanup_posix_timers_for_exec(exec_tgid);
+    // Disarm any process-scoped `int3` uprobes tied to the old address space
+    // and clear per-thread single-step state before entering the new image.
+    // When `!owns_old_space` (`CLONE_VFORK | CLONE_VM`), restore `orig_byte`
+    // in the still-live parent address space before detaching (Round-4 P0-1).
+    if let Some(tid) = crate::process::current_pid() {
+        crate::probes::cleanup_pending_uprobe_step_for_tid(tid);
+    }
+    crate::probes::cleanup_uprobes_for_exec(exec_tgid, old_space as u64, !owns_old_space);
 
     // Drop the closed CLOEXEC
     // FileDescriptors and uncharge the per-cgroup FD budget OUTSIDE the Process

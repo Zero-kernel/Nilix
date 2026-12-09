@@ -2452,6 +2452,124 @@ pub trait BpfMapRuntime: Send + Sync {
     fn ringbuf_query(&self, _flags: u64) -> u64 {
         0
     }
+    /// Non-blocking, zero-allocation IRQ/trap-safe per-CPU map lookup (`try_lock`-only).
+    fn lookup_copy_cpu_irq(&self, key: &[u8], cpu_id: u32, out: &mut [u8]) -> bool {
+        self.lookup_copy_cpu(key, cpu_id, out)
+    }
+    /// Non-blocking, zero-allocation IRQ/trap-safe per-CPU map update (`try_lock`-only).
+    fn update_copy_cpu_irq(&self, key: &[u8], cpu_id: u32, val: &[u8], flags: u64) -> i64 {
+        self.update_copy_cpu(key, cpu_id, val, flags)
+    }
+    /// Non-blocking, zero-allocation IRQ/trap-safe key deletion (`try_lock`-only).
+    fn delete_key_irq(&self, key: &[u8]) -> i64 {
+        self.delete_key(key)
+    }
+    /// Non-blocking, zero-allocation IRQ/trap-safe ringbuf output (`try_lock`-only).
+    fn ringbuf_output_irq(&self, data: &[u8], flags: u64) -> i64 {
+        self.ringbuf_output(data, flags)
+    }
+    /// Non-blocking, zero-allocation IRQ/trap-safe ringbuf reserve (`try_lock`-only).
+    fn ringbuf_reserve_irq(&self, size: u32, flags: u64) -> Option<u64> {
+        self.ringbuf_reserve(size, flags)
+    }
+    /// Non-blocking, zero-allocation IRQ/trap-safe ringbuf commit (no blocking wakeups).
+    fn ringbuf_commit_irq(&self, rec_pos: u64, data: &[u8], flags: u64) {
+        self.ringbuf_commit(rec_pos, data, flags);
+    }
+    /// Non-blocking, zero-allocation IRQ/trap-safe ringbuf discard (no blocking wakeups).
+    fn ringbuf_discard_irq(&self, rec_pos: u64, size: u32, flags: u64) {
+        self.ringbuf_discard(rec_pos, size, flags);
+    }
+}
+
+/// Fixed-capacity zero-allocation scratchpad used by tracing/IRQ eBPF programs
+/// (`execute_trace_ctx`) so `#BP`/IRQ/tracepoint execution never touches the
+/// kernel heap allocator, slab/buddy locks, or `AdmittedVec` deallocation.
+pub const BPF_IRQ_LOOKUP_SLOTS: usize = 4;
+pub const BPF_IRQ_MAX_KEY_SIZE: usize = 64;
+pub const BPF_IRQ_MAX_VAL_SIZE: usize = 256;
+pub const BPF_IRQ_RINGBUF_SLOTS: usize = 2;
+pub const BPF_IRQ_RINGBUF_MAX_SIZE: usize = 512;
+pub const BPF_IRQ_RUNTIME_INSNS: usize = 65_536;
+pub const BPF_IRQ_MAX_LOOPS: u64 = 4_096;
+
+pub struct BpfIrqLookupSlot {
+    map_idx: usize,
+    map_id: u32,
+    cpu_id: u32,
+    key_len: u16,
+    val_len: u16,
+    key: [u8; BPF_IRQ_MAX_KEY_SIZE],
+    val: [u8; BPF_IRQ_MAX_VAL_SIZE],
+    active: bool,
+}
+
+impl BpfIrqLookupSlot {
+    pub const fn empty() -> Self {
+        Self {
+            map_idx: 0,
+            map_id: 0,
+            cpu_id: 0,
+            key_len: 0,
+            val_len: 0,
+            key: [0u8; BPF_IRQ_MAX_KEY_SIZE],
+            val: [0u8; BPF_IRQ_MAX_VAL_SIZE],
+            active: false,
+        }
+    }
+
+    #[inline]
+    fn matches_map(&self, map_idx: usize, map_id: u32) -> bool {
+        (map_id != 0 && self.map_id == map_id) || self.map_idx == map_idx
+    }
+}
+
+pub struct BpfIrqRingbufSlot {
+    map_idx: usize,
+    rec_pos: u64,
+    len: u16,
+    buf: [u8; BPF_IRQ_RINGBUF_MAX_SIZE],
+    active: bool,
+}
+
+impl BpfIrqRingbufSlot {
+    pub const fn empty() -> Self {
+        Self {
+            map_idx: 0,
+            rec_pos: 0,
+            len: 0,
+            buf: [0u8; BPF_IRQ_RINGBUF_MAX_SIZE],
+            active: false,
+        }
+    }
+}
+
+/// Per-CPU static scratch buffer exclusively borrowed while `BpfProgActiveGuard`
+/// is held on that CPU.
+pub struct BpfIrqScratch {
+    lookup_slots: [BpfIrqLookupSlot; BPF_IRQ_LOOKUP_SLOTS],
+    ringbuf_slots: [BpfIrqRingbufSlot; BPF_IRQ_RINGBUF_SLOTS],
+    interp_stacks: [[u8; BPF_STACK_SIZE]; BPF_MAX_CALL_FRAMES],
+}
+
+impl BpfIrqScratch {
+    pub const fn empty() -> Self {
+        Self {
+            lookup_slots: [const { BpfIrqLookupSlot::empty() }; BPF_IRQ_LOOKUP_SLOTS],
+            ringbuf_slots: [const { BpfIrqRingbufSlot::empty() }; BPF_IRQ_RINGBUF_SLOTS],
+            interp_stacks: [[0u8; BPF_STACK_SIZE]; BPF_MAX_CALL_FRAMES],
+        }
+    }
+
+    #[inline]
+    pub fn reset_slots(&mut self) {
+        for s in self.lookup_slots.iter_mut() {
+            s.active = false;
+        }
+        for r in self.ringbuf_slots.iter_mut() {
+            r.active = false;
+        }
+    }
 }
 
 struct LookupSlot {
@@ -2505,6 +2623,10 @@ pub struct BpfExecEnv<'a> {
     pub remaining_loop_iters: u64,
     pending_tail_target: Option<Arc<dyn BpfTailCallTarget>>,
     pending_tail_ctx: [u8; BPF_STATIC_CTX_SIZE],
+    /// Non-null only in `execute_trace_ctx` (`#BP` / hard-IRQ / tracepoint):
+    /// forces zero-allocation, `try_lock`-only map/ringbuf helpers and disables
+    /// `bpf_tail_call` `Arc` cloning/dropping.
+    irq_scratch: *mut BpfIrqScratch,
 }
 
 const _: () = assert!(core::mem::offset_of!(BpfExecEnv<'_>, tail_active) == 0);
@@ -2536,7 +2658,28 @@ impl<'a> BpfExecEnv<'a> {
             remaining_loop_iters: BPF_MAX_LOOPS,
             pending_tail_target: None,
             pending_tail_ctx: [0u8; BPF_STATIC_CTX_SIZE],
+            irq_scratch: core::ptr::null_mut(),
         }
+    }
+
+    /// Attach a per-CPU static [`BpfIrqScratch`] buffer to switch this execution
+    /// environment into strict zero-allocation, `try_lock`-only IRQ/trap mode.
+    ///
+    /// # Safety
+    /// `scratch` must remain uniquely borrowed and valid for the entire lifetime
+    /// of this `BpfExecEnv` (guaranteed by `probes::BpfProgActiveGuard`).
+    pub unsafe fn with_irq_scratch(mut self, scratch: *mut BpfIrqScratch) -> Self {
+        if !scratch.is_null() {
+            (*scratch).reset_slots();
+            self.irq_scratch = scratch;
+            self.remaining_loop_iters = BPF_IRQ_MAX_LOOPS;
+        }
+        self
+    }
+
+    #[inline]
+    fn is_irq_safe(&self) -> bool {
+        !self.irq_scratch.is_null()
     }
 
     /// Populate per-invocation CPU, cgroup v2 ID, and task comm metadata.
@@ -2637,6 +2780,38 @@ impl<'a> BpfExecEnv<'a> {
     /// Flush any in-place modifications made to returned lookup pointers back into
     /// their backing maps, and defense-in-depth discard any leaked ringbuf slots.
     pub fn flush_lookup_writebacks(&mut self) {
+        if !self.irq_scratch.is_null() {
+            let lookup_slots =
+                unsafe { &mut *core::ptr::addr_of_mut!((*self.irq_scratch).lookup_slots) };
+            for slot in lookup_slots.iter_mut() {
+                if slot.active {
+                    if let Some(map) = self.maps.get(slot.map_idx) {
+                        if map.can_write() {
+                            let klen = slot.key_len as usize;
+                            let vlen = slot.val_len as usize;
+                            let _ = map.update_copy_cpu_irq(
+                                &slot.key[..klen],
+                                slot.cpu_id,
+                                &slot.val[..vlen],
+                                0,
+                            );
+                        }
+                    }
+                    slot.active = false;
+                }
+            }
+            let ringbuf_slots =
+                unsafe { &mut *core::ptr::addr_of_mut!((*self.irq_scratch).ringbuf_slots) };
+            for rb in ringbuf_slots.iter_mut() {
+                if rb.active {
+                    if let Some(map) = self.maps.get(rb.map_idx) {
+                        map.ringbuf_discard_irq(rb.rec_pos, u32::from(rb.len), 0);
+                    }
+                    rb.active = false;
+                }
+            }
+            return;
+        }
         for slot in self.lookup_slots.as_mut_slice().iter_mut() {
             if slot.active {
                 if let Some(map) = self.maps.get(slot.map_idx) {
@@ -2673,6 +2848,56 @@ impl<'a> BpfExecEnv<'a> {
         let map_writable = map.can_write();
         let ksz = map.key_size() as usize;
         let vsz = map.value_size() as usize;
+        if !self.irq_scratch.is_null() {
+            if ksz > BPF_IRQ_MAX_KEY_SIZE || vsz > BPF_IRQ_MAX_VAL_SIZE {
+                return 0;
+            }
+            // Round-5 P1-1: Copy key to local stack BEFORE taking `&mut lookup_slots`
+            // so passing a `PTR_TO_MAP_VALUE` returned by an earlier lookup (pointing
+            // into `irq_scratch.lookup_slots`) as `key_ptr` never creates overlapping
+            // `&` / `&mut` aliasing UB.
+            let mut key_copy = [0u8; BPF_IRQ_MAX_KEY_SIZE];
+            core::ptr::copy_nonoverlapping(key_ptr, key_copy.as_mut_ptr(), ksz);
+            let key_slice = &key_copy[..ksz];
+            let lookup_slots = &mut *core::ptr::addr_of_mut!((*self.irq_scratch).lookup_slots);
+            for slot in lookup_slots.iter_mut() {
+                if slot.active
+                    && slot.matches_map(map_idx, map_id)
+                    && slot.cpu_id == self.cpu_id
+                    && slot.key_len as usize == ksz
+                    && &slot.key[..ksz] == key_slice
+                {
+                    if map_writable
+                        && self
+                            .maps
+                            .get(slot.map_idx)
+                            .map(|m| !m.can_write())
+                            .unwrap_or(true)
+                    {
+                        slot.map_idx = map_idx;
+                    }
+                    return slot.val.as_mut_ptr() as u64;
+                }
+            }
+            for slot in lookup_slots.iter_mut() {
+                if !slot.active {
+                    slot.key[..ksz].copy_from_slice(key_slice);
+                    slot.val[..vsz].fill(0);
+                    if !map.lookup_copy_cpu_irq(&slot.key[..ksz], self.cpu_id, &mut slot.val[..vsz])
+                    {
+                        return 0;
+                    }
+                    slot.map_idx = map_idx;
+                    slot.map_id = map_id;
+                    slot.cpu_id = self.cpu_id;
+                    slot.key_len = ksz as u16;
+                    slot.val_len = vsz as u16;
+                    slot.active = true;
+                    return slot.val.as_mut_ptr() as u64;
+                }
+            }
+            return 0;
+        }
         let Ok(mut key_buf) = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, ksz) else {
             return 0;
         };
@@ -2741,6 +2966,30 @@ impl<'a> BpfExecEnv<'a> {
         let map_id = map.map_id();
         let ksz = map.key_size() as usize;
         let vsz = map.value_size() as usize;
+        if !self.irq_scratch.is_null() {
+            // Round-5 P1-1: Copy key to stack and drop `&mut lookup_slots` BEFORE
+            // borrowing `key_ptr`/`val_ptr` slices so a `PTR_TO_MAP_VALUE` argument
+            // into `irq_scratch.lookup_slots` never aliases `&mut lookup_slots`.
+            if ksz <= BPF_IRQ_MAX_KEY_SIZE {
+                let mut key_copy = [0u8; BPF_IRQ_MAX_KEY_SIZE];
+                core::ptr::copy_nonoverlapping(key_ptr, key_copy.as_mut_ptr(), ksz);
+                let key_tmp = &key_copy[..ksz];
+                let lookup_slots = &mut *core::ptr::addr_of_mut!((*self.irq_scratch).lookup_slots);
+                for slot in lookup_slots.iter_mut() {
+                    if slot.active
+                        && slot.matches_map(map_idx, map_id)
+                        && slot.cpu_id == self.cpu_id
+                        && slot.key_len as usize == ksz
+                        && &slot.key[..ksz] == key_tmp
+                    {
+                        slot.active = false;
+                    }
+                }
+            }
+            let key_slice = core::slice::from_raw_parts(key_ptr, ksz);
+            let val_slice = core::slice::from_raw_parts(val_ptr, vsz);
+            return map.update_copy_cpu_irq(key_slice, self.cpu_id, val_slice, flags) as u64;
+        }
         let key_slice = core::slice::from_raw_parts(key_ptr, ksz);
         let val_slice = core::slice::from_raw_parts(val_ptr, vsz);
         // Deactivate any older lookup writeback for this exact `(map_id|map_idx, cpu_id, key)`.
@@ -2765,6 +3014,27 @@ impl<'a> BpfExecEnv<'a> {
         }
         let map_id = map.map_id();
         let ksz = map.key_size() as usize;
+        if !self.irq_scratch.is_null() {
+            // Round-5 P1-1: Copy key to stack and drop `&mut lookup_slots` BEFORE
+            // borrowing `key_ptr` slice.
+            if ksz <= BPF_IRQ_MAX_KEY_SIZE {
+                let mut key_copy = [0u8; BPF_IRQ_MAX_KEY_SIZE];
+                core::ptr::copy_nonoverlapping(key_ptr, key_copy.as_mut_ptr(), ksz);
+                let key_tmp = &key_copy[..ksz];
+                let lookup_slots = &mut *core::ptr::addr_of_mut!((*self.irq_scratch).lookup_slots);
+                for slot in lookup_slots.iter_mut() {
+                    if slot.active
+                        && slot.matches_map(map_idx, map_id)
+                        && slot.key_len as usize == ksz
+                        && &slot.key[..ksz] == key_tmp
+                    {
+                        slot.active = false;
+                    }
+                }
+            }
+            let key_slice = core::slice::from_raw_parts(key_ptr, ksz);
+            return map.delete_key_irq(key_slice) as u64;
+        }
         let key_slice = core::slice::from_raw_parts(key_ptr, ksz);
         for slot in self.lookup_slots.as_mut_slice().iter_mut() {
             if slot.active && slot.matches_map(map_idx, map_id) && slot.key.as_slice() == key_slice
@@ -2776,7 +3046,8 @@ impl<'a> BpfExecEnv<'a> {
     }
 
     unsafe fn helper_tail_call(&mut self, ctx_ptr: *const u8, map_idx: usize, index: u64) -> u64 {
-        if ctx_ptr.is_null() || self.tail_call_cnt >= BPF_MAX_TAIL_CALLS {
+        // Never clone/drop `Arc<BpfProgState>` (or trigger `BpfJitImage::drop`) inside `#BP`/IRQ.
+        if self.is_irq_safe() || ctx_ptr.is_null() || self.tail_call_cnt >= BPF_MAX_TAIL_CALLS {
             return 0;
         }
         let Some(map) = self.maps.get(map_idx) else {
@@ -2907,7 +3178,11 @@ impl<'a> BpfExecEnv<'a> {
             return (-22i64) as u64;
         }
         let slice = core::slice::from_raw_parts(data_ptr, size as usize);
-        map.ringbuf_output(slice, flags) as u64
+        if self.is_irq_safe() {
+            map.ringbuf_output_irq(slice, flags) as u64
+        } else {
+            map.ringbuf_output(slice, flags) as u64
+        }
     }
 
     unsafe fn helper_ringbuf_reserve(&mut self, map_idx: usize, size: u64, flags: u64) -> u64 {
@@ -2920,6 +3195,25 @@ impl<'a> BpfExecEnv<'a> {
             || flags != 0
         {
             return 0;
+        }
+        if !self.irq_scratch.is_null() {
+            let sz = size as usize;
+            if sz > BPF_IRQ_RINGBUF_MAX_SIZE {
+                return 0;
+            }
+            let ringbuf_slots = &mut *core::ptr::addr_of_mut!((*self.irq_scratch).ringbuf_slots);
+            let Some(slot) = ringbuf_slots.iter_mut().find(|s| !s.active) else {
+                return 0;
+            };
+            let Some(rec_pos) = map.ringbuf_reserve_irq(size as u32, flags) else {
+                return 0;
+            };
+            slot.map_idx = map_idx;
+            slot.rec_pos = rec_pos;
+            slot.len = sz as u16;
+            slot.buf[..sz].fill(0);
+            slot.active = true;
+            return slot.buf.as_mut_ptr() as u64;
         }
         // Count currently active slots so repeated reserve+submit in a loop reuses capacity.
         let active_cnt = self
@@ -2975,6 +3269,24 @@ impl<'a> BpfExecEnv<'a> {
             return 0;
         }
         let target_addr = data_ptr as usize;
+        if !self.irq_scratch.is_null() {
+            let ringbuf_slots = &mut *core::ptr::addr_of_mut!((*self.irq_scratch).ringbuf_slots);
+            for slot in ringbuf_slots.iter_mut() {
+                if slot.active && (slot.buf.as_ptr() as usize) == target_addr {
+                    slot.active = false;
+                    let len = slot.len as usize;
+                    if let Some(map) = self.maps.get(slot.map_idx) {
+                        if commit {
+                            map.ringbuf_commit_irq(slot.rec_pos, &slot.buf[..len], flags);
+                        } else {
+                            map.ringbuf_discard_irq(slot.rec_pos, len as u32, flags);
+                        }
+                    }
+                    return 0;
+                }
+            }
+            return 0;
+        }
         for slot in self.ringbuf_slots.as_mut_slice().iter_mut() {
             if slot.active && (slot.buf.as_slice().as_ptr() as usize) == target_addr {
                 slot.active = false;
@@ -3546,14 +3858,20 @@ fn helper_fn_address(helper_id: i32) -> Option<u64> {
 // Reference eBPF Interpreter
 // ============================================================================
 
+enum InterpStackBuf {
+    Heap(mm::AdmittedVec<u8>),
+    IrqStatic(usize),
+}
+
 struct InterpFrame {
     ret_pc: usize,
     saved_callee_regs: [u64; 5], // R6..=R10
-    stack: mm::AdmittedVec<u8>,
+    stack: InterpStackBuf,
 }
 
-/// Execute an eBPF subprogram/entry at `entry_pc` with initial `r1..r5` inside a
-/// heap-admitted frame stack (supporting `BPF_PSEUDO_CALL` and `bpf_loop` callbacks).
+/// Execute an eBPF subprogram/entry at `entry_pc` with initial `r1..r5`.
+/// Uses per-CPU static [`BpfIrqScratch::interp_stacks`] (zero heap allocation)
+/// when `env.irq_scratch` is set, and heap-admitted frames in task context.
 fn interpret_ebpf_at(
     prog: &VerifiedEbpfProgram,
     entry_pc: usize,
@@ -3566,17 +3884,33 @@ fn interpret_ebpf_at(
         return 0;
     }
     let insns = prog.insns.as_slice();
-    let Ok(mut cur_stack) = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, BPF_STACK_SIZE)
-    else {
-        return 0;
+    let irq_scratch = env.irq_scratch;
+    let (mut cur_stack, init_r10) = if !irq_scratch.is_null() {
+        let frame_slice = unsafe {
+            let ptr = core::ptr::addr_of_mut!((*irq_scratch).interp_stacks)
+                .cast::<[u8; BPF_STACK_SIZE]>()
+                .add(depth);
+            &mut *ptr
+        };
+        frame_slice.fill(0);
+        let r10 = unsafe { frame_slice.as_mut_ptr().add(BPF_STACK_SIZE) as usize as u64 };
+        (InterpStackBuf::IrqStatic(depth), r10)
+    } else {
+        let Ok(mut s) = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, BPF_STACK_SIZE)
+        else {
+            return 0;
+        };
+        let r10 = unsafe { s.as_mut_slice().as_mut_ptr().add(BPF_STACK_SIZE) as usize as u64 };
+        (InterpStackBuf::Heap(s), r10)
     };
-    let mut call_stack: mm::AdmittedVec<InterpFrame> =
-        mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+    let mut call_stack: [Option<InterpFrame>; BPF_MAX_CALL_FRAMES] =
+        [const { None }; BPF_MAX_CALL_FRAMES];
+    let mut call_depth = 0usize;
     let mut regs = [0u64; 11];
     for idx in 0..5 {
         regs[idx + 1] = init_args[idx];
     }
-    regs[10] = unsafe { cur_stack.as_mut_slice().as_mut_ptr().add(BPF_STACK_SIZE) as usize as u64 };
+    regs[10] = init_r10;
 
     let mut pc = entry_pc;
     while pc < insns.len() {
@@ -3727,44 +4061,59 @@ fn interpret_ebpf_at(
             }
             BPF_JMP | BPF_JMP32 => {
                 if op == BPF_EXIT {
-                    if let Some(frame) = call_stack.pop() {
-                        regs[6] = frame.saved_callee_regs[0];
-                        regs[7] = frame.saved_callee_regs[1];
-                        regs[8] = frame.saved_callee_regs[2];
-                        regs[9] = frame.saved_callee_regs[3];
-                        regs[10] = frame.saved_callee_regs[4];
-                        cur_stack = frame.stack;
-                        pc = frame.ret_pc;
-                        continue;
+                    if call_depth > 0 {
+                        call_depth -= 1;
+                        if let Some(frame) = call_stack[call_depth].take() {
+                            regs[6] = frame.saved_callee_regs[0];
+                            regs[7] = frame.saved_callee_regs[1];
+                            regs[8] = frame.saved_callee_regs[2];
+                            regs[9] = frame.saved_callee_regs[3];
+                            regs[10] = frame.saved_callee_regs[4];
+                            cur_stack = frame.stack;
+                            pc = frame.ret_pc;
+                            continue;
+                        }
                     }
                     return regs[0];
                 }
                 if op == BPF_CALL {
                     if insn.src_reg == BPF_PSEUDO_CALL {
-                        if depth + call_stack.len() + 1 >= BPF_MAX_CALL_FRAMES {
+                        let next_depth = depth + call_depth + 1;
+                        if next_depth >= BPF_MAX_CALL_FRAMES {
                             return 0;
                         }
-                        let Ok(mut new_stack) =
-                            mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, BPF_STACK_SIZE)
-                        else {
-                            return 0;
-                        };
-                        let new_r10 = unsafe {
-                            new_stack.as_mut_slice().as_mut_ptr().add(BPF_STACK_SIZE) as usize
-                                as u64
+                        let (new_stack, new_r10) = if !irq_scratch.is_null() {
+                            let frame_slice = unsafe {
+                                let ptr = core::ptr::addr_of_mut!((*irq_scratch).interp_stacks)
+                                    .cast::<[u8; BPF_STACK_SIZE]>()
+                                    .add(next_depth);
+                                &mut *ptr
+                            };
+                            frame_slice.fill(0);
+                            let r10 = unsafe {
+                                frame_slice.as_mut_ptr().add(BPF_STACK_SIZE) as usize as u64
+                            };
+                            (InterpStackBuf::IrqStatic(next_depth), r10)
+                        } else {
+                            let Ok(mut s) = mm::AdmittedVec::try_zeroed(
+                                mm::HeapClass::CoreProcess,
+                                BPF_STACK_SIZE,
+                            ) else {
+                                return 0;
+                            };
+                            let r10 = unsafe {
+                                s.as_mut_slice().as_mut_ptr().add(BPF_STACK_SIZE) as usize as u64
+                            };
+                            (InterpStackBuf::Heap(s), r10)
                         };
                         let saved = [regs[6], regs[7], regs[8], regs[9], regs[10]];
                         let old_stack = core::mem::replace(&mut cur_stack, new_stack);
-                        if call_stack
-                            .try_push(InterpFrame {
-                                ret_pc: pc + 1,
-                                saved_callee_regs: saved,
-                                stack: old_stack,
-                            })
-                            .is_err()
-                        {
-                            return 0;
-                        }
+                        call_stack[call_depth] = Some(InterpFrame {
+                            ret_pc: pc + 1,
+                            saved_callee_regs: saved,
+                            stack: old_stack,
+                        });
+                        call_depth += 1;
                         regs[10] = new_r10;
                         pc = ((pc as isize) + 1 + (insn.imm as isize)) as usize;
                         continue;
@@ -3791,7 +4140,7 @@ fn interpret_ebpf_at(
                                     [done, cb_ctx, 0, 0, 0],
                                     env,
                                     budget,
-                                    depth + call_stack.len() + 1,
+                                    depth + call_depth + 1,
                                 );
                                 if env.tail_active != 0 {
                                     return env.tail_ret;
@@ -3947,7 +4296,11 @@ pub fn interpret_ebpf_single_hop(
     ctx: &[u8; BPF_STATIC_CTX_SIZE],
     env: &mut BpfExecEnv<'_>,
 ) -> BpfHopOutcome {
-    let mut budget = BPF_MAX_RUNTIME_INSNS;
+    let mut budget = if env.is_irq_safe() {
+        BPF_IRQ_RUNTIME_INSNS
+    } else {
+        BPF_MAX_RUNTIME_INSNS
+    };
     let ret = interpret_ebpf_at(
         prog,
         0,
@@ -3969,7 +4322,11 @@ pub fn interpret_ebpf(
     ctx: &[u8; BPF_STATIC_CTX_SIZE],
     env: &mut BpfExecEnv<'_>,
 ) -> u64 {
-    let mut budget = BPF_MAX_RUNTIME_INSNS;
+    let mut budget = if env.is_irq_safe() {
+        BPF_IRQ_RUNTIME_INSNS
+    } else {
+        BPF_MAX_RUNTIME_INSNS
+    };
     let ret = interpret_ebpf_at(
         prog,
         0,

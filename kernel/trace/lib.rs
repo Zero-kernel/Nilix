@@ -263,8 +263,10 @@ pub struct Tracepoint {
     pub category: TraceCategory,
     /// Field name metadata for argument positions.
     pub fields: &'static [&'static str],
-    /// Runtime enable/disable flag.
+    /// Runtime enable/disable flag (controlled by tracefs).
     enabled: core::sync::atomic::AtomicBool,
+    /// Active `perf_event_open(PERF_TYPE_TRACEPOINT)` subscriber refcount.
+    perf_subscribers: core::sync::atomic::AtomicU32,
     /// Optional sink callback (stored as raw bits, R89-3 CHERI/MPK-safe).
     callback: AtomicUsize,
 }
@@ -289,6 +291,7 @@ impl Tracepoint {
             category,
             fields,
             enabled: core::sync::atomic::AtomicBool::new(false),
+            perf_subscribers: core::sync::atomic::AtomicU32::new(0),
             callback: AtomicUsize::new(0), // Use usize bits, not pointer
         }
     }
@@ -305,10 +308,25 @@ impl Tracepoint {
         self.enabled.store(false, Ordering::Release);
     }
 
-    /// Check if this tracepoint is currently enabled.
+    /// Check if this tracepoint is currently enabled (either via tracefs or
+    /// an active `PERF_TYPE_TRACEPOINT` subscriber).
     #[inline]
     pub fn is_enabled(&self) -> bool {
-        self.enabled.load(Ordering::Acquire)
+        self.enabled.load(Ordering::Acquire) || self.perf_subscribers.load(Ordering::Acquire) != 0
+    }
+
+    /// Increment `PERF_TYPE_TRACEPOINT` subscriber refcount.
+    pub fn acquire_perf_subscriber(&self) -> bool {
+        self.perf_subscribers
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1))
+            .is_ok()
+    }
+
+    /// Decrement `PERF_TYPE_TRACEPOINT` subscriber refcount.
+    pub fn release_perf_subscriber(&self) {
+        let _ = self
+            .perf_subscribers
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1));
     }
 
     /// Install a sink callback for this tracepoint.

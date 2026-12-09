@@ -5021,104 +5021,125 @@ pub(super) fn sys_munmap_4k_fast_on_cpu(
     if addr & 0xfff != 0 {
         return Some(Err(SyscallError::EINVAL));
     }
-    let outcome: Result<(Option<PhysFrame>, [Option<PhysFrame>; 2], usize), SyscallError> =
-        crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
-            if Arc::strong_count(&proc.mm) != 1 {
-                return None;
+    let outcome: Result<
+        (
+            ProcessId,
+            u64,
+            Option<PhysFrame>,
+            [Option<PhysFrame>; 2],
+            usize,
+        ),
+        SyscallError,
+    > = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+        if Arc::strong_count(&proc.mm) != 1 {
+            return None;
+        }
+        let tgid = proc.tgid;
+        let mm_root_phys = proc.memory_space as u64;
+        let mut mm = proc.mm.lock();
+        if mm.fork_in_progress {
+            return Some(Err(SyscallError::EAGAIN));
+        }
+        if !mm.uffd_ranges.is_empty() {
+            return None;
+        }
+        if let Some(end) = addr.checked_add(LENGTH) {
+            if mm.is_range_sealed(addr, end) {
+                return Some(Err(SyscallError::EPERM));
             }
-            let mut mm = proc.mm.lock();
-            if mm.fork_in_progress {
-                return Some(Err(SyscallError::EAGAIN));
-            }
-            if !mm.uffd_ranges.is_empty() {
-                return None;
-            }
-            if let Some(end) = addr.checked_add(LENGTH) {
-                if mm.is_range_sealed(addr, end) {
-                    return Some(Err(SyscallError::EPERM));
-                }
-                if mm.range_has_huge_policy(addr, end)
-                    || (!mm.madv_flags.is_empty() && mm.range_has_madv_flags(addr, end, u8::MAX))
-                {
-                    return None;
-                }
-            }
-            let entry = match mm.mmap_regions.get(&addr).copied() {
-                Some(e) => e,
-                None => return Some(Err(SyscallError::EINVAL)),
-            };
-            if entry.has_transient() {
-                return Some(Err(SyscallError::EBUSY));
-            }
-            if mmap_region_len(entry) != LENGTH {
-                return Some(Err(SyscallError::EINVAL));
-            }
-            let committed_flags = entry.flags();
-            if (committed_flags
-                & (MMAP_REGION_FLAG_SHARED
-                    | MMAP_REGION_FLAG_FILE
-                    | MMAP_REGION_FLAG_PROT_NONE
-                    | MMAP_REGION_FLAG_MLOCKED))
-                != 0
+            if mm.range_has_huge_policy(addr, end)
+                || (!mm.madv_flags.is_empty() && mm.range_has_madv_flags(addr, end, u8::MAX))
             {
                 return None;
             }
-            if (committed_flags & MMAP_REGION_FLAG_UNFAULTED) != 0 {
-                let was_present = mm.mmap_regions.remove(&addr).is_some();
-                if was_present {
-                    mm.note_lazy_anon_removed(addr, LENGTH);
-                    mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_sub(LENGTH as u64);
-                    cgroup::uncharge_memory(proc.cgroup_id, LENGTH as u64);
-                }
-                mm.reclaim_empty_shared_fault_pt_capacity();
-                return Some(Ok((None, [None, None], 0)));
-            }
-            let vaddr = VirtAddr::new(addr as u64);
-            let (removed_leaf, pruned, pruned_len) = unsafe {
-                mm::page_table::with_current_manager_opt_sync(VirtAddr::new(0), |manager| {
-                    let triple = manager.unmap_single_user_page_and_prune_no_flush(vaddr);
-                    if triple.0.is_some() || triple.2 > 0 {
-                        mm::flush_current_as_range(vaddr, LENGTH);
-                    }
-                    (triple, false)
-                })
-            };
+        }
+        let entry = match mm.mmap_regions.get(&addr).copied() {
+            Some(e) => e,
+            None => return Some(Err(SyscallError::EINVAL)),
+        };
+        if entry.has_transient() {
+            return Some(Err(SyscallError::EBUSY));
+        }
+        if mmap_region_len(entry) != LENGTH {
+            return Some(Err(SyscallError::EINVAL));
+        }
+        let committed_flags = entry.flags();
+        if (committed_flags
+            & (MMAP_REGION_FLAG_SHARED
+                | MMAP_REGION_FLAG_FILE
+                | MMAP_REGION_FLAG_PROT_NONE
+                | MMAP_REGION_FLAG_MLOCKED))
+            != 0
+        {
+            return None;
+        }
+        if (committed_flags & MMAP_REGION_FLAG_UNFAULTED) != 0 {
             let was_present = mm.mmap_regions.remove(&addr).is_some();
-            if was_present && (committed_flags & MMAP_REGION_FLAG_LAZY_ANON) != 0 {
-                mm.note_lazy_anon_removed(addr, LENGTH);
-            }
-            let mut total_uncharge = 0u64;
             if was_present {
+                mm.note_lazy_anon_removed(addr, LENGTH);
                 mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_sub(LENGTH as u64);
-                if (committed_flags & MMAP_REGION_FLAG_LAZY_ANON) != 0 && removed_leaf.is_some() {
-                    mm.lazy_anon_resident_bytes =
-                        mm.lazy_anon_resident_bytes.saturating_sub(LENGTH as u64);
+                cgroup::uncharge_memory(proc.cgroup_id, LENGTH as u64);
+            }
+            mm.reclaim_empty_shared_fault_pt_capacity();
+            return Some(Ok((tgid, mm_root_phys, None, [None, None], 0)));
+        }
+        let vaddr = VirtAddr::new(addr as u64);
+        let (removed_leaf, pruned, pruned_len) = unsafe {
+            mm::page_table::with_current_manager_opt_sync(VirtAddr::new(0), |manager| {
+                let triple = manager.unmap_single_user_page_and_prune_no_flush(vaddr);
+                if triple.0.is_some() || triple.2 > 0 {
+                    mm::flush_current_as_range(vaddr, LENGTH);
                 }
-                total_uncharge = total_uncharge.saturating_add(LENGTH as u64);
+                (triple, false)
+            })
+        };
+        let was_present = mm.mmap_regions.remove(&addr).is_some();
+        if was_present && (committed_flags & MMAP_REGION_FLAG_LAZY_ANON) != 0 {
+            mm.note_lazy_anon_removed(addr, LENGTH);
+        }
+        let mut total_uncharge = 0u64;
+        if was_present {
+            mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_sub(LENGTH as u64);
+            if (committed_flags & MMAP_REGION_FLAG_LAZY_ANON) != 0 && removed_leaf.is_some() {
+                mm.lazy_anon_resident_bytes =
+                    mm.lazy_anon_resident_bytes.saturating_sub(LENGTH as u64);
             }
-            if mm.pt_ledger_authoritative && pruned_len > 0 {
-                let pt_freed = mm.reclaim_pt_charges(
-                    pruned
-                        .iter()
-                        .take(pruned_len)
-                        .flatten()
-                        .map(|f| f.start_address().as_u64()),
-                );
-                if pt_freed > 0 {
-                    mm.pt_charged_bytes = mm.pt_charged_bytes.saturating_sub(pt_freed);
-                    total_uncharge = total_uncharge.saturating_add(pt_freed);
-                }
+            total_uncharge = total_uncharge.saturating_add(LENGTH as u64);
+        }
+        if mm.pt_ledger_authoritative && pruned_len > 0 {
+            let pt_freed = mm.reclaim_pt_charges(
+                pruned
+                    .iter()
+                    .take(pruned_len)
+                    .flatten()
+                    .map(|f| f.start_address().as_u64()),
+            );
+            if pt_freed > 0 {
+                mm.pt_charged_bytes = mm.pt_charged_bytes.saturating_sub(pt_freed);
+                total_uncharge = total_uncharge.saturating_add(pt_freed);
             }
-            if total_uncharge > 0 {
-                cgroup::uncharge_memory(proc.cgroup_id, total_uncharge);
-            }
-            Some(Ok((removed_leaf, pruned, pruned_len)))
-        })??;
+        }
+        if total_uncharge > 0 {
+            cgroup::uncharge_memory(proc.cgroup_id, total_uncharge);
+        }
+        Some(Ok((tgid, mm_root_phys, removed_leaf, pruned, pruned_len)))
+    })??;
 
-    let (removed_leaf, pruned, pruned_len) = match outcome {
-        Ok(triple) => triple,
+    let (tgid, mm_root_phys, removed_leaf, pruned, pruned_len) = match outcome {
+        Ok(quint) => quint,
         Err(e) => return Some(Err(e)),
     };
+    // P0-2 / Round-5 P0-3: Disarm any uprobes in this page BEFORE releasing
+    // PAGE_REF_COUNT / freeing physical frames so cross-CR3
+    // `cleanup_pending_uprobe_step_for_tid` is strictly fenced out via
+    // `slot.step_lock` before frame deallocation.
+    crate::probes::cleanup_uprobes_for_range(
+        tgid,
+        mm_root_phys,
+        addr,
+        addr.saturating_add(LENGTH),
+        false,
+    );
     if let Some(frame) = removed_leaf {
         let phys_addr = frame.start_address().as_u64() as usize;
         if PAGE_REF_COUNT.release(phys_addr).should_free_unmapped() {
@@ -6310,8 +6331,10 @@ fn sys_munmap_impl(
     // Phase 2 (no Process lock): perform PT unmap via with_current_manager().
     // Phase 3 (Process lock): remove PCB record and uncharge cgroup.
     // Phase 1 operates on shared MmState via mm Arc.
-    let (recorded_length, committed_flags, mm_arc, has_huge_policy) = {
+    let (recorded_length, committed_flags, mm_arc, has_huge_policy, tgid, mm_root_phys) = {
         let mut proc = process.lock();
+        let tgid = proc.tgid;
+        let mm_root_phys = proc.memory_space as u64;
         let mm_arc: Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>> =
             Arc::clone(&proc.mm);
         let mut mm = mm_arc.lock();
@@ -6464,8 +6487,27 @@ fn sys_munmap_impl(
         // Do NOT capture cgroup_id here — it may change during
         // the lock-drop window (migration).  Re-read under lock in Phase 3.
         drop(mm);
-        (recorded_length, committed_flags, mm_arc, has_huge_policy)
+        (
+            recorded_length,
+            committed_flags,
+            mm_arc,
+            has_huge_policy,
+            tgid,
+            mm_root_phys,
+        )
     }; // Process lock + MmState lock dropped here — Phase 1 complete
+
+    // P0-2 / Round-5 P0-3: Disarm and restore any uprobes in `[addr, addr + length_aligned)`
+    // BEFORE unmapping PTEs or releasing/freeing physical frames so cross-CR3
+    // `cleanup_pending_uprobe_step_for_tid` cannot race frame deallocation, and
+    // any subsequent Phase-2 error leaves original instructions intact.
+    crate::probes::cleanup_uprobes_for_range(
+        tgid,
+        mm_root_phys,
+        addr,
+        addr.saturating_add(length_aligned),
+        true,
+    );
 
     // Single-page (4 KiB) zero-allocation fast path: avoids `UnmappedFrameBuf`
     // (~512-entry stack return), `free_batch` stack array, and `Vec<PhysFrame>`
@@ -8922,8 +8964,10 @@ pub(super) fn sys_mremap(
 
     // ---- Phase 1: validate, then claim the source and reserve the
     // destination under ONE Process → MmState critical section. ----
-    let (tx_opt, mm_arc) = {
+    let (tx_opt, mm_arc, tgid, mm_root_phys) = {
         let mut proc = process.lock();
+        let tgid = proc.tgid;
+        let mm_root_phys = proc.memory_space as u64;
         let mm_arc: Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>> =
             Arc::clone(&proc.mm);
         // A second handle for the post-Phase-1 lock-free window: `mm` below
@@ -9215,7 +9259,7 @@ pub(super) fn sys_mremap(
                 uncharged_reserve,
             })
         };
-        (result, mm_arc_out)
+        (result, mm_arc_out, tgid, mm_root_phys)
     }; // Process lock + MmState lock dropped here — Phase 1 complete
 
     let Some(tx) = tx_opt else {
@@ -9286,6 +9330,16 @@ pub(super) fn sys_mremap(
                     ));
                     break 'phase2 Err((error, failed));
                 }
+                // P1-2 / Round-5 P0-3: Restore original bytes and disarm any uprobes in the
+                // moved or shrunk range BEFORE relocating/unmapping pages so
+                // relocated pages never carry orphaned `0xCC` breakpoints.
+                crate::probes::cleanup_uprobes_for_range(
+                    tgid,
+                    mm_root_phys,
+                    removed_start,
+                    removed_start.saturating_add(removed_len),
+                    true,
+                );
             }
             // The relocation's tables are recorded with the tail's, and any it
             // prunes are carried with them. R192-RES-2a: they, their record
@@ -10656,8 +10710,18 @@ fn evict_map_fixed_overlaps(
         return Err(SyscallError::ENOMEM);
     }
 
-    let (mm_arc, live_unmap, fast_removed_files, fast_removed_shared, fast_uffd_removed) = {
+    let (
+        tgid,
+        mm_root_phys,
+        mm_arc,
+        live_unmap,
+        fast_removed_files,
+        fast_removed_shared,
+        fast_uffd_removed,
+    ) = {
         let proc = process.lock();
+        let tgid = proc.tgid;
+        let mm_root_phys = proc.memory_space as u64;
         let mm_arc = Arc::clone(&proc.mm);
         let mut mm = mm_arc.lock();
         if mm.is_range_sealed(base, end) {
@@ -10796,6 +10860,8 @@ fn evict_map_fixed_overlaps(
 
         drop(mm);
         (
+            tgid,
+            mm_root_phys,
             mm_arc,
             live_unmap,
             fast_removed_files,
@@ -10811,6 +10877,15 @@ fn evict_map_fixed_overlaps(
 
     for idx in 0..live_unmap.len() {
         let (vma_base, vma_len, vma_flags) = live_unmap[idx];
+        // P0-2 / Round-5 P0-3: Disarm and restore any uprobes in this `PENDING_UNMAP`
+        // range BEFORE `unmap_vma_pt_range` unmaps PTEs and frees physical frames.
+        crate::probes::cleanup_uprobes_for_range(
+            tgid,
+            mm_root_phys,
+            vma_base,
+            vma_base.saturating_add(vma_len),
+            true,
+        );
         let (removed_leaf_count, mut table_frames) =
             match unmap_vma_pt_range(vma_base, vma_len, true) {
                 Ok(pair) => pair,
@@ -11071,11 +11146,20 @@ pub(super) fn sys_madvise_on_cpu(
     // single-page TLB flush, PAGE_REF_COUNT release, and lazy-anon accounting.
     if advice == MADV_DONTNEED && len_aligned == 0x1000 {
         let fast_unmapped: Option<
-            Result<Option<x86_64::structures::paging::PhysFrame>, SyscallError>,
+            Result<
+                (
+                    ProcessId,
+                    u64,
+                    Option<x86_64::structures::paging::PhysFrame>,
+                ),
+                SyscallError,
+            >,
         > = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
             if Arc::strong_count(&proc.mm) != 1 {
                 return None;
             }
+            let tgid = proc.tgid;
+            let mm_root_phys = proc.memory_space as u64;
             let mut mm = proc.mm.lock();
             if mm.fork_in_progress {
                 return Some(Err(SyscallError::EAGAIN));
@@ -11099,7 +11183,7 @@ pub(super) fn sys_madvise_on_cpu(
                 return Some(Err(SyscallError::EINVAL));
             }
             if entry.is_unfaulted() {
-                return Some(Ok(None));
+                return Some(Ok((tgid, mm_root_phys, None)));
             }
             if !entry.is_lazy_anon() && mm.reserve_shared_fault_pt(Some((addr, 0x1000))).is_err() {
                 return Some(Err(SyscallError::ENOMEM));
@@ -11128,12 +11212,21 @@ pub(super) fn sys_madvise_on_cpu(
             } else if unmapped_frame.is_some() {
                 mm.lazy_anon_resident_bytes = mm.lazy_anon_resident_bytes.saturating_sub(0x1000);
             }
-            Some(Ok(unmapped_frame))
+            Some(Ok((tgid, mm_root_phys, unmapped_frame)))
         })
         .flatten();
         if let Some(res) = fast_unmapped {
-            if let Some(frame) = res? {
+            let (tgid, mm_root_phys, frame_opt) = res?;
+            if let Some(frame) = frame_opt {
                 mm::flush_current_as_page(x86_64::VirtAddr::new(addr as u64));
+                // Round-4 P0-2 / Round-5 P0-3: Disarm any uprobe on this page BEFORE freeing the frame.
+                crate::probes::cleanup_uprobes_for_range(
+                    tgid,
+                    mm_root_phys,
+                    addr,
+                    addr.saturating_add(0x1000),
+                    false,
+                );
                 let phys_addr = frame.start_address().as_u64() as usize;
                 if PAGE_REF_COUNT.release(phys_addr).should_free_unmapped() {
                     mm::buddy_allocator::free_physical_pages_batch(&[frame]);
@@ -11145,8 +11238,10 @@ pub(super) fn sys_madvise_on_cpu(
 
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
 
-    let (mm_arc, dontneed_targets) = {
+    let (tgid, mm_root_phys, mm_arc, dontneed_targets) = {
         let proc = process.lock();
+        let tgid = proc.tgid;
+        let mm_root_phys = proc.memory_space as u64;
         let mm_arc = Arc::clone(&proc.mm);
         let mut mm = mm_arc.lock();
 
@@ -11514,12 +11609,22 @@ pub(super) fn sys_madvise_on_cpu(
         }
 
         drop(mm);
-        (mm_arc, targets)
+        (tgid, mm_root_phys, mm_arc, targets)
     };
 
     for idx in 0..dontneed_targets.len() {
         let (vma_base, vma_len, clip_start, clip_len, old_flags, opt_file) =
             dontneed_targets[idx].clone();
+        // Round-4 P0-2 / Round-5 P0-3: Disarm and restore any uprobes in this `PENDING_MPROTECT`
+        // range BEFORE `reload_file_private_range` / `unmap_vma_pt_range` unmaps
+        // PTEs and releases physical frames.
+        crate::probes::cleanup_uprobes_for_range(
+            tgid,
+            mm_root_phys,
+            clip_start,
+            clip_start.saturating_add(clip_len),
+            true,
+        );
         if let Some(fr) = opt_file {
             // `MADV_DONTNEED` on a `MAP_PRIVATE` file-backed VMA discards
             // private modifications and reloads the underlying file's bytes.
