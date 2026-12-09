@@ -1894,6 +1894,9 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         panic!("R190-9: trace metrics read guard was already installed");
     }
     klog_always!("      ✓ Trace capability gate registered (CAP_TRACE_READ)");
+    kernel_core::probes::init_probe_subsystem();
+    arch::interrupts::register_arch_kprobe_blacklist();
+    klog_always!("      ✓ Dynamic int3 kprobe/uprobe & eBPF trace hooks initialized");
 
     klog_always!("[8/8] Verifying memory management...");
     klog_always!("      ✓ Page table manager compiled");

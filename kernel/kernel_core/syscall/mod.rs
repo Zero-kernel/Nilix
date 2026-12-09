@@ -74,7 +74,18 @@ mod ns;
 mod packet_sock;
 mod poll;
 mod proc;
-mod ptrace;
+pub(crate) mod ptrace;
+
+/// Register core syscall entrypoints as symbolic kprobe targets.
+pub(crate) fn register_syscall_kprobe_symbols() {
+    trace::probes::register_kernel_symbol("sys_getpid", sys_getpid as *const () as usize as u64);
+    trace::probes::register_kernel_symbol("sys_read", sys_read as *const () as usize as u64);
+    trace::probes::register_kernel_symbol("sys_write", sys_write as *const () as usize as u64);
+    trace::probes::register_kernel_symbol("sys_openat", sys_openat as *const () as usize as u64);
+    trace::probes::register_kernel_symbol("sys_close", sys_close as *const () as usize as u64);
+    trace::probes::register_kernel_symbol("sys_mmap", sys_mmap as *const () as usize as u64);
+    trace::probes::register_kernel_symbol("sys_kill", sys_kill as *const () as usize as u64);
+}
 mod pty_ioctl;
 mod sandbox;
 mod signal;
@@ -82,7 +93,7 @@ mod socket;
 mod sys;
 mod time;
 mod unix_sock;
-mod uring_security;
+pub(crate) mod uring_security;
 pub mod vsock_sock;
 mod xattr;
 

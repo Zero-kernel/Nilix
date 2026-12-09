@@ -1536,6 +1536,20 @@ extern "C" fn debug_handler(
     // SAFETY: Only clears when returning to Ring 3. Kernel-mode debug exceptions
     // (e.g., from kgdb, kernel breakpoints) keep their DR state intact.
     let returning_to_user = (stack_frame.code_segment.0 & 0x3) == 3;
+    if !returning_to_user {
+        let mut rflags = stack_frame.cpu_flags.bits();
+        if kernel_core::probes::handle_kprobe_singlestep(&mut rflags) {
+            stack_frame.cpu_flags = x86_64::registers::rflags::RFlags::from_bits_retain(rflags);
+            unsafe {
+                core::arch::asm!(
+                    "mov dr6, {zero}",
+                    zero = in(reg) 0usize,
+                    options(nostack, nomem)
+                );
+            }
+            return;
+        }
+    }
     if returning_to_user {
         unsafe {
             // Clear DR0-DR3 (breakpoint addresses - potential kernel pointers)
@@ -1556,6 +1570,28 @@ extern "C" fn debug_handler(
             // NOTE: DR7 (debug control register) is NOT cleared - it controls whether
             // breakpoints are enabled. Clearing it would disable debugging entirely.
             // The vulnerability is ADDRESS leakage (DR0-DR3), not control state.
+        }
+
+        // Complete any pending Ring-3 uprobe single-step before ptrace `#DB` handling.
+        if kernel_core::probes::has_active_int3_uprobes() {
+            if let Some(pid) = kernel_core::process::current_pid() {
+                let mut rflags = stack_frame.cpu_flags.bits();
+                match kernel_core::probes::handle_uprobe_singlestep(pid as u64, &mut rflags) {
+                    kernel_core::probes::UprobeStepOutcome::NotHandled => {}
+                    kernel_core::probes::UprobeStepOutcome::Handled => {
+                        stack_frame.cpu_flags = x86_64::registers::rflags::RFlags::from_bits_retain(
+                            (rflags & crate::syscall::RFLAGS_USER_MASK) | 0x202,
+                        );
+                        check_pending_kill_on_exception_return(stack_frame);
+                        return;
+                    }
+                    kernel_core::probes::UprobeStepOutcome::HandledForwardToPtrace => {
+                        stack_frame.cpu_flags = x86_64::registers::rflags::RFlags::from_bits_retain(
+                            (rflags & crate::syscall::RFLAGS_USER_MASK) | 0x202,
+                        );
+                    }
+                }
+            }
         }
 
         // Turn a Ring-3 PTRACE_SINGLESTEP `#DB` trap into a waitable
@@ -1722,7 +1758,82 @@ extern "C" fn breakpoint_handler(
 ) {
     clac_if_smap();
     INTERRUPT_STATS.breakpoint.fetch_add(1, Ordering::Relaxed);
+    if (stack_frame.code_segment.0 & 3) == 0 {
+        // Ring-0 `int3` kprobe dispatch + single-step restore.
+        if kernel_core::probes::has_active_int3_kprobes() {
+            let regs = kernel_core::probes::ProbePtRegs {
+                rdi: gprs.rdi,
+                rsi: gprs.rsi,
+                rdx: gprs.rdx,
+                rcx: gprs.rcx,
+                r8: gprs.r8,
+                r9: gprs.r9,
+                rax: gprs.rax,
+                rip: stack_frame.instruction_pointer.as_u64(),
+                rsp: stack_frame.stack_pointer.as_u64(),
+                rbp: gprs.rbp,
+                rbx: gprs.rbx,
+                r10: gprs.r10,
+                r11: gprs.r11,
+                r12: gprs.r12,
+                r13: gprs.r13,
+                r14: gprs.r14,
+                r15: gprs.r15,
+            };
+            let mut rflags = stack_frame.cpu_flags.bits();
+            if let Some(new_rip) = kernel_core::probes::handle_kprobe_breakpoint(
+                stack_frame.instruction_pointer.as_u64(),
+                &regs,
+                &mut rflags,
+            ) {
+                stack_frame.instruction_pointer = x86_64::VirtAddr::new(new_rip);
+                stack_frame.cpu_flags = x86_64::registers::rflags::RFlags::from_bits_retain(rflags);
+                return;
+            }
+        }
+        return;
+    }
     if (stack_frame.code_segment.0 & 3) == 3 {
+        // Ring-3 `int3` uprobe dispatch + single-step restore (before ptrace/SIGTRAP).
+        if kernel_core::probes::has_active_int3_uprobes() {
+            if let Some(pid) = kernel_core::process::current_pid() {
+                let regs = kernel_core::probes::ProbePtRegs {
+                    rdi: gprs.rdi,
+                    rsi: gprs.rsi,
+                    rdx: gprs.rdx,
+                    rcx: gprs.rcx,
+                    r8: gprs.r8,
+                    r9: gprs.r9,
+                    rax: gprs.rax,
+                    rip: stack_frame.instruction_pointer.as_u64(),
+                    rsp: stack_frame.stack_pointer.as_u64(),
+                    rbp: gprs.rbp,
+                    rbx: gprs.rbx,
+                    r10: gprs.r10,
+                    r11: gprs.r11,
+                    r12: gprs.r12,
+                    r13: gprs.r13,
+                    r14: gprs.r14,
+                    r15: gprs.r15,
+                };
+                let mut rflags = stack_frame.cpu_flags.bits();
+                if let Some(new_rip) = kernel_core::probes::handle_uprobe_breakpoint(
+                    pid as u64,
+                    stack_frame.instruction_pointer.as_u64(),
+                    &regs,
+                    &mut rflags,
+                ) {
+                    if new_rip < 0x0000_8000_0000_0000 {
+                        stack_frame.instruction_pointer = x86_64::VirtAddr::new(new_rip);
+                    }
+                    stack_frame.cpu_flags = x86_64::registers::rflags::RFlags::from_bits_retain(
+                        (rflags & crate::syscall::RFLAGS_USER_MASK) | 0x202,
+                    );
+                    check_pending_kill_on_exception_return(stack_frame);
+                    return;
+                }
+            }
+        }
         let mut handled_by_ptrace = false;
         if kernel_core::process::active_ptrace_count() > 0 {
             let mut frame = kernel_core::SyscallFrame {
@@ -1844,6 +1955,23 @@ extern "C" fn breakpoint_handler(
     }
     // Check pending_kill before returning to user-mode.
     check_pending_kill_on_exception_return(stack_frame);
+}
+
+/// Register arch IDT exception handlers (`#BP`, `#DB`, `#NMI`, `#PF`, `#DF`)
+/// in the kprobe blacklist so kprobes can never patch the trap handlers themselves.
+pub fn register_arch_kprobe_blacklist() {
+    let fns: [u64; 5] = [
+        breakpoint_handler as *const () as usize as u64,
+        debug_handler as *const () as usize as u64,
+        nmi_handler as *const () as usize as u64,
+        page_fault_handler as *const () as usize as u64,
+        double_fault_handler as *const () as usize as u64,
+    ];
+    for addr in fns {
+        if addr != 0 {
+            kernel_core::probes::register_kprobe_blacklist_range(addr, addr.saturating_add(4096));
+        }
+    }
 }
 
 /// #OF - Overflow (溢出)

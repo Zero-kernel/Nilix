@@ -5137,6 +5137,7 @@ pub(super) fn sys_munmap_4k_fast_on_cpu(
             unsafe { mm::buddy_allocator::free_prezeroed_pages_batch(&buf[..n]) };
         }
     }
+    crate::probes::cleanup_uprobes_for_range(pid, addr, addr.saturating_add(LENGTH));
     Some(Ok(0))
 }
 
@@ -6550,6 +6551,13 @@ fn sys_munmap_impl(
             };
             let removed_leaf_count = usize::from(removed_leaf.is_some());
 
+            if let Some(pid) = current_pid() {
+                crate::probes::cleanup_uprobes_for_range(
+                    pid,
+                    addr,
+                    addr.saturating_add(length_aligned),
+                );
+            }
             let (shared_region_to_drop, file_region_to_drop, uffd_removed) = {
                 let proc = process.lock();
                 let mut mm = mm_arc.lock();
@@ -6913,6 +6921,9 @@ fn sys_munmap_impl(
         frames: table_frames,
         drained: false,
     };
+    if let Some(pid) = current_pid() {
+        crate::probes::cleanup_uprobes_for_range(pid, addr, addr.saturating_add(length_aligned));
+    }
     let (shared_region_to_drop, file_region_to_drop, uffd_removed) = {
         // Folded Phase 3 —
         // ONE Process→MmState critical section (canonical order, matching sys_mmap

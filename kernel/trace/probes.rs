@@ -81,6 +81,68 @@ static TOTAL_UPROBE_HITS: AtomicU64 = AtomicU64::new(0);
 static KPROBE_TABLE: Mutex<Vec<KprobeEntry>> = Mutex::new(Vec::new());
 static UPROBE_TABLE: Mutex<Vec<UprobeEntry>> = Mutex::new(Vec::new());
 
+/// Maximum registered kernel symbols resolvable by symbolic kprobes.
+pub const MAX_KERNEL_SYMBOLS: usize = 64;
+
+#[derive(Clone, Copy)]
+struct KernelSymbolEntry {
+    name: &'static str,
+    addr: u64,
+}
+
+static KERNEL_SYMBOLS: Mutex<Vec<KernelSymbolEntry>> = Mutex::new(Vec::new());
+
+/// Optional `int3` text-patching callbacks registered by `kernel_core::probes` at boot.
+pub type KprobeInstallHook = fn(name: &str, symbol: &str, offset: u64, kind: ProbeKind);
+pub type KprobeRemoveHook = fn(name: &str);
+pub type UprobeInstallHook = fn(name: &str, binary_path: &str, offset: u64, kind: ProbeKind);
+pub type UprobeRemoveHook = fn(name: &str);
+
+static KPROBE_PATCH_HOOKS: spin::Once<(KprobeInstallHook, KprobeRemoveHook)> = spin::Once::new();
+static UPROBE_PATCH_HOOKS: spin::Once<(UprobeInstallHook, UprobeRemoveHook)> = spin::Once::new();
+
+/// Register boot-time `int3` patching hooks for `kprobe_events`.
+pub fn set_kprobe_patch_hooks(install: KprobeInstallHook, remove: KprobeRemoveHook) {
+    KPROBE_PATCH_HOOKS.call_once(|| (install, remove));
+}
+
+/// Register boot-time `int3` patching hooks for `uprobe_events`.
+pub fn set_uprobe_patch_hooks(install: UprobeInstallHook, remove: UprobeRemoveHook) {
+    UPROBE_PATCH_HOOKS.call_once(|| (install, remove));
+}
+
+/// Register a kernel `.text` symbol for symbolic kprobe resolution.
+pub fn register_kernel_symbol(name: &'static str, addr: u64) {
+    if name.is_empty() || addr == 0 {
+        return;
+    }
+    let mut syms = KERNEL_SYMBOLS.lock();
+    if let Some(existing) = syms.iter_mut().find(|s| s.name == name) {
+        existing.addr = addr;
+        return;
+    }
+    if syms.len() < MAX_KERNEL_SYMBOLS {
+        syms.push(KernelSymbolEntry { name, addr });
+    }
+}
+
+/// Resolve a kernel symbol name to its runtime PIE-relocated virtual address.
+pub fn resolve_kernel_symbol(name: &str) -> Option<u64> {
+    let syms = KERNEL_SYMBOLS.lock();
+    syms.iter().find(|s| s.name == name).map(|s| s.addr)
+}
+
+/// Resolve a kprobe `(symbol, offset)` pair into a runtime virtual address.
+/// Accepts either a registered kernel symbol name or a direct `0x...` hex address.
+pub fn resolve_kprobe_target_addr(symbol: &str, offset: u64) -> Option<u64> {
+    let base = if symbol.starts_with("0x") || symbol.starts_with("0X") {
+        parse_u64_auto(symbol)?
+    } else {
+        resolve_kernel_symbol(symbol)?
+    };
+    base.checked_add(offset)
+}
+
 #[inline]
 fn is_valid_probe_name(name: &str) -> bool {
     !name.is_empty()
@@ -124,47 +186,66 @@ pub fn register_kprobe(
     if !is_valid_probe_name(name) || symbol.is_empty() || symbol.len() > 64 {
         return Err(ProbeError::InvalidSpec);
     }
-    let mut table = KPROBE_TABLE.lock();
-    if table.iter().any(|p| p.name == name) {
-        return Err(ProbeError::AlreadyExists);
+    {
+        let mut table = KPROBE_TABLE.lock();
+        if table.iter().any(|p| p.name == name) {
+            return Err(ProbeError::AlreadyExists);
+        }
+        if table.len() >= MAX_KPROBES {
+            return Err(ProbeError::TableFull);
+        }
+        table.push(KprobeEntry {
+            name: String::from(name),
+            symbol: String::from(symbol),
+            offset,
+            kind,
+            enabled: true,
+            hits: 0,
+        });
+        ACTIVE_KPROBES.store(
+            table.iter().filter(|p| p.enabled).count(),
+            Ordering::Release,
+        );
     }
-    if table.len() >= MAX_KPROBES {
-        return Err(ProbeError::TableFull);
+    if let Some(&(install, _)) = KPROBE_PATCH_HOOKS.get() {
+        install(name, symbol, offset, kind);
     }
-    table.push(KprobeEntry {
-        name: String::from(name),
-        symbol: String::from(symbol),
-        offset,
-        kind,
-        enabled: true,
-        hits: 0,
-    });
-    ACTIVE_KPROBES.store(
-        table.iter().filter(|p| p.enabled).count(),
-        Ordering::Release,
-    );
     Ok(())
 }
 
 /// Unregister a kprobe by name.
 pub fn unregister_kprobe(name: &str) -> Result<(), ProbeError> {
-    let mut table = KPROBE_TABLE.lock();
-    let Some(pos) = table.iter().position(|p| p.name == name) else {
-        return Err(ProbeError::NotFound);
-    };
-    table.remove(pos);
-    ACTIVE_KPROBES.store(
-        table.iter().filter(|p| p.enabled).count(),
-        Ordering::Release,
-    );
+    {
+        let mut table = KPROBE_TABLE.lock();
+        let Some(pos) = table.iter().position(|p| p.name == name) else {
+            return Err(ProbeError::NotFound);
+        };
+        table.remove(pos);
+        ACTIVE_KPROBES.store(
+            table.iter().filter(|p| p.enabled).count(),
+            Ordering::Release,
+        );
+    }
+    if let Some(&(_, remove)) = KPROBE_PATCH_HOOKS.get() {
+        remove(name);
+    }
     Ok(())
 }
 
 /// Clear all registered kprobes (e.g., `O_TRUNC` on `kprobe_events`).
 pub fn clear_kprobes() {
-    let mut table = KPROBE_TABLE.lock();
-    table.clear();
-    ACTIVE_KPROBES.store(0, Ordering::Release);
+    let names: Vec<String> = {
+        let mut table = KPROBE_TABLE.lock();
+        let names = table.iter().map(|p| p.name.clone()).collect();
+        table.clear();
+        ACTIVE_KPROBES.store(0, Ordering::Release);
+        names
+    };
+    if let Some(&(_, remove)) = KPROBE_PATCH_HOOKS.get() {
+        for name in names {
+            remove(&name);
+        }
+    }
 }
 
 /// Parse and apply a Linux `kprobe_events` control line:
@@ -223,7 +304,9 @@ pub fn dispatch_kprobe(symbol: &str, kind: ProbeKind, pid: u64, arg0: u64, arg1:
 #[cold]
 fn dispatch_kprobe_slow(symbol: &str, kind: ProbeKind, pid: u64, arg0: u64, arg1: u64) -> usize {
     let mut matched = 0usize;
-    let mut table = KPROBE_TABLE.lock();
+    let Some(mut table) = KPROBE_TABLE.try_lock() else {
+        return 0;
+    };
     for entry in table.iter_mut() {
         if entry.enabled && entry.kind == kind && entry.symbol == symbol {
             entry.hits = entry.hits.saturating_add(1);
@@ -282,47 +365,66 @@ pub fn register_uprobe(
     {
         return Err(ProbeError::InvalidSpec);
     }
-    let mut table = UPROBE_TABLE.lock();
-    if table.iter().any(|p| p.name == name) {
-        return Err(ProbeError::AlreadyExists);
+    {
+        let mut table = UPROBE_TABLE.lock();
+        if table.iter().any(|p| p.name == name) {
+            return Err(ProbeError::AlreadyExists);
+        }
+        if table.len() >= MAX_UPROBES {
+            return Err(ProbeError::TableFull);
+        }
+        table.push(UprobeEntry {
+            name: String::from(name),
+            binary_path: String::from(binary_path),
+            offset,
+            kind,
+            enabled: true,
+            hits: 0,
+        });
+        ACTIVE_UPROBES.store(
+            table.iter().filter(|p| p.enabled).count(),
+            Ordering::Release,
+        );
     }
-    if table.len() >= MAX_UPROBES {
-        return Err(ProbeError::TableFull);
+    if let Some(&(install, _)) = UPROBE_PATCH_HOOKS.get() {
+        install(name, binary_path, offset, kind);
     }
-    table.push(UprobeEntry {
-        name: String::from(name),
-        binary_path: String::from(binary_path),
-        offset,
-        kind,
-        enabled: true,
-        hits: 0,
-    });
-    ACTIVE_UPROBES.store(
-        table.iter().filter(|p| p.enabled).count(),
-        Ordering::Release,
-    );
     Ok(())
 }
 
 /// Unregister a uprobe by name.
 pub fn unregister_uprobe(name: &str) -> Result<(), ProbeError> {
-    let mut table = UPROBE_TABLE.lock();
-    let Some(pos) = table.iter().position(|p| p.name == name) else {
-        return Err(ProbeError::NotFound);
-    };
-    table.remove(pos);
-    ACTIVE_UPROBES.store(
-        table.iter().filter(|p| p.enabled).count(),
-        Ordering::Release,
-    );
+    {
+        let mut table = UPROBE_TABLE.lock();
+        let Some(pos) = table.iter().position(|p| p.name == name) else {
+            return Err(ProbeError::NotFound);
+        };
+        table.remove(pos);
+        ACTIVE_UPROBES.store(
+            table.iter().filter(|p| p.enabled).count(),
+            Ordering::Release,
+        );
+    }
+    if let Some(&(_, remove)) = UPROBE_PATCH_HOOKS.get() {
+        remove(name);
+    }
     Ok(())
 }
 
 /// Clear all registered uprobes.
 pub fn clear_uprobes() {
-    let mut table = UPROBE_TABLE.lock();
-    table.clear();
-    ACTIVE_UPROBES.store(0, Ordering::Release);
+    let names: Vec<String> = {
+        let mut table = UPROBE_TABLE.lock();
+        let names = table.iter().map(|p| p.name.clone()).collect();
+        table.clear();
+        ACTIVE_UPROBES.store(0, Ordering::Release);
+        names
+    };
+    if let Some(&(_, remove)) = UPROBE_PATCH_HOOKS.get() {
+        for name in names {
+            remove(&name);
+        }
+    }
 }
 
 /// Parse and apply a Linux `uprobe_events` control line:
@@ -389,7 +491,9 @@ fn dispatch_uprobe_slow(
     ip: u64,
 ) -> usize {
     let mut matched = 0usize;
-    let mut table = UPROBE_TABLE.lock();
+    let Some(mut table) = UPROBE_TABLE.try_lock() else {
+        return 0;
+    };
     for entry in table.iter_mut() {
         if entry.enabled
             && entry.kind == kind

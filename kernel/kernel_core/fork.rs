@@ -714,6 +714,7 @@ pub(crate) fn sys_fork_with_parent_and_clone_config(
     }
     child_process.lock().files.lock().fds_charged_count = child_fd_count;
     charge_guard.commit();
+    crate::probes::cleanup_uprobes_on_fork_child(parent_pid, child_pid);
     crate::process::notify_cpuset_task_joined(child_cpuset_id);
     scheduler_permit.commit();
     Ok((child_pid, parent_view_pid))

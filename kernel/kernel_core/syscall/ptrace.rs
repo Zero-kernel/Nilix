@@ -1312,6 +1312,334 @@ fn poke_tracee_word(
     write_outcome
 }
 
+/// Resolve an executable file byte offset (`uprobe` offset) into a live user
+/// virtual address inside `target_pid` by inspecting its ELF demand segments
+/// and mapped file VMAs.
+pub(crate) fn resolve_uprobe_user_va_for_pid(
+    target_pid: ProcessId,
+    file_offset: u64,
+) -> Option<u64> {
+    let target_arc = get_process(target_pid)?;
+    let proc = target_arc.lock();
+    if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated) {
+        return None;
+    }
+    let mm_guard = proc.mm.lock();
+    if let Some(segs) = mm_guard.elf_demand_segments.as_deref() {
+        for seg in segs {
+            if !seg.prot_exec {
+                continue;
+            }
+            let seg_end = seg.file_offset.saturating_add(seg.filesz as u64);
+            if file_offset >= seg.file_offset && file_offset < seg_end {
+                let va = (seg.seg_vaddr as u64).checked_add(file_offset - seg.file_offset)?;
+                if va >= 0x1000 && va < 0x0000_8000_0000_0000 {
+                    return Some(va);
+                }
+            }
+        }
+    }
+    for (&vma_base, fr) in mm_guard.file_regions.iter() {
+        let Some(entry) = mm_guard.mmap_regions.get(&vma_base).copied() else {
+            continue;
+        };
+        if !entry.prot_exec() || entry.is_shared() {
+            continue;
+        }
+        let fr_end = fr.file_offset.saturating_add(fr.len as u64);
+        if file_offset >= fr.file_offset && file_offset < fr_end {
+            let va = (vma_base as u64).checked_add(file_offset - fr.file_offset)?;
+            if va >= 0x1000 && va < 0x0000_8000_0000_0000 {
+                return Some(va);
+            }
+        }
+    }
+    None
+}
+
+/// Patch a single instruction byte (`0xCC` or restored `orig_byte`) inside a
+/// target process's private executable code page using private CoW splitting,
+/// leaving the user PTE strictly `R-X` and synchronizing KPTI + TLB shootdown
+/// before releasing any replaced CoW frame.
+///
+/// Returns `Ok((orig_byte, full_phys_addr))`.
+#[cfg(target_os = "none")]
+pub(crate) fn patch_user_uprobe_byte_cow(
+    target_pid: ProcessId,
+    user_va: u64,
+    new_byte: u8,
+    expected_existing_byte: Option<u8>,
+) -> Result<(u8, u64), SyscallError> {
+    if user_va < 0x1000 || user_va >= 0x0000_8000_0000_0000 {
+        return Err(SyscallError::EINVAL);
+    }
+    let target_arc = get_process(target_pid).ok_or(SyscallError::ESRCH)?;
+    let page_base = (user_va & !0xfff) as usize;
+    let page = Page::containing_address(VirtAddr::new(user_va));
+    let page_off = (user_va & 0xfff) as usize;
+
+    let mut deferred_release: Option<(usize, PhysFrame)> = None;
+    let mut need_tlb_flush = false;
+    let mut tried_fault_in = false;
+    let mut retries = 0usize;
+
+    enum StepOutcome {
+        Done(u8, u64),
+        NotPresent,
+        RetryFork,
+        Err(SyscallError),
+    }
+
+    let result: Result<(u8, u64), SyscallError> = loop {
+        let step = {
+            let proc = target_arc.lock();
+            if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated) {
+                StepOutcome::Err(SyscallError::ESRCH)
+            } else {
+                let root_phys = proc.memory_space as u64;
+                let user_root_phys = proc.user_memory_space as u64;
+                if root_phys == 0 {
+                    StepOutcome::Err(SyscallError::EIO)
+                } else {
+                    let mm_guard = proc.mm.lock();
+                    if mm_guard.fork_in_progress {
+                        StepOutcome::RetryFork
+                    } else if mm_guard.is_secret_page(page_base)
+                        || (mm_guard.vvar_va != 0 && page_base == mm_guard.vvar_va)
+                        || (mm_guard.vdso_va != 0 && page_base == mm_guard.vdso_va)
+                    {
+                        StepOutcome::Err(SyscallError::EACCES)
+                    } else {
+                        let is_shared_ro = mm_guard.mmap_regions.iter().any(|(&start, entry)| {
+                            let len = mmap_region_len(*entry);
+                            let end = start.saturating_add(len);
+                            page_base >= start
+                                && page_base < end
+                                && (entry.flags() & MMAP_REGION_FLAG_SHARED) != 0
+                        });
+                        if is_shared_ro {
+                            StepOutcome::Err(SyscallError::EACCES)
+                        } else {
+                            let pt_res = unsafe {
+                                mm::page_table::with_user_root_manager_sync(
+                                    root_phys,
+                                    user_root_phys,
+                                    |mgr| -> (StepOutcome, bool) {
+                                        let mut frame_alloc = FrameAllocator::new();
+                                        let leaf = match mgr.lookup_present_leaf_mut(page) {
+                                            Ok(leaf) => leaf,
+                                            Err(_) => return (StepOutcome::NotPresent, false),
+                                        };
+                                        let flags = leaf.flags();
+                                        if !flags.contains(
+                                            PageTableFlags::PRESENT
+                                                | PageTableFlags::USER_ACCESSIBLE,
+                                        ) || flags.contains(PageTableFlags::NO_EXECUTE)
+                                        {
+                                            return (StepOutcome::Err(SyscallError::EACCES), false);
+                                        }
+                                        let mut frame_out = leaf.frame();
+                                        if crate::vdso::is_shared_frame(frame_out) {
+                                            return (StepOutcome::Err(SyscallError::EACCES), false);
+                                        }
+
+                                        // Read existing opcode byte(s) before mutating or breaking CoW.
+                                        let check_phys =
+                                            frame_out.start_address() + page_off as u64;
+                                        let Some(check_va) = mm::try_phys_to_virt(check_phys, 1)
+                                        else {
+                                            return (StepOutcome::Err(SyscallError::EIO), false);
+                                        };
+                                        let orig_byte =
+                                            core::ptr::read_volatile(check_va.as_ptr::<u8>());
+                                        if let Some(exp) = expected_existing_byte {
+                                            if orig_byte != exp {
+                                                return (
+                                                    StepOutcome::Err(SyscallError::EINVAL),
+                                                    false,
+                                                );
+                                            }
+                                        } else {
+                                            if orig_byte == crate::probes::INT3_OPCODE {
+                                                return (
+                                                    StepOutcome::Err(SyscallError::EBUSY),
+                                                    false,
+                                                );
+                                            }
+                                            let next_byte = if page_off + 1 < 4096 {
+                                                mm::try_phys_to_virt(
+                                                    frame_out.start_address()
+                                                        + (page_off + 1) as u64,
+                                                    1,
+                                                )
+                                                .map(|v| core::ptr::read_volatile(v.as_ptr::<u8>()))
+                                            } else {
+                                                None
+                                            };
+                                            if !crate::probes::is_probe_opcode_safe(
+                                                orig_byte, next_byte,
+                                            ) {
+                                                return (
+                                                    StepOutcome::Err(SyscallError::EINVAL),
+                                                    false,
+                                                );
+                                            }
+                                        }
+
+                                        // Break CoW (writable or read-only text CoW) while keeping
+                                        // user PTE strictly non-writable (`R-X`).
+                                        if flags.contains(cow_flag())
+                                            || flags.contains(cow_readonly_flag())
+                                        {
+                                            let old_frame = frame_out;
+                                            let old_phys =
+                                                old_frame.start_address().as_u64() as usize;
+                                            let new_flags = ptrace_cow_broken_flags(flags);
+                                            match PAGE_REF_COUNT.claim_unique(old_phys) {
+                                                CowUniqueClaim::Claimed => {
+                                                    if leaf
+                                                        .replace(old_frame, old_frame, new_flags)
+                                                        .is_err()
+                                                    {
+                                                        let _ = PAGE_REF_COUNT
+                                                            .restore_unique_claim(old_phys);
+                                                        return (
+                                                            StepOutcome::Err(SyscallError::EIO),
+                                                            false,
+                                                        );
+                                                    }
+                                                    if !PAGE_REF_COUNT.finish_unique_claim(old_phys)
+                                                    {
+                                                        let _ = mgr.replace_page(
+                                                            page, old_frame, old_frame, flags,
+                                                        );
+                                                        let _ = PAGE_REF_COUNT
+                                                            .restore_unique_claim(old_phys);
+                                                        return (
+                                                            StepOutcome::Err(SyscallError::EIO),
+                                                            false,
+                                                        );
+                                                    }
+                                                    need_tlb_flush = true;
+                                                }
+                                                CowUniqueClaim::Shared => {
+                                                    let Some(new_frame) =
+                                                        frame_alloc.allocate_frame()
+                                                    else {
+                                                        return (
+                                                            StepOutcome::Err(SyscallError::ENOMEM),
+                                                            false,
+                                                        );
+                                                    };
+                                                    let Some(old_v) = mm::try_phys_to_virt(
+                                                        old_frame.start_address(),
+                                                        4096,
+                                                    ) else {
+                                                        frame_alloc.deallocate_frame(new_frame);
+                                                        return (
+                                                            StepOutcome::Err(SyscallError::EIO),
+                                                            false,
+                                                        );
+                                                    };
+                                                    let Some(new_v) = mm::try_phys_to_virt(
+                                                        new_frame.start_address(),
+                                                        4096,
+                                                    ) else {
+                                                        frame_alloc.deallocate_frame(new_frame);
+                                                        return (
+                                                            StepOutcome::Err(SyscallError::EIO),
+                                                            false,
+                                                        );
+                                                    };
+                                                    copy_tracee_direct_map_bytes(
+                                                        new_v.as_mut_ptr::<u8>(),
+                                                        old_v.as_ptr::<u8>(),
+                                                        4096,
+                                                    );
+                                                    core::sync::atomic::compiler_fence(
+                                                        core::sync::atomic::Ordering::Release,
+                                                    );
+                                                    if leaf
+                                                        .replace(old_frame, new_frame, new_flags)
+                                                        .is_err()
+                                                    {
+                                                        frame_alloc.deallocate_frame(new_frame);
+                                                        return (
+                                                            StepOutcome::Err(SyscallError::EIO),
+                                                            false,
+                                                        );
+                                                    }
+                                                    deferred_release = Some((old_phys, old_frame));
+                                                    frame_out = new_frame;
+                                                    need_tlb_flush = true;
+                                                }
+                                                CowUniqueClaim::Invalid => {
+                                                    return (
+                                                        StepOutcome::Err(SyscallError::EIO),
+                                                        false,
+                                                    );
+                                                }
+                                            }
+                                        }
+
+                                        let final_phys =
+                                            frame_out.start_address() + page_off as u64;
+                                        let Some(direct) = mm::try_phys_to_virt(final_phys, 1)
+                                        else {
+                                            return (StepOutcome::Err(SyscallError::EIO), false);
+                                        };
+                                        let byte_atom =
+                                            direct.as_ptr::<core::sync::atomic::AtomicU8>();
+                                        (*byte_atom)
+                                            .store(new_byte, core::sync::atomic::Ordering::SeqCst);
+                                        (StepOutcome::Done(orig_byte, final_phys.as_u64()), false)
+                                    },
+                                )
+                            };
+                            pt_res.unwrap_or(StepOutcome::Err(SyscallError::EIO))
+                        }
+                    }
+                }
+            }
+        };
+
+        match step {
+            StepOutcome::Done(orig, phys) => break Ok((orig, phys)),
+            StepOutcome::Err(e) => break Err(e),
+            StepOutcome::NotPresent => {
+                if tried_fault_in {
+                    break Err(SyscallError::EFAULT);
+                }
+                tried_fault_in = true;
+                let faulted = crate::fork::try_fault_in_elf_demand_range_for_pid(
+                    target_pid, page_base, 4096, false,
+                );
+                if faulted == 0 {
+                    break Err(SyscallError::EFAULT);
+                }
+            }
+            StepOutcome::RetryFork => {
+                retries += 1;
+                if retries >= 64 {
+                    break Err(SyscallError::EAGAIN);
+                }
+                crate::reschedule_if_needed();
+            }
+        }
+    };
+
+    if need_tlb_flush {
+        mm::flush_all_address_spaces();
+    }
+    if let Some((old_phys, old_frame)) = deferred_release {
+        if matches!(PAGE_REF_COUNT.release(old_phys), CowPageRelease::Last) {
+            let mut frame_alloc = FrameAllocator::new();
+            frame_alloc.deallocate_frame(old_frame);
+        }
+    }
+    result
+}
+
 /// Snapshot of target authentication state for Phase-1 / Phase-2 TOCTOU re-verification.
 struct PtraceTargetAuth {
     uid: u32,

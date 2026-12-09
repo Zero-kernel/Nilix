@@ -22832,7 +22832,13 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         // G8: the cascade belongs to the init *process*: it runs when its
         // last live member exits, under the group id (an init is always a group
         // leader), never when the first of several threads does.
+        // Clean up any per-thread pending uprobe single-step state on every thread exit,
+        // and disarm all process-scoped uprobes once the address space exits.
+        crate::probes::cleanup_uprobes_for_pid(pid);
         if last_live {
+            if tgid != pid {
+                crate::probes::cleanup_uprobes_for_pid(tgid);
+            }
             // Wake any poll/select/epoll waiters watching a pidfd for this thread group.
             if crate::wait_key::has_active_waiters() {
                 crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::PidFd(tgid as u64));

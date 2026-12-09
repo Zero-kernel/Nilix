@@ -101,6 +101,7 @@ pub mod packet_sock;
 pub mod pid_namespace;
 pub mod poll;
 pub mod populate;
+pub mod probes;
 pub mod process;
 pub mod pty;
 pub mod quota;
