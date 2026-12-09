@@ -1376,13 +1376,33 @@ pub(crate) fn resolve_uprobe_user_va_for_pid(
 ///
 /// Returns `Ok((orig_byte, full_phys_addr))`.
 #[cfg(target_os = "none")]
-pub(crate) fn patch_user_uprobe_byte_cow(
+/// Patch or CoW-reclaim 1 byte in a target process's private executable user page
+/// under `Process -> MmState -> AS_PT_LOCK`.
+///
+/// `on_atomic_commit(orig_byte, final_phys, root_phys, commit_pte_and_byte)` is
+/// invoked inside `Process -> MmState -> AS_PT_LOCK` right around the non-blocking
+/// PTE update and optional 1-byte atomic store, after any CoW frame allocation and
+/// 4 KiB page copy have already completed. This lets uprobe install (P0-1) and
+/// parent CoW reclaim (P0-3) wrap PTE replacement + slot publication/`pinned_phys`
+/// update + `0xCC` patching inside a single leaf `(IF=0) slot.step_lock` critical
+/// section while `Process -> MmState -> AS_PT_LOCK` excludes concurrent `fork`,
+/// `munmap`, `mremap`, `execve`, and `exit`.
+pub(crate) fn patch_user_uprobe_byte_cow<F>(
     target_pid: ProcessId,
     user_va: u64,
     new_byte: Option<u8>,
     expected_existing_byte: Option<u8>,
     force_cow_restore: bool,
-) -> Result<(u8, u64), SyscallError> {
+    mut on_atomic_commit: F,
+) -> Result<(u8, u64), SyscallError>
+where
+    F: FnMut(
+        u8,
+        u64,
+        u64,
+        &mut dyn FnMut() -> Result<(), SyscallError>,
+    ) -> Result<(), SyscallError>,
+{
     if user_va < 0x1000 || user_va >= 0x0000_8000_0000_0000 {
         return Err(SyscallError::EINVAL);
     }
@@ -1430,8 +1450,19 @@ pub(crate) fn patch_user_uprobe_byte_cow(
                                 && page_base < end
                                 && (entry.flags() & MMAP_REGION_FLAG_SHARED) != 0
                         });
+                        // Refuse installing a brand-new uprobe into a VMA currently
+                        // undergoing `munmap`, `mremap`, or `MAP_FIXED` eviction.
+                        let is_transient_on_install = !force_cow_restore
+                            && expected_existing_byte.is_none()
+                            && mm_guard.mmap_regions.iter().any(|(&start, entry)| {
+                                let len = mmap_region_len(*entry);
+                                let end = start.saturating_add(len);
+                                page_base >= start && page_base < end && entry.has_transient()
+                            });
                         if is_shared_ro {
                             StepOutcome::Err(SyscallError::EACCES)
+                        } else if is_transient_on_install {
+                            StepOutcome::Err(SyscallError::EBUSY)
                         } else {
                             let pt_res = unsafe {
                                 mm::page_table::with_user_root_manager_sync(
@@ -1508,8 +1539,26 @@ pub(crate) fn patch_user_uprobe_byte_cow(
                                             }
                                         }
 
-                                        // Break CoW (writable or read-only text CoW) while keeping
-                                        // user PTE strictly non-writable (`R-X`).
+                                        // Prepare CoW split (allocation + 4 KiB copy) BEFORE
+                                        // entering the caller's leaf `(IF=0) slot.step_lock`
+                                        // commit hook (P0-1, P0-3).
+                                        enum CowCommitPlan {
+                                            None,
+                                            ClaimUnique {
+                                                old_frame: PhysFrame,
+                                                old_phys: usize,
+                                                old_flags: PageTableFlags,
+                                                new_flags: PageTableFlags,
+                                            },
+                                            ReplaceFrame {
+                                                old_frame: PhysFrame,
+                                                old_phys: usize,
+                                                new_frame: PhysFrame,
+                                                new_flags: PageTableFlags,
+                                            },
+                                        }
+
+                                        let mut cow_plan = CowCommitPlan::None;
                                         if flags.contains(cow_flag())
                                             || flags.contains(cow_readonly_flag())
                                         {
@@ -1519,30 +1568,12 @@ pub(crate) fn patch_user_uprobe_byte_cow(
                                             let new_flags = ptrace_cow_broken_flags(flags);
                                             match PAGE_REF_COUNT.claim_unique(old_phys) {
                                                 CowUniqueClaim::Claimed => {
-                                                    if leaf
-                                                        .replace(old_frame, old_frame, new_flags)
-                                                        .is_err()
-                                                    {
-                                                        let _ = PAGE_REF_COUNT
-                                                            .restore_unique_claim(old_phys);
-                                                        return (
-                                                            StepOutcome::Err(SyscallError::EIO),
-                                                            false,
-                                                        );
-                                                    }
-                                                    if !PAGE_REF_COUNT.finish_unique_claim(old_phys)
-                                                    {
-                                                        let _ = mgr.replace_page(
-                                                            page, old_frame, old_frame, flags,
-                                                        );
-                                                        let _ = PAGE_REF_COUNT
-                                                            .restore_unique_claim(old_phys);
-                                                        return (
-                                                            StepOutcome::Err(SyscallError::EIO),
-                                                            false,
-                                                        );
-                                                    }
-                                                    need_tlb_flush = true;
+                                                    cow_plan = CowCommitPlan::ClaimUnique {
+                                                        old_frame,
+                                                        old_phys,
+                                                        old_flags: flags,
+                                                        new_flags,
+                                                    };
                                                 }
                                                 CowUniqueClaim::Shared => {
                                                     let Some(new_frame) =
@@ -1581,19 +1612,13 @@ pub(crate) fn patch_user_uprobe_byte_cow(
                                                     core::sync::atomic::compiler_fence(
                                                         core::sync::atomic::Ordering::Release,
                                                     );
-                                                    if leaf
-                                                        .replace(old_frame, new_frame, new_flags)
-                                                        .is_err()
-                                                    {
-                                                        frame_alloc.deallocate_frame(new_frame);
-                                                        return (
-                                                            StepOutcome::Err(SyscallError::EIO),
-                                                            false,
-                                                        );
-                                                    }
-                                                    deferred_release = Some((old_phys, old_frame));
                                                     frame_out = new_frame;
-                                                    need_tlb_flush = true;
+                                                    cow_plan = CowCommitPlan::ReplaceFrame {
+                                                        old_frame,
+                                                        old_phys,
+                                                        new_frame,
+                                                        new_flags,
+                                                    };
                                                 }
                                                 CowUniqueClaim::Invalid => {
                                                     return (
@@ -1606,18 +1631,119 @@ pub(crate) fn patch_user_uprobe_byte_cow(
 
                                         let final_phys =
                                             frame_out.start_address() + page_off as u64;
-                                        if let Some(nb) = new_byte {
-                                            let Some(direct) = mm::try_phys_to_virt(final_phys, 1)
-                                            else {
-                                                return (
-                                                    StepOutcome::Err(SyscallError::EIO),
-                                                    false,
+                                        let direct_byte_va = if new_byte.is_some() {
+                                            match mm::try_phys_to_virt(final_phys, 1) {
+                                                Some(v) => Some(v),
+                                                None => {
+                                                    match cow_plan {
+                                                        CowCommitPlan::ClaimUnique {
+                                                            old_phys,
+                                                            ..
+                                                        } => {
+                                                            let _ = PAGE_REF_COUNT
+                                                                .restore_unique_claim(old_phys);
+                                                        }
+                                                        CowCommitPlan::ReplaceFrame {
+                                                            new_frame,
+                                                            ..
+                                                        } => {
+                                                            frame_alloc.deallocate_frame(new_frame);
+                                                        }
+                                                        CowCommitPlan::None => {}
+                                                    }
+                                                    return (
+                                                        StepOutcome::Err(SyscallError::EIO),
+                                                        false,
+                                                    );
+                                                }
+                                            }
+                                        } else {
+                                            None
+                                        };
+
+                                        let mut pte_committed = false;
+                                        let mut commit_fn = || -> Result<(), SyscallError> {
+                                            match cow_plan {
+                                                CowCommitPlan::None => {}
+                                                CowCommitPlan::ClaimUnique {
+                                                    old_frame,
+                                                    old_phys,
+                                                    old_flags,
+                                                    new_flags,
+                                                } => {
+                                                    if mgr
+                                                        .replace_page(
+                                                            page, old_frame, old_frame, new_flags,
+                                                        )
+                                                        .is_err()
+                                                    {
+                                                        return Err(SyscallError::EIO);
+                                                    }
+                                                    if !PAGE_REF_COUNT.finish_unique_claim(old_phys)
+                                                    {
+                                                        let _ = mgr.replace_page(
+                                                            page, old_frame, old_frame, old_flags,
+                                                        );
+                                                        return Err(SyscallError::EIO);
+                                                    }
+                                                    need_tlb_flush = true;
+                                                }
+                                                CowCommitPlan::ReplaceFrame {
+                                                    old_frame,
+                                                    old_phys,
+                                                    new_frame,
+                                                    new_flags,
+                                                } => {
+                                                    if mgr
+                                                        .replace_page(
+                                                            page, old_frame, new_frame, new_flags,
+                                                        )
+                                                        .is_err()
+                                                    {
+                                                        return Err(SyscallError::EIO);
+                                                    }
+                                                    deferred_release = Some((old_phys, old_frame));
+                                                    need_tlb_flush = true;
+                                                }
+                                            }
+                                            pte_committed = true;
+                                            if let (Some(nb), Some(direct)) =
+                                                (new_byte, direct_byte_va)
+                                            {
+                                                let byte_atom =
+                                                    direct.as_ptr::<core::sync::atomic::AtomicU8>();
+                                                (*byte_atom).store(
+                                                    nb,
+                                                    core::sync::atomic::Ordering::SeqCst,
                                                 );
-                                            };
-                                            let byte_atom =
-                                                direct.as_ptr::<core::sync::atomic::AtomicU8>();
-                                            (*byte_atom)
-                                                .store(nb, core::sync::atomic::Ordering::SeqCst);
+                                            }
+                                            Ok(())
+                                        };
+
+                                        if let Err(err) = on_atomic_commit(
+                                            orig_byte,
+                                            final_phys.as_u64(),
+                                            root_phys,
+                                            &mut commit_fn,
+                                        ) {
+                                            if !pte_committed {
+                                                match cow_plan {
+                                                    CowCommitPlan::ClaimUnique {
+                                                        old_phys, ..
+                                                    } => {
+                                                        let _ = PAGE_REF_COUNT
+                                                            .restore_unique_claim(old_phys);
+                                                    }
+                                                    CowCommitPlan::ReplaceFrame {
+                                                        new_frame,
+                                                        ..
+                                                    } => {
+                                                        frame_alloc.deallocate_frame(new_frame);
+                                                    }
+                                                    CowCommitPlan::None => {}
+                                                }
+                                            }
+                                            return (StepOutcome::Err(err), false);
                                         }
                                         (StepOutcome::Done(orig_byte, final_phys.as_u64()), false)
                                     },

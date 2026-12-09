@@ -1397,13 +1397,22 @@ fn active_cr3_phys() -> u64 {
 ///   ownership / clears `cow_readonly_flag()` on parent's PTE while preserving the
 ///   existing byte (P0-1).
 /// - When `new_byte` is `Some(b)`: breaks CoW and writes `b` atomically.
-fn patch_user_code_byte_for_pid(
+fn patch_user_code_byte_for_pid_with_hook<F>(
     target_pid: ProcessId,
     user_va: u64,
     new_byte: Option<u8>,
     expected_existing_byte: Option<u8>,
     force_cow_restore: bool,
-) -> Result<(u8, u64), SyscallError> {
+    mut on_atomic_commit: F,
+) -> Result<(u8, u64), SyscallError>
+where
+    F: FnMut(
+        u8,
+        u64,
+        u64,
+        &mut dyn FnMut() -> Result<(), SyscallError>,
+    ) -> Result<(), SyscallError>,
+{
     #[cfg(target_os = "none")]
     {
         crate::syscall::ptrace::patch_user_uprobe_byte_cow(
@@ -1412,6 +1421,7 @@ fn patch_user_code_byte_for_pid(
             new_byte,
             expected_existing_byte,
             force_cow_restore,
+            on_atomic_commit,
         )
     }
     #[cfg(not(target_os = "none"))]
@@ -1446,13 +1456,34 @@ fn patch_user_code_byte_for_pid(
                 }
             }
         }
-        if let Some(nb) = new_byte {
-            unsafe {
-                patch_code_byte_atomic(alias, nb);
+        let mut commit_fn = || -> Result<(), SyscallError> {
+            if let Some(nb) = new_byte {
+                unsafe {
+                    patch_code_byte_atomic(alias, nb);
+                }
             }
-        }
+            Ok(())
+        };
+        on_atomic_commit(cur, user_va, 0, &mut commit_fn)?;
         Ok((cur, user_va))
     }
+}
+
+fn patch_user_code_byte_for_pid(
+    target_pid: ProcessId,
+    user_va: u64,
+    new_byte: Option<u8>,
+    expected_existing_byte: Option<u8>,
+    force_cow_restore: bool,
+) -> Result<(u8, u64), SyscallError> {
+    patch_user_code_byte_for_pid_with_hook(
+        target_pid,
+        user_va,
+        new_byte,
+        expected_existing_byte,
+        force_cow_restore,
+        |_orig, _phys, _root, commit| commit(),
+    )
 }
 
 /// Install and arm a real `int3` (`0xCC`) uprobe on the address space of `target_pid` at `user_va`.
@@ -1489,12 +1520,6 @@ pub fn install_int3_uprobe(
         .find(|s| s.state.load(Ordering::Acquire) == SLOT_EMPTY)
         .ok_or(SyscallError::ENOSPC)?;
 
-    // P0-2: Phase 1 — validate opcode, fault in demand page, and break CoW
-    // WITHOUT writing `0xCC` yet so no sibling CPU can trap `#BP` before the
-    // `UprobeInt3Slot` and `ACTIVE_INT3_UPROBES` are published.
-    let (orig_byte, pinned_phys) =
-        patch_user_code_byte_for_pid(target_pid, user_va, None, None, false)?;
-
     {
         let mut nbuf = slot.name.lock();
         nbuf.fill(0);
@@ -1510,16 +1535,29 @@ pub fn install_int3_uprobe(
         slot.path_len.store(plen as u8, Ordering::Relaxed);
     }
 
-    // P0-2: Phase 2 — publish the armed slot and increment `ACTIVE_INT3_UPROBES`
-    // BEFORE writing `0xCC` into live user `.text` (under `slot.step_lock`).
-    let was_irq = save_and_disable_irq();
-    let patch_ok = {
-        let _step = slot.step_lock.lock();
-        match resolve_user_uprobe_alias_in_mm(mm_root_phys, user_va, pinned_phys) {
-            UserUprobeAlias::Ready(alias_va) => {
+    // P0-1 / P0-2: Hold `Process -> MmState -> AS_PT_LOCK` across opcode check,
+    // CoW break, slot publication (`SLOT_ARMED` + `ACTIVE_INT3_UPROBES += 1`),
+    // PTE replacement, and atomic `0xCC` patching inside ONE leaf `(IF=0) slot.step_lock`
+    // critical section. This strictly publishes before patching while excluding
+    // concurrent `fork()`, `munmap()`, `mremap()`, `execve()`, and `exit()`.
+    patch_user_code_byte_for_pid_with_hook(
+        target_pid,
+        user_va,
+        Some(INT3_OPCODE),
+        None,
+        false,
+        |orig_byte, pinned_phys, live_root_phys, commit_pte_and_byte| {
+            // Reject if target switched address spaces (e.g. concurrent `execve`)
+            // between resolving `user_va` and locking `Process -> MmState -> AS_PT_LOCK`.
+            if mm_root_phys != 0 && live_root_phys != mm_root_phys {
+                return Err(SyscallError::ESRCH);
+            }
+            let was_irq = save_and_disable_irq();
+            let res = {
+                let _step = slot.step_lock.lock();
                 slot.id.store(slot_id, Ordering::Relaxed);
                 slot.tgid.store(tgid, Ordering::Relaxed);
-                slot.mm_root_phys.store(mm_root_phys, Ordering::Relaxed);
+                slot.mm_root_phys.store(live_root_phys, Ordering::Relaxed);
                 slot.user_va.store(user_va, Ordering::Relaxed);
                 slot.pinned_phys.store(pinned_phys, Ordering::Relaxed);
                 slot.file_offset.store(file_offset, Ordering::Relaxed);
@@ -1532,18 +1570,30 @@ pub fn install_int3_uprobe(
                 slot.state.store(SLOT_ARMED, Ordering::Release);
                 // lint-fetch-add: allow (bounded by MAX_INT3_UPROBES = 64)
                 ACTIVE_INT3_UPROBES.fetch_add(1, Ordering::AcqRel);
-                unsafe {
-                    patch_code_byte_atomic(alias_va, INT3_OPCODE);
+                match commit_pte_and_byte() {
+                    Ok(()) => Ok(()),
+                    Err(e) => {
+                        slot.id.store(0, Ordering::Relaxed);
+                        slot.tgid.store(0, Ordering::Relaxed);
+                        slot.mm_root_phys.store(0, Ordering::Relaxed);
+                        slot.user_va.store(0, Ordering::Relaxed);
+                        slot.pinned_phys.store(0, Ordering::Relaxed);
+                        slot.perf_event_id.store(0, Ordering::Relaxed);
+                        slot.state.store(SLOT_EMPTY, Ordering::Release);
+                        let _ = ACTIVE_INT3_UPROBES.fetch_update(
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                            |c| c.checked_sub(1),
+                        );
+                        Err(e)
+                    }
                 }
-                true
-            }
-            UserUprobeAlias::CowBusy | UserUprobeAlias::Invalid => false,
-        }
-    };
-    restore_irq(was_irq);
-    if !patch_ok {
-        return Err(SyscallError::EFAULT);
-    }
+            };
+            restore_irq(was_irq);
+            res
+        },
+    )?;
+
     sync_all_cores_icache();
     Ok(slot_id)
 }
@@ -1816,29 +1866,61 @@ pub fn reclaim_parent_uprobe_cow_for_tgid(parent_tgid: ProcessId) {
     }
     let mut any_reclaimed = false;
     for &(slot_idx, slot_id, va) in &entries[..count] {
-        if let Ok((_, new_phys)) = patch_user_code_byte_for_pid(live_tid, va, None, None, true) {
-            any_reclaimed = true;
-            let slot = &UPROBE_SLOTS[slot_idx];
-            let was_irq = save_and_disable_irq();
-            {
-                let _step = slot.step_lock.lock();
-                if slot.id.load(Ordering::Acquire) == slot_id {
-                    slot.pinned_phys.store(new_phys, Ordering::Release);
-                    if slot.state.load(Ordering::Acquire) == SLOT_ARMED
-                        && slot.stepping_threads.load(Ordering::Acquire) == 0
-                    {
-                        let mm_root_phys = slot.mm_root_phys.load(Ordering::Acquire);
-                        if let UserUprobeAlias::Ready(alias_va) =
-                            resolve_user_uprobe_alias_in_mm(mm_root_phys, va, new_phys)
-                        {
-                            unsafe {
-                                patch_code_byte_atomic(alias_va, INT3_OPCODE);
+        let slot = &UPROBE_SLOTS[slot_idx];
+        // P0-3: Execute `leaf.replace(P0 -> P1, new_flags)` and
+        // `slot.pinned_phys.store(new_phys)` atomically together inside ONE
+        // leaf `(IF=0) slot.step_lock` critical section (while holding
+        // `Process -> MmState -> AS_PT_LOCK`) so `#BP`/`#DB` can NEVER observe
+        // a torn `(PTE frame, slot.pinned_phys)` pair.
+        let res = patch_user_code_byte_for_pid_with_hook(
+            live_tid,
+            va,
+            None,
+            None,
+            true,
+            |_orig, new_phys, _live_root, commit_pte| {
+                let was_irq = save_and_disable_irq();
+                let inner = {
+                    let _step = slot.step_lock.lock();
+                    match commit_pte() {
+                        Ok(()) => {
+                            if slot.id.load(Ordering::Acquire) == slot_id {
+                                slot.pinned_phys.store(new_phys, Ordering::Release);
+                                if slot.state.load(Ordering::Acquire) == SLOT_ARMED
+                                    && slot.stepping_threads.load(Ordering::Acquire) == 0
+                                {
+                                    #[cfg(target_os = "none")]
+                                    if let Ok(phys) = x86_64::PhysAddr::try_new(new_phys) {
+                                        if let Some(direct) =
+                                            mm::page_table::try_phys_to_virt(phys, 1)
+                                        {
+                                            unsafe {
+                                                patch_code_byte_atomic(
+                                                    direct.as_u64(),
+                                                    INT3_OPCODE,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    #[cfg(not(target_os = "none"))]
+                                    if let Some(alias) = resolve_hosted_alias(va) {
+                                        unsafe {
+                                            patch_code_byte_atomic(alias, INT3_OPCODE);
+                                        }
+                                    }
+                                }
                             }
+                            Ok(())
                         }
+                        Err(e) => Err(e),
                     }
-                }
-            }
-            restore_irq(was_irq);
+                };
+                restore_irq(was_irq);
+                inner
+            },
+        );
+        if res.is_ok() {
+            any_reclaimed = true;
         }
     }
     if any_reclaimed {

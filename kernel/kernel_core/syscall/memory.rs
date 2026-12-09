@@ -5122,6 +5122,10 @@ pub(super) fn sys_munmap_4k_fast_on_cpu(
         Ok(quad) => quad,
         Err(e) => return Some(Err(e)),
     };
+    // P0-2: Disarm any uprobes in this page BEFORE releasing PAGE_REF_COUNT /
+    // freeing physical frames so cross-CR3 `cleanup_pending_uprobe_step_for_tid`
+    // is strictly fenced out via `slot.step_lock` before frame deallocation.
+    crate::probes::cleanup_uprobes_for_range(tgid, addr, addr.saturating_add(LENGTH), false);
     if let Some(frame) = removed_leaf {
         let phys_addr = frame.start_address().as_u64() as usize;
         if PAGE_REF_COUNT.release(phys_addr).should_free_unmapped() {
@@ -5140,7 +5144,6 @@ pub(super) fn sys_munmap_4k_fast_on_cpu(
             unsafe { mm::buddy_allocator::free_prezeroed_pages_batch(&buf[..n]) };
         }
     }
-    crate::probes::cleanup_uprobes_for_range(tgid, addr, addr.saturating_add(LENGTH), false);
     Some(Ok(0))
 }
 
@@ -6478,6 +6481,12 @@ fn sys_munmap_impl(
         )
     }; // Process lock + MmState lock dropped here — Phase 1 complete
 
+    // P0-2: Disarm and restore any uprobes in `[addr, addr + length_aligned)`
+    // BEFORE unmapping PTEs or releasing/freeing physical frames so cross-CR3
+    // `cleanup_pending_uprobe_step_for_tid` cannot race frame deallocation, and
+    // any subsequent Phase-2 error leaves original instructions intact.
+    crate::probes::cleanup_uprobes_for_range(tgid, addr, addr.saturating_add(length_aligned), true);
+
     // Single-page (4 KiB) zero-allocation fast path: avoids `UnmappedFrameBuf`
     // (~512-entry stack return), `free_batch` stack array, and `Vec<PhysFrame>`
     // heap allocation for pruned PT/PD frames, while executing ONE 4-level walk
@@ -6561,12 +6570,6 @@ fn sys_munmap_impl(
             };
             let removed_leaf_count = usize::from(removed_leaf.is_some());
 
-            crate::probes::cleanup_uprobes_for_range(
-                tgid,
-                addr,
-                addr.saturating_add(length_aligned),
-                false,
-            );
             let (shared_region_to_drop, file_region_to_drop, uffd_removed) = {
                 let proc = process.lock();
                 let mut mm = mm_arc.lock();
@@ -6930,12 +6933,6 @@ fn sys_munmap_impl(
         frames: table_frames,
         drained: false,
     };
-    crate::probes::cleanup_uprobes_for_range(
-        tgid,
-        addr,
-        addr.saturating_add(length_aligned),
-        false,
-    );
     let (shared_region_to_drop, file_region_to_drop, uffd_removed) = {
         // Folded Phase 3 —
         // ONE Process→MmState critical section (canonical order, matching sys_mmap
@@ -10846,6 +10843,14 @@ fn evict_map_fixed_overlaps(
 
     for idx in 0..live_unmap.len() {
         let (vma_base, vma_len, vma_flags) = live_unmap[idx];
+        // P0-2: Disarm and restore any uprobes in this `PENDING_UNMAP` range
+        // BEFORE `unmap_vma_pt_range` unmaps PTEs and frees physical frames.
+        crate::probes::cleanup_uprobes_for_range(
+            tgid,
+            vma_base,
+            vma_base.saturating_add(vma_len),
+            true,
+        );
         let (removed_leaf_count, mut table_frames) =
             match unmap_vma_pt_range(vma_base, vma_len, true) {
                 Ok(pair) => pair,
@@ -10861,13 +10866,6 @@ fn evict_map_fixed_overlaps(
                     return Err(e);
                 }
             };
-        // P1-2: Disarm any uprobes in the overwritten MAP_FIXED range.
-        crate::probes::cleanup_uprobes_for_range(
-            tgid,
-            vma_base,
-            vma_base.saturating_add(vma_len),
-            false,
-        );
         let (shared_region, file_region, uffd_removed) = {
             let proc = process.lock();
             let mut mm = mm_arc.lock();

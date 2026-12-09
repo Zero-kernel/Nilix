@@ -4201,8 +4201,14 @@ fn perf_without_irqs<R>(f: impl FnOnce() -> R) -> R {
     }
 }
 
+/// Serializes process-context sampler registration so concurrent `mmap` and
+/// `PERF_EVENT_IOC_SET_BPF` calls on the same `perf_fd` cannot observe a
+/// false-positive `registered == true` under `ENOSPC` (P2-1).
+static ACTIVE_PERF_REGISTER_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
 fn register_active_perf_sampler(state: &Arc<PerfEventState>) -> Result<(), SyscallError> {
-    if state.registered.swap(true, Ordering::AcqRel) {
+    let _reg_guard = ACTIVE_PERF_REGISTER_LOCK.lock();
+    if state.registered.load(Ordering::Acquire) {
         return Ok(());
     }
     let cloned = Arc::clone(state);
@@ -4222,9 +4228,9 @@ fn register_active_perf_sampler(state: &Arc<PerfEventState>) -> Result<(), Sysca
         false
     });
     if !inserted {
-        state.registered.store(false, Ordering::Release);
         return Err(SyscallError::ENOSPC);
     }
+    state.registered.store(true, Ordering::Release);
     Ok(())
 }
 
@@ -5587,7 +5593,10 @@ pub(super) fn try_security_fd_ioctl(fd: i32, cmd: u64, arg: u64) -> Option<Sysca
     let pid = current_pid()?;
     enum Kind {
         Uffd(Arc<UserfaultfdState>),
-        Perf(Arc<PerfEventState>),
+        /// Keep `Arc<PerfEventFdOwner>` alive across the entire ioctl (P1-1) so
+        /// a concurrent `close(perf_fd)` cannot run `PerfEventFdOwner::drop`
+        /// before `PERF_EVENT_IOC_SET_BPF` finishes sampler/PMU registration.
+        Perf(Arc<PerfEventFdOwner>),
         SeccompNotif(Arc<crate::seccomp_notif::SeccompNotifListener>),
     }
     let kind = crate::process::with_process_ref(pid, |process| {
@@ -5598,7 +5607,7 @@ pub(super) fn try_security_fd_ioctl(fd: i32, cmd: u64, arg: u64) -> Option<Sysca
             return Some(Kind::Uffd(Arc::clone(&u.state)));
         }
         if let Some(p) = any.downcast_ref::<PerfEventFile>() {
-            return Some(Kind::Perf(Arc::clone(&p.owner.state)));
+            return Some(Kind::Perf(Arc::clone(&p.owner)));
         }
         if let Some(s) = any.downcast_ref::<crate::seccomp_notif::SeccompNotifFile>() {
             return Some(Kind::SeccompNotif(Arc::clone(&s.listener)));
@@ -5611,113 +5620,116 @@ pub(super) fn try_security_fd_ioctl(fd: i32, cmd: u64, arg: u64) -> Option<Sysca
     Some(match kind {
         Kind::Uffd(st) => handle_uffd_ioctl(&st, cmd, arg),
         Kind::SeccompNotif(st) => crate::seccomp_notif::handle_seccomp_notif_ioctl(&st, cmd, arg),
-        Kind::Perf(st) => match cmd {
-            PERF_EVENT_IOC_ENABLE => {
-                if (arg & !PERF_IOC_FLAG_GROUP) != 0 {
-                    return Some(Err(SyscallError::EINVAL));
-                }
-                if (arg & PERF_IOC_FLAG_GROUP) != 0 {
-                    st.apply_group_op(PerfEventState::enable);
-                } else {
-                    st.enable();
-                }
-                Ok(0)
-            }
-            PERF_EVENT_IOC_DISABLE => {
-                if (arg & !PERF_IOC_FLAG_GROUP) != 0 {
-                    return Some(Err(SyscallError::EINVAL));
-                }
-                if (arg & PERF_IOC_FLAG_GROUP) != 0 {
-                    st.apply_group_op(PerfEventState::disable);
-                } else {
-                    st.disable();
-                }
-                Ok(0)
-            }
-            PERF_EVENT_IOC_RESET => {
-                if (arg & !PERF_IOC_FLAG_GROUP) != 0 {
-                    return Some(Err(SyscallError::EINVAL));
-                }
-                if (arg & PERF_IOC_FLAG_GROUP) != 0 {
-                    st.apply_group_op(PerfEventState::reset);
-                } else {
-                    st.reset();
-                }
-                Ok(0)
-            }
-            PERF_EVENT_IOC_PAUSE_OUTPUT => {
-                st.paused_output.store(arg != 0, Ordering::Release);
-                Ok(0)
-            }
-            PERF_EVENT_IOC_ID => {
-                if arg == 0 {
-                    return Some(Err(SyscallError::EFAULT));
-                }
-                match copy_to_user(arg as *mut u8, &st.id.to_ne_bytes()) {
-                    Ok(()) => Ok(0),
-                    Err(e) => Err(e),
-                }
-            }
-            PERF_EVENT_IOC_PERIOD => {
-                if arg == 0 {
-                    return Some(Err(SyscallError::EFAULT));
-                }
-                let mut raw = [0u8; 8];
-                if let Err(e) = copy_from_user(&mut raw, arg as *const u8) {
-                    return Some(Err(e));
-                }
-                let new_period = u64::from_ne_bytes(raw);
-                if new_period == 0 {
-                    return Some(Err(SyscallError::EINVAL));
-                }
-                st.sample_period.store(new_period, Ordering::Release);
-                Ok(0)
-            }
-            PERF_EVENT_IOC_SET_BPF => {
-                let prog_fd = arg as i32;
-                match get_bpf_prog_state(prog_fd) {
-                    Ok(prog) => {
-                        let compatible = match prog.prog_type {
-                            BPF_PROG_TYPE_KPROBE => {
-                                matches!(st.ev_type, PERF_TYPE_KPROBE | PERF_TYPE_UPROBE)
-                            }
-                            BPF_PROG_TYPE_TRACEPOINT => st.ev_type == PERF_TYPE_TRACEPOINT,
-                            BPF_PROG_TYPE_PERF_EVENT => matches!(
-                                st.ev_type,
-                                PERF_TYPE_HARDWARE | PERF_TYPE_SOFTWARE | PERF_TYPE_HW_CACHE
-                            ),
-                            _ => false,
-                        };
-                        if !compatible {
-                            Err(SyscallError::EINVAL)
-                        } else {
-                            {
-                                let mut guard = st.attached_bpf.lock();
-                                if guard.is_some() {
-                                    return Some(Err(SyscallError::EEXIST));
-                                }
-                                *guard = Some(prog);
-                            }
-                            // P1-5: Activate software/hardware perf sampling even when
-                            // the caller attached `BPF_PROG_TYPE_PERF_EVENT` without `mmap`.
-                            if matches!(
-                                st.ev_type,
-                                PERF_TYPE_HARDWARE | PERF_TYPE_SOFTWARE | PERF_TYPE_HW_CACHE
-                            ) {
-                                if let Err(e) = register_active_perf_sampler(&st) {
-                                    *st.attached_bpf.lock() = None;
-                                    return Some(Err(e));
-                                }
-                                arm_hw_pmu_if_needed(&st);
-                            }
-                            Ok(0)
-                        }
+        Kind::Perf(owner) => {
+            let st = &owner.state;
+            match cmd {
+                PERF_EVENT_IOC_ENABLE => {
+                    if (arg & !PERF_IOC_FLAG_GROUP) != 0 {
+                        return Some(Err(SyscallError::EINVAL));
                     }
-                    Err(e) => Err(e),
+                    if (arg & PERF_IOC_FLAG_GROUP) != 0 {
+                        st.apply_group_op(PerfEventState::enable);
+                    } else {
+                        st.enable();
+                    }
+                    Ok(0)
                 }
+                PERF_EVENT_IOC_DISABLE => {
+                    if (arg & !PERF_IOC_FLAG_GROUP) != 0 {
+                        return Some(Err(SyscallError::EINVAL));
+                    }
+                    if (arg & PERF_IOC_FLAG_GROUP) != 0 {
+                        st.apply_group_op(PerfEventState::disable);
+                    } else {
+                        st.disable();
+                    }
+                    Ok(0)
+                }
+                PERF_EVENT_IOC_RESET => {
+                    if (arg & !PERF_IOC_FLAG_GROUP) != 0 {
+                        return Some(Err(SyscallError::EINVAL));
+                    }
+                    if (arg & PERF_IOC_FLAG_GROUP) != 0 {
+                        st.apply_group_op(PerfEventState::reset);
+                    } else {
+                        st.reset();
+                    }
+                    Ok(0)
+                }
+                PERF_EVENT_IOC_PAUSE_OUTPUT => {
+                    st.paused_output.store(arg != 0, Ordering::Release);
+                    Ok(0)
+                }
+                PERF_EVENT_IOC_ID => {
+                    if arg == 0 {
+                        return Some(Err(SyscallError::EFAULT));
+                    }
+                    match copy_to_user(arg as *mut u8, &st.id.to_ne_bytes()) {
+                        Ok(()) => Ok(0),
+                        Err(e) => Err(e),
+                    }
+                }
+                PERF_EVENT_IOC_PERIOD => {
+                    if arg == 0 {
+                        return Some(Err(SyscallError::EFAULT));
+                    }
+                    let mut raw = [0u8; 8];
+                    if let Err(e) = copy_from_user(&mut raw, arg as *const u8) {
+                        return Some(Err(e));
+                    }
+                    let new_period = u64::from_ne_bytes(raw);
+                    if new_period == 0 {
+                        return Some(Err(SyscallError::EINVAL));
+                    }
+                    st.sample_period.store(new_period, Ordering::Release);
+                    Ok(0)
+                }
+                PERF_EVENT_IOC_SET_BPF => {
+                    let prog_fd = arg as i32;
+                    match get_bpf_prog_state(prog_fd) {
+                        Ok(prog) => {
+                            let compatible = match prog.prog_type {
+                                BPF_PROG_TYPE_KPROBE => {
+                                    matches!(st.ev_type, PERF_TYPE_KPROBE | PERF_TYPE_UPROBE)
+                                }
+                                BPF_PROG_TYPE_TRACEPOINT => st.ev_type == PERF_TYPE_TRACEPOINT,
+                                BPF_PROG_TYPE_PERF_EVENT => matches!(
+                                    st.ev_type,
+                                    PERF_TYPE_HARDWARE | PERF_TYPE_SOFTWARE | PERF_TYPE_HW_CACHE
+                                ),
+                                _ => false,
+                            };
+                            if !compatible {
+                                Err(SyscallError::EINVAL)
+                            } else {
+                                {
+                                    let mut guard = st.attached_bpf.lock();
+                                    if guard.is_some() {
+                                        return Some(Err(SyscallError::EEXIST));
+                                    }
+                                    *guard = Some(prog);
+                                }
+                                // P1-5: Activate software/hardware perf sampling even when
+                                // the caller attached `BPF_PROG_TYPE_PERF_EVENT` without `mmap`.
+                                if matches!(
+                                    st.ev_type,
+                                    PERF_TYPE_HARDWARE | PERF_TYPE_SOFTWARE | PERF_TYPE_HW_CACHE
+                                ) {
+                                    if let Err(e) = register_active_perf_sampler(st) {
+                                        *st.attached_bpf.lock() = None;
+                                        return Some(Err(e));
+                                    }
+                                    arm_hw_pmu_if_needed(st);
+                                }
+                                Ok(0)
+                            }
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                _ => Err(SyscallError::ENOTTY),
             }
-            _ => Err(SyscallError::ENOTTY),
-        },
+        }
     })
 }
 

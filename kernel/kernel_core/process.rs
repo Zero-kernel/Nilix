@@ -20315,14 +20315,25 @@ pub fn find_live_tid_for_tgid(tgid: ProcessId) -> Option<ProcessId> {
     let table = PROCESS_TABLE.read();
     if let Some(Some(leader)) = table.get(tgid) {
         let p = leader.lock();
-        if p.tgid == tgid && !matches!(p.state, ProcessState::Zombie | ProcessState::Terminated) {
+        if p.tgid == tgid
+            && !matches!(
+                p.state,
+                ProcessState::Provisioning | ProcessState::Zombie | ProcessState::Terminated
+            )
+            && p.memory_space != 0
+        {
             return Some(tgid);
         }
     }
     for (idx, slot) in table.iter().enumerate() {
         if let Some(proc_arc) = slot.as_ref() {
             let p = proc_arc.lock();
-            if p.tgid == tgid && !matches!(p.state, ProcessState::Zombie | ProcessState::Terminated)
+            if p.tgid == tgid
+                && !matches!(
+                    p.state,
+                    ProcessState::Provisioning | ProcessState::Zombie | ProcessState::Terminated
+                )
+                && p.memory_space != 0
             {
                 return Some(idx);
             }
