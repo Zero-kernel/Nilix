@@ -629,27 +629,31 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
                 None
             };
 
-            // Atomically publish the pre-reserved listener FD under the same `proc`
-            // lock so we never leave a committed filter wired to a dropped listener.
-            let installed_listener_fd =
-                if let Some((prepared, fd_res, notif_file)) = listener_staging {
-                    let desc = prepared.finalize(notif_file);
-                    match fd_res.install_with_guard(&mut proc, desc) {
-                        Ok(fd) => Some(fd),
-                        Err(desc) => {
-                            let rolled_back = proc.seccomp_state.pop_last_filter();
-                            proc.seccomp_state.no_new_privs = prev_no_new_privs;
-                            proc.seccomp_state.log_violations = prev_log_violations;
-                            proc.seccomp_installing = false;
-                            drop(proc);
-                            drop(rolled_back);
-                            drop(desc);
-                            return Err(SyscallError::EMFILE);
-                        }
+            // When TSYNC is NOT requested, publish the pre-reserved listener FD
+            // atomically under the same `proc` lock. When TSYNC IS requested, keep
+            // `listener_staging` reserved (invisible to sibling threads) until all
+            // siblings synchronize so a TSYNC failure can roll back cleanly without
+            // exposing or hijacking a live FD in the shared `FilesTable`.
+            let (installed_listener_fd, deferred_listener_staging) = if tsync_siblings.is_some() {
+                (None, listener_staging)
+            } else if let Some((prepared, fd_res, notif_file)) = listener_staging {
+                let desc = prepared.finalize(notif_file);
+                match fd_res.install_with_guard(&mut proc, desc) {
+                    Ok(fd) => (Some(fd), None),
+                    Err(desc) => {
+                        let rolled_back = proc.seccomp_state.pop_last_filter();
+                        proc.seccomp_state.no_new_privs = prev_no_new_privs;
+                        proc.seccomp_state.log_violations = prev_log_violations;
+                        proc.seccomp_installing = false;
+                        drop(proc);
+                        drop(rolled_back);
+                        drop(desc);
+                        return Err(SyscallError::EMFILE);
                     }
-                } else {
-                    None
-                };
+                }
+            } else {
+                (None, None)
+            };
 
             // Issue #109 §4.1: publish active seccomp flag (Release) AFTER the
             // filter is installed and BEFORE releasing the PCB lock.
@@ -667,7 +671,11 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
 
             // Synchronize sibling threads outside caller PCB lock (zero nested PCB locks).
             if let (Some(siblings), Some(ref post_state)) = (tsync_siblings, tsync_post) {
-                for sib_arc in siblings.as_slice() {
+                let mut synced_prev_lens: mm::AdmittedVec<(usize, usize)> =
+                    mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+                let _ = synced_prev_lens.try_reserve_exact(siblings.len());
+                let mut tsync_err: Option<Result<usize, SyscallError>> = None;
+                for (sib_idx, sib_arc) in siblings.as_slice().iter().enumerate() {
                     let mut sib = sib_arc.lock();
                     if sib.state != crate::process::ProcessState::Zombie
                         && sib.state != crate::process::ProcessState::Terminated
@@ -675,28 +683,74 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
                         if !sib.seccomp_state.is_ancestor_of(post_state) {
                             let sib_pid = sib.pid;
                             drop(sib);
-                            if let Some(fd) = installed_listener_fd {
-                                let leaked = proc_arc.lock().remove_fd(fd);
-                                drop(leaked);
-                            }
-                            if tsync_esrch {
-                                return Err(SyscallError::ESRCH);
-                            }
-                            return Ok(sib_pid);
+                            tsync_err = Some(if tsync_esrch {
+                                Err(SyscallError::ESRCH)
+                            } else {
+                                Ok(sib_pid)
+                            });
+                            break;
                         }
+                        let prev_len = sib.seccomp_state.filter_count();
                         if sib.seccomp_state.sync_from(post_state).is_err() {
                             drop(sib);
-                            if let Some(fd) = installed_listener_fd {
-                                let leaked = proc_arc.lock().remove_fd(fd);
-                                drop(leaked);
-                            }
-                            return Err(SyscallError::ENOMEM);
+                            tsync_err = Some(Err(SyscallError::ENOMEM));
+                            break;
                         }
+                        let _ = synced_prev_lens.try_push((sib_idx, prev_len));
                         sib.sync_seccomp_or_pledge_flag();
                         sib.seccomp_generation = sib.seccomp_generation.saturating_add(1);
                     }
                 }
+                if let Some(err_outcome) = tsync_err {
+                    // Roll back only the exact filters appended to live synced siblings
+                    // and the caller, dropping every popped filter strictly outside PCB locks.
+                    for &(sib_idx, prev_len) in synced_prev_lens.as_slice() {
+                        let sib_arc = &siblings.as_slice()[sib_idx];
+                        loop {
+                            let popped = {
+                                let mut sib = sib_arc.lock();
+                                if sib.seccomp_state.filter_count() > prev_len {
+                                    let r = sib.seccomp_state.pop_last_filter();
+                                    sib.sync_seccomp_or_pledge_flag();
+                                    r
+                                } else {
+                                    None
+                                }
+                            };
+                            if popped.is_none() {
+                                break;
+                            }
+                            drop(popped);
+                        }
+                    }
+                    let caller_rolled = {
+                        let mut p = proc_arc.lock();
+                        let r = p.seccomp_state.pop_last_filter();
+                        p.seccomp_state.no_new_privs = prev_no_new_privs;
+                        p.seccomp_state.log_violations = prev_log_violations;
+                        p.sync_seccomp_or_pledge_flag();
+                        r
+                    };
+                    drop(caller_rolled);
+                    drop(deferred_listener_staging);
+                    return err_outcome;
+                }
             }
+
+            let final_listener_fd = if let Some(fd) = installed_listener_fd {
+                Some(fd)
+            } else if let Some((prepared, fd_res, notif_file)) = deferred_listener_staging {
+                let desc = prepared.finalize(notif_file);
+                match fd_res.install(desc) {
+                    Ok(fd) => Some(fd),
+                    Err(desc) => {
+                        drop(desc);
+                        return Err(SyscallError::EMFILE);
+                    }
+                }
+            } else {
+                None
+            };
 
             klog!(
                 Info,
@@ -705,7 +759,7 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
                 total_filters
             );
 
-            if let Some(listener_fd) = installed_listener_fd {
+            if let Some(listener_fd) = final_listener_fd {
                 return Ok(listener_fd as usize);
             }
             Ok(0)

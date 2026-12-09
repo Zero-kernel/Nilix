@@ -1685,7 +1685,18 @@ pub fn pending_fatal_signal(pid: ProcessId) -> Option<u8> {
     None
 }
 
-/// Check actionable catchable signals through an already-held PCB guard.
+/// Returns `true` iff `SIGKILL` (or `pending_kill` fatal-abort) is pending for
+/// `pid`, matching Linux `fatal_signal_pending()` / `TASK_KILLABLE` semantics
+/// (e.g. `SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV`).
+pub fn has_pending_sigkill(pid: ProcessId) -> bool {
+    let Some(arc) = process::get_process(pid) else {
+        return false;
+    };
+    let proc = arc.lock();
+    proc.pending_kill
+        .load(core::sync::atomic::Ordering::Acquire)
+        || (proc.wait_pending_bits() & Signal::SIGKILL.bit()) != 0
+}
 /// Only the `SignalTable` leaf lock is taken. Defaults remain actionable during a handler;
 /// caught signals follow the existing no-nested-handler-frame policy.
 ///

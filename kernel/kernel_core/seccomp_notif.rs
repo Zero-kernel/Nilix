@@ -733,20 +733,20 @@ fn install_addfd_in_current_tracee(
             None
         };
         let mut rejected_fd: Option<FileDescriptor> = None;
+        let mut cap_grant = None;
         let outcome = {
             let mut proc = proc_arc.lock();
-            if let Some(ref res) = cap_res {
-                detached.set_cap_id(res.cap_id());
+            if let (Some(cap_entry), Some(res)) = (cap_entry_opt.take(), cap_res.take()) {
+                let new_cap_id = res.cap_id();
+                let grant = res.install(cap_entry);
+                detached.set_cap_id(new_cap_id);
+                cap_grant = Some(grant);
             }
             match fd_res.install_with_guard(&mut proc, detached) {
-                Ok(fd) => {
-                    if let (Some(cap_entry), Some(res)) = (cap_entry_opt.take(), cap_res.take()) {
-                        let grant = res.install(cap_entry);
-                        let _ = grant.audit();
-                    }
-                    Ok(fd)
-                }
+                Ok(fd) => Ok(fd),
                 Err(desc) => {
+                    proc.decrement_fd_cap(desc.as_ref());
+                    cap_grant = None;
                     rejected_fd = Some(desc);
                     Err(SyscallError::EMFILE)
                 }
@@ -754,6 +754,9 @@ fn install_addfd_in_current_tracee(
         };
         drop(cap_res);
         drop(rejected_fd);
+        if let Some(grant) = cap_grant {
+            let _ = grant.audit();
+        }
         return outcome;
     }
 
@@ -784,21 +787,21 @@ fn install_addfd_in_current_tracee(
 
     let epoll_active = crate::epoll::has_active_instances();
     let mut rejected_fd: Option<FileDescriptor> = None;
+    let mut cap_grant = None;
     let outcome = {
         let mut proc = proc_arc.lock();
         if target_newfd >= proc.effective_fd_limit() {
             rejected_fd = Some(detached);
             Err(SyscallError::EBADF)
         } else {
-            if let Some(ref res) = cap_res {
-                detached.set_cap_id(res.cap_id());
+            if let (Some(cap_entry), Some(res)) = (cap_entry_opt.take(), cap_res.take()) {
+                let new_cap_id = res.cap_id();
+                let grant = res.install(cap_entry);
+                detached.set_cap_id(new_cap_id);
+                cap_grant = Some(grant);
             }
             match proc.replace_fd_charged_with_cloexec(target_newfd, detached, cloexec) {
                 Ok(removed) => {
-                    if let (Some(cap_entry), Some(res)) = (cap_entry_opt.take(), cap_res.take()) {
-                        let grant = res.install(cap_entry);
-                        let _ = grant.audit();
-                    }
                     let tgid = proc.tgid;
                     let detach = if epoll_active {
                         removed.as_ref().and_then(|d| {
@@ -814,6 +817,8 @@ fn install_addfd_in_current_tracee(
                     Ok((removed, detach, tgid))
                 }
                 Err(rejected) => {
+                    proc.decrement_fd_cap(rejected.as_ref());
+                    cap_grant = None;
                     rejected_fd = Some(rejected);
                     Err(SyscallError::EMFILE)
                 }
@@ -822,6 +827,9 @@ fn install_addfd_in_current_tracee(
     };
     drop(cap_res);
     drop(rejected_fd);
+    if let Some(grant) = cap_grant {
+        let _ = grant.audit();
+    }
     let (displaced_fd, detach_info, owner_tgid) = outcome?;
     if let Some((tgid, wk, write_end)) = detach_info {
         crate::epoll::detach_watches_for_closed_fd(tgid, wk, write_end);
@@ -1084,13 +1092,18 @@ pub fn handle_seccomp_user_notif(
         if listener.is_closed() {
             return UserNotifOutcome::Return(SyscallError::ENOSYS.as_i64());
         }
-        if crate::process::wait_should_abort(pid)
-            || crate::signal::pending_fatal_signal(pid).is_some()
-        {
+        // Linux `SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV`: once the notification
+        // has been received (`is_sent`), only `TASK_KILLABLE` events (`SIGKILL` /
+        // `exit_group` / `ExecHandoff` abort) may interrupt the tracee; both
+        // catchable and default-terminate signals (e.g. SIGTERM/SIGINT) are
+        // deferred until the supervisor finishes or closes the listener.
+        if crate::process::wait_should_abort(pid) || crate::signal::has_pending_sigkill(pid) {
             return UserNotifOutcome::Interrupted;
         }
         let has_deliverable = crate::signal::has_deliverable_signal(pid);
-        if (!is_sent || !listener.wait_killable_recv) && has_deliverable {
+        if (!is_sent || !listener.wait_killable_recv)
+            && (has_deliverable || crate::signal::pending_fatal_signal(pid).is_some())
+        {
             return UserNotifOutcome::Interrupted;
         }
 
