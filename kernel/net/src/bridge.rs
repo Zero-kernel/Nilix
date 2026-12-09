@@ -626,6 +626,18 @@ pub fn lookup_bridge_by_index(ns_id: u64, ifindex: u32) -> Result<BridgeLinkSnap
     BridgeRegistry::snapshot_bridge(br)
 }
 
+/// Copy the bridge interface name for `(ns_id, ifindex)` into `out` without heap allocation.
+pub fn copy_bridge_name(ns_id: u64, ifindex: u32, out: &mut [u8; 16]) -> usize {
+    let reg = BRIDGE_REGISTRY.read();
+    let Some(br) = reg.bridges.get(&ifindex).filter(|b| b.net_ns_id == ns_id) else {
+        return 0;
+    };
+    let bytes = br.name.as_bytes();
+    let n = bytes.len().min(15);
+    out[..n].copy_from_slice(&bytes[..n]);
+    n
+}
+
 /// Look up a bridge snapshot in `ns_id` by interface name.
 pub fn lookup_bridge_by_name(ns_id: u64, name: &str) -> Result<BridgeLinkSnapshot, BridgeError> {
     let reg = BRIDGE_REGISTRY.read();

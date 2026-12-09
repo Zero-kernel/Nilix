@@ -98,6 +98,7 @@ pub mod ipv4;
 pub mod ipv6;
 pub mod mld;
 pub mod nat;
+pub mod nftables;
 pub mod packet_sock;
 mod pci;
 pub mod route;

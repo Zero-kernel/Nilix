@@ -65,6 +65,13 @@ use crate::ipv6::{
     parse_ipv6, parse_ndp_neighbor_solicitation, Ipv6Addr, Ipv6Error, ICMPV6_TYPE_ECHO_REQUEST,
     ICMPV6_TYPE_NEIGHBOR_SOLICITATION, IPV6_NEXT_ICMPV6, IPV6_NEXT_TCP, IPV6_NEXT_UDP,
 };
+use crate::nftables::{
+    ct_decision_to_nft_bits, current_generation as nft_current_generation,
+    evaluate_hook as nft_evaluate_hook, has_active_hooks as nft_has_active_hooks,
+    has_active_hooks_for_ns as nft_has_active_hooks_for_ns, NftPacket, NftVerdict, NFPROTO_IPV4,
+    NFPROTO_IPV6, NF_INET_FORWARD, NF_INET_LOCAL_IN, NF_INET_LOCAL_OUT, NF_INET_POST_ROUTING,
+    NF_INET_PRE_ROUTING,
+};
 use crate::route::{
     Ipv4RouteEntry, Ipv6RouteEntry, RouteError, RouteLookupV4, RouteLookupV6, RouteTable,
     DEFAULT_ETH_MTU, DEFAULT_LO_MTU, IFF_BROADCAST, IFF_MULTICAST, IFF_RUNNING, IFF_UP,
@@ -242,6 +249,8 @@ pub struct PreparedReply {
     egress_class: PreparedEgressClass,
     deferred_ct: DeferredCt,
     is_firewall_reject: bool,
+    out_ifindex: u32,
+    nft_gen: Option<u64>,
 }
 
 /// Firewall semantics for the final prepared-frame policy recheck.
@@ -295,12 +304,24 @@ impl PreparedReply {
             egress_class: PreparedEgressClass::IngressReply,
             deferred_ct: DeferredCt::None,
             is_firewall_reject: false,
+            out_ifindex: crate::route::IFINDEX_ETH0,
+            nft_gen: None,
         }
     }
 
     fn with_firewall_reject(mut self) -> Self {
         self.is_firewall_reject = true;
         self
+    }
+
+    #[inline]
+    fn set_out_ifindex(&mut self, ifindex: u32) {
+        self.out_ifindex = ifindex;
+    }
+
+    #[inline]
+    fn mark_nft_checked(&mut self, gen: u64) {
+        self.nft_gen = Some(gen);
     }
 
     /// Preserve direct-egress firewall semantics across an ARP-miss park.
@@ -470,6 +491,632 @@ pub enum DropReason {
     PolicyDenied,
 }
 
+/// Zero-allocation stack buffer holding a resolved interface name (`IFNAMSIZ`).
+struct NftIfnameBuf {
+    buf: [u8; 16],
+    len: usize,
+}
+
+impl NftIfnameBuf {
+    #[inline]
+    fn resolve(ns_id: u64, ifindex: u32) -> Self {
+        let mut out = Self {
+            buf: [0u8; 16],
+            len: 0,
+        };
+        if ifindex == 0 {
+            return out;
+        }
+        if ifindex == crate::route::IFINDEX_LO {
+            out.buf[..2].copy_from_slice(b"lo");
+            out.len = 2;
+            return out;
+        }
+        if ifindex == crate::route::IFINDEX_ETH0 {
+            out.buf[..4].copy_from_slice(b"eth0");
+            out.len = 4;
+            return out;
+        }
+        if crate::veth::is_veth_ifindex(ifindex) {
+            out.len = crate::veth::copy_veth_name(ns_id, ifindex, &mut out.buf);
+        } else if crate::bridge::is_bridge_ifindex(ifindex) {
+            out.len = crate::bridge::copy_bridge_name(ns_id, ifindex, &mut out.buf);
+        } else if crate::vlan::is_vlan_ifindex(ifindex) {
+            if let Ok(snap) = crate::vlan::lookup_vlan_by_index(ns_id, ifindex) {
+                let bytes = snap.name_str().as_bytes();
+                let n = bytes.len().min(15);
+                out.buf[..n].copy_from_slice(&bytes[..n]);
+                out.len = n;
+            }
+        } else if crate::tuntap::is_tuntap_ifindex(ifindex) {
+            out.len = crate::tuntap::copy_tuntap_name(ns_id, ifindex, &mut out.buf);
+        }
+        out
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+#[inline]
+fn eth_header_bytes(eth_hdr: &EthHeader) -> [u8; ETH_HEADER_SIZE] {
+    let mut out = [0u8; ETH_HEADER_SIZE];
+    out[0..6].copy_from_slice(&eth_hdr.dst.0);
+    out[6..12].copy_from_slice(&eth_hdr.src.0);
+    out[12..14].copy_from_slice(&eth_hdr.ethertype.to_be_bytes());
+    out
+}
+
+/// Evaluate an `nf_tables` hook on a zero-copy split `(l3_hdr, l4)` IPv4 packet.
+/// Zero-cost fast path (`Acquire` atomic load) when no base chains are active.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn nft_check_ipv4_split(
+    ns_id: u64,
+    hook: u32,
+    l3_hdr: &[u8],
+    l4: &[u8],
+    ll: &[u8],
+    l4_proto: u8,
+    iif: u32,
+    oif: u32,
+    ct: Option<crate::conntrack::CtDecision>,
+) -> NftVerdict {
+    if !nft_has_active_hooks() {
+        return NftVerdict::Accept;
+    }
+    let iif_buf = NftIfnameBuf::resolve(ns_id, iif);
+    let oif_buf = NftIfnameBuf::resolve(ns_id, oif);
+    let pkt = NftPacket {
+        family: NFPROTO_IPV4,
+        l3_hdr,
+        l4,
+        ll,
+        l4_proto,
+        iif,
+        oif,
+        iifname: iif_buf.as_str(),
+        oifname: oif_buf.as_str(),
+        mark: 0,
+        ct_state_bits: ct_decision_to_nft_bits(ct),
+    };
+    nft_evaluate_hook(ns_id, hook, &pkt)
+}
+
+/// Evaluate an `nf_tables` hook on an already-serialized exact-length IPv4 slice.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn nft_check_ipv4_slice(
+    ns_id: u64,
+    hook: u32,
+    l3_exact: &[u8],
+    l4_offset: usize,
+    ll: &[u8],
+    l4_proto: u8,
+    iif: u32,
+    oif: u32,
+    ct: Option<crate::conntrack::CtDecision>,
+) -> NftVerdict {
+    if !nft_has_active_hooks() {
+        return NftVerdict::Accept;
+    }
+    let split = l4_offset.min(l3_exact.len());
+    nft_check_ipv4_split(
+        ns_id,
+        hook,
+        &l3_exact[..split],
+        &l3_exact[split..],
+        ll,
+        l4_proto,
+        iif,
+        oif,
+        ct,
+    )
+}
+
+/// Evaluate an `nf_tables` hook from parsed IPv4 header fields + full L4 payload
+/// with zero truncation (builds a 20-byte IPv4 header on the stack and borrows `l4_payload` directly).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn nft_check_ipv4_parts(
+    ns_id: u64,
+    hook: u32,
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    proto: Ipv4Proto,
+    ttl: u8,
+    l4_payload: &[u8],
+    ll: &[u8],
+    iif: u32,
+    oif: u32,
+    ct: Option<crate::conntrack::CtDecision>,
+) -> NftVerdict {
+    if !nft_has_active_hooks() {
+        return NftVerdict::Accept;
+    }
+    let hdr = build_ipv4_header(
+        src_ip,
+        dst_ip,
+        proto,
+        l4_payload.len().min(u16::MAX as usize) as u16,
+        ttl.max(1),
+    );
+    nft_check_ipv4_split(ns_id, hook, &hdr, l4_payload, ll, proto as u8, iif, oif, ct)
+}
+
+/// Validate an IPv6 packet slice, trim any trailing L2 Ethernet padding to the
+/// exact IPv6 payload length (`40 + payload_len`), and unwrap an optional
+/// Hop-by-Hop extension header to return `(l3_exact, l4_offset, upper_next)`.
+fn unwrap_ipv6_for_nft(ip6_bytes: &[u8]) -> Option<(&[u8], usize, u8)> {
+    let (ip6_hdr, payload) = parse_ipv6(ip6_bytes).ok()?;
+    let exact_len = crate::ipv6::IPV6_HEADER_LEN.checked_add(usize::from(ip6_hdr.payload_len))?;
+    let l3_exact = ip6_bytes.get(..exact_len)?;
+    let (upper_next, l4_off) = if ip6_hdr.next_header == crate::ipv6::IPV6_NEXT_HOP_BY_HOP {
+        match crate::ipv6::strip_hop_by_hop_header_with_ra(ip6_hdr.next_header, payload) {
+            Ok((next, upper, _)) => (
+                next,
+                crate::ipv6::IPV6_HEADER_LEN + payload.len().saturating_sub(upper.len()),
+            ),
+            Err(_) => (ip6_hdr.next_header, crate::ipv6::IPV6_HEADER_LEN),
+        }
+    } else {
+        (ip6_hdr.next_header, crate::ipv6::IPV6_HEADER_LEN)
+    };
+    Some((l3_exact, l4_off, upper_next))
+}
+
+/// Evaluate an `nf_tables` hook on an exact-length IPv6 packet slice.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn nft_check_ipv6_slice(
+    ns_id: u64,
+    hook: u32,
+    l3_exact: &[u8],
+    l4_offset: usize,
+    ll: &[u8],
+    l4_proto: u8,
+    iif: u32,
+    oif: u32,
+) -> NftVerdict {
+    if !nft_has_active_hooks() {
+        return NftVerdict::Accept;
+    }
+    let split = l4_offset.min(l3_exact.len());
+    let iif_buf = NftIfnameBuf::resolve(ns_id, iif);
+    let oif_buf = NftIfnameBuf::resolve(ns_id, oif);
+    let pkt = NftPacket {
+        family: NFPROTO_IPV6,
+        l3_hdr: &l3_exact[..split],
+        l4: &l3_exact[split..],
+        ll,
+        l4_proto,
+        iif,
+        oif,
+        iifname: iif_buf.as_str(),
+        oifname: oif_buf.as_str(),
+        mark: 0,
+        ct_state_bits: 0,
+    };
+    nft_evaluate_hook(ns_id, hook, &pkt)
+}
+
+#[inline]
+fn nft_allows_ipv6_egress(ns_id: u64, ip6_bytes: &[u8], ll: &[u8], oif: u32) -> bool {
+    if !nft_has_active_hooks() {
+        return true;
+    }
+    let Some((l3_exact, l4_off, upper_next)) = unwrap_ipv6_for_nft(ip6_bytes) else {
+        return false;
+    };
+    matches!(
+        nft_check_ipv6_slice(
+            ns_id,
+            NF_INET_LOCAL_OUT,
+            l3_exact,
+            l4_off,
+            ll,
+            upper_next,
+            0,
+            oif
+        ),
+        NftVerdict::Accept
+    ) && matches!(
+        nft_check_ipv6_slice(
+            ns_id,
+            NF_INET_POST_ROUTING,
+            l3_exact,
+            l4_off,
+            ll,
+            upper_next,
+            0,
+            oif
+        ),
+        NftVerdict::Accept
+    )
+}
+
+#[inline]
+fn nft_allows_ipv6_ingress(ns_id: u64, ip6_bytes: &[u8], ll: &[u8], iif: u32) -> bool {
+    if !nft_has_active_hooks() {
+        return true;
+    }
+    let Some((l3_exact, l4_off, upper_next)) = unwrap_ipv6_for_nft(ip6_bytes) else {
+        return false;
+    };
+    matches!(
+        nft_check_ipv6_slice(
+            ns_id,
+            NF_INET_PRE_ROUTING,
+            l3_exact,
+            l4_off,
+            ll,
+            upper_next,
+            iif,
+            0
+        ),
+        NftVerdict::Accept
+    ) && matches!(
+        nft_check_ipv6_slice(
+            ns_id,
+            NF_INET_LOCAL_IN,
+            l3_exact,
+            l4_off,
+            ll,
+            upper_next,
+            iif,
+            0
+        ),
+        NftVerdict::Accept
+    )
+}
+
+/// Translate an ingress IPv4 `nf_tables` verdict into `Option<ProcessResult>`,
+/// generating a rate-limited ICMP Destination Unreachable or TCP RST reply on
+/// `NftVerdict::Reject` (matching Linux `nft_reject_ipv4` / RFC 9293 semantics).
+#[allow(clippy::too_many_arguments)]
+fn apply_nft_ipv4_verdict(
+    verdict: NftVerdict,
+    proto: Option<Ipv4Proto>,
+    ip_hdr: &Ipv4Header,
+    eth_hdr: &EthHeader,
+    our_mac: EthAddr,
+    l4_bytes: &[u8],
+    now_ms: u64,
+) -> Option<ProcessResult> {
+    match verdict {
+        NftVerdict::Accept => None,
+        NftVerdict::Drop => Some(ProcessResult::Dropped(DropReason::Firewall {
+            rule_id: None,
+            rejected: false,
+        })),
+        NftVerdict::Reject {
+            reject_type,
+            icmp_code,
+        } => {
+            if ip_hdr.dst.is_broadcast()
+                || ip_hdr.dst.is_multicast()
+                || ip_hdr.src.is_broadcast()
+                || ip_hdr.src.is_multicast()
+                || ip_hdr.src.is_unspecified()
+            {
+                return Some(ProcessResult::Dropped(DropReason::Firewall {
+                    rule_id: None,
+                    rejected: true,
+                }));
+            }
+            // NFT_REJECT_TCP_RST (1): emit TCP RST ONLY for non-RST TCP segments;
+            // non-TCP packets are silently dropped without falling back to ICMP.
+            if reject_type == 1 {
+                if proto == Some(Ipv4Proto::Tcp) && ICMP_RATE_LIMITER.allow(now_ms) {
+                    if let Ok(tcp_hdr) = parse_tcp_header(l4_bytes) {
+                        let hdr_len = tcp_hdr.header_len();
+                        if (tcp_hdr.flags & TCP_FLAG_RST) == 0
+                            && l4_bytes.len() >= hdr_len
+                            && hdr_len >= TCP_HEADER_MIN_LEN
+                        {
+                            let tcp_payload = &l4_bytes[hdr_len..];
+                            let is_ack = tcp_hdr.flags & TCP_FLAG_ACK != 0;
+                            let is_syn = tcp_hdr.flags & TCP_FLAG_SYN != 0;
+                            let is_fin = tcp_hdr.flags & TCP_FLAG_FIN != 0;
+                            let (seq_num, ack_num, flags) = if is_ack {
+                                (tcp_hdr.ack_num, 0, TCP_FLAG_RST)
+                            } else {
+                                let mut seg_len = tcp_payload.len() as u32;
+                                if is_syn {
+                                    seg_len = seg_len.wrapping_add(1);
+                                }
+                                if is_fin {
+                                    seg_len = seg_len.wrapping_add(1);
+                                }
+                                (
+                                    0,
+                                    tcp_hdr.seq_num.wrapping_add(seg_len),
+                                    TCP_FLAG_RST | TCP_FLAG_ACK,
+                                )
+                            };
+                            let rst_segment = build_tcp_segment(
+                                ip_hdr.dst,
+                                ip_hdr.src,
+                                tcp_hdr.dst_port,
+                                tcp_hdr.src_port,
+                                seq_num,
+                                ack_num,
+                                flags,
+                                0,
+                                &[],
+                            );
+                            if !rst_segment.is_empty() {
+                                let ip_reply = build_ipv4_header(
+                                    ip_hdr.dst,
+                                    ip_hdr.src,
+                                    Ipv4Proto::Tcp,
+                                    rst_segment.len() as u16,
+                                    64,
+                                );
+                                let frame = build_ethernet_frame_from_parts(
+                                    eth_hdr.src,
+                                    our_mac,
+                                    ETHERTYPE_IPV4,
+                                    &[&ip_reply, &rst_segment],
+                                );
+                                if !frame.is_empty() {
+                                    return Some(ProcessResult::Reply(
+                                        PreparedReply::new(frame).with_firewall_reject(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                return Some(ProcessResult::Dropped(DropReason::Firewall {
+                    rule_id: None,
+                    rejected: true,
+                }));
+            }
+            // RFC 1122 §3.2.2: never send ICMP errors in response to ICMP error messages.
+            if proto == Some(Ipv4Proto::Icmp)
+                && matches!(l4_bytes.first().copied(), Some(3 | 4 | 5 | 11 | 12))
+            {
+                return Some(ProcessResult::Dropped(DropReason::Firewall {
+                    rule_id: None,
+                    rejected: true,
+                }));
+            }
+            // Translate ICMPX inet reject codes (0=NO_ROUTE, 1=PORT_UNREACH, 2=HOST_UNREACH,
+            // 3=ADMIN_PROHIBITED) to IPv4 ICMP wire codes.
+            let wire_code = if reject_type == 2 {
+                match icmp_code.unwrap_or(1) {
+                    0 => 0,  // ICMP_NET_UNREACH
+                    1 => 3,  // ICMP_PORT_UNREACH
+                    2 => 1,  // ICMP_HOST_UNREACH
+                    3 => 13, // ICMP_PKT_FILTERED
+                    _ => 3,
+                }
+            } else {
+                icmp_code.unwrap_or(3) // ICMP_PORT_UNREACH
+            };
+            let quoted = build_original_ip_for_reject(ip_hdr, l4_bytes);
+            if quoted.is_empty() {
+                return Some(ProcessResult::Dropped(DropReason::Firewall {
+                    rule_id: None,
+                    rejected: true,
+                }));
+            }
+            let Ok(icmp) = build_dest_unreachable_limited(wire_code, &quoted, now_ms) else {
+                return Some(ProcessResult::Dropped(DropReason::Firewall {
+                    rule_id: None,
+                    rejected: true,
+                }));
+            };
+            if !icmp_control_allowed(
+                lsm::NetControlOp::IcmpError,
+                ip_hdr.dst,
+                ip_hdr.src,
+                ICMP_TYPE_DEST_UNREACHABLE,
+                wire_code,
+            ) {
+                return Some(ProcessResult::Dropped(DropReason::PolicyDenied));
+            }
+            let ip_reply = build_ipv4_header(
+                ip_hdr.dst,
+                ip_hdr.src,
+                Ipv4Proto::Icmp,
+                icmp.len() as u16,
+                64,
+            );
+            let frame = build_ethernet_frame_from_parts(
+                eth_hdr.src,
+                our_mac,
+                ETHERTYPE_IPV4,
+                &[&ip_reply, &icmp],
+            );
+            if frame.is_empty() {
+                return Some(ProcessResult::Dropped(DropReason::Firewall {
+                    rule_id: None,
+                    rejected: true,
+                }));
+            }
+            Some(ProcessResult::Reply(
+                PreparedReply::new(frame).with_firewall_reject(),
+            ))
+        }
+    }
+}
+
+/// Translate an ingress IPv6 `nf_tables` verdict into `Option<ProcessResult>`,
+/// emitting a rate-limited ICMPv6 Destination Unreachable or TCPv6 RST on `Reject`.
+#[allow(clippy::too_many_arguments)]
+fn apply_nft_ipv6_verdict(
+    verdict: NftVerdict,
+    ip6_hdr: &crate::ipv6::Ipv6Header,
+    eth_hdr: &EthHeader,
+    our_mac: EthAddr,
+    l3_exact: &[u8],
+    upper_next: u8,
+    l4_bytes: &[u8],
+    now_ms: u64,
+) -> Option<ProcessResult> {
+    match verdict {
+        NftVerdict::Accept => None,
+        NftVerdict::Drop => Some(ProcessResult::Dropped(DropReason::Firewall {
+            rule_id: None,
+            rejected: false,
+        })),
+        NftVerdict::Reject {
+            reject_type,
+            icmp_code,
+        } => {
+            if ip6_hdr.dst.is_multicast()
+                || ip6_hdr.src.is_multicast()
+                || ip6_hdr.src.is_unspecified()
+                || !ICMP_RATE_LIMITER.allow(now_ms)
+            {
+                return Some(ProcessResult::Dropped(DropReason::Firewall {
+                    rule_id: None,
+                    rejected: true,
+                }));
+            }
+            // NFT_REJECT_TCP_RST (1): emit TCPv6 RST ONLY for non-RST TCP segments;
+            // non-TCP packets drop silently without falling back to ICMPv6.
+            if reject_type == 1 {
+                if upper_next == IPV6_NEXT_TCP {
+                    if let Ok(tcp_hdr) = parse_tcp_header(l4_bytes) {
+                        let hdr_len = tcp_hdr.header_len();
+                        if (tcp_hdr.flags & TCP_FLAG_RST) == 0
+                            && l4_bytes.len() >= hdr_len
+                            && hdr_len >= TCP_HEADER_MIN_LEN
+                        {
+                            let tcp_payload = &l4_bytes[hdr_len..];
+                            let is_ack = tcp_hdr.flags & TCP_FLAG_ACK != 0;
+                            let is_syn = tcp_hdr.flags & TCP_FLAG_SYN != 0;
+                            let is_fin = tcp_hdr.flags & TCP_FLAG_FIN != 0;
+                            let (seq_num, ack_num, flags) = if is_ack {
+                                (tcp_hdr.ack_num, 0, TCP_FLAG_RST)
+                            } else {
+                                let mut seg_len = tcp_payload.len() as u32;
+                                if is_syn {
+                                    seg_len = seg_len.wrapping_add(1);
+                                }
+                                if is_fin {
+                                    seg_len = seg_len.wrapping_add(1);
+                                }
+                                (
+                                    0,
+                                    tcp_hdr.seq_num.wrapping_add(seg_len),
+                                    TCP_FLAG_RST | TCP_FLAG_ACK,
+                                )
+                            };
+                            let mut rst = [0u8; TCP_HEADER_MIN_LEN];
+                            rst[0..2].copy_from_slice(&tcp_hdr.dst_port.to_be_bytes());
+                            rst[2..4].copy_from_slice(&tcp_hdr.src_port.to_be_bytes());
+                            rst[4..8].copy_from_slice(&seq_num.to_be_bytes());
+                            rst[8..12].copy_from_slice(&ack_num.to_be_bytes());
+                            rst[12] = 0x50; // data offset = 5 (20 bytes)
+                            rst[13] = flags;
+                            let csum = crate::ipv6::compute_ipv6_upper_checksum(
+                                ip6_hdr.dst,
+                                ip6_hdr.src,
+                                IPV6_NEXT_TCP,
+                                &rst,
+                            );
+                            rst[16..18].copy_from_slice(&csum.to_be_bytes());
+                            let ip6_reply = build_ipv6_header(
+                                ip6_hdr.dst,
+                                ip6_hdr.src,
+                                IPV6_NEXT_TCP,
+                                rst.len() as u16,
+                                64,
+                                0,
+                                0,
+                            );
+                            if let Ok(frame) = try_build_ethernet_frame_from_parts(
+                                eth_hdr.src,
+                                our_mac,
+                                ETHERTYPE_IPV6,
+                                &[&ip6_reply, &rst],
+                            ) {
+                                return Some(ProcessResult::Reply(
+                                    PreparedReply::new(frame).with_firewall_reject(),
+                                ));
+                            }
+                        }
+                    }
+                }
+                return Some(ProcessResult::Dropped(DropReason::Firewall {
+                    rule_id: None,
+                    rejected: true,
+                }));
+            }
+            // RFC 4443 §2.4(e): never send ICMPv6 errors in response to ICMPv6 error or Redirect messages.
+            if upper_next == IPV6_NEXT_ICMPV6
+                && l4_bytes
+                    .first()
+                    .copied()
+                    .is_none_or(|t| t < 128 || t == 137)
+            {
+                return Some(ProcessResult::Dropped(DropReason::Firewall {
+                    rule_id: None,
+                    rejected: true,
+                }));
+            }
+            // Translate ICMPX inet reject codes (0=NO_ROUTE, 1=PORT_UNREACH, 2=HOST_UNREACH,
+            // 3=ADMIN_PROHIBITED) to ICMPv6 wire codes (default: 4 = ICMPV6_PORT_UNREACH).
+            let wire_code = if reject_type == 2 {
+                match icmp_code.unwrap_or(1) {
+                    0 => 0, // ICMPV6_NOROUTE
+                    1 => 4, // ICMPV6_PORT_UNREACH
+                    2 => 3, // ICMPV6_ADDR_UNREACH
+                    3 => 1, // ICMPV6_ADM_PROHIBITED
+                    _ => 4,
+                }
+            } else {
+                icmp_code.unwrap_or(4) // ICMPV6_PORT_UNREACH
+            };
+            // ICMPv6 Destination Unreachable (RFC 4443 §3.1: type=1, code, csum, 4 unused, invoking pkt).
+            let copy_len = l3_exact.len().min(1232);
+            let icmp_len = 8 + copy_len;
+            if let Ok(mut icmp6) = WirePacket::try_zeroed(icmp_len) {
+                let buf = icmp6.as_mut_slice();
+                buf[0] = crate::ipv6::ICMPV6_TYPE_DEST_UNREACHABLE;
+                buf[1] = wire_code;
+                buf[8..8 + copy_len].copy_from_slice(&l3_exact[..copy_len]);
+                let csum = crate::ipv6::compute_ipv6_upper_checksum(
+                    ip6_hdr.dst,
+                    ip6_hdr.src,
+                    IPV6_NEXT_ICMPV6,
+                    buf,
+                );
+                buf[2..4].copy_from_slice(&csum.to_be_bytes());
+                let ip6_reply = build_ipv6_header(
+                    ip6_hdr.dst,
+                    ip6_hdr.src,
+                    IPV6_NEXT_ICMPV6,
+                    icmp_len as u16,
+                    64,
+                    0,
+                    0,
+                );
+                if let Ok(frame) = try_build_ethernet_frame_from_parts(
+                    eth_hdr.src,
+                    our_mac,
+                    ETHERTYPE_IPV6,
+                    &[&ip6_reply, icmp6.as_slice()],
+                ) {
+                    return Some(ProcessResult::Reply(
+                        PreparedReply::new(frame).with_firewall_reject(),
+                    ));
+                }
+            }
+            Some(ProcessResult::Dropped(DropReason::Firewall {
+                rule_id: None,
+                rejected: true,
+            }))
+        }
+    }
+}
+
 /// Mediate a kernel-generated ICMP reply through the LSM
 /// control-plane hook. `src_ip`/`dst_ip` are the reply's addresses.
 #[inline]
@@ -601,11 +1248,52 @@ pub fn process_frame(
     // Route to protocol handler
     let mut result = match eth_hdr.ethertype {
         ETHERTYPE_IPV4 => {
-            // When NAT or IPv4 forwarding is active in this namespace, validate
-            // the incoming IPv4 packet BEFORE PREROUTING NAT (preventing checksum
-            // forgery on corrupt packets), fail closed on OOM or NAT drop, and
-            // commit any pending DNAT binding only after firewall acceptance.
-            if crate::nat::has_nat_or_forward(net_ns_id.0) {
+            // Validate IPv4 header and enforce nf_tables NF_INET_PRE_ROUTING
+            // BEFORE PREROUTING NAT and the local-vs-forward split so forwarded
+            // and DNAT'd packets can never bypass PRE_ROUTING.
+            let pre_verdict_result = if nft_has_active_hooks() {
+                match parse_ipv4(eth_payload) {
+                    Ok((pre_hdr, _, _pre_l4)) => {
+                        let exact_len = usize::from(pre_hdr.total_len).min(eth_payload.len());
+                        let eth_bytes = eth_header_bytes(&eth_hdr);
+                        match nft_check_ipv4_slice(
+                            net_ns_id.0,
+                            NF_INET_PRE_ROUTING,
+                            &eth_payload[..exact_len],
+                            pre_hdr.header_len(),
+                            &eth_bytes,
+                            pre_hdr.protocol,
+                            rx_ifindex,
+                            0,
+                            None,
+                        ) {
+                            NftVerdict::Accept => None,
+                            NftVerdict::Drop => {
+                                Some(ProcessResult::Dropped(DropReason::Firewall {
+                                    rule_id: None,
+                                    rejected: false,
+                                }))
+                            }
+                            // PRE_ROUTING forbids reject replies before local-dst validation.
+                            NftVerdict::Reject { .. } => {
+                                Some(ProcessResult::Dropped(DropReason::Firewall {
+                                    rule_id: None,
+                                    rejected: true,
+                                }))
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        stats.inc_rx_errors();
+                        Some(ProcessResult::Dropped(DropReason::Ipv4Error(err)))
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some(early) = pre_verdict_result {
+                early
+            } else if crate::nat::has_nat_or_forward(net_ns_id.0) {
                 if let Err(err) = parse_ipv4(eth_payload) {
                     stats.inc_rx_errors();
                     return ProcessResult::Dropped(DropReason::Ipv4Error(err));
@@ -644,7 +1332,7 @@ pub fn process_frame(
                         return ProcessResult::Handled;
                     }
                 }
-                let mut local_res = process_ipv4(
+                let mut local_res = process_ipv4_inner(
                     ip_pkt.as_slice(),
                     &eth_hdr,
                     our_mac,
@@ -652,7 +1340,9 @@ pub fn process_frame(
                     stats,
                     net_ns_id,
                     now_ms,
+                    false,
                     rx_ifindex,
+                    true,
                 );
                 if let Some(binding) = pending_dnat {
                     let accepted_by_firewall = match &local_res {
@@ -668,7 +1358,7 @@ pub fn process_frame(
                 local_res
             } else {
                 // Pass network namespace and ingress ifindex to IPv4 handler
-                process_ipv4(
+                process_ipv4_inner(
                     eth_payload,
                     &eth_hdr,
                     our_mac,
@@ -676,7 +1366,9 @@ pub fn process_frame(
                     stats,
                     net_ns_id,
                     now_ms,
+                    false,
                     rx_ifindex,
+                    true,
                 )
             }
         }
@@ -759,9 +1451,19 @@ pub fn process_frame(
     // firewall before allowing the frame to leave. Frames that fail the egress check are
     // silently dropped so the caller sees Dropped(Firewall) instead of Reply.
     if let ProcessResult::Reply(ref mut reply_frame) = result {
+        reply_frame.set_out_ifindex(rx_ifindex);
         let egress_class = reply_frame.egress_class;
+        let gen_before = nft_current_generation();
         if !matches!(
-            egress_firewall_allows_prepared(reply_frame, net_ns_id.0, now_ms, egress_class, false),
+            egress_firewall_allows_prepared(
+                reply_frame,
+                net_ns_id.0,
+                now_ms,
+                egress_class,
+                false,
+                rx_ifindex,
+                reply_frame.nft_gen,
+            ),
             EgressFirewallDecision::Allow
         ) {
             return ProcessResult::Dropped(DropReason::Firewall {
@@ -769,6 +1471,7 @@ pub fn process_frame(
                 rejected: false,
             });
         }
+        reply_frame.mark_nft_checked(gen_before);
         // REVIEW FIX: policy acceptance authorizes preparation only.
         // Conntrack and socket-visible completion remain deferred until the
         // caller successfully queues this non-cloneable reply owner.
@@ -896,6 +1599,8 @@ fn egress_firewall_allows_prepared(
     now_ms: u64,
     egress_class: PreparedEgressClass,
     is_loopback: bool,
+    oif: u32,
+    already_checked_nft_gen: Option<u64>,
 ) -> EgressFirewallDecision {
     // Parse Ethernet header (including optional 802.1Q VLAN tag); non-IPv4 frames
     // (ARP, etc.) are passed through. Nested QinQ tags fail closed as Malformed.
@@ -903,13 +1608,45 @@ fn egress_firewall_allows_prepared(
         Ok(r) => r,
         Err(_) => return EgressFirewallDecision::Malformed,
     };
+    let eth_bytes = eth_header_bytes(&eth_hdr);
+    let skip_nft = already_checked_nft_gen.is_some_and(|g| g == nft_current_generation());
     if eth_hdr.ethertype != ETHERTYPE_IPV4 {
         if eth_hdr.ethertype == ETHERTYPE_IPV6 {
-            // Fail closed on malformed kernel-generated IPv6 replies.
-            return match parse_ipv6(ip_payload) {
-                Ok(_) => EgressFirewallDecision::Allow,
-                Err(_) => EgressFirewallDecision::Malformed,
+            // Fail closed on malformed kernel-generated IPv6 replies and enforce
+            // nf_tables LOCAL_OUT + POST_ROUTING unless already evaluated at this generation.
+            let Some((l3_exact, l4_off, upper_next)) = unwrap_ipv6_for_nft(ip_payload) else {
+                return EgressFirewallDecision::Malformed;
             };
+            if !skip_nft
+                && (!matches!(
+                    nft_check_ipv6_slice(
+                        net_ns_id,
+                        NF_INET_LOCAL_OUT,
+                        l3_exact,
+                        l4_off,
+                        &eth_bytes,
+                        upper_next,
+                        0,
+                        oif,
+                    ),
+                    NftVerdict::Accept
+                ) || !matches!(
+                    nft_check_ipv6_slice(
+                        net_ns_id,
+                        NF_INET_POST_ROUTING,
+                        l3_exact,
+                        l4_off,
+                        &eth_bytes,
+                        upper_next,
+                        0,
+                        oif,
+                    ),
+                    NftVerdict::Accept
+                ))
+            {
+                return EgressFirewallDecision::Deny;
+            }
+            return EgressFirewallDecision::Allow;
         }
         return EgressFirewallDecision::Allow;
     }
@@ -970,11 +1707,44 @@ fn egress_firewall_allows_prepared(
     let fw_verdict = fw_table.evaluate(&fw_pkt);
     crate::firewall::log_match(&fw_verdict, &fw_pkt, now_ms);
 
-    if matches!(fw_verdict.action, FirewallAction::Accept) {
-        EgressFirewallDecision::Allow
-    } else {
-        EgressFirewallDecision::Deny
+    if !matches!(fw_verdict.action, FirewallAction::Accept) {
+        return EgressFirewallDecision::Deny;
     }
+    if !skip_nft {
+        let exact_len = usize::from(ip_hdr.total_len).min(ip_payload.len());
+        let l3_exact = &ip_payload[..exact_len];
+        let l4_off = ip_hdr.header_len();
+        if !matches!(
+            nft_check_ipv4_slice(
+                net_ns_id,
+                NF_INET_LOCAL_OUT,
+                l3_exact,
+                l4_off,
+                &eth_bytes,
+                proto as u8,
+                0,
+                oif,
+                ct_decision,
+            ),
+            NftVerdict::Accept
+        ) || !matches!(
+            nft_check_ipv4_slice(
+                net_ns_id,
+                NF_INET_POST_ROUTING,
+                l3_exact,
+                l4_off,
+                &eth_bytes,
+                proto as u8,
+                0,
+                oif,
+                ct_decision,
+            ),
+            NftVerdict::Accept
+        ) {
+            return EgressFirewallDecision::Deny;
+        }
+    }
+    EgressFirewallDecision::Allow
 }
 
 /// Evaluate STATELESS egress rules on prepared frames in
@@ -998,18 +1768,50 @@ fn egress_firewall_allows_prepared(
     now_ms: u64,
     _egress_class: PreparedEgressClass,
     is_loopback: bool,
+    oif: u32,
+    already_checked_nft_gen: Option<u64>,
 ) -> EgressFirewallDecision {
     let (eth_hdr, _vlan_tag, ip_payload) = match crate::ethernet::parse_ethernet_vlan(frame) {
         Ok(r) => r,
         Err(_) => return EgressFirewallDecision::Malformed,
     };
+    let eth_bytes = eth_header_bytes(&eth_hdr);
+    let skip_nft = already_checked_nft_gen.is_some_and(|g| g == nft_current_generation());
     if eth_hdr.ethertype != ETHERTYPE_IPV4 {
         if eth_hdr.ethertype == ETHERTYPE_IPV6 {
-            // Fail closed on malformed kernel-generated IPv6 replies.
-            return match parse_ipv6(ip_payload) {
-                Ok(_) => EgressFirewallDecision::Allow,
-                Err(_) => EgressFirewallDecision::Malformed,
+            let Some((l3_exact, l4_off, upper_next)) = unwrap_ipv6_for_nft(ip_payload) else {
+                return EgressFirewallDecision::Malformed;
             };
+            if !skip_nft
+                && (!matches!(
+                    nft_check_ipv6_slice(
+                        net_ns_id,
+                        NF_INET_LOCAL_OUT,
+                        l3_exact,
+                        l4_off,
+                        &eth_bytes,
+                        upper_next,
+                        0,
+                        oif,
+                    ),
+                    NftVerdict::Accept
+                ) || !matches!(
+                    nft_check_ipv6_slice(
+                        net_ns_id,
+                        NF_INET_POST_ROUTING,
+                        l3_exact,
+                        l4_off,
+                        &eth_bytes,
+                        upper_next,
+                        0,
+                        oif,
+                    ),
+                    NftVerdict::Accept
+                ))
+            {
+                return EgressFirewallDecision::Deny;
+            }
+            return EgressFirewallDecision::Allow;
         }
         return EgressFirewallDecision::Allow;
     }
@@ -1055,11 +1857,44 @@ fn egress_firewall_allows_prepared(
     let fw_verdict = fw_table.evaluate(&fw_pkt);
     crate::firewall::log_match(&fw_verdict, &fw_pkt, now_ms);
 
-    if matches!(fw_verdict.action, FirewallAction::Accept) {
-        EgressFirewallDecision::Allow
-    } else {
-        EgressFirewallDecision::Deny
+    if !matches!(fw_verdict.action, FirewallAction::Accept) {
+        return EgressFirewallDecision::Deny;
     }
+    if !skip_nft {
+        let exact_len = usize::from(ip_hdr.total_len).min(ip_payload.len());
+        let l3_exact = &ip_payload[..exact_len];
+        let l4_off = ip_hdr.header_len();
+        if !matches!(
+            nft_check_ipv4_slice(
+                net_ns_id,
+                NF_INET_LOCAL_OUT,
+                l3_exact,
+                l4_off,
+                &eth_bytes,
+                proto as u8,
+                0,
+                oif,
+                None,
+            ),
+            NftVerdict::Accept
+        ) || !matches!(
+            nft_check_ipv4_slice(
+                net_ns_id,
+                NF_INET_POST_ROUTING,
+                l3_exact,
+                l4_off,
+                &eth_bytes,
+                proto as u8,
+                0,
+                oif,
+                None,
+            ),
+            NftVerdict::Accept
+        ) {
+            return EgressFirewallDecision::Deny;
+        }
+    }
+    EgressFirewallDecision::Allow
 }
 
 /// Process an incoming wire IPv6 packet on `eth0` (RFC 8200 / ICMPv6 / NDP / MLD / UDP / TCP).
@@ -1168,6 +2003,42 @@ fn process_ipv6_on_if(
         }
     };
 
+    // Slice exact IPv6 length (`40 + payload_len`) so trailing Ethernet padding
+    // cannot perturb L4 offsets or byte counters, and unwrap Hop-by-Hop for PRE_ROUTING.
+    let v6_exact_len = crate::ipv6::IPV6_HEADER_LEN + usize::from(ip6_hdr.payload_len);
+    let v6_exact = &packet[..v6_exact_len.min(packet.len())];
+    let eth_bytes = eth_header_bytes(eth_hdr);
+    if nft_has_active_hooks() {
+        let (pre_l4_off, pre_next) = unwrap_ipv6_for_nft(v6_exact)
+            .map(|(_, off, next)| (off, next))
+            .unwrap_or((crate::ipv6::IPV6_HEADER_LEN, ip6_hdr.next_header));
+        match nft_check_ipv6_slice(
+            net_ns_id.0,
+            NF_INET_PRE_ROUTING,
+            v6_exact,
+            pre_l4_off,
+            &eth_bytes,
+            pre_next,
+            ingress_ifindex,
+            0,
+        ) {
+            NftVerdict::Accept => {}
+            NftVerdict::Drop => {
+                return ProcessResult::Dropped(DropReason::Firewall {
+                    rule_id: None,
+                    rejected: false,
+                });
+            }
+            // PRE_ROUTING forbids reject replies before local-dst / martian validation.
+            NftVerdict::Reject { .. } => {
+                return ProcessResult::Dropped(DropReason::Firewall {
+                    rule_id: None,
+                    rejected: true,
+                });
+            }
+        }
+    }
+
     // RFC 8200 / RFC 4291 §2.5.3: never accept multicast source addresses, and
     // never accept loopback (`::1`) source or destination on external ingress.
     if ip6_hdr.src.is_multicast()
@@ -1255,6 +2126,33 @@ fn process_ipv6_on_if(
                 return ProcessResult::Dropped(DropReason::Ipv6Error(e));
             }
         };
+
+    // nf_tables NF_INET_LOCAL_IN hook on IPv6 local delivery using exact L3 length
+    // and exact post-Hop-by-Hop L4 offset (immune to trailing Ethernet frame padding).
+    let v6_l4_off =
+        crate::ipv6::IPV6_HEADER_LEN + payload.len().saturating_sub(upper_payload.len());
+    let in_v = nft_check_ipv6_slice(
+        net_ns_id.0,
+        NF_INET_LOCAL_IN,
+        v6_exact,
+        v6_l4_off,
+        &eth_bytes,
+        upper_next,
+        ingress_ifindex,
+        0,
+    );
+    if let Some(res) = apply_nft_ipv6_verdict(
+        in_v,
+        &ip6_hdr,
+        eth_hdr,
+        our_mac,
+        v6_exact,
+        upper_next,
+        upper_payload,
+        now_ms,
+    ) {
+        return res;
+    }
 
     match upper_next {
         IPV6_NEXT_ICMPV6 => {
@@ -1815,6 +2713,7 @@ fn process_ipv6_on_if(
 ///
 /// Network namespace ID is threaded to UDP/TCP handlers for proper socket delivery.
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 fn process_ipv4(
     packet: &[u8],
     eth_hdr: &EthHeader,
@@ -1826,7 +2725,7 @@ fn process_ipv4(
     rx_ifindex: u32,
 ) -> ProcessResult {
     process_ipv4_inner(
-        packet, eth_hdr, our_mac, our_ip, stats, net_ns_id, now_ms, false, rx_ifindex,
+        packet, eth_hdr, our_mac, our_ip, stats, net_ns_id, now_ms, false, rx_ifindex, false,
     )
 }
 
@@ -1852,6 +2751,7 @@ fn process_ipv4_loopback(
         now_ms,
         true,
         crate::route::IFINDEX_LO,
+        false,
     )
 }
 
@@ -1866,6 +2766,7 @@ fn process_ipv4_inner(
     now_ms: u64,
     is_loopback: bool,
     rx_ifindex: u32,
+    prerouting_checked: bool,
 ) -> ProcessResult {
     stats.inc_ipv4_rx();
 
@@ -1887,6 +2788,39 @@ fn process_ipv4_inner(
             }
         }
     };
+
+    // nf_tables NF_INET_PRE_ROUTING hook for direct entrypoints that bypassed
+    // `process_frame` / `deliver_veth_chain_queue` (e.g. loopback / unit tests).
+    if !prerouting_checked && nft_has_active_hooks() {
+        let exact_len = usize::from(ip_hdr.total_len).min(packet.len());
+        let eth_bytes = eth_header_bytes(eth_hdr);
+        let ll: &[u8] = if is_loopback { &[] } else { &eth_bytes };
+        match nft_check_ipv4_slice(
+            net_ns_id.0,
+            NF_INET_PRE_ROUTING,
+            &packet[..exact_len],
+            ip_hdr.header_len(),
+            ll,
+            ip_hdr.protocol,
+            rx_ifindex,
+            0,
+            None,
+        ) {
+            NftVerdict::Accept => {}
+            NftVerdict::Drop => {
+                return ProcessResult::Dropped(DropReason::Firewall {
+                    rule_id: None,
+                    rejected: false,
+                });
+            }
+            NftVerdict::Reject { .. } => {
+                return ProcessResult::Dropped(DropReason::Firewall {
+                    rule_id: None,
+                    rejected: true,
+                });
+            }
+        }
+    }
 
     // Check if packet is destined for us (unicast only for responses)
     // Security: We accept broadcast for informational purposes but will NOT
@@ -1960,14 +2894,19 @@ fn process_ipv4_inner(
         payload
     };
 
-    // Route to protocol handler (AF_INET SOCK_RAW tapping happens strictly after
-    // per-namespace firewall acceptance inside each protocol handler).
+    // Original IPv4 header slice (preserving TTL, DSCP/ECN, and IP options) for
+    // post-conntrack `nf_tables` NF_INET_LOCAL_IN evaluation inside each protocol handler.
+    let l3_hdr_bytes = &packet[..ip_hdr.header_len().min(packet.len())];
+
+    // Route to protocol handler (AF_INET SOCK_RAW tapping and nf_tables LOCAL_IN
+    // happen strictly after conntrack classification inside each protocol handler).
     match ip_hdr.proto() {
         Some(Ipv4Proto::Icmp) => {
             // Pass broadcast flag to ICMP handler for response suppression
             process_icmp(
                 final_payload,
                 &ip_hdr,
+                l3_hdr_bytes,
                 eth_hdr,
                 our_mac,
                 effective_our_ip,
@@ -1976,28 +2915,35 @@ fn process_ipv4_inner(
                 now_ms,
                 is_broadcast_dst,
                 is_loopback,
+                rx_ifindex,
             )
         }
         Some(Ipv4Proto::Igmp) => process_igmp(
             final_payload,
             &ip_hdr,
+            l3_hdr_bytes,
+            eth_hdr,
             our_mac,
             effective_our_ip,
             net_ns_id,
             now_ms,
             is_loopback,
+            rx_ifindex,
         ),
         Some(Ipv4Proto::Udp) => {
             // Process UDP packet
             process_udp(
                 final_payload,
                 &ip_hdr,
+                l3_hdr_bytes,
                 eth_hdr,
+                our_mac,
                 stats,
                 is_broadcast_dst,
                 net_ns_id,
                 now_ms,
                 is_loopback,
+                rx_ifindex,
             )
         }
         Some(Ipv4Proto::Tcp) => {
@@ -2005,12 +2951,15 @@ fn process_ipv4_inner(
             process_tcp(
                 final_payload,
                 &ip_hdr,
+                l3_hdr_bytes,
                 eth_hdr,
+                our_mac,
                 stats,
                 is_broadcast_dst,
                 net_ns_id,
                 now_ms,
                 is_loopback,
+                rx_ifindex,
             )
         }
         None => {
@@ -2052,8 +3001,10 @@ fn tap_accepted_raw_ipv4_slow(ns_id: u64, ip_hdr: &Ipv4Header, proto: Ipv4Proto,
 fn egress_firewall_allows_raw_ipv4(
     ns_id: u64,
     ip_hdr: &Ipv4Header,
+    l3_hdr_bytes: &[u8],
     payload: &[u8],
     is_loopback: bool,
+    out_ifindex: u32,
 ) -> Result<(), TxError> {
     let Some(proto) = ip_hdr.proto() else {
         return Err(TxError::FirewallDenied);
@@ -2107,6 +3058,35 @@ fn egress_firewall_allows_raw_ipv4(
     ) {
         return Err(TxError::FirewallDenied);
     }
+    if !matches!(
+        nft_check_ipv4_split(
+            ns_id,
+            NF_INET_LOCAL_OUT,
+            l3_hdr_bytes,
+            payload,
+            &[],
+            proto as u8,
+            0,
+            out_ifindex,
+            ct_state,
+        ),
+        NftVerdict::Accept
+    ) || !matches!(
+        nft_check_ipv4_split(
+            ns_id,
+            NF_INET_POST_ROUTING,
+            l3_hdr_bytes,
+            payload,
+            &[],
+            proto as u8,
+            0,
+            out_ifindex,
+            ct_state,
+        ),
+        NftVerdict::Accept
+    ) {
+        return Err(TxError::FirewallDenied);
+    }
     Ok(())
 }
 
@@ -2124,15 +3104,19 @@ fn egress_firewall_allows_raw_ipv4(
 ///
 /// Uses the provided network namespace ID from the receiving device
 /// instead of hardcoded ROOT_NET_NS_ID, ensuring proper namespace isolation.
+#[allow(clippy::too_many_arguments)]
 fn process_udp(
     payload: &[u8],
     ip_hdr: &Ipv4Header,
+    l3_hdr_bytes: &[u8],
     eth_hdr: &EthHeader,
+    our_mac: EthAddr,
     stats: &NetStats,
     is_broadcast_dst: bool,
     net_ns_id: NamespaceId,
     now_ms: u64,
     is_loopback: bool,
+    rx_ifindex: u32,
 ) -> ProcessResult {
     stats.udp_stats.inc_rx_packets();
 
@@ -2226,6 +3210,32 @@ fn process_udp(
     {
         return result;
     }
+    if nft_has_active_hooks() {
+        let eth_bytes = eth_header_bytes(eth_hdr);
+        let ll: &[u8] = if is_loopback { &[] } else { &eth_bytes };
+        let nft_v = nft_check_ipv4_split(
+            net_ns_id.0,
+            NF_INET_LOCAL_IN,
+            l3_hdr_bytes,
+            payload,
+            ll,
+            Ipv4Proto::Udp as u8,
+            rx_ifindex,
+            0,
+            ct_decision,
+        );
+        if let Some(result) = apply_nft_ipv4_verdict(
+            nft_v,
+            Some(Ipv4Proto::Udp),
+            ip_hdr,
+            eth_hdr,
+            our_mac,
+            payload,
+            now_ms,
+        ) {
+            return result;
+        }
+    }
 
     tap_accepted_raw_ipv4(net_ns_id.0, ip_hdr, Ipv4Proto::Udp, payload);
 
@@ -2291,14 +3301,18 @@ fn allow_igmp_query_response(now_ms: u64) -> bool {
 /// Enforces per-namespace firewall policy before accepting, rate-limits query
 /// responses, excludes `224.0.0.1` per RFC 2236 §6 / RFC 3376 §5.2, and reports
 /// all joined groups (chunking IGMPv3 / emitting per-group IGMPv2 reports).
+#[allow(clippy::too_many_arguments)]
 fn process_igmp(
     payload: &[u8],
     ip_hdr: &Ipv4Header,
+    l3_hdr_bytes: &[u8],
+    eth_hdr: &EthHeader,
     our_mac: EthAddr,
     our_ip: Ipv4Addr,
     net_ns_id: NamespaceId,
     now_ms: u64,
     is_loopback: bool,
+    rx_ifindex: u32,
 ) -> ProcessResult {
     // Enforce per-namespace firewall policy (fail closed on missing table or Drop/Reject).
     let fw_pkt = FirewallPacket {
@@ -2324,6 +3338,32 @@ fn process_igmp(
             rule_id: fw_verdict.rule_id,
             rejected: matches!(fw_verdict.action, FirewallAction::Reject { .. }),
         });
+    }
+    if nft_has_active_hooks() {
+        let eth_bytes = eth_header_bytes(eth_hdr);
+        let ll: &[u8] = if is_loopback { &[] } else { &eth_bytes };
+        let nft_v = nft_check_ipv4_split(
+            net_ns_id.0,
+            NF_INET_LOCAL_IN,
+            l3_hdr_bytes,
+            payload,
+            ll,
+            Ipv4Proto::Igmp as u8,
+            rx_ifindex,
+            0,
+            None,
+        );
+        if let Some(result) = apply_nft_ipv4_verdict(
+            nft_v,
+            Some(Ipv4Proto::Igmp),
+            ip_hdr,
+            eth_hdr,
+            our_mac,
+            payload,
+            now_ms,
+        ) {
+            return result;
+        }
     }
 
     let Ok(msg) = crate::igmp::parse_igmp(payload) else {
@@ -2428,9 +3468,11 @@ fn build_multicast_eth_ipv4_frame(
 /// - Does NOT respond to echo requests sent to broadcast/multicast IP addresses
 ///   (Smurf attack prevention per RFC 1122 section 3.2.2.6)
 /// - Rate limits all ICMP responses
+#[allow(clippy::too_many_arguments)]
 fn process_icmp(
     packet: &[u8],
     ip_hdr: &Ipv4Header,
+    l3_hdr_bytes: &[u8],
     eth_hdr: &EthHeader,
     our_mac: EthAddr,
     our_ip: Ipv4Addr,
@@ -2440,6 +3482,7 @@ fn process_icmp(
     now_ms: u64,
     is_broadcast_dst: bool,
     is_loopback: bool,
+    rx_ifindex: u32,
 ) -> ProcessResult {
     stats.inc_icmp_rx();
 
@@ -2517,6 +3560,32 @@ fn process_icmp(
         apply_firewall_verdict(&fw_verdict, &fw_packet, ip_hdr, eth_hdr, packet, now_ms)
     {
         return result;
+    }
+    if nft_has_active_hooks() {
+        let eth_bytes = eth_header_bytes(eth_hdr);
+        let ll: &[u8] = if is_loopback { &[] } else { &eth_bytes };
+        let nft_v = nft_check_ipv4_split(
+            net_ns_id.0,
+            NF_INET_LOCAL_IN,
+            l3_hdr_bytes,
+            packet,
+            ll,
+            Ipv4Proto::Icmp as u8,
+            rx_ifindex,
+            0,
+            ct_decision,
+        );
+        if let Some(result) = apply_nft_ipv4_verdict(
+            nft_v,
+            Some(Ipv4Proto::Icmp),
+            ip_hdr,
+            eth_hdr,
+            our_mac,
+            packet,
+            now_ms,
+        ) {
+            return result;
+        }
     }
 
     tap_accepted_raw_ipv4(net_ns_id.0, ip_hdr, Ipv4Proto::Icmp, packet);
@@ -2639,15 +3708,19 @@ fn try_prepare_tcp_reply_frame(
 ///
 /// Uses the provided network namespace ID from the receiving device
 /// instead of hardcoded ROOT_NET_NS_ID, ensuring proper namespace isolation.
+#[allow(clippy::too_many_arguments)]
 fn process_tcp(
     payload: &[u8],
     ip_hdr: &Ipv4Header,
+    l3_hdr_bytes: &[u8],
     eth_hdr: &EthHeader,
+    our_mac: EthAddr,
     stats: &NetStats,
     is_broadcast_dst: bool,
     net_ns_id: NamespaceId,
     now_ms: u64,
     is_loopback: bool,
+    rx_ifindex: u32,
 ) -> ProcessResult {
     // Security: ignore TCP to broadcast/multicast destinations
     if is_broadcast_dst || ip_hdr.dst.is_multicast() {
@@ -2745,6 +3818,32 @@ fn process_tcp(
         apply_firewall_verdict(&fw_verdict, &fw_packet, ip_hdr, eth_hdr, payload, now_ms)
     {
         return result;
+    }
+    if nft_has_active_hooks() {
+        let eth_bytes = eth_header_bytes(eth_hdr);
+        let ll: &[u8] = if is_loopback { &[] } else { &eth_bytes };
+        let nft_v = nft_check_ipv4_split(
+            net_ns_id.0,
+            NF_INET_LOCAL_IN,
+            l3_hdr_bytes,
+            payload,
+            ll,
+            Ipv4Proto::Tcp as u8,
+            rx_ifindex,
+            0,
+            ct_decision,
+        );
+        if let Some(result) = apply_nft_ipv4_verdict(
+            nft_v,
+            Some(Ipv4Proto::Tcp),
+            ip_hdr,
+            eth_hdr,
+            our_mac,
+            payload,
+            now_ms,
+        ) {
+            return result;
+        }
     }
 
     tap_accepted_raw_ipv4(net_ns_id.0, ip_hdr, Ipv4Proto::Tcp, payload);
@@ -3736,6 +4835,8 @@ fn dispatch_ipv4_out_virtual(
     mut ip_pkt: WirePacket,
     now_ms: u64,
     out_hops: &mut VirtualHopQueue,
+    is_forwarded: bool,
+    nft_checked_gen: Option<u64>,
 ) -> bool {
     if crate::vlan::is_vlan_ifindex(out_ifindex) {
         let Some(target) = crate::vlan::resolve_vlan_tx(ns_id, out_ifindex) else {
@@ -3878,9 +4979,34 @@ fn dispatch_ipv4_out_virtual(
             let tap_bytes = crate::packet_sock::has_active_packet_sockets()
                 .then(|| WirePacket::try_copy_from_slice(frame.as_slice()).ok())
                 .flatten();
-            let mut reply = PreparedReply::new(frame).with_deferred_outbound();
-            reply.authorize(ns_id, 0);
-            if transmit_prepared_reply(reply, now_ms, rx_ingress_net_stats()).is_ok() {
+            let tx_ok = if is_forwarded {
+                // Forwarded packets already passed firewall + NF_INET_FORWARD +
+                // NF_INET_POST_ROUTING in `route_forwarded_ipv4_step`; transmit
+                // directly on `eth0` without erroneously firing `NF_INET_LOCAL_OUT`.
+                let Ok(dev) = resolve_authorized_tx_device(ns_id) else {
+                    return false;
+                };
+                let Ok(dma) = alloc_dma_buffer(DMA_PAGE_SIZE) else {
+                    return false;
+                };
+                let Some(mut buf) = NetBuf::with_defaults(dma) else {
+                    return false;
+                };
+                let Some(data) = buf.push_tail(frame.len()) else {
+                    return false;
+                };
+                data.copy_from_slice(frame.as_slice());
+                dev.transmit(buf).is_ok()
+            } else {
+                let mut reply = PreparedReply::new(frame).with_deferred_outbound();
+                reply.set_out_ifindex(out_ifindex);
+                if let Some(g) = nft_checked_gen {
+                    reply.mark_nft_checked(g);
+                }
+                reply.authorize(ns_id, 0);
+                transmit_prepared_reply(reply, now_ms, rx_ingress_net_stats()).is_ok()
+            };
+            if tx_ok {
                 crate::vlan::record_vlan_tx(ns_id, out_ifindex, frame_len);
                 if let Some(tap) = tap_bytes {
                     crate::packet_sock::tap_packet_frame(
@@ -4148,6 +5274,7 @@ fn route_forwarded_ipv4_step(
     pending_dnat: Option<crate::nat::NatBinding>,
     in_ifindex: u32,
     out_hops: &mut VirtualHopQueue,
+    prechecked_nft_gen: Option<u64>,
 ) {
     // Parse and validate IPv4 header BEFORE mutating TTL or evaluating policy.
     let Ok((ip_hdr, _, payload)) = parse_ipv4(ip_pkt.as_slice()) else {
@@ -4177,6 +5304,7 @@ fn route_forwarded_ipv4_step(
     // Locally generated replies (`!decrement_ttl`) were already authorized by
     // `egress_firewall_allows_prepared` before calling this function.
     // Unrecognized IPv4 protocols fail closed.
+    let mut effective_nft_gen = prechecked_nft_gen;
     if decrement_ttl {
         let Some(proto) = ip_hdr.proto() else {
             return;
@@ -4231,6 +5359,39 @@ fn route_forwarded_ipv4_step(
         ) {
             return;
         }
+        let gen_before = nft_current_generation();
+        let exact_len = usize::from(ip_hdr.total_len).min(ip_pkt.len());
+        let l3_exact = &ip_pkt.as_slice()[..exact_len];
+        if !matches!(
+            nft_check_ipv4_slice(
+                ns_id,
+                NF_INET_FORWARD,
+                l3_exact,
+                ip_hdr.header_len(),
+                &[],
+                proto as u8,
+                in_ifindex,
+                out_ifindex,
+                ct_state,
+            ),
+            NftVerdict::Accept
+        ) || !matches!(
+            nft_check_ipv4_slice(
+                ns_id,
+                NF_INET_POST_ROUTING,
+                l3_exact,
+                ip_hdr.header_len(),
+                &[],
+                proto as u8,
+                0,
+                out_ifindex,
+                ct_state,
+            ),
+            NftVerdict::Accept
+        ) {
+            return;
+        }
+        effective_nft_gen = Some(gen_before);
     }
 
     // Decrement TTL only after packet validation & firewall acceptance.
@@ -4246,7 +5407,15 @@ fn route_forwarded_ipv4_step(
     }
 
     if crate::is_virtual_ifindex(out_ifindex) {
-        let _ = dispatch_ipv4_out_virtual(ns_id, out_ifindex, ip_pkt, now_ms, out_hops);
+        let _ = dispatch_ipv4_out_virtual(
+            ns_id,
+            out_ifindex,
+            ip_pkt,
+            now_ms,
+            out_hops,
+            decrement_ttl,
+            effective_nft_gen,
+        );
     } else if out_ifindex == crate::route::IFINDEX_ETH0 {
         if crate::nat::apply_postrouting_nat(
             ns_id,
@@ -4281,6 +5450,7 @@ fn forward_ipv4_packet(
         pending_dnat,
         in_ifindex,
         &mut queue,
+        None,
     );
     if !queue.is_empty() {
         deliver_veth_chain_queue(&mut queue, now_ms);
@@ -4494,6 +5664,34 @@ fn deliver_veth_chain_queue(queue: &mut VirtualHopQueue, now_ms: u64) {
             }
         }
 
+        // 0.5 nf_tables NF_INET_PRE_ROUTING hook BEFORE PREROUTING NAT and the
+        //     local-vs-forward split so forwarded virtual-interface traffic never
+        //     bypasses PRE_ROUTING.
+        if nft_has_active_hooks() {
+            let exact_len = usize::from(initial_hdr.total_len).min(hop.ip_pkt.len());
+            let synth_eth = EthHeader {
+                dst: hop.dst_mac,
+                src: hop.src_mac,
+                ethertype: ETHERTYPE_IPV4,
+            };
+            let eth_bytes = eth_header_bytes(&synth_eth);
+            let ll: &[u8] = if is_lo_in { &[] } else { &eth_bytes };
+            let pre_v = nft_check_ipv4_slice(
+                ns_id,
+                NF_INET_PRE_ROUTING,
+                &hop.ip_pkt.as_slice()[..exact_len],
+                initial_hdr.header_len(),
+                ll,
+                initial_hdr.protocol,
+                hop.in_ifindex,
+                0,
+                None,
+            );
+            if !matches!(pre_v, NftVerdict::Accept) {
+                continue;
+            }
+        }
+
         // 1. PREROUTING NAT (reverse-SNAT/Masquerade or DNAT) — never applied to `lo`.
         let prerouting = if !is_lo_in && crate::nat::has_nat_or_forward(ns_id) {
             crate::nat::apply_prerouting_nat(ns_id, hop.ip_pkt.as_mut_slice(), now_ms)
@@ -4543,6 +5741,7 @@ fn deliver_veth_chain_queue(queue: &mut VirtualHopQueue, now_ms: u64) {
                     pending_dnat,
                     hop.in_ifindex,
                     queue,
+                    None,
                 );
             }
             continue;
@@ -4565,6 +5764,7 @@ fn deliver_veth_chain_queue(queue: &mut VirtualHopQueue, now_ms: u64) {
             now_ms,
             is_lo_hop,
             hop.in_ifindex,
+            true,
         );
         if let Some(binding) = pending_dnat {
             let accepted_by_firewall = match &result {
@@ -4581,14 +5781,9 @@ fn deliver_veth_chain_queue(queue: &mut VirtualHopQueue, now_ms: u64) {
         //    preflight egress routing/peer/MTU BEFORE committing conntrack & TCP state,
         //    then enqueue the reply hop iteratively.
         if let ProcessResult::Reply(mut reply) = result {
-            let egress_class = reply.egress_class;
-            if !matches!(
-                egress_firewall_allows_prepared(&reply, ns_id, now_ms, egress_class, is_lo_hop),
-                EgressFirewallDecision::Allow
-            ) {
-                continue;
-            }
-            reply.authorize(ns_id, now_ms);
+            // Resolve the real egress interface BEFORE running egress firewall /
+            // nf_tables LOCAL_OUT + POST_ROUTING so `oif`/`oifname` reflect the
+            // actual routed interface (never guessed from `hop.in_ifindex`).
             let Some(ip_slice) = reply.as_slice().get(ETH_HEADER_SIZE..) else {
                 continue;
             };
@@ -4601,6 +5796,36 @@ fn deliver_veth_chain_queue(queue: &mut VirtualHopQueue, now_ms: u64) {
             let reply_is_local = reply_hdr.dst.is_loopback()
                 || is_local_virtual_ip(ns_id, reply_hdr.dst)
                 || eth0_ip == Some(reply_hdr.dst);
+            let reply_oif = if reply_is_local {
+                crate::route::IFINDEX_LO
+            } else {
+                match route_lookup_v4_for_ns(ns_id, reply_hdr.dst, eth0_ip) {
+                    Some(
+                        crate::route::RouteLookupV4::OnLink { ifindex }
+                        | crate::route::RouteLookupV4::Gateway { ifindex, .. },
+                    ) => ifindex,
+                    _ => continue,
+                }
+            };
+            reply.set_out_ifindex(reply_oif);
+            let egress_class = reply.egress_class;
+            let gen_before = nft_current_generation();
+            if !matches!(
+                egress_firewall_allows_prepared(
+                    &reply,
+                    ns_id,
+                    now_ms,
+                    egress_class,
+                    reply_is_local,
+                    reply_oif,
+                    reply.nft_gen,
+                ),
+                EgressFirewallDecision::Allow
+            ) {
+                continue;
+            }
+            reply.mark_nft_checked(gen_before);
+            reply.authorize(ns_id, now_ms);
             if reply_is_local {
                 if complete_prepared_reply_transaction(
                     reply,
@@ -4623,13 +5848,6 @@ fn deliver_veth_chain_queue(queue: &mut VirtualHopQueue, now_ms: u64) {
                 }
                 continue;
             }
-            let reply_oif = match route_lookup_v4_for_ns(ns_id, reply_hdr.dst, eth0_ip) {
-                Some(
-                    crate::route::RouteLookupV4::OnLink { ifindex }
-                    | crate::route::RouteLookupV4::Gateway { ifindex, .. },
-                ) => ifindex,
-                _ => continue,
-            };
             if crate::is_virtual_ifindex(reply_oif) {
                 let Some((mtu, _, _)) = resolve_virtual_egress_meta(ns_id, reply_oif) else {
                     continue;
@@ -4650,6 +5868,7 @@ fn deliver_veth_chain_queue(queue: &mut VirtualHopQueue, now_ms: u64) {
                     None,
                     0,
                     queue,
+                    Some(gen_before),
                 );
             }
         }
@@ -4715,6 +5934,40 @@ fn transmit_veth(
     ) {
         return Err(TxError::FirewallDenied);
     }
+    let nft_gen_before = nft_current_generation();
+    if !matches!(
+        nft_check_ipv4_parts(
+            net_ns_id,
+            NF_INET_LOCAL_OUT,
+            effective_src,
+            dst_ip,
+            proto,
+            ttl.max(1),
+            payload,
+            &[],
+            0,
+            out_ifindex,
+            ct_decision,
+        ),
+        NftVerdict::Accept
+    ) || !matches!(
+        nft_check_ipv4_parts(
+            net_ns_id,
+            NF_INET_POST_ROUTING,
+            effective_src,
+            dst_ip,
+            proto,
+            ttl.max(1),
+            payload,
+            &[],
+            0,
+            out_ifindex,
+            ct_decision,
+        ),
+        NftVerdict::Accept
+    ) {
+        return Err(TxError::FirewallDenied);
+    }
 
     let eff_ttl = ttl.max(1);
     let now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(0);
@@ -4724,7 +5977,15 @@ fn transmit_veth(
     // Run POSTROUTING NAT and virtual egress strictly AFTER conntrack/socket commit.
     let send_hop = |pkt: WirePacket| -> Result<(), TxError> {
         let mut queue = VirtualHopQueue::new();
-        if !dispatch_ipv4_out_virtual(net_ns_id, out_ifindex, pkt, now_ms, &mut queue) {
+        if !dispatch_ipv4_out_virtual(
+            net_ns_id,
+            out_ifindex,
+            pkt,
+            now_ms,
+            &mut queue,
+            false,
+            Some(nft_gen_before),
+        ) {
             return Err(TxError::FirewallDenied);
         }
         if !queue.is_empty() {
@@ -5172,13 +6433,24 @@ fn process_softirq_ipv4_result(
         NET_RX_SOFTIRQ_STATS.dropped.fetch_add(1, Ordering::Relaxed);
         return;
     }
+    reply.set_out_ifindex(crate::route::IFINDEX_LO);
     let egress_class = reply.egress_class;
+    let gen_before = nft_current_generation();
     if !matches!(
-        egress_firewall_allows_prepared(&reply, net_ns_id, now_ms, egress_class, true),
+        egress_firewall_allows_prepared(
+            &reply,
+            net_ns_id,
+            now_ms,
+            egress_class,
+            true,
+            crate::route::IFINDEX_LO,
+            reply.nft_gen,
+        ),
         EgressFirewallDecision::Allow
     ) {
         return;
     }
+    reply.mark_nft_checked(gen_before);
     reply.authorize(net_ns_id, now_ms);
     let Some(ip_slice) = reply.as_slice().get(ETH_HEADER_SIZE..) else {
         return;
@@ -5296,6 +6568,9 @@ fn process_softirq_item(item: LoopbackBacklogItem, cpu: usize, stats: &NetStats)
                 stats.inc_rx_errors();
                 return;
             };
+            if !nft_allows_ipv6_ingress(net_ns_id, pkt.as_slice(), &[], ingress_ifindex) {
+                return;
+            }
             match hdr.next_header {
                 IPV6_NEXT_UDP => {
                     let Ok(udp_hdr) = parse_udp_header(payload) else {
@@ -5356,6 +6631,14 @@ fn process_softirq_item(item: LoopbackBacklogItem, cpu: usize, stats: &NetStats)
                             );
                             if let Ok(next_pkt) = WirePacket::try_from_slices(&[&reply_hdr, &r_tcp])
                             {
+                                if !nft_allows_ipv6_egress(
+                                    net_ns_id,
+                                    next_pkt.as_slice(),
+                                    &[],
+                                    ingress_ifindex,
+                                ) {
+                                    return;
+                                }
                                 let _ = enqueue_loopback_item(
                                     cpu,
                                     LoopbackBacklogItem::Ipv6Packet {
@@ -5563,6 +6846,11 @@ pub fn deliver_loopback_v6_chain_on_if(
     let initial_pkt =
         WirePacket::try_from_slices(&[&ip6_hdr, l4_payload]).map_err(|_| TxError::NoMemory)?;
 
+    // Enforce nf_tables LOCAL_OUT + POST_ROUTING on IPv6 loopback egress.
+    if !nft_allows_ipv6_egress(net_ns_id, initial_pkt.as_slice(), &[], ingress_ifindex) {
+        return Err(TxError::FirewallDenied);
+    }
+
     let now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(0);
     // IPv6 loopback TCP (`tcp_v6_connect` / `tcp_v6_send_loopback` / `tcp_v6_shutdown_wr`)
     // does not yet maintain a retransmission queue or async connect wait loop, so it must
@@ -5583,6 +6871,9 @@ pub fn deliver_loopback_v6_chain_on_if(
                 stats.inc_rx_errors();
                 break;
             };
+            if !nft_allows_ipv6_ingress(net_ns_id, pkt.as_slice(), &[], ingress_ifindex) {
+                break;
+            }
             if hdr.next_header != IPV6_NEXT_TCP {
                 break;
             }
@@ -5615,7 +6906,14 @@ pub fn deliver_loopback_v6_chain_on_if(
                         0,
                     );
                     if let Ok(next_pkt) = WirePacket::try_from_slices(&[&reply_hdr, &r_tcp]) {
-                        current = Some(next_pkt);
+                        if nft_allows_ipv6_egress(
+                            net_ns_id,
+                            next_pkt.as_slice(),
+                            &[],
+                            ingress_ifindex,
+                        ) {
+                            current = Some(next_pkt);
+                        }
                     } else {
                         NET_RX_SOFTIRQ_STATS.dropped.fetch_add(1, Ordering::Relaxed);
                     }
@@ -5677,15 +6975,50 @@ fn process_ipv4_loopback_direct(
         dst: dst_ip,
         options_len: 0,
     };
+    let ip_hdr_bytes = build_ipv4_header(
+        src_ip,
+        dst_ip,
+        proto,
+        payload.len().min(u16::MAX as usize) as u16,
+        ttl.max(1),
+    );
     let synth_eth = EthHeader {
         dst: EthAddr::ZERO,
         src: EthAddr::ZERO,
         ethertype: ETHERTYPE_IPV4,
     };
+    if nft_has_active_hooks() {
+        match nft_check_ipv4_split(
+            net_ns_id.0,
+            NF_INET_PRE_ROUTING,
+            &ip_hdr_bytes,
+            payload,
+            &[],
+            proto as u8,
+            crate::route::IFINDEX_LO,
+            0,
+            None,
+        ) {
+            NftVerdict::Accept => {}
+            NftVerdict::Drop => {
+                return ProcessResult::Dropped(DropReason::Firewall {
+                    rule_id: None,
+                    rejected: false,
+                });
+            }
+            NftVerdict::Reject { .. } => {
+                return ProcessResult::Dropped(DropReason::Firewall {
+                    rule_id: None,
+                    rejected: true,
+                });
+            }
+        }
+    }
     match proto {
         Ipv4Proto::Icmp => process_icmp(
             payload,
             &ip_hdr,
+            &ip_hdr_bytes,
             &synth_eth,
             EthAddr::ZERO,
             dst_ip,
@@ -5694,35 +7027,45 @@ fn process_ipv4_loopback_direct(
             now_ms,
             dst_ip.is_broadcast(),
             true,
+            crate::route::IFINDEX_LO,
         ),
         Ipv4Proto::Udp => process_udp(
             payload,
             &ip_hdr,
+            &ip_hdr_bytes,
             &synth_eth,
+            EthAddr::ZERO,
             stats,
             dst_ip.is_broadcast(),
             net_ns_id,
             now_ms,
             true,
+            crate::route::IFINDEX_LO,
         ),
         Ipv4Proto::Tcp => process_tcp(
             payload,
             &ip_hdr,
+            &ip_hdr_bytes,
             &synth_eth,
+            EthAddr::ZERO,
             stats,
             dst_ip.is_broadcast(),
             net_ns_id,
             now_ms,
             true,
+            crate::route::IFINDEX_LO,
         ),
         Ipv4Proto::Igmp => process_igmp(
             payload,
             &ip_hdr,
+            &ip_hdr_bytes,
+            &synth_eth,
             EthAddr::ZERO,
             dst_ip,
             net_ns_id,
             now_ms,
             true,
+            crate::route::IFINDEX_LO,
         ),
     }
 }
@@ -5787,6 +7130,12 @@ pub(crate) fn loopback_tcp_direct_policy_check(
         ct_state: ct_decision,
         is_loopback: true,
     };
+    // When nf_tables base chains are active in this namespace, route loopback TCP
+    // through the full `transmit_loopback` -> `process_ipv4_loopback_direct` path
+    // so real payload bytes, TCP flags, exact packet length, and single-pass hook counters apply.
+    if nft_has_active_hooks_for_ns(net_ns_id) {
+        return false;
+    }
     let Some(fw_table) = try_firewall_table_for_ns(net_ns_id) else {
         return false;
     };
@@ -5862,6 +7211,12 @@ pub(crate) fn loopback_udp_direct_policy_check(
         ct_state: ct_decision,
         is_loopback: true,
     };
+    // When nf_tables base chains are active in this namespace, route loopback UDP
+    // through the full `transmit_loopback` -> `process_ipv4_loopback_direct` path
+    // so real payload bytes, exact packet length, and single-pass hook counters apply.
+    if nft_has_active_hooks_for_ns(net_ns_id) {
+        return false;
+    }
     let Some(fw_table) = try_firewall_table_for_ns(net_ns_id) else {
         return false;
     };
@@ -5970,6 +7325,39 @@ fn transmit_loopback(
     if matches!(
         fw_verdict.action,
         FirewallAction::Drop | FirewallAction::Reject { .. }
+    ) {
+        return Err(TxError::FirewallDenied);
+    }
+    if !matches!(
+        nft_check_ipv4_parts(
+            net_ns_id,
+            NF_INET_LOCAL_OUT,
+            src_ip,
+            dst_ip,
+            proto,
+            ttl.max(1),
+            payload,
+            &[],
+            0,
+            crate::route::IFINDEX_LO,
+            ct_decision,
+        ),
+        NftVerdict::Accept
+    ) || !matches!(
+        nft_check_ipv4_parts(
+            net_ns_id,
+            NF_INET_POST_ROUTING,
+            src_ip,
+            dst_ip,
+            proto,
+            ttl.max(1),
+            payload,
+            &[],
+            0,
+            crate::route::IFINDEX_LO,
+            ct_decision,
+        ),
+        NftVerdict::Accept
     ) {
         return Err(TxError::FirewallDenied);
     }
@@ -6596,6 +7984,40 @@ fn build_frame_and_transmit_with_gso(
         // result after their L4 header has parsed successfully.
         return Err(TxError::FirewallDenied);
     }
+    let nft_gen_before = nft_current_generation();
+    if !matches!(
+        nft_check_ipv4_parts(
+            net_ns_id,
+            NF_INET_LOCAL_OUT,
+            cfg_pre.our_ip,
+            dst_ip,
+            proto,
+            ttl.max(1),
+            payload,
+            &[],
+            0,
+            crate::route::IFINDEX_ETH0,
+            ct_decision,
+        ),
+        NftVerdict::Accept
+    ) || !matches!(
+        nft_check_ipv4_parts(
+            net_ns_id,
+            NF_INET_POST_ROUTING,
+            cfg_pre.our_ip,
+            dst_ip,
+            proto,
+            ttl.max(1),
+            payload,
+            &[],
+            0,
+            crate::route::IFINDEX_ETH0,
+            ct_decision,
+        ),
+        NftVerdict::Accept
+    ) {
+        return Err(TxError::FirewallDenied);
+    }
 
     // REVIEW FIX: one immutable snapshot binds firewall metadata,
     // conntrack metadata, source addressing, and L2 encapsulation. A second
@@ -6633,6 +8055,7 @@ fn build_frame_and_transmit_with_gso(
                 net_ns_id,
                 tcp_binding,
                 &cfg,
+                nft_gen_before,
             );
         }
     };
@@ -6810,7 +8233,15 @@ fn preflight_prepared_reply(reply: &PreparedReply, now_ms: u64) -> Result<u64, T
     if reply.is_empty() || reply.len() > DMA_PAGE_SIZE {
         return Err(TxError::InvalidBuffer);
     }
-    match egress_firewall_allows_prepared(reply, net_ns_id, now_ms, reply.egress_class, false) {
+    match egress_firewall_allows_prepared(
+        reply,
+        net_ns_id,
+        now_ms,
+        reply.egress_class,
+        false,
+        reply.out_ifindex,
+        reply.nft_gen,
+    ) {
         EgressFirewallDecision::Allow => {}
         EgressFirewallDecision::Deny => return Err(TxError::FirewallDenied),
         EgressFirewallDecision::Malformed => return Err(TxError::InvalidBuffer),
@@ -6945,6 +8376,7 @@ fn prepared_reply_error(error: PreparedReplyTxError) -> TxError {
 /// Parking returns `Ok(())`: the datagram is ACCEPTED for delivery (Linux
 /// unresolved-neighbor queue semantics) — it retransmits on learn and
 /// drops on expiry ([`crate::arp::PENDING_FRAME_TTL_MS`]).
+#[allow(clippy::too_many_arguments)]
 fn park_on_link_miss(
     proto: Ipv4Proto,
     dst_ip: Ipv4Addr,
@@ -6953,6 +8385,7 @@ fn park_on_link_miss(
     net_ns_id: u64,
     tcp_binding: Option<TcpReplyBinding>,
     cfg: &NetConfigSnapshot,
+    nft_gen_before: u64,
 ) -> Result<(), TxError> {
     // (1) Ownership pre-gate — mint and drop.
     drop(resolve_authorized_tx_device(net_ns_id)?);
@@ -6975,6 +8408,7 @@ fn park_on_link_miss(
     .map_err(|_| TxError::NoMemory)?;
 
     let mut reply = PreparedReply::new(frame).with_deferred_outbound();
+    reply.mark_nft_checked(nft_gen_before);
     reply.authorize(net_ns_id, now_ms);
     if proto == Ipv4Proto::Udp {
         // Defer the direct path's ct_egress_udp coupling to queue-accept.
@@ -7938,7 +9372,73 @@ pub fn transmit_udp_multicast_opts(
         };
         let verdict = fw_table.evaluate(&lo_fw_pkt);
         crate::firewall::log_match(&verdict, &lo_fw_pkt, now_ms);
-        if matches!(verdict.action, FirewallAction::Accept) {
+        let nft_mcast_lo_ok = if matches!(verdict.action, FirewallAction::Accept) {
+            let lo = crate::route::IFINDEX_LO;
+            matches!(
+                nft_check_ipv4_parts(
+                    net_ns_id,
+                    NF_INET_LOCAL_OUT,
+                    resolved_src,
+                    dst_ip,
+                    Ipv4Proto::Udp,
+                    ttl.max(1),
+                    datagram,
+                    &[],
+                    0,
+                    lo,
+                    None,
+                ),
+                NftVerdict::Accept
+            ) && matches!(
+                nft_check_ipv4_parts(
+                    net_ns_id,
+                    NF_INET_POST_ROUTING,
+                    resolved_src,
+                    dst_ip,
+                    Ipv4Proto::Udp,
+                    ttl.max(1),
+                    datagram,
+                    &[],
+                    0,
+                    lo,
+                    None,
+                ),
+                NftVerdict::Accept
+            ) && matches!(
+                nft_check_ipv4_parts(
+                    net_ns_id,
+                    NF_INET_PRE_ROUTING,
+                    resolved_src,
+                    dst_ip,
+                    Ipv4Proto::Udp,
+                    ttl.max(1),
+                    datagram,
+                    &[],
+                    lo,
+                    0,
+                    None,
+                ),
+                NftVerdict::Accept
+            ) && matches!(
+                nft_check_ipv4_parts(
+                    net_ns_id,
+                    NF_INET_LOCAL_IN,
+                    resolved_src,
+                    dst_ip,
+                    Ipv4Proto::Udp,
+                    ttl.max(1),
+                    datagram,
+                    &[],
+                    lo,
+                    0,
+                    None,
+                ),
+                NftVerdict::Accept
+            )
+        } else {
+            false
+        };
+        if nft_mcast_lo_ok {
             loopback_allowed = true;
             let _ = socket_table().deliver_udp_multicast(
                 NamespaceId(net_ns_id),
@@ -7988,7 +9488,6 @@ pub fn transmit_udp_multicast_opts(
                 let verdict = fw_table.evaluate(&wire_fw_pkt);
                 crate::firewall::log_match(&verdict, &wire_fw_pkt, now_ms);
                 if matches!(verdict.action, FirewallAction::Accept) {
-                    wire_allowed = true;
                     // Recompute UDP checksum if wire_src differs from resolved_src.
                     let rebuilt_udp;
                     let wire_dgram: &[u8] = if wire_src != resolved_src {
@@ -8008,19 +9507,64 @@ pub fn transmit_udp_multicast_opts(
                     } else {
                         datagram
                     };
-                    if let Some(frame) = build_multicast_eth_ipv4_frame(
-                        cfg.our_mac,
-                        wire_src,
-                        dst_ip,
-                        Ipv4Proto::Udp,
-                        wire_dgram,
-                        ttl,
-                    ) {
-                        let mut reply = PreparedReply::new(frame)
-                            .with_deferred_outbound()
-                            .with_deferred_udp_ct();
-                        reply.authorize(net_ns_id, 0);
-                        let _ = transmit_prepared_reply(reply, now_ms, rx_ingress_net_stats());
+                    let nft_gen_before = nft_current_generation();
+                    let wire_nft_ok = matches!(
+                        nft_check_ipv4_parts(
+                            net_ns_id,
+                            NF_INET_LOCAL_OUT,
+                            wire_src,
+                            dst_ip,
+                            Ipv4Proto::Udp,
+                            ttl.max(1),
+                            wire_dgram,
+                            &[],
+                            0,
+                            crate::route::IFINDEX_ETH0,
+                            None,
+                        ),
+                        NftVerdict::Accept
+                    ) && matches!(
+                        nft_check_ipv4_parts(
+                            net_ns_id,
+                            NF_INET_POST_ROUTING,
+                            wire_src,
+                            dst_ip,
+                            Ipv4Proto::Udp,
+                            ttl.max(1),
+                            wire_dgram,
+                            &[],
+                            0,
+                            crate::route::IFINDEX_ETH0,
+                            None,
+                        ),
+                        NftVerdict::Accept
+                    );
+                    if wire_nft_ok {
+                        wire_allowed = true;
+                        if let Some(frame) = build_multicast_eth_ipv4_frame(
+                            cfg.our_mac,
+                            wire_src,
+                            dst_ip,
+                            Ipv4Proto::Udp,
+                            wire_dgram,
+                            ttl,
+                        ) {
+                            let mut reply = PreparedReply::new(frame)
+                                .with_deferred_outbound()
+                                .with_deferred_udp_ct();
+                            reply.mark_nft_checked(nft_gen_before);
+                            reply.authorize(net_ns_id, 0);
+                            if let Err(PreparedReplyTxError::Retryable(
+                                TxError::FirewallDenied,
+                                _,
+                            )) = transmit_prepared_reply(reply, now_ms, rx_ingress_net_stats())
+                            {
+                                wire_allowed = false;
+                                wire_denied = true;
+                            }
+                        }
+                    } else {
+                        wire_denied = true;
                     }
                 } else {
                     wire_denied = true;
@@ -8361,6 +9905,7 @@ fn drain_ipv6_virtual_hops(queue: &mut Ipv6VirtualHopQueue, now_ms: u64) {
                 now_ms,
                 hop.depth,
                 queue,
+                false,
             );
             continue;
         }
@@ -8496,7 +10041,42 @@ fn transmit_ipv6_eth_frame_step(
     now_ms: u64,
     depth: u8,
     out_hops: &mut Ipv6VirtualHopQueue,
+    nft_checked: bool,
 ) -> Result<(), TxError> {
+    if !nft_checked && nft_has_active_hooks() {
+        let (eth, _vlan_tag, ip6_bytes) = crate::ethernet::parse_ethernet_vlan(frame.as_slice())
+            .map_err(|_| TxError::InvalidBuffer)?;
+        let (l3_exact, l4_off, upper_next) =
+            unwrap_ipv6_for_nft(ip6_bytes).ok_or(TxError::InvalidBuffer)?;
+        let eth_bytes = eth_header_bytes(&eth);
+        if !matches!(
+            nft_check_ipv6_slice(
+                net_ns_id,
+                NF_INET_LOCAL_OUT,
+                l3_exact,
+                l4_off,
+                &eth_bytes,
+                upper_next,
+                0,
+                ifindex,
+            ),
+            NftVerdict::Accept
+        ) || !matches!(
+            nft_check_ipv6_slice(
+                net_ns_id,
+                NF_INET_POST_ROUTING,
+                l3_exact,
+                l4_off,
+                &eth_bytes,
+                upper_next,
+                0,
+                ifindex,
+            ),
+            NftVerdict::Accept
+        ) {
+            return Err(TxError::FirewallDenied);
+        }
+    }
     if ifindex == crate::route::IFINDEX_ETH0 {
         if !crate::socket::netns_eth0_is_up(net_ns_id) {
             return Err(TxError::LinkDown);
@@ -8638,6 +10218,7 @@ fn transmit_ipv6_eth_frame_step(
                 now_ms,
                 depth,
                 out_hops,
+                true,
             );
         }
         if crate::tuntap::is_tuntap_ifindex(target.parent_ifindex) {
@@ -8701,7 +10282,7 @@ fn transmit_ipv6_eth_frame_on_if(
     now_ms: u64,
 ) -> Result<(), TxError> {
     let mut queue = Ipv6VirtualHopQueue::new();
-    let res = transmit_ipv6_eth_frame_step(net_ns_id, ifindex, frame, now_ms, 0, &mut queue);
+    let res = transmit_ipv6_eth_frame_step(net_ns_id, ifindex, frame, now_ms, 0, &mut queue, false);
     drain_ipv6_virtual_hops(&mut queue, now_ms);
     res
 }
@@ -9490,7 +11071,15 @@ pub fn transmit_packet_frame(ns_id: u64, ifindex: u32, frame: &[u8]) -> Result<(
         if eth_hdr.ethertype == ETHERTYPE_IPV4 {
             let (ip_hdr, _, payload) =
                 parse_ipv4(eth_payload).map_err(|_| TxError::InvalidBuffer)?;
-            egress_firewall_allows_raw_ipv4(ns_id, &ip_hdr, payload, false)?;
+            let l3_hdr_bytes = &eth_payload[..ip_hdr.header_len().min(eth_payload.len())];
+            egress_firewall_allows_raw_ipv4(
+                ns_id,
+                &ip_hdr,
+                l3_hdr_bytes,
+                payload,
+                false,
+                crate::route::IFINDEX_ETH0,
+            )?;
             let mut ip_pkt =
                 WirePacket::try_copy_from_slice(eth_payload).map_err(|_| TxError::NoMemory)?;
             let eth0_ip = tx_net_config(ns_id).ok().map(|c| c.our_ip);
@@ -9516,6 +11105,7 @@ pub fn transmit_packet_frame(ns_id: u64, ifindex: u32, frame: &[u8]) -> Result<(
 /// Transmit a complete IPv4 packet built by an `AF_INET` `SOCK_RAW` socket in `ns_id`.
 pub fn transmit_raw_ipv4(ns_id: u64, ip_bytes: &[u8]) -> Result<(), TxError> {
     let (ip_hdr, _, payload) = parse_ipv4_loopback(ip_bytes).map_err(|_| TxError::InvalidBuffer)?;
+    let l3_hdr_bytes = &ip_bytes[..ip_hdr.header_len().min(ip_bytes.len())];
     let now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(0);
     let eth0_ip = tx_net_config(ns_id).ok().map(|c| c.our_ip);
 
@@ -9524,11 +11114,16 @@ pub fn transmit_raw_ipv4(ns_id: u64, ip_bytes: &[u8]) -> Result<(), TxError> {
         || is_local_virtual_ip(ns_id, ip_hdr.dst)
         || eth0_ip == Some(ip_hdr.dst);
 
-    egress_firewall_allows_raw_ipv4(ns_id, &ip_hdr, payload, is_local_dst)?;
-
-    let mut ip_pkt = WirePacket::try_copy_from_slice(ip_bytes).map_err(|_| TxError::NoMemory)?;
-
     if is_local_dst {
+        egress_firewall_allows_raw_ipv4(
+            ns_id,
+            &ip_hdr,
+            l3_hdr_bytes,
+            payload,
+            true,
+            crate::route::IFINDEX_LO,
+        )?;
+        let ip_pkt = WirePacket::try_copy_from_slice(ip_bytes).map_err(|_| TxError::NoMemory)?;
         if !netns_has_live_loopback(ns_id) {
             return Err(TxError::LinkDown);
         }
@@ -9568,9 +11163,22 @@ pub fn transmit_raw_ipv4(ns_id: u64, ip_bytes: &[u8]) -> Result<(), TxError> {
         _ => return Err(TxError::LinkDown),
     };
 
+    let nft_gen_before = nft_current_generation();
+    egress_firewall_allows_raw_ipv4(ns_id, &ip_hdr, l3_hdr_bytes, payload, false, out_ifindex)?;
+
+    let mut ip_pkt = WirePacket::try_copy_from_slice(ip_bytes).map_err(|_| TxError::NoMemory)?;
+
     if crate::is_virtual_ifindex(out_ifindex) {
         let mut queue = VirtualHopQueue::new();
-        if !dispatch_ipv4_out_virtual(ns_id, out_ifindex, ip_pkt, now_ms, &mut queue) {
+        if !dispatch_ipv4_out_virtual(
+            ns_id,
+            out_ifindex,
+            ip_pkt,
+            now_ms,
+            &mut queue,
+            false,
+            Some(nft_gen_before),
+        ) {
             return Err(TxError::LinkDown);
         }
         if !queue.is_empty() {
@@ -11606,7 +13214,9 @@ mod tests {
             crate::ipv4::build_ipv4_header(ip_a, ip_b, Ipv4Proto::Udp, udp.len() as u16, 64);
         let ip_pkt = WirePacket::try_from_slices(&[&ip_hdr, udp.as_slice()]).expect("build ip pkt");
         let mut q = VirtualHopQueue::new();
-        assert!(dispatch_ipv4_out_virtual(ns_a, vlan_a, ip_pkt, 100, &mut q));
+        assert!(dispatch_ipv4_out_virtual(
+            ns_a, vlan_a, ip_pkt, 100, &mut q, false, None
+        ));
         deliver_veth_chain_queue(&mut q, 100);
         assert_eq!(
             srv.stats().rx_queue_len,
@@ -11634,7 +13244,7 @@ mod tests {
             .expect("build bad ip pkt");
         let mut q2 = VirtualHopQueue::new();
         assert!(dispatch_ipv4_out_virtual(
-            ns_a, vlan_wrong, ip_pkt_bad, 101, &mut q2
+            ns_a, vlan_wrong, ip_pkt_bad, 101, &mut q2, false, None
         ));
         deliver_veth_chain_queue(&mut q2, 101);
         assert_eq!(
@@ -12222,5 +13832,343 @@ mod tests {
         // Clean up remaining items.
         while pop_loopback_item(test_cpu).is_some() {}
         assert!(!SOFTNET_DATA[test_cpu].pending.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn nftables_live_ingress_and_egress_datapath_enforcement() {
+        use crate::nftables::{
+            remove_ns, sync_namespace, NftChainSpec, NftRuleSpec, NftTableSpec, NFPROTO_IPV4,
+            NFT_CMP_EQ, NFT_PAYLOAD_TRANSPORT_HEADER, NFT_REG_1, NFT_REG_VERDICT, NF_ACCEPT,
+            NF_DROP, NF_INET_LOCAL_IN, NF_INET_LOCAL_OUT,
+        };
+        const TEST_NS: u64 = 91_003;
+        remove_ns(TEST_NS);
+        // Ensure legacy firewall table exists and accepts in TEST_NS so nf_tables is tested cleanly.
+        let _ = crate::firewall::firewall_table_for_ns(TEST_NS);
+
+        fn put_nla(out: &mut Vec<u8>, ty: u16, val: &[u8]) {
+            let len = (4 + val.len()) as u16;
+            out.extend_from_slice(&len.to_ne_bytes());
+            out.extend_from_slice(&ty.to_ne_bytes());
+            out.extend_from_slice(val);
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+        }
+        fn wrap_expr(name: &str, data: &[u8]) -> Vec<u8> {
+            let mut inner = Vec::new();
+            let mut nz = Vec::from(name.as_bytes());
+            nz.push(0);
+            put_nla(&mut inner, 1, &nz);
+            put_nla(&mut inner, 2 | 0x8000, data);
+            let mut elem = Vec::new();
+            put_nla(&mut elem, 1 | 0x8000, &inner);
+            elem
+        }
+        // Drop packets with L4 dport == 9999.
+        let mut exprs = Vec::new();
+        let mut pl = Vec::new();
+        put_nla(&mut pl, 1, &NFT_REG_1.to_be_bytes());
+        put_nla(&mut pl, 2, &NFT_PAYLOAD_TRANSPORT_HEADER.to_be_bytes());
+        put_nla(&mut pl, 3, &2u32.to_be_bytes());
+        put_nla(&mut pl, 4, &2u32.to_be_bytes());
+        exprs.extend_from_slice(&wrap_expr("payload", &pl));
+
+        let mut cmp = Vec::new();
+        put_nla(&mut cmp, 1, &NFT_REG_1.to_be_bytes());
+        put_nla(&mut cmp, 2, &NFT_CMP_EQ.to_be_bytes());
+        let mut dv = Vec::new();
+        put_nla(&mut dv, 1, &9999u16.to_be_bytes());
+        put_nla(&mut cmp, 3 | 0x8000, &dv);
+        exprs.extend_from_slice(&wrap_expr("cmp", &cmp));
+
+        let mut v = Vec::new();
+        put_nla(&mut v, 1, &NF_DROP.to_be_bytes());
+        let mut vd = Vec::new();
+        put_nla(&mut vd, 2 | 0x8000, &v);
+        let mut imm = Vec::new();
+        put_nla(&mut imm, 1, &NFT_REG_VERDICT.to_be_bytes());
+        put_nla(&mut imm, 2 | 0x8000, &vd);
+        exprs.extend_from_slice(&wrap_expr("immediate", &imm));
+
+        let tables = [NftTableSpec {
+            family: NFPROTO_IPV4,
+            name: "filter",
+            flags: 0,
+        }];
+        let chains = [
+            NftChainSpec {
+                family: NFPROTO_IPV4,
+                table: "filter",
+                name: "input",
+                hook: Some((NF_INET_LOCAL_IN, 0)),
+                policy: NF_ACCEPT,
+                handle: 1,
+            },
+            NftChainSpec {
+                family: NFPROTO_IPV4,
+                table: "filter",
+                name: "output",
+                hook: Some((NF_INET_LOCAL_OUT, 0)),
+                policy: NF_ACCEPT,
+                handle: 2,
+            },
+        ];
+        let rules = [
+            NftRuleSpec {
+                family: NFPROTO_IPV4,
+                table: "filter",
+                chain: "input",
+                handle: 10,
+                expressions: &exprs,
+            },
+            NftRuleSpec {
+                family: NFPROTO_IPV4,
+                table: "filter",
+                chain: "output",
+                handle: 11,
+                expressions: &exprs,
+            },
+        ];
+        sync_namespace(TEST_NS, &tables, &chains, &rules).expect("sync nft");
+
+        // When nf_tables hooks are active, direct loopback fast-path defers to full
+        // `transmit_loopback` -> `process_ipv4_loopback_direct` (no bypass or double-fire).
+        let lo_ip = Ipv4Addr::new(127, 0, 0, 1);
+        assert!(!loopback_udp_direct_policy_check(
+            TEST_NS, lo_ip, lo_ip, 40000, 9999,
+        ));
+        assert!(!loopback_udp_direct_policy_check(
+            TEST_NS, lo_ip, lo_ip, 40000, 9998,
+        ));
+
+        // Full loopback delivery drops UDP dport 9999 and accepts dport 9998.
+        let udp_drop =
+            crate::udp::build_udp_datagram(lo_ip, lo_ip, 40000, 9999, b"ping").expect("udp drop");
+        let udp_ok =
+            crate::udp::build_udp_datagram(lo_ip, lo_ip, 40000, 9998, b"ping").expect("udp ok");
+        let stats = NetStats::new();
+        let res_drop = process_ipv4_loopback_direct(
+            lo_ip,
+            lo_ip,
+            Ipv4Proto::Udp,
+            64,
+            udp_drop.as_slice(),
+            &stats,
+            NamespaceId(TEST_NS),
+            100,
+        );
+        assert!(matches!(
+            res_drop,
+            ProcessResult::Dropped(DropReason::Firewall { .. })
+        ));
+        let res_ok = process_ipv4_loopback_direct(
+            lo_ip,
+            lo_ip,
+            Ipv4Proto::Udp,
+            64,
+            udp_ok.as_slice(),
+            &stats,
+            NamespaceId(TEST_NS),
+            101,
+        );
+        assert!(matches!(res_ok, ProcessResult::Handled));
+
+        // Wire ingress `process_ipv4_inner` also drops UDP dport 9999 post-conntrack.
+        let ip_hdr = build_ipv4_header(lo_ip, lo_ip, Ipv4Proto::Udp, udp_drop.len() as u16, 64);
+        let mut ip_pkt = Vec::new();
+        ip_pkt.extend_from_slice(&ip_hdr);
+        ip_pkt.extend_from_slice(udp_drop.as_slice());
+        let eth = EthHeader {
+            dst: EthAddr::ZERO,
+            src: EthAddr::ZERO,
+            ethertype: ETHERTYPE_IPV4,
+        };
+        let res = process_ipv4_inner(
+            &ip_pkt,
+            &eth,
+            EthAddr::ZERO,
+            lo_ip,
+            &stats,
+            NamespaceId(TEST_NS),
+            102,
+            true,
+            crate::route::IFINDEX_LO,
+            false,
+        );
+        assert!(matches!(
+            res,
+            ProcessResult::Dropped(DropReason::Firewall { .. })
+        ));
+
+        remove_ns(TEST_NS);
+        crate::firewall::firewall_remove_ns(TEST_NS);
+    }
+
+    #[test]
+    fn nftables_ipv6_padding_loopback_and_reject_enforcement() {
+        use crate::nftables::{
+            remove_ns, sync_namespace, NftChainSpec, NftRuleSpec, NftTableSpec, NFPROTO_IPV6,
+            NFT_CMP_EQ, NFT_PAYLOAD_TRANSPORT_HEADER, NFT_REG_1, NFT_REG_VERDICT, NF_ACCEPT,
+            NF_DROP, NF_INET_LOCAL_IN, NF_INET_LOCAL_OUT,
+        };
+        const TEST_NS: u64 = 91_004;
+        remove_ns(TEST_NS);
+
+        fn put_nla(out: &mut Vec<u8>, ty: u16, val: &[u8]) {
+            let len = (4 + val.len()) as u16;
+            out.extend_from_slice(&len.to_ne_bytes());
+            out.extend_from_slice(&ty.to_ne_bytes());
+            out.extend_from_slice(val);
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+        }
+        fn wrap_expr(name: &str, data: &[u8]) -> Vec<u8> {
+            let mut inner = Vec::new();
+            let mut nz = Vec::from(name.as_bytes());
+            nz.push(0);
+            put_nla(&mut inner, 1, &nz);
+            put_nla(&mut inner, 2 | 0x8000, data);
+            let mut elem = Vec::new();
+            put_nla(&mut elem, 1 | 0x8000, &inner);
+            elem
+        }
+        // Match L4 dport == 7777 -> DROP (output) / REJECT (input).
+        let mut match_7777 = Vec::new();
+        let mut pl = Vec::new();
+        put_nla(&mut pl, 1, &NFT_REG_1.to_be_bytes());
+        put_nla(&mut pl, 2, &NFT_PAYLOAD_TRANSPORT_HEADER.to_be_bytes());
+        put_nla(&mut pl, 3, &2u32.to_be_bytes());
+        put_nla(&mut pl, 4, &2u32.to_be_bytes());
+        match_7777.extend_from_slice(&wrap_expr("payload", &pl));
+        let mut cmp = Vec::new();
+        put_nla(&mut cmp, 1, &NFT_REG_1.to_be_bytes());
+        put_nla(&mut cmp, 2, &NFT_CMP_EQ.to_be_bytes());
+        let mut dv = Vec::new();
+        put_nla(&mut dv, 1, &7777u16.to_be_bytes());
+        put_nla(&mut cmp, 3 | 0x8000, &dv);
+        match_7777.extend_from_slice(&wrap_expr("cmp", &cmp));
+
+        let mut drop_exprs = match_7777.clone();
+        let mut v = Vec::new();
+        put_nla(&mut v, 1, &NF_DROP.to_be_bytes());
+        let mut vd = Vec::new();
+        put_nla(&mut vd, 2 | 0x8000, &v);
+        let mut imm = Vec::new();
+        put_nla(&mut imm, 1, &NFT_REG_VERDICT.to_be_bytes());
+        put_nla(&mut imm, 2 | 0x8000, &vd);
+        drop_exprs.extend_from_slice(&wrap_expr("immediate", &imm));
+
+        let mut reject_exprs = match_7777;
+        let mut rej = Vec::new();
+        put_nla(&mut rej, 1, &0u32.to_be_bytes()); // ICMP unreachable
+        put_nla(&mut rej, 2, &[4u8]); // ICMPv6 port unreachable
+        reject_exprs.extend_from_slice(&wrap_expr("reject", &rej));
+
+        let tables = [NftTableSpec {
+            family: NFPROTO_IPV6,
+            name: "filter6",
+            flags: 0,
+        }];
+        let chains = [
+            NftChainSpec {
+                family: NFPROTO_IPV6,
+                table: "filter6",
+                name: "input",
+                hook: Some((NF_INET_LOCAL_IN, 0)),
+                policy: NF_ACCEPT,
+                handle: 1,
+            },
+            NftChainSpec {
+                family: NFPROTO_IPV6,
+                table: "filter6",
+                name: "output",
+                hook: Some((NF_INET_LOCAL_OUT, 0)),
+                policy: NF_ACCEPT,
+                handle: 2,
+            },
+        ];
+        let rules = [
+            NftRuleSpec {
+                family: NFPROTO_IPV6,
+                table: "filter6",
+                chain: "input",
+                handle: 10,
+                expressions: &reject_exprs,
+            },
+            NftRuleSpec {
+                family: NFPROTO_IPV6,
+                table: "filter6",
+                chain: "output",
+                handle: 11,
+                expressions: &drop_exprs,
+            },
+        ];
+        sync_namespace(TEST_NS, &tables, &chains, &rules).expect("sync nft6");
+
+        // 1. IPv6 ingress with 16 bytes of trailing Ethernet padding MUST STILL match dport 7777
+        //    and generate an ICMPv6 Reject reply (never bypassed by trailing padding!).
+        let our_mac = EthAddr::new(0x02, 0x00, 0x00, 0x00, 0x00, 0x42);
+        let peer_mac = EthAddr::new(0x02, 0x00, 0x00, 0x00, 0x00, 0x99);
+        let our_ll6 = Ipv6Addr::from_eui64(our_mac).unwrap();
+        let peer_ll6 = Ipv6Addr::from_eui64(peer_mac).unwrap();
+        let mut udp6 = [0u8; 12];
+        udp6[0..2].copy_from_slice(&50000u16.to_be_bytes());
+        udp6[2..4].copy_from_slice(&7777u16.to_be_bytes());
+        udp6[4..6].copy_from_slice(&12u16.to_be_bytes());
+        let csum =
+            crate::ipv6::compute_ipv6_upper_checksum(peer_ll6, our_ll6, IPV6_NEXT_UDP, &udp6);
+        udp6[6..8].copy_from_slice(&csum.to_be_bytes());
+        let ip6_hdr = build_ipv6_header(peer_ll6, our_ll6, IPV6_NEXT_UDP, 12, 64, 0, 0);
+        let mut padded_pkt = Vec::new();
+        padded_pkt.extend_from_slice(&ip6_hdr);
+        padded_pkt.extend_from_slice(&udp6);
+        padded_pkt.extend_from_slice(&[0xaa; 16]); // trailing L2 Ethernet padding!
+        let eth = EthHeader {
+            dst: our_mac,
+            src: peer_mac,
+            ethertype: ETHERTYPE_IPV6,
+        };
+        let stats = NetStats::new();
+        let res = process_ipv6_on_if(
+            &padded_pkt,
+            &eth,
+            our_mac,
+            &stats,
+            NamespaceId(TEST_NS),
+            crate::route::IFINDEX_ETH0,
+            1000,
+        );
+        // Reject either emits an ICMPv6 Reject reply (when ICMP_RATE_LIMITER has tokens)
+        // or drops with `rejected: true` (when a parallel test drained the shared limiter).
+        assert!(
+            matches!(res, ProcessResult::Reply(ref r) if r.is_firewall_reject)
+                || matches!(
+                    res,
+                    ProcessResult::Dropped(DropReason::Firewall { rejected: true, .. })
+                )
+        );
+
+        // 2. IPv6 loopback egress to dport 7777 MUST be denied with FirewallDenied.
+        let mut lo_udp = [0u8; 12];
+        lo_udp[0..2].copy_from_slice(&50001u16.to_be_bytes());
+        lo_udp[2..4].copy_from_slice(&7777u16.to_be_bytes());
+        lo_udp[4..6].copy_from_slice(&12u16.to_be_bytes());
+        assert_eq!(
+            deliver_loopback_v6_chain_on_if(
+                TEST_NS,
+                crate::route::IFINDEX_ETH0,
+                Ipv6Addr::LOOPBACK,
+                Ipv6Addr::LOOPBACK,
+                IPV6_NEXT_UDP,
+                64,
+                0,
+                &lo_udp,
+            ),
+            Err(TxError::FirewallDenied)
+        );
+
+        remove_ns(TEST_NS);
     }
 }

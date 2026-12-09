@@ -923,6 +923,18 @@ pub fn lookup_tuntap_by_index(ns_id: u64, ifindex: u32) -> Result<TunTapLinkSnap
     TunTapRegistry::snapshot_device(dev)
 }
 
+/// Copy the TUN/TAP interface name for `(ns_id, ifindex)` into `out` without heap allocation.
+pub fn copy_tuntap_name(ns_id: u64, ifindex: u32, out: &mut [u8; 16]) -> usize {
+    let reg = TUNTAP_REGISTRY.read();
+    let Some(dev) = reg.devices.get(&ifindex).filter(|d| d.net_ns_id == ns_id) else {
+        return 0;
+    };
+    let bytes = dev.name.as_bytes();
+    let n = bytes.len().min(15);
+    out[..n].copy_from_slice(&bytes[..n]);
+    n
+}
+
 /// Look up a TUN/TAP snapshot in `ns_id` by interface name.
 pub fn lookup_tuntap_by_name(ns_id: u64, name: &str) -> Result<TunTapLinkSnapshot, TunTapError> {
     let reg = TUNTAP_REGISTRY.read();
