@@ -820,9 +820,13 @@ pub struct VmStatSnapshot {
 }
 
 /// Return a point-in-time snapshot of VM reclaim and compaction telemetry for `/proc/vmstat`.
+///
+/// File-backed Active/Inactive residency comes directly from `PAGE_CACHE`
+/// (covering every resident entry up to the runtime RAM cap with zero tracking
+/// ceiling), while anonymous Active/Inactive counts come from `GLOBAL_LRU`.
 pub fn vmstat_snapshot() -> VmStatSnapshot {
-    let (aa, ia, af, inf) =
-        try_with_global_lru(|g| g.core.counts_by_kind()).unwrap_or((0, 0, 0, 0));
+    let (aa, ia, _, _) = try_with_global_lru(|g| g.core.counts_by_kind()).unwrap_or((0, 0, 0, 0));
+    let (af, inf) = crate::page_cache::active_inactive_file_counts();
     VmStatSnapshot {
         nr_active_anon: aa,
         nr_inactive_anon: ia,
@@ -863,12 +867,16 @@ pub fn maybe_run_kswapd(now_ms: u64, free_pages: usize, total_pages: usize) -> u
     }
     let target = wm.kswapd_target(free_pages).clamp(1, 64);
     let _ = lru_age_active(target);
-    PGSCAN_KSWAPD.fetch_add(target as u64, Ordering::Relaxed);
-    let mut reclaimed = crate::page_cache::reclaim_pages(target);
+    let (aged_scanned, _) = crate::page_cache::age_active_pages(target);
+    let out = crate::page_cache::reclaim_pages_budgeted(target, 64, false);
+    let mut reclaimed = out.reclaimed;
     if reclaimed < target {
         reclaimed = reclaimed.saturating_add(crate::memory::reclaim_slab_caches());
     }
-    PGSTEAL_KSWAPD.fetch_add(reclaimed as u64, Ordering::Relaxed);
+    record_kswapd_scan(
+        aged_scanned.saturating_add(out.scanned) as u64,
+        reclaimed as u64,
+    );
     reclaimed
 }
 
@@ -877,16 +885,21 @@ pub fn direct_reclaim(target_pages: usize) -> usize {
     let target = target_pages.clamp(1, 128);
     let _ = wakeup_kswapd();
     let _ = lru_age_active(target);
-    PGSCAN_DIRECT.fetch_add(target as u64, Ordering::Relaxed);
-    let mut reclaimed = crate::page_cache::reclaim_pages(target);
+    let (aged_scanned, _) = crate::page_cache::age_active_pages(target);
+    let scan_budget = target.saturating_mul(2).clamp(64, 256);
+    let out = crate::page_cache::reclaim_pages_budgeted(target, scan_budget, true);
+    let mut scanned = aged_scanned.saturating_add(out.scanned);
+    let mut reclaimed = out.reclaimed;
     if reclaimed < target {
         reclaimed = reclaimed.saturating_add(crate::memory::reclaim_slab_caches());
         if reclaimed < target {
-            reclaimed = reclaimed.saturating_add(crate::page_cache::reclaim_pages(
-                target.saturating_sub(reclaimed),
-            ));
+            let rem = target.saturating_sub(reclaimed);
+            let out2 = crate::page_cache::reclaim_pages_budgeted(rem, scan_budget, true);
+            scanned = scanned.saturating_add(out2.scanned);
+            reclaimed = reclaimed.saturating_add(out2.reclaimed);
         }
     }
+    PGSCAN_DIRECT.fetch_add(scanned as u64, Ordering::Relaxed);
     PGSTEAL_DIRECT.fetch_add(reclaimed as u64, Ordering::Relaxed);
     reclaimed
 }

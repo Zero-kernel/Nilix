@@ -10720,24 +10720,86 @@ fn unmap_vma_pt_range(
             all_table_frames.extend(chunk_tables);
         }
 
-        let mut free_batch = [PhysFrame::containing_address(PhysAddr::new(0)); UNMAP_INLINE_CAP];
-        let mut free_len = 0usize;
-        for &frame in unmapped.inline[..unmapped.inline_len]
-            .iter()
-            .chain(unmapped.overflow.iter())
-        {
-            let phys_addr = frame.start_address().as_u64() as usize;
-            if PAGE_REF_COUNT.release(phys_addr).should_free_unmapped() {
-                free_batch[free_len] = frame;
-                free_len += 1;
-                if free_len == UNMAP_INLINE_CAP {
-                    mm::buddy_allocator::free_physical_pages_batch(&free_batch);
-                    free_len = 0;
+        let total_unmapped = unmapped.inline_len + unmapped.overflow.len();
+        let mut returned_to_hugetlb = false;
+        if total_unmapped == mm::HUGE_PAGE_2M_PAGES && unmapped.inline_len > 0 {
+            let first_frame = unmapped.inline[0];
+            let base_phys = first_frame.start_address().as_u64();
+            if (base_phys & ((mm::HUGE_PAGE_2M_SIZE as u64) - 1)) == 0
+                && mm::hugetlb::should_return_2m_hugepage(base_phys)
+            {
+                let mut contiguous = true;
+                for (i, &frame) in unmapped.inline[..unmapped.inline_len]
+                    .iter()
+                    .chain(unmapped.overflow.iter())
+                    .enumerate()
+                {
+                    if frame.start_address().as_u64() != base_phys + (i as u64) * 4096 {
+                        contiguous = false;
+                        break;
+                    }
+                }
+                if contiguous {
+                    let mut freed_mask = [0u64; 8];
+                    let mut freed_count = 0usize;
+                    for i in 0..mm::HUGE_PAGE_2M_PAGES {
+                        let phys_addr = (base_phys + (i as u64) * 4096) as usize;
+                        if PAGE_REF_COUNT.release(phys_addr).should_free_unmapped() {
+                            freed_mask[i / 64] |= 1u64 << (i % 64);
+                            freed_count += 1;
+                        }
+                    }
+                    if freed_count == mm::HUGE_PAGE_2M_PAGES {
+                        if !mm::hugetlb::try_return_used_2m_hugepage(first_frame) {
+                            unsafe { mm::hugetlb::free_2m_used_span(base_phys) };
+                        }
+                    } else {
+                        let _ = mm::hugetlb::notify_2m_hugepage_split(base_phys);
+                        let mut free_batch =
+                            [PhysFrame::containing_address(PhysAddr::new(0)); UNMAP_INLINE_CAP];
+                        let mut free_len = 0usize;
+                        for i in 0..mm::HUGE_PAGE_2M_PAGES {
+                            if (freed_mask[i / 64] & (1u64 << (i % 64))) != 0 {
+                                free_batch[free_len] = PhysFrame::containing_address(
+                                    PhysAddr::new(base_phys + (i as u64) * 4096),
+                                );
+                                free_len += 1;
+                                if free_len == UNMAP_INLINE_CAP {
+                                    mm::buddy_allocator::free_physical_pages_batch(&free_batch);
+                                    free_len = 0;
+                                }
+                            }
+                        }
+                        if free_len > 0 {
+                            mm::buddy_allocator::free_physical_pages_batch(&free_batch[..free_len]);
+                        }
+                    }
+                    returned_to_hugetlb = true;
                 }
             }
         }
-        if free_len > 0 {
-            mm::buddy_allocator::free_physical_pages_batch(&free_batch[..free_len]);
+
+        if !returned_to_hugetlb {
+            let mut free_batch =
+                [PhysFrame::containing_address(PhysAddr::new(0)); UNMAP_INLINE_CAP];
+            let mut free_len = 0usize;
+            for &frame in unmapped.inline[..unmapped.inline_len]
+                .iter()
+                .chain(unmapped.overflow.iter())
+            {
+                let phys_addr = frame.start_address().as_u64() as usize;
+                if PAGE_REF_COUNT.release(phys_addr).should_free_unmapped() {
+                    free_batch[free_len] = frame;
+                    free_len += 1;
+                    if free_len == UNMAP_INLINE_CAP {
+                        mm::buddy_allocator::free_physical_pages_batch(&free_batch);
+                        free_len = 0;
+                    }
+                }
+            }
+            if free_len > 0 {
+                mm::buddy_allocator::free_physical_pages_batch(&free_batch[..free_len]);
+            }
         }
 
         chunk_off += chunk_len;

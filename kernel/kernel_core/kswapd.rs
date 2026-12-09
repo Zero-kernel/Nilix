@@ -22,10 +22,16 @@ use crate::process::ProcessId;
 /// never miss a transition (500 ms).
 const KSWAPD_IDLE_TIMEOUT_NS: u64 = 500_000_000;
 
+/// Bounded retry backoff after a zero-progress reclaim pass while memory stays
+/// below `low_pages` (100 ms), preventing `kswapd0` from spinning 100% CPU when
+/// all remaining pages are pinned or in use.
+const KSWAPD_BACKOFF_MS: u64 = 100;
+const KSWAPD_BACKOFF_TIMEOUT_NS: u64 = KSWAPD_BACKOFF_MS * 1_000_000;
+
 /// Maximum bounded reclaim rounds per wakeup before yielding back to wait.
 const KSWAPD_MAX_ROUNDS_PER_WAKE: usize = 4;
 
-/// Maximum pages scanned per single reclaim round.
+/// Maximum resident page-cache entries scanned per single reclaim round.
 const KSWAPD_MAX_SCAN_PER_ROUND: usize = 64;
 
 /// Telemetry snapshot of the background `kswapd0` kernel thread.
@@ -43,6 +49,7 @@ static KSWAPD_WAITQ: Once<net::WaitQueue> = Once::new();
 static KSWAPD_TRANSITIONING: AtomicBool = AtomicBool::new(false);
 static KSWAPD_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 static KSWAPD_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
+static KSWAPD_BACKOFF_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 static KSWAPD_GEN: AtomicUsize = AtomicUsize::new(0);
 static KSWAPD_PID: AtomicUsize = AtomicUsize::new(0);
 static KSWAPD_WAKEUPS: AtomicU64 = AtomicU64::new(0);
@@ -79,29 +86,38 @@ fn try_wake_kswapd_waitq() {
     }
 }
 
-/// Request a `kswapd0` wakeup. Lock-free and safe to call from ANY context
-/// (allocator cold refills, IRQ, `PT_LOCK`, or process context): sets the
-/// coalesced pending flag unconditionally and wakes the wait queue immediately
-/// only when in a safe non-IRQ, lock-free process context.
+/// Request a `kswapd0` wakeup. Strictly lock-free and waitqueue-free so it is
+/// safe to invoke from ANY context — including buddy allocator cold refills
+/// reached while the caller holds `PROCESS_TABLE`, `PT_LOCK`, or `IF=0`.
+///
+/// Only arms `KSWAPD_WAKE_PENDING`; actual `WaitQueue::wake_all()` delivery
+/// runs exclusively from [`poll_or_wake_kswapd`] in lock-free scheduler
+/// housekeeping context.
 pub fn wakeup_kswapd() {
     let was_pending = KSWAPD_WAKE_PENDING.swap(true, Ordering::AcqRel);
     if !was_pending {
         // lint-fetch-add: allow
         KSWAPD_WAKEUPS.fetch_add(1, Ordering::Relaxed);
     }
-    if can_wake_waitq_now() {
-        try_wake_kswapd_waitq();
-    }
 }
 
-/// Process-context helper invoked from periodic housekeeping ticks to deliver
-/// any deferred `KSWAPD_WAKE_PENDING` signal recorded while `IF=0` / in IRQ,
-/// or wake `kswapd0` when `free_pages < wm.low_pages`.
+/// Process-context helper invoked from periodic scheduler housekeeping ticks
+/// (with no `PROCESS_TABLE` or `PT_LOCK` held) to deliver deferred
+/// `KSWAPD_WAKE_PENDING` signals or wake `kswapd0` when `free_pages < wm.low_pages`.
 pub fn poll_or_wake_kswapd(now_ms: u64, free_pages: usize, total_pages: usize) -> usize {
     if KSWAPD_PID.load(Ordering::Acquire) != 0 {
+        let backoff_until = KSWAPD_BACKOFF_UNTIL_MS.load(Ordering::Acquire);
+        if backoff_until != 0 && now_ms < backoff_until {
+            // Honor bounded zero-progress backoff so periodic ticks do not
+            // defeat `kswapd0`'s retry sleep while memory stays pinned.
+            return 0;
+        }
         let wm = mm::reclaim::ZoneWatermarks::from_total_pages(total_pages);
         if wm.needs_kswapd(free_pages) {
             wakeup_kswapd();
+            if can_wake_waitq_now() {
+                try_wake_kswapd_waitq();
+            }
         } else if KSWAPD_WAKE_PENDING.load(Ordering::Acquire) && can_wake_waitq_now() {
             try_wake_kswapd_waitq();
         }
@@ -175,6 +191,7 @@ pub fn stop_kswapd() -> Result<i32, KthreadError> {
 
     mm::reclaim::clear_kswapd_wakeup_hook();
     KSWAPD_PID.store(0, Ordering::Release);
+    KSWAPD_BACKOFF_UNTIL_MS.store(0, Ordering::Release);
     KSWAPD_STOP_REQUESTED.store(true, Ordering::Release);
     KSWAPD_WAKE_PENDING.store(true, Ordering::Release);
     try_wake_kswapd_waitq();
@@ -200,8 +217,27 @@ pub fn kswapd_stats() -> KswapdStats {
     }
 }
 
+/// Pure sleep/backoff decision helper for `kswapd0` (unit-tested on host).
+#[inline]
+fn kswapd_wait_timeout_ns(
+    wake_requested: bool,
+    below_low: bool,
+    backoff_required: bool,
+) -> Option<u64> {
+    if backoff_required {
+        Some(KSWAPD_BACKOFF_TIMEOUT_NS)
+    } else if !wake_requested && !below_low {
+        Some(KSWAPD_IDLE_TIMEOUT_NS)
+    } else {
+        None
+    }
+}
+
 /// Pure bounded reclaim-cycle driver parameterized over memory-stat and reclaim
-/// hooks so host unit tests can exercise watermark balancing deterministically.
+/// hooks so host unit tests can exercise watermark balancing and exact scan
+/// accounting deterministically.
+///
+/// `reclaim_batch(target)` returns `(actual_scanned, reclaimed, contended)`.
 fn run_kswapd_reclaim_cycle<FStats, FReclaim, FYield>(
     mut read_free_total: FStats,
     mut reclaim_batch: FReclaim,
@@ -209,7 +245,7 @@ fn run_kswapd_reclaim_cycle<FStats, FReclaim, FYield>(
 ) -> (u64, u64)
 where
     FStats: FnMut() -> (usize, usize),
-    FReclaim: FnMut(usize) -> (usize, bool),
+    FReclaim: FnMut(usize) -> (usize, usize, bool),
     FYield: FnMut(),
 {
     let mut total_scanned = 0u64;
@@ -227,9 +263,9 @@ where
         let target = wm
             .kswapd_target(free_pages)
             .clamp(1, KSWAPD_MAX_SCAN_PER_ROUND);
-        total_scanned = total_scanned.saturating_add(target as u64);
 
-        let (reclaimed, contended) = reclaim_batch(target);
+        let (scanned, reclaimed, contended) = reclaim_batch(target);
+        total_scanned = total_scanned.saturating_add(scanned as u64);
         total_reclaimed = total_reclaimed.saturating_add(reclaimed as u64);
 
         if reclaimed == 0 && !contended {
@@ -245,6 +281,8 @@ where
 
 fn kswapd_thread_fn(gen: usize) -> i32 {
     let waitq = kswapd_waitq();
+    let mut backoff_required = false;
+
     while KSWAPD_GEN.load(Ordering::Acquire) == gen
         && !kthread_should_stop()
         && !KSWAPD_STOP_REQUESTED.load(Ordering::Acquire)
@@ -253,24 +291,27 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
         let wake_requested = KSWAPD_WAKE_PENDING.swap(false, Ordering::AcqRel);
         let mem_stats = mm::FrameAllocator::new().stats();
         let wm = mm::reclaim::ZoneWatermarks::from_total_pages(mem_stats.total_physical_pages);
+        let below_low = wm.needs_kswapd(mem_stats.free_physical_pages);
 
-        if !wake_requested && !wm.needs_kswapd(mem_stats.free_physical_pages) {
+        if let Some(timeout_ns) =
+            kswapd_wait_timeout_ns(wake_requested, below_low, backoff_required)
+        {
             if KSWAPD_GEN.load(Ordering::Acquire) != gen
                 || kthread_should_stop()
                 || KSWAPD_STOP_REQUESTED.load(Ordering::Acquire)
             {
                 break;
             }
-            if KSWAPD_WAKE_PENDING.load(Ordering::Acquire) {
+            if !backoff_required && KSWAPD_WAKE_PENDING.load(Ordering::Acquire) {
                 continue;
             }
-            match crate::syscall::wait_queue_uninterruptible_since(
-                waitq,
-                epoch,
-                Some(KSWAPD_IDLE_TIMEOUT_NS),
-            ) {
+            match crate::syscall::wait_queue_uninterruptible_since(waitq, epoch, Some(timeout_ns)) {
                 net::WaitOutcome::Woken | net::WaitOutcome::TimedOut => {}
                 _ => crate::force_reschedule(),
+            }
+            if backoff_required {
+                backoff_required = false;
+                KSWAPD_BACKOFF_UNTIL_MS.store(0, Ordering::Release);
             }
             continue;
         }
@@ -284,13 +325,23 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
             },
             |target| {
                 let _ = mm::reclaim::lru_age_active(target);
-                let (mut freed, contended) = mm::page_cache::reclaim_pages_with_status(target);
+                let (aged_scanned, _) = mm::page_cache::age_active_pages(target);
+                let out = mm::page_cache::reclaim_pages_budgeted(
+                    target,
+                    KSWAPD_MAX_SCAN_PER_ROUND,
+                    false,
+                );
+                let mut freed = out.reclaimed;
                 if freed < target {
                     freed = freed.saturating_add(mm::reclaim_slab_caches());
                 }
                 let now_ms = crate::time::current_timestamp_ms();
                 let _ = mm::page_cache::maybe_run_background_writeback(now_ms);
-                (freed, contended)
+                (
+                    aged_scanned.saturating_add(out.scanned),
+                    freed,
+                    out.contended,
+                )
             },
             || {
                 if !kthread_should_stop() && !KSWAPD_STOP_REQUESTED.load(Ordering::Acquire) {
@@ -301,9 +352,20 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
         mm::reclaim::record_kswapd_scan(scanned, stolen);
         if stolen > 0 {
             KSWAPD_PAGES_RECLAIMED.fetch_add(stolen, Ordering::Relaxed);
+            backoff_required = false;
+            KSWAPD_BACKOFF_UNTIL_MS.store(0, Ordering::Release);
+        } else {
+            // No reclaim progress while below low watermark: back off for a
+            // bounded retry window so `kswapd0` does not burn 100% CPU scanning
+            // pinned/in-use pages in a tight loop.
+            let now_ms = crate::time::current_timestamp_ms();
+            KSWAPD_BACKOFF_UNTIL_MS
+                .store(now_ms.saturating_add(KSWAPD_BACKOFF_MS), Ordering::Release);
+            backoff_required = true;
         }
     }
 
+    KSWAPD_BACKOFF_UNTIL_MS.store(0, Ordering::Release);
     if KSWAPD_GEN.load(Ordering::Acquire) == gen {
         mm::reclaim::clear_kswapd_wakeup_hook();
         KSWAPD_PID.store(0, Ordering::Release);
@@ -328,15 +390,15 @@ mod tests {
             |target| {
                 let step = target.min(30);
                 free.set(free.get() + step);
-                (step, false)
+                (step + 5, step, false)
             },
             || yields += 1,
         );
-        // Round 1: target = 60, reclaims 30 -> free = 120.
-        // Round 2: target = 30, reclaims 30 -> free = 150 == high -> stops!
+        // Round 1: target = 60, reclaims 30 (scanned 35) -> free = 120.
+        // Round 2: target = 30, reclaims 30 (scanned 35) -> free = 150 == high -> stops!
         assert_eq!(free.get(), 150);
         assert_eq!(reclaimed, 60);
-        assert_eq!(scanned, 90);
+        assert_eq!(scanned, 70);
         assert_eq!(yields, 2);
     }
 
@@ -347,26 +409,48 @@ mod tests {
         let total = 6400usize;
         let mut calls = 0usize;
 
-        let (_scanned, reclaimed) = run_kswapd_reclaim_cycle(
+        let (scanned, reclaimed) = run_kswapd_reclaim_cycle(
             || (free.get(), total),
             |_target| {
                 calls += 1;
                 if calls == 1 {
                     // Transient lock contention -> must retry rather than stopping early.
-                    (0, true)
+                    (0, 0, true)
                 } else if calls == 2 {
                     free.set(free.get() + 10);
-                    (10, false)
+                    (12, 10, false)
                 } else {
                     // Clean exhaustion -> must stop immediately on round 3.
-                    (0, false)
+                    (8, 0, false)
                 }
             },
             || {},
         );
         assert_eq!(calls, 3);
         assert_eq!(reclaimed, 10);
+        assert_eq!(scanned, 20);
         assert_eq!(free.get(), 60);
+    }
+
+    #[test]
+    fn kswapd_backs_off_after_zero_progress_even_when_below_low_watermark() {
+        // Normally below_low wakes immediately without sleeping.
+        assert_eq!(kswapd_wait_timeout_ns(false, true, false), None);
+        // After a zero-progress pass, kswapd MUST sleep for the bounded retry
+        // timeout even while free memory remains below low_pages.
+        assert_eq!(
+            kswapd_wait_timeout_ns(false, true, true),
+            Some(KSWAPD_BACKOFF_TIMEOUT_NS)
+        );
+        assert_eq!(
+            kswapd_wait_timeout_ns(true, true, true),
+            Some(KSWAPD_BACKOFF_TIMEOUT_NS)
+        );
+        // Above low_pages with no pending wake enters the normal idle sleep.
+        assert_eq!(
+            kswapd_wait_timeout_ns(false, false, false),
+            Some(KSWAPD_IDLE_TIMEOUT_NS)
+        );
     }
 
     #[test]

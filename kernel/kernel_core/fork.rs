@@ -2986,6 +2986,29 @@ unsafe fn copy_page_table_cow_with_shared_and_pool(
         unsafe {
             commit_parent_cow(&plan);
         }
+        // Record every committed child user mapping in the global reverse-mapping
+        // table (strict leaf lock, zero heap allocation, after all rollbacks are past).
+        for leaf in plan.leaf_updates.as_slice() {
+            if !leaf.mmio
+                && leaf
+                    .original_flags
+                    .contains(PageTableFlags::USER_ACCESSIBLE)
+            {
+                let mut rflags = mm::rmap::RMAP_FLAG_ANON;
+                if leaf.shared {
+                    rflags |= mm::rmap::RMAP_FLAG_SHARED;
+                }
+                if leaf.is_huge_2m {
+                    rflags |= mm::rmap::RMAP_FLAG_HUGE_2M;
+                }
+                let _ = mm::rmap::rmap_add(
+                    leaf.phys_addr.as_u64(),
+                    child_page_table as u64,
+                    leaf.virt_addr,
+                    rflags,
+                );
+            }
+        }
         #[cfg(debug_assertions)]
         kprintln!("[FORKDIAG] FD8 committed");
 
@@ -6567,6 +6590,8 @@ struct LeafUpdate {
     original_flags: PageTableFlags,
     /// 物理地址
     phys_addr: PhysAddr,
+    /// 用户虚拟地址 (for reverse-mapping registration on fork commit)
+    virt_addr: usize,
     /// Exact delta already staged in PAGE_REF_COUNT. Zero until
     /// staging succeeds; used to transactionally unwind a failed prefix.
     ref_delta: u32,
@@ -6790,6 +6815,7 @@ impl CowClonePlan {
             entry_ptr: entry as *mut PageTableEntry,
             original_flags,
             phys_addr: entry.addr(),
+            virt_addr,
             ref_delta: 0,
             shared,
             mmio: false,
@@ -7087,6 +7113,7 @@ fn clone_leaf_pt(
                 entry_ptr: unsafe { parent_ptr.add(idx).cast::<PageTableEntry>() },
                 original_flags,
                 phys_addr,
+                virt_addr: entry_base,
                 ref_delta: 0,
                 shared,
                 mmio,
@@ -7556,6 +7583,7 @@ pub fn run_cow_refcount_self_test() {
         entry_ptr: &mut shared_parent,
         original_flags: user_writable,
         phys_addr: PhysAddr::new(0x1000),
+        virt_addr: 0x1000_0000,
         ref_delta: 1,
         shared: true,
         mmio: false,
@@ -7631,6 +7659,7 @@ pub fn run_cow_refcount_self_test() {
                 entry_ptr: core::ptr::null_mut(),
                 original_flags: flags,
                 phys_addr: PhysAddr::new(phys as u64),
+                virt_addr: 0x2000_0000,
                 ref_delta: 0,
                 shared: false,
                 mmio: false,
@@ -7657,6 +7686,7 @@ pub fn run_cow_refcount_self_test() {
         entry_ptr: &mut supervisor_parent,
         original_flags: supervisor_flags,
         phys_addr: PhysAddr::new(base as u64),
+        virt_addr: 0,
         ref_delta: 0,
         shared: false,
         mmio: false,
@@ -7678,6 +7708,7 @@ pub fn run_cow_refcount_self_test() {
         entry_ptr: &mut readonly_parent,
         original_flags: user_readonly,
         phys_addr: PhysAddr::new(base as u64),
+        virt_addr: 0x3000_0000,
         ref_delta: 2,
         shared: false,
         mmio: false,
@@ -7703,6 +7734,7 @@ pub fn run_cow_refcount_self_test() {
         entry_ptr: &mut refork_parent,
         original_flags: write_cow_flags,
         phys_addr: PhysAddr::new(base as u64),
+        virt_addr: 0x4000_0000,
         ref_delta: 1,
         shared: false,
         mmio: false,
@@ -8639,6 +8671,7 @@ mod tests {
                 entry_ptr: core::ptr::null_mut(),
                 original_flags: PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE,
                 phys_addr: PhysAddr::new(0x10_0000 + (i as u64) * 4096),
+                virt_addr: 0x5000_0000 + i * 4096,
                 ref_delta: (i & 3) as u32,
                 shared: i % 5 == 0,
                 mmio: false,

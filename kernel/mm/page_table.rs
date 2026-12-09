@@ -1921,6 +1921,12 @@ impl PageTableManager {
                     frame.start_address().as_u64() | leaf_flags.bits(),
                     Ordering::Release,
                 );
+                let _ = crate::rmap::rmap_add(
+                    frame.start_address().as_u64(),
+                    self.root_phys,
+                    cur_v as usize,
+                    crate::rmap::RMAP_FLAG_ANON,
+                );
                 mapped += 1;
                 cur_v = cur_v.wrapping_add(4096);
             }
@@ -1972,12 +1978,14 @@ impl PageTableManager {
             p1_start: usize,
             len: usize,
             phys_start: u64,
+            va_start: u64,
         }
         let mut spans = [PtSpan {
             pt: core::ptr::null_mut(),
             p1_start: 0,
             len: 0,
             phys_start: 0,
+            va_start: 0,
         }; 2];
         let mut span_count = 0usize;
 
@@ -2038,6 +2046,7 @@ impl PageTableManager {
                     p1_start: p1,
                     len: chunk,
                     phys_start: chunk_phys_start,
+                    va_start: cur_v,
                 };
             }
             span_count += 1;
@@ -2065,6 +2074,12 @@ impl PageTableManager {
                     let atomic_slot =
                         unsafe { &*(entry as *mut PageTableEntry).cast::<AtomicU64>() };
                     atomic_slot.store(0, Ordering::Release);
+                    if start_u < USER_HALF_END
+                        && actual_flags.contains(PageTableFlags::USER_ACCESSIBLE)
+                    {
+                        let va = span.va_start + (offset as u64) * 4096;
+                        let _ = crate::rmap::rmap_remove(actual_phys, self.root_phys, va as usize);
+                    }
                     cleared += 1;
                     if actual_phys == expected {
                         matched += 1;
@@ -2267,6 +2282,17 @@ impl PageTableManager {
             crate::tlb_shootdown::flush_page_local(page.start_address());
         }
 
+        if page.start_address().as_u64() < USER_HALF_END
+            && flags.contains(PageTableFlags::USER_ACCESSIBLE)
+        {
+            let _ = crate::rmap::rmap_add(
+                frame.start_address().as_u64(),
+                self.root_phys,
+                page.start_address().as_u64() as usize,
+                crate::rmap::RMAP_FLAG_ANON,
+            );
+        }
+
         Ok(())
     }
 
@@ -2373,6 +2399,12 @@ impl PageTableManager {
             return Err(SingleMapExistingError::PageAlreadyMapped);
         }
         pte.set_addr(frame.start_address(), flags);
+        let _ = crate::rmap::rmap_add(
+            frame.start_address().as_u64(),
+            self.root_phys,
+            virt_u as usize,
+            crate::rmap::RMAP_FLAG_ANON,
+        );
         Ok(pml4_modified)
     }
 
@@ -2547,6 +2579,12 @@ impl PageTableManager {
         };
 
         pt[p1].set_addr(frame.start_address(), flags);
+        let _ = crate::rmap::rmap_add(
+            frame.start_address().as_u64(),
+            self.root_phys,
+            virt_u as usize,
+            crate::rmap::RMAP_FLAG_ANON,
+        );
         Ok((used, pml4_modified))
     }
 
@@ -2790,6 +2828,12 @@ impl PageTableManager {
                 let phys = frames[mapped].start_address().as_u64();
                 let atomic_slot = unsafe { &*(slot as *mut PageTableEntry).cast::<AtomicU64>() };
                 atomic_slot.store(phys | leaf_bits, Ordering::Release);
+                let _ = crate::rmap::rmap_add(
+                    phys,
+                    self.root_phys,
+                    cur_v as usize,
+                    crate::rmap::RMAP_FLAG_ANON,
+                );
                 mapped += 1;
                 cur_v = cur_v.wrapping_add(4096);
             }
@@ -2868,6 +2912,7 @@ impl PageTableManager {
                     {
                         let base_phys = pde.addr().as_u64() & !0x1f_ffff;
                         pde.set_unused();
+                        let _ = crate::rmap::rmap_remove(base_phys, self.root_phys, cur_v as usize);
                         for offset in 0..512usize {
                             let frame = PhysFrame::containing_address(PhysAddr::new(
                                 base_phys + (offset as u64) * 4096,
@@ -2893,9 +2938,13 @@ impl PageTableManager {
                                 }
                                 let frame = PhysFrame::containing_address(pte.addr());
                                 pte.set_unused();
-                                let page = Page::containing_address(VirtAddr::new(
-                                    cur_v + (offset as u64) * 4096,
-                                ));
+                                let va = cur_v + (offset as u64) * 4096;
+                                let _ = crate::rmap::rmap_remove(
+                                    frame.start_address().as_u64(),
+                                    self.root_phys,
+                                    va as usize,
+                                );
+                                let page = Page::containing_address(VirtAddr::new(va));
                                 on_frame(page, frame);
                             } else {
                                 let raw_pte =
@@ -2908,9 +2957,13 @@ impl PageTableManager {
                                     if phys.as_u64() != 0 {
                                         let frame = PhysFrame::containing_address(phys);
                                         pte.set_unused();
-                                        let page = Page::containing_address(VirtAddr::new(
-                                            cur_v + (offset as u64) * 4096,
-                                        ));
+                                        let va = cur_v + (offset as u64) * 4096;
+                                        let _ = crate::rmap::rmap_remove(
+                                            phys.as_u64(),
+                                            self.root_phys,
+                                            va as usize,
+                                        );
+                                        let page = Page::containing_address(VirtAddr::new(va));
                                         on_frame(page, frame);
                                     }
                                 }
@@ -3013,7 +3066,27 @@ impl PageTableManager {
         }
         let pt = &mut *(phys_offset.wrapping_add(pde.addr().as_u64()) as *mut PageTable);
         let pte_slot = (&mut pt[addr.p1_index()] as *mut PageTableEntry).cast::<u64>();
+        let old_raw = core::ptr::read_volatile(pte_slot);
         core::ptr::write_volatile(pte_slot, raw);
+        let old_flags = PageTableFlags::from_bits_truncate(old_raw);
+        let old_phys = old_raw & 0x000f_ffff_ffff_f000;
+        if old_flags.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+            || (!old_flags.contains(PageTableFlags::PRESENT)
+                && !is_swap_pte(old_raw)
+                && old_phys != 0)
+        {
+            let _ = crate::rmap::rmap_remove(old_phys, self.root_phys, addr_u as usize);
+        }
+        let new_flags = PageTableFlags::from_bits_truncate(raw);
+        let new_phys = raw & 0x000f_ffff_ffff_f000;
+        if new_flags.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE) {
+            let _ = crate::rmap::rmap_add(
+                new_phys,
+                self.root_phys,
+                addr_u as usize,
+                crate::rmap::RMAP_FLAG_ANON,
+            );
+        }
         Ok(())
     }
 
@@ -3117,7 +3190,27 @@ impl PageTableManager {
         }
         let pt = &mut *(phys_offset.wrapping_add(pd[p2_idx].addr().as_u64()) as *mut PageTable);
         let pte_slot = (&mut pt[p1_idx] as *mut PageTableEntry).cast::<u64>();
+        let old_raw = core::ptr::read_volatile(pte_slot);
         core::ptr::write_volatile(pte_slot, raw);
+        let old_flags = PageTableFlags::from_bits_truncate(old_raw);
+        let old_phys = old_raw & 0x000f_ffff_ffff_f000;
+        if old_flags.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+            || (!old_flags.contains(PageTableFlags::PRESENT)
+                && !is_swap_pte(old_raw)
+                && old_phys != 0)
+        {
+            let _ = crate::rmap::rmap_remove(old_phys, self.root_phys, addr_u as usize);
+        }
+        let new_flags = PageTableFlags::from_bits_truncate(raw);
+        let new_phys = raw & 0x000f_ffff_ffff_f000;
+        if new_flags.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE) {
+            let _ = crate::rmap::rmap_add(
+                new_phys,
+                self.root_phys,
+                addr_u as usize,
+                crate::rmap::RMAP_FLAG_ANON,
+            );
+        }
         Ok(())
     }
 
@@ -3401,6 +3494,12 @@ impl PageTableManager {
         let pd =
             unsafe { &mut *(phys_offset_u.wrapping_add(pdpte.addr().as_u64()) as *mut PageTable) };
         pd[p2].set_addr(phys_2m.start_address(), flags | PageTableFlags::HUGE_PAGE);
+        let _ = crate::rmap::rmap_add(
+            phys_2m.start_address().as_u64(),
+            self.root_phys,
+            virt_2m.as_u64() as usize,
+            crate::rmap::RMAP_FLAG_ANON | crate::rmap::RMAP_FLAG_HUGE_2M,
+        );
         Ok((pml4_modified, used_count))
     }
 
@@ -3492,6 +3591,20 @@ impl PageTableManager {
         let new_pde_raw = pt_frame.start_address().as_u64() | parent_bits;
         let pde_atomic = unsafe { &*(pde as *mut PageTableEntry as *const AtomicU64) };
         pde_atomic.store(new_pde_raw, Ordering::Release);
+
+        // Update reverse-mapping table from the single 2 MiB entry to 512 4 KiB
+        // entries and notify `hugetlb` that this span was split into order-0 pages.
+        let va_2m = (addr_u & !0x1f_ffff) as usize;
+        let _ = crate::rmap::rmap_remove(base_phys, self.root_phys, va_2m);
+        for i in 0..512usize {
+            let _ = crate::rmap::rmap_add(
+                base_phys + (i as u64) * 4096,
+                self.root_phys,
+                va_2m + i * 4096,
+                crate::rmap::RMAP_FLAG_ANON,
+            );
+        }
+        let _ = crate::hugetlb::notify_2m_hugepage_split(base_phys);
 
         Ok(Some(pt_frame))
     }
@@ -3613,6 +3726,7 @@ impl PageTableManager {
                         had_huge = true;
                         let base_phys = pde.addr().as_u64() & !0x1f_ffff;
                         pde.set_unused();
+                        let _ = crate::rmap::rmap_remove(base_phys, self.root_phys, cur_v as usize);
                         for offset in 0..512usize {
                             let frame = PhysFrame::containing_address(PhysAddr::new(
                                 base_phys + (offset as u64) * 4096,
@@ -3638,9 +3752,13 @@ impl PageTableManager {
                                 }
                                 let frame = PhysFrame::containing_address(pte.addr());
                                 pte.set_unused();
-                                let page = Page::containing_address(VirtAddr::new(
-                                    cur_v + (offset as u64) * 4096,
-                                ));
+                                let va = cur_v + (offset as u64) * 4096;
+                                let _ = crate::rmap::rmap_remove(
+                                    frame.start_address().as_u64(),
+                                    self.root_phys,
+                                    va as usize,
+                                );
+                                let page = Page::containing_address(VirtAddr::new(va));
                                 on_frame(page, frame);
                             } else {
                                 let raw_pte =
@@ -3653,9 +3771,13 @@ impl PageTableManager {
                                     if phys.as_u64() != 0 {
                                         let frame = PhysFrame::containing_address(phys);
                                         pte.set_unused();
-                                        let page = Page::containing_address(VirtAddr::new(
-                                            cur_v + (offset as u64) * 4096,
-                                        ));
+                                        let va = cur_v + (offset as u64) * 4096;
+                                        let _ = crate::rmap::rmap_remove(
+                                            phys.as_u64(),
+                                            self.root_phys,
+                                            va as usize,
+                                        );
+                                        let page = Page::containing_address(VirtAddr::new(va));
                                         on_frame(page, frame);
                                     }
                                 }
@@ -3712,7 +3834,24 @@ impl PageTableManager {
             expected_frame,
             new_frame,
             flags,
-        )
+        )?;
+        if addr.as_u64() < USER_HALF_END && expected_frame != new_frame {
+            let va = addr.as_u64() as usize;
+            let _ = crate::rmap::rmap_remove(
+                expected_frame.start_address().as_u64(),
+                self.root_phys,
+                va,
+            );
+            if flags.contains(PageTableFlags::USER_ACCESSIBLE) {
+                let _ = crate::rmap::rmap_add(
+                    new_frame.start_address().as_u64(),
+                    self.root_phys,
+                    va,
+                    crate::rmap::RMAP_FLAG_ANON,
+                );
+            }
+        }
+        Ok(())
     }
 
     /// 取消映射虚拟页
@@ -3734,6 +3873,13 @@ impl PageTableManager {
 
         flush.ignore();
         crate::tlb_shootdown::flush_page_local(page.start_address());
+        if page.start_address().as_u64() < USER_HALF_END {
+            let _ = crate::rmap::rmap_remove(
+                frame.start_address().as_u64(),
+                self.root_phys,
+                page.start_address().as_u64() as usize,
+            );
+        }
         Ok(frame)
     }
 
@@ -3820,6 +3966,9 @@ impl PageTableManager {
         // Reclaim: extract frame and clear PTE
         let frame = PhysFrame::containing_address(phys);
         pte.set_unused();
+        if addr.as_u64() < USER_HALF_END {
+            let _ = crate::rmap::rmap_remove(phys.as_u64(), self.root_phys, addr.as_u64() as usize);
+        }
         Some(frame)
     }
 
@@ -7784,5 +7933,71 @@ mod tests {
             virt_to_phys_direct(VirtAddr::new(KERNEL_VIRT_BASE + 0x1000), 4096),
             None
         );
+    }
+
+    #[test]
+    fn page_table_mutations_keep_global_rmap_synchronized() {
+        let mut arena = HostedPtArena::new();
+        let mut mgr = unsafe { arena.manager(PtDomain::UserAddressSpace) };
+        let mut alloc = HostedFrameAlloc {
+            next_idx: 2,
+            limit_idx: 12,
+        };
+        let uflags =
+            PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE;
+
+        // Use unique physical addresses well within `direct_map_limit()` so
+        // parallel mm tests cannot collide.
+        let f_orig = PhysFrame::containing_address(PhysAddr::new(0x2200_0000));
+        let f_cow = PhysFrame::containing_address(PhysAddr::new(0x2200_1000));
+        let va = VirtAddr::new(0x0040_0000);
+        let page = Page::containing_address(va);
+
+        // 1. Install user 4 KiB mapping -> rmap records 1 mapping.
+        mgr.map_user_pages_no_flush(page, &[f_orig], uflags, 3, &mut alloc)
+            .expect("map user page");
+        assert_eq!(crate::rmap::rmap_mapping_count(0x2200_0000), 1);
+
+        // 2. Unmap -> rmap count drops back to 0.
+        let mut unmapped_count = 0usize;
+        mgr.unmap_user_range_no_flush(va, 4096, |_, frame| {
+            assert_eq!(frame, f_orig);
+            unmapped_count += 1;
+        });
+        assert_eq!(unmapped_count, 1);
+        assert_eq!(crate::rmap::rmap_mapping_count(0x2200_0000), 0);
+
+        // 3. Map a second frame at the same VA, then unmap cleanly.
+        mgr.map_user_pages_no_flush(page, &[f_cow], uflags, 0, &mut alloc)
+            .expect("remap cow frame");
+        assert_eq!(crate::rmap::rmap_mapping_count(0x2200_1000), 1);
+        mgr.unmap_user_range_no_flush(va, 4096, |_, _| {});
+        assert_eq!(crate::rmap::rmap_mapping_count(0x2200_1000), 0);
+
+        // 4. Map a 2 MiB user huge page -> rmap records 1 huge entry, then unmap -> 0.
+        let huge_phys = 0x2400_0000u64;
+        let huge_va = VirtAddr::new(0x0080_0000);
+        let mut table_pool = [
+            Some(PhysFrame::containing_address(PhysAddr::new(0x8000))),
+            Some(PhysFrame::containing_address(PhysAddr::new(0x9000))),
+        ];
+        let mut used_tables = [None; 2];
+        mgr.map_user_huge_2m_no_flush(
+            huge_va,
+            PhysFrame::containing_address(PhysAddr::new(huge_phys)),
+            uflags,
+            &mut table_pool,
+            &mut used_tables,
+        )
+        .expect("map 2M huge page");
+        assert_eq!(crate::rmap::rmap_mapping_count(huge_phys), 1);
+
+        // Unmap the entire 2 MiB huge page cleanly -> rmap count drops to 0.
+        let mut huge_subpages = 0usize;
+        mgr.unmap_user_range_no_flush(huge_va, 2 * 1024 * 1024, |_, _| {
+            huge_subpages += 1;
+        });
+        assert_eq!(huge_subpages, 512);
+        assert_eq!(crate::rmap::rmap_mapping_count(huge_phys), 0);
     }
 }

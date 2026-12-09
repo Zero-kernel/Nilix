@@ -26810,6 +26810,8 @@ fn free_address_space_with_kpti_inner(
             free_page_table_level(
                 root_table,
                 4,
+                memory_space as u64,
+                0,
                 &mut data_batch,
                 &mut pt_batch,
                 zone0,
@@ -26878,6 +26880,8 @@ fn free_address_space_with_kpti_inner(
 #[inline]
 unsafe fn free_leaf_pt(
     table: &mut PageTable,
+    as_id: u64,
+    va_prefix: usize,
     data_batch: &mut AddressSpaceFreeBatch,
     zone0: Option<mm::memory::CowZone0Snapshot>,
 ) {
@@ -26902,6 +26906,7 @@ unsafe fn free_leaf_pt(
         }
         let words = [w0, w1, w2, w3, w4, w5, w6, w7];
         let mut phys_line = [0u64; 8];
+        let mut va_line = [0usize; 8];
         let mut phys_len = 0usize;
         for (off, &raw_val) in words.iter().enumerate() {
             if raw_val == 0 {
@@ -26918,6 +26923,7 @@ unsafe fn free_leaf_pt(
             let entry_phys = raw_val & PTE_ADDR_MASK;
             if (raw_val & PTE_PRESENT_BIT) != 0 || entry_phys != 0 {
                 phys_line[phys_len] = entry_phys;
+                va_line[phys_len] = va_prefix + (base_idx + off) * 4096;
                 phys_len += 1;
             }
         }
@@ -26932,7 +26938,9 @@ unsafe fn free_leaf_pt(
                 }
             }
         }
-        for &p in &phys_line[..phys_len] {
+        for i in 0..phys_len {
+            let p = phys_line[i];
+            let _ = mm::rmap::rmap_remove(p, as_id, va_line[i]);
             free_leaf_frame(PhysAddr::new(p), data_batch, zone0);
         }
         base_idx += 8;
@@ -26953,13 +26961,15 @@ unsafe fn free_leaf_pt(
 unsafe fn free_page_table_level(
     table: &mut PageTable,
     level: u8,
+    as_id: u64,
+    va_prefix: usize,
     data_batch: &mut AddressSpaceFreeBatch,
     pt_batch: &mut AddressSpaceFreeBatch,
     zone0: Option<mm::memory::CowZone0Snapshot>,
     allow_preempt: bool,
 ) {
     if level == 1 {
-        free_leaf_pt(table, data_batch, zone0);
+        free_leaf_pt(table, as_id, va_prefix, data_batch, zone0);
         return;
     }
     // PML4 只处理用户空间条目 (0-255)，其他层级处理全部 512 条目。
@@ -26973,6 +26983,7 @@ unsafe fn free_page_table_level(
     const PTE_USER_BIT: u64 = 1 << 2;
     const PTE_HUGE_BIT: u64 = 1 << 7;
     let idx_limit = if level == 4 { 256usize } else { 512usize };
+    let level_shift = 12usize + 9usize * (level as usize - 1);
     let raw = &mut *(table as *mut PageTable).cast::<[u64; 512]>();
 
     let mut base_idx = 0usize;
@@ -27005,12 +27016,46 @@ unsafe fn free_page_table_level(
                 continue;
             }
 
+            let child_va = va_prefix | ((base_idx + off) << level_shift);
+
             if (raw_val & PTE_HUGE_BIT) != 0 {
                 if level == 2 {
                     let base_phys = raw_val & 0x000f_ffff_ffe0_0000;
-                    for sub in 0..mm::HUGE_PAGE_2M_PAGES {
-                        let sub_phys = PhysAddr::new(base_phys + (sub as u64) * 4096);
-                        free_leaf_frame(sub_phys, data_batch, zone0);
+                    let _ = mm::rmap::rmap_remove(base_phys, as_id, child_va);
+                    if mm::hugetlb::should_return_2m_hugepage(base_phys) {
+                        let mut freed_mask = [0u64; 8];
+                        let mut freed_count = 0usize;
+                        for sub in 0..mm::HUGE_PAGE_2M_PAGES {
+                            let sub_phys = (base_phys + (sub as u64) * 4096) as usize;
+                            if crate::fork::PAGE_REF_COUNT
+                                .release(sub_phys)
+                                .should_free_unmapped()
+                            {
+                                freed_mask[sub / 64] |= 1u64 << (sub % 64);
+                                freed_count += 1;
+                            }
+                        }
+                        if freed_count == mm::HUGE_PAGE_2M_PAGES {
+                            let first_frame =
+                                PhysFrame::containing_address(PhysAddr::new(base_phys));
+                            if !mm::hugetlb::try_return_used_2m_hugepage(first_frame) {
+                                mm::hugetlb::free_2m_used_span(base_phys);
+                            }
+                        } else {
+                            let _ = mm::hugetlb::notify_2m_hugepage_split(base_phys);
+                            for sub in 0..mm::HUGE_PAGE_2M_PAGES {
+                                if (freed_mask[sub / 64] & (1u64 << (sub % 64))) != 0 {
+                                    data_batch.push(PhysFrame::containing_address(PhysAddr::new(
+                                        base_phys + (sub as u64) * 4096,
+                                    )));
+                                }
+                            }
+                        }
+                    } else {
+                        for sub in 0..mm::HUGE_PAGE_2M_PAGES {
+                            let sub_phys = PhysAddr::new(base_phys + (sub as u64) * 4096);
+                            free_leaf_frame(sub_phys, data_batch, zone0);
+                        }
                     }
                     if allow_preempt {
                         crate::scheduler_hook::cond_resched();
@@ -27027,11 +27072,13 @@ unsafe fn free_page_table_level(
             let entry_phys = PhysAddr::new(raw_val & PTE_ADDR_MASK);
             let next_table = phys_to_virt_table(entry_phys);
             if level == 2 {
-                free_leaf_pt(next_table, data_batch, zone0);
+                free_leaf_pt(next_table, as_id, child_va, data_batch, zone0);
             } else {
                 free_page_table_level(
                     next_table,
                     level - 1,
+                    as_id,
+                    child_va,
                     data_batch,
                     pt_batch,
                     zone0,

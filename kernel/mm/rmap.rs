@@ -24,11 +24,11 @@ use spin::Mutex;
 /// Number of cache-line-isolated `rmap` hash shards (power of two).
 pub const RMAP_SHARDS: usize = 16;
 
-/// Fixed slot capacity per shard (total 4096 live reverse mappings across 16 shards).
-pub const RMAP_SLOTS_PER_SHARD: usize = 256;
+/// Fixed slot capacity per shard (total 8192 live reverse mappings across 16 shards).
+pub const RMAP_SLOTS_PER_SHARD: usize = 512;
 
 /// Hash bucket count per shard (power of two).
-const RMAP_BUCKETS_PER_SHARD: usize = 256;
+const RMAP_BUCKETS_PER_SHARD: usize = 512;
 
 const NONE_SLOT: u16 = u16::MAX;
 
