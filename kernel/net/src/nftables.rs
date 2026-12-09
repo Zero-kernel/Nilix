@@ -178,7 +178,10 @@ pub enum NftError {
 pub enum NftVerdict {
     Accept,
     Drop,
-    Reject { reject_type: u32, icmp_code: u8 },
+    Reject {
+        reject_type: u32,
+        icmp_code: Option<u8>,
+    },
 }
 
 /// Packet metadata and zero-copy header slices presented to [`evaluate_hook`].
@@ -268,8 +271,6 @@ enum CompiledVerdict {
     Return,
     Jump(usize),
     Goto(usize),
-    /// Unresolved jump/goto chain name during standalone `compile_rule_expressions`.
-    UnresolvedJump,
 }
 
 #[derive(Debug)]
@@ -316,7 +317,7 @@ enum CompiledExpr {
     },
     Reject {
         reject_type: u32,
-        icmp_code: u8,
+        icmp_code: Option<u8>,
     },
     Byteorder {
         sreg_off: u8,
@@ -646,11 +647,36 @@ fn compile_single_expr(
                 }
                 let code = code.ok_or(NftError::Invalid)?;
                 let verdict = match code {
-                    c if c == NF_ACCEPT as i32 => CompiledVerdict::Accept,
-                    c if c == NF_DROP as i32 => CompiledVerdict::Drop,
-                    NFT_CONTINUE => CompiledVerdict::Continue,
-                    NFT_BREAK => CompiledVerdict::Break,
-                    NFT_RETURN => CompiledVerdict::Return,
+                    c if c == NF_ACCEPT as i32 => {
+                        if target_chain.is_some() {
+                            return Err(NftError::Invalid);
+                        }
+                        CompiledVerdict::Accept
+                    }
+                    c if c == NF_DROP as i32 => {
+                        if target_chain.is_some() {
+                            return Err(NftError::Invalid);
+                        }
+                        CompiledVerdict::Drop
+                    }
+                    NFT_CONTINUE => {
+                        if target_chain.is_some() {
+                            return Err(NftError::Invalid);
+                        }
+                        CompiledVerdict::Continue
+                    }
+                    NFT_BREAK => {
+                        if target_chain.is_some() {
+                            return Err(NftError::Invalid);
+                        }
+                        CompiledVerdict::Break
+                    }
+                    NFT_RETURN => {
+                        if target_chain.is_some() {
+                            return Err(NftError::Invalid);
+                        }
+                        CompiledVerdict::Return
+                    }
                     NFT_JUMP => {
                         if target_chain.is_none() {
                             return Err(NftError::Invalid);
@@ -726,18 +752,34 @@ fn compile_single_expr(
         }
         "reject" => {
             let mut reject_type = 0u32;
-            let mut icmp_code = 3u8; // ICMP_PORT_UNREACH
+            let mut icmp_code: Option<u8> = None;
             for item in NlaSliceIter::new(data) {
                 let (ty, val) = item?;
                 match ty {
                     NFTA_REJECT_TYPE => reject_type = read_be32(val)?,
-                    NFTA_REJECT_ICMP_CODE if val.len() == 1 => icmp_code = val[0],
+                    NFTA_REJECT_ICMP_CODE if val.len() == 1 => icmp_code = Some(val[0]),
                     NFTA_REJECT_ICMP_CODE => return Err(NftError::Invalid),
                     _ => {}
                 }
             }
-            if reject_type > 2 {
-                return Err(NftError::Invalid);
+            // Linux `nft_reject_init`:
+            // 0 = NFT_REJECT_ICMP_UNREACH, 1 = NFT_REJECT_TCP_RST (forbids ICMP_CODE),
+            // 2 = NFT_REJECT_ICMPX_UNREACH (codes 0..=3: NO_ROUTE, PORT_UNREACH, HOST_UNREACH, ADMIN_PROHIBITED).
+            match reject_type {
+                0 => {}
+                1 => {
+                    if icmp_code.is_some() {
+                        return Err(NftError::Invalid);
+                    }
+                }
+                2 => {
+                    if let Some(code) = icmp_code {
+                        if code > 3 {
+                            return Err(NftError::Invalid);
+                        }
+                    }
+                }
+                _ => return Err(NftError::Invalid),
             }
             Ok(CompiledExpr::Reject {
                 reject_type,
@@ -868,43 +910,105 @@ fn find_preserved_counters(
     None
 }
 
-/// Validate that the resolved `JUMP`/`GOTO` call graph across `chains` is acyclic
-/// and never exceeds `MAX_NFT_JUMP_DEPTH` (matching Linux `nft_check_loops`).
+/// Validate that the resolved `JUMP`/`GOTO` call graph across `chains` is acyclic,
+/// never exceeds `MAX_NFT_JUMP_DEPTH` (matching Linux `nft_check_loops`), and never
+/// reaches a `reject` expression from `PRE_ROUTING` or `POST_ROUTING` base chains
+/// (matching Linux `nft_reject_validate`).
+///
+/// Runs in strict **O(V + E)** time via 3-color iterative DFS with memoized subtree
+/// max-height and reject-reachability so adversarial diamond DAGs can never trigger
+/// exponential traversal under `NFT_STATE.write()`.
 fn validate_chain_call_graph(chains: &[CompiledChain]) -> Result<(), NftError> {
+    const UNVISITED: u8 = 0;
+    const VISITING: u8 = 1;
+    const VISITED: u8 = 2;
+
+    let n = chains.len();
+    let mut color = AdmittedVec::new(HeapClass::NetnsConfig);
+    let mut max_height = AdmittedVec::new(HeapClass::NetnsConfig);
+    let mut has_reject = AdmittedVec::new(HeapClass::NetnsConfig);
+    color.try_reserve_exact(n).map_err(|_| NftError::NoMemory)?;
+    max_height
+        .try_reserve_exact(n)
+        .map_err(|_| NftError::NoMemory)?;
+    has_reject
+        .try_reserve_exact(n)
+        .map_err(|_| NftError::NoMemory)?;
+    for c in chains {
+        color.try_push(UNVISITED).map_err(|_| NftError::NoMemory)?;
+        max_height.try_push(0u8).map_err(|_| NftError::NoMemory)?;
+        let direct_reject = c.rules.as_slice().iter().any(|r| {
+            r.exprs
+                .as_slice()
+                .iter()
+                .any(|e| matches!(e, CompiledExpr::Reject { .. }))
+        });
+        has_reject
+            .try_push(direct_reject)
+            .map_err(|_| NftError::NoMemory)?;
+    }
+
     #[derive(Clone, Copy)]
     struct Frame {
         chain_idx: usize,
         rule_idx: usize,
         expr_idx: usize,
+        best_h: u8,
+        reaches_reject: bool,
     }
     let mut stack = [Frame {
         chain_idx: 0,
         rule_idx: 0,
         expr_idx: 0,
+        best_h: 0,
+        reaches_reject: false,
     }; MAX_NFT_JUMP_DEPTH + 1];
 
-    for start in 0..chains.len() {
+    for start in 0..n {
+        if color.as_slice()[start] != UNVISITED {
+            continue;
+        }
+        color.as_mut_slice()[start] = VISITING;
         let mut sp = 1usize;
         stack[0] = Frame {
             chain_idx: start,
             rule_idx: 0,
             expr_idx: 0,
+            best_h: 0,
+            reaches_reject: has_reject.as_slice()[start],
         };
         while sp > 0 {
-            let top = &mut stack[sp - 1];
-            let rules = chains[top.chain_idx].rules.as_slice();
-            if top.rule_idx >= rules.len() {
+            let cur_idx = sp - 1;
+            let chain_idx = stack[cur_idx].chain_idx;
+            let rules = chains[chain_idx].rules.as_slice();
+            if stack[cur_idx].rule_idx >= rules.len() {
+                let finished_h = stack[cur_idx].best_h;
+                let finished_rej = stack[cur_idx].reaches_reject;
+                color.as_mut_slice()[chain_idx] = VISITED;
+                max_height.as_mut_slice()[chain_idx] = finished_h;
+                has_reject.as_mut_slice()[chain_idx] = finished_rej;
                 sp -= 1;
+                if sp > 0 {
+                    let parent = &mut stack[sp - 1];
+                    let via_child = finished_h.saturating_add(1);
+                    if via_child as usize >= MAX_NFT_JUMP_DEPTH {
+                        return Err(NftError::Loop);
+                    }
+                    if via_child > parent.best_h {
+                        parent.best_h = via_child;
+                    }
+                    parent.reaches_reject |= finished_rej;
+                }
                 continue;
             }
-            let exprs = rules[top.rule_idx].exprs.as_slice();
-            if top.expr_idx >= exprs.len() {
-                top.rule_idx += 1;
-                top.expr_idx = 0;
+            let exprs = rules[stack[cur_idx].rule_idx].exprs.as_slice();
+            if stack[cur_idx].expr_idx >= exprs.len() {
+                stack[cur_idx].rule_idx += 1;
+                stack[cur_idx].expr_idx = 0;
                 continue;
             }
-            let expr = &exprs[top.expr_idx];
-            top.expr_idx += 1;
+            let expr = &exprs[stack[cur_idx].expr_idx];
+            stack[cur_idx].expr_idx += 1;
             let target = match *expr {
                 CompiledExpr::ImmediateVerdict {
                     verdict: CompiledVerdict::Jump(idx) | CompiledVerdict::Goto(idx),
@@ -912,25 +1016,49 @@ fn validate_chain_call_graph(chains: &[CompiledChain]) -> Result<(), NftError> {
                 } => idx,
                 _ => continue,
             };
-            if target >= chains.len() {
+            if target >= n {
                 return Err(NftError::Invalid);
             }
-            // Cycle check against active DFS path.
-            for frame in &stack[..sp] {
-                if frame.chain_idx == target {
-                    return Err(NftError::Loop);
+            match color.as_slice()[target] {
+                VISITING => return Err(NftError::Loop),
+                VISITED => {
+                    let via_child = max_height.as_slice()[target].saturating_add(1);
+                    // Depth from root of current stack to deepest leaf under `target`.
+                    if cur_idx.saturating_add(via_child as usize) >= MAX_NFT_JUMP_DEPTH {
+                        return Err(NftError::Loop);
+                    }
+                    if via_child > stack[cur_idx].best_h {
+                        stack[cur_idx].best_h = via_child;
+                    }
+                    stack[cur_idx].reaches_reject |= has_reject.as_slice()[target];
+                }
+                _ => {
+                    if sp >= MAX_NFT_JUMP_DEPTH {
+                        return Err(NftError::Loop);
+                    }
+                    color.as_mut_slice()[target] = VISITING;
+                    stack[sp] = Frame {
+                        chain_idx: target,
+                        rule_idx: 0,
+                        expr_idx: 0,
+                        best_h: 0,
+                        reaches_reject: has_reject.as_slice()[target],
+                    };
+                    sp += 1;
                 }
             }
-            // Depth bound check (sp == 1 means depth 0 at `start`; pushing reaches depth `sp`).
-            if sp >= MAX_NFT_JUMP_DEPTH {
-                return Err(NftError::Loop);
+        }
+    }
+
+    // Linux `nft_reject_validate`: forbid `reject` expressions reachable from
+    // PRE_ROUTING or POST_ROUTING base chains.
+    for (idx, c) in chains.iter().enumerate() {
+        if let Some((hooknum, _)) = c.hook {
+            if (hooknum == NF_INET_PRE_ROUTING || hooknum == NF_INET_POST_ROUTING)
+                && has_reject.as_slice()[idx]
+            {
+                return Err(NftError::Invalid);
             }
-            stack[sp] = Frame {
-                chain_idx: target,
-                rule_idx: 0,
-                expr_idx: 0,
-            };
-            sp += 1;
         }
     }
     Ok(())
@@ -1080,22 +1208,42 @@ pub fn sync_namespace(
     })
     .map_err(|_| NftError::NoMemory)?;
 
-    // Swap snapshot under write lock and drop the previous `Arc<NsNftSnapshot>`
-    // strictly outside the lock so heap frees never run under `NFT_DATAPATH`.
-    let replaced: Option<Arc<NsNftSnapshot>> = {
+    // Swap snapshot under write lock, pre-reserving capacity BEFORE moving `snapshot`
+    // so neither `snapshot` nor the replaced `Arc<NsNftSnapshot>` can ever drop
+    // while `NFT_DATAPATH.write()` is held.
+    let mut maybe_snapshot = Some(snapshot);
+    let insert_res: Result<Option<Arc<NsNftSnapshot>>, NftError> = {
         let mut reg = NFT_DATAPATH.write();
-        if reg.get(&ns_id).is_none() && reg.len() >= MAX_NFT_DATAPATH_NAMESPACES {
-            return Err(NftError::NoSpace);
+        if reg.get(&ns_id).is_none() {
+            if reg.len() >= MAX_NFT_DATAPATH_NAMESPACES {
+                Err(NftError::NoSpace)
+            } else if reg.try_reserve(1).is_err() {
+                Err(NftError::NoMemory)
+            } else {
+                let snap = maybe_snapshot.take().expect("snapshot present");
+                let prev = reg
+                    .try_insert(ns_id, snap)
+                    .map_err(|_| NftError::NoMemory)?;
+                let total_active: usize = reg.values().map(|s| s.active_base_chains).sum();
+                NFT_ACTIVE_BASE_CHAINS.store(total_active, Ordering::Release);
+                // Monotonic ruleset generation counter (not a security identity). lint-fetch-add: allow
+                NFT_SNAPSHOT_GEN.fetch_add(1, Ordering::AcqRel);
+                Ok(prev)
+            }
+        } else {
+            let snap = maybe_snapshot.take().expect("snapshot present");
+            let prev = reg
+                .try_insert(ns_id, snap)
+                .map_err(|_| NftError::NoMemory)?;
+            let total_active: usize = reg.values().map(|s| s.active_base_chains).sum();
+            NFT_ACTIVE_BASE_CHAINS.store(total_active, Ordering::Release);
+            // Monotonic ruleset generation counter (not a security identity). lint-fetch-add: allow
+            NFT_SNAPSHOT_GEN.fetch_add(1, Ordering::AcqRel);
+            Ok(prev)
         }
-        let prev = reg
-            .try_insert(ns_id, snapshot)
-            .map_err(|_| NftError::NoMemory)?;
-        let total_active: usize = reg.values().map(|s| s.active_base_chains).sum();
-        NFT_ACTIVE_BASE_CHAINS.store(total_active, Ordering::Release);
-        // Monotonic ruleset generation counter (not a security identity). lint-fetch-add: allow
-        NFT_SNAPSHOT_GEN.fetch_add(1, Ordering::AcqRel);
-        prev
     };
+    drop(maybe_snapshot);
+    let replaced = insert_res?;
     drop(replaced);
     drop(prev_snap);
     Ok(())
@@ -1172,7 +1320,10 @@ enum RuleVerdict {
     Break,
     Accept,
     Drop,
-    Reject { reject_type: u32, icmp_code: u8 },
+    Reject {
+        reject_type: u32,
+        icmp_code: Option<u8>,
+    },
     Return,
     Jump(usize),
     Goto(usize),
@@ -1358,7 +1509,6 @@ fn eval_rule(rule: &CompiledRule, pkt: &NftPacket<'_>) -> RuleVerdict {
                 CompiledVerdict::Return => return RuleVerdict::Return,
                 CompiledVerdict::Jump(target) => return RuleVerdict::Jump(target),
                 CompiledVerdict::Goto(target) => return RuleVerdict::Goto(target),
-                CompiledVerdict::UnresolvedJump => return RuleVerdict::Break,
             },
             CompiledExpr::Counter {
                 ref packets,
@@ -1919,6 +2069,85 @@ mod tests {
         assert_eq!(read_rule_counters(ns_id, 20, &mut cbuf), 2);
         assert_eq!(cbuf[0], (2, 280));
         assert_eq!(cbuf[1], (1, 140));
+
+        // 3. O(V+E) diamond DAG (15 levels x 4 parallel edges per chain = 4^14 paths)
+        //    must validate instantaneously without exponential blowup.
+        let mut dag_chains = Vec::new();
+        let mut dag_rules = Vec::new();
+        let names: [&str; 15] = [
+            "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8", "d9", "d10", "d11", "d12", "d13",
+            "d14",
+        ];
+        for (i, &nm) in names.iter().enumerate() {
+            dag_chains.push(NftChainSpec {
+                family: NFPROTO_INET,
+                table: "t",
+                name: nm,
+                hook: if i == 0 {
+                    Some((NF_INET_LOCAL_IN, 0))
+                } else {
+                    None
+                },
+                policy: NF_ACCEPT,
+                handle: 100 + i as u64,
+            });
+        }
+        let mut jump_exprs = Vec::new();
+        for &nm in &names[1..] {
+            jump_exprs.push(expr_verdict(NFT_JUMP, Some(nm)));
+        }
+        let mut rhandle = 200u64;
+        for i in 0..14 {
+            for _ in 0..4 {
+                dag_rules.push(NftRuleSpec {
+                    family: NFPROTO_INET,
+                    table: "t",
+                    chain: names[i],
+                    handle: rhandle,
+                    expressions: &jump_exprs[i],
+                });
+                rhandle += 1;
+            }
+        }
+        sync_namespace(ns_id, &tables, &dag_chains, &dag_rules).expect("diamond DAG O(V+E)");
+
+        // Adding a 16th level (depth == 16 == MAX_NFT_JUMP_DEPTH) must fail with Loop.
+        dag_chains.push(NftChainSpec {
+            family: NFPROTO_INET,
+            table: "t",
+            name: "d15",
+            hook: None,
+            policy: NF_ACCEPT,
+            handle: 115,
+        });
+        let j15 = expr_verdict(NFT_JUMP, Some("d15"));
+        dag_rules.push(NftRuleSpec {
+            family: NFPROTO_INET,
+            table: "t",
+            chain: "d14",
+            handle: rhandle,
+            expressions: &j15,
+        });
+        let j16 = expr_verdict(NFT_JUMP, Some("d16"));
+        dag_chains.push(NftChainSpec {
+            family: NFPROTO_INET,
+            table: "t",
+            name: "d16",
+            hook: None,
+            policy: NF_ACCEPT,
+            handle: 116,
+        });
+        dag_rules.push(NftRuleSpec {
+            family: NFPROTO_INET,
+            table: "t",
+            chain: "d15",
+            handle: rhandle + 1,
+            expressions: &j16,
+        });
+        assert_eq!(
+            sync_namespace(ns_id, &tables, &dag_chains, &dag_rules),
+            Err(NftError::Loop)
+        );
 
         remove_ns(ns_id);
     }

@@ -2064,8 +2064,8 @@ fn append_nft_chain_msg(
         hook_buf[10..12].copy_from_slice(&NFTA_HOOK_PRIORITY.to_ne_bytes());
         hook_buf[12..16].copy_from_slice(&priority.to_be_bytes());
         b.put_attr(NFTA_CHAIN_HOOK | 0x8000, &hook_buf)?;
+        b.put_attr(NFTA_CHAIN_POLICY, &c.policy.to_be_bytes())?;
     }
-    b.put_attr(NFTA_CHAIN_POLICY, &c.policy.to_be_bytes())?;
     b.put_attr(NFTA_CHAIN_USE, &use_count.to_be_bytes())?;
     if !c.chain_type.is_empty() {
         b.put_attr_strz(NFTA_CHAIN_TYPE, c.chain_type.as_str())?;
@@ -2342,11 +2342,13 @@ fn handle_nfnetlink_request(
                                         sval[0], sval[1], sval[2], sval[3],
                                     ]));
                                 }
+                                NFTA_HOOK_HOOKNUM => return Err(SyscallError::EINVAL),
                                 NFTA_HOOK_PRIORITY if sval.len() == 4 => {
                                     prio = Some(i32::from_be_bytes([
                                         sval[0], sval[1], sval[2], sval[3],
                                     ]));
                                 }
+                                NFTA_HOOK_PRIORITY => return Err(SyscallError::EINVAL),
                                 _ => {}
                             }
                         }
@@ -2660,13 +2662,16 @@ fn handle_nfnetlink_request(
                             if let Some(pos) =
                                 st.rules.as_slice().iter().position(|r| r.handle == handle)
                             {
-                                let _ = sync_nft_datapath_filtered(
+                                if sync_nft_datapath_filtered(
                                     ns_id,
                                     st,
                                     NftSyncFilter::ExcludeRuleHandle(family, table, chain, handle),
-                                );
-                                st.rules.remove(pos);
-                                st.bump_gen();
+                                )
+                                .is_ok()
+                                {
+                                    st.rules.remove(pos);
+                                    st.bump_gen();
+                                }
                             }
                         }
                         return Err(err);
