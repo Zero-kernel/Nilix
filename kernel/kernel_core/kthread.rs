@@ -37,7 +37,7 @@ use crate::process::{
     prepare_scheduler_add_process, sched_online_cpu_mask, terminate_process, KthreadPcbSetup,
     Priority, ProcessArc, ProcessId, ProcessState, SchedulerAddError, SchedulerAddPermit,
 };
-use crate::wait_key::{notify_wait_key, PollWaitGuard, WaitKey};
+use crate::wait_key::{notify_wait_key, WaitKey};
 
 /// Maximum simultaneously live + unreaped kernel threads across the system.
 pub const MAX_KTHREADS: usize = 64;
@@ -118,18 +118,16 @@ pub struct KthreadInfo {
     pub exit_code: i32,
 }
 
-/// Perform one uninterruptible wait step using `guard`, falling back to an
-/// explicit `force_reschedule()` if `PollWaitGuard` returns immediately due to
-/// a pending signal (`Interrupted`) or unavailable wait slot.
+/// Perform one uninterruptible wait step on a kthread-owned [`net::WaitQueue`].
+///
+/// Independent of the 64-slot shared `PollWaitGuard` pool so parked kthreads and
+/// `kthread_stop()` callers truly enter `ProcessState::Blocked` (yielding the
+/// CPU even for `SCHED_FIFO` stoppers or when all 64 poll/select slots are held).
 #[inline]
-pub(crate) fn wait_uninterruptible_step(guard: &Option<PollWaitGuard>, timeout_ns: u64) {
-    if let Some(ref g) = guard {
-        match g.wait_with_timeout(Some(timeout_ns)) {
-            net::WaitOutcome::Woken | net::WaitOutcome::TimedOut => {}
-            _ => crate::force_reschedule(),
-        }
-    } else {
-        crate::force_reschedule();
+fn kthread_wait_step(wait_q: &net::WaitQueue, epoch: u64, timeout_ns: u64) {
+    match wait_q.wait_since(epoch, Some(timeout_ns)) {
+        net::WaitOutcome::Woken | net::WaitOutcome::TimedOut => {}
+        _ => crate::force_reschedule(),
     }
 }
 
@@ -165,6 +163,9 @@ pub struct KthreadControl {
     exit_code: AtomicI32,
     /// Serialized start/reservation lifecycle (auto-cancels any held permit on retire).
     start_state: Mutex<KthreadStartState>,
+    /// Kthread-owned wait queue for `kthread_parkme`, `kthread_stop`, and zombie
+    /// reap waits, completely independent of the 64-slot shared `PollWaitGuard` pool.
+    wait_q: net::WaitQueue,
     _heap_charge: HeapCharge,
 }
 
@@ -209,6 +210,12 @@ impl KthreadControl {
         WaitKey::Kthread(self.id)
     }
 
+    #[inline]
+    fn notify_waiters(&self) {
+        self.wait_q.wake_all();
+        notify_wait_key(self.wait_key());
+    }
+
     /// Claim the single detached-reap enqueue obligation so a racing handle drop
     /// and `kthread_exit()` can never enqueue the same kthread ID twice.
     #[inline]
@@ -230,20 +237,13 @@ impl KthreadControl {
     /// then release its [`KTHREAD_REGISTRY`] slot.
     fn wait_and_reap_checked(&self) {
         if !self.reaped.load(Ordering::Acquire) {
-            let key = self.wait_key();
-            let guard = PollWaitGuard::try_acquire(&[key]);
             while self.pcb_still_present() {
+                let epoch = self.wait_q.wake_epoch();
                 cleanup_zombie_with_generation(self.pid, self.generation);
                 if !self.pcb_still_present() {
                     break;
                 }
-                if let Some(ref g) = guard {
-                    g.prepare_scan();
-                    if !self.pcb_still_present() {
-                        break;
-                    }
-                }
-                wait_uninterruptible_step(&guard, 1_000_000);
+                kthread_wait_step(&self.wait_q, epoch, 1_000_000);
             }
             self.reaped.store(true, Ordering::Release);
         }
@@ -262,7 +262,7 @@ impl KthreadControl {
         self.state
             .store(KthreadState::Exited as u8, Ordering::Release);
         self.exited.store(true, Ordering::Release);
-        notify_wait_key(self.wait_key());
+        self.notify_waiters();
         if self.pcb_still_present() {
             terminate_process(self.pid, 0);
         }
@@ -642,7 +642,7 @@ extern "C" fn kthread_entry_trampoline(kthread_id: usize) -> ! {
         ctrl.map(|c| {
             c.state
                 .store(KthreadState::Running as u8, Ordering::Release);
-            notify_wait_key(c.wait_key());
+            c.notify_waiters();
             let should_stop = c.should_stop.load(Ordering::Acquire);
             (c.entry, c.arg, should_stop)
         })
@@ -780,6 +780,7 @@ pub fn kthread_create_with_options(
         reaped: AtomicBool::new(false),
         exit_code: AtomicI32::new(0),
         start_state: Mutex::new(KthreadStartState::UnwokenReserved(permit)),
+        wait_q: net::WaitQueue::new(HeapClass::Scheduler),
         _heap_charge: heap_charge,
     });
 
@@ -821,7 +822,7 @@ fn wake_kthread_ctrl(ctrl: &Arc<KthreadControl>) -> bool {
                 );
                 drop(start);
                 crate::wait_kick::kick_target_cpu(actual_cpu);
-                notify_wait_key(ctrl.wait_key());
+                ctrl.notify_waiters();
                 return true;
             }
             Err(_) => {
@@ -876,7 +877,7 @@ fn wake_kthread_ctrl(ctrl: &Arc<KthreadControl>) -> bool {
                     );
                     drop(start);
                     crate::wait_kick::kick_target_cpu(actual_cpu);
-                    notify_wait_key(ctrl.wait_key());
+                    ctrl.notify_waiters();
                     return true;
                 }
                 Err(_) => {
@@ -895,7 +896,7 @@ fn wake_kthread_ctrl(ctrl: &Arc<KthreadControl>) -> bool {
         }
     }
 
-    notify_wait_key(ctrl.wait_key());
+    ctrl.notify_waiters();
     if let Some(cpu_id) = ctrl.pinned_cpu {
         crate::wait_kick::kick_target_cpu(cpu_id);
     }
@@ -1008,7 +1009,7 @@ pub fn kthread_park(handle: &KthreadHandle) -> Result<(), KthreadError> {
         return Err(KthreadError::AlreadyStopped);
     }
     ctrl.park_requested.store(true, Ordering::Release);
-    notify_wait_key(ctrl.wait_key());
+    ctrl.notify_waiters();
     Ok(())
 }
 
@@ -1033,21 +1034,20 @@ pub fn kthread_parkme() {
     let Some(ctrl) = KTHREAD_REGISTRY.lock().get_live_by_pid(pid) else {
         return;
     };
-    let key = ctrl.wait_key();
-    let guard = PollWaitGuard::try_acquire(&[key]);
     while ctrl.park_requested.load(Ordering::Acquire) && !ctrl.should_stop.load(Ordering::Acquire) {
-        ctrl.state
-            .store(KthreadState::Parked as u8, Ordering::Release);
-        notify_wait_key(key);
-        if let Some(ref g) = guard {
-            g.prepare_scan();
-            if !ctrl.park_requested.load(Ordering::Acquire)
-                || ctrl.should_stop.load(Ordering::Acquire)
-            {
-                break;
-            }
+        if ctrl
+            .state
+            .swap(KthreadState::Parked as u8, Ordering::AcqRel)
+            != KthreadState::Parked as u8
+        {
+            notify_wait_key(ctrl.wait_key());
         }
-        wait_uninterruptible_step(&guard, 10_000_000);
+        let epoch = ctrl.wait_q.wake_epoch();
+        if !ctrl.park_requested.load(Ordering::Acquire) || ctrl.should_stop.load(Ordering::Acquire)
+        {
+            break;
+        }
+        kthread_wait_step(&ctrl.wait_q, epoch, 10_000_000);
     }
     if !ctrl.exited.load(Ordering::Acquire) {
         ctrl.state
@@ -1109,25 +1109,20 @@ pub fn kthread_stop(mut handle: KthreadHandle) -> Result<i32, KthreadError> {
         Ordering::Acquire,
     );
 
-    let key = ctrl.wait_key();
-    notify_wait_key(key);
+    ctrl.notify_waiters();
     if let Some(cpu_id) = ctrl.pinned_cpu {
         crate::wait_kick::kick_target_cpu(cpu_id);
     } else {
         crate::signal::trigger_kick_all();
     }
 
-    let guard = PollWaitGuard::try_acquire(&[key]);
     while !ctrl.exited.load(Ordering::Acquire) {
-        if let Some(ref g) = guard {
-            g.prepare_scan();
-            if ctrl.exited.load(Ordering::Acquire) {
-                break;
-            }
+        let epoch = ctrl.wait_q.wake_epoch();
+        if ctrl.exited.load(Ordering::Acquire) {
+            break;
         }
-        wait_uninterruptible_step(&guard, 5_000_000);
+        kthread_wait_step(&ctrl.wait_q, epoch, 5_000_000);
     }
-    drop(guard);
 
     let code = ctrl.exit_code.load(Ordering::Acquire);
     ctrl.wait_and_reap_checked();
@@ -1140,7 +1135,7 @@ pub fn kthread_stop(mut handle: KthreadHandle) -> Result<i32, KthreadError> {
 /// actually reaps the zombie PCB so total unreaped kthreads remain strictly
 /// bounded by [`MAX_KTHREADS`].
 pub fn kthread_exit(code: i32) -> ! {
-    let key = {
+    {
         let ctrl = current_pid().and_then(|pid| KTHREAD_REGISTRY.lock().get_live_by_pid(pid));
         let pid = ctrl.as_ref().map(|c| c.pid).or_else(current_pid);
         if let Some(p) = pid {
@@ -1155,17 +1150,10 @@ pub fn kthread_exit(code: i32) -> ! {
             if c.detached.load(Ordering::SeqCst) {
                 c.enqueue_detached_once();
             }
-            let k = c.wait_key();
+            c.notify_waiters();
             // Drop `Arc<KthreadControl>` before abandoning this kernel stack.
             drop(c);
-            Some(k)
-        } else {
-            None
         }
-    };
-
-    if let Some(k) = key {
-        notify_wait_key(k);
     }
 
     loop {
@@ -1242,6 +1230,7 @@ mod tests {
             reaped: AtomicBool::new(false),
             exit_code: AtomicI32::new(0),
             start_state: Mutex::new(KthreadStartState::Started),
+            wait_q: net::WaitQueue::new(HeapClass::Scheduler),
             _heap_charge: charge,
         })
     }

@@ -3553,6 +3553,11 @@ mod tests {
         let gen2 = enqueue_worker_respawn(&wq.core);
         assert!(gen2 > gen1);
 
+        // Unregister this fixture from the global timer registry before dropping
+        // `wq` so parallel tests scanning `DELAYED_WQ_REGISTRY` cannot transiently
+        // upgrade `weak_core` across the final reference assertion.
+        DELAYED_WQ_REGISTRY.lock().unregister_by_id(wq_id);
+
         // Drop the caller's outer Arc<Workqueue>: RESPAWN_QUEUE must still hold
         // a strong Arc<WorkqueueCore> keeping accepted callbacks alive!
         drop(wq);
