@@ -20342,6 +20342,48 @@ pub fn find_live_tid_for_tgid(tgid: ProcessId) -> Option<ProcessId> {
     None
 }
 
+/// Find any live task owning `mm_root_phys` (preferring `tgid`, falling back to
+/// any live `CLONE_VM` / `vfork` sharer of `mm_root_phys`). Used when disarming
+/// a uprobe whose `vfork` child exec'd away from the shared parent address space.
+pub fn find_live_tid_for_mm_root(tgid: ProcessId, mm_root_phys: u64) -> Option<ProcessId> {
+    if mm_root_phys == 0 {
+        return find_live_tid_for_tgid(tgid);
+    }
+    let table = PROCESS_TABLE.read();
+    if let Some(Some(leader)) = table.get(tgid) {
+        let p = leader.lock();
+        if p.tgid == tgid
+            && p.memory_space as u64 == mm_root_phys
+            && !matches!(
+                p.state,
+                ProcessState::Provisioning | ProcessState::Zombie | ProcessState::Terminated
+            )
+        {
+            return Some(tgid);
+        }
+    }
+    let mut cross_tgid_match: Option<ProcessId> = None;
+    for (idx, slot) in table.iter().enumerate() {
+        if let Some(proc_arc) = slot.as_ref() {
+            let p = proc_arc.lock();
+            if p.memory_space as u64 == mm_root_phys
+                && !matches!(
+                    p.state,
+                    ProcessState::Provisioning | ProcessState::Zombie | ProcessState::Terminated
+                )
+            {
+                if p.tgid == tgid {
+                    return Some(idx);
+                }
+                if cross_tgid_match.is_none() {
+                    cross_tgid_match = Some(idx);
+                }
+            }
+        }
+    }
+    cross_tgid_match
+}
+
 /// runtime probe: verify `try_get_process` never blocks when
 /// `PROCESS_TABLE` is held (as on a timer IRQ interrupting a table writer on
 /// the same CPU) and distinguishes contended (`None`) from absent (`Some(None)`).

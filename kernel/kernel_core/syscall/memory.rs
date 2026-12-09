@@ -11111,11 +11111,12 @@ pub(super) fn sys_madvise_on_cpu(
     // single-page TLB flush, PAGE_REF_COUNT release, and lazy-anon accounting.
     if advice == MADV_DONTNEED && len_aligned == 0x1000 {
         let fast_unmapped: Option<
-            Result<Option<x86_64::structures::paging::PhysFrame>, SyscallError>,
+            Result<(ProcessId, Option<x86_64::structures::paging::PhysFrame>), SyscallError>,
         > = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
             if Arc::strong_count(&proc.mm) != 1 {
                 return None;
             }
+            let tgid = proc.tgid;
             let mut mm = proc.mm.lock();
             if mm.fork_in_progress {
                 return Some(Err(SyscallError::EAGAIN));
@@ -11139,7 +11140,7 @@ pub(super) fn sys_madvise_on_cpu(
                 return Some(Err(SyscallError::EINVAL));
             }
             if entry.is_unfaulted() {
-                return Some(Ok(None));
+                return Some(Ok((tgid, None)));
             }
             if !entry.is_lazy_anon() && mm.reserve_shared_fault_pt(Some((addr, 0x1000))).is_err() {
                 return Some(Err(SyscallError::ENOMEM));
@@ -11168,12 +11169,20 @@ pub(super) fn sys_madvise_on_cpu(
             } else if unmapped_frame.is_some() {
                 mm.lazy_anon_resident_bytes = mm.lazy_anon_resident_bytes.saturating_sub(0x1000);
             }
-            Some(Ok(unmapped_frame))
+            Some(Ok((tgid, unmapped_frame)))
         })
         .flatten();
         if let Some(res) = fast_unmapped {
-            if let Some(frame) = res? {
+            let (tgid, frame_opt) = res?;
+            if let Some(frame) = frame_opt {
                 mm::flush_current_as_page(x86_64::VirtAddr::new(addr as u64));
+                // Round-4 P0-2: Disarm any uprobe on this page BEFORE freeing the frame.
+                crate::probes::cleanup_uprobes_for_range(
+                    tgid,
+                    addr,
+                    addr.saturating_add(0x1000),
+                    false,
+                );
                 let phys_addr = frame.start_address().as_u64() as usize;
                 if PAGE_REF_COUNT.release(phys_addr).should_free_unmapped() {
                     mm::buddy_allocator::free_physical_pages_batch(&[frame]);
@@ -11185,8 +11194,9 @@ pub(super) fn sys_madvise_on_cpu(
 
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
 
-    let (mm_arc, dontneed_targets) = {
+    let (tgid, mm_arc, dontneed_targets) = {
         let proc = process.lock();
+        let tgid = proc.tgid;
         let mm_arc = Arc::clone(&proc.mm);
         let mut mm = mm_arc.lock();
 
@@ -11554,12 +11564,21 @@ pub(super) fn sys_madvise_on_cpu(
         }
 
         drop(mm);
-        (mm_arc, targets)
+        (tgid, mm_arc, targets)
     };
 
     for idx in 0..dontneed_targets.len() {
         let (vma_base, vma_len, clip_start, clip_len, old_flags, opt_file) =
             dontneed_targets[idx].clone();
+        // Round-4 P0-2: Disarm and restore any uprobes in this `PENDING_MPROTECT`
+        // range BEFORE `reload_file_private_range` / `unmap_vma_pt_range` unmaps
+        // PTEs and releases physical frames.
+        crate::probes::cleanup_uprobes_for_range(
+            tgid,
+            clip_start,
+            clip_start.saturating_add(clip_len),
+            true,
+        );
         if let Some(fr) = opt_file {
             // `MADV_DONTNEED` on a `MAP_PRIVATE` file-backed VMA discards
             // private modifications and reloads the underlying file's bytes.

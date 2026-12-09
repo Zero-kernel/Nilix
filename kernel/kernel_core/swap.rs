@@ -1208,6 +1208,7 @@ pub fn swap_out_user_range(
                         || (mm_guard.vdso_va != 0 && cur == mm_guard.vdso_va)
                         || mm_guard.is_secret_page(cur)
                         || mm_guard.is_range_sealed(cur, cur + 4096)
+                        || crate::probes::has_uprobe_on_page(proc.tgid, root_phys, cur as u64)
                     {
                         None
                     } else {

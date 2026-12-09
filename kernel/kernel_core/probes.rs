@@ -1602,7 +1602,7 @@ fn disarm_uprobe_slot(
     slot: &UprobeInt3Slot,
     restore_in_target_mm: bool,
 ) -> Result<(), SyscallError> {
-    let (target_tgid, user_va, orig_byte) = {
+    let (target_tgid, target_mm_root, user_va, orig_byte) = {
         let was_irq = save_and_disable_irq();
         let res = {
             let _step = slot.step_lock.lock();
@@ -1613,6 +1613,7 @@ fn disarm_uprobe_slot(
                 slot.state.store(SLOT_DISARMING, Ordering::Release);
                 Some((
                     slot.tgid.load(Ordering::Acquire) as ProcessId,
+                    slot.mm_root_phys.load(Ordering::Acquire),
                     slot.user_va.load(Ordering::Acquire),
                     slot.orig_byte.load(Ordering::Acquire),
                 ))
@@ -1632,17 +1633,18 @@ fn disarm_uprobe_slot(
     }
 
     // Restore original user byte safely under `Process -> MmState -> AS_PT_LOCK`.
-    // P0-3: Resolve ANY live thread in `target_tgid` so disarming still restores
-    // `orig_byte` for live `CLONE_THREAD` siblings even if the thread-group leader
-    // (`pid == tgid`) already exited into Zombie/Terminated state.
+    // P0-3 / Round-4 P0-1: Resolve any live task still owning `target_mm_root`
+    // (including `CLONE_THREAD` siblings after leader exit AND a `vfork` parent
+    // after the `vfork` child exec'd away from the shared address space).
     if restore_in_target_mm {
         let live_tid = {
             #[cfg(target_os = "none")]
             {
-                crate::process::find_live_tid_for_tgid(target_tgid)
+                crate::process::find_live_tid_for_mm_root(target_tgid, target_mm_root)
             }
             #[cfg(not(target_os = "none"))]
             {
+                let _ = target_mm_root;
                 Some(target_tgid)
             }
         };
@@ -1788,7 +1790,7 @@ pub fn cleanup_pending_uprobe_step_for_tid(tid: ProcessId) {
     restore_irq(was_irq);
 }
 
-/// Clean up all address-space uprobes owned by `tgid` on final-thread exit or `execve`.
+/// Clean up all address-space uprobes owned by `tgid` on final-thread exit.
 pub fn cleanup_uprobes_for_tgid(tgid: ProcessId) {
     if !has_active_int3_uprobes() {
         return;
@@ -1801,6 +1803,50 @@ pub fn cleanup_uprobes_for_tgid(tgid: ProcessId) {
             let _ = disarm_uprobe_slot(slot, false);
         }
     }
+}
+
+/// Clean up uprobes belonging to `tgid`'s old address space on `execve` (Round-4 P0-1).
+/// Only disarms slots tied to `old_mm_root_phys`, and restores `orig_byte` when
+/// `restore_in_shared_mm` is `true` (e.g. `CLONE_VFORK | CLONE_VM` detaching from a
+/// still-live parent address space).
+pub fn cleanup_uprobes_for_exec(
+    tgid: ProcessId,
+    old_mm_root_phys: u64,
+    restore_in_shared_mm: bool,
+) {
+    if !has_active_int3_uprobes() {
+        return;
+    }
+    let _admin = UPROBE_ADMIN_LOCK.lock();
+    for slot in UPROBE_SLOTS.iter() {
+        if slot.state.load(Ordering::Acquire) == SLOT_ARMED
+            && slot.tgid.load(Ordering::Acquire) == tgid as u64
+        {
+            let slot_root = slot.mm_root_phys.load(Ordering::Acquire);
+            if old_mm_root_phys == 0 || slot_root == 0 || slot_root == old_mm_root_phys {
+                let _ = disarm_uprobe_slot(slot, restore_in_shared_mm);
+            }
+        }
+    }
+}
+
+/// Lock-free fast-path check whether `(tgid, mm_root_phys)` has any active uprobe
+/// on the 4 KiB page containing `page_base` (used by `swap_out_range`, Round-4 P0-2).
+#[inline]
+pub fn has_uprobe_on_page(tgid: ProcessId, mm_root_phys: u64, page_base: u64) -> bool {
+    if !has_active_int3_uprobes() {
+        return false;
+    }
+    let target_page = page_base & !0xfff;
+    for slot in UPROBE_SLOTS.iter() {
+        if slot.state.load(Ordering::Acquire) != SLOT_EMPTY
+            && slot.matches_as(tgid as u64, mm_root_phys)
+            && (slot.user_va.load(Ordering::Acquire) & !0xfff) == target_page
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Clean up any armed uprobes for `tgid` whose `user_va` falls inside `[start, end)`
@@ -1882,9 +1928,14 @@ pub fn reclaim_parent_uprobe_cow_for_tgid(parent_tgid: ProcessId) {
                 let was_irq = save_and_disable_irq();
                 let inner = {
                     let _step = slot.step_lock.lock();
-                    match commit_pte() {
-                        Ok(()) => {
-                            if slot.id.load(Ordering::Acquire) == slot_id {
+                    // Round-4 P0-3: Validate monotonic `slot_id` BEFORE calling
+                    // `commit_pte()` so a recycled slot can never have its PTE
+                    // swapped to `P1` without updating `slot.pinned_phys`.
+                    if slot.id.load(Ordering::Acquire) != slot_id {
+                        Err(SyscallError::ENOENT)
+                    } else {
+                        match commit_pte() {
+                            Ok(()) => {
                                 slot.pinned_phys.store(new_phys, Ordering::Release);
                                 if slot.state.load(Ordering::Acquire) == SLOT_ARMED
                                     && slot.stepping_threads.load(Ordering::Acquire) == 0
@@ -1909,10 +1960,10 @@ pub fn reclaim_parent_uprobe_cow_for_tgid(parent_tgid: ProcessId) {
                                         }
                                     }
                                 }
+                                Ok(())
                             }
-                            Ok(())
+                            Err(e) => Err(e),
                         }
-                        Err(e) => Err(e),
                     }
                 };
                 restore_irq(was_irq);
@@ -2100,6 +2151,8 @@ pub fn handle_uprobe_breakpoint(
         SlotEnter::Armed(id, peid, off, kind) => (id, peid, off, kind),
         SlotEnter::RewindOnly => {
             release_reserved(ps_idx);
+            #[cfg(target_os = "none")]
+            mm::tlb_shootdown::flush_page_local(x86_64::VirtAddr::new(probe_addr));
             return Some(probe_addr);
         }
         SlotEnter::NotMatched => {
@@ -2159,6 +2212,12 @@ pub fn handle_uprobe_breakpoint(
     let _ = slot
         .in_flight
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1));
+
+    // Round-4 P1-1: Flush this CPU's local TLB for `probe_addr` before IRETQ so
+    // a stale `P0` TLB entry after a concurrent `ReplaceFrame(P0 -> P1)` CoW
+    // reclaim cannot re-fetch `0xCC` from `P0` with `RFLAGS.TF == 1`.
+    #[cfg(target_os = "none")]
+    mm::tlb_shootdown::flush_page_local(x86_64::VirtAddr::new(probe_addr));
 
     Some(probe_addr)
 }

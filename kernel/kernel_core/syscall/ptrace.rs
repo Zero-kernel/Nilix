@@ -1428,6 +1428,14 @@ where
             let proc = target_arc.lock();
             if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated) {
                 StepOutcome::Err(SyscallError::ESRCH)
+            } else if !force_cow_restore
+                && expected_existing_byte.is_none()
+                && proc.exec_in_progress
+            {
+                // Round-4 P0-1: Refuse installing a new uprobe while `execve()`
+                // is swapping address spaces so post-swap exec cleanup cannot
+                // leave an orphaned `0xCC` in the newly exec'd image.
+                StepOutcome::Err(SyscallError::EBUSY)
             } else {
                 let root_phys = proc.memory_space as u64;
                 let user_root_phys = proc.user_memory_space as u64;
