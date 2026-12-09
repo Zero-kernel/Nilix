@@ -1319,9 +1319,10 @@ impl GlobalPageCache {
         // `phase == false`: Inactive list, `phase == true`: Active list.
         let mut phase_active = false;
         let mut cursor = u64::MAX;
+        let mut cursor_expected_next = u64::MAX;
         let mut phase_budget = 0usize;
         let mut phase_started = false;
-        let mut saw_unexamined_head = false;
+        let mut saw_list_drift = false;
 
         for _ in 0..max_lock_holds {
             if reclaimed >= nr_to_reclaim {
@@ -1345,19 +1346,22 @@ impl GlobalPageCache {
                 let mut examined = 0usize;
 
                 // Validate saved cursor once upon reacquiring locks; if the node
-                // was removed or moved between lock holds, restart this list from
-                // its tail so no reclaimable entry is ever skipped.
+                // was removed, moved to the other list, or reordered within the
+                // same list (`next` link changed) between lock holds, restart
+                // this list from its tail so no reclaimable entry is skipped.
                 if phase_started && cursor != u64::MAX {
                     let c = cursor as usize;
                     let still_valid = c < lru.entries.len()
                         && lru.entries[c].entry.is_some()
-                        && lru.entries[c].active == phase_active;
+                        && lru.entries[c].active == phase_active
+                        && lru.entries[c].next == cursor_expected_next;
                     if !still_valid {
                         cursor = if phase_active {
                             lru.active_tail
                         } else {
                             lru.inactive_tail
                         };
+                        cursor_expected_next = u64::MAX;
                         phase_budget = if phase_active {
                             lru.active_count
                         } else {
@@ -1373,6 +1377,7 @@ impl GlobalPageCache {
                         } else {
                             lru.inactive_tail
                         };
+                        cursor_expected_next = u64::MAX;
                         phase_budget = if phase_active {
                             lru.active_count
                         } else {
@@ -1382,12 +1387,13 @@ impl GlobalPageCache {
                     }
 
                     if cursor == u64::MAX || phase_budget == 0 {
-                        if cursor != u64::MAX {
-                            saw_unexamined_head = true;
+                        if cursor != u64::MAX || phase_budget != 0 {
+                            saw_list_drift = true;
                         }
                         if !phase_active {
                             phase_active = true;
                             cursor = u64::MAX;
+                            cursor_expected_next = u64::MAX;
                             phase_budget = 0;
                             phase_started = false;
                             continue;
@@ -1428,6 +1434,11 @@ impl GlobalPageCache {
                             }
                         }
                     }
+                    cursor_expected_next = if cursor != u64::MAX {
+                        lru.entries[cursor as usize].next
+                    } else {
+                        u64::MAX
+                    };
                 }
 
                 if batch_len > 0 {
@@ -1449,8 +1460,7 @@ impl GlobalPageCache {
             }
             if done_all {
                 if reclaimed == 0
-                    && (saw_unexamined_head
-                        || self.sweep_epoch.load(Ordering::Acquire) != start_epoch)
+                    && (saw_list_drift || self.sweep_epoch.load(Ordering::Acquire) != start_epoch)
                 {
                     return (0, true);
                 }
