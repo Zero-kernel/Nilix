@@ -1123,6 +1123,76 @@ impl<B: PageBackend> SlabHeap<B> {
         reclaimed
     }
 
+    /// Budgeted slab reclaim for `kswapd0` / direct reclaim: frees already-cached
+    /// empty slabs first, then reclaims genuinely empty per-CPU active slabs
+    /// (`in_use == 0`) without disturbing partially occupied per-CPU caches,
+    /// stopping as soon as `reclaimed >= max_pages`.
+    pub fn reclaim_empty_slabs_budgeted(&self, max_pages: usize) -> usize {
+        if max_pages == 0 || !self.is_active() {
+            return 0;
+        }
+        let mut reclaimed = 0usize;
+        // Phase 1: pop already-cached empty slabs from global bins first.
+        for (class_idx, bin) in self.bins.iter().enumerate() {
+            let pages = SLAB_CLASSES[class_idx].pages_per_slab;
+            while reclaimed < max_pages {
+                let maybe_page = with_bin_lock(bin, |b| unsafe { b.pop_empty_slab() });
+                match maybe_page {
+                    Some(page) => {
+                        unsafe {
+                            self.backend.free_pages(page, pages);
+                        }
+                        self.backing_pages.fetch_sub(pages, Ordering::Relaxed);
+                        self.reclaimed_pages.fetch_add(pages, Ordering::Relaxed);
+                        reclaimed += pages;
+                    }
+                    None => break,
+                }
+            }
+            if reclaimed >= max_pages {
+                return reclaimed;
+            }
+        }
+        // Phase 2: only if the remaining deficit is still unmet, reclaim
+        // empty (`in_use == 0`) per-CPU active slabs one slot at a time.
+        for (class_idx, spec) in SLAB_CLASSES.iter().enumerate() {
+            let pages = spec.pages_per_slab;
+            let mut mask = self.per_cpu_active_mask[class_idx].load(Ordering::Acquire);
+            while mask != 0 && reclaimed < max_pages {
+                let cpu = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                if cpu >= MAX_SLAB_CPUS {
+                    break;
+                }
+                let maybe_page = with_cpu_slab_lock(&self.per_cpu[cpu].0[class_idx], |cs| {
+                    let header = cs.active?;
+                    if unsafe { (*header).in_use } != 0 {
+                        return None;
+                    }
+                    cs.active = None;
+                    self.set_cpu_active_bit(class_idx, cpu, false);
+                    let mut bin = self.bins[class_idx].0.lock();
+                    unsafe {
+                        bin.return_cpu_slab(header, class_idx)
+                            .or_else(|| bin.pop_empty_slab())
+                    }
+                });
+                if let Some(page) = maybe_page {
+                    unsafe {
+                        self.backend.free_pages(page, pages);
+                    }
+                    self.backing_pages.fetch_sub(pages, Ordering::Relaxed);
+                    self.reclaimed_pages.fetch_add(pages, Ordering::Relaxed);
+                    reclaimed += pages;
+                }
+            }
+            if reclaimed >= max_pages {
+                break;
+            }
+        }
+        reclaimed
+    }
+
     /// Capture a lock-bounded snapshot of slab usage across all classes.
     pub fn stats(&self) -> SlabStats {
         let mut class_live_objects = [0usize; SLAB_CLASS_COUNT];
@@ -1198,6 +1268,10 @@ pub fn drain_per_cpu_caches() -> usize {
 
 pub fn reclaim_empty_slabs() -> usize {
     KERNEL_SLAB.reclaim_empty_slabs()
+}
+
+pub fn reclaim_empty_slabs_budgeted(max_pages: usize) -> usize {
+    KERNEL_SLAB.reclaim_empty_slabs_budgeted(max_pages)
 }
 
 pub fn stats() -> SlabStats {

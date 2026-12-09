@@ -731,8 +731,10 @@ impl LruList {
     }
 
     /// Owner-filtered candidate selector for cgroup-scoped reclaim (`shrink_owner*`):
-    /// walks `Inactive` or `Active` from tail toward head without unlinking,
-    /// demoting, or clearing `referenced` on entries owned by other cgroups.
+    /// walks `Inactive` or `Active` from `cursor` (or tail when `None`) toward head
+    /// without unlinking, demoting, or clearing `referenced` on entries owned by
+    /// other cgroups. Updates `cursor` to the next unexamined node so a rejected
+    /// pinned candidate does not force rescanning the same foreign prefix.
     ///
     /// Returns `(detached_candidate, extra_scanned, reached_end)`.
     fn detach_owner_reclaim_candidate(
@@ -740,12 +742,25 @@ impl LruList {
         from_active: bool,
         owner_cgroup_id: u64,
         scan_budget: usize,
+        cursor: &mut Option<u64>,
     ) -> (Option<(u64, Arc<PageCacheEntry>)>, usize, bool) {
         let mut scanned = 0usize;
-        let mut cur = if from_active {
-            self.active_tail
-        } else {
-            self.inactive_tail
+        let mut cur = match *cursor {
+            Some(u64::MAX) => return (None, 0, true),
+            Some(c)
+                if (c as usize) < self.entries.len()
+                    && self.entries[c as usize].entry.is_some()
+                    && self.entries[c as usize].active == from_active =>
+            {
+                c
+            }
+            _ => {
+                if from_active {
+                    self.active_tail
+                } else {
+                    self.inactive_tail
+                }
+            }
         };
         while cur != u64::MAX && scanned < scan_budget {
             let prev_idx = self.entries[cur as usize].prev;
@@ -767,8 +782,10 @@ impl LruList {
                 cur = prev_idx;
                 continue;
             }
+            *cursor = Some(prev_idx);
             return (self.detach(cur).map(|page| (cur, page)), scanned, false);
         }
+        *cursor = Some(cur);
         (None, scanned, cur == u64::MAX)
     }
 
@@ -1588,6 +1605,8 @@ impl GlobalPageCache {
         // Non-persistent sweep state (used by blocking admission / kswapd).
         let mut local_inactive_rem: Option<usize> = None;
         let mut local_active_rem: Option<usize> = None;
+        let mut local_owner_inactive_cursor: Option<u64> = None;
+        let mut local_owner_active_cursor: Option<u64> = None;
 
         while reclaimed < nr_to_reclaim && scanned < max_scan {
             let remaining_budget = max_scan - scanned;
@@ -1616,6 +1635,8 @@ impl GlobalPageCache {
                         owner_cgroup_id,
                         &mut local_inactive_rem,
                         &mut local_active_rem,
+                        &mut local_owner_inactive_cursor,
+                        &mut local_owner_active_cursor,
                     )
                 };
                 self.sync_lru_counts(&lru);
@@ -1638,6 +1659,8 @@ impl GlobalPageCache {
                         owner_cgroup_id,
                         &mut local_inactive_rem,
                         &mut local_active_rem,
+                        &mut local_owner_inactive_cursor,
+                        &mut local_owner_active_cursor,
                     );
                     self.sync_lru_counts(&lru);
                     res
@@ -1692,6 +1715,8 @@ impl GlobalPageCache {
             // Reset local sweep allowances after making reclaim progress.
             local_inactive_rem = Some(lru.inactive_count);
             local_active_rem = None;
+            local_owner_inactive_cursor = None;
+            local_owner_active_cursor = None;
             drop(lru);
             drop(cache_index);
 
@@ -1720,6 +1745,7 @@ impl GlobalPageCache {
     /// immediately with `exhausted = true` after one full pass over Inactive
     /// (and Active when `allow_active_demote` is `true`) so a small pinned list
     /// never loops repeatedly up to `max_scan`.
+    #[allow(clippy::too_many_arguments)]
     fn select_local_candidate(
         lru: &mut LruList,
         remaining_budget: usize,
@@ -1727,6 +1753,8 @@ impl GlobalPageCache {
         owner_cgroup_id: Option<u64>,
         local_inactive_rem: &mut Option<usize>,
         local_active_rem: &mut Option<usize>,
+        local_owner_inactive_cursor: &mut Option<u64>,
+        local_owner_active_cursor: &mut Option<u64>,
     ) -> (Option<(u64, Arc<PageCacheEntry>)>, usize, bool) {
         let mut total_extra = 0usize;
         loop {
@@ -1738,7 +1766,12 @@ impl GlobalPageCache {
             if rem_inact > 0 {
                 let step_budget = budget.min(rem_inact);
                 let (cand, extra, reached_end) = if let Some(owner) = owner_cgroup_id {
-                    lru.detach_owner_reclaim_candidate(false, owner, step_budget)
+                    lru.detach_owner_reclaim_candidate(
+                        false,
+                        owner,
+                        step_budget,
+                        local_owner_inactive_cursor,
+                    )
                 } else {
                     let (c, e) = lru.detach_reclaim_candidate(step_budget, false);
                     (c, e, lru.inactive_tail == u64::MAX)
@@ -1763,7 +1796,12 @@ impl GlobalPageCache {
                 return (None, total_extra, true);
             }
             let (cand, extra, reached_end) = if let Some(owner) = owner_cgroup_id {
-                lru.detach_owner_reclaim_candidate(true, owner, budget.min(rem_act))
+                lru.detach_owner_reclaim_candidate(
+                    true,
+                    owner,
+                    budget.min(rem_act),
+                    local_owner_active_cursor,
+                )
             } else {
                 let (c, e) = lru.detach_active_reclaim_candidate(budget);
                 (c, e, lru.active_tail == u64::MAX)

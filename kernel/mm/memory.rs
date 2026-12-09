@@ -2019,6 +2019,10 @@ pub fn reclaim_slab_caches() -> usize {
     crate::slab::reclaim_empty_slabs()
 }
 
+pub fn reclaim_slab_caches_budgeted(max_pages: usize) -> usize {
+    crate::slab::reclaim_empty_slabs_budgeted(max_pages)
+}
+
 /// R4: monotone peak of normal-arena USED bytes since allocator init.
 /// Normal arena only; excludes the emergency arena. The first real peak evidence
 /// for the boot-path residual (R4) — the integration checkpoint logs it as the

@@ -391,7 +391,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                 let out = mm::page_cache::reclaim_pages_budgeted(target, evict_budget, false);
                 let mut freed = out.reclaimed;
                 if freed < target {
-                    freed = freed.saturating_add(mm::reclaim_slab_caches());
+                    freed = freed.saturating_add(mm::reclaim_slab_caches_budgeted(target - freed));
                 }
                 let now_ms = crate::time::current_timestamp_ms();
                 let _ = mm::page_cache::maybe_run_background_writeback_no_evict(now_ms);

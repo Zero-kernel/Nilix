@@ -873,7 +873,9 @@ pub fn maybe_run_kswapd(now_ms: u64, free_pages: usize, total_pages: usize) -> u
     let out = crate::page_cache::reclaim_pages_budgeted(target, evict_budget, false);
     let mut reclaimed = out.reclaimed;
     if reclaimed < target {
-        reclaimed = reclaimed.saturating_add(crate::memory::reclaim_slab_caches());
+        reclaimed = reclaimed.saturating_add(crate::memory::reclaim_slab_caches_budgeted(
+            target - reclaimed,
+        ));
     }
     record_kswapd_scan(
         aged_scanned.saturating_add(out.scanned) as u64,
@@ -893,7 +895,9 @@ pub fn direct_reclaim(target_pages: usize) -> usize {
     let mut scanned = aged_scanned.saturating_add(out.scanned);
     let mut reclaimed = out.reclaimed;
     if reclaimed < target {
-        reclaimed = reclaimed.saturating_add(crate::memory::reclaim_slab_caches());
+        reclaimed = reclaimed.saturating_add(crate::memory::reclaim_slab_caches_budgeted(
+            target - reclaimed,
+        ));
         if reclaimed < target {
             let rem = target.saturating_sub(reclaimed);
             let out2 = crate::page_cache::reclaim_pages_budgeted(rem, scan_budget, true);
