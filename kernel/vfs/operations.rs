@@ -2905,7 +2905,13 @@ impl Vfs {
                         }
                     }
                     (_, Some(mode)) => mode,
-                    (false, None) => crate::overlayfs::RedirectDirMode::Off,
+                    (false, None) => {
+                        if is_rw_overlay {
+                            crate::overlayfs::RedirectDirMode::Off
+                        } else {
+                            crate::overlayfs::RedirectDirMode::Follow
+                        }
+                    }
                 };
                 let overlay_config = crate::overlayfs::OverlayConfig {
                     redirect_dir: redirect_dir_mode,
