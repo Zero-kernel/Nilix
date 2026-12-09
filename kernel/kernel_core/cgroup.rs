@@ -9625,7 +9625,10 @@ mod cgroup_limit_tests {
         let expected = CpuQuotaStatus::ContentionDeferred(20_000_000);
         let assert_usage = |expected_usage| {
             assert_eq!(child.cpu_quota.inner.lock().period_usage_ns, expected_usage);
-            assert_eq!(parent.cpu_quota.inner.lock().period_usage_ns, expected_usage);
+            assert_eq!(
+                parent.cpu_quota.inner.lock().period_usage_ns,
+                expected_usage
+            );
         };
         assert_usage(0);
 
@@ -9670,7 +9673,8 @@ mod cgroup_limit_tests {
         mm::publish_heap_budgets();
         init();
         let parent = create_cgroup(0, CgroupControllers::CPU).expect("create freeze parent");
-        let child = create_cgroup(parent.id(), CgroupControllers::CPU).expect("create freeze child");
+        let child =
+            create_cgroup(parent.id(), CgroupControllers::CPU).expect("create freeze child");
         let _ = poll_throttle_replenishment(u64::MAX);
         parent.set_frozen(true).expect("freeze parent");
         let now = 10_000_000;
@@ -9692,7 +9696,10 @@ mod cgroup_limit_tests {
         assert!(!poll_throttle_replenishment(10_999_999));
         assert!(poll_throttle_replenishment(11_000_000));
 
-        assert_eq!(throttle_with_retry(child.id(), now, Some(0)), Some(u64::MAX));
+        assert_eq!(
+            throttle_with_retry(child.id(), now, Some(0)),
+            Some(u64::MAX)
+        );
         assert!(!poll_throttle_replenishment(50_000_000));
         assert_eq!(
             charge_with_retry(child.id(), 1_000_000, now),
@@ -9788,7 +9795,10 @@ mod cgroup_limit_tests {
             throttle_with_retry(child.id(), 150_000_000, Some(0)),
             Some(200_000_000)
         );
-        assert_eq!(throttle_with_retry(sibling.id(), 150_000_000, Some(0)), None);
+        assert_eq!(
+            throttle_with_retry(sibling.id(), 150_000_000, Some(0)),
+            None
+        );
         // Replenishment not yet due at 199ms, fires at 200ms.
         assert!(!poll_throttle_replenishment(199_000_000));
         assert!(poll_throttle_replenishment(200_000_000));
