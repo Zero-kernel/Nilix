@@ -3,26 +3,30 @@
 //! Architecture:
 //! - **W^X-preserving kernel `.text` patching**: kernel code pages remain `R-X`
 //!   at all times; single-byte `0xCC` / `orig_byte` updates go through the RW+NX
-//!   direct physical map alias resolved from the active CR3 page tables.
+//!   direct physical map alias resolved from the active CR3 page tables, followed
+//!   by local instruction-pipeline serialization and SMP cross-CPU `sync_core`.
 //! - **Private COW user `.text` patching**: uprobe installation breaks CoW on
 //!   private executable user pages (matching `PTRACE_POKETEXT` invariants, never
 //!   touching `[vvar]/[vdso]`, `memfd_secret`, or shared read-only mappings)
 //!   while keeping the user PTE strictly `R-X`.
-//! - **Lock-free / IST-safe `#BP` & `#DB` dispatch**: `#BP` and `#DB` run on
-//!   paranoid IST stacks with `IF=0`. Probe slots use fixed-size static arrays
-//!   with tiny IRQ-disabled per-slot `step_lock` critical sections (zero heap
-//!   allocations, zero `Process`/`MmState` locks in `#BP`/`#DB`), and a per-slot
-//!   `stepping_count` counter so multiple CPUs/threads hitting the same probe
-//!   concurrently never corrupt instructions or deadlock across `IRETQ`.
-//! - **Per-CPU recursion guard**: `enter_bpf_prog_guard(cpu)` prevents eBPF
-//!   programs attached to kprobes, uprobes, or tracepoints from re-entering
-//!   recursively on the same CPU.
+//! - **Address-space keyed uprobes (`tgid` + `mm_root_phys`)**: all `CLONE_VM` /
+//!   `CLONE_THREAD` sibling threads share uprobe slots cleanly while per-thread
+//!   single-step state (`PendingUprobeStep`) is keyed by TID with monotonic
+//!   `slot_id` matching and LIFO ordering.
+//! - **IST-safe `#BP` & `#DB` dispatch**: `#BP` and `#DB` run on paranoid IST
+//!   stacks with `IF=0`. Probe slots use fixed-size static arrays with tiny
+//!   IRQ-disabled per-slot `step_lock` critical sections (zero heap allocations,
+//!   zero `Process`/`MmState` locks in `#BP`/`#DB`), `SLOT_DISARMING` stays
+//!   visible to `#BP` so racing CPUs rewind `RIP` cleanly without skipping
+//!   instructions, and `BpfProgActiveGuard` provides an exclusive per-CPU
+//!   zero-allocation [`crate::ebpf::BpfIrqScratch`] buffer for tracing eBPF.
 
+use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use spin::Mutex;
-use trace::probes::ProbeKind;
+use trace::probes::{ProbeError, ProbeKind};
 
-use crate::ebpf::BPF_STATIC_CTX_SIZE;
+use crate::ebpf::{BpfIrqScratch, BPF_STATIC_CTX_SIZE};
 use crate::process::ProcessId;
 use crate::syscall::SyscallError;
 
@@ -34,8 +38,8 @@ pub const MAX_INT3_UPROBES: usize = 64;
 const MAX_PROBE_CPUS: usize = 64;
 /// Maximum concurrent Ring-3 single-step uprobe contexts.
 const MAX_PENDING_UPROBE_STEPS: usize = 64;
-/// Maximum blacklisted kernel address ranges (`#BP`/`#DB`/probe internals).
-const MAX_BLACKLIST_RANGES: usize = 32;
+/// Maximum blacklisted kernel address ranges (`#BP`/`#DB`/probe/syscall internals).
+const MAX_BLACKLIST_RANGES: usize = 64;
 
 /// x86_64 `int3` breakpoint opcode.
 pub const INT3_OPCODE: u8 = 0xCC;
@@ -101,41 +105,74 @@ pub enum UprobeStepOutcome {
 }
 
 // ============================================================================
-// Per-CPU eBPF Recursion Guard (`bpf_prog_active`)
+// Per-CPU eBPF Recursion Guard & Zero-Allocation IRQ Scratch Storage
 // ============================================================================
 
+struct PerCpuIrqScratchCell(UnsafeCell<BpfIrqScratch>);
+
+// SAFETY: Access to `PerCpuIrqScratchCell[cpu]` is strictly serialized by
+// `BPF_PROG_ACTIVE[cpu]` atomic CAS (`0 -> 1` Acquire, `1 -> 0` Release) with
+// local interrupts disabled (or per-CPU exclusivity).
+unsafe impl Sync for PerCpuIrqScratchCell {}
+
+impl PerCpuIrqScratchCell {
+    const fn empty() -> Self {
+        Self(UnsafeCell::new(BpfIrqScratch::empty()))
+    }
+}
+
 static BPF_PROG_ACTIVE: [AtomicU32; MAX_PROBE_CPUS] = [const { AtomicU32::new(0) }; MAX_PROBE_CPUS];
+static BPF_IRQ_SCRATCHES: [PerCpuIrqScratchCell; MAX_PROBE_CPUS] =
+    [const { PerCpuIrqScratchCell::empty() }; MAX_PROBE_CPUS];
 
 /// RAII per-CPU recursion guard ensuring an eBPF program cannot recursively
-/// re-enter another tracing/probe eBPF program on the same CPU.
+/// re-enter another tracing/probe eBPF program on the same CPU, and granting
+/// exclusive access to that CPU's static zero-allocation [`BpfIrqScratch`].
 pub struct BpfProgActiveGuard {
     cpu: usize,
+    restore_irq: bool,
+}
+
+impl BpfProgActiveGuard {
+    /// Raw pointer to this CPU's exclusively borrowed [`BpfIrqScratch`].
+    #[inline]
+    pub fn scratch_ptr(&self) -> *mut BpfIrqScratch {
+        BPF_IRQ_SCRATCHES[self.cpu].0.get()
+    }
 }
 
 impl Drop for BpfProgActiveGuard {
     #[inline]
     fn drop(&mut self) {
         BPF_PROG_ACTIVE[self.cpu].store(0, Ordering::Release);
+        restore_irq(self.restore_irq);
     }
 }
 
-/// Attempt to enter an eBPF execution section on `cpu_id`.
+/// Attempt to enter an IRQ/trap-safe eBPF execution section on `cpu_id`.
+/// Disables local interrupts for the duration so timer/PMU IRQs cannot
+/// preempt this CPU while borrowing its static `BpfIrqScratch`.
 /// Returns `None` if an eBPF program is already active on this CPU.
 #[inline]
 pub fn enter_bpf_prog_guard(cpu_id: usize) -> Option<BpfProgActiveGuard> {
+    let was_irq = save_and_disable_irq();
     let idx = cpu_id.min(MAX_PROBE_CPUS - 1);
     if BPF_PROG_ACTIVE[idx]
         .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
         .is_ok()
     {
-        Some(BpfProgActiveGuard { cpu: idx })
+        Some(BpfProgActiveGuard {
+            cpu: idx,
+            restore_irq: was_irq,
+        })
     } else {
+        restore_irq(was_irq);
         None
     }
 }
 
 // ============================================================================
-// Kprobe Blacklist & Instruction Safety Validator
+// Kprobe Blacklist & Prefix-Decoding Instruction Safety Validator
 // ============================================================================
 
 struct BlacklistRange {
@@ -157,7 +194,7 @@ static KPROBE_BLACKLIST: [BlacklistRange; MAX_BLACKLIST_RANGES] =
 static KPROBE_BLACKLIST_LEN: AtomicUsize = AtomicUsize::new(0);
 
 /// Register a kernel `.text` address range `[start, end)` that must never be
-/// patched by kprobes (e.g., `#BP`/`#DB`/`#NMI`/`#PF` handlers and probe internals).
+/// patched by kprobes (e.g., `#BP`/`#DB`/`#NMI`/`#PF` stubs/handlers and probe internals).
 pub fn register_kprobe_blacklist_range(start: u64, end: u64) {
     if start == 0 || end <= start {
         return;
@@ -189,23 +226,58 @@ fn is_kprobe_blacklisted(addr: u64) -> bool {
     false
 }
 
-/// Validate that the initial opcode bytes at a probe target are safe to
-/// patch with `0xCC` (`int3`) and single-step in-place under `RFLAGS.TF`.
+/// Validate that the instruction starting at `bytes` is safe to patch with
+/// `0xCC` (`int3`) and single-step in-place under `RFLAGS.TF`.
+///
+/// Decodes x86_64 legacy prefixes (`F0/F2/F3/2E/36/3E/26/64/65/66/67`) and REX
+/// prefixes (`40..=4F`) so 64-bit encodings such as `48 CF` (`iretq`),
+/// `48 0F 07` (`sysretq`), `66/48 9C/9D` (`pushf`/`popf`), `MOV/POP SS`, and
+/// page-boundary truncated `0x0F` opcodes are rejected fail-closed.
 #[inline]
-pub fn is_probe_opcode_safe(b0: u8, b1: Option<u8>) -> bool {
-    match b0 {
-        INT3_OPCODE // already int3 / livepatch / debugger breakpoint
+pub fn is_probe_opcode_safe(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes[0] == INT3_OPCODE {
+        return false;
+    }
+    let mut idx = 0usize;
+    // Skip legacy prefixes (up to 4)
+    while idx < bytes.len() && idx < 4 {
+        match bytes[idx] {
+            0xF0 | 0xF2 | 0xF3 | 0x2E | 0x36 | 0x3E | 0x26 | 0x64 | 0x65 | 0x66 | 0x67 => {
+                idx += 1;
+            }
+            _ => break,
+        }
+    }
+    // Skip optional REX prefix (0x40..=0x4F)
+    if idx < bytes.len() && (0x40..=0x4F).contains(&bytes[idx]) {
+        idx += 1;
+    }
+    if idx >= bytes.len() {
+        // Fail closed when prefix bytes exhaust the readable window.
+        return false;
+    }
+    let op = bytes[idx];
+    match op {
+        INT3_OPCODE // int3
         | 0xCF // iret / iretq
         | 0x9C // pushf / pushfq
-        | 0x9D // popf / popfq (would clobber TF/IF)
+        | 0x9D // popf / popfq (clobbers TF/IF)
         | 0xFA // cli
         | 0xFB // sti
         | 0xCD // int imm8
         | 0xCE // into
         | 0xF1 // icebp / int1
         | 0xF4 // hlt
+        | 0x17 // pop ss (blocks #DB for next instruction)
+        | 0x8E // mov sreg, r/m16 (mov ss blocks #DB)
         => false,
-        0x0F => !matches!(b1, Some(0x01 | 0x05 | 0x07 | 0x34 | 0x35)),
+        0x0F => {
+            // Require second opcode byte; fail closed across page/text boundaries.
+            let Some(&op2) = bytes.get(idx + 1) else {
+                return false;
+            };
+            !matches!(op2, 0x01 | 0x05 | 0x07 | 0x34 | 0x35)
+        }
         _ => true,
     }
 }
@@ -224,22 +296,41 @@ pub extern "C" fn kprobe_selftest_target(arg0: u64, arg1: u64) -> u64 {
 
 /// Initialize the dynamic probe subsystem at boot:
 /// - Register core kernel symbols in `trace::probes`.
-/// - Blacklist probe-dispatch internals so they can never self-probe.
+/// - Blacklist probe-dispatch, usercopy-probe, and CPU-local internals.
 /// - Wire `trace::probes` `kprobe_events`/`uprobe_events` patch hooks.
 pub fn init_probe_subsystem() {
-    // Blacklist internal probe dispatch functions (conservatively 4 KiB window each
-    // around entrypoints so no caller can plant `int3` inside `#BP`/`#DB` dispatch).
-    let internal_fns: [u64; 6] = [
-        handle_kprobe_breakpoint as *const () as usize as u64,
-        handle_kprobe_singlestep as *const () as usize as u64,
-        handle_uprobe_breakpoint as *const () as usize as u64,
-        handle_uprobe_singlestep as *const () as usize as u64,
-        patch_code_byte_atomic as *const () as usize as u64,
-        enter_bpf_prog_guard as *const () as usize as u64,
+    let internal_fns: [(u64, u64); 14] = [
+        (handle_kprobe_breakpoint as *const () as usize as u64, 8192),
+        (handle_kprobe_singlestep as *const () as usize as u64, 4096),
+        (handle_uprobe_breakpoint as *const () as usize as u64, 8192),
+        (handle_uprobe_singlestep as *const () as usize as u64, 4096),
+        (install_int3_kprobe as *const () as usize as u64, 4096),
+        (remove_int3_kprobe as *const () as usize as u64, 4096),
+        (disarm_kprobe_slot as *const () as usize as u64, 4096),
+        (patch_code_byte_atomic as *const () as usize as u64, 4096),
+        (enter_bpf_prog_guard as *const () as usize as u64, 4096),
+        (
+            crate::syscall::uring_security::dispatch_probe_bpf_and_perf as *const () as usize
+                as u64,
+            8192,
+        ),
+        (
+            crate::usercopy::is_probe_access_fault as *const () as usize as u64,
+            4096,
+        ),
+        (
+            crate::usercopy::probe_read_kernel_u8_ex as *const () as usize as u64,
+            4096,
+        ),
+        (
+            crate::usercopy::probe_read_kernel_u64_ex as *const () as usize as u64,
+            4096,
+        ),
+        (cpu_local::current_cpu_id as *const () as usize as u64, 4096),
     ];
-    for fn_addr in internal_fns {
+    for (fn_addr, span) in internal_fns {
         if fn_addr != 0 {
-            register_kprobe_blacklist_range(fn_addr, fn_addr.saturating_add(4096));
+            register_kprobe_blacklist_range(fn_addr, fn_addr.saturating_add(span));
         }
     }
 
@@ -255,10 +346,27 @@ pub fn init_probe_subsystem() {
     trace::probes::set_uprobe_patch_hooks(on_tracefs_uprobe_install, on_tracefs_uprobe_remove);
 }
 
-fn on_tracefs_kprobe_install(name: &str, symbol: &str, offset: u64, kind: ProbeKind) {
-    if let Some(addr) = trace::probes::resolve_kprobe_target_addr(symbol, offset) {
-        let _ = install_int3_kprobe(name, symbol, addr, kind, 0);
+fn on_tracefs_kprobe_install(
+    name: &str,
+    symbol: &str,
+    offset: u64,
+    kind: ProbeKind,
+) -> Result<(), ProbeError> {
+    let Some(addr) = trace::probes::resolve_kprobe_target_addr(symbol, offset) else {
+        // Software-only symbolic probes (not mapped to a live kernel address) remain
+        // eligible for `trace::probes::dispatch_kprobe` without patching `.text`.
+        return Ok(());
+    };
+    if kind == ProbeKind::Return {
+        return Err(ProbeError::InvalidSpec);
     }
+    install_int3_kprobe(name, symbol, offset, addr, kind, 0)
+        .map(|_| ())
+        .map_err(|e| match e {
+            SyscallError::EBUSY => ProbeError::AlreadyExists,
+            SyscallError::ENOSPC => ProbeError::TableFull,
+            _ => ProbeError::InvalidSpec,
+        })
 }
 
 fn on_tracefs_kprobe_remove(name: &str) {
@@ -266,8 +374,8 @@ fn on_tracefs_kprobe_remove(name: &str) {
 }
 
 fn on_tracefs_uprobe_install(_name: &str, _binary_path: &str, _offset: u64, _kind: ProbeKind) {
-    // Process-scoped uprobes are installed when opened via `perf_event_open(PERF_TYPE_UPROBE)`
-    // or explicitly attached to a target PID; tracefs entries remain active for `dispatch_uprobe`.
+    // Process-scoped `int3` uprobes are installed via `perf_event_open(PERF_TYPE_UPROBE)`;
+    // tracefs entries remain active for `dispatch_uprobe`.
 }
 
 fn on_tracefs_uprobe_remove(name: &str) {
@@ -275,7 +383,7 @@ fn on_tracefs_uprobe_remove(name: &str) {
 }
 
 // ============================================================================
-// Low-Level W^X-Safe Atomic Byte Patching & Hosted Test Harness
+// Low-Level W^X-Safe Atomic Byte Patching & Cross-CPU Serialization
 // ============================================================================
 
 #[inline(never)]
@@ -284,8 +392,31 @@ unsafe fn patch_code_byte_atomic(alias_va: u64, byte: u8) {
     (*p).store(byte, Ordering::SeqCst);
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     {
-        // Serializing fence after 1-byte code modification (Intel SDM §8.1.3).
-        core::arch::asm!("mfence", options(nostack, preserves_flags));
+        // Local serializing instruction (`cpuid` is architecturally serializing
+        // for instruction prefetch pipelines per Intel SDM Vol. 3A §8.1.3).
+        core::arch::asm!(
+            "push rbx",
+            "xor eax, eax",
+            "cpuid",
+            "pop rbx",
+            out("eax") _,
+            out("ecx") _,
+            out("edx") _,
+            options(preserves_flags)
+        );
+    }
+}
+
+/// Broadcast a cross-CPU serializing IPI barrier (`sync_core`) after arming or
+/// disarming a kernel `int3` probe so every remote CPU drains stale prefetched
+/// bytes and exits any in-flight `#BP` window before slot teardown (P0-2 / P1-8).
+#[inline]
+fn sync_all_cores_icache() {
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    {
+        if cpu_local::num_online_cpus() > 1 && x86_64::instructions::interrupts::are_enabled() {
+            mm::flush_all_address_spaces();
+        }
     }
 }
 
@@ -400,41 +531,62 @@ fn validate_and_resolve_kprobe_alias(addr: u64) -> Result<(u64, u8), SyscallErro
             .ok_or(SyscallError::EFAULT)?
             .as_u64();
 
-        let b0 =
-            crate::usercopy::probe_read_kernel_u8_ex(addr as usize).ok_or(SyscallError::EFAULT)?;
-        let b1 = if addr.saturating_add(1) < text_end {
-            crate::usercopy::probe_read_kernel_u8_ex((addr + 1) as usize)
-        } else {
-            None
-        };
-        if b0 == INT3_OPCODE {
+        let mut opcode_buf = [0u8; 6];
+        let mut opcode_len = 0usize;
+        for i in 0..opcode_buf.len() {
+            let Some(cur_va) = addr.checked_add(i as u64) else {
+                break;
+            };
+            if cur_va >= text_end {
+                break;
+            }
+            let Some(byte) = crate::usercopy::probe_read_kernel_u8_ex(cur_va as usize) else {
+                break;
+            };
+            opcode_buf[opcode_len] = byte;
+            opcode_len += 1;
+        }
+        if opcode_len == 0 {
+            return Err(SyscallError::EFAULT);
+        }
+        if opcode_buf[0] == INT3_OPCODE {
             return Err(SyscallError::EBUSY);
         }
-        if !is_probe_opcode_safe(b0, b1) {
+        if !is_probe_opcode_safe(&opcode_buf[..opcode_len]) {
             return Err(SyscallError::EINVAL);
         }
-        Ok((alias_va, b0))
+        Ok((alias_va, opcode_buf[0]))
     }
 
     #[cfg(not(target_os = "none"))]
     {
         let alias_va = resolve_hosted_alias(addr).ok_or(SyscallError::EACCES)?;
-        let b0 = unsafe { core::ptr::read_volatile(alias_va as *const u8) };
-        let b1 = resolve_hosted_alias(addr.saturating_add(1))
-            .map(|a| unsafe { core::ptr::read_volatile(a as *const u8) });
-        if b0 == INT3_OPCODE {
+        let mut opcode_buf = [0u8; 6];
+        let mut opcode_len = 0usize;
+        for i in 0..opcode_buf.len() {
+            let Some(cur) = addr.checked_add(i as u64).and_then(resolve_hosted_alias) else {
+                break;
+            };
+            opcode_buf[opcode_len] = unsafe { core::ptr::read_volatile(cur as *const u8) };
+            opcode_len += 1;
+        }
+        if opcode_len == 0 {
+            return Err(SyscallError::EFAULT);
+        }
+        if opcode_buf[0] == INT3_OPCODE {
             return Err(SyscallError::EBUSY);
         }
-        if !is_probe_opcode_safe(b0, b1) {
+        if !is_probe_opcode_safe(&opcode_buf[..opcode_len]) {
             return Err(SyscallError::EINVAL);
         }
-        Ok((alias_va, b0))
+        Ok((alias_va, opcode_buf[0]))
     }
 }
 
 /// Lock-free CR3 translation for Ring-3 uprobe `#BP`/`#DB` single-stepping.
 /// Verifies that the active CR3 still maps `user_va` to `expected_phys` with
-/// `PRESENT | USER_ACCESSIBLE | !NO_EXECUTE` before returning its direct-map alias.
+/// `PRESENT | USER_ACCESSIBLE | !NO_EXECUTE` AND **neither** CoW flag set
+/// (P0-5: never write `0xCC` into a CoW-shared physical frame!).
 fn resolve_active_user_uprobe_alias(user_va: u64, expected_phys: u64) -> Option<u64> {
     #[cfg(target_os = "none")]
     {
@@ -472,7 +624,11 @@ fn resolve_active_user_uprobe_alias(user_va: u64, expected_phys: u64) -> Option<
             return None;
         }
         let (f1, page_phys) = read_pte(p1_phys, usize::from(v.p1_index()))?;
-        if !f1.contains(req) || f1.contains(PageTableFlags::NO_EXECUTE) {
+        if !f1.contains(req)
+            || f1.contains(PageTableFlags::NO_EXECUTE)
+            || f1.contains(crate::fork::cow_flag())
+            || f1.contains(crate::fork::cow_readonly_flag())
+        {
             return None;
         }
         let full_phys = page_phys | (user_va & 0xfff);
@@ -521,6 +677,24 @@ fn restore_irq(was_enabled: bool) {
     let _ = was_enabled;
 }
 
+/// Best-effort lock-free/try-lock task metadata `(tid, tgid, cgroup_id, comm)`
+/// for tracing eBPF helpers (`bpf_get_current_{pid_tgid,cgroup_id,comm}`).
+pub fn try_current_task_trace_meta(cpu: usize) -> (u64, u64, u64, [u8; 16]) {
+    let tid = crate::process::current_pid_on_cpu(cpu).unwrap_or(0);
+    if tid == 0 {
+        return (0, 0, 0, [0u8; 16]);
+    }
+    if let Some(Some(proc_arc)) = crate::process::try_get_process(tid) {
+        if let Some(p) = proc_arc.try_lock() {
+            let mut comm = [0u8; 16];
+            let n = p.name.len().min(15);
+            comm[..n].copy_from_slice(&p.name.as_bytes()[..n]);
+            return (tid as u64, p.tgid as u64, p.cgroup_id, comm);
+        }
+    }
+    (tid as u64, tid as u64, 0, [0u8; 16])
+}
+
 // ============================================================================
 // Kprobe `int3` Slots & Per-CPU Single-Step State
 // ============================================================================
@@ -533,6 +707,7 @@ struct KprobeInt3Slot {
     id: AtomicU64,
     addr: AtomicU64,
     alias_va: AtomicU64,
+    symbol_offset: AtomicU64,
     orig_byte: AtomicU8,
     kind: AtomicU8,
     stepping_cpus: AtomicU32,
@@ -554,6 +729,7 @@ impl KprobeInt3Slot {
             id: AtomicU64::new(0),
             addr: AtomicU64::new(0),
             alias_va: AtomicU64::new(0),
+            symbol_offset: AtomicU64::new(0),
             orig_byte: AtomicU8::new(0),
             kind: AtomicU8::new(0),
             stepping_cpus: AtomicU32::new(0),
@@ -572,6 +748,7 @@ impl KprobeInt3Slot {
 struct PendingKprobeStep {
     active: AtomicBool,
     slot_idx: AtomicUsize,
+    slot_id: AtomicU64,
     addr: AtomicU64,
     saved_if: AtomicBool,
     saved_tf: AtomicBool,
@@ -582,6 +759,7 @@ impl PendingKprobeStep {
         Self {
             active: AtomicBool::new(false),
             slot_idx: AtomicUsize::new(0),
+            slot_id: AtomicU64::new(0),
             addr: AtomicU64::new(0),
             saved_if: AtomicBool::new(false),
             saved_tf: AtomicBool::new(false),
@@ -609,13 +787,16 @@ pub fn has_active_int3_kprobes() -> bool {
 pub fn install_int3_kprobe(
     name: &str,
     symbol: &str,
+    symbol_offset: u64,
     addr: u64,
     kind: ProbeKind,
     perf_event_id: u64,
 ) -> Result<u64, SyscallError> {
+    if kind == ProbeKind::Return {
+        return Err(SyscallError::EOPNOTSUPP);
+    }
     let _admin = KPROBE_ADMIN_LOCK.lock();
 
-    // Prevent duplicate `int3` installation on the exact same address.
     for slot in KPROBE_SLOTS.iter() {
         if slot.state.load(Ordering::Acquire) != SLOT_EMPTY
             && slot.addr.load(Ordering::Acquire) == addr
@@ -653,14 +834,9 @@ pub fn install_int3_kprobe(
         slot.id.store(slot_id, Ordering::Relaxed);
         slot.addr.store(addr, Ordering::Relaxed);
         slot.alias_va.store(alias_va, Ordering::Relaxed);
+        slot.symbol_offset.store(symbol_offset, Ordering::Relaxed);
         slot.orig_byte.store(orig_byte, Ordering::Relaxed);
-        slot.kind.store(
-            match kind {
-                ProbeKind::Entry => 0,
-                ProbeKind::Return => 1,
-            },
-            Ordering::Relaxed,
-        );
+        slot.kind.store(0, Ordering::Relaxed);
         slot.stepping_cpus.store(0, Ordering::Relaxed);
         slot.in_flight.store(0, Ordering::Relaxed);
         slot.hits.store(0, Ordering::Relaxed);
@@ -674,9 +850,11 @@ pub fn install_int3_kprobe(
         }
     }
     restore_irq(was_irq);
+    sync_all_cores_icache();
     Ok(slot_id)
 }
 
+#[inline(never)]
 fn disarm_kprobe_slot(slot: &KprobeInt3Slot) -> Result<(), SyscallError> {
     let was_irq = save_and_disable_irq();
     let ok = {
@@ -684,9 +862,9 @@ fn disarm_kprobe_slot(slot: &KprobeInt3Slot) -> Result<(), SyscallError> {
         if slot.state.load(Ordering::Acquire) != SLOT_ARMED {
             false
         } else {
+            // Keep `SLOT_DISARMING` visible to racing `#BP` handlers (P0-2)
+            // and restore `orig_byte` immediately if no CPU is stepping.
             slot.state.store(SLOT_DISARMING, Ordering::Release);
-            // If no CPU is currently single-stepping (where `orig_byte` is already
-            // restored in place), restore `orig_byte` now.
             if slot.stepping_cpus.load(Ordering::Acquire) == 0 {
                 let alias_va = slot.alias_va.load(Ordering::Acquire);
                 let orig = slot.orig_byte.load(Ordering::Acquire);
@@ -702,20 +880,26 @@ fn disarm_kprobe_slot(slot: &KprobeInt3Slot) -> Result<(), SyscallError> {
         return Err(SyscallError::ENOENT);
     }
 
-    // Drain any in-flight `#BP` handlers or single-stepping CPUs before freeing slot.
-    for _ in 0..100_000 {
-        if slot.in_flight.load(Ordering::Acquire) == 0
-            && slot.stepping_cpus.load(Ordering::Acquire) == 0
-        {
-            break;
-        }
+    // Cross-CPU serializing IPI ensures every remote CPU observes `orig_byte`
+    // and flushes any prefetched `0xCC` before we drain & retire the slot.
+    sync_all_cores_icache();
+
+    // Wait until EVERY in-flight `#BP` handler and single-stepping CPU completes
+    // (P0-3: never free or reuse a slot while `in_flight > 0 || stepping_cpus > 0`).
+    while slot.in_flight.load(Ordering::Acquire) != 0
+        || slot.stepping_cpus.load(Ordering::Acquire) != 0
+    {
         core::hint::spin_loop();
+        crate::scheduler_hook::cond_resched();
     }
+
+    // Second cross-CPU barrier guarantees no CPU is entering `#BP` from a stale
+    // pre-restore `0xCC` right before `SLOT_DISARMING -> SLOT_EMPTY`.
+    sync_all_cores_icache();
 
     let was_irq2 = save_and_disable_irq();
     {
         let _step = slot.step_lock.lock();
-        // Ensure `orig_byte` is definitely in place once all steppers drained.
         let alias_va = slot.alias_va.load(Ordering::Acquire);
         let orig = slot.orig_byte.load(Ordering::Acquire);
         if alias_va != 0 {
@@ -751,11 +935,13 @@ pub fn remove_int3_kprobe(slot_id: u64) -> Result<(), SyscallError> {
     Err(SyscallError::ENOENT)
 }
 
-/// Remove and unpatch an armed `int3` kprobe by its `kprobe_events` name.
+/// Remove and unpatch a tracefs-owned (`perf_event_id == 0`) `int3` kprobe by name (P1-7).
 pub fn remove_int3_kprobe_by_name(name: &str) -> Result<(), SyscallError> {
     let _admin = KPROBE_ADMIN_LOCK.lock();
     for slot in KPROBE_SLOTS.iter() {
-        if slot.state.load(Ordering::Acquire) != SLOT_ARMED {
+        if slot.state.load(Ordering::Acquire) != SLOT_ARMED
+            || slot.perf_event_id.load(Ordering::Acquire) != 0
+        {
             continue;
         }
         let nlen = slot.name_len.load(Ordering::Relaxed) as usize;
@@ -785,11 +971,6 @@ pub fn kprobe_slot_hits(slot_id: u64) -> u64 {
 /// Handle a Ring-0 `#BP` (`int3`) exception.
 ///
 /// Called from `arch::interrupts::breakpoint_handler` with `IF=0` on the `#BP` IST stack.
-/// If `rip_after_int3 - 1` matches an armed kprobe:
-/// 1. Dispatches `trace::probes::dispatch_kprobe` and any attached eBPF program.
-/// 2. Temporarily restores `orig_byte` (refcounted across concurrent CPUs).
-/// 3. Arms `PendingKprobeStep[cpu]`, sets `TF=1`, clears `IF=0`, and returns `Some(probe_addr)`
-///    so the caller rewinds `RIP` to execute the original instruction once.
 #[inline(never)]
 pub fn handle_kprobe_breakpoint(
     rip_after_int3: u64,
@@ -806,7 +987,8 @@ pub fn handle_kprobe_breakpoint(
 
     let mut matched_idx = None;
     for (idx, slot) in KPROBE_SLOTS.iter().enumerate() {
-        if slot.state.load(Ordering::Acquire) == SLOT_ARMED
+        let st = slot.state.load(Ordering::Acquire);
+        if (st == SLOT_ARMED || st == SLOT_DISARMING)
             && slot.addr.load(Ordering::Acquire) == probe_addr
         {
             matched_idx = Some(idx);
@@ -815,13 +997,29 @@ pub fn handle_kprobe_breakpoint(
     }
     let slot_idx = matched_idx?;
     let slot = &KPROBE_SLOTS[slot_idx];
+    let pending = &PENDING_KPROBE_STEP[cpu];
 
-    let (slot_id, perf_event_id, kind_raw) = {
+    let (slot_id, perf_event_id, sym_offset, kind_raw) = {
         let _step = slot.step_lock.lock();
-        if slot.state.load(Ordering::Acquire) != SLOT_ARMED
-            || slot.addr.load(Ordering::Acquire) != probe_addr
-        {
+        if slot.addr.load(Ordering::Acquire) != probe_addr {
             return None;
+        }
+        let st = slot.state.load(Ordering::Acquire);
+        if st == SLOT_DISARMING {
+            // P0-2: Disarming race — `orig_byte` is already restored in place;
+            // rewind `RIP` cleanly without setting `TF` or skipping an instruction.
+            return Some(probe_addr);
+        }
+        if st != SLOT_ARMED {
+            return None;
+        }
+        if pending.active.load(Ordering::Acquire) {
+            // Nested `#BP` while this CPU already has an active single-step:
+            // disarm-in-place for this instruction is unsafe to nest, so count nmissed
+            // and keep `orig_byte` if another CPU is stepping or restore temporarily.
+            // lint-fetch-add: allow (monotonic u64 nmissed counter)
+            slot.nmissed.fetch_add(1, Ordering::Relaxed);
+            return Some(probe_addr);
         }
         // lint-fetch-add: allow (bounded by CPU count <= 64)
         let prev_steppers = slot.stepping_cpus.fetch_add(1, Ordering::AcqRel);
@@ -839,11 +1037,11 @@ pub fn handle_kprobe_breakpoint(
         (
             slot.id.load(Ordering::Acquire),
             slot.perf_event_id.load(Ordering::Acquire),
+            slot.symbol_offset.load(Ordering::Relaxed),
             slot.kind.load(Ordering::Relaxed),
         )
     };
 
-    // Guard against nested kprobes on the same CPU.
     if KPROBE_IN_HANDLER[cpu]
         .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
         .is_ok()
@@ -860,9 +1058,16 @@ pub fn handle_kprobe_breakpoint(
         } else {
             ProbeKind::Return
         };
-        let pid = crate::process::current_pid_on_cpu(cpu).unwrap_or(0) as u64;
+        let (tid, tgid, cgroup_id, comm) = try_current_task_trace_meta(cpu);
         if !sym_str.is_empty() {
-            let _ = trace::probes::dispatch_kprobe(sym_str, kind, pid, regs.rdi, regs.rsi);
+            let _ = trace::probes::dispatch_kprobe_at(
+                sym_str,
+                Some(sym_offset),
+                kind,
+                tid,
+                regs.rdi,
+                regs.rsi,
+            );
         }
         let mut fixed_regs = *regs;
         fixed_regs.rip = probe_addr;
@@ -871,7 +1076,10 @@ pub fn handle_kprobe_breakpoint(
             slot_id,
             perf_event_id,
             probe_addr,
-            pid,
+            tid,
+            tgid,
+            cgroup_id,
+            comm,
             cpu as u32,
             &fixed_regs,
         );
@@ -881,37 +1089,25 @@ pub fn handle_kprobe_breakpoint(
         slot.nmissed.fetch_add(1, Ordering::Relaxed);
     }
 
-    let _ = slot
-        .in_flight
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1));
-
-    let pending = &PENDING_KPROBE_STEP[cpu];
-    if pending.active.load(Ordering::Acquire) {
-        // Already stepping on this CPU (nested fault): leave `orig_byte` restored
-        // and decrement our extra stepper refcount to avoid overwriting outer step.
-        let _step = slot.step_lock.lock();
-        let _ = slot
-            .stepping_cpus
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1));
-        return Some(probe_addr);
-    }
-
+    // Arm `PendingKprobeStep` BEFORE releasing `in_flight` (P0-3).
     let saved_if = (*rflags & RFLAGS_IF) != 0;
     let saved_tf = (*rflags & RFLAGS_TF) != 0;
     pending.slot_idx.store(slot_idx, Ordering::Relaxed);
+    pending.slot_id.store(slot_id, Ordering::Relaxed);
     pending.addr.store(probe_addr, Ordering::Relaxed);
     pending.saved_if.store(saved_if, Ordering::Relaxed);
     pending.saved_tf.store(saved_tf, Ordering::Relaxed);
     pending.active.store(true, Ordering::Release);
 
-    // Execute the original instruction atomically (IF=0, TF=1) -> `#DB`.
+    let _ = slot
+        .in_flight
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1));
+
     *rflags = (*rflags | RFLAGS_TF) & !RFLAGS_IF;
     Some(probe_addr)
 }
 
-/// Complete a Ring-0 kprobe single-step `#DB` trap on the current CPU:
-/// decrements `stepping_cpus`, re-arms `0xCC` if `1 -> 0` and still armed,
-/// and restores `TF`/`IF` in `rflags`.
+/// Complete a Ring-0 kprobe single-step `#DB` trap on the current CPU.
 #[inline(never)]
 pub fn handle_kprobe_singlestep(rflags: &mut u64) -> bool {
     let cpu = cpu_local::try_current_cpu_id_gs_fast()
@@ -923,20 +1119,23 @@ pub fn handle_kprobe_singlestep(rflags: &mut u64) -> bool {
     }
 
     let slot_idx = pending.slot_idx.load(Ordering::Relaxed);
+    let slot_id = pending.slot_id.load(Ordering::Relaxed);
     let saved_if = pending.saved_if.load(Ordering::Relaxed);
     let saved_tf = pending.saved_tf.load(Ordering::Relaxed);
 
     if let Some(slot) = KPROBE_SLOTS.get(slot_idx) {
         let _step = slot.step_lock.lock();
-        let prev = slot
-            .stepping_cpus
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1))
-            .unwrap_or(0);
-        if prev == 1 && slot.state.load(Ordering::Acquire) == SLOT_ARMED {
-            let alias_va = slot.alias_va.load(Ordering::Acquire);
-            if alias_va != 0 {
-                unsafe {
-                    patch_code_byte_atomic(alias_va, INT3_OPCODE);
+        if slot.id.load(Ordering::Acquire) == slot_id {
+            let prev = slot
+                .stepping_cpus
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1))
+                .unwrap_or(0);
+            if prev == 1 && slot.state.load(Ordering::Acquire) == SLOT_ARMED {
+                let alias_va = slot.alias_va.load(Ordering::Acquire);
+                if alias_va != 0 {
+                    unsafe {
+                        patch_code_byte_atomic(alias_va, INT3_OPCODE);
+                    }
                 }
             }
         }
@@ -956,14 +1155,17 @@ pub fn handle_kprobe_singlestep(rflags: &mut u64) -> bool {
 }
 
 // ============================================================================
-// Uprobe `int3` Slots, COW Patching & Ring-3 Single-Step State
+// Uprobe `int3` Slots (Address-Space Keyed) & Per-TID Single-Step State
 // ============================================================================
 
 struct UprobeInt3Slot {
     step_lock: Mutex<()>,
     state: AtomicU8,
     id: AtomicU64,
-    pid: AtomicU64,
+    /// Thread-group ID owning this address space (shared by all `CLONE_VM` siblings).
+    tgid: AtomicU64,
+    /// Physical root page-table address (`memory_space`) of the target address space (`0` in hosted tests).
+    mm_root_phys: AtomicU64,
     user_va: AtomicU64,
     pinned_phys: AtomicU64,
     file_offset: AtomicU64,
@@ -985,7 +1187,8 @@ impl UprobeInt3Slot {
             step_lock: Mutex::new(()),
             state: AtomicU8::new(SLOT_EMPTY),
             id: AtomicU64::new(0),
-            pid: AtomicU64::new(0),
+            tgid: AtomicU64::new(0),
+            mm_root_phys: AtomicU64::new(0),
             user_va: AtomicU64::new(0),
             pinned_phys: AtomicU64::new(0),
             file_offset: AtomicU64::new(0),
@@ -1001,24 +1204,38 @@ impl UprobeInt3Slot {
             binary_path: Mutex::new([0u8; 128]),
         }
     }
+
+    #[inline]
+    fn matches_as(&self, tgid: u64, cr3_phys: u64) -> bool {
+        let slot_root = self.mm_root_phys.load(Ordering::Acquire);
+        if slot_root != 0 && cr3_phys != 0 {
+            slot_root == cr3_phys
+        } else {
+            self.tgid.load(Ordering::Acquire) == tgid
+        }
+    }
 }
 
 struct PendingUprobeStep {
     active: AtomicBool,
-    pid: AtomicU64,
+    tid: AtomicU64,
     slot_idx: AtomicUsize,
+    slot_id: AtomicU64,
     user_va: AtomicU64,
     saved_tf: AtomicBool,
+    seq: AtomicU64,
 }
 
 impl PendingUprobeStep {
     const fn empty() -> Self {
         Self {
             active: AtomicBool::new(false),
-            pid: AtomicU64::new(0),
+            tid: AtomicU64::new(0),
             slot_idx: AtomicUsize::new(0),
+            slot_id: AtomicU64::new(0),
             user_va: AtomicU64::new(0),
             saved_tf: AtomicBool::new(false),
+            seq: AtomicU64::new(0),
         }
     }
 }
@@ -1026,26 +1243,60 @@ impl PendingUprobeStep {
 static UPROBE_ADMIN_LOCK: Mutex<()> = Mutex::new(());
 static ACTIVE_INT3_UPROBES: AtomicUsize = AtomicUsize::new(0);
 static PENDING_UPROBE_STEP_COUNT: AtomicUsize = AtomicUsize::new(0);
+static PENDING_UPROBE_STEP_SEQ: AtomicU64 = AtomicU64::new(1);
 static UPROBE_SLOTS: [UprobeInt3Slot; MAX_INT3_UPROBES] =
     [const { UprobeInt3Slot::empty() }; MAX_INT3_UPROBES];
 static PENDING_UPROBE_STEPS: [PendingUprobeStep; MAX_PENDING_UPROBE_STEPS] =
     [const { PendingUprobeStep::empty() }; MAX_PENDING_UPROBE_STEPS];
 static PENDING_UPROBE_STEPS_LOCK: Mutex<()> = Mutex::new(());
 
-/// Fast lock-free check for Ring-3 `#BP` / `munmap` / `exit` / `fork`.
+/// Fast lock-free check for Ring-3 `#BP` / `munmap` / `mremap` / `exit` / `fork`.
 #[inline]
 pub fn has_active_int3_uprobes() -> bool {
     ACTIVE_INT3_UPROBES.load(Ordering::Relaxed) != 0
         || PENDING_UPROBE_STEP_COUNT.load(Ordering::Relaxed) != 0
 }
 
-/// Patch 1 byte in a target process's private executable user page via COW,
+fn resolve_target_tgid_and_root(target_pid: ProcessId) -> (u64, u64) {
+    #[cfg(target_os = "none")]
+    {
+        if let Some(arc) = crate::process::get_process(target_pid) {
+            let p = arc.lock();
+            return (p.tgid as u64, p.memory_space as u64);
+        }
+        (target_pid as u64, 0)
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        (target_pid as u64, 0)
+    }
+}
+
+#[inline]
+fn active_cr3_phys() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        let (cr3_frame, _) = x86_64::registers::control::Cr3::read();
+        cr3_frame.start_address().as_u64()
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        0
+    }
+}
+
+/// Patch 1 byte in a target process's private executable user page via CoW,
 /// returning `(orig_byte, physical_byte_addr)`. Leaves user PTE strictly `R-X`.
+///
+/// When `force_cow_restore` is `true` (used by `fork()` child strip), CoW is
+/// broken and `new_byte` is written unconditionally even if the page currently
+/// holds `orig_byte` (e.g. parent mid-single-step).
 fn patch_user_code_byte_for_pid(
     target_pid: ProcessId,
     user_va: u64,
     new_byte: u8,
     expected_existing_byte: Option<u8>,
+    force_cow_restore: bool,
 ) -> Result<(u8, u64), SyscallError> {
     #[cfg(target_os = "none")]
     {
@@ -1054,6 +1305,7 @@ fn patch_user_code_byte_for_pid(
             user_va,
             new_byte,
             expected_existing_byte,
+            force_cow_restore,
         )
     }
     #[cfg(not(target_os = "none"))]
@@ -1061,18 +1313,31 @@ fn patch_user_code_byte_for_pid(
         let _ = target_pid;
         let alias = resolve_hosted_alias(user_va).ok_or(SyscallError::EFAULT)?;
         let cur = unsafe { core::ptr::read_volatile(alias as *const u8) };
-        if let Some(exp) = expected_existing_byte {
-            if cur != exp {
-                return Err(SyscallError::EINVAL);
-            }
-        } else {
-            if cur == INT3_OPCODE {
-                return Err(SyscallError::EBUSY);
-            }
-            let b1 = resolve_hosted_alias(user_va.saturating_add(1))
-                .map(|a| unsafe { core::ptr::read_volatile(a as *const u8) });
-            if !is_probe_opcode_safe(cur, b1) {
-                return Err(SyscallError::EINVAL);
+        if !force_cow_restore {
+            if let Some(exp) = expected_existing_byte {
+                if cur != exp {
+                    return Err(SyscallError::EINVAL);
+                }
+            } else {
+                let mut opcode_buf = [0u8; 6];
+                let mut opcode_len = 0usize;
+                for i in 0..opcode_buf.len() {
+                    let Some(a) = user_va.checked_add(i as u64).and_then(resolve_hosted_alias)
+                    else {
+                        break;
+                    };
+                    opcode_buf[opcode_len] = unsafe { core::ptr::read_volatile(a as *const u8) };
+                    opcode_len += 1;
+                }
+                if opcode_len == 0 {
+                    return Err(SyscallError::EFAULT);
+                }
+                if opcode_buf[0] == INT3_OPCODE {
+                    return Err(SyscallError::EBUSY);
+                }
+                if !is_probe_opcode_safe(&opcode_buf[..opcode_len]) {
+                    return Err(SyscallError::EINVAL);
+                }
             }
         }
         unsafe {
@@ -1082,7 +1347,7 @@ fn patch_user_code_byte_for_pid(
     }
 }
 
-/// Install and arm a real `int3` (`0xCC`) uprobe on `(target_pid, user_va)`.
+/// Install and arm a real `int3` (`0xCC`) uprobe on the address space of `target_pid` at `user_va`.
 pub fn install_int3_uprobe(
     name: &str,
     target_pid: ProcessId,
@@ -1092,14 +1357,18 @@ pub fn install_int3_uprobe(
     kind: ProbeKind,
     perf_event_id: u64,
 ) -> Result<u64, SyscallError> {
+    if kind == ProbeKind::Return {
+        return Err(SyscallError::EOPNOTSUPP);
+    }
     if user_va < 0x1000 || user_va >= 0x0000_8000_0000_0000 {
         return Err(SyscallError::EINVAL);
     }
+    let (tgid, mm_root_phys) = resolve_target_tgid_and_root(target_pid);
     let _admin = UPROBE_ADMIN_LOCK.lock();
 
     for slot in UPROBE_SLOTS.iter() {
         if slot.state.load(Ordering::Acquire) != SLOT_EMPTY
-            && slot.pid.load(Ordering::Acquire) == target_pid as u64
+            && slot.matches_as(tgid, mm_root_phys)
             && slot.user_va.load(Ordering::Acquire) == user_va
         {
             return Err(SyscallError::EBUSY);
@@ -1112,9 +1381,8 @@ pub fn install_int3_uprobe(
         .find(|s| s.state.load(Ordering::Acquire) == SLOT_EMPTY)
         .ok_or(SyscallError::ENOSPC)?;
 
-    // Patch `0xCC` via private COW (breaks shared text CoW safely before arming).
     let (orig_byte, pinned_phys) =
-        patch_user_code_byte_for_pid(target_pid, user_va, INT3_OPCODE, None)?;
+        patch_user_code_byte_for_pid(target_pid, user_va, INT3_OPCODE, None, false)?;
 
     {
         let mut nbuf = slot.name.lock();
@@ -1135,18 +1403,13 @@ pub fn install_int3_uprobe(
     {
         let _step = slot.step_lock.lock();
         slot.id.store(slot_id, Ordering::Relaxed);
-        slot.pid.store(target_pid as u64, Ordering::Relaxed);
+        slot.tgid.store(tgid, Ordering::Relaxed);
+        slot.mm_root_phys.store(mm_root_phys, Ordering::Relaxed);
         slot.user_va.store(user_va, Ordering::Relaxed);
         slot.pinned_phys.store(pinned_phys, Ordering::Relaxed);
         slot.file_offset.store(file_offset, Ordering::Relaxed);
         slot.orig_byte.store(orig_byte, Ordering::Relaxed);
-        slot.kind.store(
-            match kind {
-                ProbeKind::Entry => 0,
-                ProbeKind::Return => 1,
-            },
-            Ordering::Relaxed,
-        );
+        slot.kind.store(0, Ordering::Relaxed);
         slot.stepping_threads.store(0, Ordering::Relaxed);
         slot.in_flight.store(0, Ordering::Relaxed);
         slot.hits.store(0, Ordering::Relaxed);
@@ -1163,16 +1426,17 @@ fn disarm_uprobe_slot(
     slot: &UprobeInt3Slot,
     restore_in_target_mm: bool,
 ) -> Result<(), SyscallError> {
-    let (target_pid, user_va, orig_byte) = {
+    let (target_tgid, user_va, orig_byte) = {
         let was_irq = save_and_disable_irq();
         let res = {
             let _step = slot.step_lock.lock();
             if slot.state.load(Ordering::Acquire) != SLOT_ARMED {
                 None
             } else {
+                // Keep `SLOT_DISARMING` visible to racing `#BP` threads (P0-2).
                 slot.state.store(SLOT_DISARMING, Ordering::Release);
                 Some((
-                    slot.pid.load(Ordering::Acquire) as ProcessId,
+                    slot.tgid.load(Ordering::Acquire) as ProcessId,
                     slot.user_va.load(Ordering::Acquire),
                     slot.orig_byte.load(Ordering::Acquire),
                 ))
@@ -1185,42 +1449,30 @@ fn disarm_uprobe_slot(
         }
     };
 
-    // Wait briefly for any in-flight `#BP` dispatch to complete.
-    for _ in 0..100_000 {
-        if slot.in_flight.load(Ordering::Acquire) == 0 {
-            break;
-        }
+    // Wait for any in-flight `#BP` handlers to finish (bounded trap duration).
+    while slot.in_flight.load(Ordering::Acquire) != 0 {
         core::hint::spin_loop();
+        crate::scheduler_hook::cond_resched();
     }
 
     // Restore original user byte safely under `Process -> MmState -> AS_PT_LOCK`
     // (no-op if the process already exited or unmapped the page).
     if restore_in_target_mm {
-        let _ = patch_user_code_byte_for_pid(target_pid, user_va, orig_byte, Some(INT3_OPCODE));
+        let _ =
+            patch_user_code_byte_for_pid(target_tgid, user_va, orig_byte, Some(INT3_OPCODE), false);
     }
+    sync_all_cores_icache();
 
-    // Clear any pending single-step record pointing at this slot.
+    // P0-3: Do NOT delete active `PENDING_UPROBE_STEPS` entries here! Any live
+    // Ring-3 thread scheduled with `RFLAGS.TF = 1` must still match its entry in
+    // `#DB` to clear `TF = 0`; `handle_uprobe_singlestep` validates monotonic
+    // `slot.id == pending.slot_id` before touching the slot.
     let was_irq = save_and_disable_irq();
-    {
-        let _plock = PENDING_UPROBE_STEPS_LOCK.lock();
-        let slot_ptr = slot as *const UprobeInt3Slot as usize;
-        let base_ptr = UPROBE_SLOTS.as_ptr() as usize;
-        let idx = (slot_ptr - base_ptr) / core::mem::size_of::<UprobeInt3Slot>();
-        for ps in PENDING_UPROBE_STEPS.iter() {
-            if ps.active.load(Ordering::Acquire) && ps.slot_idx.load(Ordering::Relaxed) == idx {
-                ps.active.store(false, Ordering::Release);
-                let _ = PENDING_UPROBE_STEP_COUNT.fetch_update(
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                    |c| c.checked_sub(1),
-                );
-            }
-        }
-    }
     {
         let _step = slot.step_lock.lock();
         slot.id.store(0, Ordering::Relaxed);
-        slot.pid.store(0, Ordering::Relaxed);
+        slot.tgid.store(0, Ordering::Relaxed);
+        slot.mm_root_phys.store(0, Ordering::Relaxed);
         slot.user_va.store(0, Ordering::Relaxed);
         slot.pinned_phys.store(0, Ordering::Relaxed);
         slot.stepping_threads.store(0, Ordering::Relaxed);
@@ -1249,12 +1501,14 @@ pub fn remove_int3_uprobe(slot_id: u64) -> Result<(), SyscallError> {
     Err(SyscallError::ENOENT)
 }
 
-/// Remove and unpatch armed `int3` uprobes matching a `uprobe_events` name.
+/// Remove and unpatch tracefs-owned (`perf_event_id == 0`) `int3` uprobes by name (P1-7).
 pub fn remove_int3_uprobe_by_name(name: &str) -> Result<(), SyscallError> {
     let _admin = UPROBE_ADMIN_LOCK.lock();
     let mut removed = false;
     for slot in UPROBE_SLOTS.iter() {
-        if slot.state.load(Ordering::Acquire) != SLOT_ARMED {
+        if slot.state.load(Ordering::Acquire) != SLOT_ARMED
+            || slot.perf_event_id.load(Ordering::Acquire) != 0
+        {
             continue;
         }
         let nlen = slot.name_len.load(Ordering::Relaxed) as usize;
@@ -1286,67 +1540,104 @@ pub fn uprobe_slot_hits(slot_id: u64) -> u64 {
     0
 }
 
-/// Clean up all uprobes and pending single-step state owned by `pid` on `exit` or `execve`.
-pub fn cleanup_uprobes_for_pid(pid: ProcessId) {
-    if !has_active_int3_uprobes() {
+/// Clean up any pending single-step record owned by an exiting thread `tid`
+/// without disarming shared address-space uprobes while sibling threads live (P1-1).
+pub fn cleanup_pending_uprobe_step_for_tid(tid: ProcessId) {
+    if PENDING_UPROBE_STEP_COUNT.load(Ordering::Relaxed) == 0 {
         return;
-    }
-    let _admin = UPROBE_ADMIN_LOCK.lock();
-    for slot in UPROBE_SLOTS.iter() {
-        if slot.state.load(Ordering::Acquire) == SLOT_ARMED
-            && slot.pid.load(Ordering::Acquire) == pid as u64
-        {
-            let _ = disarm_uprobe_slot(slot, false);
-        }
     }
     let was_irq = save_and_disable_irq();
     {
         let _plock = PENDING_UPROBE_STEPS_LOCK.lock();
         for ps in PENDING_UPROBE_STEPS.iter() {
-            if ps.active.load(Ordering::Acquire) && ps.pid.load(Ordering::Relaxed) == pid as u64 {
+            if ps.active.load(Ordering::Acquire) && ps.tid.load(Ordering::Relaxed) == tid as u64 {
+                let slot_idx = ps.slot_idx.load(Ordering::Relaxed);
+                let slot_id = ps.slot_id.load(Ordering::Relaxed);
+                let user_va = ps.user_va.load(Ordering::Relaxed);
                 ps.active.store(false, Ordering::Release);
                 let _ = PENDING_UPROBE_STEP_COUNT.fetch_update(
                     Ordering::AcqRel,
                     Ordering::Acquire,
                     |c| c.checked_sub(1),
                 );
+                if let Some(slot) = UPROBE_SLOTS.get(slot_idx) {
+                    let _step = slot.step_lock.lock();
+                    if slot.id.load(Ordering::Acquire) == slot_id {
+                        let prev = slot
+                            .stepping_threads
+                            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1))
+                            .unwrap_or(0);
+                        if prev == 1 && slot.state.load(Ordering::Acquire) == SLOT_ARMED {
+                            let expected_phys = slot.pinned_phys.load(Ordering::Acquire);
+                            if let Some(alias_va) =
+                                resolve_active_user_uprobe_alias(user_va, expected_phys)
+                            {
+                                unsafe {
+                                    patch_code_byte_atomic(alias_va, INT3_OPCODE);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
     restore_irq(was_irq);
 }
 
-/// Clean up any armed uprobes for `pid` whose `user_va` falls inside `[start, end)` on `munmap`.
-pub fn cleanup_uprobes_for_range(pid: ProcessId, start: usize, end: usize) {
+/// Clean up all address-space uprobes owned by `tgid` on final-thread exit or `execve`.
+pub fn cleanup_uprobes_for_tgid(tgid: ProcessId) {
+    if !has_active_int3_uprobes() {
+        return;
+    }
+    let _admin = UPROBE_ADMIN_LOCK.lock();
+    for slot in UPROBE_SLOTS.iter() {
+        if slot.state.load(Ordering::Acquire) == SLOT_ARMED
+            && slot.tgid.load(Ordering::Acquire) == tgid as u64
+        {
+            let _ = disarm_uprobe_slot(slot, false);
+        }
+    }
+}
+
+/// Clean up any armed uprobes for `tgid` whose `user_va` falls inside `[start, end)`
+/// (used by `munmap`, `mmap(MAP_FIXED)`, and `mremap`). When `restore_orig` is
+/// `true` (`mremap`), restores `orig_byte` before pages are relocated (P1-2).
+pub fn cleanup_uprobes_for_range(tgid: ProcessId, start: usize, end: usize, restore_orig: bool) {
     if !has_active_int3_uprobes() || end <= start {
         return;
     }
     let _admin = UPROBE_ADMIN_LOCK.lock();
     for slot in UPROBE_SLOTS.iter() {
         if slot.state.load(Ordering::Acquire) == SLOT_ARMED
-            && slot.pid.load(Ordering::Acquire) == pid as u64
+            && slot.tgid.load(Ordering::Acquire) == tgid as u64
         {
             let va = slot.user_va.load(Ordering::Acquire) as usize;
             if va >= start && va < end {
-                let _ = disarm_uprobe_slot(slot, false);
+                let _ = disarm_uprobe_slot(slot, restore_orig);
             }
         }
     }
 }
 
-/// Strip any inherited `0xCC` uprobe bytes from a newly forked `child_pid` via COW
-/// so forked children never encounter orphaned `int3` traps belonging to `parent_pid`.
-pub fn cleanup_uprobes_on_fork_child(parent_pid: ProcessId, child_pid: ProcessId) {
+/// Unconditionally break CoW and restore `orig_byte` in `child_pid` for every
+/// uprobe armed on `parent_tgid` so forked children NEVER share a uprobe-patched
+/// physical frame or encounter orphaned `int3` traps (P0-5).
+pub fn cleanup_uprobes_on_fork_child(
+    parent_tgid: ProcessId,
+    child_pid: ProcessId,
+) -> Result<(), SyscallError> {
     if !has_active_int3_uprobes() {
-        return;
+        return Ok(());
     }
     let mut patches: [(u64, u8); MAX_INT3_UPROBES] = [(0, 0); MAX_INT3_UPROBES];
     let mut count = 0usize;
     {
         let _admin = UPROBE_ADMIN_LOCK.lock();
         for slot in UPROBE_SLOTS.iter() {
-            if slot.state.load(Ordering::Acquire) == SLOT_ARMED
-                && slot.pid.load(Ordering::Acquire) == parent_pid as u64
+            let st = slot.state.load(Ordering::Acquire);
+            if (st == SLOT_ARMED || st == SLOT_DISARMING)
+                && slot.tgid.load(Ordering::Acquire) == parent_tgid as u64
                 && count < patches.len()
             {
                 patches[count] = (
@@ -1358,18 +1649,26 @@ pub fn cleanup_uprobes_on_fork_child(parent_pid: ProcessId, child_pid: ProcessId
         }
     }
     for &(va, orig_byte) in &patches[..count] {
-        let _ = patch_user_code_byte_for_pid(child_pid, va, orig_byte, Some(INT3_OPCODE));
+        // Force private CoW split + `orig_byte` write in child even if parent
+        // currently holds `orig_byte` mid-single-step (P0-5).
+        match patch_user_code_byte_for_pid(child_pid, va, orig_byte, None, true) {
+            Ok(_) => {}
+            Err(SyscallError::EFAULT) => {
+                // Page was not present/mapped in child; safe to skip.
+            }
+            Err(e) => return Err(e),
+        }
     }
+    Ok(())
 }
 
 /// Handle a Ring-3 `#BP` (`int3`) exception for an armed uprobe.
 ///
 /// Called from `arch::interrupts::breakpoint_handler` BEFORE ptrace/SIGTRAP
-/// with `IF=0`. Rewinds `RIP` to `probe_addr`, runs `dispatch_uprobe` + attached
-/// eBPF programs, restores `orig_byte` via lock-free CR3 translation, and arms `TF=1`.
+/// with `IF=0`. Matches any thread in the probed address space (`tgid` / `cr3`).
 #[inline(never)]
 pub fn handle_uprobe_breakpoint(
-    pid: u64,
+    tid: u64,
     rip_after_int3: u64,
     regs: &ProbePtRegs,
     rflags: &mut u64,
@@ -1378,10 +1677,19 @@ pub fn handle_uprobe_breakpoint(
         return None;
     }
     let probe_addr = rip_after_int3.wrapping_sub(1);
+    let cpu = cpu_local::try_current_cpu_id_gs_fast()
+        .unwrap_or_else(cpu_local::current_cpu_id)
+        .min(MAX_PROBE_CPUS - 1);
+    let (meta_tid, tgid, cgroup_id, comm) = try_current_task_trace_meta(cpu);
+    let eff_tid = if meta_tid != 0 { meta_tid } else { tid };
+    let eff_tgid = if tgid != 0 { tgid } else { tid };
+    let cr3_phys = active_cr3_phys();
+
     let mut matched_idx = None;
     for (idx, slot) in UPROBE_SLOTS.iter().enumerate() {
-        if slot.state.load(Ordering::Acquire) == SLOT_ARMED
-            && slot.pid.load(Ordering::Acquire) == pid
+        let st = slot.state.load(Ordering::Acquire);
+        if (st == SLOT_ARMED || st == SLOT_DISARMING)
+            && slot.matches_as(eff_tgid, cr3_phys)
             && slot.user_va.load(Ordering::Acquire) == probe_addr
         {
             matched_idx = Some(idx);
@@ -1393,10 +1701,17 @@ pub fn handle_uprobe_breakpoint(
 
     let (slot_id, perf_event_id, file_offset, kind_raw) = {
         let _step = slot.step_lock.lock();
-        if slot.state.load(Ordering::Acquire) != SLOT_ARMED
-            || slot.pid.load(Ordering::Acquire) != pid
+        if !slot.matches_as(eff_tgid, cr3_phys)
             || slot.user_va.load(Ordering::Acquire) != probe_addr
         {
+            return None;
+        }
+        let st = slot.state.load(Ordering::Acquire);
+        if st == SLOT_DISARMING {
+            // P0-2: Uprobe disarming race — `orig_byte` is restored; rewind RIP cleanly.
+            return Some(probe_addr);
+        }
+        if st != SLOT_ARMED {
             return None;
         }
         let expected_phys = slot.pinned_phys.load(Ordering::Acquire);
@@ -1421,9 +1736,6 @@ pub fn handle_uprobe_breakpoint(
         )
     };
 
-    let cpu = cpu_local::try_current_cpu_id_gs_fast()
-        .unwrap_or_else(cpu_local::current_cpu_id)
-        .min(MAX_PROBE_CPUS - 1);
     let mut path_copy = [0u8; 128];
     let mut path_len = 0usize;
     if let Some(pbuf) = slot.binary_path.try_lock() {
@@ -1437,7 +1749,7 @@ pub fn handle_uprobe_breakpoint(
         ProbeKind::Return
     };
     if !path_str.is_empty() {
-        let _ = trace::probes::dispatch_uprobe(path_str, file_offset, kind, pid, probe_addr);
+        let _ = trace::probes::dispatch_uprobe(path_str, file_offset, kind, eff_tid, probe_addr);
     }
     let mut fixed_regs = *regs;
     fixed_regs.rip = probe_addr;
@@ -1446,15 +1758,15 @@ pub fn handle_uprobe_breakpoint(
         slot_id,
         perf_event_id,
         probe_addr,
-        pid,
+        eff_tid,
+        eff_tgid,
+        cgroup_id,
+        comm,
         cpu as u32,
         &fixed_regs,
     );
 
-    let _ = slot
-        .in_flight
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1));
-
+    // Record `PendingUprobeStep` BEFORE releasing `in_flight` (P0-3).
     let saved_tf = (*rflags & RFLAGS_TF) != 0;
     let recorded = {
         let _plock = PENDING_UPROBE_STEPS_LOCK.lock();
@@ -1462,10 +1774,14 @@ pub fn handle_uprobe_breakpoint(
             .iter()
             .find(|p| !p.active.load(Ordering::Acquire))
         {
-            ps.pid.store(pid, Ordering::Relaxed);
+            // lint-fetch-add: allow (monotonic u64 LIFO sequence)
+            let seq = PENDING_UPROBE_STEP_SEQ.fetch_add(1, Ordering::Relaxed);
+            ps.tid.store(eff_tid, Ordering::Relaxed);
             ps.slot_idx.store(slot_idx, Ordering::Relaxed);
+            ps.slot_id.store(slot_id, Ordering::Relaxed);
             ps.user_va.store(probe_addr, Ordering::Relaxed);
             ps.saved_tf.store(saved_tf, Ordering::Relaxed);
+            ps.seq.store(seq, Ordering::Relaxed);
             ps.active.store(true, Ordering::Release);
             // lint-fetch-add: allow (bounded by MAX_PENDING_UPROBE_STEPS = 64)
             PENDING_UPROBE_STEP_COUNT.fetch_add(1, Ordering::AcqRel);
@@ -1478,47 +1794,8 @@ pub fn handle_uprobe_breakpoint(
     if recorded {
         *rflags |= RFLAGS_TF;
     } else {
-        // Table saturated: leave `orig_byte` in place and release stepper ref.
-        let _step = slot.step_lock.lock();
-        let _ = slot
-            .stepping_threads
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1));
-    }
-    Some(probe_addr)
-}
-
-/// Complete a Ring-3 uprobe single-step `#DB` trap for `pid`.
-#[inline(never)]
-pub fn handle_uprobe_singlestep(pid: u64, rflags: &mut u64) -> UprobeStepOutcome {
-    if PENDING_UPROBE_STEP_COUNT.load(Ordering::Relaxed) == 0 {
-        return UprobeStepOutcome::NotHandled;
-    }
-    let found = {
-        let _plock = PENDING_UPROBE_STEPS_LOCK.lock();
-        let mut res = None;
-        for ps in PENDING_UPROBE_STEPS.iter() {
-            if ps.active.load(Ordering::Acquire) && ps.pid.load(Ordering::Relaxed) == pid {
-                let slot_idx = ps.slot_idx.load(Ordering::Relaxed);
-                let user_va = ps.user_va.load(Ordering::Relaxed);
-                let saved_tf = ps.saved_tf.load(Ordering::Relaxed);
-                ps.active.store(false, Ordering::Release);
-                let _ = PENDING_UPROBE_STEP_COUNT.fetch_update(
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                    |c| c.checked_sub(1),
-                );
-                res = Some((slot_idx, user_va, saved_tf));
-                break;
-            }
-        }
-        res
-    };
-
-    let Some((slot_idx, user_va, saved_tf)) = found else {
-        return UprobeStepOutcome::NotHandled;
-    };
-
-    if let Some(slot) = UPROBE_SLOTS.get(slot_idx) {
+        // P2-2: Table saturated — release stepper ref and re-arm `0xCC` on `1 -> 0`
+        // so the uprobe is never silently permanently disarmed.
         let _step = slot.step_lock.lock();
         let prev = slot
             .stepping_threads
@@ -1526,9 +1803,75 @@ pub fn handle_uprobe_singlestep(pid: u64, rflags: &mut u64) -> UprobeStepOutcome
             .unwrap_or(0);
         if prev == 1 && slot.state.load(Ordering::Acquire) == SLOT_ARMED {
             let expected_phys = slot.pinned_phys.load(Ordering::Acquire);
-            if let Some(alias_va) = resolve_active_user_uprobe_alias(user_va, expected_phys) {
+            if let Some(alias_va) = resolve_active_user_uprobe_alias(probe_addr, expected_phys) {
                 unsafe {
                     patch_code_byte_atomic(alias_va, INT3_OPCODE);
+                }
+            }
+        }
+    }
+
+    let _ = slot
+        .in_flight
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1));
+
+    Some(probe_addr)
+}
+
+/// Complete a Ring-3 uprobe single-step `#DB` trap for `tid` (LIFO matching).
+#[inline(never)]
+pub fn handle_uprobe_singlestep(tid: u64, rflags: &mut u64) -> UprobeStepOutcome {
+    if PENDING_UPROBE_STEP_COUNT.load(Ordering::Relaxed) == 0 {
+        return UprobeStepOutcome::NotHandled;
+    }
+    let found = {
+        let _plock = PENDING_UPROBE_STEPS_LOCK.lock();
+        // Match the most recently pushed pending step for `tid` (LIFO order for
+        // nested signal-handler uprobes, P2-2).
+        let mut best_idx: Option<usize> = None;
+        let mut best_seq = 0u64;
+        for (i, ps) in PENDING_UPROBE_STEPS.iter().enumerate() {
+            if ps.active.load(Ordering::Acquire) && ps.tid.load(Ordering::Relaxed) == tid {
+                let seq = ps.seq.load(Ordering::Relaxed);
+                if best_idx.is_none() || seq >= best_seq {
+                    best_idx = Some(i);
+                    best_seq = seq;
+                }
+            }
+        }
+        best_idx.map(|i| {
+            let ps = &PENDING_UPROBE_STEPS[i];
+            let slot_idx = ps.slot_idx.load(Ordering::Relaxed);
+            let slot_id = ps.slot_id.load(Ordering::Relaxed);
+            let user_va = ps.user_va.load(Ordering::Relaxed);
+            let saved_tf = ps.saved_tf.load(Ordering::Relaxed);
+            ps.active.store(false, Ordering::Release);
+            let _ =
+                PENDING_UPROBE_STEP_COUNT
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1));
+            (slot_idx, slot_id, user_va, saved_tf)
+        })
+    };
+
+    let Some((slot_idx, slot_id, user_va, saved_tf)) = found else {
+        return UprobeStepOutcome::NotHandled;
+    };
+
+    if let Some(slot) = UPROBE_SLOTS.get(slot_idx) {
+        let _step = slot.step_lock.lock();
+        // P0-3: Validate monotonic `slot_id` before modifying `stepping_threads`
+        // so slot reuse can never corrupt a newly installed uprobe.
+        if slot.id.load(Ordering::Acquire) == slot_id {
+            let prev = slot
+                .stepping_threads
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1))
+                .unwrap_or(0);
+            if prev == 1 && slot.state.load(Ordering::Acquire) == SLOT_ARMED {
+                let expected_phys = slot.pinned_phys.load(Ordering::Acquire);
+                if let Some(alias_va) = resolve_active_user_uprobe_alias(user_va, expected_phys) {
+                    unsafe {
+                        patch_code_byte_atomic(alias_va, INT3_OPCODE);
+                    }
                 }
             }
         }
@@ -1551,27 +1894,51 @@ mod tests {
     fn kprobe_and_uprobe_int3_patch_singlestep_restore_and_cleanup() {
         let _test_guard = HOSTED_PROBE_TEST_LOCK.lock();
         // Test-only simulated executable text buffer.
-        let mut code_buf = [0x90u8; 32]; // NOP sled
+        let mut code_buf = [0x90u8; 40]; // NOP sled
         code_buf[4] = 0x55; // push rbp
-        code_buf[8] = 0x48; // REX.W prefix
+        code_buf[8] = 0x48; // REX.W + mov
+        code_buf[9] = 0x89;
         code_buf[12] = 0xCF; // iret (must be rejected)
         code_buf[16] = 0x0F;
         code_buf[17] = 0x05; // syscall (must be rejected)
+        code_buf[20] = 0x48;
+        code_buf[21] = 0xCF; // iretq (REX.W + CF — must be rejected, P0-4)
+        code_buf[24] = 0x48;
+        code_buf[25] = 0x0F;
+        code_buf[26] = 0x07; // sysretq (REX.W + 0F 07 — must be rejected, P0-4)
+        code_buf[39] = 0x0F; // truncated 0x0F at end of buffer — must fail closed (P0-4)
         let base = code_buf.as_mut_ptr() as usize as u64;
         *HOSTED_TEXT_RANGE.lock() = Some((base, code_buf.len()));
 
-        // 1. Disallowed opcodes rejected.
+        // 1. Disallowed opcodes & prefix encodings rejected fail-closed.
         assert_eq!(
-            install_int3_kprobe("bad_iret", "bad", base + 12, ProbeKind::Entry, 0).err(),
+            install_int3_kprobe("bad_iret", "bad", 0, base + 12, ProbeKind::Entry, 0).err(),
             Some(SyscallError::EINVAL)
         );
         assert_eq!(
-            install_int3_kprobe("bad_sc", "bad", base + 16, ProbeKind::Entry, 0).err(),
+            install_int3_kprobe("bad_sc", "bad", 0, base + 16, ProbeKind::Entry, 0).err(),
             Some(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            install_int3_kprobe("bad_iretq", "bad", 0, base + 20, ProbeKind::Entry, 0).err(),
+            Some(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            install_int3_kprobe("bad_sysretq", "bad", 0, base + 24, ProbeKind::Entry, 0).err(),
+            Some(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            install_int3_kprobe("bad_trunc", "bad", 0, base + 39, ProbeKind::Entry, 0).err(),
+            Some(SyscallError::EINVAL)
+        );
+        // Return probes fail closed with EOPNOTSUPP (P1-4).
+        assert_eq!(
+            install_int3_kprobe("ret_kp", "kp_sym", 0, base + 4, ProbeKind::Return, 0).err(),
+            Some(SyscallError::EOPNOTSUPP)
         );
 
         // 2. Install kprobe at base + 4 (`0x55`) -> byte patched to `0xCC`.
-        let kp_id = install_int3_kprobe("kp_test", "kp_sym", base + 4, ProbeKind::Entry, 0)
+        let kp_id = install_int3_kprobe("kp_test", "kp_sym", 0, base + 4, ProbeKind::Entry, 0)
             .expect("install kprobe");
         assert_eq!(
             unsafe { core::ptr::read_volatile((base + 4) as *const u8) },
@@ -1579,7 +1946,7 @@ mod tests {
         );
         // Duplicate probe on same address rejected with EBUSY.
         assert_eq!(
-            install_int3_kprobe("kp_dup", "kp_sym", base + 4, ProbeKind::Entry, 0).err(),
+            install_int3_kprobe("kp_dup", "kp_sym", 0, base + 4, ProbeKind::Entry, 0).err(),
             Some(SyscallError::EBUSY)
         );
 
@@ -1618,7 +1985,7 @@ mod tests {
             0x55
         );
 
-        // 6. Install uprobe at base + 8 (`0x48`) for PID 4242 -> patches `0xCC`.
+        // 6. Install uprobe at base + 8 (`0x48 0x89`) for TGID 4242 -> patches `0xCC`.
         let up_id = install_int3_uprobe(
             "up_test",
             4242,
@@ -1634,14 +2001,14 @@ mod tests {
             INT3_OPCODE
         );
 
-        // Wrong PID ignores uprobe `#BP`.
+        // Wrong TGID ignores uprobe `#BP`.
         let mut urflags = RFLAGS_IF | 0x2;
         assert_eq!(
             handle_uprobe_breakpoint(9999, base + 9, &regs, &mut urflags),
             None
         );
 
-        // Matching PID hits uprobe `#BP`: rewinds RIP, restores `0x48`, sets TF=1 (keeps IF=1).
+        // Matching TGID hits uprobe `#BP`: rewinds RIP, restores `0x48`, sets TF=1 (keeps IF=1).
         assert_eq!(
             handle_uprobe_breakpoint(4242, base + 9, &regs, &mut urflags),
             Some(base + 8)
@@ -1654,19 +2021,14 @@ mod tests {
         assert_ne!(urflags & RFLAGS_IF, 0);
         assert_eq!(uprobe_slot_hits(up_id), 1);
 
-        // `#DB` restores `0xCC` and clears TF (consumed, not forwarded to ptrace).
+        // Disarming while thread 4242 still has TF=1 armed must NOT leave thread stuck
+        // in an infinite `#DB` storm (P0-3): `#DB` still clears TF=0 cleanly without re-patching `0xCC`.
+        remove_int3_uprobe(up_id).expect("remove uprobe mid-step");
         assert_eq!(
             handle_uprobe_singlestep(4242, &mut urflags),
             UprobeStepOutcome::Handled
         );
-        assert_eq!(
-            unsafe { core::ptr::read_volatile((base + 8) as *const u8) },
-            INT3_OPCODE
-        );
         assert_eq!(urflags & RFLAGS_TF, 0);
-
-        // Unregister uprobe restores `0x48`.
-        remove_int3_uprobe(up_id).expect("remove uprobe");
         assert_eq!(
             unsafe { core::ptr::read_volatile((base + 8) as *const u8) },
             0x48
@@ -1674,6 +2036,7 @@ mod tests {
 
         // 7. Per-CPU eBPF recursion guard blocks nested entry on the same CPU.
         let g1 = enter_bpf_prog_guard(0).expect("first guard");
+        assert!(!g1.scratch_ptr().is_null());
         assert!(enter_bpf_prog_guard(0).is_none());
         drop(g1);
         assert!(enter_bpf_prog_guard(0).is_some());

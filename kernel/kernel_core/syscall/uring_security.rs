@@ -4180,7 +4180,7 @@ impl PerfRingBacking {
     }
 }
 
-const MAX_ACTIVE_PERF_SAMPLERS: usize = 16;
+const MAX_ACTIVE_PERF_SAMPLERS: usize = 64;
 static ACTIVE_PERF_SAMPLERS_COUNT: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 /// Strong sampler slots managed strictly from process context under masked local IRQs.
@@ -4201,9 +4201,9 @@ fn perf_without_irqs<R>(f: impl FnOnce() -> R) -> R {
     }
 }
 
-fn register_active_perf_sampler(state: &Arc<PerfEventState>) {
+fn register_active_perf_sampler(state: &Arc<PerfEventState>) -> Result<(), SyscallError> {
     if state.registered.swap(true, Ordering::AcqRel) {
-        return;
+        return Ok(());
     }
     let cloned = Arc::clone(state);
     let inserted = perf_without_irqs(|| {
@@ -4223,7 +4223,9 @@ fn register_active_perf_sampler(state: &Arc<PerfEventState>) {
     });
     if !inserted {
         state.registered.store(false, Ordering::Release);
+        return Err(SyscallError::ENOSPC);
     }
+    Ok(())
 }
 
 fn unregister_active_perf_sampler(id: u64) {
@@ -4294,13 +4296,17 @@ pub fn perf_on_timer_tick_sample(timestamp_ns: u64, pid: u64, rip: u64, cpu: u32
         let mut emit_sample = true;
         if let Some(bpf_guard) = st.attached_bpf.try_lock() {
             if let Some(ref prog) = *bpf_guard {
+                let (tid, tgid, cgroup_id, comm) =
+                    crate::probes::try_current_task_trace_meta(cpu as usize);
+                let eff_tid = if tid != 0 { tid } else { pid };
+                let eff_tgid = if tgid != 0 { tgid } else { pid };
                 let mut ctx = [0u8; crate::ebpf::BPF_STATIC_CTX_SIZE];
-                ctx[0..8].copy_from_slice(&pid.to_ne_bytes());
+                ctx[0..8].copy_from_slice(&eff_tid.to_ne_bytes());
                 ctx[8..16].copy_from_slice(&rip.to_ne_bytes());
                 ctx[16..24].copy_from_slice(&period.to_ne_bytes());
                 ctx[24..32].copy_from_slice(&u64::from(cpu).to_ne_bytes());
                 ctx[32..40].copy_from_slice(&timestamp_ns.to_ne_bytes());
-                if prog.execute_trace_ctx(&ctx, cpu, pid, 0, [0u8; 16]) == 0 {
+                if prog.execute_trace_ctx(&ctx, cpu, eff_tid, eff_tgid, cgroup_id, comm) == 0 {
                     emit_sample = false;
                 }
             }
@@ -4354,13 +4360,17 @@ pub fn perf_on_pmu_overflow_sample(timestamp_ns: u64, pid: u64, rip: u64, cpu: u
         let mut emit_sample = true;
         if let Some(bpf_guard) = st.attached_bpf.try_lock() {
             if let Some(ref prog) = *bpf_guard {
+                let (tid, tgid, cgroup_id, comm) =
+                    crate::probes::try_current_task_trace_meta(cpu as usize);
+                let eff_tid = if tid != 0 { tid } else { pid };
+                let eff_tgid = if tgid != 0 { tgid } else { pid };
                 let mut ctx = [0u8; crate::ebpf::BPF_STATIC_CTX_SIZE];
-                ctx[0..8].copy_from_slice(&pid.to_ne_bytes());
+                ctx[0..8].copy_from_slice(&eff_tid.to_ne_bytes());
                 ctx[8..16].copy_from_slice(&rip.to_ne_bytes());
                 ctx[16..24].copy_from_slice(&period.to_ne_bytes());
                 ctx[24..32].copy_from_slice(&u64::from(cpu).to_ne_bytes());
                 ctx[32..40].copy_from_slice(&timestamp_ns.to_ne_bytes());
-                if prog.execute_trace_ctx(&ctx, cpu, pid, 0, [0u8; 16]) == 0 {
+                if prog.execute_trace_ctx(&ctx, cpu, eff_tid, eff_tgid, cgroup_id, comm) == 0 {
                     emit_sample = false;
                 }
             }
@@ -4415,12 +4425,16 @@ fn perf_on_tracepoint_hit(trace_id: u32, timestamp_ns: u64, cpu: u32) {
         let mut emit_sample = true;
         if let Some(bpf_guard) = st.attached_bpf.try_lock() {
             if let Some(ref prog) = *bpf_guard {
+                let (tid, tgid, cgroup_id, comm) =
+                    crate::probes::try_current_task_trace_meta(cpu as usize);
+                let eff_tid = if tid != 0 { tid } else { pid };
+                let eff_tgid = if tgid != 0 { tgid } else { pid };
                 let mut ctx = [0u8; crate::ebpf::BPF_STATIC_CTX_SIZE];
-                ctx[0..8].copy_from_slice(&pid.to_ne_bytes());
+                ctx[0..8].copy_from_slice(&eff_tid.to_ne_bytes());
                 ctx[8..16].copy_from_slice(&u64::from(trace_id).to_ne_bytes());
                 ctx[16..24].copy_from_slice(&timestamp_ns.to_ne_bytes());
                 ctx[24..32].copy_from_slice(&u64::from(cpu).to_ne_bytes());
-                if prog.execute_trace_ctx(&ctx, cpu, pid, 0, [0u8; 16]) == 0 {
+                if prog.execute_trace_ctx(&ctx, cpu, eff_tid, eff_tgid, cgroup_id, comm) == 0 {
                     emit_sample = false;
                 }
             }
@@ -4452,7 +4466,10 @@ pub(crate) fn dispatch_probe_bpf_and_perf(
     slot_id: u64,
     perf_event_id: u64,
     addr: u64,
-    pid: u64,
+    tid: u64,
+    tgid: u64,
+    cgroup_id: u64,
+    comm: [u8; 16],
     cpu: u32,
     regs: &crate::probes::ProbePtRegs,
 ) {
@@ -4483,7 +4500,7 @@ pub(crate) fn dispatch_probe_bpf_and_perf(
             continue;
         }
         if let Some(tpid) = st.target_pid {
-            if tpid as u64 != pid {
+            if tpid as u64 != tid && tpid as u64 != tgid {
                 continue;
             }
         }
@@ -4495,7 +4512,7 @@ pub(crate) fn dispatch_probe_bpf_and_perf(
         let mut emit_sample = true;
         if let Some(bpf_guard) = st.attached_bpf.try_lock() {
             if let Some(ref prog) = *bpf_guard {
-                if prog.execute_trace_ctx(&bpf_ctx, cpu, pid, 0, [0u8; 16]) == 0 {
+                if prog.execute_trace_ctx(&bpf_ctx, cpu, tid, tgid, cgroup_id, comm) == 0 {
                     emit_sample = false;
                 }
             }
@@ -4507,8 +4524,8 @@ pub(crate) fn dispatch_probe_bpf_and_perf(
                     st.sample_type,
                     st.id,
                     addr,
-                    pid as u32,
-                    pid as u32,
+                    tgid as u32,
+                    tid as u32,
                     timestamp_ns,
                     cpu,
                     period,
@@ -4579,6 +4596,13 @@ impl Drop for PerfEventFdOwner {
                     let _ = crate::probes::remove_int3_uprobe(probe_slot);
                 }
                 _ => {}
+            }
+        }
+        if self.state.ev_type == PERF_TYPE_TRACEPOINT {
+            if let Ok(tp_id) = u32::try_from(self.state.config) {
+                if let Some(tp) = trace::lookup_tracepoint(trace::TraceId::new(tp_id)) {
+                    tp.release_perf_subscriber();
+                }
             }
         }
     }
@@ -4922,7 +4946,7 @@ pub(super) fn init_perf_event_mmap_backing(
     if backing.data_pages != data_pages {
         return Err(SyscallError::EINVAL);
     }
-    register_active_perf_sampler(state);
+    register_active_perf_sampler(state)?;
     if state.ev_type == PERF_TYPE_HARDWARE {
         let period = state.sample_period.load(Ordering::Acquire);
         if period > 0
@@ -5271,9 +5295,11 @@ pub(super) fn sys_perf_event_open(
         None
     };
 
-    // Read optional `config1` (offset 56..64) and `config2` (offset 64..72) for
-    // dynamic kprobe/uprobe PMUs (`kprobe_func`/`uprobe_path` + `probe_offset`/`kprobe_addr`).
-    let config1 = if attr_size == 0 || attr_size >= 64 {
+    // Read optional `config1` (offset 56..64) and `config2` (offset 64..72) ONLY
+    // for dynamic kprobe/uprobe PMUs so legacy 48-byte `perf_event_attr` buffers
+    // for hardware/software/tracepoint events never fault (P2-3).
+    let is_probe_pmu = matches!(ev_type, PERF_TYPE_KPROBE | PERF_TYPE_UPROBE);
+    let config1 = if is_probe_pmu && (attr_size == 0 || attr_size >= 64) {
         let mut raw = [0u8; 8];
         let p = (attr_ptr as usize)
             .checked_add(56)
@@ -5283,7 +5309,7 @@ pub(super) fn sys_perf_event_open(
     } else {
         0
     };
-    let config2 = if attr_size >= 72 {
+    let config2 = if is_probe_pmu && attr_size >= 72 {
         let mut raw = [0u8; 8];
         let p = (attr_ptr as usize)
             .checked_add(64)
@@ -5302,8 +5328,12 @@ pub(super) fn sys_perf_event_open(
         None
     };
 
-    let mut kprobe_install_spec: Option<(alloc::string::String, u64, trace::probes::ProbeKind)> =
-        None;
+    let mut kprobe_install_spec: Option<(
+        alloc::string::String,
+        u64,
+        u64,
+        trace::probes::ProbeKind,
+    )> = None;
     let mut uprobe_install_spec: Option<(
         ProcessId,
         u64,
@@ -5311,6 +5341,7 @@ pub(super) fn sys_perf_event_open(
         u64,
         trace::probes::ProbeKind,
     )> = None;
+    let mut tp_ref: Option<&'static trace::Tracepoint> = None;
 
     match ev_type {
         PERF_TYPE_HARDWARE => {
@@ -5350,34 +5381,32 @@ pub(super) fn sys_perf_event_open(
         }
         PERF_TYPE_TRACEPOINT => {
             let tp_id = u32::try_from(config).map_err(|_| SyscallError::ENOENT)?;
-            if trace::lookup_tracepoint(trace::TraceId::new(tp_id)).is_none() {
-                return Err(SyscallError::ENOENT);
-            }
+            let tp =
+                trace::lookup_tracepoint(trace::TraceId::new(tp_id)).ok_or(SyscallError::ENOENT)?;
+            tp_ref = Some(tp);
         }
         PERF_TYPE_KPROBE => {
-            let kind = if (config & 1) != 0 {
-                trace::probes::ProbeKind::Return
-            } else {
-                trace::probes::ProbeKind::Entry
-            };
-            let (sym_name, addr) = if config1 != 0 {
+            // Return probes require a return trampoline; fail closed (P1-4).
+            if (config & 1) != 0 {
+                return Err(SyscallError::EOPNOTSUPP);
+            }
+            let (sym_name, sym_off, addr) = if config1 != 0 {
                 let sym = copy_perf_user_str(config1 as *const u8, 64)?;
                 let resolved = trace::probes::resolve_kprobe_target_addr(&sym, config2)
                     .ok_or(SyscallError::ENOENT)?;
-                (sym, resolved)
+                (sym, config2, resolved)
             } else if config2 != 0 {
-                (alloc::string::String::new(), config2)
+                (alloc::string::String::new(), 0, config2)
             } else {
                 return Err(SyscallError::EINVAL);
             };
-            kprobe_install_spec = Some((sym_name, addr, kind));
+            kprobe_install_spec = Some((sym_name, sym_off, addr, trace::probes::ProbeKind::Entry));
         }
         PERF_TYPE_UPROBE => {
-            let kind = if (config & 1) != 0 {
-                trace::probes::ProbeKind::Return
-            } else {
-                trace::probes::ProbeKind::Entry
-            };
+            // Return probes require a return trampoline; fail closed (P1-4).
+            if (config & 1) != 0 {
+                return Err(SyscallError::EOPNOTSUPP);
+            }
             let tpid = target_pid.ok_or(SyscallError::EINVAL)?;
             let path = if config1 != 0 {
                 copy_perf_user_str(config1 as *const u8, 128)?
@@ -5385,14 +5414,20 @@ pub(super) fn sys_perf_event_open(
                 alloc::string::String::new()
             };
             let user_va = if !path.is_empty() {
-                crate::syscall::ptrace::resolve_uprobe_user_va_for_pid(tpid, config2)
+                crate::syscall::ptrace::resolve_uprobe_user_va_for_pid(tpid, &path, config2)
                     .ok_or(SyscallError::ENOENT)?
             } else if config2 >= 0x1000 && config2 < 0x0000_8000_0000_0000 {
                 config2
             } else {
                 return Err(SyscallError::EINVAL);
             };
-            uprobe_install_spec = Some((tpid, user_va, path, config2, kind));
+            uprobe_install_spec = Some((
+                tpid,
+                user_va,
+                path,
+                config2,
+                trace::probes::ProbeKind::Entry,
+            ));
         }
         _ => return Err(SyscallError::ENOENT),
     }
@@ -5444,8 +5479,8 @@ pub(super) fn sys_perf_event_open(
     };
 
     let event_id = next_security_obj_id()?;
-    let armed_probe_slot_id = if let Some((ref sym, addr, kind)) = kprobe_install_spec {
-        crate::probes::install_int3_kprobe("perf_kprobe", sym, addr, kind, event_id)?
+    let armed_probe_slot_id = if let Some((ref sym, sym_off, addr, kind)) = kprobe_install_spec {
+        crate::probes::install_int3_kprobe("perf_kprobe", sym, sym_off, addr, kind, event_id)?
     } else if let Some((tpid, user_va, ref path, file_off, kind)) = uprobe_install_spec {
         crate::probes::install_int3_uprobe(
             "perf_uprobe",
@@ -5458,6 +5493,24 @@ pub(super) fn sys_perf_event_open(
         )?
     } else {
         0
+    };
+    if let Some(tp) = tp_ref {
+        if !tp.acquire_perf_subscriber() {
+            return Err(SyscallError::EOVERFLOW);
+        }
+    }
+
+    let rollback_open = |slot_id: u64| {
+        if slot_id != 0 {
+            if ev_type == PERF_TYPE_KPROBE {
+                let _ = crate::probes::remove_int3_kprobe(slot_id);
+            } else if ev_type == PERF_TYPE_UPROBE {
+                let _ = crate::probes::remove_int3_uprobe(slot_id);
+            }
+        }
+        if let Some(tp) = tp_ref {
+            tp.release_perf_subscriber();
+        }
     };
 
     let state = match Arc::try_new(PerfEventState {
@@ -5492,20 +5545,21 @@ pub(super) fn sys_perf_event_open(
     }) {
         Ok(s) => s,
         Err(_) => {
-            if armed_probe_slot_id != 0 {
-                if ev_type == PERF_TYPE_KPROBE {
-                    let _ = crate::probes::remove_int3_kprobe(armed_probe_slot_id);
-                } else if ev_type == PERF_TYPE_UPROBE {
-                    let _ = crate::probes::remove_int3_uprobe(armed_probe_slot_id);
-                }
-            }
+            rollback_open(armed_probe_slot_id);
             return Err(SyscallError::ENOMEM);
         }
     };
 
     // Wrap in `PerfEventFdOwner` immediately so any subsequent error (group add,
-    // FD table install) disarms `armed_probe_slot_id` and unregisters automatically.
-    let owner = Arc::try_new(PerfEventFdOwner { state }).map_err(|_| SyscallError::ENOMEM)?;
+    // sampler registration, FD table install) disarms `armed_probe_slot_id`,
+    // releases the tracepoint subscriber, and unregisters cleanly.
+    let owner = match Arc::try_new(PerfEventFdOwner { state }) {
+        Ok(o) => o,
+        Err(_) => {
+            rollback_open(armed_probe_slot_id);
+            return Err(SyscallError::ENOMEM);
+        }
+    };
     if let Some(ref leader) = group_leader {
         leader.add_group_member(&owner.state)?;
     }
@@ -5513,7 +5567,7 @@ pub(super) fn sys_perf_event_open(
         ev_type,
         PERF_TYPE_TRACEPOINT | PERF_TYPE_KPROBE | PERF_TYPE_UPROBE
     ) {
-        register_active_perf_sampler(&owner.state);
+        register_active_perf_sampler(&owner.state)?;
     }
     install_anon_security_fd(PerfEventFile { owner }, (flags & PERF_FLAG_FD_CLOEXEC) != 0)
 }
@@ -5617,10 +5671,9 @@ pub(super) fn try_security_fd_ioctl(fd: i32, cmd: u64, arg: u64) -> Option<Sysca
                 match get_bpf_prog_state(prog_fd) {
                     Ok(prog) => {
                         let compatible = match prog.prog_type {
-                            BPF_PROG_TYPE_KPROBE => matches!(
-                                st.ev_type,
-                                PERF_TYPE_KPROBE | PERF_TYPE_UPROBE | PERF_TYPE_TRACEPOINT
-                            ),
+                            BPF_PROG_TYPE_KPROBE => {
+                                matches!(st.ev_type, PERF_TYPE_KPROBE | PERF_TYPE_UPROBE)
+                            }
                             BPF_PROG_TYPE_TRACEPOINT => st.ev_type == PERF_TYPE_TRACEPOINT,
                             BPF_PROG_TYPE_PERF_EVENT => matches!(
                                 st.ev_type,
@@ -5631,12 +5684,13 @@ pub(super) fn try_security_fd_ioctl(fd: i32, cmd: u64, arg: u64) -> Option<Sysca
                         if !compatible {
                             Err(SyscallError::EINVAL)
                         } else {
-                            let old = {
-                                let mut guard = st.attached_bpf.lock();
-                                guard.replace(prog)
-                            };
-                            drop(old);
-                            Ok(0)
+                            let mut guard = st.attached_bpf.lock();
+                            if guard.is_some() {
+                                Err(SyscallError::EEXIST)
+                            } else {
+                                *guard = Some(prog);
+                                Ok(0)
+                            }
                         }
                     }
                     Err(e) => Err(e),
@@ -6308,12 +6362,54 @@ impl BpfRingBufBacking {
         }
     }
 
-    /// One-shot `bpf_ringbuf_output(map, data, size, flags)`.
+    /// Non-blocking `try_lock`-only reserve for `#BP` / IRQ tracing eBPF (P0-1).
+    pub fn reserve_irq(&self, size: u32, flags: u64) -> Option<u64> {
+        if flags != 0 || size == 0 {
+            return None;
+        }
+        let total_len = ((BPF_RINGBUF_HDR_SZ + size as usize) + 7) & !7;
+        if total_len > self.data_size {
+            return None;
+        }
+        let mut prod = self.prod_pos.try_lock()?;
+        let cons = self.load_cons_pos();
+        let used = prod.wrapping_sub(cons);
+        if used > self.data_size as u64
+            || used.saturating_add(total_len as u64) > self.data_size as u64
+        {
+            return None;
+        }
+        let rec_pos = *prod;
+        let hdr_va = self.data_va_at(rec_pos as usize);
+        let pg_off = (((rec_pos as usize) & self.mask) + 2 * 4096) as u32;
+        unsafe {
+            core::ptr::write_unaligned((hdr_va + 4) as *mut u32, pg_off);
+            (*(hdr_va as *const AtomicU32)).store(size | BPF_RINGBUF_BUSY_BIT, Ordering::Release);
+        }
+        let new_prod = rec_pos.wrapping_add(total_len as u64);
+        *prod = new_prod;
+        self.store_prod_pos_visible(new_prod);
+        Some(rec_pos)
+    }
+
+    /// One-shot `bpf_ringbuf_output(map, data, size, flags)` (task context).
     pub fn output(&self, data: &[u8], flags: u64) -> i64 {
         if data.is_empty() || !matches!(flags, 0 | BPF_RB_NO_WAKEUP | BPF_RB_FORCE_WAKEUP) {
             return SyscallError::EINVAL as i64;
         }
         let Some(rec_pos) = self.reserve(data.len() as u32, 0) else {
+            return SyscallError::EAGAIN as i64;
+        };
+        self.commit(rec_pos, data, flags);
+        0
+    }
+
+    /// Non-blocking `try_lock`-only `bpf_ringbuf_output` for `#BP`/IRQ tracing eBPF (P0-1).
+    pub fn output_irq(&self, data: &[u8], flags: u64) -> i64 {
+        if data.is_empty() || !matches!(flags, 0 | BPF_RB_NO_WAKEUP | BPF_RB_FORCE_WAKEUP) {
+            return SyscallError::EINVAL as i64;
+        }
+        let Some(rec_pos) = self.reserve_irq(data.len() as u32, 0) else {
             return SyscallError::EAGAIN as i64;
         };
         self.commit(rec_pos, data, flags);
@@ -7082,6 +7178,53 @@ impl crate::ebpf::BpfMapRuntime for RestrictedBpfMapRuntime {
     fn ringbuf_query(&self, flags: u64) -> u64 {
         self.inner.ringbuf_query(flags)
     }
+
+    fn lookup_copy_cpu_irq(&self, key: &[u8], cpu_id: u32, out: &mut [u8]) -> bool {
+        if !self.can_read {
+            return false;
+        }
+        self.inner.lookup_copy_cpu_irq(key, cpu_id, out)
+    }
+
+    fn update_copy_cpu_irq(&self, key: &[u8], cpu_id: u32, val: &[u8], flags: u64) -> i64 {
+        if !self.can_write {
+            return SyscallError::EPERM as i64;
+        }
+        self.inner.update_copy_cpu_irq(key, cpu_id, val, flags)
+    }
+
+    fn delete_key_irq(&self, key: &[u8]) -> i64 {
+        if !self.can_write {
+            return SyscallError::EPERM as i64;
+        }
+        self.inner.delete_key_irq(key)
+    }
+
+    fn ringbuf_output_irq(&self, data: &[u8], flags: u64) -> i64 {
+        if !self.can_write {
+            return SyscallError::EPERM as i64;
+        }
+        self.inner.ringbuf_output_irq(data, flags)
+    }
+
+    fn ringbuf_reserve_irq(&self, size: u32, flags: u64) -> Option<u64> {
+        if !self.can_write {
+            return None;
+        }
+        self.inner.ringbuf_reserve_irq(size, flags)
+    }
+
+    fn ringbuf_commit_irq(&self, rec_pos: u64, data: &[u8], flags: u64) {
+        if self.can_write {
+            self.inner.ringbuf_commit_irq(rec_pos, data, flags);
+        }
+    }
+
+    fn ringbuf_discard_irq(&self, rec_pos: u64, size: u32, flags: u64) {
+        if self.can_write {
+            self.inner.ringbuf_discard_irq(rec_pos, size, flags);
+        }
+    }
 }
 
 pub struct BpfMapFile {
@@ -7498,6 +7641,126 @@ impl crate::ebpf::BpfMapRuntime for BpfMapState {
     fn ringbuf_query(&self, flags: u64) -> u64 {
         self.ringbuf.get().map_or(0, |rb| rb.query(flags))
     }
+
+    fn lookup_copy_cpu_irq(&self, key: &[u8], cpu_id: u32, out: &mut [u8]) -> bool {
+        if key.len() != self.key_size as usize
+            || out.len() != self.value_size as usize
+            || matches!(
+                self.map_type,
+                BPF_MAP_TYPE_RINGBUF | BPF_MAP_TYPE_PROG_ARRAY
+            )
+        {
+            return false;
+        }
+        if self.is_array_like() {
+            let idx = u32::from_ne_bytes([key[0], key[1], key[2], key[3]]);
+            if idx >= self.max_entries {
+                return false;
+            }
+        }
+        let Some(entries) = self.entries.try_lock() else {
+            return false;
+        };
+        if let Some(pos) = entries
+            .as_slice()
+            .iter()
+            .position(|(k, _)| k.as_slice() == key)
+        {
+            if self.is_percpu() {
+                let ncpus = self.num_cpus.max(1) as usize;
+                let cpu_idx = (cpu_id as usize) % ncpus;
+                let stride = bpf_percpu_stride(self.value_size);
+                let off = cpu_idx * stride;
+                let vsz = self.value_size as usize;
+                out.copy_from_slice(&entries.as_slice()[pos].1.as_slice()[off..off + vsz]);
+            } else {
+                out.copy_from_slice(entries.as_slice()[pos].1.as_slice());
+            }
+            true
+        } else if self.is_array_like() {
+            out.fill(0);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn update_copy_cpu_irq(&self, key: &[u8], cpu_id: u32, val: &[u8], flags: u64) -> i64 {
+        if flags > BPF_EXIST
+            || key.len() != self.key_size as usize
+            || val.len() != self.value_size as usize
+            || matches!(
+                self.map_type,
+                BPF_MAP_TYPE_RINGBUF | BPF_MAP_TYPE_PROG_ARRAY
+            )
+        {
+            return SyscallError::EINVAL as i64;
+        }
+        let Some(mut entries) = self.entries.try_lock() else {
+            return SyscallError::EAGAIN as i64;
+        };
+        if let Some((_, existing_val)) = entries
+            .as_mut_slice()
+            .iter_mut()
+            .find(|(k, _)| k.as_slice() == key)
+        {
+            if flags == BPF_NOEXIST {
+                return SyscallError::EEXIST as i64;
+            }
+            if self.is_percpu() {
+                let ncpus = self.num_cpus.max(1) as usize;
+                let cpu_idx = (cpu_id as usize) % ncpus;
+                let stride = bpf_percpu_stride(self.value_size);
+                let off = cpu_idx * stride;
+                let vsz = self.value_size as usize;
+                existing_val.as_mut_slice()[off..off + vsz].copy_from_slice(val);
+            } else {
+                existing_val.as_mut_slice().copy_from_slice(val);
+            }
+            0
+        } else if flags == BPF_EXIST {
+            SyscallError::ENOENT as i64
+        } else {
+            // Inserting a brand-new hash key would allocate via GlobalAlloc; fail
+            // safely with -EAGAIN inside `#BP`/IRQ instead of risking heap deadlock.
+            SyscallError::EAGAIN as i64
+        }
+    }
+
+    fn delete_key_irq(&self, _key: &[u8]) -> i64 {
+        // Deleting a hash entry frees `AdmittedVec` via GlobalAlloc; refuse inside `#BP`/IRQ.
+        SyscallError::EAGAIN as i64
+    }
+
+    fn ringbuf_output_irq(&self, data: &[u8], flags: u64) -> i64 {
+        if self.map_type != BPF_MAP_TYPE_RINGBUF {
+            return SyscallError::EINVAL as i64;
+        }
+        if let Some(rb) = self.ringbuf.get() {
+            rb.output_irq(data, flags)
+        } else {
+            SyscallError::EAGAIN as i64
+        }
+    }
+
+    fn ringbuf_reserve_irq(&self, size: u32, flags: u64) -> Option<u64> {
+        if self.map_type != BPF_MAP_TYPE_RINGBUF {
+            return None;
+        }
+        self.ringbuf.get()?.reserve_irq(size, flags)
+    }
+
+    fn ringbuf_commit_irq(&self, rec_pos: u64, data: &[u8], flags: u64) {
+        if let Some(rb) = self.ringbuf.get() {
+            rb.commit(rec_pos, data, flags);
+        }
+    }
+
+    fn ringbuf_discard_irq(&self, rec_pos: u64, size: u32, flags: u64) {
+        if let Some(rb) = self.ringbuf.get() {
+            rb.discard(rec_pos, size, flags);
+        }
+    }
 }
 
 impl crate::ebpf::BpfTailCallTarget for BpfProgState {
@@ -7565,23 +7828,28 @@ impl BpfProgState {
 
     /// Execute this verified/JIT'd tracing/probe eBPF program (`KPROBE`, `TRACEPOINT`,
     /// `PERF_EVENT`) with a 64-byte `pt_regs`/tracepoint context under the per-CPU
-    /// `enter_bpf_prog_guard` recursion barrier.
+    /// `enter_bpf_prog_guard` recursion barrier and zero-allocation `BpfIrqScratch`
+    /// (`try_lock`-only maps/ringbuf, no heap alloc/dealloc, no `Arc` drop in `#BP`/IRQ).
     pub fn execute_trace_ctx(
         &self,
         ctx_buf: &[u8; crate::ebpf::BPF_STATIC_CTX_SIZE],
         cpu_id: u32,
-        pid: u64,
+        tid: u64,
+        tgid: u64,
         cgroup_id: u64,
         comm: [u8; 16],
     ) -> u64 {
-        let Some(_guard) = crate::probes::enter_bpf_prog_guard(cpu_id as usize) else {
+        let Some(guard) = crate::probes::enter_bpf_prog_guard(cpu_id as usize) else {
             return 1;
         };
         let ktime = crate::time::monotonic_ns();
-        let pid_tgid = (pid << 32) | (pid & 0xffff_ffff);
-        let mut env = crate::ebpf::BpfExecEnv::new(self.bound_maps.as_slice(), ktime, pid_tgid, 0)
-            .with_context(cpu_id, cgroup_id, comm)
-            .with_tail_call_meta(self.prog_type, 0);
+        let pid_tgid = (tgid << 32) | (tid & 0xffff_ffff);
+        let mut env = unsafe {
+            crate::ebpf::BpfExecEnv::new(self.bound_maps.as_slice(), ktime, pid_tgid, 0)
+                .with_context(cpu_id, cgroup_id, comm)
+                .with_tail_call_meta(self.prog_type, 0)
+                .with_irq_scratch(guard.scratch_ptr())
+        };
         if let Some(ref jit) = self.jited_image {
             jit.execute(ctx_buf, &mut env)
         } else {
@@ -10021,6 +10289,7 @@ mod uring_wave4_tests {
         let kp_slot = crate::probes::install_int3_kprobe(
             "bpf_kp",
             "bpf_kp_sym",
+            0,
             base + 4,
             trace::probes::ProbeKind::Entry,
             kp_ev_id,
@@ -10060,7 +10329,7 @@ mod uring_wave4_tests {
         let kp_owner = PerfEventFdOwner {
             state: Arc::clone(&kp_state),
         };
-        register_active_perf_sampler(&kp_owner.state);
+        register_active_perf_sampler(&kp_owner.state).expect("register kp sampler");
 
         let mut rflags = crate::probes::RFLAGS_IF | 0x2;
         let regs = crate::probes::ProbePtRegs {
@@ -10134,7 +10403,7 @@ mod uring_wave4_tests {
         let up_owner = PerfEventFdOwner {
             state: Arc::clone(&up_state),
         };
-        register_active_perf_sampler(&up_owner.state);
+        register_active_perf_sampler(&up_owner.state).expect("register up sampler");
         let uregs = crate::probes::ProbePtRegs {
             rdi: 500,
             rsi: 55,
@@ -10197,7 +10466,7 @@ mod uring_wave4_tests {
         let tp_owner = PerfEventFdOwner {
             state: Arc::clone(&tp_state),
         };
-        register_active_perf_sampler(&tp_owner.state);
+        register_active_perf_sampler(&tp_owner.state).expect("register tp sampler");
         perf_on_tracepoint_hit(0x333, 9999, 0);
         assert_eq!(tp_state.tp_hits.load(Ordering::Acquire), 1);
         assert!(crate::ebpf::BpfMapRuntime::lookup_copy(

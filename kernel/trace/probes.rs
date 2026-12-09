@@ -93,7 +93,8 @@ struct KernelSymbolEntry {
 static KERNEL_SYMBOLS: Mutex<Vec<KernelSymbolEntry>> = Mutex::new(Vec::new());
 
 /// Optional `int3` text-patching callbacks registered by `kernel_core::probes` at boot.
-pub type KprobeInstallHook = fn(name: &str, symbol: &str, offset: u64, kind: ProbeKind);
+pub type KprobeInstallHook =
+    fn(name: &str, symbol: &str, offset: u64, kind: ProbeKind) -> Result<(), ProbeError>;
 pub type KprobeRemoveHook = fn(name: &str);
 pub type UprobeInstallHook = fn(name: &str, binary_path: &str, offset: u64, kind: ProbeKind);
 pub type UprobeRemoveHook = fn(name: &str);
@@ -208,7 +209,19 @@ pub fn register_kprobe(
         );
     }
     if let Some(&(install, _)) = KPROBE_PATCH_HOOKS.get() {
-        install(name, symbol, offset, kind);
+        if let Err(err) = install(name, symbol, offset, kind) {
+            // Roll back table entry when live `int3` installation failed so no
+            // phantom unpatched kprobe remains in `kprobe_events` (P2-1).
+            let mut table = KPROBE_TABLE.lock();
+            if let Some(pos) = table.iter().position(|p| p.name == name) {
+                table.remove(pos);
+                ACTIVE_KPROBES.store(
+                    table.iter().filter(|p| p.enabled).count(),
+                    Ordering::Release,
+                );
+            }
+            return Err(err);
+        }
     }
     Ok(())
 }
@@ -295,20 +308,44 @@ pub fn apply_kprobe_event_line(line: &str) -> Result<(), ProbeError> {
 /// Zero-lock fast path when no kprobes are registered.
 #[inline]
 pub fn dispatch_kprobe(symbol: &str, kind: ProbeKind, pid: u64, arg0: u64, arg1: u64) -> usize {
+    dispatch_kprobe_at(symbol, None, kind, pid, arg0, arg1)
+}
+
+/// Dispatch a kernel probe site at an explicit `(symbol, offset)` when known.
+#[inline]
+pub fn dispatch_kprobe_at(
+    symbol: &str,
+    offset: Option<u64>,
+    kind: ProbeKind,
+    pid: u64,
+    arg0: u64,
+    arg1: u64,
+) -> usize {
     if !has_active_kprobes() {
         return 0;
     }
-    dispatch_kprobe_slow(symbol, kind, pid, arg0, arg1)
+    dispatch_kprobe_slow(symbol, offset, kind, pid, arg0, arg1)
 }
 
 #[cold]
-fn dispatch_kprobe_slow(symbol: &str, kind: ProbeKind, pid: u64, arg0: u64, arg1: u64) -> usize {
+fn dispatch_kprobe_slow(
+    symbol: &str,
+    offset: Option<u64>,
+    kind: ProbeKind,
+    pid: u64,
+    arg0: u64,
+    arg1: u64,
+) -> usize {
     let mut matched = 0usize;
     let Some(mut table) = KPROBE_TABLE.try_lock() else {
         return 0;
     };
     for entry in table.iter_mut() {
-        if entry.enabled && entry.kind == kind && entry.symbol == symbol {
+        if entry.enabled
+            && entry.kind == kind
+            && entry.symbol == symbol
+            && offset.map_or(true, |off| entry.offset == off)
+        {
             entry.hits = entry.hits.saturating_add(1);
             TOTAL_KPROBE_HITS.fetch_add(1, Ordering::Relaxed);
             matched += 1;

@@ -1312,16 +1312,28 @@ fn poke_tracee_word(
     write_outcome
 }
 
-/// Resolve an executable file byte offset (`uprobe` offset) into a live user
-/// virtual address inside `target_pid` by inspecting its ELF demand segments
-/// and mapped file VMAs.
+/// Resolve an executable file byte offset (`uprobe` offset) for `binary_path`
+/// into a live user virtual address inside `target_pid` by validating
+/// `proc.exe_path` and inspecting both demand-loaded and eagerly-loaded ELF
+/// segments (P1-3).
 pub(crate) fn resolve_uprobe_user_va_for_pid(
     target_pid: ProcessId,
+    binary_path: &str,
     file_offset: u64,
 ) -> Option<u64> {
+    if binary_path.is_empty() || !binary_path.starts_with('/') {
+        return None;
+    }
     let target_arc = get_process(target_pid)?;
     let proc = target_arc.lock();
     if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated) {
+        return None;
+    }
+    let exe_matches = proc
+        .exe_path
+        .as_deref()
+        .is_some_and(|e| e.as_str() == binary_path);
+    if !exe_matches {
         return None;
     }
     let mm_guard = proc.mm.lock();
@@ -1339,18 +1351,14 @@ pub(crate) fn resolve_uprobe_user_va_for_pid(
             }
         }
     }
-    for (&vma_base, fr) in mm_guard.file_regions.iter() {
-        let Some(entry) = mm_guard.mmap_regions.get(&vma_base).copied() else {
-            continue;
-        };
-        if !entry.prot_exec() || entry.is_shared() {
-            continue;
-        }
-        let fr_end = fr.file_offset.saturating_add(fr.len as u64);
-        if file_offset >= fr.file_offset && file_offset < fr_end {
-            let va = (vma_base as u64).checked_add(file_offset - fr.file_offset)?;
-            if va >= 0x1000 && va < 0x0000_8000_0000_0000 {
-                return Some(va);
+    // Support eagerly-loaded ELF images (`mm_guard.elf_segments` stores `(base, len)`).
+    if let Some(segs) = mm_guard.elf_segments.as_deref() {
+        if let Some(&(seg_base, seg_len)) = segs.first() {
+            if file_offset < seg_len as u64 {
+                let va = (seg_base as u64).checked_add(file_offset)?;
+                if va >= 0x1000 && va < 0x0000_8000_0000_0000 {
+                    return Some(va);
+                }
             }
         }
     }
@@ -1362,6 +1370,10 @@ pub(crate) fn resolve_uprobe_user_va_for_pid(
 /// leaving the user PTE strictly `R-X` and synchronizing KPTI + TLB shootdown
 /// before releasing any replaced CoW frame.
 ///
+/// When `force_cow_restore` is `true` (used by `fork()` child strip), CoW is
+/// unconditionally broken and `new_byte` is written even if the page currently
+/// holds `orig_byte` (e.g. parent mid-single-step).
+///
 /// Returns `Ok((orig_byte, full_phys_addr))`.
 #[cfg(target_os = "none")]
 pub(crate) fn patch_user_uprobe_byte_cow(
@@ -1369,6 +1381,7 @@ pub(crate) fn patch_user_uprobe_byte_cow(
     user_va: u64,
     new_byte: u8,
     expected_existing_byte: Option<u8>,
+    force_cow_restore: bool,
 ) -> Result<(u8, u64), SyscallError> {
     if user_va < 0x1000 || user_va >= 0x0000_8000_0000_0000 {
         return Err(SyscallError::EINVAL);
@@ -1452,37 +1465,46 @@ pub(crate) fn patch_user_uprobe_byte_cow(
                                         };
                                         let orig_byte =
                                             core::ptr::read_volatile(check_va.as_ptr::<u8>());
-                                        if let Some(exp) = expected_existing_byte {
-                                            if orig_byte != exp {
-                                                return (
-                                                    StepOutcome::Err(SyscallError::EINVAL),
-                                                    false,
-                                                );
-                                            }
-                                        } else {
-                                            if orig_byte == crate::probes::INT3_OPCODE {
-                                                return (
-                                                    StepOutcome::Err(SyscallError::EBUSY),
-                                                    false,
-                                                );
-                                            }
-                                            let next_byte = if page_off + 1 < 4096 {
-                                                mm::try_phys_to_virt(
-                                                    frame_out.start_address()
-                                                        + (page_off + 1) as u64,
-                                                    1,
-                                                )
-                                                .map(|v| core::ptr::read_volatile(v.as_ptr::<u8>()))
+                                        if !force_cow_restore {
+                                            if let Some(exp) = expected_existing_byte {
+                                                if orig_byte != exp {
+                                                    return (
+                                                        StepOutcome::Err(SyscallError::EINVAL),
+                                                        false,
+                                                    );
+                                                }
                                             } else {
-                                                None
-                                            };
-                                            if !crate::probes::is_probe_opcode_safe(
-                                                orig_byte, next_byte,
-                                            ) {
-                                                return (
-                                                    StepOutcome::Err(SyscallError::EINVAL),
-                                                    false,
-                                                );
+                                                if orig_byte == crate::probes::INT3_OPCODE {
+                                                    return (
+                                                        StepOutcome::Err(SyscallError::EBUSY),
+                                                        false,
+                                                    );
+                                                }
+                                                let mut opcode_buf = [0u8; 6];
+                                                let mut opcode_len = 0usize;
+                                                for i in 0..opcode_buf.len() {
+                                                    if page_off + i >= 4096 {
+                                                        break;
+                                                    }
+                                                    let Some(v) = mm::try_phys_to_virt(
+                                                        frame_out.start_address()
+                                                            + (page_off + i) as u64,
+                                                        1,
+                                                    ) else {
+                                                        break;
+                                                    };
+                                                    opcode_buf[opcode_len] =
+                                                        core::ptr::read_volatile(v.as_ptr::<u8>());
+                                                    opcode_len += 1;
+                                                }
+                                                if !crate::probes::is_probe_opcode_safe(
+                                                    &opcode_buf[..opcode_len],
+                                                ) {
+                                                    return (
+                                                        StepOutcome::Err(SyscallError::EINVAL),
+                                                        false,
+                                                    );
+                                                }
                                             }
                                         }
 

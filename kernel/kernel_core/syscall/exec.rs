@@ -2052,8 +2052,12 @@ pub(super) fn exec_from_bytes(
     // POSIX execve(2) deletes POSIX timer_create timers while preserving
     // ITIMER_REAL / alarm. Run outside the Process lock.
     crate::time::cleanup_posix_timers_for_exec(exec_tgid);
-    // Disarm any process-scoped `int3` uprobes before entering the new image.
-    crate::probes::cleanup_uprobes_for_pid(exec_tgid);
+    // Disarm any process-scoped `int3` uprobes and clear per-thread single-step
+    // state before entering the new image (P1-1).
+    if let Some(tid) = crate::process::current_pid() {
+        crate::probes::cleanup_pending_uprobe_step_for_tid(tid);
+    }
+    crate::probes::cleanup_uprobes_for_tgid(exec_tgid);
 
     // Drop the closed CLOEXEC
     // FileDescriptors and uncharge the per-cgroup FD budget OUTSIDE the Process

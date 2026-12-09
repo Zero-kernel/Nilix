@@ -297,7 +297,7 @@ pub(crate) fn sys_fork_with_parent_and_clone_config(
 
     // Check cgroup pids.max limit and capture parent metadata + namespaces in ONE lock
     // acquisition before creating any resources, then release before create_process_arc_for_fork.
-    let (parent_root, parent_pid, parent_prio, child_name, parent_ns, parent_exe) = {
+    let (parent_root, parent_pid, parent_tgid, parent_prio, child_name, parent_ns, parent_exe) = {
         let parent = parent_process.lock();
         if clone_config.clone_parent {
             let owning_entry = parent.pid_ns_chain.last();
@@ -329,6 +329,7 @@ pub(crate) fn sys_fork_with_parent_and_clone_config(
         (
             root,
             parent.pid,
+            parent.tgid,
             parent.priority,
             crate::process::ProcessNameSnapshot::from_parts(&parent.name, "-child"),
             (child_pid_ns, child_mount_ns),
@@ -695,6 +696,21 @@ pub(crate) fn sys_fork_with_parent_and_clone_config(
         }
     }
 
+    // P0-5 / P1-1: Unconditionally break CoW and restore `orig_byte` in the
+    // child for every uprobe armed on `parent_tgid` BEFORE committing pidfd,
+    // cgroup charges, or scheduler runnability so an OOM rolls back cleanly.
+    if crate::probes::cleanup_uprobes_on_fork_child(parent_tgid, child_pid).is_err() {
+        if let Some((_desc, _fd_res, _cap_res, pfd)) = pidfd_staged {
+            crate::event_fd::close_pidfd(pfd.id);
+        }
+        drop(charge_guard);
+        parent_process.lock().children.retain(|&p| p != child_pid);
+        crate::cgroup::detach_task_by_id(target_cgroup_id, child_pid as u64);
+        drop(scheduler_permit);
+        cleanup_partial_child(child_pid);
+        return Err(ForkError::MemoryAllocationFailed);
+    }
+
     // All fallible operations (including CLONE_PARENT_SETTID, CLONE_PIDFD, and
     // CLONE_PARENT) have succeeded. Commit pidfd FD/cap, cgroup memory/FD
     // ownership, cpuset membership, and scheduler runnability atomically together.
@@ -714,7 +730,6 @@ pub(crate) fn sys_fork_with_parent_and_clone_config(
     }
     child_process.lock().files.lock().fds_charged_count = child_fd_count;
     charge_guard.commit();
-    crate::probes::cleanup_uprobes_on_fork_child(parent_pid, child_pid);
     crate::process::notify_cpuset_task_joined(child_cpuset_id);
     scheduler_permit.commit();
     Ok((child_pid, parent_view_pid))

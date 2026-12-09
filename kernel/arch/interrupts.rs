@@ -1957,19 +1957,43 @@ extern "C" fn breakpoint_handler(
     check_pending_kill_on_exception_return(stack_frame);
 }
 
-/// Register arch IDT exception handlers (`#BP`, `#DB`, `#NMI`, `#PF`, `#DF`)
-/// in the kprobe blacklist so kprobes can never patch the trap handlers themselves.
+/// Register arch IDT naked stubs, syscall entry stub, and critical exception
+/// handlers (`#BP`, `#DB`, `#NMI`, `#PF`, `#DF`, `#MC`, `#GP`, `#UD`) in the
+/// kprobe blacklist so kprobes can never patch trap/entry/exit paths (P0-4).
 pub fn register_arch_kprobe_blacklist() {
-    let fns: [u64; 5] = [
-        breakpoint_handler as *const () as usize as u64,
-        debug_handler as *const () as usize as u64,
-        nmi_handler as *const () as usize as u64,
-        page_fault_handler as *const () as usize as u64,
-        double_fault_handler as *const () as usize as u64,
+    let entries: [(u64, u64); 17] = [
+        // Naked IDT stubs & LSTAR syscall entry (swapgs / iretq / sysretq paths)
+        (debug_stub as *const () as usize as u64, 4096),
+        (breakpoint_stub as *const () as usize as u64, 4096),
+        (nmi_stub as *const () as usize as u64, 4096),
+        (double_fault_stub as *const () as usize as u64, 4096),
+        (machine_check_stub as *const () as usize as u64, 4096),
+        (page_fault_stub as *const () as usize as u64, 4096),
+        (
+            general_protection_fault_stub as *const () as usize as u64,
+            4096,
+        ),
+        (invalid_opcode_stub as *const () as usize as u64, 4096),
+        (
+            crate::syscall::syscall_entry_stub as *const () as usize as u64,
+            4096,
+        ),
+        // Rust exception handlers with generous size bounds
+        (breakpoint_handler as *const () as usize as u64, 8192),
+        (debug_handler as *const () as usize as u64, 8192),
+        (nmi_handler as *const () as usize as u64, 4096),
+        (page_fault_handler as *const () as usize as u64, 16384),
+        (double_fault_handler as *const () as usize as u64, 4096),
+        (machine_check_handler as *const () as usize as u64, 4096),
+        (
+            general_protection_fault_handler as *const () as usize as u64,
+            8192,
+        ),
+        (invalid_opcode_handler as *const () as usize as u64, 4096),
     ];
-    for addr in fns {
+    for (addr, len) in entries {
         if addr != 0 {
-            kernel_core::probes::register_kprobe_blacklist_range(addr, addr.saturating_add(4096));
+            kernel_core::probes::register_kprobe_blacklist_range(addr, addr.saturating_add(len));
         }
     }
 }
