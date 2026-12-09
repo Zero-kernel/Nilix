@@ -1275,6 +1275,27 @@ pub fn check_overcommit_admission(
     }
 }
 
+/// Return `true` iff buddy reports at least `needed_pages` free frames (or
+/// stats are unavailable), reclaiming empty per-CPU/cached slabs and
+/// rechecking actual free frames once before refusing with `ENOMEM`.
+#[inline]
+fn has_enough_free_pages_after_slab_reclaim(needed_pages: usize) -> bool {
+    if needed_pages == 0 {
+        return true;
+    }
+    let Some(stats) = mm::buddy_allocator::get_allocator_stats() else {
+        return true;
+    };
+    if stats.free_pages >= needed_pages {
+        return true;
+    }
+    if mm::reclaim_slab_caches() > 0 {
+        return mm::buddy_allocator::get_allocator_stats()
+            .is_none_or(|refreshed| refreshed.free_pages >= needed_pages);
+    }
+    false
+}
+
 /// Live physical-RAM overcommit check for lazy private-anonymous `mmap`/`mremap`.
 fn admit_lazy_anon_overcommit(requested_pages: usize) -> bool {
     if requested_pages == 0 {
@@ -1286,18 +1307,27 @@ fn admit_lazy_anon_overcommit(requested_pages: usize) -> bool {
     if mm::buddy_allocator::has_at_least_free_pages(requested_pages) {
         return true;
     }
-    let Some((free_pages, total_pages)) = mm::buddy_allocator::free_and_total_pages() else {
-        return true;
+    let check_once = || {
+        let Some((free_pages, total_pages)) = mm::buddy_allocator::free_and_total_pages() else {
+            return true;
+        };
+        let pc = mm::PAGE_CACHE.stats();
+        let reclaimable = pc.nr_pages.saturating_sub(pc.nr_dirty) as usize;
+        check_overcommit_admission(
+            policy,
+            requested_pages,
+            free_pages,
+            reclaimable,
+            total_pages,
+        )
     };
-    let pc = mm::PAGE_CACHE.stats();
-    let reclaimable = pc.nr_pages.saturating_sub(pc.nr_dirty) as usize;
-    check_overcommit_admission(
-        policy,
-        requested_pages,
-        free_pages,
-        reclaimable,
-        total_pages,
-    )
+    if check_once() {
+        return true;
+    }
+    if mm::reclaim_slab_caches() > 0 {
+        return check_once();
+    }
+    false
 }
 
 #[inline]
@@ -4005,6 +4035,10 @@ impl crate::populate::PopulateBackend for EagerPopulator {
 
     fn free_pages(&mut self) -> Option<usize> {
         mm::buddy_allocator::get_allocator_stats().map(|stats| stats.free_pages)
+    }
+
+    fn reclaim_for_precheck(&mut self) -> bool {
+        mm::reclaim_slab_caches() > 0
     }
 
     fn fatal_signal_pending(&mut self) -> bool {
@@ -8896,7 +8930,7 @@ pub(super) fn stage_mremap_hold(
     }
     let bound = relocation_table_bound(dst, len);
     // RES-2 decision 2b: an impossible request never wakes the OOM killer.
-    if mm::buddy_allocator::get_allocator_stats().is_some_and(|stats| stats.free_pages < bound) {
+    if !has_enough_free_pages_after_slab_reclaim(bound) {
         return Err(SyscallError::ENOMEM);
     }
     // The install rollback prunes the destination and the tail rollback after
@@ -9173,9 +9207,7 @@ pub(super) fn sys_mremap(
             // PT ledger capacity for the destination range before committing.
             if (committed_flags & MMAP_REGION_FLAG_LAZY_ANON) != 0 && !prot_none {
                 let tail_pages = tail_len / 0x1000;
-                if mm::buddy_allocator::get_allocator_stats()
-                    .is_some_and(|stats| tail_pages > stats.free_pages)
-                {
+                if !has_enough_free_pages_after_slab_reclaim(tail_pages) {
                     return Err(SyscallError::ENOMEM);
                 }
                 mm.reserve_shared_fault_pt(Some((new_base, new_len)))

@@ -49,6 +49,11 @@ pub trait PopulateBackend {
 
     /// Free physical pages now, for the fail-fast precheck; `None` skips it.
     fn free_pages(&mut self) -> Option<usize>;
+    /// Optional hook to reclaim empty slab caches before failing the precheck.
+    /// Returns `true` if any pages were reclaimed so `free_pages()` should be rechecked.
+    fn reclaim_for_precheck(&mut self) -> bool {
+        false
+    }
     /// Whether the calling task has to die. Called between chunks, with no
     /// page-table lock held.
     fn fatal_signal_pending(&mut self) -> bool;
@@ -87,7 +92,10 @@ pub trait PopulateBackend {
 /// Back pages `0..pages` with fresh zeroed frames, at most
 /// [`POPULATE_CHUNK_PAGES`] per hold. On error nothing stays mapped.
 pub fn populate<B: PopulateBackend>(backend: &mut B, pages: usize) -> Result<(), PopulateError> {
-    if backend.free_pages().is_some_and(|free| pages > free) {
+    if backend.free_pages().is_some_and(|free| pages > free)
+        && (!backend.reclaim_for_precheck()
+            || backend.free_pages().is_some_and(|free| pages > free))
+    {
         return Err(PopulateError::NoMemory(PopulateStage::Precheck));
     }
 
