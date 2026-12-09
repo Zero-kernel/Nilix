@@ -324,6 +324,10 @@ impl FileSystem for Initramfs {
         "initramfs"
     }
 
+    fn vfs_cache_mode(&self) -> crate::traits::VfsCacheMode {
+        crate::traits::VfsCacheMode::WeakInode
+    }
+
     fn root_inode(&self) -> Arc<dyn Inode> {
         self.root.clone()
     }

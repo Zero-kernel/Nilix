@@ -84,6 +84,7 @@ extern crate klog;
 #[cfg(all(test, feature = "host_harness"))]
 mod allocation_probe;
 pub mod bpffs;
+pub mod cache;
 pub mod cgroupfs;
 mod context;
 pub mod dev_ioctls;
@@ -116,6 +117,7 @@ pub mod virtiofs;
 pub mod xattr;
 
 // Re-exports for convenience
+pub use cache::{cache_stats, drop_caches, shrink_dcache, shrink_icache, VfsCacheStats};
 pub use cgroupfs::CgroupFs;
 pub use devfs::DevFs;
 pub use devpts::DevPtsFs;

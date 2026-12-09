@@ -4255,6 +4255,10 @@ impl FileSystem for RamFs {
         self.fs_name
     }
 
+    fn vfs_cache_mode(&self) -> crate::traits::VfsCacheMode {
+        crate::traits::VfsCacheMode::WeakInode
+    }
+
     fn supports_overlay_upper(&self) -> bool {
         true
     }

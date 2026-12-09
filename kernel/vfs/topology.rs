@@ -1,7 +1,7 @@
 //! Admitted ownership edges with bounded-stack, allocation-free retirement.
 use alloc::boxed::Box;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use mm::{allocation_charge_bytes, arc_charge_bytes, try_reserve_heap, HeapCharge, HeapClass};
 use spin::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -21,6 +21,15 @@ static TOPOLOGY_SEQ: AtomicU64 = AtomicU64::new(1);
 /// updates (e.g., regular-file `chmod`) do not alter path resolution or
 /// directory search bits, so cached path lookups stay valid across them.
 static STRUCTURAL_SEQ: AtomicU64 = AtomicU64::new(1);
+/// Set while an untargeted `topology::write()` transaction (mount, umount,
+/// pivot_root, direct `setup()`, or unlocked-fs notification) is active so
+/// in-transaction `resolve_at` calls do not repopulate `dcache`/`icache`.
+static UNTARGETED_WRITE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+pub(crate) fn is_untargeted_write_active() -> bool {
+    UNTARGETED_WRITE_ACTIVE.load(Ordering::Acquire)
+}
 
 #[inline]
 pub(crate) fn sequence() -> u64 {
@@ -39,6 +48,7 @@ pub(crate) fn read() -> RwLockReadGuard<'static, ()> {
 pub(crate) struct WriteGuard {
     lock: Option<RwLockWriteGuard<'static, ()>>,
     structural: bool,
+    untargeted_cache_flush: bool,
     deferred: Mutex<[Option<(usize, Arc<dyn DeferredDrain>)>; 8]>,
 }
 
@@ -48,13 +58,36 @@ pub(crate) fn write() -> WriteGuard {
     TOPOLOGY_SEQ.fetch_add(1, Ordering::Release);
     // Monotonic VFS structural version counter, never an identity. lint-fetch-add: allow
     STRUCTURAL_SEQ.fetch_add(1, Ordering::Release);
-    // Invalidate all per-CPU open-path cache entries while holding the exclusive
-    // topology write lock (zero readers active, and before unlink/umount removes
-    // any live directory/mount reference so cached Arcs never drop the last ref).
+    // Invalidate all per-CPU open-path cache entries and VFS dcache/icache
+    // while holding the exclusive topology write lock (zero readers active, and
+    // before unlink/umount removes any live directory/mount reference so cached
+    // Arcs never drop the last ref).
+    UNTARGETED_WRITE_ACTIVE.store(true, Ordering::Release);
+    crate::manager::operations::clear_open_path_cache();
+    crate::cache::invalidate_all();
+    WriteGuard {
+        lock: Some(lock),
+        structural: true,
+        untargeted_cache_flush: true,
+        deferred: Mutex::new(core::array::from_fn(|_| None)),
+    }
+}
+
+/// Exclusive VFS structural write transaction for callers that perform explicit
+/// targeted `dcache`/`icache` invalidation (`create`, `mkdir`, `mknod`,
+/// `symlink`, `link`, `unlink`, `rmdir`, `rename`) strictly before mutating the
+/// backend filesystem, keeping unrelated hot dentries and inodes warm.
+pub(crate) fn write_targeted() -> WriteGuard {
+    let lock = TOPOLOGY.write();
+    // Monotonic VFS topology version counter, never an identity. lint-fetch-add: allow
+    TOPOLOGY_SEQ.fetch_add(1, Ordering::Release);
+    // Monotonic VFS structural version counter, never an identity. lint-fetch-add: allow
+    STRUCTURAL_SEQ.fetch_add(1, Ordering::Release);
     crate::manager::operations::clear_open_path_cache();
     WriteGuard {
         lock: Some(lock),
         structural: true,
+        untargeted_cache_flush: false,
         deferred: Mutex::new(core::array::from_fn(|_| None)),
     }
 }
@@ -70,6 +103,7 @@ pub(crate) fn write_inode_metadata() -> WriteGuard {
     WriteGuard {
         lock: Some(lock),
         structural: false,
+        untargeted_cache_flush: false,
         deferred: Mutex::new(core::array::from_fn(|_| None)),
     }
 }
@@ -82,6 +116,7 @@ pub(crate) fn unlocked_for_userspace_fs() -> WriteGuard {
     WriteGuard {
         lock: None,
         structural: false,
+        untargeted_cache_flush: false,
         deferred: Mutex::new(core::array::from_fn(|_| None)),
     }
 }
@@ -138,6 +173,10 @@ impl WriteGuard {
 impl Drop for WriteGuard {
     fn drop(&mut self) {
         if let Some(lock) = self.lock.take() {
+            if self.untargeted_cache_flush {
+                crate::cache::invalidate_all();
+                UNTARGETED_WRITE_ACTIVE.store(false, Ordering::Release);
+            }
             // Monotonic VFS topology version counter, never an identity. lint-fetch-add: allow
             TOPOLOGY_SEQ.fetch_add(1, Ordering::Release);
             if self.structural {

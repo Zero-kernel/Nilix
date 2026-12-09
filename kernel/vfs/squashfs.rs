@@ -767,6 +767,12 @@ pub struct SquashFsInode {
     meta: ParsedInode,
 }
 
+impl Drop for SquashFs {
+    fn drop(&mut self) {
+        crate::cache::invalidate_fs(self.fs_id);
+    }
+}
+
 impl SquashFs {
     /// Mount a SquashFS v4.0 filesystem using the block device pointer as the lease key.
     pub fn mount(dev: Arc<dyn BlockDevice>) -> Result<Arc<Self>, FsError> {
@@ -1461,6 +1467,10 @@ impl FileSystem for SquashFs {
 
     fn fs_type(&self) -> &'static str {
         "squashfs"
+    }
+
+    fn vfs_cache_mode(&self) -> crate::traits::VfsCacheMode {
+        crate::traits::VfsCacheMode::StrongInode
     }
 
     fn is_inherently_readonly(&self) -> bool {

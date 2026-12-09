@@ -16580,6 +16580,7 @@ impl Drop for Ext2Fs {
             let _ = self.flush_all_dirty_inodes();
             let _ = self.checkpoint_pending_journal_locked();
         }
+        crate::cache::invalidate_fs(self.fs_id);
     }
 }
 
@@ -17647,6 +17648,14 @@ impl FileSystem for Ext2Fs {
         } else {
             "ext2"
         }
+    }
+
+    fn vfs_cache_mode(&self) -> crate::traits::VfsCacheMode {
+        crate::traits::VfsCacheMode::StrongInode
+    }
+
+    fn is_cache_healthy(&self) -> bool {
+        !self.io_faulted.load(Ordering::Acquire)
     }
 
     fn is_inherently_readonly(&self) -> bool {
