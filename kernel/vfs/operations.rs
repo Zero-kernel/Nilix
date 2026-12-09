@@ -2888,6 +2888,12 @@ impl Vfs {
                 if !is_rw_overlay {
                     mount_flags |= MS_RDONLY;
                 }
+                if !context.user_namespace().is_root() {
+                    // Unprivileged user namespaces lack CAP_SYS_ADMIN in the initial user
+                    // namespace and must never read/write `trusted.overlay.*` xattrs or
+                    // enable `metacopy` / redirect creation or following.
+                    userxattr_opt = true;
+                }
                 // Linux `ovl_fs_params_verify`:
                 // - `userxattr` is incompatible with `metacopy=on` and any redirect mode
                 //   other than `nofollow` (defaults to `nofollow` when unspecified).
@@ -17899,6 +17905,93 @@ mod tests {
             Some(ctx_in(&userns_mnt_ns, Some(child_user_ns.clone()), true)),
         )
         .expect("non-root userns can umount bind mount");
+        // Non-root userns overlayfs mounts must force `userxattr` + `redirect_dir=nofollow`
+        // and reject `metacopy=on` and `redirect_dir=on|follow|off` (prevents `trusted.overlay.*` forgery).
+        let make_unpriv_ctx = || ctx_in(&userns_mnt_ns, Some(child_user_ns.clone()), true);
+        for d in [
+            "/userns_tmp/ovl_l",
+            "/userns_tmp/ovl_l/sub",
+            "/userns_tmp/ovl_u",
+            "/userns_tmp/ovl_w",
+            "/userns_tmp/ovl_m",
+        ] {
+            let _ = vfs
+                .create_using(d, FileMode::directory(0o755), make_unpriv_ctx())
+                .expect("mkdir userns overlay dir");
+        }
+        for bad_opts in [
+            "lowerdir=/userns_tmp/ovl_l,upperdir=/userns_tmp/ovl_u,workdir=/userns_tmp/ovl_w,metacopy=on",
+            "lowerdir=/userns_tmp/ovl_l,upperdir=/userns_tmp/ovl_u,workdir=/userns_tmp/ovl_w,redirect_dir=on",
+            "lowerdir=/userns_tmp/ovl_l,redirect_dir=follow",
+            "lowerdir=/userns_tmp/ovl_l,redirect_dir=off",
+        ] {
+            assert_eq!(
+                vfs.mount_syscall_with_context(
+                    Some("overlay"),
+                    "/userns_tmp/ovl_m",
+                    Some("overlay"),
+                    0,
+                    Some(bad_opts),
+                    true,
+                    Some(make_unpriv_ctx()),
+                ),
+                Err(kernel_core::SyscallError::EINVAL),
+                "non-root userns overlay must reject {bad_opts}"
+            );
+        }
+        vfs.mount_syscall_with_context(
+            Some("overlay"),
+            "/userns_tmp/ovl_m",
+            Some("overlay"),
+            0,
+            Some("lowerdir=/userns_tmp/ovl_l,upperdir=/userns_tmp/ovl_u,workdir=/userns_tmp/ovl_w"),
+            true,
+            Some(make_unpriv_ctx()),
+        )
+        .expect("non-root userns overlay omitting userxattr succeeds with forced userxattr");
+        // Verify forced `userxattr`: recreating lower dir `sub` inside the overlay must write
+        // `user.overlay.opaque` (NEVER `trusted.overlay.opaque`) on the upper directory.
+        vfs.unlink_using("/userns_tmp/ovl_m/sub", Some(true), make_unpriv_ctx())
+            .expect("rmdir /userns_tmp/ovl_m/sub");
+        let _ = vfs
+            .create_using(
+                "/userns_tmp/ovl_m/sub",
+                FileMode::directory(0o755),
+                make_unpriv_ctx(),
+            )
+            .expect("mkdir opaque /userns_tmp/ovl_m/sub");
+        let up_sub_res = vfs
+            .lookup_using(
+                "/userns_tmp/ovl_u/sub",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &make_unpriv_ctx(),
+            )
+            .expect("lookup /userns_tmp/ovl_u/sub");
+        assert!(
+            crate::xattr::store_getxattr(
+                up_sub_res.mount.fs.fs_id(),
+                up_sub_res.inode.ino(),
+                "user.overlay.opaque",
+                None
+            )
+            .is_ok(),
+            "userns overlay must stamp user.overlay.opaque"
+        );
+        assert!(
+            crate::xattr::store_getxattr(
+                up_sub_res.mount.fs.fs_id(),
+                up_sub_res.inode.ino(),
+                "trusted.overlay.opaque",
+                None
+            )
+            .is_err(),
+            "userns overlay must NEVER stamp trusted.overlay.opaque"
+        );
+        drop(up_sub_res);
+        vfs.umount2_syscall_with_context("/userns_tmp/ovl_m", 0, true, Some(make_unpriv_ctx()))
+            .expect("umount userns overlay");
+
         vfs.umount2_syscall_with_context(
             "/userns_tmp",
             0,
