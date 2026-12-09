@@ -394,8 +394,8 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                     freed = freed.saturating_add(mm::reclaim_slab_caches_budgeted(target - freed));
                 }
                 let now_ms = crate::time::current_timestamp_ms();
-                let _ = mm::page_cache::maybe_run_background_writeback_no_evict(now_ms);
-                let more_work = out.contended || !out.exhausted || aged_scanned > 0;
+                let flushed = mm::page_cache::maybe_run_background_writeback_no_evict(now_ms);
+                let more_work = out.contended || !out.exhausted || aged_scanned > 0 || flushed > 0;
                 (aged_scanned.saturating_add(out.scanned), freed, more_work)
             },
             || {

@@ -736,17 +736,18 @@ impl LruList {
     /// other cgroups. Updates `cursor` to the next unexamined node so a rejected
     /// pinned candidate does not force rescanning the same foreign prefix.
     ///
-    /// Returns `(detached_candidate, extra_scanned, reached_end)`.
+    /// Returns `(detached_candidate, extra_scanned, reached_end, cleared_ref)`.
     fn detach_owner_reclaim_candidate(
         &mut self,
         from_active: bool,
         owner_cgroup_id: u64,
         scan_budget: usize,
         cursor: &mut Option<u64>,
-    ) -> (Option<(u64, Arc<PageCacheEntry>)>, usize, bool) {
+    ) -> (Option<(u64, Arc<PageCacheEntry>)>, usize, bool, bool) {
         let mut scanned = 0usize;
+        let mut cleared_ref = false;
         let mut cur = match *cursor {
-            Some(u64::MAX) => return (None, 0, true),
+            Some(u64::MAX) => return (None, 0, true, false),
             Some(c)
                 if (c as usize) < self.entries.len()
                     && self.entries[c as usize].entry.is_some()
@@ -776,6 +777,7 @@ impl LruList {
             }
             if self.entries[cur as usize].referenced {
                 scanned += 1;
+                cleared_ref = true;
                 self.unlink_node(cur);
                 self.entries[cur as usize].referenced = false;
                 self.link_front(cur, true);
@@ -783,10 +785,15 @@ impl LruList {
                 continue;
             }
             *cursor = Some(prev_idx);
-            return (self.detach(cur).map(|page| (cur, page)), scanned, false);
+            return (
+                self.detach(cur).map(|page| (cur, page)),
+                scanned,
+                false,
+                cleared_ref,
+            );
         }
         *cursor = Some(cur);
-        (None, scanned, cur == u64::MAX)
+        (None, scanned, cur == u64::MAX, cleared_ref)
     }
 
     /// Detach the coldest tail entry (Inactive first, Active fallback) for self-tests.
@@ -1607,6 +1614,8 @@ impl GlobalPageCache {
         let mut local_active_rem: Option<usize> = None;
         let mut local_owner_inactive_cursor: Option<u64> = None;
         let mut local_owner_active_cursor: Option<u64> = None;
+        let mut local_owner_active_cleared_ref = false;
+        let mut local_owner_active_second_pass = false;
 
         while reclaimed < nr_to_reclaim && scanned < max_scan {
             let remaining_budget = max_scan - scanned;
@@ -1637,6 +1646,8 @@ impl GlobalPageCache {
                         &mut local_active_rem,
                         &mut local_owner_inactive_cursor,
                         &mut local_owner_active_cursor,
+                        &mut local_owner_active_cleared_ref,
+                        &mut local_owner_active_second_pass,
                     )
                 };
                 self.sync_lru_counts(&lru);
@@ -1661,6 +1672,8 @@ impl GlobalPageCache {
                         &mut local_active_rem,
                         &mut local_owner_inactive_cursor,
                         &mut local_owner_active_cursor,
+                        &mut local_owner_active_cleared_ref,
+                        &mut local_owner_active_second_pass,
                     );
                     self.sync_lru_counts(&lru);
                     res
@@ -1717,6 +1730,8 @@ impl GlobalPageCache {
             local_active_rem = None;
             local_owner_inactive_cursor = None;
             local_owner_active_cursor = None;
+            local_owner_active_cleared_ref = false;
+            local_owner_active_second_pass = false;
             drop(lru);
             drop(cache_index);
 
@@ -1755,6 +1770,8 @@ impl GlobalPageCache {
         local_active_rem: &mut Option<usize>,
         local_owner_inactive_cursor: &mut Option<u64>,
         local_owner_active_cursor: &mut Option<u64>,
+        local_owner_active_cleared_ref: &mut bool,
+        local_owner_active_second_pass: &mut bool,
     ) -> (Option<(u64, Arc<PageCacheEntry>)>, usize, bool) {
         let mut total_extra = 0usize;
         loop {
@@ -1765,7 +1782,7 @@ impl GlobalPageCache {
             let rem_inact = *local_inactive_rem.get_or_insert(lru.inactive_count);
             if rem_inact > 0 {
                 let step_budget = budget.min(rem_inact);
-                let (cand, extra, reached_end) = if let Some(owner) = owner_cgroup_id {
+                let (cand, extra, reached_end, cleared_ref) = if let Some(owner) = owner_cgroup_id {
                     lru.detach_owner_reclaim_candidate(
                         false,
                         owner,
@@ -1774,8 +1791,9 @@ impl GlobalPageCache {
                     )
                 } else {
                     let (c, e) = lru.detach_reclaim_candidate(step_budget, false);
-                    (c, e, lru.inactive_tail == u64::MAX)
+                    (c, e, lru.inactive_tail == u64::MAX, false)
                 };
+                let _ = cleared_ref;
                 total_extra = total_extra.saturating_add(extra);
                 let consumed = extra.saturating_add(usize::from(cand.is_some()));
                 let next_rem = rem_inact.saturating_sub(consumed);
@@ -1793,9 +1811,20 @@ impl GlobalPageCache {
             }
             let rem_act = *local_active_rem.get_or_insert(lru.active_count);
             if rem_act == 0 || lru.active_count == 0 {
+                if owner_cgroup_id.is_some()
+                    && *local_owner_active_cleared_ref
+                    && !*local_owner_active_second_pass
+                    && lru.active_count > 0
+                {
+                    *local_owner_active_second_pass = true;
+                    *local_owner_active_cleared_ref = false;
+                    *local_owner_active_cursor = None;
+                    *local_active_rem = Some(lru.active_count);
+                    continue;
+                }
                 return (None, total_extra, true);
             }
-            let (cand, extra, reached_end) = if let Some(owner) = owner_cgroup_id {
+            let (cand, extra, reached_end, cleared_ref) = if let Some(owner) = owner_cgroup_id {
                 lru.detach_owner_reclaim_candidate(
                     true,
                     owner,
@@ -1804,8 +1833,11 @@ impl GlobalPageCache {
                 )
             } else {
                 let (c, e) = lru.detach_active_reclaim_candidate(budget);
-                (c, e, lru.active_tail == u64::MAX)
+                (c, e, lru.active_tail == u64::MAX, false)
             };
+            if cleared_ref {
+                *local_owner_active_cleared_ref = true;
+            }
             total_extra = total_extra.saturating_add(extra);
             if cand.is_some() {
                 *local_active_rem = Some(rem_act.saturating_sub(if owner_cgroup_id.is_some() {
@@ -1817,11 +1849,32 @@ impl GlobalPageCache {
             }
             if reached_end {
                 *local_active_rem = Some(0);
+                if owner_cgroup_id.is_some()
+                    && *local_owner_active_cleared_ref
+                    && !*local_owner_active_second_pass
+                    && lru.active_count > 0
+                {
+                    *local_owner_active_second_pass = true;
+                    *local_owner_active_cleared_ref = false;
+                    *local_owner_active_cursor = None;
+                    *local_active_rem = Some(lru.active_count);
+                    continue;
+                }
                 return (None, total_extra, true);
             }
             if owner_cgroup_id.is_some() {
                 *local_active_rem = Some(rem_act.saturating_sub(extra));
                 if *local_active_rem == Some(0) {
+                    if *local_owner_active_cleared_ref
+                        && !*local_owner_active_second_pass
+                        && lru.active_count > 0
+                    {
+                        *local_owner_active_second_pass = true;
+                        *local_owner_active_cleared_ref = false;
+                        *local_owner_active_cursor = None;
+                        *local_active_rem = Some(lru.active_count);
+                        continue;
+                    }
                     return (None, total_extra, true);
                 }
             }

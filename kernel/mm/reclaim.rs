@@ -102,6 +102,21 @@ struct LruNode {
 }
 
 impl LruNode {
+    /// All-zero representation so static `GLOBAL_LRU` lives entirely in `.bss`
+    /// (0 bytes in ELF `.data`). `LruCore::ensure_init` installs sentinel
+    /// links before first use.
+    const fn zeroed() -> Self {
+        Self {
+            phys_addr: 0,
+            prev: 0,
+            next: 0,
+            hash_next: 0,
+            kind: LruPageKind::Anon,
+            list: LIST_FREE,
+            referenced: false,
+        }
+    }
+
     const fn empty() -> Self {
         Self {
             phys_addr: 0,
@@ -137,11 +152,11 @@ impl LruCore {
     const fn new() -> Self {
         Self {
             initialized: false,
-            free_head: LRU_NONE,
-            inactive_head: LRU_NONE,
-            inactive_tail: LRU_NONE,
-            active_head: LRU_NONE,
-            active_tail: LRU_NONE,
+            free_head: 0,
+            inactive_head: 0,
+            inactive_tail: 0,
+            active_head: 0,
+            active_tail: 0,
             active_anon: 0,
             inactive_anon: 0,
             active_file: 0,
@@ -154,6 +169,10 @@ impl LruCore {
         if self.initialized {
             return;
         }
+        self.inactive_head = LRU_NONE;
+        self.inactive_tail = LRU_NONE;
+        self.active_head = LRU_NONE;
+        self.active_tail = LRU_NONE;
         for b in buckets.iter_mut() {
             *b = LRU_NONE;
         }
@@ -405,6 +424,9 @@ impl LruCore {
     }
 
     fn shrink_active_list(&mut self, nodes: &mut [LruNode], nr_to_scan: usize) -> usize {
+        if !self.initialized {
+            return 0;
+        }
         let mut demoted = 0usize;
         let scan = nr_to_scan.min(self.active_len());
         for _ in 0..scan {
@@ -432,7 +454,7 @@ impl LruCore {
         nr_to_reclaim: usize,
         mut out: Option<&mut [LruPage]>,
     ) -> usize {
-        if nr_to_reclaim == 0 {
+        if !self.initialized || nr_to_reclaim == 0 {
             return 0;
         }
         let target = match out.as_ref() {
@@ -570,8 +592,8 @@ impl StaticGlobalLru {
     const fn new() -> Self {
         Self {
             core: LruCore::new(),
-            nodes: [LruNode::empty(); GLOBAL_LRU_CAPACITY],
-            buckets: [LRU_NONE; GLOBAL_LRU_BUCKETS],
+            nodes: [LruNode::zeroed(); GLOBAL_LRU_CAPACITY],
+            buckets: [0; GLOBAL_LRU_BUCKETS],
         }
     }
 }
