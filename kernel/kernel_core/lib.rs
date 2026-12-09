@@ -108,6 +108,7 @@ pub mod rcu;
 pub mod sched_domain;
 pub mod sched_policy;
 pub mod scheduler_hook;
+pub mod seccomp_notif;
 #[cfg(feature = "shared_fault_reentry_probe")]
 pub mod shared_fault_reentry_probe;
 pub mod signal;

@@ -95,6 +95,12 @@ pub enum WaitKey {
     UserfaultPage(u64),
     /// Linux `AF_VSOCK (40)` socket endpoint readiness (`poll`/`select`/`epoll`).
     Vsock(u64),
+    /// Linux `seccomp(SECCOMP_FILTER_FLAG_NEW_LISTENER)` supervisor readiness (`RECV`/`poll`/`epoll`).
+    SeccompNotif(u64),
+    /// Blocked tracee waiting for `SECCOMP_IOCTL_NOTIF_SEND` / `ADDFD` / listener close.
+    SeccompNotifReply(u64),
+    /// Blocked supervisor waiting for tracee to install a `SECCOMP_IOCTL_NOTIF_ADDFD` descriptor.
+    SeccompNotifAddfd(u64),
     /// Physical console / stdin input readiness.
     ConsoleStdin,
     /// Physical console / stdout-stderr output identity (always writable).
@@ -132,6 +138,9 @@ impl WaitKey {
             Self::Userfaultfd(id) => (26, id),
             Self::UserfaultPage(id) => (27, id),
             Self::Vsock(id) => (28, id),
+            Self::SeccompNotif(id) => (29, id),
+            Self::SeccompNotifReply(id) => (30, id),
+            Self::SeccompNotifAddfd(id) => (31, id),
             Self::ConsoleStdin => (5, 0),
             Self::ConsoleOut => (6, 0),
         };

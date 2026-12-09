@@ -73,13 +73,14 @@ pub use syscall_table::{
     DispatchStatus, DispatchedSyscall, PledgePolicy, SyscallSpec, SYSCALL_TABLE,
 };
 pub use types::{
-    decode_linux_seccomp_action, validate_linux_cbpf, FastAllowSet, LinuxSockFilter,
-    PledgePromises, PledgeState, SeccompAction, SeccompError, SeccompFilter, SeccompFlags,
-    SeccompInsn, SeccompState, SeccompVerdict, AUDIT_ARCH_X86_64, LINUX_BPF_MAXINSNS,
-    MAX_FILTER_INSNS_TOTAL, MAX_INSNS, MAX_LINUX_FILTER_CHAIN_DEPTH, MAX_LINUX_FILTER_INSNS_TOTAL,
-    SECCOMP_RET_ACTION_FULL, SECCOMP_RET_ALLOW, SECCOMP_RET_DATA, SECCOMP_RET_ERRNO,
-    SECCOMP_RET_KILL_PROCESS, SECCOMP_RET_KILL_THREAD, SECCOMP_RET_LOG, SECCOMP_RET_TRACE,
-    SECCOMP_RET_TRAP, SECCOMP_RET_USER_NOTIF,
+    decode_linux_seccomp_action, register_notif_filter_drop_hook, validate_linux_cbpf,
+    FastAllowSet, LinuxSockFilter, PledgePromises, PledgeState, PreparedSeccompFilter,
+    SeccompAction, SeccompError, SeccompFilter, SeccompFlags, SeccompInsn, SeccompState,
+    SeccompVerdict, AUDIT_ARCH_X86_64, LINUX_BPF_MAXINSNS, MAX_FILTER_INSNS_TOTAL, MAX_INSNS,
+    MAX_LINUX_FILTER_CHAIN_DEPTH, MAX_LINUX_FILTER_INSNS_TOTAL, SECCOMP_RET_ACTION_FULL,
+    SECCOMP_RET_ALLOW, SECCOMP_RET_DATA, SECCOMP_RET_ERRNO, SECCOMP_RET_KILL_PROCESS,
+    SECCOMP_RET_KILL_THREAD, SECCOMP_RET_LOG, SECCOMP_RET_TRACE, SECCOMP_RET_TRAP,
+    SECCOMP_RET_USER_NOTIF,
 };
 
 // ============================================================================
@@ -300,10 +301,7 @@ pub fn evaluate_current(syscall_nr: u64, args: &[u64; 6]) -> SeccompVerdict {
     if SECCOMP_INITIALIZED.load(Ordering::SeqCst) {
         // Log this critical error - evaluator should never be None after init
         // Using Kill action with filter_id 0 to indicate internal error
-        return SeccompVerdict {
-            action: SeccompAction::Kill,
-            filter_id: 0,
-        };
+        return SeccompVerdict::kill(0);
     }
 
     // Pre-initialization: allow (needed for kernel boot)
@@ -332,7 +330,9 @@ fn action_to_audit(action: &SeccompAction) -> AuditSeccompAction {
     match action {
         SeccompAction::Allow => AuditSeccompAction::Allow,
         SeccompAction::Log => AuditSeccompAction::Log,
-        SeccompAction::Trace(_) | SeccompAction::Errno(_) => AuditSeccompAction::Errno,
+        SeccompAction::Trace(_) | SeccompAction::UserNotif | SeccompAction::Errno(_) => {
+            AuditSeccompAction::Errno
+        }
         SeccompAction::Trap => AuditSeccompAction::Trap,
         SeccompAction::Kill => AuditSeccompAction::Kill,
     }

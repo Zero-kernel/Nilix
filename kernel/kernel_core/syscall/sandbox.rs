@@ -212,13 +212,27 @@ pub(super) fn load_user_seccomp_filter(
     flags: u32,
     args: u64,
 ) -> Result<seccomp::SeccompFilter, SyscallError> {
-    // Reject NEW_THREADS flag since we don't implement per-new-thread filtering.
-    if flags & seccomp::SeccompFlags::NEW_THREADS.bits() != 0 {
-        kprintln!("[sys_seccomp] NEW_THREADS not implemented, rejecting");
+    let filter_flags = seccomp::SeccompFlags::from_bits(flags).ok_or(SyscallError::EINVAL)?;
+    // Linux `kernel/seccomp.c:seccomp_set_mode_filter` flag combination rules:
+    // - TSYNC_ESRCH requires TSYNC.
+    // - NEW_LISTENER + TSYNC requires TSYNC_ESRCH (avoids ambiguous positive FD vs TID return).
+    // - WAIT_KILLABLE_RECV requires NEW_LISTENER.
+    if filter_flags.contains(seccomp::SeccompFlags::TSYNC_ESRCH)
+        && !filter_flags.contains(seccomp::SeccompFlags::TSYNC)
+    {
         return Err(SyscallError::EINVAL);
     }
-
-    let filter_flags = seccomp::SeccompFlags::from_bits(flags).ok_or(SyscallError::EINVAL)?;
+    if filter_flags.contains(seccomp::SeccompFlags::NEW_LISTENER)
+        && filter_flags.contains(seccomp::SeccompFlags::TSYNC)
+        && !filter_flags.contains(seccomp::SeccompFlags::TSYNC_ESRCH)
+    {
+        return Err(SyscallError::EINVAL);
+    }
+    if filter_flags.contains(seccomp::SeccompFlags::WAIT_KILLABLE_RECV)
+        && !filter_flags.contains(seccomp::SeccompFlags::NEW_LISTENER)
+    {
+        return Err(SyscallError::EINVAL);
+    }
 
     // Read 16-byte program header from userspace (shared size by UserSeccompProg & Linux sock_fprog).
     let mut raw_hdr = [0u8; 16];
@@ -337,34 +351,35 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
             }
 
             let filter = seccomp::try_strict_filter().map_err(seccomp_error_to_syscall)?;
-            let mut proc = proc_arc.lock();
-
-            // Re-check after reacquiring lock (race window between
-            // the initial check above and the re-acquire here).
-            if proc.seccomp_installing {
-                return Err(SyscallError::EBUSY);
-            }
-
-            // fail-closed isolation recount UNDER the held Process::inner.
-            // The R142-8 preflight ran lock-dropped and the re-check above verified
-            // ONLY seccomp_installing (fail-open for the isolation predicate). STRICT
-            // sandboxes the WHOLE address space, so re-verify via the registry txn
-            // using proc.tgid/proc.memory_space re-read under THIS lock (authoritative,
-            // not the stale preflight tuple). DEFENSE-IN-DEPTH (R181-3 uniformity):
-            // the 0-sibling preflight admits only the caller (mid-syscall), so no live
-            // actor can clone into the space — this is not a confirmed exploit fix, it
-            // removes the implicit non-local liveness assumption.
-            match crate::process::try_seccomp_isolation_recount_holding(
-                pid,
-                proc.tgid,
-                proc.memory_space,
-            ) {
-                Some((threads, vm_siblings)) if threads <= 1 && vm_siblings == 0 => {}
-                // Predicate failure → EPERM (matches this arm's preflight rejections).
-                Some(_) => return Err(SyscallError::EPERM),
-                // Table/PCB contention → EBUSY (transient; matches the installing vocab).
-                None => return Err(SyscallError::EBUSY),
-            }
+            let prepared_filter = seccomp::PreparedSeccompFilter::try_new(filter)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            let mut proc = {
+                let mut attempts = 0usize;
+                loop {
+                    let guard = proc_arc.lock();
+                    if guard.seccomp_installing {
+                        return Err(SyscallError::EBUSY);
+                    }
+                    match crate::process::try_seccomp_isolation_recount_holding(
+                        pid,
+                        guard.tgid,
+                        guard.memory_space,
+                    ) {
+                        Some((threads, vm_siblings)) if threads <= 1 && vm_siblings == 0 => {
+                            break guard;
+                        }
+                        Some(_) => return Err(SyscallError::EPERM),
+                        None => {
+                            drop(guard);
+                            attempts += 1;
+                            if attempts >= 32 {
+                                return Err(SyscallError::EBUSY);
+                            }
+                            crate::scheduler_hook::force_reschedule();
+                        }
+                    }
+                }
+            };
 
             if proc.seccomp_generation == u64::MAX {
                 return Err(SyscallError::EOVERFLOW);
@@ -373,12 +388,12 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
             // Mark installation in progress
             proc.seccomp_installing = true;
 
-            // failure-atomic install — run the now-cap-fallible
-            // add_filter FIRST; commit the sticky no_new_privs only on success so
-            // a reject leaves no seccomp state drift.
-            // Fallible add_filter.
-            if proc.seccomp_state.add_filter(filter).is_err() {
+            // failure-atomic install — run try_add_prepared FIRST and drop any
+            // rejected PreparedSeccompFilter strictly OUTSIDE `proc` lock.
+            if let Err(rejected) = proc.seccomp_state.try_add_prepared(prepared_filter) {
                 proc.seccomp_installing = false;
+                drop(proc);
+                drop(rejected);
                 return Err(SyscallError::ENOMEM);
             }
 
@@ -400,7 +415,13 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
         }
         SECCOMP_SET_MODE_FILTER => {
             // Load and validate the filter from userspace
-            let filter = load_user_seccomp_filter(flags, args)?;
+            let mut filter = load_user_seccomp_filter(flags, args)?;
+            let new_listener = filter.flags().contains(seccomp::SeccompFlags::NEW_LISTENER);
+            let tsync_requested = filter.flags().contains(seccomp::SeccompFlags::TSYNC);
+            let tsync_esrch = filter.flags().contains(seccomp::SeccompFlags::TSYNC_ESRCH);
+            let wait_killable_recv = filter
+                .flags()
+                .contains(seccomp::SeccompFlags::WAIT_KILLABLE_RECV);
 
             let pid = current_pid().ok_or(SyscallError::ESRCH)?;
             let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
@@ -411,14 +432,22 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
             // calling those helpers is a latent self-deadlock: the helpers
             // iterate PROCESS_TABLE and lock each Process entry, including
             // the caller's own entry → spin forever.
-            let (tgid, memory_space) = {
+            let (tgid, memory_space, caller_has_listener) = {
                 let proc = proc_arc.lock();
                 // Check if another thread is already installing
                 if proc.seccomp_installing {
                     return Err(SyscallError::EBUSY);
                 }
-                (proc.tgid, proc.memory_space)
+                let has_listener = new_listener
+                    && proc
+                        .seccomp_state
+                        .has_live_listener(crate::seccomp_notif::is_listener_live);
+                (proc.tgid, proc.memory_space, has_listener)
             }; // Process lock dropped
+
+            if caller_has_listener {
+                return Err(SyscallError::EBUSY);
+            }
 
             // Reject seccomp in multi-threaded processes without TSYNC
             // Correctly distinguish CLONE_THREAD vs pure CLONE_VM siblings.
@@ -427,7 +456,6 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
             let thread_count = crate::process::thread_group_size(tgid);
             let pure_vm_siblings =
                 crate::process::non_thread_group_vm_share_count(memory_space, tgid);
-            let tsync_requested = flags & seccomp::SeccompFlags::TSYNC.bits() != 0;
 
             // Reject if multi-threaded without TSYNC (partial sandboxing)
             if thread_count > 1 && !tsync_requested {
@@ -479,47 +507,83 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
                     if sib.seccomp_installing {
                         return Err(SyscallError::EBUSY);
                     }
+                    if new_listener
+                        && sib
+                            .seccomp_state
+                            .has_live_listener(crate::seccomp_notif::is_listener_live)
+                    {
+                        return Err(SyscallError::EBUSY);
+                    }
                     if !sib.seccomp_state.is_ancestor_of(&caller_pre) {
+                        if tsync_esrch {
+                            return Err(SyscallError::ESRCH);
+                        }
                         return Ok(sib.pid);
                     }
                 }
             }
 
-            let mut proc = proc_arc.lock();
+            // Pre-reserve the O_CLOEXEC listener FD & listener object BEFORE mutating
+            // `seccomp_state` so EMFILE/ENOMEM leaves zero seccomp state drift.
+            let listener_staging = if new_listener {
+                let prepared =
+                    crate::process::FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                let fd_res = FdPublicationReservation::try_new(Arc::clone(&proc_arc), true)?;
+                let (listener_id, notif_file) =
+                    crate::seccomp_notif::create_listener(wait_killable_recv)?;
+                filter.set_notif_id(listener_id);
+                Some((prepared, fd_res, notif_file))
+            } else {
+                None
+            };
 
-            // Re-check after reacquiring lock
-            if proc.seccomp_installing {
-                return Err(SyscallError::EBUSY);
-            }
+            // Wrap `SeccompFilter` into its admitted Arc OUTSIDE `proc` lock so
+            // neither Arc allocation nor `SeccompFilter::drop` (which invokes the
+            // user-notif drop hook) can ever run under `Process::inner`.
+            let wants_log = filter.flags().contains(seccomp::SeccompFlags::LOG);
+            let prepared_filter = seccomp::PreparedSeccompFilter::try_new(filter)
+                .map_err(|_| SyscallError::ENOMEM)?;
 
-            // fail-closed isolation recount UNDER the held Process::inner.
-            // Unlike STRICT, the TSYNC case has a REAL residual: with threads>1
-            // admitted, a live sibling on another CPU can clone(CLONE_VM w/o
-            // CLONE_THREAD) in the R142-8 lock-drop window. This recount NARROWS that
-            // window (it catches pure-VM siblings that published before the recount,
-            // which the relock missed) but does NOT close the TOCTOU: the caller's
-            // held lock never blocks a sibling clone, the clone gate checks only the
-            // cloning task's own seccomp_installing, and post-install an unfiltered
-            // TSYNC sibling can still clone a pure-VM task (TSYNC does not fan the
-            // filter out). R37-1 TSYNC residual stays OPEN (clone-side space-member
-            // gate). Defense-in-depth. Errno mirrors the preflight ORDER: threads-
-            // without-TSYNC → EPERM before vm_siblings → EBUSY;
-            // contention → EBUSY.
-            match crate::process::try_seccomp_isolation_recount_holding(
-                pid,
-                proc.tgid,
-                proc.memory_space,
-            ) {
-                Some((threads, vm_siblings)) => {
-                    if threads > 1 && !tsync_requested {
-                        return Err(SyscallError::EPERM);
-                    }
-                    if vm_siblings > 0 {
+            let mut proc = {
+                let mut attempts = 0usize;
+                loop {
+                    let guard = proc_arc.lock();
+                    if guard.seccomp_installing {
                         return Err(SyscallError::EBUSY);
                     }
+                    if new_listener
+                        && guard
+                            .seccomp_state
+                            .has_live_listener(crate::seccomp_notif::is_listener_live)
+                    {
+                        return Err(SyscallError::EBUSY);
+                    }
+                    match crate::process::try_seccomp_isolation_recount_holding(
+                        pid,
+                        guard.tgid,
+                        guard.memory_space,
+                    ) {
+                        Some((threads, vm_siblings)) => {
+                            if threads > 1 && !tsync_requested {
+                                return Err(SyscallError::EPERM);
+                            }
+                            if vm_siblings > 0 {
+                                return Err(SyscallError::EBUSY);
+                            }
+                            break guard;
+                        }
+                        None => {
+                            drop(guard);
+                            attempts += 1;
+                            if attempts >= 32 {
+                                return Err(SyscallError::EBUSY);
+                            }
+                            crate::scheduler_hook::force_reschedule();
+                        }
+                    }
                 }
-                None => return Err(SyscallError::EBUSY),
-            }
+            };
 
             if proc.seccomp_generation == u64::MAX {
                 return Err(SyscallError::EOVERFLOW);
@@ -528,16 +592,15 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
             // Mark installation in progress
             proc.seccomp_installing = true;
 
-            // Make the install failure-atomic. Capture the LOG
-            // intent, run the now-cap-fallible add_filter FIRST, and commit the
-            // sticky no_new_privs / log_violations state ONLY on success — so a
-            // chain-cap reject (ENOMEM) leaves no observable seccomp state drift
-            // (previously log_violations/no_new_privs were flipped before the
-            // fallible add_filter, persisting on a now attacker-reachable reject).
-            let wants_log = filter.flags().contains(seccomp::SeccompFlags::LOG);
-            // Fallible add_filter.
-            if proc.seccomp_state.add_filter(filter).is_err() {
+            // Capture pre-install flags so rollback on tsync_post / FD install failure
+            // restores exact pre-call seccomp state with zero drift.
+            let prev_no_new_privs = proc.seccomp_state.no_new_privs;
+            let prev_log_violations = proc.seccomp_state.log_violations;
+
+            if let Err(rejected) = proc.seccomp_state.try_add_prepared(prepared_filter) {
                 proc.seccomp_installing = false;
+                drop(proc);
+                drop(rejected);
                 return Err(SyscallError::ENOMEM);
             }
 
@@ -546,22 +609,55 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
             if wants_log {
                 proc.seccomp_state.log_violations = true;
             }
-            // Issue #109 §4.1: publish active seccomp flag (Release) AFTER the
-            // filter is installed and BEFORE releasing the PCB lock.
-            proc.sync_seccomp_or_pledge_flag();
 
-            // Snapshot post-install seccomp chain for TSYNC before releasing caller PCB lock.
+            // Snapshot post-install seccomp chain for TSYNC before committing FD /
+            // publishing generation; roll back cleanly on OOM.
             let tsync_post = if tsync_siblings.is_some() {
                 match proc.seccomp_state.try_clone() {
                     Ok(snap) => Some(snap),
                     Err(_) => {
+                        let rolled_back = proc.seccomp_state.pop_last_filter();
+                        proc.seccomp_state.no_new_privs = prev_no_new_privs;
+                        proc.seccomp_state.log_violations = prev_log_violations;
                         proc.seccomp_installing = false;
+                        drop(proc);
+                        drop(rolled_back);
                         return Err(SyscallError::ENOMEM);
                     }
                 }
             } else {
                 None
             };
+
+            // When TSYNC is NOT requested, publish the pre-reserved listener FD
+            // atomically under the same `proc` lock. When TSYNC IS requested, keep
+            // `listener_staging` reserved (invisible to sibling threads) until all
+            // siblings synchronize so a TSYNC failure can roll back cleanly without
+            // exposing or hijacking a live FD in the shared `FilesTable`.
+            let (installed_listener_fd, deferred_listener_staging) = if tsync_siblings.is_some() {
+                (None, listener_staging)
+            } else if let Some((prepared, fd_res, notif_file)) = listener_staging {
+                let desc = prepared.finalize(notif_file);
+                match fd_res.install_with_guard(&mut proc, desc) {
+                    Ok(fd) => (Some(fd), None),
+                    Err(desc) => {
+                        let rolled_back = proc.seccomp_state.pop_last_filter();
+                        proc.seccomp_state.no_new_privs = prev_no_new_privs;
+                        proc.seccomp_state.log_violations = prev_log_violations;
+                        proc.seccomp_installing = false;
+                        drop(proc);
+                        drop(rolled_back);
+                        drop(desc);
+                        return Err(SyscallError::EMFILE);
+                    }
+                }
+            } else {
+                (None, None)
+            };
+
+            // Issue #109 §4.1: publish active seccomp flag (Release) AFTER the
+            // filter is installed and BEFORE releasing the PCB lock.
+            proc.sync_seccomp_or_pledge_flag();
 
             // Publish the new committed filter revision before the
             // installing flag is cleared.
@@ -575,19 +671,86 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
 
             // Synchronize sibling threads outside caller PCB lock (zero nested PCB locks).
             if let (Some(siblings), Some(ref post_state)) = (tsync_siblings, tsync_post) {
-                for sib_arc in siblings.as_slice() {
+                let mut synced_prev_lens: mm::AdmittedVec<(usize, usize)> =
+                    mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+                let _ = synced_prev_lens.try_reserve_exact(siblings.len());
+                let mut tsync_err: Option<Result<usize, SyscallError>> = None;
+                for (sib_idx, sib_arc) in siblings.as_slice().iter().enumerate() {
                     let mut sib = sib_arc.lock();
                     if sib.state != crate::process::ProcessState::Zombie
                         && sib.state != crate::process::ProcessState::Terminated
                     {
-                        if sib.seccomp_state.sync_from(post_state).is_err() {
-                            return Err(SyscallError::ENOMEM);
+                        if !sib.seccomp_state.is_ancestor_of(post_state) {
+                            let sib_pid = sib.pid;
+                            drop(sib);
+                            tsync_err = Some(if tsync_esrch {
+                                Err(SyscallError::ESRCH)
+                            } else {
+                                Ok(sib_pid)
+                            });
+                            break;
                         }
+                        let prev_len = sib.seccomp_state.filter_count();
+                        if sib.seccomp_state.sync_from(post_state).is_err() {
+                            drop(sib);
+                            tsync_err = Some(Err(SyscallError::ENOMEM));
+                            break;
+                        }
+                        let _ = synced_prev_lens.try_push((sib_idx, prev_len));
                         sib.sync_seccomp_or_pledge_flag();
                         sib.seccomp_generation = sib.seccomp_generation.saturating_add(1);
                     }
                 }
+                if let Some(err_outcome) = tsync_err {
+                    // Roll back only the exact filters appended to live synced siblings
+                    // and the caller, dropping every popped filter strictly outside PCB locks.
+                    for &(sib_idx, prev_len) in synced_prev_lens.as_slice() {
+                        let sib_arc = &siblings.as_slice()[sib_idx];
+                        loop {
+                            let popped = {
+                                let mut sib = sib_arc.lock();
+                                if sib.seccomp_state.filter_count() > prev_len {
+                                    let r = sib.seccomp_state.pop_last_filter();
+                                    sib.sync_seccomp_or_pledge_flag();
+                                    r
+                                } else {
+                                    None
+                                }
+                            };
+                            if popped.is_none() {
+                                break;
+                            }
+                            drop(popped);
+                        }
+                    }
+                    let caller_rolled = {
+                        let mut p = proc_arc.lock();
+                        let r = p.seccomp_state.pop_last_filter();
+                        p.seccomp_state.no_new_privs = prev_no_new_privs;
+                        p.seccomp_state.log_violations = prev_log_violations;
+                        p.sync_seccomp_or_pledge_flag();
+                        r
+                    };
+                    drop(caller_rolled);
+                    drop(deferred_listener_staging);
+                    return err_outcome;
+                }
             }
+
+            let final_listener_fd = if let Some(fd) = installed_listener_fd {
+                Some(fd)
+            } else if let Some((prepared, fd_res, notif_file)) = deferred_listener_staging {
+                let desc = prepared.finalize(notif_file);
+                match fd_res.install(desc) {
+                    Ok(fd) => Some(fd),
+                    Err(desc) => {
+                        drop(desc);
+                        return Err(SyscallError::EMFILE);
+                    }
+                }
+            } else {
+                None
+            };
 
             klog!(
                 Info,
@@ -595,6 +758,10 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
                 pid,
                 total_filters
             );
+
+            if let Some(listener_fd) = final_listener_fd {
+                return Ok(listener_fd as usize);
+            }
             Ok(0)
         }
         SECCOMP_GET_ACTION_AVAIL => {
@@ -614,6 +781,7 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
                     | seccomp::SECCOMP_RET_KILL_THREAD
                     | seccomp::SECCOMP_RET_TRAP
                     | seccomp::SECCOMP_RET_ERRNO
+                    | seccomp::SECCOMP_RET_USER_NOTIF
                     | seccomp::SECCOMP_RET_TRACE
                     | seccomp::SECCOMP_RET_LOG
                     | seccomp::SECCOMP_RET_ALLOW
